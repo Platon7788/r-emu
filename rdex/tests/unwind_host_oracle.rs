@@ -1259,54 +1259,72 @@ mod shim_oracle {
 
     /// Scratch slots the capture stub writes: its `rsp` at the call.
     const SCRATCH_RSP_AT_CALL: u64 = 0x40;
+    /// Scratch slots the test fills before a run: the address of the
+    /// capture callee and of the restore callee — the host's `ntdll` export
+    /// on one side, the guest's trampoline on the other.
+    const SCRATCH_CAPTURE_FN: u64 = 0x70;
+    const SCRATCH_RESTORE_FN: u64 = 0x78;
+    /// The frame's two call slots, where the stubs copy the callees to
+    /// before calling through them.
+    const SLOT_CALL_CAPTURE: i32 = 0x20;
+    const SLOT_CALL_RESTORE: i32 = 0x28;
 
-    /// The callees the stubs call are read from **RIP-relative slots inside
-    /// the stub's own page**, which each side fills with its own address
-    /// (the host's `ntdll` export, the guest's trampoline) before running —
-    /// not from a register, which the capture would then report differently
-    /// on the two sides, and not from an `rsp`-relative slot: `remu64`
-    /// pushes the return address *before* it evaluates a `call r/m64`'s
-    /// memory operand (`execute_call` in
-    /// `remu64/src/engine/instructions/control_flow.rs`), so
-    /// `call qword ptr [rsp+20h]` reads `[rsp+18h]` there — an engine
-    /// defect found by the first draft of this stub (2026-09-18) and
-    /// reported rather than fixed here, `remu64/src` being outside this
-    /// task's remit.
+    /// Where each side writes the callees the stubs call: slots in the
+    /// scratch page, copied by the stub into its frame's call slots and
+    /// called with `call qword ptr [rsp+20h]` — the natural form, and the
+    /// one MSVC emits for a call through a saved pointer. Not a register,
+    /// which the capture would then report differently on the two sides.
+    /// The first draft (2026-09-18) used RIP-relative slots inside the
+    /// stub's page instead, because the engine read `[rsp+18h]` for that
+    /// call — it pushed the return address before evaluating the operand —
+    /// which `cc17316` fixed (`call [rsp+disp]` evaluates its operand
+    /// first, with a differential case); this stub is what the defect was
+    /// found by, and it calls the natural way again.
     struct CalleeSlots {
         capture: u64,
         restore: u64,
     }
 
+    impl CalleeSlots {
+        fn in_scratch(scratch: u64) -> Self {
+            CalleeSlots {
+                capture: scratch + SCRATCH_CAPTURE_FN,
+                restore: scratch + SCRATCH_RESTORE_FN,
+            }
+        }
+    }
+
+    /// Copy the callee addresses from the scratch page (`scratch_register`)
+    /// into the frame's call slots. Clobbers `rax`.
+    fn load_call_slots(
+        a: &mut CodeAssembler,
+        scratch_register: AsmRegister64,
+    ) -> Result<(), IcedError> {
+        a.mov(rax, ptr(scratch_register + SCRATCH_CAPTURE_FN as i32))?;
+        a.mov(ptr(rsp + SLOT_CALL_CAPTURE), rax)?;
+        a.mov(rax, ptr(scratch_register + SCRATCH_RESTORE_FN as i32))?;
+        a.mov(ptr(rsp + SLOT_CALL_RESTORE), rax)
+    }
+
     /// `stub(rcx = record, rdx = unused, r8 = scratch)`: build a frame,
     /// record the stack pointer the call will be made with, set every
-    /// register to a known value, call the capture slot, return. Returns
-    /// the return address the capture should report as `Rip` and the slots.
-    fn capture_stub(address: u64) -> (Vec<u8>, u64, CalleeSlots) {
+    /// register to a known value, call the capture callee through the
+    /// frame's call slot, return. Returns the return address the capture
+    /// should report as `Rip`.
+    fn capture_stub(address: u64) -> (Vec<u8>, u64) {
         let (bytes, labels) = assemble(address, |a| {
-            let mut capture_slot = a.create_label();
-            let mut restore_slot = a.create_label();
             prologue(a)?;
             a.mov(ptr(r8 + SCRATCH_RSP_AT_CALL as i32), rsp)?;
+            load_call_slots(a, r8)?;
             set_known_registers(a)?;
-            a.call(qword_ptr(capture_slot))?;
+            a.call(qword_ptr(rsp + SLOT_CALL_CAPTURE))?;
             let mut after = a.create_label();
             a.set_label(&mut after)?;
             a.nop()?;
             epilogue(a)?;
-            a.set_label(&mut capture_slot)?;
-            a.dq(&[0])?;
-            a.set_label(&mut restore_slot)?;
-            a.dq(&[0])?;
-            Ok(vec![after, capture_slot, restore_slot])
+            Ok(vec![after])
         });
-        (
-            bytes,
-            labels[0],
-            CalleeSlots {
-                capture: labels[1],
-                restore: labels[2],
-            },
-        )
+        (bytes, labels[0])
     }
 
     /// A field of a captured record, for the message that names one.
@@ -1384,14 +1402,13 @@ mod shim_oracle {
         u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap())
     }
 
-    /// The host's initial x87 control word for a thread, and the engine's:
-    /// the one byte range the capture comparison exempts. Windows starts a
-    /// 64-bit thread at `0x27f` (53-bit precision); `remu64` starts at the
-    /// architectural `0x37f` (64-bit), which `rdex` does not override — a
-    /// pre-existing gap the shim reports faithfully and this test pins on
-    /// both sides so a change on either is noticed.
+    /// The x87 control word a 64-bit Windows thread starts with, `0x27f`
+    /// (53-bit precision), which `VMContext::new` sets since wave 5 task 3.
+    /// Until then the engine started at the architectural `0x37f` and this
+    /// byte was the one range the capture comparison exempted; it is
+    /// compared like every other now, and pinned on the host first so a
+    /// host that changed is reported by name.
     const HOST_INITIAL_FCW: u16 = 0x27f;
-    const ENGINE_INITIAL_FCW: u16 = 0x37f;
 
     /// The shim's captured record is the host's, byte for byte — the flags
     /// (`CONTEXT_FULL | CONTEXT_SEGMENTS`), the segment selectors, the flags
@@ -1409,7 +1426,8 @@ mod shim_oracle {
         let stub = arena.at(CODE);
         let record = arena.at(RECORDS);
         let scratch = arena.at(RECORDS + 0x1000);
-        let (bytes, return_address, slots) = capture_stub(stub);
+        let (bytes, return_address) = capture_stub(stub);
+        let slots = CalleeSlots::in_scratch(scratch);
         put_both(&arena, &mut guest, stub, &bytes);
         fill_both(&arena, &mut guest, record, CONTEXT_SIZE, 0xcc);
         fill_both(&arena, &mut guest, scratch, 0x100, 0);
@@ -1486,8 +1504,8 @@ mod shim_oracle {
         );
         assert_eq!(
             u16_at(&ours, CONTEXT_FCW),
-            ENGINE_INITIAL_FCW,
-            "the engine's initial x87 control word, reported as it is"
+            HOST_INITIAL_FCW,
+            "the engine starts at the host's x87 control word"
         );
         assert_eq!(
             &theirs[0..0x30],
@@ -1504,21 +1522,17 @@ mod shim_oracle {
             "the host leaves everything from Reserved4 on alone"
         );
 
-        // Then the whole record, `Rsp` and the control word aside.
+        // Then the whole record, `Rsp` aside.
         assert_eq!(
             u64_at(&ours, CONTEXT_RSP),
             guest_rsp_at_call,
             "the shim's Rsp is not the caller's stack pointer at the call ({guest_rsp_at_call:#x})"
         );
-        assert_records_agree(
-            &ours,
-            &theirs,
-            &[CONTEXT_RSP..CONTEXT_RSP + 8, CONTEXT_FCW..CONTEXT_FCW + 2],
-            "RtlCaptureContext",
-        );
+        let rsp_only = std::slice::from_ref(&(CONTEXT_RSP..CONTEXT_RSP + 8));
+        assert_records_agree(&ours, &theirs, rsp_only, "RtlCaptureContext");
         eprintln!(
-            "context oracle (RtlCaptureContext): {} of {CONTEXT_SIZE} bytes agree with the host's capture (Rsp compared per side: host {host_rsp_at_call:#x}, guest {guest_rsp_at_call:#x}; FCW exempt: host {HOST_INITIAL_FCW:#x}, engine {ENGINE_INITIAL_FCW:#x}); ContextFlags {:#x}, Rip {return_address:#x}",
-            CONTEXT_SIZE - 10,
+            "context oracle (RtlCaptureContext): {} of {CONTEXT_SIZE} bytes agree with the host's capture (Rsp compared per side: host {host_rsp_at_call:#x}, guest {guest_rsp_at_call:#x}; FCW {HOST_INITIAL_FCW:#x} on both since wave 5 task 3); ContextFlags {:#x}, Rip {return_address:#x}",
+            CONTEXT_SIZE - 8,
             u32_at(&ours, CONTEXT_FLAGS)
         );
     }
@@ -1538,9 +1552,8 @@ mod shim_oracle {
     const SCRATCH_FLAGS_OVERRIDE: u64 = 0x50;
     const SCRATCH_ARRIVED: u64 = 0x60;
     /// `stub(rcx = record, rdx = unused, r8 = unused, r9 = scratch)`:
-    /// capture into `record` through the capture slot, copy it to
+    /// capture into `record` through the frame's call slot, copy it to
     /// `record + 0x1000`,
-    /// r9 = scratch)`: capture into `record`, copy it to `record + 0x1000`,
     /// plant a `Rip` inside this stub, new `Rax`, `Rbx`, `R15` and `Xmm6`
     /// values and the `ContextFlags` the test wrote at
     /// `scratch + SCRATCH_FLAGS_OVERRIDE`, put garbage in those registers,
@@ -1548,16 +1561,15 @@ mod shim_oracle {
     /// in `rax`, `rbx`, `r15`, `rsp`, `xmm6` and the flags to
     /// `scratch + SCRATCH_ARRIVED`, then returns through the frame the
     /// capture recorded. A restore that returned would hit `ud2`.
-    fn restore_stub(address: u64) -> (Vec<u8>, CalleeSlots) {
-        let (bytes, labels) = assemble(address, |a| {
-            let mut capture_slot = a.create_label();
-            let mut restore_slot = a.create_label();
+    fn restore_stub(address: u64) -> Vec<u8> {
+        let (bytes, _) = assemble(address, |a| {
             prologue(a)?;
             a.mov(ptr(rsp + SLOT_SCRATCH), r9)?;
             a.mov(ptr(rsp + SLOT_CTX), rcx)?;
             a.mov(ptr(r9 + SCRATCH_RSP_AT_CALL as i32), rsp)?;
+            load_call_slots(a, r9)?;
             set_known_registers(a)?;
-            a.call(qword_ptr(capture_slot))?;
+            a.call(qword_ptr(rsp + SLOT_CALL_CAPTURE))?;
             // Copy the record to the one that will be restored.
             a.mov(rsi, ptr(rsp + SLOT_CTX))?;
             a.lea(rdi, ptr(rsi + 0x1000))?;
@@ -1589,7 +1601,7 @@ mod shim_oracle {
             a.movq(xmm6, r11)?;
             a.mov(rcx, rdx)?;
             a.xor(edx, edx)?;
-            a.call(qword_ptr(restore_slot))?;
+            a.call(qword_ptr(rsp + SLOT_CALL_RESTORE))?;
             a.ud2()?;
             a.set_label(&mut landing)?;
             a.mov(r10, ptr(rsp + SLOT_SCRATCH))?;
@@ -1602,19 +1614,9 @@ mod shim_oracle {
             a.pop(rax)?;
             a.mov(ptr(r10 + SCRATCH_ARRIVED as i32 + 40), rax)?;
             epilogue(a)?;
-            a.set_label(&mut capture_slot)?;
-            a.dq(&[0])?;
-            a.set_label(&mut restore_slot)?;
-            a.dq(&[0])?;
-            Ok(vec![capture_slot, restore_slot])
+            Ok(vec![])
         });
-        (
-            bytes,
-            CalleeSlots {
-                capture: labels[0],
-                restore: labels[1],
-            },
-        )
+        bytes
     }
 
     /// What the landing recorded.
@@ -1648,7 +1650,8 @@ mod shim_oracle {
         let stub = arena.at(CODE);
         let record = arena.at(RECORDS);
         let scratch = arena.at(RECORDS + 0x2000);
-        let (bytes, slots) = restore_stub(stub);
+        let bytes = restore_stub(stub);
+        let slots = CalleeSlots::in_scratch(scratch);
         put_both(&arena, &mut guest, stub, &bytes);
         fill_both(&arena, &mut guest, record, 2 * CONTEXT_SIZE, 0xcc);
         fill_both(&arena, &mut guest, scratch, 0x100, 0);
@@ -1808,6 +1811,25 @@ mod shim_oracle {
     /// Six qwords: the target frame from its first push up, i.e. r15, r12,
     /// rsi, rbx, rbp as pushed, then its return address.
     const UX_FRAME_COPY: i32 = 0x90;
+    /// What `inner`'s unwind handler recorded when the unwind called it:
+    /// a hit count, the record's code and flags, the establisher frame,
+    /// the dispatcher context's `ControlPc` and `TargetIp`, and `rsp` at
+    /// entry.
+    const UX_HANDLER_HITS: i32 = 0xc0;
+    const UX_HANDLER_CODE: i32 = 0xc8;
+    const UX_HANDLER_FLAGS: i32 = 0xd0;
+    const UX_HANDLER_FRAME: i32 = 0xd8;
+    const UX_HANDLER_CONTROL_PC: i32 = 0xe0;
+    const UX_HANDLER_TARGET_IP: i32 = 0xe8;
+
+    /// What `inner`'s unwind handler answers: `ExceptionContinueSearch`,
+    /// as a language handler does on the unwind pass, or a value that is
+    /// no disposition at all.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum HandlerAnswer {
+        ContinueSearch,
+        Garbage,
+    }
 
     const OUTER_RBX: u64 = 0x0071_0000_0000_0003;
     const OUTER_RBP: u64 = 0x0071_0000_0000_0005;
@@ -1835,7 +1857,17 @@ mod shim_oracle {
     }
 
     fn build_synth_module(arena: &Arena, guest: &mut Guest, inner_flags: u8) -> SynthModule {
+        build_synth_module_with(arena, guest, inner_flags, HandlerAnswer::ContinueSearch)
+    }
+
+    fn build_synth_module_with(
+        arena: &Arena,
+        guest: &mut Guest,
+        inner_flags: u8,
+        answer: HandlerAnswer,
+    ) -> SynthModule {
         let base = arena.at(SYNTH);
+        let scratch = arena.at(RECORDS + 0x2000);
         fill_both(arena, guest, base, SYNTH_SIZE, 0);
 
         // outer(rcx = record, rdx = RtlUnwindEx, r8 = scratch): five
@@ -1940,7 +1972,33 @@ mod shim_oracle {
             Ok(vec![])
         });
         put_both(arena, guest, innermost_at, &innermost_bytes);
-        put_both(arena, guest, base + u64::from(HANDLER_STUB), &[0xc3]);
+
+        // inner's language handler, called on the unwind pass when its info
+        // carries `UNW_FLAG_UHANDLER`:
+        // `handler(rcx = record, rdx = establisher, r8 = context, r9 = dispatcher)`
+        // records what it was handed and answers `ExceptionContinueSearch`
+        // — or garbage, for the refusal case. A leaf: no frame, no entry.
+        let handler_at = base + u64::from(HANDLER_STUB);
+        let (handler_bytes, _) = assemble(handler_at, |a| {
+            a.mov(rax, scratch)?;
+            a.inc(qword_ptr(rax + UX_HANDLER_HITS))?;
+            a.mov(r10d, dword_ptr(rcx))?;
+            a.mov(ptr(rax + UX_HANDLER_CODE), r10)?;
+            a.mov(r10d, dword_ptr(rcx + 4))?;
+            a.mov(ptr(rax + UX_HANDLER_FLAGS), r10)?;
+            a.mov(ptr(rax + UX_HANDLER_FRAME), rdx)?;
+            a.mov(r10, ptr(r9))?;
+            a.mov(ptr(rax + UX_HANDLER_CONTROL_PC), r10)?;
+            a.mov(r10, ptr(r9 + 0x20))?;
+            a.mov(ptr(rax + UX_HANDLER_TARGET_IP), r10)?;
+            match answer {
+                HandlerAnswer::ContinueSearch => a.mov(eax, 1)?,
+                HandlerAnswer::Garbage => a.mov(rax, 0x0BAD_0BAD_0000_0007u64)?,
+            }
+            a.ret()?;
+            Ok(vec![])
+        });
+        put_both(arena, guest, handler_at, &handler_bytes);
 
         // The unwind infos, last code first as the file stores them.
         let outer_info = fx::unwind_info(
@@ -2210,121 +2268,298 @@ mod shim_oracle {
         );
     }
 
-    /// The refusals the walk makes, each by name: a frame with an unwind
-    /// handler (task 3's to flip), a `NULL` target (an exit unwind), a
-    /// target the walk passes, a walk that runs off a stack, and one that
-    /// exceeds the frame cap. Guest-only — the host raises for these, which
-    /// a native call cannot catch — but the module is the one the host
-    /// unwound above.
+    /// Three frames deep with `inner`'s info carrying `UNW_FLAG_UHANDLER`:
+    /// the unwind calls its language handler on the way to the target —
+    /// once, with a `STATUS_UNWIND` record built for the `NULL` one the
+    /// caller passed, `EXCEPTION_UNWINDING` in its flags, `inner`'s
+    /// establisher frame, and a dispatcher context whose `ControlPc` is the
+    /// return address into `inner` and whose `TargetIp` is the target — and
+    /// lands as before. Measured 2026-09-18 on both sides; until wave 5
+    /// task 3 the shim refused such a frame by name, and this is the pin
+    /// that refusal became. With `UNW_FLAG_EHANDLER` alone the handler is
+    /// not called on the unwind pass, on either side.
+    #[test]
+    fn an_unwind_through_a_frame_with_an_unwind_handler_calls_it_as_the_host_does() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        for (index, flags, expected_hits) in [
+            (20u64, fx::UNW_FLAG_UHANDLER, 1u64),
+            (21, fx::UNW_FLAG_EHANDLER | fx::UNW_FLAG_UHANDLER, 1),
+            (22, fx::UNW_FLAG_EHANDLER, 0),
+        ] {
+            let arena = Arena::new(index);
+            let mut guest = Guest::bare(&arena);
+            let module = build_synth_module(&arena, &mut guest, flags);
+            let record = arena.at(RECORDS);
+            let scratch = arena.at(RECORDS + 0x2000);
+            fill_both(&arena, &mut guest, record, CONTEXT_SIZE, 0xcc);
+            fill_both(&arena, &mut guest, scratch + UX_ARRIVED as u64, 48, 0xcc);
+            let outer = module.base + u64::from(OUTER);
+            let inner_return = {
+                // The return address into `inner`: the byte after its
+                // `call rax` — four one-byte pushes, a four-byte `sub rsp`,
+                // four ten-byte `mov reg, imm64`s of the garbage, a ten-byte
+                // `mov rax, imm64` and the two-byte `call rax`.
+                let inner_at = module.base + u64::from(INNER);
+                inner_at + 4 + 4 + 4 * 10 + 10 + 2
+            };
+
+            let host_unwind_ex = ntdll_export(c"RtlUnwindEx");
+            // SAFETY: as in the no-handler case; the handler is a leaf that
+            // writes only into the scratch page.
+            let outer_fn: win32::Stub = unsafe { std::mem::transmute(outer) };
+            // SAFETY: as above.
+            unsafe { outer_fn(record, host_unwind_ex, scratch, 0) };
+            let host_target_frame = arena.host_u64(scratch + UX_TARGET_FRAME as u64);
+            let theirs = landing(
+                &arena.host_read(scratch + UX_ARRIVED as u64, 48),
+                host_target_frame,
+            );
+            let host_handler = arena.host_read(scratch + UX_HANDLER_HITS as u64, 48);
+
+            let unwind_ex = guest.trampoline("RtlUnwindEx");
+            guest
+                .run(
+                    outer,
+                    vec![
+                        ArgumentType::Pointer(record),
+                        ArgumentType::Integer(unwind_ex),
+                        ArgumentType::Pointer(scratch),
+                        ArgumentType::Integer(0),
+                    ],
+                )
+                .unwrap_or_else(|error| {
+                    panic!("the RtlUnwindEx shim failed (inner flags {flags:#x}): {error}")
+                });
+            let guest_target_frame = guest.u64(scratch + UX_TARGET_FRAME as u64);
+            let ours = landing(
+                &guest.read(scratch + UX_ARRIVED as u64, 48),
+                guest_target_frame,
+            );
+            let guest_handler = guest.read(scratch + UX_HANDLER_HITS as u64, 48);
+
+            assert_eq!(
+                ours, theirs,
+                "inner flags {flags:#x}: where the shim landed (left) is not where the host landed (right)"
+            );
+            assert_eq!(
+                u64_at(&host_handler, 0),
+                expected_hits,
+                "inner flags {flags:#x}: the host called the unwind handler this many times"
+            );
+            assert_eq!(
+                u64_at(&guest_handler, 0),
+                expected_hits,
+                "inner flags {flags:#x}: the shim called the unwind handler this many times"
+            );
+            if expected_hits == 0 {
+                eprintln!(
+                    "context oracle (RtlUnwindEx, inner flags {flags:#x}): the handler is not called on the unwind pass, on either side"
+                );
+                continue;
+            }
+            // The record and dispatcher context the handler was handed,
+            // pinned on the host first.
+            assert_eq!(
+                u64_at(&host_handler, 8) as u32,
+                0xC000_0027,
+                "the host builds a STATUS_UNWIND record for a NULL ExceptionRecord"
+            );
+            assert_eq!(
+                u64_at(&host_handler, 16) as u32,
+                0x2,
+                "the host's record carries EXCEPTION_UNWINDING alone for a non-target frame"
+            );
+            assert_eq!(
+                u64_at(&host_handler, 32),
+                inner_return,
+                "the host's DispatcherContext.ControlPc is the return address into inner"
+            );
+            let target_ip = arena.host_u64(scratch + UX_TARGET_IP as u64);
+            assert_eq!(
+                u64_at(&host_handler, 40),
+                target_ip,
+                "the host's DispatcherContext.TargetIp is the target"
+            );
+            // inner's frame: four pushes and 0x38 below its return address,
+            // which sits one slot below the target frame's 0x40 locals…
+            // stated as an offset from the target frame, the same on both
+            // sides by construction.
+            let host_frame = u64_at(&host_handler, 24).wrapping_sub(host_target_frame);
+            let guest_frame = u64_at(&guest_handler, 24).wrapping_sub(guest_target_frame);
+            assert_eq!(
+                host_frame,
+                (-(8i64 + 4 * 8 + 0x38)) as u64,
+                "the host's establisher frame for inner is inner's rsp after its prologue"
+            );
+            for (offset, what) in [
+                (8, "ExceptionCode"),
+                (16, "ExceptionFlags"),
+                (32, "DispatcherContext.ControlPc"),
+                (40, "DispatcherContext.TargetIp"),
+            ] {
+                assert_eq!(
+                    u64_at(&guest_handler, offset),
+                    u64_at(&host_handler, offset),
+                    "inner flags {flags:#x}: the shim's handler saw a different {what} (left) from the host's (right)"
+                );
+            }
+            assert_eq!(
+                guest_frame, host_frame,
+                "the shim's establisher frame for inner (left, relative to the target frame) is not the host's (right)"
+            );
+            eprintln!(
+                "context oracle (RtlUnwindEx, inner flags {flags:#x}): the unwind handler was called once on both sides with STATUS_UNWIND, flags {:#x}, ControlPc {inner_return:#x}, TargetIp {target_ip:#x}, establisher target-{host_frame:#x}; landed with {ours:x?} on both",
+                u64_at(&host_handler, 16),
+                host_frame = host_frame.wrapping_neg()
+            );
+        }
+    }
+
+    /// The refusals the walk makes, each by name: an unwind handler that
+    /// answers no disposition (`STATUS_INVALID_DISPOSITION` on the host), a
+    /// `NULL` target (an exit unwind), a target the walk passes, a walk
+    /// that runs off a stack, and one that exceeds the frame cap.
+    /// Guest-only — the host raises for these, which a native call cannot
+    /// catch — but the module is the one the host unwound above.
     #[test]
     fn the_walk_refuses_what_it_cannot_unwind_by_name() {
         if !super::host_can_run_the_oracle() {
             return;
         }
-        let refusal =
-            |index: u64, inner_flags: u8, target_frame: Option<u64>, tiny_stack: bool| -> String {
-                let arena = Arena::new(index);
-                let mut guest = Guest::bare(&arena);
-                let module = build_synth_module(&arena, &mut guest, inner_flags);
-                let record = arena.at(RECORDS);
-                let scratch = arena.at(RECORDS + 0x2000);
-                guest.fill(record, CONTEXT_SIZE, 0xcc);
-                let outer = module.base + u64::from(OUTER);
-                // The builder's `outer` names its own frame as the target; a
-                // case that wants another target gets an `outer` that stores
-                // that constant instead and never expects to be landed in.
-                if let Some(target) = target_frame {
-                    let (bytes, _) = assemble(outer, |a| {
-                        a.push(rbp)?;
-                        a.push(rbx)?;
-                        a.push(rsi)?;
-                        a.push(r12)?;
-                        a.push(r15)?;
-                        a.sub(rsp, 0x40)?;
-                        a.mov(ptr(r8 + UX_UNWIND_EX), rdx)?;
-                        a.mov(ptr(r8 + UX_RECORD), rcx)?;
-                        a.mov(rax, target)?;
-                        a.mov(ptr(r8 + UX_TARGET_FRAME), rax)?;
-                        a.mov(r15, r8)?;
-                        a.mov(rax, module.base + u64::from(INNER))?;
-                        a.call(rax)?;
-                        a.ud2()?;
-                        a.add(rsp, 0x40)?;
-                        a.pop(r15)?;
-                        a.pop(r12)?;
-                        a.pop(rsi)?;
-                        a.pop(rbx)?;
-                        a.pop(rbp)?;
-                        a.ret()?;
-                        Ok(vec![])
-                    });
-                    guest.put(outer, &bytes);
-                }
-                if tiny_stack {
-                    // A page with nothing mapped above it: the chain runs there
-                    // and a walk past `outer`'s return address leaves it.
-                    let top = arena.at(TINY_STACK) + 0x1000;
-                    guest
-                        .executor
-                        .vm_context
-                        .engine
-                        .memory
-                        .unmap(top, 0x1000)
-                        .unwrap();
-                    guest
-                        .executor
-                        .vm_context
-                        .engine
-                        .reg_write(Register::RSP, top - 0x40);
-                }
-                let unwind_ex = guest.trampoline("RtlUnwindEx");
-                guest
-                    .run(
-                        outer,
-                        vec![
-                            ArgumentType::Pointer(record),
-                            ArgumentType::Integer(unwind_ex),
-                            ArgumentType::Pointer(scratch),
-                            ArgumentType::Integer(0),
-                        ],
-                    )
-                    .expect_err("the walk must fail the run")
+        // `ret_chain`: how many slots above `outer`'s frame — its own
+        // return address first — are overwritten with the address of a
+        // bare `ret`, so the walk past `outer` meets leaf frames rather
+        // than the executor's return sentinel, at which the walk now stops
+        // by name (task 3). A chain longer than the cap is the cap's case;
+        // a short one on a stack with nothing mapped above it is the
+        // off-the-stack case.
+        let refusal = |index: u64,
+                       inner_flags: u8,
+                       target_frame: Option<u64>,
+                       tiny_stack: bool,
+                       ret_chain: u32|
+         -> String {
+            let arena = Arena::new(index);
+            let mut guest = Guest::bare(&arena);
+            let answer = if inner_flags == 0 {
+                HandlerAnswer::ContinueSearch
+            } else {
+                HandlerAnswer::Garbage
             };
+            let module = build_synth_module_with(&arena, &mut guest, inner_flags, answer);
+            let record = arena.at(RECORDS);
+            let scratch = arena.at(RECORDS + 0x2000);
+            guest.fill(record, CONTEXT_SIZE, 0xcc);
+            let outer = module.base + u64::from(OUTER);
+            // A bare `ret`, for the leaf chain.
+            let ret_stub = module.base + u64::from(HANDLER_STUB) + 0x80;
+            guest.put(ret_stub, &[0xc3]);
+            // The builder's `outer` names its own frame as the target; a
+            // case that wants another target gets an `outer` that stores
+            // that constant instead and never expects to be landed in.
+            if let Some(target) = target_frame {
+                let (bytes, _) = assemble(outer, |a| {
+                    a.push(rbp)?;
+                    a.push(rbx)?;
+                    a.push(rsi)?;
+                    a.push(r12)?;
+                    a.push(r15)?;
+                    a.sub(rsp, 0x40)?;
+                    a.mov(ptr(r8 + UX_UNWIND_EX), rdx)?;
+                    a.mov(ptr(r8 + UX_RECORD), rcx)?;
+                    a.mov(rax, target)?;
+                    a.mov(ptr(r8 + UX_TARGET_FRAME), rax)?;
+                    if ret_chain > 0 {
+                        // Overwrite the return address and the slots above
+                        // it with the `ret` stub.
+                        a.lea(rdi, ptr(rsp + 0x40 + 5 * 8))?;
+                        a.mov(rax, ret_stub)?;
+                        a.mov(ecx, ret_chain)?;
+                        a.rep().stosq()?;
+                    }
+                    a.mov(r15, r8)?;
+                    a.mov(rax, module.base + u64::from(INNER))?;
+                    a.call(rax)?;
+                    a.ud2()?;
+                    a.add(rsp, 0x40)?;
+                    a.pop(r15)?;
+                    a.pop(r12)?;
+                    a.pop(rsi)?;
+                    a.pop(rbx)?;
+                    a.pop(rbp)?;
+                    a.ret()?;
+                    Ok(vec![])
+                });
+                guest.put(outer, &bytes);
+            }
+            if tiny_stack {
+                // A page with nothing mapped above it: the chain runs there
+                // and a walk past `outer`'s return address leaves it.
+                let top = arena.at(TINY_STACK) + 0x1000;
+                guest
+                    .executor
+                    .vm_context
+                    .engine
+                    .memory
+                    .unmap(top, 0x1000)
+                    .unwrap();
+                guest
+                    .executor
+                    .vm_context
+                    .engine
+                    .reg_write(Register::RSP, top - 0x40);
+            }
+            let unwind_ex = guest.trampoline("RtlUnwindEx");
+            guest
+                .run(
+                    outer,
+                    vec![
+                        ArgumentType::Pointer(record),
+                        ArgumentType::Integer(unwind_ex),
+                        ArgumentType::Pointer(scratch),
+                        ArgumentType::Integer(0),
+                    ],
+                )
+                .expect_err("the walk must fail the run")
+        };
 
-        let handler = refusal(4, fx::UNW_FLAG_UHANDLER, None, false);
+        let handler = refusal(4, fx::UNW_FLAG_UHANDLER, None, false, 0);
         for needle in [
             "RtlUnwindEx",
+            "the unwind handler at",
             "frame 1",
-            "has an unwind handler",
-            "not yet dispatched (wave 5 task 3)",
+            "answered 0x7",
+            "STATUS_INVALID_DISPOSITION",
         ] {
             assert!(
                 handler.contains(needle),
-                "the handler refusal must say `{needle}`; it says: {handler}"
+                "the invalid-disposition refusal must say `{needle}`; it says: {handler}"
             );
         }
-        let exit = refusal(5, 0, Some(0), false);
+        let exit = refusal(5, 0, Some(0), false, 0);
         for needle in ["RtlUnwindEx", "TargetFrame is NULL", "exit unwind"] {
             assert!(
                 exit.contains(needle),
                 "the exit-unwind refusal must say `{needle}`; it says: {exit}"
             );
         }
-        let passed = refusal(6, 0, Some(8), false);
+        let passed = refusal(6, 0, Some(8), false, 0);
         for needle in ["RtlUnwindEx", "frame 0", "passed the target"] {
             assert!(
                 passed.contains(needle),
                 "the passed-target refusal must say `{needle}`; it says: {passed}"
             );
         }
-        let off = refusal(7, 0, Some(0x7fff_ffff_fff0), true);
+        let off = refusal(7, 0, Some(0x7fff_ffff_fff0), true, 4);
         for needle in ["RtlUnwindEx", "ran off the stack", "leaf"] {
             assert!(
                 off.contains(needle),
                 "the off-the-stack refusal must say `{needle}`; it says: {off}"
             );
         }
-        let capped = refusal(8, 0, Some(0x7fff_ffff_fff0), false);
+        let capped = refusal(8, 0, Some(0x7fff_ffff_fff0), false, 100);
         for needle in ["RtlUnwindEx", "walked 64 frames", "not on this stack"] {
             assert!(
                 capped.contains(needle),
@@ -2332,7 +2567,7 @@ mod shim_oracle {
             );
         }
         eprintln!(
-            "context oracle (RtlUnwindEx refusals): handler, exit unwind, passed target, off the stack and the 64-frame cap are each refused by name"
+            "context oracle (RtlUnwindEx refusals): an invalid disposition, exit unwind, passed target, off the stack and the 64-frame cap are each refused by name"
         );
     }
 

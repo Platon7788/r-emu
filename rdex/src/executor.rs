@@ -477,7 +477,7 @@ impl<'a> FunctionExecutor<'a> {
             hooks = hooks.with_environment(environment);
         }
 
-        ExecutionController::execute_with_hooks(
+        ExecutionController::execute_guest(
             &mut self.vm_context.engine,
             function_address,
             return_address,
@@ -556,7 +556,7 @@ impl<'a> FunctionExecutor<'a> {
             hooks = hooks.with_environment(environment);
         }
 
-        ExecutionController::execute_with_hooks(
+        ExecutionController::execute_guest(
             &mut self.vm_context.engine,
             function_address,
             return_address,

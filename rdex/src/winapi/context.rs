@@ -2,7 +2,10 @@
 //! and written into guest memory for the four shims of [`super::unwind`]
 //! that take one: `RtlCaptureContext` writes one, `RtlRestoreContext` loads
 //! one, `RtlVirtualUnwind` rewrites the registers of one, `RtlUnwindEx` uses
-//! one as its working record.
+//! one as its working record — and, since hardening wave 5 task 3, for the
+//! exception dispatcher in [`super::exceptions`], which writes the context
+//! at the fault into guest memory for every handler it calls and loads it
+//! back when one says continue.
 //!
 //! # The layout
 //!
@@ -195,6 +198,46 @@ pub fn write_registers(
 /// else is the engine's: the module docs list what is written and what is
 /// left alone, both measured.
 pub fn write_captured(engine: &mut GuestEngine, address: u64, rip: u64, rsp: u64) -> Result<()> {
+    let mut registers = capture(engine)?;
+    registers.rip = rip;
+    registers.gpr[GPR_RSP] = rsp;
+    write_full(engine, address, &registers, CAPTURED_CONTEXT_FLAGS)
+}
+
+/// Index of RSP in [`ThreadContext::gpr`].
+const GPR_RSP: usize = 4;
+
+/// The engine's registers as a [`ThreadContext`]: every GPR, `Rip`, the
+/// flags, `MxCsr` and the sixteen XMMs as the engine holds them right now.
+/// What `RtlCaptureContext` would capture with `Rip` and `Rsp` left as they
+/// are, and what the exception dispatcher hands a handler as the context at
+/// the fault once `Rip` is put back on the faulting instruction.
+pub fn capture(engine: &GuestEngine) -> Result<ThreadContext> {
+    let mut context = ThreadContext::new_x64(0, 0);
+    for (slot, reg) in context.gpr.iter_mut().zip(GPR_ENCODING_ORDER) {
+        *slot = engine.try_reg_read(reg)?;
+    }
+    context.rip = engine.try_reg_read(Register::RIP)?;
+    context.rflags = engine.cpu.rflags.bits();
+    context.mxcsr = engine.cpu.mxcsr;
+    for (slot, reg) in context.xmm.iter_mut().zip(XMM_REGISTERS) {
+        *slot = engine.try_xmm_read(reg)?;
+    }
+    Ok(context)
+}
+
+/// Write the capture's set of fields — the module docs' list — with the
+/// GPRs, `Rip`, the flags, `MxCsr` and the XMMs taken from `registers` and
+/// `ContextFlags` set to `flags`; the segment selectors and the x87 half of
+/// the FXSAVE image come from the engine, which holds the only copy of
+/// either. The exception dispatcher writes the context at a fault with
+/// this, from the registers it captured when the fault was raised.
+pub fn write_full(
+    engine: &mut GuestEngine,
+    address: u64,
+    registers: &ThreadContext,
+    flags: u32,
+) -> Result<()> {
     let at = |offset: u64| -> Result<u64> {
         address.checked_add(offset).ok_or_else(|| {
             remu64::EmulatorError::HookError(format!(
@@ -202,21 +245,15 @@ pub fn write_captured(engine: &mut GuestEngine, address: u64, rip: u64, rsp: u64
             ))
         })
     };
-    let mut gpr = [0u64; 16];
-    for (slot, reg) in gpr.iter_mut().zip(GPR_ENCODING_ORDER) {
-        *slot = engine.try_reg_read(reg)?;
-    }
-    gpr[4] = rsp;
+    let gpr = registers.gpr;
+    let rip = registers.rip;
     let mut segments = [0u16; 6];
     for (slot, reg) in segments.iter_mut().zip(SEGMENT_REGISTERS) {
         *slot = engine.try_reg_read(reg)? as u16;
     }
-    let rflags = engine.cpu.rflags.bits() as u32;
-    let mxcsr = engine.cpu.mxcsr;
-    let mut xmm = [0u128; 16];
-    for (slot, reg) in xmm.iter_mut().zip(XMM_REGISTERS) {
-        *slot = engine.try_xmm_read(reg)?;
-    }
+    let rflags = registers.rflags as u32;
+    let mxcsr = registers.mxcsr;
+    let xmm = registers.xmm;
     // The FXSAVE image's x87 half, as `remu64`'s own FXSAVE writes it: FCW,
     // FSW with TOP folded in, the abridged tag (one bit per physical
     // register, set when its two-bit tag is not "empty"), FOP/FIP/FDP zero,
@@ -232,15 +269,17 @@ pub fn write_captured(engine: &mut GuestEngine, address: u64, rip: u64, rsp: u64
     flt_save[0..2].copy_from_slice(&fpu.control_word.to_le_bytes());
     flt_save[2..4].copy_from_slice(&fpu.status_word_with_top().to_le_bytes());
     flt_save[4] = abridged_tag;
-    flt_save[0x18..0x1c].copy_from_slice(&mxcsr.to_le_bytes());
-    flt_save[0x1c..0x20].copy_from_slice(&MXCSR_MASK.to_le_bytes());
+    let mxcsr_at = (CONTEXT_FLT_SAVE_MXCSR - CONTEXT_FLT_SAVE) as usize;
+    let mask_at = (CONTEXT_FLT_SAVE_MXCSR_MASK - CONTEXT_FLT_SAVE) as usize;
+    flt_save[mxcsr_at..mxcsr_at + 4].copy_from_slice(&mxcsr.to_le_bytes());
+    flt_save[mask_at..mask_at + 4].copy_from_slice(&MXCSR_MASK.to_le_bytes());
     let mut st = [[0u8; 16]; 8];
     for (index, slot) in st.iter_mut().enumerate() {
         slot[..10].copy_from_slice(&fpu.read_st(index as u8).to_bytes());
     }
 
     let memory = &mut engine.memory;
-    memory.write_u32(at(CONTEXT_FLAGS)?, CAPTURED_CONTEXT_FLAGS)?;
+    memory.write_u32(at(CONTEXT_FLAGS)?, flags)?;
     memory.write_u32(at(CONTEXT_MXCSR)?, mxcsr)?;
     for (index, selector) in segments.iter().enumerate() {
         memory.write_u16(at(CONTEXT_SEG_CS + index as u64 * 2)?, *selector)?;

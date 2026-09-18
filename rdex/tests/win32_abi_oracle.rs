@@ -524,13 +524,11 @@ mod counts {
         // whole test green.
         assert!(
             confirmed_stdcall >= 128,
-            "only {confirmed_stdcall} __stdcall counts were confirmed against the host; the \
-             crate registers 139 (measured 2026-09-18; RtlCaptureContext among them since wave 5 task 2)"
+            "only {confirmed_stdcall} __stdcall counts were confirmed against the host; the crate registers 144 (measured 2026-09-18; RtlCaptureContext among them since wave 5 task 2, the five exception-dispatch rows since task 3)"
         );
         assert!(
             confirmed_cdecl >= 33,
-            "only {confirmed_cdecl} __cdecl classifications were confirmed against the host; the \
-             crate registers 36 (RtlRestoreContext among them since wave 5 task 2)"
+            "only {confirmed_cdecl} __cdecl classifications were confirmed against the host; the crate registers 36 (RtlRestoreContext among them since wave 5 task 2)"
         );
         // Pinned rather than floored: a 64-bit-only row is a claim that no
         // 32-bit callee exists, and a second one is a second such claim that
@@ -541,10 +539,15 @@ mod counts {
         // `RtlCaptureContext` and `RtlRestoreContext`, are *not* 64-bit
         // only: the x86 `ntdll.lib` carries `_RtlCaptureContext@4` and an
         // undecorated `_RtlRestoreContext`, so those rows are `stdcall(1)`
-        // and `Cdecl` and are counted with their kinds above.
+        // and `Cdecl` and are counted with their kinds above. **Four** since
+        // wave 5 task 3 the same day: `__C_specific_handler`, the x64
+        // language handler, which no x86 import library carries (x86 SEH
+        // is `_except_handler3`/`_except_handler4`, a different contract);
+        // the other five names task 3 registered are in the x86 libraries
+        // with the counts their rows carry and are confirmed above.
         assert_eq!(
-            confirmed_x64_only, 3,
-            "{confirmed_x64_only} 64-bit-only registrations were confirmed absent from the x86 import libraries; the crate registers exactly three (RtlLookupFunctionEntry, RtlVirtualUnwind, RtlUnwindEx)"
+            confirmed_x64_only, 4,
+            "{confirmed_x64_only} 64-bit-only registrations were confirmed absent from the x86 import libraries; the crate registers exactly four (RtlLookupFunctionEntry, RtlVirtualUnwind, RtlUnwindEx, __C_specific_handler)"
         );
 
         eprintln!(

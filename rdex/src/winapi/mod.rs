@@ -101,7 +101,10 @@
 //!   `EXCEPTION_CONTINUE_SEARCH` without the call tells a guest its handler
 //!   declined when it was never asked. Same shape as `InitOnceExecuteOnce`
 //!   above, and it needs the same mechanism — re-entering the emulator from
-//!   inside a handler — before either can be honest.
+//!   inside a handler — before either can be honest. **That mechanism exists
+//!   since hardening wave 5 task 3** ([`exceptions`]'s guest calls), and
+//!   both names are implemented: the filter is called, and the exception
+//!   dispatcher calls it as the last resort for a fault nothing else took.
 //! * **The `Rtl*UnicodeString` family — `RtlInitUnicodeString` ranks 26 by
 //!   depth (1,732), marginal gain 4; the eleven-name family together, 14.**
 //!   This reproduces the finding the previous wave made, on a different
@@ -192,21 +195,41 @@
 //! with the host's `RtlVirtualUnwind` frame for frame on 6,417 shipped
 //! functions — and then, in task 2, made it guest-visible: [`unwind`] now
 //! carries `RtlVirtualUnwind`, `RtlCaptureContext`, `RtlRestoreContext` and
-//! `RtlUnwindEx` for frames without an unwind handler, each compared with the
-//! host's own in `tests/unwind_host_oracle.rs`. A frame *with* a handler still
-//! fails the run by name until task 3 dispatches it, and `_CxxThrowException`
-//! is still refused: nothing here calls a guest handler yet. Two of those four
-//! are the first shims that do **not return to their caller** — a restore or
-//! an unwind continues the run at the context it loaded — and
-//! [`ApiCall::resume_at`] is the one door for that; `Invoked` is how
-//! `WindowsEnvironment::service_trampoline` learns not to perform the `ret`
-//! the guest never executed.
+//! `RtlUnwindEx`, each compared with the host's own in
+//! `tests/unwind_host_oracle.rs`. Two of those four are the first shims that
+//! do **not return to their caller** — a restore or an unwind continues the
+//! run at the context it loaded — and [`ApiCall::resume_at`] is the one door
+//! for that; `Invoked` is how `WindowsEnvironment::service_trampoline` learns
+//! not to perform the `ret` the guest never executed.
+//!
+//! # The wave that delivered a fault to the guest
+//!
+//! Task 3 of the same wave built the exception dispatcher, [`exceptions`]:
+//! a fault the engine raises is translated to the `EXCEPTION_RECORD` the
+//! host builds for the same instruction and offered to the guest's vectored
+//! handlers, the language handler of every frame the unwinder walks
+//! (`__C_specific_handler` is this crate's own shim, implementing the
+//! `SCOPE_TABLE_AMD64` search), and the unhandled-exception filter — with
+//! every handler run as a **nested emulation on the same engine**, under the
+//! same hooks as the code that faulted. That nested run is the mechanism
+//! `InitOnceExecuteOnce` and `UnhandledExceptionFilter` were refused for
+//! want of, above; the second is implemented now, and `RtlUnwindEx` calls
+//! the unwind handlers of the frames it passes. The four shims that call
+//! guest code — `__C_specific_handler`, `RtlUnwindEx`, `RaiseException`,
+//! `UnhandledExceptionFilter` — cannot run as boxed handlers, because a
+//! nested run needs the whole environment; [`WindowsEnvironment`]'s `invoke`
+//! routes them to methods by name. The oracle is Windows itself,
+//! `tests/seh_host_oracle.rs`: the same hand-assembled bytes, registered
+//! with `RtlAddFunctionTable`, dispatched natively and under the emulator.
+//! `_CxxThrowException` stays refused: C++ EH's `FuncInfo` tables are a
+//! different language handler.
 
 pub mod clock;
 pub mod context;
 pub mod crt;
 pub mod environment;
 pub mod etw;
+pub mod exceptions;
 pub mod fls;
 pub mod heap;
 pub mod last_error;
@@ -243,6 +266,11 @@ pub use environment::{
     CURRENT_PROCESS_HANDLE, CURRENT_THREAD_HANDLE, FEATURES, NUMBER_OF_PROCESSORS, SYSTEM_INFO_SIZE,
 };
 pub use etw::{ERROR_WMI_INSTANCE_NOT_FOUND, EtwProviders, FIRST_REGISTRATION_HANDLE};
+pub use exceptions::{
+    Dispatch, ExceptionRecord, ExceptionState, Frame, GuestHooks, Landing, MAX_GUEST_CALL_DEPTH,
+    UnhandledException,
+};
+use exceptions::{Invoked, NoRest, REENTRANT_NAMES, Reentrant};
 pub use fls::{FLS_OUT_OF_INDEXES, FlsSlots};
 pub use heap::{
     DEFAULT_HEAP_BASE, DEFAULT_HEAP_SIZE, HEAP_REALLOC_IN_PLACE_ONLY, HEAP_ZERO_MEMORY,
@@ -292,6 +320,10 @@ const FAST_FAIL_INTERRUPT: u64 = 0x29;
 /// anti-debug uses it. With no debugger attached — and there is none here —
 /// it raises an unhandled `STATUS_BREAKPOINT` and the process dies.
 const DEBUG_SERVICE_INTERRUPT: u64 = 0x2D;
+
+/// `INT3` — the breakpoint trap, `STATUS_BREAKPOINT` to a guest with no
+/// debugger attached. See [`exceptions`].
+const BREAKPOINT_INTERRUPT: u64 = 3;
 
 /// Interrupts that mean the process deliberately ended, with what to call each.
 ///
@@ -391,6 +423,11 @@ pub struct WinEnvState {
     /// host's order. Empty for a PE process, which has no such tables; a
     /// dump's come out of its `FunctionTableStream` (13).
     pub dynamic_function_tables: Vec<DynamicFunctionTable>,
+    /// The exception dispatcher's state: the vectored handlers, the
+    /// unhandled-exception filter, a landing for the loop of the run it
+    /// belongs to, the last unhandled record, and the guest-call depth. See
+    /// [`exceptions`].
+    pub exceptions: ExceptionState,
 }
 
 impl WinEnvState {
@@ -543,20 +580,6 @@ pub struct ApiCall<'a> {
     /// context and the run continues there, so the trampoline must not
     /// perform the return the guest never executed.
     resumed: bool,
-}
-
-/// How a handler ended, as `WindowsEnvironment::invoke` reports it to the
-/// trampoline: with a value for the return register and a `ret` still to be
-/// performed, or resumed at a context the handler loaded — `RtlRestoreContext`
-/// and `RtlUnwindEx` — where writing RAX, RSP and RIP afterwards would undo
-/// exactly the thing the call was for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Invoked {
-    /// The handler's return value; the trampoline returns to the caller.
-    Returned(u64),
-    /// The handler called [`ApiCall::resume_at`]; the engine already holds
-    /// the state to continue from.
-    Resumed,
 }
 
 impl<'a> ApiCall<'a> {
@@ -809,6 +832,7 @@ impl WindowsEnvironment {
                 unwind_tables: UnwindTables::new(),
                 resource_languages: EMULATED_RESOURCE_LANGUAGES,
                 dynamic_function_tables: Vec::new(),
+                exceptions: ExceptionState::default(),
             },
             layout: AddressSpaceLayout::for_architecture(ProcessArchitecture::X64)
                 .expect("the x64 layout is validated by rdex's own tests"),
@@ -1121,24 +1145,79 @@ impl WindowsEnvironment {
     /// address it was at — RIP has already been advanced past it by the time a
     /// hook runs.
     ///
-    /// An `INT` that is none of those is left alone, which is what remu64 did
-    /// before this layer existed: a stray `INT3` in dumped code is a debugger
-    /// breakpoint, not a kernel transition, and turning it into a hard error
-    /// would break tracing workflows that predate this task. The exceptions are
-    /// `INT 0x29` (`__fastfail`) and `INT 0x2D` (the kernel debug service),
-    /// which are not requests for a service but the thread's last instruction,
-    /// and so end the run naming themselves.
+    /// An `INT3` outside the trampoline page is `STATUS_BREAKPOINT`, raised
+    /// to the guest's own handlers by the exception dispatcher
+    /// ([`exceptions`]) — with no debugger attached, that is what Windows
+    /// does with it, and a guest that installs a vectored handler and
+    /// executes `int3` to see whether one is attached gets the answer it
+    /// would get there. Before the dispatcher existed a stray `INT3` was
+    /// left alone as "a debugger breakpoint"; now one nothing handles ends
+    /// the run naming itself, as the process would have ended. A caller
+    /// that wants the old no-op — tracing a dump littered with a debugger's
+    /// breakpoints — asks for it with [`keep_int3_as_no_op`](Self::keep_int3_as_no_op).
+    /// `INT 0x29` (`__fastfail`) and `INT 0x2D` (the kernel debug service)
+    /// are not requests for a service but the thread's last instruction,
+    /// and end the run naming themselves. Any other `INT` is left alone.
+    ///
+    /// The guest calls the dispatcher makes run with no hooks besides this
+    /// environment's; [`on_interrupt_with`](Self::on_interrupt_with) is the
+    /// form that carries the run's own.
     pub fn on_interrupt(
         &mut self,
         engine: &mut GuestEngine,
         interrupt: u64,
         size: usize,
     ) -> Result<()> {
+        self.on_interrupt_with(engine, interrupt, size, &mut NoRest)
+    }
+
+    /// [`on_interrupt`](Self::on_interrupt), with the run's other hooks
+    /// (tracing, the zero-page filler, the PEB refusal) for the guest
+    /// calls a handler-calling shim makes — `__C_specific_handler`'s
+    /// filters, `RtlUnwindEx`'s unwind handlers, `UnhandledExceptionFilter`'s
+    /// filter — so a handler runs under the same rules as the code that
+    /// raised the exception.
+    pub fn on_interrupt_with(
+        &mut self,
+        engine: &mut GuestEngine,
+        interrupt: u64,
+        size: usize,
+        rest: &mut GuestHooks<'_>,
+    ) -> Result<()> {
         let rip = engine.try_reg_read(Register::RIP)?;
         let site = rip.wrapping_sub(size as u64);
 
         if self.state.trampolines.contains(site) {
-            return self.service_trampoline(engine, site);
+            return self.service_trampoline(engine, site, rest);
+        }
+
+        if interrupt == BREAKPOINT_INTERRUPT {
+            // `STATUS_BREAKPOINT`: `ExceptionAddress` on the `int3` **and
+            // the context's `Rip` on it too** — the kernel takes the trap's
+            // return address back by one, so a handler that advances `Rip`
+            // by one lands on the byte after the `int3`. Measured against
+            // the host's record 2026-09-18 (`tests/seh_host_oracle.rs`);
+            // the controller's brief had `Rip` past the `int3`, and the
+            // host overruled it. One parameter, `BREAKPOINT_BREAK` (0):
+            // the kernel's `KiBreakpointTrap` sets `NumberParameters = 1`
+            // (measured). Dispatched here, inside the hook — a run rdex owns
+            // reports an unhandled one typed through `run_guest`, a plain
+            // `execute_with_hooks` run as this hook's error — unless the
+            // caller asked for the pre-dispatcher no-op.
+            if self.state.exceptions.int3_is_no_op {
+                return Ok(());
+            }
+            let mut record = ExceptionRecord::new(exceptions::STATUS_BREAKPOINT, 0, site);
+            record.information = vec![0];
+            let mut context = context::capture(engine)?;
+            context.rip = site;
+            return self.dispatch_from_hook(
+                engine,
+                rest,
+                record,
+                context,
+                exceptions::HARDWARE_EXCEPTION_CONTEXT_FLAGS,
+            );
         }
 
         if let Some(&(_, what, arg_register, arg_name)) = FATAL_INTERRUPTS
@@ -1211,7 +1290,12 @@ impl WindowsEnvironment {
     ///
     /// A slot with no [`ShimAbi`] is a *declared* import, and `invoke` below
     /// fails naming it before this function reaches the pop.
-    fn service_trampoline(&mut self, engine: &mut GuestEngine, site: u64) -> Result<()> {
+    fn service_trampoline(
+        &mut self,
+        engine: &mut GuestEngine,
+        site: u64,
+        rest: &mut GuestHooks<'_>,
+    ) -> Result<()> {
         let name = self.state.trampolines.name_at(site)?.to_string();
         let shim_abi = self.state.trampolines.abi_at(site)?;
 
@@ -1235,11 +1319,13 @@ impl WindowsEnvironment {
             _ => engine.memory.read_u64(entry_sp)?,
         };
 
-        let value = match self.invoke(engine, &name, call_abi, entry_sp)? {
+        let value = match self.invoke(engine, &name, call_abi, entry_sp, site, rest)? {
             Invoked::Returned(value) => value,
-            // The handler loaded a context and the run continues there:
-            // RAX, RSP and RIP are the record's, and the `ret` below would
-            // pop a slot of the *restored* stack into RIP.
+            // The handler loaded a context and the run continues there —
+            // or stopped the engine with a landing for the loop of the run
+            // it belongs to: RAX, RSP and RIP are the record's, and the
+            // `ret` below would pop a slot of the *restored* stack into
+            // RIP.
             Invoked::Resumed => return Ok(()),
         };
 
@@ -1267,6 +1353,8 @@ impl WindowsEnvironment {
         name: &str,
         abi: CallAbi,
         entry_rsp: u64,
+        site: u64,
+        rest: &mut GuestHooks<'_>,
     ) -> Result<Invoked> {
         // The one choke point every guest call to an emulated import passes
         // through, and therefore the only place `rdex` can answer "which of the
@@ -1275,11 +1363,42 @@ impl WindowsEnvironment {
         // one already-initialised `OnceLock` load; see `crate::api_census`.
         crate::api_census::record(name);
 
+        let key = name.to_uppercase();
+
+        // The shims that call guest code cannot run as a boxed handler: the
+        // handler table and the state are borrowed for the call, and a
+        // nested run needs the whole environment to service the
+        // trampolines the callee reaches. They are methods, dispatched by
+        // name here, with the same three facts an `ApiCall` carries. See
+        // `exceptions`.
+        if REENTRANT_NAMES.contains(&key.as_str()) {
+            if !self.handlers.contains_key(&key) {
+                return Err(EmulatorError::HookError(format!(
+                    "unimplemented Windows API `{name}` called at {entry_rsp:#x}: the import was declared so the guest could resolve it, but this environment has no handler for it"
+                )));
+            }
+            let call = Reentrant {
+                name: name.to_string(),
+                abi,
+                entry_rsp,
+                site,
+            };
+            return match key.as_str() {
+                "__C_SPECIFIC_HANDLER" => self.c_specific_handler(engine, rest, &call),
+                "RTLUNWINDEX" => self.rtl_unwind_ex(engine, rest, &call),
+                "RAISEEXCEPTION" => self.raise_exception(engine, rest, &call),
+                "UNHANDLEDEXCEPTIONFILTER" => self.unhandled_exception_filter(engine, rest, &call),
+                other => Err(EmulatorError::HookError(format!(
+                    "`{other}` is listed as a reentrant shim but has no reentrant path"
+                ))),
+            };
+        }
+
         let WindowsEnvironment {
             state, handlers, ..
         } = self;
 
-        let handler = handlers.get_mut(&name.to_uppercase()).ok_or_else(|| {
+        let handler = handlers.get_mut(&key).ok_or_else(|| {
             EmulatorError::HookError(format!(
                 "unimplemented Windows API `{}` called at {:#x}: the import was declared so the \
                  guest could resolve it, but this environment has no handler for it",
@@ -1515,7 +1634,14 @@ impl WindowsEnvironment {
             ShimAbi::X64Only,
             unwind::rtl_virtual_unwind,
         )?;
-        self.register("RtlUnwindEx", ShimAbi::X64Only, unwind::rtl_unwind_ex)?;
+        // `RtlUnwindEx` calls the unwind handlers of the frames it passes, so
+        // it is a reentrant shim (`exceptions`), routed by name in `invoke`;
+        // the table entry gives it its slot, its ABI and its census row.
+        self.register(
+            "RtlUnwindEx",
+            ShimAbi::X64Only,
+            exceptions::reentrant_placeholder,
+        )?;
         self.register(
             "RtlCaptureContext",
             ShimAbi::stdcall(1),
@@ -1525,6 +1651,60 @@ impl WindowsEnvironment {
             "RtlRestoreContext",
             ShimAbi::Cdecl,
             unwind::rtl_restore_context,
+        )?;
+
+        // The exception dispatcher's surface (hardening wave 5, task 3). The
+        // x86 decorations, measured 2026-09-18 in the SDK's
+        // `10.0.28000.0\um\x86` import libraries by `tests/win32_abi_oracle.rs`:
+        //
+        // | declaration | x86 decoration | row |
+        // |---|---|---|
+        // | `PVOID AddVectoredExceptionHandler(ULONG, PVECTORED_EXCEPTION_HANDLER)` | `_AddVectoredExceptionHandler@8` | `stdcall(2)` |
+        // | `ULONG RemoveVectoredExceptionHandler(PVOID)` | `_RemoveVectoredExceptionHandler@4` | `stdcall(1)` |
+        // | `VOID RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR*)` | `_RaiseException@16` | `stdcall(4)` |
+        // | `LPTOP_LEVEL_EXCEPTION_FILTER SetUnhandledExceptionFilter(LPTOP_LEVEL_EXCEPTION_FILTER)` | `_SetUnhandledExceptionFilter@4` | `stdcall(1)` |
+        // | `LONG UnhandledExceptionFilter(PEXCEPTION_POINTERS)` | `_UnhandledExceptionFilter@4` | `stdcall(1)` |
+        // | `EXCEPTION_DISPOSITION __C_specific_handler(PEXCEPTION_RECORD, PVOID, PCONTEXT, PDISPATCHER_CONTEXT)` | absent (x86 has `_except_handler3/4`) | `X64Only` |
+        //
+        // `RaiseException`, `UnhandledExceptionFilter` and `__C_specific_handler`
+        // call guest code (or stop the run for its owner to) and are
+        // reentrant shims routed by name in `invoke`; the other three are
+        // bookkeeping. The 32-bit rows exist on x86 and are registered with
+        // the x86 callee's count; what a 32-bit guest's `RaiseException`
+        // reaches is the dispatcher's refusal by name (task 6 is the 32-bit
+        // path). `__C_specific_handler` is registered under both module
+        // names a guest imports it by — `ntdll` and `vcruntime140` export
+        // it — and the name is what the trampoline keys on, so the second
+        // spelling shares the first's slot.
+        self.register(
+            "AddVectoredExceptionHandler",
+            ShimAbi::stdcall(2),
+            exceptions::add_vectored_exception_handler,
+        )?;
+        self.register(
+            "RemoveVectoredExceptionHandler",
+            ShimAbi::stdcall(1),
+            exceptions::remove_vectored_exception_handler,
+        )?;
+        self.register(
+            "RaiseException",
+            ShimAbi::stdcall(4),
+            exceptions::reentrant_placeholder,
+        )?;
+        self.register(
+            "SetUnhandledExceptionFilter",
+            ShimAbi::stdcall(1),
+            exceptions::set_unhandled_exception_filter,
+        )?;
+        self.register(
+            "UnhandledExceptionFilter",
+            ShimAbi::stdcall(1),
+            exceptions::reentrant_placeholder,
+        )?;
+        self.register(
+            "__C_specific_handler",
+            ShimAbi::X64Only,
+            exceptions::reentrant_placeholder,
         )?;
 
         self.register(
@@ -2051,7 +2231,7 @@ impl SyscallDispatcher for WindowsEnvironment {
         })?;
 
         let entry_rsp = engine.try_reg_read(Register::RSP)?;
-        match self.invoke(engine, &name, CallAbi::Syscall, entry_rsp)? {
+        match self.invoke(engine, &name, CallAbi::Syscall, entry_rsp, 0, &mut NoRest)? {
             Invoked::Returned(status) => Ok(status),
             // A system service returns a status in RAX and `SYSRET`s; none
             // of the four context-loading shims is a service, and binding

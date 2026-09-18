@@ -726,11 +726,23 @@ fn record_figures(figures: &[(&str, String)]) {
 /// `unwind_host_oracle.rs` against the host's own, so
 /// [`NEVER_CALLED_CEILING`] did not move; measured by this file's printout
 /// in the same change.
-const POPULATION_FLOOR: usize = 178;
+///
+/// **184** since hardening wave 5 task 3 (2026-09-18): the exception
+/// dispatcher's surface — `AddVectoredExceptionHandler`,
+/// `RemoveVectoredExceptionHandler`, `RaiseException`,
+/// `SetUnhandledExceptionFilter`, `UnhandledExceptionFilter` and
+/// `__C_specific_handler` (one name, one slot; `ntdll` and `vcruntime140`
+/// both export it and `GetProcAddress` here keys on the name) — each
+/// called by name through its trampoline in `seh_host_oracle.rs`, the
+/// first five against the host's own and the sixth as the language handler
+/// the host's `RtlDispatchException` reaches through the same thunk, so
+/// [`NEVER_CALLED_CEILING`] did not move; measured by this file's printout
+/// in the same change.
+const POPULATION_FLOOR: usize = 184;
 
 /// The floor on how many sibling test binaries this file re-runs.
 ///
-/// **19** at the commit that added it, **21** two commits later, **38** now —
+/// **19** at the commit that added it, **21** two commits later, **39** now —
 /// every `.rs` under `rdex/tests/` less this file — and, like [`POPULATION_FLOOR`], it sits on
 /// the measurement. A floor and not a pin, so adding a test file is not a red
 /// build; on the measurement rather than below it, so *losing* one is, because
@@ -750,11 +762,12 @@ const POPULATION_FLOOR: usize = 178;
 /// merged the same day (`pe_certificates_test`, `pe_certificates_host_oracle`,
 /// `pe_load_config_test`); 34 since task 6 (`pe_resources_test`,
 /// `pe_resources_host_oracle`); 35 since task 7 (`minidump_streams_test`);
-/// 36 since task 8 (`minidump_handles_token_test`); **38** since wave 5
-/// task 1 (`unwind_test`, `virtual_unwind_host_oracle`); the number is the printout's "measured by
+/// 36 since task 8 (`minidump_handles_token_test`); 38 since wave 5
+/// task 1 (`unwind_test`, `virtual_unwind_host_oracle`); **39** since wave 5
+/// task 3 (`seh_host_oracle`); the number is the printout's "measured by
 /// re-running N sibling test binaries" in the same change, and the two
 /// numbers are meant to be read together.
-const BINARY_FLOOR: usize = 38;
+const BINARY_FLOOR: usize = 39;
 
 /// The ceiling on registered APIs that **no** counted test binary calls.
 ///
@@ -1021,7 +1034,12 @@ fn every_strict_gate_reads_its_own_variable_name() {
     // and 6 (above). Seventeen since hardening wave 5 task 1:
     // `RDEX_REQUIRE_VIRTUAL_UNWIND_ORACLE` (a literal read), the gate of the
     // x64 unwinder's frame-by-frame comparison with the host's
-    // `RtlVirtualUnwind`.
+    // `RtlVirtualUnwind`. **Eighteen since hardening wave 5 task 3
+    // (2026-09-18):** `RDEX_REQUIRE_SEH_ORACLE` (a literal read in
+    // `seh_host_oracle.rs`), the gate of the exception dispatcher's
+    // comparison with Windows dispatching the same hand-assembled bytes —
+    // vectored handlers, `__C_specific_handler` scope tables,
+    // `RaiseException`, the unhandled filter.
     let mut summary: Vec<String> = found
         .iter()
         .map(|(name, files)| {
@@ -1038,8 +1056,8 @@ fn every_strict_gate_reads_its_own_variable_name() {
     ));
     assert_eq!(
         found.len(),
-        17,
-        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 17. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
+        18,
+        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 18. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
 {}",
         found.len(),
         summary.join("\n")

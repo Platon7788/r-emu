@@ -69,7 +69,7 @@
 use remu64::memory::MemoryTrait;
 use remu64::{EmulatorError, Result};
 
-use super::ApiCall;
+use super::{ApiCall, WinEnvState};
 
 /// `ERROR_MOD_NOT_FOUND`, what the host reports for every module lookup that
 /// finds nothing — including `FreeLibrary` of a handle it never issued.
@@ -228,7 +228,7 @@ fn get_module_handle_ex(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
         if name_or_address == 0 {
             return fail(call, ERROR_INVALID_PARAMETER);
         }
-        module_containing(call, name_or_address)
+        module_containing(call.state(), name_or_address)
     } else if name_or_address == 0 {
         Some(main_module(call))
     } else {
@@ -260,8 +260,8 @@ fn get_module_handle_ex(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
 /// base, which is a narrower answer than Windows would give and the safe
 /// direction: it fails to find a module rather than claiming an address
 /// belongs to one whose extent nobody wrote down.
-pub(super) fn module_containing(call: &ApiCall<'_>, address: u64) -> Option<u64> {
-    call.state()
+pub(super) fn module_containing(state: &WinEnvState, address: u64) -> Option<u64> {
+    state
         .modules
         .iter()
         .find(|module| {

@@ -249,6 +249,20 @@ const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // Linux runner, every register comparison would skip and the unwinder
     // would be measured against nothing while the gate stayed green.
     ("RDEX_REQUIRE_VIRTUAL_UNWIND_ORACLE", "1"),
+    // `rdex/tests/seh_host_oracle.rs`'s gate — hardening wave 5, task 3.
+    // Windows-only for the strongest form of the reason above: its
+    // reference is this host's own exception *dispatcher* —
+    // `RtlDispatchException` over a table registered with
+    // `RtlAddFunctionTable`, `ntdll`'s real `__C_specific_handler`,
+    // `RaiseException`, the vectored-handler list and
+    // `SetUnhandledExceptionFilter` — delivering the same hand-assembled
+    // faults to the same hand-assembled handlers the emulator delivers them
+    // to, and nothing but Windows can be asked to dispatch an exception.
+    // Unset on a Linux runner, every record, every handler order and every
+    // landing would skip and the dispatcher would be measured against
+    // nothing while the gate stayed green. (Its unhandled-filter case also
+    // needs no debugger attached, and says so by name under this variable.)
+    ("RDEX_REQUIRE_SEH_ORACLE", "1"),
     ("REMU64_REQUIRE_MODE32", "1"),
     ("REMU64_REQUIRE_SSE42", "1"),
     ("REMU64_REQUIRE_AVX512F", "1"),

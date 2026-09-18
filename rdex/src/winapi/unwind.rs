@@ -181,28 +181,15 @@
 //!   `STATUS_UNWIND_CONSOLIDATE`, the two the host acts on (a `longjmp`
 //!   buffer to restore, a consolidation callback to call — the second is
 //!   task 3's, the first has no caller yet); those are refused by name.
-//! - **`RtlUnwindEx`**, for frames without an unwind handler: the current
-//!   frame is the caller's (as `RtlCaptureContext` would capture it), and
-//!   each frame is looked up with the same table cache
-//!   [`rtl_lookup_function_entry`] keeps, unwound with `UNW_FLAG_UHANDLER`,
-//!   and left behind until the one whose `EstablisherFrame` is `TargetFrame`
-//!   — whose own context, not its caller's, is what continues, with `Rip =
-//!   TargetIp` and `Rax = ReturnValue`, as the host does. A frame in no
-//!   table is a leaf: `[Rsp]` is its return address and `Rsp` its frame. A
-//!   frame whose info carries an unwind handler **fails the run by name**
-//!   until task 3 dispatches it. Refused by name too: a `NULL` `TargetFrame`
-//!   (an exit unwind), a walk that passes the target without meeting it, one
-//!   that runs off the stack, and one that walks [`MAX_UNWIND_FRAMES`]
-//!   frames without arriving — each naming the frame count and the pc. The
-//!   `ContextRecord` is written as the host writes it (it is the host's
-//!   working record): the current frame's capture first, and at the end
-//!   **the context one unwind past the target** — the target's caller, with
-//!   `Rax = ReturnValue` and `Rip` the target's return address — not the
-//!   context that continues; measured 2026-09-18 on the three-frame stub,
-//!   where the brief had the record restored as-is. `HistoryTable` is
-//!   ignored as the lookup ignores it. The "passed the target" refusal is
-//!   inferred, not measured: the host raises a status there, which the
-//!   oracle cannot catch natively.
+//! - **`RtlUnwindEx`** lives in [`super::exceptions`] since task 3, because
+//!   a frame whose info carries an unwind handler calls that handler as a
+//!   guest function, and the guest-call machinery is the dispatcher's. Its
+//!   walk uses the same table cache [`rtl_lookup_function_entry`] keeps,
+//!   through [`find_function_entry`]. What task 2 measured of it stands and
+//!   is restated there: the frame that continues is the target's own, the
+//!   `ContextRecord` left behind is the context one unwind past the target
+//!   with `Rax = ReturnValue`, and the refusals by name (a `NULL` target, a
+//!   passed target, a walk off the stack, the [`MAX_UNWIND_FRAMES`] cap).
 //!
 //! The 32-bit rule differs per name and is what the SDK's x86 import
 //! libraries say (see the registration in [`super`]): `RtlVirtualUnwind`
@@ -213,18 +200,18 @@
 
 use std::collections::HashMap;
 
-use remu64::Result;
 use remu64::memory::MemoryTrait;
+use remu64::{EmulatorError, Result};
 
 use crate::pe_exception::{
     PeRuntimeFunction, lookup_runtime_function_index, mapped_exception_directory, read_mapped_table,
 };
 use crate::syscall::{CallAbi, GuestEngine};
-use crate::thread_context::{GPR_ENCODING_ORDER, ThreadContext, XMM_REGISTERS};
 use crate::unwind::{HandlerType, Unwound, virtual_unwind};
 
-use super::context::{self, CONTEXT_FULL, GuestContext};
-use super::{ApiCall, loader};
+use super::context::{self, GuestContext};
+use super::exceptions::{EXCEPTION_UNWINDING, STATUS_LONGJUMP, STATUS_UNWIND_CONSOLIDATE};
+use super::{ApiCall, WinEnvState, loader};
 
 /// `RUNTIME_FUNCTION_INDIRECT`, bit 0 of `UnwindInfoAddress`.
 const RUNTIME_FUNCTION_INDIRECT: u32 = 1;
@@ -232,21 +219,11 @@ const RUNTIME_FUNCTION_INDIRECT: u32 = 1;
 /// `sizeof(RUNTIME_FUNCTION)`, the stride the returned address is computed by.
 const RUNTIME_FUNCTION_SIZE: u64 = 12;
 
-/// How many frames `RtlUnwindEx` walks before calling the walk a loop. The
-/// deepest chain the oracle's stubs build is three; a guest unwinding
-/// through sixty-four frames without meeting its target is a guest whose
-/// target frame is not on the stack.
+/// How many frames `RtlUnwindEx` and the exception dispatcher walk before
+/// calling the walk a loop. The deepest chain the oracle's stubs build is
+/// three; a guest unwinding through sixty-four frames without meeting its
+/// target is a guest whose target frame is not on the stack.
 pub const MAX_UNWIND_FRAMES: usize = 64;
-
-/// `EXCEPTION_UNWINDING`, the `ExceptionFlags` bit a record carries while an
-/// unwind is in progress.
-const EXCEPTION_UNWINDING: u32 = 0x2;
-/// `STATUS_LONGJUMP`: an `ExceptionRecord` `RtlRestoreContext` acts on by
-/// restoring the jump buffer it carries.
-const STATUS_LONGJUMP: u32 = 0x8000_0026;
-/// `STATUS_UNWIND_CONSOLIDATE`: an `ExceptionRecord` `RtlRestoreContext`
-/// acts on by calling the consolidation callback it carries.
-const STATUS_UNWIND_CONSOLIDATE: u32 = 0x8000_0029;
 
 /// `EXCEPTION_RECORD.ExceptionFlags`.
 const EXCEPTION_RECORD_FLAGS: u64 = 4;
@@ -271,16 +248,42 @@ pub struct UnwindTable {
 /// invalidates it.
 pub type UnwindTables = HashMap<u64, UnwindTable>;
 
-/// What a lookup found for a `ControlPc`: the base `*ImageBase` is to be
-/// written with, when the host would write it, and the entry — its guest
-/// address and its twelve bytes — when there is one.
+/// What a lookup found for a `ControlPc`. The three shapes are the three
+/// answers the host gives, and which of them writes `*ImageBase` is part
+/// of the shape rather than an `Option` beside it: a caller that has an
+/// entry has the base it is relative to, by type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Found {
-    /// `Some` exactly when the host writes `*ImageBase`: inside a module
-    /// whether or not an entry was found, and on a dynamic-table hit.
-    image_base: Option<u64>,
-    /// The entry, as `(address, entry)`.
-    entry: Option<(u64, PeRuntimeFunction)>,
+pub(super) enum Found {
+    /// In no module the environment knows and in no dynamic table: `NULL`,
+    /// `*ImageBase` left alone.
+    Nothing,
+    /// Inside a module (or a dynamic table's range, on the module path
+    /// only) but inside no entry — a leaf function: `NULL`, `*ImageBase`
+    /// written with the module's base.
+    Leaf {
+        /// The base the host writes before answering `NULL`.
+        image_base: u64,
+    },
+    /// An entry, at `address` in guest memory, relative to `image_base`.
+    Entry {
+        /// The base every RVA in `entry` is relative to.
+        image_base: u64,
+        /// The guest address of the twelve bytes — the pointer the host
+        /// answers with.
+        address: u64,
+        /// The entry itself, indirection already resolved.
+        entry: PeRuntimeFunction,
+    },
+}
+
+impl Found {
+    /// The base `*ImageBase` is written with, when the host writes it.
+    fn written_base(self) -> Option<u64> {
+        match self {
+            Found::Nothing => None,
+            Found::Leaf { image_base } | Found::Entry { image_base, .. } => Some(image_base),
+        }
+    }
 }
 
 /// `PRUNTIME_FUNCTION RtlLookupFunctionEntry(DWORD64 ControlPc, PDWORD64 ImageBase, PUNWIND_HISTORY_TABLE HistoryTable)`.
@@ -291,8 +294,9 @@ pub fn rtl_lookup_function_entry(call: &mut ApiCall<'_>) -> Result<u64> {
     let image_base_out = call.arg(1)?;
     // Argument 2, `HistoryTable`, is deliberately not read; see the module docs.
 
-    let found = find_function_entry(call, control_pc)?;
-    if let Some(base) = found.image_base {
+    let (engine, state) = call.split();
+    let found = find_function_entry(engine, state, control_pc).map_err(|error| call.fail(error))?;
+    if let Some(base) = found.written_base() {
         if image_base_out == 0 {
             return Err(call.fail(format!(
                 "{control_pc:#x} is in the module or dynamic function table at {base:#x} but ImageBase is NULL; the real function would fault writing it"
@@ -300,16 +304,20 @@ pub fn rtl_lookup_function_entry(call: &mut ApiCall<'_>) -> Result<u64> {
         }
         call.engine().memory.write_u64(image_base_out, base)?;
     }
-    Ok(found.entry.map_or(0, |(address, _)| address))
+    Ok(match found {
+        Found::Entry { address, .. } => address,
+        Found::Nothing | Found::Leaf { .. } => 0,
+    })
 }
 
-/// The refusal every 64-bit-only row makes of a 32-bit caller: x86 has no
+/// What every 64-bit-only row says to a 32-bit caller: x86 has no
 /// `.pdata`, and no 32-bit system DLL exports the name (module docs).
+pub(super) const MISSING_ON_32_BIT: &str = "called from a 32-bit guest, but x86 has no .pdata and no 32-bit system DLL exports this name (it is in neither SysWOW64\\ntdll.dll nor SysWOW64\\kernel32.dll); Windows would have answered the GetProcAddress that produced this pointer with NULL";
+
+/// The refusal every 64-bit-only row makes of a 32-bit caller.
 fn refuse_32_bit_for_missing_export(call: &ApiCall<'_>) -> Result<()> {
     if call.abi == CallAbi::Stdcall32 {
-        return Err(call.fail(
-            "called from a 32-bit guest, but x86 has no .pdata and no 32-bit system DLL exports this name (it is in neither SysWOW64\\ntdll.dll nor SysWOW64\\kernel32.dll); Windows would have answered the GetProcAddress that produced this pointer with NULL",
-        ));
+        return Err(call.fail(MISSING_ON_32_BIT));
     }
     Ok(())
 }
@@ -326,15 +334,21 @@ fn refuse_32_bit_for_unmodelled_record(call: &ApiCall<'_>) -> Result<()> {
     Ok(())
 }
 
-/// The lookup behind [`rtl_lookup_function_entry`] and the walk of
-/// [`rtl_unwind_ex`]: the module path, with its table cached per base, then
-/// the dynamic tables. The `*ImageBase` rules of both paths — written on any
-/// in-module probe, on a dynamic-table hit only — are carried in
-/// [`Found::image_base`] so the shim writes what the host writes and the
-/// walk ignores it.
-fn find_function_entry(call: &mut ApiCall<'_>, control_pc: u64) -> Result<Found> {
-    let Some(base) = loader::module_containing(call, control_pc) else {
-        return find_dynamic_function_entry(call, control_pc);
+/// The lookup behind [`rtl_lookup_function_entry`], the walk of
+/// `RtlUnwindEx` and the exception dispatcher's frame walk
+/// ([`super::exceptions`]): the module path, with its table cached per
+/// base, then the dynamic tables. The `*ImageBase` rules of both paths —
+/// written on any in-module probe, on a dynamic-table hit only — are carried
+/// in the shape of [`Found`] so the shim writes what the host writes and the
+/// walks take the base from the entry. Errors are unprefixed; the shim that
+/// surfaces one names itself.
+pub(super) fn find_function_entry(
+    engine: &GuestEngine,
+    state: &mut WinEnvState,
+    control_pc: u64,
+) -> Result<Found> {
+    let Some(base) = loader::module_containing(state, control_pc) else {
+        return find_dynamic_function_entry(engine, state, control_pc);
     };
 
     // `ControlPc` is inside the module by `module_containing`'s rule, and a
@@ -342,25 +356,21 @@ fn find_function_entry(call: &mut ApiCall<'_>, control_pc: u64) -> Result<Found>
     // whose `size` says otherwise, the address is in no entry a 32-bit RVA can
     // name, which is the `NULL` answer rather than a truncated lookup.
     let Ok(rva) = u32::try_from(control_pc - base) else {
-        return Ok(Found {
-            image_base: Some(base),
-            entry: None,
-        });
+        return Ok(Found::Leaf { image_base: base });
     };
 
-    if !call.state().unwind_tables.contains_key(&base) {
-        let table = read_table(call, base).map_err(|error| {
-            let module = call
-                .state()
+    if !state.unwind_tables.contains_key(&base) {
+        let table = read_table(engine, base).map_err(|error| {
+            let module = state
                 .modules
                 .iter()
                 .find(|module| module.base_address == base)
                 .map_or("<unknown>", |module| module.name.as_str());
-            call.fail(format!(
+            EmulatorError::HookError(format!(
                 "the .pdata of `{module}` at {base:#x} cannot be read out of guest memory, so no answer for {control_pc:#x} would be honest (NULL means \"leaf function\" to the caller): {error:#}"
             ))
         })?;
-        call.state_mut().unwind_tables.insert(base, table);
+        state.unwind_tables.insert(base, table);
     }
 
     // The module was found, so `*ImageBase` is written **before** the table
@@ -368,12 +378,9 @@ fn find_function_entry(call: &mut ApiCall<'_>, control_pc: u64) -> Result<Found>
     // a module but inside no entry, and then answers `NULL`. A caller that
     // reads `*ImageBase` after a `NULL` to decide "leaf function in *this*
     // module" from "not in any module" depends on it.
-    let table = &call.state().unwind_tables[&base];
+    let table = &state.unwind_tables[&base];
     let Some(index) = lookup_runtime_function_index(&table.entries, rva) else {
-        return Ok(Found {
-            image_base: Some(base),
-            entry: None,
-        });
+        return Ok(Found::Leaf { image_base: base });
     };
     let entry = table.entries[index];
     let address = if entry.unwind_info & RUNTIME_FUNCTION_INDIRECT != 0 {
@@ -381,28 +388,28 @@ fn find_function_entry(call: &mut ApiCall<'_>, control_pc: u64) -> Result<Found>
     } else {
         base + u64::from(table.directory_rva) + index as u64 * RUNTIME_FUNCTION_SIZE
     };
-    let entry = read_runtime_function(call, address)?;
-    Ok(Found {
-        image_base: Some(base),
-        entry: Some((address, entry)),
+    let entry = read_runtime_function(engine, address)?;
+    Ok(Found::Entry {
+        image_base: base,
+        address,
+        entry,
     })
 }
 
 /// The dynamic-table half of the lookup, for a `ControlPc` the module list
 /// does not contain: the first registered table whose range covers it, or
 /// `NULL` with `*ImageBase` untouched when none does. See the module docs.
-fn find_dynamic_function_entry(call: &mut ApiCall<'_>, control_pc: u64) -> Result<Found> {
-    const NOTHING: Found = Found {
-        image_base: None,
-        entry: None,
-    };
-    let Some(table) = call
-        .state()
+fn find_dynamic_function_entry(
+    engine: &GuestEngine,
+    state: &WinEnvState,
+    control_pc: u64,
+) -> Result<Found> {
+    let Some(table) = state
         .dynamic_function_tables
         .iter()
         .find(|table| table.min_address <= control_pc && control_pc < table.max_address)
     else {
-        return Ok(NOTHING);
+        return Ok(Found::Nothing);
     };
     let base = table.base_address;
     let function_table = table.function_table;
@@ -414,7 +421,7 @@ fn find_dynamic_function_entry(call: &mut ApiCall<'_>, control_pc: u64) -> Resul
         .checked_sub(base)
         .and_then(|offset| u32::try_from(offset).ok())
     else {
-        return Ok(NOTHING);
+        return Ok(Found::Nothing);
     };
     // Unlike the module path, `*ImageBase` is written only on a hit:
     // measured, the host leaves it alone for an address inside a dynamic
@@ -427,7 +434,7 @@ fn find_dynamic_function_entry(call: &mut ApiCall<'_>, control_pc: u64) -> Resul
         .position(|entry| entry.begin <= rva && rva < entry.end)
         .map(|index| (index, table.entries[index]))
     else {
-        return Ok(NOTHING);
+        return Ok(Found::Nothing);
     };
 
     // Inherited from the module path, not measured: no table the oracle
@@ -435,13 +442,13 @@ fn find_dynamic_function_entry(call: &mut ApiCall<'_>, control_pc: u64) -> Resul
     let address = if entry.unwind_info & RUNTIME_FUNCTION_INDIRECT != 0 {
         let target = u64::from(entry.unwind_info & !RUNTIME_FUNCTION_INDIRECT);
         base.checked_add(target).ok_or_else(|| {
-            call.fail(format!(
+            EmulatorError::HookError(format!(
                 "{control_pc:#x} is entry {index} of the dynamic function table at {base:#x}, whose RUNTIME_FUNCTION_INDIRECT target RVA {target:#x} does not fit above that base"
             ))
         })?
     } else {
         if function_table == 0 {
-            return Err(call.fail(format!(
+            return Err(EmulatorError::HookError(format!(
                 "{control_pc:#x} is entry {index} of the dynamic function table at {base:#x}, but the dump recorded no address for the table's RUNTIME_FUNCTION array (DYNAMIC_FUNCTION_TABLE::FunctionTable is NULL), so there is no entry address to answer with"
             )));
         }
@@ -450,7 +457,7 @@ fn find_dynamic_function_entry(call: &mut ApiCall<'_>, control_pc: u64) -> Resul
         function_table
             .checked_add(index as u64 * RUNTIME_FUNCTION_SIZE)
             .ok_or_else(|| {
-                call.fail(format!(
+                EmulatorError::HookError(format!(
                     "{control_pc:#x} is entry {index} of the dynamic function table at {base:#x}, but the dump says its RUNTIME_FUNCTION array is at {function_table:#x}, and entry {index} of that array is not an address"
                 ))
             })?
@@ -459,20 +466,21 @@ fn find_dynamic_function_entry(call: &mut ApiCall<'_>, control_pc: u64) -> Resul
     // the process's own array: for an unredirected entry it is the one the
     // stream carried, for an indirect one the twelve bytes at the target.
     let entry = if entry.unwind_info & RUNTIME_FUNCTION_INDIRECT != 0 {
-        read_runtime_function(call, address)?
+        read_runtime_function(engine, address)?
     } else {
         entry
     };
-    Ok(Found {
-        image_base: Some(base),
-        entry: Some((address, entry)),
+    Ok(Found::Entry {
+        image_base: base,
+        address,
+        entry,
     })
 }
 
 /// The twelve bytes of a `RUNTIME_FUNCTION` at a guest address.
-fn read_runtime_function(call: &ApiCall<'_>, address: u64) -> Result<PeRuntimeFunction> {
+fn read_runtime_function(engine: &GuestEngine, address: u64) -> Result<PeRuntimeFunction> {
     let mut bytes = [0u8; 12];
-    call.engine_ref().memory.read(address, &mut bytes)?;
+    engine.memory.read(address, &mut bytes)?;
     let field =
         |at: usize| u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
     Ok(PeRuntimeFunction {
@@ -487,8 +495,8 @@ fn read_runtime_function(call: &ApiCall<'_>, address: u64) -> Result<PeRuntimeFu
 /// `read_pe_exception_directory_from_memory`, called separately so the
 /// headers are walked once and the RVA is kept. A module with no directory
 /// gets an empty table and a directory RVA of zero that nothing indexes from.
-fn read_table(call: &ApiCall<'_>, base: u64) -> anyhow::Result<UnwindTable> {
-    let memory = &call.engine_ref().memory;
+fn read_table(engine: &GuestEngine, base: u64) -> anyhow::Result<UnwindTable> {
+    let memory = &engine.memory;
     let Some(directory) = mapped_exception_directory(memory, base)? else {
         return Ok(UnwindTable {
             directory_rva: 0,
@@ -542,7 +550,7 @@ pub fn rtl_virtual_unwind(call: &mut ApiCall<'_>) -> Result<u64> {
         }
     }
 
-    let entry = read_runtime_function(call, function_entry)?;
+    let entry = read_runtime_function(call.engine_ref(), function_entry)?;
     if entry.unwind_info & RUNTIME_FUNCTION_INDIRECT != 0 {
         return Err(call.fail(format!(
             "the RUNTIME_FUNCTION at {function_entry:#x} ({entry:?}) carries RUNTIME_FUNCTION_INDIRECT; RtlLookupFunctionEntry resolves those before an unwinder sees them, and the host's answer for an unresolved one has not been measured"
@@ -623,17 +631,24 @@ fn write_context_pointers(
 // RtlCaptureContext / RtlRestoreContext
 // ===========================================================================
 
-/// The caller's `Rip` and `Rsp` at a trampoline: the return address at
-/// `[entry_rsp]`, and the stack pointer once the call has returned.
-fn caller_rip_and_rsp(call: &ApiCall<'_>) -> Result<(u64, u64)> {
-    let entry_rsp = call.entry_rsp;
-    let rip = call.engine_ref().memory.read_u64(entry_rsp)?;
+/// The caller's `Rip` and `Rsp` at a trampoline entered with `entry_rsp`:
+/// the return address at `[entry_rsp]`, and the stack pointer once the call
+/// has returned. Shared by the `ApiCall` shims here and the reentrant ones
+/// in [`super::exceptions`]; the error is unprefixed for the caller to name
+/// itself.
+pub(super) fn caller_rip_and_rsp_at(engine: &GuestEngine, entry_rsp: u64) -> Result<(u64, u64)> {
+    let rip = engine.memory.read_u64(entry_rsp)?;
     let rsp = entry_rsp.checked_add(8).ok_or_else(|| {
-        call.fail(format!(
+        EmulatorError::HookError(format!(
             "the caller's stack pointer above {entry_rsp:#x} is not an address"
         ))
     })?;
     Ok((rip, rsp))
+}
+
+/// [`caller_rip_and_rsp_at`] for an `ApiCall`.
+fn caller_rip_and_rsp(call: &ApiCall<'_>) -> Result<(u64, u64)> {
+    caller_rip_and_rsp_at(call.engine_ref(), call.entry_rsp).map_err(|error| call.fail(error))
 }
 
 /// `VOID RtlCaptureContext(PCONTEXT ContextRecord)`.
@@ -690,185 +705,50 @@ fn resume(call: &mut ApiCall<'_>, context: &GuestContext) -> Result<u64> {
 /// is the common case and needs nothing; a record whose code is
 /// `STATUS_LONGJUMP` or `STATUS_UNWIND_CONSOLIDATE` — with the
 /// `EXCEPTION_UNWINDING` flag, when `check_flag` — is one the host acts on
-/// beyond loading the context, and is refused by name; any other record is
-/// accepted and ignored, as the host ignores it there.
-fn refuse_actionable_exception_record(
-    call: &ApiCall<'_>,
+/// beyond loading the context, and the refusal is returned for the caller
+/// to name itself; any other record is accepted and ignored, as the host
+/// ignores it there. Shared with the reentrant `RtlUnwindEx` in
+/// [`super::exceptions`].
+pub(super) fn actionable_record_refusal(
+    engine: &GuestEngine,
     exception_record: u64,
     check_flag: bool,
-) -> Result<()> {
+) -> Result<Option<String>> {
     if exception_record == 0 {
-        return Ok(());
+        return Ok(None);
     }
-    let memory = &call.engine_ref().memory;
+    let memory = &engine.memory;
     let code = memory.read_u32(exception_record)?;
     let flags_at = exception_record
         .checked_add(EXCEPTION_RECORD_FLAGS)
         .ok_or_else(|| {
-            call.fail(format!(
+            EmulatorError::HookError(format!(
                 "the EXCEPTION_RECORD at {exception_record:#x} runs past the end of the address space"
             ))
         })?;
     let flags = memory.read_u32(flags_at)?;
     let unwinding = !check_flag || flags & EXCEPTION_UNWINDING != 0;
-    match code {
-        STATUS_LONGJUMP if unwinding => Err(call.fail(format!(
+    Ok(match code {
+        STATUS_LONGJUMP if unwinding => Some(format!(
             "the EXCEPTION_RECORD at {exception_record:#x} carries STATUS_LONGJUMP (flags {flags:#x}): the host restores the jump buffer the record names rather than the CONTEXT, which no caller here has needed yet"
-        ))),
-        STATUS_UNWIND_CONSOLIDATE if unwinding => Err(call.fail(format!(
-            "the EXCEPTION_RECORD at {exception_record:#x} carries STATUS_UNWIND_CONSOLIDATE (flags {flags:#x}): the host calls the consolidation callback the record names, which is a guest call; not yet dispatched (wave 5 task 3)"
-        ))),
-        _ => Ok(()),
-    }
+        )),
+        STATUS_UNWIND_CONSOLIDATE if unwinding => Some(format!(
+            "the EXCEPTION_RECORD at {exception_record:#x} carries STATUS_UNWIND_CONSOLIDATE (flags {flags:#x}): the host calls the consolidation callback the record names, which no caller here has needed yet"
+        )),
+        _ => None,
+    })
 }
 
-// ===========================================================================
-// RtlUnwindEx, for frames without an unwind handler
-// ===========================================================================
-
-/// The context at a trampoline as `RtlCaptureContext` would capture it:
-/// every register as the engine holds it, `Rip` and `Rsp` the caller's.
-fn current_context(engine: &GuestEngine, rip: u64, rsp: u64) -> Result<ThreadContext> {
-    let mut context = ThreadContext::new_x64(0, 0);
-    for (slot, reg) in context.gpr.iter_mut().zip(GPR_ENCODING_ORDER) {
-        *slot = engine.try_reg_read(reg)?;
+/// [`actionable_record_refusal`] for an `ApiCall`.
+fn refuse_actionable_exception_record(
+    call: &ApiCall<'_>,
+    exception_record: u64,
+    check_flag: bool,
+) -> Result<()> {
+    match actionable_record_refusal(call.engine_ref(), exception_record, check_flag)? {
+        Some(refusal) => Err(call.fail(refusal)),
+        None => Ok(()),
     }
-    context.gpr[4] = rsp;
-    context.rip = rip;
-    context.rflags = engine.cpu.rflags.bits();
-    context.mxcsr = engine.cpu.mxcsr;
-    for (slot, reg) in context.xmm.iter_mut().zip(XMM_REGISTERS) {
-        *slot = engine.try_xmm_read(reg)?;
-    }
-    Ok(context)
-}
-
-/// `VOID RtlUnwindEx(PVOID TargetFrame, PVOID TargetIp, PEXCEPTION_RECORD ExceptionRecord, PVOID ReturnValue, PCONTEXT ContextRecord, PUNWIND_HISTORY_TABLE HistoryTable)`.
-pub fn rtl_unwind_ex(call: &mut ApiCall<'_>) -> Result<u64> {
-    refuse_32_bit_for_missing_export(call)?;
-
-    let target_frame = call.arg(0)?;
-    let target_ip = call.arg(1)?;
-    let exception_record = call.arg(2)?;
-    let return_value = call.arg(3)?;
-    let context_record = call.arg(4)?;
-    // Argument 5, `HistoryTable`, is a caller-side cache the lookup does not
-    // consult; see the module docs.
-
-    if target_frame == 0 {
-        return Err(call.fail(
-            "TargetFrame is NULL, which asks for an exit unwind — every frame on the stack unwound and the thread's handlers run with EXCEPTION_EXIT_UNWIND; only frames with no handler are unwound here, and a walk to the top of the stack has no frame to continue in",
-        ));
-    }
-    if context_record == 0 {
-        return Err(call.fail(
-            "ContextRecord is NULL; the real function captures the current context into it and would fault",
-        ));
-    }
-    refuse_actionable_exception_record(call, exception_record, false)?;
-
-    let (rip, rsp) = caller_rip_and_rsp(call)?;
-    let mut context = current_context(call.engine_ref(), rip, rsp)?;
-    // The record is the host's working copy: the current frame's capture
-    // first, then what the walk leaves in it (below).
-    context::write_captured(call.engine(), context_record, rip, rsp)?;
-
-    let mut frames = 0usize;
-    loop {
-        let pc = context.rip;
-        if frames == MAX_UNWIND_FRAMES {
-            return Err(call.fail(format!(
-                "walked {MAX_UNWIND_FRAMES} frames from {rip:#x} without reaching TargetFrame {target_frame:#x}; frame {frames} is at pc {pc:#x}, rsp {:#x} — the target is not on this stack",
-                context.rsp()
-            )));
-        }
-        let found = find_function_entry(call, pc)?;
-        // This frame's establisher, and its caller's context.
-        let (establisher_frame, caller) = match found.entry {
-            Some((address, entry)) => {
-                let base = found.image_base.unwrap_or(0);
-                let unwound = virtual_unwind(
-                    &call.engine_ref().memory,
-                    base,
-                    pc,
-                    &entry,
-                    &context,
-                    HandlerType::Unwind,
-                )
-                .map_err(|error| {
-                    call.fail(format!(
-                        "frame {frames} at pc {pc:#x} (RUNTIME_FUNCTION at {address:#x}, {entry:?}, rsp {:#x}) could not be unwound: {error:#}",
-                        context.rsp()
-                    ))
-                })?;
-                if let Some(handler) = unwound.handler {
-                    return Err(call.fail(format!(
-                        "frame {frames} at pc {pc:#x} (establisher {:#x}) has an unwind handler at {handler:#x}; not yet dispatched (wave 5 task 3)",
-                        unwound.establisher_frame
-                    )));
-                }
-                (unwound.establisher_frame, unwound.context)
-            }
-            None => {
-                // A leaf: no entry, so the return address is at `[Rsp]` and
-                // the frame is `Rsp` itself (inferred from the unwinder's
-                // rule for a codeless entry at its `begin`, not measured —
-                // the oracle's stacks have no leaf frame between the caller
-                // and the target).
-                let leaf_rsp = context.rsp();
-                let return_address = call
-                    .engine_ref()
-                    .memory
-                    .read_u64(leaf_rsp)
-                    .map_err(|error| {
-                        call.fail(format!(
-                            "frame {frames} at pc {pc:#x} is in no function table (a leaf), and its return address at [rsp] = {leaf_rsp:#x} cannot be read — the walk ran off the stack without reaching TargetFrame {target_frame:#x}: {error}"
-                        ))
-                    })?;
-                let mut caller = context.clone();
-                caller.rip = return_address;
-                caller.gpr[4] = leaf_rsp.checked_add(8).ok_or_else(|| {
-                    call.fail(format!(
-                        "frame {frames}: popping the leaf's return address from {leaf_rsp:#x} wraps the stack pointer"
-                    ))
-                })?;
-                (leaf_rsp, caller)
-            }
-        };
-        if establisher_frame == target_frame {
-            // The target frame's own context continues — not its caller's —
-            // but what the host leaves in `ContextRecord` is the caller's,
-            // with `Rax = ReturnValue` and `Rip` the target's return address
-            // rather than `TargetIp` (measured 2026-09-18 on the three-frame
-            // stub: the record held the frame above the target, `Rsp` at
-            // `target + 0x70`, its pushed registers restored, and `Rax`
-            // replaced; the brief had the record restored as-is). The
-            // record's contents are unobservable to a guest that lands
-            // where it asked to — nothing returns from here — so this is
-            // fidelity for the oracle's sake, written once.
-            let mut leftover = caller;
-            leftover.gpr[0] = return_value;
-            context::write_registers(&mut call.engine().memory, context_record, &leftover)?;
-            break;
-        }
-        if establisher_frame > target_frame {
-            return Err(call.fail(format!(
-                "frame {frames} at pc {pc:#x} has establisher frame {establisher_frame:#x}, above TargetFrame {target_frame:#x}: the walk passed the target without meeting it (the host raises STATUS_INVALID_UNWIND_TARGET here — inferred, not measured)"
-            )));
-        }
-        context = caller;
-        frames += 1;
-    }
-
-    context.rip = target_ip;
-    context.gpr[0] = return_value;
-    resume(
-        call,
-        &GuestContext {
-            flags: CONTEXT_FULL,
-            registers: context,
-        },
-    )
 }
 
 #[cfg(test)]

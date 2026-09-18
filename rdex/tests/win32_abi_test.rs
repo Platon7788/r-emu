@@ -214,7 +214,7 @@ fn the_pop_matches_the_registered_count_for_every_arity() {
     // — every assertion below would vacuously pass.
     assert!(
         arities.len() >= 128,
-        "the environment registers 139 __stdcall shims (measured 2026-09-18); only {} came back with a count",
+        "the environment registers 144 __stdcall shims (measured 2026-09-18, wave 5 task 3); only {} came back with a count",
         arities.len()
     );
     let mut seen: Vec<u8> = arities.iter().map(|(_, argc)| *argc).collect();

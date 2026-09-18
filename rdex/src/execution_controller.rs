@@ -9,8 +9,10 @@
 
 use crate::process_trait::{ProcessArchitecture, ProcessTrait, VmMemory};
 use crate::symbolizer::Symbolizer;
+use crate::syscall::GuestEngine;
 use crate::tracer::InstructionTracer;
 use crate::winapi::WindowsEnvironment;
+use crate::winapi::exceptions::RunError;
 use crate::zero_fill::ZeroPageFiller;
 use anyhow::Result;
 use iced_x86::Formatter;
@@ -219,16 +221,37 @@ where
     /// With one, an unbound syscall number or an unimplemented import ends the
     /// run with an error naming it — see [`crate::winapi`] for why that is the
     /// point rather than a rough edge.
+    ///
+    /// This is the path of a caller driving these hooks through
+    /// [`ExecutionController::execute_with_hooks`] directly. An `int3` or a
+    /// `RaiseException` the guest reaches is dispatched to its handlers from
+    /// inside this hook, with the rest of these hooks (tracing, the filler)
+    /// carried into the guest calls the dispatcher makes: a handler that
+    /// continues continues the run, one nothing handles ends it with an
+    /// error naming the exception (the typed record is left in the
+    /// environment, `WindowsEnvironment::take_unhandled_exception`), and an
+    /// `__except` that would unwind is refused by name — only a run rdex
+    /// owns can restart the engine at the landing. A hardware fault on this
+    /// path stays the engine's error, as it always was: the run's owner is
+    /// the only place it can be turned into a record.
+    /// [`ExecutionController::execute_guest`] — the executor's path — owns
+    /// the run and dispatches all of it, and reports an unhandled exception
+    /// as the run's typed error.
     fn on_interrupt(
         &mut self,
         engine: &mut Engine<CowMemory<VmMemory>>,
         interrupt: u64,
         size: usize,
     ) -> remu64::Result<()> {
-        match self.environment.as_deref_mut() {
-            Some(environment) => environment.on_interrupt(engine, interrupt, size),
-            None => Ok(()),
-        }
+        let Some(environment) = self.environment.take() else {
+            return Ok(());
+        };
+        // `self` without its environment is the rest of the hooks; the
+        // environment routes every trampoline hit of a nested guest call to
+        // itself, never through `self.on_interrupt`.
+        let result = environment.on_interrupt_with(engine, interrupt, size, self);
+        self.environment = Some(environment);
+        result
     }
 }
 
@@ -275,19 +298,70 @@ impl ExecutionController {
         end_address: u64,
         hooks: &mut H,
     ) -> Result<()> {
-        match engine.emu_start_with_hooks(start_address, end_address, 0, 0, hooks) {
-            Ok(()) => Ok(()),
-            Err(EmulatorError::UnmappedMemory {
+        engine
+            .emu_start_with_hooks(start_address, end_address, 0, 0, hooks)
+            .map_err(Self::describe)
+    }
+
+    /// The message [`execute_with_hooks`](Self::execute_with_hooks) has
+    /// always given an engine error: an `UnmappedMemory` names the size, the
+    /// kind and the address together, everything else its own `Display`.
+    fn describe(error: EmulatorError) -> anyhow::Error {
+        match error {
+            EmulatorError::UnmappedMemory {
                 address,
                 size,
                 kind,
-            }) => Err(anyhow::anyhow!(
+            } => anyhow::anyhow!(
                 "Attempted a {}-byte {} of an unmapped page at 0x{:x}",
                 size,
                 kind,
                 address
-            )),
-            Err(e) => Err(anyhow::anyhow!("Emulation error: {}", e)),
+            ),
+            e => anyhow::anyhow!("Emulation error: {}", e),
+        }
+    }
+
+    /// [`execute_with_hooks`](Self::execute_with_hooks) for rdex's own
+    /// hooks, with the **exception dispatcher in front of the run's error**
+    /// when a Windows environment is installed.
+    ///
+    /// The engine reports a fault as an `Err`; on Windows the same fault is
+    /// delivered to the thread's own handlers first, and only one nothing
+    /// handles ends the process. So when `hooks` carries an environment, the
+    /// run is owned by [`WindowsEnvironment::run_guest`]: every fault the
+    /// engine raises is translated to the `EXCEPTION_RECORD` the host would
+    /// have built ([`crate::winapi::exceptions::record_for_fault`]) and
+    /// offered to the guest's vectored handlers, frame handlers and unhandled
+    /// filter through [`WindowsEnvironment::dispatch_exception`]; a handler
+    /// that continues or an `__except` that is chosen continues the run, and
+    /// an exception nothing handles is the run's error — an
+    /// [`UnhandledException`](crate::winapi::UnhandledException), the same
+    /// failure the fault was before the dispatcher existed, now carrying the
+    /// record and the frames walked, and `downcast_ref`-able off the
+    /// `anyhow::Error`. An engine error that is not a guest exception (an
+    /// unsupported instruction, a failing shim) is reported as
+    /// `execute_with_hooks` reports it.
+    ///
+    /// Without an environment nothing changes: a fault is the same error it
+    /// has always been. During the run the environment is taken out of
+    /// `hooks` and paired with the rest of them; it is put back before this
+    /// returns, error or not.
+    pub fn execute_guest<P: ProcessTrait + ?Sized>(
+        engine: &mut GuestEngine,
+        start_address: u64,
+        end_address: u64,
+        hooks: &mut ExecutionHooks<'_, '_, P>,
+    ) -> Result<()> {
+        let Some(environment) = hooks.environment.take() else {
+            return Self::execute_with_hooks(engine, start_address, end_address, hooks);
+        };
+        let result = environment.run_guest(engine, hooks, start_address, end_address, "the run");
+        hooks.environment = Some(environment);
+        match result {
+            Ok(_) => Ok(()),
+            Err(RunError::Unhandled(unhandled)) => Err(anyhow::Error::new(*unhandled)),
+            Err(RunError::Engine(error)) => Err(Self::describe(error)),
         }
     }
 

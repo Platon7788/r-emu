@@ -1,0 +1,2812 @@
+//! The exception dispatcher against Windows itself: hand-assembled
+//! functions with hand-built `RUNTIME_FUNCTION`s, `UNWIND_INFO`s naming
+//! `__C_specific_handler` and `SCOPE_TABLE_AMD64`s are registered on the
+//! host with `RtlAddFunctionTable` and run natively — the host dispatches
+//! the fault over that table, through `ntdll`'s real `__C_specific_handler`,
+//! to the fixture's own filters, `__finally` blocks, vectored handlers and
+//! unhandled filter — and run under the emulator from the same bytes at the
+//! same addresses, where `rdex::winapi::exceptions` dispatches it to the same
+//! handlers through its own `__C_specific_handler` shim. What each side's
+//! handlers recorded is compared: the record (code, flags, address,
+//! parameters), the context (`Rip`, `Rsp`, `ContextFlags`), the establisher
+//! frame, the order of filter, handler, `__finally` and vectored-handler
+//! invocations, the `GetExceptionCode()` value at the landing pad, and the
+//! return value.
+//!
+//! # The layer this compares
+//!
+//! The reference is the host's own dispatcher on the host's own CPU. A red
+//! case here is a **dispatcher / shim** defect (the record built for a fault,
+//! the order of handlers, the scope-table search, the unwind) until a single
+//! instruction has been shown to diverge on a bare `remu64::Engine`; the
+//! instruction oracle for that is `remu64/tests/differential/`.
+//!
+//! # What was measured, and where the host overruled the brief
+//!
+//! - Every row of `record_for_fault`'s mapping: an access violation's
+//!   `ExceptionInformation[0]` is 0/1/8 for read/write/fetch with `[1]` the
+//!   address; `ud2` and undecodable bytes are `STATUS_ILLEGAL_INSTRUCTION`
+//!   with no parameters; `cli` and `in` are `STATUS_PRIVILEGED_INSTRUCTION`;
+//!   `div` by zero is `STATUS_INTEGER_DIVIDE_BY_ZERO`; the context's `Rip`
+//!   is the faulting instruction for every fault.
+//! - `int3` is a trap the kernel reports like a fault: `ExceptionAddress`
+//!   **and** the context's `Rip` are on the `int3`, with one parameter (the
+//!   controller expected `Rip` past it; measured on the host first, and
+//!   the host overruled it).
+//! - `RaiseException`'s record carries `EXCEPTION_SOFTWARE_ORIGINATE`; its
+//!   `ExceptionAddress` and the context's `Rip` are one value inside
+//!   `kernelbase` on the host, and `Rsp` is inside its frames; here the
+//!   address is the trampoline's byte (outside the guest's image, as the
+//!   host's is), `Rip` the caller's return address and `Rsp` the caller's
+//!   (the frame the host has does not exist under the emulator; pinned per
+//!   side).
+//! - A frame handler that continues an `EXCEPTION_NONCONTINUABLE` exception
+//!   is answered with `STATUS_NONCONTINUABLE_EXCEPTION` — flags `0x81`, no
+//!   parameters, `ExceptionRecord` `NULL` (it chains to nothing), context
+//!   flags `0x10000f` — dispatched to the same handlers; a vectored
+//!   handler's continue of the same exception is obeyed.
+//! - A `__try` whose last instruction is the faulting `call` — return
+//!   address equal to `EndAddress` — is not caught by its own scope, on
+//!   either side.
+//! - The vectored handlers run before the frame handlers, a `First = 1`
+//!   registration runs before an earlier one, and the first
+//!   `EXCEPTION_CONTINUE_EXECUTION` wins.
+//! - The scope table is searched inner scope first; a `__finally` runs once
+//!   with `AbnormalTermination` true, after the filter that chose the
+//!   handler and before the landing pad; the landing pad sees
+//!   `Rax = ExceptionCode`.
+//!
+//! # Host requirements
+//!
+//! Windows on x86-64: the reference is the host's own `RtlDispatchException`,
+//! `RtlAddFunctionTable`, `ntdll!__C_specific_handler`, `RaiseException`,
+//! `AddVectoredExceptionHandler` and `SetUnhandledExceptionFilter`. The gate
+//! is `RDEX_REQUIRE_SEH_ORACLE=1`, which turns the skip into a failure; the
+//! unhandled-filter case additionally needs no debugger attached, because a
+//! debugger takes an unhandled exception before the process's filter sees
+//! it, and says so.
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod seh_fixture;
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// How many tests here skipped for want of a Windows x86-64 host.
+static ORACLE_SKIPPED: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg_attr(all(windows, target_arch = "x86_64"), allow(dead_code))]
+fn host_can_run_the_oracle() -> bool {
+    oracle_check(cfg!(all(windows, target_arch = "x86_64")), strict())
+}
+
+/// Whether `RDEX_REQUIRE_SEH_ORACLE=1` is set.
+fn strict() -> bool {
+    std::env::var("RDEX_REQUIRE_SEH_ORACLE").as_deref() == Ok("1")
+}
+
+/// The decision behind [`host_can_run_the_oracle`], taking both inputs as
+/// arguments so the strict-mode panic can be exercised on a host that
+/// genuinely is Windows. Same shape as `RDEX_REQUIRE_UNWIND_ORACLE`'s.
+fn oracle_check(host_is_windows_x86_64: bool, strict: bool) -> bool {
+    if host_is_windows_x86_64 {
+        return true;
+    }
+    ORACLE_SKIPPED.fetch_add(1, Ordering::Relaxed);
+    if strict {
+        panic!(
+            "RDEX_REQUIRE_SEH_ORACLE=1 but this host is not Windows on x86-64: the exception-dispatch comparisons in this test did not run, so it verified nothing"
+        );
+    }
+    eprintln!(
+        "skipping: this host is not Windows on x86-64, so its own exception dispatcher cannot be the reference"
+    );
+    false
+}
+
+#[test]
+fn strict_mode_panics_on_skip() {
+    let before = ORACLE_SKIPPED.load(Ordering::Relaxed);
+    let result = std::panic::catch_unwind(|| oracle_check(false, true));
+    assert!(result.is_err(), "strict mode must panic on a skip");
+    assert!(
+        ORACLE_SKIPPED.load(Ordering::Relaxed) > before,
+        "a strict-mode skip must still be counted before it panics"
+    );
+}
+
+#[test]
+fn lenient_mode_skips_quietly() {
+    assert!(!oracle_check(false, false));
+}
+
+#[test]
+fn a_windows_host_short_circuits_before_the_strict_check() {
+    assert!(oracle_check(true, true));
+}
+
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+#[test]
+fn the_seh_oracle_needs_a_windows_x86_64_host() {
+    assert!(
+        !host_can_run_the_oracle(),
+        "this build is not Windows on x86-64, so the gate must refuse"
+    );
+}
+
+// ===========================================================================
+// Host-free: the 32-bit refusal
+// ===========================================================================
+
+/// A 32-bit guest's fault is refused by name — its handlers are chained
+/// through `FS:[0]`, which task 6 of the wave models — with the fault
+/// reported inside the refusal, rather than walked as if it had x64 tables.
+#[test]
+fn seh_dispatch_for_a_32_bit_guest_is_refused_by_name() {
+    use rdex::process_trait::VmMemory;
+    use rdex::{Abi, FunctionExecutor, ModuleInfo, ProcessArchitecture, ProcessTrait, ReturnKind};
+    use remu64::Permission;
+    use remu64::memory::{MemoryTrait, OwnedMemory};
+
+    struct Bare32;
+    impl ProcessTrait for Bare32 {
+        fn get_module_by_name(&self, _name: &str) -> Option<ModuleInfo> {
+            None
+        }
+        fn get_module_base_address(&self, _name: &str) -> Option<u64> {
+            None
+        }
+        fn list_modules(&self) -> Vec<ModuleInfo> {
+            Vec::new()
+        }
+        fn find_module_for_address(&self, _address: u64) -> Option<(String, u64, u64)> {
+            None
+        }
+        fn create_memory(&self) -> anyhow::Result<VmMemory> {
+            Ok(std::sync::Arc::new(OwnedMemory::new()))
+        }
+        fn get_teb_address(&self) -> anyhow::Result<u64> {
+            Ok(0x7020_0000)
+        }
+        fn get_architecture(&self) -> ProcessArchitecture {
+            ProcessArchitecture::X86
+        }
+    }
+    static PROCESS: Bare32 = Bare32;
+    const CODE: u64 = 0x0060_0000;
+
+    let mut executor = FunctionExecutor::new(&PROCESS).unwrap();
+    executor.install_windows_environment().unwrap();
+    let memory = &mut executor.vm_context.engine.memory;
+    memory.map(0x7020_0000, 0x2000, Permission::ALL).unwrap();
+    memory.map(CODE, 0x1000, Permission::ALL).unwrap();
+    // `xor eax, eax; mov [eax], eax; ret`: a write to address zero.
+    memory.write(CODE, &[0x31, 0xc0, 0x89, 0x00, 0xc3]).unwrap();
+
+    let error = executor
+        .execute_win32_function(CODE, Abi::Cdecl32, vec![], ReturnKind::InRegister)
+        .expect_err("a fault in a 32-bit guest must fail the run")
+        .to_string();
+    for needle in [
+        "SEH dispatch for a 32-bit guest is not implemented; the fault was",
+        "STATUS_ACCESS_VIOLATION",
+        "FS:[0]",
+    ] {
+        assert!(
+            error.contains(needle),
+            "the 32-bit refusal must say `{needle}`; it says: {error}"
+        );
+    }
+}
+
+// ===========================================================================
+// The oracle
+// ===========================================================================
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod oracle {
+    /// Nothing reads this. It ties this module's `#[cfg]` to the gate that
+    /// claims these comparisons are running (see `unwind_host_oracle.rs`).
+    pub(super) const COMPILED: () = ();
+
+    use iced_x86::IcedError;
+    use iced_x86::code_asm::*;
+    use rdex::winapi::UnhandledException;
+
+    use crate::seh_fixture::results::*;
+    use crate::seh_fixture::{
+        self as fx, Arena, Guest, ModuleBuilder, Recorded, Scope, SynthModule, UNW_FLAG_EHANDLER,
+        UNW_FLAG_UHANDLER, guarded_epilogue, guarded_prologue, guarded_unwind_info, host_export,
+        log, record_pointers, scope_table, win32,
+    };
+
+    const STATUS_BREAKPOINT: u32 = 0x8000_0003;
+    const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
+    const STATUS_ILLEGAL_INSTRUCTION: u32 = 0xC000_001D;
+    const STATUS_INTEGER_DIVIDE_BY_ZERO: u32 = 0xC000_0094;
+    const STATUS_PRIVILEGED_INSTRUCTION: u32 = 0xC000_0096;
+    const EXCEPTION_SOFTWARE_ORIGINATE: u32 = 0x80;
+    /// What the host hands a handler as `ContextFlags` for a hardware
+    /// exception: `CONTEXT_FULL | CONTEXT_SEGMENTS | CONTEXT_DEBUG_REGISTERS
+    /// | CONTEXT_XSTATE`. Measured 2026-09-18; the first draft assumed the
+    /// capture's `0x10000f`.
+    const HARDWARE_CONTEXT_FLAGS: u32 = 0x0010_005f;
+    /// And for `RaiseException`: the same without the debug registers.
+    const SOFTWARE_CONTEXT_FLAGS: u32 = 0x0010_004f;
+    const EXCEPTION_EXECUTE_HANDLER: i32 = 1;
+    const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
+    const EXCEPTION_CONTINUE_EXECUTION: i32 = -1;
+    /// Both handler flags, as MSVC sets them for a function with `__try`.
+    const BOTH_HANDLERS: u8 = UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER;
+
+    // -----------------------------------------------------------------------
+    // The pieces
+    // -----------------------------------------------------------------------
+
+    /// A guarded function: its entry, the try range, the landing pad and
+    /// its end.
+    struct Guarded {
+        function: u64,
+        try_begin: u64,
+        try_end: u64,
+        landing: u64,
+        end: u64,
+    }
+
+    /// `f(rcx, rdx, r8, r9)`: the guarded prologue, `body` inside the try
+    /// range, a fall-through return of `0x11`, and a landing pad that
+    /// records `rax`, logs, and returns 7.
+    fn guarded(
+        builder: &mut ModuleBuilder<'_>,
+        body: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>,
+    ) -> Guarded {
+        let results = builder.results();
+        let (function, labels) = builder.code(|a| {
+            let mut try_begin = a.create_label();
+            let mut try_end = a.create_label();
+            let mut landing = a.create_label();
+            let mut done = a.create_label();
+            let mut end = a.create_label();
+            guarded_prologue(a, results)?;
+            a.set_label(&mut try_begin)?;
+            body(a)?;
+            // MSVC never ends a `__try` on a `call`: the return address must
+            // fall inside the half-open scope for the frame above a faulting
+            // callee to find its handler (measured: without this, the host
+            // walks past the frame and the fault into a called reserved page
+            // is unhandled).
+            a.nop()?;
+            a.set_label(&mut try_end)?;
+            a.mov(eax, 0x11)?;
+            a.jmp(done)?;
+            a.set_label(&mut landing)?;
+            a.mov(rcx, results)?;
+            a.mov(qword_ptr(rcx + LANDING_RAX), rax)?;
+            log(a, results, TAG_LANDING)?;
+            a.mov(eax, 7)?;
+            a.set_label(&mut done)?;
+            guarded_epilogue(a)?;
+            a.set_label(&mut end)?;
+            a.nop()?;
+            Ok(vec![try_begin, try_end, landing, end])
+        });
+        Guarded {
+            function,
+            try_begin: labels[0],
+            try_end: labels[1],
+            landing: labels[2],
+            end: labels[3],
+        }
+    }
+
+    /// An `__except` filter: `filter(rcx = EXCEPTION_POINTERS*, rdx =
+    /// establisher)` records the pointers and the frame, logs `tag`, and
+    /// answers `value`.
+    fn filter(builder: &mut ModuleBuilder<'_>, tag: i32, value: i32) -> u64 {
+        let results = builder.results();
+        let (address, _) = builder.code(|a| {
+            log(a, results, tag)?;
+            record_pointers(a, results)?;
+            a.mov(qword_ptr(rax + ESTABLISHER), rdx)?;
+            a.mov(eax, value as u32)?;
+            a.ret()?;
+            Ok(vec![])
+        });
+        address
+    }
+
+    /// A `__finally`: `finally(rcx = AbnormalTermination, rdx =
+    /// establisher)` counts, records both, and logs.
+    fn finally(builder: &mut ModuleBuilder<'_>) -> u64 {
+        let results = builder.results();
+        let (address, _) = builder.code(|a| {
+            a.mov(rax, results)?;
+            a.inc(qword_ptr(rax + FINALLY_COUNT))?;
+            a.mov(qword_ptr(rax + FINALLY_ABNORMAL), rcx)?;
+            a.mov(qword_ptr(rax + ESTABLISHER), rdx)?;
+            log(a, results, TAG_FINALLY)?;
+            a.ret()?;
+            Ok(vec![])
+        });
+        address
+    }
+
+    /// What a vectored handler does to the context before continuing.
+    #[derive(Debug, Clone, Copy)]
+    enum Fix {
+        /// Nothing.
+        None,
+        /// `Rax = value`.
+        Rax(u64),
+        /// `Rip += 1`.
+        AdvanceRip,
+        /// `Rip = address`.
+        RipTo(u64),
+    }
+
+    /// A vectored handler (or the unhandled filter): `handler(rcx =
+    /// EXCEPTION_POINTERS*)` answers `EXCEPTION_CONTINUE_SEARCH` unless the
+    /// record's code is `code` and — when `inside` is given — its address is
+    /// inside that range; then it logs `tag`, records the pointers, counts
+    /// a hit, applies `fix`, and answers `answer`.
+    fn vectored(
+        builder: &mut ModuleBuilder<'_>,
+        tag: i32,
+        code: u32,
+        inside: Option<(u64, u64)>,
+        fix: Fix,
+        answer: i32,
+    ) -> u64 {
+        let results = builder.results();
+        let (address, _) = builder.code(|a| {
+            let mut search = a.create_label();
+            a.mov(r8, qword_ptr(rcx))?;
+            a.cmp(dword_ptr(r8), code as i32)?;
+            a.jne(search)?;
+            if let Some((low, high)) = inside {
+                a.mov(r10, qword_ptr(r8 + 0x10))?;
+                a.mov(rax, low)?;
+                a.cmp(r10, rax)?;
+                a.jb(search)?;
+                a.mov(rax, high)?;
+                a.cmp(r10, rax)?;
+                a.jae(search)?;
+            }
+            log(a, results, tag)?;
+            record_pointers(a, results)?;
+            a.inc(qword_ptr(rax + HITS))?;
+            match fix {
+                Fix::None => {}
+                Fix::Rax(value) => {
+                    a.mov(r10, value)?;
+                    a.mov(qword_ptr(r9 + 0x78), r10)?;
+                }
+                Fix::AdvanceRip => {
+                    a.add(qword_ptr(r9 + 0xf8), 1)?;
+                }
+                Fix::RipTo(target) => {
+                    a.mov(r10, target)?;
+                    a.mov(qword_ptr(r9 + 0xf8), r10)?;
+                }
+            }
+            a.mov(eax, answer as u32)?;
+            a.ret()?;
+            a.set_label(&mut search)?;
+            a.xor(eax, eax)?;
+            a.ret()?;
+            Ok(vec![])
+        });
+        address
+    }
+
+    /// The faulting instruction sequences the table of hardware faults is
+    /// measured on.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Fault {
+        WriteNull,
+        ReadNull,
+        Cli,
+        In,
+        Ud2,
+        InvalidBytes,
+        DivZero,
+        ReadReserved,
+        WriteReserved,
+        CallReserved,
+        CallNoExec,
+    }
+
+    impl Fault {
+        const ALL: [Fault; 11] = [
+            Fault::WriteNull,
+            Fault::ReadNull,
+            Fault::Cli,
+            Fault::In,
+            Fault::Ud2,
+            Fault::InvalidBytes,
+            Fault::DivZero,
+            Fault::ReadReserved,
+            Fault::WriteReserved,
+            Fault::CallReserved,
+            Fault::CallNoExec,
+        ];
+
+        fn emit(
+            self,
+            a: &mut CodeAssembler,
+            reserved: u64,
+            data_page: u64,
+        ) -> Result<(), IcedError> {
+            match self {
+                Fault::WriteNull => {
+                    a.xor(ecx, ecx)?;
+                    a.mov(dword_ptr(rcx), 1)
+                }
+                Fault::ReadNull => {
+                    a.xor(ecx, ecx)?;
+                    a.mov(eax, dword_ptr(rcx))
+                }
+                Fault::Cli => a.cli(),
+                Fault::In => {
+                    a.mov(edx, 0x80)?;
+                    a.in_(al, dx)
+                }
+                Fault::Ud2 => a.ud2(),
+                Fault::InvalidBytes => {
+                    // `06` is `push es`, invalid in 64-bit mode.
+                    a.db(&[0x06])
+                }
+                Fault::DivZero => {
+                    a.xor(ecx, ecx)?;
+                    a.xor(edx, edx)?;
+                    a.mov(eax, 1)?;
+                    a.div(ecx)
+                }
+                Fault::ReadReserved => {
+                    a.mov(rcx, reserved + 0x10)?;
+                    a.mov(eax, dword_ptr(rcx))
+                }
+                Fault::WriteReserved => {
+                    a.mov(rcx, reserved + 0x20)?;
+                    a.mov(dword_ptr(rcx), 1)
+                }
+                Fault::CallReserved => {
+                    a.mov(rax, reserved + 0x30)?;
+                    a.call(rax)
+                }
+                Fault::CallNoExec => {
+                    a.mov(rax, data_page)?;
+                    a.call(rax)
+                }
+            }
+        }
+
+        /// The host's record, pinned by hand before the emulator is
+        /// compared with it: the status, the parameter count, and
+        /// `ExceptionInformation[0]` when there is one.
+        ///
+        /// The `Cli` and `In` rows are also what holds
+        /// `record_for_fault`'s reading of the engine's
+        /// `FaultsInUserMode` *message* (`(#GP: I/O privilege level)`): the
+        /// engine's error carries no fault class, only its string, so a
+        /// rename there would demote `cli` to the run's error — and these
+        /// two rows would go red. The `InvalidBytes` row holds the `#UD`
+        /// reading the same way.
+        fn expected(self, reserved: u64, data_page: u64) -> (u32, u32, Option<(u64, u64)>) {
+            match self {
+                Fault::WriteNull => (STATUS_ACCESS_VIOLATION, 2, Some((1, 0))),
+                Fault::ReadNull => (STATUS_ACCESS_VIOLATION, 2, Some((0, 0))),
+                Fault::Cli | Fault::In => (STATUS_PRIVILEGED_INSTRUCTION, 0, None),
+                Fault::Ud2 | Fault::InvalidBytes => (STATUS_ILLEGAL_INSTRUCTION, 0, None),
+                Fault::DivZero => (STATUS_INTEGER_DIVIDE_BY_ZERO, 0, None),
+                Fault::ReadReserved => (STATUS_ACCESS_VIOLATION, 2, Some((0, reserved + 0x10))),
+                Fault::WriteReserved => (STATUS_ACCESS_VIOLATION, 2, Some((1, reserved + 0x20))),
+                Fault::CallReserved => (STATUS_ACCESS_VIOLATION, 2, Some((8, reserved + 0x30))),
+                Fault::CallNoExec => (STATUS_ACCESS_VIOLATION, 2, Some((8, data_page))),
+            }
+        }
+
+        /// Whether the faulting `Rip` is the target of the call rather than
+        /// the instruction inside the try range.
+        fn faults_at_target(self) -> bool {
+            matches!(self, Fault::CallReserved | Fault::CallNoExec)
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Running both sides
+    // -----------------------------------------------------------------------
+
+    /// Run `function(0, 0, 0, 0)` natively, with the thunk pointing at
+    /// `ntdll`'s `__C_specific_handler`.
+    fn run_host(module: &SynthModule, arena: &Arena, function: u64) -> u64 {
+        module.host_handler(arena);
+        // SAFETY: the function is complete machine code with registered
+        // unwind data, its fault is dispatched to handlers in the same
+        // module that return or land inside it, and it preserves every
+        // nonvolatile register.
+        let stub: win32::Stub = unsafe { std::mem::transmute(function) };
+        // SAFETY: as above.
+        unsafe { stub(0, 0, 0, 0) }
+    }
+
+    /// Run the same under the emulator, with the thunk pointing at the
+    /// shim's trampoline.
+    fn run_guest(module: &SynthModule, guest: &mut Guest, function: u64) -> anyhow::Result<u64> {
+        module.guest_handler(guest);
+        guest.run(function, [0, 0, 0, 0])
+    }
+
+    /// Register a vectored handler on the host for the duration of `run`.
+    fn with_host_vectored<T>(first: bool, handler: u64, run: impl FnOnce() -> T) -> T {
+        // SAFETY: the handler is a leaf in the arena with the documented
+        // signature, and is removed before the arena could go away (it
+        // never does).
+        let registered = unsafe {
+            win32::AddVectoredExceptionHandler(
+                u32::from(first),
+                std::mem::transmute::<u64, win32::VectoredHandler>(handler),
+            )
+        };
+        assert!(
+            !registered.is_null(),
+            "AddVectoredExceptionHandler refused the handler"
+        );
+        let value = run();
+        // SAFETY: the handle is the one registered above.
+        let removed = unsafe { win32::RemoveVectoredExceptionHandler(registered) };
+        assert!(
+            removed != 0,
+            "RemoveVectoredExceptionHandler refused the handle"
+        );
+        value
+    }
+
+    /// The fields two sides' handlers must agree on, with the stack
+    /// pointers stated relative to the guarded frame. `software` excludes
+    /// the address and `Rip`, which differ by construction for
+    /// `RaiseException` (see the module docs).
+    fn assert_agree(theirs: &Recorded, ours: &Recorded, what: &str, software: bool) {
+        assert_eq!(
+            ours.log_names(),
+            theirs.log_names(),
+            "{what}: the order of handler invocations under the emulator (left) is not the host's (right)"
+        );
+        assert_eq!(ours.code, theirs.code, "{what}: ExceptionCode");
+        assert_eq!(ours.flags, theirs.flags, "{what}: ExceptionFlags");
+        if !software {
+            assert_eq!(
+                ours.address, theirs.address,
+                "{what}: ExceptionAddress (left: emulator, right: host)"
+            );
+            assert_eq!(
+                ours.context_rip, theirs.context_rip,
+                "{what}: the context's Rip (left: emulator, right: host)"
+            );
+        }
+        assert_eq!(
+            ours.number_parameters, theirs.number_parameters,
+            "{what}: NumberParameters"
+        );
+        let parameters = (theirs.number_parameters as usize).min(2);
+        assert_eq!(
+            &ours.information[..parameters],
+            &theirs.information[..parameters],
+            "{what}: ExceptionInformation"
+        );
+        assert_eq!(
+            ours.context_flags, theirs.context_flags,
+            "{what}: the context's ContextFlags"
+        );
+        if !software {
+            assert_eq!(
+                ours.context_rsp.wrapping_sub(ours.frame_rsp),
+                theirs.context_rsp.wrapping_sub(theirs.frame_rsp),
+                "{what}: the context's Rsp relative to the guarded frame"
+            );
+        }
+        assert_eq!(
+            ours.establisher == 0,
+            theirs.establisher == 0,
+            "{what}: whether a frame handler recorded an establisher frame (left: emulator, right: host)"
+        );
+        if theirs.establisher != 0 {
+            assert_eq!(
+                ours.establisher.wrapping_sub(ours.frame_rsp),
+                theirs.establisher.wrapping_sub(theirs.frame_rsp),
+                "{what}: the establisher frame relative to the guarded frame"
+            );
+        }
+        assert_eq!(
+            ours.landing_rax, theirs.landing_rax,
+            "{what}: rax at the landing pad"
+        );
+        assert_eq!(
+            ours.finally_count, theirs.finally_count,
+            "{what}: __finally count"
+        );
+        assert_eq!(
+            ours.finally_abnormal, theirs.finally_abnormal,
+            "{what}: AbnormalTermination"
+        );
+        assert_eq!(
+            ours.rax_after, theirs.rax_after,
+            "{what}: rax after the continue"
+        );
+        assert_eq!(ours.hits, theirs.hits, "{what}: handler hits");
+        assert_eq!(
+            ours.chained_code, theirs.chained_code,
+            "{what}: the code of the record the handler's record chains to"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // (a), (g) and the table of faults: a fault under __try
+    // -----------------------------------------------------------------------
+
+    /// Every hardware fault the engine can raise, under `__try` with a
+    /// filter that executes the handler: the host's record is pinned by
+    /// hand (the status, the parameter count, `ExceptionInformation`), then
+    /// the emulator's record, context, establisher, landing `rax`, order
+    /// and return value are compared with it.
+    #[test]
+    fn a_fault_under_try_reaches_the_except_as_the_host_dispatches_it() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        for (index, fault) in Fault::ALL.iter().copied().enumerate() {
+            let arena = Arena::new(index as u64);
+            let mut guest = Guest::bare(&arena);
+            let mut builder = ModuleBuilder::new(&arena, &mut guest);
+            let reserved = arena.reserved();
+            let data_page = builder.base() + u64::from(fx::SYNTH_DATA_PAGE);
+            let (thunk_rva, slot) = builder.handler_thunk();
+            let guarded = guarded(&mut builder, |a| fault.emit(a, reserved, data_page));
+            let filter_at = filter(&mut builder, TAG_FILTER, EXCEPTION_EXECUTE_HANDLER);
+            let scopes = scope_table(&[Scope {
+                begin: builder.rva(guarded.try_begin),
+                end: builder.rva(guarded.try_end),
+                handler: builder.rva(filter_at),
+                jump_target: builder.rva(guarded.landing),
+            }]);
+            builder.function(
+                guarded.function,
+                guarded.end,
+                guarded_unwind_info(BOTH_HANDLERS, Some((thunk_rva, &scopes))),
+            );
+            let module = builder.finish(thunk_rva, slot);
+            let what = format!("{fault:?}");
+
+            module.clear_results(&arena, &mut guest);
+            let host_value = run_host(&module, &arena, guarded.function);
+            let theirs = module.host_results(&arena);
+            let (code, parameters, information) = fault.expected(reserved, data_page);
+            assert_eq!(theirs.code, code, "{what}: the host's status");
+            assert_eq!(
+                theirs.number_parameters, parameters,
+                "{what}: the host's parameter count"
+            );
+            if let Some((kind, address)) = information {
+                assert_eq!(
+                    theirs.information,
+                    [kind, address],
+                    "{what}: the host's ExceptionInformation"
+                );
+            }
+            assert_eq!(
+                theirs.log_names(),
+                ["filter", "landing"],
+                "{what}: the host runs the filter, then lands"
+            );
+            assert!(
+                theirs.address >= guarded.try_begin && theirs.address < guarded.try_end
+                    || fault.faults_at_target(),
+                "{what}: the host's ExceptionAddress {:#x} is inside the try range",
+                theirs.address
+            );
+            assert_eq!(
+                theirs.context_rip, theirs.address,
+                "{what}: a fault's Rip is the faulting instruction on the host"
+            );
+            assert_eq!(
+                theirs.context_flags, HARDWARE_CONTEXT_FLAGS,
+                "{what}: the host's ContextFlags"
+            );
+            assert_eq!(
+                theirs.landing_rax as u32, code,
+                "{what}: the host lands with Rax = ExceptionCode"
+            );
+            assert_eq!(
+                theirs.establisher, theirs.frame_rsp,
+                "{what}: the host's establisher frame is the guarded frame"
+            );
+            assert_eq!(host_value, 7, "{what}: the host returns from the __except");
+
+            module.clear_results(&arena, &mut guest);
+            let guest_value =
+                run_guest(&module, &mut guest, guarded.function).unwrap_or_else(|error| {
+                    panic!("{what}: the emulator did not reach the __except: {error:#}")
+                });
+            let ours = module.guest_results(&guest);
+            assert_agree(&theirs, &ours, &what, false);
+            assert_eq!(guest_value, host_value, "{what}: the return value");
+            eprintln!(
+                "seh oracle ({what}): {} ({:#010x}) at {:#x}, {} parameter(s) {:x?}, ContextFlags {:#x}: filter then landing with rax {:#x}, returned {host_value} on both sides",
+                status_name(theirs.code),
+                theirs.code,
+                theirs.address,
+                theirs.number_parameters,
+                &theirs.information[..(theirs.number_parameters as usize).min(2)],
+                theirs.context_flags,
+                theirs.landing_rax
+            );
+        }
+    }
+
+    fn status_name(code: u32) -> &'static str {
+        match code {
+            STATUS_BREAKPOINT => "STATUS_BREAKPOINT",
+            STATUS_ACCESS_VIOLATION => "STATUS_ACCESS_VIOLATION",
+            STATUS_ILLEGAL_INSTRUCTION => "STATUS_ILLEGAL_INSTRUCTION",
+            STATUS_INTEGER_DIVIDE_BY_ZERO => "STATUS_INTEGER_DIVIDE_BY_ZERO",
+            STATUS_PRIVILEGED_INSTRUCTION => "STATUS_PRIVILEGED_INSTRUCTION",
+            _ => "?",
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // (b): nested scopes
+    // -----------------------------------------------------------------------
+
+    /// An inner `__except(EXCEPTION_CONTINUE_SEARCH)` inside an outer
+    /// `__except(EXCEPTION_EXECUTE_HANDLER)`: the scope table is searched
+    /// inner scope first, so the inner filter runs, declines, the outer
+    /// runs, and the outer landing pad is reached — on both sides.
+    #[test]
+    fn nested_scopes_are_searched_inner_first() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let arena = Arena::new(20);
+        let mut guest = Guest::bare(&arena);
+        let mut builder = ModuleBuilder::new(&arena, &mut guest);
+        let (thunk_rva, slot) = builder.handler_thunk();
+        let results = builder.results();
+        // The outer try holds the inner try and the inner landing pad; the
+        // inner landing pad is never reached and logs itself if it is.
+        let (function, labels) = builder.code(|a| {
+            let mut outer_begin = a.create_label();
+            let mut inner_begin = a.create_label();
+            let mut inner_end = a.create_label();
+            let mut inner_landing = a.create_label();
+            let mut outer_end = a.create_label();
+            let mut outer_landing = a.create_label();
+            let mut done = a.create_label();
+            let mut end = a.create_label();
+            guarded_prologue(a, results)?;
+            a.set_label(&mut outer_begin)?;
+            a.nop()?;
+            a.set_label(&mut inner_begin)?;
+            a.xor(ecx, ecx)?;
+            a.mov(dword_ptr(rcx), 1)?;
+            a.set_label(&mut inner_end)?;
+            a.jmp(outer_end)?;
+            a.set_label(&mut inner_landing)?;
+            log(a, results, TAG_LANDING_INNER)?;
+            a.set_label(&mut outer_end)?;
+            a.mov(eax, 0x11)?;
+            a.jmp(done)?;
+            a.set_label(&mut outer_landing)?;
+            a.mov(rcx, results)?;
+            a.mov(qword_ptr(rcx + LANDING_RAX), rax)?;
+            log(a, results, TAG_LANDING)?;
+            a.mov(eax, 7)?;
+            a.set_label(&mut done)?;
+            guarded_epilogue(a)?;
+            a.set_label(&mut end)?;
+            a.nop()?;
+            Ok(vec![
+                outer_begin,
+                inner_begin,
+                inner_end,
+                inner_landing,
+                outer_end,
+                outer_landing,
+                end,
+            ])
+        });
+        let inner_filter = filter(&mut builder, TAG_FILTER_INNER, EXCEPTION_CONTINUE_SEARCH);
+        let outer_filter = filter(&mut builder, TAG_FILTER_OUTER, EXCEPTION_EXECUTE_HANDLER);
+        let scopes = scope_table(&[
+            Scope {
+                begin: builder.rva(labels[1]),
+                end: builder.rva(labels[2]),
+                handler: builder.rva(inner_filter),
+                jump_target: builder.rva(labels[3]),
+            },
+            Scope {
+                begin: builder.rva(labels[0]),
+                end: builder.rva(labels[4]),
+                handler: builder.rva(outer_filter),
+                jump_target: builder.rva(labels[5]),
+            },
+        ]);
+        builder.function(
+            function,
+            labels[6],
+            guarded_unwind_info(BOTH_HANDLERS, Some((thunk_rva, &scopes))),
+        );
+        let module = builder.finish(thunk_rva, slot);
+
+        module.clear_results(&arena, &mut guest);
+        let host_value = run_host(&module, &arena, function);
+        let theirs = module.host_results(&arena);
+        assert_eq!(
+            theirs.log_names(),
+            ["filter(inner)", "filter(outer)", "landing"],
+            "the host searches the inner scope first"
+        );
+        assert_eq!(host_value, 7);
+
+        module.clear_results(&arena, &mut guest);
+        let guest_value = run_guest(&module, &mut guest, function).unwrap_or_else(|error| {
+            panic!("the emulator did not reach the outer __except: {error:#}")
+        });
+        let ours = module.guest_results(&guest);
+        assert_agree(&theirs, &ours, "nested scopes", false);
+        assert_eq!(guest_value, host_value);
+        eprintln!(
+            "seh oracle (nested scopes): {:?} on both sides, returned {host_value}",
+            theirs.log_names()
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // (c): __finally
+    // -----------------------------------------------------------------------
+
+    /// A `__try { __try { fault } __finally { count++ } } __except(1) {}`:
+    /// the outer filter chooses the handler, the unwind runs the
+    /// `__finally` once with `AbnormalTermination` true, then the landing
+    /// pad — on both sides.
+    #[test]
+    fn a_finally_runs_once_on_the_way_to_the_except() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let arena = Arena::new(21);
+        let mut guest = Guest::bare(&arena);
+        let mut builder = ModuleBuilder::new(&arena, &mut guest);
+        let (thunk_rva, slot) = builder.handler_thunk();
+        let results = builder.results();
+        let (function, labels) = builder.code(|a| {
+            let mut outer_begin = a.create_label();
+            let mut inner_begin = a.create_label();
+            let mut inner_end = a.create_label();
+            let mut outer_end = a.create_label();
+            let mut outer_landing = a.create_label();
+            let mut done = a.create_label();
+            let mut end = a.create_label();
+            guarded_prologue(a, results)?;
+            a.set_label(&mut outer_begin)?;
+            a.nop()?;
+            a.set_label(&mut inner_begin)?;
+            a.xor(ecx, ecx)?;
+            a.mov(dword_ptr(rcx), 1)?;
+            a.set_label(&mut inner_end)?;
+            a.nop()?;
+            a.set_label(&mut outer_end)?;
+            a.mov(eax, 0x11)?;
+            a.jmp(done)?;
+            a.set_label(&mut outer_landing)?;
+            a.mov(rcx, results)?;
+            a.mov(qword_ptr(rcx + LANDING_RAX), rax)?;
+            log(a, results, TAG_LANDING)?;
+            a.mov(eax, 7)?;
+            a.set_label(&mut done)?;
+            guarded_epilogue(a)?;
+            a.set_label(&mut end)?;
+            a.nop()?;
+            Ok(vec![
+                outer_begin,
+                inner_begin,
+                inner_end,
+                outer_end,
+                outer_landing,
+                end,
+            ])
+        });
+        let finally_at = finally(&mut builder);
+        let outer_filter = filter(&mut builder, TAG_FILTER_OUTER, EXCEPTION_EXECUTE_HANDLER);
+        let scopes = scope_table(&[
+            Scope {
+                begin: builder.rva(labels[1]),
+                end: builder.rva(labels[2]),
+                handler: builder.rva(finally_at),
+                jump_target: 0,
+            },
+            Scope {
+                begin: builder.rva(labels[0]),
+                end: builder.rva(labels[3]),
+                handler: builder.rva(outer_filter),
+                jump_target: builder.rva(labels[4]),
+            },
+        ]);
+        builder.function(
+            function,
+            labels[5],
+            guarded_unwind_info(BOTH_HANDLERS, Some((thunk_rva, &scopes))),
+        );
+        let module = builder.finish(thunk_rva, slot);
+
+        module.clear_results(&arena, &mut guest);
+        let host_value = run_host(&module, &arena, function);
+        let theirs = module.host_results(&arena);
+        assert_eq!(
+            theirs.log_names(),
+            ["filter(outer)", "finally", "landing"],
+            "the host runs the filter, the __finally, then lands"
+        );
+        assert_eq!(theirs.finally_count, 1, "the host runs the __finally once");
+        assert_eq!(theirs.finally_abnormal, 1, "with AbnormalTermination true");
+        assert_eq!(host_value, 7);
+
+        module.clear_results(&arena, &mut guest);
+        let guest_value = run_guest(&module, &mut guest, function)
+            .unwrap_or_else(|error| panic!("the emulator did not reach the __except: {error:#}"));
+        let ours = module.guest_results(&guest);
+        assert_agree(&theirs, &ours, "__finally", false);
+        assert_eq!(guest_value, host_value);
+        eprintln!(
+            "seh oracle (__finally): {:?}, the __finally ran {} time(s) with AbnormalTermination {} on both sides",
+            theirs.log_names(),
+            theirs.finally_count,
+            theirs.finally_abnormal
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // (d): RaiseException under a vectored handler
+    // -----------------------------------------------------------------------
+
+    /// `RaiseException(0xE0DE0002, 0, 1, &arg)` caught by a vectored
+    /// handler that sets `Rax` and continues: the function sees the new
+    /// `Rax` after the call. The record's code, flags, parameter and the
+    /// continuation are the host's; the address rule is pinned per side.
+    #[test]
+    fn raise_exception_reaches_a_vectored_handler_that_fixes_rax_and_continues() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        const CODE: u32 = 0xE0DE_0002;
+        const FIXED_RAX: u64 = 0x5EED_0000_0000_0002;
+        let arena = Arena::new(22);
+        let mut guest = Guest::bare(&arena);
+        let mut builder = ModuleBuilder::new(&arena, &mut guest);
+        let (thunk_rva, slot) = builder.handler_thunk();
+        let results = builder.results();
+        let (function, labels) = builder.code(|a| {
+            let mut raise_slot = a.create_label();
+            let mut after = a.create_label();
+            let mut end = a.create_label();
+            guarded_prologue(a, results)?;
+            a.mov(qword_ptr(rax + RAISE_ARGUMENT), 0x1234)?;
+            a.lea(r9, qword_ptr(rax + RAISE_ARGUMENT))?;
+            a.mov(r8d, 1)?;
+            a.xor(edx, edx)?;
+            a.mov(ecx, CODE)?;
+            a.call(qword_ptr(raise_slot))?;
+            a.set_label(&mut after)?;
+            a.mov(rcx, results)?;
+            a.mov(qword_ptr(rcx + RAX_AFTER), rax)?;
+            log(a, results, TAG_AFTER_RAISE)?;
+            a.mov(eax, 7)?;
+            guarded_epilogue(a)?;
+            a.set_label(&mut end)?;
+            a.nop()?;
+            a.set_label(&mut raise_slot)?;
+            a.dq(&[0])?;
+            Ok(vec![after, end, raise_slot])
+        });
+        builder.function(function, labels[1], guarded_unwind_info(0, None));
+        let veh = vectored(
+            &mut builder,
+            TAG_VEH,
+            CODE,
+            None,
+            Fix::Rax(FIXED_RAX),
+            EXCEPTION_CONTINUE_EXECUTION,
+        );
+        let module = builder.finish(thunk_rva, slot);
+        let after = labels[0];
+        let raise_slot = labels[2];
+
+        module.clear_results(&arena, &mut guest);
+        let host_raise = host_export("kernel32.dll", c"RaiseException");
+        arena.host_put(raise_slot, &host_raise.to_le_bytes());
+        let host_value = with_host_vectored(true, veh, || run_host(&module, &arena, function));
+        let theirs = module.host_results(&arena);
+        assert_eq!(theirs.log_names(), ["veh", "after RaiseException"]);
+        assert_eq!(theirs.code, CODE);
+        assert_eq!(
+            theirs.flags, EXCEPTION_SOFTWARE_ORIGINATE,
+            "the host's RaiseException record carries EXCEPTION_SOFTWARE_ORIGINATE and nothing else for flags 0"
+        );
+        assert_eq!(theirs.number_parameters, 1);
+        assert_eq!(theirs.information[0], 0x1234);
+        assert_eq!(
+            theirs.address, theirs.context_rip,
+            "on the host, ExceptionAddress and the context's Rip are one value"
+        );
+        assert!(
+            !arena.contains(theirs.address),
+            "and it is inside the host's RaiseException, not the caller: {:#x}",
+            theirs.address
+        );
+        assert!(
+            theirs.context_rsp < theirs.frame_rsp,
+            "the host's context Rsp {:#x} is below the caller's frame {:#x}: the capture is inside RtlRaiseException's frames",
+            theirs.context_rsp,
+            theirs.frame_rsp
+        );
+        assert_eq!(
+            theirs.context_flags, SOFTWARE_CONTEXT_FLAGS,
+            "the host's ContextFlags for a raised exception"
+        );
+        assert_eq!(
+            theirs.rax_after, FIXED_RAX,
+            "the host continues with the handler's Rax"
+        );
+        assert_eq!(host_value, 7);
+
+        module.clear_results(&arena, &mut guest);
+        let guest_raise = guest.trampoline("RaiseException");
+        guest.put(raise_slot, &guest_raise.to_le_bytes());
+        let handle = guest
+            .call_api("AddVectoredExceptionHandler", [1, veh, 0, 0])
+            .expect("AddVectoredExceptionHandler");
+        assert_ne!(handle, 0);
+        let guest_value = run_guest(&module, &mut guest, function).unwrap_or_else(|error| {
+            panic!("the emulator did not continue past RaiseException: {error:#}")
+        });
+        let removed = guest
+            .call_api("RemoveVectoredExceptionHandler", [handle, 0, 0, 0])
+            .expect("RemoveVectoredExceptionHandler");
+        assert_eq!(removed, 1);
+        let ours = module.guest_results(&guest);
+        assert_agree(&theirs, &ours, "RaiseException", true);
+        // The emulator's rule, per field — what a guest can observe. The
+        // address is outside the guest's image on both sides (a handler that
+        // range-checks it sees the same class of answer); `Rip` is the
+        // caller's return address here, where the host's is inside
+        // kernelbase (a handler comparing the two sees them equal only on
+        // the host); `Rsp` is the caller's here, inside kernelbase's frames
+        // there.
+        assert_eq!(
+            ours.address, guest_raise,
+            "under the emulator, ExceptionAddress is the RaiseException trampoline's own byte"
+        );
+        assert!(
+            !arena.contains(ours.address),
+            "which is outside the guest's image, as the host's is"
+        );
+        assert_eq!(
+            ours.context_rip, after,
+            "and the context's Rip is the caller's return address, where a continue must resume"
+        );
+        assert_eq!(
+            ours.context_rsp, ours.frame_rsp,
+            "and the context's Rsp is the caller's, the frame the shim has no code of its own below"
+        );
+        assert_eq!(guest_value, host_value);
+        eprintln!(
+            "seh oracle (RaiseException): code {CODE:#x}, flags {:#x}, 1 parameter {:#x}, ContextFlags {:#x}; the host's address {:#x} is inside kernelbase (== its Rip) and the emulator's {guest_raise:#x} is the trampoline (Rip {after:#x}, the caller's return address); both continue with Rax {FIXED_RAX:#x} and return {host_value}",
+            theirs.flags, theirs.information[0], theirs.context_flags, theirs.address
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // (e): int3 under a vectored handler
+    // -----------------------------------------------------------------------
+
+    /// `int3` with a vectored handler that advances `Rip` by one and
+    /// continues: `STATUS_BREAKPOINT`, `ExceptionAddress` on the `int3`,
+    /// the context's `Rip` past it — measured on the host and pinned — and
+    /// the run continues on both sides.
+    #[test]
+    fn int3_reaches_a_vectored_handler_that_advances_rip_and_continues() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let arena = Arena::new(23);
+        let mut guest = Guest::bare(&arena);
+        let mut builder = ModuleBuilder::new(&arena, &mut guest);
+        let (thunk_rva, slot) = builder.handler_thunk();
+        let results = builder.results();
+        let (function, labels) = builder.code(|a| {
+            let mut int3_at = a.create_label();
+            let mut end = a.create_label();
+            guarded_prologue(a, results)?;
+            a.set_label(&mut int3_at)?;
+            a.int3()?;
+            a.nop()?;
+            log(a, results, TAG_AFTER_INT3)?;
+            a.mov(eax, 7)?;
+            guarded_epilogue(a)?;
+            a.set_label(&mut end)?;
+            a.nop()?;
+            Ok(vec![int3_at, end])
+        });
+        builder.function(function, labels[1], guarded_unwind_info(0, None));
+        let veh = vectored(
+            &mut builder,
+            TAG_VEH,
+            STATUS_BREAKPOINT,
+            Some((arena.base, arena.base + fx::ARENA_SIZE as u64)),
+            Fix::AdvanceRip,
+            EXCEPTION_CONTINUE_EXECUTION,
+        );
+        let module = builder.finish(thunk_rva, slot);
+        let int3_at = labels[0];
+
+        module.clear_results(&arena, &mut guest);
+        let host_value = with_host_vectored(true, veh, || run_host(&module, &arena, function));
+        let theirs = module.host_results(&arena);
+        assert_eq!(theirs.log_names(), ["veh", "after int3"]);
+        assert_eq!(theirs.code, STATUS_BREAKPOINT);
+        assert_eq!(
+            theirs.address, int3_at,
+            "the host's ExceptionAddress is the int3"
+        );
+        // **Measured, and not what the brief said:** the kernel takes the
+        // trap's return address back by one, so the context's `Rip` is on
+        // the `int3` like `ExceptionAddress`, and a handler's `Rip += 1`
+        // lands on the byte after it.
+        assert_eq!(
+            theirs.context_rip, int3_at,
+            "the host's context Rip is on the int3, not past it"
+        );
+        assert_eq!(theirs.flags, 0);
+        assert_eq!(theirs.context_flags, HARDWARE_CONTEXT_FLAGS);
+        assert_eq!(host_value, 7);
+
+        module.clear_results(&arena, &mut guest);
+        let handle = guest
+            .call_api("AddVectoredExceptionHandler", [1, veh, 0, 0])
+            .expect("AddVectoredExceptionHandler");
+        let guest_value = run_guest(&module, &mut guest, function)
+            .unwrap_or_else(|error| panic!("the emulator did not continue past int3: {error:#}"));
+        guest
+            .call_api("RemoveVectoredExceptionHandler", [handle, 0, 0, 0])
+            .expect("RemoveVectoredExceptionHandler");
+        let ours = module.guest_results(&guest);
+        assert_agree(&theirs, &ours, "int3", false);
+        assert_eq!(guest_value, host_value);
+        eprintln!(
+            "seh oracle (int3): STATUS_BREAKPOINT, ExceptionAddress {int3_at:#x} (the int3), Rip {:#x} (on it, not past it), {} parameter(s) {:x?}; both sides continue at Rip + 1 and return {host_value}",
+            theirs.context_rip,
+            theirs.number_parameters,
+            &theirs.information[..(theirs.number_parameters as usize).min(2)]
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // (f): ud2 with no handler
+    // -----------------------------------------------------------------------
+
+    /// `ud2` with no handler at all: the emulator reports `Unhandled` with
+    /// the record the host built — the host's is captured by a vectored
+    /// handler that records it and continues past by redirecting `Rip` to a
+    /// recovery stub, so the host process survives.
+    #[test]
+    fn ud2_with_no_handler_is_unhandled_with_the_record_the_host_built() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let arena = Arena::new(24);
+        let mut guest = Guest::bare(&arena);
+        let mut builder = ModuleBuilder::new(&arena, &mut guest);
+        let (thunk_rva, slot) = builder.handler_thunk();
+        let results = builder.results();
+        let (function, labels) = builder.code(|a| {
+            let mut ud2_at = a.create_label();
+            let mut recovery = a.create_label();
+            let mut end = a.create_label();
+            guarded_prologue(a, results)?;
+            a.set_label(&mut ud2_at)?;
+            a.ud2()?;
+            a.set_label(&mut recovery)?;
+            log(a, results, TAG_RECOVERED)?;
+            a.mov(eax, 0xF)?;
+            guarded_epilogue(a)?;
+            a.set_label(&mut end)?;
+            a.nop()?;
+            Ok(vec![ud2_at, recovery, end])
+        });
+        builder.function(function, labels[2], guarded_unwind_info(0, None));
+        let recovery = labels[1];
+        let veh = vectored(
+            &mut builder,
+            TAG_VEH,
+            STATUS_ILLEGAL_INSTRUCTION,
+            Some((arena.base, arena.base + fx::ARENA_SIZE as u64)),
+            Fix::RipTo(recovery),
+            EXCEPTION_CONTINUE_EXECUTION,
+        );
+        let module = builder.finish(thunk_rva, slot);
+        let ud2_at = labels[0];
+
+        module.clear_results(&arena, &mut guest);
+        let host_value = with_host_vectored(true, veh, || run_host(&module, &arena, function));
+        let theirs = module.host_results(&arena);
+        assert_eq!(theirs.log_names(), ["veh", "recovered"]);
+        assert_eq!(theirs.code, STATUS_ILLEGAL_INSTRUCTION);
+        assert_eq!(theirs.address, ud2_at);
+        assert_eq!(theirs.context_rip, ud2_at);
+        assert_eq!(theirs.number_parameters, 0);
+        assert_eq!(host_value, 0xF);
+
+        module.clear_results(&arena, &mut guest);
+        let error = run_guest(&module, &mut guest, function).expect_err(
+            "with no handler registered the emulator must report the exception unhandled",
+        );
+        let unhandled = error
+            .downcast_ref::<UnhandledException>()
+            .unwrap_or_else(|| panic!("the run's error is not an UnhandledException: {error:#}"));
+        assert_eq!(
+            unhandled.record.code, theirs.code,
+            "the unhandled record's code"
+        );
+        assert_eq!(unhandled.record.flags, theirs.flags, "flags");
+        assert_eq!(unhandled.record.address, theirs.address, "address");
+        assert_eq!(
+            unhandled.record.information.len(),
+            theirs.number_parameters as usize,
+            "parameter count"
+        );
+        assert_eq!(unhandled.depth, 0);
+        assert!(
+            !unhandled.frames.is_empty() && unhandled.frames[0].pc == ud2_at,
+            "the first frame walked is the faulting one: {:?}",
+            unhandled.frames
+        );
+        assert!(
+            unhandled.frames[0].function_entry.is_some() && unhandled.frames[0].handler.is_none(),
+            "the faulting frame has an entry and no handler: {:?}",
+            unhandled.frames[0]
+        );
+        assert_eq!(
+            unhandled.frames.len(),
+            1,
+            "the walk ends at the executor's return sentinel after the one frame: {:?}",
+            unhandled.frames
+        );
+        let text = error.to_string();
+        for needle in [
+            "unhandled exception STATUS_ILLEGAL_INSTRUCTION (0xc000001d)",
+            "1 frame(s) walked",
+            "return sentinel",
+        ] {
+            assert!(
+                text.contains(needle),
+                "the error must say `{needle}`; it says: {text}"
+            );
+        }
+        let ours = module.guest_results(&guest);
+        assert!(
+            ours.log.is_empty(),
+            "no handler ran under the emulator: {:?}",
+            ours.log_names()
+        );
+        eprintln!(
+            "seh oracle (ud2, no handler): the host's record — STATUS_ILLEGAL_INSTRUCTION at {ud2_at:#x}, flags {:#x}, 0 parameters, Rip on the ud2 — is the emulator's Unhandled record, with {} frame walked",
+            theirs.flags,
+            unhandled.frames.len()
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Two vectored handlers, First = 1
+    // -----------------------------------------------------------------------
+
+    /// Handler A registered first with `First = 0`, handler B after it with
+    /// `First = 1`: B runs first and declines, A runs and continues. Both
+    /// sides record the same order and the same continuation.
+    #[test]
+    fn a_first_registration_runs_before_an_earlier_one() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        const CODE: u32 = 0xE0DE_0003;
+        const FIXED_RAX: u64 = 0xA;
+        let arena = Arena::new(25);
+        let mut guest = Guest::bare(&arena);
+        let mut builder = ModuleBuilder::new(&arena, &mut guest);
+        let (thunk_rva, slot) = builder.handler_thunk();
+        let results = builder.results();
+        let (function, labels) = builder.code(|a| {
+            let mut raise_slot = a.create_label();
+            let mut end = a.create_label();
+            guarded_prologue(a, results)?;
+            a.xor(r9d, r9d)?;
+            a.xor(r8d, r8d)?;
+            a.xor(edx, edx)?;
+            a.mov(ecx, CODE)?;
+            a.call(qword_ptr(raise_slot))?;
+            a.mov(rcx, results)?;
+            a.mov(qword_ptr(rcx + RAX_AFTER), rax)?;
+            log(a, results, TAG_AFTER_RAISE)?;
+            a.mov(eax, 7)?;
+            guarded_epilogue(a)?;
+            a.set_label(&mut end)?;
+            a.nop()?;
+            a.set_label(&mut raise_slot)?;
+            a.dq(&[0])?;
+            Ok(vec![end, raise_slot])
+        });
+        builder.function(function, labels[0], guarded_unwind_info(0, None));
+        let veh_a = vectored(
+            &mut builder,
+            TAG_VEH_A,
+            CODE,
+            None,
+            Fix::Rax(FIXED_RAX),
+            EXCEPTION_CONTINUE_EXECUTION,
+        );
+        let veh_b = vectored(
+            &mut builder,
+            TAG_VEH_B,
+            CODE,
+            None,
+            Fix::None,
+            EXCEPTION_CONTINUE_SEARCH,
+        );
+        let module = builder.finish(thunk_rva, slot);
+        let raise_slot = labels[1];
+
+        module.clear_results(&arena, &mut guest);
+        let host_raise = host_export("kernel32.dll", c"RaiseException");
+        arena.host_put(raise_slot, &host_raise.to_le_bytes());
+        let host_value = with_host_vectored(false, veh_a, || {
+            with_host_vectored(true, veh_b, || run_host(&module, &arena, function))
+        });
+        let theirs = module.host_results(&arena);
+        assert_eq!(
+            theirs.log_names(),
+            ["veh B", "veh A", "after RaiseException"],
+            "the host runs the First = 1 registration before the earlier one"
+        );
+        assert_eq!(theirs.rax_after, FIXED_RAX);
+        assert_eq!(
+            theirs.number_parameters, 0,
+            "no arguments: NumberParameters 0"
+        );
+        assert_eq!(host_value, 7);
+
+        module.clear_results(&arena, &mut guest);
+        let guest_raise = guest.trampoline("RaiseException");
+        guest.put(raise_slot, &guest_raise.to_le_bytes());
+        let handle_a = guest
+            .call_api("AddVectoredExceptionHandler", [0, veh_a, 0, 0])
+            .expect("AddVectoredExceptionHandler A");
+        let handle_b = guest
+            .call_api("AddVectoredExceptionHandler", [1, veh_b, 0, 0])
+            .expect("AddVectoredExceptionHandler B");
+        let guest_value = run_guest(&module, &mut guest, function).unwrap_or_else(|error| {
+            panic!("the emulator did not continue past RaiseException: {error:#}")
+        });
+        for handle in [handle_a, handle_b] {
+            guest
+                .call_api("RemoveVectoredExceptionHandler", [handle, 0, 0, 0])
+                .expect("RemoveVectoredExceptionHandler");
+        }
+        let ours = module.guest_results(&guest);
+        assert_agree(&theirs, &ours, "two vectored handlers", true);
+        assert_eq!(guest_value, host_value);
+        eprintln!(
+            "seh oracle (two vectored handlers): {:?} on both sides; A's Rax {FIXED_RAX:#x} continues",
+            theirs.log_names()
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // A vectored handler before the frame handlers
+    // -----------------------------------------------------------------------
+
+    /// A write to address zero under `__try`, with a vectored handler that
+    /// logs and declines: the vectored handler runs before the filter, on
+    /// both sides.
+    #[test]
+    fn a_vectored_handler_runs_before_the_frame_handlers() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let arena = Arena::new(26);
+        let mut guest = Guest::bare(&arena);
+        let mut builder = ModuleBuilder::new(&arena, &mut guest);
+        let (thunk_rva, slot) = builder.handler_thunk();
+        let guarded = guarded(&mut builder, |a| {
+            a.xor(ecx, ecx)?;
+            a.mov(dword_ptr(rcx), 1)
+        });
+        let filter_at = filter(&mut builder, TAG_FILTER, EXCEPTION_EXECUTE_HANDLER);
+        let scopes = scope_table(&[Scope {
+            begin: builder.rva(guarded.try_begin),
+            end: builder.rva(guarded.try_end),
+            handler: builder.rva(filter_at),
+            jump_target: builder.rva(guarded.landing),
+        }]);
+        builder.function(
+            guarded.function,
+            guarded.end,
+            guarded_unwind_info(BOTH_HANDLERS, Some((thunk_rva, &scopes))),
+        );
+        let veh = vectored(
+            &mut builder,
+            TAG_VEH,
+            STATUS_ACCESS_VIOLATION,
+            Some((arena.base, arena.base + fx::ARENA_SIZE as u64)),
+            Fix::None,
+            EXCEPTION_CONTINUE_SEARCH,
+        );
+        let module = builder.finish(thunk_rva, slot);
+
+        module.clear_results(&arena, &mut guest);
+        let host_value =
+            with_host_vectored(false, veh, || run_host(&module, &arena, guarded.function));
+        let theirs = module.host_results(&arena);
+        assert_eq!(theirs.log_names(), ["veh", "filter", "landing"]);
+        assert_eq!(host_value, 7);
+
+        module.clear_results(&arena, &mut guest);
+        let handle = guest
+            .call_api("AddVectoredExceptionHandler", [0, veh, 0, 0])
+            .expect("AddVectoredExceptionHandler");
+        let guest_value = run_guest(&module, &mut guest, guarded.function)
+            .unwrap_or_else(|error| panic!("the emulator did not reach the __except: {error:#}"));
+        guest
+            .call_api("RemoveVectoredExceptionHandler", [handle, 0, 0, 0])
+            .expect("RemoveVectoredExceptionHandler");
+        let ours = module.guest_results(&guest);
+        assert_agree(&theirs, &ours, "vectored before frames", false);
+        assert_eq!(guest_value, host_value);
+        eprintln!(
+            "seh oracle (vectored before frames): {:?} on both sides",
+            theirs.log_names()
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // The unhandled-exception filter
+    // -----------------------------------------------------------------------
+
+    /// `ud2` in a function with no handler, with a filter installed by
+    /// `SetUnhandledExceptionFilter` that records, redirects `Rip` to a
+    /// recovery stub and continues: the filter is the last resort on both
+    /// sides. Needs no debugger attached on the host.
+    #[test]
+    fn the_unhandled_exception_filter_is_the_last_resort() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        if !unhandled_filter_cases_can_run() {
+            return;
+        }
+        let arena = Arena::new(27);
+        let mut guest = Guest::bare(&arena);
+        let mut builder = ModuleBuilder::new(&arena, &mut guest);
+        let (thunk_rva, slot) = builder.handler_thunk();
+        let results = builder.results();
+        let (function, labels) = builder.code(|a| {
+            let mut ud2_at = a.create_label();
+            let mut recovery = a.create_label();
+            let mut end = a.create_label();
+            guarded_prologue(a, results)?;
+            a.set_label(&mut ud2_at)?;
+            a.ud2()?;
+            a.set_label(&mut recovery)?;
+            log(a, results, TAG_RECOVERED)?;
+            a.mov(eax, 0x1F)?;
+            guarded_epilogue(a)?;
+            a.set_label(&mut end)?;
+            a.nop()?;
+            Ok(vec![ud2_at, recovery, end])
+        });
+        builder.function(function, labels[2], guarded_unwind_info(0, None));
+        let recovery = labels[1];
+        let uef = vectored(
+            &mut builder,
+            TAG_UNHANDLED_FILTER,
+            STATUS_ILLEGAL_INSTRUCTION,
+            Some((arena.base, arena.base + fx::ARENA_SIZE as u64)),
+            Fix::RipTo(recovery),
+            EXCEPTION_CONTINUE_EXECUTION,
+        );
+        let module = builder.finish(thunk_rva, slot);
+
+        module.clear_results(&arena, &mut guest);
+        // SAFETY: the filter is a leaf in the arena with the documented
+        // signature; the previous filter is restored right after.
+        let previous = unsafe {
+            win32::SetUnhandledExceptionFilter(Some(std::mem::transmute::<
+                u64,
+                win32::VectoredHandler,
+            >(uef)))
+        };
+        let host_value = run_host(&module, &arena, function);
+        // SAFETY: restoring what was there.
+        unsafe { win32::SetUnhandledExceptionFilter(previous) };
+        let theirs = module.host_results(&arena);
+        assert_eq!(
+            theirs.log_names(),
+            ["unhandled filter", "recovered"],
+            "the host reaches the unhandled filter"
+        );
+        assert_eq!(theirs.code, STATUS_ILLEGAL_INSTRUCTION);
+        assert_eq!(theirs.address, labels[0]);
+        assert_eq!(host_value, 0x1F);
+
+        module.clear_results(&arena, &mut guest);
+        let before = guest
+            .call_api("SetUnhandledExceptionFilter", [uef, 0, 0, 0])
+            .expect("SetUnhandledExceptionFilter");
+        assert_eq!(before, 0, "no filter was installed before");
+        let guest_value = run_guest(&module, &mut guest, function).unwrap_or_else(|error| {
+            panic!("the emulator did not reach the unhandled filter: {error:#}")
+        });
+        let restored = guest
+            .call_api("SetUnhandledExceptionFilter", [0, 0, 0, 0])
+            .expect("SetUnhandledExceptionFilter");
+        assert_eq!(restored, uef, "the previous filter is returned");
+        let ours = module.guest_results(&guest);
+        assert_agree(&theirs, &ours, "unhandled filter", false);
+        assert_eq!(guest_value, host_value);
+        eprintln!(
+            "seh oracle (unhandled filter): {:?} on both sides, returned {host_value}",
+            theirs.log_names()
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Guest-only: UnhandledExceptionFilter called by the guest
+    // -----------------------------------------------------------------------
+
+    /// A guest that calls `UnhandledExceptionFilter(&pointers)` itself — the
+    /// CRT's `abort` path does — gets the installed filter's answer, and
+    /// `EXCEPTION_EXECUTE_HANDLER` when none is installed (what the host
+    /// answers with no debugger once error reporting has run; not called
+    /// natively here, because that would invoke Windows Error Reporting).
+    #[test]
+    fn a_guest_calling_unhandled_exception_filter_gets_the_installed_filters_answer() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        const CODE: u32 = 0xE0DE_0004;
+        let arena = Arena::new(30);
+        let mut guest = Guest::bare(&arena);
+        let mut builder = ModuleBuilder::new(&arena, &mut guest);
+        let (thunk_rva, slot) = builder.handler_thunk();
+        let results = builder.results();
+        // A record and a context in the module's data, and the pointers to
+        // them: the record's code is `CODE`, the context's flags `0x10000f`.
+        let record_at = builder.base() + 0x8000;
+        let context_at = builder.base() + 0x8100;
+        let pointers_at = builder.base() + 0x8600;
+        let (caller, labels) = builder.code(|a| {
+            let mut filter_slot = a.create_label();
+            let mut end = a.create_label();
+            guarded_prologue(a, results)?;
+            a.mov(rcx, pointers_at)?;
+            a.call(qword_ptr(filter_slot))?;
+            a.mov(rcx, results)?;
+            a.mov(qword_ptr(rcx + RAX_AFTER), rax)?;
+            guarded_epilogue(a)?;
+            a.set_label(&mut end)?;
+            a.nop()?;
+            a.set_label(&mut filter_slot)?;
+            a.dq(&[0])?;
+            Ok(vec![end, filter_slot])
+        });
+        builder.function(caller, labels[0], guarded_unwind_info(0, None));
+        let uef = vectored(
+            &mut builder,
+            TAG_UNHANDLED_FILTER,
+            CODE,
+            None,
+            Fix::None,
+            0x77,
+        );
+        let module = builder.finish(thunk_rva, slot);
+        let filter_slot = labels[1];
+
+        let mut record = vec![0u8; 0x98];
+        record[0..4].copy_from_slice(&CODE.to_le_bytes());
+        record[0x10..0x18].copy_from_slice(&caller.to_le_bytes());
+        guest.put(record_at, &record);
+        let mut context = vec![0u8; 0x4d0];
+        context[0x30..0x34].copy_from_slice(&0x0010_000fu32.to_le_bytes());
+        guest.put(context_at, &context);
+        guest.put(pointers_at, &record_at.to_le_bytes());
+        guest.put(pointers_at + 8, &context_at.to_le_bytes());
+        let trampoline = guest.trampoline("UnhandledExceptionFilter");
+        guest.put(filter_slot, &trampoline.to_le_bytes());
+
+        module.clear_results(&arena, &mut guest);
+        let none = guest
+            .run(caller, [0, 0, 0, 0])
+            .unwrap_or_else(|error| panic!("UnhandledExceptionFilter with no filter: {error:#}"));
+        assert_eq!(
+            none as u32 as i32, EXCEPTION_EXECUTE_HANDLER,
+            "with no filter installed the answer is EXCEPTION_EXECUTE_HANDLER"
+        );
+        assert!(module.guest_results(&guest).log.is_empty());
+
+        module.clear_results(&arena, &mut guest);
+        guest
+            .call_api("SetUnhandledExceptionFilter", [uef, 0, 0, 0])
+            .expect("SetUnhandledExceptionFilter");
+        let answer = guest
+            .run(caller, [0, 0, 0, 0])
+            .unwrap_or_else(|error| panic!("UnhandledExceptionFilter with a filter: {error:#}"));
+        assert_eq!(
+            answer as u32, 0x77,
+            "the installed filter's answer is returned"
+        );
+        let ours = module.guest_results(&guest);
+        assert_eq!(ours.log_names(), ["unhandled filter"]);
+        assert_eq!(ours.code, CODE, "the filter saw the guest's record");
+        assert_eq!(ours.address, caller);
+        assert_eq!(ours.context_flags, 0x0010_000f, "and the guest's context");
+        eprintln!(
+            "seh oracle (UnhandledExceptionFilter by the guest): EXCEPTION_EXECUTE_HANDLER with no filter, the filter's {answer:#x} with one"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Guest-only: the depth limit
+    // -----------------------------------------------------------------------
+
+    /// A vectored handler that itself faults is dispatched again for its own
+    /// fault, one depth deeper each time, until the guest-call depth limit
+    /// refuses the recursion by name — sixteen entries, never a silent
+    /// swallow. Guest-only: the host would exhaust its stack.
+    #[test]
+    fn a_vectored_handler_that_faults_recurses_to_the_depth_limit() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let arena = Arena::new(28);
+        let mut guest = Guest::bare(&arena);
+        let mut builder = ModuleBuilder::new(&arena, &mut guest);
+        let (thunk_rva, slot) = builder.handler_thunk();
+        let results = builder.results();
+        let (function, labels) = builder.code(|a| {
+            let mut end = a.create_label();
+            guarded_prologue(a, results)?;
+            a.xor(ecx, ecx)?;
+            a.mov(dword_ptr(rcx), 1)?;
+            a.mov(eax, 7)?;
+            guarded_epilogue(a)?;
+            a.set_label(&mut end)?;
+            a.nop()?;
+            Ok(vec![end])
+        });
+        builder.function(function, labels[0], guarded_unwind_info(0, None));
+        // The handler counts a hit, then faults itself.
+        let (veh, _) = builder.code(|a| {
+            a.mov(rax, results)?;
+            a.inc(qword_ptr(rax + HITS))?;
+            a.xor(r10d, r10d)?;
+            a.mov(dword_ptr(r10), eax)?;
+            a.mov(eax, 0xffff_ffffu32)?;
+            a.ret()?;
+            Ok(vec![])
+        });
+        let module = builder.finish(thunk_rva, slot);
+
+        module.clear_results(&arena, &mut guest);
+        let handle = guest
+            .call_api("AddVectoredExceptionHandler", [1, veh, 0, 0])
+            .expect("AddVectoredExceptionHandler");
+        let error = run_guest(&module, &mut guest, function)
+            .expect_err("a handler that faults at every depth must fail the run")
+            .to_string();
+        guest
+            .call_api("RemoveVectoredExceptionHandler", [handle, 0, 0, 0])
+            .expect("RemoveVectoredExceptionHandler");
+        for needle in [
+            "guest calls are nested 16 deep",
+            "the handlers are recursing",
+            "(guest-call depth 16) failed",
+            "STATUS_ACCESS_VIOLATION",
+        ] {
+            assert!(
+                error.contains(needle),
+                "the depth refusal must say `{needle}`; it says: {error}"
+            );
+        }
+        let ours = module.guest_results(&guest);
+        assert_eq!(
+            ours.hits, 16,
+            "the handler was entered once per depth up to the limit"
+        );
+        eprintln!(
+            "seh oracle (recursion): the faulting vectored handler was entered {} times and the seventeenth call was refused by name",
+            ours.hits
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // EXCEPTION_NONCONTINUABLE continued
+    // -----------------------------------------------------------------------
+
+    const NONCONTINUABLE_CODE: u32 = 0xE0DE_0005;
+    const STATUS_NONCONTINUABLE_EXCEPTION: u32 = 0xC000_0025;
+    const EXCEPTION_NONCONTINUABLE: u32 = 1;
+
+    /// `f`: `__try { RaiseException(NONCONTINUABLE_CODE, EXCEPTION_NONCONTINUABLE, 0, NULL) }
+    /// __except(filter) { landing }` — with the filter the case supplies,
+    /// plus whatever else it assembles (a vectored handler), returned
+    /// beside it. Returns the arena, the guest, the module, the function,
+    /// the `RaiseException` slot to fill per side, and the extra.
+    fn noncontinuable_fixture(
+        index: u64,
+        handlers: impl FnOnce(&mut ModuleBuilder<'_>) -> (u64, u64),
+    ) -> (Arena, Guest, SynthModule, u64, u64, u64) {
+        let arena = Arena::new(index);
+        let mut guest = Guest::bare(&arena);
+        let mut builder = ModuleBuilder::new(&arena, &mut guest);
+        let (thunk_rva, slot) = builder.handler_thunk();
+        let results = builder.results();
+        let (function, labels) = builder.code(|a| {
+            let mut raise_slot = a.create_label();
+            let mut try_begin = a.create_label();
+            let mut try_end = a.create_label();
+            let mut landing = a.create_label();
+            let mut done = a.create_label();
+            let mut end = a.create_label();
+            guarded_prologue(a, results)?;
+            a.set_label(&mut try_begin)?;
+            a.xor(r9d, r9d)?;
+            a.xor(r8d, r8d)?;
+            a.mov(edx, EXCEPTION_NONCONTINUABLE)?;
+            a.mov(ecx, NONCONTINUABLE_CODE)?;
+            a.call(qword_ptr(raise_slot))?;
+            log(a, results, TAG_AFTER_RAISE)?;
+            a.set_label(&mut try_end)?;
+            a.mov(eax, 0x11)?;
+            a.jmp(done)?;
+            a.set_label(&mut landing)?;
+            a.mov(rcx, results)?;
+            a.mov(qword_ptr(rcx + LANDING_RAX), rax)?;
+            log(a, results, TAG_LANDING)?;
+            a.mov(eax, 7)?;
+            a.set_label(&mut done)?;
+            guarded_epilogue(a)?;
+            a.set_label(&mut end)?;
+            a.nop()?;
+            a.set_label(&mut raise_slot)?;
+            a.dq(&[0])?;
+            Ok(vec![try_begin, try_end, landing, end, raise_slot])
+        });
+        let (filter_at, extra) = handlers(&mut builder);
+        let scopes = scope_table(&[Scope {
+            begin: builder.rva(labels[0]),
+            end: builder.rva(labels[1]),
+            handler: builder.rva(filter_at),
+            jump_target: builder.rva(labels[2]),
+        }]);
+        builder.function(
+            function,
+            labels[3],
+            guarded_unwind_info(BOTH_HANDLERS, Some((thunk_rva, &scopes))),
+        );
+        let module = builder.finish(thunk_rva, slot);
+        (arena, guest, module, function, labels[4], extra)
+    }
+
+    /// A **vectored** handler continuing a noncontinuable `RaiseException`
+    /// is obeyed: the call returns to its caller and the frame's filter is
+    /// never consulted. **Measured 2026-09-18, and not what this task's
+    /// first draft did:** the draft raised `STATUS_NONCONTINUABLE_EXCEPTION`
+    /// on every continue; the host raises it on the frame-handler path
+    /// only (the case below), and the vectored path continues.
+    #[test]
+    fn a_vectored_handler_continuing_a_noncontinuable_exception_is_obeyed() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let (arena, mut guest, module, function, raise_slot, veh) =
+            noncontinuable_fixture(31, |builder| {
+                let filter_at = filter(builder, TAG_FILTER, EXCEPTION_EXECUTE_HANDLER);
+                let veh = vectored(
+                    builder,
+                    TAG_VEH,
+                    NONCONTINUABLE_CODE,
+                    None,
+                    Fix::None,
+                    EXCEPTION_CONTINUE_EXECUTION,
+                );
+                (filter_at, veh)
+            });
+
+        module.clear_results(&arena, &mut guest);
+        let host_raise = host_export("kernel32.dll", c"RaiseException");
+        arena.host_put(raise_slot, &host_raise.to_le_bytes());
+        let host_value = with_host_vectored(true, veh, || run_host(&module, &arena, function));
+        let theirs = module.host_results(&arena);
+        assert_eq!(
+            theirs.log_names(),
+            ["veh", "after RaiseException"],
+            "the host obeys the vectored handler's continue of a noncontinuable exception; the filter never runs"
+        );
+        assert_eq!(theirs.code, NONCONTINUABLE_CODE);
+        assert_eq!(
+            theirs.flags,
+            EXCEPTION_NONCONTINUABLE | EXCEPTION_SOFTWARE_ORIGINATE,
+            "the record the handler saw: noncontinuable, software-originated"
+        );
+        assert_eq!(
+            host_value, 0x11,
+            "RaiseException returned and the function fell through"
+        );
+
+        module.clear_results(&arena, &mut guest);
+        let guest_raise = guest.trampoline("RaiseException");
+        guest.put(raise_slot, &guest_raise.to_le_bytes());
+        let handle = guest
+            .call_api("AddVectoredExceptionHandler", [1, veh, 0, 0])
+            .expect("AddVectoredExceptionHandler");
+        let guest_value = run_guest(&module, &mut guest, function)
+            .unwrap_or_else(|error| panic!("the emulator did not obey the continue: {error:#}"));
+        guest
+            .call_api("RemoveVectoredExceptionHandler", [handle, 0, 0, 0])
+            .expect("RemoveVectoredExceptionHandler");
+        let ours = module.guest_results(&guest);
+        assert_agree(
+            &theirs,
+            &ours,
+            "noncontinuable continued by a vectored handler",
+            true,
+        );
+        assert_eq!(guest_value, host_value);
+        eprintln!(
+            "seh oracle (noncontinuable, vectored continue): {:?} on both sides, flags {:#x}, returned {host_value} — the host obeys the continue",
+            theirs.log_names(),
+            theirs.flags
+        );
+    }
+
+    /// A **frame handler** continuing a noncontinuable `RaiseException` —
+    /// the `__except` filter answering `EXCEPTION_CONTINUE_EXECUTION` —
+    /// is answered with `STATUS_NONCONTINUABLE_EXCEPTION`: noncontinuable
+    /// and software-originated (`0x81`), no parameters, `ExceptionRecord`
+    /// `NULL` (measured: it chains to nothing, not to the record the
+    /// filter tried to continue), `ContextFlags` `0x10000f`, dispatched to
+    /// the same handlers — where the same filter sees it and executes the
+    /// handler. Measured on the host first (the filter records what the
+    /// chain pointer names), then the emulator is compared; the address
+    /// rule is the `RaiseException` one, per side.
+    #[test]
+    fn a_frame_handler_continuing_a_noncontinuable_exception_raises_status_noncontinuable_exception()
+     {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let (arena, mut guest, module, function, raise_slot, _) =
+            noncontinuable_fixture(39, |builder| {
+                // filter(rcx = pointers, rdx = frame): continue the raised
+                // code; record and execute the handler for anything else.
+                let results = builder.results();
+                let (address, _) = builder.code(|a| {
+                    let mut other = a.create_label();
+                    a.mov(r8, qword_ptr(rcx))?;
+                    a.cmp(dword_ptr(r8), NONCONTINUABLE_CODE as i32)?;
+                    a.jne(other)?;
+                    log(a, results, TAG_FILTER_INNER)?;
+                    a.mov(eax, 0xffff_ffffu32)?;
+                    a.ret()?;
+                    a.set_label(&mut other)?;
+                    log(a, results, TAG_FILTER_OUTER)?;
+                    record_pointers(a, results)?;
+                    a.mov(qword_ptr(rax + ESTABLISHER), rdx)?;
+                    a.mov(eax, 1)?;
+                    a.ret()?;
+                    Ok(vec![])
+                });
+                (address, 0)
+            });
+
+        module.clear_results(&arena, &mut guest);
+        let host_raise = host_export("kernel32.dll", c"RaiseException");
+        arena.host_put(raise_slot, &host_raise.to_le_bytes());
+        let host_value = run_host(&module, &arena, function);
+        let theirs = module.host_results(&arena);
+        assert_eq!(
+            theirs.log_names(),
+            ["filter(inner)", "filter(outer)", "landing"],
+            "the host: the filter continues, is called again with what that raised, and executes the handler"
+        );
+        assert_eq!(
+            theirs.code, STATUS_NONCONTINUABLE_EXCEPTION,
+            "the host raises STATUS_NONCONTINUABLE_EXCEPTION for a frame handler's continue"
+        );
+        assert_eq!(
+            theirs.flags,
+            EXCEPTION_NONCONTINUABLE | EXCEPTION_SOFTWARE_ORIGINATE,
+            "the host's record is itself noncontinuable and software-originated (raised through RtlRaiseException), and nothing else"
+        );
+        assert_eq!(theirs.number_parameters, 0, "and carries no parameters");
+        // **Measured, and not what the review expected:** the record the
+        // filter sees chains to nothing — its `ExceptionRecord` is `NULL`
+        // (the kernel copies the raised record to the user stack without
+        // the pointer `RtlDispatchException` set), so the record the filter
+        // tried to continue is not reachable from the new one.
+        assert_eq!(
+            theirs.chained_code, 0,
+            "the host's record chains to nothing: ExceptionRecord is NULL"
+        );
+        assert!(
+            !arena.contains(theirs.address),
+            "the host's ExceptionAddress {:#x} is inside ntdll's dispatcher, not the guest's image",
+            theirs.address
+        );
+        assert_eq!(
+            theirs.context_flags, 0x0010_000f,
+            "the host's ContextFlags for the nested exception are the capture's, not RaiseException's 0x10004f"
+        );
+        assert_eq!(
+            theirs.landing_rax as u32, STATUS_NONCONTINUABLE_EXCEPTION,
+            "the landing pad sees the nested exception's code"
+        );
+        assert_eq!(host_value, 7);
+
+        module.clear_results(&arena, &mut guest);
+        let guest_raise = guest.trampoline("RaiseException");
+        guest.put(raise_slot, &guest_raise.to_le_bytes());
+        let guest_value = run_guest(&module, &mut guest, function).unwrap_or_else(|error| {
+            panic!("the emulator did not reach the __except with STATUS_NONCONTINUABLE_EXCEPTION: {error:#}")
+        });
+        let ours = module.guest_results(&guest);
+        assert_agree(
+            &theirs,
+            &ours,
+            "noncontinuable continued by a frame handler",
+            true,
+        );
+        assert_eq!(
+            ours.address, guest_raise,
+            "under the emulator the nested record's address is the first record's: the RaiseException trampoline"
+        );
+        assert_eq!(guest_value, host_value);
+        eprintln!(
+            "seh oracle (noncontinuable, frame-handler continue): the host answers the filter's continue with STATUS_NONCONTINUABLE_EXCEPTION, flags {:#x}, {} parameters, chained to {:#x}, ContextFlags {:#x}, at {:#x} (inside ntdll); {:?} and the landing pad's rax {:#x} on both sides, returned {host_value}",
+            theirs.flags,
+            theirs.number_parameters,
+            theirs.chained_code,
+            theirs.context_flags,
+            theirs.address,
+            theirs.log_names(),
+            theirs.landing_rax
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // The scope's upper bound: a __try ending on the faulting call
+    // -----------------------------------------------------------------------
+
+    /// Whether the unhandled-filter cases can run: a debugger takes an
+    /// unhandled exception before the process's filter sees it.
+    fn unhandled_filter_cases_can_run() -> bool {
+        if fx::debugger_present() {
+            let message = "a debugger is attached, and Windows hands an unhandled exception to it before the process's filter sees it; the unhandled-filter comparison cannot run";
+            assert!(!super::strict(), "RDEX_REQUIRE_SEH_ORACLE=1 but {message}");
+            eprintln!("skipping: {message}");
+            return false;
+        }
+        true
+    }
+
+    /// A `__try` whose last instruction is a `call` into a reserved page —
+    /// so the return address, the `ControlPc` the frame is searched with,
+    /// equals the scope's `EndAddress` and lies outside the half-open
+    /// range: the frame's own filter is **not** consulted, on either side,
+    /// and the fault reaches the unhandled filter (which records and
+    /// recovers). The negative fixture that holds `[BeginAddress,
+    /// EndAddress)` — MSVC always leaves an instruction after a call inside
+    /// `__try`, and the positive fixtures do too.
+    #[test]
+    fn a_try_ending_on_the_faulting_call_is_not_caught_on_either_side() {
+        if !super::host_can_run_the_oracle() || !unhandled_filter_cases_can_run() {
+            return;
+        }
+        let arena = Arena::new(32);
+        let mut guest = Guest::bare(&arena);
+        let mut builder = ModuleBuilder::new(&arena, &mut guest);
+        let (thunk_rva, slot) = builder.handler_thunk();
+        let results = builder.results();
+        let reserved = arena.reserved();
+        let (function, labels) = builder.code(|a| {
+            let mut try_begin = a.create_label();
+            let mut try_end = a.create_label();
+            let mut landing = a.create_label();
+            let mut recovery = a.create_label();
+            let mut done = a.create_label();
+            let mut end = a.create_label();
+            guarded_prologue(a, results)?;
+            a.set_label(&mut try_begin)?;
+            a.mov(rax, reserved + 0x30)?;
+            a.call(rax)?;
+            a.set_label(&mut try_end)?;
+            a.mov(eax, 0x11)?;
+            a.jmp(done)?;
+            a.set_label(&mut landing)?;
+            a.mov(rcx, results)?;
+            a.mov(qword_ptr(rcx + LANDING_RAX), rax)?;
+            log(a, results, TAG_LANDING)?;
+            a.mov(eax, 7)?;
+            a.jmp(done)?;
+            a.set_label(&mut recovery)?;
+            // The fault is at the call's target, with the return address
+            // pushed: drop it before the epilogue.
+            a.add(rsp, 8)?;
+            log(a, results, TAG_RECOVERED)?;
+            a.mov(eax, 0x2F)?;
+            a.set_label(&mut done)?;
+            guarded_epilogue(a)?;
+            a.set_label(&mut end)?;
+            a.nop()?;
+            Ok(vec![try_begin, try_end, landing, recovery, end])
+        });
+        let filter_at = filter(&mut builder, TAG_FILTER, EXCEPTION_EXECUTE_HANDLER);
+        let scopes = scope_table(&[Scope {
+            begin: builder.rva(labels[0]),
+            end: builder.rva(labels[1]),
+            handler: builder.rva(filter_at),
+            jump_target: builder.rva(labels[2]),
+        }]);
+        builder.function(
+            function,
+            labels[4],
+            guarded_unwind_info(BOTH_HANDLERS, Some((thunk_rva, &scopes))),
+        );
+        let recovery = labels[3];
+        let uef = vectored(
+            &mut builder,
+            TAG_UNHANDLED_FILTER,
+            STATUS_ACCESS_VIOLATION,
+            Some((reserved, reserved + fx::RESERVED_SIZE as u64)),
+            Fix::RipTo(recovery),
+            EXCEPTION_CONTINUE_EXECUTION,
+        );
+        let module = builder.finish(thunk_rva, slot);
+
+        module.clear_results(&arena, &mut guest);
+        // SAFETY: the filter is a leaf in the arena with the documented
+        // signature; the previous filter is restored right after.
+        let previous = unsafe {
+            win32::SetUnhandledExceptionFilter(Some(std::mem::transmute::<
+                u64,
+                win32::VectoredHandler,
+            >(uef)))
+        };
+        let host_value = run_host(&module, &arena, function);
+        // SAFETY: restoring what was there.
+        unsafe { win32::SetUnhandledExceptionFilter(previous) };
+        let theirs = module.host_results(&arena);
+        assert_eq!(
+            theirs.log_names(),
+            ["unhandled filter", "recovered"],
+            "the host does not consult the frame's filter: the return address is EndAddress, outside the scope"
+        );
+        assert_eq!(theirs.information, [8, reserved + 0x30]);
+        assert_eq!(host_value, 0x2F);
+
+        module.clear_results(&arena, &mut guest);
+        guest
+            .call_api("SetUnhandledExceptionFilter", [uef, 0, 0, 0])
+            .expect("SetUnhandledExceptionFilter");
+        let guest_value = run_guest(&module, &mut guest, function).unwrap_or_else(|error| {
+            panic!("the emulator did not reach the unhandled filter: {error:#}")
+        });
+        guest
+            .call_api("SetUnhandledExceptionFilter", [0, 0, 0, 0])
+            .expect("SetUnhandledExceptionFilter");
+        let ours = module.guest_results(&guest);
+        assert_agree(&theirs, &ours, "scope ending on the call", false);
+        assert_eq!(guest_value, host_value);
+        eprintln!(
+            "seh oracle (scope ending on the call): {:?} on both sides — the frame's filter never ran; returned {host_value}",
+            theirs.log_names()
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Guest-only: the refusals by name
+    // -----------------------------------------------------------------------
+
+    /// A language handler on the dispatch pass answering
+    /// `ExceptionNestedException`, `ExceptionCollidedUnwind` or a value that
+    /// is no disposition at all: each refused by name (the host raises
+    /// `STATUS_INVALID_DISPOSITION` for the last and resumes a collided
+    /// unwind from the handler's dispatcher context, neither modelled).
+    #[test]
+    fn a_language_handler_answering_no_disposition_is_refused_by_name() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        for (index, answer, needles) in [
+            (
+                33u64,
+                2u32,
+                [
+                    "answered ExceptionNestedException (2)",
+                    "which this dispatcher does not model",
+                ],
+            ),
+            (
+                34,
+                3,
+                [
+                    "answered ExceptionCollidedUnwind (3)",
+                    "which this dispatcher does not model",
+                ],
+            ),
+            (
+                35,
+                7,
+                [
+                    "answered 0x7, which is no EXCEPTION_DISPOSITION",
+                    "the host raises STATUS_INVALID_DISPOSITION",
+                ],
+            ),
+        ] {
+            let arena = Arena::new(index);
+            let mut guest = Guest::bare(&arena);
+            let mut builder = ModuleBuilder::new(&arena, &mut guest);
+            let (thunk_rva, slot) = builder.handler_thunk();
+            let guarded = guarded(&mut builder, |a| {
+                a.xor(ecx, ecx)?;
+                a.mov(dword_ptr(rcx), 1)
+            });
+            // The frame's own language handler: not the thunk, a funclet
+            // answering `answer`.
+            let (handler, _) = builder.code(|a| {
+                a.mov(eax, answer)?;
+                a.ret()?;
+                Ok(vec![])
+            });
+            let handler_rva = builder.rva(handler);
+            builder.function(
+                guarded.function,
+                guarded.end,
+                guarded_unwind_info(BOTH_HANDLERS, Some((handler_rva, &[]))),
+            );
+            let module = builder.finish(thunk_rva, slot);
+            module.clear_results(&arena, &mut guest);
+            let error = run_guest(&module, &mut guest, guarded.function)
+                .expect_err("a disposition the dispatcher does not model must fail the run")
+                .to_string();
+            for needle in needles {
+                assert!(
+                    error.contains(needle),
+                    "disposition {answer}: the refusal must say `{needle}`; it says: {error}"
+                );
+            }
+            assert!(
+                error.contains(&format!("the language handler at {handler:#x}")),
+                "disposition {answer}: the refusal names the handler; it says: {error}"
+            );
+            eprintln!("seh oracle (disposition {answer}): refused by name");
+        }
+    }
+
+    /// A vectored handler that calls `RtlUnwindEx` to the faulting
+    /// function's frame — a frame of the run *above* the handler's own: the
+    /// walk from the handler reaches its run's return sentinel first and
+    /// refuses by name rather than crossing into frames it does not own.
+    #[test]
+    fn an_unwind_to_a_frame_above_the_handlers_run_is_refused_by_name() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let arena = Arena::new(36);
+        let mut guest = Guest::bare(&arena);
+        let unwind_ex = guest.trampoline("RtlUnwindEx");
+        let mut builder = ModuleBuilder::new(&arena, &mut guest);
+        let (thunk_rva, slot) = builder.handler_thunk();
+        let results = builder.results();
+        let guarded = guarded(&mut builder, |a| {
+            a.xor(ecx, ecx)?;
+            a.mov(dword_ptr(rcx), 1)
+        });
+        builder.function(guarded.function, guarded.end, guarded_unwind_info(0, None));
+        let context_buffer = builder.base() + 0x8000;
+        let landing = guarded.landing;
+        // veh(rcx = pointers): RtlUnwindEx(TargetFrame = the guarded frame,
+        // TargetIp = its landing pad, NULL, 0, a context buffer, NULL).
+        let (veh, _) = builder.code(|a| {
+            a.sub(rsp, 0x38)?;
+            a.mov(rax, results)?;
+            a.mov(rcx, qword_ptr(rax + FRAME_RSP))?;
+            a.mov(rdx, landing)?;
+            a.xor(r8d, r8d)?;
+            a.xor(r9d, r9d)?;
+            a.mov(rax, context_buffer)?;
+            a.mov(qword_ptr(rsp + 0x20), rax)?;
+            a.mov(qword_ptr(rsp + 0x28), 0)?;
+            a.mov(rax, unwind_ex)?;
+            a.call(rax)?;
+            a.mov(eax, 0xffff_ffffu32)?;
+            a.add(rsp, 0x38)?;
+            a.ret()?;
+            Ok(vec![])
+        });
+        let module = builder.finish(thunk_rva, slot);
+
+        module.clear_results(&arena, &mut guest);
+        let handle = guest
+            .call_api("AddVectoredExceptionHandler", [1, veh, 0, 0])
+            .expect("AddVectoredExceptionHandler");
+        let error = run_guest(&module, &mut guest, guarded.function)
+            .expect_err("an unwind out of the handler's own run must fail the run")
+            .to_string();
+        guest
+            .call_api("RemoveVectoredExceptionHandler", [handle, 0, 0, 0])
+            .expect("RemoveVectoredExceptionHandler");
+        for needle in [
+            "RtlUnwindEx",
+            "is a return sentinel",
+            "the walk reached the end of this run's stack without meeting TargetFrame",
+            "belongs to a run above the handler being unwound, which this dispatcher does not cross",
+            "the vectored exception handler at",
+            "(guest-call depth 1) failed",
+        ] {
+            assert!(
+                error.contains(needle),
+                "the refusal must say `{needle}`; it says: {error}"
+            );
+        }
+        eprintln!("seh oracle (unwind above the handler's run): refused by name");
+    }
+
+    /// An unwind handler that, while the unwind pass is in progress, makes
+    /// the dispatcher land — by calling `__C_specific_handler` itself with a
+    /// dispatching record and a scope that executes the handler in the
+    /// frame being unwound to — abandons its own run with that landing: a
+    /// collided unwind, refused by name in the unwind that called it.
+    #[test]
+    fn an_unwind_handler_that_lands_during_an_unwind_is_refused_as_collided() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let arena = Arena::new(37);
+        let mut guest = Guest::bare(&arena);
+        let mut builder = ModuleBuilder::new(&arena, &mut guest);
+        let (thunk_rva, slot) = builder.handler_thunk();
+        let results = builder.results();
+        let base = builder.base();
+        let thunk = base + u64::from(thunk_rva);
+        // f: `__try { g(); } __except(EXCEPTION_EXECUTE_HANDLER) { landing }`.
+        let (f, f_labels) = builder.code(|a| {
+            let mut try_begin = a.create_label();
+            let mut after_call = a.create_label();
+            let mut try_end = a.create_label();
+            let mut landing = a.create_label();
+            let mut done = a.create_label();
+            let mut end = a.create_label();
+            let mut g_slot = a.create_label();
+            guarded_prologue(a, results)?;
+            a.set_label(&mut try_begin)?;
+            a.call(qword_ptr(g_slot))?;
+            a.set_label(&mut after_call)?;
+            a.nop()?;
+            a.set_label(&mut try_end)?;
+            a.mov(eax, 0x11)?;
+            a.jmp(done)?;
+            a.set_label(&mut landing)?;
+            a.mov(rcx, results)?;
+            a.mov(qword_ptr(rcx + LANDING_RAX), rax)?;
+            log(a, results, TAG_LANDING)?;
+            a.mov(eax, 7)?;
+            a.set_label(&mut done)?;
+            guarded_epilogue(a)?;
+            a.set_label(&mut end)?;
+            a.nop()?;
+            a.set_label(&mut g_slot)?;
+            a.dq(&[0])?;
+            Ok(vec![try_begin, after_call, try_end, landing, end, g_slot])
+        });
+        let f_resume = f_labels[1];
+        let landing_rva = builder.rva(f_labels[3]);
+        // g: faults; its info carries UNW_FLAG_UHANDLER naming `h`.
+        let (g, g_labels) = builder.code(|a| {
+            let mut end = a.create_label();
+            a.sub(rsp, 0x28)?;
+            a.xor(ecx, ecx)?;
+            a.mov(dword_ptr(rcx), 1)?;
+            a.nop()?;
+            a.add(rsp, 0x28)?;
+            a.ret()?;
+            a.set_label(&mut end)?;
+            a.nop()?;
+            Ok(vec![end])
+        });
+        // h(rcx = record, rdx = establisher, r8 = context, r9 = dispatcher):
+        // g's unwind handler. Builds, on its own stack, a copy of the
+        // context patched to f's frame (Rip after the call, Rsp = f's
+        // frame), a dispatching record, a dispatcher context naming that
+        // context, and a scope table whose one scope covers everything with
+        // `EXCEPTION_EXECUTE_HANDLER` and f's landing pad — and calls
+        // `__C_specific_handler` with them, as if dispatching a new
+        // exception in f: the shim unwinds to f's frame and lands, which
+        // abandons h's run.
+        let (h, _) = builder.code(|a| {
+            a.sub(rsp, 0x6c8)?;
+            a.mov(rsi, r8)?;
+            a.lea(rdi, qword_ptr(rsp + 0x150))?;
+            a.mov(ecx, 0x4d0u32)?;
+            a.rep().movsb()?;
+            a.mov(rax, f_resume)?;
+            a.mov(qword_ptr(rsp + 0x150 + 0xf8), rax)?;
+            a.mov(rax, results)?;
+            a.mov(rdx, qword_ptr(rax + FRAME_RSP))?;
+            a.mov(qword_ptr(rsp + 0x150 + 0x98), rdx)?;
+            // The record: a private code, flags 0 (dispatching), nothing
+            // chained, no parameters.
+            a.mov(dword_ptr(rsp + 0x40), 0xE0DE_0006u32 as i32)?;
+            a.mov(dword_ptr(rsp + 0x44), 0)?;
+            a.mov(qword_ptr(rsp + 0x48), 0)?;
+            a.mov(qword_ptr(rsp + 0x50), rax)?;
+            a.mov(dword_ptr(rsp + 0x58), 0)?;
+            // The dispatcher context.
+            a.mov(rax, f_resume)?;
+            a.mov(qword_ptr(rsp + 0xe0), rax)?;
+            a.mov(rax, base)?;
+            a.mov(qword_ptr(rsp + 0xe8), rax)?;
+            a.mov(qword_ptr(rsp + 0xf0), 0)?;
+            a.mov(qword_ptr(rsp + 0xf8), rdx)?;
+            a.mov(qword_ptr(rsp + 0x100), 0)?;
+            a.lea(rax, qword_ptr(rsp + 0x150))?;
+            a.mov(qword_ptr(rsp + 0x108), rax)?;
+            a.mov(qword_ptr(rsp + 0x110), 0)?;
+            a.lea(rax, qword_ptr(rsp + 0x130))?;
+            a.mov(qword_ptr(rsp + 0x118), rax)?;
+            a.mov(qword_ptr(rsp + 0x120), 0)?;
+            a.mov(qword_ptr(rsp + 0x128), 0)?;
+            // The scope table: one scope over every RVA, EXECUTE_HANDLER,
+            // jump to f's landing pad.
+            a.mov(dword_ptr(rsp + 0x130), 1)?;
+            a.mov(dword_ptr(rsp + 0x134), 0)?;
+            a.mov(dword_ptr(rsp + 0x138), -1)?;
+            a.mov(dword_ptr(rsp + 0x13c), 1)?;
+            a.mov(dword_ptr(rsp + 0x140), landing_rva as i32)?;
+            a.lea(rcx, qword_ptr(rsp + 0x40))?;
+            a.lea(r8, qword_ptr(rsp + 0x150))?;
+            a.lea(r9, qword_ptr(rsp + 0xe0))?;
+            a.mov(rax, thunk)?;
+            a.call(rax)?;
+            a.mov(eax, 1)?;
+            a.add(rsp, 0x6c8)?;
+            a.ret()?;
+            Ok(vec![])
+        });
+        let h_rva = builder.rva(h);
+        let scopes = scope_table(&[Scope {
+            begin: builder.rva(f_labels[0]),
+            end: builder.rva(f_labels[2]),
+            handler: 1,
+            jump_target: landing_rva,
+        }]);
+        builder.function(
+            f,
+            f_labels[4],
+            guarded_unwind_info(BOTH_HANDLERS, Some((thunk_rva, &scopes))),
+        );
+        builder.function(
+            g,
+            g_labels[0],
+            guarded_unwind_info(UNW_FLAG_UHANDLER, Some((h_rva, &[]))),
+        );
+        let module = builder.finish(thunk_rva, slot);
+        guest.put(f_labels[5], &g.to_le_bytes());
+
+        module.clear_results(&arena, &mut guest);
+        let error = run_guest(&module, &mut guest, f)
+            .expect_err("a collided unwind must fail the run")
+            .to_string();
+        for needle in [
+            "the unwind handler at",
+            "unwound past its own call while an unwind was in progress",
+            "a collided unwind, which this dispatcher does not model",
+        ] {
+            assert!(
+                error.contains(needle),
+                "the refusal must say `{needle}`; it says: {error}"
+            );
+        }
+        eprintln!("seh oracle (collided unwind): refused by name");
+    }
+
+    /// A filter that itself faults: the fault is a nested exception,
+    /// dispatched in the filter's own run, whose frame walk ends at that
+    /// run's return sentinel — it does not continue into the dispatcher's
+    /// frames and back to the faulting function's, as Windows' does — and
+    /// is reported unhandled naming both records and the depth.
+    #[test]
+    fn a_fault_inside_a_filter_is_a_nested_exception_that_ends_at_the_nested_sentinel() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let arena = Arena::new(38);
+        let mut guest = Guest::bare(&arena);
+        let mut builder = ModuleBuilder::new(&arena, &mut guest);
+        let (thunk_rva, slot) = builder.handler_thunk();
+        let guarded = guarded(&mut builder, |a| {
+            a.xor(ecx, ecx)?;
+            a.mov(dword_ptr(rcx), 1)
+        });
+        // The filter faults before it can answer.
+        let (filter_at, _) = builder.code(|a| {
+            a.xor(r10d, r10d)?;
+            a.mov(dword_ptr(r10), eax)?;
+            a.mov(eax, 1)?;
+            a.ret()?;
+            Ok(vec![])
+        });
+        let scopes = scope_table(&[Scope {
+            begin: builder.rva(guarded.try_begin),
+            end: builder.rva(guarded.try_end),
+            handler: builder.rva(filter_at),
+            jump_target: builder.rva(guarded.landing),
+        }]);
+        builder.function(
+            guarded.function,
+            guarded.end,
+            guarded_unwind_info(BOTH_HANDLERS, Some((thunk_rva, &scopes))),
+        );
+        let module = builder.finish(thunk_rva, slot);
+
+        module.clear_results(&arena, &mut guest);
+        let error = run_guest(&module, &mut guest, guarded.function)
+            .expect_err("a fault inside a filter must fail the run")
+            .to_string();
+        for needle in [
+            "nested exception at guest-call depth 2",
+            &format!("the __except filter at {filter_at:#x}"),
+            "raised STATUS_ACCESS_VIOLATION",
+            "while dispatching STATUS_ACCESS_VIOLATION",
+            "nothing in that run handled it",
+            "the walk reached the run's return sentinel",
+        ] {
+            assert!(
+                error.contains(needle),
+                "the nested-exception report must say `{needle}`; it says: {error}"
+            );
+        }
+        eprintln!(
+            "seh oracle (fault inside a filter): reported as a nested exception at depth 2, ending at the nested sentinel"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // An exception caught inside a handler: the landing is the handler's
+    // run's, not the outer run's (the fix-round-1 regression)
+    // -----------------------------------------------------------------------
+
+    /// What the handler's `__try` body does: raise a private code through
+    /// `RaiseException`, or execute `int3`.
+    #[derive(Debug, Clone, Copy)]
+    enum InsideHandler {
+        Raise,
+        Int3,
+    }
+
+    /// `f: __try { *(int*)0 = 1 } __except(filter(outer)) { landing }` with
+    /// a vectored handler that, for `STATUS_ACCESS_VIOLATION` only, does
+    /// `__try { body } __except(filter(inner)) { landing }` and answers
+    /// `EXCEPTION_CONTINUE_SEARCH`. Returns the module, `f`, the handler,
+    /// and the `RaiseException` slot to fill per side.
+    fn handler_with_its_own_try(
+        arena: &Arena,
+        guest: &mut Guest,
+        body: InsideHandler,
+    ) -> (SynthModule, u64, u64, u64) {
+        let arena_low = arena.base;
+        let arena_high = arena.base + fx::ARENA_SIZE as u64;
+        let mut builder = ModuleBuilder::new(arena, guest);
+        let (thunk_rva, slot) = builder.handler_thunk();
+        let results = builder.results();
+        let guarded = guarded(&mut builder, |a| {
+            a.xor(ecx, ecx)?;
+            a.mov(dword_ptr(rcx), 1)
+        });
+        let outer_filter = filter(&mut builder, TAG_FILTER_OUTER, EXCEPTION_EXECUTE_HANDLER);
+        let scopes = scope_table(&[Scope {
+            begin: builder.rva(guarded.try_begin),
+            end: builder.rva(guarded.try_end),
+            handler: builder.rva(outer_filter),
+            jump_target: builder.rva(guarded.landing),
+        }]);
+        builder.function(
+            guarded.function,
+            guarded.end,
+            guarded_unwind_info(BOTH_HANDLERS, Some((thunk_rva, &scopes))),
+        );
+        // The vectored handler, a guarded function of its own: the same
+        // four-byte prologue, so `guarded_unwind_info` describes it, and no
+        // record of its frame (the outer filter's establisher is compared
+        // against `f`'s).
+        let (handler, labels) = builder.code(|a| {
+            let mut search = a.create_label();
+            let mut try_begin = a.create_label();
+            let mut try_end = a.create_label();
+            let mut landing = a.create_label();
+            let mut done = a.create_label();
+            let mut end = a.create_label();
+            let mut raise_slot = a.create_label();
+            a.sub(rsp, 0x28)?;
+            a.mov(r8, qword_ptr(rcx))?;
+            a.cmp(dword_ptr(r8), STATUS_ACCESS_VIOLATION as i32)?;
+            a.jne(search)?;
+            // Only this arena's fault: vectored handlers are process-wide,
+            // and another case's access violation in another thread would
+            // otherwise run this one (it did, and doubled the log).
+            a.mov(r10, qword_ptr(r8 + 0x10))?;
+            a.mov(rax, arena_low)?;
+            a.cmp(r10, rax)?;
+            a.jb(search)?;
+            a.mov(rax, arena_high)?;
+            a.cmp(r10, rax)?;
+            a.jae(search)?;
+            a.set_label(&mut try_begin)?;
+            match body {
+                InsideHandler::Raise => {
+                    a.xor(r9d, r9d)?;
+                    a.xor(r8d, r8d)?;
+                    a.xor(edx, edx)?;
+                    a.mov(ecx, 0xE0DE_0010u32)?;
+                    a.call(qword_ptr(raise_slot))?;
+                }
+                InsideHandler::Int3 => {
+                    a.int3()?;
+                }
+            }
+            a.nop()?;
+            a.set_label(&mut try_end)?;
+            a.jmp(done)?;
+            a.set_label(&mut landing)?;
+            log(a, results, TAG_LANDING)?;
+            a.set_label(&mut done)?;
+            a.mov(eax, 7)?;
+            a.add(rsp, 0x28)?;
+            a.ret()?;
+            a.set_label(&mut search)?;
+            a.xor(eax, eax)?;
+            a.add(rsp, 0x28)?;
+            a.ret()?;
+            a.set_label(&mut end)?;
+            a.nop()?;
+            a.set_label(&mut raise_slot)?;
+            a.dq(&[0])?;
+            Ok(vec![try_begin, try_end, landing, end, raise_slot])
+        });
+        let inner_filter = filter(&mut builder, TAG_FILTER_INNER, EXCEPTION_EXECUTE_HANDLER);
+        let scopes = scope_table(&[Scope {
+            begin: builder.rva(labels[0]),
+            end: builder.rva(labels[1]),
+            handler: builder.rva(inner_filter),
+            jump_target: builder.rva(labels[2]),
+        }]);
+        builder.function(
+            handler,
+            labels[3],
+            guarded_unwind_info(BOTH_HANDLERS, Some((thunk_rva, &scopes))),
+        );
+        let module = builder.finish(thunk_rva, slot);
+        (module, guarded.function, handler, labels[4])
+    }
+
+    /// The re-review's probe: a vectored handler catching its own
+    /// `RaiseException` under `__try/__except` while handling `f`'s access
+    /// violation. Both landings happen, each in its own run, and `f`'s
+    /// `__except` returns 7 — on both sides. At `87866ea` the handler's
+    /// landing was applied to the outer run and the handler's `ret` went
+    /// through the wrong sentinel.
+    #[test]
+    fn a_handler_catching_its_own_raise_exception_lands_in_its_own_run() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let arena = Arena::new(40);
+        let mut guest = Guest::bare(&arena);
+        let (module, function, handler, raise_slot) =
+            handler_with_its_own_try(&arena, &mut guest, InsideHandler::Raise);
+
+        module.clear_results(&arena, &mut guest);
+        let host_raise = host_export("kernel32.dll", c"RaiseException");
+        arena.host_put(raise_slot, &host_raise.to_le_bytes());
+        let host_value = with_host_vectored(true, handler, || run_host(&module, &arena, function));
+        let theirs = module.host_results(&arena);
+        assert_eq!(
+            theirs.log_names(),
+            ["filter(inner)", "landing", "filter(outer)", "landing"],
+            "the host: the handler's own __except lands inside the handler, then f's"
+        );
+        assert_eq!(host_value, 7);
+
+        module.clear_results(&arena, &mut guest);
+        let guest_raise = guest.trampoline("RaiseException");
+        guest.put(raise_slot, &guest_raise.to_le_bytes());
+        let registered = guest
+            .call_api("AddVectoredExceptionHandler", [1, handler, 0, 0])
+            .expect("AddVectoredExceptionHandler");
+        let guest_value = run_guest(&module, &mut guest, function).unwrap_or_else(|error| {
+            panic!("the emulator did not land in the handler's own run: {error:#}")
+        });
+        guest
+            .call_api("RemoveVectoredExceptionHandler", [registered, 0, 0, 0])
+            .expect("RemoveVectoredExceptionHandler");
+        let ours = module.guest_results(&guest);
+        assert_agree(
+            &theirs,
+            &ours,
+            "RaiseException caught inside a handler",
+            false,
+        );
+        assert_eq!(guest_value, host_value);
+        eprintln!(
+            "seh oracle (RaiseException caught inside a handler): {:?} on both sides, returned {host_value}",
+            theirs.log_names()
+        );
+    }
+
+    /// The same shape with `int3` under the handler's `__try`.
+    #[test]
+    fn a_handler_catching_its_own_int3_lands_in_its_own_run() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let arena = Arena::new(41);
+        let mut guest = Guest::bare(&arena);
+        let (module, function, handler, _) =
+            handler_with_its_own_try(&arena, &mut guest, InsideHandler::Int3);
+
+        module.clear_results(&arena, &mut guest);
+        let host_value = with_host_vectored(true, handler, || run_host(&module, &arena, function));
+        let theirs = module.host_results(&arena);
+        assert_eq!(
+            theirs.log_names(),
+            ["filter(inner)", "landing", "filter(outer)", "landing"],
+            "the host: the handler's own __except lands inside the handler, then f's"
+        );
+        assert_eq!(host_value, 7);
+
+        module.clear_results(&arena, &mut guest);
+        let registered = guest
+            .call_api("AddVectoredExceptionHandler", [1, handler, 0, 0])
+            .expect("AddVectoredExceptionHandler");
+        let guest_value = run_guest(&module, &mut guest, function).unwrap_or_else(|error| {
+            panic!("the emulator did not land in the handler's own run: {error:#}")
+        });
+        guest
+            .call_api("RemoveVectoredExceptionHandler", [registered, 0, 0, 0])
+            .expect("RemoveVectoredExceptionHandler");
+        let ours = module.guest_results(&guest);
+        assert_agree(&theirs, &ours, "int3 caught inside a handler", false);
+        assert_eq!(guest_value, host_value);
+        eprintln!(
+            "seh oracle (int3 caught inside a handler): {:?} on both sides, returned {host_value}",
+            theirs.log_names()
+        );
+    }
+
+    /// An `__except` that would unwind, reached from a run rdex does not
+    /// own — `ExecutionController::execute_with_hooks` with rdex's hooks
+    /// inside a caller's — is refused by name: the nested handler call
+    /// stopped the engine and no loop can restart it at the landing.
+    #[test]
+    fn an_unwind_on_the_plain_hooks_path_is_refused_by_name() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        use rdex::{CallingConvention, ExecutionController, ExecutionHooks, ReturnKind};
+        let arena = Arena::new(42);
+        let mut guest = Guest::bare(&arena);
+        let mut builder = ModuleBuilder::new(&arena, &mut guest);
+        let (thunk_rva, slot) = builder.handler_thunk();
+        let guarded = guarded(&mut builder, |a| a.int3());
+        let filter_at = filter(&mut builder, TAG_FILTER, EXCEPTION_EXECUTE_HANDLER);
+        let scopes = scope_table(&[Scope {
+            begin: builder.rva(guarded.try_begin),
+            end: builder.rva(guarded.try_end),
+            handler: builder.rva(filter_at),
+            jump_target: builder.rva(guarded.landing),
+        }]);
+        builder.function(
+            guarded.function,
+            guarded.end,
+            guarded_unwind_info(BOTH_HANDLERS, Some((thunk_rva, &scopes))),
+        );
+        let module = builder.finish(thunk_rva, slot);
+        module.guest_handler(&mut guest);
+        module.clear_results(&arena, &mut guest);
+
+        let sentinel = guest.executor.vm_context.layout.return_sentinel();
+        CallingConvention::setup_fastcall(
+            &mut guest.executor.vm_context,
+            vec![],
+            sentinel,
+            ReturnKind::InRegister,
+        )
+        .unwrap();
+        let mut tracer = rdex::tracer::InstructionTracer::new(false);
+        let environment = guest.executor.environment.as_mut().unwrap();
+        let mut hooks =
+            ExecutionHooks::new(&fx::BARE, &mut tracer, None).with_environment(environment);
+        let error = ExecutionController::execute_with_hooks(
+            &mut guest.executor.vm_context.engine,
+            guarded.function,
+            sentinel,
+            &mut hooks,
+        )
+        .expect_err("an __except reached on the plain-hooks path must be refused")
+        .to_string();
+        for needle in [
+            "an exception handler unwound to",
+            "in a run rdex does not own",
+            "run through ExecutionController::execute_guest",
+        ] {
+            assert!(
+                error.contains(needle),
+                "the refusal must say `{needle}`; it says: {error}"
+            );
+        }
+        assert_eq!(
+            module.guest_results(&guest).log_names(),
+            ["filter"],
+            "the filter ran and chose the handler before the refusal"
+        );
+        eprintln!("seh oracle (unwind on the plain-hooks path): refused by name");
+    }
+
+    // -----------------------------------------------------------------------
+    // The registrations
+    // -----------------------------------------------------------------------
+
+    /// The six names are registered, `__C_specific_handler` resolves under
+    /// both module names a guest imports it by, and the trampoline for it
+    /// is one slot.
+    #[test]
+    fn the_shims_are_registered_under_the_names_a_guest_imports() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let arena = Arena::new(29);
+        let mut guest = Guest::bare(&arena);
+        let environment = guest.executor.windows_environment().unwrap();
+        for name in [
+            "AddVectoredExceptionHandler",
+            "RemoveVectoredExceptionHandler",
+            "RaiseException",
+            "SetUnhandledExceptionFilter",
+            "UnhandledExceptionFilter",
+            "__C_specific_handler",
+        ] {
+            assert!(environment.is_implemented(name), "`{name}` is implemented");
+        }
+        let (thunk_rva, slot) = ModuleBuilder::new(&arena, &mut guest).handler_thunk();
+        assert!(thunk_rva > 0 && slot > 0);
+        // `GetProcAddress` ignores the module: `ntdll!__C_specific_handler`
+        // and `vcruntime140!__C_specific_handler` are the same slot.
+        let ntdll = guest.trampoline("__C_specific_handler");
+        assert_eq!(ntdll, guest.trampoline("__C_SPECIFIC_HANDLER"));
+        assert!(
+            host_export("ntdll.dll", c"__C_specific_handler") != 0,
+            "the host's ntdll exports __C_specific_handler"
+        );
+    }
+}
+
+/// Ties the oracle module's compilation to the gate's condition.
+#[cfg(all(windows, target_arch = "x86_64"))]
+const _: &[()] = &[oracle::COMPILED];

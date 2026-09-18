@@ -42,8 +42,8 @@ fn teb_layout() -> TebLayout {
     TebLayout::for_architecture(ProcessArchitecture::X64).unwrap()
 }
 use rdex::{
-    ApiCall, ArgumentType, FunctionExecutor, HandleEntry, ModuleInfo, ProcessArchitecture,
-    ProcessTrait, WindowsEnvironment,
+    ApiCall, ArgumentType, ExecutionHooks, FunctionExecutor, HandleEntry, ModuleInfo,
+    ProcessArchitecture, ProcessTrait, WindowsEnvironment,
 };
 use remu64::Permission;
 use remu64::memory::{MemoryTrait as _, OwnedMemory};
@@ -1459,14 +1459,55 @@ fn the_kernel_debug_service_interrupt_ends_the_run_naming_the_vector() {
     );
 }
 
+/// The vectored handler the two `int3` tests register: with `rcx` an
+/// `EXCEPTION_POINTERS*`, advance the context's `Rip` by one and answer
+/// `EXCEPTION_CONTINUE_EXECUTION`. Placed in the second half of the code
+/// page, above the body `run` maps at [`CODE`].
+const INT3_HANDLER: u64 = CODE + 0x800;
+
+fn install_int3_handler(executor: &mut FunctionExecutor<'_>) {
+    let mut assembler = CodeAssembler::new(64).unwrap();
+    assembler.mov(r8, qword_ptr(rcx + 8)).unwrap();
+    assembler.add(qword_ptr(r8 + 0xf8), 1).unwrap();
+    assembler.mov(eax, 0xffff_ffffu32).unwrap();
+    assembler.ret().unwrap();
+    let handler = assembler.assemble(INT3_HANDLER).unwrap();
+    executor
+        .vm_context
+        .engine
+        .memory
+        .write(INT3_HANDLER, &handler)
+        .unwrap();
+    let register = executor
+        .windows_environment()
+        .unwrap()
+        .trampoline("AddVectoredExceptionHandler")
+        .unwrap();
+    let body = assemble(|a| {
+        a.sub(rsp, 0x28)?;
+        a.mov(ecx, 1u32)?;
+        a.mov(rdx, INT3_HANDLER)?;
+        a.mov(rax, register)?;
+        a.call(rax)?;
+        a.add(rsp, 0x28)?;
+        a.ret()
+    });
+    assert_ne!(
+        run(executor, &body).unwrap(),
+        0,
+        "AddVectoredExceptionHandler hands back a handle"
+    );
+}
+
 #[test]
-fn an_ordinary_int3_outside_the_trampoline_page_is_still_a_no_op() {
-    // The falsifier for the two above. A stray INT3 in dumped code is a
-    // debugger breakpoint left behind by a tool, not a kernel transition;
-    // making *every* interrupt fatal would break tracing workflows that predate
-    // this layer. Only the two vectors that really do end a Windows process are
-    // loud.
+fn an_int3_outside_the_trampoline_page_is_status_breakpoint_to_the_guests_handlers() {
+    // Until hardening wave 5 task 3 a stray INT3 was stepped over as "a
+    // debugger breakpoint left behind by a tool". With no debugger attached
+    // Windows delivers it to the thread's own handlers as STATUS_BREAKPOINT,
+    // and so does the dispatcher now: a vectored handler that advances Rip
+    // sees the run continue — the anti-debug idiom this exists for.
     let mut executor = executor();
+    install_int3_handler(&mut executor);
 
     let body = assemble(|a| {
         a.int3()?;
@@ -1477,7 +1518,262 @@ fn an_ordinary_int3_outside_the_trampoline_page_is_still_a_no_op() {
     assert_eq!(
         run(&mut executor, &body).unwrap(),
         0x1234,
-        "an INT3 that is not a trampoline slot must be stepped over, as it always has been"
+        "the handler advanced Rip past the int3 and the run continued"
+    );
+}
+
+#[test]
+fn an_int3_nothing_handles_ends_the_run_naming_it() {
+    // The falsifier for the one above: without a handler the process would
+    // have died on Windows, and the run ends naming the breakpoint rather
+    // than stepping over it — with the two vectors that end a process
+    // outright (`INT 0x29`, `INT 0x2D`) still ending it by their own names.
+    let mut executor = executor();
+
+    let body = assemble(|a| {
+        a.int3()?;
+        a.mov(eax, 0x1234u32)?;
+        a.ret()
+    });
+
+    let error = run(&mut executor, &body).unwrap_err().to_string();
+    assert!(
+        error.contains("unhandled exception STATUS_BREAKPOINT")
+            && error.contains(&format!("{CODE:#x}")),
+        "an INT3 nothing handles must end the run naming STATUS_BREAKPOINT at the int3, but the error said: {error}"
+    );
+}
+
+#[test]
+fn a_landing_left_from_a_previous_run_is_refused_by_name() {
+    // A consistency guard: the dispatcher's loops consume every landing
+    // they produce, so one at a run's entry means the environment's state
+    // was tampered with or a loop was bypassed — and applying it to a run
+    // it does not belong to would be a silent wrong continuation.
+    use rdex::winapi::Landing;
+    use rdex::winapi::context::GuestContext;
+    let mut executor = executor();
+    executor
+        .windows_environment()
+        .unwrap()
+        .state_mut()
+        .exceptions
+        .landing = Some(Landing {
+        depth: 0,
+        context: GuestContext {
+            flags: 0x0010_000b,
+            registers: rdex::ThreadContext::new_x64(0, 0),
+        },
+    });
+
+    let body = assemble(|a| {
+        a.mov(eax, 0x1234u32)?;
+        a.ret()
+    });
+
+    let error = run(&mut executor, &body).unwrap_err().to_string();
+    assert!(
+        error.contains("from a previous run survived into this one")
+            && error.contains("guest-call depth 0"),
+        "a stale landing must be refused by name, but the error said: {error}"
+    );
+    assert!(
+        executor
+            .windows_environment()
+            .unwrap()
+            .state()
+            .exceptions
+            .landing
+            .is_none(),
+        "and taken, so the next run starts clean"
+    );
+    assert_eq!(run(&mut executor, &body).unwrap(), 0x1234);
+}
+
+#[test]
+fn a_caller_can_keep_int3_a_no_op() {
+    // The documented way to the pre-dispatcher behaviour, for a caller
+    // tracing a dump littered with a debugger's breakpoints.
+    let mut executor = executor();
+    executor
+        .windows_environment()
+        .unwrap()
+        .keep_int3_as_no_op(true);
+
+    let body = assemble(|a| {
+        a.int3()?;
+        a.mov(eax, 0x1234u32)?;
+        a.ret()
+    });
+
+    assert_eq!(
+        run(&mut executor, &body).unwrap(),
+        0x1234,
+        "with the option set an INT3 is stepped over, as before the dispatcher"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The plain-hooks path: `ExecutionController::execute_with_hooks` with a
+// caller's own `HookManager` over rdex's, and the environment installed
+// ---------------------------------------------------------------------------
+
+/// A caller's own hooks over rdex's — what HANDOFF §1.3 calls "the entry
+/// when you need your own `HookManager`": counts the instructions and
+/// delegates everything to [`ExecutionHooks`].
+struct CountingHooks<'a, 'b> {
+    inner: ExecutionHooks<'a, 'b, BareProcess>,
+    instructions: usize,
+}
+
+impl remu64::HookManager<remu64::CowMemory<VmMemory>> for CountingHooks<'_, '_> {
+    fn on_code(
+        &mut self,
+        engine: &mut remu64::Engine<remu64::CowMemory<VmMemory>>,
+        address: u64,
+        size: usize,
+    ) -> remu64::Result<remu64::HookAction> {
+        self.instructions += 1;
+        self.inner.on_code(engine, address, size)
+    }
+
+    fn on_interrupt(
+        &mut self,
+        engine: &mut remu64::Engine<remu64::CowMemory<VmMemory>>,
+        intno: u64,
+        size: usize,
+    ) -> remu64::Result<()> {
+        self.inner.on_interrupt(engine, intno, size)
+    }
+}
+
+/// Run `body` at [`CODE`] through `execute_with_hooks` with
+/// [`CountingHooks`], the way a caller with its own hooks would: the frame
+/// marshalled by `setup_fastcall`, the run ended at the return sentinel.
+/// Returns the run's result, `rip`, `rax`, and what the environment holds
+/// as the last unhandled exception afterwards.
+fn run_with_own_hooks(
+    executor: &mut FunctionExecutor<'_>,
+    body: &[u8],
+) -> (
+    Result<()>,
+    u64,
+    u64,
+    Option<rdex::winapi::UnhandledException>,
+) {
+    use rdex::{CallingConvention, ExecutionController, ExecutionHooks, ReturnKind};
+    executor.vm_context.engine.memory.write(CODE, body).unwrap();
+    let sentinel = executor.vm_context.layout.return_sentinel();
+    CallingConvention::setup_fastcall(
+        &mut executor.vm_context,
+        vec![],
+        sentinel,
+        ReturnKind::InRegister,
+    )
+    .unwrap();
+    let mut tracer = rdex::tracer::InstructionTracer::new(false);
+    let environment = executor.environment.as_mut().unwrap();
+    let mut hooks = CountingHooks {
+        inner: ExecutionHooks::new(&PROCESS, &mut tracer, None).with_environment(environment),
+        instructions: 0,
+    };
+    let result = ExecutionController::execute_with_hooks(
+        &mut executor.vm_context.engine,
+        CODE,
+        sentinel,
+        &mut hooks,
+    );
+    assert!(hooks.instructions > 0, "the caller's hooks saw the run");
+    let engine = &executor.vm_context.engine;
+    let rip_after = engine.reg_read(remu64::Register::RIP);
+    let rax_after = engine.reg_read(remu64::Register::RAX);
+    let unhandled = executor
+        .windows_environment()
+        .unwrap()
+        .take_unhandled_exception();
+    (result, rip_after, rax_after, unhandled)
+}
+
+/// The reviewer's probe, before this fix:
+/// `execute_with_hooks -> Ok(()); rip=0x140000001 rax=0x0; pending … STATUS_BREAKPOINT at 0x140000000`
+/// — the run cut short at the `int3`, a stale record left for the next run.
+/// Now: the `int3` is dispatched from inside the hook, the vectored handler
+/// continues it, and the run completes with the right return value.
+#[test]
+fn on_the_plain_hooks_path_an_int3_under_a_vectored_handler_continues() {
+    let mut executor = executor();
+    install_int3_handler(&mut executor);
+    let body = assemble(|a| {
+        a.int3()?;
+        a.mov(eax, 0x1234u32)?;
+        a.ret()
+    });
+    let (result, rip_after, rax_after, unhandled) = run_with_own_hooks(&mut executor, &body);
+    eprintln!(
+        "PROBE: execute_with_hooks -> {:?}; rip={rip_after:#x} rax={rax_after:#x}; unhandled left in the environment = {:?}",
+        result.as_ref().map(|()| "Ok(())"),
+        unhandled.as_ref().map(|u| u.record.to_string())
+    );
+    result.expect("the run completes");
+    assert_eq!(rax_after, 0x1234, "the function ran to its return");
+    assert_eq!(
+        rip_after,
+        executor.vm_context.layout.return_sentinel(),
+        "and the run ended at the sentinel, not at the int3"
+    );
+    assert!(unhandled.is_none(), "nothing was left in the environment");
+}
+
+/// The same run with nothing handling the `int3`: the error names the
+/// exception, the typed record is readable from the environment once, and
+/// nothing stale survives into the next run.
+#[test]
+fn on_the_plain_hooks_path_an_int3_nothing_handles_is_the_runs_error() {
+    let mut executor = executor();
+    let body = assemble(|a| {
+        a.int3()?;
+        a.mov(eax, 0x1234u32)?;
+        a.ret()
+    });
+    let (result, rip_after, rax_after, unhandled) = run_with_own_hooks(&mut executor, &body);
+    let error = result.expect_err("nothing handled the int3").to_string();
+    eprintln!(
+        "PROBE: execute_with_hooks -> Err; rip={rip_after:#x} rax={rax_after:#x}; unhandled left in the environment = {:?}",
+        unhandled.as_ref().map(|u| u.record.to_string())
+    );
+    assert!(
+        error.contains("unhandled exception STATUS_BREAKPOINT (0x80000003)")
+            && error.contains(&format!("at {CODE:#x}")),
+        "the error names the exception: {error}"
+    );
+    let unhandled = unhandled.expect("the typed record is left for the caller");
+    assert_eq!(unhandled.record.code, 0x8000_0003);
+    assert_eq!(unhandled.record.address, CODE);
+    assert!(
+        unhandled.ending.contains("could not be looked up"),
+        "the walk ended at this fixture's fake module, whose .pdata cannot be read: {}",
+        unhandled.ending
+    );
+    assert!(
+        executor
+            .windows_environment()
+            .unwrap()
+            .take_unhandled_exception()
+            .is_none(),
+        "taken once, it is gone"
+    );
+    // A run that ends normally afterwards leaves nothing stale either.
+    let body = assemble(|a| {
+        a.mov(eax, 0x77u32)?;
+        a.ret()
+    });
+    assert_eq!(run(&mut executor, &body).unwrap(), 0x77);
+    assert!(
+        executor
+            .windows_environment()
+            .unwrap()
+            .take_unhandled_exception()
+            .is_none()
     );
 }
 

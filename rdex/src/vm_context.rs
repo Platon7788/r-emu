@@ -139,6 +139,19 @@ impl VMContext {
                 ] {
                     engine.reg_write(register, selector);
                 }
+                // The x87 control word a 64-bit Windows thread starts with:
+                // `0x27f` — 53-bit precision, every exception masked, round
+                // to nearest — as the host's own `RtlCaptureContext`
+                // reports it (measured 2026-09-18 in
+                // `rdex/tests/unwind_host_oracle.rs`, which until wave 5
+                // task 3 exempted this byte from its byte-for-byte
+                // comparison because the engine's default is the
+                // architectural `0x37f`, 64-bit precision). `_controlfp`,
+                // `fldcw` and every x87 result a guest computes at the
+                // default precision depend on it. The 32-bit (WOW64) default
+                // is `0x27f` on Windows too, but was not measured here and
+                // stays the engine's.
+                engine.cpu.fpu.control_word = 0x27f;
             }
             ProcessArchitecture::Arm64 => unreachable!("refused above"),
         }

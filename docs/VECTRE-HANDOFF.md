@@ -74,7 +74,7 @@ that writes (the dump stays as recorded, writes land in the overlay).
 ```rust
 let process: &dyn ProcessTrait = &loader;          // or &PeProcess::open(path)?
 let mut exec = FunctionExecutor::new(process)?;
-exec.install_windows_environment()?;               // 174 shims (the api census prints the live count): heap, TLS/FLS, CS/SRW, events, LoadLibrary/GetProcAddress, VirtualAlloc/Protect/Query, CRT malloc/memcpy, RtlLookupFunctionEntry, FindResource*/LoadResource/SizeofResource/LockResource/FreeResource…; seeds the object table from loader.handles()
+exec.install_windows_environment()?;               // 184 shims (the api census prints the live count): heap, TLS/FLS, CS/SRW, events, LoadLibrary/GetProcAddress, VirtualAlloc/Protect/Query, CRT malloc/memcpy, RtlLookupFunctionEntry, FindResource*/LoadResource/SizeofResource/LockResource/FreeResource, the unwinder (RtlVirtualUnwind/RtlUnwindEx/RtlCaptureContext/RtlRestoreContext), the exception dispatcher's surface (AddVectoredExceptionHandler, RaiseException, SetUnhandledExceptionFilter, __C_specific_handler…); seeds the object table from loader.handles()
 exec.enable_zero_fill_from_process();              // pages the dump did not capture read as zero instead of faulting — see declined_pages()/synthesized_pages()
 exec.execute_function(va, vec![ArgumentType::Integer(..), ArgumentType::String(..)])?;
 exec.get_return_value(); exec.read_return_struct()?; exec.read_fstring_outputs()?;
@@ -84,7 +84,43 @@ exec.execute_win32_function(..)                    // Win32 ABI (stdcall/fastcal
 - Architecture follows the dump: a 32-bit dump runs in `EngineMode::Mode32`
   (WOW64 dumps: `load_native_view_of_wow64` / `wow64_view()` if you need the 64-bit side).
 - `ExecutionController::execute_with_hooks(..)` is the entry when you need your
-  own `HookManager` (trace, breakpoints, API interception).
+  own `HookManager` (trace, breakpoints, API interception). **Which entry
+  dispatches what:** `FunctionExecutor` (through `execute_guest`) owns the run and
+  dispatches everything below; on `execute_with_hooks` with rdex's `ExecutionHooks`
+  inside yours, an `int3` or a `RaiseException` is dispatched from inside the hook
+  (a handler that continues continues the run; one nothing handles is the run's
+  error naming it, with the typed record readable once from
+  `WindowsEnvironment::take_unhandled_exception`; an `__except` that would unwind
+  is refused by name, because only a run rdex owns can restart the engine at the
+  landing), while a hardware fault stays the engine's error as it always was.
+  Use `execute_guest` for the whole dispatch.
+- **A fault is delivered to the guest's handlers first (wave 5, task 3).** With
+  the environment installed, an `Err` the engine raises at a guest RIP — an access
+  violation, `ud2`, `cli`, a divide by zero, `int3`, and `RaiseException` — becomes
+  the `EXCEPTION_RECORD` Windows builds for the same instruction (every field
+  measured against the host's own record) and goes through
+  `rdex::winapi::exceptions`: the vectored handlers (`AddVectoredExceptionHandler`,
+  `First` honoured), then each frame's language handler through the unwinder
+  (`__C_specific_handler` is rdex's shim over the `SCOPE_TABLE_AMD64`: filters,
+  `__except` landing pads with `Rax = code`, `__finally` on the unwind pass), then
+  the `SetUnhandledExceptionFilter` filter. Every handler runs as a nested
+  emulation on the same engine under the same hooks (16 deep at most; a handler
+  that faults is dispatched again, and one that is not handled is reported naming
+  both records and the depth). `Continued` and `Unwound` keep the run going; an
+  exception nothing handles is the run's `Err`, now a typed
+  `rdex::winapi::UnhandledException` (`error.downcast_ref::<UnhandledException>()`)
+  carrying the record and the frames walked. A frame handler continuing an
+  `EXCEPTION_NONCONTINUABLE` exception gets `STATUS_NONCONTINUABLE_EXCEPTION` (a
+  vectored handler's continue is obeyed — both measured). The oracle is Windows
+  dispatching the same hand-assembled bytes (`rdex/tests/seh_host_oracle.rs`). A
+  32-bit guest's fault is refused by name until task 6 (the `FS:[0]` chain). A
+  stray `int3` in guest code is `STATUS_BREAKPOINT` to the guest now;
+  `WindowsEnvironment::keep_int3_as_no_op(true)` restores the old step-over for a
+  dump littered with a debugger's breakpoints.
+- `rdex::winapi::exceptions::record_for_fault` is the engine-error → record
+  mapping if you translate faults yourself; `WindowsEnvironment::dispatch_exception`
+  is the dispatcher; `WindowsEnvironment::call_guest` calls a guest function from
+  host code with the four register arguments and returns `Rax`.
 - What a shim does not implement is a **loud** `HookError`/`UnsupportedInstruction`,
   never a silent zero. Treat every `Err` as a finding to display, not a bug to hide.
 
@@ -102,13 +138,16 @@ exec.execute_win32_function(..)                    // Win32 ABI (stdcall/fastcal
   Use it for "is this RVA inside a function / where does the function start"
   on x64 images. The guest-visible `RtlLookupFunctionEntry` shim exists since
   wave 4 (`.pdata` first, then the dump's dynamic tables; 32-bit callers get an
-  `X64Only` refusal). **Still not there — do not write your own, it is wave 5
-  (`docs/superpowers/plans/2026-09-18-hardening-wave-5.md`, T1/T2):** an
-  unwinder (`RtlVirtualUnwind` over `UNWIND_INFO`, then a frame-by-frame walk)
-  and the exception dispatcher (VEH, `__C_specific_handler`, `RaiseException`
-  reaching guest handlers). If VectRE needs a stack walk before then, use
-  `lookup_runtime_function` + the `unwind_info` RVA as a stop-gap and expect
-  to delete it.
+  `X64Only` refusal). **The unwinder and the dispatcher exist since wave 5
+  (T1–T3) — do not write your own:** `rdex::unwind::virtual_unwind(memory,
+  image_base, control_pc, &entry, &context, HandlerType) -> Unwound { context,
+  establisher_frame, handler, language_data, restored_from }` is
+  `RtlVirtualUnwind` over a memory view (compared frame for frame with the
+  host's on 6,417 shipped functions), a stack walk is that in a loop with
+  `lookup_runtime_function` (a pc in no entry is a leaf: `[Rsp]` is the return
+  address), and the exception dispatcher is §1.3's. The guest-visible shims —
+  `RtlVirtualUnwind`, `RtlUnwindEx` (unwind handlers called), `RtlCaptureContext`,
+  `RtlRestoreContext` — are registered by default.
 - **New in wave 4 (every one compared with the host's own reader):**
   `read_pe_load_config(&image) -> Option<PeLoadConfig>` (at the image's width,
   as far as its own `Size` goes and never past the image; `PeProcess`
@@ -189,16 +228,20 @@ the engine.
 ## 4. Where the next capabilities will appear (do not wait on them, but do not duplicate them)
 
 Wave 4 (`docs/superpowers/plans/2026-09-18-hardening-wave-4.md`) is closed — everything
-it listed is in §1 above. The wave-5 plan
+it listed is in §1 above. Of the wave-5 plan
 (`docs/superpowers/plans/2026-09-18-hardening-wave-5.md`; `DOREALIZATSIYA.md`, entry
-"2026-09-18 — волна 4", `next:`) carries the queue now: **`RtlVirtualUnwind`
-compared with the host on a synthetic stack, then the unwind shims, then the
-exception dispatcher** (VEH, `__C_specific_handler` scope tables, `RaiseException`,
-the unhandled-exception filter, with the host dispatching the same hand-assembled
-bytes via `RtlAddFunctionTable`), the 32-bit `FS:[0]` SEH chain, a night mutation
+"2026-09-18 — волна 4", `next:`), **the unwinder, the unwind shims and the
+exception dispatcher are in §1 now** (T1–T3: `RtlVirtualUnwind` compared with the
+host on a synthetic stack; `RtlUnwindEx`/`RtlCaptureContext`/`RtlRestoreContext`;
+VEH, `__C_specific_handler` scope tables, `RaiseException`, the unhandled-exception
+filter, with the host dispatching the same hand-assembled bytes via
+`RtlAddFunctionTable`). What the queue still carries: the 32-bit `FS:[0]` SEH
+chain (a 32-bit guest's fault is refused by name until then), a night mutation
 sweep of the engine's cheap half, and `census.recorded` as the README's number
-authority. If VectRE needs one of these first, say which — the order is by what a
-guest asks for.
+authority. Not there and not queued: C++ exceptions (`_CxxThrowException`,
+`__CxxFrameHandler*`) and collided/nested unwinds across a handler's own frames —
+both refused by name. If VectRE needs one of these first, say which — the order is
+by what a guest asks for.
 
 ## 5. Running remu64's own gate from VectRE's side
 
