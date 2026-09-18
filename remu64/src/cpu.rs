@@ -405,7 +405,8 @@ bitflags! {
     ///   else reads `IOPL`: `IN`/`OUT` reach a hook rather than a permission
     ///   check.
     /// * *Stored only* — `TF`, `IF`, `NT`, `RF`, `VM`, `AC`, `VIF`, `VIP`,
-    ///   `ID`. They survive `PUSHF`/`POPF` (subject to the pop rule above) and
+    ///   `ID`. They survive `PUSHF`/`POPF` (subject to the pop rule above, and
+    ///   `PUSHFD`/`PUSHFQ` store `RF` and `VM` as 0 in the image) and
     ///   `LAHF`/`SAHF` so a guest that saves and restores its flags gets them
     ///   back, and `CLI`/`STI` move `IF`. Nothing in the engine reads any of
     ///   them, and the one most likely to be assumed otherwise is

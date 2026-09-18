@@ -1225,8 +1225,26 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         };
 
-        // Only the low bits that fit in the target width.
-        let rflags_value = super::mask_to_width(self.engine.cpu.rflags.bits(), width);
+        // Only the low bits that fit in the target width — and for the two
+        // widths that reach bits 16 and 17, not those two. SDM Vol. 2B,
+        // PUSHF/PUSHFD/PUSHFQ, Operation: the `OperandSize = 32` arm is
+        // `push (EFLAGS AND 00FCFFFFH); (* VM and RF bits are cleared in
+        // image stored on the stack *)`, the `OperandSize = 64` arm is
+        // `push (RFLAGS AND 00000000_00FCFFFFH)` with the same comment, and
+        // the 16-bit arm is `push (EFLAGS); (* Lower 16 bits only *)`, whose
+        // image stops below bit 16 and so has nothing to clear. The register
+        // file is untouched: the mask is on the image. Until hardening wave 4
+        // this stored both bits as found, and the differential oracle could
+        // not see it — nothing in this engine sets RF or VM, and silicon
+        // stores both as 0, so "clear" and "keep" were the same answer
+        // through it. `tests/popf_rf_clear_test.rs` (`pushfd_*`/`pushfq_*`)
+        // sets both bits in the register file by hand and is the one test
+        // that can tell the two apart.
+        use crate::cpu::Flags;
+        let mut rflags_value = super::mask_to_width(self.engine.cpu.rflags.bits(), width);
+        if width > 2 {
+            rflags_value &= !(Flags::RF | Flags::VM).bits();
+        }
 
         // PUSHF/POPF consulted `stack_width()` nowhere at all until task 113,
         // which is the *other* half of 4B.7's defect rather than the same one:

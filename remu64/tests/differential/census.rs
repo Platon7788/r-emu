@@ -2662,7 +2662,7 @@ fn the_oracle_covers_what_it_claims_to() {
     // that has gone quiet, and this file has already been caught by that once.
     assert!(
         privileged_in_sequence.is_empty(),
-        "{} privileged encoding(s) were run by an oracle case but never as the case's whole blob, so the census decoded them and no comparison reached them -- a faulting blob is compared up to the byte that faulted and no further. Give each its own one-instruction .faulting() case:\n{}",
+        "{} privileged encoding(s) were run by an oracle case but never as the case's whole blob. A privileged encoding inside a multi-instruction blob is never a whole-blob comparison, wherever it sits: at the front, the fault ends the run there and every encoding behind it was decoded by the census and run by nobody; further in, a faulting blob is compared up to the byte that faulted and no further, so the privileged encoding itself was decoded and never compared. Give each its own one-instruction .faulting() case:\n{}",
         privileged_in_sequence.len(),
         privileged_in_sequence.join("\n")
     );
@@ -3453,7 +3453,11 @@ const HAND_WRITTEN_BINARY_FLOOR: usize = 123;
 /// that no hand-written test had put those two encodings under before. The
 /// oracle has no Mode16 excursion, so these two rows are hand-written coverage
 /// only, which is what this floor counts.
-const HAND_WRITTEN_ROW_FLOOR: usize = 1131;
+/// **1,132, measured on 2026-09-18** (hardening wave 4, task 1): the PUSHFD
+/// pin in `tests/popf_rf_clear_test.rs` executes `Pushfd` at `CODE32` on a
+/// `Mode32` engine -- the 32-bit push the wave-3 pins had not run, added to
+/// pin that the stored image clears RF and VM.
+const HAND_WRITTEN_ROW_FLOOR: usize = 1132;
 
 /// The ceiling on how many distinct encodings any **one** hand-written test
 /// binary may execute.

@@ -740,7 +740,13 @@
 
 host: Intel Core i7-11700, 8 cores / 16 threads, 2.50 GHz base, Windows 11 Pro 26200, quiet but not bare (see the preamble)
 measured: 2026-09-18, the commit this file is part of (wave 2 merged on top of 2318f3c), rustc 1.98.1 (48a229cea 2026-09-01)
-engine-digest: e2dd87ce221081c7 39
+engine-digest: 10ed2eed356f93ad 39
+note: Re-digested on 2026-09-18 (hardening wave 4, task 1): `execute_pushfq`
+note: masks RF and VM out of the 32- and 64-bit stored image (SDM PUSHF
+note: Operation), one AND on a path no workload runs -- PUSHF is in none of
+note: hot_loop / straight_line / cold_line, and decode / fetch reach no
+note: handler -- plus a doc line in `cpu.rs`. Not re-taken; the full bench is
+note: owed at the end of wave 4 on an idle host, as at the end of wave 3.
 note: Re-digested on 2026-09-18 (hardening wave 3, task 7 -- VmMemory is Arc):
 note: `memory.rs` gained `Arc<M>` / `Arc<dyn MemoryTrait + Send + Sync>` impls
 note: beside the `Rc` pair, and `engine.rs` a `const` Send + Sync assertion.

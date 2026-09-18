@@ -1,4 +1,5 @@
-//! `POPFD`/`POPFQ` clear `RF`; `POPFW` cannot reach it.
+//! `POPFD`/`POPFQ` clear `RF`; `PUSHFD`/`PUSHFQ` clear `RF` and `VM` in the
+//! image they store; the 16-bit forms of either cannot reach bit 16.
 //!
 //! SDM Vol. 2B, `POPF/POPFD/POPFQ`, the `CPL > 0` arms of the pseudocode for
 //! `OperandSize = 4` and `= 8`, both branches of `CPL > IOPL`: "All
@@ -7,22 +8,35 @@
 //! cleared**." The `OperandSize = 2` arm is `EFLAGS[15:0] := Pop()`, which
 //! stops below bit 16, so the 16-bit pop leaves `RF` as it found it.
 //!
+//! SDM Vol. 2B, `PUSHF/PUSHFD/PUSHFQ`, Operation: the `OperandSize = 32` arm
+//! is `push (EFLAGS AND 00FCFFFFH); (* VM and RF bits are cleared in image
+//! stored on the stack *)`, the `OperandSize = 64` arm is `push (RFLAGS AND
+//! 00000000_00FCFFFFH)` with the same comment, and the 16-bit arm is
+//! `push (EFLAGS); (* Lower 16 bits only *)`. The Description says the same
+//! in prose: "the VM and RF flags (bits 16 and 17) are not copied; instead,
+//! the values for these flags are cleared in the EFLAGS image stored on the
+//! stack." The register file itself is untouched — the mask is on the image.
+//!
 //! # Why this is a hand-written test and not an oracle case
 //!
-//! The differential oracle compares what `PUSHF` stores after the pop, and
-//! `PUSHF` on silicon stores `RF` as 0 — the flag is set by an `IRET`/`RSM`
-//! path this engine has no reason to model, and never by this engine at all.
-//! So no image the oracle can build carries bit 16, and "clear `RF`" and
-//! "keep `RF`" are the same answer through it: a POPF handler that kept `RF`
-//! was green against the hardware. The image here is hand-written with bit 16
-//! set, which is the one store the oracle cannot make, and the register file
-//! is read directly. The wide case also reads back through the engine's own
-//! `PUSHF`, as the brief asked, but that assertion is not the load-bearing
-//! one: this engine's `PUSHF` stores bit 16 as it finds it, where silicon's
-//! `PUSHFD`/`PUSHFQ` store `RF` and `VM` as 0 whatever the register holds
-//! (SDM `PUSHF`, Description) — a `PUSHF` brought onto the SDM's rule would
-//! make that read-back green for a handler that kept `RF`, and the register
-//! file assertion is the one that would still be red.
+//! The differential oracle compares what `PUSHF` stores, and `PUSHF` on
+//! silicon stores `RF` and `VM` as 0 — `RF` is set by an `IRET`/`RSM` path
+//! this engine has no reason to model, `VM` by an `IRET` into virtual-8086
+//! mode, and neither by this engine at all. So no image the oracle can build
+//! carries bit 16 or 17, and "clear" and "keep" are the same answer through
+//! it, for the pop and for the push alike: a POPF handler that kept `RF` was
+//! green against the hardware, and so was a PUSHF handler that stored both
+//! bits as it found them (hardening wave 2 found it, wave 4 fixed it). The
+//! images and register files here are hand-written with the bits set, which
+//! is the one store the oracle cannot make, and read directly.
+//!
+//! The wide POPF case also reads back through the engine's own `PUSHF`, as
+//! the brief asked, but that assertion is not the load-bearing one for the
+//! pop: `PUSHFD`/`PUSHFQ` now clear bit 16 in the image on their own, so the
+//! read-back is green for a POPF handler that kept `RF` — the register file
+//! assertion is the one that would still be red. The push's own pin is the
+//! `pushf*` tests below, which set the bits in the register file by hand and
+//! read the stored image from memory.
 
 use remu64::{Engine, EngineMode, OwnedMemory, Permission, Register, memory::MemoryTrait};
 
@@ -33,6 +47,7 @@ const STACK_TOP: u64 = STACK + 0x800;
 /// `RF`, the six status flags, and the hardwired bit 1: the six show the pop
 /// *happened* — the bits it does install arrive beside the one it must clear.
 const RF: u64 = 1 << 16;
+const VM: u64 = 1 << 17;
 const STATUS: u64 = 0x8D5;
 const IMAGE: u64 = RF | STATUS | 0x2;
 
@@ -134,4 +149,90 @@ fn popfw_in_mode32_leaves_rf_alone() {
 #[test]
 fn popfw_in_mode64_leaves_rf_alone() {
     word_pop_leaves_rf(EngineMode::Mode64);
+}
+
+/// The register file `PUSHF*` runs against: `RF` and `VM` set by hand beside
+/// the six status flags, IF and the hardwired bit 1. `RF | VM` is what silicon
+/// masks out of the image; the rest is what shows the push stored the
+/// register and not a constant.
+fn seed_rf_and_vm(e: &mut Engine<OwnedMemory>) -> u64 {
+    let seeded = e.cpu.rflags.bits() | RF | VM | STATUS;
+    e.cpu.rflags = remu64::Flags::from_bits_retain(seeded);
+    seeded
+}
+
+/// The image the push left at the new stack pointer, `width` bytes of it.
+fn stored_image(e: &Engine<OwnedMemory>, width: usize) -> u64 {
+    let rsp = e.reg_read(Register::RSP);
+    assert_eq!(
+        rsp,
+        STACK_TOP - width as u64,
+        "the push moved the stack pointer by its own width"
+    );
+    let mut buf = [0u8; 8];
+    e.memory.read(rsp, &mut buf[..width]).unwrap();
+    u64::from_le_bytes(buf)
+}
+
+/// `pushf` (`9C`) at the mode's operand size: `pushfd` at bitness 32,
+/// `pushfq` at bitness 64. The image must be the register file with bits 16
+/// and 17 cleared and nothing else touched, and the register file must still
+/// hold both bits — the SDM masks the image, not the flags.
+fn wide_push_clears_rf_and_vm(mode: EngineMode, width: usize) {
+    let mut e = engine(mode);
+    let seeded = seed_rf_and_vm(&mut e);
+    run(&mut e, &[0x9C], 1);
+    let image = stored_image(&e, width);
+    let expected = (seeded & !(RF | VM)) & (u64::MAX >> (64 - width * 8));
+    assert!(
+        image == expected,
+        "{mode:?}: SDM PUSHFD/PUSHFQ pseudocode is push (EFLAGS AND 00FCFFFFH) -- VM and RF bits are cleared in the image stored on the stack; the register file was {seeded:#x}\n  left: {image:#x}\n right: {expected:#x}"
+    );
+    assert_eq!(
+        e.cpu.rflags.bits() & (RF | VM),
+        RF | VM,
+        "{mode:?}: PUSHF masks the stored image, not the register file, which now holds {:#x}",
+        e.cpu.rflags.bits()
+    );
+}
+
+#[test]
+fn pushfd_clears_rf_and_vm_in_the_stored_image() {
+    wide_push_clears_rf_and_vm(EngineMode::Mode32, 4);
+}
+
+#[test]
+fn pushfq_clears_rf_and_vm_in_the_stored_image() {
+    wide_push_clears_rf_and_vm(EngineMode::Mode64, 8);
+}
+
+/// `pushfw` (`66 9C`): the 16-bit arm is `push (EFLAGS); (* Lower 16 bits
+/// only *)` — the low word as found, and bits 16 and 17 are above the image
+/// rather than cleared in it.
+fn word_push_stores_the_low_word_as_found(mode: EngineMode) {
+    let mut e = engine(mode);
+    let seeded = seed_rf_and_vm(&mut e);
+    run(&mut e, &[0x66, 0x9C], 1);
+    let image = stored_image(&e, 2);
+    let expected = seeded & 0xFFFF;
+    assert!(
+        image == expected,
+        "{mode:?}: SDM PUSHF (16-bit) is push (EFLAGS) -- lower 16 bits only, as found; the register file was {seeded:#x}\n  left: {image:#x}\n right: {expected:#x}"
+    );
+    assert_eq!(
+        e.cpu.rflags.bits() & (RF | VM),
+        RF | VM,
+        "{mode:?}: PUSHFW leaves the register file alone, which now holds {:#x}",
+        e.cpu.rflags.bits()
+    );
+}
+
+#[test]
+fn pushfw_in_mode32_stores_the_low_word_as_found() {
+    word_push_stores_the_low_word_as_found(EngineMode::Mode32);
+}
+
+#[test]
+fn pushfw_in_mode64_stores_the_low_word_as_found() {
+    word_push_stores_the_low_word_as_found(EngineMode::Mode64);
 }

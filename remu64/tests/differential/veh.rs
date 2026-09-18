@@ -152,6 +152,9 @@ impl HostFault {
         match self.code {
             0xC000_0005 => "ACCESS_VIOLATION (a #GP or #PF reaches user mode as this)",
             0xC000_001D => "ILLEGAL_INSTRUCTION (#UD)",
+            0xC000_0096 => {
+                "STATUS_PRIVILEGED_INSTRUCTION (the #GP(0) of an IOPL-gated or privileged encoding at CPL 3 -- cli and sti are the rows that raise it -- reaches user mode as this, not as ACCESS_VIOLATION)"
+            }
             0x8000_0003 => "BREAKPOINT (INT3)",
             0xC000_0094 => "INTEGER_DIVIDE_BY_ZERO (#DE)",
             0xC000_0095 => "INTEGER_OVERFLOW (#DE on a quotient that does not fit)",
