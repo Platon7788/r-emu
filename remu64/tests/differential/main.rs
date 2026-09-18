@@ -591,6 +591,10 @@ mod bmi_forms;
 mod branches;
 mod cases;
 mod census;
+// The census record's writer, shared by path with `rdex`'s two censuses; see
+// the module's own header for why it is a `#[path]` include and not a crate.
+#[path = "../census_record/mod.rs"]
+mod census_record;
 mod clmul;
 mod counters32;
 mod decode;

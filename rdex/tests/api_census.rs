@@ -643,6 +643,51 @@ fn report(text: &str) {
     let _ = std::io::stderr().lock().write_all(text.as_bytes());
 }
 
+/// The census record's writer — `remu64/tests/census_record/mod.rs`, shared
+/// by path with the differential census and `structure_census.rs`, for the
+/// reason its header gives. This file writes the record's `[api-census]`
+/// section under `RDEX_CENSUS_BLESS=1` and checks it on every other run.
+#[path = "../../remu64/tests/census_record/mod.rs"]
+mod census_record;
+use census_record::{percent, whole};
+
+/// The command that re-takes this file's section of the census record.
+///
+/// Every rdex test binary has to be built first (`cargo test -p rdex
+/// --no-run`), because the census re-runs them and refuses to write a
+/// number over a population it could not measure.
+const BLESS_COMMAND: &str =
+    "RDEX_CENSUS_BLESS=1 RDEX_REQUIRE_API_CENSUS=1 cargo test -p rdex --test api_census";
+
+/// This file's section of `remu64/tests/census.recorded`, blessed from
+/// `figures` under `RDEX_CENSUS_BLESS=1` and otherwise checked against them.
+/// The variable is the crate's — `structure_census.rs` reads the same one for
+/// its own section — and each test rewrites only its own section, so
+/// blessing here leaves `[structure-census]` byte for byte.
+fn record_figures(figures: &[(&str, String)]) {
+    let path = census_record::record_path(env!("CARGO_MANIFEST_DIR"));
+    let bless = std::env::var_os(census_record::RDEX_BLESS).is_some();
+    match census_record::bless_or_check(
+        &path,
+        census_record::API_SECTION,
+        bless,
+        BLESS_COMMAND,
+        figures,
+    ) {
+        Ok(census_record::Outcome::Blessed { keys }) => report(&format!(
+            "  blessed {keys} key(s) of [{}] into {}\n",
+            census_record::API_SECTION,
+            path.display()
+        )),
+        Ok(census_record::Outcome::Checked { keys }) => report(&format!(
+            "  {keys} key(s) of [{}] agree with {}\n",
+            census_record::API_SECTION,
+            census_record::RECORD_RELATIVE
+        )),
+        Err(error) => panic!("{error}"),
+    }
+}
+
 // ===========================================================================
 // The ratchets
 // ===========================================================================
@@ -1382,6 +1427,106 @@ fn the_population_nothing_calls() {
         "{unnamed_total} of the {} registered Windows APIs have no test binary \
          that both names and calls them, above the ceiling of {UNNAMED_CEILING}.",
         population.len()
+    );
+
+    // The record, last: the README's shims row quotes the population, the
+    // called-but-unnamed count, the called-by-nothing count, and prints the
+    // fraction called by a test that names it as its bar. Below every
+    // ceiling, so a ceiling that moved is reported as itself, and past the
+    // host return above, so the numbers are a Windows x86-64 host's.
+    record_figures(&[
+        ("api_population", whole(population.len())),
+        ("api_called_unnamed", whole(called_unnamed.len())),
+        ("api_never_called", whole(never_called.len())),
+        ("api_called_pct", percent(checked, population.len())),
+    ]);
+}
+
+/// The two shapes by which a source reaches `MiniDumpWriteDump`: the export
+/// lookup by C string, and a link-time declaration. Prose and messages name
+/// the function freely; these are what a *call* needs.
+const DUMP_WRITER_REACHES: [&str; 2] = [
+    concat!("c\"", "MiniDumpWriteDump\""),
+    concat!("fn ", "MiniDumpWriteDump("),
+];
+
+/// The directories whose sources are allowed to reach it: the shared fixture,
+/// and the two i686 child programs, which are separate 32-bit binaries built
+/// by `rustc` at test time and dump through their own `SysWOW64` `dbghelp`
+/// because that is the 32-bit view the WOW64 and join oracles compare.
+const DUMP_WRITER_HOMES: [&str; 3] = ["dump_fixture", "win32_fixture", "wow64_probe"];
+
+/// Every `.rs` under `rdex/tests/`, recursively, as `(relative path, text)`.
+fn every_test_source() -> Vec<(String, String)> {
+    fn walk(dir: &Path, prefix: &str, out: &mut Vec<(String, String)>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let rel = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if path.is_dir() {
+                walk(&path, &rel, out);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                out.push((rel, text));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(&tests_dir(), "", &mut out);
+    out.sort();
+    out
+}
+
+/// **Every dump an `rdex` test binary writes is written by `dump_fixture`.**
+///
+/// The fixture exists because four private copies of one FFI block whose one
+/// real hazard is a packing mistake were four places to make it, and the last
+/// private copy — `wow64_host_oracle.rs`'s, which dumped a child process —
+/// joined in hardening wave 5. This is what keeps the count at one: a source
+/// under `rdex/tests/` that reaches `MiniDumpWriteDump` by either shape in
+/// [`DUMP_WRITER_REACHES`] is in one of [`DUMP_WRITER_HOMES`], or this names
+/// it. The two i686 homes are checked to still reach it, so the exception is
+/// a live one rather than a path nobody would notice going stale.
+#[test]
+fn only_the_dump_fixture_and_the_i686_children_reach_minidumpwritedump() {
+    let sources = every_test_source();
+    assert!(
+        sources.len() > 30,
+        "the walk found only {} sources under rdex/tests, so it is not walking the tree",
+        sources.len()
+    );
+    let reaches = |text: &str| DUMP_WRITER_REACHES.iter().any(|shape| text.contains(shape));
+    let mut strays = Vec::new();
+    let mut homes_reaching: BTreeSet<&str> = BTreeSet::new();
+    for (rel, text) in &sources {
+        if !reaches(text) {
+            continue;
+        }
+        match DUMP_WRITER_HOMES
+            .iter()
+            .find(|home| rel.starts_with(&format!("{home}/")))
+        {
+            Some(home) => {
+                homes_reaching.insert(home);
+            }
+            None => strays.push(rel.clone()),
+        }
+    }
+    assert!(
+        strays.is_empty(),
+        "these sources reach MiniDumpWriteDump on their own rather than through dump_fixture (write_dump, write_dump_with_exception, write_dump_of): {strays:?}. A private writer is a second copy of a packed FFI block; use the fixture's, or extend it."
+    );
+    assert_eq!(
+        homes_reaching.len(),
+        DUMP_WRITER_HOMES.len(),
+        "only {homes_reaching:?} of {DUMP_WRITER_HOMES:?} still reach MiniDumpWriteDump; an exception nothing uses is a path a stray could hide under"
     );
 }
 

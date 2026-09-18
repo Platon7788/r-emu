@@ -382,8 +382,8 @@ caught by nothing else in the suite, because the instructions carrying them cann
 mode.
 
 Only a minority of the suite runs a case in `Mode32` — the census prints how many tests, how
-many cases, and how many `CODE32` rows have a case of their own (59 / 665 / 584 of 2267 on
-2026-09-18); the rest is twin-covered, which the census defines and floors separately. Everything
+many cases, and how many `CODE32` rows have a case of their own (<!-- census:mode32_tests -->59<!-- /census --> / <!-- census:mode32_cases -->665<!-- /census --> / <!-- census:code32_covered -->584<!-- /census --> of <!-- census:code32_total -->2267<!-- /census --> on
+<!-- census:differential_census_measured -->2026-09-18<!-- /census -->); the rest is twin-covered, which the census defines and floors separately. Everything
 twin-covered is the *same* handler, proven in 64-bit mode and then probed in both modes from
 identical state — real evidence for the arithmetic, and evidence for what the modes do
 differently only where the probe can reach it. That was closed on 2026-09-17
@@ -418,9 +418,11 @@ because conflating them has caused a wrong claim here before:
 | the census | every encoding `isa_surface.expected` says the engine *claims and executes* | is there an oracle case behind this encoding? |
 | `cargo xtask coverage` | every distinct encoding that actually appears in 101 shipped binaries (the 58 x64 + 43 x86 of the recorded sweep) | does the engine run the code people ship? |
 
-On **2026-09-18** the census answered **CODE64: 2283 covered / 0 uncovered / 135 named exemptions
-of 2418**, and **CODE32: 584 covered / 1551 twin-covered / 132 exempt / 0 residue of 2267**. That snapshot is carried here only to say
-what shape the answer has; it moves with every wave, and the command above is the authority.
+On **<!-- census:differential_census_measured -->2026-09-18<!-- /census -->** the census answered **CODE64: <!-- census:code64_covered -->2283<!-- /census --> covered / <!-- census:code64_uncovered -->0<!-- /census --> uncovered / <!-- census:code64_exempt -->135<!-- /census --> named exemptions
+of <!-- census:code64_total -->2418<!-- /census -->**, and **CODE32: <!-- census:code32_covered -->584<!-- /census --> covered / <!-- census:code32_twin_covered -->1551<!-- /census --> twin-covered / <!-- census:code32_exempt -->132<!-- /census --> exempt / <!-- census:code32_residue -->0<!-- /census --> residue of <!-- census:code32_total -->2267<!-- /census -->**. That snapshot is carried here to say
+what shape the answer has; it moves with every wave, the command above is the authority, and the
+numbers in this paragraph and in the table below are held to `remu64/tests/census.recorded` — the
+censuses write it, and `cargo test -p xtask` fails when a README cell and the record disagree.
 
 An "exemption" always means *no case can be written and here is the argument* — MMX operands the
 engine has no register file for, `XGETBV` reading an `XCR0` that is a different constant on each
@@ -504,18 +506,24 @@ flowchart LR
 
 | What | Measured | Ready | Printed by |
 |---|---|---|---|
-| **64-bit ISA vs silicon** | 2283 covered · 0 uncovered · 135 argued exemptions of 2418 | `██████████` 100% accounted (94.4% covered, 5.6% argued) | `cargo test -p remu64 --test differential census -- --nocapture` |
-| **32-bit ISA vs silicon** | 584 covered · 1551 twin-covered · 132 exempt · **0 residue** of 2267 | `██████████` 100% accounted (94.2% covered-or-twin, 5.8% argued) | same command |
+| **64-bit ISA vs silicon** | <!-- census:code64_covered -->2283<!-- /census --> covered · <!-- census:code64_uncovered -->0<!-- /census --> uncovered · <!-- census:code64_exempt -->135<!-- /census --> argued exemptions of <!-- census:code64_total -->2418<!-- /census --> | `██████████` <!-- census:code64_accounted_pct -->100.0<!-- /census -->% accounted (<!-- census:code64_covered_pct -->94.4<!-- /census -->% covered, <!-- census:code64_exempt_pct -->5.6<!-- /census -->% argued) | `cargo test -p remu64 --test differential census -- --nocapture` |
+| **32-bit ISA vs silicon** | <!-- census:code32_covered -->584<!-- /census --> covered · <!-- census:code32_twin_covered -->1551<!-- /census --> twin-covered · <!-- census:code32_exempt -->132<!-- /census --> exempt · **<!-- census:code32_residue -->0<!-- /census --> residue** of <!-- census:code32_total -->2267<!-- /census --> | `██████████` <!-- census:code32_accounted_pct -->100.0<!-- /census -->% accounted (<!-- census:code32_covered_or_twin_pct -->94.2<!-- /census -->% covered-or-twin, <!-- census:code32_exempt_pct -->5.8<!-- /census -->% argued) | same command |
 | **The 2×2 deliverable** | 4 of 4 cells load *and* run a function | `██████████` 100% of cells | `cargo test --workspace` (the `*_oracle` binaries) |
-| **rdex Windows API shims** | 174 registered · 0 called-only-by-a-binary-that-never-names-them · 18 called by nothing | `█████████░` 89.7% | `RDEX_REQUIRE_API_CENSUS=1 cargo test -p rdex --test api_census` |
+| **PE and minidump structures** | <!-- census:pe_classified -->12<!-- /census --> of <!-- census:pe_directories -->16<!-- /census --> data directories and <!-- census:stream_classified -->16<!-- /census --> of <!-- census:stream_types -->22<!-- /census --> stream types read, compared or refused by name | `██████████` <!-- census:pe_ignored -->0<!-- /census --> directories and <!-- census:stream_ignored -->0<!-- /census --> streams present in real input and ignored | `RDEX_REQUIRE_STRUCTURE_CENSUS=1 cargo test -p rdex --test structure_census -- --nocapture` |
+| **rdex Windows API shims** | <!-- census:api_population -->174<!-- /census --> registered · <!-- census:api_called_unnamed -->0<!-- /census --> called-only-by-a-binary-that-never-names-them · <!-- census:api_never_called -->18<!-- /census --> called by nothing | `█████████░` <!-- census:api_called_pct -->89.7<!-- /census -->% | `RDEX_REQUIRE_API_CENSUS=1 cargo test -p rdex --test api_census` |
 | **Public API documented** | 0 undocumented public items in all four crates, and in `rdex` built without its optional dependency | `██████████` 100% | `cargo rustc -p <crate> --lib -- -W missing_docs` |
 | **Real shipped binaries** | 85.8% of distinct x64 encodings execute, 85.5% of x86; 99.84% of all instructions counted | `████████░░` see note | `cargo xtask coverage` — **a different denominator** |
 | **Instruments audited** | 95 of 129 probed by injection | `███████░░░` 73.6% | `.superpowers/sdd/production/task-64-report.md` §7 |
 | **Mutation coverage** | 8 of 8 files in scope measured · 2615 mutants · 426 survivors, every one named and argued; 31 of the engine's 39 files are outside the scope and priced | `██████████` 100% of scope (8 of 39 files) | `cargo xtask mutants --recheck` |
-| **Hand-written checks** | 1895 of 2264 oracle-uncovered rows are run by no hand-written test (123 binaries, 1132 encodings) | `██░░░░░░░░` 16.3% | the census command above |
+| **Hand-written checks** | <!-- census:handwritten_unchecked -->1895<!-- /census --> of <!-- census:handwritten_population -->2264<!-- /census --> oracle-uncovered rows are run by no hand-written test (<!-- census:handwritten_binaries -->123<!-- /census --> binaries, <!-- census:handwritten_encodings -->1132<!-- /census --> encodings) | `██░░░░░░░░` <!-- census:handwritten_checked_pct -->16.3<!-- /census -->% | the census command above |
 
-**Read the last three rows as the honest ones.** The first four say what has been proven; these
-say what has not been *asked*. In particular:
+**Read the last three rows as the honest ones.** The first five say what has been proven; these
+say what has not been *asked*. Every number in a census row — the ISA rows, the structures row, the
+shims row, the hand-written row — is an HTML-comment `census:key` marker over
+`remu64/tests/census.recorded`, which the census that prints the number writes under its `BLESS`
+variable (`REMU64_CENSUS_BLESS=1`, `RDEX_CENSUS_BLESS=1`) and checks on every other run; `cargo test
+-p xtask` holds the markers to the record, so a cell here cannot outlive its measurement. In
+particular:
 
 - **"Instruments audited" is the count of measuring mechanisms that were made to fail on purpose.**
   Of the 55 probed in the first pass, five could pass while measuring nothing — including the

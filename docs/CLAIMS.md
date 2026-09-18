@@ -42,6 +42,7 @@
 | PE / dump / ABI / WoW64 | `cargo test -p rdex --test *_oracle` и `RDEX_REQUIRE_*` | эталон — хост Windows, не CPU-семантика |
 | API-шим перепись | `RDEX_REQUIRE_API_CENSUS=1 cargo test -p rdex --test api_census` | |
 | Структуры PE / minidump | `RDEX_REQUIRE_STRUCTURE_CENSUS=1 cargo test -p rdex --test structure_census -- --nocapture` | инвентарь 16 директорий + 22 потоков; ignored — с cap |
+| Числа в README — те, что измерили цензы | `remu64/tests/census.recorded` + `cargo test -p xtask` (`the_readme_numbers_are_the_recorded_ones`); bless только `REMU64_CENSUS_BLESS=1` (дифференциальный ценз) и `RDEX_CENSUS_BLESS=1` (структуры, API-шимы), каждый — своя секция | клетка `<!-- census:key -->` равна записи, а запись — измерению; **не** говорит, что число хорошее: за это отвечают полы и капы самого ценза |
 
 Шаблон отчёта о прогоне (для людей и агентов):
 

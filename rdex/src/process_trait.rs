@@ -10,6 +10,30 @@
 //! plausible value — no thread context, no synthetic PEB, no guessed
 //! protections. That is the point: a new source implements the few it can
 //! really answer, and a caller can tell an absent answer from an invented one.
+//!
+//! # The defaulted surface, as one table
+//!
+//! Hardening waves 3 and 4 added the defaulted methods one at a time, each
+//! with its own reason; this is the whole of it in one place, reviewed as one
+//! surface (wave 5). Every row is additive — a `ProcessTrait` implementor
+//! outside this crate (VectRE imports the trait) compiles unchanged — and no
+//! signature here has moved since the method landed.
+//!
+//! | method | default | [`MinidumpLoader`](crate::MinidumpLoader) | [`PeProcess`](crate::PeProcess) |
+//! |---|---|---|---|
+//! | [`get_thread_context`](ProcessTrait::get_thread_context) | `Ok(None)` | the main thread's captured `CONTEXT` | default: a PE file ran no thread |
+//! | [`captured_ranges`](ProcessTrait::captured_ranges) | empty | the dump's memory ranges | the image, the TEB and the PEB |
+//! | [`protections_are_synthetic`](ProcessTrait::protections_are_synthetic) | `false` | whether the dump carried no `MemoryInfoListStream` | `false`, explicitly: sections say |
+//! | [`teb_is_synthetic`](ProcessTrait::teb_is_synthetic) | `false` | default: the TEB is the thread's own | `true`: the TEB was built |
+//! | [`synthetic_peb`](ProcessTrait::synthetic_peb) | `None` | default: the PEB is the process's own | `Some`: the PEB was built |
+//! | [`guessed_protection_regions`](ProcessTrait::guessed_protection_regions) | empty | the ranges a `MemoryInfoListStream` did not describe, or described with no Win32 constant | default: nothing is guessed |
+//! | [`dynamic_function_tables`](ProcessTrait::dynamic_function_tables) | empty | the `FunctionTableStream` (13) | default: a PE has only `.pdata` |
+//! | [`handles`](ProcessTrait::handles) | empty | the `HandleDataStream` (12) | default: no process ever ran |
+//!
+//! The `&MinidumpLoader` impl forwards every row to the owner rather than
+//! leaving any to the default, so the two cannot disagree. The test-only
+//! implementors under `rdex/tests/` (`BareProcess` and its siblings) take
+//! the defaults, which is what the defaults are for.
 
 use crate::thread_context::ThreadContext;
 use anyhow::Result;
@@ -76,6 +100,11 @@ pub trait ProcessTrait {
     /// `Err` is reserved for "there should be thread state here and it is
     /// broken": a truncated context, or a dump of a process that is not
     /// x86-64.
+    ///
+    /// **Who answers:** [`MinidumpLoader`](crate::MinidumpLoader) — the main
+    /// thread's context out of the dump, through `main_thread_context`.
+    /// [`PeProcess`](crate::PeProcess) takes the default: a PE file ran no
+    /// thread, so the executor sets the registers up itself.
     fn get_thread_context(&self) -> Result<Option<ThreadContext>> {
         Ok(None)
     }
@@ -94,6 +123,11 @@ pub trait ProcessTrait {
     /// empty is also what the filler treats as "nothing is protected", so a
     /// backing that *does* have partial coverage must override this rather than
     /// leave the default.
+    ///
+    /// **Who answers:** both. [`MinidumpLoader`](crate::MinidumpLoader)
+    /// reports the dump's memory ranges; [`PeProcess`](crate::PeProcess)
+    /// reports the whole image, the TEB and the PEB it built, overriding the default precisely
+    /// because empty would read as "nothing is protected" to the filler.
     fn captured_ranges(&self) -> Vec<(u64, u64)> {
         Vec::new()
     }
@@ -108,6 +142,13 @@ pub trait ProcessTrait {
     /// Defaults to `false`: a source that says nothing about this is taken to
     /// be reporting real permissions, which is the pre-existing assumption
     /// every caller already makes.
+    ///
+    /// **Who answers:** [`MinidumpLoader`](crate::MinidumpLoader) — `true`
+    /// when the dump carried no `MemoryInfoListStream`, so every region's
+    /// rights were guessed. [`PeProcess`](crate::PeProcess) writes `false`
+    /// out explicitly rather than taking the default, because there it is a
+    /// real answer: every page's rights come from its section's
+    /// `Characteristics`.
     fn protections_are_synthetic(&self) -> bool {
         false
     }
@@ -129,6 +170,10 @@ pub trait ProcessTrait {
     ///
     /// Defaults to `false`, which is the honest answer for the source that had
     /// one all along.
+    ///
+    /// **Who answers:** [`PeProcess`](crate::PeProcess) — `true`, it built
+    /// the TEB. [`MinidumpLoader`](crate::MinidumpLoader) takes the default:
+    /// the TEB is the thread's own, captured.
     fn teb_is_synthetic(&self) -> bool {
         false
     }
@@ -149,6 +194,10 @@ pub trait ProcessTrait {
     /// that also borrows the engine mutably. [`crate::SyntheticPeb`] is a
     /// handful of integers; cloning it once per run is not a cost worth a
     /// lifetime.
+    ///
+    /// **Who answers:** [`PeProcess`](crate::PeProcess) — `Some`, the PEB it
+    /// built. [`MinidumpLoader`](crate::MinidumpLoader) takes the default:
+    /// the dump's PEB is real, and `None` says so.
     fn synthetic_peb(&self) -> Option<crate::peb::SyntheticPeb> {
         None
     }
@@ -159,6 +208,12 @@ pub trait ProcessTrait {
     /// Always empty when [`protections_are_synthetic`](Self::protections_are_synthetic)
     /// is `true` — there, *every* region is a guess and the flag already says
     /// so. Defaults to empty.
+    ///
+    /// **Who answers:** [`MinidumpLoader`](crate::MinidumpLoader) — the
+    /// ranges a `MemoryInfoListStream` was present for but did not describe, or
+    /// described with a value that is no Win32 constant.
+    /// [`PeProcess`](crate::PeProcess) takes the default: nothing there is
+    /// guessed.
     fn guessed_protection_regions(&self) -> Vec<(u64, usize)> {
         Vec::new()
     }
@@ -175,6 +230,9 @@ pub trait ProcessTrait {
     /// for a PE file, whose only table is its `.pdata`; a minidump carries
     /// them in `FunctionTableStream` (13) and
     /// [`MinidumpLoader`](crate::MinidumpLoader) overrides this to read it.
+    ///
+    /// **Who answers:** [`MinidumpLoader`](crate::MinidumpLoader), from the
+    /// stream. [`PeProcess`](crate::PeProcess) takes the default.
     fn dynamic_function_tables(&self) -> Vec<DynamicFunctionTable> {
         Vec::new()
     }
@@ -193,6 +251,10 @@ pub trait ProcessTrait {
     /// rather than to "a handle this environment never issued". Empty means
     /// nothing is seeded, which is exactly the behaviour every source had
     /// before this method existed.
+    ///
+    /// **Who answers:** [`MinidumpLoader`](crate::MinidumpLoader), from the
+    /// `HandleDataStream` (12) when the dump has one — empty otherwise.
+    /// [`PeProcess`](crate::PeProcess) takes the default.
     fn handles(&self) -> Vec<HandleEntry> {
         Vec::new()
     }

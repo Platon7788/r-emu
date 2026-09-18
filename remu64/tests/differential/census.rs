@@ -254,6 +254,7 @@ use std::sync::{Mutex, OnceLock};
 
 use iced_x86::{Code, Decoder, DecoderOptions};
 
+use crate::census_record::{self, Outcome, percent, whole};
 use crate::mode32::host_supports_mode32;
 
 /// Serialises every append to the census file.
@@ -540,6 +541,68 @@ fn report(text: &str) {
     let _ = std::io::stderr().lock().write_all(text.as_bytes());
 }
 
+/// The command that re-takes this file's section of the census record.
+///
+/// Every remu64 test binary has to be built first (`cargo test -p remu64
+/// --no-run`), because the hand-written census re-runs them and refuses to
+/// write a number over a population it could not measure.
+const BLESS_COMMAND: &str = "REMU64_CENSUS_BLESS=1 REMU64_REQUIRE_HANDWRITTEN_CENSUS=1 cargo test -p remu64 --test differential census";
+
+/// This file's section of `remu64/tests/census.recorded` — the numbers the
+/// READMEs quote — blessed from `figures` under `REMU64_CENSUS_BLESS=1`, and
+/// otherwise checked against them.
+///
+/// Three tests here each own a subset of the section's keys (the Mode32
+/// counts, the Code census, the hand-written census), so a bless merges
+/// rather than replaces: `census_record::with_section_blessed` rewrites the
+/// keys handed to it and keeps the rest, under one lock across the binary's
+/// threads. **Every caller guards this on the host having run every case**
+/// — `first_missing_feature().is_none() && host_supports_mode32()` — for the
+/// reason the drift note above the floors gives: a host that skipped a roster
+/// measures a smaller number that is not a regression, and a bless there
+/// would write it into the authority the READMEs are held to.
+///
+/// A check that fails is the record disagreeing with the tree: a floor moved
+/// and the record did not follow. The message quotes [`BLESS_COMMAND`], and
+/// the xtask test `the_readme_numbers_are_the_recorded_ones` then names the
+/// README cells that have to move with it.
+fn record_figures(figures: &[(&str, String)]) {
+    let path = census_record::record_path(env!("CARGO_MANIFEST_DIR"));
+    let bless = std::env::var_os(census_record::REMU64_BLESS).is_some();
+    match census_record::bless_or_check(
+        &path,
+        census_record::DIFFERENTIAL_SECTION,
+        bless,
+        BLESS_COMMAND,
+        figures,
+    ) {
+        Ok(Outcome::Blessed { keys }) => report(&format!(
+            "  blessed {keys} key(s) of [{}] into {}\n",
+            census_record::DIFFERENTIAL_SECTION,
+            path.display()
+        )),
+        Ok(Outcome::Checked { keys }) => report(&format!(
+            "  {keys} key(s) of [{}] agree with {}\n",
+            census_record::DIFFERENTIAL_SECTION,
+            census_record::RECORD_RELATIVE
+        )),
+        Err(error) => panic!("{error}"),
+    }
+}
+
+/// The note a test prints instead of touching the record on a host that did
+/// not run every case.
+///
+/// Every path that leaves a record site without reaching [`record_figures`]
+/// prints this; `no_return_leaves_the_record_unchecked_in_silence` is the
+/// test that reads this file and refuses a host-feature return that does not.
+fn record_not_checked(why: &str) -> String {
+    format!(
+        "  note: the census record ({}) was neither checked nor blessed by this test, because {why}; its numbers are taken on a host that runs every case.\n",
+        census_record::RECORD_RELATIVE
+    )
+}
+
 /// The distinct `test`+`case` pairs in a census file.
 ///
 /// Split out from the spawning so the parsing can be tested against text
@@ -812,6 +875,18 @@ fn mode32_coverage_does_not_regress() {
             .collect::<Vec<_>>()
             .join("\n")
     );
+
+    // The record, after the floors have had their say. The two numbers are
+    // the `59 / 665` the READMEs quote beside the CODE32 covered count.
+    match first_missing_feature() {
+        None => record_figures(&[
+            ("mode32_tests", whole(count)),
+            ("mode32_cases", whole(cases)),
+        ]),
+        Some(missing) => report(&record_not_checked(&format!(
+            "this host has no {missing}, so a roster that needs it ran no Mode32 case"
+        ))),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2755,7 +2830,15 @@ fn the_oracle_covers_what_it_claims_to() {
     // floor below it at 483 against 496 — on a host that is merely older than
     // Haswell. The hoist that put these floors above the return was right about
     // AVX-512 and was written as though it were right about all seventeen names.
-    if first_missing_non_avx512_feature().is_some() {
+    //
+    // Both returns below say so about the record as well: a return that
+    // leaves the record neither checked nor blessed without a line saying
+    // so is a silent "not checked", and the other two record sites in this
+    // file print the same note on the same path.
+    if let Some(missing) = first_missing_non_avx512_feature() {
+        report(&record_not_checked(&format!(
+            "this host has no {missing}, which is not an AVX-512 bit, so rosters that need it ran no case"
+        )));
         return;
     }
 
@@ -2835,7 +2918,10 @@ fn the_oracle_covers_what_it_claims_to() {
          can see."
     );
 
-    if first_missing_feature().is_some() {
+    if let Some(missing) = first_missing_feature() {
+        report(&record_not_checked(&format!(
+            "this host has no {missing}, so the EVEX rosters ran no case and the counts are a floor on a floor"
+        )));
         return;
     }
 
@@ -3010,6 +3096,40 @@ fn the_oracle_covers_what_it_claims_to() {
          encoding's own subject and took its bytes with it, or a handler gained \
          a Mode32 dependence and the probe measured it."
     );
+
+    // **The record, last.** Below every floor, so a floor that fell is
+    // reported as the floor and not as "the record disagrees"; and past the
+    // `first_missing_feature` return, so the numbers written are the ones a
+    // host that ran every case measures. The keys are the two README rows —
+    // the three CODE64 partitions and the four CODE32 ones, each with its
+    // total and the percentages the bars print — spelled the way the cells
+    // spell them, which is what lets `xtask` hold the cells to this file
+    // without a regex that ages.
+    if host_supports_mode32() {
+        let total64 = c64 + u64_ + x64;
+        let total32 = c32 + u32_ + x32;
+        record_figures(&[
+            ("code64_covered", whole(c64)),
+            ("code64_uncovered", whole(u64_)),
+            ("code64_exempt", whole(x64)),
+            ("code64_total", whole(total64)),
+            ("code64_covered_pct", percent(c64, total64)),
+            ("code64_exempt_pct", percent(x64, total64)),
+            ("code64_accounted_pct", percent(c64 + x64, total64)),
+            ("code32_covered", whole(c32)),
+            ("code32_twin_covered", whole(t32)),
+            ("code32_exempt", whole(x32)),
+            ("code32_residue", whole(residue32)),
+            ("code32_total", whole(total32)),
+            ("code32_covered_or_twin_pct", percent(c32 + t32, total32)),
+            ("code32_exempt_pct", percent(x32, total32)),
+            ("code32_accounted_pct", percent(c32 + t32 + x32, total32)),
+        ]);
+    } else {
+        report(&record_not_checked(
+            "this host has no 32-bit code segment, so the CODE32 half measured nothing",
+        ));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3920,6 +4040,27 @@ fn the_population_nothing_checks() {
          hand-written test executing their encoding at any bitness, above the \
          ceiling of {NOTHING_CHECKS_ANY_BITNESS_CEILING}."
     );
+
+    // The record: the README's "hand-written checks" row, which quotes the
+    // unchecked rows over the population, the binaries re-run and the
+    // encodings they executed, and prints the checked fraction as its bar.
+    // Past the segment guard above, and on a host missing no feature, for the
+    // reason `record_figures` gives.
+    match first_missing_feature() {
+        None => record_figures(&[
+            ("handwritten_unchecked", whole(unchecked_total)),
+            ("handwritten_population", whole(population_total)),
+            ("handwritten_binaries", whole(hand.binaries)),
+            ("handwritten_encodings", whole(hand.rows.len())),
+            (
+                "handwritten_checked_pct",
+                percent(population_total - unchecked_total, population_total),
+            ),
+        ]),
+        Some(missing) => report(&record_not_checked(&format!(
+            "this host has no {missing}, so the hand-written binaries that need it skipped"
+        ))),
+    }
 }
 
 #[cfg(test)]
@@ -4318,6 +4459,72 @@ thread 'x' panicked at CODE64 Nothing
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests")
             .join("differential")
+    }
+
+    /// **A host-feature return in a test that records is never silent.**
+    ///
+    /// Three tests in this file end in `record_figures`, and each has at
+    /// least one `return` before it that a missing host feature takes. The
+    /// first version of this file had one such return — the
+    /// `first_missing_feature` one in the Code census — with no line saying
+    /// the record was left alone, while the other two sites printed
+    /// `record_not_checked`. A "not checked" that prints nothing is the
+    /// instrument this project refuses, so this reads the file: every `if`
+    /// on `first_missing_feature()` / `first_missing_non_avx512_feature()`
+    /// whose block returns has to call `record_not_checked` in that block.
+    #[test]
+    fn no_return_leaves_the_record_unchecked_in_silence() {
+        let text = std::fs::read_to_string(differential_dir().join("census.rs"))
+            .expect("reading census.rs");
+        let lines: Vec<&str> = text.lines().collect();
+        let mut gated_returns = 0usize;
+        let mut silent = Vec::new();
+        for (index, line) in lines.iter().enumerate() {
+            let trimmed = line.trim_start();
+            let opens = trimmed.starts_with("if ")
+                && (trimmed.contains("first_missing_feature()")
+                    || trimmed.contains("first_missing_non_avx512_feature()"))
+                && trimmed.ends_with('{');
+            if !opens {
+                continue;
+            }
+            // The block is every line up to the `}` at the `if`'s own indent.
+            let closer = format!("{}}}", " ".repeat(line.len() - trimmed.len()));
+            let block: Vec<&str> = lines[index + 1..]
+                .iter()
+                .take_while(|body| !body.starts_with(closer.as_str()))
+                .copied()
+                .collect();
+            if !block.iter().any(|body| body.trim() == "return;") {
+                continue;
+            }
+            gated_returns += 1;
+            if !block
+                .iter()
+                .any(|body| body.contains("record_not_checked("))
+            {
+                silent.push(format!("census.rs:{}: {trimmed}", index + 1));
+            }
+        }
+        assert!(
+            gated_returns >= 2,
+            "found only {gated_returns} host-feature return(s) in census.rs; the scan is not reading the shape it is about"
+        );
+        assert!(
+            silent.is_empty(),
+            "these host-feature returns leave the census record neither checked nor blessed without saying so; print `record_not_checked` before returning:\n{}",
+            silent.join("\n")
+        );
+    }
+
+    /// The note names the record and the reason, so a reader of the
+    /// printout knows what was not done and why.
+    #[test]
+    fn the_not_checked_note_names_the_record_and_the_reason() {
+        let note = record_not_checked("this host has no avx512f");
+        assert!(note.contains(census_record::RECORD_RELATIVE), "{note}");
+        assert!(note.contains("neither checked nor blessed"), "{note}");
+        assert!(note.contains("because this host has no avx512f;"), "{note}");
     }
 
     /// Every `.rs` file in this directory, as text, with `census.rs` optionally

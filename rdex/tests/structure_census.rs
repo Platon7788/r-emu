@@ -95,6 +95,13 @@ use std::path::PathBuf;
 
 mod dump_fixture;
 
+/// The census record's writer — `remu64/tests/census_record/mod.rs`, shared
+/// by path with the differential census and `api_census.rs`, for the reason
+/// its header gives. This file writes the record's `[structure-census]`
+/// section under `RDEX_CENSUS_BLESS=1` and checks it on every other run.
+#[path = "../../remu64/tests/census_record/mod.rs"]
+mod census_record;
+
 // ===========================================================================
 // The gate
 // ===========================================================================
@@ -1299,6 +1306,7 @@ mod census {
     use minidump::MmapMinidump;
     use rdex::PeImage;
 
+    use super::census_record::{self, Outcome, whole};
     use super::dump_fixture::{
         self, MINIDUMP_NORMAL, MINIDUMP_WITH_FULL_MEMORY, MINIDUMP_WITH_FULL_MEMORY_INFO,
         MINIDUMP_WITH_HANDLE_DATA, MINIDUMP_WITH_THREAD_INFO, MINIDUMP_WITH_TOKEN_INFORMATION,
@@ -1718,6 +1726,56 @@ mod census {
             stream_ignored.len(),
             stream_ignored.join(", ")
         );
+
+        // The record, last: the README's structures row quotes these six —
+        // classified and present-and-ignored on each side, over the size of
+        // each table — and `xtask` holds the row to the record. Below the
+        // four ratchets so a ratchet that moved is reported as itself.
+        record_figures(&[
+            ("pe_classified", whole(pe_classified)),
+            ("pe_ignored", whole(pe_ignored.len())),
+            ("pe_directories", whole(PE_TABLE.len())),
+            ("stream_classified", whole(stream_classified)),
+            ("stream_ignored", whole(stream_ignored.len())),
+            ("stream_types", whole(STREAM_TABLE.len())),
+        ]);
+    }
+
+    /// The command that re-takes this file's section of the census record.
+    const BLESS_COMMAND: &str = "RDEX_CENSUS_BLESS=1 RDEX_REQUIRE_STRUCTURE_CENSUS=1 cargo test -p rdex --test structure_census";
+
+    /// This file's section of `remu64/tests/census.recorded`, blessed from
+    /// `figures` under `RDEX_CENSUS_BLESS=1` and otherwise checked against
+    /// them. The variable is the crate's — `api_census.rs` reads the same one
+    /// for its own section — and each test rewrites only its own section, so
+    /// blessing here leaves `[api-census]` byte for byte.
+    ///
+    /// Only reached on a host that ran the census (the gate above returns
+    /// first elsewhere), so unlike the differential census there is no host
+    /// condition to add: a Windows x86-64 host measures the whole table.
+    fn record_figures(figures: &[(&str, String)]) {
+        let path = census_record::record_path(env!("CARGO_MANIFEST_DIR"));
+        let bless = std::env::var_os(census_record::RDEX_BLESS).is_some();
+        match census_record::bless_or_check(
+            &path,
+            census_record::STRUCTURE_SECTION,
+            bless,
+            BLESS_COMMAND,
+            figures,
+        ) {
+            Ok(Outcome::Blessed { keys }) => report(&format!(
+                "  blessed {keys} key(s) of [{}] into {}\n",
+                census_record::STRUCTURE_SECTION,
+                path.display()
+            )),
+            Ok(Outcome::Checked { keys }) => report(&format!(
+                "  {keys} key(s) of [{}] agree with {}
+",
+                census_record::STRUCTURE_SECTION,
+                census_record::RECORD_RELATIVE
+            )),
+            Err(error) => panic!("{error}"),
+        }
     }
 }
 

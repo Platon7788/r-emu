@@ -17,11 +17,15 @@
 //! `peb_cross_format_oracle.rs`, which wrote its dump with a null callback —
 //! joined in hardening wave 4, once a dump written through [`write_dump`] with
 //! no ranges was measured to carry the same stream set as one written with no
-//! callback at all. Every dump of *this* process an `rdex` test reads is
-//! written here, with one exception it has to name: `wow64_host_oracle.rs`
-//! keeps a private writer because it dumps a *child* process, and it uses
-//! that same writer once on itself. The i686 child programs (`win32_fixture/`,
-//! `wow64_probe/`) are separate binaries this crate's fixture cannot serve.
+//! callback at all. Every dump an `rdex` test binary writes is written here:
+//! the last private writer — `wow64_host_oracle.rs`'s, which dumps a *child*
+//! process and used the same code once on itself — became [`write_dump_of`]
+//! in hardening wave 5, and its self-dump goes through [`write_dump`]. The
+//! one exception left is the i686 child programs (`win32_fixture/`,
+//! `wow64_probe/`): separate 32-bit binaries built by `rustc` at test time,
+//! which call `MiniDumpWriteDump` from their own `SysWOW64` `dbghelp` because
+//! that is the 32-bit view the oracle compares against. `api_census.rs` has
+//! the test that pins the name to this directory and those two.
 //!
 //! Like `pe_fixture/`, it is a `mod dump_fixture;` in each test that uses it —
 //! a separate copy compiled into each binary, not a shared crate.
@@ -33,6 +37,10 @@
 //!   second, a `MINIDUMP_EXCEPTION_INFORMATION` passed through. One write at
 //!   a time per process, under a lock — see `ONE_WRITER_AT_A_TIME` for the
 //!   measurement that put it there.
+//! - [`write_dump_of`]: the same call over *another* process, by handle and
+//!   id — the WOW64 oracle's 64-bit view of its 32-bit child. Same lock:
+//!   `dbghelp` documents every one of its functions as single-threaded,
+//!   whichever process the dump is of.
 //! - [`dump_directory`]: where to write them — a per-run directory under
 //!   `CARGO_TARGET_TMPDIR`, named by the caller's prefix, with the directories
 //!   earlier runs of the same caller left behind swept away.
@@ -68,6 +76,10 @@ static SKIPPED: AtomicUsize = AtomicUsize::new(0);
 ///
 /// `strict_var` is the caller's own `RDEX_REQUIRE_*` name — the oracle and the
 /// census each keep one, and `xtask` sets them all.
+///
+/// Unused in the one binary that keeps a gate of its own, the WOW64 oracle,
+/// which is what the allowance is for; the other five read it.
+#[allow(dead_code)]
 pub fn skip_unless_windows_x64(strict_var: &str) -> bool {
     skip_decision(
         strict_var,
@@ -434,6 +446,10 @@ mod dumps {
     /// teardown to do it after the last one drops. So cleanup happens on the way
     /// *in*, to anything an hour old, which bounds how long a run's dumps
     /// outlive the run that made them.
+    ///
+    /// Unused in the WOW64 oracle, which keeps a scratch directory of its
+    /// own for the probe executables it builds; the other five use this.
+    #[allow(dead_code)]
     pub fn dump_directory(prefix: &str) -> PathBuf {
         let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
         if let Ok(entries) = std::fs::read_dir(&root) {
@@ -482,6 +498,47 @@ mod dumps {
         ranges: Vec<(u64, u32)>,
         exception: *mut MINIDUMP_EXCEPTION_INFORMATION,
     ) {
+        // SAFETY: a pseudo-handle for this process and its own id; no
+        // pointer is derived from either.
+        let (process, pid) = unsafe { (win32::GetCurrentProcess(), win32::GetCurrentProcessId()) };
+        write_dump_inner(process, pid, path, dump_type, ranges, exception);
+    }
+
+    /// Write a minidump of **another** process — `process`, a handle with
+    /// the access `MiniDumpWriteDump` needs (`PROCESS_QUERY_INFORMATION |
+    /// PROCESS_VM_READ`, which `PROCESS_ALL_ACCESS` covers), and `pid`, its
+    /// id — to `path`, at `dump_type`, offering the writer no ranges of its
+    /// own beyond what the type captures.
+    ///
+    /// This is the WOW64 oracle's 64-bit view of its 32-bit child: the same
+    /// call, the same lock, the same short-file check as a self-dump, so a
+    /// dump the OS quietly declined is a panic here too rather than a skip.
+    /// The handle stays the caller's to close.
+    ///
+    /// The WOW64 oracle is its one caller; in the other five binaries that
+    /// compile this module it is unused by construction.
+    #[allow(dead_code)]
+    pub fn write_dump_of(process: Handle, pid: u32, path: &Path, dump_type: u32) {
+        write_dump_inner(
+            process,
+            pid,
+            path,
+            dump_type,
+            Vec::new(),
+            std::ptr::null_mut(),
+        );
+    }
+
+    /// The one `MiniDumpWriteDump` call every public writer above goes
+    /// through.
+    fn write_dump_inner(
+        process: Handle,
+        pid: u32,
+        path: &Path,
+        dump_type: u32,
+        ranges: Vec<(u64, u32)>,
+        exception: *mut MINIDUMP_EXCEPTION_INFORMATION,
+    ) {
         // SAFETY: `MiniDumpWriteDump`'s signature is the one `MiniDumpWriteDumpFn`
         // declares, taken from `minidumpapiset.h`.
         let write: MiniDumpWriteDumpFn =
@@ -496,7 +553,9 @@ mod dumps {
         // SAFETY: host calls. The file handle is checked and closed on both
         // paths; `state` lives on this frame across the whole call, which is the
         // only window in which the callback can reach it; `exception` is the
-        // caller's to keep valid, as documented above.
+        // caller's to keep valid, as documented above; `process` is a handle
+        // the caller opened with the access the writer needs, or this
+        // process's own pseudo-handle.
         unsafe {
             let file = win32::CreateFileW(
                 wide_path.as_ptr(),
@@ -520,8 +579,8 @@ mod dumps {
                 param: &mut state as *mut OfferedRanges as *mut c_void,
             };
             let ok = write(
-                win32::GetCurrentProcess(),
-                win32::GetCurrentProcessId(),
+                process,
+                pid,
                 file,
                 dump_type,
                 exception,
@@ -532,7 +591,7 @@ mod dumps {
             win32::CloseHandle(file);
             assert_ne!(
                 ok, 0,
-                "MiniDumpWriteDump({path:?}, {dump_type:#x}) failed: {error:#x}"
+                "MiniDumpWriteDump({path:?}, pid {pid}, {dump_type:#x}) failed: {error:#x}"
             );
 
             // A dump that was written short — because the volume filled up, say

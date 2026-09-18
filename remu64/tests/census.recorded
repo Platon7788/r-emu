@@ -1,0 +1,111 @@
+# remu64's census record: the numbers the READMEs quote.
+#
+#   REMU64_CENSUS_BLESS=1 REMU64_REQUIRE_HANDWRITTEN_CENSUS=1 cargo test -p remu64 --test differential census
+#                                    re-take [differential-census]; every remu64
+#                                    test binary built first (cargo test -p remu64 --no-run)
+#   RDEX_CENSUS_BLESS=1 RDEX_REQUIRE_STRUCTURE_CENSUS=1 cargo test -p rdex --test structure_census
+#                                    re-take [structure-census]
+#   RDEX_CENSUS_BLESS=1 RDEX_REQUIRE_API_CENSUS=1 cargo test -p rdex --test api_census
+#                                    re-take [api-census]; every rdex test binary
+#                                    built first (cargo test -p rdex --no-run)
+#   cargo test -p xtask              hold both READMEs to this file
+#
+# WHAT THIS FILE IS
+#
+# Three censuses print numbers this project puts in front of a reader: the
+# differential census (`remu64/tests/differential/census.rs`) partitions every
+# encoding the engine claims into covered, twin-covered, exempt and uncovered
+# and counts what the hand-written tests reach; `rdex`'s structure census
+# (`rdex/tests/structure_census.rs`) counts the PE data directories and
+# minidump streams that are read, compared, refused or ignored by name; and
+# `rdex`'s API census (`rdex/tests/api_census.rs`) counts the registered
+# Windows API shims and how many of them no test calls. Each has floors and
+# caps in its own source, and those are the ratchets.
+#
+# What the floors could not do is keep the READMEs honest. A README repeated
+# the printout as prose, the printout moved with every wave, and the prose
+# stayed: on 2026-09-18 the Russian README said 89,1% of the shims were called
+# while the English one said 89.7%, and no test could say which was the
+# measurement. So the prose is now `<!-- census:key -->value<!-- /census -->`
+# markers, this file is what they are held to, and the chain is
+#
+#   measurement  --(the census's own check)-->  this file  --(xtask)-->  README
+#
+# with a test on each arrow: a census that measures a number other than the one
+# recorded here fails naming the key and both values, and
+# `the_readme_numbers_are_the_recorded_ones` in xtask fails naming the README
+# cell, the key and both values. A cell cannot outlive its measurement.
+#
+# WHO WRITES WHAT
+#
+# One section per census, and each census writes only its own: the bless
+# rewrites that section's keys and its `measured:` date and leaves every other
+# byte of the file as it was, which is the rule that lets three binaries own one
+# file (`remu64/tests/census_record/mod.rs` implements it and has the test that
+# pins it). The differential census blesses its section from three tests — the
+# Mode32 counts, the Code census and the hand-written census each own some of
+# the keys — under one lock, and only on a host that ran every case; a host
+# missing a feature or the 32-bit code segment prints a note instead of
+# touching this file, for the reason its floors give: the smaller number such a
+# host measures is not a regression. Comments live in this preamble only; a
+# section is rendered whole by its census, and a comment inside one would be
+# lost on the next bless.
+#
+# The gate's tree digest covers this file like every `.recorded` file under a
+# crate directory, so a bless mid-run is reported by name rather than passed.
+#
+# WHAT IT CANNOT TELL YOU
+#
+# This file says what the census measured on the day the section was blessed
+# and that the READMEs say the same. It does not say the number is good: the
+# floors and caps in each census say what is allowed, and their doc comments
+# say why. It does not say the number was measured on the tree that is checked
+# in — the census check does, on every run, and `cargo xtask gate` runs every
+# census strict. And a key nothing quotes is a diary line: the xtask test
+# refuses one, so every value here has a README cell that reads it.
+#
+# Keys are snake_case; values are counts or one-decimal percentages, spelled the
+# way the README cell spells them (the Russian README's decimal comma is read
+# as the same number). A section's `measured:` date is quoted through the key
+# `<section>_measured`.
+
+[differential-census]
+measured: 2026-09-18
+mode32_tests: 59
+mode32_cases: 665
+code64_covered: 2283
+code64_uncovered: 0
+code64_exempt: 135
+code64_total: 2418
+code64_covered_pct: 94.4
+code64_exempt_pct: 5.6
+code64_accounted_pct: 100.0
+code32_covered: 584
+code32_twin_covered: 1551
+code32_exempt: 132
+code32_residue: 0
+code32_total: 2267
+code32_covered_or_twin_pct: 94.2
+code32_exempt_pct: 5.8
+code32_accounted_pct: 100.0
+handwritten_unchecked: 1895
+handwritten_population: 2264
+handwritten_binaries: 123
+handwritten_encodings: 1132
+handwritten_checked_pct: 16.3
+
+[structure-census]
+measured: 2026-09-18
+pe_classified: 12
+pe_ignored: 0
+pe_directories: 16
+stream_classified: 16
+stream_ignored: 0
+stream_types: 22
+
+[api-census]
+measured: 2026-09-18
+api_population: 174
+api_called_unnamed: 0
+api_never_called: 18
+api_called_pct: 89.7

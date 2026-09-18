@@ -83,6 +83,11 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// The dump writer every `rdex` test shares. This file used to keep the last
+/// private copy, because it dumps a *child* process; `write_dump_of` is that
+/// call, and the one self-dump below is a plain `write_dump`.
+mod dump_fixture;
+
 /// How many cases have skipped. Nothing reads it at runtime; it exists so a
 /// skip is *countable* rather than only an `eprintln!` that `cargo test`
 /// swallows.
@@ -165,6 +170,7 @@ mod oracle {
     /// three `oracle_check` unit tests, and it still reported `ok` with all
     /// twenty-seven strict-mode variables set.
     pub(super) const COMPILED: () = ();
+    use super::dump_fixture;
     use minidump::Module as _;
     use rdex::minidump_loader::{MinidumpLoader, Wow64View};
     use rdex::process_trait::{ProcessArchitecture, ProcessTrait};
@@ -186,7 +192,6 @@ mod oracle {
     #[allow(non_snake_case)]
     mod win32 {
         use super::Handle;
-        use std::ffi::c_void;
 
         /// `WOW64_CONTEXT`, 716 bytes — the 32-bit `CONTEXT` as a 64-bit
         /// process sees it. Field for field the same structure a `CONTEXT_X86`
@@ -250,24 +255,10 @@ mod oracle {
             pub fn IsWow64Process(process: Handle, result: *mut i32) -> i32;
             pub fn CloseHandle(handle: Handle) -> i32;
             pub fn GetLastError() -> u32;
-            pub fn LoadLibraryW(name: *const u16) -> Handle;
-            pub fn GetProcAddress(module: Handle, name: *const u8) -> *mut u8;
-            pub fn CreateFileW(
-                name: *const u16,
-                access: u32,
-                share: u32,
-                security: *mut c_void,
-                disposition: u32,
-                flags: u32,
-                template: Handle,
-            ) -> Handle;
         }
     }
 
     use win32::Wow64Context;
-
-    type MiniDumpWriteDumpFn =
-        extern "system" fn(Handle, u32, Handle, u32, *mut c_void, *mut c_void, *mut c_void) -> i32;
 
     /// `PROCESS_ALL_ACCESS`.
     const PROCESS_ALL_ACCESS: u32 = 0x001F_0FFF;
@@ -278,24 +269,15 @@ mod oracle {
     /// one that carries the XMM file. Read off a real dump's own
     /// `ContextFlags`, not out of a header.
     const WOW64_CONTEXT_ALL: u32 = 0x0001_003F;
-    /// `MiniDumpNormal`. Deliberately the smallest dump type: the child is
-    /// idle, and a full-memory dump of it is 12 MB where this is 20 KB. Nothing
-    /// below reads the child's memory.
-    const MINIDUMP_NORMAL: u32 = 0;
-
-    const GENERIC_WRITE: u32 = 0x4000_0000;
-    const CREATE_ALWAYS: u32 = 2;
-    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
-    const INVALID_HANDLE_VALUE: isize = -1;
+    /// `MiniDumpNormal`, from the shared fixture. Deliberately the smallest
+    /// dump type: the child is idle, and a full-memory dump of it is 12 MB
+    /// where this is 20 KB. Nothing below reads the child's memory.
+    const MINIDUMP_NORMAL: u32 = dump_fixture::MINIDUMP_NORMAL;
 
     /// XMM0's offset inside an FXSAVE image.
     const XMM_OFFSET: usize = 160;
     /// MXCSR's offset inside an FXSAVE image.
     const MXCSR_OFFSET: usize = 24;
-
-    fn wide(text: &str) -> Vec<u16> {
-        text.encode_utf16().chain(std::iter::once(0)).collect()
-    }
 
     // =======================================================================
     // The fixture: a real 32-bit process, a chosen register file, two dumps.
@@ -354,18 +336,42 @@ mod oracle {
         }
     }
 
-    /// Why the fixture could not be built, when it could not.
-    static FIXTURE: OnceLock<Result<Fixture, String>> = OnceLock::new();
+    /// Why the fixture is not there, when it is not.
+    enum NoFixture {
+        /// The host cannot build it — no i686 target, say. A skip off strict
+        /// mode, a failure under it.
+        Skip(String),
+        /// Building it panicked — `dump_fixture::write_dump_of` refusing a
+        /// dump the OS declined, a probe that printed something unreadable.
+        /// Never a skip: the host had everything and something still went
+        /// wrong.
+        Panicked(String),
+    }
+
+    /// The fixture, built once — or the reason it could not be, kept once.
+    ///
+    /// The panic arm is why this is not a plain `get_or_init(build_fixture)`:
+    /// a panic inside `get_or_init` leaves the cell empty, so every one of
+    /// this file's two dozen tests would start the child again and panic
+    /// again, and the reader would see twenty-four copies of the message
+    /// with the first one scrolled off the top. Caught once, the first
+    /// panic's message is the one every test quotes.
+    static FIXTURE: OnceLock<Result<Fixture, NoFixture>> = OnceLock::new();
 
     /// The fixture, or `None` after counting a skip.
     ///
     /// A host with no `i686-pc-windows-msvc` target cannot build the probe, and
     /// that is a *skip* rather than a failure — unless `RDEX_REQUIRE_WOW64_ORACLE`
-    /// says otherwise, in which case it is the loudest thing in the run.
+    /// says otherwise, in which case it is the loudest thing in the run. A
+    /// fixture that *panicked* while being built is a failure in every mode,
+    /// on every test, quoting the panic that was seen first.
     pub fn fixture() -> Option<&'static Fixture> {
-        match FIXTURE.get_or_init(build_fixture) {
+        match FIXTURE.get_or_init(|| caught(build_fixture)) {
             Ok(fixture) => Some(fixture),
-            Err(reason) => {
+            Err(NoFixture::Panicked(message)) => panic!(
+                "the WoW64 fixture panicked while being built, and this test cannot run without it. The first test to reach it saw: {message}"
+            ),
+            Err(NoFixture::Skip(reason)) => {
                 super::ORACLE_SKIPPED.fetch_add(1, super::Ordering::Relaxed);
                 if super::strict() {
                     panic!(
@@ -377,6 +383,44 @@ mod oracle {
                 None
             }
         }
+    }
+
+    /// `build`'s answer, with a panic turned into [`NoFixture::Panicked`]
+    /// carrying its message — the shape the cell above keeps.
+    fn caught<T>(
+        build: impl FnOnce() -> Result<T, String> + std::panic::UnwindSafe,
+    ) -> Result<T, NoFixture> {
+        match std::panic::catch_unwind(build) {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(reason)) => Err(NoFixture::Skip(reason)),
+            Err(payload) => {
+                let message = payload
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+                    .unwrap_or_else(|| "a panic with no message".to_string());
+                Err(NoFixture::Panicked(message))
+            }
+        }
+    }
+
+    /// A panic while building is kept as a panic, with its message, and a
+    /// refusal is kept as a skip — the two must not blur into each other,
+    /// because one of them may be quietly skipped off strict mode and the
+    /// other never may.
+    #[test]
+    fn a_panic_while_building_the_fixture_is_kept_as_one_with_its_message() {
+        match caught::<()>(|| panic!("MiniDumpWriteDump(\"x.dmp\", pid 7, 0x0) failed: 0x5")) {
+            Err(NoFixture::Panicked(message)) => {
+                assert!(message.contains("MiniDumpWriteDump"), "{message}");
+            }
+            _ => panic!("a panic must be kept as NoFixture::Panicked"),
+        }
+        match caught::<()>(|| Err("no i686 target".to_string())) {
+            Err(NoFixture::Skip(reason)) => assert_eq!(reason, "no i686 target"),
+            _ => panic!("a refusal must be kept as NoFixture::Skip"),
+        }
+        assert!(caught(|| Ok(3)).is_ok_and(|v| v == 3));
     }
 
     /// The directory this run's executables and dumps live in.
@@ -621,10 +665,11 @@ mod oracle {
             }
 
             // The 64-bit view of the same process, from this process's own
-            // dbghelp. X7's second question.
-            let written = write_dump_from_this_process(process, pid, &dump64);
+            // dbghelp. X7's second question. A dump the OS declines is a
+            // panic inside the fixture rather than a skip reason: nothing
+            // about this host's capability is in question by this line.
+            dump_fixture::write_dump_of(process, pid, &dump64, MINIDUMP_NORMAL);
             win32::CloseHandle(process);
-            written?;
 
             kept
         };
@@ -657,56 +702,10 @@ mod oracle {
         })
     }
 
-    /// `MiniDumpWriteDump` from *this* 64-bit process, over `process`.
-    fn write_dump_from_this_process(process: Handle, pid: u32, path: &Path) -> Result<(), String> {
-        // SAFETY: the signature is `dbghelp.h`'s; the file handle is checked and
-        // closed on both paths.
-        unsafe {
-            let dbghelp = win32::LoadLibraryW(wide("dbghelp.dll").as_ptr());
-            if dbghelp.is_null() {
-                return Err("this host has no dbghelp.dll".to_string());
-            }
-            let entry = win32::GetProcAddress(dbghelp, c"MiniDumpWriteDump".as_ptr().cast());
-            if entry.is_null() {
-                return Err("this host's dbghelp exports no MiniDumpWriteDump".to_string());
-            }
-            let write: MiniDumpWriteDumpFn = std::mem::transmute(entry);
-
-            let file = win32::CreateFileW(
-                wide(&path.to_string_lossy()).as_ptr(),
-                GENERIC_WRITE,
-                0,
-                std::ptr::null_mut(),
-                CREATE_ALWAYS,
-                FILE_ATTRIBUTE_NORMAL,
-                std::ptr::null_mut(),
-            );
-            if file as isize == INVALID_HANDLE_VALUE {
-                return Err(format!(
-                    "CreateFileW({path:?}) failed: {}",
-                    win32::GetLastError()
-                ));
-            }
-            let ok = write(
-                process,
-                pid,
-                file,
-                MINIDUMP_NORMAL,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            );
-            let error = win32::GetLastError();
-            win32::CloseHandle(file);
-            if ok == 0 {
-                return Err(format!("MiniDumpWriteDump({path:?}) failed: {error:#x}"));
-            }
-        }
-        check_dump_size(path)
-    }
-
     /// A dump written short — because the volume filled up, say — is a finding
     /// about the disk that reads exactly like a finding about the loader.
+    /// The 64-bit dump has the same check inside `dump_fixture`; this one is
+    /// for the 32-bit dump the probe writes, which the fixture cannot see.
     fn check_dump_size(path: &Path) -> Result<(), String> {
         let written = std::fs::metadata(path)
             .map_err(|error| format!("{path:?} was not written at all: {error}"))?
@@ -1371,13 +1370,7 @@ mod oracle {
         // This test binary is a 64-bit process; a dump of *it* has no WoW64
         // support DLL in its module list.
         let path = fixture.dump64.with_file_name("native.dmp");
-        // SAFETY: a pseudo-handle for the current process.
-        let process = unsafe { win32::OpenProcess(PROCESS_ALL_ACCESS, 0, std::process::id()) };
-        assert!(!process.is_null(), "OpenProcess on self must succeed");
-        let written = write_dump_from_this_process(process, std::process::id(), &path);
-        // SAFETY: the handle came from `OpenProcess` above.
-        unsafe { win32::CloseHandle(process) };
-        written.expect("a dump of this process must be writable");
+        dump_fixture::write_dump(&path, MINIDUMP_NORMAL, Vec::new());
 
         let loader = MinidumpLoader::load(&path).expect("and must load without any WoW64 refusal");
         assert_eq!(loader.wow64_view(), Wow64View::Native);
