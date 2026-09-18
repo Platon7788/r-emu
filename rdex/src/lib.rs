@@ -46,7 +46,7 @@ pub use address_space::{
 pub use execution_controller::{ExecutionController, ExecutionHooks};
 pub use executor::{FunctionExecutor, Win32CallOutcome};
 pub use fastcall::{ArgumentType, CallingConvention, FName, FString, MarshalledCall, ReturnKind};
-pub use minidump_loader::{MinidumpLoader, Wow64View};
+pub use minidump_loader::{ExceptionRecord, MinidumpLoader, Wow64View};
 pub use minidump_memory::{MinidumpMemory, protection_to_permission};
 pub use pe_exception::{PeRuntimeFunction, lookup_runtime_function, read_pe_exception_directory};
 pub use pe_exports::{PeExport, PeExportTarget, read_pe_exports};

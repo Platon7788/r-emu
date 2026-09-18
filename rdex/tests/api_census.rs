@@ -850,6 +850,17 @@ fn the_binaries_argued_out_of_the_count_are_exactly_this_one() {
 /// file's `std::env::var("RDEX_REQUIRE_...")` reads must be exactly one name,
 /// and the panic text beside it must print that same name. This is Task 64's
 /// recommendation R2(b), written where the crate it belongs to lives.
+///
+/// A read has two shapes. The older one is the literal call; the newer one,
+/// since `dump_fixture` took over the host gate in hardening wave 3, is
+/// `const REQUIRE_X: &str = "RDEX_REQUIRE_…";` handed to
+/// `dump_fixture::skip_unless_windows_x64(REQUIRE_X)` — the fixture makes the
+/// call and the constant is its name. Until wave 3 task 6 only the first
+/// shape counted, and the two files that had already moved to the second
+/// (`structure_census.rs`, `minidump_streams_host_oracle.rs`) fell out of
+/// this count without it noticing: the pinned total stayed at nine on a tree
+/// with eleven distinct gates, which is exactly the blindness the pin exists
+/// to catch. [`strict_names_read`] now reads both shapes.
 #[test]
 fn every_strict_gate_reads_its_own_variable_name() {
     let mut found: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -865,9 +876,11 @@ fn every_strict_gate_reads_its_own_variable_name() {
             .to_string();
         // This file is excluded for the reason it excludes itself from the
         // count: the meter is not part of what it measures. It reads one more
-        // variable, `RDEX_REQUIRE_API_CENSUS`, through a named constant rather
-        // than a literal, and every message it prints interpolates that same
-        // constant, so there is no second copy to drift.
+        // variable, `RDEX_REQUIRE_API_CENSUS`, through a named constant — the
+        // shape the scan below now counts for every other file — and every
+        // message it prints interpolates that same constant, so there is no
+        // second copy to drift; excluding it by name keeps the pinned number
+        // about the oracles, not about their meter.
         if stem == "api_census" {
             continue;
         }
@@ -894,7 +907,10 @@ fn every_strict_gate_reads_its_own_variable_name() {
         // `env::var` call that reads it — at least twice in the file. Counting
         // occurrences rather than asserting `text.contains(&name)`, which the
         // read itself makes trivially true: an assertion that cannot fail is
-        // the thing this whole file is about.
+        // the thing this whole file is about. (A gate that reads through a
+        // `const` has the fixture print the constant, so its second mention
+        // is the module doc that tells the contributor which variable this
+        // file answers to; the requirement is the same.)
         let mentions = text.matches(&name).count();
         assert!(
             mentions >= 2,
@@ -905,10 +921,16 @@ fn every_strict_gate_reads_its_own_variable_name() {
         found.entry(name).or_default().insert(stem);
     }
 
-    // Ten, and the count is pinned rather than floored because these are gates
-    // on comparisons that already exist: an eleventh is a new claim and a ninth
-    // is a comparison that stopped being gated. Nine until hardening wave 3,
-    // task 4 added `RDEX_REQUIRE_PE_EXCEPTION_ORACLE` (pe_exception_host_oracle).
+    // Thirteen, measured 2026-09-18 on the merged tree of hardening wave 3,
+    // and the count is pinned rather than floored because these are gates on
+    // comparisons that already exist: a fourteenth is a new claim and a
+    // twelfth is a comparison that stopped being gated. Was nine — the nine
+    // literal `env::var` reads — until the `const` shape started counting
+    // (see the doc above), which brought in `RDEX_REQUIRE_STRUCTURE_CENSUS`
+    // and `RDEX_REQUIRE_MINIDUMP_STREAMS_ORACLE` that were already there and
+    // invisible to the old detector; wave 3 itself added
+    // `RDEX_REQUIRE_PE_EXCEPTION_ORACLE` (a literal read) and
+    // `RDEX_REQUIRE_MINIDUMP_EXCEPTION_ORACLE` (a const).
     let mut summary: Vec<String> = found
         .iter()
         .map(|(name, files)| {
@@ -925,10 +947,9 @@ fn every_strict_gate_reads_its_own_variable_name() {
     ));
     assert_eq!(
         found.len(),
-        10,
-        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 10. Add the new \
-         one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate \
-         stopped being gated:\n{}",
+        13,
+        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 13. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
+{}",
         found.len(),
         summary.join("\n")
     );
@@ -938,9 +959,33 @@ fn every_strict_gate_reads_its_own_variable_name() {
 /// mentions in prose.
 ///
 /// A doc comment naming a neighbour's variable is documentation and is fine;
-/// what the test above is about is the `std::env::var` call itself.
+/// what the test above is about is the read itself, in either of its shapes:
+/// the literal `std::env::var("RDEX_REQUIRE_…")` call, or a
+/// `const NAME: &str = "RDEX_REQUIRE_…";` declaration whose value the file
+/// hands to `dump_fixture::skip_unless_windows_x64` (the fixture reads it;
+/// the constant is what names it). The second shape is recognised by the
+/// declaration alone — a file that declares the constant and never passes it
+/// anywhere would still count, but such a constant is dead code, and the
+/// compiler's `dead_code` warning is what refuses that under `-D warnings`.
 fn strict_names_read(text: &str) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
+    for line in text.lines() {
+        let line = line.trim_start();
+        let Some(rest) = line.strip_prefix("const ") else {
+            continue;
+        };
+        let Some(at) = rest.find(": &str = \"") else {
+            continue;
+        };
+        let value = &rest[at + ": &str = \"".len()..];
+        let Some(close) = value.find('"') else {
+            continue;
+        };
+        let name = &value[..close];
+        if name.starts_with("RDEX_REQUIRE_") {
+            out.insert(name.to_string());
+        }
+    }
     let mut from = 0usize;
     while let Some(at) = text[from..].find("env::var") {
         let start = from + at;
@@ -1321,5 +1366,43 @@ fn gate() -> bool {
         let names = strict_names_read(text);
         assert_eq!(names.len(), 1);
         assert!(names.contains("RDEX_REQUIRE_PE_LOAD_ORACLE"));
+    }
+
+    /// The other shape of a read: the constant handed to the shared gate.
+    /// The doc comment's mention of a neighbour is still prose, and a
+    /// constant of another type, or one whose value is not a strict variable,
+    /// is not a gate.
+    #[test]
+    fn a_variable_is_read_where_a_const_names_it_for_the_shared_gate() {
+        let text = "\
+//! See RDEX_REQUIRE_WINAPI_ORACLE for the neighbouring gate.
+const REQUIRE_STRUCTURE_CENSUS: &str = \"RDEX_REQUIRE_STRUCTURE_CENSUS\";
+const PREFIX: &str = \"rdex-structure-census-\";
+const REQUIRE_COUNT: usize = 3;
+fn gate() -> bool {
+    !dump_fixture::skip_unless_windows_x64(REQUIRE_STRUCTURE_CENSUS)
+}
+";
+        let names = strict_names_read(text);
+        assert_eq!(
+            names.into_iter().collect::<Vec<_>>(),
+            vec!["RDEX_REQUIRE_STRUCTURE_CENSUS".to_string()]
+        );
+    }
+
+    /// A file that reads one name both ways still reads one name; two
+    /// constants naming two variables are two.
+    #[test]
+    fn both_shapes_in_one_file_are_unioned() {
+        let same = "\
+const REQUIRE_CENSUS: &str = \"RDEX_REQUIRE_STRUCTURE_CENSUS\";
+fn a() { std::env::var(\"RDEX_REQUIRE_STRUCTURE_CENSUS\").is_ok() }
+";
+        assert_eq!(strict_names_read(same).len(), 1);
+        let two = "\
+const REQUIRE_CENSUS: &str = \"RDEX_REQUIRE_STRUCTURE_CENSUS\";
+const REQUIRE_STREAMS: &str = \"RDEX_REQUIRE_MINIDUMP_STREAMS_ORACLE\";
+";
+        assert_eq!(strict_names_read(two).len(), 2);
     }
 }

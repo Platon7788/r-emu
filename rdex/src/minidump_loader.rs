@@ -123,6 +123,43 @@ pub enum Wow64View {
     NativeOfWow64,
 }
 
+/// The exception a dump was written for, out of its `ExceptionStream` (6).
+///
+/// `MiniDumpWriteDump` writes the stream only when handed an `ExceptionParam`
+/// — a crash dump from WER or from a process's own unhandled-exception filter
+/// has one; a dump taken of a running process (Task Manager, `procdump`
+/// without `-e`) does not. The stream carries the `EXCEPTION_RECORD` as the
+/// handler saw it and its own copy of the faulting thread's `CONTEXT`, taken
+/// at the fault rather than inside the writer; the second is what
+/// [`MinidumpLoader::get_thread_context`] hands back for
+/// [`thread_id`](Self::thread_id).
+///
+/// Compared with the process that wrote the dump by
+/// `tests/minidump_exception_host_oracle.rs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExceptionRecord {
+    /// The thread the exception was raised on — `MINIDUMP_EXCEPTION_STREAM::ThreadId`.
+    pub thread_id: u32,
+    /// `EXCEPTION_RECORD::ExceptionCode`: an `NTSTATUS` such as
+    /// `EXCEPTION_ACCESS_VIOLATION` (`0xC000_0005`), or whatever
+    /// `RaiseException` was handed.
+    pub code: u32,
+    /// `EXCEPTION_RECORD::ExceptionFlags`, as the record carried them:
+    /// `EXCEPTION_NONCONTINUABLE` (bit 0) is the one an analyst asks about;
+    /// a record `RaiseException` built also carries
+    /// `EXCEPTION_SOFTWARE_ORIGINATE` (`0x80`) — measured 2026-09-18 on this
+    /// project's host, so "continuable" is `flags & 1 == 0`, not `flags == 0`.
+    pub flags: u32,
+    /// `EXCEPTION_RECORD::ExceptionAddress`: where the exception occurred —
+    /// the faulting instruction for a hardware fault, the `RaiseException`
+    /// site inside `kernelbase.dll` for a software one.
+    pub address: u64,
+    /// `ExceptionInformation[..NumberParameters]`: the two `(access, address)`
+    /// words of an access violation, the arguments handed to `RaiseException`,
+    /// or nothing. Never more than the fifteen the record can hold.
+    pub parameters: Vec<u64>,
+}
+
 /// The DLLs no process that is not WoW64 has mapped.
 ///
 /// `wow64.dll`, `wow64base.dll`, `wow64win.dll` and `wow64con.dll` are the
@@ -612,6 +649,41 @@ impl<'a> MinidumpLoader<'a> {
         }
     }
 
+    /// The exception the dump was written for, when it was (`MiniDumpWriteDump`
+    /// with an `ExceptionParam`); `None` for a dump of a running process.
+    ///
+    /// The faulting thread's context is
+    /// [`get_thread_context`](Self::get_thread_context)`(record.thread_id)`:
+    /// the stream carries its own copy, and that method returns it in
+    /// preference to the thread list's when both exist.
+    ///
+    /// `None` means absent *or unreadable*: a dump written without an
+    /// exception record, or an `ExceptionStream` that failed to parse. The
+    /// core streams — thread list, module list, the memory lists — are the
+    /// ones [`from_handle`](Self::from_handle) refuses at load, because an
+    /// empty answer from those is the dangerous reading; this one is
+    /// auxiliary, and a damaged exception record must not make an analyst's
+    /// dump unusable — the thread list still has a context for every thread,
+    /// and `get_thread_context` falls back to it.
+    ///
+    /// Compared with the process that wrote the dump by
+    /// `tests/minidump_exception_host_oracle.rs`.
+    pub fn exception(&self) -> Option<ExceptionRecord> {
+        // Absent or unreadable both read as `None`; see the doc.
+        let stream = self.dump.get().get_stream::<MinidumpException>().ok()?;
+        let raw = &stream.raw.exception_record;
+        // `NumberParameters` is the writer's count, and a damaged record can
+        // claim more than the fifteen slots the array has.
+        let count = (raw.number_parameters as usize).min(raw.exception_information.len());
+        Some(ExceptionRecord {
+            thread_id: stream.thread_id,
+            code: raw.exception_code,
+            flags: raw.exception_flags,
+            address: raw.exception_address,
+            parameters: raw.exception_information[..count].to_vec(),
+        })
+    }
+
     /// The mapping this loader reads from, borrowed for as long as the loader
     /// is borrowed.
     ///
@@ -767,6 +839,20 @@ impl<'a> MinidumpLoader<'a> {
 
     /// Recover the CPU state of thread `thread_id`.
     ///
+    /// **For the faulting thread of a crash dump, this is the state at the
+    /// fault.** When [`exception`](Self::exception) names `thread_id` and the
+    /// `ExceptionStream` carries a readable context, that context is the one
+    /// returned; the thread list's copy of the same thread is the state inside
+    /// `MiniDumpWriteDump`'s own frames — the handler, the writer, whatever
+    /// called it — which is not what an analyst means by "the crashing
+    /// thread". `RIP` in the exception-stream copy is the exception's address
+    /// (the faulting instruction, or the `RaiseException` site); `RIP` in the
+    /// thread-list copy is somewhere in `dbghelp` (or in `ntdll` beneath it).
+    /// For every other thread, and
+    /// for a dump with no exception stream or one that cannot be read, the
+    /// thread list is the source, as before. The thread must be in the thread
+    /// list either way: the TEB comes from there.
+    ///
     /// Parsing a CPU context needs the dump's `SystemInfoStream`: the flavour
     /// of the `CONTEXT_` struct is not self-describing, so the `minidump` crate
     /// requires the processor architecture to decide how to read it. A dump
@@ -818,9 +904,24 @@ impl<'a> MinidumpLoader<'a> {
 
         let misc = self.dump.get().get_stream::<MinidumpMiscInfo>().ok();
 
-        let context = thread
-            .context(&system_info, misc.as_ref())
-            .ok_or_else(|| anyhow!("minidump thread {thread_id} has no usable CPU context"))?;
+        // The exception stream's copy first, for the thread it names: that is
+        // the context at the fault. An exception stream that is absent, that
+        // names another thread, or whose context cannot be read (the location
+        // descriptor points nowhere, say) leaves the thread list as the source.
+        let at_fault = self
+            .dump
+            .get()
+            .get_stream::<MinidumpException>()
+            .ok()
+            .filter(|exception| exception.thread_id == thread_id)
+            .and_then(|exception| exception.context(&system_info, misc.as_ref()));
+
+        let context = match at_fault {
+            Some(context) => context,
+            None => thread
+                .context(&system_info, misc.as_ref())
+                .ok_or_else(|| anyhow!("minidump thread {thread_id} has no usable CPU context"))?,
+        };
 
         ThreadContext::from_minidump_context(thread_id, thread.raw.teb, &context)
     }

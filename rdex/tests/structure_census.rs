@@ -408,11 +408,27 @@ const STREAM_TABLE: [Row; 22] = [
         status: Status::Compared,
         note: "",
     },
-    ignored(
-        6,
-        "ExceptionStream",
-        "written only when the writer is handed an exception record (a crash dump from WER has one); the faulting thread's context and the exception code are never read, so a crash dump loads as if nothing crashed",
-    ),
+    Row {
+        id: 6,
+        name: "ExceptionStream",
+        readers: &[
+            reader("src/minidump_loader.rs", "exception"),
+            reader("src/minidump_loader.rs", "get_thread_context"),
+        ],
+        compared_by: &[
+            oracle(
+                "tests/minidump_exception_host_oracle.rs",
+                "the_exception_record_is_the_one_the_handler_saw",
+            ),
+            oracle(
+                "tests/minidump_exception_host_oracle.rs",
+                "the_faulting_threads_context_is_the_one_at_the_fault",
+            ),
+        ],
+        refusal: None,
+        status: Status::Compared,
+        note: "written only when the writer is handed an exception record (a crash dump from WER has one; no census fixture does, so the row is compared but never present here). The record (thread, code, flags, address, ExceptionInformation[..NumberParameters]) is exception(); the stream's own context of the faulting thread is what get_thread_context returns for that thread, in preference to the thread list's copy, whose RIP is inside the writer. The oracle raises the exception itself and writes the dump from inside a vectored handler",
+    },
     Row {
         id: 7,
         name: "SystemInfoStream",
@@ -650,13 +666,15 @@ const PE_IGNORED_CAP: usize = 4;
 /// Streams `rdex` reads or refuses by name: every `STREAM_TABLE` row whose
 /// status is not `ignored`.
 ///
-/// **9, measured 2026-09-18**: `ThreadList`, `ModuleList`, `MemoryList`,
-/// `SystemInfo`, `Memory64List`, `MemoryInfoList`, `UnloadedModuleList`,
-/// `ThreadNames` (compared) and `MiscInfo` (read, not compared). Was 7,
-/// measured 2026-09-17; hardening wave 3 task 5 added the last two compared
-/// rows, each against a state the oracle's own process chose. Same rule as
+/// **10, measured 2026-09-18**: `ThreadList`, `ModuleList`, `MemoryList`,
+/// `Exception`, `SystemInfo`, `Memory64List`, `MemoryInfoList`,
+/// `UnloadedModuleList`, `ThreadNames` (compared) and `MiscInfo` (read, not
+/// compared). Was 7, measured 2026-09-17; hardening wave 3 task 5 added
+/// `UnloadedModuleList` and `ThreadNames`, each against a state the oracle's
+/// own process chose, and task 6 added `Exception`, against an exception the
+/// oracle's own thread raised and wrote the dump from inside of. Same rule as
 /// [`PE_CLASSIFIED_FLOOR`].
-const STREAM_CLASSIFIED_FLOOR: usize = 9;
+const STREAM_CLASSIFIED_FLOOR: usize = 10;
 
 /// Streams present in at least one fixture dump and classified `ignored`.
 ///
@@ -666,8 +684,10 @@ const STREAM_CLASSIFIED_FLOOR: usize = 9;
 /// 22 `ProcessVmCounters`**. Three of those (13, 21, 22) are in every dump
 /// this host's `dbghelp` writes, `MiniDumpNormal` included; the other three
 /// appear with the flags an analyst's full dump carries. `ExceptionStream`
-/// (6) is ignored too but no fixture here is a crash dump, so it does not
-/// count against the cap.
+/// (6) is read and compared since hardening wave 3 task 6, and it never
+/// counted here either way: no census fixture is a crash dump, so the row
+/// was never present, and the cap did not move when it stopped being
+/// ignored.
 ///
 /// Was 8, measured 2026-09-17, with 14 `UnloadedModuleList` and
 /// 24 `ThreadNames` in the list; hardening wave 3 task 5 gave both a reader
