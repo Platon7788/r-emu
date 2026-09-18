@@ -1438,6 +1438,116 @@ mod oracle {
     }
 
     // -----------------------------------------------------------------------
+    // Two vectored handlers, both First = 0
+    // -----------------------------------------------------------------------
+
+    /// The twin of [`a_first_registration_runs_before_an_earlier_one`] with
+    /// both registrations at the tail: handler A registered first with
+    /// `First = 0` and declining, handler B after it with `First = 0` and
+    /// continuing. The host runs them in registration order — A, then B —
+    /// which is the fact the unit test `first_puts_a_vectored_handler_at_the_head`
+    /// pins against the emulator alone; this is the host-compared case for it
+    /// (final review, L4). An emulator that inserted every registration at
+    /// the head would log `["veh B", "after RaiseException"]` here — B first,
+    /// and B continues, so A never runs — and be red against the host.
+    #[test]
+    fn two_tail_registrations_run_in_registration_order() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        const CODE: u32 = 0xE0DE_0003;
+        const FIXED_RAX: u64 = 0xB;
+        let arena = Arena::new(43);
+        let mut guest = Guest::bare(&arena);
+        let mut builder = ModuleBuilder::new(&arena, &mut guest);
+        let (thunk_rva, slot) = builder.handler_thunk();
+        let results = builder.results();
+        let (function, labels) = builder.code(|a| {
+            let mut raise_slot = a.create_label();
+            let mut end = a.create_label();
+            guarded_prologue(a, results)?;
+            a.xor(r9d, r9d)?;
+            a.xor(r8d, r8d)?;
+            a.xor(edx, edx)?;
+            a.mov(ecx, CODE)?;
+            a.call(qword_ptr(raise_slot))?;
+            a.mov(rcx, results)?;
+            a.mov(qword_ptr(rcx + RAX_AFTER), rax)?;
+            log(a, results, TAG_AFTER_RAISE)?;
+            a.mov(eax, 7)?;
+            guarded_epilogue(a)?;
+            a.set_label(&mut end)?;
+            a.nop()?;
+            a.set_label(&mut raise_slot)?;
+            a.dq(&[0])?;
+            Ok(vec![end, raise_slot])
+        });
+        builder.function(function, labels[0], guarded_unwind_info(0, None));
+        let veh_a = vectored(
+            &mut builder,
+            TAG_VEH_A,
+            CODE,
+            None,
+            Fix::None,
+            EXCEPTION_CONTINUE_SEARCH,
+        );
+        let veh_b = vectored(
+            &mut builder,
+            TAG_VEH_B,
+            CODE,
+            None,
+            Fix::Rax(FIXED_RAX),
+            EXCEPTION_CONTINUE_EXECUTION,
+        );
+        let module = builder.finish(thunk_rva, slot);
+        let raise_slot = labels[1];
+
+        module.clear_results(&arena, &mut guest);
+        let host_raise = host_export("kernel32.dll", c"RaiseException");
+        arena.host_put(raise_slot, &host_raise.to_le_bytes());
+        let host_value = with_host_vectored(false, veh_a, || {
+            with_host_vectored(false, veh_b, || run_host(&module, &arena, function))
+        });
+        let theirs = module.host_results(&arena);
+        assert_eq!(
+            theirs.log_names(),
+            ["veh A", "veh B", "after RaiseException"],
+            "the host runs two First = 0 registrations in registration order"
+        );
+        assert_eq!(theirs.rax_after, FIXED_RAX);
+        assert_eq!(
+            theirs.number_parameters, 0,
+            "no arguments: NumberParameters 0"
+        );
+        assert_eq!(host_value, 7);
+
+        module.clear_results(&arena, &mut guest);
+        let guest_raise = guest.trampoline("RaiseException");
+        guest.put(raise_slot, &guest_raise.to_le_bytes());
+        let handle_a = guest
+            .call_api("AddVectoredExceptionHandler", [0, veh_a, 0, 0])
+            .expect("AddVectoredExceptionHandler A");
+        let handle_b = guest
+            .call_api("AddVectoredExceptionHandler", [0, veh_b, 0, 0])
+            .expect("AddVectoredExceptionHandler B");
+        let guest_value = run_guest(&module, &mut guest, function).unwrap_or_else(|error| {
+            panic!("the emulator did not continue past RaiseException: {error:#}")
+        });
+        for handle in [handle_a, handle_b] {
+            guest
+                .call_api("RemoveVectoredExceptionHandler", [handle, 0, 0, 0])
+                .expect("RemoveVectoredExceptionHandler");
+        }
+        let ours = module.guest_results(&guest);
+        assert_agree(&theirs, &ours, "two tail vectored handlers", true);
+        assert_eq!(guest_value, host_value);
+        eprintln!(
+            "seh oracle (two tail vectored handlers): {:?} on both sides; B's Rax {FIXED_RAX:#x} continues",
+            theirs.log_names()
+        );
+    }
+
+    // -----------------------------------------------------------------------
     // A vectored handler before the frame handlers
     // -----------------------------------------------------------------------
 

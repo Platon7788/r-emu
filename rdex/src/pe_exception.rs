@@ -57,8 +57,10 @@ pub struct PeRuntimeFunction {
 }
 
 impl PeRuntimeFunction {
-    /// Decode one entry from its twelve little-endian bytes.
-    fn from_bytes(bytes: &[u8; RUNTIME_FUNCTION_SIZE]) -> Self {
+    /// Decode one entry from its twelve little-endian bytes. The one decoder
+    /// for the shape: the unwinder and the `RtlLookupFunctionEntry` shim read
+    /// their entries through it too, so a byte order or width here is stated once.
+    pub fn from_bytes(bytes: &[u8; RUNTIME_FUNCTION_SIZE]) -> Self {
         let field = |at: usize| {
             u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
         };
@@ -324,8 +326,11 @@ pub const UNW_FLAG_UHANDLER: u8 = 2;
 /// `RUNTIME_FUNCTION` after its codes names the primary.
 pub const UNW_FLAG_CHAININFO: u8 = 4;
 
-/// `RUNTIME_FUNCTION_INDIRECT`, bit 0 of `UnwindInfoAddress`.
-const RUNTIME_FUNCTION_INDIRECT: u32 = 1;
+/// `RUNTIME_FUNCTION_INDIRECT`, bit 0 of `UnwindInfoAddress`: the entry's
+/// `UnwindInfoAddress` names another `RUNTIME_FUNCTION` to unwind with, not
+/// an `UNWIND_INFO`. Defined here, once, for every reader of the table (the
+/// unwinder and the `RtlLookupFunctionEntry` shim import it).
+pub const RUNTIME_FUNCTION_INDIRECT: u32 = 1;
 
 /// `sizeof(UNWIND_INFO)`'s fixed part: version/flags, `SizeOfProlog`,
 /// `CountOfCodes`, frame register/offset.
@@ -725,7 +730,13 @@ use crate::unwind::MAX_CHAIN_DEPTH as CHAIN_DEPTH_LIMIT;
 /// `RtlLookupFunctionEntry` resolves it to find the info to read, while the
 /// entry compared with the table stays as the table spells it, bit included;
 /// the four sample DLLs carry none, so both paths are pinned by fixture
-/// only. A chain deeper than [`crate::unwind::MAX_CHAIN_DEPTH`] is refused
+/// only. That resolution is what a *lookup* would do, and it is an
+/// inference about a shape no host has been asked about: the unwinder
+/// ([`crate::unwind::virtual_unwind`]) refuses a chained parent that carries
+/// the bit, unmeasured, rather than read through it — so a chain whose
+/// parent is indirect has a primary here and no unwind there until a
+/// fixture registered with `RtlAddFunctionTable` measures which the host
+/// does. A chain deeper than [`crate::unwind::MAX_CHAIN_DEPTH`] is refused
 /// as a loop naming the depth; an `index` outside `table` is an error naming
 /// both.
 pub fn chain_parent(
@@ -800,8 +811,10 @@ fn describe(entry: &PeRuntimeFunction) -> String {
 /// The `RUNTIME_FUNCTION` an entry with `RUNTIME_FUNCTION_INDIRECT` points
 /// at, read from guest memory, or the entry itself when the bit is clear —
 /// `RtlLookupFunctionEntry`'s one translation, applied before an entry's
-/// info is read.
-fn resolve_indirect(
+/// info is read. Crate-wide: the unwinder's epilogue decision
+/// (`unwind.rs::primary_of`'s caller) resolves its jump target through this
+/// same function rather than a second decode.
+pub(crate) fn resolve_indirect(
     memory: &dyn MemoryTrait,
     base: u64,
     entry: PeRuntimeFunction,

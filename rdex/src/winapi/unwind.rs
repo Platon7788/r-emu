@@ -204,17 +204,17 @@ use remu64::memory::MemoryTrait;
 use remu64::{EmulatorError, Result};
 
 use crate::pe_exception::{
-    PeRuntimeFunction, lookup_runtime_function_index, mapped_exception_directory, read_mapped_table,
+    PeRuntimeFunction, RUNTIME_FUNCTION_INDIRECT, lookup_runtime_function_index,
+    mapped_exception_directory, read_mapped_table,
 };
 use crate::syscall::{CallAbi, GuestEngine};
 use crate::unwind::{HandlerType, Unwound, virtual_unwind};
 
 use super::context::{self, GuestContext};
-use super::exceptions::{EXCEPTION_UNWINDING, STATUS_LONGJUMP, STATUS_UNWIND_CONSOLIDATE};
+use super::exceptions::{
+    EXCEPTION_UNWINDING, RECORD_FLAGS, STATUS_LONGJUMP, STATUS_UNWIND_CONSOLIDATE,
+};
 use super::{ApiCall, WinEnvState, loader};
-
-/// `RUNTIME_FUNCTION_INDIRECT`, bit 0 of `UnwindInfoAddress`.
-const RUNTIME_FUNCTION_INDIRECT: u32 = 1;
 
 /// `sizeof(RUNTIME_FUNCTION)`, the stride the returned address is computed by.
 const RUNTIME_FUNCTION_SIZE: u64 = 12;
@@ -224,9 +224,6 @@ const RUNTIME_FUNCTION_SIZE: u64 = 12;
 /// three; a guest unwinding through sixty-four frames without meeting its
 /// target is a guest whose target frame is not on the stack.
 pub const MAX_UNWIND_FRAMES: usize = 64;
-
-/// `EXCEPTION_RECORD.ExceptionFlags`.
-const EXCEPTION_RECORD_FLAGS: u64 = 4;
 
 /// `KNONVOLATILE_CONTEXT_POINTERS.IntegerContext[0]`: the sixteen
 /// `FloatingContext` pointers come first, eight bytes each.
@@ -481,17 +478,12 @@ fn find_dynamic_function_entry(
     })
 }
 
-/// The twelve bytes of a `RUNTIME_FUNCTION` at a guest address.
+/// The twelve bytes of a `RUNTIME_FUNCTION` at a guest address, decoded by
+/// the table reader's own `PeRuntimeFunction::from_bytes`.
 fn read_runtime_function(engine: &GuestEngine, address: u64) -> Result<PeRuntimeFunction> {
     let mut bytes = [0u8; 12];
     engine.memory.read(address, &mut bytes)?;
-    let field =
-        |at: usize| u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
-    Ok(PeRuntimeFunction {
-        begin: field(0),
-        end: field(4),
-        unwind_info: field(8),
-    })
+    Ok(PeRuntimeFunction::from_bytes(&bytes))
 }
 
 /// One module's table out of guest memory: the directory slot for where
@@ -723,13 +715,11 @@ pub(super) fn actionable_record_refusal(
     }
     let memory = &engine.memory;
     let code = memory.read_u32(exception_record)?;
-    let flags_at = exception_record
-        .checked_add(EXCEPTION_RECORD_FLAGS)
-        .ok_or_else(|| {
-            EmulatorError::HookError(format!(
-                "the EXCEPTION_RECORD at {exception_record:#x} runs past the end of the address space"
-            ))
-        })?;
+    let flags_at = exception_record.checked_add(RECORD_FLAGS).ok_or_else(|| {
+        EmulatorError::HookError(format!(
+            "the EXCEPTION_RECORD at {exception_record:#x} runs past the end of the address space"
+        ))
+    })?;
     let flags = memory.read_u32(flags_at)?;
     let unwinding = !check_flag || flags & EXCEPTION_UNWINDING != 0;
     Ok(match code {

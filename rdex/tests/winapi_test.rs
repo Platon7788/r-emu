@@ -1590,6 +1590,82 @@ fn a_landing_left_from_a_previous_run_is_refused_by_name() {
     assert_eq!(run(&mut executor, &body).unwrap(), 0x1234);
 }
 
+/// The other consistency guard on a landing (final review, L3): one that
+/// appears *during* a run, labelled for a depth this loop is not. At depth
+/// 0 there is no `call_guest` above to refuse it, so before the guard the
+/// loop re-armed it and returned `Stopped` — the run reported `Ok(())` with
+/// the guest cut short, and only the *next* run refused the survivor. Now
+/// the run it happened in ends naming the fact.
+///
+/// The producer is a registered shim — the one kind of hook that reaches
+/// the environment's state from inside a run — doing what `hand_up` does,
+/// with a label no producer writes: plant `Landing { depth: 1, .. }` at
+/// depth 0 and stop the engine.
+#[test]
+fn a_landing_for_a_depth_above_the_run_is_refused_in_that_run() {
+    use rdex::winapi::Landing;
+    use rdex::winapi::context::GuestContext;
+    let mut executor = executor();
+    executor
+        .windows_environment()
+        .unwrap()
+        .register(
+            "TestPlantLandingAbove",
+            ShimAbi::X64Only,
+            |call: &mut ApiCall<'_>| {
+                let mut registers = rdex::ThreadContext::new_x64(0, 0);
+                registers.rip = 0xdead_0000;
+                call.state_mut().exceptions.landing = Some(Landing {
+                    depth: 1,
+                    context: GuestContext {
+                        flags: 0x0010_000b,
+                        registers,
+                    },
+                });
+                call.engine().emu_stop();
+                Ok(0)
+            },
+        )
+        .unwrap();
+    let plant = trampoline(&mut executor, "TestPlantLandingAbove");
+
+    let body = assemble(|a| {
+        a.sub(rsp, 0x28i32)?;
+        a.mov(rax, plant)?;
+        a.call(rax)?;
+        a.add(rsp, 0x28i32)?;
+        a.mov(eax, 0x1234u32)?;
+        a.ret()
+    });
+
+    let error = run(&mut executor, &body).unwrap_err().to_string();
+    assert!(
+        error.contains("a landing at 0xdead0000 for guest-call depth 1")
+            && error.contains("reached the loop at depth 0")
+            && error.contains("no run above it to hand it to"),
+        "a landing labelled above the run must be refused in that run, naming the depths, but the error said: {error}"
+    );
+    assert!(
+        executor
+            .windows_environment()
+            .unwrap()
+            .state()
+            .exceptions
+            .landing
+            .is_none(),
+        "and taken, so the next run starts clean"
+    );
+    let ok = assemble(|a| {
+        a.mov(eax, 0x1234u32)?;
+        a.ret()
+    });
+    assert_eq!(
+        run(&mut executor, &ok).unwrap(),
+        0x1234,
+        "the next run is not the one that reports it"
+    );
+}
+
 #[test]
 fn a_caller_can_keep_int3_a_no_op() {
     // The documented way to the pre-dispatcher behaviour, for a caller

@@ -65,10 +65,10 @@ pub use pe_debug::{
     read_pe_debug_directory, read_pe_debug_directory_from_memory,
 };
 pub use pe_exception::{
-    MAX_EXCEPTION_DIRECTORY_SIZE, PeRuntimeFunction, UNW_FLAG_CHAININFO, UNW_FLAG_EHANDLER,
-    UNW_FLAG_UHANDLER, UnwindCode, UnwindInfo, chain_parent, lookup_runtime_function,
-    lookup_runtime_function_index, mapped_exception_directory, read_pe_exception_directory,
-    read_pe_exception_directory_from_memory, read_unwind_info,
+    MAX_EXCEPTION_DIRECTORY_SIZE, PeRuntimeFunction, RUNTIME_FUNCTION_INDIRECT, UNW_FLAG_CHAININFO,
+    UNW_FLAG_EHANDLER, UNW_FLAG_UHANDLER, UnwindCode, UnwindInfo, chain_parent,
+    lookup_runtime_function, lookup_runtime_function_index, mapped_exception_directory,
+    read_pe_exception_directory, read_pe_exception_directory_from_memory, read_unwind_info,
 };
 pub use pe_exports::{
     MAX_EXPORT_ENTRIES, MAX_EXPORT_NAME_LENGTH, PeExport, PeExportTarget, read_pe_exports,

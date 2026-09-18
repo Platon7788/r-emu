@@ -307,11 +307,16 @@ const PE_TABLE: [Row; 16] = [
             reader("src/winapi/unwind.rs", "rtl_lookup_function_entry"),
             reader("src/pe_exception.rs", "read_unwind_info"),
             reader("src/unwind.rs", "virtual_unwind"),
+            reader("src/pe_exception.rs", "chain_parent"),
         ],
         compared_by: &[
             oracle(
                 "tests/pe_exception_host_oracle.rs",
                 "every_runtime_function_we_read_is_the_one_the_host_unwinds_with",
+            ),
+            oracle(
+                "tests/pe_exception_host_oracle.rs",
+                "chain_parent_names_a_primary_for_every_chained_entry_and_the_host_answers_the_fragment",
             ),
             oracle(
                 "tests/virtual_unwind_host_oracle.rs",
@@ -332,7 +337,7 @@ const PE_TABLE: [Row; 16] = [
         ],
         refusal: None,
         status: Status::Compared,
-        note: "the table is read as the file stores it and compared entry for entry with RtlLookupFunctionTable; lookup_runtime_function is compared with RtlLookupFunctionEntry. The guest can call it: the RtlLookupFunctionEntry shim (winapi/unwind.rs) reads the same table out of guest memory, caches it per module base, and is compared with the host's own function probe for probe — the entry's address inside the mapped .pdata, the twelve bytes there, and *ImageBase. Since hardening wave 5 task 1 the UNWIND_INFO behind an entry is read too (read_unwind_info, pe_exception.rs) and followed by the unwinder (unwind.rs::virtual_unwind), compared frame by frame with the host's RtlVirtualUnwind on a synthetic stack (virtual_unwind_host_oracle.rs); RUNTIME_FUNCTION_INDIRECT is interpreted because the host interprets it",
+        note: "the table is read as the file stores it and compared entry for entry with RtlLookupFunctionTable; lookup_runtime_function is compared with RtlLookupFunctionEntry. The guest can call it: the RtlLookupFunctionEntry shim (winapi/unwind.rs) reads the same table out of guest memory, caches it per module base, and is compared with the host's own function probe for probe — the entry's address inside the mapped .pdata, the twelve bytes there, and *ImageBase. Since hardening wave 5 task 1 the UNWIND_INFO behind an entry is read too (read_unwind_info, pe_exception.rs) and followed by the unwinder (unwind.rs::virtual_unwind), compared frame by frame with the host's RtlVirtualUnwind on a synthetic stack (virtual_unwind_host_oracle.rs); RUNTIME_FUNCTION_INDIRECT is interpreted because the host interprets it. Task 7 added chain_parent (pe_exception.rs), the static reader of a fragment's chained UNWIND_INFO, compared on every chained entry of the sample with the host's RtlLookupFunctionEntry answering the fragment",
     },
     Row {
         id: 4,
@@ -370,6 +375,7 @@ const PE_TABLE: [Row; 16] = [
         readers: &[
             reader("src/pe_debug.rs", "read_pe_debug_directory"),
             reader("src/pe_debug.rs", "read_pe_debug_directory_from_memory"),
+            reader("src/pe_debug.rs", "read_codeview_from_memory"),
         ],
         compared_by: &[oracle(
             "tests/pe_symbolizer_host_oracle.rs",
@@ -1791,8 +1797,7 @@ mod census {
                 path.display()
             )),
             Ok(Outcome::Checked { keys }) => report(&format!(
-                "  {keys} key(s) of [{}] agree with {}
-",
+                "  {keys} key(s) of [{}] agree with {}\n",
                 census_record::STRUCTURE_SECTION,
                 census_record::RECORD_RELATIVE
             )),

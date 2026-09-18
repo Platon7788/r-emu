@@ -25,9 +25,10 @@
 //! the section and bless names each binary does not use, and `percent`,
 //! which only two of the three quote, carry their own `allow(dead_code)`
 //! saying so. It is a dev-only include: `rdex` is not `publish = false`,
-//! and a packaged rdex would not carry this file — its tests already do not
-//! build from a package for a reason `rdex/Cargo.toml` documents, so this
-//! adds nothing new to that.
+//! and a packaged rdex would not carry this file: this is the one `tests/`
+//! include that leaves the crate, so a packaged rdex's tests would not
+//! compile, which `cargo package`'s verify step (a build, not a test) does
+//! not notice.
 //!
 //! # The format
 //!

@@ -350,7 +350,9 @@ pub const DISPOSITION_COLLIDED_UNWIND: u32 = 3;
 /// `sizeof(EXCEPTION_RECORD)` on AMD64: naturally aligned, 152 bytes.
 pub const EXCEPTION_RECORD_SIZE: u64 = 0x98;
 const RECORD_CODE: u64 = 0x00;
-const RECORD_FLAGS: u64 = 0x04;
+/// `EXCEPTION_RECORD.ExceptionFlags`; `super::unwind` reads it through this
+/// name rather than restating the offset (final review, L1).
+pub(super) const RECORD_FLAGS: u64 = 0x04;
 const RECORD_RECORD: u64 = 0x08;
 const RECORD_ADDRESS: u64 = 0x10;
 const RECORD_NUMBER_PARAMETERS: u64 = 0x18;
@@ -501,6 +503,8 @@ impl ExceptionRecord {
             STATUS_NONCONTINUABLE_EXCEPTION => "STATUS_NONCONTINUABLE_EXCEPTION",
             STATUS_INVALID_DISPOSITION => "STATUS_INVALID_DISPOSITION",
             STATUS_UNWIND => "STATUS_UNWIND",
+            STATUS_INVALID_UNWIND_TARGET => "STATUS_INVALID_UNWIND_TARGET",
+            STATUS_BAD_STACK => "STATUS_BAD_STACK",
             STATUS_INTEGER_DIVIDE_BY_ZERO => "STATUS_INTEGER_DIVIDE_BY_ZERO",
             STATUS_INTEGER_OVERFLOW => "STATUS_INTEGER_OVERFLOW",
             STATUS_PRIVILEGED_INSTRUCTION => "STATUS_PRIVILEGED_INSTRUCTION",
@@ -874,8 +878,11 @@ impl ExceptionState {
 /// `fault_site` is the address of the instruction the engine was executing
 /// — the last `on_code` address — and `rip` the engine's instruction
 /// pointer as the error left it (past the instruction for an execute-time
-/// fault, on it for a decode-time or fetch one). Every row is measured; see
-/// the module docs.
+/// fault, on it for a decode-time or fetch one). Every row is measured
+/// except `#OF` (`into`, 32-bit only, `STATUS_INTEGER_OVERFLOW`) and the
+/// `#UD` of `syscall` outside 64-bit mode (`STATUS_ILLEGAL_INSTRUCTION`),
+/// which are the SDM's until a 32-bit case measures them — neither host
+/// oracle has an `into` or a compat-mode `syscall` row; see the module docs.
 pub fn record_for_fault(
     error: &EmulatorError,
     fault_site: u64,
@@ -1504,13 +1511,14 @@ impl WindowsEnvironment {
         }
 
         // 1. The guest's structures, 2. the vectored handlers.
-        let Structures {
-            context_at,
-            record_at,
-            pointers_at,
-            dispatcher_at,
-        } = self.push_structures(engine, &record, &context, context_flags)?;
-        if let Some(outcome) = self.run_vectored(engine, rest, &record, pointers_at, context_at)? {
+        let structures = self.push_structures(engine, &record, &context, context_flags)?;
+        if let Some(outcome) = self.run_vectored(
+            engine,
+            rest,
+            &record,
+            structures.pointers_at,
+            structures.context_at,
+        )? {
             return Ok(outcome);
         }
 
@@ -1585,14 +1593,14 @@ impl WindowsEnvironment {
                         let language_data = unwound.language_data.unwrap_or(0);
                         write_dispatcher_context(
                             &mut engine.memory,
-                            dispatcher_at,
+                            structures.dispatcher_at,
                             &DispatcherContext {
                                 control_pc: pc,
                                 image_base,
                                 function_entry: address,
                                 establisher_frame: unwound.establisher_frame,
                                 target_ip: 0,
-                                context_record: context_at,
+                                context_record: structures.context_at,
                                 language_handler: handler,
                                 handler_data: language_data,
                                 scope_index: 0,
@@ -1603,10 +1611,10 @@ impl WindowsEnvironment {
                             rest,
                             handler,
                             &[
-                                record_at,
+                                structures.record_at,
                                 unwound.establisher_frame,
-                                context_at,
-                                dispatcher_at,
+                                structures.context_at,
+                                structures.dispatcher_at,
                             ],
                             &format!(
                                 "the language handler at {handler:#x} of the frame at pc {pc:#x}"
@@ -1620,7 +1628,11 @@ impl WindowsEnvironment {
                                 match disposition {
                                     DISPOSITION_CONTINUE_EXECUTION => {
                                         return self.continue_or_refuse(
-                                            engine, rest, &record, record_at, context_at,
+                                            engine,
+                                            rest,
+                                            &record,
+                                            structures.record_at,
+                                            structures.context_at,
                                         );
                                     }
                                     DISPOSITION_CONTINUE_SEARCH => {}
@@ -1680,18 +1692,9 @@ impl WindowsEnvironment {
 
         // 4. The unhandled-exception filter.
         let mut ending = ending;
-        if let Some(outcome) = self.run_unhandled_filter(
-            engine,
-            rest,
-            &record,
-            &Structures {
-                context_at,
-                record_at,
-                pointers_at,
-                dispatcher_at,
-            },
-            &mut ending,
-        )? {
+        if let Some(outcome) =
+            self.run_unhandled_filter(engine, rest, &record, &structures, &mut ending)?
+        {
             return Ok(outcome);
         }
 
@@ -1711,13 +1714,14 @@ impl WindowsEnvironment {
         context_flags: u32,
     ) -> Result<Dispatch> {
         // 1. The guest's structures, 2. the vectored handlers.
-        let Structures {
-            context_at,
-            record_at,
-            pointers_at,
-            dispatcher_at,
-        } = self.push_structures(engine, &record, &context, context_flags)?;
-        if let Some(outcome) = self.run_vectored(engine, rest, &record, pointers_at, context_at)? {
+        let structures = self.push_structures(engine, &record, &context, context_flags)?;
+        if let Some(outcome) = self.run_vectored(
+            engine,
+            rest,
+            &record,
+            structures.pointers_at,
+            structures.context_at,
+        )? {
             return Ok(outcome);
         }
 
@@ -1747,12 +1751,19 @@ impl WindowsEnvironment {
                 disposition: None,
                 registration: Some(frame),
             };
-            engine.memory.write_u32(dispatcher_at, frame as u32)?;
+            engine
+                .memory
+                .write_u32(structures.dispatcher_at, frame as u32)?;
             let outcome = self.call_guest(
                 engine,
                 rest,
                 handler,
-                &[record_at, frame, context_at, dispatcher_at],
+                &[
+                    structures.record_at,
+                    frame,
+                    structures.context_at,
+                    structures.dispatcher_at,
+                ],
                 &format!(
                     "the handler at {handler:#x} of the EXCEPTION_REGISTRATION_RECORD at {frame:#x}"
                 ),
@@ -1764,8 +1775,13 @@ impl WindowsEnvironment {
                     walked.disposition = Some(disposition);
                     match disposition {
                         DISPOSITION_CONTINUE_EXECUTION => {
-                            return self
-                                .continue_or_refuse(engine, rest, &record, record_at, context_at);
+                            return self.continue_or_refuse(
+                                engine,
+                                rest,
+                                &record,
+                                structures.record_at,
+                                structures.context_at,
+                            );
                         }
                         DISPOSITION_CONTINUE_SEARCH => {}
                         DISPOSITION_NESTED_EXCEPTION | DISPOSITION_COLLIDED_UNWIND => {
@@ -1792,18 +1808,9 @@ impl WindowsEnvironment {
 
         // 4. The unhandled-exception filter.
         let mut ending = ending;
-        if let Some(outcome) = self.run_unhandled_filter(
-            engine,
-            rest,
-            &record,
-            &Structures {
-                context_at,
-                record_at,
-                pointers_at,
-                dispatcher_at,
-            },
-            &mut ending,
-        )? {
+        if let Some(outcome) =
+            self.run_unhandled_filter(engine, rest, &record, &structures, &mut ending)?
+        {
             return Ok(outcome);
         }
 
@@ -2282,7 +2289,21 @@ impl WindowsEnvironment {
                             start = landing.context.registers.rip;
                             continue;
                         }
-                        // A landing above this run: hand it up.
+                        // A landing above this run: hand it up — unless
+                        // there is no run above to hand it to. Every
+                        // producer labels a landing at or below the depth it
+                        // runs at, so a label above this loop's depth, or
+                        // any foreign label at depth 0, is a state no
+                        // producer wrote: refuse it here, loudly, rather than
+                        // end this run quietly and let the *next* run refuse
+                        // the survivor (final review, L3).
+                        let depth = self.state.exceptions.depth;
+                        if landing.depth > depth || depth == 0 {
+                            return Err(RunError::Engine(EmulatorError::HookError(format!(
+                                "{purpose}: a landing at {:#x} for guest-call depth {} reached the loop at depth {depth}, which has no run above it to hand it to; the environment's exception state is inconsistent",
+                                landing.context.registers.rip, landing.depth
+                            ))));
+                        }
                         self.state.exceptions.landing = Some(landing);
                         return Ok(RunEnd::Stopped);
                     }
@@ -2602,8 +2623,9 @@ impl WindowsEnvironment {
         }
     }
 
-    /// A landing computed inside a guest call: record it for the run's
-    /// owner, stop the engine, and return without the trampoline's `ret`.
+    /// A landing computed inside a guest call: record it for the loop of the
+    /// run it belongs to (one depth up — the run that called the handler),
+    /// stop the engine, and return without the trampoline's `ret`.
     fn hand_up(&mut self, engine: &mut GuestEngine, landing: GuestContext) -> Result<Invoked> {
         let depth = self.state.exceptions.depth;
         if depth == 0 {
@@ -3037,7 +3059,11 @@ impl WindowsEnvironment {
         context::write_full_x86(engine, context_at, &captured, CAPTURED_CONTEXT32_FLAGS)?;
 
         let teb = self.state.teb;
-        let mut walk = ChainWalk::start(self, engine, &record).map_err(|error| call.fail(error))?;
+        let mut walk = ChainWalk::start(self, engine, &record).map_err(|error| {
+            call.fail(format!(
+                "walking the FS:[0] chain to TargetFrame {target_frame:#x}: {error}"
+            ))
+        })?;
         loop {
             let frame = walk.frame();
             let walked = walk.walked();
@@ -3054,9 +3080,12 @@ impl WindowsEnvironment {
                     "the EXCEPTION_REGISTRATION_RECORD at {frame:#x} (record {walked} of the FS:[0] chain) lies above TargetFrame {target_frame:#x}: the walk passed the target without meeting it; the host raises STATUS_INVALID_UNWIND_TARGET ({STATUS_INVALID_UNWIND_TARGET:#x}) here"
                 )));
             }
-            let Some(ChainRecord { next, handler, .. }) = walk
-                .next_record(engine, &record)
-                .map_err(|error| call.fail(error))?
+            let Some(ChainRecord { next, handler, .. }) =
+                walk.next_record(engine, &record).map_err(|error| {
+                    call.fail(format!(
+                        "walking the FS:[0] chain to TargetFrame {target_frame:#x}: {error}"
+                    ))
+                })?
             else {
                 return Err(call.fail(format!("the FS:[0] chain walk reported its end at {frame:#x} after the end test above passed: a dispatcher invariant broke, not the guest")));
             };
@@ -3151,7 +3180,8 @@ pub(super) enum Invoked {
     /// The shim's return value; the trampoline returns to the caller.
     Returned(u64),
     /// The engine already holds the state to continue from, or has been
-    /// stopped with a landing for the run's owner.
+    /// stopped with a landing for the loop of the run it belongs to (one
+    /// depth up when a shim computed it, this depth when a hook did).
     Resumed,
 }
 

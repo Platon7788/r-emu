@@ -151,8 +151,9 @@ use anyhow::{Context, Result, bail};
 use remu64::memory::MemoryTrait;
 
 use crate::pe_exception::{
-    PeRuntimeFunction, UNW_FLAG_CHAININFO, UNW_FLAG_EHANDLER, UNW_FLAG_UHANDLER, UnwindCode,
-    UnwindInfo, lookup_runtime_function, read_pe_exception_directory_from_memory, read_unwind_info,
+    PeRuntimeFunction, RUNTIME_FUNCTION_INDIRECT, UNW_FLAG_CHAININFO, UNW_FLAG_EHANDLER,
+    UNW_FLAG_UHANDLER, UnwindCode, UnwindInfo, lookup_runtime_function,
+    read_pe_exception_directory_from_memory, read_unwind_info, resolve_indirect,
 };
 use crate::process_trait::ProcessArchitecture;
 use crate::thread_context::ThreadContext;
@@ -254,8 +255,6 @@ const GPR_RSP: usize = 4;
 /// How many GPRs a context has, for the message that names a register
 /// number out of range.
 const GPR_COUNT: usize = 16;
-/// `RUNTIME_FUNCTION_INDIRECT`, bit 0 of `UnwindInfoAddress`.
-const RUNTIME_FUNCTION_INDIRECT: u32 = 1;
 
 /// The x64 unwinder over a memory view: given a context whose `Rip` is
 /// `control_pc` inside `function` of the module at `image_base`, return the
@@ -346,6 +345,12 @@ pub fn virtual_unwind(
                 "RUNTIME_FUNCTION {function:?} of the module at {image_base:#x}: its UNWIND_INFO chain is more than {MAX_CHAIN_DEPTH} deep (the entry at depth {MAX_CHAIN_DEPTH} chains to {parent:?}), which is a loop, not a function"
             );
         }
+        // The static reader of the same shape, `pe_exception::chain_parent`,
+        // resolves an indirect parent the way a *lookup* would and names a
+        // primary for it; this walk refuses it because ntdll's chain walk
+        // reads the chained copy's `UnwindData` as-is and what that yields
+        // has not been measured (final review, L2). One fixture registered
+        // with `RtlAddFunctionTable` decides which of the two the host does.
         if parent.unwind_info & RUNTIME_FUNCTION_INDIRECT != 0 {
             bail!(
                 "RUNTIME_FUNCTION {function:?} of the module at {image_base:#x} chains at depth {depth} to {parent:?}, whose UnwindInfoAddress carries RUNTIME_FUNCTION_INDIRECT; no shipped image in the oracle sample chains to an indirect entry, and what the host does with one has not been measured"
@@ -1021,40 +1026,18 @@ fn same_function(
     Ok((ours == theirs).then_some(ours))
 }
 
-/// The entry an indirect one names, as `RtlLookupFunctionEntry` returns it.
-fn resolve_indirect(
-    memory: &dyn MemoryTrait,
-    image_base: u64,
-    entry: PeRuntimeFunction,
-) -> Result<PeRuntimeFunction> {
-    if entry.unwind_info & RUNTIME_FUNCTION_INDIRECT == 0 {
-        return Ok(entry);
-    }
-    let address = image_base
-        .checked_add(u64::from(entry.unwind_info & !RUNTIME_FUNCTION_INDIRECT))
-        .ok_or_else(|| {
-            anyhow::anyhow!("the indirect target of {entry:?} does not fit above {image_base:#x}")
-        })?;
-    let mut bytes = [0u8; 12];
-    memory.read(address, &mut bytes).with_context(|| {
-        format!("reading the RUNTIME_FUNCTION that {entry:?} indirects to at {address:#x}")
-    })?;
-    let field =
-        |at: usize| u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
-    Ok(PeRuntimeFunction {
-        begin: field(0),
-        end: field(4),
-        unwind_info: field(8),
-    })
-}
-
-/// `RtlpLookupPrimaryFunctionEntry`: follow the chain to its end.
+/// `RtlpLookupPrimaryFunctionEntry`: follow the chain to its end. The entry
+/// handed in is already resolved (the caller went through
+/// `pe_exception::resolve_indirect`); a chained parent that carries
+/// `RUNTIME_FUNCTION_INDIRECT` surfaces `read_unwind_info`'s refusal, the
+/// same unmeasured shape `virtual_unwind`'s chain loop refuses by name.
 fn primary_of(
     memory: &dyn MemoryTrait,
     image_base: u64,
     mut entry: PeRuntimeFunction,
 ) -> Result<PeRuntimeFunction> {
-    for depth in 0..=MAX_CHAIN_DEPTH {
+    let mut depth = 0usize;
+    loop {
         let info = read_unwind_info(memory, image_base, entry.unwind_info)?;
         let Some(parent) = info.chained else {
             return Ok(entry);
@@ -1065,8 +1048,8 @@ fn primary_of(
             );
         }
         entry = parent;
+        depth += 1;
     }
-    unreachable!("the loop returns or bails within MAX_CHAIN_DEPTH + 1 iterations")
 }
 
 /// Step 2's emulation, in either form, then the return address is popped.

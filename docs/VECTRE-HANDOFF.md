@@ -77,7 +77,7 @@ that writes (the dump stays as recorded, writes land in the overlay).
 ```rust
 let process: &dyn ProcessTrait = &loader;          // or &PeProcess::open(path)?
 let mut exec = FunctionExecutor::new(process)?;
-exec.install_windows_environment()?;               // 184 shims (the api census prints the live count): heap, TLS/FLS, CS/SRW, events, LoadLibrary/GetProcAddress, VirtualAlloc/Protect/Query, CRT malloc/memcpy, RtlLookupFunctionEntry, FindResource*/LoadResource/SizeofResource/LockResource/FreeResource, the unwinder (RtlVirtualUnwind/RtlUnwindEx/RtlCaptureContext/RtlRestoreContext), the exception dispatcher's surface (AddVectoredExceptionHandler, RaiseException, SetUnhandledExceptionFilter, __C_specific_handler…); seeds the object table from loader.handles()
+exec.install_windows_environment()?;               // 185 shims (the api census prints the live count): heap, TLS/FLS, CS/SRW, events, LoadLibrary/GetProcAddress, VirtualAlloc/Protect/Query, CRT malloc/memcpy, RtlLookupFunctionEntry, FindResource*/LoadResource/SizeofResource/LockResource/FreeResource, the unwinder (RtlVirtualUnwind/RtlUnwindEx/RtlCaptureContext/RtlRestoreContext), the exception dispatcher's surface (AddVectoredExceptionHandler, RaiseException, SetUnhandledExceptionFilter, __C_specific_handler…); seeds the object table from loader.handles()
 exec.enable_zero_fill_from_process();              // pages the dump did not capture read as zero instead of faulting — see declined_pages()/synthesized_pages()
 exec.execute_function(va, vec![ArgumentType::Integer(..), ArgumentType::String(..)])?;
 exec.get_return_value(); exec.read_return_struct()?; exec.read_fstring_outputs()?;
