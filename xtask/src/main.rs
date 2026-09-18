@@ -128,6 +128,7 @@ const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // its compilation a build-time proof, which is stronger than a runtime
     // variable. The variable is what covers the *other* hosts.
     ("RDEX_REQUIRE_MINIDUMP_ORACLE", "1"),
+    ("RDEX_REQUIRE_MINIDUMP_STREAMS_ORACLE", "1"),
     // `rdex/tests/pe_process_host_oracle.rs`'s gate — Stage 5.6. The **fifth**
     // Windows-only entry (the minidump one above landed in the same batch and
     // also calls itself the fourth; this one is later), and it needs its own name rather than sharing the one

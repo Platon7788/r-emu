@@ -569,6 +569,49 @@ impl<'a> MinidumpLoader<'a> {
         })
     }
 
+    /// Modules the process had unloaded before the dump was written, as
+    /// `(name, base, size)` in the order the stream stored them — the
+    /// `UnloadedModuleListStream` that `MiniDumpWithUnloadedModules` brings,
+    /// filled from the loader's unload event trace (`RtlGetUnloadEventTraceEx`,
+    /// a ring of the last few dozen unloads, dependencies included — freeing
+    /// `winhttp.dll` records `sechost.dll` beside it). `name` is whatever the
+    /// trace recorded, which is the file name without its directory on the
+    /// one host this has been measured on (Windows 11, 2026-09-18); nothing
+    /// here normalises it.
+    ///
+    /// Empty means absent *or unreadable*: a dump written without the flag,
+    /// a process that unloaded nothing, or a stream that failed to parse
+    /// (the `minidump` crate refuses the whole list over one entry whose
+    /// `SizeOfImage` is zero). The core streams — thread list, module list,
+    /// the memory lists — are the ones [`from_handle`](Self::from_handle)
+    /// refuses at load, because an empty answer from those is the dangerous
+    /// reading; this one is auxiliary and must not make an analyst's dump
+    /// unusable over an unload record.
+    ///
+    /// An unloaded module is not a module: nothing here is consulted by
+    /// [`find_module_for_address`](Self::find_module_for_address), so an
+    /// address inside an image the process had already freed still resolves
+    /// to `None`. A caller that wants the other answer reads this list.
+    ///
+    /// Compared with the process that wrote the dump by
+    /// `tests/minidump_streams_host_oracle.rs`.
+    pub fn unloaded_modules(&self) -> Vec<(String, u64, u64)> {
+        match self.dump.get().get_stream::<MinidumpUnloadedModuleList>() {
+            Ok(list) => list
+                .iter()
+                .map(|module| {
+                    (
+                        module.name.clone(),
+                        module.raw.base_of_image,
+                        u64::from(module.raw.size_of_image),
+                    )
+                })
+                .collect(),
+            // Absent or unreadable both read as empty; see the doc.
+            Err(_) => Vec::new(),
+        }
+    }
+
     /// The mapping this loader reads from, borrowed for as long as the loader
     /// is borrowed.
     ///
@@ -682,6 +725,44 @@ impl<'a> MinidumpLoader<'a> {
             // Unreachable for a corrupt stream: the constructor rejected that.
             Err(_) => Vec::new(),
         }
+    }
+
+    /// The thread descriptions (`SetThreadDescription`) the writer captured,
+    /// as `(thread id, description)` in [`thread_ids`](Self::thread_ids)'s
+    /// order, for the threads that have one — the `ThreadNamesStream`, which
+    /// every dump a modern `dbghelp` writes carries, `MiniDumpNormal`
+    /// included, and which is empty when no thread has a description.
+    ///
+    /// Only threads in the dump's thread list are reported. The `minidump`
+    /// crate exposes the names stream as a lookup by id rather than as a
+    /// list, so this walks the thread list and asks for each; a name the
+    /// stream carries for a thread id the thread list does not is dropped,
+    /// which is a shape no writer has been seen to produce (both streams come
+    /// from the same enumeration).
+    ///
+    /// Empty means absent *or unreadable*: no names stream, no named thread,
+    /// or a stream that failed to parse. The core streams (thread list,
+    /// module list, the memory lists) are the ones
+    /// [`from_handle`](Self::from_handle) refuses at load; this one is
+    /// auxiliary — a trace that cannot name its threads costs a label, not
+    /// the dump — and must not make a dump unusable.
+    ///
+    /// Compared with the process that wrote the dump by
+    /// `tests/minidump_streams_host_oracle.rs`.
+    pub fn thread_names(&self) -> Vec<(u32, String)> {
+        let dump = self.dump.get();
+        let Ok(names) = dump.get_stream::<MinidumpThreadNames>() else {
+            // Absent or unreadable both read as empty; see the doc.
+            return Vec::new();
+        };
+        self.thread_ids()
+            .into_iter()
+            .filter_map(|thread_id| {
+                names
+                    .get_name(thread_id)
+                    .map(|name| (thread_id, name.into_owned()))
+            })
+            .collect()
     }
 
     /// Recover the CPU state of thread `thread_id`.
