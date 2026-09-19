@@ -47,6 +47,47 @@ Nothing here is a claim about a number; the census printouts are
 | 29 | large images loaded lazily | — | — | planned: wave 6 task 9 |
 | 30 | exports outside the directory / unaligned relocation blocks — `Engine.dll` (found 2026-09-18: `LoadLibraryExW` loads it, `GetProcAddress` answers 13,780/13,780, rdex refused it twice) | `PeImage::load` / `load_at` by the loader's relocation rule (`pe_relocations.rs`), `read_pe_exports` / `read_pe_exports_from_memory` by the loader's export rule, `PeImage::load_notes()`, `read_pe_exports_with_notes`, `read_pe_exports_from_memory_with_notes`, `LoadNote` (`PE1001`..`PE1013`), `RDEX_PE_CORPUS` for the oracle | wave 5 task 8 | done (wave 5 task 8) |
 
+## Foundations (wave 6 task 0, 2026-09-19)
+
+Not items on the list; what every later item builds on, and what the consumer
+can already use:
+
+- `rdex::demangle::{msvc, itanium, rust, any}` and `DemangleError` — the three
+  canonical crates (`msvc-demangler` 0.11.0, `cpp_demangle` 0.5.1,
+  `rustc-demangle` 0.1.28) behind one door, held to the host by
+  `rdex/tests/demangle_host_oracle.rs` (`RDEX_REQUIRE_DEMANGLE_ORACLE`).
+- `rdex::limits` — every `MAX_*` ceiling in one registry with its reason and
+  the reader that enforces it (19 constants; the old paths still resolve).
+- `rdex/tests/cxx_fixture/` — C/C++ sources compiled at test time by this
+  host's `cl.exe` and clang (`RDEX_REQUIRE_CXX_FIXTURES`): the ground truth
+  for items 10, 12, 13 by construction.
+- Features: `parallel` (default on, `rayon`) and `serde` (off); the gate builds
+  both shapes.
+- `cargo semver-checks` as gate step 6 (`docs/VECTRE-HANDOFF.md` §5).
+
+### Demangler gaps
+
+What the oracle found when it held the crates to `UnDecorateSymbolName`
+(dbghelp 10.0.28000.2526, the Windows SDK Debuggers' copy; the inbox
+10.0.26100.5074 behaves the same on every row) over 1,198 MSVC type descriptors
+from ten System32 DLLs and the compiled fixture, 195 Rust v0 symbols from a
+fixture object, 129 `_Z` exports of a clang-built DLL. A row here is a named
+entry in the oracle's `KNOWN_DISAGREEMENTS` or a post-fix in
+`rdex/src/demangle/mod.rs` pinned by the input that showed it.
+
+| crate | input that showed it | what the crate says | what the reference says | rdex's answer |
+|---|---|---|---|---|
+| `msvc-demangler` 0.11.0 | `.?AV?$_Binder@U_Unforced@std@@P8AppBar@DirectUI@@EAAJPEAUIInspectable@@0@ZPEAV34@AEBU?$_Ph@$00@2@AEBU?$_Ph@$01@2@@std@@` (and 7 more `_Binder` descriptors in `Windows.UI.Xaml.dll`, one per control) | `…(struct IInspectable *,struct std::_Unforced)…` — the `0` back-reference inside the member-function-pointer template argument resolved against the template's type table | `…(struct IInspectable *,struct IInspectable *)…` — undname resolves it against the function type's own parameters; the source shape (`std::bind` of a XAML handler `HRESULT(IInspectable*, IInspectable*)`) says the host is right | crate defect, filed as 8 named disagreements; not post-fixed (a general fix is the crate's parser, not a string rewrite) |
+| `msvc-demangler` 0.11.0 | every 64-bit pointer or reference in a type (`PEAU…`, `AEBU…`) | no ` __ptr64` (LLVM's style; `WITH_PTR64` reaches only member-function `this` qualifiers — measured) | ` __ptr64` after each | rendering, not demangling: the wrapper stays in the crate's style, the oracle strips ` __ptr64` from the host before comparing |
+| `msvc-demangler` 0.11.0 | `.?AU?$default_delete@$$BY0A@G@std@@`, `.?AV?$_Binder@U_Unforced@std@@P8VisualStateGroupCollectionCustomRuntimeData@@EBA_NPEBGPEAI@Z…`, `.?AV?$function@$$A6AJVVisualStateToken@@0_N@Z@std@@` | `unsigned short[0]`, `) const`, `__cdecl (` | `unsigned short [0]`, `)const`, `__cdecl(` | whitespace only: the oracle compares names and types with blanks removed and prints these three as "agree modulo whitespace" |
+| `msvc-demangler` 0.11.0 | `.?AVFoo@ns@@` (any type-descriptor string) | rejected: `does not start with b'?'` | `??_R0?AVFoo@ns@@@8` → ``class ns::Foo `RTTI Type Descriptor'`` | post-fix in `demangle::msvc`: a `.?A…` string is demangled as its `??_R0…@8` descriptor symbol and the suffix dropped — `class ns::Foo` |
+| `cpp_demangle` 0.5.1 | `_ZTVN12rdex_fixture4BaseE`, and `_ZTT…` | `{vtable(rdex_fixture::Base)}`, `{vtt(…)}` | `vtable for rdex_fixture::Base`, `VTT for …` (libiberty; the crate renders `typeinfo for` / `typeinfo name for` in libiberty's words already) | post-fix in `demangle::itanium`, pinned by that name |
+| `cpp_demangle` 0.5.1 | `_ZTv0_n24_N12rdex_fixture4LeftD1Ev`, `_ZThn16_N12rdex_fixture5MultiD1Ev` and the fixture's 15 other thunks | `{virtual override thunk({virtual offset(0, -24)}, rdex_fixture::Left::~Left())}`, `{virtual override thunk({offset(-16)}, rdex_fixture::Multi::~Multi())}` | `virtual thunk to rdex_fixture::Left::~Left()`, `non-virtual thunk to rdex_fixture::Multi::~Multi()` — **`llvm-cxxfilt` 22.1.8**, the host reference the oracle gained in fix round 1, disagreed with the crate on all 17 and on nothing else | post-fix in `demangle::itanium` (`non-virtual thunk to`, `virtual thunk to`, `covariant return thunk to`), pinned by those names |
+| `cpp_demangle` 0.5.1 | `_ZTCN12rdex_fixture7DiamondE0_NS_4LeftE`, `_ZTCN12rdex_fixture7DiamondE8_NS_5RightE` (the diamond's two construction vtables) | `construction vtable for rdex_fixture::Diamond-in-rdex_fixture::Left` | `construction vtable for rdex_fixture::Left-in-rdex_fixture::Diamond` (`llvm-cxxfilt`; the ABI's `_ZTC <type> <offset> _ <base>` is the vtable used while constructing the `Left` subobject of a `Diamond`) | crate defect: operands swapped; 2 named disagreements, not post-fixed (nothing names construction vtables yet, and a rewrite around `-in-` would be a guess) |
+| `rustc-demangle` 0.1.28 vs `llvm-cxxfilt` 22.1.8 | 195 v0 names of the fixture object, 48 of this test binary's PDB | — | — | **0 disagreements**: LLVM's own Rust demangler prints every name as `rustc-demangle` does |
+| dbghelp (both copies on this host) | every `_R…` v0 name (`_RNvCs1njKG4L9aB3_7___rustc12___rust_alloc`, 48 in this test binary's publics) | — | `SYMOPT_UNDNAME` returns the name minus its leading `_` (the C `__cdecl` rule); `UnDecorateSymbolName` returns the input unchanged | **the host has no Rust demangler**, contrary to the plan's assumption; the Rust leg's reference is the fixture's source (10 named items, all found) and the oracle records the host's non-answer per name so a dbghelp that starts answering is compared, not assumed |
+| `rustc-demangle` 0.1.28 | 195 v0 symbols, 48 more from this binary | — | source | no disagreement found; rustc 1.98 emits v0 by default (0 legacy names in either binary), so the legacy path is covered by the wrapper's unit test only |
+
 ## Notes for the consumer
 
 - The five block-A functions are re-exported from the crate root

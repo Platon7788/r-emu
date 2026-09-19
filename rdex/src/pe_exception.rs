@@ -178,17 +178,9 @@ pub fn mapped_exception_directory(
 }
 
 /// The largest exception directory the memory reader will allocate for.
-///
-/// `SizeOfImage` bounds the directory to the image, and [`MAX_IMAGE_SIZE`]
-/// bounds the image to 1 GiB — which is still a 1 GiB `vec!` for a directory
-/// that fills a hostile image. So a second, tighter bound on the one thing
-/// that is actually allocated: 16 MiB is 1,398,101 `RUNTIME_FUNCTION`s, and
-/// the largest table in the four-module oracle sample (`esent.dll`) is under
-/// 200 KiB. A legitimate image that outgrows this is diagnosed by name in one
-/// line rather than by an allocator abort.
-///
-/// [`MAX_IMAGE_SIZE`]: crate::pe_image::MAX_IMAGE_SIZE
-pub const MAX_EXCEPTION_DIRECTORY_SIZE: u32 = 16 << 20;
+/// Lives in the ceilings registry since wave 6 (D7); re-exported here because
+/// this is the path callers found it at.
+pub use crate::limits::MAX_EXCEPTION_DIRECTORY_SIZE;
 
 /// The `IMAGE_DIRECTORY_ENTRY_EXCEPTION` table of a module **mapped in guest
 /// memory** at `base`, in file order — [`read_pe_exception_directory`] for a

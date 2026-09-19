@@ -67,21 +67,10 @@ use crate::pe_load_note::{ExportTable, LoadNote};
 /// `sizeof(IMAGE_EXPORT_DIRECTORY)`.
 const EXPORT_DIRECTORY_SIZE: u32 = 40;
 
-/// The most name-table entries either reader will read. The address table
-/// is bounded first by the ordinals: 16-bit, so above 65,536 entries it
-/// names ordinals no loader can look up and is refused on that ground,
-/// which is below this. This is the bound on the *allocation* for a name
-/// table the image size alone would let grow to a quarter of a gigabyte.
-/// `ntdll.dll`, the largest of the reference modules, has about 2,500
-/// names; `Engine.dll` has 13,780.
-pub const MAX_EXPORT_ENTRIES: u32 = 1_000_000;
-
-/// The longest export or forwarder name either reader will read, in bytes,
-/// NUL excluded. The longest in the four reference DLLs is under 80 and
-/// `Engine.dll`'s longest is 194; a hostile image's name that never ends is
-/// refused at this many bytes naming the RVA rather than read to the end of
-/// the image.
-pub const MAX_EXPORT_NAME_LENGTH: usize = 4096;
+/// The most name-table entries either reader will read, and the longest
+/// name either will read. Both live in the ceilings registry since wave 6
+/// (D7); re-exported here because this is the path callers found them at.
+pub use crate::limits::{MAX_EXPORT_ENTRIES, MAX_EXPORT_NAME_LENGTH};
 
 /// Where one export points.
 #[derive(Clone, Debug, PartialEq, Eq)]

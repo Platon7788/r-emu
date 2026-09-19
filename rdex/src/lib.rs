@@ -16,9 +16,11 @@
 
 pub mod address_space;
 pub mod api_census;
+pub mod demangle;
 pub mod execution_controller;
 pub mod executor;
 pub mod fastcall;
+pub mod limits;
 pub mod minidump_loader;
 pub mod minidump_memory;
 pub mod minidump_streams;

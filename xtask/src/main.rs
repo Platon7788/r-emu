@@ -287,6 +287,25 @@ const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // host without the i686 target, every comparison would skip and the
     // parsers would be held to nothing while the gate stayed green.
     ("RDEX_REQUIRE_LOADER_PARITY_ORACLE", "1"),
+    // `rdex/tests/cxx_fixture_test.rs`'s gate — wave 6, task 0 (audit
+    // decision D2). Its reference is this host's own compilers: `cl.exe`
+    // for x64 and x86, found through `cc::windows_registry::find_tool`, and
+    // clang for the gnu target, which compile the checked-in C/C++ sources
+    // under `rdex/tests/cxx_fixture/src/` into DLLs with PDBs at test time —
+    // the ground truth every RTTI, EH, scope-table and jump-table reader of
+    // the wave is held to, because we wrote the source. A host without the
+    // compilers skips every build by name; unset, that skip is a quiet `ok`
+    // and the readers built on those fixtures are measured against nothing.
+    ("RDEX_REQUIRE_CXX_FIXTURES", "1"),
+    // `rdex/tests/demangle_host_oracle.rs`'s gate — wave 6, task 0 (audit
+    // decision D1). Its reference is this host's `dbghelp`
+    // (`UnDecorateSymbolName` for MSVC names; for Rust names the host was
+    // measured to have no demangler, and the fixture's source is the
+    // reference) and the compiled fixtures above, against which the three
+    // canonical demangler crates behind `rdex::demangle` are held. Windows-
+    // only, and it needs the fixtures; unset on any other host, every
+    // comparison would skip and the gate would still be green.
+    ("RDEX_REQUIRE_DEMANGLE_ORACLE", "1"),
     ("REMU64_REQUIRE_MODE32", "1"),
     ("REMU64_REQUIRE_SSE42", "1"),
     ("REMU64_REQUIRE_AVX512F", "1"),
@@ -362,14 +381,24 @@ const GATE: &[Step] = &[
     // (seconds, one crate) and it is the *publishable* shape of `rdex`: the
     // configuration whose dependency graph contains no git source. See P5.6 and
     // `rdex/Cargo.toml`'s `[features]`.
+    //
+    // Wave 6 (task 0) gave `rdex` two more features: `parallel` (default on,
+    // `rayon`) and `serde` (default off). `--no-default-features` here is
+    // therefore also the *no-rayon* shape, and `--features serde` beside it
+    // is the one configuration nothing else builds — a `#[cfg(feature =
+    // "serde")]` derive that stopped compiling would otherwise be found by
+    // the first consumer to turn it on. One step, both configurations that
+    // would otherwise rot: no `pdb`, no `rayon`, `serde` on.
     Step {
         name: "clippy-no-pdb",
-        proves: "rdex still builds and lints clean without its only optional dependency",
+        proves: "rdex still builds and lints clean without its optional dependencies (no pdb, no rayon) and with the serde feature on",
         args: &[
             "clippy",
             "-p",
             "rdex",
             "--no-default-features",
+            "--features",
+            "serde",
             "--all-targets",
             "--",
             "-D",
@@ -390,7 +419,429 @@ const GATE: &[Step] = &[
         args: &["test", "--workspace", "--no-fail-fast"],
         env: ORACLE_STRICT_ENV,
     },
+    // Wave 6, task 0 (audit decision D6): the VectRE contract is checked by
+    // a tool, not by grep. `cargo semver-checks` compares the public API of
+    // each crate in [`API_PACKAGES`] with the commit [`SEMVER_BASELINE_FILE`]
+    // names, and a breaking change is red — **unless every commit that moved
+    // the baseline since it declares the break** with a `breaking:` line in
+    // its message, the way wave 5 task 7 did for `ModuleHit`. `-p <crate>`
+    // and the hash are appended at run time; see [`run_api_step`] for the
+    // rule and [`api_verdict`] for its shape.
+    //
+    // The crates are `publish = false`, so the baseline is a commit hash in
+    // a checked-in file rather than a crates.io release: a commit that
+    // breaks the API moves the file in the same commit, and the diff shows
+    // it. `cargo-semver-checks` is a tool the pre-flight demands by name
+    // (`cargo install cargo-semver-checks --locked`); it does not skip.
+    Step {
+        name: "api",
+        proves: "the public API of rdex and remu64 did not break against the baseline commit, or every commit that moved the baseline declared the break",
+        args: &["semver-checks", "check-release"],
+        env: &[],
+    },
 ];
+
+/// The crates the `api` step holds to the baseline: the two VectRE
+/// consumes (`docs/VECTRE-HANDOFF.md` §1 names `rdex`'s readers and
+/// `remu64::{Engine, Register, Permission, EngineMode, Flags}` and
+/// `remu64::memory::*`). `remu64-protocol` and `remu64-tui` have no
+/// consumer contract; `xtask` and `remu64-coverage` are `publish = false`
+/// tools.
+const API_PACKAGES: &[&str] = &["rdex", "remu64"];
+
+/// Where the `api` step's baseline commit is written: one hash, one line.
+///
+/// Moved forward by the commit that breaks the API (to its parent, since a
+/// commit cannot name itself), and by the next commit after it to that
+/// commit — the step compares against whichever it holds, and says which.
+const SEMVER_BASELINE_FILE: &str = "rdex/semver-baseline.rev";
+
+/// How much of the baseline hash is handed to `--baseline-rev`.
+///
+/// `cargo-semver-checks` names its baseline build directory after the rev
+/// it was given — `target/semver-checks/git-<rev>/local-rdex-0_1_0-x86_64_
+/// pc_windows_msvc-<hash>/target/debug/build/<crate>-<hash>/…` — and with
+/// the full forty characters that path put `link.exe` past `MAX_PATH` on a
+/// build script (LNK1104, measured 2026-09-19 under a 50-character
+/// workspace path). Twelve hex digits are unambiguous in a repository this
+/// size and thirty characters shorter.
+const SEMVER_BASELINE_ABBREV: usize = 12;
+
+/// The baseline hash [`SEMVER_BASELINE_FILE`] holds, validated as a hash
+/// and abbreviated to [`SEMVER_BASELINE_ABBREV`] digits for the command
+/// line.
+fn read_semver_baseline(workspace: &Path) -> Result<String, String> {
+    let path = workspace.join(SEMVER_BASELINE_FILE);
+    let text = std::fs::read_to_string(&path)
+        .map_err(|error| format!("could not read {SEMVER_BASELINE_FILE}: {error}"))?;
+    parse_semver_baseline(&text)
+}
+
+/// The first non-comment line of the baseline file, which must be a git
+/// object hash (7 to 40 hex digits).
+fn parse_semver_baseline(text: &str) -> Result<String, String> {
+    let hash = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('#'))
+        .ok_or_else(|| format!("{SEMVER_BASELINE_FILE} names no commit"))?;
+    if hash.len() < 7 || hash.len() > 40 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "{SEMVER_BASELINE_FILE} holds `{hash}`, which is not a git commit hash"
+        ));
+    }
+    Ok(hash[..hash.len().min(SEMVER_BASELINE_ABBREV)].to_string())
+}
+
+/// How the baseline file moved since the baseline commit: the fact the
+/// `api` step's rule turns on when the tool reports a break.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BaselineMoved {
+    /// No commit in `<baseline>..HEAD` touched the file, and the working
+    /// tree matches `HEAD`.
+    No,
+    /// The file differs from `HEAD`: an uncommitted move, which no commit
+    /// message can vouch for. Red — the gate judges commits.
+    InWorkingTree,
+    /// The commits in `<baseline>..HEAD` that touched the file, oldest
+    /// first, each with whether its message carries a `breaking:` line.
+    /// A break is declared when every one of them does.
+    Committed(Vec<BaselineMove>),
+}
+
+/// One commit that moved the baseline file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BaselineMove {
+    /// The full hash; [`BaselineMove::short`] is what messages print.
+    commit: String,
+    /// Its message carries a line starting `breaking:`.
+    declared: bool,
+}
+
+impl BaselineMove {
+    fn short(&self) -> &str {
+        &self.commit[..self.commit.len().min(SEMVER_BASELINE_ABBREV)]
+    }
+}
+
+/// Ask git how the baseline file moved since `baseline`.
+///
+/// `git log <baseline>..HEAD -- <file>` rather than `HEAD~1..HEAD`: the
+/// commit *after* a declared break is otherwise red with "did not move"
+/// unless its author knows to advance the baseline, and the range is the
+/// question actually being asked — "is every move since the baseline a
+/// declaration?".
+fn baseline_moved(workspace: &Path, baseline: &str) -> Result<BaselineMoved, String> {
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .arg("-C")
+            .arg(workspace)
+            .args(args)
+            .output()
+            .map_err(|error| format!("git could not be run: {error}"))
+    };
+    let dirty = !git(&["diff", "--quiet", "HEAD", "--", SEMVER_BASELINE_FILE])?
+        .status
+        .success();
+    if dirty {
+        return Ok(BaselineMoved::InWorkingTree);
+    }
+    let range = format!("{baseline}..HEAD");
+    // `--diff-filter=M`: the commit that *created* the file is not a move
+    // (the baseline it wrote is the one being compared against), and
+    // without the filter it would be judged as one the first time a break
+    // lands after it.
+    let output = git(&[
+        "log",
+        "--reverse",
+        "--diff-filter=M",
+        "--format=%H%x00%B%x01",
+        &range,
+        "--",
+        SEMVER_BASELINE_FILE,
+    ])?;
+    if !output.status.success() {
+        return Err(format!(
+            "git log {range} -- {SEMVER_BASELINE_FILE} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(parse_baseline_moves(&String::from_utf8_lossy(
+        &output.stdout,
+    )))
+}
+
+/// The `%H%x00%B%x01` records of [`baseline_moved`]'s `git log`.
+fn parse_baseline_moves(log: &str) -> BaselineMoved {
+    let moves: Vec<BaselineMove> = log
+        .split('\x01')
+        .filter_map(|record| {
+            let (commit, message) = record.trim_start_matches('\n').split_once('\0')?;
+            Some(BaselineMove {
+                commit: commit.trim().to_string(),
+                declared: message_has_breaking_line(message),
+            })
+        })
+        .collect();
+    if moves.is_empty() {
+        BaselineMoved::No
+    } else {
+        BaselineMoved::Committed(moves)
+    }
+}
+
+/// A commit message declares a break with a line that starts `breaking:`.
+fn message_has_breaking_line(message: &str) -> bool {
+    message
+        .lines()
+        .any(|line| line.trim_start().starts_with("breaking:"))
+}
+
+/// What `cargo semver-checks` said, read from its `Summary` line rather
+/// than its exit code.
+///
+/// The tool exits 1 both for "semver requires new major version" and for
+/// every error it cannot recover from — a baseline rev it cannot check out,
+/// a rustdoc of the baseline that fails, an installed version that does not
+/// know the rustdoc JSON format of the `stable` this project deliberately
+/// moves. One bit cannot tell those apart, and treating a crash as a break
+/// is the wrong diagnosis in the common case and a **green** in the
+/// declared-break case. So the output is teed and the `Summary` line is the
+/// measurement; no `Summary` is no measurement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SemverOutcome {
+    /// `Summary no semver update required`.
+    Compatible,
+    /// `Summary semver requires new major version`.
+    Breaking,
+}
+
+/// The `Summary` line of one `cargo semver-checks check-release` run.
+fn parse_semver_summary(output: &str) -> Result<SemverOutcome, String> {
+    let summary = output
+        .lines()
+        .map(str::trim)
+        .find_map(|line| line.strip_prefix("Summary "))
+        .ok_or_else(|| {
+            "cargo semver-checks did not finish (no `Summary` line in its output); nothing was measured. This is a tool failure, not a verdict on the API: read its output above, and if it says the rustdoc format is unsupported, update the tool (`cargo install cargo-semver-checks --locked`)".to_string()
+        })?;
+    if summary.starts_with("no semver update required") {
+        Ok(SemverOutcome::Compatible)
+    } else if summary.starts_with("semver requires new major version") {
+        Ok(SemverOutcome::Breaking)
+    } else if summary.starts_with("semver requires new minor version") {
+        // A minor bump is additive: not a break for a consumer.
+        Ok(SemverOutcome::Compatible)
+    } else {
+        Err(format!(
+            "cargo semver-checks printed a `Summary` this gate does not know how to read: `{summary}`; nothing was measured. Teach parse_semver_summary the new wording rather than guessing"
+        ))
+    }
+}
+
+/// What the `api` step compares HEAD against, decided from git before the
+/// tool runs — fix round 2, R1.
+///
+/// The reference is the **later** of the baseline file's hash and the last
+/// commit that modified the file (the last declared move). A declared break
+/// at commit A moves the file to A's parent; without this, every later
+/// undeclared break was checked against that parent, found the movers all
+/// declared, and passed as "declared" — A shielded everything after it until
+/// someone advanced the baseline, which nothing enforced.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ApiReference {
+    /// Compare against the file's hash. `movers` are the declared moves in
+    /// `<baseline>..HEAD`, the last of which is HEAD itself (a break found
+    /// here is the one HEAD declares); empty when nothing moved (a break
+    /// found here is undeclared).
+    Baseline { rev: String, movers: Vec<String> },
+    /// HEAD is later than the last declared move: compare against that
+    /// move, so a second break after it must declare itself too.
+    LastMove { rev: String },
+}
+
+impl ApiReference {
+    fn rev(&self) -> &str {
+        match self {
+            ApiReference::Baseline { rev, .. } | ApiReference::LastMove { rev } => rev,
+        }
+    }
+}
+
+/// The reference, or the red that git alone decides: an uncommitted move,
+/// or a mover without the line.
+fn api_reference(
+    baseline: &str,
+    moved: &BaselineMoved,
+    head: &str,
+) -> Result<ApiReference, String> {
+    match moved {
+        BaselineMoved::InWorkingTree => Err(format!(
+            "{SEMVER_BASELINE_FILE} is modified in the working tree — an uncommitted move that no commit message vouches for. Commit the move with a `breaking:` line naming what broke and that VectRE does not use it, then re-run: the gate judges commits."
+        )),
+        BaselineMoved::No => Ok(ApiReference::Baseline {
+            rev: baseline.to_string(),
+            movers: Vec::new(),
+        }),
+        BaselineMoved::Committed(moves) => {
+            let undeclared: Vec<&str> = moves
+                .iter()
+                .filter(|m| !m.declared)
+                .map(BaselineMove::short)
+                .collect();
+            if !undeclared.is_empty() {
+                return Err(format!(
+                    "{SEMVER_BASELINE_FILE} moved since {baseline}, but {} of the {} commit(s) that moved it carry no `breaking:` line ({}) — a break is declared by both the file and the message, so a reviewer reading `git log` sees it without opening the diff. Amend, or restore the baseline and keep the API.",
+                    undeclared.len(),
+                    moves.len(),
+                    undeclared.join(", ")
+                ));
+            }
+            let last = moves.last().expect("Committed carries at least one move");
+            if head.starts_with(&last.commit) || last.commit.starts_with(head) {
+                Ok(ApiReference::Baseline {
+                    rev: baseline.to_string(),
+                    movers: moves.iter().map(|m| m.short().to_string()).collect(),
+                })
+            } else {
+                Ok(ApiReference::LastMove {
+                    rev: last.short().to_string(),
+                })
+            }
+        }
+    }
+}
+
+/// The `api` step's rule, as a pure function of what `cargo semver-checks`
+/// said and what git said, so every branch is a unit test.
+///
+/// * Compatible with the reference: green.
+/// * Breaking against the file's hash, and HEAD is the last of the declared
+///   movers: green, naming them — that is the declaration.
+/// * Breaking against the file's hash and nothing moved: red, naming the
+///   file and the rule.
+/// * Breaking against the last declared move: red — a second break after a
+///   declared one, undeclared.
+///
+/// (An uncommitted move and an undeclared mover are red before the tool
+/// runs — [`api_reference`].)
+fn api_verdict(
+    package: &str,
+    outcome: SemverOutcome,
+    reference: &ApiReference,
+) -> Result<String, String> {
+    match (outcome, reference) {
+        (SemverOutcome::Compatible, ApiReference::Baseline { rev, .. }) => {
+            Ok(format!("{package}'s public API is compatible with {rev}"))
+        }
+        (SemverOutcome::Compatible, ApiReference::LastMove { rev }) => Ok(format!(
+            "{package}'s public API is compatible with {rev}, the last declared baseline move"
+        )),
+        (SemverOutcome::Breaking, ApiReference::Baseline { rev, movers }) if !movers.is_empty() => {
+            Ok(format!(
+                "{package}'s public API breaks against {rev}, declared: every commit that moved {SEMVER_BASELINE_FILE} since ({}) carries a `breaking:` line, and HEAD is the last of them",
+                movers.join(", ")
+            ))
+        }
+        (SemverOutcome::Breaking, ApiReference::Baseline { rev, .. }) => Err(format!(
+            "{package}'s public API breaks against {rev} (cargo semver-checks lists what, above) and {SEMVER_BASELINE_FILE} did not move. A change that must break the API moves the baseline in the same commit and says `breaking: <what> — VectRE does not use it (grep on <date>)` in its message; anything else keeps the old item and adds beside it (see docs/VECTRE-HANDOFF.md section 5)."
+        )),
+        (SemverOutcome::Breaking, ApiReference::LastMove { rev }) => Err(format!(
+            "{package}'s public API breaks against {rev}, the last declared baseline move (cargo semver-checks lists what, above): a second break after a declared one, undeclared. Move {SEMVER_BASELINE_FILE} again in the same commit with a `breaking:` line, or keep the API."
+        )),
+    }
+}
+
+/// One `cargo semver-checks check-release -p <package> --baseline-rev
+/// <baseline>` in `workspace`, teed, read by its `Summary` line.
+fn semver_check(
+    workspace: &Path,
+    cargo: &str,
+    step_args: &[&str],
+    package: &str,
+    baseline: &str,
+) -> Result<(SemverOutcome, String), String> {
+    let mut args: Vec<&str> = step_args.to_vec();
+    args.extend(["-p", package, "--baseline-rev", baseline]);
+    eprintln!("$ cargo {}", args.join(" "));
+    let mut command = Command::new(cargo);
+    command.args(&args).current_dir(workspace);
+    let (status, captured) = run_command_tee(&mut command)
+        .map_err(|error| format!("could not launch `{cargo}`: {error}"))?;
+    if let Some(what) = status.code().and_then(os_refused_to_start_it) {
+        return Err(format!(
+            "`cargo semver-checks` exited {:#010x}: {what}. Nothing was measured.",
+            status.code().unwrap_or(1)
+        ));
+    }
+    parse_semver_summary(&captured).map(|outcome| (outcome, captured))
+}
+
+/// `git rev-parse HEAD` in `workspace`.
+fn head_commit(workspace: &Path) -> Result<String, String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(workspace)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .map_err(|error| format!("git could not be run: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git rev-parse HEAD failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// Run the `api` step over `packages`: the reference from git
+/// ([`api_reference`]), each package through [`semver_check`] against it,
+/// each verdict through [`api_verdict`]; the first red wins. Returns the
+/// lines to print on success, and beside either the tool's captured output
+/// (so a test can quote the lints).
+fn api_step_over_detailed(
+    workspace: &Path,
+    cargo: &str,
+    step_args: &[&str],
+    packages: &[&str],
+) -> (Result<String, String>, String) {
+    let mut printed = String::new();
+    let result = (|| {
+        let baseline = read_semver_baseline(workspace)?;
+        let moved = baseline_moved(workspace, &baseline)?;
+        let head = head_commit(workspace)?;
+        let reference = api_reference(&baseline, &moved, &head)?;
+        if let ApiReference::LastMove { rev } = &reference {
+            eprintln!(
+                "reference: {rev}, the last declared move of {SEMVER_BASELINE_FILE} (later than the file's {baseline})"
+            );
+        }
+        let mut lines = Vec::new();
+        for package in packages {
+            let (outcome, output) =
+                semver_check(workspace, cargo, step_args, package, reference.rev())?;
+            printed.push_str(&output);
+            lines.push(api_verdict(package, outcome, &reference)?);
+        }
+        Ok(lines.join("\n"))
+    })();
+    (result, printed)
+}
+
+/// [`api_step_over_detailed`] without the captured output.
+fn api_step_over(
+    workspace: &Path,
+    cargo: &str,
+    step_args: &[&str],
+    packages: &[&str],
+) -> Result<String, String> {
+    api_step_over_detailed(workspace, cargo, step_args, packages).0
+}
+
+/// The `api` step as the gate runs it: [`API_PACKAGES`] in `workspace`.
+fn run_api_step(workspace: &Path, cargo: &str, step: &Step) -> Result<String, String> {
+    api_step_over(workspace, cargo, step.args, API_PACKAGES)
+}
 
 /// How `coverage` invokes the measurement binary.
 ///
@@ -1735,6 +2186,11 @@ struct HostFacts {
     /// missing. Read this term as "the excursion is not impossible by
     /// construction here", not as "this host has the segment".
     mode32: bool,
+    /// `cargo semver-checks` answers `--version`: the `api` step (wave 6)
+    /// cannot run without it, and a step that cannot run must be a refusal
+    /// here rather than a skip there — the same argument as AVX, for a tool
+    /// instead of a CPU bit.
+    semver_checks: bool,
 }
 
 impl HostFacts {
@@ -1748,8 +2204,24 @@ impl HostFacts {
             // See the field's doc for why this is a necessary condition rather
             // than a measurement.
             mode32: cfg!(windows) && cfg!(target_arch = "x86_64"),
+            semver_checks: semver_checks_version().is_some(),
         }
     }
+}
+
+/// `cargo semver-checks --version`, first line, when the tool is installed.
+fn semver_checks_version() -> Option<String> {
+    let output = Command::new(cargo_bin())
+        .args(["semver-checks", "--version"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .next()
+        .map(|line| line.trim().to_string())
 }
 
 /// AVX as the running machine reports it.
@@ -1805,6 +2277,11 @@ fn preflight(facts: HostFacts) -> Result<(), String> {
              code segment to run the instructions that do not exist in 64-bit \
              mode at all, so here it would skip, and REMU64_REQUIRE_MODE32=1 \
              turns that skip into a panic rather than a quiet `ok`",
+        );
+    }
+    if !facts.semver_checks {
+        missing.push(
+            "  - no cargo-semver-checks: the api step compares rdex's public API with the baseline commit in rdex/semver-baseline.rev, and without the tool the VectRE contract is checked by nobody. Install it with `cargo install cargo-semver-checks --locked` (0.50.0 was current on 2026-09-19); this step does not skip",
         );
     }
     if missing.is_empty() {
@@ -1877,13 +2354,19 @@ const DIGESTED_ROOTS: &[&str] = &[
 /// crashed test left lying about. Every entry is something a step reads —
 /// `expected` (the ISA surface), `recorded` (`mutants.recorded`,
 /// `perf.recorded`), `list` (the coverage samples), `toml` and `lock` (which
-/// dependency versions were built).
+/// dependency versions were built), `rev` (the `api` step's baseline).
 ///
 /// `md` is deliberately absent. Prose under a crate directory changes no step's
 /// result, and digesting it would turn an edit in a neighbouring window into
 /// "the tree changed while the gate ran" — a false alarm on an instrument whose
 /// whole value is that its alarms are true.
-const DIGESTED_EXTENSIONS: &[&str] = &["rs", "toml", "lock", "expected", "recorded", "list"];
+const DIGESTED_EXTENSIONS: &[&str] = &[
+    "rs", "toml", "lock", "expected", "recorded", "list",
+    // `rdex/semver-baseline.rev` (wave 6): the commit the `api` step compares
+    // against, read at run time. A baseline rewritten mid-run is a step
+    // whose result is about a different comparison than the one printed.
+    "rev",
+];
 
 /// The inputs that decide the result and sit **outside** [`DIGESTED_ROOTS`], as
 /// exact workspace-relative paths.
@@ -3331,7 +3814,10 @@ fn run_gate() -> ExitCode {
     if let Err(why) = preflight(HostFacts::detect()) {
         return fail("preflight", &why, 1);
     }
-    eprintln!("host: x86-64 Windows with AVX — the differential oracle will really run");
+    eprintln!(
+        "host: x86-64 Windows with AVX — the differential oracle will really run; {}",
+        semver_checks_version().unwrap_or_else(|| "cargo-semver-checks (version unknown)".into())
+    );
 
     // Which tree was this result about? Measured before the first step and again
     // after the last, because a gate is routinely run beside worktrees that
@@ -3364,8 +3850,40 @@ fn run_gate() -> ExitCode {
     for (index, step) in GATE.iter().enumerate() {
         let line = describe(step);
         eprintln!("\n== [{}/{total}] {} ==", index + 2, step.name);
-        eprintln!("$ {line}");
+        // The api step prints its own line, with the baseline hash appended.
+        if step.name != "api" {
+            eprintln!("$ {line}");
+        }
         let step_started = Instant::now();
+
+        // The api step is not a bare `cargo` invocation: its last argument
+        // is read from a file and its verdict has a second input (git). One
+        // more branch here rather than a second launch site, so the failure
+        // that names no tree stays the one that could not launch cargo.
+        if step.name == "api" {
+            match run_api_step(&workspace, &cargo, step) {
+                Ok(line) => {
+                    eprintln!("{line}");
+                    eprintln!(
+                        "-- {} ok in {:.1}s --",
+                        step.name,
+                        step_started.elapsed().as_secs_f64()
+                    );
+                    continue;
+                }
+                Err(why) => {
+                    return fail(
+                        step.name,
+                        &format!(
+                            "{why}\nThis step proves: {}.{}",
+                            step.proves,
+                            tree_attribution(&workspace, before)
+                        ),
+                        1,
+                    );
+                }
+            }
+        }
 
         let mut command = Command::new(&cargo);
         command.args(step.args);
@@ -3515,6 +4033,7 @@ mod tests {
         x86_64: true,
         avx: true,
         mode32: true,
+        semver_checks: true,
     };
 
     #[test]
@@ -3620,12 +4139,32 @@ mod tests {
             x86_64: false,
             avx: false,
             mode32: false,
+            semver_checks: false,
         })
         .expect_err("nothing about this host can run the oracle");
         assert!(err.contains("not Windows"), "{err}");
         assert!(err.contains("not x86-64"), "{err}");
         assert!(err.contains("no AVX"), "{err}");
         assert!(err.contains("no compatibility mode"), "{err}");
+        assert!(err.contains("no cargo-semver-checks"), "{err}");
+    }
+
+    /// Wave 6: a host without `cargo-semver-checks` cannot run the `api`
+    /// step, and the answer is a refusal at the pre-flight naming the tool
+    /// and the install command — never a skipped step under a green run.
+    #[test]
+    fn a_host_without_semver_checks_is_refused_and_told_how_to_install_it() {
+        let err = preflight(HostFacts {
+            semver_checks: false,
+            ..CAPABLE
+        })
+        .expect_err("no cargo-semver-checks must not pass the gate's pre-flight");
+        assert!(err.contains("no cargo-semver-checks"), "{err}");
+        assert!(
+            err.contains("cargo install cargo-semver-checks --locked"),
+            "{err}"
+        );
+        assert!(err.contains("does not skip"), "{err}");
     }
 
     /// The gate's shape is the requirement, not an implementation detail, so it
@@ -3633,7 +4172,637 @@ mod tests {
     #[test]
     fn the_gate_runs_the_documented_steps_in_order() {
         let names: Vec<&str> = GATE.iter().map(|step| step.name).collect();
-        assert_eq!(names, vec!["fmt", "clippy", "clippy-no-pdb", "test"]);
+        assert_eq!(names, vec!["fmt", "clippy", "clippy-no-pdb", "test", "api"]);
+    }
+
+    /// The pass line's "all N steps" is `GATE.len() + 1` (the pre-flight),
+    /// and since wave 6 that is six. Pinned so the prose that quotes it —
+    /// CLAUDE.md, docs/VECTRE-HANDOFF.md section 5 — has a number to be held
+    /// to.
+    #[test]
+    fn the_gate_has_six_steps_counting_the_preflight() {
+        assert_eq!(GATE.len() + 1, 6);
+    }
+
+    /// The feature-configuration step builds the three shapes nothing else
+    /// does: no `pdb`, no `rayon`, and `serde` on.
+    #[test]
+    fn the_feature_step_builds_no_default_features_with_serde() {
+        let step = step("clippy-no-pdb");
+        assert!(
+            step.args.contains(&"--no-default-features"),
+            "{:?}",
+            step.args
+        );
+        let features = step
+            .args
+            .iter()
+            .position(|a| *a == "--features")
+            .map(|at| step.args[at + 1]);
+        assert_eq!(features, Some("serde"), "{:?}", step.args);
+    }
+
+    // -----------------------------------------------------------------
+    // The `api` step (wave 6, task 0)
+    // -----------------------------------------------------------------
+
+    /// The step is `cargo semver-checks check-release -p rdex --baseline-rev
+    /// <hash>`, the hash appended at run time from the baseline file.
+    #[test]
+    fn the_api_step_is_semver_checks_against_the_baseline_file() {
+        let api = step("api");
+        assert_eq!(api.args, &["semver-checks", "check-release"]);
+        assert_eq!(API_PACKAGES, &["rdex", "remu64"]);
+        assert!(api.env.is_empty());
+        assert_eq!(
+            GATE.last().map(|s| s.name),
+            Some("api"),
+            "the api step runs last: a broken API is a finding to read after the suite, not instead of it"
+        );
+    }
+
+    /// The baseline file in this tree parses and names a commit in this
+    /// repository's history — `--baseline-rev` on a hash git cannot check
+    /// out fails inside cargo-semver-checks with a message about cloning,
+    /// which is not the message anyone should have to decode.
+    #[test]
+    fn the_checked_in_baseline_names_an_ancestor_of_head() {
+        let workspace = workspace_root();
+        let baseline = read_semver_baseline(&workspace)
+            .unwrap_or_else(|why| panic!("{SEMVER_BASELINE_FILE}: {why}"));
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(&workspace)
+            .args(["merge-base", "--is-ancestor", &baseline, "HEAD"])
+            .status()
+            .expect("git runs");
+        assert!(
+            status.success(),
+            "{SEMVER_BASELINE_FILE} names {baseline}, which is not an ancestor of HEAD; the api step would compare against a commit this branch never had"
+        );
+    }
+
+    #[test]
+    fn a_baseline_file_is_one_hash_and_comments() {
+        assert_eq!(
+            parse_semver_baseline("# the baseline\ncf5178a2d02742de54a344aaf889362b04fc8eaf\n")
+                .unwrap(),
+            "cf5178a2d027",
+            "abbreviated to SEMVER_BASELINE_ABBREV digits for the command line"
+        );
+        assert_eq!(parse_semver_baseline("cf5178a\n").unwrap(), "cf5178a");
+        assert!(
+            parse_semver_baseline("# nothing\n")
+                .unwrap_err()
+                .contains("names no commit")
+        );
+        assert!(
+            parse_semver_baseline("main\n")
+                .unwrap_err()
+                .contains("not a git commit hash")
+        );
+        assert!(
+            parse_semver_baseline("cf51\n").is_err(),
+            "too short to be a hash"
+        );
+    }
+
+    #[test]
+    fn a_breaking_line_is_a_line_that_starts_with_the_word() {
+        assert!(message_has_breaking_line(
+            "rdex: re-type ModuleHit\n\nbreaking: ModuleHit gained a field; VectRE does not use it (grep on 2026-09-18)\n"
+        ));
+        assert!(message_has_breaking_line(
+            "  breaking: indented still counts\n"
+        ));
+        assert!(!message_has_breaking_line(
+            "this is not breaking: the word is mid-line\n"
+        ));
+        assert!(!message_has_breaking_line("nothing here\n"));
+    }
+
+    /// Every branch of the rule, from the two pure functions.
+    #[test]
+    fn the_api_verdict_is_green_when_compatible_or_declared_and_red_otherwise() {
+        let b = "cf5178a2d027";
+        let a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let c = "cccccccccccccccccccccccccccccccccccccccc";
+        let mv = |commit: &str, declared: bool| BaselineMove {
+            commit: commit.into(),
+            declared,
+        };
+        let no = BaselineMoved::No;
+        let declared_head = BaselineMoved::Committed(vec![mv(a, true)]);
+        let mixed = BaselineMoved::Committed(vec![mv(a, true), mv(c, false)]);
+
+        // git alone decides these two.
+        let in_tree = api_reference(b, &BaselineMoved::InWorkingTree, a).unwrap_err();
+        assert!(
+            in_tree.contains("modified in the working tree"),
+            "{in_tree}"
+        );
+        assert!(
+            in_tree.contains("Commit the move with a `breaking:` line"),
+            "{in_tree}"
+        );
+        let undeclared = api_reference(b, &mixed, c).unwrap_err();
+        assert!(
+            undeclared.contains("1 of the 2 commit(s)") && undeclared.contains(&c[..12]),
+            "{undeclared}"
+        );
+        assert!(
+            !undeclared.contains(&format!("{}, {}", &a[..12], &c[..12])),
+            "{undeclared}"
+        );
+
+        // The reference: the file when nothing moved or HEAD is the last
+        // mover; the last mover when HEAD is later than it (R1).
+        let plain = api_reference(b, &no, c).unwrap();
+        assert_eq!(
+            plain,
+            ApiReference::Baseline {
+                rev: b.into(),
+                movers: vec![]
+            }
+        );
+        let at_mover = api_reference(b, &declared_head, a).unwrap();
+        assert_eq!(
+            at_mover,
+            ApiReference::Baseline {
+                rev: b.into(),
+                movers: vec![a[..12].into()]
+            }
+        );
+        let after_mover = api_reference(b, &declared_head, c).unwrap();
+        assert_eq!(
+            after_mover,
+            ApiReference::LastMove {
+                rev: a[..12].into()
+            }
+        );
+
+        // Verdicts.
+        for reference in [&plain, &at_mover, &after_mover] {
+            assert!(api_verdict("rdex", SemverOutcome::Compatible, reference).is_ok());
+        }
+        let green = api_verdict("rdex", SemverOutcome::Breaking, &at_mover).unwrap();
+        assert!(
+            green.contains("declared")
+                && green.contains(&a[..12])
+                && green.contains("HEAD is the last"),
+            "{green}"
+        );
+        let broke = api_verdict("rdex", SemverOutcome::Breaking, &plain).unwrap_err();
+        assert!(
+            broke.contains(SEMVER_BASELINE_FILE) && broke.contains("did not move"),
+            "{broke}"
+        );
+        assert!(broke.contains("VECTRE-HANDOFF"), "{broke}");
+        let again = api_verdict("remu64", SemverOutcome::Breaking, &after_mover).unwrap_err();
+        assert!(
+            again.starts_with("remu64's public API breaks against"),
+            "{again}"
+        );
+        assert!(
+            again.contains(&a[..12]) && again.contains("second break after a declared one"),
+            "{again}"
+        );
+    }
+
+    /// The `Summary` line is the measurement; its absence is not a verdict.
+    #[test]
+    fn the_semver_summary_is_read_and_its_absence_is_no_measurement() {
+        assert_eq!(
+            parse_semver_summary(
+                "    Checked [0.06s] 196 checks\n     Summary no semver update required\n    Finished [63s] rdex\n"
+            ),
+            Ok(SemverOutcome::Compatible)
+        );
+        assert_eq!(
+            parse_semver_summary(
+                "--- failure function_missing ---\n     Summary semver requires new major version: 3 major and 0 minor checks failed\n"
+            ),
+            Ok(SemverOutcome::Breaking)
+        );
+        assert_eq!(
+            parse_semver_summary(
+                "     Summary semver requires new minor version: 0 major and 1 minor checks failed\n"
+            ),
+            Ok(SemverOutcome::Compatible)
+        );
+        let crash = parse_semver_summary(
+            "     Cloning deadbeefdead\nerror: failed to clone: revision not found\n",
+        )
+        .unwrap_err();
+        assert!(crash.contains("nothing was measured"), "{crash}");
+        assert!(crash.contains("no `Summary` line"), "{crash}");
+        let unknown = parse_semver_summary("     Summary something new\n").unwrap_err();
+        assert!(unknown.contains("nothing was measured"), "{unknown}");
+    }
+
+    #[test]
+    fn baseline_moves_are_parsed_from_the_log_records() {
+        assert_eq!(parse_baseline_moves(""), BaselineMoved::No);
+        let log = "abc1234abc1234abc1234abc1234abc1234abc12\0rdex: break ModuleHit\n\nbreaking: ModuleHit re-typed\n\x01\ndef5678def5678def5678def5678def5678def56\0docs: advance the baseline\n\x01\n";
+        assert_eq!(
+            parse_baseline_moves(log),
+            BaselineMoved::Committed(vec![
+                BaselineMove {
+                    commit: "abc1234abc1234abc1234abc1234abc1234abc12".into(),
+                    declared: true
+                },
+                BaselineMove {
+                    commit: "def5678def5678def5678def5678def5678def56".into(),
+                    declared: false
+                },
+            ])
+        );
+    }
+
+    /// Git on a scratch repository, both ways: a committed move without a
+    /// `breaking:` line is `Committed[undeclared]`, one with it is
+    /// `Committed[declared]`, an uncommitted edit is `InWorkingTree`, and the
+    /// commit that *created* the file is not a move.
+    #[test]
+    fn baseline_moved_reads_every_commit_that_modified_the_file_since_the_baseline() {
+        let repo = std::env::temp_dir().join(format!("rdex-baseline-moved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&repo);
+        std::fs::create_dir_all(repo.join("rdex")).expect("scratch repo");
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .output()
+                .expect("git runs");
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "t@t"]);
+        git(&["config", "user.name", "t"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        std::fs::write(repo.join("a.txt"), "a").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "base"]);
+        let base = git(&["rev-parse", "HEAD"]);
+        std::fs::write(repo.join(SEMVER_BASELINE_FILE), format!("{base}\n")).unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "create the baseline file"]);
+        assert_eq!(
+            baseline_moved(&repo, &base).unwrap(),
+            BaselineMoved::No,
+            "creating the file is not a move"
+        );
+        std::fs::write(
+            repo.join(SEMVER_BASELINE_FILE),
+            format!("{base}\n# edited\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            baseline_moved(&repo, &base).unwrap(),
+            BaselineMoved::InWorkingTree
+        );
+        git(&["commit", "-q", "-am", "move without the line"]);
+        let undeclared = git(&["rev-parse", "HEAD"]);
+        assert_eq!(
+            baseline_moved(&repo, &base).unwrap(),
+            BaselineMoved::Committed(vec![BaselineMove {
+                commit: undeclared.clone(),
+                declared: false
+            }])
+        );
+        std::fs::write(
+            repo.join(SEMVER_BASELINE_FILE),
+            format!("{base}\n# edited twice\n"),
+        )
+        .unwrap();
+        git(&[
+            "commit",
+            "-q",
+            "-am",
+            "rdex: break\n\nbreaking: X re-typed; VectRE does not use it",
+        ]);
+        let declared = git(&["rev-parse", "HEAD"]);
+        assert_eq!(
+            baseline_moved(&repo, &base).unwrap(),
+            BaselineMoved::Committed(vec![
+                BaselineMove {
+                    commit: undeclared,
+                    declared: false
+                },
+                BaselineMove {
+                    commit: declared,
+                    declared: true
+                },
+            ])
+        );
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// A detached scratch worktree of `HEAD` under the system temp directory,
+    /// named per process, removed on drop — assertion failures included, so a
+    /// red leaves no worktree registered in the repository and no hundreds of
+    /// megabytes in TEMP (fix round 2, R2). Under TEMP and not `target/`: a
+    /// worktree under a worktree under `target/` put `link.exe` past
+    /// MAX_PATH (measured, exit 1104).
+    struct ScratchWorktree {
+        workspace: PathBuf,
+        path: PathBuf,
+    }
+
+    impl ScratchWorktree {
+        fn of_head(workspace: &Path) -> ScratchWorktree {
+            let path =
+                std::env::temp_dir().join(format!("rdex-api-injection-{}", std::process::id()));
+            let scratch = ScratchWorktree {
+                workspace: workspace.to_path_buf(),
+                path,
+            };
+            scratch.discard();
+            let added = Command::new("git")
+                .arg("-C")
+                .arg(workspace)
+                .args(["worktree", "add", "--detach"])
+                .arg(&scratch.path)
+                .arg("HEAD")
+                .status()
+                .expect("git runs");
+            assert!(added.success(), "could not add the scratch worktree");
+            scratch
+        }
+
+        /// A directory left by an interrupted run is not a worktree git
+        /// knows, and `worktree add` refuses an existing directory: remove
+        /// both ways.
+        fn discard(&self) {
+            let _ = Command::new("git")
+                .arg("-C")
+                .arg(&self.workspace)
+                .args(["worktree", "remove", "--force"])
+                .arg(&self.path)
+                .status();
+            let _ = std::fs::remove_dir_all(&self.path);
+            let _ = Command::new("git")
+                .arg("-C")
+                .arg(&self.workspace)
+                .args(["worktree", "prune"])
+                .status();
+        }
+
+        fn git(&self, args: &[&str]) -> String {
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(&self.path)
+                .args(args)
+                .output()
+                .expect("git runs");
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        }
+
+        /// Apply `edits` to `rel`, each `from` required to be present once.
+        fn inject(&self, rel: &str, edits: &[(&str, &str)]) {
+            let path = self.path.join(rel);
+            let mut text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{rel}: {e}"));
+            for (from, to) in edits {
+                assert!(
+                    text.contains(from),
+                    "the injection site `{from}` moved in {rel}"
+                );
+                text = text.replacen(from, to, 1);
+            }
+            std::fs::write(&path, text).expect("inject");
+        }
+
+        /// Append a comment line to the baseline file (the hash it names
+        /// stays), so a commit "moves" it.
+        fn nudge_baseline(&self, note: &str) {
+            let path = self.path.join(SEMVER_BASELINE_FILE);
+            let text = std::fs::read_to_string(&path).expect("baseline file");
+            std::fs::write(&path, format!("{text}# {note}\n")).expect("move the baseline");
+        }
+
+        fn api(&self) -> (Result<String, String>, String) {
+            api_step_over_detailed(&self.path, &cargo_bin(), step("api").args, &["rdex"])
+        }
+    }
+
+    impl Drop for ScratchWorktree {
+        fn drop(&mut self) {
+            self.discard();
+        }
+    }
+
+    /// The step reds on real breaking changes, watched rather than
+    /// reasoned, through the same path the gate runs: a scratch worktree of
+    /// `HEAD` with three injections into `rdex` — `#[non_exhaustive]`
+    /// **added** to `PeExportTarget` (exhaustive in the baseline, matched
+    /// exhaustively by any consumer), `read_pe_exports_with_notes` made
+    /// private (and dropped from the crate-root re-export), and a parameter
+    /// added to `read_pe_load_config` (its two internal callers updated) —
+    /// every one an item the **baseline** has, which is what makes it a
+    /// break: the first draft injected into `rdex::demangle`, a module the
+    /// baseline does not have, and the tool rightly saw nothing missing.
+    /// Checked against the checked-in baseline by [`api_step_over`], which
+    /// must red naming the file and the rule while the tool names all three
+    /// lints. Then, in the same scratch, every branch of the rule in turn:
+    ///
+    /// 1. the break with an undeclared committed move → red naming the commit;
+    /// 2. the same commit amended with a `breaking:` line → green, declared;
+    /// 3. (R1) a compatible commit after the declared move → green against
+    ///    the move;
+    /// 4. (R1) a second, undeclared break after the declared move → red,
+    ///    "second break after a declared one";
+    /// 5. (R1) that break declared by a second move → green, two movers;
+    /// 6. (M1) a rev the tool cannot check out → "nothing was measured".
+    ///
+    /// The direction of the first injection matters and was measured the
+    /// wrong way first: the plan's rule-3 line said "remove
+    /// `#[non_exhaustive]` from an enum", and a scratch copy with it removed
+    /// from `DebugPayload` **passed** (`196 checks: 196 pass`) — correctly,
+    /// because removing the attribute only widens what a consumer may
+    /// write. Adding it is the break.
+    ///
+    /// Not `#[ignore]`d: six tool runs in the scratch's own `target/` (about
+    /// two and a half minutes on the reference host, measured), which is
+    /// what it costs for the one test that proves the api step can go red
+    /// to run every time the gate does. A test nobody runs is a discipline,
+    /// not a ratchet.
+    #[test]
+    fn the_api_step_reds_on_breaking_changes_in_a_scratch_copy() {
+        let scratch = ScratchWorktree::of_head(&workspace_root());
+        scratch.git(&["config", "user.email", "t@t"]);
+        scratch.git(&["config", "user.name", "t"]);
+        scratch.git(&["config", "commit.gpgsign", "false"]);
+
+        scratch.inject(
+            "rdex/src/pe_exports.rs",
+            &[
+                (
+                    "\npub enum PeExportTarget {",
+                    "\n#[non_exhaustive]\npub enum PeExportTarget {",
+                ),
+                (
+                    "pub fn read_pe_exports_with_notes(",
+                    "fn read_pe_exports_with_notes(",
+                ),
+            ],
+        );
+        scratch.inject(
+            "rdex/src/lib.rs",
+            &[("    read_pe_exports_with_notes,\n", "")],
+        );
+        scratch.inject(
+            "rdex/src/pe_load_config.rs",
+            &[
+                (
+                    "pub fn read_pe_load_config(image: &PeImage)",
+                    "pub fn read_pe_load_config(image: &PeImage, _lenient: bool)",
+                ),
+                (
+                    "read_pe_load_config(&image)",
+                    "read_pe_load_config(&image, false)",
+                ),
+            ],
+        );
+        scratch.inject(
+            "rdex/src/pe_process.rs",
+            &[(
+                "read_pe_load_config(image)",
+                "read_pe_load_config(image, false)",
+            )],
+        );
+
+        // Through the gate's own path, the tool's output captured so the
+        // lints can be quoted.
+        let (verdict, printed) = scratch.api();
+        let red = verdict.expect_err("the api step must red a tree with three breaking changes");
+        for lint in [
+            "enum_marked_non_exhaustive",
+            "function_missing",
+            "function_parameter_count_changed",
+        ] {
+            assert!(
+                printed.contains(lint),
+                "the tool must name `{lint}`:\n{printed}"
+            );
+        }
+        assert!(printed.contains("PeExportTarget"), "{printed}");
+        assert!(
+            red.contains("did not move") && red.contains(SEMVER_BASELINE_FILE),
+            "{red}"
+        );
+        eprintln!("api step red, as expected: {red}");
+
+        // 1. The same break with an undeclared committed move.
+        scratch.nudge_baseline("moved by the injection test");
+        scratch.git(&[
+            "commit",
+            "-q",
+            "-am",
+            "inject: move the baseline without the line",
+        ]);
+        let undeclared = scratch
+            .api()
+            .0
+            .expect_err("a break with an undeclared move is red");
+        assert!(undeclared.contains("no `breaking:` line"), "{undeclared}");
+        eprintln!("undeclared move, as expected: {undeclared}");
+
+        // 2. Amended with the line: declared.
+        scratch.git(&[
+            "commit",
+            "-q",
+            "--amend",
+            "-m",
+            "inject: move the baseline\n\nbreaking: PeExportTarget non-exhaustive, read_pe_exports_with_notes private, read_pe_load_config re-typed — an injection, VectRE uses none of it",
+        ]);
+        let declared = scratch
+            .api()
+            .0
+            .expect("a break every mover declares is green");
+        assert!(
+            declared.contains("declared") && declared.contains("HEAD is the last"),
+            "{declared}"
+        );
+        eprintln!("declared move, as expected: {declared}");
+        let first_move = scratch.git(&["rev-parse", "HEAD"]);
+
+        // 3. R1: a compatible commit after the declared move is green,
+        //    checked against the move rather than the file.
+        scratch.inject(
+            "rdex/src/lib.rs",
+            &[(
+                "//! `deny` rather than `forbid`",
+                "//! (an injected doc line)\n//! `deny` rather than `forbid`",
+            )],
+        );
+        scratch.git(&["commit", "-q", "-am", "inject: a doc line, compatible"]);
+        let compatible = scratch
+            .api()
+            .0
+            .expect("a compatible change after a declared move is green");
+        assert!(
+            compatible.contains("the last declared baseline move")
+                && compatible.contains(&first_move[..12]),
+            "{compatible}"
+        );
+        eprintln!("compatible change after the declared move, as expected: {compatible}");
+
+        // 4. R1: a second break after the declared move, undeclared: red.
+        scratch.inject(
+            "rdex/src/pe_imports.rs",
+            &[(
+                "\npub enum ThunkWidth {",
+                "\n#[non_exhaustive]\npub enum ThunkWidth {",
+            )],
+        );
+        scratch.git(&["commit", "-q", "-am", "inject: a second break, undeclared"]);
+        let (second, printed) = scratch.api();
+        let second = second.expect_err("a second break after a declared move must be red");
+        assert!(printed.contains("ThunkWidth"), "{printed}");
+        assert!(
+            second.contains("second break after a declared one")
+                && second.contains(&first_move[..12]),
+            "{second}"
+        );
+        eprintln!("undeclared second break, as expected: {second}");
+
+        // 5. R1: the second break declared by a second move: green, two movers.
+        scratch.nudge_baseline("moved again by the injection test");
+        scratch.git(&[
+            "commit",
+            "-q",
+            "-am",
+            "inject: declare the second break\n\nbreaking: ThunkWidth non-exhaustive — an injection",
+        ]);
+        let twice = scratch.api().0.expect("two declared moves are green");
+        assert!(
+            twice.contains("declared") && twice.contains(&first_move[..12]),
+            "{twice}"
+        );
+        eprintln!("second declared move, as expected: {twice}");
+
+        // 6. M1: a rev the tool cannot check out is a crash, not a verdict.
+        let crash = semver_check(
+            &scratch.path,
+            &cargo_bin(),
+            step("api").args,
+            "rdex",
+            "deadbeefdead",
+        )
+        .expect_err("a bad --baseline-rev must not produce a verdict");
+        assert!(crash.contains("nothing was measured"), "{crash}");
+        eprintln!("bad baseline rev, as expected: {crash}");
     }
 
     /// Look a step up by name rather than by index.

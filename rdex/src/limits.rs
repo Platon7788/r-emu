@@ -1,0 +1,387 @@
+//! The ceilings registry: every `MAX_*` this crate holds a reader to, in one
+//! place, each with the reason it has the value it has and the reader that
+//! enforces it.
+//!
+//! # Why a registry and not a constant beside each reader
+//!
+//! Wave 6, audit decision D7. A number read from a file or from guest memory
+//! is never an allocation size in this crate: each reader names its cap and
+//! refuses by name above it (item 25 of the consumer's request list). Until
+//! this module the caps were scattered — nineteen `MAX_*` across twelve files,
+//! `pe_image.rs` to `winapi/crt.rs` — and a ceilings census (Task 9)
+//! that wants to refuse a reader naming none has to be able to enumerate them.
+//! So they live here, and a unit test below walks `rdex/src` and refuses a
+//! `const MAX_*` declared anywhere else: the registry is complete by
+//! construction, not by memory.
+//!
+//! Every constant is re-exported from the path it had before this module
+//! existed (`rdex::pe_image::MAX_IMAGE_SIZE`, `rdex::MAX_EXPORT_ENTRIES`, …),
+//! so no caller moves. VectRE imports none of them (grep on 2026-09-18); the
+//! old paths are kept anyway, because a path that once worked and stops is
+//! the shape of change this crate has promised not to make.
+//!
+//! # What a ceiling is, and what it is not
+//!
+//! A ceiling bounds what a reader will *allocate or walk*; it is not a claim
+//! that a legitimate image never exceeds it. Every value below is set well
+//! above the largest real instance the oracles have seen, and each doc line
+//! names that instance, so a legitimate image that outgrows a cap is
+//! diagnosed in one line — the refusal names the constant and the number —
+//! rather than by an allocator abort. The two `MAX_USER_ADDRESS_*` constants
+//! are the exception: they are architectural bounds on an address, not
+//! allocation caps, and are here because the registry's rule is "every
+//! `MAX_*`", not "every allocation cap" — a rule with an exception list is a
+//! rule the next reader has to remember.
+
+/// The largest `SizeOfImage` [`PeImage::load`](crate::pe_image::PeImage::load)
+/// will allocate for: 1 GiB.
+///
+/// A PE's `SizeOfImage` is a `u32` the file chooses, and allocating it before
+/// checking anything is how a 4 GiB `Vec` gets requested by a 2 KiB file. The
+/// cap is generous — the largest image in `remu64-coverage`'s sample is
+/// `mshtml.dll` at about 25 MiB — and the refusal names the number.
+///
+/// Enforced by `pe_image.rs` (`PeImage::load_at`).
+pub const MAX_IMAGE_SIZE: u64 = 1 << 30;
+
+/// The largest exception directory the memory reader will allocate for:
+/// 16 MiB, which is 1,398,101 `RUNTIME_FUNCTION`s.
+///
+/// `SizeOfImage` bounds the directory to the image, and [`MAX_IMAGE_SIZE`]
+/// bounds the image to 1 GiB — which is still a 1 GiB `vec!` for a directory
+/// that fills a hostile image. The largest table in the four-module oracle
+/// sample (`esent.dll`) is under 200 KiB.
+///
+/// Enforced by `pe_exception.rs` (`mapped_exception_directory`,
+/// `read_pe_exception_directory_from_memory`).
+pub const MAX_EXCEPTION_DIRECTORY_SIZE: u32 = 16 << 20;
+
+/// The most name-table entries either export reader will read: 1,000,000.
+///
+/// The address table is bounded first by the ordinals — 16-bit, so above
+/// 65,536 entries it names ordinals no loader can look up and is refused on
+/// that ground, which is below this. This is the bound on the *allocation*
+/// for a name table the image size alone would let grow to a quarter of a
+/// gigabyte. `ntdll.dll`, the largest of the reference modules, has about
+/// 2,500 names; `Engine.dll` has 13,780.
+///
+/// Enforced by `pe_exports.rs` (`read_pe_exports_with_notes`,
+/// `read_pe_exports_from_memory_with_notes`).
+pub const MAX_EXPORT_ENTRIES: u32 = 1_000_000;
+
+/// The longest export or forwarder name either export reader will read, in
+/// bytes, NUL excluded: 4096.
+///
+/// The longest in the four reference DLLs is under 80 and `Engine.dll`'s
+/// longest is 194; a hostile image's name that never ends is refused at this
+/// many bytes naming the RVA rather than read to the end of the image.
+///
+/// Enforced by `pe_exports.rs` (the C-string reader both export readers
+/// share).
+pub const MAX_EXPORT_NAME_LENGTH: usize = 4096;
+
+/// The most relocation blocks the walk will read before calling the table
+/// malformed: `1 << 20`.
+///
+/// A block covers a 4 KiB page, so this many blocks is a 4 GiB image; the
+/// corpus oracle (`tests/loader_parity_oracle.rs`) records the largest count
+/// it saw.
+///
+/// Enforced by `pe_relocations.rs` (`relocation_blocks_of`).
+pub const MAX_RELOCATION_BLOCKS: u32 = 1 << 20;
+
+/// The most `IMAGE_DEBUG_DIRECTORY` entries the debug-directory reader will
+/// read: 64.
+///
+/// A modern linker emits between two and seven (`CODEVIEW`, `VC_FEATURE`,
+/// `POGO`, `ILTCG`, `MPX`, `REPRO`, `EX_DLLCHARACTERISTICS`); the four
+/// reference DLLs carry at most six. A directory declaring more is refused
+/// naming the count.
+///
+/// Enforced by `pe_debug.rs` (`read_pe_debug_directory`,
+/// `read_pe_debug_directory_from_memory`).
+pub const MAX_DEBUG_ENTRIES: usize = 64;
+
+/// The largest debug payload the debug-directory reader will allocate for:
+/// 64 KiB.
+///
+/// An `RSDS` record is 24 bytes and a path; a POGO table is one line per
+/// section. A payload declaring more is refused naming the size and the
+/// entry.
+///
+/// Enforced by `pe_debug.rs` (both debug-directory readers).
+pub const MAX_DEBUG_PAYLOAD_SIZE: u32 = 64 * 1024;
+
+/// The most TLS callbacks [`PeImage::tls_directory`](crate::pe_image::PeImage::tls_directory)
+/// will walk before calling the array malformed: 4096.
+///
+/// Real images have one or two; the CRT registers one. The array is
+/// NUL-terminated and lives in the image, so without a bound a hostile
+/// image whose array never ends is walked to the end of the image.
+///
+/// Enforced by `pe_image.rs` (`PeImage::tls_directory`).
+pub const MAX_TLS_CALLBACKS: usize = 4096;
+
+/// How many chained `UNWIND_INFO`s [`virtual_unwind`](crate::unwind::virtual_unwind)
+/// follows before calling the chain a loop: 32.
+///
+/// Every real chain is one or two long; thirty-two is the same bound the
+/// reader's callers in hardening wave 4 settled on for a walk over guest data
+/// that could point at itself.
+///
+/// Enforced by `unwind.rs` (`virtual_unwind`) and, for the static reader,
+/// `pe_exception.rs` (`chain_parent`'s callers).
+pub const MAX_CHAIN_DEPTH: usize = 32;
+
+/// The most `C_SCOPE_TABLE` records the `__C_specific_handler` shim will
+/// read out of a guest's handler data: 65,536.
+///
+/// A scope table's `Count` is a `u32` the guest image chooses; a real
+/// function has a handful of scopes. Above this the shim refuses the table
+/// naming the count rather than walking a hostile image's data to its end.
+///
+/// Enforced by `winapi/exceptions.rs` (the scope-table reader).
+pub const MAX_SCOPE_RECORDS: u32 = 0x1_0000;
+
+/// The most bytes a shim will read for a NUL-terminated guest string: 8 KiB.
+///
+/// `MAX_PATH` is 260 and the widest string a Win32 shim here reads is a
+/// module path; a guest string that never terminates is refused at this
+/// many bytes rather than read to the end of the mapped region.
+///
+/// Enforced by `winapi/mod.rs` (the guest C-string and wide-string readers).
+pub const MAX_GUEST_STRING_BYTES: usize = 0x2000;
+
+/// How many frames the `RtlUnwindEx` shim and the exception dispatcher walk
+/// before calling the walk a loop: 64.
+///
+/// The deepest chain the SEH oracle's stubs build is three; a guest unwinding
+/// through sixty-four frames without meeting its target is a guest whose
+/// target frame is not on the stack.
+///
+/// Enforced by `winapi/unwind.rs` (`RtlUnwindEx`) and `winapi/exceptions.rs`
+/// (the dispatcher's frame walk).
+pub const MAX_UNWIND_FRAMES: usize = 64;
+
+/// The most `EXCEPTION_REGISTRATION_RECORD`s the 32-bit dispatcher walks
+/// through the `FS:[0]` chain before calling it a loop the cycle check did
+/// not catch: 4096.
+///
+/// A chain of distinct records the guest never links to the end; a frame per
+/// `__try` at a realistic depth is a few dozen.
+///
+/// Enforced by `winapi/exceptions.rs` (the `FS:[0]` chain walker).
+pub const MAX_CHAIN_RECORDS: usize = 4096;
+
+/// How deep guest calls nest inside the dispatcher before the recursion is
+/// called a loop: 16.
+///
+/// A vectored handler that faults is dispatched to itself again, one depth
+/// deeper each time, sixteen times, and the seventeenth call is the refusal.
+/// The realistic depth of a `__try` inside a filter inside a handler is four.
+///
+/// Enforced by `winapi/exceptions.rs` (nested guest calls).
+pub const MAX_GUEST_CALL_DEPTH: usize = 16;
+
+/// The longest wide string the `wcscmp` shim will walk before deciding
+/// neither pointer is a string: 4096 UTF-16 units.
+///
+/// Generous next to anything a real comparison sees, and small enough that a
+/// bad pointer stops rather than walking the address space — the same bound,
+/// and the same argument, as the guest string readers'
+/// [`MAX_GUEST_STRING_BYTES`]. Left tighter than [`MAX_SCAN_UNITS`] because
+/// nothing has hit it and changing a bound nothing has hit is churn.
+///
+/// Enforced by `winapi/crt.rs` (`wcscmp`).
+pub const MAX_WIDE_COMPARE_UNITS: u64 = 0x1000;
+
+/// How far the CRT string shims (`strlen`, `wcslen`, `strncmp`, `memchr`
+/// and their siblings) will walk before deciding the pointer they were given
+/// is not a string: a mebi-unit.
+///
+/// Generous next to any string a decryption routine produces and small
+/// enough that a runaway pointer stops rather than walking the address space.
+///
+/// Enforced by `winapi/crt.rs` (every scanning shim).
+pub const MAX_SCAN_UNITS: u64 = 0x10_0000;
+
+/// How far the `VirtualQuery` shim will walk looking for the end of a free
+/// region: 64 MiB.
+///
+/// Bounds only the *free* case in practice, because a reservation's own
+/// extent bounds the others; see the divergence note at the head of
+/// `winapi/virtual_memory.rs`.
+///
+/// Enforced by `winapi/virtual_memory.rs` (`query`).
+pub const MAX_REGION_SCAN_BYTES: u64 = 0x0400_0000;
+
+/// Top of the low canonical half on x86-64 — the highest address a user-mode
+/// pointer can hold on the hardware this emulator models.
+///
+/// **Not an allocation cap**: an architectural bound the
+/// [`AddressSpaceLayout`](crate::address_space::AddressSpaceLayout) asserts
+/// every band it synthesises sits below. Here because the registry's rule is
+/// "every `MAX_*`".
+///
+/// Enforced by `address_space.rs` (the layout's construction).
+pub const MAX_USER_ADDRESS_64: u64 = 0x0000_7FFF_FFFF_FFFF;
+
+/// Highest address a 32-bit pointer can hold at all.
+///
+/// **Not an allocation cap**: the 32-bit layout is held to
+/// [`SHARED_USER_DATA_32`](crate::address_space::SHARED_USER_DATA_32), which
+/// is far stricter; this is the constant the *truncation* argument is
+/// actually about, and both are asserted.
+///
+/// Enforced by `address_space.rs` (the layout's construction).
+pub const MAX_USER_ADDRESS_32: u64 = 0xFFFF_FFFF;
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    /// Every `const MAX_*` declared under `rdex/src`, as `(file, name)`,
+    /// excluding this module.
+    fn max_constants_outside_the_registry() -> Vec<(String, String)> {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        walk(&src, &mut files);
+        let mut found = Vec::new();
+        for path in files {
+            if path.file_name().and_then(|n| n.to_str()) == Some("limits.rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).expect("a source file under rdex/src");
+            for line in text.lines() {
+                if let Some(name) = declared_max_constant(line) {
+                    let rel = path
+                        .strip_prefix(&src)
+                        .expect("under src")
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    found.push((rel, name.to_string()));
+                }
+            }
+        }
+        found
+    }
+
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("readable directory") {
+            let path = entry.expect("directory entry").path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    /// `const MAX_FOO: T = …;` with or without `pub`/`pub(…)` in front — the
+    /// name, or `None` for a line that declares no such constant. A `use` of
+    /// one, a re-export, and a mention in prose are not declarations.
+    fn declared_max_constant(line: &str) -> Option<&str> {
+        let mut rest = line.trim_start();
+        if let Some(after_pub) = rest.strip_prefix("pub") {
+            let after_pub = match after_pub.strip_prefix('(') {
+                Some(inside) => &inside[inside.find(')')? + 1..],
+                None => after_pub,
+            };
+            if !after_pub.starts_with(char::is_whitespace) {
+                return None;
+            }
+            rest = after_pub.trim_start();
+        }
+        let after = rest.strip_prefix("const ")?.trim_start();
+        if !after.starts_with("MAX_") {
+            return None;
+        }
+        let end = after
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(after.len());
+        Some(&after[..end])
+    }
+
+    /// The ratchet behind D7: a `MAX_*` declared beside its reader instead of
+    /// here is a ceiling the census cannot enumerate.
+    #[test]
+    fn every_max_constant_under_rdex_src_lives_in_the_registry() {
+        let outside = max_constants_outside_the_registry();
+        assert!(
+            outside.is_empty(),
+            "{} `const MAX_*` declaration(s) under rdex/src live outside limits.rs. Move each into rdex/src/limits.rs with a one-line reason and the reader that enforces it, and `pub use` it from the old path:\n{}",
+            outside.len(),
+            outside
+                .iter()
+                .map(|(file, name)| format!("  {file}: {name}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+    }
+
+    /// The detector reads a declaration, not a mention — otherwise every
+    /// `pub use limits::MAX_IMAGE_SIZE;` re-export would fail the ratchet.
+    #[test]
+    fn a_re_export_or_a_mention_is_not_a_declaration() {
+        assert_eq!(
+            declared_max_constant("pub const MAX_X: u32 = 1;"),
+            Some("MAX_X")
+        );
+        assert_eq!(
+            declared_max_constant("    pub(crate) const MAX_Y_2: usize = 2;"),
+            Some("MAX_Y_2")
+        );
+        assert_eq!(
+            declared_max_constant("const MAX_Z: u64 = 3;"),
+            Some("MAX_Z")
+        );
+        assert_eq!(declared_max_constant("pub use crate::limits::MAX_X;"), None);
+        assert_eq!(declared_max_constant("/// bounded by MAX_X above"), None);
+        assert_eq!(declared_max_constant("const MIN_X: u32 = 1;"), None);
+        assert_eq!(declared_max_constant("publicconst MAX_X: u32 = 1;"), None);
+    }
+
+    /// The registry is not empty and holds what the crate started with — a
+    /// walk that found no files would make the ratchet above pass for the
+    /// wrong reason.
+    #[test]
+    fn the_registry_holds_the_constants_this_crate_started_with() {
+        let text = include_str!("limits.rs");
+        for name in [
+            "MAX_IMAGE_SIZE",
+            "MAX_EXCEPTION_DIRECTORY_SIZE",
+            "MAX_EXPORT_ENTRIES",
+            "MAX_EXPORT_NAME_LENGTH",
+            "MAX_RELOCATION_BLOCKS",
+            "MAX_DEBUG_ENTRIES",
+            "MAX_DEBUG_PAYLOAD_SIZE",
+            "MAX_TLS_CALLBACKS",
+            "MAX_CHAIN_DEPTH",
+            "MAX_SCOPE_RECORDS",
+            "MAX_GUEST_STRING_BYTES",
+            "MAX_USER_ADDRESS_64",
+            "MAX_USER_ADDRESS_32",
+            "MAX_UNWIND_FRAMES",
+            "MAX_CHAIN_RECORDS",
+            "MAX_GUEST_CALL_DEPTH",
+            "MAX_WIDE_COMPARE_UNITS",
+            "MAX_SCAN_UNITS",
+            "MAX_REGION_SCAN_BYTES",
+        ] {
+            assert!(
+                text.lines().any(|l| declared_max_constant(l) == Some(name)),
+                "limits.rs no longer declares {name}"
+            );
+        }
+        let mut files = Vec::new();
+        walk(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut files,
+        );
+        assert!(
+            files.len() > 20,
+            "the walk saw only {} source files, so it is not walking rdex/src",
+            files.len()
+        );
+    }
+}

@@ -245,10 +245,9 @@ impl ContextPointers {
 }
 
 /// How many chained infos [`virtual_unwind`] follows before calling the
-/// chain a loop. Every real chain is one or two long; thirty-two is the
-/// same bound the reader's callers in wave 4 settled on for a walk over
-/// guest data that could point at itself.
-pub const MAX_CHAIN_DEPTH: usize = 32;
+/// chain a loop. Lives in the ceilings registry since wave 6 (D7);
+/// re-exported here because this is the path callers found it at.
+pub use crate::limits::MAX_CHAIN_DEPTH;
 
 /// Index of RSP in [`ThreadContext::gpr`].
 const GPR_RSP: usize = 4;

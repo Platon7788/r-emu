@@ -220,10 +220,9 @@ use super::{ApiCall, WinEnvState, loader};
 const RUNTIME_FUNCTION_SIZE: u64 = 12;
 
 /// How many frames `RtlUnwindEx` and the exception dispatcher walk before
-/// calling the walk a loop. The deepest chain the oracle's stubs build is
-/// three; a guest unwinding through sixty-four frames without meeting its
-/// target is a guest whose target frame is not on the stack.
-pub const MAX_UNWIND_FRAMES: usize = 64;
+/// calling the walk a loop. Lives in the ceilings registry since wave 6
+/// (D7); re-exported here.
+pub use crate::limits::MAX_UNWIND_FRAMES;
 
 /// `KNONVOLATILE_CONTEXT_POINTERS.IntegerContext[0]`: the sixteen
 /// `FloatingContext` pointers come first, eight bytes each.

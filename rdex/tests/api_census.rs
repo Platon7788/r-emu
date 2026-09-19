@@ -772,12 +772,13 @@ const POPULATION_FLOOR: usize = 185;
 /// task 1 (`unwind_test`, `virtual_unwind_host_oracle`); 39 since wave 5
 /// task 3 (`seh_host_oracle`); 41 since wave 5 tasks 6 and 7, merged
 /// the same day (`seh32_host_oracle`, `pe_debug_test` — each task measured 40
-/// alone, the union is what main runs); **44** since wave 5 task 8
+/// alone, the union is what main runs); 44 since wave 5 task 8
 /// (2026-09-18: `loader_parity_oracle`, `pe_relocations_test`,
-/// `pe_parsers_never_panic`); the number is the printout's "measured by
-/// re-running N sibling test binaries" in the same change, and the two
-/// numbers are meant to be read together.
-const BINARY_FLOOR: usize = 44;
+/// `pe_parsers_never_panic`); **46** since wave 6 task 0 (2026-09-19:
+/// `cxx_fixture_test`, `demangle_host_oracle`); the number is the
+/// printout's "measured by re-running N sibling test binaries" in the same
+/// change, and the two numbers are meant to be read together.
+const BINARY_FLOOR: usize = 46;
 
 /// The ceiling on registered APIs that **no** counted test binary calls.
 ///
@@ -1062,7 +1063,16 @@ fn every_strict_gate_reads_its_own_variable_name() {
     // `GetProcAddress` over every DLL the host loads from `System32` and
     // `SysWOW64` (through an i686 child) and `RDEX_PE_CORPUS`, plus fifteen
     // leniency fixtures measured at both widths through children of both
-    // widths.
+    // widths. **Twenty-two since wave 6 task 0 (2026-09-19):**
+    // `RDEX_REQUIRE_CXX_FIXTURES` (a `const` in `cxx_fixture_test.rs`), the
+    // gate of the C/C++ fixture builder — four checked-in sources compiled
+    // at test time by this host's `cl.exe` (x64 and x86) and clang, each
+    // DLL loaded through `PeImage::load` and its PDB through the
+    // symbolizer — and `RDEX_REQUIRE_DEMANGLE_ORACLE` (a `const` in
+    // `demangle_host_oracle.rs`), the gate of the three canonical demangler
+    // crates behind `rdex::demangle` held to `UnDecorateSymbolName` on 1,198
+    // type descriptors, to the fixtures' sources, and to a measured record
+    // of what dbghelp does with a Rust name (nothing, on this host).
     let mut summary: Vec<String> = found
         .iter()
         .map(|(name, files)| {
@@ -1079,8 +1089,8 @@ fn every_strict_gate_reads_its_own_variable_name() {
     ));
     assert_eq!(
         found.len(),
-        20,
-        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 20. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
+        22,
+        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 22. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
 {}",
         found.len(),
         summary.join("\n")

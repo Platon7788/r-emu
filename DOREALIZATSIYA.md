@@ -184,11 +184,21 @@ cargo build --workspace
 cargo test  --workspace          # долго; для узкой работы — -p remu64 / -p rdex / -p xtask
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all
-cargo xtask gate                 # fmt + clippy + clippy-no-pdb + test с ORACLE_STRICT_ENV
+cargo xtask gate                 # preflight + fmt + clippy + clippy-no-pdb(+serde) + test с ORACLE_STRICT_ENV + api (semver-checks: rdex и remu64) — 6 шагов
 cargo test -p remu64 --test differential census -- --nocapture
 cargo xtask coverage             # другой знаменатель; не путать с census; не обязан каждый коммит
 cargo xtask bench                # не шаг gate; idle host; при изменении remu64/src — см. perf.recorded / engine-digest
+cargo bench -p rdex --bench readers   # не шаг gate; rdex/benches/readers.recorded — датированные абсолюты (волна 6 T0, D4)
+cargo deny check licenses advisories   # лицензии и RUSTSEC по `deny.toml` (волна 6 T0); не шаг gate
 ```
+
+Тест `the_api_step_reds_on_breaking_changes_in_a_scratch_copy` (`cargo test -p xtask`, ~80 s) — три инъекции
+breaking-изменений в scratch-worktree → api-шаг красный, объявленный сдвиг baseline → зелёный, плохой
+`--baseline-rev` → «nothing was measured»; не `#[ignore]`, гоняется каждым gate.
+
+Ночные job'ы (без агентов, не шаги gate): `cargo xtask mutants` (T4 — мутации 15 дешёвых файлов);
+`cargo fuzz` (D12, волна 6 Task 9 — `rdex/fuzz`, libFuzzer на nightly, каждый минимизированный
+краш коммитится в `rdex/tests/corpus/<reader>/`; крейт появится в Task 9).
 
 Хост: **Windows x86-64 + AVX**; для Mode32 — compatibility segment (preflight gate это проверяет). На другой машине не имитировать зелёный gate.
 
@@ -235,7 +245,7 @@ Hooks: `.githooks/`; `git config core.hooksPath .githooks` если ещё не.
 (ниже агент добавляет записи)
 
 ### 2026-09-17
-- commit(s): `9f1b6d1` (H1+H2: CLAIMS.md/hardening.md переписаны — в исходниках были съедены все бэктики PowerShell-строкой, ``→перенос строки, `	`→TAB; test-summary в gate, один launch-site), `21d33dd` (rdex: баг `read_pe_exports` — любой экспорт с RVA выше директории читался как forwarder; три «теста, которые не могут упасть» из PE-коммитов другого агента заменены fixture-кейсами: delay-load blob обеих ширин, export blob, zero-size import directory), `ebee23c` (H3: шапки 10 оракулов rdex), далее H4 (см. ниже).
+- commit(s): `9f1b6d1` (H1+H2: CLAIMS.md/hardening.md переписаны — в исходниках были съедены все бэктики PowerShell-строкой, `\r`→перенос строки, `	`→TAB; test-summary в gate, один launch-site), `21d33dd` (rdex: баг `read_pe_exports` — любой экспорт с RVA выше директории читался как forwarder; три «теста, которые не могут упасть» из PE-коммитов другого агента заменены fixture-кейсами: delay-load blob обеих ширин, export blob, zero-size import directory), `ebee23c` (H3: шапки 10 оракулов rdex), далее H4 (см. ниже).
 - census CODE32 before → after: 562 covered / 1575 uncovered (1564 twin, **11 residue**) / 130 exempt → **577 / 1558 (все twin) / 0 residue / 132 exempt**. CODE64 без изменений: 2283 / 0 / 135.
 - H4: `remu64/tests/differential/mode32_residue.rs` — 9 строк остатка прогнаны в режиме (UD2/IRETD/IRETW faulting; LDMXCSR; XSAVE/XSAVEC/XRSTOR; EVEX Vpcmpeqb k1 ×2), `Sgdt_m1632_16`/`Sidt_m1632_16` — в exemption хост-состояния. **Два бага движка**: вне 64-bit режима XSAVE-семейство и FXSAVE/FXRSTOR писали/восстанавливали XMM8–15 (железо не трогает эти байты) — twin-правило этого структурно не видит (сравнивает remu64 с remu64). Исправлено в `system.rs`/`x87.rs`, закреплено оракулом. Все floors census подняты/опущены на замер, `perf.recorded` re-digested с `note:`.
 - gate: `cargo test -p remu64` 1751 passed / 0 failed (127 бинарей, strict env), `cargo test -p rdex` зелёный, clippy `-D warnings` чист, `cargo test -p xtask` 105. Полный `cargo xtask gate` — на push через hook.

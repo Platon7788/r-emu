@@ -390,3 +390,59 @@ remu64/rdex are path-deps; after bumping the path, run
 `RDEX_REQUIRE_MINIDUMP_ORACLE=1 cargo test -p rdex --test minidump_host_oracle`
 (x86-64 Windows with AVX only — the oracle JITs on the host). The full gate is
 `cargo xtask gate` in the remu64 checkout (~11–22 min; it is the pre-push hook).
+
+Since wave 6 task 0 the gate has **six** steps — `preflight`, `fmt`, `clippy`,
+`clippy-no-pdb` (now also `--no-default-features --features serde`: no `pdb`,
+no `rayon`, `serde` on), `test` with every strict variable, and **`api`** — and
+its pass line says `all 6 steps passed`.
+
+**The `api` step is the contract this document describes, checked by a tool.**
+`cargo semver-checks check-release -p rdex --baseline-rev <hash>` compares
+rdex's public API with the commit named in `rdex/semver-baseline.rev` (one
+hash, one line; the crates are `publish = false`, so a commit is the baseline
+rather than a crates.io release). The **reference** the check runs against is
+the later of the file's hash and the last commit in `<baseline>..HEAD` that
+modified the file — the last declared move — so a declared break at commit A
+does not shield an undeclared one after it. The rule the step enforces:
+
+- **the file is modified in the working tree** → red before the tool runs:
+  no commit message vouches for an uncommitted move, and the pre-push hook
+  runs against the working tree. Commit the move with the line, then re-run;
+- **a commit that moved the file without a line starting `breaking:`** →
+  red before the tool runs, naming the commit;
+- **no breaking change against the reference** (the tool's `Summary` line
+  says `no semver update required`) → green;
+- **a breaking change against the file's hash, and HEAD is the last of the
+  declared movers** (the way wave 5 task 7 declared `ModuleHit`) → green,
+  the break is declared, the movers named;
+- **a breaking change against the file's hash and no move at all** → red,
+  naming the file and this rule;
+- **a breaking change against the last declared move** (HEAD is later than
+  it) → red: a second break after a declared one, undeclared — move the file
+  again with a `breaking:` line, or keep the API;
+- **the tool did not finish** (no `Summary` line — a rev it cannot check out,
+  a rustdoc it cannot build, a rustdoc JSON format it does not know) → red
+  saying "nothing was measured", never a verdict either way.
+
+The commit that *creates* the file is not a move (`--diff-filter=M`). Both
+`rdex` and `remu64` are checked (VectRE consumes `remu64::{Engine, Register,
+Permission, EngineMode, Flags}` and `remu64::memory::*` too). So a change that
+must break the API moves `rdex/semver-baseline.rev` in the same commit (to its
+parent — a commit cannot name itself; nothing else is needed afterwards: the
+step's reference is the later of the file's hash and the last commit that moved
+the file, so every commit after a declared break is checked against that break,
+and any modification of the file counts as a move and must carry the line)
+and says `breaking: <what> — VectRE does not use it (grep on <date>)`
+in its message. Anything else keeps the old item and adds the new one beside it
+(§1's rule). The step needs `cargo-semver-checks` installed (`cargo install
+cargo-semver-checks --locked`; 0.50.0 on 2026-09-19) and the pre-flight refuses
+to start the gate without it — the step never skips. The step's own test
+(`the_api_step_reds_on_breaking_changes_in_a_scratch_copy`, in every
+`cargo test -p xtask`, about two minutes) injects three breaks into a scratch
+copy and watches every branch above go the way this section says — the
+undeclared and the declared move, a compatible change after the declared
+move, a second undeclared break after it, that break declared by a second
+move, and a rev the tool cannot check out.
+
+What VectRE gets from this: every name in §1 that rdex re-types or removes
+without a `breaking:` line fails rdex's own push, before VectRE's build does.

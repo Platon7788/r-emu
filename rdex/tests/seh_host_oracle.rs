@@ -548,6 +548,15 @@ mod oracle {
     /// Run `function(0, 0, 0, 0)` natively, with the thunk pointing at
     /// `ntdll`'s `__C_specific_handler`.
     fn run_host(module: &SynthModule, arena: &Arena, function: u64) -> u64 {
+        // Under the process-wide handler lock: a host run that raises is
+        // dispatched through whatever vectored handler another test thread
+        // has registered at that moment, and a `CONTINUE_EXECUTION` from
+        // that handler swallows this run's exception (measured: the frame-
+        // handler noncontinuable case saw `["after RaiseException"]` for
+        // `["filter(inner)", "filter(outer)", "landing"]`, 10 of 40 rounds
+        // with only the registrations locked). Re-entrant, so a run inside
+        // `with_host_vectored` takes nothing new.
+        let _one_at_a_time = host_handlers_lock();
         module.host_handler(arena);
         // SAFETY: the function is complete machine code with registered
         // unwind data, its fault is dispatched to handlers in the same
@@ -565,8 +574,59 @@ mod oracle {
         guest.run(function, [0, 0, 0, 0])
     }
 
+    /// One host-side handler registration at a time across this binary's
+    /// test threads. A vectored handler and the unhandled-exception filter
+    /// are **process-wide**, and `cargo test` runs these cases on parallel
+    /// threads: with two vectored cases in flight at once, each handler
+    /// saw the *other* thread's exception and logged a second `veh` into
+    /// its own arena — `["veh", "after RaiseException", "veh"]` against the
+    /// expected two, red on 2 of 4 full-gate runs on 2026-09-19 (wave 6
+    /// task 0's gate), and 18 of 40 rounds of the two `continuing` cases on
+    /// four threads once provoked on purpose. Every host run, and every
+    /// registration around one, happens under this lock, so what a handler
+    /// sees is its own thread's exceptions. Re-entrant per thread through
+    /// [`host_handlers_lock`]: the two-handler cases nest one registration
+    /// inside another on the same thread, and every run sits inside its
+    /// registration.
+    static HOST_HANDLERS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    thread_local! {
+        /// How deep this thread is inside [`host_handlers_lock`]; only the
+        /// outermost level holds [`HOST_HANDLERS`].
+        static HOST_HANDLERS_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// The process-wide handler lock, taken once per thread: the outermost
+    /// caller locks, nested callers on the same thread pass, and the guard
+    /// releases when the outermost one drops.
+    struct HostHandlersGuard {
+        outer: Option<std::sync::MutexGuard<'static, ()>>,
+    }
+
+    fn host_handlers_lock() -> HostHandlersGuard {
+        let depth = HOST_HANDLERS_DEPTH.with(|d| {
+            let depth = d.get();
+            d.set(depth + 1);
+            depth
+        });
+        let outer = (depth == 0).then(|| {
+            HOST_HANDLERS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        });
+        HostHandlersGuard { outer }
+    }
+
+    impl Drop for HostHandlersGuard {
+        fn drop(&mut self) {
+            HOST_HANDLERS_DEPTH.with(|d| d.set(d.get() - 1));
+            self.outer.take();
+        }
+    }
+
     /// Register a vectored handler on the host for the duration of `run`.
     fn with_host_vectored<T>(first: bool, handler: u64, run: impl FnOnce() -> T) -> T {
+        let _one_at_a_time = host_handlers_lock();
         // SAFETY: the handler is a leaf in the arena with the documented
         // signature, and is removed before the arena could go away (it
         // never does).
@@ -1663,6 +1723,7 @@ mod oracle {
         let module = builder.finish(thunk_rva, slot);
 
         module.clear_results(&arena, &mut guest);
+        let one_at_a_time = host_handlers_lock();
         // SAFETY: the filter is a leaf in the arena with the documented
         // signature; the previous filter is restored right after.
         let previous = unsafe {
@@ -1674,6 +1735,7 @@ mod oracle {
         let host_value = run_host(&module, &arena, function);
         // SAFETY: restoring what was there.
         unsafe { win32::SetUnhandledExceptionFilter(previous) };
+        drop(one_at_a_time);
         let theirs = module.host_results(&arena);
         assert_eq!(
             theirs.log_names(),
@@ -2220,6 +2282,7 @@ mod oracle {
         let module = builder.finish(thunk_rva, slot);
 
         module.clear_results(&arena, &mut guest);
+        let one_at_a_time = host_handlers_lock();
         // SAFETY: the filter is a leaf in the arena with the documented
         // signature; the previous filter is restored right after.
         let previous = unsafe {
@@ -2231,6 +2294,7 @@ mod oracle {
         let host_value = run_host(&module, &arena, function);
         // SAFETY: restoring what was there.
         unsafe { win32::SetUnhandledExceptionFilter(previous) };
+        drop(one_at_a_time);
         let theirs = module.host_results(&arena);
         assert_eq!(
             theirs.log_names(),

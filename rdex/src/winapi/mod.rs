@@ -360,10 +360,9 @@ struct Trap {
     callee_pop: u64,
 }
 
-/// The longest string an API will read out of guest memory before deciding the
-/// pointer is not a string at all. Generous next to `MAX_PATH`, small enough
-/// that a bad pointer fails fast instead of walking the address space.
-const MAX_GUEST_STRING_BYTES: usize = 0x2000;
+// The longest string an API will read out of guest memory before deciding the
+// pointer is not a string at all. See the ceilings registry.
+use crate::limits::MAX_GUEST_STRING_BYTES;
 
 /// The mutable world an API handler acts on, minus the handlers themselves.
 ///

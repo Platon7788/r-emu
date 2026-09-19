@@ -62,8 +62,10 @@ pub const SHARED_USER_DATA_32: u64 = 0x7FFE_0000;
 pub const TYPICAL_IMAGE_BASE_32: u64 = 0x0040_0000;
 
 /// Top of the low canonical half on x86-64 — the highest address a user-mode
-/// pointer can hold on the hardware this emulator models.
-pub const MAX_USER_ADDRESS_64: u64 = 0x0000_7FFF_FFFF_FFFF;
+/// pointer can hold on the hardware this emulator models. Lives in the
+/// ceilings registry since wave 6 (D7); re-exported here because this is the
+/// path callers found it at.
+pub use crate::limits::MAX_USER_ADDRESS_64;
 
 /// Where a call made by this crate returns to in a 64-bit guest: the
 /// non-canonical address `FunctionExecutor` has used since before this layout
@@ -76,8 +78,9 @@ pub const RETURN_SENTINEL_32: u64 = 0xFFFF_F000;
 
 /// Highest address a 32-bit pointer can hold at all. The 32-bit layout is held
 /// to [`SHARED_USER_DATA_32`], which is far stricter; this is the constant the
-/// *truncation* argument is actually about, and both are asserted.
-pub const MAX_USER_ADDRESS_32: u64 = 0xFFFF_FFFF;
+/// *truncation* argument is actually about, and both are asserted. Lives in
+/// the ceilings registry since wave 6 (D7); re-exported here.
+pub use crate::limits::MAX_USER_ADDRESS_32;
 
 // ---------------------------------------------------------------------------
 // The 32-bit band.

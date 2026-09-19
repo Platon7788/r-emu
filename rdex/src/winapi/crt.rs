@@ -231,10 +231,9 @@ pub fn compare(engine: &GuestEngine, left: u64, right: u64, count: u64) -> Resul
 }
 
 /// The longest wide string `wcscmp` will walk before deciding neither pointer
-/// is a string. Generous next to anything a real comparison sees, and small
-/// enough that a bad pointer stops rather than walking the address space —
-/// the same bound, and the same argument, as `ApiCall::read_wide_string`.
-pub const MAX_WIDE_COMPARE_UNITS: u64 = 0x1000;
+/// is a string. Lives in the ceilings registry since wave 6 (D7); re-exported
+/// here.
+pub use crate::limits::MAX_WIDE_COMPARE_UNITS;
 
 /// Compare two NUL-terminated UTF-16 strings, unsigned by code unit,
 /// normalised to -1 / 0 / 1.
@@ -510,14 +509,9 @@ pub fn lock_locales(_call: &mut ApiCall<'_>) -> Result<u64> {
 // ---------------------------------------------------------------------------
 
 /// How far any of the scanning functions below will walk before deciding the
-/// pointer it was given is not a string.
-///
-/// A megabyte, which is generous next to any string a decryption routine
-/// produces and small enough that a runaway pointer stops rather than walking
-/// the address space. `wcscmp`'s older, tighter [`MAX_WIDE_COMPARE_UNITS`] is
-/// left as it is: it was chosen for the same reason and changing a bound that
-/// nothing has hit is churn.
-pub const MAX_SCAN_UNITS: u64 = 0x10_0000;
+/// pointer it was given is not a string. Lives in the ceilings registry since
+/// wave 6 (D7); re-exported here.
+pub use crate::limits::MAX_SCAN_UNITS;
 
 /// The case fold `_stricmp` and `_wcsicmp` apply, measured one code point at a
 /// time on the host: **`A`-`Z` only, and downward**.

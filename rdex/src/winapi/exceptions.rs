@@ -401,16 +401,15 @@ const REGISTRATION_HANDLER: u64 = 0x04;
 pub const EXCEPTION_CHAIN_END: u64 = 0xFFFF_FFFF;
 
 /// The most `EXCEPTION_REGISTRATION_RECORD`s a chain is walked through
-/// before it is called a loop that the cycle check did not catch (a chain
-/// of distinct records the guest never links to the end): a frame per
-/// `__try` at a realistic depth is a few dozen.
-pub const MAX_CHAIN_RECORDS: usize = 4096;
+/// before it is called a loop that the cycle check did not catch. Lives in
+/// the ceilings registry since wave 6 (D7); re-exported here.
+pub use crate::limits::MAX_CHAIN_RECORDS;
 
 /// `sizeof(SCOPE_TABLE_AMD64::ScopeRecord[0])`: four RVAs.
 const SCOPE_RECORD_SIZE: u64 = 16;
-/// The most scopes a table is read with; a count above it is a table nobody
-/// compiled (MSVC emits one record per `__try`).
-const MAX_SCOPE_RECORDS: u32 = 0x1_0000;
+// The most scopes a table is read with; a count above it is a table nobody
+// compiled (MSVC emits one record per `__try`). See the ceilings registry.
+use crate::limits::MAX_SCOPE_RECORDS;
 
 /// The shadow space a Win64 caller reserves for its callee.
 const SHADOW_SPACE: u64 = 0x20;
@@ -426,11 +425,8 @@ const DISPATCH_GAP: u64 = 0x100;
 // ---------------------------------------------------------------------------
 
 /// How deep guest calls nest before the dispatcher calls the recursion a
-/// loop: a vectored handler that faults is dispatched to itself again, one
-/// depth deeper each time, sixteen times, and the seventeenth call is the
-/// refusal. The
-/// realistic depth of a `__try` inside a filter inside a handler is four.
-pub const MAX_GUEST_CALL_DEPTH: usize = 16;
+/// loop. Lives in the ceilings registry since wave 6 (D7); re-exported here.
+pub use crate::limits::MAX_GUEST_CALL_DEPTH;
 
 /// The return address a nested guest call at depth `depth` (one and up) is
 /// given: non-canonical, never mapped, and distinct per depth and from the

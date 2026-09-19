@@ -1,0 +1,46 @@
+# `cargo deny check licenses advisories` — wave 6 task 0 (2026-09-19).
+#
+# Written the day the three demangler crates joined the graph, because cargo-deny
+# 0.20 with no configuration allows *no* license and rejects the workspace's own
+# `MIT OR Apache-2.0` along with everything else. Every entry below names the
+# first crate that needed it on that day, so a future rejection is an argument
+# about one line rather than a re-audit of the list. An `OR` expression is
+# satisfied by any allowed member; an `AND` needs all of them.
+
+[licenses]
+allow = [
+    # The workspace itself, and 150-odd crates of the ecosystem.
+    "MIT",
+    "Apache-2.0",
+    # `ryu` (Apache-2.0 OR BSL-1.0): the BSL side, in case the Apache side is
+    # ever dropped by the crate.
+    "BSL-1.0",
+    # `encoding_rs` is `(Apache-2.0 OR MIT) AND BSD-3-Clause` — the BSD half is
+    # required, not an alternative.
+    "BSD-3-Clause",
+    # `unicode-ident` is `(MIT OR Apache-2.0) AND Unicode-3.0`, same shape.
+    "Unicode-3.0",
+    # `memchr`, `walkdir`, `same-file`, `winapi-util`: `Unlicense OR MIT`; the
+    # MIT side would do, listed so the choice is visible.
+    "Unlicense",
+    # `msvc-demangler` (wave 6, D1) is `MIT/NCSA`: LLVM's demangler ported, under
+    # the University of Illinois/NCSA licence LLVM used before its Apache-2.0
+    # relicense. The MIT side would do too.
+    "NCSA",
+    # `colored` (rdex's CLI) is MPL-2.0 — file-level copyleft, which a dependency
+    # used unmodified does not propagate.
+    "MPL-2.0",
+    # `notify` (remu64-tui) is CC0-1.0.
+    "CC0-1.0",
+    # `inotify`, `inotify-sys` (notify's Linux backend, in the lock for every
+    # target) are ISC.
+    "ISC",
+    # `file-id` (notify's) is Zlib.
+    "Zlib",
+]
+
+[advisories]
+# The default database and policy: any RUSTSEC advisory against a crate in the
+# lock is a failure. Nothing is ignored; the day one needs to be, its id and the
+# reason go here.
+ignore = []

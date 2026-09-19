@@ -102,15 +102,10 @@ pub const MACHINE_I386: u16 = 0x14c;
 /// last sector (measured, see `PeImage::load` and `PE1011`).
 pub const RAW_DATA_SECTOR: u32 = 512;
 
-/// The largest `SizeOfImage` this loader will allocate for.
-///
-/// A PE's `SizeOfImage` is a `u32` the file chooses, and allocating it before
-/// checking anything is how a 4 GiB `Vec` gets requested by a 2 KiB file. The
-/// cap is generous — the largest image in `remu64-coverage`'s sample is
-/// `mshtml.dll` at about 25 MiB — and the refusal names the number, so a
-/// legitimate image that outgrows it can be diagnosed in one line rather than
-/// by an allocator abort.
-pub const MAX_IMAGE_SIZE: u64 = 1 << 30;
+/// The largest `SizeOfImage` this loader will allocate for. Lives in the
+/// ceilings registry since wave 6 (D7); re-exported here because this is the
+/// path callers found it at.
+pub use crate::limits::MAX_IMAGE_SIZE;
 
 /// One section as it was mapped.
 #[derive(Clone, Debug)]
@@ -1119,9 +1114,9 @@ impl PeImage {
     }
 }
 
-/// The most TLS callbacks [`PeImage::tls_directory`] will walk before calling
-/// the array malformed. Real images have one or two; the CRT registers one.
-const MAX_TLS_CALLBACKS: usize = 4096;
+// The most TLS callbacks `PeImage::tls_directory` will walk before calling
+// the array malformed — see the ceilings registry.
+use crate::limits::MAX_TLS_CALLBACKS;
 
 /// An image's TLS directory, read at the image's own pointer width.
 ///

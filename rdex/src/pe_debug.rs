@@ -50,17 +50,11 @@ use crate::pe_image::{PeImage, directory_slot, mapped_headers};
 /// `sizeof(IMAGE_DEBUG_DIRECTORY)`.
 const DEBUG_DIRECTORY_ENTRY_SIZE: usize = 28;
 
-/// The most `IMAGE_DEBUG_DIRECTORY` entries a reader will read. A modern
-/// linker emits between two and seven (`CODEVIEW`, `VC_FEATURE`, `POGO`,
-/// `ILTCG`, `MPX`, `REPRO`, `EX_DLLCHARACTERISTICS`); the four reference
-/// DLLs carry at most six. A directory declaring more is refused naming the
-/// count.
-pub const MAX_DEBUG_ENTRIES: usize = 64;
-
-/// The largest debug payload a reader will allocate for: 64 KiB. An `RSDS`
-/// record is 24 bytes and a path; a POGO table is one line per section. A
-/// payload declaring more is refused naming the size and the entry.
-pub const MAX_DEBUG_PAYLOAD_SIZE: u32 = 64 * 1024;
+/// The most `IMAGE_DEBUG_DIRECTORY` entries a reader will read, and the
+/// largest payload it will allocate for. Both live in the ceilings registry
+/// since wave 6 (D7); re-exported here because this is the path callers
+/// found them at.
+pub use crate::limits::{MAX_DEBUG_ENTRIES, MAX_DEBUG_PAYLOAD_SIZE};
 
 /// `IMAGE_DEBUG_TYPE_CODEVIEW`.
 pub const IMAGE_DEBUG_TYPE_CODEVIEW: u32 = 2;

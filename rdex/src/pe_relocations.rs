@@ -35,9 +35,9 @@ use crate::pe_load_note::LoadNote;
 const BLOCK_HEADER_SIZE: u32 = 8;
 
 /// The most relocation blocks the walk will read before calling the table
-/// malformed. A block covers a 4 KiB page, so `1 << 20` blocks is a 4 GiB
-/// image; the corpus oracle records the largest count it saw.
-pub const MAX_RELOCATION_BLOCKS: u32 = 1 << 20;
+/// malformed. Lives in the ceilings registry since wave 6 (D7); re-exported
+/// here because this is the path callers found it at.
+pub use crate::limits::MAX_RELOCATION_BLOCKS;
 
 /// `IMAGE_REL_BASED_ABSOLUTE`.
 pub const IMAGE_REL_BASED_ABSOLUTE: u16 = 0;

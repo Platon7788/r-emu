@@ -1,0 +1,61 @@
+# rdex's reader performance record.
+#
+#   cargo bench -p rdex --bench readers   re-measure; compare by eye with this file
+#
+# THIS IS NOT A GATE STEP, AND NOTHING COMPARES AGAINST IT AUTOMATICALLY
+#
+# remu64's `perf.recorded` is a gate of sorts: its dimensionless ratios are
+# re-taken by `cargo xtask bench` and a digest over `remu64/src` refuses a
+# tree nobody measured. This file is the other thing a record can be — a
+# dated measurement a person puts the next one beside. Wave 6, audit decision
+# D4: rdex's numbers are for the reader, and **a 2x regression against the
+# record on the same host is a review finding**, which is only a sentence
+# anyone can act on if the record exists. So it exists.
+#
+# WHY ABSOLUTES AND NOT RATIOS
+#
+# The workloads here are unrelated readers over unrelated directories — an
+# export table walk and a certificate lookup have no common denominator that
+# would make a ratio mean anything — and none is hot enough for a 15% clock
+# swing to matter to a consumer. What matters is the order of magnitude: a
+# load that is 460 microseconds per two megabytes is one that a sweep over a
+# 300 MiB dump can afford, and one that became 46 milliseconds is the
+# finding.
+#
+# WHAT EACH LINE IS
+#
+# criterion's point estimate (the middle of its confidence interval) for one
+# call, on the host below, with `warm_up_time` 1 s, `measurement_time` 3 s,
+# `sample_size` 30 — `benches/readers.rs::configure`. The inputs are shipped
+# System32 images of the host's Windows build, so a different build measures
+# a different table; the sizes are in the `note:` lines so the next reader
+# can tell a bigger input from a slower reader.
+#
+# LATER TASKS ADD THEIR ROWS
+#
+# D4 names the readers the wave will bring — `load_lenient(OnDemand)` on a
+# 300 MiB fixture, `recover_types(combase.dll)`, `pointer_tables(combase
+# .rdata)`, `rebuild_imports`, `call_stack` over 64 frames, `never_panics`
+# throughput. Each lands in `readers.rs` with the task that lands the reader,
+# and re-takes this whole file rather than appending one line to a record
+# taken on a different day.
+
+host: Intel Core i7-11700, 8 cores / 16 threads, 2.50 GHz base, Windows 11 Pro 26200, quiet (no agent, no build)
+measured: 2026-09-19, wave 6 task 0 (the commit this file is part of), rustc 1.98.1 (48a229cea 2026-09-01), criterion 0.8.2
+note: ntdll.dll 2,522,008 bytes (2,516 export names, 5,680 .pdata entries, 9 relocation blocks); combase.dll 3,703,736 bytes (545 imports, 74 relocation blocks, 1 attribute certificate); shell32.dll.mun 18,164,736 bytes (2,946 resource leaves — the inbox shell32.dll keeps 4, its resources live in the .mun since 19H1); uiautomationcore.dll 4,300,800 bytes (448 type descriptors)
+
+absolute: load/PeImage::load ntdll                          456.39 us   (5.15 GiB/s)
+absolute: load/PeImage::load combase                        647.59 us   (5.33 GiB/s)
+absolute: load/PeImage::load_at combase (relocated)         709.36 us   (4.86 GiB/s)
+absolute: directories/read_pe_exports ntdll                 886.60 us   (2,516 names)
+absolute: directories/read_pe_imports combase                69.290 us   (545 imports)
+absolute: directories/read_pe_exception_directory ntdll       5.729 us   (5,680 entries)
+absolute: directories/read_pe_load_config combase            19.622 ns
+absolute: directories/read_pe_resources shell32.dll.mun     905.61 us   (2,946 leaves)
+absolute: directories/read_pe_debug_directory combase         4.721 us
+absolute: directories/relocation_blocks combase              28.330 us   (74 blocks)
+absolute: directories/read_pe_certificates combase           55.068 ns   (1 entry)
+absolute: demangle/scan type descriptors uiautomationcore   129.00 us   (448 found; 3.47 M/s counts the descriptors, the bytes scanned are 4.3 MB)
+absolute: demangle/msvc demangle every descriptor           354.65 us   (448 names; 1.26 M names/s)
+absolute: demangle/rust demangle one v0 name                  1.589 us
+absolute: demangle/itanium demangle one name                912.73 ns

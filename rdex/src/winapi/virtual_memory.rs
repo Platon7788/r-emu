@@ -190,10 +190,9 @@ pub const DEFAULT_VIRTUAL_BASE: u64 = 0x0000_7FF0_0000_0000;
 /// [`AddressSpaceLayout`](crate::AddressSpaceLayout).
 const DEFAULT_SEARCH_SPAN: u64 = DEFAULT_HEAP_BASE - DEFAULT_VIRTUAL_BASE;
 
-/// How far [`query`] will walk looking for the end of a region. See the
-/// divergence note in the module header: this bounds only the *free* case in
-/// practice, because a reservation's own extent bounds the others.
-pub const MAX_REGION_SCAN_BYTES: u64 = 0x0400_0000;
+/// How far [`query`] will walk looking for the end of a region. Lives in the
+/// ceilings registry since wave 6 (D7); re-exported here.
+pub use crate::limits::MAX_REGION_SCAN_BYTES;
 
 /// One `VirtualAlloc` reservation.
 #[derive(Debug)]
