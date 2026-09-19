@@ -14,6 +14,11 @@
 //!   one object, virtual and diamond inheritance, constructor displacement,
 //!   templates, nested namespaces;
 //! * `seh.c` — `__try`/`__except`/`__finally` of every shape, with `/GS`;
+//! * `seeds.c` — every function *seed* outside the exports: TLS callbacks,
+//!   address-taken functions (the CFG table), a `setjmp` (the long-jump
+//!   table), an address-taken import (the IAT-entry table), an `__except`
+//!   landing pad (the EH-continuation table) — wave 6 task 2, built with
+//!   [`Target::with_xfg`] on x64;
 //! * `switches.c` — a `switch` of each jump-table shape;
 //! * `itanium_rtti.cpp` — the same hierarchy under the Itanium ABI, built by
 //!   clang for the gnu target with dummy `__cxxabiv1` vtables so it links
@@ -76,13 +81,29 @@ pub enum Opt {
     Release,
 }
 
-/// What to build: a toolchain and an optimisation level.
+/// What to build: a toolchain, an optimisation level, and whether the
+/// modern control-flow metadata is asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Target {
     /// The compiler and width.
     pub toolchain: Toolchain,
     /// `/Od` or `/O2`.
     pub opt: Opt,
+    /// `/guard:xfg /guard:ehcont` on top of `/guard:cf` — **x64 MSVC only**:
+    /// the x86 linker refuses `/GUARD:XFG` (LNK1246, measured with 14.51),
+    /// so on every other toolchain this is ignored and the label does not
+    /// carry it. Wave 6 task 2 measured that `cl.exe` 14.44, 14.51 and 14.52
+    /// all accept the flag, set `IMAGE_GUARD_XFG_ENABLED`, and emit no XFG
+    /// hash and no `FID_XFG` entry — the EH-continuation table is the part
+    /// that really appears.
+    pub xfg: bool,
+    /// Extra compiler switches after the standard set (`/GS-`, `/guard:cf-`),
+    /// for a build that turns one mitigation off — wave 6 task 4's
+    /// `security_features` evidence. In the cache key.
+    pub extra_compile_flags: &'static [&'static str],
+    /// Extra linker switches after [`MSVC_LINK_FLAGS`] (`/DYNAMICBASE:NO`,
+    /// `/CETCOMPAT`); the later switch wins in `link.exe`. In the cache key.
+    pub extra_link_flags: &'static [&'static str],
 }
 
 impl Target {
@@ -90,29 +111,67 @@ impl Target {
     pub const MSVC_X64: Target = Target {
         toolchain: Toolchain::MsvcX64,
         opt: Opt::Debug,
+        xfg: false,
+        extra_compile_flags: &[],
+        extra_link_flags: &[],
     };
     /// `cl.exe` x86, `/Od`.
     pub const MSVC_X86: Target = Target {
         toolchain: Toolchain::MsvcX86,
         opt: Opt::Debug,
+        xfg: false,
+        extra_compile_flags: &[],
+        extra_link_flags: &[],
     };
     /// clang for the gnu target, `-O0`.
     pub const CLANG_GNU_X64: Target = Target {
         toolchain: Toolchain::ClangGnuX64,
         opt: Opt::Debug,
+        xfg: false,
+        extra_compile_flags: &[],
+        extra_link_flags: &[],
     };
 
     /// The same toolchain at `/O2`.
     pub const fn optimized(self) -> Target {
         Target {
-            toolchain: self.toolchain,
             opt: Opt::Release,
+            ..self
         }
+    }
+
+    /// The same build with extra compiler and linker switches. MSVC: the
+    /// first list after the compiler flags, the second after
+    /// [`MSVC_LINK_FLAGS`] on the `/link` line. clang: both lists are
+    /// appended to the one command line as given, compile flags first —
+    /// a linker switch must be spelled `-Wl,…` (fix round 1, L6: the first
+    /// draft dropped both on clang while its doc said otherwise).
+    pub const fn with_flags(
+        self,
+        extra_compile_flags: &'static [&'static str],
+        extra_link_flags: &'static [&'static str],
+    ) -> Target {
+        Target {
+            extra_compile_flags,
+            extra_link_flags,
+            ..self
+        }
+    }
+
+    /// The same build with `/guard:xfg /guard:ehcont` (x64 MSVC; a no-op
+    /// elsewhere — see [`Target::xfg`]).
+    pub const fn with_xfg(self) -> Target {
+        Target { xfg: true, ..self }
+    }
+
+    /// Whether the XFG/EHCONT flags really go on the command line.
+    fn xfg_applies(self) -> bool {
+        self.xfg && matches!(self.toolchain, Toolchain::MsvcX64)
     }
 
     fn label(self) -> String {
         format!(
-            "{}-{}",
+            "{}-{}{}",
             match self.toolchain {
                 Toolchain::MsvcX64 => "msvc-x64",
                 Toolchain::MsvcX86 => "msvc-x86",
@@ -121,7 +180,8 @@ impl Target {
             match self.opt {
                 Opt::Debug => "Od",
                 Opt::Release => "O2",
-            }
+            },
+            if self.xfg_applies() { "-xfg" } else { "" }
         )
     }
 }
@@ -396,6 +456,10 @@ fn flags(target: Target, source: &Path) -> Vec<String> {
             if is_cxx {
                 flags.push("/EHsc".to_string());
             }
+            if target.xfg_applies() {
+                flags.push("/guard:xfg".to_string());
+                flags.push("/guard:ehcont".to_string());
+            }
             flags.push(
                 match target.opt {
                     Opt::Debug => "/Od",
@@ -403,35 +467,58 @@ fn flags(target: Target, source: &Path) -> Vec<String> {
                 }
                 .to_string(),
             );
+            flags.extend(target.extra_compile_flags.iter().map(|f| f.to_string()));
             flags
         }
-        Toolchain::ClangGnuX64 => vec![
-            "--target=x86_64-w64-windows-gnu".to_string(),
-            "-shared".to_string(),
-            "-nostdlib".to_string(),
-            "-nostdinc".to_string(),
-            "-nostdinc++".to_string(),
-            "-fno-exceptions".to_string(),
-            "-fno-threadsafe-statics".to_string(),
-            "-fuse-ld=lld".to_string(),
-            "-g".to_string(),
-            "-gcodeview".to_string(),
-            match target.opt {
-                Opt::Debug => "-O0",
-                Opt::Release => "-O2",
-            }
-            .to_string(),
-            "-Wl,--export-all-symbols".to_string(),
-        ],
+        Toolchain::ClangGnuX64 => {
+            let mut flags = vec![
+                "--target=x86_64-w64-windows-gnu".to_string(),
+                "-shared".to_string(),
+                "-nostdlib".to_string(),
+                "-nostdinc".to_string(),
+                "-nostdinc++".to_string(),
+                "-fno-exceptions".to_string(),
+                "-fno-threadsafe-statics".to_string(),
+                "-fuse-ld=lld".to_string(),
+                "-g".to_string(),
+                "-gcodeview".to_string(),
+                match target.opt {
+                    Opt::Debug => "-O0",
+                    Opt::Release => "-O2",
+                }
+                .to_string(),
+                "-Wl,--export-all-symbols".to_string(),
+            ];
+            flags.extend(target.extra_compile_flags.iter().map(|f| f.to_string()));
+            flags.extend(target.extra_link_flags.iter().map(|f| f.to_string()));
+            flags
+        }
     }
 }
 
 /// The MSVC linker flags, after `/link`.
 const MSVC_LINK_FLAGS: &[&str] = &["/DEBUG:FULL", "/INCREMENTAL:NO", "/guard:cf"];
 
+/// The linker flags [`Target::with_xfg`] adds after [`MSVC_LINK_FLAGS`].
+const MSVC_XFG_LINK_FLAGS: &[&str] = &["/guard:xfg", "/guard:ehcont"];
+
+/// The linker flags for `target`: [`MSVC_LINK_FLAGS`], plus
+/// [`MSVC_XFG_LINK_FLAGS`] where they apply.
+fn link_flags(target: Target) -> Vec<&'static str> {
+    let mut flags = MSVC_LINK_FLAGS.to_vec();
+    if target.xfg_applies() {
+        flags.extend_from_slice(MSVC_XFG_LINK_FLAGS);
+    }
+    // Task 4's per-build switches come last so the later switch wins in
+    // `link.exe` (`/DYNAMICBASE:NO` after `/DYNAMICBASE`); they are in the
+    // cache key through this list.
+    flags.extend_from_slice(target.extra_link_flags);
+    flags
+}
+
 /// The cache key: SHA-256 over the source bytes, the flags, the compiler's
 /// path and its banner. The first sixteen hex digits name the directory.
-fn cache_key(source_bytes: &[u8], flags: &[String], compiler: &Compiler) -> String {
+fn cache_key(source_bytes: &[u8], flags: &[String], link: &[&str], compiler: &Compiler) -> String {
     let mut hasher = Sha256::new();
     hasher.update(source_bytes);
     hasher.update(b"\0flags\0");
@@ -439,7 +526,7 @@ fn cache_key(source_bytes: &[u8], flags: &[String], compiler: &Compiler) -> Stri
         hasher.update(flag.as_bytes());
         hasher.update(b"\0");
     }
-    hasher.update(MSVC_LINK_FLAGS.join(" ").as_bytes());
+    hasher.update(link.join(" ").as_bytes());
     hasher.update(b"\0compiler\0");
     hasher.update(compiler.path.to_string_lossy().as_bytes());
     hasher.update(b"\0");
@@ -469,7 +556,7 @@ pub fn cache_directory(source: &str, target: Target) -> Result<PathBuf, Skip> {
         Toolchain::ClangGnuX64 => find_clang()?,
     };
     let flags = flags(target, &source_path);
-    let key = cache_key(&source_bytes, &flags, &compiler);
+    let key = cache_key(&source_bytes, &flags, &link_flags(target), &compiler);
     let stem = source_path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -556,7 +643,7 @@ pub fn build(source: &str, target: Target) -> Result<Built, Skip> {
             command.arg(format!("/Fe{}", dll.display()));
             command.arg(&source_path);
             command.arg("/link");
-            command.args(MSVC_LINK_FLAGS);
+            command.args(link_flags(target));
             command.arg(format!("/PDB:{}", pdb.display()));
         }
         Toolchain::ClangGnuX64 => {

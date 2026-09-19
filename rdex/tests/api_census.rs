@@ -775,11 +775,15 @@ const POPULATION_FLOOR: usize = 185;
 /// alone, the union is what main runs); 44 since wave 5 task 8
 /// (2026-09-18: `loader_parity_oracle`, `pe_relocations_test`,
 /// `pe_parsers_never_panic`); 46 since wave 6 task 0 (2026-09-19:
-/// `cxx_fixture_test`, `demangle_host_oracle`); **47** since wave 6 task 1
-/// (2026-09-19: `pe_load_lenient_test`); the number is the
+/// `cxx_fixture_test`, `demangle_host_oracle`); 47 since wave 6 task 1
+/// (2026-09-19: `pe_load_lenient_test`); **49** since wave 6 task 2
+/// (2026-09-19: `pe_seeds_test`, `pe_seeds_host_oracle`); **51** since wave 6
+/// task 4, merged the same day (2026-09-19: `pe_provenance_test`,
+/// `pe_provenance_host_oracle` — each task measured 49 alone, the union is
+/// what main runs); the number is the
 /// printout's "measured by re-running N sibling test binaries" in the same
 /// change, and the two numbers are meant to be read together.
-const BINARY_FLOOR: usize = 47;
+const BINARY_FLOOR: usize = 51;
 
 /// The ceiling on registered APIs that **no** counted test binary calls.
 ///
@@ -1074,6 +1078,23 @@ fn every_strict_gate_reads_its_own_variable_name() {
     // crates behind `rdex::demangle` held to `UnDecorateSymbolName` on 1,198
     // type descriptors, to the fixtures' sources, and to a measured record
     // of what dbghelp does with a Rust name (nothing, on this host).
+    // **Twenty-three since wave 6 task 2 (2026-09-19):**
+    // `RDEX_REQUIRE_PE_SEEDS_ORACLE` (a `const` in
+    // `pe_seeds_host_oracle.rs`), the gate of the function-seed readers —
+    // entry point, TLS callbacks, the four Guard tables with their stride
+    // and XFG hashes, the PE32 SafeSEH table, `__C_specific_handler` and
+    // `__GSHandlerCheck_SEH` scope tables — held to `seeds.c` and `seh.c`
+    // compiled by this host's `cl.exe` and really loaded (the callbacks'
+    // own hit counters, the guarded call, the `longjmp`, the `__except`),
+    // and to seven shipped DLLs' tables against the loaded modules.
+    // **Twenty-four since wave 6 task 4 (2026-09-19, merged with task 2 the same day — each measured 23 alone, the union is 24):** `RDEX_REQUIRE_PE_PROVENANCE_ORACLE`
+    // (a `const` in `pe_provenance_host_oracle.rs`), the gate of the
+    // provenance and identity readers held to `imagehlp`'s checksum,
+    // `dbghelp`'s COM-descriptor lookup on a mapped `mscorlib.dll`, the
+    // digest inside every Authenticode signature with `WinVerifyTrust`
+    // accepting the file, `pefile`'s import hash and Rich header, `dumpbin`'s
+    // DVRT listing, and ten `seh.c` builds with and without each mitigation
+    // switch. Measured 24 on main.
     let mut summary: Vec<String> = found
         .iter()
         .map(|(name, files)| {
@@ -1090,8 +1111,8 @@ fn every_strict_gate_reads_its_own_variable_name() {
     ));
     assert_eq!(
         found.len(),
-        22,
-        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 22. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
+        24,
+        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 24. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
 {}",
         found.len(),
         summary.join("\n")

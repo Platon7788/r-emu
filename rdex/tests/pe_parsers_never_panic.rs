@@ -4,6 +4,13 @@
 //! `proptest`: arbitrary bytes, and structured mutations of the real
 //! fixtures (byte flips, truncation at every 8-byte boundary, counts to
 //! `u32::MAX`, RVAs at `SizeOfImage - 1`, `SizeOfBlock` in `0..=0x40`).
+//! Since wave 6 task 2 (fix round 1, H1) the seed files also carry a load
+//! config with every Guard table, a TLS directory and a `.pdata` table, and
+//! `exercise` runs the load-config reader and every seed reader over them
+//! — that round's `read_pe_load_config` indexed `structure[..4]` on a
+//! structure whose `Size` was zero (a truncated file mapped under
+//! `MapWhatIsThere` zero-fills it), and the truncation mutation here finds
+//! it within the default cases.
 //!
 //! **Never a panic, only `Ok` or `Err`.** A panic in a parser of hostile
 //! input is a denial of service on the consumer's whole process, and it is
@@ -17,9 +24,13 @@ mod pe_fixture;
 
 use pe_fixture::*;
 use proptest::prelude::*;
+use rdex::pe_exception::{gs_handler_data_of, read_unwind_info, scope_table_of};
+use rdex::pe_load_config::{GuardTable, read_guard_table, read_se_handler_table};
 use rdex::pe_relocations::{RelocationBlock, RelocationSource, relocation_blocks_of};
+use rdex::pe_seeds::{entry_points_with_diagnostics, scope_seeds, xfg_hash_of};
 use rdex::{
     PeImage, apply_relocations, read_pe_exports_from_memory_with_notes, read_pe_exports_with_notes,
+    read_pe_load_config,
 };
 use remu64::Permission;
 use remu64::memory::{MemoryTrait as _, OwnedMemory};
@@ -77,7 +88,113 @@ fn seed_files() -> Vec<Vec<u8>> {
             .exports(&blob)
             .build(),
     );
+    files.push(seeds_fixture(true));
+    files.push(seeds_fixture(false));
     files
+}
+
+/// A fixture with every table wave 6 task 2 reads: a load config with the
+/// CFG, EH-continuation, address-taken-IAT, long-jump and (PE32) SafeSEH
+/// tables, a TLS directory with two callbacks, and a `.pdata` entry whose
+/// `UNWIND_INFO` names a handler with a scope table — so the mutations start
+/// from a structure the readers accept.
+fn seeds_fixture(is_64_bit: bool) -> Vec<u8> {
+    let base = if is_64_bit {
+        PREFERRED_BASE_64
+    } else {
+        PREFERRED_BASE_32
+    };
+    let put = |bytes: &mut [u8], at: usize, width: usize, value: u64| {
+        bytes[at..at + width].copy_from_slice(&value.to_le_bytes()[..width]);
+    };
+    // The structure at the width's full size, the tables after it at stride 5.
+    let mut config = vec![0u8; 0x400];
+    let size = if is_64_bit { 0x140u32 } else { 0xC0 };
+    put(&mut config, 0, 4, u64::from(size));
+    let va = |at: u32| base + u64::from(RDATA_RVA + at);
+    let table = |bytes: &mut [u8], at: usize, entries: &[u32]| {
+        for (index, rva) in entries.iter().enumerate() {
+            bytes[at + index * 5..at + index * 5 + 4].copy_from_slice(&rva.to_le_bytes());
+        }
+    };
+    let cf = [TEXT_RVA, TEXT_RVA + 0x10, TEXT_RVA + 0x20];
+    let eh = [TEXT_RVA + 0x30];
+    let iat = [RDATA_RVA + 0x3F0];
+    let lj = [TEXT_RVA + 0x40];
+    let seh = [TEXT_RVA + 0x50];
+    if is_64_bit {
+        put(&mut config, 0x80, 8, va(0x200));
+        put(&mut config, 0x88, 8, cf.len() as u64);
+        put(&mut config, 0x90, 4, 0x1041_7500);
+        put(&mut config, 0xA0, 8, va(0x240));
+        put(&mut config, 0xA8, 8, iat.len() as u64);
+        put(&mut config, 0xB0, 8, va(0x260));
+        put(&mut config, 0xB8, 8, lj.len() as u64);
+        put(&mut config, 0x108, 8, va(0x280));
+        put(&mut config, 0x110, 8, eh.len() as u64);
+    } else {
+        put(&mut config, 0x40, 4, va(0x2A0));
+        put(&mut config, 0x44, 4, seh.len() as u64);
+        put(&mut config, 0x50, 4, va(0x200));
+        put(&mut config, 0x54, 4, cf.len() as u64);
+        put(&mut config, 0x58, 4, 0x1041_7500);
+        put(&mut config, 0x68, 4, va(0x240));
+        put(&mut config, 0x6C, 4, iat.len() as u64);
+        put(&mut config, 0x70, 4, va(0x260));
+        put(&mut config, 0x74, 4, lj.len() as u64);
+        put(&mut config, 0xA4, 4, va(0x280));
+        put(&mut config, 0xA8, 4, eh.len() as u64);
+    }
+    table(&mut config, 0x200, &cf);
+    table(&mut config, 0x240, &iat);
+    table(&mut config, 0x260, &lj);
+    table(&mut config, 0x280, &eh);
+    for (index, rva) in seh.iter().enumerate() {
+        put(&mut config, 0x2A0 + index * 4, 4, u64::from(*rva));
+    }
+    // `.data`: the TLS directory, its callback array at +0x40, and an
+    // UNWIND_INFO (EHANDLER|UHANDLER, handler = TEXT_RVA + 0x60) with a
+    // one-record scope table at +0x100.
+    let mut data = vec![0u8; 0x200];
+    let pointer = if is_64_bit { 8 } else { 4 };
+    put(
+        &mut data,
+        3 * pointer,
+        pointer,
+        base + u64::from(DATA_RVA) + 0x40,
+    );
+    put(&mut data, 0x40, pointer, base + u64::from(TEXT_RVA) + 0x10);
+    put(
+        &mut data,
+        0x40 + pointer,
+        pointer,
+        base + u64::from(TEXT_RVA) + 0x20,
+    );
+    data[0x100] = (3 << 3) | 1;
+    put(&mut data, 0x104, 4, u64::from(TEXT_RVA + 0x60));
+    put(&mut data, 0x108, 4, 1);
+    for (index, value) in [TEXT_RVA, TEXT_RVA + 0x10, TEXT_RVA + 0x70, TEXT_RVA + 0x08]
+        .iter()
+        .enumerate()
+    {
+        put(&mut data, 0x10C + index * 4, 4, u64::from(*value));
+    }
+    let pdata = build_exception_blob(&[(TEXT_RVA, TEXT_RVA + 0x30, DATA_RVA + 0x100)]);
+    let mut fixture = if is_64_bit {
+        Fixture::x64()
+    } else {
+        Fixture::x86()
+    };
+    fixture.entry_point = TEXT_RVA;
+    let mut fixture = fixture
+        .section(Section::text(vec![0xC3u8; 0x100]))
+        .load_config(&config)
+        .section(Section::data(data))
+        .directory(9, DATA_RVA, if is_64_bit { 40 } else { 24 });
+    if is_64_bit {
+        fixture = fixture.exception_directory(PDATA_RVA, &pdata);
+    }
+    fixture.build()
 }
 
 /// One structured mutation of a file.
@@ -236,11 +353,64 @@ fn exercise(file: &[u8]) -> String {
             }
             let _ = image.truncated_ranges();
             let _ = rdex::pe_exception::read_pe_exception_directory_typed(&image);
+            // Wave 6 task 2: the load config and every seed reader, over the
+            // lenient image — which is where a zero-filled load config lives.
+            outcome.push_str(&exercise_seed_readers(&image));
         }
         Err(error) => {
             let _ = error.to_string();
             outcome.push_str("lenient:err ");
         }
+    }
+    outcome
+}
+
+/// The load-config reader and every seed reader of wave 6 task 2 over one
+/// loaded image: the Guard tables, the SafeSEH table, the TLS callbacks, the
+/// seed list, the XFG hash of every CFG entry, and the scope tables behind
+/// every `.pdata` entry (with a resolver that names every handler
+/// `__GSHandlerCheck_SEH`, so the GS suffix path runs too).
+fn exercise_seed_readers(image: &PeImage) -> String {
+    let mut outcome = String::new();
+    match read_pe_load_config(image) {
+        Ok(Some(config)) => outcome.push_str(&format!("config:{:#x} ", config.size)),
+        Ok(None) => outcome.push_str("config:none "),
+        Err(_) => outcome.push_str("config:err "),
+    }
+    for which in [
+        GuardTable::CfFunction,
+        GuardTable::EhContinuation,
+        GuardTable::AddressTakenIatEntry,
+        GuardTable::LongJumpTarget,
+    ] {
+        if let Ok(entries) = read_guard_table(image, which) {
+            for entry in entries {
+                let _ = xfg_hash_of(image, entry.rva);
+            }
+        }
+    }
+    let _ = read_se_handler_table(image);
+    let _ = image.tls_callbacks();
+    match entry_points_with_diagnostics(image) {
+        Ok((seeds, diagnostics)) => {
+            outcome.push_str(&format!("seeds:{}/{} ", seeds.len(), diagnostics.len()));
+            let _ = diagnostics.to_string();
+        }
+        Err(_) => outcome.push_str("seeds:err "),
+    }
+    let memory = image.as_memory();
+    let names = |_: u64| Some("__GSHandlerCheck_SEH".to_string());
+    if let Ok(table) = rdex::pe_exception::read_pe_exception_directory(image) {
+        for entry in table.iter().take(64) {
+            if let Ok(info) = read_unwind_info(&memory, image.base(), entry.unwind_info) {
+                let _ = scope_table_of(&memory, image.base(), &info, &names);
+                let _ = gs_handler_data_of(&memory, image.base(), &info, &names);
+            }
+        }
+    }
+    match scope_seeds(image, &names) {
+        Ok((seeds, _)) => outcome.push_str(&format!("scopes:{} ", seeds.len())),
+        Err(_) => outcome.push_str("scopes:err "),
     }
     outcome
 }
@@ -302,12 +472,23 @@ fn the_seed_files_load_and_the_harness_reaches_every_parser() {
     let files = seed_files();
     assert!(files.len() >= 30, "{} seed files", files.len());
     let mut loaded = 0;
+    let mut seeded = 0;
     for file in &files {
         let outcome = exercise(file);
         if outcome.starts_with("load:ok") {
             loaded += 1;
         }
+        if outcome.contains("config:0x")
+            && outcome.contains("seeds:")
+            && !outcome.contains("seeds:0/")
+        {
+            seeded += 1;
+        }
     }
+    assert!(
+        seeded >= 2,
+        "the two seed-table fixtures must reach the load-config and seed readers with a non-empty answer; {seeded} did"
+    );
     assert!(
         loaded >= files.len() - 6,
         "only {loaded} of {} seed files load at their preferred base",
@@ -317,4 +498,24 @@ fn the_seed_files_load_and_the_harness_reaches_every_parser() {
         "pe_parsers_never_panic: {} seed files, {loaded} load; {CASES} cases per target over three targets",
         files.len()
     );
+}
+
+/// Every truncation of the two seed-table fixtures at every 8-byte boundary,
+/// deterministically: the proptest above reaches this shape only by chance
+/// (two of 47 seed files, one of five mutations, a cut inside one window),
+/// and the H1 panic of wave 6 task 2 — `read_pe_load_config` indexing a
+/// zero-`Size` structure that a truncated `.rdata` zero-fills under
+/// `MapWhatIsThere` — is exactly a truncation just past a section's raw
+/// start. Cheap: about a thousand loads.
+#[test]
+fn every_truncation_of_the_seed_table_fixtures_never_panics() {
+    let mut exercised = 0usize;
+    for file in [seeds_fixture(true), seeds_fixture(false)] {
+        for boundary in 1..=file.len().div_ceil(8) {
+            let cut = (boundary * 8).min(file.len());
+            let _ = exercise(&file[..cut]);
+            exercised += 1;
+        }
+    }
+    assert!(exercised > 500, "{exercised} truncations exercised");
 }

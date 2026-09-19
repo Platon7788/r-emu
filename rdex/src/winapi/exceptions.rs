@@ -405,11 +405,10 @@ pub const EXCEPTION_CHAIN_END: u64 = 0xFFFF_FFFF;
 /// the ceilings registry since wave 6 (D7); re-exported here.
 pub use crate::limits::MAX_CHAIN_RECORDS;
 
-/// `sizeof(SCOPE_TABLE_AMD64::ScopeRecord[0])`: four RVAs.
-const SCOPE_RECORD_SIZE: u64 = 16;
-// The most scopes a table is read with; a count above it is a table nobody
-// compiled (MSVC emits one record per `__try`). See the ceilings registry.
-use crate::limits::MAX_SCOPE_RECORDS;
+// The scope-table reader lives in `pe_exception.rs` since wave 6 task 2 —
+// one reader for the shim and for the static `scope_table_of`; the ceiling
+// (`MAX_SCOPE_RECORDS`) is enforced there.
+use crate::pe_exception::read_scope_table;
 
 /// The shadow space a Win64 caller reserves for its callee.
 const SHADOW_SPACE: u64 = 0x20;
@@ -2544,12 +2543,14 @@ impl WindowsEnvironment {
         }
         let record = ExceptionRecord::read(&engine.memory, record_at)?;
         let dc = read_dispatcher_context(&engine.memory, dispatcher_at)?;
-        let scope_table = read_scope_table(&engine.memory, dc.handler_data).map_err(|error| {
-            call.fail(format!(
-                "the SCOPE_TABLE at HandlerData {:#x} cannot be read: {error}",
-                dc.handler_data
-            ))
-        })?;
+        let scope_table = read_scope_table(&engine.memory, dc.handler_data)
+            .map_err(|error| {
+                call.fail(format!(
+                    "the SCOPE_TABLE at HandlerData {:#x} cannot be read: {error:#}",
+                    dc.handler_data
+                ))
+            })?
+            .entries;
         let control_pc = dc
             .control_pc
             .checked_sub(dc.image_base)
@@ -3487,52 +3488,6 @@ fn read_dispatcher_context(memory: &dyn MemoryTrait, address: u64) -> Result<Dis
         handler_data: memory.read_u64(at(DC_HANDLER_DATA)?)?,
         scope_index: memory.read_u32(at(DC_SCOPE_INDEX)?)?,
     })
-}
-
-/// One `SCOPE_TABLE_AMD64::ScopeRecord`: four RVAs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ScopeRecord {
-    begin: u32,
-    end: u32,
-    /// The filter's RVA, `1` for `EXCEPTION_EXECUTE_HANDLER` without a
-    /// filter, or the termination handler's when `jump_target` is zero.
-    handler: u32,
-    /// The `__except` block's RVA; zero marks a `__finally`.
-    jump_target: u32,
-}
-
-fn read_scope_table(memory: &dyn MemoryTrait, address: u64) -> Result<Vec<ScopeRecord>> {
-    let count = memory.read_u32(address)?;
-    if count > MAX_SCOPE_RECORDS {
-        return Err(EmulatorError::HookError(format!(
-            "the SCOPE_TABLE at {address:#x} claims {count} records, more than any compiler emits ({MAX_SCOPE_RECORDS}); not a scope table"
-        )));
-    }
-    let mut records = Vec::with_capacity(count as usize);
-    for index in 0..u64::from(count) {
-        let at = address
-            .checked_add(4)
-            .and_then(|first| first.checked_add(index * SCOPE_RECORD_SIZE))
-            .ok_or_else(|| {
-                EmulatorError::HookError(format!(
-                    "the SCOPE_TABLE at {address:#x} runs past the end of the address space at record {index}"
-                ))
-            })?;
-        let field = |offset: u64| {
-            at.checked_add(offset).ok_or_else(|| {
-                EmulatorError::HookError(format!(
-                    "the SCOPE_TABLE at {address:#x} runs past the end of the address space at record {index}"
-                ))
-            })
-        };
-        records.push(ScopeRecord {
-            begin: memory.read_u32(at)?,
-            end: memory.read_u32(field(4)?)?,
-            handler: memory.read_u32(field(8)?)?,
-            jump_target: memory.read_u32(field(12)?)?,
-        });
-    }
-    Ok(records)
 }
 
 #[cfg(test)]

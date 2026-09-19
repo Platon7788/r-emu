@@ -273,7 +273,9 @@ the authority — do not hand-count it here, which this sentence itself used to 
 print a total and a split here, and both were a wave out of date) — stopping at the first
 failure and naming it. Every oracle gets a strict-mode variable and a `preflight` term, so a
 green run cannot mean a skipped oracle; the gate refuses to start on a host that cannot execute
-the differential oracle at all. `git push --no-verify` bypasses it on purpose; skipping it *by
+the differential oracle at all — or that lacks a tool a step needs: `cargo-semver-checks` for the
+api step, and Python with `pefile` (`pip install pefile==2024.8.26`) for the imphash and Rich-header
+legs of `rdex/tests/pe_provenance_host_oracle.rs`, both named by `preflight` with their install line. `git push --no-verify` bypasses it on purpose; skipping it *by
 accident* is what it exists to prevent.
 
 - **Toolchain is `stable`** (`rust-toolchain.toml`, which records why the exact pin was
@@ -290,7 +292,7 @@ accident* is what it exists to prevent.
 | `REMU64_REQUIRE_AVX=1` | Turn an AVX host-capability *skip* into a hard failure (use in CI on capable hardware). |
 | `REMU64_REQUIRE_AVX512F=1` | Same, for the AVX-512F comparisons. |
 | `REMU64_REQUIRE_MODE32=1` | Turn the 32-bit oracle's *skip* into a hard failure. It skips only where the host offers no 32-bit user code segment. |
-| `RDEX_REQUIRE_API_CENSUS/CXX_FIXTURES/DEMANGLE_ORACLE/LOADER_PARITY_ORACLE/MINIDUMP_EXCEPTION_ORACLE/MINIDUMP_ORACLE/MINIDUMP_STREAMS_ORACLE/PE_CERTIFICATES_ORACLE/PE_EXCEPTION_ORACLE/PE_LOAD_ORACLE/PE_PROCESS_ORACLE/PE_RESOURCES_ORACLE/PE_SYMBOLIZER_ORACLE/SEH_ORACLE/SEH32_ORACLE/STRUCTURE_CENSUS/UNWIND_ORACLE/VIRTUAL_UNWIND_ORACLE/WIN32_ABI_ORACLE/WIN32_JOIN_ORACLE/WIN64_ORACLE/WINAPI_ORACLE/WOW64_ORACLE=1` | One per `rdex` oracle or census. Each turns "this host cannot run these comparisons" from a printed skip into a failure naming the missing capability. `cargo xtask gate` sets every one; the count lives in `ORACLE_STRICT_ENV`, not here. |
+| `RDEX_REQUIRE_API_CENSUS/CXX_FIXTURES/DEMANGLE_ORACLE/LOADER_PARITY_ORACLE/MINIDUMP_EXCEPTION_ORACLE/MINIDUMP_ORACLE/MINIDUMP_STREAMS_ORACLE/PE_CERTIFICATES_ORACLE/PE_EXCEPTION_ORACLE/PE_LOAD_ORACLE/PE_PROCESS_ORACLE/PE_RESOURCES_ORACLE/PE_SEEDS_ORACLE/PE_SYMBOLIZER_ORACLE/SEH_ORACLE/SEH32_ORACLE/STRUCTURE_CENSUS/UNWIND_ORACLE/VIRTUAL_UNWIND_ORACLE/WIN32_ABI_ORACLE/WIN32_JOIN_ORACLE/WIN64_ORACLE/WINAPI_ORACLE/WOW64_ORACLE=1` | One per `rdex` oracle or census. Each turns "this host cannot run these comparisons" from a printed skip into a failure naming the missing capability. `cargo xtask gate` sets every one; the count lives in `ORACLE_STRICT_ENV`, not here. |
 | `REMU64_REQUIRE_AVX2/FMA/SSE42/AVX512VL/AVX512BW/AVX512DQ/PCLMULQDQ/VPCLMULQDQ/ADX/BMI1/BMI2/SHA/AES/VAES/CMPXCHG16B/HANDWRITTEN_CENSUS=1` | The same, per host feature (and, for `HANDWRITTEN_CENSUS`, per the sibling test binaries the census re-runs). `cargo xtask gate` sets all of them; a CPU-capability skip is never silent under it. |
 | `REMU64_ISA_SURFACE_BLESS=1` | Regenerate `remu64/tests/isa_surface.expected` after a deliberate change to what dispatches. |
 

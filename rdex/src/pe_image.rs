@@ -90,8 +90,8 @@ use minidump::format::MemoryProtection;
 use object::LittleEndian as LE;
 use object::pe;
 use object::read::pe::{ImageNtHeaders, ImageOptionalHeader};
-use remu64::Permission;
-use remu64::memory::MemoryTrait;
+use remu64::memory::{MemoryRegionMut, MemoryRegionRef, MemoryTrait};
+use remu64::{AccessKind, EmulatorError, Permission};
 
 use crate::diagnostics::{self, Diagnostics, Refusal, Severity};
 use crate::minidump_memory::protection_to_permission;
@@ -779,7 +779,17 @@ pub struct PeImage {
     /// under `TruncatedFilePolicy::MapWhatIsThere`. See
     /// [`PeImage::truncated_ranges`].
     truncated: Vec<(u32, u32)>,
+    /// One bit per [`CODE_PAGE`]-byte page of the image, set when an
+    /// executable section covers the page. Built once at load, read by
+    /// [`PeImage::is_code_rva`] — wave 6, audit decision D4.
+    code_pages: Vec<u64>,
 }
+
+/// The page the code bitmap is kept at: 4 KiB, the x86 page. Sections are
+/// mapped at `SectionAlignment`, which this loader requires to be at least a
+/// page ([`PeLoadError::SectionAlignmentBelowPage`]), so no page is half
+/// code.
+pub const CODE_PAGE: u64 = 0x1000;
 
 impl PeImage {
     /// Map `file` at the base the image asks for.
@@ -1162,7 +1172,9 @@ impl PeImage {
             diagnostics,
             relocation_blocks_walked: 0,
             truncated,
+            code_pages: Vec::new(),
         };
+        loaded.code_pages = code_page_bitmap(&loaded.sections, loaded.image.len());
         let dropped =
             check_directories(&mut loaded.directories, size_of_image, options.directories)?;
         for refusal in dropped {
@@ -1617,6 +1629,45 @@ impl PeImage {
         &self.sections
     }
 
+    /// Whether `rva` lies in an **executable** section — one bit test on the
+    /// page bitmap built at load, so a sweep over thousands of pointer slots
+    /// or table entries asks this without a section search per slot (wave 6,
+    /// audit decision D4). Executable means what the loader maps executable:
+    /// [`characteristics_to_permission`] says `EXEC` iff `IMAGE_SCN_MEM_EXECUTE`,
+    /// so a section marked `IMAGE_SCN_CNT_CODE` without `MEM_EXECUTE` is not
+    /// code here either, and a writable executable section (a packer's) is.
+    /// The headers are never code; an RVA past `SizeOfImage` is not code.
+    pub fn is_code_rva(&self, rva: u32) -> bool {
+        let page = u64::from(rva) / CODE_PAGE;
+        let word = page / 64;
+        let bit = page % 64;
+        self.code_pages
+            .get(word as usize)
+            .is_some_and(|bits| bits & (1u64 << bit) != 0)
+    }
+
+    /// This image as read-only guest memory at its base — see
+    /// [`ImageMemory`].
+    pub fn as_memory(&self) -> ImageMemory<'_> {
+        ImageMemory::new(self)
+    }
+
+    /// The TLS callback array — every callback VA in order, the null
+    /// terminator dropped — or an empty list for an image with no TLS
+    /// directory or a null `AddressOfCallBacks`. The same walk as
+    /// [`tls_directory`](Self::tls_directory), bounded by
+    /// [`MAX_TLS_CALLBACKS`], read at the image's own pointer width;
+    /// **nothing runs**. Every entry lies inside the image or the read is
+    /// refused naming the entry (the walk's rule since production item X6);
+    /// `pe_seeds::entry_points` additionally holds each to an executable
+    /// section.
+    pub fn tls_callbacks(&self) -> Result<Vec<u64>> {
+        Ok(self
+            .tls_directory()?
+            .map(|directory| directory.callbacks)
+            .unwrap_or_default())
+    }
+
     /// `OptionalHeader.SizeOfHeaders` — how many bytes of the file are copied
     /// verbatim to RVA 0.
     ///
@@ -1734,6 +1785,18 @@ impl PeImage {
     /// Whether the file header says the relocations were stripped.
     pub fn relocations_are_stripped(&self) -> bool {
         self.file_characteristics & pe::IMAGE_FILE_RELOCS_STRIPPED.0 != 0
+    }
+
+    /// `IMAGE_FILE_HEADER.Characteristics`, unmodified.
+    pub fn file_characteristics(&self) -> u16 {
+        self.file_characteristics
+    }
+
+    /// Whether the file header says this is a DLL (`IMAGE_FILE_DLL`) — the
+    /// entry point is then `DllMain`'s CRT wrapper, called by the loader with
+    /// a reason, not a program's start.
+    pub fn is_dll(&self) -> bool {
+        self.file_characteristics & pe::IMAGE_FILE_DLL.0 != 0
     }
 
     /// Whether this image carries base relocations, and can therefore be moved.
@@ -1954,6 +2017,78 @@ impl TlsDirectory {
         self.raw_data_end
             .checked_sub(self.raw_data_start)?
             .checked_add(u64::from(self.size_of_zero_fill))
+    }
+}
+
+// ===========================================================================
+// The image as guest memory, read-only
+// ===========================================================================
+
+/// A read-only [`MemoryTrait`] view of a [`PeImage`]: the mapped image at
+/// its base, readable, nothing else mapped, nothing writable. What lets the
+/// guest-memory readers — [`crate::pe_exception::read_unwind_info`],
+/// [`crate::pe_exception::scope_table_of`],
+/// [`crate::pe_exception::chain_parent`], task 3's `FuncInfo` readers —
+/// run over a file without mapping it into an engine first. `map`, `unmap`
+/// and `protect` are refused, and `find_region_mut` answers `None`: the
+/// image is borrowed. [`PeImage::as_memory`] is the constructor most callers
+/// want.
+pub struct ImageMemory<'a> {
+    image: &'a PeImage,
+}
+
+impl<'a> ImageMemory<'a> {
+    /// The view over `image`.
+    pub fn new(image: &'a PeImage) -> Self {
+        ImageMemory { image }
+    }
+
+    fn contains(&self, addr: u64) -> bool {
+        addr >= self.image.base() && addr - self.image.base() < self.image.size_of_image()
+    }
+}
+
+impl MemoryTrait for ImageMemory<'_> {
+    fn find_region(&self, addr: u64) -> Option<MemoryRegionRef<'_>> {
+        self.contains(addr).then(|| MemoryRegionRef {
+            address: self.image.base(),
+            data: self.image.image(),
+            permissions: Permission::READ,
+        })
+    }
+
+    fn find_region_mut(&mut self, _addr: u64) -> Option<MemoryRegionMut<'_>> {
+        None
+    }
+
+    fn permissions(&self, addr: u64) -> remu64::Result<Permission> {
+        if self.contains(addr) {
+            Ok(Permission::READ)
+        } else {
+            Err(EmulatorError::UnmappedMemory {
+                address: addr,
+                size: 1,
+                kind: AccessKind::Read,
+            })
+        }
+    }
+
+    fn map(&mut self, _addr: u64, _size: usize, _perms: Permission) -> remu64::Result<()> {
+        Err(EmulatorError::InvalidArgument(
+            "ImageMemory is a read-only view of a PeImage; nothing can be mapped into it".into(),
+        ))
+    }
+
+    fn unmap(&mut self, _addr: u64, _size: usize) -> remu64::Result<()> {
+        Err(EmulatorError::InvalidArgument(
+            "ImageMemory is a read-only view of a PeImage; nothing can be unmapped from it".into(),
+        ))
+    }
+
+    fn protect(&mut self, _addr: u64, _size: usize, _perms: Permission) -> remu64::Result<()> {
+        Err(EmulatorError::InvalidArgument(
+            "ImageMemory is a read-only view of a PeImage; its pages cannot be re-protected".into(),
+        ))
     }
 }
 
@@ -2443,6 +2578,30 @@ fn check_directories(
     Ok(dropped)
 }
 
+/// The page bitmap behind [`PeImage::is_code_rva`]: one bit per
+/// [`CODE_PAGE`] of `image_len` bytes, set for every page an executable
+/// section (`IMAGE_SCN_MEM_EXECUTE`) covers, over the section's *mapped*
+/// extent — the zero fill past `VirtualSize` is still executable address
+/// space to the loader.
+fn code_page_bitmap(sections: &[MappedSection], image_len: usize) -> Vec<u64> {
+    let pages = (image_len as u64).div_ceil(CODE_PAGE);
+    let mut bits = vec![0u64; pages.div_ceil(64) as usize];
+    for section in sections {
+        // One rule for "executable" in this crate: the loader's.
+        if !characteristics_to_permission(section.characteristics).contains(Permission::EXEC) {
+            continue;
+        }
+        let first = u64::from(section.rva) / CODE_PAGE;
+        let end = (u64::from(section.rva) + u64::from(section.mapped_size))
+            .min(image_len as u64)
+            .div_ceil(CODE_PAGE);
+        for page in first..end {
+            bits[(page / 64) as usize] |= 1u64 << (page % 64);
+        }
+    }
+    bits
+}
+
 /// Refuse an image whose sections overlap each other or the headers.
 ///
 /// Overlapping sections make the mapped bytes depend on the order the loader
@@ -2482,6 +2641,158 @@ fn check_no_overlap(
 
 fn round_up_u32(value: u32, alignment: u32) -> u32 {
     value.next_multiple_of(alignment)
+}
+
+// ===========================================================================
+// The file past its sections, and the header checksum — wave 6 task 4
+// (VectRE item 17). Free functions over the file's bytes, like
+// `pe_certificates::read_pe_certificates`, because both are questions about
+// the file as shipped rather than about the mapped image.
+// ===========================================================================
+
+/// The overlay: the bytes of `file` after the last section's raw data, as
+/// `(file offset, length)`, or `None` when the file ends where its sections
+/// do.
+///
+/// The end of the sections is the largest `PointerToRawData + SizeOfRawData`
+/// over the sections that have raw data — or `SizeOfHeaders` for an image
+/// with none — measured on the **file**, never on virtual sizes: a section's
+/// `VirtualSize` says how much address space it takes, not how many bytes
+/// the file holds for it, and an overlay measured from a virtual end would
+/// be wrong by the zero fill. Installers, self-extractors and packers keep
+/// their payload there; so does Authenticode: the attribute certificate
+/// table (`IMAGE_DIRECTORY_ENTRY_SECURITY`, a file offset) lies **inside the
+/// overlay by construction**, because the linker writes the sections, then
+/// `signtool` appends the table after them and points the directory at it.
+/// `tests/pe_provenance_host_oracle.rs` pins that on every signed sample:
+/// the table's `[offset, offset + size)` lies within the overlay exactly.
+/// A caller that wants "the overlay minus the signature" subtracts the
+/// certificate directory's range from this one.
+///
+/// A section whose raw range runs past the end of the file is a truncated
+/// image, and the overlay of a truncated image is not a number: that is an
+/// error naming the section and the two sizes, not `None` (which would
+/// claim the file ends where its sections do) and not a negative length.
+pub fn overlay(file: &[u8]) -> Result<Option<(u64, u64)>> {
+    overlay_typed(file).map_err(anyhow::Error::from)
+}
+
+/// [`overlay`] with its refusal typed (fix round 1, M1).
+pub fn overlay_typed(
+    file: &[u8],
+) -> std::result::Result<Option<(u64, u64)>, crate::pe_provenance::PeProvenanceError> {
+    let view = crate::pe_file::FileView::parse(file)?;
+    let file_len = file.len() as u64;
+    for (index, section) in view.sections.iter().enumerate() {
+        if section.raw_size == 0 {
+            continue;
+        }
+        let end = section.raw_end().map(u64::from);
+        if end.is_none_or(|end| end > file_len) {
+            return Err(
+                crate::pe_provenance::PeProvenanceError::OverlaySectionPastFile {
+                    index,
+                    raw_offset: section.raw_offset,
+                    raw_size: section.raw_size,
+                    file_len,
+                },
+            );
+        }
+    }
+    let end = view
+        .raw_end()
+        .expect("every raw end fit a u32 above, so the maximum does");
+    Ok((file_len > end).then_some((end, file_len - end)))
+}
+
+/// The PE header checksum of `file`, computed the way `imagehlp`'s
+/// `CheckSumMappedFile` computes it.
+///
+/// The rule: sum every 16-bit little-endian word of the file into a
+/// one's-complement accumulator (fold the carry back in whenever the sum
+/// exceeds 16 bits; an odd trailing byte is a word with a zero high byte),
+/// subtract the two words of the header's own `CheckSum` field — so the
+/// field's current value does not influence the result, which is what lets
+/// the same rule both compute and verify — fold once more, and add the
+/// file's length in bytes. The subtraction is done as `imagehlp` does it,
+/// word by word with a borrow, rather than by zeroing the field, so the two
+/// agree even for an `e_lfanew` that leaves the field straddling word
+/// boundaries.
+///
+/// `file` must be a PE32/PE32+ image: the field's position comes from
+/// `e_lfanew`, and a checksum of something that has no such field is not a
+/// number this function will invent. The host oracle compares the result
+/// with `CheckSumMappedFile` on every System32 sample and on fixtures.
+pub fn checksum(file: &[u8]) -> Result<u32> {
+    checksum_typed(file).map_err(anyhow::Error::from)
+}
+
+/// [`checksum`] with its refusal typed (fix round 1, M1).
+pub fn checksum_typed(
+    file: &[u8],
+) -> std::result::Result<u32, crate::pe_provenance::PeProvenanceError> {
+    let view = crate::pe_file::FileView::parse(file)?;
+    let field = view.checksum_field_offset();
+    if field + 4 > file.len() {
+        return Err(
+            crate::pe_provenance::PeProvenanceError::ChecksumFieldPastFile {
+                offset: field,
+                file_len: file.len() as u64,
+            },
+        );
+    }
+    let mut sum: u32 = 0;
+    let fold = |sum: &mut u32, word: u32| {
+        *sum += word;
+        if *sum > 0xFFFF {
+            *sum = (*sum & 0xFFFF) + (*sum >> 16);
+        }
+    };
+    let (words, remainder) = file.as_chunks::<2>();
+    for word in words {
+        fold(&mut sum, u32::from(u16::from_le_bytes(*word)));
+    }
+    if let [last] = remainder {
+        fold(&mut sum, u32::from(*last));
+    }
+    // `CheckSumMappedFile`'s subtraction of the header's field, with its
+    // borrow rule: `if (LOWORD(sum) >= word) sum -= word; else sum =
+    // ((LOWORD(sum) - word) & 0xFFFF) - 1;`.
+    let header = view.checksum;
+    for word in [header & 0xFFFF, header >> 16] {
+        let low = sum & 0xFFFF;
+        sum = if low >= word {
+            sum - word
+        } else {
+            (low.wrapping_sub(word) & 0xFFFF).wrapping_sub(1)
+        };
+    }
+    let sum = (sum & 0xFFFF) + (sum >> 16);
+    let sum = (sum & 0xFFFF) + (sum >> 16);
+    Ok((sum & 0xFFFF).wrapping_add(file.len() as u32))
+}
+
+/// Whether the header's `CheckSum` field matches [`checksum`]: `Some(true)`
+/// or `Some(false)` when the field is non-zero, `None` when it is zero —
+/// the linker writes zero unless asked for a checksum (`/RELEASE`), and a
+/// zero field is "not stated", not "wrong". The loader verifies the field
+/// only for drivers and for images loaded into a session with
+/// `MmVerifyImageIsOkForMpUse`-class checks; for a user-mode DLL a mismatch
+/// is a fact about the file's history (patched after linking, or never
+/// checksummed by a tool that wrote a non-zero value), not a refusal.
+pub fn checksum_matches(file: &[u8]) -> Result<Option<bool>> {
+    checksum_matches_typed(file).map_err(anyhow::Error::from)
+}
+
+/// [`checksum_matches`] with its refusal typed (fix round 1, M1).
+pub fn checksum_matches_typed(
+    file: &[u8],
+) -> std::result::Result<Option<bool>, crate::pe_provenance::PeProvenanceError> {
+    let view = crate::pe_file::FileView::parse(file)?;
+    if view.checksum == 0 {
+        return Ok(None);
+    }
+    Ok(Some(checksum_typed(file)? == view.checksum))
 }
 
 #[cfg(test)]

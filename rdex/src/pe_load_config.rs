@@ -48,6 +48,51 @@
 //! [`crate::PeProcess`] rather than here: see
 //! [`PeProcess::security_cookie`](crate::PeProcess::security_cookie).
 //!
+//! # The Guard tables are read whole — wave 6, task 2 (VectRE item 9, D9)
+//!
+//! [`read_guard_cf_function_table`] and its siblings walk the tables the
+//! structure names — the CFG function table, the EH-continuation table, the
+//! address-taken IAT entry table, the long-jump target table, and the PE32
+//! SafeSEH handler table — and hand back every entry, each held to
+//! [`MAX_GUARD_CF_ENTRIES`] and to the mapped image. These are the pointer
+//! tables a disassembler's function discovery cannot find by following
+//! `call`s: on `vectre.exe` the consumer measured 616 of 14,700 functions
+//! reachable only through them. `crate::pe_seeds::entry_points` is the
+//! reader that turns them into seeds and holds each entry to a code
+//! section.
+//!
+//! **Declared, not gated.** The tables are read as the structure declares
+//! them — a table VA and a count — whether or not the `IMAGE_GUARD_*_PRESENT`
+//! flag the loader gates on is set: an analysis reader wants what a packer or
+//! an old linker left in the structure. The inconsistencies are not silent:
+//! `crate::pe_seeds::entry_points_with_diagnostics` records a `PE0019` note
+//! for a declared table whose flag is clear and for a count declared with a
+//! zero VA ([`read_guard_table_declaration`], [`GuardTable::present_flag`]).
+//!
+//! **The stride is in `GuardFlags`, for every Guard table.** Bits 28..31
+//! (`IMAGE_GUARD_CF_FUNCTION_TABLE_SIZE_MASK`) are the count of *extra*
+//! bytes after each 4-byte RVA; the first extra byte is the entry's flags
+//! (`IMAGE_GUARD_FLAG_FID_SUPPRESSED`, `..EXPORT_SUPPRESSED`,
+//! `..FID_LANGEXCPTHANDLER`, `..FID_XFG`). Measured 2026-09-19 over 2,781
+//! `System32` DLLs: 2,720 declare a stride of 5 and 61 (older, non-CFG
+//! images) a stride of 4; every EH-continuation, address-taken-IAT and
+//! long-jump table read at *that* stride is sorted and lands in the right
+//! kind of section, and read at 4 it is garbage — the flag bytes shift into
+//! the RVAs. The `winnt.h` comment names only the function table; the
+//! host's linker uses the one stride for all four. The SafeSEH table has no
+//! stride: it is a plain array of 4-byte RVAs, `SEHandlerCount` long.
+//!
+//! **XFG.** An entry with `IMAGE_GUARD_FLAG_FID_XFG` has its 64-bit XFG
+//! hash in the eight bytes before the function's first instruction
+//! (`pe_seeds` reads it). `cl.exe` 14.44, 14.51 and 14.52 all accept
+//! `/guard:xfg`, set `IMAGE_GUARD_XFG_ENABLED` (which `winnt.h` 10.0.28000
+//! marks *deprecated*) and emit **no** hash and no `FID_XFG` entry — the
+//! indirect call goes through `__guard_dispatch_icall_fptr`, not the XFG
+//! dispatch; the x86 linker refuses `/GUARD:XFG` outright (LNK1246). The
+//! one shipped image on this host that carries real hashes is
+//! `C:\Windows\System32\appverifUI.dll` (42 of 45 entries), and that is
+//! the oracle's second leg for them.
+//!
 //! # Offsets
 //!
 //! Taken from `winnt.h` (Windows Kits 10.0.28000.0) and checked against real
@@ -60,21 +105,77 @@
 //! the offsets below hold under `pshpack4` and natural alignment alike.
 //!
 //! ```text
-//! IMAGE_LOAD_CONFIG_DIRECTORY32          IMAGE_LOAD_CONFIG_DIRECTORY64
-//!   0x00 DWORD Size                        0x00 DWORD     Size
-//!   0x3C DWORD SecurityCookie              0x58 ULONGLONG SecurityCookie
-//!   0x40 DWORD SEHandlerTable              0x60 ULONGLONG SEHandlerTable
-//!   0x44 DWORD SEHandlerCount              0x68 ULONGLONG SEHandlerCount
-//!   0x48 DWORD GuardCFCheckFunctionPointer 0x70 ULONGLONG GuardCFCheckFunctionPointer
-//!   0x50 DWORD GuardCFFunctionTable        0x80 ULONGLONG GuardCFFunctionTable
-//!   0x54 DWORD GuardCFFunctionCount        0x88 ULONGLONG GuardCFFunctionCount
-//!   0x58 DWORD GuardFlags                  0x90 DWORD     GuardFlags
+//! IMAGE_LOAD_CONFIG_DIRECTORY32               IMAGE_LOAD_CONFIG_DIRECTORY64
+//!   0x00 DWORD Size                             0x00  DWORD     Size
+//!   0x3C DWORD SecurityCookie                   0x58  ULONGLONG SecurityCookie
+//!   0x40 DWORD SEHandlerTable                   0x60  ULONGLONG SEHandlerTable
+//!   0x44 DWORD SEHandlerCount                   0x68  ULONGLONG SEHandlerCount
+//!   0x48 DWORD GuardCFCheckFunctionPointer      0x70  ULONGLONG GuardCFCheckFunctionPointer
+//!   0x50 DWORD GuardCFFunctionTable             0x80  ULONGLONG GuardCFFunctionTable
+//!   0x54 DWORD GuardCFFunctionCount             0x88  ULONGLONG GuardCFFunctionCount
+//!   0x58 DWORD GuardFlags                       0x90  DWORD     GuardFlags
+//!   0x68 DWORD GuardAddressTakenIatEntryTable   0xA0  ULONGLONG GuardAddressTakenIatEntryTable
+//!   0x6C DWORD GuardAddressTakenIatEntryCount   0xA8  ULONGLONG GuardAddressTakenIatEntryCount
+//!   0x70 DWORD GuardLongJumpTargetTable         0xB0  ULONGLONG GuardLongJumpTargetTable
+//!   0x74 DWORD GuardLongJumpTargetCount         0xB8  ULONGLONG GuardLongJumpTargetCount
+//!   0xA4 DWORD GuardEHContinuationTable         0x108 ULONGLONG GuardEHContinuationTable
+//!   0xA8 DWORD GuardEHContinuationCount         0x110 ULONGLONG GuardEHContinuationCount
+//!   0x78 DWORD DynamicValueRelocTable      0xC0 ULONGLONG DynamicValueRelocTable
+//!   0x88 DWORD DynamicValueRelocTableOffset 0xE0 DWORD    DynamicValueRelocTableOffset
+//!   0x8C WORD  DynamicValueRelocTableSection 0xE4 WORD    DynamicValueRelocTableSection
 //! ```
+//!
+//! The `CodeIntegrity` block between `GuardFlags` and the IAT table is 12
+//! bytes at both widths (`WORD Flags, WORD Catalog, DWORD CatalogOffset,
+//! DWORD Reserved`), which is why the 64-bit tables resume at `0xA0`
+//! (8-aligned from `0x94 + 12 = 0xA0`) and the 32-bit ones at `0x68`.
 
 use anyhow::{Result, bail};
 use object::pe;
 
 use crate::pe_image::PeImage;
+
+/// The most entries any Guard table or the SafeSEH table is read with.
+/// Lives in the ceilings registry (D7); re-exported here beside the readers
+/// that enforce it.
+pub use crate::limits::MAX_GUARD_CF_ENTRIES;
+
+/// `IMAGE_GUARD_CF_INSTRUMENTED`: the module performs CFG checks.
+pub const IMAGE_GUARD_CF_INSTRUMENTED: u32 = 0x0000_0100;
+/// `IMAGE_GUARD_CF_FUNCTION_TABLE_PRESENT`: the CFG function table is
+/// valid.
+pub const IMAGE_GUARD_CF_FUNCTION_TABLE_PRESENT: u32 = 0x0000_0400;
+/// `IMAGE_GUARD_CF_EXPORT_SUPPRESSION_INFO_PRESENT`: the address-taken IAT
+/// entry table is present too (`winnt.h`'s own comment).
+pub const IMAGE_GUARD_CF_EXPORT_SUPPRESSION_INFO_PRESENT: u32 = 0x0000_4000;
+/// `IMAGE_GUARD_CF_LONGJUMP_TABLE_PRESENT`: the long-jump target table is
+/// declared — set on every CFG `System32` image on this host, most of which
+/// then declare an empty one.
+pub const IMAGE_GUARD_CF_LONGJUMP_TABLE_PRESENT: u32 = 0x0001_0000;
+/// `IMAGE_GUARD_EH_CONTINUATION_TABLE_PRESENT`: the EH-continuation table
+/// is declared (`/guard:ehcont`, x64 only).
+pub const IMAGE_GUARD_EH_CONTINUATION_TABLE_PRESENT: u32 = 0x0040_0000;
+/// `IMAGE_GUARD_XFG_ENABLED`: built with `/guard:xfg` — *deprecated* in
+/// `winnt.h` 10.0.28000, and on this host's compilers a flag with nothing
+/// behind it (module doc).
+pub const IMAGE_GUARD_XFG_ENABLED: u32 = 0x0080_0000;
+/// `IMAGE_GUARD_CF_FUNCTION_TABLE_SIZE_MASK`: bits 28..31 of `GuardFlags`,
+/// the count of extra bytes after each Guard-table entry's RVA.
+pub const IMAGE_GUARD_CF_FUNCTION_TABLE_SIZE_MASK: u32 = 0xF000_0000;
+/// `IMAGE_GUARD_CF_FUNCTION_TABLE_SIZE_SHIFT`.
+pub const IMAGE_GUARD_CF_FUNCTION_TABLE_SIZE_SHIFT: u32 = 28;
+
+/// `IMAGE_GUARD_FLAG_FID_SUPPRESSED`: the entry is a suppressed target
+/// (valid only once `SetProcessValidCallTargets` unsuppresses it).
+pub const IMAGE_GUARD_FLAG_FID_SUPPRESSED: u8 = 0x01;
+/// `IMAGE_GUARD_FLAG_EXPORT_SUPPRESSED`: an export, suppressed until
+/// `GetProcAddress` names it — what the linker marks every export with.
+pub const IMAGE_GUARD_FLAG_EXPORT_SUPPRESSED: u8 = 0x02;
+/// `IMAGE_GUARD_FLAG_FID_LANGEXCPTHANDLER`: a language exception handler.
+pub const IMAGE_GUARD_FLAG_FID_LANGEXCPTHANDLER: u8 = 0x04;
+/// `IMAGE_GUARD_FLAG_FID_XFG`: the function carries an XFG hash in the
+/// eight bytes before it.
+pub const IMAGE_GUARD_FLAG_FID_XFG: u8 = 0x08;
 
 /// The `/GS` cookie placeholder the MSVC CRT links into a PE32 image
 /// (`__security_cookie` in `gs_cookie.c`): what a 32-bit image's cookie holds
@@ -87,18 +188,35 @@ pub const DEFAULT_SECURITY_COOKIE_32: u32 = 0xBB40_E64E;
 pub const DEFAULT_SECURITY_COOKIE_64: u64 = 0x0000_2B99_2DDF_A232;
 
 /// The fields of one width's structure, as `(offset, width)`.
-struct Layout {
-    security_cookie: (usize, usize),
-    se_handler_table: (usize, usize),
-    se_handler_count: (usize, usize),
-    guard_cf_check_function_pointer: (usize, usize),
-    guard_cf_function_table: (usize, usize),
-    guard_cf_function_count: (usize, usize),
-    guard_flags: (usize, usize),
+///
+/// `pub(crate)` since wave 6 task 4 (fix round 1, L4): `pe_security.rs` and
+/// `pe_dvrt.rs` read the same structure from the file and take their offsets
+/// from here, so the layout is stated once in `src` and pinned once against
+/// `winnt.h` below.
+pub(crate) struct Layout {
+    pub(crate) security_cookie: (usize, usize),
+    pub(crate) se_handler_table: (usize, usize),
+    pub(crate) se_handler_count: (usize, usize),
+    pub(crate) guard_cf_check_function_pointer: (usize, usize),
+    pub(crate) guard_cf_function_table: (usize, usize),
+    pub(crate) guard_cf_function_count: (usize, usize),
+    pub(crate) guard_flags: (usize, usize),
+    /// `DynamicValueRelocTable`, the older VA form (task 4).
+    pub(crate) dynamic_value_reloc_table: (usize, usize),
+    /// `DynamicValueRelocTableOffset` (task 4).
+    pub(crate) dynamic_value_reloc_table_offset: (usize, usize),
+    /// `DynamicValueRelocTableSection`, 1-based (task 4).
+    pub(crate) dynamic_value_reloc_table_section: (usize, usize),
+    pub(crate) guard_address_taken_iat_entry_table: (usize, usize),
+    pub(crate) guard_address_taken_iat_entry_count: (usize, usize),
+    pub(crate) guard_long_jump_target_table: (usize, usize),
+    pub(crate) guard_long_jump_target_count: (usize, usize),
+    pub(crate) guard_eh_continuation_table: (usize, usize),
+    pub(crate) guard_eh_continuation_count: (usize, usize),
 }
 
 /// `IMAGE_LOAD_CONFIG_DIRECTORY32`.
-const LAYOUT_32: Layout = Layout {
+pub(crate) const LAYOUT_32: Layout = Layout {
     security_cookie: (0x3C, 4),
     se_handler_table: (0x40, 4),
     se_handler_count: (0x44, 4),
@@ -106,10 +224,19 @@ const LAYOUT_32: Layout = Layout {
     guard_cf_function_table: (0x50, 4),
     guard_cf_function_count: (0x54, 4),
     guard_flags: (0x58, 4),
+    guard_address_taken_iat_entry_table: (0x68, 4),
+    guard_address_taken_iat_entry_count: (0x6C, 4),
+    guard_long_jump_target_table: (0x70, 4),
+    guard_long_jump_target_count: (0x74, 4),
+    guard_eh_continuation_table: (0xA4, 4),
+    guard_eh_continuation_count: (0xA8, 4),
+    dynamic_value_reloc_table: (0x78, 4),
+    dynamic_value_reloc_table_offset: (0x88, 4),
+    dynamic_value_reloc_table_section: (0x8C, 2),
 };
 
 /// `IMAGE_LOAD_CONFIG_DIRECTORY64`.
-const LAYOUT_64: Layout = Layout {
+pub(crate) const LAYOUT_64: Layout = Layout {
     security_cookie: (0x58, 8),
     se_handler_table: (0x60, 8),
     se_handler_count: (0x68, 8),
@@ -117,6 +244,15 @@ const LAYOUT_64: Layout = Layout {
     guard_cf_function_table: (0x80, 8),
     guard_cf_function_count: (0x88, 8),
     guard_flags: (0x90, 4),
+    guard_address_taken_iat_entry_table: (0xA0, 8),
+    guard_address_taken_iat_entry_count: (0xA8, 8),
+    guard_long_jump_target_table: (0xB0, 8),
+    guard_long_jump_target_count: (0xB8, 8),
+    guard_eh_continuation_table: (0x108, 8),
+    guard_eh_continuation_count: (0x110, 8),
+    dynamic_value_reloc_table: (0xC0, 8),
+    dynamic_value_reloc_table_offset: (0xE0, 4),
+    dynamic_value_reloc_table_section: (0xE4, 2),
 };
 
 /// What the load configuration directory declares, as far as its `Size` goes.
@@ -147,6 +283,325 @@ pub struct PeLoadConfig {
     pub guard_flags: Option<u32>,
 }
 
+impl PeLoadConfig {
+    /// Bytes per Guard-table entry — `4 + (GuardFlags >> 28)`, the RVA plus
+    /// the extra bytes `IMAGE_GUARD_CF_FUNCTION_TABLE_SIZE_MASK` declares —
+    /// or `None` when `Size` stops before `GuardFlags`. One stride for every
+    /// Guard table; see the module doc for the measurement.
+    pub fn guard_table_stride(&self) -> Option<usize> {
+        self.guard_flags.map(guard_table_stride)
+    }
+}
+
+/// `4 + (flags >> 28)`: the per-entry stride the flags declare.
+pub fn guard_table_stride(flags: u32) -> usize {
+    4 + ((flags & IMAGE_GUARD_CF_FUNCTION_TABLE_SIZE_MASK)
+        >> IMAGE_GUARD_CF_FUNCTION_TABLE_SIZE_SHIFT) as usize
+}
+
+/// One entry of a Guard table: the RVA and the first extra byte — the
+/// `IMAGE_GUARD_FLAG_*` byte — or `0` for a table whose stride is 4.
+/// `#[non_exhaustive]`: a stride above 5 would add a second extra byte
+/// (fix round 1, L12); build one with [`GuardTableEntry::new`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct GuardTableEntry {
+    /// The entry's RVA: a function's first instruction in the CFG,
+    /// EH-continuation and long-jump tables; an IAT *slot* in the
+    /// address-taken IAT entry table.
+    pub rva: u32,
+    /// The `IMAGE_GUARD_FLAG_*` byte (`FID_SUPPRESSED`, `EXPORT_SUPPRESSED`,
+    /// `FID_LANGEXCPTHANDLER`, `FID_XFG`), or `0` when the stride carries
+    /// none.
+    pub flags: u8,
+}
+
+impl GuardTableEntry {
+    /// An entry with the two fields named.
+    pub fn new(rva: u32, flags: u8) -> Self {
+        GuardTableEntry { rva, flags }
+    }
+}
+
+/// Which Guard table [`read_guard_table`] reads — one name per field pair,
+/// so a refusal says which table it is about.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GuardTable {
+    /// `GuardCFFunctionTable`/`Count`: every valid indirect-call target —
+    /// every function whose address is taken, plus the exports.
+    CfFunction,
+    /// `GuardEHContinuationTable`/`Count`: every address an exception
+    /// dispatch may resume at (`/guard:ehcont`, x64).
+    EhContinuation,
+    /// `GuardAddressTakenIatEntryTable`/`Count`: the IAT slots whose
+    /// *contents* are taken as values (`&GetCurrentProcessId`).
+    AddressTakenIatEntry,
+    /// `GuardLongJumpTargetTable`/`Count`: every `setjmp` return address.
+    LongJumpTarget,
+}
+
+impl GuardTable {
+    /// The `GuardFlags` bit that says this table is *valid* — what the kernel
+    /// (`MiParseImageCfgBits`) and `ntdll` gate the table on. This reader
+    /// reads what the structure **declares**, flag or no flag (an analysis
+    /// reader wants the table a packer left behind); `crate::pe_seeds`
+    /// records a `PE0019` note when the flag is clear on a declared table,
+    /// or a count is declared with a zero table VA.
+    pub fn present_flag(self) -> u32 {
+        match self {
+            GuardTable::CfFunction => IMAGE_GUARD_CF_FUNCTION_TABLE_PRESENT,
+            GuardTable::EhContinuation => IMAGE_GUARD_EH_CONTINUATION_TABLE_PRESENT,
+            // `winnt.h`'s own comment on the flag: it "also infers that the
+            // address taken taken IAT table is also present".
+            GuardTable::AddressTakenIatEntry => IMAGE_GUARD_CF_EXPORT_SUPPRESSION_INFO_PRESENT,
+            GuardTable::LongJumpTarget => IMAGE_GUARD_CF_LONGJUMP_TABLE_PRESENT,
+        }
+    }
+
+    /// The `winnt.h` field name, for messages.
+    pub fn field_name(self) -> &'static str {
+        match self {
+            GuardTable::CfFunction => "GuardCFFunctionTable",
+            GuardTable::EhContinuation => "GuardEHContinuationTable",
+            GuardTable::AddressTakenIatEntry => "GuardAddressTakenIatEntryTable",
+            GuardTable::LongJumpTarget => "GuardLongJumpTargetTable",
+        }
+    }
+
+    fn fields(self, layout: &Layout) -> ((usize, usize), (usize, usize)) {
+        match self {
+            GuardTable::CfFunction => (
+                layout.guard_cf_function_table,
+                layout.guard_cf_function_count,
+            ),
+            GuardTable::EhContinuation => (
+                layout.guard_eh_continuation_table,
+                layout.guard_eh_continuation_count,
+            ),
+            GuardTable::AddressTakenIatEntry => (
+                layout.guard_address_taken_iat_entry_table,
+                layout.guard_address_taken_iat_entry_count,
+            ),
+            GuardTable::LongJumpTarget => (
+                layout.guard_long_jump_target_table,
+                layout.guard_long_jump_target_count,
+            ),
+        }
+    }
+}
+
+/// The load config structure's bytes (to its own `Size`) and the layout for
+/// this image's width, or `None` for an image that declares no directory.
+/// The two refusals are [`read_pe_load_config`]'s.
+fn structure_of(image: &PeImage) -> Result<Option<(u32, &[u8], &'static Layout)>> {
+    let Some((directory_rva, _directory_size)) =
+        image.data_directory(pe::IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG)
+    else {
+        return Ok(None);
+    };
+    let start = directory_rva as usize;
+    let bytes = image.image();
+    let Some(size_bytes) = start.checked_add(4).and_then(|end| bytes.get(start..end)) else {
+        bail!(
+            "this image's load config directory at RVA {directory_rva:#x} has no room for the structure's own 4-byte Size field before the mapped image ends ({} bytes)",
+            bytes.len()
+        );
+    };
+    let size = u32::from_le_bytes(size_bytes.try_into().expect("four bytes"));
+    let Some(structure) = start
+        .checked_add(size as usize)
+        .and_then(|end| bytes.get(start..end))
+    else {
+        bail!(
+            "this image's load config structure at RVA {directory_rva:#x} says it is {size:#x} bytes, which runs past the mapped image ({:#x} bytes)",
+            bytes.len()
+        );
+    };
+    let layout = if image.is_64_bit() {
+        &LAYOUT_64
+    } else {
+        &LAYOUT_32
+    };
+    Ok(Some((size, structure, layout)))
+}
+
+/// A field of the structure, `None` when `Size` stops before the end of it.
+fn field(structure: &[u8], (offset, width): (usize, usize)) -> Option<u64> {
+    let bytes = structure.get(offset..offset.checked_add(width)?)?;
+    let mut value = [0u8; 8];
+    value[..width].copy_from_slice(bytes);
+    Some(u64::from_le_bytes(value))
+}
+
+/// A `(VA, count)` table declared by the structure, resolved to the
+/// `(rva, count)` of its first entry: `None` when `Size` stops before either
+/// field or the VA is zero (the table is not declared); an error when the
+/// count is above [`MAX_GUARD_CF_ENTRIES`] or the VA is not inside the image.
+fn declared_table(
+    image: &PeImage,
+    structure: &[u8],
+    what: &str,
+    table: (usize, usize),
+    count: (usize, usize),
+) -> Result<Option<(u32, u64)>> {
+    let (Some(va), Some(count)) = (field(structure, table), field(structure, count)) else {
+        return Ok(None);
+    };
+    if va == 0 {
+        return Ok(None);
+    }
+    if count > MAX_GUARD_CF_ENTRIES {
+        bail!(
+            "this image's {what} at {va:#x} declares {count} entries, more than MAX_GUARD_CF_ENTRIES ({MAX_GUARD_CF_ENTRIES}); not a table this reader will allocate for"
+        );
+    }
+    let Some(rva) = va
+        .checked_sub(image.base())
+        .filter(|rva| *rva < image.size_of_image())
+    else {
+        bail!(
+            "this image's {what} is at {va:#x}, which is not inside the {:#x} bytes mapped at {:#x}",
+            image.size_of_image(),
+            image.base()
+        );
+    };
+    Ok(Some((rva as u32, count)))
+}
+
+/// One Guard table of the load config, every entry, read at the stride
+/// `GuardFlags` declares — empty when the image has no load config, its
+/// `Size` stops before the table's fields, or the table's VA is zero.
+///
+/// Refused by name when: the count is above [`MAX_GUARD_CF_ENTRIES`]; the
+/// table's VA is outside the image; `GuardFlags` is not covered by `Size`
+/// while the table is (the stride would be a guess); the table's
+/// `count * stride` bytes run past the mapped image. Every entry is
+/// returned **as the file stores it** — an RVA outside any section is the
+/// caller's to judge (`crate::pe_seeds::entry_points` drops it with a
+/// `PE0018` and holds the rest to a code section).
+pub fn read_guard_table(image: &PeImage, which: GuardTable) -> Result<Vec<GuardTableEntry>> {
+    let Some((_, structure, layout)) = structure_of(image)? else {
+        return Ok(Vec::new());
+    };
+    let (table, count) = which.fields(layout);
+    let Some((rva, count)) = declared_table(image, structure, which.field_name(), table, count)?
+    else {
+        return Ok(Vec::new());
+    };
+    let Some(flags) = field(structure, layout.guard_flags) else {
+        bail!(
+            "this image declares a {} of {count} entries but its load config's Size ({:#x}) stops before GuardFlags, which holds the per-entry stride; the table cannot be read at a guessed stride",
+            which.field_name(),
+            structure.len()
+        );
+    };
+    let stride = guard_table_stride(flags as u32);
+    read_rva_table(image, which.field_name(), rva, count, stride)
+}
+
+/// `count` entries of `stride` bytes from `rva`, the RVA in the first four
+/// bytes of each and the flags byte, when the stride has one, in the fifth.
+fn read_rva_table(
+    image: &PeImage,
+    what: &str,
+    rva: u32,
+    count: u64,
+    stride: usize,
+) -> Result<Vec<GuardTableEntry>> {
+    let bytes = image.image();
+    let start = rva as usize;
+    let length = (count as usize).checked_mul(stride).ok_or_else(|| {
+        anyhow::anyhow!("this image's {what}: {count} entries of {stride} bytes overflow")
+    })?;
+    let Some(table) = start
+        .checked_add(length)
+        .and_then(|end| bytes.get(start..end))
+    else {
+        bail!(
+            "this image's {what} at RVA {rva:#x} declares {count} entries of {stride} bytes ({length:#x} bytes), which runs past the mapped image ({:#x} bytes)",
+            bytes.len()
+        );
+    };
+    Ok(table
+        .chunks_exact(stride)
+        .map(|entry| GuardTableEntry {
+            rva: u32::from_le_bytes(entry[..4].try_into().expect("four bytes")),
+            flags: entry.get(4).copied().unwrap_or(0),
+        })
+        .collect())
+}
+
+/// What the structure **declares** for one Guard table — `(VA, count)` as
+/// the file stores them, unchecked — or `None` when the image has no load
+/// config or `Size` stops before the fields. What [`read_guard_table`] reads
+/// is bounded; this is for a caller that wants to notice a declaration the
+/// reader answers nothing for: a count with a zero VA, a VA with a zero
+/// count (fix round 1, L2).
+pub fn read_guard_table_declaration(
+    image: &PeImage,
+    which: GuardTable,
+) -> Result<Option<(u64, u64)>> {
+    let Some((_, structure, layout)) = structure_of(image)? else {
+        return Ok(None);
+    };
+    let (table, count) = which.fields(layout);
+    Ok(match (field(structure, table), field(structure, count)) {
+        (Some(va), Some(count)) => Some((va, count)),
+        _ => None,
+    })
+}
+
+/// `GuardCFFunctionTable`, every entry — see [`read_guard_table`].
+pub fn read_guard_cf_function_table(image: &PeImage) -> Result<Vec<GuardTableEntry>> {
+    read_guard_table(image, GuardTable::CfFunction)
+}
+
+/// `GuardEHContinuationTable`, every entry — see [`read_guard_table`].
+pub fn read_guard_eh_continuation_table(image: &PeImage) -> Result<Vec<GuardTableEntry>> {
+    read_guard_table(image, GuardTable::EhContinuation)
+}
+
+/// `GuardAddressTakenIatEntryTable`, every entry (each RVA is an IAT slot,
+/// not code) — see [`read_guard_table`].
+pub fn read_guard_address_taken_iat_entry_table(image: &PeImage) -> Result<Vec<GuardTableEntry>> {
+    read_guard_table(image, GuardTable::AddressTakenIatEntry)
+}
+
+/// `GuardLongJumpTargetTable`, every entry — see [`read_guard_table`].
+pub fn read_guard_long_jump_target_table(image: &PeImage) -> Result<Vec<GuardTableEntry>> {
+    read_guard_table(image, GuardTable::LongJumpTarget)
+}
+
+/// The PE32 SafeSEH handler table — `SEHandlerTable`, `SEHandlerCount`
+/// entries of four bytes, no stride — as RVAs; empty for a PE32+ image
+/// (x64 has no `FS:[0]` chain and the linker writes zero there), for an
+/// image without a load config, or for one whose `Size` stops before the
+/// fields or whose table VA is zero. Refused by name above
+/// [`MAX_GUARD_CF_ENTRIES`], outside the image, or past its end.
+pub fn read_se_handler_table(image: &PeImage) -> Result<Vec<u32>> {
+    if image.is_64_bit() {
+        return Ok(Vec::new());
+    }
+    let Some((_, structure, layout)) = structure_of(image)? else {
+        return Ok(Vec::new());
+    };
+    let Some((rva, count)) = declared_table(
+        image,
+        structure,
+        "SEHandlerTable",
+        layout.se_handler_table,
+        layout.se_handler_count,
+    )?
+    else {
+        return Ok(Vec::new());
+    };
+    Ok(read_rva_table(image, "SEHandlerTable", rva, count, 4)?
+        .into_iter()
+        .map(|entry| entry.rva)
+        .collect())
+}
+
 /// The image's load configuration directory, or `None` when it declares none
 /// (no RVA, or a zero size — presence is by [`PeImage::data_directory`], as
 /// for every directory but the two import walks).
@@ -159,45 +614,25 @@ pub struct PeLoadConfig {
 /// wrong field gets a plausible value. `PeImage::load` bounds the *directory*
 /// to `SizeOfImage`; it does not bound the structure, which is why this check
 /// is live here.
+///
+/// A `Size` of `0..=3` — a structure that does not even cover its own `Size`
+/// field, which is what a load config in the zero-filled tail of a section
+/// mapped short under `TruncatedFilePolicy::MapWhatIsThere` looks like — is
+/// `Ok(Some(PeLoadConfig { size, .. }))` with every field `None`, exactly as
+/// this reader answered before wave 6 task 2: a structure that declares
+/// nothing is not a refusal, it is a structure with no fields, and the
+/// `size` it reports says so. (Task 2's first draft re-read the four bytes
+/// out of the empty slice and panicked; the never-panic harness now sweeps
+/// every truncation of a fixture that carries one — fix round 1, H1.)
 pub fn read_pe_load_config(image: &PeImage) -> Result<Option<PeLoadConfig>> {
-    let Some((directory_rva, _directory_size)) =
-        image.data_directory(pe::IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG)
-    else {
+    let Some((size, structure, layout)) = structure_of(image)? else {
         return Ok(None);
-    };
-
-    let start = directory_rva as usize;
-    let bytes = image.image();
-    let Some(size_bytes) = bytes.get(start..start + 4) else {
-        bail!(
-            "this image's load config directory at RVA {directory_rva:#x} has no room for the structure's own 4-byte Size field before the mapped image ends ({} bytes)",
-            bytes.len()
-        );
-    };
-    let size = u32::from_le_bytes(size_bytes.try_into().expect("four bytes"));
-
-    let Some(structure) = bytes.get(start..start + size as usize) else {
-        bail!(
-            "this image's load config structure at RVA {directory_rva:#x} says it is {size:#x} bytes, which runs past the mapped image ({:#x} bytes)",
-            bytes.len()
-        );
-    };
-
-    let layout = if image.is_64_bit() {
-        &LAYOUT_64
-    } else {
-        &LAYOUT_32
     };
 
     // A field exists only when `Size` covers the whole of it. Reading it
     // otherwise would hand back whatever the linker put after the structure —
     // padding, or the next object in `.rdata` — as a VA.
-    let field = |(offset, width): (usize, usize)| -> Option<u64> {
-        let bytes = structure.get(offset..offset + width)?;
-        let mut value = [0u8; 8];
-        value[..width].copy_from_slice(bytes);
-        Some(u64::from_le_bytes(value))
-    };
+    let field = |at: (usize, usize)| -> Option<u64> { field(structure, at) };
     let pair = |table: (usize, usize), count: (usize, usize)| -> Option<(u64, u64)> {
         Some((field(table)?, field(count)?))
     };
@@ -231,6 +666,9 @@ mod tests {
         assert_eq!(LAYOUT_32.guard_cf_function_table, (0x50, 4));
         assert_eq!(LAYOUT_32.guard_cf_function_count, (0x54, 4));
         assert_eq!(LAYOUT_32.guard_flags, (0x58, 4));
+        assert_eq!(LAYOUT_32.dynamic_value_reloc_table, (0x78, 4));
+        assert_eq!(LAYOUT_32.dynamic_value_reloc_table_offset, (0x88, 4));
+        assert_eq!(LAYOUT_32.dynamic_value_reloc_table_section, (0x8C, 2));
 
         assert_eq!(LAYOUT_64.security_cookie, (0x58, 8));
         assert_eq!(LAYOUT_64.se_handler_table, (0x60, 8));
@@ -239,6 +677,34 @@ mod tests {
         assert_eq!(LAYOUT_64.guard_cf_function_table, (0x80, 8));
         assert_eq!(LAYOUT_64.guard_cf_function_count, (0x88, 8));
         assert_eq!(LAYOUT_64.guard_flags, (0x90, 4));
+        assert_eq!(LAYOUT_64.dynamic_value_reloc_table, (0xC0, 8));
+        assert_eq!(LAYOUT_64.dynamic_value_reloc_table_offset, (0xE0, 4));
+        assert_eq!(LAYOUT_64.dynamic_value_reloc_table_section, (0xE4, 2));
+
+        assert_eq!(LAYOUT_32.guard_address_taken_iat_entry_table, (0x68, 4));
+        assert_eq!(LAYOUT_32.guard_address_taken_iat_entry_count, (0x6C, 4));
+        assert_eq!(LAYOUT_32.guard_long_jump_target_table, (0x70, 4));
+        assert_eq!(LAYOUT_32.guard_long_jump_target_count, (0x74, 4));
+        assert_eq!(LAYOUT_32.guard_eh_continuation_table, (0xA4, 4));
+        assert_eq!(LAYOUT_32.guard_eh_continuation_count, (0xA8, 4));
+
+        assert_eq!(LAYOUT_64.guard_address_taken_iat_entry_table, (0xA0, 8));
+        assert_eq!(LAYOUT_64.guard_address_taken_iat_entry_count, (0xA8, 8));
+        assert_eq!(LAYOUT_64.guard_long_jump_target_table, (0xB0, 8));
+        assert_eq!(LAYOUT_64.guard_long_jump_target_count, (0xB8, 8));
+        assert_eq!(LAYOUT_64.guard_eh_continuation_table, (0x108, 8));
+        assert_eq!(LAYOUT_64.guard_eh_continuation_count, (0x110, 8));
+    }
+
+    /// The stride is `4 + bits 28..31`, and nothing else in the flags moves
+    /// it: `0x10417500` (every CFG System32 image on this host) is 5,
+    /// `0x00000100` (an old CFG image) is 4, `0xF0000000` is the widest, 19.
+    #[test]
+    fn the_stride_is_the_top_nibble_plus_four() {
+        assert_eq!(guard_table_stride(0x1041_7500), 5);
+        assert_eq!(guard_table_stride(0x0000_0100), 4);
+        assert_eq!(guard_table_stride(0xF000_0000), 19);
+        assert_eq!(guard_table_stride(0x0FFF_FFFF), 4);
     }
 
     /// The placeholders have their low bit clear, which is what lets a

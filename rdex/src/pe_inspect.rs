@@ -8,6 +8,13 @@ use object::LittleEndian as LE;
 use object::pe;
 use object::read::pe::{ImageNtHeaders, ImageOptionalHeader};
 
+use crate::pe_clr::ClrHeader;
+use crate::pe_dvrt::DynamicRelocationTable;
+use crate::pe_identity::DigestAlgorithm;
+use crate::pe_image::PeImage;
+use crate::pe_rich::RichHeader;
+use crate::pe_security::SecurityFeatures;
+
 /// Lightweight PE facts from headers + section table only.
 #[derive(Debug, Clone)]
 pub struct PeInspect {
@@ -53,7 +60,7 @@ impl PeInspect {
         let dos = pe::ImageDosHeader::parse(file)
             .map_err(|error| anyhow!("this file has no usable DOS header: {error}"))?;
         let mut offset = u64::from(dos.nt_headers_offset());
-        let (nt, directories) = Nt::parse(file, &mut offset)
+        let (nt, _directories) = Nt::parse(file, &mut offset)
             .map_err(|error| anyhow!("this file has no usable PE headers: {error}"))?;
         let section_table = nt
             .sections(file, offset)
@@ -64,7 +71,12 @@ impl PeInspect {
         let machine = file_header.machine.get(LE).0;
         let is_64_bit = nt.is_type_64();
         crate::pe_image::check_machine(machine, is_64_bit)?;
-        crate::pe_image::check_not_managed(&directories)?;
+        // A managed image is described, not refused: `PeImage::load` refuses
+        // it (`PE0006`), and the way to know that before trying is
+        // [`clr_header`](Self::clr_header) on this probe (wave 6 task 4,
+        // item 8). Until then `from_bytes` called `check_not_managed` too,
+        // which made a header-only probe refuse the one class of file a
+        // probe exists to name.
         let mut section_names = Vec::with_capacity(section_table.len());
         for header in section_table.iter() {
             let name = String::from_utf8_lossy(&header.name)
@@ -110,6 +122,88 @@ impl PeInspect {
             self.preferred_base
                 .wrapping_add(u64::from(self.entry_point_rva)),
         )
+    }
+
+    // -----------------------------------------------------------------------
+    // Provenance and identity — wave 6 task 4 (VectRE items 7, 8, 17; audit
+    // D9, D10). Each is a reader over the **file's** bytes: `PeInspect` keeps
+    // no copy of the file (it is the no-allocation probe), so every method
+    // takes the same `file` `from_bytes` was given and forwards to the
+    // free function that owns the rule. The value of going through
+    // `PeInspect` is that the file has already been found to be a PE this
+    // crate can describe; the value of the free functions is that a caller
+    // with only the bytes can ask directly.
+    // -----------------------------------------------------------------------
+
+    /// The Rich header, or `None` when the file has none —
+    /// [`crate::pe_rich::read_rich_header`].
+    pub fn rich_header(&self, file: &[u8]) -> Option<RichHeader> {
+        crate::pe_rich::read_rich_header(file)
+    }
+
+    /// The MD5 of the Rich header in the clear —
+    /// [`crate::pe_rich::rich_hash`].
+    pub fn rich_hash(&self, file: &[u8]) -> Option<[u8; 16]> {
+        crate::pe_rich::rich_hash(file)
+    }
+
+    /// The CLR header of a .NET image, or `None` for a native one —
+    /// [`crate::pe_clr::read_clr_header`]. A `Some` is what
+    /// `PeImage::load` refuses (`PE0006`); this is how to say so by name.
+    pub fn clr_header(&self, file: &[u8]) -> Result<Option<ClrHeader>> {
+        crate::pe_clr::read_clr_header(file)
+    }
+
+    /// The bytes after the last section's raw data, as `(offset, length)`
+    /// — [`crate::pe_image::overlay`].
+    pub fn overlay(&self, file: &[u8]) -> Result<Option<(u64, u64)>> {
+        crate::pe_image::overlay(file)
+    }
+
+    /// The PE checksum as `imagehlp` computes it —
+    /// [`crate::pe_image::checksum`].
+    pub fn checksum(&self, file: &[u8]) -> Result<u32> {
+        crate::pe_image::checksum(file)
+    }
+
+    /// Whether the header's `CheckSum` matches the file; `None` when the
+    /// field is zero — [`crate::pe_image::checksum_matches`].
+    pub fn checksum_matches(&self, file: &[u8]) -> Result<Option<bool>> {
+        crate::pe_image::checksum_matches(file)
+    }
+
+    /// The mitigation summary — [`crate::pe_security::security_features`].
+    pub fn security_features(&self, file: &[u8]) -> Result<SecurityFeatures> {
+        crate::pe_security::security_features(file)
+    }
+
+    /// The dynamic value relocation table, or `None` when the load config
+    /// declares none — [`crate::pe_dvrt::read_dynamic_relocation_table`].
+    ///
+    /// What is decoded, measured 2026-09-19 on this host: the retpoline
+    /// kinds (symbols 3, 4, 5) and absolute symbols, which `ntoskrnl.exe`
+    /// carries and is the oracle for (3,900 fixups against `dumpbin`); the
+    /// user-mode DLLs measured (`kernel32.dll`, `ntdll.dll`) carry one
+    /// `FunctionOverride` (symbol 7) relocation each, which is named and
+    /// delimited but carried `undecoded` — decoding it is the named
+    /// follow-up in `docs/VECTRE-REQUESTS-STATUS.md`.
+    pub fn dvrt(&self, file: &[u8]) -> Result<Option<DynamicRelocationTable>> {
+        crate::pe_dvrt::read_dynamic_relocation_table(file)
+    }
+
+    /// The Authenticode digest under `algorithm` —
+    /// [`crate::pe_identity::authentihash`].
+    pub fn authentihash(&self, file: &[u8], algorithm: DigestAlgorithm) -> Result<Vec<u8>> {
+        crate::pe_identity::authentihash(file, algorithm)
+    }
+
+    /// The import hash of the mapped image —
+    /// [`crate::pe_identity::imphash`]. It takes a [`PeImage`] rather than
+    /// the file because the import walk is `read_pe_imports` over the mapped
+    /// image, and a second walker over the file would be a second reader
+    /// that could disagree with the first.
+    pub fn imphash(&self, image: &PeImage) -> Result<Option<[u8; 16]>> {
+        crate::pe_identity::imphash(image)
     }
 }
 

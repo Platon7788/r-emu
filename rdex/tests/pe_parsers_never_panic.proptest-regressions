@@ -15,3 +15,4 @@ cc 9099e23f0b1d36ce73486d278f209c8478a0428e63ba8fcd775ea6bc0d06aae8 # shrinks to
 cc 3e7b3ac4f7ae46d1a50e9d0bb6cfd727e85dfaf2999da1b60e4331932acb6f00 # shrinks to which = 25, mutations = [FlipByte { at: 304, xor: 0 }]
 cc c9d7508f6013b01c20b915a44f983e325ebf1ce458db1e76fbee62808d6d07c4 # shrinks to which = 55, mutations = [FlipByte { at: 2, xor: 0 }]
 cc 0899d0fd0a8d59ceeade86b99835f72d29dd3c41538ec22ee3323b7040091f4b # shrinks to which = 27, mutations = [RvaAtEdge { at: 84 }]
+cc 9c879307abcd1f3652d74761bc76c469ec5cd97a7061f5165b10df84920c4de2 # shrinks to which = 45, mutations = [TruncateAtBoundary { boundary: 128 }]

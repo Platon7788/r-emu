@@ -1034,6 +1034,534 @@ pub(crate) fn resolve_indirect(
     Ok(PeRuntimeFunction::from_bytes(&bytes))
 }
 
+// ===========================================================================
+// Handler kinds, scope tables and the /GS handler data — wave 6, task 2
+// (VectRE item 10a; audit decisions D8, D9)
+// ===========================================================================
+
+/// Which language-specific handler an `UNWIND_INFO` names, resolved from
+/// the handler's **name** — the caller's resolver answers it: VectRE has one,
+/// this crate's environment has one, and [`handler_name_in_image`] is the
+/// one that reads a file image. The name decides the shape of the data
+/// after `ExceptionHandler`, which is why this is a table rather than a
+/// string comparison at each reader (D8):
+///
+/// | kind | handler data |
+/// |---|---|
+/// | [`CSpecificHandler`](Self::CSpecificHandler) | `SCOPE_TABLE_AMD64` |
+/// | [`GsHandlerCheck`](Self::GsHandlerCheck) | `GS_HANDLER_DATA` alone (a leaf with a `/GS` cookie and no `__try`) |
+/// | [`GsHandlerCheckSeh`](Self::GsHandlerCheckSeh) | `SCOPE_TABLE_AMD64`, **then** `GS_HANDLER_DATA` |
+/// | [`GsHandlerCheckEh`](Self::GsHandlerCheckEh) / [`GsHandlerCheckEh4`](Self::GsHandlerCheckEh4) | the `FuncInfo` RVA, then `GS_HANDLER_DATA` (task 3 reads the `FuncInfo`) |
+/// | [`CxxFrameHandler3`](Self::CxxFrameHandler3) / [`CxxFrameHandler4`](Self::CxxFrameHandler4) | the `FuncInfo` RVA (task 3) |
+/// | [`Other`](Self::Other) | not this crate's to read |
+///
+/// **The GS data is a suffix, not a prefix.** The wave-6 brief said
+/// `scope_table_of` skips an 8-byte GS prefix before the scope table;
+/// measured 2026-09-19 on `seh.c`'s `seh_with_gs_buffer` (handler
+/// `__GSHandlerCheck_SEH`, `cl.exe` 14.51 x64 `/GS /guard:cf /Od`), the
+/// handler data is `Count = 1`, one scope record, and *then* `0x61` — the
+/// cookie offset `0x60` with the `EHandler` bit — which is what
+/// `gshandlerseh.c` reads at `&ScopeTable->ScopeRecord[ScopeTable->Count]`.
+/// The host wins: the scope table is read first and
+/// [`gs_handler_data_of`] reads what follows it.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum HandlerKind {
+    /// `__C_specific_handler`: `__try`/`__except`/`__finally` in C, or a
+    /// C++ function without a `/GS` buffer.
+    CSpecificHandler,
+    /// `__GSHandlerCheck`: a `/GS` cookie check on a function with no
+    /// `__try` and no C++ EH.
+    GsHandlerCheck,
+    /// `__GSHandlerCheck_SEH`: the cookie check and then
+    /// `__C_specific_handler`'s search.
+    GsHandlerCheckSeh,
+    /// `__GSHandlerCheck_EH`: the cookie check and then `__CxxFrameHandler3`.
+    GsHandlerCheckEh,
+    /// `__GSHandlerCheck_EH4`: the cookie check and then `__CxxFrameHandler4`.
+    GsHandlerCheckEh4,
+    /// `__CxxFrameHandler3`: C++ EH, the uncompressed `FuncInfo`.
+    CxxFrameHandler3,
+    /// `__CxxFrameHandler4`: C++ EH, the compressed `FuncInfo` (VS 2019+).
+    CxxFrameHandler4,
+    /// Any other name — a hand-written handler, `_C_specific_handler`
+    /// spelled by an unfamiliar toolchain, a runtime's own.
+    Other(String),
+}
+
+impl HandlerKind {
+    /// The kind a handler *name* means — the bare name, an `__imp_` slot
+    /// name, or a name the resolver decorated with a module prefix
+    /// (`ntdll!__C_specific_handler`, `vcruntime140.dll!__C_specific_handler`)
+    /// all resolve the same way; anything else is [`Other`](Self::Other)
+    /// with the name kept.
+    pub fn from_name(name: &str) -> HandlerKind {
+        let bare = name.rsplit('!').next().unwrap_or(name);
+        let bare = bare.strip_prefix("__imp_").unwrap_or(bare);
+        match bare {
+            "__C_specific_handler" => HandlerKind::CSpecificHandler,
+            "__GSHandlerCheck" => HandlerKind::GsHandlerCheck,
+            "__GSHandlerCheck_SEH" => HandlerKind::GsHandlerCheckSeh,
+            "__GSHandlerCheck_EH" => HandlerKind::GsHandlerCheckEh,
+            "__GSHandlerCheck_EH4" => HandlerKind::GsHandlerCheckEh4,
+            "__CxxFrameHandler3" => HandlerKind::CxxFrameHandler3,
+            "__CxxFrameHandler4" => HandlerKind::CxxFrameHandler4,
+            other => HandlerKind::Other(other.to_string()),
+        }
+    }
+
+    /// The kind of the handler `info` names, through `handler_names`; `None`
+    /// when `info` has no handler or the resolver has no name for it.
+    pub fn of(
+        base: u64,
+        info: &UnwindInfo,
+        handler_names: &dyn Fn(u64) -> Option<String>,
+    ) -> Option<HandlerKind> {
+        let handler = base.checked_add(u64::from(info.handler_rva?))?;
+        handler_names(handler).map(|name| HandlerKind::from_name(&name))
+    }
+
+    /// Whether this kind's handler data begins with a `SCOPE_TABLE_AMD64`.
+    pub fn has_scope_table(&self) -> bool {
+        matches!(
+            self,
+            HandlerKind::CSpecificHandler | HandlerKind::GsHandlerCheckSeh
+        )
+    }
+
+    /// Whether this kind's handler data carries a `GS_HANDLER_DATA`.
+    pub fn has_gs_handler_data(&self) -> bool {
+        matches!(
+            self,
+            HandlerKind::GsHandlerCheck
+                | HandlerKind::GsHandlerCheckSeh
+                | HandlerKind::GsHandlerCheckEh
+                | HandlerKind::GsHandlerCheckEh4
+        )
+    }
+}
+
+impl fmt::Display for HandlerKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            HandlerKind::CSpecificHandler => "__C_specific_handler",
+            HandlerKind::GsHandlerCheck => "__GSHandlerCheck",
+            HandlerKind::GsHandlerCheckSeh => "__GSHandlerCheck_SEH",
+            HandlerKind::GsHandlerCheckEh => "__GSHandlerCheck_EH",
+            HandlerKind::GsHandlerCheckEh4 => "__GSHandlerCheck_EH4",
+            HandlerKind::CxxFrameHandler3 => "__CxxFrameHandler3",
+            HandlerKind::CxxFrameHandler4 => "__CxxFrameHandler4",
+            HandlerKind::Other(name) => name,
+        })
+    }
+}
+
+/// `EXCEPTION_EXECUTE_HANDLER` as a scope record's `HandlerAddress`: an
+/// `__except(1)` with no filter function — the constant is stored in the
+/// filter's slot.
+pub const SCOPE_EXECUTE_HANDLER: u32 = 1;
+
+/// `sizeof(SCOPE_TABLE_AMD64::ScopeRecord[0])`: four RVAs.
+const SCOPE_RECORD_SIZE: u64 = 16;
+
+/// The most scope records a table is read with — see the ceilings registry.
+pub use crate::limits::MAX_SCOPE_RECORDS;
+
+/// One `SCOPE_TABLE_AMD64::ScopeRecord`, as the file stores it: four RVAs.
+///
+/// The brief's interface named the third field `filter` with `0` marking a
+/// `__finally`; the file's own rule — `chandler.c`, and the `seh.c` fixture
+/// measured — is that `JumpTarget == 0` marks a `__finally`, and for one
+/// the third field is the **termination handler's** RVA, not a filter's.
+/// So the field keeps `winnt.h`'s name, `handler`, and the three questions
+/// are methods. `#[non_exhaustive]` (fix round 1, L12): build one with
+/// [`ScopeEntry::new`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ScopeEntry {
+    /// `BeginAddress`: the first RVA of the `__try` body.
+    pub begin: u32,
+    /// `EndAddress`: one past the last RVA of the `__try` body.
+    pub end: u32,
+    /// `HandlerAddress`: the filter funclet's RVA, [`SCOPE_EXECUTE_HANDLER`]
+    /// for `__except(EXCEPTION_EXECUTE_HANDLER)` without a filter, or — when
+    /// [`jump_target`](Self::jump_target) is zero — the `__finally`
+    /// funclet's RVA.
+    pub handler: u32,
+    /// `JumpTarget`: the `__except` block's RVA, or zero for a `__finally`.
+    pub jump_target: u32,
+}
+
+impl ScopeEntry {
+    /// A record with its four RVAs named, in `winnt.h` order.
+    pub fn new(begin: u32, end: u32, handler: u32, jump_target: u32) -> Self {
+        ScopeEntry {
+            begin,
+            end,
+            handler,
+            jump_target,
+        }
+    }
+
+    /// Whether this scope is a `__finally` (`JumpTarget == 0`).
+    pub fn is_finally(&self) -> bool {
+        self.jump_target == 0
+    }
+
+    /// The filter funclet's RVA, for an `__except` with a filter function;
+    /// `None` for a `__finally` and for a constant `EXCEPTION_EXECUTE_HANDLER`.
+    pub fn filter_rva(&self) -> Option<u32> {
+        (!self.is_finally() && self.handler != SCOPE_EXECUTE_HANDLER).then_some(self.handler)
+    }
+
+    /// The `__except` block's RVA — the landing pad — for an `__except`;
+    /// `None` for a `__finally`.
+    pub fn except_rva(&self) -> Option<u32> {
+        (!self.is_finally()).then_some(self.jump_target)
+    }
+
+    /// The `__finally` funclet's RVA, for a `__finally`; `None` otherwise.
+    pub fn finally_rva(&self) -> Option<u32> {
+        self.is_finally().then_some(self.handler)
+    }
+}
+
+/// A `SCOPE_TABLE_AMD64`: `Count` then `Count` [`ScopeEntry`]s, in file
+/// order (inner scopes first, which is the order `__C_specific_handler`
+/// searches them in).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ScopeTable {
+    /// Every record, in file order.
+    pub entries: Vec<ScopeEntry>,
+}
+
+impl ScopeTable {
+    /// Bytes the table occupies in the image: `4 + 16 * Count`.
+    pub fn byte_size(&self) -> u64 {
+        4 + SCOPE_RECORD_SIZE * self.entries.len() as u64
+    }
+}
+
+/// The `GS_HANDLER_DATA` a `__GSHandlerCheck*` handler reads: where the
+/// `/GS` cookie sits in the frame, and how the frame base is found when the
+/// function aligns its stack.
+///
+/// ```text
+/// union { ULONG CookieOffset; struct { EHandler:1; UHandler:1; HasAlignment:1; } }
+/// [ LONG AlignedBaseOffset; LONG Alignment; ]   -- only when HasAlignment
+/// ```
+///
+/// The three low bits of the first word are the flags and the cookie
+/// offset is the word with them masked off (`gs_support`'s
+/// `__GSHandlerCheckCommon`; the CRT's union member is an `int`, and so is
+/// the field here). Measured 2026-09-19 on `seh.c` (`cl.exe` 14.51 x64):
+/// `seh_gs_only`'s (`__GSHandlerCheck`) is `0xA0` — offset `0xA0`, no flags
+/// — `seh_with_gs_buffer`'s (`__GSHandlerCheck_SEH`) is `0x61` — offset
+/// `0x60`, `EHandler` — and `seh_aligned_gs`'s (a `__declspec(align(32))`
+/// local, fix round 1 L8) is `0x45, 0x40, 0x20` — offset `0x40`, `EHandler`,
+/// `HasAlignment` with `AlignedBaseOffset 0x40` and `Alignment 0x20`, the
+/// 12-byte shape. `#[non_exhaustive]` (L12): build one with
+/// [`GsHandlerData::new`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GsHandlerData {
+    /// The cookie's offset from the frame base, the flag bits masked off.
+    pub cookie_offset: i32,
+    /// `EHandler`: the wrapped handler is called for the dispatch pass.
+    pub is_ehandler: bool,
+    /// `UHandler`: the wrapped handler is called for the unwind pass.
+    pub is_uhandler: bool,
+    /// `(AlignedBaseOffset, Alignment)` when `HasAlignment` is set: the
+    /// frame base is `(EstablisherFrame + AlignedBaseOffset) & -Alignment`.
+    pub alignment: Option<(i32, i32)>,
+}
+
+/// `GS_HANDLER_DATA`'s size in bytes: four, or twelve with alignment.
+impl GsHandlerData {
+    /// A record with every field named.
+    pub fn new(
+        cookie_offset: i32,
+        is_ehandler: bool,
+        is_uhandler: bool,
+        alignment: Option<(i32, i32)>,
+    ) -> Self {
+        GsHandlerData {
+            cookie_offset,
+            is_ehandler,
+            is_uhandler,
+            alignment,
+        }
+    }
+
+    /// Bytes the record occupies.
+    pub fn byte_size(&self) -> u64 {
+        if self.alignment.is_some() { 12 } else { 4 }
+    }
+}
+
+/// The `SCOPE_TABLE_AMD64` at `address` in guest memory — `Count` then the
+/// records — refused by name when `Count` is above [`MAX_SCOPE_RECORDS`]
+/// or the records would run past the address space. This is the one
+/// reader: the `__C_specific_handler` shim (`winapi/exceptions.rs`) calls
+/// it, and [`scope_table_of`] calls it after deciding, from the handler's
+/// kind, that there is one to read.
+pub fn read_scope_table(memory: &dyn MemoryTrait, address: u64) -> Result<ScopeTable> {
+    let count = memory
+        .read_u32(address)
+        .with_context(|| format!("reading the Count of the SCOPE_TABLE at {address:#x}"))?;
+    if count > MAX_SCOPE_RECORDS {
+        bail!(
+            "the SCOPE_TABLE at {address:#x} claims {count} records, more than any compiler emits ({MAX_SCOPE_RECORDS}); not a scope table"
+        );
+    }
+    let mut entries = Vec::with_capacity(count as usize);
+    for index in 0..u64::from(count) {
+        let at = address
+            .checked_add(4)
+            .and_then(|first| first.checked_add(index * SCOPE_RECORD_SIZE))
+            .filter(|at| at.checked_add(SCOPE_RECORD_SIZE).is_some())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "the SCOPE_TABLE at {address:#x} runs past the end of the address space at record {index}"
+                )
+            })?;
+        let read = |offset: u64| {
+            memory.read_u32(at + offset).with_context(|| {
+                format!("reading record {index} of the SCOPE_TABLE at {address:#x}")
+            })
+        };
+        entries.push(ScopeEntry {
+            begin: read(0)?,
+            end: read(4)?,
+            handler: read(8)?,
+            jump_target: read(12)?,
+        });
+    }
+    Ok(ScopeTable { entries })
+}
+
+/// The `GS_HANDLER_DATA` at `address` in guest memory.
+pub fn read_gs_handler_data(memory: &dyn MemoryTrait, address: u64) -> Result<GsHandlerData> {
+    let word = memory
+        .read_u32(address)
+        .with_context(|| format!("reading the GS_HANDLER_DATA at {address:#x}"))?;
+    let has_alignment = word & 4 != 0;
+    let alignment = if has_alignment {
+        let base = memory.read_u32(address.checked_add(4).ok_or_else(|| {
+            anyhow::anyhow!(
+                "the GS_HANDLER_DATA at {address:#x} runs past the end of the address space"
+            )
+        })?)?;
+        let align = memory.read_u32(address.checked_add(8).ok_or_else(|| {
+            anyhow::anyhow!(
+                "the GS_HANDLER_DATA at {address:#x} runs past the end of the address space"
+            )
+        })?)?;
+        Some((base as i32, align as i32))
+    } else {
+        None
+    };
+    Ok(GsHandlerData {
+        cookie_offset: (word & !7) as i32,
+        is_ehandler: word & 1 != 0,
+        is_uhandler: word & 2 != 0,
+        alignment,
+    })
+}
+
+/// The scope table of the function `info` describes: `Some` exactly when
+/// the handler resolves, through the caller's `handler_names`, to a kind
+/// whose data begins with a `SCOPE_TABLE_AMD64` — `__C_specific_handler` or
+/// `__GSHandlerCheck_SEH` — read at `info.language_data_rva` above `base`.
+/// `None` for an info without a handler, a handler the resolver cannot
+/// name, and every other kind (a C++ `FuncInfo` is task 3's; a plain
+/// `__GSHandlerCheck` has no scopes). An unreadable or over-ceiling table
+/// is an error naming it, never `None`.
+///
+/// The resolver is the caller's because the name lives in different places
+/// for different callers: an import thunk's target for a shipped DLL, a
+/// PDB or export name for a fixture, a symbolizer's answer under a
+/// debugger. [`handler_name_in_image`] is the resolver for a [`PeImage`].
+pub fn scope_table_of(
+    memory: &dyn MemoryTrait,
+    base: u64,
+    info: &UnwindInfo,
+    handler_names: &dyn Fn(u64) -> Option<String>,
+) -> Result<Option<ScopeTable>> {
+    let Some(kind) = HandlerKind::of(base, info, handler_names) else {
+        return Ok(None);
+    };
+    if !kind.has_scope_table() {
+        return Ok(None);
+    }
+    let Some(data_rva) = info.language_data_rva else {
+        return Ok(None);
+    };
+    let address = base.checked_add(u64::from(data_rva)).ok_or_else(|| {
+        anyhow::anyhow!(
+            "the handler data at RVA {data_rva:#x} does not fit above the module at {base:#x}"
+        )
+    })?;
+    read_scope_table(memory, address)
+        .with_context(|| format!("reading the scope table {kind} hands to the module at {base:#x}"))
+        .map(Some)
+}
+
+/// The `GS_HANDLER_DATA` of the function `info` describes: `Some` exactly
+/// when the handler resolves to a `__GSHandlerCheck*` kind. For
+/// `__GSHandlerCheck` it is the whole handler data; for
+/// `__GSHandlerCheck_SEH` it **follows** the scope table (measured — see
+/// [`HandlerKind`]); for `__GSHandlerCheck_EH`/`_EH4` it follows the
+/// 4-byte `FuncInfo` RVA.
+pub fn gs_handler_data_of(
+    memory: &dyn MemoryTrait,
+    base: u64,
+    info: &UnwindInfo,
+    handler_names: &dyn Fn(u64) -> Option<String>,
+) -> Result<Option<GsHandlerData>> {
+    let Some(kind) = HandlerKind::of(base, info, handler_names) else {
+        return Ok(None);
+    };
+    if !kind.has_gs_handler_data() {
+        return Ok(None);
+    }
+    let Some(data_rva) = info.language_data_rva else {
+        return Ok(None);
+    };
+    let data = base.checked_add(u64::from(data_rva)).ok_or_else(|| {
+        anyhow::anyhow!(
+            "the handler data at RVA {data_rva:#x} does not fit above the module at {base:#x}"
+        )
+    })?;
+    let skip = match kind {
+        HandlerKind::GsHandlerCheck => 0,
+        HandlerKind::GsHandlerCheckSeh => read_scope_table(memory, data)
+            .with_context(|| {
+                format!(
+                    "reading the scope table before {kind}'s GS data in the module at {base:#x}"
+                )
+            })?
+            .byte_size(),
+        HandlerKind::GsHandlerCheckEh | HandlerKind::GsHandlerCheckEh4 => 4,
+        _ => return Ok(None),
+    };
+    let at = data.checked_add(skip).ok_or_else(|| {
+        anyhow::anyhow!(
+            "the GS_HANDLER_DATA {skip} bytes after RVA {data_rva:#x} does not fit above the module at {base:#x}"
+        )
+    })?;
+    read_gs_handler_data(memory, at)
+        .with_context(|| {
+            format!("reading the GS_HANDLER_DATA {kind} hands to the module at {base:#x}")
+        })
+        .map(Some)
+}
+
+/// A handler-name resolver over a file image: the name of the function at
+/// `va`, when it is an **import thunk** (`FF 25 disp32`, `jmp [rip+disp]`
+/// on x64) whose slot one of `imports` names, or an **export** at that RVA,
+/// or one of `symbols` (a PDB's, a caller's) at that VA. `None` otherwise.
+///
+/// This is what a shipped DLL needs: `__C_specific_handler` is an import
+/// from `ntdll` (or `vcruntime140` under `/MD`) and the `UNWIND_INFO` names
+/// the thunk, while `__GSHandlerCheck*` are linked in statically and have
+/// no name in the file — those need `symbols`. `ntdll.dll` itself exports
+/// `__C_specific_handler` and names the export directly. **A statically
+/// linked CRT (`/MT`) has a local, nameless `__C_specific_handler` too**
+/// (`libvcruntime.lib` links `riscchandler.cpp` in): without a PDB no scope
+/// table of such an image is read — `scope_table_of` answers `None`, never
+/// a wrong table — and identifying that handler by code shape or signature
+/// is wave 6 task 3's (fix round 1, M2).
+///
+/// O(exports) per call; a caller resolving thousands of handlers builds a
+/// [`HandlerNames`] once instead (fix round 1, L10).
+pub fn handler_name_in_image(
+    image: &PeImage,
+    imports: &[crate::pe_imports::PeImport],
+    exports: &[crate::pe_exports::PeExport],
+    symbols: &dyn Fn(u64) -> Option<String>,
+    va: u64,
+) -> Option<String> {
+    HandlerNames::new(image, imports, exports).resolve_with(symbols, va)
+}
+
+/// The handler-name resolver over a file image, built once: the imports by
+/// IAT slot and the exports by RVA in two maps, and the image for the thunk
+/// decode. [`resolve`](Self::resolve) is the `Fn(u64) -> Option<String>`
+/// every scope-table reader takes; [`resolve_with`](Self::resolve_with)
+/// consults the caller's symbols (a PDB's) first. Same answers as
+/// [`handler_name_in_image`], without its per-call scan (fix round 1, L10).
+pub struct HandlerNames<'a> {
+    image: &'a PeImage,
+    imports_by_slot: std::collections::BTreeMap<u32, String>,
+    exports_by_rva: std::collections::BTreeMap<u32, String>,
+}
+
+impl<'a> HandlerNames<'a> {
+    /// The resolver over `image`'s `imports` and `exports`.
+    pub fn new(
+        image: &'a PeImage,
+        imports: &[crate::pe_imports::PeImport],
+        exports: &[crate::pe_exports::PeExport],
+    ) -> Self {
+        let imports_by_slot = imports
+            .iter()
+            .map(|import| {
+                let name = match &import.name {
+                    crate::pe_imports::ImportName::Named(name) => name.clone(),
+                    crate::pe_imports::ImportName::Ordinal(ordinal) => {
+                        format!("{}#{ordinal}", import.library)
+                    }
+                };
+                (import.iat_rva, name)
+            })
+            .collect();
+        let exports_by_rva = exports
+            .iter()
+            .filter_map(|export| match (&export.name, &export.target) {
+                (Some(name), crate::pe_exports::PeExportTarget::Address { rva }) => {
+                    Some((*rva, name.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        HandlerNames {
+            image,
+            imports_by_slot,
+            exports_by_rva,
+        }
+    }
+
+    /// The name of the function at `va`: an export at that RVA, or the
+    /// import an `FF 25` thunk there jumps through.
+    pub fn resolve(&self, va: u64) -> Option<String> {
+        let rva = u32::try_from(va.checked_sub(self.image.base())?).ok()?;
+        if let Some(name) = self.exports_by_rva.get(&rva) {
+            return Some(name.clone());
+        }
+        let bytes = self.image.image();
+        let start = rva as usize;
+        let thunk = bytes.get(start..start.checked_add(6)?)?;
+        if thunk[0] != 0xFF || thunk[1] != 0x25 {
+            return None;
+        }
+        let disp = i32::from_le_bytes(thunk[2..6].try_into().ok()?);
+        let slot_rva = if self.image.is_64_bit() {
+            // RIP-relative: the slot is `disp` past the end of the 6-byte jmp.
+            u32::try_from(i64::from(rva) + 6 + i64::from(disp)).ok()?
+        } else {
+            // Absolute: the four bytes are the slot's VA.
+            u32::try_from(u64::from(disp as u32).checked_sub(self.image.base())?).ok()?
+        };
+        self.imports_by_slot.get(&slot_rva).cloned()
+    }
+
+    /// [`resolve`](Self::resolve), the caller's `symbols` consulted first.
+    pub fn resolve_with(&self, symbols: &dyn Fn(u64) -> Option<String>, va: u64) -> Option<String> {
+        symbols(va).or_else(|| self.resolve(va))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

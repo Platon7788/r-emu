@@ -420,11 +420,21 @@ const PE_TABLE: [Row; 16] = [
         readers: &[
             reader("src/pe_image.rs", "tls_directory"),
             reader("src/pe_image.rs", "read_tls_callbacks"),
+            reader("src/pe_image.rs", "tls_callbacks"),
         ],
-        compared_by: &[],
+        compared_by: &[
+            oracle(
+                "tests/pe_seeds_host_oracle.rs",
+                "every_shipped_table_lands_in_code_and_the_tls_arrays_are_the_loaded_modules",
+            ),
+            oracle(
+                "tests/pe_seeds_host_oracle.rs",
+                "the_host_runs_the_fixtures_tls_callbacks_and_dispatches_over_its_tables",
+            ),
+        ],
         refusal: None,
-        status: Status::ReadNotCompared,
-        note: "tls_directory reads the fixed part at the image's own pointer width and read_tls_callbacks the null-terminated array AddressOfCallBacks points at; both are exposed, nothing in rdex/src calls them and no callback runs. pe_process_host_oracle.rs::a_thirty_two_bit_tls_directory_is_read_at_its_own_width checks it against the image's own bytes, not against a host answer",
+        status: Status::Compared,
+        note: "read → compared 2026-09-19 (wave 6, task 2): tls_directory reads the fixed part at the image's own pointer width and read_tls_callbacks the null-terminated array AddressOfCallBacks points at, bounded by MAX_TLS_CALLBACKS; tls_callbacks and pe_seeds::entry_points expose the array as seeds, each held to a code section. The oracle compares the array with the one the *really loaded* module holds (LoadLibraryW, through the relocation delta) on shlwapi.dll and dbghelp.dll — the two sample images with callbacks — and on the seeds.c fixture, whose two callbacks count their own invocations: the host ran each once for DLL_PROCESS_ATTACH and once per new thread. No callback runs under rdex; pe_process_host_oracle.rs::a_thirty_two_bit_tls_directory_is_read_at_its_own_width still checks the PE32 width against the image's own bytes",
     },
     Row {
         id: 10,
@@ -473,15 +483,14 @@ const PE_TABLE: [Row; 16] = [
     Row {
         id: 14,
         name: "COM_DESCRIPTOR",
-        readers: &[],
-        compared_by: &[],
-        refusal: Some(Refusal {
-            file: "src/pe_image.rs",
-            function: "check_not_managed",
-            bail_text: "this is a .NET/CLI image: its COM descriptor directory is at RVA",
-        }),
-        status: Status::RefusedByDesign,
-        note: "",
+        readers: &[reader("src/pe_clr.rs", "read_clr_header")],
+        compared_by: &[oracle(
+            "tests/pe_provenance_host_oracle.rs",
+            "the_clr_header_equals_image_directory_entry_to_data_ex_on_a_managed_image",
+        )],
+        refusal: None,
+        status: Status::Compared,
+        note: "two answers on purpose (wave 6 task 4, VectRE item 8): the reader reads the IMAGE_COR20_HEADER from the file — cb, runtime version, MetaData, Flags, the entry point, the six other directories — and the oracle compares every field with ImageDirectoryEntryToDataEx's bytes on the managed image the host mapped (mscorlib.dll), while PeImage::load still refuses a managed image by name (pe_image.rs check_not_managed, PE0006: the entry point is a stub for the runtime and the program is IL), and PeInspect::from_bytes no longer refuses it, so PeInspect::clr_header is how a consumer says .NET before trying to load. The directory is present in no sample image (0/9), which is why the row was refused-by-design with no presence count until a reader existed — the comparison runs on an off-sample image, mscorlib.dll, and the census denominator does not count it",
     },
     ignored(15, "RESERVED", "reserved by the format, always zero"),
 ];
@@ -779,7 +788,14 @@ const STREAM_TABLE: [Row; 22] = [
 /// (wave 5 task 8) enumerates `System32` and `SysWOW64` at run time and so
 /// has no module list of its own beyond the two anchors its
 /// `REFERENCE_MODULES` always includes, both already in the sample.
-const PE_ORACLES: [(&str, &str); 9] = [
+/// `pe_seeds_host_oracle.rs` (wave 6 task 2) names the four of
+/// `pe_process_host_oracle.rs`, the two symbolizer modules that carry TLS
+/// callbacks (`shlwapi.dll`, `dbghelp.dll`), and one image of its own —
+/// `appverifUI.dll`, the only `System32` DLL on this host with XFG hashes
+/// (42 of 45 CFG entries, measured 2026-09-19) — which joined the sample
+/// with it; every directory it declares is one the census already
+/// classifies, so `pe_ignored` stayed 0.
+const PE_ORACLES: [(&str, &str); 11] = [
     ("tests/pe_image_host_oracle.rs", "REFERENCE_MODULES"),
     ("tests/pe_process_host_oracle.rs", "REFERENCE_MODULES"),
     ("tests/pe_symbolizer_host_oracle.rs", "MODULES"),
@@ -789,10 +805,18 @@ const PE_ORACLES: [(&str, &str); 9] = [
     ("tests/pe_resources_host_oracle.rs", "REFERENCE_MODULES"),
     ("tests/virtual_unwind_host_oracle.rs", "REFERENCE_MODULES"),
     ("tests/loader_parity_oracle.rs", "REFERENCE_MODULES"),
+    ("tests/pe_seeds_host_oracle.rs", "REFERENCE_MODULES"),
+    // Its `REFERENCE_MODULES` are the nine sample images; two of its legs
+    // compare **off-sample** images the list does not name and this census
+    // does not count: the CLR header on `mscorlib.dll` (the managed image
+    // the host maps — no sample carries a COM descriptor) and the DVRT on
+    // `ntoskrnl.exe` (the one image on the host with retpoline relocations).
+    // Written here so the exception sits beside the rule (fix round 1, L7).
+    ("tests/pe_provenance_host_oracle.rs", "REFERENCE_MODULES"),
 ];
 
 /// The images the PE half counts presence over: the union of the module lists
-/// the nine PE host oracles already compare, so the census's denominator is
+/// the ten PE host oracles already compare, so the census's denominator is
 /// the same set of files those comparisons are made on. Each entry names the
 /// oracle it is taken from and [`the_pe_sample_is_the_union_of_the_oracles_own_lists`]
 /// greps it out of that oracle's list constant (the one [`PE_ORACLES`] names,
@@ -835,7 +859,17 @@ const PE_SAMPLE: &[(&str, &str)] = &[
         "C:\\Windows\\System32\\shlwapi.dll",
         "tests/pe_symbolizer_host_oracle.rs",
     ),
+    // Optional: the seeds oracle's XFG leg (fix round 1, L11). Absent, the
+    // presence counts run over the nine others and say so; the oracle skips
+    // its leg by name in lenient mode and fails under its strict variable.
+    (
+        "C:\\Windows\\System32\\appverifUI.dll",
+        "tests/pe_seeds_host_oracle.rs",
+    ),
 ];
+
+/// The sample images a host may lack — the XFG leg's `appverifUI.dll`.
+const PE_SAMPLE_OPTIONAL: &[&str] = &["C:\\Windows\\System32\\appverifUI.dll"];
 
 // ===========================================================================
 // The ratchets
@@ -855,7 +889,11 @@ const PE_SAMPLE: &[(&str, &str)] = &[
 /// as a check on its own walk, and 12 when task 6 gave `RESOURCE` a reader
 /// (`pe_resources.rs`) and `pe_resources_host_oracle.rs` compared it and the
 /// `FindResource` shims with the host's own loader. Still 12 after hardening
-/// wave 5 task 7 (2026-09-18), which moved `DEBUG` from read to compared —
+/// wave 5 task 7 (2026-09-18), which moved `DEBUG` from read to compared,
+/// after wave 6 task 2 (2026-09-19), which moved `TLS` the same way, and
+/// after wave 6 task 4 (2026-09-19), which moved `COM_DESCRIPTOR` from
+/// refused to compared (`pe_clr.rs` reads it, `pe_provenance_host_oracle.rs`
+/// compares it with `ImageDirectoryEntryToDataEx`; `load` still refuses) —
 /// a row's status changing is not a row joining the count. Raise it in the
 /// commit that adds a reader; a floor below the count tolerates deleting
 /// one in silence, and the printout says `is N, measured M` when that is
@@ -1403,8 +1441,16 @@ mod census {
             rva_only: [0; 16],
         };
         for (path, _) in PE_SAMPLE {
-            let file = std::fs::read(path)
-                .unwrap_or_else(|error| panic!("this host cannot read `{path}`: {error}"));
+            let file = match std::fs::read(path) {
+                Ok(file) => file,
+                Err(error) if crate::PE_SAMPLE_OPTIONAL.contains(path) => {
+                    report(&format!(
+                        "structure-census: `{path}` is not on this host ({error}); it is optional (the seeds oracle's XFG leg) and the presence counts run without it\n"
+                    ));
+                    continue;
+                }
+                Err(error) => panic!("this host cannot read `{path}`: {error}"),
+            };
             let image = PeImage::load(&file).unwrap_or_else(|error| {
                 panic!("`{path}` is a shipped system DLL and this loader refused it: {error:#}")
             });
@@ -1739,7 +1785,7 @@ mod census {
         let pe = pe_presence();
         assert_eq!(pe.images, PE_SAMPLE.len(), "every sample image must load");
         text.push_str(&format!(
-            "structure-census: PE data directories, over {} sample images (the union of the pe_image, pe_process, pe_symbolizer, pe_exception, unwind, pe_certificates, pe_resources and virtual_unwind host oracles' module lists):
+            "structure-census: PE data directories, over {} sample images (the union of the pe_image, pe_process, pe_symbolizer, pe_exception, unwind, pe_certificates, pe_resources, virtual_unwind, loader_parity and pe_seeds host oracles' module lists):
 ",
             pe.images
         ));

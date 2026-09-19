@@ -306,6 +306,32 @@ const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // only, and it needs the fixtures; unset on any other host, every
     // comparison would skip and the gate would still be green.
     ("RDEX_REQUIRE_DEMANGLE_ORACLE", "1"),
+    // `rdex/tests/pe_seeds_host_oracle.rs`'s gate — wave 6, task 2 (VectRE
+    // items 9 and 10a). Its reference is this host's loader and compilers
+    // together: `seeds.c` and `seh.c` compiled by `cl.exe` (x64 with
+    // `/guard:cf /guard:xfg /guard:ehcont`, x86 with `/guard:cf`) and then
+    // **really loaded** with `LoadLibraryW`, so the TLS callbacks the reader
+    // lists are the ones the host ran (their counters say so), the CFG,
+    // long-jump and EH-continuation tables are the ones the host dispatches
+    // the guarded call, the `longjmp` and the `__except` over, and the
+    // scope tables are the ones `ntdll!__C_specific_handler` walks; plus
+    // seven shipped `System32` DLLs whose TLS arrays are compared with the
+    // loaded modules' through the relocation delta. Windows-only, and it
+    // needs the compilers; unset on any other host, every table comparison
+    // would skip and the gate would still be green.
+    ("RDEX_REQUIRE_PE_SEEDS_ORACLE", "1"),
+    // `rdex/tests/pe_provenance_host_oracle.rs`'s gate — wave 6, task 4
+    // (VectRE items 7, 8, 17; audit D9, D10). Its references are this host's
+    // `imagehlp` (`CheckSumMappedFile`), `dbghelp`
+    // (`ImageDirectoryEntryToDataEx` on a managed image the loader mapped),
+    // `crypt32` and `wintrust` (the digest inside every Authenticode
+    // signature, and `WinVerifyTrust` accepting the file), `pefile` (the
+    // reference implementation of the import-hash and Rich-header
+    // conventions), `dumpbin` (the dynamic value relocation listing) and the
+    // D2 fixtures built with and without each mitigation switch. Every one of
+    // those is Windows-only or a host tool; unset, each would skip by name and
+    // the gate would still be green.
+    ("RDEX_REQUIRE_PE_PROVENANCE_ORACLE", "1"),
     ("REMU64_REQUIRE_MODE32", "1"),
     ("REMU64_REQUIRE_SSE42", "1"),
     ("REMU64_REQUIRE_AVX512F", "1"),
@@ -2191,6 +2217,16 @@ struct HostFacts {
     /// here rather than a skip there — the same argument as AVX, for a tool
     /// instead of a CPU bit.
     semver_checks: bool,
+    /// `python -c "import pefile"` (or `python3`, or `py -3`) exits 0: the
+    /// `pefile` legs of `rdex/tests/pe_provenance_host_oracle.rs` — the
+    /// reference implementation of the import-hash and Rich-header
+    /// conventions — cannot run without it, and under
+    /// `RDEX_REQUIRE_PE_PROVENANCE_ORACLE=1` they red by name at step 5,
+    /// twenty minutes in. The pre-flight exists to say that at `[1/6]`
+    /// (wave 6 task 4, fix round 1, M2): a pip package, the first gate
+    /// requirement outside cargo, MSVC and the SDK, named with its install
+    /// line like `cargo-semver-checks` above.
+    pefile: bool,
 }
 
 impl HostFacts {
@@ -2205,8 +2241,33 @@ impl HostFacts {
             // than a measurement.
             mode32: cfg!(windows) && cfg!(target_arch = "x86_64"),
             semver_checks: semver_checks_version().is_some(),
+            pefile: pefile_version().is_some(),
         }
     }
+}
+
+/// `pefile.__version__` through the first Python that imports it —
+/// `python`, `python3`, `py -3`, the same list the oracle tries — or `None`.
+fn pefile_version() -> Option<String> {
+    for (program, prefix) in [
+        ("python", &[][..]),
+        ("python3", &[][..]),
+        ("py", &["-3"][..]),
+    ] {
+        let output = Command::new(program)
+            .args(prefix)
+            .args(["-c", "import pefile; print(pefile.__version__)"])
+            .output();
+        if let Ok(output) = output
+            && output.status.success()
+        {
+            let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !version.is_empty() {
+                return Some(version);
+            }
+        }
+    }
+    None
 }
 
 /// `cargo semver-checks --version`, first line, when the tool is installed.
@@ -2282,6 +2343,11 @@ fn preflight(facts: HostFacts) -> Result<(), String> {
     if !facts.semver_checks {
         missing.push(
             "  - no cargo-semver-checks: the api step compares rdex's public API with the baseline commit in rdex/semver-baseline.rev, and without the tool the VectRE contract is checked by nobody. Install it with `cargo install cargo-semver-checks --locked` (0.50.0 was current on 2026-09-19); this step does not skip",
+        );
+    }
+    if !facts.pefile {
+        missing.push(
+            "  - no pefile: the imphash and Rich-header legs of rdex/tests/pe_provenance_host_oracle.rs compare rdex with pefile, the reference implementation of the VirusTotal conventions, and RDEX_REQUIRE_PE_PROVENANCE_ORACLE=1 makes their skip a failure at step 5. Install it with `pip install pefile==2024.8.26` (the version the comparisons were measured against, 2026-09-19); this leg does not skip under the gate",
         );
     }
     if missing.is_empty() {
@@ -3815,8 +3881,9 @@ fn run_gate() -> ExitCode {
         return fail("preflight", &why, 1);
     }
     eprintln!(
-        "host: x86-64 Windows with AVX — the differential oracle will really run; {}",
-        semver_checks_version().unwrap_or_else(|| "cargo-semver-checks (version unknown)".into())
+        "host: x86-64 Windows with AVX — the differential oracle will really run; {}; pefile {}",
+        semver_checks_version().unwrap_or_else(|| "cargo-semver-checks (version unknown)".into()),
+        pefile_version().unwrap_or_else(|| "(version unknown)".into())
     );
 
     // Which tree was this result about? Measured before the first step and again
@@ -4034,6 +4101,7 @@ mod tests {
         avx: true,
         mode32: true,
         semver_checks: true,
+        pefile: true,
     };
 
     #[test]
@@ -4140,6 +4208,7 @@ mod tests {
             avx: false,
             mode32: false,
             semver_checks: false,
+            pefile: false,
         })
         .expect_err("nothing about this host can run the oracle");
         assert!(err.contains("not Windows"), "{err}");
@@ -4147,6 +4216,23 @@ mod tests {
         assert!(err.contains("no AVX"), "{err}");
         assert!(err.contains("no compatibility mode"), "{err}");
         assert!(err.contains("no cargo-semver-checks"), "{err}");
+        assert!(err.contains("no pefile"), "{err}");
+    }
+
+    /// Wave 6 task 4 (fix round 1, M2): a host without `pefile` cannot run
+    /// the provenance oracle's pefile legs, and the answer is a refusal at
+    /// the pre-flight naming the package, the pinned version and the install
+    /// line — never a red twenty minutes later at step 5.
+    #[test]
+    fn a_host_without_pefile_is_refused_and_told_how_to_install_it() {
+        let err = preflight(HostFacts {
+            pefile: false,
+            ..CAPABLE
+        })
+        .expect_err("no pefile must not pass the gate's pre-flight");
+        assert!(err.contains("no pefile"), "{err}");
+        assert!(err.contains("pip install pefile==2024.8.26"), "{err}");
+        assert!(err.contains("does not skip"), "{err}");
     }
 
     /// Wave 6: a host without `cargo-semver-checks` cannot run the `api`

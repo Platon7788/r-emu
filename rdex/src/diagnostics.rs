@@ -53,6 +53,8 @@
 //! | `PE0015` | `section-alignment-below-page` | Refused | [`PeLoadError::SectionAlignmentBelowPage`] — a **limitation of this loader**, not corruption: Windows raw-maps an image whose `SectionAlignment` is below a page, and this loader maps each section with its own page rights (fix round 1, M3) |
 //! | `PE0016` | `read-from-truncated-tail` | Degraded | a reader read bytes from the zeroed tail of a section mapped short under [`TruncatedFilePolicy::MapWhatIsThere`] (`PE0008`): the result is complete in shape and *not* what the file would have said — `read_pe_exports_with_diagnostics` records one per table or string, naming the section and the range; [`PeImage::truncated_ranges`] is the list a reader asks (fix round 1, L6) |
 //! | `PE0017` | `import-size-ignored` | Note | the import or delay-import directory declares a `Size` that would run past the image; Windows and `read_pe_imports` walk those two by RVA alone and never read the size, so under [`DirectoryPolicy::Lenient`] the slot is kept and the size named (fix round 1, M2) |
+//! | `PE0018` | `seed-outside-code` | Degraded | a function seed the image names — a `GuardCFFunctionTable`, EH-continuation, long-jump or SafeSEH entry, a TLS callback, the entry point, a scope-table funclet — lies outside every executable section (an address-taken IAT entry: outside the image); `crate::pe_seeds::entry_points_with_diagnostics` drops the seed and names it (wave 6 task 2, item 9) |
+//! | `PE0019` | `guard-table-declaration-inconsistent` | Note | the load config declares a Guard table the loader would not gate on — a count with a zero table VA, a table whose `IMAGE_GUARD_*_PRESENT` flag is clear — or a `FID_XFG` entry whose eight hash bytes lie outside the function's section; the seed list is complete (the flagged entry is kept without a hash) and the inconsistency is named (wave 6 task 2 fix round 1, L1/L2) |
 //!
 //! # The conversion route — decided here, followed by every later task
 //!
@@ -423,6 +425,10 @@ pub const SECTION_ALIGNMENT_BELOW_PAGE: &str = "PE0015";
 pub const READ_FROM_TRUNCATED_TAIL: &str = "PE0016";
 /// `PE0017`.
 pub const IMPORT_SIZE_IGNORED: &str = "PE0017";
+/// `PE0018`.
+pub const SEED_OUTSIDE_CODE: &str = "PE0018";
+/// `PE0019`.
+pub const GUARD_TABLE_DECLARATION_INCONSISTENT: &str = "PE0019";
 
 /// The `PE0xxx` table, in code order — the module doc's table as data, so a
 /// test can hold the two to each other and a consumer can list what a code
@@ -511,6 +517,16 @@ pub const REGISTRY: &[CodeEntry] = &[
     CodeEntry {
         code: IMPORT_SIZE_IGNORED,
         name: "import-size-ignored",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: SEED_OUTSIDE_CODE,
+        name: "seed-outside-code",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: GUARD_TABLE_DECLARATION_INCONSISTENT,
+        name: "guard-table-declaration-inconsistent",
         severities: &[Severity::Note],
     },
 ];

@@ -200,7 +200,7 @@ breaking-изменений в scratch-worktree → api-шаг красный, �
 `cargo fuzz` (D12, волна 6 Task 9 — `rdex/fuzz`, libFuzzer на nightly, каждый минимизированный
 краш коммитится в `rdex/tests/corpus/<reader>/`; крейт появится в Task 9).
 
-Хост: **Windows x86-64 + AVX**; для Mode32 — compatibility segment (preflight gate это проверяет). На другой машине не имитировать зелёный gate.
+Хост: **Windows x86-64 + AVX**; для Mode32 — compatibility segment (preflight gate это проверяет). Инструменты, которые preflight требует по имени: `cargo-semver-checks` (`cargo install cargo-semver-checks --locked`, шаг api) и Python с `pefile` (`pip install pefile==2024.8.26` — эталон imphash/Rich-header в `pe_provenance_host_oracle.rs`, волна 6 T4; без него gate останавливается на `[1/6]`, а не на шаге 5). На другой машине не имитировать зелёный gate.
 
 Hooks: `.githooks/`; `git config core.hooksPath .githooks` если ещё не. `git push --no-verify` — только осознанно.
 

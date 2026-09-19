@@ -37,6 +37,7 @@ pub mod pe_load_note;
 pub mod pe_process;
 pub mod pe_relocations;
 pub mod pe_resources;
+pub mod pe_seeds;
 pub mod pe_symbolizer;
 pub mod peb;
 pub mod process_trait;
@@ -49,6 +50,15 @@ pub mod vm_context;
 pub mod win32_call;
 pub mod winapi;
 pub mod zero_fill;
+// Wave 6 task 4: provenance and identity (kept together, after the
+// alphabetical list, so the hunk is one).
+pub mod pe_clr;
+pub mod pe_dvrt;
+mod pe_file;
+pub mod pe_identity;
+pub mod pe_provenance;
+pub mod pe_rich;
+pub mod pe_security;
 
 pub use address_space::{
     AddressSpaceLayout, Band, MAX_USER_ADDRESS_32, MAX_USER_ADDRESS_64, SHARED_USER_DATA_32,
@@ -71,12 +81,14 @@ pub use pe_debug::{
     read_pe_debug_directory, read_pe_debug_directory_from_memory,
 };
 pub use pe_exception::{
-    MAX_EXCEPTION_DIRECTORY_SIZE, PeExceptionError, PeRuntimeFunction, RUNTIME_FUNCTION_INDIRECT,
-    UNW_FLAG_CHAININFO, UNW_FLAG_EHANDLER, UNW_FLAG_UHANDLER, UnwindCode, UnwindInfo, chain_parent,
-    lookup_runtime_function, lookup_runtime_function_index, mapped_exception_directory,
-    mapped_exception_directory_typed, read_pe_exception_directory,
-    read_pe_exception_directory_from_memory, read_pe_exception_directory_from_memory_typed,
-    read_pe_exception_directory_typed, read_unwind_info,
+    GsHandlerData, HandlerKind, HandlerNames, MAX_EXCEPTION_DIRECTORY_SIZE, MAX_SCOPE_RECORDS,
+    PeExceptionError, PeRuntimeFunction, RUNTIME_FUNCTION_INDIRECT, SCOPE_EXECUTE_HANDLER,
+    ScopeEntry, ScopeTable, UNW_FLAG_CHAININFO, UNW_FLAG_EHANDLER, UNW_FLAG_UHANDLER, UnwindCode,
+    UnwindInfo, chain_parent, gs_handler_data_of, handler_name_in_image, lookup_runtime_function,
+    lookup_runtime_function_index, mapped_exception_directory, mapped_exception_directory_typed,
+    read_gs_handler_data, read_pe_exception_directory, read_pe_exception_directory_from_memory,
+    read_pe_exception_directory_from_memory_typed, read_pe_exception_directory_typed,
+    read_scope_table, read_unwind_info, scope_table_of,
 };
 pub use pe_exports::{
     MAX_EXPORT_ENTRIES, MAX_EXPORT_NAME_LENGTH, PeExport, PeExportTarget, PeExportsError,
@@ -86,8 +98,8 @@ pub use pe_exports::{
     read_pe_exports_with_notes_typed,
 };
 pub use pe_image::{
-    DirectoryPolicy, DynamicRelocsPolicy, LoadOptions, MappedHeaders, MappedSection, PeImage,
-    PeLoadError, RelocationKind, RelocationSite, TlsDirectory, TruncatedFilePolicy,
+    DirectoryPolicy, DynamicRelocsPolicy, ImageMemory, LoadOptions, MappedHeaders, MappedSection,
+    PeImage, PeLoadError, RelocationKind, RelocationSite, TlsDirectory, TruncatedFilePolicy,
     characteristics_to_permission, mapped_data_directory, mapped_headers,
 };
 pub use pe_imports::{
@@ -96,7 +108,11 @@ pub use pe_imports::{
 };
 pub use pe_inspect::PeInspect;
 pub use pe_load_config::{
-    DEFAULT_SECURITY_COOKIE_32, DEFAULT_SECURITY_COOKIE_64, PeLoadConfig, read_pe_load_config,
+    DEFAULT_SECURITY_COOKIE_32, DEFAULT_SECURITY_COOKIE_64, GuardTable, GuardTableEntry,
+    MAX_GUARD_CF_ENTRIES, PeLoadConfig, guard_table_stride,
+    read_guard_address_taken_iat_entry_table, read_guard_cf_function_table,
+    read_guard_eh_continuation_table, read_guard_long_jump_target_table, read_guard_table,
+    read_guard_table_declaration, read_pe_load_config, read_se_handler_table,
 };
 pub use pe_load_note::{ExportTable, LoadNote};
 pub use pe_process::PeProcess;
@@ -106,6 +122,10 @@ pub use pe_relocations::{
 pub use pe_resources::{
     PeResource, ResourceId, ResourceLanguages, ResourceMiss, find_resource, lookup_resource,
     read_pe_resources,
+};
+pub use pe_seeds::{
+    EntryKind, Seed, entry_points, entry_points_with_diagnostics, handler_data_seeds, scope_seeds,
+    xfg_hash_of,
 };
 pub use peb::{SYNTHETIC_PEB_SIZE, SyntheticPeb};
 pub use process_trait::{
@@ -123,6 +143,21 @@ pub use win32_call::{
 };
 pub use winapi::{ApiCall, ApiHandler, TebLayout, WinEnvState, WindowsEnvironment};
 pub use zero_fill::ZeroPageFiller;
+// Wave 6 task 4: provenance and identity.
+pub use pe_clr::{ClrHeader, read_clr_header, read_clr_header_typed};
+pub use pe_dvrt::{
+    DvrtFixup, DvrtKind, DvrtPage, DynamicRelocation, DynamicRelocationTable,
+    read_dynamic_relocation_table, read_dynamic_relocation_table_typed,
+};
+pub use pe_identity::{
+    DigestAlgorithm, authentihash, authentihash_typed, imphash, imphash_of, imphash_string,
+};
+pub use pe_image::{
+    checksum, checksum_matches, checksum_matches_typed, checksum_typed, overlay, overlay_typed,
+};
+pub use pe_provenance::PeProvenanceError;
+pub use pe_rich::{RichEntry, RichHeader, read_rich_header, rich_hash};
+pub use pe_security::{SecurityFeatures, security_features, security_features_typed};
 
 use anyhow::Result;
 use minidump::MmapMinidump;

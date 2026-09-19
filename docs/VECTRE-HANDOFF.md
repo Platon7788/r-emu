@@ -370,6 +370,119 @@ exec.execute_win32_function(..)                    // Win32 ABI (stdcall/fastcal
   stream a sample carries is read, compared or refused by name, and its
   `[leniencies]` section counts which `LoadNote` codes real files exercise.
   Guard CF tables are *read* (`PeLoadConfig`), not enforced.
+- **Function seeds** (wave 6 task 2, items 9 and 10a — `rdex::pe_seeds`,
+  re-exported at the root): `entry_points(&image) -> Result<Vec<Seed>>`
+  is the list to hand `discover_functions` in place of "entry + exports":
+  `Seed { va, kind: EntryKind }` for the entry point (`DllMain` on a DLL),
+  every TLS callback, every `GuardCFFunctionTable` entry (`flags`, and the
+  XFG hash when the entry's flag says there is one), the EH-continuation,
+  long-jump and address-taken-IAT tables (the last is an IAT *slot*, not
+  code — `kind.is_code()` is false, do not disassemble it), the PE32
+  SafeSEH handlers, and the code exports — sorted by VA, deduplicated. On
+  `vectre.exe`-class binaries this is where the 616 functions reachable only
+  through pointer tables come from. **Every code seed is already inside an
+  executable section** (`PeImage::is_code_rva(rva)`, a page bitmap built at
+  load — use it as your `is_executable`); an entry outside code is dropped
+  and named in `entry_points_with_diagnostics` (`PE0018`, `Degraded`).
+  `EntryKind` is `#[non_exhaustive]` — task 3 adds the C++ funclets. The
+  Guard tables themselves: `pe_load_config::read_guard_table(&image,
+  GuardTable::…)` (stride from `GuardFlags` bits 28..31, one stride for all
+  four; ceiling `MAX_GUARD_CF_ENTRIES`) and `read_se_handler_table`. XFG:
+  no compiler on the reference host emits hashes under `/guard:xfg` (the
+  flag is deprecated); the reader is measured on `appverifUI.dll`.
+- **`__try` scope tables** (10a): `pe_exception::scope_table_of(memory,
+  base, &unwind_info, &resolver) -> Result<Option<ScopeTable>>` for a
+  handler the resolver names `__C_specific_handler` **or**
+  `__GSHandlerCheck_SEH` (the `/GS` data comes *after* the table —
+  measured, the brief had it before; `gs_handler_data_of` reads it);
+  `ScopeEntry { begin, end, handler, jump_target }` with `is_finally()`,
+  `filter_rva()`, `except_rva()`, `finally_rva()`. `HandlerKind` is the
+  table of handler names (`CSpecificHandler`, `GsHandlerCheck`,
+  `GsHandlerCheckSeh`, `GsHandlerCheckEh`, `GsHandlerCheckEh4`,
+  `CxxFrameHandler3`, `CxxFrameHandler4`, `Other`); task 3 adds the C++
+  `FuncInfo` readers behind the same kinds. The resolver is yours:
+  `handler_name_in_image(&image, &imports, &exports, &your_symbols, va)`
+  follows an `FF 25` import thunk to its import name and answers an export
+  by RVA — that names `__C_specific_handler` in every shipped DLL built
+  against the DLL CRT; the `__GSHandlerCheck*` family is statically linked
+  and nameless without a PDB, so without one those functions answer `None`,
+  not a wrong table. **So is `__C_specific_handler` itself in a `/MT`
+  binary** (the static CRT links `riscchandler.cpp` in as a local
+  function): on a stripped `/MT` executable — the `vectre.exe` shape —
+  `scope_seeds` reads no `__try` table until either a PDB names the handler
+  or the handler is identified by its code shape or signature, which is
+  wave 6 task 3's item (`VECTRE-REQUESTS-STATUS.md` row 31). Build one
+  `HandlerNames::new(&image, &imports, &exports)` and pass
+  `|va| names.resolve(va)` (or `resolve_with(&pdb, va)`) rather than
+  calling `handler_name_in_image` per handler.
+  `scope_seeds(&image, &resolver)` walks the whole `.pdata` and returns
+  the filter and `__finally` funclets as `ScopeFilter`/`ScopeHandler`
+  seeds; the `__except` landing pad is inside its parent's body and is not
+  a seed. `ImageMemory::new(&image)` is the read-only `MemoryTrait` view
+  that lets `read_unwind_info`, `scope_table_of` and `chain_parent` run
+  over a file without mapping it.
+- **Provenance and identity (wave 6 T4, 2026-09-19 — your items 7, 8, 17;
+  audit D9, D10; the ledger has the rows):** every reader here works on the
+  **file's bytes**, never on a mapped image, so it answers for files `load`
+  refuses; each has a free function and a `PeInspect` method that takes the
+  same `file` (`PeInspect` keeps no copy of the file — it is the
+  no-allocation probe). **`PeInspect::from_bytes` no longer refuses a .NET
+  image**; `PeImage::load` still does (`PE0006`), and
+  `inspect.clr_header(file)?` is how you say ".NET" by name first.
+  - `read_rich_header(file) -> Option<RichHeader { entries: Vec<RichEntry { tool_id, build, count }>, xor_key, expected_key, checksum_ok, offset, length }>`
+    — `checksum_ok == false` is the erased/forged finding (reported, not
+    refused); `None` means no `Rich` block with a masked `DanS` before it.
+    `rich_hash(file) -> Option<[u8; 16]>` is the `pefile`/`richprint`
+    convention (MD5 of the cleartext block). Held to `object`'s decoder and
+    to `pefile` on nine System32 images; every key verifies.
+  - `read_clr_header(file) -> Result<Option<ClrHeader>>` — `cb`,
+    `runtime_version`, `metadata: (rva, size)`, `flags` (+ `is_il_only()`,
+    `has_native_entry_point()`, `requires_32_bit()`,
+    `is_strong_name_signed()`), `entry_point_token_or_rva`, and the six
+    other `IMAGE_COR20_HEADER` directories. Held field for field to
+    `ImageDirectoryEntryToDataEx(COM_DESCRIPTOR)` on `mscorlib.dll` as the
+    host mapped it. `pe_clr::COMIMAGE_FLAGS_*` are the constants.
+  - `overlay(file) -> Result<Option<(offset, len)>>` — after the last
+    section's **raw** end (never the virtual end); the certificate table is
+    inside it by construction and, on every signed System32 sample, *is*
+    it exactly. A truncated file is an error, not `None`.
+  - `checksum(file) -> Result<u32>` equals `imagehlp!CheckSumMappedFile`
+    (12/12 files, `pefile.generate_checksum` agrees);
+    `checksum_matches(file) -> Result<Option<bool>>` is `None` for a zero
+    field. Both take `Result` rather than the sketch's bare values: a
+    checksum of something that is not a PE is not a number rdex invents.
+  - `security_features(file) -> Result<SecurityFeatures>` — `dynamic_base`,
+    `relocations_stripped`, `aslr` (= both), `high_entropy_va`, `dep`,
+    `no_seh`, `force_integrity`, `app_container`, `cfg` (header bit **and**
+    `IMAGE_GUARD_CF_INSTRUMENTED` — `/guard:NO` at link leaves the load
+    config's bit set and clears the header's, measured), `xfg`,
+    `eh_continuation`, `rfg`, `retpoline`, `cet_compat`,
+    `cet_compat_strict_mode` (the debug directory's `EX_DLLCHARACTERISTICS`),
+    `safe_seh: Option<bool>` (PE32 only), `gs_cookie` (the load config
+    names one — true even under `/GS-`, the CRT's), `gs_objects:
+    Option<u32>` (`VC_FEATURE`'s `/GS` count: 21 with `/GS`, 17 with `/GS-`,
+    libraries included), `dvrt`, `authenticode_present`, plus the raw
+    `guard_flags` and `ex_dll_characteristics`. Held to ten `seh.c` builds
+    with and without each switch. `#[non_exhaustive]`.
+  - `read_dynamic_relocation_table(file) -> Result<Option<DynamicRelocationTable>>`
+    — the DVRT, version 1, every relocation with its `symbol`, `kind`
+    (`DvrtKind`), and for symbols 3/4/5 and absolute symbols the decoded
+    `pages[].fixups[]` (`DvrtFixup::{ImportControlTransfer, IndirControlTransfer, SwitchtableBranch, Absolute}`,
+    `.rva()`); function overrides, RF and ARM64 kinds are carried
+    `undecoded` by size. Trailing zero words are padding, as `dumpbin`
+    reads them — 3,900 fixups on `ntoskrnl.exe` equal its listing. Use it
+    to exclude these sites from "unknown pointer" findings; `PE0014` names
+    the table in `load`'s diagnostics.
+  - `imphash(&image) -> Result<Option<[u8; 16]>>` (`None`: no import
+    directory), `imphash_of(&[PeImport])`, `imphash_string(..)` — the
+    `pefile`/VirusTotal convention exactly, `ws2_32`/`wsock32`/`oleaut32`
+    ordinals resolved from `pefile`'s tables (`dbghelp.dll` imports
+    `oleaut32` ordinal 6). Equals `pefile.get_imphash()` on 8/8 samples.
+  - `authentihash(file, DigestAlgorithm::{Sha256, Sha1}) -> Result<Vec<u8>>`
+    — the Authenticode PE hash. Equals the digest inside the signature on
+    8/8 signed samples, and `WinVerifyTrust` returns 0 for each.
+  - Ceilings: `MAX_RICH_ENTRIES`, `MAX_RICH_HEADER_SCAN`,
+    `MAX_DYNAMIC_RELOCATION_TABLE_SIZE` in `rdex::limits`.
 
 ### 1.5 The engine directly (`remu64::Engine`)
 
@@ -506,7 +619,11 @@ and says `breaking: <what> — VectRE does not use it (grep on <date>)`
 in its message. Anything else keeps the old item and adds the new one beside it
 (§1's rule). The step needs `cargo-semver-checks` installed (`cargo install
 cargo-semver-checks --locked`; 0.50.0 on 2026-09-19) and the pre-flight refuses
-to start the gate without it — the step never skips. The step's own test
+to start the gate without it — the step never skips. The same pre-flight names
+Python with `pefile` (`pip install pefile==2024.8.26`): the imphash and
+Rich-header legs of `pe_provenance_host_oracle.rs` compare rdex with it under
+`RDEX_REQUIRE_PE_PROVENANCE_ORACLE=1`, and a host without it is refused at
+`[1/6]` rather than red at step 5 (wave 6 T4, fix round 1). The step's own test
 (`the_api_step_reds_on_breaking_changes_in_a_scratch_copy`, in every
 `cargo test -p xtask`, about two minutes) injects three breaks into a scratch
 copy and watches every branch above go the way this section says — the

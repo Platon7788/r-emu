@@ -117,10 +117,31 @@ pub const MAX_DEBUG_PAYLOAD_SIZE: u32 = 64 * 1024;
 ///
 /// Real images have one or two; the CRT registers one. The array is
 /// NUL-terminated and lives in the image, so without a bound a hostile
-/// image whose array never ends is walked to the end of the image.
+/// image whose array never ends is walked to the end of the image. Wave 6
+/// task 2 measured the largest real array it met at two (`shlwapi.dll`,
+/// `dbghelp.dll`, the `seeds.c` fixture).
 ///
-/// Enforced by `pe_image.rs` (`PeImage::tls_directory`).
+/// Enforced by `pe_image.rs` (`PeImage::tls_directory`, which
+/// [`PeImage::tls_callbacks`](crate::pe_image::PeImage::tls_callbacks) and
+/// `pe_seeds.rs` read through).
 pub const MAX_TLS_CALLBACKS: usize = 4096;
+
+/// The most entries any one of the load config's Guard tables — the CFG
+/// function table, the EH-continuation table, the address-taken IAT entry
+/// table, the long-jump target table — or the PE32 SafeSEH handler table
+/// will be read with: 1,000,000.
+///
+/// A count is a `u64` (`u32` on PE32) the file chooses, and the CFG table
+/// of a hostile image would otherwise be an allocation of the file's
+/// choosing. The largest real table the wave-6 task-2 oracle walked is
+/// `esent.dll`'s 3,392 CFG entries (`ntdll.dll` has 2,197); a million is
+/// three orders of magnitude above that — a 5 MB read at the stride every
+/// CFG image declares (5) and 19 MB at the widest the flags can name
+/// (`0xF` extra bytes, stride 19).
+///
+/// Enforced by `pe_load_config.rs` (`read_guard_cf_function_table` and its
+/// four siblings).
+pub const MAX_GUARD_CF_ENTRIES: u64 = 1_000_000;
 
 /// How many chained `UNWIND_INFO`s [`virtual_unwind`](crate::unwind::virtual_unwind)
 /// follows before calling the chain a loop: 32.
@@ -133,14 +154,20 @@ pub const MAX_TLS_CALLBACKS: usize = 4096;
 /// `pe_exception.rs` (`chain_parent`'s callers).
 pub const MAX_CHAIN_DEPTH: usize = 32;
 
-/// The most `C_SCOPE_TABLE` records the `__C_specific_handler` shim will
-/// read out of a guest's handler data: 65,536.
+/// The most `SCOPE_TABLE_AMD64` records the scope-table reader will read
+/// out of a function's handler data: 65,536.
 ///
-/// A scope table's `Count` is a `u32` the guest image chooses; a real
-/// function has a handful of scopes. Above this the shim refuses the table
-/// naming the count rather than walking a hostile image's data to its end.
+/// A scope table's `Count` is a `u32` the image chooses; a real function
+/// has a handful of scopes (the `seh.c` fixture's widest has four, and the
+/// widest in the four sample DLLs is under a hundred). Above this the
+/// reader refuses the table naming the count rather than walking a hostile
+/// image's data to its end. Wave 6 task 2's brief named this ceiling
+/// `MAX_SCOPE_ENTRIES`; it is the same number for the same table, and one
+/// registry line is kept rather than two.
 ///
-/// Enforced by `winapi/exceptions.rs` (the scope-table reader).
+/// Enforced by `pe_exception.rs` (`read_scope_table`, which the
+/// `__C_specific_handler` shim in `winapi/exceptions.rs` calls since wave 6
+/// task 2 — one reader, not two).
 pub const MAX_SCOPE_RECORDS: u32 = 0x1_0000;
 
 /// The most bytes a shim will read for a NUL-terminated guest string: 8 KiB.
@@ -235,6 +262,44 @@ pub const MAX_USER_ADDRESS_64: u64 = 0x0000_7FFF_FFFF_FFFF;
 ///
 /// Enforced by `address_space.rs` (the layout's construction).
 pub const MAX_USER_ADDRESS_32: u64 = 0xFFFF_FFFF;
+
+/// The most `(comp_id, count)` pairs the Rich header reader will decode:
+/// 4096.
+///
+/// A real Rich header has between a handful and a few dozen entries (one
+/// per toolset component that contributed objects; `ntdll.dll`'s has 20-odd),
+/// and the block is bounded by `e_lfanew` besides. The cap is the
+/// allocation bound for a hand-built stub that fills the space between the
+/// DOS header and the PE signature with masked pairs.
+///
+/// Enforced by `pe_rich.rs` (`read_rich_header`).
+pub const MAX_RICH_ENTRIES: usize = 4096;
+
+/// The most bytes after the DOS header the Rich header reader will look
+/// at for a `Rich` marker: 1 MiB.
+///
+/// The Microsoft linker writes the block at `0x80`, and `e_lfanew` in a
+/// linked image is under `0x200`; a DOS stub that is a whole program is a
+/// few KiB. An `e_lfanew` megabytes into a file is a header the loader
+/// would map (it only requires the NT headers to fit), so the scan is
+/// bounded here rather than refused: past the cap the answer is "no Rich
+/// header", which is also what the checksum — a walk over every byte
+/// before `DanS` — makes affordable.
+///
+/// Enforced by `pe_rich.rs` (`read_rich_header`, `rich_hash`).
+pub const MAX_RICH_HEADER_SCAN: usize = 1 << 20;
+
+/// The largest dynamic value relocation table the reader will walk:
+/// 16 MiB, the same bound as [`MAX_EXCEPTION_DIRECTORY_SIZE`].
+///
+/// `ntoskrnl.exe`'s — the largest on this host, with the retpoline trio,
+/// function overrides and a dozen absolute-symbol tables — is 0xFDF4 bytes
+/// (measured 2026-09-19); `kernel32.dll`'s is 0x50. The table's own `Size`
+/// is a `u32` and is also held to its section's raw data, so the cap is the
+/// allocation bound for a section that is itself huge.
+///
+/// Enforced by `pe_dvrt.rs` (`read_dynamic_relocation_table`).
+pub const MAX_DYNAMIC_RELOCATION_TABLE_SIZE: u32 = 16 << 20;
 
 #[cfg(test)]
 mod tests {
@@ -367,6 +432,9 @@ mod tests {
             "MAX_WIDE_COMPARE_UNITS",
             "MAX_SCAN_UNITS",
             "MAX_REGION_SCAN_BYTES",
+            "MAX_RICH_ENTRIES",
+            "MAX_RICH_HEADER_SCAN",
+            "MAX_DYNAMIC_RELOCATION_TABLE_SIZE",
         ] {
             assert!(
                 text.lines().any(|l| declared_max_constant(l) == Some(name)),

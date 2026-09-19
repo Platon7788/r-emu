@@ -56,8 +56,10 @@ EXPORT int seh_filtered(volatile int* pointer, int divisor) {
     }
 }
 
-/* 3. __finally: a termination handler, `HandlerAddress` = 0 in the scope
- *    table and a finally funclet at `JumpTarget`. */
+/* 3. __finally: a termination handler — `JumpTarget` = 0 in the scope
+ *    table marks it, and `HandlerAddress` is the finally funclet
+ *    (`seh_finally$fin$0`); measured 2026-09-19, the first draft of this
+ *    comment had the two fields the other way round. */
 EXPORT int seh_finally(volatile int* pointer, int* ran_finally) {
     int result = 0;
     __try {
@@ -90,8 +92,10 @@ EXPORT int seh_nested(volatile int* pointer, int* trace) {
 }
 
 /* 5. /GS: a local buffer, so the function gets a security cookie and the
- *    handler becomes `__GSHandlerCheck_SEH` on x64 — the GS prefix in the
- *    handler data that decision D8 names. */
+ *    handler becomes `__GSHandlerCheck_SEH` on x64 — the GS_HANDLER_DATA
+ *    decision D8 names, which *follows* the scope table in the handler
+ *    data (measured 2026-09-19: Count, the record, then 0x61; the brief
+ *    called it a prefix). */
 EXPORT int seh_with_gs_buffer(volatile int* pointer) {
     char buffer[64];
     touch_buffer(buffer, sizeof buffer);
@@ -149,6 +153,20 @@ EXPORT int seh_gs_only(int n) {
     char buffer[128];
     touch_buffer(buffer, sizeof buffer);
     return buffer[n & 127];
+}
+
+/* 9. /GS with an over-aligned local and a __try: the frame base is
+ *    realigned (`and rsp, -32`), so the GS_HANDLER_DATA after the scope
+ *    table carries HasAlignment with AlignedBaseOffset and Alignment — the
+ *    12-byte shape (wave 6 task 2 fix round 1, L8). */
+EXPORT int seh_aligned_gs(volatile int* pointer) {
+    __declspec(align(32)) char buffer[64];
+    touch_buffer(buffer, sizeof buffer);
+    __try {
+        return *pointer + buffer[7];
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -8 + buffer[9];
+    }
 }
 
 int __stdcall DllMain(void* instance, unsigned long reason, void* reserved) {
