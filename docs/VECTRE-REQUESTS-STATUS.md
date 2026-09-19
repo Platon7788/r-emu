@@ -45,6 +45,7 @@ Nothing here is a claim about a number; the census printouts are
 | 27 | a host oracle on every directory (imports, load config, resources, TLS, debug) | debug: `tests/pe_symbolizer_host_oracle.rs::the_debug_directory_equals_the_hosts_entry_for_entry_and_its_codeview_is_the_symbolizers` (`ImageDirectoryEntryToDataEx`, `SymGetModuleInfoW64`) — wave 5 task 7 | wave 5 task 7 (c33e234), rest wave 6 | planned: wave 6 task 9 (debug directory done, wave 5 task 7) |
 | 28 | one refusal model (`Diagnostics` / `Refusal` with levels) | — | — | planned: wave 6 task 1 |
 | 29 | large images loaded lazily | — | — | planned: wave 6 task 9 |
+| 30 | exports outside the directory / unaligned relocation blocks — `Engine.dll` (found 2026-09-18: `LoadLibraryExW` loads it, `GetProcAddress` answers 13,780/13,780, rdex refused it twice) | `PeImage::load` / `load_at` by the loader's relocation rule (`pe_relocations.rs`), `read_pe_exports` / `read_pe_exports_from_memory` by the loader's export rule, `PeImage::load_notes()`, `read_pe_exports_with_notes`, `read_pe_exports_from_memory_with_notes`, `LoadNote` (`PE1001`..`PE1013`), `RDEX_PE_CORPUS` for the oracle | wave 5 task 8 | done (wave 5 task 8) |
 
 ## Notes for the consumer
 

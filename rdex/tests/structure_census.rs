@@ -94,6 +94,7 @@ use std::io::Write as _;
 use std::path::PathBuf;
 
 mod dump_fixture;
+mod pe_fixture;
 
 /// The census record's writer — `remu64/tests/census_record/mod.rs`, shared
 /// by path with the differential census and `api_census.rs`, for the reason
@@ -250,10 +251,22 @@ const PE_TABLE: [Row; 16] = [
                 "tests/pe_symbolizer_host_oracle.rs",
                 "exports_from_memory_equal_the_file_reader_and_the_hosts_get_proc_address",
             ),
+            oracle(
+                "tests/loader_parity_oracle.rs",
+                "x64_corpus_every_module_the_host_loads_is_read_as_get_proc_address_reads_it",
+            ),
+            oracle(
+                "tests/loader_parity_oracle.rs",
+                "x86_corpus_every_module_the_host_loads_is_read_as_get_proc_address_reads_it",
+            ),
+            oracle(
+                "tests/loader_parity_oracle.rs",
+                "both_export_readers_agree_entry_for_entry_over_the_corpus",
+            ),
         ],
         refusal: None,
         status: Status::Compared,
-        note: "the first two oracles stand behind parse_export_table (guest memory, against GetProcAddress); the third (hardening wave 5, task 7) holds read_pe_exports_from_memory to read_pe_exports entry for entry on the same four DLLs and every named local to GetProcAddress, so the file-side walk is compared through it",
+        note: "the first two oracles stand behind parse_export_table (guest memory, against GetProcAddress); the third (hardening wave 5, task 7) holds read_pe_exports_from_memory to read_pe_exports entry for entry on the same four DLLs. Since task 8 (2026-09-18) both readers are one core over an RvaSource by the loader's rule, and the loader-parity oracle compares that core with GetProcAddress by ordinal and by name over every DLL the host loads from System32 and SysWOW64 (400 each, bounded) and RDEX_PE_CORPUS at both bitnesses — 76,000 ordinals and 70,000 names on 2026-09-18, Engine.dll's 13,780 among them — and the two backings with each other over the same corpus",
     },
     Row {
         id: 1,
@@ -360,14 +373,28 @@ const PE_TABLE: [Row; 16] = [
     Row {
         id: 5,
         name: "BASERELOC",
-        readers: &[reader("src/pe_image.rs", "relocate")],
-        compared_by: &[oracle(
-            "tests/pe_image_host_oracle.rs",
-            "every_mapped_byte_matches_the_windows_loader",
-        )],
+        readers: &[
+            reader("src/pe_relocations.rs", "relocation_blocks_of"),
+            reader("src/pe_relocations.rs", "apply_relocations_recording"),
+            reader("src/pe_image.rs", "relocate"),
+        ],
+        compared_by: &[
+            oracle(
+                "tests/pe_image_host_oracle.rs",
+                "every_mapped_byte_matches_the_windows_loader",
+            ),
+            oracle(
+                "tests/pe_image_host_oracle.rs",
+                "every_corpus_file_the_host_maps_as_an_image_matches_byte_for_byte",
+            ),
+            oracle(
+                "tests/loader_parity_oracle.rs",
+                "leniency_fixtures_are_accepted_or_refused_as_the_host_accepts_or_refuses_them",
+            ),
+        ],
         refusal: None,
         status: Status::Compared,
-        note: "relocate is the only reader of the table; is_relocatable reads the directory slot (RVA and size non-zero) and never the blocks, so it is not listed as one",
+        note: "since hardening wave 5 task 8 (2026-09-18) the walk is pe_relocations.rs, by ntdll's rule — (SizeOfBlock - 8) / 2 entries, no alignment, HIGH/LOW/HIGHADJ/HIGHLOW/DIR64 with the loader's arithmetic — and relocate calls it only away from the preferred base (PE1003); compared byte for byte with the host's image-resource mapping of every corpus file (1,006 files, 7.5 million sites on 2026-09-18, Engine.dll's unaligned blocks among them) and, at relocated sites, with the host's DONT_RESOLVE_DLL_REFERENCES load of each leniency fixture at both widths; is_relocatable reads the directory slot and never the blocks, so it is not listed as a reader",
     },
     Row {
         id: 6,
@@ -748,8 +775,11 @@ const STREAM_TABLE: [Row; 22] = [
 /// nothing; it is listed for the same reason. `pe_resources_host_oracle.rs`
 /// (task 6) mirrors `pe_process_host_oracle.rs` entry for entry, like the
 /// exception and unwind oracles, and is listed for the same reason; so does
-/// `virtual_unwind_host_oracle.rs` (wave 5 task 1).
-const PE_ORACLES: [(&str, &str); 8] = [
+/// `virtual_unwind_host_oracle.rs` (wave 5 task 1). `loader_parity_oracle.rs`
+/// (wave 5 task 8) enumerates `System32` and `SysWOW64` at run time and so
+/// has no module list of its own beyond the two anchors its
+/// `REFERENCE_MODULES` always includes, both already in the sample.
+const PE_ORACLES: [(&str, &str); 9] = [
     ("tests/pe_image_host_oracle.rs", "REFERENCE_MODULES"),
     ("tests/pe_process_host_oracle.rs", "REFERENCE_MODULES"),
     ("tests/pe_symbolizer_host_oracle.rs", "MODULES"),
@@ -758,10 +788,11 @@ const PE_ORACLES: [(&str, &str); 8] = [
     ("tests/pe_certificates_host_oracle.rs", "REFERENCE_MODULES"),
     ("tests/pe_resources_host_oracle.rs", "REFERENCE_MODULES"),
     ("tests/virtual_unwind_host_oracle.rs", "REFERENCE_MODULES"),
+    ("tests/loader_parity_oracle.rs", "REFERENCE_MODULES"),
 ];
 
 /// The images the PE half counts presence over: the union of the module lists
-/// the eight PE host oracles already compare, so the census's denominator is
+/// the nine PE host oracles already compare, so the census's denominator is
 /// the same set of files those comparisons are made on. Each entry names the
 /// oracle it is taken from and [`the_pe_sample_is_the_union_of_the_oracles_own_lists`]
 /// greps it out of that oracle's list constant (the one [`PE_ORACLES`] names,
@@ -1332,7 +1363,7 @@ mod census {
     use std::path::PathBuf;
 
     use minidump::MmapMinidump;
-    use rdex::PeImage;
+    use rdex::{PeImage, read_pe_exports_with_notes};
 
     use super::census_record::{self, Outcome, whole};
     use super::dump_fixture::{
@@ -1342,7 +1373,7 @@ mod census {
     };
     use super::{
         PE_CLASSIFIED_FLOOR, PE_IGNORED_CAP, PE_SAMPLE, PE_TABLE, Row, STREAM_CLASSIFIED_FLOOR,
-        STREAM_IGNORED_CAP, STREAM_TABLE, Status, report,
+        STREAM_IGNORED_CAP, STREAM_TABLE, Status, pe_fixture, report,
     };
 
     // -----------------------------------------------------------------------
@@ -1396,6 +1427,97 @@ mod census {
         }
         presence
     }
+
+    // -----------------------------------------------------------------------
+    // Leniencies: which LoadNote codes real files exercise
+    // -----------------------------------------------------------------------
+
+    /// Per `LoadNote` code: the corpus files that carried it, and the
+    /// leniency fixtures that did — hardening wave 5, task 8.
+    struct Leniencies {
+        /// Real files read: the sample plus every file under `RDEX_PE_CORPUS`.
+        files: usize,
+        /// Whether `RDEX_PE_CORPUS` was set.
+        corpus: bool,
+        real: BTreeMap<&'static str, Vec<String>>,
+        fixtures: BTreeMap<&'static str, Vec<String>>,
+    }
+
+    /// Every code one load takes: at the preferred base (`PE1003` and the
+    /// export notes) and one page-multiple away (the relocation notes).
+    fn codes_of(file: &[u8]) -> Vec<&'static str> {
+        let mut codes = Vec::new();
+        for image in [
+            PeImage::load(file).ok(),
+            PeImage::load(file)
+                .ok()
+                .and_then(|image| PeImage::load_at(file, image.preferred_base() + 0x10_0000).ok()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            codes.extend(image.load_notes().iter().map(|note| note.code()));
+            if let Ok((_, notes)) = read_pe_exports_with_notes(&image) {
+                codes.extend(notes.iter().map(|note| note.code()));
+            }
+        }
+        codes.sort_unstable();
+        codes.dedup();
+        codes
+    }
+
+    fn leniencies() -> Leniencies {
+        let mut tally = Leniencies {
+            files: 0,
+            corpus: std::env::var("RDEX_PE_CORPUS").is_ok(),
+            real: BTreeMap::new(),
+            fixtures: BTreeMap::new(),
+        };
+        let mut paths: Vec<PathBuf> = PE_SAMPLE
+            .iter()
+            .map(|(path, _)| PathBuf::from(path))
+            .collect();
+        if let Ok(value) = std::env::var("RDEX_PE_CORPUS") {
+            for directory in value.split(';').filter(|d| !d.trim().is_empty()) {
+                let mut here: Vec<PathBuf> = std::fs::read_dir(directory.trim())
+                    .unwrap_or_else(|error| {
+                        panic!("RDEX_PE_CORPUS names `{directory}`, which cannot be read: {error}")
+                    })
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| path.is_file())
+                    .collect();
+                here.sort();
+                paths.extend(here);
+            }
+        }
+        for path in paths {
+            let Ok(file) = std::fs::read(&path) else {
+                continue;
+            };
+            if file.len() < 2 || &file[..2] != b"MZ" {
+                continue;
+            }
+            tally.files += 1;
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            for code in codes_of(&file) {
+                tally.real.entry(code).or_default().push(name.clone());
+            }
+        }
+        for is_64_bit in [true, false] {
+            for fixture in pe_fixture::leniency_fixtures(is_64_bit) {
+                let label = format!("{}-{}", fixture.name, if is_64_bit { 64 } else { 32 });
+                for code in codes_of(&fixture.file) {
+                    tally.fixtures.entry(code).or_default().push(label.clone());
+                }
+            }
+        }
+        tally
+    }
+
+    /// The codes at least one **real** file must carry when the corpus
+    /// that produced this task is at hand: `Engine.dll`'s two.
+    const LENIENCY_FLOOR_WITH_CORPUS: &[&str] = &["PE1001", "PE1004"];
 
     // -----------------------------------------------------------------------
     // Minidump presence: dumps written of this process
@@ -1725,7 +1847,88 @@ mod census {
             true,
         );
 
+        // --- leniencies ---
+        let lenient = leniencies();
+        text.push_str(&format!(
+            "[leniencies] LoadNote codes over {} real file(s) ({}) and {} fixture measurements:\n",
+            lenient.files,
+            if lenient.corpus {
+                "the sample and RDEX_PE_CORPUS"
+            } else {
+                "the sample; RDEX_PE_CORPUS unset"
+            },
+            lenient.fixtures.values().map(Vec::len).sum::<usize>()
+        ));
+        for code in rdex::LoadNote::CODES {
+            let real = lenient.real.get(code).map(Vec::len).unwrap_or(0);
+            let fixtures = lenient.fixtures.get(code).map(Vec::len).unwrap_or(0);
+            let who = match (real, fixtures) {
+                (0, 0) => "no file and no fixture exercises it".to_string(),
+                (0, _) => format!(
+                    "no real file exercises it; fixtures: {}",
+                    lenient.fixtures[code].join(", ")
+                ),
+                (_, _) => format!(
+                    "real: {}{}",
+                    lenient.real[code]
+                        .iter()
+                        .take(6)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    if real > 6 {
+                        format!(", … ({real})")
+                    } else {
+                        String::new()
+                    }
+                ),
+            };
+            text.push_str(&format!(
+                "  {code}: {real} real file(s), {fixtures} fixture(s) — {who}\n"
+            ));
+        }
+        text.push_str(&format!(
+            "  floor: {:?} in at least one real file when RDEX_PE_CORPUS is set (Engine.dll's directory), else in at least one fixture; PE1002 is reserved and never emitted (measured: the loader refuses a zero SizeOfBlock)\n",
+            LENIENCY_FLOOR_WITH_CORPUS
+        ));
+
         report(&text);
+
+        for code in LENIENCY_FLOOR_WITH_CORPUS {
+            if lenient.corpus {
+                assert!(
+                    lenient
+                        .real
+                        .get(code)
+                        .is_some_and(|files| !files.is_empty()),
+                    "{code}: RDEX_PE_CORPUS is set and no real file under it or the sample carried it; the corpus that produced this leniency has stopped exercising it"
+                );
+            } else {
+                assert!(
+                    lenient
+                        .fixtures
+                        .get(code)
+                        .is_some_and(|files| !files.is_empty()),
+                    "{code}: no leniency fixture carries it"
+                );
+            }
+        }
+        for code in rdex::LoadNote::CODES {
+            if *code == "PE1002" {
+                assert!(
+                    !lenient.real.contains_key(code) && !lenient.fixtures.contains_key(code),
+                    "PE1002 is reserved and was emitted"
+                );
+                continue;
+            }
+            assert!(
+                lenient
+                    .fixtures
+                    .get(code)
+                    .is_some_and(|files| !files.is_empty()),
+                "{code}: no leniency fixture carries it, so nothing pins the loader's rule for it"
+            );
+        }
 
         // The four ratchets. Floors first, caps second; the message names the
         // rows so the reader does not have to find the table.

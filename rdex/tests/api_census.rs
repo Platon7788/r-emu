@@ -770,12 +770,14 @@ const POPULATION_FLOOR: usize = 185;
 /// `pe_resources_host_oracle`); 35 since task 7 (`minidump_streams_test`);
 /// 36 since task 8 (`minidump_handles_token_test`); 38 since wave 5
 /// task 1 (`unwind_test`, `virtual_unwind_host_oracle`); 39 since wave 5
-/// task 3 (`seh_host_oracle`); **41** since wave 5 tasks 6 and 7, merged
+/// task 3 (`seh_host_oracle`); 41 since wave 5 tasks 6 and 7, merged
 /// the same day (`seh32_host_oracle`, `pe_debug_test` — each task measured 40
-/// alone, the union is what main runs); the number is the printout's "measured by
+/// alone, the union is what main runs); **44** since wave 5 task 8
+/// (2026-09-18: `loader_parity_oracle`, `pe_relocations_test`,
+/// `pe_parsers_never_panic`); the number is the printout's "measured by
 /// re-running N sibling test binaries" in the same change, and the two
 /// numbers are meant to be read together.
-const BINARY_FLOOR: usize = 41;
+const BINARY_FLOOR: usize = 44;
 
 /// The ceiling on registered APIs that **no** counted test binary calls.
 ///
@@ -1052,7 +1054,15 @@ fn every_strict_gate_reads_its_own_variable_name() {
     // read in `seh32_host_oracle.rs`), the gate of the 32-bit dispatcher's
     // comparison with a real WoW64 child running the same `FS:[0]`
     // handlers — it needs the `i686-pc-windows-msvc` target for the pinned
-    // toolchain and a Windows host that can start the child.
+    // toolchain and a Windows host that can start the child. **Twenty since
+    // hardening wave 5 task 8 (2026-09-18):** `RDEX_REQUIRE_LOADER_PARITY_ORACLE`
+    // (a `const` in `loader_parity_oracle.rs`, read once), the gate of the
+    // loader-parity oracle — `PeImage::load` and both export readers
+    // against `LoadLibraryExW(DONT_RESOLVE_DLL_REFERENCES)` and
+    // `GetProcAddress` over every DLL the host loads from `System32` and
+    // `SysWOW64` (through an i686 child) and `RDEX_PE_CORPUS`, plus fifteen
+    // leniency fixtures measured at both widths through children of both
+    // widths.
     let mut summary: Vec<String> = found
         .iter()
         .map(|(name, files)| {
@@ -1069,8 +1079,8 @@ fn every_strict_gate_reads_its_own_variable_name() {
     ));
     assert_eq!(
         found.len(),
-        19,
-        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 19. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
+        20,
+        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 20. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
 {}",
         found.len(),
         summary.join("\n")

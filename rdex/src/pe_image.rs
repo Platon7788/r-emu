@@ -51,6 +51,25 @@
 //! in terms of page rights, what is refused outright — is this module's, and
 //! that is where the bugs in a loader live.
 //!
+//! # The rule is the Windows loader's (binding — hardening wave 5, task 8)
+//!
+//! For every PE structure `rdex` reads, the rule is **the Windows loader's**
+//! — `ntdll`'s `LdrRelocateImageWithBias`, `LdrProcessRelocationBlockLongLong`,
+//! `LdrpGetProcedureAddress` / `LdrpNameToOrdinal`,
+//! `RtlImageDirectoryEntryToData` — *measured on the host*
+//! (`rdex/tests/loader_parity_oracle.rs`), not `object`'s and not the
+//! PE/COFF specification's. `object` keeps the container: the DOS and NT
+//! headers and the section table. Where its rule is stricter than the
+//! loader's, `rdex` reads the structure itself and **names** the leniency
+//! with a [`LoadNote`] (the catalogue is `pe_load_note.rs`; this image's are
+//! [`PeImage::load_notes`]). `object` is never forked. The finding behind
+//! this: the consumer's first real input, a packed game DLL, loads on
+//! Windows and was refused here twice — once by `object`'s
+//! `SizeOfBlock & 3 == 0` on the relocation blocks
+//! (`crate::pe_relocations` is the loader's walk now) and once by `object`'s
+//! export tables resolved relative to the directory's slice
+//! (`crate::pe_exports` reads them by RVA now).
+//!
 //! # Divergence from Windows, stated up front
 //!
 //! Nothing here loads dependent DLLs, runs `DllMain`, runs TLS callbacks,
@@ -70,11 +89,18 @@ use remu64::Permission;
 use remu64::memory::MemoryTrait;
 
 use crate::minidump_memory::protection_to_permission;
+use crate::pe_load_note::LoadNote;
+use crate::pe_relocations;
 
 /// `IMAGE_FILE_MACHINE_AMD64`.
 pub const MACHINE_AMD64: u16 = 0x8664;
 /// `IMAGE_FILE_MACHINE_I386`.
 pub const MACHINE_I386: u16 = 0x14c;
+
+/// The sector the memory manager maps a section's raw data in: a
+/// `SizeOfRawData` that is not a multiple of it is mapped to the end of its
+/// last sector (measured, see `PeImage::load` and `PE1011`).
+pub const RAW_DATA_SECTOR: u32 = 512;
 
 /// The largest `SizeOfImage` this loader will allocate for.
 ///
@@ -101,8 +127,12 @@ pub struct MappedSection {
     pub mapped_size: u32,
     /// `VirtualSize` as the file declares it, before rounding.
     pub virtual_size: u32,
-    /// Bytes actually copied out of the file. Anything between this and
-    /// [`mapped_size`](Self::mapped_size) is the zero fill.
+    /// `SizeOfRawData` as the file declares it. The bytes copied out of the
+    /// file are this rounded up to the [`RAW_DATA_SECTOR`] (and capped at
+    /// [`mapped_size`](Self::mapped_size)), as the host's mapping holds
+    /// them — when the two differ the load carries a
+    /// [`LoadNote::SectionRawDataRoundedToSector`]. Everything from the
+    /// copied bytes to `mapped_size` is the zero fill.
     pub raw_size: u32,
     /// `Characteristics`, unmodified.
     pub characteristics: u32,
@@ -117,20 +147,55 @@ impl MappedSection {
     }
 }
 
-/// The kinds of base relocation this loader applies.
-///
-/// Deliberately three variants and no `Other`. See
-/// [`PeImage::relocate`] for why a fourth would be a bug rather than a
-/// feature.
+/// The kinds of base relocation this loader applies: exactly the set
+/// `ntdll`'s `LdrProcessRelocationBlockLongLong` applies, and no `Other`.
+/// A type outside this set is refused by name at load — see
+/// [`crate::pe_relocations::apply_relocations`] for why a skip would be a
+/// bug rather than a feature.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RelocationKind {
     /// `IMAGE_REL_BASED_ABSOLUTE`. A no-op by definition — the padding that
-    /// rounds a relocation block out to four bytes.
+    /// rounds a relocation block out to four bytes, when a linker bothers.
     Absolute,
+    /// `IMAGE_REL_BASED_HIGH`: the high 16 bits of a 32-bit address.
+    High,
+    /// `IMAGE_REL_BASED_LOW`: the low 16 bits of a 32-bit address.
+    Low,
     /// `IMAGE_REL_BASED_HIGHLOW`: a 32-bit address in the image.
     HighLow,
+    /// `IMAGE_REL_BASED_HIGHADJ`: the high 16 bits, adjusted by the low
+    /// half carried in the *next* table entry, which the walk consumes.
+    HighAdj,
     /// `IMAGE_REL_BASED_DIR64`: a 64-bit address in the image.
     Dir64,
+}
+
+impl RelocationKind {
+    /// How many bytes of the image a site of this kind covers.
+    pub fn width(self) -> usize {
+        match self {
+            RelocationKind::Absolute => 0,
+            RelocationKind::High | RelocationKind::Low | RelocationKind::HighAdj => 2,
+            RelocationKind::HighLow => 4,
+            RelocationKind::Dir64 => 8,
+        }
+    }
+
+    /// The kind for an `IMAGE_REL_BASED_*` number, or `None` for a type the
+    /// loader does not apply. The one table of what is applied and how wide:
+    /// [`crate::pe_relocations::apply_relocations`] refuses by this `None`
+    /// and slices by [`width`](Self::width).
+    pub fn from_type(typ: u16) -> Option<RelocationKind> {
+        Some(match typ {
+            crate::pe_relocations::IMAGE_REL_BASED_ABSOLUTE => RelocationKind::Absolute,
+            crate::pe_relocations::IMAGE_REL_BASED_HIGH => RelocationKind::High,
+            crate::pe_relocations::IMAGE_REL_BASED_LOW => RelocationKind::Low,
+            crate::pe_relocations::IMAGE_REL_BASED_HIGHLOW => RelocationKind::HighLow,
+            crate::pe_relocations::IMAGE_REL_BASED_HIGHADJ => RelocationKind::HighAdj,
+            crate::pe_relocations::IMAGE_REL_BASED_DIR64 => RelocationKind::Dir64,
+            _ => return None,
+        })
+    }
 }
 
 /// One relocation the loader walked, recorded so that a rebase can be checked
@@ -168,6 +233,11 @@ pub struct PeImage {
     sections: Vec<MappedSection>,
     directories: Vec<(u32, u32)>,
     relocations: Vec<RelocationSite>,
+    /// What the load accepted by the loader's rule rather than `object`'s.
+    load_notes: Vec<LoadNote>,
+    /// How many relocation blocks the walk read — zero at the preferred
+    /// base, where it reads none.
+    relocation_blocks_walked: usize,
 }
 
 impl PeImage {
@@ -291,6 +361,7 @@ impl PeImage {
 
         let mut image = vec![0u8; size_of_image as usize];
         image[..size_of_headers as usize].copy_from_slice(&file[..size_of_headers as usize]);
+        let mut load_notes = Vec::new();
 
         let mut sections = Vec::with_capacity(section_table.len());
         for (index, header) in section_table.iter().enumerate() {
@@ -354,25 +425,54 @@ impl PeImage {
             // and routinely exceeds `VirtualSize` by a few hundred bytes; a
             // *hostile* one can exceed it by megabytes and would otherwise
             // overwrite whatever section comes next.
-            let copy_len = raw_size.min(mapped_size) as usize;
-            if copy_len > 0 {
+            //
+            // A `SizeOfRawData` that is not a multiple of the 512-byte
+            // sector — which the format forbids and a protector ships
+            // (`bb.dll`, WinLicense: `.reloc` declares `0x10`) — is copied
+            // to the end of its sector, because that is what the host's
+            // mapping holds (measured 2026-09-18: the image-resource view
+            // matched the file through `+0x1ff` and was zero from `+0x200`),
+            // and the leniency is named (`PE1011`). Only the *declared* bytes
+            // have to be in the file: the sector's tail past the file's end
+            // reads as zeros in the host's mapping (measured 2026-09-19,
+            // `raw_size_truncated_file`, both widths), so it is zero here
+            // too, and a file that ends inside the declared bytes is refused
+            // as truncation. (Fix round 1, B1: the first cut required the
+            // whole sector and refused a file the old loader accepted.)
+            // `checked`: a hostile SizeOfRawData near u32::MAX must not round
+            // past it (found by `tests/pe_parsers_never_panic.rs`).
+            let declared = raw_size.min(mapped_size) as usize;
+            let sector_rounded = raw_size
+                .checked_next_multiple_of(RAW_DATA_SECTOR)
+                .unwrap_or(u32::MAX)
+                .min(mapped_size);
+            if sector_rounded as usize != declared {
+                load_notes.push(LoadNote::SectionRawDataRoundedToSector {
+                    section: name.clone(),
+                    size_of_raw_data: raw_size,
+                    copied: sector_rounded,
+                });
+            }
+            if declared > 0 {
                 let start = raw_ptr as usize;
-                let stop = start.checked_add(copy_len).ok_or_else(|| {
+                let stop = start.checked_add(declared).ok_or_else(|| {
                     anyhow!(
-                        "{label} declares raw data at file offset {raw_ptr:#x} for {copy_len:#x} \
+                        "{label} declares raw data at file offset {raw_ptr:#x} for {declared:#x} \
                          bytes, which overflows a file offset"
                     )
                 })?;
                 if stop > file.len() {
                     bail!(
-                        "{label} declares {copy_len:#x} bytes of raw data at file offset \
+                        "{label} declares {declared:#x} bytes of raw data at file offset \
                          {raw_ptr:#x}, but the file is only {:#x} bytes: it is truncated, or the \
                          section table points outside it",
                         file.len()
                     );
                 }
+                // The sector's tail: what the file holds of it, zeros after.
+                let stop = (start + sector_rounded as usize).min(file.len());
                 let at = rva as usize;
-                image[at..at + copy_len].copy_from_slice(&file[start..stop]);
+                image[at..at + (stop - start)].copy_from_slice(&file[start..stop]);
             }
             // Everything from `copy_len` to `mapped_size` stays as the buffer
             // was allocated, which is zero. That is the `.bss` fill, and it is
@@ -421,10 +521,18 @@ impl PeImage {
                 .map(|dir| (dir.virtual_address.get(LE), dir.size.get(LE)))
                 .collect(),
             relocations: Vec::new(),
+            load_notes,
+            relocation_blocks_walked: 0,
         };
         check_directories(&loaded.directories, size_of_image)?;
-        loaded.relocate(file, &directories, &section_table)?;
+        loaded.relocate()?;
         loaded.rewrite_mapped_image_base()?;
+        loaded.zero_raw_pointers_of_empty_sections(
+            dos.nt_headers_offset() as usize
+                + 24
+                + usize::from(file_header.size_of_optional_header.get(LE)),
+            &section_table,
+        );
         Ok(loaded)
     }
 
@@ -477,60 +585,87 @@ impl PeImage {
         Ok(())
     }
 
-    /// Walk the base relocation directory, applying each entry.
+    /// Zero `PointerToRawData` in the mapped header of every section whose
+    /// `SizeOfRawData` is zero.
     ///
-    /// # Why the walk happens even when the delta is zero
+    /// **This is what Windows does, and it was found by comparing against
+    /// it** (hardening wave 5, task 8): the image-resource mappings of
+    /// `Engine.dll`, `Core.dll`, `NWindow.dll` (nProtect, `.ncg1`: virtual
+    /// size `0x1000`, raw size 0, raw pointer `0x840000`) and `bb.dll`
+    /// (WinLicense, `.winlice`) each differed from the file in exactly the
+    /// bytes of that field, host `0`, file the linker's number; the
+    /// `empty_raw_section` fixture pins it on the host at both widths. The
+    /// memory manager rewrites the field as it maps the section, so a
+    /// module's own header says the section is backed by nothing — and a
+    /// guest, or [`crate::pe_symbolizer`], reading the header out of guest
+    /// memory sees the same bytes a real process would. With the
+    /// `ImageBase` rewrite above, these are the only header bytes that
+    /// differ from the file.
+    fn zero_raw_pointers_of_empty_sections(
+        &mut self,
+        section_table_offset: usize,
+        section_table: &object::read::pe::SectionTable<'_>,
+    ) {
+        for (index, header) in section_table.iter().enumerate() {
+            if header.size_of_raw_data.get(LE) != 0 {
+                continue;
+            }
+            let field = section_table_offset + index * 40 + 20;
+            if field + 4 <= self.size_of_headers as usize {
+                self.image[field..field + 4].copy_from_slice(&0u32.to_le_bytes());
+            }
+        }
+    }
+
+    /// Walk the base relocation directory by the loader's rule and apply
+    /// each entry — `crate::pe_relocations`, which is `ntdll`'s walk.
     ///
-    /// Loading at the preferred base makes every write a no-op, but not the
-    /// *validation*. An image carrying a relocation type this loader cannot
-    /// apply is refused whether or not it is being moved, so the refusal does
-    /// not depend on which base a caller happened to choose — otherwise the
-    /// first rebase of a file that had loaded fine a hundred times would be the
-    /// one that discovered it.
+    /// # The table is not read at the preferred base
+    ///
+    /// `LdrRelocateImageWithBias` runs only when the image is not where it
+    /// asked to be, so at the preferred base the loader never reads the
+    /// table, and neither does this — noted as `PE1003`
+    /// ([`LoadNote::RelocationsNotWalked`]). Until hardening wave 5 task 8
+    /// the walk ran at every base "so the refusal does not depend on which
+    /// base a caller happened to choose"; that made `rdex` refuse, at the
+    /// preferred base, images Windows runs every day — packers leave
+    /// relocation tables the loader never reads. A malformed table is now
+    /// found on the first rebase, as on Windows, and [`Self::relocations`]
+    /// is empty at the preferred base.
     ///
     /// # Why an unknown type is an error and never a skip
     ///
-    /// A skipped relocation is a pointer left at its unrelocated value. Nothing
-    /// notices at load time; the guest reads it thousands of instructions later
-    /// and jumps, or dereferences, into whatever now lives at that address. The
-    /// symptom appears arbitrarily far from the cause and looks like an
-    /// emulator bug. `IMAGE_REL_BASED_HIGH`, `LOW` and `HIGHADJ` are refused
-    /// for that reason even though they are architecturally defined —
-    /// `HIGHADJ` in particular consumes a *second* table entry as its addend,
-    /// so a loader that quietly ignored it would misread every relocation after
-    /// it in the block.
-    fn relocate(
-        &mut self,
-        file: &[u8],
-        directories: &object::read::pe::DataDirectories<'_>,
-        sections: &object::read::pe::SectionTable<'_>,
-    ) -> Result<()> {
+    /// A skipped relocation is a pointer left at its unrelocated value.
+    /// Nothing notices at load time; the guest reads it thousands of
+    /// instructions later and jumps, or dereferences, into whatever now
+    /// lives at that address. `ntdll` returns `NULL` from the block for a
+    /// type it does not apply and the load fails `STATUS_INVALID_IMAGE_FORMAT`
+    /// (measured: `ERROR_BAD_EXE_FORMAT` on a type-`0xb` fixture); this
+    /// refuses the same set by name. `HIGH`, `LOW` and `HIGHADJ` are applied
+    /// with the loader's arithmetic, measured against its bytes.
+    fn relocate(&mut self) -> Result<()> {
         let delta = self.base.wrapping_sub(self.preferred_base);
-        let blocks = directories
-            .relocation_blocks(file, sections)
-            .map_err(|error| {
-                anyhow!(
-                    "this image's base relocation directory could not be read: {}. An image whose \
-                     .reloc directory is unreadable cannot be relocated, and mapping it anyway \
-                     would leave every pointer in it wrong",
-                    error
-                )
-            })?;
-
-        let Some(mut blocks) = blocks else {
-            if delta != 0 {
-                bail!(
-                    "this image has no base relocation directory, so it can only be mapped at its \
-                     preferred base {:#x}; {:#x} was asked for. Load it at the preferred base, or \
-                     use an image that carries relocations",
-                    self.preferred_base,
-                    self.base
-                );
+        let has_directory = self
+            .data_directory(pe::IMAGE_DIRECTORY_ENTRY_BASERELOC)
+            .is_some();
+        if delta == 0 {
+            if has_directory {
+                self.load_notes.push(LoadNote::RelocationsNotWalked {
+                    reason: "the image is mapped at its preferred base",
+                });
             }
             return Ok(());
-        };
-
-        if delta != 0 && self.relocations_are_stripped() {
+        }
+        if !has_directory {
+            bail!(
+                "this image has no base relocation directory, so it can only be mapped at its \
+                 preferred base {:#x}; {:#x} was asked for. Load it at the preferred base, or \
+                 use an image that carries relocations",
+                self.preferred_base,
+                self.base
+            );
+        }
+        if self.relocations_are_stripped() {
             bail!(
                 "this image's file header sets IMAGE_FILE_RELOCS_STRIPPED, so it can only be \
                  mapped at its preferred base {:#x}; {:#x} was asked for",
@@ -539,73 +674,30 @@ impl PeImage {
             );
         }
 
-        let image_size = self.image.len() as u64;
-        while let Some(block) = blocks.next().map_err(|error| {
+        let (blocks, notes) = pe_relocations::relocation_blocks(self).map_err(|error| {
             anyhow!(
                 "this image's base relocation table is malformed: {}. The blocks are a chain, so \
                  nothing after the bad one can be trusted either",
                 error
             )
-        })? {
-            let page_rva = block.virtual_address();
-            for relocation in block {
-                let rva = relocation.virtual_address;
-                let kind = match relocation.typ {
-                    pe::IMAGE_REL_BASED_ABSOLUTE => RelocationKind::Absolute,
-                    pe::IMAGE_REL_BASED_HIGHLOW => RelocationKind::HighLow,
-                    pe::IMAGE_REL_BASED_DIR64 => RelocationKind::Dir64,
-                    other => bail!(
-                        "unsupported base relocation type {} ({}) at RVA {rva:#x}, in the \
-                         relocation block for page {page_rva:#x}. This loader applies ABSOLUTE, \
-                         HIGHLOW and DIR64 and refuses everything else rather than skipping it: a \
-                         skipped relocation is a pointer left pointing at the image's preferred \
-                         base, and it surfaces thousands of instructions later with nothing \
-                         connecting it to the load",
-                        other.0,
-                        relocation_type_name(other.0),
-                    ),
-                };
-
-                let width = match kind {
-                    RelocationKind::Absolute => 0,
-                    RelocationKind::HighLow => 4,
-                    RelocationKind::Dir64 => 8,
-                };
-                if u64::from(rva) + width > image_size {
-                    bail!(
-                        "a {} relocation in the block for page {page_rva:#x} targets RVA \
-                         {rva:#x}, which is outside this image's {image_size:#x} bytes. The \
-                         relocation table and the section table disagree about how big the image \
-                         is",
-                        relocation_type_name(relocation.typ.0),
-                    );
-                }
-
-                if delta != 0 {
-                    let at = rva as usize;
-                    match kind {
-                        RelocationKind::Absolute => {}
-                        RelocationKind::HighLow => {
-                            let old = u32::from_le_bytes(
-                                self.image[at..at + 4].try_into().expect("4 bytes"),
-                            );
-                            let new = old.wrapping_add(delta as u32);
-                            self.image[at..at + 4].copy_from_slice(&new.to_le_bytes());
-                        }
-                        RelocationKind::Dir64 => {
-                            let old = u64::from_le_bytes(
-                                self.image[at..at + 8].try_into().expect("8 bytes"),
-                            );
-                            let new = old.wrapping_add(delta);
-                            self.image[at..at + 8].copy_from_slice(&new.to_le_bytes());
-                        }
-                    }
-                }
-
-                self.relocations.push(RelocationSite { rva, kind });
-            }
-        }
-
+        })?;
+        self.load_notes.extend(notes);
+        let is_64_bit = self.is_64_bit();
+        let (sites, notes) = pe_relocations::apply_relocations_recording(
+            &mut self.image,
+            &blocks,
+            delta,
+            is_64_bit,
+        )?;
+        self.load_notes.extend(notes);
+        self.relocations = sites
+            .into_iter()
+            .map(|site| RelocationSite {
+                rva: site.rva,
+                kind: site.kind,
+            })
+            .collect();
+        self.relocation_blocks_walked = blocks.len();
         Ok(())
     }
 
@@ -828,6 +920,25 @@ impl PeImage {
     /// until it is fatal.
     pub fn relocations(&self) -> &[RelocationSite] {
         &self.relocations
+    }
+
+    /// Every leniency the load took by the Windows loader's rule rather than
+    /// `object`'s, by code — see `pe_load_note.rs` for the catalogue — plus
+    /// `PE1003`, which is not a leniency but a statement of what was *not*
+    /// read: a load at the preferred base carries it whenever the image has
+    /// a relocation directory, because the loader does not walk the table
+    /// there and neither does this (the brief mandates the note). Apart from
+    /// that one, empty for an image nothing unusual was accepted on; never
+    /// silent otherwise.
+    pub fn load_notes(&self) -> &[LoadNote] {
+        &self.load_notes
+    }
+
+    /// How many relocation blocks the load walked: zero at the preferred
+    /// base. The corpus oracle records the largest count it sees against
+    /// [`crate::pe_relocations::MAX_RELOCATION_BLOCKS`].
+    pub fn relocation_blocks_walked(&self) -> usize {
+        self.relocation_blocks_walked
     }
 
     /// Whether the file header says the relocations were stripped.
@@ -1403,29 +1514,6 @@ pub fn characteristics_to_protection(characteristics: u32) -> u32 {
     }
 }
 
-/// The name of a base relocation type, for an error message that has to be
-/// actionable.
-///
-/// Several numbers mean different things on different machines; where that is
-/// so, the alternatives are both named rather than one of them being guessed
-/// from the image's `Machine` field, because an image carrying one of these at
-/// all is already outside what this loader handles.
-fn relocation_type_name(typ: u16) -> &'static str {
-    match typ {
-        0 => "IMAGE_REL_BASED_ABSOLUTE",
-        1 => "IMAGE_REL_BASED_HIGH",
-        2 => "IMAGE_REL_BASED_LOW",
-        3 => "IMAGE_REL_BASED_HIGHLOW",
-        4 => "IMAGE_REL_BASED_HIGHADJ (consumes a second table entry as its addend)",
-        5 => "IMAGE_REL_BASED_MIPS_JMPADDR / ARM_MOV32 / RISCV_HIGH20",
-        7 => "IMAGE_REL_BASED_THUMB_MOV32 / RISCV_LOW12I",
-        8 => "IMAGE_REL_BASED_RISCV_LOW12S / LOONGARCH32_MARK_LA",
-        9 => "IMAGE_REL_BASED_MIPS_JMPADDR16 / IA64_IMM64",
-        10 => "IMAGE_REL_BASED_DIR64",
-        _ => "an unnamed type",
-    }
-}
-
 /// Refuse a machine this loader cannot map, and refuse a `Machine` that
 /// disagrees with the optional header's width.
 ///
@@ -1735,13 +1823,19 @@ mod tests {
 
     /// Every type this loader applies has a name, and so do the ones it
     /// refuses — an error saying only "type 4" is an error a reader has to go
-    /// and look up.
+    /// and look up. The names live with the walk now.
     #[test]
     fn the_relocation_types_are_named() {
+        use crate::pe_relocations::relocation_type_name;
         assert_eq!(relocation_type_name(3), "IMAGE_REL_BASED_HIGHLOW");
         assert_eq!(relocation_type_name(10), "IMAGE_REL_BASED_DIR64");
         assert!(relocation_type_name(4).contains("HIGHADJ"));
         assert_eq!(relocation_type_name(0xfff), "an unnamed type");
+        for typ in [0, 1, 2, 3, 4, 10] {
+            let _ = RelocationKind::from_type(typ);
+        }
+        assert_eq!(RelocationKind::HighAdj.width(), 2);
+        assert_eq!(RelocationKind::Dir64.width(), 8);
     }
 
     // -----------------------------------------------------------------------

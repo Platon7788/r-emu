@@ -1,0 +1,636 @@
+//! The base-relocation walk **by the Windows loader's rule** — hardening
+//! wave 5, task 8.
+//!
+//! `ntdll`'s `LdrRelocateImageWithBias` walks the directory block by block:
+//! `count = (SizeOfBlock - 8) / 2` entries follow each 8-byte header, and
+//! nothing requires `SizeOfBlock` to be a multiple of four — `object`'s
+//! `relocation.rs:41` does (`size & 3 != 0` is a refusal there), and
+//! `Engine.dll`'s two blocks are `0xa` and `0x12` bytes: no `ABSOLUTE`
+//! padding, which the loader never asked for. Each block is then handed to
+//! `LdrProcessRelocationBlockLongLong`, whose arithmetic per type is
+//! reproduced in [`apply_relocations`] exactly, `HIGHADJ`'s consumed second
+//! entry and `+0x8000` rounding included, and **measured against the
+//! host's bytes** on relocated fixtures in `rdex/tests/loader_parity_oracle.rs`
+//! rather than remembered.
+//!
+//! What is refused, by name: a block whose `SizeOfBlock` is below the 8-byte
+//! header (zero included — the host refuses it, measured, so `PE1002` is
+//! reserved and never emitted), a block that runs past the directory's
+//! declared size, more than
+//! [`MAX_RELOCATION_BLOCKS`] blocks, a relocation type the loader does not
+//! apply (`ntdll` returns `NULL` from the block, which becomes
+//! `STATUS_INVALID_IMAGE_FORMAT`), an entry whose target leaves the image
+//! (the loader would fault writing it), and a `HIGHADJ` with no entry after
+//! it. What is accepted and **named** ([`LoadNote`]): an unaligned block
+//! (`PE1001`) and `HIGHADJ` pairs (`PE1009`). The relocation table is not read at all when
+//! the image sits at its preferred base — `PeImage` notes that as `PE1003`
+//! — because the loader does not read it either.
+
+use anyhow::{Result, bail};
+
+use crate::pe_image::{PeImage, RelocationKind};
+use crate::pe_load_note::LoadNote;
+
+/// `sizeof(IMAGE_BASE_RELOCATION)`.
+const BLOCK_HEADER_SIZE: u32 = 8;
+
+/// The most relocation blocks the walk will read before calling the table
+/// malformed. A block covers a 4 KiB page, so `1 << 20` blocks is a 4 GiB
+/// image; the corpus oracle records the largest count it saw.
+pub const MAX_RELOCATION_BLOCKS: u32 = 1 << 20;
+
+/// `IMAGE_REL_BASED_ABSOLUTE`.
+pub const IMAGE_REL_BASED_ABSOLUTE: u16 = 0;
+/// `IMAGE_REL_BASED_HIGH`.
+pub const IMAGE_REL_BASED_HIGH: u16 = 1;
+/// `IMAGE_REL_BASED_LOW`.
+pub const IMAGE_REL_BASED_LOW: u16 = 2;
+/// `IMAGE_REL_BASED_HIGHLOW`.
+pub const IMAGE_REL_BASED_HIGHLOW: u16 = 3;
+/// `IMAGE_REL_BASED_HIGHADJ`.
+pub const IMAGE_REL_BASED_HIGHADJ: u16 = 4;
+/// `IMAGE_REL_BASED_DIR64`.
+pub const IMAGE_REL_BASED_DIR64: u16 = 10;
+
+/// One `IMAGE_BASE_RELOCATION` block, entries decoded as `(type, offset)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelocationBlock {
+    /// The block's `VirtualAddress`: the page its offsets are relative to.
+    pub page_rva: u32,
+    /// The block's `SizeOfBlock`, exactly as the file declares it.
+    pub size_of_block: u32,
+    /// `(type, offset)` per entry, `(SizeOfBlock - 8) / 2` of them, in
+    /// order — a `HIGHADJ`'s addend entry is here as its raw
+    /// `(type, offset)` too, since it is [`apply_relocations`] that knows
+    /// to consume it.
+    pub entries: Vec<(u16, u16)>,
+}
+
+/// Where one relocated site was written, for the rebase check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AppliedSite {
+    /// The RVA written.
+    pub rva: u32,
+    /// The relocation kind applied there — which says how many bytes.
+    pub kind: RelocationKind,
+}
+
+/// The bytes of an image, RVA-indexed, that the walk reads the directory
+/// from. `PeImage` is one; a test's buffer is another.
+pub trait RelocationSource {
+    /// The image, RVA == offset.
+    fn image_bytes(&self) -> &[u8];
+    /// `IMAGE_DIRECTORY_ENTRY_BASERELOC` as `(rva, size)`, or `None`.
+    fn relocation_directory(&self) -> Option<(u32, u32)>;
+}
+
+impl RelocationSource for PeImage {
+    fn image_bytes(&self) -> &[u8] {
+        self.image()
+    }
+    fn relocation_directory(&self) -> Option<(u32, u32)> {
+        self.data_directory(object::pe::IMAGE_DIRECTORY_ENTRY_BASERELOC)
+    }
+}
+
+/// The relocation blocks of `image`, walked as `LdrRelocateImageWithBias`
+/// walks them, with the leniencies named. An image with no relocation
+/// directory has no blocks.
+pub fn relocation_blocks(image: &PeImage) -> Result<(Vec<RelocationBlock>, Vec<LoadNote>)> {
+    relocation_blocks_of(image)
+}
+
+/// [`relocation_blocks`] over any [`RelocationSource`].
+pub fn relocation_blocks_of(
+    source: &dyn RelocationSource,
+) -> Result<(Vec<RelocationBlock>, Vec<LoadNote>)> {
+    let Some((directory_rva, directory_size)) = source.relocation_directory() else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    let bytes = source.image_bytes();
+    let image_size = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+    if directory_rva
+        .checked_add(directory_size)
+        .is_none_or(|end| end > image_size)
+    {
+        bail!(
+            "the base relocation directory at RVA {directory_rva:#x} with size {directory_size:#x} does not lie inside the image's {image_size:#x} bytes"
+        );
+    };
+
+    let mut blocks = Vec::new();
+    let mut notes = Vec::new();
+    // ntdll's walk, mirrored (fix round 1, B2): `LdrRelocateImageWithBias`
+    // keeps `TotalCountBytes`, subtracts each block's `SizeOfBlock` from it,
+    // and takes the next block from where `LdrProcessRelocationBlockLongLong`
+    // stopped — `8 + 2 * count` bytes on, which for an odd `SizeOfBlock` is
+    // one byte short of the declared size. `offset` is the loader's
+    // pointer, `remaining` its count; they agree only when every
+    // `SizeOfBlock` is even. Measured on `size_of_block_9` and
+    // `trailing_four_bytes` (`loader_parity_oracle.rs`).
+    let mut offset = 0u32;
+    let mut remaining = directory_size;
+    while remaining != 0 {
+        if remaining < BLOCK_HEADER_SIZE {
+            bail!(
+                "the base relocation directory has {remaining} byte(s) left after its last block, at offset {offset:#x} of its declared size {directory_size:#x}: ntdll reads a block header there and walks whatever it says; the loader refuses the image (measured)"
+            );
+        }
+        let at = (directory_rva + offset) as usize;
+        let page_rva = u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"));
+        let size_of_block = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().expect("4 bytes"));
+        // A zero `SizeOfBlock` is not a terminator. The brief expected it to
+        // be one (`PE1002`); the host refused both fixtures that carry one
+        // (2026-09-18, `loader_parity_oracle.rs`) — `ntdll` subtracts the
+        // header from the size and walks the underflow — so it is refused
+        // here too, by name, with the rest of the too-small sizes.
+        if size_of_block < BLOCK_HEADER_SIZE {
+            bail!(
+                "the base relocation block at offset {offset:#x} of the directory (page {page_rva:#x}) declares SizeOfBlock {size_of_block:#x}, smaller than its own 8-byte header; ntdll computes (SizeOfBlock - 8) / 2 entries from it and walks the underflow, and the loader refuses the image (measured: ERROR_BAD_EXE_FORMAT from the x64 loader, ERROR_NOACCESS from the x86 one)"
+            );
+        }
+        if size_of_block > remaining {
+            bail!(
+                "the base relocation block at offset {offset:#x} of the directory (page {page_rva:#x}) declares SizeOfBlock {size_of_block:#x} with only {remaining:#x} byte(s) of the directory's declared size {directory_size:#x} left; ntdll's running count would underflow"
+            );
+        }
+        if !size_of_block.is_multiple_of(4) {
+            notes.push(LoadNote::UnalignedRelocationBlock {
+                page_rva,
+                size_of_block,
+            });
+        }
+        if blocks.len() as u32 >= MAX_RELOCATION_BLOCKS {
+            bail!(
+                "the base relocation directory holds more than {MAX_RELOCATION_BLOCKS} blocks (pe_relocations::MAX_RELOCATION_BLOCKS); a block covers a page, so that is a table for an image larger than the address space"
+            );
+        }
+        let count = (size_of_block - BLOCK_HEADER_SIZE) / 2;
+        let entries_at = at + BLOCK_HEADER_SIZE as usize;
+        let entries = (0..count as usize)
+            .map(|index| {
+                let raw = u16::from_le_bytes(
+                    bytes[entries_at + 2 * index..entries_at + 2 * index + 2]
+                        .try_into()
+                        .expect("2 bytes"),
+                );
+                (raw >> 12, raw & 0xfff)
+            })
+            .collect();
+        blocks.push(RelocationBlock {
+            page_rva,
+            size_of_block,
+            entries,
+        });
+        // The loader's pointer moves by what it read, its count by what
+        // the block declared.
+        offset += BLOCK_HEADER_SIZE + 2 * count;
+        remaining -= size_of_block;
+    }
+    Ok((blocks, notes))
+}
+
+/// Apply `blocks` to `image` for a rebase of `delta`, exactly as
+/// `LdrProcessRelocationBlockLongLong` does, and say which sites were
+/// written. `is_64_bit` decides nothing about the arithmetic — `ntdll` uses
+/// one routine for both widths, and a site above 4 GiB is refused by both
+/// loaders (measured, `page_rva_wraps`) — and is kept so a caller can say
+/// which image it is applying to; every type is applied at either width, as
+/// the loader applies it.
+///
+/// Returns the `HIGHADJ` notes (`PE1009`). Refuses by name a type the
+/// loader does not apply, a target that leaves the image, and a `HIGHADJ`
+/// at the end of its block.
+pub fn apply_relocations(
+    image: &mut [u8],
+    blocks: &[RelocationBlock],
+    delta: u64,
+    is_64_bit: bool,
+) -> Result<Vec<LoadNote>> {
+    let (sites, notes) = apply_relocations_recording(image, blocks, delta, is_64_bit)?;
+    drop(sites);
+    Ok(notes)
+}
+
+/// [`apply_relocations`], also returning every site written — what
+/// `PeImage::relocations` is built from.
+pub fn apply_relocations_recording(
+    image: &mut [u8],
+    blocks: &[RelocationBlock],
+    delta: u64,
+    _is_64_bit: bool,
+) -> Result<(Vec<AppliedSite>, Vec<LoadNote>)> {
+    let image_size = image.len() as u64;
+    let mut sites = Vec::new();
+    let mut notes = Vec::new();
+    // `(ULONG)Diff` in ntdll: the 16- and 32-bit forms use the low half.
+    let diff32 = delta as u32;
+    for block in blocks {
+        let mut high_adj = 0u32;
+        let mut entries = block.entries.iter();
+        while let Some(&(typ, offset)) = entries.next() {
+            // `VirtualAddress + Offset` above 4 GiB: a page RVA of
+            // `0xfffff001` with offset `0xfff`. The first cut wrapped it to
+            // RVA 0 (the DOS header) and would have relocated the header;
+            // the host refuses the image at both widths (measured
+            // 2026-09-19, `page_rva_wraps`: ERROR_NOACCESS from each
+            // loader — the 64-bit pointer lands 4 GiB above the image, and
+            // the 32-bit loader does not wrap onto the header either). So
+            // it is refused here by name (fix round 1, L5).
+            let Some(rva) = block.page_rva.checked_add(u32::from(offset)) else {
+                bail!(
+                    "a {} relocation in the block for page {:#x} at offset {offset:#x} targets an RVA above 4 GiB, outside this image's {image_size:#x} bytes; the loader faults writing it and refuses the image (measured at both widths)",
+                    relocation_type_name(typ),
+                    block.page_rva
+                );
+            };
+            let width: u64 = match RelocationKind::from_type(typ) {
+                Some(kind) => kind.width() as u64,
+                None => bail!(
+                    "unsupported base relocation type {typ} ({}) at RVA {rva:#x}, in the relocation block for page {:#x}. ntdll's LdrProcessRelocationBlockLongLong applies ABSOLUTE, HIGH, LOW, HIGHLOW, HIGHADJ and DIR64 and returns NULL for anything else, which the loader turns into STATUS_INVALID_IMAGE_FORMAT; this loader refuses the same set",
+                    relocation_type_name(typ),
+                    block.page_rva
+                ),
+            };
+            if width > 0 && u64::from(rva) + width > image_size {
+                bail!(
+                    "a {} relocation in the block for page {:#x} targets RVA {rva:#x}, which is outside this image's {image_size:#x} bytes; the loader would fault writing it",
+                    relocation_type_name(typ),
+                    block.page_rva
+                );
+            }
+            let at = rva as usize;
+            match typ {
+                IMAGE_REL_BASED_ABSOLUTE => {}
+                IMAGE_REL_BASED_HIGH => {
+                    let old = u16::from_le_bytes(image[at..at + 2].try_into().expect("2 bytes"));
+                    let value = (u32::from(old) << 16).wrapping_add(diff32);
+                    image[at..at + 2].copy_from_slice(&((value >> 16) as u16).to_le_bytes());
+                }
+                IMAGE_REL_BASED_LOW => {
+                    let old = u16::from_le_bytes(image[at..at + 2].try_into().expect("2 bytes"));
+                    let value = (old as i16 as i32 as u32).wrapping_add(diff32);
+                    image[at..at + 2].copy_from_slice(&(value as u16).to_le_bytes());
+                }
+                IMAGE_REL_BASED_HIGHADJ => {
+                    let Some(&(addend_type, addend_offset)) = entries.next() else {
+                        bail!(
+                            "an IMAGE_REL_BASED_HIGHADJ relocation at RVA {rva:#x} is the last entry of the block for page {:#x}: its addend is the entry after it, and there is none; ntdll would read the next block's header as the addend",
+                            block.page_rva
+                        );
+                    };
+                    let addend = (addend_type << 12) | addend_offset;
+                    let old = u16::from_le_bytes(image[at..at + 2].try_into().expect("2 bytes"));
+                    // The addend is ZERO-extended: `Temp += (ULONG)(*++NextOffset)`
+                    // in ntdll as shipped. The WRK's `ldrreloc.c` sign-extends it
+                    // (`(LONG)(*(PSHORT)NextOffset)`, "careful with the sign
+                    // extension"), and the first cut followed the WRK; the host's
+                    // bytes for an addend of 0xf000 are one high-half unit above
+                    // the sign-extended answer at both widths (measured
+                    // 2026-09-19, `highadj_negative_addend`; fix round 1, B3).
+                    let value = (u32::from(old) << 16)
+                        .wrapping_add(u32::from(addend))
+                        .wrapping_add(diff32)
+                        .wrapping_add(0x8000);
+                    image[at..at + 2].copy_from_slice(&((value >> 16) as u16).to_le_bytes());
+                    high_adj += 1;
+                }
+                IMAGE_REL_BASED_HIGHLOW => {
+                    let old = u32::from_le_bytes(image[at..at + 4].try_into().expect("4 bytes"));
+                    image[at..at + 4].copy_from_slice(&old.wrapping_add(diff32).to_le_bytes());
+                }
+                IMAGE_REL_BASED_DIR64 => {
+                    let old = u64::from_le_bytes(image[at..at + 8].try_into().expect("8 bytes"));
+                    image[at..at + 8].copy_from_slice(&old.wrapping_add(delta).to_le_bytes());
+                }
+                _ => unreachable!("refused above"),
+            }
+            sites.push(AppliedSite {
+                rva,
+                kind: RelocationKind::from_type(typ).expect("applied above, so in the set"),
+            });
+        }
+        if high_adj > 0 {
+            notes.push(LoadNote::HighAdjRelocation {
+                page_rva: block.page_rva,
+                count: high_adj,
+            });
+        }
+    }
+    Ok((sites, notes))
+}
+
+/// The name of a base relocation type, for an error message that has to be
+/// actionable. Numbers that mean different things on different machines
+/// name every meaning rather than guess one from the image's `Machine`.
+pub fn relocation_type_name(typ: u16) -> &'static str {
+    match typ {
+        0 => "IMAGE_REL_BASED_ABSOLUTE",
+        1 => "IMAGE_REL_BASED_HIGH",
+        2 => "IMAGE_REL_BASED_LOW",
+        3 => "IMAGE_REL_BASED_HIGHLOW",
+        4 => "IMAGE_REL_BASED_HIGHADJ (consumes a second table entry as its addend)",
+        5 => "IMAGE_REL_BASED_MIPS_JMPADDR / ARM_MOV32 / RISCV_HIGH20",
+        7 => "IMAGE_REL_BASED_THUMB_MOV32 / RISCV_LOW12I",
+        8 => "IMAGE_REL_BASED_RISCV_LOW12S / LOONGARCH32_MARK_LA",
+        9 => "IMAGE_REL_BASED_MIPS_JMPADDR16 / IA64_IMM64",
+        10 => "IMAGE_REL_BASED_DIR64",
+        _ => "an unnamed type",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Buffer {
+        bytes: Vec<u8>,
+        directory: Option<(u32, u32)>,
+    }
+
+    impl RelocationSource for Buffer {
+        fn image_bytes(&self) -> &[u8] {
+            &self.bytes
+        }
+        fn relocation_directory(&self) -> Option<(u32, u32)> {
+            self.directory
+        }
+    }
+
+    fn table(blocks: &[(u32, u32, &[u16])], trailing: &[u8]) -> Buffer {
+        let mut bytes = vec![0u8; 0x100];
+        for &(page, size, entries) in blocks {
+            bytes.extend_from_slice(&page.to_le_bytes());
+            bytes.extend_from_slice(&size.to_le_bytes());
+            for entry in entries {
+                bytes.extend_from_slice(&entry.to_le_bytes());
+            }
+        }
+        bytes.extend_from_slice(trailing);
+        let size = bytes.len() as u32 - 0x100;
+        bytes.resize(0x1000, 0);
+        Buffer {
+            bytes,
+            directory: Some((0x100, size)),
+        }
+    }
+
+    /// The Engine.dll shape: `0xa` and `0x12`, one and five entries.
+    #[test]
+    fn an_unaligned_block_is_read_by_the_loaders_count_and_named() {
+        let source = table(
+            &[
+                (0xb2000, 0xa, &[0x3010]),
+                (0x2f5d000, 0x12, &[0x3000, 0x3004, 0x3008, 0x300c, 0x3010]),
+            ],
+            &[],
+        );
+        let (blocks, notes) = relocation_blocks_of(&source).unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].entries, vec![(3, 0x10)]);
+        assert_eq!(blocks[1].entries.len(), 5);
+        assert_eq!(
+            notes.iter().map(LoadNote::code).collect::<Vec<_>>(),
+            vec!["PE1001", "PE1001"]
+        );
+    }
+
+    /// The host refuses a zero `SizeOfBlock` (measured), so this does too;
+    /// `PE1002` is reserved and never emitted.
+    #[test]
+    fn a_zero_size_of_block_is_refused_by_name_as_the_host_refuses_it() {
+        let source = table(&[(0x1000, 0xc, &[0x3010, 0]), (0, 0, &[])], &[0xff; 8]);
+        let error = relocation_blocks_of(&source).unwrap_err().to_string();
+        assert!(
+            error.contains("offset 0xc") && error.contains("SizeOfBlock 0x0"),
+            "{error}"
+        );
+        // And the directory's declared size is honoured exactly: the same
+        // table cut off before the zero block is one block and no note.
+        let source = table(&[(0x1000, 0xc, &[0x3010, 0])], &[]);
+        let (blocks, notes) = relocation_blocks_of(&source).unwrap();
+        assert_eq!(blocks.len(), 1);
+        assert!(notes.is_empty());
+    }
+
+    #[test]
+    fn a_block_smaller_than_its_header_or_past_the_directory_is_refused_by_name() {
+        let source = table(&[(0x1000, 4, &[])], &[]);
+        let error = relocation_blocks_of(&source).unwrap_err().to_string();
+        assert!(
+            error.contains("SizeOfBlock 0x4") && error.contains("8-byte header"),
+            "{error}"
+        );
+
+        let source = table(&[(0x1000, 0x40, &[0x3010])], &[]);
+        let error = relocation_blocks_of(&source).unwrap_err().to_string();
+        assert!(
+            error.contains("SizeOfBlock 0x40")
+                && error.contains("only 0xa byte(s)")
+                && error.contains("would underflow"),
+            "{error}"
+        );
+    }
+
+    /// ntdll's walk, mirrored (fix round 1, B2, measured on the host by
+    /// `size_of_block_9` and `trailing_four_bytes`): the pointer moves by
+    /// `8 + 2 * count`, the count by the declared `SizeOfBlock`. A block of
+    /// 9 bytes reads zero entries and the next header at +8, not +9; a
+    /// residue below a header after the last block is refused by name.
+    #[test]
+    fn the_walk_moves_by_what_it_read_and_counts_what_was_declared() {
+        // Block A: SizeOfBlock 9, no entries. Block B starts at A + 8 and
+        // holds one HIGHLOW; one trailing byte makes the declared size
+        // 8 + 10 + 1 = 19 = 9 + 10 exactly.
+        let source = table(&[(0x1000, 9, &[]), (0x2000, 0xa, &[0x3010])], &[0]);
+        let (blocks, notes) = relocation_blocks_of(&source).unwrap();
+        assert_eq!(
+            blocks,
+            vec![
+                RelocationBlock {
+                    page_rva: 0x1000,
+                    size_of_block: 9,
+                    entries: vec![],
+                },
+                RelocationBlock {
+                    page_rva: 0x2000,
+                    size_of_block: 0xa,
+                    entries: vec![(3, 0x10)],
+                },
+            ]
+        );
+        assert_eq!(notes.len(), 2, "both blocks are unaligned: {notes:?}");
+
+        // The same two blocks with no trailing byte: the count reaches 9
+        // after A and B's 0xa would take it below zero.
+        let source = table(&[(0x1000, 9, &[]), (0x2000, 0xa, &[0x3010])], &[]);
+        let error = relocation_blocks_of(&source).unwrap_err().to_string();
+        assert!(
+            error.contains("SizeOfBlock 0xa") && error.contains("only 0x9 byte(s)"),
+            "{error}"
+        );
+
+        // Four bytes after the last block, inside the declared size.
+        let source = table(&[(0x1000, 0xa, &[0x3010])], &[0; 4]);
+        let error = relocation_blocks_of(&source).unwrap_err().to_string();
+        assert!(
+            error.contains("4 byte(s) left after its last block") && error.contains("offset 0xa"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_directory_outside_the_image_is_refused() {
+        let source = Buffer {
+            bytes: vec![0; 0x1000],
+            directory: Some((0xff0, 0x20)),
+        };
+        assert!(relocation_blocks_of(&source).is_err());
+        let source = Buffer {
+            bytes: vec![0; 0x1000],
+            directory: Some((0xfff_fff0, 0x20)),
+        };
+        assert!(relocation_blocks_of(&source).is_err());
+    }
+
+    /// `ntdll`'s arithmetic per type, on known bytes and a known delta.
+    #[test]
+    fn every_type_is_applied_with_ntdlls_arithmetic() {
+        let delta = 0x0000_0001_0001_0000u64;
+        let mut image = vec![0u8; 0x40];
+        image[0..8].copy_from_slice(&0x1_4000_1000u64.to_le_bytes());
+        image[8..12].copy_from_slice(&0x1000_1000u32.to_le_bytes());
+        image[12..14].copy_from_slice(&0x1000u16.to_le_bytes()); // HIGH
+        image[16..18].copy_from_slice(&0x1000u16.to_le_bytes()); // LOW
+        image[20..22].copy_from_slice(&0x1000u16.to_le_bytes()); // HIGHADJ, addend 0x1234
+        image[24..26].copy_from_slice(&0x1000u16.to_le_bytes()); // HIGHADJ, addend -0x1234
+        let blocks = vec![RelocationBlock {
+            page_rva: 0,
+            size_of_block: 8 + 2 * 8,
+            entries: vec![
+                (10, 0),
+                (3, 8),
+                (1, 12),
+                (2, 16),
+                (4, 20),
+                (0x1234 >> 12, 0x1234 & 0xfff),
+                (4, 24),
+                (0xedcc >> 12, 0xedcc & 0xfff),
+            ],
+        }];
+        let (sites, notes) = apply_relocations_recording(&mut image, &blocks, delta, true).unwrap();
+        assert_eq!(
+            u64::from_le_bytes(image[0..8].try_into().unwrap()),
+            0x1_4001_1000 + 0x1_0000_0000
+        );
+        assert_eq!(
+            u32::from_le_bytes(image[8..12].try_into().unwrap()),
+            0x1001_1000
+        );
+        // HIGH: (0x1000 << 16) + 0x10000 = 0x10010000 -> 0x1001
+        assert_eq!(
+            u16::from_le_bytes(image[12..14].try_into().unwrap()),
+            0x1001
+        );
+        // LOW: sign-extended 0x1000 + 0x10000 -> low half unchanged
+        assert_eq!(
+            u16::from_le_bytes(image[16..18].try_into().unwrap()),
+            0x1000
+        );
+        // HIGHADJ: (0x1000 << 16) + 0x1234 + 0x10000 + 0x8000 = 0x1001_9234 -> 0x1001
+        assert_eq!(
+            u16::from_le_bytes(image[20..22].try_into().unwrap()),
+            0x1001
+        );
+        // HIGHADJ with an addend above 0x7fff, ZERO-extended as the host does
+        // it (measured 2026-09-19, `highadj_negative_addend`, both widths):
+        // 0x1000_0000 + 0xedcc + 0x10000 + 0x8000 = 0x1002_6dcc -> 0x1002.
+        // Sign-extended it would be 0x1001_6dcc -> 0x1001, the WRK's answer
+        // and the first cut's, which the host's bytes overruled.
+        assert_eq!(
+            u16::from_le_bytes(image[24..26].try_into().unwrap()),
+            0x1002
+        );
+        assert_eq!(
+            sites.len(),
+            6,
+            "the two addend entries are consumed, not sites"
+        );
+        assert_eq!(
+            notes,
+            vec![LoadNote::HighAdjRelocation {
+                page_rva: 0,
+                count: 2
+            }]
+        );
+    }
+
+    /// The `+0x8000` is what makes a HIGHADJ round rather than truncate: an
+    /// addend of `0x8000` on its own carries into the high half.
+    #[test]
+    fn highadj_rounds_through_the_addend() {
+        let mut image = vec![0u8; 4];
+        image[0..2].copy_from_slice(&0x1000u16.to_le_bytes());
+        let blocks = vec![RelocationBlock {
+            page_rva: 0,
+            size_of_block: 12,
+            entries: vec![(4, 0), (0x7fff >> 12, 0x7fff & 0xfff)],
+        }];
+        apply_relocations(&mut image, &blocks, 0x1, false).unwrap();
+        // 0x1000_0000 + 0x7fff + 1 + 0x8000 = 0x1001_0000 -> 0x1001
+        assert_eq!(u16::from_le_bytes(image[0..2].try_into().unwrap()), 0x1001);
+    }
+
+    #[test]
+    fn an_unknown_type_a_target_outside_and_a_dangling_highadj_are_refused_by_name() {
+        let mut image = vec![0u8; 0x20];
+        let block = |entries: Vec<(u16, u16)>| {
+            vec![RelocationBlock {
+                page_rva: 0,
+                size_of_block: 8 + 2 * entries.len() as u32,
+                entries,
+            }]
+        };
+        let error = apply_relocations(&mut image, &block(vec![(0xb, 0)]), 1, true)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("type 11") && error.contains("NULL"),
+            "{error}"
+        );
+        let error = apply_relocations(&mut image, &block(vec![(10, 0x1c)]), 1, true)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("outside this image") && error.contains("0x1c"),
+            "{error}"
+        );
+        let error = apply_relocations(&mut image, &block(vec![(4, 0)]), 1, true)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("HIGHADJ") && error.contains("last entry"),
+            "{error}"
+        );
+        // A type 9 at the preferred base is still refused when applied.
+        let error = apply_relocations(&mut image, &block(vec![(9, 0)]), 0, true)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("IA64_IMM64"), "{error}");
+    }
+
+    #[test]
+    fn absolute_entries_write_nothing_and_are_still_sites() {
+        let mut image = vec![0xaau8; 0x10];
+        let blocks = vec![RelocationBlock {
+            page_rva: 0,
+            size_of_block: 12,
+            entries: vec![(0, 0), (0, 4)],
+        }];
+        let (sites, notes) =
+            apply_relocations_recording(&mut image, &blocks, 0x1000, true).unwrap();
+        assert_eq!(image, vec![0xaau8; 0x10]);
+        assert_eq!(sites.len(), 2);
+        assert!(notes.is_empty());
+    }
+}

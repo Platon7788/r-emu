@@ -615,6 +615,180 @@ pub fn build_export_blob(
     }
 }
 
+/// Where the parts of an export directory go when the caller, not the
+/// linker's habit, decides — hardening wave 5, task 8. `Engine.dll` keeps
+/// its three tables two megabytes *below* its directory, in another
+/// section, and its `Name` is 0; a fixture has to be able to say the same.
+#[derive(Clone, Debug)]
+pub struct ExportLayout {
+    /// Where the 40-byte `IMAGE_EXPORT_DIRECTORY` sits.
+    pub directory_rva: u32,
+    /// The declared size of the directory. `None` means "the directory
+    /// itself plus every string that follows it", the extent a forwarder
+    /// has to fall in.
+    pub directory_size: Option<u32>,
+    /// `Name`: the DLL's own name, or `None` for `Name == 0`.
+    pub module_name: Option<&'static str>,
+    pub ordinal_base: u32,
+    /// `AddressOfFunctions`.
+    pub functions_rva: u32,
+    /// `AddressOfNames`.
+    pub names_rva: u32,
+    /// `AddressOfNameOrdinals`.
+    pub name_ordinals_rva: u32,
+    /// Where the strings (module name, export names, forwarders) are laid
+    /// out, one after another.
+    pub strings_rva: u32,
+}
+
+/// The bytes an [`ExportLayout`] produces: pieces at RVAs, to be placed in
+/// whatever sections cover them, plus the directory slot to declare.
+#[derive(Clone, Debug)]
+pub struct ExportPieces {
+    /// `(rva, bytes)`, in no particular order.
+    pub pieces: Vec<(u32, Vec<u8>)>,
+    pub directory_rva: u32,
+    pub directory_size: u32,
+    /// `AddressOfNames`, so a test can overwrite one name pointer.
+    pub names_rva: u32,
+    /// `AddressOfNameOrdinals`, so a test can overwrite one index.
+    pub name_ordinals_rva: u32,
+    /// `AddressOfFunctions`, so a test can overwrite one entry.
+    pub functions_rva: u32,
+}
+
+impl ExportPieces {
+    /// Overwrite four bytes at `rva`, which must fall inside one piece.
+    pub fn put_u32(&mut self, rva: u32, value: u32) {
+        self.put(rva, &value.to_le_bytes());
+    }
+
+    /// Overwrite two bytes at `rva`, which must fall inside one piece.
+    pub fn put_u16(&mut self, rva: u32, value: u16) {
+        self.put(rva, &value.to_le_bytes());
+    }
+
+    fn put(&mut self, rva: u32, bytes: &[u8]) {
+        for (at, piece) in &mut self.pieces {
+            let end = *at + piece.len() as u32;
+            if *at <= rva && rva + bytes.len() as u32 <= end {
+                let offset = (rva - *at) as usize;
+                piece[offset..offset + bytes.len()].copy_from_slice(bytes);
+                return;
+            }
+        }
+        panic!("RVA {rva:#x} is inside no export piece");
+    }
+
+    /// The bytes of every piece that falls inside `[rva, rva + size)`, laid
+    /// into a buffer of `size` bytes — one section's data.
+    pub fn section_data(&self, rva: u32, size: u32) -> Vec<u8> {
+        let mut data = vec![0u8; size as usize];
+        for (at, piece) in &self.pieces {
+            let end = *at + piece.len() as u32;
+            if *at >= rva && end <= rva + size {
+                let offset = (*at - rva) as usize;
+                data[offset..offset + piece.len()].copy_from_slice(piece);
+            } else {
+                assert!(
+                    end <= rva || *at >= rva + size,
+                    "export piece at {at:#x}..{end:#x} straddles the section at {rva:#x}+{size:#x}"
+                );
+            }
+        }
+        data
+    }
+}
+
+/// Lay out an export directory whose tables sit wherever `layout` says —
+/// [`build_export_blob`] with the placement in the caller's hands. `entries`
+/// are `(name, target)` in address-table order, ordinal `Base + index`; the
+/// name pointer table lists the named ones **in the order given**, so a
+/// caller that wants it unsorted lists them unsorted.
+pub fn export_directory_with(
+    layout: &ExportLayout,
+    entries: &[(Option<&'static str>, Exported)],
+) -> ExportPieces {
+    let named: Vec<(usize, &'static str)> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(index, (name, _))| name.map(|name| (index, name)))
+        .collect();
+    let functions = entries.len() as u32;
+    let names = named.len() as u32;
+
+    let mut strings = Vec::new();
+    let string_at = |strings: &mut Vec<u8>, text: &str| -> u32 {
+        let at = layout.strings_rva + strings.len() as u32;
+        strings.extend_from_slice(text.as_bytes());
+        strings.push(0);
+        at
+    };
+    let module_name_rva = layout
+        .module_name
+        .map_or(0, |name| string_at(&mut strings, name));
+    let mut address_values = Vec::new();
+    for (_, target) in entries {
+        address_values.push(match target {
+            Exported::Rva(rva) => *rva,
+            Exported::Forward(text) => string_at(&mut strings, text),
+        });
+    }
+    let mut name_rvas = Vec::new();
+    for (_, name) in &named {
+        name_rvas.push(string_at(&mut strings, name));
+    }
+    let strings_end = layout.strings_rva + strings.len() as u32;
+
+    let mut directory = vec![0u8; 40];
+    write32(&mut directory, 12, module_name_rva);
+    write32(&mut directory, 16, layout.ordinal_base);
+    write32(&mut directory, 20, functions);
+    write32(&mut directory, 24, names);
+    write32(&mut directory, 28, layout.functions_rva);
+    write32(&mut directory, 32, layout.names_rva);
+    write32(&mut directory, 36, layout.name_ordinals_rva);
+
+    let mut function_table = Vec::new();
+    for value in &address_values {
+        function_table.extend_from_slice(&value.to_le_bytes());
+    }
+    let mut name_table = Vec::new();
+    let mut ordinal_table = Vec::new();
+    for ((index, _), name_rva) in named.iter().zip(&name_rvas) {
+        name_table.extend_from_slice(&name_rva.to_le_bytes());
+        ordinal_table.extend_from_slice(&(*index as u16).to_le_bytes());
+    }
+
+    let directory_size = layout.directory_size.unwrap_or_else(|| {
+        if strings_end > layout.directory_rva && !strings.is_empty() {
+            strings_end - layout.directory_rva
+        } else {
+            40
+        }
+    });
+
+    let mut pieces = vec![(layout.directory_rva, directory)];
+    if functions > 0 {
+        pieces.push((layout.functions_rva, function_table));
+    }
+    if names > 0 {
+        pieces.push((layout.names_rva, name_table));
+        pieces.push((layout.name_ordinals_rva, ordinal_table));
+    }
+    if !strings.is_empty() {
+        pieces.push((layout.strings_rva, strings));
+    }
+    ExportPieces {
+        pieces,
+        directory_rva: layout.directory_rva,
+        directory_size,
+        names_rva: layout.names_rva,
+        name_ordinals_rva: layout.name_ordinals_rva,
+        functions_rva: layout.functions_rva,
+    }
+}
+
 /// One fixture debug directory entry: `(Type, TimeDateStamp, PointerToRawData,
 /// payload)`. A `None` payload writes `SizeOfData = 0` and
 /// `AddressOfRawData = 0` — an entry whose data the image does not carry.
@@ -1072,6 +1246,12 @@ pub struct Section {
     pub data: Vec<u8>,
     /// `VirtualSize`; zero means "as big as the data".
     pub virtual_size: u32,
+    /// `SizeOfRawData` when the fixture wants one the format forbids —
+    /// `bb.dll`'s `.reloc` declares `0x10`; `None` rounds the data up to
+    /// [`FILE_ALIGNMENT`] as a linker does. The data is still written in
+    /// full, so the bytes past the declared size are there for a loader
+    /// that maps to the end of the sector.
+    pub size_of_raw_data: Option<u32>,
 }
 
 impl Section {
@@ -1082,6 +1262,7 @@ impl Section {
             characteristics,
             data,
             virtual_size: 0,
+            size_of_raw_data: None,
         }
     }
 
@@ -1116,6 +1297,20 @@ impl Section {
     }
 }
 
+/// `IMAGE_FILE_EXECUTABLE_IMAGE | IMAGE_FILE_LARGE_ADDRESS_AWARE | IMAGE_FILE_DLL`:
+/// what `link /DLL` writes, and what the Windows loader wants to see before
+/// it maps a file as an image (hardening wave 5, task 8 — measured: the
+/// image-resource mapping of a fixture without these fell back to a flat
+/// datafile view, tag 1, and `pe_resources_host_oracle.rs` had been
+/// tolerating both tags for that reason).
+pub const HOST_LOADABLE_DLL_CHARACTERISTICS: u16 = 0x0002 | 0x0020 | 0x2000;
+/// `IMAGE_SUBSYSTEM_WINDOWS_CUI`.
+pub const SUBSYSTEM_WINDOWS_CUI: u16 = 3;
+/// `MajorSubsystemVersion.MinorSubsystemVersion` the kernel's image header
+/// check accepts: it refuses anything below 3.10 (`STATUS_INVALID_IMAGE_PROTECT`,
+/// the Win16 era), and `6.0` is what current linkers write.
+pub const SUBSYSTEM_VERSION: (u16, u16) = (6, 0);
+
 /// A well-formed PE assembled from sections at fixed RVAs.
 pub struct Fixture {
     pub machine: u16,
@@ -1124,6 +1319,21 @@ pub struct Fixture {
     pub sections: Vec<Section>,
     /// `(index, rva, size)` data directories.
     pub directories: Vec<(usize, u32, u32)>,
+    /// `IMAGE_FILE_HEADER.Characteristics`. Zero by default, which every
+    /// reader in this crate accepts; [`HOST_LOADABLE_DLL_CHARACTERISTICS`]
+    /// for a file the Windows loader is going to be asked to map.
+    pub file_characteristics: u16,
+    /// `OptionalHeader.Subsystem`; zero (`UNKNOWN`) by default.
+    pub subsystem: u16,
+    /// `(MajorSubsystemVersion, MinorSubsystemVersion)`; zero by default.
+    pub subsystem_version: (u16, u16),
+    /// `OptionalHeader.DllCharacteristics`; zero by default — no
+    /// `DYNAMIC_BASE`, so the host maps the file at its preferred base when
+    /// that is free and relocates it in `ntdll` (not the kernel) when it is
+    /// not, which is the path `pe_relocations.rs` imitates.
+    pub dll_characteristics: u16,
+    /// `SizeOfImage` when a fixture wants one other than [`SIZE_OF_IMAGE`].
+    pub size_of_image: u32,
     /// An attribute certificate table, appended to the **file** after the last
     /// section's raw data and never mapped; `build` writes directory 4 as its
     /// file offset and length. See [`Fixture::certificate_table`].
@@ -1141,9 +1351,38 @@ impl Fixture {
             entry_point: 0,
             sections: Vec::new(),
             directories: Vec::new(),
+            file_characteristics: 0,
+            subsystem: 0,
+            subsystem_version: (0, 0),
+            dll_characteristics: 0,
+            size_of_image: SIZE_OF_IMAGE,
             certificate_table: None,
             certificate_table_skew: 0,
         }
+    }
+
+    /// The header fields the Windows loader checks before it maps a file as
+    /// an image: `IMAGE_FILE_DLL` with the executable and large-address
+    /// bits, a console subsystem, subsystem version 6.0. Nothing else
+    /// changes, so a fixture that loads in `PeImage` still does.
+    pub fn host_loadable(mut self) -> Self {
+        self.file_characteristics = HOST_LOADABLE_DLL_CHARACTERISTICS;
+        self.subsystem = SUBSYSTEM_WINDOWS_CUI;
+        self.subsystem_version = SUBSYSTEM_VERSION;
+        self
+    }
+
+    /// Map the image at `base` rather than the width's default.
+    pub fn image_base(mut self, base: u64) -> Self {
+        self.image_base = base;
+        self
+    }
+
+    /// Declare `SizeOfImage` as `size` — for a fixture whose sections end
+    /// below it, or one that wants an export entry to point *past* it.
+    pub fn size_of_image(mut self, size: u32) -> Self {
+        self.size_of_image = size;
+        self
     }
 
     pub fn x86() -> Self {
@@ -1333,6 +1572,46 @@ impl Fixture {
         self
     }
 
+    /// A `.reloc` section holding `blocks`, each written **exactly as
+    /// given**: `(page_rva, size_of_block, entries)` with `SizeOfBlock` the
+    /// caller's number, whatever the entries add up to. Padding entries are
+    /// not added, so a block of `0xa` bytes with one entry is what the file
+    /// holds — the shape `Engine.dll` ships and `object` refuses
+    /// (`relocation.rs:41`, `size & 3 != 0`). `trailing` is appended after
+    /// the last block, inside the directory's declared size.
+    pub fn reloc_blocks_raw(mut self, blocks: &[RawBlock<'_>], trailing: &[u8]) -> Self {
+        let mut bytes = Vec::new();
+        for &(page_rva, size_of_block, entries) in blocks {
+            bytes.extend_from_slice(&page_rva.to_le_bytes());
+            bytes.extend_from_slice(&size_of_block.to_le_bytes());
+            for (typ, offset) in entries {
+                bytes.extend_from_slice(&((typ << 12) | (offset & 0xfff)).to_le_bytes());
+            }
+        }
+        bytes.extend_from_slice(trailing);
+        let size = bytes.len() as u32;
+        self.sections.push(Section::new(
+            ".reloc",
+            RELOC_RVA,
+            IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+            bytes,
+        ));
+        self.directories
+            .push((DIRECTORY_BASERELOC, RELOC_RVA, size));
+        self
+    }
+
+    /// One block with any `SizeOfBlock`: [`Fixture::reloc_blocks_raw`] for
+    /// the single-block case.
+    pub fn reloc_block_raw(
+        self,
+        page_rva: u32,
+        size_of_block: u32,
+        entries: &[(u16, u16)],
+    ) -> Self {
+        self.reloc_blocks_raw(&[(page_rva, size_of_block, entries)], &[])
+    }
+
     /// File offset of data directory `index`'s `(rva, size)` entry in the
     /// built file — the same arithmetic [`Fixture::build`] writes it with —
     /// for a test that wants to corrupt one field of it after the build.
@@ -1384,6 +1663,7 @@ impl Fixture {
         write16(&mut file, coff, self.machine);
         write16(&mut file, coff + 2, self.sections.len() as u16);
         write16(&mut file, coff + 16, optional_size as u16);
+        write16(&mut file, coff + 18, self.file_characteristics);
 
         write16(
             &mut file,
@@ -1400,8 +1680,28 @@ impl Fixture {
         };
         write32(&mut file, optional + 32, SECTION_ALIGNMENT);
         write32(&mut file, optional + 36, FILE_ALIGNMENT);
-        write32(&mut file, optional + 56, SIZE_OF_IMAGE);
+        // `MajorSubsystemVersion` / `MinorSubsystemVersion`, at the same
+        // offsets in both optional headers.
+        write16(&mut file, optional + 48, self.subsystem_version.0);
+        write16(&mut file, optional + 50, self.subsystem_version.1);
+        write32(&mut file, optional + 56, self.size_of_image);
         write32(&mut file, optional + 60, SIZE_OF_HEADERS);
+        write16(&mut file, optional + 68, self.subsystem);
+        write16(&mut file, optional + 70, self.dll_characteristics);
+        // Stack and heap reserves, the linker's defaults, on a host-loadable
+        // fixture only so every other fixture's bytes stay what they were.
+        if self.subsystem == 0 {
+        } else if self.is_64_bit() {
+            write64(&mut file, optional + 72, 0x10_0000);
+            write64(&mut file, optional + 80, 0x1000);
+            write64(&mut file, optional + 88, 0x10_0000);
+            write64(&mut file, optional + 96, 0x1000);
+        } else {
+            write32(&mut file, optional + 72, 0x10_0000);
+            write32(&mut file, optional + 76, 0x1000);
+            write32(&mut file, optional + 80, 0x10_0000);
+            write32(&mut file, optional + 84, 0x1000);
+        }
         write32(
             &mut file,
             directory_offset - 4,
@@ -1420,7 +1720,11 @@ impl Fixture {
             };
             write32(&mut file, header + 8, virtual_size);
             write32(&mut file, header + 12, section.rva);
-            write32(&mut file, header + 16, raw_size);
+            write32(
+                &mut file,
+                header + 16,
+                section.size_of_raw_data.unwrap_or(raw_size),
+            );
             write32(&mut file, header + 20, raw);
             write32(&mut file, header + 36, section.characteristics);
             let at = raw as usize;
@@ -1453,6 +1757,647 @@ impl Fixture {
 
         file
     }
+}
+
+// ---------------------------------------------------------------------------
+// The leniency fixtures — hardening wave 5, task 8
+// ---------------------------------------------------------------------------
+
+/// One relocation block as [`Fixture::reloc_blocks_raw`] writes it:
+/// `(page_rva, size_of_block, entries)`.
+pub type RawBlock<'a> = (u32, u32, &'a [(u16, u16)]);
+
+/// `IMAGE_REL_BASED_HIGH`.
+pub const IMAGE_REL_BASED_HIGH: u16 = 1;
+/// `IMAGE_REL_BASED_LOW`.
+pub const IMAGE_REL_BASED_LOW: u16 = 2;
+/// `IMAGE_REL_BASED_HIGHADJ`.
+pub const IMAGE_REL_BASED_HIGHADJ: u16 = 4;
+
+/// One real DLL file built to carry exactly one shape the Windows loader
+/// accepts and `object` (or the PE/COFF specification) does not — or, for
+/// the last one, a shape both refuse. `loader_parity_oracle.rs` writes each
+/// to disk, asks the host at both bitnesses, and pins the verdict it
+/// measured; `structure_census.rs` counts the `LoadNote` codes each one
+/// carries when no real corpus is at hand.
+pub struct LeniencyFixture {
+    pub name: &'static str,
+    /// The `LoadNote` codes this file is built to make `rdex` emit, at a base
+    /// other than its preferred one for the relocation ones.
+    pub codes: &'static [&'static str],
+    pub file: Vec<u8>,
+    /// `(rva, length)` byte ranges the host's relocated mapping is compared
+    /// with ours on — the relocated sites.
+    pub probes: Vec<(u32, u32)>,
+    /// Export names to ask `GetProcAddress` for, by name.
+    pub names: Vec<&'static str>,
+    /// Ordinals to ask `GetProcAddress` for, `Base..Base + NumberOfFunctions`.
+    pub ordinals: std::ops::Range<u16>,
+    /// A fragment of the refusal `PeImage::load_at` gives this file away
+    /// from its preferred base, for the fixtures the loader refuses too.
+    pub refused: Option<&'static str>,
+}
+
+/// The pointer every relocation fixture keeps at [`DATA_RVA`]: the fixture's
+/// own `.text` page, as a VA at the preferred base.
+fn pointer_bytes(is_64_bit: bool, base: u64) -> Vec<u8> {
+    if is_64_bit {
+        (base + u64::from(TEXT_RVA)).to_le_bytes().to_vec()
+    } else {
+        ((base + u64::from(TEXT_RVA)) as u32).to_le_bytes().to_vec()
+    }
+}
+
+/// A host-loadable fixture at either width: `.text` (a `ret`), `.rdata`
+/// (eight zero bytes, so the sections stay contiguous), `.data` holding
+/// `data`, and whatever `more` adds.
+fn leniency_base(is_64_bit: bool, data: Vec<u8>) -> Fixture {
+    let fixture = if is_64_bit {
+        Fixture::x64()
+    } else {
+        Fixture::x86()
+    };
+    let mut code = Asm::at(TEXT_RVA);
+    code.zero_eax().ret();
+    fixture
+        .host_loadable()
+        .section(Section::text(code.finish()))
+        .section(Section::rdata(vec![0u8; 8]))
+        .section(Section::data(data))
+}
+
+/// The export fixtures' three entries: two locals and a third whose target
+/// the individual fixture decides.
+const EXPORT_ENTRIES: [(Option<&str>, Exported); 3] = [
+    (Some("Alpha"), Exported::Rva(TEXT_RVA)),
+    (Some("Beta"), Exported::Rva(TEXT_RVA + 0x10)),
+    (None, Exported::Rva(TEXT_RVA + 0x20)),
+];
+
+/// A linker-style export directory at [`RDATA_RVA`]: the directory, then
+/// the three tables (`functions` slots, `names` names), then the strings.
+fn linker_layout(module_name: Option<&'static str>, functions: u32, names: u32) -> ExportLayout {
+    ExportLayout {
+        directory_rva: RDATA_RVA,
+        directory_size: None,
+        module_name,
+        ordinal_base: 1,
+        functions_rva: RDATA_RVA + 40,
+        names_rva: RDATA_RVA + 40 + 4 * functions,
+        name_ordinals_rva: RDATA_RVA + 40 + 4 * functions + 4 * names,
+        strings_rva: RDATA_RVA + 0x80,
+    }
+}
+
+/// An export fixture: `.text`, the pieces in `.rdata` (and, when the
+/// directory sits there, in `.data`), no relocations.
+fn export_fixture(is_64_bit: bool, pieces: &ExportPieces) -> Vec<u8> {
+    let fixture = if is_64_bit {
+        Fixture::x64()
+    } else {
+        Fixture::x86()
+    };
+    let mut code = Asm::at(TEXT_RVA);
+    code.zero_eax().ret();
+    fixture
+        .host_loadable()
+        .section(Section::text(code.finish()))
+        .section(Section::rdata(pieces.section_data(RDATA_RVA, 0x1000)))
+        .section(Section::data(pieces.section_data(DATA_RVA, 0x1000)))
+        .directory(
+            DIRECTORY_EXPORT,
+            pieces.directory_rva,
+            pieces.directory_size,
+        )
+        .build()
+}
+
+/// Every leniency fixture at one width, in the brief's order.
+pub fn leniency_fixtures(is_64_bit: bool) -> Vec<LeniencyFixture> {
+    let base = if is_64_bit {
+        PREFERRED_BASE_64
+    } else {
+        PREFERRED_BASE_32
+    };
+    let pointer_type = if is_64_bit {
+        IMAGE_REL_BASED_DIR64
+    } else {
+        IMAGE_REL_BASED_HIGHLOW
+    };
+    let pointer_width = if is_64_bit { 8 } else { 4 };
+    let pointer = pointer_bytes(is_64_bit, base);
+    let mut fixtures = Vec::new();
+
+    // PE1001: one block of 0xa bytes — a header and one entry, no ABSOLUTE
+    // padding — which is what Engine.dll's two blocks look like.
+    fixtures.push(LeniencyFixture {
+        name: "unaligned_block",
+        codes: &["PE1001"],
+        file: leniency_base(is_64_bit, pointer.clone())
+            .reloc_block_raw(DATA_RVA, 0xa, &[(pointer_type, 0)])
+            .build(),
+        probes: vec![(DATA_RVA, pointer_width)],
+        names: vec![],
+        ordinals: 0..0,
+        refused: None,
+    });
+
+    // A real block, then a block whose SizeOfBlock is 0, then eight 0xff
+    // bytes that would read as a block for page 0xffffffff of size
+    // 0xffffffff if anything walked past the zero. The brief expected the
+    // zero to be the loader's terminator (`PE1002`); the host refuses the
+    // file (see the oracle), and so does `PeImage`, by name.
+    fixtures.push(LeniencyFixture {
+        name: "size_zero_terminator",
+        codes: &[],
+        file: leniency_base(is_64_bit, pointer.clone())
+            .reloc_blocks_raw(
+                &[(DATA_RVA, 0xa, &[(pointer_type, 0)]), (0, 0, &[])],
+                &[0xff; 8],
+            )
+            .build(),
+        probes: vec![(DATA_RVA, pointer_width)],
+        names: vec![],
+        ordinals: 0..0,
+        refused: Some("SizeOfBlock 0x0"),
+    });
+
+    // The same zero block followed by zeros rather than 0xff, to tell a
+    // fatal zero from fatal garbage.
+    fixtures.push(LeniencyFixture {
+        name: "size_zero_then_zeros",
+        codes: &[],
+        file: leniency_base(is_64_bit, pointer.clone())
+            .reloc_blocks_raw(
+                &[(DATA_RVA, 0xa, &[(pointer_type, 0)]), (0, 0, &[])],
+                &[0; 8],
+            )
+            .build(),
+        probes: vec![(DATA_RVA, pointer_width)],
+        names: vec![],
+        ordinals: 0..0,
+        refused: Some("SizeOfBlock 0x0"),
+    });
+
+    // PE1004: the tables and strings in `.rdata`, the directory a page
+    // above them in `.data`, its declared size the 40 bytes of the
+    // structure alone.
+    let below = ExportLayout {
+        directory_rva: DATA_RVA,
+        directory_size: Some(40),
+        module_name: Some("fixture.dll"),
+        ordinal_base: 1,
+        functions_rva: RDATA_RVA,
+        names_rva: RDATA_RVA + 0x10,
+        name_ordinals_rva: RDATA_RVA + 0x20,
+        strings_rva: RDATA_RVA + 0x40,
+    };
+    fixtures.push(LeniencyFixture {
+        name: "tables_below_directory",
+        codes: &["PE1004"],
+        file: export_fixture(is_64_bit, &export_directory_with(&below, &EXPORT_ENTRIES)),
+        probes: vec![],
+        names: vec!["Alpha", "Beta"],
+        ordinals: 1..4,
+        refused: None,
+    });
+
+    // PE1005: the linker's layout with `Name == 0`.
+    fixtures.push(LeniencyFixture {
+        name: "name_zero",
+        codes: &["PE1005"],
+        file: export_fixture(
+            is_64_bit,
+            &export_directory_with(&linker_layout(None, 3, 2), &EXPORT_ENTRIES),
+        ),
+        probes: vec![],
+        names: vec!["Alpha", "Beta"],
+        ordinals: 1..4,
+        refused: None,
+    });
+
+    // PE1006: ordinal 3's entry points 0x10 bytes past SizeOfImage.
+    let mut pieces =
+        export_directory_with(&linker_layout(Some("fixture.dll"), 3, 2), &EXPORT_ENTRIES);
+    pieces.put_u32(pieces.functions_rva + 4 * 2, SIZE_OF_IMAGE + 0x10);
+    fixtures.push(LeniencyFixture {
+        name: "entry_past_image",
+        codes: &["PE1006"],
+        file: export_fixture(is_64_bit, &pieces),
+        probes: vec![],
+        names: vec!["Alpha", "Beta"],
+        ordinals: 1..4,
+        refused: None,
+    });
+
+    // PE1007: the second name pointer points past SizeOfImage.
+    let mut pieces =
+        export_directory_with(&linker_layout(Some("fixture.dll"), 3, 2), &EXPORT_ENTRIES);
+    pieces.put_u32(pieces.names_rva + 4, SIZE_OF_IMAGE + 0x40);
+    fixtures.push(LeniencyFixture {
+        name: "name_pointer_outside",
+        codes: &["PE1007"],
+        file: export_fixture(is_64_bit, &pieces),
+        probes: vec![],
+        names: vec!["Alpha", "Beta"],
+        ordinals: 1..4,
+        refused: None,
+    });
+
+    // PE1008: the name pointer table lists `Zeta` before `Alpha`.
+    fixtures.push(LeniencyFixture {
+        name: "names_unsorted",
+        codes: &["PE1008"],
+        file: export_fixture(
+            is_64_bit,
+            &export_directory_with(
+                &linker_layout(Some("fixture.dll"), 3, 3),
+                &[
+                    (Some("Zeta"), Exported::Rva(TEXT_RVA)),
+                    (Some("Alpha"), Exported::Rva(TEXT_RVA + 0x10)),
+                    (Some("Mid"), Exported::Rva(TEXT_RVA + 0x20)),
+                ],
+            ),
+        ),
+        probes: vec![],
+        names: vec!["Zeta", "Alpha", "Mid"],
+        ordinals: 1..4,
+        refused: None,
+    });
+
+    // Three names, sorted: the control for the fixture above.
+    fixtures.push(LeniencyFixture {
+        name: "names_sorted_three",
+        codes: &[],
+        file: export_fixture(
+            is_64_bit,
+            &export_directory_with(
+                &linker_layout(Some("fixture.dll"), 3, 3),
+                &[
+                    (Some("Alpha"), Exported::Rva(TEXT_RVA)),
+                    (Some("Mid"), Exported::Rva(TEXT_RVA + 0x10)),
+                    (Some("Zeta"), Exported::Rva(TEXT_RVA + 0x20)),
+                ],
+            ),
+        ),
+        probes: vec![],
+        names: vec!["Alpha", "Mid", "Zeta"],
+        ordinals: 1..4,
+        refused: None,
+    });
+
+    // PE1009: a HIGHADJ pair. The site holds the high half of
+    // `base + 0x1234`; the next entry is the low half, `0x1234`, which the
+    // loader consumes as the addend rather than as a relocation.
+    let high_adj = {
+        let mut data = vec![0u8; 16];
+        write16(&mut data, 0, ((base + 0x1234) >> 16) as u16);
+        data
+    };
+    fixtures.push(LeniencyFixture {
+        name: "highadj_pair",
+        codes: &["PE1009"],
+        file: leniency_base(is_64_bit, high_adj)
+            .reloc_block_raw(
+                DATA_RVA,
+                12,
+                &[(IMAGE_REL_BASED_HIGHADJ, 0), (0x1234 >> 12, 0x1234 & 0xfff)],
+            )
+            .build(),
+        // The second probe is where the addend entry, `0x1234`, would land
+        // if it were applied as a HIGH relocation at offset 0x234 instead of
+        // consumed: the host leaves those bytes alone (rule-3 injection b).
+        probes: vec![(DATA_RVA, 2), (DATA_RVA + 0x234, 2)],
+        names: vec![],
+        ordinals: 0..0,
+        refused: None,
+    });
+
+    // HIGH and LOW: the two halves of `base + TEXT_RVA` at +0 and +4.
+    let high_low = {
+        let mut data = vec![0u8; 16];
+        let va = (base + u64::from(TEXT_RVA)) as u32;
+        write16(&mut data, 0, (va >> 16) as u16);
+        write16(&mut data, 4, va as u16);
+        data
+    };
+    fixtures.push(LeniencyFixture {
+        name: "high_low_pair",
+        codes: &[],
+        file: leniency_base(is_64_bit, high_low)
+            .reloc_block_raw(
+                DATA_RVA,
+                12,
+                &[(IMAGE_REL_BASED_HIGH, 0), (IMAGE_REL_BASED_LOW, 4)],
+            )
+            .build(),
+        probes: vec![(DATA_RVA, 2), (DATA_RVA + 4, 2)],
+        names: vec![],
+        ordinals: 0..0,
+        refused: None,
+    });
+
+    // Relocation type 0xb, which no loader applies.
+    fixtures.push(LeniencyFixture {
+        name: "unknown_type_0xb",
+        codes: &[],
+        file: leniency_base(is_64_bit, pointer.clone())
+            .reloc_block_raw(DATA_RVA, 12, &[(0xb, 0), (pointer_type, 0)])
+            .build(),
+        probes: vec![(DATA_RVA, pointer_width)],
+        names: vec![],
+        ordinals: 0..0,
+        refused: Some("type 11"),
+    });
+
+    // A section with SizeOfRawData 0 and a non-zero PointerToRawData — the
+    // nProtect `.ncg1` shape — in `.rdata`'s place, so the table stays in
+    // ascending order (the loader refuses one that is not, measured: a
+    // first draft put it after `.data` and got ERROR_BAD_EXE_FORMAT). The
+    // loader zeroes the pointer in the mapped header; the probe is that
+    // field (the second section's header, +20).
+    let mut empty = Section::new(
+        ".empty",
+        RDATA_RVA,
+        IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+        Vec::new(),
+    );
+    empty.virtual_size = 0x1000;
+    let section_table = 0x40 + 4 + 20 + if is_64_bit { 112 } else { 96 } + 8 * 16;
+    let mut code = Asm::at(TEXT_RVA);
+    code.zero_eax().ret();
+    let fixture = if is_64_bit {
+        Fixture::x64()
+    } else {
+        Fixture::x86()
+    };
+    fixtures.push(LeniencyFixture {
+        name: "empty_raw_section",
+        codes: &[],
+        file: fixture
+            .host_loadable()
+            .section(Section::text(code.finish()))
+            .section(empty)
+            .section(Section::data(pointer.clone()))
+            .reloc_block(
+                DATA_RVA,
+                &[(pointer_type, 0), (IMAGE_REL_BASED_ABSOLUTE, 0)],
+            )
+            .build(),
+        probes: vec![
+            (section_table as u32 + 40 + 20, 4),
+            (DATA_RVA, pointer_width),
+        ],
+        names: vec![],
+        ordinals: 0..0,
+        refused: None,
+    });
+
+    // PE1011: `.data` declares SizeOfRawData 0x10 over 0x200 bytes of
+    // real data; the loader maps the whole sector.
+    let mut short_data: Vec<u8> = (1..=0x200u32).map(|i| i as u8).collect();
+    short_data[..pointer.len()].copy_from_slice(&pointer);
+    let mut short = Section::data(short_data);
+    short.size_of_raw_data = Some(0x10);
+    let mut code = Asm::at(TEXT_RVA);
+    code.zero_eax().ret();
+    let fixture = if is_64_bit {
+        Fixture::x64()
+    } else {
+        Fixture::x86()
+    };
+    fixtures.push(LeniencyFixture {
+        name: "raw_size_short_of_a_sector",
+        codes: &["PE1011"],
+        file: fixture
+            .host_loadable()
+            .section(Section::text(code.finish()))
+            .section(Section::rdata(vec![0u8; 8]))
+            .section(short)
+            .reloc_block(
+                DATA_RVA,
+                &[(pointer_type, 0), (IMAGE_REL_BASED_ABSOLUTE, 0)],
+            )
+            .build(),
+        probes: vec![(DATA_RVA, 0x200), (DATA_RVA + 0x200, 0x10)],
+        names: vec![],
+        ordinals: 0..0,
+        refused: None,
+    });
+
+    // PE1010: `Beta`'s ordinal-table entry indexes slot 9 of a three-slot
+    // address table.
+    let mut pieces =
+        export_directory_with(&linker_layout(Some("fixture.dll"), 3, 2), &EXPORT_ENTRIES);
+    pieces.put_u16(pieces.name_ordinals_rva + 2, 9);
+    fixtures.push(LeniencyFixture {
+        name: "name_index_past_table",
+        codes: &["PE1010"],
+        file: export_fixture(is_64_bit, &pieces),
+        probes: vec![],
+        names: vec!["Alpha", "Beta"],
+        ordinals: 1..4,
+        refused: None,
+    });
+
+    // ---- fix round 1 (review B1, B2, B3, L3, L4, L5): seven more shapes,
+    // each measured on the host before its verdict was written down. ----
+
+    // B2, `size_of_block_9`: a block that declares SizeOfBlock 9 — zero
+    // entries by `(9 - 8) / 2` — followed immediately by a real block.
+    // ntdll's next-block pointer moves by `8 + 2 * count` = 8, so it reads
+    // the real block; a walk that moved by the declared 9 would read the
+    // real block's header one byte in and see garbage. The directory
+    // declares 19 bytes (8 + 10 + one trailing zero), so ntdll's running
+    // count (19 - 9 - 10) reaches zero exactly.
+    fixtures.push(LeniencyFixture {
+        name: "size_of_block_9",
+        codes: &["PE1001"],
+        file: leniency_base(is_64_bit, pointer.clone())
+            .reloc_blocks_raw(
+                &[(DATA_RVA, 9, &[]), (DATA_RVA, 0xa, &[(pointer_type, 0)])],
+                &[0],
+            )
+            .build(),
+        probes: vec![(DATA_RVA, pointer_width)],
+        names: vec![],
+        ordinals: 0..0,
+        refused: None,
+    });
+
+    // B2, `trailing_four_bytes`: one real block, then four zero bytes
+    // inside the directory's declared size. ntdll's count is 4 after the
+    // block, so it reads a header there: page 0, SizeOfBlock from the four
+    // bytes past the directory — zeros — and walks the underflow.
+    fixtures.push(LeniencyFixture {
+        name: "trailing_four_bytes",
+        codes: &[],
+        file: leniency_base(is_64_bit, pointer.clone())
+            .reloc_blocks_raw(&[(DATA_RVA, 0xa, &[(pointer_type, 0)])], &[0; 4])
+            .build(),
+        probes: vec![(DATA_RVA, pointer_width)],
+        names: vec![],
+        ordinals: 0..0,
+        refused: Some("left after its last block"),
+    });
+
+    // B3, `highadj_negative_addend`: the HIGHADJ pair with an addend of
+    // 0xf000, which has bit 15 set. Sign-extended (the WRK's `(LONG)(SHORT)`)
+    // it is -0x1000; zero-extended it is +0xf000; the stored high half
+    // differs by one between the two. The host's bytes decide.
+    let high_adj = {
+        let mut data = vec![0u8; 16];
+        write16(&mut data, 0, ((base + 0x1234) >> 16) as u16);
+        data
+    };
+    fixtures.push(LeniencyFixture {
+        name: "highadj_negative_addend",
+        codes: &["PE1009"],
+        file: leniency_base(is_64_bit, high_adj)
+            .reloc_block_raw(
+                DATA_RVA,
+                12,
+                &[(IMAGE_REL_BASED_HIGHADJ, 0), (0xf000 >> 12, 0xf000 & 0xfff)],
+            )
+            .build(),
+        probes: vec![(DATA_RVA, 2)],
+        names: vec![],
+        ordinals: 0..0,
+        refused: None,
+    });
+
+    // B1, `raw_size_truncated_file`: `.data` declares SizeOfRawData 0x10
+    // and is the last section in the file, and the file ends exactly at
+    // its sixteenth byte — bb.dll's `.reloc` declaration, one truncation
+    // away. The relocations sit in `.rdata`'s place so `.data` can be last.
+    let mut short_data: Vec<u8> = (1..=0x200u32).map(|i| i as u8).collect();
+    short_data[..pointer.len()].copy_from_slice(&pointer);
+    let mut short = Section::data(short_data);
+    short.size_of_raw_data = Some(0x10);
+    let reloc = {
+        let mut block = Vec::new();
+        block.extend_from_slice(&DATA_RVA.to_le_bytes());
+        block.extend_from_slice(&12u32.to_le_bytes());
+        block.extend_from_slice(&(pointer_type << 12).to_le_bytes());
+        block.extend_from_slice(&0u16.to_le_bytes());
+        block
+    };
+    let mut code = Asm::at(TEXT_RVA);
+    code.zero_eax().ret();
+    let fixture = if is_64_bit {
+        Fixture::x64()
+    } else {
+        Fixture::x86()
+    };
+    let mut truncated = fixture
+        .host_loadable()
+        .section(Section::text(code.finish()))
+        .section(Section::new(
+            ".reloc",
+            RDATA_RVA,
+            IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+            reloc,
+        ))
+        .directory(DIRECTORY_BASERELOC, RDATA_RVA, 12)
+        .section(short)
+        .build();
+    let section_table = 0x40 + 4 + 20 + if is_64_bit { 112 } else { 96 } + 8 * 16;
+    let data_raw = u32::from_le_bytes(
+        truncated[section_table + 80 + 20..section_table + 80 + 24]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    assert_eq!(
+        data_raw + 0x200,
+        truncated.len(),
+        ".data is the file's last section"
+    );
+    truncated.truncate(data_raw + 0x10);
+    fixtures.push(LeniencyFixture {
+        name: "raw_size_truncated_file",
+        codes: &["PE1011"],
+        file: truncated,
+        probes: vec![(DATA_RVA, 0x200), (DATA_RVA + 0x200, 0x10)],
+        names: vec![],
+        ordinals: 0..0,
+        refused: None,
+    });
+
+    // L3, `functions_rva_zero`: AddressOfFunctions 0 with NumberOfFunctions
+    // 3. The loader reads the address table at RVA 0, over the DOS header:
+    // slot 0 is the bytes `MZ\0\0` = 0x5a4d, slots 1 and 2 are zero.
+    let mut pieces =
+        export_directory_with(&linker_layout(Some("fixture.dll"), 3, 2), &EXPORT_ENTRIES);
+    pieces.put_u32(pieces.directory_rva + 28, 0);
+    fixtures.push(LeniencyFixture {
+        name: "functions_rva_zero",
+        codes: &["PE1012"],
+        file: export_fixture(is_64_bit, &pieces),
+        probes: vec![],
+        names: vec!["Alpha", "Beta"],
+        ordinals: 1..4,
+        refused: None,
+    });
+
+    // L4, `name_without_nul`: `Beta`'s name pointer names the last four
+    // bytes of the image, `Beta` with no NUL after it — the image ends
+    // where the terminator would be.
+    let mut pieces =
+        export_directory_with(&linker_layout(Some("fixture.dll"), 3, 2), &EXPORT_ENTRIES);
+    pieces.put_u32(pieces.names_rva + 4, SIZE_OF_IMAGE - 4);
+    let mut tail = vec![0u8; 0x1000];
+    tail[0xffc..].copy_from_slice(b"Beta");
+    let mut code = Asm::at(TEXT_RVA);
+    code.zero_eax().ret();
+    let fixture = if is_64_bit {
+        Fixture::x64()
+    } else {
+        Fixture::x86()
+    };
+    fixtures.push(LeniencyFixture {
+        name: "name_without_nul",
+        codes: &["PE1013"],
+        file: fixture
+            .host_loadable()
+            .section(Section::text(code.finish()))
+            .section(Section::rdata(pieces.section_data(RDATA_RVA, 0x1000)))
+            .section(Section::data(pieces.section_data(DATA_RVA, 0x1000)))
+            .section(Section::new(
+                ".tail",
+                RELOC_RVA,
+                IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+                tail,
+            ))
+            .directory(
+                DIRECTORY_EXPORT,
+                pieces.directory_rva,
+                pieces.directory_size,
+            )
+            .build(),
+        probes: vec![],
+        names: vec!["Alpha", "Beta"],
+        ordinals: 1..4,
+        refused: None,
+    });
+
+    // L5, `page_rva_wraps`: a block for page 0xfffff001 with one entry at
+    // offset 0xfff, so `VirtualAddress + Offset` is 0x1_0000_0000. The
+    // 32-bit loader's pointer arithmetic wraps it to RVA 0 — the DOS
+    // header — and the 64-bit loader's lands 4 GiB above the image. Both
+    // probes: the header's first bytes and the untouched pointer.
+    fixtures.push(LeniencyFixture {
+        name: "page_rva_wraps",
+        codes: &["PE1001"],
+        file: leniency_base(is_64_bit, pointer.clone())
+            .reloc_block_raw(0xffff_f001, 0xa, &[(pointer_type, 0xfff)])
+            .build(),
+        probes: vec![(0, pointer_width), (DATA_RVA, pointer_width)],
+        names: vec![],
+        ordinals: 0..0,
+        refused: Some("above 4 GiB"),
+    });
+
+    fixtures
 }
 
 pub fn write16(buffer: &mut [u8], at: usize, value: u16) {

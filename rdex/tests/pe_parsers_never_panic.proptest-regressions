@@ -1,0 +1,17 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+#
+# The one seed kept is the harness's first real finding (2026-09-18):
+# SizeOfRawData = 0xffffffff overflowed `next_multiple_of(512)` in
+# PeImage::load — the sector rounding hardening wave 5 task 8 had added the
+# same day. The three seeds that preceded it were harness bugs and are gone.
+cc 8128a9bdf244e5203348ec17b82b6d9c712381535af3e4ffea1f7b97a90ef2fc # shrinks to which = 30, mutations = [CountToMax { at: 96 }]
+cc aa4da8198ce3dc1a21bc65305371ee97adacab32193b6b9acc32d8d01614da5b # shrinks to which = 9, mutations = [FlipByte { at: 72, xor: 0 }]
+cc 9099e23f0b1d36ce73486d278f209c8478a0428e63ba8fcd775ea6bc0d06aae8 # shrinks to which = 40, mutations = [FlipByte { at: 328, xor: 0 }]
+cc 3e7b3ac4f7ae46d1a50e9d0bb6cfd727e85dfaf2999da1b60e4331932acb6f00 # shrinks to which = 25, mutations = [FlipByte { at: 304, xor: 0 }]
+cc c9d7508f6013b01c20b915a44f983e325ebf1ce458db1e76fbee62808d6d07c4 # shrinks to which = 55, mutations = [FlipByte { at: 2, xor: 0 }]
+cc 0899d0fd0a8d59ceeade86b99835f72d29dd3c41538ec22ee3323b7040091f4b # shrinks to which = 27, mutations = [RvaAtEdge { at: 84 }]

@@ -275,6 +275,18 @@ const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // would skip and the 32-bit dispatcher would be measured against
     // nothing while the gate stayed green.
     ("RDEX_REQUIRE_SEH32_ORACLE", "1"),
+    // `rdex/tests/loader_parity_oracle.rs`'s gate — hardening wave 5, task 8.
+    // Its reference is the Windows loader itself: `LoadLibraryExW` with
+    // `DONT_RESOLVE_DLL_REFERENCES` and `GetProcAddress` over every DLL the
+    // host loads from `System32` in-process and from `SysWOW64` through an
+    // i686 child (`win32_fixture/exports32.rs`, the same source built for
+    // both widths), plus the corpus `RDEX_PE_CORPUS` names and fifteen
+    // leniency fixtures whose host verdicts are pinned. It is the instrument
+    // behind the principle that `rdex` reads every PE structure by the
+    // loader's rule rather than `object`'s; unset on a Linux runner, or on a
+    // host without the i686 target, every comparison would skip and the
+    // parsers would be held to nothing while the gate stayed green.
+    ("RDEX_REQUIRE_LOADER_PARITY_ORACLE", "1"),
     ("REMU64_REQUIRE_MODE32", "1"),
     ("REMU64_REQUIRE_SSE42", "1"),
     ("REMU64_REQUIRE_AVX512F", "1"),

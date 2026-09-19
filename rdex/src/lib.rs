@@ -30,7 +30,9 @@ pub mod pe_image;
 pub mod pe_imports;
 pub mod pe_inspect;
 pub mod pe_load_config;
+pub mod pe_load_note;
 pub mod pe_process;
+pub mod pe_relocations;
 pub mod pe_resources;
 pub mod pe_symbolizer;
 pub mod peb;
@@ -72,7 +74,8 @@ pub use pe_exception::{
 };
 pub use pe_exports::{
     MAX_EXPORT_ENTRIES, MAX_EXPORT_NAME_LENGTH, PeExport, PeExportTarget, read_pe_exports,
-    read_pe_exports_from_memory,
+    read_pe_exports_from_memory, read_pe_exports_from_memory_with_notes,
+    read_pe_exports_with_notes,
 };
 pub use pe_image::{
     MappedHeaders, MappedSection, PeImage, RelocationKind, RelocationSite, TlsDirectory,
@@ -86,7 +89,11 @@ pub use pe_inspect::PeInspect;
 pub use pe_load_config::{
     DEFAULT_SECURITY_COOKIE_32, DEFAULT_SECURITY_COOKIE_64, PeLoadConfig, read_pe_load_config,
 };
+pub use pe_load_note::{ExportTable, LoadNote};
 pub use pe_process::PeProcess;
+pub use pe_relocations::{
+    MAX_RELOCATION_BLOCKS, RelocationBlock, apply_relocations, relocation_blocks,
+};
 pub use pe_resources::{
     PeResource, ResourceId, ResourceLanguages, ResourceMiss, find_resource, lookup_resource,
     read_pe_resources,

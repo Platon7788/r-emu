@@ -1748,6 +1748,7 @@ dependencies = [
  "minidump",
  "object",
  "pdb",
+ "proptest",
  "remu64",
 ]
 

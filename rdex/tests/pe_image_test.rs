@@ -628,7 +628,23 @@ fn loading_at_a_second_base_moves_every_relocated_site_and_nothing_else() {
         "the same file must produce the same-sized image at any base"
     );
 
-    let applied: Vec<_> = first
+    // The sites are the *relocated* load's: at the preferred base the table
+    // is not read at all, as the Windows loader does not read it
+    // (`PE1003`), so `first` records none.
+    assert!(
+        first.relocations().is_empty(),
+        "at the preferred base the relocation table is not walked, as on Windows"
+    );
+    assert_eq!(
+        first
+            .load_notes()
+            .iter()
+            .map(|n| n.code())
+            .collect::<Vec<_>>(),
+        vec!["PE1003"]
+    );
+    assert!(second.load_notes().is_empty(), "{:?}", second.load_notes());
+    let applied: Vec<_> = second
         .relocations()
         .iter()
         .filter(|site| site.kind != RelocationKind::Absolute)
@@ -638,7 +654,7 @@ fn loading_at_a_second_base_moves_every_relocated_site_and_nothing_else() {
         "a fixture with no applicable relocations would pass this test vacuously"
     );
     assert!(
-        first
+        second
             .relocations()
             .iter()
             .any(|site| site.kind == RelocationKind::Absolute),
@@ -665,13 +681,8 @@ fn loading_at_a_second_base_moves_every_relocated_site_and_nothing_else() {
     for byte in 0..width {
         covered[field + byte] = true;
     }
-    for site in first.relocations() {
-        let width = match site.kind {
-            RelocationKind::Absolute => 0,
-            RelocationKind::HighLow => 4,
-            RelocationKind::Dir64 => 8,
-        };
-        for byte in 0..width {
+    for site in second.relocations() {
+        for byte in 0..site.kind.width() {
             covered[site.rva as usize + byte] = true;
         }
     }
@@ -709,6 +720,7 @@ fn loading_at_a_second_base_moves_every_relocated_site_and_nothing_else() {
                 u64::from_le_bytes(second.image()[at..at + 8].try_into().unwrap()),
             ),
             RelocationKind::Absolute => unreachable!("filtered out above"),
+            other => unreachable!("the fixture carries no {other:?} site"),
         };
         let expected = match site.kind {
             RelocationKind::HighLow => u64::from((before as u32).wrapping_add(delta as u32)),
@@ -727,7 +739,7 @@ fn loading_at_a_second_base_moves_every_relocated_site_and_nothing_else() {
     // An ABSOLUTE site is a no-op by definition, so the bytes under it must be
     // untouched — the padding entry must not be applied as if it were a real
     // relocation.
-    for site in first
+    for site in second
         .relocations()
         .iter()
         .filter(|site| site.kind == RelocationKind::Absolute)
@@ -770,18 +782,21 @@ fn a_pe32_image_rebases_through_highlow_relocations() {
         0x2000_1234,
         "a HIGHLOW site moves by the delta as a 32-bit value"
     );
-    assert_eq!(first.relocations()[0].kind, RelocationKind::HighLow);
+    assert!(
+        first.relocations().is_empty(),
+        "not walked at the preferred base"
+    );
+    assert_eq!(second.relocations()[0].kind, RelocationKind::HighLow);
 }
 
 /// **The rule this component exists to keep.** A relocation type the loader
-/// cannot apply is an error naming it, at load, and never a skip.
+/// cannot apply is an error naming it, at load, and never a skip. The set
+/// is `ntdll`'s: `HIGH`, `LOW` and `HIGHADJ` are applied since hardening
+/// wave 5 task 8 (measured on the host), so the refused ones are the
+/// machine-specific numbers and the unassigned ones.
 #[test]
 fn an_unsupported_relocation_type_is_refused_naming_it() {
-    for (typ, name) in [
-        (IMAGE_REL_BASED_HIGH, "HIGH"),
-        (IMAGE_REL_BASED_HIGHADJ, "HIGHADJ"),
-        (9, "IA64_IMM64"),
-    ] {
+    for (typ, name) in [(9, "IA64_IMM64"), (0xb, "unnamed"), (5, "MIPS_JMPADDR")] {
         let file = PeBuilder::x64()
             .section(text(0x100))
             .reloc_block(0x1000, &[(typ, 0x10), (IMAGE_REL_BASED_ABSOLUTE, 0)])
@@ -798,26 +813,88 @@ fn an_unsupported_relocation_type_is_refused_naming_it() {
     }
 }
 
-/// And it is refused at the *preferred* base too, where every write would have
-/// been a no-op. Otherwise the first caller to rebase the file would be the one
-/// who discovered it.
+/// And it is **not** refused at the *preferred* base, where the Windows
+/// loader never reads the table — the load carries `PE1003` saying so, and
+/// the first rebase is where a malformed table is found, exactly as on
+/// Windows. Until hardening wave 5 task 8 the rule was the opposite, and it
+/// refused images Windows runs every day (packers leave tables the loader
+/// never reads).
 #[test]
-fn an_unsupported_relocation_type_is_refused_even_when_nothing_moves() {
+fn an_unsupported_relocation_type_is_not_seen_at_the_preferred_base_and_the_note_says_why() {
     let file = PeBuilder::x64()
         .section(text(0x100))
+        .reloc_block(0x1000, &[(9, 0x10), (IMAGE_REL_BASED_ABSOLUTE, 0)])
+        .build();
+    let image = PeImage::load(&file).expect("the table is not read at the preferred base");
+    assert!(image.relocations().is_empty());
+    assert_eq!(image.relocation_blocks_walked(), 0);
+    let notes: Vec<String> = image.load_notes().iter().map(|n| n.to_string()).collect();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(
+        notes[0].starts_with(
+            "PE1003: the relocation table was not read: the image is mapped at its preferred base"
+        ),
+        "{}",
+        notes[0]
+    );
+    let error = format!(
+        "{:#}",
+        PeImage::load_at(&file, 0x2_0000_0000).expect_err("the first rebase finds it")
+    );
+    assert!(error.contains("IA64_IMM64"), "{error}");
+}
+
+/// `HIGH`, `LOW` and `HIGHADJ` are applied with `ntdll`'s arithmetic; the
+/// host's bytes for the same shapes are in `loader_parity_oracle.rs`.
+#[test]
+fn high_low_and_highadj_are_applied_as_ntdll_applies_them() {
+    let mut code = vec![0x90u8; 0x100];
+    // HIGH at +0x10: the high half of 0x1_4000_1000 as a 32-bit value.
+    code[0x10..0x12].copy_from_slice(&0x4000u16.to_le_bytes());
+    // LOW at +0x14: the low half.
+    code[0x14..0x16].copy_from_slice(&0x1000u16.to_le_bytes());
+    // HIGHADJ at +0x18 with addend 0x1234: high half of 0x4000_1234.
+    code[0x18..0x1a].copy_from_slice(&0x4000u16.to_le_bytes());
+    let file = PeBuilder::x64()
+        .section(SectionSpec::new(
+            ".text",
+            IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ,
+            code,
+        ))
         .reloc_block(
             0x1000,
             &[
-                (IMAGE_REL_BASED_HIGHADJ, 0x10),
-                (IMAGE_REL_BASED_ABSOLUTE, 0),
+                (IMAGE_REL_BASED_HIGH, 0x10),
+                (2, 0x14),
+                (IMAGE_REL_BASED_HIGHADJ, 0x18),
+                (0x1234 >> 12, 0x1234 & 0xfff),
             ],
         )
         .build();
-    let error = format!(
-        "{:#}",
-        PeImage::load(&file).expect_err("the walk validates whether or not it writes")
+    // Delta 0x0001_0000: the low half is unchanged, the high halves move
+    // by one, and HIGHADJ rounds through +0x8000.
+    let image = PeImage::load_at(&file, 0x1_4001_0000).unwrap();
+    let at =
+        |offset: usize| u16::from_le_bytes(image.image()[offset..offset + 2].try_into().unwrap());
+    assert_eq!(at(0x1010), 0x4001, "HIGH");
+    assert_eq!(at(0x1014), 0x1000, "LOW");
+    assert_eq!(
+        at(0x1018),
+        0x4001,
+        "HIGHADJ: (0x4000 << 16) + 0x1234 + 0x10000 + 0x8000 = 0x4001_9234"
     );
-    assert!(error.contains("HIGHADJ"), "{error}");
+    let kinds: Vec<RelocationKind> = image.relocations().iter().map(|s| s.kind).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            RelocationKind::High,
+            RelocationKind::Low,
+            RelocationKind::HighAdj
+        ],
+        "the addend entry is consumed, not a site"
+    );
+    let notes: Vec<&str> = image.load_notes().iter().map(|n| n.code()).collect();
+    assert_eq!(notes, vec!["PE1009"]);
 }
 
 #[test]
@@ -832,7 +909,11 @@ fn a_relocation_pointing_outside_the_image_is_refused() {
             ],
         )
         .build();
-    refusal(&file, "outside");
+    let error = format!(
+        "{:#}",
+        PeImage::load_at(&file, 0x2_0000_0000).expect_err("the target leaves the image")
+    );
+    assert!(error.contains("outside"), "{error}");
 }
 
 #[test]

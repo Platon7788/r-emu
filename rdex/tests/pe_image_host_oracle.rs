@@ -71,6 +71,8 @@
 //! `tests/` is a separate crate and is deliberately exempt: calling the host's
 //! loader and reading the image it mapped is the entire point of the file.
 
+mod pe_fixture;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// How many tests here skipped for want of a Windows x86-64 host. Nothing reads
@@ -153,6 +155,9 @@ mod oracle {
     /// twenty-seven strict-mode variables set.
     pub(super) const COMPILED: () = ();
     use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+
+    use crate::pe_fixture;
 
     use rdex::PeImage;
     use rdex::pe_image::RelocationKind;
@@ -226,6 +231,10 @@ mod oracle {
         }
     }
 
+    /// [`map_as_image_resource`]'s two non-error refusals, as sentinels
+    /// outside `GetLastError`'s range.
+    const AS_DATAFILE: u32 = u32::MAX;
+    const ALREADY_LOADED: u32 = u32::MAX - 1;
     const LOAD_LIBRARY_AS_DATAFILE: u32 = 0x0000_0002;
     const LOAD_LIBRARY_AS_IMAGE_RESOURCE: u32 = 0x0000_0020;
     const MEM_COMMIT: u32 = 0x1000;
@@ -249,9 +258,13 @@ mod oracle {
     /// IAT lives, for a reason that has nothing to do with this loader.
     ///
     /// The plan's own warning applies here: an oracle whose fixture the OS
-    /// quietly declined proves nothing while looking green. A null return is a
-    /// panic naming `GetLastError`, never a skip.
-    fn map_as_image_resource(path: &str) -> (u64, win32::Handle) {
+    /// quietly declined proves nothing while looking green. A null return is
+    /// `Err(GetLastError)`, which the reference-module test turns into a
+    /// panic; a **datafile** fallback (tag 1 — the host would not map the
+    /// file as an image and mapped it flat instead) is `Err(u32::MAX)`, so
+    /// the corpus test can count it by name rather than compare a flat file
+    /// against a mapped image.
+    fn map_as_image_resource(path: &str) -> Result<(u64, win32::Handle), u32> {
         // SAFETY: `wide` NUL-terminates and the flags are a documented
         // combination; the returned handle is freed by the caller.
         let handle = unsafe {
@@ -261,23 +274,32 @@ mod oracle {
                 LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE,
             )
         };
-        assert!(
-            !handle.is_null(),
-            "the host refused to map `{path}` as an image resource (GetLastError = {}); this \
-             oracle's reference is that mapping, so there is nothing to compare against",
+        if handle.is_null() {
             // SAFETY: reading the calling thread's last error.
-            unsafe { win32::GetLastError() }
-        );
+            return Err(unsafe { win32::GetLastError() });
+        }
         let raw = handle as u64;
-        assert_eq!(
-            raw & 0xf,
-            2,
-            "`{path}` came back as an ordinary module handle ({raw:#x}) rather than a tagged \
-             image-resource mapping. That happens when the process has already loaded the DLL, \
-             and such a module has its imports bound to real addresses — it is not the reference \
-             this file compares against"
-        );
-        (raw & !0xfu64, handle)
+        if raw & 0xf == 1 {
+            // SAFETY: released once.
+            unsafe {
+                win32::FreeLibrary(handle);
+            }
+            return Err(AS_DATAFILE);
+        }
+        if raw & 0xf == 0 {
+            // An ordinary module handle: the process has already loaded
+            // this DLL, and such a module has its imports bound to real
+            // addresses — it is not the reference this file compares
+            // against. The reference-module test asserts this never
+            // happens to its four; the corpus test counts it by name.
+            // SAFETY: released once; the module stays loaded.
+            unsafe {
+                win32::FreeLibrary(handle);
+            }
+            return Err(ALREADY_LOADED);
+        }
+        assert_eq!(raw & 0xf, 2, "`{path}`: unknown handle tag {raw:#x}");
+        Ok((raw & !0xfu64, handle))
     }
 
     /// `VirtualQuery`, as `(region_end, readable)`.
@@ -316,8 +338,10 @@ mod oracle {
     }
 
     /// The base the host's *image section* was relocated to, read out of the
-    /// mapped header rather than guessed from the view's address.
-    fn mapped_image_base(view: u64) -> u64 {
+    /// mapped header rather than guessed from the view's address — at the
+    /// width the file's optional-header magic says (`ImageBase` is eight
+    /// bytes at +24 in PE32+, four at +28 in PE32).
+    fn mapped_image_base(view: u64, file: &[u8]) -> u64 {
         assert_eq!(
             host_u32(view) & 0xffff,
             0x5a4d,
@@ -325,7 +349,13 @@ mod oracle {
         );
         let nt = view + u64::from(host_u32(view + 0x3c));
         assert_eq!(host_u32(nt), 0x0000_4550, "the host mapped a non-PE image");
-        host_u64(nt + 0x18 + 24)
+        let e_lfanew = u32::from_le_bytes(file[0x3c..0x40].try_into().unwrap()) as usize;
+        let magic = u16::from_le_bytes(file[e_lfanew + 0x18..e_lfanew + 0x1a].try_into().unwrap());
+        if magic == 0x20b {
+            host_u64(nt + 0x18 + 24)
+        } else {
+            u64::from(host_u32(nt + 0x18 + 28))
+        }
     }
 
     /// `SizeOfImage` from the host's mapped header.
@@ -334,8 +364,124 @@ mod oracle {
         u64::from(host_u32(nt + 0x18 + 0x38))
     }
 
-    /// **The comparison.** Our mapping of the file, byte for byte against the
-    /// host's, at the base the host relocated to.
+    /// What comparing one file's mapping produced.
+    struct Mapping {
+        /// The base the host's own header reports.
+        base: u64,
+        /// `TimeDateStamp` from the host's mapped header — a file other
+        /// than the one on disk, when it differs from the file's.
+        host_time_date_stamp: u32,
+        compared_bytes: u64,
+        /// Non-`ABSOLUTE` sites our load applied.
+        applied_relocations: usize,
+        /// Bytes that differed in host-patched sections.
+        patched_bytes: u64,
+        /// `(section, count, first rva, host byte, our byte)` outside the
+        /// host-patched sections.
+        unexplained: Vec<(String, u64, u64, u8, u8)>,
+        /// Our load refused the file the host mapped.
+        refused: Option<String>,
+        /// What our load accepted by the loader's rule.
+        notes: Vec<String>,
+    }
+
+    /// **The comparison.** Our mapping of `file`, byte for byte against the
+    /// host's image-resource mapping, at the base the host relocated to.
+    fn compare_mapping(path: &str, file: &[u8]) -> Result<Mapping, u32> {
+        let (view, handle) = map_as_image_resource(path)?;
+        let base = mapped_image_base(view, file);
+        let size = mapped_size_of_image(view);
+        let mut mapping = Mapping {
+            base,
+            host_time_date_stamp: host_u32(view + u64::from(host_u32(view + 0x3c)) + 8),
+            compared_bytes: 0,
+            applied_relocations: 0,
+            patched_bytes: 0,
+            unexplained: Vec::new(),
+            refused: None,
+            notes: Vec::new(),
+        };
+
+        let ours = match PeImage::load_at(file, base) {
+            Ok(ours) => ours,
+            Err(error) => {
+                mapping.refused = Some(format!("{error:#}"));
+                // SAFETY: released once.
+                unsafe {
+                    win32::FreeLibrary(handle);
+                }
+                return Ok(mapping);
+            }
+        };
+        mapping.notes = ours.load_notes().iter().map(|n| n.to_string()).collect();
+        assert_eq!(
+            ours.size_of_image(),
+            size,
+            "`{path}`: the host reserved {size:#x} bytes for this image and this loader produced {:#x}",
+            ours.size_of_image()
+        );
+
+        // Walk the view region by region, skipping whatever the memory
+        // manager left uncommitted or inaccessible; reading those here
+        // would fault this test process, and a dump could not see them
+        // either.
+        let mut address = view;
+        let end = view + size;
+        // Every differing byte, grouped by the section it fell in, with
+        // the first example. Collected in full rather than stopping at the
+        // first: "which sections disagree, and by how much" is the
+        // question, and a single RVA cannot answer it.
+        let mut differences: BTreeMap<String, (u64, u64, u8, u8)> = BTreeMap::new();
+        while address < end {
+            let (region_end, readable) = region_at(address, end);
+            assert!(
+                region_end > address,
+                "VirtualQuery made no progress at {address:#x}"
+            );
+            if readable {
+                let rva = address - view;
+                let length = (region_end - address) as usize;
+                // SAFETY: the region is committed and readable and
+                // `length` stays inside it.
+                let host = unsafe { core::slice::from_raw_parts(address as *const u8, length) };
+                let mine = &ours.image()[rva as usize..rva as usize + length];
+                for (offset, (host_byte, my_byte)) in host.iter().zip(mine).enumerate() {
+                    if host_byte == my_byte {
+                        continue;
+                    }
+                    let at = rva + offset as u64;
+                    let entry = differences
+                        .entry(section_name_at(&ours, at))
+                        .or_insert((0, at, *host_byte, *my_byte));
+                    entry.0 += 1;
+                }
+                mapping.compared_bytes += length as u64;
+            }
+            address = region_end;
+        }
+        for (name, (count, first, host_byte, my_byte)) in differences {
+            if HOST_PATCHED_SECTIONS.contains(&name.as_str()) {
+                mapping.patched_bytes += count;
+            } else {
+                mapping
+                    .unexplained
+                    .push((name, count, first, host_byte, my_byte));
+            }
+        }
+        mapping.applied_relocations = ours
+            .relocations()
+            .iter()
+            .filter(|site| site.kind != RelocationKind::Absolute)
+            .count();
+
+        // SAFETY: `handle` came from `LoadLibraryExW` and is released once.
+        unsafe {
+            assert_ne!(win32::FreeLibrary(handle), 0, "FreeLibrary failed");
+        }
+        Ok(mapping)
+    }
+
+    /// **The comparison, on the four reference modules.**
     #[test]
     fn every_mapped_byte_matches_the_windows_loader() {
         if !super::host_can_run_the_oracle() {
@@ -349,97 +495,31 @@ mod oracle {
         for path in REFERENCE_MODULES {
             let file = std::fs::read(path)
                 .unwrap_or_else(|error| panic!("this host cannot read `{path}`: {error}"));
-            let (view, handle) = map_as_image_resource(path);
-            let base = mapped_image_base(view);
-            let size = mapped_size_of_image(view);
-
-            let ours = PeImage::load_at(&file, base).unwrap_or_else(|error| {
-                panic!("`{path}` is a shipped system DLL and this loader refused it: {error:#}")
+            let mapping = compare_mapping(path, &file).unwrap_or_else(|error| {
+                panic!(
+                    "the host refused to map `{path}` as an image resource (GetLastError = {error}); this oracle's reference is that mapping, so there is nothing to compare against"
+                )
             });
-            assert_eq!(
-                ours.size_of_image(),
-                size,
-                "`{path}`: the host reserved {size:#x} bytes for this image and this loader \
-                 produced {:#x}",
-                ours.size_of_image()
-            );
-
-            // Walk the view region by region, skipping whatever the memory
-            // manager left uncommitted or inaccessible; reading those here
-            // would fault this test process, and a dump could not see them
-            // either.
-            let mut address = view;
-            let end = view + size;
-            // Every differing byte, grouped by the section it fell in, with
-            // the first example. Collected in full rather than stopping at the
-            // first: "which sections disagree, and by how much" is the
-            // question, and a single RVA cannot answer it.
-            let mut differences: BTreeMap<String, (u64, u64, u8, u8)> = BTreeMap::new();
-            while address < end {
-                let (region_end, readable) = region_at(address, end);
-                assert!(
-                    region_end > address,
-                    "VirtualQuery made no progress at {address:#x}"
-                );
-                if readable {
-                    let rva = address - view;
-                    let length = (region_end - address) as usize;
-                    // SAFETY: the region is committed and readable and
-                    // `length` stays inside it.
-                    let host = unsafe { core::slice::from_raw_parts(address as *const u8, length) };
-                    let mine = &ours.image()[rva as usize..rva as usize + length];
-                    for (offset, (host_byte, my_byte)) in host.iter().zip(mine).enumerate() {
-                        if host_byte == my_byte {
-                            continue;
-                        }
-                        let at = rva + offset as u64;
-                        let entry = differences
-                            .entry(section_name_at(&ours, at))
-                            .or_insert((0, at, *host_byte, *my_byte));
-                        entry.0 += 1;
-                    }
-                    compared_bytes += length as u64;
-                }
-                address = region_end;
+            if let Some(refused) = &mapping.refused {
+                panic!("`{path}` is a shipped system DLL and this loader refused it: {refused}");
             }
-
-            let unexpected: Vec<_> = differences
-                .iter()
-                .filter(|(name, _)| !HOST_PATCHED_SECTIONS.contains(&name.as_str()))
-                .collect();
             assert!(
-                unexpected.is_empty(),
-                "`{path}`, mapped at {base:#x} (the base the host's own header reports), differs \
+                mapping.unexplained.is_empty(),
+                "`{path}`, mapped at {:#x} (the base the host's own header reports), differs \
                  from the Windows loader's mapping in {} section(s) that nothing explains: {:?}. \
-                 Each entry is (differing bytes, first RVA, host byte, our byte).",
-                unexpected.len(),
-                unexpected
+                 Each entry is (section, differing bytes, first RVA, host byte, our byte).",
+                mapping.base,
+                mapping.unexplained.len(),
+                mapping.unexplained
             );
-            for (name, (count, first, host_byte, my_byte)) in &differences {
-                eprintln!(
-                    "  {path}: `{name}` differs in {count} byte(s), first at RVA {first:#x} \
-                     (host {host_byte:#04x}, ours {my_byte:#04x}) — a host-applied hotpatch, not \
-                     a mapping difference"
-                );
-                patched_bytes += count;
-            }
-
-            let applied = ours
-                .relocations()
-                .iter()
-                .filter(|site| site.kind != RelocationKind::Absolute)
-                .count();
             assert!(
-                applied > 0,
+                mapping.applied_relocations > 0,
                 "`{path}` produced no applicable relocations, so this comparison says nothing \
                  about relocation handling"
             );
-            compared_relocations += applied;
-
-            // SAFETY: `handle` came from `LoadLibraryExW` and is released once.
-            unsafe {
-                assert_ne!(win32::FreeLibrary(handle), 0, "FreeLibrary failed");
-            }
+            compared_bytes += mapping.compared_bytes;
+            compared_relocations += mapping.applied_relocations;
+            patched_bytes += mapping.patched_bytes;
         }
 
         assert!(
@@ -463,6 +543,334 @@ mod oracle {
             "{patched_bytes} of {compared_bytes} bytes were excluded as host hotpatches. That is \
              too large a share to be thunk rewrites, and an exclusion that grows is an exclusion \
              that is hiding something"
+        );
+    }
+
+    /// `(Machine, TimeDateStamp, Subsystem)` of a file, or `None` for a
+    /// file that is not shaped like a PE — the corpus holds every file in
+    /// its directories.
+    fn header_of(file: &[u8]) -> Option<(u16, u32, u16)> {
+        if file.len() < 0x40 || &file[..2] != b"MZ" {
+            return None;
+        }
+        let e_lfanew = u32::from_le_bytes(file[0x3c..0x40].try_into().ok()?) as usize;
+        if e_lfanew + 0x18 + 70 > file.len() || &file[e_lfanew..e_lfanew + 4] != b"PE\0\0" {
+            return None;
+        }
+        let at = |offset: usize| e_lfanew + offset;
+        Some((
+            u16::from_le_bytes(file[at(4)..at(6)].try_into().ok()?),
+            u32::from_le_bytes(file[at(8)..at(12)].try_into().ok()?),
+            u16::from_le_bytes(file[at(0x18 + 68)..at(0x18 + 70)].try_into().ok()?),
+        ))
+    }
+
+    /// `IMAGE_SUBSYSTEM_NATIVE`: a kernel-mode image.
+    const SUBSYSTEM_NATIVE: u16 = 1;
+
+    /// Every file the loader-parity corpus names: `System32` and
+    /// `SysWOW64` `*.dll` (each bounded by `RDEX_LOADER_PARITY_LIMIT`,
+    /// default 400) plus every file under each `;`-separated directory in
+    /// `RDEX_PE_CORPUS` — the same enumeration `loader_parity_oracle.rs`
+    /// makes, so the byte comparison and the export comparison cover the
+    /// same files.
+    fn corpus() -> Vec<PathBuf> {
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+        let limit: usize = std::env::var("RDEX_LOADER_PARITY_LIMIT")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(400);
+        let mut paths = Vec::new();
+        for directory in ["System32", "SysWOW64"] {
+            let mut here: Vec<PathBuf> = std::fs::read_dir(Path::new(&root).join(directory))
+                .expect("the system directory is readable")
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
+                })
+                .collect();
+            here.sort_by_key(|path| path.file_name().map(|n| n.to_string_lossy().to_lowercase()));
+            here.truncate(limit);
+            paths.extend(here);
+        }
+        if let Ok(value) = std::env::var("RDEX_PE_CORPUS") {
+            for directory in value.split(';').filter(|d| !d.trim().is_empty()) {
+                let mut here: Vec<PathBuf> = std::fs::read_dir(directory.trim())
+                    .unwrap_or_else(|error| {
+                        panic!("RDEX_PE_CORPUS names `{directory}`, which cannot be read: {error}")
+                    })
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| path.is_file())
+                    .collect();
+                here.sort();
+                paths.extend(here);
+            }
+        }
+        paths
+    }
+
+    /// **The comparison over the corpus, both bitnesses in one process.**
+    /// An image-resource mapping needs no matching bitness, so every PE32
+    /// and PE32+ file the host will map as an image is compared here —
+    /// `Engine.dll` included when `RDEX_PE_CORPUS` names its directory.
+    /// A file the host maps that this loader refuses is the implication
+    /// broken, except a .NET image, which `PeImage` refuses by design
+    /// (`check_not_managed`) and which is tallied by name.
+    ///
+    /// Two more things are tallied by name rather than compared, both
+    /// measured 2026-09-18: a **kernel-mode image** (`Subsystem ==
+    /// NATIVE`: `ci.dll`, `BOOTVID.DLL`) differs from the file in scattered
+    /// bytes of its code sections — the kernel applies the image's dynamic
+    /// relocations (retpoline / import-control transfers) when it maps a
+    /// native image, which is not this loader's job; and a DLL the host
+    /// mapped **from a different file** than the one on disk
+    /// (`comctl32.dll`, SxS-redirected to the WinSxS copy), told by the
+    /// mapped header's `TimeDateStamp` differing from the file's.
+    #[test]
+    fn every_corpus_file_the_host_maps_as_an_image_matches_byte_for_byte() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let mut seen = 0usize;
+        let mut not_a_pe = 0usize;
+        let mut host_declined: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+        let mut as_datafile = Vec::new();
+        let mut already_loaded = Vec::new();
+        let mut managed = Vec::new();
+        let mut native = Vec::new();
+        let mut different_file = Vec::new();
+        let mut compared = 0usize;
+        let mut compared_bytes = 0u64;
+        let mut relocated = 0usize;
+        let mut applied = 0usize;
+        let mut patched_bytes = 0u64;
+        let mut refused = Vec::new();
+        let mut differing = Vec::new();
+        let mut notes: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut corpus_seen = Vec::new();
+
+        for path in corpus() {
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            seen += 1;
+            let Ok(file) = std::fs::read(&path) else {
+                continue;
+            };
+            let Some((_, time_date_stamp, subsystem)) = header_of(&file) else {
+                not_a_pe += 1;
+                continue;
+            };
+            let path_text = path.display().to_string();
+            if std::env::var("RDEX_PE_CORPUS")
+                .is_ok_and(|v| path_text.starts_with(v.split(';').next().unwrap_or("").trim()))
+            {
+                corpus_seen.push(name.clone());
+            }
+            match compare_mapping(&path_text, &file) {
+                Err(AS_DATAFILE) => as_datafile.push(name),
+                Err(ALREADY_LOADED) => already_loaded.push(name),
+                Err(error) => host_declined.entry(error).or_default().push(name),
+                Ok(mapping) => {
+                    if mapping.host_time_date_stamp != time_date_stamp {
+                        different_file.push(format!(
+                            "{name} (file stamp {time_date_stamp:#x}, mapped {:#x})",
+                            mapping.host_time_date_stamp
+                        ));
+                        continue;
+                    }
+                    if let Some(why) = mapping.refused {
+                        if why.contains(".NET/CLI image") {
+                            managed.push(name);
+                        } else {
+                            refused.push(format!("{name}: {why}"));
+                        }
+                        continue;
+                    }
+                    if subsystem == SUBSYSTEM_NATIVE {
+                        native.push(format!(
+                            "{name}: {}",
+                            if mapping.unexplained.is_empty() {
+                                "byte-identical".to_string()
+                            } else {
+                                format!("{:?}", mapping.unexplained)
+                            }
+                        ));
+                        continue;
+                    }
+                    compared += 1;
+                    compared_bytes += mapping.compared_bytes;
+                    patched_bytes += mapping.patched_bytes;
+                    if mapping.applied_relocations > 0 {
+                        relocated += 1;
+                        applied += mapping.applied_relocations;
+                    }
+                    if !mapping.unexplained.is_empty() {
+                        differing.push(format!(
+                            "{name} at {:#x}: {:?}",
+                            mapping.base, mapping.unexplained
+                        ));
+                    }
+                    for note in mapping.notes {
+                        let code = note[..6].to_string();
+                        notes.entry(code).or_default().push(name.clone());
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "pe-load oracle (corpus): {seen} files seen, {not_a_pe} not a PE, {} the host would not map as an image ({} of them mapped as a flat datafile instead), {} already loaded in this process, {} .NET images refused by design, {compared} compared byte for byte ({compared_bytes} bytes, {relocated} relocated by the host with {applied} sites applied, {patched_bytes} hotpatched byte(s) excluded)",
+            host_declined.values().map(Vec::len).sum::<usize>() + as_datafile.len(),
+            as_datafile.len(),
+            already_loaded.len(),
+            managed.len(),
+        );
+        for (error, files) in &host_declined {
+            eprintln!("  host GetLastError {error}: {}", files.join(", "));
+        }
+        if !as_datafile.is_empty() {
+            eprintln!(
+                "  mapped as a datafile, not an image: {}",
+                as_datafile.join(", ")
+            );
+        }
+        if !native.is_empty() {
+            eprintln!(
+                "  kernel-mode (NATIVE subsystem) images, not compared — the kernel applies their dynamic relocations: {}",
+                native.join("; ")
+            );
+        }
+        if !different_file.is_empty() {
+            eprintln!(
+                "  the host mapped a different file than the one on disk (SxS redirection): {}",
+                different_file.join(", ")
+            );
+        }
+        if !already_loaded.is_empty() {
+            eprintln!(
+                "  already loaded in this process, so no image-resource view to compare: {}",
+                already_loaded.join(", ")
+            );
+        }
+        for (code, files) in &notes {
+            let mut files = files.clone();
+            files.dedup();
+            eprintln!("  {code}: {} file(s): {}", files.len(), files.join(", "));
+        }
+        if !corpus_seen.is_empty() {
+            eprintln!(
+                "  RDEX_PE_CORPUS files compared: {}",
+                corpus_seen.join(", ")
+            );
+        }
+        assert!(
+            refused.is_empty(),
+            "the host mapped {} file(s) as an image that this loader refused:\n{}",
+            refused.len(),
+            refused.join("\n")
+        );
+        assert!(
+            differing.is_empty(),
+            "{} file(s) differ from the host's mapping outside the host-patched sections:\n{}",
+            differing.len(),
+            differing.join("\n")
+        );
+        assert!(
+            compared >= 300,
+            "only {compared} corpus files were compared; the floor is 300"
+        );
+        assert!(
+            patched_bytes * 1000 < compared_bytes,
+            "{patched_bytes} of {compared_bytes} bytes were excluded as host hotpatches"
+        );
+    }
+
+    /// **The leniency fixtures under the image-resource mapping**, both
+    /// widths in this one process. Measured 2026-09-18 and pinned:
+    ///
+    /// - The host maps every fixture that carries a `LoadNote` — including
+    ///   the unaligned block, the zero `SizeOfBlock`, and the type-`0xb`
+    ///   block — as an image resource, **at its preferred base and without
+    ///   reading the relocation table**: the mapped header's `ImageBase` is
+    ///   the file's, and the relocated site holds the file's bytes. An
+    ///   image-resource view of a non-ASLR file is not relocated (the
+    ///   reference modules are, because their *section objects* were
+    ///   relocated for ASLR when Windows first mapped them), so this
+    ///   mapping cannot measure relocation arithmetic — the
+    ///   `DONT_RESOLVE_DLL_REFERENCES` load in `loader_parity_oracle.rs`
+    ///   does that, with the preferred base reserved.
+    /// - Every one of them compares byte for byte with `PeImage::load_at`
+    ///   at that base, which carries `PE1003` (the table was not read)
+    ///   and the export notes the fixture was built for.
+    #[test]
+    fn the_leniency_fixtures_map_as_the_host_maps_them() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("rdex-pe-image-oracle-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut compared = 0usize;
+        let mut relocated_by_host = Vec::new();
+        for is_64_bit in [true, false] {
+            let preferred = if is_64_bit {
+                pe_fixture::PREFERRED_BASE_64
+            } else {
+                pe_fixture::PREFERRED_BASE_32
+            };
+            for fixture in pe_fixture::leniency_fixtures(is_64_bit) {
+                let label = format!("{} ({}-bit)", fixture.name, if is_64_bit { 64 } else { 32 });
+                let path = dir.join(format!(
+                    "{}-{}.dll",
+                    fixture.name,
+                    if is_64_bit { 64 } else { 32 }
+                ));
+                std::fs::write(&path, &fixture.file).unwrap();
+                let mapping = compare_mapping(&path.display().to_string(), &fixture.file)
+                    .unwrap_or_else(|error| {
+                        panic!("{label}: the host would not map the fixture as an image (GetLastError {error}); every fixture is a loadable DLL and the plain ones proved it")
+                    });
+                assert_eq!(
+                    mapping.base, preferred,
+                    "{label}: the image-resource view was relocated to {:#x}",
+                    mapping.base
+                );
+                assert!(
+                    mapping.refused.is_none(),
+                    "{label}: the host mapped it and PeImage::load_at refused: {:?}",
+                    mapping.refused
+                );
+                assert!(
+                    mapping.unexplained.is_empty(),
+                    "{label}: differs from the host's mapping: {:?}",
+                    mapping.unexplained
+                );
+                assert!(
+                    mapping.compared_bytes >= 0x1000,
+                    "{label}: only {} bytes compared",
+                    mapping.compared_bytes
+                );
+                if mapping.applied_relocations > 0 {
+                    relocated_by_host.push(label.clone());
+                }
+                if !fixture.probes.is_empty() {
+                    assert!(
+                        mapping.notes.iter().any(|n| n.starts_with("PE1003")),
+                        "{label}: at the preferred base the load must say the table was not read: {:?}",
+                        mapping.notes
+                    );
+                }
+                compared += 1;
+            }
+        }
+        assert!(
+            relocated_by_host.is_empty(),
+            "the image-resource mapping relocated {relocated_by_host:?}; the pinned measurement is that it does not, and the doc comment above has to change with it"
+        );
+        eprintln!(
+            "pe-load oracle (fixtures): {compared} leniency fixtures mapped by the host as image resources at their preferred base, none relocated, all byte-identical to PeImage::load_at"
         );
     }
 
@@ -493,18 +901,16 @@ mod oracle {
             let second = PeImage::load_at(&file, moved_to).unwrap();
             let delta = moved_to.wrapping_sub(first.preferred_base());
 
+            // The sites are `second`'s: at the preferred base the table is
+            // not read, as the loader does not read it (`PE1003`).
+            assert!(first.relocations().is_empty());
             let mut covered = vec![false; first.image().len()];
             let (field, width) = first.image_base_field();
             for byte in 0..width {
                 covered[field + byte] = true;
             }
-            for site in first.relocations() {
-                let width = match site.kind {
-                    RelocationKind::Absolute => 0,
-                    RelocationKind::HighLow => 4,
-                    RelocationKind::Dir64 => 8,
-                };
-                for byte in 0..width {
+            for site in second.relocations() {
+                for byte in 0..site.kind.width() {
                     covered[site.rva as usize + byte] = true;
                 }
             }
@@ -523,7 +929,7 @@ mod oracle {
             }
 
             let mut moved = 0u64;
-            for site in first.relocations() {
+            for site in second.relocations() {
                 let at = site.rva as usize;
                 match site.kind {
                     RelocationKind::Absolute => assert_eq!(
@@ -552,6 +958,7 @@ mod oracle {
                         );
                         moved += 1;
                     }
+                    other => panic!("`{path}`: a {other:?} site in a shipped x64 DLL"),
                 }
             }
             assert!(

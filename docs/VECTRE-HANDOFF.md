@@ -228,10 +228,78 @@ exec.execute_win32_function(..)                    // Win32 ABI (stdcall/fastcal
     chunk of its parent, not a function. The host's `RtlLookupFunctionEntry` on a
     fragment's `begin` answers the fragment — the chain is data, not lookup.
   - item 5: `ModuleHit` (§1.1).
+- **Loader parity (wave 5 T8, 2026-09-18 — your `Engine.dll` finding, closed):**
+  for every PE structure rdex reads, **the rule is the Windows loader's**
+  (`ntdll`'s `LdrRelocateImageWithBias` / `LdrProcessRelocationBlockLongLong` /
+  `LdrpGetProcedureAddress`), measured on the host — not `object`'s and not the
+  specification's. `object` keeps only the container (DOS/NT headers, section
+  table). Two rules it had and the loader does not were the two refusals you
+  hit: relocation blocks are now read as `(SizeOfBlock - 8) / 2` entries with
+  no alignment required (`Engine.dll`'s `0xa` / `0x12` blocks), and the export
+  tables are read **by RVA from anywhere in the image** (its tables sit 2 MB
+  below the directory, `Name == 0`). Measured: `LoadLibraryExW` relocates
+  `Engine.dll` to `0x6ba50000`, `GetProcAddress` answers 13,780 / 13,780
+  ordinals and `?$TSS0@?1??eventReset@UCanvas@@QAEXXZ@4HA` → RVA `0x2366bf4`;
+  `read_pe_exports` now gives the same list, and so do `Core.dll`, `NWindow.dll`,
+  `bb.dll`, `msxml4a/r.dll` and `aegisty.bin` from the same directory.
+  - **Every leniency is named, never silent:** `PeImage::load_notes() ->
+    &[LoadNote]` and `read_pe_exports_with_notes(&image)` /
+    `read_pe_exports_from_memory_with_notes(memory, base) -> (Vec<PeExport>,
+    Vec<LoadNote>)`. `LoadNote` is `#[non_exhaustive]` with a stable code per
+    variant (`note.code()` → `"PE1001"`..; `Display` is one line naming the
+    numbers): `PE1001` unaligned relocation block, `PE1003` relocations not
+    walked (the image sits at its preferred base — the loader does not read the
+    table there and neither does rdex, so a malformed table is found on the first
+    rebase, as on Windows), `PE1004` export table outside the directory, `PE1005`
+    `Name == 0`, `PE1006` an export entry at or past `SizeOfImage` (listed under
+    its ordinal; `GetProcAddress` answers `base + rva` for it, measured — no
+    bounds check), `PE1007` a name pointer past the image (the slot keeps its
+    ordinal, loses its name; the host **faults** inside `GetProcAddress` on it),
+    `PE1008` name table not sorted (the host's binary search misses names —
+    measured: `Zeta, Alpha, Mid` answers `Alpha` and `Mid`, `Zeta` is
+    `ERROR_PROC_NOT_FOUND`), `PE1009` `HIGHADJ` applied (consumes the next entry,
+    `ntdll`'s `+0x8000` rounding), `PE1010` an ordinal-table index past
+    `NumberOfFunctions` (name dropped; host `NULL`), `PE1011` a section's
+    `SizeOfRawData` short of a 512-byte sector, mapped to the sector's end as the
+    host maps it (`bb.dll`), `PE1012` an `AddressOfFunctions` of 0 with a
+    non-zero `NumberOfFunctions` (the table is read at RVA 0, over the DOS
+    header, as the loader reads it — measured: ordinal 1 answers
+    `base + 0x5a4d`), `PE1013` a name with no NUL before `SizeOfImage` (name
+    dropped; the host faults on it, as for `PE1007`). `PE1002` is reserved and never emitted: a zero
+    `SizeOfBlock` is **refused** because the loader refuses it (measured at both
+    widths). `HIGH`, `LOW` and `HIGHADJ` relocations are applied now
+    (`RelocationKind` gained the three; match with a wildcard); `HIGHADJ`'s
+    addend is **zero-extended**, as the host does it (measured on an addend of
+    `0xf000` — the WRK source sign-extends, and the host overruled it). Wave 6 T1 folds
+    `LoadNote` into `Diagnostics`; the codes survive that fold.
+  - Two more things the loader does that rdex now does too, found by the byte
+    comparison: the mapped header's `PointerToRawData` is **zeroed** for a
+    section whose `SizeOfRawData` is 0 (the four protected DLLs above), and a
+    short `SizeOfRawData` is copied to the end of its sector (`PE1011`) — only
+    the declared bytes have to be in the file; a sector cut off by the file's
+    end is zero from there, as the host maps it (measured).
+  - **What is still refused** (a loader leniency outside this task, ledger item
+    3): an image with no relocation directory, or `RELOCS_STRIPPED`, that you
+    ask to load away from its preferred base — the loader maps such a file
+    anyway, unrelocated (21 resource-only `System32` DLLs and `L2.exe` on this
+    host); `PeImage::load_at` refuses to map it wrong. Load it at the preferred
+    base; the export RVAs are the same either way.
+  - The instrument: `rdex/tests/loader_parity_oracle.rs` (`RDEX_REQUIRE_LOADER_PARITY_ORACLE=1`)
+    compares `PeImage::load_at` and both export readers with
+    `LoadLibraryExW(DONT_RESOLVE_DLL_REFERENCES)` + `GetProcAddress` by ordinal
+    and by name over every DLL the host loads from `System32` (in-process) and
+    `SysWOW64` (through an i686 child), and over **every file under each
+    `;`-separated directory in `RDEX_PE_CORPUS`** — set it to your game's
+    directory and a file the host loads that rdex refuses is a red test naming
+    the file. Fifteen leniency fixtures are measured on the host at both widths
+    and their verdicts pinned; `pe_image_host_oracle.rs` compares the same corpus
+    byte for byte with the host's mapping (1,006 files on 2026-09-18);
+    `pe_parsers_never_panic.rs` drives both parsers with `proptest`.
 - `.NET/CLI images are refused by design` (`check_not_managed`). The structure
   census now says **PE ignored 0 / minidump ignored 0**: every directory and
-  stream a sample carries is read, compared or refused by name. Guard CF
-  tables are *read* (`PeLoadConfig`), not enforced.
+  stream a sample carries is read, compared or refused by name, and its
+  `[leniencies]` section counts which `LoadNote` codes real files exercise.
+  Guard CF tables are *read* (`PeLoadConfig`), not enforced.
 
 ### 1.5 The engine directly (`remu64::Engine`)
 

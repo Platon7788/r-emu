@@ -1,0 +1,172 @@
+# rdex's mutation-testing record for the two loader-parity parsers
+# (hardening wave 5, task 8).
+#
+# `remu64/tests/mutants.recorded` is the engine's record and `cargo xtask
+# mutants` its harness; that harness is scoped to `remu64/src` and its record
+# to the engine. The two files below are `rdex` parsers with their own suite,
+# so they are measured by hand with the command under WHAT WAS MEASURED, and
+# the result is held to the engine record's rules by
+# `rdex/tests/pe_relocations_test.rs::the_mutation_record_names_every_survivor_and_holds_the_floor`:
+# every count adds up, every survivor is named with a reason that is CLOSED
+# (and by what), NOT A GAP (and why it cannot fail) or A REAL GAP (and the
+# test that should exist), a block with unmeasured mutants carries a `note:`
+# saying so, and caught plus closed survivors against open survivors is at
+# least nine in ten per file. Making `cargo xtask mutants --recheck` read this
+# file too (its scope and record parser gain `unmeasured=` and the rdex
+# files) is wave 6 Task 9; until then the test above is what holds it.
+#
+# WHAT WAS MEASURED, AND WITH WHAT
+#
+#   cargo mutants --in-place --timeout 900
+#                 --file rdex/src/pe_relocations.rs --file rdex/src/pe_exports.rs
+#                 --output target/mutants/task8
+#                 -- --lib --test pe_relocations_test --test pe_image_test
+#                    --test pe_exports_test --test pe_parsers_never_panic
+#                    --test loader_parity_oracle
+#
+# cargo-mutants 27.1.0, with every variable in xtask's `ORACLE_STRICT_ENV`
+# set (so `loader_parity_oracle`'s host legs ran for every mutant rather than
+# skipping) and WITHOUT `RDEX_PE_CORPUS` — the scoring suite is the system
+# DLLs and the fixtures, not the game directory, so a mutant costs about
+# fifty seconds instead of several minutes. `--in-place` because the engine
+# harness's own-build-directory rule is about *parallel* jobs sharing a
+# target; this run is serial (`--in-place` cannot be combined with `--jobs`).
+# The tree was hashed before and after and the three parser files compared
+# byte for byte against copies taken before the run.
+#
+# THE RUN ITSELF HAS TO HAVE HAPPENED — 39 OF THE FIRST RUN'S 63 "UNVIABLE" DID NOT
+#
+# The first run (2026-09-18 23:04 to 00:21, 76 minutes, 202 mutants) reported
+# caught=122 missed=17 unviable=63. The engine record warns that `unviable`
+# is only a verdict when rustc rejected the mutant and says the shape of
+# every one has to be looked at. Looked at: 24 of the 63 carry a rustc
+# rejection (21 `error[E0277]`, three syntax errors — `||` inside a let
+# chain twice, `<` read as a generic argument once). The other 39 carry
+#
+#   LNK1104: cannot open file target\debug\deps\rdex-991c394ea3bb49fb.exe
+#
+# (37 of them; two name `pe_relocations_test-*.exe`): the linker could not
+# overwrite the previous mutant's test binary. The outcome sequence reads
+# `C V C V C V`: every mutant the *lib* unit tests caught was followed by a
+# mutant whose build failed, because `cargo test` stopped at the first
+# failing binary, the next build started within a second of that process
+# exiting, and on this host the exe stays locked for a few seconds after
+# exit (a survivor runs all five binaries, thirty seconds, and was never
+# followed by a void). Those 39 were never compiled: not caught, not missed,
+# not rejected — VOID.
+#
+# A second run (00:28 to 01:09, 41 minutes) re-measured what the first left
+# void or surviving, selected by description with `-F`, with `--no-fail-fast`
+# after the `--` so a lib failure is followed by the other four binaries and
+# the next build finds the file free. It measured 57 mutants: 53 caught,
+# 2 missed, 2 void by the same race on the last binary. A third run took
+# those two (one caught, one void again — the first mutant after the
+# baseline); the last was injected by hand, `image[at..at * 2]` at line
+# 257, and two lib tests panicked at 257:79. The filter for the second run
+# was built with Perl's `quotemeta`, which escapes `<` and `>` to `\<` and
+# `\>`; the regex crate reads those as word boundaries, so every description
+# containing `<`, `>` or `->` matched nothing and 22 of the first run's void
+# or surviving mutants were not re-measured by cargo-mutants. The eight of
+# those that were *survivors* were injected by hand on 2026-09-19 (each
+# listed CLOSED below names the test that went red); the fourteen that were
+# void in the first run were measured by a FOURTH run (fix round 1, B4;
+# 2026-09-19 02:02 to 02:25, 23 minutes) with the command below — a regex
+# written by hand, not by `quotemeta` — which matched 31 mutants (the
+# fourteen and seventeen already-caught siblings): 28 caught, 2 missed
+# (both closed the same day, see the blocks), 1 void — `is_forward -> true`,
+# LNK1104 for the third time, always the first mutant after the baseline's
+# test run. That one was injected by hand:
+# `every_export_is_read_with_its_ordinal_its_name_and_its_target` red, and
+# it is counted as caught on that evidence. Every mutant of the two files
+# therefore has a verdict and `unmeasured` is 0 in both blocks.
+#
+#   cargo mutants --in-place --timeout 900
+#                 --file rdex/src/pe_relocations.rs --file rdex/src/pe_exports.rs
+#                 --output target/mutants/task8d
+#                 -F 'is_forward|size_of_image -> u32|<= with >|>= with < in walk|< with <= in walk|parse_forwarded_ordinal|<< with >>|>> with <<|> with == in apply|> with >= in apply|relocation_type_name -> '
+#                 -- --no-fail-fast --lib --test pe_relocations_test
+#                    --test pe_image_test --test pe_exports_test
+#                    --test pe_parsers_never_panic --test loader_parity_oracle
+#
+# The fourth run was made against the fix-round-1 sources, whose new
+# branches (the ntdll-mirror walk, the sector clamp, the HIGHADJ
+# zero-extension, the checked site RVA, PE1012, PE1013) are not in the 202
+# mutants of the first run; each was injected by hand and its closing test
+# went red (the report's "Fix round 1" section lists them). The next full
+# sweep of the two files re-measures them mechanically.
+#
+# The blocks below are the MERGED verdicts of the suite AS IT WAS BEFORE THE
+# CLOSING TESTS: the first run's caught and rejected, the later runs'
+# verdicts for what the first left void. A survivor whose closing test is in
+# the task-8 commit says CLOSED and names the test and the evidence that it
+# went red with the mutation re-injected (rule 3), so a re-run of the
+# command reports every such line as a survivor that no longer survives —
+# kept here, as the engine record keeps `execute_popfq`, because the lines
+# are the evidence of what the suite was blind to before the run: boundary
+# comparisons at the image's last byte, a `who()` string no assertion
+# quoted, a half-zero directory slot no test built, a dead branch.
+
+# The eight the first run left void and the second did not select (40:42
+# `<< with >>`; 229:22 `> with ==` and `> with >=`; 242:64 `>> with <<`;
+# 258:49 `<< with >>`; 277:21 `> with ==` and `> with >=`; 291:5
+# `relocation_type_name -> "xyzzy"`) were measured by the fourth run: seven
+# caught, one survivor (`> with >=` at the first run's 229:22, the fourth
+# run's 255:22), closed below.
+file: rdex/src/pe_relocations.rs
+measured: 2026-09-19, worktree worktree-w5t8 over 1615589 (the task-8 commit), 121 mutants over four runs and one hand injection
+counts: generated=121 caught=103 missed=7 unviable=11 timeout=0 unmeasured=0
+survivor: rdex/src/pe_relocations.rs:229:22: replace > with >= in apply_relocations_recording
+reason: CLOSED 2026-09-19 (found by the fourth run). A gap on the width guard: `width > 0 && rva + width > image_size` skips the bound for ABSOLUTE, whose width is 0 and which touches nothing; with `>=` an ABSOLUTE entry whose offset lies past the image is refused, and no test had one — every ABSOLUTE was at offset 0. ntdll's `case IMAGE_REL_BASED_ABSOLUTE` is empty, so the offset is never dereferenced. `pe_relocations_test::an_absolute_entry_past_the_image_is_a_no_op_not_a_refusal` puts one at 0xff0 of a 0x20-byte buffer beside a DIR64 and asserts the DIR64 is applied and nothing else written; re-injected by hand, red.
+survivor: rdex/src/pe_relocations.rs:229:52: replace > with >= in apply_relocations_recording
+reason: CLOSED 2026-09-19. A REAL GAP at the image's last byte: `u64::from(rva) + width > image_size` refuses a site that ends *past* the image; with `>=` a site whose last byte is the image's last byte is refused too, and no test placed one there — every outside-image fixture overshot by more than a byte. `pe_relocations_test::a_site_ending_on_the_last_byte_of_the_image_is_applied` applies a DIR64 at `0x18` of a `0x20`-byte buffer and asserts the value, then `0x19` and asserts the refusal, then a HIGH on the last two bytes. Re-injected by hand 2026-09-19: that test red, `5 passed; 1 failed`.
+survivor: rdex/src/pe_relocations.rs:256:54: replace | with ^ in apply_relocations_recording
+reason: NOT A GAP, the mutation is a no-op. `(addend_type << 12) | addend_offset`: the reader splits every entry as `(raw >> 12, raw & 0xfff)` (line 166), so `addend_offset` has no bit above 11 and `addend_type << 12` none below 12. Disjoint operands make `|` and `^` the same value. The observable mutations on the same expression — `<< with >>` at 256:37 and the `+ with -` / `+ with *` on the lines around it — are in the caught list. A hand-built `RelocationBlock` with an offset above `0xfff` could tell them apart, and is outside the shape the type documents.
+survivor: rdex/src/pe_relocations.rs:292:9: delete match arm 0 in relocation_type_name
+reason: CLOSED 2026-09-19. A REAL GAP in the names: `relocation_type_name` is reached from error messages, and ABSOLUTE never produces one (width 0, nothing to fall outside the image), so its arm was never read. `pe_relocations_test::every_relocation_type_is_named` pins every arm, 0 through 10 and the fallthrough; the second run caught this mutant with it.
+survivor: rdex/src/pe_relocations.rs:293:9: delete match arm 1 in relocation_type_name
+reason: CLOSED 2026-09-19, the same gap for HIGH: applied by `pe_image_test::high_low_and_highadj_are_applied_as_ntdll_applies_them`, never named in a refusal. Same test; caught in the second run.
+survivor: rdex/src/pe_relocations.rs:294:9: delete match arm 2 in relocation_type_name
+reason: CLOSED 2026-09-19, the same for LOW. Same test; caught in the second run.
+survivor: rdex/src/pe_relocations.rs:299:9: delete match arm 8 in relocation_type_name
+reason: CLOSED 2026-09-19, the same for type 8 (`RISCV_LOW12S / LOONGARCH32_MARK_LA`): the unsupported-type tests use 5, 7, 9 and 0xb. Same test; caught in the second run.
+
+# The six the first run left void and the second did not select (123:9
+# `PeExport::is_forward -> true`; 142:9 `size_of_image -> 1`; 148:32
+# `<= with >` in `RvaSource for PeImage::read`; 478:20 `>= with <`; 490:32
+# `< with <=`; 514:5 `parse_forwarded_ordinal -> Some(0)`) were measured by
+# the fourth run: four caught, one survivor (`< with <=` at the first
+# run's 490:32, the fourth run's 516:32), closed below, and `is_forward ->
+# true` void a third time and caught by hand injection (see the header).
+# Line numbers in the survivor lines are the first run's; the source has
+# since lost five lines at 385 and gained unit tests below them.
+file: rdex/src/pe_exports.rs
+measured: 2026-09-19, worktree worktree-w5t8 over 1615589 (the task-8 commit), 81 mutants over four runs and hand injections
+counts: generated=81 caught=54 missed=14 unviable=13 timeout=0 unmeasured=0
+survivor: rdex/src/pe_exports.rs:160:9: replace <impl RvaSource for PeImage>::who -> String with String::new()
+reason: CLOSED 2026-09-19. A REAL GAP in the evidence: every refusal from the file reader says `of this image`, and no assertion quoted those words, so the reader could have said nothing. `pe_exports_test::every_refusal_names_which_image_it_was_reading` asserts the file reader's message contains `the export directory of this image declares NumberOfNames = 1000001`. Re-injected by hand: red, `20 passed; 1 failed`.
+survivor: rdex/src/pe_exports.rs:160:9: replace <impl RvaSource for PeImage>::who -> String with "xyzzy".into()
+reason: CLOSED 2026-09-19, the same line, the same test; re-injected by hand, red.
+survivor: rdex/src/pe_exports.rs:184:9: replace <impl RvaSource for MappedModule<'_>>::who -> String with String::new()
+reason: CLOSED 2026-09-19, the memory reader's half of the same gap: its refusals say `of the module mapped at <base>`, which is the one thing that tells a dump's module from a file, and nothing asserted it. Same test, asserting `the export directory of the module mapped at 0x140000000 declares NumberOfNames = 1000001`. Re-injected by hand, red.
+survivor: rdex/src/pe_exports.rs:184:9: replace <impl RvaSource for MappedModule<'_>>::who -> String with "xyzzy".into()
+reason: CLOSED 2026-09-19, the same line, the same test; re-injected by hand, red.
+survivor: rdex/src/pe_exports.rs:232:27: replace || with && in read_pe_exports_from_memory_with_notes
+reason: CLOSED 2026-09-19. A REAL GAP: `directory_rva == 0 || directory_size == 0` is "no directory" (RtlImageDirectoryEntryToData answers NULL for either half zero; `clmods.dll` has both zero), and no test built a half-zero slot. With `&&`, `(rva, 0)` walks a zero-size directory and is refused, and `(0, size)` reads the DOS header as the directory. `pe_exports_test::a_half_zero_export_slot_is_no_directory_in_memory` writes both slots into the mapped headers and asserts an empty list and no notes for each; the second run caught this mutant with it.
+survivor: rdex/src/pe_exports.rs:264:16: replace > with >= in walk_exports
+reason: CLOSED 2026-09-19. A REAL GAP at the image edge: `end > size_of_image` is the bound on every table read; with `>=` a table whose last byte is the image's last byte is refused, and every past-the-image fixture overshot by a page. `pe_exports_test::a_table_ending_on_the_last_byte_of_the_image_is_inside_it` moves the address table to end exactly at `SizeOfImage` and asserts four entries, then one byte later and asserts the refusal naming `SizeOfImage`. Re-injected by hand: that test and `a_directory_on_the_last_forty_bytes_of_the_image_is_read` red, `19 passed; 2 failed`.
+survivor: rdex/src/pe_exports.rs:345:31: replace / with * in walk_exports
+reason: CLOSED 2026-09-19. A gap the second run found (the first left it void): the directory is read as `EXPORT_DIRECTORY_SIZE / 4` words; `* 4` reads 640 bytes instead of 40, which every fixture's image had room for after its directory. `pe_exports_test::a_directory_on_the_last_forty_bytes_of_the_image_is_read` copies the directory to the image's last forty bytes and asserts the four exports; re-injected by hand it is red naming `RVA 0x4fd8 and size 0x280, ending at RVA 0x5258 past the image's SizeOfImage 0x5000`.
+survivor: rdex/src/pe_exports.rs:379:60: replace + with * in walk_exports
+reason: CLOSED 2026-09-19. A REAL GAP at the ordinal ceiling: `max_count = (u16::MAX - Base) + 1`; `* 1` is one less, refusing a table whose last ordinal is exactly 65,535. The ceiling test used Base 3 with 65,534 slots (one past) and never the exact edge. `pe_exports_test::the_last_ordinal_may_be_exactly_u16_max` sets Base 65,532 over four slots and asserts ordinals 65,532..=65,535 with their names, then Base 65,533 and asserts the refusal; the second run caught this mutant with it.
+survivor: rdex/src/pe_exports.rs:380:32: replace > with >= in walk_exports
+reason: CLOSED 2026-09-19, the other half of the same edge (`number_of_functions > max_count`), the same test; re-injected by hand, red.
+survivor: rdex/src/pe_exports.rs:385:32: replace > with == in walk_exports
+reason: CLOSED 2026-09-19 BY DELETION: `if number_of_functions > MAX_EXPORT_ENTRIES` came after the 16-bit-ordinal check, whose ceiling (65,536 at Base 0) is below `MAX_EXPORT_ENTRIES` (1,000,000), so no input reached it in either form. Dead code cannot be tested; the branch is gone and the constant's doc says why the address table needs no second ceiling. The second run's `--list` generates no mutant at this site.
+survivor: rdex/src/pe_exports.rs:385:32: replace > with >= in walk_exports
+reason: CLOSED 2026-09-19 BY DELETION, the same site.
+survivor: rdex/src/pe_exports.rs:406:28: replace > with >= in walk_exports
+reason: CLOSED 2026-09-19. A gap at the name ceiling: `number_of_names > MAX_EXPORT_ENTRIES` refuses 1,000,001 and accepts 1,000,000; `>=` refuses the million too, and reaching the edge needs an 8 MB image. `pe_exports::tests::the_name_ceiling_is_inclusive` (a unit test, because `walk_exports` is crate-private) walks a synthetic `RvaSource` that answers zeros everywhere but the directory — no 8 MB allocation — with exactly a million names and asserts the walk succeeds, then a million and one and asserts the refusal names the constant. Re-injected by hand: the integration binary stays green (21 passed) and the lib test is red, `273 passed; 1 failed` — which is why the unit test exists.
+survivor: rdex/src/pe_exports.rs:450:25: replace match guard symbol.is_empty() with false in walk_exports
+reason: CLOSED 2026-09-19. A REAL GAP: a forwarder `OTHER.dll.` names no symbol after its `.`, and with the guard gone it is read as a by-name forward to `""`. No fixture had one. `pe_exports_test::a_forwarder_naming_no_symbol_is_refused` builds it and asserts the refusal `which names no symbol after the` `.`; the second run caught this mutant with it.
+survivor: rdex/src/pe_exports.rs:490:32: replace < with <= in walk_exports
+reason: CLOSED 2026-09-19 (found by the fourth run). A gap in the unsorted check: `name < previous` notes PE1008 when a name sorts below the one before it; with `<=` two equal adjacent names — two slots exported under one name — are called unsorted too, and no fixture had a duplicate. `LdrpNameToOrdinal`'s binary search finds either of two equal names, so the table is sorted for the loader's purpose. `pe_exports_test::equal_adjacent_names_are_not_an_unsorted_table` builds `Alpha, Alpha, Beta` and asserts three exports and no note; re-injected by hand, red.

@@ -787,11 +787,7 @@ mod oracle {
             // random value the loader wrote. An exclusion whose contents are
             // never checked is a blind spot however narrow it is.
             let untouched = image.relocations().iter().all(|site| {
-                let width = match site.kind {
-                    RelocationKind::Absolute => 0,
-                    RelocationKind::HighLow => 4,
-                    RelocationKind::Dir64 => 8,
-                };
+                let width = site.kind.width() as u64;
                 let start = u64::from(site.rva);
                 start + width <= cookie_rva || start >= cookie_rva + 8
             });

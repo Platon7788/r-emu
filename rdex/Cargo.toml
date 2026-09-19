@@ -65,3 +65,12 @@ pdb-symbols = ["dep:pdb"]
 # The Win64 ABI test hand-assembles the callee it calls. Same crate rdex
 # already decodes with, so this adds a feature rather than a dependency.
 iced-x86 = { version = "1.21", features = ["code_asm"] }
+# `tests/pe_parsers_never_panic.rs` (hardening wave 5, task 8) drives the
+# relocation walker, the export core and `PeImage::load` over arbitrary bytes
+# and structured mutations of real fixtures. Same crate and the same feature
+# choice as `remu64`'s memory-model test: `fork` and `timeout` dropped, since
+# a parser that aborts the process is the finding, not something to survive.
+proptest = { version = "1.11", default-features = false, features = [
+    "std",
+    "bit-set",
+] }

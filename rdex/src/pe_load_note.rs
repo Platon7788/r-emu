@@ -1,0 +1,395 @@
+//! The named-leniency catalogue: every place `rdex` accepts what `object`
+//! or the PE/COFF specification refuses, because the **Windows loader**
+//! accepts it — hardening wave 5, task 8.
+//!
+//! # The principle
+//!
+//! For every PE structure `rdex` reads, the rule is the loader's (`ntdll`:
+//! `LdrRelocateImageWithBias`, `LdrProcessRelocationBlockLongLong`,
+//! `LdrpGetProcedureAddress`, `LdrpNameToOrdinal`,
+//! `RtlImageDirectoryEntryToData`), measured on the host by
+//! `rdex/tests/loader_parity_oracle.rs` — not `object`'s and not the
+//! specification's. Where the loader is more lenient than `object`, `rdex`
+//! reads the structure itself and **names** the leniency with one of the
+//! variants below, so an accepted oddity is never silent. Where the loader
+//! is stricter, `rdex` refuses by name as it always has.
+//!
+//! # The codes
+//!
+//! One code per variant, **never renumbered** and never reused — wave 6
+//! task 1 folds this enum into a `Diagnostics` type and the codes are what
+//! survives that fold. A new leniency takes the next number.
+//!
+//! | code | variant | the loader's rule |
+//! |---|---|---|
+//! | `PE1001` | [`LoadNote::UnalignedRelocationBlock`] | `count = (SizeOfBlock - 8) / 2`; no alignment is required (`object` requires `SizeOfBlock & 3 == 0`) |
+//! | `PE1002` | [`LoadNote::RelocationBlockSizeZeroEndsTheTable`] | **reserved, never emitted** — the brief expected a zero `SizeOfBlock` to end the walk; the host refuses the image (see below), and so does `rdex`, by name |
+//! | `PE1003` | [`LoadNote::RelocationsNotWalked`] | at the preferred base the loader never reads the relocation table, and neither does `PeImage` — so a malformed table is found on the first rebase, as on Windows |
+//! | `PE1004` | [`LoadNote::ExportTableOutsideDirectory`] | the address, name and ordinal tables are read by RVA from anywhere in the image (`object` reads them from the directory's slice) |
+//! | `PE1005` | [`LoadNote::ExportNameRvaZero`] | `IMAGE_EXPORT_DIRECTORY.Name == 0` is a DLL with no name, not a refusal |
+//! | `PE1006` | [`LoadNote::ExportEntryOutsideImage`] | an address-table entry at or past `SizeOfImage` is listed with its ordinal and noted; the directory is not refused for it |
+//! | `PE1007` | [`LoadNote::ExportNameOutsideImage`] | a name pointer at or past `SizeOfImage` loses the name; the slot keeps its ordinal |
+//! | `PE1008` | [`LoadNote::ExportNamesNotSorted`] | `LdrpNameToOrdinal` binary-searches the name table, so `GetProcAddress` by name may miss on an unsorted one; the list is read in table order regardless |
+//! | `PE1009` | [`LoadNote::HighAdjRelocation`] | `IMAGE_REL_BASED_HIGHADJ` is applied, consuming the next entry as its addend, as `ntdll` does |
+//! | `PE1010` | [`LoadNote::ExportNameIndexPastTable`] | an ordinal-table index at or past `NumberOfFunctions` drops that name (`LdrpGetProcedureAddress` answers `STATUS_PROCEDURE_NOT_FOUND` for it) |
+//! | `PE1011` | [`LoadNote::SectionRawDataRoundedToSector`] | a section's `SizeOfRawData` that is not a multiple of the 512-byte sector is mapped to the end of its last sector, as the memory manager maps it (`bb.dll`, measured) |
+//! | `PE1012` | [`LoadNote::ExportAddressTableAtRvaZero`] | `AddressOfFunctions == 0` with `NumberOfFunctions > 0`: the loader reads the address table at RVA 0 — the DOS header — and `GetProcAddress` by ordinal answers what it finds there (measured, `functions_rva_zero`) |
+//! | `PE1013` | [`LoadNote::ExportNameUnterminated`] | a name string that reaches `SizeOfImage` without a NUL loses the name; the slot keeps its ordinal (the host faults comparing it, as for `PE1007`) |
+//!
+//! `PE1010`..`PE1013` are not in the brief's enum. The brief's rule text
+//! for the export core ("an ordinal-table index >= NumberOfFunctions drops
+//! that name with a note") needed a code, the corpus oracle found `PE1011`
+//! on its first run over a real directory, and the review of the first cut
+//! (fix round 1, L3 and L4) named two more unnamed leniencies; all four are
+//! additive.
+//!
+//! `PE1002` is **reserved and never emitted**: the brief expected a zero
+//! `SizeOfBlock` to end the loader's walk, and the host said otherwise
+//! (2026-09-18, `size_zero_terminator` / `size_zero_then_zeros` fixtures:
+//! `ERROR_BAD_EXE_FORMAT` from the x64 loader, `ERROR_NOACCESS` from the
+//! x86 one — `ntdll` subtracts the 8-byte header from the size and walks
+//! the underflow). `rdex` refuses such a block by name, and the code stays
+//! in the catalogue so it is never reused for something else.
+
+use core::fmt;
+
+/// Which of the export directory's three tables a note is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportTable {
+    /// `AddressOfFunctions`.
+    Functions,
+    /// `AddressOfNames`.
+    Names,
+    /// `AddressOfNameOrdinals`.
+    NameOrdinals,
+}
+
+impl ExportTable {
+    /// The table's name as `IMAGE_EXPORT_DIRECTORY` spells its field.
+    pub fn field(self) -> &'static str {
+        match self {
+            ExportTable::Functions => "AddressOfFunctions",
+            ExportTable::Names => "AddressOfNames",
+            ExportTable::NameOrdinals => "AddressOfNameOrdinals",
+        }
+    }
+}
+
+/// One place `rdex` accepted what `object` (or the specification) refuses,
+/// by the Windows loader's rule. See the module doc for the catalogue.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoadNote {
+    /// `PE1001`: a relocation block whose `SizeOfBlock` is not a multiple of
+    /// four. `ntdll` computes `(SizeOfBlock - 8) / 2` entries and requires
+    /// nothing else; `Engine.dll` ships blocks of `0xa` and `0x12` bytes.
+    UnalignedRelocationBlock {
+        /// The block's `VirtualAddress`.
+        page_rva: u32,
+        /// The block's `SizeOfBlock`.
+        size_of_block: u32,
+    },
+    /// `PE1002`: a block with `SizeOfBlock == 0` ended the walk before the
+    /// directory's declared size was used up.
+    RelocationBlockSizeZeroEndsTheTable {
+        /// Offset of the zero-sized block from the start of the directory.
+        at_offset: u32,
+        /// The directory's declared size.
+        declared_size: u32,
+    },
+    /// `PE1003`: the image was mapped at its preferred base, so the
+    /// relocation table was not read at all.
+    RelocationsNotWalked {
+        /// Why.
+        reason: &'static str,
+    },
+    /// `PE1004`: one of the export tables lies outside the export
+    /// directory's declared extent and was read by RVA.
+    ExportTableOutsideDirectory {
+        /// Which table.
+        table: ExportTable,
+        /// Its RVA.
+        rva: u32,
+        /// The directory as `(rva, size)`.
+        directory: (u32, u32),
+    },
+    /// `PE1005`: `IMAGE_EXPORT_DIRECTORY.Name` is zero.
+    ExportNameRvaZero,
+    /// `PE1006`: an address-table entry lies at or past `SizeOfImage`. It
+    /// is listed as `Address { rva }` under its ordinal, and this note
+    /// says so; the directory is not refused for it.
+    ExportEntryOutsideImage {
+        /// The entry's ordinal.
+        ordinal: u16,
+        /// The entry's RVA.
+        rva: u32,
+    },
+    /// `PE1007`: a name pointer lies at or past `SizeOfImage`; the slot it
+    /// would have named keeps its ordinal and no name.
+    ExportNameOutsideImage {
+        /// The ordinal the name would have gone to: `Base + index` in
+        /// 16-bit wrapping arithmetic, whether or not the index is inside
+        /// the table (the loader's `Ordinal - Base` is the same subtraction).
+        ordinal: u16,
+        /// The name pointer.
+        rva: u32,
+    },
+    /// `PE1008`: the name pointer table is not in ascending byte order.
+    ExportNamesNotSorted {
+        /// The first index whose name sorts below the one before it.
+        first_unsorted_index: u32,
+    },
+    /// `PE1009`: `IMAGE_REL_BASED_HIGHADJ` entries were applied, each
+    /// consuming the entry after it as its addend.
+    HighAdjRelocation {
+        /// The block's `VirtualAddress`.
+        page_rva: u32,
+        /// How many `HIGHADJ` pairs the block held.
+        count: u32,
+    },
+    /// `PE1010`: a name whose ordinal-table index is at or past
+    /// `NumberOfFunctions` names no slot and was dropped.
+    ExportNameIndexPastTable {
+        /// The name's position in the name pointer table.
+        name_index: u32,
+        /// The ordinal-table entry, an index into the address table.
+        address_index: u16,
+        /// `NumberOfFunctions`.
+        number_of_functions: u32,
+    },
+    /// `PE1011`: a section's `SizeOfRawData` is not a multiple of the
+    /// 512-byte sector, and the bytes to the end of that sector were
+    /// copied from the file, as the memory manager maps them.
+    SectionRawDataRoundedToSector {
+        /// The section's name.
+        section: String,
+        /// `SizeOfRawData` as declared.
+        size_of_raw_data: u32,
+        /// How many bytes were copied.
+        copied: u32,
+    },
+    /// `PE1012`: `AddressOfFunctions` is 0 while `NumberOfFunctions` is
+    /// not; the address table was read at RVA 0, where the DOS header is,
+    /// because that is where the loader reads it.
+    ExportAddressTableAtRvaZero {
+        /// `NumberOfFunctions`.
+        number_of_functions: u32,
+    },
+    /// `PE1013`: a name string reaches `SizeOfImage` without a terminating
+    /// NUL; the slot keeps its ordinal and loses the name.
+    ExportNameUnterminated {
+        /// The ordinal the name would have gone to (`Base + index`, wrapping).
+        ordinal: u16,
+        /// The name pointer.
+        rva: u32,
+    },
+}
+
+impl LoadNote {
+    /// The note's code, `PE1001`.. — stable, never renumbered.
+    pub fn code(&self) -> &'static str {
+        match self {
+            LoadNote::UnalignedRelocationBlock { .. } => "PE1001",
+            LoadNote::RelocationBlockSizeZeroEndsTheTable { .. } => "PE1002",
+            LoadNote::RelocationsNotWalked { .. } => "PE1003",
+            LoadNote::ExportTableOutsideDirectory { .. } => "PE1004",
+            LoadNote::ExportNameRvaZero => "PE1005",
+            LoadNote::ExportEntryOutsideImage { .. } => "PE1006",
+            LoadNote::ExportNameOutsideImage { .. } => "PE1007",
+            LoadNote::ExportNamesNotSorted { .. } => "PE1008",
+            LoadNote::HighAdjRelocation { .. } => "PE1009",
+            LoadNote::ExportNameIndexPastTable { .. } => "PE1010",
+            LoadNote::SectionRawDataRoundedToSector { .. } => "PE1011",
+            LoadNote::ExportAddressTableAtRvaZero { .. } => "PE1012",
+            LoadNote::ExportNameUnterminated { .. } => "PE1013",
+        }
+    }
+
+    /// Every code the catalogue has, in order — for a census that lists the
+    /// leniencies nobody's file exercises by name.
+    pub const CODES: &'static [&'static str] = &[
+        "PE1001", "PE1002", "PE1003", "PE1004", "PE1005", "PE1006", "PE1007", "PE1008", "PE1009",
+        "PE1010", "PE1011", "PE1012", "PE1013",
+    ];
+}
+
+impl fmt::Display for LoadNote {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: ", self.code())?;
+        match self {
+            LoadNote::UnalignedRelocationBlock {
+                page_rva,
+                size_of_block,
+            } => write!(
+                f,
+                "relocation block for page {page_rva:#x} declares SizeOfBlock {size_of_block:#x}, not a multiple of four; {} entries read as ntdll counts them, (SizeOfBlock - 8) / 2",
+                size_of_block.saturating_sub(8) / 2
+            ),
+            LoadNote::RelocationBlockSizeZeroEndsTheTable {
+                at_offset,
+                declared_size,
+            } => write!(
+                f,
+                "relocation block at offset {at_offset:#x} of the {declared_size:#x}-byte directory declares SizeOfBlock 0, which ends the walk as it ends the loader's; the {} bytes after it were not read",
+                declared_size.saturating_sub(*at_offset)
+            ),
+            LoadNote::RelocationsNotWalked { reason } => write!(
+                f,
+                "the relocation table was not read: {reason}; the loader does not read it either, and a malformed table is found on the first rebase"
+            ),
+            LoadNote::ExportTableOutsideDirectory {
+                table,
+                rva,
+                directory,
+            } => write!(
+                f,
+                "export {} ({}) at RVA {rva:#x} lies outside the export directory {:#x}+{:#x}; read by RVA as the loader does",
+                match table {
+                    ExportTable::Functions => "address table",
+                    ExportTable::Names => "name pointer table",
+                    ExportTable::NameOrdinals => "ordinal table",
+                },
+                table.field(),
+                directory.0,
+                directory.1
+            ),
+            LoadNote::ExportNameRvaZero => write!(
+                f,
+                "the export directory's Name is 0: a DLL that names itself nothing, which the loader never reads"
+            ),
+            LoadNote::ExportEntryOutsideImage { ordinal, rva } => write!(
+                f,
+                "export ordinal {ordinal} points at RVA {rva:#x}, at or past SizeOfImage; listed under its ordinal as the loader would answer it, not refused"
+            ),
+            LoadNote::ExportNameOutsideImage { ordinal, rva } => write!(
+                f,
+                "the name pointer for export ordinal {ordinal} is RVA {rva:#x}, at or past SizeOfImage; the slot keeps its ordinal and loses its name"
+            ),
+            LoadNote::ExportNamesNotSorted {
+                first_unsorted_index,
+            } => write!(
+                f,
+                "the export name pointer table is not sorted (name {first_unsorted_index} sorts below the one before it); LdrpNameToOrdinal binary-searches it, so GetProcAddress by name may miss names this list has"
+            ),
+            LoadNote::HighAdjRelocation { page_rva, count } => write!(
+                f,
+                "{count} IMAGE_REL_BASED_HIGHADJ relocation(s) in the block for page {page_rva:#x} applied with ntdll's arithmetic, each consuming the entry after it as its addend"
+            ),
+            LoadNote::ExportNameIndexPastTable {
+                name_index,
+                address_index,
+                number_of_functions,
+            } => write!(
+                f,
+                "export name {name_index} indexes address-table slot {address_index} of {number_of_functions}; it names no export and was dropped, as GetProcAddress answers NULL for it"
+            ),
+            LoadNote::SectionRawDataRoundedToSector {
+                section,
+                size_of_raw_data,
+                copied,
+            } => write!(
+                f,
+                "section `{section}` declares SizeOfRawData {size_of_raw_data:#x}, not a multiple of the 512-byte sector; {copied:#x} bytes were copied from the file, to the end of the sector, as the memory manager maps them"
+            ),
+            LoadNote::ExportAddressTableAtRvaZero {
+                number_of_functions,
+            } => write!(
+                f,
+                "the export directory declares AddressOfFunctions 0 with NumberOfFunctions {number_of_functions}; the address table was read at RVA 0, over the DOS header, as the loader reads it"
+            ),
+            LoadNote::ExportNameUnterminated { ordinal, rva } => write!(
+                f,
+                "the name for export ordinal {ordinal} at RVA {rva:#x} reaches SizeOfImage without a terminating NUL; the slot keeps its ordinal and loses its name"
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One code per variant, in catalogue order, no two alike.
+    #[test]
+    fn every_variant_has_its_own_code_and_the_list_is_the_catalogue() {
+        let notes = [
+            LoadNote::UnalignedRelocationBlock {
+                page_rva: 0,
+                size_of_block: 0xa,
+            },
+            LoadNote::RelocationBlockSizeZeroEndsTheTable {
+                at_offset: 0,
+                declared_size: 8,
+            },
+            LoadNote::RelocationsNotWalked { reason: "test" },
+            LoadNote::ExportTableOutsideDirectory {
+                table: ExportTable::Names,
+                rva: 0,
+                directory: (0, 0),
+            },
+            LoadNote::ExportNameRvaZero,
+            LoadNote::ExportEntryOutsideImage { ordinal: 1, rva: 0 },
+            LoadNote::ExportNameOutsideImage { ordinal: 1, rva: 0 },
+            LoadNote::ExportNamesNotSorted {
+                first_unsorted_index: 1,
+            },
+            LoadNote::HighAdjRelocation {
+                page_rva: 0,
+                count: 1,
+            },
+            LoadNote::ExportNameIndexPastTable {
+                name_index: 0,
+                address_index: 9,
+                number_of_functions: 3,
+            },
+            LoadNote::SectionRawDataRoundedToSector {
+                section: ".reloc".to_string(),
+                size_of_raw_data: 0x10,
+                copied: 0x200,
+            },
+            LoadNote::ExportAddressTableAtRvaZero {
+                number_of_functions: 3,
+            },
+            LoadNote::ExportNameUnterminated { ordinal: 2, rva: 0 },
+        ];
+        let codes: Vec<&str> = notes.iter().map(LoadNote::code).collect();
+        assert_eq!(codes, LoadNote::CODES);
+        for (index, code) in codes.iter().enumerate() {
+            assert_eq!(*code, format!("PE{}", 1001 + index));
+        }
+    }
+
+    /// A consumer can build a note with fields no walk would produce; its
+    /// `Display` must not panic on them (fix round 1, L6).
+    #[test]
+    fn a_note_with_impossible_fields_still_displays() {
+        let note = LoadNote::UnalignedRelocationBlock {
+            page_rva: 0,
+            size_of_block: 4,
+        };
+        assert!(note.to_string().contains("0 entries"), "{note}");
+    }
+
+    /// The brief's example line, with the field name in parentheses added
+    /// after the table's name (the one departure from the brief's text).
+    #[test]
+    fn the_display_names_the_code_the_table_and_the_numbers() {
+        let note = LoadNote::ExportTableOutsideDirectory {
+            table: ExportTable::Names,
+            rva: 0x2e9abbf,
+            directory: (0x2ea830f, 0xb4344),
+        };
+        assert_eq!(
+            note.to_string(),
+            "PE1004: export name pointer table (AddressOfNames) at RVA 0x2e9abbf lies outside the export directory 0x2ea830f+0xb4344; read by RVA as the loader does"
+        );
+        assert!(
+            LoadNote::UnalignedRelocationBlock {
+                page_rva: 0xb2000,
+                size_of_block: 0xa,
+            }
+            .to_string()
+            .starts_with("PE1001: relocation block for page 0xb2000 declares SizeOfBlock 0xa")
+        );
+    }
+}
