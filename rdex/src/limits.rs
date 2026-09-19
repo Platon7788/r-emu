@@ -301,6 +301,43 @@ pub const MAX_RICH_HEADER_SCAN: usize = 1 << 20;
 /// Enforced by `pe_dvrt.rs` (`read_dynamic_relocation_table`).
 pub const MAX_DYNAMIC_RELOCATION_TABLE_SIZE: u32 = 16 << 20;
 
+/// The largest `RT_STRING` block the string-table decoder will read:
+/// 2,097,152 bytes, which is the format's own maximum — sixteen strings,
+/// each a `u16` length in UTF-16 units followed by at most 65,535 units.
+///
+/// A block is one resource leaf, so its `Size` is a `u32` from the
+/// directory and is already held to the image; the cap is the allocation
+/// bound for a leaf that declares a size the format cannot fill. The
+/// largest block on this host's System32 samples is under 64 KiB
+/// (measured 2026-09-19, `tests/pe_resources_host_oracle.rs`).
+///
+/// Enforced by `pe_resources.rs` (`decode_string_block`, and so every
+/// `string_table*` reader).
+pub const MAX_STRING_TABLE_BLOCK_SIZE: u32 = 16 * (2 + 2 * 65_535);
+
+/// The most resource-data bytes [`crate::pe_resources::embedded_images`]
+/// will scan in one image: 256 MiB.
+///
+/// The scan is over every leaf's data — deduplicated by `(rva, size)`, so
+/// a leaf shared by several languages is scanned once — and the sum is
+/// bounded by the mapped image, itself under [`MAX_IMAGE_SIZE`]; the cap is
+/// the bound on the *work*, refused by name before any of it is done. The
+/// largest resource section on this host is `shell32.dll.mun`'s at 18 MB.
+///
+/// Enforced by `pe_resources.rs` (`embedded_images`).
+pub const MAX_EMBEDDED_IMAGE_SCAN_BYTES: u64 = 256 << 20;
+
+/// The most embedded images or archives [`crate::pe_resources::embedded_images`]
+/// will report: 4,096.
+///
+/// A resource that is itself an archive of archives, or bytes that happen
+/// to spell `PK\x03\x04` every few hundred bytes, is a list with no useful
+/// bound; a dropper carries a handful. Above the cap the scan refuses by
+/// name rather than returning a prefix.
+///
+/// Enforced by `pe_resources.rs` (`embedded_images`).
+pub const MAX_EMBEDDED_IMAGES: usize = 4096;
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
@@ -435,6 +472,9 @@ mod tests {
             "MAX_RICH_ENTRIES",
             "MAX_RICH_HEADER_SCAN",
             "MAX_DYNAMIC_RELOCATION_TABLE_SIZE",
+            "MAX_STRING_TABLE_BLOCK_SIZE",
+            "MAX_EMBEDDED_IMAGE_SCAN_BYTES",
+            "MAX_EMBEDDED_IMAGES",
         ] {
             assert!(
                 text.lines().any(|l| declared_max_constant(l) == Some(name)),

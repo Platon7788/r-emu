@@ -71,10 +71,12 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Result, bail};
 use object::pe;
 
+use crate::diagnostics::{self, Diagnostics, Refusal};
 use crate::pe_image::PeImage;
 
 /// `RT_STRING`: string-table blocks of sixteen strings each.
@@ -138,6 +140,7 @@ const LEVELS: u8 = 3;
 
 /// A resource type or name: the integer `MAKEINTRESOURCE` names, or a string.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ResourceId {
     /// An integer id — `RT_VERSION`, `MAKEINTRESOURCE(1)`.
     Id(u16),
@@ -606,6 +609,547 @@ pub fn lookup_resource<'r>(
         return Ok(candidates[0]);
     }
     Err(ResourceMiss::Language)
+}
+
+// ---------------------------------------------------------------------------
+// Strings and resources — wave 6 task 5 (VectRE item 16)
+// ---------------------------------------------------------------------------
+//
+// Three readers over the flattened tree: the `RT_STRING` tables decoded
+// the way `LoadStringW` reads them, enumeration by type (`RT_RCDATA`,
+// `RT_BITMAP`, any id or name), and a scan of every leaf's bytes for a PE
+// or an archive header — the dropper's payload — by header bytes only.
+//
+// # `RT_STRING`, as `LoadStringW` reads it
+//
+// A string table is not one resource: the resource compiler groups string
+// ids sixteen to a *block*, and the block's resource name is
+// `id / 16 + 1`. Each block is sixteen strings back to back, every one a
+// `u16` length in UTF-16 units followed by that many units and **no**
+// terminator; a slot with no string is a zero length. So string `id` is
+// unit `id % 16` of block `id / 16 + 1`, and `LoadStringW(module, id, ..)`
+// is `FindResourceExW(module, RT_STRING, MAKEINTRESOURCE(id / 16 + 1),
+// language)` followed by a walk over the block. That is what
+// [`decode_string_block`] does, and `tests/pe_resources_host_oracle.rs`
+// holds every string of every block of the reference DLLs to what
+// `LoadStringW` returns for that id on the really mapped module.
+//
+// An empty slot is **omitted** from the tables here: `LoadStringW`
+// returns 0 for it and 0 for an id no block has, so a consumer cannot tell
+// the two apart through the host either, and a table that listed `(id,
+// "")` would claim a string the host never hands out.
+//
+// # Header bytes only
+//
+// [`embedded_images`] recognises `MZ` with `PE\0\0` at `e_lfanew`,
+// `PK\x03\x04` (ZIP local file header), `7z\xBC\xAF\x27\x1C` and
+// `Rar!\x1A\x07` (RAR 4 and 5 share the seven bytes). It reads nothing
+// past the magic and decompresses nothing: what a dropper's archive holds
+// is out of scope here, by name, and the `len` it reports is the bytes
+// from the magic to the end of the resource — a ceiling on the embedded
+// thing, not its size.
+
+/// `RT_BITMAP`: a `BITMAPINFOHEADER` followed by the pixels.
+pub const RT_BITMAP: u16 = 2;
+/// `RT_RCDATA`: application-defined bytes — where a dropper keeps its payload.
+pub const RT_RCDATA: u16 = 10;
+/// Strings per `RT_STRING` block.
+pub const STRINGS_PER_BLOCK: u16 = 16;
+
+/// One `RT_STRING` block decoded: which block, in which language, and its
+/// non-empty strings as `(id, text)` in slot order.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct StringTable {
+    /// The block's resource name: `id / 16 + 1`.
+    pub block: u16,
+    /// The leaf's language.
+    pub language: u16,
+    /// `(string id, text)` for every slot with a non-empty string, in slot
+    /// order; `id = (block - 1) * 16 + slot`.
+    pub strings: Vec<(u16, String)>,
+}
+
+/// Why a string-table or embedded-image reader refused. `#[non_exhaustive]`.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PeResourceDataError {
+    /// An `RT_STRING` block number that names no 16-bit string id: 0, or
+    /// above 4096 (`(block - 1) * 16` must fit a `u16`). The resource
+    /// compiler never emits either.
+    StringBlockOutOfRange {
+        /// The block number.
+        block: u16,
+    },
+    /// An `RT_STRING` block's `Size` is above
+    /// [`crate::limits::MAX_STRING_TABLE_BLOCK_SIZE`].
+    StringBlockTooLarge {
+        /// The block number.
+        block: u16,
+        /// The declared size.
+        size: u32,
+        /// The cap.
+        cap: u32,
+    },
+    /// An `RT_STRING` block ends inside one of its sixteen strings.
+    StringBlockTruncated {
+        /// The block number.
+        block: u16,
+        /// The slot (0..16) whose length or units run past the block.
+        slot: u16,
+        /// The block's size in bytes.
+        size: u32,
+    },
+    /// An `RT_STRING` block has bytes after its sixteenth string that are
+    /// not zero padding.
+    StringBlockTrailingBytes {
+        /// The block number.
+        block: u16,
+        /// How many bytes follow the sixteenth string.
+        trailing: u32,
+    },
+    /// The resource tree itself was refused ([`read_pe_resources`]'s
+    /// sentence).
+    ResourceTree {
+        /// The reader's own words.
+        detail: String,
+    },
+    /// The resource data to scan is above
+    /// [`crate::limits::MAX_EMBEDDED_IMAGE_SCAN_BYTES`].
+    ScanTooLarge {
+        /// The bytes the leaves hold, deduplicated.
+        bytes: u64,
+        /// The cap.
+        cap: u64,
+    },
+    /// More embedded images than [`crate::limits::MAX_EMBEDDED_IMAGES`].
+    /// The scan stops allocating at `cap + 1` findings, so `found` is
+    /// `cap + 1` — the budget, not the total the leaves hold.
+    TooManyEmbeddedImages {
+        /// How many were allocated before the scan stopped: `cap + 1`.
+        found: usize,
+        /// The cap.
+        cap: usize,
+    },
+}
+
+impl fmt::Display for PeResourceDataError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use PeResourceDataError as E;
+        match self {
+            E::StringBlockOutOfRange { block } => write!(
+                f,
+                "RT_STRING block {block} names no string id: blocks run from 1 to 4096 (id = (block - 1) * 16 + slot)"
+            ),
+            E::StringBlockTooLarge { block, size, cap } => write!(
+                f,
+                "RT_STRING block {block} declares {size:#x} bytes, above MAX_STRING_TABLE_BLOCK_SIZE ({cap:#x}, the format's own maximum of sixteen 65,535-unit strings)"
+            ),
+            E::StringBlockTruncated { block, slot, size } => write!(
+                f,
+                "RT_STRING block {block} ({size:#x} bytes) ends inside string slot {slot} of sixteen"
+            ),
+            E::StringBlockTrailingBytes { block, trailing } => write!(
+                f,
+                "RT_STRING block {block} carries {trailing} bytes after its sixteenth string that are not zero padding"
+            ),
+            E::ResourceTree { detail } => write!(f, "the resource directory was refused: {detail}"),
+            E::ScanTooLarge { bytes, cap } => write!(
+                f,
+                "the resource leaves hold {bytes:#x} bytes to scan for embedded images, above MAX_EMBEDDED_IMAGE_SCAN_BYTES ({cap:#x})"
+            ),
+            E::TooManyEmbeddedImages { found, cap } => write!(
+                f,
+                "more than MAX_EMBEDDED_IMAGES ({cap}) embedded images or archives in the resources: the scan stopped at {found} and refused rather than return a prefix"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for PeResourceDataError {}
+
+/// Decode one `RT_STRING` block — `bytes` is the leaf's data — into
+/// `(id, text)` for every non-empty slot, `id = (block - 1) * 16 + slot`.
+///
+/// Refuses a block above [`crate::limits::MAX_STRING_TABLE_BLOCK_SIZE`],
+/// one that ends inside a string, and one with non-zero bytes after its
+/// sixteenth string; a block of exactly sixteen zero lengths is an empty
+/// `Vec`. `block` is 1-based, as the directory names it; a `block` of 0
+/// (`(0 - 1) * 16` does not exist) or above 4096 (its ids would not fit a
+/// `u16`) is refused as `StringBlockOutOfRange` — the resource compiler
+/// never emits either.
+pub fn decode_string_block(
+    block: u16,
+    bytes: &[u8],
+) -> std::result::Result<Vec<(u16, String)>, PeResourceDataError> {
+    let cap = crate::limits::MAX_STRING_TABLE_BLOCK_SIZE;
+    let size = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+    if size > cap {
+        return Err(PeResourceDataError::StringBlockTooLarge { block, size, cap });
+    }
+    let Some(first_id) = block
+        .checked_sub(1)
+        .and_then(|b| b.checked_mul(STRINGS_PER_BLOCK))
+    else {
+        return Err(PeResourceDataError::StringBlockOutOfRange { block });
+    };
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    for slot in 0..STRINGS_PER_BLOCK {
+        let truncated = || PeResourceDataError::StringBlockTruncated { block, slot, size };
+        let length = bytes
+            .get(at..at + 2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .ok_or_else(truncated)?;
+        at += 2;
+        let unit_bytes = usize::from(length) * 2;
+        let text = bytes.get(at..at + unit_bytes).ok_or_else(truncated)?;
+        at += unit_bytes;
+        if length != 0 {
+            let units: Vec<u16> = text
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_le_bytes(*pair))
+                .collect();
+            // `first_id` is at most 4095 * 16 = 65520 (the range check
+            // above), so `+ slot` stays inside the 16-bit id space.
+            out.push((first_id + slot, String::from_utf16_lossy(&units)));
+        }
+    }
+    let trailing = &bytes[at..];
+    if trailing.iter().any(|&b| b != 0) {
+        return Err(PeResourceDataError::StringBlockTrailingBytes {
+            block,
+            trailing: u32::try_from(trailing.len()).unwrap_or(u32::MAX),
+        });
+    }
+    Ok(out)
+}
+
+/// The leaf's bytes in the mapped image. [`read_pe_resources`] has already
+/// refused a leaf that runs past the image, so the slice is there.
+fn leaf_bytes<'i>(image: &'i PeImage, leaf: &PeResource) -> &'i [u8] {
+    let start = leaf.data_rva as usize;
+    image
+        .image()
+        .get(start..start + leaf.size as usize)
+        .unwrap_or(&[])
+}
+
+/// The `PE0029` note for an `RT_STRING` leaf named by a string: no
+/// `LoadStringW` id reaches it, Windows never reads it, so it is skipped
+/// and named rather than refused (fix round 1, L8).
+fn named_block_note(name: &str, language: u16) -> Refusal {
+    Refusal::note(
+        format!("RT_STRING leaf {name:?}"),
+        format!(
+            "the RT_STRING leaf named {name:?} (language {language:#06x}) is not a numbered block: no LoadString id reaches it, Windows never reads it, and it is skipped"
+        ),
+        diagnostics::STRING_BLOCK_NAMED,
+    )
+}
+
+/// The numbered `RT_STRING` leaves of `resources` as `(block, leaf)`, in
+/// the directory's order, with a `PE0029` note for every leaf named by a
+/// string instead.
+fn numbered_string_leaves<'r>(
+    resources: &'r [PeResource],
+    diagnostics: &mut Diagnostics,
+) -> Vec<(u16, &'r PeResource)> {
+    let mut out = Vec::new();
+    for leaf in resources
+        .iter()
+        .filter(|leaf| leaf.kind == ResourceId::Id(RT_STRING))
+    {
+        match &leaf.name {
+            ResourceId::Id(block) => out.push((*block, leaf)),
+            ResourceId::Name(name) => diagnostics.push(named_block_note(name, leaf.language)),
+        }
+    }
+    out
+}
+
+/// Every `RT_STRING` block of `resources` in every language, decoded —
+/// one [`StringTable`] per leaf, in the directory's order — with a
+/// [`Diagnostics`] carrying a `PE0029` `Note` for each leaf named by a
+/// string rather than a block number (skipped: no `LoadStringW` id reaches
+/// it, and Windows never reads it).
+///
+/// Refuses any block [`decode_string_block`] refuses; never a shorter list.
+pub fn string_tables_with_diagnostics(
+    resources: &[PeResource],
+    image: &PeImage,
+) -> std::result::Result<(Vec<StringTable>, Diagnostics), PeResourceDataError> {
+    let mut diagnostics = Diagnostics::new();
+    let mut out = Vec::new();
+    for (block, leaf) in numbered_string_leaves(resources, &mut diagnostics) {
+        out.push(StringTable {
+            block,
+            language: leaf.language,
+            strings: decode_string_block(block, leaf_bytes(image, leaf))?,
+        });
+    }
+    Ok((out, diagnostics))
+}
+
+/// [`string_tables_with_diagnostics`] without the notes: a leaf named by a
+/// string is skipped, as Windows skips it, and this door does not say so —
+/// the other one does.
+pub fn string_tables(
+    resources: &[PeResource],
+    image: &PeImage,
+) -> std::result::Result<Vec<StringTable>, PeResourceDataError> {
+    string_tables_with_diagnostics(resources, image).map(|(tables, _)| tables)
+}
+
+/// The strings `LoadStringW` hands a guest on a thread and machine whose
+/// languages are `languages`: for every block the tree has, the leaf
+/// [`lookup_resource`] picks for a neutral request (`LoadStringW` names no
+/// language), decoded, as `(id, text)` sorted by id.
+///
+/// Every id is listed once: a block name appears in the tree once per
+/// language and the lookup picks one leaf per block. A leaf named by a
+/// string is skipped with a `PE0029` `Note` in the [`Diagnostics`].
+pub fn string_table_with_diagnostics(
+    resources: &[PeResource],
+    image: &PeImage,
+    languages: ResourceLanguages,
+) -> std::result::Result<(Vec<(u16, String)>, Diagnostics), PeResourceDataError> {
+    let mut diagnostics = Diagnostics::new();
+    let blocks: BTreeSet<u16> = numbered_string_leaves(resources, &mut diagnostics)
+        .into_iter()
+        .map(|(block, _)| block)
+        .collect();
+    let mut out = Vec::new();
+    for block in blocks {
+        let leaf = lookup_resource(
+            resources,
+            &ResourceId::Id(RT_STRING),
+            &ResourceId::Id(block),
+            None,
+            languages,
+        )
+        .expect("a neutral request for a block the tree has settles for some leaf");
+        out.extend(decode_string_block(block, leaf_bytes(image, leaf))?);
+    }
+    out.sort_by_key(|(id, _)| *id);
+    Ok((out, diagnostics))
+}
+
+/// [`string_table_with_diagnostics`] without the notes.
+pub fn string_table_with(
+    resources: &[PeResource],
+    image: &PeImage,
+    languages: ResourceLanguages,
+) -> std::result::Result<Vec<(u16, String)>, PeResourceDataError> {
+    string_table_with_diagnostics(resources, image, languages).map(|(table, _)| table)
+}
+
+/// [`string_table_with`] on the emulated thread —
+/// [`EMULATED_RESOURCE_LANGUAGES`]: what `LoadStringW` in the guest returns.
+pub fn string_table(
+    resources: &[PeResource],
+    image: &PeImage,
+) -> std::result::Result<Vec<(u16, String)>, PeResourceDataError> {
+    string_table_with(resources, image, EMULATED_RESOURCE_LANGUAGES)
+}
+
+/// Every leaf whose type answers to `kind` — `ResourceId::Id(RT_RCDATA)`,
+/// `ResourceId::Id(RT_BITMAP)`, or a string type — in the directory's
+/// order, with their sizes on the [`PeResource`]s.
+pub fn resource_entries_of_kind<'r>(
+    resources: &'r [PeResource],
+    kind: &ResourceId,
+) -> Vec<&'r PeResource> {
+    resources
+        .iter()
+        .filter(|leaf| leaf.kind.answers_to(kind))
+        .collect()
+}
+
+/// What [`embedded_images`] recognised, by header bytes alone.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum EmbeddedKind {
+    /// `MZ` with `PE\0\0` at its `e_lfanew`.
+    Pe,
+    /// `PK\x03\x04`: a ZIP local file header.
+    Zip,
+    /// `7z\xBC\xAF\x27\x1C`.
+    SevenZip,
+    /// `Rar!\x1A\x07`: RAR 4 (`\x00` follows) or RAR 5 (`\x01\x00`).
+    Rar,
+}
+
+impl EmbeddedKind {
+    /// The magic bytes that name this kind.
+    pub fn magic(self) -> &'static [u8] {
+        match self {
+            EmbeddedKind::Pe => b"MZ",
+            EmbeddedKind::Zip => b"PK\x03\x04",
+            EmbeddedKind::SevenZip => b"7z\xBC\xAF\x27\x1C",
+            EmbeddedKind::Rar => b"Rar!\x1A\x07",
+        }
+    }
+
+    const ALL: [EmbeddedKind; 4] = [
+        EmbeddedKind::Pe,
+        EmbeddedKind::Zip,
+        EmbeddedKind::SevenZip,
+        EmbeddedKind::Rar,
+    ];
+}
+
+/// One embedded image or archive [`embedded_images`] found.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct EmbeddedImage {
+    /// What the header bytes say it is.
+    pub kind: EmbeddedKind,
+    /// The RVA of the magic in the mapped image.
+    pub rva: u32,
+    /// The bytes from the magic to the end of the resource leaf — a ceiling
+    /// on the embedded thing's size, not the size (nothing is parsed past
+    /// the magic).
+    pub len: u32,
+    /// The magic's offset inside the leaf's data.
+    pub offset_in_resource: u32,
+    /// The leaf's type.
+    pub resource_kind: ResourceId,
+    /// The leaf's name.
+    pub resource_name: ResourceId,
+    /// The leaf's language.
+    pub language: u16,
+}
+
+/// Every PE or archive header inside the resource data of `image`, sorted
+/// by RVA then kind — the dropper's payload, by header bytes only.
+///
+/// Every leaf's bytes are scanned with `memchr::memmem` for each of
+/// [`EmbeddedKind`]'s magics (an `MZ` counts only when `PE\0\0` sits at
+/// the `e_lfanew` it names, inside the leaf); leaves sharing one
+/// `(rva, size)` are scanned once, under the first leaf's identity in the
+/// directory's order. Under the `parallel` feature the leaves fan out over
+/// rayon and the result is sorted after the join. Refuses by name above
+/// [`crate::limits::MAX_EMBEDDED_IMAGE_SCAN_BYTES`] of data — before any
+/// work — and above [`crate::limits::MAX_EMBEDDED_IMAGES`] findings, where
+/// the scan **stops allocating at the cap plus one** (one budget shared by
+/// every leaf, so a leaf that is `PK\x03\x04` repeated 67 million times
+/// costs 4,097 findings, not 67 million — fix round 1, H1) and the
+/// refusal's `found` is that budget.
+pub fn embedded_images(
+    image: &PeImage,
+) -> std::result::Result<Vec<EmbeddedImage>, PeResourceDataError> {
+    let resources =
+        read_pe_resources(image).map_err(|error| PeResourceDataError::ResourceTree {
+            detail: format!("{error:#}"),
+        })?;
+    embedded_images_in(&resources, image)
+}
+
+/// [`embedded_images`] over an already-read tree.
+pub fn embedded_images_in(
+    resources: &[PeResource],
+    image: &PeImage,
+) -> std::result::Result<Vec<EmbeddedImage>, PeResourceDataError> {
+    let mut seen = BTreeSet::new();
+    let leaves: Vec<&PeResource> = resources
+        .iter()
+        .filter(|leaf| seen.insert((leaf.data_rva, leaf.size)))
+        .collect();
+    let bytes: u64 = leaves.iter().map(|leaf| u64::from(leaf.size)).sum();
+    let cap = crate::limits::MAX_EMBEDDED_IMAGE_SCAN_BYTES;
+    if bytes > cap {
+        return Err(PeResourceDataError::ScanTooLarge { bytes, cap });
+    }
+    let cap = crate::limits::MAX_EMBEDDED_IMAGES;
+    // The allocation budget every leaf draws from: `cap + 1` findings in
+    // all, so the refusal below can tell "over the cap" from "at it"
+    // without the scan having built the whole list first.
+    let budget = Budget::new(cap + 1);
+    let scan = |leaf: &PeResource| scan_leaf(leaf, leaf_bytes(image, leaf), &budget);
+    #[cfg(feature = "parallel")]
+    let mut found: Vec<EmbeddedImage> = {
+        use rayon::prelude::*;
+        leaves.par_iter().flat_map_iter(|leaf| scan(leaf)).collect()
+    };
+    #[cfg(not(feature = "parallel"))]
+    let mut found: Vec<EmbeddedImage> = leaves.iter().flat_map(|leaf| scan(leaf)).collect();
+    if found.len() > cap {
+        return Err(PeResourceDataError::TooManyEmbeddedImages {
+            found: found.len(),
+            cap,
+        });
+    }
+    found.sort_by_key(|a| (a.rva, a.kind));
+    Ok(found)
+}
+
+/// An allocation budget shared by every leaf of one scan: `take()` is
+/// `true` at most `limit` times in all, whichever threads ask.
+struct Budget {
+    taken: AtomicUsize,
+    limit: usize,
+}
+
+impl Budget {
+    fn new(limit: usize) -> Self {
+        Budget {
+            taken: AtomicUsize::new(0),
+            limit,
+        }
+    }
+
+    /// One unit of the budget, or `false` once it is spent.
+    fn take(&self) -> bool {
+        self.taken.fetch_add(1, Ordering::Relaxed) < self.limit
+    }
+}
+
+/// The findings in one leaf, in offset order, stopping when `budget` is
+/// spent — the leaf is then a prefix, and the caller refuses the whole
+/// scan by name.
+fn scan_leaf(leaf: &PeResource, data: &[u8], budget: &Budget) -> Vec<EmbeddedImage> {
+    let mut out = Vec::new();
+    'kinds: for kind in EmbeddedKind::ALL {
+        let finder = memchr::memmem::Finder::new(kind.magic());
+        for at in finder.find_iter(data) {
+            if kind == EmbeddedKind::Pe && !pe_signature_follows(&data[at..]) {
+                continue;
+            }
+            if !budget.take() {
+                break 'kinds;
+            }
+            let offset = u32::try_from(at).unwrap_or(u32::MAX);
+            out.push(EmbeddedImage {
+                kind,
+                rva: leaf.data_rva.saturating_add(offset),
+                len: leaf.size.saturating_sub(offset),
+                offset_in_resource: offset,
+                resource_kind: leaf.kind.clone(),
+                resource_name: leaf.name.clone(),
+                language: leaf.language,
+            });
+        }
+    }
+    out.sort_by_key(|a| (a.rva, a.kind));
+    out
+}
+
+/// Whether `candidate` (starting at an `MZ`) names an `e_lfanew` at `0x3c`
+/// whose four bytes, inside `candidate`, are `PE\0\0`.
+fn pe_signature_follows(candidate: &[u8]) -> bool {
+    let Some(field) = candidate.get(0x3c..0x40) else {
+        return false;
+    };
+    let e_lfanew = u32::from_le_bytes([field[0], field[1], field[2], field[3]]) as usize;
+    candidate
+        .get(e_lfanew..e_lfanew.saturating_add(4))
+        .is_some_and(|signature| signature == b"PE\0\0")
 }
 
 #[cfg(test)]

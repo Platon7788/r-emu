@@ -483,6 +483,46 @@ exec.execute_win32_function(..)                    // Win32 ABI (stdcall/fastcal
     8/8 signed samples, and `WinVerifyTrust` returns 0 for each.
   - Ceilings: `MAX_RICH_ENTRIES`, `MAX_RICH_HEADER_SCAN`,
     `MAX_DYNAMIC_RELOCATION_TABLE_SIZE` in `rdex::limits`.
+- **Anomalies, strings and resources (wave 6 T5, 2026-09-19 — your items
+  18, 16; the ledger has the rows):**
+  - `inspect.anomalies(file) -> Vec<Anomaly>` (and `read_pe_anomalies(file)
+    -> Result<Vec<Anomaly>>`): what is odd about the file, each finding
+    with the numbers that triggered it — `VirtualMuchLargerThanRaw`
+    (executable sections only, ratio above 2.0 or no raw data),
+    `WritableAndExecutable`, `PackerSectionName { family }` (the family is
+    **evidence** from a cited list — Hexacorn's or Detect It Easy's —
+    never a verdict; `.aaz*`/`.ncg*`/`.boot` are not attributed — no
+    source names them), `HighEntropy` (above 7.2 bits per byte, over the
+    bytes the loader copies), `EntryPointOutsideCode` (the same
+    page-rounded rule as `is_code_rva` and `PE0018`), `EntryPointZero`
+    (EXEs only),
+    `SectionsOverlap`, `HeadersTooSmallForSectionTable`,
+    `RichHeaderErasedOrForged`, `ManagedImage { il_only }`; every one has a
+    `code()` (`PE0020`..`PE0028`, `PE0004`, `PE0006`), a `section()`, a
+    `Display` sentence, and folds into `Diagnostics` as a `Note`.
+    `#[non_exhaustive]`: match with a wildcard; under `--features serde`
+    every variant round-trips through JSON (`ratio` is `null` for a
+    section with no raw data). Deterministic order (image-level, section
+    index, variant). The ten System32 samples report nothing; a 300 MiB
+    image scans in 33 ms on 16 threads, 102 ms on one. Your "dump/packer
+    mode" is a decision over this list, not something rdex makes for you.
+  - `string_table(&resources, &image) -> Result<Vec<(u16, String)>, _>` is
+    what `LoadStringW` returns on the emulated thread (every id once,
+    sorted; empty slots omitted — the host returns 0 for those and for
+    missing ids alike); `string_tables(..)` every block in every language
+    (an `RT_STRING` leaf named by a string is skipped, as Windows skips it,
+    and `string_tables_with_diagnostics` names it — `PE0029`);
+    `resource_entries_of_kind(&resources, &ResourceId::Id(RT_RCDATA))`
+    with sizes; `embedded_images(&image)` finds a PE (`MZ` + `PE\0\0` at
+    its `e_lfanew`) or a ZIP / 7z / RAR header inside any leaf, by header
+    bytes only — nothing is decompressed, `len` is a ceiling, and the scan
+    stops at `MAX_EMBEDDED_IMAGES + 1` findings and refuses. Held to
+    `LoadStringW` on 1,811 `.mui` files (163,433 strings). Note that an
+    inbox DLL's strings live in `System32\<lang>\<name>.mui`, not in the
+    DLL: its own tree has none, and the host serves them from the
+    companion — decode the companion under the thread's UI locale and you
+    get what the host's `LoadStringW` returns (measured end to end on
+    `winhttp.dll` block 7).
 
 ### 1.5 The engine directly (`remu64::Engine`)
 

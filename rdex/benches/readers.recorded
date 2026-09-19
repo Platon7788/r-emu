@@ -41,21 +41,28 @@
 # taken on a different day.
 
 host: Intel Core i7-11700, 8 cores / 16 threads, 2.50 GHz base, Windows 11 Pro 26200, quiet (no agent, no build)
-measured: 2026-09-19, wave 6 task 0 (the commit this file is part of), rustc 1.98.1 (48a229cea 2026-09-01), criterion 0.8.2
-note: ntdll.dll 2,522,008 bytes (2,516 export names, 5,680 .pdata entries, 9 relocation blocks); combase.dll 3,703,736 bytes (545 imports, 74 relocation blocks, 1 attribute certificate); shell32.dll.mun 18,164,736 bytes (2,946 resource leaves — the inbox shell32.dll keeps 4, its resources live in the .mun since 19H1); uiautomationcore.dll 4,300,800 bytes (448 type descriptors)
+measured: 2026-09-19, wave 6 task 5 (the commit this file is part of; the whole file re-taken in one run), rustc 1.98.1 (48a229cea 2026-09-01), criterion 0.8.2
+note: ntdll.dll 2,522,008 bytes (2,516 export names, 5,680 .pdata entries, 9 relocation blocks); combase.dll 3,703,736 bytes (545 imports, 74 relocation blocks, 1 attribute certificate); shell32.dll.mun 18,164,736 bytes (2,946 resource leaves — the inbox shell32.dll keeps 4, its resources live in the .mun since 19H1, and its string tables in the language .mui: none in the .mun, 456 blocks in ru-RU\shell32.dll.mui, 503,296 bytes); uiautomationcore.dll 4,300,800 bytes (448 type descriptors); the 300 MiB image is `benches/readers.rs::three_hundred_mib` — three 100 MiB sections of SplitMix64 bytes, entropy 8.0 each, so every byte is read
+note: task 0's record (2026-09-19, same host, same toolchain) is within 10% on every line that existed then; the `anomalies` group is new. `read_pe_anomalies 300 MiB` is the entropy pass over 300 MiB of raw section bytes on 16 threads (`parallel`, default): 32.7 ms, 9.0 GiB/s — the D4 amendment's budget line.
+note: fix round 1 (later the same day, host no longer quiet — `anomalies/read_pe_anomalies ntdll` re-measured 723.58 us against the 557.11 us below in the same session, a 1.3x host factor): single-threaded (`--no-default-features`, `cargo bench -p rdex --no-default-features --bench readers -- "read_pe_anomalies 300 MiB"`) **102.17 ms, 2.87 GiB/s**, beside 42.32 ms for the rayon shape in the same session — the fan-out is worth 2.4x on 300 MiB on this 8-core part, and the 1.08 s figure earlier reports quoted was a debug build. The fixture is built once per bench process (`three_hundred_mib`, a `OnceLock`).
 
-absolute: load/PeImage::load ntdll                          456.39 us   (5.15 GiB/s)
-absolute: load/PeImage::load combase                        647.59 us   (5.33 GiB/s)
-absolute: load/PeImage::load_at combase (relocated)         709.36 us   (4.86 GiB/s)
-absolute: directories/read_pe_exports ntdll                 886.60 us   (2,516 names)
-absolute: directories/read_pe_imports combase                69.290 us   (545 imports)
-absolute: directories/read_pe_exception_directory ntdll       5.729 us   (5,680 entries)
-absolute: directories/read_pe_load_config combase            19.622 ns
-absolute: directories/read_pe_resources shell32.dll.mun     905.61 us   (2,946 leaves)
-absolute: directories/read_pe_debug_directory combase         4.721 us
-absolute: directories/relocation_blocks combase              28.330 us   (74 blocks)
-absolute: directories/read_pe_certificates combase           55.068 ns   (1 entry)
-absolute: demangle/scan type descriptors uiautomationcore   129.00 us   (448 found; 3.47 M/s counts the descriptors, the bytes scanned are 4.3 MB)
-absolute: demangle/msvc demangle every descriptor           354.65 us   (448 names; 1.26 M names/s)
-absolute: demangle/rust demangle one v0 name                  1.589 us
-absolute: demangle/itanium demangle one name                912.73 ns
+absolute: load/PeImage::load ntdll                          461.32 us   (5.09 GiB/s)
+absolute: load/PeImage::load combase                        637.61 us   (5.41 GiB/s)
+absolute: load/PeImage::load_at combase (relocated)         718.51 us   (4.80 GiB/s)
+absolute: directories/read_pe_exports ntdll                 848.06 us   (2,516 names)
+absolute: directories/read_pe_imports combase                66.570 us   (545 imports)
+absolute: directories/read_pe_exception_directory ntdll       5.539 us   (5,680 entries)
+absolute: directories/read_pe_load_config combase            20.805 ns
+absolute: directories/read_pe_resources shell32.dll.mun     823.51 us   (2,946 leaves)
+absolute: directories/read_pe_debug_directory combase         4.343 us
+absolute: directories/relocation_blocks combase              25.623 us   (74 blocks)
+absolute: directories/read_pe_certificates combase           51.716 ns   (1 entry)
+absolute: demangle/scan type descriptors uiautomationcore   128.15 us   (448 found; 3.50 M/s counts the descriptors, the bytes scanned are 4.3 MB)
+absolute: demangle/msvc demangle every descriptor           346.82 us   (448 names; 1.29 M names/s)
+absolute: demangle/rust demangle one v0 name                  1.501 us
+absolute: demangle/itanium demangle one name                876.77 ns
+absolute: anomalies/read_pe_anomalies 300 MiB                32.690 ms   (8.96 GiB/s; 3 HighEntropy findings; the budget line)
+absolute: anomalies/read_pe_anomalies ntdll                 557.11 us   (4.22 GiB/s; no finding)
+absolute: anomalies/read_pe_anomalies combase               997.70 us   (3.46 GiB/s; no finding)
+absolute: anomalies/embedded_images shell32.dll.mun           1.591 ms   (10.6 GiB/s over the leaves' bytes; nothing found)
+absolute: anomalies/string_tables shell32.dll.mui             1.384 ms   (456 blocks decoded, 329 K blocks/s; ru-RU, the language directory this host has it in)

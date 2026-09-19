@@ -61,6 +61,15 @@
 //!    `"#16"` read as the id 16) and the failure codes of every call, both
 //!    sides after a `SetLastError(0)`.
 //!
+//! 4. **The string tables** (wave 6 task 5, item 16). `RT_STRING` blocks
+//!    decoded by `rdex::pe_resources::string_table_with` against
+//!    `LoadStringW` — every id of every block of every `.mui` under
+//!    `System32\en-US`, `ru-RU` and `de-DE` mapped as an image resource
+//!    (the strings of an inbox DLL live there since 19H1), unit for unit,
+//!    and the four reference modules really loaded, where every block the
+//!    host serves from its MUI companion — outside the module — is counted
+//!    and named by the rule above rather than compared.
+//!
 //! # Host requirements
 //!
 //! **Windows on x86-64.** `RDEX_REQUIRE_PE_RESOURCES_ORACLE=1` turns the skip
@@ -241,6 +250,12 @@ mod oracle {
             pub fn GetThreadUILanguage() -> u16;
             pub fn SetThreadUILanguage(language: u16) -> u16;
             pub fn GetUserDefaultUILanguage() -> u16;
+            pub fn LCIDToLocaleName(locale: u32, name: *mut u16, name_len: i32, flags: u32) -> i32;
+        }
+
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            pub fn LoadStringW(module: Handle, id: u32, buffer: *mut u16, max: i32) -> i32;
         }
     }
 
@@ -1592,6 +1607,369 @@ mod oracle {
 
         eprintln!(
             "pe_resources oracle (names and codes): {agreed} string-name lookups, null-handle calls and directory-less lookups agreed with the host on the reader and the shim"
+        );
+    }
+    // -----------------------------------------------------------------------
+    // 4. `RT_STRING` against `LoadStringW` — wave 6 task 5 (item 16)
+    // -----------------------------------------------------------------------
+
+    /// `LoadStringW(module, id, &mut pointer, 0)`: the pointer form, which
+    /// hands back the string's address inside the mapped resource and its
+    /// length in UTF-16 units — the string itself, not a copy, so what is
+    /// compared is the host's bytes. `None` when the host returns 0, which
+    /// it does both for an id no block has and for an empty slot (the
+    /// reason the reader omits empty slots).
+    fn host_load_string(module: win32::Handle, id: u16) -> Option<(u64, String)> {
+        let mut pointer: *const u16 = core::ptr::null();
+        // SAFETY: the pointer form is documented (`cchBufferMax == 0`); the
+        // module is mapped for the life of the handle; the length the host
+        // returns is the length of the units it points at.
+        let length = unsafe {
+            win32::LoadStringW(
+                module,
+                u32::from(id),
+                (&mut pointer as *mut *const u16).cast::<u16>(),
+                0,
+            )
+        };
+        if length <= 0 || pointer.is_null() {
+            return None;
+        }
+        // SAFETY: `length` units at `pointer`, inside the host's mapping.
+        let units = unsafe { std::slice::from_raw_parts(pointer, length as usize) };
+        Some((pointer as u64, String::from_utf16_lossy(units)))
+    }
+
+    /// Every `.mui` under `System32\<language>` for the languages this
+    /// host may carry, sorted — the string tables the inbox DLLs' strings
+    /// actually live in. Every file, no bound: the whole leg is ten
+    /// seconds on 1,811 files (fix round 1, L4 — the bound went).
+    fn mui_files() -> Vec<PathBuf> {
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+        let mut paths = Vec::new();
+        for language in ["en-US", "ru-RU", "de-DE"] {
+            let Ok(entries) = std::fs::read_dir(Path::new(&root).join("System32").join(language))
+            else {
+                continue;
+            };
+            let mut here: Vec<PathBuf> = entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("mui"))
+                })
+                .collect();
+            here.sort();
+            paths.extend(here);
+        }
+        paths
+    }
+
+    /// The locale name (`ru-RU`) of a `LANGID`, through the host's own
+    /// `LCIDToLocaleName`, or `None` when the host has no name for it.
+    fn locale_name(language: u16) -> Option<String> {
+        let mut buffer = [0u16; 85];
+        // SAFETY: the buffer is 85 units, `LOCALE_NAME_MAX_LENGTH`, and its
+        // length is passed.
+        let written =
+            unsafe { win32::LCIDToLocaleName(u32::from(language), buffer.as_mut_ptr(), 85, 0) };
+        if written <= 1 {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&buffer[..(written as usize) - 1]))
+    }
+
+    /// The `.mui` companions the host may serve `name`'s strings from,
+    /// under the thread's and the user's UI language, decoded with the
+    /// host's language pair — `(path, id -> text)` for each that exists.
+    fn companion_tables(
+        name: &str,
+        languages: ResourceLanguages,
+    ) -> Vec<(PathBuf, std::collections::BTreeMap<u16, String>)> {
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+        let mut out = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for language in [languages.thread, languages.user] {
+            let Some(locale) = locale_name(language) else {
+                continue;
+            };
+            if !seen.insert(locale.clone()) {
+                continue;
+            }
+            let path = Path::new(&root)
+                .join("System32")
+                .join(&locale)
+                .join(format!("{name}.mui"));
+            let Ok(file) = std::fs::read(&path) else {
+                continue;
+            };
+            let image = PeImage::load(&file)
+                .unwrap_or_else(|error| panic!("{}: {error:#}", path.display()));
+            let resources = read_pe_resources(&image)
+                .unwrap_or_else(|error| panic!("{}: {error:#}", path.display()));
+            let table = rdex::pe_resources::string_table_with(&resources, &image, languages)
+                .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            out.push((path, table.into_iter().collect()));
+        }
+        out
+    }
+
+    /// **The string tables against `LoadStringW`.** Two legs:
+    ///
+    /// 1. Every `.mui` under `System32\en-US`, `ru-RU` and `de-DE` (the
+    ///    languages this host carries; 1,811 files mapped, 19,830 blocks,
+    ///    163,433 strings measured 2026-09-19), mapped by the host as an
+    ///    image resource. For every
+    ///    block the reader decodes, all sixteen ids are asked of
+    ///    `LoadStringW` on that mapping: a decoded string must be the
+    ///    host's, unit for unit, and an omitted slot must be a 0 from the
+    ///    host. For blocks 1 to 64 the reader does not have, the host must
+    ///    return 0 for every id. The reader is handed the host's own
+    ///    `(thread, user)` language pair so a block present in two
+    ///    languages resolves to the leaf the host resolves to.
+    /// 2. The four reference modules **really loaded**: `LoadStringW` on
+    ///    the loaded module for the ids of blocks 1 to 64. Since 19H1 an
+    ///    inbox DLL's strings live in its `.mui` companion, so the host
+    ///    serves them from **outside** the module and the file's own tree
+    ///    has none — the wave-4 rule: a block the host serves from outside
+    ///    the module is counted and named, not compared; a block served
+    ///    from inside must equal the reader's. Measured: every string the
+    ///    host returns on this leg is a MUI redirect — and since fix round
+    ///    1 (L5) each redirected block is held to rdex's decode of the
+    ///    companion `.mui` under the thread's or the user's UI locale
+    ///    (`LCIDToLocaleName`), which is the guest's whole `LoadStringW`
+    ///    path on an inbox DLL; a block no companion carries is a named
+    ///    skip.
+    ///
+    /// Rule 3 for the id arithmetic: an id computed as `block * 16 + slot`
+    /// (one block off) is red on the first block of the first file —
+    /// `LoadStringW` returns another block's string, or nothing.
+    #[test]
+    fn every_string_of_every_block_is_what_load_string_returns() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let languages = host_languages();
+
+        // Leg 1: the MUI files.
+        let mut files = 0usize;
+        let mut blocks = 0usize;
+        let mut strings = 0usize;
+        let mut empties = 0usize;
+        let mut absent_blocks = 0usize;
+        let mut refused: Vec<String> = Vec::new();
+        for path in mui_files() {
+            let Ok(file) = std::fs::read(&path) else {
+                continue;
+            };
+            let Ok(image) = PeImage::load(&file) else {
+                continue;
+            };
+            let resources = match read_pe_resources(&image) {
+                Ok(resources) => resources,
+                Err(error) => {
+                    refused.push(format!("{}: {error:#}", path.display()));
+                    continue;
+                }
+            };
+            let tables = match rdex::pe_resources::string_tables(&resources, &image) {
+                Ok(tables) => tables,
+                Err(error) => {
+                    refused.push(format!("{}: {error}", path.display()));
+                    continue;
+                }
+            };
+            let table = rdex::pe_resources::string_table_with(&resources, &image, languages)
+                .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            let ours: std::collections::BTreeMap<u16, String> = table.into_iter().collect();
+            let present: std::collections::BTreeSet<u16> = tables.iter().map(|t| t.block).collect();
+            let host = HostFile::map(&path, &file);
+            let name = path.display();
+            for &block in &present {
+                let first = (block - 1) * 16;
+                for slot in 0..16u16 {
+                    let id = first + slot;
+                    let theirs = host_load_string(host.handle, id);
+                    match (ours.get(&id), theirs) {
+                        (Some(text), Some((at, host_text))) => {
+                            assert_eq!(
+                                text, &host_text,
+                                "{name}: string {id} (block {block}, slot {slot}) differs from LoadStringW"
+                            );
+                            assert!(
+                                at >= host.view,
+                                "{name}: LoadStringW pointed outside the mapping for id {id}"
+                            );
+                            strings += 1;
+                        }
+                        (None, None) => empties += 1,
+                        (Some(text), None) => panic!(
+                            "{name}: the reader decodes string {id} (block {block}, slot {slot}) as {text:?}, LoadStringW returns nothing"
+                        ),
+                        (None, Some((_, host_text))) => panic!(
+                            "{name}: LoadStringW returns {host_text:?} for id {id} (block {block}, slot {slot}), the reader has no string there"
+                        ),
+                    }
+                }
+                blocks += 1;
+            }
+            for block in 1..=STRING_BLOCKS {
+                if present.contains(&block) {
+                    continue;
+                }
+                let first = (block - 1) * 16;
+                for slot in 0..16u16 {
+                    let id = first + slot;
+                    assert!(
+                        host_load_string(host.handle, id).is_none(),
+                        "{name}: LoadStringW returns a string for id {id} of block {block}, which the reader's tree does not have"
+                    );
+                }
+                absent_blocks += 1;
+            }
+            files += 1;
+        }
+        assert!(
+            refused.is_empty(),
+            "the reader refused a shipped .mui (full result or named refusal, and a shipped file is the former):\n  {}",
+            refused.join("\n  ")
+        );
+
+        // Leg 2: the loaded reference modules and the MUI redirect rule —
+        // and, since fix round 1 (L5), the redirected strings held to
+        // rdex's decode of the companion `.mui` the host serves them
+        // from: `LoadStringW(module, id)` on the really loaded module
+        // against `string_table_with(host languages)` over
+        // `System32\<thread or user UI locale>\<name>.mui`. That is the
+        // whole path a guest's `LoadStringW` on an inbox DLL takes, end to
+        // end. A block no companion carries is a named skip.
+        let mut redirected: Vec<String> = Vec::new();
+        let mut redirected_compared = 0usize;
+        let mut redirected_unmatched: Vec<String> = Vec::new();
+        let mut compared_inside = 0usize;
+        let mut modules = 0usize;
+        for (path, name) in REFERENCE_MODULES {
+            let (image, resources) = file_resources(path);
+            let module = host_module(name);
+            let base = module as u64;
+            let size = image.size_of_image();
+            let table = rdex::pe_resources::string_table_with(&resources, &image, languages)
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let companions = companion_tables(name, languages);
+            let ours: std::collections::BTreeMap<u16, String> = table.into_iter().collect();
+            let mut own_blocks = 0usize;
+            for block in 1..=STRING_BLOCKS {
+                let where_from = host_find(
+                    module,
+                    base,
+                    size,
+                    int_resource(RT_STRING),
+                    int_resource(block),
+                    None,
+                );
+                let first = (block - 1) * 16;
+                match where_from {
+                    Answer::Outside(at) => {
+                        let served: Vec<(u16, String)> = (0..16u16)
+                            .filter_map(|slot| {
+                                host_load_string(module, first + slot)
+                                    .map(|(_, text)| (first + slot, text))
+                            })
+                            .collect();
+                        // The companion that carries this block, if any.
+                        let companion = companions.iter().find(|(_, table)| {
+                            (0..16u16).any(|slot| table.contains_key(&(first + slot)))
+                        });
+                        match companion {
+                            Some((companion_path, ours)) => {
+                                for slot in 0..16u16 {
+                                    let id = first + slot;
+                                    let theirs =
+                                        served.iter().find(|(i, _)| *i == id).map(|(_, t)| t);
+                                    assert_eq!(
+                                        ours.get(&id),
+                                        theirs,
+                                        "{name}: string {id} (block {block}) served from the MUI differs from rdex's decode of {}",
+                                        companion_path.display()
+                                    );
+                                    redirected_compared += 1;
+                                }
+                                redirected.push(format!(
+                                    "{name} RT_STRING block {block} served from {at:#x}, outside [{base:#x}, {:#x}): {} strings equal to rdex's decode of {}",
+                                    base + size,
+                                    served.len(),
+                                    companion_path.display()
+                                ));
+                            }
+                            None => {
+                                redirected_unmatched.push(format!(
+                                    "{name} RT_STRING block {block} served from {at:#x}: {} strings, and no companion under the thread's or the user's UI locale carries block {block} — not compared",
+                                    served.len()
+                                ));
+                            }
+                        }
+                    }
+                    Answer::Entry(_) => {
+                        own_blocks += 1;
+                        for slot in 0..16u16 {
+                            let id = first + slot;
+                            let theirs = host_load_string(module, id).map(|(_, text)| text);
+                            assert_eq!(
+                                ours.get(&id),
+                                theirs.as_ref(),
+                                "{name}: string {id} differs from LoadStringW on the loaded module"
+                            );
+                            compared_inside += 1;
+                        }
+                    }
+                    Answer::Missing(_) => {
+                        for slot in 0..16u16 {
+                            let id = first + slot;
+                            assert!(
+                                !ours.contains_key(&id),
+                                "{name}: the reader has string {id}, the host has no block {block}"
+                            );
+                            assert!(
+                                host_load_string(module, id).is_none(),
+                                "{name}: LoadStringW returns a string for id {id} with no block {block} anywhere"
+                            );
+                        }
+                    }
+                }
+            }
+            // The file's own tree and the host agree on how many blocks
+            // the module itself carries.
+            let file_blocks = rdex::pe_resources::string_tables(&resources, &image)
+                .unwrap()
+                .iter()
+                .map(|t| t.block)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len();
+            assert_eq!(
+                file_blocks, own_blocks,
+                "{name}: the file's tree has {file_blocks} string blocks, the host finds {own_blocks} inside the module"
+            );
+            modules += 1;
+        }
+
+        assert_eq!(modules, REFERENCE_MODULES.len());
+        // Measured 2026-09-19 on this host (en-US 287 files, ru-RU 1,524):
+        // 1,811 files, 19,830 blocks, 163,433 strings. The floor is what
+        // `en-US` alone carries (287 files, 4,336 blocks, 41,652 strings),
+        // so a host with one language directory still meets it and one
+        // with none is red.
+        assert!(
+            files >= 250 && strings >= 40_000,
+            "only {files} .mui files and {strings} strings were compared with LoadStringW"
+        );
+        eprintln!(
+            "pe_resources oracle (LoadStringW): {files} .mui files, {blocks} RT_STRING blocks, {strings} strings equal to LoadStringW's unit for unit, {empties} empty slots 0 on both sides, {absent_blocks} absent blocks 0 on the host for every id; {modules} loaded reference modules, {compared_inside} ids compared inside the module, {} MUI-redirected blocks compared end to end through the companion ({redirected_compared} ids), {} redirected blocks with no companion (named, not compared):\n  {}\n  {}",
+            redirected.len(),
+            redirected_unmatched.len(),
+            redirected.join("\n  "),
+            redirected_unmatched.join("\n  ")
         );
     }
 }

@@ -50,6 +50,13 @@ struct Step {
     args: &'static [&'static str],
     /// Environment overlaid on the child, on top of the inherited environment.
     env: &'static [(&'static str, &'static str)],
+    /// Further `cargo` invocations the step makes after `args` succeeds,
+    /// under the same `env`, each of which must succeed for the step to
+    /// pass — for a step that proves one thing in two commands (the
+    /// feature-configuration step lints the no-rayon shape *and* runs the
+    /// test that pins its output equal to the rayon shape's; wave 6 task
+    /// 5, fix round 1, L9). Printed after `&&` in the step's line.
+    then: &'static [&'static [&'static str]],
 }
 
 /// The strict-mode variable of every oracle in the workspace, in one place.
@@ -384,6 +391,7 @@ const GATE: &[Step] = &[
         proves: "the tree is formatted",
         args: &["fmt", "--all", "--check"],
         env: &[],
+        then: &[],
     },
     Step {
         name: "clippy",
@@ -397,6 +405,7 @@ const GATE: &[Step] = &[
             "warnings",
         ],
         env: &[],
+        then: &[],
     },
     // The one feature configuration in this workspace that the other steps do
     // not build, and therefore the one that would rot.
@@ -415,9 +424,16 @@ const GATE: &[Step] = &[
     // "serde")]` derive that stopped compiling would otherwise be found by
     // the first consumer to turn it on. One step, both configurations that
     // would otherwise rot: no `pdb`, no `rayon`, `serde` on.
+    //
+    // Wave 6 task 5 (fix round 1, L9): the same shape is then *run*, not
+    // only linted — `tests/pe_anomalies_test.rs` pins the anomaly list's
+    // order equal under rayon and without it, and the serde round trip of
+    // every `Anomaly` variant, and both pins are only ever exercised in
+    // this configuration. Until then the serial-shape pin was a claim the
+    // gate never checked; now the step's line ends `&& cargo test …`.
     Step {
         name: "clippy-no-pdb",
-        proves: "rdex still builds and lints clean without its optional dependencies (no pdb, no rayon) and with the serde feature on",
+        proves: "rdex still builds and lints clean without its optional dependencies (no pdb, no rayon) and with the serde feature on, and its no-rayon output pins pass",
         args: &[
             "clippy",
             "-p",
@@ -431,6 +447,16 @@ const GATE: &[Step] = &[
             "warnings",
         ],
         env: &[],
+        then: &[&[
+            "test",
+            "-p",
+            "rdex",
+            "--no-default-features",
+            "--features",
+            "serde",
+            "--test",
+            "pe_anomalies_test",
+        ]],
     },
     Step {
         name: "test",
@@ -444,6 +470,7 @@ const GATE: &[Step] = &[
         // anyway.
         args: &["test", "--workspace", "--no-fail-fast"],
         env: ORACLE_STRICT_ENV,
+        then: &[],
     },
     // Wave 6, task 0 (audit decision D6): the VectRE contract is checked by
     // a tool, not by grep. `cargo semver-checks` compares the public API of
@@ -464,6 +491,7 @@ const GATE: &[Step] = &[
         proves: "the public API of rdex and remu64 did not break against the baseline commit, or every commit that moved the baseline declared the break",
         args: &["semver-checks", "check-release"],
         env: &[],
+        then: &[],
     },
 ];
 
@@ -2378,6 +2406,10 @@ fn describe(step: &Step) -> String {
     }
     line.push_str("cargo ");
     line.push_str(&step.args.join(" "));
+    for then in step.then {
+        line.push_str(" && cargo ");
+        line.push_str(&then.join(" "));
+    }
     line
 }
 
@@ -4011,6 +4043,38 @@ fn run_gate() -> ExitCode {
             );
         }
 
+        // The step's follow-up commands, same env, each must pass. A
+        // follow-up that cannot launch is folded into the same failure as
+        // one that fails: cargo *did* launch for this step's first command,
+        // so this is not the "could not launch cargo at all" case.
+        for then in step.then {
+            let mut command = Command::new(&cargo);
+            command.args(*then);
+            for (key, value) in step.env {
+                command.env(key, value);
+            }
+            let then_line = format!("cargo {}", then.join(" "));
+            eprintln!("$ {then_line}");
+            let outcome = command.status();
+            let passed = outcome.as_ref().is_ok_and(|status| status.success());
+            if !passed {
+                let why = match outcome {
+                    Ok(status) => format!("exited with {}", status.code().unwrap_or(1)),
+                    Err(err) => format!("could not launch: {err}"),
+                };
+                return fail(
+                    step.name,
+                    &format!(
+                        "`{then_line}` {why}.\nThis step proves: {}.\nRe-run it \
+                         on its own to see the failure in isolation.{}",
+                        step.proves,
+                        tree_attribution(&workspace, before)
+                    ),
+                    1,
+                );
+            }
+        }
+
         eprintln!(
             "-- {} ok in {:.1}s --",
             step.name,
@@ -4286,6 +4350,42 @@ mod tests {
             .position(|a| *a == "--features")
             .map(|at| step.args[at + 1]);
         assert_eq!(features, Some("serde"), "{:?}", step.args);
+    }
+
+    /// Fix round 1 of wave 6 task 5 (L9): the feature step does not only
+    /// lint the no-rayon shape, it runs the test binary whose pins are only
+    /// meaningful in that shape — the anomaly list's order equal with and
+    /// without rayon, and the serde round trip — so "pinned both ways" is
+    /// something the gate checks rather than something a report says.
+    #[test]
+    fn the_feature_step_runs_the_no_rayon_output_pins_after_linting() {
+        let step = step("clippy-no-pdb");
+        assert_eq!(step.then.len(), 1, "{:?}", step.then);
+        let then = step.then[0];
+        assert_eq!(then[0], "test");
+        assert!(then.contains(&"--no-default-features"), "{then:?}");
+        let features = then
+            .iter()
+            .position(|a| *a == "--features")
+            .map(|at| then[at + 1]);
+        assert_eq!(features, Some("serde"), "{then:?}");
+        let binary = then
+            .iter()
+            .position(|a| *a == "--test")
+            .map(|at| then[at + 1]);
+        assert_eq!(binary, Some("pe_anomalies_test"), "{then:?}");
+        assert!(
+            describe(step).ends_with(
+                " && cargo test -p rdex --no-default-features --features serde --test pe_anomalies_test"
+            ),
+            "{}",
+            describe(step)
+        );
+        // No other step has a follow-up: this is the one step that proves
+        // one thing in two commands.
+        for other in GATE.iter().filter(|s| s.name != "clippy-no-pdb") {
+            assert!(other.then.is_empty(), "{} has a follow-up", other.name);
+        }
     }
 
     // -----------------------------------------------------------------

@@ -8,6 +8,7 @@ use object::LittleEndian as LE;
 use object::pe;
 use object::read::pe::{ImageNtHeaders, ImageOptionalHeader};
 
+use crate::pe_anomalies::Anomaly;
 use crate::pe_clr::ClrHeader;
 use crate::pe_dvrt::DynamicRelocationTable;
 use crate::pe_identity::DigestAlgorithm;
@@ -204,6 +205,26 @@ impl PeInspect {
     /// that could disagree with the first.
     pub fn imphash(&self, image: &PeImage) -> Result<Option<[u8; 16]>> {
         crate::pe_identity::imphash(image)
+    }
+
+    /// What is odd about the file, in one call —
+    /// [`crate::pe_anomalies::read_pe_anomalies`] (wave 6 task 5, item 18):
+    /// packed or protected sections by their numbers, W+X, packer names,
+    /// entropy, the entry point, overlaps, a `SizeOfHeaders` that ends
+    /// before the section table, a Rich header erased or forged, a .NET
+    /// image. Deterministic order: image-level findings first, then by
+    /// section-table index, then by variant (`pe_anomalies`' module doc).
+    ///
+    /// `file` is the bytes [`from_bytes`](Self::from_bytes) parsed — the
+    /// same file-taking shape as every other reader on this probe, because
+    /// `PeInspect` keeps no copy of the file. On those bytes the scan cannot
+    /// refuse (the two parse the same headers), which is why there is no
+    /// `Result` here. Bytes that are not a PE this crate can describe — a
+    /// caller's mistake, not a property of the image — give an empty list;
+    /// [`read_pe_anomalies`](crate::pe_anomalies::read_pe_anomalies) is the
+    /// door that says why.
+    pub fn anomalies(&self, file: &[u8]) -> Vec<Anomaly> {
+        crate::pe_anomalies::read_pe_anomalies_typed(file).unwrap_or_default()
     }
 }
 

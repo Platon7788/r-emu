@@ -124,6 +124,13 @@ cc = "1.4.7"
 criterion = { version = "0.8.2", default-features = false, features = [
     "cargo_bench_support",
 ] }
+# Wave 6 task 5, fix round 1 (M1): `tests/pe_anomalies_test.rs` round-trips
+# every `Anomaly` variant through JSON under `--features serde`, the shape
+# a consumer's cache reads back (`from_slice` on an owned buffer needs
+# `DeserializeOwned`, which a `&'static str` field silently breaks). Already
+# in the lock through criterion; the latest stable on crates.io the day it
+# was added (`cargo search serde_json`, 2026-09-19: 1.0.151).
+serde_json = "1.0.151"
 
 # Wave 6 (D4): the reader benchmarks. Criterion needs `harness = false`;
 # `benches/readers.recorded` beside it carries the dated absolutes and says in

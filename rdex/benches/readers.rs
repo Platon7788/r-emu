@@ -23,6 +23,7 @@ use std::hint::black_box;
 use std::time::Duration;
 
 use criterion::{Criterion, criterion_group, criterion_main};
+use rdex::pe_anomalies::read_pe_anomalies;
 use rdex::pe_certificates::read_pe_certificates;
 use rdex::pe_debug::read_pe_debug_directory;
 use rdex::pe_exception::read_pe_exception_directory;
@@ -31,7 +32,12 @@ use rdex::pe_image::PeImage;
 use rdex::pe_imports::read_pe_imports;
 use rdex::pe_load_config::read_pe_load_config;
 use rdex::pe_relocations::relocation_blocks;
-use rdex::pe_resources::read_pe_resources;
+use rdex::pe_resources::{embedded_images, read_pe_resources, string_tables};
+
+/// The test fixture builder, for the 300 MiB image no shipped file
+/// provides. `dead_code` is allowed inside it.
+#[path = "../tests/pe_fixture/mod.rs"]
+mod pe_fixture;
 
 /// The images, and why each (counts measured 2026-09-19 on Windows 11
 /// 26200): `ntdll` for the largest export table of the reference set (2,516
@@ -45,6 +51,14 @@ const NTDLL: &str = "C:\\Windows\\System32\\ntdll.dll";
 const COMBASE: &str = "C:\\Windows\\System32\\combase.dll";
 const SHELL32_MUN: &str = "C:\\Windows\\SystemResources\\shell32.dll.mun";
 const UIAUTOMATION: &str = "C:\\Windows\\System32\\uiautomationcore.dll";
+/// `shell32.dll`'s string tables live in its language MUI, not in the
+/// `.mun` (which has 2,946 leaves and no `RT_STRING`): the first of these
+/// the host has is the `string_tables` input (456 blocks in `ru-RU`'s,
+/// measured 2026-09-19).
+const SHELL32_MUI: &[&str] = &[
+    "C:\\Windows\\System32\\en-US\\shell32.dll.mui",
+    "C:\\Windows\\System32\\ru-RU\\shell32.dll.mui",
+];
 
 fn file(path: &str) -> Option<Vec<u8>> {
     match std::fs::read(path) {
@@ -172,6 +186,103 @@ fn demangle(c: &mut Criterion) {
     group.finish();
 }
 
+/// Wave 6 task 5: `PeInspect::anomalies` (item 18) and the resource
+/// readers (item 16). The 300 MiB image is three 100 MiB sections of
+/// seeded pseudo-random bytes — the entropy pass has to read every byte,
+/// which is the cost the D4 amendment asks to see measured; the shipped
+/// images give the ordinary case.
+fn anomalies(c: &mut Criterion) {
+    let Some(ntdll) = file(NTDLL) else { return };
+    let Some(combase) = file(COMBASE) else { return };
+    let Some(shell32) = file(SHELL32_MUN) else {
+        return;
+    };
+    let Some(mui) = SHELL32_MUI.iter().find_map(|path| file(path)) else {
+        return;
+    };
+    let big = three_hundred_mib();
+    let shell32_image = PeImage::load(&shell32).expect("shell32.dll.mun loads");
+    let mui_image = PeImage::load(&mui).expect("shell32.dll.mui loads");
+    let mui_resources = read_pe_resources(&mui_image).expect("resources");
+    let blocks = string_tables(&mui_resources, &mui_image)
+        .expect("decodes")
+        .len();
+
+    let mut group = c.benchmark_group("anomalies");
+    group.throughput(criterion::Throughput::Bytes(big.len() as u64));
+    group.bench_function("read_pe_anomalies 300 MiB", |b| {
+        b.iter(|| read_pe_anomalies(black_box(big)).expect("parses"))
+    });
+    group.throughput(criterion::Throughput::Bytes(ntdll.len() as u64));
+    group.bench_function("read_pe_anomalies ntdll", |b| {
+        b.iter(|| read_pe_anomalies(black_box(&ntdll)).expect("parses"))
+    });
+    group.throughput(criterion::Throughput::Bytes(combase.len() as u64));
+    group.bench_function("read_pe_anomalies combase", |b| {
+        b.iter(|| read_pe_anomalies(black_box(&combase)).expect("parses"))
+    });
+    group.throughput(criterion::Throughput::Bytes(shell32.len() as u64));
+    group.bench_function("embedded_images shell32.dll.mun", |b| {
+        b.iter(|| embedded_images(black_box(&shell32_image)).expect("scans"))
+    });
+    group.throughput(criterion::Throughput::Elements(blocks as u64));
+    group.bench_function("string_tables shell32.dll.mui", |b| {
+        b.iter(|| string_tables(black_box(&mui_resources), &mui_image).expect("decodes"))
+    });
+    group.finish();
+}
+
+/// SplitMix64 bytes, the same generator `tests/pe_anomalies_test.rs`
+/// seeds its entropy fixtures with.
+fn splitmix_bytes(seed: u64, n: usize) -> Vec<u8> {
+    let mut state = seed;
+    (0..n)
+        .map(|_| {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            (z ^ (z >> 31)) as u8
+        })
+        .collect()
+}
+
+/// A PE whose three sections hold 300 MiB of raw bytes and whose
+/// `SizeOfImage` covers them — built **once per bench process** (fix
+/// round 1, L10): about a second of SplitMix64 and, while the builder
+/// copies the sections into the file, 600 MB resident; after that the
+/// 300 MB file alone, shared by every group that asks.
+fn three_hundred_mib() -> &'static [u8] {
+    static BIG: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    BIG.get_or_init(build_three_hundred_mib)
+}
+
+fn build_three_hundred_mib() -> Vec<u8> {
+    use pe_fixture::{
+        Fixture, IMAGE_SCN_CNT_CODE, IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_EXECUTE,
+        IMAGE_SCN_MEM_READ, SECTION_ALIGNMENT, Section, TEXT_RVA,
+    };
+    const SECTION: usize = 100 << 20;
+    let mut fixture = Fixture::x64();
+    fixture.entry_point = TEXT_RVA;
+    for index in 0..3u32 {
+        let name: &'static str = ["big0", "big1", "big2"][index as usize];
+        let characteristics = if index == 0 {
+            IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ
+        } else {
+            IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ
+        };
+        fixture = fixture.section(Section::new(
+            name,
+            TEXT_RVA + index * (SECTION as u32),
+            characteristics,
+            splitmix_bytes(0x300 + u64::from(index), SECTION),
+        ));
+    }
+    let size_of_image = (TEXT_RVA + 3 * SECTION as u32).next_multiple_of(SECTION_ALIGNMENT);
+    fixture.size_of_image(size_of_image).build()
+}
+
 fn configure() -> Criterion {
     Criterion::default()
         .warm_up_time(Duration::from_secs(1))
@@ -182,6 +293,6 @@ fn configure() -> Criterion {
 criterion_group! {
     name = readers;
     config = configure();
-    targets = load, directories, demangle
+    targets = load, directories, demangle, anomalies
 }
 criterion_main!(readers);

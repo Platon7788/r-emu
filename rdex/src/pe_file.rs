@@ -47,6 +47,13 @@ pub(crate) const DIRECTORY_SECURITY: usize = pe::IMAGE_DIRECTORY_ENTRY_SECURITY;
 /// One section header's four numbers, as the file states them.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SectionRange {
+    /// `Name`, the eight bytes as the table holds them (wave 6 task 5: the
+    /// anomaly scan matches packer prefixes against it and names sections
+    /// by it; a name that is all NULs is a section with no name).
+    pub name: [u8; 8],
+    /// `Characteristics` (wave 6 task 5: `IMAGE_SCN_MEM_*` for the W+X and
+    /// entry-point rules).
+    pub characteristics: u32,
     /// `VirtualAddress`.
     pub rva: u32,
     /// `VirtualSize`.
@@ -63,6 +70,18 @@ impl SectionRange {
     pub fn raw_end(&self) -> Option<u32> {
         self.raw_offset.checked_add(self.raw_size)
     }
+
+    /// The name as text: the eight bytes up to the first NUL, lossily
+    /// decoded, with surrounding whitespace trimmed. A name is NUL-padded
+    /// and nothing after a NUL is part of it (`aegisty.bin` in the corpus
+    /// has a section named three spaces, a NUL and four spaces: its name
+    /// is empty).
+    pub fn name_text(&self) -> String {
+        let end = self.name.iter().position(|&b| b == 0).unwrap_or(8);
+        String::from_utf8_lossy(&self.name[..end])
+            .trim()
+            .to_string()
+    }
 }
 
 /// The header facts of a PE file, parsed once from its bytes.
@@ -74,10 +93,20 @@ pub(crate) struct FileView<'a> {
     pub is_64_bit: bool,
     /// `IMAGE_FILE_HEADER.Characteristics`.
     pub file_characteristics: u16,
+    /// `e_lfanew`: the file offset of `PE\0\0`.
+    pub nt_headers_offset: u32,
+    /// `IMAGE_FILE_HEADER.SizeOfOptionalHeader`, as the header states it.
+    pub size_of_optional_header: u16,
     /// The file offset of the optional header's first byte (`Magic`).
     pub optional_header_offset: usize,
+    /// `AddressOfEntryPoint`.
+    pub entry_point_rva: u32,
     /// `SizeOfHeaders`.
     pub size_of_headers: u32,
+    /// `SectionAlignment` (wave 6 task 5: the anomaly scan rounds a
+    /// section's extent to it, as the loader does, before asking whether
+    /// two sections overlap).
+    pub section_alignment: u32,
     /// `DllCharacteristics`.
     pub dll_characteristics: u16,
     /// `CheckSum`, as the header states it.
@@ -139,6 +168,8 @@ impl<'a> FileView<'a> {
         let sections = section_table
             .iter()
             .map(|header| SectionRange {
+                name: header.name,
+                characteristics: header.characteristics.get(LE).0,
                 rva: header.virtual_address.get(LE),
                 virtual_size: header.virtual_size.get(LE),
                 raw_offset: header.pointer_to_raw_data.get(LE),
@@ -149,8 +180,12 @@ impl<'a> FileView<'a> {
             file,
             is_64_bit,
             file_characteristics: file_header.characteristics.get(LE).0,
+            nt_headers_offset,
+            size_of_optional_header: file_header.size_of_optional_header.get(LE),
             optional_header_offset,
+            entry_point_rva: optional.address_of_entry_point(),
             size_of_headers: optional.size_of_headers(),
+            section_alignment: optional.section_alignment(),
             dll_characteristics: optional.dll_characteristics().0,
             checksum: optional.check_sum(),
             directories: directories

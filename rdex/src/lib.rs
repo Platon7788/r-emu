@@ -59,6 +59,9 @@ pub mod pe_identity;
 pub mod pe_provenance;
 pub mod pe_rich;
 pub mod pe_security;
+// Wave 6 task 5: anomalies (item 18); strings and resources land in
+// `pe_resources`.
+pub mod pe_anomalies;
 
 pub use address_space::{
     AddressSpaceLayout, Band, MAX_USER_ADDRESS_32, MAX_USER_ADDRESS_64, SHARED_USER_DATA_32,
@@ -158,6 +161,16 @@ pub use pe_image::{
 pub use pe_provenance::PeProvenanceError;
 pub use pe_rich::{RichEntry, RichHeader, read_rich_header, rich_hash};
 pub use pe_security::{SecurityFeatures, security_features, security_features_typed};
+// Wave 6 task 5: anomalies, strings and resources.
+pub use pe_anomalies::{
+    Anomaly, ENTROPY_THRESHOLD, PACKER_SECTION_NAMES, VIRTUAL_TO_RAW_RATIO, packer_family,
+    read_pe_anomalies, read_pe_anomalies_typed, shannon_entropy,
+};
+pub use pe_resources::{
+    EmbeddedImage, EmbeddedKind, PeResourceDataError, RT_BITMAP, RT_RCDATA, RT_STRING, StringTable,
+    embedded_images, embedded_images_in, resource_entries_of_kind, string_table, string_table_with,
+    string_table_with_diagnostics, string_tables, string_tables_with_diagnostics,
+};
 
 use anyhow::Result;
 use minidump::MmapMinidump;

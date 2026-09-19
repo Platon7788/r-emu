@@ -39,9 +39,9 @@
 //! | `PE0001` | `relocations-malformed` | Refused | [`PeLoadError::MalformedRelocations`] — a block or entry `LdrRelocateImageWithBias` would refuse or fault on, found on a rebase |
 //! | `PE0002` | `directory-past-image` | Refused / Degraded | [`PeLoadError::DirectoryPastImage`]; under `Lenient` the directory is dropped whole, `data_directory(i)` answers `None`, and this names it |
 //! | `PE0003` | `section-past-image` | Refused | [`PeLoadError::SectionPastImage`] — never lenient: a section is address space, not a directory |
-//! | `PE0004` | `sections-overlap` | Refused | [`PeLoadError::SectionsOverlap`] |
+//! | `PE0004` | `sections-overlap` | Refused / Note | [`PeLoadError::SectionsOverlap`]; as a `Note`, `Anomaly::SectionsOverlap` from `PeInspect::anomalies` (wave 6 task 5) — the loader refuses on the first pair it meets in RVA order (each section against the previous), the scan names every section that overlaps any earlier one, so a table the loader refuses for one pair can carry several notes |
 //! | `PE0005` | `image-too-large` | Refused | [`PeLoadError::ImageTooLarge`] against [`crate::limits::MAX_IMAGE_SIZE`] |
-//! | `PE0006` | `managed-image` | Refused | [`PeLoadError::ManagedImage`] — under both policies; item 8 gives .NET a reader, not a load |
+//! | `PE0006` | `managed-image` | Refused / Note | [`PeLoadError::ManagedImage`] — under both policies; item 8 gives .NET a reader, not a load; as a `Note`, `Anomaly::ManagedImage` from `PeInspect::anomalies` (wave 6 task 5) |
 //! | `PE0007` | `not-pe` | Refused | [`PeLoadError::NotPe`] |
 //! | `PE0008` | `file-truncated` | Refused / Degraded | [`PeLoadError::TruncatedFile`]; under `MapWhatIsThere` the bytes the file holds are mapped, the rest is zero, and this names the section and the missing count |
 //! | `PE0009` | `not-relocatable` | Refused | [`PeLoadError::NotRelocatable`] — a base other than the preferred one was asked for and the image cannot move: no relocation directory, `RELOCS_STRIPPED`, or `LoadOptions::relocate` is `false` |
@@ -55,6 +55,32 @@
 //! | `PE0017` | `import-size-ignored` | Note | the import or delay-import directory declares a `Size` that would run past the image; Windows and `read_pe_imports` walk those two by RVA alone and never read the size, so under [`DirectoryPolicy::Lenient`] the slot is kept and the size named (fix round 1, M2) |
 //! | `PE0018` | `seed-outside-code` | Degraded | a function seed the image names — a `GuardCFFunctionTable`, EH-continuation, long-jump or SafeSEH entry, a TLS callback, the entry point, a scope-table funclet — lies outside every executable section (an address-taken IAT entry: outside the image); `crate::pe_seeds::entry_points_with_diagnostics` drops the seed and names it (wave 6 task 2, item 9) |
 //! | `PE0019` | `guard-table-declaration-inconsistent` | Note | the load config declares a Guard table the loader would not gate on — a count with a zero table VA, a table whose `IMAGE_GUARD_*_PRESENT` flag is clear — or a `FID_XFG` entry whose eight hash bytes lie outside the function's section; the seed list is complete (the flagged entry is kept without a hash) and the inconsistency is named (wave 6 task 2 fix round 1, L1/L2) |
+//! | `PE0020` | `virtual-size-far-above-raw` | Note | [`Anomaly::VirtualMuchLargerThanRaw`] — an executable section whose `VirtualSize` is more than `VIRTUAL_TO_RAW_RATIO` times its `SizeOfRawData`, or has no raw data: the target of an unpacker (wave 6 task 5, item 18) |
+//! | `PE0021` | `writable-and-executable` | Note | [`Anomaly::WritableAndExecutable`] — `IMAGE_SCN_MEM_WRITE` and `IMAGE_SCN_MEM_EXECUTE` on one section |
+//! | `PE0022` | `packer-section-name` | Note | [`Anomaly::PackerSectionName`] — a section name `PACKER_SECTION_NAMES` attributes to a packer; the family is evidence, not a verdict |
+//! | `PE0023` | `high-entropy` | Note | [`Anomaly::HighEntropy`] — a section's raw bytes above `ENTROPY_THRESHOLD` (7.2 bits per byte): random or compressed |
+//! | `PE0024` | `entry-point-outside-code` | Note | [`Anomaly::EntryPointOutsideCode`] — `AddressOfEntryPoint` in no executable section |
+//! | `PE0025` | `entry-point-zero` | Note | [`Anomaly::EntryPointZero`] — `AddressOfEntryPoint` zero on an image that is not a DLL |
+//! | `PE0026` | `headers-too-small-for-section-table` | Note | [`Anomaly::HeadersTooSmallForSectionTable`] — `SizeOfHeaders` ends before the section table does |
+//! | `PE0027` | `rich-header-erased-or-forged` | Note | [`Anomaly::RichHeaderErasedOrForged`] — the Rich key does not verify, or the slot at `0x80` is a hole of zeros |
+//! | `PE0028` | `imports-destroyed` | Note | [`Anomaly::ImportsDestroyed`] — **issued here, raised by nobody yet**: wave 6 task 7 (imports out of a dump) fills the numbers |
+//! | `PE0029` | `string-block-named` | Note | an `RT_STRING` leaf named by a string rather than a block number: no `LoadStringW` id reaches it and Windows never reads it, so `string_tables_with_diagnostics` / `string_table_with_diagnostics` skip it and name it, and the numbered blocks are the result (wave 6 task 5 fix round 1, L8) |
+//!
+//! Two of the anomaly scan's findings have a code already: `PE0004`
+//! (`sections-overlap`) and `PE0006` (`managed-image`) are what
+//! `PeImage::load` *refuses* on, and `PeInspect::anomalies` reports the
+//! same fact as a `Note` — one code per fact, so both lines now list `Note`
+//! among their severities (wave 6 task 5).
+//!
+//! [`Anomaly::VirtualMuchLargerThanRaw`]: crate::pe_anomalies::Anomaly::VirtualMuchLargerThanRaw
+//! [`Anomaly::WritableAndExecutable`]: crate::pe_anomalies::Anomaly::WritableAndExecutable
+//! [`Anomaly::PackerSectionName`]: crate::pe_anomalies::Anomaly::PackerSectionName
+//! [`Anomaly::HighEntropy`]: crate::pe_anomalies::Anomaly::HighEntropy
+//! [`Anomaly::EntryPointOutsideCode`]: crate::pe_anomalies::Anomaly::EntryPointOutsideCode
+//! [`Anomaly::EntryPointZero`]: crate::pe_anomalies::Anomaly::EntryPointZero
+//! [`Anomaly::HeadersTooSmallForSectionTable`]: crate::pe_anomalies::Anomaly::HeadersTooSmallForSectionTable
+//! [`Anomaly::RichHeaderErasedOrForged`]: crate::pe_anomalies::Anomaly::RichHeaderErasedOrForged
+//! [`Anomaly::ImportsDestroyed`]: crate::pe_anomalies::Anomaly::ImportsDestroyed
 //!
 //! # The conversion route — decided here, followed by every later task
 //!
@@ -429,6 +455,26 @@ pub const IMPORT_SIZE_IGNORED: &str = "PE0017";
 pub const SEED_OUTSIDE_CODE: &str = "PE0018";
 /// `PE0019`.
 pub const GUARD_TABLE_DECLARATION_INCONSISTENT: &str = "PE0019";
+/// `PE0020`.
+pub const VIRTUAL_SIZE_FAR_ABOVE_RAW: &str = "PE0020";
+/// `PE0021`.
+pub const WRITABLE_AND_EXECUTABLE: &str = "PE0021";
+/// `PE0022`.
+pub const PACKER_SECTION_NAME: &str = "PE0022";
+/// `PE0023`.
+pub const HIGH_ENTROPY: &str = "PE0023";
+/// `PE0024`.
+pub const ENTRY_POINT_OUTSIDE_CODE: &str = "PE0024";
+/// `PE0025`.
+pub const ENTRY_POINT_ZERO: &str = "PE0025";
+/// `PE0026`.
+pub const HEADERS_TOO_SMALL_FOR_SECTION_TABLE: &str = "PE0026";
+/// `PE0027`.
+pub const RICH_HEADER_ERASED_OR_FORGED: &str = "PE0027";
+/// `PE0028`.
+pub const IMPORTS_DESTROYED: &str = "PE0028";
+/// `PE0029`.
+pub const STRING_BLOCK_NAMED: &str = "PE0029";
 
 /// The `PE0xxx` table, in code order — the module doc's table as data, so a
 /// test can hold the two to each other and a consumer can list what a code
@@ -452,7 +498,7 @@ pub const REGISTRY: &[CodeEntry] = &[
     CodeEntry {
         code: SECTIONS_OVERLAP,
         name: "sections-overlap",
-        severities: &[Severity::Refused],
+        severities: &[Severity::Refused, Severity::Note],
     },
     CodeEntry {
         code: IMAGE_TOO_LARGE,
@@ -462,7 +508,7 @@ pub const REGISTRY: &[CodeEntry] = &[
     CodeEntry {
         code: MANAGED_IMAGE,
         name: "managed-image",
-        severities: &[Severity::Refused],
+        severities: &[Severity::Refused, Severity::Note],
     },
     CodeEntry {
         code: NOT_PE,
@@ -527,6 +573,56 @@ pub const REGISTRY: &[CodeEntry] = &[
     CodeEntry {
         code: GUARD_TABLE_DECLARATION_INCONSISTENT,
         name: "guard-table-declaration-inconsistent",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: VIRTUAL_SIZE_FAR_ABOVE_RAW,
+        name: "virtual-size-far-above-raw",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: WRITABLE_AND_EXECUTABLE,
+        name: "writable-and-executable",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: PACKER_SECTION_NAME,
+        name: "packer-section-name",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: HIGH_ENTROPY,
+        name: "high-entropy",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: ENTRY_POINT_OUTSIDE_CODE,
+        name: "entry-point-outside-code",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: ENTRY_POINT_ZERO,
+        name: "entry-point-zero",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: HEADERS_TOO_SMALL_FOR_SECTION_TABLE,
+        name: "headers-too-small-for-section-table",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: RICH_HEADER_ERASED_OR_FORGED,
+        name: "rich-header-erased-or-forged",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: IMPORTS_DESTROYED,
+        name: "imports-destroyed",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: STRING_BLOCK_NAMED,
+        name: "string-block-named",
         severities: &[Severity::Note],
     },
 ];
