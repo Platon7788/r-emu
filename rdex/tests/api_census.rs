@@ -780,10 +780,12 @@ const POPULATION_FLOOR: usize = 185;
 /// (2026-09-19: `pe_seeds_test`, `pe_seeds_host_oracle`); **51** since wave 6
 /// task 4, merged the same day (2026-09-19: `pe_provenance_test`,
 /// `pe_provenance_host_oracle` — each task measured 49 alone, the union is
-/// what main runs); the number is the
+/// what main runs); **52** since the blind fixtures for type recovery
+/// (2026-09-19: `blind_fixtures_selfcheck`, the review protocol's seat 2,
+/// written before any scanner exists); the number is the
 /// printout's "measured by re-running N sibling test binaries" in the same
 /// change, and the two numbers are meant to be read together.
-const BINARY_FLOOR: usize = 51;
+const BINARY_FLOOR: usize = 52;
 
 /// The ceiling on registered APIs that **no** counted test binary calls.
 ///
