@@ -35,6 +35,8 @@
 //! bounds rules, same error shape, an absent directory is an empty `Vec` and a
 //! present but malformed one is an error rather than a silent empty.
 
+use core::fmt;
+
 use anyhow::{Context, Result, bail};
 use object::pe;
 use remu64::memory::MemoryTrait;
@@ -43,6 +45,155 @@ use crate::pe_image::{PeImage, directory_slot, mapped_headers};
 
 /// `sizeof(RUNTIME_FUNCTION)` on x64: three `u32` RVAs.
 const RUNTIME_FUNCTION_SIZE: usize = 12;
+
+/// Why an exception directory (the `.pdata` table) was refused — one variant
+/// per refusal the two table readers make (wave 6 task 1, VectRE item 4; the
+/// conversion route is `crate::diagnostics`'s). `Display` is the sentence the
+/// `anyhow` door printed before, substring for substring. The `UNWIND_INFO`
+/// decoder ([`read_unwind_info`]) and [`chain_parent`] keep their `anyhow`
+/// errors: they are per-entry readers the unwinder drives, not the
+/// directory readers the consumer's `Image::diagnostics()` quotes.
+///
+/// `image` is how the reader names what it read: `this image` for a
+/// [`PeImage`], `the module mapped at 0x…` for guest memory.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PeExceptionError {
+    /// The headers of a module in guest memory could not be read as a PE's,
+    /// or its directory slot could not be read — [`mapped_headers`]'s
+    /// sentence.
+    Headers {
+        /// The sentence.
+        reason: String,
+    },
+    /// The directory's size is not a whole number of 12-byte entries.
+    NotWholeEntries {
+        /// The directory's RVA.
+        rva: u32,
+        /// Its declared size.
+        size: u32,
+        /// 12.
+        entry_size: u32,
+    },
+    /// `rva + size` overflows a 32-bit RVA.
+    OverflowsRva {
+        /// Which image.
+        image: String,
+        /// The directory's RVA.
+        rva: u32,
+        /// Its size.
+        size: u32,
+    },
+    /// The directory ends past `SizeOfImage`.
+    OutsideImage {
+        /// Which image.
+        image: String,
+        /// The directory's RVA.
+        rva: u32,
+        /// Its size.
+        size: u32,
+        /// `SizeOfImage`.
+        size_of_image: u32,
+    },
+    /// The directory's size is above [`MAX_EXCEPTION_DIRECTORY_SIZE`] (the
+    /// memory reader's allocation cap).
+    AboveCeiling {
+        /// Which image.
+        image: String,
+        /// The declared size.
+        size: u32,
+        /// [`MAX_EXCEPTION_DIRECTORY_SIZE`].
+        cap: u32,
+    },
+    /// `base + rva` overflows a 64-bit address.
+    RvaAboveBase {
+        /// The module's base.
+        base: u64,
+        /// The directory's RVA.
+        rva: u32,
+    },
+    /// The memory does not hold the directory — pages a dump did not capture.
+    Unreadable {
+        /// The module's base.
+        base: u64,
+        /// The directory's RVA.
+        rva: u32,
+        /// Its size.
+        size: u32,
+        /// `base + rva`.
+        address: u64,
+        /// The memory's own sentence.
+        reason: String,
+    },
+    /// The table is not sorted by `BeginAddress`, so it cannot be
+    /// binary-searched.
+    NotSorted {
+        /// The directory's RVA.
+        rva: u32,
+        /// The first entry whose `begin` is not above the previous one's.
+        first_unsorted: usize,
+        /// That entry's `begin`.
+        begin: u32,
+        /// The previous entry's `begin`.
+        previous_begin: u32,
+    },
+}
+
+impl fmt::Display for PeExceptionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PeExceptionError::Headers { reason } => f.write_str(reason),
+            PeExceptionError::NotWholeEntries { rva, size, .. } => write!(
+                f,
+                "this image's exception directory at RVA {rva:#x} declares size {size:#x}, which is not a multiple of the 12-byte RUNTIME_FUNCTION"
+            ),
+            PeExceptionError::OverflowsRva { image, rva, size } => write!(
+                f,
+                "the exception directory of {image} declares RVA {rva:#x} and size {size:#x}, which overflow a 32-bit RVA"
+            ),
+            PeExceptionError::OutsideImage {
+                image,
+                rva,
+                size,
+                size_of_image,
+            } => write!(
+                f,
+                "the exception directory of {image} declares RVA {rva:#x} and size {size:#x}, ending at RVA {:#x} past the image's SizeOfImage {size_of_image:#x}",
+                u64::from(*rva) + u64::from(*size)
+            ),
+            PeExceptionError::AboveCeiling { image, size, cap } => write!(
+                f,
+                "the exception directory of {image} declares size {size:#x}, above the {cap:#x} this reader will allocate for (pe_exception::MAX_EXCEPTION_DIRECTORY_SIZE)"
+            ),
+            PeExceptionError::RvaAboveBase { base, rva } => write!(
+                f,
+                "the exception directory of the module mapped at {base:#x} is at RVA {rva:#x}, which does not fit above the base"
+            ),
+            PeExceptionError::Unreadable {
+                base,
+                rva,
+                size,
+                address,
+                reason,
+            } => write!(
+                f,
+                "reading the exception directory of the module mapped at {base:#x}: RVA {rva:#x}, {size:#x} bytes at {address:#x}: {reason}"
+            ),
+            PeExceptionError::NotSorted {
+                rva,
+                first_unsorted,
+                begin,
+                previous_begin,
+            } => write!(
+                f,
+                "this image's exception directory at RVA {rva:#x} is not sorted by BeginAddress: entry {first_unsorted} begins at RVA {begin:#x}, not after entry {}'s {previous_begin:#x}. RtlLookupFunctionEntry binary-searches this table, so an unsorted one cannot be looked up, only refused",
+                first_unsorted.saturating_sub(1)
+            ),
+        }
+    }
+}
+
+impl std::error::Error for PeExceptionError {}
 
 /// One `RUNTIME_FUNCTION` of the x64 `.pdata` table: RVAs, as the file stores them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,6 +235,14 @@ impl PeRuntimeFunction {
 /// here, naming the first out-of-order index, so that the lookup can never
 /// return a wrong entry from a table it was never allowed to see.
 pub fn read_pe_exception_directory(image: &PeImage) -> Result<Vec<PeRuntimeFunction>> {
+    read_pe_exception_directory_typed(image).map_err(anyhow::Error::from)
+}
+
+/// [`read_pe_exception_directory`] with its refusal typed — the
+/// implementation the `anyhow` door wraps (wave 6 task 1).
+pub fn read_pe_exception_directory_typed(
+    image: &PeImage,
+) -> std::result::Result<Vec<PeRuntimeFunction>, PeExceptionError> {
     if !image.is_64_bit() {
         return Ok(Vec::new());
     }
@@ -94,21 +253,25 @@ pub fn read_pe_exception_directory(image: &PeImage) -> Result<Vec<PeRuntimeFunct
     };
     check_directory_size(directory_rva, directory_size)?;
 
-    let start = directory_rva as usize;
-    let end = start.checked_add(directory_size as usize).ok_or_else(|| {
-        anyhow::anyhow!(
-            "exception directory size {directory_size:#x} at RVA {directory_rva:#x} overflows"
-        )
-    })?;
     let bytes = image.image();
-    if end > bytes.len() {
-        bail!(
-            "exception directory at RVA {directory_rva:#x} size {directory_size:#x} runs past the mapped image ({} bytes)",
-            bytes.len()
-        );
+    let size_of_image = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+    let end = directory_rva
+        .checked_add(directory_size)
+        .ok_or(PeExceptionError::OverflowsRva {
+            image: "this image".to_string(),
+            rva: directory_rva,
+            size: directory_size,
+        })?;
+    if end > size_of_image {
+        return Err(PeExceptionError::OutsideImage {
+            image: "this image".to_string(),
+            rva: directory_rva,
+            size: directory_size,
+            size_of_image,
+        });
     }
 
-    decode_table(&bytes[start..end], directory_rva)
+    decode_table(&bytes[directory_rva as usize..end as usize], directory_rva)
 }
 
 /// The `IMAGE_DIRECTORY_ENTRY_EXCEPTION` slot of a module **mapped in guest
@@ -143,12 +306,26 @@ pub fn mapped_exception_directory(
     memory: &dyn MemoryTrait,
     base: u64,
 ) -> Result<Option<(u32, u32)>> {
-    let headers = mapped_headers(memory, base)?;
+    mapped_exception_directory_typed(memory, base).map_err(anyhow::Error::from)
+}
+
+/// [`mapped_exception_directory`] with its refusal typed.
+pub fn mapped_exception_directory_typed(
+    memory: &dyn MemoryTrait,
+    base: u64,
+) -> std::result::Result<Option<(u32, u32)>, PeExceptionError> {
+    let headers = mapped_headers(memory, base).map_err(|error| PeExceptionError::Headers {
+        reason: format!("{error:#}"),
+    })?;
     if !headers.is_64_bit {
         return Ok(None);
     }
     let Some((rva, size)) =
-        directory_slot(memory, base, &headers, pe::IMAGE_DIRECTORY_ENTRY_EXCEPTION)?
+        directory_slot(memory, base, &headers, pe::IMAGE_DIRECTORY_ENTRY_EXCEPTION).map_err(
+            |error| PeExceptionError::Headers {
+                reason: format!("{error:#}"),
+            },
+        )?
     else {
         return Ok(None);
     };
@@ -164,15 +341,20 @@ pub fn mapped_exception_directory(
     // the allocator does when it cannot honour one. `SizeOfImage` itself was
     // bounded to `MAX_IMAGE_SIZE` by `mapped_headers`.
     let size_of_image = headers.size_of_image;
-    let end = rva.checked_add(size).ok_or_else(|| {
-        anyhow::anyhow!(
-            "the exception directory of the module mapped at {base:#x} declares RVA {rva:#x} and size {size:#x}, which overflow a 32-bit RVA"
-        )
-    })?;
+    let end = rva
+        .checked_add(size)
+        .ok_or(PeExceptionError::OverflowsRva {
+            image: format!("the module mapped at {base:#x}"),
+            rva,
+            size,
+        })?;
     if end > size_of_image {
-        bail!(
-            "the exception directory of the module mapped at {base:#x} declares RVA {rva:#x} and size {size:#x}, ending at RVA {end:#x} past the image's SizeOfImage {size_of_image:#x}"
-        );
+        return Err(PeExceptionError::OutsideImage {
+            image: format!("the module mapped at {base:#x}"),
+            rva,
+            size,
+            size_of_image,
+        });
     }
     Ok(Some((rva, size)))
 }
@@ -197,7 +379,15 @@ pub fn read_pe_exception_directory_from_memory(
     memory: &dyn MemoryTrait,
     base: u64,
 ) -> Result<Vec<PeRuntimeFunction>> {
-    let Some(directory) = mapped_exception_directory(memory, base)? else {
+    read_pe_exception_directory_from_memory_typed(memory, base).map_err(anyhow::Error::from)
+}
+
+/// [`read_pe_exception_directory_from_memory`] with its refusal typed.
+pub fn read_pe_exception_directory_from_memory_typed(
+    memory: &dyn MemoryTrait,
+    base: u64,
+) -> std::result::Result<Vec<PeRuntimeFunction>, PeExceptionError> {
+    let Some(directory) = mapped_exception_directory_typed(memory, base)? else {
         return Ok(Vec::new());
     };
     read_mapped_table(memory, base, directory)
@@ -217,34 +407,46 @@ pub(crate) fn read_mapped_table(
     memory: &dyn MemoryTrait,
     base: u64,
     (directory_rva, directory_size): (u32, u32),
-) -> Result<Vec<PeRuntimeFunction>> {
+) -> std::result::Result<Vec<PeRuntimeFunction>, PeExceptionError> {
     check_directory_size(directory_rva, directory_size)?;
     if directory_size > MAX_EXCEPTION_DIRECTORY_SIZE {
-        bail!(
-            "the exception directory of the module mapped at {base:#x} declares size {directory_size:#x}, above the {MAX_EXCEPTION_DIRECTORY_SIZE:#x} this reader will allocate for (pe_exception::MAX_EXCEPTION_DIRECTORY_SIZE)"
-        );
+        return Err(PeExceptionError::AboveCeiling {
+            image: format!("the module mapped at {base:#x}"),
+            size: directory_size,
+            cap: MAX_EXCEPTION_DIRECTORY_SIZE,
+        });
     }
 
-    let start = base.checked_add(u64::from(directory_rva)).ok_or_else(|| {
-        anyhow::anyhow!(
-            "the exception directory of the module mapped at {base:#x} is at RVA {directory_rva:#x}, which does not fit above the base"
-        )
-    })?;
+    let start =
+        base.checked_add(u64::from(directory_rva))
+            .ok_or(PeExceptionError::RvaAboveBase {
+                base,
+                rva: directory_rva,
+            })?;
     let mut bytes = vec![0u8; directory_size as usize];
-    memory.read(start, &mut bytes).with_context(|| {
-        format!(
-            "reading the exception directory of the module mapped at {base:#x}: RVA {directory_rva:#x}, {directory_size:#x} bytes at {start:#x}"
-        )
-    })?;
+    memory
+        .read(start, &mut bytes)
+        .map_err(|error| PeExceptionError::Unreadable {
+            base,
+            rva: directory_rva,
+            size: directory_size,
+            address: start,
+            reason: error.to_string(),
+        })?;
     decode_table(&bytes, directory_rva)
 }
 
 /// The size rule both readers share: a directory is a whole number of entries.
-fn check_directory_size(directory_rva: u32, directory_size: u32) -> Result<()> {
+fn check_directory_size(
+    directory_rva: u32,
+    directory_size: u32,
+) -> std::result::Result<(), PeExceptionError> {
     if !(directory_size as usize).is_multiple_of(RUNTIME_FUNCTION_SIZE) {
-        bail!(
-            "this image's exception directory at RVA {directory_rva:#x} declares size {directory_size:#x}, which is not a multiple of the 12-byte RUNTIME_FUNCTION"
-        );
+        return Err(PeExceptionError::NotWholeEntries {
+            rva: directory_rva,
+            size: directory_size,
+            entry_size: RUNTIME_FUNCTION_SIZE as u32,
+        });
     }
     Ok(())
 }
@@ -255,7 +457,10 @@ fn check_directory_size(directory_rva: u32, directory_size: u32) -> Result<()> {
 ///
 /// `bytes.len()` is a multiple of the entry size by [`check_directory_size`],
 /// so the remainder `as_chunks` returns is empty by construction.
-fn decode_table(bytes: &[u8], directory_rva: u32) -> Result<Vec<PeRuntimeFunction>> {
+fn decode_table(
+    bytes: &[u8],
+    directory_rva: u32,
+) -> std::result::Result<Vec<PeRuntimeFunction>, PeExceptionError> {
     let table: Vec<PeRuntimeFunction> = bytes
         .as_chunks::<RUNTIME_FUNCTION_SIZE>()
         .0
@@ -266,12 +471,12 @@ fn decode_table(bytes: &[u8], directory_rva: u32) -> Result<Vec<PeRuntimeFunctio
     if let Some(index) =
         (1..table.len()).find(|&index| table[index].begin <= table[index - 1].begin)
     {
-        bail!(
-            "this image's exception directory at RVA {directory_rva:#x} is not sorted by BeginAddress: entry {index} begins at RVA {:#x}, not after entry {}'s {:#x}. RtlLookupFunctionEntry binary-searches this table, so an unsorted one cannot be looked up, only refused",
-            table[index].begin,
-            index - 1,
-            table[index - 1].begin
-        );
+        return Err(PeExceptionError::NotSorted {
+            rva: directory_rva,
+            first_unsorted: index,
+            begin: table[index].begin,
+            previous_begin: table[index - 1].begin,
+        });
     }
 
     Ok(table)
@@ -833,6 +1038,20 @@ pub(crate) fn resolve_indirect(
 mod tests {
     use super::*;
     use crate::pe_image::{DOS_MAGIC, PE_SIGNATURE, PE32_MAGIC, PE32PLUS_MAGIC};
+
+    /// The enum is public and its variants constructible: a consumer-built
+    /// `NotSorted { first_unsorted: 0, .. }` must print, not overflow (fix
+    /// round 1, L3).
+    #[test]
+    fn a_not_sorted_at_index_zero_still_displays() {
+        let error = PeExceptionError::NotSorted {
+            rva: 0x4000,
+            first_unsorted: 0,
+            begin: 1,
+            previous_begin: 2,
+        };
+        assert!(error.to_string().contains("entry 0 begins"), "{error}");
+    }
 
     fn entry(begin: u32, end: u32) -> PeRuntimeFunction {
         PeRuntimeFunction {

@@ -1558,13 +1558,13 @@ fn a_landing_left_from_a_previous_run_is_refused_by_name() {
         .unwrap()
         .state_mut()
         .exceptions
-        .landing = Some(Landing {
-        depth: 0,
-        context: GuestContext {
-            flags: 0x0010_000b,
-            registers: rdex::ThreadContext::new_x64(0, 0),
-        },
-    });
+        .__plant_landing_for_tests(Landing {
+            depth: 0,
+            context: GuestContext {
+                flags: 0x0010_000b,
+                registers: rdex::ThreadContext::new_x64(0, 0),
+            },
+        });
 
     let body = assemble(|a| {
         a.mov(eax, 0x1234u32)?;
@@ -1578,13 +1578,12 @@ fn a_landing_left_from_a_previous_run_is_refused_by_name() {
         "a stale landing must be refused by name, but the error said: {error}"
     );
     assert!(
-        executor
+        !executor
             .windows_environment()
             .unwrap()
             .state()
             .exceptions
-            .landing
-            .is_none(),
+            .has_pending_landing(),
         "and taken, so the next run starts clean"
     );
     assert_eq!(run(&mut executor, &body).unwrap(), 0x1234);
@@ -1615,13 +1614,15 @@ fn a_landing_for_a_depth_above_the_run_is_refused_in_that_run() {
             |call: &mut ApiCall<'_>| {
                 let mut registers = rdex::ThreadContext::new_x64(0, 0);
                 registers.rip = 0xdead_0000;
-                call.state_mut().exceptions.landing = Some(Landing {
-                    depth: 1,
-                    context: GuestContext {
-                        flags: 0x0010_000b,
-                        registers,
-                    },
-                });
+                call.state_mut()
+                    .exceptions
+                    .__plant_landing_for_tests(Landing {
+                        depth: 1,
+                        context: GuestContext {
+                            flags: 0x0010_000b,
+                            registers,
+                        },
+                    });
                 call.engine().emu_stop();
                 Ok(0)
             },
@@ -1646,13 +1647,12 @@ fn a_landing_for_a_depth_above_the_run_is_refused_in_that_run() {
         "a landing labelled above the run must be refused in that run, naming the depths, but the error said: {error}"
     );
     assert!(
-        executor
+        !executor
             .windows_environment()
             .unwrap()
             .state()
             .exceptions
-            .landing
-            .is_none(),
+            .has_pending_landing(),
         "and taken, so the next run starts clean"
     );
     let ok = assemble(|a| {

@@ -295,6 +295,76 @@ exec.execute_win32_function(..)                    // Win32 ABI (stdcall/fastcal
     and their verdicts pinned; `pe_image_host_oracle.rs` compares the same corpus
     byte for byte with the host's mapping (1,006 files on 2026-09-18);
     `pe_parsers_never_panic.rs` drives both parsers with `proptest`.
+- **Typed refusals, lenient loading, one diagnostics model (wave 6 T1,
+  2026-09-19 — your items 3, 4, 28; the ledger has the full rows):**
+  - `PeImage::load_lenient(file) -> Result<(PeImage, Diagnostics), PeLoadError>`
+    and `PeImage::load_with(file, LoadOptions)`; `load` / `load_at` are
+    unchanged and are `load_with(LoadOptions::strict()[.base(b)])` with the
+    error converted to `anyhow` (`downcast_ref::<PeLoadError>()` gets it
+    back). `LoadOptions::{strict, lenient}` plus `.base(u64)`,
+    `.relocate(bool)`, `.directories(DirectoryPolicy)`,
+    `.truncated_file(TruncatedFilePolicy)`,
+    `.dynamic_relocs(DynamicRelocsPolicy)`; `Default` is `strict()`. Under
+    `lenient()`: the preferred base and `relocate: false` (the relocation
+    table is not read, `PE1003` — **delete `vect-image/src/relocs.rs`**, the
+    header surgery is retired: a dump-saved-as-PE with a broken chain loads
+    under `load` too, since wave 5 T8); a directory past `SizeOfImage` is
+    dropped **whole** and named (`PE0002`, `Degraded`; `data_directory(i)`
+    answers `None` — never a clipped prefix) — except the import and
+    delay-import slots, which Windows walks by RVA alone: kept, the oversize
+    `Size` a `Note` (`PE0017`), so `read_pe_imports` still answers. Measured
+    at both widths: the memory manager maps such a file and `ntdll` loads it
+    with `DONT_RESOLVE_DLL_REFERENCES`; strict `load` refuses it **by
+    choice**, and which slots a full load reads is Task 9's per-directory
+    oracle. A file that ends inside a section's raw range is mapped as far
+    as it goes and named (`PE0008`, `Degraded`, the zeroed range in
+    `image.truncated_ranges()`) — that one the loader does *not* do (three
+    cuts measured, refused by the memory manager and by `ntdll` with
+    `ERROR_BAD_EXE_FORMAT`), so it is an analysis leniency and says so.
+    **A reader cannot tell mapped zeros from file zeros**: over a
+    `MapWhatIsThere` image consult `diagnostics().degraded()` /
+    `truncated_ranges()` before trusting any reader, or call
+    `read_pe_exports_with_diagnostics(&image)`, which records a `Degraded`
+    `PE0016` per table or string it read from a zeroed tail. The mapped
+    header page keeps the file's slot numbers, so after `map_into` a guest
+    and `mapped_data_directory` still see a dropped slot and the memory-side
+    readers refuse it by their own bounds — `data_directory` is the
+    authority for file-image readers. Never lenient: a section past the
+    image, overlapping sections, .NET, `SizeOfImage` above the cap,
+    `SectionAlignment` below a page (`PE0015` — a limitation of this loader
+    on a file Windows raw-maps, not corruption). Every System32 file loads
+    identically under both (799 files, bytes and diagnostics).
+  - `image.diagnostics() -> &Diagnostics` (`rdex::diagnostics`): entries
+    `Refusal { code, severity, subject, message }` with
+    `Severity::{Refused, Degraded, Note}`; `refused()`, `degraded()`,
+    `notes()`, `by_code("PE0002")`, `worst()`; `Display` is one line per
+    entry, severity first. `Refused` never sits on an `Ok` — a refusal is
+    the `Err`. `Refusal` is `#[non_exhaustive]`: build one with
+    `Refusal::new(severity, subject, message, code)`. Codes are **stable and
+    in three ranges**: `PE0001`..`PE0017` (this wave's refusals,
+    degradations and notes; `diagnostics::REGISTRY` is the table, `PE0014`
+    is the load config's Dynamic Value Relocation Table named as a `Note`,
+    `PE0016` a read from a zeroed tail, `PE0017` an ignored import size), `PE1001`..`PE1013` (wave 5's `LoadNote`s, folded as
+    `Note`s, codes unchanged — `load_notes()` still works and is the
+    `PE1xxx` view), `PE2xxx` reserved for unpack notes (task 10). Filter on
+    codes, not on sentences.
+  - `PeLoadError`, `PeExportsError`, `PeExceptionError`: `#[non_exhaustive]`
+    enums (match with a wildcard arm), `std::error::Error`, `Display` the
+    same sentences as before substring for substring (your `base relocation
+    table is malformed` match keeps working; move to
+    `PeLoadError::MalformedRelocations { block_index, reason }` when you can).
+    Typed doors beside every `anyhow` one: `read_pe_exports_typed`,
+    `read_pe_exports_from_memory_typed` (+ `_with_notes_typed`),
+    `read_pe_exports_with_diagnostics` (the exports plus a `Diagnostics`),
+    `read_pe_exception_directory_typed`,
+    `read_pe_exception_directory_from_memory_typed`,
+    `mapped_exception_directory_typed`. `PeExportsError` names what the
+    walker actually refuses (16 variants); an unsorted name table and an
+    entry or name past the image are *notes* (`PE1008`, `PE1006`, `PE1007`),
+    not errors. `PeExceptionError::NotSorted { first_unsorted, .. }` carries
+    the exact index. `read_unwind_info` and `chain_parent` keep `anyhow`.
+  - With `--features serde`, `Diagnostics`, `Refusal` and `Severity`
+    derive `Serialize`/`Deserialize`.
 - `.NET/CLI images are refused by design` (`check_not_managed`). The structure
   census now says **PE ignored 0 / minidump ignored 0**: every directory and
   stream a sample carries is read, compared or refused by name, and its

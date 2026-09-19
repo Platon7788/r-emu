@@ -4659,7 +4659,11 @@ mod tests {
         );
         scratch.inject(
             "rdex/src/lib.rs",
-            &[("    read_pe_exports_with_notes,\n", "")],
+            // The re-export wherever rustfmt put it on its line: the site
+            // is the name and its comma, not a line of its own (wave 6 task
+            // 1 fix round 1 — the line reflowed when the `_typed` doors
+            // joined it, and this test went red at the next HEAD).
+            &[("read_pe_exports_with_notes,", "")],
         );
         scratch.inject(
             "rdex/src/pe_load_config.rs",

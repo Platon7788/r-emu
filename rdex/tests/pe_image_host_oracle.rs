@@ -388,6 +388,19 @@ mod oracle {
     /// **The comparison.** Our mapping of `file`, byte for byte against the
     /// host's image-resource mapping, at the base the host relocated to.
     fn compare_mapping(path: &str, file: &[u8]) -> Result<Mapping, u32> {
+        compare_mapping_with(path, file, |file, base| {
+            PeImage::load_at(file, base).map_err(|error| format!("{error:#}"))
+        })
+    }
+
+    /// [`compare_mapping`] with the loader chosen by the caller — `load_at`
+    /// for the strict comparisons, `load_with(LoadOptions::lenient().base(..))`
+    /// for the lenient fixtures (wave 6 task 1).
+    fn compare_mapping_with(
+        path: &str,
+        file: &[u8],
+        load: impl Fn(&[u8], u64) -> Result<PeImage, String>,
+    ) -> Result<Mapping, u32> {
         let (view, handle) = map_as_image_resource(path)?;
         let base = mapped_image_base(view, file);
         let size = mapped_size_of_image(view);
@@ -402,10 +415,10 @@ mod oracle {
             notes: Vec::new(),
         };
 
-        let ours = match PeImage::load_at(file, base) {
+        let ours = match load(file, base) {
             Ok(ours) => ours,
             Err(error) => {
-                mapping.refused = Some(format!("{error:#}"));
+                mapping.refused = Some(error);
                 // SAFETY: released once.
                 unsafe {
                     win32::FreeLibrary(handle);
@@ -872,6 +885,353 @@ mod oracle {
         eprintln!(
             "pe-load oracle (fixtures): {compared} leniency fixtures mapped by the host as image resources at their preferred base, none relocated, all byte-identical to PeImage::load_at"
         );
+    }
+
+    /// **`load` and `load_lenient` on every file the host ships** (wave 6
+    /// task 1, VectRE item 3): leniency changes nothing about a well-formed
+    /// file. Over the reference modules and the same corpus the byte
+    /// comparison walks, every file `load` accepts, `load_lenient` accepts
+    /// with the **same bytes and the same diagnostics, entry for entry**,
+    /// and nothing `Degraded`; every file `load` refuses, `load_lenient`
+    /// either refuses with the same variant or accepts naming, as
+    /// `Degraded`, exactly the fault `load` refused — tallied by name and
+    /// printed, so a corpus file that only loads leniently is a line in the
+    /// output rather than a silence.
+    #[test]
+    fn every_corpus_file_loads_identically_under_load_and_load_lenient() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        use rdex::pe_image::PeLoadError;
+        let mut paths: Vec<PathBuf> = REFERENCE_MODULES.iter().map(PathBuf::from).collect();
+        paths.extend(corpus());
+        let mut identical = 0usize;
+        let mut not_a_pe = 0usize;
+        let mut both_refused: BTreeMap<&'static str, usize> = BTreeMap::new();
+        let mut only_lenient: Vec<String> = Vec::new();
+        let mut notes: BTreeMap<String, usize> = BTreeMap::new();
+        let mut failures = Vec::new();
+        for path in &paths {
+            let Ok(file) = std::fs::read(path) else {
+                continue;
+            };
+            if header_of(&file).is_none() {
+                not_a_pe += 1;
+                continue;
+            }
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            let strict = PeImage::load_with(&file, rdex::pe_image::LoadOptions::strict());
+            let lenient = PeImage::load_lenient(&file);
+            match (strict, lenient) {
+                (Ok((strict, strict_diagnostics)), Ok((lenient, lenient_diagnostics))) => {
+                    if strict.image() != lenient.image() {
+                        failures.push(format!("{name}: the bytes differ"));
+                    }
+                    if strict_diagnostics != lenient_diagnostics {
+                        failures.push(format!(
+                            "{name}: the diagnostics differ: strict [{strict_diagnostics}] lenient [{lenient_diagnostics}]"
+                        ));
+                    }
+                    if !lenient_diagnostics.degraded().is_empty() {
+                        failures.push(format!(
+                            "{name}: a file load() accepts has a Degraded entry: {lenient_diagnostics}"
+                        ));
+                    }
+                    let folded: Vec<&str> = strict_diagnostics
+                        .notes()
+                        .iter()
+                        .filter(|entry| entry.code.starts_with("PE1"))
+                        .map(|entry| entry.code)
+                        .collect();
+                    let kept: Vec<&str> =
+                        strict.load_notes().iter().map(|note| note.code()).collect();
+                    if folded != kept {
+                        failures.push(format!(
+                            "{name}: load_notes() {kept:?} and the PE1xxx notes of diagnostics() {folded:?} disagree"
+                        ));
+                    }
+                    for entry in lenient_diagnostics.iter() {
+                        *notes.entry(entry.code.to_string()).or_default() += 1;
+                    }
+                    identical += 1;
+                }
+                (Err(strict), Err(lenient)) => {
+                    if strict.code() != lenient.code() {
+                        failures.push(format!(
+                            "{name}: load() refused {} and load_lenient() refused {}: {lenient}",
+                            strict.code(),
+                            lenient.code()
+                        ));
+                    }
+                    *both_refused.entry(strict.code()).or_default() += 1;
+                }
+                (Err(strict), Ok((_, diagnostics))) => {
+                    let import_slot = matches!(
+                        strict,
+                        PeLoadError::DirectoryPastImage { index: 1 | 13, .. }
+                    );
+                    let named = diagnostics
+                        .degraded()
+                        .iter()
+                        .any(|entry| entry.code == strict.code())
+                        || (import_slot && !diagnostics.by_code("PE0017").is_empty());
+                    if !named {
+                        failures.push(format!(
+                            "{name}: load() refused with {} and load_lenient() accepted without a Degraded entry of that code: {diagnostics}",
+                            strict.code()
+                        ));
+                    }
+                    if !matches!(
+                        strict,
+                        PeLoadError::DirectoryPastImage { .. }
+                            | PeLoadError::DirectoryZeroRva { .. }
+                            | PeLoadError::TruncatedFile { .. }
+                    ) {
+                        failures.push(format!(
+                            "{name}: load_lenient() accepted a file load() refused for a reason no policy covers: {strict}"
+                        ));
+                    }
+                    only_lenient.push(format!("{name}: {}", strict.code()));
+                }
+                (Ok(_), Err(lenient)) => {
+                    failures.push(format!(
+                        "{name}: load() accepted and load_lenient() refused: {lenient}"
+                    ));
+                }
+            }
+        }
+        eprintln!(
+            "pe-load oracle (lenient parity): {identical} files identical under load() and load_lenient() (bytes and diagnostics), {not_a_pe} not a PE, {} refused by both, {} accepted only leniently",
+            both_refused.values().sum::<usize>(),
+            only_lenient.len()
+        );
+        for (code, count) in &both_refused {
+            eprintln!("  refused by both: {code} x {count}");
+        }
+        if !only_lenient.is_empty() {
+            eprintln!(
+                "  accepted only by load_lenient(): {}",
+                only_lenient.join(", ")
+            );
+        }
+        for (code, count) in &notes {
+            eprintln!("  {code}: {count} file(s)");
+        }
+        assert!(
+            failures.is_empty(),
+            "{} file(s) load differently under the two policies:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+        assert!(
+            identical >= 300,
+            "only {identical} corpus files were compared under both policies; the floor is 300"
+        );
+        assert!(
+            notes.get("PE0014").copied().unwrap_or(0) >= 100,
+            "only {} files carried the PE0014 DVRT note; every Win10+ system DLL declares one (D9)",
+            notes.get("PE0014").copied().unwrap_or(0)
+        );
+    }
+
+    /// What the **memory manager** does with the seven files the lenient
+    /// policies exist for (`pe_fixture::lenient_fixtures`, both widths), and
+    /// what `load_lenient` does beside it — wave 6 task 1. This leg maps
+    /// each as an image resource, which is `MiCreateImageFileMap` and
+    /// nothing of `ntdll`'s; the `DONT_RESOLVE_DLL_REFERENCES` leg in
+    /// `loader_parity_oracle.rs` is the loader's own answer, and the two
+    /// agree on every fixture (measured 2026-09-19, Windows 11 Pro
+    /// 10.0.26200, pinned in [`lenient_verdict`]):
+    ///
+    /// - `broken_chain` (a relocation block for a page past the image): the
+    ///   memory manager maps it at the preferred base without reading the
+    ///   table; `load` and `load_lenient` both accept it with `PE1003`, byte
+    ///   for byte the host's.
+    /// - `reloc_slot_past_image`, `iat_past_image` (a directory *slot* past
+    ///   `SizeOfImage`, wholly or partly), `import_size_garbled` (an import
+    ///   `Size` of `0xffff`): **the memory manager maps all three** — it
+    ///   reads no data directory but the certificate table's offset — and
+    ///   so does `ntdll` with `DONT_RESOLVE_DLL_REFERENCES` (leg 4 of the
+    ///   parity oracle). `load` refuses each (`PE0002`; a header that lies
+    ///   about a directory is refused up front, as it always was),
+    ///   `load_lenient` drops the size-driven slots whole, keeps the import
+    ///   slot (`PE0017`), and matches the host byte for byte. Strict `load`
+    ///   is stricter than the loader **by choice**; which slots a full load
+    ///   actually reads, and so which `load` should refuse by the loader's
+    ///   rule, is Task 9's per-directory oracle.
+    /// - the three truncated shapes (`0x10` into a `0x200` declared range;
+    ///   exactly `0x200` of `0x400`, a sector boundary; `0x210` of `0x400`,
+    ///   inside the last sector): **the memory manager refuses every one as
+    ///   an image** — `LoadLibraryExW(LOAD_LIBRARY_AS_IMAGE_RESOURCE)` fell
+    ///   back to a flat datafile view (tag 1) — and `ntdll` refuses them
+    ///   with `ERROR_BAD_EXE_FORMAT`. A sector-aligned cut is no different.
+    ///   `TruncatedFilePolicy::Refuse` (`load`) is therefore the loader's
+    ///   rule; `MapWhatIsThere` (`load_lenient`) is an analysis leniency the
+    ///   loader does not take, and its `Degraded` entry says so by name. The
+    ///   brief expected the opposite; the host overruled it.
+    #[test]
+    fn the_lenient_fixtures_map_as_the_host_maps_them() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        use rdex::pe_image::LoadOptions;
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("rdex-pe-lenient-oracle-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut failures = Vec::new();
+        let mut measured = Vec::new();
+        for (is_64_bit, fixture) in [true, false].into_iter().flat_map(|w| {
+            pe_fixture::lenient_fixtures(w)
+                .into_iter()
+                .map(move |f| (w, f))
+        }) {
+            let bits = if is_64_bit { 64 } else { 32 };
+            let path = dir.join(format!("{}-{bits}.dll", fixture.name));
+            std::fs::write(&path, &fixture.file).unwrap();
+            let mapping =
+                compare_mapping_with(&path.display().to_string(), &fixture.file, |file, base| {
+                    PeImage::load_with(file, LoadOptions::lenient().base(base))
+                        .map(|(image, _)| image)
+                        .map_err(|error| error.to_string())
+                });
+            let lenient = PeImage::load_lenient(&fixture.file);
+            let strict = PeImage::load(&fixture.file);
+            let line = match &mapping {
+                Ok(mapping) => format!(
+                    "host mapped it at {:#x}; {} bytes compared, differences {:?}; ours refused: {:?}; notes {:?}",
+                    mapping.base,
+                    mapping.compared_bytes,
+                    mapping.unexplained,
+                    mapping.refused,
+                    mapping.notes
+                ),
+                Err(AS_DATAFILE) => "host mapped it as a flat datafile, not an image".to_string(),
+                Err(error) => format!("host refused it with GetLastError {error}"),
+            };
+            eprintln!("== {} ({bits}-bit): {line}", fixture.name);
+            eprintln!(
+                "   load(): {}",
+                match &strict {
+                    Ok(_) => "ok".to_string(),
+                    Err(error) => format!("refused: {error:#}"),
+                }
+            );
+            eprintln!(
+                "   load_lenient(): {}",
+                match &lenient {
+                    Ok((_, diagnostics)) =>
+                        format!("ok [{}]", diagnostics.to_string().replace('\n', " | ")),
+                    Err(error) => format!("refused: {error}"),
+                }
+            );
+            measured.push((
+                format!("{} ({bits}-bit)", fixture.name),
+                fixture.name,
+                mapping,
+                lenient.is_ok(),
+                strict.is_ok(),
+            ));
+        }
+        for (label, name, mapping, lenient_ok, strict_ok) in &measured {
+            let verdict = lenient_verdict(name);
+            let mut fail = |what: String| failures.push(format!("{label}: {what}"));
+            match verdict {
+                LenientVerdict::HostMaps { strict_loads } => {
+                    let Ok(mapping) = mapping else {
+                        fail(format!(
+                            "the host was measured to map this file and said {:?}",
+                            mapping.as_ref().err()
+                        ));
+                        continue;
+                    };
+                    if let Some(refused) = &mapping.refused {
+                        fail(format!(
+                            "the host mapped it and load_lenient refused: {refused}"
+                        ));
+                        continue;
+                    }
+                    if !mapping.unexplained.is_empty() {
+                        fail(format!(
+                            "load_lenient differs from the host's mapping: {:?}",
+                            mapping.unexplained
+                        ));
+                    }
+                    if mapping.compared_bytes < 0x1000 {
+                        fail(format!("only {} bytes compared", mapping.compared_bytes));
+                    }
+                    if !lenient_ok {
+                        fail("load_lenient at the preferred base refused it".to_string());
+                    }
+                    if *strict_ok != strict_loads {
+                        fail(format!(
+                            "load() was measured to {} this file",
+                            if strict_loads { "accept" } else { "refuse" }
+                        ));
+                    }
+                }
+                LenientVerdict::HostRefuses {
+                    error,
+                    lenient_loads,
+                } => {
+                    if mapping.as_ref().err() != Some(&error) {
+                        fail(format!(
+                            "the host was measured to refuse with GetLastError {error} and said {:?}",
+                            mapping.as_ref().map(|m| m.base)
+                        ));
+                    }
+                    if *lenient_ok != lenient_loads {
+                        fail(format!(
+                            "load_lenient was measured to {} this file",
+                            if lenient_loads { "accept" } else { "refuse" }
+                        ));
+                    }
+                    if *strict_ok {
+                        fail("load() accepted a file the host refuses".to_string());
+                    }
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} lenient fixture verdict(s) differ from what was measured:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+        assert_eq!(measured.len(), 14, "seven lenient fixtures at two widths");
+    }
+
+    /// What the host was measured to do with each lenient fixture.
+    enum LenientVerdict {
+        /// The image-resource mapping succeeds; `load_lenient` at that base
+        /// matches it byte for byte, and `load()` accepts or refuses the
+        /// same file as `strict_loads` says.
+        HostMaps { strict_loads: bool },
+        /// `LoadLibraryExW` will not map the file as an image: `error` is
+        /// its `GetLastError`, or [`AS_DATAFILE`] when it fell back to a flat
+        /// datafile view instead of failing. `load()` refuses the file too,
+        /// and `load_lenient` accepts it iff `lenient_loads`.
+        HostRefuses { error: u32, lenient_loads: bool },
+    }
+
+    /// Read off the printout of
+    /// [`the_lenient_fixtures_map_as_the_host_maps_them`] on 2026-09-19,
+    /// the same at both widths.
+    fn lenient_verdict(name: &str) -> LenientVerdict {
+        match name {
+            "broken_chain" => LenientVerdict::HostMaps { strict_loads: true },
+            "reloc_slot_past_image" | "iat_past_image" | "import_size_garbled" => {
+                LenientVerdict::HostMaps {
+                    strict_loads: false,
+                }
+            }
+            "truncated_file" | "truncated_sector_boundary" | "truncated_last_sector" => {
+                LenientVerdict::HostRefuses {
+                    error: AS_DATAFILE,
+                    lenient_loads: true,
+                }
+            }
+            other => panic!("lenient fixture `{other}` has no verdict; measure it and add one"),
+        }
     }
 
     /// The no-oracle rebase check from `pe_image_test.rs`, run over real system

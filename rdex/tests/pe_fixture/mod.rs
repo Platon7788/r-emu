@@ -2400,6 +2400,231 @@ pub fn leniency_fixtures(is_64_bit: bool) -> Vec<LeniencyFixture> {
     fixtures
 }
 
+// ===========================================================================
+// The lenient-loading fixtures (wave 6 task 1)
+// ===========================================================================
+
+/// A file `PeImage::load_lenient` is for, at one width, and what the two
+/// host legs measure Windows doing with it: the memory manager through
+/// `pe_image_host_oracle.rs` (`LOAD_LIBRARY_AS_IMAGE_RESOURCE`) and `ntdll`
+/// through `loader_parity_oracle.rs` (`DONT_RESOLVE_DLL_REFERENCES`, a child
+/// of the fixture's width). Built by [`lenient_fixtures`]; read by
+/// `pe_load_lenient_test.rs` (the typed refusals) and by both oracles (the
+/// verdicts, pinned).
+pub struct LenientFixture {
+    pub name: &'static str,
+    pub file: Vec<u8>,
+    /// `(rva, length)` byte ranges the child leg reads back from the host's
+    /// mapping, for a fixture the loader maps: the `.data` pointer, and for
+    /// the truncated ones the tail the file does not hold.
+    pub probes: Vec<(u32, u32)>,
+}
+
+/// The pointer every lenient fixture keeps at [`DATA_RVA`]: the fixture's
+/// own `.text` page, as a VA at the preferred base — the one relocation site.
+fn lenient_pointer(is_64_bit: bool) -> Vec<u8> {
+    let base = if is_64_bit {
+        PREFERRED_BASE_64
+    } else {
+        PREFERRED_BASE_32
+    };
+    pointer_bytes(is_64_bit, base)
+}
+
+/// The relocation type that moves [`lenient_pointer`].
+fn lenient_pointer_type(is_64_bit: bool) -> u16 {
+    if is_64_bit {
+        IMAGE_REL_BASED_DIR64
+    } else {
+        IMAGE_REL_BASED_HIGHLOW
+    }
+}
+
+/// `.text` (a `ret`), `.rdata` (eight zero bytes), `.data` (the pointer at
+/// its start, then a ramp), host-loadable, no directories — the base every
+/// lenient fixture adds one fault to.
+pub fn lenient_base(is_64_bit: bool) -> Fixture {
+    let fixture = if is_64_bit {
+        Fixture::x64()
+    } else {
+        Fixture::x86()
+    };
+    let mut code = Asm::at(TEXT_RVA);
+    code.zero_eax().ret();
+    let mut data: Vec<u8> = (1..=0x200u32).map(|i| i as u8).collect();
+    let pointer = lenient_pointer(is_64_bit);
+    data[..pointer.len()].copy_from_slice(&pointer);
+    fixture
+        .host_loadable()
+        .section(Section::text(code.finish()))
+        .section(Section::rdata(vec![0u8; 8]))
+        .section(Section::data(data))
+}
+
+/// A `.reloc` section at [`RELOC_RVA`] holding one 12-byte block for
+/// [`DATA_RVA`]'s pointer, padded with zeros to `raw_size` bytes, and the
+/// directory declared over the block alone (12 bytes). The padding is what
+/// the truncated fixtures cut into.
+fn lenient_reloc_section(is_64_bit: bool, raw_size: usize) -> Section {
+    let mut block = Vec::new();
+    block.extend_from_slice(&DATA_RVA.to_le_bytes());
+    block.extend_from_slice(&12u32.to_le_bytes());
+    block.extend_from_slice(&(lenient_pointer_type(is_64_bit) << 12).to_le_bytes());
+    block.extend_from_slice(&0u16.to_le_bytes());
+    block.resize(raw_size, 0);
+    Section::new(
+        ".reloc",
+        RELOC_RVA,
+        IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+        block,
+    )
+}
+
+/// `broken_chain`: a relocation directory whose one block is for page
+/// `0x9000` of a `0x5000`-byte image. At the preferred base nothing reads
+/// it; on a rebase `ntdll` would fault writing there.
+pub fn lenient_broken_chain(is_64_bit: bool) -> Vec<u8> {
+    lenient_base(is_64_bit)
+        .reloc_block(0x9000, &[(lenient_pointer_type(is_64_bit), 0)])
+        .build()
+}
+
+/// `reloc_slot_past_image`: the relocation directory *slot* past the image,
+/// with no `.reloc` section at all.
+pub fn lenient_reloc_slot_past_image(is_64_bit: bool) -> Vec<u8> {
+    lenient_base(is_64_bit)
+        .directory(DIRECTORY_BASERELOC, 0x9000, 0x20)
+        .build()
+}
+
+/// `iat_past_image`: an IAT directory that starts inside the image and ends
+/// past it — the item-24 shape, partly inside, dropped whole.
+pub fn lenient_iat_past_image(is_64_bit: bool) -> Vec<u8> {
+    lenient_base(is_64_bit)
+        .reloc_block(DATA_RVA, &[(lenient_pointer_type(is_64_bit), 0)])
+        .directory(DIRECTORY_IAT, SIZE_OF_IMAGE - 0x10, 0x40)
+        .build()
+}
+
+/// `import_size_garbled`: an ordinary import directory (one name from
+/// `kernel32.dll`, descriptors inside `.rdata`) whose directory `Size` is
+/// `0xffff` — a field Windows never reads for imports (fix round 1, M2).
+pub fn lenient_import_size_garbled(is_64_bit: bool) -> Vec<u8> {
+    let fixture = if is_64_bit {
+        Fixture::x64()
+    } else {
+        Fixture::x86()
+    };
+    let thunk = if is_64_bit { 8 } else { 4 };
+    let blob = build_import_blob(
+        RDATA_RVA,
+        thunk,
+        &[Library::new(
+            "kernel32.dll",
+            &[Wanted::Name("GetProcAddress")],
+        )],
+    );
+    let mut code = Asm::at(TEXT_RVA);
+    code.zero_eax().ret();
+    let mut data: Vec<u8> = (1..=0x200u32).map(|i| i as u8).collect();
+    let pointer = lenient_pointer(is_64_bit);
+    data[..pointer.len()].copy_from_slice(&pointer);
+    fixture
+        .host_loadable()
+        .section(Section::text(code.finish()))
+        .imports(&blob)
+        .section(Section::data(data))
+        .reloc_block(DATA_RVA, &[(lenient_pointer_type(is_64_bit), 0)])
+        .directory(DIRECTORY_IMPORT, blob.directory_rva, 0xffff)
+        .build()
+}
+
+/// The `.reloc`-last fixture cut to `keep` bytes of `.reloc`'s `raw_size`
+/// declared raw bytes: the file ends inside the last section.
+fn lenient_truncated(is_64_bit: bool, raw_size: usize, keep: usize) -> Vec<u8> {
+    let mut file = lenient_base(is_64_bit)
+        .section(lenient_reloc_section(is_64_bit, raw_size))
+        .directory(DIRECTORY_BASERELOC, RELOC_RVA, 12)
+        .build();
+    // DOS stub, `PE\0\0`, COFF, the optional header with sixteen
+    // directories, then 40 bytes a section; `.reloc` is the fourth.
+    let section_table = 0x40 + 4 + 20 + if is_64_bit { 112 } else { 96 } + 8 * 16;
+    let header = section_table + 3 * 40;
+    let reloc_raw = u32::from_le_bytes(file[header + 20..header + 24].try_into().unwrap()) as usize;
+    let reloc_raw_size =
+        u32::from_le_bytes(file[header + 16..header + 20].try_into().unwrap()) as usize;
+    assert_eq!(
+        reloc_raw_size, raw_size,
+        "the section declares what it was given"
+    );
+    assert_eq!(reloc_raw + reloc_raw_size, file.len(), ".reloc is last");
+    file.truncate(reloc_raw + keep);
+    file
+}
+
+/// `truncated_file`: `.reloc` is the file's last section (12 bytes of
+/// block, `0x200` declared) and the file ends `0x10` bytes into it —
+/// mid-sector.
+pub fn lenient_truncated_file(is_64_bit: bool) -> Vec<u8> {
+    lenient_truncated(is_64_bit, 0x200, 0x10)
+}
+
+/// `truncated_sector_boundary`: `.reloc` declares `0x400` and the file
+/// holds exactly `0x200` of it — the cut is on a sector boundary inside
+/// the declared range (fix round 1, L7: separates "any short declared range"
+/// from "a range whose last sector is not complete").
+pub fn lenient_truncated_sector_boundary(is_64_bit: bool) -> Vec<u8> {
+    lenient_truncated(is_64_bit, 0x400, 0x200)
+}
+
+/// `truncated_last_sector`: `.reloc` declares `0x400` and the file holds
+/// `0x210` of it — the cut is inside the *last* sector of the last section.
+pub fn lenient_truncated_last_sector(is_64_bit: bool) -> Vec<u8> {
+    lenient_truncated(is_64_bit, 0x400, 0x210)
+}
+
+/// Every lenient fixture at one width, by name.
+pub fn lenient_fixtures(is_64_bit: bool) -> Vec<LenientFixture> {
+    let pointer = lenient_pointer(is_64_bit).len() as u32;
+    vec![
+        LenientFixture {
+            name: "broken_chain",
+            file: lenient_broken_chain(is_64_bit),
+            probes: vec![(DATA_RVA, pointer)],
+        },
+        LenientFixture {
+            name: "reloc_slot_past_image",
+            file: lenient_reloc_slot_past_image(is_64_bit),
+            probes: vec![(DATA_RVA, pointer)],
+        },
+        LenientFixture {
+            name: "iat_past_image",
+            file: lenient_iat_past_image(is_64_bit),
+            probes: vec![(DATA_RVA, pointer)],
+        },
+        LenientFixture {
+            name: "import_size_garbled",
+            file: lenient_import_size_garbled(is_64_bit),
+            probes: vec![(DATA_RVA, pointer)],
+        },
+        LenientFixture {
+            name: "truncated_file",
+            file: lenient_truncated_file(is_64_bit),
+            probes: vec![(DATA_RVA, pointer), (RELOC_RVA, 0x200)],
+        },
+        LenientFixture {
+            name: "truncated_sector_boundary",
+            file: lenient_truncated_sector_boundary(is_64_bit),
+            probes: vec![(DATA_RVA, pointer), (RELOC_RVA, 0x400)],
+        },
+        LenientFixture {
+            name: "truncated_last_sector",
+            file: lenient_truncated_last_sector(is_64_bit),
+            probes: vec![(DATA_RVA, pointer), (RELOC_RVA, 0x400)],
+        },
+    ]
+}
+
 pub fn write16(buffer: &mut [u8], at: usize, value: u16) {
     buffer[at..at + 2].copy_from_slice(&value.to_le_bytes());
 }

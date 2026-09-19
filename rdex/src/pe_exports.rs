@@ -57,15 +57,322 @@
 //! finding). The export parse inside [`crate::pe_symbolizer`] predates both
 //! readers and feeds the symbol cache directly.
 
-use anyhow::{Context, Result, bail};
+use core::fmt;
+
+use anyhow::Result;
 use object::pe;
 use remu64::memory::MemoryTrait;
 
+use crate::diagnostics::{self, Diagnostics, Refusal};
 use crate::pe_image::{PeImage, directory_slot, mapped_headers};
 use crate::pe_load_note::{ExportTable, LoadNote};
 
 /// `sizeof(IMAGE_EXPORT_DIRECTORY)`.
 const EXPORT_DIRECTORY_SIZE: u32 = 40;
+
+/// Why an export directory was refused — one variant per refusal
+/// [`walk_exports`] makes (wave 6 task 1, VectRE item 4; the conversion
+/// route is `crate::diagnostics`'s). `Display` is the sentence the `anyhow`
+/// door printed before, substring for substring. Since wave 5 task 8 an
+/// unsorted name table and an entry or name past the image are **notes**
+/// (`PE1008`, `PE1006`, `PE1007`), not refusals, so they are not here.
+///
+/// `image` in every variant is how the reader names what it read: `this
+/// image` for a [`PeImage`], `the module mapped at 0x…` for guest memory.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PeExportsError {
+    /// The headers of a module in guest memory could not be read as a PE's,
+    /// or its directory slot could not be read — [`mapped_headers`]'s
+    /// sentence.
+    Headers {
+        /// The sentence.
+        reason: String,
+    },
+    /// The directory declares a size below `sizeof(IMAGE_EXPORT_DIRECTORY)`.
+    TooSmall {
+        /// Which image.
+        image: String,
+        /// The directory's RVA.
+        rva: u32,
+        /// The declared size.
+        size: u32,
+        /// 40.
+        minimum: u32,
+    },
+    /// A table's `rva + size` overflows a 32-bit RVA.
+    TableOverflowsRva {
+        /// Which image.
+        image: String,
+        /// `the export directory`, `the export address table`, …
+        table: String,
+        /// The table's RVA.
+        rva: u32,
+        /// Its size in bytes.
+        size: u32,
+    },
+    /// A table's entry count times its entry width overflows a 32-bit size.
+    CountOverflowsSize {
+        /// Which image.
+        image: String,
+        /// Which table.
+        table: String,
+        /// The declared count.
+        count: u32,
+        /// Bytes per entry.
+        entry_size: u32,
+    },
+    /// A table ends past `SizeOfImage`.
+    OutsideImage {
+        /// Which image.
+        image: String,
+        /// Which table.
+        table: String,
+        /// The table's RVA.
+        rva: u32,
+        /// Its size in bytes.
+        size: u32,
+        /// `SizeOfImage`.
+        size_of_image: u32,
+    },
+    /// The backing does not hold the bytes — a page a dump did not capture.
+    Unreadable {
+        /// Which image.
+        image: String,
+        /// Which table or string.
+        what: String,
+        /// Where the read started.
+        rva: u32,
+        /// The backing's own sentence.
+        reason: String,
+    },
+    /// The ordinal `Base` does not fit the 16-bit ordinal a loader looks up.
+    OrdinalBaseAboveU16 {
+        /// Which image.
+        image: String,
+        /// `Base` as declared.
+        base: u32,
+    },
+    /// `Base + NumberOfFunctions - 1` does not fit in 16 bits.
+    OrdinalsPastU16 {
+        /// Which image.
+        image: String,
+        /// `NumberOfFunctions`.
+        number_of_functions: u32,
+        /// `Base`.
+        ordinal_base: u16,
+    },
+    /// `AddressOfNames` without `AddressOfNameOrdinals`.
+    NamesWithoutOrdinals {
+        /// Which image.
+        image: String,
+        /// `AddressOfNames`.
+        address_of_names: u32,
+    },
+    /// `NumberOfNames` above [`MAX_EXPORT_ENTRIES`].
+    CountAboveCeiling {
+        /// Which image.
+        image: String,
+        /// `NumberOfNames`.
+        declared: u32,
+        /// [`MAX_EXPORT_ENTRIES`].
+        cap: u32,
+    },
+    /// A name or forwarder string longer than [`MAX_EXPORT_NAME_LENGTH`].
+    NameTooLong {
+        /// Which image.
+        image: String,
+        /// `export name N` or `the forwarder string of export ordinal N`.
+        what: String,
+        /// Where the string starts.
+        rva: u32,
+        /// [`MAX_EXPORT_NAME_LENGTH`].
+        cap: usize,
+    },
+    /// A name or forwarder string that is not UTF-8.
+    NameNotUtf8 {
+        /// Which image.
+        image: String,
+        /// Which string.
+        what: String,
+        /// Where it starts.
+        rva: u32,
+        /// The decoder's sentence.
+        reason: String,
+    },
+    /// A forwarder string reaches `SizeOfImage` without a NUL.
+    ForwarderUnterminated {
+        /// Which image.
+        image: String,
+        /// The export's ordinal.
+        ordinal: u16,
+        /// Where the string starts.
+        rva: u32,
+        /// `SizeOfImage`.
+        size_of_image: u32,
+    },
+    /// A forwarder string with no `.` between library and symbol.
+    ForwarderWithoutDot {
+        /// Which image.
+        image: String,
+        /// The export's ordinal.
+        ordinal: u16,
+        /// The string.
+        forward: String,
+    },
+    /// A forwarder string that names no symbol after the `.`.
+    ForwarderWithoutSymbol {
+        /// Which image.
+        image: String,
+        /// The export's ordinal.
+        ordinal: u16,
+        /// The string.
+        forward: String,
+    },
+    /// A `#ordinal` forwarder whose digits are not a 16-bit decimal.
+    ForwarderOrdinalNotU16 {
+        /// Which image.
+        image: String,
+        /// The export's ordinal.
+        ordinal: u16,
+        /// The string.
+        forward: String,
+    },
+}
+
+impl fmt::Display for PeExportsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PeExportsError::Headers { reason } => f.write_str(reason),
+            PeExportsError::TooSmall {
+                image, rva, size, ..
+            } => write!(
+                f,
+                "the export directory of {image} at RVA {rva:#x} declares size {size:#x}, which is smaller than IMAGE_EXPORT_DIRECTORY"
+            ),
+            PeExportsError::TableOverflowsRva {
+                image,
+                table,
+                rva,
+                size,
+            } => write!(
+                f,
+                "{table} of {image} declares RVA {rva:#x} and size {size:#x}, which overflow a 32-bit RVA"
+            ),
+            PeExportsError::CountOverflowsSize {
+                image,
+                table,
+                count,
+                entry_size,
+            } => write!(
+                f,
+                "{table} of {image}: {count} {}-byte entries overflow a 32-bit size",
+                match entry_size {
+                    4 => "four",
+                    2 => "two",
+                    _ => "N",
+                }
+            ),
+            PeExportsError::OutsideImage {
+                image,
+                table,
+                rva,
+                size,
+                size_of_image,
+            } => write!(
+                f,
+                "{table} of {image} declares RVA {rva:#x} and size {size:#x}, ending at RVA {:#x} past the image's SizeOfImage {size_of_image:#x}",
+                u64::from(*rva) + u64::from(*size)
+            ),
+            PeExportsError::Unreadable {
+                image,
+                what,
+                rva,
+                reason,
+            } => write!(f, "reading {what} of {image} at RVA {rva:#x}: {reason}"),
+            PeExportsError::OrdinalBaseAboveU16 { image, base } => write!(
+                f,
+                "the export directory of {image} declares an ordinal Base of {base}, which does not fit the 16-bit ordinal a loader looks up"
+            ),
+            PeExportsError::OrdinalsPastU16 {
+                image,
+                number_of_functions,
+                ordinal_base,
+            } => write!(
+                f,
+                "the export directory of {image} declares NumberOfFunctions = {number_of_functions} with ordinal Base {ordinal_base}, so its last ordinal would not fit in 16 bits"
+            ),
+            PeExportsError::NamesWithoutOrdinals {
+                image,
+                address_of_names,
+            } => write!(
+                f,
+                "the export directory of {image} declares AddressOfNames {address_of_names:#x} and no AddressOfNameOrdinals: a name table with no ordinal table names nothing"
+            ),
+            PeExportsError::CountAboveCeiling {
+                image,
+                declared,
+                cap,
+            } => write!(
+                f,
+                "the export directory of {image} declares NumberOfNames = {declared}, above the {cap} this reader will read (pe_exports::MAX_EXPORT_ENTRIES)"
+            ),
+            PeExportsError::NameTooLong {
+                image,
+                what,
+                rva,
+                cap,
+            } => write!(
+                f,
+                "{what} of {image} at RVA {rva:#x} is longer than the {cap} bytes this reader will read (pe_exports::MAX_EXPORT_NAME_LENGTH)"
+            ),
+            PeExportsError::NameNotUtf8 {
+                image,
+                what,
+                rva,
+                reason,
+            } => write!(
+                f,
+                "{what} of {image} at RVA {rva:#x} is not UTF-8: {reason}"
+            ),
+            PeExportsError::ForwarderUnterminated {
+                image,
+                ordinal,
+                rva,
+                size_of_image,
+            } => write!(
+                f,
+                "the forwarder string of export ordinal {ordinal} of {image} at RVA {rva:#x} runs past the image's SizeOfImage {size_of_image:#x} without a terminating NUL"
+            ),
+            PeExportsError::ForwarderWithoutDot {
+                image,
+                ordinal,
+                forward,
+            } => write!(
+                f,
+                "export ordinal {ordinal} of {image} forwards to `{forward}`, which has no `.` separating the library from the symbol"
+            ),
+            PeExportsError::ForwarderWithoutSymbol {
+                image,
+                ordinal,
+                forward,
+            } => write!(
+                f,
+                "export ordinal {ordinal} of {image} forwards to `{forward}`, which names no symbol after the `.`"
+            ),
+            PeExportsError::ForwarderOrdinalNotU16 {
+                image,
+                ordinal,
+                forward,
+            } => write!(
+                f,
+                "export ordinal {ordinal} of {image} forwards to `{forward}`, whose ordinal is not a 16-bit decimal number"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for PeExportsError {}
 
 /// The most name-table entries either reader will read, and the longest
 /// name either will read. Both live in the ceilings registry since wave 6
@@ -125,7 +432,31 @@ pub(crate) trait RvaSource {
     fn read(&self, rva: u32, into: &mut [u8]) -> Result<()>;
     /// How to name this image in an error.
     fn who(&self) -> String;
+    /// `(rva, length)` ranges that are zero because the file ended inside
+    /// them ([`PeImage::truncated_ranges`]); a read overlapping one is
+    /// reported as [`TaintedRead`]. Empty for a backing with no such range.
+    fn truncated_ranges(&self) -> &[(u32, u32)] {
+        &[]
+    }
 }
+
+/// A read the walk made from a zeroed tail (fix round 1, L6): which table
+/// or string, and where — what `PE0016` is built from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TaintedRead {
+    /// `the export address table`, `export name 3`, …
+    pub what: String,
+    /// The read's RVA.
+    pub rva: u32,
+    /// Its length.
+    pub size: u32,
+    /// The zeroed range it overlaps, `(rva, length)`.
+    pub range: (u32, u32),
+}
+
+/// What [`walk_exports`] produces: the exports, the leniencies, and the
+/// reads that came from a zeroed tail.
+pub(crate) type Walked = (Vec<PeExport>, Vec<LoadNote>, Vec<TaintedRead>);
 
 impl RvaSource for PeImage {
     fn size_of_image(&self) -> u32 {
@@ -137,7 +468,7 @@ impl RvaSource for PeImage {
             .checked_add(into.len())
             .filter(|&end| end <= self.image().len());
         let Some(end) = end else {
-            bail!(
+            anyhow::bail!(
                 "RVA {rva:#x} with {} bytes runs past the mapped image ({:#x} bytes)",
                 into.len(),
                 self.image().len()
@@ -148,6 +479,9 @@ impl RvaSource for PeImage {
     }
     fn who(&self) -> String {
         "this image".to_string()
+    }
+    fn truncated_ranges(&self) -> &[(u32, u32)] {
+        PeImage::truncated_ranges(self)
     }
 }
 
@@ -181,15 +515,73 @@ impl RvaSource for MappedModule<'_> {
 /// unreadable directory is an error — silent empty would hide a corrupt PE.
 /// The leniencies taken are named by [`read_pe_exports_with_notes`].
 pub fn read_pe_exports(image: &PeImage) -> Result<Vec<PeExport>> {
-    read_pe_exports_with_notes(image).map(|(exports, _)| exports)
+    read_pe_exports_typed(image).map_err(anyhow::Error::from)
+}
+
+/// [`read_pe_exports`] with its refusal typed — the implementation the
+/// `anyhow` door wraps (wave 6 task 1).
+pub fn read_pe_exports_typed(
+    image: &PeImage,
+) -> std::result::Result<Vec<PeExport>, PeExportsError> {
+    read_pe_exports_with_notes_typed(image).map(|(exports, _)| exports)
 }
 
 /// [`read_pe_exports`], with every leniency the walk took named.
 pub fn read_pe_exports_with_notes(image: &PeImage) -> Result<(Vec<PeExport>, Vec<LoadNote>)> {
+    read_pe_exports_with_notes_typed(image).map_err(anyhow::Error::from)
+}
+
+/// [`read_pe_exports_with_notes`] with its refusal typed.
+pub fn read_pe_exports_with_notes_typed(
+    image: &PeImage,
+) -> std::result::Result<(Vec<PeExport>, Vec<LoadNote>), PeExportsError> {
     let Some(directory) = image.data_directory(pe::IMAGE_DIRECTORY_ENTRY_EXPORT) else {
         return Ok((Vec::new(), Vec::new()));
     };
-    walk_exports(image, directory)
+    walk_exports(image, directory).map(|(exports, notes, _)| (exports, notes))
+}
+
+/// [`read_pe_exports_typed`] with everything the walk found as a
+/// [`Diagnostics`] (fix round 1, L6): every leniency as a `Note` with its
+/// `PE1nnn` code, and — over an image loaded under
+/// `TruncatedFilePolicy::MapWhatIsThere` — one `Degraded` `PE0016` entry per
+/// table or string the walk read from a zeroed tail
+/// ([`PeImage::truncated_ranges`]), naming the range. The exports are
+/// complete in shape either way; a `PE0016` entry says which of them came
+/// from zeros rather than from the file. Nothing here reads
+/// [`PeImage::diagnostics`]: the two lists are the image's and the read's.
+pub fn read_pe_exports_with_diagnostics(
+    image: &PeImage,
+) -> std::result::Result<(Vec<PeExport>, Diagnostics), PeExportsError> {
+    let Some(directory) = image.data_directory(pe::IMAGE_DIRECTORY_ENTRY_EXPORT) else {
+        return Ok((Vec::new(), Diagnostics::new()));
+    };
+    let (exports, notes, tainted) = walk_exports(image, directory)?;
+    let mut diagnostics = Diagnostics::new();
+    for note in notes {
+        diagnostics.push(Refusal::from(note));
+    }
+    for read in tainted {
+        let (tail_rva, tail_len) = read.range;
+        let section = image
+            .sections()
+            .iter()
+            .find(|s| s.rva <= tail_rva && tail_rva < s.end_rva())
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| "no section".to_string());
+        diagnostics.push(Refusal::degraded(
+            format!("section {section}"),
+            format!(
+                "{} at RVA {:#x} ({:#x} bytes) overlaps RVA {tail_rva:#x}..{:#x} of section `{section}`, which is zero because the file ended inside it (PE0008): what was read there is zeros, not the file",
+                read.what,
+                read.rva,
+                read.size,
+                u64::from(tail_rva) + u64::from(tail_len)
+            ),
+            diagnostics::READ_FROM_TRUNCATED_TAIL,
+        ));
+    }
+    Ok((exports, diagnostics))
 }
 
 /// The export directory of the module **mapped in guest memory** at `base`,
@@ -205,7 +597,15 @@ pub fn read_pe_exports_with_notes(image: &PeImage) -> Result<(Vec<PeExport>, Vec
 /// file reader applies the same bound, so the two readers refuse the same
 /// name for the same reason.
 pub fn read_pe_exports_from_memory(memory: &dyn MemoryTrait, base: u64) -> Result<Vec<PeExport>> {
-    read_pe_exports_from_memory_with_notes(memory, base).map(|(exports, _)| exports)
+    read_pe_exports_from_memory_typed(memory, base).map_err(anyhow::Error::from)
+}
+
+/// [`read_pe_exports_from_memory`] with its refusal typed.
+pub fn read_pe_exports_from_memory_typed(
+    memory: &dyn MemoryTrait,
+    base: u64,
+) -> std::result::Result<Vec<PeExport>, PeExportsError> {
+    read_pe_exports_from_memory_with_notes_typed(memory, base).map(|(exports, _)| exports)
 }
 
 /// [`read_pe_exports_from_memory`], with every leniency the walk took named.
@@ -213,9 +613,23 @@ pub fn read_pe_exports_from_memory_with_notes(
     memory: &dyn MemoryTrait,
     base: u64,
 ) -> Result<(Vec<PeExport>, Vec<LoadNote>)> {
-    let headers = mapped_headers(memory, base)?;
+    read_pe_exports_from_memory_with_notes_typed(memory, base).map_err(anyhow::Error::from)
+}
+
+/// [`read_pe_exports_from_memory_with_notes`] with its refusal typed.
+pub fn read_pe_exports_from_memory_with_notes_typed(
+    memory: &dyn MemoryTrait,
+    base: u64,
+) -> std::result::Result<(Vec<PeExport>, Vec<LoadNote>), PeExportsError> {
+    let headers = mapped_headers(memory, base).map_err(|error| PeExportsError::Headers {
+        reason: format!("{error:#}"),
+    })?;
     let Some((directory_rva, directory_size)) =
-        directory_slot(memory, base, &headers, pe::IMAGE_DIRECTORY_ENTRY_EXPORT)?
+        directory_slot(memory, base, &headers, pe::IMAGE_DIRECTORY_ENTRY_EXPORT).map_err(
+            |error| PeExportsError::Headers {
+                reason: format!("{error:#}"),
+            },
+        )?
     else {
         return Ok((Vec::new(), Vec::new()));
     };
@@ -228,6 +642,7 @@ pub fn read_pe_exports_from_memory_with_notes(
         size_of_image: headers.size_of_image,
     };
     walk_exports(&source, (directory_rva, directory_size))
+        .map(|(exports, notes, _)| (exports, notes))
 }
 
 /// **The core.** The export directory at `directory` of `source`, one
@@ -237,36 +652,74 @@ pub fn read_pe_exports_from_memory_with_notes(
 pub(crate) fn walk_exports(
     source: &dyn RvaSource,
     directory: (u32, u32),
-) -> Result<(Vec<PeExport>, Vec<LoadNote>)> {
+) -> std::result::Result<Walked, PeExportsError> {
+    type Walk<T> = std::result::Result<T, PeExportsError>;
     let (directory_rva, directory_size) = directory;
     let who = source.who();
     let size_of_image = source.size_of_image();
     let mut notes = Vec::new();
+    // Reads that overlapped a zeroed tail (fix round 1, L6), collected
+    // from inside the read closures.
+    let tainted: std::cell::RefCell<Vec<TaintedRead>> = std::cell::RefCell::new(Vec::new());
+    let truncated = source.truncated_ranges();
+    let taint = |what: &str, rva: u32, size: u32| {
+        for &(tail_rva, tail_len) in truncated {
+            let read_end = u64::from(rva) + u64::from(size);
+            let tail_end = u64::from(tail_rva) + u64::from(tail_len);
+            if u64::from(rva) < tail_end && u64::from(tail_rva) < read_end {
+                tainted.borrow_mut().push(TaintedRead {
+                    what: what.to_string(),
+                    rva,
+                    size,
+                    range: (tail_rva, tail_len),
+                });
+            }
+        }
+    };
 
     // Bounds and a read, both in RVAs: every range is checked against
     // `SizeOfImage` before it is read.
-    let inside = |what: &str, rva: u32, size: u32| -> Result<()> {
-        let end = rva.checked_add(size).ok_or_else(|| {
-            anyhow::anyhow!(
-                "{what} of {who} declares RVA {rva:#x} and size {size:#x}, which overflow a 32-bit RVA"
-            )
-        })?;
+    let inside = |what: &str, rva: u32, size: u32| -> Walk<()> {
+        let end = rva
+            .checked_add(size)
+            .ok_or_else(|| PeExportsError::TableOverflowsRva {
+                image: who.clone(),
+                table: what.to_string(),
+                rva,
+                size,
+            })?;
         if end > size_of_image {
-            bail!(
-                "{what} of {who} declares RVA {rva:#x} and size {size:#x}, ending at RVA {end:#x} past the image's SizeOfImage {size_of_image:#x}"
-            );
+            return Err(PeExportsError::OutsideImage {
+                image: who.clone(),
+                table: what.to_string(),
+                rva,
+                size,
+                size_of_image,
+            });
         }
         Ok(())
     };
-    let read_u32s = |what: &str, rva: u32, count: u32| -> Result<Vec<u32>> {
-        let size = count.checked_mul(4).ok_or_else(|| {
-            anyhow::anyhow!("{what} of {who}: {count} four-byte entries overflow a 32-bit size")
-        })?;
+    let unreadable = |what: &str, rva: u32, error: anyhow::Error| PeExportsError::Unreadable {
+        image: who.clone(),
+        what: what.to_string(),
+        rva,
+        reason: format!("{error:#}"),
+    };
+    let read_u32s = |what: &str, rva: u32, count: u32| -> Walk<Vec<u32>> {
+        let size = count
+            .checked_mul(4)
+            .ok_or_else(|| PeExportsError::CountOverflowsSize {
+                image: who.clone(),
+                table: what.to_string(),
+                count,
+                entry_size: 4,
+            })?;
         inside(what, rva, size)?;
+        taint(what, rva, size);
         let mut bytes = vec![0u8; size as usize];
         source
             .read(rva, &mut bytes)
-            .with_context(|| format!("reading {what} of {who} at RVA {rva:#x}"))?;
+            .map_err(|error| unreadable(what, rva, error))?;
         Ok(bytes
             .as_chunks::<4>()
             .0
@@ -274,15 +727,21 @@ pub(crate) fn walk_exports(
             .map(|chunk| u32::from_le_bytes(*chunk))
             .collect())
     };
-    let read_u16s = |what: &str, rva: u32, count: u32| -> Result<Vec<u16>> {
-        let size = count.checked_mul(2).ok_or_else(|| {
-            anyhow::anyhow!("{what} of {who}: {count} two-byte entries overflow a 32-bit size")
-        })?;
+    let read_u16s = |what: &str, rva: u32, count: u32| -> Walk<Vec<u16>> {
+        let size = count
+            .checked_mul(2)
+            .ok_or_else(|| PeExportsError::CountOverflowsSize {
+                image: who.clone(),
+                table: what.to_string(),
+                count,
+                entry_size: 2,
+            })?;
         inside(what, rva, size)?;
+        taint(what, rva, size);
         let mut bytes = vec![0u8; size as usize];
         source
             .read(rva, &mut bytes)
-            .with_context(|| format!("reading {what} of {who} at RVA {rva:#x}"))?;
+            .map_err(|error| unreadable(what, rva, error))?;
         Ok(bytes
             .as_chunks::<2>()
             .0
@@ -295,7 +754,7 @@ pub(crate) fn walk_exports(
     // into a page the memory does not hold is an error naming it. `None`
     // when the string reaches `SizeOfImage` without a NUL: the caller
     // decides whether that is a dropped name (`PE1013`) or a refusal.
-    let read_name = |what: &str, rva: u32| -> Result<Option<String>> {
+    let read_name = |what: &str, rva: u32| -> Walk<Option<String>> {
         let mut bytes = Vec::new();
         loop {
             let at = u32::try_from(bytes.len())
@@ -307,26 +766,47 @@ pub(crate) fn walk_exports(
             let mut byte = [0u8; 1];
             source
                 .read(at, &mut byte)
-                .with_context(|| format!("reading {what} of {who} at RVA {rva:#x}"))?;
+                .map_err(|error| unreadable(what, rva, error))?;
             if byte[0] == 0 {
+                // The string's bytes, terminator included: a name that
+                // *starts* in the zeroed tail is an empty string read from
+                // zeros, which is the case that most needs naming.
+                taint(
+                    what,
+                    rva,
+                    u32::try_from(bytes.len())
+                        .unwrap_or(u32::MAX)
+                        .saturating_add(1),
+                );
                 break;
             }
             if bytes.len() == MAX_EXPORT_NAME_LENGTH {
-                bail!(
-                    "{what} of {who} at RVA {rva:#x} is longer than the {MAX_EXPORT_NAME_LENGTH} bytes this reader will read (pe_exports::MAX_EXPORT_NAME_LENGTH)"
-                );
+                return Err(PeExportsError::NameTooLong {
+                    image: who.clone(),
+                    what: what.to_string(),
+                    rva,
+                    cap: MAX_EXPORT_NAME_LENGTH,
+                });
             }
             bytes.push(byte[0]);
         }
-        String::from_utf8(bytes).map(Some).map_err(|error| {
-            anyhow::anyhow!("{what} of {who} at RVA {rva:#x} is not UTF-8: {error}")
-        })
+        String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|error| PeExportsError::NameNotUtf8 {
+                image: who.clone(),
+                what: what.to_string(),
+                rva,
+                reason: error.to_string(),
+            })
     };
 
     if directory_size < EXPORT_DIRECTORY_SIZE {
-        bail!(
-            "the export directory of {who} at RVA {directory_rva:#x} declares size {directory_size:#x}, which is smaller than IMAGE_EXPORT_DIRECTORY"
-        );
+        return Err(PeExportsError::TooSmall {
+            image: who.clone(),
+            rva: directory_rva,
+            size: directory_size,
+            minimum: EXPORT_DIRECTORY_SIZE,
+        });
     }
     let directory = read_u32s(
         "the export directory",
@@ -344,11 +824,11 @@ pub(crate) fn walk_exports(
     if name_rva == 0 {
         notes.push(LoadNote::ExportNameRvaZero);
     }
-    let ordinal_base = u16::try_from(ordinal_base).map_err(|_| {
-        anyhow::anyhow!(
-            "the export directory of {who} declares an ordinal Base of {ordinal_base}, which does not fit the 16-bit ordinal a loader looks up"
-        )
-    })?;
+    let ordinal_base =
+        u16::try_from(ordinal_base).map_err(|_| PeExportsError::OrdinalBaseAboveU16 {
+            image: who.clone(),
+            base: ordinal_base,
+        })?;
     let directory_extent =
         u64::from(directory_rva)..u64::from(directory_rva) + u64::from(directory_size);
     let mut note_outside = |table: ExportTable, rva: u32| {
@@ -381,9 +861,11 @@ pub(crate) fn walk_exports(
         // no input could reach).
         let max_count = u32::from(u16::MAX - ordinal_base) + 1;
         if number_of_functions > max_count {
-            bail!(
-                "the export directory of {who} declares NumberOfFunctions = {number_of_functions} with ordinal Base {ordinal_base}, so its last ordinal would not fit in 16 bits"
-            );
+            return Err(PeExportsError::OrdinalsPastU16 {
+                image: who.clone(),
+                number_of_functions,
+                ordinal_base,
+            });
         }
         note_outside(ExportTable::Functions, address_of_functions);
         read_u32s(
@@ -397,14 +879,17 @@ pub(crate) fn walk_exports(
         (Vec::new(), Vec::new())
     } else {
         if address_of_name_ordinals == 0 {
-            bail!(
-                "the export directory of {who} declares AddressOfNames {address_of_names:#x} and no AddressOfNameOrdinals: a name table with no ordinal table names nothing"
-            );
+            return Err(PeExportsError::NamesWithoutOrdinals {
+                image: who.clone(),
+                address_of_names,
+            });
         }
         if number_of_names > MAX_EXPORT_ENTRIES {
-            bail!(
-                "the export directory of {who} declares NumberOfNames = {number_of_names}, above the {MAX_EXPORT_ENTRIES} this reader will read (pe_exports::MAX_EXPORT_ENTRIES)"
-            );
+            return Err(PeExportsError::CountAboveCeiling {
+                image: who.clone(),
+                declared: number_of_names,
+                cap: MAX_EXPORT_ENTRIES,
+            });
         }
         note_outside(ExportTable::Names, address_of_names);
         note_outside(ExportTable::NameOrdinals, address_of_name_ordinals);
@@ -434,27 +919,38 @@ pub(crate) fn walk_exports(
                 address,
             )?
             else {
-                bail!(
-                    "the forwarder string of export ordinal {ordinal} of {who} at RVA {address:#x} runs past the image's SizeOfImage {size_of_image:#x} without a terminating NUL"
-                );
+                return Err(PeExportsError::ForwarderUnterminated {
+                    image: who.clone(),
+                    ordinal,
+                    rva: address,
+                    size_of_image,
+                });
             };
             let Some((library, symbol)) = forward.rsplit_once('.') else {
-                bail!(
-                    "export ordinal {ordinal} of {who} forwards to `{forward}`, which has no `.` separating the library from the symbol"
-                );
+                return Err(PeExportsError::ForwarderWithoutDot {
+                    image: who.clone(),
+                    ordinal,
+                    forward,
+                });
             };
             match symbol.strip_prefix('#') {
                 Some(digits) => PeExportTarget::ForwardByOrdinal {
                     library: library.to_owned(),
                     ordinal: parse_forwarded_ordinal(digits).ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "export ordinal {ordinal} of {who} forwards to `{forward}`, whose ordinal is not a 16-bit decimal number"
-                        )
+                        PeExportsError::ForwarderOrdinalNotU16 {
+                            image: who.clone(),
+                            ordinal,
+                            forward: forward.clone(),
+                        }
                     })?,
                 },
-                None if symbol.is_empty() => bail!(
-                    "export ordinal {ordinal} of {who} forwards to `{forward}`, which names no symbol after the `.`"
-                ),
+                None if symbol.is_empty() => {
+                    return Err(PeExportsError::ForwarderWithoutSymbol {
+                        image: who.clone(),
+                        ordinal,
+                        forward: forward.clone(),
+                    });
+                }
                 None => PeExportTarget::ForwardByName {
                     library: library.to_owned(),
                     name: symbol.to_owned(),
@@ -520,7 +1016,7 @@ pub(crate) fn walk_exports(
         };
         export.name = Some(name);
     }
-    Ok((out, notes))
+    Ok((out, notes, tainted.into_inner()))
 }
 
 /// The digits after `#` in a forwarder string, as the loader parses them:
@@ -589,7 +1085,7 @@ mod tests {
         put(&mut directory, 32, 0x3000); // AddressOfNames
         put(&mut directory, 36, 0x3000 + 4 * MAX_EXPORT_ENTRIES); // AddressOfNameOrdinals
         let source = ZeroImage { directory };
-        let (exports, _) = walk_exports(&source, (ZERO_IMAGE_DIRECTORY, EXPORT_DIRECTORY_SIZE))
+        let (exports, _, _) = walk_exports(&source, (ZERO_IMAGE_DIRECTORY, EXPORT_DIRECTORY_SIZE))
             .expect("a million names is the ceiling, not past it");
         assert_eq!(exports.len(), 1);
 

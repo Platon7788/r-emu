@@ -1,0 +1,603 @@
+//! One refusal model for every reader in this crate — wave 6, task 1
+//! (VectRE items 4 and 28): what a load or a read found wrong with a file,
+//! how bad it was, and a stable code the consumer can filter on.
+//!
+//! # The three severities
+//!
+//! - [`Severity::Refused`] — the reader did not produce a result. A
+//!   `Refused` entry never sits on an `Ok`: it is what the reader's error
+//!   enum ([`crate::pe_image::PeLoadError`], [`crate::pe_exports::PeExportsError`],
+//!   [`crate::pe_exception::PeExceptionError`]) says, and
+//!   [`Diagnostics`] carries it only when a caller folds an error in.
+//! - [`Severity::Degraded`] — the result is missing something the file
+//!   declared, **and says which**: a data directory dropped whole because it
+//!   lies past `SizeOfImage` ([`PeLoadError::DirectoryPastImage`] under
+//!   [`DirectoryPolicy::Lenient`]), a section whose raw range the file did
+//!   not hold to the end ([`TruncatedFilePolicy::MapWhatIsThere`]). Item 24
+//!   of the consumer's list is the rule: nothing is truncated silently, a
+//!   partial thing is dropped whole and named.
+//! - [`Severity::Note`] — the result is complete; the reader took a
+//!   leniency the Windows loader takes, or found something worth naming
+//!   (the load config's Dynamic Value Relocation Table). Every
+//!   [`LoadNote`] of wave 5 task 8 is a `Note` here, code unchanged.
+//!
+//! # The code table — three ranges, never renumbered
+//!
+//! | range | what | where the variants live |
+//! |---|---|---|
+//! | `PE0001`..`PE0999` | refusals and degradations of a load or a read (this task) — plus two `Note`s, `PE0014` and `PE0017`, findings rather than leniencies | [`PeLoadError`], [`REGISTRY`] below |
+//! | `PE1001`..`PE1999` | leniencies taken by the Windows loader's rule (wave 5 task 8) | [`LoadNote`], `pe_load_note.rs` — the codes are what survived the fold into this type |
+//! | `PE2001`..`PE2999` | **reserved** for wave 6 task 10 (unpack-by-emulation notes) | not yet |
+//!
+//! A code, once printed by a released `rdex`, means the same thing forever:
+//! a variant may gain fields or a better sentence, never a different number,
+//! and a retired one keeps its line marked reserved (as `PE1002` is). The
+//! `PE0xxx` lines:
+//!
+//! | code | name | severity | raised by |
+//! |---|---|---|---|
+//! | `PE0001` | `relocations-malformed` | Refused | [`PeLoadError::MalformedRelocations`] — a block or entry `LdrRelocateImageWithBias` would refuse or fault on, found on a rebase |
+//! | `PE0002` | `directory-past-image` | Refused / Degraded | [`PeLoadError::DirectoryPastImage`]; under `Lenient` the directory is dropped whole, `data_directory(i)` answers `None`, and this names it |
+//! | `PE0003` | `section-past-image` | Refused | [`PeLoadError::SectionPastImage`] — never lenient: a section is address space, not a directory |
+//! | `PE0004` | `sections-overlap` | Refused | [`PeLoadError::SectionsOverlap`] |
+//! | `PE0005` | `image-too-large` | Refused | [`PeLoadError::ImageTooLarge`] against [`crate::limits::MAX_IMAGE_SIZE`] |
+//! | `PE0006` | `managed-image` | Refused | [`PeLoadError::ManagedImage`] — under both policies; item 8 gives .NET a reader, not a load |
+//! | `PE0007` | `not-pe` | Refused | [`PeLoadError::NotPe`] |
+//! | `PE0008` | `file-truncated` | Refused / Degraded | [`PeLoadError::TruncatedFile`]; under `MapWhatIsThere` the bytes the file holds are mapped, the rest is zero, and this names the section and the missing count |
+//! | `PE0009` | `not-relocatable` | Refused | [`PeLoadError::NotRelocatable`] — a base other than the preferred one was asked for and the image cannot move: no relocation directory, `RELOCS_STRIPPED`, or `LoadOptions::relocate` is `false` |
+//! | `PE0010` | `unsupported-machine` | Refused | [`PeLoadError::UnsupportedMachine`] |
+//! | `PE0011` | `machine-width-mismatch` | Refused | [`PeLoadError::MachineWidthMismatch`] |
+//! | `PE0012` | `directory-zero-rva` | Refused / Degraded | [`PeLoadError::DirectoryZeroRva`] — a size with no RVA; under `Lenient` dropped and named |
+//! | `PE0013` | `header-geometry` | Refused | [`PeLoadError::HeaderGeometry`] — `SizeOfHeaders` past the image or the file, `FileAlignment`, a section or raw pointer off its alignment, a raw offset that overflows, an `ImageBase` field outside the headers: corruption of the header, each with its old sentence |
+//! | `PE0014` | `dynamic-value-relocation-table` | Note | the load config declares a Dynamic Value Relocation Table (retpoline / import-optimisation relocations, every Win10+ system DLL); detected and named under [`DynamicRelocsPolicy::Note`], applied by nobody here (D9) |
+//! | `PE0015` | `section-alignment-below-page` | Refused | [`PeLoadError::SectionAlignmentBelowPage`] — a **limitation of this loader**, not corruption: Windows raw-maps an image whose `SectionAlignment` is below a page, and this loader maps each section with its own page rights (fix round 1, M3) |
+//! | `PE0016` | `read-from-truncated-tail` | Degraded | a reader read bytes from the zeroed tail of a section mapped short under [`TruncatedFilePolicy::MapWhatIsThere`] (`PE0008`): the result is complete in shape and *not* what the file would have said — `read_pe_exports_with_diagnostics` records one per table or string, naming the section and the range; [`PeImage::truncated_ranges`] is the list a reader asks (fix round 1, L6) |
+//! | `PE0017` | `import-size-ignored` | Note | the import or delay-import directory declares a `Size` that would run past the image; Windows and `read_pe_imports` walk those two by RVA alone and never read the size, so under [`DirectoryPolicy::Lenient`] the slot is kept and the size named (fix round 1, M2) |
+//!
+//! # The conversion route — decided here, followed by every later task
+//!
+//! Every reader's refusals are **one `#[non_exhaustive]` enum** that
+//! implements `std::error::Error` and `Display`. The enum is the
+//! implementation: the reader's body returns it. Two doors open onto it:
+//!
+//! 1. the typed door — `PeImage::load_with(..) -> Result<_, PeLoadError>`,
+//!    `read_pe_exports_typed(..) -> Result<_, PeExportsError>`,
+//!    `read_pe_exception_directory_typed(..) -> Result<_, PeExceptionError>`;
+//! 2. the `anyhow` door the consumer already calls — `PeImage::load`,
+//!    `load_at`, `read_pe_exports`, `read_pe_exception_directory` and the
+//!    rest — kept with their exact signatures, each now
+//!    `typed(..).map_err(anyhow::Error::from)`. Their callers see the same
+//!    sentences they saw before (each `Display` reproduces the old text,
+//!    substring for substring — `pe_load_lenient_test.rs` pins the ones the
+//!    consumer and this crate's tests match on), and can
+//!    `error.downcast_ref::<PeExportsError>()` to get the type back.
+//!
+//! So a later task that adds a reader ships the enum, the `_typed` function,
+//! and — only if the consumer's grep shows an `anyhow` caller, or the
+//! reader's siblings have one — the `anyhow` wrapper beside it. Never a
+//! second implementation, never a string the enum cannot say.
+//!
+//! [`PeLoadError`]: crate::pe_image::PeLoadError
+//! [`PeLoadError::DirectoryPastImage`]: crate::pe_image::PeLoadError::DirectoryPastImage
+//! [`PeLoadError::MalformedRelocations`]: crate::pe_image::PeLoadError::MalformedRelocations
+//! [`PeLoadError::SectionPastImage`]: crate::pe_image::PeLoadError::SectionPastImage
+//! [`PeLoadError::SectionsOverlap`]: crate::pe_image::PeLoadError::SectionsOverlap
+//! [`PeLoadError::ImageTooLarge`]: crate::pe_image::PeLoadError::ImageTooLarge
+//! [`PeLoadError::ManagedImage`]: crate::pe_image::PeLoadError::ManagedImage
+//! [`PeLoadError::NotPe`]: crate::pe_image::PeLoadError::NotPe
+//! [`PeLoadError::TruncatedFile`]: crate::pe_image::PeLoadError::TruncatedFile
+//! [`PeLoadError::NotRelocatable`]: crate::pe_image::PeLoadError::NotRelocatable
+//! [`PeLoadError::UnsupportedMachine`]: crate::pe_image::PeLoadError::UnsupportedMachine
+//! [`PeLoadError::MachineWidthMismatch`]: crate::pe_image::PeLoadError::MachineWidthMismatch
+//! [`PeLoadError::DirectoryZeroRva`]: crate::pe_image::PeLoadError::DirectoryZeroRva
+//! [`PeLoadError::HeaderGeometry`]: crate::pe_image::PeLoadError::HeaderGeometry
+//! [`PeLoadError::SectionAlignmentBelowPage`]: crate::pe_image::PeLoadError::SectionAlignmentBelowPage
+//! [`PeImage::truncated_ranges`]: crate::pe_image::PeImage::truncated_ranges
+//! [`DirectoryPolicy::Lenient`]: crate::pe_image::DirectoryPolicy::Lenient
+//! [`TruncatedFilePolicy::MapWhatIsThere`]: crate::pe_image::TruncatedFilePolicy::MapWhatIsThere
+//! [`DynamicRelocsPolicy::Note`]: crate::pe_image::DynamicRelocsPolicy::Note
+//! [`LoadNote`]: crate::pe_load_note::LoadNote
+
+use core::fmt;
+
+use crate::pe_load_note::LoadNote;
+
+/// How bad one finding is. Ordered: `Refused > Degraded > Note`.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum Severity {
+    /// The reader took a leniency the loader takes, or found something worth
+    /// naming; the result is complete.
+    Note,
+    /// The result is missing something the file declared, and this says which.
+    Degraded,
+    /// The reader produced no result.
+    Refused,
+}
+
+impl Severity {
+    /// The lower-case word `Display` prints: `refused`, `degraded`, `note`.
+    pub fn word(self) -> &'static str {
+        match self {
+            Severity::Refused => "refused",
+            Severity::Degraded => "degraded",
+            Severity::Note => "note",
+        }
+    }
+}
+
+impl fmt::Display for Severity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.word())
+    }
+}
+
+/// One finding: a code from the registry, a severity, the thing it is about
+/// (`"relocations"`, `"directory 12 (IAT)"`, `"section .vmp0"`) and the
+/// sentence a person reads.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct Refusal {
+    /// The registry code, `PE0001`-style — stable, never renumbered. Under
+    /// the `serde` feature a code is deserialized by looking it up in the
+    /// two issued ranges ([`REGISTRY`], [`LoadNote::CODES`]), so a code no
+    /// `rdex` ever printed is refused rather than leaked in (the manual
+    /// `Deserialize` below).
+    pub code: &'static str,
+    /// How bad.
+    pub severity: Severity,
+    /// What it is about.
+    pub subject: String,
+    /// The sentence, without the code (`Display` puts the code in front).
+    pub message: String,
+}
+
+impl Refusal {
+    /// A finding with every field named — the constructor, since the struct
+    /// is `#[non_exhaustive]` and a later task may add a field.
+    pub fn new(
+        severity: Severity,
+        subject: impl Into<String>,
+        message: impl Into<String>,
+        code: &'static str,
+    ) -> Self {
+        Refusal {
+            code,
+            severity,
+            subject: subject.into(),
+            message: message.into(),
+        }
+    }
+
+    /// A [`Severity::Degraded`] finding.
+    pub fn degraded(
+        subject: impl Into<String>,
+        message: impl Into<String>,
+        code: &'static str,
+    ) -> Self {
+        Refusal::new(Severity::Degraded, subject, message, code)
+    }
+
+    /// A [`Severity::Note`] finding.
+    pub fn note(
+        subject: impl Into<String>,
+        message: impl Into<String>,
+        code: &'static str,
+    ) -> Self {
+        Refusal::new(Severity::Note, subject, message, code)
+    }
+
+    /// The registry line for this finding's code, when the code is in the
+    /// `PE0xxx` table (a `PE1xxx` code's line is `LoadNote`'s catalogue).
+    pub fn registry_entry(&self) -> Option<&'static CodeEntry> {
+        REGISTRY.iter().find(|entry| entry.code == self.code)
+    }
+}
+
+impl fmt::Display for Refusal {
+    /// `PE0002: directory 12 (IAT) at 0x…+0x… lies past SizeOfImage 0x…`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl From<LoadNote> for Refusal {
+    /// A wave-5 leniency as a `Note`, code unchanged, the subject read off
+    /// the variant, the message the note's own sentence without its
+    /// `PE1nnn: ` prefix (which `Display` puts back).
+    fn from(note: LoadNote) -> Self {
+        let code = note.code();
+        // One arm per variant and no wildcard: the next `LoadNote` does not
+        // compile until it says what it is about (fix round 1, L2).
+        let subject = match &note {
+            LoadNote::UnalignedRelocationBlock { .. }
+            | LoadNote::RelocationBlockSizeZeroEndsTheTable { .. }
+            | LoadNote::RelocationsNotWalked { .. }
+            | LoadNote::HighAdjRelocation { .. } => "relocations".to_string(),
+            LoadNote::SectionRawDataRoundedToSector { section, .. } => {
+                format!("section {section}")
+            }
+            LoadNote::ExportTableOutsideDirectory { .. }
+            | LoadNote::ExportNameRvaZero
+            | LoadNote::ExportEntryOutsideImage { .. }
+            | LoadNote::ExportNameOutsideImage { .. }
+            | LoadNote::ExportNamesNotSorted { .. }
+            | LoadNote::ExportNameIndexPastTable { .. }
+            | LoadNote::ExportAddressTableAtRvaZero { .. }
+            | LoadNote::ExportNameUnterminated { .. } => "exports".to_string(),
+        };
+        let text = note.to_string();
+        let message = text
+            .strip_prefix(code)
+            .and_then(|rest| rest.strip_prefix(": "))
+            .unwrap_or(&text)
+            .to_string();
+        Refusal::new(Severity::Note, subject, message, code)
+    }
+}
+
+/// Everything a load (or a caller folding reader errors in) found, in the
+/// order it was found. Empty for a file nothing was said about.
+#[non_exhaustive]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Diagnostics {
+    /// Every entry, in the order it was recorded.
+    pub entries: Vec<Refusal>,
+}
+
+impl Diagnostics {
+    /// No findings yet.
+    pub fn new() -> Self {
+        Diagnostics::default()
+    }
+
+    /// Record one finding.
+    pub fn push(&mut self, entry: Refusal) {
+        self.entries.push(entry);
+    }
+
+    /// Nothing was found.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// How many findings.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Every entry, in order.
+    pub fn iter(&self) -> impl Iterator<Item = &Refusal> {
+        self.entries.iter()
+    }
+
+    /// The entries of one severity, in order.
+    pub fn with_severity(&self, severity: Severity) -> impl Iterator<Item = &Refusal> {
+        self.entries
+            .iter()
+            .filter(move |entry| entry.severity == severity)
+    }
+
+    /// The `Refused` entries.
+    pub fn refused(&self) -> Vec<&Refusal> {
+        self.with_severity(Severity::Refused).collect()
+    }
+
+    /// The `Degraded` entries.
+    pub fn degraded(&self) -> Vec<&Refusal> {
+        self.with_severity(Severity::Degraded).collect()
+    }
+
+    /// The `Note` entries.
+    pub fn notes(&self) -> Vec<&Refusal> {
+        self.with_severity(Severity::Note).collect()
+    }
+
+    /// Every entry carrying `code`.
+    pub fn by_code(&self, code: &str) -> Vec<&Refusal> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.code == code)
+            .collect()
+    }
+
+    /// The worst severity recorded, or `None` when empty.
+    pub fn worst(&self) -> Option<Severity> {
+        self.entries.iter().map(|entry| entry.severity).max()
+    }
+}
+
+impl fmt::Display for Diagnostics {
+    /// One line per entry, severity first: `degraded PE0002: directory 12 (IAT) …`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (index, entry) in self.entries.iter().enumerate() {
+            if index > 0 {
+                f.write_str("\n")?;
+            }
+            write!(f, "{} {entry}", entry.severity)?;
+        }
+        Ok(())
+    }
+}
+
+impl IntoIterator for Diagnostics {
+    type Item = Refusal;
+    type IntoIter = std::vec::IntoIter<Refusal>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a Diagnostics {
+    type Item = &'a Refusal;
+    type IntoIter = std::slice::Iter<'a, Refusal>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.iter()
+    }
+}
+
+/// The `&'static str` for a code any range of the table knows, or `None`.
+pub fn known_code(code: &str) -> Option<&'static str> {
+    REGISTRY
+        .iter()
+        .map(|entry| entry.code)
+        .chain(LoadNote::CODES.iter().copied())
+        .find(|known| *known == code)
+}
+
+/// `serde`: the wire shape of a [`Refusal`] — the same four fields, the
+/// code as owned text — looked up through [`known_code`] on the way in, so
+/// the in-memory type keeps its `&'static str`.
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for Refusal {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        struct Wire {
+            code: String,
+            severity: Severity,
+            subject: String,
+            message: String,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        let code = known_code(&wire.code).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "`{}` is not a code any range of rdex's diagnostics registry knows (PE0xxx, PE1xxx)",
+                wire.code
+            ))
+        })?;
+        Ok(Refusal {
+            code,
+            severity: wire.severity,
+            subject: wire.subject,
+            message: wire.message,
+        })
+    }
+}
+
+/// One line of the `PE0xxx` registry.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CodeEntry {
+    /// `PE0001`..
+    pub code: &'static str,
+    /// The kebab-case name, as the module doc's table spells it.
+    pub name: &'static str,
+    /// The severities the code is raised at.
+    pub severities: &'static [Severity],
+}
+
+/// `PE0001` — see the module doc's table.
+pub const RELOCATIONS_MALFORMED: &str = "PE0001";
+/// `PE0002`.
+pub const DIRECTORY_PAST_IMAGE: &str = "PE0002";
+/// `PE0003`.
+pub const SECTION_PAST_IMAGE: &str = "PE0003";
+/// `PE0004`.
+pub const SECTIONS_OVERLAP: &str = "PE0004";
+/// `PE0005`.
+pub const IMAGE_TOO_LARGE: &str = "PE0005";
+/// `PE0006`.
+pub const MANAGED_IMAGE: &str = "PE0006";
+/// `PE0007`.
+pub const NOT_PE: &str = "PE0007";
+/// `PE0008`.
+pub const FILE_TRUNCATED: &str = "PE0008";
+/// `PE0009`.
+pub const NOT_RELOCATABLE: &str = "PE0009";
+/// `PE0010`.
+pub const UNSUPPORTED_MACHINE: &str = "PE0010";
+/// `PE0011`.
+pub const MACHINE_WIDTH_MISMATCH: &str = "PE0011";
+/// `PE0012`.
+pub const DIRECTORY_ZERO_RVA: &str = "PE0012";
+/// `PE0013`.
+pub const HEADER_GEOMETRY: &str = "PE0013";
+/// `PE0014`.
+pub const DYNAMIC_VALUE_RELOCATION_TABLE: &str = "PE0014";
+/// `PE0015`.
+pub const SECTION_ALIGNMENT_BELOW_PAGE: &str = "PE0015";
+/// `PE0016`.
+pub const READ_FROM_TRUNCATED_TAIL: &str = "PE0016";
+/// `PE0017`.
+pub const IMPORT_SIZE_IGNORED: &str = "PE0017";
+
+/// The `PE0xxx` table, in code order — the module doc's table as data, so a
+/// test can hold the two to each other and a consumer can list what a code
+/// means. `PE1xxx` is [`LoadNote::CODES`]; `PE2xxx` is reserved.
+pub const REGISTRY: &[CodeEntry] = &[
+    CodeEntry {
+        code: RELOCATIONS_MALFORMED,
+        name: "relocations-malformed",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: DIRECTORY_PAST_IMAGE,
+        name: "directory-past-image",
+        severities: &[Severity::Refused, Severity::Degraded],
+    },
+    CodeEntry {
+        code: SECTION_PAST_IMAGE,
+        name: "section-past-image",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: SECTIONS_OVERLAP,
+        name: "sections-overlap",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: IMAGE_TOO_LARGE,
+        name: "image-too-large",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: MANAGED_IMAGE,
+        name: "managed-image",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: NOT_PE,
+        name: "not-pe",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: FILE_TRUNCATED,
+        name: "file-truncated",
+        severities: &[Severity::Refused, Severity::Degraded],
+    },
+    CodeEntry {
+        code: NOT_RELOCATABLE,
+        name: "not-relocatable",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: UNSUPPORTED_MACHINE,
+        name: "unsupported-machine",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: MACHINE_WIDTH_MISMATCH,
+        name: "machine-width-mismatch",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: DIRECTORY_ZERO_RVA,
+        name: "directory-zero-rva",
+        severities: &[Severity::Refused, Severity::Degraded],
+    },
+    CodeEntry {
+        code: HEADER_GEOMETRY,
+        name: "header-geometry",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: DYNAMIC_VALUE_RELOCATION_TABLE,
+        name: "dynamic-value-relocation-table",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: SECTION_ALIGNMENT_BELOW_PAGE,
+        name: "section-alignment-below-page",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: READ_FROM_TRUNCATED_TAIL,
+        name: "read-from-truncated-tail",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: IMPORT_SIZE_IGNORED,
+        name: "import-size-ignored",
+        severities: &[Severity::Note],
+    },
+];
+
+/// The first code of the range reserved for wave 6 task 10.
+pub const UNPACK_RANGE_FIRST: &str = "PE2001";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The registry is `PE0001..` with no gap, no repeat, and every name
+    /// distinct — the same shape `LoadNote::CODES` has one range up.
+    #[test]
+    fn the_registry_is_dense_and_distinct() {
+        for (index, entry) in REGISTRY.iter().enumerate() {
+            assert_eq!(entry.code, format!("PE{:04}", index + 1), "{}", entry.name);
+            assert!(!entry.severities.is_empty(), "{}", entry.name);
+        }
+        let mut names: Vec<&str> = REGISTRY.iter().map(|e| e.name).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), REGISTRY.len());
+        // The two other ranges do not collide with this one.
+        assert!(LoadNote::CODES.iter().all(|c| c.starts_with("PE1")));
+        assert!(UNPACK_RANGE_FIRST.starts_with("PE2"));
+    }
+
+    /// The module doc's table and the data agree line for line.
+    #[test]
+    fn the_module_doc_table_lists_every_registry_code_once() {
+        let source = include_str!("diagnostics.rs");
+        for entry in REGISTRY {
+            let row = format!("//! | `{}` | `{}` |", entry.code, entry.name);
+            assert_eq!(
+                source.matches(&row).count(),
+                1,
+                "the doc table must carry `{}` exactly once as `{row}`",
+                entry.code
+            );
+        }
+    }
+
+    #[test]
+    fn known_code_answers_both_ranges_and_nothing_else() {
+        assert_eq!(known_code("PE0002"), Some("PE0002"));
+        assert_eq!(known_code("PE1013"), Some("PE1013"));
+        assert_eq!(known_code("PE0099"), None);
+        assert_eq!(known_code("PE2001"), None, "reserved, not yet issued");
+    }
+
+    #[test]
+    fn a_load_note_folds_into_a_note_with_its_code_and_without_a_doubled_prefix() {
+        let note = LoadNote::RelocationsNotWalked {
+            reason: "the image is mapped at its preferred base",
+        };
+        let text = note.to_string();
+        let refusal = Refusal::from(note);
+        assert_eq!(refusal.severity, Severity::Note);
+        assert_eq!(refusal.code, "PE1003");
+        assert_eq!(refusal.subject, "relocations");
+        assert_eq!(
+            refusal.to_string(),
+            text,
+            "the fold prints the note's own line"
+        );
+        assert!(!refusal.message.starts_with("PE1003"));
+    }
+
+    #[test]
+    fn diagnostics_display_is_one_line_per_entry_severity_first() {
+        let mut diagnostics = Diagnostics::new();
+        diagnostics.push(Refusal::degraded(
+            "directory 12 (IAT)",
+            "directory 12 (IAT) at 0x9000+0x40 lies past SizeOfImage 0x6000",
+            DIRECTORY_PAST_IMAGE,
+        ));
+        diagnostics.push(Refusal::from(LoadNote::ExportNameRvaZero));
+        assert_eq!(
+            diagnostics.to_string(),
+            "degraded PE0002: directory 12 (IAT) at 0x9000+0x40 lies past SizeOfImage 0x6000\nnote PE1005: the export directory's Name is 0: a DLL that names itself nothing, which the loader never reads"
+        );
+        assert_eq!(diagnostics.degraded().len(), 1);
+        assert_eq!(diagnostics.notes().len(), 1);
+        assert!(diagnostics.refused().is_empty());
+        assert_eq!(diagnostics.by_code("PE1005").len(), 1);
+        assert_eq!(diagnostics.worst(), Some(Severity::Degraded));
+        assert!(Severity::Refused > Severity::Degraded && Severity::Degraded > Severity::Note);
+    }
+}

@@ -221,8 +221,26 @@ fn exercise(file: &[u8]) -> String {
         Err(_) => outcome.push_str("load:err "),
     }
     match PeImage::load_at(file, 0x2_0000_0000) {
-        Ok(_) => outcome.push_str("moved:ok"),
-        Err(_) => outcome.push_str("moved:err"),
+        Ok(_) => outcome.push_str("moved:ok "),
+        Err(_) => outcome.push_str("moved:err "),
+    }
+    // The lenient load (wave 6 task 1): the dropped-directory and
+    // map-what-is-there paths, and the typed readers over what it mapped.
+    match PeImage::load_lenient(file) {
+        Ok((image, diagnostics)) => {
+            outcome.push_str(&format!("lenient:ok/{} ", diagnostics.len()));
+            let _ = diagnostics.to_string();
+            let _ = rdex::pe_exports::read_pe_exports_typed(&image);
+            if let Ok((_, read)) = rdex::pe_exports::read_pe_exports_with_diagnostics(&image) {
+                let _ = read.to_string();
+            }
+            let _ = image.truncated_ranges();
+            let _ = rdex::pe_exception::read_pe_exception_directory_typed(&image);
+        }
+        Err(error) => {
+            let _ = error.to_string();
+            outcome.push_str("lenient:err ");
+        }
     }
     outcome
 }

@@ -812,8 +812,21 @@ pub struct ExceptionState {
     /// A context an unwind landed in, for the loop of the run at
     /// [`Landing::depth`] to apply once the engine has stopped — the runs
     /// between abandoned, each handing it up until that one.
+    ///
+    /// **Do not write this.** The dispatcher's loops consume every landing
+    /// they produce, and a landing written from outside breaks the sentinel
+    /// discipline every refusal in this file assumes — the run refuses it by
+    /// name. It stays `pub` only because making it crate-private is a
+    /// semver-major change (`cargo semver-checks`, `struct_pub_field_missing`,
+    /// measured 2026-09-19 — wave-5 final review L7, decided in wave 6 task
+    /// 1); the next declared baseline move makes it `pub(crate)`. Read it
+    /// through [`has_pending_landing`](Self::has_pending_landing); a test
+    /// plants one through [`__plant_landing_for_tests`](Self::__plant_landing_for_tests).
     pub landing: Option<Landing>,
     /// How many guest calls are in flight: zero in the run itself.
+    ///
+    /// **Do not write this** — the loops own it; see [`landing`](Self::landing)
+    /// for why it is still `pub`. Read it through [`depth`](Self::depth).
     pub depth: usize,
     /// How many runs owned by [`WindowsEnvironment::run_guest`] are on the
     /// stack: zero on the plain-hooks path, where no loop can restart the
@@ -825,14 +838,56 @@ pub struct ExceptionState {
     /// takes it on the way out; on the plain-hooks path
     /// (`ExecutionController::execute_with_hooks` with rdex's hooks) it
     /// stays here for the caller to read, and the next run clears it.
+    ///
+    /// **The door is [`WindowsEnvironment::take_unhandled_exception`]**, not
+    /// this field; see [`landing`](Self::landing) for why it is still `pub`.
     pub last_unhandled: Option<UnhandledException>,
     /// Whether an `int3` outside the trampoline page is left alone — the
     /// behaviour before the dispatcher existed — instead of raised as
-    /// `STATUS_BREAKPOINT`. Off by default; see
-    /// [`WindowsEnvironment::keep_int3_as_no_op`].
+    /// `STATUS_BREAKPOINT`. Off by default.
+    ///
+    /// **The door is [`WindowsEnvironment::keep_int3_as_no_op`]**, not this
+    /// field; see [`landing`](Self::landing) for why it is still `pub`.
     pub int3_is_no_op: bool,
     /// How the last unhandled walk ended, for the error that reports it.
     last_ending: String,
+}
+
+impl ExceptionState {
+    /// Whether a landing is pending — for a test that checks the loops
+    /// consumed the one it planted. `false` between runs is the invariant.
+    pub fn has_pending_landing(&self) -> bool {
+        self.landing.is_some()
+    }
+
+    /// How many guest calls are in flight: zero between runs.
+    pub fn depth(&self) -> usize {
+        self.depth
+    }
+
+    /// Whether an `int3` outside the trampoline page is a no-op; set through
+    /// [`WindowsEnvironment::keep_int3_as_no_op`].
+    pub fn int3_is_no_op(&self) -> bool {
+        self.int3_is_no_op
+    }
+
+    /// The exception the last run left unhandled, if any, without taking it
+    /// — [`WindowsEnvironment::take_unhandled_exception`] is the door that
+    /// takes it.
+    pub fn last_unhandled(&self) -> Option<&UnhandledException> {
+        self.last_unhandled.as_ref()
+    }
+
+    /// **Test door.** Plant `landing` as if a loop had produced it, so the
+    /// guards that refuse a stale or mislabelled one can be exercised
+    /// (`winapi_test.rs`, two tests). Not part of the API: no consumer has a
+    /// reason to write a landing (wave-5 final review, L7), and the tests go
+    /// through this door so the field can go crate-private at the next
+    /// baseline move without touching them.
+    #[doc(hidden)]
+    pub fn __plant_landing_for_tests(&mut self, landing: Landing) {
+        self.landing = Some(landing);
+    }
 }
 
 /// The first handle `AddVectoredExceptionHandler` hands out. Opaque on
@@ -2452,6 +2507,11 @@ impl WindowsEnvironment {
     /// answered as it would be there.
     pub fn keep_int3_as_no_op(&mut self, keep: bool) {
         self.state.exceptions.int3_is_no_op = keep;
+    }
+
+    /// Whether [`keep_int3_as_no_op`](Self::keep_int3_as_no_op) is on.
+    pub fn int3_is_no_op(&self) -> bool {
+        self.state.exceptions.int3_is_no_op
     }
 
     // -----------------------------------------------------------------------

@@ -1666,6 +1666,218 @@ mod oracle {
             "loader-parity fixtures: {checked} fixture measurements at both widths matched their pinned verdicts; {probed_relocated_bytes} bytes at relocated sites compared with the host's"
         );
     }
+
+    // -----------------------------------------------------------------------
+    // Leg 4 (wave 6 task 1, fix round 1 M1/L7): the lenient fixtures through
+    // ntdll
+    // -----------------------------------------------------------------------
+
+    /// What `ntdll` was measured to do with one lenient fixture, at both
+    /// widths — the **loader**, not the memory manager alone
+    /// (`pe_image_host_oracle.rs` measures that one with an image-resource
+    /// mapping).
+    enum NtdllVerdict {
+        /// `LoadLibraryExW(DONT_RESOLVE_DLL_REFERENCES)` succeeds at the
+        /// preferred base and every probed byte range equals
+        /// `load_lenient`'s.
+        Loads,
+        /// `LoadLibraryExW` fails with these `GetLastError`s at 64 and 32
+        /// bits.
+        Refuses { x64: u32, x86: u32 },
+    }
+
+    /// Read off the printout of
+    /// [`lenient_fixtures_load_or_fail_in_ntdll_as_measured`] on 2026-09-19
+    /// (Windows 11 Pro 10.0.26200), the same at both widths:
+    ///
+    /// - `broken_chain`, `reloc_slot_past_image`, `iat_past_image`,
+    ///   `import_size_garbled`: **ntdll loads each at its preferred base**
+    ///   and the `.data` pointer is the file's. A relocation directory
+    ///   slot past `SizeOfImage`, an IAT slot partly past it, an import
+    ///   `Size` of `0xffff` — none of them stops the loader. Caveat the
+    ///   docs carry: `DONT_RESOLVE_DLL_REFERENCES` skips import snapping,
+    ///   so the IAT slot was never *used* by this load; whether a full
+    ///   `LoadLibrary` of `iat_past_image` survives `LdrpSnapModule` is
+    ///   Task 9's per-directory question.
+    /// - the three truncated shapes (`0x10` into a `0x200` declared range;
+    ///   exactly `0x200` of `0x400`, a sector boundary; `0x210` of `0x400`,
+    ///   inside the last sector): **ntdll refuses all three with
+    ///   `ERROR_BAD_EXE_FORMAT` (193)** — a declared raw range the file does
+    ///   not hold to the end is refused whether or not the cut is
+    ///   sector-aligned. corkami's `truncatedlast` claim does not hold on
+    ///   this host.
+    fn ntdll_verdict(name: &str) -> NtdllVerdict {
+        match name {
+            "broken_chain" | "reloc_slot_past_image" | "iat_past_image" | "import_size_garbled" => {
+                NtdllVerdict::Loads
+            }
+            "truncated_file" | "truncated_sector_boundary" | "truncated_last_sector" => {
+                NtdllVerdict::Refuses { x64: 193, x86: 193 }
+            }
+            other => {
+                panic!("lenient fixture `{other}` has no ntdll verdict; measure it and add one")
+            }
+        }
+    }
+
+    /// **Leg 4.** Each lenient fixture, at both widths, through a child of
+    /// that width with `DONT_RESOLVE_DLL_REFERENCES` and no base reserved:
+    /// whether `ntdll` maps the file at all, and if it does, what its
+    /// mapping holds at the probed ranges beside `load_lenient`'s. This is
+    /// the measurement the docs of `DirectoryPolicy` and
+    /// `TruncatedFilePolicy` rest on — the image-resource mapping in
+    /// `pe_image_host_oracle.rs` exercises the memory manager only, and
+    /// `ntdll` reads directories the memory manager never looks at. Every
+    /// measurement is printed before any verdict is read, so a fixture
+    /// without a verdict still shows what the host said.
+    #[test]
+    fn lenient_fixtures_load_or_fail_in_ntdll_as_measured() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        use rdex::pe_image::LoadOptions;
+        let dir = scratch_directory();
+        let mut failures = Vec::new();
+        let mut probed_bytes = 0usize;
+        // `(label, name, is_64_bit, what ntdll said, load_lenient accepted)`.
+        let mut measured: Vec<(String, &'static str, bool, ChildLoad, bool)> = Vec::new();
+        for is_64_bit in [true, false] {
+            let Some(exe) = child(is_64_bit) else {
+                return;
+            };
+            let bits = if is_64_bit { 64 } else { 32 };
+            let preferred = if is_64_bit {
+                pe_fixture::PREFERRED_BASE_64
+            } else {
+                pe_fixture::PREFERRED_BASE_32
+            };
+            for fixture in pe_fixture::lenient_fixtures(is_64_bit) {
+                let label = format!("{} ({bits}-bit)", fixture.name);
+                let path = dir.join(format!("lenient-{}-{bits}.dll", fixture.name));
+                std::fs::write(&path, &fixture.file).unwrap();
+                let queries: Vec<String> = fixture
+                    .probes
+                    .iter()
+                    .map(|(rva, len)| format!("b {rva:#x} {len}"))
+                    .collect();
+                let load = run_child(exe, &path, None, queries);
+                let ours = PeImage::load_lenient(&fixture.file);
+                eprintln!("== {label}");
+                match &load {
+                    ChildLoad::Loaded(module) => {
+                        eprintln!("   ntdll: loaded at {:#x}", module.base)
+                    }
+                    ChildLoad::Refused(error, _) => {
+                        eprintln!("   ntdll: refused with GetLastError {error}")
+                    }
+                    ChildLoad::Died { code, timed_out } => {
+                        eprintln!("   ntdll: the child died (exit {code}, timed out: {timed_out})")
+                    }
+                }
+                match &ours {
+                    Ok((_, diagnostics)) => eprintln!(
+                        "   load_lenient: ok [{}]",
+                        diagnostics.to_string().replace('\n', " | ")
+                    ),
+                    Err(error) => eprintln!("   load_lenient: refused: {error}"),
+                }
+                if let ChildLoad::Loaded(module) = &load {
+                    let options = if module.base == preferred {
+                        LoadOptions::lenient()
+                    } else {
+                        LoadOptions::lenient().base(module.base).relocate(true)
+                    };
+                    match PeImage::load_with(&fixture.file, options) {
+                        Ok((image, _)) => {
+                            for (index, (rva, len)) in fixture.probes.iter().enumerate() {
+                                let host = module.bytes_at(index);
+                                let mine =
+                                    image.image()[*rva as usize..(*rva + *len) as usize].to_vec();
+                                eprintln!(
+                                    "   bytes at {rva:#x}+{len:#x}: host {} ours {}",
+                                    host.as_ref()
+                                        .map(|h| summarize(h))
+                                        .unwrap_or_else(|| "(no answer)".to_string()),
+                                    summarize(&mine)
+                                );
+                                match host {
+                                    Some(host) if host == mine => probed_bytes += mine.len(),
+                                    other => failures.push(format!(
+                                        "{label}: bytes at {rva:#x}+{len:#x}: host {other:02x?}, ours {mine:02x?}"
+                                    )),
+                                }
+                            }
+                        }
+                        Err(error) => failures.push(format!(
+                            "{label}: ntdll loaded it at {:#x} and load_lenient refused there: {error}",
+                            module.base
+                        )),
+                    }
+                }
+                measured.push((label, fixture.name, is_64_bit, load, ours.is_ok()));
+            }
+        }
+        for (label, name, is_64_bit, load, ours_ok) in &measured {
+            let mut fail = |what: String| failures.push(format!("{label}: {what}"));
+            match ntdll_verdict(name) {
+                NtdllVerdict::Loads => {
+                    if !matches!(load, ChildLoad::Loaded(_)) {
+                        fail("ntdll was measured to load this file and did not".to_string());
+                    }
+                    if !ours_ok {
+                        fail("load_lenient was measured to accept this file".to_string());
+                    }
+                }
+                NtdllVerdict::Refuses { x64, x86 } => {
+                    let expected = if *is_64_bit { x64 } else { x86 };
+                    match load {
+                        ChildLoad::Refused(error, _) if *error == expected => {}
+                        ChildLoad::Refused(error, _) => fail(format!(
+                            "ntdll was measured to refuse with GetLastError {expected} and said {error}"
+                        )),
+                        ChildLoad::Loaded(module) => fail(format!(
+                            "ntdll was measured to refuse this file and loaded it at {:#x}",
+                            module.base
+                        )),
+                        ChildLoad::Died { .. } => fail(
+                            "ntdll was measured to refuse this file and the child died".to_string(),
+                        ),
+                    }
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} lenient fixture verdict(s) differ from what ntdll was measured to do:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+        assert_eq!(measured.len(), 14, "seven lenient fixtures at two widths");
+        assert!(
+            probed_bytes >= 8,
+            "only {probed_bytes} bytes of ntdll's mappings were compared with load_lenient's"
+        );
+        eprintln!(
+            "loader-parity lenient fixtures: {} measurements at both widths matched their pinned ntdll verdicts; {probed_bytes} bytes compared with ntdll's mappings",
+            measured.len()
+        );
+    }
+
+    /// A byte range for the printout: the first eight bytes, then how many
+    /// of the rest are zero.
+    fn summarize(bytes: &[u8]) -> String {
+        let head: Vec<String> = bytes.iter().take(8).map(|b| format!("{b:02x}")).collect();
+        let zeros = bytes.iter().skip(8).filter(|&&b| b == 0).count();
+        format!(
+            "[{}{}]",
+            head.join(" "),
+            if bytes.len() > 8 {
+                format!(" … {} more, {zeros} zero", bytes.len() - 8)
+            } else {
+                String::new()
+            }
+        )
+    }
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]

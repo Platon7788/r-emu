@@ -774,11 +774,12 @@ const POPULATION_FLOOR: usize = 185;
 /// the same day (`seh32_host_oracle`, `pe_debug_test` — each task measured 40
 /// alone, the union is what main runs); 44 since wave 5 task 8
 /// (2026-09-18: `loader_parity_oracle`, `pe_relocations_test`,
-/// `pe_parsers_never_panic`); **46** since wave 6 task 0 (2026-09-19:
-/// `cxx_fixture_test`, `demangle_host_oracle`); the number is the
+/// `pe_parsers_never_panic`); 46 since wave 6 task 0 (2026-09-19:
+/// `cxx_fixture_test`, `demangle_host_oracle`); **47** since wave 6 task 1
+/// (2026-09-19: `pe_load_lenient_test`); the number is the
 /// printout's "measured by re-running N sibling test binaries" in the same
 /// change, and the two numbers are meant to be read together.
-const BINARY_FLOOR: usize = 46;
+const BINARY_FLOOR: usize = 47;
 
 /// The ceiling on registered APIs that **no** counted test binary calls.
 ///

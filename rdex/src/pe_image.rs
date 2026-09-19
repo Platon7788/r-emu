@@ -62,7 +62,10 @@
 //! headers and the section table. Where its rule is stricter than the
 //! loader's, `rdex` reads the structure itself and **names** the leniency
 //! with a [`LoadNote`] (the catalogue is `pe_load_note.rs`; this image's are
-//! [`PeImage::load_notes`]). `object` is never forked. The finding behind
+//! [`PeImage::load_notes`], and, since wave 6 task 1, every one of them is
+//! also a `Note` in [`PeImage::diagnostics`] beside what a lenient policy
+//! dropped — `crate::diagnostics` is the model and the code table). `object`
+//! is never forked. The finding behind
 //! this: the consumer's first real input, a packed game DLL, loads on
 //! Windows and was refused here twice — once by `object`'s
 //! `SizeOfBlock & 3 == 0` on the relocation blocks
@@ -80,6 +83,8 @@
 //! is ignored: there is one process here, so a shared section and a private one
 //! behave identically.
 
+use core::fmt;
+
 use anyhow::{Context, Result, anyhow, bail};
 use minidump::format::MemoryProtection;
 use object::LittleEndian as LE;
@@ -88,6 +93,7 @@ use object::read::pe::{ImageNtHeaders, ImageOptionalHeader};
 use remu64::Permission;
 use remu64::memory::MemoryTrait;
 
+use crate::diagnostics::{self, Diagnostics, Refusal, Severity};
 use crate::minidump_memory::protection_to_permission;
 use crate::pe_load_note::LoadNote;
 use crate::pe_relocations;
@@ -205,6 +211,538 @@ pub struct RelocationSite {
     pub kind: RelocationKind,
 }
 
+// ===========================================================================
+// Typed refusals and the load options (wave 6, task 1 — VectRE items 3, 4)
+// ===========================================================================
+
+/// Why a load was refused. One variant per refusal the loader makes;
+/// `Display` is the sentence the `anyhow` door printed before this enum
+/// existed, substring for substring, and `code()` is the registry code
+/// (`crate::diagnostics`). Converts into `anyhow::Error` through
+/// `std::error::Error`, so `PeImage::load` / `load_at` keep their signatures
+/// and their callers can `downcast_ref::<PeLoadError>()`.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PeLoadError {
+    /// `PE0007`: no usable DOS header, PE signature, optional-header magic
+    /// or section table. `reason` is the whole sentence.
+    NotPe {
+        /// The sentence, as `object` and this loader state it.
+        reason: String,
+    },
+    /// `PE0010`: a `Machine` this emulator cannot run.
+    UnsupportedMachine {
+        /// `IMAGE_FILE_HEADER.Machine`.
+        machine: u16,
+    },
+    /// `PE0011`: `Machine` says one width, the optional header the other.
+    MachineWidthMismatch {
+        /// `IMAGE_FILE_HEADER.Machine`.
+        machine: u16,
+        /// Whether the optional header is PE32+.
+        header_is_64_bit: bool,
+    },
+    /// `PE0006`: a .NET/CLI image — refused under every policy.
+    ManagedImage {
+        /// The COM descriptor directory's RVA.
+        metadata_rva: u32,
+    },
+    /// `PE0005`: `SizeOfImage` is zero or above [`MAX_IMAGE_SIZE`].
+    ImageTooLarge {
+        /// `SizeOfImage` as declared.
+        size_of_image: u64,
+        /// [`MAX_IMAGE_SIZE`].
+        cap: u64,
+    },
+    /// `PE0003`: a section's mapped extent leaves `SizeOfImage`. Never
+    /// lenient: a section is address space, not a directory.
+    SectionPastImage {
+        /// The section's name, or `section N` for a nameless one.
+        name: String,
+        /// Its RVA.
+        rva: u32,
+        /// Its extent once rounded to `SectionAlignment`.
+        size: u32,
+        /// `SizeOfImage`.
+        size_of_image: u64,
+    },
+    /// `PE0008`: the file ends inside a section's declared raw range.
+    /// Refused under [`TruncatedFilePolicy::Refuse`]; under
+    /// [`TruncatedFilePolicy::MapWhatIsThere`] a `Degraded` entry instead.
+    TruncatedFile {
+        /// The section's name, or `section N`.
+        section: String,
+        /// `PointerToRawData`.
+        offset: u32,
+        /// The declared raw bytes (`SizeOfRawData`, clipped to the section's
+        /// mapped size).
+        declared: u32,
+        /// How many of them the file does not hold.
+        missing: u64,
+        /// The file's length.
+        file_len: u64,
+    },
+    /// `PE0004`: two sections share address space, or one starts inside the
+    /// headers.
+    SectionsOverlap {
+        /// The lower section, or `the headers`.
+        first: String,
+        /// `first`'s `(rva, end)`; `(0, SizeOfHeaders)` for the headers.
+        first_range: (u32, u32),
+        /// The section that starts inside it.
+        second: String,
+        /// `second`'s `(rva, end)`.
+        second_range: (u32, u32),
+    },
+    /// `PE0002`: a data directory (other than the certificate table) ends
+    /// past `SizeOfImage`. Refused under [`DirectoryPolicy::Strict`];
+    /// dropped whole and named under [`DirectoryPolicy::Lenient`].
+    DirectoryPastImage {
+        /// The directory's index (`12` is the IAT).
+        index: usize,
+        /// Its RVA.
+        rva: u32,
+        /// Its size.
+        size: u32,
+        /// `SizeOfImage`.
+        size_of_image: u64,
+    },
+    /// `PE0012`: a data directory with a size and no RVA.
+    DirectoryZeroRva {
+        /// The directory's index.
+        index: usize,
+        /// Its size.
+        size: u32,
+    },
+    /// `PE0009`: a base other than the preferred one was asked for and the
+    /// image cannot move — no relocation directory, or `RELOCS_STRIPPED`.
+    NotRelocatable {
+        /// The base the image asked for.
+        preferred_base: u64,
+        /// The base the caller asked for.
+        requested_base: u64,
+        /// Which of the two reasons.
+        reason: &'static str,
+    },
+    /// `PE0001`: a base relocation block or entry `ntdll` would refuse or
+    /// fault on, found while rebasing. Never raised at the preferred base,
+    /// where the table is not read (`PE1003`).
+    MalformedRelocations {
+        /// Which block of the chain, from zero; the blocks after it were not
+        /// read.
+        block_index: u32,
+        /// The walker's sentence.
+        reason: String,
+    },
+    /// `PE0013`: the header lies about its own geometry — `SizeOfHeaders`
+    /// past the image or the file, a `FileAlignment` no loader can scatter
+    /// by, a section or raw pointer off its alignment, a raw offset that
+    /// overflows, an `ImageBase` field outside the headers. Corruption, each
+    /// case with its old sentence.
+    HeaderGeometry {
+        /// The sentence.
+        reason: String,
+    },
+    /// `PE0015`: `SectionAlignment` is below the emulator's page, or not a
+    /// power of two. **A limitation of this loader, not corruption**: Windows
+    /// maps such an image raw, with one protection for the whole thing, and
+    /// this loader gives each section its own page rights (fix round 1, M3).
+    SectionAlignmentBelowPage {
+        /// `SectionAlignment` as declared.
+        alignment: u32,
+    },
+}
+
+impl PeLoadError {
+    /// The registry code, `PE0001`-style.
+    pub fn code(&self) -> &'static str {
+        use crate::diagnostics as codes;
+        match self {
+            PeLoadError::NotPe { .. } => codes::NOT_PE,
+            PeLoadError::UnsupportedMachine { .. } => codes::UNSUPPORTED_MACHINE,
+            PeLoadError::MachineWidthMismatch { .. } => codes::MACHINE_WIDTH_MISMATCH,
+            PeLoadError::ManagedImage { .. } => codes::MANAGED_IMAGE,
+            PeLoadError::ImageTooLarge { .. } => codes::IMAGE_TOO_LARGE,
+            PeLoadError::SectionPastImage { .. } => codes::SECTION_PAST_IMAGE,
+            PeLoadError::TruncatedFile { .. } => codes::FILE_TRUNCATED,
+            PeLoadError::SectionsOverlap { .. } => codes::SECTIONS_OVERLAP,
+            PeLoadError::DirectoryPastImage { .. } => codes::DIRECTORY_PAST_IMAGE,
+            PeLoadError::DirectoryZeroRva { .. } => codes::DIRECTORY_ZERO_RVA,
+            PeLoadError::NotRelocatable { .. } => codes::NOT_RELOCATABLE,
+            PeLoadError::MalformedRelocations { .. } => codes::RELOCATIONS_MALFORMED,
+            PeLoadError::HeaderGeometry { .. } => codes::HEADER_GEOMETRY,
+            PeLoadError::SectionAlignmentBelowPage { .. } => codes::SECTION_ALIGNMENT_BELOW_PAGE,
+        }
+    }
+
+    /// What the refusal is about, as a [`Refusal`] subject.
+    pub fn subject(&self) -> String {
+        match self {
+            PeLoadError::NotPe { .. } => "headers".to_string(),
+            PeLoadError::UnsupportedMachine { .. } | PeLoadError::MachineWidthMismatch { .. } => {
+                "machine".to_string()
+            }
+            PeLoadError::ManagedImage { .. } => "directory 14 (COM_DESCRIPTOR)".to_string(),
+            PeLoadError::ImageTooLarge { .. } => "SizeOfImage".to_string(),
+            PeLoadError::SectionPastImage { name, .. } => format!("section {name}"),
+            PeLoadError::TruncatedFile { section, .. } => format!("section {section}"),
+            PeLoadError::SectionsOverlap { first, second, .. } => {
+                format!("sections {first} and {second}")
+            }
+            PeLoadError::DirectoryPastImage { index, .. }
+            | PeLoadError::DirectoryZeroRva { index, .. } => {
+                format!("directory {index} ({})", directory_name(*index))
+            }
+            PeLoadError::NotRelocatable { .. } | PeLoadError::MalformedRelocations { .. } => {
+                "relocations".to_string()
+            }
+            PeLoadError::HeaderGeometry { .. } => "headers".to_string(),
+            PeLoadError::SectionAlignmentBelowPage { .. } => "SectionAlignment".to_string(),
+        }
+    }
+
+    /// This refusal as a [`Refusal`] of severity `Refused`.
+    pub fn to_refusal(&self) -> Refusal {
+        Refusal::new(
+            Severity::Refused,
+            self.subject(),
+            self.to_string(),
+            self.code(),
+        )
+    }
+
+    /// The same finding as a `Degraded` entry — what a lenient policy
+    /// records instead of refusing.
+    fn to_degraded(&self) -> Refusal {
+        Refusal::degraded(self.subject(), self.to_string(), self.code())
+    }
+}
+
+impl fmt::Display for PeLoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PeLoadError::NotPe { reason } => f.write_str(reason),
+            PeLoadError::UnsupportedMachine { machine } => write!(
+                f,
+                "this image is for machine {machine:#06x}, and this loader maps x86-64 ({MACHINE_AMD64:#06x}) and x86 ({MACHINE_I386:#06x}) images only. There is no emulator behind any other architecture here, so mapping it would produce an address space nothing could run"
+            ),
+            PeLoadError::MachineWidthMismatch {
+                machine,
+                header_is_64_bit,
+            } => write!(
+                f,
+                "this image's file header says machine {machine:#06x} but its optional header is a {}-bit one. The two disagree about the image's architecture, and a loader that picked one of them would be guessing",
+                if *header_is_64_bit { 64 } else { 32 }
+            ),
+            PeLoadError::ManagedImage { metadata_rva } => write!(
+                f,
+                "this is a .NET/CLI image: its COM descriptor directory is at RVA {metadata_rva:#x}. Its code is IL held in metadata, not the machine code this emulator runs, so it is refused rather than mapped"
+            ),
+            PeLoadError::ImageTooLarge { size_of_image, cap } => write!(
+                f,
+                "this image declares SizeOfImage = {size_of_image:#x}, which this loader will not allocate (the limit is {cap:#x}). Either the header is corrupt or the image is larger than anything this was built for; raise MAX_IMAGE_SIZE only after checking it is the second."
+            ),
+            PeLoadError::SectionPastImage {
+                name,
+                rva,
+                size,
+                size_of_image,
+            } => write!(
+                f,
+                "{} runs from {rva:#x} to {:#x}, past the SizeOfImage of {size_of_image:#x} this image declares. A section outside the image is an image whose header and section table disagree",
+                section_label(name),
+                u64::from(*rva) + u64::from(*size)
+            ),
+            PeLoadError::TruncatedFile {
+                section,
+                offset,
+                declared,
+                missing,
+                file_len,
+            } => write!(
+                f,
+                "{} declares {declared:#x} bytes of raw data at file offset {offset:#x}, but the file is only {file_len:#x} bytes: it is truncated, or the section table points outside it ({missing:#x} of the declared bytes are not in the file)",
+                section_label(section)
+            ),
+            PeLoadError::SectionsOverlap {
+                first,
+                first_range,
+                second,
+                second_range,
+            } => {
+                if first == "the headers" {
+                    write!(
+                        f,
+                        "section `{second}` starts at RVA {:#x}, inside the {:#x} bytes of headers. A section that overlaps the headers would overwrite the very table it was read from",
+                        second_range.0, first_range.1
+                    )
+                } else {
+                    write!(
+                        f,
+                        "sections `{first}` ({:#x}..{:#x}) and `{second}` ({:#x}..{:#x}) overlap. Which bytes and which page rights the overlap ends up with would depend only on the order they were copied in",
+                        first_range.0, first_range.1, second_range.0, second_range.1
+                    )
+                }
+            }
+            PeLoadError::DirectoryPastImage {
+                index,
+                rva,
+                size,
+                size_of_image,
+            } => {
+                if u64::from(*rva) >= *size_of_image {
+                    write!(
+                        f,
+                        "data directory {index} ({}) starts at RVA {rva:#x}, outside this image's SizeOfImage {size_of_image:#x}",
+                        directory_name(*index)
+                    )
+                } else {
+                    write!(
+                        f,
+                        "data directory {index} ({}) at {rva:#x}+{size:#x} lies past SizeOfImage {size_of_image:#x} (it runs from {rva:#x} to {:#x}). A directory that does not fit in the image it describes cannot be trusted",
+                        directory_name(*index),
+                        u64::from(*rva) + u64::from(*size)
+                    )
+                }
+            }
+            PeLoadError::DirectoryZeroRva { index, size } => write!(
+                f,
+                "data directory {index} ({}) declares size {size:#x} with a zero RVA. That is not a usable directory; the header is corrupt or adversarially patched",
+                directory_name(*index)
+            ),
+            PeLoadError::NotRelocatable {
+                preferred_base,
+                requested_base,
+                reason,
+            } => write!(
+                f,
+                "{reason}, so it can only be mapped at its preferred base {preferred_base:#x}; {requested_base:#x} was asked for. Load it at the preferred base, or use an image that carries relocations"
+            ),
+            PeLoadError::MalformedRelocations {
+                block_index,
+                reason,
+            } => write!(
+                f,
+                "this image's base relocation table is malformed at block {block_index}: {reason}. The blocks are a chain, so nothing after the bad one can be trusted either"
+            ),
+            PeLoadError::HeaderGeometry { reason } => f.write_str(reason),
+            PeLoadError::SectionAlignmentBelowPage { alignment } => write!(
+                f,
+                "this image declares SectionAlignment = {alignment:#x}. This loader needs a power-of-two alignment of at least the emulator's page size ({:#x}), because each section is mapped with its own page rights; an image packed below that granularity would need every section to share one protection, which is a different loader",
+                remu64::DEFAULT_PAGE_SIZE
+            ),
+        }
+    }
+}
+
+impl std::error::Error for PeLoadError {}
+
+/// `section `.text`` for a named section, `section 3` for a nameless one
+/// (whose name the loader records as `section 3`).
+fn section_label(name: &str) -> String {
+    if name.starts_with("section ") {
+        name.to_string()
+    } else {
+        format!("section `{name}`")
+    }
+}
+
+/// The name of data directory `index`, as `winnt.h` spells the
+/// `IMAGE_DIRECTORY_ENTRY_*` constant's suffix.
+pub fn directory_name(index: usize) -> &'static str {
+    match index {
+        pe::IMAGE_DIRECTORY_ENTRY_EXPORT => "EXPORT",
+        pe::IMAGE_DIRECTORY_ENTRY_IMPORT => "IMPORT",
+        pe::IMAGE_DIRECTORY_ENTRY_RESOURCE => "RESOURCE",
+        pe::IMAGE_DIRECTORY_ENTRY_EXCEPTION => "EXCEPTION",
+        pe::IMAGE_DIRECTORY_ENTRY_SECURITY => "SECURITY",
+        pe::IMAGE_DIRECTORY_ENTRY_BASERELOC => "BASERELOC",
+        pe::IMAGE_DIRECTORY_ENTRY_DEBUG => "DEBUG",
+        pe::IMAGE_DIRECTORY_ENTRY_ARCHITECTURE => "ARCHITECTURE",
+        pe::IMAGE_DIRECTORY_ENTRY_GLOBALPTR => "GLOBALPTR",
+        pe::IMAGE_DIRECTORY_ENTRY_TLS => "TLS",
+        pe::IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG => "LOAD_CONFIG",
+        pe::IMAGE_DIRECTORY_ENTRY_BOUND_IMPORT => "BOUND_IMPORT",
+        pe::IMAGE_DIRECTORY_ENTRY_IAT => "IAT",
+        pe::IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT => "DELAY_IMPORT",
+        pe::IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR => "COM_DESCRIPTOR",
+        15 => "RESERVED",
+        _ => "beyond the sixteen",
+    }
+}
+
+/// What to do with a data directory that lies past `SizeOfImage`.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DirectoryPolicy {
+    /// Refuse the load ([`PeLoadError::DirectoryPastImage`]). What
+    /// [`PeImage::load`] does.
+    #[default]
+    Strict,
+    /// Drop the directory **whole** — never a prefix of it (item 24) — record
+    /// a `Degraded` entry naming it, and answer `None` from
+    /// [`PeImage::data_directory`] for it. Measured 2026-09-19 on the
+    /// `reloc_slot_past_image` / `iat_past_image` fixtures at both widths:
+    /// the memory manager maps such a file as an image
+    /// (`pe_image_host_oracle.rs`) and `ntdll` loads it with
+    /// `DONT_RESOLVE_DLL_REFERENCES` (`loader_parity_oracle.rs`, leg 4) —
+    /// neither reads the slot. So the loader maps it; [`Strict`](Self::Strict)
+    /// is stricter than the loader **by choice** (a header that lies about a
+    /// directory is refused up front, as `load` always has), and which slots
+    /// a full load reads — and so which `load` should refuse by the loader's
+    /// rule — is Task 9's per-directory oracle, which owns the flip.
+    ///
+    /// Two exceptions: the import and delay-import slots are judged by RVA
+    /// alone and an oversize `Size` is a `Note` (`PE0017`), because Windows
+    /// and `read_pe_imports` never read that size; and the mapped header
+    /// bytes keep the file's numbers, so a guest or [`mapped_data_directory`]
+    /// over a memory this image was mapped into still sees the dropped slot
+    /// and the memory-side readers refuse it by their own bounds —
+    /// `data_directory` is the authority for file-image readers.
+    Lenient,
+}
+
+/// What to do when the file ends inside a section's declared raw range.
+///
+/// Only the *declared* bytes are at issue: a sector's tail past the file's
+/// end is zero under every policy, as the host maps it (`PE1011`).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TruncatedFilePolicy {
+    /// Refuse the load ([`PeLoadError::TruncatedFile`]). What
+    /// [`PeImage::load`] does.
+    #[default]
+    Refuse,
+    /// Map the bytes the file holds, zero the rest, and record a `Degraded`
+    /// entry naming the section, the missing byte count and the zeroed
+    /// range (also [`PeImage::truncated_ranges`]). **Not the loader's
+    /// rule**: measured 2026-09-19 on three cuts at both widths — mid-sector,
+    /// exactly on a sector boundary, inside the last sector of the last
+    /// section — the memory manager refuses each as an image
+    /// (`LoadLibraryExW(LOAD_LIBRARY_AS_IMAGE_RESOURCE)` falls back to a flat
+    /// datafile view) and `ntdll` refuses each with `ERROR_BAD_EXE_FORMAT`
+    /// (`loader_parity_oracle.rs`, leg 4). So [`Refuse`](Self::Refuse) is
+    /// what the loader does and this is an analysis leniency for a sample
+    /// that is short on disk, named as such. **A reader cannot tell mapped
+    /// zeros from file zeros**: consult `diagnostics().degraded()` or
+    /// `truncated_ranges()` before trusting any reader over such an image;
+    /// `read_pe_exports_with_diagnostics` does it for you (`PE0016`).
+    MapWhatIsThere,
+}
+
+/// What to do about the load config's Dynamic Value Relocation Table
+/// (retpoline / import-optimisation relocations; D9).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DynamicRelocsPolicy {
+    /// Detect it and record a `Note` (`PE0014`) naming where it is. Nothing
+    /// applies it: the kernel applies DVRT entries at map time for a
+    /// retpoline-aware boot, and no analysis here depends on them.
+    #[default]
+    Note,
+    /// Say nothing about it.
+    Ignore,
+}
+
+/// How [`PeImage::load_with`] loads. `Default` is [`LoadOptions::strict`] —
+/// exactly what [`PeImage::load`] does — so a caller who reaches for the
+/// options and sets nothing gets the loader they already had.
+///
+/// `#[non_exhaustive]`: build one with [`LoadOptions::strict`] /
+/// [`LoadOptions::lenient`] / `Default` and the builder methods; a later
+/// task adds fields (`materialize`, task 9) without breaking a caller.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoadOptions {
+    /// The base to map at, or `None` for the image's preferred base.
+    pub base: Option<u64>,
+    /// Whether the image may be moved. `false` means *refuse any base but
+    /// the preferred one* — at the preferred base the relocation table is
+    /// not read (`PE1003`) whatever this says, as the loader does not read
+    /// it there, so the field's one effect is that a `base` other than the
+    /// preferred one is refused by name (`PeLoadError::NotRelocatable`, at
+    /// load) rather than silently mapped unrelocated. Never "walk the table
+    /// and ignore what it says".
+    pub relocate: bool,
+    /// What to do with a directory past the image.
+    pub directories: DirectoryPolicy,
+    /// What to do with a file that ends inside a section's raw range.
+    pub truncated_file: TruncatedFilePolicy,
+    /// Whether the DVRT is named.
+    pub dynamic_relocs: DynamicRelocsPolicy,
+}
+
+impl Default for LoadOptions {
+    fn default() -> Self {
+        LoadOptions::strict()
+    }
+}
+
+impl LoadOptions {
+    /// What [`PeImage::load`] does: the preferred base, every directory
+    /// inside the image or the load is refused, a truncated file refused,
+    /// the DVRT noted.
+    pub const fn strict() -> Self {
+        LoadOptions {
+            base: None,
+            relocate: true,
+            directories: DirectoryPolicy::Strict,
+            truncated_file: TruncatedFilePolicy::Refuse,
+            dynamic_relocs: DynamicRelocsPolicy::Note,
+        }
+    }
+
+    /// What [`PeImage::load_lenient`] does: the preferred base and no other
+    /// (`relocate: false`), [`DirectoryPolicy::Lenient`],
+    /// [`TruncatedFilePolicy::MapWhatIsThere`], the DVRT noted.
+    pub const fn lenient() -> Self {
+        LoadOptions {
+            base: None,
+            relocate: false,
+            directories: DirectoryPolicy::Lenient,
+            truncated_file: TruncatedFilePolicy::MapWhatIsThere,
+            dynamic_relocs: DynamicRelocsPolicy::Note,
+        }
+    }
+
+    /// Map at `base`. Touches nothing else, so the builder is
+    /// order-independent: whether the image is then relocated for the
+    /// difference is [`relocate`](Self::relocate)'s say, and a `base` other
+    /// than the preferred one with `relocate: false` is refused **at load**
+    /// (`PeLoadError::NotRelocatable`), never mapped unrelocated (fix round
+    /// 1, L4). `lenient().base(b)` therefore refuses, and
+    /// `lenient().base(b).relocate(true)` relocates — in either order.
+    pub const fn base(mut self, base: u64) -> Self {
+        self.base = Some(base);
+        self
+    }
+
+    /// Set [`relocate`](Self::relocate): `false` refuses any base but the
+    /// preferred one.
+    pub const fn relocate(mut self, relocate: bool) -> Self {
+        self.relocate = relocate;
+        self
+    }
+
+    /// Set [`directories`](Self::directories).
+    pub const fn directories(mut self, policy: DirectoryPolicy) -> Self {
+        self.directories = policy;
+        self
+    }
+
+    /// Set [`truncated_file`](Self::truncated_file).
+    pub const fn truncated_file(mut self, policy: TruncatedFilePolicy) -> Self {
+        self.truncated_file = policy;
+        self
+    }
+
+    /// Set [`dynamic_relocs`](Self::dynamic_relocs).
+    pub const fn dynamic_relocs(mut self, policy: DynamicRelocsPolicy) -> Self {
+        self.dynamic_relocs = policy;
+        self
+    }
+}
+
 /// A PE file mapped into a flat image, at a chosen base.
 #[derive(Clone, Debug)]
 pub struct PeImage {
@@ -230,9 +768,17 @@ pub struct PeImage {
     relocations: Vec<RelocationSite>,
     /// What the load accepted by the loader's rule rather than `object`'s.
     load_notes: Vec<LoadNote>,
+    /// Everything the load found: every `load_notes` entry as a `Note`, plus
+    /// what a lenient policy dropped or mapped short (`Degraded`) and what
+    /// was detected (`PE0014`). See [`PeImage::diagnostics`].
+    diagnostics: Diagnostics,
     /// How many relocation blocks the walk read — zero at the preferred
     /// base, where it reads none.
     relocation_blocks_walked: usize,
+    /// `(rva, length)` of every zeroed tail a section was mapped short by
+    /// under `TruncatedFilePolicy::MapWhatIsThere`. See
+    /// [`PeImage::truncated_ranges`].
+    truncated: Vec<(u32, u32)>,
 }
 
 impl PeImage {
@@ -243,8 +789,14 @@ impl PeImage {
     /// an emulator that silently relocated would print addresses that match
     /// nothing on their screen. Moving the image is [`load_at`](Self::load_at),
     /// which is an explicit request.
+    ///
+    /// This is [`load_with`](Self::load_with) under [`LoadOptions::strict`],
+    /// the error converted to `anyhow` (it is a [`PeLoadError`] underneath;
+    /// `downcast_ref` recovers it).
     pub fn load(file: &[u8]) -> Result<Self> {
-        Self::load_inner(file, None)
+        Self::load_with(file, LoadOptions::strict())
+            .map(|(image, _)| image)
+            .map_err(anyhow::Error::from)
     }
 
     /// Map `file` at `base`, applying base relocations for the difference from
@@ -253,39 +805,92 @@ impl PeImage {
     /// Fails, rather than mapping something wrong, if the image cannot be
     /// moved: an image whose relocations were stripped, or which has no
     /// relocation directory, is only correct where it asked to be.
+    /// [`load_with`](Self::load_with) under `LoadOptions::strict().base(base)`
+    /// (`strict()` has `relocate: true`).
     pub fn load_at(file: &[u8], base: u64) -> Result<Self> {
-        Self::load_inner(file, Some(base))
+        Self::load_with(file, LoadOptions::strict().base(base))
+            .map(|(image, _)| image)
+            .map_err(anyhow::Error::from)
     }
 
-    fn load_inner(file: &[u8], base: Option<u64>) -> Result<Self> {
-        let magic = object::read::pe::optional_header_magic(file)
-            .map_err(|error| anyhow!("this file is not a PE image: {}", error))?;
-        match magic {
+    /// Map `file` for analysis rather than execution — wave 6 task 1, VectRE
+    /// item 3: [`load_with`](Self::load_with) under [`LoadOptions::lenient`].
+    ///
+    /// At the preferred base, `relocate: false`: the relocation table is not
+    /// read (`PE1003`), so a dump saved as a PE with a broken chain loads —
+    /// the header surgery the consumer did to get there is retired. A data
+    /// directory past `SizeOfImage` is dropped whole and named (`PE0002`,
+    /// `Degraded`); [`data_directory`](Self::data_directory) answers `None`
+    /// for it — except the import and delay-import slots, which Windows walks
+    /// by RVA alone: kept, the size noted (`PE0017`). Both the memory manager
+    /// and `ntdll` map such a file (measured at both widths, both oracles);
+    /// strict `load` refuses it by choice. A file that ends inside a
+    /// section's declared raw range is mapped as far as it goes, the rest
+    /// zero, and named (`PE0008`, `Degraded`, the range in
+    /// [`truncated_ranges`](Self::truncated_ranges)) — the one leniency here
+    /// the Windows loader does not take (it refuses such a file, three cuts
+    /// measured; see [`TruncatedFilePolicy`]).
+    /// What is **not** lenient: a section past the image
+    /// (address space, not a directory), overlapping sections, a .NET image,
+    /// a machine with no emulator, `SizeOfImage` above the cap — refused by
+    /// name under every policy.
+    ///
+    /// On every System32 sample and every leniency fixture the host maps,
+    /// this and [`load`](Self::load) produce the same bytes and the same
+    /// `Note`s and nothing else (`pe_image_host_oracle.rs`,
+    /// `RDEX_REQUIRE_PE_LOAD_ORACLE`): leniency changes nothing about a
+    /// well-formed file.
+    pub fn load_lenient(file: &[u8]) -> std::result::Result<(Self, Diagnostics), PeLoadError> {
+        Self::load_with(file, LoadOptions::lenient())
+    }
+
+    /// Map `file` under `options` — the one loader; [`load`](Self::load),
+    /// [`load_at`](Self::load_at) and [`load_lenient`](Self::load_lenient) are
+    /// three settings of it. The [`Diagnostics`] returned is the same the
+    /// image keeps ([`diagnostics`](Self::diagnostics)): every leniency the
+    /// load took, everything a lenient policy dropped, everything detected.
+    pub fn load_with(
+        file: &[u8],
+        options: LoadOptions,
+    ) -> std::result::Result<(Self, Diagnostics), PeLoadError> {
+        let magic =
+            object::read::pe::optional_header_magic(file).map_err(|error| PeLoadError::NotPe {
+                reason: format!("this file is not a PE image: {error}"),
+            })?;
+        let image = match magic {
             pe::IMAGE_NT_OPTIONAL_HDR32_MAGIC => {
-                Self::load_typed::<pe::ImageNtHeaders32>(file, base)
+                Self::load_typed::<pe::ImageNtHeaders32>(file, options)?
             }
             pe::IMAGE_NT_OPTIONAL_HDR64_MAGIC => {
-                Self::load_typed::<pe::ImageNtHeaders64>(file, base)
+                Self::load_typed::<pe::ImageNtHeaders64>(file, options)?
             }
-            other => bail!(
-                "unsupported PE optional-header magic {other:#06x}: this loader maps PE32 \
-                 ({:#06x}) and PE32+ ({:#06x}) images only, and {other:#06x} is neither — a ROM \
-                 image or a corrupted header",
-                pe::IMAGE_NT_OPTIONAL_HDR32_MAGIC,
-                pe::IMAGE_NT_OPTIONAL_HDR64_MAGIC,
-            ),
-        }
+            other => {
+                return Err(PeLoadError::NotPe {
+                    reason: format!(
+                        "unsupported PE optional-header magic {other:#06x}: this loader maps PE32 ({:#06x}) and PE32+ ({:#06x}) images only, and {other:#06x} is neither — a ROM image or a corrupted header",
+                        pe::IMAGE_NT_OPTIONAL_HDR32_MAGIC,
+                        pe::IMAGE_NT_OPTIONAL_HDR64_MAGIC,
+                    ),
+                });
+            }
+        };
+        let diagnostics = image.diagnostics.clone();
+        Ok((image, diagnostics))
     }
 
-    fn load_typed<Nt: ImageNtHeaders>(file: &[u8], requested_base: Option<u64>) -> Result<Self> {
+    fn load_typed<Nt: ImageNtHeaders>(
+        file: &[u8],
+        options: LoadOptions,
+    ) -> std::result::Result<Self, PeLoadError> {
+        let not_pe = |reason: String| PeLoadError::NotPe { reason };
         let dos = pe::ImageDosHeader::parse(file)
-            .map_err(|error| anyhow!("this file has no usable DOS header: {}", error))?;
+            .map_err(|error| not_pe(format!("this file has no usable DOS header: {error}")))?;
         let mut offset = u64::from(dos.nt_headers_offset());
         let (nt, directories) = Nt::parse(file, &mut offset)
-            .map_err(|error| anyhow!("this file has no usable PE headers: {}", error))?;
+            .map_err(|error| not_pe(format!("this file has no usable PE headers: {error}")))?;
         let section_table = nt
             .sections(file, offset)
-            .map_err(|error| anyhow!("this file has no usable section table: {}", error))?;
+            .map_err(|error| not_pe(format!("this file has no usable section table: {error}")))?;
 
         let optional = nt.optional_header();
         let file_header = nt.file_header();
@@ -299,32 +904,39 @@ impl PeImage {
         check_not_managed(&directories)?;
 
         let preferred_base = optional.image_base();
-        let base = requested_base.unwrap_or(preferred_base);
+        let base = options.base.unwrap_or(preferred_base);
+        if !options.relocate && base != preferred_base {
+            return Err(PeLoadError::NotRelocatable {
+                preferred_base,
+                requested_base: base,
+                reason: "LoadOptions::relocate is false, which maps the image where it asked to be",
+            });
+        }
         let size_of_image = u64::from(optional.size_of_image());
         let size_of_headers = optional.size_of_headers();
         let section_alignment = optional.section_alignment();
         let file_alignment = optional.file_alignment();
 
         if size_of_image == 0 || size_of_image > MAX_IMAGE_SIZE {
-            bail!(
-                "this image declares SizeOfImage = {size_of_image:#x}, which this loader will not \
-                 allocate (the limit is {MAX_IMAGE_SIZE:#x}). Either the header is corrupt or the \
-                 image is larger than anything this was built for; raise MAX_IMAGE_SIZE only \
-                 after checking it is the second."
-            );
+            return Err(PeLoadError::ImageTooLarge {
+                size_of_image,
+                cap: MAX_IMAGE_SIZE,
+            });
         }
         if u64::from(size_of_headers) > size_of_image {
-            bail!(
-                "this image declares SizeOfHeaders = {size_of_headers:#x} inside a SizeOfImage of \
-                 {size_of_image:#x}: the headers do not fit in the image they describe"
-            );
+            return Err(PeLoadError::HeaderGeometry {
+                reason: format!(
+                    "this image declares SizeOfHeaders = {size_of_headers:#x} inside a SizeOfImage of {size_of_image:#x}: the headers do not fit in the image they describe"
+                ),
+            });
         }
         if size_of_headers as usize > file.len() {
-            bail!(
-                "this image declares SizeOfHeaders = {size_of_headers:#x} but the file is only \
-                 {:#x} bytes: it is truncated",
-                file.len()
-            );
+            return Err(PeLoadError::HeaderGeometry {
+                reason: format!(
+                    "this image declares SizeOfHeaders = {size_of_headers:#x} but the file is only {:#x} bytes: it is truncated",
+                    file.len()
+                ),
+            });
         }
         // Every section gets its own mapping, and a mapping is page-granular.
         // An image built with a sub-page SectionAlignment is mapped raw by
@@ -332,42 +944,40 @@ impl PeImage {
         // otherwise here would hand out rights no page really has.
         let page = remu64::DEFAULT_PAGE_SIZE as u32;
         if section_alignment < page || !section_alignment.is_power_of_two() {
-            bail!(
-                "this image declares SectionAlignment = {section_alignment:#x}. This loader needs \
-                 a power-of-two alignment of at least the emulator's page size ({page:#x}), \
-                 because each section is mapped with its own page rights; an image packed below \
-                 that granularity would need every section to share one protection, which is a \
-                 different loader"
-            );
+            return Err(PeLoadError::SectionAlignmentBelowPage {
+                alignment: section_alignment,
+            });
         }
         if file_alignment == 0
             || !file_alignment.is_power_of_two()
             || (file_alignment < 512 && file_alignment != section_alignment)
             || file_alignment > section_alignment
         {
-            bail!(
-                "this image declares FileAlignment = {file_alignment:#x} with SectionAlignment \
-                 {section_alignment:#x}. A PE loader that scatters raw bytes by PointerToRawData \
-                 needs a power-of-two FileAlignment that does not exceed SectionAlignment \
-                 (and is at least 512 unless the image is raw-mapped with FileAlignment == \
-                 SectionAlignment)"
-            );
+            return Err(PeLoadError::HeaderGeometry {
+                reason: format!(
+                    "this image declares FileAlignment = {file_alignment:#x} with SectionAlignment {section_alignment:#x}. A PE loader that scatters raw bytes by PointerToRawData needs a power-of-two FileAlignment that does not exceed SectionAlignment (and is at least 512 unless the image is raw-mapped with FileAlignment == SectionAlignment)"
+                ),
+            });
         }
 
         let mut image = vec![0u8; size_of_image as usize];
         image[..size_of_headers as usize].copy_from_slice(&file[..size_of_headers as usize]);
         let mut load_notes = Vec::new();
+        let mut diagnostics = Diagnostics::new();
+        let mut truncated: Vec<(u32, u32)> = Vec::new();
 
         let mut sections = Vec::with_capacity(section_table.len());
         for (index, header) in section_table.iter().enumerate() {
             let name = String::from_utf8_lossy(&header.name)
                 .trim_end_matches('\0')
                 .to_string();
-            let label = if name.is_empty() {
+            // The name a refusal carries: `section 3` for a nameless one.
+            let named = if name.is_empty() {
                 format!("section {index}")
             } else {
-                format!("section `{name}`")
+                name.clone()
             };
+            let label = section_label(&named);
 
             let rva = header.virtual_address.get(LE);
             let virtual_size = header.virtual_size.get(LE);
@@ -385,34 +995,35 @@ impl PeImage {
             };
             let mapped_size = declared
                 .checked_next_multiple_of(section_alignment)
-                .ok_or_else(|| {
-                    anyhow!(
-                        "{label} declares a virtual size of {declared:#x}, which does not fit in \
-                         the image once rounded to SectionAlignment {section_alignment:#x}"
-                    )
+                .ok_or_else(|| PeLoadError::SectionPastImage {
+                    name: named.clone(),
+                    rva,
+                    size: declared,
+                    size_of_image,
                 })?;
             let end = u64::from(rva) + u64::from(mapped_size);
             if end > size_of_image {
-                bail!(
-                    "{label} runs from {rva:#x} to {end:#x}, past the SizeOfImage of \
-                     {size_of_image:#x} this image declares. A section outside the image is an \
-                     image whose header and section table disagree"
-                );
+                return Err(PeLoadError::SectionPastImage {
+                    name: named,
+                    rva,
+                    size: mapped_size,
+                    size_of_image,
+                });
             }
             if !rva.is_multiple_of(section_alignment) {
-                bail!(
-                    "{label} starts at RVA {rva:#x}, which is not a multiple of SectionAlignment \
-                     {section_alignment:#x}. Sections that do not start on an alignment boundary \
-                     cannot be given independent page rights"
-                );
+                return Err(PeLoadError::HeaderGeometry {
+                    reason: format!(
+                        "{label} starts at RVA {rva:#x}, which is not a multiple of SectionAlignment {section_alignment:#x}. Sections that do not start on an alignment boundary cannot be given independent page rights"
+                    ),
+                });
             }
 
             if raw_size > 0 && raw_ptr != 0 && !raw_ptr.is_multiple_of(file_alignment) {
-                bail!(
-                    "{label} has PointerToRawData {raw_ptr:#x}, which is not a multiple of \
-                     FileAlignment {file_alignment:#x}. Misaligned raw pointers are how a \
-                     hostile table slides file bytes onto the wrong RVAs"
-                );
+                return Err(PeLoadError::HeaderGeometry {
+                    reason: format!(
+                        "{label} has PointerToRawData {raw_ptr:#x}, which is not a multiple of FileAlignment {file_alignment:#x}. Misaligned raw pointers are how a hostile table slides file bytes onto the wrong RVAs"
+                    ),
+                });
             }
 
             // Copy what the file holds, clipped to the address space the
@@ -431,43 +1042,74 @@ impl PeImage {
             // have to be in the file: the sector's tail past the file's end
             // reads as zeros in the host's mapping (measured 2026-09-19,
             // `raw_size_truncated_file`, both widths), so it is zero here
-            // too, and a file that ends inside the declared bytes is refused
-            // as truncation. (Fix round 1, B1: the first cut required the
-            // whole sector and refused a file the old loader accepted.)
-            // `checked`: a hostile SizeOfRawData near u32::MAX must not round
-            // past it (found by `tests/pe_parsers_never_panic.rs`).
+            // too. A file that ends inside the declared bytes is refused as
+            // truncation under `TruncatedFilePolicy::Refuse` (`load`), and
+            // mapped as far as it goes, the rest zero, with a `Degraded`
+            // entry naming the section and the missing count under
+            // `MapWhatIsThere` (`load_lenient`; wave 6 task 1). (Fix round 1,
+            // B1: the first cut required the whole sector and refused a file
+            // the old loader accepted.) `checked`: a hostile SizeOfRawData
+            // near u32::MAX must not round past it (found by
+            // `tests/pe_parsers_never_panic.rs`).
             let declared = raw_size.min(mapped_size) as usize;
             let sector_rounded = raw_size
                 .checked_next_multiple_of(RAW_DATA_SECTOR)
                 .unwrap_or(u32::MAX)
                 .min(mapped_size);
             if sector_rounded as usize != declared {
-                load_notes.push(LoadNote::SectionRawDataRoundedToSector {
+                let note = LoadNote::SectionRawDataRoundedToSector {
                     section: name.clone(),
                     size_of_raw_data: raw_size,
                     copied: sector_rounded,
-                });
+                };
+                diagnostics.push(Refusal::from(note.clone()));
+                load_notes.push(note);
             }
             if declared > 0 {
                 let start = raw_ptr as usize;
                 let stop = start.checked_add(declared).ok_or_else(|| {
-                    anyhow!(
-                        "{label} declares raw data at file offset {raw_ptr:#x} for {declared:#x} \
-                         bytes, which overflows a file offset"
-                    )
+                    PeLoadError::HeaderGeometry {
+                reason: format!(
+                        "{label} declares raw data at file offset {raw_ptr:#x} for {declared:#x} bytes, which overflows a file offset"
+                    ),
+            }
                 })?;
                 if stop > file.len() {
-                    bail!(
-                        "{label} declares {declared:#x} bytes of raw data at file offset \
-                         {raw_ptr:#x}, but the file is only {:#x} bytes: it is truncated, or the \
-                         section table points outside it",
-                        file.len()
-                    );
+                    let held = file.len().saturating_sub(start);
+                    let fault = PeLoadError::TruncatedFile {
+                        section: named.clone(),
+                        offset: raw_ptr,
+                        declared: declared as u32,
+                        missing: (declared - held) as u64,
+                        file_len: file.len() as u64,
+                    };
+                    match options.truncated_file {
+                        TruncatedFilePolicy::Refuse => return Err(fault),
+                        TruncatedFilePolicy::MapWhatIsThere => {
+                            // The zeroed tail, as `(rva, length)`: what a
+                            // reader over this image has to be told about
+                            // (fix round 1, L6).
+                            let tail_rva = rva + held as u32;
+                            let tail_len = (declared - held) as u32;
+                            let mut entry = fault.to_degraded();
+                            entry.message = format!(
+                                "{}; the bytes the file holds were mapped and RVA {tail_rva:#x}..{:#x} is zero — a reader over that range reads zeros, not the file",
+                                entry.message,
+                                u64::from(tail_rva) + u64::from(tail_len)
+                            );
+                            diagnostics.push(entry);
+                            truncated.push((tail_rva, tail_len));
+                        }
+                    }
                 }
-                // The sector's tail: what the file holds of it, zeros after.
+                // The sector's tail: what the file holds of it, zeros after
+                // — and, under `MapWhatIsThere`, what the file holds of the
+                // declared bytes too.
                 let stop = (start + sector_rounded as usize).min(file.len());
-                let at = rva as usize;
-                image[at..at + (stop - start)].copy_from_slice(&file[start..stop]);
+                if stop > start {
+                    let at = rva as usize;
+                    image[at..at + (stop - start)].copy_from_slice(&file[start..stop]);
+                }
             }
             // Everything from `copy_len` to `mapped_size` stays as the buffer
             // was allocated, which is zero. That is the `.bss` fill, and it is
@@ -517,9 +1159,15 @@ impl PeImage {
                 .collect(),
             relocations: Vec::new(),
             load_notes,
+            diagnostics,
             relocation_blocks_walked: 0,
+            truncated,
         };
-        check_directories(&loaded.directories, size_of_image)?;
+        let dropped =
+            check_directories(&mut loaded.directories, size_of_image, options.directories)?;
+        for refusal in dropped {
+            loaded.diagnostics.push(refusal);
+        }
         loaded.relocate()?;
         loaded.rewrite_mapped_image_base()?;
         loaded.zero_raw_pointers_of_empty_sections(
@@ -528,7 +1176,102 @@ impl PeImage {
                 + usize::from(file_header.size_of_optional_header.get(LE)),
             &section_table,
         );
+        if options.dynamic_relocs == DynamicRelocsPolicy::Note {
+            loaded.note_dynamic_value_relocation_table();
+        }
         Ok(loaded)
+    }
+
+    /// `PE0014`: the load config's Dynamic Value Relocation Table, when the
+    /// structure's own `Size` reaches the fields that name it and either the
+    /// modern `(Offset, Section)` pair or the older VA is non-zero. Read
+    /// directly rather than through `read_pe_load_config` (which does not
+    /// carry the fields, and refuses a structure past the image — a refusal
+    /// this note has no business raising): a directory that does not lie in
+    /// the image, or a `Size` that stops short, is simply no note.
+    fn note_dynamic_value_relocation_table(&mut self) {
+        use core::mem::offset_of;
+        let Some((rva, _)) = self.data_directory(pe::IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG) else {
+            return;
+        };
+        let at = rva as usize;
+        let read_u32 = |offset: usize| -> Option<u32> {
+            let bytes = self.image.get(at.checked_add(offset)?..)?.get(..4)?;
+            Some(u32::from_le_bytes(bytes.try_into().ok()?))
+        };
+        let read_u16 = |offset: usize| -> Option<u16> {
+            let bytes = self.image.get(at.checked_add(offset)?..)?.get(..2)?;
+            Some(u16::from_le_bytes(bytes.try_into().ok()?))
+        };
+        let read_ptr = |offset: usize| -> Option<u64> {
+            if self.is_64_bit() {
+                let bytes = self.image.get(at.checked_add(offset)?..)?.get(..8)?;
+                Some(u64::from_le_bytes(bytes.try_into().ok()?))
+            } else {
+                read_u32(offset).map(u64::from)
+            }
+        };
+        let Some(size) = read_u32(0) else {
+            return;
+        };
+        let size = size as usize;
+        let (table_va_at, pointer, offset_at, section_at) = if self.is_64_bit() {
+            (
+                offset_of!(pe::ImageLoadConfigDirectory64, dynamic_value_reloc_table),
+                8,
+                offset_of!(
+                    pe::ImageLoadConfigDirectory64,
+                    dynamic_value_reloc_table_offset
+                ),
+                offset_of!(
+                    pe::ImageLoadConfigDirectory64,
+                    dynamic_value_reloc_table_section
+                ),
+            )
+        } else {
+            (
+                offset_of!(pe::ImageLoadConfigDirectory32, dynamic_value_reloc_table),
+                4,
+                offset_of!(
+                    pe::ImageLoadConfigDirectory32,
+                    dynamic_value_reloc_table_offset
+                ),
+                offset_of!(
+                    pe::ImageLoadConfigDirectory32,
+                    dynamic_value_reloc_table_section
+                ),
+            )
+        };
+        let table_va = if size >= table_va_at + pointer {
+            read_ptr(table_va_at).unwrap_or(0)
+        } else {
+            0
+        };
+        let (offset, section) = if size >= section_at + 2 {
+            (
+                read_u32(offset_at).unwrap_or(0),
+                read_u16(section_at).unwrap_or(0),
+            )
+        } else {
+            (0, 0)
+        };
+        if table_va == 0 && offset == 0 && section == 0 {
+            return;
+        }
+        let message = if section != 0 || offset != 0 {
+            format!(
+                "the load config declares a Dynamic Value Relocation Table at offset {offset:#x} of section {section} (DynamicValueRelocTableOffset / DynamicValueRelocTableSection): retpoline and import-optimisation relocations the kernel applies at map time; detected and named, applied by nobody here"
+            )
+        } else {
+            format!(
+                "the load config declares a Dynamic Value Relocation Table at VA {table_va:#x} (DynamicValueRelocTable): retpoline and import-optimisation relocations the kernel applies at map time; detected and named, applied by nobody here"
+            )
+        };
+        self.diagnostics.push(Refusal::note(
+            "directory 10 (LOAD_CONFIG)",
+            message,
+            diagnostics::DYNAMIC_VALUE_RELOCATION_TABLE,
+        ));
     }
 
     /// Put the base the image was actually mapped at into the mapped copy of
@@ -550,29 +1293,29 @@ impl PeImage {
     /// The header lives at RVA 0 and is copied verbatim, so this is the only
     /// byte range in the mapped image that differs from the file for a reason
     /// other than a base relocation.
-    fn rewrite_mapped_image_base(&mut self) -> Result<()> {
+    fn rewrite_mapped_image_base(&mut self) -> std::result::Result<(), PeLoadError> {
         if self.base == self.preferred_base {
             return Ok(());
         }
         let (at, width) = self.image_base_field;
         if at + width > self.size_of_headers as usize {
-            bail!(
-                "this image's OptionalHeader.ImageBase would sit at file offset {at:#x}, outside \
-                 the {:#x} bytes of headers it declares: the DOS header's e_lfanew and \
-                 SizeOfHeaders disagree",
-                self.size_of_headers
-            );
+            return Err(PeLoadError::HeaderGeometry {
+                reason: format!(
+                    "this image's OptionalHeader.ImageBase would sit at file offset {at:#x}, outside the {:#x} bytes of headers it declares: the DOS header's e_lfanew and SizeOfHeaders disagree",
+                    self.size_of_headers
+                ),
+            });
         }
         match width {
             8 => self.image[at..at + 8].copy_from_slice(&self.base.to_le_bytes()),
             _ => {
                 let narrowed = u32::try_from(self.base).map_err(|_| {
-                    anyhow!(
-                        "a 32-bit image cannot be mapped at {:#x}: the address does not fit in \
-                         the 32-bit OptionalHeader.ImageBase, and a guest reading its own header \
-                         would be told a truncated one",
+                    PeLoadError::HeaderGeometry {
+                reason: format!(
+                        "a 32-bit image cannot be mapped at {:#x}: the address does not fit in the 32-bit OptionalHeader.ImageBase, and a guest reading its own header would be told a truncated one",
                         self.base
-                    )
+                    ),
+            }
                 })?;
                 self.image[at..at + 4].copy_from_slice(&narrowed.to_le_bytes());
             }
@@ -638,53 +1381,53 @@ impl PeImage {
     /// (measured: `ERROR_BAD_EXE_FORMAT` on a type-`0xb` fixture); this
     /// refuses the same set by name. `HIGH`, `LOW` and `HIGHADJ` are applied
     /// with the loader's arithmetic, measured against its bytes.
-    fn relocate(&mut self) -> Result<()> {
+    fn relocate(&mut self) -> std::result::Result<(), PeLoadError> {
         let delta = self.base.wrapping_sub(self.preferred_base);
         let has_directory = self
             .data_directory(pe::IMAGE_DIRECTORY_ENTRY_BASERELOC)
             .is_some();
         if delta == 0 {
             if has_directory {
-                self.load_notes.push(LoadNote::RelocationsNotWalked {
+                self.push_note(LoadNote::RelocationsNotWalked {
                     reason: "the image is mapped at its preferred base",
                 });
             }
             return Ok(());
         }
         if !has_directory {
-            bail!(
-                "this image has no base relocation directory, so it can only be mapped at its \
-                 preferred base {:#x}; {:#x} was asked for. Load it at the preferred base, or \
-                 use an image that carries relocations",
-                self.preferred_base,
-                self.base
-            );
+            return Err(PeLoadError::NotRelocatable {
+                preferred_base: self.preferred_base,
+                requested_base: self.base,
+                reason: "this image has no base relocation directory",
+            });
         }
         if self.relocations_are_stripped() {
-            bail!(
-                "this image's file header sets IMAGE_FILE_RELOCS_STRIPPED, so it can only be \
-                 mapped at its preferred base {:#x}; {:#x} was asked for",
-                self.preferred_base,
-                self.base
-            );
+            return Err(PeLoadError::NotRelocatable {
+                preferred_base: self.preferred_base,
+                requested_base: self.base,
+                reason: "this image's file header sets IMAGE_FILE_RELOCS_STRIPPED",
+            });
         }
 
-        let (blocks, notes) = pe_relocations::relocation_blocks(self).map_err(|error| {
-            anyhow!(
-                "this image's base relocation table is malformed: {}. The blocks are a chain, so \
-                 nothing after the bad one can be trusted either",
-                error
-            )
+        let (blocks, notes) = pe_relocations::relocation_blocks_walk(self).map_err(|error| {
+            PeLoadError::MalformedRelocations {
+                block_index: error.block_index,
+                reason: error.reason,
+            }
         })?;
-        self.load_notes.extend(notes);
-        let is_64_bit = self.is_64_bit();
-        let (sites, notes) = pe_relocations::apply_relocations_recording(
-            &mut self.image,
-            &blocks,
-            delta,
-            is_64_bit,
-        )?;
-        self.load_notes.extend(notes);
+        for note in notes {
+            self.push_note(note);
+        }
+        let (sites, notes) =
+            pe_relocations::apply_relocations_walk(&mut self.image, &blocks, delta).map_err(
+                |error| PeLoadError::MalformedRelocations {
+                    block_index: error.block_index,
+                    reason: error.reason,
+                },
+            )?;
+        for note in notes {
+            self.push_note(note);
+        }
         self.relocations = sites
             .into_iter()
             .map(|site| RelocationSite {
@@ -694,6 +1437,13 @@ impl PeImage {
             .collect();
         self.relocation_blocks_walked = blocks.len();
         Ok(())
+    }
+
+    /// Record a leniency in both views: [`load_notes`](Self::load_notes) and
+    /// [`diagnostics`](Self::diagnostics), so the two cannot disagree.
+    fn push_note(&mut self, note: LoadNote) {
+        self.diagnostics.push(Refusal::from(note.clone()));
+        self.load_notes.push(note);
     }
 
     /// Map the image into `memory`: the headers read-only, then one mapping per
@@ -886,6 +1636,22 @@ impl PeImage {
     /// Prefer [`Self::data_directory_rva`] for directories Windows walks by RVA
     /// alone (notably imports): a zero *size* with a non-zero RVA is still a
     /// present directory there.
+    ///
+    /// **This is the authority for every reader over a file image.** After a
+    /// [`DirectoryPolicy::Lenient`] drop the slot answers `None` here while
+    /// the mapped header bytes still carry the file's numbers, so
+    /// [`mapped_data_directory`] over a memory this image was mapped into
+    /// answers the file's slot — by design: the header page is the file's,
+    /// byte for byte as the host maps it, and the memory-side readers bound
+    /// what they read by their own rules (fix round 1, L5).
+    ///
+    /// One slot keeps a number that is not to be read: an import or
+    /// delay-import directory whose declared *size* runs past `SizeOfImage`
+    /// under `Lenient` is kept as the file spelled it (`PE0017` names it),
+    /// because the loader and `read_pe_imports` walk those by RVA to the null
+    /// descriptor and never read the size — a caller that bounds a read by
+    /// this size must check [`Self::diagnostics`] for `PE0017` first, or use
+    /// [`Self::data_directory_rva`] (task-1 re-review, N1).
     pub fn data_directory(&self, index: usize) -> Option<(u32, u32)> {
         match self.directories.get(index) {
             Some(&(rva, size)) if rva != 0 && size != 0 => Some((rva, size)),
@@ -929,11 +1695,40 @@ impl PeImage {
         &self.load_notes
     }
 
+    /// Everything the load found, by code and severity — wave 6 task 1,
+    /// VectRE item 28. Every [`load_notes`](Self::load_notes) entry is here
+    /// as a `Note` with its `PE1nnn` code; a lenient policy's drops
+    /// (`PE0002`, `PE0012`) and short mappings (`PE0008`) are `Degraded`;
+    /// the DVRT finding (`PE0014`) is a `Note`. Never a `Refused` entry: a
+    /// refusal is the `Err` of [`load_with`](Self::load_with), not a
+    /// property of an image that loaded. Empty for a file nothing was said
+    /// about — which, at the preferred base, means a file with no relocation
+    /// directory and no load config DVRT, since `PE1003` and `PE0014` are
+    /// statements rather than leniencies.
+    pub fn diagnostics(&self) -> &Diagnostics {
+        &self.diagnostics
+    }
+
     /// How many relocation blocks the load walked: zero at the preferred
     /// base. The corpus oracle records the largest count it sees against
     /// [`crate::pe_relocations::MAX_RELOCATION_BLOCKS`].
     pub fn relocation_blocks_walked(&self) -> usize {
         self.relocation_blocks_walked
+    }
+
+    /// `(rva, length)` of every range of the image that is zero because the
+    /// **file ended inside the section's declared raw bytes** and the load
+    /// ran under [`TruncatedFilePolicy::MapWhatIsThere`] — one per `PE0008`
+    /// entry, in section order; empty under [`TruncatedFilePolicy::Refuse`]
+    /// (`load`), where such a file is refused. A reader cannot tell mapped
+    /// zeros from file zeros, so a reader over this image asks here before
+    /// trusting a table that overlaps one of these ranges
+    /// (`read_pe_exports_with_diagnostics` does, `PE0016`); the never-panic
+    /// harness and the consumer's own readers get the same list (fix round
+    /// 1, L6). A sector's tail past the declared size is not here: that is
+    /// zero under every policy, as the host maps it (`PE1011`).
+    pub fn truncated_ranges(&self) -> &[(u32, u32)] {
+        &self.truncated
     }
 
     /// Whether the file header says the relocations were stripped.
@@ -1429,6 +2224,14 @@ pub fn mapped_headers(memory: &dyn MemoryTrait, base: u64) -> Result<MappedHeade
 /// Errors are [`mapped_headers`]'s: headers that are not a PE's, or that the
 /// memory does not hold. Consumer: `vect-image/src/minidump.rs`
 /// (`mapped_data_directory`, which this replaces).
+///
+/// Over a memory a `PeImage` loaded under [`DirectoryPolicy::Lenient`] was
+/// mapped into, this answers the **file's** slot for a directory the load
+/// dropped — the header page is the file's bytes — where
+/// [`PeImage::data_directory`] answers `None`. They disagree by design; for a
+/// file image `data_directory` is the authority, and a memory-side reader
+/// that follows this slot refuses the range by its own bounds (fix round 1,
+/// L5).
 pub fn mapped_data_directory(
     memory: &dyn MemoryTrait,
     base: u64,
@@ -1517,24 +2320,20 @@ pub fn characteristics_to_protection(characteristics: u32) -> u32 {
 /// statements about its own architecture do not match, and every later decision
 /// — which relocation type is expected, which ABI to call it with — would be
 /// made from whichever field was read first.
-pub(crate) fn check_machine(machine: u16, header_is_64_bit: bool) -> Result<()> {
+pub(crate) fn check_machine(
+    machine: u16,
+    header_is_64_bit: bool,
+) -> std::result::Result<(), PeLoadError> {
     let expected_64_bit = match machine {
         MACHINE_AMD64 => true,
         MACHINE_I386 => false,
-        other => bail!(
-            "this image is for machine {other:#06x}, and this loader maps x86-64 \
-             ({MACHINE_AMD64:#06x}) and x86 ({MACHINE_I386:#06x}) images only. There is no \
-             emulator behind any other architecture here, so mapping it would produce an address \
-             space nothing could run"
-        ),
+        machine => return Err(PeLoadError::UnsupportedMachine { machine }),
     };
     if expected_64_bit != header_is_64_bit {
-        bail!(
-            "this image's file header says machine {machine:#06x} but its optional header is a \
-             {}-bit one. The two disagree about the image's architecture, and a loader that \
-             picked one of them would be guessing",
-            if header_is_64_bit { 64 } else { 32 }
-        );
+        return Err(PeLoadError::MachineWidthMismatch {
+            machine,
+            header_is_64_bit,
+        });
     }
     Ok(())
 }
@@ -1545,65 +2344,103 @@ pub(crate) fn check_machine(machine: u16, header_is_64_bit: bool) -> Result<()> 
 /// than machine code, and the image's real behaviour lives in metadata this
 /// emulator has no reader for. Mapping it would succeed and then execute the
 /// x86 stub that only exists to hand control to the runtime.
-pub(crate) fn check_not_managed(directories: &object::read::pe::DataDirectories<'_>) -> Result<()> {
+pub(crate) fn check_not_managed(
+    directories: &object::read::pe::DataDirectories<'_>,
+) -> std::result::Result<(), PeLoadError> {
     if let Some(dir) = directories.get(pe::IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR)
         && dir.virtual_address.get(LE) != 0
     {
-        bail!(
-            "this is a .NET/CLI image: its COM descriptor directory is at RVA {:#x}. Its code is \
-             IL held in metadata, not the machine code this emulator runs, so it is refused \
-             rather than mapped",
-            dir.virtual_address.get(LE)
-        );
+        return Err(PeLoadError::ManagedImage {
+            metadata_rva: dir.virtual_address.get(LE),
+        });
     }
     Ok(())
 }
 
-/// Refuse data directories that point outside `SizeOfImage`.
+/// Refuse — or, under [`DirectoryPolicy::Lenient`], drop whole and name —
+/// data directories that point outside `SizeOfImage`.
 ///
-/// A zero RVA with a non-zero size is also refused: that combination is not a
-/// coherent directory and usually means a corrupt or adversarially patched header.
+/// A zero RVA with a non-zero size is treated the same way: that combination
+/// is not a coherent directory and usually means a corrupt or adversarially
+/// patched header. A dropped slot is written back as `(0, 0)`, so
+/// [`PeImage::data_directory`] and [`PeImage::data_directory_rva`] answer
+/// `None` for it and no reader can be handed a prefix of it (item 24). The
+/// `Degraded` entries returned name each drop.
 ///
 /// **Security directory exception.** `IMAGE_DIRECTORY_ENTRY_SECURITY` (index 4)
 /// is a *file offset*, not an RVA — Windows attribute certificates live past
 /// `SizeOfImage` in the file. Validating it as an RVA would refuse every
 /// Authenticode-signed system DLL. It is skipped here; file-bounds checks for
 /// it belong with whoever reads the certificate table.
-fn check_directories(directories: &[(u32, u32)], size_of_image: u64) -> Result<()> {
-    for (index, &(rva, size)) in directories.iter().enumerate() {
+///
+/// **Import and delay-import exception under `Lenient`.** Windows walks
+/// those two by RVA to a null descriptor and never reads the slot's `Size`,
+/// and so does `pe_imports.rs` (through [`PeImage::data_directory_rva`]).
+/// A `Size` that would run past the image is therefore not a reason to drop
+/// a directory the loader would bind: under `Lenient` the slot is judged by
+/// its RVA alone and the oversize `Size` is a `Note` (`PE0017`); under
+/// `Strict` it is refused as before (fix round 1, M2).
+fn check_directories(
+    directories: &mut [(u32, u32)],
+    size_of_image: u64,
+    policy: DirectoryPolicy,
+) -> std::result::Result<Vec<Refusal>, PeLoadError> {
+    let mut dropped = Vec::new();
+    for (index, slot) in directories.iter_mut().enumerate() {
+        let (rva, size) = *slot;
         if index == pe::IMAGE_DIRECTORY_ENTRY_SECURITY {
             continue;
         }
         if rva == 0 && size == 0 {
             continue;
         }
-        if rva == 0 && size != 0 {
-            bail!(
-                "data directory {index} declares size {size:#x} with a zero RVA. That is not a \
-                 usable directory; the header is corrupt or adversarially patched"
-            );
-        }
-        if u64::from(rva) >= size_of_image {
-            bail!(
-                "data directory {index} starts at RVA {rva:#x}, outside this image's \
-                 SizeOfImage {size_of_image:#x}"
-            );
-        }
-        if size == 0 {
+        let walked_by_rva = matches!(
+            index,
+            pe::IMAGE_DIRECTORY_ENTRY_IMPORT | pe::IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT
+        );
+        let fault = if rva == 0 {
+            Some(PeLoadError::DirectoryZeroRva { index, size })
+        } else if u64::from(rva) >= size_of_image {
+            Some(PeLoadError::DirectoryPastImage {
+                index,
+                rva,
+                size,
+                size_of_image,
+            })
+        } else if u64::from(rva) + u64::from(size) > size_of_image {
+            if walked_by_rva && policy == DirectoryPolicy::Lenient {
+                dropped.push(Refusal::note(
+                    format!("directory {index} ({})", directory_name(index)),
+                    format!(
+                        "data directory {index} ({}) at RVA {rva:#x} declares size {size:#x}, which would run past SizeOfImage {size_of_image:#x}; the loader walks this directory by RVA to its null descriptor and never reads the size, and so does read_pe_imports — the slot is kept and the size ignored",
+                        directory_name(index)
+                    ),
+                    diagnostics::IMPORT_SIZE_IGNORED,
+                ));
+                None
+            } else {
+                Some(PeLoadError::DirectoryPastImage {
+                    index,
+                    rva,
+                    size,
+                    size_of_image,
+                })
+            }
+        } else {
+            None
+        };
+        let Some(fault) = fault else {
             continue;
-        }
-        let end = u64::from(rva).checked_add(u64::from(size)).ok_or_else(|| {
-            anyhow!("data directory {index} at RVA {rva:#x} with size {size:#x} overflows an RVA")
-        })?;
-        if end > size_of_image {
-            bail!(
-                "data directory {index} runs from {rva:#x} to {end:#x}, past SizeOfImage \
-                 {size_of_image:#x}. A directory that does not fit in the image it describes \
-                 cannot be trusted"
-            );
+        };
+        match policy {
+            DirectoryPolicy::Strict => return Err(fault),
+            DirectoryPolicy::Lenient => {
+                *slot = (0, 0);
+                dropped.push(fault.to_degraded());
+            }
         }
     }
-    Ok(())
+    Ok(dropped)
 }
 
 /// Refuse an image whose sections overlap each other or the headers.
@@ -1612,34 +2449,31 @@ fn check_directories(directories: &[(u32, u32)], size_of_image: u64) -> Result<(
 /// happened to copy them in, and the two sections normally carry different page
 /// rights — so "which permission does this page have" has no answer either.
 /// Packers produce these; so do hand-built images meant to confuse a parser.
-fn check_no_overlap(sections: &[MappedSection], size_of_headers: u32) -> Result<()> {
+fn check_no_overlap(
+    sections: &[MappedSection],
+    size_of_headers: u32,
+) -> std::result::Result<(), PeLoadError> {
     let mut ordered: Vec<&MappedSection> = sections.iter().collect();
     ordered.sort_by_key(|section| section.rva);
     let mut previous: Option<&MappedSection> = None;
     for section in ordered {
         if section.rva < size_of_headers {
-            bail!(
-                "section `{}` starts at RVA {:#x}, inside the {size_of_headers:#x} bytes of \
-                 headers. A section that overlaps the headers would overwrite the very table it \
-                 was read from",
-                section.name,
-                section.rva
-            );
+            return Err(PeLoadError::SectionsOverlap {
+                first: "the headers".to_string(),
+                first_range: (0, size_of_headers),
+                second: section.name.clone(),
+                second_range: (section.rva, section.end_rva()),
+            });
         }
         if let Some(previous) = previous
             && section.rva < previous.end_rva()
         {
-            bail!(
-                "sections `{}` ({:#x}..{:#x}) and `{}` ({:#x}..{:#x}) overlap. Which bytes and \
-                 which page rights the overlap ends up with would depend only on the order they \
-                 were copied in",
-                previous.name,
-                previous.rva,
-                previous.end_rva(),
-                section.name,
-                section.rva,
-                section.end_rva()
-            );
+            return Err(PeLoadError::SectionsOverlap {
+                first: previous.name.clone(),
+                first_range: (previous.rva, previous.end_rva()),
+                second: section.name.clone(),
+                second_range: (section.rva, section.end_rva()),
+            });
         }
         previous = Some(section);
     }
@@ -1783,21 +2617,64 @@ mod tests {
 
     #[test]
     fn check_directories_accepts_empty_and_rva_only() {
-        check_directories(&[(0, 0), (0x1000, 0)], 0x2000).unwrap();
+        let mut slots = [(0, 0), (0x1000, 0)];
+        let dropped = check_directories(&mut slots, 0x2000, DirectoryPolicy::Strict).unwrap();
+        assert!(dropped.is_empty());
+        assert_eq!(slots, [(0, 0), (0x1000, 0)]);
     }
 
     #[test]
     fn check_directories_refuses_zero_rva_with_size() {
-        let err = check_directories(&[(0, 0x100)], 0x2000).expect_err("zero rva");
+        let err = check_directories(&mut [(0, 0x100)], 0x2000, DirectoryPolicy::Strict)
+            .expect_err("zero rva");
         let msg = err.to_string();
         assert!(msg.contains("zero RVA"), "{msg}");
+        assert_eq!(err.code(), "PE0012");
     }
 
     #[test]
     fn check_directories_refuses_range_past_image() {
-        let err = check_directories(&[(0x1800, 0x1000)], 0x2000).expect_err("past end");
+        let err = check_directories(&mut [(0x1800, 0x1000)], 0x2000, DirectoryPolicy::Strict)
+            .expect_err("past end");
         let msg = err.to_string();
         assert!(msg.contains("past SizeOfImage"), "{msg}");
+        assert!(
+            matches!(
+                err,
+                PeLoadError::DirectoryPastImage {
+                    index: 0,
+                    rva: 0x1800,
+                    size: 0x1000,
+                    size_of_image: 0x2000
+                }
+            ),
+            "{err:?}"
+        );
+    }
+
+    /// Under `Lenient` the slot is zeroed — dropped whole, never clipped to
+    /// the part inside the image (item 24) — and a `Degraded` entry names it
+    /// by index and `winnt.h` name.
+    #[test]
+    fn check_directories_lenient_drops_the_whole_directory_and_names_it() {
+        let mut slots = [(0u32, 0u32); 16];
+        slots[pe::IMAGE_DIRECTORY_ENTRY_IAT] = (0x1800, 0x1000);
+        slots[pe::IMAGE_DIRECTORY_ENTRY_EXPORT] = (0x1000, 0x40);
+        slots[pe::IMAGE_DIRECTORY_ENTRY_TLS] = (0, 0x28);
+        let dropped = check_directories(&mut slots, 0x2000, DirectoryPolicy::Lenient).unwrap();
+        assert_eq!(slots[pe::IMAGE_DIRECTORY_ENTRY_IAT], (0, 0));
+        assert_eq!(slots[pe::IMAGE_DIRECTORY_ENTRY_TLS], (0, 0));
+        assert_eq!(slots[pe::IMAGE_DIRECTORY_ENTRY_EXPORT], (0x1000, 0x40));
+        assert_eq!(dropped.len(), 2, "{dropped:?}");
+        assert_eq!(dropped[0].code, "PE0012");
+        assert_eq!(dropped[0].subject, "directory 9 (TLS)");
+        assert_eq!(dropped[1].code, "PE0002");
+        assert_eq!(dropped[1].severity, Severity::Degraded);
+        assert_eq!(dropped[1].subject, "directory 12 (IAT)");
+        assert_eq!(
+            dropped[1].to_string(),
+            "PE0002: data directory 12 (IAT) at 0x1800+0x1000 lies past SizeOfImage 0x2000 (it runs from 0x1800 to 0x2800). A directory that does not fit in the image it describes cannot be trusted"
+        );
     }
 
     /// The security directory is a file offset, and Authenticode certificates
@@ -1808,11 +2685,13 @@ mod tests {
     fn check_directories_skips_the_security_directory_and_only_that_one() {
         let mut directories = [(0u32, 0u32); 16];
         directories[pe::IMAGE_DIRECTORY_ENTRY_SECURITY] = (0x9_0000, 0x2000);
-        check_directories(&directories, 0x2000).expect("a certificate table past the image");
+        check_directories(&mut directories, 0x2000, DirectoryPolicy::Strict)
+            .expect("a certificate table past the image");
 
         let mut directories = [(0u32, 0u32); 16];
         directories[pe::IMAGE_DIRECTORY_ENTRY_BASERELOC] = (0x9_0000, 0x2000);
-        let err = check_directories(&directories, 0x2000).expect_err("an RVA past the image");
+        let err = check_directories(&mut directories, 0x2000, DirectoryPolicy::Strict)
+            .expect_err("an RVA past the image");
         assert!(err.to_string().contains("outside this image"), "{err}");
     }
 

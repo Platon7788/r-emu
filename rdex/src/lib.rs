@@ -17,6 +17,7 @@
 pub mod address_space;
 pub mod api_census;
 pub mod demangle;
+pub mod diagnostics;
 pub mod execution_controller;
 pub mod executor;
 pub mod fastcall;
@@ -53,6 +54,7 @@ pub use address_space::{
     AddressSpaceLayout, Band, MAX_USER_ADDRESS_32, MAX_USER_ADDRESS_64, SHARED_USER_DATA_32,
     TYPICAL_IMAGE_BASE_32,
 };
+pub use diagnostics::{Diagnostics, Refusal, Severity};
 pub use execution_controller::{ExecutionController, ExecutionHooks};
 pub use executor::{FunctionExecutor, Win32CallOutcome};
 pub use fastcall::{ArgumentType, CallingConvention, FName, FString, MarshalledCall, ReturnKind};
@@ -69,18 +71,23 @@ pub use pe_debug::{
     read_pe_debug_directory, read_pe_debug_directory_from_memory,
 };
 pub use pe_exception::{
-    MAX_EXCEPTION_DIRECTORY_SIZE, PeRuntimeFunction, RUNTIME_FUNCTION_INDIRECT, UNW_FLAG_CHAININFO,
-    UNW_FLAG_EHANDLER, UNW_FLAG_UHANDLER, UnwindCode, UnwindInfo, chain_parent,
+    MAX_EXCEPTION_DIRECTORY_SIZE, PeExceptionError, PeRuntimeFunction, RUNTIME_FUNCTION_INDIRECT,
+    UNW_FLAG_CHAININFO, UNW_FLAG_EHANDLER, UNW_FLAG_UHANDLER, UnwindCode, UnwindInfo, chain_parent,
     lookup_runtime_function, lookup_runtime_function_index, mapped_exception_directory,
-    read_pe_exception_directory, read_pe_exception_directory_from_memory, read_unwind_info,
+    mapped_exception_directory_typed, read_pe_exception_directory,
+    read_pe_exception_directory_from_memory, read_pe_exception_directory_from_memory_typed,
+    read_pe_exception_directory_typed, read_unwind_info,
 };
 pub use pe_exports::{
-    MAX_EXPORT_ENTRIES, MAX_EXPORT_NAME_LENGTH, PeExport, PeExportTarget, read_pe_exports,
-    read_pe_exports_from_memory, read_pe_exports_from_memory_with_notes,
-    read_pe_exports_with_notes,
+    MAX_EXPORT_ENTRIES, MAX_EXPORT_NAME_LENGTH, PeExport, PeExportTarget, PeExportsError,
+    read_pe_exports, read_pe_exports_from_memory, read_pe_exports_from_memory_typed,
+    read_pe_exports_from_memory_with_notes, read_pe_exports_from_memory_with_notes_typed,
+    read_pe_exports_typed, read_pe_exports_with_diagnostics, read_pe_exports_with_notes,
+    read_pe_exports_with_notes_typed,
 };
 pub use pe_image::{
-    MappedHeaders, MappedSection, PeImage, RelocationKind, RelocationSite, TlsDirectory,
+    DirectoryPolicy, DynamicRelocsPolicy, LoadOptions, MappedHeaders, MappedSection, PeImage,
+    PeLoadError, RelocationKind, RelocationSite, TlsDirectory, TruncatedFilePolicy,
     characteristics_to_permission, mapped_data_directory, mapped_headers,
 };
 pub use pe_imports::{
