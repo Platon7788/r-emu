@@ -462,23 +462,43 @@ const PE_TABLE: [Row; 16] = [
     Row {
         id: 12,
         name: "IAT",
-        readers: &[reader("src/pe_imports.rs", "read_pe_imports")],
-        compared_by: &[oracle(
-            "tests/pe_process_host_oracle.rs",
-            "the_import_slots_we_read_agree_with_the_linkers_own_iat_directory",
-        )],
+        readers: &[
+            reader("src/pe_imports.rs", "read_pe_imports"),
+            reader("src/pe_imports.rs", "iat_range"),
+            reader("src/pe_imports_rebuild.rs", "rebuild_imports_from_memory"),
+            reader("src/pe_imports_rebuild.rs", "find_iat_candidates"),
+        ],
+        compared_by: &[
+            oracle(
+                "tests/pe_process_host_oracle.rs",
+                "the_import_slots_we_read_agree_with_the_linkers_own_iat_directory",
+            ),
+            oracle(
+                "tests/imports_rebuild_test.rs",
+                "every_system32_module_of_a_full_dump_rebuilds_the_imports_its_file_declares",
+            ),
+        ],
         refusal: None,
         status: Status::Compared,
-        note: "the slots are still found by walking the import descriptors; since hardening wave 4 read_pe_imports reads this directory too and refuses an image whose slot lies outside it, naming the slot and the range (absent directory: no check, some linkers omit it). The oracle makes the same comparison from outside over four System32 DLLs, and its 32-bit sibling over the deep32 sample; the delay-load walk is not held to it",
+        note: "the slots are still found by walking the import descriptors; since hardening wave 4 read_pe_imports reads this directory too and refuses an image whose slot lies outside it, naming the slot and the range (absent directory: no check, some linkers omit it). The oracle makes the same comparison from outside over four System32 DLLs, and its 32-bit sibling over the deep32 sample; the delay-load walk is not held to it. Since wave 6 task 7 the directory is exposed as iat_range / iat_range_from_memory and is what rebuild_imports_from_memory reads a dumped module's imports back from, by address through the loaded modules' exports; the second oracle destroys every System32 module's descriptors and directory slots in a full dump of the test process and rebuilds 5,449 slots equal to the files' imports followed to the end, and find_iat_candidates finds each IAT again with the directory gone",
     },
     Row {
         id: 13,
         name: "DELAY_IMPORT",
-        readers: &[reader("src/pe_imports.rs", "read_pe_delay_imports")],
-        compared_by: &[],
+        readers: &[
+            reader("src/pe_imports.rs", "read_pe_delay_imports"),
+            reader(
+                "src/pe_imports_rebuild.rs",
+                "rebuild_delay_imports_from_memory",
+            ),
+        ],
+        compared_by: &[oracle(
+            "tests/imports_rebuild_test.rs",
+            "every_system32_module_of_a_full_dump_rebuilds_the_imports_its_file_declares",
+        )],
         refusal: None,
-        status: Status::ReadNotCompared,
-        note: "presence counted by RVA (data_directory_rva), as for IMPORT; enumerated and optionally bound, fixture tests only. pe_process_host_oracle.rs reads the directory itself, to forgive the host's hardening of the delay IAT pages",
+        status: Status::Compared,
+        note: "presence counted by RVA (data_directory_rva), as for IMPORT; enumerated and optionally bound. pe_process_host_oracle.rs reads the directory itself, to forgive the host's hardening of the delay IAT pages. Compared since wave 6 task 7: rebuild_delay_imports_from_memory reads every descriptor's IAT out of a full dump of the test process — a snapped slot by address through the loaded modules' exports, an unsnapped one through the descriptor's own name table — and the oracle holds 777 slots (85 snapped by the delay helper) to read_pe_delay_imports on the file and to the export the slot's address is",
     },
     Row {
         id: 14,

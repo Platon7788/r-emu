@@ -213,6 +213,7 @@ impl ThunkWidth {
 
 /// What an import names.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ImportName {
     /// Imported by name, from the hint/name table.
     Named(String),
@@ -223,7 +224,11 @@ pub enum ImportName {
 
 /// One entry of one import descriptor: which library, what it names, and which
 /// IAT slot the loader is expected to fill.
+///
+/// `serde` behind the feature since wave 6 task 7: the rebuilt lists of
+/// `pe_imports_rebuild` carry these and a consumer caches them.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PeImport {
     /// The library name exactly as the descriptor spells it, e.g.
     /// `"KERNEL32.dll"`.
@@ -643,6 +648,37 @@ pub fn read_pe_delay_imports(image: &PeImage) -> Result<Vec<PeImport>> {
     }
 
     Ok(imports)
+}
+
+/// The `(rva, size)` of `IMAGE_DIRECTORY_ENTRY_IAT` — the linker's own
+/// statement of where the import address table is, the range
+/// [`read_pe_imports`] holds every slot to — or `None` when the image
+/// declares none (either field zero).
+///
+/// Wave 6 task 7 (VectRE item 14): the range is what
+/// [`crate::pe_imports_rebuild::rebuild_imports_from_memory`] rebuilds an
+/// image's imports from once its descriptors are gone, so the check wave 4
+/// made in private is exposed as the number it checks against. Nothing is
+/// validated here beyond "both fields non-zero"; the rebuild refuses a range
+/// outside the image by name.
+pub fn iat_range(image: &PeImage) -> Option<(u32, u32)> {
+    image
+        .data_directory(pe::IMAGE_DIRECTORY_ENTRY_IAT)
+        .filter(|&(rva, size)| rva != 0 && size != 0)
+}
+
+/// [`iat_range`] for a module mapped in guest memory at `base`: the same
+/// directory slot read through [`crate::pe_image::mapped_data_directory`].
+/// `Ok(None)` when the module declares none; an error when its headers
+/// cannot be read as a PE's.
+pub fn iat_range_from_memory(
+    memory: &dyn remu64::memory::MemoryTrait,
+    base: u64,
+) -> Result<Option<(u32, u32)>> {
+    Ok(
+        crate::pe_image::mapped_data_directory(memory, base, pe::IMAGE_DIRECTORY_ENTRY_IAT)?
+            .filter(|&(rva, size)| rva != 0 && size != 0),
+    )
 }
 
 impl FunctionExecutor<'_> {

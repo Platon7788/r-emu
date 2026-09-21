@@ -1019,6 +1019,379 @@ pub(crate) fn walk_exports(
     Ok((out, notes, tainted.into_inner()))
 }
 
+// ===========================================================================
+// Forwarders followed to the end (wave 6 task 7, VectRE item 15)
+// ===========================================================================
+
+/// Why a forwarder chain stopped short of an address.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForwarderStop {
+    /// The target handed in is [`PeExportTarget::Address`]: nothing to
+    /// follow.
+    NotAForwarder,
+    /// The chain names a module the `modules` lookup does not have — not
+    /// loaded in the process, or not in the dump.
+    ModuleNotLoaded {
+        /// The module as the lookup was asked for it (`ntdll.dll`).
+        module: String,
+    },
+    /// The module is there and has no such export.
+    NotExported {
+        /// The module.
+        module: String,
+        /// The name, or `#ordinal`.
+        symbol: String,
+    },
+    /// The chain names an API-set contract the map has no host for, or a
+    /// contract with no map to ask.
+    ContractWithoutHost {
+        /// The contract as the forwarder spells it.
+        contract: String,
+    },
+}
+
+impl fmt::Display for ForwarderStop {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ForwarderStop::NotAForwarder => {
+                f.write_str("the target is an address, not a forwarder")
+            }
+            ForwarderStop::ModuleNotLoaded { module } => {
+                write!(f, "the chain names `{module}`, which is not loaded")
+            }
+            ForwarderStop::NotExported { module, symbol } => {
+                write!(f, "`{module}` does not export `{symbol}`")
+            }
+            ForwarderStop::ContractWithoutHost { contract } => write!(
+                f,
+                "the chain names the API-set contract `{contract}`, which the map resolves to no host (or there is no map)"
+            ),
+        }
+    }
+}
+
+impl ForwarderStop {
+    /// The diagnostics code a stop is reported under: `PE0053` for a
+    /// contract the API set maps to no host, `PE0052` for a module that is
+    /// not loaded or does not export the symbol — and **`None`** for
+    /// [`NotAForwarder`](Self::NotAForwarder), which is not a finding at
+    /// all: the caller handed in an address.
+    ///
+    /// `Option` rather than a default arm since fix round 1 (M4): the
+    /// wildcard sent `NotAForwarder` to `forwarder-target-not-found`, which
+    /// is not what that code means, and a match per variant is what the
+    /// unit test can pin.
+    pub fn code(&self) -> Option<&'static str> {
+        match self {
+            ForwarderStop::NotAForwarder => None,
+            ForwarderStop::ModuleNotLoaded { .. } | ForwarderStop::NotExported { .. } => {
+                Some(diagnostics::FORWARDER_TARGET_NOT_FOUND)
+            }
+            ForwarderStop::ContractWithoutHost { .. } => {
+                Some(diagnostics::APISET_CONTRACT_WITHOUT_HOST)
+            }
+        }
+    }
+}
+
+/// Where a forwarder chain ended: the module and the export that is not a
+/// forwarder, with the hops it took.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedForwarder {
+    /// The module the chain ended in, as the lookup was asked for it —
+    /// lowercase, `.dll` appended when the forwarder string had no
+    /// extension, an API-set contract replaced by its host.
+    pub module: String,
+    /// The export there: [`PeExportTarget::Address`] by construction.
+    pub export: PeExport,
+    /// Forwarders followed to get there — at least one.
+    pub hops: usize,
+    /// Every `(module, symbol)` the chain visited in order, the end last;
+    /// `symbol` is the name or `#ordinal` as the forwarder spelled it.
+    pub chain: Vec<(String, String)>,
+}
+
+impl ResolvedForwarder {
+    /// The symbol at the end: the export's name, or `#ordinal` when it has
+    /// none — what [`resolve_forwarder`]'s second string is.
+    pub fn symbol(&self) -> String {
+        symbol_of(&self.export)
+    }
+}
+
+/// What [`resolve_forwarder_typed`] answers.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForwarderResolution {
+    /// The chain ended at an address.
+    Resolved(ResolvedForwarder),
+    /// The chain stopped short, and why.
+    Stopped {
+        /// The reason.
+        reason: ForwarderStop,
+        /// Forwarders followed before the stop.
+        hops: usize,
+        /// Every `(module, symbol)` visited, the one it stopped at last.
+        chain: Vec<(String, String)>,
+    },
+}
+
+/// Why a forwarder chain was refused rather than followed — `PE0051`.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForwarderError {
+    /// Still forwarding after [`MAX_FORWARDER_DEPTH`] hops.
+    ChainTooDeep {
+        /// The chain as far as it was followed.
+        chain: Vec<(String, String)>,
+        /// The ceiling.
+        max: usize,
+    },
+    /// The chain returned to a `(module, symbol)` it had already visited.
+    Loop {
+        /// The chain up to the revisit.
+        chain: Vec<(String, String)>,
+        /// The `(module, symbol)` seen twice.
+        revisited: (String, String),
+    },
+}
+
+impl fmt::Display for ForwarderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ForwarderError::ChainTooDeep { chain, max } => write!(
+                f,
+                "the forwarder chain {} is still forwarding after {max} hops (MAX_FORWARDER_DEPTH), so it is refused as a loop rather than followed further",
+                chain_text(chain)
+            ),
+            ForwarderError::Loop { chain, revisited } => write!(
+                f,
+                "the forwarder chain {} returns to `{}!{}`, which it already visited",
+                chain_text(chain),
+                revisited.0,
+                revisited.1
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ForwarderError {}
+
+impl ForwarderError {
+    /// The diagnostics code: `PE0051` for both.
+    pub fn code(&self) -> &'static str {
+        diagnostics::FORWARDER_CHAIN_TOO_DEEP
+    }
+}
+
+/// `MAX_FORWARDER_DEPTH`, re-exported beside the function that enforces
+/// it. The **canonical path is [`crate::limits::MAX_FORWARDER_DEPTH`]** —
+/// the ceilings registry is where every `MAX_*` is declared and where the
+/// census enumerates them (D7); this path and `rdex::MAX_FORWARDER_DEPTH`
+/// are conveniences beside the reader, as `MAX_EXPORT_ENTRIES` already had
+/// (fix round 1, L6).
+pub use crate::limits::MAX_FORWARDER_DEPTH;
+
+/// Follow `target` — a forwarder — to the export it ends at, through the
+/// export tables `modules` hands back by module name and, when a hop names
+/// an API-set contract, through `apiset` to the host.
+///
+/// `modules(name)` is asked for `ntdll.dll`-shaped names: lowercase, the
+/// forwarder's module with `.dll` appended when it has no extension, a
+/// contract (`api-ms-win-core-heap-l1-1-0`) replaced by the host the map
+/// resolves it to. It answers `None` for a module it does not have.
+///
+/// `Ok(Some((module, symbol)))` is the end: the module as `modules` was
+/// asked for it and the export's name, or `#ordinal` for a nameless one.
+/// `Ok(None)` is a chain that stopped short (module not loaded, symbol not
+/// exported, contract without a host, or a target that was never a
+/// forwarder) — [`resolve_forwarder_typed`] says which. `Err` is a chain
+/// still forwarding after [`MAX_FORWARDER_DEPTH`] hops, or one that
+/// revisits a symbol: a loop, refused by name.
+///
+/// **The importer matters, and this signature has none** — measured
+/// 2026-09-19: `kernel32!CreateRemoteThreadEx` forwards to
+/// `api-ms-win-core-processthreads-l1-1-?`, whose *default* host is
+/// `kernel32.dll` itself; the loader resolves the contract with the
+/// importer (`kernel32.dll` → `kernelbase.dll`). This function is
+/// [`resolve_forwarder_from`] with no importer: the first hop lands back
+/// in `kernel32`, on the same forwarder, and the second — the chain's
+/// importer is now `kernel32.dll` — ends in `kernelbase.dll` where the
+/// loader ends in one hop. The same end, one hop and one chain link
+/// longer, for the six contracts `kernel32` imports differently; a caller
+/// that knows which module the forwarder came from passes it and gets the
+/// loader's chain.
+///
+/// Measured (`tests/apiset_host_oracle.rs`, 2026-09-19): every forwarder
+/// of `kernel32.dll`, `kernelbase.dll` and `advapi32.dll` on this host
+/// ends where `GetProcAddress` ends — `GetProcAddress(kernel32, "HeapAlloc")
+/// == GetProcAddress(ntdll, "RtlAllocateHeap")`, and the same equality for
+/// each of the others.
+pub fn resolve_forwarder(
+    target: &PeExportTarget,
+    modules: &dyn Fn(&str) -> Option<Vec<PeExport>>,
+    apiset: Option<&crate::apiset::ApiSetMap>,
+) -> Result<Option<(String, String)>> {
+    resolve_forwarder_from(target, None, modules, apiset)
+}
+
+/// [`resolve_forwarder`] told which module `target` is an export of —
+/// `importer`, the base name (`kernel32.dll`) — so that a hop into an
+/// API-set contract resolves as the loader resolves it for that module.
+/// After the first hop the importer is the module the chain is in.
+pub fn resolve_forwarder_from(
+    target: &PeExportTarget,
+    importer: Option<&str>,
+    modules: &dyn Fn(&str) -> Option<Vec<PeExport>>,
+    apiset: Option<&crate::apiset::ApiSetMap>,
+) -> Result<Option<(String, String)>> {
+    match resolve_forwarder_from_typed(target, importer, modules, apiset)? {
+        ForwarderResolution::Resolved(end) => Ok(Some((end.module.clone(), end.symbol()))),
+        ForwarderResolution::Stopped { .. } => Ok(None),
+    }
+}
+
+/// [`resolve_forwarder`] with the end, the stop and the refusal typed.
+pub fn resolve_forwarder_typed(
+    target: &PeExportTarget,
+    modules: &dyn Fn(&str) -> Option<Vec<PeExport>>,
+    apiset: Option<&crate::apiset::ApiSetMap>,
+) -> std::result::Result<ForwarderResolution, ForwarderError> {
+    resolve_forwarder_from_typed(target, None, modules, apiset)
+}
+
+/// [`resolve_forwarder_from`] with the end, the stop and the refusal typed.
+pub fn resolve_forwarder_from_typed(
+    target: &PeExportTarget,
+    importer: Option<&str>,
+    modules: &dyn Fn(&str) -> Option<Vec<PeExport>>,
+    apiset: Option<&crate::apiset::ApiSetMap>,
+) -> std::result::Result<ForwarderResolution, ForwarderError> {
+    let mut chain: Vec<(String, String)> = Vec::new();
+    let mut hops = 0usize;
+    let mut current = target.clone();
+    let mut importer: Option<String> = importer.map(str::to_string);
+    loop {
+        let (library, symbol) = match &current {
+            PeExportTarget::Address { .. } => {
+                return Ok(ForwarderResolution::Stopped {
+                    reason: ForwarderStop::NotAForwarder,
+                    hops,
+                    chain,
+                });
+            }
+            PeExportTarget::ForwardByName { library, name } => (library.clone(), name.clone()),
+            PeExportTarget::ForwardByOrdinal { library, ordinal } => {
+                (library.clone(), format!("#{ordinal}"))
+            }
+        };
+        // Counted from zero: the sixteenth forwarder is followed, the
+        // seventeenth is the refusal.
+        if hops >= MAX_FORWARDER_DEPTH {
+            return Err(ForwarderError::ChainTooDeep {
+                chain,
+                max: MAX_FORWARDER_DEPTH,
+            });
+        }
+        hops += 1;
+
+        // The module the hop names, as the lookup wants it — a contract
+        // resolved for the module the chain is in.
+        let module = match forwarder_module_name(&library, importer.as_deref(), apiset) {
+            Some(module) => module,
+            None => {
+                chain.push((library.to_ascii_lowercase(), symbol));
+                return Ok(ForwarderResolution::Stopped {
+                    reason: ForwarderStop::ContractWithoutHost { contract: library },
+                    hops,
+                    chain,
+                });
+            }
+        };
+        let link = (module.clone(), symbol.clone());
+        if chain.contains(&link) {
+            return Err(ForwarderError::Loop {
+                chain,
+                revisited: link,
+            });
+        }
+        chain.push(link);
+
+        let Some(exports) = modules(&module) else {
+            return Ok(ForwarderResolution::Stopped {
+                reason: ForwarderStop::ModuleNotLoaded { module },
+                hops,
+                chain,
+            });
+        };
+        let found = match &current {
+            PeExportTarget::ForwardByName { name, .. } => exports
+                .into_iter()
+                .find(|export| export.name.as_deref() == Some(name.as_str())),
+            PeExportTarget::ForwardByOrdinal { ordinal, .. } => exports
+                .into_iter()
+                .find(|export| export.ordinal == *ordinal),
+            PeExportTarget::Address { .. } => None,
+        };
+        let Some(export) = found else {
+            return Ok(ForwarderResolution::Stopped {
+                reason: ForwarderStop::NotExported { module, symbol },
+                hops,
+                chain,
+            });
+        };
+        if matches!(export.target, PeExportTarget::Address { .. }) {
+            return Ok(ForwarderResolution::Resolved(ResolvedForwarder {
+                module,
+                export,
+                hops,
+                chain,
+            }));
+        }
+        current = export.target;
+        importer = Some(module);
+    }
+}
+
+/// `NTDLL` → `ntdll.dll`; `api-ms-win-core-heap-l1-1-0` → the map's host
+/// for `importer` (lowercase), or `None` when it is a contract with no
+/// host; anything else lowercase with `.dll` appended when it has no
+/// extension.
+fn forwarder_module_name(
+    library: &str,
+    importer: Option<&str>,
+    apiset: Option<&crate::apiset::ApiSetMap>,
+) -> Option<String> {
+    if crate::apiset::ApiSetMap::is_contract_name(library) {
+        let host = apiset?.resolve(library, importer)?;
+        return Some(host.to_ascii_lowercase());
+    }
+    let lower = library.to_ascii_lowercase();
+    if lower.contains('.') {
+        Some(lower)
+    } else {
+        Some(format!("{lower}.dll"))
+    }
+}
+
+/// An export's name, or `#ordinal`.
+fn symbol_of(export: &PeExport) -> String {
+    export
+        .name
+        .clone()
+        .unwrap_or_else(|| format!("#{}", export.ordinal))
+}
+
+fn chain_text(chain: &[(String, String)]) -> String {
+    chain
+        .iter()
+        .map(|(module, symbol)| format!("{module}!{symbol}"))
+        .collect::<Vec<_>>()
+        .join(" -> ")
+}
+
 /// The digits after `#` in a forwarder string, as the loader parses them:
 /// decimal, at least one digit, no overflow.
 fn parse_forwarded_ordinal(digits: &str) -> Option<u16> {
@@ -1129,5 +1502,244 @@ mod tests {
             matches!(gpa.target, PeExportTarget::Address { rva } if rva != 0),
             "GetProcAddress should be a non-zero local RVA"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // resolve_forwarder (wave 6 task 7)
+    // -----------------------------------------------------------------------
+
+    fn export(ordinal: u16, name: Option<&str>, target: PeExportTarget) -> PeExport {
+        PeExport {
+            ordinal,
+            name: name.map(str::to_string),
+            target,
+        }
+    }
+
+    fn by_name(library: &str, name: &str) -> PeExportTarget {
+        PeExportTarget::ForwardByName {
+            library: library.to_string(),
+            name: name.to_string(),
+        }
+    }
+
+    /// A chain of exactly `MAX_FORWARDER_DEPTH` forwarders resolves; one
+    /// more is the refusal. Counted from zero, as the ceiling's doc says.
+    #[test]
+    fn a_chain_of_the_maximum_depth_resolves_and_one_more_is_refused() {
+        // The brief's number, pinned (fix round 1, M3): the off-by-one
+        // below is relative to the constant, so without this a mutation to
+        // 64 leaves the whole suite green and "depth 16" is asserted
+        // nowhere — the deepest chain this host has is two hops.
+        assert_eq!(
+            MAX_FORWARDER_DEPTH, 16,
+            "the brief's forwarder depth; limits.rs carries the reason"
+        );
+        let chain = |length: usize| {
+            move |module: &str| -> Option<Vec<PeExport>> {
+                // `m0.dll` forwards to `m1.dll!f`, … `m<length-1>.dll` is
+                // the end.
+                let index: usize = module
+                    .strip_prefix('m')?
+                    .strip_suffix(".dll")?
+                    .parse()
+                    .ok()?;
+                if index + 1 == length {
+                    Some(vec![export(
+                        1,
+                        Some("f"),
+                        PeExportTarget::Address { rva: 0x1000 },
+                    )])
+                } else if index < length {
+                    Some(vec![export(
+                        1,
+                        Some("f"),
+                        by_name(&format!("M{}", index + 1), "f"),
+                    )])
+                } else {
+                    None
+                }
+            }
+        };
+        // The target is the forwarder in `m0`; the end is `m<MAX>`: MAX hops.
+        let exact = chain(MAX_FORWARDER_DEPTH + 1);
+        let end = resolve_forwarder(&by_name("M1", "f"), &exact, None)
+            .unwrap()
+            .expect("a chain of MAX_FORWARDER_DEPTH resolves");
+        assert_eq!(
+            end,
+            (format!("m{MAX_FORWARDER_DEPTH}.dll"), "f".to_string())
+        );
+        match resolve_forwarder_typed(&by_name("M1", "f"), &exact, None).unwrap() {
+            ForwarderResolution::Resolved(resolved) => {
+                assert_eq!(resolved.hops, MAX_FORWARDER_DEPTH);
+                assert_eq!(resolved.chain.len(), MAX_FORWARDER_DEPTH);
+                assert_eq!(resolved.chain[0], ("m1.dll".to_string(), "f".to_string()));
+            }
+            other => panic!("{other:?}"),
+        }
+        let deeper = chain(MAX_FORWARDER_DEPTH + 2);
+        let error = resolve_forwarder(&by_name("M1", "f"), &deeper, None).unwrap_err();
+        let text = error.to_string();
+        assert!(
+            text.contains("MAX_FORWARDER_DEPTH") && text.contains("m1.dll!f"),
+            "{text}"
+        );
+        assert_eq!(
+            error
+                .downcast_ref::<ForwarderError>()
+                .map(ForwarderError::code),
+            Some("PE0051")
+        );
+    }
+
+    #[test]
+    fn a_loop_is_refused_naming_the_symbol_it_returns_to() {
+        let modules = |module: &str| -> Option<Vec<PeExport>> {
+            match module {
+                "a.dll" => Some(vec![export(1, Some("x"), by_name("B", "y"))]),
+                "b.dll" => Some(vec![export(7, Some("y"), by_name("A", "x"))]),
+                _ => None,
+            }
+        };
+        let error = resolve_forwarder_typed(&by_name("A", "x"), &modules, None).unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                ForwarderError::Loop { revisited, .. } if revisited == &("a.dll".to_string(), "x".to_string())
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_chain_that_stops_short_says_where_and_why() {
+        let modules = |module: &str| -> Option<Vec<PeExport>> {
+            match module {
+                "a.dll" => Some(vec![
+                    export(1, Some("gone"), by_name("nowhere", "z")),
+                    export(2, Some("missing"), by_name("A", "absent")),
+                    export(3, None, PeExportTarget::Address { rva: 0x30 }),
+                    export(
+                        4,
+                        Some("byord"),
+                        PeExportTarget::ForwardByOrdinal {
+                            library: "A".to_string(),
+                            ordinal: 3,
+                        },
+                    ),
+                    export(
+                        5,
+                        Some("contract"),
+                        by_name("api-ms-win-core-heap-l1-1-0", "HeapAlloc"),
+                    ),
+                ]),
+                _ => None,
+            }
+        };
+        let stop = |name: &str| match resolve_forwarder_typed(&by_name("A", name), &modules, None)
+            .unwrap()
+        {
+            ForwarderResolution::Stopped { reason, .. } => reason,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            match resolve_forwarder_typed(&by_name("A", "gone"), &modules, None).unwrap() {
+                ForwarderResolution::Stopped {
+                    reason,
+                    hops,
+                    chain,
+                } => (reason, hops, chain),
+                other => panic!("{other:?}"),
+            },
+            (
+                ForwarderStop::ModuleNotLoaded {
+                    module: "nowhere.dll".to_string()
+                },
+                2,
+                vec![
+                    ("a.dll".to_string(), "gone".to_string()),
+                    ("nowhere.dll".to_string(), "z".to_string())
+                ]
+            )
+        );
+        assert_eq!(
+            stop("missing"),
+            ForwarderStop::NotExported {
+                module: "a.dll".to_string(),
+                symbol: "absent".to_string()
+            }
+        );
+        assert_eq!(stop("missing").code(), Some("PE0052"));
+        // A contract without a map to ask stops with PE0053.
+        assert_eq!(
+            stop("contract"),
+            ForwarderStop::ContractWithoutHost {
+                contract: "api-ms-win-core-heap-l1-1-0".to_string()
+            }
+        );
+        assert_eq!(stop("contract").code(), Some("PE0053"));
+        // A by-ordinal hop ends at a nameless export: the symbol is `#3`.
+        assert_eq!(
+            resolve_forwarder(&by_name("A", "byord"), &modules, None).unwrap(),
+            Some(("a.dll".to_string(), "#3".to_string()))
+        );
+        // An address is not a forwarder.
+        assert_eq!(
+            resolve_forwarder(&PeExportTarget::Address { rva: 1 }, &modules, None).unwrap(),
+            None
+        );
+    }
+
+    /// M4: the code each refusal and each stop is reported under, one
+    /// assertion per variant — the accessors had no caller anywhere in the
+    /// crate, so the mapping was untested and the wildcard arm sent
+    /// `NotAForwarder` to a code that means something else.
+    #[test]
+    fn every_forwarder_refusal_and_stop_names_its_own_code() {
+        let link = || ("a.dll".to_string(), "x".to_string());
+        assert_eq!(
+            ForwarderError::ChainTooDeep {
+                chain: vec![link()],
+                max: MAX_FORWARDER_DEPTH,
+            }
+            .code(),
+            "PE0051"
+        );
+        assert_eq!(
+            ForwarderError::Loop {
+                chain: vec![link()],
+                revisited: link(),
+            }
+            .code(),
+            "PE0051"
+        );
+        assert_eq!(ForwarderStop::NotAForwarder.code(), None);
+        assert_eq!(
+            ForwarderStop::ModuleNotLoaded {
+                module: "a.dll".to_string()
+            }
+            .code(),
+            Some("PE0052")
+        );
+        assert_eq!(
+            ForwarderStop::NotExported {
+                module: "a.dll".to_string(),
+                symbol: "x".to_string(),
+            }
+            .code(),
+            Some("PE0052")
+        );
+        assert_eq!(
+            ForwarderStop::ContractWithoutHost {
+                contract: "api-ms-win-core-heap-l1-1-0".to_string()
+            }
+            .code(),
+            Some("PE0053")
+        );
+        // Every code is one the registry knows, and each says what it means.
+        for code in ["PE0051", "PE0052", "PE0053"] {
+            assert_eq!(crate::diagnostics::known_code(code), Some(code));
+        }
     }
 }

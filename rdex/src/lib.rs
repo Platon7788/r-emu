@@ -64,6 +64,10 @@ pub mod pe_security;
 pub mod pe_anomalies;
 // Wave 6 task 3: C++ EH handler data.
 pub mod pe_cxx_eh;
+// Wave 6 task 7: the API set, forwarders to the end, imports out of a dump
+// (one hunk, after task 4's, for the same reason).
+pub mod apiset;
+pub mod pe_imports_rebuild;
 
 pub use address_space::{
     AddressSpaceLayout, Band, MAX_USER_ADDRESS_32, MAX_USER_ADDRESS_64, SHARED_USER_DATA_32,
@@ -186,6 +190,22 @@ pub use pe_exception::{
     identify_handler_by_code, resolve_handler_kind, resolve_handler_kind_with_evidence,
 };
 pub use pe_seeds::{CxxFuncletKind, cxx_handler_data_seeds, cxx_seeds};
+// Wave 6 task 7: the API set, forwarders to the end, imports out of a dump.
+pub use apiset::{ApiSetEntry, ApiSetError, ApiSetMap};
+pub use pe_exports::{
+    ForwarderError, ForwarderResolution, ForwarderStop, MAX_FORWARDER_DEPTH, ResolvedForwarder,
+    resolve_forwarder, resolve_forwarder_from, resolve_forwarder_from_typed,
+    resolve_forwarder_typed,
+};
+pub use pe_imports::{iat_range, iat_range_from_memory};
+pub use pe_imports_rebuild::{
+    ExportsOf, ImportDirectoryBuilder, PeImportsRebuildError, RebuiltImportDirectory,
+    RebuiltImports, UnresolvedSlot, find_iat_candidates, find_iat_candidates_typed,
+    rebuild_delay_imports_from_memory, rebuild_delay_imports_from_memory_typed,
+    rebuild_imports_from_memory, rebuild_imports_from_memory_typed,
+    rebuild_imports_from_memory_with_diagnostics,
+};
+pub use peb::{api_set_map_offset, api_set_map_pointer};
 
 use anyhow::Result;
 use minidump::MmapMinidump;

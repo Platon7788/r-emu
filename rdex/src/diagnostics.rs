@@ -67,6 +67,10 @@
 //! | `PE0029` | `string-block-named` | Note | an `RT_STRING` leaf named by a string rather than a block number: no `LoadStringW` id reaches it and Windows never reads it, so `string_tables_with_diagnostics` / `string_table_with_diagnostics` skip it and name it, and the numbered blocks are the result (wave 6 task 5 fix round 1, L8) |
 //! | `PE0030` | `handler-identified-by-code-shape` | Note | a `.pdata` entry's handler has no name in the image (no import thunk, export or symbol names it — a statically linked CRT, `/MT` or `ucrtbase.dll`'s own) and `crate::pe_exception::resolve_handler_kind` identified it by the measured shape of its code; `crate::pe_seeds::cxx_seeds` writes one per handler, naming the kind, the toolset layout that matched and how many functions use it (wave 6 task 3, item 10b, STATUS row 31) |
 //! | `PE0031` | `cxx-func-info-refused` | Degraded | a function's C++ `FuncInfo` was refused by `crate::pe_cxx_eh` (a magic outside the three, a count above its ceiling, an unwind offset landing on no entry, an unreadable map); `cxx_seeds` names the function and the refusal and leaves that function's funclets out of the list, so the list is complete for every function it does not name (wave 6 task 3) |
+//! | `PE0050` | `iat-slot-unresolved` | Degraded | an import-address-table slot whose value lands in no loaded module's export — a module the dump does not list, an address inside a module that exports nothing there, an unbound slot still holding a hint/name RVA; `pe_imports_rebuild::rebuild_imports_from_memory_with_diagnostics` reports the slot's RVA and value and never invents an import for it (wave 6 task 7, item 14) |
+//! | `PE0051` | `forwarder-chain-too-deep` | Refused | a forwarder chain still forwarding after [`crate::limits::MAX_FORWARDER_DEPTH`] hops, or one that revisits a `(module, name)` it already passed — `pe_exports::resolve_forwarder` refuses naming the chain (wave 6 task 7, item 15) |
+//! | `PE0052` | `forwarder-target-not-found` | Degraded | a forwarder names a module the process has not loaded, or an export that module does not have — `resolve_forwarder` answers `Ok(None)` and `resolve_forwarder_typed` says which, with the chain as far as it got; no name is invented for the missing end (wave 6 task 7, item 15) |
+//! | `PE0053` | `apiset-contract-without-host` | Degraded | an API-set contract the schema knows but maps to no host DLL (138 of this host's 981 entries), or a contract the schema does not list — `ApiSetMap::resolve` answers `None` and the caller names it (wave 6 task 7, items 15 and 22) |
 //!
 //! The table is in code order and the registry is asserted to be in the
 //! same order, so each task's range is appended rather than interleaved:
@@ -492,6 +496,18 @@ pub const STRING_BLOCK_NAMED: &str = "PE0029";
 pub const HANDLER_IDENTIFIED_BY_CODE_SHAPE: &str = "PE0030";
 /// `PE0031`.
 pub const CXX_FUNC_INFO_REFUSED: &str = "PE0031";
+// Wave 6 task 7 (imports out of a dump, forwarders, the API set): the
+// range PE0050..PE0059 was reserved for it by the wave's controller, so the
+// numbers are not the next free ones; a gap in the table is a gap, never a
+// renumbering.
+/// `PE0050`.
+pub const IAT_SLOT_UNRESOLVED: &str = "PE0050";
+/// `PE0051`.
+pub const FORWARDER_CHAIN_TOO_DEEP: &str = "PE0051";
+/// `PE0052`.
+pub const FORWARDER_TARGET_NOT_FOUND: &str = "PE0052";
+/// `PE0053`.
+pub const APISET_CONTRACT_WITHOUT_HOST: &str = "PE0053";
 
 /// The `PE0xxx` table, in code order — the module doc's table as data, so a
 /// test can hold the two to each other and a consumer can list what a code
@@ -653,6 +669,26 @@ pub const REGISTRY: &[CodeEntry] = &[
         name: "cxx-func-info-refused",
         severities: &[Severity::Degraded],
     },
+    CodeEntry {
+        code: IAT_SLOT_UNRESOLVED,
+        name: "iat-slot-unresolved",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: FORWARDER_CHAIN_TOO_DEEP,
+        name: "forwarder-chain-too-deep",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: FORWARDER_TARGET_NOT_FOUND,
+        name: "forwarder-target-not-found",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: APISET_CONTRACT_WITHOUT_HOST,
+        name: "apiset-contract-without-host",
+        severities: &[Severity::Degraded],
+    },
 ];
 
 /// The first code of the range reserved for wave 6 task 10.
@@ -687,6 +723,7 @@ mod tests {
             previous = number;
             assert!(!entry.severities.is_empty(), "{}", entry.name);
         }
+        assert_eq!(REGISTRY[0].code, "PE0001");
         let mut names: Vec<&str> = REGISTRY.iter().map(|e| e.name).collect();
         names.sort_unstable();
         names.dedup();

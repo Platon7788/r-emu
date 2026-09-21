@@ -458,6 +458,96 @@ pub const MAX_HANDLER_WRAP_DEPTH: usize = 1;
 /// Enforced by `pe_exception.rs` (`identify_handler_by_code`,
 /// `resolve_handler_kind`).
 pub const MAX_JMP_STUBS: usize = 2;
+/// The most `API_SET_NAMESPACE_ENTRY`s the API-set reader will read out of
+/// a map: 65,536.
+///
+/// `Count` is a `u32` the map (a PE section, or a page of guest memory)
+/// chooses. This host's `apisetschema.dll` carries 981 entries (measured
+/// 2026-09-19, version 6); the ordinal-sized bound is two orders of
+/// magnitude above that and refuses by name rather than allocating what a
+/// hostile map declares.
+///
+/// Enforced by `apiset.rs` (`ApiSetMap::from_memory`,
+/// `ApiSetMap::from_schema_file`).
+pub const MAX_APISET_ENTRIES: u32 = 0x1_0000;
+
+/// The most `API_SET_VALUE_ENTRY`s one API-set entry may name: 64.
+///
+/// An entry's values are the host DLL and, after it, one alternative per
+/// importer that gets a different host; this host's schema has six entries
+/// with two values and none with more (measured 2026-09-19). A count above
+/// this is refused naming the entry.
+///
+/// Enforced by `apiset.rs` (both readers, per entry).
+pub const MAX_APISET_VALUES: u32 = 64;
+
+/// The largest API-set map the memory reader will read whole: 16 MiB.
+///
+/// `API_SET_NAMESPACE.Size` is a `u32` read from guest memory; this host's
+/// map is 0x29984 bytes (measured 2026-09-19). The bound is what keeps a
+/// PEB pointing at garbage from becoming a gigabyte read.
+///
+/// Enforced by `apiset.rs` (`ApiSetMap::from_memory`).
+pub const MAX_APISET_MAP_SIZE: u32 = 16 << 20;
+
+/// How many forwarders `resolve_forwarder` follows before calling the chain
+/// a loop: 16.
+///
+/// Every real chain the wave-6 task-7 oracle measured is one or two hops
+/// (`kernel32!HeapAlloc` → `ntdll!RtlAllocateHeap`; `advapi32` → an API-set
+/// contract → `kernelbase`); a chain that is sixteen deep and still
+/// forwarding is one that points at itself. Counted from zero: the
+/// sixteenth hop is followed, the seventeenth is the refusal.
+///
+/// Enforced by `pe_exports.rs` (`resolve_forwarder`).
+pub const MAX_FORWARDER_DEPTH: usize = 16;
+
+/// The most import-address-table slots the rebuild readers will read out
+/// of one IAT range or one delay-load table: 1,048,576.
+///
+/// A slot is a pointer, so this is an 8 MiB read at 64 bits; the largest
+/// linker-declared IAT on this host's `System32` is a few thousand slots
+/// and `clmods.dll`'s stub IAT is under a hundred. A range declaring more
+/// is refused naming the count.
+///
+/// Enforced by `pe_imports_rebuild.rs` (`rebuild_imports_from_memory`,
+/// `rebuild_delay_imports_from_memory`).
+pub const MAX_IAT_SLOTS: u32 = 1 << 20;
+
+/// The most candidate IAT runs `find_iat_candidates` will report: 65,536.
+///
+/// A candidate is a run of at least four pointer-sized slots resolving
+/// into loaded modules' exports; a real image has one IAT and perhaps a
+/// delay-load one per section, and the vtables of a large C++ image add a
+/// few hundred. Above this the scan is refused naming the count rather
+/// than growing a list the image's contents choose.
+///
+/// Enforced by `pe_imports_rebuild.rs` (`find_iat_candidates`).
+pub const MAX_IAT_CANDIDATES: usize = 0x1_0000;
+
+/// The most import descriptors the delay-load walker will read and the
+/// import directory builder will emit: 65,536.
+///
+/// A descriptor is one library; the widest real image imports from a few
+/// hundred. The walker's chain is NUL-terminated inside guest memory, so
+/// without a bound a chain that never ends is walked to the end of the
+/// image; the builder's bound keeps its descriptor array inside a `u32`
+/// RVA by construction.
+///
+/// Enforced by `pe_imports_rebuild.rs` (`rebuild_delay_imports_from_memory`,
+/// `ImportDirectoryBuilder::build`).
+pub const MAX_IMPORT_DESCRIPTORS: usize = 0x1_0000;
+
+/// The longest library or hint/name string the rebuild readers will read
+/// out of guest memory, in bytes, NUL excluded: 4096.
+///
+/// The same number as [`MAX_EXPORT_NAME_LENGTH`] for the same reason: a
+/// string that never ends is refused at this many bytes naming the
+/// address rather than read to the end of the mapping.
+///
+/// Enforced by `pe_imports_rebuild.rs` (the C-string reader the delay-load
+/// walker uses).
+pub const MAX_IMPORT_NAME_LENGTH: usize = 4096;
 
 #[cfg(test)]
 mod tests {
@@ -596,6 +686,19 @@ mod tests {
             "MAX_STRING_TABLE_BLOCK_SIZE",
             "MAX_EMBEDDED_IMAGE_SCAN_BYTES",
             "MAX_EMBEDDED_IMAGES",
+            // Wave 6 task 7 (imports out of a dump, forwarders, the API
+            // set). Appended for the convention's sake rather than for a
+            // ratchet: this list is an anti-vacuity floor, and
+            // `every_max_constant_under_rdex_src_lives_in_the_registry` is
+            // what actually holds the registry complete.
+            "MAX_APISET_ENTRIES",
+            "MAX_APISET_VALUES",
+            "MAX_APISET_MAP_SIZE",
+            "MAX_FORWARDER_DEPTH",
+            "MAX_IAT_SLOTS",
+            "MAX_IAT_CANDIDATES",
+            "MAX_IMPORT_DESCRIPTORS",
+            "MAX_IMPORT_NAME_LENGTH",
         ] {
             assert!(
                 text.lines().any(|l| declared_max_constant(l) == Some(name)),

@@ -112,7 +112,7 @@
 //! nothing is invented about that. So the check is precisely "would this read
 //! return a zero this layer made up?", which is the whole of the hazard.
 
-use anyhow::{Result, bail};
+use anyhow::{Context as _, Result, anyhow, bail};
 use remu64::memory::MemoryTrait;
 
 use crate::process_trait::ProcessArchitecture;
@@ -236,6 +236,12 @@ struct PebOffsets {
     process_heap: u64,
     number_of_processors: u64,
     nt_global_flag: u64,
+    /// `PEB.ApiSetMap`: the pointer to the API-set namespace the kernel
+    /// mapped into the process (`apisetschema.dll`'s `.apiset` section).
+    /// Read, never written: [`api_set_map_pointer`] follows it out of a
+    /// dump's PEB (wave 6 task 7, item 22); the synthetic PEB leaves it
+    /// zero and `refuse_read` answers for it like any unmodelled field.
+    api_set_map: u64,
     /// Pointer width, and therefore the width of every `PVOID` field above.
     pointer: u64,
     /// Every offset this layer can put a name to, for the refusal message.
@@ -254,6 +260,7 @@ const X64: PebOffsets = PebOffsets {
     process_heap: 0x30,
     number_of_processors: 0xB8,
     nt_global_flag: 0xBC,
+    api_set_map: 0x68,
     pointer: 8,
     names: &[
         (0x00, "InheritedAddressSpace"),
@@ -316,6 +323,7 @@ const X86: PebOffsets = PebOffsets {
     process_heap: 0x18,
     number_of_processors: 0x64,
     nt_global_flag: 0x68,
+    api_set_map: 0x38,
     pointer: 4,
     names: &[
         (0x00, "InheritedAddressSpace"),
@@ -376,6 +384,56 @@ fn offsets_for(architecture: ProcessArchitecture) -> Result<&'static PebOffsets>
             bail!("rdex has no PEB layout for ARM64: this emulator executes x86 and x86-64 only")
         }
     }
+}
+
+/// The offset of `PEB.ApiSetMap` at `architecture`: `0x68` on x64, `0x38`
+/// on x86 — the same two tables every other field here comes from, so the
+/// offset is stated once and named in [`SyntheticPeb::field_name`]'s
+/// answer for it.
+///
+/// Wave 6 task 7 (VectRE item 22): a dump carries the API-set map the
+/// kernel mapped into the process, and this is where the PEB says it is.
+pub fn api_set_map_offset(architecture: ProcessArchitecture) -> Result<u64> {
+    Ok(offsets_for(architecture)?.api_set_map)
+}
+
+/// `PEB.ApiSetMap` read out of the PEB at `peb` in `memory`: the address of
+/// the `API_SET_NAMESPACE` the process resolves `api-ms-*` / `ext-ms-*`
+/// contracts through, at the pointer width `architecture` implies.
+///
+/// A zero pointer is refused by name rather than handed on: the PEB was
+/// synthesised (this crate's own, for a file), or the dump captured the
+/// field as zero, and either way there is no map at address zero to read.
+/// A read that fails — a dump without the PEB's page — is an error naming
+/// the address. `crate::apiset::ApiSetMap::from_memory` takes the result.
+pub fn api_set_map_pointer(
+    memory: &dyn MemoryTrait,
+    peb: u64,
+    architecture: ProcessArchitecture,
+) -> Result<u64> {
+    let offsets = offsets_for(architecture)?;
+    let at = peb.checked_add(offsets.api_set_map).ok_or_else(|| {
+        anyhow!(
+            "the PEB at {peb:#x} is too close to the end of the address space to hold ApiSetMap at offset {:#x}",
+            offsets.api_set_map
+        )
+    })?;
+    let pointer = match offsets.pointer {
+        8 => memory.read_u64(at).map_err(|error| anyhow!("{error}")),
+        _ => memory
+            .read_u32(at)
+            .map(u64::from)
+            .map_err(|error| anyhow!("{error}")),
+    }
+    .with_context(|| {
+        format!("reading PEB.ApiSetMap at {at:#x} (PEB {peb:#x}, {architecture:?})")
+    })?;
+    if pointer == 0 {
+        bail!(
+            "PEB.ApiSetMap at {at:#x} (PEB {peb:#x}, {architecture:?}) is zero: this PEB names no API-set map — a synthetic PEB, or a dump that did not capture the field"
+        );
+    }
+    Ok(pointer)
 }
 
 /// A PEB `rdex` built, because the input was a file rather than a dump.
@@ -1089,5 +1147,50 @@ mod tests {
         assert_eq!(peb.field_name(0x18), Some("Ldr"));
         assert_eq!(peb.field_name(0x1C), Some("Ldr"));
         assert_eq!(peb.field_name(0x20), Some("ProcessParameters"));
+    }
+
+    /// Wave 6 task 7: `PEB.ApiSetMap` is `0x68` on x64 and `0x38` on x86 —
+    /// the offset the names table already carried, now read through one
+    /// function — and reading it out of a synthetic PEB (which leaves it
+    /// zero) is a refusal naming the field, never a map at address zero.
+    #[test]
+    fn the_api_set_map_pointer_is_read_at_the_offset_each_width_uses() {
+        assert_eq!(api_set_map_offset(ProcessArchitecture::X64).unwrap(), 0x68);
+        assert_eq!(api_set_map_offset(ProcessArchitecture::X86).unwrap(), 0x38);
+        for architecture in [ProcessArchitecture::X64, ProcessArchitecture::X86] {
+            let synthetic = peb(architecture);
+            let offset = api_set_map_offset(architecture).unwrap();
+            assert_eq!(synthetic.field_name(offset), Some("ApiSetMap"));
+
+            let mut memory = mapped(&synthetic);
+            let error = api_set_map_pointer(&memory, BASE, architecture)
+                .expect_err("a synthetic PEB has no API-set map")
+                .to_string();
+            assert!(
+                error.contains("ApiSetMap") && error.contains("zero"),
+                "{error}"
+            );
+
+            let pointer: u64 = 0x7FF9_1234_0000;
+            let bytes = pointer.to_le_bytes();
+            memory
+                .write_code(
+                    BASE + offset,
+                    &bytes[..offsets_for(architecture).unwrap().pointer as usize],
+                )
+                .unwrap();
+            assert_eq!(
+                api_set_map_pointer(&memory, BASE, architecture).unwrap(),
+                pointer & mask(architecture)
+            );
+        }
+        assert!(api_set_map_offset(ProcessArchitecture::Arm64).is_err());
+    }
+
+    fn mask(architecture: ProcessArchitecture) -> u64 {
+        match architecture {
+            ProcessArchitecture::X86 => 0xFFFF_FFFF,
+            _ => u64::MAX,
+        }
     }
 }

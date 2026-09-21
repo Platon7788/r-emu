@@ -786,13 +786,15 @@ const POPULATION_FLOOR: usize = 185;
 /// (2026-09-19: `pe_anomalies_test` — the `LoadStringW` leg went into the
 /// existing `pe_resources_host_oracle`, so one binary, not two); **55**
 /// since wave 6 task 3 (2026-09-21: `pe_cxx_eh_test`,
-/// `pe_cxx_eh_host_oracle` — the task measured 54 over `f742bd8` and main
-/// was at 53, so the union is 55; a `>=` floor left at either side's
-/// number would pass while under-counting and the ratchet would lose a
-/// notch, task 3 fix round 1 M2); the number is the printout's "measured
-/// by re-running N sibling test binaries" in the same change, and the two
+/// `pe_cxx_eh_host_oracle`); **57** since wave 6 task 7 (2026-09-21:
+/// `apiset_host_oracle`, `imports_rebuild_test`). Wave B's three tasks
+/// each measured their own number over `f742bd8` and the merge sets the
+/// union, because a `>=` floor left at any one side's number passes while
+/// under-counting and the ratchet loses a notch (task 3 fix round 1 M2,
+/// task 7 review H1); the number is the printout's "measured by
+/// re-running N sibling test binaries" in the same change, and the two
 /// numbers are meant to be read together.
-const BINARY_FLOOR: usize = 55;
+const BINARY_FLOOR: usize = 57;
 
 /// The ceiling on registered APIs that **no** counted test binary calls.
 ///
@@ -1112,6 +1114,21 @@ fn every_strict_gate_reads_its_own_variable_name() {
     // `cxx_eh.cpp` compiled by this host's `cl.exe` in both handler
     // versions, to their PDBs, to `dumpbin /unwindinfo` field for field,
     // and to the four CRT images really loaded.
+    // switch. Measured 24 on main. **Twenty-five since wave 6 task 7
+    // (2026-09-19, +1 from this task, measured on its worktree — a
+    // sibling merged first re-measures the union):**
+    // `RDEX_REQUIRE_APISET_ORACLE` (a `const` in `apiset_host_oracle.rs`
+    // and in `imports_rebuild_test.rs` — one variable for the task's two
+    // files, as `RDEX_REQUIRE_MINIDUMP_ORACLE` is for its two), the gate
+    // of the API-set map read out of this process's PEB and out of
+    // `apisetschema.dll` (equal on 981 entries, the hash table verified),
+    // `resolve` against `LoadLibraryW` + `GetModuleFileNameW` on 24
+    // contracts, 411 forwarders of kernel32/kernelbase/advapi32 followed
+    // to where `GetProcAddress` ends, a full dump's `Memory64List` served
+    // as slices of the mapping, and — in the second file — every System32
+    // module of a full dump rebuilding its imports by address from the IAT
+    // alone, the IAT found again with its directory gone, and the host
+    // loader snapping a DLL whose import directory the builder rebuilt.
     let mut summary: Vec<String> = found
         .iter()
         .map(|(name, files)| {
@@ -1128,8 +1145,8 @@ fn every_strict_gate_reads_its_own_variable_name() {
     ));
     assert_eq!(
         found.len(),
-        25,
-        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 25. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
+        26,
+        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 26. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
 {}",
         found.len(),
         summary.join("\n")

@@ -561,6 +561,71 @@ exec.execute_win32_function(..)                    // Win32 ABI (stdcall/fastcal
     companion — decode the companion under the thread's UI locale and you
     get what the host's `LoadStringW` returns (measured end to end on
     `winhttp.dll` block 7).
+- **Imports out of a dump, forwarders to the end, the API set (wave 6 T7,
+  2026-09-19 — your items 14, 15, 22; audit D11; the ledger has the rows):**
+  - `rdex::ApiSetMap` — `from_peb(&memory, peb, ProcessArchitecture)` reads
+    `PEB.ApiSetMap` (`0x68` x64 / `0x38` x86, `rdex::api_set_map_pointer`)
+    and the version-6 map behind it; `from_schema_file(&fs::read(r"C:\Windows\System32\apisetschema.dll"))`
+    reads the same map off disk (equal entry for entry on this host, 981
+    entries); `resolve("api-ms-win-core-heap-l1-1-0", Some("kernel32.dll"))`
+    is the loader's rule (hash with `HashFactor`, name compared over
+    `HashedLength`, importer chooses among the values — six contracts map
+    to `kernelbase.dll` for `kernel32.dll` and to `kernel32.dll` for
+    everyone else). `None` for a non-contract, an unlisted contract, or one
+    the schema maps to nothing (138 of 981). Retire your own schema parser.
+  - `rdex::resolve_forwarder(&target, &modules, Some(&map)) -> Result<Option<(String /*module*/, String /*name or #ordinal*/)>>`
+    follows a `PeExportTarget::ForwardBy*` to an address, contracts
+    resolved through the map, depth 16, loops refused. **Pass the module the
+    forwarder came from** with `resolve_forwarder_from(&target, Some("kernel32.dll"), ..)`
+    when you know it — `kernel32`'s own forwarders into contracts need it
+    for the loader's one-hop chain (the plain call reaches the same end in
+    two). `modules(name)` gets lowercase `ntdll.dll`-shaped names and
+    answers that module's `Vec<PeExport>` (cache it). All 411 forwarders of
+    `kernel32`/`kernelbase`/`advapi32` end where `GetProcAddress` ends.
+  - `rdex::iat_range(&image)` / `iat_range_from_memory(&memory, base)` —
+    directory 12 as `(rva, size)`, the range `read_pe_imports` holds every
+    slot to.
+  - `rdex::rebuild_imports_from_memory(&memory, base, iat, &modules, &exports_of)
+    -> (Vec<PeImport>, Vec<u32>)` — a dumped module's imports **from its
+    IAT alone**, by address through the loaded modules' exports: each
+    `PeImport.library` is the module that owns the slot's value and `name`
+    the export there (so `ntdll.dll!RtlAllocateHeap`, not the
+    `kernel32!HeapAlloc` the file wrote — the loader followed the forwarder
+    when it bound the slot); slots that resolve nowhere are the second
+    element, never dropped. `exports_of` is
+    `&(dyn Fn(u64) -> Option<Vec<PeExport>> + Sync)` — `|b| read_pe_exports_from_memory(&memory, b).ok()`
+    over a `MinidumpMemory` is the usual one. `modules` is
+    `ProcessTrait::list_modules()`. `_typed` gives `RebuiltImports` with
+    every unresolved slot's value and, for an address exported under
+    several names, the aliases. Measured on 17 System32 modules of a full
+    dump with their descriptors destroyed: 5,449 slots, all equal to the
+    files' imports followed to the end.
+  - `rdex::find_iat_candidates(&memory, base, &modules, &exports_of) -> Result<Vec<(u64 /*va*/, u32 /*slots*/)>>`
+    when directory 12 is gone too: runs of four or more pointer-sized slots
+    into loaded modules' exports, any section, sorted by VA. Feed a
+    candidate to `rebuild_imports_from_memory` as `(va - base, slots * width)`.
+    `clmods.dll`'s stub IAT (`0x13c4000`, 9 modules, PE32) is the one
+    candidate in the whole 12 MiB image with both directories zeroed
+    (asserted, not printed).
+  - `rdex::rebuild_delay_imports_from_memory(..)` — the delay-load
+    descriptors are still in the image; each slot by address when the
+    helper snapped it, from the descriptor's own name table when not.
+  - `rdex::ImportDirectoryBuilder::from_imports(&imports, ThunkWidth::of(&image)).build(rva)`
+    → `RebuiltImportDirectory { rva, bytes, directory_size, .. }` — the
+    bytes to append as a new section at `rva` and to point directory 1 at;
+    every `FirstThunk` is the image's **existing** slot, so the code's
+    `call [rip+disp]` sites keep working. The host loader maps such a DLL
+    and snaps every slot to `GetProcAddress`'s answer (measured). This is
+    the dump-to-PE half of "as Scylla".
+  - `MinidumpMemory::new` / `.regions()` are unchanged; the test now pins
+    that every `Memory64List` region is a slice of the mapping (pointer
+    identity), so a full dump costs its mmap and nothing else.
+  - Ceilings: `MAX_APISET_ENTRIES`, `MAX_APISET_VALUES`,
+    `MAX_APISET_MAP_SIZE`, `MAX_FORWARDER_DEPTH`, `MAX_IAT_SLOTS`,
+    `MAX_IAT_CANDIDATES`, `MAX_IMPORT_DESCRIPTORS`, `MAX_IMPORT_NAME_LENGTH`
+    in `rdex::limits`; errors `ApiSetError`, `ForwarderError`,
+    `PeImportsRebuildError`, all `#[non_exhaustive]`; codes
+    `PE0050`..`PE0053`.
 
 ### 1.5 The engine directly (`remu64::Engine`)
 

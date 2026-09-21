@@ -348,6 +348,18 @@ const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // Windows-only or a host tool; unset, each would skip by name and the
     // gate would still be green.
     ("RDEX_REQUIRE_CXX_EH_ORACLE", "1"),
+    // `rdex/tests/apiset_host_oracle.rs`'s gate and `rdex/tests/imports_rebuild_test.rs`'s
+    // host legs — wave 6, task 7 (VectRE items 14, 15, 22; audit D11). Its
+    // references are this process's own `PEB.ApiSetMap` against
+    // `apisetschema.dll`, `LoadLibraryW` + `GetModuleFileNameW` for the
+    // contracts, `GetProcAddress` for every forwarder of three system DLLs,
+    // a full-memory dump of the process for the `Memory64List` slices and
+    // for the imports rebuilt from bound IATs, and the loader snapping a
+    // DLL whose import directory `ImportDirectoryBuilder` rebuilt. All of it
+    // Windows x86-64; unset elsewhere, every comparison would skip by name
+    // and the gate would still be green. One variable for the two files, as
+    // `RDEX_REQUIRE_MINIDUMP_ORACLE` is for its two.
+    ("RDEX_REQUIRE_APISET_ORACLE", "1"),
     ("REMU64_REQUIRE_MODE32", "1"),
     ("REMU64_REQUIRE_SSE42", "1"),
     ("REMU64_REQUIRE_AVX512F", "1"),
