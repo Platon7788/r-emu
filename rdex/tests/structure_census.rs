@@ -794,8 +794,12 @@ const STREAM_TABLE: [Row; 22] = [
 /// `appverifUI.dll`, the only `System32` DLL on this host with XFG hashes
 /// (42 of 45 CFG entries, measured 2026-09-19) — which joined the sample
 /// with it; every directory it declares is one the census already
-/// classifies, so `pe_ignored` stayed 0.
-const PE_ORACLES: [(&str, &str); 11] = [
+/// classifies, so `pe_ignored` stayed 0. `pe_cxx_eh_host_oracle.rs` (wave
+/// 6 task 3) names the four CRT images — `vcruntime140.dll`,
+/// `vcruntime140_1.dll`, `msvcp140.dll`, `ucrtbase.dll` — which joined the
+/// sample with it; every directory they declare is one the census already
+/// classifies (measured: `pe_ignored` stayed 0).
+const PE_ORACLES: [(&str, &str); 12] = [
     ("tests/pe_image_host_oracle.rs", "REFERENCE_MODULES"),
     ("tests/pe_process_host_oracle.rs", "REFERENCE_MODULES"),
     ("tests/pe_symbolizer_host_oracle.rs", "MODULES"),
@@ -813,6 +817,7 @@ const PE_ORACLES: [(&str, &str); 11] = [
     // `ntoskrnl.exe` (the one image on the host with retpoline relocations).
     // Written here so the exception sits beside the rule (fix round 1, L7).
     ("tests/pe_provenance_host_oracle.rs", "REFERENCE_MODULES"),
+    ("tests/pe_cxx_eh_host_oracle.rs", "REFERENCE_MODULES"),
 ];
 
 /// The images the PE half counts presence over: the union of the module lists
@@ -865,6 +870,23 @@ const PE_SAMPLE: &[(&str, &str)] = &[
     (
         "C:\\Windows\\System32\\appverifUI.dll",
         "tests/pe_seeds_host_oracle.rs",
+    ),
+    // Wave 6 task 3: the CRT itself, the second leg of the C++ EH oracle.
+    (
+        "C:\\Windows\\System32\\vcruntime140.dll",
+        "tests/pe_cxx_eh_host_oracle.rs",
+    ),
+    (
+        "C:\\Windows\\System32\\vcruntime140_1.dll",
+        "tests/pe_cxx_eh_host_oracle.rs",
+    ),
+    (
+        "C:\\Windows\\System32\\msvcp140.dll",
+        "tests/pe_cxx_eh_host_oracle.rs",
+    ),
+    (
+        "C:\\Windows\\System32\\ucrtbase.dll",
+        "tests/pe_cxx_eh_host_oracle.rs",
     ),
 ];
 

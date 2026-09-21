@@ -339,6 +339,15 @@ const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // those is Windows-only or a host tool; unset, each would skip by name and
     // the gate would still be green.
     ("RDEX_REQUIRE_PE_PROVENANCE_ORACLE", "1"),
+    // `rdex/tests/pe_cxx_eh_host_oracle.rs`'s gate — wave 6, task 3 (VectRE
+    // item 10b; audit D2, D8). Its references are this host's own `cl.exe`
+    // (`hierarchy.cpp` and `cxx_eh.cpp` built with `/EHsc`, `/d2FH4-`,
+    // `/O2`, `/MT` and for x86), the PDBs' funclet names, `dumpbin
+    // /unwindinfo` (Microsoft's own FuncInfo decoder, held field for field),
+    // and the four CRT images really loaded and decoded twice. Every one is
+    // Windows-only or a host tool; unset, each would skip by name and the
+    // gate would still be green.
+    ("RDEX_REQUIRE_CXX_EH_ORACLE", "1"),
     ("REMU64_REQUIRE_MODE32", "1"),
     ("REMU64_REQUIRE_SSE42", "1"),
     ("REMU64_REQUIRE_AVX512F", "1"),

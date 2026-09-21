@@ -65,6 +65,13 @@
 //! | `PE0027` | `rich-header-erased-or-forged` | Note | [`Anomaly::RichHeaderErasedOrForged`] — the Rich key does not verify, or the slot at `0x80` is a hole of zeros |
 //! | `PE0028` | `imports-destroyed` | Note | [`Anomaly::ImportsDestroyed`] — **issued here, raised by nobody yet**: wave 6 task 7 (imports out of a dump) fills the numbers |
 //! | `PE0029` | `string-block-named` | Note | an `RT_STRING` leaf named by a string rather than a block number: no `LoadStringW` id reaches it and Windows never reads it, so `string_tables_with_diagnostics` / `string_table_with_diagnostics` skip it and name it, and the numbered blocks are the result (wave 6 task 5 fix round 1, L8) |
+//! | `PE0030` | `handler-identified-by-code-shape` | Note | a `.pdata` entry's handler has no name in the image (no import thunk, export or symbol names it — a statically linked CRT, `/MT` or `ucrtbase.dll`'s own) and `crate::pe_exception::resolve_handler_kind` identified it by the measured shape of its code; `crate::pe_seeds::cxx_seeds` writes one per handler, naming the kind, the toolset layout that matched and how many functions use it (wave 6 task 3, item 10b, STATUS row 31) |
+//! | `PE0031` | `cxx-func-info-refused` | Degraded | a function's C++ `FuncInfo` was refused by `crate::pe_cxx_eh` (a magic outside the three, a count above its ceiling, an unwind offset landing on no entry, an unreadable map); `cxx_seeds` names the function and the refusal and leaves that function's funclets out of the list, so the list is complete for every function it does not name (wave 6 task 3) |
+//!
+//! The table is in code order and the registry is asserted to be in the
+//! same order, so each task's range is appended rather than interleaved:
+//! wave 6 task 3's `PE0030`..`PE0031` follow task 5's `PE0020`..`PE0029`
+//! (task 3 fix round 1, M1).
 //!
 //! Two of the anomaly scan's findings have a code already: `PE0004`
 //! (`sections-overlap`) and `PE0006` (`managed-image`) are what
@@ -475,6 +482,16 @@ pub const RICH_HEADER_ERASED_OR_FORGED: &str = "PE0027";
 pub const IMPORTS_DESTROYED: &str = "PE0028";
 /// `PE0029`.
 pub const STRING_BLOCK_NAMED: &str = "PE0029";
+// Wave 6 task 3's range, `PE0030`..`PE0039`. **These two declarations, the
+// two `CodeEntry` values below and the two module-doc rows above must stay
+// after task 5's `PE0020`..`PE0029` when the branches merge** — the
+// registry is asserted to be in code order, and a union that kept each
+// side's hunk where its diff put it would interleave them (fix round 1,
+// M1). Nothing between here and the end of the list is this task's.
+/// `PE0030` (wave 6 task 3; `PE0020`..`PE0029` are task 5's range).
+pub const HANDLER_IDENTIFIED_BY_CODE_SHAPE: &str = "PE0030";
+/// `PE0031`.
+pub const CXX_FUNC_INFO_REFUSED: &str = "PE0031";
 
 /// The `PE0xxx` table, in code order — the module doc's table as data, so a
 /// test can hold the two to each other and a consumer can list what a code
@@ -625,6 +642,17 @@ pub const REGISTRY: &[CodeEntry] = &[
         name: "string-block-named",
         severities: &[Severity::Note],
     },
+    // Wave 6 task 3, after task 5's `PE0020`..`PE0029` at the merge (M1).
+    CodeEntry {
+        code: HANDLER_IDENTIFIED_BY_CODE_SHAPE,
+        name: "handler-identified-by-code-shape",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: CXX_FUNC_INFO_REFUSED,
+        name: "cxx-func-info-refused",
+        severities: &[Severity::Degraded],
+    },
 ];
 
 /// The first code of the range reserved for wave 6 task 10.
@@ -634,12 +662,29 @@ pub const UNPACK_RANGE_FIRST: &str = "PE2001";
 mod tests {
     use super::*;
 
-    /// The registry is `PE0001..` with no gap, no repeat, and every name
-    /// distinct — the same shape `LoadNote::CODES` has one range up.
+    /// The registry is `PE0001..` in strictly increasing order, every code
+    /// four digits, no repeat, and every name distinct — the shape
+    /// `LoadNote::CODES` has one range up. Gaps are allowed since wave 6
+    /// wave B: codes are never renumbered and each task of the wave was
+    /// given a range (`PE0020..PE0029` task 5, `PE0030..PE0039` task 3,
+    /// `PE0040..` task 6, `PE0050..` task 7) so that parallel work does not
+    /// collide on "the next free number"; the table lists what is issued.
     #[test]
-    fn the_registry_is_dense_and_distinct() {
-        for (index, entry) in REGISTRY.iter().enumerate() {
-            assert_eq!(entry.code, format!("PE{:04}", index + 1), "{}", entry.name);
+    fn the_registry_is_ordered_and_distinct() {
+        let mut previous = 0u32;
+        for entry in REGISTRY {
+            let number: u32 = entry
+                .code
+                .strip_prefix("PE0")
+                .and_then(|digits| digits.parse().ok())
+                .unwrap_or_else(|| panic!("{} is not a PE0xxx code", entry.code));
+            assert_eq!(entry.code, format!("PE{number:04}"), "{}", entry.name);
+            assert!(
+                number > previous,
+                "{} follows PE{previous:04}; the registry is in code order",
+                entry.code
+            );
+            previous = number;
             assert!(!entry.severities.is_empty(), "{}", entry.name);
         }
         let mut names: Vec<&str> = REGISTRY.iter().map(|e| e.name).collect();

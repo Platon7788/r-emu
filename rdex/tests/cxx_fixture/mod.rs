@@ -20,6 +20,10 @@
 //!   landing pad (the EH-continuation table) — wave 6 task 2, built with
 //!   [`Target::with_xfg`] on x64;
 //! * `switches.c` — a `switch` of each jump-table shape;
+//! * `cxx_eh.cpp` — the C++ EH shapes `hierarchy.cpp` does not need: a
+//!   `/GS` buffer beside a try, a try inside a catch, destructors without a
+//!   try, a catch by pointer, `noexcept` — wave 6 task 3, built with
+//!   `/EHsc` (`__CxxFrameHandler4`) and `/d2FH4-` (`__CxxFrameHandler3`);
 //! * `itanium_rtti.cpp` — the same hierarchy under the Itanium ABI, built by
 //!   clang for the gnu target with dummy `__cxxabiv1` vtables so it links
 //!   without a MinGW sysroot.

@@ -66,6 +66,8 @@
 //! read by the same reader the exception dispatcher's shim uses.
 
 use crate::diagnostics::{self, Diagnostics, Refusal};
+use crate::pe_cxx_eh::{CxxFuncInfo, cxx_func_info_of_typed};
+use crate::pe_exception::{HandlerKind, resolve_handler_kind_with_evidence};
 use crate::pe_exception::{
     RUNTIME_FUNCTION_INDIRECT, ScopeTable, UNW_FLAG_CHAININFO, UNW_FLAG_EHANDLER,
     UNW_FLAG_UHANDLER, read_pe_exception_directory, read_unwind_info, scope_table_of,
@@ -81,6 +83,7 @@ use crate::pe_load_config::{
     read_pe_load_config, read_se_handler_table,
 };
 use anyhow::{Context, Result};
+use std::collections::BTreeMap;
 
 /// Where a seed came from. `#[non_exhaustive]`: task 3 adds the C++ EH
 /// funclets (`CxxFunclet`), and a later reader may add more.
@@ -123,6 +126,28 @@ pub enum EntryKind {
     ScopeFilter,
     /// A `__finally` funclet, from a scope table.
     ScopeHandler,
+    /// A C++ EH funclet, from a `FuncInfo` (wave 6 task 3, item 10b).
+    CxxFunclet {
+        /// Which kind of funclet.
+        kind: CxxFuncletKind,
+    },
+}
+
+/// Which C++ EH funclet a [`EntryKind::CxxFunclet`] seed is.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum CxxFuncletKind {
+    /// A `catch` funclet: a `HandlerType`'s `dispOfHandler`.
+    Catch,
+    /// An unwind action: an `UnwindMapEntry`'s `action` — a destructor
+    /// (v4 `DtorWithObj`/`DtorWithPtrToObj`) or a funclet that knows what
+    /// to destroy (v3; v4 `RVA`).
+    UnwindAction,
+    /// The start of a separated code segment of a v4 function
+    /// (`SepIPtoStateMapEntry4::addrStartRVA`) — a fragment POGO or BBT
+    /// moved, with its own `RUNTIME_FUNCTION`.
+    SeparatedSegment,
 }
 
 impl EntryKind {
@@ -146,6 +171,15 @@ impl EntryKind {
             EntryKind::Export { .. } => "export",
             EntryKind::ScopeFilter => "__except filter",
             EntryKind::ScopeHandler => "__finally handler",
+            EntryKind::CxxFunclet {
+                kind: CxxFuncletKind::Catch,
+            } => "catch funclet",
+            EntryKind::CxxFunclet {
+                kind: CxxFuncletKind::UnwindAction,
+            } => "unwind action",
+            EntryKind::CxxFunclet {
+                kind: CxxFuncletKind::SeparatedSegment,
+            } => "separated code segment",
         }
     }
 }
@@ -462,6 +496,145 @@ pub fn scope_seeds(
         };
         for seed in handler_data_seeds(&table, base) {
             push_checked(image, &mut seeds, &mut diagnostics, seed.va, seed.kind);
+        }
+    }
+    seeds.sort_unstable();
+    seeds.dedup();
+    Ok((seeds, diagnostics))
+}
+
+// ===========================================================================
+// C++ EH funclets (wave 6 task 3, item 10b)
+// ===========================================================================
+
+/// The funclets a C++ `FuncInfo` names, as seeds above `base`: every catch
+/// handler as [`CxxFuncletKind::Catch`], every unwind action — a destructor
+/// or an unwind funclet — as [`CxxFuncletKind::UnwindAction`], and every
+/// separated code segment of a v4 function as
+/// [`CxxFuncletKind::SeparatedSegment`]. A v4 catch clause's continuation
+/// addresses are inside the parent's body (where normal flow resumes) and
+/// are not seeds, like the `__except` landing pad. Not deduplicated and
+/// not held to a code section: [`cxx_seeds`] does both.
+pub fn cxx_handler_data_seeds(info: &CxxFuncInfo, base: u64) -> Vec<Seed> {
+    let mut seeds = Vec::new();
+    for entry in info.unwind_map() {
+        if let Some(rva) = entry.action.action_rva() {
+            seeds.push(Seed::new(
+                base.wrapping_add(u64::from(rva)),
+                EntryKind::CxxFunclet {
+                    kind: CxxFuncletKind::UnwindAction,
+                },
+            ));
+        }
+    }
+    for handler in info.catch_handlers() {
+        seeds.push(Seed::new(
+            base.wrapping_add(u64::from(handler.handler_rva)),
+            EntryKind::CxxFunclet {
+                kind: CxxFuncletKind::Catch,
+            },
+        ));
+    }
+    if let CxxFuncInfo::V4(v4) = info {
+        for segment in &v4.separated_segments {
+            seeds.push(Seed::new(
+                base.wrapping_add(u64::from(segment.start_rva)),
+                EntryKind::CxxFunclet {
+                    kind: CxxFuncletKind::SeparatedSegment,
+                },
+            ));
+        }
+    }
+    seeds
+}
+
+/// The C++ EH funclets of every function in the image's `.pdata` table
+/// whose handler is a C++ kind — `__CxxFrameHandler3`, `__CxxFrameHandler4`,
+/// `__GSHandlerCheck_EH`, `__GSHandlerCheck_EH4` — as seeds, each held to a
+/// code section like [`entry_points`]'s (`PE0018` otherwise), deduplicated
+/// and sorted. The handler is resolved by **name** through `handler_names`
+/// first and by **code shape** second
+/// ([`crate::pe_exception::resolve_handler_kind`]): a handler no name
+/// knows and a shape identifies is a `PE0030` note, once per handler,
+/// saying which shape and how many functions use it — that is how a `/MT`
+/// binary's nameless CRT, or `ucrtbase.dll`'s, gets its funclets read. A
+/// `FuncInfo` the reader refuses is a `PE0031` `Degraded` entry naming the
+/// function and the refusal, and that function's funclets are absent from
+/// the list; chained entries and entries without a handler contribute
+/// nothing; an entry whose `UNWIND_INFO` cannot be read is an error naming
+/// it. Empty for an image without an exception directory (every PE32 —
+/// on x86 the FuncInfo is reached only through the `__ehhandler$` thunk's
+/// `mov eax, imm32`, a code question this reader does not ask).
+pub fn cxx_seeds(
+    image: &PeImage,
+    handler_names: &dyn Fn(u64) -> Option<String>,
+) -> Result<(Vec<Seed>, Diagnostics)> {
+    let mut seeds = Vec::new();
+    let mut diagnostics = Diagnostics::new();
+    let memory = image.as_memory();
+    let base = image.base();
+    // Handler RVA -> (kind, shape toolset, functions using it), so the
+    // shape note is written once per handler rather than once per function.
+    let mut handlers: BTreeMap<u32, (Option<HandlerKind>, Option<&'static str>, usize)> =
+        BTreeMap::new();
+    for entry in read_pe_exception_directory(image)? {
+        if entry.unwind_info & RUNTIME_FUNCTION_INDIRECT != 0 {
+            continue;
+        }
+        let info = read_unwind_info(&memory, base, entry.unwind_info).with_context(|| {
+            format!(
+                "reading the UNWIND_INFO of the RUNTIME_FUNCTION {:#x}..{:#x} for the C++ EH seeds",
+                entry.begin, entry.end
+            )
+        })?;
+        if info.flags & UNW_FLAG_CHAININFO != 0
+            || info.flags & (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER) == 0
+        {
+            continue;
+        }
+        let Some(handler_rva) = info.handler_rva else {
+            continue;
+        };
+        let slot = handlers.entry(handler_rva).or_insert_with(|| {
+            let resolved =
+                resolve_handler_kind_with_evidence(&memory, base, handler_rva, handler_names);
+            (
+                resolved.as_ref().map(|(kind, _)| kind.clone()),
+                resolved.and_then(|(_, toolset)| toolset),
+                0,
+            )
+        });
+        slot.2 += 1;
+        let kind = slot.0.clone();
+        let resolver = |_: u64| kind.clone();
+        match cxx_func_info_of_typed(&memory, base, &info, entry.begin, &resolver) {
+            Ok(Some(func_info)) => {
+                for seed in cxx_handler_data_seeds(&func_info, base) {
+                    push_checked(image, &mut seeds, &mut diagnostics, seed.va, seed.kind);
+                }
+            }
+            Ok(None) => {}
+            Err(error) => diagnostics.push(Refusal::degraded(
+                "FuncInfo",
+                format!(
+                    "the FuncInfo of the function at RVA {:#x}..{:#x} (handler {}) was refused and its funclets are absent from the seed list: {error}",
+                    entry.begin,
+                    entry.end,
+                    kind.as_ref().map(|k| k.to_string()).unwrap_or_default()
+                ),
+                diagnostics::CXX_FUNC_INFO_REFUSED,
+            )),
+        }
+    }
+    for (handler_rva, (kind, toolset, functions)) in &handlers {
+        if let (Some(kind), Some(toolset)) = (kind, toolset) {
+            diagnostics.push(Refusal::note(
+                "handler",
+                format!(
+                    "the handler at RVA {handler_rva:#x} has no name in this image and was identified as {kind} by its code shape (the {toolset} layout); {functions} function(s) name it"
+                ),
+                diagnostics::HANDLER_IDENTIFIED_BY_CODE_SHAPE,
+            ));
         }
     }
     seeds.sort_unstable();

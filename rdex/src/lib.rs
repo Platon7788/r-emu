@@ -62,6 +62,8 @@ pub mod pe_security;
 // Wave 6 task 5: anomalies (item 18); strings and resources land in
 // `pe_resources`.
 pub mod pe_anomalies;
+// Wave 6 task 3: C++ EH handler data.
+pub mod pe_cxx_eh;
 
 pub use address_space::{
     AddressSpaceLayout, Band, MAX_USER_ADDRESS_32, MAX_USER_ADDRESS_64, SHARED_USER_DATA_32,
@@ -171,6 +173,19 @@ pub use pe_resources::{
     embedded_images, embedded_images_in, resource_entries_of_kind, string_table, string_table_with,
     string_table_with_diagnostics, string_tables, string_tables_with_diagnostics,
 };
+// Wave 6 task 3: C++ EH handler data.
+pub use pe_cxx_eh::{
+    CatchHandler, CxxFuncInfo, CxxHandlerKind, FuncInfo3, FuncInfo4, IpToState, Layout,
+    MAX_CXX_EH_HANDLERS, MAX_CXX_EH_IP_ENTRIES, MAX_CXX_EH_SEGMENTS, MAX_CXX_EH_STATES,
+    MAX_CXX_EH_TRY_BLOCKS, PeCxxEhError, SeparatedSegment, TryBlock, UnwindAction, UnwindEntry,
+    X86EhThunk, cxx_func_info_of, cxx_func_info_of_typed, read_cxx_func_info,
+    read_cxx_func_info_typed, read_func_info3, read_func_info3_typed, read_func_info4,
+    read_func_info4_typed, x86_eh_thunk,
+};
+pub use pe_exception::{
+    identify_handler_by_code, resolve_handler_kind, resolve_handler_kind_with_evidence,
+};
+pub use pe_seeds::{CxxFuncletKind, cxx_handler_data_seeds, cxx_seeds};
 
 use anyhow::Result;
 use minidump::MmapMinidump;

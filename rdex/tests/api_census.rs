@@ -784,10 +784,15 @@ const POPULATION_FLOOR: usize = 185;
 /// (2026-09-19: `blind_fixtures_selfcheck`, the review protocol's seat 2,
 /// written before any scanner exists); **53** since wave 6 task 5
 /// (2026-09-19: `pe_anomalies_test` — the `LoadStringW` leg went into the
-/// existing `pe_resources_host_oracle`, so one binary, not two); the number
-/// is the printout's "measured by re-running N sibling test binaries" in
-/// the same change, and the two numbers are meant to be read together.
-const BINARY_FLOOR: usize = 53;
+/// existing `pe_resources_host_oracle`, so one binary, not two); **55**
+/// since wave 6 task 3 (2026-09-21: `pe_cxx_eh_test`,
+/// `pe_cxx_eh_host_oracle` — the task measured 54 over `f742bd8` and main
+/// was at 53, so the union is 55; a `>=` floor left at either side's
+/// number would pass while under-counting and the ratchet would lose a
+/// notch, task 3 fix round 1 M2); the number is the printout's "measured
+/// by re-running N sibling test binaries" in the same change, and the two
+/// numbers are meant to be read together.
+const BINARY_FLOOR: usize = 55;
 
 /// The ceiling on registered APIs that **no** counted test binary calls.
 ///
@@ -1098,7 +1103,15 @@ fn every_strict_gate_reads_its_own_variable_name() {
     // digest inside every Authenticode signature with `WinVerifyTrust`
     // accepting the file, `pefile`'s import hash and Rich header, `dumpbin`'s
     // DVRT listing, and ten `seh.c` builds with and without each mitigation
-    // switch. Measured 24 on main.
+    // switch. Measured 24 on main. **Twenty-five since wave 6 task 3
+    // (2026-09-19; +1 from this task, measured 25 in its worktree over
+    // f742bd8):** `RDEX_REQUIRE_CXX_EH_ORACLE` (a `const` in
+    // `pe_cxx_eh_host_oracle.rs`), the gate of the C++ EH readers —
+    // `FuncInfo` v3 and the compressed v4, the funclet seeds, the handler
+    // identification by code shape — held to `hierarchy.cpp` and
+    // `cxx_eh.cpp` compiled by this host's `cl.exe` in both handler
+    // versions, to their PDBs, to `dumpbin /unwindinfo` field for field,
+    // and to the four CRT images really loaded.
     let mut summary: Vec<String> = found
         .iter()
         .map(|(name, files)| {
@@ -1115,8 +1128,8 @@ fn every_strict_gate_reads_its_own_variable_name() {
     ));
     assert_eq!(
         found.len(),
-        24,
-        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 24. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
+        25,
+        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 25. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
 {}",
         found.len(),
         summary.join("\n")

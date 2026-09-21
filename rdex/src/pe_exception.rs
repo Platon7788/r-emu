@@ -1562,6 +1562,408 @@ impl<'a> HandlerNames<'a> {
     }
 }
 
+// ===========================================================================
+// Handler identification by code shape (wave 6 task 3, STATUS row 31)
+// ===========================================================================
+
+/// One measured handler body: the bytes a CRT handler starts with, with
+/// every `rel32` of a `call`/`jmp` masked (`None`), and — for the
+/// `__GSHandlerCheck_*` wrappers — where the `rel32` that names the handler
+/// they wrap sits, so the wrapped handler can be resolved in turn.
+///
+/// **These are compiled functions, not stubs.** The brief expected each CRT
+/// handler to be a small `mov r9d, <constant>; jmp __CxxFrameHandlerN`
+/// thunk; measured 2026-09-19, a `/MT` build of `hierarchy.cpp` links the
+/// **whole** `__CxxFrameHandler3` / `__CxxFrameHandler4` out of
+/// `libvcruntime.lib` (`frame.cpp` compiled at `/O2`), 0x70 and 0xBA bytes
+/// long, calling `__vcrt_getptd` and `__InternalCxxFrameHandlerWrapper`;
+/// the `__GSHandlerCheck_*` family is compiled from `gshandlereh.cpp` /
+/// `gshandlereh4.cpp` / `gshandlerseh.c` the same way in every build, `/MD`
+/// included. So a shape is a toolset's code layout, and there is one row
+/// per layout that was measured:
+///
+/// * **14.51 / 14.52** (`cl.exe` 14.51.36231 and 14.52.36520 emit
+///   byte-identical bodies; `vcruntime140.dll` 14.51.36247 and
+///   `vcruntime140_1.dll` carry the same bytes for their exported
+///   `__CxxFrameHandler3` and `__CxxFrameHandler4`);
+/// * **14.44** (`cl.exe` 14.44.35207 — and the layout Windows 11's own
+///   `ucrtbase.dll` 10.0.26100 carries for its statically linked
+///   `__CxxFrameHandler3` at `0xADE90`, `__GSHandlerCheck_EH` at `0xECAEC`,
+///   `__GSHandlerCheck_SEH` at `0xB3938`, `__C_specific_handler` at
+///   `0xB14D0`; `__GSHandlerCheck` is the same 29 bytes in both layouts).
+///
+/// A shape that is not in this table is **not identified** — `None`, never
+/// a guess; a toolset this host does not have adds a row when it is
+/// measured. The `__GSHandlerCheck_EH` and `_EH4` bodies are byte-identical
+/// (they differ only in the handler the tail jump names), so the row is
+/// one, and which of the two it is comes from resolving the wrapped
+/// handler — by name, or by its own shape.
+#[derive(Debug, Clone, Copy)]
+struct HandlerShape {
+    /// The handler this body is (for the EH wrapper, resolved further).
+    kind: ShapeKind,
+    /// Which toolset's layout.
+    toolset: &'static str,
+    /// The bytes as `dumpbin` spells them, sixteen to a line, `??` where a
+    /// `rel32` is.
+    bytes: &'static [&'static str],
+    /// Byte offset of the `rel32` that names the wrapped handler, for the
+    /// wrappers that have one.
+    wrapped_rel32_at: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShapeKind {
+    CxxFrameHandler3,
+    CxxFrameHandler4,
+    CSpecificHandler,
+    GsHandlerCheck,
+    GsHandlerCheckSeh,
+    /// `__GSHandlerCheck_EH` or `_EH4`: decided by the wrapped handler.
+    GsHandlerCheckEhEither,
+}
+
+/// The read window at a handler, and the wrap budget — from the registry.
+pub use crate::limits::{MAX_HANDLER_SHAPE_BYTES, MAX_HANDLER_WRAP_DEPTH};
+
+/// The measured shapes — see [`HandlerShape`]. Byte lists from `dumpbin
+/// /disasm` of the builds named there, `rel32`s masked.
+const HANDLER_SHAPES: &[HandlerShape] = &[
+    HandlerShape {
+        kind: ShapeKind::CxxFrameHandler3,
+        toolset: "14.51/14.52",
+        bytes: &[
+            "40 53 55 56 57 48 83 EC 48 49 8B 59 08 49 8B F9",
+            "49 8B F0 48 89 54 24 70 48 8B E9 E8 ?? ?? ?? ??",
+        ],
+        wrapped_rel32_at: None,
+    },
+    HandlerShape {
+        kind: ShapeKind::CxxFrameHandler3,
+        toolset: "14.44",
+        bytes: &[
+            "48 8B C4 48 89 58 10 48 89 68 18 48 89 70 20 57",
+            "48 83 EC 40 49 8B 59 08 49 8B F9 49 8B F0 48 89",
+            "50 08 48 8B E9 E8 ?? ?? ?? ??",
+        ],
+        wrapped_rel32_at: None,
+    },
+    HandlerShape {
+        kind: ShapeKind::CxxFrameHandler4,
+        toolset: "14.51/14.52",
+        bytes: &[
+            "48 8B C4 48 89 58 10 48 89 68 18 56 57 41 56 48",
+            "83 EC 60 49 8B 59 08 45 33 F6 4C 89 70 CC 49 8B",
+            "F9 4C 89 70 D4 49 8B F0 44 89 70 DC 48 8B E9 C6",
+            "40 C8 00 48 89 50 08 E8 ?? ?? ?? ??",
+        ],
+        wrapped_rel32_at: None,
+    },
+    HandlerShape {
+        kind: ShapeKind::CxxFrameHandler4,
+        toolset: "14.44",
+        bytes: &[
+            "48 8B C4 48 89 58 10 48 89 68 18 48 89 70 20 57",
+            "48 83 EC 60 49 8B 59 08 49 8B F9 49 8B F0 C6 40",
+            "D8 00 48 8B E9 48 C7 40 DC 00 00 48 C7 40 E4 00",
+            "00 C7 40 EC 00 00 00 48 89 50 08 E8 ?? ?? ?? ??",
+        ],
+        wrapped_rel32_at: None,
+    },
+    HandlerShape {
+        kind: ShapeKind::GsHandlerCheck,
+        toolset: "14.44/14.51/14.52",
+        bytes: &[
+            "48 83 EC 28 4D 8B 41 38 48 8B CA 49 8B D1 E8 ??",
+            "?? ?? ?? B8 01 00 00 00 48 83 C4 28 C3",
+        ],
+        wrapped_rel32_at: None,
+    },
+    HandlerShape {
+        kind: ShapeKind::GsHandlerCheckSeh,
+        toolset: "14.51/14.52",
+        bytes: &[
+            "40 53 55 56 57 41 56 48 83 EC 20 4D 8B 51 38 48",
+            "8B F2 4D 8B F0 48 8B E9 49 8B D1 48 8B CE 49 8B",
+            "F9 41 8B 1A 48 C1 E3 04 49 03 DA 4C 8D 43 04 E8",
+            "?? ?? ?? ??",
+        ],
+        wrapped_rel32_at: None,
+    },
+    HandlerShape {
+        kind: ShapeKind::GsHandlerCheckSeh,
+        toolset: "14.44",
+        bytes: &[
+            "48 8B C4 48 89 58 08 48 89 68 10 48 89 70 18 48",
+            "89 78 20 41 56 48 83 EC 20 4D 8B 51 38 48 8B F2",
+            "4D 8B F0 48 8B E9 49 8B D1 48 8B CE 49 8B F9 41",
+            "8B 1A 48 C1 E3 04 49 03 DA 4C 8D 43 04 E8 ?? ??",
+            "?? ??",
+        ],
+        wrapped_rel32_at: None,
+    },
+    HandlerShape {
+        kind: ShapeKind::GsHandlerCheckEhEither,
+        toolset: "14.51/14.52",
+        bytes: &[
+            "40 53 55 56 57 41 56 48 83 EC 20 49 8B 59 38 48",
+            "8B F2 4D 8B F0 48 8B E9 49 8B D1 48 8B CE 49 8B",
+            "F9 4C 8D 43 04 E8 ?? ?? ?? ?? F6 45 04 66 B8 00",
+            "00 00 00 0F 95 C0 FF C0 85 43 04 74 1B 4C 8B CF",
+            "4D 8B C6 48 8B D6 48 8B CD 48 83 C4 20 41 5E 5F",
+            "5E 5D 5B E9 ?? ?? ?? ??",
+        ],
+        wrapped_rel32_at: Some(84),
+    },
+    HandlerShape {
+        kind: ShapeKind::GsHandlerCheckEhEither,
+        toolset: "14.44",
+        bytes: &[
+            "48 8B C4 48 89 58 08 48 89 68 10 48 89 70 18 48",
+            "89 78 20 41 56 48 83 EC 20 49 8B 59 38 48 8B F2",
+            "4D 8B F0 48 8B E9 49 8B D1 48 8B CE 49 8B F9 4C",
+            "8D 43 04 E8 ?? ?? ?? ?? 8B 45 04 24 66 F6 D8 B8",
+            "01 00 00 00 45 1B C9 41 F7 D9 44 03 C8 44 85 4B",
+            "04 74 11 4C 8B CF 4D 8B C6 48 8B D6 48 8B CD E8",
+            "?? ?? ?? ??",
+        ],
+        wrapped_rel32_at: Some(96),
+    },
+    // Windows 11 26100's `ucrtbase.dll` at `0xECAEC`: the 14.44 body with
+    // `r8d` where 14.44's `libvcruntime.lib` chose `r9d` for the flag test
+    // (`45 1B C0 41 F7 D8 44 03 C0 44 85 43 04` against
+    // `45 1B C9 41 F7 D9 44 03 C8 44 85 4B 04`) — one register allocation
+    // apart, from whatever toolset built that image. Measured, not derived.
+    HandlerShape {
+        kind: ShapeKind::GsHandlerCheckEhEither,
+        toolset: "14.4x (ucrtbase 10.0.26100)",
+        bytes: &[
+            "48 8B C4 48 89 58 08 48 89 68 10 48 89 70 18 48",
+            "89 78 20 41 56 48 83 EC 20 49 8B 59 38 48 8B F2",
+            "4D 8B F0 48 8B E9 49 8B D1 48 8B CE 49 8B F9 4C",
+            "8D 43 04 E8 ?? ?? ?? ?? 8B 45 04 24 66 F6 D8 B8",
+            "01 00 00 00 45 1B C0 41 F7 D8 44 03 C0 44 85 43",
+            "04 74 11 4C 8B CF 4D 8B C6 48 8B D6 48 8B CD E8",
+            "?? ?? ?? ??",
+        ],
+        wrapped_rel32_at: Some(96),
+    },
+    HandlerShape {
+        kind: ShapeKind::CSpecificHandler,
+        toolset: "14.51/14.52",
+        bytes: &[
+            "4C 89 4C 24 20 53 55 56 57 41 54 41 55 41 56 41",
+            "57 48 83 EC 48 4C 8B F1 49 8B E9 49 8B C8 49 8B",
+            "D8 4C 8B EA E8 ?? ?? ?? ??",
+        ],
+        wrapped_rel32_at: None,
+    },
+    HandlerShape {
+        kind: ShapeKind::CSpecificHandler,
+        toolset: "14.44",
+        bytes: &[
+            "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57",
+            "41 54 41 55 41 56 41 57 48 83 EC 40 48 8B F1 4D",
+            "8B F9 49 8B C8 49 8B E8 4C 8B EA E8 ?? ?? ?? ??",
+        ],
+        wrapped_rel32_at: None,
+    },
+];
+
+/// How many `jmp rel32` stubs [`identify_handler_by_code`] follows before
+/// giving up — from the registry.
+pub use crate::limits::MAX_JMP_STUBS;
+
+/// The handler at `base + handler_rva` identified by the **shape of its
+/// code** alone — the measured bodies in this file's table — or `None`. A
+/// bare `jmp rel32` stub at the address is followed (at most twice); a
+/// `__GSHandlerCheck_EH*` body's tail jump is followed to decide `_EH` from
+/// `_EH4`, and when that target has no shape here (an `FF 25` import
+/// thunk, say — a name question, not a shape one) the answer is `None`,
+/// never a guess between the two. [`resolve_handler_kind`] is the
+/// combination with a name resolver that most callers want.
+///
+/// The unwrapping is bounded by [`MAX_HANDLER_WRAP_DEPTH`]: a wrapper whose
+/// tail jump names another wrapper — two crafted bodies naming each other,
+/// say — is refused (`None`) rather than followed, because following it is
+/// unbounded recursion over bytes from a file (fix round 1, H1).
+pub fn identify_handler_by_code(
+    memory: &dyn MemoryTrait,
+    base: u64,
+    handler_rva: u32,
+) -> Option<HandlerKind> {
+    identify_handler(memory, base, handler_rva, &|_| None, MAX_HANDLER_WRAP_DEPTH)
+        .map(|(kind, _)| kind)
+}
+
+/// The kind of the handler at `base + handler_rva`: by **name** through
+/// `handler_names` first ([`HandlerKind::from_name`] of what it answers —
+/// an import thunk's import, an export, a PDB symbol), and by **code
+/// shape** ([`identify_handler_by_code`]) when the name resolver has
+/// nothing — the statically linked `__GSHandlerCheck*` family in every
+/// build and the whole CRT in a `/MT` one. A wrapper's wrapped handler is
+/// resolved the same two ways. `None` when neither knows.
+pub fn resolve_handler_kind(
+    memory: &dyn MemoryTrait,
+    base: u64,
+    handler_rva: u32,
+    handler_names: &dyn Fn(u64) -> Option<String>,
+) -> Option<HandlerKind> {
+    identify_handler(
+        memory,
+        base,
+        handler_rva,
+        handler_names,
+        MAX_HANDLER_WRAP_DEPTH,
+    )
+    .map(|(kind, _)| kind)
+}
+
+/// [`resolve_handler_kind`] with the evidence: the toolset label of the
+/// shape that matched (`None` when the name decided).
+pub fn resolve_handler_kind_with_evidence(
+    memory: &dyn MemoryTrait,
+    base: u64,
+    handler_rva: u32,
+    handler_names: &dyn Fn(u64) -> Option<String>,
+) -> Option<(HandlerKind, Option<&'static str>)> {
+    identify_handler(
+        memory,
+        base,
+        handler_rva,
+        handler_names,
+        MAX_HANDLER_WRAP_DEPTH,
+    )
+}
+
+/// The identifier proper. `wraps_left` is the [`MAX_HANDLER_WRAP_DEPTH`]
+/// budget: each `__GSHandlerCheck_EH*` body spends one to identify the
+/// handler its tail jump names, and a body reached with none left is not
+/// identified. That is what makes this terminate on bytes that name each
+/// other in a cycle (fix round 1, H1).
+fn identify_handler(
+    memory: &dyn MemoryTrait,
+    base: u64,
+    handler_rva: u32,
+    handler_names: &dyn Fn(u64) -> Option<String>,
+    wraps_left: usize,
+) -> Option<(HandlerKind, Option<&'static str>)> {
+    let mut rva = handler_rva;
+    for _ in 0..=MAX_JMP_STUBS {
+        let address = base.checked_add(u64::from(rva))?;
+        if let Some(name) = handler_names(address) {
+            return Some((HandlerKind::from_name(&name), None));
+        }
+        let mut window = [0u8; MAX_HANDLER_SHAPE_BYTES];
+        // The window may run past a section or the image: read what is
+        // there, byte by byte at the tail if the block read fails.
+        let got = read_window(memory, address, &mut window);
+        let bytes = &window[..got];
+        if bytes.len() >= 5 && bytes[0] == 0xE9 {
+            // A `jmp rel32` stub: follow it once more.
+            let disp = i32::from_le_bytes(bytes[1..5].try_into().ok()?);
+            rva = u32::try_from(i64::from(rva) + 5 + i64::from(disp)).ok()?;
+            continue;
+        }
+        let shape = HANDLER_SHAPES
+            .iter()
+            .find(|shape| shape_matches(shape.bytes, bytes))?;
+        let kind = match shape.kind {
+            ShapeKind::CxxFrameHandler3 => HandlerKind::CxxFrameHandler3,
+            ShapeKind::CxxFrameHandler4 => HandlerKind::CxxFrameHandler4,
+            ShapeKind::CSpecificHandler => HandlerKind::CSpecificHandler,
+            ShapeKind::GsHandlerCheck => HandlerKind::GsHandlerCheck,
+            ShapeKind::GsHandlerCheckSeh => HandlerKind::GsHandlerCheckSeh,
+            ShapeKind::GsHandlerCheckEhEither => {
+                // The wrap budget, spent here: a wrapper reached from a
+                // wrapper is not identified, so a cycle cannot recurse.
+                let wraps_left = wraps_left.checked_sub(1)?;
+                let at = shape.wrapped_rel32_at?;
+                let disp = i32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?);
+                let target =
+                    u32::try_from(i64::from(rva) + at as i64 + 4 + i64::from(disp)).ok()?;
+                match wrapped_kind(memory, base, target, handler_names, wraps_left)? {
+                    HandlerKind::CxxFrameHandler3 => HandlerKind::GsHandlerCheckEh,
+                    HandlerKind::CxxFrameHandler4 => HandlerKind::GsHandlerCheckEh4,
+                    _ => return None,
+                }
+            }
+        };
+        return Some((kind, Some(shape.toolset)));
+    }
+    None
+}
+
+/// The wrapped handler of a `__GSHandlerCheck_EH*` body: the tail jump's
+/// target by name (an `FF 25` thunk resolves through `handler_names`, as
+/// [`HandlerNames::resolve`] does), else by shape.
+fn wrapped_kind(
+    memory: &dyn MemoryTrait,
+    base: u64,
+    target_rva: u32,
+    handler_names: &dyn Fn(u64) -> Option<String>,
+    wraps_left: usize,
+) -> Option<HandlerKind> {
+    identify_handler(memory, base, target_rva, handler_names, wraps_left).map(|(kind, _)| kind)
+}
+
+/// Read up to `window.len()` bytes at `address`; on a short region, as
+/// many as are there. Returns how many.
+fn read_window(memory: &dyn MemoryTrait, address: u64, window: &mut [u8]) -> usize {
+    if memory.read(address, window).is_ok() {
+        return window.len();
+    }
+    let mut got = 0;
+    while got < window.len() {
+        let Some(at) = address.checked_add(got as u64) else {
+            break;
+        };
+        match memory.read_u8(at) {
+            Ok(byte) => {
+                window[got] = byte;
+                got += 1;
+            }
+            Err(_) => break,
+        }
+    }
+    got
+}
+
+/// Whether `bytes` starts with `shape` — every `XX` token equal, every
+/// `??` token anything; a shape longer than the bytes does not match.
+fn shape_matches(shape: &[&str], bytes: &[u8]) -> bool {
+    let mut have = bytes.iter();
+    for token in shape.iter().flat_map(|line| line.split_ascii_whitespace()) {
+        let Some(byte) = have.next() else {
+            return false;
+        };
+        if token == "??" {
+            continue;
+        }
+        match u8::from_str_radix(token, 16) {
+            Ok(want) if want == *byte => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+impl HandlerNames<'_> {
+    /// [`resolve`](Self::resolve), and when no name is known, the name of
+    /// the handler its **code shape** identifies ([`identify_handler_by_code`]
+    /// with this resolver for the wrapped handler) — so that
+    /// `scope_table_of`, `scope_seeds` and `cxx_seeds` read the tables of a
+    /// `/MT` binary's nameless CRT (STATUS row 31). The answer is a
+    /// canonical name [`HandlerKind::from_name`] parses back, and `None`
+    /// when neither the names nor the shapes know.
+    pub fn resolve_or_identify(&self, va: u64) -> Option<String> {
+        let rva = u32::try_from(va.checked_sub(self.image.base())?).ok()?;
+        let memory = self.image.as_memory();
+        resolve_handler_kind(&memory, self.image.base(), rva, &|va| self.resolve(va))
+            .map(|kind| kind.to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

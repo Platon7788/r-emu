@@ -384,7 +384,8 @@ exec.execute_win32_function(..)                    // Win32 ABI (stdcall/fastcal
   executable section** (`PeImage::is_code_rva(rva)`, a page bitmap built at
   load — use it as your `is_executable`); an entry outside code is dropped
   and named in `entry_points_with_diagnostics` (`PE0018`, `Degraded`).
-  `EntryKind` is `#[non_exhaustive]` — task 3 adds the C++ funclets. The
+  `EntryKind` is `#[non_exhaustive]`; task 3 added the C++ funclets
+  (`CxxFunclet { kind: CxxFuncletKind }`, below). The
   Guard tables themselves: `pe_load_config::read_guard_table(&image,
   GuardTable::…)` (stride from `GuardFlags` bits 28..31, one stride for all
   four; ceiling `MAX_GUARD_CF_ENTRIES`) and `read_se_handler_table`. XFG:
@@ -399,8 +400,8 @@ exec.execute_win32_function(..)                    // Win32 ABI (stdcall/fastcal
   `filter_rva()`, `except_rva()`, `finally_rva()`. `HandlerKind` is the
   table of handler names (`CSpecificHandler`, `GsHandlerCheck`,
   `GsHandlerCheckSeh`, `GsHandlerCheckEh`, `GsHandlerCheckEh4`,
-  `CxxFrameHandler3`, `CxxFrameHandler4`, `Other`); task 3 adds the C++
-  `FuncInfo` readers behind the same kinds. The resolver is yours:
+  `CxxFrameHandler3`, `CxxFrameHandler4`, `Other`); task 3's C++
+  `FuncInfo` readers sit behind the same kinds (below). The resolver is yours:
   `handler_name_in_image(&image, &imports, &exports, &your_symbols, va)`
   follows an `FF 25` import thunk to its import name and answers an export
   by RVA — that names `__C_specific_handler` in every shipped DLL built
@@ -410,8 +411,9 @@ exec.execute_win32_function(..)                    // Win32 ABI (stdcall/fastcal
   binary** (the static CRT links `riscchandler.cpp` in as a local
   function): on a stripped `/MT` executable — the `vectre.exe` shape —
   `scope_seeds` reads no `__try` table until either a PDB names the handler
-  or the handler is identified by its code shape or signature, which is
-  wave 6 task 3's item (`VECTRE-REQUESTS-STATUS.md` row 31). Build one
+  or the handler is identified by its code shape — which task 3 added:
+  `HandlerNames::resolve_or_identify` (`VECTRE-REQUESTS-STATUS.md` row 31,
+  the C++ EH bullet below). Build one
   `HandlerNames::new(&image, &imports, &exports)` and pass
   `|va| names.resolve(va)` (or `resolve_with(&pdb, va)`) rather than
   calling `handler_name_in_image` per handler.
@@ -421,6 +423,42 @@ exec.execute_win32_function(..)                    // Win32 ABI (stdcall/fastcal
   a seed. `ImageMemory::new(&image)` is the read-only `MemoryTrait` view
   that lets `read_unwind_info`, `scope_table_of` and `chain_parent` run
   over a file without mapping it.
+- **C++ EH handler data** (wave 6 task 3, item 10b — `rdex::pe_cxx_eh`,
+  re-exported at the root): `cxx_func_info_of(memory, base, &unwind_info,
+  function_begin_rva, &kind_resolver) -> Result<Option<CxxFuncInfo>>` is
+  the `scope_table_of` of C++ EH — `Some` for a handler the resolver places
+  as `__CxxFrameHandler3`, `__CxxFrameHandler4`, `__GSHandlerCheck_EH` or
+  `__GSHandlerCheck_EH4` (the FuncInfo RVA is the first four bytes of the
+  handler data for all four; the GS data follows). `function_begin_rva`
+  is the `RUNTIME_FUNCTION`'s `BeginAddress` and is load-bearing: a v4 IP
+  map is relative to it. `CxxFuncInfo::{V3, V4}` give you `unwind_map()`
+  (state → `to_state` and `UnwindAction`: none, a destructor with its
+  object offset, or a funclet), `try_blocks()` (`try_low..=try_high`,
+  `catch_high`, and each catch's `type_descriptor_rva` — `0` is
+  `catch(...)` — `catch_object_disp`, `handler_rva`, v4 `continuations`),
+  `ip_to_state()` (absolute RVAs), `max_state()`. A v4 catch funclet that
+  has a `try` inside it has a FuncInfo of its own (`FuncInfo4::is_catch`,
+  `frame_disp`); under FH3 the funclet's `.pdata` entry names the parent's
+  FuncInfo again, so the same FuncInfo decodes from several entries.
+  **Handlers without a name** — every `__GSHandlerCheck*`, the whole CRT
+  of a `/MT` binary, Windows' own `ucrtbase.dll` — are identified by the
+  measured shape of their code: hand `scope_table_of`, `scope_seeds` and
+  `cxx_seeds` the resolver `|va| names.resolve_or_identify(va)` instead of
+  `resolve`, and a stripped `/MT` executable reads its `__try` and C++
+  tables (STATUS row 31). The shape table is per toolset layout (14.44,
+  14.51/14.52, the Windows 11 CRT); a toolset it does not know answers
+  `None`, never a guess — and `cxx_seeds`'s `Diagnostics` says which
+  handler was identified how (`PE0030`). `cxx_seeds(&image, &resolver)`
+  returns every catch funclet, unwind action and separated code segment as
+  `EntryKind::CxxFunclet { kind }` seeds, held to code like the others; a
+  FuncInfo the reader refuses is `PE0031` and that function's funclets are
+  absent, named. On x86 there is no `.pdata`: `x86_eh_thunk(memory, base,
+  thunk_rva)` reads the `__ehhandler$` thunk's `mov eax, <FuncInfo>` and
+  `read_func_info3(.., Layout::X86Absolute)` decodes the absolute-pointer
+  form; there is no `__CxxFrameHandler4` on x86. Every layout is
+  transcribed from the CRT headers (`ehdata.h`, `ehdata4_export.h`), the
+  varint from `ReadUnsigned`; measured against `dumpbin /unwindinfo` field
+  for field on the fixtures and on the four CRT images really loaded.
 - **Provenance and identity (wave 6 T4, 2026-09-19 — your items 7, 8, 17;
   audit D9, D10; the ledger has the rows):** every reader here works on the
   **file's bytes**, never on a mapped image, so it answers for files `load`

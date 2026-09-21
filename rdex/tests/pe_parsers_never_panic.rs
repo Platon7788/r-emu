@@ -412,6 +412,54 @@ fn exercise_seed_readers(image: &PeImage) -> String {
         Ok((seeds, _)) => outcome.push_str(&format!("scopes:{} ", seeds.len())),
         Err(_) => outcome.push_str("scopes:err "),
     }
+    outcome.push_str(&exercise_cxx_eh_readers(image));
+    outcome
+}
+
+/// Wave 6 task 3: the C++ `FuncInfo` readers behind every `.pdata` entry,
+/// both versions forced in turn (a resolver that names every handler
+/// `__CxxFrameHandler3`, then `__GSHandlerCheck_EH4`, so the v3 and the v4
+/// decoders and the GS-wrapped path all run over whatever bytes the
+/// mutation left), the code-shape identifier on every handler, and
+/// `cxx_seeds` with the combined resolver.
+fn exercise_cxx_eh_readers(image: &PeImage) -> String {
+    use rdex::pe_cxx_eh::{Layout, cxx_func_info_of, read_func_info3, x86_eh_thunk};
+    use rdex::pe_exception::{HandlerKind, identify_handler_by_code};
+    use rdex::pe_seeds::cxx_seeds;
+    let mut outcome = String::new();
+    let memory = image.as_memory();
+    let base = image.base();
+    let mut decoded = 0usize;
+    if let Ok(table) = rdex::pe_exception::read_pe_exception_directory(image) {
+        for entry in table.iter().take(64) {
+            if let Ok(info) = read_unwind_info(&memory, base, entry.unwind_info) {
+                for kind in [
+                    HandlerKind::CxxFrameHandler3,
+                    HandlerKind::GsHandlerCheckEh4,
+                ] {
+                    let resolver = |_: u64| Some(kind.clone());
+                    if let Ok(Some(_)) =
+                        cxx_func_info_of(&memory, base, &info, entry.begin, &resolver)
+                    {
+                        decoded += 1;
+                    }
+                }
+                if let Some(rva) = info.handler_rva {
+                    let _ = identify_handler_by_code(&memory, base, rva);
+                }
+            }
+            let _ = read_func_info3(&memory, base, entry.begin, Layout::X86Absolute);
+            let _ = x86_eh_thunk(&memory, base, entry.begin);
+        }
+    }
+    let names = |_: u64| Some("__CxxFrameHandler4".to_string());
+    match cxx_seeds(image, &names) {
+        Ok((seeds, diagnostics)) => {
+            let _ = diagnostics.to_string();
+            outcome.push_str(&format!("cxx:{}/{} ", seeds.len(), decoded));
+        }
+        Err(_) => outcome.push_str("cxx:err "),
+    }
     outcome
 }
 

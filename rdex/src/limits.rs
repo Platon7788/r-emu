@@ -337,6 +337,127 @@ pub const MAX_EMBEDDED_IMAGE_SCAN_BYTES: u64 = 256 << 20;
 ///
 /// Enforced by `pe_resources.rs` (`embedded_images`).
 pub const MAX_EMBEDDED_IMAGES: usize = 4096;
+/// The most EH states (unwind-map entries) a C++ `FuncInfo` is read with:
+/// 65,536.
+///
+/// `maxState` is a 32-bit count the image chooses (v3) or a varint (v4); a
+/// real function has a handful of states — the widest in the four CRT
+/// images the oracle loads (`ucrtbase.dll`, `msvcp140.dll`,
+/// `vcruntime140.dll`, `vcruntime140_1.dll`) is under a hundred, and the
+/// fixtures' widest is 4. Wave 6 task 3.
+///
+/// Enforced by `pe_cxx_eh.rs` (`read_func_info3`, `read_func_info4`).
+pub const MAX_CXX_EH_STATES: u32 = 0x1_0000;
+
+/// The most try blocks a C++ `FuncInfo` is read with: 65,536.
+///
+/// `nTryBlocks` (v3) / the try-block map's count (v4); the fixtures' widest
+/// function has 2, the CRT images' under a hundred. Wave 6 task 3.
+///
+/// Enforced by `pe_cxx_eh.rs` (`read_func_info3`, `read_func_info4`).
+pub const MAX_CXX_EH_TRY_BLOCKS: u32 = 0x1_0000;
+
+/// The most catch handlers one try block is read with: 65,536.
+///
+/// `nCatches` (v3) / the handler map's count (v4); `rdex_catch_typed` has
+/// five, the most any fixture or CRT function shows. Wave 6 task 3.
+///
+/// Enforced by `pe_cxx_eh.rs` (`read_func_info3`, `read_func_info4`).
+pub const MAX_CXX_EH_HANDLERS: u32 = 0x1_0000;
+
+/// The most IP-to-state entries one map is read with: 65,536.
+///
+/// `nIPMapEntries` (v3) / the map's count (v4, per segment); a function has
+/// about as many as it has state changes. Wave 6 task 3.
+///
+/// Enforced by `pe_cxx_eh.rs` (`read_func_info3`, `read_func_info4`).
+pub const MAX_CXX_EH_IP_ENTRIES: u32 = 0x1_0000;
+
+/// The most separated code segments a v4 `FuncInfo` is read with: 65,536.
+///
+/// The `SepIPtoStateMap4` count under `isSeparated` — one per POGO/BBT
+/// contribution of the function, a handful at most. Wave 6 task 3.
+///
+/// Enforced by `pe_cxx_eh.rs` (`read_func_info4`).
+pub const MAX_CXX_EH_SEGMENTS: u32 = 0x1_0000;
+
+/// The most catch handlers **one `FuncInfo` altogether** is read with,
+/// across every one of its try blocks: 65,536.
+///
+/// [`MAX_CXX_EH_HANDLERS`] bounds one try block's array, but every try
+/// block may name the **same** `dispHandlerArray`, so a ~1.3 MB pair of
+/// tables can ask for `MAX_CXX_EH_TRY_BLOCKS` × `MAX_CXX_EH_HANDLERS` =
+/// 4.29 × 10^9 `CatchHandler`s. Unlike every other reader in this crate,
+/// the C++ EH readers read a table *per outer entry*, so the per-count
+/// ceiling is not the allocation bound and a running total is needed (wave
+/// 6 task 3 fix round 1, H2). The widest real function seen by the oracle
+/// has five.
+///
+/// Enforced by `pe_cxx_eh.rs` (`read_func_info3`, `read_func_info4`).
+pub const MAX_CXX_EH_HANDLERS_TOTAL: u64 = 0x1_0000;
+
+/// The most IP-to-state entries **one `FuncInfo` altogether** is read with,
+/// across every separated segment: 65,536.
+///
+/// The same shape as [`MAX_CXX_EH_HANDLERS_TOTAL`]: a `SepIPtoStateMap4`
+/// may declare [`MAX_CXX_EH_SEGMENTS`] segments and every one of them may
+/// name the same `dispOfIPMap`, so a 512 KiB segment table and a 128 KiB IP
+/// map can ask for 4.29 × 10^9 `IpToState` values — about 34 GB — out of
+/// ~640 KB of file (wave 6 task 3 fix round 1, H2).
+///
+/// Enforced by `pe_cxx_eh.rs` (`read_func_info4`).
+pub const MAX_CXX_EH_IP_ENTRIES_TOTAL: u64 = 0x1_0000;
+
+/// The most bytes of an x86 `__ehhandler$` thunk searched for its `mov eax,
+/// imm32; jmp rel32` tail: 64.
+///
+/// The `/GS` form of the thunk is 24 bytes before the `mov` (measured on
+/// `hierarchy.cpp` x86); the search is bounded so a non-thunk is refused
+/// after one cache line rather than scanned to the end of the section.
+/// Wave 6 task 3.
+///
+/// Enforced by `pe_cxx_eh.rs` (`x86_eh_thunk`).
+pub const MAX_X86_EH_THUNK_BYTES: usize = 64;
+
+/// The most bytes of a handler the shape identifier reads and matches
+/// against [`HANDLER_SHAPES`](crate::pe_exception): 128.
+///
+/// The longest row in that table is 106 bytes (`__GSHandlerCheck_SEH`, the
+/// 14.44 layout), and a shape is matched from the handler's first byte, so
+/// the read window is the allocation and the walk bound in one. A bound
+/// under a name the registry ratchet cannot see is the shape of ceiling
+/// this crate has promised not to have (wave 6 task 3 fix round 1, M5 —
+/// it was `SHAPE_WINDOW` beside its reader).
+///
+/// Enforced by `pe_exception.rs` (`identify_handler`, through
+/// `read_window`).
+pub const MAX_HANDLER_SHAPE_BYTES: usize = 128;
+
+/// The most `__GSHandlerCheck_EH*` wrappers the shape identifier unwraps
+/// before giving up: 1.
+///
+/// `__GSHandlerCheck_EH`/`_EH4` wrap `__CxxFrameHandler3`/`4`, and no CRT
+/// wrapper wraps a wrapper — one level is the whole family. Without the
+/// bound the identifier recurses through the tail jump of every body it
+/// matches, and two `__GSHandlerCheck_EH`-shaped bodies whose tail `rel32`s
+/// name each other overflow the stack: an abort, from bytes in a `.text`
+/// section (wave 6 task 3 fix round 1, H1).
+///
+/// Enforced by `pe_exception.rs` (`identify_handler`).
+pub const MAX_HANDLER_WRAP_DEPTH: usize = 1;
+
+/// The most `jmp rel32` stubs the handler-shape identifier follows from a
+/// handler address before giving up: 2.
+///
+/// `vcruntime140.dll`'s `__CxxFrameHandler`/`2` are one `E9` to
+/// `__CxxFrameHandler3`; `vcruntime140_1.dll`'s own functions name an
+/// `E9` stub to its exported `__CxxFrameHandler4`. A chain longer than two
+/// is not a CRT shape, and a bound keeps a `jmp` cycle from walking forever.
+/// Wave 6 task 3.
+///
+/// Enforced by `pe_exception.rs` (`identify_handler_by_code`,
+/// `resolve_handler_kind`).
+pub const MAX_JMP_STUBS: usize = 2;
 
 #[cfg(test)]
 mod tests {
