@@ -1139,6 +1139,15 @@ fn every_strict_gate_reads_its_own_variable_name() {
     // equal to the linker's), to seven shipped DLLs at both widths, to a
     // MinGW `libstdc++-6.dll`'s export table and to this test binary's
     // own fat pointers.
+    // **Twenty-eight since wave 6 task 8 (2026-09-21; is 27, measured 28
+    // on this task's tree — a sibling merged first re-measures the
+    // union):** `RDEX_REQUIRE_CALL_STACK_ORACLE` (a `const` in
+    // `call_stack_host_oracle.rs` and in `hidden_modules_test.rs` — one
+    // variable for the task's two files), the gate of call stacks out of a
+    // dump held to the host's own `RtlVirtualUnwind` walk and
+    // `RtlCaptureStackBackTrace`, `ntdll.dll` from disk held to a full
+    // dump, and the hidden-module evidence on a manual map and an unlink
+    // this process performs itself.
     let mut summary: Vec<String> = found
         .iter()
         .map(|(name, files)| {
@@ -1155,8 +1164,8 @@ fn every_strict_gate_reads_its_own_variable_name() {
     ));
     assert_eq!(
         found.len(),
-        27,
-        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 27. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
+        28,
+        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 28. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
 {}",
         found.len(),
         summary.join("\n")

@@ -618,16 +618,36 @@ const STREAM_TABLE: [Row; 22] = [
         status: Status::Compared,
         note: "present only in a MiniDumpWithFullMemory dump; the join oracle runs code out of one against a live thread, which is the comparison",
     },
-    ignored(
-        10,
-        "CommentStreamA",
-        "not written by MiniDumpWriteDump on its own: a caller supplies one as a MINIDUMP_USER_STREAM through UserStreamParam (any Type, a buffer and its size); no fixture here passes one; not read",
-    ),
-    ignored(
-        11,
-        "CommentStreamW",
-        "not written by MiniDumpWriteDump on its own: a caller supplies one as a MINIDUMP_USER_STREAM through UserStreamParam; no fixture here passes one; not read",
-    ),
+    Row {
+        id: 10,
+        name: "CommentStreamA",
+        readers: &[
+            reader("src/minidump_loader.rs", "comments"),
+            reader("src/minidump_streams.rs", "parse_comment_stream_a"),
+        ],
+        compared_by: &[oracle(
+            "tests/minidump_streams_host_oracle.rs",
+            "the_comment_streams_the_writer_was_handed_read_back_as_written",
+        )],
+        refusal: None,
+        status: Status::Compared,
+        note: "not written by MiniDumpWriteDump on its own: a caller supplies one as a MINIDUMP_USER_STREAM through UserStreamParam, and no census fixture passes one, so the row is never present here. comments() returns the text to its first NUL, refusing bytes that are not UTF-8 (the ANSI code page is not recorded) and anything above MAX_COMMENT_STREAM_SIZE. Wave 6 task 8, fix round 1 (review M7, the controller's ruling): compared, because the oracle reads what the host's dbghelp wrote — the test hands MiniDumpWriteDump both comments as user streams and the loader reads the file the writer produced, the same shape as ThreadNames and UnloadedModuleList; present-and-not-UTF-8 is a named Err, not the None of absence",
+    },
+    Row {
+        id: 11,
+        name: "CommentStreamW",
+        readers: &[
+            reader("src/minidump_loader.rs", "comments"),
+            reader("src/minidump_streams.rs", "parse_comment_stream_w"),
+        ],
+        compared_by: &[oracle(
+            "tests/minidump_streams_host_oracle.rs",
+            "the_comment_streams_the_writer_was_handed_read_back_as_written",
+        )],
+        refusal: None,
+        status: Status::Compared,
+        note: "as CommentStreamA: a user stream only, present in no census fixture; UTF-16 to its first NUL unit, an odd length or an unpaired surrogate refused by name",
+    },
     Row {
         id: 12,
         name: "HandleDataStream",
@@ -682,11 +702,18 @@ const STREAM_TABLE: [Row; 22] = [
     Row {
         id: 15,
         name: "MiscInfoStream",
-        readers: &[reader("src/minidump_loader.rs", "get_thread_context")],
-        compared_by: &[],
+        readers: &[
+            reader("src/minidump_loader.rs", "misc_info"),
+            reader("src/minidump_streams.rs", "parse_misc_info"),
+            reader("src/minidump_loader.rs", "get_thread_context"),
+        ],
+        compared_by: &[oracle(
+            "tests/minidump_streams_host_oracle.rs",
+            "the_misc_info_is_this_process_by_its_id_and_its_times",
+        )],
         refusal: None,
-        status: Status::ReadNotCompared,
-        note: "fetched with .ok() and handed to the minidump crate's context parse; process id, times and CPU frequency are never compared",
+        status: Status::Compared,
+        note: "wave 6 task 8: parse_misc_info reads MINIDUMP_MISC_INFO through _3's ProtectedProcess by SizeOfInfo and honours Flags1 field by field; the process id against GetCurrentProcessId, the creation time to the second and the user and kernel seconds bracketed by GetProcessTimes before and after the dump. The processor MHz, integrity level and execute flags are read and not compared; the time zone and the _4/_5 build strings and XSTATE are not read. The minidump crate's own parse is still handed to its context reader",
     },
     Row {
         id: 16,
@@ -1010,7 +1037,8 @@ const PE_IGNORED_CAP: usize = 0;
 /// `MemoryList`, `Exception`, `SystemInfo`, `Memory64List`, `HandleData`,
 /// `FunctionTable`, `UnloadedModuleList`, `MemoryInfoList`,
 /// `ThreadInfoList`, `Token`, `SystemMemoryInfo`, `ProcessVmCounters`,
-/// `ThreadNames` (compared) and `MiscInfo` (read, not compared). Was 7,
+/// `ThreadNames` (compared) and `MiscInfo` (read, not compared until wave
+/// 6 task 8, compared since). Was 7,
 /// measured 2026-09-17; hardening wave 3 task 5 added `UnloadedModuleList`
 /// and `ThreadNames`, each against a state the oracle's own process chose,
 /// task 6 added `Exception`, against an exception the oracle's own thread
@@ -1023,7 +1051,16 @@ const PE_IGNORED_CAP: usize = 0;
 /// emulated object table) and `Token` (`token`) (14 → 16), against handles
 /// the oracle's own process created and the token it runs under. Same rule
 /// as [`PE_CLASSIFIED_FLOOR`].
-const STREAM_CLASSIFIED_FLOOR: usize = 16;
+///
+/// **18, measured 2026-09-21** on wave 6 task 8's tree: `CommentStreamA`
+/// and `CommentStreamW` went from ignored to read (16 → 18) — this count is
+/// of rows, present or not, so a stream no fixture carries still moves it —
+/// and `MiscInfo` went from read to compared (against
+/// `GetCurrentProcessId` and `GetProcessTimes`), which moves no count. The
+/// two comment streams are present in none of the three fixtures (only a
+/// caller's `UserStreamParam` writes them), so [`STREAM_IGNORED_CAP`] does
+/// not see them.
+const STREAM_CLASSIFIED_FLOOR: usize = 18;
 
 /// Streams present in at least one fixture dump and classified `ignored`.
 ///

@@ -71,6 +71,10 @@ pub mod pe_imports_rebuild;
 // Wave 6 task 6: type recovery (RTTI and class hierarchies for MSVC, Itanium
 // and Rust).
 pub mod rtti;
+// Wave 6 task 8: dumps — call stacks, hidden modules, module images from disk,
+// comment and misc-info streams (one hunk, after task 6's).
+pub mod call_stack;
+pub mod minidump_modules;
 
 pub use address_space::{
     AddressSpaceLayout, Band, MAX_USER_ADDRESS_32, MAX_USER_ADDRESS_64, SHARED_USER_DATA_32,
@@ -214,6 +218,22 @@ pub use rtti::{
     PeRttiError, RecoverOptions, SymbolLookup, TypeInfo, recover_types, recover_types_from_memory,
     recover_types_from_memory_typed, recover_types_from_memory_with, recover_types_typed,
     recover_types_with,
+};
+// Wave 6 task 8: dumps.
+pub use call_stack::{
+    CallStackOptions, Frame, FrameKind, UnwindTables, WalkStop, call_stack, call_stack_with,
+    check_table,
+};
+pub use minidump_modules::{
+    CrashSummary, DiskImageOptions, DumpWithDiskImages, HiddenEvidence, HiddenModule,
+};
+pub use minidump_streams::{
+    MiscInfo, parse_comment_stream_a, parse_comment_stream_w, parse_misc_info,
+};
+pub use pe_image::ImageSource;
+pub use peb::{
+    LDR_FLAG_PROCESS_ATTACH_CALLED, LdrEntry, LdrList, ldr_pointer, peb_image_base_address,
+    walk_ldr_list,
 };
 
 use anyhow::Result;

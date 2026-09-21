@@ -743,6 +743,40 @@ impl LoadOptions {
     }
 }
 
+/// Where a [`PeImage`]'s bytes came from — wave 6 task 8, VectRE item 19.
+///
+/// A consumer that shows a module's `.pdata` or exports needs to say
+/// whether they are what the *process* held or what a file on this machine
+/// says: a dump written `MiniDumpNormal` captures no module pages
+/// (measured on this host: of `ntdll.dll` the normal dump
+/// `tests/call_stack_host_oracle.rs` writes holds only a 256-byte
+/// instruction window around each thread parked in it — no headers, no
+/// `.pdata`), so the only
+/// `.pdata` there is for a system DLL is the one on disk, and a hot-patched
+/// or unpacked module is exactly where the two differ.
+///
+/// Carried on the image rather than returned beside it so that it cannot be
+/// dropped on the way to the reader that cares. Added as a private field
+/// with an accessor, so `PeImage`'s public shape is unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum ImageSource {
+    /// The caller's own file bytes, through [`PeImage::load`] and its
+    /// siblings. What every loader in this crate produces.
+    File,
+    /// Bytes a caller took out of a dump's captured memory and tagged with
+    /// [`PeImage::with_source`]. No loader here produces this tag on its
+    /// own; it is the consumer's to set when it rebuilds an image from a
+    /// dump (VectRE's `vect-image` does).
+    Dump,
+    /// A file found on disk for a module a dump lists, by
+    /// `MinidumpLoader::module_image_from_disk`: the recorded path or a
+    /// symbol store, its identity checked against the dump's module record
+    /// and mapped at the module's own base.
+    Disk,
+}
+
 /// A PE file mapped into a flat image, at a chosen base.
 #[derive(Clone, Debug)]
 pub struct PeImage {
@@ -783,6 +817,10 @@ pub struct PeImage {
     /// executable section covers the page. Built once at load, read by
     /// [`PeImage::is_code_rva`] — wave 6, audit decision D4.
     code_pages: Vec<u64>,
+    /// Where the bytes came from — see [`ImageSource`]. [`ImageSource::File`]
+    /// from every loader here; `MinidumpLoader::module_image_from_disk` sets
+    /// [`ImageSource::Disk`] (wave 6 task 8, item 19).
+    source: ImageSource,
 }
 
 /// The page the code bitmap is kept at: 4 KiB, the x86 page. Sections are
@@ -1173,6 +1211,7 @@ impl PeImage {
             relocation_blocks_walked: 0,
             truncated,
             code_pages: Vec::new(),
+            source: ImageSource::File,
         };
         loaded.code_pages = code_page_bitmap(&loaded.sections, loaded.image.len());
         let dropped =
@@ -1519,6 +1558,19 @@ impl PeImage {
     /// The base this image was mapped at.
     pub fn base(&self) -> u64 {
         self.base
+    }
+
+    /// Where the bytes came from — [`ImageSource::File`] unless something
+    /// said otherwise (wave 6 task 8).
+    pub fn source(&self) -> ImageSource {
+        self.source
+    }
+
+    /// The same image, tagged as having come from `source`. A tag, not a
+    /// transformation: the bytes are untouched.
+    pub fn with_source(mut self, source: ImageSource) -> Self {
+        self.source = source;
+        self
     }
 
     /// The base the image asked for.

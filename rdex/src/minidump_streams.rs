@@ -694,3 +694,313 @@ pub fn parse_process_vm_counters(bytes: &[u8]) -> Result<ProcessVmCounters> {
         ..base
     })
 }
+
+// ===========================================================================
+// MiscInfoStream (15) — wave 6 task 8, VectRE item 23
+// ===========================================================================
+
+/// `MINIDUMP_MISC1_PROCESS_ID`: `ProcessId` is valid.
+pub const MINIDUMP_MISC1_PROCESS_ID: u32 = 0x0000_0001;
+/// `MINIDUMP_MISC1_PROCESS_TIMES`: the three process times are valid.
+pub const MINIDUMP_MISC1_PROCESS_TIMES: u32 = 0x0000_0002;
+/// `MINIDUMP_MISC1_PROCESSOR_POWER_INFO`: the five processor power fields
+/// of `MINIDUMP_MISC_INFO_2` are valid.
+pub const MINIDUMP_MISC1_PROCESSOR_POWER_INFO: u32 = 0x0000_0004;
+/// `MINIDUMP_MISC3_PROCESS_INTEGRITY`: `ProcessIntegrityLevel` is valid.
+pub const MINIDUMP_MISC3_PROCESS_INTEGRITY: u32 = 0x0000_0010;
+/// `MINIDUMP_MISC3_PROCESS_EXECUTE_FLAGS`: `ProcessExecuteFlags` is valid.
+pub const MINIDUMP_MISC3_PROCESS_EXECUTE_FLAGS: u32 = 0x0000_0020;
+/// `MINIDUMP_MISC3_PROTECTED_PROCESS`: `ProtectedProcess` is valid.
+pub const MINIDUMP_MISC3_PROTECTED_PROCESS: u32 = 0x0000_0080;
+
+/// `sizeof(MINIDUMP_MISC_INFO)`: `SizeOfInfo`, `Flags1`, `ProcessId` and
+/// the three times.
+const MISC_INFO_1_SIZE: u32 = 24;
+/// `sizeof(MINIDUMP_MISC_INFO_2)`: the first plus five processor fields.
+const MISC_INFO_2_SIZE: u32 = 44;
+/// `MINIDUMP_MISC_INFO_3` reaches `ProtectedProcess` at 52; the rest of it
+/// is the time zone, which this reader does not take.
+const MISC_INFO_3_PROTECTED_PROCESS_END: u32 = 56;
+
+/// What the writer recorded about the *process* — `MiscInfoStream` (15),
+/// `MINIDUMP_MISC_INFO` through `_5` by its own `SizeOfInfo`. Every field
+/// is `Some` only when `Flags1` carries the bit the header documents for it
+/// **and** `SizeOfInfo` reaches it: a writer that clears the bit is saying
+/// the value is not valid, and a zero there is not a process id.
+///
+/// The times are what `minidumpapiset.h` says they are — **seconds**, not
+/// `FILETIME`s: `ProcessCreateTime` is a `time_t` (seconds since
+/// 1970-01-01 UTC), `ProcessUserTime` and `ProcessKernelTime` are whole
+/// seconds of CPU time. Measured against `GetProcessTimes` on this
+/// process by `tests/minidump_streams_host_oracle.rs`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub struct MiscInfo {
+    /// `SizeOfInfo`: which revision the writer wrote (24, 44, 232, 832,
+    /// 1364 bytes for `_1` … `_5`).
+    pub size_of_info: u32,
+    /// `Flags1`, as written.
+    pub flags: u32,
+    /// `ProcessId`, under `MINIDUMP_MISC1_PROCESS_ID`.
+    pub process_id: Option<u32>,
+    /// `ProcessCreateTime`, seconds since 1970, under
+    /// `MINIDUMP_MISC1_PROCESS_TIMES`.
+    pub create_time: Option<u32>,
+    /// `ProcessUserTime`, whole seconds, under `MINIDUMP_MISC1_PROCESS_TIMES`.
+    pub user_time: Option<u32>,
+    /// `ProcessKernelTime`, whole seconds, under
+    /// `MINIDUMP_MISC1_PROCESS_TIMES`.
+    pub kernel_time: Option<u32>,
+    /// `ProcessorMaxMhz` (`_2`+), under `MINIDUMP_MISC1_PROCESSOR_POWER_INFO`.
+    pub processor_max_mhz: Option<u32>,
+    /// `ProcessorCurrentMhz` (`_2`+), under the same bit.
+    pub processor_current_mhz: Option<u32>,
+    /// `ProcessIntegrityLevel` (`_3`+): the mandatory-label RID
+    /// (`0x2000` medium, `0x3000` high), under
+    /// `MINIDUMP_MISC3_PROCESS_INTEGRITY`.
+    pub process_integrity_level: Option<u32>,
+    /// `ProcessExecuteFlags` (`_3`+): the DEP flags, under
+    /// `MINIDUMP_MISC3_PROCESS_EXECUTE_FLAGS`.
+    pub process_execute_flags: Option<u32>,
+    /// `ProtectedProcess` (`_3`+), non-zero for a protected process, under
+    /// `MINIDUMP_MISC3_PROTECTED_PROCESS`.
+    pub protected_process: Option<bool>,
+}
+
+/// [`MiscInfo`] out of a `MiscInfoStream`'s raw bytes.
+///
+/// `SizeOfInfo` decides how far the structure reaches, and it must be at
+/// least `MINIDUMP_MISC_INFO`'s 24 bytes and no larger than the stream:
+/// a header that claims more than the stream holds is refused naming both
+/// numbers rather than read short. A field whose flag is clear is `None`
+/// even when its bytes are there.
+pub fn parse_misc_info(bytes: &[u8]) -> Result<MiscInfo> {
+    let cursor = Cursor {
+        bytes,
+        what: "MiscInfoStream (15)",
+    };
+    let size_of_info = cursor.u32(0, "SizeOfInfo")?;
+    if size_of_info < MISC_INFO_1_SIZE {
+        bail!(
+            "MiscInfoStream (15): SizeOfInfo is {size_of_info}, smaller than MINIDUMP_MISC_INFO's {MISC_INFO_1_SIZE} bytes"
+        );
+    }
+    if size_of_info as usize > bytes.len() {
+        bail!(
+            "MiscInfoStream (15): SizeOfInfo says {size_of_info} bytes but the stream is {} bytes",
+            bytes.len()
+        );
+    }
+    let flags = cursor.u32(4, "Flags1")?;
+    let field = |bit: u32, reaches: u32, at: usize, name: &str| -> Result<Option<u32>> {
+        if flags & bit == 0 || size_of_info < reaches {
+            return Ok(None);
+        }
+        cursor.u32(at, name).map(Some)
+    };
+    Ok(MiscInfo {
+        size_of_info,
+        flags,
+        process_id: field(MINIDUMP_MISC1_PROCESS_ID, MISC_INFO_1_SIZE, 8, "ProcessId")?,
+        create_time: field(
+            MINIDUMP_MISC1_PROCESS_TIMES,
+            MISC_INFO_1_SIZE,
+            12,
+            "ProcessCreateTime",
+        )?,
+        user_time: field(
+            MINIDUMP_MISC1_PROCESS_TIMES,
+            MISC_INFO_1_SIZE,
+            16,
+            "ProcessUserTime",
+        )?,
+        kernel_time: field(
+            MINIDUMP_MISC1_PROCESS_TIMES,
+            MISC_INFO_1_SIZE,
+            20,
+            "ProcessKernelTime",
+        )?,
+        processor_max_mhz: field(
+            MINIDUMP_MISC1_PROCESSOR_POWER_INFO,
+            MISC_INFO_2_SIZE,
+            24,
+            "ProcessorMaxMhz",
+        )?,
+        processor_current_mhz: field(
+            MINIDUMP_MISC1_PROCESSOR_POWER_INFO,
+            MISC_INFO_2_SIZE,
+            28,
+            "ProcessorCurrentMhz",
+        )?,
+        process_integrity_level: field(
+            MINIDUMP_MISC3_PROCESS_INTEGRITY,
+            MISC_INFO_3_PROTECTED_PROCESS_END,
+            44,
+            "ProcessIntegrityLevel",
+        )?,
+        process_execute_flags: field(
+            MINIDUMP_MISC3_PROCESS_EXECUTE_FLAGS,
+            MISC_INFO_3_PROTECTED_PROCESS_END,
+            48,
+            "ProcessExecuteFlags",
+        )?,
+        protected_process: field(
+            MINIDUMP_MISC3_PROTECTED_PROCESS,
+            MISC_INFO_3_PROTECTED_PROCESS_END,
+            52,
+            "ProtectedProcess",
+        )?
+        .map(|value| value != 0),
+    })
+}
+
+// ===========================================================================
+// CommentStreamA (10) / CommentStreamW (11) — wave 6 task 8, VectRE item 23
+// ===========================================================================
+
+/// The text of a `CommentStreamA` (10): the stream's bytes up to the first
+/// NUL (or all of them), which must be UTF-8.
+///
+/// `MiniDumpWriteDump` never writes this stream itself; a caller hands it
+/// in as a `MINIDUMP_USER_STREAM`, and the "A" is the writer's ANSI code
+/// page, which the dump does not record. So bytes that are not UTF-8 are
+/// refused naming the offset of the first bad byte rather than decoded
+/// under a code page guessed here — a comment in CP1251 read as Latin-1 is
+/// a wrong answer that looks right. Above
+/// [`MAX_COMMENT_STREAM_SIZE`](crate::limits::MAX_COMMENT_STREAM_SIZE) it
+/// is refused by size.
+pub fn parse_comment_stream_a(bytes: &[u8]) -> Result<String> {
+    check_comment_size(bytes, "CommentStreamA (10)")?;
+    let text = bytes.split(|&b| b == 0).next().unwrap_or(&[]);
+    match std::str::from_utf8(text) {
+        Ok(text) => Ok(text.to_string()),
+        Err(error) => bail!(
+            "CommentStreamA (10): byte {} is not UTF-8, and the ANSI code page the writer used is not in the dump; refusing to decode it under a guessed one",
+            error.valid_up_to()
+        ),
+    }
+}
+
+/// The text of a `CommentStreamW` (11): UTF-16LE up to the first NUL unit
+/// (or all of it). An odd length or an unpaired surrogate is refused by
+/// name; above [`MAX_COMMENT_STREAM_SIZE`](crate::limits::MAX_COMMENT_STREAM_SIZE)
+/// the stream is refused by size.
+pub fn parse_comment_stream_w(bytes: &[u8]) -> Result<String> {
+    check_comment_size(bytes, "CommentStreamW (11)")?;
+    if !bytes.len().is_multiple_of(2) {
+        bail!(
+            "CommentStreamW (11): {} bytes is not a whole number of UTF-16 units",
+            bytes.len()
+        );
+    }
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
+        .take_while(|&unit| unit != 0)
+        .collect();
+    String::from_utf16(&units).map_err(|_| {
+        anyhow::anyhow!("CommentStreamW (11): the text holds an unpaired UTF-16 surrogate")
+    })
+}
+
+/// The one ceiling both comment readers share.
+fn check_comment_size(bytes: &[u8], what: &str) -> Result<()> {
+    use crate::limits::MAX_COMMENT_STREAM_SIZE;
+    if bytes.len() > MAX_COMMENT_STREAM_SIZE {
+        bail!(
+            "{what}: {} bytes is above MAX_COMMENT_STREAM_SIZE ({MAX_COMMENT_STREAM_SIZE})",
+            bytes.len()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod task8_tests {
+    use super::*;
+
+    fn misc(size: u32, flags: u32, words: &[u32]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&size.to_le_bytes());
+        bytes.extend_from_slice(&flags.to_le_bytes());
+        for word in words {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        bytes.resize(size as usize, 0);
+        bytes
+    }
+
+    /// The flag decides, not the bytes: a process id is in the stream at
+    /// offset 8 either way, and with `MINIDUMP_MISC1_PROCESS_ID` clear it is
+    /// not a process id.
+    #[test]
+    fn a_field_whose_flag_is_clear_is_none_even_when_its_bytes_are_there() {
+        let clear = parse_misc_info(&misc(24, MINIDUMP_MISC1_PROCESS_TIMES, &[4242, 1, 2, 3]))
+            .expect("a well-formed MINIDUMP_MISC_INFO");
+        assert_eq!(clear.process_id, None, "the PROCESS_ID bit is clear");
+        assert_eq!(clear.create_time, Some(1));
+        assert_eq!(clear.user_time, Some(2));
+        assert_eq!(clear.kernel_time, Some(3));
+        let set = parse_misc_info(&misc(24, MINIDUMP_MISC1_PROCESS_ID, &[4242, 1, 2, 3]))
+            .expect("a well-formed MINIDUMP_MISC_INFO");
+        assert_eq!(set.process_id, Some(4242));
+        assert_eq!(set.create_time, None, "the PROCESS_TIMES bit is clear");
+    }
+
+    /// `SizeOfInfo` bounds what is read: a `_1` structure with every flag
+    /// set has no processor or protected-process fields to give.
+    #[test]
+    fn size_of_info_bounds_the_fields_and_a_short_stream_is_refused() {
+        let info = parse_misc_info(&misc(24, 0xff, &[7, 1, 2, 3])).expect("well-formed");
+        assert_eq!(info.processor_max_mhz, None);
+        assert_eq!(info.protected_process, None);
+        let three = parse_misc_info(&misc(
+            232,
+            MINIDUMP_MISC3_PROTECTED_PROCESS | MINIDUMP_MISC1_PROCESSOR_POWER_INFO,
+            &[7, 1, 2, 3, 3000, 2500, 0, 0, 0, 0x2000, 0, 1],
+        ))
+        .expect("well-formed");
+        assert_eq!(three.processor_max_mhz, Some(3000));
+        assert_eq!(three.processor_current_mhz, Some(2500));
+        assert_eq!(three.protected_process, Some(true));
+        assert_eq!(three.process_integrity_level, None, "its bit is clear");
+        let mut short = misc(44, 0, &[]);
+        short.truncate(30);
+        let error = parse_misc_info(&short).unwrap_err().to_string();
+        assert!(error.contains("SizeOfInfo says 44"), "{error}");
+        let tiny = parse_misc_info(&misc(20, 0, &[])).unwrap_err().to_string();
+        assert!(tiny.contains("smaller than"), "{tiny}");
+    }
+
+    #[test]
+    fn comment_streams_decode_to_the_first_nul_and_refuse_what_they_cannot_name() {
+        assert_eq!(
+            parse_comment_stream_a(b"crash in level 3\0junk").unwrap(),
+            "crash in level 3"
+        );
+        assert!(parse_comment_stream_a(b"\xcf\xf0\xe8\0").is_err());
+        let wide: Vec<u8> = "\u{41f}\u{440}\u{438}\u{0}x"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(
+            parse_comment_stream_w(&wide).unwrap(),
+            "\u{41f}\u{440}\u{438}"
+        );
+        assert!(parse_comment_stream_w(&[0x41]).is_err(), "odd length");
+        assert!(
+            parse_comment_stream_w(&[0x00, 0xd8, 0x41, 0x00]).is_err(),
+            "lone surrogate"
+        );
+        let huge = vec![b'a'; crate::limits::MAX_COMMENT_STREAM_SIZE + 1];
+        assert!(
+            parse_comment_stream_a(&huge)
+                .unwrap_err()
+                .to_string()
+                .contains("MAX_COMMENT_STREAM_SIZE")
+        );
+    }
+}

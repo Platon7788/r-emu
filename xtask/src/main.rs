@@ -373,6 +373,17 @@ const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // compilers; unset on any other host, every comparison would skip and
     // the gate would still be green.
     ("RDEX_REQUIRE_RTTI_ORACLE", "1"),
+    // `rdex/tests/call_stack_host_oracle.rs` and `hidden_modules_test.rs`'s
+    // gate — wave 6, task 8 (VectRE items 19, 20, 21). Its references are
+    // this live process: dumps it writes of itself from inside a chain of
+    // hand-assembled functions registered with `RtlAddFunctionTable`, held
+    // to the host's own `RtlLookupFunctionEntry`/`RtlVirtualUnwind` walk and
+    // `RtlCaptureStackBackTrace`; `ntdll.dll`'s image from disk held to a
+    // full dump's; a manual map, a stray `MZ` and a loader-list unlink it
+    // performs itself. Windows x86-64 only; unset elsewhere every comparison
+    // would skip and the gate would still be green. One variable for the
+    // task's two files, as `RDEX_REQUIRE_APISET_ORACLE` is for its two.
+    ("RDEX_REQUIRE_CALL_STACK_ORACLE", "1"),
     ("REMU64_REQUIRE_MODE32", "1"),
     ("REMU64_REQUIRE_SSE42", "1"),
     ("REMU64_REQUIRE_AVX512F", "1"),

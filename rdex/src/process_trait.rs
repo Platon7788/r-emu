@@ -339,6 +339,7 @@ pub struct HandleEntry {
 /// type existed, and `rdex/tests/pe_process_test.rs` pins that the field is
 /// the offset.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ModuleHit {
     /// The image's bare file name, directory trimmed.
     pub name: String,

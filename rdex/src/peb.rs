@@ -818,6 +818,303 @@ impl SyntheticPeb {
     }
 }
 
+// ===========================================================================
+// PEB.Ldr: the loader's three module lists, read out of a dump — wave 6
+// task 8, VectRE item 20
+// ===========================================================================
+
+/// One of the three lists `PEB_LDR_DATA` heads.
+///
+/// Every loaded module is linked into all three, each through its own
+/// `LIST_ENTRY` inside the `LDR_DATA_TABLE_ENTRY` — **except the process's
+/// own image, which is never in `InInitializationOrder`** (it is not a DLL
+/// the loader initialises; measured on this host by
+/// `tests/hidden_modules_test.rs`, 2026-09-21). An entry some list lacks
+/// and the others have is what an anti-dump routine leaves after unlinking a
+/// module from the list a tool walks (usually `InLoadOrder`, the one
+/// `EnumProcessModules` and `dbghelp` read).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum LdrList {
+    /// `InLoadOrderModuleList`, linked through `InLoadOrderLinks`.
+    InLoadOrder,
+    /// `InMemoryOrderModuleList`, linked through `InMemoryOrderLinks`.
+    InMemoryOrder,
+    /// `InInitializationOrderModuleList`, linked through
+    /// `InInitializationOrderLinks`.
+    InInitializationOrder,
+}
+
+impl LdrList {
+    /// The three, in `PEB_LDR_DATA`'s order.
+    pub const ALL: [LdrList; 3] = [
+        LdrList::InLoadOrder,
+        LdrList::InMemoryOrder,
+        LdrList::InInitializationOrder,
+    ];
+
+    /// `(offset of the list head in PEB_LDR_DATA, offset of the links in
+    /// LDR_DATA_TABLE_ENTRY)` at one pointer width. The links are the
+    /// entry's first three `LIST_ENTRY`s, in this order, at both widths.
+    fn offsets(self, pointer: u64) -> (u64, u64) {
+        let list_entry = 2 * pointer;
+        // PEB_LDR_DATA: ULONG Length; BOOLEAN Initialized; PVOID SsHandle;
+        // then the three heads — 0x10 on x64, 0x0C on x86.
+        let first_head = if pointer == 8 { 0x10 } else { 0x0C };
+        let index = match self {
+            LdrList::InLoadOrder => 0,
+            LdrList::InMemoryOrder => 1,
+            LdrList::InInitializationOrder => 2,
+        };
+        (first_head + index * list_entry, index * list_entry)
+    }
+}
+
+/// One `LDR_DATA_TABLE_ENTRY`, as far as a hidden-module check needs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct LdrEntry {
+    /// The entry's own address (the start of the structure, not of the
+    /// links it was reached through).
+    pub entry: u64,
+    /// `DllBase`.
+    pub base: u64,
+    /// `SizeOfImage`.
+    pub size: u64,
+    /// `BaseDllName`: the file name.
+    pub name: String,
+    /// `FullDllName`: the path the loader recorded.
+    pub full_name: String,
+    /// `Flags`, the `ULONG` right after `BaseDllName` (x64 `+0x68`, x86
+    /// `+0x34`). See [`LDR_FLAG_PROCESS_ATTACH_CALLED`] for the one bit
+    /// read.
+    pub flags: u32,
+}
+
+/// `LDR_DATA_TABLE_ENTRY.Flags` bit 19 (`ProcessAttachCalled` in the public
+/// symbols): set once the loader has run the image's initialisation. An
+/// entry without it is one the loader has not initialised — never, or not
+/// yet — and such an entry is not expected in `InInitializationOrder`.
+///
+/// **Measured on this host** (x64, Windows 11) in processes that walked
+/// their own `PEB.Ldr`:
+///
+/// - 2026-09-21: `msimg32.dll`, `winhttp.dll`, `dbghelp.dll` loaded with
+///   `DONT_RESOLVE_DLL_REFERENCES` are `0x0020a2c0` (bit clear), in
+///   `InLoadOrder` and `InMemoryOrder`, not in `InInitializationOrder`; a
+///   normally loaded `version.dll` is `0x0028a2cc` (bit set), in all three.
+/// - 2026-09-22, **a module caught mid-load** (review N5): read from inside
+///   its own `LdrRegisterDllNotification` "loaded" callback, `version.dll`,
+///   `msvcrt.dll` and the other DLLs of that load are `0x0020a2c4` — bit 19
+///   clear, `ImageDll` (`0x4`) **set**, `LoadInProgress` (`0x1000`) **clear**
+///   — and not yet in `InInitializationOrder`; after `LoadLibraryW` returns,
+///   `version.dll` is `0x0028a2cc`, in all three lists. So neither `0x4`
+///   (the round-1 rule, which missed this case) nor `0x1000` (the review's
+///   candidate) separates a module the loader has not initialised; this bit
+///   does, in both shapes.
+///
+/// The residuals, both for the `InInitializationOrder` evidence alone:
+///
+/// - `ntdll.dll` (`0x0020a2c4`) and the process image (`0x000022cc`) never
+///   have the bit, so an unlink of either from that list alone is not
+///   reported (the image is exempt by rule anyway).
+/// - an anti-dump routine that clears `0x80000` while it unlinks an
+///   initialised module from that list makes the module look like one the
+///   loader never initialised, and that unlink is not reported either.
+///
+/// An unlink from `InLoadOrder` or `InMemoryOrder` is still reported in
+/// every case: the exemption applies to `InInitializationOrder` only. The x86
+/// offset is the x64 layout's rule (the field after `BaseDllName`) applied
+/// to the 32-bit structure, not a separate measurement.
+pub const LDR_FLAG_PROCESS_ATTACH_CALLED: u32 = 0x8_0000;
+
+/// `PEB.Ldr` read out of the PEB at `peb`: the address of `PEB_LDR_DATA`.
+/// Zero is refused by name — a PEB whose loader data is not yet set up, or
+/// one this crate synthesised.
+pub fn ldr_pointer(
+    memory: &dyn MemoryTrait,
+    peb: u64,
+    architecture: ProcessArchitecture,
+) -> Result<u64> {
+    let offsets = offsets_for(architecture)?;
+    let at = peb.checked_add(offsets.ldr).ok_or_else(|| {
+        anyhow!("the PEB at {peb:#x} is too close to the end of the address space to hold Ldr")
+    })?;
+    let ldr = read_pointer(memory, at, offsets.pointer)
+        .with_context(|| format!("reading PEB.Ldr at {at:#x} (PEB {peb:#x})"))?;
+    if ldr == 0 {
+        bail!("PEB.Ldr at {at:#x} (PEB {peb:#x}) is zero: this PEB has no loader data");
+    }
+    Ok(ldr)
+}
+
+/// `PEB.ImageBaseAddress` read out of the PEB at `peb`: the process image's
+/// base, the one module the loader never links into
+/// `InInitializationOrderModuleList`.
+pub fn peb_image_base_address(
+    memory: &dyn MemoryTrait,
+    peb: u64,
+    architecture: ProcessArchitecture,
+) -> Result<u64> {
+    let offsets = offsets_for(architecture)?;
+    let at = peb.checked_add(offsets.image_base_address).ok_or_else(|| {
+        anyhow!("the PEB at {peb:#x} is too close to the end of the address space to hold ImageBaseAddress")
+    })?;
+    read_pointer(memory, at, offsets.pointer)
+        .with_context(|| format!("reading PEB.ImageBaseAddress at {at:#x} (PEB {peb:#x})"))
+}
+
+/// Walk one of `PEB_LDR_DATA`'s lists out of `memory`, head to head, and
+/// return its entries in list order.
+///
+/// **Cycle-safe and bounded.** A `Flink` that returns to an entry already
+/// visited without passing the head is refused naming both addresses, and
+/// more than [`MAX_LDR_ENTRIES`](crate::limits::MAX_LDR_ENTRIES) entries is
+/// refused naming the ceiling — the two shapes a list takes when an
+/// anti-dump routine has rewritten it or a dump captured half of it. Every
+/// read is `checked_*`; a `Flink` the dump did not capture is an error
+/// naming the address, never a shorter list. Each `Blink` is held to the
+/// entry it came from, so a list whose back-links disagree with its
+/// forward links is refused rather than trusted in one direction.
+pub fn walk_ldr_list(
+    memory: &dyn MemoryTrait,
+    ldr: u64,
+    architecture: ProcessArchitecture,
+    list: LdrList,
+) -> Result<Vec<LdrEntry>> {
+    use crate::limits::MAX_LDR_ENTRIES;
+    let pointer = offsets_for(architecture)?.pointer;
+    let (head_offset, links_offset) = list.offsets(pointer);
+    let head = ldr
+        .checked_add(head_offset)
+        .ok_or_else(|| anyhow!("PEB_LDR_DATA at {ldr:#x}: the {list:?} head is not an address"))?;
+    let mut visited = std::collections::HashSet::new();
+    let mut entries = Vec::new();
+    let mut previous = head;
+    let mut link = read_pointer(memory, head, pointer)
+        .with_context(|| format!("reading the {list:?} list head's Flink at {head:#x}"))?;
+    while link != head {
+        if entries.len() == MAX_LDR_ENTRIES {
+            bail!(
+                "the {list:?} list at {head:#x} has more than MAX_LDR_ENTRIES ({MAX_LDR_ENTRIES}) entries without returning to its head"
+            );
+        }
+        if !visited.insert(link) {
+            bail!(
+                "the {list:?} list at {head:#x} loops: the link at {link:#x} is reached a second time without passing the head"
+            );
+        }
+        let blink_at = link
+            .checked_add(pointer)
+            .ok_or_else(|| anyhow!("the {list:?} link at {link:#x} is not an address"))?;
+        let blink = read_pointer(memory, blink_at, pointer)
+            .with_context(|| format!("reading the {list:?} Blink at {blink_at:#x}"))?;
+        if blink != previous {
+            bail!(
+                "the {list:?} list at {head:#x} is inconsistent: the link at {link:#x} was reached from {previous:#x} but its Blink names {blink:#x}"
+            );
+        }
+        let entry = link.checked_sub(links_offset).ok_or_else(|| {
+            anyhow!("the {list:?} link at {link:#x} is below its own entry's offset")
+        })?;
+        entries.push(read_ldr_entry(memory, entry, pointer)?);
+        previous = link;
+        link = read_pointer(memory, link, pointer)
+            .with_context(|| format!("reading the {list:?} Flink at {link:#x}"))?;
+    }
+    Ok(entries)
+}
+
+/// The fields of the `LDR_DATA_TABLE_ENTRY` at `entry` that [`LdrEntry`]
+/// carries: `DllBase` after the three `LIST_ENTRY`s, `SizeOfImage` after
+/// `EntryPoint`, then `FullDllName` and `BaseDllName`.
+fn read_ldr_entry(memory: &dyn MemoryTrait, entry: u64, pointer: u64) -> Result<LdrEntry> {
+    let field = |offset: u64| {
+        entry.checked_add(offset).ok_or_else(|| {
+            anyhow!("LDR_DATA_TABLE_ENTRY at {entry:#x}: +{offset:#x} is not an address")
+        })
+    };
+    let dll_base = 6 * pointer;
+    let size_of_image = dll_base + 2 * pointer;
+    // SizeOfImage is a ULONG, padded to the pointer width before the first
+    // UNICODE_STRING on x64 (0x40 → 0x48) and not on x86 (0x20 → 0x24).
+    let full_name = size_of_image + pointer;
+    let unicode_string = 2 * pointer;
+    let base = read_pointer(memory, field(dll_base)?, pointer)
+        .with_context(|| format!("reading DllBase of the LDR entry at {entry:#x}"))?;
+    let size = memory
+        .read_u32(field(size_of_image)?)
+        .map_err(|error| anyhow!("{error}"))
+        .with_context(|| format!("reading SizeOfImage of the LDR entry at {entry:#x}"))?;
+    let full_name = read_unicode_string(memory, field(full_name)?, pointer)
+        .with_context(|| format!("reading FullDllName of the LDR entry at {entry:#x}"))?;
+    let name = read_unicode_string(
+        memory,
+        field(size_of_image + pointer + unicode_string)?,
+        pointer,
+    )
+    .with_context(|| format!("reading BaseDllName of the LDR entry at {entry:#x}"))?;
+    // Flags: the ULONG after BaseDllName (x64 0x58 + 0x10, x86 0x2C + 8).
+    let flags_at = size_of_image + pointer + 2 * unicode_string;
+    let flags = memory
+        .read_u32(field(flags_at)?)
+        .map_err(|error| anyhow!("{error}"))
+        .with_context(|| format!("reading Flags of the LDR entry at {entry:#x}"))?;
+    Ok(LdrEntry {
+        entry,
+        base,
+        size: u64::from(size),
+        name,
+        full_name,
+        flags,
+    })
+}
+
+/// A `UNICODE_STRING` at `at`: `Length` (bytes) and the `Buffer` pointer
+/// after its padding. A `Length` above
+/// [`MAX_LDR_NAME_BYTES`](crate::limits::MAX_LDR_NAME_BYTES) or odd is
+/// refused; a zero `Length` is the empty string.
+fn read_unicode_string(memory: &dyn MemoryTrait, at: u64, pointer: u64) -> Result<String> {
+    use crate::limits::MAX_LDR_NAME_BYTES;
+    let length = memory.read_u16(at).map_err(|error| anyhow!("{error}"))? as usize;
+    if length == 0 {
+        return Ok(String::new());
+    }
+    if length > MAX_LDR_NAME_BYTES || !length.is_multiple_of(2) {
+        bail!(
+            "a UNICODE_STRING at {at:#x} declares Length {length}, which is odd or above MAX_LDR_NAME_BYTES ({MAX_LDR_NAME_BYTES})"
+        );
+    }
+    let buffer_at = at
+        .checked_add(pointer)
+        .ok_or_else(|| anyhow!("the UNICODE_STRING at {at:#x} has no Buffer address"))?;
+    let buffer = read_pointer(memory, buffer_at, pointer)?;
+    let mut bytes = vec![0u8; length];
+    memory
+        .read(buffer, &mut bytes)
+        .map_err(|error| anyhow!("{error}"))
+        .with_context(|| format!("reading {length} bytes of name at {buffer:#x}"))?;
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
+        .collect();
+    String::from_utf16(&units)
+        .map_err(|_| anyhow!("the name at {buffer:#x} holds an unpaired UTF-16 surrogate"))
+}
+
+/// A pointer-width read, zero-extended.
+fn read_pointer(memory: &dyn MemoryTrait, at: u64, pointer: u64) -> Result<u64> {
+    match pointer {
+        8 => memory.read_u64(at).map_err(|error| anyhow!("{error}")),
+        _ => memory
+            .read_u32(at)
+            .map(u64::from)
+            .map_err(|error| anyhow!("{error}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

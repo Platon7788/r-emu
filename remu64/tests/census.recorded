@@ -95,11 +95,11 @@ handwritten_encodings: 1132
 handwritten_checked_pct: 16.3
 
 [structure-census]
-measured: 2026-09-18
+measured: 2026-09-21
 pe_classified: 12
 pe_ignored: 0
 pe_directories: 16
-stream_classified: 16
+stream_classified: 18
 stream_ignored: 0
 stream_types: 22
 

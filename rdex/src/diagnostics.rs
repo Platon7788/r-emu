@@ -81,6 +81,14 @@
 //! | `PE0051` | `forwarder-chain-too-deep` | Refused | a forwarder chain still forwarding after [`crate::limits::MAX_FORWARDER_DEPTH`] hops, or one that revisits a `(module, name)` it already passed — `pe_exports::resolve_forwarder` refuses naming the chain (wave 6 task 7, item 15) |
 //! | `PE0052` | `forwarder-target-not-found` | Degraded | a forwarder names a module the process has not loaded, or an export that module does not have — `resolve_forwarder` answers `Ok(None)` and `resolve_forwarder_typed` says which, with the chain as far as it got; no name is invented for the missing end (wave 6 task 7, item 15) |
 //! | `PE0053` | `apiset-contract-without-host` | Degraded | an API-set contract the schema knows but maps to no host DLL (138 of this host's 981 entries), or a contract the schema does not list — `ApiSetMap::resolve` answers `None` and the caller names it (wave 6 task 7, items 15 and 22) |
+//! | `PE0070` | `disk-image-not-found` | Degraded | `MinidumpLoader::module_image_from_disk` found no file for a dump module — not at the recorded path, not in a caller's store or `_NT_SYMBOL_PATH`'s local stores under `<name>/<TimeDateStamp><SizeOfImage>/<name>` — whose identity is the dump's; the entry names every place looked and why each was passed over, and the answer is `Ok(None)` (wave 6 task 8, item 19) |
+//! | `PE0071` | `disk-image-identity-mismatch` | Note | a file that exists where a dump module's image was looked for, but whose `TimeDateStamp`, `SizeOfImage` or `RSDS` GUID/age is not the one the dump recorded — a different build on disk than in the process; passed over by name, never mapped in the module's place (wave 6 task 8, item 19) |
+//! | `PE0072` | `call-stack-stopped` | Degraded | a call-stack walk ended before the stack did: a frame `virtual_unwind` refused, a pc in no module and no dynamic function table, a `.pdata` that could not be read, a return-address slot the dump did not capture, a stack pointer that did not move up or left the thread's stack, or `MAX_CALL_STACK_FRAMES`; the last `Frame` carries the same `WalkStop` (wave 6 task 8, item 21) |
+//! | `PE0073` | `hidden-module` | Note | evidence that an image is in the process without being in the list a tool reads: in `PEB.Ldr` and not the dump's module list, the other way round, unlinked from one of the three `Ldr` lists, a page-aligned `MZ`/`PE` header in an executable allocation no module covers, or a `MEM_IMAGE` region no module covers — evidence, not a verdict (wave 6 task 8, item 20) |
+//! | `PE0074` | `ldr-list-unreadable` | Degraded | the dump does not hold `PEB.Ldr` and its entries (a dump written without the process's private memory), or a list is a loop, a forgery past `MAX_LDR_ENTRIES`, or names a string it cannot read: the three `Ldr` evidences were not checked and the entry says why; `hidden_modules` refuses, `hidden_modules_with_diagnostics` continues with the other two (wave 6 task 8, item 20) |
+//! | `PE0075` | `memory-info-absent` | Degraded | the dump has no `MemoryInfoListStream` (written without `MiniDumpWithFullMemoryInfo`), so no page's protection, state or allocation is known: the header sweep and the `MEM_IMAGE` evidence of a hidden-module check were not run and the entry says so, rather than treating every page as executable (fix round 1, I3) |
+//! | `PE0076` | `memory-info-row-inconsistent` | Degraded | a `MEMORY_INFO` row whose `BaseAddress + RegionSize` overflows or ends below its own `AllocationBase`: the row is left out of the `MEM_IMAGE` aggregation and named, never folded into an extent by wrapping arithmetic (fix round 1, I4) |
+//! | `PE0077` | `recorded-path-refused` | Note | `module_image_from_disk` did not open the path a dump recorded because it is a UNC, device, NT or relative path — a dump's path is input, and opening `\\host\share` from it leaks credentials; `DiskImageOptions::any_recorded_path` opts in (fix round 1, I6) |
 //!
 //! The table is in code order and the registry is asserted to be in the
 //! same order, so each task's range is appended rather than interleaved:
@@ -518,6 +526,26 @@ pub const FORWARDER_CHAIN_TOO_DEEP: &str = "PE0051";
 pub const FORWARDER_TARGET_NOT_FOUND: &str = "PE0052";
 /// `PE0053`.
 pub const APISET_CONTRACT_WITHOUT_HOST: &str = "PE0053";
+// Wave 6 task 8 (dumps: disk images, call stacks, hidden modules): the
+// range PE0070..PE0079 was reserved for it by the wave's controller
+// (task 6b holds PE0060..PE0069), so a union of the two is an append in
+// code order, never a renumbering.
+/// `PE0070`.
+pub const DISK_IMAGE_NOT_FOUND: &str = "PE0070";
+/// `PE0071`.
+pub const DISK_IMAGE_IDENTITY_MISMATCH: &str = "PE0071";
+/// `PE0072`.
+pub const CALL_STACK_STOPPED: &str = "PE0072";
+/// `PE0073`.
+pub const HIDDEN_MODULE: &str = "PE0073";
+/// `PE0074`.
+pub const LDR_LIST_UNREADABLE: &str = "PE0074";
+/// `PE0075`.
+pub const MEMORY_INFO_ABSENT: &str = "PE0075";
+/// `PE0076`.
+pub const MEMORY_INFO_ROW_INCONSISTENT: &str = "PE0076";
+/// `PE0077`.
+pub const RECORDED_PATH_REFUSED: &str = "PE0077";
 // Wave 6 task 6 (type recovery): `PE0040`..`PE0049`, after tasks 5, 3 and
 // 7's ranges above and before task 7's `PE0050`..`PE0053` below. The
 // registry is in code order and gaps are allowed — `PE0032`..`PE0039` and
@@ -774,6 +802,47 @@ pub const REGISTRY: &[CodeEntry] = &[
         code: APISET_CONTRACT_WITHOUT_HOST,
         name: "apiset-contract-without-host",
         severities: &[Severity::Degraded],
+    },
+    // Wave 6 task 8 (PE0070..PE0079).
+    CodeEntry {
+        code: DISK_IMAGE_NOT_FOUND,
+        name: "disk-image-not-found",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: DISK_IMAGE_IDENTITY_MISMATCH,
+        name: "disk-image-identity-mismatch",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: CALL_STACK_STOPPED,
+        name: "call-stack-stopped",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: HIDDEN_MODULE,
+        name: "hidden-module",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: LDR_LIST_UNREADABLE,
+        name: "ldr-list-unreadable",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: MEMORY_INFO_ABSENT,
+        name: "memory-info-absent",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: MEMORY_INFO_ROW_INCONSISTENT,
+        name: "memory-info-row-inconsistent",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: RECORDED_PATH_REFUSED,
+        name: "recorded-path-refused",
+        severities: &[Severity::Note],
     },
 ];
 

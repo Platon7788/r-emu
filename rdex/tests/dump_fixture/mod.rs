@@ -37,6 +37,10 @@
 //!   second, a `MINIDUMP_EXCEPTION_INFORMATION` passed through. One write at
 //!   a time per process, under a lock — see `ONE_WRITER_AT_A_TIME` for the
 //!   measurement that put it there.
+//! - [`write_dump_with_user_streams`]: the same, with `MINIDUMP_USER_STREAM`s
+//!   handed in through `UserStreamParam` (wave 6 task 8: the comment
+//!   streams, which no writer produces on its own; the packing of both
+//!   structures is pinned by `const` assertions beside them).
 //! - [`write_dump_of`]: the same call over *another* process, by handle and
 //!   id — the WOW64 oracle's 64-bit view of its 32-bit child. Same lock:
 //!   `dbghelp` documents every one of its functions as single-threaded,
@@ -279,6 +283,31 @@ mod dumps {
     const _: () =
         assert!(std::mem::offset_of!(MINIDUMP_EXCEPTION_INFORMATION, ClientPointers) == 12);
 
+    /// `MINIDUMP_USER_STREAM`, packed to four like everything in
+    /// `minidumpapiset.h`: the `PVOID Buffer` sits at 8 either way, and the
+    /// structure is 16 bytes.
+    #[repr(C, packed(4))]
+    #[allow(non_camel_case_types, non_snake_case)]
+    pub struct MINIDUMP_USER_STREAM {
+        pub Type: u32,
+        pub BufferSize: u32,
+        pub Buffer: *mut c_void,
+    }
+    const _: () = assert!(std::mem::size_of::<MINIDUMP_USER_STREAM>() == 16);
+
+    /// `MINIDUMP_USER_STREAM_INFORMATION`: under `pshpack4.h` the array
+    /// pointer is at **4**, not 8, and the structure is 12 bytes — the same
+    /// packing trap as [`MINIDUMP_EXCEPTION_INFORMATION`].
+    #[repr(C, packed(4))]
+    #[allow(non_camel_case_types, non_snake_case)]
+    pub struct MINIDUMP_USER_STREAM_INFORMATION {
+        pub UserStreamCount: u32,
+        pub UserStreamArray: *mut MINIDUMP_USER_STREAM,
+    }
+    const _: () = assert!(std::mem::size_of::<MINIDUMP_USER_STREAM_INFORMATION>() == 12);
+    const _: () =
+        assert!(std::mem::offset_of!(MINIDUMP_USER_STREAM_INFORMATION, UserStreamArray) == 4);
+
     /// `MiniDumpCallback`'s `MemoryCallback`, the one type this file answers.
     const MEMORY_CALLBACK: u32 = 5;
 
@@ -481,6 +510,7 @@ mod dumps {
     ///
     /// No exception record: the dump reads as a process that did not crash.
     /// [`write_dump_with_exception`] is the same call with one.
+    #[allow(dead_code)]
     pub fn write_dump(path: &Path, dump_type: u32, ranges: Vec<(u64, u32)>) {
         write_dump_with_exception(path, dump_type, ranges, std::ptr::null_mut());
     }
@@ -501,7 +531,31 @@ mod dumps {
         // SAFETY: a pseudo-handle for this process and its own id; no
         // pointer is derived from either.
         let (process, pid) = unsafe { (win32::GetCurrentProcess(), win32::GetCurrentProcessId()) };
-        write_dump_inner(process, pid, path, dump_type, ranges, exception);
+        write_dump_inner(process, pid, path, dump_type, ranges, exception, &[]);
+    }
+
+    /// [`write_dump`] with `streams` passed as `MiniDumpWriteDump`'s
+    /// `UserStreamParam` — each `(type, bytes)` a `MINIDUMP_USER_STREAM` the
+    /// writer copies into the file as it is (wave 6 task 8: the comment
+    /// streams, which no writer produces on its own).
+    #[allow(dead_code)]
+    pub fn write_dump_with_user_streams(
+        path: &Path,
+        dump_type: u32,
+        ranges: Vec<(u64, u32)>,
+        streams: &[(u32, Vec<u8>)],
+    ) {
+        // SAFETY: as in `write_dump_with_exception`.
+        let (process, pid) = unsafe { (win32::GetCurrentProcess(), win32::GetCurrentProcessId()) };
+        write_dump_inner(
+            process,
+            pid,
+            path,
+            dump_type,
+            ranges,
+            std::ptr::null_mut(),
+            streams,
+        );
     }
 
     /// Write a minidump of **another** process — `process`, a handle with
@@ -526,6 +580,7 @@ mod dumps {
             dump_type,
             Vec::new(),
             std::ptr::null_mut(),
+            &[],
         );
     }
 
@@ -538,6 +593,7 @@ mod dumps {
         dump_type: u32,
         ranges: Vec<(u64, u32)>,
         exception: *mut MINIDUMP_EXCEPTION_INFORMATION,
+        streams: &[(u32, Vec<u8>)],
     ) {
         // SAFETY: `MiniDumpWriteDump`'s signature is the one `MiniDumpWriteDumpFn`
         // declares, taken from `minidumpapiset.h`.
@@ -578,13 +634,32 @@ mod dumps {
                 routine: memory_callback,
                 param: &mut state as *mut OfferedRanges as *mut c_void,
             };
+            // `streams` and the array built over it live on this frame across
+            // the call; the writer only reads them.
+            let mut user_streams: Vec<MINIDUMP_USER_STREAM> = streams
+                .iter()
+                .map(|(kind, bytes)| MINIDUMP_USER_STREAM {
+                    Type: *kind,
+                    BufferSize: bytes.len() as u32,
+                    Buffer: bytes.as_ptr() as *mut c_void,
+                })
+                .collect();
+            let mut user_information = MINIDUMP_USER_STREAM_INFORMATION {
+                UserStreamCount: user_streams.len() as u32,
+                UserStreamArray: user_streams.as_mut_ptr(),
+            };
+            let user_param: *mut c_void = if streams.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                (&mut user_information as *mut MINIDUMP_USER_STREAM_INFORMATION).cast()
+            };
             let ok = write(
                 process,
                 pid,
                 file,
                 dump_type,
                 exception,
-                std::ptr::null_mut(),
+                user_param,
                 &mut callbacks,
             );
             let error = win32::GetLastError();

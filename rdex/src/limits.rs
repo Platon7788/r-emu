@@ -725,6 +725,92 @@ pub const MAX_RTTI_SLOTS_PER_IMAGE: usize = 4_000_000;
 /// sites.
 pub const MAX_DEMANGLED_LEN: usize = 65_536;
 
+// Wave 6 task 8 (dumps: call stacks, hidden modules, disk images, comment
+// and misc-info streams — VectRE items 19, 20, 21, 23).
+
+/// The most frames [`crate::call_stack::call_stack`] walks, whatever the
+/// caller's `max_frames` asks for: 4,096.
+///
+/// A caller's `max_frames` above this is clamped, and the walk that reaches
+/// it ends with [`crate::call_stack::WalkStop::MaxFrames`] naming the
+/// number — it is a stop, never a truncation passed off as the stack's end.
+/// The deepest real stack the oracle walks is a Rust test thread at a few
+/// dozen frames; a recursion that blew an 8 MiB stack with 64-byte frames
+/// would be about 131,000 deep, which is exactly the walk this cap exists
+/// to refuse to materialise in full.
+///
+/// Enforced by `call_stack.rs` (`walk`).
+pub const MAX_CALL_STACK_FRAMES: usize = 4096;
+
+/// How many stack slots a return-address scan reads above the frame it
+/// could not unwind, when the caller asked for a scan at all: 4,096 (32 KiB
+/// of stack at x64's eight bytes a slot).
+///
+/// Only [`crate::call_stack::CallStackOptions::scan`] turns scanning on;
+/// the default walk never scans. Enforced by `call_stack.rs` (`scan`).
+pub const MAX_SCAN_SLOTS: usize = 4096;
+
+/// How many entries a walk of one `PEB.Ldr` list follows before refusing
+/// the list as a loop or a forgery: 4,096.
+///
+/// The plan's figure. A real process has a few hundred modules at most
+/// (this test process has about fifty; a large game client a few hundred),
+/// and a list whose `Flink` chain never returns to its head is a list an
+/// anti-dump routine rewrote or a dump that captured half of it. The walk
+/// also refuses a revisited entry before this, by address.
+///
+/// Enforced by `peb.rs` (`walk_ldr_list`).
+pub const MAX_LDR_ENTRIES: usize = 4096;
+
+/// The longest `UNICODE_STRING` a `LDR_DATA_TABLE_ENTRY` name is read at,
+/// in bytes: 4,096 (2,048 UTF-16 units — `MAX_PATH` is 260, and the
+/// extended-path limit is 32,767 units, which no loader entry this crate has
+/// seen approaches). A longer `Length` is refused naming the entry.
+///
+/// Enforced by `peb.rs` (`read_unicode_string`).
+pub const MAX_LDR_NAME_BYTES: usize = 4096;
+
+/// How many `MZ`/`PE` header candidates a hidden-module sweep collects
+/// before it stops and refuses: 65,536.
+///
+/// A candidate is a page-start `MZ` with `PE\0\0` at its `e_lfanew` that no
+/// listed module covers — counted **before** the executable-allocation
+/// filter, since that filter runs on the collected list. A full dump of
+/// this test process has a handful (the MUI datafile mappings, which the
+/// filter then drops) and a manual-mapping sample a few more. The count is
+/// kept while the sweep runs, and the sweep stops at the 65,537th, so the
+/// list never grows past the ceiling; a dump with more is a dump of
+/// something that sprays headers on purpose, and the refusal says so.
+///
+/// Enforced by `minidump_modules.rs` (`header_sweep`).
+pub const MAX_HIDDEN_MODULE_CANDIDATES: usize = 65_536;
+
+/// The largest `CommentStreamA`/`CommentStreamW` read, in bytes: 1 MiB.
+///
+/// `MiniDumpWriteDump` never writes one on its own; a caller supplies it as
+/// a user stream, and the ones in the wild are a sentence or a log excerpt.
+/// A larger stream is refused naming its size.
+///
+/// Enforced by `minidump_streams.rs` (`parse_comment_stream_a`,
+/// `parse_comment_stream_w`).
+pub const MAX_COMMENT_STREAM_SIZE: usize = 1 << 20;
+
+/// How large a module file [`crate::MinidumpLoader::module_image_from_disk`]
+/// reads off disk before refusing: 1 GiB, the same ceiling
+/// [`MAX_IMAGE_SIZE`] puts on the mapped image — a file is read whole before
+/// `PeImage::load_at` maps it, so the file is the allocation this bounds.
+///
+/// Enforced by `minidump_modules.rs` (`read_candidate`).
+pub const MAX_DISK_IMAGE_FILE_SIZE: u64 = MAX_IMAGE_SIZE;
+
+/// How many `_NT_SYMBOL_PATH` / caller store directories
+/// `module_image_from_disk` consults for one module: 64. A symbol path is a
+/// handful of entries; a longer one is read up to this many, and the rest
+/// are named in the miss diagnostic rather than silently skipped.
+///
+/// Enforced by `minidump_modules.rs` (`store_directories`).
+pub const MAX_SYMBOL_STORES: usize = 64;
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
@@ -893,6 +979,15 @@ mod tests {
             "MAX_HIERARCHY_PATH_STEPS",
             "MAX_RTTI_SLOTS_PER_IMAGE",
             "MAX_DEMANGLED_LEN",
+            // Wave 6 task 8 (dumps).
+            "MAX_CALL_STACK_FRAMES",
+            "MAX_SCAN_SLOTS",
+            "MAX_LDR_ENTRIES",
+            "MAX_LDR_NAME_BYTES",
+            "MAX_HIDDEN_MODULE_CANDIDATES",
+            "MAX_COMMENT_STREAM_SIZE",
+            "MAX_DISK_IMAGE_FILE_SIZE",
+            "MAX_SYMBOL_STORES",
         ] {
             assert!(
                 text.lines().any(|l| declared_max_constant(l) == Some(name)),

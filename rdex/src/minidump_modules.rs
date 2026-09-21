@@ -1,0 +1,1794 @@
+//! What a dump says about its modules beyond the module list — wave 6 task
+//! 8, VectRE items 19, 20 and 21:
+//!
+//! - **Images from disk** ([`MinidumpLoader::module_image_from_disk`]): a
+//!   `MiniDumpNormal` dump captures no module pages (measured on this host: of
+//!   `ntdll.dll` the normal dump `tests/call_stack_host_oracle.rs` writes
+//!   holds only a 256-byte instruction window around each thread parked in
+//!   it), so its `.pdata`, exports and
+//!   code bytes exist only in the file. The file is found at the recorded
+//!   path, then in a caller's symbol stores and `_NT_SYMBOL_PATH`'s local
+//!   ones, **accepted only when its identity is the dump's** —
+//!   `TimeDateStamp` and `SizeOfImage`, and the `RSDS` GUID and age when both
+//!   sides carry one — and mapped at the module's own base with its
+//!   relocations applied. The recorded path is opened only when it is a
+//!   drive-absolute path (a dump is input; a UNC path would open a network
+//!   share). [`DumpWithDiskImages`] is the memory view that falls back to
+//!   those images for the headers and the sections the process cannot have
+//!   written — never for `.data`, `.bss` or the IAT, whose file bytes are not
+//!   the process's.
+//! - **Call stacks** ([`MinidumpLoader::call_stack_of`] and its siblings):
+//!   [`crate::call_stack`] over that view, bounded by the thread's own stack
+//!   descriptor.
+//! - **Hidden modules** ([`MinidumpLoader::hidden_modules`]): five kinds of
+//!   evidence that an image is in the process without being in the list a
+//!   tool reads — see [`HiddenEvidence`].
+//!
+//! # Symbol stores: the key is the image's, not the PDB's
+//!
+//! The consumer's request said "by RSDS GUID in a symbol store". That is the
+//! key of the **PDB**; a symbol store files an **image** under
+//! `<name>/<TimeDateStamp:08X><SizeOfImage:x>/<name>` (`symstore.exe`'s
+//! rule, and the path `symchk` and every debugger ask a server for). So the
+//! store is searched by the image key, and the `RSDS` record is what the
+//! candidate is *checked* against. Only local directories are searched —
+//! the `srv*<cache>*https://…` element contributes its cache, nothing is
+//! fetched (the plan's out-of-scope line). A store entry kept compressed
+//! (`ntdll.dl_`) or as a `file.ptr` redirect is not read: such a store shows
+//! as `PE0070` "no file" for that key, which is true of what was looked at.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+
+use anyhow::{Result, anyhow, bail};
+use minidump::{CodeView, MinidumpMemoryInfoList, MinidumpModule, MinidumpThreadList, Module};
+use remu64::memory::{MemoryRegionMut, MemoryRegionRef, MemoryTrait};
+use remu64::{AccessKind, EmulatorError, Permission};
+
+use crate::call_stack::{CallStackOptions, Frame, UnwindTables, call_stack_with};
+use crate::diagnostics::{
+    DISK_IMAGE_IDENTITY_MISMATCH, DISK_IMAGE_NOT_FOUND, Diagnostics, HIDDEN_MODULE,
+    LDR_LIST_UNREADABLE, MEMORY_INFO_ABSENT, MEMORY_INFO_ROW_INCONSISTENT, RECORDED_PATH_REFUSED,
+    Refusal,
+};
+use crate::limits::{
+    MAX_CALL_STACK_FRAMES, MAX_DISK_IMAGE_FILE_SIZE, MAX_HIDDEN_MODULE_CANDIDATES,
+    MAX_SYMBOL_STORES,
+};
+use crate::minidump_loader::{ExceptionRecord, MinidumpLoader};
+use crate::minidump_memory::MinidumpMemory;
+use crate::pe_debug::{DebugPayload, read_pe_debug_directory};
+use crate::pe_image::{ImageSource, PeImage};
+use crate::peb::{
+    LDR_FLAG_PROCESS_ATTACH_CALLED, LdrEntry, LdrList, ldr_pointer, peb_image_base_address,
+    walk_ldr_list,
+};
+use crate::process_trait::{ModuleHit, ModuleInfo};
+
+// ===========================================================================
+// Images from disk (item 19)
+// ===========================================================================
+
+/// Where [`MinidumpLoader::module_image_from_disk_with`] looks beyond the
+/// path the dump recorded.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DiskImageOptions {
+    /// Local symbol-store directories, searched in order after the recorded
+    /// path, by the image key (see the module docs).
+    pub symbol_stores: Vec<PathBuf>,
+    /// Also search the local directories `_NT_SYMBOL_PATH` names, after
+    /// `symbol_stores`. On by default in
+    /// [`MinidumpLoader::module_image_from_disk`].
+    pub use_nt_symbol_path: bool,
+    /// Open the path the dump recorded **whatever its shape**. Off by
+    /// default: the path comes from the dump, which may come from an
+    /// adversary, and a UNC path (`\\host\share\x.dll`) makes the first
+    /// `metadata` call open an SMB session — leaking the analyst's NTLM
+    /// credentials and announcing the analysis — while a device path
+    /// (`\\.\…`, `\\?\GLOBALROOT\…`) or a relative one names something
+    /// other than a file the dump's machine had. By default only a
+    /// drive-absolute path (`C:\…`, or `\\?\C:\…`) is opened; every other
+    /// shape is refused by name (`PE0077`). The caller's own stores are
+    /// the caller's configuration and are not subject to this.
+    ///
+    /// **The check is by the path's shape, not by where it leads** (review
+    /// N6): a drive-absolute path on a mapped network drive letter, through
+    /// a junction or symbolic link to a UNC target, or naming a legacy DOS
+    /// device under a drive path (`C:\x\COM1.dll` on older Windows) is still
+    /// opened. None of those reaches a host the dump's author chooses the
+    /// way `\\attacker\share` does, but a caller who needs the guarantee
+    /// that nothing off this machine is touched must resolve the path
+    /// (`GetFinalPathNameByHandleW`, the drive type) before handing the
+    /// module in, or copy the images it trusts into a local store.
+    pub allow_any_recorded_path: bool,
+}
+
+impl DiskImageOptions {
+    /// The recorded path, then `_NT_SYMBOL_PATH`.
+    pub fn new() -> Self {
+        DiskImageOptions {
+            symbol_stores: Vec::new(),
+            use_nt_symbol_path: true,
+            allow_any_recorded_path: false,
+        }
+    }
+
+    /// Open the recorded path whatever its shape — see
+    /// [`allow_any_recorded_path`](Self::allow_any_recorded_path).
+    pub fn any_recorded_path(mut self, allow: bool) -> Self {
+        self.allow_any_recorded_path = allow;
+        self
+    }
+
+    /// Add a local store, searched before `_NT_SYMBOL_PATH`.
+    pub fn store(mut self, directory: impl Into<PathBuf>) -> Self {
+        self.symbol_stores.push(directory.into());
+        self
+    }
+
+    /// Whether `_NT_SYMBOL_PATH` is consulted.
+    pub fn nt_symbol_path(mut self, use_it: bool) -> Self {
+        self.use_nt_symbol_path = use_it;
+        self
+    }
+}
+
+/// What the dump recorded about a module, which a file must match to stand
+/// in for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ModuleIdentity {
+    path: String,
+    file_name: String,
+    base: u64,
+    size_of_image: u32,
+    time_date_stamp: u32,
+    /// `RSDS` GUID (file byte order) and age, when the dump carried a
+    /// CodeView record.
+    pdb: Option<([u8; 16], u32)>,
+}
+
+impl ModuleIdentity {
+    fn of(module: &MinidumpModule) -> Self {
+        let path = module.code_file().to_string();
+        let file_name = path
+            .rsplit_once(['/', '\\'])
+            .map_or(path.as_str(), |(_, name)| name)
+            .to_string();
+        let pdb = match &module.codeview_info {
+            Some(CodeView::Pdb70(raw)) => {
+                let guid = &raw.signature;
+                let mut bytes = [0u8; 16];
+                bytes[0..4].copy_from_slice(&guid.data1.to_le_bytes());
+                bytes[4..6].copy_from_slice(&guid.data2.to_le_bytes());
+                bytes[6..8].copy_from_slice(&guid.data3.to_le_bytes());
+                bytes[8..16].copy_from_slice(&guid.data4);
+                Some((bytes, raw.age))
+            }
+            _ => None,
+        };
+        ModuleIdentity {
+            path,
+            file_name,
+            base: module.raw.base_of_image,
+            size_of_image: module.raw.size_of_image,
+            time_date_stamp: module.raw.time_date_stamp,
+            pdb,
+        }
+    }
+
+    /// The symbol-store directory name of the image.
+    fn store_key(&self) -> String {
+        format!("{:08X}{:x}", self.time_date_stamp, self.size_of_image)
+    }
+
+    /// Where to look in the stores, in order: per store the
+    /// flat layout `<store>/<name>/<key>/<name>` and the two-tier
+    /// (`index2.txt`) one, which files under the name's first two
+    /// characters, lowercased.
+    fn candidates(&self, stores: &[PathBuf]) -> Vec<PathBuf> {
+        let mut candidates = Vec::new();
+        let key = self.store_key();
+        let prefix: String = self
+            .file_name
+            .to_ascii_lowercase()
+            .chars()
+            .take(2)
+            .collect();
+        for store in stores {
+            candidates.push(store.join(&self.file_name).join(&key).join(&self.file_name));
+            if prefix.chars().count() == 2 {
+                candidates.push(
+                    store
+                        .join(&prefix)
+                        .join(&self.file_name)
+                        .join(&key)
+                        .join(&self.file_name),
+                );
+            }
+        }
+        candidates
+    }
+
+    /// Why `image` is not this module, or `None` when it is.
+    fn mismatch(&self, image: &PeImage) -> Option<String> {
+        if image.time_date_stamp() != self.time_date_stamp {
+            return Some(format!(
+                "TimeDateStamp {:#010x}, the dump recorded {:#010x}",
+                image.time_date_stamp(),
+                self.time_date_stamp
+            ));
+        }
+        if image.size_of_image() != u64::from(self.size_of_image) {
+            return Some(format!(
+                "SizeOfImage {:#x}, the dump recorded {:#x}",
+                image.size_of_image(),
+                self.size_of_image
+            ));
+        }
+        if let Some((guid, age)) = self.pdb {
+            let file_pdb = read_pe_debug_directory(image).ok().and_then(|entries| {
+                entries.into_iter().find_map(|entry| match entry.payload {
+                    DebugPayload::CodeView(info) => Some((info.guid, info.age)),
+                    _ => None,
+                })
+            });
+            if let Some((file_guid, file_age)) = file_pdb
+                && (file_guid != guid || file_age != age)
+            {
+                return Some(format!(
+                    "RSDS {file_guid:02x?} age {file_age}, the dump recorded {guid:02x?} age {age}"
+                ));
+            }
+        }
+        None
+    }
+}
+
+/// Why the path a dump recorded is not opened by default, or `None` for a
+/// drive-absolute path (`C:\…`, `C:/…`, `\\?\C:\…`) — see
+/// [`DiskImageOptions::allow_any_recorded_path`].
+fn recorded_path_refusal(path: &str) -> Option<&'static str> {
+    fn drive_absolute(path: &str) -> bool {
+        let bytes = path.as_bytes();
+        bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'\\' | b'/')
+    }
+    let normalised = path.replace('/', "\\");
+    if let Some(rest) = normalised.strip_prefix(r"\\?\") {
+        if rest
+            .get(..4)
+            .is_some_and(|head| head.eq_ignore_ascii_case(r"UNC\"))
+        {
+            return Some("a UNC path, which would open a network share");
+        }
+        if drive_absolute(rest) {
+            return None;
+        }
+        return Some("a device path in the Win32 file namespace");
+    }
+    if normalised.starts_with(r"\\.\") {
+        return Some("a device path");
+    }
+    if normalised.starts_with(r"\\") {
+        return Some("a UNC path, which would open a network share");
+    }
+    if normalised.starts_with(r"\??\") {
+        return Some("an NT object-manager path");
+    }
+    if drive_absolute(&normalised) {
+        return None;
+    }
+    Some(
+        "a relative or drive-relative path, which names a file relative to this process, not the dump's machine",
+    )
+}
+
+/// Whether a file name recorded in the dump can be used as a path component
+/// under a symbol store: not empty, not `.` or `..`, no drive or stream
+/// colon. (Separators cannot occur: the name is the last component.)
+fn usable_file_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains(':')
+}
+
+/// The local directories `_NT_SYMBOL_PATH` names: plain elements, the
+/// caches of `srv*`/`symsrv*` elements, and `cache*` elements — every
+/// `*`-separated part that is not a URL or a DLL name. Nothing is fetched.
+fn nt_symbol_path_directories(value: &str) -> Vec<PathBuf> {
+    let mut directories = Vec::new();
+    for element in value.split(';').map(str::trim).filter(|e| !e.is_empty()) {
+        let parts: Vec<&str> = element.split('*').collect();
+        if parts.len() == 1 {
+            directories.push(PathBuf::from(element));
+            continue;
+        }
+        for part in &parts[1..] {
+            let lower = part.to_ascii_lowercase();
+            if part.is_empty() || lower.contains("://") || lower.ends_with(".dll") {
+                continue;
+            }
+            directories.push(PathBuf::from(part));
+        }
+    }
+    directories
+}
+
+/// Read a candidate file, bounded by [`MAX_DISK_IMAGE_FILE_SIZE`]. `None`
+/// for a file that is not there.
+fn read_candidate(path: &Path) -> Result<Option<Vec<u8>>> {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return Ok(None);
+    };
+    if !metadata.is_file() {
+        return Ok(None);
+    }
+    if metadata.len() > MAX_DISK_IMAGE_FILE_SIZE {
+        bail!(
+            "{path:?} is {} bytes, above MAX_DISK_IMAGE_FILE_SIZE ({MAX_DISK_IMAGE_FILE_SIZE})",
+            metadata.len()
+        );
+    }
+    std::fs::read(path)
+        .map(Some)
+        .map_err(|error| anyhow!("reading {path:?}: {error}"))
+}
+
+/// The store directories to search, capped at [`MAX_SYMBOL_STORES`]; the
+/// ones past the cap are returned too, so the miss can name them.
+fn store_directories(options: &DiskImageOptions) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut all = options.symbol_stores.clone();
+    if options.use_nt_symbol_path
+        && let Ok(value) = std::env::var("_NT_SYMBOL_PATH")
+    {
+        all.extend(nt_symbol_path_directories(&value));
+    }
+    let skipped = all.split_off(all.len().min(MAX_SYMBOL_STORES));
+    (all, skipped)
+}
+
+impl MinidumpLoader<'_> {
+    /// The module's image **as the file on disk has it**, mapped at the
+    /// module's own base — VectRE item 19, for the `.pdata`, exports and
+    /// code bytes a `MiniDumpNormal` dump does not carry.
+    ///
+    /// Looked for at the path the dump recorded, then in `_NT_SYMBOL_PATH`'s
+    /// local stores by the image key (see the module docs); accepted only
+    /// when its `TimeDateStamp`, `SizeOfImage` and (when both sides have
+    /// one) `RSDS` GUID and age are the dump's; mapped with
+    /// [`PeImage::load_at`] at `module.base_address`; tagged
+    /// [`ImageSource::Disk`]. `Ok(None)` when no file matches — a dump from
+    /// another machine whose `ntdll.dll` is a different build, say;
+    /// [`module_image_from_disk_with`](Self::module_image_from_disk_with)
+    /// says where it looked and why each file was passed over. `Err` for a
+    /// module this dump does not list, or a matching file the loader
+    /// refuses to map there.
+    pub fn module_image_from_disk(&self, module: &ModuleInfo) -> Result<Option<PeImage>> {
+        self.module_image_from_disk_with(module, &DiskImageOptions::new())
+            .map(|(image, _)| image)
+    }
+
+    /// [`module_image_from_disk`](Self::module_image_from_disk) with the
+    /// search spelled out and its findings returned: a `PE0071` note per
+    /// file passed over for its identity, a `PE0070` when nothing matched.
+    pub fn module_image_from_disk_with(
+        &self,
+        module: &ModuleInfo,
+        options: &DiskImageOptions,
+    ) -> Result<(Option<PeImage>, Diagnostics)> {
+        let record = self
+            .get_modules()
+            .iter()
+            .find(|candidate| candidate.base_address() == module.base_address)
+            .ok_or_else(|| {
+                anyhow!(
+                    "{} at {:#x} is not a module this dump lists, so there is no identity to check a file against",
+                    module.name,
+                    module.base_address
+                )
+            })?;
+        let identity = ModuleIdentity::of(record);
+        let mut diagnostics = Diagnostics::new();
+        let mut looked = Vec::new();
+
+        let (stores, skipped) = store_directories(options);
+        let mut candidates = Vec::new();
+        match recorded_path_refusal(&identity.path) {
+            Some(why) if !options.allow_any_recorded_path => {
+                diagnostics.push(Refusal::note(
+                    identity.file_name.clone(),
+                    format!(
+                        "the path the dump recorded, {:?}, is {why}; it is not opened unless DiskImageOptions::any_recorded_path asks",
+                        identity.path
+                    ),
+                    RECORDED_PATH_REFUSED,
+                ));
+                looked.push(format!("{:?}: refused, {why}", identity.path));
+            }
+            _ => candidates.push(PathBuf::from(&identity.path)),
+        }
+        if usable_file_name(&identity.file_name) {
+            candidates.extend(identity.candidates(&stores));
+        } else if !stores.is_empty() {
+            looked.push(format!(
+                "the stores: the recorded file name {:?} cannot be a path component",
+                identity.file_name
+            ));
+        }
+        for path in candidates {
+            let Some(file) = read_candidate(&path)? else {
+                looked.push(format!("{path:?}: no file"));
+                continue;
+            };
+            // Identity first, at the preferred base: a file that is not the
+            // module must not be relocated, and one that cannot be mapped at
+            // all is not the module either.
+            let probe = match PeImage::load(&file) {
+                Ok(image) => image,
+                Err(error) => {
+                    looked.push(format!(
+                        "{path:?}: not a PE image this loader maps ({error})"
+                    ));
+                    continue;
+                }
+            };
+            if let Some(why) = identity.mismatch(&probe) {
+                diagnostics.push(Refusal::note(
+                    identity.file_name.clone(),
+                    format!(
+                        "{path:?} is not the image the dump recorded at {:#x}: {why}",
+                        identity.base
+                    ),
+                    DISK_IMAGE_IDENTITY_MISMATCH,
+                ));
+                looked.push(format!("{path:?}: {why}"));
+                continue;
+            }
+            let image = PeImage::load_at(&file, identity.base).map_err(|error| {
+                anyhow!(
+                    "{path:?} is the image the dump recorded for {} but cannot be mapped at its base {:#x}: {error:#}",
+                    identity.file_name,
+                    identity.base
+                )
+            })?;
+            return Ok((Some(image.with_source(ImageSource::Disk)), diagnostics));
+        }
+        let skipped = if skipped.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "; {} store directories past MAX_SYMBOL_STORES ({MAX_SYMBOL_STORES}) were not searched: {skipped:?}",
+                skipped.len()
+            )
+        };
+        diagnostics.push(Refusal::degraded(
+            identity.file_name.clone(),
+            format!(
+                "no file on this machine is the image the dump recorded for {} at {:#x} (TimeDateStamp {:#010x}, SizeOfImage {:#x}): {}{skipped}",
+                identity.path,
+                identity.base,
+                identity.time_date_stamp,
+                identity.size_of_image,
+                looked.join("; ")
+            ),
+            DISK_IMAGE_NOT_FOUND,
+        ));
+        Ok((None, diagnostics))
+    }
+
+    /// A memory view of this dump that answers every page the dump did not
+    /// capture inside a listed module out of the module's image on disk —
+    /// [`DumpWithDiskImages`]. The dump's own bytes always win.
+    pub fn memory_with_disk_images(&self) -> DumpWithDiskImages<'_> {
+        DumpWithDiskImages::new(self)
+    }
+}
+
+/// One module's slot in [`DumpWithDiskImages`]: its range and, once asked
+/// for, its image off disk (or the knowledge that there is none).
+struct DiskSlot {
+    info: ModuleInfo,
+    image: OnceLock<Option<Arc<DiskImage>>>,
+}
+
+/// A module's disk image and the ranges of it [`DumpWithDiskImages`] may
+/// answer from: `(start, end, permissions)` VAs, sorted, not overlapping.
+struct DiskImage {
+    image: PeImage,
+    served: Vec<(u64, u64, Permission)>,
+}
+
+/// `IMAGE_SCN_MEM_WRITE`.
+const SECTION_WRITABLE: u32 = 0x8000_0000;
+/// `IMAGE_DIRECTORY_ENTRY_IAT`.
+const IAT_DIRECTORY: usize = 12;
+
+impl DiskImage {
+    /// What the file can honestly stand in for: the headers, and every
+    /// section the process cannot have written — no `IMAGE_SCN_MEM_WRITE`
+    /// — each with its own permissions, minus the import address table,
+    /// which the loader writes whatever section holds it. A writable
+    /// section (`.data`, `.bss`, a writable `.tls`) is process state, and
+    /// the file's initial bytes for it would be a wrong answer that looks
+    /// right; it is left unmapped, as in the dump.
+    ///
+    /// What still reads its on-disk value: a slot the loader writes inside a
+    /// read-only section other than the IAT — the load config's CFG
+    /// check-function pointers are the known case. Those are a handful of
+    /// words; a consumer that needs them reads a full dump.
+    fn new(image: PeImage) -> Self {
+        let base = image.base();
+        let at = |rva: u32| base.checked_add(u64::from(rva));
+        let mut served = Vec::new();
+        if let Some(end) = at(image.size_of_headers()) {
+            served.push((base, end, Permission::READ));
+        }
+        for section in image.sections() {
+            if section.characteristics & SECTION_WRITABLE != 0 {
+                continue;
+            }
+            let (Some(start), Some(end)) = (
+                at(section.rva),
+                section.rva.checked_add(section.mapped_size).and_then(at),
+            ) else {
+                continue;
+            };
+            served.push((
+                start,
+                end,
+                crate::pe_image::characteristics_to_permission(section.characteristics),
+            ));
+        }
+        if let Some((rva, size)) = image.data_directory(IAT_DIRECTORY)
+            && size != 0
+            && let (Some(iat_start), Some(iat_end)) = (at(rva), rva.checked_add(size).and_then(at))
+        {
+            served = served
+                .into_iter()
+                .flat_map(|(start, end, permissions)| {
+                    let mut pieces = Vec::new();
+                    if start < iat_start.min(end) {
+                        pieces.push((start, iat_start.min(end), permissions));
+                    }
+                    if iat_end.max(start) < end {
+                        pieces.push((iat_end.max(start), end, permissions));
+                    }
+                    pieces
+                })
+                .collect();
+        }
+        served.sort_unstable_by_key(|&(start, _, _)| start);
+        DiskImage { image, served }
+    }
+
+    /// The served range holding `addr`.
+    fn range_of(&self, addr: u64) -> Option<(u64, u64, Permission)> {
+        let index = self
+            .served
+            .partition_point(|&(start, _, _)| start <= addr)
+            .checked_sub(1)?;
+        let range = self.served[index];
+        (addr < range.1).then_some(range)
+    }
+}
+
+/// A dump's memory with the modules' disk images behind it.
+///
+/// A read is answered by the dump when the dump captured the address, and
+/// otherwise — inside a listed module, in its headers or a section the
+/// process cannot have written, and outside its IAT — by
+/// [`MinidumpLoader::module_image_from_disk`], loaded on the first read that
+/// needs it and kept, with that section's own permissions. A writable
+/// section the dump did not capture (`.data`, `.bss`) and the IAT stay
+/// unmapped, as in the dump: the file's bytes there are the image before
+/// the process ran, not the process. Outside every module, an uncaptured
+/// address is unmapped too. Read-only: `map`, `unmap` and `protect` are
+/// refused, `find_region_mut` answers `None`.
+///
+/// `Sync`, so a call-stack walk of every thread can share one.
+pub struct DumpWithDiskImages<'l> {
+    loader: &'l MinidumpLoader<'l>,
+    dump: MinidumpMemory<'l>,
+    /// Captured ranges, sorted, `[start, end)`.
+    captured: Vec<(u64, u64)>,
+    /// Modules, sorted by base.
+    modules: Vec<DiskSlot>,
+}
+
+impl<'l> DumpWithDiskImages<'l> {
+    fn new(loader: &'l MinidumpLoader<'_>) -> Self {
+        // Lifetime shortening, no unsafe: `&'l MinidumpLoader<'a>` with
+        // `'a: 'l` coerces to `&'l MinidumpLoader<'l>` because the loader is
+        // covariant in its lifetime.
+        let loader: &'l MinidumpLoader<'l> = loader;
+        let dump = MinidumpMemory::new(loader.get_dump());
+        let mut captured = dump.memory_ranges();
+        captured.sort_unstable();
+        let mut modules: Vec<DiskSlot> = loader
+            .get_modules()
+            .iter()
+            .map(|module| DiskSlot {
+                info: ModuleInfo {
+                    name: module.code_file().to_string(),
+                    base_address: module.base_address(),
+                    size: module.size(),
+                    path: Some(module.code_file().to_string()),
+                },
+                image: OnceLock::new(),
+            })
+            .collect();
+        modules.sort_by_key(|slot| slot.info.base_address);
+        DumpWithDiskImages {
+            loader,
+            dump,
+            captured,
+            modules,
+        }
+    }
+
+    /// The dump's own view, without the fallback.
+    pub fn dump(&self) -> &MinidumpMemory<'l> {
+        &self.dump
+    }
+
+    /// The disk image behind the module at `base`, loading it if no read has
+    /// yet — `None` when the module has none this machine can supply.
+    pub fn disk_image(&self, base: u64) -> Option<&PeImage> {
+        let slot = self.modules.iter().find(|s| s.info.base_address == base)?;
+        self.image_of(slot).map(|disk| &disk.image)
+    }
+
+    fn image_of<'s>(&'s self, slot: &'s DiskSlot) -> Option<&'s DiskImage> {
+        slot.image
+            .get_or_init(|| {
+                self.loader
+                    .module_image_from_disk(&slot.info)
+                    .ok()
+                    .flatten()
+                    .map(|image| Arc::new(DiskImage::new(image)))
+            })
+            .as_deref()
+    }
+
+    /// The module slot containing `addr`.
+    fn slot_of(&self, addr: u64) -> Option<&DiskSlot> {
+        let index = self
+            .modules
+            .partition_point(|slot| slot.info.base_address <= addr)
+            .checked_sub(1)?;
+        let slot = &self.modules[index];
+        let end = slot.info.base_address.checked_add(slot.info.size)?;
+        (addr < end).then_some(slot)
+    }
+
+    /// The first captured range starting above `addr`, so a fallback region
+    /// never covers bytes the dump has.
+    fn next_captured_after(&self, addr: u64) -> u64 {
+        let index = self.captured.partition_point(|&(start, _)| start <= addr);
+        self.captured
+            .get(index)
+            .map_or(u64::MAX, |&(start, _)| start)
+    }
+
+    /// The disk-image region for an uncaptured `addr` inside a served range,
+    /// cut at the range's end and at the next captured range.
+    fn fallback(&self, addr: u64) -> Option<MemoryRegionRef<'_>> {
+        let slot = self.slot_of(addr)?;
+        let disk = self.image_of(slot)?;
+        let (_, range_end, permissions) = disk.range_of(addr)?;
+        let base = disk.image.base();
+        let bytes = disk.image.image();
+        let offset = usize::try_from(addr.checked_sub(base)?).ok()?;
+        if offset >= bytes.len() {
+            return None;
+        }
+        let limit = self.next_captured_after(addr).min(range_end);
+        let end = usize::try_from(limit.checked_sub(base)?)
+            .ok()?
+            .min(bytes.len());
+        if end <= offset {
+            return None;
+        }
+        Some(MemoryRegionRef {
+            address: addr,
+            data: &bytes[offset..end],
+            permissions,
+        })
+    }
+}
+
+impl MemoryTrait for DumpWithDiskImages<'_> {
+    fn find_region(&self, addr: u64) -> Option<MemoryRegionRef<'_>> {
+        self.dump.find_region(addr).or_else(|| self.fallback(addr))
+    }
+
+    fn find_region_mut(&mut self, _addr: u64) -> Option<MemoryRegionMut<'_>> {
+        None
+    }
+
+    fn permissions(&self, addr: u64) -> remu64::Result<Permission> {
+        match self.dump.permissions(addr) {
+            Ok(permissions) => Ok(permissions),
+            Err(error) => match self.fallback(addr) {
+                Some(region) => Ok(region.permissions),
+                None => Err(error),
+            },
+        }
+    }
+
+    fn map(&mut self, _addr: u64, _size: usize, _perms: Permission) -> remu64::Result<()> {
+        Err(EmulatorError::InvalidArgument(
+            "DumpWithDiskImages is a read-only view; nothing can be mapped into it".into(),
+        ))
+    }
+
+    fn unmap(&mut self, _addr: u64, _size: usize) -> remu64::Result<()> {
+        Err(EmulatorError::InvalidArgument(
+            "DumpWithDiskImages is a read-only view; nothing can be unmapped from it".into(),
+        ))
+    }
+
+    fn protect(&mut self, addr: u64, size: usize, _perms: Permission) -> remu64::Result<()> {
+        Err(EmulatorError::PermissionDenied {
+            address: addr,
+            size,
+            kind: AccessKind::Write,
+        })
+    }
+}
+
+// ===========================================================================
+// Call stacks (item 21)
+// ===========================================================================
+
+/// "Where it crashed", in one value: the exception record, the faulting
+/// thread's call stack from the context at the fault, and the module and
+/// function the faulting address is in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub struct CrashSummary {
+    /// The dump's exception record.
+    pub record: ExceptionRecord,
+    /// The faulting thread.
+    pub thread_id: u32,
+    /// Its call stack from the context at the fault; the last frame says why
+    /// the walk ended. Empty only when the walk could not start (a 32-bit
+    /// dump, a thread the list does not have).
+    pub frames: Vec<Frame>,
+    /// The module holding `record.address`.
+    pub faulting_module: Option<ModuleHit>,
+    /// The `RUNTIME_FUNCTION` holding `record.address`, as the first frame
+    /// found it when the first frame is the faulting address.
+    pub faulting_function: Option<(u64, u64)>,
+}
+
+impl MinidumpLoader<'_> {
+    /// The thread's stack as the thread list records it, `[low, high)`:
+    /// the captured stack memory's start and end. `high` is the thread's
+    /// `StackBase` (held to `GetCurrentThreadStackLimits` by
+    /// `tests/call_stack_host_oracle.rs`).
+    pub fn thread_stack_range(&self, thread_id: u32) -> Option<(u64, u64)> {
+        let list = self.get_dump().get_stream::<MinidumpThreadList>().ok()?;
+        let thread = list.get_thread(thread_id)?;
+        let start = thread.raw.stack.start_of_memory_range;
+        let end = start.checked_add(u64::from(thread.raw.stack.memory.data_size))?;
+        Some((start, end))
+    }
+
+    /// The call stack of `thread_id` — VectRE item 21. From the thread's
+    /// context ([`get_thread_context`](Self::get_thread_context), which for
+    /// the faulting thread of a crash dump is the context at the fault),
+    /// through [`memory_with_disk_images`](Self::memory_with_disk_images) so a
+    /// `MiniDumpNormal` dump's modules are unwound from their files, with the
+    /// dump's dynamic function tables, bounded by the thread's stack. Never
+    /// scans; the last frame names why the walk ended. See
+    /// [`crate::call_stack`].
+    pub fn call_stack_of(&self, thread_id: u32, max_frames: usize) -> Result<Vec<Frame>> {
+        self.call_stack_of_with(thread_id, &CallStackOptions::new(max_frames))
+    }
+
+    /// [`call_stack_of`](Self::call_stack_of) under the caller's
+    /// [`CallStackOptions`] — the door for a scan past code nothing
+    /// describes (`options.scan`). The thread's own stack range bounds the
+    /// walk unless `options.stack` names another.
+    pub fn call_stack_of_with(
+        &self,
+        thread_id: u32,
+        options: &CallStackOptions,
+    ) -> Result<Vec<Frame>> {
+        let memory = self.memory_with_disk_images();
+        let tables = UnwindTables::new();
+        self.walk_thread(&memory, &tables, thread_id, options)
+    }
+
+    /// The faulting thread's call stack from the context at the fault, when
+    /// the dump was written for an exception; `Ok(None)` for a dump of a
+    /// running process.
+    pub fn crash_call_stack(&self, max_frames: usize) -> Result<Option<Vec<Frame>>> {
+        let Some(record) = self.exception() else {
+            return Ok(None);
+        };
+        self.call_stack_of(record.thread_id, max_frames).map(Some)
+    }
+
+    /// Every thread's call stack, in the thread list's order, the walks run
+    /// in parallel under the `parallel` feature and sharing one
+    /// [`UnwindTables`] and one memory view. A thread whose walk could not
+    /// start (no context) is left out; every other thread is present with
+    /// its stop on its last frame.
+    pub fn thread_stacks_all(&self, max_frames: usize) -> Vec<(u32, Vec<Frame>)> {
+        let memory = self.memory_with_disk_images();
+        let tables = UnwindTables::new();
+        let ids = self.thread_ids();
+        let walk = |&thread_id: &u32| {
+            self.walk_thread(
+                &memory,
+                &tables,
+                thread_id,
+                &CallStackOptions::new(max_frames),
+            )
+            .ok()
+            .map(|frames| (thread_id, frames))
+        };
+        #[cfg(feature = "parallel")]
+        {
+            use rayon::prelude::*;
+            ids.par_iter().filter_map(walk).collect()
+        }
+        #[cfg(not(feature = "parallel"))]
+        {
+            ids.iter().filter_map(walk).collect()
+        }
+    }
+
+    /// The one call a "where it crashed" view makes: `None` for a dump with
+    /// no exception record. The frames are
+    /// [`crash_call_stack`](Self::crash_call_stack)'s at
+    /// [`MAX_CALL_STACK_FRAMES`], empty when that walk could not start.
+    pub fn crash_summary(&self) -> Option<CrashSummary> {
+        let record = self.exception()?;
+        let frames = self
+            .call_stack_of(record.thread_id, MAX_CALL_STACK_FRAMES)
+            .unwrap_or_default();
+        let faulting_module = self.find_module_for_address(record.address);
+        let faulting_function = frames
+            .first()
+            .filter(|frame| frame.rip == record.address)
+            .and_then(|frame| frame.function);
+        Some(CrashSummary {
+            thread_id: record.thread_id,
+            record,
+            frames,
+            faulting_module,
+            faulting_function,
+        })
+    }
+
+    fn walk_thread(
+        &self,
+        memory: &DumpWithDiskImages<'_>,
+        tables: &UnwindTables,
+        thread_id: u32,
+        options: &CallStackOptions,
+    ) -> Result<Vec<Frame>> {
+        let context = self.get_thread_context(thread_id)?;
+        let dynamic = self.dynamic_function_tables();
+        let stack = options.stack.or_else(|| self.thread_stack_range(thread_id));
+        let options = options.clone().stack(stack);
+        call_stack_with(
+            memory,
+            &|pc| self.find_module_for_address(pc),
+            &context,
+            tables,
+            &dynamic,
+            &options,
+        )
+    }
+}
+
+// ===========================================================================
+// Hidden modules (item 20)
+// ===========================================================================
+
+/// An image in the process that some list does not show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct HiddenModule {
+    /// Where the image (or the region holding it) begins.
+    pub base: u64,
+    /// Its size: `SizeOfImage` where a header or loader entry gave one, the
+    /// region's extent otherwise.
+    pub size: u64,
+    /// What says it is there.
+    pub evidence: HiddenEvidence,
+}
+
+/// The evidence behind a [`HiddenModule`] — evidence, not a verdict: a
+/// module the loader unlinked from one list is what anti-dump code does,
+/// and it is also what a process mid-unload looks like for an instant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum HiddenEvidence {
+    /// In `PEB.Ldr` and not in the dump's module list — the list a dump
+    /// writer took from somewhere other than the loader, or edited.
+    InLdrNotInList {
+        /// `BaseDllName`.
+        name: String,
+    },
+    /// In the dump's module list and in none of the three `Ldr` lists —
+    /// unlinked from all of them (the dump writer still found it, by the
+    /// memory manager's image list).
+    InListNotInLdr {
+        /// The module list's name for it.
+        name: String,
+    },
+    /// In some `Ldr` lists and not in `which` — the unlink an anti-dump
+    /// routine does on the one list a tool walks.
+    UnlinkedFromLdrList {
+        /// The list it is missing from.
+        which: LdrList,
+        /// `BaseDllName`.
+        name: String,
+    },
+    /// A page-aligned `MZ` header with a valid `PE\0\0` at its `e_lfanew`,
+    /// in an allocation with an executable page, that no listed module
+    /// covers — the manual-map shape (`VirtualAlloc` and a copy, no
+    /// `LoadLibrary`).
+    PeHeaderInRegionNotInList {
+        /// `NumberOfSections` of the header found.
+        section_count: u16,
+    },
+    /// A `MEM_IMAGE` allocation (the memory manager mapped an image
+    /// section there) that no listed module covers.
+    ImageRegionNotInList {
+        /// `(allocation base, extent)`.
+        region: (u64, u64),
+        /// `NumberOfSections`, when the header page was captured.
+        section_count: Option<u16>,
+    },
+}
+
+/// `MEM_IMAGE`.
+const MEM_IMAGE: u32 = 0x0100_0000;
+/// `MEM_COMMIT`.
+const MEM_COMMIT: u32 = 0x1000;
+/// `PAGE_EXECUTE` | `_READ` | `_READWRITE` | `_WRITECOPY`.
+const PAGE_EXECUTE_ANY: u32 = 0x10 | 0x20 | 0x40 | 0x80;
+/// The page an image header begins on.
+const PAGE: u64 = 0x1000;
+
+/// `NumberOfSections` and `SizeOfImage` of a PE header at the start of
+/// `page`, or `None` when `page` does not start with `MZ` or its
+/// `e_lfanew` does not name `PE\0\0` inside the page.
+fn pe_header_at(page: &[u8]) -> Option<(u16, u32)> {
+    if page.get(0..2)? != b"MZ" {
+        return None;
+    }
+    let lfanew = u32::from_le_bytes(page.get(0x3c..0x40)?.try_into().ok()?) as usize;
+    if page.get(lfanew..lfanew.checked_add(4)?)? != b"PE\0\0" {
+        return None;
+    }
+    let sections_at = lfanew.checked_add(6)?;
+    let sections = u16::from_le_bytes(
+        page.get(sections_at..sections_at.checked_add(2)?)?
+            .try_into()
+            .ok()?,
+    );
+    // SizeOfImage is at +56 of the optional header in PE32 and PE32+ alike.
+    let size_at = lfanew.checked_add(24 + 56)?;
+    let size_of_image = u32::from_le_bytes(
+        page.get(size_at..size_at.checked_add(4)?)?
+            .try_into()
+            .ok()?,
+    );
+    Some((sections, size_of_image))
+}
+
+impl MinidumpLoader<'_> {
+    /// The PEB, out of the first thread's TEB (`TEB.ProcessEnvironmentBlock`
+    /// at the architecture's offset) in the dump's memory. `Err` when the TEB
+    /// page was not captured (`MiniDumpWithProcessThreadData` brings it).
+    pub fn peb_address(&self) -> Result<u64> {
+        let architecture = self.architecture();
+        let layout = crate::winapi::TebLayout::for_architecture(architecture)?;
+        let teb = self.get_teb_address()?;
+        let memory = MinidumpMemory::new(self.get_dump());
+        let at = layout.peb(teb);
+        let peb = match layout.pointer_bytes() {
+            8 => memory.read_u64(at),
+            _ => memory.read_u32(at).map(u64::from),
+        }
+        .map_err(|error| anyhow!("reading TEB.ProcessEnvironmentBlock at {at:#x}: {error}"))?;
+        if peb == 0 {
+            bail!("TEB.ProcessEnvironmentBlock at {at:#x} is zero");
+        }
+        Ok(peb)
+    }
+
+    /// Images in the process that some list does not show — VectRE item 20.
+    /// Five kinds of evidence ([`HiddenEvidence`]): the dump's module list
+    /// against `PEB.Ldr`, the three `Ldr` lists against each other, a sweep
+    /// of every captured page start for an `MZ`/`PE` header no module
+    /// covers whose own allocation (its `AllocationBase`) has a committed
+    /// executable region, and the `MEM_IMAGE` regions of the memory-info
+    /// list no module covers. Sorted by base.
+    ///
+    /// **Refuses** a dump it cannot check in full: one whose `PEB.Ldr` it
+    /// cannot read (the loader's lists live in `ntdll`'s data and the
+    /// process heap, captured by a full-memory dump, not by
+    /// `MiniDumpNormal`), one with no memory-info list (no allocation,
+    /// protection or type is known for any page), and one with a
+    /// memory-info row it had to leave out of the `MEM_IMAGE` evidence (a
+    /// row that ends past the address space or begins below its own
+    /// allocation). The refusal is the message of the `PE0074` / `PE0075` /
+    /// `PE0076` that [`hidden_modules_with_diagnostics`] reports while going
+    /// on with the evidences it could check.
+    ///
+    /// [`hidden_modules_with_diagnostics`]: Self::hidden_modules_with_diagnostics
+    pub fn hidden_modules(&self) -> Result<Vec<HiddenModule>> {
+        let (found, diagnostics) = self.hidden_modules_with_diagnostics()?;
+        strict(found, &diagnostics)
+    }
+
+    /// [`hidden_modules`](Self::hidden_modules), continuing past an
+    /// unreadable `PEB.Ldr` (`PE0074`) or a missing memory-info list
+    /// (`PE0075`, the header sweep and the `MEM_IMAGE` evidence not run),
+    /// naming each inconsistent memory-info row it left out (`PE0076`), with
+    /// a `PE0073` note per module found. `Err` only for a sweep past
+    /// [`MAX_HIDDEN_MODULE_CANDIDATES`].
+    pub fn hidden_modules_with_diagnostics(&self) -> Result<(Vec<HiddenModule>, Diagnostics)> {
+        let mut diagnostics = Diagnostics::new();
+        let mut found = Vec::new();
+        let listed: Vec<(u64, u64, String)> = self
+            .get_modules()
+            .iter()
+            .map(|module| {
+                let path = module.code_file().to_string();
+                let name = path
+                    .rsplit_once(['/', '\\'])
+                    .map_or(path.as_str(), |(_, name)| name)
+                    .to_string();
+                (module.base_address(), module.size(), name)
+            })
+            .collect();
+        let covered = |address: u64| {
+            listed
+                .iter()
+                .any(|&(base, size, _)| address >= base && address - base < size)
+        };
+        let memory = MinidumpMemory::new(self.get_dump());
+
+        // --- the loader's lists ---
+        match self.ldr_lists(&memory) {
+            Ok((lists, image_base)) => {
+                found.extend(ldr_evidence(&lists, image_base, &listed));
+            }
+            Err(error) => diagnostics.push(Refusal::degraded(
+                "PEB.Ldr",
+                format!(
+                    "the loader's module lists could not be read out of this dump, so the three Ldr evidences (in Ldr and not listed, listed and not in Ldr, unlinked from one list) were not checked: {error:#}"
+                ),
+                LDR_LIST_UNREADABLE,
+            )),
+        }
+
+        // --- the memory manager's view: MEM_IMAGE regions, and the
+        // allocation each header candidate lives in ---
+        let rows: Vec<InfoRow> = match self.get_dump().get_stream::<MinidumpMemoryInfoList>() {
+            Ok(infos) => infos
+                .iter()
+                .map(|info| InfoRow {
+                    base: info.raw.base_address,
+                    allocation_base: info.raw.allocation_base,
+                    size: info.raw.region_size,
+                    state: info.raw.state,
+                    protection: info.raw.protection,
+                    kind: info.raw._type,
+                })
+                .collect(),
+            Err(error) => {
+                // Full result or named refusal: without the memory-info list
+                // there is no allocation, protection or type for any page,
+                // and "every page is executable" (the view's synthetic RWX)
+                // reported ten false manual maps on a clean process (review
+                // I3). Neither evidence is run, and the entry says why.
+                diagnostics.push(memory_info_refusal(&error));
+                return Ok(finish(found, diagnostics));
+            }
+        };
+        let image_allocations = image_allocations(&rows, &mut diagnostics);
+        for &(base, extent) in &image_allocations {
+            if covered(base) {
+                continue;
+            }
+            let mut page = [0u8; PAGE as usize];
+            let section_count = memory
+                .read(base, &mut page)
+                .ok()
+                .and_then(|()| pe_header_at(&page))
+                .map(|(sections, _)| sections);
+            found.push(HiddenModule {
+                base,
+                size: extent,
+                evidence: HiddenEvidence::ImageRegionNotInList {
+                    region: (base, extent),
+                    section_count,
+                },
+            });
+        }
+
+        // --- the header sweep ---
+        for (base, sections, size_of_image) in header_sweep(&memory, &covered)? {
+            let in_an_image_allocation = image_allocations.iter().any(|&(allocation, extent)| {
+                base.checked_sub(allocation)
+                    .is_some_and(|offset| offset < extent)
+            });
+            if in_an_image_allocation || !executable_allocation(&rows, base) {
+                continue;
+            }
+            found.push(HiddenModule {
+                base,
+                size: u64::from(size_of_image),
+                evidence: HiddenEvidence::PeHeaderInRegionNotInList {
+                    section_count: sections,
+                },
+            });
+        }
+
+        Ok(finish(found, diagnostics))
+    }
+
+    /// The three `Ldr` lists, in [`LdrList::ALL`]'s order, and
+    /// `PEB.ImageBaseAddress`.
+    fn ldr_lists(&self, memory: &MinidumpMemory<'_>) -> Result<([Vec<LdrEntry>; 3], u64)> {
+        let architecture = self.architecture();
+        let peb = self.peb_address()?;
+        let ldr = ldr_pointer(memory, peb, architecture)?;
+        let image_base = peb_image_base_address(memory, peb, architecture)?;
+        let [a, b, c] = LdrList::ALL;
+        Ok((
+            [
+                walk_ldr_list(memory, ldr, architecture, a)?,
+                walk_ldr_list(memory, ldr, architecture, b)?,
+                walk_ldr_list(memory, ldr, architecture, c)?,
+            ],
+            image_base,
+        ))
+    }
+}
+
+/// The strict door's rule: every diagnostic that means "an evidence was
+/// not checked in full" is a refusal — `PE0074` (the loader's lists),
+/// `PE0075` (the memory-info list) and `PE0076` (a memory-info row left out
+/// of the `MEM_IMAGE` evidence, review N1). The lenient door keeps them as
+/// diagnostics beside what it found.
+fn strict(found: Vec<HiddenModule>, diagnostics: &Diagnostics) -> Result<Vec<HiddenModule>> {
+    for code in [
+        LDR_LIST_UNREADABLE,
+        MEMORY_INFO_ABSENT,
+        MEMORY_INFO_ROW_INCONSISTENT,
+    ] {
+        if let Some(unchecked) = diagnostics.by_code(code).first() {
+            bail!("{}", unchecked.message);
+        }
+    }
+    Ok(found)
+}
+
+/// The `PE0075` for a memory-info list the dump does not give: absent (the
+/// writer was not asked for it) or present and unreadable, each named as
+/// what it is (review N2). `MinidumpLoader::load` already refuses a
+/// memory-info list that fails to parse, so the second arm is reached only
+/// by a stream that parsed at load and not here — kept so that the cause
+/// is never misreported rather than because a test dump reaches it.
+fn memory_info_refusal(error: &minidump::Error) -> Refusal {
+    let cause = match error {
+        minidump::Error::StreamNotFound => {
+            "the dump has no memory-info list (it was written without MiniDumpWithFullMemoryInfo)"
+                .to_string()
+        }
+        other => format!("the dump's memory-info list is present but cannot be read ({other})"),
+    };
+    Refusal::degraded(
+        "MemoryInfoListStream",
+        format!(
+            "{cause}, so no page's allocation, protection or type is known: the header sweep (PeHeaderInRegionNotInList) and the MEM_IMAGE evidence (ImageRegionNotInList) were not run"
+        ),
+        MEMORY_INFO_ABSENT,
+    )
+}
+
+/// Sort the findings by base and add a `PE0073` note per finding.
+fn finish(
+    mut found: Vec<HiddenModule>,
+    mut diagnostics: Diagnostics,
+) -> (Vec<HiddenModule>, Diagnostics) {
+    found.sort_by_key(|module| module.base);
+    for module in &found {
+        diagnostics.push(Refusal::note(
+            format!("{:#x}", module.base),
+            format!(
+                "an image at {:#x} ({:#x} bytes) that a list does not show: {:?}",
+                module.base, module.size, module.evidence
+            ),
+            HIDDEN_MODULE,
+        ));
+    }
+    (found, diagnostics)
+}
+
+/// The three `Ldr` evidences: the loader's three lists (in
+/// [`LdrList::ALL`]'s order) against each other and against the dump's
+/// module list, `listed` as `(base, size, name)`.
+///
+/// Two kinds of entry are **expected** to be missing from
+/// `InInitializationOrder`, and are not evidence there: the process image
+/// (`image_base`), which the loader never initialises as a DLL, and an
+/// entry whose `Flags` lack [`LDR_FLAG_PROCESS_ATTACH_CALLED`] — one the
+/// loader has not initialised: loaded with `DONT_RESOLVE_DLL_REFERENCES`,
+/// or caught mid-load by the dump (both measured; see the constant). Every
+/// other absence from any list is.
+fn ldr_evidence(
+    lists: &[Vec<LdrEntry>; 3],
+    image_base: u64,
+    listed: &[(u64, u64, String)],
+) -> Vec<HiddenModule> {
+    let mut found = Vec::new();
+    let mut bases: Vec<(u64, u64, String, u32)> = Vec::new();
+    for entries in lists {
+        for entry in entries {
+            if !bases.iter().any(|(base, _, _, _)| *base == entry.base) {
+                bases.push((entry.base, entry.size, entry.name.clone(), entry.flags));
+            }
+        }
+    }
+    for (base, size, name, flags) in &bases {
+        if !listed.iter().any(|(listed_base, _, _)| listed_base == base) {
+            found.push(HiddenModule {
+                base: *base,
+                size: *size,
+                evidence: HiddenEvidence::InLdrNotInList { name: name.clone() },
+            });
+        }
+        let never_initialised = *base == image_base || flags & LDR_FLAG_PROCESS_ATTACH_CALLED == 0;
+        for (which, entries) in LdrList::ALL.iter().zip(lists) {
+            let exempt = *which == LdrList::InInitializationOrder && never_initialised;
+            if !exempt && !entries.iter().any(|entry| entry.base == *base) {
+                found.push(HiddenModule {
+                    base: *base,
+                    size: *size,
+                    evidence: HiddenEvidence::UnlinkedFromLdrList {
+                        which: *which,
+                        name: name.clone(),
+                    },
+                });
+            }
+        }
+    }
+    for (base, size, name) in listed {
+        if !bases.iter().any(|(ldr_base, _, _, _)| ldr_base == base) {
+            found.push(HiddenModule {
+                base: *base,
+                size: *size,
+                evidence: HiddenEvidence::InListNotInLdr { name: name.clone() },
+            });
+        }
+    }
+    found
+}
+
+/// One `MINIDUMP_MEMORY_INFO`, the fields the hidden-module check reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InfoRow {
+    base: u64,
+    allocation_base: u64,
+    size: u64,
+    state: u32,
+    protection: u32,
+    kind: u32,
+}
+
+impl InfoRow {
+    /// `[base, base + size)`, or `None` when the sum overflows.
+    fn end(&self) -> Option<u64> {
+        self.base.checked_add(self.size)
+    }
+}
+
+/// The committed `MEM_IMAGE` allocations, as `(AllocationBase, extent)` —
+/// the extent reaching the end of the allocation's last row. Every sum and
+/// difference is checked: a row whose `BaseAddress + RegionSize` overflows,
+/// or which begins below its own `AllocationBase`, is left out and named
+/// (`PE0076`), never folded in by wrapping (review I4: a wrapped extent near
+/// 2^64 would have hidden every header above that base).
+fn image_allocations(rows: &[InfoRow], diagnostics: &mut Diagnostics) -> Vec<(u64, u64)> {
+    let mut allocations: Vec<(u64, u64)> = Vec::new();
+    for row in rows {
+        if row.kind != MEM_IMAGE || row.state != MEM_COMMIT {
+            continue;
+        }
+        let extent = row
+            .end()
+            .filter(|_| row.base >= row.allocation_base)
+            .and_then(|end| end.checked_sub(row.allocation_base));
+        let Some(extent) = extent else {
+            diagnostics.push(Refusal::degraded(
+                format!("{:#x}", row.base),
+                format!(
+                    "a MEM_IMAGE memory-info row at {:#x} of {:#x} bytes cannot belong to its AllocationBase {:#x} (it ends past the address space or begins below the allocation); the row is left out",
+                    row.base, row.size, row.allocation_base
+                ),
+                MEMORY_INFO_ROW_INCONSISTENT,
+            ));
+            continue;
+        };
+        match allocations
+            .iter_mut()
+            .find(|(base, _)| *base == row.allocation_base)
+        {
+            Some((_, known)) => *known = (*known).max(extent),
+            None => allocations.push((row.allocation_base, extent)),
+        }
+    }
+    allocations
+}
+
+/// Whether the allocation `address` lies in — the `AllocationBase` of the
+/// row that holds it — has a committed executable region. The candidate's
+/// own allocation, not whatever its header's `SizeOfImage` reaches (review
+/// I3: a data-only header whose declared size runs into a neighbouring
+/// allocation's code is not a mapped image).
+fn executable_allocation(rows: &[InfoRow], address: u64) -> bool {
+    let Some(allocation) = rows
+        .iter()
+        .find(|row| row.base <= address && row.end().is_some_and(|end| address < end))
+        .map(|row| row.allocation_base)
+    else {
+        return false;
+    };
+    rows.iter().any(|row| {
+        row.allocation_base == allocation
+            && row.state == MEM_COMMIT
+            && row.protection & PAGE_EXECUTE_ANY != 0
+    })
+}
+
+/// Every page start in the captured regions that holds a PE header **no
+/// listed module covers**, as `(address, NumberOfSections, SizeOfImage)`,
+/// sorted. The regions are swept in parallel under `parallel`.
+///
+/// **Page starts, not every `MZ`** (ruled by the wave's controller): a
+/// module the loader mapped and a manual map both begin an allocation, and
+/// an allocation begins a page; a PE embedded at an arbitrary offset — in a
+/// resource, or a file read into a heap buffer — is not a module in the
+/// process, and finding those is `pe_resources::embedded_images`' job.
+///
+/// Bounded while it runs: the count of uncovered candidates is kept across
+/// the sweep, and the sweep stops and refuses at
+/// [`MAX_HIDDEN_MODULE_CANDIDATES`] + 1, so the list it allocates never
+/// grows past the ceiling.
+fn header_sweep(
+    memory: &MinidumpMemory<'_>,
+    covered: &(dyn Fn(u64) -> bool + Sync),
+) -> Result<Vec<(u64, u16, u32)>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let counted = AtomicUsize::new(0);
+    let regions: Vec<&MemoryRegionRef<'_>> = memory.regions().collect();
+    let sweep = |region: &&MemoryRegionRef<'_>| -> Vec<(u64, u16, u32)> {
+        let mut out = Vec::new();
+        let mut address = region.address.next_multiple_of(PAGE);
+        while let Some(offset) = address
+            .checked_sub(region.address)
+            .and_then(|offset| usize::try_from(offset).ok())
+            .filter(|&offset| offset < region.data.len())
+        {
+            if counted.load(Ordering::Relaxed) > MAX_HIDDEN_MODULE_CANDIDATES {
+                break;
+            }
+            let end = offset.saturating_add(PAGE as usize).min(region.data.len());
+            if let Some((sections, size)) = pe_header_at(&region.data[offset..end])
+                && !covered(address)
+            {
+                if counted.fetch_add(1, Ordering::Relaxed) >= MAX_HIDDEN_MODULE_CANDIDATES {
+                    break;
+                }
+                out.push((address, sections, size));
+            }
+            let Some(next) = address.checked_add(PAGE) else {
+                break;
+            };
+            address = next;
+        }
+        out
+    };
+    #[cfg(feature = "parallel")]
+    let mut found: Vec<(u64, u16, u32)> = {
+        use rayon::prelude::*;
+        regions.par_iter().flat_map_iter(sweep).collect()
+    };
+    #[cfg(not(feature = "parallel"))]
+    let mut found: Vec<(u64, u16, u32)> = regions.iter().flat_map(sweep).collect();
+    if counted.load(Ordering::Relaxed) > MAX_HIDDEN_MODULE_CANDIDATES {
+        bail!(
+            "the header sweep found more than MAX_HIDDEN_MODULE_CANDIDATES ({MAX_HIDDEN_MODULE_CANDIDATES}) page-aligned PE headers that no listed module covers, and stopped; a dump that sprays headers is refused rather than listed"
+        );
+    }
+    found.sort_unstable();
+    Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nt_symbol_path_contributes_its_local_directories_and_nothing_remote() {
+        let directories = nt_symbol_path_directories(
+            r"srv*C:\symbols*https://msdl.microsoft.com/download/symbols; D:\local ;cache*E:\cache;symsrv*symsrv.dll*F:\store*http://x",
+        );
+        assert_eq!(
+            directories,
+            [
+                PathBuf::from(r"C:\symbols"),
+                PathBuf::from(r"D:\local"),
+                PathBuf::from(r"E:\cache"),
+                PathBuf::from(r"F:\store"),
+            ]
+        );
+    }
+
+    fn identity(name: &str, time_date_stamp: u32, size_of_image: u32) -> ModuleIdentity {
+        ModuleIdentity {
+            path: format!(r"C:\Windows\System32\{name}"),
+            file_name: name.to_string(),
+            base: 0x7ff0_0000_0000,
+            size_of_image,
+            time_date_stamp,
+            pdb: None,
+        }
+    }
+
+    /// The image key is `symstore`'s: the stamp as eight upper-case hex
+    /// digits, the size in lower-case hex without padding; both layouts, and
+    /// a non-ASCII name does not split a character for the two-tier prefix.
+    #[test]
+    fn the_store_candidates_are_the_image_key_in_both_layouts() {
+        let stores = [PathBuf::from("S")];
+        let candidates = identity("ntdll.dll", 0x0a1b_2c3d, 0x1f_6000).candidates(&stores);
+        assert_eq!(
+            candidates,
+            [
+                PathBuf::from("S")
+                    .join("ntdll.dll")
+                    .join("0A1B2C3D1f6000")
+                    .join("ntdll.dll"),
+                PathBuf::from("S")
+                    .join("nt")
+                    .join("ntdll.dll")
+                    .join("0A1B2C3D1f6000")
+                    .join("ntdll.dll"),
+            ]
+        );
+        let wide = identity("\u{44f}\u{434}\u{440}\u{43e}.dll", 1, 2).candidates(&stores);
+        assert_eq!(wide.len(), 2);
+    }
+
+    fn entry(base: u64, name: &str) -> LdrEntry {
+        LdrEntry {
+            entry: base + 0x10,
+            base,
+            size: 0x1000,
+            name: name.to_string(),
+            full_name: format!(r"C:\{name}"),
+            flags: 0x0028_a2cc,
+        }
+    }
+
+    /// Each `Ldr` evidence, on lists built to show it: the exe (base 1)
+    /// absent from `InInitializationOrder` and nothing said; `b.dll`
+    /// unlinked from `InMemoryOrder`; `c.dll` in the loader's lists and not
+    /// the dump's; `d.dll` in the dump's list and none of the loader's.
+    #[test]
+    fn each_ldr_evidence_is_named_and_the_process_image_is_exempt_from_init_order() {
+        let exe = entry(0x1000, "a.exe");
+        let b = entry(0x2000, "b.dll");
+        let c = entry(0x3000, "c.dll");
+        let lists = [
+            vec![exe.clone(), b.clone(), c.clone()],
+            vec![exe.clone(), c.clone()],
+            vec![b.clone(), c.clone()],
+        ];
+        let listed = vec![
+            (0x1000, 0x1000, "a.exe".to_string()),
+            (0x2000, 0x1000, "b.dll".to_string()),
+            (0x4000, 0x1000, "d.dll".to_string()),
+        ];
+        let found = ldr_evidence(&lists, 0x1000, &listed);
+        assert_eq!(
+            found,
+            [
+                HiddenModule {
+                    base: 0x2000,
+                    size: 0x1000,
+                    evidence: HiddenEvidence::UnlinkedFromLdrList {
+                        which: LdrList::InMemoryOrder,
+                        name: "b.dll".into(),
+                    },
+                },
+                HiddenModule {
+                    base: 0x3000,
+                    size: 0x1000,
+                    evidence: HiddenEvidence::InLdrNotInList {
+                        name: "c.dll".into()
+                    },
+                },
+                HiddenModule {
+                    base: 0x4000,
+                    size: 0x1000,
+                    evidence: HiddenEvidence::InListNotInLdr {
+                        name: "d.dll".into()
+                    },
+                },
+            ]
+        );
+    }
+
+    /// A page is a header only with `PE\0\0` at its `e_lfanew`.
+    #[test]
+    fn a_page_is_a_header_only_with_the_pe_signature_where_e_lfanew_says() {
+        let mut page = vec![0u8; 0x1000];
+        page[0..2].copy_from_slice(b"MZ");
+        page[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        assert_eq!(pe_header_at(&page), None, "MZ alone");
+        page[0x80..0x84].copy_from_slice(b"PE\0\0");
+        page[0x86..0x88].copy_from_slice(&3u16.to_le_bytes());
+        page[0x80 + 24 + 56..0x80 + 24 + 60].copy_from_slice(&0x5000u32.to_le_bytes());
+        assert_eq!(pe_header_at(&page), Some((3, 0x5000)));
+        page[0x3c..0x40].copy_from_slice(&0x2000u32.to_le_bytes());
+        assert_eq!(pe_header_at(&page), None, "e_lfanew past the page");
+    }
+
+    /// A file whose stamp or size is not the module's is not the module —
+    /// held on this test binary's own image, a PE on Windows (the only host
+    /// the case is compiled for; review N3: it used to return silently).
+    #[cfg(windows)]
+    #[test]
+    fn a_file_with_another_stamp_or_size_is_not_the_module() {
+        let file = std::fs::read(std::env::current_exe().expect("the test binary's path"))
+            .expect("the test binary is readable");
+        let image = PeImage::load(&file).expect("the test binary is a PE this loader maps");
+        let stamp = image.time_date_stamp();
+        let size = image.size_of_image() as u32;
+        assert_eq!(identity("x.exe", stamp, size).mismatch(&image), None);
+        assert!(
+            identity("x.exe", stamp ^ 1, size)
+                .mismatch(&image)
+                .is_some_and(|why| why.contains("TimeDateStamp"))
+        );
+        assert!(
+            identity("x.exe", stamp, size + 0x1000)
+                .mismatch(&image)
+                .is_some_and(|why| why.contains("SizeOfImage"))
+        );
+    }
+
+    /// M1: the RSDS record is compared too — a GUID one byte off, or the
+    /// same GUID at another age, is another build. Held on this test
+    /// binary's own CodeView record, a PE only on Windows — the only host
+    /// the case is compiled for (review N3: it used to return silently
+    /// where the binary could not be read or loaded).
+    #[cfg(windows)]
+    #[test]
+    fn a_file_with_another_rsds_guid_or_age_is_not_the_module() {
+        let file = std::fs::read(std::env::current_exe().expect("the test binary's path"))
+            .expect("the test binary is readable");
+        let image = PeImage::load(&file).expect("the test binary is a PE this loader maps");
+        let (guid, age) = read_pe_debug_directory(&image)
+            .expect("the test binary's debug directory")
+            .into_iter()
+            .find_map(|entry| match entry.payload {
+                DebugPayload::CodeView(info) => Some((info.guid, info.age)),
+                _ => None,
+            })
+            .expect("rustc links an RSDS record into the test binary");
+        let mut module = identity(
+            "x.exe",
+            image.time_date_stamp(),
+            image.size_of_image() as u32,
+        );
+        module.pdb = Some((guid, age));
+        assert_eq!(module.mismatch(&image), None);
+        let mut flipped = guid;
+        flipped[5] ^= 0x01;
+        module.pdb = Some((flipped, age));
+        assert!(
+            module
+                .mismatch(&image)
+                .is_some_and(|why| why.contains("RSDS"))
+        );
+        module.pdb = Some((guid, age.wrapping_add(1)));
+        assert!(
+            module
+                .mismatch(&image)
+                .is_some_and(|why| why.contains("RSDS"))
+        );
+    }
+
+    /// I6: every shape a dump could record that is not a drive-absolute
+    /// path is refused by name; the drive-absolute ones are opened.
+    #[test]
+    fn a_recorded_path_is_opened_only_when_it_is_drive_absolute() {
+        for path in [
+            r"C:\Windows\System32\ntdll.dll",
+            "C:/Windows/System32/ntdll.dll",
+            r"\\?\C:\Windows\System32\ntdll.dll",
+        ] {
+            assert_eq!(recorded_path_refusal(path), None, "{path}");
+        }
+        for (path, why) in [
+            (r"\\attacker\share\ntdll.dll", "UNC"),
+            ("//attacker/share/ntdll.dll", "UNC"),
+            (r"\\?\UNC\attacker\share\ntdll.dll", "UNC"),
+            (r"\\.\PhysicalDrive0", "device"),
+            (r"\\?\GLOBALROOT\Device\HarddiskVolume1\x.dll", "device"),
+            (r"\??\C:\x.dll", "NT object-manager"),
+            (r"ntdll.dll", "relative"),
+            (r"..\..\x.dll", "relative"),
+            (r"C:x.dll", "relative"),
+            (r"\Windows\x.dll", "relative"),
+        ] {
+            let refusal = recorded_path_refusal(path).unwrap_or_else(|| panic!("{path} opened"));
+            assert!(refusal.contains(why), "{path}: {refusal}");
+        }
+        for name in ["", ".", "..", "x.dll:stream", "C:"] {
+            assert!(!usable_file_name(name), "{name:?}");
+        }
+        assert!(usable_file_name("ntdll.dll"));
+    }
+
+    fn row(base: u64, allocation_base: u64, size: u64, protection: u32, kind: u32) -> InfoRow {
+        InfoRow {
+            base,
+            allocation_base,
+            size,
+            state: MEM_COMMIT,
+            protection,
+            kind,
+        }
+    }
+
+    /// N1: the strict door refuses a result from which a memory-info row
+    /// was left out (`PE0076`), as it does for `PE0074` and `PE0075`; the
+    /// same findings with no such diagnostic pass through unchanged.
+    #[test]
+    fn an_inconsistent_memory_info_row_refuses_the_strict_door_and_not_the_lenient_one() {
+        // Review N1: the lenient door's diagnostics, as a dump with one
+        // row that cannot belong to its allocation produces them.
+        let rows = [row(0x0f_0000, 0x10_0000, 0x1000, 0x02, MEM_IMAGE)];
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(image_allocations(&rows, &mut diagnostics), []);
+        let found = vec![HiddenModule {
+            base: 0x20_0000,
+            size: 0x1000,
+            evidence: HiddenEvidence::PeHeaderInRegionNotInList { section_count: 3 },
+        }];
+        let error = strict(found.clone(), &diagnostics)
+            .expect_err("the strict door must refuse a result with a row left out")
+            .to_string();
+        assert!(
+            error.contains("cannot belong to its AllocationBase"),
+            "{error}"
+        );
+        assert_eq!(strict(found.clone(), &Diagnostics::new()).unwrap(), found);
+    }
+
+    /// Review N2: the `PE0075` names its cause — absent, or present and not
+    /// readable — and never says "written without" for the second.
+    #[test]
+    fn the_memory_info_refusal_names_absent_apart_from_unreadable() {
+        let absent = memory_info_refusal(&minidump::Error::StreamNotFound);
+        assert_eq!(absent.code, MEMORY_INFO_ABSENT);
+        assert!(
+            absent
+                .message
+                .contains("written without MiniDumpWithFullMemoryInfo")
+        );
+        let unreadable = memory_info_refusal(&minidump::Error::StreamReadFailure);
+        assert_eq!(unreadable.code, MEMORY_INFO_ABSENT);
+        assert!(
+            unreadable.message.contains("present but cannot be read"),
+            "{}",
+            unreadable.message
+        );
+        assert!(!unreadable.message.contains("written without"));
+    }
+
+    /// I4: a row that ends below its allocation, or past the address space,
+    /// is named and left out — never an extent made by wrapping.
+    #[test]
+    fn an_inconsistent_memory_info_row_is_named_and_left_out() {
+        let rows = [
+            row(0x10_0000, 0x10_0000, 0x1000, 0x02, MEM_IMAGE),
+            row(0x10_1000, 0x10_0000, 0x3000, 0x20, MEM_IMAGE),
+            // Same allocation, but begins below it: the wrap of review I4.
+            row(0x0f_0000, 0x10_0000, 0x1000, 0x02, MEM_IMAGE),
+            row(u64::MAX - 0xfff, 0x20_0000, 0x2000, 0x02, MEM_IMAGE),
+        ];
+        let mut diagnostics = Diagnostics::new();
+        let allocations = image_allocations(&rows, &mut diagnostics);
+        assert_eq!(allocations, [(0x10_0000, 0x4000)]);
+        assert_eq!(diagnostics.by_code(MEMORY_INFO_ROW_INCONSISTENT).len(), 2);
+    }
+
+    /// I3: the allocation that counts is the candidate's own, by
+    /// `AllocationBase` — a neighbour's code does not make a data-only header
+    /// a mapped image, however far its `SizeOfImage` claims to reach.
+    #[test]
+    fn only_the_candidates_own_allocation_can_make_it_executable() {
+        const PRIVATE: u32 = 0x2_0000;
+        let rows = [
+            // A: a data-only header, RW.
+            row(0x10_0000, 0x10_0000, 0x1_0000, 0x04, PRIVATE),
+            // B: the next allocation, RX.
+            row(0x11_0000, 0x11_0000, 0x1_0000, 0x20, PRIVATE),
+            // C: header page read-only, code page RX, one allocation.
+            row(0x20_0000, 0x20_0000, 0x1000, 0x02, PRIVATE),
+            row(0x20_1000, 0x20_0000, 0x1000, 0x20, PRIVATE),
+        ];
+        assert!(!executable_allocation(&rows, 0x10_0000));
+        assert!(executable_allocation(&rows, 0x11_0000));
+        assert!(executable_allocation(&rows, 0x20_0000));
+        assert!(!executable_allocation(&rows, 0x30_0000), "in no row");
+    }
+
+    /// I2 and N5: an image the loader has not initialised — `Flags`
+    /// without `LDR_FLAG_PROCESS_ATTACH_CALLED` — is in `InLoadOrder` and
+    /// `InMemoryOrder` and not in `InInitializationOrder`, and that is not an
+    /// unlink. Two measured shapes: a `DONT_RESOLVE_DLL_REFERENCES` load
+    /// (`0x0020a2c0`) and a module caught mid-load (`0x0020a2c4`, `ImageDll`
+    /// set). The same absence with the bit set (`0x0028a2cc`) is.
+    #[test]
+    fn a_module_the_loader_never_initialised_is_not_unlinked_from_init_order() {
+        let exe = entry(0x1000, "a.exe");
+        let mut dont_resolve = entry(0x2000, "msimg32.dll");
+        dont_resolve.flags = 0x0020_a2c0;
+        let unlinked = entry(0x3000, "b.dll");
+        let mut mid_load = entry(0x4000, "version.dll");
+        mid_load.flags = 0x0020_a2c4;
+        let lists = [
+            vec![
+                exe.clone(),
+                dont_resolve.clone(),
+                unlinked.clone(),
+                mid_load.clone(),
+            ],
+            vec![
+                exe.clone(),
+                dont_resolve.clone(),
+                unlinked.clone(),
+                mid_load.clone(),
+            ],
+            vec![],
+        ];
+        let listed = vec![
+            (0x1000, 0x1000, "a.exe".to_string()),
+            (0x2000, 0x1000, "msimg32.dll".to_string()),
+            (0x3000, 0x1000, "b.dll".to_string()),
+            (0x4000, 0x1000, "version.dll".to_string()),
+        ];
+        assert_eq!(
+            ldr_evidence(&lists, 0x1000, &listed),
+            [HiddenModule {
+                base: 0x3000,
+                size: 0x1000,
+                evidence: HiddenEvidence::UnlinkedFromLdrList {
+                    which: LdrList::InInitializationOrder,
+                    name: "b.dll".into(),
+                },
+            }]
+        );
+    }
+}

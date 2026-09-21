@@ -17,7 +17,8 @@
 
 use crate::minidump_memory::MinidumpMemory;
 use crate::minidump_streams::{
-    ProcessVmCounters, SystemMemoryInfo, parse_function_table_stream, parse_process_vm_counters,
+    MiscInfo, ProcessVmCounters, SystemMemoryInfo, parse_comment_stream_a, parse_comment_stream_w,
+    parse_function_table_stream, parse_misc_info, parse_process_vm_counters,
     parse_system_memory_info,
 };
 use crate::process_trait::{
@@ -145,6 +146,7 @@ pub enum Wow64View {
 /// Compared with the process that wrote the dump by
 /// `tests/minidump_exception_host_oracle.rs`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ExceptionRecord {
     /// The thread the exception was raised on — `MINIDUMP_EXCEPTION_STREAM::ThreadId`.
     pub thread_id: u32,
@@ -262,9 +264,7 @@ fn architecture_of(dump: &MmapMinidump) -> Result<ProcessArchitecture> {
     let system_info =
         stream_or_absent::<MinidumpSystemInfo>(dump, "system info")?.ok_or_else(|| {
             anyhow!(
-                "minidump has no system-info stream, so it does not say which architecture the \
-                 process ran as; refusing to guess, because the guess decides the decoder's \
-                 bitness and every synthetic address in the run"
+                "minidump has no system-info stream, so it does not say which architecture the process ran as; refusing to guess, because the guess decides the decoder's bitness and every synthetic address in the run"
             )
         })?;
 
@@ -294,8 +294,7 @@ fn architecture_from_raw(raw: u16) -> Result<ProcessArchitecture> {
         Ok(ProcessArchitecture::Arm64)
     } else {
         bail!(
-            "minidump's system-info stream reports processor architecture {raw}, which is not \
-             one this crate has a name for; rdex emulates x86 ({}) and x86-64 ({})",
+            "minidump's system-info stream reports processor architecture {raw}, which is not one this crate has a name for; rdex emulates x86 ({}) and x86-64 ({})",
             Pa::PROCESSOR_ARCHITECTURE_INTEL as u16,
             Pa::PROCESSOR_ARCHITECTURE_AMD64 as u16
         )
@@ -322,8 +321,7 @@ fn stream_or_absent<'a, S: minidump::MinidumpStream<'a>>(
         Ok(stream) => Ok(Some(stream)),
         Err(minidump::Error::StreamNotFound) => Ok(None),
         Err(error) => bail!(
-            "minidump's {what} stream is present but could not be read ({error}); refusing \
-             to report a dump whose {what} would silently be empty"
+            "minidump's {what} stream is present but could not be read ({error}); refusing to report a dump whose {what} would silently be empty"
         ),
     }
 }
@@ -357,8 +355,7 @@ fn check_streams_are_within_the_file(
         let end = u64::from(directory.location.rva) + size;
         if end > file_size {
             bail!(
-                "minidump {path:?} is truncated: its stream directory declares stream type \
-                 {} ending at byte {end}, but the file is {file_size} bytes",
+                "minidump {path:?} is truncated: its stream directory declares stream type {} ending at byte {end}, but the file is {file_size} bytes",
                 directory.stream_type
             );
         }
@@ -503,6 +500,13 @@ impl<'a> MinidumpLoader<'a> {
         self.wow64_view
     }
 
+    /// What the system-info stream said, read at load — the inherent twin
+    /// of [`ProcessTrait::get_architecture`], which is implemented only for a
+    /// `'static` loader.
+    pub(crate) fn architecture(&self) -> ProcessArchitecture {
+        self.architecture
+    }
+
     fn from_handle(
         handle: DumpHandle<'a>,
         allow_native_view_of_wow64: bool,
@@ -540,14 +544,7 @@ impl<'a> MinidumpLoader<'a> {
         let wow64_view = wow64_view_of(&modules, architecture);
         if wow64_view == Wow64View::NativeOfWow64 && !allow_native_view_of_wow64 {
             bail!(
-                "this is a dump of a WoW64 (32-bit) process taken by a 64-bit writer: its \
-                 system-info stream reports x86-64, its thread contexts are the 64-bit frame \
-                 inside wow64cpu.dll rather than the 32-bit register file, and its module list \
-                 holds both worlds with the image itself listed twice. rdex presents the 32-bit \
-                 view of a WoW64 process, and this file contains no 32-bit view to present. \
-                 Re-take the dump with the 32-bit writer under SysWOW64 and every thread will \
-                 carry a CONTEXT_X86, or call MinidumpLoader::load_native_view_of_wow64 to read \
-                 these bytes as the x86-64 process they literally describe"
+                "this is a dump of a WoW64 (32-bit) process taken by a 64-bit writer: its system-info stream reports x86-64, its thread contexts are the 64-bit frame inside wow64cpu.dll rather than the 32-bit register file, and its module list holds both worlds with the image itself listed twice. rdex presents the 32-bit view of a WoW64 process, and this file contains no 32-bit view to present. Re-take the dump with the 32-bit writer under SysWOW64 and every thread will carry a CONTEXT_X86, or call MinidumpLoader::load_native_view_of_wow64 to read these bytes as the x86-64 process they literally describe"
             );
         }
 
@@ -874,6 +871,63 @@ impl<'a> MinidumpLoader<'a> {
         parse_process_vm_counters(bytes).ok()
     }
 
+    /// The process facts the writer put in the header — `MiscInfoStream`
+    /// (15): the process id, its creation time and CPU times (in seconds,
+    /// not `FILETIME`s — see [`MiscInfo`]), the processor's clock, and
+    /// from `MINIDUMP_MISC_INFO_3` on the integrity level, the DEP flags and
+    /// whether the process was protected. Read by [`parse_misc_info`],
+    /// which honours `Flags1` field by field: a value whose bit the writer
+    /// cleared is `None`, not the zero that sits in its slot. Written by
+    /// every `dbghelp` this project has measured (3/3 census fixtures,
+    /// `MiniDumpNormal` included).
+    ///
+    /// `None` means absent *or unreadable*; auxiliary, as the rest of this
+    /// group. [`parse_misc_info`] says why, for a caller that wants it.
+    ///
+    /// Compared with the process that wrote the dump by
+    /// `tests/minidump_streams_host_oracle.rs`: the process id against
+    /// `GetCurrentProcessId`, the times bracketed by two `GetProcessTimes`
+    /// reads (wave 6 task 8, VectRE item 23).
+    pub fn misc_info(&self) -> Option<MiscInfo> {
+        // Absent or unreadable both read as `None`; see the doc.
+        let bytes = self
+            .dump
+            .get()
+            .get_raw_stream(MINIDUMP_STREAM_TYPE::MiscInfoStream as u32)
+            .ok()?;
+        parse_misc_info(bytes).ok()
+    }
+
+    /// The two comment streams a writer's caller may attach —
+    /// `(CommentStreamA (10), CommentStreamW (11))`. For each: `None` when
+    /// the stream is absent, `Some(Ok(text))` when it reads, and
+    /// **`Some(Err(why))` when it is present and not text this crate can
+    /// name** (review M8: a CP1252 comment with one non-ASCII byte used to
+    /// vanish as `None`, the same answer as no comment at all). The rest of
+    /// the dump never depends on either. `MiniDumpWriteDump` never writes either on its
+    /// own; they arrive as `MINIDUMP_USER_STREAM`s through `UserStreamParam`
+    /// (a crash reporter's "what the user was doing"). The ANSI one must be
+    /// UTF-8 — the code page it was written in is not recorded, and a guess
+    /// is not a reading — and both are cut at their first NUL. Read by
+    /// [`parse_comment_stream_a`] / [`parse_comment_stream_w`], which say
+    /// why they refused (wave 6 task 8, VectRE item 23).
+    pub fn comments(&self) -> (Option<Result<String>>, Option<Result<String>>) {
+        let dump = self.dump.get();
+        let read = |kind: MINIDUMP_STREAM_TYPE, parse: fn(&[u8]) -> Result<String>| match dump
+            .get_raw_stream(kind as u32)
+        {
+            Ok(bytes) => Some(parse(bytes)),
+            Err(minidump::Error::StreamNotFound) => None,
+            Err(error) => Some(Err(anyhow!(
+                "the {kind:?} stream is in the directory but cannot be read: {error}"
+            ))),
+        };
+        (
+            read(MINIDUMP_STREAM_TYPE::CommentStreamA, parse_comment_stream_a),
+            read(MINIDUMP_STREAM_TYPE::CommentStreamW, parse_comment_stream_w),
+        )
+    }
+
     /// The mapping this loader reads from, borrowed for as long as the loader
     /// is borrowed.
     ///
@@ -1066,8 +1120,7 @@ impl<'a> MinidumpLoader<'a> {
             .get_stream::<MinidumpSystemInfo>()
             .map_err(|e| {
                 anyhow!(
-                    "minidump has no system-info stream, so its thread contexts cannot be \
-                 parsed (the CONTEXT flavour is not self-describing): {e}"
+                    "minidump has no system-info stream, so its thread contexts cannot be parsed (the CONTEXT flavour is not self-describing): {e}"
                 )
             })?;
 
@@ -1084,9 +1137,7 @@ impl<'a> MinidumpLoader<'a> {
             ProcessArchitecture::X64 | ProcessArchitecture::X86
         ) {
             bail!(
-                "minidump is of a {:?} process (processor_architecture = {}), and rdex executes \
-                 x86 and x86-64 only; recovering its register file would produce a thread this \
-                 emulator cannot step",
+                "minidump is of a {:?} process (processor_architecture = {}), and rdex executes x86 and x86-64 only; recovering its register file would produce a thread this emulator cannot step",
                 self.architecture,
                 system_info.raw.processor_architecture
             );

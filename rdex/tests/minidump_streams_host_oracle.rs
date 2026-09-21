@@ -153,7 +153,7 @@ mod oracle {
     use super::REQUIRE_MINIDUMP_STREAMS_ORACLE;
     use super::dump_fixture::{
         self, Handle, MINIDUMP_NORMAL, MINIDUMP_WITH_THREAD_INFO, MINIDUMP_WITH_UNLOADED_MODULES,
-        wide, write_dump,
+        wide, write_dump, write_dump_with_user_streams,
     };
 
     // =======================================================================
@@ -289,6 +289,14 @@ mod oracle {
                 kernel: *mut FileTime,
                 user: *mut FileTime,
             ) -> i32;
+            pub fn GetProcessTimes(
+                process: Handle,
+                creation: *mut FileTime,
+                exit: *mut FileTime,
+                kernel: *mut FileTime,
+                user: *mut FileTime,
+            ) -> i32;
+            pub fn GetCurrentProcessId() -> u32;
             pub fn GetProcessAffinityMask(
                 process: Handle,
                 process_mask: *mut u64,
@@ -406,6 +414,9 @@ mod oracle {
     struct HostReads {
         /// `GetThreadTimes` of this thread: creation, exit, kernel, user.
         thread_times: [u64; 4],
+        /// `GetProcessTimes` of this process: creation, exit, kernel, user
+        /// (wave 6 task 8, the misc-info comparison).
+        process_times: [u64; 4],
         memory_status: win32::MemoryStatusEx,
         process_memory: win32::ProcessMemoryCountersEx,
     }
@@ -505,10 +516,13 @@ mod oracle {
             let directory = dump_fixture::dump_directory("rdex-minidump-streams-oracle-");
             let dump = directory.join("streams.dmp");
             let before = host_reads();
-            write_dump(
+            // The two comment streams ride along as user streams (wave 6 task
+            // 8): no writer produces them on its own.
+            write_dump_with_user_streams(
                 &dump,
                 MINIDUMP_NORMAL | MINIDUMP_WITH_UNLOADED_MODULES | MINIDUMP_WITH_THREAD_INFO,
                 vec![(table_page, 0x1000)],
+                &comment_streams(),
             );
             let after = host_reads();
             // And one with no flag at all, for the measurement of which flag
@@ -774,6 +788,7 @@ mod oracle {
     /// go so a "before" and an "after" are each one moment.
     fn host_reads() -> HostReads {
         let mut times = [win32::FileTime::default(); 4];
+        let mut process_times = [win32::FileTime::default(); 4];
         let mut memory_status = win32::MemoryStatusEx {
             length: std::mem::size_of::<win32::MemoryStatusEx>() as u32,
             ..Default::default()
@@ -790,6 +805,12 @@ mod oracle {
                 win32::GetThreadTimes(win32::GetCurrentThread(), creation, exit, kernel, user),
                 0,
                 "GetThreadTimes failed"
+            );
+            let [creation, exit, kernel, user] = &mut process_times;
+            assert_ne!(
+                win32::GetProcessTimes(win32::GetCurrentProcess(), creation, exit, kernel, user),
+                0,
+                "GetProcessTimes failed"
             );
             assert_ne!(
                 win32::GlobalMemoryStatusEx(&mut memory_status),
@@ -808,9 +829,134 @@ mod oracle {
         }
         HostReads {
             thread_times: times.map(win32::FileTime::as_u64),
+            process_times: process_times.map(win32::FileTime::as_u64),
             memory_status,
             process_memory,
         }
+    }
+
+    /// The comment texts the dump carries — Cyrillic in the wide one, so a
+    /// reader that narrowed it would be caught.
+    const COMMENT_A: &str = "rdex oracle: the ANSI comment stream";
+    const COMMENT_W: &str =
+        "rdex oracle: \u{448}\u{438}\u{440}\u{43e}\u{43a}\u{438}\u{439} comment";
+    /// `CommentStreamA` and `CommentStreamW`, as `MINIDUMP_STREAM_TYPE`s.
+    const COMMENT_STREAM_A: u32 = 10;
+    const COMMENT_STREAM_W: u32 = 11;
+
+    /// The two comment streams as user-stream buffers, NUL-terminated as a
+    /// crash reporter writes them.
+    fn comment_streams() -> Vec<(u32, Vec<u8>)> {
+        let mut ansi = COMMENT_A.as_bytes().to_vec();
+        ansi.push(0);
+        let wide: Vec<u8> = COMMENT_W
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        vec![(COMMENT_STREAM_A, ansi), (COMMENT_STREAM_W, wide)]
+    }
+
+    /// `FILETIME` (100 ns since 1601) to seconds since 1970, truncated —
+    /// the `time_t` `MINIDUMP_MISC_INFO::ProcessCreateTime` holds.
+    fn filetime_to_unix_seconds(filetime: u64) -> u64 {
+        const EPOCH_DIFFERENCE_SECONDS: u64 = 11_644_473_600;
+        filetime / 10_000_000 - EPOCH_DIFFERENCE_SECONDS
+    }
+
+    /// Stream 15 against the process: its id exactly, its creation time to
+    /// the second, and the user and kernel times — whole seconds — between
+    /// what `GetProcessTimes` said before and after the dump (wave 6 task 8,
+    /// VectRE item 23). And which revision and flags this host's writer
+    /// uses, measured rather than assumed.
+    #[test]
+    fn the_misc_info_is_this_process_by_its_id_and_its_times() {
+        let fixture = fixture();
+        let info = fixture
+            .loader()
+            .misc_info()
+            .expect("every dump dbghelp writes carries MiscInfoStream");
+        // SAFETY: a host call with no arguments.
+        let pid = unsafe { win32::GetCurrentProcessId() };
+        assert_eq!(info.process_id, Some(pid));
+        assert_eq!(
+            info.create_time,
+            Some(filetime_to_unix_seconds(fixture.before.process_times[0]) as u32),
+            "ProcessCreateTime is the process's creation time in whole seconds since 1970"
+        );
+        for (name, value, index) in [("user", info.user_time, 3), ("kernel", info.kernel_time, 2)] {
+            let value = u64::from(value.unwrap_or_else(|| panic!("{name} time present")));
+            let low = fixture.before.process_times[index] / 10_000_000;
+            let high = fixture.after.process_times[index].div_ceil(10_000_000);
+            assert!(
+                low <= value && value <= high,
+                "Process{name}Time {value}s is not between the host's {low}s and {high}s"
+            );
+        }
+        assert!(
+            info.size_of_info >= 232,
+            "a modern writer writes MINIDUMP_MISC_INFO_3 or later; this one wrote {} bytes",
+            info.size_of_info
+        );
+        assert_eq!(
+            info.protected_process,
+            Some(false),
+            "a test process is not protected"
+        );
+        assert!(
+            info.processor_max_mhz.is_some_and(|mhz| mhz > 0),
+            "{info:?}"
+        );
+    }
+
+    /// One comment stream with its error rendered: absent, text, or why not.
+    type Comment = Option<Result<String, String>>;
+
+    /// `comments()` with its errors rendered, so the two shapes compare.
+    fn comments_of(loader: &MinidumpLoader<'_>) -> (Comment, Comment) {
+        let (a, w) = loader.comments();
+        let render = |side: Option<anyhow::Result<String>>| {
+            side.map(|result| result.map_err(|error| error.to_string()))
+        };
+        (render(a), render(w))
+    }
+
+    /// Streams 10 and 11 as the host's `dbghelp` wrote them: the test hands
+    /// `MiniDumpWriteDump` the two comments as user streams, the writer
+    /// puts them in the file, and the loader reads the file — to the NUL.
+    /// Absent is `None`; present and not text is a named `Err`, never the
+    /// `None` of absence (review M8): an ANSI comment in CP1251, which is
+    /// not UTF-8, written through the same writer.
+    #[test]
+    fn the_comment_streams_the_writer_was_handed_read_back_as_written() {
+        let fixture = fixture();
+        assert_eq!(
+            comments_of(&fixture.loader()),
+            (
+                Some(Ok(COMMENT_A.to_string())),
+                Some(Ok(COMMENT_W.to_string()))
+            )
+        );
+        let normal = MinidumpLoader::load(&fixture.normal_dump).expect("loads");
+        assert_eq!(comments_of(&normal), (None, None), "absent is None");
+
+        let cp1251 = fixture.dump.with_file_name("cp1251-comment.dmp");
+        write_dump_with_user_streams(
+            &cp1251,
+            MINIDUMP_NORMAL,
+            Vec::new(),
+            &[(
+                COMMENT_STREAM_A,
+                vec![0xcf, 0xf0, 0xe8, 0xe2, 0xe5, 0xf2, 0],
+            )],
+        );
+        let loader = MinidumpLoader::load(&cp1251).expect("loads");
+        let (ansi, wide) = comments_of(&loader);
+        assert_eq!(wide, None);
+        let error = ansi
+            .expect("the ANSI stream is present")
+            .expect_err("CP1251 bytes are not UTF-8");
+        assert!(error.contains("not UTF-8"), "{error}");
     }
 
     static FIXTURE: OnceLock<Fixture> = OnceLock::new();
