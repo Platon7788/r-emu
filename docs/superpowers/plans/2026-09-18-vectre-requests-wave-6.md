@@ -375,6 +375,40 @@ pub struct MiscInfo { pub process_id: Option<u32>, pub create_time: Option<u32>,
 - [ ] **Step 3: The two new host oracles** (imports, load config) and the debug oracle rename; census rows and `PE_ORACLES`; rule 3: an import compared by name only (not address) → red on a forwarder.
 - [ ] **Step 4: Lazy loading**; oracle: `load_with(OnDemand)` on every System32 sample yields byte-identical `image()` to `load`; a 300 MiB fixture (`SizeOfImage` 300 MiB, one 4 KiB section) loads under `OnDemand` without allocating more than the file plus 64 KiB (measured through a counting allocator in the test) and refuses above `MAX_IMAGE_SIZE` by name. Rule 3: `OnDemand` materialising a `SizeOfRawData == 0` section → red on the allocation counter.
 - [ ] **Step 6: The gate's pass line says `all 7 steps`** (the `ratchets` step of Step 0); `xtask`'s own test that derives the step count from the runner moves with it, and every document that quotes the step count is re-read rather than remembered.
+- [ ] **Step 4b: The entry point is a point symbol the crate knows and does not publish.**
+
+  Owner's question, 2026-09-21, and the measurement that answered it: the entry
+  point is **not** an export — `AddressOfEntryPoint` is an optional-header field
+  and the export directory is a separate structure, so `GetProcAddress` cannot
+  reach it unless the image exports it separately (the belief that it is one
+  comes from IDA, whose Exports window lists it first as `start` /
+  `DllEntryPoint`; `dumpbin /exports` does not). rdex already accounts for the
+  value in five places — `PeImage::entry_point`, `PeProcess::entry_point`,
+  `pe_seeds::EntryKind::{EntryPoint, DllEntryPoint}`, `PE0024`/`PE0025`, and
+  task 10's driver — but `PeSymbolizer` seeds its point symbols from the export
+  and import tables only, so for an image with no exports and no PDB
+  (`clmods.dll` in `RDEX_PE_CORPUS` is exactly that) the entry point resolves
+  to `name: None` with a module and an offset from the base. That is honest —
+  point symbols do not claim addresses they do not own — but it is a name the
+  crate holds and withholds.
+
+  Seed it: `PeSymbolizer` adds one synthetic point symbol at
+  `AddressOfEntryPoint`, named `DllEntryPoint` when the image is a DLL and
+  `start` otherwise (IDA's spellings, so a consumer comparing listings sees the
+  same word), with a `SymbolSource` that says it came from the header rather
+  than from a table — a consumer must be able to tell a header-derived name
+  from an exported one. An image that *also* exports that RVA keeps the export's
+  name: a real name outranks a synthetic one, and the test pins both orders.
+
+  Oracle, not assertion: on the four `PE_SAMPLE` DLLs and on `clmods.dll`, the
+  address `PeImage::entry_point` returns resolves to the new symbol at offset 0;
+  where a PDB is available the PDB's own name for that address is fetched and
+  the two are compared — if the PDB disagrees, the PDB wins and the disagreement
+  is recorded by name, as the demangle oracle records its own. Rule 3: seed the
+  symbol at `ImageBase` instead of at the entry RVA -> red at the offset; let
+  the synthetic name outrank a real export -> red on the DLL that exports its
+  own entry.
+
 - [ ] **Step 5: Status rows, HANDOFF §5, DOREALIZATSIYA journal, commit:** `rdex: the quality contracts — never-panic proptest on every public reader, a ceilings census, host oracles for imports and load config, on-demand section mapping for large images (VectRE items 24–27, 29)`.
 
 **Audit amendments (D5, D7, D12, D6):** lazy loading is `PeImage` over a `memmap2` map with a copy-on-write overlay for relocations and the cookie — `CowMemory`'s shape, reused, not a second scheme; the 300 MiB fixture allocation test measures the overlay, not the map. The ceilings census reads `limits.rs` (D7). `never_panics` is seeded from `rdex/tests/corpus/<reader>/*.bin` (every minimised crash ever found, replayed by a plain test) and its strategies include the structured mutations the consumer's harness had (byte flips, truncation, counts to `u32::MAX`, RVAs at `SizeOfImage - 1`, section table overlaps) plus corpus crossover; `rdex/fuzz/` is a `cargo-fuzz` crate with one target per public reader sharing the entry list through a `#[path]`-included `readers.rs` — a night job on a nightly toolchain, never in the gate, documented in `DOREALIZATSIYA.md` beside `cargo xtask mutants`; the first fuzz session's finds are this task's Step 1. The api step (`cargo semver-checks`, Task 0) is what closes item 26's "in rdex, not only at the consumer" for the API surface itself.
