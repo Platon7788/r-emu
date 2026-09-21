@@ -452,9 +452,69 @@ pub fn compare_with_host_dump(unpacked: &Unpacked, dump: &MinidumpLoader, module
 
 ---
 
+### Task 11: The symbol map without a PDB — function extents and names assembled from the image itself, with the PDB as the *measure* rather than the source
+
+**Why this task exists.** The owner's workload, stated 2026-09-21: *"PDB is
+plainly absent in 90% of cases — I will be analysing samples, or release
+builds, or dumps."* Everything this wave built is evidence about functions that
+needs no PDB, and nothing assembles it. `PeSymbolizer` seeds point symbols from
+the export and import tables and takes function *extents* only from a PDB
+(`symbolizer.rs`'s own doc says so), so on the files the owner actually opens it
+answers `name: None` with a module and an offset for nearly every address. The
+crate holds the answer and does not publish it — the same shape as Task 9's
+Step 4b, one order of magnitude larger.
+
+**What the image already tells us, with no PDB** (all of it read by this wave or
+the last):
+
+| evidence | what it gives | reader |
+|---|---|---|
+| `.pdata` / exception directory | **extents** — `Begin`..`End` per function, and chained fragments joined to their primary | `pe_exception::read_pe_exception_directory`, `chain_parent` (wave 5 task 7) |
+| Guard CF function table | a **start** per indirect-call target — the compiler's own list of address-taken functions | `pe_seeds` (task 2) |
+| SafeSEH table | starts, and the only such list on **x86**, where there is no `.pdata` | `pe_seeds::EntryKind::SeHandler` |
+| scope tables, `FuncInfo` funclets | starts for filters, `__finally`, `catch` | tasks 2 and 3 |
+| TLS callbacks, entry point | starts, named | task 2, task 9 step 4b |
+| exports | starts **with names** | `pe_exports` |
+| import thunks | one-instruction stubs named by the import they jump to | task 7 |
+| RTTI vtable slots | starts, and a *class* for each: `Class::vftable[n]` is a name a reader can act on | task 6 |
+| jump tables | starts of the blocks a switch reaches, inside a known function | task 6b |
+
+**Files:**
+- Create: `rdex/src/function_map.rs` — `FunctionMap::of(&PeImage, &RecoveredTypes, &Diagnostics) -> FunctionMap`, holding `Function { start: u32, extent: Option<Range<u32>>, name: Name, source: NameSource, evidence: Vec<Evidence> }`; `Name` is `Exported(String) | HeaderDerived(&'static str) | VtableSlot { class: String, slot: u16 } | ImportThunk(ImportName) | Synthetic` (the last rendering as `sub_<rva>` — IDA's spelling, so a consumer comparing listings sees the same word); `NameSource` says which table the name came from, never blank. `lookup(rva) -> Option<&Function>` answers for any address **inside** an extent, which is what a PDB-less symbolizer could not do before.
+- Create: `rdex/tests/function_map_test.rs` (fixtures), `rdex/tests/function_map_host_oracle.rs` (**the measure**, below).
+- Modify: `rdex/src/pe_symbolizer.rs` (the map becomes a symbol source *under* the PDB: a PDB name always wins, a map name fills the silence, and `SymbolInfo` says which — a consumer must never mistake an assembled name for a recorded one), `rdex/src/symbolizer.rs` (`SymbolInfo` gains the source; its doc's "function extents come only from a PDB" sentence is now false and is rewritten), `rdex/tests/structure_census.rs`, `rdex/tests/api_census.rs`, `xtask/src/main.rs` (`RDEX_REQUIRE_FUNCTION_MAP_ORACLE`), both VECTRE docs.
+
+**The oracle, and it is the point of the task.** On every sample DLL for which
+this host *does* have a PDB, build the map **with the PDB withheld**, then load
+the PDB and compare, printing and ratcheting:
+- **coverage**: what fraction of the PDB's functions the map found at all, and what fraction it found at the right start;
+- **extents**: of the functions both know, how many agree on `Begin` and `End` exactly, and the histogram of disagreements (a chained fragment counted as its own function is the expected class);
+- **names**: how many the map names non-synthetically, and every disagreement with the PDB's name by name;
+- **false starts**: addresses the map calls a function and the PDB does not — each one classified (a jump-table block, a funclet, an alignment pad) or reported as unexplained, with a **cap of zero unexplained**.
+The PDB is the reference exactly the way the host loader is the reference
+elsewhere: it is not shipped with the answer, it measures the answer. Floors on
+coverage and on exact-extent agreement are the ratchets, each with its
+`measured:` line per Task 9's ratchet contract.
+
+- [ ] **Step 1: `FunctionMap` from `.pdata` + seeds alone** (no RTTI, no jump tables): starts, extents, chained fragments joined. Rule 3: join a fragment to the wrong primary → red on the extent histogram.
+- [ ] **Step 2: names** — exports, entry point, import thunks, RTTI vtable slots; `sub_<rva>` for the rest; the source recorded on every one. Rule 3: let a synthetic name outrank an exported one → red.
+- [ ] **Step 3: the x86 path** — no `.pdata`, so starts come from SafeSEH, the Guard tables, exports and RTTI, and extents are *absent* rather than guessed. An extent this crate did not measure is `None`, never an estimate: say so in the doc and pin it with a test on a 32-bit sample.
+- [ ] **Step 4: the host oracle** above, with its four floors and its zero cap on unexplained starts.
+- [ ] **Step 5: the symbolizer seam** — PDB wins, map fills, source always said; `clmods.dll` (no exports, no PDB) resolves its entry point and every `.pdata` function to a named-or-synthetic answer with an extent, which is the owner's case in one line of evidence.
+- [ ] **Step 6: census rows, docs, commit** `rdex: the symbol map without a PDB — function extents from .pdata and starts from the image's own tables, measured against the PDBs it does not need`.
+
+**Deliberately not in this task**: disassembly-driven function discovery (a
+recursive-descent sweep from the known starts). It would raise coverage on
+x86 where `.pdata` does not exist, it needs the decoder the engine already has,
+and it is a task of its own with its own oracle — named here so the next wave
+does not rediscover the idea, and so this task's coverage floor is read as
+"from tables alone", not as a ceiling on what is possible.
+
+---
+
 ## Dispatch order
 
-Task 0 first, alone (dependencies, the limits registry, the fixture builder, the api gate step — everything else builds on it). Task 1 next, alone (the refusal shape). Then wave A (parallel, disjoint files): Task 2 (seeds), Task 4 (provenance), Task 5 (anomalies/strings) — and, at the same time, Task 6's design critique and blind fixtures (review protocol seats 1–2) so they are ready when Task 6 starts. Wave B (parallel): Task 3 (C++ EH — needs Task 2's `HandlerKind`), Task 6 (type recovery I), Task 7 (imports/apiset). Wave C: Task 6b (type recovery II — consumes `TypeInfo`), Task 8 (dumps — needs Task 7's apiset for module names in `call_stack`). Task 10 (unpack by emulation) after wave C, alone — it consumes Task 7's import recovery and Task 8's dumps and is the wave's acceptance test of the whole stack on the consumer's real file; added 2026-09-19 with the owner's backing after wave 5 Task 8 measured Engine.dll on the host. Task 9 last, alone: it audits everything the wave added (Task 10 included), and its first fuzz night runs while Task 10 is being reviewed. Then: docs (`VECTRE-REQUESTS-STATUS.md` complete, HANDOFF, DOREALIZATSIYA journal entry, README rows via the record, the Ghidra listing diff as the acceptance evidence), final whole-branch review on the most capable model, one fix wave, push. No `remu64/src` change is expected; if one happens, bench + digest.
+Task 0 first, alone (dependencies, the limits registry, the fixture builder, the api gate step — everything else builds on it). Task 1 next, alone (the refusal shape). Then wave A (parallel, disjoint files): Task 2 (seeds), Task 4 (provenance), Task 5 (anomalies/strings) — and, at the same time, Task 6's design critique and blind fixtures (review protocol seats 1–2) so they are ready when Task 6 starts. Wave B (parallel): Task 3 (C++ EH — needs Task 2's `HandlerKind`), Task 6 (type recovery I), Task 7 (imports/apiset). Wave C: Task 6b (type recovery II — consumes `TypeInfo`), Task 8 (dumps — needs Task 7's apiset for module names in `call_stack`). Task 10 (unpack by emulation) after wave C, alone — it consumes Task 7's import recovery and Task 8's dumps and is the wave's acceptance test of the whole stack on the consumer's real file; added 2026-09-19 with the owner's backing after wave 5 Task 8 measured Engine.dll on the host. Task 11 (the symbol map without a PDB) after Task 10 — it consumes tasks 2, 3, 6, 6b and 7, and it is the task that makes the wave's readers usable on the files the owner actually opens (samples, release builds, dumps, where there is no PDB); added 2026-09-21 on the owner's statement of that workload. Task 9 last, alone: it audits everything the wave added (Tasks 10 and 11 included), and its first fuzz night runs while Task 10 is being reviewed. Then: docs (`VECTRE-REQUESTS-STATUS.md` complete, HANDOFF, DOREALIZATSIYA journal entry, README rows via the record, the Ghidra listing diff as the acceptance evidence), final whole-branch review on the most capable model, one fix wave, push. No `remu64/src` change is expected; if one happens, bench + digest.
 
 ## Out of scope, and why
 
