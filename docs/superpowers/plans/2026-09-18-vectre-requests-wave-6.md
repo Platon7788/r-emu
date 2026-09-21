@@ -501,6 +501,24 @@ coverage and on exact-extent agreement are the ratchets, each with its
 - [ ] **Step 3: the x86 path** — no `.pdata`, so starts come from SafeSEH, the Guard tables, exports and RTTI, and extents are *absent* rather than guessed. An extent this crate did not measure is `None`, never an estimate: say so in the doc and pin it with a test on a 32-bit sample.
 - [ ] **Step 4: the host oracle** above, with its four floors and its zero cap on unexplained starts.
 - [ ] **Step 5: the symbolizer seam** — PDB wins, map fills, source always said; `clmods.dll` (no exports, no PDB) resolves its entry point and every `.pdata` function to a named-or-synthetic answer with an extent, which is the owner's case in one line of evidence.
+- [ ] **Step 5b: what `.pdata` does not have, said rather than guessed.** A leaf
+  function — no prologue, no stack frame, no exception handling — may legitimately
+  carry **no** `.pdata` entry on x64; hand-written assembly routinely carries none.
+  So the coverage floor is a floor on *what the tables know*, not a defect when it
+  is below 100 %, and the oracle must separate the two: a PDB function the map
+  missed **because no table names it** is counted apart from one it missed through
+  a reader bug, and only the second class has a cap of zero. Measure the split on
+  the sample DLLs and record both numbers with their `measured:` lines.
+- [ ] **Step 5c: data symbols, not only functions.** An analyst reading a listing
+  wants the vtable and the type descriptor named where they sit, not just the
+  functions. Task 6 already computes `??_7Class@@6B@`-shaped names for every
+  vtable it recovers and holds them to `UnDecorateSymbolName`; publish them as
+  **data** symbols at their addresses — vtables, RTTI type descriptors, the Guard
+  tables, the IAT, the TLS directory and callback array, the export directory —
+  each with the same `NameSource` discipline as a function. `lookup` answers for
+  data as well as code, and says which it is. Rule 3: name a vtable at the COL's
+  address instead of the first slot's → red against the RTTI test's own numbers.
+
 - [ ] **Step 6: census rows, docs, commit** `rdex: the symbol map without a PDB — function extents from .pdata and starts from the image's own tables, measured against the PDBs it does not need`.
 
 **Deliberately not in this task**: disassembly-driven function discovery (a
@@ -512,14 +530,62 @@ does not rediscover the idea, and so this task's coverage floor is read as
 
 ---
 
+### Task 12: Managed images — the .NET metadata tables read, so a sample that is IL is not a blank page
+
+**Why.** `pe_clr` (task 4) reads the CLR header and stops at the metadata root:
+a managed image answers "this is .NET, IL-only, runtime 2.5, metadata at this
+RVA" and nothing more. For the owner's workload — samples above all — a large
+share of what arrives is managed, and for those the native machinery of tasks 3,
+6, 6b and 11 has nothing to work on: there are no native functions, no `.pdata`,
+no vtables, one native stub at the entry point. The names are all in the
+metadata, and they are *complete* names — better than anything a native
+heuristic recovers, because the compiler wrote them down.
+
+**Files:**
+- Create: `rdex/src/clr_metadata.rs` — the `BSJB` root, its streams (`#~`/`#-`, `#Strings`, `#US`, `#GUID`, `#Blob`), the table row-count vector and the row readers this task needs: `Module`, `TypeRef`, `TypeDef`, `Field`, `MethodDef` (name, RVA, flags, signature blob), `Param`, `MemberRef`, `CustomAttribute`, `Assembly`, `AssemblyRef`, `NestedClass`; coded-index decoding by the tag widths the row counts imply (the part that is easy to get subtly wrong, and the part the fixture pins). `ManagedImage { types: Vec<ManagedType { namespace, name, methods: Vec<ManagedMethod { name, rva, flags }> }>, assembly_refs, entry_point: Token }`, every refusal a named `ClrMetadataError` variant, every count under a `MAX_CLR_*` ceiling in the registry.
+- Create: `rdex/tests/clr_fixture/mod.rs` — builds a C# assembly **at test time** the way `cxx_fixture` builds C++ (`dotnet` and `C:\Windows\Microsoft.NET\Framework644.0.30319\csc.exe` are both on this host, verified 2026-09-21; each is a named skip when absent, loud under the strict variable): a source with known namespaces, nested types, generics, an explicit interface implementation, a `static void Main`, and a `[DllImport]` P/Invoke, so the fixture's own source is the first reference.
+- Create: `rdex/tests/clr_metadata_test.rs`, `rdex/tests/clr_metadata_host_oracle.rs`.
+- Modify: `rdex/src/pe_clr.rs` (`ClrHeader::metadata` gains the reader that follows it), `rdex/src/function_map.rs` (task 11: a managed image's "functions" are its `MethodDef` rows — RVA where the row has one, name always; the map says the image is managed instead of pretending it found native code), `rdex/tests/structure_census.rs` (row 14 `COM_DESCRIPTOR` gains its second reader), `api_census.rs`, `xtask/src/main.rs` (`RDEX_REQUIRE_CLR_ORACLE`), both VECTRE docs.
+
+**The oracle — two independent references, as everywhere else here.**
+1. **The source we wrote**: every namespace, type and method name in the fixture's `.cs` appears in rdex's `ManagedImage`, with nesting and arity, and nothing else does.
+2. **The host's own reader**: a tiny helper run through `dotnet` reflects the same assembly with `System.Reflection.Metadata` and prints its type and method list; rdex's list must equal it, token for token. On the shipped managed images this host has (`mscorlib.dll` and the `Microsoft.NET` framework assemblies), the same comparison runs at scale — thousands of rows — and any disagreement is named.
+Rule 3: decode a coded index at the wrong tag width (the classic: 2-byte vs 4-byte heap offsets chosen by the `HeapSizes` bits) → red on the first fixture that crosses the 64 K string-heap boundary, which the fixture deliberately does by generating filler types.
+
+- [ ] **Step 1: the root and the streams**, with refusals; fixture only.
+- [ ] **Step 2: the table vector and coded indexes**, both heap-size shapes pinned by a fixture that crosses the boundary.
+- [ ] **Step 3: the rows this task names**, held to the fixture's own source.
+- [ ] **Step 4: the host reader comparison**, fixture then shipped assemblies, with its floors.
+- [ ] **Step 5: the function map's managed branch** and the census rows.
+- [ ] **Step 6: docs and commit** `rdex: managed images — the .NET metadata tables read, held to the source they were compiled from and to the host's own reflection`.
+
+**Deliberately not here**: IL decoding, generic instantiation, `#US` string
+recovery beyond what a method name needs, and anything that would make this a
+decompiler. The task's claim is names and shapes, not semantics.
+
+---
+
 ## Dispatch order
 
-Task 0 first, alone (dependencies, the limits registry, the fixture builder, the api gate step — everything else builds on it). Task 1 next, alone (the refusal shape). Then wave A (parallel, disjoint files): Task 2 (seeds), Task 4 (provenance), Task 5 (anomalies/strings) — and, at the same time, Task 6's design critique and blind fixtures (review protocol seats 1–2) so they are ready when Task 6 starts. Wave B (parallel): Task 3 (C++ EH — needs Task 2's `HandlerKind`), Task 6 (type recovery I), Task 7 (imports/apiset). Wave C: Task 6b (type recovery II — consumes `TypeInfo`), Task 8 (dumps — needs Task 7's apiset for module names in `call_stack`). Task 10 (unpack by emulation) after wave C, alone — it consumes Task 7's import recovery and Task 8's dumps and is the wave's acceptance test of the whole stack on the consumer's real file; added 2026-09-19 with the owner's backing after wave 5 Task 8 measured Engine.dll on the host. Task 11 (the symbol map without a PDB) after Task 10 — it consumes tasks 2, 3, 6, 6b and 7, and it is the task that makes the wave's readers usable on the files the owner actually opens (samples, release builds, dumps, where there is no PDB); added 2026-09-21 on the owner's statement of that workload. Task 9 last, alone: it audits everything the wave added (Tasks 10 and 11 included), and its first fuzz night runs while Task 10 is being reviewed. Then: docs (`VECTRE-REQUESTS-STATUS.md` complete, HANDOFF, DOREALIZATSIYA journal entry, README rows via the record, the Ghidra listing diff as the acceptance evidence), final whole-branch review on the most capable model, one fix wave, push. No `remu64/src` change is expected; if one happens, bench + digest.
+Task 0 first, alone (dependencies, the limits registry, the fixture builder, the api gate step — everything else builds on it). Task 1 next, alone (the refusal shape). Then wave A (parallel, disjoint files): Task 2 (seeds), Task 4 (provenance), Task 5 (anomalies/strings) — and, at the same time, Task 6's design critique and blind fixtures (review protocol seats 1–2) so they are ready when Task 6 starts. Wave B (parallel): Task 3 (C++ EH — needs Task 2's `HandlerKind`), Task 6 (type recovery I), Task 7 (imports/apiset). Wave C: Task 6b (type recovery II — consumes `TypeInfo`), Task 8 (dumps — needs Task 7's apiset for module names in `call_stack`). Task 10 (unpack by emulation) after wave C, alone — it consumes Task 7's import recovery and Task 8's dumps and is the wave's acceptance test of the whole stack on the consumer's real file; added 2026-09-19 with the owner's backing after wave 5 Task 8 measured Engine.dll on the host. Task 12 (managed images) may run beside Task 11 — disjoint files, and a managed image is the case Task 11 cannot answer. Task 11 (the symbol map without a PDB) after Task 10 — it consumes tasks 2, 3, 6, 6b and 7, and it is the task that makes the wave's readers usable on the files the owner actually opens (samples, release builds, dumps, where there is no PDB); added 2026-09-21 on the owner's statement of that workload. Task 9 last, alone: it audits everything the wave added (Tasks 10 and 11 included), and its first fuzz night runs while Task 10 is being reviewed. Then: docs (`VECTRE-REQUESTS-STATUS.md` complete, HANDOFF, DOREALIZATSIYA journal entry, README rows via the record, the Ghidra listing diff as the acceptance evidence), final whole-branch review on the most capable model, one fix wave, push. No `remu64/src` change is expected; if one happens, bench + digest.
 
 ## Out of scope, and why
 
 - Editing VectRE — the consumer's agent adopts each reader on its side; `VECTRE-REQUESTS-STATUS.md` is the handshake.
 - Full MSVC/Itanium *function-symbol* demangling: Task 6's demanglers cover type names and the RTTI/vftable symbol shapes (what type recovery names), held to `UnDecorateSymbolName`; arbitrary function symbols are refused by name and the raw name is always returned beside the demangled one. Delphi VMTs, Go itabs and Objective-C class lists are recognised by nobody here yet — a later wave, if the consumer meets such a binary.
 - Symbol-store downloads (item 19's "symbol store"): only a local store path is searched; nothing is fetched.
+- **Library-signature matching (FLIRT-shaped) — named, not done, and the largest
+  remaining PDB-free gap.** A release build linked `/MT` carries thousands of CRT,
+  STL and MFC functions that are known code with no name in the image; Task 11
+  will give each of them an extent and call it `sub_<rva>`. IDA answers this with
+  a signature database, and task 3 already proved the technique in miniature on
+  this codebase by identifying `__C_specific_handler` and `__GSHandlerCheck*` **by
+  the measured shape of their code** when nothing names them. Doing it properly
+  needs a signature corpus built from the host's own import libraries
+  (`libcmt.lib`, `libcpmt.lib`, `nafxcw.lib` — all present beside `cl.exe`), a
+  matcher that is robust to relocations and to inlining, and its own oracle: build
+  a `/MT` fixture, withhold its PDB, match, and let the PDB score it. That is a
+  task of its own and it is wave 7's first candidate; naming it here keeps Task
+  11's *named*-function floor from being read as the best this crate can do.
 - Executing TLS callbacks or CFG checks — readers only; the environment's dispatcher (wave 5) is where execution lives.
 - TUI, JIT, other ISAs.
