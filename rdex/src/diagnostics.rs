@@ -67,6 +67,16 @@
 //! | `PE0029` | `string-block-named` | Note | an `RT_STRING` leaf named by a string rather than a block number: no `LoadStringW` id reaches it and Windows never reads it, so `string_tables_with_diagnostics` / `string_table_with_diagnostics` skip it and name it, and the numbered blocks are the result (wave 6 task 5 fix round 1, L8) |
 //! | `PE0030` | `handler-identified-by-code-shape` | Note | a `.pdata` entry's handler has no name in the image (no import thunk, export or symbol names it — a statically linked CRT, `/MT` or `ucrtbase.dll`'s own) and `crate::pe_exception::resolve_handler_kind` identified it by the measured shape of its code; `crate::pe_seeds::cxx_seeds` writes one per handler, naming the kind, the toolset layout that matched and how many functions use it (wave 6 task 3, item 10b, STATUS row 31) |
 //! | `PE0031` | `cxx-func-info-refused` | Degraded | a function's C++ `FuncInfo` was refused by `crate::pe_cxx_eh` (a magic outside the three, a count above its ceiling, an unwind offset landing on no entry, an unreadable map); `cxx_seeds` names the function and the refusal and leaves that function's funclets out of the list, so the list is complete for every function it does not name (wave 6 task 3) |
+//! | `PE0040` | `rtti-candidate-rejected` | Note | type recovery (wave 6 task 6) examined a structure-shaped candidate and refused it by its own self-check: a `TypeDescriptor` whose `pVFTable` is not `type_info`'s vftable, a COL whose `pSelf` is not its own RVA or whose `pClassDescriptor` is not a CHD, a typeinfo-shaped word whose `vptr` names no `__cxxabiv1` vtable, a Rust-shaped header whose `align` is not a power of two or is above 4096 or whose `size` is 1 GiB or more, a name the demangler refused. Capped per code by `MAX_RTTI_DIAGNOSTICS_PER_CODE` with a final exact count |
+//! | `PE0041` | `base-class-array-inconsistent` | Degraded | an MSVC base-class array whose `numContainedBases` values do not fit `numBaseClasses` (a subtree that overruns the array, a self entry claiming more than follows it), a CHD chain deeper than `MAX_RTTI_TREE_DEPTH`, a base entry naming a descriptor that is not a class, an Itanium `__base_type` that is not a class typeinfo: the class is emitted with the bases read so far and `HierarchyStatus::Degraded`, and the entry names the class and the count that did not fit |
+//! | `PE0042` | `rtti-ceiling` | Degraded | a type-recovery ceiling reached below the whole-image refusal: `MAX_RTTI_BASES_PER_CLASS`, `MAX_VTABLE_SLOTS`, `MAX_ITANIUM_PRELUDE_WORDS`, `MAX_VTT_ENTRIES`, `MAX_RTTI_CANDIDATES`, `MAX_RTTI_NAME_LENGTH` — the object is emitted with what was read and the entry names the constant and the number |
+//! | `PE0043` | `type-descriptor-duplicate-name` | Note | two type descriptors in one image carry one raw name (`/OPT:NOICF`, a hand-crafted image): both are in `type_descriptors`, one `Class` is built (the first by address) and the other descriptor's `class` points at it — never a silent first-wins |
+//! | `PE0044` | `typeinfo-vptr-outside-module` | Degraded | an Itanium typeinfo-shaped word whose `vptr` points outside the module (a dump of a MinGW image whose `__cxxabiv1` vtables live in `libstdc++-6.dll` after `_pei386_runtime_relocator` ran, and the IAT slot could not be read to confirm it): counted and skipped; pass the vtables through `RecoverOptions::known_cxxabi_vtables` |
+//! | `PE0045` | `vtable-kind-ambiguous` | Note | two Itanium vtables claim one `(class, subobject_offset)` and no VTT lists either as a construction vtable: both are `VTableKind::Ambiguous`, neither is silently the class's own |
+//! | `PE0046` | `rtti-scan-summary` | Note | what type recovery read and counted: the sections scanned (and any page a dump did not hold), per ABI the candidates examined and accepted, vftable-shaped runs with no COL before them (an image built `/GR-`?), typeinfo-shaped words with an unknown `vptr`, scanners not run and why (the Rust shape scanner on a PE32 image) |
+//! | `PE0047` | `virtual-base-offset-unresolved` | Note | a virtual base whose offset in the complete object the image alone does not settle: MSVC when no vftable of the class lies in that virtual base or the vfptr-to-COL pairing is ambiguous; Itanium when the class's primary vtable was not found. `resolved_in_complete_object` is `None` |
+//! | `PE0048` | `abi-scanner-skipped` | Note | an ABI's scanner did not run on this image and why: the Rust shape scanner is x64-only (PE32 images are named, not scanned); no non-code initialised section to scan |
+//! | `PE0049` | `vtable-name-not-derived` | Note | an MSVC vftable whose `??_7` path the RTTI does not settle (a vfptr inside a virtual base the pairing could not place, a class whose base-class array was degraded) and no PDB named it: `symbol` is `None`, `symbol_source` is `SymbolSource::None` |
 //! | `PE0050` | `iat-slot-unresolved` | Degraded | an import-address-table slot whose value lands in no loaded module's export — a module the dump does not list, an address inside a module that exports nothing there, an unbound slot still holding a hint/name RVA; `pe_imports_rebuild::rebuild_imports_from_memory_with_diagnostics` reports the slot's RVA and value and never invents an import for it (wave 6 task 7, item 14) |
 //! | `PE0051` | `forwarder-chain-too-deep` | Refused | a forwarder chain still forwarding after [`crate::limits::MAX_FORWARDER_DEPTH`] hops, or one that revisits a `(module, name)` it already passed — `pe_exports::resolve_forwarder` refuses naming the chain (wave 6 task 7, item 15) |
 //! | `PE0052` | `forwarder-target-not-found` | Degraded | a forwarder names a module the process has not loaded, or an export that module does not have — `resolve_forwarder` answers `Ok(None)` and `resolve_forwarder_typed` says which, with the chain as far as it got; no name is invented for the missing end (wave 6 task 7, item 15) |
@@ -508,6 +518,31 @@ pub const FORWARDER_CHAIN_TOO_DEEP: &str = "PE0051";
 pub const FORWARDER_TARGET_NOT_FOUND: &str = "PE0052";
 /// `PE0053`.
 pub const APISET_CONTRACT_WITHOUT_HOST: &str = "PE0053";
+// Wave 6 task 6 (type recovery): `PE0040`..`PE0049`, after tasks 5, 3 and
+// 7's ranges above and before task 7's `PE0050`..`PE0053` below. The
+// registry is in code order and gaps are allowed — `PE0032`..`PE0039` and
+// `PE0054`..`PE0059` are the tails of ranges their tasks did not fill, and
+// a code is never renumbered to close one.
+/// `PE0040`.
+pub const RTTI_CANDIDATE_REJECTED: &str = "PE0040";
+/// `PE0041`.
+pub const BASE_CLASS_ARRAY_INCONSISTENT: &str = "PE0041";
+/// `PE0042`.
+pub const RTTI_CEILING: &str = "PE0042";
+/// `PE0043`.
+pub const TYPE_DESCRIPTOR_DUPLICATE_NAME: &str = "PE0043";
+/// `PE0044`.
+pub const TYPEINFO_VPTR_OUTSIDE_MODULE: &str = "PE0044";
+/// `PE0045`.
+pub const VTABLE_KIND_AMBIGUOUS: &str = "PE0045";
+/// `PE0046`.
+pub const RTTI_SCAN_SUMMARY: &str = "PE0046";
+/// `PE0047`.
+pub const VIRTUAL_BASE_OFFSET_UNRESOLVED: &str = "PE0047";
+/// `PE0048`.
+pub const ABI_SCANNER_SKIPPED: &str = "PE0048";
+/// `PE0049`.
+pub const VTABLE_NAME_NOT_DERIVED: &str = "PE0049";
 
 /// The `PE0xxx` table, in code order — the module doc's table as data, so a
 /// test can hold the two to each other and a consumer can list what a code
@@ -668,6 +703,57 @@ pub const REGISTRY: &[CodeEntry] = &[
         code: CXX_FUNC_INFO_REFUSED,
         name: "cxx-func-info-refused",
         severities: &[Severity::Degraded],
+    },
+    // Wave 6 task 6 — type recovery.
+    CodeEntry {
+        code: RTTI_CANDIDATE_REJECTED,
+        name: "rtti-candidate-rejected",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: BASE_CLASS_ARRAY_INCONSISTENT,
+        name: "base-class-array-inconsistent",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: RTTI_CEILING,
+        name: "rtti-ceiling",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: TYPE_DESCRIPTOR_DUPLICATE_NAME,
+        name: "type-descriptor-duplicate-name",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: TYPEINFO_VPTR_OUTSIDE_MODULE,
+        name: "typeinfo-vptr-outside-module",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: VTABLE_KIND_AMBIGUOUS,
+        name: "vtable-kind-ambiguous",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: RTTI_SCAN_SUMMARY,
+        name: "rtti-scan-summary",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: VIRTUAL_BASE_OFFSET_UNRESOLVED,
+        name: "virtual-base-offset-unresolved",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: ABI_SCANNER_SKIPPED,
+        name: "abi-scanner-skipped",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: VTABLE_NAME_NOT_DERIVED,
+        name: "vtable-name-not-derived",
+        severities: &[Severity::Note],
     },
     CodeEntry {
         code: IAT_SLOT_UNRESOLVED,

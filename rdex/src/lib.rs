@@ -68,6 +68,9 @@ pub mod pe_cxx_eh;
 // (one hunk, after task 4's, for the same reason).
 pub mod apiset;
 pub mod pe_imports_rebuild;
+// Wave 6 task 6: type recovery (RTTI and class hierarchies for MSVC, Itanium
+// and Rust).
+pub mod rtti;
 
 pub use address_space::{
     AddressSpaceLayout, Band, MAX_USER_ADDRESS_32, MAX_USER_ADDRESS_64, SHARED_USER_DATA_32,
@@ -206,6 +209,12 @@ pub use pe_imports_rebuild::{
     rebuild_imports_from_memory_with_diagnostics,
 };
 pub use peb::{api_set_map_offset, api_set_map_pointer};
+// Wave 6 task 6: type recovery.
+pub use rtti::{
+    PeRttiError, RecoverOptions, SymbolLookup, TypeInfo, recover_types, recover_types_from_memory,
+    recover_types_from_memory_typed, recover_types_from_memory_with, recover_types_typed,
+    recover_types_with,
+};
 
 use anyhow::Result;
 use minidump::MmapMinidump;

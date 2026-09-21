@@ -24,8 +24,20 @@
 //! `cpp_demangle` will happily render with the hash as a trailing
 //! `::h1234…` component; [`any`] tries Rust first for exactly that reason.
 //!
-//! No scanners live here yet — the `.?AV` sweep over a section belongs to the
-//! RTTI reader (Task 6), which will call [`msvc`] on what it finds.
+//! No scanners live here — the `.?AV` sweep over a section belongs to the
+//! RTTI reader ([`crate::rtti`], Task 6), which calls [`msvc`] and
+//! [`itanium`] on what it finds. What Task 6 adds *here* is three thin
+//! adapters, one per ABI, that know the **symbol shapes** and nothing of
+//! the grammar: [`msvc_symbols`] (`??_7`, `??_R0`–`??_R4`, `??_8`, the
+//! number encoding), [`itanium_symbols`] (`_ZTV`/`_ZTI`/`_ZTS`/`_ZTC`/`_ZTT`,
+//! the `__cxxabiv1` vtable names) and [`rust_symbols`] (the
+//! `impl$<T, Trait>::vtable$` PDB name to `<T as Trait>`).
+
+pub mod itanium_symbols;
+pub mod msvc_symbols;
+pub mod rust_symbols;
+
+pub use rust_symbols::rust_trait_path;
 
 use std::fmt;
 
@@ -134,15 +146,59 @@ pub fn msvc(name: &str) -> Result<String, DemangleError> {
         input: name.to_string(),
         reason: error.to_string(),
     };
-    if let Some(descriptor) = name.strip_prefix(".?A") {
-        let symbol = format!("??_R0?A{descriptor}@8");
+    if let Some(descriptor) = name.strip_prefix('.') {
+        // A pointer modifier the crate mis-renders is refused rather than
+        // published (review M2). See [`unrenderable_pointer_modifier`]:
+        // `__unaligned` comes out as `& const` and `__restrict` swallows the
+        // pointee, and a *wrong type* with no flag is the one answer this
+        // crate does not ship.
+        if let Some(why) = unrenderable_pointer_modifier(descriptor) {
+            return Err(DemangleError::Rejected {
+                flavor: Flavor::Msvc,
+                input: name.to_string(),
+                reason: why.to_string(),
+            });
+        }
+        // A class-like descriptor (`.?AVFoo@@`) is the type of its `??_R0`
+        // symbol. A non-class one — what RTTI carries for thrown and caught
+        // types: `.H`, `.PEAVFoo@@`, `.$$BY0A@H` (wave 6 task 6) — is
+        // refused by msvc-demangler 0.11.0 in that shape (`? expected`,
+        // where dbghelp prints `int `RTTI Type Descriptor'`), so it is
+        // rendered as the type of a data symbol, `?x@@3<type>A` — "a
+        // variable `x` of that type", which the crate's full type grammar
+        // handles — and the variable's name is stripped from the answer.
+        // Both are wrapper-level shape choices, not grammar.
+        if descriptor.starts_with("?A") {
+            let symbol = format!("??_R0{descriptor}@8");
+            let full = msvc_demangler::demangle(&symbol, MSVC_FLAGS).map_err(rejected)?;
+            return Ok(full
+                .strip_suffix(TYPE_DESCRIPTOR_SUFFIX)
+                .map(str::to_string)
+                .unwrap_or(full));
+        }
+        let symbol = format!("?{DESCRIPTOR_VARIABLE}@@3{descriptor}A");
         let full = msvc_demangler::demangle(&symbol, MSVC_FLAGS).map_err(rejected)?;
-        return Ok(full
-            .strip_suffix(TYPE_DESCRIPTOR_SUFFIX)
-            .map(str::to_string)
-            .unwrap_or(full));
+        return Ok(strip_descriptor_variable(&full));
     }
     msvc_demangler::demangle(name, MSVC_FLAGS).map_err(rejected)
+}
+
+/// The variable name a non-class descriptor is rendered through (see
+/// [`msvc`]); improbable in a real type, and stripped by
+/// [`strip_descriptor_variable`] wherever the renderer put it.
+const DESCRIPTOR_VARIABLE: &str = "rdex_rtti_type";
+
+/// `int rdex_rtti_type` → `int`; `int (* rdex_rtti_type)[0]` →
+/// `int (*)[0]`; `void (__cdecl* rdex_rtti_type)(void)` →
+/// `void (__cdecl*)(void)`: the variable's name removed with the one blank
+/// that precedes it.
+fn strip_descriptor_variable(rendered: &str) -> String {
+    let Some(at) = rendered.find(DESCRIPTOR_VARIABLE) else {
+        return rendered.to_string();
+    };
+    let before = rendered[..at].trim_end();
+    let after = &rendered[at + DESCRIPTOR_VARIABLE.len()..];
+    format!("{before}{after}")
 }
 
 /// What `msvc-demangler` appends to the type a `??_R0…@8` symbol describes.
@@ -295,6 +351,90 @@ pub fn any(name: &str) -> Result<Demangled, DemangleError> {
         input: name.to_string(),
     })
 }
+/// Whether a type-descriptor encoding carries a pointer modifier that
+/// `msvc-demangler` 0.11.0 renders as **a different type**, with the
+/// modifier and the reason — `None` when it does not.
+///
+/// MSVC encodes a pointer as `P`/`Q`/`R`/`S`, then zero or more modifiers
+/// from `E` (`__ptr64`), `F` (`__unaligned`) and `I` (`__restrict`), then
+/// the cv code `A`..`D`, then the pointee. Measured on this host
+/// (msvc-demangler 0.11.0, against `UnDecorateSymbolNameW`):
+///
+/// | encoding | crate | dbghelp |
+/// |---|---|---|
+/// | `.PEAU_ITEMIDLIST@@` | `struct _ITEMIDLIST *` | the same |
+/// | `.PEFAU_ITEMIDLIST@@` | `struct _ITEMIDLIST & const *` | `struct _ITEMIDLIST __unaligned *` |
+/// | `.PEIAU_ITEMIDLIST@@` | `unsigned int *` | `struct _ITEMIDLIST * __restrict` |
+///
+/// The first is right; the second is a reference where there is none (a
+/// rendering `& const` that is not a C++ type at all); the third consumed
+/// the `I` as the *type* code for `unsigned int` and dropped the pointee.
+/// `mfc140u.dll` publishes eight such names, one of them a class name a
+/// consumer would read (review §4, M2).
+///
+/// This is four characters of lexing, not a grammar: the window is
+/// `[PQRS][EFI]+[ABCD]` and it is only consulted for a `.`-prefixed
+/// descriptor encoding, which is the only shape [`msvc`] renders through
+/// the crate's type path. An encoding whose *identifier* bytes happen to
+/// spell the window at a position a type could start is refused with them —
+/// and because `@` separates scopes as well as template arguments, that
+/// includes an enclosing scope of this shape: `.?AVFoo@PFAB@@`
+/// (`class PFAB::Foo`) is refused (re-review R3(b)). Losing a name is the
+/// safe direction; publishing a wrong type is not. The names this costs on
+/// the shipped sample are counted by
+/// `rdex/tests/demangle_host_oracle.rs::msvc_type_descriptors_agree_with_undecoratesymbolname`.
+fn unrenderable_pointer_modifier(descriptor: &str) -> Option<&'static str> {
+    let bytes = descriptor.as_bytes();
+    for (index, window) in bytes.iter().enumerate() {
+        if !matches!(window, b'P' | b'Q' | b'R' | b'S') {
+            continue;
+        }
+        // The window is consulted only at the start of the encoding
+        // (`.PEFAU…`) and right after an `@`, which is where a template
+        // argument begins (`?$CList@PEFAU…`). Without this it fires in the
+        // *middle* of an identifier — measured on `mfc140u.dll`:
+        // `.?AVDISIA64@@` (`S`,`I`,`A`) and `.?AV_AFX_RICHEDIT_STATE@@`
+        // (`R`,`I`,`C`) are ordinary class names a bare window would refuse.
+        //
+        // It is not a claim that only a type follows an `@`: `@` is also the
+        // scope separator, so an enclosing-scope identifier of this shape is
+        // refused with the types — `.?AVFoo@PFAB@@`, i.e. `class PFAB::Foo`,
+        // is refused (re-review R3(b), which measured it; the boundary is
+        // pinned by `a_scope_identifier_shaped_like_a_pointer_modifier_is_the_cost_of_the_rule`
+        // below). That costs 0 of the 2,165 descriptors the shipped sample
+        // carries, and losing a name loudly is the safe direction where
+        // publishing a wrong type is not.
+        if index != 0 && bytes.get(index - 1) != Some(&b'@') {
+            continue;
+        }
+        let mut at = index + 1;
+        let mut unaligned = false;
+        let mut restrict = false;
+        while let Some(modifier) = bytes.get(at) {
+            match modifier {
+                b'E' => {}
+                b'F' => unaligned = true,
+                b'I' => restrict = true,
+                _ => break,
+            }
+            at += 1;
+        }
+        if at == index + 1 || !matches!(bytes.get(at), Some(b'A'..=b'D')) {
+            continue;
+        }
+        if unaligned {
+            return Some(
+                "msvc-demangler 0.11.0 renders the `F` (__unaligned) pointer modifier as `& const`, which is a different type; the name is refused rather than published wrong",
+            );
+        }
+        if restrict {
+            return Some(
+                "msvc-demangler 0.11.0 consumes the `I` (__restrict) pointer modifier as the type code for `unsigned int` and drops the pointee; the name is refused rather than published wrong",
+            );
+        }
+    }
+    None
+}
 
 #[cfg(test)]
 mod tests {
@@ -305,6 +445,10 @@ mod tests {
         assert_eq!(msvc(".?AVFoo@ns@@").unwrap(), "class ns::Foo");
         assert_eq!(msvc(".?AW4Color@@").unwrap(), "enum Color");
         assert_eq!(msvc(".?AV?$Vec@H@ns@@").unwrap(), "class ns::Vec<int>");
+        // Non-class descriptors (wave 6 task 6): thrown and caught types.
+        assert_eq!(msvc(".H").unwrap(), "int");
+        assert_eq!(msvc(".PEAVFoo@ns@@").unwrap(), "class ns::Foo *");
+        assert_eq!(msvc(".$$BY0A@H").unwrap(), "int[0]");
         assert_eq!(
             msvc("??_R0?AVFoo@ns@@@8").unwrap(),
             "class ns::Foo::`RTTI Type Descriptor'"
@@ -395,6 +539,45 @@ mod tests {
                 .to_string()
                 .starts_with("the MSVC demangler rejected `?`"),
             "{error}"
+        );
+    }
+
+    /// The `F`/`I` pointer modifiers are refused rather than published as a
+    /// different type (review M2) — and the rule that decides *where* a
+    /// modifier can start is four characters of lexing, so its boundary is
+    /// stated here by example rather than by the paragraph above it
+    /// (re-review R3(b)). `@` separates scopes as well as template
+    /// arguments, so an enclosing scope spelled like a modifier is refused
+    /// with the real ones; an identifier that merely *contains* the shape
+    /// is not.
+    #[test]
+    fn a_scope_identifier_shaped_like_a_pointer_modifier_is_the_cost_of_the_rule() {
+        // The types the rule is for: the crate renders these wrong.
+        for (descriptor, modifier) in [
+            (".?AV?$CList@PEFAU_ITEMIDLIST@@PEFAU1@@@", "__unaligned"),
+            (".PEFAU_ITEMIDLIST@@", "__unaligned"),
+            (".PEIAU_ITEMIDLIST@@", "__restrict"),
+        ] {
+            let error = msvc(descriptor).unwrap_err();
+            assert!(
+                error.to_string().contains(modifier),
+                "`{descriptor}` must be refused naming the modifier: {error}"
+            );
+        }
+        // The cost, measured and stated: a scope of that shape.
+        let error = msvc(".?AVFoo@PFAB@@").unwrap_err();
+        assert!(
+            error.to_string().contains("__unaligned"),
+            "class PFAB::Foo is refused by the position rule: {error}"
+        );
+        // And what the position rule buys: the same bytes inside an
+        // identifier are an ordinary class name, both of these from
+        // `mfc140u.dll`.
+        assert_eq!(msvc(".?AVPFAB@@").unwrap(), "class PFAB");
+        assert_eq!(msvc(".?AVDISIA64@@").unwrap(), "class DISIA64");
+        assert_eq!(
+            msvc(".?AV_AFX_RICHEDIT_STATE@@").unwrap(),
+            "class _AFX_RICHEDIT_STATE"
         );
     }
 }

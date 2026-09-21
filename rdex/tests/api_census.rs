@@ -783,18 +783,20 @@ const POPULATION_FLOOR: usize = 185;
 /// what main runs); **52** since the blind fixtures for type recovery
 /// (2026-09-19: `blind_fixtures_selfcheck`, the review protocol's seat 2,
 /// written before any scanner exists); **53** since wave 6 task 5
-/// (2026-09-19: `pe_anomalies_test` — the `LoadStringW` leg went into the
-/// existing `pe_resources_host_oracle`, so one binary, not two); **55**
-/// since wave 6 task 3 (2026-09-21: `pe_cxx_eh_test`,
-/// `pe_cxx_eh_host_oracle`); **57** since wave 6 task 7 (2026-09-21:
-/// `apiset_host_oracle`, `imports_rebuild_test`). Wave B's three tasks
-/// each measured their own number over `f742bd8` and the merge sets the
-/// union, because a `>=` floor left at any one side's number passes while
-/// under-counting and the ratchet loses a notch (task 3 fix round 1 M2,
-/// task 7 review H1); the number is the printout's "measured by
-/// re-running N sibling test binaries" in the same change, and the two
-/// numbers are meant to be read together.
-const BINARY_FLOOR: usize = 57;
+/// (2026-09-19: `pe_anomalies_test`); **55** since task 3 (2026-09-21:
+/// `pe_cxx_eh_test`, `pe_cxx_eh_host_oracle`); **57** since task 7
+/// (2026-09-21: `apiset_host_oracle`, `imports_rebuild_test`); **62**
+/// since task 6 (2026-09-21: `rtti_msvc_test`, `rtti_itanium_test`,
+/// `rtti_rust_test`, `rtti_host_oracle`, and `rtti_hostile_test` — the
+/// adversarial seat's 60,000-link and layered-diamond images, kept as
+/// tests). Wave B's three tasks each measured their own number over
+/// `f742bd8` and the merge sets the union, because a `>=` floor left at
+/// any one side's number passes while under-counting and the ratchet
+/// loses a notch (task 3 fix round 1 M2, task 7 review H1); the number
+/// is the printout's "measured by re-running N sibling test binaries"
+/// in the same change, and the two numbers are meant to be read
+/// together.
+const BINARY_FLOOR: usize = 62;
 
 /// The ceiling on registered APIs that **no** counted test binary calls.
 ///
@@ -1129,6 +1131,14 @@ fn every_strict_gate_reads_its_own_variable_name() {
     // module of a full dump rebuilding its imports by address from the IAT
     // alone, the IAT found again with its directory gone, and the host
     // loader snapping a DLL whose import directory the builder rebuilt.
+    // switch. Measured 24 on main. **Twenty-five since wave 6 task 6
+    // (2026-09-19; +1 from this task):** `RDEX_REQUIRE_RTTI_ORACLE` (a
+    // `const` in `rtti_host_oracle.rs`), the gate of the type-recovery
+    // oracle — MSVC, Itanium and Rust RTTI/vtables held to the compiled
+    // fixtures' PDBs (every computed `??_7`/`??_R*`/`_ZTV`/`_ZTC` name
+    // equal to the linker's), to seven shipped DLLs at both widths, to a
+    // MinGW `libstdc++-6.dll`'s export table and to this test binary's
+    // own fat pointers.
     let mut summary: Vec<String> = found
         .iter()
         .map(|(name, files)| {
@@ -1145,8 +1155,8 @@ fn every_strict_gate_reads_its_own_variable_name() {
     ));
     assert_eq!(
         found.len(),
-        26,
-        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 26. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
+        27,
+        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 27. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
 {}",
         found.len(),
         summary.join("\n")

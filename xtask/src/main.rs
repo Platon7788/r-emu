@@ -360,6 +360,19 @@ const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // and the gate would still be green. One variable for the two files, as
     // `RDEX_REQUIRE_MINIDUMP_ORACLE` is for its two.
     ("RDEX_REQUIRE_APISET_ORACLE", "1"),
+    // `rdex/tests/rtti_host_oracle.rs`'s gate — wave 6, task 6 (VectRE item
+    // 12). Its references are this host's compilers and their PDBs
+    // (`hierarchy.cpp` by `cl.exe` x64 and x86, `itanium_rtti.cpp` by clang
+    // for the gnu target: every `??_7`/`??_R*`/`_ZTV`/`_ZTC`/`_ZTT` name the
+    // reader computes from the RTTI alone must equal the PDB's), seven
+    // shipped System32 DLLs and their SysWOW64 twins (the locator
+    // self-checks, floors on classes and vtables per module), a MinGW
+    // `libstdc++-6.dll` on the host whose export table names every vtable
+    // group, and this test binary's own `&dyn` fat pointers against the
+    // Rust vtables recovered from it. Windows-only, and it needs the
+    // compilers; unset on any other host, every comparison would skip and
+    // the gate would still be green.
+    ("RDEX_REQUIRE_RTTI_ORACLE", "1"),
     ("REMU64_REQUIRE_MODE32", "1"),
     ("REMU64_REQUIRE_SSE42", "1"),
     ("REMU64_REQUIRE_AVX512F", "1"),

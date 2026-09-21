@@ -36,6 +36,10 @@ struct ModuleRange {
     base_address: u64,
     analyzed: bool,
     symbol: SymbolInfo,
+    /// The image's path when the process source knows it (wave 6 task 6):
+    /// where a PDB whose RSDS record carries a bare file name — every
+    /// Rust binary's, `cargo test`'s own included — is looked for.
+    path: Option<String>,
 }
 
 /// The `RSDS` record's type lives in [`crate::pe_debug`] since hardening
@@ -148,6 +152,7 @@ impl Symbolizer for PeSymbolizer {
                     &mut self.procedure_buckets,
                     &mut self.forwarders,
                     &module.name,
+                    module.path.as_deref(),
                     module.base_address,
                     memory,
                 );
@@ -226,6 +231,7 @@ impl PeSymbolizer {
                         name: None,
                         module: filename,
                     },
+                    path: module.path.clone(),
                 }
             })
             .collect();
@@ -312,6 +318,7 @@ fn analyze_module(
     procedure_buckets: &mut RangeBuckets,
     forwarders: &mut ForwarderCache,
     module_name: &str,
+    module_path: Option<&str>,
     base_address: u64,
     memory: &dyn MemoryTrait,
 ) -> Result<()> {
@@ -368,6 +375,7 @@ fn analyze_module(
             cache,
             procedure_buckets,
             module_name,
+            module_path,
             &pdb_info.filename,
             base_address,
         );
@@ -594,25 +602,26 @@ fn load_pdb_symbols(
     cache: &mut SymbolCache,
     procedure_buckets: &mut RangeBuckets,
     module_name: &str,
+    module_path: Option<&str>,
     pdb_filename: &str,
     base_address: u64,
 ) -> Result<()> {
-    // Try to find PDB file in current directory
-    let pdb_path = Path::new(pdb_filename);
-    let pdb_path = if pdb_path.exists() {
-        pdb_path.to_path_buf()
-    } else {
-        // Try just the filename in current directory
-        Path::new(".").join(
-            pdb_path
-                .file_name()
-                .ok_or_else(|| anyhow!("Invalid PDB filename"))?,
-        )
-    };
-
-    if !pdb_path.exists() {
-        return Ok(());
+    // Where the PDB may be: the RSDS path as written; its file name beside
+    // the module (an RSDS record that carries a bare name — rustc's, so
+    // every `cargo test` binary's — resolves there; wave 6 task 6); the
+    // file name in the current directory.
+    let rsds = Path::new(pdb_filename);
+    let file_name = rsds
+        .file_name()
+        .ok_or_else(|| anyhow!("Invalid PDB filename"))?;
+    let mut candidates = vec![rsds.to_path_buf()];
+    if let Some(directory) = module_path.and_then(|p| Path::new(p).parent()) {
+        candidates.push(directory.join(file_name));
     }
+    candidates.push(Path::new(".").join(file_name));
+    let Some(pdb_path) = candidates.into_iter().find(|p| p.is_file()) else {
+        return Ok(());
+    };
 
     let file = std::fs::File::open(&pdb_path)?;
     let mut pdb = pdb::PDB::open(file)?;

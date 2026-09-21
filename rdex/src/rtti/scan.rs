@@ -1,0 +1,1191 @@
+//! The module view every scanner reads through — one shape over a
+//! [`PeImage`] and over a module mapped in guest memory — the slot walk
+//! every ABI shares, the diagnostics sink with its per-code cap, and the
+//! orchestration: discover every ABI's headers first, then walk slots with
+//! the union of headers as the stop set, then sort by VA.
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use remu64::memory::MemoryTrait;
+
+use super::{
+    Abi, Class, ClassHierarchy, PeRttiError, RecoverOptions, Slot, SlotKind, SymbolLookup,
+    TypeDescriptor, TypeInfo, VTable, VTableEnd, VTableId, Vtt,
+};
+use crate::diagnostics::{self, Diagnostics, Refusal, Severity};
+use crate::limits::{
+    MAX_HIERARCHY_PATH_DEPTH, MAX_RTTI_CANDIDATES, MAX_RTTI_CLASSES, MAX_RTTI_DIAGNOSTICS_PER_CODE,
+    MAX_RTTI_NAME_LENGTH, MAX_RTTI_SLOTS_PER_IMAGE, MAX_RTTI_VTABLES, MAX_VTABLE_SLOTS,
+};
+use crate::pe_exception::{PeRuntimeFunction, lookup_runtime_function};
+use crate::pe_image::{MACHINE_AMD64, MACHINE_I386, PeImage, mapped_headers};
+
+/// `IMAGE_SCN_CNT_UNINITIALIZED_DATA`.
+const SCN_UNINITIALIZED: u32 = 0x0000_0080;
+/// `IMAGE_SCN_MEM_DISCARDABLE`.
+const SCN_DISCARDABLE: u32 = 0x0200_0000;
+/// `IMAGE_SCN_MEM_EXECUTE`.
+const SCN_EXECUTE: u32 = 0x2000_0000;
+/// `IMAGE_SCN_MEM_READ`.
+const SCN_READ: u32 = 0x4000_0000;
+/// The page a dump's module is read at.
+const PAGE: u32 = 0x1000;
+
+// ===========================================================================
+// Sections
+// ===========================================================================
+
+/// One section as the scanners see it: its bytes, its rights, and whether
+/// it is one of the sections the data scan reads.
+pub(crate) struct SectionView<'a> {
+    pub name: String,
+    pub rva: u32,
+    /// The bytes held: the section's mapped extent.
+    pub bytes: Cow<'a, [u8]>,
+    pub is_code: bool,
+    /// Has bytes in the file (not `IMAGE_SCN_CNT_UNINITIALIZED_DATA`, a
+    /// non-zero raw size).
+    pub initialised: bool,
+    /// Scanned for structures: readable, initialised, not discardable, not
+    /// code (unless [`RecoverOptions::scan_code_sections`]).
+    pub scanned: bool,
+}
+
+impl SectionView<'_> {
+    pub fn end_rva(&self) -> u32 {
+        self.rva.saturating_add(self.bytes.len() as u32)
+    }
+}
+
+/// An import as the scanners need it: the name, the IAT slot's VA, and what
+/// the slot holds (zero in a file that has not been bound; the resolved
+/// address in a dump).
+pub(crate) struct ImportSlot {
+    pub library: String,
+    pub name: String,
+    pub slot_va: u64,
+    pub value: u64,
+}
+
+/// The module: what both doors produce and every scanner reads.
+pub(crate) struct Module<'a> {
+    pub base: u64,
+    pub is_64: bool,
+    pub size_of_image: u32,
+    pub sections: Vec<SectionView<'a>>,
+    /// The exception directory, sorted by `begin` — x64 only.
+    pub functions: Vec<PeRuntimeFunction>,
+    /// Exports by name → VA (forwarders excluded).
+    pub exports: HashMap<String, u64>,
+    /// Named imports, in descriptor order.
+    pub imports: Vec<ImportSlot>,
+    /// `(section, rva, length)` ranges a dump did not hold, read as zero.
+    pub missing: Vec<(String, u32, u32)>,
+    /// `file` or `memory`, for the summary.
+    pub source: &'static str,
+    /// The absolute-pointer base: for a file loaded without relocation at
+    /// a base other than the preferred one, the preferred base (seat 1,
+    /// item 43) — else `base`.
+    pub pointer_base: u64,
+}
+
+impl<'a> Module<'a> {
+    pub fn from_image(image: &'a PeImage, options: &RecoverOptions) -> Result<Self, PeRttiError> {
+        let machine = image.machine();
+        if machine != MACHINE_AMD64 && machine != MACHINE_I386 {
+            return Err(PeRttiError::UnsupportedMachine { machine });
+        }
+        let is_64 = image.is_64_bit();
+        let mut sections = Vec::new();
+        for section in image.sections() {
+            let start = section.rva as usize;
+            let end = start
+                .saturating_add(section.mapped_size as usize)
+                .min(image.image().len());
+            let bytes = image.image().get(start..end).unwrap_or(&[]);
+            let is_code = section.characteristics & SCN_EXECUTE != 0;
+            sections.push(SectionView {
+                name: section.name.clone(),
+                rva: section.rva,
+                bytes: Cow::Borrowed(bytes),
+                is_code,
+                initialised: section.characteristics & SCN_UNINITIALIZED == 0
+                    && section.raw_size != 0,
+                scanned: should_scan(section.characteristics, section.raw_size, options),
+            });
+        }
+        let functions = if is_64 {
+            crate::pe_exception::read_pe_exception_directory(image).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let exports = crate::pe_exports::read_pe_exports(image)
+            .map(|exports| {
+                exports
+                    .into_iter()
+                    .filter_map(|export| {
+                        let name = export.name?;
+                        match export.target {
+                            crate::pe_exports::PeExportTarget::Address { rva } => {
+                                Some((name, image.base() + u64::from(rva)))
+                            }
+                            _ => None,
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        // Absolute pointers in a PE32 image loaded elsewhere than its
+        // preferred base without relocation are for the preferred base.
+        let pointer_base = if image.base() != image.preferred_base()
+            && image.relocations().is_empty()
+            && image.relocation_blocks_walked() == 0
+        {
+            image.preferred_base()
+        } else {
+            image.base()
+        };
+        let mut module = Module {
+            base: image.base(),
+            is_64,
+            size_of_image: image.size_of_image() as u32,
+            sections,
+            functions,
+            exports,
+            imports: Vec::new(),
+            missing: Vec::new(),
+            source: "file",
+            pointer_base,
+        };
+        module.functions.sort_by_key(|f| f.begin);
+        module.imports = read_imports(&module, image.data_directory(1));
+        Ok(module)
+    }
+
+    pub fn from_memory(
+        memory: &dyn MemoryTrait,
+        base: u64,
+        options: &RecoverOptions,
+    ) -> Result<Self, PeRttiError> {
+        let headers = mapped_headers(memory, base).map_err(|error| PeRttiError::Headers {
+            reason: format!("{error:#}"),
+        })?;
+        let is_64 = headers.is_64_bit;
+        // The section table follows the optional header:
+        // `SizeOfOptionalHeader` is the u16 four bytes before it (the last
+        // field of `IMAGE_FILE_HEADER`).
+        let optional_size = memory
+            .read_u16(base + u64::from(headers.optional_header_rva) - 4)
+            .map_err(|error| PeRttiError::Headers {
+                reason: format!("SizeOfOptionalHeader: {error}"),
+            })?;
+        let table = base + u64::from(headers.optional_header_rva) + u64::from(optional_size);
+        let machine = memory
+            .read_u16(base + u64::from(headers.optional_header_rva) - 20)
+            .map_err(|error| PeRttiError::Headers {
+                reason: format!("Machine: {error}"),
+            })?;
+        if machine != MACHINE_AMD64 && machine != MACHINE_I386 {
+            return Err(PeRttiError::UnsupportedMachine { machine });
+        }
+        let mut sections = Vec::new();
+        let mut missing = Vec::new();
+        for index in 0..headers.section_count {
+            let header = table + u64::from(index) * 40;
+            let mut raw = [0u8; 40];
+            memory
+                .read(header, &mut raw)
+                .map_err(|error| PeRttiError::Headers {
+                    reason: format!("section header {index}: {error}"),
+                })?;
+            let name_len = raw[..8].iter().position(|&b| b == 0).unwrap_or(8);
+            let name = String::from_utf8_lossy(&raw[..name_len]).into_owned();
+            let virtual_size = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+            let rva = u32::from_le_bytes(raw[12..16].try_into().unwrap());
+            let raw_size = u32::from_le_bytes(raw[16..20].try_into().unwrap());
+            let characteristics = u32::from_le_bytes(raw[36..40].try_into().unwrap());
+            let extent = virtual_size.max(raw_size);
+            let extent = extent.div_ceil(PAGE).saturating_mul(PAGE);
+            let end = rva.saturating_add(extent).min(headers.size_of_image);
+            if end <= rva {
+                continue;
+            }
+            let scanned = should_scan(characteristics, raw_size, options);
+            let is_code = characteristics & SCN_EXECUTE != 0;
+            let mut bytes = vec![0u8; (end - rva) as usize];
+            if scanned || is_code {
+                let mut at = rva;
+                while at < end {
+                    let len = PAGE.min(end - at);
+                    let into = &mut bytes[(at - rva) as usize..(at - rva + len) as usize];
+                    if memory.read(base + u64::from(at), into).is_err() {
+                        into.fill(0);
+                        missing.push((name.clone(), at, len));
+                    }
+                    at += len;
+                }
+            }
+            sections.push(SectionView {
+                name,
+                rva,
+                bytes: Cow::Owned(bytes),
+                is_code,
+                initialised: characteristics & SCN_UNINITIALIZED == 0 && raw_size != 0,
+                scanned,
+            });
+        }
+        let functions = if is_64 {
+            crate::pe_exception::read_pe_exception_directory_from_memory(memory, base)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let exports = crate::pe_exports::read_pe_exports_from_memory(memory, base)
+            .map(|exports| {
+                exports
+                    .into_iter()
+                    .filter_map(|export| {
+                        let name = export.name?;
+                        match export.target {
+                            crate::pe_exports::PeExportTarget::Address { rva } => {
+                                Some((name, base + u64::from(rva)))
+                            }
+                            _ => None,
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let import_directory = crate::pe_image::directory_slot(memory, base, &headers, 1)
+            .ok()
+            .flatten();
+        let mut module = Module {
+            base,
+            is_64,
+            size_of_image: headers.size_of_image,
+            sections,
+            functions,
+            exports,
+            imports: Vec::new(),
+            missing,
+            source: "memory",
+            pointer_base: base,
+        };
+        module.functions.sort_by_key(|f| f.begin);
+        module.imports = read_imports(&module, import_directory);
+        Ok(module)
+    }
+
+    /// 8 or 4.
+    pub fn width(&self) -> usize {
+        if self.is_64 { 8 } else { 4 }
+    }
+
+    pub fn contains_va(&self, va: u64) -> bool {
+        va >= self.base && va - self.base < u64::from(self.size_of_image)
+    }
+
+    pub fn rva_of(&self, va: u64) -> Option<u32> {
+        if self.contains_va(va) {
+            u32::try_from(va - self.base).ok()
+        } else {
+            None
+        }
+    }
+
+    /// An absolute pointer read from the image, moved to the mapped base
+    /// when the image's pointers are for its preferred base.
+    pub fn rebase(&self, pointer: u64) -> u64 {
+        if self.pointer_base == self.base {
+            pointer
+        } else if pointer >= self.pointer_base
+            && pointer - self.pointer_base < u64::from(self.size_of_image)
+        {
+            self.base + (pointer - self.pointer_base)
+        } else {
+            pointer
+        }
+    }
+
+    pub fn section_of_rva(&self, rva: u32) -> Option<&SectionView<'a>> {
+        self.sections
+            .iter()
+            .find(|s| rva >= s.rva && rva < s.end_rva())
+    }
+
+    pub fn section_of(&self, va: u64) -> Option<&SectionView<'a>> {
+        self.section_of_rva(self.rva_of(va)?)
+    }
+
+    pub fn is_code_rva(&self, rva: u32) -> bool {
+        self.section_of_rva(rva).is_some_and(|s| s.is_code)
+    }
+
+    /// `len` bytes at `va`, inside one section.
+    pub fn bytes_at(&self, va: u64, len: usize) -> Option<&[u8]> {
+        let rva = self.rva_of(va)?;
+        let section = self.section_of_rva(rva)?;
+        let start = (rva - section.rva) as usize;
+        section.bytes.get(start..start.checked_add(len)?)
+    }
+
+    pub fn read_u32(&self, va: u64) -> Option<u32> {
+        self.bytes_at(va, 4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+    }
+
+    pub fn read_i32(&self, va: u64) -> Option<i32> {
+        self.read_u32(va).map(|v| v as i32)
+    }
+
+    pub fn read_u64(&self, va: u64) -> Option<u64> {
+        self.bytes_at(va, 8)
+            .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+    }
+
+    /// A pointer-sized word.
+    pub fn read_ptr(&self, va: u64) -> Option<u64> {
+        if self.is_64 {
+            self.read_u64(va)
+        } else {
+            self.read_u32(va).map(u64::from)
+        }
+    }
+
+    /// A pointer-sized word read as a signed integer.
+    pub fn read_iptr(&self, va: u64) -> Option<i64> {
+        if self.is_64 {
+            self.read_u64(va).map(|v| v as i64)
+        } else {
+            self.read_u32(va).map(|v| i64::from(v as i32))
+        }
+    }
+
+    /// An RTTI pointer field: an RVA on x64, an absolute VA on x86 — as a
+    /// VA at the mapped base either way.
+    pub fn rtti_pointer(&self, va: u64) -> Option<u64> {
+        let raw = self.read_u32(va)?;
+        Some(if self.is_64 {
+            self.base + u64::from(raw)
+        } else {
+            self.rebase(u64::from(raw))
+        })
+    }
+
+    /// The value an RTTI pointer field holds for the object at `target`:
+    /// its RVA on x64, its VA (at the pointer base) on x86.
+    pub fn rtti_pointer_value(&self, target: u64) -> Option<u32> {
+        if self.is_64 {
+            self.rva_of(target)
+        } else {
+            let at_pointer_base = target - self.base + self.pointer_base;
+            u32::try_from(at_pointer_base).ok()
+        }
+    }
+
+    /// A NUL-terminated ASCII string at `va`, at most
+    /// [`MAX_RTTI_NAME_LENGTH`] bytes, inside one section.
+    pub fn read_name(&self, va: u64) -> Result<String, NameError> {
+        let rva = self.rva_of(va).ok_or(NameError::OutsideImage)?;
+        let section = self.section_of_rva(rva).ok_or(NameError::OutsideImage)?;
+        let start = (rva - section.rva) as usize;
+        let rest = section.bytes.get(start..).ok_or(NameError::OutsideImage)?;
+        let window = &rest[..rest.len().min(MAX_RTTI_NAME_LENGTH + 1)];
+        let end = memchr::memchr(0, window).ok_or(NameError::Unterminated {
+            cap: MAX_RTTI_NAME_LENGTH,
+        })?;
+        let name = &window[..end];
+        if !name.iter().all(|b| b.is_ascii_graphic()) {
+            return Err(NameError::NotAscii);
+        }
+        Ok(String::from_utf8_lossy(name).into_owned())
+    }
+
+    /// What a slot's value is (seat 1, item 40). `memory` is the guest
+    /// memory a dump's module came from, for the one question the bytes
+    /// cannot answer: whether a word outside this module points at
+    /// something the memory holds (another module, the heap —
+    /// [`SlotKind::Foreign`]: a hooked slot, a rewritten import thunk) or is
+    /// just a number (a file, or an address the dump does not map).
+    pub fn slot_kind(&self, value: u64, memory: Option<&dyn MemoryTrait>) -> SlotKind {
+        let Some(rva) = self.rva_of(value) else {
+            let mapped = memory.is_some_and(|memory| memory.find_region(value).is_some());
+            return if mapped {
+                SlotKind::Foreign
+            } else {
+                SlotKind::NotCode
+            };
+        };
+        if !self.is_code_rva(rva) {
+            return SlotKind::NotCode;
+        }
+        if !self.is_64 || self.functions.is_empty() {
+            return SlotKind::Code;
+        }
+        match lookup_runtime_function(&self.functions, rva) {
+            Some(function) if function.begin == rva => SlotKind::FunctionEntry,
+            Some(_) => SlotKind::MidFunction,
+            None => SlotKind::Code,
+        }
+    }
+
+    /// Whether `value` is a code address of this image.
+    pub fn is_code_va(&self, value: u64) -> bool {
+        self.rva_of(value).is_some_and(|rva| self.is_code_rva(rva))
+    }
+
+    /// The slot walk every ABI shares: from `start` (the address point)
+    /// while each word is code (or `accept` says the word is a slot of
+    /// another kind), stopping at a recognised header, a non-code word, a
+    /// foreign pointer, the section end or the ceiling.
+    pub fn walk_slots(
+        &self,
+        start: u64,
+        headers: &HashSet<u64>,
+        accept: &dyn Fn(u64, u64) -> Option<SlotKind>,
+        symbols: Option<&dyn SymbolLookup>,
+        memory: Option<&dyn MemoryTrait>,
+        budget: &SlotBudget,
+    ) -> (Vec<Slot>, VTableEnd) {
+        let width = self.width() as u64;
+        let Some(section) = self.section_of(start) else {
+            return (Vec::new(), VTableEnd::SectionEnd);
+        };
+        let end = self.base + u64::from(section.end_rva());
+        let mut slots = Vec::new();
+        let mut at = start;
+        loop {
+            if at + width > end {
+                return (slots, VTableEnd::SectionEnd);
+            }
+            if at != start && headers.contains(&at) {
+                return (slots, VTableEnd::NextHeader { at });
+            }
+            let Some(value) = self.read_ptr(at) else {
+                return (slots, VTableEnd::SectionEnd);
+            };
+            let value = self.rebase(value);
+            let kind = match accept(at, value) {
+                Some(kind) => kind,
+                None => match self.slot_kind(value, memory) {
+                    SlotKind::NotCode => return (slots, VTableEnd::NotCode { at, value }),
+                    // A pointer into **another module** that this memory
+                    // holds: in a dump that is either a hooked slot in the
+                    // middle of a vtable or the first entry of the next
+                    // table (an IAT, a delay-load thunk array). The two are
+                    // told apart by one word of lookahead — a hooked slot
+                    // has the class's own code after it, a following table
+                    // does not — so that `SlotKind::Foreign` reaches the
+                    // consumer, which is the difference between "this slot
+                    // was hooked" and "this vtable ends here" and the whole
+                    // reason a dump is being read (review M4, critique item
+                    // 44). A run may not *begin* with one.
+                    SlotKind::Foreign
+                        if !slots.is_empty()
+                            && self
+                                .read_ptr(at + width)
+                                .map(|next| self.rebase(next))
+                                .is_some_and(|next| self.is_code_va(next)) =>
+                    {
+                        SlotKind::Foreign
+                    }
+                    SlotKind::Foreign => return (slots, VTableEnd::Foreign { at, value }),
+                    kind => kind,
+                },
+            };
+            let symbol = symbols.and_then(|s| s.symbol_at(value));
+            let kind = match &symbol {
+                Some(name)
+                    if crate::demangle::msvc_symbols::is_thunk_symbol(name)
+                        || crate::demangle::itanium_symbols::is_thunk_symbol(name) =>
+                {
+                    SlotKind::Thunk
+                }
+                _ => kind,
+            };
+            if !budget.spend() {
+                return (
+                    slots,
+                    VTableEnd::ImageBudget {
+                        slots: MAX_RTTI_SLOTS_PER_IMAGE,
+                    },
+                );
+            }
+            slots.push(Slot {
+                va: value,
+                kind,
+                symbol,
+            });
+            if slots.len() >= MAX_VTABLE_SLOTS {
+                return (
+                    slots,
+                    VTableEnd::Ceiling {
+                        slots: MAX_VTABLE_SLOTS,
+                    },
+                );
+            }
+            at += width;
+        }
+    }
+}
+
+/// Why a name could not be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NameError {
+    OutsideImage,
+    Unterminated { cap: usize },
+    NotAscii,
+}
+
+impl std::fmt::Display for NameError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NameError::OutsideImage => f.write_str("the name lies outside the image's sections"),
+            NameError::Unterminated { cap } => {
+                write!(
+                    f,
+                    "the name is not NUL-terminated within MAX_RTTI_NAME_LENGTH ({cap})"
+                )
+            }
+            NameError::NotAscii => f.write_str("the name holds bytes that are not printable ASCII"),
+        }
+    }
+}
+
+/// Readable, initialised, not discardable, not code (unless asked).
+fn should_scan(characteristics: u32, raw_size: u32, options: &RecoverOptions) -> bool {
+    let readable = characteristics & SCN_READ != 0;
+    let initialised = characteristics & SCN_UNINITIALIZED == 0 && raw_size != 0;
+    let discardable = characteristics & SCN_DISCARDABLE != 0;
+    let code = characteristics & SCN_EXECUTE != 0;
+    readable && initialised && !discardable && (!code || options.scan_code_sections)
+}
+
+/// The named imports with their IAT slots: one walk over the descriptors
+/// for both doors, reading INT names and IAT values through the module
+/// view. Ordinal imports are skipped (they have no name to match a
+/// `__cxxabiv1` vtable by). Bounded by [`MAX_RTTI_CANDIDATES`] entries.
+fn read_imports(module: &Module<'_>, directory: Option<(u32, u32)>) -> Vec<ImportSlot> {
+    let mut out = Vec::new();
+    let Some((directory_rva, _)) = directory else {
+        return out;
+    };
+    if directory_rva == 0 {
+        return out;
+    }
+    let width = module.width() as u64;
+    let mut descriptor = module.base + u64::from(directory_rva);
+    let mut descriptors = 0usize;
+    while let Some(lookup_rva) = module.read_u32(descriptor) {
+        let name_rva = module.read_u32(descriptor + 12).unwrap_or(0);
+        let iat_rva = module.read_u32(descriptor + 16).unwrap_or(0);
+        if lookup_rva == 0 && name_rva == 0 && iat_rva == 0 {
+            break;
+        }
+        descriptors += 1;
+        if descriptors > 4096 {
+            break;
+        }
+        descriptor += 20;
+        if name_rva == 0 || iat_rva == 0 {
+            continue;
+        }
+        let library = module
+            .read_name(module.base + u64::from(name_rva))
+            .unwrap_or_default();
+        let lookup = if lookup_rva != 0 { lookup_rva } else { iat_rva };
+        let mut index = 0u64;
+        loop {
+            let entry_va = module.base + u64::from(lookup) + index * width;
+            let Some(entry) = module.read_ptr(entry_va) else {
+                break;
+            };
+            if entry == 0 {
+                break;
+            }
+            let ordinal_bit = if module.is_64 { 1u64 << 63 } else { 1u64 << 31 };
+            let slot_va = module.base + u64::from(iat_rva) + index * width;
+            index += 1;
+            if out.len() >= MAX_RTTI_CANDIDATES {
+                return out;
+            }
+            if entry & ordinal_bit != 0 {
+                continue;
+            }
+            let hint_name = module.base + (entry & 0x7FFF_FFFF);
+            let Ok(name) = module.read_name(hint_name + 2) else {
+                continue;
+            };
+            let value = module.read_ptr(slot_va).unwrap_or(0);
+            out.push(ImportSlot {
+                library: library.clone(),
+                name,
+                slot_va,
+                value,
+            });
+        }
+    }
+    out
+}
+
+// ===========================================================================
+// Scanning helpers
+// ===========================================================================
+
+/// Every aligned `width`-byte word of `bytes` as `(offset, value)`.
+pub(crate) fn words(bytes: &[u8], width: usize) -> impl Iterator<Item = (usize, u64)> + '_ {
+    bytes
+        .chunks_exact(width)
+        .enumerate()
+        .map(move |(index, chunk)| {
+            let value = if width == 8 {
+                u64::from_le_bytes(chunk.try_into().unwrap())
+            } else {
+                u64::from(u32::from_le_bytes(chunk.try_into().unwrap()))
+            };
+            (index * width, value)
+        })
+}
+
+/// Which sections a scan reads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Scope {
+    /// The data sections ([`SectionView::scanned`]): readable, initialised,
+    /// not discardable, not code — where a *shape* is looked for (a Rust
+    /// header, an Itanium typeinfo), because code bytes look like anything.
+    Data,
+    /// Those and the executable sections too — for a scan whose hits are
+    /// **structurally validated** (a 4-byte reference to a known descriptor
+    /// that must then pass the locator self-check and name a hierarchy
+    /// descriptor): what finds the RTTI of an x86 System32 DLL, which is
+    /// linked `/MERGE:.rdata=.text` and has no data section for its
+    /// locators and vftables at all (measured on `msvcp140.dll`,
+    /// `combase.dll`, `d3d11.dll` from `SysWOW64`; seat 1, item 42).
+    DataAndCode,
+}
+
+/// Run `f` over every section in `scope` — under `parallel`, on rayon's
+/// pool — and concatenate the results in section order (the caller sorts
+/// by VA; the concatenation order is the same either way).
+pub(crate) fn over_sections<'a, T: Send>(
+    module: &'a Module<'a>,
+    scope: Scope,
+    f: impl Fn(&'a SectionView<'a>) -> Vec<T> + Sync + Send,
+) -> Vec<T> {
+    let scanned: Vec<&SectionView<'_>> = module
+        .sections
+        .iter()
+        .filter(|s| s.scanned || (scope == Scope::DataAndCode && s.is_code && s.initialised))
+        .collect();
+    #[cfg(feature = "parallel")]
+    {
+        use rayon::prelude::*;
+        scanned
+            .par_iter()
+            .map(|s| f(s))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+    #[cfg(not(feature = "parallel"))]
+    {
+        scanned.iter().flat_map(|s| f(s)).collect()
+    }
+}
+
+// ===========================================================================
+// Diagnostics with a per-code cap
+// ===========================================================================
+
+/// The diagnostics sink: at most [`MAX_RTTI_DIAGNOSTICS_PER_CODE`] entries
+/// per `(code, subject-kind)`, then one `…and N more` line with the exact
+/// count.
+pub(crate) struct Sink {
+    entries: Vec<Refusal>,
+    counts: BTreeMap<(&'static str, String), usize>,
+}
+
+impl Sink {
+    pub fn new() -> Self {
+        Sink {
+            entries: Vec::new(),
+            counts: BTreeMap::new(),
+        }
+    }
+
+    /// Push under `code`, counted under `bucket` (a short kind name so the
+    /// cap is per kind of finding, not per code).
+    pub fn push(
+        &mut self,
+        severity: Severity,
+        code: &'static str,
+        bucket: &str,
+        subject: String,
+        message: String,
+    ) {
+        let count = self.counts.entry((code, bucket.to_string())).or_insert(0);
+        *count += 1;
+        if *count <= MAX_RTTI_DIAGNOSTICS_PER_CODE {
+            self.entries
+                .push(Refusal::new(severity, subject, message, code));
+        }
+    }
+
+    pub fn note(
+        &mut self,
+        code: &'static str,
+        bucket: &str,
+        subject: impl Into<String>,
+        message: impl Into<String>,
+    ) {
+        self.push(Severity::Note, code, bucket, subject.into(), message.into());
+    }
+
+    pub fn degraded(
+        &mut self,
+        code: &'static str,
+        bucket: &str,
+        subject: impl Into<String>,
+        message: impl Into<String>,
+    ) {
+        self.push(
+            Severity::Degraded,
+            code,
+            bucket,
+            subject.into(),
+            message.into(),
+        );
+    }
+
+    pub fn finish(mut self) -> Diagnostics {
+        let mut diagnostics = Diagnostics::new();
+        let overflow: Vec<(&'static str, String, usize)> = self
+            .counts
+            .iter()
+            .filter(|(_, n)| **n > MAX_RTTI_DIAGNOSTICS_PER_CODE)
+            .map(|((code, bucket), n)| (*code, bucket.clone(), *n))
+            .collect();
+        for (code, bucket, n) in overflow {
+            let severity = self
+                .entries
+                .iter()
+                .find(|e| e.code == code)
+                .map(|e| e.severity)
+                .unwrap_or(Severity::Note);
+            self.entries.push(Refusal::new(
+                severity,
+                bucket.clone(),
+                format!(
+                    "…and {} more {bucket} findings under {code} (of {n}) not listed: MAX_RTTI_DIAGNOSTICS_PER_CODE is {MAX_RTTI_DIAGNOSTICS_PER_CODE}",
+                    n - MAX_RTTI_DIAGNOSTICS_PER_CODE
+                ),
+                code,
+            ));
+        }
+        for entry in self.entries {
+            diagnostics.push(entry);
+        }
+        diagnostics
+    }
+}
+
+// ===========================================================================
+// What a scanner hands back
+// ===========================================================================
+
+/// One ABI's findings before ids are assigned — the orchestrator merges,
+/// sorts and numbers.
+pub(crate) struct Found {
+    pub type_descriptors: Vec<TypeDescriptor>,
+    pub classes: Vec<Class>,
+    pub all_bases: Vec<Vec<super::BaseRef>>,
+    pub vtables: Vec<VTable>,
+    pub vtts: Vec<Vtt>,
+    /// Header-word VAs this ABI recognised (the stop set for every slot
+    /// walk): MSVC the COL-pointer word before a vftable; Itanium the
+    /// `offset_to_top` word; Rust the header's first word.
+    pub headers: HashSet<u64>,
+    /// The summary line for `PE0046`.
+    pub summary: String,
+}
+
+impl Found {
+    pub fn empty(summary: String) -> Self {
+        Found {
+            type_descriptors: Vec::new(),
+            classes: Vec::new(),
+            all_bases: Vec::new(),
+            vtables: Vec::new(),
+            vtts: Vec::new(),
+            headers: HashSet::new(),
+            summary,
+        }
+    }
+}
+
+// ===========================================================================
+// The orchestrator
+// ===========================================================================
+
+/// The indices `0..n` sorted by `key` (stable, so equal keys keep their
+/// discovery order).
+fn permutation(n: usize, key: impl Fn(usize) -> u64) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by_key(|&i| key(i));
+    order
+}
+
+/// `inverse[old] = new` for a permutation `order[new] = old`.
+fn inverse(order: &[usize]) -> Vec<usize> {
+    let mut inverse = vec![0; order.len()];
+    for (new, &old) in order.iter().enumerate() {
+        inverse[old] = new;
+    }
+    inverse
+}
+
+pub(crate) fn recover(
+    module: &Module<'_>,
+    symbols: Option<&dyn SymbolLookup>,
+    options: &RecoverOptions,
+    memory: Option<&dyn MemoryTrait>,
+) -> Result<TypeInfo, PeRttiError> {
+    let mut sink = Sink::new();
+    let scanned: Vec<String> = module
+        .sections
+        .iter()
+        .filter(|s| s.scanned)
+        .map(|s| s.name.clone())
+        .collect();
+    for (section, rva, len) in &module.missing {
+        sink.degraded(
+            diagnostics::RTTI_SCAN_SUMMARY,
+            "missing page",
+            format!("section {section}"),
+            format!(
+                "RVA {rva:#x}+{len:#x} of section `{section}` is not in the memory: read as zero, so nothing in it was found"
+            ),
+        );
+    }
+    if scanned.is_empty() {
+        sink.note(
+            diagnostics::ABI_SCANNER_SKIPPED,
+            "no sections",
+            "type recovery",
+            "the image has no readable, initialised, non-code, non-discardable section: nothing was scanned (RecoverOptions::scan_code_sections reads the code sections too)",
+        );
+    }
+
+    // Phase 1: every ABI discovers its headers and objects.
+    let mut founds: Vec<(Abi, Found)> = Vec::new();
+    let budget = SlotBudget::new();
+    let msvc = super::msvc::scan(module, symbols, &mut sink);
+    let itanium = super::itanium::scan(module, symbols, options, memory, &budget, &mut sink);
+    let rust = super::rust::scan(module, symbols, memory, &budget, &mut sink);
+    let mut headers: HashSet<u64> = HashSet::new();
+    for found in [&msvc, &itanium, &rust] {
+        headers.extend(found.headers.iter().copied());
+    }
+    // Phase 2: slot walks with the union of headers.
+    let mut msvc = msvc;
+    let mut itanium = itanium;
+    let mut rust = rust;
+    super::msvc::walk(module, &mut msvc, &headers, symbols, memory, &budget);
+    super::itanium::walk(module, &mut itanium, &headers, symbols, memory, &budget);
+    super::rust::walk(module, &mut rust, &headers, symbols, memory, &budget);
+    let summaries = [
+        msvc.summary.clone(),
+        itanium.summary.clone(),
+        rust.summary.clone(),
+    ];
+    founds.push((Abi::Msvc, msvc));
+    founds.push((Abi::Itanium, itanium));
+    founds.push((Abi::Rust, rust));
+
+    // Merge: renumber classes, descriptors, vtables and VTTs across ABIs,
+    // each list sorted by address.
+    let mut abi_seen = Vec::new();
+    let mut classes = Vec::new();
+    let mut all_bases = Vec::new();
+    let mut type_descriptors = Vec::new();
+    let mut vtables = Vec::new();
+    let mut vtts = Vec::new();
+    for (abi, found) in founds {
+        if found.classes.is_empty() && found.vtables.is_empty() && found.type_descriptors.is_empty()
+        {
+            continue;
+        }
+        // The union is checked **as each block lands**, before the next ABI's
+        // ids are computed, so the refusal is a bound on the work and not
+        // only on the report (review M7; each scanner has already capped
+        // its own class list before doing the per-class work).
+        if classes.len() + found.classes.len() > MAX_RTTI_CLASSES {
+            return Err(PeRttiError::TooManyClasses {
+                count: classes.len() + found.classes.len(),
+                cap: MAX_RTTI_CLASSES,
+            });
+        }
+        if vtables.len() + found.vtables.len() > MAX_RTTI_VTABLES {
+            return Err(PeRttiError::TooManyVTables {
+                count: vtables.len() + found.vtables.len(),
+                cap: MAX_RTTI_VTABLES,
+            });
+        }
+        abi_seen.push(abi);
+        let class_offset = classes.len() as u32;
+        let descriptor_offset = type_descriptors.len() as u32;
+        let vtable_offset = vtables.len() as u32;
+        let shift_class = |id: super::ClassId| super::ClassId(id.0 + class_offset);
+        let shift_vtable = |id: VTableId| VTableId(id.0 + vtable_offset);
+        for mut class in found.classes {
+            class.id = shift_class(class.id);
+            class.type_descriptor =
+                super::TypeDescriptorId(class.type_descriptor.0 + descriptor_offset);
+            for base in &mut class.bases {
+                base.base = shift_class(base.base);
+            }
+            for vtable in &mut class.vtables {
+                *vtable = shift_vtable(*vtable);
+            }
+            for object in &mut class.rtti_objects {
+                object.class = object.class.map(shift_class);
+            }
+            classes.push(class);
+        }
+        for mut bases in found.all_bases {
+            for base in &mut bases {
+                base.base = shift_class(base.base);
+            }
+            all_bases.push(bases);
+        }
+        for mut descriptor in found.type_descriptors {
+            descriptor.id = super::TypeDescriptorId(descriptor.id.0 + descriptor_offset);
+            descriptor.class = descriptor.class.map(shift_class);
+            if let super::TypeKind::Pointer { pointee, .. } = &mut descriptor.kind {
+                *pointee = pointee.map(|p| super::TypeDescriptorId(p.0 + descriptor_offset));
+            }
+            type_descriptors.push(descriptor);
+        }
+        for mut vtable in found.vtables {
+            vtable.id = shift_vtable(vtable.id);
+            vtable.class = vtable.class.map(shift_class);
+            vtable.for_base = vtable.for_base.map(shift_class);
+            if let super::VTableKind::Construction {
+                subobject,
+                in_class,
+                ..
+            } = &mut vtable.kind
+            {
+                *subobject = shift_class(*subobject);
+                *in_class = shift_class(*in_class);
+            }
+            vtables.push(vtable);
+        }
+        for mut vtt in found.vtts {
+            vtt.class = shift_class(vtt.class);
+            for entry in &mut vtt.entries {
+                *entry = shift_vtable(*entry);
+            }
+            vtts.push(vtt);
+        }
+    }
+    if budget.exhausted() {
+        sink.degraded(
+            diagnostics::RTTI_CEILING,
+            "image slot budget",
+            "type recovery",
+            format!(
+                "the image's joint slot budget MAX_RTTI_SLOTS_PER_IMAGE ({MAX_RTTI_SLOTS_PER_IMAGE}) ran out: the vtable it ran out inside ends with VTableEnd::ImageBudget and every run after it is empty"
+            ),
+        );
+    }
+    // Sort every list by address across the ABI blocks and renumber — the
+    // pinned order is "ascending by VA", the same under `parallel` and
+    // without it — rewriting every id that points into a list.
+    let class_order = permutation(classes.len(), |i| classes[i].type_descriptor_va);
+    let descriptor_order = permutation(type_descriptors.len(), |i| type_descriptors[i].va);
+    let vtable_order = permutation(vtables.len(), |i| vtables[i].va);
+    let class_map = inverse(&class_order);
+    let descriptor_map = inverse(&descriptor_order);
+    let vtable_map = inverse(&vtable_order);
+    let map_class = |id: super::ClassId| super::ClassId(class_map[id.0 as usize] as u32);
+    let map_descriptor =
+        |id: super::TypeDescriptorId| super::TypeDescriptorId(descriptor_map[id.0 as usize] as u32);
+    let map_vtable = |id: VTableId| VTableId(vtable_map[id.0 as usize] as u32);
+    let mut classes: Vec<Class> = class_order.iter().map(|&i| classes[i].clone()).collect();
+    let mut all_bases: Vec<Vec<super::BaseRef>> =
+        class_order.iter().map(|&i| all_bases[i].clone()).collect();
+    let mut type_descriptors: Vec<TypeDescriptor> = descriptor_order
+        .iter()
+        .map(|&i| type_descriptors[i].clone())
+        .collect();
+    let mut vtables: Vec<VTable> = vtable_order.iter().map(|&i| vtables[i].clone()).collect();
+    for (index, class) in classes.iter_mut().enumerate() {
+        class.id = super::ClassId(index as u32);
+        class.type_descriptor = map_descriptor(class.type_descriptor);
+        for base in &mut class.bases {
+            base.base = map_class(base.base);
+        }
+        for vtable in &mut class.vtables {
+            *vtable = map_vtable(*vtable);
+        }
+        class.vtables.sort();
+        for object in &mut class.rtti_objects {
+            object.class = object.class.map(map_class);
+        }
+    }
+    for bases in &mut all_bases {
+        for base in bases {
+            base.base = map_class(base.base);
+        }
+    }
+    for (index, descriptor) in type_descriptors.iter_mut().enumerate() {
+        descriptor.id = super::TypeDescriptorId(index as u32);
+        descriptor.class = descriptor.class.map(map_class);
+        if let super::TypeKind::Pointer { pointee, .. } = &mut descriptor.kind {
+            *pointee = pointee.map(map_descriptor);
+        }
+    }
+    for (index, vtable) in vtables.iter_mut().enumerate() {
+        vtable.id = VTableId(index as u32);
+        vtable.class = vtable.class.map(map_class);
+        vtable.for_base = vtable.for_base.map(map_class);
+        if let super::VTableKind::Construction {
+            subobject,
+            in_class,
+            ..
+        } = &mut vtable.kind
+        {
+            *subobject = map_class(*subobject);
+            *in_class = map_class(*in_class);
+        }
+    }
+    for vtt in &mut vtts {
+        vtt.class = map_class(vtt.class);
+        for entry in &mut vtt.entries {
+            *entry = map_vtable(*entry);
+        }
+    }
+    vtts.sort_by_key(|v| v.va);
+    let hierarchy = ClassHierarchy::build(&classes, all_bases);
+    // A base chain deeper than the search will walk is named **here**, where
+    // every other ceiling in this task is named, rather than left for the
+    // consumer's first `paths_to` to discover (review H1: a well-formed
+    // 60,000-link chain scanned clean and then killed the process). The
+    // check is iterative and memoised over the graph, so it costs one pass
+    // for the whole image rather than one walk per class (re-review R2).
+    {
+        let (count, named) = hierarchy.chains_at_or_past_the_cap(MAX_RTTI_DIAGNOSTICS_PER_CODE);
+        let deep: Vec<(String, String)> = named
+            .into_iter()
+            .map(|(class, at)| {
+                (
+                    classes[class.0 as usize].name.clone(),
+                    classes[at.0 as usize].name.clone(),
+                )
+            })
+            .collect();
+        for (class, at) in deep {
+            sink.degraded(
+                diagnostics::RTTI_CEILING,
+                "base chain depth",
+                format!("class `{class}`"),
+                format!(
+                    "the chain of direct bases below `{class}` reaches MAX_HIERARCHY_PATH_DEPTH ({MAX_HIERARCHY_PATH_DEPTH}) hops at `{at}`: ClassHierarchy::paths_to stops there, and try_paths_to says so rather than returning a short answer"
+                ),
+            );
+        }
+        if count > 0 {
+            sink.note(
+                diagnostics::RTTI_CEILING,
+                "base chain depth summary",
+                "type recovery",
+                format!(
+                    "{count} class(es) have a base chain at or past MAX_HIERARCHY_PATH_DEPTH ({MAX_HIERARCHY_PATH_DEPTH})"
+                ),
+            );
+        }
+    }
+    sink.note(
+        diagnostics::RTTI_SCAN_SUMMARY,
+        "summary",
+        "type recovery",
+        format!(
+            "scanned {} data section(s) [{}] of the {} image ({}), the MSVC reference scans also over the code section(s) [{}]: {}; {} class(es), {} vtable(s), {} type descriptor(s), {} VTT(s), {} slot(s) of the image budget",
+            scanned.len(),
+            scanned.join(", "),
+            if module.is_64 { "PE32+" } else { "PE32" },
+            module.source,
+            module
+                .sections
+                .iter()
+                .filter(|s| s.is_code && s.initialised)
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            summaries.join("; "),
+            classes.len(),
+            vtables.len(),
+            type_descriptors.len(),
+            vtts.len(),
+            budget.spent()
+        ),
+    );
+    let info = TypeInfo {
+        image_base: module.base,
+        is_64_bit: module.is_64,
+        classes,
+        vtables,
+        type_descriptors,
+        vtts,
+        hierarchy,
+        abi_seen,
+        sections_scanned: scanned,
+        diagnostics: sink.finish(),
+    };
+    debug_assert!(info.validate().is_ok(), "{:?}", info.validate());
+    Ok(info)
+}
+
+/// The image's joint slot budget (review M7).
+///
+/// [`MAX_VTABLE_SLOTS`] bounds one run and [`MAX_RTTI_VTABLES`] bounds the
+/// count, but their product is not a bound on the work, and both
+/// whole-image ceilings were checked only after everything had been built
+/// — a refusal to *report* rather than a bound on the allocation. This is
+/// the budget the slot walk spends as it goes: `Cell` rather than an atomic
+/// because a scanner's slot walks run on one thread (the fan-out is per
+/// section, in the discovery pass).
+pub(crate) struct SlotBudget {
+    left: std::cell::Cell<usize>,
+}
+
+impl SlotBudget {
+    pub fn new() -> Self {
+        SlotBudget {
+            left: std::cell::Cell::new(MAX_RTTI_SLOTS_PER_IMAGE),
+        }
+    }
+
+    /// One slot, or `false` when the budget is gone.
+    pub fn spend(&self) -> bool {
+        let left = self.left.get();
+        if left == 0 {
+            return false;
+        }
+        self.left.set(left - 1);
+        true
+    }
+
+    /// Whether the budget ran out at any point.
+    pub fn exhausted(&self) -> bool {
+        self.left.get() == 0
+    }
+
+    /// How many slots were spent.
+    pub fn spent(&self) -> usize {
+        MAX_RTTI_SLOTS_PER_IMAGE - self.left.get()
+    }
+}

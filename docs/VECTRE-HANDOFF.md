@@ -627,6 +627,97 @@ exec.execute_win32_function(..)                    // Win32 ABI (stdcall/fastcal
     `PeImportsRebuildError`, all `#[non_exhaustive]`; codes
     `PE0050`..`PE0053`.
 
+- **Type recovery** (`rdex::rtti`, wave 6 task 6 — your item 12, done to the
+  three ABIs a Windows binary carries). `recover_types(&image, symbols)` /
+  `recover_types_from_memory(memory, base, symbols)` → `TypeInfo`: the
+  classes with their names (demangled through the canonical crates; the
+  raw name beside it), the direct bases (`Class::bases`) and the transitive
+  list with complete-object offsets and depths
+  (`hierarchy.all_bases(id)`), every vtable with its address point, its
+  slots (typed: `FunctionEntry`/`MidFunction`/`Code`/`Foreign`/`NotCode`/
+  `Vacant`/`TraitVPtr`/`Thunk`), why its run ended, its per-ABI raw header
+  (`MsvcHeader { col_va, offset, cd_offset, .. }`, `ItaniumHeader {
+  vcall_offsets, vbase_offsets, offset_to_top, typeinfo_va, group_start }`,
+  `RustHeader { drop_in_place: Option<u64>, size, align, trait_path }`),
+  its **linker name** (`??_7Multi@rdex_fixture@@6BSingle@1@@`,
+  `_ZTVN2fx4LeftE`, `_ZTCN12rdex_fixture7DiamondE0_NS_4LeftE`,
+  `impl$<T, Trait>::vtable$`) and where it came from (`SymbolSource::{Pdb,
+  Computed, None}`), and every `??_R0..R4` / `_ZTI`/`_ZTS`/`_ZTV`/`_ZTC`/
+  `_ZTT` object as a nameable `RttiObject`. What this means for your
+  listing:
+  - **Without a PDB**, MSVC vftables and every RTTI object are named by
+    the compiler's own rule (held to the PDB's names on both widths of the
+    compiled fixture, 34/34), Itanium groups by their typeinfo (55/55
+    against clang's PDB, 0 disagreements against `libstdc++-6.dll`'s
+    export table), Rust vtables are shape-only (`SymbolSource::None` —
+    the honest answer, not `off_…`). **Slot names come from a PDB only**
+    (`Slot::symbol`); without one the listing has the vtable's name, not
+    the methods'.
+  - `VTable::va` is what a vptr holds: the first method slot for C++, the
+    **header's first word** for Rust.
+  - An Itanium `_ZTV` symbol is at the **group start**
+    (`symbol_va`), not at the address point; construction vtables are
+    told from a base's own only by the VTT, else `VTableKind::Ambiguous`
+    — never silently the class's own.
+  - A virtual base's offset in the complete object is
+    `resolved_in_complete_object` when the image settles it (MSVC: through
+    the class's own locators; Itanium: the primary vtable's vbase word),
+    `None` with a `PE0047` note otherwise. `ThroughVbtable` keeps `mdisp`.
+  - Nothing here is a jump table: those are decoded from the code that
+    uses them (item 13, task 6b).
+  - x86 System32 DLLs are linked `/MERGE:.rdata=.text`; the MSVC reference
+    scans read code sections too (their hits are structurally validated),
+    the Rust and Itanium shape scanners do not (`RecoverOptions::scan_code_sections`).
+  - Every refusal, ceiling and unresolved offset is a `Diagnostics` entry
+    `PE0040`..`PE0049`; `PE0046` is the scan summary (what was read, what
+    each ABI counted) — an image with no RTTI produces a number, not an
+    empty list.
+  - `ResolvedSymbol::demangled()` renders a resolved name through
+    `demangle::any`; `PeSymbolizer` now finds a PDB whose RSDS record is a
+    bare file name beside the module (every Rust binary's, `cargo test`'s
+    own included).
+  - Ceilings in `rdex::limits`: `MAX_RTTI_CLASSES` (200,000),
+    `MAX_RTTI_VTABLES` (500,000), `MAX_RTTI_BASES_PER_CLASS` (1,024),
+    `MAX_RTTI_NAME_LENGTH` (4,096), `MAX_RTTI_TREE_DEPTH` (64),
+    `MAX_VTABLE_SLOTS`, `MAX_ITANIUM_PRELUDE_WORDS`, `MAX_VTT_ENTRIES`,
+    `MAX_RTTI_CANDIDATES`, `MAX_RTTI_DIAGNOSTICS_PER_CODE`,
+    `MAX_HIERARCHY_PATH_DEPTH` (64), `MAX_HIERARCHY_PATHS` (4,096) and
+    `MAX_HIERARCHY_PATH_STEPS` (1,000,000) —
+    **`paths_to` is bounded in the answer *and* in the work**: the first
+    two bound what comes back, the third bounds the search itself, which
+    they do not (a target that is unreachable leaves the path count at zero
+    while the walk enumerates the whole path space). `try_paths_to` tells
+    you which bound it hit rather than handing back a short answer; a base
+    chain at or past the depth cap is **named** at scan time (`PE0042`) —
+    named, not refused: the classes are still reported — so a hostile file
+    can turn a listing neither into a stack overflow nor into a hang. The
+    transitive-base list is a list of *subobjects*, so a base reached by
+    two paths is two entries and a diamond-rich graph is exponential in the
+    answer: `MAX_RTTI_BASES_PER_CLASS` bounds it, on both ABIs, and says so
+    (`PE0042`) —
+    `MAX_RTTI_SLOTS_PER_IMAGE` (4,000,000, the joint slot budget) and
+    `MAX_DEMANGLED_LEN` (65,536, on the *returned* name).
+  - A name rdex cannot render **correctly** is not rendered at all:
+    `msvc-demangler` turns the `__unaligned` and `__restrict` pointer
+    modifiers into a different type, so `demangle::msvc` refuses those
+    descriptors and type recovery reports the raw name with a `PE0040`
+    note. One name of `mfc140u.dll` at each width is affected; the
+    alternative was publishing `struct _ITEMIDLIST & const *` for
+    `struct _ITEMIDLIST __unaligned *`. The test is four characters of
+    lexing rather than a grammar, and `@` separates scopes as well as
+    template arguments, so a class whose **enclosing scope** is spelled
+    like a pointer modifier (`class PFAB::Foo`) is refused with them: zero
+    of the 2,165 descriptors measured on this host, and a raw name with a
+    reason beats a wrong type without one.
+
+**What changed for you outside type recovery** (one behaviour change, in
+`PeSymbolizer`): `load_pdb_symbols` now looks for the PDB beside the
+**module** as well as at the RSDS path and in the current directory. It is
+what makes a Rust binary's own PDB load at all (the RSDS record there is a
+bare file name), and it means `PeSymbolizer` will now find PDBs it used to
+miss — more names, never different ones. If you relied on a module's
+symbols *not* resolving, that is the line that changed.
+
 ### 1.5 The engine directly (`remu64::Engine`)
 
 `Engine::<OwnedMemory>::new(EngineMode::Mode64)`, `Engine::new_memory(mode, mem)`,

@@ -52,3 +52,17 @@ pub trait Symbolizer {
         address: u64,
     ) -> Option<ResolvedSymbol<'_>>;
 }
+
+impl ResolvedSymbol<'_> {
+    /// The symbol's name demangled through [`crate::demangle::any`] —
+    /// `class ns::Foo::method(int)`, `vtable for ns::Foo`,
+    /// `core::ptr::drop_in_place` — or `None` when the address resolved to
+    /// no name or the name is not a mangled one (an export's plain
+    /// `CreateFileW` stays as it is: ask [`SymbolInfo::name`] for that).
+    /// Wave 6 task 6: a method rather than a field, so [`ResolvedSymbol`]
+    /// stays constructible as it was.
+    pub fn demangled(&self) -> Option<String> {
+        let name = self.symbol.name.as_deref()?;
+        crate::demangle::any(name).ok().map(|d| d.name)
+    }
+}

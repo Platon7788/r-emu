@@ -548,6 +548,182 @@ pub const MAX_IMPORT_DESCRIPTORS: usize = 0x1_0000;
 /// Enforced by `pe_imports_rebuild.rs` (the C-string reader the delay-load
 /// walker uses).
 pub const MAX_IMPORT_NAME_LENGTH: usize = 4096;
+// ---------------------------------------------------------------------------
+// Wave 6 task 6: type recovery (`rtti/`). The brief names the first four;
+// seat 1's critique (items 51–58) names the rest.
+// ---------------------------------------------------------------------------
+
+/// The most class-like type descriptors type recovery will model in one
+/// image: 200,000. The largest shipped image the oracle reads
+/// (`Windows.UI.Xaml.dll`) has under 500; a hostile image whose every
+/// `.?AV` string is a descriptor is refused whole naming the count
+/// (`PeRttiError::TooManyClasses`).
+///
+/// Enforced by `rtti/scan.rs`.
+pub const MAX_RTTI_CLASSES: usize = 200_000;
+
+/// The most vtables type recovery will model in one image: 500,000.
+///
+/// Enforced by `rtti/scan.rs` (`PeRttiError::TooManyVTables`).
+pub const MAX_RTTI_VTABLES: usize = 500_000;
+
+/// The most base-class-array entries (MSVC) or `__base_info` entries
+/// (Itanium) read for one class: 1,024. A class listing more is degraded by
+/// name (`PE0042`) with the entries read so far.
+///
+/// It bounds the **transitive** list either way, which is one list read and
+/// one list built: MSVC's base-class array is the whole closure in the
+/// file, while Itanium's closure is walked from the direct `__base_info`
+/// chains — and a walk of a diamond-rich graph is exponential in the
+/// *answer* (a base reached by *k* paths is *k* subobject entries, as the
+/// ABI and MSVC's own array have it), so the entry count is what bounds the
+/// work. A well-formed 3 KB image of 24 stacked diamonds took 49.6 s to
+/// scan without this (re-review R2); with it, milliseconds.
+///
+/// Enforced by `rtti/msvc.rs`, `rtti/itanium.rs`.
+pub const MAX_RTTI_BASES_PER_CLASS: usize = 1024;
+
+/// The longest type-descriptor name or `_ZTS` string read, in bytes, NUL
+/// excluded: 4096 — the same bound the export readers apply
+/// ([`MAX_EXPORT_NAME_LENGTH`]). An unterminated name is refused at this
+/// many bytes naming the descriptor (`PE0040`).
+///
+/// Enforced by `rtti/scan.rs` (the C-string reader every scanner shares).
+pub const MAX_RTTI_NAME_LENGTH: usize = 4096;
+
+/// The deepest base-class-array tree, hierarchy-descriptor chain, or
+/// Itanium base recursion followed: 64 — the cycle guard of seat 1's item
+/// 10. A deeper walk is degraded by name (`PE0041`).
+///
+/// Enforced by `rtti/msvc.rs`, `rtti/itanium.rs`.
+pub const MAX_RTTI_TREE_DEPTH: usize = 64;
+
+/// The most slots read for one vtable: 65,536 (`VTableEnd::Ceiling`).
+///
+/// Enforced by `rtti/scan.rs` (the slot walk every ABI shares).
+pub const MAX_VTABLE_SLOTS: usize = 65_536;
+
+/// The most words walked backward from an Itanium address point for the
+/// vcall and vbase offsets before `offset_to_top`: 4096 (seat 1, item 53).
+///
+/// Enforced by `rtti/itanium.rs`.
+pub const MAX_ITANIUM_PRELUDE_WORDS: usize = 4096;
+
+/// The most entries read for one VTT: 65,536 (seat 1, item 54).
+///
+/// Enforced by `rtti/itanium.rs`.
+pub const MAX_VTT_ENTRIES: usize = 65_536;
+
+/// The most candidate structures one scanner pass will examine in one
+/// image — `.?A` strings, COL references, typeinfo-shaped words, Rust
+/// headers — before the rest are counted rather than read: 1,000,000
+/// (seat 1, item 58).
+///
+/// Enforced by `rtti/scan.rs`.
+pub const MAX_RTTI_CANDIDATES: usize = 1_000_000;
+
+/// The most [`crate::diagnostics::Diagnostics`] entries type recovery
+/// writes under one code: 64, then one `…and N more` entry with the exact
+/// count (seat 1, item 57) — so a packed image producing one refusal per
+/// candidate cannot make the diagnostics the allocation.
+///
+/// Enforced by `rtti/scan.rs`.
+pub const MAX_RTTI_DIAGNOSTICS_PER_CODE: usize = 64;
+
+/// The deepest chain of direct bases
+/// [`ClassHierarchy::paths_to`](crate::rtti::ClassHierarchy::paths_to)
+/// will walk, and the deepest a class's base chain may be before the scan
+/// names it: 64.
+///
+/// **This one exists because a well-formed file killed the process.** Seat
+/// 3 of the review protocol hand-built a PE32+ with 60,000
+/// `__si_class_type_info` objects chained head to tail — nothing malformed,
+/// every per-class ceiling satisfied ([`MAX_RTTI_TREE_DEPTH`] bounds
+/// `all_bases`, not the direct-base graph) — and the first call to
+/// `paths_to` aborted with `STATUS_STACK_OVERFLOW`. A chain at or past this
+/// depth is **named** at scan time with `PE0042` — named, not refused: the
+/// classes are still reported, and the search stops at this depth whatever
+/// the graph says (re-review R3(a)).
+///
+/// Enforced by `rtti/mod.rs` (`walk_paths`) and `rtti/scan.rs` (the
+/// scan-time naming).
+pub const MAX_HIERARCHY_PATH_DEPTH: usize = 64;
+
+/// The most paths
+/// [`ClassHierarchy::paths_to`](crate::rtti::ClassHierarchy::paths_to)
+/// will return for one `(from, to)` pair: 4096.
+///
+/// A depth cap alone does not bound the answer: a class with *k* diamonds
+/// above one base has 2^*k* paths to it, so 64 hops of a diamond-rich graph
+/// is 2^32 paths at the same depth. The largest count any real image has
+/// produced here is 2 (`Diamond` → `Base`, and `Rep` → `Base`); the largest
+/// on the shipped sample is 1. Reaching this cap is `PE0042` naming the
+/// constant, and [`ClassHierarchy::try_paths_to`](crate::rtti::ClassHierarchy::try_paths_to)
+/// says which cap was hit rather than handing back a short answer that
+/// looks complete.
+///
+/// It is a budget against an adversary rather than a measurement of benign
+/// input, and it has an image behind it: `rtti_hostile_test`'s layered
+/// diamond returns exactly 4,096 paths at 13 layers (2^12, one path per
+/// choice of side per layer) and `Err(Paths { cap })` at 14 — the numbers
+/// `rtti_hostile_test`'s own `LAYERS` uses (re-review R8; the numbers in
+/// this sentence were 14 and 18 until re-review 2's N1 read the test). No shipped binary measured
+/// here comes near it.
+///
+/// Enforced by `rtti/mod.rs` (`walk_paths`).
+pub const MAX_HIERARCHY_PATHS: usize = 4096;
+
+/// The most nodes
+/// [`ClassHierarchy::paths_to`](crate::rtti::ClassHierarchy::paths_to)
+/// will visit for one `(from, to)` pair: 1,000,000.
+///
+/// [`MAX_HIERARCHY_PATHS`] bounds the paths that *reach* `to`; it does not
+/// bound the search, because a target that is rare or unreachable leaves
+/// nothing incrementing while the walk enumerates the whole path space —
+/// 797 ms on a 24-layer diamond image, ×4 per two further layers
+/// (re-review R2). This is the work budget: a complete answer at the other
+/// two caps costs at most 4,096 × 64 = 262,144 visits, so a million leaves
+/// room above every answer this crate will return and still stops a
+/// crafted graph in milliseconds. Reaching it is
+/// [`PathSearchCap::Steps`](crate::rtti::PathSearchCap::Steps).
+///
+/// Enforced by `rtti/mod.rs` (`walk_paths`).
+pub const MAX_HIERARCHY_PATH_STEPS: usize = 1_000_000;
+
+/// The most [`Slot`](crate::rtti::Slot)s type recovery will build for one
+/// image, across every vtable of every ABI: 4,000,000.
+///
+/// [`MAX_VTABLE_SLOTS`] bounds one table and [`MAX_RTTI_VTABLES`] bounds
+/// the count, but their product is not a bound on the work: a crafted
+/// image can hold hundreds of thousands of short runs, and the two
+/// whole-image ceilings were checked only after everything was built — a
+/// refusal to *report* rather than a bound on the allocation (review M7).
+/// This is the joint budget, spent as the slots are walked and refused the
+/// moment it runs out. The largest real population measured here is
+/// `mfc140u.dll` x86 at about 7,800 slots.
+///
+/// Enforced by `rtti/scan.rs` (`walk_slots`, through `SlotBudget`).
+pub const MAX_RTTI_SLOTS_PER_IMAGE: usize = 4_000_000;
+
+/// The longest demangled name type recovery will publish, in bytes:
+/// 65,536.
+///
+/// [`MAX_RTTI_NAME_LENGTH`] bounds the *input* a demangler is handed, and
+/// the three crates bound their own recursion — but rdex holds the
+/// returned `String`, so its length is rdex's to bound and not the
+/// dependency's (review M8; the critique's answer 33 defended the wrong
+/// half). An output above this is dropped with `PE0040` naming the
+/// descriptor and the length; the raw name stands.
+///
+/// **Defence in depth, not a measured bound**: with the input capped at
+/// [`MAX_RTTI_NAME_LENGTH`] (4,096) and no amplification found by either
+/// seat's probes (110 bytes in, 115 out), nothing on this host reaches it
+/// and no test does (re-review R6). It is here so that a demangler which
+/// one day does amplify cannot make rdex hold the result.
+///
+/// Enforced by `rtti/msvc.rs` and `rtti/itanium.rs` at the demangle call
+/// sites.
+pub const MAX_DEMANGLED_LEN: usize = 65_536;
 
 #[cfg(test)]
 mod tests {
@@ -699,6 +875,24 @@ mod tests {
             "MAX_IAT_CANDIDATES",
             "MAX_IMPORT_DESCRIPTORS",
             "MAX_IMPORT_NAME_LENGTH",
+            // Wave 6 task 6 (review M9): the positive half of the ratchet
+            // has to grow with the registry, or a constant deleted here
+            // is only caught when its reader stops compiling.
+            "MAX_RTTI_CLASSES",
+            "MAX_RTTI_VTABLES",
+            "MAX_RTTI_BASES_PER_CLASS",
+            "MAX_RTTI_NAME_LENGTH",
+            "MAX_RTTI_TREE_DEPTH",
+            "MAX_VTABLE_SLOTS",
+            "MAX_ITANIUM_PRELUDE_WORDS",
+            "MAX_VTT_ENTRIES",
+            "MAX_RTTI_CANDIDATES",
+            "MAX_RTTI_DIAGNOSTICS_PER_CODE",
+            "MAX_HIERARCHY_PATH_DEPTH",
+            "MAX_HIERARCHY_PATHS",
+            "MAX_HIERARCHY_PATH_STEPS",
+            "MAX_RTTI_SLOTS_PER_IMAGE",
+            "MAX_DEMANGLED_LEN",
         ] {
             assert!(
                 text.lines().any(|l| declared_max_constant(l) == Some(name)),

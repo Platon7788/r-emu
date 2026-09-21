@@ -75,6 +75,8 @@
 //! process-wide lock because dbghelp is not thread-safe.
 
 mod cxx_fixture;
+mod pe_fixture;
+mod rtti_fixture;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -99,6 +101,15 @@ const SAMPLE_MODULES: &[&str] = &[
     "C:\\Windows\\System32\\propsys.dll",
     "C:\\Windows\\System32\\d3d11.dll",
     "C:\\Windows\\System32\\combase.dll",
+    // Wave 6 task 6, fix round 1 (review M2 and §4): the brief's step 1
+    // asked for the shipped DLLs' descriptor names, and the richest C++
+    // RTTI population on this host is MFC — 907 descriptors on x64, 920 on
+    // x86, and the three disagreements below live nowhere else. Both
+    // widths, because the x86 twin is where the `/MERGE:.rdata=.text`
+    // scan is exercised. Optional: a host without MFC installed has
+    // neither, and the floor decides whether enough remains.
+    "C:\\Windows\\System32\\mfc140u.dll",
+    "C:\\Windows\\SysWOW64\\mfc140u.dll",
 ];
 
 /// Every crate/host disagreement this oracle has seen, by the exact mangled
@@ -164,12 +175,49 @@ const KNOWN_DISAGREEMENTS: &[(&str, &str)] = &[
         "_ZTCN12rdex_fixture7DiamondE8_NS_5RightE",
         "same construction-vtable defect",
     ),
+    // Wave 6 task 6, fix round 1 (review M2): the three `mfc140u.dll`
+    // descriptors the widened population exposed. The first two are
+    // renderings of the same type — `_J`/`_K` are the `__int64` codes, and
+    // the crate prints the C99 spelling where dbghelp prints the MSVC
+    // keyword; a consumer reading either knows what it has. The third is
+    // **not** a rendering and is not published at all: rdex refuses it
+    // (`demangle::msvc`'s `unrenderable_pointer_modifier`) because
+    // msvc-demangler turns the `F` (`__unaligned`) pointer modifier into
+    // `& const`, which is a different type. The refusal is what the oracle
+    // sees here, and the type recovery reports the raw name with a `PE0040`
+    // note instead of a wrong one.
+    (
+        ".?AV?$CArray@_J_J@@",
+        "msvc-demangler: `_J` (__int64) rendered `int64_t` where dbghelp renders `__int64` — the same type, two spellings",
+    ),
+    (
+        ".?AV?$CList@_K_K@@",
+        "msvc-demangler: `_K` (unsigned __int64) rendered `uint64_t` where dbghelp renders `unsigned __int64` — the same type, two spellings",
+    ),
+    (
+        ".?AV?$CList@PEFAU_ITEMIDLIST@@PEFAU1@@@",
+        "msvc-demangler renders the `F` (__unaligned) pointer modifier as `& const`, a different type; rdex refuses the name rather than publishing it and the raw name stands (PE0040)",
+    ),
 ];
 
 /// Floors on names compared per leg — measured 2026-09-19 and set below the
 /// measurement (see the module doc).
+// The population grew in fix round 1: 2,165 measured (the ten System32
+// modules, `mfc140u.dll` at both widths, `hierarchy.dll`). The floor was
+// lowered to 300 in that round on wrong arithmetic — 1,796 counts MFC's
+// descriptors at both widths *before* the population dedupes them, and
+// `mfc140u.dll` in fact contributes 967 distinct names, so a host without
+// MFC compares 1,198, not 369 (re-review R1, which measured it by deleting
+// the two rows). A floor is set below the measurement that the host
+// running the gate makes, and the smallest such measurement here is the
+// no-MFC 1,198: the floor goes back to 1,000, where it was.
 const MSVC_DESCRIPTOR_FLOOR: usize = 1000;
 const MSVC_HIERARCHY_EXPORT_FLOOR: usize = 2;
+/// Wave 6 task 6: the RTTI symbol shapes — `??_7`, `??_R0`..`??_R4` — the
+/// blind fixtures state and the reader computes on `hierarchy.dll` (both
+/// widths), through `msvc-demangler` against `UnDecorateSymbolName`.
+/// Measured 2026-09-19: 279 distinct shapes.
+const MSVC_RTTI_SHAPE_FLOOR: usize = 250;
 const RUST_SELF_FLOOR: usize = 40;
 const RUST_V0_FLOOR: usize = 150;
 const ITANIUM_OTHER_FLOOR: usize = 40;
@@ -836,8 +884,9 @@ mod compare {
                 match crate_type_name(name) {
                     Ok(ours) if ours == host => {}
                     // The names and the types are what is compared; where
-                    // the two renderers put a blank is not (measured: three
-                    // of 1,198 — `unsigned short [0]` against
+                    // the two renderers put a blank is not (measured: 25 of
+                    // 2,165 with `mfc140u.dll` in the population — the
+                    // three shapes are `unsigned short [0]` against
                     // `unsigned short[0]`, `)const` against `) const`,
                     // `__cdecl(` against `__cdecl (`). Counted and printed,
                     // never a red.
@@ -967,6 +1016,107 @@ mod compare {
             &looked,
             compared,
             MSVC_HIERARCHY_EXPORT_FLOOR,
+        );
+    }
+
+    /// Wave 6 task 6: every RTTI symbol shape — `??_7…6B<path>@`,
+    /// `??_R0…@8`, `??_R1<numbers>…8`, `??_R2`, `??_R3`, `??_R4…6B<path>@` —
+    /// that the blind fixtures state (both widths, the diamond, the
+    /// repeated base, the private base, `mdisp`/`pdisp`/`vdisp` encodings)
+    /// and that the reader computes on `hierarchy.dll` (x64 and x86, with
+    /// the linker's back-references), through `msvc-demangler` against
+    /// `UnDecorateSymbolName`, whitespace-normalised like the exports leg.
+    /// The reader's computed names are the ones a consumer sees where no
+    /// PDB exists, so they are held to the host's undecorator here and to
+    /// the PDB's spelling in `rtti_host_oracle.rs`.
+    #[test]
+    fn rtti_symbol_shapes_agree_with_undecoratesymbolname() {
+        if !host_can_run_the_oracle() {
+            return;
+        }
+        let mut population: BTreeSet<String> = BTreeSet::new();
+        for image in rtti_fixture::all_images() {
+            if image.abi != rtti_fixture::ExpectedAbi::Msvc {
+                continue;
+            }
+            for class in &image.classes {
+                for object in &class.rtti_objects {
+                    population.insert(object.symbol.clone());
+                }
+            }
+            for vtable in &image.vtables {
+                population.insert(vtable.symbol.clone());
+                population.insert(vtable.locator_symbol.clone());
+            }
+        }
+        for target in [cxx_fixture::Target::MSVC_X64, cxx_fixture::Target::MSVC_X86] {
+            match cxx_fixture::build("hierarchy.cpp", target) {
+                Ok(built) => {
+                    let image = rdex::pe_image::PeImage::load(&built.bytes()).expect("loads");
+                    let info = rdex::rtti::recover_types(&image, None).expect("recovers");
+                    for vtable in &info.vtables {
+                        population.extend(vtable.symbol.clone());
+                    }
+                    for class in &info.classes {
+                        for object in &class.rtti_objects {
+                            population.insert(object.symbol.clone());
+                        }
+                    }
+                }
+                Err(skip) => skip.require(REQUIRE_DEMANGLE_ORACLE),
+            }
+        }
+        let mut compared = 0;
+        let mut seen = Vec::new();
+        let mut refused = Vec::new();
+        let _guard = DBGHELP.lock().unwrap_or_else(|p| p.into_inner());
+        for symbol in &population {
+            let Some(host) = host_undecorate(symbol) else {
+                refused.push(symbol.clone());
+                continue;
+            };
+            let ours = match rdex::demangle::msvc(symbol) {
+                Ok(ours) => ours,
+                Err(error) => {
+                    seen.push(Disagreement {
+                        input: symbol.clone(),
+                        crate_says: format!("(rejected: {error})"),
+                        host_says: host,
+                    });
+                    continue;
+                }
+            };
+            compared += 1;
+            // `??_R0`: the crate writes the special name as a member
+            // (`Foo::`RTTI Type Descriptor'`), dbghelp as a suffix after a
+            // blank (`Foo `RTTI Type Descriptor'`) — a renderer spelling,
+            // the same one the type-descriptor leg strips before comparing;
+            // normalised here rather than listed once per descriptor.
+            let ours_normalised =
+                ours.replace("::`RTTI Type Descriptor'", " `RTTI Type Descriptor'");
+            if normalise_signature(&host) != normalise_signature(&ours_normalised) {
+                seen.push(Disagreement {
+                    input: symbol.clone(),
+                    crate_says: ours,
+                    host_says: host,
+                });
+            }
+        }
+        eprintln!(
+            "RTTI symbol shapes: population {}, compared {compared}, host refused {}; {}",
+            population.len(),
+            refused.len(),
+            reference_line()
+        );
+        for symbol in refused.iter().take(10) {
+            eprintln!("  host refused: {symbol}");
+        }
+        judge(
+            "RTTI symbol shapes",
+            seen,
+            &population,
+            compared,
+            MSVC_RTTI_SHAPE_FLOOR,
         );
     }
 

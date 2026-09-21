@@ -819,7 +819,8 @@ const STREAM_TABLE: [Row; 22] = [
 /// `vcruntime140_1.dll`, `msvcp140.dll`, `ucrtbase.dll` — which joined the
 /// sample with it; every directory they declare is one the census already
 /// classifies (measured: `pe_ignored` stayed 0).
-const PE_ORACLES: [(&str, &str); 12] = [
+/// classifies, so `pe_ignored` stayed 0.
+const PE_ORACLES: [(&str, &str); 13] = [
     ("tests/pe_image_host_oracle.rs", "REFERENCE_MODULES"),
     ("tests/pe_process_host_oracle.rs", "REFERENCE_MODULES"),
     ("tests/pe_symbolizer_host_oracle.rs", "MODULES"),
@@ -838,6 +839,13 @@ const PE_ORACLES: [(&str, &str); 12] = [
     // Written here so the exception sits beside the rule (fix round 1, L7).
     ("tests/pe_provenance_host_oracle.rs", "REFERENCE_MODULES"),
     ("tests/pe_cxx_eh_host_oracle.rs", "REFERENCE_MODULES"),
+    // Wave 6 task 6 (type recovery): the four PE oracles share, plus three
+    // with rich C++ RTTI that joined the sample with it — `msvcp140.dll`
+    // (the redistributable: optional, a host may lack it), `combase.dll`
+    // and `d3d11.dll`. Its `WOW64_MODULES` are the `SysWOW64` twins and,
+    // like `pe_process_host_oracle.rs`'s, are not sampled: the census
+    // samples `System32`.
+    ("tests/rtti_host_oracle.rs", "REFERENCE_MODULES"),
 ];
 
 /// The images the PE half counts presence over: the union of the module lists
@@ -908,10 +916,35 @@ const PE_SAMPLE: &[(&str, &str)] = &[
         "C:\\Windows\\System32\\ucrtbase.dll",
         "tests/pe_cxx_eh_host_oracle.rs",
     ),
+    // Wave 6 task 6: the images of the type-recovery oracle that the
+    // sample did not already carry. Its list also names msvcp140.dll,
+    // which task 3 entered above - the sample is a set of images, each
+    // attributed to one oracle, and both oracles grep it back out.
+    (
+        "C:\\Windows\\System32\\combase.dll",
+        "tests/rtti_host_oracle.rs",
+    ),
+    (
+        "C:\\Windows\\System32\\d3d11.dll",
+        "tests/rtti_host_oracle.rs",
+    ),
+    // Fix round 1: the adversarial seat's binary, now the type-recovery
+    // oracle's — the richest C++ RTTI on this host and the image whose x86
+    // twin has no `.rdata` at all. Optional, like `msvcp140.dll`: a host
+    // without MFC has neither.
+    (
+        "C:\\Windows\\System32\\mfc140u.dll",
+        "tests/rtti_host_oracle.rs",
+    ),
 ];
 
-/// The sample images a host may lack — the XFG leg's `appverifUI.dll`.
-const PE_SAMPLE_OPTIONAL: &[&str] = &["C:\\Windows\\System32\\appverifUI.dll"];
+/// The sample images a host may lack — the XFG leg's `appverifUI.dll` and
+/// the type-recovery oracle's `msvcp140.dll` (the VC redistributable).
+const PE_SAMPLE_OPTIONAL: &[&str] = &[
+    "C:\\Windows\\System32\\appverifUI.dll",
+    "C:\\Windows\\System32\\msvcp140.dll",
+    "C:\\Windows\\System32\\mfc140u.dll",
+];
 
 // ===========================================================================
 // The ratchets
