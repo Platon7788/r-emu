@@ -323,10 +323,58 @@ pub struct MiscInfo { pub process_id: Option<u32>, pub create_time: Option<u32>,
 - Modify: `rdex/src/pe_image.rs` (item 29: `PeImage::load_with` gains `LoadOptions::materialize: Materialize { All, OnDemand }` — `OnDemand` keeps the file bytes and maps a section into `image()` on first `bytes_at`/`map_into` touch; sections with `SizeOfRawData == 0` never allocate; `image()` on an `OnDemand` image materialises everything once and says so in its doc; a `MAX_IMAGE_SIZE` cap of 1 GiB names the number), `rdex/tests/pe_imports_host_oracle.rs` (new — item 27: imports against `LoadLibraryExW(DONT_RESOLVE_DLL_REFERENCES)` + `GetProcAddress` for every named import of the four DLLs), `rdex/tests/pe_load_config_host_oracle.rs` (new — the loaded module's load config against `RtlQueryImageFileKeyOption`-independent evidence: the `SecurityCookie` slot's value in the loaded image ≠ the placeholder, `GuardCFCheckFunctionPointer`'s target is `ntdll!LdrpValidateUserCallTarget`-class), `rdex/tests/pe_debug_test.rs` → `pe_debug_host_oracle.rs` (item 27: against `ImageDirectoryEntryToData(IMAGE_DIRECTORY_ENTRY_DEBUG)` — wave 5 Task 7 already compares it; move the file name so the census's `*_host_oracle.rs` convention holds), `rdex/tests/structure_census.rs` (rows 1 `IMPORT`, 10 `LOAD_CONFIG`: read/compared-by-process-oracle → **Compared** by their own oracles; `PE_ORACLES` +2), `xtask/src/main.rs` (`RDEX_REQUIRE_PE_IMPORTS_ORACLE`, `RDEX_REQUIRE_PE_LOAD_CONFIG_ORACLE`), `rdex/tests/api_census.rs`, `rdex/Cargo.toml` (`proptest` dev-dep), `docs/VECTRE-REQUESTS-STATUS.md`, `docs/VECTRE-HANDOFF.md` §5 (the rule "host oracle on every directory" now holds for every row — say which oracle holds which)
 - Read first: items 24–27, 29; `vect-image/tests/never_panics.rs` (read-only — the consumer's harness this one supersedes; same mutation strategies: byte flips, truncation, count fields set to `u32::MAX`, RVAs pointed at `SizeOfImage - 1`), `remu64/tests/memory_model_test.rs` (the proptest style this workspace uses), `api_census.rs` (the source-scan style for the ceilings census)
 
+- [ ] **Step 0: The ratchet contract — a floor may not be loosened on a number nobody measured.**
+
+  The occasion is wave 6 task 6's `MSVC_DESCRIPTOR_FLOOR`, lowered 1,000 -> 300
+  with the reason "a host without MFC loses 1,796 of them and still clears 300".
+  The re-review removed the two MFC rows and ran the leg: the no-MFC population is
+  **1,198**, not 369 — the 1,796 double-counted the two widths before the population
+  dedupes them. The floor never needed lowering, and lowering it dropped the
+  ratchet's grip by 700 names on the host that runs the gate. A defect in a reader
+  is caught by a test; a loosened ratchet is caught by nothing, because the ratchet
+  *is* the thing that catches. That is why this step comes before the others.
+
+  This is the same problem `cargo semver-checks` already solved for the API surface,
+  so it gets the same machinery rather than a new one:
+
+  - Create `rdex/tests/ratchets.rs`. It scans the test sources for every ratchet
+    constant — a `const` whose name ends `_FLOOR`, `_CAP`, `_CEILING`, or that a
+    `#[ratchet]`-style doc line names — and requires each to carry, in the doc
+    comment directly above it, a line of the exact shape
+    `measured: <number> on <YYYY-MM-DD> by <command>`. The command must be one a
+    reader can run. No annotation, or an annotation whose number is on the wrong
+    side of the constant (a floor above its measurement, a cap below it), is red
+    and names the constant.
+  - Create `rdex/ratchets.rev`, holding a commit hash, exactly as
+    `rdex/semver-baseline.rev` does. A gate step (`ratchets`, step 7) reads every
+    ratchet constant at that revision and at `HEAD` and compares: **any constant
+    that moved in the loosening direction** — a floor down, a cap up — is red
+    unless the commit that moved it carries a `loosened:` line naming the constant,
+    the old and new values, and the command whose output justifies it, AND
+    `rdex/ratchets.rev` moved in the same commit. Tightening (a floor up, a cap
+    down) needs nothing: that is the ratchet working.
+  - The `loosened:` line's command is not decoration: Step 0's own test re-runs it
+    when `RDEX_REQUIRE_RATCHETS=1` is set (the gate sets it) and requires the
+    printed number to agree with the line. A justification that no longer holds
+    goes red at the next gate rather than at the next review.
+
+  Rule 3 (all three must be quoted red before this step is done): lower any floor
+  by one without a `loosened:` line -> the `ratchets` step names it; write a
+  `loosened:` line whose number disagrees with its command's output -> the
+  re-run test names both numbers; delete a `measured:` annotation -> the scan
+  names the constant. Then, as the step's real work, **audit every ratchet
+  constant already in the tree**: each gets its `measured:` line with the command
+  that produced it, and any constant whose annotation cannot be produced is
+  reported in the task's report as a number with no measurement behind it — the
+  honest outcome for those is to re-measure or to say in the doc that it is a
+  bound rather than a measurement (wave 6 task 6's `MAX_HIERARCHY_PATHS` and
+  `MAX_DEMANGLED_LEN` are two known instances).
+
 - [ ] **Step 1: The never-panic harness, red first**: run it on the tree before any fix and record every panic it finds as a fixture in the reader's own test file with the fix (each is a defect this wave's readers or an older one carried); the harness then stays green; 2,000 cases per reader per run under `PROPTEST_CASES` (default 256; the gate runs the default). Rule 3: remove one `checked_add` in any reader → the harness finds the overflow panic within the default cases (quote it) — if it does not, the mutation strategy is too weak: add the strategy that finds it before continuing.
 - [ ] **Step 2: The ceilings census** with its floor; rule 3: add a `pub fn` reader without a `MAX_*` → red naming the function.
 - [ ] **Step 3: The two new host oracles** (imports, load config) and the debug oracle rename; census rows and `PE_ORACLES`; rule 3: an import compared by name only (not address) → red on a forwarder.
 - [ ] **Step 4: Lazy loading**; oracle: `load_with(OnDemand)` on every System32 sample yields byte-identical `image()` to `load`; a 300 MiB fixture (`SizeOfImage` 300 MiB, one 4 KiB section) loads under `OnDemand` without allocating more than the file plus 64 KiB (measured through a counting allocator in the test) and refuses above `MAX_IMAGE_SIZE` by name. Rule 3: `OnDemand` materialising a `SizeOfRawData == 0` section → red on the allocation counter.
+- [ ] **Step 6: The gate's pass line says `all 7 steps`** (the `ratchets` step of Step 0); `xtask`'s own test that derives the step count from the runner moves with it, and every document that quotes the step count is re-read rather than remembered.
 - [ ] **Step 5: Status rows, HANDOFF §5, DOREALIZATSIYA journal, commit:** `rdex: the quality contracts — never-panic proptest on every public reader, a ceilings census, host oracles for imports and load config, on-demand section mapping for large images (VectRE items 24–27, 29)`.
 
 **Audit amendments (D5, D7, D12, D6):** lazy loading is `PeImage` over a `memmap2` map with a copy-on-write overlay for relocations and the cookie — `CowMemory`'s shape, reused, not a second scheme; the 300 MiB fixture allocation test measures the overlay, not the map. The ceilings census reads `limits.rs` (D7). `never_panics` is seeded from `rdex/tests/corpus/<reader>/*.bin` (every minimised crash ever found, replayed by a plain test) and its strategies include the structured mutations the consumer's harness had (byte flips, truncation, counts to `u32::MAX`, RVAs at `SizeOfImage - 1`, section table overlaps) plus corpus crossover; `rdex/fuzz/` is a `cargo-fuzz` crate with one target per public reader sharing the entry list through a `#[path]`-included `readers.rs` — a night job on a nightly toolchain, never in the gate, documented in `DOREALIZATSIYA.md` beside `cargo xtask mutants`; the first fuzz session's finds are this task's Step 1. The api step (`cargo semver-checks`, Task 0) is what closes item 26's "in rdex, not only at the consumer" for the API surface itself.
