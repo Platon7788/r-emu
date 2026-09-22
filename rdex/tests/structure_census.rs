@@ -847,7 +847,7 @@ const STREAM_TABLE: [Row; 22] = [
 /// sample with it; every directory they declare is one the census already
 /// classifies (measured: `pe_ignored` stayed 0).
 /// classifies, so `pe_ignored` stayed 0.
-const PE_ORACLES: [(&str, &str); 13] = [
+const PE_ORACLES: [(&str, &str); 14] = [
     ("tests/pe_image_host_oracle.rs", "REFERENCE_MODULES"),
     ("tests/pe_process_host_oracle.rs", "REFERENCE_MODULES"),
     ("tests/pe_symbolizer_host_oracle.rs", "MODULES"),
@@ -873,6 +873,12 @@ const PE_ORACLES: [(&str, &str); 13] = [
     // like `pe_process_host_oracle.rs`'s, are not sampled: the census
     // samples `System32`.
     ("tests/rtti_host_oracle.rs", "REFERENCE_MODULES"),
+    // Wave 6 task 6b (pointer tables): its jump-table leg reads the four
+    // images the PE oracles share, each with a floor per table kind. Its
+    // COM leg reads `combase.dll` (already sampled) and `msxml6.dll`,
+    // which is off-sample and not in this list: the census counts the
+    // directories of the images the jump-table leg holds to `.pdata`.
+    ("tests/pointer_tables_host_oracle.rs", "DLL_FLOORS"),
 ];
 
 /// The images the PE half counts presence over: the union of the module lists

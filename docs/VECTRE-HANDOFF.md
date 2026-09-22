@@ -718,6 +718,142 @@ exec.execute_win32_function(..)                    // Win32 ABI (stdcall/fastcal
     of the 2,165 descriptors measured on this host, and a raw name with a
     reason beats a wrong type without one.
 
+- **Pointer tables** (`rdex::pointer_tables`, wave 6 task 6b — your item
+  13; "if this is not rdex, say so": it is, here). `pointer_tables(&image,
+  types: Option<&TypeInfo>, functions: &[PeRuntimeFunction])` /
+  `pointer_tables_from_memory(memory, base, types, functions)` →
+  `Vec<PtrTable { va, header_va, slots, shape, ended_by, section, writable }>`,
+  sorted by VA (`header_va` is where the table's words begin — the COL
+  pointer, the Itanium offsets, the Rust `[drop, size, align]` — and `va`
+  the first slot); `jump_tables_in(&image, &function)` is the
+  per-function question a decompiler asks. Each has a `_with_diagnostics`
+  twin (typed `PointerTablesError`, `PE0060`..`PE0067`). **Replace
+  `vect-analysis/src/discovery.rs::pointer_table`'s walk with this**: that
+  walk stops at a Rust vtable's `size` word; here a vtable is taken whole
+  from type recovery (`TableShape::RustVTable { size, align, methods,
+  drop_in_place, trait_vptrs }` — `slots` are the words after the header,
+  the null drop slot of a `Copy` type and the trait-upcasting pointer
+  included — and `MsvcVTable { col_va, class, vtable }`,
+  `ItaniumVTable { typeinfo_va, class, vtable }`, `Vtt { class }`: the ids
+  index the `TypeInfo` you passed, `None` when you passed none). What the
+  data scan cannot attribute is `FnSlice { len, origin }` (two or more
+  slots, every one a function entry **by evidence** — a `RUNTIME_FUNCTION`
+  begin, a call target, a Guard CF entry, an export, the entry point, a TLS
+  callback, a vtable slot; `origin` names the TLS callback array or the
+  load-config structure) or `Unknown { code_slots, entry_slots }` (code no
+  evidence names an entry — what a table of case labels no decoded dispatch
+  claimed looks like, in a leaf as anywhere). A single code pointer is not a
+  table: it is counted in the `PE0064` summary ("lone code pointers") and
+  not reported (`kernelbase.dll` has 53,857 of them, one-field records).
+  **The data scan never says `JumpTable`.**
+  - **Jump tables come from the code.** Each function is decoded once
+    (iced), indexed, and every indirect jump followed back to the table's
+    address, its entry encoding (`JumpTableKind::{RvaFromImageBase,
+    RelativeToTable, Absolute32, Absolute64, ByteIndexed { index_table_va,
+    index_len, entries }}` — `RelativeToTable` is clang's, GCC's and
+    rustc's shape) and its index. A table read by several dispatches is
+    **one** table: `JumpTable { kind, sites: Vec<JumpSite>, holes }`, each
+    `JumpSite { index: IndexRule, through_stub, base_inferred, function }`.
+    `IndexRule { index_register, index_width, signed, bias, bound,
+    bound_source, dispatch_site, entry_width, index_entry_width }`: case
+    value `bias + i` goes through entry `i` for `i` in `0..=bound`.
+    `bound_source: BoundSource::{Compare, CompareToBlock, StackSlot,
+    SpilledRegister, Mask}` says where the bound came from — every source
+    but `Mask` is exact; a mask bounds the value, not the table, so such a
+    table also ends at the next table of its function and at the first
+    entry that is not a target (`TableEnd::NotATarget`). **Every target is
+    the first byte of an instruction of the function's decoded code and
+    lies inside `function`**, or the table is not reported and `PE0060`
+    names it. `function: FunctionExtent::Pdata { ranges }` is the primary
+    `RUNTIME_FUNCTION` and every fragment chained to it
+    (`UNW_FLAG_CHAININFO`, or `RUNTIME_FUNCTION_INDIRECT`); where `.pdata`
+    vouches for nothing — x86 (pass your function ranges: x86 has no
+    `.pdata`, and with an empty slice nothing is decoded), an x64 leaf (the
+    code between entries is decoded for you), a range you passed that
+    `.pdata` does not hold — it is `FunctionExtent::Derived { range, begin,
+    end }`: the range the targets were actually held to, and the evidence
+    for each end (`ExtentEvidence::{Caller, PdataBegin, PdataEnd,
+    CallTarget, GuardCf, Export, EntryPoint, TlsCallback, VtableSlot,
+    Padding, Section, Table}` — `Padding` is the code's own end, a `ret`,
+    direct `jmp` or `jmp [rip+X]` tail call then `int3` up to an aligned
+    start — never after a `jmp rax` dispatch, whose case blocks MSVC pads
+    the same way; `Table` is an x86 table laid right
+    after its function). `through_stub` is the `jmp rax` of a retpoline
+    switch stub. `holes` are the positions whose entry is `0` (the slot
+    holds `0` there and it is not an address): MSVC writes 0 for a case the
+    code before the dispatch already excluded. `base_inferred: true` means
+    the image base the RVA table is read through was not seen being set
+    (a volatile register across a call, a callee-saved one written
+    differently elsewhere) and the table was read on MSVC's idiom — kept
+    only because every target then landed on an instruction of the
+    function. An indirect jump that reads an indexed entry but whose shape
+    does not complete (rustc's exhaustive `match` on an enum has no bound in
+    the code at all) is `PE0061`, never guessed.
+  - **COM**: `ComVTable { query_interface, subobject_offset, iids:
+    Vec<ComIid { va, iid, interface }>, slots_bound: SlotsBound }` for a run
+    whose slot 0 — through `sub rcx, N; jmp` thunks, which give
+    `subobject_offset` — reaches a `QueryInterface` recognised **by its
+    code**: it compares both 8-byte halves of the requested IID against IID
+    constants outside the code, and answers IID_IUnknown (itself, by
+    `InlineIsEqualUnknown`, or in the base class's `QueryInterface` it
+    hands on to); and whose slots 1 and 2 take only `this` (an `AddRef` and
+    a `Release` read no second argument) and where slot 1 is no QI-shaped
+    method; a run also splits where a delegating IUnknown begins (three
+    slots forwarding to offsets 0, 8, 16 of another object's vtable), so
+    the previous vtable's QI-shaped last method never starts a claim. `iids` are the **object's**
+    interfaces, not this vtable's (which one this vtable serves is not in
+    the code); `interface` names a row of `KNOWN_INTERFACES` (22, held to
+    the Windows SDK). **`slots` is an upper bound unless you pass
+    symbols**: `slots_bound: SlotsBound::UpperBound` means a later vtable
+    whose first slots the rule does not recognise can run on inside the
+    list (measured 2026-09-22: 43 of combase's 195 claims, 26 of ole32's 102), so read
+    the vtable's methods as a prefix of `slots`. Pass the PDB through
+    `pointer_tables_with_symbols(&image, types, functions, &symbols)` (any
+    `rtti::SymbolLookup`, a `HashMap<u64, String>` included) and every run
+    also ends where a symbol begins another object (`TableEnd::Symbol`),
+    `slots_bound: SlotsBound::Symbols`: the list ends at the next symbol your
+    lookup names — exact where it names every vtable, and a vtable it names
+    no symbol for (a template's) can still run on inside the list.
+    Measured with the PDBs of ten System32 DLLs: **779 claims, every one at
+    a `QueryInterface`-first vftable** (a `??_7`, a C-style object's static
+    vtable, or a template's vftable the PDB names no symbol for), **none
+    running into the next**; recall by DLL — combase 178/889, ole32
+    102/294, WindowsCodecs 381/382, msctf 72/216, ExplorerFrame 13/743,
+    twinapi.appcore 15/1,849, user32 1/1. **Low recall on WRL code is the
+    rule's stated limit, not a bug**: WRL's `RuntimeClassImpl` and a
+    table-driven `QISearch` compare nothing inline, and their vtables are
+    the `FnSlice`/`Unknown` they look like. x64 only. A C++ COM class built
+    with RTTI is its `MsvcVTable`.
+  - **Rust vtables, precision** (a behaviour change in `rtti`, Task 6's
+    reader, that 6b republishes): a header whose `size` is not a multiple of
+    its `align` is refused under `PE0040` (the Rust Reference's type-layout
+    rule), a vtable is read only in a read-only section, and no slot may be
+    a label inside a function. An image that names its producer (a Rich
+    header whose key verifies, or the MinGW-w64 runtime's strings) and has
+    **no Rust evidence** (`/rustc/`, `library/core/src/`, the `unwrap`
+    panic messages) has every Rust-shaped header refused by name: 0 Rust
+    vtables on libcrypto (was 532), libssl, coreclr (was 1), mshtml (was 7)
+    and esent (was 5); recall held — 682 on the Rust test binary through its
+    own fat pointers, 20 on `win32kbase_rs.sys`. The stated limit: a Rust
+    image linked by `link.exe` with `panic_immediate_abort` and remapped
+    paths leaves no such string, and its vtables are refused by name.
+  - **Ceilings**: `MAX_POINTER_TABLES` (1,000,000) and
+    `MAX_POINTER_TABLE_SLOTS_PER_IMAGE` (4,000,000 slots over every table of
+    the image) are charged **before** a table or slot is allocated, and the
+    image is refused whole above them (`PointerTablesError::TooManyTables`
+    / `TooManySlots`); many dispatches reading one table hold it once.
+    `MAX_JUMP_TABLE_ENTRIES_READ_PER_IMAGE` (2^24) bounds the reading
+    itself, refused tables included: past it the remaining dispatch sites
+    are not read — their tables neither held nor refused — and one
+    `PE0063` degraded diagnostic says how many. No real image here comes
+    near it (the most, measured 2026-09-22: 12,484 for x64 `chakra.dll`,
+    39,677 for SysWOW64 `chakra.dll` scanned with its Guard CF ranges as
+    function ranges — some 420 times under); a `PE0063` naming it means a
+    file built to make the scan re-read one table from many functions.
+  - The types above are new in this wave (not in the semver baseline), so
+    none of this is a break; `PtrTable` and the enums are
+    `#[non_exhaustive]` and serde-derived under the feature.
+
 **What changed for you outside type recovery** (one behaviour change, in
 `PeSymbolizer`): `load_pdb_symbols` now looks for the PDB beside the
 **module** as well as at the RSDS path and in the current directory. It is

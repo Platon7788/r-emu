@@ -81,6 +81,14 @@
 //! | `PE0051` | `forwarder-chain-too-deep` | Refused | a forwarder chain still forwarding after [`crate::limits::MAX_FORWARDER_DEPTH`] hops, or one that revisits a `(module, name)` it already passed — `pe_exports::resolve_forwarder` refuses naming the chain (wave 6 task 7, item 15) |
 //! | `PE0052` | `forwarder-target-not-found` | Degraded | a forwarder names a module the process has not loaded, or an export that module does not have — `resolve_forwarder` answers `Ok(None)` and `resolve_forwarder_typed` says which, with the chain as far as it got; no name is invented for the missing end (wave 6 task 7, item 15) |
 //! | `PE0053` | `apiset-contract-without-host` | Degraded | an API-set contract the schema knows but maps to no host DLL (138 of this host's 981 entries), or a contract the schema does not list — `ApiSetMap::resolve` answers `None` and the caller names it (wave 6 task 7, items 15 and 22) |
+//! | `PE0060` | `jump-table-target-outside-function` | Note | pointer tables (wave 6 task 6b, item 13) decoded a `switch` dispatch — the indirect jump, the table's address and encoding, the bound — and the table is not a jump table of that function: a target the table names lies outside the function's extent (its primary `RUNTIME_FUNCTION` and every fragment chained to it with `UNW_FLAG_CHAININFO`; where `.pdata` vouches for nothing, the derived range), or is not an instruction boundary of the function's decoded code, or an exact bound reads into the next table another dispatch of the same function reads, or every entry is null: the table is not reported as a `JumpTable`, and the entry names the dispatch site and the reason |
+//! | `PE0061` | `indirect-jump-not-decoded` | Note | an indirect jump whose table the decoder could not settle from the code before it (no table address, no bound, a bias after the bound check): a tail call through a register, a dispatch through a function pointer, or a switch shape the decoder does not read — counted per image in the summary, the first sites named |
+//! | `PE0062` | `jump-table-ceiling` | Degraded | a decoded jump table whose bound, or byte index table, is larger than `MAX_JUMP_TABLE_ENTRIES`: not read, named with the number |
+//! | `PE0063` | `pointer-table-ceiling` | Degraded | a pointer-table ceiling below the whole-image refusal: a data-scan run reaching `MAX_POINTER_TABLE_SLOTS` (`TableEnd::Ceiling`), a function range longer than `MAX_FUNCTION_DECODE_BYTES` (decoded up to the cap), the image's `MAX_DECODE_BYTES_PER_IMAGE` spent (the functions after it not decoded), the image's `MAX_JUMP_TABLE_ENTRIES_READ_PER_IMAGE` reached (the dispatch sites after it not read), the TLS callback array longer than `MAX_TLS_CALLBACKS` (walked up to the cap) |
+//! | `PE0064` | `pointer-tables-summary` | Note | what the pointer-table scan read and found: the sections scanned, the vtables taken from type recovery, the jump tables decoded per kind and per bound source, the runs per shape, the lone code pointers not reported, the objects excluded by name (the IAT, RTTI objects, the exception, resource, relocation and debug directories) and the indirect jumps not decoded |
+//! | `PE0065` | `no-exception-directory` | Degraded | an x64 image whose exception directory is absent, or present and refused by the reader (the refusal quoted — the two are different facts): no function is known, so no jump table is decoded unless the caller passes ranges, and a run's code slots cannot be told entries from labels |
+//! | `PE0066` | `function-chain-unresolved` | Degraded | a `RUNTIME_FUNCTION` whose `UNW_FLAG_CHAININFO` chain `chain_parent` refused (a loop, a copy naming no entry, an unreadable `UNWIND_INFO`): the entry is decoded as a function of its own and the refusal is quoted |
+//! | `PE0067` | `jump-table-past-section` | Degraded | a decoded jump table (or its byte index table) whose entries, by the dispatch's bound, run past the end of the section that holds them: a truncated image or a wrong bound, not a ceiling — not read, named with the addresses |
 //! | `PE0070` | `disk-image-not-found` | Degraded | `MinidumpLoader::module_image_from_disk` found no file for a dump module — not at the recorded path, not in a caller's store or `_NT_SYMBOL_PATH`'s local stores under `<name>/<TimeDateStamp><SizeOfImage>/<name>` — whose identity is the dump's; the entry names every place looked and why each was passed over, and the answer is `Ok(None)` (wave 6 task 8, item 19) |
 //! | `PE0071` | `disk-image-identity-mismatch` | Note | a file that exists where a dump module's image was looked for, but whose `TimeDateStamp`, `SizeOfImage` or `RSDS` GUID/age is not the one the dump recorded — a different build on disk than in the process; passed over by name, never mapped in the module's place (wave 6 task 8, item 19) |
 //! | `PE0072` | `call-stack-stopped` | Degraded | a call-stack walk ended before the stack did: a frame `virtual_unwind` refused, a pc in no module and no dynamic function table, a `.pdata` that could not be read, a return-address slot the dump did not capture, a stack pointer that did not move up or left the thread's stack, or `MAX_CALL_STACK_FRAMES`; the last `Frame` carries the same `WalkStop` (wave 6 task 8, item 21) |
@@ -571,6 +579,24 @@ pub const VIRTUAL_BASE_OFFSET_UNRESOLVED: &str = "PE0047";
 pub const ABI_SCANNER_SKIPPED: &str = "PE0048";
 /// `PE0049`.
 pub const VTABLE_NAME_NOT_DERIVED: &str = "PE0049";
+// Wave 6 task 6b (pointer tables, jump tables, COM): `PE0060`..`PE0069`,
+// reserved for it by the wave's controller; task 8 takes `PE0070`..`PE0079`.
+/// `PE0060`.
+pub const JUMP_TABLE_TARGET_OUTSIDE_FUNCTION: &str = "PE0060";
+/// `PE0061`.
+pub const INDIRECT_JUMP_NOT_DECODED: &str = "PE0061";
+/// `PE0062`.
+pub const JUMP_TABLE_CEILING: &str = "PE0062";
+/// `PE0063`.
+pub const POINTER_TABLE_CEILING: &str = "PE0063";
+/// `PE0064`.
+pub const POINTER_TABLES_SUMMARY: &str = "PE0064";
+/// `PE0065`.
+pub const NO_EXCEPTION_DIRECTORY: &str = "PE0065";
+/// `PE0066`.
+pub const FUNCTION_CHAIN_UNRESOLVED: &str = "PE0066";
+/// `PE0067`.
+pub const JUMP_TABLE_PAST_SECTION: &str = "PE0067";
 
 /// The `PE0xxx` table, in code order — the module doc's table as data, so a
 /// test can hold the two to each other and a consumer can list what a code
@@ -803,6 +829,47 @@ pub const REGISTRY: &[CodeEntry] = &[
         name: "apiset-contract-without-host",
         severities: &[Severity::Degraded],
     },
+    // Wave 6 task 6b.
+    CodeEntry {
+        code: JUMP_TABLE_TARGET_OUTSIDE_FUNCTION,
+        name: "jump-table-target-outside-function",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: INDIRECT_JUMP_NOT_DECODED,
+        name: "indirect-jump-not-decoded",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: JUMP_TABLE_CEILING,
+        name: "jump-table-ceiling",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: POINTER_TABLE_CEILING,
+        name: "pointer-table-ceiling",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: POINTER_TABLES_SUMMARY,
+        name: "pointer-tables-summary",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: NO_EXCEPTION_DIRECTORY,
+        name: "no-exception-directory",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: FUNCTION_CHAIN_UNRESOLVED,
+        name: "function-chain-unresolved",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: JUMP_TABLE_PAST_SECTION,
+        name: "jump-table-past-section",
+        severities: &[Severity::Degraded],
+    },
     // Wave 6 task 8 (PE0070..PE0079).
     CodeEntry {
         code: DISK_IMAGE_NOT_FOUND,
@@ -858,7 +925,8 @@ mod tests {
     /// `LoadNote::CODES` has one range up. Gaps are allowed since wave 6
     /// wave B: codes are never renumbered and each task of the wave was
     /// given a range (`PE0020..PE0029` task 5, `PE0030..PE0039` task 3,
-    /// `PE0040..` task 6, `PE0050..` task 7) so that parallel work does not
+    /// `PE0040..` task 6, `PE0050..` task 7, `PE0060..` task 6b) so that
+    /// parallel work does not
     /// collide on "the next free number"; the table lists what is issued.
     #[test]
     fn the_registry_is_ordered_and_distinct() {

@@ -190,7 +190,6 @@ pub(crate) fn scan(
     let mut hits: Vec<Hit> = over_sections(module, Scope::Data, |section| {
         let mut out = Vec::new();
         for (offset, value) in words(&section.bytes, width) {
-            let value = module.rebase(value);
             if let Some(&kind) = abi.get(&value) {
                 out.push(Hit {
                     va: module.base + u64::from(section.rva) + offset as u64,
@@ -208,7 +207,7 @@ pub(crate) fn scan(
     let examined = hits.len();
     let mut tis: Vec<Ti> = Vec::new();
     for hit in hits {
-        let Some(name_ptr) = module.read_ptr(hit.va + w).map(|p| module.rebase(p)) else {
+        let Some(name_ptr) = module.read_ptr(hit.va + w) else {
             continue;
         };
         let raw = match module.read_name(name_ptr) {
@@ -246,7 +245,7 @@ pub(crate) fn scan(
         };
         match hit.kind {
             CxxabiKind::SiClass => {
-                let Some(base) = module.read_ptr(hit.va + 2 * w).map(|p| module.rebase(p)) else {
+                let Some(base) = module.read_ptr(hit.va + 2 * w) else {
                     continue;
                 };
                 ti.bases.push(RawBase {
@@ -281,10 +280,9 @@ pub(crate) fn scan(
                 let mut ok = true;
                 for index in 0..read as u64 {
                     let entry = entries + index * 2 * w;
-                    let (Some(base), Some(offset_flags)) = (
-                        module.read_ptr(entry).map(|p| module.rebase(p)),
-                        module.read_i32(entry + w),
-                    ) else {
+                    let (Some(base), Some(offset_flags)) =
+                        (module.read_ptr(entry), module.read_i32(entry + w))
+                    else {
                         ok = false;
                         break;
                     };
@@ -303,7 +301,7 @@ pub(crate) fn scan(
             }
             CxxabiKind::Pbase | CxxabiKind::Pointer | CxxabiKind::PointerToMember => {
                 ti.flags = module.read_u32(hit.va + 2 * w).unwrap_or(0);
-                ti.pointee_va = module.read_ptr(hit.va + 3 * w).map(|p| module.rebase(p));
+                ti.pointee_va = module.read_ptr(hit.va + 3 * w);
                 ti.len = (4 * width) as u32;
             }
             _ => {}
@@ -427,7 +425,6 @@ pub(crate) fn scan(
     let mut vts: Vec<Vt> = over_sections(module, Scope::Data, |section| {
         let mut out = Vec::new();
         for (offset, value) in words(&section.bytes, width) {
-            let value = module.rebase(value);
             let Some(&ti_index) = class_ti_vas.get(&value) else {
                 continue;
             };
@@ -535,7 +532,6 @@ pub(crate) fn scan(
         let mut run: Vec<u64> = Vec::new();
         let mut run_start = 0u64;
         for (offset, value) in words(&section.bytes, width) {
-            let value = module.rebase(value);
             let at = module.base + u64::from(section.rva) + offset as u64;
             if ap_set.contains(&value) {
                 if run.is_empty() {
@@ -1164,9 +1160,7 @@ fn static_chain(
         // +w of the object.
         let typeinfos: Vec<u64> = over_sections(module, Scope::Data, |section| {
             words(&section.bytes, width)
-                .filter(|(offset, value)| {
-                    *offset >= width && string_set.contains(&module.rebase(*value))
-                })
+                .filter(|(offset, value)| *offset >= width && string_set.contains(value))
                 .map(|(offset, _)| module.base + u64::from(section.rva) + offset as u64 - w)
                 .collect()
         });
@@ -1177,17 +1171,11 @@ fn static_chain(
         // Vtables whose header names such a typeinfo with offset_to_top 0.
         let aps: Vec<u64> = over_sections(module, Scope::Data, |section| {
             words(&section.bytes, width)
-                .filter(|(offset, value)| {
-                    *offset >= width && ti_set.contains(&module.rebase(*value))
-                })
+                .filter(|(offset, value)| *offset >= width && ti_set.contains(value))
                 .map(|(offset, _)| module.base + u64::from(section.rva) + offset as u64)
                 .filter(|&at| module.read_iptr(at - w) == Some(0))
                 .map(|at| at + w)
-                .filter(|&ap| {
-                    module
-                        .read_ptr(ap)
-                        .is_some_and(|p| module.is_code_va(module.rebase(p)))
-                })
+                .filter(|&ap| module.read_ptr(ap).is_some_and(|p| module.is_code_va(p)))
                 .collect()
         });
         for ap in aps {
@@ -1382,11 +1370,11 @@ fn count_unknown_vptrs(
     let count: Vec<usize> = over_sections(module, Scope::Data, |section| {
         let mut n = 0;
         for (offset, value) in words(&section.bytes, width) {
-            if !suspects.contains(&module.rebase(value)) {
+            if !suspects.contains(&value) {
                 continue;
             }
             let at = module.base + u64::from(section.rva) + offset as u64;
-            let Some(name_ptr) = module.read_ptr(at + w).map(|p| module.rebase(p)) else {
+            let Some(name_ptr) = module.read_ptr(at + w) else {
                 continue;
             };
             if module
@@ -1418,7 +1406,7 @@ fn code_after_nulls(module: &Module<'_>, ap: u64) -> bool {
         if word == 0 {
             continue;
         }
-        return module.is_code_va(module.rebase(word));
+        return module.is_code_va(word);
     }
     false
 }
@@ -1447,9 +1435,7 @@ fn vacant_slot(
         if word == 0 {
             continue;
         }
-        return module
-            .is_code_va(module.rebase(word))
-            .then_some(SlotKind::Vacant);
+        return module.is_code_va(word).then_some(SlotKind::Vacant);
     }
     None
 }

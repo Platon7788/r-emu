@@ -810,6 +810,85 @@ pub const MAX_DISK_IMAGE_FILE_SIZE: u64 = MAX_IMAGE_SIZE;
 ///
 /// Enforced by `minidump_modules.rs` (`store_directories`).
 pub const MAX_SYMBOL_STORES: usize = 64;
+/// The most tables [`crate::pointer_tables::pointer_tables`] will report for
+/// one image: 1,000,000 (the brief's number). Charged as each table is
+/// formed, before its slots are held; above it the image is refused whole
+/// (`PointerTablesError::TooManyTables`) rather than reported in part.
+///
+/// Enforced by `pointer_tables/scan.rs`.
+pub const MAX_POINTER_TABLES: usize = 1_000_000;
+
+/// The most slots [`crate::pointer_tables::pointer_tables`] will hold for
+/// one image, across every table it reports — vtables, jump tables, data-scan
+/// runs: 4,000,000 (32 MiB of addresses), the number type recovery's own
+/// joint budget ([`MAX_RTTI_SLOTS_PER_IMAGE`]) already uses.
+///
+/// [`MAX_POINTER_TABLES`] bounds the count and [`MAX_JUMP_TABLE_ENTRIES`]
+/// one table, but their product is not a bound on the allocation: review
+/// C-1 built a 2 MiB file in which every one of N dispatch sites read one
+/// 65,536-entry table, and the result grew by 512 KiB per site (about 21 GiB
+/// at the per-function decode cap). Sites reading one table now share it,
+/// and every slot is charged against this budget **before** it is read; the
+/// image is refused whole above it (`PointerTablesError::TooManySlots`).
+/// The largest real image measured here holds under 60,000 slots
+/// (`kernelbase.dll`, before length-1 runs stopped being tables).
+///
+/// Enforced by `pointer_tables/scan.rs` and `pointer_tables/jump.rs`.
+pub const MAX_POINTER_TABLE_SLOTS_PER_IMAGE: usize = 4_000_000;
+
+/// The most slots one data-scan run holds: 65,536 (the brief's number, the
+/// same as [`MAX_VTABLE_SLOTS`]). A run that reaches it ends with
+/// `TableEnd::Ceiling` and `PE0063` names it.
+///
+/// Enforced by `pointer_tables/scan.rs`.
+pub const MAX_POINTER_TABLE_SLOTS: usize = 65_536;
+
+/// The largest jump table read: 65,536 entries — the `cmp` bound plus one,
+/// and a byte index table's length (critique item 55). A dispatch whose
+/// bound is above it is named (`PE0062`) and not read.
+///
+/// Enforced by `pointer_tables/jump.rs`.
+pub const MAX_JUMP_TABLE_ENTRIES: usize = 65_536;
+
+/// The most bytes of one function the jump-table decoder decodes: 1 MiB. A
+/// `RUNTIME_FUNCTION` is two RVAs the file chooses; a hostile one spans the
+/// whole image. A longer range is decoded up to the cap and `PE0063` names
+/// it.
+///
+/// Enforced by `pointer_tables/jump.rs`.
+pub const MAX_FUNCTION_DECODE_BYTES: u32 = 1 << 20;
+
+/// The most bytes the jump-table decoder decodes for one image: 256 MiB —
+/// [`MAX_FUNCTION_DECODE_BYTES`] bounds one function, not the product with
+/// the entry count (the lesson of Task 6's review M7). Once spent, the
+/// functions after it are not decoded and `PE0063` says how many.
+///
+/// Enforced by `pointer_tables/jump.rs`.
+pub const MAX_DECODE_BYTES_PER_IMAGE: u64 = 256 << 20;
+
+/// The most jump-table entries the decoder reads for one image, counting
+/// every decode — an entry checked against a function, an entry held as a
+/// target, a byte of a two-level table's index — whether the table is kept
+/// or refused: 16,777,216 (2^24, 256 tables of [`MAX_JUMP_TABLE_ENTRIES`]).
+///
+/// The per-`(table, kind, function)` check bounds the work of many sites in
+/// one function, and [`MAX_POINTER_TABLE_SLOTS_PER_IMAGE`] bounds what is
+/// held, but neither bounds how many functions read one table: re-review 3
+/// (N-1) built a 1.19 MB file of 16,000 functions each reading one shared
+/// 65,536-entry table and refused by it — refused tables hold no slot, so
+/// nothing was charged — for 1,048,576,000 decodes (8.3 s release, 53 s
+/// debug); nested `.pdata` entries do the same with every check passing.
+/// `measured:` 2026-09-22 (fix round 5, this counter — index-table bytes
+/// included — release build): the most on a System32 x64 image is 12,484
+/// (`chakra.dll`; then `dbghelp.dll` 5,494, `edgehtml.dll` 5,241, and 24
+/// more DLLs under 4,400), and the most anywhere is an x86 image scanned
+/// with the caller's Guard CF ranges, 39,677 (SysWOW64 `chakra.dll`; its
+/// `mshtml.dll` 17,487, `jscript9.dll` 15,920). The ceiling is some 420
+/// times the largest. Once reached, the dispatch sites after it are not
+/// read and `PE0063` says how many.
+///
+/// Enforced by `pointer_tables/jump.rs`.
+pub const MAX_JUMP_TABLE_ENTRIES_READ_PER_IMAGE: u64 = 1 << 24;
 
 #[cfg(test)]
 mod tests {
@@ -988,6 +1067,14 @@ mod tests {
             "MAX_COMMENT_STREAM_SIZE",
             "MAX_DISK_IMAGE_FILE_SIZE",
             "MAX_SYMBOL_STORES",
+            // Wave 6 task 6b (pointer tables).
+            "MAX_POINTER_TABLES",
+            "MAX_POINTER_TABLE_SLOTS_PER_IMAGE",
+            "MAX_POINTER_TABLE_SLOTS",
+            "MAX_JUMP_TABLE_ENTRIES",
+            "MAX_FUNCTION_DECODE_BYTES",
+            "MAX_DECODE_BYTES_PER_IMAGE",
+            "MAX_JUMP_TABLE_ENTRIES_READ_PER_IMAGE",
         ] {
             assert!(
                 text.lines().any(|l| declared_max_constant(l) == Some(name)),

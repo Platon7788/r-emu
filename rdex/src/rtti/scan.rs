@@ -29,6 +29,8 @@ const SCN_DISCARDABLE: u32 = 0x0200_0000;
 const SCN_EXECUTE: u32 = 0x2000_0000;
 /// `IMAGE_SCN_MEM_READ`.
 const SCN_READ: u32 = 0x4000_0000;
+/// `IMAGE_SCN_MEM_WRITE`.
+const SCN_WRITE: u32 = 0x8000_0000;
 /// The page a dump's module is read at.
 const PAGE: u32 = 0x1000;
 
@@ -50,6 +52,9 @@ pub(crate) struct SectionView<'a> {
     /// Scanned for structures: readable, initialised, not discardable, not
     /// code (unless [`RecoverOptions::scan_code_sections`]).
     pub scanned: bool,
+    /// `IMAGE_SCN_MEM_WRITE` (wave 6 task 6b: a pointer table says whether
+    /// it lies in a writable section — critique item 42).
+    pub writable: bool,
 }
 
 impl SectionView<'_> {
@@ -76,6 +81,9 @@ pub(crate) struct Module<'a> {
     pub sections: Vec<SectionView<'a>>,
     /// The exception directory, sorted by `begin` — x64 only.
     pub functions: Vec<PeRuntimeFunction>,
+    /// Why the exception directory was refused, when it was — an empty
+    /// `functions` then means "refused", not "absent" (task 6b review M-2).
+    pub functions_refused: Option<String>,
     /// Exports by name → VA (forwarders excluded).
     pub exports: HashMap<String, u64>,
     /// Named imports, in descriptor order.
@@ -84,10 +92,10 @@ pub(crate) struct Module<'a> {
     pub missing: Vec<(String, u32, u32)>,
     /// `file` or `memory`, for the summary.
     pub source: &'static str,
-    /// The absolute-pointer base: for a file loaded without relocation at
-    /// a base other than the preferred one, the preferred base (seat 1,
-    /// item 43) — else `base`.
-    pub pointer_base: u64,
+    /// The image's headers carry a Rich block whose key verifies: the
+    /// Microsoft linker wrote them (the Rust scan's provenance rule, task
+    /// 6b review I-6).
+    pub rich_verified: bool,
 }
 
 impl<'a> Module<'a> {
@@ -113,12 +121,16 @@ impl<'a> Module<'a> {
                 initialised: section.characteristics & SCN_UNINITIALIZED == 0
                     && section.raw_size != 0,
                 scanned: should_scan(section.characteristics, section.raw_size, options),
+                writable: section.characteristics & SCN_WRITE != 0,
             });
         }
-        let functions = if is_64 {
-            crate::pe_exception::read_pe_exception_directory(image).unwrap_or_default()
+        let (functions, functions_refused) = if is_64 {
+            match crate::pe_exception::read_pe_exception_directory(image) {
+                Ok(functions) => (functions, None),
+                Err(error) => (Vec::new(), Some(format!("{error:#}"))),
+            }
         } else {
-            Vec::new()
+            (Vec::new(), None)
         };
         let exports = crate::pe_exports::read_pe_exports(image)
             .map(|exports| {
@@ -136,27 +148,19 @@ impl<'a> Module<'a> {
                     .collect()
             })
             .unwrap_or_default();
-        // Absolute pointers in a PE32 image loaded elsewhere than its
-        // preferred base without relocation are for the preferred base.
-        let pointer_base = if image.base() != image.preferred_base()
-            && image.relocations().is_empty()
-            && image.relocation_blocks_walked() == 0
-        {
-            image.preferred_base()
-        } else {
-            image.base()
-        };
         let mut module = Module {
             base: image.base(),
             is_64,
             size_of_image: image.size_of_image() as u32,
             sections,
             functions,
+            functions_refused,
             exports,
             imports: Vec::new(),
             missing: Vec::new(),
             source: "file",
-            pointer_base,
+            rich_verified: crate::pe_rich::read_rich_header(image.image())
+                .is_some_and(|rich| rich.checksum_ok),
         };
         module.functions.sort_by_key(|f| f.begin);
         module.imports = read_imports(&module, image.data_directory(1));
@@ -233,13 +237,16 @@ impl<'a> Module<'a> {
                 is_code,
                 initialised: characteristics & SCN_UNINITIALIZED == 0 && raw_size != 0,
                 scanned,
+                writable: characteristics & SCN_WRITE != 0,
             });
         }
-        let functions = if is_64 {
-            crate::pe_exception::read_pe_exception_directory_from_memory(memory, base)
-                .unwrap_or_default()
+        let (functions, functions_refused) = if is_64 {
+            match crate::pe_exception::read_pe_exception_directory_from_memory(memory, base) {
+                Ok(functions) => (functions, None),
+                Err(error) => (Vec::new(), Some(format!("{error:#}"))),
+            }
         } else {
-            Vec::new()
+            (Vec::new(), None)
         };
         let exports = crate::pe_exports::read_pe_exports_from_memory(memory, base)
             .map(|exports| {
@@ -266,11 +273,18 @@ impl<'a> Module<'a> {
             size_of_image: headers.size_of_image,
             sections,
             functions,
+            functions_refused,
             exports,
             imports: Vec::new(),
             missing,
             source: "memory",
-            pointer_base: base,
+            rich_verified: {
+                // The Rich block sits between the DOS stub and `e_lfanew`,
+                // inside the first page of the mapped headers.
+                let mut page = vec![0u8; 0x400];
+                memory.read(base, &mut page).is_ok()
+                    && crate::pe_rich::read_rich_header(&page).is_some_and(|rich| rich.checksum_ok)
+            },
         };
         module.functions.sort_by_key(|f| f.begin);
         module.imports = read_imports(&module, import_directory);
@@ -291,20 +305,6 @@ impl<'a> Module<'a> {
             u32::try_from(va - self.base).ok()
         } else {
             None
-        }
-    }
-
-    /// An absolute pointer read from the image, moved to the mapped base
-    /// when the image's pointers are for its preferred base.
-    pub fn rebase(&self, pointer: u64) -> u64 {
-        if self.pointer_base == self.base {
-            pointer
-        } else if pointer >= self.pointer_base
-            && pointer - self.pointer_base < u64::from(self.size_of_image)
-        {
-            self.base + (pointer - self.pointer_base)
-        } else {
-            pointer
         }
     }
 
@@ -369,18 +369,19 @@ impl<'a> Module<'a> {
         Some(if self.is_64 {
             self.base + u64::from(raw)
         } else {
-            self.rebase(u64::from(raw))
+            u64::from(raw)
         })
     }
 
     /// The value an RTTI pointer field holds for the object at `target`:
-    /// its RVA on x64, its VA (at the pointer base) on x86.
+    /// its RVA on x64, its VA on x86 (a moved image's absolute pointers were
+    /// relocated by the loader, which refuses a moved image it cannot
+    /// relocate — so a pointer read is always at the mapped base).
     pub fn rtti_pointer_value(&self, target: u64) -> Option<u32> {
         if self.is_64 {
             self.rva_of(target)
         } else {
-            let at_pointer_base = target - self.base + self.pointer_base;
-            u32::try_from(at_pointer_base).ok()
+            u32::try_from(target).ok()
         }
     }
 
@@ -465,7 +466,6 @@ impl<'a> Module<'a> {
             let Some(value) = self.read_ptr(at) else {
                 return (slots, VTableEnd::SectionEnd);
             };
-            let value = self.rebase(value);
             let kind = match accept(at, value) {
                 Some(kind) => kind,
                 None => match self.slot_kind(value, memory) {
@@ -485,7 +485,6 @@ impl<'a> Module<'a> {
                         if !slots.is_empty()
                             && self
                                 .read_ptr(at + width)
-                                .map(|next| self.rebase(next))
                                 .is_some_and(|next| self.is_code_va(next)) =>
                     {
                         SlotKind::Foreign

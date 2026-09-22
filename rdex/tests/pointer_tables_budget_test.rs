@@ -1,0 +1,808 @@
+//! The pointer-table scan's allocation and work are bounded, not only its
+//! answer (wave 6 Task 6b, fix round 1: review C-1 and I-1).
+//!
+//! * **C-1** — one function of many dispatch sites, each bounded at 65,535
+//!   and reading the same 512 KiB table: before the fix every site kept
+//!   its own copy of the table (256 sites, 128 MiB; the per-function decode
+//!   cap admitted about 43,000 sites, some 21 GiB from a file under 2 MiB).
+//!   Now a table read by many sites is one table with the sites listed, and
+//!   every slot held is charged against
+//!   `MAX_POINTER_TABLE_SLOTS_PER_IMAGE` **before** it is allocated. A
+//!   counting global allocator measures the peak of the scan itself.
+//! * **I-1** — one function of many sites whose base register is never
+//!   written: before the fix every site walked the whole function for its
+//!   writers (1,000 sites 0.9 s, 8,000 sites 55 s in the review). Now each
+//!   function is decoded once and indexed, and the time per site does not
+//!   grow with the function. A wall-clock guard holds it.
+//!
+//! The tests in this binary share the counting allocator, so they take one
+//! lock and run one at a time.
+
+mod pe_fixture;
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use iced_x86::code_asm::*;
+use iced_x86::{BlockEncoderOptions, Code, Instruction, MemoryOperand};
+use pe_fixture::{PREFERRED_BASE_64, Section, build_exception_blob, write64};
+use rdex::pe_image::PeImage;
+use rdex::pointer_tables::{self, PointerTablesError, TableShape};
+
+/// Counts the bytes currently allocated, and the most since [`peak_of`] began.
+struct Counting;
+
+static CURRENT: AtomicUsize = AtomicUsize::new(0);
+static PEAK: AtomicUsize = AtomicUsize::new(0);
+/// Allocations of exactly [`WATCHED`] bytes since [`allocations_of`] began.
+static WATCHED: AtomicUsize = AtomicUsize::new(usize::MAX);
+static WATCHED_HITS: AtomicUsize = AtomicUsize::new(0);
+
+// SAFETY: every call is forwarded to `System` unchanged; the counters only
+// observe the sizes.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: forwarded as received.
+        let p = unsafe { System.alloc(layout) };
+        if !p.is_null() {
+            if layout.size() == WATCHED.load(Ordering::Relaxed) {
+                WATCHED_HITS.fetch_add(1, Ordering::Relaxed);
+            }
+            let now = CURRENT.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
+            PEAK.fetch_max(now, Ordering::Relaxed);
+        }
+        p
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: forwarded as received.
+        unsafe { System.dealloc(ptr, layout) };
+        CURRENT.fetch_sub(layout.size(), Ordering::Relaxed);
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        // SAFETY: forwarded as received.
+        let p = unsafe { System.realloc(ptr, layout, new_size) };
+        if !p.is_null() {
+            if new_size == WATCHED.load(Ordering::Relaxed) {
+                WATCHED_HITS.fetch_add(1, Ordering::Relaxed);
+            }
+            if new_size >= layout.size() {
+                let grow = new_size - layout.size();
+                let now = CURRENT.fetch_add(grow, Ordering::Relaxed) + grow;
+                PEAK.fetch_max(now, Ordering::Relaxed);
+            } else {
+                CURRENT.fetch_sub(layout.size() - new_size, Ordering::Relaxed);
+            }
+        }
+        p
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+/// One test at a time: the allocator's counters are the process's.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+/// The bytes allocated at the peak of `f`, above what was allocated when it
+/// started.
+fn peak_of<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    let start = CURRENT.load(Ordering::Relaxed);
+    PEAK.store(start, Ordering::Relaxed);
+    let out = f();
+    (out, PEAK.load(Ordering::Relaxed) - start)
+}
+
+/// How many allocations of exactly `size` bytes `f` made.
+fn allocations_of<T>(size: usize, f: impl FnOnce() -> T) -> (T, usize) {
+    WATCHED_HITS.store(0, Ordering::Relaxed);
+    WATCHED.store(size, Ordering::Relaxed);
+    let out = f();
+    WATCHED.store(usize::MAX, Ordering::Relaxed);
+    (out, WATCHED_HITS.load(Ordering::Relaxed))
+}
+
+const BASE: u64 = PREFERRED_BASE_64;
+const TEXT: u32 = 0x1000;
+
+fn lea_rip(a: &mut CodeAssembler, reg: iced_x86::Register, target: u64) {
+    a.add_instruction(
+        Instruction::with2(
+            Code::Lea_r64_m,
+            reg,
+            MemoryOperand::with_base_displ_size(iced_x86::Register::RIP, target as i64, 8),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+/// The number of entries each site's bound admits.
+const ENTRIES: usize = 65_536;
+
+/// One `RUNTIME_FUNCTION` holding `sites` dispatches `cmp ecx, 0FFFFh; ja
+/// next; lea rdx, [rip+T]; jmp [rdx+rcx*8]` over one 512 KiB `Absolute64`
+/// table whose entries are all the function's `ret`: every site's table is
+/// valid, and every site reads the same one.
+fn many_sites(sites: usize) -> (Vec<u8>, u64) {
+    many_sites_bounded(sites, |_| 0xFFFF)
+}
+
+/// [`many_sites`] with site `k` bounding its index at `bound(k)`.
+fn many_sites_bounded(sites: usize, bound: impl Fn(usize) -> u32) -> (Vec<u8>, u64) {
+    let code_room: u32 = 0x40000;
+    let rdata_rva: u32 = TEXT + code_room;
+    let table: u64 = BASE + u64::from(rdata_rva) + 0x1000;
+    let mut a = CodeAssembler::new(64).unwrap();
+    let mut entry = a.create_label();
+    let mut ret_label = a.create_label();
+    let mut end = a.create_label();
+    a.set_label(&mut entry).unwrap();
+    a.sub(rsp, 0x28).unwrap();
+    for k in 0..sites {
+        let mut next = a.create_label();
+        a.cmp(ecx, bound(k)).unwrap();
+        a.ja(next).unwrap();
+        lea_rip(&mut a, iced_x86::Register::RDX, table);
+        a.jmp(qword_ptr(rdx + rcx * 8)).unwrap();
+        a.set_label(&mut next).unwrap();
+        a.nop().unwrap();
+    }
+    a.set_label(&mut ret_label).unwrap();
+    a.add(rsp, 0x28).unwrap();
+    a.ret().unwrap();
+    a.set_label(&mut end).unwrap();
+    a.int3().unwrap();
+    let r = a
+        .assemble_options(
+            BASE + u64::from(TEXT),
+            BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS,
+        )
+        .unwrap();
+    let code = r.inner.code_buffer.clone();
+    assert!(code.len() < code_room as usize);
+    let ret_va = r.label_ip(&ret_label).unwrap();
+    let mut rdata = vec![0u8; 0x1000 + ENTRIES * 8 + 0x100];
+    rdata[0x800] = 1;
+    for i in 0..ENTRIES {
+        write64(&mut rdata, 0x1000 + 8 * i, ret_va);
+    }
+    let e0 = (r.label_ip(&entry).unwrap() - BASE) as u32;
+    let e1 = (r.label_ip(&end).unwrap() - BASE) as u32;
+    let pdata_rva = rdata_rva + ((rdata.len() as u32 + 0xFFF) & !0xFFF);
+    let file = pe_fixture::Fixture::x64()
+        .size_of_image(pdata_rva + 0x1000)
+        .section(Section::new(".text", TEXT, 0x6000_0020, code))
+        .section(Section::new(".rdata", rdata_rva, 0x4000_0040, rdata))
+        .exception_directory(
+            pdata_rva,
+            &build_exception_blob(&[(e0, e1, rdata_rva + 0x800)]),
+        )
+        .build();
+    (file, table)
+}
+
+/// The scan's own peak, in bytes, for any number of sites over one table:
+/// the table held once (512 KiB), one site's transient read of it (512
+/// KiB), the decoded function and its index, and the image view. Measured
+/// 2026-09-22 (debug build): 1,481 KiB at 16 sites, 1,788 KiB at 1,000;
+/// the bound is set above the measurement and far below one copy per site
+/// (1,000 sites would be 500 MiB).
+const PEAK_BOUND: usize = 4 << 20;
+
+#[test]
+fn many_sites_over_one_table_hold_it_once_and_the_peak_is_bounded() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut peaks = Vec::new();
+    for sites in [16usize, 1_000] {
+        let (file, table_va) = many_sites(sites);
+        let image = PeImage::load(&file).unwrap();
+        let ((tables, _), peak) =
+            peak_of(|| pointer_tables::pointer_tables_with_diagnostics(&image, None, &[]).unwrap());
+        let jumps: Vec<_> = tables
+            .iter()
+            .filter(|t| matches!(t.shape, TableShape::JumpTable { .. }))
+            .collect();
+        let slots: usize = tables.iter().map(|t| t.slots.len()).sum();
+        eprintln!(
+            "{sites} sites: {} jump table(s), {slots} slots held, peak {} KiB",
+            jumps.len(),
+            peak >> 10
+        );
+        assert_eq!(jumps.len(), 1, "{sites} sites read one table: one table");
+        assert_eq!(jumps[0].va, table_va);
+        let TableShape::JumpTable { sites: read_by, .. } = &jumps[0].shape else {
+            unreachable!()
+        };
+        assert_eq!(
+            read_by.len(),
+            sites,
+            "every site is listed on the one table"
+        );
+        assert_eq!(jumps[0].slots.len(), ENTRIES);
+        assert!(
+            peak < PEAK_BOUND,
+            "{sites} sites: the scan peaked at {} KiB, above the bound {} KiB",
+            peak >> 10,
+            PEAK_BOUND >> 10
+        );
+        peaks.push(peak);
+    }
+    // Sixty times the sites, not sixty times the memory: what grows is the
+    // decoded code and the site list, a few hundred bytes a site.
+    assert!(
+        peaks[1] < peaks[0] + (4 << 20),
+        "the peak grew from {} KiB to {} KiB with the sites",
+        peaks[0] >> 10,
+        peaks[1] >> 10
+    );
+}
+
+/// Above the image's slot ceiling the image is refused whole, by name,
+/// before the slots are allocated — through the test door that lowers the
+/// ceiling (the real one takes 32 MiB of pointers to reach).
+#[test]
+fn the_image_slot_ceiling_refuses_by_name_before_allocating() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (file, _) = many_sites(4);
+    let image = PeImage::load(&file).unwrap();
+    let (result, peak) =
+        peak_of(|| pointer_tables::pointer_tables_with_budgets(&image, &[], u64::MAX, ENTRIES - 1));
+    let error = result.expect_err("65,536 slots above a ceiling of 65,535");
+    assert!(
+        matches!(
+            error,
+            PointerTablesError::TooManySlots {
+                count: ENTRIES,
+                cap
+            } if cap == ENTRIES - 1
+        ),
+        "{error:?}"
+    );
+    let message = error.to_string();
+    assert!(
+        message.contains("MAX_POINTER_TABLE_SLOTS_PER_IMAGE")
+            && message.contains("refused before they were allocated"),
+        "{message}"
+    );
+    eprintln!("refused, peak {} KiB: {message}", peak >> 10);
+    // The slots were never allocated: the table's own vector (65,536
+    // words, 512 KiB exactly) is allocated when the table is held, and not
+    // when it is refused.
+    let table_bytes = ENTRIES * 8;
+    let (_, refused) = allocations_of(table_bytes, || {
+        pointer_tables::pointer_tables_with_budgets(&image, &[], u64::MAX, ENTRIES - 1)
+    });
+    let (_, held) = allocations_of(table_bytes, || {
+        pointer_tables::pointer_tables_with_budgets(&image, &[], u64::MAX, ENTRIES).unwrap()
+    });
+    eprintln!("allocations of {table_bytes} bytes: refused {refused}, held {held}");
+    assert!(
+        refused == 0 && held >= 1,
+        "allocations of the table's {table_bytes} bytes: {refused} when refused, {held} when held: the refusal did not come before the slots were allocated"
+    );
+}
+
+/// `sites` dispatches `mov eax, [rbx+rcx*4+d]; add rax, rbx; jmp rax` in
+/// one function, `rbx` never written: every site asks where `rbx` was
+/// written, which before the fix walked the whole function each time.
+fn unwritten_base(sites: usize) -> Vec<u8> {
+    let code_room: u32 = 0x80000;
+    let rdata_rva: u32 = TEXT + code_room;
+    let mut a = CodeAssembler::new(64).unwrap();
+    let mut entry = a.create_label();
+    let mut end = a.create_label();
+    a.set_label(&mut entry).unwrap();
+    for _ in 0..sites {
+        a.mov(eax, dword_ptr(rbx + rcx * 4 + (rdata_rva as i32 + 0x100)))
+            .unwrap();
+        a.add(rax, rbx).unwrap();
+        a.jmp(rax).unwrap();
+    }
+    a.set_label(&mut end).unwrap();
+    a.ret().unwrap();
+    let r = a
+        .assemble_options(
+            BASE + u64::from(TEXT),
+            BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS,
+        )
+        .unwrap();
+    let code = r.inner.code_buffer.clone();
+    assert!(code.len() < code_room as usize, "{}", code.len());
+    let mut rdata = vec![0u8; 0x1000];
+    rdata[0x800] = 1;
+    let e0 = (r.label_ip(&entry).unwrap() - BASE) as u32;
+    let e1 = (r.label_ip(&end).unwrap() - BASE) as u32 + 1;
+    let pdata_rva = rdata_rva + 0x1000;
+    pe_fixture::Fixture::x64()
+        .size_of_image(pdata_rva + 0x1000)
+        .section(Section::new(".text", TEXT, 0x6000_0020, code))
+        .section(Section::new(".rdata", rdata_rva, 0x4000_0040, rdata))
+        .exception_directory(
+            pdata_rva,
+            &build_exception_blob(&[(e0, e1, rdata_rva + 0x800)]),
+        )
+        .build()
+}
+
+/// The wall clock for 8,000 sites in one function (debug build). Measured
+/// 2026-09-22: 5.5 ms for 1,000 sites, 32 ms for 8,000; the guard is set
+/// well above it, for a loaded host, and far below the 55 s the review
+/// measured before the fix.
+const EIGHT_THOUSAND_SITES_GUARD: Duration = Duration::from_secs(2);
+
+#[test]
+fn the_work_per_site_does_not_grow_with_the_function() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut times = Vec::new();
+    for sites in [1_000usize, 8_000] {
+        let file = unwritten_base(sites);
+        let image = PeImage::load(&file).unwrap();
+        let started = Instant::now();
+        let (_, diagnostics) =
+            pointer_tables::pointer_tables_with_diagnostics(&image, None, &[]).unwrap();
+        let elapsed = started.elapsed();
+        eprintln!("{sites} sites: {elapsed:?}");
+        assert!(
+            !diagnostics.by_code("PE0064").is_empty(),
+            "the scan ran to its summary"
+        );
+        times.push(elapsed);
+    }
+    assert!(
+        times[1] < EIGHT_THOUSAND_SITES_GUARD,
+        "8,000 sites took {:?}, above the guard {EIGHT_THOUSAND_SITES_GUARD:?}",
+        times[1]
+    );
+    // Eight times the sites: linear work is about eight times the time,
+    // quadratic sixty-four. Sixteen leaves room for a noisy host.
+    assert!(
+        times[1] < times[0] * 16 + Duration::from_millis(200),
+        "1,000 sites {:?}, 8,000 sites {:?}: the time grew faster than the sites",
+        times[0],
+        times[1]
+    );
+}
+
+/// The table entries the scan decoded, from its summary (`PE0064`).
+fn entries_read(diagnostics: &rdex::diagnostics::Diagnostics) -> u64 {
+    let summary = diagnostics.by_code("PE0064")[0].to_string();
+    let (before, _) = summary
+        .split_once(" table entr(ies) read to check or hold them")
+        .unwrap_or_else(|| panic!("the summary states no table entries read: {summary}"));
+    before
+        .rsplit(' ')
+        .next()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("no count before the entries read: {summary}"))
+}
+
+/// Review C-1, the work half (fix rounds 2 and 3): many dispatches over one
+/// table read and check it once per `(table, kind, extent)`, whatever order
+/// their bounds come in. Each entry is decoded at most twice — once to hold
+/// it to the function, once to hold it as a target — so 4,000 sites over a
+/// 65,536-entry table decode at most 131,072 entries, counted by the scan
+/// itself rather than timed. Before fix round 3 a site whose bound was one
+/// above the last one checked re-read the whole table: rising bounds cost
+/// about 18 ms a site (4,000 sites 75 s in the re-review, debug build).
+#[test]
+fn many_sites_over_one_table_read_it_once() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    const SITES: usize = 4_000;
+    let top = 0xFFFFu32;
+    let low = top - (SITES as u32 - 1);
+    let orders: [(&str, &dyn Fn(usize) -> u32); 3] = [
+        ("equal", &|_| top),
+        ("rising", &|k| low + k as u32),
+        ("falling", &|k| top - k as u32),
+    ];
+    for (order, bound) in orders {
+        let (file, _) = many_sites_bounded(SITES, bound);
+        let image = PeImage::load(&file).unwrap();
+        let started = Instant::now();
+        let (tables, diagnostics) =
+            pointer_tables::pointer_tables_with_diagnostics(&image, None, &[]).unwrap();
+        let elapsed = started.elapsed();
+        let sites: usize = tables
+            .iter()
+            .map(|t| match &t.shape {
+                TableShape::JumpTable { sites, .. } => sites.len(),
+                _ => 0,
+            })
+            .sum();
+        let read = entries_read(&diagnostics);
+        eprintln!(
+            "{SITES} sites, {order} bounds: {sites} sites held, {read} table entries read, {elapsed:?}"
+        );
+        assert_eq!(sites, SITES, "{order} bounds");
+        // The count is taken at each decode (fix round 4, re-review 3 M-2),
+        // so an over-read on either half shows here first.
+        assert!(
+            read <= 2 * ENTRIES as u64,
+            "{SITES} sites with {order} bounds read {read} table entries, more than twice the table's {ENTRIES}: a site re-read what an earlier site of the same function had already checked"
+        );
+        let held: usize = tables.iter().map(|t| t.slots.len()).sum();
+        assert_eq!(
+            held, ENTRIES,
+            "{order} bounds: the table is held whole, once"
+        );
+    }
+}
+
+/// `functions` `RUNTIME_FUNCTION`s, each `cmp ecx, 0FFFFh; ja; lea rdx,
+/// [rip+T]; jmp [rdx+rcx*8]` over one shared 65,536-entry `Absolute64`
+/// table of 65,535 null entries and a last word outside every function:
+/// each function reads the whole table and is refused by it, so no slot is
+/// ever held or charged.
+fn many_functions_over_one_refused_table(functions: usize) -> Vec<u8> {
+    let code_room: u32 = 0x40000;
+    let rdata_rva: u32 = TEXT + code_room;
+    let table: u64 = BASE + u64::from(rdata_rva) + 0x1000;
+    let mut a = CodeAssembler::new(64).unwrap();
+    let mut spans = Vec::new();
+    for _ in 0..functions {
+        let mut entry = a.create_label();
+        let mut next = a.create_label();
+        let mut end = a.create_label();
+        a.set_label(&mut entry).unwrap();
+        a.sub(rsp, 0x28).unwrap();
+        a.cmp(ecx, 0xFFFF).unwrap();
+        a.ja(next).unwrap();
+        lea_rip(&mut a, iced_x86::Register::RDX, table);
+        a.jmp(qword_ptr(rdx + rcx * 8)).unwrap();
+        a.set_label(&mut next).unwrap();
+        a.add(rsp, 0x28).unwrap();
+        a.ret().unwrap();
+        a.set_label(&mut end).unwrap();
+        a.int3().unwrap();
+        spans.push((entry, end));
+    }
+    let r = a
+        .assemble_options(
+            BASE + u64::from(TEXT),
+            BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS,
+        )
+        .unwrap();
+    let code = r.inner.code_buffer.clone();
+    assert!(code.len() < code_room as usize, "{}", code.len());
+    let mut rdata = vec![0u8; 0x1000 + ENTRIES * 8 + 0x100];
+    rdata[0x800] = 1;
+    // In the headers: outside every function.
+    write64(&mut rdata, 0x1000 + 8 * (ENTRIES - 1), BASE + 0x10);
+    let pdata: Vec<(u32, u32, u32)> = spans
+        .iter()
+        .map(|(e, n)| {
+            (
+                (r.label_ip(e).unwrap() - BASE) as u32,
+                (r.label_ip(n).unwrap() - BASE) as u32,
+                rdata_rva + 0x800,
+            )
+        })
+        .collect();
+    let pdata_rva = rdata_rva + ((rdata.len() as u32 + 0xFFF) & !0xFFF);
+    let pdata_len = (pdata.len() as u32 * 12 + 0xFFF) & !0xFFF;
+    pe_fixture::Fixture::x64()
+        .size_of_image(pdata_rva + pdata_len)
+        .section(Section::new(".text", TEXT, 0x6000_0020, code))
+        .section(Section::new(".rdata", rdata_rva, 0x4000_0040, rdata))
+        .exception_directory(pdata_rva, &build_exception_blob(&pdata))
+        .build()
+}
+
+/// Re-review 3, N-1: the work is bounded per image, not only per function.
+/// Refused tables hold no slot, so the slot budget never sees them, and the
+/// per-`(table, kind, extent)` check is per function: 300 functions over one
+/// refused 65,536-entry table would decode 19,660,800 entries (the
+/// re-review's 16,000 in a 1.19 MB file, 1,048,576,000). Every decode is
+/// charged against `MAX_JUMP_TABLE_ENTRIES_READ_PER_IMAGE` (2^24) before it
+/// is made: 256 functions are read and refused, the 44 after them are not
+/// read, `PE0063` says so once, and the count stops at the ceiling.
+#[test]
+fn many_functions_over_one_refused_table_stop_at_the_image_read_budget() {
+    use rdex::limits::MAX_JUMP_TABLE_ENTRIES_READ_PER_IMAGE;
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    const FUNCTIONS: usize = 300;
+    let file = many_functions_over_one_refused_table(FUNCTIONS);
+    let image = PeImage::load(&file).unwrap();
+    let started = Instant::now();
+    let (tables, diagnostics) =
+        pointer_tables::pointer_tables_with_diagnostics(&image, None, &[]).unwrap();
+    let elapsed = started.elapsed();
+    let read = entries_read(&diagnostics);
+    // The sink keeps 64 notes per code; the summary has the exact count.
+    let summary = diagnostics.by_code("PE0064")[0].to_string();
+    let refused: usize = summary
+        .split_once(" decoded table(s) refused")
+        .and_then(|(before, _)| before.rsplit(' ').next()?.parse().ok())
+        .unwrap_or_else(|| panic!("no refusal count in the summary: {summary}"));
+    eprintln!(
+        "{FUNCTIONS} functions over one refused table ({} bytes): {read} entries read, {refused} refused, {elapsed:?}",
+        file.len()
+    );
+    assert!(
+        !tables
+            .iter()
+            .any(|t| matches!(t.shape, TableShape::JumpTable { .. })),
+        "every function's site is refused by the table's last word"
+    );
+    assert!(
+        read <= MAX_JUMP_TABLE_ENTRIES_READ_PER_IMAGE,
+        "{read} table entries read, above MAX_JUMP_TABLE_ENTRIES_READ_PER_IMAGE ({MAX_JUMP_TABLE_ENTRIES_READ_PER_IMAGE}): the image's read work is not bounded"
+    );
+    let per_function = ENTRIES as u64;
+    let read_whole = (MAX_JUMP_TABLE_ENTRIES_READ_PER_IMAGE / per_function) as usize;
+    assert_eq!(read, read_whole as u64 * per_function);
+    assert_eq!(refused, read_whole, "{summary}");
+    let unread = FUNCTIONS - read_whole;
+    assert!(
+        diagnostics.by_code("PE0063").iter().any(|d| d
+            .message
+            .contains("MAX_JUMP_TABLE_ENTRIES_READ_PER_IMAGE")
+            && d.message
+                .contains(&format!("{unread} dispatch site(s) after it were not read"))),
+        "the read budget is named, with the {unread} sites it stopped:\n{diagnostics}"
+    );
+}
+
+/// The bytes of a byte-index table the byte-indexed dispatches below read.
+const INDEX_BYTES: usize = 65_536;
+
+/// One `RUNTIME_FUNCTION` of `sites` MSVC byte-indexed dispatches, each
+/// `cmp ecx, 0FFFFh; ja; lea rdx, [rip+base]; movzx eax, byte [rdx+rcx+I];
+/// mov eax, [rdx+rax*4+T]; add rax, rdx; jmp rax` over one 65,536-byte
+/// index table of zeros and a one-entry RVA table naming the function's
+/// `ret`. Every site reads the whole index table (it is read per site, not
+/// cached), so each costs 65,536 index bytes. Returns the file and the
+/// function as a `RUNTIME_FUNCTION`.
+fn byte_indexed_sites(sites: usize) -> (Vec<u8>, rdex::PeRuntimeFunction) {
+    let code_room: u32 = 0x40000;
+    let rdata_rva: u32 = TEXT + code_room;
+    let index_rva = rdata_rva + 0x1000;
+    let table_rva = index_rva + INDEX_BYTES as u32;
+    let mut a = CodeAssembler::new(64).unwrap();
+    let mut entry = a.create_label();
+    let mut ret_label = a.create_label();
+    let mut end = a.create_label();
+    a.set_label(&mut entry).unwrap();
+    a.sub(rsp, 0x28).unwrap();
+    for _ in 0..sites {
+        let mut next = a.create_label();
+        a.cmp(ecx, 0xFFFF).unwrap();
+        a.ja(next).unwrap();
+        lea_rip(&mut a, iced_x86::Register::RDX, BASE);
+        a.movzx(eax, byte_ptr(rdx + rcx + index_rva as i32))
+            .unwrap();
+        a.mov(eax, dword_ptr(rdx + rax * 4 + table_rva as i32))
+            .unwrap();
+        a.add(rax, rdx).unwrap();
+        a.jmp(rax).unwrap();
+        a.set_label(&mut next).unwrap();
+        a.nop().unwrap();
+    }
+    a.set_label(&mut ret_label).unwrap();
+    a.add(rsp, 0x28).unwrap();
+    a.ret().unwrap();
+    a.set_label(&mut end).unwrap();
+    a.int3().unwrap();
+    let r = a
+        .assemble_options(
+            BASE + u64::from(TEXT),
+            BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS,
+        )
+        .unwrap();
+    let code = r.inner.code_buffer.clone();
+    assert!(code.len() < code_room as usize, "{}", code.len());
+    let ret_rva = (r.label_ip(&ret_label).unwrap() - BASE) as u32;
+    let mut rdata = vec![0u8; 0x1000 + INDEX_BYTES + 0x100];
+    rdata[0x800] = 1;
+    let at = 0x1000 + INDEX_BYTES;
+    rdata[at..at + 4].copy_from_slice(&ret_rva.to_le_bytes());
+    let e0 = (r.label_ip(&entry).unwrap() - BASE) as u32;
+    let e1 = (r.label_ip(&end).unwrap() - BASE) as u32;
+    let pdata_rva = rdata_rva + ((rdata.len() as u32 + 0xFFF) & !0xFFF);
+    let file = pe_fixture::Fixture::x64()
+        .size_of_image(pdata_rva + 0x1000)
+        .section(Section::new(".text", TEXT, 0x6000_0020, code))
+        .section(Section::new(".rdata", rdata_rva, 0x4000_0040, rdata))
+        .exception_directory(
+            pdata_rva,
+            &build_exception_blob(&[(e0, e1, rdata_rva + 0x800)]),
+        )
+        .build();
+    let function = rdex::PeRuntimeFunction::from_bytes(
+        &[
+            e0.to_le_bytes(),
+            e1.to_le_bytes(),
+            (rdata_rva + 0x800).to_le_bytes(),
+        ]
+        .concat()
+        .try_into()
+        .unwrap(),
+    );
+    (file, function)
+}
+
+/// The sites a `PE0063` for the read budget says were not read.
+fn unread_sites(diagnostics: &rdex::diagnostics::Diagnostics) -> Option<usize> {
+    diagnostics
+        .by_code("PE0063")
+        .iter()
+        .find(|d| d.message.contains("MAX_JUMP_TABLE_ENTRIES_READ_PER_IMAGE"))
+        .and_then(|d| {
+            let (before, _) = d
+                .message
+                .split_once(" dispatch site(s) after it were not read")?;
+            before.rsplit(' ').next()?.parse().ok()
+        })
+}
+
+/// Re-review 4, D-1: the index bytes a byte-indexed dispatch reads are
+/// charged against `MAX_JUMP_TABLE_ENTRIES_READ_PER_IMAGE` before they are
+/// read. 300 sites over one 65,536-byte index table would read 19,660,800
+/// index bytes (the re-review's 16,000 sites read 1,048,576,002 past the
+/// ceiling with the charge dropped, and no `PE0063`). With it, 255 sites
+/// are read — each 65,536 index bytes, the first also one entry checked and
+/// one held — and the 45 after them are named, not read.
+#[test]
+fn byte_indexed_sites_stop_at_the_image_read_budget() {
+    use rdex::limits::MAX_JUMP_TABLE_ENTRIES_READ_PER_IMAGE;
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    const SITES: usize = 300;
+    let (file, _) = byte_indexed_sites(SITES);
+    let image = PeImage::load(&file).unwrap();
+    let (tables, diagnostics) =
+        pointer_tables::pointer_tables_with_diagnostics(&image, None, &[]).unwrap();
+    let read = entries_read(&diagnostics);
+    let held: usize = tables
+        .iter()
+        .map(|t| match &t.shape {
+            TableShape::JumpTable { sites, .. } => sites.len(),
+            _ => 0,
+        })
+        .sum();
+    eprintln!("{SITES} byte-indexed sites: {read} entries read, {held} sites held");
+    assert!(
+        read <= MAX_JUMP_TABLE_ENTRIES_READ_PER_IMAGE,
+        "{read} entries read by byte-indexed sites, above MAX_JUMP_TABLE_ENTRIES_READ_PER_IMAGE ({MAX_JUMP_TABLE_ENTRIES_READ_PER_IMAGE}): index bytes are not charged"
+    );
+    let read_whole = (MAX_JUMP_TABLE_ENTRIES_READ_PER_IMAGE / INDEX_BYTES as u64 - 1) as usize;
+    assert_eq!(held, read_whole, "the sites whose index bytes fit");
+    assert_eq!(read, read_whole as u64 * INDEX_BYTES as u64 + 2);
+    assert_eq!(
+        unread_sites(&diagnostics),
+        Some(SITES - read_whole),
+        "{diagnostics}"
+    );
+}
+
+/// Re-review 4, D-3: `jump_tables_in` charges the same budget and names it
+/// the same way — one function of 300 byte-indexed sites asked for alone.
+#[test]
+fn jump_tables_in_names_the_read_budget() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    const SITES: usize = 300;
+    let (file, function) = byte_indexed_sites(SITES);
+    let image = PeImage::load(&file).unwrap();
+    let (tables, diagnostics) =
+        pointer_tables::jump_tables_in_with_diagnostics(&image, &function).unwrap();
+    let held: usize = tables
+        .iter()
+        .map(|t| match &t.shape {
+            TableShape::JumpTable { sites, .. } => sites.len(),
+            _ => 0,
+        })
+        .sum();
+    assert!(held > 0, "{diagnostics}");
+    assert_eq!(
+        unread_sites(&diagnostics),
+        Some(SITES - held),
+        "jump_tables_in names the read budget it reached:\n{diagnostics}"
+    );
+}
+
+/// `refused` functions over one refused 65,536-entry table (as in
+/// [`many_functions_over_one_refused_table`]), then one function whose
+/// `cmp ecx, last-1` dispatch reads a second, valid `Absolute64` table of
+/// `last` entries naming its own `ret`.
+fn refused_then_valid(refused: usize, last: usize) -> Vec<u8> {
+    let code_room: u32 = 0x40000;
+    let rdata_rva: u32 = TEXT + code_room;
+    let refused_table: u64 = BASE + u64::from(rdata_rva) + 0x1000;
+    let valid_table = refused_table + (ENTRIES * 8) as u64;
+    let mut a = CodeAssembler::new(64).unwrap();
+    let mut spans = Vec::new();
+    let mut last_ret = a.create_label();
+    for f in 0..=refused {
+        let (table, bound) = if f < refused {
+            (refused_table, 0xFFFF)
+        } else {
+            (valid_table, last as u32 - 1)
+        };
+        let mut entry = a.create_label();
+        let mut next = a.create_label();
+        let mut end = a.create_label();
+        a.set_label(&mut entry).unwrap();
+        a.sub(rsp, 0x28).unwrap();
+        a.cmp(ecx, bound).unwrap();
+        a.ja(next).unwrap();
+        lea_rip(&mut a, iced_x86::Register::RDX, table);
+        a.jmp(qword_ptr(rdx + rcx * 8)).unwrap();
+        a.set_label(&mut next).unwrap();
+        a.nop().unwrap();
+        if f == refused {
+            a.set_label(&mut last_ret).unwrap();
+        }
+        a.add(rsp, 0x28).unwrap();
+        a.ret().unwrap();
+        a.set_label(&mut end).unwrap();
+        a.int3().unwrap();
+        spans.push((entry, end));
+    }
+    let r = a
+        .assemble_options(
+            BASE + u64::from(TEXT),
+            BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS,
+        )
+        .unwrap();
+    let code = r.inner.code_buffer.clone();
+    assert!(code.len() < code_room as usize, "{}", code.len());
+    let ret_va = r.label_ip(&last_ret).unwrap();
+    let mut rdata = vec![0u8; 0x1000 + 2 * ENTRIES * 8 + 0x100];
+    rdata[0x800] = 1;
+    // In the headers: outside every function.
+    write64(&mut rdata, 0x1000 + 8 * (ENTRIES - 1), BASE + 0x10);
+    for i in 0..last {
+        write64(&mut rdata, 0x1000 + 8 * ENTRIES + 8 * i, ret_va);
+    }
+    let pdata: Vec<(u32, u32, u32)> = spans
+        .iter()
+        .map(|(e, n)| {
+            (
+                (r.label_ip(e).unwrap() - BASE) as u32,
+                (r.label_ip(n).unwrap() - BASE) as u32,
+                rdata_rva + 0x800,
+            )
+        })
+        .collect();
+    let pdata_rva = rdata_rva + ((rdata.len() as u32 + 0xFFF) & !0xFFF);
+    let pdata_len = (pdata.len() as u32 * 12 + 0xFFF) & !0xFFF;
+    pe_fixture::Fixture::x64()
+        .size_of_image(pdata_rva + pdata_len)
+        .section(Section::new(".text", TEXT, 0x6000_0020, code))
+        .section(Section::new(".rdata", rdata_rva, 0x4000_0040, rdata))
+        .exception_directory(pdata_rva, &build_exception_blob(&pdata))
+        .build()
+}
+
+/// Re-review 4, D-1: the hold is charged before its entries are decoded,
+/// like the check. 255 functions read and are refused by one 65,536-entry
+/// table (16,711,680 entries checked); the last function's valid
+/// 40,000-entry table fits the 65,536 left to check, but not to check and
+/// hold (80,000). Its check is made and its hold is not: no table is held,
+/// the count stays under the ceiling, and `PE0063` names the one site.
+#[test]
+fn a_hold_past_the_budget_is_not_read() {
+    use rdex::limits::MAX_JUMP_TABLE_ENTRIES_READ_PER_IMAGE;
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    const REFUSED: usize = 255;
+    const LAST: usize = 40_000;
+    let file = refused_then_valid(REFUSED, LAST);
+    let image = PeImage::load(&file).unwrap();
+    let (tables, diagnostics) =
+        pointer_tables::pointer_tables_with_diagnostics(&image, None, &[]).unwrap();
+    let read = entries_read(&diagnostics);
+    eprintln!("{REFUSED} refused functions then a {LAST}-entry table: {read} entries read");
+    assert!(
+        read <= MAX_JUMP_TABLE_ENTRIES_READ_PER_IMAGE,
+        "{read} entries read, above MAX_JUMP_TABLE_ENTRIES_READ_PER_IMAGE ({MAX_JUMP_TABLE_ENTRIES_READ_PER_IMAGE}): the hold is not charged"
+    );
+    assert_eq!(read, (REFUSED * ENTRIES + LAST) as u64, "checked, not held");
+    assert!(
+        !tables
+            .iter()
+            .any(|t| matches!(t.shape, TableShape::JumpTable { .. })),
+        "the last table's hold did not fit the budget: it is not held"
+    );
+    assert_eq!(unread_sites(&diagnostics), Some(1), "{diagnostics}");
+}

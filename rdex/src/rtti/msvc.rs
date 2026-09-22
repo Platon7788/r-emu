@@ -192,7 +192,7 @@ pub(crate) fn scan(
             let spare = module.read_ptr(va + w).unwrap_or(0);
             out.push(Candidate {
                 va,
-                vftable: module.rebase(vftable),
+                vftable,
                 spare,
                 name: module.read_name(va + 2 * w),
             });
@@ -231,7 +231,7 @@ pub(crate) fn scan(
     let by_vftable: Vec<Candidate> = over_sections(module, Scope::DataAndCode, |section| {
         let mut out = Vec::new();
         for (offset, value) in words(&section.bytes, width) {
-            if module.rebase(value) != type_info_vftable {
+            if value != type_info_vftable {
                 continue;
             }
             let va = module.base + u64::from(section.rva) + offset as u64;
@@ -537,7 +537,6 @@ pub(crate) fn scan(
     let col_refs: Vec<(u64, usize)> = over_sections(module, Scope::DataAndCode, |section| {
         let mut out = Vec::new();
         for (offset, value) in words(&section.bytes, width) {
-            let value = module.rebase(value);
             if let Some(&col) = col_by_va.get(&value) {
                 out.push((
                     module.base + u64::from(section.rva) + offset as u64 + w,
@@ -1069,10 +1068,7 @@ fn find_type_info_vftable(
         }
         let vftable = candidate.vftable();
         // Its COL names this very descriptor.
-        let Some(col_va) = module
-            .read_ptr(vftable.wrapping_sub(w))
-            .map(|p| module.rebase(p))
-        else {
+        let Some(col_va) = module.read_ptr(vftable.wrapping_sub(w)) else {
             continue;
         };
         let Some(td_pointer) = module.rtti_pointer(col_va + 12) else {

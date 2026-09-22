@@ -93,7 +93,7 @@
 pub mod itanium;
 pub mod msvc;
 pub mod rust;
-mod scan;
+pub(crate) mod scan;
 
 use std::collections::HashMap;
 use std::fmt;

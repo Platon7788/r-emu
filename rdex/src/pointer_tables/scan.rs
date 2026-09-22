@@ -1,0 +1,1336 @@
+//! The orchestration and the data scan.
+//!
+//! One pass per image, in this order:
+//!
+//! 1. **Vtables** from [`TypeInfo`] (the caller's, or a private recovery
+//!    over the same module view): each becomes a table whole, its header
+//!    words and slots claimed; each VTT too; every RTTI object is claimed
+//!    by address (the x86 base-class array is a run of absolute pointers).
+//!    The directories the image names are claimed too: the IAT, the
+//!    exception, resource, relocation and debug directories.
+//! 2. **Jump tables** from the code: x64 decodes every primary
+//!    `RUNTIME_FUNCTION` with its chained fragments (`.pdata` vouches), then
+//!    the code no entry covers — leaf functions — each dispatch there held
+//!    to the range between the nearest function starts the evidence states
+//!    (`.pdata`, direct `call` targets, the Guard CF table, exports, the
+//!    entry point, TLS callbacks, vtable slots); x86 decodes the caller's
+//!    ranges. Each function is decoded once.
+//! 3. **The data scan** over every readable, initialised, non-discardable,
+//!    non-code section — per section, under `parallel` — forming runs of
+//!    code pointers by the slot rule, splitting them where a slot reaches a
+//!    recognised `QueryInterface`, and classifying each.
+//!
+//! Every table and slot is charged against the image's budget before it is
+//! held. Everything is sorted by VA after the join, so the result is the
+//! same with and without `parallel`.
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use remu64::memory::MemoryTrait;
+
+use super::com::{
+    QueryInterface, forwards_to, known_interface, query_interface, takes_only_this, thunk_body,
+};
+use super::jump::{DecodeBudget, Extents, Registry, TableBudget, Unit, analyse};
+use super::{
+    ComIid, ExtentEvidence, PointerTablesError, PtrTable, SlotsBound, TableEnd, TableShape,
+};
+use crate::diagnostics::{self, Diagnostics};
+use crate::limits::{MAX_GUARD_CF_ENTRIES, MAX_POINTER_TABLE_SLOTS, MAX_TLS_CALLBACKS};
+use crate::pe_exception::{
+    PeRuntimeFunction, RUNTIME_FUNCTION_INDIRECT, UNW_FLAG_CHAININFO, chain_parent,
+};
+use crate::pe_image::PeImage;
+use crate::rtti::SymbolLookup;
+use crate::rtti::scan::{Module, Scope, SectionView, Sink, over_sections};
+use crate::rtti::{
+    PeRttiError, RecoverOptions, SlotKind, TypeInfo, VTable, VTableEnd, VTableHeader,
+};
+
+type Found = Result<(Vec<PtrTable>, Diagnostics), PointerTablesError>;
+
+/// `IMAGE_DIRECTORY_ENTRY_RESOURCE`.
+const DIRECTORY_RESOURCE: usize = 2;
+/// `IMAGE_DIRECTORY_ENTRY_EXCEPTION`.
+const DIRECTORY_EXCEPTION: usize = 3;
+/// `IMAGE_DIRECTORY_ENTRY_BASERELOC`.
+const DIRECTORY_BASERELOC: usize = 5;
+/// `IMAGE_DIRECTORY_ENTRY_DEBUG`.
+const DIRECTORY_DEBUG: usize = 6;
+/// `IMAGE_DIRECTORY_ENTRY_TLS`.
+const DIRECTORY_TLS: usize = 9;
+/// `IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG`.
+const DIRECTORY_LOAD_CONFIG: usize = 10;
+/// `IMAGE_DIRECTORY_ENTRY_IAT`.
+const DIRECTORY_IAT: usize = 12;
+
+fn module_error(error: PeRttiError) -> PointerTablesError {
+    match error {
+        PeRttiError::UnsupportedMachine { machine } => {
+            PointerTablesError::UnsupportedMachine { machine }
+        }
+        PeRttiError::Headers { reason } => PointerTablesError::Headers { reason },
+        other => PointerTablesError::TypeRecovery(other),
+    }
+}
+
+pub(crate) fn from_image(
+    image: &PeImage,
+    types: Option<&TypeInfo>,
+    functions: &[PeRuntimeFunction],
+    symbols: Option<&dyn SymbolLookup>,
+    decode_budget: &DecodeBudget,
+    table_budget: &TableBudget,
+) -> Found {
+    let module = Module::from_image(image, &RecoverOptions::new()).map_err(module_error)?;
+    let memory = image.as_memory();
+    run(
+        &module,
+        &memory,
+        None,
+        types,
+        functions,
+        symbols,
+        (decode_budget, table_budget),
+    )
+}
+
+pub(crate) fn from_memory(
+    memory: &dyn MemoryTrait,
+    base: u64,
+    types: Option<&TypeInfo>,
+    functions: &[PeRuntimeFunction],
+    symbols: Option<&dyn SymbolLookup>,
+) -> Found {
+    let module = Module::from_memory(memory, base, &RecoverOptions::new()).map_err(module_error)?;
+    run(
+        &module,
+        memory,
+        Some(memory),
+        types,
+        functions,
+        symbols,
+        (&DecodeBudget::new(), &TableBudget::new()),
+    )
+}
+
+/// `base + rva`, checked (item 26).
+fn va_of(module: &Module<'_>, rva: u32) -> Option<u64> {
+    module.base.checked_add(u64::from(rva))
+}
+
+/// The `.pdata` entry that begins exactly at `begin` (`BeginAddress` is
+/// verified strictly ascending by the reader, so a binary search on it is
+/// exact).
+fn entry_at(module: &Module<'_>, begin: u32) -> Option<usize> {
+    module
+        .functions
+        .binary_search_by_key(&begin, |f| f.begin)
+        .ok()
+}
+
+pub(crate) fn jump_tables_of_image_function(
+    image: &PeImage,
+    function: &PeRuntimeFunction,
+) -> Found {
+    let module = Module::from_image(image, &RecoverOptions::new()).map_err(module_error)?;
+    let memory = image.as_memory();
+    let mut sink = Sink::new();
+    let budget = DecodeBudget::new();
+    let table_budget = TableBudget::new();
+    let mut registry = Registry::new(&table_budget);
+    match entry_at(&module, function.begin) {
+        Some(index) => {
+            let entry = module.functions[index];
+            if entry.end != function.end {
+                return Err(PointerTablesError::FunctionNotInImage {
+                    begin: function.begin,
+                    end: function.end,
+                });
+            }
+            let chains = chain_map(&module, &memory, &mut sink);
+            let primary = chains.primary_of.get(&index).copied().unwrap_or(index);
+            let ranges = chains.ranges_of(&module.functions, primary);
+            let unit = Unit::decode(&module, &ranges, &budget, &mut sink);
+            analyse(
+                &module,
+                &unit,
+                &Extents::Pdata(va_ranges(&module, &ranges)),
+                &mut registry,
+                &mut sink,
+            )?;
+        }
+        None => {
+            // A range that begins inside an entry but is not it.
+            if module
+                .functions
+                .iter()
+                .any(|f| function.begin > f.begin && function.begin < f.end)
+            {
+                return Err(PointerTablesError::FunctionNotInImage {
+                    begin: function.begin,
+                    end: function.end,
+                });
+            }
+            let ranges = [(function.begin, function.end)];
+            let unit = Unit::decode(&module, &ranges, &budget, &mut sink);
+            let Some(&range) = va_ranges(&module, &ranges).first() else {
+                return Ok((Vec::new(), sink.finish()));
+            };
+            analyse(
+                &module,
+                &unit,
+                &Extents::Caller(range),
+                &mut registry,
+                &mut sink,
+            )?;
+        }
+    }
+    name_unread(&registry, &mut sink);
+    let mut tables = registry.into_tables(&module);
+    tables.sort_by_key(sort_key);
+    Ok((tables, sink.finish()))
+}
+
+/// `PE0063` for the image's table read budget, once, when it stopped a site.
+fn name_unread(registry: &Registry<'_>, sink: &mut Sink) {
+    if let Some((sites, cap)) = registry.unread() {
+        sink.degraded(
+            diagnostics::POINTER_TABLE_CEILING,
+            "table read budget",
+            "pointer tables",
+            format!(
+                "the image's table read budget of {cap} entries (MAX_JUMP_TABLE_ENTRIES_READ_PER_IMAGE) was reached after {} entries read: {sites} dispatch site(s) after it were not read, their tables neither held nor refused",
+                registry.entries_read()
+            ),
+        );
+    }
+}
+
+fn va_ranges(module: &Module<'_>, ranges: &[(u32, u32)]) -> Vec<(u64, u64)> {
+    ranges
+        .iter()
+        .filter_map(|&(b, e)| Some((va_of(module, b)?, va_of(module, e)?)))
+        .collect()
+}
+
+/// Which `RUNTIME_FUNCTION`s are fragments of which primary.
+struct Chains {
+    /// fragment index → primary index.
+    primary_of: HashMap<usize, usize>,
+    /// primary index → its fragments, in table order.
+    fragments: BTreeMap<usize, Vec<usize>>,
+}
+
+impl Chains {
+    fn ranges_of(&self, table: &[PeRuntimeFunction], primary: usize) -> Vec<(u32, u32)> {
+        let mut ranges = vec![(table[primary].begin, table[primary].end)];
+        for &fragment in self
+            .fragments
+            .get(&primary)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+        {
+            ranges.push((table[fragment].begin, table[fragment].end));
+        }
+        ranges
+    }
+}
+
+/// Follow `UNW_FLAG_CHAININFO` for every entry whose `UNWIND_INFO` sets it,
+/// through `chain_parent` — the unwinder's own reader and its depth bound;
+/// and take an entry that is `RUNTIME_FUNCTION_INDIRECT` as a fragment of
+/// the entry its `UnwindData` names — `RtlLookupFunctionEntry` returns
+/// that entry for any address in the indirect one's range, so the range
+/// is that function's (fix round 1, review I-7 J7: before, the indirect
+/// bit only chose whose `UNWIND_INFO` to read, and a fragment named this
+/// way was decoded as a function of its own). A refused chain is `PE0066`
+/// and the entry stays a function of its own.
+fn chain_map(module: &Module<'_>, memory: &dyn MemoryTrait, sink: &mut Sink) -> Chains {
+    let mut chains = Chains {
+        primary_of: HashMap::new(),
+        fragments: BTreeMap::new(),
+    };
+    let refuse = |sink: &mut Sink, entry: &PeRuntimeFunction, why: String| {
+        sink.degraded(
+            diagnostics::FUNCTION_CHAIN_UNRESOLVED,
+            "chain",
+            format!("RUNTIME_FUNCTION at RVA {:#x}", entry.begin),
+            format!(
+                "the chain of the entry (begin {:#x}, end {:#x}) was refused, so it is decoded as a function of its own: {why}",
+                entry.begin, entry.end
+            ),
+        )
+    };
+    for (index, entry) in module.functions.iter().enumerate() {
+        // The entry an indirect one names, by its own table position.
+        let named = if entry.unwind_info & RUNTIME_FUNCTION_INDIRECT != 0 {
+            let target_rva = entry.unwind_info & !RUNTIME_FUNCTION_INDIRECT;
+            let mut raw = [0u8; 12];
+            let read =
+                va_of(module, target_rva).is_some_and(|va| memory.read(va, &mut raw).is_ok());
+            let target = PeRuntimeFunction::from_bytes(&raw);
+            match entry_at(module, target.begin).filter(|&i| read && module.functions[i] == target)
+            {
+                Some(i) if i != index => Some(i),
+                _ => {
+                    refuse(
+                        sink,
+                        entry,
+                        format!(
+                            "its UnwindData is RUNTIME_FUNCTION_INDIRECT to RVA {target_rva:#x}, which holds no entry of the exception directory"
+                        ),
+                    );
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        let from = named.unwrap_or(index);
+        let mut flags = [0u8; 1];
+        let from_entry = module.functions[from];
+        let chained = from_entry.unwind_info & RUNTIME_FUNCTION_INDIRECT != 0
+            || (va_of(module, from_entry.unwind_info)
+                .is_some_and(|va| memory.read(va, &mut flags).is_ok())
+                && (flags[0] >> 3) & UNW_FLAG_CHAININFO != 0);
+        let primary = if chained {
+            match chain_parent(&module.functions, memory, module.base, from) {
+                Ok(parent) => parent.unwrap_or(from),
+                Err(error) => {
+                    refuse(sink, entry, format!("{error:#}"));
+                    continue;
+                }
+            }
+        } else {
+            from
+        };
+        if primary != index {
+            chains.primary_of.insert(index, primary);
+        }
+    }
+    // An indirect entry may name an entry that is itself a fragment: follow
+    // to the root, at most once round the table (a loop is refused).
+    let direct = chains.primary_of.clone();
+    for (&fragment, &first) in &direct {
+        let mut primary = first;
+        let mut steps = 0usize;
+        while let Some(&next) = direct.get(&primary) {
+            primary = next;
+            steps += 1;
+            if steps > direct.len() {
+                break;
+            }
+        }
+        if steps > direct.len() || primary == fragment {
+            chains.primary_of.remove(&fragment);
+            refuse(
+                sink,
+                &module.functions[fragment],
+                "its chain of indirect and chained entries loops".to_string(),
+            );
+            continue;
+        }
+        chains.primary_of.insert(fragment, primary);
+    }
+    for (&fragment, &primary) in &chains.primary_of {
+        chains.fragments.entry(primary).or_default().push(fragment);
+    }
+    for fragments in chains.fragments.values_mut() {
+        fragments.sort_unstable();
+    }
+    chains
+}
+
+fn sort_key(table: &PtrTable) -> (u64, u64) {
+    let site = match &table.shape {
+        TableShape::JumpTable { sites, .. } => sites.first().map_or(0, |s| s.index.dispatch_site),
+        _ => 0,
+    };
+    (table.va, site)
+}
+
+/// What a data word is, for the slot rule.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Word {
+    /// A function entry by evidence.
+    Entry,
+    /// Code no evidence names an entry.
+    Code,
+    /// Inside a `RUNTIME_FUNCTION`, not at its start.
+    Mid,
+}
+
+/// A run the data scan formed, before classification.
+struct Run {
+    va: u64,
+    slots: Vec<(u64, Word)>,
+    ended_by: TableEnd,
+    section: String,
+    writable: bool,
+}
+
+/// The claimed ranges, sorted and non-overlapping after `normalise`.
+struct Claims {
+    ranges: Vec<(u64, u64)>,
+}
+
+impl Claims {
+    fn normalise(mut ranges: Vec<(u64, u64)>) -> Self {
+        ranges.retain(|&(start, end)| end > start);
+        ranges.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+        for (start, end) in ranges {
+            match merged.last_mut() {
+                Some(last) if start <= last.1 => last.1 = last.1.max(end),
+                _ => merged.push((start, end)),
+            }
+        }
+        Claims { ranges: merged }
+    }
+
+    /// The claimed range containing `va`, as its end.
+    fn end_of_claim_at(&self, va: u64) -> Option<u64> {
+        let index = self.ranges.partition_point(|&(start, _)| start <= va);
+        let (_, end) = *self.ranges.get(index.checked_sub(1)?)?;
+        (va < end).then_some(end)
+    }
+}
+
+/// The code no `RUNTIME_FUNCTION` covers, as maximal `(begin, end)` RVA
+/// ranges inside each code section. The covered set is built by sorting and
+/// merging the entries' ranges **linearly** — `.pdata` is verified ascending
+/// by `BeginAddress`, not free of overlaps, so its `EndAddress`es are not
+/// monotone on a hostile table and cannot be binary-searched (review M-1).
+/// Empty when the image has no `.pdata`: then nothing vouches for any
+/// range, and a whole section is too wide to hold a table's targets to.
+fn uncovered_code(module: &Module<'_>) -> Vec<(u32, u32)> {
+    if module.functions.is_empty() {
+        return Vec::new();
+    }
+    let mut covered: Vec<(u32, u32)> = module
+        .functions
+        .iter()
+        .filter(|f| f.end > f.begin)
+        .map(|f| (f.begin, f.end))
+        .collect();
+    covered.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(covered.len());
+    for (b, e) in covered {
+        match merged.last_mut() {
+            Some(last) if b <= last.1 => last.1 = last.1.max(e),
+            _ => merged.push((b, e)),
+        }
+    }
+    let mut out = Vec::new();
+    for section in module
+        .sections
+        .iter()
+        .filter(|s| s.is_code && s.initialised)
+    {
+        let (start, end) = (section.rva, section.end_rva());
+        let mut at = start;
+        for &(b, e) in &merged {
+            if e <= start {
+                continue;
+            }
+            if b >= end {
+                break;
+            }
+            if b > at {
+                out.push((at, b));
+            }
+            at = at.max(e);
+        }
+        if at < end {
+            out.push((at, end));
+        }
+    }
+    out
+}
+
+/// The Guard CF function table's entries as VAs (the load config's
+/// `GuardCFFunctionTable`/`Count`, stride from `GuardFlags`): function
+/// starts the image declares. Read only where `Size` covers the fields.
+fn guard_cf_starts(module: &Module<'_>, load_config: Option<(u64, u64)>) -> Vec<u64> {
+    let Some((lc, _)) = load_config else {
+        return Vec::new();
+    };
+    let Some(size) = module.read_u32(lc) else {
+        return Vec::new();
+    };
+    let (table_at, count_at, flags_at, needed) = if module.is_64 {
+        (0x80u64, 0x88u64, 0x90u64, 0x94u32)
+    } else {
+        (0x50, 0x54, 0x58, 0x5C)
+    };
+    if size < needed {
+        return Vec::new();
+    }
+    let read = |at: u64| {
+        if module.is_64 {
+            module.read_u64(lc + at)
+        } else {
+            module.read_u32(lc + at).map(u64::from)
+        }
+    };
+    let (Some(table), Some(count), Some(flags)) = (
+        read(table_at),
+        read(count_at),
+        module.read_u32(lc + flags_at),
+    ) else {
+        return Vec::new();
+    };
+    if table == 0 || count == 0 {
+        return Vec::new();
+    }
+    let stride = 4 + u64::from(flags >> 28);
+    let mut out = Vec::new();
+    for i in 0..count.min(MAX_GUARD_CF_ENTRIES) {
+        let Some(rva) = table
+            .checked_add(i * stride)
+            .and_then(|at| module.read_u32(at))
+        else {
+            break;
+        };
+        if let Some(va) = va_of(module, rva) {
+            out.push(va);
+        }
+    }
+    out
+}
+
+/// The nearest function starts around a site, from sorted boundary
+/// evidence, as `((begin, evidence), (end, evidence))`.
+fn between(
+    boundaries: &[(u64, ExtentEvidence)],
+    site: u64,
+    fallback: ((u64, ExtentEvidence), (u64, ExtentEvidence)),
+) -> ((u64, ExtentEvidence), (u64, ExtentEvidence)) {
+    let at = boundaries.partition_point(|&(va, _)| va <= site);
+    let begin = at
+        .checked_sub(1)
+        .and_then(|i| boundaries.get(i))
+        .copied()
+        .unwrap_or(fallback.0);
+    let end = boundaries.get(at).copied().unwrap_or(fallback.1);
+    (begin, end)
+}
+
+fn run(
+    module: &Module<'_>,
+    memory: &dyn MemoryTrait,
+    foreign: Option<&dyn MemoryTrait>,
+    types: Option<&TypeInfo>,
+    functions: &[PeRuntimeFunction],
+    symbols: Option<&dyn SymbolLookup>,
+    budgets: (&DecodeBudget, &TableBudget),
+) -> Found {
+    let (decode_budget, budget) = budgets;
+    let mut sink = Sink::new();
+    let w = module.width() as u64;
+
+    // 1. Vtables, VTTs and RTTI objects.
+    let private;
+    let (info, ids) = match types {
+        Some(types) => {
+            if types.image_base != module.base || types.is_64_bit != module.is_64 {
+                return Err(PointerTablesError::TypesForAnotherImage {
+                    image_base: module.base,
+                    types_base: types.image_base,
+                });
+            }
+            (types, true)
+        }
+        None => {
+            private = crate::rtti::scan::recover(module, symbols, &RecoverOptions::new(), foreign)?;
+            (&private, false)
+        }
+    };
+    let mut tables: Vec<PtrTable> = Vec::new();
+    let mut claimed: Vec<(u64, u64)> = Vec::new();
+    // Where a recognised table begins — its first word, header included —
+    // for `TableEnd::NextTable`.
+    let mut starts: HashSet<u64> = HashSet::new();
+    // Function entries by evidence, and the evidence for the leaf extents.
+    let mut entries: HashSet<u64> = HashSet::new();
+    let mut boundaries: Vec<(u64, ExtentEvidence)> = Vec::new();
+    for vtable in &info.vtables {
+        budget.table()?;
+        budget.slots(vtable.slots.len())?;
+        let table = vtable_table(module, vtable, ids);
+        let end = table.va
+            + if matches!(vtable.header, VTableHeader::Rust(_)) {
+                3 * w
+            } else {
+                0
+            }
+            + w * table.slots.len() as u64;
+        claimed.push((table.header_va, end));
+        starts.insert(table.header_va);
+        for slot in &vtable.slots {
+            if matches!(
+                slot.kind,
+                SlotKind::FunctionEntry | SlotKind::Code | SlotKind::Thunk
+            ) {
+                entries.insert(slot.va);
+                boundaries.push((slot.va, ExtentEvidence::VtableSlot));
+            }
+        }
+        tables.push(table);
+    }
+    let mut vtts = 0usize;
+    for vtt in &info.vtts {
+        let slots: Vec<u64> = vtt
+            .entries
+            .iter()
+            .filter_map(|id| info.try_vtable(*id).map(|v| v.va))
+            .collect();
+        budget.table()?;
+        budget.slots(slots.len())?;
+        let end = vtt.va + w * slots.len() as u64;
+        claimed.push((vtt.va, end));
+        starts.insert(vtt.va);
+        let section = module.section_of(vtt.va);
+        tables.push(PtrTable {
+            va: vtt.va,
+            header_va: vtt.va,
+            ended_by: end_after(module, end, &starts),
+            slots,
+            shape: TableShape::Vtt {
+                class: ids.then_some(vtt.class),
+            },
+            section: section.map(|s| s.name.clone()).unwrap_or_default(),
+            writable: section.is_some_and(|s| s.writable),
+        });
+        vtts += 1;
+    }
+    let mut rtti_objects = 0usize;
+    for class in &info.classes {
+        for object in &class.rtti_objects {
+            claimed.push((object.va, object.va.saturating_add(u64::from(object.len))));
+            rtti_objects += 1;
+        }
+    }
+    for descriptor in &info.type_descriptors {
+        claimed.push((descriptor.va, descriptor.va.saturating_add(2 * w)));
+    }
+
+    // Directories the image names.
+    let directory = |index: usize| {
+        crate::pe_image::mapped_data_directory(memory, module.base, index)
+            .ok()
+            .flatten()
+            .filter(|&(rva, size)| rva != 0 && size != 0)
+            .and_then(|(rva, size)| {
+                let start = va_of(module, rva)?;
+                Some((start, start.checked_add(u64::from(size))?))
+            })
+    };
+    let mut excluded: Vec<&'static str> = Vec::new();
+    for (index, name) in [
+        (DIRECTORY_IAT, "the IAT"),
+        (DIRECTORY_EXCEPTION, "the exception directory"),
+        (DIRECTORY_RESOURCE, "the resource directory"),
+        (DIRECTORY_BASERELOC, "the relocation directory"),
+        (DIRECTORY_DEBUG, "the debug directory"),
+    ] {
+        if let Some(range) = directory(index) {
+            claimed.push(range);
+            excluded.push(name);
+        }
+    }
+    let load_config = directory(DIRECTORY_LOAD_CONFIG);
+    let tls_callbacks = directory(DIRECTORY_TLS).and_then(|(tls, _)| {
+        let field = tls.checked_add(if module.is_64 { 24 } else { 12 })?;
+        module.read_ptr(field).filter(|&va| va != 0)
+    });
+    if let Some(start) = tls_callbacks {
+        let mut walked = 0usize;
+        let mut at = start;
+        while let Some(callback) = module.read_ptr(at).filter(|&v| v != 0) {
+            if walked == MAX_TLS_CALLBACKS {
+                sink.degraded(
+                    diagnostics::POINTER_TABLE_CEILING,
+                    "tls callbacks",
+                    format!("TLS callback array at {start:#x}"),
+                    format!(
+                        "the TLS callback array at {start:#x} holds more than MAX_TLS_CALLBACKS ({MAX_TLS_CALLBACKS}) entries; the first {MAX_TLS_CALLBACKS} were taken as function entries"
+                    ),
+                );
+                break;
+            }
+            entries.insert(callback);
+            boundaries.push((callback, ExtentEvidence::TlsCallback));
+            walked += 1;
+            let Some(next) = at.checked_add(w) else {
+                break;
+            };
+            at = next;
+        }
+    }
+    for &export in module.exports.values() {
+        entries.insert(export);
+        boundaries.push((export, ExtentEvidence::Export));
+    }
+    if let Ok(headers) = crate::pe_image::mapped_headers(memory, module.base)
+        && headers.entry_rva != 0
+        && let Some(entry) = va_of(module, headers.entry_rva)
+    {
+        entries.insert(entry);
+        boundaries.push((entry, ExtentEvidence::EntryPoint));
+    }
+    for start in guard_cf_starts(module, load_config) {
+        entries.insert(start);
+        boundaries.push((start, ExtentEvidence::GuardCf));
+    }
+
+    // 2. Jump tables, each function decoded once.
+    let mut registry = Registry::new(budget);
+    let mut decoded_units = 0usize;
+    let mut leaf_units = 0usize;
+    let mut undecoded = 0usize;
+    let mut not_tables = 0usize;
+    let mut refused = 0usize;
+    let mut calls: Vec<u64> = Vec::new();
+    let mut tally = |c: super::jump::Counts| {
+        undecoded += c.undecoded;
+        not_tables += c.not_tables;
+        refused += c.refused;
+    };
+    if module.is_64 && functions.is_empty() {
+        if module.functions.is_empty() {
+            let why = match &module.functions_refused {
+                Some(reason) => format!(
+                    "the x64 image's exception directory is present and was refused ({reason}), and the caller passed no function ranges"
+                ),
+                None => "the x64 image has no exception directory, and the caller passed no function ranges".to_string(),
+            };
+            sink.degraded(
+                diagnostics::NO_EXCEPTION_DIRECTORY,
+                "no .pdata",
+                "pointer tables",
+                format!(
+                    "{why}: no jump table was decoded (a whole code section is too wide a range to hold a table's targets to), and a run's code slots cannot be told function entries from labels inside a function"
+                ),
+            );
+        }
+        let chains = chain_map(module, memory, &mut sink);
+        for (index, entry) in module.functions.iter().enumerate() {
+            if let Some(b) = va_of(module, entry.begin) {
+                entries.insert(b);
+                boundaries.push((b, ExtentEvidence::PdataBegin));
+            }
+            if let Some(e) = va_of(module, entry.end) {
+                boundaries.push((e, ExtentEvidence::PdataEnd));
+            }
+            if chains.primary_of.contains_key(&index) {
+                continue;
+            }
+            let ranges = chains.ranges_of(&module.functions, index);
+            let unit = Unit::decode(module, &ranges, decode_budget, &mut sink);
+            decoded_units += 1;
+            calls.extend(unit.calls());
+            if unit.has_dispatch() {
+                tally(analyse(
+                    module,
+                    &unit,
+                    &Extents::Pdata(va_ranges(module, &ranges)),
+                    &mut registry,
+                    &mut sink,
+                )?);
+            }
+        }
+        // The code between the entries: decoded once, its call targets
+        // taken; the units with a dispatch kept for after every function
+        // start is known.
+        let mut leaves: Vec<Unit> = Vec::new();
+        for gap in uncovered_code(module) {
+            let unit = Unit::decode(module, &[gap], decode_budget, &mut sink);
+            decoded_units += 1;
+            calls.extend(unit.calls());
+            if unit.has_dispatch() {
+                leaves.push(unit);
+            }
+        }
+        for &call in &calls {
+            entries.insert(call);
+            boundaries.push((call, ExtentEvidence::CallTarget));
+        }
+        // The code's own ends: padding between functions in the gaps whose
+        // leaves dispatch.
+        for unit in &leaves {
+            for (end, begin) in unit.padding_boundaries() {
+                boundaries.push((end, ExtentEvidence::Padding));
+                boundaries.push((begin, ExtentEvidence::Padding));
+            }
+        }
+        boundaries.sort_by_key(|&(va, _)| va);
+        boundaries.dedup_by_key(|&mut (va, _)| va);
+        for unit in &leaves {
+            leaf_units += 1;
+            let lookup = |site: u64| {
+                let section = module.section_of(site);
+                let fallback = (
+                    (
+                        section.map_or(site, |s| module.base.saturating_add(u64::from(s.rva))),
+                        ExtentEvidence::Section,
+                    ),
+                    (
+                        section
+                            .map_or(site, |s| module.base.saturating_add(u64::from(s.end_rva()))),
+                        ExtentEvidence::Section,
+                    ),
+                );
+                between(&boundaries, site, fallback)
+            };
+            tally(analyse(
+                module,
+                unit,
+                &Extents::Between(&lookup),
+                &mut registry,
+                &mut sink,
+            )?);
+        }
+    } else {
+        let chains = chain_map(module, memory, &mut sink);
+        let mut seen: HashSet<usize> = HashSet::new();
+        for function in functions {
+            if let Some(b) = va_of(module, function.begin) {
+                entries.insert(b);
+            }
+            match entry_at(module, function.begin) {
+                Some(index) => {
+                    let primary = chains.primary_of.get(&index).copied().unwrap_or(index);
+                    if !seen.insert(primary) {
+                        continue;
+                    }
+                    let ranges = chains.ranges_of(&module.functions, primary);
+                    let unit = Unit::decode(module, &ranges, decode_budget, &mut sink);
+                    decoded_units += 1;
+                    calls.extend(unit.calls());
+                    tally(analyse(
+                        module,
+                        &unit,
+                        &Extents::Pdata(va_ranges(module, &ranges)),
+                        &mut registry,
+                        &mut sink,
+                    )?);
+                }
+                None => {
+                    let ranges = [(function.begin, function.end)];
+                    let unit = Unit::decode(module, &ranges, decode_budget, &mut sink);
+                    decoded_units += 1;
+                    calls.extend(unit.calls());
+                    let Some(&range) = va_ranges(module, &ranges).first() else {
+                        continue;
+                    };
+                    tally(analyse(
+                        module,
+                        &unit,
+                        &Extents::Caller(range),
+                        &mut registry,
+                        &mut sink,
+                    )?);
+                }
+            }
+        }
+        entries.extend(calls.iter().copied());
+        if module.is_64 {
+            entries.extend(
+                module
+                    .functions
+                    .iter()
+                    .filter_map(|f| va_of(module, f.begin)),
+            );
+        }
+    }
+    if decode_budget.skipped.get() > 0 {
+        sink.degraded(
+            diagnostics::POINTER_TABLE_CEILING,
+            "image decode budget",
+            "pointer tables",
+            format!(
+                "the image decode budget of {} bytes (MAX_DECODE_BYTES_PER_IMAGE) was spent: {} function range(s) after it were not decoded for jump tables",
+                decode_budget.limit,
+                decode_budget.skipped.get()
+            ),
+        );
+    }
+    name_unread(&registry, &mut sink);
+    claimed.extend(registry.claimed());
+    let entries_read = registry.entries_read();
+    let jump_tables = registry.into_tables(module);
+    for table in &jump_tables {
+        starts.insert(table.va);
+    }
+    let jump_count = jump_tables.len();
+    let mut per_kind: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut per_bound: BTreeMap<String, usize> = BTreeMap::new();
+    let mut inferred = 0usize;
+    for table in &jump_tables {
+        if let TableShape::JumpTable { kind, sites, .. } = &table.shape {
+            *per_kind.entry(kind_name(kind)).or_default() += 1;
+            for site in sites {
+                *per_bound
+                    .entry(format!("{:?}", site.index.bound_source))
+                    .or_default() += 1;
+                inferred += usize::from(site.base_inferred);
+            }
+        }
+    }
+    tables.extend(jump_tables);
+
+    // 3. The data scan.
+    let claims = Claims::normalise(claimed);
+    let classify = |value: u64| -> Option<Word> {
+        match module.slot_kind(value, None) {
+            SlotKind::FunctionEntry => Some(Word::Entry),
+            SlotKind::MidFunction => Some(Word::Mid),
+            SlotKind::Code if entries.contains(&value) => Some(Word::Entry),
+            SlotKind::Code => Some(Word::Code),
+            _ => None,
+        }
+    };
+    let lone = std::sync::atomic::AtomicUsize::new(0);
+    let scanned: Vec<Result<Vec<Run>, PointerTablesError>> =
+        over_sections(module, Scope::Data, |section| {
+            vec![scan_section(
+                module, section, &claims, &starts, &classify, budget, &lone,
+            )]
+        });
+    let mut runs: Vec<Run> = Vec::new();
+    for result in scanned {
+        runs.extend(result?);
+    }
+    // A dump: a run that ended at a pointer into another module the memory
+    // holds says so.
+    if let Some(foreign) = foreign {
+        for run in &mut runs {
+            if let TableEnd::NonPointer { at, value } = run.ended_by
+                && !module.contains_va(value)
+                && foreign.find_region(value).is_some()
+            {
+                run.ended_by = TableEnd::Foreign { at, value };
+            }
+        }
+    }
+    let ceilings = runs
+        .iter()
+        .filter(|r| matches!(r.ended_by, TableEnd::Ceiling { .. }))
+        .count();
+    if ceilings > 0 {
+        sink.degraded(
+            diagnostics::POINTER_TABLE_CEILING,
+            "run ceiling",
+            "pointer tables",
+            format!(
+                "{ceilings} run(s) reached MAX_POINTER_TABLE_SLOTS ({MAX_POINTER_TABLE_SLOTS}) and end with TableEnd::Ceiling; the scan continued after each as a new run"
+            ),
+        );
+    }
+
+    // COM: split each run where a slot reaches a recognised
+    // `QueryInterface` — MSVC lays one class's vtables back to back — and
+    // call a piece that starts at one (with at least `QueryInterface`,
+    // `AddRef` and `Release`) a COM vtable. Slots 1 and 2 are `AddRef` and
+    // `Release`, `ULONG (this)`: they read no second argument, and slot 1
+    // is no `QueryInterface` that compares IIDs. A run also splits where a
+    // delegating IUnknown begins — three slots forwarding to offsets 0, 8,
+    // 16 of another object's vtable (one slot alone says little: an
+    // `AddRef` may forward to slot 0 of a helper, as twinapi.appcore's do).
+    // That is what places the start (fix round 2, review N-2): combase's
+    // `SerializableQueryInterface`, the previous vtable's QI-shaped last
+    // method, is followed by a delegating IUnknown, so the split leaves it a
+    // lone pointer rather than the first slot of a claim. A COM vtable also ends where a later
+    // pair of slots reaches its own `AddRef` and `Release` through thunks —
+    // the next interface of the same object — and, given the PDB's
+    // symbols, every run ends where a symbol begins another object (review
+    // N-3).
+    let mut qi_cache: HashMap<u64, Option<QueryInterface>> = HashMap::new();
+    let mut is_qi = |value: u64| -> Option<QueryInterface> {
+        qi_cache
+            .entry(value)
+            .or_insert_with(|| query_interface(module, value))
+            .clone()
+    };
+    let mut body_cache: HashMap<u64, Option<u64>> = HashMap::new();
+    let mut body = |value: u64| -> Option<u64> {
+        *body_cache
+            .entry(value)
+            .or_insert_with(|| thunk_body(module, value).map(|(b, _)| b))
+    };
+    // Slots 1 and 2 of a COM vtable are `AddRef` and `Release`, which take
+    // only `this`.
+    let mut this_only_cache: HashMap<u64, bool> = HashMap::new();
+    let mut this_only = |value: u64| -> bool {
+        *this_only_cache
+            .entry(value)
+            .or_insert_with(|| takes_only_this(module, value))
+    };
+    // A slot that forwards to another object's slot 0 is a
+    // `QueryInterface` too.
+    let mut forwards_cache: HashMap<u64, Option<u64>> = HashMap::new();
+    let mut forwards = |value: u64| -> Option<u64> {
+        *forwards_cache
+            .entry(value)
+            .or_insert_with(|| forwards_to(module, value))
+    };
+    let (mut slices, mut com, mut unknown) = (0usize, 0usize, 0usize);
+    let mut com_splits = 0usize;
+    let mut same_object_splits = 0usize;
+    let mut symbol_splits = 0usize;
+    for run in runs {
+        let n = run.slots.len();
+        let qi_at: Vec<bool> = run.slots.iter().map(|&(v, _)| is_qi(v).is_some()).collect();
+        // A delegating IUnknown: three slots that forward to offsets 0, 8
+        // and 16 of another object's vtable — its QueryInterface, AddRef and
+        // Release handed on. A vtable begins there.
+        let delegating: Vec<bool> = (0..n)
+            .map(|k| {
+                k + 3 <= n
+                    && forwards(run.slots[k].0) == Some(0)
+                    && forwards(run.slots[k + 1].0) == Some(8)
+                    && forwards(run.slots[k + 2].0) == Some(16)
+            })
+            .collect();
+        let com_at: Vec<bool> = (0..n)
+            .map(|k| {
+                qi_at[k]
+                    && n - k >= 3
+                    && !qi_at[k + 1]
+                    && this_only(run.slots[k + 1].0)
+                    && this_only(run.slots[k + 2].0)
+            })
+            .collect();
+        let com_start = |k: usize| com_at[k];
+        let delegation_starts = |k: usize| delegating[k];
+        let symbol_at =
+            |k: usize| symbols.is_some_and(|s| s.symbol_at(run.va + w * k as u64).is_some());
+        let mut splits = vec![0usize];
+        let mut boundaries: Vec<bool> = vec![false];
+        let mut current = 0usize;
+        for k in 1..n {
+            let by_symbol = symbol_at(k);
+            let mut split = by_symbol || com_start(k) || delegation_starts(k);
+            if !split && com_start(current) && k >= current + 3 && k + 2 < n {
+                let same = body(run.slots[k + 1].0).is_some()
+                    && body(run.slots[k + 1].0) == body(run.slots[current + 1].0)
+                    && body(run.slots[k + 2].0) == body(run.slots[current + 2].0);
+                if same {
+                    same_object_splits += 1;
+                    split = true;
+                }
+            }
+            if split {
+                if by_symbol {
+                    symbol_splits += 1;
+                }
+                splits.push(k);
+                boundaries.push(by_symbol);
+                current = k;
+            }
+        }
+        com_splits += splits.len() - 1;
+        for (p, &from) in splits.iter().enumerate() {
+            let to = splits.get(p + 1).copied().unwrap_or(n);
+            let piece = &run.slots[from..to];
+            let va = run.va + w * from as u64;
+            let ended_by = if to < n {
+                if boundaries[p + 1] {
+                    TableEnd::Symbol {
+                        at: run.va + w * to as u64,
+                    }
+                } else {
+                    TableEnd::NextTable {
+                        at: run.va + w * to as u64,
+                    }
+                }
+            } else {
+                run.ended_by.clone()
+            };
+            if piece.len() < 2 {
+                // A lone code pointer before a split is a field, not a table.
+                lone.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                continue;
+            }
+            let slots: Vec<u64> = piece.iter().map(|(v, _)| *v).collect();
+            let qi = com_start(from).then(|| is_qi(slots[0])).flatten();
+            let shape = if let Some(qi) = qi {
+                com += 1;
+                TableShape::ComVTable {
+                    query_interface: qi.body,
+                    subobject_offset: qi.subobject_offset,
+                    slots_bound: if symbols.is_some() {
+                        SlotsBound::Symbols
+                    } else {
+                        SlotsBound::UpperBound
+                    },
+                    iids: qi
+                        .iids
+                        .iter()
+                        .map(|&(va, iid)| ComIid {
+                            va,
+                            iid,
+                            interface: known_interface(&iid).map(|k| Cow::Borrowed(k.name)),
+                        })
+                        .collect(),
+                }
+            } else if piece.iter().all(|(_, kind)| *kind == Word::Entry) {
+                slices += 1;
+                let origin = if Some(va) == tls_callbacks {
+                    Some(Cow::Borrowed("tls-callbacks"))
+                } else if load_config.is_some_and(|(start, end)| va >= start && va < end) {
+                    Some(Cow::Borrowed("load-config"))
+                } else {
+                    None
+                };
+                TableShape::FnSlice {
+                    len: slots.len(),
+                    origin,
+                }
+            } else {
+                unknown += 1;
+                TableShape::Unknown {
+                    code_slots: slots.len() as u32,
+                    entry_slots: piece.iter().filter(|(_, k)| *k == Word::Entry).count() as u32,
+                }
+            };
+            budget.table()?;
+            tables.push(PtrTable {
+                va,
+                header_va: va,
+                slots,
+                shape,
+                ended_by,
+                section: run.section.clone(),
+                writable: run.writable,
+            });
+        }
+    }
+    tables.sort_by_key(sort_key);
+    let scanned: Vec<&str> = module
+        .sections
+        .iter()
+        .filter(|s| s.scanned)
+        .map(|s| s.name.as_str())
+        .collect();
+    let (_, slots_held) = budget.spent();
+    sink.note(
+        diagnostics::POINTER_TABLES_SUMMARY,
+        "summary",
+        "pointer tables",
+        format!(
+            "scanned {} data section(s) [{}] of the {} image ({}); {} vtable(s) from {} type recovery, {} VTT(s); {} jump table(s) decoded from {} function range(s), {} of them leaf code no RUNTIME_FUNCTION covers [{}], {} table entr(ies) read to check or hold them (index-table bytes included; the budget is MAX_JUMP_TABLE_ENTRIES_READ_PER_IMAGE), sites by bound source [{}], {} site(s) with an inferred image base, {} decoded table(s) refused, {} indirect jump(s) reading an indexed entry not decoded, {} indirect jump(s) that are not table dispatches; data-scan runs: {} function slice(s), {} COM vtable(s) ({} split from a longer run, {} of those at the next interface of the same object and {} at a symbol; {} distinct slot target(s) examined for a QueryInterface{}), {} unknown, {} lone code pointer(s) not reported as tables; {} slot(s) held of MAX_POINTER_TABLE_SLOTS_PER_IMAGE; excluded by name: {} RTTI object(s){}",
+            scanned.len(),
+            scanned.join(", "),
+            if module.is_64 { "PE32+" } else { "PE32" },
+            module.source,
+            info.vtables.len(),
+            if ids { "the caller's" } else { "a private" },
+            vtts,
+            jump_count,
+            decoded_units,
+            leaf_units,
+            per_kind
+                .iter()
+                .map(|(k, n)| format!("{k} {n}"))
+                .collect::<Vec<_>>()
+                .join(", "),
+            entries_read,
+            per_bound
+                .iter()
+                .map(|(k, n)| format!("{k} {n}"))
+                .collect::<Vec<_>>()
+                .join(", "),
+            inferred,
+            refused,
+            undecoded,
+            not_tables,
+            slices,
+            com,
+            com_splits,
+            same_object_splits,
+            symbol_splits,
+            qi_cache.len(),
+            if module.is_64 {
+                ""
+            } else {
+                " — x86 COM is not recognised: an x86 QueryInterface reads its IID from the stack, and no x86 rule has been measured"
+            },
+            unknown,
+            lone.load(std::sync::atomic::Ordering::Relaxed),
+            slots_held,
+            rtti_objects,
+            if excluded.is_empty() {
+                String::new()
+            } else {
+                format!(", {}", excluded.join(", "))
+            }
+        ),
+    );
+    Ok((tables, sink.finish()))
+}
+
+pub(crate) fn kind_name(kind: &super::JumpTableKind) -> &'static str {
+    match kind {
+        super::JumpTableKind::RvaFromImageBase => "RvaFromImageBase",
+        super::JumpTableKind::RelativeToTable => "RelativeToTable",
+        super::JumpTableKind::Absolute32 => "Absolute32",
+        super::JumpTableKind::Absolute64 => "Absolute64",
+        super::JumpTableKind::ByteIndexed { .. } => "ByteIndexed",
+    }
+}
+
+/// A vtable as a table.
+fn vtable_table(module: &Module<'_>, vtable: &VTable, ids: bool) -> PtrTable {
+    let w = module.width() as u64;
+    let (header_va, shape) = match &vtable.header {
+        VTableHeader::Msvc(header) => (
+            vtable.va.saturating_sub(w),
+            TableShape::MsvcVTable {
+                col_va: header.col_va,
+                class: if ids { vtable.class } else { None },
+                vtable: ids.then_some(vtable.id),
+            },
+        ),
+        VTableHeader::Itanium(header) => (
+            // ABI §2.5.2: vcall offsets, then vbase offsets, then
+            // offset-to-top and the typeinfo, before the address point.
+            vtable.va.saturating_sub(
+                w * (2 + header.vcall_offsets.len() as u64 + header.vbase_offsets.len() as u64),
+            ),
+            TableShape::ItaniumVTable {
+                typeinfo_va: header.typeinfo_va,
+                class: if ids { vtable.class } else { None },
+                vtable: ids.then_some(vtable.id),
+            },
+        ),
+        VTableHeader::Rust(header) => {
+            let trait_vptrs = vtable
+                .slots
+                .iter()
+                .filter(|s| s.kind == SlotKind::TraitVPtr)
+                .count() as u32;
+            (
+                vtable.va,
+                TableShape::RustVTable {
+                    size: header.size,
+                    align: header.align,
+                    methods: vtable.slots.len() as u32 - trait_vptrs,
+                    drop_in_place: header.drop_in_place,
+                    trait_vptrs,
+                },
+            )
+        }
+    };
+    let section = module.section_of(vtable.va);
+    let ended_by = match vtable.ended_by {
+        VTableEnd::NextHeader { at } => TableEnd::NextTable { at },
+        VTableEnd::NotCode { at, value } => TableEnd::NonPointer { at, value },
+        VTableEnd::Foreign { at, value } => TableEnd::Foreign { at, value },
+        VTableEnd::SectionEnd => TableEnd::SectionEnd,
+        VTableEnd::Ceiling { slots } => TableEnd::Ceiling { slots },
+        VTableEnd::ImageBudget { slots } => TableEnd::ImageBudget { slots },
+    };
+    PtrTable {
+        va: vtable.va,
+        header_va,
+        slots: vtable.slots.iter().map(|s| s.va).collect(),
+        shape,
+        ended_by,
+        section: vtable.section.clone(),
+        writable: section.is_some_and(|s| s.writable),
+    }
+}
+
+/// Why a run of pointers ends at `at` (the word after its last slot).
+fn end_after(module: &Module<'_>, at: u64, starts: &HashSet<u64>) -> TableEnd {
+    if starts.contains(&at) {
+        return TableEnd::NextTable { at };
+    }
+    match module.read_ptr(at) {
+        Some(value) => TableEnd::NonPointer { at, value },
+        None => TableEnd::SectionEnd,
+    }
+}
+
+/// The data scan of one section: maximal runs of code pointers, skipping
+/// every claimed range; every slot charged before it is held, a run of one
+/// refunded and counted as a lone pointer.
+fn scan_section(
+    module: &Module<'_>,
+    section: &SectionView<'_>,
+    claims: &Claims,
+    starts: &HashSet<u64>,
+    classify: &(dyn Fn(u64) -> Option<Word> + Sync),
+    budget: &TableBudget,
+    lone: &std::sync::atomic::AtomicUsize,
+) -> Result<Vec<Run>, PointerTablesError> {
+    let width = module.width();
+    let base = module.base.saturating_add(u64::from(section.rva));
+    let end = base + section.bytes.len() as u64;
+    let mut runs = Vec::new();
+    let mut current: Option<Run> = None;
+    let finish = |current: &mut Option<Run>, runs: &mut Vec<Run>, ended_by: TableEnd| {
+        if let Some(mut run) = current.take() {
+            if run.slots.len() < 2 {
+                budget.refund(run.slots.len());
+                lone.fetch_add(run.slots.len(), std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
+            run.ended_by = ended_by;
+            runs.push(run);
+        }
+    };
+    let mut at = base;
+    while at + width as u64 <= end {
+        if let Some(claim_end) = claims.end_of_claim_at(at) {
+            let value = module.read_ptr(at).unwrap_or(0);
+            let ended_by = if starts.contains(&at) {
+                TableEnd::NextTable { at }
+            } else {
+                TableEnd::NonPointer { at, value }
+            };
+            finish(&mut current, &mut runs, ended_by);
+            let skip = claim_end.saturating_sub(at).div_ceil(width as u64) * width as u64;
+            at = at.saturating_add(skip.max(width as u64));
+            continue;
+        }
+        let Some(raw) = module.read_ptr(at) else {
+            break;
+        };
+        match classify(raw) {
+            Some(kind) => {
+                budget.slots(1)?;
+                let value = raw;
+                let run = current.get_or_insert_with(|| Run {
+                    va: at,
+                    slots: Vec::new(),
+                    ended_by: TableEnd::SectionEnd,
+                    section: section.name.clone(),
+                    writable: section.writable,
+                });
+                run.slots.push((value, kind));
+                if run.slots.len() >= MAX_POINTER_TABLE_SLOTS {
+                    finish(
+                        &mut current,
+                        &mut runs,
+                        TableEnd::Ceiling {
+                            slots: MAX_POINTER_TABLE_SLOTS,
+                        },
+                    );
+                }
+            }
+            None => finish(
+                &mut current,
+                &mut runs,
+                TableEnd::NonPointer { at, value: raw },
+            ),
+        }
+        at += width as u64;
+    }
+    finish(&mut current, &mut runs, TableEnd::SectionEnd);
+    Ok(runs)
+}

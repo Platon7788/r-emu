@@ -789,14 +789,17 @@ const POPULATION_FLOOR: usize = 185;
 /// since task 6 (2026-09-21: `rtti_msvc_test`, `rtti_itanium_test`,
 /// `rtti_rust_test`, `rtti_host_oracle`, and `rtti_hostile_test` — the
 /// adversarial seat's 60,000-link and layered-diamond images, kept as
-/// tests). Wave B's three tasks each measured their own number over
+/// tests); **64** since task 6b (2026-09-21: `pointer_tables_test`,
+/// `pointer_tables_host_oracle`, measured 64 in its worktree over
+/// `b385839`); **65** since task 6b's fix round 1 (2026-09-22:
+/// `pointer_tables_budget_test`, the counting allocator's own binary). Wave B's three tasks each measured their own number over
 /// `f742bd8` and the merge sets the union, because a `>=` floor left at
 /// any one side's number passes while under-counting and the ratchet
 /// loses a notch (task 3 fix round 1 M2, task 7 review H1); the number
 /// is the printout's "measured by re-running N sibling test binaries"
 /// in the same change, and the two numbers are meant to be read
 /// together.
-const BINARY_FLOOR: usize = 62;
+const BINARY_FLOOR: usize = 65;
 
 /// The ceiling on registered APIs that **no** counted test binary calls.
 ///
@@ -1139,15 +1142,23 @@ fn every_strict_gate_reads_its_own_variable_name() {
     // equal to the linker's), to seven shipped DLLs at both widths, to a
     // MinGW `libstdc++-6.dll`'s export table and to this test binary's
     // own fat pointers.
-    // **Twenty-eight since wave 6 task 8 (2026-09-21; is 27, measured 28
-    // on this task's tree — a sibling merged first re-measures the
-    // union):** `RDEX_REQUIRE_CALL_STACK_ORACLE` (a `const` in
+    // **Twenty-eight since wave 6 task 8 (2026-09-21):**
+    // `RDEX_REQUIRE_CALL_STACK_ORACLE` (a `const` in
     // `call_stack_host_oracle.rs` and in `hidden_modules_test.rs` — one
     // variable for the task's two files), the gate of call stacks out of a
     // dump held to the host's own `RtlVirtualUnwind` walk and
     // `RtlCaptureStackBackTrace`, `ntdll.dll` from disk held to a full
     // dump, and the hidden-module evidence on a manual map and an unlink
-    // this process performs itself.
+    // this process performs itself. **Twenty-nine since wave 6 task 6b
+    // (2026-09-22; each task measured 28 on its own tree over a pin of 27,
+    // and the union is re-measured here, not added):**
+    // `RDEX_REQUIRE_POINTER_TABLES_ORACLE` (a `const` in
+    // `pointer_tables_host_oracle.rs`), the gate of the pointer-table
+    // oracle — this binary's `&dyn` vtables held to its methods' addresses,
+    // the compiled fixtures' vtables held to their PDBs' symbols, the
+    // known-interface table held to the Windows SDK, the COM rule held to
+    // `combase.dll`, and `switches.c` built four ways and executed by the
+    // engine for every index of every jump table decoded.
     let mut summary: Vec<String> = found
         .iter()
         .map(|(name, files)| {
@@ -1164,8 +1175,8 @@ fn every_strict_gate_reads_its_own_variable_name() {
     ));
     assert_eq!(
         found.len(),
-        28,
-        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 28. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
+        29,
+        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 29. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
 {}",
         found.len(),
         summary.join("\n")

@@ -14,7 +14,31 @@
 //!   one of those; the rule here is `[null | code, size, align]`.
 //! * `size = size_of::<T>()`, below 1 GiB; `align = align_of::<T>()`, a
 //!   power of two at most 4096 (`#[repr(align(8192))]` is legal Rust and is
-//!   refused by name under `PE0040` rather than silently).
+//!   refused by name under `PE0040` rather than silently); and `size` a
+//!   multiple of `align` — the Rust Reference's "Type layout": the size of a
+//!   value is always a multiple of its alignment.
+//! * **Precision** (wave 6 task 6b, review I-6: `libcrypto-3-x64.dll`, which
+//!   has no Rust in it, gave 532 "Rust vtables"): a vtable is a constant, so
+//!   a writable section is not read (0 of 482 real ones on this host lie in
+//!   one); the drop slot and every method slot are a function's first byte,
+//!   never a label inside a function; and a zero-size header with a null
+//!   drop slot — `{ NULL, 0, 1 }`, the most common prefix of a
+//!   zero-initialised C record — and a `{ code, size, 8, code }` descriptor
+//!   record (`esent.dll` has five) are indistinguishable from a vtable by
+//!   bytes. So provenance decides: an image that **names its producer** (a
+//!   Rich block whose key verifies — the Microsoft linker; the MinGW-w64
+//!   runtime's strings — GNU ld) and carries **no Rust evidence** (the
+//!   standard library's panic-location paths or the core `unwrap`
+//!   messages, [`RUST_EVIDENCE`]) has every header refused, the count
+//!   named under `PE0040`. An image that names no producer (lld, a
+//!   hand-built image such as the blind fixture) is judged by the shape
+//!   alone, and the summary says which of the three held. The limit this
+//!   states: a Rust image linked by `link.exe` with `panic_immediate_abort`
+//!   and remapped paths leaves no such string, and
+//!   its vtables are refused by name, not guessed. Held to zero on
+//!   `libcrypto`, `libssl`, `coreclr.dll`, `mshtml.dll` and `esent.dll` in
+//!   `tests/pointer_tables_host_oracle.rs`, recall held on this crate's own
+//!   test binary and on the kernel's Rust driver `win32kbase_rs.sys`.
 //! * The methods follow in trait order, a supertrait's before the trait's
 //!   own; a `where Self: Sized` method has **no** slot (not a null one);
 //!   `dyn Trait + Send` is the same object as `dyn Trait`; for a trait with
@@ -64,6 +88,53 @@ const RUST_SIZE_BELOW: u64 = 1 << 30;
 /// `align` must be a power of two at most this.
 const RUST_ALIGN_AT_MOST: u64 = 4096;
 
+/// Byte strings only a Rust binary carries: the paths of the standard
+/// library's panic locations (`/rustc/<commit>/library/…`, remapped or
+/// not) and the core panic messages. Measured 2026-09-21: every Rust image
+/// on this host has at least one (this crate's test binaries, the kernel's
+/// `win32kbase_rs.sys` — `no_std`, only the `unwrap` message), and none of
+/// the C/C++ images the precision leg reads has any.
+const RUST_EVIDENCE: &[&[u8]] = &[
+    b"/rustc/",
+    b"library/core/src/",
+    b"library/std/src/",
+    b"library/alloc/src/",
+    b"called `Option::unwrap()` on a `None` value",
+    b"called `Result::unwrap()` on an `Err` value",
+];
+
+/// Whether the image carries any [`RUST_EVIDENCE`].
+fn rust_evidence(module: &Module<'_>) -> bool {
+    module.sections.iter().any(|section| {
+        RUST_EVIDENCE
+            .iter()
+            .any(|needle| memchr::memmem::find(&section.bytes, needle).is_some())
+    })
+}
+
+/// The string every MinGW-w64-linked image carries: the runtime's
+/// pseudo-relocation failure message (`libcrypto-3-x64.dll`,
+/// `libssl-3-x64.dll`, `libstdc++-6.dll` on this host).
+const MINGW_RUNTIME: &[u8] = b"Mingw-w64 runtime failure";
+
+/// The toolchain the image names as its producer, when it names one: a
+/// Rich block whose key verifies (the Microsoft linker), or the MinGW-w64
+/// runtime's strings (GNU ld). `None` for an image that names none — lld,
+/// or a hand-built image such as the blind fixture.
+fn producer(module: &Module<'_>) -> Option<&'static str> {
+    if module.rich_verified {
+        Some("a verified Rich header (the Microsoft linker)")
+    } else if module
+        .sections
+        .iter()
+        .any(|section| memchr::memmem::find(&section.bytes, MINGW_RUNTIME).is_some())
+    {
+        Some("the MinGW-w64 runtime's strings (GNU ld)")
+    } else {
+        None
+    }
+}
+
 /// A header-shaped triple.
 struct Candidate {
     va: u64,
@@ -98,23 +169,40 @@ pub(crate) fn scan(
         va: u64,
         why: String,
     }
-    let scanned: Vec<(Vec<Candidate>, Vec<Refused>)> =
-        over_sections(module, Scope::Data, |section| {
+    let scanned: Vec<(Vec<Candidate>, Vec<Refused>)> = over_sections(
+        module,
+        Scope::Data,
+        |section| {
             let mut accepted = Vec::new();
             let mut refused = Vec::new();
+            // rustc emits every vtable as a constant: a writable section
+            // holds none (measured: 0 of 482 on this host's Rust images),
+            // and it is where C function-pointer records live (every false
+            // header review I-6 found in `coreclr.dll`, and `libcrypto`'s
+            // and `mshtml.dll`'s in `.data`).
+            if section.writable {
+                return vec![(accepted, refused)];
+            }
             let bytes = &section.bytes;
             let all: Vec<u64> = words(bytes, width).map(|(_, v)| v).collect();
             for (index, window) in all.windows(3).enumerate() {
                 let (w0, size, align) = (window[0], window[1], window[2]);
-                let drop = module.rebase(w0);
-                let drop_ok = w0 == 0 || module.is_code_va(drop);
+                let drop = w0;
+                // A drop slot is a function's first byte, never a label in
+                // one.
+                let drop_ok = w0 == 0
+                    || (module.is_code_va(drop)
+                        && module.slot_kind(drop, None) != SlotKind::MidFunction);
                 if !drop_ok {
                     continue;
                 }
                 let va = module.base + u64::from(section.rva) + (index * width) as u64;
                 let size_ok = size < RUST_SIZE_BELOW;
                 let align_ok = align.is_power_of_two() && align <= RUST_ALIGN_AT_MOST;
-                if size_ok && align_ok {
+                // The Rust Reference, "Type layout": the size of a value is
+                // always a multiple of its alignment.
+                let multiple = align_ok && size % align == 0;
+                if size_ok && align_ok && multiple {
                     accepted.push(Candidate {
                         va,
                         drop_in_place: (w0 != 0).then_some(drop),
@@ -136,8 +224,12 @@ pub(crate) fn scan(
                         format!("align {align} exceeds {RUST_ALIGN_AT_MOST}")
                     } else if !align_ok {
                         format!("align {align} is not a power of two")
-                    } else {
+                    } else if !size_ok {
                         format!("size {size:#x} is not below 1 GiB")
+                    } else {
+                        format!(
+                            "size {size} is not a multiple of align {align} (the size of a Rust type always is)"
+                        )
                     };
                     refused.push(Refused { va, why });
                 }
@@ -146,7 +238,8 @@ pub(crate) fn scan(
                 }
             }
             vec![(accepted, refused)]
-        });
+        },
+    );
     let mut candidates: Vec<Candidate> = Vec::new();
     let mut refused_count = 0usize;
     for (accepted, refused) in scanned {
@@ -158,7 +251,7 @@ pub(crate) fn scan(
                 "rust header",
                 format!("Rust header candidate at {:#x}", r.va),
                 format!(
-                    "the Rust-shaped header at {:#x} is refused: {} (the rule is align a power of two at most {RUST_ALIGN_AT_MOST}, size below 1 GiB)",
+                    "the Rust-shaped header at {:#x} is refused: {} (the rule is align a power of two at most {RUST_ALIGN_AT_MOST}, size below 1 GiB and a multiple of align)",
                     r.va, r.why
                 ),
             );
@@ -175,16 +268,49 @@ pub(crate) fn scan(
     // method slot is not a vtable.
     let starts: HashSet<u64> = candidates.iter().map(|c| c.va).collect();
     let accept = |_: u64, value: u64| starts.contains(&value).then_some(SlotKind::TraitVPtr);
+    // Only rustc emits a Rust vtable, and every Rust image measured here
+    // carries [`RUST_EVIDENCE`]. An image that names the toolchain that
+    // linked it and carries none of that evidence was not built from Rust
+    // the standard library touched: its header-shaped triples are C records
+    // — `{ NULL, 0, 1 }` zero-initialised prefixes (530 of review I-6's 532
+    // false headers in `libcrypto-3-x64.dll`), `{ code, 0, 2, code }` in the
+    // same image, `{ code, size, 8, code }` descriptor records in
+    // `esent.dll` — and none is accepted; the count is named below. An image
+    // that names no producer (lld, a hand-built image) is judged by the
+    // shape alone, and the summary says so. Every slot is a function's
+    // first byte: a label in the middle of a function is no method.
+    let evidence = rust_evidence(module);
+    let refusing_producer = if evidence { None } else { producer(module) };
     let mut kept: Vec<Candidate> = Vec::new();
     let mut no_method = 0usize;
+    let mut unevidenced = 0usize;
+    let mut mid_function = 0usize;
     for candidate in candidates {
+        if refusing_producer.is_some() {
+            unevidenced += 1;
+            continue;
+        }
         let (slots, _) =
             module.walk_slots(candidate.va + 3 * w, &starts, &accept, None, memory, budget);
         if slots.is_empty() {
             no_method += 1;
             continue;
         }
+        if slots.iter().any(|s| s.kind == SlotKind::MidFunction) {
+            mid_function += 1;
+            continue;
+        }
         kept.push(candidate);
+    }
+    if let (true, Some(producer)) = (unevidenced > 0, refusing_producer) {
+        sink.note(
+            diagnostics::RTTI_CANDIDATE_REJECTED,
+            "rust header",
+            "the image's Rust-shaped headers".to_string(),
+            format!(
+                "{unevidenced} Rust-shaped header(s) refused: the image names its producer ({producer}) and carries none of the byte strings rustc's standard library and core panics leave (`/rustc/`, `library/core/src/`, the `unwrap` messages), so a `[drop | null][size][align]` triple here is read as a C record, not a vtable"
+            ),
+        );
     }
     let headers: HashSet<u64> = kept.iter().map(|c| c.va).collect();
     let vtables: Vec<VTable> = kept
@@ -218,7 +344,14 @@ pub(crate) fn scan(
         })
         .collect();
     let summary = format!(
-        "Rust: {examined} header-shaped candidate(s), {refused_count} refused by the align/size rule, {no_method} with no method slot, {} vtable(s)",
+        "Rust{}: {examined} header-shaped candidate(s) in read-only sections, {refused_count} refused by the align/size rule, {unevidenced} not examined because the image names a non-Rust producer and carries no Rust evidence, {no_method} with no method slot, {mid_function} with a slot inside a function, {} vtable(s)",
+        if evidence {
+            " (the image carries Rust evidence)"
+        } else if refusing_producer.is_some() {
+            ""
+        } else {
+            " (judged by shape alone: the image carries no Rust evidence and names no producer)"
+        },
         vtables.len()
     );
     Found {

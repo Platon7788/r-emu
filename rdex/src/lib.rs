@@ -75,6 +75,9 @@ pub mod rtti;
 // comment and misc-info streams (one hunk, after task 6's).
 pub mod call_stack;
 pub mod minidump_modules;
+// Wave 6 task 6b: pointer tables with their shape, jump tables decoded from
+// the code, C-style COM vtables.
+pub mod pointer_tables;
 
 pub use address_space::{
     AddressSpaceLayout, Band, MAX_USER_ADDRESS_32, MAX_USER_ADDRESS_64, SHARED_USER_DATA_32,
@@ -234,6 +237,11 @@ pub use pe_image::ImageSource;
 pub use peb::{
     LDR_FLAG_PROCESS_ATTACH_CALLED, LdrEntry, LdrList, ldr_pointer, peb_image_base_address,
     walk_ldr_list,
+};
+// Wave 6 task 6b: pointer tables.
+pub use pointer_tables::{
+    JumpTableKind, PointerTablesError, PtrTable, TableEnd, TableShape, jump_tables_in,
+    pointer_tables, pointer_tables_from_memory,
 };
 
 use anyhow::Result;

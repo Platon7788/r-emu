@@ -384,6 +384,15 @@ const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // would skip and the gate would still be green. One variable for the
     // task's two files, as `RDEX_REQUIRE_APISET_ORACLE` is for its two.
     ("RDEX_REQUIRE_CALL_STACK_ORACLE", "1"),
+    // `rdex/tests/pointer_tables_host_oracle.rs`'s gate — wave 6, task 6b
+    // (VectRE item 13). Its references are this test binary's own `&dyn`
+    // vtables and function pointers, the compiled fixtures' PDBs, the
+    // Windows SDK's COM headers, `combase.dll`, the four sample DLLs'
+    // `.pdata`, and the engine executing `switches.c` built by `cl.exe` x64
+    // and x86 at `/Od` and `/O2`. Windows-only, and it needs the compilers;
+    // unset on any other host, every comparison would skip and the gate
+    // would still be green.
+    ("RDEX_REQUIRE_POINTER_TABLES_ORACLE", "1"),
     ("REMU64_REQUIRE_MODE32", "1"),
     ("REMU64_REQUIRE_SSE42", "1"),
     ("REMU64_REQUIRE_AVX512F", "1"),

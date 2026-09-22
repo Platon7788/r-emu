@@ -33,6 +33,8 @@ use rdex::pe_imports::read_pe_imports;
 use rdex::pe_load_config::read_pe_load_config;
 use rdex::pe_relocations::relocation_blocks;
 use rdex::pe_resources::{embedded_images, read_pe_resources, string_tables};
+use rdex::pointer_tables::pointer_tables;
+use rdex::rtti::recover_types;
 
 /// The test fixture builder, for the 300 MiB image no shipped file
 /// provides. `dead_code` is allowed inside it.
@@ -232,6 +234,36 @@ fn anomalies(c: &mut Criterion) {
     group.finish();
 }
 
+/// D4's two table readers over `combase.dll`: the type recovery (wave 6
+/// task 6), and the pointer-table scan given its result (task 6b) — every
+/// function's code decoded once for its jump tables, its QueryInterface
+/// slots read for the COM rule, and `.rdata`/`.data` scanned word by word
+/// for runs. The scan finds a code pointer by a linear search of the
+/// section table per word, not the page bitmap and `memchr` the D4
+/// amendment sketched: this row is the measurement that decides whether it
+/// has to (fix round 1, the D4 ruling).
+fn tables(c: &mut Criterion) {
+    let Some(combase) = file(COMBASE) else { return };
+    let image = PeImage::load(&combase).expect("combase loads");
+    let mut group = c.benchmark_group("tables");
+    group.bench_function("recover_types combase", |b| {
+        b.iter(|| recover_types(black_box(&image), None).expect("recovers"))
+    });
+    let info = recover_types(&image, None).expect("recovers");
+    group.bench_function("pointer_tables combase (TypeInfo given)", |b| {
+        b.iter(|| pointer_tables(black_box(&image), Some(&info), &[]).expect("scans"))
+    });
+    // The same with one function range instead of the whole `.pdata`: no
+    // jump-table decoding to speak of, so what is left is the `.rdata` and
+    // `.data` scan and the COM reads — D4's `pointer_tables(combase .rdata)`.
+    let first = read_pe_exception_directory(&image).expect("pdata")[..1].to_vec();
+    group.bench_function(
+        "pointer_tables combase .rdata (one function decoded)",
+        |b| b.iter(|| pointer_tables(black_box(&image), Some(&info), &first).expect("scans")),
+    );
+    group.finish();
+}
+
 /// SplitMix64 bytes, the same generator `tests/pe_anomalies_test.rs`
 /// seeds its entropy fixtures with.
 fn splitmix_bytes(seed: u64, n: usize) -> Vec<u8> {
@@ -293,6 +325,6 @@ fn configure() -> Criterion {
 criterion_group! {
     name = readers;
     config = configure();
-    targets = load, directories, demangle, anomalies
+    targets = load, directories, demangle, anomalies, tables
 }
 criterion_main!(readers);

@@ -23,6 +23,23 @@ fn recover() -> (rtti_fixture::ExpectedImage, rtti::TypeInfo) {
     (image, info)
 }
 
+/// The fixture's accepted tables whose layout no Rust type has: a size
+/// that is not a multiple of the alignment. The Rust Reference, "Type
+/// layout", § "Size and Alignment": *"The size of a value is always a
+/// multiple of its alignment."* Required by the task 6b review (I-6); the
+/// fixture wrote these two to pin the 1 GiB and 4096 bounds before that rule
+/// existed. **Controller ruling, recorded in task 6b's fix round 2
+/// (2026-09-22)**: `edge_size_1gib_minus_1` and `edge_align_4096` are
+/// refusals; the blind fixture stays unedited, and this override of its
+/// verdict lives here, in the test that reads it.
+fn superseded(name: &str) -> Option<&'static str> {
+    match name {
+        "edge_size_1gib_minus_1" => Some("size 0x3FFFFFFF is not a multiple of align 8"),
+        "edge_align_4096" => Some("size 64 is not a multiple of align 4096"),
+        _ => None,
+    }
+}
+
 /// The header at `va`, or a red naming the table.
 fn header_at<'a>(
     info: &'a rtti::TypeInfo,
@@ -49,8 +66,31 @@ fn every_rust_fixture_table_is_read_as_the_host_lays_it() {
     let mut accepted = 0;
     let mut refused = 0;
     let mut adjudicated = 0;
+    let mut superseded_count = 0;
     for table in &image.rust_tables {
         let slots = |v: &rtti::VTable| v.slots.iter().map(|s| s.va).collect::<Vec<_>>();
+        // Two of the fixture's boundary tables have a layout rustc cannot
+        // emit — a size that is not a multiple of the alignment — and the
+        // task 6b review (I-6) requires that rule; the fixture file is not
+        // edited, its verdict is read as a refusal here.
+        if let Some(why) = superseded(table.name) {
+            assert!(
+                info.vtable_at(table.va).is_none(),
+                "{}: superseded ({why}) but reported",
+                table.name
+            );
+            let named = info.diagnostics.by_code("PE0040").iter().any(|d| {
+                d.message.contains(&format!("{:#x}", table.va))
+                    && d.message.contains("is not a multiple of align")
+            });
+            assert!(
+                named,
+                "{}: the refusal ({why}) is not named in PE0040",
+                table.name
+            );
+            superseded_count += 1;
+            continue;
+        }
         match &table.verdict {
             RustVerdict::Accept => {
                 let (vtable, header) = header_at(&info, table.name, table.va);
@@ -182,8 +222,12 @@ fn every_rust_fixture_table_is_read_as_the_host_lays_it() {
         "rust-x64: {accepted} accepted, {refused} refused by name, {adjudicated} adjudicated tables read as ruled"
     );
     // Nine, three and five by the fixture's own verdicts (seat 2's report
-    // says 8/3/6: a miscount in the prose, not in the fixture).
-    assert_eq!((accepted, refused, adjudicated), (9, 3, 5));
+    // says 8/3/6: a miscount in the prose, not in the fixture), of which
+    // two accepted ones are superseded by the size/align rule.
+    assert_eq!(
+        (accepted, refused, adjudicated, superseded_count),
+        (7, 3, 5, 2)
+    );
     // The fn slice is not a vtable, and nothing else is reported.
     for (va, _) in &image.fn_slices {
         assert!(
@@ -194,7 +238,7 @@ fn every_rust_fixture_table_is_read_as_the_host_lays_it() {
     let expected: std::collections::BTreeSet<u64> = image
         .rust_tables
         .iter()
-        .filter(|t| !matches!(t.verdict, RustVerdict::Reject(_)))
+        .filter(|t| !matches!(t.verdict, RustVerdict::Reject(_)) && superseded(t.name).is_none())
         .map(|t| t.va)
         .collect();
     let got: std::collections::BTreeSet<u64> = info.vtables.iter().map(|v| v.va).collect();
@@ -229,18 +273,27 @@ fn align_read_as_size_is_red() {
     file[at + 16..at + 24].copy_from_slice(&16u64.to_le_bytes());
     let pe = PeImage::load(file).unwrap();
     let info = rtti::recover_types(&pe, None).unwrap();
-    let (_, header) = header_at(&info, circle.name, circle.va);
-    let red = std::panic::catch_unwind(|| {
-        assert_eq!(
-            (header.size, header.align),
-            (circle.size, circle.align),
-            "circle_dyn_shape: header"
-        );
-    });
-    let red = red.unwrap_err();
-    let red = red.downcast_ref::<String>().cloned().unwrap_or_default();
+    // Swapped, the header says size 8, align 16: no Rust type has a size
+    // that is not a multiple of its alignment (task 6b review I-6), so the
+    // swap is not misread as a header, it is refused by name.
+    assert!(
+        info.vtable_at(circle.va).is_none(),
+        "circle_dyn_shape: the swapped header is reported"
+    );
+    let red = info
+        .diagnostics
+        .by_code("PE0040")
+        .iter()
+        .find(|d| d.message.contains("size 8 is not a multiple of align 16"))
+        .map(|d| d.to_string())
+        .unwrap_or_else(|| {
+            panic!(
+                "circle_dyn_shape: the swap is not refused by name:
+{}",
+                info.diagnostics
+            )
+        });
     eprintln!("rule 3 (align as size): {red}");
-    assert!(red.contains("header"));
     // align 3: refused by name.
     let mut image = rtti_fixture::rust_image();
     let at = file_offset(&image.file, rva as u32);

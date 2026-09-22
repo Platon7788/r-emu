@@ -3,13 +3,17 @@
  * ../mod.rs and audit decision D2.
  *
  * The shapes, and what /O2 makes of each (measured with the VS default
- * toolset, 14.51 on the reference host; /Od emits a
- * compare chain for all of them, which is why the fixture is built both ways
- * and the cache key carries the flags):
+ * toolset, 14.51 on the reference host). /Od emits the same tables — not a
+ * compare chain, as this comment used to say: at /Od the bound is compared
+ * on the stack slot the index is then reloaded from (wave 6 task 6b,
+ * measured; corrected in its fix round 1). The fixture is still built both
+ * ways, and the cache key carries the flags:
  *
  *   dense_small      0..7 contiguous          → one RVA-relative jump table
  *   dense_offset     1000..1015 contiguous    → sub, then a jump table
- *   sparse_binary    powers of two            → a compare tree, no table
+ *   sparse_binary    powers of two            → a byte index table over
+ *                                               1..32, then a jump table
+ *                                               (not a compare tree)
  *   byte_indexed     0..63 with gaps           → a byte index table + jump table
  *   negative_range   -8..7                    → add, then a jump table
  *   nested_switches  a switch inside a case   → two tables in one function
