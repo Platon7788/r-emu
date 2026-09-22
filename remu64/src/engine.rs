@@ -53,7 +53,7 @@ use iced_x86::{
 ///
 /// **This selects a decoding width and an address width. It does not select a
 /// memory model: remu64 is flat-address-space only in all three modes.** The
-/// engine reads this enum in exactly four places, of which **three are live**:
+/// engine reads this enum in exactly five places, of which **four are live**:
 ///
 /// * [`Engine::stack_width`] — the width the *stack pointer* is masked to, so
 ///   `SP` wraps within 16 bits in `Mode16`. It is not the size of a push/pop
@@ -64,6 +64,11 @@ use iced_x86::{
 ///   2^16 in `Mode16`. Added by task 113; before it, an instruction ending at
 ///   the top of a 32-bit address space advanced past it instead of wrapping.
 /// * The decoder's bitness.
+/// * The far-transfer width check — the width a far `JMP`/`CALL`/`RETF` must
+///   stay at, compared against what
+///   [`Engine::set_code_segment_width`] names for the new CS selector. The
+///   mode is fixed, so a transfer to code of another width is refused rather
+///   than decoded in this one; `tests/far_branch_test.rs` executes it.
 /// * `calculate_memory_address`'s `CodeSize::Unknown` arm, which is a **dead
 ///   fallback**. iced stamps `code_size()` from the decoder's bitness, so
 ///   `Unknown` never occurs on a decoded instruction, and address truncation is
@@ -121,6 +126,16 @@ pub enum EngineMode {
     Mode64,
 }
 
+/// Which code segment `selector` names in `mode`: without its RPL bits in the
+/// protected modes, exactly itself in the flat `Mode16`. See
+/// [`Engine::set_code_segment_width`].
+fn segment_key(mode: EngineMode, selector: u16) -> u16 {
+    match mode {
+        EngineMode::Mode16 => selector,
+        EngineMode::Mode32 | EngineMode::Mode64 => selector & !3,
+    }
+}
+
 /// One emulated processor and the address space it runs in.
 ///
 /// `M` is the memory backing and `PS` its page size; see
@@ -168,6 +183,10 @@ pub struct Engine<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
     /// Cloning an engine gives the clone an empty one; see
     /// `engine::decode_cache`.
     decode_cache: DecodeCache,
+    /// Which code width each CS selector the embedder has named stands for —
+    /// see [`set_code_segment_width`](Self::set_code_segment_width). Empty by
+    /// default. Read only by a far transfer that changes the selector.
+    code_segments: Vec<(u16, EngineMode)>,
 }
 
 /// `Engine` is `Send + Sync` whenever its memory is, and that is a contract:
@@ -197,6 +216,7 @@ impl Engine<OwnedMemory, DEFAULT_PAGE_SIZE> {
             mode,
             stop_requested: false,
             decode_cache: DecodeCache::new(),
+            code_segments: Vec::new(),
         }
     }
 }
@@ -216,6 +236,7 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
             mode,
             stop_requested: false,
             decode_cache: DecodeCache::new(),
+            code_segments: Vec::new(),
         }
     }
 
@@ -554,6 +575,73 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
     /// stack slot width.
     pub fn mode(&self) -> EngineMode {
         self.mode
+    }
+
+    /// Tell the engine that CS selector `selector` is a code segment of width
+    /// `width`. Naming the same code segment again replaces what was named.
+    ///
+    /// # Why the engine has to be told
+    ///
+    /// The mode is fixed when the engine is built, and there is no GDT for a
+    /// selector's width to be read from. A far `JMP`, far `CALL` or `RETF`
+    /// that loads a selector for a code segment of another width would, on
+    /// hardware, switch the code width; here it would go on decoding the
+    /// target in the old one, which is a silently wrong answer. So a far
+    /// transfer runs only if this model names the target segment at the
+    /// engine's own width, or names nothing for it and it is the segment
+    /// already in CS. Otherwise it is refused as
+    /// [`EmulatorError::FarTransferChangesCodeWidth`](crate::EmulatorError::FarTransferChangesCodeWidth)
+    /// — both when the model names another width (switching is not
+    /// implemented) and when it names nothing (the engine cannot show the
+    /// width is unchanged). The current segment is checked too: an engine left
+    /// on a CS its own model names at another width refuses even a transfer
+    /// that keeps the selector.
+    ///
+    /// Which selector is which width is the operating system's knowledge, not
+    /// the processor's, so it is the embedder's to supply. On Windows under
+    /// WOW64, `0x23` is 32-bit compatibility mode and `0x33` is 64-bit mode;
+    /// `rdex`'s `VMContext` registers exactly those two. The engine starts
+    /// with nothing named.
+    ///
+    /// # What "the same code segment" is
+    ///
+    /// In `Mode32` and `Mode64` a selector's low two bits are its requested
+    /// privilege level (RPL), not part of which descriptor it names, so the
+    /// model is keyed by `selector & !3`: `0x20` and `0x23` are one segment,
+    /// and a far `JMP`/`CALL` to either from CPL 3 loads `0x23`
+    /// (`CS(RPL) <- CPL`, SDM Vol. 2, JMP/CALL). A `RETF` whose popped RPL is
+    /// below the CPL faults (`#GP`), and one above it — a return to an outer
+    /// privilege level — is refused as
+    /// [`EmulatorError::FarReturnToOuterPrivilege`](crate::EmulatorError::FarReturnToOuterPrivilege).
+    /// `Mode16` is this engine's flat 16-bit mode, not protected mode: it has
+    /// no RPL, and its selectors match exactly.
+    pub fn set_code_segment_width(&mut self, selector: u16, width: EngineMode) {
+        let key = self.code_segment_key(selector);
+        match self
+            .code_segments
+            .iter_mut()
+            .find(|(s, _)| segment_key(self.mode, *s) == key)
+        {
+            Some(entry) => *entry = (selector, width),
+            None => self.code_segments.push((selector, width)),
+        }
+    }
+
+    /// The width [`set_code_segment_width`](Self::set_code_segment_width)
+    /// named for the code segment `selector` names — RPL ignored in `Mode32`
+    /// and `Mode64`, exact in `Mode16` — or `None` if nothing did.
+    pub fn code_segment_width(&self, selector: u16) -> Option<EngineMode> {
+        let key = self.code_segment_key(selector);
+        self.code_segments
+            .iter()
+            .find(|(s, _)| segment_key(self.mode, *s) == key)
+            .map(|&(_, width)| width)
+    }
+
+    /// Which code segment `selector` names, for the model: the selector
+    /// without its RPL in `Mode32`/`Mode64`, the selector itself in `Mode16`.
+    pub(crate) fn code_segment_key(&self, selector: u16) -> u16 {
+        segment_key(self.mode, selector)
     }
 
     /// Start emulation with default no-op hooks.

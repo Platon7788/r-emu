@@ -3577,7 +3577,11 @@ const HAND_WRITTEN_BINARY_FLOOR: usize = 123;
 /// pin in `tests/popf_rf_clear_test.rs` executes `Pushfd` at `CODE32` on a
 /// `Mode32` engine -- the 32-bit push the wave-3 pins had not run, added to
 /// pin that the stored image clears RF and VM.
-const HAND_WRITTEN_ROW_FLOOR: usize = 1132;
+/// **1,140, measured on 2026-09-22** (wave 6 task FAR, from the merged gate's
+/// printout): `tests/far_branch_test.rs` runs the far `JMP`/`CALL`/`RETF`
+/// forms at both bitnesses to reach the width refusal and the RPL rules,
+/// eight encodings under tags no hand-written test had put them under.
+const HAND_WRITTEN_ROW_FLOOR: usize = 1140;
 
 /// The ceiling on how many distinct encodings any **one** hand-written test
 /// binary may execute.

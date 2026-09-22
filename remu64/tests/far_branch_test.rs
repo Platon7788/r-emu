@@ -26,7 +26,9 @@
 //! far transfer records the new selector in `CS.selector` and sets RIP to the
 //! raw offset; `CS.base` is neither consulted nor reloaded from a descriptor.
 
-use remu64::{Engine, EngineMode, Flags, Permission, Register, memory::MemoryTrait as _};
+use remu64::{
+    EmulatorError, Engine, EngineMode, Flags, Permission, Register, memory::MemoryTrait as _,
+};
 
 const CODE: u64 = 0x1000;
 const TARGET: u64 = 0x1100;
@@ -37,8 +39,20 @@ const DATA: u64 = 0x6000;
 /// `CpuState::new` default (0x10) so a no-op would be visible.
 const NEW_SEL: u16 = 0x0058;
 
+/// `CpuState::new`'s CS selector.
+const DEFAULT_CS: u16 = 0x0010;
+
 fn engine(mode: EngineMode) -> Engine<remu64::OwnedMemory> {
     let mut engine = Engine::new(mode);
+    // Every transfer in the semantics tests below is a *same-width* one: the
+    // fixture's code-segment model names both the selector they go to and the
+    // `CpuState::new` default they come back to at the engine's own width.
+    // Without these two lines each of them is a far transfer to a selector
+    // nothing names, which the engine refuses rather than guesses at — see
+    // "a far transfer that would change the code width" at the end of this
+    // file.
+    engine.set_code_segment_width(NEW_SEL, mode);
+    engine.set_code_segment_width(DEFAULT_CS, mode);
     engine.memory.map(CODE, 0x1000, Permission::ALL).unwrap();
     engine
         .memory
@@ -586,4 +600,609 @@ fn retfw_imm16_in_64bit_mode_releases_the_immediate_above_two_two_byte_slots() {
         STACK_TOP + 0x10,
         "two 2-byte slots, then the imm16 on top of both"
     );
+}
+
+// ------------------------------- a far transfer that would change the code width
+//
+// Everything above records the new selector and jumps. That is right only while
+// the code width stays what it was: this engine's mode is fixed when it is
+// built, so a far transfer into a code segment of another width would go on
+// decoding the target in the old one — a silently wrong answer. On Windows the
+// case is real: under WOW64 selector 0x23 is 32-bit compatibility mode and 0x33
+// is 64-bit mode, and `jmp 0x33:…` ("Heaven's Gate") is how 32-bit code reaches
+// 64-bit code.
+//
+// Which selector means which width is the OS's knowledge, not the CPU's, and
+// the engine has no GDT to read it from. So the embedder tells it
+// (`Engine::set_code_segment_width`), and a far transfer to a selector other
+// than the current CS is refused as `FarTransferChangesCodeWidth` unless that
+// model names it at the engine's own width. Switching the width is step 2 and
+// is not implemented; this is the refusal that stops the wrong answer.
+
+/// The WOW64 selectors, as rdex's WOW64 layer registers them.
+const WOW64_CS32: u16 = 0x23;
+const WOW64_CS64: u16 = 0x33;
+
+/// An engine in `mode`, running on the WOW64 selector of that width, with the
+/// WOW64 model registered. No other selector is named.
+fn wow64(mode: EngineMode) -> Engine<remu64::OwnedMemory> {
+    let mut engine = Engine::new(mode);
+    engine.memory.map(CODE, 0x1000, Permission::ALL).unwrap();
+    engine
+        .memory
+        .map(DATA, 0x1000, Permission::READ | Permission::WRITE)
+        .unwrap();
+    engine
+        .memory
+        .map(0x7000, 0x1000, Permission::READ | Permission::WRITE)
+        .unwrap();
+    engine.reg_write(Register::RSP, STACK_TOP);
+    engine.set_code_segment_width(WOW64_CS32, EngineMode::Mode32);
+    engine.set_code_segment_width(WOW64_CS64, EngineMode::Mode64);
+    engine.cpu.segments.cs.selector = match mode {
+        EngineMode::Mode32 => WOW64_CS32,
+        EngineMode::Mode64 => WOW64_CS64,
+        EngineMode::Mode16 => unreachable!("WOW64 has no 16-bit code segment"),
+    };
+    engine
+}
+
+/// Run one instruction and hand back what the run returned.
+fn try_one(engine: &mut Engine<remu64::OwnedMemory>, code: &[u8]) -> remu64::Result<()> {
+    engine.memory.write(CODE, code).unwrap();
+    engine.emu_start(CODE, 0, 0, 1)
+}
+
+/// The refusal's fields, or a panic that says what came back instead.
+struct Refusal {
+    address: u64,
+    instruction: String,
+    from_selector: u16,
+    to_selector: u16,
+    target: u64,
+    from_width: EngineMode,
+    to_width: Option<EngineMode>,
+    message: String,
+}
+
+fn refusal(result: remu64::Result<()>, what: &str) -> Refusal {
+    match result {
+        Err(
+            ref err @ EmulatorError::FarTransferChangesCodeWidth {
+                address,
+                ref instruction,
+                from_selector,
+                to_selector,
+                target,
+                from_width,
+                to_width,
+            },
+        ) => Refusal {
+            address,
+            instruction: instruction.clone(),
+            from_selector,
+            to_selector,
+            target,
+            from_width,
+            to_width,
+            message: err.to_string(),
+        },
+        other => panic!(
+            "{what}: expected the named refusal FarTransferChangesCodeWidth, got {other:?} — the transfer ran on in the old mode"
+        ),
+    }
+}
+
+#[test]
+fn a_32_bit_guest_jumping_to_the_64_bit_selector_is_refused_not_run_as_32_bit_code() {
+    // EA 00 11 00 00 33 00 -> jmp far 0033h:00001100h (ptr16:32)
+    let mut engine = wow64(EngineMode::Mode32);
+    let r = refusal(
+        try_one(&mut engine, &[0xEA, 0x00, 0x11, 0x00, 0x00, 0x33, 0x00]),
+        "jmp 0x33:target from 32-bit code",
+    );
+
+    assert_eq!(
+        r.address, CODE,
+        "the refusal names the instruction's address"
+    );
+    assert_eq!(r.instruction, "Jmp_ptr1632");
+    assert_eq!((r.from_selector, r.to_selector), (WOW64_CS32, WOW64_CS64));
+    assert_eq!(r.target, TARGET);
+    assert_eq!(r.from_width, EngineMode::Mode32);
+    assert_eq!(r.to_width, Some(EngineMode::Mode64));
+    assert_eq!(
+        engine.cpu.segments.cs.selector, WOW64_CS32,
+        "a refused transfer loads no selector"
+    );
+    assert_eq!(engine.mode(), EngineMode::Mode32);
+}
+
+#[test]
+fn a_64_bit_guest_returning_far_to_the_32_bit_selector_is_refused() {
+    // 48 CB -> retfq, frame [TARGET][0x23]: the 64-bit half of Heaven's Gate
+    // going back.
+    let mut engine = wow64(EngineMode::Mode64);
+    let sp = STACK_TOP - 16;
+    engine.memory.write_u64(sp, TARGET).unwrap();
+    engine.memory.write_u64(sp + 8, WOW64_CS32 as u64).unwrap();
+    engine.reg_write(Register::RSP, sp);
+
+    let r = refusal(
+        try_one(&mut engine, &[0x48, 0xCB]),
+        "retfq to 0x23 from 64-bit code",
+    );
+
+    assert_eq!(r.instruction, "Retfq");
+    assert_eq!((r.from_selector, r.to_selector), (WOW64_CS64, WOW64_CS32));
+    assert_eq!(r.target, TARGET);
+    assert_eq!(r.from_width, EngineMode::Mode64);
+    assert_eq!(r.to_width, Some(EngineMode::Mode32));
+    assert_eq!(engine.cpu.segments.cs.selector, WOW64_CS64);
+    assert_eq!(
+        engine.reg_read(Register::RSP),
+        sp,
+        "a refused far return pops nothing"
+    );
+}
+
+#[test]
+fn every_far_return_width_is_refused_across_the_gate() {
+    // Every RETF encoding, at both bitnesses, each popping a frame whose
+    // selector is the other WOW64 width. The slot width is the opcode's
+    // (2, 4 or 8 bytes), so each frame is laid out at its own width.
+    let cases: &[(EngineMode, &[u8], &str, usize)] = &[
+        (EngineMode::Mode64, &[0x66, 0xCB], "Retfw", 2),
+        (EngineMode::Mode64, &[0xCB], "Retfd", 4),
+        (EngineMode::Mode64, &[0x48, 0xCB], "Retfq", 8),
+        (
+            EngineMode::Mode64,
+            &[0x66, 0xCA, 0x10, 0x00],
+            "Retfw_imm16",
+            2,
+        ),
+        (EngineMode::Mode64, &[0xCA, 0x10, 0x00], "Retfd_imm16", 4),
+        (
+            EngineMode::Mode64,
+            &[0x48, 0xCA, 0x10, 0x00],
+            "Retfq_imm16",
+            8,
+        ),
+        (EngineMode::Mode32, &[0x66, 0xCB], "Retfw", 2),
+        (EngineMode::Mode32, &[0xCB], "Retfd", 4),
+        (
+            EngineMode::Mode32,
+            &[0x66, 0xCA, 0x10, 0x00],
+            "Retfw_imm16",
+            2,
+        ),
+        (EngineMode::Mode32, &[0xCA, 0x10, 0x00], "Retfd_imm16", 4),
+    ];
+    for &(mode, bytes, name, slot) in cases {
+        let mut engine = wow64(mode);
+        let (from, to) = match mode {
+            EngineMode::Mode64 => (WOW64_CS64, WOW64_CS32),
+            _ => (WOW64_CS32, WOW64_CS64),
+        };
+        let sp = STACK_TOP - 2 * slot as u64;
+        let mut frame = vec![0u8; 2 * slot];
+        frame[..2].copy_from_slice(&(TARGET as u16).to_le_bytes());
+        frame[slot..slot + 2].copy_from_slice(&to.to_le_bytes());
+        engine.memory.write(sp, &frame).unwrap();
+        engine.reg_write(Register::RSP, sp);
+
+        let r = refusal(try_one(&mut engine, bytes), &format!("{name} in {mode:?}"));
+        assert_eq!(r.instruction, name, "{mode:?}");
+        assert_eq!(
+            (r.from_selector, r.to_selector),
+            (from, to),
+            "{name} {mode:?}"
+        );
+        assert_eq!(engine.reg_read(Register::RSP), sp, "{name} {mode:?} popped");
+        assert_eq!(engine.cpu.segments.cs.selector, from, "{name} {mode:?}");
+    }
+}
+
+#[test]
+fn far_call_and_every_indirect_far_jump_are_refused_across_the_gate() {
+    // (mode, bytes, Code name, offset width of the m16:n operand or 0 for a
+    // direct ptr16:n form). Direct forms carry 0x33 / 0x1100 in the bytes.
+    let cases: &[(EngineMode, &[u8], &str, usize)] = &[
+        (
+            EngineMode::Mode32,
+            &[0x9A, 0x00, 0x11, 0x00, 0x00, 0x33, 0x00],
+            "Call_ptr1632",
+            0,
+        ),
+        (
+            EngineMode::Mode32,
+            &[0x66, 0x9A, 0x00, 0x11, 0x33, 0x00],
+            "Call_ptr1616",
+            0,
+        ),
+        (
+            EngineMode::Mode32,
+            &[0x66, 0xEA, 0x00, 0x11, 0x33, 0x00],
+            "Jmp_ptr1616",
+            0,
+        ),
+        (EngineMode::Mode32, &[0xFF, 0x28], "Jmp_m1632", 4),
+        (EngineMode::Mode32, &[0xFF, 0x18], "Call_m1632", 4),
+        (EngineMode::Mode32, &[0x66, 0xFF, 0x28], "Jmp_m1616", 2),
+        (EngineMode::Mode32, &[0x66, 0xFF, 0x18], "Call_m1616", 2),
+        (EngineMode::Mode64, &[0x48, 0xFF, 0x28], "Jmp_m1664", 8),
+        (EngineMode::Mode64, &[0x48, 0xFF, 0x18], "Call_m1664", 8),
+        (EngineMode::Mode64, &[0xFF, 0x28], "Jmp_m1632", 4),
+        (EngineMode::Mode64, &[0xFF, 0x18], "Call_m1632", 4),
+        (EngineMode::Mode64, &[0x66, 0xFF, 0x28], "Jmp_m1616", 2),
+        (EngineMode::Mode64, &[0x66, 0xFF, 0x18], "Call_m1616", 2),
+    ];
+    for &(mode, bytes, name, width) in cases {
+        let mut engine = wow64(mode);
+        let (from, to) = match mode {
+            EngineMode::Mode64 => (WOW64_CS64, WOW64_CS32),
+            _ => (WOW64_CS32, WOW64_CS64),
+        };
+        if width != 0 {
+            engine.reg_write(Register::RAX, DATA);
+            let mut operand = vec![0u8; width + 2];
+            operand[..2].copy_from_slice(&(TARGET as u16).to_le_bytes());
+            operand[width..].copy_from_slice(&to.to_le_bytes());
+            engine.memory.write(DATA, &operand).unwrap();
+        }
+        let before = engine.memory.read_u64(STACK_TOP - 8).unwrap();
+
+        let r = refusal(try_one(&mut engine, bytes), &format!("{name} in {mode:?}"));
+        assert_eq!(r.instruction, name, "{mode:?}");
+        assert_eq!(
+            (r.from_selector, r.to_selector),
+            (from, to),
+            "{name} {mode:?}"
+        );
+        assert_eq!(r.target, TARGET, "{name} {mode:?}");
+        assert_eq!(
+            engine.reg_read(Register::RSP),
+            STACK_TOP,
+            "{name} {mode:?}: a refused far call pushes nothing"
+        );
+        assert_eq!(
+            engine.memory.read_u64(STACK_TOP - 8).unwrap(),
+            before,
+            "{name} {mode:?}: and writes nothing below the stack pointer"
+        );
+        assert_eq!(engine.cpu.segments.cs.selector, from, "{name} {mode:?}");
+    }
+}
+
+#[test]
+fn a_same_width_far_transfer_still_runs_with_the_selector_unchanged() {
+    // jmp far 0023h:00001100h from CS 0x23 in 32-bit code: nothing changes but
+    // EIP. And in 64-bit code a retfq to 0x33 from 0x33.
+    let mut engine = wow64(EngineMode::Mode32);
+    try_one(&mut engine, &[0xEA, 0x00, 0x11, 0x00, 0x00, 0x23, 0x00])
+        .expect("a far jump to the current CS is a same-width transfer");
+    assert_eq!(engine.reg_read(Register::RIP), TARGET);
+    assert_eq!(engine.cpu.segments.cs.selector, WOW64_CS32);
+
+    let mut engine = wow64(EngineMode::Mode64);
+    let sp = STACK_TOP - 16;
+    engine.memory.write_u64(sp, TARGET).unwrap();
+    engine.memory.write_u64(sp + 8, WOW64_CS64 as u64).unwrap();
+    engine.reg_write(Register::RSP, sp);
+    try_one(&mut engine, &[0x48, 0xCB]).expect("retfq to the current CS");
+    assert_eq!(engine.reg_read(Register::RIP), TARGET);
+    assert_eq!(engine.reg_read(Register::RSP), STACK_TOP);
+}
+
+#[test]
+fn an_unchanged_selector_runs_even_when_the_model_names_nothing() {
+    // The default model is empty. A far transfer to the CS the engine is
+    // already on cannot change the width, so it needs no model: this is the
+    // shape a same-segment far call/return pair in ordinary code has.
+    let mut engine = Engine::new(EngineMode::Mode32);
+    engine.memory.map(CODE, 0x1000, Permission::ALL).unwrap();
+    engine
+        .memory
+        .map(0x7000, 0x1000, Permission::READ | Permission::WRITE)
+        .unwrap();
+    engine.reg_write(Register::RSP, STACK_TOP);
+    // call far 0010h:00001100h, and at the target a bare retf.
+    engine
+        .memory
+        .write(CODE, &[0x9A, 0x00, 0x11, 0x00, 0x00, 0x10, 0x00])
+        .unwrap();
+    engine.memory.write(TARGET, &[0xCB]).unwrap();
+    engine
+        .emu_start(CODE, 0, 0, 2)
+        .expect("a far call and return within CS 0x10 need no model");
+    assert_eq!(engine.reg_read(Register::RIP), CODE + 7);
+    assert_eq!(engine.reg_read(Register::RSP), STACK_TOP);
+    assert_eq!(engine.cpu.segments.cs.selector, DEFAULT_CS);
+}
+
+#[test]
+fn a_different_selector_the_model_says_is_the_same_width_still_runs() {
+    // 0x1B is named at 32 bits beside the WOW64 pair: jmp 0x1B:target from
+    // 0x23 changes the selector and not the width, so it runs and records it.
+    let mut engine = wow64(EngineMode::Mode32);
+    engine.set_code_segment_width(0x1B, EngineMode::Mode32);
+    try_one(&mut engine, &[0xEA, 0x00, 0x11, 0x00, 0x00, 0x1B, 0x00])
+        .expect("a same-width selector change runs");
+    assert_eq!(engine.reg_read(Register::RIP), TARGET);
+    assert_eq!(engine.cpu.segments.cs.selector, 0x1B);
+
+    // And 64-bit code going far to another selector named at 64 bits.
+    let mut engine = wow64(EngineMode::Mode64);
+    engine.set_code_segment_width(0x2B, EngineMode::Mode64);
+    engine.reg_write(Register::RAX, DATA);
+    engine.memory.write_u64(DATA, TARGET).unwrap();
+    engine.memory.write_u16(DATA + 8, 0x2B).unwrap();
+    try_one(&mut engine, &[0x48, 0xFF, 0x28]).expect("jmp far m16:64 to 0x2B");
+    assert_eq!(engine.reg_read(Register::RIP), TARGET);
+    assert_eq!(engine.cpu.segments.cs.selector, 0x2B);
+}
+
+#[test]
+fn a_selector_the_model_does_not_name_is_refused_as_unknown_not_guessed() {
+    // The default model is empty and CS is the `CpuState::new` 0x10: a far
+    // jump to 0x58 cannot be shown to keep the width, so it is refused, and
+    // the refusal says the width is unknown rather than inventing one.
+    let mut engine = Engine::new(EngineMode::Mode32);
+    engine.memory.map(CODE, 0x1000, Permission::ALL).unwrap();
+    let r = refusal(
+        try_one(&mut engine, &[0xEA, 0x00, 0x11, 0x00, 0x00, 0x58, 0x00]),
+        "jmp 0x58:target with an empty model",
+    );
+    assert_eq!((r.from_selector, r.to_selector), (DEFAULT_CS, NEW_SEL));
+    assert_eq!(r.to_width, None);
+    assert_eq!(r.from_width, EngineMode::Mode32);
+    assert!(
+        r.message.contains("does not name"),
+        "the unknown-width message says the model is silent: {}",
+        r.message
+    );
+    assert_eq!(engine.cpu.segments.cs.selector, DEFAULT_CS);
+}
+
+#[test]
+fn the_refusal_names_both_selectors_the_widths_the_instruction_and_where() {
+    let mut engine = wow64(EngineMode::Mode32);
+    let message = refusal(
+        try_one(&mut engine, &[0xEA, 0x00, 0x11, 0x00, 0x00, 0x33, 0x00]),
+        "jmp 0x33:target",
+    )
+    .message;
+    for needle in [
+        "Jmp_ptr1632",
+        "0x1000",
+        "0x0023",
+        "0x0033",
+        "0x1100",
+        "32-bit",
+        "64-bit",
+        "not implemented",
+    ] {
+        assert!(
+            message.contains(needle),
+            "{needle:?} missing from: {message}"
+        );
+    }
+}
+
+#[test]
+fn iret_is_refused_before_it_can_load_cs() {
+    // IRET/IRETD/IRETQ never reach a selector in this engine: each is a #GP
+    // outside an interrupt handler. Pinned so a later IRET implementation has
+    // to pass through the same code-width check as RETF.
+    for (mode, bytes) in [
+        (EngineMode::Mode64, &[0x48u8, 0xCF][..]),
+        (EngineMode::Mode64, &[0xCF][..]),
+        (EngineMode::Mode32, &[0xCF][..]),
+        (EngineMode::Mode32, &[0x66, 0xCF][..]),
+        (EngineMode::Mode64, &[0x66, 0xCF][..]),
+    ] {
+        let mut engine = wow64(mode);
+        let before = engine.cpu.segments.cs.selector;
+        let result = try_one(&mut engine, bytes);
+        assert!(
+            matches!(result, Err(EmulatorError::FaultsInUserMode(_))),
+            "{bytes:02x?} in {mode:?}: {result:?}"
+        );
+        assert_eq!(engine.cpu.segments.cs.selector, before);
+    }
+}
+
+// ---------------------------------------------- fix round 1: RPL, misuse, re-naming
+//
+// SDM Vol. 2, JMP/CALL (protected mode, non-conforming code segment): a far
+// JMP or CALL is allowed with RPL <= CPL and then loads `CS(RPL) <- CPL`, so
+// at CPL 3 `jmp 0x20:x` lands on CS 0x23. The descriptor is the selector with
+// its RPL bits cleared, and that is what the code-segment model is keyed by.
+// RET (far): an RPL below CPL is #GP; an RPL above CPL is a return to an
+// outer privilege level, which also pops SS:ESP — not modelled here, so it is
+// refused by name; an RPL equal to CPL loads the popped selector as it is.
+// Mode16 is the flat 16-bit mode, not protected mode: no RPL, exact matching.
+
+#[test]
+fn a_far_jump_to_the_rpl0_alias_of_the_current_cs_runs_and_loads_cpl() {
+    // EA … 20 00 -> jmp far 0020h:00001100h from CS 0x23 (CPL 3).
+    let mut engine = wow64(EngineMode::Mode32);
+    try_one(&mut engine, &[0xEA, 0x00, 0x11, 0x00, 0x00, 0x20, 0x00])
+        .expect("jmp 0x20:… from 0x23 is the same descriptor at RPL 0 <= CPL 3");
+    assert_eq!(engine.reg_read(Register::RIP), TARGET);
+    assert_eq!(
+        engine.cpu.segments.cs.selector, WOW64_CS32,
+        "CS(RPL) <- CPL: the selector loads as 0x23, not 0x20"
+    );
+
+    // And the far CALL form pushes the old CS and lands on 0x23 too.
+    let mut engine = wow64(EngineMode::Mode32);
+    try_one(&mut engine, &[0x9A, 0x00, 0x11, 0x00, 0x00, 0x20, 0x00]).expect("call 0x20:…");
+    assert_eq!(engine.cpu.segments.cs.selector, WOW64_CS32);
+    let sp = engine.reg_read(Register::RSP);
+    assert_eq!(engine.memory.read_u32(sp + 4).unwrap(), WOW64_CS32 as u32);
+}
+
+#[test]
+fn an_rpl0_selector_the_embedder_names_loads_with_rpl_equal_to_cpl() {
+    // The embedder names 0x18 (RPL 0) as 32-bit code. From CPL 3 a far jump
+    // to it loads 0x1B: storing 0x18 would silently drop the CPL to 0.
+    let mut engine = wow64(EngineMode::Mode32);
+    engine.set_code_segment_width(0x18, EngineMode::Mode32);
+    try_one(&mut engine, &[0xEA, 0x00, 0x11, 0x00, 0x00, 0x18, 0x00]).expect("jmp 0x18:…");
+    assert_eq!(engine.reg_read(Register::RIP), TARGET);
+    assert_eq!(engine.cpu.segments.cs.selector, 0x1B);
+
+    // Named with its RPL bits set, it is still the same descriptor.
+    let mut engine = wow64(EngineMode::Mode64);
+    engine.set_code_segment_width(0x2B, EngineMode::Mode64);
+    engine.reg_write(Register::RAX, DATA);
+    engine.memory.write_u64(DATA, TARGET).unwrap();
+    engine.memory.write_u16(DATA + 8, 0x28).unwrap();
+    try_one(&mut engine, &[0x48, 0xFF, 0x28]).expect("jmp far m16:64 to 0x28");
+    assert_eq!(engine.cpu.segments.cs.selector, 0x2B);
+}
+
+#[test]
+fn a_far_return_to_a_more_privileged_rpl_is_the_architectural_fault() {
+    // retf popping 0x20 at CPL 3: RPL 0 < CPL 3 is #GP on hardware.
+    for (mode, bytes, slot) in [
+        (EngineMode::Mode32, &[0xCBu8][..], 4usize),
+        (EngineMode::Mode64, &[0x48, 0xCB][..], 8),
+    ] {
+        let mut engine = wow64(mode);
+        let before = engine.cpu.segments.cs.selector;
+        let inner = before & !3;
+        let sp = STACK_TOP - 2 * slot as u64;
+        let mut frame = vec![0u8; 2 * slot];
+        frame[..2].copy_from_slice(&(TARGET as u16).to_le_bytes());
+        frame[slot..slot + 2].copy_from_slice(&inner.to_le_bytes());
+        engine.memory.write(sp, &frame).unwrap();
+        engine.reg_write(Register::RSP, sp);
+
+        let result = try_one(&mut engine, bytes);
+        match &result {
+            Err(EmulatorError::FaultsInUserMode(what)) => {
+                assert!(what.contains("#GP"), "{mode:?}: {what}")
+            }
+            other => panic!("{mode:?}: retf to RPL 0 at CPL 3 must #GP, got {other:?}"),
+        }
+        assert_eq!(
+            engine.reg_read(Register::RSP),
+            sp,
+            "{mode:?}: nothing popped"
+        );
+        assert_eq!(engine.cpu.segments.cs.selector, before, "{mode:?}");
+    }
+}
+
+#[test]
+fn a_far_return_to_an_outer_privilege_level_is_refused_by_name() {
+    // CS 0x20 (CPL 0), retf popping 0x23 (RPL 3): an inter-privilege return,
+    // which would also pop SS:ESP. Not modelled, so refused by name.
+    for (mode, bytes, slot, inner) in [
+        (EngineMode::Mode32, &[0xCBu8][..], 4usize, 0x20u16),
+        (EngineMode::Mode64, &[0x48, 0xCB][..], 8, 0x30),
+    ] {
+        let mut engine = wow64(mode);
+        engine.cpu.segments.cs.selector = inner;
+        let outer = inner | 3;
+        let sp = STACK_TOP - 2 * slot as u64;
+        let mut frame = vec![0u8; 2 * slot];
+        frame[..2].copy_from_slice(&(TARGET as u16).to_le_bytes());
+        frame[slot..slot + 2].copy_from_slice(&outer.to_le_bytes());
+        engine.memory.write(sp, &frame).unwrap();
+        engine.reg_write(Register::RSP, sp);
+
+        let result = try_one(&mut engine, bytes);
+        match &result {
+            Err(
+                err @ EmulatorError::FarReturnToOuterPrivilege {
+                    from_selector,
+                    to_selector,
+                    target,
+                    ..
+                },
+            ) => {
+                assert_eq!((*from_selector, *to_selector), (inner, outer), "{mode:?}");
+                assert_eq!(*target, TARGET, "{mode:?}");
+                let message = err.to_string();
+                assert!(message.contains("privilege"), "{message}");
+            }
+            other => panic!("{mode:?}: retf to an outer level must be refused, got {other:?}"),
+        }
+        assert_eq!(
+            engine.reg_read(Register::RSP),
+            sp,
+            "{mode:?}: nothing popped"
+        );
+        assert_eq!(engine.cpu.segments.cs.selector, inner, "{mode:?}");
+    }
+}
+
+#[test]
+fn mode16_matches_selectors_exactly_because_it_has_no_rpl() {
+    // In the flat Mode16 0x13 is not "0x10 at RPL 3": it is another segment,
+    // and the model names neither, so the transfer is refused.
+    let mut engine = Engine::new(EngineMode::Mode16);
+    engine.memory.map(CODE, 0x1000, Permission::ALL).unwrap();
+    // EA 00 11 13 00 -> jmp far 0013h:1100h
+    let r = refusal(
+        try_one(&mut engine, &[0xEA, 0x00, 0x11, 0x13, 0x00]),
+        "Mode16 jmp 0x13:… from 0x10",
+    );
+    assert_eq!((r.from_selector, r.to_selector), (DEFAULT_CS, 0x13));
+    assert_eq!(r.to_width, None);
+}
+
+#[test]
+fn a_mode16_refusal_names_the_segment_base_as_the_hazard() {
+    // The flat Mode16 applies no segment base, so an inter-segment transfer
+    // is wrong for that reason before any question of width.
+    let mut engine = Engine::new(EngineMode::Mode16);
+    engine.memory.map(CODE, 0x1000, Permission::ALL).unwrap();
+    let message = refusal(
+        try_one(&mut engine, &[0xEA, 0x00, 0x11, 0x00, 0xF0]),
+        "Mode16 jmp 0xF000:…",
+    )
+    .message;
+    assert!(message.contains("segment base"), "{message}");
+    assert!(message.contains("16-bit"), "{message}");
+}
+
+#[test]
+fn a_same_selector_transfer_is_refused_when_the_model_names_cs_at_another_width() {
+    // Embedder misuse: a Mode64 engine left on CS 0x23, which its own model
+    // names as 32-bit code. `jmp 0x23:…` keeps the selector, but running it as
+    // 64-bit code would be the silently wrong answer this check exists for.
+    let mut engine = wow64(EngineMode::Mode64);
+    engine.cpu.segments.cs.selector = WOW64_CS32;
+    engine.reg_write(Register::RAX, DATA);
+    engine.memory.write_u64(DATA, TARGET).unwrap();
+    engine.memory.write_u16(DATA + 8, WOW64_CS32).unwrap();
+    let r = refusal(
+        try_one(&mut engine, &[0x48, 0xFF, 0x28]),
+        "jmp 0x23:… on a Mode64 engine sitting on CS 0x23",
+    );
+    assert_eq!((r.from_selector, r.to_selector), (WOW64_CS32, WOW64_CS32));
+    assert_eq!(r.from_width, EngineMode::Mode64);
+    assert_eq!(r.to_width, Some(EngineMode::Mode32));
+}
+
+#[test]
+fn naming_a_selector_again_replaces_its_width() {
+    let mut engine = wow64(EngineMode::Mode32);
+    assert_eq!(engine.code_segment_width(0x33), Some(EngineMode::Mode64));
+    assert_eq!(engine.code_segment_width(0x23), Some(EngineMode::Mode32));
+    assert_eq!(engine.code_segment_width(0x43), None, "nothing named 0x43");
+
+    engine.set_code_segment_width(0x33, EngineMode::Mode32);
+    assert_eq!(
+        engine.code_segment_width(0x33),
+        Some(EngineMode::Mode32),
+        "the second naming replaces the first"
+    );
+    try_one(&mut engine, &[0xEA, 0x00, 0x11, 0x00, 0x00, 0x33, 0x00])
+        .expect("0x33 is now named 32-bit, so the jump from 0x23 is same-width");
+    assert_eq!(engine.cpu.segments.cs.selector, 0x33);
 }

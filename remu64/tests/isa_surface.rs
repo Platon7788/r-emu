@@ -1110,6 +1110,13 @@ impl Probe {
         }
         self.engine
             .reg_write(Register::RSP, SCRATCH + SCRATCH_LEN as u64 - 0x100);
+        // The direct far branches this file builds carry selector 0x33 (see
+        // `K::farbr*`). Start every probe on that CS, so those transfers keep
+        // the selector — a same-width transfer that runs to the end — rather
+        // than reaching `FarTransferChangesCodeWidth` for a selector nothing
+        // named. Either outcome is `Executes` here (a handler ran); this
+        // keeps the surface's own far jumps on the path that completes.
+        self.engine.cpu.segments.cs.selector = 0x33;
 
         match self.engine.emu_start(CODE_BASE, 0, 0, 1) {
             Err(EmulatorError::UnsupportedInstruction(what)) => Some(what),

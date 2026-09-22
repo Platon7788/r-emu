@@ -288,3 +288,139 @@ fn a_context_is_refused_for_an_architecture_remu64_cannot_decode() {
         "the refusal must name the architecture, but said: {error}"
     );
 }
+
+/// A context for `architecture` with one page of code at `CODE_BASE` and one
+/// page of stack below `STACK_TOP`, RSP at `stack_ptr`.
+fn context_with_code(architecture: ProcessArchitecture, code: &[u8], stack_ptr: u64) -> VMContext {
+    let layout = AddressSpaceLayout::for_architecture(architecture).unwrap();
+    let mut ctx = VMContext::new(&FakeProcess {
+        architecture,
+        teb: layout.teb().base,
+    })
+    .unwrap();
+    ctx.engine
+        .memory
+        .map(CODE_BASE, 0x1000, Permission::all())
+        .unwrap();
+    ctx.engine.memory.write(CODE_BASE, code).unwrap();
+    ctx.engine
+        .memory
+        .map(
+            STACK_TOP - 0x1000,
+            0x1000,
+            Permission::READ | Permission::WRITE,
+        )
+        .unwrap();
+    ctx.engine.reg_write(Register::RSP, stack_ptr);
+    ctx
+}
+
+/// Where the far transfers below go, inside the code page.
+const FAR_TARGET: u64 = CODE_BASE + 0x100;
+const STACK_TOP: u64 = 0x0020_0000;
+
+/// `jmp far <selector>:FAR_TARGET` (`EA` ptr16:32), as 32-bit code.
+fn jmp_far_32(selector: u16) -> Vec<u8> {
+    let mut bytes = vec![0xEA];
+    bytes.extend_from_slice(&(FAR_TARGET as u32).to_le_bytes());
+    bytes.extend_from_slice(&selector.to_le_bytes());
+    bytes
+}
+
+/// The WOW64 model is registered on the engines rdex builds: a 32-bit
+/// guest's `jmp 0x33:…` — Heaven's Gate into 64-bit code — stops with the
+/// named refusal that says the switch is not implemented, instead of decoding
+/// the 64-bit target as 32-bit code.
+#[test]
+fn a_32_bit_guest_s_jump_into_64_bit_code_is_refused_by_name() {
+    let mut ctx = context_with_code(ProcessArchitecture::X86, &jmp_far_32(0x33), STACK_TOP);
+    match ctx.engine.emu_start(CODE_BASE, 0, 0, 1) {
+        Err(remu64::EmulatorError::FarTransferChangesCodeWidth {
+            to_selector: 0x33,
+            to_width: Some(remu64::EngineMode::Mode64),
+            from_width: remu64::EngineMode::Mode32,
+            ..
+        }) => {}
+        other => panic!(
+            "jmp 0x33:… from a 32-bit guest must be refused as a switch to 64-bit code, got {other:?}"
+        ),
+    }
+    assert_eq!(ctx.engine.mode(), remu64::EngineMode::Mode32);
+}
+
+/// The same-width half: `jmp 0x23:…` from a 32-bit guest stays in 32-bit
+/// code, so the model lets it run and CS records it.
+#[test]
+fn a_32_bit_guest_s_jump_to_the_32_bit_selector_runs() {
+    let mut ctx = context_with_code(ProcessArchitecture::X86, &jmp_far_32(0x23), STACK_TOP);
+    ctx.engine
+        .emu_start(CODE_BASE, 0, 0, 1)
+        .unwrap_or_else(|error| panic!("jmp 0x23:… is a same-width transfer: {error}"));
+    assert_eq!(ctx.engine.reg_read(Register::RIP), FAR_TARGET);
+    assert_eq!(ctx.engine.reg_read(Register::CS), 0x23);
+}
+
+/// The mirror: a 64-bit guest's `retfq` to `0x23` — the way back through the
+/// gate — is refused as a switch to 32-bit code, and pops nothing; a `retfq`
+/// to its own `0x33` runs.
+#[test]
+fn a_64_bit_guest_s_far_return_into_32_bit_code_is_refused_and_to_its_own_cs_runs() {
+    for (selector, runs) in [(0x23u64, false), (0x33, true)] {
+        let stack_ptr = STACK_TOP - 0x100;
+        let mut ctx = context_with_code(ProcessArchitecture::X64, &[0x48, 0xCB], stack_ptr);
+        let mut frame = FAR_TARGET.to_le_bytes().to_vec();
+        frame.extend_from_slice(&selector.to_le_bytes());
+        ctx.engine.memory.write(stack_ptr, &frame).unwrap();
+
+        let result = ctx.engine.emu_start(CODE_BASE, 0, 0, 1);
+        if runs {
+            result.unwrap_or_else(|error| panic!("retfq to 0x33 from 0x33: {error}"));
+            assert_eq!(ctx.engine.reg_read(Register::RIP), FAR_TARGET);
+            assert_eq!(ctx.engine.reg_read(Register::RSP), stack_ptr + 16);
+        } else {
+            match result {
+                Err(remu64::EmulatorError::FarTransferChangesCodeWidth {
+                    from_selector: 0x33,
+                    to_selector: 0x23,
+                    to_width: Some(remu64::EngineMode::Mode32),
+                    ..
+                }) => {}
+                other => panic!(
+                    "retfq to 0x23 from a 64-bit guest must be refused as a switch to 32-bit code, got {other:?}"
+                ),
+            }
+            assert_eq!(
+                ctx.engine.reg_read(Register::RSP),
+                stack_ptr,
+                "nothing popped"
+            );
+            assert_eq!(ctx.engine.reg_read(Register::CS), 0x33);
+        }
+    }
+}
+
+/// A 32-bit guest starts on the WOW64 32-bit code selector, `0x23` — the one
+/// its own code-segment model names — so a same-segment far call and return
+/// round-trips. On `0x10`, which the model does not name, the `retf` back was
+/// refused as a transfer to an unknown segment.
+#[test]
+fn a_32_bit_guest_starts_on_cs_0x23_and_a_far_call_round_trips() {
+    // call far 0023h:FAR_TARGET, and at FAR_TARGET a bare retf.
+    let mut code = vec![0x9A];
+    code.extend_from_slice(&(FAR_TARGET as u32).to_le_bytes());
+    code.extend_from_slice(&0x23u16.to_le_bytes());
+    let mut ctx = context_with_code(ProcessArchitecture::X86, &code, STACK_TOP);
+    assert_eq!(
+        ctx.engine.reg_read(Register::CS),
+        0x23,
+        "the WOW64 32-bit CS"
+    );
+    ctx.engine.memory.write(FAR_TARGET, &[0xCB]).unwrap();
+
+    ctx.engine
+        .emu_start(CODE_BASE, 0, 0, 2)
+        .unwrap_or_else(|error| panic!("call far 0x23:f + retf must round-trip: {error}"));
+    assert_eq!(ctx.engine.reg_read(Register::RIP), CODE_BASE + 7);
+    assert_eq!(ctx.engine.reg_read(Register::RSP), STACK_TOP);
+    assert_eq!(ctx.engine.reg_read(Register::CS), 0x23);
+}

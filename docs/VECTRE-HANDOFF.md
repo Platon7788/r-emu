@@ -30,6 +30,7 @@ when the correct design needs it; each moves `rdex/semver-baseline.rev` with a
 | old | new | why | what VectRE changes |
 |---|---|---|---|
 | `rdex::symbolizer::SymbolInfo { name, module }`, constructible with a struct literal | `SymbolInfo { name, module, source: SymbolSource, aliases: Vec<String> }`, `#[non_exhaustive]`, built with `SymbolInfo::new(name, module, source)` (+ `.with_aliases(..)`); `SymbolSource::{Pdb, Image(NameSource), Module}` (wave 6 task 11, final shape after its fix round 1) | the symbolizer now names addresses from the image's own tables (`sub_<VA>`, an export, a vtable slot) as well as from a PDB, and a name this crate assembled must never be mistaken for one a PDB recorded — the answer has to say which; every other name the image gives the same address (export aliases of a folded body: `NtClose`/`ZwClose`) is kept in `aliases` rather than dropped; `#[non_exhaustive]` so the next field is not a second break | nothing (grep 2026-09-22: VectRE neither constructs nor matches `SymbolInfo`; `vect-image/src/exports.rs` mentions `PeSymbolizer` in a comment only). Reading `resolved.symbol.name` is unchanged; read `resolved.symbol.source` to tell a recorded name from an assembled one |
+| `remu64::EmulatorError` without far-transfer variants; a far `JMP`/`CALL`/`RETF` to any selector recorded CS and ran on in the old width | `EmulatorError::FarTransferChangesCodeWidth { .. }` and `EmulatorError::FarReturnToOuterPrivilege { .. }`; the enum is not `#[non_exhaustive]`; a selector the engine's code-segment model does not name is refused unless it is the current CS (`Engine::set_code_segment_width`) (wave 6 task FAR) | a transfer that would change the code width was a silently wrong answer; a named refusal replaces it until the width switch itself is implemented (step 2, queued with H2) | nothing (grep 2026-09-22: VectRE neither matches `EmulatorError` exhaustively nor builds an engine that far-transfers); an engine built by hand that far-jumps to an invented selector names it with `set_code_segment_width(sel, engine.mode())` — see §1.5 |
 
 ## 1. What to use, by job
 
@@ -1000,6 +1001,37 @@ InvalidInstruction(rip), InvalidRegister(String), UnalignedMemoryAccess(u64),
 DivisionByZero, EmulationStopped, HookError(String)}`. `FaultsInUserMode` is
 "real hardware would raise here" — surface it as such; `UnsupportedInstruction`
 is "remu64 has no handler" — a gap, report it upstream with the bytes.
+
+**Far transfers and the code width (wave 6 task FAR, 2026-09-22 — step 1 of
+2).** A far `JMP`, far `CALL` or `RETF` (every operand size) now runs only if
+the engine's code-segment model names the target segment at the engine's own
+width, or names nothing for it and it is the segment already in CS; otherwise
+it stops with `EmulatorError::FarTransferChangesCodeWidth { address,
+instruction, from_selector, to_selector, target, from_width, to_width }` before
+pushing, popping or loading anything. `to_width: Some(_)` is a real switch (e.g.
+WOW64 `jmp 0x33:…` from 32-bit code, "Heaven's Gate") — **switching the code
+width is not implemented yet**; `None` is a segment nobody named. Before this,
+every such transfer recorded the selector and went on decoding in the old
+width: a silently wrong answer. In `Mode32`/`Mode64` the RPL is handled as the
+SDM says: segments compare without it (`jmp 0x20:…` from `0x23` runs and loads
+`0x23`, since `CS(RPL) <- CPL`); a `RETF` to an RPL below the CPL is
+`FaultsInUserMode` (#GP); a `RETF` to an outer, less privileged level is
+refused as `EmulatorError::FarReturnToOuterPrivilege` (it would also pop
+`SS:ESP`; privilege levels are not modelled). `IRET*` was already refused
+(`FaultsInUserMode`) and loads nothing.
+- New: `Engine::set_code_segment_width(selector, EngineMode)` and
+  `Engine::code_segment_width(selector) -> Option<EngineMode>` (RPL ignored in
+  `Mode32`/`Mode64`, exact in `Mode16`). The model is empty by default.
+  `rdex::VMContext::new` registers the WOW64 pair `0x23 → Mode32`,
+  `0x33 → Mode64` on every engine it builds, and a 32-bit context now starts on
+  CS `0x23` (it was the engine default `0x10`), so nothing is needed on that
+  path.
+- **breaking** (remu64): `EmulatorError` gains two variants and is not
+  `#[non_exhaustive]` — an exhaustive `match` on it must add two arms. VectRE
+  has none (grep 2026-09-22). And an `Engine` you build yourself that
+  far-jumps to an invented selector now needs that selector named with
+  `set_code_segment_width(sel, engine.mode())`, or gets the refusal.
+- Step 2 — executing the switch, with a host oracle — is queued with H2.
 
 ## 2. What NOT to do
 

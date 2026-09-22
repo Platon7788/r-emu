@@ -136,14 +136,94 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// tracer reading `cpu.segments.cs`), but no descriptor is loaded and
     /// `CS.base`/limit/attributes are left alone. Under the flat model every
     /// real target already has base 0.
+    ///
+    /// Every caller passes [`far_transfer_cs`](Self::far_transfer_cs)
+    /// first: loading a selector for code of another width without switching
+    /// the engine's mode would decode the target in the wrong width.
     fn load_cs_selector(&mut self, selector: u16) {
         self.engine.cpu.segments.cs.selector = selector;
+    }
+
+    /// Decide a far transfer to `selector:target`: the selector CS is to hold
+    /// afterwards, or the refusal. Every far transfer calls this after reading
+    /// its operands and before changing anything a guest can see.
+    ///
+    /// The engine's mode is fixed at construction, so a transfer into a code
+    /// segment of another width cannot be honoured, and letting it through
+    /// would decode the target in the old width — a silently wrong answer.
+    /// The width of the target segment is what the embedder's code-segment
+    /// model ([`Engine::set_code_segment_width`](crate::Engine::set_code_segment_width))
+    /// names for it; a segment the model does not name passes only if it is
+    /// the one already in CS. A model entry is believed over the shortcut, so
+    /// an engine left on a CS its model names at another width refuses even a
+    /// transfer that keeps the selector. See
+    /// [`EmulatorError::FarTransferChangesCodeWidth`].
+    ///
+    /// In `Mode32`/`Mode64` the RPL is handled as the SDM says (Vol. 2, JMP,
+    /// CALL, RET): segments are compared without it; a far `JMP`/`CALL` loads
+    /// `CS = segment | CPL`; a `RETF` below the CPL is `#GP` and above it is a
+    /// return to an outer privilege level, refused as
+    /// [`EmulatorError::FarReturnToOuterPrivilege`]. `Mode16` has no RPL and
+    /// loads the selector as given.
+    fn far_transfer_cs(
+        &self,
+        inst: &Instruction,
+        selector: u16,
+        target: u64,
+        is_return: bool,
+    ) -> Result<u16> {
+        let current = self.engine.cpu.segments.cs.selector;
+        let from_width = self.engine.mode;
+        let protected = from_width != crate::EngineMode::Mode16;
+        let cpl = current & 3;
+
+        if protected && is_return {
+            let rpl = selector & 3;
+            if rpl < cpl {
+                return Err(EmulatorError::FaultsInUserMode(format!(
+                    "{:?} to CS {selector:#06x}: RPL {rpl} is more privileged than CPL {cpl} (#GP)",
+                    inst.code()
+                )));
+            }
+            if rpl > cpl {
+                return Err(EmulatorError::FarReturnToOuterPrivilege {
+                    address: inst.ip(),
+                    instruction: format!("{:?}", inst.code()),
+                    from_selector: current,
+                    to_selector: selector,
+                    target,
+                });
+            }
+        }
+
+        let key = self.engine.code_segment_key(selector);
+        let same_segment = key == self.engine.code_segment_key(current);
+        let allowed = match self.engine.code_segment_width(selector) {
+            Some(width) => width == from_width,
+            None => same_segment,
+        };
+        if !allowed {
+            return Err(EmulatorError::FarTransferChangesCodeWidth {
+                address: inst.ip(),
+                instruction: format!("{:?}", inst.code()),
+                from_selector: current,
+                to_selector: selector,
+                target,
+                from_width,
+                to_width: self.engine.code_segment_width(selector),
+            });
+        }
+
+        // RETF's RPL equals the CPL by now, so `key | cpl` is the popped
+        // selector itself; a far JMP/CALL gets `CS(RPL) <- CPL`.
+        Ok(if protected { key | cpl } else { selector })
     }
 
     /// `JMP ptr16:x` / `JMP m16:x`: CS <- selector, (E|R)IP <- offset.
     fn execute_jmp_far(&mut self, inst: &Instruction, width: usize) -> Result<()> {
         let (selector, offset) = self.read_far_pointer(inst, width)?;
-        self.load_cs_selector(selector);
+        let cs = self.far_transfer_cs(inst, selector, offset, false)?;
+        self.load_cs_selector(cs);
         self.engine.cpu.write_reg(Register::RIP, offset);
         Ok(())
     }
@@ -154,6 +234,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// address.
     fn execute_call_far(&mut self, inst: &Instruction, width: usize) -> Result<()> {
         let (selector, offset) = self.read_far_pointer(inst, width)?;
+        let cs = self.far_transfer_cs(inst, selector, offset, false)?;
 
         let sp_width = self.engine.stack_width();
         let old_cs = self.engine.cpu.segments.cs.selector;
@@ -166,7 +247,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         self.write_memory_sized(sp, mask_to_width(inst.next_ip(), width), width)?;
 
         self.write_stack_reg(Register::RSP, sp, sp_width);
-        self.load_cs_selector(selector);
+        self.load_cs_selector(cs);
         self.engine.cpu.write_reg(Register::RIP, offset);
         Ok(())
     }
@@ -194,6 +275,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
         let offset = self.read_memory_sized(sp, slot)?;
         let selector = self.read_memory_sized(sp.wrapping_add(slot as u64), slot)? as u16;
+        let cs = self.far_transfer_cs(inst, selector, offset, true)?;
 
         let mut new_sp = sp.wrapping_add(2 * slot as u64);
         if inst.op_count() > 0 {
@@ -201,7 +283,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
         self.write_stack_reg(Register::RSP, new_sp, sp_width);
 
-        self.load_cs_selector(selector);
+        self.load_cs_selector(cs);
         self.engine.cpu.write_reg(Register::RIP, offset);
         Ok(())
     }
@@ -301,6 +383,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// somewhere a real run never goes, or that an exception frame was
     /// delivered that this engine did not build. Either way the honest report
     /// is the fault, not a guess at what the stack held.
+    ///
+    /// It therefore never loads CS, and cannot carry the guest into code of
+    /// another width. An IRET that did pop a frame would have to pass
+    /// [`far_transfer_cs`](Self::far_transfer_cs) like
+    /// `RETF` does; `far_branch_test.rs` pins that it loads nothing today.
     pub(crate) fn execute_iret(&mut self, inst: &Instruction) -> Result<()> {
         Err(EmulatorError::FaultsInUserMode(format!(
             "{:?} outside an interrupt handler (#GP)",

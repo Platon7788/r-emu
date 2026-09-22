@@ -162,6 +162,17 @@ pub fn classify(outcome: &Result<(), EmulatorError>, mnemonic_debug: &str) -> Cl
         Err(EmulatorError::InvalidInstruction(_)) | Err(EmulatorError::InvalidOpcode) => {
             Class::DecoderRejects("the engine's decoder rejected the bytes")
         }
+        // A far transfer the engine refused rather than run in the wrong code
+        // width or at the wrong privilege level: the handler ran, so the class
+        // is `Executes` as in `isa_surface`, but the guest halts here, so it
+        // is a refused form with the engine's own message — a Heaven's Gate
+        // the engine refused must not be counted as one it ran.
+        Err(
+            err @ (EmulatorError::FarTransferChangesCodeWidth { .. }
+            | EmulatorError::FarReturnToOuterPrivilege { .. }),
+        ) => Class::Executes {
+            refused_form: Some(err.to_string()),
+        },
         // Everything else — `Ok`, a fault, a bad operand, a division by zero —
         // means a handler ran and had an opinion. That is exactly what
         // `isa_surface.rs` records as `Executes`, and it is all either tool
@@ -193,6 +204,14 @@ fn run_once(bytes: &[u8], bitness: u32) -> Class {
         EngineMode::Mode32
     };
     let mut engine = Engine::new(mode);
+    // The samples are Windows binaries, and on 64-bit Windows a PE32 runs
+    // under WOW64: code selector 0x23 is 32-bit code and 0x33 is 64-bit code
+    // (the pair rdex's `VMContext` registers too). Start on the selector of
+    // the probe's own width, so a far transfer within it runs and one through
+    // the gate is refused as the mode switch it is, not as an unknown segment.
+    engine.set_code_segment_width(0x23, EngineMode::Mode32);
+    engine.set_code_segment_width(0x33, EngineMode::Mode64);
+    engine.cpu.segments.cs.selector = if bitness == 64 { 0x33 } else { 0x23 };
     engine
         .memory
         .map(CODE_ADDR, 0x1000, Permission::ALL)
@@ -373,5 +392,54 @@ mod tests {
     fn undecodable_bytes_are_classified_rather_than_panicked_on() {
         let class = probe(vec![0xff, 0xff, 0xff, 0xff], 64).expect("must not be an anomaly");
         assert!(matches!(class, Class::DecoderRejects(_)), "{class:?}");
+    }
+
+    /// A far transfer the engine refused because it would change the code
+    /// width (or the privilege level) is a halt, not a run: a real-binary
+    /// sweep has to be able to tell a Heaven's Gate it refused from one it
+    /// ran. It still reaches an arm — `isa_surface`'s `Executes` — and keeps
+    /// the engine's message.
+    #[test]
+    fn a_refused_far_transfer_reaches_an_arm_but_does_not_run() {
+        for outcome in [
+            Err(EmulatorError::FarTransferChangesCodeWidth {
+                address: CODE_ADDR,
+                instruction: "Jmp_ptr1632".to_string(),
+                from_selector: 0x23,
+                to_selector: 0x33,
+                target: 0x1000,
+                from_width: EngineMode::Mode32,
+                to_width: Some(EngineMode::Mode64),
+            }),
+            Err(EmulatorError::FarReturnToOuterPrivilege {
+                address: CODE_ADDR,
+                instruction: "Retfd".to_string(),
+                from_selector: 0x20,
+                to_selector: 0x23,
+                target: 0x1000,
+            }),
+        ] {
+            let class = classify(&outcome, "Jmp");
+            assert!(class.reaches_arm(), "{class:?}");
+            assert!(!class.runs_without_halting(), "{class:?}");
+            assert_eq!(class.tag(), "Executes(form-refused)");
+        }
+    }
+
+    /// End to end: the probe runs PE32 code on the WOW64 32-bit selector with
+    /// the WOW64 code-segment model, so `jmp 0x33:…` — 32-bit code entering
+    /// 64-bit code — is recorded as the refused mode switch it is, and a far
+    /// jump within 0x23 runs.
+    #[test]
+    fn heavens_gate_is_probed_as_a_refused_mode_switch() {
+        let gate = vec![0xEA, 0x00, 0x20, 0x00, 0x00, 0x33, 0x00];
+        match probe(gate, 32) {
+            Ok(Class::Executes {
+                refused_form: Some(why),
+            }) => assert!(why.contains("not implemented"), "{why}"),
+            other => panic!("jmp 0x33:… from PE32 code must be a refused form, got {other:?}"),
+        }
+        let same = vec![0xEA, 0x00, 0x20, 0x00, 0x00, 0x23, 0x00];
+        assert_eq!(probe(same, 32), Ok(Class::Executes { refused_form: None }));
     }
 }

@@ -70,7 +70,7 @@
 # `<section>_measured`.
 
 [differential-census]
-measured: 2026-09-18
+measured: 2026-09-22
 mode32_tests: 59
 mode32_cases: 665
 code64_covered: 2283
@@ -88,11 +88,11 @@ code32_total: 2267
 code32_covered_or_twin_pct: 94.2
 code32_exempt_pct: 5.8
 code32_accounted_pct: 100.0
-handwritten_unchecked: 1895
+handwritten_unchecked: 1892
 handwritten_population: 2264
 handwritten_binaries: 123
-handwritten_encodings: 1132
-handwritten_checked_pct: 16.3
+handwritten_encodings: 1140
+handwritten_checked_pct: 16.4
 
 [structure-census]
 measured: 2026-09-21

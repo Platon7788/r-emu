@@ -740,7 +740,27 @@
 
 host: Intel Core i7-11700, 8 cores / 16 threads, 2.50 GHz base, Windows 11 Pro 26200, quiet but not bare (see the preamble)
 measured: 2026-09-18, the commit this file is part of (wave 2 merged on top of 2318f3c), rustc 1.98.1 (48a229cea 2026-09-01)
-engine-digest: a265b712a99794b9 39
+engine-digest: ae1195b12daa47fe 39
+note: Re-digested on 2026-09-22 (wave 6 task FAR) with a note, not a run: the
+note: host was not idle (other worktrees building), so the record was NOT
+note: re-taken. What changed under `remu64/src`: `control_flow.rs` gained
+note: `far_transfer_cs` (fix round 1: RPL handled as the SDM says, and a
+note: second variant, `FarReturnToOuterPrivilege`), called from `execute_jmp_far`,
+note: `execute_call_far` and `execute_retf` only -- reached only by a far
+note: JMP/CALL (after `far_offset_width`, which already existed) or by RETF;
+note: `engine.rs` gained a private `code_segments` Vec on `Engine`, filled
+note: in the two constructors, and two accessor methods; `error.rs` a
+note: variant (two after fix round 1) and their Display arms; the rest is doc
+note: text. `step_inner`,
+note: the decode path and the dispatch match are unchanged (read on
+note: 2026-09-22): the per-instruction path gains no branch, no load and no
+note: call, and no workload runs a far transfer (benches/common has none;
+note: hot_loop / straight_line / cold_line are inc/jmp/ALU/memory mixes, and
+note: decode / fetch reach no handler). The one thing this argument cannot
+note: rule out is the mechanism `a924d90` recorded -- code layout moving
+note: around the interpreter loop -- since `Engine` grew by one Vec and
+note: three cold handlers grew; the idle-host bench owed at the end of wave 6
+note: is the answer to that, not this note.
 note: Re-digested on 2026-09-18 (hardening wave 5, after task 2's oracle found
 note: it): `execute_call` in `control_flow.rs` now evaluates its operand
 note: before pushing the return address (SDM order) -- `call [rsp+disp]` read

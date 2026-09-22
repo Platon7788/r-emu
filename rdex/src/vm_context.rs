@@ -14,6 +14,12 @@ use anyhow::{Result, bail};
 use remu64::memory::{CowMemory, MemoryTrait};
 use remu64::{Engine, EngineMode, Permission, Register};
 
+/// The CS selector of 32-bit (compatibility-mode) code on 64-bit Windows.
+const WOW64_CS32: u16 = 0x23;
+/// The CS selector of 64-bit code on 64-bit Windows — the value
+/// `RtlCaptureContext` reports on the host (see `VMContext::new`).
+const WOW64_CS64: u16 = 0x33;
+
 /// Where a Microsoft x64 **call site** sits on a stack whose top is
 /// `stack_top`, leaving `headroom` bytes of slack above it.
 ///
@@ -112,9 +118,32 @@ impl VMContext {
         };
         let mut engine = Engine::new_memory(mode, cow_memory);
 
+        // The WOW64 code segments: `0x23` is 32-bit compatibility mode and
+        // `0x33` is 64-bit mode, for a 32-bit and a 64-bit Windows process
+        // alike. Which selector means which width is the OS's knowledge — the
+        // engine has no GDT — so it is registered here, and the engine uses
+        // it to tell a same-width far transfer (runs) from one that would
+        // switch the code width: a 32-bit guest's `jmp 0x33:…` ("Heaven's
+        // Gate") or a 64-bit guest's `retf` to `0x23`. The engine does not
+        // switch, so those stop with `EmulatorError::FarTransferChangesCodeWidth`
+        // instead of running on in the old width.
+        engine.set_code_segment_width(WOW64_CS32, EngineMode::Mode32);
+        engine.set_code_segment_width(WOW64_CS64, EngineMode::Mode64);
+
         let teb_address = process.get_teb_address()?;
         match architecture {
-            ProcessArchitecture::X86 => engine.set_fs_base(teb_address),
+            ProcessArchitecture::X86 => {
+                engine.set_fs_base(teb_address);
+                // A 32-bit Windows process runs under WOW64 on the 32-bit
+                // (compatibility-mode) code selector `0x23` — the selector
+                // the code-segment model above names as 32-bit code. Left
+                // on the engine's default `0x10`, which the model does not
+                // name, a same-segment `call far 0x23:f` / `retf` could not
+                // come back. The other 32-bit selectors (DS/ES/SS `0x2b`,
+                // FS `0x53` under WOW64) are not measured here and stay the
+                // engine's defaults.
+                engine.reg_write(Register::CS, WOW64_CS32 as u64);
+            }
             ProcessArchitecture::X64 => {
                 engine.set_gs_base(teb_address);
                 // The segment selectors of a 64-bit user-mode Windows
@@ -127,10 +156,10 @@ impl VMContext {
                 // these are what a guest reads with `mov ax, cs` and what
                 // the `RtlCaptureContext` shim writes into `SegCs` — and
                 // without them the shim's record would disagree with the
-                // host's. The 32-bit (WOW64) selectors were not measured
-                // here and stay the engine's defaults.
+                // host's. For the 32-bit (WOW64) arm see above: CS is set to
+                // 0x23, the rest were not measured and stay the defaults.
                 for (register, selector) in [
-                    (Register::CS, 0x33u64),
+                    (Register::CS, WOW64_CS64 as u64),
                     (Register::DS, 0x2b),
                     (Register::ES, 0x2b),
                     (Register::FS, 0x53),

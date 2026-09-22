@@ -282,6 +282,17 @@ fn every_stack_handler_preserves_the_upper_half_not_only_push() {
 
     for (bytes, name) in program {
         let mut e = seeded_mode16();
+        if *name == "retf" {
+            // RETF pops IP from SP and CS from SP+2. Put the current CS
+            // there, so the far return stays in this code segment: a far
+            // transfer to a selector the engine's code-segment model does not
+            // name is refused as `FarTransferChangesCodeWidth` before it
+            // moves SP, and this case is about how SP moves.
+            let cs = e.cpu.segments.cs.selector;
+            e.memory
+                .write(SEEDED_RSP as u16 as u64 + 2, &cs.to_le_bytes())
+                .unwrap();
+        }
         run(&mut e, bytes, 1);
 
         assert_eq!(

@@ -1,6 +1,6 @@
 //! The one error type every fallible path in this crate returns.
 //!
-//! [`EmulatorError`] answers three different questions with a single type, and
+//! [`EmulatorError`] answers four different questions with a single type, and
 //! keeping them apart is what most of the variant names are for:
 //!
 //! * **The memory the caller set up could not satisfy an access.**
@@ -18,6 +18,13 @@
 //!   [`EmulatorError::FaultsInUserMode`], which is a statement about the trace
 //!   rather than about this engine's coverage, and is deliberately *not* offered
 //!   to `on_invalid`: there is nothing for a hook to emulate.
+//! * **The guest left the code width this engine runs at.**
+//!   [`EmulatorError::FarTransferChangesCodeWidth`]: a far transfer to a code
+//!   segment of another width (or of a width nobody told the engine), which
+//!   the engine refuses because its mode is fixed and running on would decode
+//!   the target in the wrong width; and its sibling
+//!   [`EmulatorError::FarReturnToOuterPrivilege`], a far return to a less
+//!   privileged level, which the engine does not model either.
 //!
 //! Everything else is an operand or argument failure raised on a path that has
 //! no guest-visible fault to report, plus [`EmulatorError::EmulationStopped`],
@@ -60,7 +67,7 @@ impl fmt::Display for AccessKind {
 }
 
 /// Everything that can go wrong in a run, in one enum. See the [module
-/// documentation](self) for the three questions the variants answer.
+/// documentation](self) for the four questions the variants answer.
 ///
 /// Not `#[non_exhaustive]`, deliberately: a consumer that matches every arm and
 /// stops compiling when a new one appears is being told something useful, and
@@ -248,6 +255,76 @@ pub enum EmulatorError {
     /// which the decode loop answers by fetching again, so either bug is a
     /// **hang** rather than an error unless something refuses it.
     InternalError(String),
+    /// A far `JMP`, far `CALL` or `RETF` would load a CS selector whose code
+    /// width is not the engine's own, or that the engine cannot show is — and
+    /// the engine does not switch its code width, so it refused rather than go
+    /// on decoding the target in the old one.
+    ///
+    /// `to_width` says which of the two it was. `Some(width)`: the embedder's
+    /// code-segment model (see
+    /// [`Engine::set_code_segment_width`](crate::Engine::set_code_segment_width))
+    /// names `to_selector` at another width — a real mode switch, such as a
+    /// WOW64 `jmp 0x33:…` from 32-bit code, which is not implemented. `None`:
+    /// the model does not name `to_selector` at all, so the width might change
+    /// and the engine will not guess. A transfer that keeps the code segment
+    /// is refused only when the model names that segment at another width
+    /// than the engine's — an engine left on the wrong CS for its mode.
+    ///
+    /// Raised before the instruction changes anything a guest can see — no
+    /// push, no pop, no selector load — except RIP, which is past the
+    /// instruction as for every error raised while one executes; `address` is
+    /// where it starts. Not offered to
+    /// [`on_invalid`](crate::hooks::HookManager::on_invalid): nothing a hook
+    /// could emulate would change the engine's mode.
+    FarTransferChangesCodeWidth {
+        /// Address of the far transfer.
+        address: u64,
+        /// The instruction, as iced's `Code` name (`Jmp_ptr1632`, `Retfq`, …),
+        /// which carries the operand size the frame was read at.
+        instruction: String,
+        /// The CS selector before the transfer.
+        from_selector: u16,
+        /// The CS selector the transfer would load.
+        to_selector: u16,
+        /// The offset it would continue at.
+        target: u64,
+        /// The code width the engine runs at, which is its mode.
+        from_width: crate::EngineMode,
+        /// What the code-segment model names `to_selector` as, if anything.
+        to_width: Option<crate::EngineMode>,
+    },
+    /// A `RETF` popped a CS selector whose requested privilege level is
+    /// numerically above the current one (`CPL = CS & 3`): a return to an
+    /// outer, less privileged level.
+    ///
+    /// On hardware that return also pops the outer `SS:ESP` and re-validates
+    /// `DS`/`ES`/`FS`/`GS` (SDM Vol. 2, RET, "RETURN-TO-OUTER-PRIVILEGE-LEVEL").
+    /// This engine models neither privilege levels nor that second pop, so it
+    /// refuses rather than return with the stack of the wrong level. It only
+    /// arises when the embedder put the guest on a CS with RPL below 3. Raised
+    /// before anything moves, like
+    /// [`FarTransferChangesCodeWidth`](Self::FarTransferChangesCodeWidth).
+    FarReturnToOuterPrivilege {
+        /// Address of the `RETF`.
+        address: u64,
+        /// The instruction, as iced's `Code` name (`Retfd`, `Retfq_imm16`, …).
+        instruction: String,
+        /// The CS selector before the return; its low two bits are the CPL.
+        from_selector: u16,
+        /// The CS selector popped; its low two bits are the outer level.
+        to_selector: u16,
+        /// The offset popped with it.
+        target: u64,
+    },
+}
+
+/// `16`, `32` or `64`: the bits of a code width, for a message.
+fn code_width_bits(width: crate::EngineMode) -> u32 {
+    match width {
+        crate::EngineMode::Mode16 => 16,
+        crate::EngineMode::Mode32 => 32,
+        crate::EngineMode::Mode64 => 64,
+    }
 }
 
 impl fmt::Display for EmulatorError {
@@ -296,6 +373,48 @@ impl fmt::Display for EmulatorError {
                 write!(f, "Unaligned memory access at address: {:#x}", addr)
             }
             EmulatorError::InternalError(msg) => write!(f, "Internal error: {}", msg),
+            EmulatorError::FarTransferChangesCodeWidth {
+                address,
+                instruction,
+                from_selector,
+                to_selector,
+                target,
+                from_width,
+                to_width,
+            } => {
+                let from = code_width_bits(*from_width);
+                write!(
+                    f,
+                    "Far transfer refused: {instruction} at {address:#x} goes from CS {from_selector:#06x} ({from}-bit code) to {to_selector:#06x}:{target:#x}, "
+                )?;
+                match to_width {
+                    Some(to) => write!(
+                        f,
+                        "which the code-segment model names as {}-bit code; switching the code width is not implemented, and running on would decode the target as {from}-bit code",
+                        code_width_bits(*to)
+                    ),
+                    None if *from_width == crate::EngineMode::Mode16 => write!(
+                        f,
+                        "another 16-bit segment: this engine's Mode16 is flat and applies no segment base, so a transfer to another segment would run the target at the wrong address; the code-segment model does not name it either (name it with Engine::set_code_segment_width only if its base really is the current one)"
+                    ),
+                    None => write!(
+                        f,
+                        "a selector the code-segment model does not name, so the engine cannot show the width is unchanged (name it with Engine::set_code_segment_width)"
+                    ),
+                }
+            }
+            EmulatorError::FarReturnToOuterPrivilege {
+                address,
+                instruction,
+                from_selector,
+                to_selector,
+                target,
+            } => write!(
+                f,
+                "Far return refused: {instruction} at {address:#x} returns from CS {from_selector:#06x} (privilege level {}) to {to_selector:#06x}:{target:#x} (privilege level {}), a return to an outer privilege level, which also pops the outer SS:ESP; privilege levels are not modelled",
+                from_selector & 3,
+                to_selector & 3
+            ),
         }
     }
 }
