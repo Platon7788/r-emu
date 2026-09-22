@@ -391,7 +391,7 @@ fn expected_overlay(file: &[u8]) -> Option<(u64, u64)> {
             end = end.max(u64::from(raw_offset) + u64::from(raw_size));
         }
     }
-    (file.len() as u64 > end).then_some((end, file.len() as u64 - end))
+    (file.len() as u64 > end).then(|| (end, file.len() as u64 - end))
 }
 
 #[test]
@@ -413,6 +413,21 @@ fn a_hundred_appended_bytes_are_the_overlay() {
             .unwrap(),
         Some((raw_end, 100))
     );
+}
+
+/// Wave 6 task 12: `overlay` ended `(file_len > end).then_some((end,
+/// file_len - end))`, and `then_some` evaluates its argument before the
+/// test, so a `SizeOfHeaders` past the end of the file — which no check
+/// above it covered, every section's raw end being inside the file — was a
+/// debug-build underflow panic instead of "no overlay".
+#[test]
+fn headers_that_claim_more_than_the_file_are_no_overlay_and_no_panic() {
+    let mut file = Fixture::x64().section(text(0x40)).build();
+    let past = file.len() as u32 + 0x1000;
+    let at = optional_header(&file) + 60;
+    write32(&mut file, at, past);
+    assert_eq!(overlay(&file).unwrap(), None);
+    assert_eq!(expected_overlay(&file), None);
 }
 
 #[test]

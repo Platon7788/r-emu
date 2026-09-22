@@ -35,6 +35,16 @@
 //! The host oracle (`tests/pe_provenance_host_oracle.rs`) compares every
 //! field with the bytes `ImageDirectoryEntryToDataEx(COM_DESCRIPTOR)` hands
 //! back for a managed image the host maps.
+//!
+//! # What follows the header
+//!
+//! [`ClrHeader::read_metadata`] (wave 6 task 12, in
+//! [`crate::clr_metadata`]) follows [`ClrHeader::metadata`] to the `BSJB`
+//! root and reads the metadata tables as far as names and shapes: every
+//! type, method (with its IL body's extent), field, parameter, generic
+//! parameter, type and member reference, custom attribute and assembly
+//! reference. [`crate::clr_metadata::read_managed_image`] is the two in one
+//! call, and `FunctionMap::of_file` maps a managed image by it.
 
 use anyhow::Result;
 

@@ -2933,7 +2933,8 @@ pub fn overlay_typed(
     let end = view
         .raw_end()
         .expect("every raw end fit a u32 above, so the maximum does");
-    Ok((file_len > end).then_some((end, file_len - end)))
+    // `then`, not `then_some`: the subtraction must wait for the test.
+    Ok((file_len > end).then(|| (end, file_len - end)))
 }
 
 /// The PE header checksum of `file`, computed the way `imagehlp`'s

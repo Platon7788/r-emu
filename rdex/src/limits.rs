@@ -1020,6 +1020,100 @@ pub const MAX_MANGLED_LENGTH: usize = 65_536;
 /// Used by `demangle/own_stack.rs`.
 pub const DEMANGLER_STACK_SIZE: usize = 128 << 20;
 
+// ---------------------------------------------------------------------------
+// Wave 6 task 12: the .NET metadata tables (`clr_metadata.rs`).
+// ---------------------------------------------------------------------------
+
+/// The most stream headers the metadata root may declare: 16.
+///
+/// The root's `Streams` field is a `u16` the file chooses; every header is a
+/// read and a name. ECMA-335 names five streams (`#~` or `#-`, `#Strings`,
+/// `#US`, `#GUID`, `#Blob`); the runtime knows three more (`#Pdb`, `#JTD`,
+/// `#Schema`). Every managed image this task's oracle read carries five
+/// (the shipped Framework and .NET assemblies and the fixture, 2026-09-22).
+/// A root declaring more is refused naming the count.
+///
+/// Enforced by `clr_metadata.rs` (`read_clr_metadata`).
+pub const MAX_CLR_STREAMS: u16 = 16;
+
+/// The most bytes the metadata root may allot to its version string: 256.
+///
+/// ECMA-335 II.24.2.1: the string with its terminator is at most 255 bytes,
+/// and the allotted `Length` is that rounded up to four. A root allotting
+/// more is refused naming the length, rather than read as a string that
+/// runs into the stream headers.
+///
+/// Enforced by `clr_metadata.rs` (`read_clr_metadata`).
+pub const MAX_CLR_VERSION_LENGTH: u32 = 256;
+
+/// The most rows one metadata table may declare: `0x00FF_FFFF`.
+///
+/// Architectural, not measured: a metadata token is a table byte and a
+/// 24-bit row number, so a row past this one has no token that can name
+/// it. The table-stream header's row counts are `u32`s the file chooses.
+///
+/// Enforced by `clr_metadata.rs` (the table-stream reader).
+pub const MAX_CLR_TABLE_ROWS: u32 = 0x00FF_FFFF;
+
+/// The most rows all the metadata tables together may declare: 1,000,000.
+///
+/// What the reader walks and keeps is proportional to the rows (each named
+/// row is a string read and a struct in the result, each list a range
+/// check), and the rows are bounded by the table stream's size only at two
+/// bytes a row. The largest image the host oracle read is
+/// `System.Private.CoreLib` at 202,187 rows (2026-09-22,
+/// `tests/clr_metadata_host_oracle.rs`'s printout); this is five times it.
+///
+/// **Memory per row, measured** (fix round 1, 2026-09-22): the heap a read
+/// holds at its peak, per row, for a synthetic root of one walked table —
+/// `TypeDef` 243 bytes, `MethodDef` 169, `AssemblyRef` 113, `GenericParam`
+/// 68, `TypeRef` 66, `Field` 57, `MemberRef` 57, `CustomAttribute` 40,
+/// `Param` 33 (60,000 rows each, names one short string) — taken by a
+/// counting allocator with
+/// `cargo test -p rdex --test clr_metadata_memory -- --nocapture`, which
+/// also holds each figure under a cap. At this ceiling the worst of them
+/// is `TypeDef`'s: 243 bytes times 1,000,000 rows, 231 MiB. (It was 4,000,000 until the review measured
+/// 1,166 MB resident for 3,999,000 `TypeDef` rows.)
+///
+/// Enforced by `clr_metadata.rs` (the table-stream reader), before any row
+/// is sized or walked.
+pub const MAX_CLR_TOTAL_ROWS: u64 = 1_000_000;
+
+/// The longest name the `#Strings` heap may hand the reader, in bytes, the
+/// terminator excluded: 4,096.
+///
+/// A name is read from its offset to the next NUL; a heap with no NUL
+/// would make every row's name a walk to the end of the heap. The CLR
+/// refuses a type name above `MAX_CLASSNAME_LENGTH` (1,024) at load; a
+/// method or field name has no such rule, so the cap is four times that.
+/// Longer is refused naming the offset.
+///
+/// Enforced by `clr_metadata.rs` (the `#Strings` reader).
+pub const MAX_CLR_NAME_LENGTH: usize = 4096;
+
+/// The most heap bytes — names, signature blobs, custom-attribute values,
+/// public keys — one metadata read may copy into its result: 64 MiB.
+///
+/// Rows may share a heap offset, so the heaps' sizes do not bound what a
+/// read that copies per row copies; this does, for work and for memory
+/// alike. Exceeding it is a refusal naming the constant.
+///
+/// Enforced by `clr_metadata.rs` (every heap read goes through one budget).
+pub const MAX_CLR_HEAP_BYTES_COPIED: u64 = 64 << 20;
+
+/// The most **enclosing types** one type may have: 64 — so a full name
+/// (`Ns.Outer+…+Inner`) has at most 65 parts, the type's own included.
+///
+/// `NestedClass` rows are a graph the file chooses, and a cycle (A inside
+/// B inside A) is expressible. The walk is a loop, not a recursion, and
+/// stops here: a type with a 65th enclosing type, or on a cycle, is
+/// refused naming the type. The deepest the host oracle read is 5
+/// (`System.Net.Sockets`, 2026-09-22); `clr_metadata_test.rs` pins 64
+/// read and 65 refused.
+///
+/// Enforced by `clr_metadata.rs` (the nesting pass).
+pub const MAX_CLR_NESTING_DEPTH: usize = 64;
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
@@ -1211,6 +1305,14 @@ mod tests {
             "MAX_DISPATCH_NESTING",
             "MAX_MSVC_MANGLED_LENGTH",
             "MAX_MANGLED_LENGTH",
+            // Wave 6 task 12 (the .NET metadata tables).
+            "MAX_CLR_STREAMS",
+            "MAX_CLR_VERSION_LENGTH",
+            "MAX_CLR_TABLE_ROWS",
+            "MAX_CLR_TOTAL_ROWS",
+            "MAX_CLR_NAME_LENGTH",
+            "MAX_CLR_HEAP_BYTES_COPIED",
+            "MAX_CLR_NESTING_DEPTH",
         ] {
             assert!(
                 text.lines().any(|l| declared_max_constant(l) == Some(name)),

@@ -101,6 +101,34 @@
 //! [`FunctionMap::build_work`], and a test holds the start resolution by
 //! that count and by a clock ratio taken in one process (fix round 2).
 //!
+//! # A managed image
+//!
+//! A .NET image has no native functions to find: `PeImage::load` refuses
+//! it (`PE0006`), its entry point is a stub that hands control to the
+//! runtime, and its program is IL. Its functions are its `MethodDef` rows,
+//! and their names are complete — the compiler wrote them down.
+//! [`FunctionMap::of_file`] reads such a file through
+//! [`crate::clr_metadata`] ([`FunctionMap::of_managed`]): every method with
+//! an RVA is a [`Function`] at that RVA named
+//! [`Name::ManagedMethod`] (`Namespace.Type+Nested::Method`) from
+//! [`NameSource::ClrMetadata`], with [`Evidence::MethodDef`] naming its
+//! token; an IL method's extent is its header and code as the method
+//! header states them (measured, not estimated), a native method
+//! (`MethodImplAttributes.Native`, C++/CLI) has none. A method with no RVA
+//! — abstract, P/Invoke, runtime-implemented — has no start, so it is not a
+//! [`Function`]; it is in [`FunctionMap::managed`], with every type, field
+//! and parameter the metadata holds. The map says it is a managed image
+//! (`PE0103`) rather than pretend it found native code. A mixed-mode
+//! image's native half is not mapped here: the loader refuses the image,
+//! and so `.pdata` and the other native tables are not read. That is a
+//! **named limitation**, not a claim about the image (re-review N5): a
+//! C++/CLI binary's native-only functions — CRT helpers, native exports,
+//! `.pdata` entries with no `MethodDef` row — are in no map this crate
+//! builds today, and the `PE0103` note says so. Mapping both halves needs
+//! the loader to map a managed image, which it refuses (`PE0006`); until
+//! then a consumer that needs the native half of a mixed-mode image has to
+//! map it itself.
+//!
 //! # Data symbols
 //!
 //! [`DataSymbol`]s name what is not code where it sits: vtables (`??_7…`,
@@ -119,6 +147,7 @@ use anyhow::Result;
 use object::pe;
 use remu64::memory::MemoryTrait;
 
+use crate::clr_metadata::{ClrMetadataError, IlBody, ManagedImage, Token};
 use crate::diagnostics::{self, Diagnostics, Refusal};
 use crate::pe_exception::{
     HandlerNames, PeRuntimeFunction, RUNTIME_FUNCTION_INDIRECT, UNW_FLAG_CHAININFO,
@@ -189,6 +218,16 @@ pub enum Name {
     /// No table names it: rendered `sub_<VA>` (upper-case hex, no `0x`),
     /// IDA's spelling.
     Synthetic,
+    /// A managed method, from its `MethodDef` row: rendered
+    /// `Namespace.Type+Nested::Method`, the owning type in reflection's
+    /// spelling and the method as the metadata spells it (`.ctor`,
+    /// `System.IDisposable.Dispose` for an explicit implementation).
+    ManagedMethod {
+        /// The owning type's full name.
+        type_name: String,
+        /// The method's name.
+        method: String,
+    },
 }
 
 /// The names the optional header gives a function.
@@ -231,6 +270,7 @@ impl Name {
                 None => format!("{class}::vftable[{slot}]"),
             },
             Name::Synthetic => format!("sub_{va:X}"),
+            Name::ManagedMethod { type_name, method } => format!("{type_name}::{method}"),
         }
     }
 }
@@ -271,6 +311,9 @@ pub enum NameSource {
     DataDirectory,
     /// No table: the name is the address ([`Name::Synthetic`]).
     Address,
+    /// The .NET metadata tables ([`crate::clr_metadata`]): a `MethodDef`
+    /// row's name and its type's.
+    ClrMetadata,
 }
 
 impl NameSource {
@@ -285,6 +328,7 @@ impl NameSource {
             NameSource::LoadConfig => "load config",
             NameSource::DataDirectory => "data directory",
             NameSource::Address => "address",
+            NameSource::ClrMetadata => "CLR metadata",
         }
     }
 }
@@ -330,6 +374,25 @@ pub enum Evidence {
         /// The slot's RVA.
         iat_rva: u32,
     },
+    /// A managed method's `MethodDef` row names this RVA as its body.
+    MethodDef {
+        /// The row's token.
+        token: Token,
+    },
+}
+
+/// What a function's bytes are: machine code for the image's architecture,
+/// or .NET IL, which a disassembler for the machine must not decode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum FunctionCode {
+    /// Machine code: every function of a native map, and a managed
+    /// method whose `MethodImplAttributes` code type is `Native` (C++/CLI).
+    Native,
+    /// An IL method body: the start is its method header, not an
+    /// instruction.
+    Il,
 }
 
 /// One function the image's tables know.
@@ -360,6 +423,10 @@ pub struct Function {
     pub aliases: Vec<(Name, NameSource)>,
     /// Every reason it is a start, in the order the tables were read.
     pub evidence: Vec<Evidence>,
+    /// What its bytes are: [`FunctionCode::Il`] for a managed image's IL
+    /// method, [`FunctionCode::Native`] otherwise. A consumer that
+    /// disassembles function starts decodes only the native ones.
+    pub code: FunctionCode,
 }
 
 impl Function {
@@ -478,6 +545,9 @@ pub struct FunctionMap {
     /// what [`build_work`](Self::build_work) reports.
     work: u64,
     diagnostics: Diagnostics,
+    /// The metadata of a managed image ([`FunctionMap::of_managed`]);
+    /// `None` for a native one.
+    managed: Option<Box<ManagedImage>>,
 }
 
 // ===========================================================================
@@ -1059,6 +1129,7 @@ impl FunctionMap {
                 source: NameSource::Address,
                 aliases: Vec::new(),
                 evidence,
+                code: FunctionCode::Native,
             });
         }
         for (primary, evidence) in joined {
@@ -1205,6 +1276,7 @@ impl FunctionMap {
             data_segments,
             work: b.work,
             diagnostics: b.diagnostics,
+            managed: None,
         }
     }
 
@@ -1254,6 +1326,141 @@ impl FunctionMap {
         diagnostics.entries.append(&mut map.diagnostics.entries);
         map.diagnostics = diagnostics;
         Ok(map)
+    }
+
+    /// The map of the image in `file`, whatever it is: a managed image's
+    /// methods ([`of_managed`](Self::of_managed)), or a native image loaded
+    /// at its preferred base ([`PeImage::load`]) and mapped with its type
+    /// recovery ([`of_with_type_recovery`](Self::of_with_type_recovery)).
+    /// An error when the loader refuses the native image, or the metadata
+    /// reader the managed one.
+    pub fn of_file(file: &[u8]) -> Result<FunctionMap> {
+        if let Some(map) = Self::of_managed(file)? {
+            return Ok(map);
+        }
+        let image = PeImage::load(file)?;
+        let mut map = Self::of_with_type_recovery(&image);
+        let mut diagnostics = image.diagnostics().clone();
+        diagnostics.entries.append(&mut map.diagnostics.entries);
+        map.diagnostics = diagnostics;
+        Ok(map)
+    }
+
+    /// The map of a managed image — see the module doc's "A managed image":
+    /// `Ok(None)` when `file` is a native image (no COM descriptor), the
+    /// methods of its metadata otherwise, or the metadata reader's refusal.
+    /// Nothing native is read: the loader refuses a managed image, and its
+    /// only native code is the runtime's entry stub.
+    pub fn of_managed(file: &[u8]) -> std::result::Result<Option<FunctionMap>, ClrMetadataError> {
+        let Some(header) = crate::pe_clr::read_clr_header_typed(file)? else {
+            return Ok(None);
+        };
+        let image = header.read_metadata(file)?;
+        let (base, is_64_bit) = image_base_of(file)?;
+        // Every method with an RVA, by start; several rows naming one RVA
+        // (hostile, or a writer that shares bodies) give one function with
+        // the others as aliases, the lowest token primary.
+        let mut starts: BTreeMap<u32, Vec<ManagedStart>> = BTreeMap::new();
+        let mut without_rva = 0usize;
+        let mut native = 0usize;
+        let mut unreadable = 0usize;
+        let mut work: u64 = 0;
+        for (ty, method) in image.methods() {
+            work = work.saturating_add(1);
+            let Some(rva) = method.rva else {
+                without_rva += 1;
+                continue;
+            };
+            let code = if method.is_native() {
+                native += 1;
+                FunctionCode::Native
+            } else {
+                FunctionCode::Il
+            };
+            if matches!(method.il_body, Some(Err(_))) {
+                unreadable += 1;
+            }
+            let name = Name::ManagedMethod {
+                type_name: ty.full_name.clone(),
+                method: method.name.clone(),
+            };
+            // An unreadable header has no extent: nothing measured it.
+            let len = method.il().map(IlBody::len);
+            starts
+                .entry(rva)
+                .or_default()
+                .push((method.token, name, len, code));
+        }
+        let mut functions = Vec::with_capacity(starts.len());
+        for (start, mut rows) in starts {
+            rows.sort_by_key(|(token, _, _, _)| *token);
+            let extent = rows
+                .iter()
+                .filter_map(|(_, _, len, _)| *len)
+                .max()
+                .and_then(|len| start.checked_add(len))
+                .map(|end| start..end);
+            let evidence = rows
+                .iter()
+                .map(|(token, _, _, _)| Evidence::MethodDef { token: *token })
+                .collect();
+            // The primary row's code type: rows sharing a start with
+            // different code types are hostile, and the lowest token wins
+            // as it does for the name.
+            let code = rows.first().map_or(FunctionCode::Il, |row| row.3);
+            let mut names = rows.into_iter().map(|(_, name, _, _)| name);
+            let name = names.next().unwrap_or(Name::Synthetic);
+            functions.push(Function {
+                start,
+                extent,
+                fragments: Vec::new(),
+                name,
+                source: NameSource::ClrMetadata,
+                aliases: names.map(|n| (n, NameSource::ClrMetadata)).collect(),
+                evidence,
+                code,
+            });
+        }
+        let mut ranges: Vec<(u32, u32, u32)> = functions
+            .iter()
+            .enumerate()
+            .filter_map(|(index, f)| {
+                let extent = f.extent.as_ref()?;
+                Some((extent.start, extent.end, u32::try_from(index).ok()?))
+            })
+            .collect();
+        ranges.sort_unstable();
+        let methods = image.methods().count();
+        let mut diagnostics = image.diagnostics.clone();
+        diagnostics.push(Refusal::note(
+            "function map",
+            format!(
+                "a managed image (metadata {}): {} types, {methods} methods — {} functions at an RVA ({} IL bodies with the extent their method header states, {unreadable} IL bodies whose header could not be read and so without one, {native} native methods without one), {without_rva} methods without an RVA (abstract, P/Invoke, runtime-implemented) in `managed()` only; every function's `code` says IL or native; the native entry point is the runtime's stub, not the program. This map is the metadata's rows and nothing else: a mixed-mode image's native-only functions (CRT helpers, native exports, .pdata entries with no MethodDef row) are not here, because the loader refuses a managed image and the native tables are not read",
+                image.version,
+                image.types.len(),
+                functions.len(),
+                functions.iter().filter(|f| f.extent.is_some()).count(),
+            ),
+            diagnostics::MANAGED_FUNCTION_MAP,
+        ));
+        Ok(Some(FunctionMap {
+            base,
+            is_64_bit,
+            functions,
+            data: Vec::new(),
+            ranges,
+            data_segments: Vec::new(),
+            work,
+            diagnostics,
+            managed: Some(Box::new(image)),
+        }))
+    }
+
+    /// The metadata of a managed image, when this map is one
+    /// ([`of_managed`](Self::of_managed)): every type, method, field and
+    /// parameter, the methods without an RVA among them.
+    pub fn managed(&self) -> Option<&ManagedImage> {
+        self.managed.as_deref()
     }
 
     /// The base the image was mapped at; every RVA here is above it.
@@ -1401,6 +1608,31 @@ impl FunctionMap {
     }
 }
 
+/// One `MethodDef` row naming a start: its token, name, IL extent length and
+/// code type.
+type ManagedStart = (Token, Name, Option<u32>, FunctionCode);
+
+/// `ImageBase` and PE32+-ness of `file`, from its optional header — the
+/// base a managed image's RVAs are rendered against.
+fn image_base_of(file: &[u8]) -> std::result::Result<(u64, bool), ClrMetadataError> {
+    use object::read::pe::{ImageNtHeaders as _, ImageOptionalHeader as _, PeFile32, PeFile64};
+    let not_pe = |error: object::Error| {
+        ClrMetadataError::Header(crate::pe_provenance::PeProvenanceError::NtHeaders {
+            detail: error.to_string(),
+        })
+    };
+    match object::read::pe::optional_header_magic(file).map_err(not_pe)? {
+        pe::IMAGE_NT_OPTIONAL_HDR64_MAGIC => {
+            let parsed = PeFile64::parse(file).map_err(not_pe)?;
+            Ok((parsed.nt_headers().optional_header().image_base(), true))
+        }
+        _ => {
+            let parsed = PeFile32::parse(file).map_err(not_pe)?;
+            Ok((parsed.nt_headers().optional_header().image_base(), false))
+        }
+    }
+}
+
 /// The disjoint segments of `data` (sorted by start): at every point, the
 /// symbol with the greatest start among those whose extent covers it. A
 /// sweep over the sorted starts with a heap of the open symbols, keyed by
@@ -1470,6 +1702,7 @@ fn describe(evidence: &[Evidence]) -> String {
             Evidence::ExceptionHandler => "an exception handler".to_string(),
             Evidence::VtableSlot { .. } => "a vtable slot".to_string(),
             Evidence::ImportThunk { .. } => "an import thunk".to_string(),
+            Evidence::MethodDef { .. } => "a MethodDef row".to_string(),
         })
         .collect::<Vec<_>>()
         .join(", ")

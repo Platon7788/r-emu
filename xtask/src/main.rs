@@ -402,6 +402,16 @@ const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // unset elsewhere every comparison would skip and the gate would still
     // be green.
     ("RDEX_REQUIRE_FUNCTION_MAP_ORACLE", "1"),
+    // `rdex/tests/clr_metadata_test.rs` and `clr_metadata_host_oracle.rs`'s
+    // gate — wave 6, task 12 (managed images, the .NET metadata tables). Its
+    // references are the C# fixture's own source, compiled at test time by
+    // the Framework `csc.exe`, and `System.Reflection.Metadata` from the
+    // host's .NET shared framework, called by a helper `csc.exe` builds and
+    // `dotnet` runs, on the fixture and on every assembly the host ships under
+    // Framework64 v4.0.30319, Microsoft.NETCore.App and
+    // Microsoft.WindowsDesktop.App. Unset, a host without `csc.exe` or
+    // `dotnet` would skip every comparison and the gate would still be green.
+    ("RDEX_REQUIRE_CLR_ORACLE", "1"),
     ("REMU64_REQUIRE_MODE32", "1"),
     ("REMU64_REQUIRE_SSE42", "1"),
     ("REMU64_REQUIRE_AVX512F", "1"),
@@ -2583,6 +2593,13 @@ const DIGESTED_EXTENSIONS: &[&str] = &[
     // against, read at run time. A baseline rewritten mid-run is a step
     // whose result is about a different comparison than the one printed.
     "rev",
+    // `rdex/tests/clr_fixture/src/*.cs` (wave 6 task 12): the managed
+    // fixture and the host-reader helper, compiled at test time — the
+    // fixture's source is the first reference of `clr_metadata_test.rs`, so
+    // a source rewritten mid-run is a result about a different fixture.
+    // (The C/C++ fixtures' `.c`/`.cpp` are the same kind of input and are not
+    // digested yet; named in task 12's report as an open question.)
+    "cs",
 ];
 
 /// The inputs that decide the result and sit **outside** [`DIGESTED_ROOTS`], as

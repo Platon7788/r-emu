@@ -501,14 +501,29 @@ const PE_TABLE: [Row; 16] = [
     Row {
         id: 14,
         name: "COM_DESCRIPTOR",
-        readers: &[reader("src/pe_clr.rs", "read_clr_header")],
-        compared_by: &[oracle(
-            "tests/pe_provenance_host_oracle.rs",
-            "the_clr_header_equals_image_directory_entry_to_data_ex_on_a_managed_image",
-        )],
+        readers: &[
+            reader("src/pe_clr.rs", "read_clr_header"),
+            reader("src/clr_metadata.rs", "read_managed_image"),
+            reader("src/clr_metadata.rs", "ClrHeader::read_metadata"),
+            reader("src/clr_metadata.rs", "read_clr_metadata"),
+        ],
+        compared_by: &[
+            oracle(
+                "tests/pe_provenance_host_oracle.rs",
+                "the_clr_header_equals_image_directory_entry_to_data_ex_on_a_managed_image",
+            ),
+            oracle(
+                "tests/clr_metadata_host_oracle.rs",
+                "the_fixture_equals_the_hosts_reader_row_for_row",
+            ),
+            oracle(
+                "tests/clr_metadata_host_oracle.rs",
+                "every_shipped_managed_assembly_equals_the_hosts_reader_row_for_row",
+            ),
+        ],
         refusal: None,
         status: Status::Compared,
-        note: "two answers on purpose (wave 6 task 4, VectRE item 8): the reader reads the IMAGE_COR20_HEADER from the file — cb, runtime version, MetaData, Flags, the entry point, the six other directories — and the oracle compares every field with ImageDirectoryEntryToDataEx's bytes on the managed image the host mapped (mscorlib.dll), while PeImage::load still refuses a managed image by name (pe_image.rs check_not_managed, PE0006: the entry point is a stub for the runtime and the program is IL), and PeInspect::from_bytes no longer refuses it, so PeInspect::clr_header is how a consumer says .NET before trying to load. The directory is present in no sample image (0/9), which is why the row was refused-by-design with no presence count until a reader existed — the comparison runs on an off-sample image, mscorlib.dll, and the census denominator does not count it",
+        note: "two answers on purpose (wave 6 task 4, VectRE item 8): the reader reads the IMAGE_COR20_HEADER from the file — cb, runtime version, MetaData, Flags, the entry point, the six other directories — and the oracle compares every field with ImageDirectoryEntryToDataEx's bytes on the managed image the host mapped (mscorlib.dll), while PeImage::load still refuses a managed image by name (pe_image.rs check_not_managed, PE0006: the entry point is a stub for the runtime and the program is IL), and PeInspect::from_bytes no longer refuses it, so PeInspect::clr_header is how a consumer says .NET before trying to load. Since wave 6 task 12 (2026-09-22) the header has its second reader: clr_metadata.rs follows MetaData to the BSJB root and reads the streams, the row-count vector with every column width it implies, and the Module, TypeRef, TypeDef, Field, MethodDef (with the IL method header), Param, GenericParam, MemberRef, CustomAttribute, Assembly, AssemblyRef and NestedClass rows, every count under a MAX_CLR_* ceiling and every refusal a named ClrMetadataError (PE0100..PE0102); clr_metadata_host_oracle.rs compares every row, name, flag and blob and every table's row count, row size and offset with System.Reflection.Metadata on the C# fixture's four builds and on the host's 481 shipped managed assemblies, zero lines apart. The directory is present in no sample image (0/9), which is why the row was refused-by-design with no presence count until a reader existed — the comparison runs on an off-sample image, mscorlib.dll, and the census denominator does not count it",
     },
     ignored(15, "RESERVED", "reserved by the format, always zero"),
 ];

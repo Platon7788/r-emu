@@ -967,6 +967,63 @@ the map an answer came from. `read_pe_imports` / `read_pe_delay_imports`
 now refuse, by name, a descriptor chain past `MAX_IMPORT_DESCRIPTORS` and a
 directory past `MAX_IAT_SLOTS` slots.
 
+- **Managed images: the .NET metadata tables** (`rdex::clr_metadata`, wave 6
+  task 12 — for a sample that is IL, which the native readers see as one
+  stub). `read_managed_image(file) -> Result<Option<ManagedImage>,
+  ClrMetadataError>` (`Ok(None)`: a native image); `ClrHeader::read_metadata(file)`
+  if you already hold the header (`PeInspect::clr_header`); `read_clr_metadata(root)`
+  over the `BSJB` bytes alone (no IL headers, no entry point). A
+  `ManagedImage` has `types` — each `ManagedType { token, flags, namespace,
+  name, full_name, extends, enclosing, generic_params, fields, methods }`,
+  `full_name` in reflection's spelling (`Ns.Outer+Inner`, the arity suffix
+  kept: `` Box`2 ``) — and each `ManagedMethod { token, rva: Option<u32>,
+  impl_flags, flags, name, signature, il_body, params, generic_params }`,
+  `rva` `None` for an abstract, P/Invoke or runtime method, `il_body:
+  Option<Result<IlBody, IlBodyError>>` the IL method header (`code_size`,
+  `max_stack`, `local_var_sig`, …) for an IL body — **per method**: a body
+  whose header cannot be read (encrypted in place, an RVA outside the file)
+  is `Some(Err(IlBodyError::…))`, the method keeps its name, token and RVA,
+  and the image carries a `PE0105` (Degraded) counting such methods; one bad
+  body never costs the image its names (`ManagedMethod::il()` is the read
+  header or `None`); plus `type_refs`, `member_refs`, `custom_attributes` (parent,
+  constructor, value blob), `assembly`, `assembly_refs`, `module`,
+  `entry_point: Option<Token>` (`Main`) and every table's `rows`/`row_size`/
+  `offset`. Signatures and attribute values are **undecoded bytes** — names
+  and shapes, not semantics; no IL decoding. Refusals are named
+  (`ClrMetadataError::code()`: `PE0100` malformed, `PE0101` a `MAX_CLR_*`
+  ceiling, `PE0102` a limitation — Portable-PDB tables, EnC indirection
+  tables, `#JTD`) and nothing partial is returned; a coded index whose row
+  does not fit 24 bits is refused (`CodedIndexRowOutOfRange`), as
+  System.Reflection.Metadata refuses it, rather than masked into a real row. A name that is not UTF-8
+  (obfuscators) is read with U+FFFD as `System.Reflection.Metadata` reads it
+  and counted in `diagnostics` (`PE0104`). **For the function map**:
+  `FunctionMap::of_file(bytes)` takes any PE — a managed one becomes one
+  `Function` per method with an RVA (`Name::ManagedMethod { type_name,
+  method }`, rendered `Ns.Type::Method`, `NameSource::ClrMetadata`,
+  `Evidence::MethodDef { token }`, extent = the IL header and code, none for
+  a body that could not be read), with a `PE0103` note saying it is managed
+  and `map.managed()` holding every method, the bodiless ones too; a native
+  one is `PeImage::load` + `of_with_type_recovery` as before. **Every
+  `Function` now has `code: FunctionCode`** (additive): `Il` for a managed
+  IL method — its start is a method header, not an instruction — and
+  `Native` for everything else, a C++/CLI method whose code type is
+  `Native` included. **For VectRE's functions-audit**: disassemble only
+  `code == FunctionCode::Native`; an IL function's bytes decoded as x86 are
+  noise, and in a mixed-mode image the two kinds sit side by side.
+  **Named limitation for a mixed-mode (C++/CLI) image**: `of_file` maps it
+  from its metadata alone — one `Function` per `MethodDef` row — so its
+  native-only functions (CRT helpers, native exports, `.pdata` entries with
+  no `MethodDef` row) are in **no** map this crate builds; `PeImage::load`
+  refuses a managed image (`PE0006`), so the native tables are never read.
+  A consumer that needs that half must map the image itself today; the
+  `PE0103` note states the limitation on every managed map. Closing it is a
+  follow-up task (let `of_file` union the two maps for an image whose CLR
+  header is not `ILONLY`, which needs the loader to map a managed image). **Measured** against
+  `System.Reflection.Metadata` row for row (`tests/clr_metadata_host_oracle.rs`,
+  `RDEX_REQUIRE_CLR_ORACLE`): the fixture's builds and 481 managed assemblies
+  this host ships, zero lines apart. `PeImage::load` still refuses a
+  managed image (`PE0006`) — route one here instead.
+
 **What changed for you outside type recovery** (one behaviour change, in
 `PeSymbolizer`): `load_pdb_symbols` now looks for the PDB beside the
 **module** as well as at the RSDS path and in the current directory. It is

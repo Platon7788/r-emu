@@ -239,32 +239,62 @@ impl<'a> FileView<'a> {
         self.file.get(offset..offset.checked_add(len)?)
     }
 
+    /// The section an RVA belongs to, and its offset into it: the first
+    /// section whose `VirtualSize` **or** raw bytes — whichever reaches
+    /// further — cover it. **One rule, one place** (wave 6 task 12 fix
+    /// round 2): [`file_range_of_rva`](Self::file_range_of_rva) and
+    /// [`section_virtual_end`](Self::section_virtual_end) must answer for
+    /// the same section, or a body's bytes come from one section and its
+    /// bound from another, which one overlapping section header in the
+    /// table is enough to arrange.
+    fn section_of(&self, rva: u32) -> Option<(&SectionRange, u32)> {
+        self.sections.iter().find_map(|section| {
+            let delta = rva.checked_sub(section.rva)?;
+            (delta < section.virtual_size.max(section.raw_size)).then_some((section, delta))
+        })
+    }
+
+    /// The RVA one past the `VirtualSize` of the section
+    /// [`section_of`](Self::section_of) gives `rva`, or `None` when no
+    /// section holds it **or** the RVA is past that section's
+    /// `VirtualSize` (in the raw bytes a larger `SizeOfRawData` adds).
+    /// That is `System.Reflection.Metadata`'s `GetSectionData` rule, which
+    /// the managed-image reader holds IL bodies to (wave 6 task 12 fix
+    /// 1b) — with one deliberate difference, measured and named in
+    /// `tests/clr_metadata_host_oracle.rs`: a section whose `VirtualSize`
+    /// is **0** occupies its raw data here, as the Windows loader and
+    /// `PeImage::load` read it, where SRM finds no section at all and
+    /// answers that the image has no metadata.
+    pub fn section_virtual_end(&self, rva: u32) -> Option<u32> {
+        let (section, delta) = self.section_of(rva)?;
+        let size = if section.virtual_size == 0 {
+            section.raw_size
+        } else {
+            section.virtual_size
+        };
+        (delta < size).then(|| section.rva.saturating_add(size))
+    }
+
     /// The file offset an RVA maps to, and how many bytes the file holds
     /// from there to the end of the region (headers or section) it is in.
     pub fn file_range_of_rva(&self, rva: u32) -> Option<(usize, usize)> {
         if rva < self.size_of_headers {
             let offset = rva as usize;
             let end = (self.size_of_headers as usize).min(self.file.len());
-            return (offset < end).then_some((offset, end - offset));
+            return (offset < end).then(|| (offset, end - offset));
         }
-        for section in &self.sections {
-            let Some(delta) = rva.checked_sub(section.rva) else {
-                continue;
-            };
-            if delta >= section.virtual_size.max(section.raw_size) {
-                continue;
-            }
-            if delta >= section.raw_size {
-                // Inside the section virtually, past what the file holds
-                // for it: the loader's zero fill, which the file does not
-                // contain.
-                return None;
-            }
-            let offset = section.raw_offset.checked_add(delta)? as usize;
-            let end = (section.raw_end()? as usize).min(self.file.len());
-            return (offset < end).then_some((offset, end - offset));
+        let (section, delta) = self.section_of(rva)?;
+        if delta >= section.raw_size {
+            // Inside the section virtually, past what the file holds for
+            // it: the loader's zero fill, which the file does not contain.
+            return None;
         }
-        None
+        let offset = section.raw_offset.checked_add(delta)? as usize;
+        let end = (section.raw_end()? as usize).min(self.file.len());
+        // `then`, not `then_some`: a raw offset past the file makes
+        // `end - offset` negative, and it must wait for the test (wave 6
+        // task 12, found by the metadata mutation test).
+        (offset < end).then(|| (offset, end - offset))
     }
 
     /// The file offset where the last byte of section data ends: the

@@ -104,6 +104,12 @@
 //! | `PE0093` | `function-map-summary` | Note | what the function map found: functions with and without a measured extent, and why the second kind has none on this image (x86: no `.pdata`), names per source, data symbols, fragments joined (wave 6 task 11) |
 //! | `PE0094` | `function-map-fragment-unjoined` | Degraded | a `RUNTIME_FUNCTION` whose `UNW_FLAG_CHAININFO` chain or `RUNTIME_FUNCTION_INDIRECT` target could not be resolved (`chain_parent`'s refusal quoted): the function map lists it as a function of its own rather than guess its primary (wave 6 task 11) |
 //! | `PE0095` | `function-map-vtable-name-ambiguous` | Note | functions that sit in the vtables of classes none of which is a base of the others (a shared `_purecall`, an identical-code-folded body): not named after any one vtable; counted once per map (wave 6 task 11) |
+//! | `PE0100` | `clr-metadata-malformed` | Refused | [`ClrMetadataError`] — the metadata a managed image's CLR header points at is not what ECMA-335 II.24 lays out: no `BSJB` root, a stream outside the metadata, a row count whose tables overrun the table stream, a heap offset or coded-index tag no row can have, a member list that is not ascending, a `NestedClass` row naming a type that is not there, a coded index whose row does not fit a token's 24 bits — `clr_metadata::read_managed_image` names which, and nothing is returned (wave 6 task 12) |
+//! | `PE0101` | `clr-metadata-ceiling` | Refused | [`ClrMetadataError`] — a count the metadata declares above its `MAX_CLR_*` ceiling in [`crate::limits`]: streams, the version string, rows per table or in all, a name's length, the heap bytes one read copies, a nesting chain (or a cycle); the refusal names the constant and the number (wave 6 task 12) |
+//! | `PE0102` | `clr-metadata-unsupported` | Refused | [`ClrMetadataError`] — a **limitation of this reader**, not corruption: a table number ECMA-335 does not define for a type-system image (the Portable PDB tables), the edit-and-continue indirection tables (`FieldPtr`, `MethodPtr`, `ParamPtr`, `EventPtr`, `PropertyPtr`) with rows, a `#JTD` stream (every index four bytes wide); named, never read as if it were not there (wave 6 task 12) |
+//! | `PE0103` | `managed-function-map` | Note | `FunctionMap::of_file` read a managed image: its functions are the `MethodDef` rows — an IL method at its body's RVA with the header-and-code extent its method header states, a native (`MethodImplAttributes.Native`) method at its RVA with no extent — and a method with no RVA (abstract, P/Invoke, runtime-implemented) is in `FunctionMap::managed` only; the entry names the counts and that the native entry stub is not the program (wave 6 task 12) |
+//! | `PE0104` | `clr-name-not-utf8` | Note | a `#Strings` name that is not UTF-8 was read with each invalid sequence replaced by U+FFFD — what `System.Reflection.Metadata`'s `GetString` answers — and the entry counts them, so a name that is not the file's bytes is never passed off as one (wave 6 task 12) |
+//! | `PE0105` | `clr-il-body-unreadable` | Degraded | IL method headers that could not be read (`clr_metadata::IlBodyError`: outside the file, neither tiny nor fat, a local signature that is not a `StandAloneSig`, code past the section — a body encrypted in place reads so): the entry counts them and names the first; each such method keeps its name, token and RVA, and has no body and no function-map extent — the rest of the image is read (wave 6 task 12 fix round 1) |
 //!
 //! The table is in code order and the registry is asserted to be in the
 //! same order, so each task's range is appended rather than interleaved:
@@ -149,6 +155,7 @@
 //! reader's siblings have one — the `anyhow` wrapper beside it. Never a
 //! second implementation, never a string the enum cannot say.
 //!
+//! [`ClrMetadataError`]: crate::clr_metadata::ClrMetadataError
 //! [`PeLoadError`]: crate::pe_image::PeLoadError
 //! [`PeLoadError::DirectoryPastImage`]: crate::pe_image::PeLoadError::DirectoryPastImage
 //! [`PeLoadError::MalformedRelocations`]: crate::pe_image::PeLoadError::MalformedRelocations
@@ -623,6 +630,21 @@ pub const FUNCTION_MAP_SUMMARY: &str = "PE0093";
 pub const FUNCTION_MAP_FRAGMENT_UNJOINED: &str = "PE0094";
 /// `PE0095`.
 pub const FUNCTION_MAP_VTABLE_NAME_AMBIGUOUS: &str = "PE0095";
+// Wave 6 task 12 (managed images, the .NET metadata tables):
+// `PE0100`..`PE0109`, reserved for it by the wave's controller (task 11b
+// holds `PE0110`..`PE0119`).
+/// `PE0100`.
+pub const CLR_METADATA_MALFORMED: &str = "PE0100";
+/// `PE0101`.
+pub const CLR_METADATA_CEILING: &str = "PE0101";
+/// `PE0102`.
+pub const CLR_METADATA_UNSUPPORTED: &str = "PE0102";
+/// `PE0103`.
+pub const MANAGED_FUNCTION_MAP: &str = "PE0103";
+/// `PE0104`.
+pub const CLR_NAME_NOT_UTF8: &str = "PE0104";
+/// `PE0105`.
+pub const CLR_IL_BODY_UNREADABLE: &str = "PE0105";
 
 /// The `PE0xxx` table, in code order — the module doc's table as data, so a
 /// test can hold the two to each other and a consumer can list what a code
@@ -974,6 +996,37 @@ pub const REGISTRY: &[CodeEntry] = &[
         name: "function-map-vtable-name-ambiguous",
         severities: &[Severity::Note],
     },
+    // Wave 6 task 12 (PE0100..PE0109).
+    CodeEntry {
+        code: CLR_METADATA_MALFORMED,
+        name: "clr-metadata-malformed",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: CLR_METADATA_CEILING,
+        name: "clr-metadata-ceiling",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: CLR_METADATA_UNSUPPORTED,
+        name: "clr-metadata-unsupported",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: MANAGED_FUNCTION_MAP,
+        name: "managed-function-map",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: CLR_NAME_NOT_UTF8,
+        name: "clr-name-not-utf8",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: CLR_IL_BODY_UNREADABLE,
+        name: "clr-il-body-unreadable",
+        severities: &[Severity::Degraded],
+    },
 ];
 
 /// The first code of the range reserved for wave 6 task 10.
@@ -989,7 +1042,7 @@ mod tests {
     /// wave B: codes are never renumbered and each task of the wave was
     /// given a range (`PE0020..PE0029` task 5, `PE0030..PE0039` task 3,
     /// `PE0040..` task 6, `PE0050..` task 7, `PE0060..` task 6b, `PE0070..`
-    /// task 8, `PE0090..` task 11) so that
+    /// task 8, `PE0090..` task 11, `PE0100..` task 12) so that
     /// parallel work does not
     /// collide on "the next free number"; the table lists what is issued.
     #[test]
@@ -1040,6 +1093,11 @@ mod tests {
         assert_eq!(known_code("PE0002"), Some("PE0002"));
         assert_eq!(known_code("PE1013"), Some("PE1013"));
         assert_eq!(known_code("PE0099"), None);
+        assert_eq!(
+            known_code("PE0106"),
+            None,
+            "task 12 issued PE0100..PE0105 only"
+        );
         assert_eq!(known_code("PE2001"), None, "reserved, not yet issued");
     }
 

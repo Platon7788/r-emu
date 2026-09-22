@@ -809,7 +809,10 @@ const POPULATION_FLOOR: usize = 185;
 /// **70** since task 11 (2026-09-22: `function_map_test`,
 /// `function_map_host_oracle`), measured 67 over `ce453bc`; the merged
 /// gate over H1 printed 70, and the floor is that printout.
-const BINARY_FLOOR: usize = 70;
+/// **73** since task 12 (2026-09-22: `clr_metadata_test`,
+/// `clr_metadata_host_oracle`, `clr_metadata_memory`), from the merged
+/// gate's printout over FAR — measured, not added.
+const BINARY_FLOOR: usize = 73;
 
 /// The ceiling on registered APIs that **no** counted test binary calls.
 ///
@@ -1174,6 +1177,11 @@ fn every_strict_gate_reads_its_own_variable_name() {
     // `function_map_host_oracle.rs`), the gate of the symbol map without a
     // PDB measured against the PDBs of the host's own DLLs, the compiled
     // fixtures' full PDBs and the host's loaded copies of three modules.
+    // **Thirty-one since wave 6 task 12 (2026-09-22, measured 31 on its tree
+    // over 30):** `RDEX_REQUIRE_CLR_ORACLE` (a `const` in
+    // `clr_fixture/mod.rs`, read by `clr_metadata_test.rs` and
+    // `clr_metadata_host_oracle.rs`), the gate of the .NET metadata reader
+    // held to the C# fixture's source and to System.Reflection.Metadata.
     let mut summary: Vec<String> = found
         .iter()
         .map(|(name, files)| {
@@ -1190,8 +1198,8 @@ fn every_strict_gate_reads_its_own_variable_name() {
     ));
     assert_eq!(
         found.len(),
-        30,
-        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 30. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
+        31,
+        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 31. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
 {}",
         found.len(),
         summary.join("\n")

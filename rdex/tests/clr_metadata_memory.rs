@@ -1,0 +1,271 @@
+//! What one metadata row costs the .NET metadata reader in memory — wave 6
+//! task 12, fix round 1 (review M1).
+//!
+//! `MAX_CLR_TOTAL_ROWS` bounds the rows a read walks; this measures what a
+//! row walked **holds**: a synthetic root of `ROWS` rows of one table the
+//! reader walks is read under a counting global allocator, and the heap at
+//! the read's peak (beyond the input's own bytes, allocated before) is
+//! divided by the rows. Every row's names point at one short name, so the
+//! figure is the struct and bookkeeping a row costs, not the names' bytes —
+//! those are bounded apart, by `MAX_CLR_HEAP_BYTES_COPIED`.
+//!
+//! The figures are printed (`cargo test -p rdex --test clr_metadata_memory
+//! -- --nocapture`), quoted in `MAX_CLR_TOTAL_ROWS`'s doc, and each held
+//! under [`BYTES_PER_ROW_CAP`], so a change that makes a row dearer is red
+//! here rather than a surprise at the ceiling. No `csc.exe` is needed: the
+//! roots are built by `clr_fixture::Synthetic`.
+
+mod clr_fixture;
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use clr_fixture::Synthetic;
+use rdex::clr_metadata::{read_clr_metadata, table};
+
+/// Counts the bytes currently allocated, and the most since [`peak_of`]
+/// began.
+struct Counting;
+
+static CURRENT: AtomicUsize = AtomicUsize::new(0);
+static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+// SAFETY: every call is forwarded to `System` unchanged; the counters only
+// observe the sizes.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: forwarded as received.
+        let p = unsafe { System.alloc(layout) };
+        if !p.is_null() {
+            let now = CURRENT.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
+            PEAK.fetch_max(now, Ordering::Relaxed);
+        }
+        p
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: forwarded as received.
+        unsafe { System.dealloc(ptr, layout) };
+        CURRENT.fetch_sub(layout.size(), Ordering::Relaxed);
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        // SAFETY: forwarded as received.
+        let p = unsafe { System.realloc(ptr, layout, new_size) };
+        if !p.is_null() {
+            if new_size >= layout.size() {
+                let grow = new_size - layout.size();
+                let now = CURRENT.fetch_add(grow, Ordering::Relaxed) + grow;
+                PEAK.fetch_max(now, Ordering::Relaxed);
+            } else {
+                CURRENT.fetch_sub(layout.size() - new_size, Ordering::Relaxed);
+            }
+        }
+        p
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+/// The bytes allocated at the peak of `f`, above what was allocated when it
+/// started.
+fn peak_of<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    let start = CURRENT.load(Ordering::Relaxed);
+    PEAK.store(start, Ordering::Relaxed);
+    let out = f();
+    (out, PEAK.load(Ordering::Relaxed) - start)
+}
+
+/// Rows per measurement: below 2^16, so every simple index stays two
+/// bytes and the rows below are laid out by hand.
+const ROWS: u32 = 60_000;
+
+/// What the dearest table's row holds at the read's peak, measured
+/// 2026-09-22 on this host: `TypeDef`, 243 bytes. **The one place this
+/// number is written** (fix round 2, re-review N4): the test asserts the
+/// measurement equals it and `MAX_CLR_TOTAL_ROWS`'s doc quotes this test's
+/// printout, so the figure cannot drift out of a comment.
+const DEAREST_ROW_BYTES: usize = 243;
+
+/// The most bytes one row may hold at the read's peak: the dearest
+/// measured plus about a third, so an ordinary change in a row's shape is
+/// not a failure and a tenfold one is.
+const BYTES_PER_ROW_CAP: usize = DEAREST_ROW_BYTES + 77;
+
+fn u16s(values: &[u16]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+/// One `Module` row (every column two bytes) and one `TypeDef` row named
+/// `T` whose field and method lists start at 1.
+fn module_and_type() -> Vec<u8> {
+    let mut data = vec![0; 10];
+    data.extend_from_slice(&0u32.to_le_bytes());
+    data.extend_from_slice(&u16s(&[1, 0, 0, 1, 1]));
+    data
+}
+
+/// A root of `rows` rows of `measured`, each `row` (bytes), after `before`
+/// (the rows of the tables numbered below it) and before `after`.
+fn root(tables: &[(u8, u32)], before: Vec<u8>, row: &[u8], rows: u32, after: Vec<u8>) -> Vec<u8> {
+    let mut data = before;
+    for _ in 0..rows {
+        data.extend_from_slice(row);
+    }
+    data.extend_from_slice(&after);
+    Synthetic {
+        rows: tables.to_vec(),
+        heap_sizes: 0,
+        extra: None,
+        table_data: data,
+        strings: b"\0T\0\0".to_vec(),
+        blob: vec![0, 0, 0, 0],
+    }
+    .root()
+}
+
+#[test]
+fn a_walked_row_holds_a_bounded_number_of_bytes() {
+    use table as t;
+    let n = ROWS;
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "TypeDef",
+            // `Extends` (TypeDefOrRef, two tag bits) is four bytes at 2^14
+            // TypeDef rows and more.
+            root(
+                &[(t::MODULE, 1), (t::TYPE_DEF, n)],
+                vec![0; 10],
+                &[0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0],
+                n,
+                Vec::new(),
+            ),
+        ),
+        (
+            "TypeRef",
+            // `ResolutionScope` is four bytes at 2^14 rows and more.
+            root(
+                &[(t::MODULE, 1), (t::TYPE_REF, n)],
+                vec![0; 10],
+                &[0, 0, 0, 0, 1, 0, 1, 0],
+                n,
+                Vec::new(),
+            ),
+        ),
+        (
+            "Field",
+            root(
+                &[(t::MODULE, 1), (t::TYPE_DEF, 1), (t::FIELD, n)],
+                module_and_type(),
+                &u16s(&[0, 1, 0]),
+                n,
+                Vec::new(),
+            ),
+        ),
+        (
+            "MethodDef",
+            root(
+                &[(t::MODULE, 1), (t::TYPE_DEF, 1), (t::METHOD_DEF, n)],
+                module_and_type(),
+                &[0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0],
+                n,
+                Vec::new(),
+            ),
+        ),
+        (
+            "Param",
+            root(
+                &[
+                    (t::MODULE, 1),
+                    (t::TYPE_DEF, 1),
+                    (t::METHOD_DEF, 1),
+                    (t::PARAM, n),
+                ],
+                {
+                    let mut data = module_and_type();
+                    data.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0]);
+                    data
+                },
+                &u16s(&[0, 1, 1]),
+                n,
+                Vec::new(),
+            ),
+        ),
+        (
+            "MemberRef",
+            root(
+                &[(t::MODULE, 1), (t::MEMBER_REF, n)],
+                vec![0; 10],
+                &u16s(&[0, 1, 0]),
+                n,
+                Vec::new(),
+            ),
+        ),
+        (
+            "CustomAttribute",
+            // Parent: the nil MethodDef (tag 0); Type: the nil MethodDef
+            // (tag 2 of CustomAttributeType).
+            root(
+                &[(t::MODULE, 1), (t::CUSTOM_ATTRIBUTE, n)],
+                vec![0; 10],
+                &u16s(&[0, 2, 0]),
+                n,
+                Vec::new(),
+            ),
+        ),
+        (
+            "GenericParam",
+            // Owner: TypeDef row 1 (tag 0 of TypeOrMethodDef).
+            root(
+                &[(t::MODULE, 1), (t::TYPE_DEF, 1), (t::GENERIC_PARAM, n)],
+                module_and_type(),
+                &u16s(&[0, 0, 2, 1]),
+                n,
+                Vec::new(),
+            ),
+        ),
+        (
+            "AssemblyRef",
+            root(
+                &[(t::MODULE, 1), (t::ASSEMBLY_REF, n)],
+                vec![0; 10],
+                &u16s(&[1, 0, 0, 0, 0, 0, 0, 1, 0, 0]),
+                n,
+                Vec::new(),
+            ),
+        ),
+    ];
+    let mut worst = (0usize, "");
+    let mut lines = Vec::new();
+    for (name, bytes) in &cases {
+        let (image, peak) = peak_of(|| read_clr_metadata(bytes));
+        let image = image.unwrap_or_else(|error| panic!("{name}: {error}"));
+        let rows: u64 = image.tables.iter().map(|t| u64::from(t.rows)).sum();
+        assert!(rows >= u64::from(n), "{name}: {rows} rows read");
+        drop(image);
+        let per_row = peak / n as usize;
+        lines.push(format!("{name} {per_row}"));
+        if per_row > worst.0 {
+            worst = (per_row, name);
+        }
+        assert!(
+            per_row <= BYTES_PER_ROW_CAP,
+            "{name}: {per_row} bytes a row at the read's peak, above the cap of {BYTES_PER_ROW_CAP}"
+        );
+    }
+    assert_eq!(
+        (worst.0, worst.1),
+        (DEAREST_ROW_BYTES, "TypeDef"),
+        "the dearest row measures {} bytes in {}, and DEAREST_ROW_BYTES (which MAX_CLR_TOTAL_ROWS's doc quotes) says {DEAREST_ROW_BYTES} in TypeDef. Re-take the measurement into both places, or say why a row grew",
+        worst.0,
+        worst.1
+    );
+    let at_ceiling = worst.0 as u64 * rdex::limits::MAX_CLR_TOTAL_ROWS;
+    eprintln!(
+        "bytes a row holds at the read's peak ({n} rows of one table each): {}; the dearest, {} at {} bytes, times MAX_CLR_TOTAL_ROWS ({}) is {} MiB",
+        lines.join(", "),
+        worst.1,
+        worst.0,
+        rdex::limits::MAX_CLR_TOTAL_ROWS,
+        at_ceiling >> 20
+    );
+}

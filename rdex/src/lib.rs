@@ -52,6 +52,7 @@ pub mod winapi;
 pub mod zero_fill;
 // Wave 6 task 4: provenance and identity (kept together, after the
 // alphabetical list, so the hunk is one).
+pub mod clr_metadata;
 pub mod pe_clr;
 pub mod pe_dvrt;
 mod pe_file;
@@ -166,6 +167,11 @@ pub use winapi::{ApiCall, ApiHandler, TebLayout, WinEnvState, WindowsEnvironment
 pub use zero_fill::ZeroPageFiller;
 // Wave 6 task 4: provenance and identity.
 pub use pe_clr::{ClrHeader, read_clr_header, read_clr_header_typed};
+// Wave 6 task 12: managed images, the .NET metadata tables.
+pub use clr_metadata::{
+    ClrMetadataError, ManagedImage, ManagedMethod, ManagedType, read_clr_metadata,
+    read_managed_image,
+};
 pub use pe_dvrt::{
     DvrtFixup, DvrtKind, DvrtPage, DynamicRelocation, DynamicRelocationTable,
     read_dynamic_relocation_table, read_dynamic_relocation_table_typed,
@@ -246,7 +252,7 @@ pub use pointer_tables::{
     pointer_tables, pointer_tables_from_memory,
 };
 // Wave 6 task 11: the symbol map without a PDB.
-pub use function_map::{DataSymbol, Function, FunctionMap, NameSource};
+pub use function_map::{DataSymbol, Function, FunctionCode, FunctionMap, NameSource};
 pub use symbolizer::SymbolSource;
 
 use anyhow::Result;

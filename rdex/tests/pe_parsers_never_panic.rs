@@ -362,6 +362,19 @@ fn exercise(file: &[u8]) -> String {
             outcome.push_str("lenient:err ");
         }
     }
+    // Wave 6 task 12: the CLR header and the metadata reader behind it
+    // (a mutated COM descriptor slot points them anywhere), and the function
+    // map's managed branch. The managed fixture's own mutation test is
+    // `clr_metadata_test.rs::random_mutations_of_the_metadata_never_panic`.
+    match rdex::clr_metadata::read_managed_image(file) {
+        Ok(Some(_)) => outcome.push_str("managed:ok "),
+        Ok(None) => {}
+        Err(error) => {
+            let _ = error.to_string();
+            outcome.push_str("managed:err ");
+        }
+    }
+    let _ = rdex::function_map::FunctionMap::of_managed(file);
     outcome
 }
 
