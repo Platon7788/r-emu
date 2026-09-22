@@ -15,7 +15,7 @@ use super::{
 };
 use crate::diagnostics::{self, Diagnostics, Refusal, Severity};
 use crate::limits::{
-    MAX_HIERARCHY_PATH_DEPTH, MAX_RTTI_CANDIDATES, MAX_RTTI_CLASSES, MAX_RTTI_DIAGNOSTICS_PER_CODE,
+    MAX_HIERARCHY_PATH_DEPTH, MAX_RTTI_CLASSES, MAX_RTTI_DIAGNOSTICS_PER_CODE,
     MAX_RTTI_NAME_LENGTH, MAX_RTTI_SLOTS_PER_IMAGE, MAX_RTTI_VTABLES, MAX_VTABLE_SLOTS,
 };
 use crate::pe_exception::{PeRuntimeFunction, lookup_runtime_function};
@@ -88,6 +88,11 @@ pub(crate) struct Module<'a> {
     pub exports: HashMap<String, u64>,
     /// Named imports, in descriptor order.
     pub imports: Vec<ImportSlot>,
+    /// Why the import directory was refused by
+    /// [`crate::pe_imports::read_pe_imports`], when it was — an empty
+    /// `imports` then means "refused", not "none" (wave 6 task 11 fix
+    /// round 1, I4).
+    pub imports_refused: Option<String>,
     /// `(section, rva, length)` ranges a dump did not hold, read as zero.
     pub missing: Vec<(String, u32, u32)>,
     /// `file` or `memory`, for the summary.
@@ -157,13 +162,20 @@ impl<'a> Module<'a> {
             functions_refused,
             exports,
             imports: Vec::new(),
+            imports_refused: None,
             missing: Vec::new(),
             source: "file",
             rich_verified: crate::pe_rich::read_rich_header(image.image())
                 .is_some_and(|rich| rich.checksum_ok),
         };
         module.functions.sort_by_key(|f| f.begin);
-        module.imports = read_imports(&module, image.data_directory(1));
+        let (imports, refused) = import_slots(
+            image.base(),
+            crate::pe_imports::read_pe_imports(image),
+            |va| module.read_ptr(va),
+        );
+        module.imports = imports;
+        module.imports_refused = refused;
         Ok(module)
     }
 
@@ -264,9 +276,6 @@ impl<'a> Module<'a> {
                     .collect()
             })
             .unwrap_or_default();
-        let import_directory = crate::pe_image::directory_slot(memory, base, &headers, 1)
-            .ok()
-            .flatten();
         let mut module = Module {
             base,
             is_64,
@@ -276,6 +285,7 @@ impl<'a> Module<'a> {
             functions_refused,
             exports,
             imports: Vec::new(),
+            imports_refused: None,
             missing,
             source: "memory",
             rich_verified: {
@@ -287,7 +297,19 @@ impl<'a> Module<'a> {
             },
         };
         module.functions.sort_by_key(|f| f.begin);
-        module.imports = read_imports(&module, import_directory);
+        // The one import reader, over the module's pages read as an image;
+        // each slot's value is what the memory holds (a dump's bound
+        // address).
+        let listed = crate::pe_image::PeImage::from_mapped_memory(memory, base)
+            .and_then(|image| crate::pe_imports::read_pe_imports(&image));
+        let width = module.width();
+        let (imports, refused) = import_slots(base, listed, |va| {
+            let mut word = [0u8; 8];
+            memory.read(va, &mut word[..width]).ok()?;
+            Some(u64::from_le_bytes(word))
+        });
+        module.imports = imports;
+        module.imports_refused = refused;
         Ok(module)
     }
 
@@ -561,71 +583,40 @@ fn should_scan(characteristics: u32, raw_size: u32, options: &RecoverOptions) ->
     readable && initialised && !discardable && (!code || options.scan_code_sections)
 }
 
-/// The named imports with their IAT slots: one walk over the descriptors
-/// for both doors, reading INT names and IAT values through the module
-/// view. Ordinal imports are skipped (they have no name to match a
-/// `__cxxabiv1` vtable by). Bounded by [`MAX_RTTI_CANDIDATES`] entries.
-fn read_imports(module: &Module<'_>, directory: Option<(u32, u32)>) -> Vec<ImportSlot> {
-    let mut out = Vec::new();
-    let Some((directory_rva, _)) = directory else {
-        return out;
+/// The named imports with their IAT slots and what each slot holds, from
+/// [`crate::pe_imports::read_pe_imports`] — the crate's one import reader,
+/// with its ceilings (`MAX_IMPORT_DESCRIPTORS`, `MAX_IAT_SLOTS` counted
+/// over every slot, ordinal ones included) and its named refusals. Until
+/// wave 6 task 11 fix round 1 (I4) type recovery walked the directory
+/// itself: ordinal slots uncounted, the chain cut silently at 4,096
+/// descriptors. Ordinal imports are listed by the reader and skipped here
+/// (they have no name to match a `__cxxabiv1` vtable by). A refusal is
+/// returned as its sentence, for the scan summary.
+fn import_slots(
+    base: u64,
+    listed: anyhow::Result<Vec<crate::pe_imports::PeImport>>,
+    value_at: impl Fn(u64) -> Option<u64>,
+) -> (Vec<ImportSlot>, Option<String>) {
+    let list = match listed {
+        Ok(list) => list,
+        Err(error) => return (Vec::new(), Some(format!("{error:#}"))),
     };
-    if directory_rva == 0 {
-        return out;
-    }
-    let width = module.width() as u64;
-    let mut descriptor = module.base + u64::from(directory_rva);
-    let mut descriptors = 0usize;
-    while let Some(lookup_rva) = module.read_u32(descriptor) {
-        let name_rva = module.read_u32(descriptor + 12).unwrap_or(0);
-        let iat_rva = module.read_u32(descriptor + 16).unwrap_or(0);
-        if lookup_rva == 0 && name_rva == 0 && iat_rva == 0 {
-            break;
-        }
-        descriptors += 1;
-        if descriptors > 4096 {
-            break;
-        }
-        descriptor += 20;
-        if name_rva == 0 || iat_rva == 0 {
+    let mut out = Vec::new();
+    for import in list {
+        let crate::pe_imports::ImportName::Named(name) = import.name else {
             continue;
-        }
-        let library = module
-            .read_name(module.base + u64::from(name_rva))
-            .unwrap_or_default();
-        let lookup = if lookup_rva != 0 { lookup_rva } else { iat_rva };
-        let mut index = 0u64;
-        loop {
-            let entry_va = module.base + u64::from(lookup) + index * width;
-            let Some(entry) = module.read_ptr(entry_va) else {
-                break;
-            };
-            if entry == 0 {
-                break;
-            }
-            let ordinal_bit = if module.is_64 { 1u64 << 63 } else { 1u64 << 31 };
-            let slot_va = module.base + u64::from(iat_rva) + index * width;
-            index += 1;
-            if out.len() >= MAX_RTTI_CANDIDATES {
-                return out;
-            }
-            if entry & ordinal_bit != 0 {
-                continue;
-            }
-            let hint_name = module.base + (entry & 0x7FFF_FFFF);
-            let Ok(name) = module.read_name(hint_name + 2) else {
-                continue;
-            };
-            let value = module.read_ptr(slot_va).unwrap_or(0);
-            out.push(ImportSlot {
-                library: library.clone(),
-                name,
-                slot_va,
-                value,
-            });
-        }
+        };
+        let Some(slot_va) = base.checked_add(u64::from(import.iat_rva)) else {
+            continue;
+        };
+        out.push(ImportSlot {
+            library: import.library,
+            name,
+            slot_va,
+            value: value_at(slot_va).unwrap_or(0),
+        });
     }
-    out
+    (out, None)
 }
 
 // ===========================================================================
@@ -865,6 +856,16 @@ pub(crate) fn recover(
             format!("section {section}"),
             format!(
                 "RVA {rva:#x}+{len:#x} of section `{section}` is not in the memory: read as zero, so nothing in it was found"
+            ),
+        );
+    }
+    if let Some(why) = &module.imports_refused {
+        sink.degraded(
+            diagnostics::RTTI_SCAN_SUMMARY,
+            "import directory",
+            "import directory",
+            format!(
+                "the import directory was refused by read_pe_imports, so no Itanium typeinfo is resolved through an import: {why}"
             ),
         );
     }

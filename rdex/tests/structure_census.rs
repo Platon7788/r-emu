@@ -59,11 +59,13 @@
 //! # What the compared rows do and do not prove
 //!
 //! `compared` is a statement about the *reader named in the row*, over the
-//! images or dumps the named oracle happens to use. `EXPORT` is `compared`
-//! through the symbolizer's parse of guest memory
-//! (`pe_symbolizer.rs::parse_export_table`), while `pe_exports.rs::read_pe_exports`
-//! — a second reader of the same directory — has only fixture tests. The row
-//! lists both and the note says which one the oracle stands behind. Likewise a
+//! images or dumps the named oracle happens to use. `EXPORT` was `compared`
+//! through the symbolizer's own parse of guest memory
+//! (`pe_symbolizer.rs::parse_export_table`) while `pe_exports.rs::read_pe_exports`
+//! — a second reader of the same directory — had only fixture tests; since
+//! wave 6 task 11 the symbolizer has no reader of its own (it reads through
+//! `pe_exports` and `pe_imports`, GW-1), and the row lists the readers that
+//! remain and the note says which one each oracle stands behind. Likewise a
 //! `*_oracle.rs` test that reads a directory only to *derive an exclusion* is
 //! not a reader in `rdex`, and such a row says `ignored` with the note saying
 //! what the oracle does with it. `LOAD_CONFIG` was that shape until hardening
@@ -236,7 +238,6 @@ const PE_TABLE: [Row; 16] = [
         readers: &[
             reader("src/pe_exports.rs", "read_pe_exports"),
             reader("src/pe_exports.rs", "read_pe_exports_from_memory"),
-            reader("src/pe_symbolizer.rs", "parse_export_table"),
         ],
         compared_by: &[
             oracle(
@@ -266,22 +267,19 @@ const PE_TABLE: [Row; 16] = [
         ],
         refusal: None,
         status: Status::Compared,
-        note: "the first two oracles stand behind parse_export_table (guest memory, against GetProcAddress); the third (hardening wave 5, task 7) holds read_pe_exports_from_memory to read_pe_exports entry for entry on the same four DLLs. Since task 8 (2026-09-18) both readers are one core over an RvaSource by the loader's rule, and the loader-parity oracle compares that core with GetProcAddress by ordinal and by name over every DLL the host loads from System32 and SysWOW64 (400 each, bounded) and RDEX_PE_CORPUS at both bitnesses — 76,000 ordinals and 70,000 names on 2026-09-18, Engine.dll's 13,780 among them — and the two backings with each other over the same corpus",
+        note: "the first two oracles stand behind the symbolizer's reading of guest memory against GetProcAddress — through PeImage::from_mapped_memory and read_pe_exports since wave 6 task 11 (2026-09-22; before, a private parse_export_table with no ceiling on NumberOfNames and a u32 add of Base that wrapped, GW-1 / PS-1); the third (hardening wave 5, task 7) holds read_pe_exports_from_memory to read_pe_exports entry for entry on the same four DLLs. Since task 8 (2026-09-18) both readers are one core over an RvaSource by the loader's rule, and the loader-parity oracle compares that core with GetProcAddress by ordinal and by name over every DLL the host loads from System32 and SysWOW64 (400 each, bounded) and RDEX_PE_CORPUS at both bitnesses — 76,000 ordinals and 70,000 names on 2026-09-18, Engine.dll's 13,780 among them — and the two backings with each other over the same corpus",
     },
     Row {
         id: 1,
         name: "IMPORT",
-        readers: &[
-            reader("src/pe_imports.rs", "read_pe_imports"),
-            reader("src/pe_symbolizer.rs", "parse_import_table"),
-        ],
+        readers: &[reader("src/pe_imports.rs", "read_pe_imports")],
         compared_by: &[oracle(
             "tests/pe_process_host_oracle.rs",
             "binding_the_imports_changes_exactly_the_import_address_table",
         )],
         refusal: None,
         status: Status::Compared,
-        note: "presence counted by RVA (data_directory_rva): Windows ignores this directory's size; the oracle stands behind read_pe_imports, and pe_symbolizer_host_oracle.rs says why parse_import_table is not compared",
+        note: "presence counted by RVA (data_directory_rva): Windows ignores this directory's size; the oracle stands behind read_pe_imports, which since wave 6 task 11 (2026-09-22) is also the symbolizer's and type recovery's only import reader (the symbolizer's private parse_import_table, bounded by nothing, is gone — GW-1; type recovery's own walk, which counted no ordinal slot and cut the chain at 4,096 descriptors in silence, is gone — fix round 1, I4) and holds the chain to MAX_IMPORT_DESCRIPTORS and the directory's slots to MAX_IAT_SLOTS, each refused by name",
     },
     Row {
         id: 2,
@@ -847,7 +845,7 @@ const STREAM_TABLE: [Row; 22] = [
 /// sample with it; every directory they declare is one the census already
 /// classifies (measured: `pe_ignored` stayed 0).
 /// classifies, so `pe_ignored` stayed 0.
-const PE_ORACLES: [(&str, &str); 14] = [
+const PE_ORACLES: [(&str, &str); 15] = [
     ("tests/pe_image_host_oracle.rs", "REFERENCE_MODULES"),
     ("tests/pe_process_host_oracle.rs", "REFERENCE_MODULES"),
     ("tests/pe_symbolizer_host_oracle.rs", "MODULES"),
@@ -879,6 +877,12 @@ const PE_ORACLES: [(&str, &str); 14] = [
     // which is off-sample and not in this list: the census counts the
     // directories of the images the jump-table leg holds to `.pdata`.
     ("tests/pointer_tables_host_oracle.rs", "DLL_FLOORS"),
+    // Wave 6 task 11 (the symbol map without a PDB): the System32 modules
+    // whose PDB this host's store holds — six already sampled, plus
+    // `kernelbase.dll` and `user32.dll`, which joined the sample with it.
+    // Its `WOW64_MODULES` are `SysWOW64` twins and, like the other
+    // oracles', are not sampled.
+    ("tests/function_map_host_oracle.rs", "REFERENCE_MODULES"),
 ];
 
 /// The images the PE half counts presence over: the union of the module lists
@@ -968,6 +972,16 @@ const PE_SAMPLE: &[(&str, &str)] = &[
     (
         "C:\\Windows\\System32\\mfc140u.dll",
         "tests/rtti_host_oracle.rs",
+    ),
+    // Wave 6 task 11: the two images of the function-map oracle the sample
+    // did not already carry.
+    (
+        "C:\\Windows\\System32\\kernelbase.dll",
+        "tests/function_map_host_oracle.rs",
+    ),
+    (
+        "C:\\Windows\\System32\\user32.dll",
+        "tests/function_map_host_oracle.rs",
     ),
 ];
 

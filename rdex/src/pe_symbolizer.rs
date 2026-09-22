@@ -4,25 +4,69 @@
 //! analyzes a module's symbols only when an address lands inside it, because a
 //! Windows process has hundreds of modules and a trace touches a handful.
 //!
-//! Two kinds of symbol, and the difference decides what an answer means.
-//! Exports and imports are **point** symbols — an address and a name — so an
-//! address a few instructions into a function matches none of them. Function
-//! *extents* come only from a PDB, which is why
-//! [`ResolvedSymbol::offset`](crate::symbolizer::ResolvedSymbol) is measured
-//! from the module base rather than from a function whenever no name was
-//! found. Built without the `pdb-symbols` feature the range side stays empty
-//! and every answer is module+offset; `RangeBuckets::add_range` below carries
-//! the argument for why that is a fact about PDBs rather than an accident of
-//! the feature split.
+//! # Three sources, one order
+//!
+//! 1. **A PDB**, when the module's `RSDS` record names one this host has
+//!    (`pdb-symbols` feature): procedure records with their extents, public
+//!    and data symbols. A PDB name always wins.
+//! 2. **The module's own tables**, assembled by
+//!    [`FunctionMap`](crate::function_map::FunctionMap) (wave 6 task 11):
+//!    function extents from `.pdata`, starts from the entry point, the TLS
+//!    callbacks, the Guard CF and SafeSEH tables, the scope and C++ EH
+//!    funclets, the exports, the import thunks and the RTTI vtables — with
+//!    `sub_<VA>` for a function no table names — and data symbols (vtables,
+//!    RTTI objects, IAT slots, the Guard tables, the TLS and load-config
+//!    structures). This is what answers for the owner's usual case, a
+//!    sample or a release build with no PDB: an address a few instructions
+//!    into a function now resolves to the function, with its offset. When a
+//!    PDB is loaded but has no procedure record for the function (a public
+//!    PDB's static function), the map's extent is used and the PDB's public
+//!    name at the function's start, if there is one, still wins.
+//! 3. **The import directory**: the value each IAT slot of the module holds
+//!    — an address in *another* module — named by the import, for when that
+//!    other module's own tables say nothing.
+//!
+//! [`SymbolInfo::source`](crate::symbolizer::SymbolInfo::source) says which
+//! answered, so a consumer never mistakes an assembled name for a recorded
+//! one; an address no source claims resolves to the module and an offset
+//! from its base ([`SymbolSource::Module`]).
+//!
+//! # One reader per table
+//!
+//! The module is read out of guest memory once, as a
+//! [`PeImage`](crate::pe_image::PeImage) ([`PeImage::from_mapped_memory`]),
+//! and every table is read through the crate's one reader for it, with that
+//! reader's ceilings and refusals — `pe_exports` for the export directory
+//! (the ordinal `Base` held to `u16`, `MAX_EXPORT_ENTRIES`), `pe_imports`
+//! for the import directory (`MAX_IMPORT_DESCRIPTORS`, `MAX_IAT_SLOTS`).
+//! Until wave 6 task 11 this module walked both directories itself, with
+//! no ceiling on either and a `u32` add of `Base` to the index that a
+//! debug build panicked on and a release build wrapped to `#0` (GW-1,
+//! PS-1). A module whose pages cannot be loaded as an image (headers the
+//! dump did not capture, a managed image) still has its exports read,
+//! from memory, by the same export reader.
+//!
+//! # What the first touch of a module costs
+//!
+//! Reading the module as an image copies its `SizeOfImage` bytes out of
+//! guest memory and the loader maps them once more — at most twice
+//! [`crate::limits::MAX_IMAGE_SIZE`] per module touched, held for the
+//! symbolizer's life with the map built from it (fix round 1, M8). Type
+//! recovery runs once over it for the vtable-slot names; its refusal is a
+//! named `PE0091` on the map, never a silent loss of those names.
 
 use std::collections::HashMap;
 #[cfg(feature = "pdb-symbols")]
 use std::path::Path;
 
+use crate::function_map::{FunctionMap, IndexedHit, NameSource, import_spelling};
 use crate::pe_debug::read_codeview_from_memory;
-use crate::pe_image::{MappedHeaders, directory_slot, mapped_headers};
+use crate::pe_exports::{PeExport, PeExportTarget, read_pe_exports, read_pe_exports_from_memory};
+use crate::pe_image::PeImage;
+use crate::pe_imports::read_pe_imports;
 use crate::process_trait::ProcessTrait;
-use crate::symbolizer::{ResolvedSymbol, SymbolInfo, Symbolizer};
+use crate::symbolizer::{ResolvedSymbol, SymbolInfo, SymbolSource, Symbolizer};
+#[cfg(feature = "pdb-symbols")]
 use anyhow::{Result, anyhow};
 #[cfg(feature = "pdb-symbols")]
 use pdb::FallibleIterator;
@@ -64,12 +108,9 @@ struct RangeBuckets {
 }
 
 impl RangeBuckets {
-    /// Only the PDB path adds ranges, which is a fact about what this
-    /// symbolizer can do without a `.pdb` rather than an accident of the
-    /// feature split: exports and imports are *point* symbols, and a procedure's
-    /// extent — where a function ends — is something only the PDB carries.
-    /// Built without `pdb-symbols`, `find_symbol_with_offset` therefore finds
-    /// nothing and `resolve_address` falls back to module+offset.
+    /// Only the PDB path adds ranges here: a PDB procedure record states
+    /// its own extent. The function map's extents (from `.pdata`) are held
+    /// by the map itself, per module, and consulted after these.
     #[cfg(feature = "pdb-symbols")]
     fn add_range(&mut self, range: SymbolRange) {
         // Add this range to all buckets it overlaps
@@ -106,13 +147,37 @@ impl RangeBuckets {
     }
 }
 
+/// A module's function map with the [`SymbolInfo`] of every function and
+/// data symbol built once, so an answer can borrow it.
+#[derive(Debug)]
+struct ModuleMap {
+    map: FunctionMap,
+    functions: Vec<SymbolInfo>,
+    data: Vec<SymbolInfo>,
+    /// For every chained fragment placed **below** its primary, by the
+    /// fragment's begin RVA: the symbol an address in it answers —
+    /// `<primary's name>$chunk_<fragment VA>`, so that no two addresses
+    /// answer the same name and offset (see [`ResolvedSymbol::offset`]).
+    /// Built once the PDB (if any) is read, so the primary's name is the
+    /// one that wins.
+    chunks: HashMap<u32, SymbolInfo>,
+}
+
 /// A symbolizer that resolves symbols from PE files loaded in a minidump
 pub struct PeSymbolizer {
     module_ranges: Vec<ModuleRange>, // sorted by start address for binary search
-    symbol_cache: SymbolCache,       // Point symbols (exports, imports, data)
+    /// PDB publics and data symbols, by address.
+    pdb_points: SymbolCache,
+    /// The import directory's IAT values, and a module's exports when its
+    /// function map could not be built; by address.
+    points: SymbolCache,
     pdb_info_cache: HashMap<u64, Option<PdbInfo>>, // base_address -> PdbInfo
-    procedure_buckets: RangeBuckets, // Function/procedure ranges
-    forwarders: ForwarderCache,      // Exports that live in another module
+    procedure_buckets: RangeBuckets,               // PDB procedure ranges
+    forwarders: ForwarderCache,                    // Exports that live in another module
+    /// Each analysed module's function map, by base.
+    maps: HashMap<u64, ModuleMap>,
+    /// Why a module's function map could not be built, by base.
+    map_errors: HashMap<u64, String>,
 }
 
 type SymbolCache = HashMap<u64, SymbolInfo>;
@@ -131,85 +196,46 @@ impl Symbolizer for PeSymbolizer {
         memory: &dyn MemoryTrait,
         address: u64,
     ) -> Option<ResolvedSymbol<'_>> {
-        // Use binary search to find the module containing this address
-        let module_idx = self.module_ranges.binary_search_by(|range| {
-            if address < range.start {
-                std::cmp::Ordering::Greater
-            } else if address >= range.end {
-                std::cmp::Ordering::Less
-            } else {
-                std::cmp::Ordering::Equal
-            }
-        });
+        let module_idx = self.module_index(address);
 
-        if let Ok(idx) = module_idx {
-            let module = &mut self.module_ranges[idx];
-
-            if !module.analyzed {
-                let _res = analyze_module(
-                    &mut self.symbol_cache,
-                    &mut self.pdb_info_cache,
-                    &mut self.procedure_buckets,
-                    &mut self.forwarders,
-                    &module.name,
-                    module.path.as_deref(),
-                    module.base_address,
-                    memory,
-                );
-            }
-            module.analyzed = true;
+        if let Some(idx) = module_idx
+            && !self.module_ranges[idx].analyzed
+        {
+            let module = self.module_ranges[idx].clone();
+            self.analyze_module(
+                &module.name,
+                module.path.as_deref(),
+                module.base_address,
+                memory,
+            );
+            self.module_ranges[idx].analyzed = true;
         }
 
-        // Try to resolve with exact symbol first
-        if let Some(resolved) = self.resolve_symbol_with_offset(address) {
+        if let Some(resolved) = self.lookup(address, module_idx) {
             return Some(resolved);
         }
 
         // Fallback to module + offset if we found a module
-        if let Ok(idx) = module_idx {
-            let module = &self.module_ranges[idx];
-            let offset = address - module.base_address;
-
-            return Some(ResolvedSymbol {
-                symbol: &module.symbol,
-                offset,
-            });
-        }
-
-        None
+        let module = &self.module_ranges[module_idx?];
+        Some(ResolvedSymbol {
+            symbol: &module.symbol,
+            offset: address - module.base_address,
+        })
     }
-}
-
-fn read_cstring(memory: &dyn MemoryTrait, mut address: u64) -> Result<String> {
-    let mut result = Vec::new();
-    loop {
-        let mut byte = 0;
-        memory.read(address, std::slice::from_mut(&mut byte))?;
-        if byte == 0 {
-            break;
-        }
-        result.push(byte);
-        address += 1;
-        if result.len() > 1024 {
-            return Err(anyhow!("String too long"));
-        }
-    }
-    Ok(String::from_utf8_lossy(&result).to_string())
 }
 
 impl PeSymbolizer {
     /// Build a symbolizer over `process`'s module list.
     ///
     /// Only the module *ranges* are read here, sorted by start address; the
-    /// per-module export and PDB analysis is deferred until an address
-    /// actually falls inside one, because a Windows process has well over a
-    /// hundred modules and a trace usually touches two.
+    /// per-module analysis is deferred until an address actually falls
+    /// inside one, because a Windows process has well over a hundred
+    /// modules and a trace usually touches two.
     ///
     /// Takes `process` by value: the module list is copied out and the process
     /// is not retained, so a symbolizer can outlive the loader it was built
     /// from.
     pub fn new<P: ProcessTrait>(process: P) -> Self {
-        // Pre-populate module ranges cache sorted by start address
         let mut module_ranges: Vec<ModuleRange> = process
             .list_modules()
             .into_iter()
@@ -223,14 +249,11 @@ impl PeSymbolizer {
 
                 ModuleRange {
                     start: module.base_address,
-                    end: module.base_address + module.size,
+                    end: module.base_address.saturating_add(module.size),
                     name: filename.clone(),
                     base_address: module.base_address,
                     analyzed: false,
-                    symbol: SymbolInfo {
-                        name: None,
-                        module: filename,
-                    },
+                    symbol: SymbolInfo::new(None, filename, SymbolSource::Module),
                     path: module.path.clone(),
                 }
             })
@@ -241,11 +264,29 @@ impl PeSymbolizer {
 
         Self {
             module_ranges,
-            symbol_cache: HashMap::new(),
+            pdb_points: HashMap::new(),
+            points: HashMap::new(),
             pdb_info_cache: HashMap::new(),
             procedure_buckets: RangeBuckets::default(),
             forwarders: HashMap::new(),
+            maps: HashMap::new(),
+            map_errors: HashMap::new(),
         }
+    }
+
+    /// The index of the module whose range holds `address`.
+    fn module_index(&self, address: u64) -> Option<usize> {
+        self.module_ranges
+            .binary_search_by(|range| {
+                if address < range.start {
+                    std::cmp::Ordering::Greater
+                } else if address >= range.end {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .ok()
     }
 
     /// Where a forwarded export of the module based at `base_address` really
@@ -270,27 +311,92 @@ impl PeSymbolizer {
             .map(String::as_str)
     }
 
+    /// The function map of the module based at `base_address`, once an
+    /// address in it has been resolved — `None` before that, and when the
+    /// map could not be built ([`map_error`](Self::map_error) says why).
+    pub fn function_map(&self, base_address: u64) -> Option<&FunctionMap> {
+        self.maps.get(&base_address).map(|m| &m.map)
+    }
+
+    /// Why the module based at `base_address` has no function map: its
+    /// pages could not be loaded as an image (headers the dump did not
+    /// capture, a managed image, a relocation it cannot undo). `None` when
+    /// it has one or has not been analysed.
+    pub fn map_error(&self, base_address: u64) -> Option<&str> {
+        self.map_errors.get(&base_address).map(String::as_str)
+    }
+
     /// Look `address` up in what has **already** been analyzed, without
     /// touching guest memory.
     ///
     /// The difference from
     /// [`resolve_address`](crate::symbolizer::Symbolizer::resolve_address) is
     /// that this cannot analyze a module on demand — it needs no `&mut self`
-    /// and no memory to read exports from — so it answers `None` for an
-    /// address in a module nothing has visited yet. Use it when the caller
-    /// only wants an answer that is free, and the trait method when the
-    /// answer matters.
+    /// and no memory to read — so it answers `None` for an address in a
+    /// module nothing has visited yet. Use it when the caller only wants an
+    /// answer that is free, and the trait method when the answer matters.
     ///
-    /// Range symbols are tried before point symbols, so a hit inside a
-    /// PDB-known function beats an export that happens to start elsewhere.
+    /// The order is the module doc's: a PDB procedure, a PDB symbol at
+    /// exactly this address, the module's function map (a PDB name at the
+    /// function's start still wins over the map's), an import's IAT value.
+    /// No module fallback: `None` when none of them claims the address.
     pub fn resolve_symbol_with_offset(&self, address: u64) -> Option<ResolvedSymbol<'_>> {
+        self.lookup(address, self.module_index(address))
+    }
+
+    fn lookup(&self, address: u64, module_idx: Option<usize>) -> Option<ResolvedSymbol<'_>> {
         if let Some(symbol) = self.procedure_buckets.find_symbol_with_offset(address) {
-            Some(symbol)
-        } else {
-            self.symbol_cache
-                .get(&address)
-                .map(|symbol| ResolvedSymbol { symbol, offset: 0 })
+            return Some(symbol);
         }
+        if let Some(symbol) = self.pdb_points.get(&address) {
+            return Some(ResolvedSymbol { symbol, offset: 0 });
+        }
+        if let Some(idx) = module_idx {
+            let base = self.module_ranges[idx].base_address;
+            if let Some(module) = self.maps.get(&base)
+                && let Some(rva) = address
+                    .checked_sub(base)
+                    .and_then(|rva| u32::try_from(rva).ok())
+                && let Some(hit) = module.map.lookup_indexed(rva)
+            {
+                // `start` names the symbol (a PDB public there still wins);
+                // `from` is what the offset is measured from — the start,
+                // or a chained fragment's own begin when the fragment lies
+                // below its primary (fix round 1, I1: `address - start`
+                // underflowed there). Both RVAs are below `SizeOfImage`,
+                // and `rva` is `address - base`, so the adds and the
+                // subtraction are checked rather than assumed.
+                let (start, from, own) = match hit {
+                    IndexedHit::Function { index, from } => (
+                        module.map.functions()[index].start,
+                        from,
+                        &module.functions[index],
+                    ),
+                    IndexedHit::Data(index) => {
+                        let start = module.map.data()[index].start;
+                        (start, start, &module.data[index])
+                    }
+                };
+                let named_at = base.checked_add(u64::from(start));
+                let symbol = match module.chunks.get(&from) {
+                    // A fragment below its primary: its own symbol, whose
+                    // offset is from the fragment's begin.
+                    Some(chunk) if from != start => chunk,
+                    _ => named_at
+                        .and_then(|va| self.pdb_points.get(&va))
+                        .unwrap_or(own),
+                };
+                if let Some(offset) = rva.checked_sub(from) {
+                    return Some(ResolvedSymbol {
+                        symbol,
+                        offset: u64::from(offset),
+                    });
+                }
+            }
+        }
+        self.points
+            .get(&address)
+            .map(|symbol| ResolvedSymbol { symbol, offset: 0 })
     }
 
     /// The [`PdbInfo`] found in the module at `base_address`, if that module
@@ -303,298 +409,213 @@ impl PeSymbolizer {
     pub fn get_pdb_info(&self, base_address: u64) -> Option<&PdbInfo> {
         self.pdb_info_cache.get(&base_address)?.as_ref()
     }
-}
 
-#[allow(clippy::too_many_arguments)]
-/// `procedure_buckets` is written only by the PDB path, so without
-/// `pdb-symbols` it is threaded through and never filled. The parameter stays
-/// in the signature rather than being gated away, because the caller holds one
-/// either way and a feature that changes a function's arity makes every call
-/// site carry the split too.
-#[cfg_attr(not(feature = "pdb-symbols"), allow(unused_variables))]
-fn analyze_module(
-    cache: &mut SymbolCache,
-    pdb_cache: &mut HashMap<u64, Option<PdbInfo>>,
-    procedure_buckets: &mut RangeBuckets,
-    forwarders: &mut ForwarderCache,
-    module_name: &str,
-    module_path: Option<&str>,
-    base_address: u64,
-    memory: &dyn MemoryTrait,
-) -> Result<()> {
-    // The headers: the crate's one PE header walk over guest memory
-    // (`pe_image::mapped_headers`, hardening wave 5 task 7 — this used to be
-    // a third copy of it). This symbolizer reads 64-bit images only: its
-    // import walk reads 8-byte thunks.
-    let headers = mapped_headers(memory, base_address)?;
-    if !headers.is_64_bit {
-        return Err(anyhow!("Not PE_64BIT"));
-    }
-
-    // Parse import table
-    if let Some((import_dir, _)) = get_data_directory(memory, base_address, &headers, 1)? {
-        parse_import_table(
-            cache,
-            memory,
-            base_address + import_dir as u64,
-            base_address,
-        )?;
-    }
-
-    // Parse export table
-    if let Some((export_dir, export_size)) = get_data_directory(memory, base_address, &headers, 0)?
-    {
-        parse_export_table(
-            cache,
-            forwarders,
-            memory,
-            export_dir,
-            export_size,
-            base_address,
-            module_name,
-        )?;
-    }
-
-    // The debug directory (data directory entry 6), through the one reader
-    // the crate has for it, asked for CodeView only: the first `RSDS` record
-    // is the PDB key, and an unrelated entry the public reader would refuse
-    // the directory over (a payload over the cap, a page the dump did not
-    // capture) is never read here.
-    let pdb_info = read_codeview_from_memory(memory, base_address)?;
-
-    // Attempt to load symbols from PDB file if available.
-    //
-    // Without the `pdb-symbols` feature this module still resolves exports and
-    // imports; what is lost is reading a `.pdb` beside the binary. The debug
-    // directory is still parsed either way, so `PdbInfo` — the GUID, age and
-    // filename a caller needs to *fetch* a PDB — is available regardless, and
-    // only the reading of one is gated.
-    #[cfg(feature = "pdb-symbols")]
-    if let Some(ref pdb_info) = pdb_info {
-        let _ = load_pdb_symbols(
-            cache,
-            procedure_buckets,
-            module_name,
-            module_path,
-            &pdb_info.filename,
-            base_address,
-        );
-    }
-
-    pdb_cache.insert(base_address, pdb_info);
-
-    Ok(())
-}
-
-/// Data directory `index` as `(virtual_address, size)`, or `None` when the
-/// image has no such directory — a slot the header does not declare, or one
-/// with a zero half.
-///
-/// The size is returned as well as the address because the export directory's
-/// *extent* is load-bearing: an `AddressOfFunctions` entry pointing inside
-/// `[virtual_address, virtual_address + size)` is a forwarder string rather
-/// than code, and that range is the only way to tell. This used to discard the
-/// size, which is why every forwarded export was recorded as a function at the
-/// address of its own name string — see
-/// `rdex/tests/pe_symbolizer_host_oracle.rs`.
-fn get_data_directory(
-    memory: &dyn MemoryTrait,
-    base_address: u64,
-    headers: &MappedHeaders,
-    index: usize,
-) -> Result<Option<(u32, u32)>> {
-    Ok(directory_slot(memory, base_address, headers, index)?
-        .filter(|&(virtual_address, size)| virtual_address != 0 && size != 0))
-}
-
-fn parse_import_table(
-    cache: &mut SymbolCache,
-    memory: &dyn MemoryTrait,
-    import_table_address: u64,
-    base_address: u64,
-) -> Result<()> {
-    let mut offset = 0;
-    loop {
-        let descriptor_address = import_table_address + offset;
-
-        let import_lookup_table = memory.read_u32(descriptor_address)?;
-        let time_date_stamp = memory.read_u32(descriptor_address + 4)?;
-        let forwarder_chain = memory.read_u32(descriptor_address + 8)?;
-        let name_rva = memory.read_u32(descriptor_address + 12)?;
-        let import_address_table = memory.read_u32(descriptor_address + 16)?;
-
-        if import_lookup_table == 0
-            && time_date_stamp == 0
-            && forwarder_chain == 0
-            && name_rva == 0
-            && import_address_table == 0
-        {
-            break;
+    /// Read everything the module at `base_address` says about itself —
+    /// see the module doc. Nothing here fails the resolution: what cannot
+    /// be read is left out (and, for the function map, said by
+    /// [`map_error`](Self::map_error) or the map's own diagnostics).
+    #[cfg_attr(not(feature = "pdb-symbols"), allow(unused_variables))]
+    fn analyze_module(
+        &mut self,
+        module_name: &str,
+        module_path: Option<&str>,
+        base_address: u64,
+        memory: &dyn MemoryTrait,
+    ) {
+        match PeImage::from_mapped_memory(memory, base_address) {
+            Ok(image) => self.analyze_image(module_name, &image),
+            Err(error) => {
+                self.map_errors.insert(base_address, format!("{error:#}"));
+                // The exports alone, through the same reader over memory.
+                if let Ok(exports) = read_pe_exports_from_memory(memory, base_address) {
+                    self.record_exports(module_name, base_address, &exports, true);
+                }
+            }
         }
 
-        if name_rva != 0 {
-            let dll_name = read_cstring(memory, base_address + name_rva as u64)?;
+        // The debug directory (data directory entry 6), through the one reader
+        // the crate has for it, asked for CodeView only: the first `RSDS` record
+        // is the PDB key, and an unrelated entry the public reader would refuse
+        // the directory over (a payload over the cap, a page the dump did not
+        // capture) is never read here.
+        let pdb_info = read_codeview_from_memory(memory, base_address).unwrap_or(None);
 
-            let lookup_table_address = base_address + import_lookup_table as u64;
-            let iat_address = base_address + import_address_table as u64;
-
-            parse_import_address_table(
-                cache,
-                memory,
-                lookup_table_address,
-                iat_address,
+        // Without the `pdb-symbols` feature this module still resolves from
+        // its own tables; what is lost is reading a `.pdb` beside the binary.
+        // The debug directory is still parsed either way, so `PdbInfo` — the
+        // GUID, age and filename a caller needs to *fetch* a PDB — is
+        // available regardless, and only the reading of one is gated.
+        #[cfg(feature = "pdb-symbols")]
+        if let Some(ref pdb_info) = pdb_info {
+            let _ = load_pdb_symbols(
+                &mut self.pdb_points,
+                &mut self.procedure_buckets,
+                module_name,
+                module_path,
+                &pdb_info.filename,
                 base_address,
-                &dll_name,
-            )?;
+            );
         }
 
-        offset += 20;
+        self.pdb_info_cache.insert(base_address, pdb_info);
+        self.name_chunks_below(base_address);
     }
-    Ok(())
-}
 
-fn parse_import_address_table(
-    cache: &mut SymbolCache,
-    memory: &dyn MemoryTrait,
-    lookup_table_address: u64,
-    iat_address: u64,
-    base_address: u64,
-    dll_name: &str,
-) -> Result<()> {
-    let mut offset = 0;
-    loop {
-        let lookup_entry = memory.read_u64(lookup_table_address + offset)?;
-        if lookup_entry == 0 {
-            break;
+    /// The symbols of the chained fragments placed below their primary in
+    /// the module at `base` — after the PDB, so a PDB name at the primary's
+    /// start is the one the chunk carries.
+    fn name_chunks_below(&mut self, base: u64) {
+        let Some(module) = self.maps.get(&base) else {
+            return;
+        };
+        let mut chunks = HashMap::new();
+        for (index, function) in module.map.functions().iter().enumerate() {
+            for fragment in function
+                .fragments
+                .iter()
+                .filter(|f| f.start < function.start)
+            {
+                let primary = base
+                    .checked_add(u64::from(function.start))
+                    .and_then(|va| self.pdb_points.get(&va))
+                    .unwrap_or(&module.functions[index]);
+                let chunk_va = base.saturating_add(u64::from(fragment.start));
+                let name = primary
+                    .name
+                    .as_ref()
+                    .map(|name| format!("{name}$chunk_{chunk_va:X}"));
+                chunks.insert(
+                    fragment.start,
+                    SymbolInfo::new(name, primary.module.clone(), primary.source),
+                );
+            }
+        }
+        if let Some(module) = self.maps.get_mut(&base) {
+            module.chunks = chunks;
+        }
+    }
+
+    /// The function map, the forwarders and the IAT values of `image`.
+    fn analyze_image(&mut self, module_name: &str, image: &PeImage) {
+        let base = image.base();
+        let map = FunctionMap::of_with_type_recovery(image);
+        let functions = map
+            .functions()
+            .iter()
+            .map(|function| {
+                let mut names = function.names_at(base).into_iter();
+                SymbolInfo::new(
+                    names.next(),
+                    module_name.to_string(),
+                    SymbolSource::Image(function.source),
+                )
+                .with_aliases(names.collect())
+            })
+            .collect();
+        let data = map
+            .data()
+            .iter()
+            .map(|symbol| {
+                SymbolInfo::new(
+                    Some(symbol.name.clone()),
+                    module_name.to_string(),
+                    SymbolSource::Image(symbol.source),
+                )
+            })
+            .collect();
+        self.maps.insert(
+            base,
+            ModuleMap {
+                map,
+                functions,
+                data,
+                chunks: HashMap::new(),
+            },
+        );
+
+        // Forwarders, through the one export reader (the map read the
+        // addresses; a refusal is in its diagnostics).
+        if let Ok(exports) = read_pe_exports(image) {
+            self.record_exports(module_name, base, &exports, false);
         }
 
-        let symbol_name = if (lookup_entry & 0x8000000000000000) != 0 {
-            let ordinal = lookup_entry & 0xFFFF;
-            format!("#{}", ordinal)
-        } else {
-            let name_table_rva = lookup_entry & 0x7FFFFFFF;
-            let hint_name_address = base_address + name_table_rva;
-            read_cstring(memory, hint_name_address + 2)?
-        };
-
-        let iat_entry_address = iat_address + offset;
-        let function_address = memory.read_u64(iat_entry_address)?;
-        let symbol = SymbolInfo {
-            name: Some(symbol_name),
-            module: dll_name.to_string(),
-        };
-        cache.insert(function_address, symbol);
-
-        offset += 8;
+        // Each IAT slot's value — an address in another module — named by
+        // the import, through the one import reader.
+        if let Ok(imports) = read_pe_imports(image) {
+            let width = if image.is_64_bit() { 8 } else { 4 };
+            for import in imports {
+                let at = import.iat_rva as usize;
+                let Some(bytes) = at
+                    .checked_add(width)
+                    .and_then(|end| image.image().get(at..end))
+                else {
+                    continue;
+                };
+                let mut word = [0u8; 8];
+                word[..width].copy_from_slice(bytes);
+                let value = u64::from_le_bytes(word);
+                if value == 0 {
+                    continue;
+                }
+                let name = import_spelling(&import.library, &import.name);
+                self.points.insert(
+                    value,
+                    SymbolInfo::new(
+                        Some(name),
+                        import.library.clone(),
+                        SymbolSource::Image(NameSource::ImportDirectory),
+                    ),
+                );
+            }
+        }
     }
-    Ok(())
-}
 
-/// Read the export directory into `cache` (address to name) and `forwarders`
-/// (name to `"MODULE.Symbol"`).
-///
-/// # The three parallel arrays
-///
-/// `AddressOfNames` is sorted by string and `AddressOfNameOrdinals` runs
-/// parallel to it, holding the index into `AddressOfFunctions` for each name.
-/// `AddressOfFunctions` is indexed by *ordinal minus `Base`*, never by name
-/// position. Indexing it by name position is right for entry zero and wrong
-/// afterwards, which is exactly the mistake a one-export fixture cannot see;
-/// `rdex/tests/pe_symbolizer_host_oracle.rs` compares thousands of real
-/// exports against this host's own `GetProcAddress` instead.
-///
-/// # Forwarders
-///
-/// A function RVA inside the export directory itself is not code. It is the
-/// string `"NTDLL.RtlAllocateHeap"`, and the loader resolves the export in
-/// that other module. Most of `kernel32`'s export table is this shape. Such an
-/// entry is recorded in `forwarders` and **not** in `cache`: putting it in
-/// `cache` would name a run of ASCII as a function, which is wrong in the way
-/// that looks right — the name is real, the address is real, and nothing ever
-/// executes there.
-fn parse_export_table(
-    cache: &mut SymbolCache,
-    forwarders: &mut ForwarderCache,
-    memory: &dyn MemoryTrait,
-    export_directory_rva: u32,
-    export_directory_size: u32,
-    base_address: u64,
-    module_name: &str,
-) -> Result<()> {
-    let export_table_address = base_address + export_directory_rva as u64;
-    let forwarded =
-        export_directory_rva as u64..export_directory_rva as u64 + export_directory_size as u64;
-
-    let base_ordinal = memory.read_u32(export_table_address + 16)?;
-    let number_of_functions = memory.read_u32(export_table_address + 20)?;
-    let number_of_names = memory.read_u32(export_table_address + 24)?;
-    let address_of_functions_rva = memory.read_u32(export_table_address + 28)?;
-    let address_of_names_rva = memory.read_u32(export_table_address + 32)?;
-    let address_of_name_ordinals_rva = memory.read_u32(export_table_address + 36)?;
-
-    let functions_table = base_address + address_of_functions_rva as u64;
-    let names_table = base_address + address_of_names_rva as u64;
-    let ordinals_table = base_address + address_of_name_ordinals_rva as u64;
-
-    for i in 0..number_of_names {
-        let name_rva_address = names_table + (i * 4) as u64;
-        let name_rva = memory.read_u32(name_rva_address)?;
-        let function_name = read_cstring(memory, base_address + name_rva as u64)?;
-
-        let ordinal_address = ordinals_table + (i * 2) as u64;
-        let ordinal_index = memory.read_u16(ordinal_address)? as u32;
-
-        if ordinal_index < number_of_functions {
-            let function_address_rva_address = functions_table + (ordinal_index * 4) as u64;
-            let function_rva = memory.read_u32(function_address_rva_address)?;
-
-            if function_rva != 0 {
-                let function_address = base_address + function_rva as u64;
-
-                if forwarded.contains(&(function_rva as u64)) {
-                    forwarders.insert(
-                        (base_address, function_name),
-                        read_cstring(memory, function_address)?,
-                    );
-                } else {
-                    cache.insert(
-                        function_address,
-                        SymbolInfo {
-                            name: Some(function_name),
-                            module: module_name.to_string(),
-                        },
-                    );
+    /// Record `exports`' forwarders — and, when `as_points`, every export
+    /// that names an address, as a point symbol (the fallback when the
+    /// module has no function map).
+    fn record_exports(
+        &mut self,
+        module_name: &str,
+        base: u64,
+        exports: &[PeExport],
+        as_points: bool,
+    ) {
+        for export in exports {
+            let key = export
+                .name
+                .clone()
+                .unwrap_or_else(|| format!("#{}", export.ordinal));
+            match &export.target {
+                PeExportTarget::ForwardByName { library, name } => {
+                    self.forwarders
+                        .entry((base, key))
+                        .or_insert_with(|| format!("{library}.{name}"));
+                }
+                PeExportTarget::ForwardByOrdinal { library, ordinal } => {
+                    self.forwarders
+                        .entry((base, key))
+                        .or_insert_with(|| format!("{library}.#{ordinal}"));
+                }
+                PeExportTarget::Address { rva } => {
+                    if as_points && *rva != 0 {
+                        let name = export
+                            .name
+                            .clone()
+                            .unwrap_or_else(|| format!("#{}", export.ordinal));
+                        self.points
+                            .entry(base.saturating_add(u64::from(*rva)))
+                            .or_insert_with(|| {
+                                SymbolInfo::new(
+                                    Some(name),
+                                    module_name.to_string(),
+                                    SymbolSource::Image(NameSource::ExportTable),
+                                )
+                            });
+                    }
                 }
             }
         }
     }
-
-    for ordinal_index in 0..number_of_functions {
-        let function_address_rva_address = functions_table + (ordinal_index * 4) as u64;
-        let function_rva = memory.read_u32(function_address_rva_address)?;
-
-        if function_rva != 0 {
-            let function_address = base_address + function_rva as u64;
-            let ordinal = base_ordinal + ordinal_index;
-
-            if forwarded.contains(&(function_rva as u64)) {
-                // A forwarded export that also has a name is already recorded
-                // under it; this records the one that has only an ordinal, so
-                // `#123` is still resolvable to the module it really lives in.
-                forwarders
-                    .entry((base_address, format!("#{}", ordinal)))
-                    .or_insert(read_cstring(memory, function_address)?);
-                continue;
-            }
-
-            cache.entry(function_address).or_insert_with(|| SymbolInfo {
-                name: Some(format!("#{}", ordinal)),
-                module: module_name.to_string(),
-            });
-        }
-    }
-
-    Ok(())
 }
 
 #[cfg(feature = "pdb-symbols")]
@@ -673,45 +694,39 @@ fn load_symbols_from_iter(
     base_address: u64,
     address_map: &pdb::AddressMap,
 ) -> Result<()> {
+    let pdb_symbol = |name: &pdb::RawString<'_>| {
+        SymbolInfo::new(
+            Some(name.to_string().into_owned()),
+            module_name.to_string(),
+            SymbolSource::Pdb,
+        )
+    };
     while let Some(symbol) = symbols.next()? {
         if let Ok(symbol_data) = symbol.parse() {
             match symbol_data {
                 pdb::SymbolData::Public(data) => {
                     if let Some(rva) = data.offset.to_rva(address_map) {
-                        let address = base_address + rva.0 as u64;
-                        let symbol_info = SymbolInfo {
-                            name: Some(data.name.to_string().into_owned()),
-                            module: module_name.to_string(),
-                        };
-                        cache.insert(address, symbol_info);
+                        let address = base_address.saturating_add(u64::from(rva.0));
+                        cache.insert(address, pdb_symbol(&data.name));
                     }
                 }
                 pdb::SymbolData::Procedure(data) => {
                     if let Some(rva) = data.offset.to_rva(address_map) {
-                        let start_address = base_address + rva.0 as u64;
-                        let end_address = start_address + data.len as u64;
-                        let symbol_info = SymbolInfo {
-                            name: Some(data.name.to_string().into_owned()),
-                            module: module_name.to_string(),
-                        };
+                        let start_address = base_address.saturating_add(u64::from(rva.0));
+                        let end_address = start_address.saturating_add(u64::from(data.len));
 
                         // Add to range buckets for fast interval lookup
-                        let symbol_range = SymbolRange {
+                        procedure_buckets.add_range(SymbolRange {
                             start: start_address,
                             end: end_address,
-                            symbol: symbol_info,
-                        };
-                        procedure_buckets.add_range(symbol_range);
+                            symbol: pdb_symbol(&data.name),
+                        });
                     }
                 }
                 pdb::SymbolData::Data(data) => {
                     if let Some(rva) = data.offset.to_rva(address_map) {
-                        let address = base_address + rva.0 as u64;
-                        let symbol_info = SymbolInfo {
-                            name: Some(data.name.to_string().into_owned()),
-                            module: module_name.to_string(),
-                        };
-                        cache.insert(address, symbol_info);
+                        let address = base_address.saturating_add(u64::from(rva.0));
+                        cache.insert(address, pdb_symbol(&data.name));
                     }
                 }
                 _ => {} // Ignore other symbol types for now

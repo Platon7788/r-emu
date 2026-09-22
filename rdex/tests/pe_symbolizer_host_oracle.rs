@@ -212,9 +212,10 @@ mod oracle {
     use std::collections::{BTreeMap, HashMap, HashSet};
 
     use anyhow::Result;
+    use rdex::NameSource;
     use rdex::pe_symbolizer::PeSymbolizer;
     use rdex::process_trait::VmMemory;
-    use rdex::symbolizer::Symbolizer;
+    use rdex::symbolizer::{SymbolSource, Symbolizer};
     use rdex::{ModuleInfo, ProcessArchitecture, ProcessTrait};
     use remu64::Permission;
     use remu64::memory::{MemoryTrait as _, OwnedMemory};
@@ -254,6 +255,12 @@ mod oracle {
                 info: *mut MemoryBasicInformation,
                 len: usize,
             ) -> usize;
+            /// `RUNTIME_FUNCTION*`, or null for a pc no `.pdata` entry covers.
+            pub fn RtlLookupFunctionEntry(
+                control_pc: u64,
+                image_base: *mut u64,
+                history: *mut core::ffi::c_void,
+            ) -> *const [u32; 3];
         }
     }
 
@@ -492,6 +499,38 @@ mod oracle {
         memory
     }
 
+    /// Relocate the copy at [`GUEST_BASE`] for where it now sits, by the
+    /// module's own `.reloc` (the sites `PeImage::load_at` walks), so the
+    /// copy is what a dump of a process that loaded the module at
+    /// `GUEST_BASE` would hold. Since wave 6 task 11 fix round 1 the
+    /// symbolizer reads a module's pages as relocated for where they sit;
+    /// an unrelocated copy made every VA-derived start (TLS callbacks, the
+    /// Guard CF table's own address, vtable slots) fall outside the image —
+    /// fix round 2 restores the coverage and compares those names below.
+    fn relocate_copy(memory: &mut OwnedMemory, host_base: u64, name: &str) {
+        let path = format!("C:\\Windows\\System32\\{name}");
+        let file = std::fs::read(&path).unwrap();
+        let at_guest = rdex::PeImage::load_at(&file, GUEST_BASE).unwrap();
+        let delta = GUEST_BASE.wrapping_sub(host_base);
+        let mut fixed = 0usize;
+        for site in at_guest.relocations() {
+            if site.kind != rdex::RelocationKind::Dir64 {
+                continue;
+            }
+            let address = GUEST_BASE + u64::from(site.rva);
+            let mut word = [0u8; 8];
+            if memory.read(address, &mut word).is_ok() {
+                let value = u64::from_le_bytes(word).wrapping_add(delta);
+                memory.write(address, &value.to_le_bytes()).unwrap();
+                fixed += 1;
+            }
+        }
+        assert!(
+            fixed > 0,
+            "{name}: no relocation site of the copy was fixed"
+        );
+    }
+
     /// Everything one reference module contributes: the host's view of it, the
     /// copied image, and a symbolizer over that image.
     struct Fixture {
@@ -514,7 +553,8 @@ mod oracle {
         fn new(name: &'static str) -> Self {
             let host_base = host_module(name);
             let size = size_of_image(host_base);
-            let memory = copy_host_image(host_base, size);
+            let mut memory = copy_host_image(host_base, size);
+            relocate_copy(&mut memory, host_base, name);
             let symbolizer = PeSymbolizer::new(ImageProcess {
                 name: name.to_string(),
                 size,
@@ -577,6 +617,21 @@ mod oracle {
                         .name
                         .clone()
                         .map(|name| (name, resolved.offset))
+                })
+        }
+
+        /// [`named_at`](Self::named_at) with where the name came from.
+        fn resolved_at(&mut self, rva: u64) -> Option<(String, u64, SymbolSource)> {
+            let memory = &self.memory;
+            self.symbolizer
+                .resolve_address(memory, GUEST_BASE + rva)
+                .and_then(|resolved| {
+                    let source = resolved.symbol.source;
+                    resolved
+                        .symbol
+                        .name
+                        .clone()
+                        .map(|name| (name, resolved.offset, source))
                 })
         }
 
@@ -815,7 +870,15 @@ mod oracle {
 
             for offset in 0..u64::from(export_size) {
                 let rva = u64::from(export_rva) + offset;
-                if let Some((name, _)) = fixture.named_at(rva) {
+                // The directory itself is a data symbol since wave 6 task
+                // 11 (`ExportDirectory`, from the data-directory array,
+                // measured from its first byte): that names the table, not
+                // a function in it.
+                if let Some((name, at, source)) = fixture.resolved_at(rva)
+                    && !(name == "ExportDirectory"
+                        && source == SymbolSource::Image(NameSource::DataDirectory)
+                        && at == offset)
+                {
                     panic!(
                         "{module}: the symbolizer names RVA {rva:#x} `{name}`, and that address \
                          is inside the export directory — it is the forwarder string \
@@ -1039,18 +1102,23 @@ mod oracle {
     // The reverse direction
     // =======================================================================
 
-    /// The symbolizer resolves an export at its **exact** entry address and
-    /// nowhere else, and this pins that rather than inventing a nearest-symbol
-    /// comparison the host cannot referee.
+    /// An address one byte into an export is answered as the function the
+    /// **host** says contains it — held to this host's own
+    /// `RtlLookupFunctionEntry`, which is the reference for "what function is
+    /// this pc in" that `GetProcAddress` never was.
     ///
-    /// `GetProcAddress` answers "where does this name begin". It has no answer
-    /// at all to "what function contains this address", so there is no host
-    /// reference for a nearest-symbol rule and none is claimed. What *is*
-    /// checkable, and checked, is that an address one byte past an entry the
-    /// host named falls back to the module with no name — so a caller can tell
-    /// "this is `HeapAlloc`" from "this is somewhere in kernel32".
+    /// Until wave 6 task 11 the symbolizer answered only at an export's exact
+    /// entry and fell back to module+offset one byte in, because exports are
+    /// point symbols and extents came only from a PDB. The function map takes
+    /// extents from `.pdata`, so now: where the host's lookup finds a
+    /// `RUNTIME_FUNCTION` for the interior address, the symbolizer must answer
+    /// with a name and an offset that lands on that entry's `BeginAddress` (or,
+    /// for a chained fragment, on the primary the chain names — counted
+    /// apart); where the host finds none (a leaf with no unwind entry), the
+    /// symbolizer must not claim a function either — no name, or a start a
+    /// table names at exactly that address (offset 0).
     #[test]
-    fn an_address_inside_a_function_gets_the_module_and_no_name() {
+    fn an_address_inside_a_function_is_the_function_the_host_says_contains_it() {
         for &module in MODULES {
             let mut fixture = Fixture::new(module);
             let host_base = fixture.host_base;
@@ -1060,36 +1128,63 @@ mod oracle {
                 .map(|name| host_export(host_base, name))
                 .filter(|&address| address != 0)
                 .collect();
-            let mut checked = 0usize;
+            let (mut held, mut fragments, mut leaves) = (0usize, 0usize, 0usize);
 
-            for name in names.iter().take(200) {
+            for name in names.iter().take(400) {
                 let host = host_export(host_base, name);
                 if host == 0 || !fixture.inside_image(host) {
                     continue;
                 }
                 let rva = host - host_base;
-                // One byte in. If some *other* export starts there the address
-                // is a real entry and this case says nothing about it.
                 let interior = rva + 1;
                 if entries.contains(&(host + 1)) {
                     continue;
                 }
-
-                if let Some((found, offset)) = fixture.named_at(interior) {
-                    panic!(
-                        "{module}: the host puts `{name}` at RVA {rva:#x} and no export at \
-                         {interior:#x}, but the symbolizer names {interior:#x} `{found}` at \
-                         offset {offset:#x}. Naming an address no export starts at would make \
-                         every interior address of the module look like a function entry"
-                    );
+                let mut image_base = 0u64;
+                // SAFETY: a lookup in this process's own function tables; the
+                // pc is inside a module the loader mapped.
+                let entry = unsafe {
+                    win32::RtlLookupFunctionEntry(host + 1, &mut image_base, core::ptr::null_mut())
+                };
+                let found = fixture.resolved_at(interior);
+                if entry.is_null() {
+                    leaves += 1;
+                    if let Some((symbol, offset, source)) = &found {
+                        assert_eq!(
+                            *offset, 0,
+                            "{module}: no RUNTIME_FUNCTION covers RVA {interior:#x} on this host, and the symbolizer answers `{symbol}`+{offset:#x} from {source:?} — a function extent this host does not have"
+                        );
+                    }
+                    continue;
                 }
-                checked += 1;
+                // SAFETY: a non-null answer points at a RUNTIME_FUNCTION in the
+                // module's `.pdata` or a registered table, three u32s.
+                let [begin, _end, unwind] = unsafe { *entry };
+                let Some((symbol, offset, source)) = found else {
+                    panic!(
+                        "{module}: this host's RtlLookupFunctionEntry puts RVA {interior:#x} (one byte into `{name}`) in the function at RVA {begin:#x}, and the symbolizer names nothing there"
+                    );
+                };
+                let start = interior - offset;
+                if start == u64::from(begin) {
+                    held += 1;
+                    continue;
+                }
+                // A chained fragment: the host answers the fragment, the
+                // map the primary it joins.
+                let flags = host_u32(host_base + u64::from(unwind & !1)) as u8 >> 3;
+                assert!(
+                    flags & 4 != 0 || unwind & 1 != 0,
+                    "{module}: RVA {interior:#x} is in the RUNTIME_FUNCTION at {begin:#x} on this host, and the symbolizer answers `{symbol}`+{offset:#x} ({source:?}), a function starting at {start:#x}"
+                );
+                fragments += 1;
             }
-
+            eprintln!(
+                "{module}: {held} interiors on the host's own function start, {fragments} in a chained fragment answered as its primary, {leaves} with no RUNTIME_FUNCTION"
+            );
             assert!(
-                checked > 10,
-                "{module}: only {checked} interior addresses were probed, which is too few to \
-                 say anything about the fallback"
+                held > 10,
+                "{module}: only {held} interior addresses were held to the host's function starts"
             );
         }
     }
@@ -1178,15 +1273,83 @@ mod oracle {
             .collect();
         assert!(!names.is_empty(), "the sample must not be empty");
 
+        // Since wave 6 task 11 the address may still be a function — its
+        // `.pdata` entry and its Guard CF entry were not blanked — but no
+        // export may name it: the name has to come from the copy. An export
+        // that is an import thunk (`jmp [__imp_X]`, most of kernel32's
+        // locals) is still named `X`, by the import directory the copy
+        // still holds; that is a different table saying the same name.
         for (rva, name) in &names {
-            if let Some((found, _)) = fixture.named_at(*rva) {
+            if let Some((found, _, source)) = fixture.resolved_at(*rva)
+                && (source == SymbolSource::Image(NameSource::ExportTable)
+                    || (found == *name
+                        && source != SymbolSource::Image(NameSource::ImportDirectory)))
+            {
                 panic!(
-                    "the export directory was zeroed in the copied image and the symbolizer \
-                     still names RVA {rva:#x} `{found}` (the host calls it `{name}`), so it is \
-                     not reading the memory it was handed"
+                    "the export directory was zeroed in the copied image and the symbolizer still names RVA {rva:#x} `{found}` from {source:?} (the host calls it `{name}`), so it is not reading the memory it was handed"
                 );
             }
         }
+    }
+
+    /// The map the symbolizer built from the relocated copy equals the map
+    /// of the file loaded at [`GUEST_BASE`] — every start, every name and
+    /// alias, every source — so the names that come from virtual addresses
+    /// (TLS callbacks, vtable slots) and from code (import thunks) are
+    /// compared here, not only the exports (fix round 2, re-review m2).
+    #[test]
+    fn the_symbolizers_map_of_the_copy_is_the_files_map_at_the_same_base() {
+        let (mut tls, mut vtable, mut thunk) = (0usize, 0usize, 0usize);
+        for &module in MODULES {
+            let mut fixture = Fixture::new(module);
+            fixture.analyse();
+            let ours = fixture
+                .symbolizer
+                .function_map(GUEST_BASE)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{module}: no function map: {:?}",
+                        fixture.symbolizer.map_error(GUEST_BASE)
+                    )
+                });
+            let path = format!("C:\\Windows\\System32\\{module}");
+            let file = std::fs::read(&path).unwrap();
+            let image = rdex::PeImage::load_at(&file, GUEST_BASE).unwrap();
+            let theirs = rdex::FunctionMap::of_with_type_recovery(&image);
+            let key = |map: &rdex::FunctionMap| -> Vec<(u32, Vec<String>, String)> {
+                map.functions()
+                    .iter()
+                    .map(|f| (f.start, f.names_at(GUEST_BASE), format!("{:?}", f.source)))
+                    .collect()
+            };
+            let (a, b) = (key(ours), key(&theirs));
+            let first = a.iter().zip(&b).find(|(x, y)| x != y);
+            assert!(
+                a.len() == b.len() && first.is_none(),
+                "{module}: the symbolizer's map of the copy has {} functions, the file's at the same base {}; first difference {first:?}",
+                a.len(),
+                b.len()
+            );
+            for function in ours.functions() {
+                let names =
+                    std::iter::once(&function.name).chain(function.aliases.iter().map(|(n, _)| n));
+                for name in names {
+                    match name {
+                        rdex::function_map::Name::TlsCallback { .. } => tls += 1,
+                        rdex::function_map::Name::VtableSlot { .. } => vtable += 1,
+                        rdex::function_map::Name::ImportThunk { .. } => thunk += 1,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "the symbolizer's maps of the relocated copies equal the files': {tls} TLS callback names, {vtable} vtable-slot names, {thunk} import-thunk names among them"
+        );
+        assert!(
+            tls > 0 && thunk > 0,
+            "{tls} TLS callback and {thunk} import-thunk names: the VA- and code-derived names were not compared"
+        );
     }
 
     // =======================================================================

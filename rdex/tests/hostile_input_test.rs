@@ -28,7 +28,7 @@ use rdex::limits::{
     MAX_MSVC_MANGLED_LENGTH,
 };
 use rdex::minidump_loader::MinidumpLoader;
-use rdex::symbolizer::{ResolvedSymbol, SymbolInfo};
+use rdex::symbolizer::{ResolvedSymbol, SymbolInfo, SymbolSource};
 use rdex::{HiddenEvidence, HiddenModule};
 use std::path::PathBuf;
 
@@ -416,10 +416,12 @@ fn answered<T: std::fmt::Debug>(name: &str, result: &Result<T, DemangleError>) {
 /// The symbolizer's door: `ResolvedSymbol::demangled` on a symbol named
 /// `name`.
 fn symbolizer_demangled(name: &str) -> Option<String> {
-    let symbol = SymbolInfo {
-        name: Some(name.to_string()),
-        module: "hostile.dll".into(),
-    };
+    // A PDB-recorded name: the source that hands names to the demangler.
+    let symbol = SymbolInfo::new(
+        Some(name.to_string()),
+        "hostile.dll".into(),
+        SymbolSource::Pdb,
+    );
     ResolvedSymbol {
         symbol: &symbol,
         offset: 0,

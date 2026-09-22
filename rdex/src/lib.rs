@@ -78,6 +78,8 @@ pub mod minidump_modules;
 // Wave 6 task 6b: pointer tables with their shape, jump tables decoded from
 // the code, C-style COM vtables.
 pub mod pointer_tables;
+// Wave 6 task 11: the symbol map without a PDB.
+pub mod function_map;
 
 pub use address_space::{
     AddressSpaceLayout, Band, MAX_USER_ADDRESS_32, MAX_USER_ADDRESS_64, SHARED_USER_DATA_32,
@@ -243,6 +245,9 @@ pub use pointer_tables::{
     JumpTableKind, PointerTablesError, PtrTable, TableEnd, TableShape, jump_tables_in,
     pointer_tables, pointer_tables_from_memory,
 };
+// Wave 6 task 11: the symbol map without a PDB.
+pub use function_map::{DataSymbol, Function, FunctionMap, NameSource};
+pub use symbolizer::SymbolSource;
 
 use anyhow::Result;
 use minidump::MmapMinidump;

@@ -23,6 +23,14 @@ the commit) — see §1.1.
 `rdex::process_trait::VmMemory` is now `Arc<dyn MemoryTrait + Send + Sync + 'static>`
 (was `Rc`). VectRE does not call `create_memory`, so nothing to change — but see §3.
 
+**Declared breaks since the owner's ruling of 2026-09-21** (a break is allowed
+when the correct design needs it; each moves `rdex/semver-baseline.rev` with a
+`breaking:` line and gets a row here):
+
+| old | new | why | what VectRE changes |
+|---|---|---|---|
+| `rdex::symbolizer::SymbolInfo { name, module }`, constructible with a struct literal | `SymbolInfo { name, module, source: SymbolSource, aliases: Vec<String> }`, `#[non_exhaustive]`, built with `SymbolInfo::new(name, module, source)` (+ `.with_aliases(..)`); `SymbolSource::{Pdb, Image(NameSource), Module}` (wave 6 task 11, final shape after its fix round 1) | the symbolizer now names addresses from the image's own tables (`sub_<VA>`, an export, a vtable slot) as well as from a PDB, and a name this crate assembled must never be mistaken for one a PDB recorded — the answer has to say which; every other name the image gives the same address (export aliases of a folded body: `NtClose`/`ZwClose`) is kept in `aliases` rather than dropped; `#[non_exhaustive]` so the next field is not a second break | nothing (grep 2026-09-22: VectRE neither constructs nor matches `SymbolInfo`; `vect-image/src/exports.rs` mentions `PeSymbolizer` in a comment only). Reading `resolved.symbol.name` is unchanged; read `resolved.symbol.source` to tell a recorded name from an assembled one |
+
 ## 1. What to use, by job
 
 ### 1.1 Opening a minidump (`rdex::MinidumpLoader`)
@@ -880,6 +888,84 @@ exec.execute_win32_function(..)                    // Win32 ABI (stdcall/fastcal
     none of this is a break; `PtrTable` and the enums are
     `#[non_exhaustive]` and serde-derived under the feature.
 
+- **The symbol map without a PDB** (`rdex::function_map`, wave 6 task 11 —
+  the owner's workload: samples, release builds and dumps, where there is
+  no PDB). `FunctionMap::of(&image, types: Option<&TypeInfo>) -> FunctionMap`
+  (never fails: a table its reader refuses is left out and named, `PE0091`,
+  and the map is built from the rest) and
+  `FunctionMap::of_mapped_memory(memory, base, types) -> Result<FunctionMap>`
+  for a dump's module. `functions()` → `Function { start, extent:
+  Option<Range<u32>>, fragments: Vec<Range<u32>>, name: Name, source:
+  NameSource, evidence: Vec<Evidence> }`, sorted by start (RVAs); `data()` →
+  `DataSymbol { start, extent, name, source, kind: DataKind }`;
+  `lookup(rva) -> Option<Hit::{Function, Data}>` (a start a table names wins
+  at its own address, then a `.pdata` extent or chained fragment, then a data
+  symbol), `function_at`, `function_containing` (the `.pdata` answer alone),
+  `function_starting_at`, `data_at`, `name_of(&function)`. **Extents** are
+  `.pdata`'s — the primary's `Begin..End`, every `UNW_FLAG_CHAININFO` /
+  `RUNTIME_FUNCTION_INDIRECT` fragment joined to the primary in
+  `fragments` — and are `None` wherever nothing measured one: every PE32
+  function (no `.pdata`), an x64 leaf with no unwind entry, a start a table
+  names inside another function. Never an estimate. **Starts**: the
+  `.pdata` primaries, the entry point, TLS callbacks, Guard CF entries,
+  SafeSEH handlers, exports, the scope-table and C++ EH funclets, every
+  `UNWIND_INFO` handler, and the code slots of the vtables in the
+  `TypeInfo` you pass — `Evidence` lists each reason. **Names**, first wins:
+  `Name::Exported` > `ExportedOrdinal` (`#n`) > `HeaderDerived`
+  (`DllEntryPoint` / `start`) > `TlsCallback` (`TlsCallback_n`) >
+  `ImportThunk` (a `jmp [slot]` through an import's IAT slot) >
+  `VtableSlot` (`Class::vftable[n]`, only when one class hierarchy claims
+  the function at one slot) > `Synthetic` (`sub_<VA>`, IDA's spelling); the
+  `NameSource` says which table; **every** other name at the start is in
+  `Function::aliases` (with its source), and among several exports the
+  primary is the **highest ordinal** — the rule the reference PDBs agree
+  with most (726 of 740 shared addresses; lexically first 678).
+  `Function::names_at(base)` lists them all. **Data**: `??_7`/`_ZTV` vtables at their
+  symbol address and every `??_R*`/`_ZT*` object, `__imp_<name>` per IAT
+  slot, `__guard_fids_table` & co., `__safe_se_handler_table`,
+  `_load_config_used`, `_tls_used`, `TlsCallbackArray`, `ExportDirectory`,
+  data exports. **Measured** against the PDBs of eight System32 DLLs
+  withheld while building (`tests/function_map_host_oracle.rs`,
+  `RDEX_REQUIRE_FUNCTION_MAP_ORACLE`): 92.5% of the PDBs' functions at the
+  right start from the tables alone, 96.9% of shared extents exact (the rest
+  the PDB counting the chained fragments after a primary as one range), 0
+  false starts unexplained, 0 misses a table names; the 3,034 misses are
+  functions no table names (leaves); SysWOW64 `ntdll` 51.2% from SafeSEH,
+  Guard CF, exports and the header. `PeImage::from_mapped_memory(memory,
+  base)` (new, `ImageSource::Mapped`) is how a dump's module becomes a
+  `PeImage` for every reader here: the bytes are taken as relocated for
+  where they sit, **never relocated again** — the mapped header's
+  `ImageBase` is not evidence (a DLL without `DYNAMIC_BASE` loaded at a
+  taken base keeps its preferred base there, measured). A copy moved
+  elsewhere is `PeImage::from_mapped_memory_moved(memory, base,
+  relocated_for)`. `FunctionMap::of_with_type_recovery(&image)` runs type
+  recovery for you and names its refusal (`PE0091`) instead of dropping
+  the vtable names; `FunctionMap::build_work()` is the step count the
+  `O(n log n)` bound is held to; `function_map::import_spelling(library,
+  &ImportName)` is the one spelling of an import (`LIB#n` by ordinal).
+  `PeImage::entry_point_rva()` is new. Type recovery's import list comes
+  from `read_pe_imports` now (its own walk is gone), so an import directory
+  that reader refuses is a named `PE0046` degradation in `TypeInfo`.
+
+**What changed in `PeSymbolizer` (wave 6 task 11)**: it answers from the
+module's function map under the PDB — a PDB name always wins, the map fills
+the silence — so an address a few instructions into a function now resolves
+to that function (`sub_…`, an export, a vtable slot) with its offset instead
+of module+offset, and `SymbolInfo::source` says which source answered (the
+declared break in §0); `SymbolInfo::aliases` carries the other names. An
+address in a chained fragment placed below its primary answers
+`<primary>$chunk_<fragment VA>` with the offset from the fragment's begin,
+so no two addresses answer the same name and offset (`ResolvedSymbol::offset`
+says so). PE32 modules are analysed now (they were refused). The
+export and import directories are read through `pe_exports` and `pe_imports`
+with their ceilings; the private walkers are gone (GW-1: a `Base` of
+`0xFFFFFFFF` panicked a debug build and named an export `#0` in release — the
+host's `GetProcAddress` answers no ordinal of such a directory — and neither
+directory had a ceiling). `function_map(base)` and `map_error(base)` expose
+the map an answer came from. `read_pe_imports` / `read_pe_delay_imports`
+now refuse, by name, a descriptor chain past `MAX_IMPORT_DESCRIPTORS` and a
+directory past `MAX_IAT_SLOTS` slots.
+
 **What changed for you outside type recovery** (one behaviour change, in
 `PeSymbolizer`): `load_pdb_symbols` now looks for the PDB beside the
 **module** as well as at the RSDS path and in the current directory. It is
@@ -1004,6 +1090,11 @@ does not shield an undeclared one after it. The rule the step enforces:
   the break is declared, the movers named;
 - **a breaking change against the file's hash and no move at all** → red,
   naming the file and this rule;
+- **HEAD is the last declared mover and the working tree differs from it**
+  → the working tree is checked against HEAD itself: an uncommitted break on
+  top of a declared one is red ("did not move for this one"), because HEAD's
+  line declares only HEAD's break (wave 6 task 11 — the first declared break
+  under this rule, where an uncommitted break had passed as declared);
 - **a breaking change against the last declared move** (HEAD is later than
   it) → red: a second break after a declared one, undeclared — move the file
   again with a `breaking:` line, or keep the API;

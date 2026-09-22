@@ -101,6 +101,7 @@ use object::read::pe::{DelayLoadImportTable, ImageThunkData, ImportTable};
 use remu64::memory::MemoryTrait as _;
 
 use crate::executor::FunctionExecutor;
+use crate::limits::{MAX_IAT_SLOTS, MAX_IMPORT_DESCRIPTORS};
 use crate::pe_image::PeImage;
 use crate::process_trait::ProcessArchitecture;
 use crate::winapi::WindowsEnvironment;
@@ -415,12 +416,14 @@ pub fn read_pe_imports(image: &PeImage) -> Result<Vec<PeImport>> {
     })?;
 
     let mut imports = Vec::new();
+    let mut descriptor_count = 0usize;
     while let Some(descriptor) = descriptors.next().map_err(|error| {
         anyhow::anyhow!(
             "this image's import descriptor chain is malformed: {error}. The descriptors are a \
              null-terminated array, so nothing after the bad one can be trusted either"
         )
     })? {
+        count_descriptor(&mut descriptor_count, "import")?;
         let library_rva = descriptor.name.get(LE);
         let library = table
             .name(library_rva)
@@ -470,6 +473,7 @@ pub fn read_pe_imports(image: &PeImage) -> Result<Vec<PeImport>> {
             let Some((is_ordinal, ordinal, address)) = raw else {
                 break;
             };
+            count_slot(imports.len(), "import", &library)?;
 
             let name = if is_ordinal {
                 ImportName::Ordinal(ordinal)
@@ -528,6 +532,34 @@ pub fn read_pe_imports(image: &PeImage) -> Result<Vec<PeImport>> {
     Ok(imports)
 }
 
+/// Count one more descriptor of a chain, refusing the one past
+/// [`MAX_IMPORT_DESCRIPTORS`] by name — wave 6 task 11 (GW-1). The chain is
+/// NUL-terminated inside the image, so without the bound a chain that never
+/// ends is walked to the end of a gigabyte image before anything is said.
+fn count_descriptor(count: &mut usize, which: &str) -> Result<()> {
+    if *count == MAX_IMPORT_DESCRIPTORS {
+        bail!(
+            "this image's {which} descriptor chain holds more than MAX_IMPORT_DESCRIPTORS ({MAX_IMPORT_DESCRIPTORS}) descriptors before its null terminator; it is refused rather than walked further"
+        );
+    }
+    *count += 1;
+    Ok(())
+}
+
+/// Refuse the import that would be slot number [`MAX_IAT_SLOTS`] + 1 of the
+/// whole directory — wave 6 task 11 (GW-1). The ceiling is on the
+/// directory's slots, not one descriptor's: it is what bounds the walk, and
+/// a per-descriptor bound would let [`MAX_IMPORT_DESCRIPTORS`] descriptors
+/// each read a thunk list of that length.
+fn count_slot(read: usize, which: &str, library: &str) -> Result<()> {
+    if read >= MAX_IAT_SLOTS as usize {
+        bail!(
+            "this image's {which} directory declares more than MAX_IAT_SLOTS ({MAX_IAT_SLOTS}) import address table slots (the next is one of `{library}`); it is refused rather than read further"
+        );
+    }
+    Ok(())
+}
+
 /// Read the delay-load import directory into the same [`PeImport`] shape as
 /// [`read_pe_imports`].
 ///
@@ -551,12 +583,14 @@ pub fn read_pe_delay_imports(image: &PeImage) -> Result<Vec<PeImport>> {
     })?;
 
     let mut imports = Vec::new();
+    let mut descriptor_count = 0usize;
     while let Some(descriptor) = descriptors.next().map_err(|error| {
         anyhow::anyhow!(
             "this image's delay-load descriptor chain is malformed: {error}. The descriptors \
              are a null-terminated array, so nothing after the bad one can be trusted either"
         )
     })? {
+        count_descriptor(&mut descriptor_count, "delay-load")?;
         let attributes = descriptor.attributes.get(LE);
         if attributes & pe::IMAGE_DELAYLOAD_RVA_BASED == 0 {
             bail!(
@@ -613,6 +647,7 @@ pub fn read_pe_delay_imports(image: &PeImage) -> Result<Vec<PeImport>> {
             let Some((is_ordinal, ordinal, address)) = raw else {
                 break;
             };
+            count_slot(imports.len(), "delay-load", &library)?;
 
             let name = if is_ordinal {
                 ImportName::Ordinal(ordinal)

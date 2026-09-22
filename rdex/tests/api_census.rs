@@ -792,7 +792,10 @@ const POPULATION_FLOOR: usize = 185;
 /// tests); **64** since task 6b (2026-09-21: `pointer_tables_test`,
 /// `pointer_tables_host_oracle`, measured 64 in its worktree over
 /// `b385839`); **65** since task 6b's fix round 1 (2026-09-22:
-/// `pointer_tables_budget_test`, the counting allocator's own binary). Wave B's three tasks each measured their own number over
+/// `pointer_tables_budget_test`, the counting allocator's own binary);
+/// **67** since task 11 (2026-09-22: `function_map_test`,
+/// `function_map_host_oracle`, measured 67 in its worktree over
+/// `ce453bc`). Wave B's three tasks each measured their own number over
 /// `f742bd8` and the merge sets the union, because a `>=` floor left at
 /// any one side's number passes while under-counting and the ratchet
 /// loses a notch (task 3 fix round 1 M2, task 7 review H1); the number
@@ -803,7 +806,10 @@ const POPULATION_FLOOR: usize = 185;
 /// and demangler names built from recipes), measured over `4a6cc98` as 63;
 /// the union with task 6b (65 on `ce453bc`) was first set to 66 by
 /// addition and the merged gate printed 68, so the floor is the printout.
-const BINARY_FLOOR: usize = 68;
+/// **70** since task 11 (2026-09-22: `function_map_test`,
+/// `function_map_host_oracle`), measured 67 over `ce453bc`; the merged
+/// gate over H1 printed 70, and the floor is that printout.
+const BINARY_FLOOR: usize = 70;
 
 /// The ceiling on registered APIs that **no** counted test binary calls.
 ///
@@ -1162,7 +1168,12 @@ fn every_strict_gate_reads_its_own_variable_name() {
     // the compiled fixtures' vtables held to their PDBs' symbols, the
     // known-interface table held to the Windows SDK, the COM rule held to
     // `combase.dll`, and `switches.c` built four ways and executed by the
-    // engine for every index of every jump table decoded.
+    // engine for every index of every jump table decoded. **Thirty since
+    // wave 6 task 11 (2026-09-22, measured 30 on its tree over 29):**
+    // `RDEX_REQUIRE_FUNCTION_MAP_ORACLE` (a `const` in
+    // `function_map_host_oracle.rs`), the gate of the symbol map without a
+    // PDB measured against the PDBs of the host's own DLLs, the compiled
+    // fixtures' full PDBs and the host's loaded copies of three modules.
     let mut summary: Vec<String> = found
         .iter()
         .map(|(name, files)| {
@@ -1179,8 +1190,8 @@ fn every_strict_gate_reads_its_own_variable_name() {
     ));
     assert_eq!(
         found.len(),
-        29,
-        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 29. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
+        30,
+        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 30. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
 {}",
         found.len(),
         summary.join("\n")

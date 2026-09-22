@@ -775,6 +775,11 @@ pub enum ImageSource {
     /// symbol store, its identity checked against the dump's module record
     /// and mapped at the module's own base.
     Disk,
+    /// A module read back out of guest memory — a dump's pages or an
+    /// engine's — by [`PeImage::from_mapped_memory`] (wave 6 task 11): the
+    /// bytes the process held, relocated for where they sit, with every page
+    /// the memory did not hold zero and named (`PE0090`).
+    Mapped,
 }
 
 /// A PE file mapped into a flat image, at a chosen base.
@@ -890,6 +895,172 @@ impl PeImage {
     /// well-formed file.
     pub fn load_lenient(file: &[u8]) -> std::result::Result<(Self, Diagnostics), PeLoadError> {
         Self::load_with(file, LoadOptions::lenient())
+    }
+
+    /// The module mapped at `base` in guest memory — a dump's module, or one
+    /// an engine holds — as a `PeImage` every reader here can take (wave 6
+    /// task 11: what lets [`crate::function_map::FunctionMap`] and the
+    /// symbolizer read a dump's module through the same bounded readers a
+    /// file goes through, rather than through a second walk of their own).
+    ///
+    /// The headers are read by [`mapped_headers`] (its refusals are this
+    /// one's), then `SizeOfImage` bytes page by page. A page the memory does
+    /// not hold is **zero** here and named — one `PE0090` `Degraded` entry
+    /// per run of absent pages in [`diagnostics`](Self::diagnostics) — so a
+    /// reader that finds a table there can be told it read zeros, not the
+    /// module. The bytes are then handed to [`load_with`](Self::load_with)
+    /// as a file whose every section's raw data is its own mapped range
+    /// (`PointerToRawData = VirtualAddress`) under [`LoadOptions::lenient`]:
+    /// the one loader, with every refusal it makes.
+    ///
+    /// **No relocation is applied.** Bytes read where a process holds them
+    /// are already relocated for `base`, whatever the header says: the
+    /// header's `ImageBase` is written as `base` and the relocation table is
+    /// not walked. The header is **not** evidence of the base the bytes are
+    /// relocated for (fix round 1, I3): a kernel-relocated ASLR module
+    /// carries its load address there (`kernel32.dll`, `ntdll.dll` on this
+    /// host, 2026-09-22), but a DLL without `DYNAMIC_BASE` whose preferred
+    /// base was taken is relocated in user mode and **keeps its preferred
+    /// base in the mapped header** (measured on this host by
+    /// `tests/function_map_host_oracle.rs::a_non_aslr_dll_relocated_by_the_loader_is_read_as_the_process_holds_it`);
+    /// taking the header at its word there relocated every pointer a
+    /// second time. A copy of a module moved away from where it was
+    /// relocated is [`from_mapped_memory_moved`](Self::from_mapped_memory_moved).
+    pub fn from_mapped_memory(memory: &dyn MemoryTrait, base: u64) -> Result<Self> {
+        Self::from_pages(memory, base, None)
+    }
+
+    /// A **copy** of a module whose bytes were relocated for
+    /// `relocated_for`, placed at `base` in `memory` — a test's copy of a
+    /// host module, a module a tool moved: the image is relocated by its
+    /// own `.reloc` from `relocated_for` to `base` (refused by name when it
+    /// has none and the two differ). The caller states where the bytes were
+    /// relocated for; nothing in the pages can say it reliably (see
+    /// [`from_mapped_memory`](Self::from_mapped_memory)).
+    pub fn from_mapped_memory_moved(
+        memory: &dyn MemoryTrait,
+        base: u64,
+        relocated_for: u64,
+    ) -> Result<Self> {
+        Self::from_pages(memory, base, Some(relocated_for))
+    }
+
+    fn from_pages(memory: &dyn MemoryTrait, base: u64, relocated_for: Option<u64>) -> Result<Self> {
+        let headers = mapped_headers(memory, base)?;
+        // `mapped_headers` holds SizeOfImage to MAX_IMAGE_SIZE.
+        let size = headers.size_of_image as usize;
+        let mut file = vec![0u8; size];
+        let mut absent: Vec<(u32, u32)> = Vec::new();
+        let page = CODE_PAGE as usize;
+        let mut offset = 0usize;
+        while offset < size {
+            let len = page.min(size - offset);
+            let address = base.checked_add(offset as u64).ok_or_else(|| {
+                anyhow!(
+                    "the module mapped at {base:#x} runs past the end of the address space at offset {offset:#x}"
+                )
+            })?;
+            let chunk = &mut file[offset..offset + len];
+            if memory.read(address, chunk).is_err() {
+                chunk.fill(0);
+                // Both fit in u32: `size` is at most MAX_IMAGE_SIZE.
+                let (rva, len) = (offset as u32, len as u32);
+                match absent.last_mut() {
+                    Some((start, length)) if *start + *length == rva => *length += len,
+                    _ => absent.push((rva, len)),
+                }
+            }
+            offset += len;
+        }
+
+        // Every section's raw data is its own mapped range.
+        let optional = headers.optional_header_rva as usize;
+        let read16 = |bytes: &[u8], at: usize| {
+            bytes
+                .get(at..at.checked_add(2)?)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]))
+        };
+        let read32 = |bytes: &[u8], at: usize| {
+            bytes
+                .get(at..at.checked_add(4)?)
+                .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        };
+        let size_of_optional = optional
+            .checked_sub(4)
+            .and_then(|at| read16(&file, at))
+            .ok_or_else(|| {
+                anyhow!("the module mapped at {base:#x} has no SizeOfOptionalHeader field")
+            })?;
+        let section_alignment = read32(&file, optional + 32).ok_or_else(|| {
+            anyhow!("the module mapped at {base:#x} has no SectionAlignment field")
+        })?;
+        let table = optional + usize::from(size_of_optional);
+        for index in 0..usize::from(headers.section_count) {
+            let at = table + 40 * index;
+            if file.get(at..at + 40).is_none() {
+                // A section table that does not fit: the loader names it.
+                break;
+            }
+            let (Some(virtual_size), Some(rva), Some(raw_size)) = (
+                read32(&file, at + 8),
+                read32(&file, at + 12),
+                read32(&file, at + 16),
+            ) else {
+                // A section table that does not fit: the loader names it.
+                break;
+            };
+            let declared = if virtual_size == 0 {
+                raw_size
+            } else {
+                virtual_size
+            };
+            let mapped = declared
+                .checked_next_multiple_of(section_alignment.max(1))
+                .unwrap_or(u32::MAX)
+                .min(headers.size_of_image.saturating_sub(rva));
+            let pointer = if mapped == 0 { 0 } else { rva };
+            file[at + 16..at + 20].copy_from_slice(&mapped.to_le_bytes());
+            file[at + 20..at + 24].copy_from_slice(&pointer.to_le_bytes());
+        }
+
+        // The base the bytes are relocated for, written into the header the
+        // loader reads: `base` itself (in place, nothing to walk), or the
+        // caller's statement for a moved copy.
+        let bytes_are_for = relocated_for.unwrap_or(base);
+        if headers.is_64_bit {
+            let at = optional + 24;
+            file.get_mut(at..at + 8)
+                .ok_or_else(|| anyhow!("the module mapped at {base:#x} has no ImageBase field"))?
+                .copy_from_slice(&bytes_are_for.to_le_bytes());
+        } else {
+            let narrow = u32::try_from(bytes_are_for).map_err(|_| {
+                anyhow!(
+                    "the PE32 module mapped at {base:#x} cannot have been relocated for {bytes_are_for:#x}, which does not fit its 32-bit ImageBase"
+                )
+            })?;
+            let at = optional + 28;
+            file.get_mut(at..at + 4)
+                .ok_or_else(|| anyhow!("the module mapped at {base:#x} has no ImageBase field"))?
+                .copy_from_slice(&narrow.to_le_bytes());
+        }
+        let options = LoadOptions::lenient()
+            .base(base)
+            .relocate(bytes_are_for != base);
+        let (mut image, _) = Self::load_with(&file, options).map_err(|error| {
+            anyhow!("the module mapped at {base:#x} could not be loaded from its pages: {error}")
+        })?;
+        image.source = ImageSource::Mapped;
+        for (rva, len) in absent {
+            image.diagnostics.push(Refusal::degraded(
+                format!("RVA {rva:#x}"),
+                format!(
+                    "RVA {rva:#x}..{:#x} of the module mapped at {base:#x} is not in the memory it was read from; it is zero in this image, and a table read there read zeros, not the module",
+                    u64::from(rva) + u64::from(len)
+                ),
+                diagnostics::MAPPED_PAGE_ABSENT,
+            ));
+        }
+        Ok(image)
     }
 
     /// Map `file` under `options` — the one loader; [`load`](Self::load),
@@ -1591,6 +1762,14 @@ impl PeImage {
     /// Whether this is a 64-bit image.
     pub fn is_64_bit(&self) -> bool {
         self.machine == MACHINE_AMD64
+    }
+
+    /// `AddressOfEntryPoint` as the header states it — an RVA — or `None`
+    /// when it is zero. What [`entry_point`](Self::entry_point) adds the base
+    /// to; a reader that works in RVAs asks this and does no address
+    /// arithmetic on a number from the file (wave 6 task 11).
+    pub fn entry_point_rva(&self) -> Option<u32> {
+        (self.entry_point_rva != 0).then_some(self.entry_point_rva)
     }
 
     /// The entry point as an absolute address, or `None` for an image that

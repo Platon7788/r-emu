@@ -393,6 +393,15 @@ const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // unset on any other host, every comparison would skip and the gate
     // would still be green.
     ("RDEX_REQUIRE_POINTER_TABLES_ORACLE", "1"),
+    // `rdex/tests/function_map_host_oracle.rs`'s gate — wave 6, task 11 (the
+    // symbol map without a PDB). Its references are the PDBs of this host's
+    // own System32 and SysWOW64 DLLs in the local symbol store (withheld
+    // while the map is built, read to measure it), the compiled
+    // `hierarchy.cpp` fixtures' full PDBs, and this process's loaded copies
+    // of kernel32, ntdll and combase. Windows x86-64 with `pdb-symbols`;
+    // unset elsewhere every comparison would skip and the gate would still
+    // be green.
+    ("RDEX_REQUIRE_FUNCTION_MAP_ORACLE", "1"),
     ("REMU64_REQUIRE_MODE32", "1"),
     ("REMU64_REQUIRE_SSE42", "1"),
     ("REMU64_REQUIRE_AVX512F", "1"),
@@ -766,14 +775,55 @@ enum ApiReference {
     /// HEAD is later than the last declared move: compare against that
     /// move, so a second break after it must declare itself too.
     LastMove { rev: String },
+    /// HEAD is the last declared move **and the working tree differs from
+    /// it**: compare the working tree against HEAD itself. HEAD's
+    /// declaration covers HEAD's break; an uncommitted change on top of it
+    /// is vouched for by no message, so a break it adds is red (wave 6 task
+    /// 11: the first declared break under this rule showed that, compared
+    /// against the file's hash, an uncommitted break at such a HEAD passed
+    /// as "declared" — `the_api_step_reds_on_breaking_changes_in_a_scratch_copy`
+    /// went red at that HEAD).
+    UncommittedOnDeclared { rev: String },
 }
 
 impl ApiReference {
     fn rev(&self) -> &str {
         match self {
-            ApiReference::Baseline { rev, .. } | ApiReference::LastMove { rev } => rev,
+            ApiReference::Baseline { rev, .. }
+            | ApiReference::LastMove { rev }
+            | ApiReference::UncommittedOnDeclared { rev } => rev,
         }
     }
+}
+
+/// [`api_reference`], then: when HEAD is the last declared move and the
+/// working tree differs from HEAD, the working tree is compared against
+/// HEAD ([`ApiReference::UncommittedOnDeclared`]). Pure, so every branch is
+/// a unit test.
+fn api_reference_for_tree(
+    reference: ApiReference,
+    head: &str,
+    tree_differs_from_head: bool,
+) -> ApiReference {
+    match reference {
+        ApiReference::Baseline { movers, .. } if !movers.is_empty() && tree_differs_from_head => {
+            ApiReference::UncommittedOnDeclared {
+                rev: head[..head.len().min(SEMVER_BASELINE_ABBREV)].to_string(),
+            }
+        }
+        other => other,
+    }
+}
+
+/// Whether any tracked file differs from HEAD (`git diff --quiet HEAD`).
+fn tree_differs_from_head(workspace: &Path) -> Result<bool, String> {
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(workspace)
+        .args(["diff", "--quiet", "HEAD"])
+        .status()
+        .map_err(|error| format!("git could not be run: {error}"))?;
+    Ok(!status.success())
 }
 
 /// The reference, or the red that git alone decides: an uncommitted move,
@@ -854,6 +904,12 @@ fn api_verdict(
         (SemverOutcome::Breaking, ApiReference::Baseline { rev, .. }) => Err(format!(
             "{package}'s public API breaks against {rev} (cargo semver-checks lists what, above) and {SEMVER_BASELINE_FILE} did not move. A change that must break the API moves the baseline in the same commit and says `breaking: <what> — VectRE does not use it (grep on <date>)` in its message; anything else keeps the old item and adds beside it (see docs/VECTRE-HANDOFF.md section 5)."
         )),
+        (SemverOutcome::Compatible, ApiReference::UncommittedOnDeclared { rev }) => Ok(format!(
+            "{package}'s public API in the working tree is compatible with HEAD ({rev}), whose own break is declared"
+        )),
+        (SemverOutcome::Breaking, ApiReference::UncommittedOnDeclared { rev }) => Err(format!(
+            "{package}'s public API in the working tree breaks against HEAD ({rev}) (cargo semver-checks lists what, above). HEAD's `breaking:` line declares HEAD's break; {SEMVER_BASELINE_FILE} did not move for this one, and no commit message vouches for an uncommitted change. Commit it with the baseline moved and a `breaking:` line, or keep the API."
+        )),
         (SemverOutcome::Breaking, ApiReference::LastMove { rev }) => Err(format!(
             "{package}'s public API breaks against {rev}, the last declared baseline move (cargo semver-checks lists what, above): a second break after a declared one, undeclared. Move {SEMVER_BASELINE_FILE} again in the same commit with a `breaking:` line, or keep the API."
         )),
@@ -918,7 +974,16 @@ fn api_step_over_detailed(
         let baseline = read_semver_baseline(workspace)?;
         let moved = baseline_moved(workspace, &baseline)?;
         let head = head_commit(workspace)?;
-        let reference = api_reference(&baseline, &moved, &head)?;
+        let reference = api_reference_for_tree(
+            api_reference(&baseline, &moved, &head)?,
+            &head,
+            tree_differs_from_head(workspace)?,
+        );
+        if let ApiReference::UncommittedOnDeclared { rev } = &reference {
+            eprintln!(
+                "reference: HEAD {rev} — HEAD declares a break and the working tree differs from it, so the uncommitted change is checked against HEAD"
+            );
+        }
         if let ApiReference::LastMove { rev } = &reference {
             eprintln!(
                 "reference: {rev}, the last declared move of {SEMVER_BASELINE_FILE} (later than the file's {baseline})"
@@ -4941,8 +5006,15 @@ mod tests {
             );
         }
         assert!(printed.contains("PeExportTarget"), "{printed}");
+        // Which undeclared red depends on the HEAD the scratch is taken of
+        // (wave 6 task 11): nothing moved since the baseline, or HEAD
+        // declares a break itself ("did not move for this one"), or HEAD
+        // is later than a declared move ("a second break after a declared
+        // one"). Each names the baseline file; none is a green.
         assert!(
-            red.contains("did not move") && red.contains(SEMVER_BASELINE_FILE),
+            red.contains(SEMVER_BASELINE_FILE)
+                && (red.contains("did not move")
+                    || red.contains("second break after a declared one")),
             "{red}"
         );
         eprintln!("api step red, as expected: {red}");
@@ -5047,6 +5119,53 @@ mod tests {
         .expect_err("a bad --baseline-rev must not produce a verdict");
         assert!(crash.contains("nothing was measured"), "{crash}");
         eprintln!("bad baseline rev, as expected: {crash}");
+    }
+
+    /// Wave 6 task 11: at a HEAD that is itself the last declared move, a
+    /// clean tree is judged against the baseline (HEAD's declaration covers
+    /// it), and a tree that differs from HEAD is judged against HEAD — an
+    /// uncommitted break is declared by nobody.
+    #[test]
+    fn an_uncommitted_change_on_a_declared_head_is_checked_against_head() {
+        let head = "6fa3f78aed2b0000000000000000000000000000";
+        let declared = ApiReference::Baseline {
+            rev: "ce453bcdfd58".to_string(),
+            movers: vec!["6fa3f78aed2b".to_string()],
+        };
+        assert_eq!(
+            api_reference_for_tree(declared.clone(), head, false),
+            declared,
+            "a clean tree at the declaring HEAD is judged against the baseline"
+        );
+        let dirty = api_reference_for_tree(declared, head, true);
+        assert_eq!(
+            dirty,
+            ApiReference::UncommittedOnDeclared {
+                rev: "6fa3f78aed2b".to_string()
+            }
+        );
+        let red = api_verdict("rdex", SemverOutcome::Breaking, &dirty).unwrap_err();
+        assert!(
+            red.contains("did not move") && red.contains(SEMVER_BASELINE_FILE),
+            "{red}"
+        );
+        assert!(api_verdict("rdex", SemverOutcome::Compatible, &dirty).is_ok());
+        // Nothing moved, or HEAD after the last move: the tree state does
+        // not change the reference.
+        for reference in [
+            ApiReference::Baseline {
+                rev: "ce453bcdfd58".to_string(),
+                movers: Vec::new(),
+            },
+            ApiReference::LastMove {
+                rev: "6fa3f78aed2b".to_string(),
+            },
+        ] {
+            assert_eq!(
+                api_reference_for_tree(reference.clone(), head, true),
+                reference
+            );
+        }
     }
 
     /// Look a step up by name rather than by index.

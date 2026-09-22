@@ -98,6 +98,12 @@
 //! | `PE0076` | `memory-info-row-inconsistent` | Degraded | a `MEMORY_INFO` row whose `BaseAddress + RegionSize` overflows or ends below its own `AllocationBase`: the row is left out of the `MEM_IMAGE` aggregation and named, never folded into an extent by wrapping arithmetic (fix round 1, I4) |
 //! | `PE0077` | `recorded-path-refused` | Note | `module_image_from_disk` did not open the path a dump recorded because it is a UNC, device, NT or relative path — a dump's path is input, and opening `\\host\share` from it leaks credentials; `DiskImageOptions::any_recorded_path` opts in (fix round 1, I6) |
 //! | `PE0080` | `memory-info-too-many-rows` | Degraded | a dump's `MemoryInfoListStream` has more rows than `MAX_MEMORY_INFO_ROWS`: the hidden-module check does not walk it, so the header sweep and the `MEM_IMAGE` evidence were not run and the entry names the count; `hidden_modules` refuses, `hidden_modules_with_diagnostics` continues with the `Ldr` evidence (wave 6 task H1, G8-2) |
+//! | `PE0090` | `mapped-page-absent` | Degraded | `PeImage::from_mapped_memory` read a module out of guest memory and a page inside its `SizeOfImage` was not there (a dump that did not capture it, an engine that never mapped it): the page is zero in the image and the entry names the range, so a reader that finds a table there knows it read zeros, not the module (wave 6 task 11) |
+//! | `PE0091` | `function-map-source-refused` | Degraded | a table `FunctionMap::of` reads — the exception directory, the export or import directory, the TLS directory, a Guard or SafeSEH table, the scope tables or `FuncInfo`s, a type recovery of another image — was refused by its reader: the map is built from the rest, and the entry quotes the refusal (wave 6 task 11) |
+//! | `PE0092` | `function-map-start-inside-function` | Note | a table names as a function start an address that `.pdata` places inside another function — at a chained fragment's first byte (joined to its primary, not listed) or inside a primary's extent (listed with no extent of its own); the entry names the tables and the enclosing function (wave 6 task 11) |
+//! | `PE0093` | `function-map-summary` | Note | what the function map found: functions with and without a measured extent, and why the second kind has none on this image (x86: no `.pdata`), names per source, data symbols, fragments joined (wave 6 task 11) |
+//! | `PE0094` | `function-map-fragment-unjoined` | Degraded | a `RUNTIME_FUNCTION` whose `UNW_FLAG_CHAININFO` chain or `RUNTIME_FUNCTION_INDIRECT` target could not be resolved (`chain_parent`'s refusal quoted): the function map lists it as a function of its own rather than guess its primary (wave 6 task 11) |
+//! | `PE0095` | `function-map-vtable-name-ambiguous` | Note | functions that sit in the vtables of classes none of which is a base of the others (a shared `_purecall`, an identical-code-folded body): not named after any one vtable; counted once per map (wave 6 task 11) |
 //!
 //! The table is in code order and the registry is asserted to be in the
 //! same order, so each task's range is appended rather than interleaved:
@@ -603,6 +609,20 @@ pub const NO_EXCEPTION_DIRECTORY: &str = "PE0065";
 pub const FUNCTION_CHAIN_UNRESOLVED: &str = "PE0066";
 /// `PE0067`.
 pub const JUMP_TABLE_PAST_SECTION: &str = "PE0067";
+// Wave 6 task 11 (the symbol map without a PDB): `PE0090`..`PE0099`,
+// reserved for it by the wave's controller.
+/// `PE0090`.
+pub const MAPPED_PAGE_ABSENT: &str = "PE0090";
+/// `PE0091`.
+pub const FUNCTION_MAP_SOURCE_REFUSED: &str = "PE0091";
+/// `PE0092`.
+pub const FUNCTION_MAP_START_INSIDE_FUNCTION: &str = "PE0092";
+/// `PE0093`.
+pub const FUNCTION_MAP_SUMMARY: &str = "PE0093";
+/// `PE0094`.
+pub const FUNCTION_MAP_FRAGMENT_UNJOINED: &str = "PE0094";
+/// `PE0095`.
+pub const FUNCTION_MAP_VTABLE_NAME_AMBIGUOUS: &str = "PE0095";
 
 /// The `PE0xxx` table, in code order — the module doc's table as data, so a
 /// test can hold the two to each other and a consumer can list what a code
@@ -923,6 +943,37 @@ pub const REGISTRY: &[CodeEntry] = &[
         name: "memory-info-too-many-rows",
         severities: &[Severity::Degraded],
     },
+    // Wave 6 task 11 (PE0090..PE0099).
+    CodeEntry {
+        code: MAPPED_PAGE_ABSENT,
+        name: "mapped-page-absent",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: FUNCTION_MAP_SOURCE_REFUSED,
+        name: "function-map-source-refused",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: FUNCTION_MAP_START_INSIDE_FUNCTION,
+        name: "function-map-start-inside-function",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: FUNCTION_MAP_SUMMARY,
+        name: "function-map-summary",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: FUNCTION_MAP_FRAGMENT_UNJOINED,
+        name: "function-map-fragment-unjoined",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: FUNCTION_MAP_VTABLE_NAME_AMBIGUOUS,
+        name: "function-map-vtable-name-ambiguous",
+        severities: &[Severity::Note],
+    },
 ];
 
 /// The first code of the range reserved for wave 6 task 10.
@@ -937,7 +988,8 @@ mod tests {
     /// `LoadNote::CODES` has one range up. Gaps are allowed since wave 6
     /// wave B: codes are never renumbered and each task of the wave was
     /// given a range (`PE0020..PE0029` task 5, `PE0030..PE0039` task 3,
-    /// `PE0040..` task 6, `PE0050..` task 7, `PE0060..` task 6b) so that
+    /// `PE0040..` task 6, `PE0050..` task 7, `PE0060..` task 6b, `PE0070..`
+    /// task 8, `PE0090..` task 11) so that
     /// parallel work does not
     /// collide on "the next free number"; the table lists what is issued.
     #[test]

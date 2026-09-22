@@ -1423,12 +1423,25 @@ impl SymbolLookup for HashMap<u64, String> {
 }
 
 impl SymbolLookup for crate::pe_symbolizer::PeSymbolizer {
+    /// A name the symbolizer *read* at exactly `va` — a PDB's, an export's,
+    /// an import's. A name the function map assembled (`sub_<VA>`, the entry
+    /// point's, a TLS callback's, a vtable slot's `Class::vftable[n]`) is
+    /// not a symbol and is not handed to type recovery, which would
+    /// otherwise name a vtable after the name it gave (wave 6 task 11).
     fn symbol_at(&self, va: u64) -> Option<String> {
+        use crate::function_map::NameSource;
+        use crate::symbolizer::SymbolSource;
         let hit = self.resolve_symbol_with_offset(va)?;
         if hit.offset != 0 {
             return None;
         }
-        hit.symbol.name.clone()
+        match hit.symbol.source {
+            SymbolSource::Pdb
+            | SymbolSource::Image(NameSource::ExportTable | NameSource::ImportDirectory) => {
+                hit.symbol.name.clone()
+            }
+            _ => None,
+        }
     }
 }
 
@@ -1585,6 +1598,17 @@ pub fn recover_types_with(
 /// `base` — a dump's module. The section table is read from the mapped
 /// headers; a page the memory does not hold is zero in the scan and named
 /// in a `PE0046` entry.
+///
+/// **Cost.** Since wave 6 task 11 fix round 1 the import list is read by
+/// [`crate::pe_imports::read_pe_imports`] — the crate's one import reader,
+/// with its ceilings — over the module's pages read as an image
+/// ([`crate::pe_image::PeImage::from_mapped_memory`]): one extra copy of
+/// `SizeOfImage` bytes and one load per call, bounded by
+/// [`crate::limits::MAX_IMAGE_SIZE`] (twice that at the peak, the copy and
+/// the loaded image). A module those pages cannot be loaded as (headers
+/// the loader refuses) loses its imports, and the refusal is named in a
+/// `PE0046` `Degraded` entry — an Itanium typeinfo is then not resolved
+/// through an import.
 pub fn recover_types_from_memory(
     memory: &dyn MemoryTrait,
     base: u64,

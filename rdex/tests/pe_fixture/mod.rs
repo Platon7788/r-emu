@@ -2727,3 +2727,133 @@ impl Asm {
         self.bytes.clone()
     }
 }
+
+// ---------------------------------------------------------------------------
+// Tables past their readers' ceilings (wave 6 task 11, GW-1 / PS-1)
+// ---------------------------------------------------------------------------
+
+/// An import directory at `rva` with `descriptors` descriptors, every one
+/// naming the library `bulk.dll` and importing `thunks_each` imports by
+/// ordinal (`#1`, `#2`, …) through its own lookup table and its own IAT.
+/// IAT slot `k` of descriptor `d` holds `iat_value(d, k)` — the address a
+/// loader would have written there, which is what a symbolizer reading a
+/// mapped module names. `width` is 4 or 8.
+///
+/// Order: descriptors (and the null one), every lookup table, every IAT,
+/// the library name. Returns the section data (which starts at `rva`) and
+/// the RVA of the first IAT slot.
+pub fn bulk_import_section(
+    rva: u32,
+    descriptors: u32,
+    thunks_each: u32,
+    width: u32,
+    iat_value: impl Fn(u32, u32) -> u64,
+) -> (Vec<u8>, u32) {
+    let table_bytes = width * (thunks_each + 1);
+    let descriptors_end = rva + 20 * (descriptors + 1);
+    let ilt_start = descriptors_end;
+    let iat_start = ilt_start + table_bytes * descriptors;
+    let name_rva = iat_start + table_bytes * descriptors;
+    let end = name_rva + 16;
+    let mut data = vec![0u8; (end - rva) as usize];
+    let at = |value: u32| (value - rva) as usize;
+    let ordinal_flag: u64 = if width == 8 { 1 << 63 } else { 1 << 31 };
+    for d in 0..descriptors {
+        let descriptor = at(rva + 20 * d);
+        let ilt = ilt_start + table_bytes * d;
+        let iat = iat_start + table_bytes * d;
+        write32(&mut data, descriptor, ilt);
+        write32(&mut data, descriptor + 12, name_rva);
+        write32(&mut data, descriptor + 16, iat);
+        for k in 0..thunks_each {
+            let thunk = ordinal_flag | u64::from(k + 1);
+            let value = iat_value(d, k);
+            if width == 8 {
+                write64(&mut data, at(ilt + 8 * k), thunk);
+                write64(&mut data, at(iat + 8 * k), value);
+            } else {
+                write32(&mut data, at(ilt + 4 * k), thunk as u32);
+                write32(&mut data, at(iat + 4 * k), value as u32);
+            }
+        }
+    }
+    data[at(name_rva)..at(name_rva) + 9].copy_from_slice(b"bulk.dll\0");
+    (data, iat_start)
+}
+
+/// A delay-load import directory at `rva` with `descriptors` RVA-based
+/// descriptors, every one naming `bulk.dll` and importing `thunks_each`
+/// imports by ordinal through its own name table and its own IAT. Same
+/// order and return as [`bulk_import_section`].
+pub fn bulk_delay_import_section(
+    rva: u32,
+    descriptors: u32,
+    thunks_each: u32,
+    width: u32,
+) -> (Vec<u8>, u32) {
+    let table_bytes = width * (thunks_each + 1);
+    let descriptors_end = rva + 32 * (descriptors + 1);
+    let int_start = descriptors_end;
+    let iat_start = int_start + table_bytes * descriptors;
+    let name_rva = iat_start + table_bytes * descriptors;
+    let end = name_rva + 16;
+    let mut data = vec![0u8; (end - rva) as usize];
+    let at = |value: u32| (value - rva) as usize;
+    let ordinal_flag: u64 = if width == 8 { 1 << 63 } else { 1 << 31 };
+    for d in 0..descriptors {
+        let descriptor = at(rva + 32 * d);
+        let int = int_start + table_bytes * d;
+        let iat = iat_start + table_bytes * d;
+        write32(&mut data, descriptor, IMAGE_DELAYLOAD_RVA_BASED);
+        write32(&mut data, descriptor + 4, name_rva);
+        write32(&mut data, descriptor + 12, iat);
+        write32(&mut data, descriptor + 16, int);
+        for k in 0..thunks_each {
+            let thunk = ordinal_flag | u64::from(k + 1);
+            if width == 8 {
+                write64(&mut data, at(int + 8 * k), thunk);
+            } else {
+                write32(&mut data, at(int + 4 * k), thunk as u32);
+            }
+        }
+    }
+    data[at(name_rva)..at(name_rva) + 9].copy_from_slice(b"bulk.dll\0");
+    (data, iat_start)
+}
+
+/// An export directory at `rva` written field by field, with no check the
+/// format would make: `Base`, the address table (`functions`), and
+/// `names` name-table entries that all point at one string, `name`, each
+/// through ordinal index `0`. The directory's declared extent is the
+/// 40-byte structure alone, so no function RVA is read as a forwarder.
+/// Returns the section data (which starts at `rva`) and the directory's
+/// `(rva, size)`.
+pub fn raw_export_section(
+    rva: u32,
+    base: u32,
+    functions: &[u32],
+    names: u32,
+    name: &str,
+) -> (Vec<u8>, (u32, u32)) {
+    let functions_rva = rva + 40;
+    let names_rva = functions_rva + 4 * functions.len() as u32;
+    let ordinals_rva = names_rva + 4 * names;
+    let string_rva = ordinals_rva + 2 * names;
+    let end = string_rva + name.len() as u32 + 1;
+    let mut data = vec![0u8; (end - rva) as usize];
+    let at = |value: u32| (value - rva) as usize;
+    write32(&mut data, 16, base);
+    write32(&mut data, 20, functions.len() as u32);
+    write32(&mut data, 24, names);
+    write32(&mut data, 28, functions_rva);
+    write32(&mut data, 32, if names == 0 { 0 } else { names_rva });
+    write32(&mut data, 36, if names == 0 { 0 } else { ordinals_rva });
+    for (index, function) in functions.iter().enumerate() {
+        write32(&mut data, at(functions_rva) + 4 * index, *function);
+    }
+    for index in 0..names as usize {
+        write32(&mut data, at(names_rva) + 4 * index, string_rva);
+    }
+    data[at(string_rva)..at(string_rva) + name.len()].copy_from_slice(name.as_bytes());
+    (data, (rva, 40))
+}

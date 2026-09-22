@@ -511,7 +511,10 @@ pub const MAX_FORWARDER_DEPTH: usize = 16;
 /// is refused naming the count.
 ///
 /// Enforced by `pe_imports_rebuild.rs` (`rebuild_imports_from_memory`,
-/// `rebuild_delay_imports_from_memory`).
+/// `rebuild_delay_imports_from_memory`) and, since wave 6 task 11 (GW-1),
+/// by `pe_imports.rs` (`read_pe_imports`, `read_pe_delay_imports`) over
+/// the whole directory's slots — the reader the symbolizer and the
+/// function map read imports through.
 pub const MAX_IAT_SLOTS: u32 = 1 << 20;
 
 /// The most candidate IAT runs `find_iat_candidates` will report: 65,536.
@@ -535,7 +538,8 @@ pub const MAX_IAT_CANDIDATES: usize = 0x1_0000;
 /// RVA by construction.
 ///
 /// Enforced by `pe_imports_rebuild.rs` (`rebuild_delay_imports_from_memory`,
-/// `ImportDirectoryBuilder::build`).
+/// `ImportDirectoryBuilder::build`) and, since wave 6 task 11 (GW-1), by
+/// `pe_imports.rs` (`read_pe_imports`, `read_pe_delay_imports`).
 pub const MAX_IMPORT_DESCRIPTORS: usize = 0x1_0000;
 
 /// The longest library or hint/name string the rebuild readers will read
@@ -619,7 +623,9 @@ pub const MAX_VTT_ENTRIES: usize = 65_536;
 /// headers — before the rest are counted rather than read: 1,000,000
 /// (seat 1, item 58).
 ///
-/// Enforced by `rtti/scan.rs`.
+/// Enforced by `rtti/msvc.rs`, `rtti/itanium.rs` and `rtti/rust.rs`
+/// (the import list type recovery reads is `pe_imports`' since wave 6 task
+/// 11 fix round 1, bounded by `MAX_IAT_SLOTS`).
 pub const MAX_RTTI_CANDIDATES: usize = 1_000_000;
 
 /// The most [`crate::diagnostics::Diagnostics`] entries type recovery

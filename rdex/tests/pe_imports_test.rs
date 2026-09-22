@@ -806,3 +806,101 @@ fn binding_delay_imports_writes_the_delay_iat_and_leaves_the_ordinary_one_alone(
         "the delay name table must still hold a hint/name RVA, but holds {name_table:#x}"
     );
 }
+
+// ===========================================================================
+// Ceilings (wave 6 task 11, GW-1): every descriptor chain and every thunk
+// walk is bounded by a named constant, and the refusal names it
+// ===========================================================================
+
+/// An image whose import (or delay-import) section is `data` at
+/// `RDATA_RVA`, declared in directory `index`.
+fn image_with_import_section(data: Vec<u8>, index: usize, directory_size: u32) -> PeImage {
+    let size = (RDATA_RVA + data.len() as u32).next_multiple_of(0x1000);
+    let file = Fixture::x64()
+        .size_of_image(size)
+        .section(Section::text(vec![0xC3; 0x10]))
+        .section(Section::rdata(data))
+        .directory(index, RDATA_RVA, directory_size)
+        .build();
+    PeImage::load(&file).expect("the fixture loads")
+}
+
+#[test]
+fn an_import_directory_past_max_import_descriptors_is_refused_by_name() {
+    let descriptors = rdex::limits::MAX_IMPORT_DESCRIPTORS as u32 + 1;
+    let (data, _) = bulk_import_section(RDATA_RVA, descriptors, 1, 8, |_, _| 0);
+    let image = image_with_import_section(data, DIRECTORY_IMPORT, 20 * (descriptors + 1));
+    let outcome = read_pe_imports(&image).map(|imports| imports.len());
+    let error = format!(
+        "{:#}",
+        outcome.expect_err("one descriptor past the ceiling is refused")
+    );
+    assert!(error.contains("MAX_IMPORT_DESCRIPTORS"), "{error}");
+}
+
+#[test]
+fn an_import_directory_at_max_import_descriptors_is_read_whole() {
+    let descriptors = rdex::limits::MAX_IMPORT_DESCRIPTORS as u32;
+    let (data, _) = bulk_import_section(RDATA_RVA, descriptors, 1, 8, |_, _| 0);
+    let image = image_with_import_section(data, DIRECTORY_IMPORT, 20 * (descriptors + 1));
+    assert_eq!(read_pe_imports(&image).unwrap().len(), descriptors as usize);
+}
+
+#[test]
+fn an_import_directory_past_max_iat_slots_is_refused_by_name() {
+    let slots = rdex::limits::MAX_IAT_SLOTS + 1;
+    let (data, _) = bulk_import_section(RDATA_RVA, 1, slots, 8, |_, _| 0);
+    let image = image_with_import_section(data, DIRECTORY_IMPORT, 40);
+    let outcome = read_pe_imports(&image).map(|imports| imports.len());
+    let error = format!(
+        "{:#}",
+        outcome.expect_err("one slot past the ceiling is refused")
+    );
+    assert!(error.contains("MAX_IAT_SLOTS"), "{error}");
+}
+
+#[test]
+fn an_import_directory_at_max_iat_slots_is_read_whole() {
+    // Two descriptors sharing the budget: the ceiling is on the directory's
+    // slots, not on one descriptor's, because it bounds the walk.
+    let slots = rdex::limits::MAX_IAT_SLOTS / 2;
+    let (data, _) = bulk_import_section(RDATA_RVA, 2, slots, 8, |_, _| 0);
+    let image = image_with_import_section(data, DIRECTORY_IMPORT, 60);
+    assert_eq!(
+        read_pe_imports(&image).unwrap().len(),
+        rdex::limits::MAX_IAT_SLOTS as usize
+    );
+    let (data, _) = bulk_import_section(RDATA_RVA, 2, slots + 1, 8, |_, _| 0);
+    let image = image_with_import_section(data, DIRECTORY_IMPORT, 60);
+    let error = format!(
+        "{:#}",
+        read_pe_imports(&image).map(|i| i.len()).unwrap_err()
+    );
+    assert!(error.contains("MAX_IAT_SLOTS"), "{error}");
+}
+
+#[test]
+fn a_delay_import_directory_past_max_import_descriptors_is_refused_by_name() {
+    let descriptors = rdex::limits::MAX_IMPORT_DESCRIPTORS as u32 + 1;
+    let (data, _) = bulk_delay_import_section(RDATA_RVA, descriptors, 1, 8);
+    let image = image_with_import_section(data, DIRECTORY_DELAY_IMPORT, 32 * (descriptors + 1));
+    let outcome = rdex::read_pe_delay_imports(&image).map(|imports| imports.len());
+    let error = format!(
+        "{:#}",
+        outcome.expect_err("one descriptor past the ceiling is refused")
+    );
+    assert!(error.contains("MAX_IMPORT_DESCRIPTORS"), "{error}");
+}
+
+#[test]
+fn a_delay_import_directory_past_max_iat_slots_is_refused_by_name() {
+    let slots = rdex::limits::MAX_IAT_SLOTS + 1;
+    let (data, _) = bulk_delay_import_section(RDATA_RVA, 1, slots, 8);
+    let image = image_with_import_section(data, DIRECTORY_DELAY_IMPORT, 64);
+    let outcome = rdex::read_pe_delay_imports(&image).map(|imports| imports.len());
+    let error = format!(
+        "{:#}",
+        outcome.expect_err("one slot past the ceiling is refused")
+    );
+    assert!(error.contains("MAX_IAT_SLOTS"), "{error}");
+}
