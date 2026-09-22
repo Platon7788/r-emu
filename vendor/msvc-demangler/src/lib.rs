@@ -31,6 +31,7 @@ extern crate alloc;
 
 use alloc::borrow::Cow;
 use alloc::boxed::Box;
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::string::{FromUtf8Error, ToString};
 use alloc::vec::Vec;
@@ -65,6 +66,14 @@ pub enum ErrorRepr {
     DepthExceeded {
         limit: usize,
         offset: usize,
+    },
+    /// rdex: the rendering reached the output cap ([`MAX_OUTPUT`], or the
+    /// limit passed to [`demangle_with_output_limit`]). `written` is how
+    /// many bytes were stored; the buffer is never longer than the cap.
+    OutputExceeded {
+        limit: usize,
+        written: usize,
+        capacity: usize,
     },
 }
 
@@ -102,6 +111,31 @@ impl Error {
     pub fn is_depth_exceeded(&self) -> bool {
         matches!(self.repr, ErrorRepr::DepthExceeded { .. })
     }
+
+    /// rdex: whether the serializer stopped because the rendering reached
+    /// its output cap. The bytes kept are [`Self::output_written`], never
+    /// more than the cap.
+    pub fn is_output_exceeded(&self) -> bool {
+        matches!(self.repr, ErrorRepr::OutputExceeded { .. })
+    }
+
+    /// rdex: bytes stored before an [`Self::is_output_exceeded`] stop.
+    /// `None` for every other error.
+    pub fn output_written(&self) -> Option<usize> {
+        match self.repr {
+            ErrorRepr::OutputExceeded { written, .. } => Some(written),
+            _ => None,
+        }
+    }
+
+    /// rdex: `Vec` capacity of that buffer. Allocator rounding may put it a
+    /// little above the cap; the length ([`Self::output_written`]) does not.
+    pub fn output_capacity(&self) -> Option<usize> {
+        match self.repr {
+            ErrorRepr::OutputExceeded { capacity, .. } => Some(capacity),
+            _ => None,
+        }
+    }
 }
 
 /// rdex: the deepest a name may nest, counted by the parser and including
@@ -114,6 +148,12 @@ impl Error {
 /// descriptor of rdex's demangle oracle sample and every `?` name in 73
 /// Microsoft PDBs — README.md).
 pub const MAX_DEPTH: usize = 64;
+
+/// rdex: the most bytes [`demangle`] and [`serialize`] will render.
+/// [`demangle_with_output_limit`] takes the same cap as a parameter so a
+/// caller (rdex's `MAX_DEMANGLED_LEN`) sets it. One past the cap is
+/// [`Error::is_output_exceeded`]; the buffer never grows past it.
+pub const MAX_OUTPUT: usize = 65_536;
 
 impl From<Utf8Error> for Error {
     fn from(err: Utf8Error) -> Error {
@@ -139,6 +179,7 @@ impl error::Error for Error {
             ErrorRepr::ParseError(..) => None,
             ErrorRepr::Other(_) => None,
             ErrorRepr::DepthExceeded { .. } => None,
+            ErrorRepr::OutputExceeded { .. } => None,
         }
     }
 }
@@ -156,6 +197,12 @@ impl fmt::Display for Error {
                 f,
                 "the name nests deeper than the demangler's depth limit of {} (MAX_DEPTH) at offset {}",
                 limit, offset
+            ),
+            ErrorRepr::OutputExceeded {
+                limit, written, ..
+            } => write!(
+                f,
+                "the rendering reached the output limit of {limit} bytes (MAX_OUTPUT) after {written} bytes and was stopped"
             ),
         }
     }
@@ -287,7 +334,7 @@ pub enum Name<'a> {
     Template(Box<Name<'a>>, Params<'a>),
     Discriminator(i32),
     ParsedName(Box<ParseResult<'a>>),
-    AnonymousNamespace(Option<String>),
+    AnonymousNamespace(Option<Rc<str>>),
 }
 
 impl fmt::Debug for Name<'_> {
@@ -404,14 +451,43 @@ pub enum Operator<'a> {
     LocalStaticThreadGuard(Option<u32>),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+/// Scope components (`C::B::A`). The vector is an `Rc` for the same reason
+/// as [`Params`]: a back-reference must not copy one name per component.
+#[derive(Clone, Debug)]
 pub struct NameSequence<'a> {
-    pub names: Vec<Name<'a>>,
+    pub names: Rc<Vec<Name<'a>>>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+impl PartialEq for NameSequence<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        if Rc::ptr_eq(&self.names, &other.names) {
+            return true;
+        }
+        self.names.as_slice() == other.names.as_slice()
+    }
+}
+
+/// A function or template parameter list.
+///
+/// The vector sits in an `Rc` so a back-reference replays the list by
+/// bumping that count. Copying the `Type` shell (the calling convention,
+/// the return type) stays, and it is a constant amount of work; the list
+/// that used to be copied once per parameter digit is not. Two lists that
+/// are the same allocation compare equal without a walk. Two that are not
+/// still compare element by element, so the first ten distinct entries
+/// upstream would have memorised are the same ten.
+#[derive(Clone, Debug)]
 pub struct Params<'a> {
-    pub types: Vec<Type<'a>>,
+    pub types: Rc<Vec<Type<'a>>>,
+}
+
+impl PartialEq for Params<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        if Rc::ptr_eq(&self.types, &other.types) {
+            return true;
+        }
+        self.types.as_slice() == other.types.as_slice()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -530,6 +606,8 @@ struct ParserState<'a> {
     depth: usize,
     high: usize,
     limit: usize,
+    /// Nodes entered by `memorize_*`'s "already stored?" compare.
+    compare_steps: usize,
     memorized_name_depths: Vec<usize>,
     memorized_type_depths: Vec<usize>,
 }
@@ -602,7 +680,9 @@ impl<'a> ParserState<'a> {
             return Ok(ParseResult {
                 symbol: Symbol {
                     name,
-                    scope: NameSequence { names: Vec::new() },
+                    scope: NameSequence {
+                        names: Rc::new(Vec::new()),
+                    },
                 },
                 symbol_type: Type::None,
             });
@@ -633,7 +713,9 @@ impl<'a> ParserState<'a> {
             return Ok(ParseResult {
                 symbol: Symbol {
                     name,
-                    scope: NameSequence { names: Vec::new() },
+                    scope: NameSequence {
+                        names: Rc::new(Vec::new()),
+                    },
                 },
                 symbol_type: Type::None,
             });
@@ -946,17 +1028,36 @@ impl<'a> ParserState<'a> {
     // rdex: `depth` is the effective depth of the tree `n` (0 for a leaf
     // name), recorded beside it for a replay to add (README.md).
     fn memorize_name(&mut self, n: &Name<'a>, depth: usize) {
-        // TODO: the contains check does an equality check on the Name enum, which
-        // might do unexpected things in subtle cases. It's not a pure string equality check.
-        if self.memorized_names.len() < 10 && !self.memorized_names.contains(n) {
+        // At most ten slots, and once they are full nothing is compared.
+        // While they fill, each new name is compared with every name already
+        // stored. A shared list counts as one step.
+        if self.memorized_names.len() >= 10 {
+            return;
+        }
+        let mut extra = 0usize;
+        let found = self
+            .memorized_names
+            .iter()
+            .any(|stored| counted_eq_name(stored, n, &mut extra));
+        debug_assert_eq!(found, self.memorized_names.contains(n));
+        self.compare_steps += extra;
+        if !found {
             self.memorized_names.push(n.clone());
             self.memorized_name_depths.push(depth);
         }
     }
     fn memorize_type(&mut self, t: &Type<'a>, depth: usize) {
-        // TODO: the contains check does an equality check on the Type enum, which
-        // might do unexpected things in subtle cases. It's not a pure string equality check.
-        if self.memorized_types.len() < 10 && !self.memorized_types.contains(t) {
+        if self.memorized_types.len() >= 10 {
+            return;
+        }
+        let mut extra = 0usize;
+        let found = self
+            .memorized_types
+            .iter()
+            .any(|stored| counted_eq_type(stored, t, &mut extra));
+        debug_assert_eq!(found, self.memorized_types.contains(t));
+        self.compare_steps += extra;
+        if !found {
             self.memorized_types.push(t.clone());
             self.memorized_type_depths.push(depth);
         }
@@ -1016,7 +1117,7 @@ impl<'a> ParserState<'a> {
                         };
                         self.expect(b"@")?;
                         let memorize = id.is_some();
-                        let name = Name::AnonymousNamespace(id);
+                        let name = Name::AnonymousNamespace(id.map(Rc::<str>::from));
                         if memorize {
                             self.memorize_name(&name, 0);
                         }
@@ -1077,7 +1178,9 @@ impl<'a> ParserState<'a> {
             let name = self.read_nested_name()?;
             names.push(name);
         }
-        Ok(NameSequence { names })
+        Ok(NameSequence {
+            names: Rc::new(names),
+        })
     }
 
     // Parses a name in the form of A@B@C@@ which represents C::B::A.
@@ -1652,14 +1755,16 @@ impl<'a> ParserState<'a> {
         } else {
             self.expect(b"@")?;
         }
-        Ok(Params { types: params })
+        Ok(Params {
+            types: Rc::new(params),
+        })
     }
 
     // Reads a function parameters.
     fn read_func_params(&mut self) -> Result<Params<'a>> {
         let params = if self.consume(b"X") {
             Params {
-                types: vec![Type::Void(StorageClass::empty())],
+                types: Rc::new(vec![Type::Void(StorageClass::empty())]),
             }
         } else {
             self.read_params()?
@@ -1671,12 +1776,341 @@ impl<'a> ParserState<'a> {
     }
 }
 
+/// How much work one demangle did. Counts, not time.
+///
+/// `nodes` is the type and name nodes of the parsed tree, with a shared
+/// parameter list counted once. `visits` is how many times the serializer
+/// entered a type. `capacity` is the rendering buffer's `Vec` capacity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DemangleWork {
+    pub nodes: usize,
+    pub visits: usize,
+    pub capacity: usize,
+    pub output_exceeded: bool,
+    /// Nodes entered while deciding whether a name or type was already one
+    /// of the ten memorised slots. A shared list is one step.
+    pub compare_steps: usize,
+}
+
+/// Serializer entries allowed per byte of the output cap. A name that
+/// writes bytes hits [`MAX_OUTPUT`] first. A node that writes nothing
+/// still stops, at `limit` times this.
+pub const VISITS_PER_OUTPUT_BYTE: usize = 32;
+
+pub fn visit_budget(limit: usize) -> usize {
+    if limit > usize::MAX / VISITS_PER_OUTPUT_BYTE {
+        usize::MAX
+    } else {
+        limit.saturating_mul(VISITS_PER_OUTPUT_BYTE)
+    }
+}
+
+/// [`demangle_with_output_limit`] plus the counters in [`DemangleWork`].
+/// A rendering past `limit` is still [`DemangleWork::output_exceeded`];
+/// the counts are what the walk actually did, and parse failures are the
+/// `Err`.
+pub fn demangle_work(input: &str, flags: DemangleFlags, limit: usize) -> Result<DemangleWork> {
+    let (parsed, _, compare_steps) = parse_with_limit(input, MAX_DEPTH)?;
+    let nodes = ast_nodes(&parsed);
+    let (writer, visits) = render(&parsed, flags, limit);
+    Ok(DemangleWork {
+        nodes,
+        visits,
+        capacity: writer.buf.capacity(),
+        output_exceeded: writer.exceeded,
+        compare_steps,
+    })
+}
+
+/// Type and name nodes in `parsed`. A parameter list that several
+/// back-references share is walked once.
+pub fn ast_nodes(parsed: &ParseResult<'_>) -> usize {
+    let mut seen = Vec::new();
+    let mut nodes = 0usize;
+    walk_symbol(&parsed.symbol, &mut seen, &mut nodes);
+    walk_type(&parsed.symbol_type, &mut seen, &mut nodes);
+    nodes
+}
+
+fn walk_symbol(symbol: &Symbol<'_>, seen: &mut Vec<*const u8>, nodes: &mut usize) {
+    walk_name(&symbol.name, seen, nodes);
+    walk_name_sequence(&symbol.scope, seen, nodes);
+}
+
+fn walk_name_sequence(names: &NameSequence<'_>, seen: &mut Vec<*const u8>, nodes: &mut usize) {
+    if names.names.is_empty() {
+        return;
+    }
+    let key = names.names.as_ptr() as *const u8;
+    if seen.contains(&key) {
+        return;
+    }
+    seen.push(key);
+    for name in names.names.iter() {
+        walk_name(name, seen, nodes);
+    }
+}
+
+fn walk_name(name: &Name<'_>, seen: &mut Vec<*const u8>, nodes: &mut usize) {
+    *nodes += 1;
+    match name {
+        Name::Operator(op) => {
+            if let Operator::RTTITypeDescriptor(_, ty) = op {
+                walk_type(ty, seen, nodes);
+            }
+        }
+        Name::Template(inner, params) => {
+            walk_name(inner, seen, nodes);
+            walk_params(params, seen, nodes);
+        }
+        Name::ParsedName(inner) => {
+            walk_symbol(&inner.symbol, seen, nodes);
+            walk_type(&inner.symbol_type, seen, nodes);
+        }
+        Name::Md5(_)
+        | Name::NonTemplate(_)
+        | Name::AsInterface(_)
+        | Name::Discriminator(_)
+        | Name::AnonymousNamespace(_) => {}
+    }
+}
+
+fn walk_params(params: &Params<'_>, seen: &mut Vec<*const u8>, nodes: &mut usize) {
+    let key = params.types.as_ptr() as *const u8;
+    if seen.contains(&key) {
+        return;
+    }
+    seen.push(key);
+    for ty in params.types.iter() {
+        walk_type(ty, seen, nodes);
+    }
+}
+
+fn walk_type(ty: &Type<'_>, seen: &mut Vec<*const u8>, nodes: &mut usize) {
+    *nodes += 1;
+    match ty {
+        Type::MemberFunction(_, _, params, _, inner)
+        | Type::NonMemberFunction(_, params, _, inner) => {
+            walk_params(params, seen, nodes);
+            walk_type(inner, seen, nodes);
+        }
+        Type::MemberFunctionPointer(symbol, _, _, params, _, inner) => {
+            walk_symbol(symbol, seen, nodes);
+            walk_params(params, seen, nodes);
+            walk_type(inner, seen, nodes);
+        }
+        Type::Ptr(inner, _)
+        | Type::Ref(inner, _)
+        | Type::RValueRef(inner, _)
+        | Type::Array(_, inner, _)
+        | Type::Var(inner, _, _) => walk_type(inner, seen, nodes),
+        Type::CXXVBTable(names, _) | Type::CXXVFTable(names, _) => {
+            walk_name_sequence(names, seen, nodes);
+        }
+        Type::Alias(symbol, _)
+        | Type::Struct(symbol, _)
+        | Type::Union(symbol, _)
+        | Type::Class(symbol, _)
+        | Type::Enum(symbol, _) => walk_symbol(symbol, seen, nodes),
+        Type::None
+        | Type::VCallThunk(_, _)
+        | Type::TemplateParameterWithIndex(_)
+        | Type::ThreadSafeStaticGuard(_)
+        | Type::Constant(_)
+        | Type::ConstantString(_)
+        | Type::Void(_)
+        | Type::Bool(_)
+        | Type::Char(_)
+        | Type::Schar(_)
+        | Type::Uchar(_)
+        | Type::Short(_)
+        | Type::Ushort(_)
+        | Type::Int(_)
+        | Type::Uint(_)
+        | Type::Long(_)
+        | Type::Ulong(_)
+        | Type::Int64(_)
+        | Type::Uint64(_)
+        | Type::Int128(_)
+        | Type::Uint128(_)
+        | Type::Wchar(_)
+        | Type::Char8(_)
+        | Type::Char16(_)
+        | Type::Char32(_)
+        | Type::Float(_)
+        | Type::Double(_)
+        | Type::Ldouble(_)
+        | Type::VarArgs
+        | Type::EmptyParameterPack
+        | Type::Nullptr
+        | Type::RTTIType => {}
+    }
+}
+
+fn counted_eq_params(a: &Params<'_>, b: &Params<'_>, steps: &mut usize) -> bool {
+    *steps += 1;
+    if Rc::ptr_eq(&a.types, &b.types) {
+        return true;
+    }
+    if a.types.len() != b.types.len() {
+        return false;
+    }
+    a.types
+        .iter()
+        .zip(b.types.iter())
+        .all(|(left, right)| counted_eq_type(left, right, steps))
+}
+
+fn counted_eq_seq(a: &NameSequence<'_>, b: &NameSequence<'_>, steps: &mut usize) -> bool {
+    *steps += 1;
+    if Rc::ptr_eq(&a.names, &b.names) {
+        return true;
+    }
+    if a.names.len() != b.names.len() {
+        return false;
+    }
+    a.names
+        .iter()
+        .zip(b.names.iter())
+        .all(|(left, right)| counted_eq_name(left, right, steps))
+}
+
+fn counted_eq_symbol(a: &Symbol<'_>, b: &Symbol<'_>, steps: &mut usize) -> bool {
+    *steps += 1;
+    counted_eq_name(&a.name, &b.name, steps) && counted_eq_seq(&a.scope, &b.scope, steps)
+}
+
+fn counted_eq_operator(a: &Operator<'_>, b: &Operator<'_>, steps: &mut usize) -> bool {
+    *steps += 1;
+    match (a, b) {
+        (Operator::RTTITypeDescriptor(sa, ta), Operator::RTTITypeDescriptor(sb, tb)) => {
+            sa == sb && counted_eq_type(ta, tb, steps)
+        }
+        _ => a == b,
+    }
+}
+
+fn counted_eq_name(a: &Name<'_>, b: &Name<'_>, steps: &mut usize) -> bool {
+    *steps += 1;
+    match (a, b) {
+        (Name::Md5(x), Name::Md5(y))
+        | (Name::NonTemplate(x), Name::NonTemplate(y))
+        | (Name::AsInterface(x), Name::AsInterface(y)) => x == y,
+        (Name::Operator(x), Name::Operator(y)) => counted_eq_operator(x, y, steps),
+        (Name::Template(xa, pa), Name::Template(xb, pb)) => {
+            counted_eq_name(xa, xb, steps) && counted_eq_params(pa, pb, steps)
+        }
+        (Name::Discriminator(x), Name::Discriminator(y)) => x == y,
+        (Name::ParsedName(xa), Name::ParsedName(xb)) => {
+            counted_eq_symbol(&xa.symbol, &xb.symbol, steps)
+                && counted_eq_type(&xa.symbol_type, &xb.symbol_type, steps)
+        }
+        (Name::AnonymousNamespace(x), Name::AnonymousNamespace(y)) => x == y,
+        _ => false,
+    }
+}
+
+fn counted_eq_type(a: &Type<'_>, b: &Type<'_>, steps: &mut usize) -> bool {
+    *steps += 1;
+    match (a, b) {
+        (Type::None, Type::None)
+        | (Type::VarArgs, Type::VarArgs)
+        | (Type::EmptyParameterPack, Type::EmptyParameterPack)
+        | (Type::Nullptr, Type::Nullptr)
+        | (Type::RTTIType, Type::RTTIType) => true,
+        (Type::VCallThunk(xa, ca), Type::VCallThunk(xb, cb)) => xa == xb && ca == cb,
+        (Type::TemplateParameterWithIndex(x), Type::TemplateParameterWithIndex(y))
+        | (Type::ThreadSafeStaticGuard(x), Type::ThreadSafeStaticGuard(y))
+        | (Type::Constant(x), Type::Constant(y)) => x == y,
+        (Type::ConstantString(x), Type::ConstantString(y)) => x == y,
+        (Type::Void(x), Type::Void(y))
+        | (Type::Bool(x), Type::Bool(y))
+        | (Type::Char(x), Type::Char(y))
+        | (Type::Schar(x), Type::Schar(y))
+        | (Type::Uchar(x), Type::Uchar(y))
+        | (Type::Short(x), Type::Short(y))
+        | (Type::Ushort(x), Type::Ushort(y))
+        | (Type::Int(x), Type::Int(y))
+        | (Type::Uint(x), Type::Uint(y))
+        | (Type::Long(x), Type::Long(y))
+        | (Type::Ulong(x), Type::Ulong(y))
+        | (Type::Int64(x), Type::Int64(y))
+        | (Type::Uint64(x), Type::Uint64(y))
+        | (Type::Int128(x), Type::Int128(y))
+        | (Type::Uint128(x), Type::Uint128(y))
+        | (Type::Wchar(x), Type::Wchar(y))
+        | (Type::Char8(x), Type::Char8(y))
+        | (Type::Char16(x), Type::Char16(y))
+        | (Type::Char32(x), Type::Char32(y))
+        | (Type::Float(x), Type::Float(y))
+        | (Type::Double(x), Type::Double(y))
+        | (Type::Ldouble(x), Type::Ldouble(y)) => x == y,
+        (Type::Ptr(xa, sa), Type::Ptr(xb, sb))
+        | (Type::Ref(xa, sa), Type::Ref(xb, sb))
+        | (Type::RValueRef(xa, sa), Type::RValueRef(xb, sb)) => {
+            sa == sb && counted_eq_type(xa, xb, steps)
+        }
+        (Type::Array(la, xa, sa), Type::Array(lb, xb, sb)) => {
+            la == lb && sa == sb && counted_eq_type(xa, xb, steps)
+        }
+        (Type::Var(xa, ka, sa), Type::Var(xb, kb, sb)) => {
+            ka == kb && sa == sb && counted_eq_type(xa, xb, steps)
+        }
+        (Type::CXXVBTable(na, sa), Type::CXXVBTable(nb, sb))
+        | (Type::CXXVFTable(na, sa), Type::CXXVFTable(nb, sb)) => {
+            sa == sb && counted_eq_seq(na, nb, steps)
+        }
+        (Type::Alias(xa, sa), Type::Alias(xb, sb))
+        | (Type::Struct(xa, sa), Type::Struct(xb, sb))
+        | (Type::Union(xa, sa), Type::Union(xb, sb))
+        | (Type::Class(xa, sa), Type::Class(xb, sb))
+        | (Type::Enum(xa, sa), Type::Enum(xb, sb)) => sa == sb && counted_eq_symbol(xa, xb, steps),
+        (Type::MemberFunction(fa, ca, pa, sa, ra), Type::MemberFunction(fb, cb, pb, sb, rb)) => {
+            fa == fb
+                && ca == cb
+                && sa == sb
+                && counted_eq_params(pa, pb, steps)
+                && counted_eq_type(ra, rb, steps)
+        }
+        (Type::NonMemberFunction(ca, pa, sa, ra), Type::NonMemberFunction(cb, pb, sb, rb)) => {
+            ca == cb
+                && sa == sb
+                && counted_eq_params(pa, pb, steps)
+                && counted_eq_type(ra, rb, steps)
+        }
+        (
+            Type::MemberFunctionPointer(xa, fa, ca, pa, sa, ra),
+            Type::MemberFunctionPointer(xb, fb, cb, pb, sb, rb),
+        ) => {
+            fa == fb
+                && ca == cb
+                && sa == sb
+                && counted_eq_symbol(xa, xb, steps)
+                && counted_eq_params(pa, pb, steps)
+                && counted_eq_type(ra, rb, steps)
+        }
+        _ => false,
+    }
+}
+
 pub fn demangle(input: &str, flags: DemangleFlags) -> Result<String> {
-    Ok(serialize(&parse(input)?, flags))
+    demangle_with_output_limit(input, flags, MAX_OUTPUT)
+}
+
+/// rdex: [`demangle`] with the caller's output cap. A rendering that would
+/// pass `limit` bytes is [`Error::is_output_exceeded`] and nothing longer
+/// than `limit` is allocated for it. `limit` is what rdex sets
+/// (`MAX_DEMANGLED_LEN`); [`MAX_OUTPUT`] is the same number for [`demangle`].
+pub fn demangle_with_output_limit(
+    input: &str,
+    flags: DemangleFlags,
+    limit: usize,
+) -> Result<String> {
+    serialize_limited(&parse(input)?, flags, limit)
 }
 
 pub fn parse(input: &str) -> Result<ParseResult<'_>> {
-    parse_with_limit(input, MAX_DEPTH).map(|(result, _)| result)
+    parse_with_limit(input, MAX_DEPTH).map(|(result, _, _)| result)
 }
 
 /// rdex: the effective depth `input` reaches under [`MAX_DEPTH`].
@@ -1685,10 +2119,10 @@ pub fn parse(input: &str) -> Result<ParseResult<'_>> {
 /// [`Error::is_depth_exceeded`], not a walk of the whole string. Calling
 /// this on an untrusted name cannot overflow the stack.
 pub fn max_depth(input: &str) -> Result<usize> {
-    parse_with_limit(input, MAX_DEPTH).map(|(_, depth)| depth)
+    parse_with_limit(input, MAX_DEPTH).map(|(_, depth, _)| depth)
 }
 
-fn parse_with_limit(input: &str, limit: usize) -> Result<(ParseResult<'_>, usize)> {
+fn parse_with_limit(input: &str, limit: usize) -> Result<(ParseResult<'_>, usize, usize)> {
     let mut state = ParserState {
         remaining: input.as_bytes(),
         input,
@@ -1700,18 +2134,119 @@ fn parse_with_limit(input: &str, limit: usize) -> Result<(ParseResult<'_>, usize
         limit,
         memorized_name_depths: Vec::with_capacity(10),
         memorized_type_depths: Vec::with_capacity(10),
+        compare_steps: 0,
     };
     let result = state.parse()?;
-    Ok((result, state.high))
+    Ok((result, state.high, state.compare_steps))
 }
 
 pub fn serialize(input: &ParseResult, flags: DemangleFlags) -> String {
-    let mut s = Vec::new();
-    {
-        let mut serializer = Serializer { flags, w: &mut s };
+    // Upstream's contract: the whole rendering, and this function does not
+    // fail. `usize::MAX` is that budget. Invalid UTF-8 in a copied name is
+    // replaced the way `String::from_utf8_lossy` always did, not dropped.
+    // The bounded entry points are [`demangle`] and
+    // [`demangle_with_output_limit`].
+    let (writer, _) = render(input, flags, usize::MAX);
+    String::from_utf8_lossy(&writer.buf).into_owned()
+}
+
+fn render(input: &ParseResult, flags: DemangleFlags, limit: usize) -> (OutputWriter, usize) {
+    let mut w = OutputWriter::new(limit);
+    let visits = {
+        let mut serializer = Serializer {
+            flags,
+            w: &mut w,
+            visits: 0,
+            visit_limit: visit_budget(limit),
+        };
         serializer.serialize(input);
+        serializer.visits
+    };
+    (w, visits)
+}
+
+fn serialize_limited(input: &ParseResult, flags: DemangleFlags, limit: usize) -> Result<String> {
+    let (w, _) = render(input, flags, limit);
+    if w.exceeded {
+        return Err(Error {
+            repr: ErrorRepr::OutputExceeded {
+                limit,
+                written: w.buf.len(),
+                capacity: w.buf.capacity(),
+            },
+        });
     }
-    String::from_utf8(s).unwrap_or_else(|s| String::from_utf8_lossy(s.as_bytes()).into_owned())
+    String::from_utf8(w.buf).map_err(Into::into)
+}
+
+/// The serializer's buffer. A write that would pass `limit` is refused
+/// whole (nothing of that chunk is stored) and [`OutputWriter::exceeded`]
+/// sticks, so the `Vec` never grows past the cap.
+struct OutputWriter {
+    buf: Vec<u8>,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl OutputWriter {
+    fn new(limit: usize) -> Self {
+        // A small start. `fits` doubles, and stops at `limit`, so a short
+        // name does not reserve the cap and a long one never passes it.
+        let start = 64.min(limit);
+        OutputWriter {
+            buf: Vec::with_capacity(start),
+            limit,
+            exceeded: false,
+        }
+    }
+
+    fn last(&self) -> Option<&u8> {
+        self.buf.last()
+    }
+
+    fn push(&mut self, byte: u8) {
+        if !self.fits(1) {
+            return;
+        }
+        self.buf.push(byte);
+    }
+
+    fn extend(&mut self, bytes: &[u8]) {
+        if !self.fits(bytes.len()) {
+            return;
+        }
+        self.buf.extend_from_slice(bytes);
+    }
+
+    /// True when `extra` more bytes fit. A chunk that would pass the cap
+    /// sets `exceeded` and is not written, so `buf.len()` stays `<= limit`
+    /// and the `Vec` is asked only for capacity up to `limit`.
+    fn fits(&mut self, extra: usize) -> bool {
+        if self.exceeded {
+            return false;
+        }
+        let Some(need) = self.buf.len().checked_add(extra) else {
+            self.exceeded = true;
+            return false;
+        };
+        if need > self.limit {
+            self.exceeded = true;
+            return false;
+        }
+        if need > self.buf.capacity() {
+            let mut cap = self.buf.capacity().max(64.min(self.limit)).max(1);
+            while cap < need {
+                let next = cap.saturating_mul(2);
+                if next > self.limit || next <= cap {
+                    cap = self.limit;
+                    break;
+                }
+                cap = next;
+            }
+            self.buf.reserve_exact(cap - self.buf.len());
+        }
+        true
+    }
 }
 
 // Converts an AST to a string.
@@ -1733,11 +2268,16 @@ pub fn serialize(input: &ParseResult, flags: DemangleFlags) -> String {
 // function and write_post() writes an parameter list.
 struct Serializer<'a> {
     flags: DemangleFlags,
-    w: &'a mut Vec<u8>,
+    w: &'a mut OutputWriter,
+    visits: usize,
+    visit_limit: usize,
 }
 
 impl Serializer<'_> {
     fn serialize(&mut self, parse_result: &ParseResult) {
+        if self.w.exceeded {
+            return;
+        }
         if !self
             .flags
             .intersects(DemangleFlags::NAME_ONLY | DemangleFlags::NO_FUNCTION_RETURNS)
@@ -1751,6 +2291,9 @@ impl Serializer<'_> {
     }
 
     fn write_calling_conv(&mut self, calling_conv: &CallingConv) {
+        if self.w.exceeded {
+            return;
+        }
         match self.w.last() {
             Some(b' ') | Some(b'(') => {}
             _ => self.w.push(b' '),
@@ -1779,8 +2322,26 @@ impl Serializer<'_> {
         }
     }
 
+    /// One entry into a type. `false` once the output cap or the visit
+    /// cap has been hit, so a node that writes no bytes cannot be walked
+    /// without a ceiling.
+    fn note_visit(&mut self) -> bool {
+        if self.w.exceeded {
+            return false;
+        }
+        self.visits = self.visits.saturating_add(1);
+        if self.visits > self.visit_limit {
+            self.w.exceeded = true;
+            return false;
+        }
+        true
+    }
+
     // Write the "first half" of a given type.
     fn write_pre(&mut self, t: &Type) {
+        if !self.note_visit() {
+            return;
+        }
         let storage_class = match t {
             Type::None => return,
             Type::MemberFunction(func_class, calling_conv, _, _, ref inner) => {
@@ -2078,6 +2639,9 @@ impl Serializer<'_> {
     }
 
     fn write_memfn_qualifiers(&mut self, sc: StorageClass) {
+        if self.w.exceeded {
+            return;
+        }
         let with_ptr64 = self.flags.contains(DemangleFlags::WITH_PTR64);
         if self.flags.contains(DemangleFlags::NO_THISTYPE) {
             // TODO: should probably check for NO_CV_THISTYPE and NO_MS_THISTYPE
@@ -2105,11 +2669,14 @@ impl Serializer<'_> {
 
     // Write the "second half" of a given type.
     fn write_post(&mut self, t: &Type) {
+        if !self.note_visit() {
+            return;
+        }
         match *t {
             Type::MemberFunction(_, _, ref params, sc, ref return_type)
             | Type::NonMemberFunction(_, ref params, sc, ref return_type) => {
                 self.w.push(b'(');
-                self.write_types(&params.types);
+                self.write_types(params.types.as_slice());
                 self.w.push(b')');
 
                 self.write_memfn_qualifiers(sc);
@@ -2117,7 +2684,7 @@ impl Serializer<'_> {
             }
             Type::MemberFunctionPointer(_, _, _, ref params, sc, ref return_type) => {
                 self.w.extend(b")(");
-                self.write_types(&params.types);
+                self.write_types(params.types.as_slice());
                 self.w.push(b')');
 
                 self.write_post(return_type);
@@ -2178,6 +2745,9 @@ impl Serializer<'_> {
             .filter(|x| **x != Type::EmptyParameterPack)
             .enumerate()
         {
+            if self.w.exceeded {
+                return;
+            }
             if idx > 0 {
                 self.w.push(b',');
                 if self.flags.contains(DemangleFlags::SPACE_AFTER_COMMA) {
@@ -2190,6 +2760,9 @@ impl Serializer<'_> {
     }
 
     fn write_class(&mut self, names: &Symbol, s: &str) {
+        if self.w.exceeded {
+            return;
+        }
         if !self.flags.contains(DemangleFlags::NO_CLASS_TYPE) {
             self.w.extend(s.as_bytes());
             self.w.push(b' ');
@@ -2354,6 +2927,9 @@ impl Serializer<'_> {
     }
 
     fn write_one_name(&mut self, name: &Name) {
+        if self.w.exceeded {
+            return;
+        }
         match *name {
             Name::Md5(name) => {
                 self.w.extend(b"??@");
@@ -2393,6 +2969,9 @@ impl Serializer<'_> {
     }
 
     fn write_scope(&mut self, names: &NameSequence) {
+        if self.w.exceeded {
+            return;
+        }
         // Print out namespaces or outer class names.
         let mut i = names.names.iter().rev();
         if let Some(name) = i.next() {
@@ -2406,6 +2985,9 @@ impl Serializer<'_> {
 
     // Write a name read by read_name().
     fn write_name(&mut self, names: &Symbol, ty: Option<&Type<'_>>) {
+        if self.w.exceeded {
+            return;
+        }
         if !self.flags.contains(DemangleFlags::SPACE_BEFORE_POINTER) {
             self.write_space_pre();
         } else {
@@ -2499,9 +3081,12 @@ impl Serializer<'_> {
     }
 
     fn write_tmpl_params(&mut self, params: &Params<'_>) {
+        if self.w.exceeded {
+            return;
+        }
         self.w.push(b'<');
         if !params.types.is_empty() {
-            self.write_types(&params.types);
+            self.write_types(params.types.as_slice());
             if let Some(&b'>') = self.w.last() {
                 self.w.push(b' ');
             }

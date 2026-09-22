@@ -25,11 +25,32 @@ counter, and nothing else in the grammar moved.
   `read_nested_array`; every `?$` template enters `read_template_name`; every
   `??` nested name and every `?$TSS` guard enters `parse`. One past 64 is
   `Error::is_depth_exceeded` (display text names `MAX_DEPTH`).
-- A back-reference does not re-parse. Before the clone, the counter adds the
-  depth recorded for that slot and refuses if the sum would pass 64. The
-  clone therefore never walks a tree deeper than the limit. Width is not
-  capped: ten slots can still copy a type once per parameter digit.
+- A back-reference does not re-parse. Before the replay, the counter adds
+  the depth recorded for that slot and refuses if the sum would pass 64.
+  The replay shares the stored parameter list and the stored scope
+  (`NameSequence`, both `Rc`) instead of copying them, so a back-reference
+  is a constant amount of work whichever store it reads. A copied name that
+  is only a byte slice stays a byte slice. `AnonymousNamespace`'s hex id is
+  an `Rc<str>`. What is still copied by value is a `Box` chain, and each of
+  those chains is bounded by `MAX_DEPTH`: a pointer, reference, array or
+  variable (`read_var_type` / `read_nested_array`), a function return, a
+  template name (`read_template_name`), a nested `??` symbol (`parse`), and
+  an `RTTITypeDescriptor`'s type. `ConstantString` is at most 64 bytes.
+  While the ten memorised slots are filling, each new entry is compared
+  with the ones already stored; a shared list is one step, and nothing is
+  compared once the ten slots are full.
 - `max_depth` reports the depth a name reached, under the same limit. It is
   not an unlimited parse.
+- `MAX_OUTPUT` is 65,536 bytes, the same ceiling rdex calls
+  `MAX_DEMANGLED_LEN`. The serializer (`OutputWriter`) refuses the write that
+  would pass the cap, stops the walk, and returns `Error::is_output_exceeded`.
+  The buffer starts small and doubles, clamped to the cap, so a short name
+  does not reserve 65,536 bytes and a long one never passes the cap.
+  `demangle_with_output_limit` takes the cap as a parameter; `demangle` uses
+  `MAX_OUTPUT`. A node that writes no bytes still cannot be visited without
+  a ceiling (`VISITS_PER_OUTPUT_BYTE`). `serialize` keeps the upstream
+  contract: it writes the whole rendering (`usize::MAX`), does not panic,
+  and replaces invalid UTF-8 the way `String::from_utf8_lossy` does.
+  The bounded entry points are `demangle` and `demangle_with_output_limit`.
 - `Cargo.toml` renames the package and points `readme` here. `Cargo.toml.upstream`
   is the 0.11.0 manifest, unchanged.

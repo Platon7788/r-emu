@@ -276,33 +276,36 @@ impl Capped {
 /// [`MAX_MSVC_MANGLED_LENGTH`] is refused ([`DemangleError::TooLong`]), and
 /// the demangler runs on the stack rdex sizes for it, not the caller's —
 /// see `demangle/own_stack.rs`. A rendering longer than [`MAX_DEMANGLED_LEN`] is
-/// refused ([`DemangleError::RenderingTooLong`]).
+/// refused ([`DemangleError::RenderingTooLong`]) by the crate's own
+/// serializer, not by a length check after it has returned.
 pub fn msvc(name: &str) -> Result<String, DemangleError> {
     on_own_stack(Flavor::Msvc, name, MAX_MSVC_MANGLED_LENGTH, msvc_here)
 }
 
 /// [`msvc`] on the current stack: only ever called on [`own_stack`]'s.
-/// `msvc-demangler` returns a whole `String`, so its length is checked after
-/// the fact; what bounds it is the input ceiling and the crate's ten
-/// back-reference slots.
+/// The crate's serializer stops at [`MAX_DEMANGLED_LEN`] ([`msvc_demangler::demangle_with_output_limit`])
+/// and returns [`msvc_demangler::Error::is_output_exceeded`]; that is
+/// [`DemangleError::RenderingTooLong`]. Nothing longer than the cap is
+/// allocated for the rendering.
 fn msvc_here(name: &str) -> Result<String, DemangleError> {
-    let rendered = msvc_render(name)?;
-    if rendered.len() > MAX_DEMANGLED_LEN {
-        return Err(DemangleError::RenderingTooLong {
-            flavor: Flavor::Msvc,
-            input: name.to_string(),
-            max: MAX_DEMANGLED_LEN,
-        });
-    }
-    Ok(rendered)
+    msvc_render(name)
 }
 
 /// The rendering [`msvc_here`] checks.
 fn msvc_render(name: &str) -> Result<String, DemangleError> {
-    let rejected = |error: msvc_demangler::Error| DemangleError::Rejected {
-        flavor: Flavor::Msvc,
-        input: name.to_string(),
-        reason: error.to_string(),
+    let rejected = |error: msvc_demangler::Error| {
+        if error.is_output_exceeded() {
+            return DemangleError::RenderingTooLong {
+                flavor: Flavor::Msvc,
+                input: name.to_string(),
+                max: MAX_DEMANGLED_LEN,
+            };
+        }
+        DemangleError::Rejected {
+            flavor: Flavor::Msvc,
+            input: name.to_string(),
+            reason: error.to_string(),
+        }
     };
     if let Some(descriptor) = name.strip_prefix('.') {
         // A pointer modifier the crate mis-renders is refused rather than
@@ -328,18 +331,26 @@ fn msvc_render(name: &str) -> Result<String, DemangleError> {
         // Both are wrapper-level shape choices, not grammar.
         if descriptor.starts_with("?A") {
             let symbol = format!("??_R0{descriptor}@8");
-            let full = msvc_demangler::demangle(&symbol, MSVC_FLAGS).map_err(rejected)?;
+            let full = msvc_limited(&symbol).map_err(rejected)?;
             return Ok(full
                 .strip_suffix(TYPE_DESCRIPTOR_SUFFIX)
                 .map(str::to_string)
                 .unwrap_or(full));
         }
         let symbol = format!("?{DESCRIPTOR_VARIABLE}@@3{descriptor}A");
-        let full = msvc_demangler::demangle(&symbol, MSVC_FLAGS).map_err(rejected)?;
+        let full = msvc_limited(&symbol).map_err(rejected)?;
         return Ok(strip_descriptor_variable(&full));
     }
-    msvc_demangler::demangle(name, MSVC_FLAGS).map_err(rejected)
+    msvc_limited(name).map_err(rejected)
 }
+
+/// The crate's cap, set to rdex's ceiling. [`msvc_demangler::MAX_OUTPUT`] is
+/// the same number; this call is what makes rdex the one that sets it.
+fn msvc_limited(name: &str) -> Result<String, msvc_demangler::Error> {
+    msvc_demangler::demangle_with_output_limit(name, MSVC_FLAGS, MAX_DEMANGLED_LEN)
+}
+
+const _: () = assert!(msvc_demangler::MAX_OUTPUT == MAX_DEMANGLED_LEN);
 
 /// The variable name a non-class descriptor is rendered through (see
 /// [`msvc`]); improbable in a real type, and stripped by
