@@ -1204,16 +1204,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "msvc-demangler"
-version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fbeff6bd154a309b2ada5639b2661ca6ae4599b34e8487dc276d2cd637da2d76"
-dependencies = [
- "bitflags 2.13.2",
- "itoa",
-]
-
-[[package]]
 name = "multiversion"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1878,17 +1868,25 @@ dependencies = [
  "memchr",
  "memmap2",
  "minidump",
- "msvc-demangler",
  "object",
  "pdb",
  "proptest",
  "rayon",
+ "rdex-msvc-demangler",
  "remu64",
  "rustc-demangle",
  "serde",
  "serde_json",
  "sha1",
  "sha2 0.11.0",
+]
+
+[[package]]
+name = "rdex-msvc-demangler"
+version = "0.11.0"
+dependencies = [
+ "bitflags 2.13.2",
+ "itoa",
 ]
 
 [[package]]

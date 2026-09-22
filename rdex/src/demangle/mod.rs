@@ -37,9 +37,13 @@ pub mod itanium_symbols;
 pub mod msvc_symbols;
 pub mod rust_symbols;
 
+mod own_stack;
+
 pub use rust_symbols::rust_trait_path;
 
 use std::fmt;
+
+use crate::limits::{MAX_DEMANGLED_LEN, MAX_MANGLED_LENGTH, MAX_MSVC_MANGLED_LENGTH};
 
 /// Which mangling a name was read as.
 ///
@@ -103,6 +107,38 @@ pub enum DemangleError {
         /// The demangler's own reason, verbatim.
         reason: String,
     },
+    /// The name is longer than the ceiling its flavour is demangled at
+    /// ([`MAX_MSVC_MANGLED_LENGTH`] for MSVC, [`MAX_MANGLED_LENGTH`] for
+    /// Itanium and Rust), so no demangler was run (task H1).
+    TooLong {
+        /// The flavour its prefix names.
+        flavor: Flavor,
+        /// The input as given.
+        input: String,
+        /// The ceiling.
+        max: usize,
+    },
+    /// The rendering grew past [`MAX_DEMANGLED_LEN`] and was stopped there;
+    /// no prefix of it is returned (task H1, G6-3).
+    RenderingTooLong {
+        /// Which demangler.
+        flavor: Flavor,
+        /// The input as given.
+        input: String,
+        /// The ceiling.
+        max: usize,
+    },
+    /// The demangler could not be run on the stack rdex sizes for it — the
+    /// helper thread could not be started — and it is never run on the
+    /// caller's stack instead (task H1; see `demangle/own_stack.rs`).
+    NoStack {
+        /// Which demangler.
+        flavor: Flavor,
+        /// The input as given.
+        input: String,
+        /// Why.
+        reason: String,
+    },
 }
 
 impl fmt::Display for DemangleError {
@@ -117,11 +153,106 @@ impl fmt::Display for DemangleError {
                 input,
                 reason,
             } => write!(f, "the {flavor} demangler rejected `{input}`: {reason}"),
+            DemangleError::TooLong { flavor, input, max } => write!(
+                f,
+                "`{}…` is {} bytes, longer than {} ({max}), the longest name the {flavor} demangler is run on: no demangler was run",
+                input.chars().take(64).collect::<String>(),
+                input.len(),
+                if *flavor == Flavor::Msvc {
+                    "MAX_MSVC_MANGLED_LENGTH"
+                } else {
+                    "MAX_MANGLED_LENGTH"
+                }
+            ),
+            DemangleError::RenderingTooLong { flavor, input, max } => write!(
+                f,
+                "the {flavor} rendering of `{input}` grew past MAX_DEMANGLED_LEN ({max} bytes) and was stopped; nothing of it is returned"
+            ),
+            DemangleError::NoStack {
+                flavor,
+                input,
+                reason,
+            } => write!(
+                f,
+                "the {flavor} demangler was not run on `{input}`: {reason}"
+            ),
         }
     }
 }
 
 impl std::error::Error for DemangleError {}
+
+/// Refuse `name` past `max`, then run `here` on it on [`own_stack`] — never
+/// on the caller's stack (task H1). A panic inside the demangler comes back
+/// as [`DemangleError::Rejected`] naming it.
+fn on_own_stack<T: Send + 'static>(
+    flavor: Flavor,
+    name: &str,
+    max: usize,
+    here: fn(&str) -> Result<T, DemangleError>,
+) -> Result<T, DemangleError> {
+    if name.len() > max {
+        return Err(DemangleError::TooLong {
+            flavor,
+            input: name.to_string(),
+            max,
+        });
+    }
+    let owned = name.to_string();
+    match own_stack::run(move || here(&owned)) {
+        Ok(Ok(answer)) => answer,
+        Ok(Err(panic)) => Err(DemangleError::Rejected {
+            flavor,
+            input: name.to_string(),
+            reason: format!("the demangler panicked: {panic}"),
+        }),
+        Err(own_stack::NoStack(reason)) => Err(DemangleError::NoStack {
+            flavor,
+            input: name.to_string(),
+            reason,
+        }),
+    }
+}
+
+/// A `fmt::Write` that keeps at most [`MAX_DEMANGLED_LEN`] bytes and fails
+/// the write that would pass it, so a demangler printing into it stops
+/// there instead of allocating what it would have printed (task H1, G6-3).
+#[derive(Default)]
+struct Capped {
+    text: String,
+    exceeded: bool,
+}
+
+impl fmt::Write for Capped {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        if self.text.len().saturating_add(s.len()) > MAX_DEMANGLED_LEN {
+            self.exceeded = true;
+            return Err(fmt::Error);
+        }
+        self.text.push_str(s);
+        Ok(())
+    }
+}
+
+impl Capped {
+    /// The refusal for a write that failed: the ceiling when this writer
+    /// stopped it, the demangler's own error otherwise.
+    fn refusal(&self, flavor: Flavor, name: &str, error: fmt::Error) -> DemangleError {
+        if self.exceeded {
+            DemangleError::RenderingTooLong {
+                flavor,
+                input: name.to_string(),
+                max: MAX_DEMANGLED_LEN,
+            }
+        } else {
+            DemangleError::Rejected {
+                flavor,
+                input: name.to_string(),
+                reason: error.to_string(),
+            }
+        }
+    }
+}
 
 /// Demangle an MSVC name — a `?…` symbol or a `.?AV…@@`/`.?AU…@@`/`.?AW4…@@`
 /// type-descriptor string — in `msvc-demangler`'s `COMPLETE` rendering,
@@ -140,7 +271,34 @@ impl std::error::Error for DemangleError {}
 /// answer. The output is then the `class `/`struct `/`enum ` keyword and the
 /// qualified name (`class ns::Foo`), which is what the RTTI reader wants; a
 /// caller that wants the bare name strips the keyword.
+///
+/// **Bounded** (task H1, G6-1): a name longer than
+/// [`MAX_MSVC_MANGLED_LENGTH`] is refused ([`DemangleError::TooLong`]), and
+/// the demangler runs on the stack rdex sizes for it, not the caller's —
+/// see `demangle/own_stack.rs`. A rendering longer than [`MAX_DEMANGLED_LEN`] is
+/// refused ([`DemangleError::RenderingTooLong`]).
 pub fn msvc(name: &str) -> Result<String, DemangleError> {
+    on_own_stack(Flavor::Msvc, name, MAX_MSVC_MANGLED_LENGTH, msvc_here)
+}
+
+/// [`msvc`] on the current stack: only ever called on [`own_stack`]'s.
+/// `msvc-demangler` returns a whole `String`, so its length is checked after
+/// the fact; what bounds it is the input ceiling and the crate's ten
+/// back-reference slots.
+fn msvc_here(name: &str) -> Result<String, DemangleError> {
+    let rendered = msvc_render(name)?;
+    if rendered.len() > MAX_DEMANGLED_LEN {
+        return Err(DemangleError::RenderingTooLong {
+            flavor: Flavor::Msvc,
+            input: name.to_string(),
+            max: MAX_DEMANGLED_LEN,
+        });
+    }
+    Ok(rendered)
+}
+
+/// The rendering [`msvc_here`] checks.
+fn msvc_render(name: &str) -> Result<String, DemangleError> {
     let rejected = |error: msvc_demangler::Error| DemangleError::Rejected {
         flavor: Flavor::Msvc,
         input: name.to_string(),
@@ -229,18 +387,42 @@ const MSVC_FLAGS: msvc_demangler::DemangleFlags = msvc_demangler::DemangleFlags:
 /// Both are filed in `docs/VECTRE-REQUESTS-STATUS.md`; the RTTI and
 /// pointer-table readers name vtables and thunks, so they are corrected
 /// here rather than carried.
+///
+/// **Bounded** (task H1, G6-2, G6-3): a name longer than
+/// [`MAX_MANGLED_LENGTH`] is refused ([`DemangleError::TooLong`]); the
+/// crate's own recursion counters (parse 96, print 128) are kept, and the
+/// demangler runs on the stack rdex sizes for them in a debug build — see
+/// `demangle/own_stack.rs`; the rendering is written through a writer that stops at
+/// [`MAX_DEMANGLED_LEN`] ([`DemangleError::RenderingTooLong`]).
 pub fn itanium(name: &str) -> Result<String, DemangleError> {
+    on_own_stack(Flavor::Itanium, name, MAX_MANGLED_LENGTH, itanium_here)
+}
+
+/// [`itanium`] on the current stack: only ever called on [`own_stack`]'s.
+fn itanium_here(name: &str) -> Result<String, DemangleError> {
     let symbol = cpp_demangle::Symbol::new(name).map_err(|error| DemangleError::Rejected {
         flavor: Flavor::Itanium,
         input: name.to_string(),
         reason: error.to_string(),
     })?;
-    let rendered = symbol.demangle().map_err(|error| DemangleError::Rejected {
-        flavor: Flavor::Itanium,
-        input: name.to_string(),
-        reason: error.to_string(),
-    })?;
-    Ok(libiberty_special_name(&rendered))
+    let mut rendered = Capped::default();
+    if let Err(error) =
+        symbol.structured_demangle(&mut rendered, &cpp_demangle::DemangleOptions::default())
+    {
+        return Err(rendered.refusal(Flavor::Itanium, name, error));
+    }
+    // The libiberty spelling is a byte or a few longer than the crate's
+    // (`{vtable(X)}` is 10 bytes around X, `vtable for X` 11), so the
+    // ceiling is held again on the string that is returned (H1 fix round 1).
+    let rewritten = libiberty_special_name(&rendered.text);
+    if rewritten.len() > MAX_DEMANGLED_LEN {
+        return Err(DemangleError::RenderingTooLong {
+            flavor: Flavor::Itanium,
+            input: name.to_string(),
+            max: MAX_DEMANGLED_LEN,
+        });
+    }
+    Ok(rewritten)
 }
 
 /// `{vtable(Foo)}` → `vtable for Foo`, `{vtt(Foo)}` → `VTT for Foo`, the
@@ -306,14 +488,31 @@ fn split_thunk_adjustments(inner: &str) -> Option<(Vec<&str>, &str)> {
 /// through `rustc-demangle`, **without** the legacy hash suffix: the
 /// alternate (`{:#}`) rendering, which is what a symbolizer prints and what
 /// dbghelp prints for the same name.
+///
+/// **Bounded** (task H1, G6-3): a name longer than [`MAX_MANGLED_LENGTH`] is
+/// refused ([`DemangleError::TooLong`]); the rendering is written through a
+/// writer that stops at [`MAX_DEMANGLED_LEN`] — a v0 back-reference chain
+/// expands exponentially, and `rustc-demangle` stops only at its own
+/// 1,000,000 bytes, which rdex used to allocate before its own cap was
+/// checked ([`DemangleError::RenderingTooLong`]). Runs on `demangle/own_stack.rs` like
+/// the other two.
 pub fn rust(name: &str) -> Result<String, DemangleError> {
+    on_own_stack(Flavor::Rust, name, MAX_MANGLED_LENGTH, rust_here)
+}
+
+/// [`rust`] on the current stack: only ever called on [`own_stack`]'s.
+fn rust_here(name: &str) -> Result<String, DemangleError> {
     let demangled =
         rustc_demangle::try_demangle(name).map_err(|error| DemangleError::Rejected {
             flavor: Flavor::Rust,
             input: name.to_string(),
             reason: format!("{error:?}"),
         })?;
-    Ok(format!("{demangled:#}"))
+    let mut rendered = Capped::default();
+    if let Err(error) = fmt::write(&mut rendered, format_args!("{demangled:#}")) {
+        return Err(rendered.refusal(Flavor::Rust, name, error));
+    }
+    Ok(rendered.text)
 }
 
 /// Demangle a name of whichever flavour its prefix says, trying Rust before
@@ -322,27 +521,46 @@ pub fn rust(name: &str) -> Result<String, DemangleError> {
 /// `?` and `.?A` go to [`msvc`]; `_R` to [`rust`]; `_Z` to [`rust`] and,
 /// when rustc-demangle refuses (no Rust hash), to [`itanium`]. Anything
 /// else is [`DemangleError::NotMangled`].
+///
+/// Bounded like the flavour it routes to — one hop to `demangle/own_stack.rs` for the
+/// whole routing, the Rust-then-Itanium retry included.
 pub fn any(name: &str) -> Result<Demangled, DemangleError> {
+    let (flavor, max) = if name.starts_with('?') || name.starts_with(".?A") {
+        (Flavor::Msvc, MAX_MSVC_MANGLED_LENGTH)
+    } else if name.starts_with("_R") {
+        (Flavor::Rust, MAX_MANGLED_LENGTH)
+    } else if name.starts_with("_Z") {
+        (Flavor::Itanium, MAX_MANGLED_LENGTH)
+    } else {
+        return Err(DemangleError::NotMangled {
+            input: name.to_string(),
+        });
+    };
+    on_own_stack(flavor, name, max, any_here)
+}
+
+/// [`any`] on the current stack: only ever called on [`own_stack`]'s.
+fn any_here(name: &str) -> Result<Demangled, DemangleError> {
     if name.starts_with('?') || name.starts_with(".?A") {
-        return msvc(name).map(|name| Demangled {
+        return msvc_here(name).map(|name| Demangled {
             flavor: Flavor::Msvc,
             name,
         });
     }
     if name.starts_with("_R") {
-        return rust(name).map(|name| Demangled {
+        return rust_here(name).map(|name| Demangled {
             flavor: Flavor::Rust,
             name,
         });
     }
     if name.starts_with("_Z") {
-        if let Ok(name) = rust(name) {
+        if let Ok(name) = rust_here(name) {
             return Ok(Demangled {
                 flavor: Flavor::Rust,
                 name,
             });
         }
-        return itanium(name).map(|name| Demangled {
+        return itanium_here(name).map(|name| Demangled {
             flavor: Flavor::Itanium,
             name,
         });
@@ -579,5 +797,128 @@ mod tests {
             msvc(".?AV_AFX_RICHEDIT_STATE@@").unwrap(),
             "class _AFX_RICHEDIT_STATE"
         );
+    }
+
+    /// A pointer chain that fills [`MAX_MSVC_MANGLED_LENGTH`], demangled on
+    /// this thread. `msvc` and `any` normally run on the helper stack; this
+    /// calls the functions those two wrap, so the depth counter is the only
+    /// thing between the name and this thread's stack.
+    #[test]
+    fn msvc_entry_points_refuse_a_cap_length_name_on_the_caller_stack() {
+        let mut name = String::from("?x@@3");
+        while name.len() + 3 <= MAX_MSVC_MANGLED_LENGTH {
+            name.push_str("PEA");
+        }
+        while name.len() < MAX_MSVC_MANGLED_LENGTH {
+            name.push('M');
+        }
+        assert_eq!(name.len(), MAX_MSVC_MANGLED_LENGTH);
+        for (which, error) in [
+            ("msvc_here", msvc_here(&name).unwrap_err()),
+            ("any_here", any_here(&name).unwrap_err()),
+        ] {
+            let DemangleError::Rejected { reason, flavor, .. } = error else {
+                panic!("{which} was not a rejection");
+            };
+            assert_eq!(flavor, Flavor::Msvc);
+            assert!(
+                reason.contains("MAX_DEPTH"),
+                "{which} refusal does not name the depth limit: {reason}"
+            );
+        }
+        let mut descriptor = String::from(".");
+        while descriptor.len() + 3 <= MAX_MSVC_MANGLED_LENGTH {
+            descriptor.push_str("PEA");
+        }
+        while descriptor.len() < MAX_MSVC_MANGLED_LENGTH {
+            descriptor.push('M');
+        }
+        assert_eq!(descriptor.len(), MAX_MSVC_MANGLED_LENGTH);
+        let error = msvc_here(&descriptor).unwrap_err();
+        let DemangleError::Rejected { reason, .. } = error else {
+            panic!("descriptor path was not a rejection: {error}");
+        };
+        assert!(reason.contains("MAX_DEPTH"), "descriptor path: {reason}");
+    }
+
+    /// Deepest type descriptor in the demangle oracle's shipped DLLs.
+    /// `max_depth` refuses past [`msvc_demangler::MAX_DEPTH`], so a name
+    /// that deep is counted in `refused` rather than walked.
+    #[test]
+    fn shipped_type_descriptors_nest_within_the_depth_limit() {
+        const MODULES: &[&str] = &[
+            "C:\\Windows\\System32\\uiautomationcore.dll",
+            "C:\\Windows\\System32\\Windows.UI.Xaml.dll",
+            "C:\\Windows\\System32\\InputHost.dll",
+            "C:\\Windows\\System32\\dbgeng.dll",
+            "C:\\Windows\\System32\\TextInputFramework.dll",
+            "C:\\Windows\\System32\\dbghelp.dll",
+            "C:\\Windows\\System32\\windows.storage.dll",
+            "C:\\Windows\\System32\\propsys.dll",
+            "C:\\Windows\\System32\\d3d11.dll",
+            "C:\\Windows\\System32\\combase.dll",
+            "C:\\Windows\\System32\\mfc140u.dll",
+            "C:\\Windows\\SysWOW64\\mfc140u.dll",
+        ];
+        let finder = memchr::memmem::Finder::new(b".?A");
+        let mut deepest = 0usize;
+        let mut deepest_at = String::new();
+        let mut measured = 0usize;
+        let mut refused = 0usize;
+        let mut present = 0usize;
+        for path in MODULES {
+            let Ok(bytes) = std::fs::read(path) else {
+                continue;
+            };
+            present += 1;
+            for start in finder.find_iter(&bytes) {
+                let rest = &bytes[start..];
+                let Some(end) = memchr::memchr(0, rest) else {
+                    continue;
+                };
+                let candidate = &rest[..end];
+                let kind_ok = candidate.starts_with(b".?AV")
+                    || candidate.starts_with(b".?AU")
+                    || candidate.starts_with(b".?AW4");
+                if !kind_ok
+                    || !candidate.ends_with(b"@@")
+                    || candidate.len() > 4096
+                    || !candidate.iter().all(|byte| byte.is_ascii_graphic())
+                {
+                    continue;
+                }
+                let Ok(descriptor) = std::str::from_utf8(candidate) else {
+                    continue;
+                };
+                // Same spelling `msvc` parses: the dot is not part of the symbol.
+                let body = &descriptor[1..];
+                let symbol = if body.starts_with("?A") {
+                    format!("??_R0{body}@8")
+                } else {
+                    format!("?rdex_rtti_type@@3{body}A")
+                };
+                match msvc_demangler::max_depth(&symbol) {
+                    Ok(depth) => {
+                        measured += 1;
+                        if depth > deepest {
+                            deepest = depth;
+                            deepest_at = descriptor.to_string();
+                        }
+                    }
+                    Err(error) if error.is_depth_exceeded() => refused += 1,
+                    Err(_) => {}
+                }
+            }
+        }
+        assert!(
+            present > 0,
+            "none of the oracle's shipped DLLs could be read"
+        );
+        eprintln!(
+            "shipped descriptors present={present} measured={measured} deepest={deepest} refused={refused} at={deepest_at}"
+        );
+        assert_eq!(refused, 0, "a shipped descriptor nests past MAX_DEPTH");
+        assert!(measured > 100, "measured {measured} descriptors");
+        assert!((1..=msvc_demangler::MAX_DEPTH).contains(&deepest));
     }
 }

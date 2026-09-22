@@ -58,7 +58,7 @@ loader.thread_ids() / loader.main_thread_context() / loader.get_thread_context(t
 | `loader.memory_with_disk_images()` (wave 6 T8) | `DumpWithDiskImages` — a `MemoryTrait` that answers from the dump and, for an uncaptured page inside a listed module's **headers or non-writable sections**, from that module's disk image (loaded on first need), with the section's own permissions. **Never `.data`, `.bss` or the IAT** — the file's bytes there are the image before the process ran, so those pages stay unmapped, as in the dump. **Use it for `.pdata`/exports/code of system DLLs in a `MiniDumpNormal` dump**, which captures no module pages (only a 256-byte window around each parked thread's rip — measured) | the call-stack oracle walks a normal dump through it |
 | `loader.call_stack_of(tid, max)` / `crash_call_stack(max)` / `thread_stacks_all(max)` / `crash_summary()` (wave 6 T8, item 21) | `Vec<Frame { rip, rsp, module: Option<ModuleHit>, function: Option<(begin, end)>, how: FrameKind, stop: Option<WalkStop> }>` — `how` is `Context` / `Unwound` / `LeafReturn` / `ScannedReturnAddress` (only with `CallStackOptions::scan`, never by default); **the last frame's `stop` says why the walk ended** (`EndOfStack`, or a `PE0072` stop: `NoFunctionEntry`, `TableUnreadable`, `UnwindFailed`, `ReturnAddressUnreadable`, `StackDidNotMoveUp`, `LeftTheStack`, `MaxFrames`). `crash_summary()` → `Option<CrashSummary { record, thread_id, frames, faulting_module, faulting_function }>` is the one call for "where it crashed". `loader.call_stack_of_with(tid, &CallStackOptions)` takes the options (the scan). A table you hand in (`UnwindTables::insert`, which now returns `Result`, or the `call_stack` closure) must be sorted and non-overlapping (`rdex::check_table`), or it is refused by name. Lower level: `rdex::call_stack(memory, &dyn ProcessTrait, &ThreadContext, tables, dynamic, max)` and `call_stack_with(.., &UnwindTables, .., &CallStackOptions)` (`UnwindTables` is `Send + Sync`, share it in an `Arc`). x64 only; a 32-bit context is refused | every `rip` and `rsp` equal to the host's own `RtlLookupFunctionEntry` + `RtlVirtualUnwind` walk from the same context, through four hand-assembled `RtlAddFunctionTable` frames, the test's Rust frames, `kernel32` and `ntdll` to the end; return addresses equal to `RtlCaptureStackBackTrace`; every thread of a full dump reaches `EndOfStack` |
 | `loader.thread_stack_range(tid)` (wave 6 T8) | `Option<(low, high)>` — the captured stack; `high` is the thread's `StackBase` | `GetCurrentThreadStackLimits` |
-| `loader.hidden_modules()` / `hidden_modules_with_diagnostics()` (wave 6 T8, item 20) | `Vec<HiddenModule { base, size, evidence: HiddenEvidence }>` — `InLdrNotInList`, `InListNotInLdr`, `UnlinkedFromLdrList { which: LdrList }`, `PeHeaderInRegionNotInList { section_count }` (a page-start `MZ` + `PE\0\0` at `e_lfanew` that no module covers, whose own allocation — by `AllocationBase` — has a committed executable region), `ImageRegionNotInList { region, section_count }` (`MEM_IMAGE` no module covers). **Needs `PEB.Ldr` and the memory-info list in the dump** (`MiniDumpWithFullMemory | MiniDumpWithFullMemoryInfo`): `hidden_modules` refuses a dump without either, and one with a memory-info row it had to leave out (`PE0076`); the `_with_diagnostics` form goes on with `PE0074` / `PE0075`. A module the loader has not initialised — a `DONT_RESOLVE_DLL_REFERENCES` load, or one caught mid-load (absent from `InInitializationOrder`, `LdrEntry::flags` without `LDR_FLAG_PROCESS_ATTACH_CALLED`, `0x80000`; renamed in fix round 2 from `LDR_FLAG_IMAGE_DLL`, which missed the mid-load case) — is not an unlink. **Two residuals of that exemption**, both for `InInitializationOrder` alone: `ntdll.dll` never has `ProcessAttachCalled`, so an unlink of ntdll from that list alone is not reported; and an unlink that also clears `0x80000` on an initialised module is not reported by this evidence. An unlink from `InLoadOrder` or `InMemoryOrder` is still reported in both cases. Evidence, not a verdict (`PE0073`) | a clean process after `LoadLibrary`+`FreeLibrary`: nothing; a manual map (copy into `VirtualAlloc` RWX): exactly that region, and a stray `MZ` is not; an `InLoadOrder` unlink under the loader lock: exactly `UnlinkedFromLdrList { InLoadOrder }` |
+| `loader.hidden_modules()` / `hidden_modules_with_diagnostics()` (wave 6 T8, item 20) | `Vec<HiddenModule { base, size, evidence: HiddenEvidence }>` — `InLdrNotInList`, `InListNotInLdr`, `UnlinkedFromLdrList { which: LdrList }`, `PeHeaderInRegionNotInList { section_count }` (a page-start `MZ` + `PE\0\0` at `e_lfanew` that no module covers, whose own allocation — by `AllocationBase` — has a committed executable region), `ImageRegionNotInList { region, section_count }` (`MEM_IMAGE` no module covers). **Needs `PEB.Ldr` and the memory-info list in the dump** (`MiniDumpWithFullMemory | MiniDumpWithFullMemoryInfo`): `hidden_modules` refuses a dump without either, and one with a memory-info row it had to leave out (`PE0076`); the `_with_diagnostics` form goes on with `PE0074` / `PE0075` / `PE0080`. **Bounded** (wave 6 task H1): a memory-info list longer than `MAX_MEMORY_INFO_ROWS` (1,048,576) is not walked (`PE0080`, the strict door refuses), more than `MAX_HIDDEN_MODULES` (65,536) findings is an `Err` on both doors, the pass over the rows is `O(n log n)`, and a captured range in the last page no longer panics a debug build. A module the loader has not initialised — a `DONT_RESOLVE_DLL_REFERENCES` load, or one caught mid-load (absent from `InInitializationOrder`, `LdrEntry::flags` without `LDR_FLAG_PROCESS_ATTACH_CALLED`, `0x80000`; renamed in fix round 2 from `LDR_FLAG_IMAGE_DLL`, which missed the mid-load case) — is not an unlink. **Two residuals of that exemption**, both for `InInitializationOrder` alone: `ntdll.dll` never has `ProcessAttachCalled`, so an unlink of ntdll from that list alone is not reported; and an unlink that also clears `0x80000` on an initialised module is not reported by this evidence. An unlink from `InLoadOrder` or `InMemoryOrder` is still reported in both cases. Evidence, not a verdict (`PE0073`) | a clean process after `LoadLibrary`+`FreeLibrary`: nothing; a manual map (copy into `VirtualAlloc` RWX): exactly that region, and a stray `MZ` is not; an `InLoadOrder` unlink under the loader lock: exactly `UnlinkedFromLdrList { InLoadOrder }` |
 | `loader.peb_address()` (wave 6 T8) | `Result<u64>` — from the first thread's TEB; `rdex::walk_ldr_list(memory, ldr, arch, LdrList)` / `ldr_pointer` / `peb_image_base_address` read the loader lists yourself (cycle-safe, `Blink` checked, `MAX_LDR_ENTRIES`) | through `hidden_modules` |
 
 Rules the loader now enforces (they will surface as errors in VectRE):
@@ -122,7 +122,12 @@ exec.execute_win32_function(..)                    // Win32 ABI (stdcall/fastcal
   `rdex::winapi::UnhandledException` (`error.downcast_ref::<UnhandledException>()`)
   carrying the record and the frames walked. A frame handler continuing an
   `EXCEPTION_NONCONTINUABLE` exception gets `STATUS_NONCONTINUABLE_EXCEPTION` (a
-  vectored handler's continue is obeyed — both measured). The oracle is Windows
+  vectored handler's continue is obeyed — both measured). A handler that
+  continues **every** record, `STATUS_NONCONTINUABLE_EXCEPTION` included, is
+  refused by name after `rdex::limits::MAX_DISPATCH_NESTING` (34) nested
+  dispatches (wave 6 task H1): the re-dispatch reuses the first context, so it
+  grew only the host's stack and ended in an uncatchable `0xC00000FD`; Windows
+  would grow the guest's stack instead (not measured). The oracle is Windows
   dispatching the same hand-assembled bytes (`rdex/tests/seh_host_oracle.rs`). **A
   32-bit guest (`Mode32`, a PE32 or a 32-bit dump) dispatches too** (wave 5 task 6):
   the same entry walks the `FS:[0]` chain — `EXCEPTION_REGISTRATION_RECORD`s,
@@ -684,6 +689,27 @@ exec.execute_win32_function(..)                    // Win32 ABI (stdcall/fastcal
     `demangle::any`; `PeSymbolizer` now finds a PDB whose RSDS record is a
     bare file name beside the module (every Rust binary's, `cargo test`'s
     own included).
+  - **The demanglers cannot kill your process** (wave 6 task H1).
+    `msvc-demangler` recurses once per pointer letter with no depth
+    counter, and `cpp_demangle`'s counter assumes release frame sizes: a
+    774-byte MSVC name overflowed a release build, a 69-byte Itanium one a
+    debug build — a stack overflow, which `catch_unwind` cannot catch.
+    Every call into the three crates (`demangle::{msvc, itanium, rust,
+    any}`, and through them `ResolvedSymbol::demangled`,
+    `itanium_symbols::class_name` and type recovery) now runs on a helper
+    thread per calling thread whose stack is
+    `limits::DEMANGLER_STACK_SIZE` (128 MiB reserved, three times the
+    deepest recursion measured at the length ceilings in a debug build),
+    never on yours. New refusals on the `#[non_exhaustive]`
+    `DemangleError`: `TooLong` (past `MAX_MSVC_MANGLED_LENGTH` = 4,096 —
+    MSVC's own decorated-name limit — or `MAX_MANGLED_LENGTH` = 65,536 for
+    Itanium and Rust), `RenderingTooLong` (past `MAX_DEMANGLED_LEN`;
+    Itanium and Rust stop *while rendering*, so a Rust v0 back-reference
+    bomb no longer allocates a megabyte first) and `NoStack` (the helper
+    could not be started — never a fallback to your stack). Renderings are
+    unchanged. Cost, measured on `combase.pdb` (19,567 mangled names,
+    release, five interleaved rounds): 0.087 s → 0.110 s on one thread
+    (about 1.2 µs a name, ×1.26), 0.033 s → 0.044 s on eight (×1.33).
   - Ceilings in `rdex::limits`: `MAX_RTTI_CLASSES` (200,000),
     `MAX_RTTI_VTABLES` (500,000), `MAX_RTTI_BASES_PER_CLASS` (1,024),
     `MAX_RTTI_NAME_LENGTH` (4,096), `MAX_RTTI_TREE_DEPTH` (64),

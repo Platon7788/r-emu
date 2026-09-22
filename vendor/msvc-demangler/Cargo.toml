@@ -1,0 +1,28 @@
+# Vendored `msvc-demangler` 0.11.0 with a recursion-depth counter — see
+# README.md for why, and for every change made to the upstream source.
+#
+# The package is renamed so that it can never be mistaken for, or silently
+# replaced by, the crates.io `msvc-demangler`: a path dependency is swapped for
+# its registry version on `cargo publish`, and a published rdex that resolved
+# the upstream name would lose the counter without a word. The library keeps
+# its upstream name, `msvc_demangler`, so no call site changes.
+[package]
+name = "rdex-msvc-demangler"
+version = "0.11.0"
+authors = ["Markus Stange <mstange@themasta.com>", "Jeff Muizelaar <jrmuizel@gmail.com>"]
+keywords = ["demangle", "undecorate", "c-plus-plus", "msvc"]
+license = "MIT OR NCSA"
+description = "msvc-demangler 0.11.0, vendored by rdex with a recursion-depth limit (see README)"
+repository = "https://github.com/mstange/msvc-demangler-rust"
+readme = "README.md"
+edition = "2021"
+categories = ["no-std"]
+autobins = false
+
+[lib]
+name = "msvc_demangler"
+path = "src/lib.rs"
+
+[dependencies]
+bitflags = { version = "2", default-features = false }
+itoa = "1.0"

@@ -97,6 +97,7 @@
 //! | `PE0075` | `memory-info-absent` | Degraded | the dump has no `MemoryInfoListStream` (written without `MiniDumpWithFullMemoryInfo`), so no page's protection, state or allocation is known: the header sweep and the `MEM_IMAGE` evidence of a hidden-module check were not run and the entry says so, rather than treating every page as executable (fix round 1, I3) |
 //! | `PE0076` | `memory-info-row-inconsistent` | Degraded | a `MEMORY_INFO` row whose `BaseAddress + RegionSize` overflows or ends below its own `AllocationBase`: the row is left out of the `MEM_IMAGE` aggregation and named, never folded into an extent by wrapping arithmetic (fix round 1, I4) |
 //! | `PE0077` | `recorded-path-refused` | Note | `module_image_from_disk` did not open the path a dump recorded because it is a UNC, device, NT or relative path — a dump's path is input, and opening `\\host\share` from it leaks credentials; `DiskImageOptions::any_recorded_path` opts in (fix round 1, I6) |
+//! | `PE0080` | `memory-info-too-many-rows` | Degraded | a dump's `MemoryInfoListStream` has more rows than `MAX_MEMORY_INFO_ROWS`: the hidden-module check does not walk it, so the header sweep and the `MEM_IMAGE` evidence were not run and the entry names the count; `hidden_modules` refuses, `hidden_modules_with_diagnostics` continues with the `Ldr` evidence (wave 6 task H1, G8-2) |
 //!
 //! The table is in code order and the registry is asserted to be in the
 //! same order, so each task's range is appended rather than interleaved:
@@ -554,6 +555,11 @@ pub const MEMORY_INFO_ABSENT: &str = "PE0075";
 pub const MEMORY_INFO_ROW_INCONSISTENT: &str = "PE0076";
 /// `PE0077`.
 pub const RECORDED_PATH_REFUSED: &str = "PE0077";
+// Wave 6 task H1 (the host process must not die on hostile input):
+// PE0080..PE0089, reserved by the wave's controller after task 8's range,
+// so a union with task 6b (PE0060..PE0069) is an append in code order.
+/// `PE0080`.
+pub const MEMORY_INFO_TOO_MANY_ROWS: &str = "PE0080";
 // Wave 6 task 6 (type recovery): `PE0040`..`PE0049`, after tasks 5, 3 and
 // 7's ranges above and before task 7's `PE0050`..`PE0053` below. The
 // registry is in code order and gaps are allowed — `PE0032`..`PE0039` and
@@ -910,6 +916,12 @@ pub const REGISTRY: &[CodeEntry] = &[
         code: RECORDED_PATH_REFUSED,
         name: "recorded-path-refused",
         severities: &[Severity::Note],
+    },
+    // Wave 6 task H1 (PE0080..PE0089).
+    CodeEntry {
+        code: MEMORY_INFO_TOO_MANY_ROWS,
+        name: "memory-info-too-many-rows",
+        severities: &[Severity::Degraded],
     },
 ];
 

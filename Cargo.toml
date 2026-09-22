@@ -12,6 +12,7 @@ members = [
     "remu64-protocol",
     "remu64-coverage",
     "xtask",
+    "vendor/msvc-demangler",
 ]
 
 [profile.release]

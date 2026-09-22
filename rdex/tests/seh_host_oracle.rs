@@ -2191,6 +2191,170 @@ mod oracle {
         );
     }
 
+    /// A handler that answers `EXCEPTION_CONTINUE_EXECUTION` to **every**
+    /// record, `STATUS_NONCONTINUABLE_EXCEPTION` included: counts itself in
+    /// `HITS`, records the pointers it was handed, and continues. No log,
+    /// because the log has sixteen slots and this runs more times than
+    /// that.
+    fn continues_everything(builder: &mut ModuleBuilder<'_>) -> u64 {
+        let results = builder.results();
+        let (address, _) = builder.code(|a| {
+            record_pointers(a, results)?;
+            a.inc(qword_ptr(rax + HITS))?;
+            a.mov(eax, EXCEPTION_CONTINUE_EXECUTION as u32)?;
+            a.ret()?;
+            Ok(vec![])
+        });
+        address
+    }
+
+    /// Task H1, G-S1: a **frame handler** that continues everything. Each
+    /// continue of a noncontinuable record is answered with
+    /// `STATUS_NONCONTINUABLE_EXCEPTION`, which the same filter continues
+    /// too — a chain with no end. It used to re-enter the host's dispatcher
+    /// once per link in the first exception's context, so the guest stack
+    /// did not grow and the host stack did, until the process died
+    /// (`0xC00000FD`, uncatchable). It now ends in the named refusal at
+    /// `MAX_DISPATCH_NESTING`. Guest only: the host would recurse inside
+    /// its own dispatcher until the thread's stack is exhausted, which is
+    /// not a run this process can survive.
+    #[test]
+    fn a_frame_handler_that_continues_everything_ends_in_the_named_refusal() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let (arena, mut guest, module, function, raise_slot, _) =
+            noncontinuable_fixture(44, |builder| (continues_everything(builder), 0));
+        module.clear_results(&arena, &mut guest);
+        let guest_raise = guest.trampoline("RaiseException");
+        guest.put(raise_slot, &guest_raise.to_le_bytes());
+        let error = run_guest(&module, &mut guest, function)
+            .expect_err("a chain of continues with no end is refused");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(&format!(
+                "nested MAX_DISPATCH_NESTING ({}) deep",
+                rdex::limits::MAX_DISPATCH_NESTING
+            )),
+            "{message}"
+        );
+        assert!(
+            message.contains("the guest stack does not grow"),
+            "{message}"
+        );
+        let ours = module.guest_results(&guest);
+        assert_eq!(
+            ours.hits,
+            rdex::limits::MAX_DISPATCH_NESTING as u64,
+            "the filter continued once per dispatch up to the ceiling"
+        );
+        assert_eq!(
+            ours.code, STATUS_NONCONTINUABLE_EXCEPTION,
+            "what it was continuing at the end is the dispatcher's own answer"
+        );
+        eprintln!(
+            "seh (continue everything, frame handler): {} continues, then: {message}",
+            ours.hits
+        );
+    }
+
+    /// The same chain through the **unhandled-exception filter**: the frame
+    /// filter passes (`EXCEPTION_CONTINUE_SEARCH`), the filter
+    /// `SetUnhandledExceptionFilter` installed continues everything, and the
+    /// other caller of the re-dispatch (`run_unhandled_filter`) ends in the
+    /// same refusal. Guest only, for the reason above.
+    #[test]
+    fn an_unhandled_filter_that_continues_everything_ends_in_the_named_refusal() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let (arena, mut guest, module, function, raise_slot, uef) =
+            noncontinuable_fixture(45, |builder| {
+                let passes = filter(builder, TAG_FILTER, EXCEPTION_CONTINUE_SEARCH);
+                (passes, continues_everything(builder))
+            });
+        module.clear_results(&arena, &mut guest);
+        let guest_raise = guest.trampoline("RaiseException");
+        guest.put(raise_slot, &guest_raise.to_le_bytes());
+        guest
+            .call_api("SetUnhandledExceptionFilter", [uef, 0, 0, 0])
+            .expect("SetUnhandledExceptionFilter");
+        let outcome = run_guest(&module, &mut guest, function);
+        guest
+            .call_api("SetUnhandledExceptionFilter", [0, 0, 0, 0])
+            .expect("SetUnhandledExceptionFilter");
+        let error = outcome.expect_err("a chain of continues with no end is refused");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(&format!(
+                "nested MAX_DISPATCH_NESTING ({}) deep",
+                rdex::limits::MAX_DISPATCH_NESTING
+            )),
+            "{message}"
+        );
+        let ours = module.guest_results(&guest);
+        assert_eq!(
+            ours.hits,
+            rdex::limits::MAX_DISPATCH_NESTING as u64,
+            "the unhandled filter continued once per dispatch up to the ceiling"
+        );
+        assert_eq!(ours.code, STATUS_NONCONTINUABLE_EXCEPTION);
+    }
+
+    /// Task H1 fix round 1, item 3: many ordinary handled exceptions in a
+    /// row on **one** environment do not accumulate dispatch nesting.
+    /// `MAX_DISPATCH_NESTING` counts dispatches *in flight*; a run that ends
+    /// (lands in the `__except`) must put the count back, or the N-th
+    /// sequential exception would be refused. 120 is far past the ceiling
+    /// (34), so a dropped restore would trip well before the loop ends.
+    #[test]
+    fn a_hundred_handled_exceptions_in_a_row_never_hit_the_dispatch_ceiling() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let arena = Arena::new(46);
+        let mut guest = Guest::bare(&arena);
+        let mut builder = ModuleBuilder::new(&arena, &mut guest);
+        let reserved = arena.reserved();
+        let data_page = builder.base() + u64::from(fx::SYNTH_DATA_PAGE);
+        let (thunk_rva, slot) = builder.handler_thunk();
+        // An ordinary access violation under `__try`, handled to the landing.
+        let guarded = guarded(&mut builder, |a| {
+            Fault::WriteNull.emit(a, reserved, data_page)
+        });
+        let filter_at = filter(&mut builder, TAG_FILTER, EXCEPTION_EXECUTE_HANDLER);
+        let scopes = scope_table(&[Scope {
+            begin: builder.rva(guarded.try_begin),
+            end: builder.rva(guarded.try_end),
+            handler: builder.rva(filter_at),
+            jump_target: builder.rva(guarded.landing),
+        }]);
+        builder.function(
+            guarded.function,
+            guarded.end,
+            guarded_unwind_info(BOTH_HANDLERS, Some((thunk_rva, &scopes))),
+        );
+        let module = builder.finish(thunk_rva, slot);
+
+        for round in 0..120 {
+            module.clear_results(&arena, &mut guest);
+            let value = run_guest(&module, &mut guest, guarded.function).unwrap_or_else(|error| {
+                panic!("round {round}: a handled exception was refused — dispatch nesting did not reset: {error:#}")
+            });
+            assert_eq!(value, 7, "round {round}: the __except landed");
+            let results = module.guest_results(&guest);
+            assert_eq!(
+                results.log_names(),
+                ["filter", "landing"],
+                "round {round}: the filter ran and the handler landed"
+            );
+        }
+        eprintln!(
+            "seh (sequential dispatch): 120 handled exceptions on one environment, none refused (ceiling is {})",
+            rdex::limits::MAX_DISPATCH_NESTING
+        );
+    }
+
     // -----------------------------------------------------------------------
     // The scope's upper bound: a __try ending on the faulting call
     // -----------------------------------------------------------------------

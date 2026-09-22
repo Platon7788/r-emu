@@ -423,6 +423,7 @@ const DISPATCH_GAP: u64 = 0x100;
 // Nested calls
 // ---------------------------------------------------------------------------
 
+use crate::limits::MAX_DISPATCH_NESTING;
 /// How deep guest calls nest before the dispatcher calls the recursion a
 /// loop. Lives in the ceilings registry since wave 6 (D7); re-exported here.
 pub use crate::limits::MAX_GUEST_CALL_DEPTH;
@@ -827,6 +828,10 @@ pub struct ExceptionState {
     /// **Do not write this** — the loops own it; see [`landing`](Self::landing)
     /// for why it is still `pub`. Read it through [`depth`](Self::depth).
     pub depth: usize,
+    /// How many exception dispatches are in flight on the host stack: zero
+    /// between runs. Held to
+    /// [`MAX_DISPATCH_NESTING`] (task H1, G-S1).
+    dispatch_nesting: usize,
     /// How many runs owned by [`WindowsEnvironment::run_guest`] are on the
     /// stack: zero on the plain-hooks path, where no loop can restart the
     /// engine after a nested handler call stopped it.
@@ -1548,7 +1553,41 @@ impl WindowsEnvironment {
     /// [`dispatch_exception`](Self::dispatch_exception) with the
     /// `ContextFlags` the handlers are to see, which differ between a
     /// hardware exception and a raised one (measured; see the constants).
+    ///
+    /// **Every entry is counted, and the count is on the host's own
+    /// recursion** (task H1, G-S1). A dispatch re-enters this function in
+    /// two ways: a handler's guest run faults (one guest-call depth deeper,
+    /// which [`MAX_GUEST_CALL_DEPTH`] already bounds), and a frame handler
+    /// or the unhandled filter continues an `EXCEPTION_NONCONTINUABLE`
+    /// record, which [`continue_or_refuse`](Self::continue_or_refuse)
+    /// answers by dispatching `STATUS_NONCONTINUABLE_EXCEPTION` from here —
+    /// *after* the handler's guest call has returned, so the guest-call
+    /// depth is back where it was and nothing else counted it. A handler
+    /// that continues everything made that an unbounded host recursion and
+    /// a stack overflow no caller can catch; it is now refused by name at
+    /// [`MAX_DISPATCH_NESTING`].
     fn dispatch(
+        &mut self,
+        engine: &mut GuestEngine,
+        rest: &mut GuestHooks<'_>,
+        record: ExceptionRecord,
+        context: ThreadContext,
+        context_flags: u32,
+    ) -> Result<Dispatch> {
+        let nesting = self.state.exceptions.dispatch_nesting;
+        if nesting >= MAX_DISPATCH_NESTING {
+            return Err(EmulatorError::HookError(format!(
+                "exception dispatch is nested MAX_DISPATCH_NESTING ({MAX_DISPATCH_NESTING}) deep and {record} would be the next: the handlers keep continuing a noncontinuable exception (each continue is answered with STATUS_NONCONTINUABLE_EXCEPTION, which they continue too) or keep faulting. Windows raises each STATUS_NONCONTINUABLE_EXCEPTION from inside its dispatcher, so there the guest's own stack grows with every nested raise until the thread's stack is exhausted (not measured here); this dispatcher re-dispatches in the first exception's context, so the guest stack does not grow, and the chain is refused here instead of exhausting the host's stack"
+            )));
+        }
+        self.state.exceptions.dispatch_nesting = nesting + 1;
+        let outcome = self.dispatch_at_this_nesting(engine, rest, record, context, context_flags);
+        self.state.exceptions.dispatch_nesting = nesting;
+        outcome
+    }
+
+    /// [`dispatch`](Self::dispatch)'s body, one nesting level in.
+    fn dispatch_at_this_nesting(
         &mut self,
         engine: &mut GuestEngine,
         rest: &mut GuestHooks<'_>,

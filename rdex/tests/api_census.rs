@@ -799,7 +799,11 @@ const POPULATION_FLOOR: usize = 185;
 /// is the printout's "measured by re-running N sibling test binaries"
 /// in the same change, and the two numbers are meant to be read
 /// together.
-const BINARY_FLOOR: usize = 65;
+/// **68** since task H1 (2026-09-22: `hostile_input_test` — hostile dumps
+/// and demangler names built from recipes), measured over `4a6cc98` as 63;
+/// the union with task 6b (65 on `ce453bc`) was first set to 66 by
+/// addition and the merged gate printed 68, so the floor is the printout.
+const BINARY_FLOOR: usize = 68;
 
 /// The ceiling on registered APIs that **no** counted test binary calls.
 ///

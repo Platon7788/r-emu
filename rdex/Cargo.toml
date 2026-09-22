@@ -58,7 +58,7 @@ object = { version = "0.40", default-features = false, features = [
 # against libiberty's suite; `msvc-demangler` 0.11.0 is what `symbolic` ships.
 rustc-demangle = "0.1.28"
 cpp_demangle = { version = "0.5.1", default-features = false, features = ["std"] }
-msvc-demangler = "0.11.0"
+msvc-demangler = { package = "rdex-msvc-demangler", version = "0.11.0", path = "../vendor/msvc-demangler" }
 # SIMD pattern scans over sections (D4): `MZ`, `PE` followed by two NULs, `.?AV`, GUIDs. Already
 # in the lock through `object`; naming it here is what lets `rdex` call it.
 memchr = "2.8.3"

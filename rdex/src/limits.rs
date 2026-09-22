@@ -706,7 +706,8 @@ pub const MAX_HIERARCHY_PATH_STEPS: usize = 1_000_000;
 pub const MAX_RTTI_SLOTS_PER_IMAGE: usize = 4_000_000;
 
 /// The longest demangled name type recovery will publish, in bytes:
-/// 65,536.
+/// 65,536 — and, since task H1, the longest any of the three demangling
+/// wrappers returns.
 ///
 /// [`MAX_RTTI_NAME_LENGTH`] bounds the *input* a demangler is handed, and
 /// the three crates bound their own recursion — but rdex holds the
@@ -715,14 +716,18 @@ pub const MAX_RTTI_SLOTS_PER_IMAGE: usize = 4_000_000;
 /// half). An output above this is dropped with `PE0040` naming the
 /// descriptor and the length; the raw name stands.
 ///
-/// **Defence in depth, not a measured bound**: with the input capped at
-/// [`MAX_RTTI_NAME_LENGTH`] (4,096) and no amplification found by either
-/// seat's probes (110 bytes in, 115 out), nothing on this host reaches it
-/// and no test does (re-review R6). It is here so that a demangler which
-/// one day does amplify cannot make rdex hold the result.
+/// **Reached** (task H1, G6-3, correcting re-review R6's "nothing on this
+/// host reaches it"): a Rust v0 name's back-references expand
+/// exponentially — the outside review printed 327,678 bytes from an
+/// 86-byte name — and `rustc-demangle` stops only at its own 1,000,000 — and the ceiling was checked after rdex had allocated the
+/// whole rendering. Now [`crate::demangle::rust`] and
+/// [`crate::demangle::itanium`] render through a writer that stops at this
+/// many bytes, and [`crate::demangle::msvc`] (whose crate returns a whole
+/// `String`) checks it on return; each refuses with
+/// `DemangleError::RenderingTooLong`.
 ///
-/// Enforced by `rtti/msvc.rs` and `rtti/itanium.rs` at the demangle call
-/// sites.
+/// Enforced by `demangle/mod.rs` (all three wrappers) and, as before, by
+/// `rtti/msvc.rs` and `rtti/itanium.rs` at the demangle call sites.
 pub const MAX_DEMANGLED_LEN: usize = 65_536;
 
 // Wave 6 task 8 (dumps: call stacks, hidden modules, disk images, comment
@@ -889,6 +894,125 @@ pub const MAX_DECODE_BYTES_PER_IMAGE: u64 = 256 << 20;
 ///
 /// Enforced by `pointer_tables/jump.rs`.
 pub const MAX_JUMP_TABLE_ENTRIES_READ_PER_IMAGE: u64 = 1 << 24;
+
+// Wave 6 task H1 (the host process must not die on hostile input).
+
+/// How many `MINIDUMP_MEMORY_INFO` rows the hidden-module pass walks
+/// before refusing the list: 1,048,576.
+///
+/// `NumberOfEntries` is the file's number. The `minidump` crate will not
+/// allocate past the stream's bytes, but the pass built on those rows (the
+/// `MEM_IMAGE` aggregation by `AllocationBase`, the executable-allocation
+/// lookup for every header candidate) is work that follows the count, and
+/// a 48 MiB stream is a million rows. A process has one row per
+/// `VirtualQuery` region: measured over the 307 processes of this host on
+/// 2026-09-22, the largest was `Explorer.EXE` at 23,877 (then `rustc.exe`
+/// at 21,029 and `firefox.exe` at 10,714), so this is 44 times the largest
+/// real list seen, and the pass over it is `O(n log n)`. A longer list is
+/// refused with `PE0080` naming the count: the header sweep and the
+/// `MEM_IMAGE` evidence are not run, and the strict door refuses.
+///
+/// Enforced by `minidump_modules.rs` (`hidden_modules_with_diagnostics`).
+pub const MAX_MEMORY_INFO_ROWS: usize = 1 << 20;
+
+/// How many hidden modules one hidden-module check returns before it
+/// refuses: 65,536.
+///
+/// [`MAX_HIDDEN_MODULE_CANDIDATES`] bounds the header sweep only; the
+/// `MEM_IMAGE` evidence adds one finding per uncovered image allocation,
+/// which is bounded by [`MAX_MEMORY_INFO_ROWS`] and nothing tighter, and
+/// the `Ldr` evidence by three lists of [`MAX_LDR_ENTRIES`]. A clean
+/// process has none; a manual-mapping sample a handful. A dump with more
+/// than this many is a dump built to exhaust the reader, and the check
+/// refuses it by name (both doors) rather than returning the list.
+///
+/// Enforced by `minidump_modules.rs` (`hidden_modules_with_diagnostics`).
+pub const MAX_HIDDEN_MODULES: usize = 65_536;
+
+/// How many exception dispatches the SEH emulation keeps in flight on the
+/// host's stack before refusing the next one: 34, twice
+/// `MAX_GUEST_CALL_DEPTH + 1`.
+///
+/// Every guest-call depth, the run itself included, can hold one dispatch
+/// and the one re-dispatch of `STATUS_NONCONTINUABLE_EXCEPTION` a frame
+/// handler's continue of a noncontinuable record earns — the host was
+/// measured making exactly one (`tests/seh_host_oracle.rs`: the filter
+/// continues, is called again with `STATUS_NONCONTINUABLE_EXCEPTION`, and
+/// executes the handler). A handler that continues **every** record makes
+/// that chain endless, and the re-dispatch happens after the handler's guest
+/// call returned, so [`MAX_GUEST_CALL_DEPTH`] never sees it: before task H1
+/// it was a host recursion of about 11 KiB a level in a debug build, and a
+/// 2 MiB test thread died (`0xC00000FD`) between 150 and 200 levels in. At
+/// this ceiling the dispatch frames take about 380 KiB of a debug build's
+/// stack.
+///
+/// Enforced by `winapi/exceptions.rs` (`dispatch`), which refuses by name,
+/// saying that Windows would instead grow the guest's stack.
+pub const MAX_DISPATCH_NESTING: usize = 2 * (MAX_GUEST_CALL_DEPTH + 1);
+
+/// The longest MSVC-decorated name [`crate::demangle::msvc`] (and
+/// [`crate::demangle::any`] for a `?` or `.?A` name) hands to its
+/// demangler, in bytes: 4,096.
+///
+/// MSVC's own ceiling on a decorated name: the compiler replaces a longer
+/// one with a hash (`??@…@`, warning C4503), so no linker output carries a
+/// longer one. Measured on the largest PDB on this host (`combase.pdb`):
+/// every name longer than 4,096 bytes is an undecorated procedure name, not
+/// a mangled one. The vendored demangler refuses a nesting deeper than its
+/// `MAX_DEPTH` (64) by name, so this length is no longer what bounds the
+/// stack; it is still the longest name `msvc` and `any` will hand over.
+/// A longer name is refused (`DemangleError::TooLong`) without being demangled.
+///
+/// Enforced by `demangle/mod.rs` (`msvc`, `any`).
+pub const MAX_MSVC_MANGLED_LENGTH: usize = 4096;
+
+/// The longest Itanium or Rust mangled name [`crate::demangle::itanium`],
+/// [`crate::demangle::rust`] and [`crate::demangle::any`] hand to their
+/// demanglers, in bytes: 65,536.
+///
+/// A PDB symbol record's length is a `u16`, so no name the symbolizer
+/// reads is longer; the export and RTTI readers stop at 4,096 before this.
+/// Both crates bound their own recursion by a counter (`cpp_demangle`:
+/// parse 96, print 128; `rustc-demangle`: 500), so the stack they need is
+/// flat in the length — measured the same at 4,096 and 65,536 bytes — and
+/// this bounds only the parse's linear work and allocation. A longer name
+/// is refused (`DemangleError::TooLong`) without being demangled.
+///
+/// Enforced by `demangle/mod.rs` (`itanium`, `rust`, `any`).
+pub const MAX_MANGLED_LENGTH: usize = 65_536;
+
+/// The stack every call into the three demangling crates runs on, in
+/// bytes: 128 MiB, **reserved** — a thread commits only the pages its
+/// deepest call touches.
+///
+/// Measured 2026-09-22 on this host (the least stack each shape returned
+/// on, found by a child process per probe, `.claude/scratch/h1measure`),
+/// **debug** build, at each entry point's length ceiling:
+///
+/// | crate | worst shape measured | debug | release |
+/// |---|---|---:|---:|
+/// | `msvc-demangler` 0.11.0 | `P` pointer chain, 4,116 bytes | 41.0 MiB | 5.4 MiB |
+/// | `cpp_demangle` 0.5.1 | `decltype` expression chain, at its counter | 3.7 MiB | 0.4 MiB |
+/// | `rustc-demangle` 0.1.28 | nested `N` paths, at its counter | 0.5 MiB | < 64 KiB |
+///
+/// That 41 MiB figure is the unguarded crate: one pointer letter a frame,
+/// the whole 4,096-byte cap. The vendored counter refuses past 64 frames,
+/// which is what bounds the stack now; this reservation is the second line
+/// under it, still sized for the unguarded measurement. What the reservation costs is
+/// address space — one helper thread per calling thread — which a 64-bit
+/// process has to spare.
+///
+/// **A 64-bit host is assumed, and is what this project supports** (an
+/// x86-64 host with AVX; "32-bit" in rdex means a 32-bit *guest* — a PE32
+/// or a WoW64 dump — not a 32-bit host). On a 32-bit host a few of these
+/// helpers would exhaust the 2–4 GiB address space; the result is a named
+/// [`DemangleError::NoStack`](crate::demangle::DemangleError::NoStack)
+/// refusal — the helper thread fails to start and no name is demangled —
+/// never a crash or a fallback to the caller's stack. Cap the helper count
+/// or lower this constant if a 32-bit host is ever in scope.
+///
+/// Used by `demangle/own_stack.rs`.
+pub const DEMANGLER_STACK_SIZE: usize = 128 << 20;
 
 #[cfg(test)]
 mod tests {
@@ -1075,6 +1199,12 @@ mod tests {
             "MAX_FUNCTION_DECODE_BYTES",
             "MAX_DECODE_BYTES_PER_IMAGE",
             "MAX_JUMP_TABLE_ENTRIES_READ_PER_IMAGE",
+            // Wave 6 task H1 (hostile input).
+            "MAX_MEMORY_INFO_ROWS",
+            "MAX_HIDDEN_MODULES",
+            "MAX_DISPATCH_NESTING",
+            "MAX_MSVC_MANGLED_LENGTH",
+            "MAX_MANGLED_LENGTH",
         ] {
             assert!(
                 text.lines().any(|l| declared_max_constant(l) == Some(name)),

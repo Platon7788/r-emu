@@ -676,3 +676,120 @@ fn a_run_that_ends_at_a_foreign_pointer_says_foreign_not_not_code() {
         other => panic!("ended_by {other:?}, expected Foreign naming the value"),
     }
 }
+
+// ---------------------------------------------------------------------------
+// Task H1: a descriptor name that recurses the demangler past any stack a
+// caller has (G6-1, G6-2), reached through the scan itself
+// ---------------------------------------------------------------------------
+
+/// The caller's stack for the two image-level cases below: 512 KiB, half a
+/// Windows main thread. The worst MSVC name at the name ceiling needs about
+/// 41 MiB of stack in a debug build and the worst Itanium one about
+/// 3.7 MiB (`rdex::limits::DEMANGLER_STACK_SIZE`); the scan answers because
+/// the demangler runs on the stack rdex owns, not this one.
+fn scan_on_a_small_stack<T: Send + 'static>(scan: impl FnOnce() -> T + Send + 'static) -> T {
+    std::thread::Builder::new()
+        .stack_size(512 << 10)
+        .spawn(scan)
+        .expect("a small-stack thread")
+        .join()
+        .expect("the scan returned")
+}
+
+/// MSVC (G6-1): three `TypeDescriptor`s sharing a vftable — the majority
+/// rule takes it as type_info's — one of them named `.?AV?$A@` + `P`… +
+/// `M@@`, a class template whose argument is a pointer chain as long as
+/// `MAX_RTTI_NAME_LENGTH` lets the name be. The scan reads the name (it is
+/// within the ceiling) and demangles it at step 8; before task H1 that
+/// recursion killed the process in both builds. Now the scan returns and
+/// the descriptor is reported with its raw name.
+#[test]
+fn an_msvc_descriptor_name_that_recurses_the_demangler_is_scanned_without_dying() {
+    use rdex::limits::MAX_RTTI_NAME_LENGTH;
+    let deep = format!(
+        ".?AV?$A@{}M@@",
+        "P".repeat(MAX_RTTI_NAME_LENGTH - ".?AV?$A@M@@".len())
+    );
+    assert_eq!(deep.len(), MAX_RTTI_NAME_LENGTH);
+    let vftable = PREFERRED_BASE_64 + u64::from(RDATA_RVA);
+    let mut rdata = vec![0u8; 16];
+    let mut descriptors = Vec::new();
+    for name in [".?AVA@@", ".?AVB@@", deep.as_str()] {
+        while !rdata.len().is_multiple_of(8) {
+            rdata.push(0);
+        }
+        descriptors.push(PREFERRED_BASE_64 + u64::from(RDATA_RVA) + rdata.len() as u64);
+        rdata.extend_from_slice(&vftable.to_le_bytes());
+        rdata.extend_from_slice(&0u64.to_le_bytes());
+        rdata.extend_from_slice(name.as_bytes());
+        rdata.push(0);
+    }
+    let file = image_of(rdata);
+    let info = scan_on_a_small_stack(move || {
+        let image = PeImage::load(&file).expect("a well-formed PE32+");
+        rtti::recover_types_with(&image, None, &options()).expect("scans")
+    });
+    let hostile = info
+        .type_descriptors
+        .iter()
+        .find(|td| td.va == descriptors[2])
+        .unwrap_or_else(|| panic!("the deep descriptor is not reported: {}", info.diagnostics));
+    assert_eq!(hostile.raw_name, deep);
+    eprintln!(
+        "msvc deep descriptor: demangled to {:?} bytes",
+        hostile.name.as_ref().map(String::len)
+    );
+}
+
+/// Itanium (G6-2): a `__si_class_type_info` pair whose derived class is
+/// `A<decltype(&&…&g)>` — an expression chain as long as
+/// `MAX_RTTI_NAME_LENGTH` lets the name be, the deepest-framed shape
+/// measured for `cpp_demangle`. Its own counter refuses the name; before
+/// task H1 a debug build overflowed its stack first (at 64 pointers, a far
+/// shallower shape). Now the scan returns, the name is refused (`PE0040`),
+/// and the raw name stands.
+#[test]
+fn an_itanium_type_name_that_recurses_the_demangler_is_scanned_without_dying() {
+    use rdex::limits::MAX_RTTI_NAME_LENGTH;
+    let deep = {
+        let fixed = "1AIDtL_Z1gEEE".len();
+        let n = (MAX_RTTI_NAME_LENGTH - fixed) / 2;
+        format!("1AIDt{}L_Z1gEEE", "ad".repeat(n))
+    };
+    assert!(deep.len() <= MAX_RTTI_NAME_LENGTH);
+    let names = ["1B".to_string(), deep.clone()];
+    let name_bytes: usize = names.iter().map(|s| s.len() + 1).sum();
+    let objects = (RDATA_RVA as usize + name_bytes).div_ceil(8) * 8;
+    let mut rdata = vec![0u8; objects - RDATA_RVA as usize + 2 * 24];
+    let mut at = 0usize;
+    let mut name_va = Vec::new();
+    for name in &names {
+        name_va.push(PREFERRED_BASE_64 + u64::from(RDATA_RVA) + at as u64);
+        rdata[at..at + name.len()].copy_from_slice(name.as_bytes());
+        at += name.len() + 1;
+    }
+    let object_va = |i: usize| PREFERRED_BASE_64 + objects as u64 + (i * 24) as u64;
+    for (i, name) in name_va.iter().enumerate() {
+        let start = objects - RDATA_RVA as usize + i * 24;
+        rdata[start..start + 8].copy_from_slice(&ABI_SI_VTABLE.to_le_bytes());
+        rdata[start + 8..start + 16].copy_from_slice(&name.to_le_bytes());
+        // The deep class derives from `B`; `B` is a root.
+        let base = if i == 1 { object_va(0) } else { 0 };
+        rdata[start + 16..start + 24].copy_from_slice(&base.to_le_bytes());
+    }
+    let file = image_of(rdata);
+    let info = scan_on_a_small_stack(move || {
+        let image = PeImage::load(&file).expect("a well-formed PE32+");
+        rtti::recover_types_with(&image, None, &options()).expect("scans")
+    });
+    let hostile = info
+        .type_descriptors
+        .iter()
+        .find(|td| td.va == object_va(1))
+        .unwrap_or_else(|| panic!("the deep typeinfo is not reported: {}", info.diagnostics));
+    assert_eq!(hostile.raw_name, format!("_ZTS{deep}"));
+    assert_eq!(
+        hostile.name, None,
+        "cpp_demangle's own counter refuses the name"
+    );
+}

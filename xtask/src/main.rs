@@ -5692,12 +5692,14 @@ mod tests {
                 "remu64-coverage",
                 "remu64-protocol",
                 "remu64-tui",
+                "vendor/msvc-demangler",
                 "xtask",
             ]),
             "the workspace members changed. {RECORD_PATH} accounts for {ACCOUNTED_TREE} \
              only, because a sweep passes --test-workspace=false and scores every mutant \
-             with remu64's suite; that argument was written about the six members above. \
-             Decide what measures the new one before updating this list"
+             with remu64's suite. vendor/msvc-demangler is not in that sweep: its own \
+             tests and rdex's demangle oracle measure it. Decide what measures the next \
+             member before updating this list"
         );
     }
 
