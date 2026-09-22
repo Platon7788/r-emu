@@ -101,6 +101,22 @@ pub(crate) struct Module<'a> {
     /// Microsoft linker wrote them (the Rust scan's provenance rule, task
     /// 6b review I-6).
     pub rich_verified: bool,
+    /// Every RVA the `GuardCFFunctionTable` lists — the image's own list of
+    /// address-taken functions — or `None` for an image without one (wave 6
+    /// task 11b fix round 1, review I3: the slot walk stops at a word the
+    /// table does not list, because a virtual function is always
+    /// address-taken).
+    pub guard_fids: Option<HashSet<u32>>,
+}
+
+/// Every RVA `image`'s `GuardCFFunctionTable` lists, or `None` when it has
+/// none (or its reader refuses it — an unlisted table is no evidence).
+pub(crate) fn guard_fids(image: &PeImage) -> Option<HashSet<u32>> {
+    use crate::pe_load_config::{GuardTable, read_guard_table};
+    read_guard_table(image, GuardTable::CfFunction)
+        .ok()
+        .filter(|entries| !entries.is_empty())
+        .map(|entries| entries.iter().map(|entry| entry.rva).collect())
 }
 
 impl<'a> Module<'a> {
@@ -167,6 +183,7 @@ impl<'a> Module<'a> {
             source: "file",
             rich_verified: crate::pe_rich::read_rich_header(image.image())
                 .is_some_and(|rich| rich.checksum_ok),
+            guard_fids: guard_fids(image),
         };
         module.functions.sort_by_key(|f| f.begin);
         let (imports, refused) = import_slots(
@@ -295,6 +312,9 @@ impl<'a> Module<'a> {
                 memory.read(base, &mut page).is_ok()
                     && crate::pe_rich::read_rich_header(&page).is_some_and(|rich| rich.checksum_ok)
             },
+            guard_fids: crate::pe_image::PeImage::from_mapped_memory(memory, base)
+                .ok()
+                .and_then(|image| guard_fids(&image)),
         };
         module.functions.sort_by_key(|f| f.begin);
         // The one import reader, over the module's pages read as an image;
@@ -515,6 +535,17 @@ impl<'a> Module<'a> {
                     kind => kind,
                 },
             };
+            // Review I3: on an image that lists its address-taken
+            // functions, a code word it does not list is not a method.
+            if let Some(fids) = &self.guard_fids
+                && matches!(
+                    kind,
+                    SlotKind::Code | SlotKind::FunctionEntry | SlotKind::MidFunction
+                )
+                && !self.rva_of(value).is_some_and(|rva| fids.contains(&rva))
+            {
+                return (slots, VTableEnd::NotAddressTaken { at, value });
+            }
             let symbol = symbols.and_then(|s| s.symbol_at(value));
             let kind = match &symbol {
                 Some(name)
@@ -1187,5 +1218,101 @@ impl SlotBudget {
     /// How many slots were spent.
     pub fn spent(&self) -> usize {
         MAX_RTTI_SLOTS_PER_IMAGE - self.left.get()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A module of two sections — `.text` at 0x1000 (code) and `.rdata` at
+    /// 0x2000 (a run of pointers) — for the slot walk's own tests. The run
+    /// holds two pointers into `.text` that `fids` lists (methods), then one
+    /// into `.text` that it does not (a pointer to a string the linker
+    /// merged into the code section: `ucrtbase.dll`'s x86 shape), then a
+    /// zero.
+    fn module_with_a_run(fids: Option<&[u32]>) -> Module<'static> {
+        let base = 0x1_4000_0000u64;
+        let code = vec![0xC3u8; 0x1000];
+        let mut data = vec![0u8; 0x1000];
+        for (index, target) in [0x1000u32, 0x1010, 0x1800].iter().enumerate() {
+            data[index * 8..index * 8 + 8]
+                .copy_from_slice(&(base + u64::from(*target)).to_le_bytes());
+        }
+        Module {
+            base,
+            is_64: true,
+            size_of_image: 0x3000,
+            sections: vec![
+                SectionView {
+                    name: ".text".to_string(),
+                    rva: 0x1000,
+                    bytes: Cow::Owned(code),
+                    is_code: true,
+                    initialised: true,
+                    scanned: false,
+                    writable: false,
+                },
+                SectionView {
+                    name: ".rdata".to_string(),
+                    rva: 0x2000,
+                    bytes: Cow::Owned(data),
+                    is_code: false,
+                    initialised: true,
+                    scanned: true,
+                    writable: false,
+                },
+            ],
+            functions: Vec::new(),
+            functions_refused: None,
+            exports: HashMap::new(),
+            imports: Vec::new(),
+            imports_refused: None,
+            missing: Vec::new(),
+            source: "test",
+            rich_verified: false,
+            guard_fids: fids.map(|list| list.iter().copied().collect()),
+        }
+    }
+
+    /// Wave 6 task 11b fix round 2 (re-review N4): the slot walk stops at
+    /// the first word the image's Guard CF function table does not list —
+    /// every virtual function is address-taken — and walks on exactly as
+    /// before on an image that has no such table. Held here, on a crafted
+    /// module, so the rule does not depend on which PDBs a host's symbol
+    /// store happens to hold.
+    #[test]
+    fn the_slot_walk_stops_at_a_word_the_guard_cf_table_does_not_list() {
+        let headers = HashSet::new();
+        let accept = |_: u64, _: u64| None;
+        let budget = SlotBudget::new();
+        let start = 0x1_4000_2000u64;
+
+        let listed = module_with_a_run(Some(&[0x1000, 0x1010]));
+        let (slots, end) = listed.walk_slots(start, &headers, &accept, None, None, &budget);
+        assert_eq!(
+            slots.iter().map(|s| s.va).collect::<Vec<_>>(),
+            vec![0x1_4000_1000, 0x1_4000_1010],
+            "the two listed methods, and nothing after them"
+        );
+        assert_eq!(
+            end,
+            VTableEnd::NotAddressTaken {
+                at: start + 16,
+                value: 0x1_4000_1800
+            }
+        );
+
+        let unlisted = module_with_a_run(None);
+        let (slots, end) = unlisted.walk_slots(start, &headers, &accept, None, None, &budget);
+        assert_eq!(
+            slots.len(),
+            3,
+            "an image with no Guard CF table is walked exactly as before: {end:?}"
+        );
+        assert!(
+            matches!(end, VTableEnd::NotCode { .. }),
+            "and ends where it always did: {end:?}"
+        );
     }
 }

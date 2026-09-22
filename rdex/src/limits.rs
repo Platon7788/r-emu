@@ -1113,6 +1113,43 @@ pub const MAX_CLR_HEAP_BYTES_COPIED: u64 = 64 << 20;
 ///
 /// Enforced by `clr_metadata.rs` (the nesting pass).
 pub const MAX_CLR_NESTING_DEPTH: usize = 64;
+// Wave 6 task 11b (function discovery II).
+
+/// The most `SCOPE_TABLE_AMD64` records the SEH reader reads for one image,
+/// summed over every function whose handler names a scope table (or whose
+/// handler data is tested as one): 4,194,304 (2^22).
+///
+/// [`MAX_SCOPE_RECORDS`] bounds one table; it does not bound the product
+/// with the function count, and a nameless handler is *tested* as a scope
+/// table in every function that names it — a hostile image of 100,000
+/// functions each claiming 65,536 plausible records would be 6.5·10⁹ reads.
+/// `measured:` 2026-09-22 (`tests/pe_seh_host_oracle.rs`): the most on the
+/// reference DLLs is ntdll's, a few hundred records. Once spent, the tables
+/// after it are not read and `PE0113` says how many functions lost theirs.
+///
+/// Enforced by `pe_seh.rs` (`read_pe_seh_targets`).
+pub const MAX_SCOPE_RECORDS_PER_IMAGE: u64 = 1 << 22;
+
+/// The most bytes function discovery decodes for one image — the call walk
+/// of every `.pdata` extent on x64 and the straight-line descent on x86,
+/// together: 256 MiB, the jump-table decoder's figure
+/// ([`MAX_DECODE_BYTES_PER_IMAGE`]) for the same reason. Each function's
+/// walk is also held to [`MAX_FUNCTION_DECODE_BYTES`]. Every byte is decoded
+/// at most once per walk (instruction starts are remembered), so the work is
+/// linear in the ranges `.pdata` states; the ceiling bounds what a hostile
+/// table of overlapping ranges could make of it. Once spent, the walks after
+/// it are not made and `PE0115` says how many.
+///
+/// Enforced by `function_map/discovery.rs`.
+pub const MAX_DISCOVERY_DECODE_BYTES_PER_IMAGE: u64 = 256 << 20;
+
+/// The most unproven x86 call-target candidates one map holds: 1,048,576.
+/// `measured:` 2026-09-22 — `clmods.dll`, the largest x86 image in the
+/// corpus, yields a few thousand. Once reached, no further candidate is
+/// recorded and `PE0115` names the ceiling.
+///
+/// Enforced by `function_map/discovery.rs`.
+pub const MAX_FUNCTION_CANDIDATES: usize = 1 << 20;
 
 #[cfg(test)]
 mod tests {
@@ -1313,6 +1350,10 @@ mod tests {
             "MAX_CLR_NAME_LENGTH",
             "MAX_CLR_HEAP_BYTES_COPIED",
             "MAX_CLR_NESTING_DEPTH",
+            // Wave 6 task 11b (function discovery II).
+            "MAX_SCOPE_RECORDS_PER_IMAGE",
+            "MAX_DISCOVERY_DECODE_BYTES_PER_IMAGE",
+            "MAX_FUNCTION_CANDIDATES",
         ] {
             assert!(
                 text.lines().any(|l| declared_max_constant(l) == Some(name)),

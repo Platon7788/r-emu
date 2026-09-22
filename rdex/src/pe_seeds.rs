@@ -131,6 +131,12 @@ pub enum EntryKind {
         /// Which kind of funclet.
         kind: CxxFuncletKind,
     },
+    /// The language-specific handler an x64 `UNWIND_INFO` names
+    /// (`ExceptionHandler`, under `UNW_FLAG_EHANDLER` / `UNW_FLAG_UHANDLER`)
+    /// — `__C_specific_handler`'s import thunk, a `__GSHandlerCheck*`, a
+    /// runtime's own personality routine. Wave 6 task 11b (VectRE's
+    /// `read_pe_seh_targets` request): [`crate::pe_seh::read_pe_seh_targets`].
+    ExceptionHandler,
 }
 
 /// Which C++ EH funclet a [`EntryKind::CxxFunclet`] seed is.
@@ -180,6 +186,7 @@ impl EntryKind {
             EntryKind::CxxFunclet {
                 kind: CxxFuncletKind::SeparatedSegment,
             } => "separated code segment",
+            EntryKind::ExceptionHandler => "exception handler",
         }
     }
 }
@@ -370,7 +377,7 @@ pub fn entry_points_with_diagnostics(image: &PeImage) -> Result<(Vec<Seed>, Diag
 /// Push `va` as a seed of `kind` when it lies where that kind belongs —
 /// in an executable section for a code kind, inside the image for an IAT
 /// slot — else record a `PE0018` and drop it.
-fn push_checked(
+pub(crate) fn push_checked(
     image: &PeImage,
     seeds: &mut Vec<Seed>,
     diagnostics: &mut Diagnostics,

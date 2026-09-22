@@ -319,6 +319,7 @@ const PE_TABLE: [Row; 16] = [
             reader("src/pe_exception.rs", "read_unwind_info"),
             reader("src/unwind.rs", "virtual_unwind"),
             reader("src/pe_exception.rs", "chain_parent"),
+            reader("src/pe_seh.rs", "read_pe_seh_targets"),
         ],
         compared_by: &[
             oracle(
@@ -345,10 +346,14 @@ const PE_TABLE: [Row; 16] = [
                 "tests/unwind_host_oracle.rs",
                 "a_second_module_in_the_same_environment_is_answered_from_its_own_table",
             ),
+            oracle(
+                "tests/pe_seh_host_oracle.rs",
+                "the_seh_reader_agrees_with_dumpbin_on_every_handler_and_scope_table",
+            ),
         ],
         refusal: None,
         status: Status::Compared,
-        note: "the table is read as the file stores it and compared entry for entry with RtlLookupFunctionTable; lookup_runtime_function is compared with RtlLookupFunctionEntry. The guest can call it: the RtlLookupFunctionEntry shim (winapi/unwind.rs) reads the same table out of guest memory, caches it per module base, and is compared with the host's own function probe for probe — the entry's address inside the mapped .pdata, the twelve bytes there, and *ImageBase. Since hardening wave 5 task 1 the UNWIND_INFO behind an entry is read too (read_unwind_info, pe_exception.rs) and followed by the unwinder (unwind.rs::virtual_unwind), compared frame by frame with the host's RtlVirtualUnwind on a synthetic stack (virtual_unwind_host_oracle.rs); RUNTIME_FUNCTION_INDIRECT is interpreted because the host interprets it. Task 7 added chain_parent (pe_exception.rs), the static reader of a fragment's chained UNWIND_INFO, compared on every chained entry of the sample with the host's RtlLookupFunctionEntry answering the fragment",
+        note: "the table is read as the file stores it and compared entry for entry with RtlLookupFunctionTable; lookup_runtime_function is compared with RtlLookupFunctionEntry. The guest can call it: the RtlLookupFunctionEntry shim (winapi/unwind.rs) reads the same table out of guest memory, caches it per module base, and is compared with the host's own function probe for probe — the entry's address inside the mapped .pdata, the twelve bytes there, and *ImageBase. Since hardening wave 5 task 1 the UNWIND_INFO behind an entry is read too (read_unwind_info, pe_exception.rs) and followed by the unwinder (unwind.rs::virtual_unwind), compared frame by frame with the host's RtlVirtualUnwind on a synthetic stack (virtual_unwind_host_oracle.rs); RUNTIME_FUNCTION_INDIRECT is interpreted because the host interprets it. Task 7 added chain_parent (pe_exception.rs), the static reader of a fragment's chained UNWIND_INFO, compared on every chained entry of the sample with the host's RtlLookupFunctionEntry answering the fragment. Wave 6 task 11b added read_pe_seh_targets (pe_seh.rs): every primary's language handler and, where the handler's name, its code shape or the data's structure says so, its SCOPE_TABLE_AMD64 record by record — compared with dumpbin /unwindinfo run with each image's PDB beside it (pe_seh_host_oracle.rs)",
     },
     Row {
         id: 4,
@@ -860,7 +865,7 @@ const STREAM_TABLE: [Row; 22] = [
 /// sample with it; every directory they declare is one the census already
 /// classifies (measured: `pe_ignored` stayed 0).
 /// classifies, so `pe_ignored` stayed 0.
-const PE_ORACLES: [(&str, &str); 15] = [
+const PE_ORACLES: [(&str, &str); 16] = [
     ("tests/pe_image_host_oracle.rs", "REFERENCE_MODULES"),
     ("tests/pe_process_host_oracle.rs", "REFERENCE_MODULES"),
     ("tests/pe_symbolizer_host_oracle.rs", "MODULES"),
@@ -898,6 +903,9 @@ const PE_ORACLES: [(&str, &str); 15] = [
     // Its `WOW64_MODULES` are `SysWOW64` twins and, like the other
     // oracles', are not sampled.
     ("tests/function_map_host_oracle.rs", "REFERENCE_MODULES"),
+    // Wave 6 task 11b (the SEH reader held to `dumpbin /unwindinfo`): the
+    // same eight modules as the function-map oracle, all already sampled.
+    ("tests/pe_seh_host_oracle.rs", "REFERENCE_MODULES"),
 ];
 
 /// The images the PE half counts presence over: the union of the module lists

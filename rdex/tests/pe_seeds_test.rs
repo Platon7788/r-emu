@@ -889,3 +889,338 @@ fn a_funclet_outside_code_is_a_finding_not_a_seed() {
         dropped[0]
     );
 }
+
+// ===========================================================================
+// Wave 6 task 11b: `read_pe_seh_targets` (VectRE's request)
+// ===========================================================================
+
+use rdex::pe_seh::{ScopeRecognition, read_pe_seh_targets, read_pe_seh_targets_with};
+
+/// A fourth handled function, beside the scope fixture's three.
+const SECOND_BEGIN: u32 = TEXT_RVA + 0x70;
+const INFO_SECOND: u32 = DATA_RVA + 0x280;
+
+/// [`scope_fixture`] with the nameless handler at `GS_SEH_HANDLER_RVA` over
+/// `first` (the function `TEXT_RVA + 0x40..0x50`), and — when `second` is
+/// given — a fourth function `TEXT_RVA + 0x70..0x80` naming the same handler
+/// over `second`.
+fn seh_fixture(first: &[ScopeEntry], second: Option<&[ScopeEntry]>) -> Vec<u8> {
+    let imports = build_import_blob(
+        RDATA_RVA,
+        8,
+        &[Library::new(
+            "ntdll.dll",
+            &[Wanted::Name("__C_specific_handler")],
+        )],
+    );
+    let slot = imports.slot_of("__C_specific_handler");
+    let mut code = vec![0xC3u8; 0x300];
+    let disp = i64::from(slot) - i64::from(THUNK_RVA + 6);
+    let thunk = THUNK_RVA - TEXT_RVA;
+    code[thunk as usize] = 0xFF;
+    code[thunk as usize + 1] = 0x25;
+    code[thunk as usize + 2..thunk as usize + 6].copy_from_slice(&(disp as i32).to_le_bytes());
+    let mut data = vec![0u8; 0x300];
+    let c_specific = unwind_info(
+        THUNK_RVA,
+        &scope_table_bytes(&[
+            ScopeEntry::new(TEXT_RVA, TEXT_RVA + 0x10, FILTER_RVA, TEXT_RVA + 0x08),
+            ScopeEntry::new(TEXT_RVA + 0x10, TEXT_RVA + 0x20, 1, TEXT_RVA + 0x18),
+            ScopeEntry::new(TEXT_RVA + 0x20, TEXT_RVA + 0x30, FINALLY_RVA, 0),
+        ]),
+    );
+    data[..c_specific.len()].copy_from_slice(&c_specific);
+    let first = unwind_info(GS_SEH_HANDLER_RVA, &scope_table_bytes(first));
+    data[0x100..0x100 + first.len()].copy_from_slice(&first);
+    let unknown = unwind_info(UNKNOWN_HANDLER_RVA, &0xFFFF_FFFFu32.to_le_bytes());
+    data[0x200..0x200 + unknown.len()].copy_from_slice(&unknown);
+    let mut pdata = vec![
+        (TEXT_RVA, TEXT_RVA + 0x30, INFO_C_SPECIFIC),
+        (TEXT_RVA + 0x40, TEXT_RVA + 0x50, INFO_GS_SEH),
+        (TEXT_RVA + 0x60, TEXT_RVA + 0x70, INFO_UNKNOWN),
+    ];
+    if let Some(second) = second {
+        let second = unwind_info(GS_SEH_HANDLER_RVA, &scope_table_bytes(second));
+        data[0x280..0x280 + second.len()].copy_from_slice(&second);
+        pdata.push((SECOND_BEGIN, SECOND_BEGIN + 0x10, INFO_SECOND));
+    }
+    Fixture::x64()
+        .section(Section::text(code))
+        .imports(&imports)
+        .section(Section::data(data))
+        .exception_directory(PDATA_RVA, &build_exception_blob(&pdata))
+        .build()
+}
+
+/// A scope record of the function `TEXT_RVA + 0x40..0x50` that passes the
+/// structural test: an `__except` with a filter, its landing pad inside.
+fn good_record() -> ScopeEntry {
+    ScopeEntry::new(
+        TEXT_RVA + 0x40,
+        TEXT_RVA + 0x50,
+        FILTER_RVA,
+        TEXT_RVA + 0x48,
+    )
+}
+
+#[test]
+fn seh_targets_name_every_handler_and_read_a_table_only_when_something_says_it_is_one() {
+    let (file, _) = scope_fixture();
+    let image = PeImage::load(&file).expect("loads");
+    let base = image.base();
+    let targets = read_pe_seh_targets(&image).expect("reads");
+    assert_eq!(
+        targets.handlers,
+        vec![THUNK_RVA, GS_SEH_HANDLER_RVA, UNKNOWN_HANDLER_RVA]
+    );
+    let function = |begin: u32| {
+        targets
+            .functions
+            .iter()
+            .find(|f| f.begin == begin)
+            .unwrap_or_else(|| panic!("no function at {begin:#x}: {targets:#?}"))
+    };
+    // By name: the import thunk's `__C_specific_handler`.
+    let named = function(TEXT_RVA);
+    assert_eq!(named.handler_kind, Some(HandlerKind::CSpecificHandler));
+    assert_eq!(named.recognised, Some(ScopeRecognition::Name));
+    assert_eq!(named.scope_table.as_ref().map(|t| t.entries.len()), Some(3));
+    // No name and no measured shape (its code is `ret`s): the structure.
+    let structural = function(TEXT_RVA + 0x40);
+    assert_eq!(structural.handler_kind, None);
+    assert_eq!(structural.recognised, Some(ScopeRecognition::Structure));
+    assert_eq!(
+        structural.scope_table.as_ref().map(|t| t.entries.clone()),
+        Some(vec![good_record()])
+    );
+    // Data that reads as 0xFFFFFFFF records: not a table, and said so.
+    let unknown = function(TEXT_RVA + 0x60);
+    assert_eq!((unknown.recognised, &unknown.scope_table), (None, &None));
+    assert_eq!(targets.diagnostics.by_code("PE0111").len(), 1);
+    let refused = targets.diagnostics.by_code("PE0112");
+    assert_eq!(refused.len(), 1, "{}", targets.diagnostics);
+    assert!(
+        refused[0].message.contains("MAX_SCOPE_RECORDS"),
+        "{}",
+        refused[0]
+    );
+
+    // With the PDB's name for the nameless handler, the name decides.
+    let symbols = |va: u64| {
+        (va == base + u64::from(GS_SEH_HANDLER_RVA)).then(|| "__GSHandlerCheck_SEH".to_string())
+    };
+    let with_names = read_pe_seh_targets_with(&image, &symbols).expect("reads");
+    let gs = with_names
+        .functions
+        .iter()
+        .find(|f| f.begin == TEXT_RVA + 0x40)
+        .unwrap();
+    assert_eq!(gs.handler_kind, Some(HandlerKind::GsHandlerCheckSeh));
+    assert_eq!(gs.recognised, Some(ScopeRecognition::Name));
+
+    // VectRE's raw shape: the four RVAs as stored, per recognised table.
+    assert_eq!(
+        targets.scopes(),
+        vec![
+            (
+                THUNK_RVA,
+                vec![
+                    TEXT_RVA,
+                    TEXT_RVA + 0x10,
+                    FILTER_RVA,
+                    TEXT_RVA + 0x08,
+                    TEXT_RVA + 0x10,
+                    TEXT_RVA + 0x20,
+                    1,
+                    TEXT_RVA + 0x18,
+                    TEXT_RVA + 0x20,
+                    TEXT_RVA + 0x30,
+                    FINALLY_RVA,
+                    0,
+                ]
+            ),
+            (
+                GS_SEH_HANDLER_RVA,
+                vec![
+                    TEXT_RVA + 0x40,
+                    TEXT_RVA + 0x50,
+                    FILTER_RVA,
+                    TEXT_RVA + 0x48
+                ]
+            ),
+        ]
+    );
+
+    // The seeds: every handler, the filter, the finally — never a
+    // JumpTarget (the `__except` block inside the function).
+    let (seeds, diagnostics) = targets.seeds(&image);
+    assert!(diagnostics.is_empty(), "{diagnostics}");
+    assert_eq!(
+        seeds,
+        vec![
+            Seed::new(base + u64::from(FILTER_RVA), EntryKind::ScopeFilter),
+            Seed::new(base + u64::from(FINALLY_RVA), EntryKind::ScopeHandler),
+            Seed::new(base + u64::from(THUNK_RVA), EntryKind::ExceptionHandler),
+            Seed::new(
+                base + u64::from(GS_SEH_HANDLER_RVA),
+                EntryKind::ExceptionHandler
+            ),
+            Seed::new(
+                base + u64::from(UNKNOWN_HANDLER_RVA),
+                EntryKind::ExceptionHandler
+            ),
+        ]
+    );
+    for jump_target in [TEXT_RVA + 0x08, TEXT_RVA + 0x18, TEXT_RVA + 0x48] {
+        assert!(
+            seeds.iter().all(|s| s.va != base + u64::from(jump_target)),
+            "the __except block at {jump_target:#x} is not a function start"
+        );
+    }
+}
+
+/// Each clause of the structural test, broken alone in one record of the
+/// nameless handler's table: the handler's data is then not read as a scope
+/// table, and the note names the clause. The control (the constant
+/// `EXCEPTION_EXECUTE_HANDLER` with the landing pad inside) is read.
+#[test]
+fn every_clause_of_the_structural_test_refuses_a_table_alone() {
+    let t = TEXT_RVA;
+    let cases: [(&str, ScopeEntry, Option<&str>); 7] = [
+        (
+            "control: EXCEPTION_EXECUTE_HANDLER, landing pad inside",
+            ScopeEntry::new(t + 0x40, t + 0x50, 1, t + 0x48),
+            None,
+        ),
+        (
+            "begin not below end",
+            ScopeEntry::new(t + 0x48, t + 0x44, FILTER_RVA, t + 0x48),
+            Some("is not below EndAddress"),
+        ),
+        (
+            "the __try range outside the function",
+            ScopeEntry::new(t + 0x40, t + 0x58, FILTER_RVA, t + 0x48),
+            Some("is not inside one range of the function"),
+        ),
+        (
+            "HandlerAddress neither 1 nor code",
+            ScopeEntry::new(t + 0x40, t + 0x50, DATA_RVA + 0x10, t + 0x48),
+            Some("is neither 1 (EXCEPTION_EXECUTE_HANDLER) nor code"),
+        ),
+        (
+            "JumpTarget outside the function",
+            ScopeEntry::new(t + 0x40, t + 0x50, FILTER_RVA, t + 0x08),
+            Some("is not inside the function"),
+        ),
+        (
+            "a __finally whose handler is the constant 1",
+            ScopeEntry::new(t + 0x40, t + 0x50, 1, 0),
+            Some("(a __finally) and HandlerAddress 0x1 is not code"),
+        ),
+        (
+            "a __finally whose handler is not code",
+            ScopeEntry::new(t + 0x40, t + 0x50, DATA_RVA + 0x10, 0),
+            Some("(a __finally) and HandlerAddress"),
+        ),
+    ];
+    for (what, record, refusal) in cases {
+        let image = PeImage::load(&seh_fixture(&[good_record(), record], None)).expect("loads");
+        let targets = read_pe_seh_targets(&image).expect("reads");
+        let function = targets
+            .functions
+            .iter()
+            .find(|f| f.begin == t + 0x40)
+            .expect("the function is there");
+        let ranges = function.ranges();
+        let table = ScopeTable {
+            entries: vec![good_record(), record],
+        };
+        let mismatch = rdex::scope_structure_mismatch(&image, &ranges, &table);
+        match refusal {
+            None => {
+                assert_eq!(mismatch, None, "{what}");
+                assert_eq!(
+                    function.recognised,
+                    Some(ScopeRecognition::Structure),
+                    "{what}"
+                );
+            }
+            Some(clause) => {
+                assert!(
+                    mismatch.as_deref().is_some_and(|m| m.contains(clause)),
+                    "{what}: {mismatch:?}"
+                );
+                assert_eq!(function.scope_table, None, "{what}: read anyway");
+                let note = targets.diagnostics.by_code("PE0112");
+                assert!(
+                    note.iter()
+                        .any(|n| n.message.contains(clause) && n.message.contains("record 1")),
+                    "{what}: {}",
+                    targets.diagnostics
+                );
+            }
+        }
+    }
+}
+
+/// The structural rule is per handler: one function naming it whose data
+/// fails is enough to read none of that handler's tables — a rule that holds
+/// "mostly" is a guess.
+#[test]
+fn one_failing_function_leaves_every_table_of_its_handler_unread() {
+    let good_second = [ScopeEntry::new(
+        SECOND_BEGIN,
+        SECOND_BEGIN + 0x10,
+        FILTER_RVA,
+        SECOND_BEGIN + 0x08,
+    )];
+    let image = PeImage::load(&seh_fixture(&[good_record()], Some(&good_second))).expect("loads");
+    let targets = read_pe_seh_targets(&image).expect("reads");
+    let recognised = |targets: &rdex::SehTargets, begin: u32| {
+        targets
+            .functions
+            .iter()
+            .find(|f| f.begin == begin)
+            .and_then(|f| f.recognised)
+    };
+    assert_eq!(
+        recognised(&targets, TEXT_RVA + 0x40),
+        Some(ScopeRecognition::Structure)
+    );
+    assert_eq!(
+        recognised(&targets, SECOND_BEGIN),
+        Some(ScopeRecognition::Structure)
+    );
+
+    // The second function's landing pad moved into the first function.
+    let bad_second = [ScopeEntry::new(
+        SECOND_BEGIN,
+        SECOND_BEGIN + 0x10,
+        FILTER_RVA,
+        TEXT_RVA + 0x48,
+    )];
+    let image = PeImage::load(&seh_fixture(&[good_record()], Some(&bad_second))).expect("loads");
+    let targets = read_pe_seh_targets(&image).expect("reads");
+    assert_eq!(recognised(&targets, TEXT_RVA + 0x40), None);
+    assert_eq!(recognised(&targets, SECOND_BEGIN), None);
+    let note = targets.diagnostics.by_code("PE0112");
+    assert_eq!(note.len(), 2, "{}", targets.diagnostics);
+    assert!(
+        note.iter().any(|n| n
+            .message
+            .contains(&format!("the function at RVA {SECOND_BEGIN:#x}"))
+            && n.message.contains("JumpTarget")),
+        "{}",
+        targets.diagnostics
+    );
+}
+
+/// A PE32 image has no `.pdata`: no handler, no table, no error — its
+/// handlers are the SafeSEH table's.
+#[test]
+fn a_pe32_image_has_no_seh_targets() {
+    let file = Fixture::x86().section(Section::text(text())).build();
+    let image = PeImage::load(&file).expect("loads");
+    let targets = read_pe_seh_targets(&image).expect("reads");
+    assert!(targets.handlers.is_empty() && targets.functions.is_empty());
+}

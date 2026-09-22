@@ -812,7 +812,9 @@ const POPULATION_FLOOR: usize = 185;
 /// **73** since task 12 (2026-09-22: `clr_metadata_test`,
 /// `clr_metadata_host_oracle`, `clr_metadata_memory`), from the merged
 /// gate's printout over FAR — measured, not added.
-const BINARY_FLOOR: usize = 73;
+/// **74** since task 11b (2026-09-23: `pe_seh_host_oracle`), from the
+/// merged gate's printout over task 12 — measured, not added.
+const BINARY_FLOOR: usize = 74;
 
 /// The ceiling on registered APIs that **no** counted test binary calls.
 ///

@@ -1,0 +1,617 @@
+//! Function discovery from the code and the relocations — wave 6 task 11b.
+//! See the parent module's "Discovery" section for what each source is, the
+//! rule that keeps it free of false starts, and what was measured.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ops::Range;
+
+use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, OpKind};
+
+use crate::limits::{
+    MAX_DISCOVERY_DECODE_BYTES_PER_IMAGE, MAX_FUNCTION_CANDIDATES, MAX_FUNCTION_DECODE_BYTES,
+};
+use crate::pe_image::PeImage;
+use crate::pe_relocations::{IMAGE_REL_BASED_DIR64, relocation_blocks};
+
+/// The image's decode budget and what spending it cost.
+pub(crate) struct Budget {
+    left: u64,
+    /// The byte ceiling this budget started with, for the message.
+    pub byte_limit: u64,
+    /// The candidate ceiling.
+    pub candidate_limit: usize,
+    /// Bytes decoded, for the summary.
+    pub decoded: u64,
+    /// Walks cut at [`MAX_FUNCTION_DECODE_BYTES`].
+    pub long_walks: usize,
+    /// Walks not made (or cut) because the image budget was spent.
+    pub walks_not_made: usize,
+    /// Whether [`MAX_FUNCTION_CANDIDATES`] was reached.
+    pub candidates_capped: bool,
+    /// Whether the byte limit is the image's proportional one (`4 × code +
+    /// 1 MiB`) rather than the registry's ceiling — for the message.
+    pub proportional: bool,
+}
+
+impl Budget {
+    /// The budget for `image`: [`MAX_DISCOVERY_DECODE_BYTES_PER_IMAGE`], or
+    /// `4 × the image's executable bytes + 1 MiB` when that is smaller
+    /// (review I2: a walk per `.pdata` range, each over the same bytes,
+    /// made the work the ranges' sum, not the code's size — 268,435,456
+    /// bytes, 63 s release, from a 1.1 MiB image). An honest image decodes
+    /// about its code once (`vectre.exe`: 4.94 MB for about 5 MB of
+    /// `.text`, measured), so four times leaves it room.
+    pub(crate) fn for_image(image: &PeImage) -> Self {
+        let code: u64 = image
+            .sections()
+            .iter()
+            .filter(|s| image.is_code_rva(s.rva))
+            .map(|s| u64::from(s.virtual_size.max(s.raw_size)))
+            .sum();
+        let proportional = code.saturating_mul(4).saturating_add(1 << 20);
+        let mut budget = Self::with_limits(
+            proportional.min(MAX_DISCOVERY_DECODE_BYTES_PER_IMAGE),
+            MAX_FUNCTION_CANDIDATES,
+        );
+        budget.proportional = proportional < MAX_DISCOVERY_DECODE_BYTES_PER_IMAGE;
+        budget
+    }
+
+    /// A budget of `bytes` decoded and `candidates` held — the registry's
+    /// ceilings, small ones in the ceilings' tests; [`for_image`](Self::for_image) for a map.
+    pub(crate) fn with_limits(bytes: u64, candidates: usize) -> Self {
+        Budget {
+            left: bytes,
+            byte_limit: bytes,
+            candidate_limit: candidates,
+            proportional: false,
+            decoded: 0,
+            long_walks: 0,
+            walks_not_made: 0,
+            candidates_capped: false,
+        }
+    }
+
+    fn spent(&self) -> bool {
+        self.left == 0
+    }
+
+    /// Charge `len` bytes; `false` when the budget cannot pay.
+    fn charge(&mut self, len: u64) -> bool {
+        if self.left < len {
+            self.left = 0;
+            return false;
+        }
+        self.left -= len;
+        self.decoded += len;
+        true
+    }
+}
+
+/// Decode one instruction at `rva`, bounded by `end` (exclusive) and the
+/// image. `None` for an invalid instruction or one that would cross `end`.
+fn decode_at(image: &PeImage, bitness: u32, rva: u32, end: u32) -> Option<Instruction> {
+    let bytes = image.image();
+    let end = (end as usize).min(bytes.len());
+    let start = rva as usize;
+    let slice = bytes.get(start..end)?;
+    if slice.is_empty() {
+        return None;
+    }
+    let ip = image.base().checked_add(u64::from(rva))?;
+    let mut decoder = Decoder::with_ip(bitness, slice, ip, DecoderOptions::NONE);
+    let instruction = decoder.decode();
+    (!instruction.is_invalid()).then_some(instruction)
+}
+
+/// The RVA of a near branch's target, when it lies inside the image.
+fn near_target(image: &PeImage, instruction: &Instruction) -> Option<u32> {
+    if !matches!(
+        instruction.op0_kind(),
+        OpKind::NearBranch64 | OpKind::NearBranch32 | OpKind::NearBranch16
+    ) {
+        return None;
+    }
+    instruction
+        .near_branch_target()
+        .checked_sub(image.base())
+        .filter(|rva| *rva < image.size_of_image())
+        .and_then(|rva| u32::try_from(rva).ok())
+}
+
+// ===========================================================================
+// x64: the direct calls inside `.pdata`'s extents
+// ===========================================================================
+
+/// Every `call rel32` target the walk of each function's `.pdata` ranges
+/// reaches (target → the lowest call site), for the functions `functions`
+/// lists — each one's primary extent and chained fragments, sorted.
+///
+/// The walk starts at every range's first byte and follows the fall-through,
+/// conditional branches and unconditional jumps whose target is inside one
+/// of the function's ranges; a jump out of them ends the path (a tail jump,
+/// never followed and never a start); `ret`, an indirect jump, an interrupt
+/// and an invalid or `ud2` instruction end it too. A call is recorded and
+/// not followed. So only bytes the function's own control flow reaches from
+/// its entry are decoded — data a compiler placed inside an extent (a jump
+/// table after the `jmp` that reads it) is not read as code.
+pub(super) fn call_targets(
+    image: &PeImage,
+    functions: &[Vec<Range<u32>>],
+    budget: &mut Budget,
+) -> BTreeMap<u32, u32> {
+    let mut targets: BTreeMap<u32, u32> = BTreeMap::new();
+    for (index, ranges) in functions.iter().enumerate() {
+        if budget.spent() {
+            budget.walks_not_made += functions.len() - index;
+            break;
+        }
+        walk_extent(image, ranges, budget, &mut targets);
+    }
+    targets
+}
+
+/// One function's walk — see [`call_targets`].
+fn walk_extent(
+    image: &PeImage,
+    ranges: &[Range<u32>],
+    budget: &mut Budget,
+    targets: &mut BTreeMap<u32, u32>,
+) {
+    let range_of = |rva: u32| -> Option<&Range<u32>> {
+        let at = ranges.partition_point(|r| r.start <= rva);
+        at.checked_sub(1)
+            .map(|i| &ranges[i])
+            .filter(|r| rva < r.end)
+    };
+    let mut visited: HashSet<u32> = HashSet::new();
+    let mut pending: Vec<u32> = ranges.iter().map(|r| r.start).collect();
+    let mut decoded_here: u64 = 0;
+    while let Some(mut at) = pending.pop() {
+        while let Some(range) = range_of(at) {
+            if !visited.insert(at) {
+                break;
+            }
+            let Some(instruction) = decode_at(image, 64, at, range.end) else {
+                break;
+            };
+            let len = instruction.len() as u32;
+            if decoded_here + u64::from(len) > u64::from(MAX_FUNCTION_DECODE_BYTES) {
+                budget.long_walks += 1;
+                return;
+            }
+            if !budget.charge(u64::from(len)) {
+                budget.walks_not_made += 1;
+                return;
+            }
+            decoded_here += u64::from(len);
+            let Some(next) = at.checked_add(len) else {
+                break;
+            };
+            match instruction.flow_control() {
+                FlowControl::Call => {
+                    if let Some(target) = near_target(image, &instruction)
+                        && target != next
+                        && image.is_code_rva(target)
+                    {
+                        let site = targets.entry(target).or_insert(at);
+                        *site = (*site).min(at);
+                    }
+                    at = next;
+                }
+                FlowControl::ConditionalBranch => {
+                    if let Some(target) = near_target(image, &instruction)
+                        && range_of(target).is_some()
+                    {
+                        pending.push(target);
+                    }
+                    at = next;
+                }
+                FlowControl::UnconditionalBranch => {
+                    match near_target(image, &instruction).filter(|&t| range_of(t).is_some()) {
+                        Some(target) => at = target,
+                        None => break,
+                    }
+                }
+                FlowControl::Next | FlowControl::IndirectCall | FlowControl::XbeginXabortXend => {
+                    at = next
+                }
+                FlowControl::Return
+                | FlowControl::IndirectBranch
+                | FlowControl::Interrupt
+                | FlowControl::Exception => break,
+            }
+        }
+    }
+}
+
+// ===========================================================================
+// x64: the delay-load stubs
+// ===========================================================================
+
+/// Every x64 delay-load stub in `image`'s executable sections: the
+/// `__imp_load_<name>` thunk MSVC's linker emits per delay-loaded import,
+/// `lea rax, [rip + slot]` (`48 8D 05 disp32`) then `jmp rel32` (`E9`) to
+/// the library's `__tailMerge_<dll>`, where `slot` is one of the delay-load
+/// IAT slots (`delay_slots`) and the jump lands in code. Stub → its slot.
+///
+/// The rule is the metadata's: the `lea` names a slot the delay-import
+/// directory declares, so no other code matches. It is read from the code
+/// rather than from the slot's value because the slot is rewritten when the
+/// import is bound — a dump's slot names the other module, the file's names
+/// the stub — and the code is the same in both.
+pub(super) fn delay_load_stubs(image: &PeImage, delay_slots: &BTreeSet<u32>) -> BTreeMap<u32, u32> {
+    let mut out = BTreeMap::new();
+    if !image.is_64_bit() || delay_slots.is_empty() {
+        return out;
+    }
+    let bytes = image.image();
+    for section in image.sections() {
+        if !image.is_code_rva(section.rva) {
+            continue;
+        }
+        let start = section.rva as usize;
+        let end = (section.end_rva() as usize).min(bytes.len());
+        let Some(code) = bytes.get(start..end) else {
+            continue;
+        };
+        for at in memchr::memmem::find_iter(code, &[0x48, 0x8D, 0x05]) {
+            let Some(stub) = code.get(at..at + 12) else {
+                continue;
+            };
+            if stub[7] != 0xE9 {
+                continue;
+            }
+            let Some(rva) = u32::try_from(start + at).ok() else {
+                continue;
+            };
+            let disp = i32::from_le_bytes([stub[3], stub[4], stub[5], stub[6]]);
+            let jump = i32::from_le_bytes([stub[8], stub[9], stub[10], stub[11]]);
+            let slot = i64::from(rva) + 7 + i64::from(disp);
+            let merge = i64::from(rva) + 12 + i64::from(jump);
+            let (Ok(slot), Ok(merge)) = (u32::try_from(slot), u32::try_from(merge)) else {
+                continue;
+            };
+            if delay_slots.contains(&slot) && image.is_code_rva(merge) {
+                out.insert(rva, slot);
+            }
+        }
+    }
+    out
+}
+
+// ===========================================================================
+// x64: code pointers the base relocations name
+// ===========================================================================
+
+/// Why a relocated code pointer was not taken as a function start.
+pub(super) const REJECT_PAST_VIRTUAL_SIZE: &str =
+    "the target is at or past its section's VirtualSize (the page the loader rounds up to)";
+pub(super) const REJECT_SECTION_BOUNDS: &str = "the target is the first byte of a section and the next relocated slot is that section's end: a [begin, end) pair naming the section, not a function";
+pub(super) const REJECT_DATA: &str =
+    "the target lies inside a data directory or a data symbol the image's metadata names";
+pub(super) const REJECT_INSIDE_FUNCTION: &str =
+    "the target lies strictly inside a range .pdata gives a function";
+pub(super) const REJECT_LOADER_WRITTEN: &str = "the slot is one the loader rewrites (an IAT or delay-load IAT slot, a Load Config function-pointer slot): its value is the file's until the loader writes it";
+pub(super) const REJECT_WRITABLE_SITE: &str = "the slot lies in a writable section: the process may rewrite it, so a dump's value is not the file's";
+
+/// What [`relocated_code_pointers`] found.
+pub(super) struct RelocatedPointers {
+    /// Target → the lowest site naming it.
+    pub found: BTreeMap<u32, u32>,
+    /// Pointers into code rejected, by rule.
+    pub rejected: BTreeMap<&'static str, usize>,
+    /// `DIR64` sites outside every executable section whose target is code.
+    pub into_code: usize,
+}
+
+/// Disjoint, sorted intervals covering `ranges`.
+pub(super) fn merged(mut ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    ranges.retain(|(start, end)| start < end);
+    ranges.sort_unstable();
+    let mut out: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        match out.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => out.push((start, end)),
+        }
+    }
+    out
+}
+
+pub(super) fn in_merged(intervals: &[(u32, u32)], rva: u32) -> bool {
+    let at = intervals.partition_point(|&(start, _)| start <= rva);
+    at.checked_sub(1).is_some_and(|i| rva < intervals[i].1)
+}
+
+/// Every `IMAGE_REL_BASED_DIR64` relocation whose site lies in a
+/// **non-executable, non-writable** section, outside the slots the loader
+/// rewrites (`loader_written`, merged: the IAT, every delay-load IAT slot,
+/// every Load Config function-pointer slot), and
+/// whose stored pointer names code, held to the structural rules of the
+/// parent module's doc: the target inside its
+/// section's `VirtualSize`; not the first half of a `[section start, section
+/// end)` pair; not inside a data directory or data symbol (`data`, merged);
+/// not strictly inside a `.pdata` range (`function_ranges`: every primary
+/// extent and fragment; `range_starts`: the **primaries'** first bytes — a
+/// fragment's first byte is inside its function, review M3). An error when
+/// the relocation directory is refused.
+pub(super) fn relocated_code_pointers(
+    image: &PeImage,
+    loader_written: &[(u32, u32)],
+    data: &[(u32, u32)],
+    function_ranges: &[(u32, u32)],
+    range_starts: &BTreeSet<u32>,
+) -> anyhow::Result<RelocatedPointers> {
+    let mut out = RelocatedPointers {
+        found: BTreeMap::new(),
+        rejected: BTreeMap::new(),
+        into_code: 0,
+    };
+    if !image.is_64_bit() {
+        return Ok(out);
+    }
+    let (blocks, _) = relocation_blocks(image)?;
+    let bytes = image.image();
+    let base = image.base();
+    // Every DIR64 site's pointer, as an RVA of this image when it is one.
+    let mut pointers: HashMap<u32, Option<u32>> = HashMap::new();
+    let mut sites: Vec<u32> = Vec::new();
+    for block in &blocks {
+        for &(kind, offset) in &block.entries {
+            if kind != IMAGE_REL_BASED_DIR64 {
+                continue;
+            }
+            let Some(site) = block.page_rva.checked_add(u32::from(offset)) else {
+                continue;
+            };
+            let start = site as usize;
+            let Some(raw) = start
+                .checked_add(8)
+                .and_then(|end| bytes.get(start..end))
+                .and_then(|raw| <[u8; 8]>::try_from(raw).ok())
+            else {
+                continue;
+            };
+            let target = u64::from_le_bytes(raw)
+                .checked_sub(base)
+                .filter(|rva| *rva < image.size_of_image())
+                .and_then(|rva| u32::try_from(rva).ok());
+            if pointers.insert(site, target).is_none() {
+                sites.push(site);
+            }
+        }
+    }
+    sites.sort_unstable();
+    let sections = image.sections();
+    let section_of = |rva: u32| sections.iter().find(|s| s.rva <= rva && rva < s.end_rva());
+    let effective_size = |s: &crate::pe_image::MappedSection| {
+        if s.virtual_size == 0 {
+            s.raw_size
+        } else {
+            s.virtual_size
+        }
+    };
+    let range_intervals = merged(function_ranges.to_vec());
+    for &site in &sites {
+        // The site: inside a section, and not an executable one.
+        if section_of(site).is_none() || image.is_code_rva(site) {
+            continue;
+        }
+        let site_rule = if in_merged(loader_written, site) {
+            Some(REJECT_LOADER_WRITTEN)
+        } else if section_of(site).is_some_and(|s| s.characteristics & 0x8000_0000 != 0) {
+            Some(REJECT_WRITABLE_SITE)
+        } else {
+            None
+        };
+        if let Some(rule) = site_rule {
+            if pointers
+                .get(&site)
+                .copied()
+                .flatten()
+                .is_some_and(|t| image.is_code_rva(t))
+            {
+                out.into_code += 1;
+                *out.rejected.entry(rule).or_default() += 1;
+            }
+            continue;
+        }
+        let Some(Some(target)) = pointers.get(&site).copied() else {
+            continue;
+        };
+        if !image.is_code_rva(target) {
+            continue;
+        }
+        out.into_code += 1;
+        let Some(section) = section_of(target) else {
+            continue;
+        };
+        let size = effective_size(section);
+        let reject = if u64::from(target) >= u64::from(section.rva) + u64::from(size) {
+            Some(REJECT_PAST_VIRTUAL_SIZE)
+        } else if target == section.rva
+            && site
+                .checked_add(8)
+                .and_then(|next| pointers.get(&next).copied().flatten())
+                .is_some_and(|end| u64::from(end) == u64::from(section.rva) + u64::from(size))
+        {
+            Some(REJECT_SECTION_BOUNDS)
+        } else if in_merged(data, target) {
+            Some(REJECT_DATA)
+        } else if in_merged(&range_intervals, target) && !range_starts.contains(&target) {
+            Some(REJECT_INSIDE_FUNCTION)
+        } else {
+            None
+        };
+        match reject {
+            Some(rule) => *out.rejected.entry(rule).or_default() += 1,
+            None => {
+                let first = out.found.entry(target).or_insert(site);
+                *first = (*first).min(site);
+            }
+        }
+    }
+    Ok(out)
+}
+
+// ===========================================================================
+// x86: the straight-line descent, candidates only
+// ===========================================================================
+
+/// What a walk is: a known start, a candidate (a call target), or a tail
+/// (a `jmp rel32` target — walked so its bytes are owned, never offered).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Walker {
+    Candidate,
+    Tail,
+}
+
+/// The x86 call-target candidates: a straight-line walk from every known
+/// start (in address order), then from every call or tail target the walks
+/// find (lowest first). A walk follows the fall-through and a two-byte `jmp
+/// rel8`; it ends at `ret`, an interrupt, an indirect jump, a `jmp rel32`
+/// (its target is queued as a **tail**: walked so its bytes are owned, never
+/// offered as a candidate), an invalid instruction, or a byte an earlier
+/// walk already decoded. A conditional branch is not followed. A `call
+/// rel32` target in code that is not a known start is a candidate — unless,
+/// when its turn comes, an earlier walk has already decoded that byte (it
+/// lies inside, or is fallen through by, a body already walked): then it is
+/// dropped. Target → the lowest call site.
+pub(super) fn x86_candidates(
+    image: &PeImage,
+    known: &BTreeSet<u32>,
+    budget: &mut Budget,
+) -> BTreeMap<u32, u32> {
+    let size = usize::try_from(image.size_of_image()).unwrap_or(usize::MAX);
+    let end = u32::try_from(image.size_of_image()).unwrap_or(u32::MAX);
+    let mut covered = vec![0u64; size.div_ceil(64)];
+    let is_covered = |covered: &[u64], rva: u32| {
+        covered
+            .get(rva as usize / 64)
+            .is_some_and(|w| w & (1 << (rva % 64)) != 0)
+    };
+    // One straight-line walk; pushes `(target, site, walker)` for every call
+    // and `jmp rel32` it meets.
+    let walk = |start: u32,
+                covered: &mut Vec<u64>,
+                budget: &mut Budget,
+                found: &mut Vec<(u32, u32, Walker)>| {
+        let mut at = start;
+        let mut decoded_here: u64 = 0;
+        loop {
+            if is_covered(covered, at) || !image.is_code_rva(at) {
+                return;
+            }
+            let Some(instruction) = decode_at(image, 32, at, end) else {
+                return;
+            };
+            let len = instruction.len() as u32;
+            if decoded_here + u64::from(len) > u64::from(MAX_FUNCTION_DECODE_BYTES) {
+                budget.long_walks += 1;
+                return;
+            }
+            if !budget.charge(u64::from(len)) {
+                budget.walks_not_made += 1;
+                return;
+            }
+            decoded_here += u64::from(len);
+            for byte in at..at.saturating_add(len) {
+                if let Some(word) = covered.get_mut(byte as usize / 64) {
+                    *word |= 1 << (byte % 64);
+                }
+            }
+            let Some(next) = at.checked_add(len) else {
+                return;
+            };
+            match instruction.flow_control() {
+                FlowControl::Call => {
+                    if let Some(target) = near_target(image, &instruction)
+                        && target != next
+                        && image.is_code_rva(target)
+                    {
+                        found.push((target, at, Walker::Candidate));
+                    }
+                    at = next;
+                }
+                FlowControl::UnconditionalBranch => {
+                    let target = near_target(image, &instruction);
+                    match target {
+                        Some(target) if len == 2 => at = target,
+                        Some(target) if image.is_code_rva(target) => {
+                            found.push((target, at, Walker::Tail));
+                            return;
+                        }
+                        _ => return,
+                    }
+                }
+                FlowControl::Next
+                | FlowControl::ConditionalBranch
+                | FlowControl::IndirectCall
+                | FlowControl::XbeginXabortXend => at = next,
+                FlowControl::Return
+                | FlowControl::IndirectBranch
+                | FlowControl::Interrupt
+                | FlowControl::Exception => return,
+            }
+        }
+    };
+    let mut candidates: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut pending: BTreeMap<u32, Walker> = BTreeMap::new();
+    let mut settled: HashSet<u32> = HashSet::new();
+    let mut found: Vec<(u32, u32, Walker)> = Vec::new();
+    let offer = |found: &mut Vec<(u32, u32, Walker)>,
+                 candidates: &mut BTreeMap<u32, u32>,
+                 pending: &mut BTreeMap<u32, Walker>,
+                 settled: &HashSet<u32>,
+                 budget: &mut Budget| {
+        for (target, site, walker) in found.drain(..) {
+            if known.contains(&target) {
+                continue;
+            }
+            if walker == Walker::Candidate {
+                if let Some(first) = candidates.get_mut(&target) {
+                    *first = (*first).min(site);
+                    continue;
+                }
+                if settled.contains(&target) {
+                    // Walked as a tail already, or dropped: a call to it now
+                    // makes it no more a start than it was.
+                    continue;
+                }
+                if candidates.len() >= budget.candidate_limit {
+                    budget.candidates_capped = true;
+                    continue;
+                }
+                candidates.insert(target, site);
+                pending.insert(target, Walker::Candidate);
+            } else if !settled.contains(&target) && !pending.contains_key(&target) {
+                pending.insert(target, Walker::Tail);
+            }
+        }
+    };
+    for &start in known {
+        if budget.spent() {
+            budget.walks_not_made += 1;
+            continue;
+        }
+        walk(start, &mut covered, budget, &mut found);
+        offer(&mut found, &mut candidates, &mut pending, &settled, budget);
+    }
+    while let Some((start, walker)) = pending.pop_first() {
+        settled.insert(start);
+        if is_covered(&covered, start) {
+            if walker == Walker::Candidate {
+                candidates.remove(&start);
+            }
+            continue;
+        }
+        if budget.spent() {
+            budget.walks_not_made += 1;
+            continue;
+        }
+        walk(start, &mut covered, budget, &mut found);
+        offer(&mut found, &mut candidates, &mut pending, &settled, budget);
+    }
+    candidates
+}

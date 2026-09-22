@@ -1228,7 +1228,9 @@ fn vtable_table(module: &Module<'_>, vtable: &VTable, ids: bool) -> PtrTable {
     let section = module.section_of(vtable.va);
     let ended_by = match vtable.ended_by {
         VTableEnd::NextHeader { at } => TableEnd::NextTable { at },
-        VTableEnd::NotCode { at, value } => TableEnd::NonPointer { at, value },
+        VTableEnd::NotCode { at, value } | VTableEnd::NotAddressTaken { at, value } => {
+            TableEnd::NonPointer { at, value }
+        }
         VTableEnd::Foreign { at, value } => TableEnd::Foreign { at, value },
         VTableEnd::SectionEnd => TableEnd::SectionEnd,
         VTableEnd::Ceiling { slots } => TableEnd::Ceiling { slots },

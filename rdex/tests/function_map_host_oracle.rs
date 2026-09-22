@@ -172,11 +172,13 @@ const WOW64_MODULES: &[&str] = &[
 // ===========================================================================
 
 /// Of the PDBs' functions on the x64 reference modules, how many the map has
-/// at the right start, per mille.
+/// at the right start, per mille. 925 from the tables alone (wave 6 task
+/// 11); 989 with the call walk and the relocated pointers (task 11b: 37,724
+/// → 40,326 of 40,758).
 ///
-/// measured: 925 on 2026-09-22 by cargo test -p rdex --test function_map_host_oracle -- --nocapture
+/// measured: 989 on 2026-09-22 by cargo test -p rdex --test function_map_host_oracle -- --nocapture
 #[allow(dead_code)]
-const COVERAGE_AT_START_FLOOR: usize = 925;
+const COVERAGE_AT_START_FLOOR: usize = 989;
 
 /// Of the functions both know an extent of, how many agree on `Begin` and
 /// `End` exactly, per mille. The rest are classified; the largest class is
@@ -191,9 +193,18 @@ const EXACT_EXTENT_FLOOR: usize = 969;
 /// with no `.pdata` entry, not address-taken, not exported (Step 5b). A
 /// cap: more is coverage lost.
 ///
-/// measured: 3034 on 2026-09-22 by cargo test -p rdex --test function_map_host_oracle -- --nocapture
+/// Task 11b: 3,034 → 432 — what is left is the grok study's unreferenced
+/// class (TraceLogging annotations, `dtor$` state stubs no `FuncInfo`
+/// calls, `Feature_*` predicates) and the tail-jump targets no zero-false
+/// rule reaches (`grok-map-misses.md`).
+///
+/// Fix round 1: 432 → 434 — the two kernelbase functions only a relocated
+/// pointer names are not in its Guard CF table, so they are candidates now,
+/// not starts (review C2).
+///
+/// measured: 434 on 2026-09-22 by cargo test -p rdex --test function_map_host_oracle -- --nocapture
 #[allow(dead_code)]
-const MISSED_NO_TABLE_CAP: usize = 3034;
+const MISSED_NO_TABLE_CAP: usize = 434;
 
 /// PDB functions a table names that are not starts in the map — a reader
 /// bug, never a property of the image.
@@ -221,6 +232,33 @@ const JOIN_MISMATCH_CAP: usize = 0;
 /// measured: 512 on 2026-09-22 by cargo test -p rdex --test function_map_host_oracle -- --nocapture
 #[allow(dead_code)]
 const X86_COVERAGE_AT_START_FLOOR: usize = 512;
+
+/// Per module, because the aggregate depends on which PDBs a host's store
+/// holds (fix round 1: with the held-out SysWOW64 PDBs in a scratch store
+/// the six-module aggregate is 507, not `ntdll`'s 512 — a floor that moves
+/// with the store measures the store). `ntdll.dll` is the module the gate's
+/// store has; a module with no floor here is printed.
+///
+/// measured: 2026-09-22 by cargo test -p rdex --test function_map_host_oracle -- --nocapture
+#[allow(dead_code)]
+const X86_COVERAGE_RATCHETS: &[(&str, usize)] = &[
+    ("ntdll.dll", 512),
+    ("kernelbase.dll", 475),
+    ("kernel32.dll", 565),
+    ("combase.dll", 582),
+    ("ucrtbase.dll", 526),
+    ("user32.dll", 282),
+];
+
+/// Wave 6 task 11b: the x86 candidate tier's ratchet, per module where the
+/// store has the PDB — `(module, floor on candidates the PDB calls
+/// functions, cap on candidates it does not)`. A candidate is never a start;
+/// these hold the tier's precision where it was measured, and a change to
+/// the descent that makes it worse goes red.
+///
+/// measured: SysWOW64 ntdll.dll on 2026-09-22 by cargo test -p rdex --test function_map_host_oracle -- --nocapture
+#[allow(dead_code)]
+const X86_CANDIDATE_RATCHETS: &[(&str, usize, usize)] = &[("ntdll.dll", 774, 72)];
 
 /// `??_7` vtables held to the PDB's public of the same name at the same
 /// address: 17 on each of the compiled `hierarchy.dll`s, 11 on `ucrtbase`,
@@ -261,6 +299,21 @@ const FALSE_START_LABEL: &str =
 const FALSE_START_THUNK: &str = "an import thunk the PDB names but not as a function";
 #[allow(dead_code)]
 const FALSE_START_JUMP_BLOCK: &str = "a jump-table block inside a PDB function";
+/// Wave 6 task 11b: a start in code a **full** PDB has no procedure record
+/// for at all — the module that contributed it carries none (Rust's
+/// precompiled `std` in `vectre.exe`). The reference cannot say whether it
+/// is a function; counted and printed, never a public PDB's class.
+#[allow(dead_code)]
+const FALSE_START_UNJUDGED: &str =
+    "a start in code whose PDB module carries no procedure record (the reference cannot judge it)";
+/// Wave 6 task 11b fix round 1 (review I3): a SafeSEH entry that is an
+/// `__ehhandler$` thunk — `mov edx, [esp+8]; lea eax, [edx+0xC]; mov ecx,
+/// [edx+N]; xor ecx, eax; call __security_check_cookie; mov eax, <FuncInfo>;
+/// jmp <__CxxFrameHandler*>`. The OS dispatcher calls it, so it is a real
+/// entry point; the public PDBs do not flag it a function, as they do not
+/// flag `__tailMerge_*`. Recognised by its **bytes**, never by a name.
+#[allow(dead_code)]
+const FALSE_START_EH_THUNK: &str = "a SafeSEH entry that is an __ehhandler$ thunk by its code shape, with no PDB symbol flagged a function";
 #[allow(dead_code)]
 const FALSE_START_SEPARATED: &str =
     "separated code: a .pdata primary inside a PDB function's extent";
@@ -281,7 +334,17 @@ const FALSE_START_LABEL_CAP: usize = 5;
 const FALSE_START_CAPS: &[(&str, usize)] = &[
     (FALSE_START_TAILMERGE, FALSE_START_TAILMERGE_CAP),
     (FALSE_START_LABEL, FALSE_START_LABEL_CAP),
+    (FALSE_START_EH_THUNK, FALSE_START_EH_THUNK_CAP),
 ];
+
+/// The `__ehhandler$` thunks the SafeSEH tables of the x86 modules name,
+/// where this host's store holds their PDBs (review I3: `combase` 11 and
+/// `ucrtbase` 22 — the report's 21 was wrong). Zero on a store that holds
+/// only `wntdll.pdb`, which is the gate's.
+///
+/// measured: 33 on 2026-09-22 by cargo test -p rdex --test function_map_host_oracle -- --nocapture with RDEX_SYMBOL_STORE naming a store with the SysWOW64 PDBs
+#[allow(dead_code)]
+const FALSE_START_EH_THUNK_CAP: usize = 33;
 
 /// The name-disagreement classes (a PDB name matching none of the map's
 /// names at the address), each capped.
@@ -295,15 +358,115 @@ const NAME_CLASS_OTHER: &str =
 /// Names whose PDB name contains the export's (the file has only the
 /// export name; with a PDB the symbolizer shows the PDB's).
 ///
-/// measured: 980 on 2026-09-22 by cargo test -p rdex --test function_map_host_oracle -- --nocapture
+/// Task 11b: 980 → 977, three import-thunk names moved to their own class.
+///
+/// measured: 977 on 2026-09-22 by cargo test -p rdex --test function_map_host_oracle -- --nocapture
 #[allow(dead_code)]
-const NAME_CONTAINS_CAP: usize = 980;
+const NAME_CONTAINS_CAP: usize = 977;
 
 /// Names that disagree otherwise.
 ///
-/// measured: 24 on 2026-09-22 by cargo test -p rdex --test function_map_host_oracle -- --nocapture
+/// Task 11b: 24 → 15, nine import-thunk names moved to their own class.
+///
+/// measured: 15 on 2026-09-22 by cargo test -p rdex --test function_map_host_oracle -- --nocapture
 #[allow(dead_code)]
-const NAME_OTHER_CAP: usize = 24;
+const NAME_OTHER_CAP: usize = 15;
+
+/// Wave 6 task 11b: an import thunk the map names by the import it jumps
+/// through, where the PDB names the local stub after the function it stands
+/// for (`kernelbase!SetLastError` is a `jmp [__imp_RtlSetLastWin32Error]`).
+/// A class of its own because the call walk reaches thunks no table named:
+/// twelve were already compared under the two classes above (3 "contains",
+/// 9 "other", whose caps drop by as much) and two are new (`kernelbase`'s
+/// `SetLastError`, `ucrtbase`'s `__acrt_FlsGetValue`).
+#[allow(dead_code)]
+const NAME_CLASS_THUNK: &str =
+    "an import thunk the map names by its import and the PDB by the stub's own name";
+
+/// measured: 14 on 2026-09-22 by cargo test -p rdex --test function_map_host_oracle -- --nocapture
+#[allow(dead_code)]
+const NAME_THUNK_CAP: usize = 14;
+
+/// Wave 6 task 11b: the discovery sources, as the oracle charges a start to
+/// one (a start with any table's evidence is the table's).
+#[allow(dead_code)]
+const SOURCE_CALL: &str = "a call rel32 target reached by the walk of a .pdata extent";
+#[allow(dead_code)]
+const SOURCE_RELOCATION: &str = "a DIR64 pointer outside code, under the structural rules";
+#[allow(dead_code)]
+const SOURCE_DELAY_STUB: &str = "a delay-load stub whose lea names a delay-load IAT slot";
+
+/// PDB functions only the call walk names, on the x64 reference modules
+/// (ntdll 262, kernelbase 276, kernel32 105, combase 587, ucrtbase 220,
+/// wintrust 63, advapi32 63, user32 139). The grok study counted 1,856
+/// misses a direct call reaches, walking inside the PDB's ranges as well as
+/// the map's; this walk uses only what the file states.
+///
+/// measured: 1715 on 2026-09-22 by cargo test -p rdex --test function_map_host_oracle -- --nocapture
+#[allow(dead_code)]
+const CALL_RECOVERED_FLOOR: usize = 1715;
+
+/// PDB functions only a relocated pointer names, on the x64 reference
+/// modules.
+///
+/// None, by construction since fix round 1 (review C2): a relocated
+/// pointer is a start only when the image's Guard CF table lists its target
+/// — and a listed target is already a start by that table — so the source
+/// adds evidence to starts and **candidates** elsewhere (the two kernelbase
+/// functions and VectRE's seven among them), never a start of its own. The
+/// constant stays so the source keeps a named line in the checks; its
+/// candidates are held by [`RELOCATED_MISSED_CAP`] (a start or a candidate)
+/// and printed with their precision.
+///
+/// measured: 0 on 2026-09-22 by cargo test -p rdex --test function_map_host_oracle -- --nocapture
+#[allow(dead_code)]
+const RELOCATION_RECOVERED_FLOOR: usize = 0;
+
+/// PDB functions only a delay-load stub's `lea` names (the `__imp_load_*`
+/// thunks), on the x64 reference modules.
+///
+/// (kernelbase 226, combase 167, wintrust 178, advapi32 128, user32 26,
+/// kernel32 18.)
+///
+/// measured: 743 on 2026-09-22 by cargo test -p rdex --test function_map_host_oracle -- --nocapture
+#[allow(dead_code)]
+const DELAY_STUB_RECOVERED_FLOOR: usize = 743;
+
+/// Starts only discovery names that the PDB does not call functions, per
+/// source — every image the oracle measures, x64.
+///
+/// measured: 0 on 2026-09-22 by cargo test -p rdex --test function_map_host_oracle -- --nocapture
+#[allow(dead_code)]
+const DISCOVERED_FALSE_START_CAP: usize = 0;
+
+/// PDB functions a relocated pointer in read-only data names (read by the
+/// oracle from the relocation blocks, loader-written slots excluded) that
+/// are neither map starts nor candidates.
+///
+/// measured: 0 on 2026-09-22 by cargo test -p rdex --test function_map_host_oracle -- --nocapture
+#[allow(dead_code)]
+const RELOCATED_MISSED_CAP: usize = 0;
+
+/// The same question asked of the **pre-site-rules** reading — a `DIR64`
+/// pointer in any non-code section, writable or loader-written included — so
+/// that what the site rules give up is measured rather than defined away
+/// (re-review N5: the oracle's own reader was narrowed in the same commit as
+/// the rule). Per image, and **only for the images this repository controls**
+/// (fix round 3): `vectre.exe` measured 2 and would otherwise have set this
+/// number, which would let a rebuild in another repository redden a gate it
+/// never agreed to. Its figure is printed by its own leg instead.
+///
+/// Measured on the images that do set it: 0 on each of the eight fitted
+/// DLLs and on ntoskrnl, tpm, win32kbase_rs and wow64cpu; 1 on tcblaunch
+/// (`BlTpm12GetProperties`), 1 on mscories (`_fptrap`), 1 on the Rust
+/// fixture (`_guard_check_icall_nop`, named only by the Load Config's check
+/// slot — exactly the C3 class); 0 on the clang fixtures. That is the whole
+/// price of the site rules, and it buys the file-equals-dump property C3/I1
+/// are about.
+///
+/// measured: 1 on 2026-09-22 by cargo test -p rdex --test function_map_host_oracle -- --nocapture
+#[allow(dead_code)]
+const BROAD_RELOCATED_MISSED_CAP: usize = 1;
 
 /// The aliases the map keeps per reference module, held exactly (fix round
 /// 2: every alias must also be a name a table gives that start — cap 0 —
@@ -328,15 +491,20 @@ const ALIAS_COUNTS: &[(&str, usize)] = &[
 /// rule against a regression, it is not an independent measurement of
 /// how well the rule generalises.
 ///
-/// measured: 8639 on 2026-09-22 by cargo test -p rdex --test function_map_host_oracle -- --nocapture
+/// Task 11b: 8,639 → 8,779 (import thunks and exports the call walk and the
+/// relocations reached, now compared).
+///
+/// measured: 8779 on 2026-09-22 by cargo test -p rdex --test function_map_host_oracle -- --nocapture
 #[allow(dead_code)]
-const NAMES_PRIMARY_AGREE_FLOOR: usize = 8639;
+const NAMES_PRIMARY_AGREE_FLOOR: usize = 8779;
 
 /// Compared names where the PDB's is **among** the map's names.
 ///
-/// measured: 8927 on 2026-09-22 by cargo test -p rdex --test function_map_host_oracle -- --nocapture
+/// Task 11b: 8,927 → 9,067.
+///
+/// measured: 9067 on 2026-09-22 by cargo test -p rdex --test function_map_host_oracle -- --nocapture
 #[allow(dead_code)]
-const NAMES_ANY_AGREE_FLOOR: usize = 8927;
+const NAMES_ANY_AGREE_FLOOR: usize = 9067;
 
 /// The fewest x64 reference modules the strict run must compare: all of
 /// them (fix round 1, M5 — with fewer, the absolute caps pass on a host
@@ -391,15 +559,24 @@ mod oracle {
                 .collect::<String>(),
             info.age
         );
-        let root = std::env::var_os("RDEX_SYMBOL_STORE")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("C:\\Symbols"));
-        let path = root.join(&name).join(&key).join(&name);
-        if path.is_file() {
-            Ok(path)
-        } else {
-            Err(format!("{} is not in the symbol store", path.display()))
-        }
+        // `RDEX_SYMBOL_STORE` may name several roots, `;`-separated (wave 6
+        // task 11b: held-out PDBs fetched into a scratch store are measured
+        // without touching the host's own).
+        let roots: Vec<PathBuf> = std::env::var("RDEX_SYMBOL_STORE")
+            .map(|value| {
+                value
+                    .split(';')
+                    .map(str::trim)
+                    .filter(|root| !root.is_empty())
+                    .map(PathBuf::from)
+                    .collect()
+            })
+            .unwrap_or_else(|_| vec![PathBuf::from("C:\\Symbols")]);
+        roots
+            .iter()
+            .map(|root| root.join(&name).join(&key).join(&name))
+            .find(|path| path.is_file())
+            .ok_or_else(|| format!("{name} ({key}) is not in the symbol store {roots:?}"))
     }
 
     /// What a PDB says about functions: publics (with their code/function
@@ -409,6 +586,15 @@ mod oracle {
         pub publics: BTreeMap<u32, Vec<(String, bool)>>,
         pub procs: BTreeMap<u32, (u32, String)>,
         pub contributions: BTreeMap<u32, u32>,
+        /// Wave 6 task 11b: the code contributions of modules that carry
+        /// **no** procedure record, sorted `(begin, end)` — code this PDB
+        /// cannot judge (a precompiled library built without debug records,
+        /// Rust's `std` in `vectre.exe`). Used only when [`full`](Self::full).
+        pub procless: Vec<(u32, u32)>,
+        /// Whether this is a full (private) PDB — the compiled fixtures', a
+        /// Rust build's — rather than a public one, whose modules carry
+        /// procedure records only for statics.
+        pub full: bool,
     }
 
     pub(super) fn read_pdb(path: &PathBuf) -> Pdb {
@@ -430,36 +616,68 @@ mod oracle {
         let dbi = pdb.debug_information().unwrap();
         let mut modules = dbi.modules().unwrap();
         let mut procs = BTreeMap::new();
+        let mut module_procs: Vec<usize> = Vec::new();
         while let Some(module) = modules.next().unwrap() {
-            let Some(info) = pdb.module_info(&module).unwrap() else {
-                continue;
-            };
-            let mut symbols = info.symbols().unwrap();
-            while let Some(symbol) = symbols.next().unwrap() {
-                if let Ok(pdb::SymbolData::Procedure(data)) = symbol.parse()
-                    && let Some(rva) = data.offset.to_rva(&address_map)
-                {
-                    procs
-                        .entry(rva.0)
-                        .or_insert((data.len, data.name.to_string().into_owned()));
+            let mut count = 0usize;
+            if let Some(info) = pdb.module_info(&module).unwrap() {
+                let mut symbols = info.symbols().unwrap();
+                while let Some(symbol) = symbols.next().unwrap() {
+                    if let Ok(pdb::SymbolData::Procedure(data)) = symbol.parse()
+                        && let Some(rva) = data.offset.to_rva(&address_map)
+                    {
+                        count += 1;
+                        procs
+                            .entry(rva.0)
+                            .or_insert((data.len, data.name.to_string().into_owned()));
+                    }
                 }
             }
+            module_procs.push(count);
         }
         let mut contributions = BTreeMap::new();
+        let mut procless = Vec::new();
         let mut list = dbi.section_contributions().unwrap();
         while let Some(contribution) = list.next().unwrap() {
             if let Some(rva) = contribution.offset.to_rva(&address_map) {
                 contributions.entry(rva.0).or_insert(contribution.size);
+                if module_procs.get(contribution.module) == Some(&0)
+                    && contribution.characteristics.execute()
+                {
+                    procless.push((rva.0, rva.0.saturating_add(contribution.size)));
+                }
             }
         }
+        procless.sort_unstable();
         Pdb {
             publics,
             procs,
             contributions,
+            procless,
+            full: false,
+        }
+    }
+
+    /// A full PDB (the compiled fixtures', a Rust build's): every function
+    /// of a module with debug records is a procedure record.
+    pub(super) fn read_full_pdb(path: &PathBuf) -> Pdb {
+        Pdb {
+            full: true,
+            ..read_pdb(path)
         }
     }
 
     impl Pdb {
+        /// Whether `rva` is code a full PDB cannot judge: inside a code
+        /// contribution of a module with no procedure record. Always `false`
+        /// for a public PDB.
+        pub(super) fn cannot_judge(&self, rva: u32) -> bool {
+            if !self.full {
+                return false;
+            }
+            let at = self.procless.partition_point(|&(begin, _)| begin <= rva);
+            at.checked_sub(1).is_some_and(|i| rva < self.procless[i].1)
+        }
+
         /// Every PDB function in `image`'s executable sections: start → the
         /// end the PDB states (a procedure's length, else the contribution
         /// that begins there), `None` when it states none.
@@ -580,6 +798,144 @@ mod oracle {
         starts
     }
 
+    /// Every RVA a `DIR64` base relocation outside an executable section
+    /// points at, when it is code — read here from the relocation blocks and
+    /// the image's bytes, with none of the map's structural rules (wave 6
+    /// task 11b: what the map took or rejected is then held to the PDB).
+    pub(super) fn relocated_code_targets(image: &PeImage) -> BTreeSet<u32> {
+        let mut out = BTreeSet::new();
+        if !image.is_64_bit() {
+            return out;
+        }
+        let Ok((blocks, _)) = rdex::relocation_blocks(image) else {
+            return out;
+        };
+        let bytes = image.image();
+        // A site in a read-only data section, outside the slots the loader
+        // writes (the IAT directory, the delay-load IATs, the Load Config's
+        // function-pointer slots) — read here independently of the map.
+        let read_only_data = |rva: u32| {
+            image
+                .sections()
+                .iter()
+                .any(|s| s.rva <= rva && rva < s.end_rva() && s.characteristics & 0xA000_0000 == 0)
+        };
+        let mut loader_written: Vec<(u32, u32)> = load_config_slots(image)
+            .into_iter()
+            .map(|slot| (slot, slot + 8))
+            .collect();
+        if let Some((rva, size)) = image.data_directory(12) {
+            loader_written.push((rva, rva + size));
+        }
+        for import in rdex::read_pe_delay_imports(image).unwrap_or_default() {
+            loader_written.push((import.iat_rva, import.iat_rva + 8));
+        }
+        for block in &blocks {
+            for &(kind, offset) in &block.entries {
+                if kind != 10 {
+                    continue;
+                }
+                let site = block.page_rva + u32::from(offset);
+                if !read_only_data(site)
+                    || loader_written.iter().any(|&(b, e)| b <= site && site < e)
+                {
+                    continue;
+                }
+                let at = site as usize;
+                let Some(raw) = bytes.get(at..at + 8) else {
+                    continue;
+                };
+                let value = u64::from_le_bytes(raw.try_into().unwrap());
+                if let Some(rva) = value
+                    .checked_sub(image.base())
+                    .and_then(|r| u32::try_from(r).ok())
+                    && image.is_code_rva(rva)
+                {
+                    out.insert(rva);
+                }
+            }
+        }
+        out
+    }
+
+    /// The Load Config's function-pointer slots of a PE32+ image, read here
+    /// from the structure's bytes: the RVAs `GuardCFCheckFunctionPointer`,
+    /// `GuardCFDispatchFunctionPointer`, the two RF pointers, the three XFG
+    /// pointers and `GuardMemcpyFunctionPointer` name — each covered by the
+    /// structure's `Size`.
+    pub(super) fn load_config_slots(image: &PeImage) -> Vec<u32> {
+        let Some((rva, _)) = image.data_directory(10) else {
+            return Vec::new();
+        };
+        if !image.is_64_bit() {
+            return Vec::new();
+        }
+        let bytes = image.image();
+        let at = rva as usize;
+        let Some(size) = bytes.get(at..at + 4) else {
+            return Vec::new();
+        };
+        let size = u32::from_le_bytes(size.try_into().unwrap()) as usize;
+        [0x70usize, 0x78, 0xD8, 0xE8, 0x118, 0x120, 0x128, 0x138]
+            .iter()
+            .filter(|&&field| field + 8 <= size)
+            .filter_map(|&field| {
+                let word = bytes.get(at + field..at + field + 8)?;
+                let va = u64::from_le_bytes(word.try_into().ok()?);
+                va.checked_sub(image.base())
+                    .filter(|r| *r < image.size_of_image() && *r > 0)
+                    .and_then(|r| u32::try_from(r).ok())
+            })
+            .collect()
+    }
+
+    /// Every RVA a `DIR64` relocation outside an executable section points
+    /// at when it is code — the reading this oracle had before the site
+    /// rules existed (`d75a4cb`), kept so the rules' **own cost** stays
+    /// visible: the narrow reader above moves with the rule it measures, so
+    /// a cap of zero on it could not see what the rules give up (re-review
+    /// N5).
+    pub(super) fn relocated_code_targets_broad(image: &PeImage) -> BTreeSet<u32> {
+        let mut out = BTreeSet::new();
+        if !image.is_64_bit() {
+            return out;
+        }
+        let Ok((blocks, _)) = rdex::relocation_blocks(image) else {
+            return out;
+        };
+        let bytes = image.image();
+        let in_a_section = |rva: u32| {
+            image
+                .sections()
+                .iter()
+                .any(|s| s.rva <= rva && rva < s.end_rva())
+        };
+        for block in &blocks {
+            for &(kind, offset) in &block.entries {
+                if kind != 10 {
+                    continue;
+                }
+                let site = block.page_rva + u32::from(offset);
+                if !in_a_section(site) || image.is_code_rva(site) {
+                    continue;
+                }
+                let at = site as usize;
+                let Some(raw) = bytes.get(at..at + 8) else {
+                    continue;
+                };
+                let value = u64::from_le_bytes(raw.try_into().unwrap());
+                if let Some(rva) = value
+                    .checked_sub(image.base())
+                    .and_then(|r| u32::try_from(r).ok())
+                    && image.is_code_rva(rva)
+                {
+                    out.insert(rva);
+                }
+            }
+        }
+        out
+    }
+
     /// One module's measurement.
     #[derive(Default, Debug)]
     pub(super) struct Measure {
@@ -613,6 +969,34 @@ mod oracle {
         /// Names (primary or alias) that no table gives that start, read
         /// here independently.
         pub invalid_names: Vec<String>,
+        /// Wave 6 task 11b: functions only discovery names (no table
+        /// evidence), by source, that the PDB calls functions.
+        pub discovered_true: BTreeMap<&'static str, usize>,
+        /// The same, that the PDB does not call functions.
+        pub discovered_false: BTreeMap<&'static str, Vec<String>>,
+        /// The same, in code a full PDB cannot judge ([`Pdb::cannot_judge`]).
+        pub discovered_unjudged: BTreeMap<&'static str, usize>,
+        /// PDB functions a relocated pointer outside code names (read here
+        /// independently) that are not map starts.
+        pub relocated_missed: Vec<String>,
+        /// PDB functions a relocated pointer outside code names.
+        pub relocated_pdb_functions: usize,
+        /// PDB functions a `DIR64` pointer in **any** non-code section names
+        /// — the pre-site-rules reading — that are neither a start nor a
+        /// candidate: what the site rules (writable, loader-written) cost
+        /// (re-review N5).
+        pub relocated_broad_missed: Vec<String>,
+        /// Candidates whose start is **also** a start of the map — the
+        /// invariant `FunctionMap::candidates`'s doc states (re-review N1:
+        /// 1,303 of `vectre.exe`'s 2,111 candidates were starts, which
+        /// inflated the tier's published precision).
+        pub candidates_that_are_starts: Vec<String>,
+        /// Candidates (never starts) the PDB calls functions, by source.
+        pub candidates_true: BTreeMap<&'static str, usize>,
+        /// Candidates the PDB does not call functions, by source.
+        pub candidates_false: BTreeMap<&'static str, usize>,
+        /// Every PDB function start, for the printouts.
+        pub reference_starts: BTreeSet<u32>,
     }
 
     fn tally(
@@ -675,6 +1059,7 @@ mod oracle {
         let tables = table_starts(image, &pdata);
         let starts: BTreeSet<u32> = map.functions().iter().map(|f| f.start).collect();
         m.pdb_functions = reference.len();
+        m.reference_starts = reference.keys().copied().collect();
         m.map_functions = map.functions().len();
         m.with_extent = map
             .functions()
@@ -701,6 +1086,94 @@ mod oracle {
                 ));
             } else {
                 m.missed_no_table += 1;
+            }
+        }
+
+        // Wave 6 task 11b: what discovery alone names, by source. A start
+        // with any table's evidence is the table's; one with only a call or
+        // a relocated pointer behind it is discovery's, charged to the call
+        // when both (the walk runs first).
+        for function in map.functions() {
+            let only_discovery = function.evidence.iter().all(|e| {
+                matches!(
+                    e,
+                    Evidence::DirectCall { .. }
+                        | Evidence::RelocatedPointer { .. }
+                        | Evidence::DelayLoadStub { .. }
+                )
+            });
+            if !only_discovery {
+                continue;
+            }
+            let has = |f: &dyn Fn(&Evidence) -> bool| function.evidence.iter().any(f);
+            let source = if has(&|e| matches!(e, Evidence::DelayLoadStub { .. })) {
+                SOURCE_DELAY_STUB
+            } else if has(&|e| matches!(e, Evidence::DirectCall { .. })) {
+                SOURCE_CALL
+            } else {
+                SOURCE_RELOCATION
+            };
+            if reference.contains_key(&function.start) {
+                *m.discovered_true.entry(source).or_default() += 1;
+            } else if pdb.cannot_judge(function.start) {
+                *m.discovered_unjudged.entry(source).or_default() += 1;
+            } else {
+                m.discovered_false.entry(source).or_default().push(format!(
+                    "{label} {:#x} ({:?})",
+                    function.start, function.evidence
+                ));
+            }
+        }
+        // Every PDB function a DIR64 pointer outside code names — read here
+        // from the relocation blocks, not through the map — is a start.
+        let candidates: BTreeSet<u32> = map.candidates().iter().map(|c| c.start).collect();
+        for rva in relocated_code_targets(image) {
+            if !reference.contains_key(&rva) {
+                continue;
+            }
+            m.relocated_pdb_functions += 1;
+            if !starts.contains(&rva) && !candidates.contains(&rva) {
+                m.relocated_missed.push(format!(
+                    "{label}: RVA {rva:#x} ({:?}) is named by a relocated pointer in read-only data and is neither a start nor a candidate",
+                    pdb.names_at(rva)
+                ));
+            }
+        }
+        for rva in relocated_code_targets_broad(image) {
+            if reference.contains_key(&rva) && !starts.contains(&rva) && !candidates.contains(&rva)
+            {
+                m.relocated_broad_missed.push(format!(
+                    "{label}: RVA {rva:#x} ({:?}) is named by a DIR64 pointer in a non-code section the site rules exclude",
+                    pdb.names_at(rva)
+                ));
+            }
+        }
+
+        // The candidate tier's precision, by source. A candidate is an
+        // address the map could **not** prove, so one that is already a
+        // start is a contradiction, not a duplicate (re-review N1).
+        for candidate in map.candidates() {
+            if map.function_starting_at(candidate.start).is_some() {
+                m.candidates_that_are_starts.push(format!(
+                    "{label} {:#x} {:?}",
+                    candidate.start, candidate.evidence
+                ));
+            }
+        }
+        for candidate in map.candidates() {
+            let source = if candidate
+                .evidence
+                .iter()
+                .any(|e| matches!(e, Evidence::RelocatedPointer { .. }))
+            {
+                SOURCE_RELOCATION
+            } else {
+                SOURCE_CALL
+            };
+            if reference.contains_key(&candidate.start) {
+                *m.candidates_true.entry(source).or_default() += 1;
+            } else if !pdb.cannot_judge(candidate.start) {
+                *m.candidates_false.entry(source).or_default() += 1;
             }
         }
 
@@ -885,7 +1358,9 @@ mod oracle {
                 m.names_any_agree += 1;
                 continue;
             }
-            let class = if names
+            let class = if matches!(function.name, Name::ImportThunk { .. }) {
+                NAME_CLASS_THUNK
+            } else if names
                 .iter()
                 .any(|n| all_ours.iter().any(|o| n.contains(o.as_str())))
             {
@@ -907,8 +1382,14 @@ mod oracle {
             let names = HandlerNames::new(image, &imports, &exports);
             let resolve = |va: u64| names.resolve(va);
             let mut set = BTreeSet::new();
+            // The scope funclets as `pe_seh` reads them (name, shape or
+            // structure — wave 6 task 11b), held by `pe_seh_host_oracle.rs`
+            // to `dumpbin /unwindinfo`; the C++ funclets as before.
+            let seh = rdex::read_pe_seh_targets(image)
+                .map(|t| t.seeds(image).0)
+                .map_err(|e| anyhow::anyhow!("{e:#}"));
             for seeds in [
-                rdex::pe_seeds::scope_seeds(image, &resolve),
+                seh.map(|s| (s, rdex::Diagnostics::new())),
                 rdex::pe_seeds::cxx_seeds(image, &resolve),
             ] {
                 for seed in seeds.map(|(s, _)| s).unwrap_or_default() {
@@ -963,6 +1444,10 @@ mod oracle {
                 && has(&|e| matches!(e, Evidence::Seed(EntryKind::Export { .. })))
             {
                 Some(FALSE_START_LABEL)
+            } else if has(&|e| matches!(e, Evidence::Seed(EntryKind::SeHandler)))
+                && is_eh_handler_thunk(image, start)
+            {
+                Some(FALSE_START_EH_THUNK)
             } else if has(&|e| matches!(e, Evidence::ImportThunk { .. }))
                 && pdb.publics.contains_key(&start)
             {
@@ -982,6 +1467,8 @@ mod oracle {
                 } else {
                     None
                 }
+            } else if pdb.cannot_judge(start) {
+                Some(FALSE_START_UNJUDGED)
             } else {
                 None
             };
@@ -1097,6 +1584,43 @@ mod oracle {
         }
     }
 
+    /// Whether the bytes at `rva` are an x86 `__ehhandler$` thunk (review
+    /// I3): up to two `nop`s, `mov edx, [esp+8]` (`8B 54 24 08`), `lea eax,
+    /// [edx+0xC]` (`8D 42 0C`), and — within the next 0x40 bytes — `mov eax,
+    /// imm32` (`B8`) whose immediate lies in the image, immediately followed
+    /// by `jmp rel32` (`E9`) into code. Read here from the bytes; no name is
+    /// consulted.
+    pub(super) fn is_eh_handler_thunk(image: &PeImage, rva: u32) -> bool {
+        let bytes = image.image();
+        let mut at = rva as usize;
+        while bytes.get(at) == Some(&0x90) && at < rva as usize + 2 {
+            at += 1;
+        }
+        if bytes.get(at..at + 7) != Some(&[0x8B, 0x54, 0x24, 0x08, 0x8D, 0x42, 0x0C]) {
+            return false;
+        }
+        for probe in at + 7..at + 0x40 {
+            let Some(window) = bytes.get(probe..probe + 10) else {
+                return false;
+            };
+            if window[0] != 0xB8 || window[5] != 0xE9 {
+                continue;
+            }
+            let func_info = u32::from_le_bytes(window[1..5].try_into().unwrap());
+            let jump = i32::from_le_bytes(window[6..10].try_into().unwrap());
+            let handler = (probe as i64 + 10 + i64::from(jump)) as u64;
+            let inside = |va: u64| {
+                va.checked_sub(image.base())
+                    .is_some_and(|rva| rva < image.size_of_image())
+            };
+            return inside(u64::from(func_info))
+                && u32::try_from(handler)
+                    .ok()
+                    .is_some_and(|rva| image.is_code_rva(rva));
+        }
+        false
+    }
+
     /// The identifier an MSVC-mangled name spells: `?Name@@YA…` is `Name`
     /// (a free function or a global; a special `??` name is `None`).
     fn mangled_identifier(name: &str) -> Option<&str> {
@@ -1106,6 +1630,114 @@ mod oracle {
         }
         let (identifier, tail) = rest.split_once('@')?;
         tail.starts_with('@').then_some(identifier)
+    }
+
+    /// Wave 6 task 11b: one module's discovery figures, and the map's own
+    /// `PE0114` summary of what it took and rejected.
+    pub(super) fn print_discovery(label: &str, map: &FunctionMap, m: &Measure) {
+        eprintln!(
+            "  candidates (never starts): PDB functions {:?}, not {:?}",
+            m.candidates_true, m.candidates_false
+        );
+        eprintln!(
+            "  discovery: PDB functions only discovery names {:?}; false {:?}; in code the PDB cannot judge {:?}; PDB functions a relocated pointer in read-only data names {}, neither start nor candidate {}",
+            m.discovered_true,
+            m.discovered_false
+                .iter()
+                .map(|(k, v)| (k, v.len()))
+                .collect::<Vec<_>>(),
+            m.discovered_unjudged,
+            m.relocated_pdb_functions,
+            m.relocated_missed.len()
+        );
+        eprintln!(
+            "  the site rules' cost: {} PDB function(s) a DIR64 pointer in any non-code section names are neither a start nor a candidate{}",
+            m.relocated_broad_missed.len(),
+            m.relocated_broad_missed
+                .first()
+                .map(|e| format!(" — {e}"))
+                .unwrap_or_default()
+        );
+        // What the exception handlers and scope tables alone name.
+        let reference = m.reference_starts.clone();
+        let seh_only: Vec<u32> = map
+            .functions()
+            .iter()
+            .filter(|f| {
+                f.evidence.iter().all(|e| {
+                    matches!(
+                        e,
+                        Evidence::Seed(
+                            rdex::pe_seeds::EntryKind::ExceptionHandler
+                                | rdex::pe_seeds::EntryKind::ScopeFilter
+                                | rdex::pe_seeds::EntryKind::ScopeHandler
+                        )
+                    )
+                })
+            })
+            .map(|f| f.start)
+            .collect();
+        eprintln!(
+            "  seh: {} starts only a handler or a scope table names, {} of them PDB functions",
+            seh_only.len(),
+            seh_only.iter().filter(|s| reference.contains(s)).count()
+        );
+        for entry in map.diagnostics().by_code("PE0114") {
+            eprintln!("  {label}: {}", entry.message);
+        }
+        for entry in map.diagnostics().by_code("PE0115") {
+            eprintln!("  {label}: {}", entry.message);
+        }
+        for list in m.discovered_false.values() {
+            for e in list.iter().take(10) {
+                eprintln!("  DISCOVERED FALSE {e}");
+            }
+        }
+        for e in m.relocated_missed.iter().take(10) {
+            eprintln!("  RELOCATED MISSED {e}");
+        }
+    }
+
+    /// The discovery caps, over a measurement: no start only discovery
+    /// names may be one the PDB does not call a function, and every PDB
+    /// function a relocated pointer outside code names must be a start.
+    /// `cost_cap` is the [`BROAD_RELOCATED_MISSED_CAP`] for an image this
+    /// repository controls, and `None` for one it does not (`vectre.exe`):
+    /// that leg prints the site rules' cost and cannot move the ratchet
+    /// (fix round 3).
+    pub(super) fn discovery_red(m: &Measure, cost_cap: Option<usize>) -> Vec<String> {
+        let mut red = Vec::new();
+        if !m.candidates_that_are_starts.is_empty() {
+            red.push(format!(
+                "{} candidate(s) are also starts of the same map, which `FunctionMap::candidates` says cannot happen (re-review N1): {:?}",
+                m.candidates_that_are_starts.len(),
+                &m.candidates_that_are_starts[..m.candidates_that_are_starts.len().min(5)]
+            ));
+        }
+        for (source, list) in &m.discovered_false {
+            if list.len() > DISCOVERED_FALSE_START_CAP {
+                red.push(format!(
+                    "{} starts only \"{source}\" names are not PDB functions (DISCOVERED_FALSE_START_CAP {DISCOVERED_FALSE_START_CAP}): {:?}",
+                    list.len(),
+                    &list[..list.len().min(5)]
+                ));
+            }
+        }
+        if cost_cap.is_some_and(|cap| m.relocated_broad_missed.len() > cap) {
+            red.push(format!(
+                "{} PDB functions a DIR64 pointer in any non-code section names are neither a start nor a candidate (BROAD_RELOCATED_MISSED_CAP {BROAD_RELOCATED_MISSED_CAP}) — what the writable-site and loader-written rules cost: {:?}",
+                m.relocated_broad_missed.len(),
+                &m.relocated_broad_missed[..m.relocated_broad_missed.len().min(5)]
+            ));
+        }
+        if m.relocated_missed.len() > RELOCATED_MISSED_CAP {
+            red.push(format!(
+                "{} PDB functions a relocated pointer outside code names are not starts (RELOCATED_MISSED_CAP {RELOCATED_MISSED_CAP}): {:?}",
+                m.relocated_missed.len(),
+                &m.relocated_missed[..m.relocated_missed.len().min(5)]
+            ));
+        }
+        red
     }
 }
 
@@ -1165,6 +1797,7 @@ fn the_map_is_measured_against_the_pdbs_it_does_not_need() {
                 .collect::<Vec<_>>(),
             m.unexplained.len()
         );
+        print_discovery(label, &map, &m);
         for (class, (count, examples)) in &m.extent_classes {
             eprintln!("  extent: {class}: {count}");
             for e in examples {
@@ -1219,6 +1852,24 @@ fn the_map_is_measured_against_the_pdbs_it_does_not_need() {
         }
         total.unexplained.extend(m.unexplained);
         total.invalid_names.extend(m.invalid_names);
+        for (source, count) in m.discovered_true {
+            *total.discovered_true.entry(source).or_default() += count;
+        }
+        for (source, list) in m.discovered_false {
+            total
+                .discovered_false
+                .entry(source)
+                .or_default()
+                .extend(list);
+        }
+        total.relocated_missed.extend(m.relocated_missed);
+        total
+            .relocated_broad_missed
+            .extend(m.relocated_broad_missed);
+        total
+            .candidates_that_are_starts
+            .extend(m.candidates_that_are_starts);
+        total.relocated_pdb_functions += m.relocated_pdb_functions;
         total.aliases += m.aliases;
         alias_counts.push((label.to_string(), m.aliases));
         compared_names.push(label.to_string());
@@ -1270,6 +1921,17 @@ fn the_map_is_measured_against_the_pdbs_it_does_not_need() {
             .map(|(k, v)| (k, v.0))
             .collect::<Vec<_>>()
     );
+    eprintln!(
+        "TOTAL discovery: PDB functions only discovery names {:?}; starts only discovery names that the PDB does not {:?}; PDB functions a relocated pointer outside code names {}, of them not starts {}",
+        total.discovered_true,
+        total
+            .discovered_false
+            .iter()
+            .map(|(k, v)| (k, v.len()))
+            .collect::<Vec<_>>(),
+        total.relocated_pdb_functions,
+        total.relocated_missed.len()
+    );
     if compared < MIN_COMPARED {
         skip(&format!(
             "only {compared} of the x64 reference modules have their PDB in the symbol store (MIN_COMPARED is {MIN_COMPARED})"
@@ -1314,6 +1976,7 @@ fn the_map_is_measured_against_the_pdbs_it_does_not_need() {
     for (class, cap) in [
         (NAME_CLASS_CONTAINS, NAME_CONTAINS_CAP),
         (NAME_CLASS_OTHER, NAME_OTHER_CAP),
+        (NAME_CLASS_THUNK, NAME_THUNK_CAP),
         (
             "a vtable slot the PDB names as another class's method",
             0usize,
@@ -1324,6 +1987,19 @@ fn the_map_is_measured_against_the_pdbs_it_does_not_need() {
             red.push(format!(
                 "{count} names of the class \"{class}\" disagree with the PDB, above the cap {cap}: {:?}",
                 total.name_classes[class].1.iter().take(5).collect::<Vec<_>>()
+            ));
+        }
+    }
+    red.extend(discovery_red(&total, Some(BROAD_RELOCATED_MISSED_CAP)));
+    for (source, floor) in [
+        (SOURCE_CALL, CALL_RECOVERED_FLOOR),
+        (SOURCE_RELOCATION, RELOCATION_RECOVERED_FLOOR),
+        (SOURCE_DELAY_STUB, DELAY_STUB_RECOVERED_FLOOR),
+    ] {
+        let count = total.discovered_true.get(source).copied().unwrap_or(0);
+        if count < floor {
+            red.push(format!(
+                "{count} PDB functions only \"{source}\" names, below its floor {floor}"
             ));
         }
     }
@@ -1372,6 +2048,10 @@ fn the_x86_map_is_measured_against_the_pdb_and_states_no_extent() {
         return;
     }
     let (mut compared, mut pdb_functions, mut at_start, mut unexplained) = (0usize, 0, 0, 0);
+    let mut candidate_red: Vec<String> = Vec::new();
+    // `(module, its floor, what it measured)`, per module: see
+    // `X86_COVERAGE_RATCHETS`.
+    let mut coverage: Vec<(String, usize, usize)> = Vec::new();
     for path in WOW64_MODULES {
         let Ok(bytes) = std::fs::read(path) else {
             eprintln!("not compared: {path} is not on this host");
@@ -1389,12 +2069,22 @@ fn the_x86_map_is_measured_against_the_pdb_and_states_no_extent() {
             "{path}: a PE32 image has no .pdata, and the map states an extent for {:?}",
             map.functions().iter().find(|f| f.extent.is_some())
         );
+        // Wave 6 task 11b: the descent's call targets are candidates, never
+        // starts — no function carries a call as its evidence on x86.
+        assert!(
+            map.functions().iter().all(|f| !f
+                .evidence
+                .iter()
+                .any(|e| matches!(e, rdex::function_map::Evidence::DirectCall { .. }))),
+            "{path}: an x86 call target became a start"
+        );
         let pdb_path = match store_pdb(&image) {
             Ok(pdb) => pdb,
             Err(why) => {
                 eprintln!(
-                    "{path}: {} functions, none with an extent; not compared: {why}",
-                    map.functions().len()
+                    "{path}: {} functions, none with an extent, {} unproven candidates; not compared: {why}",
+                    map.functions().len(),
+                    map.candidates().len()
                 );
                 continue;
             }
@@ -1402,10 +2092,51 @@ fn the_x86_map_is_measured_against_the_pdb_and_states_no_extent() {
         let pdb = read_pdb(&pdb_path);
         let label = path.rsplit('\\').next().unwrap_or(path);
         let m = measure(&format!("wow64 {label}"), &image, &map, &pdb);
+        // The candidate tier's precision against the PDB.
+        let reference = pdb.functions(&image);
+        let (true_candidates, false_candidates) = map
+            .candidates()
+            .iter()
+            .partition::<Vec<_>, _>(|c| reference.contains_key(&c.start));
+        eprintln!(
+            "wow64 {label}: {} unproven call-target candidates: {} PDB functions, {} not ({:.1}% precision); they would raise the start coverage from {} to {} of {}",
+            map.candidates().len(),
+            true_candidates.len(),
+            false_candidates.len(),
+            100.0 * true_candidates.len() as f64 / map.candidates().len().max(1) as f64,
+            m.at_start,
+            m.at_start + true_candidates.len(),
+            m.pdb_functions
+        );
+        for c in false_candidates.iter().take(8) {
+            eprintln!("  false candidate {:#x} {:?}", c.start, c.evidence);
+        }
+        if let Some((_, floor, cap)) = X86_CANDIDATE_RATCHETS.iter().find(|(m, _, _)| *m == label) {
+            if true_candidates.len() < *floor {
+                candidate_red.push(format!(
+                    "wow64 {label}: {} true candidates, below the floor {floor}",
+                    true_candidates.len()
+                ));
+            }
+            if false_candidates.len() > *cap {
+                candidate_red.push(format!(
+                    "wow64 {label}: {} false candidates, above the cap {cap}",
+                    false_candidates.len()
+                ));
+            }
+        }
+        candidate_red.extend(discovery_red(&m, Some(BROAD_RELOCATED_MISSED_CAP)));
         compared += 1;
         pdb_functions += m.pdb_functions;
         at_start += m.at_start;
         unexplained += m.unexplained.len();
+        if let Some((_, floor)) = X86_COVERAGE_RATCHETS.iter().find(|(l, _)| *l == label) {
+            coverage.push((
+                label.to_string(),
+                *floor,
+                1000 * m.at_start / m.pdb_functions.max(1),
+            ));
+        }
         eprintln!(
             "wow64 {label}: map {} functions (0 with an extent); PDB {} functions; at start {} ({:.1}%); missed: no table {}, reader bug {}; named {} {:?}; names agree {}/{}; false starts {:?}; unexplained {}",
             m.map_functions,
@@ -1441,14 +2172,22 @@ fn the_x86_map_is_measured_against_the_pdb_and_states_no_extent() {
     eprintln!(
         "x86 TOTAL over {compared} DLLs: PDB {pdb_functions} functions, {at_start} at the right start ({per_mille} per mille) from SafeSEH, Guard CF, exports and the header alone; unexplained false starts {unexplained}"
     );
+    for (module, floor, measured) in &coverage {
+        if measured < floor {
+            candidate_red.push(format!(
+                "wow64 {module}: coverage {measured} per mille, below its floor {floor}"
+            ));
+        }
+    }
     assert!(
-        per_mille >= X86_COVERAGE_AT_START_FLOOR,
-        "x86 coverage at the right start is {per_mille} per mille, below X86_COVERAGE_AT_START_FLOOR ({X86_COVERAGE_AT_START_FLOOR})"
+        coverage.iter().any(|(module, _, _)| module == "ntdll.dll"),
+        "the x86 leg compared {compared} modules and none was ntdll.dll, whose floor is X86_COVERAGE_AT_START_FLOOR ({X86_COVERAGE_AT_START_FLOOR})"
     );
     assert!(
         unexplained.saturating_sub(UNEXPLAINED_FALSE_START_CAP) == 0,
         "x86: {unexplained} false starts are unexplained"
     );
+    assert!(candidate_red.is_empty(), "{}", candidate_red.join("\n"));
 }
 
 // ===========================================================================
@@ -1596,6 +2335,483 @@ fn rtti_data_symbols_sit_where_the_pdb_puts_them() {
     );
 }
 
+// ===========================================================================
+// Wave 6 task 11b: images beyond MSVC, each against its full PDB
+// ===========================================================================
+
+mod rust_fixture;
+
+/// `VectRE`'s release binary (Rust, its full PDB beside it). With
+/// `RDEX_VECTRE_EXE` set the leg is **required** (the path must exist and
+/// its tail must match in full); unset, `VectRE/target/release/vectre.exe`
+/// in the first ancestor of this crate that has one is measured when it is
+/// there and the leg is a printed skip when it is not — another
+/// repository's build output never makes this gate red by being absent.
+/// The strict non-MSVC leg is the Rust fixture built from this repository.
+#[allow(dead_code)]
+fn vectre_exe() -> Option<std::path::PathBuf> {
+    if let Ok(path) = std::env::var("RDEX_VECTRE_EXE") {
+        let path = std::path::PathBuf::from(path);
+        assert!(
+            path.is_file(),
+            "RDEX_VECTRE_EXE names {}, which is not a file",
+            path.display()
+        );
+        return Some(path);
+    }
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .map(|dir| {
+            dir.join("VectRE")
+                .join("target")
+                .join("release")
+                .join("vectre.exe")
+        })
+        .find(|path| path.is_file())
+}
+
+/// Floors on the fixtures this host compiles from the repo's sources
+/// (deterministic for a toolchain): start coverage per mille.
+///
+/// measured: 2026-09-22 by cargo test -p rdex --test function_map_host_oracle -- --nocapture
+#[allow(dead_code)]
+const FIXTURE_COVERAGE_FLOORS: &[(&str, usize)] = &[
+    ("itanium_rtti.dll clang-gnu -O0", 1000),
+    ("itanium_rtti.dll clang-gnu -O2", 1000),
+    ("rdex_rust_fixture.dll rustc -O2", 908),
+];
+
+/// The functions of `vectre.exe` its audit found only as data pointers,
+/// matched by name in its PDB: the `type_name<vect_db::decomp_query::*>`
+/// monomorphs and the `io::error` `DEFAULT` closure's `call_once` shim —
+/// eight in the 15:15 and 18:27 builds. Fewer is red (a partial match hides
+/// a regression as easily as a rename does).
+///
+/// measured: 8 on 2026-09-22 by cargo test -p rdex --test function_map_host_oracle -- --nocapture
+#[allow(dead_code)]
+const VECTRE_TAIL_FLOOR: usize = 8;
+
+/// The map measured on images no MSVC compiler built, each against its
+/// **full** PDB (every function of a module with debug records a procedure
+/// record): `itanium_rtti.cpp` by clang for the gnu target at `-O0` and
+/// `-O2`, the Rust fixture (`tests/rust_fixture`, required under the strict
+/// variable), and `vectre.exe` when it is on this host. Per image: coverage,
+/// every discovery source's false starts (cap 0), reader-bug misses (cap 0),
+/// unexplained false starts (cap 0), and every PDB function a relocated
+/// pointer in read-only data names is a start or a candidate (cap 0). On the
+/// Rust fixture and `vectre.exe`, the functions reachable only through a
+/// static table — `type_name` monomorphs, a `call_once` shim — are held by
+/// name: every one found, each a start or a candidate.
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
+#[test]
+fn images_beyond_msvc_are_measured_against_their_full_pdbs() {
+    use oracle::*;
+    if !host_can_run_the_oracle() {
+        return;
+    }
+    let mut subjects: Vec<(String, rdex::PeImage, std::path::PathBuf)> = Vec::new();
+    for (target, label) in [
+        (
+            cxx_fixture::Target::CLANG_GNU_X64,
+            "itanium_rtti.dll clang-gnu -O0",
+        ),
+        (
+            cxx_fixture::Target::CLANG_GNU_X64.optimized(),
+            "itanium_rtti.dll clang-gnu -O2",
+        ),
+    ] {
+        match cxx_fixture::build("itanium_rtti.cpp", target) {
+            Ok(built) => {
+                let image = rdex::PeImage::load(&built.bytes()).unwrap();
+                let Some(pdb) = built.pdb.clone().filter(|p| p.is_file()) else {
+                    skip(&format!("{label}: clang wrote no PDB"));
+                    continue;
+                };
+                subjects.push((label.to_string(), image, pdb));
+            }
+            Err(why) => why.require(REQUIRE_FUNCTION_MAP_ORACLE),
+        }
+    }
+    match rust_fixture::build() {
+        Ok(built) => {
+            eprintln!("rust fixture: {}", built.command);
+            let image = rdex::PeImage::load(&std::fs::read(&built.dll).unwrap()).unwrap();
+            subjects.push((
+                "rdex_rust_fixture.dll rustc -O2".to_string(),
+                image,
+                built.pdb,
+            ));
+        }
+        Err(why) => skip(&format!("the Rust fixture could not be built: {why}")),
+    }
+    let vectre_required = std::env::var_os("RDEX_VECTRE_EXE").is_some();
+    match vectre_exe() {
+        Some(exe) => {
+            let pdb = exe.with_extension("pdb");
+            if pdb.is_file() {
+                let image = rdex::PeImage::load(&std::fs::read(&exe).unwrap()).unwrap();
+                subjects.push(("vectre.exe".to_string(), image, pdb));
+            } else {
+                assert!(
+                    !vectre_required,
+                    "RDEX_VECTRE_EXE is set and {} has no PDB beside it",
+                    exe.display()
+                );
+                eprintln!("not measured: {} has no PDB beside it", exe.display());
+            }
+        }
+        None => eprintln!(
+            "not measured: VectRE's release binary is not on this host (RDEX_VECTRE_EXE unset, no VectRE/target/release/vectre.exe above this crate)"
+        ),
+    }
+    let mut red = Vec::new();
+    for (label, image, pdb_path) in &subjects {
+        let started = std::time::Instant::now();
+        let map = map_without_pdb(image);
+        let built = started.elapsed();
+        let pdb = read_full_pdb(pdb_path);
+        let m = measure(label, image, &map, &pdb);
+        let per_mille = 1000 * m.at_start / m.pdb_functions.max(1);
+        eprintln!(
+            "{label}: map {} functions ({} with an extent), {} candidates, in {built:?}; PDB {} functions; at start {} ({per_mille} per mille); missed: no table {}, reader bug {}; extents exact {}/{}; false starts {:?}; unexplained {}",
+            m.map_functions,
+            m.with_extent,
+            map.candidates().len(),
+            m.pdb_functions,
+            m.at_start,
+            m.missed_no_table,
+            m.missed_reader_bug.len(),
+            m.extents_exact,
+            m.extents_both,
+            m.false_starts
+                .iter()
+                .map(|(k, v)| (k, v.0))
+                .collect::<Vec<_>>(),
+            m.unexplained.len()
+        );
+        print_discovery(label, &map, &m);
+        for (class, (count, examples)) in &m.false_starts {
+            eprintln!("  false start: {class}: {count}");
+            for e in examples {
+                eprintln!("    {e}");
+            }
+        }
+        for e in m.unexplained.iter().take(20) {
+            eprintln!("  UNEXPLAINED {e}");
+        }
+        for e in m.missed_reader_bug.iter().take(20) {
+            eprintln!("  READER BUG {e}");
+        }
+        let tail: Option<(Vec<&str>, usize)> = if label.starts_with("rdex_rust_fixture") {
+            Some((
+                rust_fixture::TAIL_PATTERNS.to_vec(),
+                rust_fixture::TAIL_PATTERNS.len(),
+            ))
+        } else if label == "vectre.exe" {
+            Some((
+                vec![
+                    "core::any::type_name<vect_db::decomp_query::",
+                    "core::ops::function::FnOnce::call_once<core::io::error::impl$7::DEFAULT::closure_env$1,",
+                ],
+                VECTRE_TAIL_FLOOR,
+            ))
+        } else {
+            None
+        };
+        if let Some((patterns, floor)) = tail {
+            red.extend(data_pointer_tail(
+                label, image, &map, &pdb, &patterns, floor,
+            ));
+        }
+        // The site rules' cost is measured by the **pre-rules** reading, not
+        // by the rule itself (re-review N5): the Rust fixture is built here
+        // and always carries the instance — `_guard_check_icall_nop`, named
+        // only by the Load Config's check slot — so a reader narrowed back to
+        // what the rules allow loses it and goes red.
+        if label.starts_with("rdex_rust_fixture")
+            && !m
+                .relocated_broad_missed
+                .iter()
+                .any(|e| e.contains("_guard_check_icall_nop"))
+        {
+            red.push(format!(
+                "{label}: the site rules' cost is measured by a reader that no longer sees the Load Config check slot's function: {:?}",
+                m.relocated_broad_missed
+            ));
+        }
+        // `vectre.exe` is another repository's build output: it reports the
+        // site rules' cost and cannot move the ratchet (fix round 3). Its
+        // own assertions — the tail's names, the zero-false caps, the
+        // candidate/start invariant — still hold it.
+        let cost_cap = (label != "vectre.exe").then_some(BROAD_RELOCATED_MISSED_CAP);
+        red.extend(discovery_red(&m, cost_cap));
+        if !m.missed_reader_bug.is_empty() {
+            red.push(format!(
+                "{label}: {} PDB functions a table names are not starts",
+                m.missed_reader_bug.len()
+            ));
+        }
+        if m.unexplained.len() > UNEXPLAINED_FALSE_START_CAP {
+            red.push(format!(
+                "{label}: {} false starts are unexplained: {:?}",
+                m.unexplained.len(),
+                &m.unexplained[..m.unexplained.len().min(5)]
+            ));
+        }
+        if let Some((_, floor)) = FIXTURE_COVERAGE_FLOORS.iter().find(|(l, _)| l == label)
+            && per_mille < *floor
+        {
+            red.push(format!(
+                "{label}: start coverage {per_mille} per mille, below its floor {floor}"
+            ));
+        }
+    }
+    assert!(red.is_empty(), "{}", red.join("\n"));
+}
+
+/// The functions an image holds only as data pointers, matched by name
+/// (`patterns`: a procedure whose name starts with one) in its full PDB:
+/// at least `floor` must match — none, or fewer, is red (the names are
+/// gone, or the build changed: update the patterns or retire the leg) — and
+/// every match must be a start or a candidate, each printed with its
+/// evidence.
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
+fn data_pointer_tail(
+    label: &str,
+    image: &rdex::PeImage,
+    map: &rdex::FunctionMap,
+    pdb: &oracle::Pdb,
+    patterns: &[&str],
+    floor: usize,
+) -> Vec<String> {
+    let tail: Vec<(u32, &str)> = pdb
+        .procs
+        .iter()
+        .filter(|(_, (_, name))| patterns.iter().any(|p| name.starts_with(p)))
+        .map(|(&rva, (_, name))| (rva, name.as_str()))
+        .collect();
+    let mut red = Vec::new();
+    let mut found = 0usize;
+    for (rva, name) in &tail {
+        let how = if let Some(f) = map.function_starting_at(*rva) {
+            Some(format!("a start, evidence {:?}", f.evidence))
+        } else {
+            map.candidates()
+                .iter()
+                .find(|c| c.start == *rva)
+                .map(|c| format!("a candidate, evidence {:?}", c.evidence))
+        };
+        eprintln!(
+            "  {label} tail: {:#x} {name}: {}",
+            image.base() + u64::from(*rva),
+            how.as_deref().unwrap_or("NEITHER a start nor a candidate")
+        );
+        match how {
+            Some(_) => found += 1,
+            None => red.push(format!(
+                "{label}: {name} at RVA {rva:#x} is neither a start nor a candidate"
+            )),
+        }
+    }
+    eprintln!(
+        "  {label} tail: {} matched (floor {floor}), {found} a start or a candidate",
+        tail.len()
+    );
+    if tail.len() < floor {
+        red.push(format!(
+            "{label}: {} functions match the tail's names, below its floor {floor} — the names are gone from this build or only part of them match: update the patterns or retire the leg",
+            tail.len()
+        ));
+    }
+    red
+}
+
+// ===========================================================================
+// Wave 6 task 11b fix round 1: held-out images (review C1, C2, M2)
+// ===========================================================================
+
+/// Microsoft x64 images the discovery rules were **not** fitted to, whose
+/// public PDBs the symbol server has — the review measured 3,300 false starts
+/// on three of them before the fix round: `ntoskrnl.exe` (RSB-fill call
+/// chains; text in code sections), `tpm.sys` (an SDDL table in `NONPAGE`),
+/// `tcblaunch.exe` (no Guard CF table), `wow64cpu.dll` (pointers into the
+/// middle of functions), `mscories.dll` (CRT strings in `.text`).
+#[allow(dead_code)]
+const HELD_OUT_MODULES: &[&str] = &[
+    "C:\\Windows\\System32\\ntoskrnl.exe",
+    "C:\\Windows\\System32\\win32kbase_rs.sys",
+    "C:\\Windows\\System32\\drivers\\tpm.sys",
+    "C:\\Windows\\System32\\tcblaunch.exe",
+    "C:\\Windows\\System32\\wow64cpu.dll",
+    "C:\\Windows\\System32\\mscories.dll",
+];
+
+/// The held-out images this run must have compared **with their PDB**: all
+/// of them (fix round 2, re-review N2 — the leg passed green having compared
+/// nothing on a host whose store lacked them, because both its skips were
+/// prints). The floor is the same instrument as [`MIN_COMPARED`] on the
+/// fitted leg.
+///
+/// measured: 6 on 2026-09-22 by cargo test -p rdex --test function_map_host_oracle -- --nocapture
+#[allow(dead_code)]
+const HELD_OUT_MIN_COMPARED: usize = HELD_OUT_MODULES.len();
+
+/// `wow64cpu.dll`: relocated pointers the map rejects as lying strictly
+/// inside a `.pdata` range — the rule's real instance (review M2); the
+/// review counted 41.
+///
+/// measured: 41 on 2026-09-22 by cargo test -p rdex --test function_map_host_oracle -- --nocapture
+#[allow(dead_code)]
+const WOW64CPU_INSIDE_REJECTS_FLOOR: usize = 41;
+
+/// The rules held where they were not fitted. Always, with no PDB: no start
+/// only discovery names lies strictly inside another function's `.pdata`
+/// range, and `wow64cpu.dll`'s rejections by that rule are at their floor.
+/// Where the store holds the module's PDB (fetched once with `symchk`; a host
+/// without it prints a skip, never a failure): every discovery source's false
+/// starts are 0, and the candidate tier's precision is printed.
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
+#[test]
+fn held_out_images_hold_every_discovery_source_at_zero_false_starts() {
+    use oracle::*;
+    if !host_can_run_the_oracle() {
+        return;
+    }
+    let mut red = Vec::new();
+    let mut compared = 0usize;
+    for path in HELD_OUT_MODULES {
+        let Ok(bytes) = std::fs::read(path) else {
+            skip(&format!("the held-out image {path} is not on this host"));
+            continue;
+        };
+        let label = path.rsplit('\\').next().unwrap_or(path);
+        let image = rdex::PeImage::load(&bytes).unwrap();
+        let map = map_without_pdb(&image);
+        // PDB-free: a discovery-only start inside another function.
+        let table = pdata(&image);
+        let mut ranges: Vec<(u32, u32)> = table.primaries.iter().map(|(&b, &e)| (b, e)).collect();
+        for entry in &table.table {
+            ranges.push((entry.begin, entry.end));
+        }
+        ranges.sort_unstable();
+        let inside = |rva: u32| {
+            ranges.iter().any(|&(b, e)| b < rva && rva < e) || (table.fragments.contains_key(&rva))
+        };
+        let mut discovery_inside = Vec::new();
+        for function in map.functions() {
+            let only_discovery = function.evidence.iter().all(|e| {
+                matches!(
+                    e,
+                    rdex::function_map::Evidence::DirectCall { .. }
+                        | rdex::function_map::Evidence::RelocatedPointer { .. }
+                        | rdex::function_map::Evidence::DelayLoadStub { .. }
+                )
+            });
+            if only_discovery
+                && inside(function.start)
+                && !table.primaries.contains_key(&function.start)
+            {
+                discovery_inside.push(format!(
+                    "{label} {:#x} {:?}",
+                    function.start, function.evidence
+                ));
+            }
+        }
+        let summary = map
+            .diagnostics()
+            .by_code("PE0114")
+            .first()
+            .map(|e| e.message.clone())
+            .unwrap_or_default();
+        eprintln!(
+            "held out {label}: {} functions, {} candidates; {summary}",
+            map.functions().len(),
+            map.candidates().len()
+        );
+        for e in discovery_inside.iter().take(10) {
+            eprintln!("  INSIDE {e}");
+        }
+        if !discovery_inside.is_empty() {
+            red.push(format!(
+                "{label}: {} starts only discovery names lie strictly inside another function's .pdata range: {:?}",
+                discovery_inside.len(),
+                &discovery_inside[..discovery_inside.len().min(5)]
+            ));
+        }
+        if label == "wow64cpu.dll" {
+            let rejected = inside_rejections(&summary);
+            eprintln!(
+                "  wow64cpu.dll: {rejected} relocated pointers rejected as strictly inside a .pdata range"
+            );
+            if rejected < WOW64CPU_INSIDE_REJECTS_FLOOR {
+                red.push(format!(
+                    "wow64cpu.dll: {rejected} pointers rejected as strictly inside a .pdata range, below WOW64CPU_INSIDE_REJECTS_FLOOR ({WOW64CPU_INSIDE_REJECTS_FLOOR})"
+                ));
+            }
+        }
+        // With the PDB: every source at zero false starts.
+        let pdb_path = match store_pdb(&image) {
+            Ok(pdb) => pdb,
+            Err(why) => {
+                skip(&format!(
+                    "the held-out image {label} is not compared with a PDB: {why}"
+                ));
+                continue;
+            }
+        };
+        let pdb = read_pdb(&pdb_path);
+        let m = measure(&format!("held out {label}"), &image, &map, &pdb);
+        eprintln!(
+            "  held out {label}: PDB {} functions; at start {} ({} per mille); false starts {:?}; unexplained {}",
+            m.pdb_functions,
+            m.at_start,
+            1000 * m.at_start / m.pdb_functions.max(1),
+            m.false_starts
+                .iter()
+                .map(|(k, v)| (k, v.0))
+                .collect::<Vec<_>>(),
+            m.unexplained.len()
+        );
+        // Unlike the fitted leg, `unexplained` is **not** capped here: a
+        // public kernel PDB does not call every `.pdata` primary a function
+        // (ntoskrnl: 200, every one carrying `Pdata` evidence, so the table
+        // named them, not discovery). What this leg caps is discovery's own
+        // false starts, which is what the sources are judged by.
+        print_discovery(&format!("held out {label}"), &map, &m);
+        for e in m.unexplained.iter().take(10) {
+            eprintln!("  UNEXPLAINED {e}");
+        }
+        red.extend(discovery_red(&m, Some(BROAD_RELOCATED_MISSED_CAP)));
+        compared += 1;
+    }
+    // A leg that compared nothing proves nothing (re-review N2).
+    if compared < HELD_OUT_MIN_COMPARED {
+        skip(&format!(
+            "only {compared} of the {} held-out images were compared with a PDB (HELD_OUT_MIN_COMPARED is {HELD_OUT_MIN_COMPARED}); the zero-false-start claim is what this leg exists for",
+            HELD_OUT_MODULES.len()
+        ));
+    }
+    eprintln!("held out: {compared} image(s) compared with a PDB (floor {HELD_OUT_MIN_COMPARED})");
+    assert!(red.is_empty(), "{}", red.join("\n"));
+}
+
+/// How many relocated pointers a `PE0114` summary says were rejected as
+/// lying strictly inside a `.pdata` range.
+#[allow(dead_code)]
+fn inside_rejections(summary: &str) -> usize {
+    let rule = " — the target lies strictly inside a range .pdata gives a function";
+    summary
+        .find(rule)
+        .and_then(|at| {
+            let before = &summary[..at];
+            let start = before
+                .rfind(|c: char| !c.is_ascii_digit())
+                .map_or(0, |i| i + 1);
+            before[start..].parse().ok()
+        })
+        .unwrap_or(0)
+}
+
 /// A function as the equivalence leg compares it: start, extent,
 /// fragments, name, source.
 #[allow(dead_code)]
@@ -1603,6 +2819,7 @@ type FunctionKey = (
     u32,
     Option<std::ops::Range<u32>>,
     Vec<std::ops::Range<u32>>,
+    String,
     String,
     String,
 );
@@ -1653,7 +2870,9 @@ fn a_module_read_out_of_memory_maps_as_its_file_does() {
     }
     const GUEST_BASE: u64 = 0x0000_0003_0000_0000;
     let mut compared = 0usize;
-    for name in ["kernel32.dll", "ntdll.dll", "combase.dll"] {
+    // All eight reference modules (review C3: three were compared).
+    for path in REFERENCE_MODULES {
+        let name = path.rsplit('\\').next().unwrap();
         let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
         // SAFETY: a NUL-terminated name; a module handle needs no release.
         let host_base = unsafe { win32::LoadLibraryW(wide.as_ptr()) } as u64;
@@ -1692,6 +2911,22 @@ fn a_module_read_out_of_memory_maps_as_its_file_does() {
             }
             address = end;
         }
+        // The loader of a CFG process writes ntdll's validator and
+        // dispatcher into the Load Config's function-pointer slots (review
+        // C3, measured in explorer.exe); this test process is not /guard:cf
+        // and leaves the file's values there, so the write is simulated —
+        // a foreign address in every slot.
+        for slot in oracle::load_config_slots(&from_file) {
+            memory
+                .write_code(
+                    GUEST_BASE + u64::from(slot),
+                    &0x7FFA_0000_1000u64
+                        .wrapping_sub(GUEST_BASE)
+                        .wrapping_add(host_base)
+                        .to_le_bytes(),
+                )
+                .unwrap();
+        }
         let moved =
             rdex::PeImage::from_mapped_memory_moved(&memory, GUEST_BASE, host_base).unwrap();
         let mapped = rdex::FunctionMap::of(&moved, None);
@@ -1706,15 +2941,35 @@ fn a_module_read_out_of_memory_maps_as_its_file_does() {
                         f.fragments.clone(),
                         map.name_of(f),
                         format!("{:?}", f.source),
+                        // Review I1: the evidence too — a slot the process
+                        // rewrites changes evidence before it changes starts.
+                        format!("{:?}", f.evidence),
                     )
                 })
+                .chain(map.candidates().iter().map(|c| {
+                    (
+                        c.start,
+                        None,
+                        Vec::new(),
+                        "candidate".to_string(),
+                        String::new(),
+                        format!("{:?}", c.evidence),
+                    )
+                }))
                 .collect()
         };
         let (a, b) = (key(&mapped), key(&filed));
-        let first_difference = a.iter().zip(&b).find(|(x, y)| x != y);
+        let (set_a, set_b): (
+            std::collections::HashSet<&FunctionKey>,
+            std::collections::HashSet<&FunctionKey>,
+        ) = (a.iter().collect(), b.iter().collect());
+        let only_memory: Vec<&FunctionKey> =
+            a.iter().filter(|k| !set_b.contains(k)).take(5).collect();
+        let only_file: Vec<&FunctionKey> =
+            b.iter().filter(|k| !set_a.contains(k)).take(5).collect();
         assert!(
-            a.len() == b.len() && first_difference.is_none(),
-            "{name}: the map of the module read out of memory has {} functions and the file's {}; first difference {first_difference:?}",
+            only_memory.is_empty() && only_file.is_empty(),
+            "{name}: the map of the module read out of memory has {} entries and the file's {}; only in memory {only_memory:?}; only in the file {only_file:?}",
             a.len(),
             b.len()
         );
@@ -1724,7 +2979,7 @@ fn a_module_read_out_of_memory_maps_as_its_file_does() {
         );
         compared += 1;
     }
-    assert_eq!(compared, 3);
+    assert_eq!(compared, REFERENCE_MODULES.len());
 }
 
 // ===========================================================================
@@ -1781,6 +3036,20 @@ fn clmods_resolves_its_entry_point_to_a_name_without_a_pdb() {
         "clmods.dll: {} functions from its own tables ({}), none with an extent (PE32); entry point RVA {entry:#x} resolves to {resolved:?}",
         map.functions().len(),
         map.diagnostics().by_code("PE0093")[0]
+    );
+    // Wave 6 task 11b: the x86 candidate tier on the owner's sample. No PDB,
+    // so nothing here says which are real; the count is the printout.
+    eprintln!(
+        "clmods.dll: {} unproven call-target candidates beside the {} functions ({})",
+        map.candidates().len(),
+        map.functions().len(),
+        map.diagnostics().by_code("PE0114")[0]
+    );
+    assert!(
+        map.candidates()
+            .iter()
+            .all(|c| map.function_starting_at(c.start).is_none()),
+        "a candidate is never a function start"
     );
     assert_eq!(
         resolved,
@@ -2053,5 +3322,113 @@ fn a_pdb_name_wins_over_the_map_at_a_start_the_map_knows() {
     assert!(
         interiors > 1000 && starts_overridden > 0,
         "{interiors} interiors, {starts_overridden} with a map name the PDB overrides: too few to hold the seam"
+    );
+}
+
+// ===========================================================================
+// Wave 6 task 11b fix round 2 (re-review N4): the `__ehhandler$` class,
+// held on a crafted image rather than on a host's symbol store
+// ===========================================================================
+
+/// A PE32 image whose SafeSEH table names one `__ehhandler$` thunk (the
+/// shape `ucrtbase.dll` and `combase.dll` carry: `nop; nop; mov edx,
+/// [esp+8]; lea eax, [edx+0xC]; mov ecx, [edx+N]; xor ecx, eax; call
+/// __security_check_cookie; mov eax, <FuncInfo>; jmp <__CxxFrameHandler>`)
+/// and one entry that is not one, and whose `.text` also holds the handler
+/// and the cookie check the thunk names.
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
+fn eh_thunk_fixture() -> (Vec<u8>, u32, u32) {
+    use pe_fixture::*;
+    const THUNK: u32 = 0x1100;
+    const PLAIN: u32 = 0x1200;
+    const HANDLER: u32 = 0x1300;
+    const COOKIE: u32 = 0x1340;
+    const FUNC_INFO: u32 = 0x3100;
+    let mut code = vec![0xCCu8; 0x400];
+    let at = (THUNK - TEXT_RVA) as usize;
+    code[at..at + 9].copy_from_slice(&[0x90, 0x90, 0x8B, 0x54, 0x24, 0x08, 0x8D, 0x42, 0x0C]);
+    code[at + 9..at + 14].copy_from_slice(&[0x8B, 0x4A, 0xE0, 0x33, 0xC8]);
+    code[at + 14] = 0xE8; // call __security_check_cookie
+    let call = (i64::from(COOKIE) - i64::from(THUNK + 14 + 5)) as i32;
+    code[at + 15..at + 19].copy_from_slice(&call.to_le_bytes());
+    code[at + 19] = 0xB8; // mov eax, <FuncInfo>
+    code[at + 20..at + 24].copy_from_slice(&(PREFERRED_BASE_32 as u32 + FUNC_INFO).to_le_bytes());
+    code[at + 24] = 0xE9; // jmp __CxxFrameHandler3
+    let jump = (i64::from(HANDLER) - i64::from(THUNK + 24 + 5)) as i32;
+    code[at + 25..at + 29].copy_from_slice(&jump.to_le_bytes());
+    for rva in [PLAIN, HANDLER, COOKIE] {
+        code[(rva - TEXT_RVA) as usize] = 0xC3;
+    }
+    // The SafeSEH table, in `.data`, and a load config that declares it.
+    let table_rva = DATA_RVA + 0x800;
+    let config = build_load_config_blob(
+        false,
+        &LoadConfig {
+            size: LOAD_CONFIG_32_THROUGH_GUARD_FLAGS,
+            security_cookie: 0,
+            se_handler_table: (PREFERRED_BASE_32 + u64::from(table_rva), 2),
+            guard_cf_check_function_pointer: 0,
+            guard_cf_function_table: (0, 0),
+            guard_flags: 0,
+        },
+    );
+    let mut data = vec![0u8; 0x900];
+    data[(table_rva - DATA_RVA) as usize..(table_rva - DATA_RVA) as usize + 4]
+        .copy_from_slice(&THUNK.to_le_bytes());
+    data[(table_rva - DATA_RVA) as usize + 4..(table_rva - DATA_RVA) as usize + 8]
+        .copy_from_slice(&PLAIN.to_le_bytes());
+    let file = Fixture::x86()
+        .section(Section::text(code))
+        .load_config(&config)
+        .section(Section::data(data))
+        .build();
+    (file, THUNK, PLAIN)
+}
+
+/// The `__ehhandler$` class is recognised by **bytes**, on any host: the
+/// thunk the SafeSEH table names is an explained false start, and the entry
+/// that is not a thunk stays unexplained. Before fix round 2 the only pin
+/// for this class was the x86 leg over SysWOW64 PDBs, which the gate's own
+/// store does not hold (re-review N4).
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
+#[test]
+fn the_eh_handler_thunk_class_is_read_from_the_bytes() {
+    use oracle::*;
+    use std::collections::BTreeMap;
+    let (file, thunk, plain) = eh_thunk_fixture();
+    let image = rdex::PeImage::load(&file).unwrap();
+    let map = rdex::FunctionMap::of(&image, None);
+    assert!(
+        map.function_starting_at(thunk).is_some() && map.function_starting_at(plain).is_some(),
+        "the SafeSEH table gives both entries a start"
+    );
+    // A PDB that knows nothing: both starts are false starts, and only the
+    // thunk is explained.
+    let pdb = Pdb {
+        publics: BTreeMap::new(),
+        procs: BTreeMap::new(),
+        contributions: BTreeMap::new(),
+        procless: Vec::new(),
+        full: false,
+    };
+    let m = measure("eh-thunk fixture", &image, &map, &pdb);
+    assert_eq!(
+        m.false_starts
+            .get(FALSE_START_EH_THUNK)
+            .map(|(count, _)| *count),
+        Some(1),
+        "the thunk is the class's; classes seen: {:?}",
+        m.false_starts.keys().collect::<Vec<_>>()
+    );
+    assert_eq!(
+        m.unexplained.len(),
+        1,
+        "and the SafeSEH entry that is not a thunk is not explained: {:?}",
+        m.unexplained
+    );
+    assert!(
+        m.unexplained[0].contains(&format!("{plain:#x}")),
+        "{:?}",
+        m.unexplained
     );
 }

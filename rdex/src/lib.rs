@@ -81,6 +81,9 @@ pub mod minidump_modules;
 pub mod pointer_tables;
 // Wave 6 task 11: the symbol map without a PDB.
 pub mod function_map;
+// Wave 6 task 11b: exception handlers and scope tables (VectRE's
+// `read_pe_seh_targets`).
+pub mod pe_seh;
 
 pub use address_space::{
     AddressSpaceLayout, Band, MAX_USER_ADDRESS_32, MAX_USER_ADDRESS_64, SHARED_USER_DATA_32,
@@ -252,7 +255,12 @@ pub use pointer_tables::{
     pointer_tables, pointer_tables_from_memory,
 };
 // Wave 6 task 11: the symbol map without a PDB.
-pub use function_map::{DataSymbol, Function, FunctionCode, FunctionMap, NameSource};
+pub use function_map::{Candidate, DataSymbol, Function, FunctionCode, FunctionMap, NameSource};
+// Wave 6 task 11b.
+pub use pe_seh::{
+    ScopeRecognition, SehFunction, SehTargets, read_pe_seh_targets, read_pe_seh_targets_with,
+    scope_structure_mismatch,
+};
 pub use symbolizer::SymbolSource;
 
 use anyhow::Result;

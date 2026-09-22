@@ -110,6 +110,12 @@
 //! | `PE0103` | `managed-function-map` | Note | `FunctionMap::of_file` read a managed image: its functions are the `MethodDef` rows — an IL method at its body's RVA with the header-and-code extent its method header states, a native (`MethodImplAttributes.Native`) method at its RVA with no extent — and a method with no RVA (abstract, P/Invoke, runtime-implemented) is in `FunctionMap::managed` only; the entry names the counts and that the native entry stub is not the program (wave 6 task 12) |
 //! | `PE0104` | `clr-name-not-utf8` | Note | a `#Strings` name that is not UTF-8 was read with each invalid sequence replaced by U+FFFD — what `System.Reflection.Metadata`'s `GetString` answers — and the entry counts them, so a name that is not the file's bytes is never passed off as one (wave 6 task 12) |
 //! | `PE0105` | `clr-il-body-unreadable` | Degraded | IL method headers that could not be read (`clr_metadata::IlBodyError`: outside the file, neither tiny nor fat, a local signature that is not a `StandAloneSig`, code past the section — a body encrypted in place reads so): the entry counts them and names the first; each such method keeps its name, token and RVA, and has no body and no function-map extent — the rest of the image is read (wave 6 task 12 fix round 1) |
+//! | `PE0110` | `seh-unwind-info-unreadable` | Degraded | the SEH reader (`read_pe_seh_targets`) could not read a primary `RUNTIME_FUNCTION`'s `UNWIND_INFO`: that function's handler and scope table are absent from the answer and the entry quotes the reader's refusal; the rest of the image is read (wave 6 task 11b) |
+//! | `PE0111` | `scope-table-by-structure` | Note | a language handler no name and no measured code shape identifies had handler data that is a `SCOPE_TABLE_AMD64` by structure in every function naming it (count within `MAX_SCOPE_RECORDS`, every `BeginAddress`/`EndAddress` inside the owning function, `HandlerAddress` 1 or code, `JumpTarget` 0 or inside the same function): read as one, counted once per handler (wave 6 task 11b) |
+//! | `PE0112` | `scope-table-not-recognised` | Note | a language handler no name and no measured code shape identifies, whose handler data fails the structural test in some function naming it: no table of that handler is read, and the entry names the function and the check that failed — never a guess (wave 6 task 11b) |
+//! | `PE0113` | `scope-table-refused` | Degraded | a scope table the handler's kind says is there could not be read (the reader's refusal quoted), or the image's `MAX_SCOPE_RECORDS_PER_IMAGE` was spent and the tables after it were not read (wave 6 task 11b) |
+//! | `PE0114` | `function-discovery-summary` | Note | what function discovery added to the map: `call rel32` targets found by the walk of `.pdata`'s extents, code pointers found through base relocations, the pointers each structural rule rejected, and on x86 the unproven call-target candidates (wave 6 task 11b) |
+//! | `PE0115` | `function-discovery-ceiling` | Degraded | a function-discovery ceiling was reached: a walked range longer than `MAX_FUNCTION_DECODE_BYTES` (decoded up to the cap), the image's `MAX_DISCOVERY_DECODE_BYTES_PER_IMAGE` spent (the walks after it not made), or `MAX_FUNCTION_CANDIDATES` candidates held (wave 6 task 11b) |
 //!
 //! The table is in code order and the registry is asserted to be in the
 //! same order, so each task's range is appended rather than interleaved:
@@ -645,6 +651,20 @@ pub const MANAGED_FUNCTION_MAP: &str = "PE0103";
 pub const CLR_NAME_NOT_UTF8: &str = "PE0104";
 /// `PE0105`.
 pub const CLR_IL_BODY_UNREADABLE: &str = "PE0105";
+// Wave 6 task 11b (function discovery II): `PE0110`..`PE0119`, reserved
+// for it by the wave's controller.
+/// `PE0110`.
+pub const SEH_UNWIND_INFO_UNREADABLE: &str = "PE0110";
+/// `PE0111`.
+pub const SCOPE_TABLE_BY_STRUCTURE: &str = "PE0111";
+/// `PE0112`.
+pub const SCOPE_TABLE_NOT_RECOGNISED: &str = "PE0112";
+/// `PE0113`.
+pub const SCOPE_TABLE_REFUSED: &str = "PE0113";
+/// `PE0114`.
+pub const FUNCTION_DISCOVERY_SUMMARY: &str = "PE0114";
+/// `PE0115`.
+pub const FUNCTION_DISCOVERY_CEILING: &str = "PE0115";
 
 /// The `PE0xxx` table, in code order — the module doc's table as data, so a
 /// test can hold the two to each other and a consumer can list what a code
@@ -1027,6 +1047,37 @@ pub const REGISTRY: &[CodeEntry] = &[
         name: "clr-il-body-unreadable",
         severities: &[Severity::Degraded],
     },
+    // Wave 6 task 11b (PE0110..PE0119).
+    CodeEntry {
+        code: SEH_UNWIND_INFO_UNREADABLE,
+        name: "seh-unwind-info-unreadable",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: SCOPE_TABLE_BY_STRUCTURE,
+        name: "scope-table-by-structure",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: SCOPE_TABLE_NOT_RECOGNISED,
+        name: "scope-table-not-recognised",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: SCOPE_TABLE_REFUSED,
+        name: "scope-table-refused",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: FUNCTION_DISCOVERY_SUMMARY,
+        name: "function-discovery-summary",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: FUNCTION_DISCOVERY_CEILING,
+        name: "function-discovery-ceiling",
+        severities: &[Severity::Degraded],
+    },
 ];
 
 /// The first code of the range reserved for wave 6 task 10.
@@ -1043,6 +1094,7 @@ mod tests {
     /// given a range (`PE0020..PE0029` task 5, `PE0030..PE0039` task 3,
     /// `PE0040..` task 6, `PE0050..` task 7, `PE0060..` task 6b, `PE0070..`
     /// task 8, `PE0090..` task 11, `PE0100..` task 12) so that
+    /// task 8, `PE0090..` task 11, `PE0110..` task 11b) so that
     /// parallel work does not
     /// collide on "the next free number"; the table lists what is issued.
     #[test]

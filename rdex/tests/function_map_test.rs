@@ -374,7 +374,11 @@ fn every_name_carries_its_source_and_a_recorded_name_outranks_a_derived_one() {
             NameSource::ImportDirectory
         )
     );
-    assert!(thunk.evidence.contains(&Evidence::ExceptionHandler));
+    assert!(
+        thunk
+            .evidence
+            .contains(&Evidence::Seed(EntryKind::ExceptionHandler))
+    );
     assert!(thunk.evidence.contains(&Evidence::ImportThunk {
         iat_rva: fixture.iat_slot
     }));
@@ -962,5 +966,420 @@ fn a_type_recovery_refused_on_the_public_path_is_named_on_the_map() {
             .iter()
             .any(|m| m.contains("type recovery was refused") && m.contains("MAX_RTTI_VTABLES")),
         "type recovery refused {vtables} vtables and the map built on the public path does not say so: {refused:?}"
+    );
+}
+
+// ===========================================================================
+// Wave 6 task 11b: discovery — the call walk, delay-load stubs, relocated
+// pointers, x86 candidates (fix round 1: every rule held to a fixture that
+// goes red without it)
+// ===========================================================================
+
+/// `rel32` of a 5-byte `call`/`jmp` at `at` to `target`.
+fn rel32(at: u32, target: u32) -> [u8; 4] {
+    (i64::from(target) - i64::from(at + 5)).to_le_bytes()[..4]
+        .try_into()
+        .unwrap()
+}
+
+/// `E8`/`E9` + rel32 at `at` in `code` (`code[0]` is `TEXT_RVA`).
+fn branch(code: &mut [u8], opcode: u8, at: u32, target: u32) {
+    let o = (at - TEXT_RVA) as usize;
+    code[o] = opcode;
+    code[o + 1..o + 5].copy_from_slice(&rel32(at, target));
+}
+
+// `.text` (0x1000): two `.pdata` functions and a fragment, then leaves.
+const CALLER: u32 = 0x1000; // .pdata 0x1000..0x1030
+const FRAGMENT_OF_CALLER: u32 = 0x1030; // chained fragment 0x1030..0x1038
+const OTHER: u32 = 0x1040; // .pdata 0x1040..0x1080
+const OTHER_MIDDLE: u32 = 0x1050;
+const CALLED: u32 = 0x1100;
+const BRANCH_CALLED: u32 = 0x1140;
+const TAIL: u32 = 0x1180;
+const UNREACHED: u32 = 0x11C0;
+const POINTED: u32 = 0x1200;
+const UNLISTED: u32 = 0x1210;
+const CHECK_FN: u32 = 0x1220;
+const WRITABLE_NAMED: u32 = 0x1230;
+const DATA_IN_CODE: u32 = 0x1280;
+const IAT_NAMED: u32 = 0x12C0;
+const STUB: u32 = 0x1300;
+const TAIL_MERGE: u32 = 0x1340;
+const FIDS_IN_TEXT: u32 = 0x1380;
+// `SCPCFG` (0x2000): code, VirtualSize 0x40, an offset table at its base.
+const SCP_RVA: u32 = 0x2000;
+const SCP_SIZE: u32 = 0x40;
+// `.rdata` (0x3000), read-only: the relocated slots, the check slot, the
+// load config, the UNWIND_INFOs.
+const RDATA: u32 = 0x3000;
+const CHECK_SLOT: u32 = RDATA + 0x100;
+const LOAD_CONFIG_AT: u32 = RDATA + 0x200;
+const UNWIND: u32 = RDATA + 0x300;
+const UNWIND_CHAINED: u32 = RDATA + 0x310;
+const DISCOVERY_PDATA: u32 = 0x5000;
+// `.data` (0x6000), writable: one relocated slot the process may rewrite.
+const WDATA: u32 = 0x6000;
+// `.didat` (0x7000): one delay-loaded import.
+const DIDAT: u32 = 0x7000;
+
+/// The read-only relocated slots, in order at `RDATA`.
+const RDATA_POINTERS: [u32; 10] = [
+    POINTED,
+    SCP_RVA,
+    SCP_RVA + SCP_SIZE,
+    CALLER + 8,
+    DATA_IN_CODE,
+    SCP_RVA + 0x10,
+    RDATA + 0x200,
+    IAT_NAMED,
+    UNLISTED,
+    FRAGMENT_OF_CALLER,
+];
+/// The pointer to the Guard CF table the map names as a data symbol.
+const FIDS_POINTER_AT: u32 = RDATA + 0x60;
+
+/// The discovery fixture, with a Guard CF table (`POINTED`, `CALLER`,
+/// `OTHER`, `SCP_RVA + 0x10` listed) when `cfg`.
+fn discovery_fixture(cfg: bool) -> Vec<u8> {
+    let mut code = vec![0xCCu8; 0x400];
+    branch(&mut code, 0xE8, 0x1000, CALLED);
+    branch(&mut code, 0xE8, 0x1005, 0x100A); // call $+5: not a function
+    code[0x0A] = 0x74; // je +5 -> 0x1011
+    code[0x0B] = 0x05;
+    branch(&mut code, 0xE9, 0x100C, TAIL);
+    branch(&mut code, 0xE8, 0x1011, BRANCH_CALLED);
+    branch(&mut code, 0xE8, 0x1016, OTHER_MIDDLE); // into another function
+    branch(&mut code, 0xE8, 0x101B, 0x1028); // into its own extent: a retpoline
+    code[0x20] = 0xC3;
+    branch(&mut code, 0xE8, 0x1021, UNREACHED); // data after the ret
+    code[0x28] = 0xC3;
+    code[0x30] = 0xC3; // the fragment
+    code[0x40..0x80].fill(0x90);
+    code[0x7F] = 0xC3;
+    for at in [
+        CALLED,
+        BRANCH_CALLED,
+        TAIL,
+        UNREACHED,
+        POINTED,
+        UNLISTED,
+        CHECK_FN,
+        WRITABLE_NAMED,
+        IAT_NAMED,
+        TAIL_MERGE,
+    ] {
+        code[(at - TEXT_RVA) as usize] = 0xC3;
+    }
+    // The delay-load import and two stubs naming its slot: one between
+    // functions, one inside `OTHER`'s extent (the M4 guard).
+    let delay = build_delay_import_blob(
+        DIDAT,
+        8,
+        &[Library::new("late.dll", &[Wanted::Name("Late")])],
+    );
+    let slot = delay.slot_of("Late");
+    for stub in [STUB, OTHER + 0x20] {
+        let o = (stub - TEXT_RVA) as usize;
+        code[o..o + 3].copy_from_slice(&[0x48, 0x8D, 0x05]);
+        let disp = (i64::from(slot) - i64::from(stub + 7)) as i32;
+        code[o + 3..o + 7].copy_from_slice(&disp.to_le_bytes());
+        code[o + 7] = 0xE9;
+        let jump = (i64::from(TAIL_MERGE) - i64::from(stub + 12)) as i32;
+        code[o + 8..o + 12].copy_from_slice(&jump.to_le_bytes());
+    }
+    // The Guard CF function table, in `.text` (a data symbol there).
+    let listed = [CALLER, OTHER, POINTED, SCP_RVA + 0x10];
+    for (i, rva) in listed.iter().enumerate() {
+        let o = (FIDS_IN_TEXT - TEXT_RVA) as usize + i * 4;
+        code[o..o + 4].copy_from_slice(&rva.to_le_bytes());
+    }
+    let mut scp = vec![0xC3u8; SCP_SIZE as usize];
+    scp[..8].copy_from_slice(&[0x40, 0, 0, 0, 0x80, 0, 0, 0]);
+
+    let base = PREFERRED_BASE_64;
+    let va = |rva: u32| base + u64::from(rva);
+    let mut rdata = vec![0u8; 0x400];
+    let mut rdata_sites: Vec<(u16, u16)> = Vec::new();
+    for (i, rva) in RDATA_POINTERS.iter().enumerate() {
+        rdata[i * 8..i * 8 + 8].copy_from_slice(&va(*rva).to_le_bytes());
+        rdata_sites.push((10, (i * 8) as u16));
+    }
+    let fids = (FIDS_POINTER_AT - RDATA) as usize;
+    rdata[fids..fids + 8].copy_from_slice(&va(FIDS_IN_TEXT).to_le_bytes());
+    rdata_sites.push((10, fids as u16));
+    // The check slot: the file names a local function; the loader of a CFG
+    // process writes ntdll's validator there.
+    let check = (CHECK_SLOT - RDATA) as usize;
+    rdata[check..check + 8].copy_from_slice(&va(CHECK_FN).to_le_bytes());
+    rdata_sites.push((10, check as u16));
+    let config = build_load_config_blob(
+        true,
+        &LoadConfig {
+            size: LOAD_CONFIG_64_THROUGH_GUARD_FLAGS,
+            security_cookie: 0,
+            se_handler_table: (0, 0),
+            guard_cf_check_function_pointer: va(CHECK_SLOT),
+            guard_cf_function_table: if cfg {
+                (va(FIDS_IN_TEXT), listed.len() as u64)
+            } else {
+                (0, 0)
+            },
+            guard_flags: if cfg { 0x500 } else { 0 },
+        },
+    );
+    let lc = (LOAD_CONFIG_AT - RDATA) as usize;
+    rdata[lc..lc + config.len()].copy_from_slice(&config);
+    // UNWIND_INFO v1 with no codes; the fragment's chains to CALLER.
+    let unwind = (UNWIND - RDATA) as usize;
+    rdata[unwind..unwind + 4].copy_from_slice(&[1, 0, 0, 0]);
+    let chained = (UNWIND_CHAINED - RDATA) as usize;
+    rdata[chained..chained + 4].copy_from_slice(&[1 | (4 << 3), 0, 0, 0]);
+    for (i, word) in [CALLER, CALLER + 0x30, UNWIND].iter().enumerate() {
+        rdata[chained + 4 + i * 4..chained + 8 + i * 4].copy_from_slice(&word.to_le_bytes());
+    }
+    let mut wdata = vec![0u8; 0x100];
+    wdata[..8].copy_from_slice(&va(WRITABLE_NAMED).to_le_bytes());
+    let wdata_sites: [(u16, u16); 1] = [(10, 0)];
+
+    let mut scp_section = Section::new(
+        "SCPCFG",
+        SCP_RVA,
+        IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ,
+        scp,
+    );
+    scp_section.virtual_size = SCP_SIZE;
+    let blocks: [RawBlock<'_>; 2] = [
+        (RDATA, 8 + 2 * rdata_sites.len() as u32, &rdata_sites),
+        (WDATA, 8 + 2 * wdata_sites.len() as u32, &wdata_sites),
+    ];
+    Fixture::x64()
+        .size_of_image(0x8000)
+        .section(Section::text(code))
+        .section(scp_section)
+        .section(Section::new(
+            ".rdata",
+            RDATA,
+            IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+            rdata,
+        ))
+        .section(Section::new(
+            ".data",
+            WDATA,
+            IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE,
+            wdata,
+        ))
+        .delay_imports(&delay)
+        .reloc_blocks_raw(&blocks, &[])
+        .exception_directory(
+            DISCOVERY_PDATA,
+            &build_exception_blob(&[
+                (CALLER, CALLER + 0x30, UNWIND),
+                (FRAGMENT_OF_CALLER, FRAGMENT_OF_CALLER + 8, UNWIND_CHAINED),
+                (OTHER, OTHER + 0x40, UNWIND),
+            ]),
+        )
+        .directory(DIRECTORY_LOAD_CONFIG, LOAD_CONFIG_AT, config.len() as u32)
+        .directory(7, DATA_IN_CODE, 0x20)
+        .directory(DIRECTORY_IAT, RDATA + 0x38, 8)
+        .build()
+}
+
+fn candidate_starts(map: &FunctionMap) -> Vec<u32> {
+    map.candidates().iter().map(|c| c.start).collect()
+}
+
+#[test]
+fn a_direct_call_is_a_start_only_where_no_pdata_range_says_otherwise() {
+    let image = PeImage::load(&discovery_fixture(true)).expect("loads");
+    let map = FunctionMap::of(&image, None);
+    assert_eq!(
+        function(&map, CALLED).evidence,
+        vec![Evidence::DirectCall { site: 0x1000 }]
+    );
+    assert_eq!(
+        function(&map, BRANCH_CALLED).evidence,
+        vec![Evidence::DirectCall { site: 0x1011 }],
+        "the walk follows a conditional branch inside the extent"
+    );
+    for (rva, why) in [
+        (TAIL, "a tail jump's target is not a start"),
+        (0x100A, "a call to the next instruction pushes an address"),
+        (
+            UNREACHED,
+            "bytes after the ret are not reached by the function's flow",
+        ),
+        (
+            OTHER_MIDDLE,
+            "a call into another function's .pdata range is not a start (review C1)",
+        ),
+        (
+            0x1028,
+            "a call into the caller's own extent — a retpoline, an RSB-fill chain — is not a start (review C1)",
+        ),
+    ] {
+        assert!(map.function_starting_at(rva).is_none(), "{rva:#x}: {why}");
+        assert!(!candidate_starts(&map).contains(&rva), "{rva:#x}: {why}");
+    }
+    let summary = &map.diagnostics().by_code("PE0114")[0].message;
+    assert!(
+        summary.contains("2 call target(s) strictly inside a .pdata range rejected"),
+        "{summary}"
+    );
+}
+
+#[test]
+fn a_delay_load_stub_is_a_start_only_outside_every_pdata_range() {
+    let image = PeImage::load(&discovery_fixture(true)).expect("loads");
+    let map = FunctionMap::of(&image, None);
+    assert!(
+        matches!(
+            function(&map, STUB).evidence[..],
+            [Evidence::DelayLoadStub { .. }]
+        ),
+        "{:?}",
+        function(&map, STUB).evidence
+    );
+    assert!(
+        map.function_starting_at(OTHER + 0x20).is_none(),
+        "the stub bytes inside OTHER's extent are not a start (review M4)"
+    );
+}
+
+#[test]
+fn on_a_cfg_image_a_relocated_pointer_is_a_start_only_when_the_guard_table_lists_it() {
+    let image = PeImage::load(&discovery_fixture(true)).expect("loads");
+    let map = FunctionMap::of(&image, None);
+    assert!(
+        function(&map, POINTED)
+            .evidence
+            .contains(&Evidence::RelocatedPointer { site: RDATA }),
+        "{:?}",
+        function(&map, POINTED).evidence
+    );
+    assert!(
+        function(&map, SCP_RVA + 0x10)
+            .evidence
+            .contains(&Evidence::RelocatedPointer { site: RDATA + 0x28 })
+    );
+    assert!(
+        map.function_starting_at(UNLISTED).is_none(),
+        "a pointer the Guard CF table does not list is not a start on a CFG image (review C2)"
+    );
+    assert!(
+        map.candidates().iter().any(|c| c.start == UNLISTED
+            && c.evidence == vec![Evidence::RelocatedPointer { site: RDATA + 0x40 }]),
+        "it is a candidate, with its evidence: {:?}",
+        map.candidates()
+    );
+    rejected_pointers_are_neither(&map, true);
+}
+
+#[test]
+fn on_an_image_without_cfg_a_relocated_pointer_is_a_candidate_never_a_start() {
+    let image = PeImage::load(&discovery_fixture(false)).expect("loads");
+    let map = FunctionMap::of(&image, None);
+    for rva in [POINTED, UNLISTED, SCP_RVA + 0x10] {
+        assert!(
+            map.function_starting_at(rva).is_none(),
+            "{rva:#x}: no rule proves a relocated pointer a function on an image without a Guard CF table (review C2)"
+        );
+        assert!(candidate_starts(&map).contains(&rva), "{rva:#x}");
+    }
+    rejected_pointers_are_neither(&map, false);
+}
+
+/// What the structural rules reject is neither a start nor a candidate, on
+/// either fixture, and the summary counts each rule.
+fn rejected_pointers_are_neither(map: &FunctionMap, cfg: bool) {
+    let candidates = candidate_starts(map);
+    if cfg {
+        let rva = FIDS_IN_TEXT;
+        assert!(
+            map.function_starting_at(rva).is_none() && !candidates.contains(&rva),
+            "{rva:#x}: inside a data symbol the map names (the Guard CF table, in .text — review M1)"
+        );
+    }
+    for (rva, why) in [
+        (
+            SCP_RVA,
+            "the first half of a [section start, section end) pair",
+        ),
+        (
+            SCP_RVA + SCP_SIZE,
+            "past the section's VirtualSize, in the page the loader rounds up",
+        ),
+        (CALLER + 8, "strictly inside a .pdata extent"),
+        (DATA_IN_CODE, "inside a data directory"),
+        (
+            IAT_NAMED,
+            "named only by an IAT slot, which the loader rewrites",
+        ),
+        (
+            CHECK_FN,
+            "named only by the Guard CF check slot, which a CFG process's loader rewrites (review C3)",
+        ),
+        (
+            WRITABLE_NAMED,
+            "named only by a slot in a writable section (review I1)",
+        ),
+    ] {
+        assert!(map.function_starting_at(rva).is_none(), "{rva:#x}: {why}");
+        assert!(!candidates.contains(&rva), "{rva:#x}: {why}");
+    }
+    assert!(
+        !function(map, CALLER)
+            .evidence
+            .iter()
+            .any(|e| matches!(e, Evidence::RelocatedPointer { .. })),
+        "a pointer to a chained fragment's first byte is not evidence for its primary (review M3): {:?}",
+        function(map, CALLER).evidence
+    );
+    let summary = &map.diagnostics().by_code("PE0114")[0].message;
+    for rule in [
+        "the target is at or past its section's VirtualSize",
+        "the target is the first byte of a section and the next relocated slot is that section's end",
+        if cfg {
+            "2 — the target lies inside a data directory or a data symbol"
+        } else {
+            "1 — the target lies inside a data directory or a data symbol"
+        },
+        "2 — the target lies strictly inside a range .pdata gives a function",
+        "2 — the slot is one the loader rewrites",
+        "1 — the slot lies in a writable section",
+    ] {
+        assert!(summary.contains(rule), "{rule}: {summary}");
+    }
+}
+
+#[test]
+fn x86_call_targets_are_candidates_never_starts() {
+    let mut code = vec![0xCCu8; 0x300];
+    branch(&mut code, 0xE8, 0x1000, 0x1100);
+    branch(&mut code, 0xE9, 0x1005, 0x1180); // tail: walked, never offered
+    code[0x100] = 0xE8; // 0x1100: a call into the entry's first instruction
+    code[0x101..0x105].copy_from_slice(&rel32(0x1100, 0x1001));
+    code[0x105] = 0xC3;
+    branch(&mut code, 0xE8, 0x1180, 0x1200);
+    code[0x185] = 0xC3;
+    code[0x200] = 0xC3;
+    let mut fixture = Fixture::x86().section(Section::text(code));
+    fixture.entry_point = 0x1000;
+    let image = PeImage::load(&fixture.build()).expect("loads");
+    let map = FunctionMap::of(&image, None);
+    let starts: Vec<u32> = map.functions().iter().map(|f| f.start).collect();
+    assert_eq!(starts, [0x1000], "only the entry point is a start");
+    let candidates: Vec<(u32, Vec<Evidence>)> = map
+        .candidates()
+        .iter()
+        .map(|c| (c.start, c.evidence.clone()))
+        .collect();
+    assert_eq!(
+        candidates,
+        vec![
+            (0x1100, vec![Evidence::DirectCall { site: 0x1000 }]),
+            (0x1200, vec![Evidence::DirectCall { site: 0x1180 }]),
+        ],
+        "the tail target is walked but not offered; a call into a walked body is dropped"
     );
 }

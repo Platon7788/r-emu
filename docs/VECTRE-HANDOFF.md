@@ -31,6 +31,7 @@ when the correct design needs it; each moves `rdex/semver-baseline.rev` with a
 |---|---|---|---|
 | `rdex::symbolizer::SymbolInfo { name, module }`, constructible with a struct literal | `SymbolInfo { name, module, source: SymbolSource, aliases: Vec<String> }`, `#[non_exhaustive]`, built with `SymbolInfo::new(name, module, source)` (+ `.with_aliases(..)`); `SymbolSource::{Pdb, Image(NameSource), Module}` (wave 6 task 11, final shape after its fix round 1) | the symbolizer now names addresses from the image's own tables (`sub_<VA>`, an export, a vtable slot) as well as from a PDB, and a name this crate assembled must never be mistaken for one a PDB recorded — the answer has to say which; every other name the image gives the same address (export aliases of a folded body: `NtClose`/`ZwClose`) is kept in `aliases` rather than dropped; `#[non_exhaustive]` so the next field is not a second break | nothing (grep 2026-09-22: VectRE neither constructs nor matches `SymbolInfo`; `vect-image/src/exports.rs` mentions `PeSymbolizer` in a comment only). Reading `resolved.symbol.name` is unchanged; read `resolved.symbol.source` to tell a recorded name from an assembled one |
 | `remu64::EmulatorError` without far-transfer variants; a far `JMP`/`CALL`/`RETF` to any selector recorded CS and ran on in the old width | `EmulatorError::FarTransferChangesCodeWidth { .. }` and `EmulatorError::FarReturnToOuterPrivilege { .. }`; the enum is not `#[non_exhaustive]`; a selector the engine's code-segment model does not name is refused unless it is the current CS (`Engine::set_code_segment_width`) (wave 6 task FAR) | a transfer that would change the code width was a silently wrong answer; a named refusal replaces it until the width switch itself is implemented (step 2, queued with H2) | nothing (grep 2026-09-22: VectRE neither matches `EmulatorError` exhaustively nor builds an engine that far-transfers); an engine built by hand that far-jumps to an invented selector names it with `set_code_segment_width(sel, engine.mode())` — see §1.5 |
+| `rdex::function_map::Evidence::ExceptionHandler` | `Evidence::Seed(EntryKind::ExceptionHandler)` — the new `rdex::pe_seeds::EntryKind::ExceptionHandler` (wave 6 task 11b) | the language handler an `UNWIND_INFO` names became a seed kind of its own (your `read_pe_seh_targets` request, §1.4), and the map's private word for the same fact would have been a second spelling of one thing | nothing (grep 2026-09-22: VectRE does not use `rdex::function_map`). A match on `Evidence` spells the handler `Evidence::Seed(EntryKind::ExceptionHandler)` |
 
 ## 1. What to use, by job
 
@@ -947,6 +948,118 @@ exec.execute_win32_function(..)                    // Win32 ABI (stdcall/fastcal
   `PeImage::entry_point_rva()` is new. Type recovery's import list comes
   from `read_pe_imports` now (its own walk is gone), so an import directory
   that reader refuses is a named `PE0046` degradation in `TypeInfo`.
+
+- **Function discovery II** (wave 6 task 11b): the map finds starts beyond
+  its tables, each source shipped only where a rule keeps it free of false
+  starts, measured against the PDBs it does not need
+  (`tests/function_map_host_oracle.rs`): **x64 direct calls** — every
+  `.pdata` function's ranges walked along their own control flow, every
+  `call rel32` target a start (`Evidence::DirectCall { site }`; 1,715 PDB
+  functions only this names on the eight reference DLLs, 0 false), **never a
+  target `.pdata` already places inside a function** (a retpoline's call to
+  its own tail, the kernel's RSB-fill chains: 2,312 on `ntoskrnl.exe`);
+  **x64 delay-load stubs** — the `__imp_load_*` thunks, `lea rax,[slot]; jmp
+  __tailMerge_*` with `slot` a delay-load IAT slot, read from the code so a
+  dump and its file agree (`Evidence::DelayLoadStub { iat_rva }`; 743, 0
+  false); **x64 relocated code pointers** — a `DIR64` relocation in
+  **read-only** data, outside every slot the loader or the process rewrites
+  (the IAT, the delay-load IATs, the Load Config's function-pointer slots,
+  any writable section), naming code (`Evidence::RelocatedPointer { site }`)
+  — **a start only when the image's Guard CF function table lists the
+  target, a `Candidate` otherwise** (see the behaviour note below) unless the
+  target is
+  at or past its section's `VirtualSize`, is the first half of a
+  `[section start, section end)` pair (ntdll's `SCPCFG*` bounds — a
+  structural rule, no section name is consulted), lies in a data directory
+  or data symbol, or lies strictly inside a `.pdata` range. Start coverage
+  925 → **989 per mille** (40,324 of 40,758); the misses left (434) are the
+  unreferenced class. The walk's decode budget is `min(256 MiB, 4 × the
+  image's executable bytes + 1 MiB)`; **a map that reaches it is a short map
+  plus a `PE0115` degraded diagnostic, never an error return**, so a caller
+  that does not read `diagnostics()` sees only a smaller map. No real image
+  measured comes near it: the worst ratio over the largest images on this
+  host is 0.93× of the code (`mshtml.dll`), and `libclang.dll` (52.9 MB)
+  runs at 0.85×.
+
+  **Behaviour note (fix round 1, not a semver line): your seven are
+  `candidates()` now, not `functions()`.** A relocated pointer proves a
+  function only where the image lists its address-taken functions;
+  `vectre.exe` has no Guard CF table, so every pointer the rules do not
+  reject there — the seven among them — is published in
+  `FunctionMap::candidates()` with its `Evidence::RelocatedPointer`, not in
+  `functions()`. **A candidate is never also a start** (fix round 2): the
+  tier is exactly what the map does *not* have, so it needs no
+  de-duplication against `functions()` — measured on the 21:46 build, 203
+  candidates, every one a function its PDB knows. The measurement behind
+  the change: code sections that hold merged read-only data are pointed at
+  too, and taking those pointers as starts gives 886 false starts on
+  `ntoskrnl.exe`, 86 on `tpm.sys`, 74 on `mscories.dll` and 16 on
+  `tcblaunch.exe`. Read `candidates()` beside `functions()` and decide with
+  your own evidence; nothing else moved. **Tail jumps are not starts** (64 true against 137
+  false, no rule found). **x86: a candidate tier, never starts** —
+  `FunctionMap::candidates() -> &[Candidate { start, evidence }]`, the
+  `call rel32` targets of a straight-line descent from the map's starts,
+  published with the measured precision: SysWOW64 ntdll 774 of 846 (91.5%),
+  held-out kernelbase 97.5%, kernel32 93.9%, combase 99.8%, user32 97.8%,
+  ucrtbase 65.4%; `clmods.dll` 3,393 candidates beside its 177 functions.
+  Use them as hints, not as functions. On x64 the tier holds the
+  relocated-pointer offers above (203 on `vectre.exe`, 7 on this
+  repository's Rust fixture; on the held-out
+  Microsoft images the PDBs call none of `ntoskrnl`'s 105 a function, which
+  is the point of the tier). **Your seven** (the 2026-09-22 audit:
+  "a Rust vtable whose header rdex did not match") are not vtables: in the
+  15:15 build they are `core::any::type_name<vect_db::decomp_query::*>`
+  (0x140168F90..0x140168FE0, plus `…::structure` at 0x140168FF0, which a
+  vtable slot already named) and `FnOnce::call_once<…io::error::…DEFAULT::
+  closure_env$1,…>` — functions whose addresses sit in static data, offered
+  through `Evidence::RelocatedPointer` (as candidates, see the behaviour note
+  above); the Rust vtable header rule is not widened. `vectre.exe` against its own PDB (its
+  21:46 build of 2026-09-22 — the figure moves with VectRE's builds): 938 per
+  mille at start, 0 false starts from any source, and 203 candidates, every
+  one of them a function its PDB knows.
+
+- **`read_pe_seh_targets`** (`rdex::pe_seh`, wave 6 task 11b — your
+  `rdex-requests-unwind-info.md`): `read_pe_seh_targets(&image) ->
+  Result<SehTargets>` (and `_with(&image, &symbols)` for a PDB's names) →
+  `SehTargets { handlers: Vec<u32>, functions: Vec<SehFunction>,
+  diagnostics }`, `SehFunction { begin, end, fragments, flags,
+  handler_rva, language_data_rva, handler_kind: Option<HandlerKind>,
+  scope_table: Option<ScopeTable>, recognised: Option<ScopeRecognition> }`.
+  Chained entries are handled as you described (the handler is the
+  primary's); PE32 answers an empty `SehTargets` (use the SafeSEH table). A
+  bad `UNWIND_INFO` is a `PE0110` entry, not a refused image. **What differs
+  from the shape you proposed, and why**: the scope table is read **only
+  when something says the data is one** — the handler's name (an import
+  thunk, an export, your symbols), its code shape (the measured
+  `__C_specific_handler`/`__GSHandlerCheck_SEH` bodies, which is how a
+  `/MT` binary's nameless CRT is read), or, when neither knows the handler,
+  the data's **structure** in every function naming it (count within
+  `MAX_SCOPE_RECORDS`, every `Begin`/`End` inside the owning function,
+  `HandlerAddress` 1 or code, `JumpTarget` 0 or inside the same function)
+  — so you never receive four "code addresses" that are a C++ `FuncInfo`'s
+  fields, and you need no `is_c_specific_handler_shape` of your own.
+  `recognised` says which of the three decided. `SehTargets::scopes()` is
+  your raw `Vec<(handler_rva, Vec<u32>)>` (four RVAs per record, as
+  stored) for the recognised tables; `SehTargets::seeds(&image)` gives the
+  seeds — every handler (`EntryKind::ExceptionHandler`), every filter
+  (`ScopeFilter`) and every `__finally` (`ScopeHandler`). **Correction to
+  the request: a scope record's `JumpTarget` is the `__except` block inside
+  the same function, not a function start** — seeding it splits the
+  function; and a `HandlerAddress` of `1` is the constant
+  `EXCEPTION_EXECUTE_HANDLER`, not an address. `seeds` never seeds either.
+  Held to `dumpbin /unwindinfo` with each image's PDB beside it
+  (`tests/pe_seh_host_oracle.rs`, `RDEX_REQUIRE_SEH_ORACLE`): every handler
+  of the eight reference DLLs, the `seh.c` builds (`/Od`, `/O2`, `/MT`),
+  `cxx_eh.cpp` and `vectre.exe`; 1,609 scope tables record for record; 32
+  non-scope handler groups shown to fail the structural test; 52 tables
+  under the `_noexcept` handlers (`__C_specific_handler_noexcept` in
+  `ucrtbase` and in a `/MT` build) recognised by structure where dumpbin
+  itself prints none. **On `vectre.exe` this adds no start**: its two
+  handlers are import thunks named by name (`__CxxFrameHandler3` for 3,185
+  functions, `__C_specific_handler` for 2), both already starts, and its
+  scope filters have `.pdata` — the seven dangling pointers were the
+  relocated-pointer class above, not SEH. Ceiling
+  `MAX_SCOPE_RECORDS_PER_IMAGE` (2^22); codes `PE0110`..`PE0113`.
 
 **What changed in `PeSymbolizer` (wave 6 task 11)**: it answers from the
 module's function map under the PDB — a PDB name always wins, the map fills

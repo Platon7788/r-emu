@@ -19,11 +19,13 @@
 //! | the entry point, TLS callbacks | starts, named by the header ([`Name::HeaderDerived`], [`Name::TlsCallback`]) | [`PeImage::entry_point_rva`], [`PeImage::tls_callbacks`] |
 //! | Guard CF function table | a start per address-taken function | [`read_guard_table`] |
 //! | SafeSEH table (x86) | starts — the one list x86 has, where there is no `.pdata` | [`read_se_handler_table`] |
-//! | scope tables, C++ `FuncInfo` | the `__except` filters, `__finally` and `catch` funclets, unwind actions | [`scope_seeds`], [`cxx_seeds`] |
-//! | an `UNWIND_INFO`'s handler | a start (the language handler, often an import thunk) | [`read_unwind_info`] |
+//! | scope tables, C++ `FuncInfo` | the `__except` filters, `__finally` and `catch` funclets, unwind actions | [`crate::pe_seh`] (a scope table by the handler's name, code shape or structure), [`cxx_seeds`] |
+//! | an `UNWIND_INFO`'s handler | a start (the language handler, often an import thunk) — [`EntryKind::ExceptionHandler`] | [`crate::pe_seh::read_pe_seh_targets`] |
 //! | exports | starts **with names**; a data export is a data symbol | [`read_pe_exports`] |
 //! | import thunks (`FF 25`) | a start that is exactly one `jmp [slot]`, named by the import the slot is | [`read_pe_imports`] |
 //! | RTTI vtables | starts, and `Class::vftable[n]` for a method only one class hierarchy claims | [`TypeInfo`] |
+//! | `call rel32` inside `.pdata`'s extents (x64) | starts — module doc, "Discovery" | the call walk |
+//! | `DIR64` relocations outside code (x64) | starts — module doc, "Discovery" | [`crate::pe_relocations::relocation_blocks`] |
 //!
 //! Each start carries every piece of [`Evidence`] that named it, so a
 //! consumer can see *why* this crate calls an address a function.
@@ -69,10 +71,96 @@
 //! handler). "From the next start to this one" would be a guess, and a
 //! consumer that asked "which function is this address in" would get a
 //! confident wrong answer for every address in the padding or the tail of
-//! a function a table did not name. Finding function starts by following
-//! calls from the known ones (recursive descent) would raise the count on
-//! x86 and is deliberately **not** here: it needs the decoder and an
-//! oracle of its own.
+//! a function a table did not name. The starts discovery adds (below) have
+//! no extent either: a call target is where a function begins, not how long
+//! it is.
+//!
+//! # Discovery (wave 6 task 11b)
+//!
+//! Three sources beyond the tables, each measured against the PDBs the map
+//! does not need (`tests/function_map_host_oracle.rs`, the outside seat's
+//! study `grok-map-misses.md` re-measured there), and each shipped only
+//! where a rule keeps it free of false starts:
+//!
+//! * **x64, direct calls** ([`Evidence::DirectCall`]). Every `.pdata`
+//!   function's ranges — its extent and its chained fragments — are walked
+//!   along their own control flow from each range's first byte:
+//!   fall-through, conditional branches and jumps that stay inside the
+//!   ranges are followed; a jump out of them ends the path; `ret`, an
+//!   indirect jump, an interrupt and an invalid instruction end it too. The
+//!   target of every `call rel32` met is a start **unless `.pdata` already
+//!   places it inside a function** — a call to the next instruction (`call
+//!   $+5`, which pushes an address), a retpoline thunk's call to its own
+//!   tail, the kernel's RSB-fill chains and any other call into a body are
+//!   not starts, because the table says where that function begins (fix
+//!   round 1, review C1: 2,312 such targets on `ntoskrnl.exe`, one every 9
+//!   bytes of one RSB chain, and one in every `__x86_indirect_thunk_*`).
+//!   Walking the control flow rather than decoding the bytes linearly keeps
+//!   it meaningful on an image whose `.text` holds data. Measured 2026-09-22
+//!   on the eight reference DLLs: **1,715 PDB functions only this names, 0
+//!   false starts**, and 0 false on the five held-out images.
+//! * **x64, relocated code pointers** ([`Evidence::RelocatedPointer`]). A
+//!   `DIR64` base relocation whose slot lies in a **read-only** data section
+//!   and whose pointer names code. A slot the loader or the process rewrites
+//!   is not a source at all: the IAT, a delay-load IAT slot and every Load
+//!   Config function-pointer slot (a CFG process's loader writes `ntdll`'s
+//!   validator into the check and dispatch slots — measured in
+//!   `explorer.exe`), and any slot in a writable section (fix round 1,
+//!   review C3 and I1: a dump would disagree with its file, measured on
+//!   `ntdll`'s and `user32`'s `.data` and on combase's `.didat`). The
+//!   structural rules then reject what the image itself says is not a
+//!   function: a target at or past its section's `VirtualSize` (in the page
+//!   the loader rounds the section up to — an end pointer); a target that is
+//!   a section's first byte whose next relocated slot is that section's end
+//!   (a `[begin, end)` pair naming the whole section — `ntdll`'s `SCPCFG*`
+//!   pages, whose characteristics are `.text`'s own and whose first bytes
+//!   are an offset table: measured, and no section **name** is consulted); a
+//!   target inside a data directory or a data symbol this map names; a
+//!   target strictly inside a range `.pdata` gives a function (41 on
+//!   `wow64cpu.dll`). What is left is a **start only when the image's own
+//!   Guard CF function table lists the target** — every function whose
+//!   address is stored in data is address-taken, so the linker lists it —
+//!   and a [`Candidate`] otherwise, on a CFG image and on an image with no
+//!   such table alike (fix round 1, review C2: code sections that hold
+//!   merged strings are pointed at too — `ntoskrnl` 886, `tpm.sys` 86,
+//!   `mscories.dll` 74, `tcblaunch.exe` 16, each measured against that
+//!   image's PDB).
+//!   Since a listed target is already a start by that table, this source
+//!   adds evidence rather than starts: **0 PDB functions only it names, 0
+//!   false**, and it is the source that offers VectRE's seven as
+//!   candidates.
+//! * **x64, delay-load stubs** ([`Evidence::DelayLoadStub`]) — below.
+//!
+//!   The delay-load stubs: the `__imp_load_<name>` thunk per delay-loaded
+//!   import, `lea rax, [rip + slot]; jmp __tailMerge_<dll>`, where `slot` is
+//!   a slot the delay-import directory declares — read from the code, which
+//!   a dump and its file share, and rejected like a call target when
+//!   `.pdata` places it inside a function. Measured: **743 PDB functions
+//!   only this names, 0 false** — the outside seat's "745
+//!   relocation-derived" misses were these, all but two.
+//! * **x86, candidates only** ([`FunctionMap::candidates`]). No `.pdata`,
+//!   so no extent to walk: a straight-line descent from every known start
+//!   (fall-through and `jmp rel8` followed; a `jmp rel32` target walked as a
+//!   tail so its bytes are owned, never offered) offers every `call rel32`
+//!   target no earlier walk has already decoded. **Never a start**: on the
+//!   SysWOW64 `ntdll.dll` the store has a PDB for it offers 846, of which
+//!   774 are functions and 72 are not (91.5%), and no filter tried keeps a
+//!   rule at zero on the image it was fitted to (`grok-dtor-and-x86.md`).
+//!   The tier is published with its evidence and its measured precision,
+//!   and a consumer decides.
+//!
+//! **Tail jumps are not a source**: a `jmp` out of a function to a place no
+//! table names measured 64 true starts against 137 false on the reference
+//! DLLs, and no rule found separates them.
+//!
+//! **Where "0 false" was measured**: the eight `System32` DLLs the rules were
+//! fitted to *and* five held-out Microsoft images whose public PDBs the
+//! symbol server has — `ntoskrnl.exe`, `tpm.sys`, `tcblaunch.exe`,
+//! `wow64cpu.dll`, `mscories.dll` (`tests/function_map_host_oracle.rs`,
+//! `held_out_images_hold_every_discovery_source_at_zero_false_starts`) — plus
+//! the clang and Rust fixtures and `vectre.exe`. A rule that has not been run
+//! on an image it was not fitted to is a hypothesis; that is what fix round 1
+//! of this task was about.
 //!
 //! # Degraded, never silent, never all-or-nothing
 //!
@@ -149,10 +237,10 @@ use remu64::memory::MemoryTrait;
 
 use crate::clr_metadata::{ClrMetadataError, IlBody, ManagedImage, Token};
 use crate::diagnostics::{self, Diagnostics, Refusal};
+use crate::limits::MAX_FUNCTION_DECODE_BYTES;
 use crate::pe_exception::{
-    HandlerNames, PeRuntimeFunction, RUNTIME_FUNCTION_INDIRECT, UNW_FLAG_CHAININFO,
-    UNW_FLAG_EHANDLER, UNW_FLAG_UHANDLER, chain_parent, read_pe_exception_directory,
-    read_unwind_info,
+    HandlerNames, PeRuntimeFunction, RUNTIME_FUNCTION_INDIRECT, UNW_FLAG_CHAININFO, chain_parent,
+    read_pe_exception_directory, read_unwind_info,
 };
 use crate::pe_exports::{PeExport, PeExportTarget, read_pe_exports};
 use crate::pe_image::PeImage;
@@ -161,8 +249,10 @@ use crate::pe_load_config::{
     GuardTable, guard_table_stride, read_guard_table, read_guard_table_declaration,
     read_pe_load_config, read_se_handler_table,
 };
-use crate::pe_seeds::{CxxFuncletKind, EntryKind, cxx_seeds, scope_seeds};
+use crate::pe_seeds::{CxxFuncletKind, EntryKind, cxx_seeds, handler_data_seeds};
 use crate::rtti::{ClassId, SlotKind, TypeInfo, VTable};
+
+pub(crate) mod discovery;
 
 // ===========================================================================
 // The vocabulary
@@ -355,10 +445,35 @@ pub enum Evidence {
     },
     /// A seed a header or table names ([`crate::pe_seeds::EntryKind`]):
     /// the entry point, a TLS callback, a Guard CF entry, a SafeSEH
-    /// handler, an export, a scope or C++ EH funclet.
+    /// handler, an export, a scope or C++ EH funclet, the language handler
+    /// an `UNWIND_INFO` names ([`EntryKind::ExceptionHandler`]; wave 6
+    /// task 11b folded the map's own `ExceptionHandler` variant into it —
+    /// one word for one fact).
     Seed(EntryKind),
-    /// The language-specific handler an `UNWIND_INFO` names.
-    ExceptionHandler,
+    /// A `call rel32` whose target is this start (wave 6 task 11b): on
+    /// x64, found by walking a `.pdata` extent's control flow; on x86, by
+    /// the descent that only ever produces a [`Candidate`]. `site` is the
+    /// lowest call site the walk met.
+    DirectCall {
+        /// The RVA of the `call` instruction.
+        site: u32,
+    },
+    /// An x64 delay-load stub (`__imp_load_<name>`: `lea rax, [slot]; jmp
+    /// __tailMerge_<dll>`) whose `lea` names this delay-load IAT slot (wave 6
+    /// task 11b) — read from the code, so a dump whose slot is already bound
+    /// finds it as the file does.
+    DelayLoadStub {
+        /// The delay-load IAT slot's RVA.
+        iat_rva: u32,
+    },
+    /// A base-relocated pointer (`IMAGE_REL_BASED_DIR64`) in a
+    /// non-executable section whose value is this start (wave 6 task 11b),
+    /// held to the structural rules of the module doc. `site` is the lowest
+    /// such slot.
+    RelocatedPointer {
+        /// The RVA of the pointer.
+        site: u32,
+    },
     /// Slot `slot` of the vtable at `vtable`, of `class` when type
     /// recovery knows it.
     VtableSlot {
@@ -450,6 +565,17 @@ impl Function {
     }
 }
 
+/// An **unproven** function start — see [`FunctionMap::candidates`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub struct Candidate {
+    /// The address the evidence names, as an RVA.
+    pub start: u32,
+    /// Why it is offered: [`Evidence::DirectCall`], the lowest call site.
+    pub evidence: Vec<Evidence>,
+}
+
 /// What a data symbol names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -530,6 +656,8 @@ pub struct FunctionMap {
     base: u64,
     is_64_bit: bool,
     functions: Vec<Function>,
+    /// The x86 call-target candidates, unproven (wave 6 task 11b).
+    candidates: Vec<Candidate>,
     data: Vec<DataSymbol>,
     /// `(begin, end, index into functions)` of every extent and fragment,
     /// sorted by `begin`.
@@ -648,7 +776,7 @@ impl Builder<'_> {
 /// its `UnwindData` names (`RtlLookupFunctionEntry` answers that entry for
 /// any address in the indirect one's range). A chain that cannot be
 /// resolved leaves the entry a function of its own, named (`PE0094`).
-fn primaries(
+pub(crate) fn primaries(
     table: &[PeRuntimeFunction],
     memory: &dyn MemoryTrait,
     base: u64,
@@ -758,6 +886,22 @@ impl FunctionMap {
     /// run type recovery — its vtables (`types`). Never fails: a table a
     /// reader refuses is left out and named (`PE0091`), see the module doc.
     pub fn of(image: &PeImage, types: Option<&TypeInfo>) -> FunctionMap {
+        Self::of_with_budgets(
+            image,
+            types,
+            discovery::Budget::for_image(image),
+            crate::limits::MAX_SCOPE_RECORDS_PER_IMAGE,
+        )
+    }
+
+    /// [`of`](Self::of) with the discovery budget and the scope-record
+    /// budget given — the ceilings' own tests set them small.
+    pub(crate) fn of_with_budgets(
+        image: &PeImage,
+        types: Option<&TypeInfo>,
+        discovery_budget: discovery::Budget,
+        scope_records: u64,
+    ) -> FunctionMap {
         let base = image.base();
         let memory = image.as_memory();
         let mut b = Builder {
@@ -801,25 +945,6 @@ impl FunctionMap {
                 fragment_begins.insert(entry.begin, primary.begin);
             }
         }
-        // The handler every primary's `UNWIND_INFO` names.
-        for (index, entry) in table.iter().enumerate() {
-            if primary_of[index] != index || entry.unwind_info & RUNTIME_FUNCTION_INDIRECT != 0 {
-                continue;
-            }
-            if let Ok(info) = read_unwind_info(&memory, base, entry.unwind_info)
-                && info.flags & UNW_FLAG_CHAININFO == 0
-                && info.flags & (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER) != 0
-                && let Some(handler) = info.handler_rva
-            {
-                b.start(
-                    Some(handler),
-                    va(handler),
-                    Evidence::ExceptionHandler,
-                    "exception handler",
-                );
-            }
-        }
-
         // --- The header: the entry point and the TLS callbacks.
         if let Some(entry) = image.entry_point_rva() {
             let kind = if image.is_dll() {
@@ -969,38 +1094,57 @@ impl FunctionMap {
             );
         }
 
-        // --- Funclets: scope tables and C++ FuncInfo (x64 only; both are
-        // empty without `.pdata`).
+        // --- Handlers, scope tables and C++ FuncInfo (x64 only; all are
+        // empty without `.pdata`). The handlers and the scope tables come
+        // from `pe_seh` (wave 6 task 11b): a scope table is read when the
+        // handler's name, its code shape or — when neither knows it — the
+        // data's structure says it is one; a `JumpTarget` is never a start.
         if !table.is_empty() {
             let names = HandlerNames::new(image, &imports, &exports);
             let resolve = |va: u64| names.resolve(va);
-            for (what, seeds) in [
-                ("scope tables", scope_seeds(image, &resolve)),
-                ("C++ FuncInfo", cxx_seeds(image, &resolve)),
-            ] {
-                match seeds {
-                    Ok((seeds, _)) => {
-                        for seed in seeds {
-                            let is_start = matches!(
-                                seed.kind,
-                                EntryKind::ScopeFilter
-                                    | EntryKind::ScopeHandler
-                                    | EntryKind::CxxFunclet {
-                                        kind: CxxFuncletKind::Catch | CxxFuncletKind::UnwindAction
-                                    }
-                            );
-                            if is_start {
-                                b.start(
-                                    rva_of(image, seed.va),
-                                    seed.va,
-                                    Evidence::Seed(seed.kind),
-                                    seed.kind.label(),
-                                );
+            let seh =
+                crate::pe_seh::seh_targets_of(image, &table, &primary_of, &resolve, scope_records);
+            for &handler in &seh.handlers {
+                b.start(
+                    Some(handler),
+                    va(handler),
+                    Evidence::Seed(EntryKind::ExceptionHandler),
+                    "exception handler",
+                );
+            }
+            for function in &seh.functions {
+                if let Some(scopes) = &function.scope_table {
+                    for seed in handler_data_seeds(scopes, base) {
+                        b.start(
+                            rva_of(image, seed.va),
+                            seed.va,
+                            Evidence::Seed(seed.kind),
+                            seed.kind.label(),
+                        );
+                    }
+                }
+            }
+            b.diagnostics.entries.extend(seh.diagnostics.entries);
+            match cxx_seeds(image, &resolve) {
+                Ok((seeds, _)) => {
+                    for seed in seeds {
+                        let is_start = matches!(
+                            seed.kind,
+                            EntryKind::CxxFunclet {
+                                kind: CxxFuncletKind::Catch | CxxFuncletKind::UnwindAction
                             }
+                        );
+                        if is_start {
+                            b.start(
+                                rva_of(image, seed.va),
+                                seed.va,
+                                Evidence::Seed(seed.kind),
+                                seed.kind.label(),
+                            );
                         }
                     }
-                    Err(error) => b.refused(what, &error),
                 }
+                Err(error) => b.refused("C++ FuncInfo", &error),
             }
         }
 
@@ -1035,6 +1179,11 @@ impl FunctionMap {
 
         // --- The load config, the Guard tables and SafeSEH, and TLS, as data.
         structure_data(&mut b, width);
+
+        // --- Discovery (wave 6 task 11b): direct calls inside `.pdata`'s
+        // extents and relocated code pointers on x64, starts; the x86
+        // descent's call targets, candidates only. See the module doc.
+        let mut discovered = discover(&mut b, &extents, &fragments, discovery_budget);
 
         // --- Import thunks: a start that is one `jmp [slot]` of an import.
         let mut thunk_of: BTreeMap<u32, u32> = BTreeMap::new();
@@ -1132,6 +1281,17 @@ impl FunctionMap {
                 code: FunctionCode::Native,
             });
         }
+        // A candidate is an address this crate could **not** prove; one the
+        // map already has as a start is not a candidate at all (fix round 2,
+        // re-review N1: 1,303 of `vectre.exe`'s 2,111 were starts, and the
+        // tier's measured precision counted them). Filtered here, where
+        // every source has had its say.
+        discovered.retain(|candidate| {
+            functions
+                .binary_search_by_key(&candidate.start, |f| f.start)
+                .is_err()
+        });
+
         for (primary, evidence) in joined {
             if let Ok(index) = functions.binary_search_by_key(&primary, |f| f.start) {
                 functions[index].evidence.extend(evidence);
@@ -1271,6 +1431,7 @@ impl FunctionMap {
             base,
             is_64_bit: image.is_64_bit(),
             functions,
+            candidates: discovered,
             data,
             ranges,
             data_segments,
@@ -1447,6 +1608,10 @@ impl FunctionMap {
             base,
             is_64_bit,
             functions,
+            // A managed map is the metadata's rows: discovery does not run
+            // on it, so there is nothing unproven to offer (wave 6, the
+            // union of tasks 11b and 12).
+            candidates: Vec::new(),
             data: Vec::new(),
             ranges,
             data_segments: Vec::new(),
@@ -1481,6 +1646,26 @@ impl FunctionMap {
     /// Every data symbol, sorted by start.
     pub fn data(&self) -> &[DataSymbol] {
         &self.data
+    }
+
+    /// The **unproven** function starts, sorted by start — addresses a
+    /// source offers and no rule proves: on x86 the `call rel32` targets of
+    /// the straight-line descent, on x64 the relocated code pointers the
+    /// image's Guard CF table does not list (module doc, "Discovery").
+    ///
+    /// **Not functions, and not already known**: none is in
+    /// [`functions`](Self::functions) — a candidate the map can prove is a
+    /// start, not a candidate — none is answered by
+    /// [`lookup`](Self::lookup), and none counts as a start anywhere this
+    /// crate counts starts. Each carries the evidence that named it. So the
+    /// tier is exactly what the map does **not** have, and its measured
+    /// precision (printed by `tests/function_map_host_oracle.rs`, asserted
+    /// there on every image) is about offers a consumer would act on. No
+    /// rule keeps these sources free of false starts on the images they were
+    /// fitted to, which is why they are published beside the map and never
+    /// merged into it.
+    pub fn candidates(&self) -> &[Candidate] {
+        &self.candidates
     }
 
     /// What was refused, joined, left unnamed, and the summary (`PE0093`).
@@ -1633,6 +1818,292 @@ fn image_base_of(file: &[u8]) -> std::result::Result<(u64, bool), ClrMetadataErr
     }
 }
 
+/// Function discovery (wave 6 task 11b) — module doc, "Discovery": the
+/// x64 starts go into `b`, the x86 candidates are returned.
+fn discover(
+    b: &mut Builder<'_>,
+    extents: &BTreeMap<u32, u32>,
+    fragments: &BTreeMap<u32, Vec<Range<u32>>>,
+    mut budget: discovery::Budget,
+) -> Vec<Candidate> {
+    let image = b.image;
+    let base = image.base();
+    let va = |rva: u32| base.saturating_add(u64::from(rva));
+    let mut summary: Vec<String> = Vec::new();
+    let mut candidates = Vec::new();
+    if image.is_64_bit() {
+        // Every primary's ranges: its extent and its fragments, sorted.
+        let functions: Vec<Vec<Range<u32>>> = extents
+            .iter()
+            .map(|(&begin, &end)| {
+                let mut ranges: Vec<Range<u32>> = std::iter::once(begin..end).collect();
+                if let Some(list) = fragments.get(&begin) {
+                    ranges.extend(list.iter().cloned());
+                }
+                ranges.retain(|r| r.start < r.end);
+                ranges.sort_by_key(|r| r.start);
+                ranges
+            })
+            .collect();
+        // Every `.pdata` range, merged, and the primaries' first bytes: an
+        // address strictly inside a range — a fragment's first byte
+        // included — is inside a function `.pdata` says begins elsewhere
+        // (review C1, M3, M4: a retpoline's and an RSB-fill chain's calls
+        // land there, measured on ntoskrnl — 2,312).
+        let mut ranges: Vec<(u32, u32)> = extents.iter().map(|(&b, &e)| (b, e)).collect();
+        ranges.extend(
+            fragments
+                .values()
+                .flat_map(|list| list.iter().map(|f| (f.start, f.end))),
+        );
+        let primary_begins: BTreeSet<u32> = extents.keys().copied().collect();
+        let merged_ranges = discovery::merged(ranges.clone());
+        let inside_a_function =
+            |rva: u32| discovery::in_merged(&merged_ranges, rva) && !primary_begins.contains(&rva);
+        let mut calls = discovery::call_targets(image, &functions, &mut budget);
+        let reached = calls.len();
+        calls.retain(|&target, _| !inside_a_function(target));
+        let new = calls.keys().filter(|t| !b.starts.contains_key(t)).count();
+        summary.push(format!(
+            "{} call rel32 target(s) reached by the walk of {} .pdata function(s) ({new} named by no table); {} call target(s) strictly inside a .pdata range rejected",
+            calls.len(),
+            functions.len(),
+            reached - calls.len()
+        ));
+        for (target, site) in calls {
+            b.start(
+                Some(target),
+                va(target),
+                Evidence::DirectCall { site },
+                "direct call target",
+            );
+        }
+
+        // What the image's metadata calls data.
+        let mut data: Vec<(u32, u32)> = Vec::new();
+        for index in 0..16 {
+            if index == pe::IMAGE_DIRECTORY_ENTRY_SECURITY {
+                continue; // a file offset, not an RVA
+            }
+            if let Some((rva, size)) = image.data_directory(index)
+                && size > 0
+            {
+                data.push((rva, rva.saturating_add(size)));
+            }
+        }
+        for symbol in &b.data {
+            let end = symbol
+                .extent
+                .as_ref()
+                .map_or(symbol.start.saturating_add(1), |e| e.end);
+            data.push((symbol.start, end));
+        }
+        let data = discovery::merged(data);
+        // The slots the loader rewrites: a delay-load IAT slot holds the
+        // file's stub until the import is bound and another module's
+        // address after, so a dump's value is not the file's (measured:
+        // combase's `.didat`, four stubs, once this process had called them).
+        let mut loader_written: Vec<(u32, u32)> = Vec::new();
+        if let Some((rva, size)) = image.data_directory(pe::IMAGE_DIRECTORY_ENTRY_IAT)
+            && size > 0
+        {
+            loader_written.push((rva, rva.saturating_add(size)));
+        }
+        // The Load Config's function-pointer slots: a CFG process's loader
+        // writes ntdll's validator and dispatcher there (review C3,
+        // measured in explorer.exe: every module's check slot holds
+        // 0x7ffaa8e27140).
+        for slot in load_config_pointer_slots(image) {
+            loader_written.push((slot, slot.saturating_add(8)));
+        }
+        match crate::pe_imports::read_pe_delay_imports(image) {
+            Ok(delay) => {
+                loader_written.extend(
+                    delay
+                        .iter()
+                        .map(|i| (i.iat_rva, i.iat_rva.saturating_add(8))),
+                );
+                let slots: BTreeSet<u32> = delay.iter().map(|i| i.iat_rva).collect();
+                let mut stubs = discovery::delay_load_stubs(image, &slots);
+                let found = stubs.len();
+                stubs.retain(|&stub, _| !inside_a_function(stub));
+                let new = stubs.keys().filter(|t| !b.starts.contains_key(t)).count();
+                summary.push(format!(
+                    "{} delay-load stub(s) of {} delay-load IAT slot(s) ({new} named by nothing before); {} strictly inside a .pdata range rejected",
+                    stubs.len(),
+                    slots.len(),
+                    found - stubs.len()
+                ));
+                for (stub, iat_rva) in stubs {
+                    b.start(
+                        Some(stub),
+                        va(stub),
+                        Evidence::DelayLoadStub { iat_rva },
+                        "delay-load stub",
+                    );
+                }
+            }
+            Err(error) => b.refused("delay-load import directory", &error),
+        }
+        let loader_written = discovery::merged(loader_written);
+        // A relocated pointer is proven a function only by the image's own
+        // list of address-taken functions (review C2: text merged into a
+        // code section is pointed at too — tpm 86, ntoskrnl 886, mscories
+        // 74, tcblaunch 16, each measured against that image's own PDB). With a Guard CF table, a pointer it lists is a
+        // start and one it does not is a candidate; without one, every
+        // pointer is a candidate.
+        let listed: Option<BTreeSet<u32>> = read_guard_table(image, GuardTable::CfFunction)
+            .ok()
+            .filter(|entries| !entries.is_empty())
+            .map(|entries| entries.iter().map(|e| e.rva).collect());
+        match discovery::relocated_code_pointers(
+            image,
+            &loader_written,
+            &data,
+            &ranges,
+            &primary_begins,
+        ) {
+            Ok(found) => {
+                let (proven, unproven): (PointerSlots, PointerSlots) = found
+                    .found
+                    .iter()
+                    .map(|(&t, &s)| (t, s))
+                    .partition(|(t, _)| listed.as_ref().is_some_and(|l| l.contains(t)));
+                let new = proven
+                    .iter()
+                    .filter(|(t, _)| !b.starts.contains_key(t))
+                    .count();
+                summary.push(format!(
+                    "{} relocated code pointer(s) of {} DIR64 slot(s) outside code naming code: {} proven by the Guard CF table ({new} named by nothing before), {} candidate(s) ({}); rejected: {}",
+                    found.found.len(),
+                    found.into_code,
+                    proven.len(),
+                    unproven.len(),
+                    if listed.is_some() {
+                        "not in the Guard CF table"
+                    } else {
+                        "the image has no Guard CF table"
+                    },
+                    if found.rejected.is_empty() {
+                        "none".to_string()
+                    } else {
+                        found
+                            .rejected
+                            .iter()
+                            .map(|(rule, count)| format!("{count} — {rule}"))
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    }
+                ));
+                for (target, site) in proven {
+                    b.start(
+                        Some(target),
+                        va(target),
+                        Evidence::RelocatedPointer { site },
+                        "relocated code pointer",
+                    );
+                }
+                candidates.extend(unproven.into_iter().map(|(start, site)| Candidate {
+                    start,
+                    evidence: vec![Evidence::RelocatedPointer { site }],
+                }));
+            }
+            Err(error) => b.refused("base relocation directory", &error),
+        }
+    } else {
+        let known: BTreeSet<u32> = b.starts.keys().copied().collect();
+        let found = discovery::x86_candidates(image, &known, &mut budget);
+        summary.push(format!(
+            "{} unproven x86 call-target candidate(s) from the straight-line descent over {} start(s) — published beside the map, never starts",
+            found.len(),
+            known.len()
+        ));
+        candidates = found
+            .into_iter()
+            .map(|(start, site)| Candidate {
+                start,
+                evidence: vec![Evidence::DirectCall { site }],
+            })
+            .collect();
+    }
+    if budget.long_walks > 0 || budget.walks_not_made > 0 || budget.candidates_capped {
+        b.diagnostics.push(Refusal::degraded(
+            "function discovery",
+            format!(
+                "function discovery reached a ceiling: {} walk(s) cut at MAX_FUNCTION_DECODE_BYTES ({MAX_FUNCTION_DECODE_BYTES}), {} walk(s) not made or cut once {} ({}) was spent{}",
+                budget.long_walks,
+                budget.walks_not_made,
+                if budget.proportional {
+                    "the image's decode budget, 4 × the image's executable bytes + 1 MiB"
+                } else {
+                    "MAX_DISCOVERY_DECODE_BYTES_PER_IMAGE"
+                },
+                budget.byte_limit,
+                if budget.candidates_capped {
+                    format!(
+                        "; MAX_FUNCTION_CANDIDATES ({}) candidates held and the rest dropped",
+                        budget.candidate_limit
+                    )
+                } else {
+                    String::new()
+                }
+            ),
+            diagnostics::FUNCTION_DISCOVERY_CEILING,
+        ));
+    }
+    summary.push(format!("{} byte(s) decoded", budget.decoded));
+    b.diagnostics.push(Refusal::note(
+        "function discovery",
+        summary.join("; "),
+        diagnostics::FUNCTION_DISCOVERY_SUMMARY,
+    ));
+    candidates
+}
+
+/// `(target, the lowest slot naming it)` pairs, as the relocated-pointer
+/// source hands them on.
+type PointerSlots = Vec<(u32, u32)>;
+
+/// The Load Config's function-pointer slots (PE32+) the loader writes: the
+/// RVAs the fields `GuardCFCheckFunctionPointer` (+0x70),
+/// `GuardCFDispatchFunctionPointer` (+0x78),
+/// `GuardRFFailureRoutineFunctionPointer` (+0xD8),
+/// `GuardRFVerifyStackPointerFunctionPointer` (+0xE8), the three XFG
+/// pointers (+0x118, +0x120, +0x128) and `GuardMemcpyFunctionPointer`
+/// (+0x138) name — each only when the structure's own `Size` covers it and
+/// the VA lies in the image.
+fn load_config_pointer_slots(image: &PeImage) -> Vec<u32> {
+    const FIELDS: [usize; 8] = [0x70, 0x78, 0xD8, 0xE8, 0x118, 0x120, 0x128, 0x138];
+    let Some((rva, dir_size)) = image.data_directory(pe::IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG) else {
+        return Vec::new();
+    };
+    if !image.is_64_bit() {
+        return Vec::new();
+    }
+    let bytes = image.image();
+    let at = rva as usize;
+    let Some(size) = bytes
+        .get(at..at.saturating_add(4))
+        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+        .map(u32::from_le_bytes)
+    else {
+        return Vec::new();
+    };
+    // The structure's own `Size` bounds it — the data directory's size is
+    // not a second bound, and `bytes.get` is what makes the read safe.
+    let _ = dir_size;
+    let limit = size as usize;
+    FIELDS
+        .iter()
+        .filter(|&&field| field + 8 <= limit)
+        .filter_map(|&field| {
+            let word = bytes.get(at.checked_add(field)?..at.checked_add(field + 8)?)?;
+            let va = u64::from_le_bytes(word.try_into().ok()?);
+            rva_of(image, va)
+        })
+        .collect()
+}
+
 /// The disjoint segments of `data` (sorted by start): at every point, the
 /// symbol with the greatest start among those whose extent covers it. A
 /// sweep over the sorted starts with a heap of the open symbols, keyed by
@@ -1699,7 +2170,9 @@ fn describe(evidence: &[Evidence]) -> String {
             Evidence::Pdata { .. } => "a .pdata entry".to_string(),
             Evidence::Fragment { .. } => "a chained fragment".to_string(),
             Evidence::Seed(kind) => kind.label().to_string(),
-            Evidence::ExceptionHandler => "an exception handler".to_string(),
+            Evidence::DirectCall { .. } => "a direct call target".to_string(),
+            Evidence::RelocatedPointer { .. } => "a relocated code pointer".to_string(),
+            Evidence::DelayLoadStub { .. } => "a delay-load stub".to_string(),
             Evidence::VtableSlot { .. } => "a vtable slot".to_string(),
             Evidence::ImportThunk { .. } => "an import thunk".to_string(),
             Evidence::MethodDef { .. } => "a MethodDef row".to_string(),
@@ -1960,9 +2433,304 @@ fn structure_data(b: &mut Builder<'_>, width: u32) {
     }
 }
 
+/// A hand-laid PE for the in-crate tests of the ceilings: sections at the
+/// caller's RVAs, data directories as given, file alignment 0x200, section
+/// alignment 0x1000. What the integration tests' fixture builder does, kept
+/// small, because a ceiling test has to set a budget no public door takes.
+#[cfg(test)]
+pub(crate) mod test_image {
+    use crate::pe_image::PeImage;
+
+    /// One section: name, RVA, characteristics, bytes.
+    pub(crate) type Section<'a> = (&'a str, u32, u32, Vec<u8>);
+
+    /// Code: `IMAGE_SCN_CNT_CODE | MEM_EXECUTE | MEM_READ`.
+    pub(crate) const CODE: u32 = 0x6000_0020;
+    /// Read-only data.
+    pub(crate) const RDATA: u32 = 0x4000_0040;
+
+    /// The image: PE32+ when `wide`, else PE32; `entry` its entry point.
+    pub(crate) fn build(
+        wide: bool,
+        sections: &[Section<'_>],
+        directories: &[(usize, u32, u32)],
+        entry: u32,
+    ) -> PeImage {
+        let optional_size: usize = if wide { 0xF0 } else { 0xE0 };
+        let coff = 0x44usize;
+        let optional = coff + 20;
+        let table = optional + optional_size;
+        let headers = 0x400usize;
+        let mut file = vec![0u8; headers];
+        file[0..2].copy_from_slice(b"MZ");
+        file[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+        file[0x40..0x44].copy_from_slice(b"PE\0\0");
+        let machine: u16 = if wide { 0x8664 } else { 0x14c };
+        file[coff..coff + 2].copy_from_slice(&machine.to_le_bytes());
+        file[coff + 2..coff + 4].copy_from_slice(&(sections.len() as u16).to_le_bytes());
+        file[coff + 16..coff + 18].copy_from_slice(&(optional_size as u16).to_le_bytes());
+        file[coff + 18..coff + 20].copy_from_slice(&0x0022u16.to_le_bytes());
+        let magic: u16 = if wide { 0x20b } else { 0x10b };
+        file[optional..optional + 2].copy_from_slice(&magic.to_le_bytes());
+        file[optional + 16..optional + 20].copy_from_slice(&entry.to_le_bytes());
+        if wide {
+            file[optional + 24..optional + 32].copy_from_slice(&0x1_4000_0000u64.to_le_bytes());
+        } else {
+            file[optional + 28..optional + 32].copy_from_slice(&0x1000_0000u32.to_le_bytes());
+        }
+        file[optional + 32..optional + 36].copy_from_slice(&0x1000u32.to_le_bytes());
+        file[optional + 36..optional + 40].copy_from_slice(&0x200u32.to_le_bytes());
+        let end = sections
+            .iter()
+            .map(|(_, rva, _, data)| rva + (data.len() as u32).div_ceil(0x1000).max(1) * 0x1000)
+            .max()
+            .unwrap_or(0x1000);
+        file[optional + 56..optional + 60].copy_from_slice(&end.to_le_bytes());
+        file[optional + 60..optional + 64].copy_from_slice(&(headers as u32).to_le_bytes());
+        file[optional + 68..optional + 70].copy_from_slice(&2u16.to_le_bytes());
+        let count_at = if wide { optional + 108 } else { optional + 92 };
+        file[count_at..count_at + 4].copy_from_slice(&16u32.to_le_bytes());
+        for &(index, rva, size) in directories {
+            let at = count_at + 4 + index * 8;
+            file[at..at + 4].copy_from_slice(&rva.to_le_bytes());
+            file[at + 4..at + 8].copy_from_slice(&size.to_le_bytes());
+        }
+        let mut raw = headers;
+        for (i, (name, rva, characteristics, data)) in sections.iter().enumerate() {
+            let header = table + i * 40;
+            let bytes = name.as_bytes();
+            file[header..header + bytes.len().min(8)].copy_from_slice(&bytes[..bytes.len().min(8)]);
+            let size = (data.len() as u32).div_ceil(0x200).max(1) * 0x200;
+            file[header + 8..header + 12]
+                .copy_from_slice(&(data.len() as u32).max(1).to_le_bytes());
+            file[header + 12..header + 16].copy_from_slice(&rva.to_le_bytes());
+            file[header + 16..header + 20].copy_from_slice(&size.to_le_bytes());
+            file[header + 20..header + 24].copy_from_slice(&(raw as u32).to_le_bytes());
+            file[header + 36..header + 40].copy_from_slice(&characteristics.to_le_bytes());
+            file.resize(raw + size as usize, 0);
+            file[raw..raw + data.len()].copy_from_slice(data);
+            raw += size as usize;
+        }
+        PeImage::load(&file).expect("the test image loads")
+    }
+
+    /// `.pdata` bytes for `(begin, end, unwind_info)` entries.
+    pub(crate) fn pdata(entries: &[(u32, u32, u32)]) -> Vec<u8> {
+        entries
+            .iter()
+            .flat_map(|&(b, e, u)| [b, e, u])
+            .flat_map(u32::to_le_bytes)
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // --- Wave 6 task 11b: the discovery ceilings bound the work, by name.
+
+    use super::test_image::{self, CODE, RDATA};
+
+    /// `count` `.pdata` functions of 0x20 bytes at 0x1000, each `call`ing a
+    /// one-byte leaf at 0x3000 + 0x10·i, then NOPs and a `ret`.
+    fn calling_functions(count: u32) -> PeImage {
+        let mut code = vec![0xC3u8; (count * 0x20) as usize];
+        let mut leaves = vec![0xC3u8; (count * 0x10) as usize];
+        leaves.resize(leaves.len().max(0x10), 0xC3);
+        let mut unwind = vec![0u8; 0x10];
+        unwind[..4].copy_from_slice(&[1, 0, 0, 0]);
+        let mut entries = Vec::new();
+        for i in 0..count {
+            let at = 0x1000 + i * 0x20;
+            let o = (i * 0x20) as usize;
+            code[o] = 0xE8;
+            let target = 0x3000 + i * 0x10;
+            let rel = (i64::from(target) - i64::from(at + 5)) as i32;
+            code[o + 1..o + 5].copy_from_slice(&rel.to_le_bytes());
+            for byte in &mut code[o + 5..o + 0x1F] {
+                *byte = 0x90;
+            }
+            entries.push((at, at + 0x20, 0x2000));
+        }
+        leaves[0] = 0xC3;
+        let pdata = test_image::pdata(&entries);
+        let pdata_rva = 0x4000 + ((count * 0x10) / 0x1000) * 0x1000;
+        test_image::build(
+            true,
+            &[
+                (".text", 0x1000, CODE, code),
+                (".xdata", 0x2000, RDATA, unwind),
+                (".leaves", 0x3000, CODE, leaves),
+                (".pdata", pdata_rva, RDATA, pdata.clone()),
+            ],
+            &[(3, pdata_rva, pdata.len() as u32)],
+            0,
+        )
+    }
+
+    fn decoded(map: &FunctionMap) -> u64 {
+        let summary = &map
+            .diagnostics()
+            .by_code(diagnostics::FUNCTION_DISCOVERY_SUMMARY)[0];
+        let text = &summary.message;
+        let end = text
+            .find(" byte(s) decoded")
+            .expect("the summary says what it decoded");
+        let start = text[..end].rfind(' ').map_or(0, |i| i + 1);
+        text[start..end].parse().expect("a number")
+    }
+
+    /// Review I2: `count` `.pdata` entries, each a `len`-byte range over one
+    /// NOP sled, offset by 4 bytes — every range walks (almost) the whole
+    /// sled again, so the work is `count × len` while the code is `len`.
+    fn overlapping_extents(count: u32, len: u32) -> PeImage {
+        let sled = len + count * 4 + 1;
+        let mut code = vec![0x90u8; sled as usize];
+        *code.last_mut().unwrap() = 0xC3;
+        let mut unwind = vec![0u8; 0x10];
+        unwind[..4].copy_from_slice(&[1, 0, 0, 0]);
+        let text_end = 0x1000 + sled.div_ceil(0x1000) * 0x1000;
+        let entries: Vec<(u32, u32, u32)> = (0..count)
+            .map(|i| (0x1000 + i * 4, 0x1000 + i * 4 + len, text_end))
+            .collect();
+        let pdata = test_image::pdata(&entries);
+        test_image::build(
+            true,
+            &[
+                (".text", 0x1000, CODE, code),
+                (".xdata", text_end, RDATA, unwind),
+                (".pdata", text_end + 0x1000, RDATA, pdata.clone()),
+            ],
+            &[(3, text_end + 0x1000, pdata.len() as u32)],
+            0,
+        )
+    }
+
+    /// Review I2: the decode work is bounded by the image's own executable
+    /// bytes — `4 × code + 1 MiB` — not only by the 256 MiB ceiling, and
+    /// reaching it is named. The review's image (4,096 × 1 MiB) decoded
+    /// 268,435,456 bytes in 63 s release; this one is the same recipe at
+    /// 64 × 256 KiB, 16 MiB of work over 256 KiB of code before the fix.
+    #[test]
+    fn the_decode_budget_is_proportional_to_the_code_and_named_when_reached() {
+        let image = overlapping_extents(64, 256 << 10);
+        let code: u64 = image
+            .sections()
+            .iter()
+            .filter(|s| image.is_code_rva(s.rva))
+            .map(|s| u64::from(s.virtual_size.max(s.raw_size)))
+            .sum();
+        let map = FunctionMap::of(&image, None);
+        let bound = 4 * code + (1 << 20);
+        assert!(
+            decoded(&map) <= bound,
+            "{} bytes decoded over {code} bytes of code, above 4 × code + 1 MiB = {bound}",
+            decoded(&map)
+        );
+        let ceiling = map.diagnostics().by_code("PE0115");
+        assert_eq!(ceiling.len(), 1, "{}", map.diagnostics());
+        assert!(
+            ceiling[0]
+                .message
+                .contains("4 × the image's executable bytes + 1 MiB"),
+            "{}",
+            ceiling[0]
+        );
+    }
+
+    #[test]
+    fn the_call_walk_stops_at_its_image_budget_and_names_it() {
+        let image = calling_functions(8);
+        let whole = FunctionMap::of(&image, None);
+        let leaves =
+            |map: &FunctionMap| map.functions().iter().filter(|f| f.start >= 0x3000).count();
+        assert_eq!(leaves(&whole), 8, "{}", whole.diagnostics());
+        assert!(whole.diagnostics().by_code("PE0115").is_empty());
+        let spent = FunctionMap::of_with_budgets(
+            &image,
+            None,
+            discovery::Budget::with_limits(64, 1 << 20),
+            crate::limits::MAX_SCOPE_RECORDS_PER_IMAGE,
+        );
+        assert!(decoded(&spent) <= 64, "{}", spent.diagnostics());
+        assert!(leaves(&spent) < 8, "{}", spent.diagnostics());
+        let ceiling = spent.diagnostics().by_code("PE0115");
+        assert_eq!(ceiling.len(), 1, "{}", spent.diagnostics());
+        assert!(
+            ceiling[0]
+                .message
+                .contains("not made or cut once MAX_DISCOVERY_DECODE_BYTES_PER_IMAGE (64)"),
+            "{}",
+            ceiling[0]
+        );
+    }
+
+    #[test]
+    fn a_walk_longer_than_max_function_decode_bytes_is_cut_and_named() {
+        let len = crate::limits::MAX_FUNCTION_DECODE_BYTES + 0x100;
+        let mut code = vec![0x90u8; len as usize];
+        *code.last_mut().unwrap() = 0xC3;
+        let mut unwind = vec![0u8; 0x10];
+        unwind[..4].copy_from_slice(&[1, 0, 0, 0]);
+        let text_end = 0x1000 + len.div_ceil(0x1000) * 0x1000;
+        let pdata = test_image::pdata(&[(0x1000, 0x1000 + len, text_end)]);
+        let image = test_image::build(
+            true,
+            &[
+                (".text", 0x1000, CODE, code),
+                (".xdata", text_end, RDATA, unwind),
+                (".pdata", text_end + 0x1000, RDATA, pdata.clone()),
+            ],
+            &[(3, text_end + 0x1000, pdata.len() as u32)],
+            0,
+        );
+        let map = FunctionMap::of(&image, None);
+        assert!(
+            decoded(&map) <= u64::from(crate::limits::MAX_FUNCTION_DECODE_BYTES),
+            "{}",
+            map.diagnostics()
+        );
+        let ceiling = map.diagnostics().by_code("PE0115");
+        assert_eq!(ceiling.len(), 1, "{}", map.diagnostics());
+        assert!(
+            ceiling[0]
+                .message
+                .contains("1 walk(s) cut at MAX_FUNCTION_DECODE_BYTES"),
+            "{}",
+            ceiling[0]
+        );
+    }
+
+    #[test]
+    fn the_x86_candidates_stop_at_their_ceiling_and_name_it() {
+        // The entry point calls eight one-byte functions.
+        let mut code = vec![0xC3u8; 0x200];
+        for i in 0..8u32 {
+            let at = 0x1000 + i * 5;
+            let target = 0x1100 + i * 0x10;
+            let o = (i * 5) as usize;
+            code[o] = 0xE8;
+            let rel = (i64::from(target) - i64::from(at + 5)) as i32;
+            code[o + 1..o + 5].copy_from_slice(&rel.to_le_bytes());
+        }
+        let image = test_image::build(false, &[(".text", 0x1000, CODE, code)], &[], 0x1000);
+        let whole = FunctionMap::of(&image, None);
+        assert_eq!(whole.candidates().len(), 8, "{}", whole.diagnostics());
+        let capped = FunctionMap::of_with_budgets(
+            &image,
+            None,
+            discovery::Budget::with_limits(1 << 20, 3),
+            crate::limits::MAX_SCOPE_RECORDS_PER_IMAGE,
+        );
+        assert_eq!(capped.candidates().len(), 3);
+        let ceiling = capped.diagnostics().by_code("PE0115");
+        assert!(
+            ceiling.len() == 1 && ceiling[0].message.contains("MAX_FUNCTION_CANDIDATES (3)"),
+            "{}",
+            capped.diagnostics()
+        );
+    }
 
     /// A PE32+ image with nothing in it but a `.text`.
     fn bare_image() -> PeImage {

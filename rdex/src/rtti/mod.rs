@@ -559,6 +559,19 @@ pub enum VTableEnd {
         /// The cap.
         slots: usize,
     },
+    /// A word that is code the image's **Guard CF function table** does not
+    /// list (wave 6 task 11b fix round 1, review I3): every virtual
+    /// function is address-taken, so on an image with that table a word it
+    /// does not list is not a method — `ucrtbase.dll`'s x86 build merges
+    /// read-only data into `.text`, and the walk ran from the vtable's end
+    /// into a table of string pointers (four slots, measured against its
+    /// PDB).
+    NotAddressTaken {
+        /// Where.
+        at: u64,
+        /// The word.
+        value: u64,
+    },
 }
 
 /// The MSVC `RTTICompleteObjectLocator` before a vftable, as the bytes say.
