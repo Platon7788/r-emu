@@ -589,3 +589,46 @@ Task 0 first, alone (dependencies, the limits registry, the fixture builder, the
   11's *named*-function floor from being read as the best this crate can do.
 - Executing TLS callbacks or CFG checks — readers only; the environment's dispatcher (wave 5) is where execution lives.
 - TUI, JIT, other ISAs.
+
+## Addendum 2026-09-22 — what the wave added after this plan was written
+
+The working ledger is `.superpowers/sdd/2026-09-18-vectre-requests-wave-6/progress.md`, which is **gitignored**: it holds every measurement, ruling and brief, but it is not history. This section is the part that must survive in the repository.
+
+### Tasks added after the original dispatch order
+
+- **Task H1 (merged `365fc1f`)** — the host process does not die on hostile input. It vendored `msvc-demangler` 0.11.0 as `vendor/msvc-demangler` (package `rdex-msvc-demangler`, the workspace's 7th member) with a recursion-depth counter.
+- **Task H1b / H1c (branch `w6h1b`, ready to merge)** — the vendored demangler's *work* is bounded, not merely its depth:
+  - the serializer stops at the output cap inside the crate (`demangle_with_output_limit`, `Error::is_output_exceeded`), so no rendering past the cap is ever allocated;
+  - every back-reference replay is constant work. The parse used to be quadratic: a class scope replayed k times cost n×k nodes (measured: 4,006,005 nodes for a 4,013-byte name). `NameSequence` and `Params` are now shared, and a `nodes <= 20 x input length` bound is pinned per replay kind (measured after: 6,005 nodes for the same name).
+  - **Nobody else proves linear work here** — LLVM, binutils and the other demanglers cap depth and output instead. Sentry vendored the same crate and added a depth counter on 2026-07-01, independently of us.
+- **Task FAR (merged `5b26101`)** — a far transfer that would change the code width is refused by name instead of running on in the old mode; the RPL follows the SDM; rdex's 32-bit guest starts on the WOW64 selector `0x23`. Step 2 (executing the width switch, with a host oracle) is queued with H2.
+- **Task T11b (branch `w6t11b`, in its first fix round)** — function discovery II: direct calls inside `.pdata` extents, delay-load stubs found from their code, relocated pointers, an x86 candidate tier, `EntryKind::ExceptionHandler` and `SehTargets::scopes()`.
+- **Task T12 fix rounds (branch `w6t12`, in re-review)** — a coded index above 24 bits is refused rather than masked; one unreadable IL body no longer costs the image every name; three behaviours aligned with System.Reflection.Metadata **by measuring it**, after a first round had mis-read its source.
+- **Task H2 (design in the ledger, `task-h2-design.md`)** — the guest cannot exhaust the host: a shared execution budget with a typed stop reason, bounded guest-controlled resources, and the REP work below. Subtasks H2-0, H2-R, H2-A, H2-C, H2-D, H2-B, H2-E, H2-F. **H2-R** (running) makes `MOVS`/`STOS`/`LODS` keep architectural per-iteration state, which a fault mid-`REP` needs and which only Bochs and QEMU get right.
+
+### Adopted 2026-09-22 from a state-of-the-art search (owner approved)
+
+The search is written up in the ledger as `state-of-the-art.md` (links, years, claimed vs. evaluated numbers). Three items enter this wave's queue:
+
+1. **Task T11c — measure function discovery on FuncPEval** (CODASPY 2025: Chromium x86+x64 and Conti, 1,092,820 function starts, ground truth from PDB via the DIA API). It starts **after T11b's fix round merges**, because the rules are being rewritten now. It is an off-line measurement like `cargo xtask coverage`, recorded with its date, **not** a gate step. Precision and recall are reported separately, per evidence kind, with coverage kept distinct from precision, plus the paper's padding-randomisation negative control. The yardstick is public: `.pdata` alone covers 86.6% of that corpus's Chromium x64 functions, so recall says exactly what the other evidence kinds are worth. The corpus's malware half is parsed, never executed.
+2. **Task T9-M — mutation-test the oracles themselves** and publish injected-bug recall per oracle: the function-map oracle first (its "0 false starts" was fitted), then CLR, demangle and unwind. It joins Task 9 and runs beside Task 10.
+3. **H2-E requirements** — the instruction counter lives inside instruction semantics rather than in a hook, so "exactly N" is reachable (Unicorn's `count` has carried an off-by-one for eight years because its API shipped with it); a **distinct typed stop reason per limit**; and determinism pinned as a property (same program, same fuel, same stop location). For any fast-pathed REP, Bochs's three rules apply — clamp to the page boundary, bail to the slow path on any translation failure, leave the last iteration to the ordinary path — **without** Bochs's tradeoff of silencing instrumentation: memory hooks keep firing.
+
+### Method rules this wave established (they outlive it)
+
+- **A "0 false positives" claim is a hypothesis until it runs on images the rule was not fitted to.** T11b reported 0 false starts on the eight DLLs it was built against; held-out Microsoft images gave 3,300. The field has the same disease, quantified: Nucleus §6 re-measures ByteWeight's shipped model at F 0.65 against a published 0.97.
+- **A reference implementation is measured by running it, not by reading its source.** A T12 round got SRM's fat-header rule backwards from its code; running SRM and the .NET runtime reversed the answer.
+- **One recipe is not a class.** A demangler fix proved on one back-reference shape left a second shape quadratic.
+- **Floors and ceilings come from the merged gate's printout, never by addition.** `HAND_WRITTEN_ROW_FLOOR` sat at 1,132 against 1,140 measured until the FAR merge printed it.
+- **Commit first, then gate**, so the gate judges the tree that will be merged.
+- **Nothing is accepted on an implementer's word:** the controller re-runs the gate on the merged tree and lands its own injection before any merge.
+
+### Instrument defects found, queued for Task 9
+
+- `tree_digest` (`xtask/src/main.rs:2659`, roots at `DIGESTED_ROOTS`, `:2481`) does not walk `vendor/`, so the vendored crate can change mid-run and the digest still says "unchanged".
+- `minidump_host_oracle` deadlocked once inside the gate: `LoadLibraryExW` waiting in `LdrpDrainWorkQueue` while `MiniDumpWriteDump` held the same process's threads suspended. A gate that can hang is an instrument defect.
+- `remu64::EmulatorError` is not `#[non_exhaustive]`, so every new variant is a declared break. Decide it once, before H2 adds budget variants.
+
+### Queue as of 2026-09-22
+
+merge H1 → merge T12 (after re-review) → merge T11b (after its fix round and re-review) → **T11c (FuncPEval)** beside H2-0 → H2-A/C/D (+ the always-full bloom filter after H2-A) → H2-B/E → H2-F → Task 10 beside Task 9 (including **T9-M**) → the idle-host `cargo xtask bench` re-take that FAR, T6b and H2 all owe, with the new `mem_cow`, `mode_switch` and REP workloads.
