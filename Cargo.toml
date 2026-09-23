@@ -2,7 +2,7 @@
 resolver = "2"
 # `xtask` is a member so that `cargo clippy --workspace --all-targets` and
 # `cargo test --workspace` cover the gate itself — the tool that guards the
-# other five crates should not be the one thing nothing checks. It is a
+# other six members should not be the one thing nothing checks. It is a
 # `publish = false` binary with no dependencies, so it adds one small test
 # binary to the run and nothing else; `cargo build --workspace` picks it up too.
 members = [
@@ -68,7 +68,9 @@ debug-assertions = true
 # five. This profile inverts it — measured on a 16-core Windows host, one
 # changed line in `remu64/src/engine/instructions/data_transfer.rs`, each
 # figure a full rebuild of the library and all 109 integration test binaries
-# followed by the whole `remu64` suite:
+# followed by the whole `remu64` suite (measured 2026-09-07; on 2026-09-23 the
+# package has 128 — 127 `tests/*.rs` plus `tests/differential/` — and these
+# timings, like the `dev` table above, were not re-taken):
 #
 #     dev        (opt-level 3, debuginfo 2)   build 307 s   test 113 s   = 420 s
 #     opt 3, no debuginfo                     build 301 s   test 106 s   = 407 s

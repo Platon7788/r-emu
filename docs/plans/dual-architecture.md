@@ -80,7 +80,10 @@ the authority.
    a below-4-GiB stack across the excursion — entering compat mode truncates RSP to ESP, and
    omitting that is a crash, not a wrong answer.
 7. **`pe_symbolizer` is PE32+ only and rejects PE32 loudly** (`pe_symbolizer.rs:238`, magic must
-   be `0x20b` — re-checked 2026-09-05), and reads the data directory at `opt_header + 0x70` — the
+   be `0x20b` — re-checked 2026-09-05; **superseded 2026-09-22**: wave 6 task 11, `ec5f198`,
+   removed the `"Not PE_64BIT"` refusal and reads the module through `PeImage` and the PDB-free
+   `function_map`, so a PE32 module is symbolized too — with starts and no extents, because a
+   PE32 has no `.pdata`), and reads the data directory at `opt_header + 0x70` — the
    PE32+ offset; PE32's is `+0x60`. **There is no PE *loader* anywhere in the workspace** —
    nothing maps sections, applies relocations or binds imports. `pe_symbolizer` reads symbols out
    of memory something else already mapped. **Amended 2026-09-05:** a PE *reader* has since

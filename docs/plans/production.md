@@ -1001,7 +1001,8 @@ is **17.6%** — not the 29% quoted before it was measured. That reorders everyt
   defensible is leaving a publishable manifest that cannot be published and a dependency that can
   move under the tree.
 - [ ] **P5.4 The TUI's open items** (`docs/ROADMAP.md` Tier 4): breakpoints, editable state, a
-  memory panel, and the `Duration::ZERO` busy-poll that currently spins a core.
+  memory panel. The `Duration::ZERO` busy-poll this row also named was fixed on 2026-09-11
+  (`9759bdc`; see "P5.4, and a TODO file that was lying about three of its five rows" below).
 - [x] **P5.5 — done. `EngineMode::Mode16` is documented as flat-model-only**, in its own doc
   comment and in `remu64/src/lib.rs`'s "What this emulator does not model", which is where a user of
   the crate meets it. The three facts this item rested on were re-verified rather than quoted:

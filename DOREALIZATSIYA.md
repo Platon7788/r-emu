@@ -12,13 +12,13 @@
 | Файл | Зачем |
 | --- | --- |
 | [`docs/CLAIMS.md`](docs/CLAIMS.md) | словарь утверждений; ISA vs machine; какая команда что доказывает |
-| [`docs/plans/hardening.md`](docs/plans/hardening.md) | очередь H1–H9 (H1–H4, H7–H9 закрыты по census 2026-09-18; H5 = TUI — **игнорировать**); волна 5 закрыта 2026-09-18; дальше — волна 6 `docs/superpowers/plans/2026-09-18-vectre-requests-wave-6.md` |
+| [`docs/plans/hardening.md`](docs/plans/hardening.md) | очередь H1–H10 (H1–H4, H7–H9 закрыты по census 2026-09-18; H5 = TUI — **игнорировать**; H10 — куча и трамплины на фиксированных адресах в диапазоне DLL — открыт 2026-09-23 задачей BAND волны 6); волна 5 закрыта 2026-09-18; дальше — волна 6 `docs/superpowers/plans/2026-09-18-vectre-requests-wave-6.md` |
 | [`docs/VECTRE-HANDOFF.md`](docs/VECTRE-HANDOFF.md) | что remu64/rdex дают VectRE и как этим пользоваться (для агента на стороне VectRE; 2026-09-18) |
 | [`docs/plans/production.md`](docs/plans/production.md) | историческая очередь production; не раздувать scope |
 | [`docs/ROADMAP.md`](docs/ROADMAP.md) | детали по ISA и производительности; **не** порядок работ |
 | [`docs/plans/dual-architecture.md`](docs/plans/dual-architecture.md) | 32 бита, загрузка PE, стенд девиртуализации; исполнялся через очередь production.md (Stage 4–6, X-пункты) — не порядок работ |
 | `docs/research/…` | датированные исследования; цифры — дерево на дату файла, живые числа печатают команды |
-| `docs/superpowers/plans/2026-09-17-hardening-wave-2.md`, `2026-09-18-hardening-wave-3.md`, `2026-09-18-hardening-wave-4.md`, `2026-09-18-hardening-wave-5.md`, `2026-09-18-vectre-requests-wave-6.md` | планы волн 2–6 (2, 3, 4 — COMPLETE; 5 — COMPLETE 2026-09-18; 6 — запросы VectRE `D:\GitHub\Rust_Projects\VectRE\docs\rdex-requests-2026-09-18.md`, пункты 3–29, в порядке приоритета потребителя; остановлена 2026-09-23 на `4b5dbe8` после 15 влитых задач — что возобновляется первым, в разделе «Stop point 2026-09-23» этого плана) |
+| `docs/superpowers/plans/2026-09-17-hardening-wave-2.md`, `2026-09-18-hardening-wave-3.md`, `2026-09-18-hardening-wave-4.md`, `2026-09-18-hardening-wave-5.md`, `2026-09-18-vectre-requests-wave-6.md` | планы волн 2–6 (2, 3, 4 — COMPLETE; 5 — COMPLETE 2026-09-18; 6 — запросы VectRE `D:\GitHub\Rust_Projects\VectRE\docs\rdex-requests-2026-09-18.md`, пункты 3–29, в порядке приоритета потребителя; остановлена 2026-09-23 на `4b5dbe8` после 15 влитых задач, затем влиты BAND (стек размещается вне памяти процесса) и PAD (начало `.pdata` в заполнителе `int3`); порядок — в разделе «Stop point 2026-09-23» этого плана) |
 | `docs/plans/stage2-*.md`, `stage3a-debt.md` | история, баннер COMPLETE |
 | [`CLAUDE.md`](CLAUDE.md) | как собирать/тестировать; правила оракула и gate (gitignored — есть только в рабочем чекауте) |
 
@@ -302,5 +302,5 @@ Hooks: `.githooks/`; `git config core.hooksPath .githooks` если ещё не.
 2. `git status` + убедиться, что тег rollback существует: `git tag -l pre-hardening-2026-09-17`.
 3. `cargo xtask gate`.
 4. H3 — сделано (`ebee23c`).
-5. H4 закрыт по census 2026-09-17, H7/H8 — 2026-09-18 (волна 4, оба cap = 0); волна 5 (unwinder, диспетчер исключений x64/x86, SEH, блок A VectRE) закрыта 2026-09-18; волна 6 (`docs/superpowers/plans/2026-09-18-vectre-requests-wave-6.md`, заявки VectRE) остановлена 2026-09-23 на `4b5dbe8` после 15 влитых задач; возобновлять по её разделу «Stop point 2026-09-23» — первым Task PAD (ветка `wpad`), затем H2-A/C/D, H2-B/E, H2-F, T10 рядом с T9 и bench на простаивающем хосте.
+5. H4 закрыт по census 2026-09-17, H7/H8 — 2026-09-18 (волна 4, оба cap = 0); волна 5 (unwinder, диспетчер исключений x64/x86, SEH, блок A VectRE) закрыта 2026-09-18; волна 6 (`docs/superpowers/plans/2026-09-18-vectre-requests-wave-6.md`, заявки VectRE) остановлена 2026-09-23 на `4b5dbe8` после 15 влитых задач; возобновлена по её разделу «Stop point 2026-09-23»: Task PAD и BAND влиты; дальше H2-A/C/D, H2-B/E, H2-F, T10 рядом с T9 (T9 возвращает хранилище символов, без которого `EH_THUNK_HANDLERS_CAP` держится только фикстурой), H10 и bench на простаивающем хосте.
 6. В конце сессии — запись в журнал + зелёный gate по возможности.

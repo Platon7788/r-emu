@@ -203,7 +203,8 @@
 # for `bitwise.rs`), which put the remainder somewhere between 1,560 and
 # 14,071 mutants -- a number with a 9x error bar is not a plan. The exact
 # answer is **8,761 mutants over 32 files** (8,676 over 31 once control_flow.rs
-# was swept out of it on 2026-09-13), and at the 45-95 s of wall clock
+# was swept out of it on 2026-09-13; 8,679 over 32 again since budget.rs, 3
+# mutants, arrived on 2026-09-23), and at the 45-95 s of wall clock
 # per mutant the seven recorded sweeps actually cost, that is **110 to 231
 # hours**. Each `not-measured:` line below carries its own exact count, so the
 # next controller sizes a dispatch from a measurement instead of a rate.
@@ -1557,7 +1558,8 @@ survivor: remu64/src/engine/instructions/control_flow.rs:465:13: delete match ar
 reason: NOT A GAP, and this one is a no-op outright rather than an overwritten difference. Same single call site, `execute_leave`'s `write_frame_reg(Register::RSP, rbp_value, sp_width)`, where `rbp_value` is `mask_to_width(read_reg(RBP), sp_width)` -- so at `sp_width == 4` it is at most 0xFFFF_FFFF. `write_reg(Register::ESP, v)` stores `v & 0xFFFF_FFFF` and `write_reg(Register::RSP, v)` stores `v`; for a `v` that already fits in 32 bits those are the same 64 bits. RSP is bit-identical at every instant, with and without the arm, so unlike 464:13 not even a hook can distinguish them. The pair is worth recording separately because the arguments are different and only one of them would survive a change to `execute_leave`'s tail. Re-injected with the other five no-ops: 1,716 passed, 0 failed.
 
 # ---------------------------------------------------------------------------
-# NOT MEASURED: the other 31 files of remu64/src, 8,676 mutants
+# NOT MEASURED: the other 32 files of remu64/src, 8,679 mutants (31 and 8,676
+# until budget.rs arrived on 2026-09-23; the sum of the `not-measured:` counts)
 # ---------------------------------------------------------------------------
 #
 # Written 2026-09-13 (task 110) against commit f76dfc6. Every count below is an

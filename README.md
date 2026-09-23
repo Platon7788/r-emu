@@ -16,7 +16,7 @@
 ---
 
 <!-- claims-pointer -->
-**Claims vocabulary.** What a green command actually proves — and what it does not — is spelled in [`docs/CLAIMS.md`](docs/CLAIMS.md). The hardening queue in [`docs/plans/hardening.md`](docs/plans/hardening.md) is closed (H7–H9 on 2026-09-18); the live work is wave 6, whose stop point of 2026-09-23 is in [`docs/superpowers/plans/2026-09-18-vectre-requests-wave-6.md`](docs/superpowers/plans/2026-09-18-vectre-requests-wave-6.md).
+**Claims vocabulary.** What a green command actually proves — and what it does not — is spelled in [`docs/CLAIMS.md`](docs/CLAIMS.md). In [`docs/plans/hardening.md`](docs/plans/hardening.md) H1–H9 are closed (H7–H9 on 2026-09-18) and H10 — the 64-bit heap and trampolines at fixed addresses inside the range Windows loads DLLs into — was queued on 2026-09-23 by wave 6 task BAND; the live work is wave 6, whose stop point of 2026-09-23 is in [`docs/superpowers/plans/2026-09-18-vectre-requests-wave-6.md`](docs/superpowers/plans/2026-09-18-vectre-requests-wave-6.md).
 
 remu64 decodes and executes 64-bit x86 machine code entirely in Rust — no QEMU, no C
 toolchain, no linking headaches. It implements the modern **AVX / AVX2** instructions that
@@ -176,6 +176,7 @@ flowchart TB
     PEF --> PROV
 
     TUI --> ENG
+    TUI -->|"places the stack"| PROC
     TUI --> MD
     TUI --> SYM
     TUI --> PROTO
@@ -197,7 +198,7 @@ The workspace has seven members (`Cargo.toml`); `remu64-coverage` and `xtask` ar
 | Crate | Role |
 |-------|------|
 | [`remu64`](remu64) | The engine: `Engine` over a `MemoryTrait`, `CpuState`, hooks, the EVEX guard, a per-instruction trace recorder, and instruction semantics split into 27 family modules under `src/engine/instructions/`. |
-| [`rdex`](rdex) | The Windows machine layer. Reads minidumps (threads, modules, streams, call stacks, hidden modules) and PE images at both widths (relocations by the Windows loader's rule, imports and exports with API-set resolution, exception and unwind data, debug, load config, resources, certificates, Rich header, import hash and Authenticode digest, mitigations, anomalies, the .NET CLR header and metadata tables). Recovers functions and types without a PDB (`function_map`, RTTI for MSVC, Itanium and Rust, pointer and jump tables). Symbolizes addresses, from a PDB when the `pdb-symbols` feature is on and from the image's own tables otherwise. Calls a function inside either kind of process under the Win64 ABI or one of four 32-bit conventions, over a synthetic TEB/PEB and an emulated Windows API with an x64 and an x86 exception dispatcher. Still refused by name rather than answered wrongly: the **64-bit view of a WoW64 process** (it carries no 32-bit register state at all). |
+| [`rdex`](rdex) | The Windows machine layer. Reads minidumps (threads, modules, streams, call stacks, hidden modules) and PE images at both widths (relocations by the Windows loader's rule, imports and exports with API-set resolution, exception and unwind data, debug, load config, resources, certificates, Rich header, import hash and Authenticode digest, mitigations, anomalies, the .NET CLR header and metadata tables). Recovers functions and types without a PDB (`function_map`, RTTI for MSVC, Itanium and Rust, pointer and jump tables). Symbolizes addresses, from a PDB when the `pdb-symbols` feature is on and from the image's own tables otherwise. An x64 function whose `.pdata` begin sits in `int3` alignment filler starts at its first instruction, and the filler resolves as `<function>$filler_<VA>` (`PE0116`). Calls a function inside either kind of process under the Win64 ABI or one of four 32-bit conventions, on a stack placed clear of the process's own memory (preferred top `0x7000_0000_0000` at 64 bits), over a synthetic TEB/PEB and an emulated Windows API with an x64 and an x86 exception dispatcher. Still refused by name rather than answered wrongly: the **64-bit view of a WoW64 process** (it carries no 32-bit register state at all). |
 | [`remu64-tui`](remu64-tui) | Terminal UI for stepping traces and inspecting CPU/memory at any point in time; serves `remu64-protocol`. |
 | [`remu64-protocol`](remu64-protocol) | Small binary protocol for remote memory access: the messages and a `RemoteMemory` client that is itself a `MemoryTrait`. |
 | [`remu64-coverage`](remu64-coverage) | Disassembles real shipped binaries and executes every distinct encoding in the engine. Not published; run it through `cargo xtask coverage`. |
@@ -554,7 +555,7 @@ flowchart LR
     P3["Phase 3 · 32-bit process layer<br/>done"]
     P4["Phase 4 · performance<br/>P4.0-P4.3 done, and H9<br/>open: basic-block translation, long-term"]
     P5["Phase 5 · product<br/>P5.2, P5.5, P5.6 done · P5.1, P5.3 decided against<br/>open: P5.4, TUI breakpoints and state editing"]
-    W6["Wave 6 · rdex for VectRE<br/>15 tasks merged, stopped 2026-09-23<br/>open: Task PAD, H2 budgets, unpack by emulation"]
+    W6["Wave 6 · rdex for VectRE<br/>15 tasks by the 2026-09-23 stop, then BAND and PAD<br/>open: H2 budgets, H10, T9, T10 unpack by emulation"]
     P1 --> P2 --> P3 --> P4 --> P5
     P3 -.-> W6
 ```
@@ -568,7 +569,7 @@ flowchart LR
 | **rdex Windows API shims** | <!-- census:api_population -->185<!-- /census --> registered · <!-- census:api_called_unnamed -->0<!-- /census --> called-only-by-a-binary-that-never-names-them · <!-- census:api_never_called -->18<!-- /census --> called by nothing | `█████████░` <!-- census:api_called_pct -->90.3<!-- /census -->% | `RDEX_REQUIRE_API_CENSUS=1 cargo test -p rdex --test api_census` |
 | **Public API documented** | 0 undocumented public items in all four library crates, and in `rdex` built in its publishable shape (`--no-default-features --features serde`); held by `#![warn(missing_docs)]` under the gate's `clippy -D warnings` and `clippy-no-pdb` steps | `██████████` 100% | `cargo rustc -p <crate> --lib -- -W missing_docs` |
 | **Real shipped binaries** | 85.8% of distinct x64 encodings execute, 85.5% of x86; 99.84% of all instructions counted — taken 2026-09-07, **not re-measured since** | `████████░░` see note | `cargo xtask coverage` — **a different denominator** |
-| **Function starts vs. PDB ground truth** | FuncPEval, measured 2026-09-23: x64 (543,564 starts) precision **0.970**, recall **0.993** · x86 (549,256): precision 0.942, recall 0.347 as starts, plus a 232,663-offer candidate tier at 0.998 precision | `█████████░` see note | `cargo xtask funcpeval --corpus <FuncPEval>` — dated, off-line, **not a gate step**; figures in `rdex/tests/funcpeval.recorded` |
+| **Function starts vs. PDB ground truth** | FuncPEval, measured 2026-09-23 **before task PAD's filler rule** and not re-measured since: x64 (543,564 starts) precision **0.970**, recall **0.993** · x86 (549,256): precision 0.942, recall 0.347 as starts, plus a 232,663-offer candidate tier at 0.998 precision | `█████████░` see note | `cargo xtask funcpeval --corpus <FuncPEval>` — dated, off-line, **not a gate step**; figures in `rdex/tests/funcpeval.recorded` |
 | **Instruments audited** | probed by injection in tasks 64, 86 and 91 (2026-09-06 to 2026-09-11); **not re-counted since**, and every oracle added after that is unprobed unless its own task says otherwise | not re-measured | `docs/plans/production.md`, "The instruments, probed rather than trusted — 2026-09-11" |
 | **Mutation coverage** | `remu64`: all 8 files in the sweep's scope measured (2026-09-03 to 2026-09-13) · 2615 mutants · 426 survivors, every one named and argued; the other 32 of the engine's 40 files are outside the scope, listed with the price of each. `rdex`: 2 files outside that sweep (`pe_relocations.rs`, `pe_exports.rs`, 2026-09-19) · 202 mutants · 21 survivors | `██░░░░░░░░` 8 of 40 engine files | `cargo xtask mutants --recheck` (the 8-file scope, `remu64/tests/mutants.recorded`); `rdex/tests/mutants.recorded` |
 | **Hand-written checks** | <!-- census:handwritten_unchecked -->1892<!-- /census --> of <!-- census:handwritten_population -->2264<!-- /census --> oracle-uncovered rows are run by no hand-written test (<!-- census:handwritten_binaries -->124<!-- /census --> binaries, <!-- census:handwritten_encodings -->1142<!-- /census --> encodings) | `██░░░░░░░░` <!-- census:handwritten_checked_pct -->16.4<!-- /census -->% | the census command above |
@@ -608,7 +609,10 @@ particular:
   Guard CF, `.pdata`, thunk or SafeSEH tables make the first byte of a separately entered unit):
   **0.99749** on Chromium x64. On the Conti x64 half, precision is 1.00000.
   `rdex/tests/funcpeval.recorded` carries the date (2026-09-23), the corpus revision, every figure,
-  both definitions, and what the numbers do not say.
+  both definitions, and what the numbers do not say. Those figures predate wave 6 task PAD, which
+  moves a `.pdata` begin inside `int3` alignment filler to the first instruction; its own triage
+  run took the "int3 padding" false-start class from 658 to 0 on Chromium x64, but the precision
+  and recall above have **not** been re-taken on the tree that carries it.
 - **Everything is measured against one host.** Every oracle's reference is this machine's CPU and
   this machine's Windows, and several argued exemptions rest on that explicitly. "Hardware-verified"
   here means *this* hardware.
@@ -622,8 +626,8 @@ Correctness-first, staged, with a **test gate on every task**.
   earned by a specific finding: a list is never the authority, ask by execution; the reference
   must sit outside the implementation; a green test is not evidence until it has been broken.
 - [DOREALIZATSIYA.md](DOREALIZATSIYA.md) — the operational entry for the hardening work (VectRE
-  contract, stop-list, session journal); [docs/plans/hardening.md](docs/plans/hardening.md) was its
-  queue and is closed (H7–H9 on 2026-09-18);
+  contract, stop-list, session journal); [docs/plans/hardening.md](docs/plans/hardening.md) is its
+  queue: H1–H9 closed (H7–H9 on 2026-09-18), H10 open since 2026-09-23;
   [the wave-6 plan](docs/superpowers/plans/2026-09-18-vectre-requests-wave-6.md) is the live one,
   and its "Stop point 2026-09-23" says what resumes first;
   [docs/VECTRE-HANDOFF.md](docs/VECTRE-HANDOFF.md) — what the consumer was told.
