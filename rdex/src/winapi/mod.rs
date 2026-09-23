@@ -882,8 +882,32 @@ impl WindowsEnvironment {
     /// Stage 6.1 had no callers at all. That is the whole of what makes a
     /// 32-bit environment possible: nothing here is a constant that happens to
     /// work at one width any more.
+    ///
+    /// # The stack band is placed, not defaulted
+    ///
+    /// The layout's stack band is placed exactly as `VMContext::new` places it
+    /// — [`AddressSpaceLayout::with_stack_placed`] over the process's captured
+    /// ranges, its modules and the memory
+    /// [`create_memory`](ProcessTrait::create_memory) hands back — so an
+    /// environment built here for a process names the stack a
+    /// [`FunctionExecutor`](crate::FunctionExecutor) over the same process
+    /// maps. That matters because this is the public way in for a caller who
+    /// needs to move the heap or the trampolines
+    /// (`from_process(p)?.with_heap_region(..)`, then
+    /// `ExecutionController::with_environment`), and the environment's stack
+    /// band is what the `FS:[0]` chain is bounded by. Before wave 6 task BAND's
+    /// fix round 1 it took the architecture's default band, which is not where
+    /// the stack is when the process holds that band.
+    ///
+    /// The cost is one `create_memory` — a handle onto a dump's mapping, or a
+    /// build of a `PeProcess`'s image — and one stack's worth of `is_mapped`
+    /// questions at most, when the process's account of its ranges is
+    /// complete.
     pub fn from_process(process: &dyn ProcessTrait) -> anyhow::Result<Self> {
-        let layout = AddressSpaceLayout::for_architecture(process.get_architecture())?;
+        let memory = process.create_memory()?;
+        let layout = AddressSpaceLayout::for_architecture(process.get_architecture())?
+            .with_stack_placed(process, |address| memory.is_mapped(address))
+            .context("placing the guest stack clear of the process's own memory")?;
         Self::from_process_in_layout(process, &layout)
     }
 

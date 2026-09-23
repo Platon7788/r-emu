@@ -5,7 +5,8 @@ use rdex::{
 };
 use remu64::{CowMemory, Engine, HookAction, Register, memory::MemoryTrait};
 use remu64_tui::{
-    DEFAULT_MAX_INSTRUCTIONS, TracerHook, TuiConfig, TuiContext, VmConfig, VmSetupProvider, run_tui,
+    DEFAULT_MAX_INSTRUCTIONS, TracerHook, TuiConfig, TuiContext, VmConfig, VmSetupProvider,
+    map_placed_stack, run_tui,
 };
 use std::collections::HashMap;
 
@@ -39,14 +40,13 @@ impl VmSetupProvider for FsdSetupProvider {
         &mut self,
         engine: &mut Engine<CowMemory<Self::Memory>>,
     ) -> Result<VmConfig<Self::Hooks>> {
-        // Set up stack memory region from fsd.toml configuration
-        let stack_base = 0x7fff_f000_0000;
-        let stack_size = 0x100000;
-        engine.memory.map(
-            stack_base - stack_size,
-            stack_size as usize,
-            remu64::memory::Permission::READ | remu64::memory::Permission::WRITE,
-        )?;
+        // The stack goes under rdex's preferred 64-bit stack top, placed past
+        // whatever the dump holds there (wave 6 task BAND). It used to be
+        // mapped at `0x7fff_f000_0000`, inside the range Windows loads DLLs
+        // into, and failed on any dump that captured one there.
+        let preferred_top =
+            rdex::AddressSpaceLayout::for_architecture(rdex::ProcessArchitecture::X64)?.stack_top();
+        let stack_base = map_placed_stack(engine, &self.minidump, preferred_top, 0x100000)?;
 
         // Where a Win64 call site sits on this stack. The alignment rule is
         // rdex's — one definition, in `rdex::call_site_rsp` — rather than a

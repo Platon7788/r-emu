@@ -112,7 +112,7 @@ impl VMContext {
         // chain's bounds, a caller mapping `layout.stack()` itself — names the
         // same band.
         let layout = layout
-            .with_stack_clear_of(|address| base_memory.is_mapped(address))
+            .with_stack_placed(process, |address| base_memory.is_mapped(address))
             .context("placing the guest stack clear of the process's own memory")?;
         let cow_memory = CowMemory::new(base_memory);
 

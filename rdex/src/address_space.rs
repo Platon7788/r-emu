@@ -85,11 +85,14 @@ pub use crate::limits::MAX_USER_ADDRESS_32;
 // ---------------------------------------------------------------------------
 // The 32-bit band.
 //
-// Ordered ascending, with a gap between each pair. The gaps are not decoration:
-// `HeapAllocator::install` probes up to 64 pages (256 KiB) upward looking for
-// free space, and `Trampolines::install` up to 256 pages (1 MiB), when a real
-// process image already owns the address they wanted. A band whose successor
-// starts immediately after it would be walked into by that probe.
+// Ordered ascending, with a gap between each pair. `HeapAllocator::install`
+// retries one heap size (1 MiB) further up, 64 times — 64 MiB of reach — and
+// `Trampolines::install` one region (64 KiB) further up, 256 times — 16 MiB —
+// when a real process image already owns the address they wanted. Neither
+// retry asks the layout, so the 1 MiB gaps here do **not** keep a retrying
+// heap out of the TEB, PEB or trampoline band above it: they only mean a
+// single retry lands in a gap. Placing those two the way the stack is placed
+// is queued as H10 in `docs/plans/hardening.md` (wave 6 task BAND, fix round 1).
 // ---------------------------------------------------------------------------
 
 /// 32-bit heap band: 1 MiB at `0x7000_0000`, the same size the 64-bit heap gets.
@@ -128,7 +131,7 @@ const VIRTUAL_SIZE_32: u64 = STACK_BASE_32 - VIRTUAL_BASE_32;
 /// reports as its `stack_base`; the band is this minus [`STACK_SIZE_64`].
 ///
 /// It was `0x0000_7FFF_F000_0000` until wave 6 task BAND, and that was inside
-/// the range Windows loads images into: see [`WINDOWS_IMAGE_RANGE_64`]. On the
+/// the range Windows loads images into (`WINDOWS_IMAGE_RANGE_64`). On the
 /// boot of 2026-09-23 the host put `ntdll`, `kernel32`, `KernelBase` and
 /// `wintrust` inside `0x7FFF_E000_0000..0x7FFF_F000_0000`, and every executor
 /// built over a process holding one of them was refused with "Memory overlap
@@ -141,7 +144,7 @@ const VIRTUAL_SIZE_32: u64 = STACK_BASE_32 - VIRTUAL_BASE_32;
 /// below it, while the old band was covered by committed memory in 253 of
 /// them. That is a measurement and not a rule: a JIT reserves where it likes,
 /// and a dump can hold anything. So this is only the *preferred* place, and
-/// [`AddressSpaceLayout::with_stack_clear_of`] moves the band down past
+/// [`AddressSpaceLayout::with_stack_placed`] moves the band down past
 /// whatever the process really has mapped there.
 const STACK_TOP_64: u64 = 0x0000_7000_0000_0000;
 /// 256 MiB, unchanged from the value `FunctionExecutor::setup_stack` has always
@@ -178,7 +181,7 @@ const STACK_FLOOR_64: u64 = 0x0000_0001_0000_0000;
 /// Used by the tests to hold the preferred stack band out of this range. The
 /// other 64-bit bands sit inside it, and what protects each of them is written
 /// on [`AddressSpaceLayout`].
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 const WINDOWS_IMAGE_RANGE_64: (u64, u64) = (0x0000_7FF6_0000_0000, 0x0000_8000_0000_0000);
 /// The synthetic TEB band, whose base is
 /// [`DEFAULT_SYNTHETIC_TEB_BASE`](crate::pe_process::DEFAULT_SYNTHETIC_TEB_BASE).
@@ -239,11 +242,11 @@ impl Band {
 ///
 /// | Band | Where | In the image range? | What protects it |
 /// |---|---|---|---|
-/// | stack | `0x6FFF_F000_0000..0x7000_0000_0000` | no | `with_stack_clear_of`, run by `VMContext::new` over the process's memory: the band moves down past every mapped page, unbounded down to 4 GiB, and a process that leaves no room is an error naming the span |
+/// | stack | `0x6FFF_F000_0000..0x7000_0000_0000` | no | [`with_stack_placed`](Self::with_stack_placed), run by `VMContext::new`, `WindowsEnvironment::from_process` and `remu64-tui`: the band moves down past every captured range and module (byte-exact, walked as ranges) and every mapped page, unbounded down to 4 GiB, and a process that leaves no room is an error naming the span |
 /// | `VirtualAlloc` | `0x7FF0_0000_0000..0x7FFC_0000_0000` | the EXE range and the bottom of the DLL range | nothing needs to: it is a range `VirtualAlloc(NULL, …)` *searches*, page by page with `is_mapped`, and nothing is mapped until a guest asks |
-/// | heap | `0x7FFC_0000_0000`, 1 MiB | the DLL range | `HeapAllocator::install` retries 64 times, 1 MiB up each time: a DLL cluster longer than 64 MiB over the base defeats it, and the refusal names `WindowsEnvironment::with_heap_region` |
+/// | heap | `0x7FFC_0000_0000`, 1 MiB | the DLL range | `HeapAllocator::install` retries 64 times, 1 MiB up each time: a DLL cluster longer than 64 MiB over the base defeats it, and the refusal names `WindowsEnvironment::with_heap_region`; placement is queued as H10 in `docs/plans/hardening.md` |
 /// | synthetic TEB, PEB | `0x7FFD_0000_0000`, `0x7FFD_0010_0000` | the DLL range | used only by `PeProcess`, which has no other image mapped; it checks both against its own image and [`with_synthetic_bands_clear_of`](Self::with_synthetic_bands_clear_of) moves them |
-/// | trampolines | `0x7FFE_0000_0000`, 64 KiB | the DLL range | `Trampolines::install` retries 256 times, one region (64 KiB) up each time: 16 MiB of cluster defeats it, and the refusal names `WindowsEnvironment::with_trampoline_base` |
+/// | trampolines | `0x7FFE_0000_0000`, 64 KiB | the DLL range | `Trampolines::install` retries 256 times, one region (64 KiB) up each time: 16 MiB of cluster defeats it, and the refusal names `WindowsEnvironment::with_trampoline_base`; H10, as for the heap |
 ///
 /// Only the stack was mapped with no retry at all, and it is the one that
 /// failed. The heap and the trampolines fail *loudly*, with an escape hatch,
@@ -532,9 +535,41 @@ impl AddressSpaceLayout {
         }
     }
 
-    /// The same layout with the stack moved down, if it has to be, until no
-    /// page of it is one `is_mapped` answers `true` for and it overlaps no other
-    /// band.
+    /// The same layout with the stack band set to `size` bytes below `top`.
+    ///
+    /// Re-validated, like every other mover here. It exists for a caller that
+    /// maps a stack of its own size — `remu64-tui` maps 1 MiB, not the
+    /// executor's 256 MiB — and wants that stack placed by
+    /// [`with_stack_placed`](Self::with_stack_placed) rather than at a constant
+    /// of its own. Both numbers must be whole pages, because the band is
+    /// mapped with `MemoryTrait::map`, which asserts alignment rather than
+    /// returning an error.
+    pub fn with_stack(mut self, top: u64, size: u64) -> Result<Self> {
+        let page = remu64::DEFAULT_PAGE_SIZE;
+        if !top.is_multiple_of(page) || !size.is_multiple_of(page) || size == 0 {
+            bail!(
+                "a stack of {size:#x} bytes below {top:#x} is not a whole number of {page:#x}-byte pages ending on a page boundary, and MemoryTrait::map asserts that rather than returning an error"
+            );
+        }
+        let Some(base) = top.checked_sub(size) else {
+            bail!("a stack of {size:#x} bytes does not fit below {top:#x}");
+        };
+        self.stack.base = base;
+        self.stack.size = size;
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// The same layout with the stack moved down, if it has to be, clear of
+    /// everything `process` says it holds and everything `is_mapped` answers
+    /// `true` for, and of every other band.
+    ///
+    /// This is the one statement of where a guest's stack goes.
+    /// `VMContext::new` calls it over the memory it builds,
+    /// [`WindowsEnvironment::from_process`](crate::WindowsEnvironment::from_process)
+    /// over the memory it asks the process for, and `remu64-tui` over its
+    /// engine's — so the band the executor maps, the band the `FS:[0]` chain
+    /// is bounded by, and the band a trace runs on are one band.
     ///
     /// # Why the stack is placed and not only preferred
     ///
@@ -548,12 +583,26 @@ impl AddressSpaceLayout {
     /// actually there fixes the class, because no fixed address is clear in
     /// every process (a JIT reserves where it likes).
     ///
-    /// # How the address is chosen
+    /// # What counts as occupied, and how the address is chosen
     ///
-    /// Downward from the band's current top, a page at a time: a mapped page
-    /// puts the top at that page, and another band puts it at that band's base.
-    /// Every page is asked about at most once, so the cost is the number of
-    /// pages between the preferred top and the place the stack lands. Downward,
+    /// The process's own account first: its
+    /// [`captured_ranges`](crate::ProcessTrait::captured_ranges) and its
+    /// modules' spans, **byte-exact**. A dump's captured range need not start
+    /// on a page, and one that starts and ends inside a page is invisible to a
+    /// question about the page's first byte — so the search steps the top
+    /// down to the range's start rounded down to a page, and the stack never
+    /// shares a page with it. These are walked as ranges, so a process with a
+    /// thousand sparse regions costs a thousand steps, not a step per page
+    /// between them (fix round 1: a page-by-page walk asked 4,259,840
+    /// questions to get past 128 regions one page each).
+    ///
+    /// Then `is_mapped`, a page at a time, over the one candidate the ranges
+    /// leave — for a process whose account is incomplete (the trait's default
+    /// `captured_ranges` is empty). Every page is asked about at most once, so
+    /// when the account is complete this costs one stack's worth of pages.
+    ///
+    /// Downward from the band's current top: a range or a mapped page puts the
+    /// top under it, and another band puts it at that band's base. Downward,
     /// because the preferred top is chosen clear of the image range (64-bit)
     /// or under `SharedUserData` (32-bit), and moving up would walk towards the
     /// thing it was chosen to avoid.
@@ -565,9 +614,30 @@ impl AddressSpaceLayout {
     /// the floor, never a stack mapped over something. The result goes through
     /// [`validate`](Self::validate) before it is returned.
     ///
-    /// A band nothing is mapped in comes back unchanged, which is the common
-    /// case and what makes this safe to call unconditionally.
-    pub(crate) fn with_stack_clear_of(mut self, is_mapped: impl Fn(u64) -> bool) -> Result<Self> {
+    /// A band nothing is in comes back unchanged, which is the common case and
+    /// what makes this safe to call unconditionally.
+    pub fn with_stack_placed(
+        self,
+        process: &dyn crate::ProcessTrait,
+        is_mapped: impl Fn(u64) -> bool,
+    ) -> Result<Self> {
+        let mut occupied = process.captured_ranges();
+        occupied.extend(process.list_modules().iter().map(|module| {
+            (
+                module.base_address,
+                module.base_address.saturating_add(module.size),
+            )
+        }));
+        self.with_stack_clear_of(&occupied, is_mapped)
+    }
+
+    /// [`with_stack_placed`](Self::with_stack_placed) over an explicit list of
+    /// occupied `(start, end)` ranges rather than a process's.
+    pub(crate) fn with_stack_clear_of(
+        mut self,
+        occupied: &[(u64, u64)],
+        is_mapped: impl Fn(u64) -> bool,
+    ) -> Result<Self> {
         let page = remu64::DEFAULT_PAGE_SIZE;
         let size = self.stack.size;
         let floor = self.stack_search_floor();
@@ -578,11 +648,28 @@ impl AddressSpaceLayout {
             .filter(|band| *band != self.stack)
             .collect();
 
+        // Sorted by start, with the furthest end reached by any range up to
+        // each index, so "does anything starting below `top` reach above
+        // `low`" is one binary search however the ranges nest or overlap.
+        let mut ranges: Vec<(u64, u64)> = occupied
+            .iter()
+            .copied()
+            .filter(|(start, end)| start < end)
+            .collect();
+        ranges.sort_unstable();
+        let reach: Vec<u64> = ranges
+            .iter()
+            .scan(0u64, |furthest, &(_, end)| {
+                *furthest = (*furthest).max(end);
+                Some(*furthest)
+            })
+            .collect();
+
         let mut top = preferred_top;
         loop {
             let Some(low) = top.checked_sub(size).filter(|low| *low >= floor) else {
                 bail!(
-                    "there is no room for the {} band ({size:#x} bytes) between the floor {floor:#x} and {preferred_top:#x}: every candidate below the preferred top overlaps memory the process already has mapped or another band",
+                    "there is no room for the {} band ({size:#x} bytes) between the floor {floor:#x} and {preferred_top:#x}: every candidate below the preferred top overlaps memory the process already has or another band",
                     self.stack.name
                 );
             };
@@ -593,6 +680,17 @@ impl AddressSpaceLayout {
                 .min()
             {
                 top = below;
+                continue;
+            }
+            // The last range starting below `top`. If anything up to it
+            // reaches above `low`, the candidate is taken; stepping under that
+            // range's start is always progress (it is below `top`), and never
+            // skips a legal candidate: any top above it still overlaps the
+            // range that reaches above `low`, since that range starts no
+            // higher.
+            let starting_below = ranges.partition_point(|&(start, _)| start < top);
+            if starting_below > 0 && reach[starting_below - 1] > low {
+                top = ranges[starting_below - 1].0 / page * page;
                 continue;
             }
             // Topmost mapped page in `[low, top)`, asked from the top down so
@@ -1219,7 +1317,7 @@ mod tests {
     #[test]
     fn a_stack_nothing_is_mapped_under_stays_where_it_was() {
         for layout in layouts() {
-            let placed = layout.with_stack_clear_of(|_| false).unwrap();
+            let placed = layout.with_stack_clear_of(&[], |_| false).unwrap();
             assert_eq!(placed, layout, "{:?}", layout.architecture());
         }
     }
@@ -1233,7 +1331,7 @@ mod tests {
         let layout = AddressSpaceLayout::for_architecture(ProcessArchitecture::X86).unwrap();
         let mapped = layout.stack().end() - remu64::DEFAULT_PAGE_SIZE;
         let placed = layout
-            .with_stack_clear_of(|address| address == mapped)
+            .with_stack_clear_of(&[], |address| address == mapped)
             .unwrap();
         assert_eq!(
             placed.stack().end(),
@@ -1260,7 +1358,7 @@ mod tests {
             layout.stack().end() + 0x10_0000,
         );
         let placed = layout
-            .with_stack_clear_of(|address| run.0 <= address && address < run.1)
+            .with_stack_clear_of(&[], |address| run.0 <= address && address < run.1)
             .unwrap();
         assert_eq!(placed.stack().end(), run.0);
     }
@@ -1278,7 +1376,7 @@ mod tests {
         );
         let asked = std::cell::RefCell::new(std::collections::HashSet::new());
         let placed = layout
-            .with_stack_clear_of(|address| {
+            .with_stack_clear_of(&[], |address| {
                 assert!(
                     asked.borrow_mut().insert(address),
                     "page {address:#x} was asked about twice"
@@ -1290,13 +1388,61 @@ mod tests {
         assert!(asked.borrow().len() as u64 <= (top - placed.stack().base) / page);
     }
 
+    /// Fix round 1: occupied ranges are byte-exact. One that starts and ends
+    /// inside a page puts the top at that page's start, and no page is asked
+    /// about until the ranges leave a candidate.
+    #[test]
+    fn a_range_inside_one_page_puts_the_stack_under_that_page() {
+        let layout = AddressSpaceLayout::for_architecture(ProcessArchitecture::X64).unwrap();
+        let page = layout.stack().base + layout.stack().size / 2;
+        let placed = layout
+            .with_stack_clear_of(&[(page + 0x800, page + 0xC00)], |_| false)
+            .unwrap();
+        assert_eq!(placed.stack().end(), page);
+    }
+
+    /// A range that starts low and reaches high — nested over, and listed
+    /// before, a small one near the top — is still stepped under: the search
+    /// asks whether *anything* starting below the top reaches into the
+    /// candidate, not only the last range to start.
+    #[test]
+    fn a_long_range_under_a_short_one_is_not_missed() {
+        let layout = AddressSpaceLayout::for_architecture(ProcessArchitecture::X64).unwrap();
+        let (base, top) = (layout.stack().base, layout.stack().end());
+        let long = (base - 0x4000_0000, top - 0x10_0000);
+        let short = (top - 0x20_0000, top - 0x1F_F000);
+        let asked = std::cell::Cell::new(0u64);
+        let placed = layout
+            .with_stack_clear_of(&[short, long], |_| {
+                asked.set(asked.get() + 1);
+                false
+            })
+            .unwrap();
+        assert_eq!(placed.stack().end(), long.0);
+        assert_eq!(
+            asked.get(),
+            layout.stack().size / remu64::DEFAULT_PAGE_SIZE,
+            "only the final candidate's pages are asked about"
+        );
+    }
+
+    /// `with_stack` refuses what `MemoryTrait::map` would assert on.
+    #[test]
+    fn a_stack_that_is_not_whole_pages_is_refused_when_it_is_sized() {
+        let layout = AddressSpaceLayout::for_architecture(ProcessArchitecture::X64).unwrap();
+        assert!(layout.with_stack(0x7000_0000_0000, 0x10_0000).is_ok());
+        assert!(layout.with_stack(0x7000_0000_0800, 0x10_0000).is_err());
+        assert!(layout.with_stack(0x7000_0000_0000, 0x10_0800).is_err());
+        assert!(layout.with_stack(0x7000_0000_0000, 0).is_err());
+    }
+
     /// A process that leaves no room is refused, naming the band and the
     /// floor, and not answered with a stack over somebody's memory.
     #[test]
     fn a_process_that_leaves_the_stack_no_room_is_refused_naming_the_floor() {
         let layout = AddressSpaceLayout::for_architecture(ProcessArchitecture::X86).unwrap();
         let error = layout
-            .with_stack_clear_of(|_| true)
+            .with_stack_clear_of(&[], |_| true)
             .expect_err("nothing is free, so there is nowhere to put the stack")
             .to_string();
         let floor = TYPICAL_IMAGE_BASE_32 + remu64::DEFAULT_PAGE_SIZE;

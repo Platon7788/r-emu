@@ -10,6 +10,43 @@ use remu64::{CowMemory, Engine, Register, hooks::NoHooks, memory::MemoryTrait as
 
 use crate::config::ConfigLoader;
 
+/// Map a read/write stack of `size` bytes for a trace over `process`, as
+/// close under `preferred_top` as the process's memory allows, and return the
+/// top it was actually mapped under.
+///
+/// The placement is `rdex`'s — [`rdex::AddressSpaceLayout::with_stack_placed`],
+/// the same search `rdex`'s executor runs — rather than a second opinion. It
+/// exists because this crate used to map its stack at `0x7fff_f000_0000`
+/// unconditionally, which is inside the range Windows loads 64-bit DLLs into:
+/// on the boot of 2026-09-23 `ntdll` sat there, and every dump that captured
+/// it failed to start with "Memory overlap with base" (wave 6 task BAND, fix
+/// round 1). A process that holds `preferred_top`'s band gets a stack moved
+/// down past what it holds; one that leaves no room is an error, never a
+/// stack mapped over a captured page.
+///
+/// # Errors
+///
+/// A `preferred_top` or `size` that is not whole pages, a band that lands on
+/// one of `rdex`'s other 64-bit bands, a process that leaves no room, or a
+/// map that fails.
+pub fn map_placed_stack<M: remu64::memory::MemoryTrait>(
+    engine: &mut Engine<CowMemory<M>>,
+    process: &dyn ProcessTrait,
+    preferred_top: u64,
+    size: u64,
+) -> Result<u64> {
+    let stack = rdex::AddressSpaceLayout::for_architecture(process.get_architecture())?
+        .with_stack(preferred_top, size)?
+        .with_stack_placed(process, |address| engine.memory.is_mapped(address))?
+        .stack();
+    engine.memory.map(
+        stack.base,
+        stack.size as usize,
+        remu64::memory::Permission::READ | remu64::memory::Permission::WRITE,
+    )?;
+    Ok(stack.end())
+}
+
 /// The [`VmSetupProvider`] the `remu64-tui` binary itself uses: run one
 /// function out of a minidump, described by a TOML file.
 ///
@@ -132,13 +169,13 @@ impl VmSetupProvider for MinidumpSetupProvider {
     ) -> Result<VmConfig<Self::Hooks>> {
         let config = &self.config_loader.config;
 
-        // Set up stack memory region
-        let stack_base = config.stack.base_address;
-        let stack_size = config.stack.size;
-        engine.memory.map(
-            stack_base - stack_size,
-            stack_size as usize,
-            remu64::memory::Permission::READ | remu64::memory::Permission::WRITE,
+        // The stack goes under the configured top if the dump leaves it free,
+        // and as close under it as the dump allows if not.
+        let stack_base = map_placed_stack(
+            engine,
+            &self.minidump_loader,
+            config.stack.base_address,
+            config.stack.size,
         )?;
 
         // Put RSP where a Microsoft x64 call site would have it. The
@@ -314,5 +351,60 @@ mod tests {
         let name = format_display_name("relative/dir/", 0x140001000);
         assert!(!name.is_empty());
         assert!(name.contains("0x140001000"), "{name}");
+    }
+
+    /// A process with nothing to say about itself but its architecture — the
+    /// memory it holds is the engine's, which is what `map_placed_stack` asks.
+    struct X64Only;
+
+    impl ProcessTrait for X64Only {
+        fn get_module_by_name(&self, _name: &str) -> Option<rdex::ModuleInfo> {
+            None
+        }
+        fn get_module_base_address(&self, _name: &str) -> Option<u64> {
+            None
+        }
+        fn list_modules(&self) -> Vec<rdex::ModuleInfo> {
+            Vec::new()
+        }
+        fn find_module_for_address(&self, _address: u64) -> Option<rdex::ModuleHit> {
+            None
+        }
+        fn create_memory(&self) -> Result<VmMemory> {
+            Ok(std::sync::Arc::new(remu64::OwnedMemory::new()))
+        }
+        fn get_teb_address(&self) -> Result<u64> {
+            Ok(0)
+        }
+        fn get_architecture(&self) -> rdex::ProcessArchitecture {
+            rdex::ProcessArchitecture::X64
+        }
+    }
+
+    /// Wave 6 task BAND, fix round 1: a dump that holds a page under the
+    /// configured stack top gets a stack moved down past it, not a startup
+    /// error and not a stack over its page; a dump that holds nothing there
+    /// gets the stack exactly where it was configured.
+    #[test]
+    fn the_stack_is_placed_past_what_the_dump_holds_under_the_configured_top() {
+        let stack = StackConfig::default();
+        let taken = stack.base_address - 0x8_0000;
+        let mut base = remu64::OwnedMemory::new();
+        base.map(taken, 0x1000, remu64::Permission::READ).unwrap();
+        let mut engine = Engine::new_memory(remu64::EngineMode::Mode64, CowMemory::new(base));
+        let top = map_placed_stack(&mut engine, &X64Only, stack.base_address, stack.size)
+            .expect("there is room under the dump's page");
+        assert_eq!(
+            top, taken,
+            "the stack must sit directly under the page the dump holds"
+        );
+        assert!(engine.memory.is_mapped(top - stack.size));
+
+        let mut engine = Engine::new_memory(
+            remu64::EngineMode::Mode64,
+            CowMemory::new(remu64::OwnedMemory::new()),
+        );
+        let top = map_placed_stack(&mut engine, &X64Only, stack.base_address, stack.size).unwrap();
+        assert_eq!(top, stack.base_address);
     }
 }

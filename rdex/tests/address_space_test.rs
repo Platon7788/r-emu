@@ -12,7 +12,7 @@ use anyhow::Result;
 use rdex::process_trait::{ModuleInfo, ProcessArchitecture, ProcessTrait, VmMemory};
 use rdex::{AddressSpaceLayout, FunctionExecutor, ThunkWidth, WindowsEnvironment};
 use remu64::Permission;
-use remu64::memory::{MemoryTrait as _, OwnedMemory};
+use remu64::memory::{MemoryTrait, OwnedMemory};
 
 /// A process source with nothing in it but an architecture and a TEB — the two
 /// things the layout and the engine mode are chosen from.
@@ -315,4 +315,187 @@ fn a_process_that_owns_the_default_stack_band_gets_a_stack_moved_clear_of_it() {
             "{architecture:?}: the environment's layout and the executor's disagree about the stack"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Wave 6 task BAND, fix round 1.
+// ---------------------------------------------------------------------------
+
+/// **Fix round 1, item 1's red.** The public way to build an environment for
+/// a process — the one the heap's and the trampolines' refusals send a caller
+/// to, and the one `ExecutionController::with_environment` takes — lays the
+/// stack out where the executor put it, not where the layout would have
+/// preferred it. Otherwise the `FS:[0]` chain is bounded by a band nothing is
+/// mapped in.
+#[test]
+fn an_environment_built_from_the_process_has_the_executors_stack() {
+    for architecture in [ProcessArchitecture::X64, ProcessArchitecture::X86] {
+        let default = AddressSpaceLayout::for_architecture(architecture)
+            .unwrap()
+            .stack();
+        let process = MappedProcess {
+            architecture,
+            mapped: vec![(default.base + default.size / 2, 0x1000)],
+        };
+        let executor = FunctionExecutor::new(&process).unwrap();
+        let environment = WindowsEnvironment::from_process(&process).unwrap();
+        assert_eq!(
+            environment.layout().stack(),
+            executor.vm_context.layout.stack(),
+            "{architecture:?}: WindowsEnvironment::from_process and FunctionExecutor::new disagree about where the stack is"
+        );
+        assert_ne!(
+            executor.vm_context.layout.stack(),
+            default,
+            "{architecture:?}: the stack did not move, so this case measured nothing"
+        );
+    }
+}
+
+/// Guest memory that answers **byte-exact** regions — a dump's shape, where a
+/// captured range need not start on a page — and counts how many times it
+/// was asked whether an address is mapped.
+struct ByteExactMemory {
+    regions: Vec<(u64, u64)>,
+    probes: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl MemoryTrait for ByteExactMemory {
+    fn find_region(&self, _addr: u64) -> Option<remu64::memory::MemoryRegionRef<'_>> {
+        None
+    }
+    fn find_region_mut(&mut self, _addr: u64) -> Option<remu64::memory::MemoryRegionMut<'_>> {
+        None
+    }
+    fn permissions(&self, addr: u64) -> remu64::Result<Permission> {
+        self.probes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let index = self.regions.partition_point(|&(start, _)| start <= addr);
+        if index > 0 && addr < self.regions[index - 1].1 {
+            Ok(Permission::READ)
+        } else {
+            Err(remu64::EmulatorError::UnmappedMemory {
+                address: addr,
+                size: 1,
+                kind: remu64::AccessKind::Read,
+            })
+        }
+    }
+    fn map(&mut self, _addr: u64, _size: usize, _perms: Permission) -> remu64::Result<()> {
+        Err(remu64::EmulatorError::InvalidArgument("read-only".into()))
+    }
+    fn unmap(&mut self, _addr: u64, _size: usize) -> remu64::Result<()> {
+        Err(remu64::EmulatorError::InvalidArgument("read-only".into()))
+    }
+    fn protect(&mut self, _addr: u64, _size: usize, _perms: Permission) -> remu64::Result<()> {
+        Err(remu64::EmulatorError::InvalidArgument("read-only".into()))
+    }
+}
+
+/// A 64-bit process over [`ByteExactMemory`] that reports its regions as its
+/// captured ranges, the way `MinidumpLoader` does.
+struct DumpShapedProcess {
+    regions: Vec<(u64, u64)>,
+    probes: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl ProcessTrait for DumpShapedProcess {
+    fn get_module_by_name(&self, _name: &str) -> Option<ModuleInfo> {
+        None
+    }
+    fn get_module_base_address(&self, _name: &str) -> Option<u64> {
+        None
+    }
+    fn list_modules(&self) -> Vec<ModuleInfo> {
+        Vec::new()
+    }
+    fn find_module_for_address(&self, _address: u64) -> Option<rdex::ModuleHit> {
+        None
+    }
+    fn create_memory(&self) -> Result<VmMemory> {
+        Ok(std::sync::Arc::new(ByteExactMemory {
+            regions: self.regions.clone(),
+            probes: std::sync::Arc::clone(&self.probes),
+        }))
+    }
+    fn get_teb_address(&self) -> Result<u64> {
+        Ok(
+            AddressSpaceLayout::for_architecture(ProcessArchitecture::X64)?
+                .teb()
+                .base,
+        )
+    }
+    fn captured_ranges(&self) -> Vec<(u64, u64)> {
+        self.regions.clone()
+    }
+    fn get_architecture(&self) -> ProcessArchitecture {
+        ProcessArchitecture::X64
+    }
+}
+
+/// **Fix round 1, items 3 and 4, the shadowing half.** A captured range that
+/// starts and ends inside one page is invisible to a probe of the page's
+/// first byte, and the stack used to be mapped straight over it — which in a
+/// copy-on-write overlay means the dump's bytes there read as the stack's
+/// from then on.
+#[test]
+fn a_captured_range_inside_one_page_is_not_shadowed_by_the_stack() {
+    let preferred = AddressSpaceLayout::for_architecture(ProcessArchitecture::X64)
+        .unwrap()
+        .stack();
+    let page = preferred.base + preferred.size / 2;
+    let region = (page + 0x800, page + 0xC00);
+    let process = DumpShapedProcess {
+        regions: vec![region],
+        probes: Default::default(),
+    };
+    let executor = FunctionExecutor::new(&process).unwrap();
+    let stack = executor.vm_context.layout.stack();
+    assert!(
+        stack.end() <= region.0 || region.1 <= stack.base,
+        "the stack {:#x}..{:#x} was mapped over the captured range {:#x}..{:#x}",
+        stack.base,
+        stack.end(),
+        region.0,
+        region.1
+    );
+}
+
+/// **Fix round 1, items 3 and 4, the cost half.** One captured page every
+/// 128 MiB for 16 GiB below the preferred top leaves no 256 MiB gap until
+/// the bottom of that run. Placing the stack is a walk over the 128 ranges,
+/// and asks the memory about no more pages than one stack's worth, where a
+/// page-by-page search asks about every page it walks past.
+#[test]
+fn placing_the_stack_past_many_sparse_regions_costs_regions_not_pages() {
+    let preferred = AddressSpaceLayout::for_architecture(ProcessArchitecture::X64)
+        .unwrap()
+        .stack();
+    let regions: Vec<(u64, u64)> = (1..=128u64)
+        .rev()
+        .map(|index| {
+            let start = preferred.end() - index * 0x0800_0000;
+            (start, start + 0x1000)
+        })
+        .collect();
+    let lowest = regions[0].0;
+    let probes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let process = DumpShapedProcess {
+        regions,
+        probes: std::sync::Arc::clone(&probes),
+    };
+    let context = rdex::VMContext::new(&process).unwrap();
+    let stack = context.layout.stack();
+    assert!(
+        stack.end() <= lowest,
+        "the stack {:#x}..{:#x} is not below the lowest region {lowest:#x}",
+        stack.base,
+        stack.end()
+    );
+    let asked = probes.load(std::sync::atomic::Ordering::Relaxed);
+    let one_stack = preferred.size / 0x1000;
+    assert!(
+        asked <= one_stack,
+        "placing the stack asked about {asked} pages; one stack is {one_stack}, so the search walked page by page past the regions it had been told about"
+    );
 }

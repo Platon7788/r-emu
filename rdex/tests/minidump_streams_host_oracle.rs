@@ -636,6 +636,14 @@ mod oracle {
     /// the host about a tree holding every earlier attempt's tables — so one
     /// root failure became up to eighteen, a different number each run. The
     /// normal path is [`delete`](Self::delete), which asserts the host agreed.
+    ///
+    /// **The unwind path is argued, not exercised.** With the tables' ranges
+    /// disjoint, no build fails on the hosts this has run on, so nothing in
+    /// this binary makes `Drop` delete a table; that it does is read off the
+    /// code above, not measured. Exercising it would need a build that is made
+    /// to panic after registering and a second one that observes the first
+    /// one's tables gone, which a `OnceLock` fixture shared by 28 tests does
+    /// not give a clean place for.
     struct RegisteredTables {
         /// The page both tables are registered over, and their base.
         page: u64,

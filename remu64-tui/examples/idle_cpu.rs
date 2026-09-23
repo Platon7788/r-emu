@@ -21,7 +21,15 @@ use remu64_tui::{TuiConfig, VmConfig, VmSetupProvider, run_tui};
 
 const BASE: u64 = 0x0001_4000_0000;
 const NOPS: usize = 0x1000;
-const STACK_TOP: u64 = 0x7fff_f000_0000;
+/// Where the stack goes: rdex's preferred 64-bit stack top, read from its
+/// layout rather than restated. This example's memory is one region of NOPs,
+/// so nothing can already be there; it was `0x7fff_f000_0000`, inside the
+/// range Windows loads DLLs into, until wave 6 task BAND.
+fn stack_top() -> u64 {
+    rdex::AddressSpaceLayout::for_architecture(rdex::ProcessArchitecture::X64)
+        .expect("the x64 layout is validated by rdex's own tests")
+        .stack_top()
+}
 const STACK_SIZE: u64 = 0x10000;
 const RETURN_SENTINEL: u64 = rdex::address_space::RETURN_SENTINEL_64;
 
@@ -100,11 +108,11 @@ impl VmSetupProvider for IdleProvider {
         engine: &mut Engine<CowMemory<Self::Memory>>,
     ) -> Result<VmConfig<Self::Hooks>> {
         engine.memory.map(
-            STACK_TOP - STACK_SIZE,
+            stack_top() - STACK_SIZE,
             STACK_SIZE as usize,
             Permission::READ | Permission::WRITE,
         )?;
-        let call_site = rdex::call_site_rsp(STACK_TOP, 0x1000);
+        let call_site = rdex::call_site_rsp(stack_top(), 0x1000);
         engine
             .memory
             .write(call_site - 8, &RETURN_SENTINEL.to_le_bytes())?;

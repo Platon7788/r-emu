@@ -26,7 +26,7 @@ mod tracer;
 mod ui;
 
 pub use config::{Config, ConfigLoader, StackConfig};
-pub use minidump_provider::MinidumpSetupProvider;
+pub use minidump_provider::{MinidumpSetupProvider, map_placed_stack};
 pub use protocol_server::ProtocolServer;
 pub use tracer::{InstructionAction, InstructionActions, TracerHook, TuiContext};
 

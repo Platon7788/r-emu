@@ -39,7 +39,8 @@ pub struct Config {
 /// Stack configuration options
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StackConfig {
-    /// Stack base address (hex string like "0x7fff_f000_0000")
+    /// Preferred stack top (hex string like "0x7000_0000_0000"); the stack is
+    /// placed as close under it as the dump allows, see `map_placed_stack`
     #[serde(default = "StackConfig::default_stack_base", with = "hex_string")]
     pub base_address: u64,
 
@@ -63,23 +64,26 @@ impl Default for StackConfig {
 }
 
 impl StackConfig {
-    /// The **top** of the synthetic stack — the stack grows down from here, and
-    /// the mapped range is `base_address - size .. base_address`.
+    /// The **preferred top** of the synthetic stack — the stack grows down
+    /// from here, and the mapped range is `base_address - size .. base_address`
+    /// when the dump leaves that range free.
     ///
-    /// The same address `rdex` uses, not a second opinion about it:
-    /// [`rdex::AddressSpaceLayout::stack_top`] for an x64 guest is
-    /// `0x0000_7FFF_F000_0000`, pinned by an assertion in
-    /// `rdex/tests/address_space_test.rs`. It is high and unrounded on purpose,
-    /// because the region mapped here is *fresh* and must not collide with
-    /// anything the dump already captured — an image, a heap, the dumped
-    /// thread's own stack. `engine.memory.map` fails loudly on an overlap
-    /// rather than silently sharing pages, so a collision is a startup error
-    /// and not a corrupted trace.
+    /// The same address `rdex` uses, read from it rather than restated:
+    /// [`rdex::AddressSpaceLayout::stack_top`] for an x64 guest, which is
+    /// `0x0000_7000_0000_0000` since wave 6 task BAND. It was
+    /// `0x7fff_f000_0000` until then — inside the range Windows loads 64-bit
+    /// DLLs into, where `ntdll` sat on the boot of 2026-09-23, so every dump
+    /// that captured it failed to start with "Memory overlap with base".
     ///
-    /// Not a `const` shared with `rdex` because it is a *default* here: the
-    /// field exists so a user whose dump does own that range can move it.
+    /// It is a *preference*, not a promise, whether it is this default or a
+    /// value from the config file: [`crate::map_placed_stack`] moves the stack
+    /// down past whatever the dump holds under it — an image, a heap, the
+    /// dumped thread's own stack — rather than mapping over it or refusing to
+    /// start. The field exists so a user can prefer somewhere else.
     fn default_stack_base() -> u64 {
-        0x7fff_f000_0000
+        rdex::AddressSpaceLayout::for_architecture(rdex::ProcessArchitecture::X64)
+            .expect("the x64 layout is validated by rdex's own tests")
+            .stack_top()
     }
 
     /// 1 MiB — what `CreateThread` reserves for a thread by default, so a
@@ -386,6 +390,27 @@ mod tests {
         assert_eq!(parse_hex("1000").unwrap(), 0x1000);
         assert_eq!(parse_hex("0x7fff_f000_0000").unwrap(), 0x7fff_f000_0000);
         assert_eq!(parse_hex("0x140001000").unwrap(), 0x140001000);
+    }
+
+    /// Wave 6 task BAND, fix round 1: the default stack top is `rdex`'s
+    /// preferred 64-bit stack top, not the `0x7fff_f000_0000` this crate used
+    /// to map at — which is inside the range Windows loads 64-bit DLLs into
+    /// (`0x7FF8_0000_0000..0x8000_0000_0000`), and held `ntdll` on the boot of
+    /// 2026-09-23.
+    #[test]
+    fn the_default_stack_top_is_rdexs_and_outside_the_dll_range() {
+        let rdex_top = rdex::AddressSpaceLayout::for_architecture(rdex::ProcessArchitecture::X64)
+            .unwrap()
+            .stack_top();
+        let top = StackConfig::default().base_address;
+        assert_eq!(
+            top, rdex_top,
+            "the TUI's default stack top is a second opinion about where rdex puts the stack"
+        );
+        assert!(
+            top <= 0x7FF6_0000_0000,
+            "the default stack top {top:#x} is inside the range Windows loads 64-bit images into"
+        );
     }
 
     #[test]

@@ -85,13 +85,11 @@ pub const DEFAULT_TRAMPOLINE_REGION_SIZE: usize =
 
 /// Where the trampoline page goes if the caller does not choose.
 ///
-/// Picked (when the stack [`FunctionExecutor`](crate::FunctionExecutor) maps for
-/// itself was above it, before wave 6 task BAND moved the stack below every
-/// band) to sit below that stack
-/// and clear of the heap region, while still looking like a
-/// user-mode address so guest code that sanity-checks a function pointer is
-/// satisfied. A real dump may already own this range, which is why
-/// [`Trampolines::install`] probes upwards rather than insisting.
+/// It sits above the heap region and looks like a user-mode address, so guest
+/// code that sanity-checks a function pointer is satisfied. It is inside the
+/// range Windows loads 64-bit DLLs into, and a real dump may already own it,
+/// which is why [`Trampolines::install`] probes upwards rather than insisting
+/// (placing it the way the stack is placed is H10 in `docs/plans/hardening.md`).
 pub const DEFAULT_TRAMPOLINE_BASE: u64 = 0x0000_7FFE_0000_0000;
 
 /// How many page-sized steps [`Trampolines::install`] will take looking for
