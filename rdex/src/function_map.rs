@@ -143,7 +143,12 @@
 //! that names exactly that address (an export, a Guard CF entry, a handler)
 //! names the function the entry is, so its evidence is **joined** to that
 //! function — as a table naming a chained fragment's first byte already is —
-//! and `PE0116` names it; the function keeps its own name.
+//! and so is any **name** that table gives the address: an export's name at
+//! the old begin is a name of the moved function, ranked exactly as the same
+//! export at the start would be (after the start's own names within that
+//! rank), so a function with no stronger name takes it and one with a
+//! stronger name keeps it as an alias. `PE0116` names each hit and what the
+//! function is then called.
 //!
 //! **Not measured:** a chained fragment whose own `BeginAddress` is in
 //! `int3` filler. The rule reads primaries only; such a fragment keeps its
@@ -1501,29 +1506,6 @@ impl FunctionMap {
                 .is_err()
         });
 
-        if !old_begin_hits.is_empty() {
-            const NAMED: usize = 8;
-            let sample = old_begin_hits
-                .iter()
-                .take(NAMED)
-                .map(|(begin, start, what)| format!("{begin:#x} ({what}) -> {start:#x}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let more = old_begin_hits.len().saturating_sub(NAMED);
-            b.diagnostics.push(Refusal::note(
-                "exception directory",
-                format!(
-                    "{} address(es) another table names are the BeginAddress of a .pdata entry whose start moved over int3 filler: each is joined to the function that entry is, with its evidence, and is not listed as a function of its own; the function keeps its own name, since the table's address is not its first instruction. {sample}{}",
-                    old_begin_hits.len(),
-                    if more > 0 {
-                        format!(", and {more} more")
-                    } else {
-                        String::new()
-                    }
-                ),
-                diagnostics::PDATA_BEGIN_IN_FILLER,
-            ));
-        }
         for (primary, evidence) in joined {
             if let Ok(index) = functions.binary_search_by_key(&primary, |f| f.start) {
                 functions[index].evidence.extend(evidence);
@@ -1543,16 +1525,32 @@ impl FunctionMap {
         // the start, in rank order; the first is the primary, the rest are
         // aliases.
         let mut ambiguous_vtable = 0usize;
+        // A moved start's old `BeginAddress` (task PAD fix round 2, item 3):
+        // a name a table gives that address is a name of this function,
+        // ranked exactly as the same table's name at the start would be, and
+        // after it within its rank. Its evidence is already joined above.
+        let old_begin_of: BTreeMap<u32, u32> = moved_begins
+            .iter()
+            .map(|(&begin, &start)| (start, begin))
+            .collect();
         for function in &mut functions {
             let start = function.start;
+            let keys: Vec<u32> = std::iter::once(start)
+                .chain(old_begin_of.get(&start).copied())
+                .collect();
             let mut names: Vec<(Name, NameSource)> = Vec::new();
-            if let Some(exported) = export_names.get(&start) {
-                // Highest ordinal first (the set is ordered by
-                // `Reverse(ordinal)`).
-                for (_, name) in exported {
+            let exported: Vec<&String> = keys
+                .iter()
+                .filter_map(|key| export_names.get(key))
+                .flat_map(|set| set.iter().map(|(_, name)| name))
+                .collect();
+            if !exported.is_empty() {
+                // Highest ordinal first at each address (the set is ordered
+                // by `Reverse(ordinal)`), the start's before the old begin's.
+                for name in exported {
                     names.push((Name::Exported(name.clone()), NameSource::ExportTable));
                 }
-            } else if let Some(&ordinal) = export_ordinals.get(&start) {
+            } else if let Some(&ordinal) = keys.iter().find_map(|key| export_ordinals.get(key)) {
                 names.push((Name::ExportedOrdinal(ordinal), NameSource::ExportTable));
             }
             if function
@@ -1574,22 +1572,28 @@ impl FunctionMap {
                     NameSource::EntryPoint,
                 ));
             }
-            if let Some(&index) = tls_index.get(&start) {
-                names.push((Name::TlsCallback { index }, NameSource::TlsDirectory));
+            for key in &keys {
+                if let Some(&index) = tls_index.get(key) {
+                    names.push((Name::TlsCallback { index }, NameSource::TlsDirectory));
+                }
             }
-            if let Some(import) = thunk_of.get(&start).and_then(|s| imports_by_slot.get(s)) {
-                names.push((
-                    Name::ImportThunk {
-                        library: import.library.clone(),
-                        name: import.name.clone(),
-                    },
-                    NameSource::ImportDirectory,
-                ));
+            for key in &keys {
+                if let Some(import) = thunk_of.get(key).and_then(|s| imports_by_slot.get(s)) {
+                    names.push((
+                        Name::ImportThunk {
+                            library: import.library.clone(),
+                            name: import.name.clone(),
+                        },
+                        NameSource::ImportDirectory,
+                    ));
+                }
             }
-            if let Some(claims) = vtable_claims.get(&start) {
-                match types.and_then(|t| vtable_name(t, claims, &mut b.work)) {
-                    Some(name) => names.push((name, NameSource::Rtti)),
-                    None => ambiguous_vtable += 1,
+            for key in &keys {
+                if let Some(claims) = vtable_claims.get(key) {
+                    match types.and_then(|t| vtable_name(t, claims, &mut b.work)) {
+                        Some(name) => names.push((name, NameSource::Rtti)),
+                        None => ambiguous_vtable += 1,
+                    }
                 }
             }
             let mut names = names.into_iter();
@@ -1599,6 +1603,40 @@ impl FunctionMap {
             function.name = name;
             function.source = source;
             function.aliases = names.collect();
+        }
+        if !old_begin_hits.is_empty() {
+            const NAMED: usize = 8;
+            let named_now = |start: u32| {
+                functions
+                    .binary_search_by_key(&start, |f| f.start)
+                    .ok()
+                    .map_or_else(String::new, |i| functions[i].name_at(base))
+            };
+            let sample = old_begin_hits
+                .iter()
+                .take(NAMED)
+                .map(|(begin, start, what)| {
+                    format!(
+                        "{begin:#x} ({what}) -> {start:#x} (now named {})",
+                        named_now(*start)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let more = old_begin_hits.len().saturating_sub(NAMED);
+            b.diagnostics.push(Refusal::note(
+                "exception directory",
+                format!(
+                    "{} address(es) another table names are the BeginAddress of a .pdata entry whose start moved over int3 filler: each is joined to the function that entry is and is not listed as a function of its own; its evidence joins that function, and a name the table gives it (an export's, the entry point's) is a name of that function, ranked as the same table's name at the start would be. Each hit below says what the function is now named. {sample}{}",
+                    old_begin_hits.len(),
+                    if more > 0 {
+                        format!(", and {more} more")
+                    } else {
+                        String::new()
+                    }
+                ),
+                diagnostics::PDATA_BEGIN_IN_FILLER,
+            ));
         }
         if ambiguous_vtable > 0 {
             b.diagnostics.push(Refusal::note(

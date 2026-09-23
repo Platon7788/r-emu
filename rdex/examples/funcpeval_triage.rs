@@ -770,10 +770,11 @@ fn filler_census(
     for (align, n) in aligned.iter().rev() {
         println!("{n:>8}  ... whose first non-0xcc byte is {align}-byte aligned");
     }
-    // The two questions the rule asks of an int3 begin (task PAD §7): does
-    // the run end on an address more aligned than the one it began at (the
-    // run is alignment filler), and does the entry hold anything but int3
-    // and nops (an entry of filler alone holds no code)?
+    // The two questions the rule asks of an int3 begin (task PAD §7, fix
+    // round 1 m5): does the run end on a 16-byte boundary more aligned than
+    // the address it began at (the run is alignment filler), and does the
+    // entry hold anything but int3 and nops (an entry of filler alone holds
+    // no code)?
     let more_aligned = int3_begins
         .iter()
         .filter(|&&(begin, run, _)| {
@@ -1553,6 +1554,11 @@ fn run() -> Result<(), String> {
             if bytes.get(at) == Some(&0xb8) && bytes.get(at + 5) == Some(&0xe9) {
                 tail_at_entry += 1;
             }
+            // As the oracle's `eh_handler_thunk_target` reads it (fix round
+            // 2, item 4): a pair that fails the checks is not the tail, and
+            // the scan goes on. The magic and code counts are of the first
+            // pair, as before.
+            let mut first = true;
             for probe in at..at + 0x40 {
                 let Some(window) = bytes.get(probe..probe + 10) else {
                     break;
@@ -1567,14 +1573,17 @@ fn run() -> Result<(), String> {
                     (EH_MAGIC_NUMBER1..=EH_MAGIC_NUMBER3).contains(&(m & 0x1FFF_FFFF))
                 });
                 let code = target.is_some_and(|t| image.is_code_rva(t));
-                with_magic += usize::from(magic);
-                to_code += usize::from(code);
+                if first {
+                    with_magic += usize::from(magic);
+                    to_code += usize::from(code);
+                    first = false;
+                }
                 if magic && code {
                     accepted += 1;
                     accepted_in_truth += usize::from(truth.starts.contains(rva));
                     accepted_targets.extend(target);
+                    break;
                 }
-                break;
             }
         }
         println!(

@@ -1403,8 +1403,9 @@ const PAD_BEGIN: u32 = 0x101c;
 const PAD_START: u32 = 0x1020;
 
 /// An image with that one entry, and — when `export_old_begin` — an export
-/// `Filler_Head` at the table's own `BeginAddress`, 0x101c.
-fn filler_fixture(export_old_begin: bool) -> Vec<u8> {
+/// `Filler_Head` at the table's own `BeginAddress`, 0x101c; when
+/// `entry_at_old_begin`, `AddressOfEntryPoint` is 0x101c too.
+fn filler_fixture_with(export_old_begin: bool, entry_at_old_begin: bool) -> Vec<u8> {
     let mut code = vec![0xCCu8; 0x100];
     code[(PAD_START - TEXT_RVA) as usize] = 0xC3;
     let mut rdata = vec![0u8; 0x10];
@@ -1429,7 +1430,14 @@ fn filler_fixture(export_old_begin: bool) -> Vec<u8> {
                 exports.directory_size,
             );
     }
+    if entry_at_old_begin {
+        fixture.entry_point = PAD_BEGIN;
+    }
     fixture.build()
+}
+
+fn filler_fixture(export_old_begin: bool) -> Vec<u8> {
+    filler_fixture_with(export_old_begin, false)
 }
 
 /// Fix round 1, I2: an address in the filler the start moved over is inside
@@ -1512,5 +1520,63 @@ fn a_table_naming_the_old_begin_joins_the_moved_function() {
             && e.message.contains("export")),
         "PE0116 says a table named the old begin and where it was joined: {}",
         map.diagnostics()
+    );
+}
+
+/// Fix round 2, item 3: a name a table gives the old `BeginAddress` is a
+/// name of the moved function, ranked as it would be at the start — an
+/// export's name, the strongest a table gives. Before, the export's
+/// evidence joined the function but its name was lost: the symbolizer
+/// answered `sub_…1020`.
+#[test]
+fn an_export_at_the_old_begin_names_the_moved_function() {
+    let file = filler_fixture(true);
+    let image = PeImage::load(&file).unwrap();
+    let map = FunctionMap::of(&image, None);
+    assert_eq!(
+        function(&map, PAD_START).name,
+        Name::Exported("Filler_Head".to_string()),
+        "{}",
+        map.diagnostics()
+    );
+    let (memory, mut symbolizer, base) = symbolize(&file);
+    let resolved = symbolizer
+        .resolve_address(&memory, base + u64::from(PAD_START))
+        .map(|r| (r.symbol.name.clone(), r.offset));
+    assert_eq!(
+        resolved,
+        Some((Some("Filler_Head".to_string()), 0)),
+        "the symbolizer resolves the moved function by the export's name"
+    );
+}
+
+/// Fix round 2, item 2: PE0116 says what happened to the function's name.
+/// With the entry point at the old begin, its evidence joins the moved
+/// function and names it (`DllEntryPoint`/`start`); the note said "the
+/// function keeps its own name", which was false.
+#[test]
+fn the_note_on_a_table_at_the_old_begin_says_what_the_function_is_named() {
+    let file = filler_fixture_with(false, true);
+    let image = PeImage::load(&file).unwrap();
+    let map = FunctionMap::of(&image, None);
+    let moved = function(&map, PAD_START);
+    let name = map.name_of(moved);
+    assert_ne!(
+        moved.name,
+        Name::Synthetic,
+        "the entry point names the moved function"
+    );
+    let note = map.diagnostics().by_code("PE0116");
+    let joined = note
+        .iter()
+        .find(|e| e.message.contains("0x101c") && e.message.contains("entry point"))
+        .unwrap_or_else(|| panic!("a note names the hit: {}", map.diagnostics()));
+    assert!(
+        joined
+            .message
+            .contains(&format!("0x1020 (now named {name})"))
+            && !joined.message.contains("keeps its own name"),
+        "the note says the function is now named {name}: {}",
+        joined.message
     );
 }

@@ -3588,10 +3588,13 @@ fn the_eh_handler_thunk_class_is_read_from_the_bytes() {
     );
 }
 
-/// Task PAD, D2: the class's ratchet is **derived from the rule** rather than
-/// fitted to two images. Every member jumps to a C++ frame handler, and an
-/// image links one — so two distinct jump targets among one image's thunks
-/// is red, whatever the count of thunks.
+/// Task PAD, D2: [`EH_THUNK_HANDLERS_CAP`] — two distinct jump targets among
+/// one image's `__ehhandler$` thunks are red, whatever the count of thunks.
+/// The expectation is one C++ frame handler per image, a hypothesis with one
+/// data point: **measured 1 on Chromium x86 alone**. **This fixture is the
+/// only thing that holds it**; on the gate's own store the check is vacuous
+/// (only `wntdll.pdb`, no member of the class) until task T9 restores the
+/// held-out SysWOW64 PDBs.
 #[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
 #[test]
 fn an_image_whose_eh_thunks_jump_to_two_handlers_is_red() {
