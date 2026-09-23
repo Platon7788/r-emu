@@ -10,7 +10,6 @@ license.workspace = true
 remu64 = { version = "0.1.0", path = "../remu64" }
 minidump = "0.27"
 anyhow = "1.0"
-memmap2 = "0.9"
 iced-x86 = "1.21"
 # The `rdex` command-line binary (`src/main.rs`) and the `handler_trace`
 # example parse their arguments with this, and nothing in the library does.
@@ -110,6 +109,11 @@ parallel = ["dep:rayon"]
 serde = ["dep:serde"]
 
 [dev-dependencies]
+# `tests/minidump_context_test.rs` names `minidump::Minidump<'static, memmap2::Mmap>`;
+# nothing in `src` names the crate, since the library reaches the mapping through
+# `minidump::MmapMinidump`. Moved here from `[dependencies]` by task DEPS
+# (2026-09-23). The graph does not change: `minidump` depends on `memmap2` itself.
+memmap2 = "0.9"
 # The Win64 ABI test hand-assembles the callee it calls. Same crate rdex
 # already decodes with, so this adds a feature rather than a dependency.
 iced-x86 = { version = "1.21", features = ["code_asm"] }
