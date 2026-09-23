@@ -138,6 +138,11 @@ fn the_join_oracle_needs_a_windows_x86_64_host() {
     );
 }
 
+/// Running a child with a deadline, named on failure — the 32-bit dump
+/// writer below goes through it (G1 fix round 1, M8).
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod child_run;
+
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod join {
     /// Nothing reads this. It is what ties this module's `#[cfg]` to the
@@ -485,18 +490,35 @@ mod join {
         // 32-bit view of a WoW64 process. `MinidumpLoader::load` refuses the
         // 64-bit view of one by name, which is X7's decision and not this
         // file's to work around.
-        let output = Command::new(&exe)
+        //
+        // With a deadline (G1 fix round 1, M8): the writer takes the
+        // machine-wide dump-writer mutex, which may wait up to its own 300 s
+        // and fail by name, and then writes; 600 s is that plus the write,
+        // and past it the writer is killed and named rather than waited for.
+        let mut writer = Command::new(&exe);
+        writer
             .arg("--dump")
             .arg(pid.to_string())
             .arg(&dump)
-            .arg(MINIDUMP_WITH_FULL_MEMORY.to_string())
-            .output()
-            .map_err(|error| format!("the 32-bit dump writer could not be started: {error}"))?;
+            .arg(MINIDUMP_WITH_FULL_MEMORY.to_string());
+        let output = match super::child_run::run(
+            writer,
+            "the 32-bit dump writer (join32.exe --dump)",
+            std::time::Duration::from_secs(600),
+            std::time::Duration::from_secs(60),
+        ) {
+            super::child_run::Outcome::Finished(output) => output,
+            super::child_run::Outcome::TimedOut { report, .. }
+            | super::child_run::Outcome::WaitFailed { report, .. } => return Err(report),
+            super::child_run::Outcome::NotStarted(why) => return Err(why),
+        };
+        if let Some(text) = output.pipes_left_open {
+            return Err(text);
+        }
         if !output.status.success() {
             return Err(format!(
                 "the 32-bit writer failed: {}{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
+                output.stdout, output.stderr
             ));
         }
         // A dump written short — because the volume filled up, say — is a

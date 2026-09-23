@@ -79,11 +79,14 @@
 //!   `GetThreadTimes` quartet read before and after the dump, and the
 //!   process affinity mask. The dump's entry for this thread has that start
 //!   address, that creation time exactly, a zero exit time, kernel and user
-//!   times between the two host reads, and that affinity. No thread carries
-//!   `MINIDUMP_THREAD_INFO_WRITING_THREAD`: since wave 6 task G1 the dump is
-//!   written by a helper process (`dump_fixture::write_self` says why), so
-//!   the thread that called `MiniDumpWriteDump` is not in it. Until then
-//!   this thread was that thread and carried the flag.
+//!   times between the two host reads, and that affinity. No thread in that
+//!   dump carries `MINIDUMP_THREAD_INFO_WRITING_THREAD`: since wave 6 task G1
+//!   it is written by a helper process (`dump_fixture::write_self` says why),
+//!   so the thread that called `MiniDumpWriteDump` is not in it. The flag is
+//!   compared on the dump whose writer *is* in it — the helper's dump of
+//!   itself (`dump_fixture::write_helper_self_dump`): exactly one thread
+//!   carries it, and it is the thread id the helper reported as its writer
+//!   (G1 fix round 1; before G1 this thread was the writer and carried it).
 //! - **System memory info (21).** The basic block against `GetSystemInfo`
 //!   (page size, allocation granularity, the user-mode address range, the
 //!   processor count and mask) and `GlobalMemoryStatusEx` (physical pages
@@ -169,7 +172,7 @@ mod oracle {
     use super::REQUIRE_MINIDUMP_STREAMS_ORACLE;
     use super::dump_fixture::{
         self, Handle, MINIDUMP_NORMAL, MINIDUMP_WITH_THREAD_INFO, MINIDUMP_WITH_UNLOADED_MODULES,
-        wide, write_dump, write_dump_with_user_streams,
+        wide, write_dump, write_dump_with_user_streams, write_helper_self_dump,
     };
 
     // =======================================================================
@@ -447,7 +450,13 @@ mod oracle {
         /// A second dump, `MiniDumpNormal` alone, for the measurement of which
         /// flag produces stream 17.
         normal_dump: PathBuf,
-        /// The thread that named itself and wrote the dump.
+        /// The dump helper's dump of **itself**, `MiniDumpWithThreadInfo`: the
+        /// one dump here whose writing thread is in it (fix round 1, #2).
+        helper_dump: PathBuf,
+        /// The helper thread that called `MiniDumpWriteDump` for
+        /// [`Fixture::helper_dump`], by its own `GetCurrentThreadId`.
+        helper_writer: u32,
+        /// The thread that named itself and asked for the dump.
         thread_id: u32,
         /// What `GetThreadDescription` handed back after `SetThreadDescription`;
         /// `None` when the host has neither export.
@@ -554,10 +563,17 @@ mod oracle {
             write_dump(&normal_dump, MINIDUMP_NORMAL, Vec::new());
             // Both dumps hold the tables; nothing else in this binary should.
             tables.delete();
+            // And the helper's dump of itself, whose writer is in it, for the
+            // WRITING_THREAD flag the two dumps above cannot carry.
+            let helper_dump = directory.join("helper-self.dmp");
+            let helper_writer =
+                write_helper_self_dump(&helper_dump, MINIDUMP_NORMAL | MINIDUMP_WITH_THREAD_INFO);
 
             Fixture {
                 dump,
                 normal_dump,
+                helper_dump,
+                helper_writer,
                 thread_id,
                 thread_description,
                 unloaded_base,
@@ -1546,6 +1562,57 @@ mod oracle {
             user_after,
             ours.affinity,
             ours.dump_flags
+        );
+    }
+
+    /// `MINIDUMP_THREAD_INFO_WRITING_THREAD` is decoded from real host data:
+    /// in the dump helper's dump of itself, the thread the helper reported as
+    /// the one that called `MiniDumpWriteDump` — by its own
+    /// `GetCurrentThreadId` — carries the flag, and no other thread does
+    /// (G1 fix round 1, #2: the self-dumps above are written from another
+    /// process, so their writer is not in them and "no thread carries it"
+    /// alone would pass a loader that decoded no flag at all).
+    #[test]
+    fn the_writing_thread_carries_its_flag_in_a_dump_its_writer_is_in() {
+        let fixture = fixture();
+        let loader = MinidumpLoader::load(&fixture.helper_dump)
+            .expect("the dump helper's dump of itself loads");
+        let infos = loader.thread_info();
+        assert!(
+            !infos.is_empty(),
+            "the helper's dump was written with MiniDumpWithThreadInfo but carries no thread info"
+        );
+        let writer = infos
+            .iter()
+            .find(|info| info.thread_id == fixture.helper_writer)
+            .unwrap_or_else(|| {
+                panic!(
+                    "the helper's writing thread {:#x} is not in its own dump's thread info: {infos:#x?}",
+                    fixture.helper_writer
+                )
+            });
+        assert_ne!(
+            writer.dump_flags & THREAD_INFO_WRITING_THREAD,
+            0,
+            "thread {:#x} called MiniDumpWriteDump and its DumpFlags {:#x} lack MINIDUMP_THREAD_INFO_WRITING_THREAD",
+            fixture.helper_writer,
+            writer.dump_flags
+        );
+        let writers: Vec<_> = infos
+            .iter()
+            .filter(|info| info.dump_flags & THREAD_INFO_WRITING_THREAD != 0)
+            .map(|info| info.thread_id)
+            .collect();
+        assert_eq!(
+            writers,
+            vec![fixture.helper_writer],
+            "exactly one thread wrote the dump"
+        );
+        eprintln!(
+            "minidump streams oracle (writing thread): {} threads in the helper's dump of itself; the writer {:#x} carries flags {:#x}",
+            infos.len(),
+            fixture.helper_writer,
+            writer.dump_flags
         );
     }
 

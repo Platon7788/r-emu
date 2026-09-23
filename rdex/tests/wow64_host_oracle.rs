@@ -88,6 +88,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// call, and the one self-dump below is a plain `write_dump`.
 mod dump_fixture;
 
+/// Running a child with a deadline, named on failure — the 32-bit dump
+/// writer goes through it (G1 fix round 1, M8).
+mod child_run;
+
 /// How many cases have skipped. Nothing reads it at runtime; it exists so a
 /// skip is *countable* rather than only an `eprintln!` that `cargo test`
 /// swallows.
@@ -675,18 +679,35 @@ mod oracle {
         };
 
         // The 32-bit view, written by the probe's own (SysWOW64) dbghelp.
-        let output = Command::new(&probe)
+        // With a deadline (G1 fix round 1, M8): the probe takes the
+        // machine-wide dump-writer mutex, which may wait up to its own
+        // `TIMEOUT` and fail by name, and then writes; past that plus
+        // `HELPER_TIMEOUT` for the write, it is killed and named rather than
+        // waited for.
+        let mut writer = Command::new(&probe);
+        writer
             .arg("--dump")
             .arg(pid.to_string())
             .arg(&dump32)
-            .arg(MINIDUMP_NORMAL.to_string())
-            .output()
-            .map_err(|error| format!("the 32-bit dump writer could not be started: {error}"))?;
+            .arg(MINIDUMP_NORMAL.to_string());
+        let output = match crate::child_run::run(
+            writer,
+            "the 32-bit dump writer (probe32.exe --dump)",
+            dump_fixture::writer_mutex::WRITER_WORST_CASE,
+            std::time::Duration::from_secs(60),
+        ) {
+            crate::child_run::Outcome::Finished(output) => output,
+            crate::child_run::Outcome::TimedOut { report, .. }
+            | crate::child_run::Outcome::WaitFailed { report, .. } => return Err(report),
+            crate::child_run::Outcome::NotStarted(why) => return Err(why),
+        };
+        if let Some(text) = output.pipes_left_open {
+            return Err(text);
+        }
         if !output.status.success() {
             return Err(format!(
                 "the 32-bit writer failed: {}{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
+                output.stdout, output.stderr
             ));
         }
         check_dump_size(&dump32)?;

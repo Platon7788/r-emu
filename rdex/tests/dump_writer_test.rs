@@ -1,5 +1,5 @@
 //! The dump writer cannot hang a test binary, and cannot hang the gate
-//! (wave 6 task G1). Three claims, each across real processes:
+//! (wave 6 task G1). Four claims, each across real processes:
 //!
 //! 1. **A self-dump finishes while other threads load and unload DLLs.**
 //!    Until G1 a test binary dumped itself, and the writer loads DLLs while
@@ -18,6 +18,9 @@
 //! 3. **An abandoned mutex is recognised and reported.** A child takes a
 //!    private mutex of the same kind and exits holding it; this process then
 //!    takes it and must be told it was abandoned, with the dead child's pid.
+//! 4. **A helper stalled inside `MiniDumpWriteDump` is ended by its own
+//!    watchdog** while this process — the one being dumped, deadline and all
+//!    — is suspended, and the failure says so (G1 fix round 1).
 //!
 //! # Host requirements
 //!
@@ -74,8 +77,14 @@ mod host {
 
     fn finished(outcome: child_run::Outcome, what: &str) -> child_run::Finished {
         match outcome {
-            child_run::Outcome::Finished(done) => done,
-            child_run::Outcome::TimedOut { report, .. } => panic!("{what}: {report}"),
+            child_run::Outcome::Finished(done) => {
+                if let Some(text) = &done.pipes_left_open {
+                    panic!("{what}: {text}");
+                }
+                done
+            }
+            child_run::Outcome::TimedOut { report, .. }
+            | child_run::Outcome::WaitFailed { report, .. } => panic!("{what}: {report}"),
             child_run::Outcome::NotStarted(why) => panic!("{what}: {why}"),
         }
     }
@@ -146,6 +155,9 @@ mod host {
     }
 
     fn loader_stress() {
+        // The one binary that churns the loader on purpose while it dumps:
+        // its retried writes are counted and printed, not a failure.
+        dump_fixture::tolerate_writer_retries();
         let stop = Arc::new(AtomicBool::new(false));
         let loads = Arc::new(AtomicUsize::new(0));
         let threads: Vec<_> = STRESS_DLLS
@@ -184,10 +196,62 @@ mod host {
         }
         let _ = std::fs::remove_file(&path);
         println!(
-            "LOADER-STRESS: {STRESS_DUMPS} dumps while {} threads made {} loads and unloads",
+            "LOADER-STRESS: {STRESS_DUMPS} dumps while {} threads made {} loads and unloads; {} write(s) retried",
             STRESS_DLLS.len(),
-            loads.load(Ordering::Relaxed)
+            loads.load(Ordering::Relaxed),
+            dump_fixture::writer_retries()
         );
+    }
+
+    // =======================================================================
+    // 4. A writer stalled inside MiniDumpWriteDump is ended by name
+    // =======================================================================
+
+    /// The stalled helper's watchdog, and how long it would otherwise stall.
+    const STALL_WATCHDOG: Duration = Duration::from_secs(5);
+    const STALL: Duration = Duration::from_secs(60);
+
+    /// **A helper stuck inside the write is ended by its own watchdog, by
+    /// name** (G1 fix round 1, #1). Run in this process directly, not in a
+    /// child, because the claim is about the process being dumped: while the
+    /// helper is inside `MiniDumpWriteDump` every thread here is suspended,
+    /// the one waiting for the helper included, so no deadline kept here can
+    /// fire. The helper sleeps 60 s in its first memory callback; its
+    /// watchdog, told 5 s, must end it, which resumes this process, and the
+    /// failure must name the watchdog — well before the 60 s the stall would
+    /// otherwise take. The parent's own deadline is 120 s and plays no part.
+    #[test]
+    fn a_helper_stalled_inside_the_write_is_ended_by_its_watchdog() {
+        if dump_fixture::skip_unless_windows_x64(REQUIRE_MINIDUMP_ORACLE) {
+            return;
+        }
+        let directory = dump_fixture::dump_directory("rdex-dump-writer-test-");
+        let path = directory.join(format!("stalled-{}.dmp", std::process::id()));
+        let started = std::time::Instant::now();
+        let outcome = dump_fixture::write_dump_stalled(
+            &path,
+            STALL_WATCHDOG,
+            STALL,
+            Duration::from_secs(120),
+        );
+        let took = started.elapsed();
+        let _ = std::fs::remove_file(&path);
+        let message = match outcome {
+            Ok(()) => panic!(
+                "a helper told to stall {STALL:?} inside MiniDumpWriteDump with a {STALL_WATCHDOG:?} watchdog finished the dump after {took:?}: the watchdog did not fire"
+            ),
+            Err(message) => message,
+        };
+        assert!(
+            message.contains("its own watchdog ended it inside MiniDumpWriteDump")
+                && message.contains("MiniDumpWriteDump did not return within 5 s"),
+            "the failure must name the helper's watchdog: {message}"
+        );
+        assert!(
+            took < STALL / 2,
+            "the watchdog ended the helper only after {took:?}, near the {STALL:?} stall itself"
+        );
+        eprintln!("dump writer test: stalled helper ended after {took:.1?}: {message}");
     }
 
     // =======================================================================

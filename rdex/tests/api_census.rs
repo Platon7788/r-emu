@@ -543,17 +543,40 @@ mod child_run;
 /// How long one re-run sibling binary may take before it is killed and the
 /// census fails naming it (wave 6 task G1).
 ///
-/// **900 s, from a measurement and two deadlines it must sit above.**
-/// Measured 2026-09-23 on this host under `cargo test -p rdex` with every
-/// strict variable set: the slowest three children were `win32_abi_oracle`
-/// 46.2 s, `clr_metadata_host_oracle` 41.4 s and `pe_resources_host_oracle`
-/// 37.0 s (the census prints the current three on every run). A dump oracle
-/// can also legitimately wait up to `writer_mutex::TIMEOUT` (300 s) for
-/// another lane's dump and then fail *by name*, and give a dump helper up to
-/// `dump_fixture::HELPER_TIMEOUT` (300 s); the census must not kill it first
-/// and turn that named failure into its own. 46 + 300 + 300 is under 900
-/// with the remainder as a margin for a loaded host.
+/// **900 s, from a measurement and one writer's worst case it must sit
+/// above.** Measured 2026-09-23 on this host under `cargo test -p rdex` with
+/// every strict variable set: the slowest three children were
+/// `win32_abi_oracle` 46.2 s, `clr_metadata_host_oracle` 41.4 s and
+/// `pe_resources_host_oracle` 37.0 s (the census prints the current three on
+/// every run). A dump oracle's writer can also legitimately spend up to
+/// [`writer_mutex::WRITER_WORST_CASE`] — both locks within `TIMEOUT` of its
+/// start, then its helper within `HELPER_TIMEOUT` — and then fail *by name*;
+/// the census must not kill it first and turn that named failure into its
+/// own. That is not left to arithmetic in a comment (G1 fix round 1, #3):
+/// the `const` assertion below fails the build if the sum plus
+/// [`CHILD_MARGIN`] outgrows this.
+///
+/// What it does not bound: a binary with k writers that *each* meet a full
+/// wait. Each is named when its own deadline passes; k of them in a row can
+/// exceed this, and the census then names the binary instead.
 const CHILD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(900);
+
+/// What a child needs besides one writer's worst case: its slowest measured
+/// run (46.2 s), rounded up, with room for a loaded host.
+const CHILD_MARGIN: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// The machine-wide dump-writer mutex's constants, shared by path with
+/// `dump_fixture` so this file's deadline is checked against the same
+/// numbers the writers use.
+#[cfg(windows)]
+#[path = "dump_fixture/writer_mutex.rs"]
+mod writer_mutex;
+
+#[cfg(windows)]
+const _: () = assert!(
+    CHILD_TIMEOUT.as_secs() >= writer_mutex::WRITER_WORST_CASE.as_secs() + CHILD_MARGIN.as_secs(),
+    "CHILD_TIMEOUT must sit above one dump writer's worst case plus CHILD_MARGIN, or the census kills a child before the child's own named failure"
+);
 
 /// How often a child still running says so on the census's stderr: the
 /// gate's log shows which binary is slow, and its last line, while it runs.
@@ -589,9 +612,16 @@ struct Called {
     stale: Vec<String>,
     /// Binaries that produced no libtest result line, so they did not run.
     silent: Vec<String>,
-    /// Children killed at [`CHILD_TIMEOUT`], each as the full failure text
-    /// `child_run` wrote: the binary, the time, its last lines. Must be empty.
-    timed_out: Vec<String>,
+    /// Children that did not end cleanly, each as the full failure text
+    /// `child_run` wrote, naming the binary: killed at [`CHILD_TIMEOUT`] (the
+    /// time and its last lines), killed because it could not be waited for,
+    /// or exited with its pipes still held by something it started. Must be
+    /// empty.
+    ended_badly: Vec<String>,
+    /// Children the host would not put in a kill-on-close job, with the
+    /// reason. Under [`REQUIRE_API_CENSUS`] this must be empty (G1 fix round
+    /// 1, #4): without the job, "no child outlives the census" is a hope.
+    no_job: Vec<String>,
     /// The three slowest children and how long each took — printed, so the
     /// margin under [`CHILD_TIMEOUT`] is a number in the log, not a guess.
     slowest: Vec<(std::time::Duration, String)>,
@@ -610,7 +640,8 @@ fn api_census() -> &'static Called {
         let stale = stale_sibling_binaries(&found);
 
         let mut silent = Vec::new();
-        let mut timed_out = Vec::new();
+        let mut ended_badly = Vec::new();
+        let mut no_job = Vec::new();
         let mut elapsed: Vec<(std::time::Duration, String)> = Vec::new();
         let mut by_api: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut by_test: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -632,6 +663,13 @@ fn api_census() -> &'static Called {
             match child_run::run(command, stem, CHILD_TIMEOUT, CHILD_HEARTBEAT) {
                 child_run::Outcome::Finished(out) => {
                     elapsed.push((out.elapsed, stem.clone()));
+                    if let Some(why) = out.job_refused {
+                        no_job.push(format!("{stem}: {why}"));
+                    }
+                    if let Some(text) = out.pipes_left_open {
+                        report(&format!("\napi_census: {text}\n"));
+                        ended_badly.push(text);
+                    }
                     match tests_in_summary(&out.stdout).or_else(|| tests_in_summary(&out.stderr)) {
                         Some(n) => {
                             tests_run.insert(stem.clone(), n);
@@ -639,11 +677,24 @@ fn api_census() -> &'static Called {
                         None => silent.push(stem.clone()),
                     }
                 }
-                child_run::Outcome::TimedOut { report: text, .. } => {
+                child_run::Outcome::TimedOut {
+                    report: text,
+                    job_refused,
+                    ..
+                } => {
+                    if let Some(why) = job_refused {
+                        no_job.push(format!("{stem}: {why}"));
+                    }
                     report(&format!("\napi_census: {text}\n"));
-                    timed_out.push(text);
+                    ended_badly.push(text);
                 }
-                child_run::Outcome::NotStarted(_) => silent.push(stem.clone()),
+                child_run::Outcome::WaitFailed { report: text, .. } => {
+                    report(&format!("\napi_census: {text}\n"));
+                    ended_badly.push(text);
+                }
+                // The reason is kept (fix round 1, M2): "did not run" and
+                // "could not be started, because …" are different findings.
+                child_run::Outcome::NotStarted(why) => silent.push(format!("{stem} ({why})")),
             }
             let mine = census_rows(&std::fs::read_to_string(&path).unwrap_or_default());
             let _ = std::fs::remove_file(&path);
@@ -668,7 +719,8 @@ fn api_census() -> &'static Called {
             missing,
             stale,
             silent,
-            timed_out,
+            ended_badly,
+            no_job,
             slowest: {
                 elapsed.sort();
                 elapsed.into_iter().rev().take(3).collect()
@@ -1397,11 +1449,17 @@ fn the_population_nothing_calls() {
             .join(", ")
     ));
     assert!(
-        called.timed_out.is_empty(),
-        "{} sibling test binaries did not finish within {} s and were killed, so what they would have called is unmeasured:\n{}",
-        called.timed_out.len(),
+        called.ended_badly.is_empty(),
+        "{} sibling test binaries did not end cleanly (a limit of {} s each), so what they would have called is unmeasured:\n{}",
+        called.ended_badly.len(),
         CHILD_TIMEOUT.as_secs(),
-        called.timed_out.join("\n")
+        called.ended_badly.join("\n")
+    );
+    assert!(
+        !strict || called.no_job.is_empty(),
+        "{REQUIRE_API_CENSUS} is set, and {} sibling test binaries could not be put in a kill-on-close job, so what they started was not guaranteed to die with them: {:?}",
+        called.no_job.len(),
+        called.no_job
     );
     assert!(
         called.silent.is_empty(),
@@ -1737,8 +1795,13 @@ fn a_child_that_outlives_its_deadline_is_killed_and_named() {
             last_lines,
             pid,
             report,
+            job_refused,
         } => {
             assert_eq!(name, "the sleeper");
+            assert_eq!(
+                job_refused, None,
+                "the sleeper was not put in a kill-on-close job, so this test cannot show that nothing it started survives"
+            );
             (elapsed, last_lines, pid, report)
         }
         other => panic!("a child sleeping 120 s against a 3 s deadline came back as {other:?}"),
