@@ -19,12 +19,15 @@ iced-x86 = { version = "1.21.0", features = ["code_asm"] }
 # `tests/memory_model_test.rs` runs the memory model against a reference model.
 # `default-features = false` drops `fork` and `timeout`, which exist to isolate
 # a test that may abort the process; nothing here can, and dropping them keeps
-# `rusty-fork` and `wait-timeout` out of the dev tree. `bit-set` is kept because
-# the shrinker uses it, and shrinking is the whole point.
-proptest = { version = "1.11", default-features = false, features = [
-    "std",
-    "bit-set",
-] }
+# `rusty-fork` and `wait-timeout` out of the dev tree. `bit-set` is dropped too
+# (task DEPS, 2026-09-23). This comment used to say the shrinker needs it, and it
+# does not. The feature only chooses how proptest's internal `VarBitSet` stores
+# its bits: a `bit_set::BitSet` with it, a `Vec<bool>` without
+# (`proptest-1.11.0/src/bits.rs`, `mod varsize`). Collection and subsequence
+# shrinking run either way and visit indices in the same order, and nothing
+# here names `proptest::bits`. Dropping it removes bit-set 0.8 and a second
+# bit-vec (0.8, beside this crate's 0.10) from the dev build.
+proptest = { version = "1.11", default-features = false, features = ["std"] }
 # The benchmark harness. `default-features = false` drops `plotters` and
 # `rayon`: the first draws HTML reports nobody reads from a terminal, the second
 # parallelises criterion's own analysis of a run that takes seconds. Both are

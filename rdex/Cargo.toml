@@ -122,10 +122,8 @@ iced-x86 = { version = "1.21", features = ["code_asm"] }
 # and structured mutations of real fixtures. Same crate and the same feature
 # choice as `remu64`'s memory-model test: `fork` and `timeout` dropped, since
 # a parser that aborts the process is the finding, not something to survive.
-proptest = { version = "1.11", default-features = false, features = [
-    "std",
-    "bit-set",
-] }
+# `bit-set` is left out for the reason `remu64/Cargo.toml` gives (task DEPS).
+proptest = { version = "1.11", default-features = false, features = ["std"] }
 # Wave 6 (D2): `tests/cxx_fixture/` compiles checked-in C/C++ sources at test
 # time with the host's own `cl.exe` (x64 and x86) and clang, and `cc` is how a
 # Rust program finds an installed MSVC without anyone having run `vcvars` —
