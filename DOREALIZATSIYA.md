@@ -18,7 +18,7 @@
 | [`docs/ROADMAP.md`](docs/ROADMAP.md) | детали по ISA и производительности; **не** порядок работ |
 | [`docs/plans/dual-architecture.md`](docs/plans/dual-architecture.md) | 32 бита, загрузка PE, стенд девиртуализации; исполнялся через очередь production.md (Stage 4–6, X-пункты) — не порядок работ |
 | `docs/research/…` | датированные исследования; цифры — дерево на дату файла, живые числа печатают команды |
-| `docs/superpowers/plans/2026-09-17-hardening-wave-2.md`, `2026-09-18-hardening-wave-3.md`, `2026-09-18-hardening-wave-4.md`, `2026-09-18-hardening-wave-5.md`, `2026-09-18-vectre-requests-wave-6.md` | планы волн 2–6 (2, 3, 4 — COMPLETE; 5 — COMPLETE 2026-09-18; 6 — запросы VectRE `D:\GitHub\Rust_Projects\VectRE\docs\rdex-requests-2026-09-18.md`, пункты 3–29, в порядке приоритета потребителя) |
+| `docs/superpowers/plans/2026-09-17-hardening-wave-2.md`, `2026-09-18-hardening-wave-3.md`, `2026-09-18-hardening-wave-4.md`, `2026-09-18-hardening-wave-5.md`, `2026-09-18-vectre-requests-wave-6.md` | планы волн 2–6 (2, 3, 4 — COMPLETE; 5 — COMPLETE 2026-09-18; 6 — запросы VectRE `D:\GitHub\Rust_Projects\VectRE\docs\rdex-requests-2026-09-18.md`, пункты 3–29, в порядке приоритета потребителя; остановлена 2026-09-23 на `4b5dbe8` после 15 влитых задач — что возобновляется первым, в разделе «Stop point 2026-09-23» этого плана) |
 | `docs/plans/stage2-*.md`, `stage3a-debt.md` | история, баннер COMPLETE |
 | [`CLAUDE.md`](CLAUDE.md) | как собирать/тестировать; правила оракула и gate (gitignored — есть только в рабочем чекауте) |
 
@@ -28,7 +28,7 @@
 
 ## Контекст экосистемы (обязательно понять)
 
-- **remu64** — чистый Rust x86-64/32 эмулятор + **rdex** (minidump/PE/вызов функций). Remote: `Platon7788/r-emu`.
+- **remu64** — чистый Rust x86-64/32 эмулятор + **rdex** — машинный слой Windows: минидампы и PE обеих разрядностей (включая .NET-метаданные, происхождение и идентичность образа), функции и типы без PDB (`function_map`, RTTI, таблицы указателей), символайзер, эмулируемый Windows API и вызов функций. Воркспейс — семь членов (`Cargo.toml`): `remu64`, `rdex`, `remu64-tui`, `remu64-protocol`, `remu64-coverage`, `xtask`, `vendor/msvc-demangler`. Remote: `Platon7788/r-emu` (на 2026-09-23 он стоит на `b83df8f`, локальный `main` впереди).
 - Параллельно пилится **VectRE** (`D:\GitHub\Rust_Projects\VectRE`) — декомпилятор / RE-стек. Он уже зависит path-deps:
 
   ```toml
@@ -302,5 +302,5 @@ Hooks: `.githooks/`; `git config core.hooksPath .githooks` если ещё не.
 2. `git status` + убедиться, что тег rollback существует: `git tag -l pre-hardening-2026-09-17`.
 3. `cargo xtask gate`.
 4. H3 — сделано (`ebee23c`).
-5. H4 закрыт по census 2026-09-17, H7/H8 — 2026-09-18 (волна 4, оба cap = 0); волна 5 (unwinder, диспетчер исключений x64/x86, SEH, блок A VectRE) закрыта 2026-09-18; текущая работа — волна 6 (`docs/superpowers/plans/2026-09-18-vectre-requests-wave-6.md`): заявки VectRE, Task 0 первым.
+5. H4 закрыт по census 2026-09-17, H7/H8 — 2026-09-18 (волна 4, оба cap = 0); волна 5 (unwinder, диспетчер исключений x64/x86, SEH, блок A VectRE) закрыта 2026-09-18; волна 6 (`docs/superpowers/plans/2026-09-18-vectre-requests-wave-6.md`, заявки VectRE) остановлена 2026-09-23 на `4b5dbe8` после 15 влитых задач; возобновлять по её разделу «Stop point 2026-09-23» — первым Task PAD (ветка `wpad`), затем H2-A/C/D, H2-B/E, H2-F, T10 рядом с T9 и bench на простаивающем хосте.
 6. В конце сессии — запись в журнал + зелёный gate по возможности.

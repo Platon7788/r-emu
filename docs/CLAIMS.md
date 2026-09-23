@@ -36,9 +36,12 @@
 | --- | --- | --- |
 | Кодировка заявлена и как отвечает движок | `remu64/tests/isa_surface.expected` + `cargo test -p remu64 --test isa_surface`; bless только `REMU64_ISA_SURFACE_BLESS=1` | инвентарь, не семантика |
 | Семантика ≡ хост-CPU | `cargo test -p remu64 --test differential census -- --nocapture` и весь `remu64/tests/differential/` | GPR/флаги/XMM по кейсу; skip без AVX → не доказательство |
-| Тот же оракул **обязан** пробежать | `cargo xtask gate` (`ORACLE_STRICT_ENV` + preflight) | хост: Windows x86-64 + AVX + Mode32 |
+| Тот же оракул **обязан** пробежать | `cargo xtask gate` (`ORACLE_STRICT_ENV` + preflight; шесть шагов: preflight, fmt, clippy, clippy-no-pdb, test, api) | хост: Windows x86-64 + AVX + Mode32, плюс `cargo-semver-checks` и Python с `pefile` — preflight отказывает без них по имени |
+| Публичный API `rdex` и `remu64` не сломан молча | шаг `api` гейта: `cargo semver-checks check-release` против коммита в `rdex/semver-baseline.rev` | ломающее изменение допустимо только со сдвигом baseline и строкой `breaking:` в коммите; не говорит, что семантика не изменилась |
 | Реальные бинарники | `cargo xtask coverage` | **другой знаменатель**, не путать с census |
 | Скорость интерпретатора | `cargo xtask bench` vs `remu64/benches/perf.recorded` | не шаг gate; нужен idle host |
+| Начала функций без PDB против чужого эталона | `cargo xtask funcpeval --corpus <FuncPEval>`; запись — `rdex/tests/funcpeval.recorded` | не шаг gate, корпуса нет в репозитории; precision и recall — отдельно, по определению корпуса и по второму, явно названному; датировано |
+| Тесты вообще могут упасть | `cargo xtask mutants --recheck` (область из 8 файлов `remu64`, `remu64/tests/mutants.recorded`); `rdex/tests/mutants.recorded` | не шаг gate; область — не весь движок, неизмеренные файлы перечислены с ценой |
 | PE / dump / ABI / WoW64 | `cargo test -p rdex --test *_oracle` и `RDEX_REQUIRE_*` | эталон — хост Windows, не CPU-семантика |
 | API-шим перепись | `RDEX_REQUIRE_API_CENSUS=1 cargo test -p rdex --test api_census` | |
 | Структуры PE / minidump | `RDEX_REQUIRE_STRUCTURE_CENSUS=1 cargo test -p rdex --test structure_census -- --nocapture` | инвентарь 16 директорий + 22 потоков; ignored — с cap |
@@ -60,4 +63,4 @@ first divergence (if any): bytes, initial state, which register/flag/memory:
 
 ## Чего этот репозиторий сознательно не моделирует
 
-См. `remu64/src/lib.rs` («What this emulator does not model»): MMX и дескрипторные запросы (LAR/LSL/VERR/VERW/STR) отказывают `UnsupportedInstruction`; привилегированные (CLI/STI, IN/OUT без хука) — `FaultsInUserMode` (#GP) как на кремнии; расширенное состояние вне x87/SSE/AVX — XRSTOR отказывает, XCR0 = 0x7 намеренно; Mode16 — плоский 16-bit без сегментации; AVX-512 отвергается по фиче, а не исполняется как VEX.
+См. `remu64/src/lib.rs` («What this emulator does not model»): MMX и дескрипторные запросы (LAR/LSL/VERR/VERW/STR) отказывают `UnsupportedInstruction`; привилегированные (CLI/STI, IN/OUT без хука) — `FaultsInUserMode` (#GP) как на кремнии; расширенное состояние вне x87/SSE/AVX — XRSTOR отказывает, XCR0 = 0x7 намеренно; Mode16 — плоский 16-bit без сегментации; AVX-512 отвергается по фиче, а не исполняется как VEX. Режим движка фиксирован: дальний переход в сегмент кода другой разрядности отвергается `FarTransferChangesCodeWidth`, а дальний возврат на менее привилегированный уровень — `FarReturnToOuterPrivilege` (`remu64/src/error.rs`, волна 6, 2026-09-22). `Budget` пока только словарь: ничто в движке его не расходует (`remu64/src/budget.rs`, 2026-09-23).

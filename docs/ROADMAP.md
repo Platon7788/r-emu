@@ -8,8 +8,10 @@ audit (ISA coverage, performance, API-vs-Unicorn, robustness/CI, rdex/TUI), 2026
 
 **This file is the ISA and performance *detail*. It is not the dispatch order and it is not the
 authority on what is left.** The authority now is [`DOREALIZATSIYA.md`](../DOREALIZATSIYA.md)
-(the operational entry and its journal) plus [`docs/plans/hardening.md`](plans/hardening.md)
-(the open queue, H7–H9); [`docs/plans/production.md`](plans/production.md) is the completed
+(the operational entry and its journal) plus the wave-6 plan,
+[`docs/superpowers/plans/2026-09-18-vectre-requests-wave-6.md`](superpowers/plans/2026-09-18-vectre-requests-wave-6.md),
+whose "Stop point 2026-09-23" names what resumes first; [`docs/plans/hardening.md`](plans/hardening.md)
+was the queue before it and is closed (H7–H9 on 2026-09-18); [`docs/plans/production.md`](plans/production.md) is the completed
 production queue and its history, and several items here were closed under a `production.md`
 name (`P1.1`…`P1.14`, `P4.1`, `P4.2`, `P5.2`) with this file lagging behind them. Reconciled
 against the tree on **2026-09-05** and again on **2026-09-18** — every `[x]` below that says
@@ -120,8 +122,9 @@ with the oracle. Ordered by real-world hit probability (from the coverage audit)
   routine carried them along. What was missing was the **gate**. Two oracle cases now run the
   conversions under all four MXCSR modes and both catch a hardcoded `RoundingMode::Nearest`;
   green at `REMU64_DIFF_ITERS=100000`.
-- The SSE4.1 `ROUND*` family (ROUNDPS/PD/SS/SD) is unimplemented and belongs with the rest
-  of SSE4.1 in **1C**, not here.
+- The SSE4.1 `ROUND*` family (ROUNDPS/PD/SS/SD) belonged with the rest of SSE4.1 in **1C**,
+  not here, and landed there: `isa_surface.expected` classifies `Roundps_xmm_xmmm128_imm8` and
+  its siblings `Executes` (checked 2026-09-23).
 
 ### 1B — x87 completeness — **COMPLETE** (`production.md` P1.3)
 - `[x]` **The list below was already implemented when P1.3 went to do it**, which a probe by
@@ -195,8 +198,10 @@ with the oracle. Ordered by real-world hit probability (from the coverage audit)
 - `[x]` **AVX2-256:** done as part of Stage 1D — the differential oracle now covers the full
   256-bit integer roster via `.wide()` (see `tests/differential/avx.rs`), which was the
   audit's top hardware-unverified blind spot.
-- `[~]` **AVX-512 masking:** deferred. remu64 implements only one AVX-512 op (VPXORQ, already
-  covered by `vpxorq_test`'s bespoke K-register/broadcast harness). A reusable masked-op
+- `[~]` **AVX-512 masking:** deferred. remu64 models an EVEX feature on two handlers only
+  (`modelled_features` in `remu64/src/engine/evex.rs`, 2026-09-23): VPXORQ's opmask, zeroing and
+  broadcast, covered by `vpxorq_test`'s bespoke K-register/broadcast harness, and VPCMPEQB's
+  mask-register destination — whose write-mask is still refused. A reusable masked-op
   oracle is only worth building once a broad AVX-512 instruction set exists — which is a
   separate future tier, not Tier 1. Revisit alongside that work.
 
@@ -625,13 +630,17 @@ that default, placed where every test using the fixture must go through it.
 ## Stage 4 — TUI as a real debugger
 
 - `[ ]` Interactive **breakpoints** (address / conditional / data-watchpoints) wired into
-  the hook path; finish the stubbed skip toggle. *(gate: TUI integration test / manual
-  script hitting a breakpoint.)*
+  the hook path. *(gate: TUI integration test / manual script hitting a breakpoint.)* The
+  skip toggle this row also named is done (2026-09-11, `9759bdc`): a tri-state
+  `AppState::skip_overrides` folded each frame by `tracer::apply_skip_overrides`.
 - `[ ]` **Editable state** (registers + memory patch), a **general hex/memory panel with
   search** (bytes/address/symbol, go-to-function, follow call targets), **XMM/YMM/FPU
   views**. *(gate: unit tests on the edit/search backends.)*
-- `[ ]` Fix the `Duration::ZERO` busy-poll loop (spins the CPU); enable mouse events.
-  *(gate: idle CPU near zero; manual check.)*
+- `[~]` Fix the `Duration::ZERO` busy-poll loop (spins the CPU); enable mouse events.
+  *(gate: idle CPU near zero; manual check.)* The busy-poll is **fixed** (2026-09-11,
+  `9759bdc`): `app::poll_timeout` is zero only while a seek is pending, measured idle from 62-65% of a
+  core to 0.3-5.0% over two runs (`docs/plans/production.md`, "P5.4, and a TODO file…"). Mouse capture is
+  enabled but `Event::Mouse` is received and ignored.
 
 **Stage 4 exit criterion:** the TUI supports breakpoint-driven inspection and state
 editing, not just linear trace scrubbing.
@@ -643,16 +652,19 @@ editing, not just linear trace scrubbing.
 - `[x]` Crate-level `//!` overviews + `#![warn(missing_docs)]` — **done as P5.2**: the
   attribute is set on all four library crates (`remu64`, `rdex`, `remu64-tui`,
   `remu64-protocol`; `grep -rn missing_docs --include=*.rs` names each `lib.rs`), and the
-  README's readiness table counts zero undocumented public items. The workspace is six members,
+  README's readiness table counts zero undocumented public items. The workspace is seven members,
   not four — `remu64-coverage` and `xtask` are binaries with `//!` overviews of their own (the
-  method, and what the gate is for). *(gate: `cargo rustc -p <crate> --lib -- -W missing_docs`
+  method, and what the gate is for), and `vendor/msvc-demangler` is a vendored library whose
+  README says what changed from upstream. *(gate: `cargo rustc -p <crate> --lib -- -W missing_docs`
   clean.)*
 - `[~]` `rustfmt.toml` / `clippy.toml` — **decided against as P5.3**; the gate runs
   `fmt --all --check` and `clippy -D warnings` with the defaults, and the condition this item
   waited on (CI enforcing style) is the gate itself.
 - `[x]` Benches under `remu64/benches/` — **done**: `remu64/benches/{engine,ratios}.rs`, driven
   by `cargo xtask bench` and ratcheted on the dimensionless ratios in
-  `remu64/benches/perf.recorded` (not a gate step; it wants an idle host).
+  `remu64/benches/perf.recorded` (not a gate step; it wants an idle host). `rdex` has one too
+  since wave 6 task 0: `rdex/benches/readers.rs`, run with `cargo bench -p rdex --bench readers`,
+  with dated absolutes in `rdex/benches/readers.recorded`.
 
 ---
 
