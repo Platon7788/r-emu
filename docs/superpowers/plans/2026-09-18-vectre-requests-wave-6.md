@@ -632,3 +632,62 @@ The search is written up in the ledger as `state-of-the-art.md` (links, years, c
 ### Queue as of 2026-09-22
 
 merge H1 → merge T12 (after re-review) → merge T11b (after its fix round and re-review) → **T11c (FuncPEval)** beside H2-0 → H2-A/C/D (+ the always-full bloom filter after H2-A) → H2-B/E → H2-F → Task 10 beside Task 9 (including **T9-M**) → the idle-host `cargo xtask bench` re-take that FAR, T6b and H2 all owe, with the new `mem_cow`, `mode_switch` and REP workloads.
+
+## Stop point 2026-09-23 — where the wave stands, and what resumes first
+
+`main` is at **`4b5dbe8`**. The wave-6 chain, in the order it landed: T8, T6b,
+H1 (+H1b, H1c), T11, FAR, T12, T11b, HYG, H2-R, ERRSIZE, CRT, T11c, H2R2,
+T11d, H2-0 — **fifteen tasks**, each with a green `cargo xtask gate` on the
+merged tree and a controller injection before the fast-forward. The last gate
+read `all 6 steps passed in 1809.8s`, 225 binaries, 3,814 tests.
+
+### What the wave can now say, and what it cannot
+
+- **Function starts without a PDB, measured on somebody else's corpus.** On
+  FuncPEval (CODASPY 2025) the x64 map is **precision 0.97024 / recall
+  0.99348** under the corpus's own definition of a function, and **0.99749**
+  under a definition that also counts an address the image's own tables make
+  the first byte of a separately entered code unit. Both are published, each
+  with its definition, because the ground truth is not a partition of the
+  code: 16,105 of the 16,546 disputed addresses lie in the ~6.9 MB it claims
+  nothing for. On the malware half: precision 1.00000, zero false starts.
+  The padding-randomisation control moves nothing.
+- **A claim only counts on images the rule was not fitted to.** T11b's rules
+  were re-measured on ten held-out Microsoft binaries, including a Rust/LLVM
+  kernel driver, and stay at zero false starts per source.
+- **Hostile input cannot exhaust the host process**, and the demangler's work
+  is now *linear* in the input rather than merely capped — which nobody else
+  in the field proves.
+- **The .NET metadata reader agrees with Microsoft's own reference** on 481
+  shipped assemblies and 641,947 method bodies, and every place it used to be
+  stricter was measured against that reference and aligned.
+- **The engine tells the truth about a fault inside a REP**: the count, the
+  pointers, RIP and the flags are what the silicon leaves, and a store that
+  straddles the fault boundary commits neither half.
+- **What it cannot say yet:** nothing enforces a budget (H2-0 added only the
+  vocabulary, and a test proves nothing constructs the refusal), the
+  absolute performance numbers are owed an idle-host re-take, and unpacking
+  by emulation is not started.
+
+### What resumes first
+
+1. **Task PAD**, committed at `9b69eb1` on branch `wpad` — D1 (a `.pdata`
+   begin inside `int3` filler) is done and argued, D2 (the SEH oracle's
+   fitted `/GS` assumption and its cap of 33) is not started. The report's
+   "State at the stop" section names the next three steps.
+2. Then H2-A / H2-C / H2-D, H2-B / H2-E, H2-F; T10 beside T9; and the
+   idle-host bench that five merged tasks now owe.
+
+### Two instrument defects to fix before trusting the numbers they touch
+
+- **A leg's inputs must not live in a task's scratch.** T11b's held-out
+  symbol store sat in `D:\w6t11btmp\sym` and was deleted with that task's
+  temp; the held-out x86 class now measures zero because there is nothing to
+  measure, not because the code improved. Move the store somewhere stable,
+  record the path in the test, and make the leg say "skipped for want of
+  symbols" loudly rather than passing at zero.
+- **The gate can still hang.** `api_census` re-runs the dump oracles as
+  separate processes and nothing serialises them against other lanes; it cost
+  one merge gate an hour. Serialise every minidump writer with a machine-wide
+  named mutex that fails by name on timeout, and give the re-run a per-child
+  timeout.
