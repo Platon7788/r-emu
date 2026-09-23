@@ -1,0 +1,813 @@
+//! Task R4 (VectRE's request R4): the contract between a minidump's captured
+//! ranges and the regions of the memory rdex builds from it, held on
+//! synthetic memory lists the test writes byte by byte.
+//!
+//! The contract, as `MinidumpLoader::captured_regions` documents it: one
+//! region per non-empty descriptor of the memory list the dump serves, never
+//! merged with a neighbour and never split, ascending and disjoint;
+//! `captured_ranges()` is those regions' `(start, end)`; the memory
+//! `create_memory()` returns holds exactly those regions, so each captured
+//! range lies in exactly one of its regions; and each region's permission
+//! says where it came from.
+//!
+//! The oracle here is the list the test wrote, not rdex: every expectation is
+//! computed from the descriptors and memory-info entries before any rdex call
+//! reads the file. The real-writer half of the same claim is
+//! `minidump_host_oracle.rs`'s
+//! `every_captured_range_of_a_real_dump_is_exactly_one_region_of_its_memory`.
+
+use proptest::prelude::*;
+use rdex::minidump_loader::MinidumpLoader;
+use rdex::minidump_memory::{MinidumpMemory, ProtectionSource, protection_to_permission};
+use rdex::process_trait::ProcessTrait;
+use remu64::memory::MemoryTrait;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const MINIDUMP_SIGNATURE: u32 = 0x504d_444d;
+const MINIDUMP_VERSION: u32 = 42899;
+const MEMORY_LIST_STREAM: u32 = 5;
+const SYSTEM_INFO_STREAM: u32 = 7;
+const MEMORY64_LIST_STREAM: u32 = 9;
+const MEMORY_INFO_LIST_STREAM: u32 = 16;
+/// `PROCESSOR_ARCHITECTURE_AMD64`.
+const ARCH_AMD64: u16 = 9;
+const PAGE: u64 = 0x1000;
+/// Where every synthetic layout starts; far from zero so an off-by-one below
+/// the first region still lands on an address.
+const WINDOW: u64 = 0x10_0000;
+
+/// Win32 protections the test draws from, with two values that are not Win32
+/// constants (`0`, a blank field; `0x1000`, garbage).
+const PROTECTIONS: [u32; 7] = [0x01, 0x02, 0x04, 0x20, 0x40, 0, 0x1000];
+
+fn recognised(protection: u32) -> bool {
+    !matches!(protection, 0 | 0x1000)
+}
+
+/// One memory-info entry: `[base, base + size)` with a protection.
+#[derive(Clone, Debug)]
+struct Info {
+    base: u64,
+    size: u64,
+    protection: u32,
+}
+
+/// A memory list in the writer's own order, plus what else the dump carries.
+#[derive(Clone, Debug)]
+struct Spec {
+    /// `(base, size)` in descriptor order.
+    descriptors: Vec<(u64, u64)>,
+    /// `None`: no `MemoryInfoListStream` at all.
+    info: Option<Vec<Info>>,
+    /// Write a 32-bit `MemoryListStream` instead of a `Memory64ListStream`.
+    list32: bool,
+}
+
+/// The byte at `offset` of descriptor `index`: distinct per descriptor, so a
+/// region serving another descriptor's bytes reads back wrong.
+fn byte_of(index: usize, offset: u64) -> u8 {
+    let mut x = (index as u64) << 40 ^ offset ^ 0x9e37_79b9_7f4a_7c15;
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    (x ^ (x >> 31)) as u8
+}
+
+fn bytes_of(spec: &Spec, index: usize) -> Vec<u8> {
+    let (_, size) = spec.descriptors[index];
+    (0..size).map(|offset| byte_of(index, offset)).collect()
+}
+
+fn build(spec: &Spec) -> Vec<u8> {
+    let streams = 2 + u32::from(spec.info.is_some());
+    let directory = 32u32;
+    let mut out = Vec::new();
+    let u16le = |out: &mut Vec<u8>, v: u16| out.extend_from_slice(&v.to_le_bytes());
+    let u32le = |out: &mut Vec<u8>, v: u32| out.extend_from_slice(&v.to_le_bytes());
+    let u64le = |out: &mut Vec<u8>, v: u64| out.extend_from_slice(&v.to_le_bytes());
+
+    // Header, then a directory patched once the streams' RVAs are known.
+    u32le(&mut out, MINIDUMP_SIGNATURE);
+    u32le(&mut out, MINIDUMP_VERSION);
+    u32le(&mut out, streams);
+    u32le(&mut out, directory);
+    u32le(&mut out, 0);
+    u32le(&mut out, 0);
+    u64le(&mut out, 0);
+    out.resize(out.len() + 12 * streams as usize, 0);
+    let mut entries: Vec<(u32, u32, u32)> = Vec::new();
+
+    // SystemInfoStream, 56 bytes: the loader refuses a dump without one.
+    let rva = out.len() as u32;
+    u16le(&mut out, ARCH_AMD64);
+    u16le(&mut out, 6);
+    u16le(&mut out, 0);
+    out.extend_from_slice(&[8, 1]);
+    u32le(&mut out, 10);
+    u32le(&mut out, 0);
+    u32le(&mut out, 22631);
+    u32le(&mut out, 2);
+    u32le(&mut out, 0);
+    u16le(&mut out, 0);
+    u16le(&mut out, 0);
+    out.extend_from_slice(&[0; 24]);
+    entries.push((SYSTEM_INFO_STREAM, out.len() as u32 - rva, rva));
+
+    if spec.list32 {
+        // MemoryListStream: count, then (base u64, size u32, rva u32) each;
+        // the data follows the list in descriptor order.
+        let rva = out.len() as u32;
+        let count = spec.descriptors.len();
+        let mut data_rva = rva + 4 + 16 * count as u32;
+        u32le(&mut out, count as u32);
+        for &(base, size) in &spec.descriptors {
+            u64le(&mut out, base);
+            u32le(&mut out, size as u32);
+            u32le(&mut out, data_rva);
+            data_rva += size as u32;
+        }
+        entries.push((MEMORY_LIST_STREAM, out.len() as u32 - rva, rva));
+        for index in 0..count {
+            out.extend_from_slice(&bytes_of(spec, index));
+        }
+    } else {
+        // Memory64ListStream: count, base RVA, then (base, size) each; the
+        // data is one run in descriptor order starting at the base RVA.
+        let rva = out.len() as u32;
+        let count = spec.descriptors.len() as u64;
+        let data_rva = u64::from(rva) + 16 + 16 * count;
+        u64le(&mut out, count);
+        u64le(&mut out, data_rva);
+        for &(base, size) in &spec.descriptors {
+            u64le(&mut out, base);
+            u64le(&mut out, size);
+        }
+        entries.push((MEMORY64_LIST_STREAM, out.len() as u32 - rva, rva));
+        for index in 0..spec.descriptors.len() {
+            out.extend_from_slice(&bytes_of(spec, index));
+        }
+    }
+
+    if let Some(info) = &spec.info {
+        let rva = out.len() as u32;
+        u32le(&mut out, 16);
+        u32le(&mut out, 48);
+        u64le(&mut out, info.len() as u64);
+        for entry in info {
+            u64le(&mut out, entry.base);
+            u64le(&mut out, entry.base);
+            u32le(&mut out, 0x04); // allocation protection, deliberately not `protection`
+            u32le(&mut out, 0);
+            u64le(&mut out, entry.size);
+            u32le(&mut out, 0x1000); // MEM_COMMIT
+            u32le(&mut out, entry.protection);
+            u32le(&mut out, 0x2_0000); // MEM_PRIVATE
+            u32le(&mut out, 0);
+        }
+        entries.push((MEMORY_INFO_LIST_STREAM, out.len() as u32 - rva, rva));
+    }
+
+    for (i, &(kind, size, rva)) in entries.iter().enumerate() {
+        let at = directory as usize + 12 * i;
+        out[at..at + 4].copy_from_slice(&kind.to_le_bytes());
+        out[at + 4..at + 8].copy_from_slice(&size.to_le_bytes());
+        out[at + 8..at + 12].copy_from_slice(&rva.to_le_bytes());
+    }
+    out
+}
+
+/// A dump file on disk, removed when dropped.
+struct DumpFile(std::path::PathBuf);
+
+impl DumpFile {
+    fn new(spec: &Spec) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "rdex-captured-regions-{}-{}.dmp",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&path, build(spec)).expect("the synthetic dump is written");
+        DumpFile(path)
+    }
+}
+
+impl Drop for DumpFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// A descriptor the expectation keeps: `(index in the writer's order, base,
+/// size)`.
+type Kept = (usize, u64, u64);
+
+/// What the list the test wrote says rdex must keep: the non-empty
+/// descriptors, stably sorted by base, a descriptor kept unless it starts
+/// inside the one kept before it; and the left-out ones as `(base, size)`.
+fn expected_kept(spec: &Spec) -> (Vec<Kept>, Vec<(u64, u64)>) {
+    let mut order: Vec<Kept> = spec
+        .descriptors
+        .iter()
+        .enumerate()
+        .filter(|&(_, &(_, size))| size != 0)
+        .map(|(index, &(base, size))| (index, base, size))
+        .collect();
+    order.sort_by_key(|&(_, base, _)| base);
+    let mut kept: Vec<Kept> = Vec::new();
+    let mut left_out = Vec::new();
+    for (index, base, size) in order {
+        match kept.last() {
+            Some(&(_, kept_base, kept_size)) if base < kept_base + kept_size => {
+                left_out.push((base, size));
+            }
+            _ => kept.push((index, base, size)),
+        }
+    }
+    (kept, left_out)
+}
+
+/// The permission and its source the list the test wrote says a region at
+/// `base` gets: the entry containing `base`, by a linear scan.
+fn expected_protection(spec: &Spec, base: u64) -> (u32, ProtectionSource) {
+    const RWX: u32 = 0x7;
+    let Some(info) = &spec.info else {
+        return (RWX, ProtectionSource::NoInfoStream);
+    };
+    match info
+        .iter()
+        .find(|entry| entry.base <= base && base < entry.base + entry.size)
+    {
+        None => (RWX, ProtectionSource::Undescribed),
+        Some(entry) if recognised(entry.protection) => (
+            protection_to_permission(entry.protection).bits(),
+            ProtectionSource::Recorded,
+        ),
+        Some(entry) => (
+            protection_to_permission(entry.protection).bits(),
+            ProtectionSource::Unrecognised,
+        ),
+    }
+}
+
+/// Every claim of the contract, on one synthetic dump. Returns what it saw
+/// so the named tests below can also assert which case they built.
+fn check(spec: &Spec) -> Outcome {
+    let file = DumpFile::new(spec);
+    let (kept, left_out) = expected_kept(spec);
+
+    // The view `MinidumpMemory::new` builds, overlaps and all: the half of
+    // the contract that holds even for a dump the loader refuses.
+    let dump = minidump::Minidump::read_path(&file.0).expect("the synthetic dump parses");
+    let view = MinidumpMemory::new(&dump);
+    let view_regions: Vec<(u64, u64)> = view
+        .regions()
+        .map(|region| (region.start(), region.size() as u64))
+        .collect();
+    assert_eq!(
+        view_regions,
+        kept.iter()
+            .map(|&(_, base, size)| (base, size))
+            .collect::<Vec<_>>(),
+        "the view keeps each non-empty descriptor whole, in address order, and leaves out one starting inside a kept one: {spec:x?}"
+    );
+    assert_eq!(
+        view.overlapping_regions()
+            .iter()
+            .map(|&(base, size)| (base, size as u64))
+            .collect::<Vec<_>>(),
+        left_out,
+        "and records exactly the ones it left out"
+    );
+    assert!(view.unaddressable_regions().is_empty());
+    assert!(
+        view_regions
+            .windows(2)
+            .all(|pair| pair[0].0 + pair[0].1 <= pair[1].0),
+        "the view's regions are disjoint and ascending"
+    );
+    assert_eq!(
+        view.memory_ranges(),
+        view_regions
+            .iter()
+            .map(|&(base, size)| (base, base + size))
+            .collect::<Vec<_>>()
+    );
+
+    // The loader: refuses exactly the lists with an overlap.
+    let loader = match MinidumpLoader::load(&file.0) {
+        Ok(loader) => {
+            assert!(
+                left_out.is_empty(),
+                "a list whose descriptors overlap loaded: {spec:x?}"
+            );
+            loader
+        }
+        Err(error) => {
+            assert!(
+                !left_out.is_empty(),
+                "a list with no overlap was refused: {error:#}; {spec:x?}"
+            );
+            assert!(format!("{error:#}").contains("overlaps"), "{error:#}");
+            return Outcome::Refused;
+        }
+    };
+
+    let regions: Vec<_> = loader.captured_regions().collect();
+    assert_eq!(
+        loader.captured_regions().len(),
+        kept.len(),
+        "one region per non-empty descriptor"
+    );
+    for (region, &(index, base, size)) in regions.iter().zip(&kept) {
+        assert_eq!(
+            (region.start(), region.size() as u64, region.end()),
+            (base, size, base + size),
+            "descriptor {index}"
+        );
+        assert_eq!(
+            region.bytes(),
+            bytes_of(spec, index).as_slice(),
+            "descriptor {index}'s bytes"
+        );
+        let (bits, source) = expected_protection(spec, base);
+        assert_eq!(
+            (region.permissions().bits(), region.protection_source()),
+            (bits, source),
+            "descriptor {index}'s permission and where it came from"
+        );
+        assert_eq!(
+            region.protection_source().is_guess(),
+            source != ProtectionSource::Recorded
+        );
+    }
+
+    // `captured_ranges` is the iterator's ranges, in its order.
+    assert_eq!(
+        loader.captured_ranges(),
+        regions
+            .iter()
+            .map(|region| (region.start(), region.end()))
+            .collect::<Vec<_>>(),
+        "captured_ranges() is defined as the regions' ranges"
+    );
+    // `guessed_protection_regions` and `protections_are_synthetic` are the
+    // iterator's sources, read another way.
+    assert_eq!(
+        loader.guessed_protection_regions(),
+        regions
+            .iter()
+            .filter(|region| matches!(
+                region.protection_source(),
+                ProtectionSource::Unrecognised | ProtectionSource::Undescribed
+            ))
+            .map(|region| (region.start(), region.size()))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(loader.protections_are_synthetic(), spec.info.is_none());
+    // The loader's keyed map holds the same ranges.
+    let mut keyed: Vec<(u64, u64)> = loader
+        .get_memory_regions()
+        .values()
+        .map(|&(base, size)| (base, base + size as u64))
+        .collect();
+    keyed.sort_unstable();
+    assert_eq!(keyed, loader.captured_ranges());
+
+    // The memory `create_memory` returns: each captured range is exactly one
+    // of its regions, and reads there answer the dump's bytes.
+    let memory = loader.create_memory().expect("a dump's memory");
+    for region in &regions {
+        for probe in [region.start(), region.end() - 1] {
+            let found = memory
+                .find_region(probe)
+                .unwrap_or_else(|| panic!("{probe:#x} is captured"));
+            assert_eq!(
+                (found.start(), found.end(), found.permissions.bits()),
+                (region.start(), region.end(), region.permissions().bits()),
+                "the region of create_memory() holding {probe:#x} is the captured range"
+            );
+            assert_eq!(found.data, region.bytes());
+        }
+        // `bytes_at` answers inside the region and refuses across its end.
+        let size = region.size();
+        assert_eq!(region.bytes_at(region.start(), size), Some(region.bytes()));
+        assert_eq!(
+            region.bytes_at(region.end() - 1, 1),
+            Some(&region.bytes()[size - 1..])
+        );
+        assert_eq!(region.bytes_at(region.start(), size + 1), None);
+        assert_eq!(region.bytes_at(region.end(), 0), None);
+        assert_eq!(region.bytes_at(region.start().wrapping_sub(1), 1), None);
+        assert_eq!(region.bytes_at(u64::MAX, 2), None);
+        assert!(region.contains(region.start()) && !region.contains(region.end()));
+    }
+    // Nothing else is mapped: one byte before and after each region is
+    // either another captured region or nothing.
+    for region in &regions {
+        for probe in [region.start().wrapping_sub(1), region.end()] {
+            if let Some(found) = memory.find_region(probe) {
+                assert!(
+                    regions
+                        .iter()
+                        .any(|other| other.start() == found.start() && other.end() == found.end()),
+                    "{probe:#x} is in a region that is not a captured range"
+                );
+            }
+        }
+    }
+    Outcome::Loaded {
+        regions: regions.len(),
+        adjacent: regions
+            .windows(2)
+            .filter(|pair| pair[0].end() == pair[1].start())
+            .count(),
+        empty: spec
+            .descriptors
+            .iter()
+            .filter(|&&(_, size)| size == 0)
+            .count(),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome {
+    Refused,
+    Loaded {
+        regions: usize,
+        adjacent: usize,
+        empty: usize,
+    },
+}
+
+fn info_exact(descriptors: &[(u64, u64)], protection: u32) -> Option<Vec<Info>> {
+    Some(
+        descriptors
+            .iter()
+            .filter(|&&(_, size)| size != 0)
+            .map(|&(base, size)| Info {
+                base,
+                size,
+                protection,
+            })
+            .collect(),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// The named cases: each of the brief's shapes once, by hand.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn adjacent_descriptors_are_two_regions_and_neither_is_merged_into_the_other() {
+    let descriptors = vec![
+        (WINDOW, PAGE),
+        (WINDOW + PAGE, 2 * PAGE),
+        (WINDOW + 3 * PAGE, PAGE),
+    ];
+    for list32 in [false, true] {
+        let spec = Spec {
+            info: info_exact(&descriptors, 0x04),
+            descriptors: descriptors.clone(),
+            list32,
+        };
+        assert_eq!(
+            check(&spec),
+            Outcome::Loaded {
+                regions: 3,
+                adjacent: 2,
+                empty: 0
+            }
+        );
+    }
+}
+
+#[test]
+fn an_empty_descriptor_is_no_region_and_no_captured_range() {
+    let descriptors = vec![
+        (WINDOW, PAGE),
+        (WINDOW + 4 * PAGE, 0),
+        (WINDOW + 8 * PAGE, 0x20),
+    ];
+    let spec = Spec {
+        info: info_exact(&descriptors, 0x02),
+        descriptors,
+        list32: false,
+    };
+    assert_eq!(
+        check(&spec),
+        Outcome::Loaded {
+            regions: 2,
+            adjacent: 0,
+            empty: 1
+        }
+    );
+}
+
+#[test]
+fn an_unsorted_list_comes_out_in_address_order() {
+    let descriptors = vec![
+        (WINDOW + 8 * PAGE, PAGE),
+        (WINDOW, 0x123),
+        (WINDOW + 2 * PAGE, PAGE),
+    ];
+    let spec = Spec {
+        info: None,
+        descriptors,
+        list32: false,
+    };
+    assert_eq!(
+        check(&spec),
+        Outcome::Loaded {
+            regions: 3,
+            adjacent: 0,
+            empty: 0
+        }
+    );
+}
+
+#[test]
+fn an_overlap_is_refused_by_the_loader_and_left_out_whole_by_the_view() {
+    // The second starts inside the first; the third shares the first's base.
+    let descriptors = vec![
+        (WINDOW, 2 * PAGE),
+        (WINDOW + PAGE, 2 * PAGE),
+        (WINDOW, PAGE),
+    ];
+    let spec = Spec {
+        info: info_exact(&descriptors[..1], 0x04),
+        descriptors,
+        list32: false,
+    };
+    assert_eq!(check(&spec), Outcome::Refused);
+}
+
+#[test]
+fn each_regions_permission_says_whether_it_was_recorded_or_guessed_and_how() {
+    // Four regions: recorded, recorded with a value that means nothing,
+    // described by no entry, and (in the second dump) no stream at all.
+    let descriptors = vec![
+        (WINDOW, PAGE),
+        (WINDOW + 2 * PAGE, PAGE),
+        (WINDOW + 4 * PAGE, PAGE),
+    ];
+    let spec = Spec {
+        info: Some(vec![
+            Info {
+                base: WINDOW,
+                size: PAGE,
+                protection: 0x20,
+            },
+            Info {
+                base: WINDOW + 2 * PAGE,
+                size: PAGE,
+                protection: 0,
+            },
+        ]),
+        descriptors: descriptors.clone(),
+        list32: false,
+    };
+    check(&spec);
+    let file = DumpFile::new(&spec);
+    let loader = MinidumpLoader::load(&file.0).unwrap();
+    let sources: Vec<ProtectionSource> = loader
+        .captured_regions()
+        .map(|region| region.protection_source())
+        .collect();
+    assert_eq!(
+        sources,
+        [
+            ProtectionSource::Recorded,
+            ProtectionSource::Unrecognised,
+            ProtectionSource::Undescribed
+        ]
+    );
+
+    let spec = Spec {
+        info: None,
+        descriptors,
+        list32: false,
+    };
+    check(&spec);
+    let file = DumpFile::new(&spec);
+    let loader = MinidumpLoader::load(&file.0).unwrap();
+    assert!(
+        loader
+            .captured_regions()
+            .all(|region| region.protection_source() == ProtectionSource::NoInfoStream)
+    );
+}
+
+#[test]
+fn a_dump_with_no_memory_list_has_no_regions() {
+    let spec = Spec {
+        info: None,
+        descriptors: Vec::new(),
+        list32: false,
+    };
+    assert_eq!(
+        check(&spec),
+        Outcome::Loaded {
+            regions: 0,
+            adjacent: 0,
+            empty: 0
+        }
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The property: random lists — unsorted, with adjacency, gaps, empty
+// descriptors, overlaps, shared bases and unaligned sizes — and random
+// memory-info entries laid out independently of them.
+// ---------------------------------------------------------------------------
+
+/// A descriptor placed relative to the one generated before it.
+#[derive(Clone, Debug)]
+enum Placement {
+    /// Directly after the previous one's end.
+    Adjacent,
+    /// After a gap of this many pages.
+    Gap(u64),
+    /// Starting this many bytes inside the previous one.
+    Inside(u64),
+}
+
+fn placement() -> impl Strategy<Value = Placement> {
+    prop_oneof![
+        4 => Just(Placement::Adjacent),
+        4 => (1u64..4).prop_map(Placement::Gap),
+        1 => (0u64..0x1800).prop_map(Placement::Inside),
+    ]
+}
+
+fn size() -> impl Strategy<Value = u64> {
+    prop_oneof![
+        1 => Just(0u64),
+        4 => (1u64..4).prop_map(|pages| pages * PAGE),
+        2 => 1u64..0x2400,
+    ]
+}
+
+fn spec() -> impl Strategy<Value = Spec> {
+    (
+        prop::collection::vec((placement(), size()), 0..10),
+        any::<bool>(),
+        prop::collection::vec((0u64..3, 1u64..4, 0usize..PROTECTIONS.len()), 0..12),
+        any::<bool>(),
+    )
+        .prop_flat_map(|(placed, with_info, info_runs, list32)| {
+            let mut descriptors = Vec::new();
+            let mut cursor = WINDOW;
+            let mut previous: Option<(u64, u64)> = None;
+            for (placement, size) in placed {
+                let base = match (placement, previous) {
+                    (Placement::Inside(offset), Some((base, size))) if size > 0 => {
+                        base + offset % size
+                    }
+                    (Placement::Gap(pages), _) => cursor + pages * PAGE,
+                    _ => cursor,
+                };
+                descriptors.push((base, size));
+                cursor = cursor.max(base + size);
+                previous = Some((base, size));
+            }
+            // Info entries tile the window independently: a gap of `skip`
+            // pages, then an entry of `pages` pages.
+            let info = with_info.then(|| {
+                let mut at = WINDOW;
+                info_runs
+                    .iter()
+                    .map(|&(skip, pages, protection)| {
+                        at += skip * PAGE;
+                        let entry = Info {
+                            base: at,
+                            size: pages * PAGE,
+                            protection: PROTECTIONS[protection],
+                        };
+                        at += pages * PAGE;
+                        entry
+                    })
+                    .collect()
+            });
+            let len = descriptors.len();
+            (
+                Just(descriptors),
+                Just(info),
+                Just(list32),
+                Just(len)
+                    .prop_flat_map(|len| Just((0..len).collect::<Vec<usize>>()).prop_shuffle()),
+            )
+        })
+        .prop_map(|(descriptors, info, list32, order)| Spec {
+            descriptors: order.iter().map(|&i| descriptors[i]).collect(),
+            info,
+            list32,
+        })
+}
+
+/// How many lists the property draws. Deterministic (`TestRunner::deterministic`),
+/// so a failure reproduces and the tallies below are the same on every run.
+const CASES: usize = 512;
+
+/// The property, with what the draws reached counted and floored: a green
+/// run over lists that never touched, never overlapped or never carried an
+/// empty descriptor would prove nothing about those cases.
+#[test]
+fn every_captured_range_is_exactly_one_region_on_any_memory_list() {
+    use proptest::strategy::ValueTree;
+    use proptest::test_runner::TestRunner;
+
+    let mut runner = TestRunner::deterministic();
+    let strategy = spec();
+    let (mut refused, mut loaded, mut adjacent, mut empty, mut list32, mut unsorted) =
+        (0, 0, 0, 0, 0, 0);
+    let mut sources = std::collections::HashMap::<ProtectionSource, usize>::new();
+    for _ in 0..CASES {
+        let spec = strategy
+            .new_tree(&mut runner)
+            .expect("the strategy draws")
+            .current();
+        list32 += usize::from(spec.list32);
+        unsorted += usize::from(!spec.descriptors.is_sorted_by_key(|&(base, _)| base));
+        match check(&spec) {
+            Outcome::Refused => refused += 1,
+            Outcome::Loaded {
+                adjacent: pairs,
+                empty: holes,
+                ..
+            } => {
+                loaded += 1;
+                adjacent += pairs;
+                empty += holes;
+                for (_, base, _) in expected_kept(&spec).0 {
+                    *sources
+                        .entry(expected_protection(&spec, base).1)
+                        .or_default() += 1;
+                }
+            }
+        }
+    }
+    println!(
+        "R4 property over {CASES} lists: loaded {loaded}, refused {refused}, adjacent pairs {adjacent}, empty descriptors {empty}, 32-bit lists {list32}, unsorted {unsorted}, sources {sources:?}"
+    );
+    let floor = CASES / 20;
+    for (what, count) in [
+        ("refused (overlapping) lists", refused),
+        ("loaded lists", loaded),
+        ("adjacent pairs in loaded lists", adjacent),
+        ("empty descriptors in loaded lists", empty),
+        ("32-bit memory lists", list32),
+        ("unsorted lists", unsorted),
+    ] {
+        assert!(
+            count >= floor,
+            "the draws reached only {count} {what}, under the floor of {floor}"
+        );
+    }
+    for source in [
+        ProtectionSource::Recorded,
+        ProtectionSource::Unrecognised,
+        ProtectionSource::Undescribed,
+        ProtectionSource::NoInfoStream,
+    ] {
+        let count = sources.get(&source).copied().unwrap_or(0);
+        assert!(
+            count >= floor,
+            "the draws gave only {count} regions a {source:?} permission, under the floor of {floor}"
+        );
+    }
+}
+
+/// A descriptor whose last byte is at or past the top of the address space
+/// has no exclusive `u64` end. Before task R4 the view kept it, and
+/// `captured_ranges()` and a `find_region` at its base overflowed (measured:
+/// a panic in the debug build for both shapes below). Now the view leaves it
+/// out and records it, and the loader refuses the dump naming it.
+#[test]
+fn a_range_running_past_the_top_of_the_address_space_is_refused_not_wrapped() {
+    // Ending exactly at 2^64, and running past it.
+    for (base, size) in [(u64::MAX - 0xfff, PAGE), (u64::MAX - 0x7ff, PAGE)] {
+        let spec = Spec {
+            descriptors: vec![(WINDOW, PAGE), (base, size)],
+            info: None,
+            list32: false,
+        };
+        let file = DumpFile::new(&spec);
+        let dump = minidump::Minidump::read_path(&file.0).expect("the synthetic dump parses");
+        let view = MinidumpMemory::new(&dump);
+        assert_eq!(view.memory_ranges(), vec![(WINDOW, WINDOW + PAGE)]);
+        assert_eq!(view.unaddressable_regions(), &[(base, size as usize)]);
+        assert!(view.overlapping_regions().is_empty());
+        assert!(view.find_region(base).is_none());
+        assert!(view.find_region(u64::MAX).is_none());
+
+        let error = MinidumpLoader::load(&file.0)
+            .err()
+            .expect("a range past the top of the address space must not load");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(&format!("captured range at {base:#x}"))
+                && message.contains("runs past the top of the 64-bit address space"),
+            "the refusal names the range: {message}"
+        );
+    }
+}

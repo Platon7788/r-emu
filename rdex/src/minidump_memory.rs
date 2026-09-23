@@ -154,6 +154,116 @@ fn translate_protection(protection: u32) -> Option<Permission> {
     }
 }
 
+/// Where a captured region's permission came from — the per-region form of
+/// [`MinidumpMemory::protections_are_synthetic`] and
+/// [`MinidumpMemory::guessed_protection_regions`], carried by each
+/// [`CapturedRegion`].
+///
+/// Only [`Recorded`](Self::Recorded) is the dump's own word; every other
+/// variant is a permission this code chose, and says why it had to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum ProtectionSource {
+    /// The `MemoryInfoListStream` entry at the region's base carries a Win32
+    /// protection constant, and the permission is its translation by
+    /// [`protection_to_permission`].
+    Recorded,
+    /// The entry at the region's base carries a value that is not a Win32
+    /// constant (`0`, from a writer that left the field blank, most often),
+    /// so the region is denied all access by this code's choice. Listed in
+    /// [`guessed_protection_regions`](MinidumpMemory::guessed_protection_regions).
+    Unrecognised,
+    /// The dump has a `MemoryInfoListStream`, but no entry of it holds the
+    /// region's base, so the region keeps a guessed `READ | WRITE | EXEC`.
+    /// Listed in
+    /// [`guessed_protection_regions`](MinidumpMemory::guessed_protection_regions).
+    Undescribed,
+    /// The dump has no `MemoryInfoListStream` at all: every region keeps a
+    /// guessed `READ | WRITE | EXEC`, and
+    /// [`protections_are_synthetic`](MinidumpMemory::protections_are_synthetic)
+    /// is `true`.
+    NoInfoStream,
+}
+
+impl ProtectionSource {
+    /// Whether the permission is this code's choice rather than the dump's —
+    /// every variant but [`Recorded`](Self::Recorded).
+    pub fn is_guess(self) -> bool {
+        self != ProtectionSource::Recorded
+    }
+}
+
+/// One captured range of a dump, as the region of guest memory rdex builds
+/// for it: its address, its bytes (borrowed from the mapped dump, nothing
+/// copied), its permission, and where that permission came from.
+///
+/// Served by
+/// [`MinidumpLoader::captured_regions`](crate::MinidumpLoader::captured_regions),
+/// which states the contract these obey. The bytes are the **dump's**: a view
+/// wrapped in a [`CowMemory`](remu64::CowMemory) keeps a guest's writes in
+/// its overlay, and they are not here.
+#[derive(Clone, Copy, Debug)]
+pub struct CapturedRegion<'a> {
+    address: u64,
+    data: &'a [u8],
+    permissions: Permission,
+    protection_source: ProtectionSource,
+}
+
+impl<'a> CapturedRegion<'a> {
+    /// The first address.
+    pub fn start(&self) -> u64 {
+        self.address
+    }
+
+    /// One past the last address: the region is `[start, end)`. Never wraps —
+    /// a dump holding a descriptor whose end would pass `u64::MAX` is refused
+    /// at load (see [`MinidumpMemory::unaddressable_regions`]).
+    pub fn end(&self) -> u64 {
+        self.address + self.data.len() as u64
+    }
+
+    /// How many bytes; never zero — an empty descriptor is no region.
+    pub fn size(&self) -> usize {
+        self.data.len()
+    }
+
+    /// The region's bytes as the dump holds them.
+    pub fn bytes(&self) -> &'a [u8] {
+        self.data
+    }
+
+    /// The permission the region is mapped with in the memory
+    /// `create_memory` builds, until a caller re-protects it there.
+    pub fn permissions(&self) -> Permission {
+        self.permissions
+    }
+
+    /// Whether [`permissions`](Self::permissions) is the dump's word or a
+    /// guess, and which guess.
+    pub fn protection_source(&self) -> ProtectionSource {
+        self.protection_source
+    }
+
+    /// Whether `address` is in `[start, end)`.
+    pub fn contains(&self, address: u64) -> bool {
+        self.address <= address && address - self.address < self.data.len() as u64
+    }
+
+    /// `len` bytes at `address` when all of `[address, address + len)` lies
+    /// in this region, else `None` — including for `len == 0` at an address
+    /// the region does not contain. The shape of VectRE's `bytes_at`, so a
+    /// read that fits one captured range is answered from that range alone.
+    pub fn bytes_at(&self, address: u64, len: usize) -> Option<&'a [u8]> {
+        if !self.contains(address) {
+            return None;
+        }
+        let offset = usize::try_from(address - self.address).ok()?;
+        self.data.get(offset..offset.checked_add(len)?)
+    }
+}
+
 /// Read-only guest memory backed directly by the mmap'd dump file.
 ///
 /// Every region here is a `&'a [u8]` *into the mapping* — nothing is copied,
@@ -215,6 +325,17 @@ pub struct MinidumpMemory<'a> {
     /// order `new` walks after sorting). See
     /// [`overlapping_regions`](Self::overlapping_regions).
     overlapping_regions: Vec<(u64, usize)>,
+    /// Captured ranges `new` left out because their end would pass
+    /// `u64::MAX`, as `(base_address, size)` in address order. See
+    /// [`unaddressable_regions`](Self::unaddressable_regions).
+    unaddressable_regions: Vec<(u64, usize)>,
+    /// Where each region's permission came from, `sources[i]` for
+    /// `regions[i]`, as [`new`](Self::new) decided it. The one fact
+    /// `guessed_regions` and `protections_synthetic` are read out of, and
+    /// what [`MinidumpLoader::captured_regions`](crate::MinidumpLoader::captured_regions)
+    /// serves; `protect` does not touch it, which is why no view-level
+    /// accessor pairs it with a region's *current* permission.
+    sources: Vec<ProtectionSource>,
     /// The mapping every slice in `regions` points into, when this view owns it
     /// rather than borrowing it — see [`from_arc`](Self::from_arc). `None` for
     /// a view built by [`new`](Self::new) from a borrow the caller keeps alive.
@@ -252,8 +373,9 @@ impl<'a> MinidumpMemory<'a> {
     /// what the failure means there, which is the point.
     pub fn new(dump: &'a MmapMinidump) -> Self {
         let mut regions = Vec::new();
-        let mut guessed_regions = Vec::new();
+        let mut sources = Vec::new();
         let mut overlapping_regions = Vec::new();
+        let mut unaddressable_regions = Vec::new();
 
         let info_list = dump.get_stream::<MinidumpMemoryInfoList>().ok();
         let protections_synthetic = info_list.is_none();
@@ -280,6 +402,18 @@ impl<'a> MinidumpMemory<'a> {
             for (base_address, bytes) in captured {
                 let size = bytes.len();
 
+                // A region is `[start, end)` with `end` a `u64`, so a range
+                // whose last byte is at or past the top of the address space
+                // has no end to give: kept, it made `memory_ranges` and every
+                // `find_region` near it overflow (task R4 found it; a panic
+                // in a debug build, a range ending at a wrapped address in a
+                // release one). Left out and recorded, like an overlap, and
+                // refused by the loader the same way.
+                let Some(end) = base_address.checked_add(size as u64) else {
+                    unaddressable_regions.push((base_address, size));
+                    continue;
+                };
+
                 // The region set must be overlap-free for `find_region` to
                 // name the region that holds an address (see `regions`). A
                 // range that starts inside the one kept before it is *left
@@ -294,36 +428,40 @@ impl<'a> MinidumpMemory<'a> {
                     overlapping_regions.push((base_address, size));
                     continue;
                 }
-                kept_end = base_address.saturating_add(size as u64);
+                kept_end = end;
 
-                let permissions = match info_list
+                let (permissions, source) = match info_list
                     .as_ref()
                     .and_then(|list| list.memory_info_at_address(base_address))
                 {
-                    Some(info) => {
-                        // A described range whose protection value means
-                        // nothing to us — `0` from a writer that left the field
-                        // blank, most often — is denied outright, which is the
-                        // safe direction but not one the dump asked for. That
-                        // is a guess like any other and goes on the record;
-                        // otherwise the caller sees bytes that were readable
-                        // under the old blanket-RWX behaviour turn into a hard
-                        // `PermissionDenied` with nothing to explain it.
-                        if !protection_is_recognised(info.raw.protection) {
-                            guessed_regions.push((base_address, size));
-                        }
-                        protection_to_permission(info.raw.protection)
-                    }
-                    None => {
-                        // Either there is no memory-info stream, or there is one
-                        // and it does not cover this range. Both are guesses; the
-                        // second is recorded per-region so a caller can see
-                        // exactly which ranges were invented.
-                        if !protections_synthetic {
-                            guessed_regions.push((base_address, size));
-                        }
-                        Permission::READ | Permission::WRITE | Permission::EXEC
-                    }
+                    // A described range whose protection value means nothing
+                    // to us — `0` from a writer that left the field blank,
+                    // most often — is denied outright, which is the safe
+                    // direction but not one the dump asked for. That is a
+                    // guess like any other and goes on the record; otherwise
+                    // the caller sees bytes that were readable under the old
+                    // blanket-RWX behaviour turn into a hard
+                    // `PermissionDenied` with nothing to explain it.
+                    Some(info) => (
+                        protection_to_permission(info.raw.protection),
+                        if protection_is_recognised(info.raw.protection) {
+                            ProtectionSource::Recorded
+                        } else {
+                            ProtectionSource::Unrecognised
+                        },
+                    ),
+                    // Either there is no memory-info stream, or there is one
+                    // and it does not cover this range. Both are guesses; the
+                    // second is recorded per-region so a caller can see
+                    // exactly which ranges were invented.
+                    None => (
+                        Permission::READ | Permission::WRITE | Permission::EXEC,
+                        if protections_synthetic {
+                            ProtectionSource::NoInfoStream
+                        } else {
+                            ProtectionSource::Undescribed
+                        },
+                    ),
                 };
 
                 let region = MemoryRegionRef {
@@ -335,8 +473,23 @@ impl<'a> MinidumpMemory<'a> {
                 // Ascending, because `captured` was sorted and every range
                 // kept starts at or after the end of the one before it.
                 regions.push(region);
+                sources.push(source);
             }
         }
+
+        // The per-range record of guesses is the sources read one way, so
+        // the two cannot disagree.
+        let guessed_regions = regions
+            .iter()
+            .zip(&sources)
+            .filter(|(_, source)| {
+                matches!(
+                    source,
+                    ProtectionSource::Unrecognised | ProtectionSource::Undescribed
+                )
+            })
+            .map(|(region, _)| (region.address, region.data.len()))
+            .collect();
 
         MinidumpMemory {
             starts: regions.iter().map(|region| region.address).collect(),
@@ -344,6 +497,8 @@ impl<'a> MinidumpMemory<'a> {
             protections_synthetic,
             guessed_regions,
             overlapping_regions,
+            unaddressable_regions,
+            sources,
             _dump: None,
         }
     }
@@ -417,10 +572,15 @@ impl<'a> MinidumpMemory<'a> {
         //   the trait's own signature.
         // - `memory_ranges()` returns an owned `Vec<(u64, u64)>` of addresses,
         //   which borrow nothing.
-        // - `guessed_protection_regions()` and `overlapping_regions()` return
+        // - `guessed_protection_regions()`, `overlapping_regions()` and
+        //   `unaddressable_regions()` return
         //   `&[(u64, usize)]` tied to `&self`, and their elements are integers
         //   regardless.
         // - `region_count()`, `protections_are_synthetic()` return scalars.
+        // - `captured_regions_of` returns `CapturedRegion<'a>`, but it is
+        //   `pub(crate)`, takes a `&'a MmapMinidump` rather than a view, and
+        //   builds its own view with `new` — never with this function — so
+        //   its `'a` is always a real borrow of a mapping the caller holds.
         // - `starts` is private and holds integers; `_dump` has no accessor.
         //
         // Anything added to this type that returns `'a` in its output must
@@ -457,12 +617,39 @@ impl<'a> MinidumpMemory<'a> {
         );
         MinidumpMemory {
             starts: regions.iter().map(|region| region.address).collect(),
+            sources: vec![ProtectionSource::NoInfoStream; regions.len()],
             regions,
             protections_synthetic: true,
             guessed_regions: Vec::new(),
             overlapping_regions: Vec::new(),
+            unaddressable_regions: Vec::new(),
             _dump: None,
         }
+    }
+
+    /// The captured regions of `dump`, each with its bytes borrowed for `'a`
+    /// and the permission and source [`new`](Self::new) gave it — built by
+    /// `new` itself, so they are the regions of every view of `dump` by
+    /// construction rather than by a second walk that could drift.
+    ///
+    /// `pub(crate)` and taking the dump rather than a view, for the
+    /// confinement [`from_arc`](Self::from_arc) relies on: the result carries
+    /// `'a` in its output, which is sound here because `'a` is the caller's
+    /// own borrow of `dump`, never the `'static` a `from_arc` view claims.
+    /// Its one caller is
+    /// [`MinidumpLoader::captured_regions`](crate::MinidumpLoader::captured_regions).
+    pub(crate) fn captured_regions_of(dump: &'a MmapMinidump) -> Vec<CapturedRegion<'a>> {
+        let view = MinidumpMemory::new(dump);
+        view.regions
+            .into_iter()
+            .zip(view.sources)
+            .map(|(region, protection_source)| CapturedRegion {
+                address: region.address,
+                data: region.data,
+                permissions: region.permissions,
+                protection_source,
+            })
+            .collect()
     }
 
     /// Whether the region protections are invented rather than read from the
@@ -512,6 +699,22 @@ impl<'a> MinidumpMemory<'a> {
     /// two share a base (the sort is stable).
     pub fn overlapping_regions(&self) -> &[(u64, usize)] {
         &self.overlapping_regions
+    }
+
+    /// Captured ranges this view left out because their last byte is at or
+    /// past the top of the 64-bit address space, as `(base_address, size)`.
+    ///
+    /// A region is `[start, end)` with `end` a `u64`, and such a range has no
+    /// `end` to give. No user-mode dump holds one — the top of the address
+    /// space is kernel memory — so a range there is a malformed descriptor,
+    /// and [`MinidumpLoader`](crate::MinidumpLoader) refuses the dump at load.
+    /// As with [`overlapping_regions`](Self::overlapping_regions), the list is
+    /// for a caller of [`new`](Self::new), which stays infallible: the
+    /// missing bytes are visible rather than merely absent. Before task R4
+    /// such a range was kept, and `memory_ranges` or a lookup near it
+    /// overflowed.
+    pub fn unaddressable_regions(&self) -> &[(u64, usize)] {
+        &self.unaddressable_regions
     }
 
     /// The regions this view holds, borrowed for no longer than the view.

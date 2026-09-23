@@ -569,7 +569,16 @@ impl<'a> MinidumpLoader<'a> {
             captured.sort_by_key(|&(base_address, _)| base_address);
             let mut previous: Option<(u64, u64)> = None;
             for &(base_address, size) in &captured {
-                let end = base_address.saturating_add(size as u64);
+                // A range whose last byte is at or past the top of the
+                // address space has no exclusive `u64` end, so it cannot be a
+                // region or a `(start, end)` in `captured_ranges`; before task
+                // R4 it loaded and those overflowed (see
+                // `MinidumpMemory::unaddressable_regions`).
+                let Some(end) = base_address.checked_add(size as u64) else {
+                    bail!(
+                        "minidump's memory list is malformed: captured range at {base_address:#x} of {size:#x} bytes runs past the top of the 64-bit address space"
+                    );
+                };
                 if let Some((kept_start, kept_end)) = previous
                     && base_address < kept_end
                 {
@@ -961,12 +970,14 @@ impl<'a> MinidumpLoader<'a> {
     /// A fresh memory view of this dump, borrowed from the loader.
     ///
     /// Cheap enough for the occasional metadata question — it walks the memory
-    /// and memory-info streams once and builds a `BTreeMap` of slice
-    /// references, copying no dump bytes. The three `ProcessTrait` queries
-    /// below go through it rather than caching one, because caching would
-    /// mean storing a view that borrows `self` inside `self`.
+    /// and memory-info streams once and builds a sorted `Vec` of slice
+    /// references, copying no dump bytes. The `ProcessTrait` queries below
+    /// go through it (or, for `captured_regions` and `captured_ranges`,
+    /// through [`MinidumpMemory::new`] directly) rather than caching one,
+    /// because caching would mean storing a view that borrows `self` inside
+    /// `self`.
     ///
-    /// [`MinidumpMemory::new`] is infallible, which matters here: these three
+    /// [`MinidumpMemory::new`] is infallible, which matters here: these
     /// answer through `ProcessTrait` signatures that have no error channel, so
     /// an error would have had to become an empty/`false` answer — and for
     /// `captured_ranges` empty is the reading that tells the zero-page filler
@@ -975,12 +986,66 @@ impl<'a> MinidumpLoader<'a> {
         MinidumpMemory::new(self.dump.get())
     }
 
-    /// The `(start, end)` ranges this dump actually captured — exactly
-    /// [`MinidumpMemory::memory_ranges`], which is what
+    /// Every captured range of this dump as the region of guest memory rdex
+    /// builds for it, ascending by address — task R4, VectRE's request R4.
+    ///
+    /// # The contract
+    ///
+    /// - **One region per non-empty descriptor** of the memory list the dump
+    ///   serves (`Memory64ListStream` when it has one, else
+    ///   `MemoryListStream`; the `minidump` crate reads one, never both). A
+    ///   descriptor holding no bytes is no region.
+    /// - **Never merged, never split.** Two descriptors that touch are two
+    ///   regions, not one: a read across the seam crosses two regions, and a
+    ///   caller wanting bytes for `[a, b)` gets them from one region only when
+    ///   one captured range holds all of it. Not merging is deliberate: on a
+    ///   `MiniDumpWithFullMemory` dump of a live process (task R4's
+    ///   measurement, `minidump_host_oracle.rs`) the writer's adjacent
+    ///   descriptors are where the memory-info protection changes, and
+    ///   merging them would give one region two permissions.
+    /// - **Ascending and disjoint.** A dump whose descriptors overlap is
+    ///   refused at load, so no captured range is partly or wholly missing
+    ///   from the regions of a loaded dump.
+    /// - [`captured_ranges`](Self::captured_ranges) **is** these regions'
+    ///   `(start, end)`, in this order — defined from this iterator, so the
+    ///   two cannot drift.
+    /// - **They are the regions of [`create_memory`](ProcessTrait::create_memory).**
+    ///   The `VmMemory` it returns is built by the same
+    ///   [`MinidumpMemory::new`] that builds these, so each captured range
+    ///   lies in exactly one region of it — the region with the same start,
+    ///   end, bytes and (until a caller re-protects it) permission.
+    ///   `find_region` on that memory at any address of a captured range
+    ///   answers that range's region.
+    /// - **Each region says where its permission came from**
+    ///   ([`ProtectionSource`](crate::minidump_memory::ProtectionSource)):
+    ///   recorded by the dump, or which of three guesses.
+    ///   [`guessed_protection_regions`](Self::guessed_protection_regions) is
+    ///   exactly the regions whose source is `Unrecognised` or
+    ///   `Undescribed`.
+    ///
+    /// The bytes are the dump's, borrowed for as long as the loader: this
+    /// belongs to the loader and its base view, not to a
+    /// [`CowMemory`](remu64::CowMemory) over the `VmMemory`, whose overlay
+    /// may hold writes these do not show.
+    ///
+    /// Held by `tests/captured_regions_test.rs` (a property over synthetic
+    /// memory lists: unsorted, adjacent, empty, overlapping, unaligned) and
+    /// by `minidump_host_oracle.rs` on real `MiniDumpWriteDump` output.
+    pub fn captured_regions(
+        &self,
+    ) -> impl ExactSizeIterator<Item = crate::minidump_memory::CapturedRegion<'_>> {
+        MinidumpMemory::captured_regions_of(self.dump.get()).into_iter()
+    }
+
+    /// The `(start, end)` ranges this dump actually captured, exclusive at the
+    /// end — the ranges of [`captured_regions`](Self::captured_regions), in
+    /// its order, and under its contract. This is what
     /// [`FunctionExecutor::enable_zero_fill`](crate::FunctionExecutor::enable_zero_fill)
     /// wants.
     pub fn captured_ranges(&self) -> Vec<(u64, u64)> {
-        self.memory_view().memory_ranges()
+        self.captured_regions()
+            .map(|region| (region.start(), region.end()))
+            .collect()
     }
 
     /// Whether this dump's region protections are guessed rather than

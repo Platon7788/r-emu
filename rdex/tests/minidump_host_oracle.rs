@@ -198,7 +198,7 @@ mod oracle {
     /// set.
     pub(super) const COMPILED: () = ();
     use rdex::minidump_loader::MinidumpLoader;
-    use rdex::minidump_memory::{MinidumpMemory, protection_is_recognised};
+    use rdex::minidump_memory::{MinidumpMemory, ProtectionSource, protection_is_recognised};
     use rdex::process_trait::ProcessTrait;
     use rdex::thread_context::{GPR_ENCODING_ORDER, apply_thread_context};
     use rdex::zero_fill::ZeroPageFiller;
@@ -212,8 +212,8 @@ mod oracle {
     use std::sync::OnceLock;
 
     use super::dump_fixture::{
-        self, Handle, MINIDUMP_NORMAL, MINIDUMP_WITH_FULL_MEMORY_INFO, system_export, wide,
-        write_dump,
+        self, Handle, MINIDUMP_NORMAL, MINIDUMP_WITH_FULL_MEMORY, MINIDUMP_WITH_FULL_MEMORY_INFO,
+        system_export, wide, write_dump,
     };
 
     // =======================================================================
@@ -1504,6 +1504,217 @@ mod oracle {
                 "with nothing to read, the historical blanket RWX is what is left — and the \
                  synthetic flag is the only warning a caller gets"
             );
+        }
+
+        /// What a real writer's memory list looks like against the contract
+        /// task R4 states (VectRE's request R4): counted straight out of the
+        /// raw descriptors with the `minidump` crate, not through rdex.
+        #[derive(Debug, Default)]
+        struct ListShape {
+            /// Descriptors in the list the crate serves (`Memory64List` when
+            /// the dump has one, else `MemoryList`).
+            descriptors: usize,
+            /// Descriptors holding no bytes.
+            empty: usize,
+            /// Non-empty descriptors starting inside the one before them in
+            /// address order: the case that could leave a range partly or
+            /// wholly outside every region.
+            overlapping: usize,
+            /// Neighbours in address order where one ends on the byte the next
+            /// begins: the case where a reader asking for bytes across the
+            /// seam crosses two regions.
+            adjacent_pairs: usize,
+            /// Of those, the pairs whose memory-info entries carry one
+            /// protection: the ones a merge would not have to lose a
+            /// permission to join.
+            adjacent_same_protection: usize,
+            /// Whether the dump carries both lists, so that the crate serves
+            /// one and silently ignores the other.
+            both_lists: bool,
+            /// Non-empty descriptors not wholly inside the memory-info entry
+            /// at their base: their permission is taken from that entry and
+            /// may not describe the tail.
+            spanning_info_entries: usize,
+            /// Of those, the ones whose later entries carry a different
+            /// protection than the first.
+            spanning_mixed_protection: usize,
+        }
+
+        fn list_shape(path: &std::path::Path) -> ListShape {
+            use minidump::{
+                Minidump, MinidumpMemory64List, MinidumpMemoryInfoList, MinidumpMemoryList,
+                UnifiedMemory,
+            };
+            let dump = Minidump::read_path(path).expect("the dump this test wrote parses");
+            let mut shape = ListShape {
+                both_lists: dump.get_stream::<MinidumpMemory64List>().is_ok()
+                    && dump.get_stream::<MinidumpMemoryList>().is_ok(),
+                ..ListShape::default()
+            };
+            let info = dump.get_stream::<MinidumpMemoryInfoList>().ok();
+            let mut ranges: Vec<(u64, u64)> = Vec::new();
+            for memory in dump.get_memory().expect("a memory list").iter() {
+                let (base, size) = match memory {
+                    UnifiedMemory::Memory(m) => (m.base_address, m.bytes.len() as u64),
+                    UnifiedMemory::Memory64(m) => (m.base_address, m.bytes.len() as u64),
+                };
+                shape.descriptors += 1;
+                if size == 0 {
+                    shape.empty += 1;
+                } else {
+                    ranges.push((base, base + size));
+                }
+            }
+            ranges.sort_unstable();
+            let protection_at = |address: u64| {
+                info.as_ref()
+                    .and_then(|info| info.memory_info_at_address(address))
+                    .map(|entry| entry.raw.protection)
+            };
+            for pair in ranges.windows(2) {
+                if pair[1].0 < pair[0].1 {
+                    shape.overlapping += 1;
+                } else if pair[1].0 == pair[0].1 {
+                    shape.adjacent_pairs += 1;
+                    if protection_at(pair[0].0).is_some()
+                        && protection_at(pair[0].0) == protection_at(pair[1].0)
+                    {
+                        shape.adjacent_same_protection += 1;
+                    }
+                }
+            }
+            if let Some(info) = info {
+                for &(start, end) in &ranges {
+                    let Some(first) = info.memory_info_at_address(start) else {
+                        continue;
+                    };
+                    let mut entry_end = first.raw.base_address + first.raw.region_size;
+                    if entry_end >= end {
+                        continue;
+                    }
+                    shape.spanning_info_entries += 1;
+                    let mut mixed = false;
+                    while entry_end < end {
+                        match info.memory_info_at_address(entry_end) {
+                            Some(next) => {
+                                mixed |= next.raw.protection != first.raw.protection;
+                                entry_end = next.raw.base_address + next.raw.region_size;
+                            }
+                            None => {
+                                mixed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if mixed {
+                        shape.spanning_mixed_protection += 1;
+                    }
+                }
+            }
+            shape
+        }
+
+        /// Task R4 (VectRE's request R4) on real `MiniDumpWriteDump` output:
+        /// every range `captured_ranges` reports lies in exactly one region of
+        /// the memory `create_memory` builds, that region *is* the range, and
+        /// the region's bytes are the dump's. Three writer shapes —
+        /// `MiniDumpNormal` with and without `MiniDumpWithFullMemoryInfo` over
+        /// the ranges this fixture offered, and a `MiniDumpWithFullMemory` of
+        /// the whole process — each measured for the cases that could break
+        /// the correspondence and printed (`-- --nocapture`).
+        #[test]
+        fn every_captured_range_of_a_real_dump_is_exactly_one_region_of_its_memory() {
+            let fixture = fixture();
+            let full = fixture.dir.join("full-memory.dmp");
+            if !full.exists() {
+                write_dump(
+                    &full,
+                    MINIDUMP_WITH_FULL_MEMORY | MINIDUMP_WITH_FULL_MEMORY_INFO,
+                    Vec::new(),
+                );
+            }
+            for (name, path) in [
+                ("Normal+FullMemoryInfo", &fixture.dump_with_info),
+                ("Normal", &fixture.dump_without_info),
+                ("FullMemory+FullMemoryInfo", &full),
+            ] {
+                let shape = list_shape(path);
+                println!("R4 {name}: {shape:?}");
+                assert!(
+                    !shape.both_lists,
+                    "{name}: the dump carries both memory lists, and the minidump crate serves only the 64-bit one, so the other's ranges would be in no region at all"
+                );
+                assert_eq!(
+                    shape.overlapping, 0,
+                    "{name}: a writer's descriptors overlap"
+                );
+                let loader = MinidumpLoader::load(path).expect("the dump this test wrote loads");
+                let memory = loader.create_memory().expect("a dump's memory");
+                let ranges = loader.captured_ranges();
+                assert_eq!(
+                    ranges.len(),
+                    shape.descriptors - shape.empty,
+                    "{name}: one captured range per non-empty descriptor, none merged or split"
+                );
+                for &(start, end) in &ranges {
+                    let region = memory
+                        .find_region(start)
+                        .unwrap_or_else(|| panic!("{name}: {start:#x} is captured"));
+                    assert_eq!(
+                        (region.start(), region.end()),
+                        (start, end),
+                        "{name}: the region holding a captured range's first byte is that range"
+                    );
+                    let last = memory.find_region(end - 1).expect("captured");
+                    assert_eq!(last.start(), start, "{name}: and its last byte");
+                }
+
+                // The iterator: the same ranges, the raw descriptors' bytes,
+                // the memory's permission, and a source that is the dump's
+                // word exactly when it carries the memory-info stream.
+                let raw = minidump::Minidump::read_path(path).expect("parses");
+                let mut descriptors: Vec<(u64, &[u8])> = raw
+                    .get_memory()
+                    .expect("a memory list")
+                    .iter()
+                    .map(|memory| match memory {
+                        minidump::UnifiedMemory::Memory(m) => (m.base_address, m.bytes),
+                        minidump::UnifiedMemory::Memory64(m) => (m.base_address, m.bytes),
+                    })
+                    .filter(|(_, bytes)| !bytes.is_empty())
+                    .collect();
+                descriptors.sort_by_key(|&(base, _)| base);
+                let regions: Vec<_> = loader.captured_regions().collect();
+                assert_eq!(
+                    regions
+                        .iter()
+                        .map(|region| (region.start(), region.end()))
+                        .collect::<Vec<_>>(),
+                    ranges,
+                    "{name}: captured_ranges() is the iterator's ranges"
+                );
+                assert_eq!(regions.len(), descriptors.len());
+                let with_info = name.contains("FullMemoryInfo");
+                for (region, &(base, bytes)) in regions.iter().zip(&descriptors) {
+                    assert_eq!(region.start(), base);
+                    assert!(
+                        region.bytes() == bytes,
+                        "{name}: the region at {base:#x} serves its descriptor's bytes"
+                    );
+                    let found = memory.find_region(base).expect("captured");
+                    assert_eq!(found.permissions.bits(), region.permissions().bits());
+                    assert!(found.data == region.bytes());
+                    assert_eq!(
+                        region.protection_source(),
+                        if with_info {
+                            ProtectionSource::Recorded
+                        } else {
+                            ProtectionSource::NoInfoStream
+                        },
+                        "{name}: the region at {base:#x}"
+                    );
+                }
+            }
         }
 
         /// A write through the `CowMemory` overlay must reach the overlay and

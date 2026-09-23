@@ -113,7 +113,9 @@ pub use execution_controller::{ExecutionController, ExecutionHooks};
 pub use executor::{FunctionExecutor, Win32CallOutcome};
 pub use fastcall::{ArgumentType, CallingConvention, FName, FString, MarshalledCall, ReturnKind};
 pub use minidump_loader::{ExceptionRecord, MinidumpLoader, ThreadInfo, TokenInfo, Wow64View};
-pub use minidump_memory::{MinidumpMemory, protection_to_permission};
+pub use minidump_memory::{
+    CapturedRegion, MinidumpMemory, ProtectionSource, protection_to_permission,
+};
 pub use minidump_streams::{
     JobCommitUsage, ProcessVmCounters, SystemBasicInfo, SystemBasicPerformanceInfo,
     SystemFileCacheInfo, SystemMemoryInfo, SystemPerformanceInfo, parse_function_table_stream,
