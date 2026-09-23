@@ -23,7 +23,16 @@
 //! extended state beyond x87/SSE/AVX, and real-mode segmentation — is on the
 //! [crate root](crate), together with which of them fail loudly and which one
 //! does not.
-#![allow(clippy::neg_cmp_op_on_partial_ord)]
+
+// `!(a < b)` is not `a >= b` when one operand is a NaN, and the SSE/AVX compare
+// predicates in `instructions/mod.rs` (`NLT_US`, `NLE_US`, `NGE_US`, `NGT_US`)
+// are defined by the SDM as exactly that negation — the four places this lint
+// fires. Taking its advice would change the answer for unordered operands.
+//
+// `expect` rather than `allow`: the day those four stop being written this way,
+// the attribute is stale and the compiler says so rather than the line staying
+// here suppressing a lint nothing raises.
+#![expect(clippy::neg_cmp_op_on_partial_ord)]
 
 mod decode_cache;
 mod evex;

@@ -272,8 +272,9 @@ mod oracle {
             pub base_priority: i32,
         }
 
-        /// `CONTEXT` for AMD64: 1232 bytes, 16-byte aligned. The offsets that
-        /// matter are checked against the architecture at run time by
+        /// `CONTEXT` for AMD64: 1232 bytes, 16-byte aligned — pinned below by
+        /// the compiler. The field *offsets* that matter are checked against
+        /// the architecture at run time by
         /// `the_context_layout_is_the_one_windows_uses`, rather than trusted
         /// because they were typed correctly.
         #[repr(C, align(16))]
@@ -329,6 +330,15 @@ mod oracle {
             pub last_exception_to_rip: u64,
             pub last_exception_from_rip: u64,
         }
+
+        /// The size and alignment `GetThreadContext` and `MiniDumpWriteDump`
+        /// require. Both are facts about this declaration alone, so they are
+        /// checked when it is compiled rather than when a test is run — the
+        /// same shape `minidump_streams_host_oracle.rs` and `dump_fixture`
+        /// already use. Get either wrong and the two calls above write past
+        /// or short of the buffer this type is.
+        const _: () = assert!(std::mem::size_of::<Context>() == 1232);
+        const _: () = assert!(std::mem::align_of::<Context>() == 16);
 
         impl Default for Context {
             fn default() -> Self {
@@ -849,8 +859,10 @@ mod oracle {
         let base = &context as *const win32::Context as usize;
         let offset_of = |field: *const u8| field as usize - base;
 
-        assert_eq!(size_of::<win32::Context>(), 1232);
-        assert_eq!(align_of::<win32::Context>(), 16);
+        // The size and alignment used to be asserted here; they are compiler
+        // checks beside the declaration now (`mod win32`), because neither
+        // needs a running test to be true. The offsets below do not follow:
+        // they are read off a live value.
         assert_eq!(
             offset_of((&raw const context.context_flags).cast::<u8>()),
             0x30

@@ -141,6 +141,16 @@ struct Entry {
     len: u8,
 }
 
+/// The layout claim in this module's documentation, checked by the compiler
+/// rather than asserted in prose. If a future `iced_x86` grows `Instruction`,
+/// this says so — as a build failure, in the diff that raises the dependency —
+/// instead of the cache quietly costing two lines a lookup.
+///
+/// It was a `#[test]` until wave 6 task HYG, which is to say it was a fact
+/// that only held if someone ran the tests. At item scope it holds for every
+/// build, including a consumer's.
+const _: () = assert!(std::mem::size_of::<Entry>() == 64);
+
 impl Default for Entry {
     fn default() -> Self {
         Self {
@@ -332,13 +342,9 @@ mod tests {
         cache.insert(ip, bitness, bytes.len(), &buf, inst);
     }
 
-    #[test]
-    fn an_entry_is_one_cache_line() {
-        // The layout claim in this module's documentation, measured rather than
-        // asserted in prose. If a future `iced_x86` grows `Instruction`, this
-        // says so instead of the cache quietly costing two lines a lookup.
-        assert_eq!(std::mem::size_of::<Entry>(), 64);
-    }
+    // `an_entry_is_one_cache_line` was here. It is now the `const _: () =
+    // assert!(size_of::<Entry>() == 64)` beside `Entry` itself: the same
+    // claim, checked by every build instead of by every test run.
 
     #[test]
     fn a_cold_cache_allocates_nothing_and_hits_nothing() {

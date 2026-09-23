@@ -1038,7 +1038,9 @@ impl ClassHierarchy {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    // `expect`: if this walk ever loses an argument — to a state struct, say —
+    // the attribute is stale and the compiler is the one that notices.
+    #[expect(clippy::too_many_arguments)]
     fn walk_paths(
         &self,
         at: ClassId,

@@ -333,8 +333,10 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
 
         // A one-off per-operand-size dispatch bundle; a named alias would not
-        // read more clearly than the destructured tuple it feeds.
-        #[allow(clippy::type_complexity)]
+        // read more clearly than the destructured tuple it feeds. `expect`, so
+        // that naming or simplifying the tuple turns the attribute red rather
+        // than leaving it behind.
+        #[expect(clippy::type_complexity)]
         let (dividend, quotient_min, quotient_max, ax_reg, dx_reg, mask, sign_extend): (
             i128,
             i128,

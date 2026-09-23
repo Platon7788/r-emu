@@ -67,7 +67,11 @@ use std::fmt;
 /// architecture's own register names, they mean exactly what the manual says
 /// they mean, and a hundred and forty-eight lines of `/// The RCX register.`
 /// would bury the four paragraphs above without adding anything to them.
-#[allow(missing_docs)]
+///
+/// `expect` rather than `allow`: if the variants are ever documented, the
+/// attribute is stale, and this way the compiler says so instead of the line
+/// sitting here claiming a decision nobody is making any more.
+#[expect(missing_docs)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Register {
     RAX,

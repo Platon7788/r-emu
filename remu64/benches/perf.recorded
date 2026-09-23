@@ -740,7 +740,27 @@
 
 host: Intel Core i7-11700, 8 cores / 16 threads, 2.50 GHz base, Windows 11 Pro 26200, quiet but not bare (see the preamble)
 measured: 2026-09-18, the commit this file is part of (wave 2 merged on top of 2318f3c), rustc 1.98.1 (48a229cea 2026-09-01)
-engine-digest: ae1195b12daa47fe 39
+engine-digest: 6b5b3acd6228be27 39
+note: Re-digested on 2026-09-23 (wave 6 task HYG) with a note, not a run, and
+note: this time the claim is the strong one: the numbers below cannot have
+note: moved, because nothing that reaches the code generator changed.
+note: Everything this task touched under `remu64/src` is one of two things.
+note: (1) Compile-time items that lower to nothing: `error.rs` and
+note: `engine/decode_cache.rs` each gained a `const _: () = assert!(...)` on a
+note: `size_of`, and `decode_cache.rs` lost the `#[cfg(test)]` test that used
+note: to make the same assertion at run time -- a test function is not in the
+note: library build at all. (2) Lint attributes: five `allow` became `expect`
+note: (`cpu.rs`, `engine.rs`, `instructions/arithmetic.rs`), and a lint level
+note: is an instruction to the diagnostics machinery, not an input to codegen.
+note: No function body, no type, no field, no `match` arm and no constant
+note: *value* changed; `git diff` over `remu64/src` for this task is
+note: attributes, const items and comments. The digest moved because the
+note: attribute spellings and the two const items are lines of code, which is
+note: exactly what the digest is for.
+note: The layout mechanism `a924d90` recorded is ruled out here rather than
+note: merely hoped away: no compiled function gained or lost an instruction,
+note: and nothing changed size -- the two new const items assert that, at 64
+note: bytes for `decode_cache::Entry` and 48 for `EmulatorError`.
 note: Re-digested on 2026-09-22 (wave 6 task FAR) with a note, not a run: the
 note: host was not idle (other worktrees building), so the record was NOT
 note: re-taken. What changed under `remu64/src`: `control_flow.rs` gained

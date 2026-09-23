@@ -37,8 +37,10 @@ where
     // [`Self::new`] takes the synthetic PEB out of it and the field is then
     // only an anchor holding `P` and `'a` on the struct. Deleting it means a
     // `PhantomData` and a wider change than a docs pass should make, so the
-    // `allow` records the state rather than hiding it.
-    #[allow(dead_code)]
+    // attribute records the state rather than hiding it. It is an `expect`,
+    // which is that sentence as the compiler understands it: the day something
+    // reads the field, the attribute is the thing that goes red.
+    #[expect(dead_code)]
     process: &'a P,
     /// The trace sink, shared with the [`FunctionExecutor`](crate::FunctionExecutor)
     /// that owns it — `pub(crate)` only so the executor can ask whether

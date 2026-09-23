@@ -2,12 +2,15 @@
 //! one `unsafe` block and cannot honestly claim otherwise: the mmap keepalive
 //! in `minidump_memory.rs`, which extends an `Arc`'s target to `'static` and
 //! carries a page of argument for why that is sound. It is marked with an
-//! explicit `#[allow(unsafe_code)]` at the site.
+//! explicit `#[expect(unsafe_code)]` at the site — `expect` rather than
+//! `allow`, so the attribute is also red if the `unsafe` it covers goes away.
+//! That is the spelling to grep for; there is exactly one.
 //!
 //! The difference matters: `deny` means the next `unsafe` block here is a
-//! compile error until someone writes an `allow` for it, and an `allow` is a
-//! line a reviewer sees in the diff. A crate that already contains `unsafe`
-//! cannot use `forbid`, but it can still make each instance argue for itself.
+//! compile error until someone writes an `allow` or an `expect` for it, and
+//! either is a line a reviewer sees in the diff. A crate that already contains
+//! `unsafe` cannot use `forbid`, but it can still make each instance argue for
+//! itself.
 #![deny(unsafe_code)]
 // Every public item carries a doc comment, and this is what keeps it that way:
 // `cargo xtask gate` runs clippy with `-D warnings`, so a new `pub` item with

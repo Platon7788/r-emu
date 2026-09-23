@@ -592,47 +592,41 @@ pub fn apply_x86(engine: &mut GuestEngine, context: &GuestContext) -> Result<()>
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+// The two groups below were `#[test]`s until wave 6 task HYG. Every operand in
+// them is a `const`, so nothing about them needed a test binary to run: they
+// are arithmetic the compiler can do, and now does, on every build of this
+// crate — including a consumer's, where this crate's tests never run.
 
-    /// The x86 offsets are `winnt.h`'s: the six integer slots are
-    /// contiguous from `Edi`, `Ebp` follows `Eax`, `Eip` follows `Ebp`, the
-    /// control set ends at `ExtendedRegisters`, and the record is 716 bytes.
-    /// The host oracle pins the same facts against a real capture.
-    #[test]
-    fn the_x86_offsets_are_consistent_with_each_other() {
-        assert_eq!(CONTEXT32_SEG_GS, 0x1c + 112);
-        assert_eq!(CONTEXT32_SEG_GS + 16, CONTEXT32_EDI);
-        assert_eq!(CONTEXT32_EDI + 20, CONTEXT32_EAX);
-        assert_eq!(CONTEXT32_EAX + 4, CONTEXT32_EBP);
-        assert_eq!(CONTEXT32_EBP + 4, CONTEXT32_EIP);
-        assert_eq!(CONTEXT32_ESP + 8, CONTEXT32_EXTENDED_REGISTERS);
-        assert_eq!(CONTEXT32_EXTENDED_REGISTERS + 512, CONTEXT32_SIZE);
-        assert_eq!(CONTEXT32_SIZE, 716);
-        assert_eq!(CAPTURED_CONTEXT32_FLAGS, 0x0001_0007);
-        assert_eq!(
-            EXCEPTION_CONTEXT32_FLAGS,
-            CAPTURED_CONTEXT32_FLAGS | CONTEXT32_FLOATING_POINT | 0x10 | CONTEXT32_EXTENDED | 0x40
-        );
-    }
+// The x86 offsets are `winnt.h`'s: the six integer slots are contiguous from
+// `Edi`, `Ebp` follows `Eax`, `Eip` follows `Ebp`, the control set ends at
+// `ExtendedRegisters`, and the record is 716 bytes. The host oracle pins the
+// same facts against a real capture; these pin the arithmetic between the
+// constants, so a typo in one is not two typos that agree.
+const _: () = assert!(CONTEXT32_SEG_GS == 0x1c + 112);
+const _: () = assert!(CONTEXT32_SEG_GS + 16 == CONTEXT32_EDI);
+const _: () = assert!(CONTEXT32_EDI + 20 == CONTEXT32_EAX);
+const _: () = assert!(CONTEXT32_EAX + 4 == CONTEXT32_EBP);
+const _: () = assert!(CONTEXT32_EBP + 4 == CONTEXT32_EIP);
+const _: () = assert!(CONTEXT32_ESP + 8 == CONTEXT32_EXTENDED_REGISTERS);
+const _: () = assert!(CONTEXT32_EXTENDED_REGISTERS + 512 == CONTEXT32_SIZE);
+const _: () = assert!(CONTEXT32_SIZE == 716);
+const _: () = assert!(CAPTURED_CONTEXT32_FLAGS == 0x0001_0007);
+const _: () = assert!(
+    EXCEPTION_CONTEXT32_FLAGS
+        == CAPTURED_CONTEXT32_FLAGS | CONTEXT32_FLOATING_POINT | 0x10 | CONTEXT32_EXTENDED | 0x40
+);
 
-    /// The offsets are `winnt.h`'s: the sixteen GPRs sit at `0x78` in
-    /// encoding order so `Rsp` is the fifth, `Rip` follows `R15`, and the
-    /// XMMs sit `0xa0` into the FXSAVE image. The host oracle pins the same
-    /// facts against a real capture; this pins the arithmetic between the
-    /// constants so a typo in one is not two typos that agree.
-    #[test]
-    fn the_offsets_are_consistent_with_each_other() {
-        assert_eq!(CONTEXT_RSP, 0x98);
-        assert_eq!(CONTEXT_RAX + 16 * 8, CONTEXT_RIP);
-        assert_eq!(CONTEXT_RIP + 8, CONTEXT_FLT_SAVE);
-        assert_eq!(CONTEXT_XMM0, 0x1a0);
-        assert_eq!(CONTEXT_XMM0 + 15 * 16, 0x290);
-        assert_eq!(CONTEXT_XMM_END, 0x2a0);
-        assert_eq!(CONTEXT_FLT_SAVE + 512, 0x300);
-        assert_eq!(CONTEXT_SIZE, 1232);
-        assert_eq!(CAPTURED_CONTEXT_FLAGS, 0x0010_000f);
-        assert_eq!(CONTEXT_FULL, 0x0010_000b);
-    }
-}
+// The x64 offsets are `winnt.h`'s: the sixteen GPRs sit at `0x78` in encoding
+// order so `Rsp` is the fifth, `Rip` follows `R15`, and the XMMs sit `0xa0`
+// into the FXSAVE image. Same division of labour as above — the host oracle
+// checks these against a real capture, these check them against each other.
+const _: () = assert!(CONTEXT_RSP == 0x98);
+const _: () = assert!(CONTEXT_RAX + 16 * 8 == CONTEXT_RIP);
+const _: () = assert!(CONTEXT_RIP + 8 == CONTEXT_FLT_SAVE);
+const _: () = assert!(CONTEXT_XMM0 == 0x1a0);
+const _: () = assert!(CONTEXT_XMM0 + 15 * 16 == 0x290);
+const _: () = assert!(CONTEXT_XMM_END == 0x2a0);
+const _: () = assert!(CONTEXT_FLT_SAVE + 512 == 0x300);
+const _: () = assert!(CONTEXT_SIZE == 1232);
+const _: () = assert!(CAPTURED_CONTEXT_FLAGS == 0x0010_000f);
+const _: () = assert!(CONTEXT_FULL == 0x0010_000b);

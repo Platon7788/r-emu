@@ -318,6 +318,27 @@ pub enum EmulatorError {
     },
 }
 
+/// **[`EmulatorError`] is 48 bytes, and a change to that is a compile error.**
+///
+/// The number is measured, not added up from the fields: a probe of the form
+/// `const _: [(); 0] = [(); size_of::<EmulatorError>()];` was compiled and the
+/// mismatch it printed is the 48 below (stable 1.98.1, x86-64, 2026-09-23).
+/// The same probe put `Result<u64>` and `Result<()>` at 48 as well — the tag
+/// of this enum leaves a niche wide enough for `Ok`'s payload, so a `Result`
+/// built from it costs exactly what the error does and not a word more.
+///
+/// Why it is worth a line here at all: this type is the `E` of every `Result`
+/// the per-instruction path returns — `read_operand`'s `Result<u64>`, the
+/// `Result<()>` of every handler — so a variant that widens the enum widens
+/// every one of those returns at once. That happened already and nothing
+/// said so: the two far-transfer variants took it from 32 bytes to these 48.
+///
+/// Written as `==` rather than `<=` on purpose. A shrink is as much a change
+/// to the per-instruction path as a growth, and boxing a payload — which is
+/// the next thing anyone will do to this enum — should have to say so in a
+/// reviewed diff rather than pass under a ceiling.
+const _: () = assert!(std::mem::size_of::<EmulatorError>() == 48);
+
 /// `16`, `32` or `64`: the bits of a code width, for a message.
 fn code_width_bits(width: crate::EngineMode) -> u32 {
     match width {

@@ -406,11 +406,17 @@ impl<'a> MinidumpMemory<'a> {
         // either shorten to `&self` or be `pub(crate)`.
 
         // The crate is `#![deny(unsafe_code)]`; this is the one exception, and
-        // the argument for it is everything above. The `allow` is here rather
+        // the argument for it is everything above. The attribute is here rather
         // than at the crate root so that the next `unsafe` block in `rdex` is a
         // compile error until someone writes its own line like this one — and
         // writes it where a reviewer reads the reasoning next to it.
-        #[allow(unsafe_code)]
+        //
+        // `expect` rather than `allow`, and that is the whole ratchet: the day
+        // this keepalive stops needing `unsafe` — a `MinidumpMemory` that owns
+        // its dump would do it — the attribute goes red, instead of staying
+        // here implying `rdex` still holds an `unsafe` block it no longer has.
+        // `lib.rs` names this spelling as the one to grep for.
+        #[expect(unsafe_code)]
         let dump_ref: &'static MmapMinidump = unsafe { &*Arc::as_ptr(&dump) };
         let mut memory = MinidumpMemory::new(dump_ref);
         memory._dump = Some(dump);

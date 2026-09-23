@@ -374,6 +374,14 @@ const DC_HANDLER_DATA: u64 = 0x38;
 const DC_HISTORY_TABLE: u64 = 0x40;
 const DC_SCOPE_INDEX: u64 = 0x48;
 
+// The layouts are `winnt.h`'s: the record is 152 bytes with the parameters at
+// 32, the dispatcher context 80 with `ScopeIndex` at 72. This was a `#[test]`
+// until wave 6 task HYG; every operand is a `const` above, so the compiler can
+// check it and a test run is not needed to find a typo in one of them.
+const _: () = assert!(RECORD_INFORMATION + 15 * 8 == EXCEPTION_RECORD_SIZE);
+const _: () = assert!(DC_SCOPE_INDEX + 8 == DISPATCHER_CONTEXT_SIZE);
+const _: () = assert!(EXCEPTION_UNWIND == 0x66);
+
 /// `sizeof(EXCEPTION_RECORD)` on x86: 80 bytes, four-byte pointers and
 /// parameters.
 pub const EXCEPTION_RECORD32_SIZE: u64 = 0x50;
@@ -2831,7 +2839,9 @@ impl WindowsEnvironment {
     /// context one unwind past the target, `Rax = ReturnValue`. Returns the
     /// context that continues: the target frame's own, `Rip = target_ip`,
     /// `Rax = return_value`.
-    #[allow(clippy::too_many_arguments)]
+    // `expect`: the ten arguments are the unwind's own state, and if they are
+    // ever gathered into one the attribute goes red instead of lingering.
+    #[expect(clippy::too_many_arguments)]
     fn unwind_to(
         &mut self,
         engine: &mut GuestEngine,
@@ -3574,14 +3584,9 @@ mod tests {
         assert!(!is_sentinel(0x1000));
     }
 
-    /// The layouts are `winnt.h`'s: the record is 152 bytes with the
-    /// parameters at 32, the dispatcher context 80 with `ScopeIndex` at 72.
-    #[test]
-    fn the_guest_layouts_are_the_headers() {
-        assert_eq!(RECORD_INFORMATION + 15 * 8, EXCEPTION_RECORD_SIZE);
-        assert_eq!(DC_SCOPE_INDEX + 8, DISPATCHER_CONTEXT_SIZE);
-        assert_eq!(EXCEPTION_UNWIND, 0x66);
-    }
+    // `the_guest_layouts_are_the_headers` was here. The three claims it made
+    // are `const _: () = assert!(...)` beside the constants themselves now:
+    // arithmetic between `const`s needs a compiler, not a test run.
 
     /// The fault rows the engine can raise map to the statuses the host
     /// reports; an engine gap maps to nothing.
