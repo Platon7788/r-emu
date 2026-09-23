@@ -36,7 +36,13 @@
 //!   caller's own ranges offered through the memory callback and, for the
 //!   second, a `MINIDUMP_EXCEPTION_INFORMATION` passed through. One write at
 //!   a time per process, under a lock — see `ONE_WRITER_AT_A_TIME` for the
-//!   measurement that put it there.
+//!   measurement that put it there — and one at a time **on the machine**,
+//!   under the named mutex in [`writer_mutex`], whose wait is bounded and
+//!   fails by name. A dump of this process is written by a **helper
+//!   process** (this same binary, started before `main` by a hook), never by
+//!   the process itself: the writer loads DLLs while every other thread is
+//!   suspended, and a thread suspended inside the loader deadlocks it. The
+//!   measurement is on `write_self`.
 //! - [`write_dump_with_user_streams`]: the same, with `MINIDUMP_USER_STREAM`s
 //!   handed in through `UserStreamParam` (wave 6 task 8: the comment
 //!   streams, which no writer produces on its own; the packing of both
@@ -166,8 +172,14 @@ fn a_windows_host_short_circuits_before_the_strict_check() {
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub use dumps::*;
 
+/// The machine-wide dump-writer mutex. Its own file because the two i686
+/// child programs, which `rustc` builds alone, include it by `#[path]`.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod writer_mutex;
+
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod dumps {
+    use super::writer_mutex;
     use std::ffi::c_void;
     use std::path::{Path, PathBuf};
 
@@ -175,13 +187,14 @@ mod dumps {
 
     /// The genuine Windows API, declared here rather than pulled in as a
     /// dependency for the same reason `winapi_host_oracle.rs` declares its own:
-    /// the whole list is seven functions.
-    #[allow(non_snake_case)]
+    /// the whole list is eight functions.
+    #[allow(non_snake_case, dead_code)]
     pub mod win32 {
         use super::Handle;
         use std::ffi::c_void;
 
         unsafe extern "system" {
+            pub fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
             pub fn GetCurrentProcess() -> Handle;
             pub fn GetCurrentProcessId() -> u32;
             pub fn GetLastError() -> u32;
@@ -426,9 +439,14 @@ mod dumps {
     /// statement about the whole process, so the whole process writes one at
     /// a time.
     ///
-    /// Held across the file open, the write and the close, and never across
-    /// anything that waits on another test thread, so it cannot deadlock: a
-    /// writer never waits for the threads it suspends.
+    /// Held across the whole write — for a self-dump, the helper process's
+    /// whole life — and never across anything that waits on another test
+    /// thread. Since wave 6 task G1 the writer of a self-dump is a helper
+    /// process (see [`write_self`]), so the threads it suspends are not the
+    /// ones it depends on; this lock still keeps two helpers from dumping
+    /// this process at once, and it is what keeps a second test thread of
+    /// this binary away from the machine-wide mutex, which a Win32 thread
+    /// would otherwise take recursively.
     static ONE_WRITER_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// A NUL-terminated UTF-16 string, as every `*W` API wants one.
@@ -512,26 +530,26 @@ mod dumps {
     /// [`write_dump_with_exception`] is the same call with one.
     #[allow(dead_code)]
     pub fn write_dump(path: &Path, dump_type: u32, ranges: Vec<(u64, u32)>) {
-        write_dump_with_exception(path, dump_type, ranges, std::ptr::null_mut());
+        write_self(path, dump_type, ranges, std::ptr::null_mut(), &[]);
     }
 
     /// [`write_dump`] with `exception` passed through as `MiniDumpWriteDump`'s
     /// `ExceptionParam`. Null means none; otherwise it must point at a
     /// [`MINIDUMP_EXCEPTION_INFORMATION`] whose `ExceptionPointers` are valid in
-    /// this process for the duration of the call.
+    /// this process for the duration of the call. The helper that writes the
+    /// dump reads them out of this process with `ClientPointers = TRUE`; the
+    /// caller's own `ClientPointers` is not consulted.
     ///
     /// A failure is a panic naming `GetLastError`, never a skip: a fixture the
     /// OS quietly declined would count nothing while looking counted.
+    #[allow(dead_code)]
     pub fn write_dump_with_exception(
         path: &Path,
         dump_type: u32,
         ranges: Vec<(u64, u32)>,
         exception: *mut MINIDUMP_EXCEPTION_INFORMATION,
     ) {
-        // SAFETY: a pseudo-handle for this process and its own id; no
-        // pointer is derived from either.
-        let (process, pid) = unsafe { (win32::GetCurrentProcess(), win32::GetCurrentProcessId()) };
-        write_dump_inner(process, pid, path, dump_type, ranges, exception, &[]);
+        write_self(path, dump_type, ranges, exception, &[]);
     }
 
     /// [`write_dump`] with `streams` passed as `MiniDumpWriteDump`'s
@@ -545,17 +563,7 @@ mod dumps {
         ranges: Vec<(u64, u32)>,
         streams: &[(u32, Vec<u8>)],
     ) {
-        // SAFETY: as in `write_dump_with_exception`.
-        let (process, pid) = unsafe { (win32::GetCurrentProcess(), win32::GetCurrentProcessId()) };
-        write_dump_inner(
-            process,
-            pid,
-            path,
-            dump_type,
-            ranges,
-            std::ptr::null_mut(),
-            streams,
-        );
+        write_self(path, dump_type, ranges, std::ptr::null_mut(), streams);
     }
 
     /// Write a minidump of **another** process — `process`, a handle with
@@ -565,15 +573,21 @@ mod dumps {
     /// own beyond what the type captures.
     ///
     /// This is the WOW64 oracle's 64-bit view of its 32-bit child: the same
-    /// call, the same lock, the same short-file check as a self-dump, so a
-    /// dump the OS quietly declined is a panic here too rather than a skip.
-    /// The handle stays the caller's to close.
+    /// locks and the same short-file check as a self-dump, so a dump the OS
+    /// quietly declined is a panic here too rather than a skip. The handle
+    /// stays the caller's to close.
     ///
-    /// The WOW64 oracle is its one caller; in the other five binaries that
+    /// Written from this process, not from a helper: the threads the writer
+    /// suspends are the *child's*, so the loader deadlock [`write_self`]
+    /// exists to prevent cannot form here — a thread of this process that is
+    /// in the loader when the writer needs it is not suspended, and finishes.
+    ///
+    /// The WOW64 oracle is its one caller; in the other binaries that
     /// compile this module it is unused by construction.
     #[allow(dead_code)]
     pub fn write_dump_of(process: Handle, pid: u32, path: &Path, dump_type: u32) {
-        write_dump_inner(
+        let _locks = take_writer_locks(path);
+        let result = call_writer(
             process,
             pid,
             path,
@@ -582,11 +596,357 @@ mod dumps {
             std::ptr::null_mut(),
             &[],
         );
+        if let Err(message) = result {
+            panic!("{message}");
+        }
+        check_written(path);
     }
 
-    /// The one `MiniDumpWriteDump` call every public writer above goes
-    /// through.
-    fn write_dump_inner(
+    // =======================================================================
+    // Serialisation: one writer per process, one per machine
+    // =======================================================================
+
+    /// How many times a writer in this binary took the machine-wide mutex
+    /// after its previous holder died holding it. Printed when it happens;
+    /// counted so that it is a number rather than only a line.
+    #[allow(dead_code)]
+    pub static ABANDONED_TAKEN: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    /// Both locks a writer holds for the whole write, in this order: the
+    /// in-process one ([`ONE_WRITER_AT_A_TIME`]), then the machine-wide one
+    /// ([`writer_mutex::NAME`]). The order matters: a Win32 mutex is owned by
+    /// a thread and is recursive, so two test threads of one binary must not
+    /// both reach it; the in-process lock keeps the second one out.
+    ///
+    /// Failing to take the machine-wide mutex within
+    /// [`writer_mutex::TIMEOUT`] is a panic whose message contains
+    /// `could not take the dump-writer mutex within 300 s; held by another
+    /// process` and names the holder — never a hang and never a skip.
+    fn take_writer_locks(path: &Path) -> (std::sync::MutexGuard<'static, ()>, writer_mutex::Guard) {
+        // A writer that panicked (a failed assertion) poisons the lock; the
+        // next writer proceeds, since nothing shared was left half-done.
+        let in_process = ONE_WRITER_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (machine, taken) = writer_mutex::take(writer_mutex::NAME, writer_mutex::TIMEOUT)
+            .unwrap_or_else(|message| panic!("writing {path:?}: {message}"));
+        if taken != writer_mutex::Taken::Clean {
+            ABANDONED_TAKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        (in_process, machine)
+    }
+
+    // =======================================================================
+    // A self-dump is written by a helper process
+    // =======================================================================
+
+    /// The variable that turns a start of this test binary into the dump
+    /// helper: its value is the path of the request file [`write_self`]
+    /// wrote. Read by [`helper_hook`] before `main`, so libtest never starts
+    /// in the helper.
+    pub const HELPER_ENV: &str = "RDEX_DUMP_FIXTURE_HELPER";
+
+    /// How long [`write_self`] gives its helper. One dump, full memory at
+    /// most, of a test process: seconds. Past 300 s the helper is not coming
+    /// back, and it is killed and named.
+    pub const HELPER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+    /// Write a dump of **this** process from a helper process, and wait for it.
+    ///
+    /// # Why not from this process — measured, 2026-09-23 (wave 6 task G1)
+    ///
+    /// `MiniDumpWriteDump` of the calling process suspends every other thread
+    /// (`dbgcore!Win32LiveSystemProvider::SuspendThread`, through
+    /// `NtCreateThreadStateChange`/`NtChangeThreadState`, from
+    /// `GenGetProcessInfo`) and then, **with them suspended**, loads
+    /// libraries itself: `LoadLibraryExA("psapi.dll")` from
+    /// `Win32LiveSystemProvider::LoadPsApi` (module enumeration),
+    /// `"version.dll"` from `LoadVersion` (module version information) and
+    /// `api-ms-win-core-version-l1-1-0.dll` from `WriteMiscInfo` — on every
+    /// call, not only the first. The threads are resumed only in
+    /// `GenFreeProcessObject`, at the end. A thread suspended in the middle
+    /// of its own `LoadLibrary` or `FreeLibrary` owns the loader's work
+    /// queue, so the writer's load waits in `ntdll!LdrpDrainWorkQueue` for a
+    /// thread it has itself suspended, forever — the stack the wave-6
+    /// addendum and the H1b gate recorded. A 40-line program with four
+    /// threads loading and freeing DLLs while its main thread self-dumped
+    /// hung in 3 runs of 3 within 60 s (cdb: the main thread in `LoadPsApi`
+    /// → `LdrpDrainWorkQueue`, a loading thread suspended in
+    /// `LdrpPrepareImportAddressTableForSnap`).
+    ///
+    /// **Loading those DLLs first does not fix it**, which is why this is a
+    /// helper and not a warm-up. With all three pinned, the writer's load
+    /// takes the already-loaded fast path, and that path takes
+    /// `LdrpModuleDatatableLock` exclusively (`LdrpIncrementModuleLoadCount`)
+    /// — held by a thread suspended in `LdrpFindLoadedDllByName`. Measured:
+    /// one run in five hung that way, and dumps also failed outright. The
+    /// test binaries cannot promise that no other thread is in the loader:
+    /// libtest starts and ends threads, std resolves functions lazily, and
+    /// half the oracles load DLLs on purpose (`imports_rebuild_test.rs` and
+    /// `apiset_host_oracle.rs` each carry a private lock against exactly
+    /// this, which covers only the loads they can see).
+    ///
+    /// A writer in another process needs nothing from this process's loader:
+    /// its own loads happen in its own process, where nothing is suspended.
+    /// That is also what the `MiniDumpWriteDump` documentation recommends —
+    /// call it "from a separate process if at all possible".
+    ///
+    /// # How
+    ///
+    /// The helper is this same test binary, started with [`HELPER_ENV`]
+    /// naming a request file. [`helper_hook`] runs before `main`, writes the
+    /// dump of this process (by pid) with the ranges, exception pointers and
+    /// user streams the request carries, and exits. Its stdout and stderr go
+    /// to a file beside the dump so a failure can quote them. It is given
+    /// [`HELPER_TIMEOUT`]; past it, it is killed — which resumes this
+    /// process's threads, since a thread-state-change object dies with the
+    /// process that holds it — and the failure names it.
+    fn write_self(
+        path: &Path,
+        dump_type: u32,
+        ranges: Vec<(u64, u32)>,
+        exception: *mut MINIDUMP_EXCEPTION_INFORMATION,
+        streams: &[(u32, Vec<u8>)],
+    ) {
+        let _locks = take_writer_locks(path);
+
+        let request = sidecar(path, "request");
+        let log = sidecar(path, "helper.log");
+        let mut text = String::new();
+        text.push_str(&format!("pid={}\n", std::process::id()));
+        text.push_str(&format!("path={}\n", path.display()));
+        text.push_str(&format!("type={dump_type:x}\n"));
+        if !exception.is_null() {
+            // SAFETY: the caller's documented contract: a valid
+            // `MINIDUMP_EXCEPTION_INFORMATION` for the duration of the call.
+            // Read unaligned, because it is `packed(4)`.
+            let (thread, pointers) = unsafe {
+                (
+                    std::ptr::addr_of!((*exception).ThreadId).read_unaligned(),
+                    std::ptr::addr_of!((*exception).ExceptionPointers).read_unaligned(),
+                )
+            };
+            text.push_str(&format!("thread={thread:x}\n"));
+            text.push_str(&format!("pointers={:x}\n", pointers as u64));
+        }
+        for (base, size) in &ranges {
+            text.push_str(&format!("range={base:x} {size:x}\n"));
+        }
+        let mut stream_files = Vec::new();
+        for (index, (kind, bytes)) in streams.iter().enumerate() {
+            let file = sidecar(path, &format!("stream{index}"));
+            std::fs::write(&file, bytes)
+                .unwrap_or_else(|error| panic!("writing the user stream {file:?}: {error}"));
+            text.push_str(&format!("stream={kind:x} {}\n", file.display()));
+            stream_files.push(file);
+        }
+        std::fs::write(&request, text)
+            .unwrap_or_else(|error| panic!("writing the dump request {request:?}: {error}"));
+
+        let exe = std::env::current_exe().expect("this test binary's own path");
+        let log_file = std::fs::File::create(&log)
+            .unwrap_or_else(|error| panic!("creating the helper log {log:?}: {error}"));
+        let log_err = log_file
+            .try_clone()
+            .expect("a second handle on the helper log");
+        let started = std::time::Instant::now();
+        let mut child = std::process::Command::new(&exe)
+            .env(HELPER_ENV, &request)
+            .stdin(std::process::Stdio::null())
+            .stdout(log_file)
+            .stderr(log_err)
+            .spawn()
+            .unwrap_or_else(|error| panic!("starting the dump helper {exe:?}: {error}"));
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if started.elapsed() >= HELPER_TIMEOUT => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!(
+                        "the dump helper for {path:?} ({exe:?}, pid {}) did not finish within {} s and was killed; its output: {}",
+                        child.id(),
+                        HELPER_TIMEOUT.as_secs(),
+                        std::fs::read_to_string(&log).unwrap_or_default()
+                    );
+                }
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+                Err(error) => panic!("waiting for the dump helper for {path:?}: {error}"),
+            }
+        };
+        let output = std::fs::read_to_string(&log).unwrap_or_default();
+        let _ = std::fs::remove_file(&request);
+        let _ = std::fs::remove_file(&log);
+        for file in &stream_files {
+            let _ = std::fs::remove_file(file);
+        }
+        assert!(
+            status.success(),
+            "the dump helper for {path:?} exited {status}: {}",
+            output.trim()
+        );
+        if !output.trim().is_empty() {
+            // A helper that succeeded but had something to say (a retried
+            // attempt): past libtest's capture, into the log.
+            use std::io::Write as _;
+            let _ = std::io::stderr()
+                .lock()
+                .write_all(format!("dump helper for {path:?}: {}\n", output.trim()).as_bytes());
+        }
+        check_written(path);
+    }
+
+    /// A file beside the dump: `<dump>.<suffix>`.
+    fn sidecar(path: &Path, suffix: &str) -> PathBuf {
+        let mut name = path.as_os_str().to_owned();
+        name.push(".");
+        name.push(suffix);
+        PathBuf::from(name)
+    }
+
+    /// The hook: in a start of this binary with [`HELPER_ENV`] set, write the
+    /// requested dump and exit before `main` — before libtest reads a flag.
+    /// In every other start it returns at once.
+    ///
+    /// `.CRT$XCU` is the MSVC C runtime's table of initialisers, run by
+    /// `mainCRTStartup` before `main` and outside any loader lock (this is an
+    /// executable, not a DLL).
+    #[used]
+    #[unsafe(link_section = ".CRT$XCU")]
+    static HELPER_HOOK: extern "C" fn() = helper_hook;
+
+    extern "C" fn helper_hook() {
+        let Some(request) = std::env::var_os(HELPER_ENV) else {
+            return;
+        };
+        let outcome = std::panic::catch_unwind(|| run_helper(Path::new(&request)));
+        let code = match outcome {
+            Ok(Ok(())) => 0,
+            Ok(Err(message)) => {
+                eprintln!("dump helper: {message}");
+                3
+            }
+            Err(_) => {
+                eprintln!("dump helper: panicked");
+                4
+            }
+        };
+        std::process::exit(code);
+    }
+
+    /// The helper's whole job: read the request, open the target, write.
+    fn run_helper(request: &Path) -> Result<(), String> {
+        let text = std::fs::read_to_string(request)
+            .map_err(|error| format!("reading the request {request:?}: {error}"))?;
+        let mut pid = None;
+        let mut path = None;
+        let mut dump_type = None;
+        let mut thread = None;
+        let mut pointers = None;
+        let mut ranges = Vec::new();
+        let mut streams = Vec::new();
+        let hex32 = |v: &str| u32::from_str_radix(v, 16).map_err(|e| format!("{v:?}: {e}"));
+        let hex64 = |v: &str| u64::from_str_radix(v, 16).map_err(|e| format!("{v:?}: {e}"));
+        for line in text.lines() {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            match key {
+                "pid" => pid = Some(value.parse::<u32>().map_err(|e| format!("pid: {e}"))?),
+                "path" => path = Some(PathBuf::from(value)),
+                "type" => dump_type = Some(hex32(value)?),
+                "thread" => thread = Some(hex32(value)?),
+                "pointers" => pointers = Some(hex64(value)?),
+                "range" => {
+                    let (base, size) = value.split_once(' ').ok_or("a range without a size")?;
+                    ranges.push((hex64(base)?, hex32(size)?));
+                }
+                "stream" => {
+                    let (kind, file) = value.split_once(' ').ok_or("a stream without a file")?;
+                    let bytes = std::fs::read(file)
+                        .map_err(|error| format!("reading the user stream {file:?}: {error}"))?;
+                    streams.push((hex32(kind)?, bytes));
+                }
+                other => return Err(format!("unknown request key {other:?}")),
+            }
+        }
+        let pid = pid.ok_or("the request names no pid")?;
+        let path = path.ok_or("the request names no path")?;
+        let dump_type = dump_type.ok_or("the request names no dump type")?;
+
+        const PROCESS_ALL_ACCESS: u32 = 0x001F_FFFF;
+        // SAFETY: host call; the handle is checked and closed below.
+        let process = unsafe { win32::OpenProcess(PROCESS_ALL_ACCESS, 0, pid) };
+        if process.is_null() {
+            // SAFETY: reads this thread's last-error value.
+            let error = unsafe { win32::GetLastError() };
+            return Err(format!("OpenProcess({pid}) failed: {error}"));
+        }
+        let mut information = MINIDUMP_EXCEPTION_INFORMATION {
+            ThreadId: 0,
+            ExceptionPointers: std::ptr::null_mut(),
+            ClientPointers: 0,
+        };
+        let exception: *mut MINIDUMP_EXCEPTION_INFORMATION = match (thread, pointers) {
+            (Some(thread), Some(pointers)) => {
+                // `ClientPointers = TRUE`: the pointers are the target's.
+                information.ThreadId = thread;
+                information.ExceptionPointers = pointers as *mut c_void;
+                information.ClientPointers = 1;
+                &mut information
+            }
+            _ => std::ptr::null_mut(),
+        };
+        // A writer in another process reads the target's module list while
+        // the target's threads are suspended — but a thread suspended half
+        // way through a load or unload can leave that list in a state the
+        // snapshot trips on, and the write fails with
+        // HRESULT_FROM_WIN32(ERROR_BAD_LENGTH) (measured: the loader-stress
+        // child in `dump_writer_test.rs`; the in-process writer failed the
+        // same way in the same probe when it did not deadlock first). The
+        // next attempt snapshots a list that has moved on. Only those two
+        // codes are retried, a bounded number of times, and every retry is
+        // said on the helper's stderr, which the parent forwards.
+        const RETRIED: [&str; 2] = ["failed: 0x80070018", "failed: 0x8007012b"];
+        const ATTEMPTS: usize = 5;
+        let mut failures = Vec::new();
+        let mut result = Err(String::new());
+        for attempt in 1..=ATTEMPTS {
+            result = call_writer(
+                process,
+                pid,
+                &path,
+                dump_type,
+                ranges.clone(),
+                exception,
+                &streams,
+            );
+            match &result {
+                Err(message) if RETRIED.iter().any(|code| message.ends_with(code)) => {
+                    eprintln!("dump helper: attempt {attempt} of {ATTEMPTS}: {message}");
+                    failures.push(message.clone());
+                }
+                _ => break,
+            }
+        }
+        if result.is_err() && failures.len() == ATTEMPTS {
+            result = Err(format!(
+                "every one of {ATTEMPTS} attempts failed: {}",
+                failures.join("; ")
+            ));
+        }
+        // SAFETY: the handle opened above, closed once.
+        unsafe { win32::CloseHandle(process) };
+        result
+    }
+
+    /// The one `MiniDumpWriteDump` call every writer goes through — in this
+    /// process for [`write_dump_of`], in the helper for a self-dump. The
+    /// caller holds the locks; for a self-dump that is the process that
+    /// asked, never the helper, which must not wait on a mutex its parent
+    /// owns.
+    fn call_writer(
         process: Handle,
         pid: u32,
         path: &Path,
@@ -594,24 +954,18 @@ mod dumps {
         ranges: Vec<(u64, u32)>,
         exception: *mut MINIDUMP_EXCEPTION_INFORMATION,
         streams: &[(u32, Vec<u8>)],
-    ) {
+    ) -> Result<(), String> {
         // SAFETY: `MiniDumpWriteDump`'s signature is the one `MiniDumpWriteDumpFn`
         // declares, taken from `minidumpapiset.h`.
         let write: MiniDumpWriteDumpFn =
             unsafe { std::mem::transmute(system_export("dbghelp.dll", c"MiniDumpWriteDump")) };
 
         let wide_path = wide(&path.to_string_lossy());
-        // A writer that panicked (a failed assertion below) poisons the lock;
-        // the next writer proceeds, since nothing shared was left half-done.
-        let _one_at_a_time = ONE_WRITER_AT_A_TIME
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
         // SAFETY: host calls. The file handle is checked and closed on both
-        // paths; `state` lives on this frame across the whole call, which is the
-        // only window in which the callback can reach it; `exception` is the
-        // caller's to keep valid, as documented above; `process` is a handle
-        // the caller opened with the access the writer needs, or this
-        // process's own pseudo-handle.
+        // paths; `state` lives on this frame across the whole call, which is
+        // the only window in which the callback can reach it; `exception` is
+        // valid for the call, as documented on the callers; `process` is a
+        // handle opened with the access the writer needs.
         unsafe {
             let file = win32::CreateFileW(
                 wide_path.as_ptr(),
@@ -622,12 +976,10 @@ mod dumps {
                 FILE_ATTRIBUTE_NORMAL,
                 std::ptr::null_mut(),
             );
-            assert_ne!(
-                file as isize,
-                INVALID_HANDLE_VALUE,
-                "CreateFileW({path:?}) failed: {}",
-                win32::GetLastError()
-            );
+            if file as isize == INVALID_HANDLE_VALUE {
+                let error = win32::GetLastError();
+                return Err(format!("CreateFileW({path:?}) failed: {error}"));
+            }
 
             let mut state = OfferedRanges { ranges, next: 0 };
             let mut callbacks = CallbackInformation {
@@ -664,23 +1016,27 @@ mod dumps {
             );
             let error = win32::GetLastError();
             win32::CloseHandle(file);
-            assert_ne!(
-                ok, 0,
-                "MiniDumpWriteDump({path:?}, pid {pid}, {dump_type:#x}) failed: {error:#x}"
-            );
-
-            // A dump that was written short — because the volume filled up, say
-            // — would be a finding about the disk that reads exactly like a
-            // finding about the loader, since the oracle's whole `malformed`
-            // section is about short files. Check the writer's own output
-            // before any of it is trusted.
-            let written = std::fs::metadata(path)
-                .unwrap_or_else(|error| panic!("{path:?} was not written at all: {error}"))
-                .len();
-            assert!(
-                written >= 0x4000,
-                "MiniDumpWriteDump reported success but {path:?} is only {written} bytes; the volume holding it is the first thing to check"
-            );
+            if ok == 0 {
+                return Err(format!(
+                    "MiniDumpWriteDump({path:?}, pid {pid}, {dump_type:#x}) failed: {error:#x}"
+                ));
+            }
         }
+        Ok(())
+    }
+
+    /// A dump that was written short — because the volume filled up, say —
+    /// would be a finding about the disk that reads exactly like a finding
+    /// about the loader, since the oracle's whole `malformed` section is
+    /// about short files. Check the writer's own output before any of it is
+    /// trusted.
+    fn check_written(path: &Path) {
+        let written = std::fs::metadata(path)
+            .unwrap_or_else(|error| panic!("{path:?} was not written at all: {error}"))
+            .len();
+        assert!(
+            written >= 0x4000,
+            "MiniDumpWriteDump reported success but {path:?} is only {written} bytes; the volume holding it is the first thing to check"
+        );
     }
 }

@@ -128,7 +128,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::{self, Command, Stdio};
+use std::process::{self, Command};
 use std::sync::OnceLock;
 
 use anyhow::Result;
@@ -537,6 +537,28 @@ const CENSUS_CHILD_ENV: &str = "RDEX_API_CENSUS_CHILD";
 /// stops meaning anything quietly.
 const REQUIRE_API_CENSUS: &str = "RDEX_REQUIRE_API_CENSUS";
 
+/// Running a child with a deadline — shared with `dump_writer_test.rs`.
+mod child_run;
+
+/// How long one re-run sibling binary may take before it is killed and the
+/// census fails naming it (wave 6 task G1).
+///
+/// **900 s, from a measurement and two deadlines it must sit above.**
+/// Measured 2026-09-23 on this host under `cargo test -p rdex` with every
+/// strict variable set: the slowest three children were `win32_abi_oracle`
+/// 46.2 s, `clr_metadata_host_oracle` 41.4 s and `pe_resources_host_oracle`
+/// 37.0 s (the census prints the current three on every run). A dump oracle
+/// can also legitimately wait up to `writer_mutex::TIMEOUT` (300 s) for
+/// another lane's dump and then fail *by name*, and give a dump helper up to
+/// `dump_fixture::HELPER_TIMEOUT` (300 s); the census must not kill it first
+/// and turn that named failure into its own. 46 + 300 + 300 is under 900
+/// with the remainder as a margin for a loaded host.
+const CHILD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(900);
+
+/// How often a child still running says so on the census's stderr: the
+/// gate's log shows which binary is slow, and its last line, while it runs.
+const CHILD_HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// What re-running the sibling test binaries found.
 struct Called {
     /// Upper-cased API name -> the binaries that made a guest call to it.
@@ -567,6 +589,12 @@ struct Called {
     stale: Vec<String>,
     /// Binaries that produced no libtest result line, so they did not run.
     silent: Vec<String>,
+    /// Children killed at [`CHILD_TIMEOUT`], each as the full failure text
+    /// `child_run` wrote: the binary, the time, its last lines. Must be empty.
+    timed_out: Vec<String>,
+    /// The three slowest children and how long each took — printed, so the
+    /// margin under [`CHILD_TIMEOUT`] is a number in the log, not a guess.
+    slowest: Vec<(std::time::Duration, String)>,
 }
 
 /// Re-run every counted test binary with the API census switched on, and read
@@ -582,6 +610,8 @@ fn api_census() -> &'static Called {
         let stale = stale_sibling_binaries(&found);
 
         let mut silent = Vec::new();
+        let mut timed_out = Vec::new();
+        let mut elapsed: Vec<(std::time::Duration, String)> = Vec::new();
         let mut by_api: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut by_test: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut unattributed: Vec<String> = Vec::new();
@@ -593,24 +623,27 @@ fn api_census() -> &'static Called {
             // called what.
             let path = std::env::temp_dir().join(format!("rdex-api-{}-{stem}.txt", process::id()));
             let _ = std::fs::remove_file(&path);
-            let run = Command::new(exe)
+            let mut command = Command::new(exe);
+            command
                 .env(rdex::api_census::API_CENSUS_ENV, &path)
-                .env(CENSUS_CHILD_ENV, "1")
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .output();
-            match run {
-                Ok(out) => {
-                    let stdout = String::from_utf8_lossy(&out.stdout);
-                    let stderr = String::from_utf8_lossy(&out.stderr);
-                    match tests_in_summary(&stdout).or_else(|| tests_in_summary(&stderr)) {
+                .env(CENSUS_CHILD_ENV, "1");
+            // A deadline per child (wave 6 task G1): `.output()` waited for
+            // ever, and one stuck dump oracle held a merge gate for an hour.
+            match child_run::run(command, stem, CHILD_TIMEOUT, CHILD_HEARTBEAT) {
+                child_run::Outcome::Finished(out) => {
+                    elapsed.push((out.elapsed, stem.clone()));
+                    match tests_in_summary(&out.stdout).or_else(|| tests_in_summary(&out.stderr)) {
                         Some(n) => {
                             tests_run.insert(stem.clone(), n);
                         }
                         None => silent.push(stem.clone()),
                     }
                 }
-                Err(_) => silent.push(stem.clone()),
+                child_run::Outcome::TimedOut { report: text, .. } => {
+                    report(&format!("\napi_census: {text}\n"));
+                    timed_out.push(text);
+                }
+                child_run::Outcome::NotStarted(_) => silent.push(stem.clone()),
             }
             let mine = census_rows(&std::fs::read_to_string(&path).unwrap_or_default());
             let _ = std::fs::remove_file(&path);
@@ -635,6 +668,11 @@ fn api_census() -> &'static Called {
             missing,
             stale,
             silent,
+            timed_out,
+            slowest: {
+                elapsed.sort();
+                elapsed.into_iter().rev().take(3).collect()
+            },
         }
     })
 }
@@ -1348,6 +1386,23 @@ fn the_population_nothing_calls() {
          tree that no longer exists: {:?}",
         called.stale
     );
+    report(&format!(
+        "\napi_census: the slowest re-run children, against a limit of {} s each: {}\n",
+        CHILD_TIMEOUT.as_secs(),
+        called
+            .slowest
+            .iter()
+            .map(|(took, stem)| format!("{stem} {:.1} s", took.as_secs_f64()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    ));
+    assert!(
+        called.timed_out.is_empty(),
+        "{} sibling test binaries did not finish within {} s and were killed, so what they would have called is unmeasured:\n{}",
+        called.timed_out.len(),
+        CHILD_TIMEOUT.as_secs(),
+        called.timed_out.join("\n")
+    );
     assert!(
         called.silent.is_empty(),
         "these test binaries produced no libtest result line, so they did not run \
@@ -1613,6 +1668,129 @@ fn the_population_nothing_calls() {
         ("api_never_called", whole(never_called.len())),
         ("api_called_pct", percent(checked, population.len())),
     ]);
+}
+
+/// Which part a start of this binary plays in
+/// [`a_child_that_outlives_its_deadline_is_killed_and_named`].
+const DEADLINE_ROLE_ENV: &str = "RDEX_API_CENSUS_DEADLINE_ROLE";
+
+/// **A re-run child that does not finish is killed and named, and so is
+/// everything it started** (wave 6 task G1).
+///
+/// The census's runner, [`child_run::run`], on a child built to overrun: this
+/// binary again, as a "sleeper" that starts a grandchild (this binary once
+/// more, sleeping too), prints both pids and a line to be quoted, and sleeps
+/// for two minutes. With a three-second deadline the runner must come back
+/// in seconds, not minutes, with a failure that names the child, says how
+/// long it had and quotes its last line — and both the child and the
+/// grandchild must be gone.
+#[test]
+fn a_child_that_outlives_its_deadline_is_killed_and_named() {
+    const NAME: &str = "a_child_that_outlives_its_deadline_is_killed_and_named";
+    let this = std::env::current_exe().expect("this test binary");
+    let as_role = |role: &str| {
+        let mut command = Command::new(&this);
+        command
+            .args([NAME, "--exact", "--nocapture", "--test-threads=1"])
+            .env(DEADLINE_ROLE_ENV, role);
+        command
+    };
+    match std::env::var(DEADLINE_ROLE_ENV).as_deref() {
+        Ok("grandchild") => {
+            std::thread::sleep(std::time::Duration::from_secs(120));
+            return;
+        }
+        Ok("sleeper") => {
+            let mut grandchild = as_role("grandchild")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("the grandchild starts");
+            println!(
+                "SLEEPER: pid {} started grandchild {}; now sleeping past the deadline",
+                process::id(),
+                grandchild.id()
+            );
+            let _ = std::io::stdout().flush();
+            std::thread::sleep(std::time::Duration::from_secs(120));
+            // Never reached under the test: the runner kills both first.
+            let _ = grandchild.kill();
+            let _ = grandchild.wait();
+            return;
+        }
+        _ => {}
+    }
+
+    let deadline = std::time::Duration::from_secs(3);
+    let started = std::time::Instant::now();
+    let outcome = child_run::run(
+        as_role("sleeper"),
+        "the sleeper",
+        deadline,
+        std::time::Duration::from_secs(1),
+    );
+    let returned_after = started.elapsed();
+    let (elapsed, last_lines, pid, report) = match outcome {
+        child_run::Outcome::TimedOut {
+            name,
+            elapsed,
+            last_lines,
+            pid,
+            report,
+        } => {
+            assert_eq!(name, "the sleeper");
+            (elapsed, last_lines, pid, report)
+        }
+        other => panic!("a child sleeping 120 s against a 3 s deadline came back as {other:?}"),
+    };
+    assert!(
+        returned_after < std::time::Duration::from_secs(30),
+        "the runner came back after {returned_after:?}: it waited for the child instead of killing it"
+    );
+    assert!(
+        elapsed >= deadline,
+        "killed after {elapsed:?}, before its deadline"
+    );
+    assert!(
+        report.starts_with("the sleeper (pid ")
+            && report.contains("did not finish within 3 s: killed after"),
+        "the failure must name the child and its deadline: {report}"
+    );
+    let sleeper_line = last_lines
+        .iter()
+        .find_map(|line| {
+            line.split_once("SLEEPER: ")
+                .map(|(_, rest)| rest.trim_end().to_string())
+        })
+        .unwrap_or_else(|| {
+            panic!("the failure must quote the child's last lines; it quoted {last_lines:?}")
+        });
+    assert!(report.contains(&sleeper_line), "{report}");
+    #[cfg(windows)]
+    {
+        let grandchild: u32 = sleeper_line
+            .split("grandchild ")
+            .nth(1)
+            .and_then(|rest| rest.split(';').next())
+            .and_then(|pid| pid.trim().parse().ok())
+            .unwrap_or_else(|| panic!("no grandchild pid in {sleeper_line:?}"));
+        // Termination is asynchronous; give the kernel a moment.
+        let gone = std::time::Instant::now();
+        while (child_run::is_running(pid) || child_run::is_running(grandchild))
+            && gone.elapsed() < std::time::Duration::from_secs(10)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(
+            !child_run::is_running(pid),
+            "the timed-out child {pid} is still running"
+        );
+        assert!(
+            !child_run::is_running(grandchild),
+            "the timed-out child's own child {grandchild} outlived it: the job did not take it"
+        );
+    }
+    self::report(&format!("api_census deadline test: {report}\n"));
 }
 
 /// The two shapes by which a source reaches `MiniDumpWriteDump`: the export

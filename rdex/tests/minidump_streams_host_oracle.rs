@@ -79,9 +79,11 @@
 //!   `GetThreadTimes` quartet read before and after the dump, and the
 //!   process affinity mask. The dump's entry for this thread has that start
 //!   address, that creation time exactly, a zero exit time, kernel and user
-//!   times between the two host reads, that affinity, and the writer's
-//!   `MINIDUMP_THREAD_INFO_WRITING_THREAD` flag, since this is the thread
-//!   that called `MiniDumpWriteDump`.
+//!   times between the two host reads, and that affinity. No thread carries
+//!   `MINIDUMP_THREAD_INFO_WRITING_THREAD`: since wave 6 task G1 the dump is
+//!   written by a helper process (`dump_fixture::write_self` says why), so
+//!   the thread that called `MiniDumpWriteDump` is not in it. Until then
+//!   this thread was that thread and carried the flag.
 //! - **System memory info (21).** The basic block against `GetSystemInfo`
 //!   (page size, allocation granularity, the user-mode address range, the
 //!   processor count and mask) and `GlobalMemoryStatusEx` (physical pages
@@ -1513,17 +1515,24 @@ mod oracle {
             "the dump's Affinity for this thread is {:#x}; GetProcessAffinityMask says {:#x} and nothing narrowed this thread's",
             ours.affinity, fixture.process_affinity
         );
-        assert_ne!(
+        // The writer is a helper process (wave 6 task G1), so the thread
+        // that called MiniDumpWriteDump is in the helper, not in this dump.
+        // Until G1 this thread was the writer and the flag was on it.
+        assert_eq!(
             ours.dump_flags & THREAD_INFO_WRITING_THREAD,
             0,
-            "this thread called MiniDumpWriteDump and its DumpFlags {:#x} lack MINIDUMP_THREAD_INFO_WRITING_THREAD",
+            "this thread only asked a helper process for the dump, yet its DumpFlags {:#x} carry MINIDUMP_THREAD_INFO_WRITING_THREAD",
             ours.dump_flags
         );
-        let writers = infos
+        let writers: Vec<_> = infos
             .iter()
             .filter(|info| info.dump_flags & THREAD_INFO_WRITING_THREAD != 0)
-            .count();
-        assert_eq!(writers, 1, "exactly one thread wrote the dump");
+            .map(|info| info.thread_id)
+            .collect();
+        assert!(
+            writers.is_empty(),
+            "a dump written from another process has no writing thread in it, but threads {writers:#x?} carry MINIDUMP_THREAD_INFO_WRITING_THREAD"
+        );
         eprintln!(
             "minidump streams oracle (thread info): {} threads; this one starts at {:#x}, created {}, kernel {}..{}..{}, user {}..{}..{}, affinity {:#x}, flags {:#x}",
             infos.len(),

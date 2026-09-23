@@ -51,6 +51,10 @@
 use core::hint::black_box;
 use std::ffi::c_void;
 
+/// The machine-wide dump-writer mutex, shared by path with `dump_fixture`.
+#[path = "../dump_fixture/writer_mutex.rs"]
+mod writer_mutex;
+
 type Handle = *mut c_void;
 
 #[link(name = "kernel32")]
@@ -461,6 +465,12 @@ type MiniDumpWriteDumpFn = extern "system" fn(
 /// dump a 32-bit view of a WoW64 process rather than the 64-bit one, which
 /// `MinidumpLoader` refuses by name.
 fn dump(pid: u32, path: &str, dump_type: u32) {
+    // One writer on the machine at a time, and a bounded wait that fails by
+    // name: the same mutex every `dump_fixture` writer takes (wave 6 task G1).
+    let _one_writer = match writer_mutex::take(writer_mutex::NAME, writer_mutex::TIMEOUT) {
+        Ok((guard, _)) => guard,
+        Err(message) => panic!("{message}"),
+    };
     // SAFETY: host calls. Every handle is checked and closed.
     unsafe {
         let process = OpenProcess(0x001F_0FFF, 0, pid);

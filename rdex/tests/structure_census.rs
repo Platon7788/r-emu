@@ -758,7 +758,7 @@ const STREAM_TABLE: [Row; 22] = [
         )],
         refusal: None,
         status: Status::Compared,
-        note: "MiniDumpWithThreadInfo (measured: MiniDumpNormal alone does not write it); the minidump crate parses it. The oracle's own thread: start address against NtQueryInformationThread, creation time exactly, kernel and user times between GetThreadTimes before and after, affinity, and the writer's WRITING_THREAD flag",
+        note: "MiniDumpWithThreadInfo (measured: MiniDumpNormal alone does not write it); the minidump crate parses it. The oracle's own thread: start address against NtQueryInformationThread, creation time exactly, kernel and user times between GetThreadTimes before and after, affinity, and no WRITING_THREAD flag on any thread, because since wave 6 task G1 a helper process writes the dump (the flag is the helper's thread's, and that thread is not in it)",
     },
     ignored(
         18,

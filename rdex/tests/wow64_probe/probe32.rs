@@ -39,6 +39,10 @@
 
 use std::ffi::c_void;
 
+/// The machine-wide dump-writer mutex, shared by path with `dump_fixture`.
+#[path = "../dump_fixture/writer_mutex.rs"]
+mod writer_mutex;
+
 type Handle = *mut c_void;
 
 #[link(name = "kernel32")]
@@ -284,6 +288,12 @@ fn measure() {
 /// Write a minidump of `pid` to `path` with this process's own `dbghelp` —
 /// which, because this program is 32-bit, is the one under `SysWOW64`.
 fn dump(pid: u32, path: &str, dump_type: u32) {
+    // One writer on the machine at a time, and a bounded wait that fails by
+    // name: the same mutex every `dump_fixture` writer takes (wave 6 task G1).
+    let _one_writer = match writer_mutex::take(writer_mutex::NAME, writer_mutex::TIMEOUT) {
+        Ok((guard, _)) => guard,
+        Err(message) => panic!("{message}"),
+    };
     // SAFETY: host calls. Every handle is checked and closed; the dump file is
     // closed on both paths.
     unsafe {
