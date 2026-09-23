@@ -1,6 +1,6 @@
 //! The one error type every fallible path in this crate returns.
 //!
-//! [`EmulatorError`] answers four different questions with a single type, and
+//! [`EmulatorError`] answers five different questions with a single type, and
 //! keeping them apart is what most of the variant names are for:
 //!
 //! * **The memory the caller set up could not satisfy an access.**
@@ -25,6 +25,12 @@
 //!   the target in the wrong width; and its sibling
 //!   [`EmulatorError::FarReturnToOuterPrivilege`], a far return to a less
 //!   privileged level, which the engine does not model either.
+//! * **The guest spent more than it was allowed.**
+//!   [`EmulatorError::BudgetExhausted`], which says nothing at all about
+//!   whether the guest did anything wrong: a loop that never ends and a
+//!   reservation loop that never stops asking are both perfectly legal machine
+//!   code, and a [`Budget`](crate::Budget) is how an embedder bounds them. It
+//!   is the only variant whose cause is a ceiling the *caller* set.
 //!
 //! Everything else is an operand or argument failure raised on a path that has
 //! no guest-visible fault to report, plus [`EmulatorError::EmulationStopped`],
@@ -67,7 +73,7 @@ impl fmt::Display for AccessKind {
 }
 
 /// Everything that can go wrong in a run, in one enum. See the [module
-/// documentation](self) for the four questions the variants answer.
+/// documentation](self) for the five questions the variants answer.
 ///
 /// Not `#[non_exhaustive]`, deliberately: a consumer that matches every arm and
 /// stops compiling when a new one appears is being told something useful, and
@@ -296,6 +302,47 @@ pub enum EmulatorError {
     /// Boxed for the same reason as its sibling; the fields are
     /// [`FarReturnDetail`]'s.
     FarReturnToOuterPrivilege(Box<FarReturnDetail>),
+    /// A [`Budget`](crate::Budget) the embedder set on this engine ran out, and
+    /// the run ended rather than spend past it.
+    ///
+    /// **Not a statement that the guest did anything wrong**, which is what
+    /// separates it from every other variant here: a guest that loops forever
+    /// is running legal machine code, and this is the ceiling the *caller* put
+    /// under it. A consumer that classifies errors into "remu64 cannot do this"
+    /// and "the trace is broken" wants a third bucket for this one.
+    ///
+    /// Raised between instructions, so guest state is the state after the last
+    /// instruction that completed and RIP is where a resumption would start —
+    /// except in a repeated string instruction, which is architecturally
+    /// interruptible between iterations and leaves RIP *on* itself with `RCX`
+    /// counting what is left.
+    ///
+    /// `resource` says which of the four ceilings it was.
+    /// [`BudgetResource::unit`](crate::BudgetResource::unit) says what `limit`
+    /// and `spent` are counted in — milliseconds for
+    /// [`WallTime`](crate::BudgetResource::WallTime), bytes for
+    /// [`HostMemory`](crate::BudgetResource::HostMemory), and a plain count for
+    /// the other two. `spent` is the total at the moment of the refusal, so it
+    /// is at or above `limit` rather than equal to it: a repeated string
+    /// instruction or a single mapping can cross the line by more than one.
+    ///
+    /// **Nothing in this workspace constructs it yet.** The types landed in
+    /// wave 6 task H2-0 with no behaviour attached; task H2-E is what starts
+    /// counting. See the [`budget`](crate::budget) module.
+    ///
+    /// The three fields are inline rather than boxed because they come to 24
+    /// bytes, which is exactly what the `String` variants already cost — the
+    /// size assertions below this enum are what checked that, before and after
+    /// the variant was added.
+    BudgetExhausted {
+        /// Which of the four resources ran out.
+        resource: crate::budget::BudgetResource,
+        /// The ceiling that was set, in `resource`'s unit.
+        limit: u64,
+        /// What had been spent when the run stopped, in the same unit. At or
+        /// above `limit`.
+        spent: u64,
+    },
 }
 
 /// The fields of [`EmulatorError::FarTransferChangesCodeWidth`], which are
@@ -359,6 +406,22 @@ pub struct FarReturnDetail {
 /// `5b26101`. They are boxed now (see [`FarTransferDetail`]), which is what
 /// brought all three numbers back to 32 — measured before and after, in the
 /// commit that did it, not inferred.
+///
+/// The same three probes were run again either side of
+/// [`BudgetExhausted`](EmulatorError::BudgetExhausted) in wave 6 task H2-0, and
+/// read 32 both times: a `(BudgetResource, u64, u64)` payload is 24 bytes, the
+/// width the `String` variants already set, so it fits beside them without
+/// widening the tag. That measurement is why those fields are inline and not in
+/// a `Box` like the far-transfer details.
+///
+/// **Where the edge actually is was measured too, because guessing it was wrong
+/// once.** The headroom is three 8-byte words, not two: the one-byte
+/// `BudgetResource` costs nothing at all, because it sits in the padding beside
+/// the discriminant rather than in the payload. A variant of
+/// `{ BudgetResource, u64, u64, u64 }` still measures **32**; a fourth `u64`
+/// takes it to **40**, and then all three assertions below fire together. So
+/// the rule to carry forward is about words, not fields — and it is the
+/// assertions rather than this paragraph that the next payload has to get past.
 ///
 /// Written as `==` rather than `<=` on purpose. A shrink is as much a change
 /// to the per-instruction path as a growth, so the next payload that moves
@@ -469,6 +532,17 @@ impl fmt::Display for EmulatorError {
                     "Far return refused: {instruction} at {address:#x} returns from CS {from_selector:#06x} (privilege level {}) to {to_selector:#06x}:{target:#x} (privilege level {}), a return to an outer privilege level, which also pops the outer SS:ESP; privilege levels are not modelled",
                     from_selector & 3,
                     to_selector & 3
+                )
+            }
+            EmulatorError::BudgetExhausted {
+                resource,
+                limit,
+                spent,
+            } => {
+                let unit = resource.unit();
+                write!(
+                    f,
+                    "Budget exhausted: the engine's {resource} limit of {limit} {unit} was reached ({spent} {unit} spent)"
                 )
             }
         }

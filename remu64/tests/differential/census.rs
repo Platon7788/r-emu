@@ -3537,7 +3537,11 @@ fn hand_written_census() -> &'static HandWritten {
 /// binary of the slack the paragraph above describes, for one commit), and
 /// 123 after `tests/popf_rf_clear_test.rs`, the hand-written pin for the
 /// `POPFD`/`POPFQ` `RF` clear the oracle cannot see, added with this line.
-const HAND_WRITTEN_BINARY_FLOOR: usize = 123;
+/// **124, measured on 2026-09-23**: `tests/budget_types_test.rs`, the pin on
+/// the budget vocabulary wave 6 task H2-0 added, raised with the commit that
+/// added the file rather than a commit or two later — which is the whole of
+/// what the paragraph above asks for.
+const HAND_WRITTEN_BINARY_FLOOR: usize = 124;
 
 /// The floor on how many distinct `<TAG> <Code>` rows those binaries execute.
 ///

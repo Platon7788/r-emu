@@ -100,6 +100,7 @@
 // worse than none.
 #![warn(missing_docs)]
 
+pub mod budget;
 pub mod cpu;
 pub mod engine;
 pub mod error;
@@ -109,6 +110,7 @@ pub mod insn_census;
 pub mod memory;
 pub mod trace;
 
+pub use budget::{Budget, BudgetResource, BudgetSpent};
 pub use cpu::{CpuState, Flags, Register};
 pub use engine::{Engine, EngineMode};
 pub use error::{AccessKind, EmulatorError, FarReturnDetail, FarTransferDetail, Result};

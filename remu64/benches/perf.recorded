@@ -740,7 +740,47 @@
 
 host: Intel Core i7-11700, 8 cores / 16 threads, 2.50 GHz base, Windows 11 Pro 26200, quiet but not bare (see the preamble)
 measured: 2026-09-18, the commit this file is part of (wave 2 merged on top of 2318f3c), rustc 1.98.1 (48a229cea 2026-09-01)
-engine-digest: 751ba79bfc372eb8 39
+engine-digest: a59e12b8fe355aba 40
+note: Re-digested on 2026-09-23 (wave 6 task H2-0) with a note, not a run. The
+note: task added the budget vocabulary and no behaviour: `remu64/src/budget.rs`
+note: (new: `Budget`, `BudgetResource`, `BudgetSpent`, one `const fn unit`, one
+note: `Display`), `error.rs` (one enum variant, its `Display` arm, doc
+note: comments) and `lib.rs` (a `pub mod` and a `pub use`). The file count goes
+note: 39 -> 40 for the new module.
+note: **On every path a workload reaches, this is the strong form**, and here
+note: is what was checked rather than assumed. (1) Nothing constructs
+note: `EmulatorError::BudgetExhausted` and nothing calls any item in
+note: `budget.rs`: `remu64/tests/budget_types_test.rs` reads `remu64/src` and
+note: `rdex/src` and fails on a third code line that mentions the variant, so
+note: the claim is checked on every run rather than asserted here. (2) No
+note: `match` on a hot path gained an arm. The only two that gained one are
+note: `EmulatorError`'s `Display` and its derived `Debug`, both of which run
+note: when a caller formats an error that has already ended a run; no workload
+note: in `benches/common/mod.rs` formats an error at all. (3) The variant is
+note: appended last, so every existing variant keeps its discriminant and no
+note: existing construction or pattern changes. (4) The width of the value
+note: every fallible engine function returns did not move: the same three
+note: probes ERRSIZE used were compiled on this host either side of the
+note: variant and read `EmulatorError` 32, `Result<u64>` 32, `Result<()>` 32
+note: both times -- a `(BudgetResource, u64, u64)` payload is 24 bytes, which
+note: is what the `String` variants already cost, so nothing was boxed and
+note: nothing widened. The `const _: () = assert!(...)` pins in `error.rs`
+note: hold all three at 32 on every build.
+note: **Two things are named rather than glossed.** First, the one generated
+note: difference on the return path: `Result<u64>` and `Result<()>` are
+note: niche-optimised into this enum's tag, and `Ok` is spelled with the first
+note: unused tag value, so one more variant moves that constant by one. It is
+note: an immediate operand in an instruction that was already there -- not an
+note: extra instruction, branch or memory access -- and the slot is the same
+note: 32 bytes. Second, the layout mechanism `a924d90` recorded is NOT ruled
+note: out: `Display` and `Debug` for `EmulatorError` really do gain an arm,
+note: and `budget.rs` really is compiled. What can be said is where those
+note: bytes are: in error formatting and in a module nothing references, so
+note: any shift is in the cold half of the binary rather than between the
+note: decode loop and a handler. The absolutes below were NOT re-taken --
+note: another lane was building on this host -- and this task adds no new A/B
+note: debt of its own beyond the wave's idle-host run that FAR, T6b, H2-R and
+note: ERRSIZE already owe.
 note: Re-digested on 2026-09-23 (wave 6 task H2R2) with a note, not a run: the
 note: host is running another lane's build, so the absolutes below were NOT
 note: re-taken. The claim here is the **middle** form -- the measured path is
