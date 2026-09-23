@@ -632,80 +632,31 @@ impl AddressSpaceLayout {
     }
 
     /// [`with_stack_placed`](Self::with_stack_placed) over an explicit list of
-    /// occupied `(start, end)` ranges rather than a process's.
+    /// occupied `(start, end)` ranges rather than a process's. The layout's
+    /// other bands are added to the list, and the search is
+    /// [`highest_free_top`].
     pub(crate) fn with_stack_clear_of(
         mut self,
         occupied: &[(u64, u64)],
         is_mapped: impl Fn(u64) -> bool,
     ) -> Result<Self> {
-        let page = remu64::DEFAULT_PAGE_SIZE;
         let size = self.stack.size;
         let floor = self.stack_search_floor();
         let preferred_top = self.stack.end();
-        let others: Vec<Band> = self
+        let mut obstacles: Vec<(u64, u64)> = self
             .bands()
             .into_iter()
             .filter(|band| *band != self.stack)
+            .map(|band| (band.base, band.end()))
             .collect();
+        obstacles.extend_from_slice(occupied);
 
-        // Sorted by start, with the furthest end reached by any range up to
-        // each index, so "does anything starting below `top` reach above
-        // `low`" is one binary search however the ranges nest or overlap.
-        let mut ranges: Vec<(u64, u64)> = occupied
-            .iter()
-            .copied()
-            .filter(|(start, end)| start < end)
-            .collect();
-        ranges.sort_unstable();
-        let reach: Vec<u64> = ranges
-            .iter()
-            .scan(0u64, |furthest, &(_, end)| {
-                *furthest = (*furthest).max(end);
-                Some(*furthest)
-            })
-            .collect();
-
-        let mut top = preferred_top;
-        loop {
-            let Some(low) = top.checked_sub(size).filter(|low| *low >= floor) else {
-                bail!(
-                    "there is no room for the {} band ({size:#x} bytes) between the floor {floor:#x} and {preferred_top:#x}: every candidate below the preferred top overlaps memory the process already has or another band",
-                    self.stack.name
-                );
-            };
-            if let Some(below) = others
-                .iter()
-                .filter(|band| band.base < top && low < band.end())
-                .map(|band| band.base)
-                .min()
-            {
-                top = below;
-                continue;
-            }
-            // The last range starting below `top`. If anything up to it
-            // reaches above `low`, the candidate is taken; stepping under that
-            // range's start is always progress (it is below `top`), and never
-            // skips a legal candidate: any top above it still overlaps the
-            // range that reaches above `low`, since that range starts no
-            // higher.
-            let starting_below = ranges.partition_point(|&(start, _)| start < top);
-            if starting_below > 0 && reach[starting_below - 1] > low {
-                top = ranges[starting_below - 1].0 / page * page;
-                continue;
-            }
-            // Topmost mapped page in `[low, top)`, asked from the top down so
-            // the first one found is the one the next candidate must sit under.
-            // `top` and the size are whole pages, so `low` is too.
-            match (low / page..top / page)
-                .rev()
-                .map(|index| index * page)
-                .find(|&candidate| is_mapped(candidate))
-            {
-                Some(mapped) => top = mapped,
-                None => break,
-            }
-        }
-
+        let Some(top) = highest_free_top(preferred_top, size, floor, &obstacles, is_mapped) else {
+            bail!(
+                "there is no room for the {} band ({size:#x} bytes) between the floor {floor:#x} and {preferred_top:#x}: every candidate below the preferred top overlaps memory the process already has or another band",
+                self.stack.name
+            );
+        };
         self.stack.base = top - size;
         self.validate()?;
         Ok(self)
@@ -940,6 +891,73 @@ impl AddressSpaceLayout {
         }
 
         Ok(())
+    }
+}
+
+/// The highest page-aligned `top` at or below `preferred_top` such that
+/// `top - size .. top` stays at or above `floor`, overlaps none of `occupied`
+/// (byte-exact, half-open `(start, end)` ranges, in any order, nesting or
+/// overlapping allowed), and holds no page `is_mapped` answers `true` for —
+/// or `None` if there is none.
+///
+/// This is the search behind
+/// [`AddressSpaceLayout::with_stack_placed`], public so that a caller with
+/// its own idea of what is occupied can ask the same question: `remu64-tui`
+/// uses it to suggest a free top when a configured one collides, over the
+/// dump's memory alone (wave 6 task BAND, fix round 2).
+///
+/// # How
+///
+/// Downward from `preferred_top` rounded down to a page. The ranges are sorted
+/// by start with a running maximum of their ends, so "does anything starting
+/// below the top reach into the candidate" is one binary search; when it
+/// does, the top steps to the start of the last range starting below it,
+/// rounded down to a page. That is always progress, and never skips a legal
+/// candidate: any higher top still overlaps the range that reaches in, which
+/// starts no higher. Cost is O(ranges · log ranges) for the ranges. Only the
+/// candidate the ranges leave is asked about page by page, top down, and a
+/// mapped page puts the top at that page; every page is asked about at most
+/// once. `size` must be a whole number of pages.
+pub fn highest_free_top(
+    preferred_top: u64,
+    size: u64,
+    floor: u64,
+    occupied: &[(u64, u64)],
+    is_mapped: impl Fn(u64) -> bool,
+) -> Option<u64> {
+    let page = remu64::DEFAULT_PAGE_SIZE;
+    let mut ranges: Vec<(u64, u64)> = occupied
+        .iter()
+        .copied()
+        .filter(|(start, end)| start < end)
+        .collect();
+    ranges.sort_unstable();
+    let reach: Vec<u64> = ranges
+        .iter()
+        .scan(0u64, |furthest, &(_, end)| {
+            *furthest = (*furthest).max(end);
+            Some(*furthest)
+        })
+        .collect();
+
+    let mut top = preferred_top / page * page;
+    loop {
+        let low = top.checked_sub(size).filter(|low| *low >= floor)?;
+        let starting_below = ranges.partition_point(|&(start, _)| start < top);
+        if starting_below > 0 && reach[starting_below - 1] > low {
+            top = ranges[starting_below - 1].0 / page * page;
+            continue;
+        }
+        // Topmost mapped page in `[low, top)`, asked from the top down so the
+        // first one found is the one the next candidate must sit under.
+        match (low / page..top.div_ceil(page))
+            .rev()
+            .map(|index| index * page)
+            .find(|&candidate| is_mapped(candidate))
+        {
+            Some(mapped) => top = mapped,
+            None => return Some(top),
+        }
     }
 }
 

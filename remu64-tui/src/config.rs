@@ -39,10 +39,22 @@ pub struct Config {
 /// Stack configuration options
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StackConfig {
-    /// Preferred stack top (hex string like "0x7000_0000_0000"); the stack is
-    /// placed as close under it as the dump allows, see `map_placed_stack`
-    #[serde(default = "StackConfig::default_stack_base", with = "hex_string")]
-    pub base_address: u64,
+    /// The stack's **top** (hex string like "0x7000_0000_0000"), or unset.
+    ///
+    /// Set: the stack is mapped at exactly `base_address - size ..
+    /// base_address`, and a collision with anything the dump holds is a
+    /// startup error naming the address and what it collides with — not a
+    /// corrupted trace, and not a stack quietly moved out from under
+    /// `registers` values computed from it. Unset: the stack is placed by
+    /// `rdex` under its preferred top ([`StackConfig::preferred_top`]) and
+    /// moved down past what the dump holds there, and the header says where it
+    /// went when it moved. See `MinidumpSetupProvider::setup_engine`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "hex_string_opt"
+    )]
+    pub base_address: Option<u64>,
 
     /// Stack size in bytes (hex string like "0x100000")
     #[serde(default = "StackConfig::default_stack_size", with = "hex_string")]
@@ -56,7 +68,7 @@ pub struct StackConfig {
 impl Default for StackConfig {
     fn default() -> Self {
         Self {
-            base_address: Self::default_stack_base(),
+            base_address: None,
             size: Self::default_stack_size(),
             initial_offset: Self::default_initial_offset(),
         }
@@ -64,23 +76,18 @@ impl Default for StackConfig {
 }
 
 impl StackConfig {
-    /// The **preferred top** of the synthetic stack — the stack grows down
-    /// from here, and the mapped range is `base_address - size .. base_address`
-    /// when the dump leaves that range free.
+    /// Where the stack goes when `base_address` is unset: `rdex`'s preferred
+    /// top for an x64 guest, read from it rather than restated —
+    /// [`rdex::AddressSpaceLayout::stack_top`], `0x0000_7000_0000_0000` since
+    /// wave 6 task BAND. The default used to be `0x7fff_f000_0000`, inside the
+    /// range Windows loads 64-bit DLLs into, where `ntdll` sat on the boot of
+    /// 2026-09-23, so every dump that captured it failed to start with
+    /// "Memory overlap with base".
     ///
-    /// The same address `rdex` uses, read from it rather than restated:
-    /// [`rdex::AddressSpaceLayout::stack_top`] for an x64 guest, which is
-    /// `0x0000_7000_0000_0000` since wave 6 task BAND. It was
-    /// `0x7fff_f000_0000` until then — inside the range Windows loads 64-bit
-    /// DLLs into, where `ntdll` sat on the boot of 2026-09-23, so every dump
-    /// that captured it failed to start with "Memory overlap with base".
-    ///
-    /// It is a *preference*, not a promise, whether it is this default or a
-    /// value from the config file: [`crate::map_placed_stack`] moves the stack
-    /// down past whatever the dump holds under it — an image, a heap, the
-    /// dumped thread's own stack — rather than mapping over it or refusing to
-    /// start. The field exists so a user can prefer somewhere else.
-    fn default_stack_base() -> u64 {
+    /// A *preference*: an unset base is placed by `rdex` as close under this as
+    /// the dump allows, and the header says where when it moved. An explicit
+    /// `base_address` is not a preference and is never moved.
+    pub fn preferred_top() -> u64 {
         rdex::AddressSpaceLayout::for_architecture(rdex::ProcessArchitecture::X64)
             .expect("the x64 layout is validated by rdex's own tests")
             .stack_top()
@@ -397,12 +404,30 @@ mod tests {
     /// to map at — which is inside the range Windows loads 64-bit DLLs into
     /// (`0x7FF8_0000_0000..0x8000_0000_0000`), and held `ntdll` on the boot of
     /// 2026-09-23.
+    /// Fix round 2: an absent `base_address` and a written one are different
+    /// instructions, so the file has to keep them apart — unset parses to
+    /// `None` (placed), set parses to exactly the address written (mapped
+    /// there), and a round trip keeps both as they were.
+    #[test]
+    fn an_unset_stack_base_and_an_explicit_one_parse_apart() {
+        let unset: StackConfig = toml::from_str("size = \"0x100000\"").unwrap();
+        assert_eq!(unset.base_address, None);
+        let explicit: StackConfig =
+            toml::from_str("base_address = \"0x7ff4_0000_0000\"\nsize = \"0x100000\"").unwrap();
+        assert_eq!(explicit.base_address, Some(0x7ff4_0000_0000));
+        for stack in [unset, explicit] {
+            let text = toml::to_string(&stack).unwrap();
+            let again: StackConfig = toml::from_str(&text).unwrap();
+            assert_eq!(again.base_address, stack.base_address, "{text}");
+        }
+    }
+
     #[test]
     fn the_default_stack_top_is_rdexs_and_outside_the_dll_range() {
         let rdex_top = rdex::AddressSpaceLayout::for_architecture(rdex::ProcessArchitecture::X64)
             .unwrap()
             .stack_top();
-        let top = StackConfig::default().base_address;
+        let top = StackConfig::preferred_top();
         assert_eq!(
             top, rdex_top,
             "the TUI's default stack top is a second opinion about where rdex puts the stack"
@@ -452,6 +477,32 @@ mod hex_string {
         S: Serializer,
     {
         format!("0x{:x}", value).serialize(serializer)
+    }
+}
+
+/// [`hex_string`] for an optional value: absent stays absent (`None`), and a
+/// present string is parsed exactly as a required one is.
+mod hex_string_opt {
+    use super::parse_hex;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Option::<String>::deserialize(deserializer)?
+            .map(|hex| parse_hex(&hex).map_err(serde::de::Error::custom))
+            .transpose()
+    }
+
+    pub fn serialize<S>(value: &Option<u64>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match value {
+            Some(value) => serializer.serialize_str(&format!("0x{value:x}")),
+            None => serializer.serialize_none(),
+        }
     }
 }
 

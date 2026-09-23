@@ -904,7 +904,9 @@ impl WindowsEnvironment {
     /// questions at most, when the process's account of its ranges is
     /// complete.
     pub fn from_process(process: &dyn ProcessTrait) -> anyhow::Result<Self> {
-        let memory = process.create_memory()?;
+        let memory = process
+            .create_memory()
+            .context("building the process memory the stack is placed against")?;
         let layout = AddressSpaceLayout::for_architecture(process.get_architecture())?
             .with_stack_placed(process, |address| memory.is_mapped(address))
             .context("placing the guest stack clear of the process's own memory")?;
