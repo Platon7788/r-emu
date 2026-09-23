@@ -1401,8 +1401,9 @@ mod tests {
         assert_eq!(placed.stack().end(), page);
     }
 
-    /// A range that starts low and reaches high — nested over, and listed
-    /// before, a small one near the top — is still stepped under: the search
+    /// A range that starts low and reaches high, with a short one that starts
+    /// after it and ends below the candidate: the last range to start below the
+    /// top does not overlap, and the one that does is found anyway — the search
     /// asks whether *anything* starting below the top reaches into the
     /// candidate, not only the last range to start.
     #[test]
@@ -1410,7 +1411,10 @@ mod tests {
         let layout = AddressSpaceLayout::for_architecture(ProcessArchitecture::X64).unwrap();
         let (base, top) = (layout.stack().base, layout.stack().end());
         let long = (base - 0x4000_0000, top - 0x10_0000);
-        let short = (top - 0x20_0000, top - 0x1F_F000);
+        // Starts after `long` and ends below the candidate's bottom: the last
+        // range to start below the top is clear of the candidate, and only
+        // `long`, which starts earlier, reaches into it.
+        let short = (base - 0x100_0000, base - 0xFF_F000);
         let asked = std::cell::Cell::new(0u64);
         let placed = layout
             .with_stack_clear_of(&[short, long], |_| {
