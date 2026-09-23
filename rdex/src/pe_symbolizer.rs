@@ -567,7 +567,11 @@ impl PeSymbolizer {
         }
 
         // Each IAT slot's value — an address in another module — named by
-        // the import, through the one import reader.
+        // the import, through the one import reader. An image read back from
+        // memory is read as memory, so a descriptor whose names the loader
+        // overwrote is left out here; the module's map (`function_map`,
+        // built above through `read_pe_imports_with_diagnostics`) carries
+        // the `PE0120` entry that says which (R2 fix round 1).
         if let Ok(imports) = read_pe_imports(image) {
             let width = if image.is_64_bit() { 8 } else { 4 };
             for import in imports {

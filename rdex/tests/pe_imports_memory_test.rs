@@ -598,9 +598,18 @@ fn bound_without_lookup_table(width: u32, bound: u64) -> (PeImage, ImportBlob, M
 #[test]
 fn an_image_read_back_from_memory_does_not_name_a_bound_first_thunk() {
     for (width, bound) in [(4u32, 0x8012_3450u64), (8, 0x7ffa_1234_5678)] {
-        let (image, blob, memory) = bound_without_lookup_table(width, bound);
+        let (mapped, blob, memory) = bound_without_lookup_table(width, bound);
+        // The same bytes tagged the way a consumer tags its own dump copy
+        // (R2 re-review, N4): the `Dump` branch, not only `Mapped`.
+        let dump = mapped.clone().with_source(rdex::ImageSource::Dump);
+        assert_eq!(dump.source(), rdex::ImageSource::Dump);
+        let from_dump =
+            read_pe_imports(&dump).unwrap_or_else(|error| panic!("width {width}: {error:#}"));
+        let (_, dump_notes) = rdex::read_pe_imports_with_notes(&dump).unwrap();
+        assert_eq!(dump_notes.len(), 1, "width {width}: {dump_notes:?}");
         let imports =
-            read_pe_imports(&image).unwrap_or_else(|error| panic!("width {width}: {error:#}"));
+            read_pe_imports(&mapped).unwrap_or_else(|error| panic!("width {width}: {error:#}"));
+        assert_eq!(imports, from_dump, "width {width}: Mapped and Dump alike");
         assert_eq!(
             imports,
             read_pe_imports_from_memory(&memory, base_for(width)).unwrap(),

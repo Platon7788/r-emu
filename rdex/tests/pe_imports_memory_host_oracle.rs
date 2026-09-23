@@ -635,9 +635,20 @@ mod host {
         let mut lines = Vec::new();
         let mut longest_name = (0usize, String::new());
         let mut longest_library = (0usize, String::new());
-        for dir in [r"C:\Windows\System32", r"C:\Windows\SysWOW64"] {
+        // Ceilings on what the comparison leaves out (R2 re-review, N1): a
+        // file `fs::read` cannot open and an image `PeImage::load` refuses
+        // are skipped, so each is capped at the count measured on this host;
+        // `object` failing to read one is not allowed at all.
+        // measured: 2026-09-24, System32 0 unreadable and 42 refused by
+        // PeImage::load, SysWOW64 0 unreadable and 11 refused.
+        const LEFT_OUT: [(&str, usize, usize); 2] = [
+            (r"C:\Windows\System32", 0, 42),
+            (r"C:\Windows\SysWOW64", 0, 11),
+        ];
+        for (dir, unreadable_cap, unloadable_cap) in LEFT_OUT {
             let (mut files, mut compared, mut unloadable, mut object_refused) =
                 (0usize, 0usize, 0usize, 0usize);
+            let mut unreadable = 0usize;
             let (mut rows, mut delay_rows) = (0usize, 0usize);
             let mut declared: BTreeMap<&'static str, usize> = BTreeMap::new();
             let mut entries: Vec<_> = std::fs::read_dir(dir)
@@ -651,10 +662,11 @@ mod host {
                 .collect();
             entries.sort();
             for path in entries {
+                files += 1;
                 let Ok(bytes) = std::fs::read(&path) else {
+                    unreadable += 1;
                     continue;
                 };
-                files += 1;
                 let Ok(image) = PeImage::load(&bytes) else {
                     unloadable += 1;
                     continue;
@@ -726,12 +738,24 @@ mod host {
                 compared += 1;
             }
             assert!(compared >= 1000, "{dir}: only {compared} images compared");
+            assert_eq!(
+                object_refused, 0,
+                "{dir}: object 0.40 could not read {object_refused} images the core read, so they were compared with nothing"
+            );
+            assert!(
+                unreadable <= unreadable_cap,
+                "{dir}: {unreadable} files could not be read, above the {unreadable_cap} measured on 2026-09-24; each is a file left out of the comparison"
+            );
+            assert!(
+                unloadable <= unloadable_cap,
+                "{dir}: PeImage::load refused {unloadable} images, above the {unloadable_cap} measured on 2026-09-24; each is an image left out of the comparison"
+            );
             assert!(
                 declared.values().all(|&count| count == 0),
                 "{dir}: a declared class on a shipped image: {declared:?}"
             );
             lines.push(format!(
-                "{dir}: {files} files, {compared} compared ({rows} imports and {delay_rows} delay-load imports equal to object's), {unloadable} refused by PeImage::load, {object_refused} object could not read, declared classes {declared:?}"
+                "{dir}: {files} files ({unreadable} unreadable), {compared} compared ({rows} imports and {delay_rows} delay-load imports equal to object's), {unloadable} refused by PeImage::load, {object_refused} object could not read, declared classes {declared:?}"
             ));
         }
         eprintln!(

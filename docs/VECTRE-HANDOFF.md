@@ -635,7 +635,11 @@ exec.execute_win32_function(..)                    // Win32 ABI (stdcall/fastcal
     one you tag `ImageSource::Dump`) is read the same way by
     `read_pe_imports`; `read_pe_imports_with_notes` /
     `read_pe_imports_with_diagnostics` (`PE0120`) say what it left out
-    (fix round 1). A page the
+    (fix round 1). The function map reads imports through
+    `read_pe_imports_with_diagnostics`, so `FunctionMap::diagnostics()`
+    now also carries `PE0120` for such an image and `PE0016` for an image
+    loaded from a truncated file (`MapWhatIsThere`) whose import tables lie
+    in the zeroed tail. A page the
     dump did not capture is `PeImportsError::Unreadable`, never an empty
     list: on a `MiniDumpNormal` dump expect a refusal for every module
     (whether `loader.memory_with_disk_images()` serves enough of the import
