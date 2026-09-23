@@ -27,10 +27,12 @@
 //! the declared DLL forwards — both reported as the image declares them,
 //! which is what the equality with the file proves.
 //!
-//! A second dump, `MiniDumpNormal`, captures no module image: there every
-//! module must be refused by name — a reader that returned an empty list
-//! for a page it was not given would be the silent zero this crate rules
-//! out.
+//! A second dump, `MiniDumpNormal`, captures no module image but the header
+//! page of three modules, offered through the writer's callback: there
+//! every module must be refused by name — the three at their import
+//! directory, the rest at their headers. A reader that returned an empty
+//! list for a page it was not given would be the silent zero this crate
+//! rules out.
 //!
 //! A third leg covers the one class of difference no `System32` module has
 //! (measured: none of their 130,512 descriptors lacks a lookup table): a
@@ -304,29 +306,60 @@ mod host {
         );
     }
 
-    /// `MiniDumpNormal` captures no module image. Every module is refused by
-    /// name — never an empty list for pages the dump does not hold.
+    /// `MiniDumpNormal` captures no module image — except, here, the header
+    /// page of three modules, offered through the writer's callback. Every
+    /// module is refused by name: the three whose headers the dump holds
+    /// because their import directory is on a page it does not
+    /// (`Unreadable`), the rest at the header walk (`Headers`). Never an
+    /// empty list for pages the dump does not hold.
     #[test]
     fn a_dump_without_the_module_images_refuses_every_module_by_name() {
         if dump_fixture::skip_unless_windows_x64(STRICT) {
             return;
         }
         let _serial = serial();
+        let header_only: Vec<(String, u64)> = ["kernel32.dll", "kernelbase.dll", "user32.dll"]
+            .iter()
+            .map(|name| {
+                // SAFETY: `wide` NUL-terminates; each is already loaded, so
+                // this only returns its base.
+                let handle = unsafe { win32::LoadLibraryW(wide(name).as_ptr()) };
+                assert!(!handle.is_null(), "LoadLibraryW({name})");
+                (name.to_string(), handle as u64)
+            })
+            .collect();
         let path = dump_fixture::dump_directory("rdex-imports-memory-").join("normal.dmp");
-        dump_fixture::write_dump(&path, MINIDUMP_NORMAL, Vec::new());
+        dump_fixture::write_dump(
+            &path,
+            MINIDUMP_NORMAL,
+            header_only
+                .iter()
+                .map(|(_, base)| (*base, 0x1000))
+                .collect(),
+        );
         let loader = MinidumpLoader::load(&path).unwrap();
         let modules: Vec<ModuleInfo> = ProcessTrait::list_modules(&loader);
         let memory = CowMemory::new(loader.create_memory().unwrap());
         let mut kinds: BTreeMap<&'static str, usize> = BTreeMap::new();
         for module in &modules {
             let name = bare(&module.name);
+            let headers_captured = header_only
+                .iter()
+                .any(|(_, base)| *base == module.base_address);
             let error = read_pe_imports_from_memory_with_notes_typed(&memory, module.base_address)
                 .err()
-                .unwrap_or_else(|| panic!("{name}: read from a dump that holds none of its pages"));
-            let kind = match &error {
-                PeImportsError::Headers { .. } => "headers",
-                PeImportsError::Unreadable { .. } => "unreadable",
-                other => panic!("{name}: refused, but not for the missing pages: {other}"),
+                .unwrap_or_else(|| {
+                    panic!("{name}: read from a dump that holds none of its import pages")
+                });
+            let kind = match (&error, headers_captured) {
+                (PeImportsError::Headers { .. }, false) => "headers",
+                (PeImportsError::Unreadable { what, .. }, true) => {
+                    assert!(what.contains("descriptor 0"), "{name}: {error}");
+                    "unreadable"
+                }
+                (other, _) => panic!(
+                    "{name} (header page captured: {headers_captured}): refused, but not for the missing pages: {other}"
+                ),
             };
             *kinds.entry(kind).or_default() += 1;
             assert!(
@@ -334,12 +367,18 @@ mod host {
                 "{name}: delay-load read from a dump that holds none of its pages"
             );
         }
+        assert_eq!(
+            kinds.get("unreadable"),
+            Some(&header_only.len()),
+            "every module whose header page was captured is refused at its import directory: {kinds:?}"
+        );
         assert!(modules.len() >= 3, "{} modules", modules.len());
         eprintln!(
-            "imports from memory (MiniDumpNormal): {} modules, every one refused: {kinds:?}",
+            "imports from memory (MiniDumpNormal + three header pages): {} modules, every one refused: {kinds:?}",
             modules.len()
         );
     }
+
     /// Leg 3: a descriptor with no lookup table, bound by the host loader.
     #[test]
     fn a_host_bound_descriptor_without_a_lookup_table_is_noted_and_its_range_rebuilds() {
