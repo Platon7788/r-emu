@@ -898,6 +898,29 @@ mod tests {
                 kind: AccessKind::Write
             })
         ));
+        // Exactly A's extent: B starts where it ends and is not touched, nor
+        // is A when exactly B's extent is protected (the two half-open edges
+        // a run-of-regions search can get wrong).
+        memory
+            .protect(A, 0x1000, Permission::NONE)
+            .expect("A is captured");
+        assert!(memory.read(A, &mut buf).is_err(), "A is re-protected");
+        memory
+            .read(B, &mut buf)
+            .expect("B starts at A's end and is untouched");
+        memory
+            .protect(A, 0x1000, Permission::READ)
+            .expect("A is captured");
+        memory
+            .protect(B, 0x1000, Permission::NONE)
+            .expect("B is captured");
+        memory
+            .read(A, &mut buf)
+            .expect("A ends where B starts and is untouched");
+        assert!(memory.read(B, &mut buf).is_err(), "B is re-protected");
+        memory
+            .protect(B, 0x1000, Permission::READ)
+            .expect("B is captured");
         // One spanning A and B re-protects both.
         memory
             .protect(B - 1, 2, Permission::NONE)
