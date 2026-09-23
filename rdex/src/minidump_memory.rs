@@ -284,11 +284,12 @@ impl<'a> MinidumpMemory<'a> {
                 // name the region that holds an address (see `regions`). A
                 // range that starts inside the one kept before it is *left
                 // out whole* rather than truncated: truncation would keep a
-                // tail the writer described together with a head it did not, a region the dump never held, and
-                // which bytes were "right" for the overlap is not knowable
-                // here. Left out is recorded, so nothing is silent — and a
-                // dump that reaches here through `MinidumpLoader` never has
-                // such a range, because the loader refuses it first.
+                // tail the writer described together with a head it did
+                // not, a region the dump never held, and which bytes were
+                // "right" for the overlap is not knowable here. Left out is
+                // recorded, so nothing is silent — and a dump that reaches
+                // here through `MinidumpLoader` never has such a range,
+                // because the loader refuses it first.
                 if base_address < kept_end {
                     overlapping_regions.push((base_address, size));
                     continue;
