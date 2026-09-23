@@ -832,3 +832,99 @@ byteweight x86-64                     0.94568    0.94568    0.86366    0.86366  
    seed: unwind action                           391          1    0.00256    0.00000         0         0
    candidates 0 (never counted as starts): 0 are ground-truth starts (tier precision 0.00000), 0 land inside a ground-truth function
 
+
+# ===========================================================================
+# WHAT THE 16,546 "FALSE" STARTS ARE — MEASURED 2026-09-23 (wave 6 task 11d)
+#
+#   cargo run --release -p rdex --example funcpeval_triage -- \
+#       --binary <image> --truth <ground-truth file> [--dump <tsv>]
+#
+# The section above says "they do not say the false starts are wrong" and
+# leaves it there. This one measures it. The tool answers every false start
+# from the IMAGE — its .pdata entry and that entry's UNWIND_INFO, the export,
+# import, delay-load, Guard CF and SafeSEH tables, the C++ EH FuncInfo
+# funclets — and from what the first bytes decode to. Neither source is the
+# ground truth, so the verdict is independent of the number being checked.
+#
+# THE ONE FACT THAT EXPLAINS MOST OF IT
+#
+# The ground truth is not a partition of the code. Its ranges describe
+# 146,728,569 bytes of chrome.dll x64's 153,672,868 bytes of executable
+# section and 126,495,602 of x86's 131,752,032 — about 6.9 MB and 5.3 MB of
+# code it claims no function for. 16,105 of the 16,546 x64 false starts and
+# 11,745 of the 11,745 x86 ones have their whole body in that part, and
+# 10,934 of the x64 ones are a whole .pdata extent, not one byte. Not one
+# Guard CF entry in either image lies strictly inside a ground-truth
+# function.
+#
+# PRECISION UNDER TWO DEFINITIONS, SIDE BY SIDE
+#
+#   A (the corpus's): a function start is an address DIA tags
+#   `module_function` in the image's PDB.
+#
+#   B (ours): A, plus an address that is NOT strictly inside an A function,
+#   is not itself int3 padding, and that the image's own tables make the
+#   first byte of a separately entered code unit —
+#     (i)   the Guard CF function table lists it;
+#     (ii)  it is the BeginAddress of a non-chained RUNTIME_FUNCTION whose
+#           whole extent lies in code A describes no function for;
+#     (iii) the import, delay-load or export tables define a thunk at it;
+#     (iv)  the SafeSEH handler table lists it.
+#   B never disagrees with A about code A describes; it only speaks where A
+#   is silent. That is what makes it a floor rather than a competitor.
+#
+#   image             A          B        B's clauses (i/ii/iii/iv)
+#   chrome.dll x64    0.97024    0.99749  12,325 / 1,981 / 845 / 0
+#   chrome.dll x86    0.94193    1.00000  11,720 / 0 / 0 / 25
+#
+# THE CLASSES, DISJOINT, CHROMIUM x64 (16,546)
+#
+#   10,149  a .pdata primary with prologue bytes that nothing names
+#    2,024  an adjustor/ICF thunk: adjust a register, then jmp rel32
+#    1,329  a Guard CF table entry and nothing else
+#      712  other evidence only (a direct call, a relocated pointer)
+#      658  int3 padding: a .pdata BeginAddress a few bytes before the code
+#      645  a delay-load stub (__imp_load_*)
+#      422  a C++ EH funclet the FuncInfo names
+#      265  an import thunk (jmp [rip+d] into the IAT)
+#      193  a virtual dispatch thunk (load, then indirect jmp)
+#       85  a body byte-identical to another .pdata function's
+#       42  a .pdata primary with other bytes
+#       19  a scope-table funclet (__finally)
+#        2  an incremental-link thunk (jmp rel32 and nothing else)
+#        1  padding running into a ground-truth start
+#
+# AND x86 (11,745): 11,308 Guard CF only, 335 adjustor thunks (of which the
+# 283 SafeSEH entries), 64 import thunks, 38 other evidence only.
+#
+# THE ONE CLASS THAT IS NOT DEFENSIBLE AS A START
+#
+# 658 x64 addresses ARE int3 padding: the image's own .pdata names a
+# BeginAddress one to eight bytes before the first instruction, inside the
+# inter-function filler, in the statically linked runtime at the tail of
+# .text. The image is wrong and the map repeats it. 441 more lie strictly
+# inside a ground-truth function (422 C++ EH funclets, 19 __finally
+# funclets), each with a primary RUNTIME_FUNCTION of its own — .pdata calls
+# them separately unwindable units, DIA calls them part of the parent.
+#
+# THE FUNCLET SEEDS ARE NOT A READER GAP
+#
+# 3,195 x64 primaries name a language handler over 27 distinct handler RVAs.
+# 2,590 name Chromium's own CrashForExceptionInNonABICompliantCodeRange, 297
+# name __CxxFrameHandler3 and 1 __GSHandlerCheck_EH — and exactly those 298
+# carry a v3 FuncInfo magic. Of the 205 functions naming a handler neither a
+# name nor a code shape identifies, ZERO carry C++ FuncInfo data. So the 423
+# funclets the map seeds are all the funclets this image has. The low
+# `unwind action` and `catch funclet` precision in the table above is
+# Chromium being built with C++ exceptions off, not a reader missing
+# anything.
+#
+# THE CONTROLS
+#
+# Every class count and both precision figures are identical on the
+# random-padding image and on the as-shipped download, on both
+# architectures. The one number that moves is a derived fact of the tool's
+# own — "padding running into a ground-truth start", 1 -> 0 — because that
+# test reads the filler bytes the control randomises. On three MSVC
+# ByteWeight x64 images (vim, 7z, putty) every false start is an import
+# thunk and B is 1.00000.
