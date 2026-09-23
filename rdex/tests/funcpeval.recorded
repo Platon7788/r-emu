@@ -1,0 +1,834 @@
+# rdex's function-start record: precision and recall against PDB ground truth.
+#
+#   cargo xtask funcpeval --corpus <FuncPEval root> [--corpus <more>]
+#
+# THIS IS NOT A GATE STEP, AND NOTHING COMPARES AGAINST IT AUTOMATICALLY
+#
+# It cannot be one. The corpus is 845 MB of binaries this repository does not
+# hold and never will, one half of it is malware, and the images are a fixed
+# 2022 release rather than whatever this host happens to ship. Like
+# `benches/readers.recorded` this is the other thing a record can be: a dated
+# measurement a person puts the next one beside. `cargo xtask coverage` is its
+# sibling and has a different denominator again.
+#
+# WHAT THE METRIC IS
+#
+# Function start, per address: for every start the map reports, is that address
+# a function start in the ground truth; for every ground-truth start, did the
+# map report it. That is the metric ByteWeight, Nucleus, FunProbe, x86-sok,
+# FETCH and FuncPEval use. It is NOT the function *boundary* metric (start and
+# end must both match), NOT XDA's per-byte classification over the union of
+# start-bytes and end-bytes, and NOT instruction recovery. At least four
+# incompatible metrics circulate in this field under the name "function
+# detection", so no cross-paper comparison is claimed by this file.
+#
+# COVERAGE IS NOT PRECISION
+#
+# rdex's host oracles print a "per mille" coverage figure. That figure is the
+# fraction of the PDB's functions the map has at the right start, which is
+# RECALL. It says nothing about how many of the map's starts are right. Both
+# numbers are printed here, separately, and the coverage line says so in words.
+#
+# THE CORPUS, EXACTLY
+#
+#   FuncPEval, from "Padding Matters - Exploring Function Detection in PE
+#   Files", Schmitz, Leinweber, Urban, Dietrich, CODASPY 2025
+#   (arXiv:2504.21520). Artifact:
+#   github.com/internet-sicherheit/Padding-Matters---Exploring-Function-Detection-in-PE-Files
+#   at commit 2233202 (authored 2025-09-08; cloned 2026-09-23), plus the Chromium half
+#   from the OSF archive that `dataset/download_chromium_dataset.sh` names
+#   (osf.io/download/6cn2z, chromium.tar.xz, 242,358,788 bytes).
+#
+#   Chromium v109, chrome.dll, clang-cl 14.10.25019, released 2022-11-10:
+#     x64 snapshot 1069922, 186,872,832 bytes, 542,902 ground-truth starts
+#     x86 snapshot 1069956, 158,757,376 bytes, 548,534 ground-truth starts
+#   Conti v3 cryptor.exe, MSVC 2022 (14.34.31933):
+#     x64 274,944 bytes, 662 starts;  x86 224,768 bytes, 722 starts
+#   Together: 1,092,820 function starts, the whole of FuncPEval. Nothing was
+#   sampled.
+#
+#   Ground truth: the artifact's own files, taken from the PDBs through
+#   Microsoft's DIA API, counting only symbols tagged `module_function`. Lines
+#   are `<start-va> <end-va>` in hex, end exclusive, one line per module
+#   contribution, so a start repeats; the distinct starts are the ground truth.
+#
+#   The second corpus below, BAP/ByteWeight PE (135 images per padding, MSVC,
+#   O1/O2/Od/Ox, x86 and x64), ships in the same artifact and is measured with
+#   the same command. It is a different corpus with a different denominator and
+#   is never pooled with FuncPEval.
+#
+# THE GROUND TRUTH'S LOAD ADDRESS IS NOT THE IMAGE'S BASE
+#
+# Measured here, and it matters: chrome.dll's ground truth is written at
+# 0x140000000 for BOTH architectures, while the x64 image's own ImageBase is
+# 0x180000000 and the x86 image's is 0x10000000. Conti's and ByteWeight's
+# ground truths agree with their images. So the tool derives the base and then
+# checks it — the image's own base when the addresses fit in the image at it,
+# the lowest ground-truth address rounded down to 64 KiB otherwise — and
+# refuses a sample unless at least 99% of the ground-truth starts land inside
+# an executable section. Every sample below is at 1.0000. A wrong base would
+# otherwise print as a recall collapse instead of as the arithmetic mistake it
+# is: before this check the x64 Chromium sample read as "0 ground-truth starts,
+# 555,913 false positives".
+#
+# THE CORPUS'S OWN chrome.dll IS NOT THE SHIPPED ONE, AND IT DOES NOT MATTER
+#
+# The artifact's `normal-padding` chrome.dll is a rewritten copy: same size,
+# 1,409 differing bytes against the snapshot its README hashes, in the DOS/PE
+# headers (file offsets 0x2..0x407) and four late clusters. The shipped images
+# were downloaded from the Chromium snapshot storage and hash exactly to the
+# README's values (x64 55f05fe2..., x86 1ce8b955...); measured through the same
+# command they give byte-identical figures — 539,367 of 555,913 on x64 and
+# 190,525 of 202,270 on x86, the same numbers as the corpus copy. The
+# `as-shipped` section at the end of this file is that check.
+#
+# THE PADDING NEGATIVE CONTROL
+#
+# The artifact ships every image a second time with the inter-function padding
+# replaced by random bytes (2,216,436 bytes differ on chrome.dll x64,
+# 2,212,451 on x86, 2,873 and 2,375 on the two Conti images). In the paper this
+# takes the 2015 RNN from 78.79 to 6.05 on x86, XDA from 86.98 to 11.50 on x64
+# and Nucleus from 97.16 to 32.99 on x86 — they had learned the padding. Here
+# every start figure is identical, integer for integer, across all 139 image
+# pairs — the 4 FuncPEval images and the 135 ByteWeight ones, 278 measured
+# files in total. The only thing that moves is the
+# x86 *candidate* tier, which is the one source that decodes instructions
+# forward rather than reading a table.
+#
+# WHAT THE NUMBERS DO NOT SAY
+#
+# * They do not say the false starts are wrong. The ground truth counts only
+#   `module_function` symbols, so thunks, ICF-folded bodies and compiler
+#   intrinsics the PDB does not name are false positives by construction. On
+#   Chromium x64, 11,375 of the 16,546 false starts are addresses the image's
+#   own `.pdata` declares a function start; the literature has the same problem
+#   (Koo et al. found 13,380 Ghidra "false positives" in one binary that were
+#   real functions).
+# * They are one compiler each. Chromium is clang-cl, Conti and ByteWeight are
+#   MSVC. Nothing here is MinGW, Rust or ICC.
+# * `all datasets` rows pool the datasets measured in one invocation, and
+#   Chromium is 99.9% of the FuncPEval pool by count, so a pooled figure is
+#   very nearly Chromium's.
+# * Nothing here is a ratchet. No test reads this file.
+#
+# HOW TO RE-TAKE IT
+#
+#   git clone --filter=blob:none --sparse <the artifact>; sparse-checkout dataset
+#   bash dataset/download_chromium_dataset.sh
+#   unzip -P infected dataset/conti/binaries.zip -d <an isolated folder>
+#   cargo xtask funcpeval --corpus <chromium root> --corpus <conti root>
+#   cargo xtask funcpeval --corpus <the artifact's dataset/ directory>
+#
+# The Conti half is malware: parse it, never run it, keep it in a folder of its
+# own and delete it when the measurement is recorded. It was deleted from this
+# host when this file was written.
+#
+# ===========================================================================
+# MEASURED 2026-09-23, on 993f024 plus this task's branch, Windows 11 Pro
+# 10.0.26200, rustc 1.98.1, `cargo xtask funcpeval` (release).
+# ===========================================================================
+
+# ===========================================================================
+# FUNCPEVAL — Chromium v109 chrome.dll + Conti v3 cryptor.exe, x86 and x64,
+# normal and random padding. The whole corpus; nothing sampled.
+#
+#   cargo xtask funcpeval --corpus <chromium> --corpus <conti>
+# ===========================================================================
+
+# 8 sample(s) under ["D:/w6t11ctmp/chromium", "D:/w6t11ctmp/malware"]
+
+== chrome/normal-padding/x86/chrome.dll
+   158757376 bytes, PE32, ImageBase 0x10000000, ground truth at 0x140000000 (the corpus wrote it at a different load address)
+   ground truth 548534 starts from 813930 lines (0 off-image), 379926 merged ranges, 548534 of the starts (1.0000) inside an executable section; map built in 4.9s
+   ground truth starts 548534, reported starts 202270
+   precision 0.94193  (190525 true / 202270 reported)
+   recall    0.34733  (190525 found / 548534 ground truth) = coverage 347 per mille, which is recall and not precision
+   F1        0.50752
+   false starts 11745 = 0 inside a ground-truth function + 11745 outside every ground-truth range
+   missed 358009 ground-truth starts = 0 inside a function the map does report + 232082 offered as a candidate + 125927 no source named
+   evidence kind                              starts      in GT  precision     recall      sole   sole GT
+   RTTI vtable slot                             2126       2113    0.99389    0.00385         0         0
+   import thunk                                   59          0    0.00000    0.00000         0         0
+   seed: DllMain                                   1          1    1.00000    0.00000         0         0
+   seed: GuardCFFunctionTable entry           202243     190523    0.94205    0.34733    199786    188396
+   seed: SEHandlerTable entry                    289          6    0.02076    0.00001        27         2
+   seed: TLS callback                              5          5    1.00000    0.00001         0         0
+   seed: export                                    5          5    1.00000    0.00001         0         0
+   candidates 232624 (never counted as starts): 232082 are ground-truth starts (tier precision 0.99767), 20 land inside a ground-truth function
+   if candidates were promoted to starts: precision 0.97175, recall 0.77043 (starts 202270 -> 434894)
+
+== chrome/normal-padding/x86-64/chrome.dll
+   186872832 bytes, PE32+, ImageBase 0x180000000, ground truth at 0x140000000 (the corpus wrote it at a different load address)
+   ground truth 542902 starts from 797089 lines (0 off-image), 382441 merged ranges, 542902 of the starts (1.0000) inside an executable section; map built in 10.9s
+   ground truth starts 542902, reported starts 555913
+   precision 0.97024  (539367 true / 555913 reported)
+   recall    0.99349  (539367 found / 542902 ground truth) = coverage 993 per mille, which is recall and not precision
+   F1        0.98172
+   false starts 16546 = 441 inside a ground-truth function + 16105 outside every ground-truth range
+   missed 3535 ground-truth starts = 0 inside a function the map does report + 0 offered as a candidate + 3535 no source named
+   evidence kind                              starts      in GT  precision     recall      sole   sole GT
+   .pdata fragment                                 6          6    1.00000    0.00001         0         0
+   .pdata primary                             481714     470339    0.97639    0.86634     33583     31080
+   RTTI vtable slot                             2411       2396    0.99378    0.00441         0         0
+   delay-load stub                               645          0    0.00000    0.00000       644         0
+   direct call                                329279     328604    0.99795    0.60527     31622     31209
+   import thunk                                  159         35    0.22013    0.00006         0         0
+   relocated pointer                          148969     138843    0.93203    0.25574         0         0
+   seed: DllMain                                   1          1    1.00000    0.00000         0         0
+   seed: GuardCFFunctionTable entry           203449     191124    0.93942    0.35204      9134      7059
+   seed: TLS callback                              5          5    1.00000    0.00001         0         0
+   seed: __except filter                          19         19    1.00000    0.00003         0         0
+   seed: __finally handler                        63         44    0.69841    0.00008         0         0
+   seed: catch funclet                            32          0    0.00000    0.00000         0         0
+   seed: exception handler                        27          8    0.29630    0.00001        19         0
+   seed: export                                   15         15    1.00000    0.00003         0         0
+   seed: unwind action                           391          1    0.00256    0.00000         0         0
+   candidates 0 (never counted as starts): 0 are ground-truth starts (tier precision 0.00000), 0 land inside a ground-truth function
+
+== chrome/random-padding/x86/chrome.dll
+   158757376 bytes, PE32, ImageBase 0x10000000, ground truth at 0x140000000 (the corpus wrote it at a different load address)
+   ground truth 548534 starts from 813930 lines (0 off-image), 379926 merged ranges, 548534 of the starts (1.0000) inside an executable section; map built in 5.0s
+   ground truth starts 548534, reported starts 202270
+   precision 0.94193  (190525 true / 202270 reported)
+   recall    0.34733  (190525 found / 548534 ground truth) = coverage 347 per mille, which is recall and not precision
+   F1        0.50752
+   false starts 11745 = 0 inside a ground-truth function + 11745 outside every ground-truth range
+   missed 358009 ground-truth starts = 0 inside a function the map does report + 232003 offered as a candidate + 126006 no source named
+   evidence kind                              starts      in GT  precision     recall      sole   sole GT
+   RTTI vtable slot                             2126       2113    0.99389    0.00385         0         0
+   import thunk                                   59          0    0.00000    0.00000         0         0
+   seed: DllMain                                   1          1    1.00000    0.00000         0         0
+   seed: GuardCFFunctionTable entry           202243     190523    0.94205    0.34733    199786    188396
+   seed: SEHandlerTable entry                    289          6    0.02076    0.00001        27         2
+   seed: TLS callback                              5          5    1.00000    0.00001         0         0
+   seed: export                                    5          5    1.00000    0.00001         0         0
+   candidates 232545 (never counted as starts): 232003 are ground-truth starts (tier precision 0.99767), 20 land inside a ground-truth function
+   if candidates were promoted to starts: precision 0.97174, recall 0.77029 (starts 202270 -> 434815)
+
+== chrome/random-padding/x86-64/chrome.dll
+   186872832 bytes, PE32+, ImageBase 0x180000000, ground truth at 0x140000000 (the corpus wrote it at a different load address)
+   ground truth 542902 starts from 797089 lines (0 off-image), 382441 merged ranges, 542902 of the starts (1.0000) inside an executable section; map built in 11.2s
+   ground truth starts 542902, reported starts 555913
+   precision 0.97024  (539367 true / 555913 reported)
+   recall    0.99349  (539367 found / 542902 ground truth) = coverage 993 per mille, which is recall and not precision
+   F1        0.98172
+   false starts 16546 = 441 inside a ground-truth function + 16105 outside every ground-truth range
+   missed 3535 ground-truth starts = 0 inside a function the map does report + 0 offered as a candidate + 3535 no source named
+   evidence kind                              starts      in GT  precision     recall      sole   sole GT
+   .pdata fragment                                 6          6    1.00000    0.00001         0         0
+   .pdata primary                             481714     470339    0.97639    0.86634     33583     31080
+   RTTI vtable slot                             2411       2396    0.99378    0.00441         0         0
+   delay-load stub                               645          0    0.00000    0.00000       644         0
+   direct call                                329279     328604    0.99795    0.60527     31622     31209
+   import thunk                                  159         35    0.22013    0.00006         0         0
+   relocated pointer                          148969     138843    0.93203    0.25574         0         0
+   seed: DllMain                                   1          1    1.00000    0.00000         0         0
+   seed: GuardCFFunctionTable entry           203449     191124    0.93942    0.35204      9134      7059
+   seed: TLS callback                              5          5    1.00000    0.00001         0         0
+   seed: __except filter                          19         19    1.00000    0.00003         0         0
+   seed: __finally handler                        63         44    0.69841    0.00008         0         0
+   seed: catch funclet                            32          0    0.00000    0.00000         0         0
+   seed: exception handler                        27          8    0.29630    0.00001        19         0
+   seed: export                                   15         15    1.00000    0.00003         0         0
+   seed: unwind action                           391          1    0.00256    0.00000         0         0
+   candidates 0 (never counted as starts): 0 are ground-truth starts (tier precision 0.00000), 0 land inside a ground-truth function
+
+== conti/normal-padding/x86/cryptor.exe
+   224768 bytes, PE32, ImageBase 0x400000, ground truth at 0x400000
+   ground truth 722 starts from 751 lines (0 off-image), 282 merged ranges, 722 of the starts (1.0000) inside an executable section; map built in 0.0s
+   ground truth starts 722, reported starts 15
+   precision 0.60000  (9 true / 15 reported)
+   recall    0.01247  (9 found / 722 ground truth) = coverage 12 per mille, which is recall and not precision
+   F1        0.02442
+   false starts 6 = 0 inside a ground-truth function + 6 outside every ground-truth range
+   missed 713 ground-truth starts = 0 inside a function the map does report + 39 offered as a candidate + 674 no source named
+   evidence kind                              starts      in GT  precision     recall      sole   sole GT
+   RTTI vtable slot                                4          4    1.00000    0.00554         4         4
+   seed: SEHandlerTable entry                     10          4    0.40000    0.00554        10         4
+   seed: entry point                               1          1    1.00000    0.00139         1         1
+   candidates 39 (never counted as starts): 39 are ground-truth starts (tier precision 1.00000), 0 land inside a ground-truth function
+   if candidates were promoted to starts: precision 0.88889, recall 0.06648 (starts 15 -> 54)
+
+== conti/normal-padding/x86-64/cryptor.exe
+   274944 bytes, PE32+, ImageBase 0x140000000, ground truth at 0x140000000
+   ground truth 662 starts from 694 lines (0 off-image), 538 merged ranges, 662 of the starts (1.0000) inside an executable section; map built in 0.0s
+   ground truth starts 662, reported starts 651
+   precision 1.00000  (651 true / 651 reported)
+   recall    0.98338  (651 found / 662 ground truth) = coverage 983 per mille, which is recall and not precision
+   F1        0.99162
+   false starts 0 = 0 inside a ground-truth function + 0 outside every ground-truth range
+   missed 11 ground-truth starts = 0 inside a function the map does report + 5 offered as a candidate + 6 no source named
+   evidence kind                              starts      in GT  precision     recall      sole   sole GT
+   .pdata fragment                                24         24    1.00000    0.03625         0         0
+   .pdata primary                                399        399    1.00000    0.60272        62        62
+   RTTI vtable slot                                3          3    1.00000    0.00453         1         1
+   direct call                                   556        556    1.00000    0.83988       247       247
+   import thunk                                    4          4    1.00000    0.00604         0         0
+   seed: __except filter                           9          9    1.00000    0.01360         0         0
+   seed: __finally handler                        16         16    1.00000    0.02417         0         0
+   seed: entry point                               1          1    1.00000    0.00151         0         0
+   seed: exception handler                         5          5    1.00000    0.00755         0         0
+   seed: unwind action                             1          1    1.00000    0.00151         0         0
+   candidates 5 (never counted as starts): 5 are ground-truth starts (tier precision 1.00000), 0 land inside a ground-truth function
+   if candidates were promoted to starts: precision 1.00000, recall 0.99094 (starts 651 -> 656)
+
+== conti/random-padding/x86/cryptor.exe
+   224768 bytes, PE32, ImageBase 0x400000, ground truth at 0x400000
+   ground truth 722 starts from 751 lines (0 off-image), 282 merged ranges, 722 of the starts (1.0000) inside an executable section; map built in 0.0s
+   ground truth starts 722, reported starts 15
+   precision 0.60000  (9 true / 15 reported)
+   recall    0.01247  (9 found / 722 ground truth) = coverage 12 per mille, which is recall and not precision
+   F1        0.02442
+   false starts 6 = 0 inside a ground-truth function + 6 outside every ground-truth range
+   missed 713 ground-truth starts = 0 inside a function the map does report + 39 offered as a candidate + 674 no source named
+   evidence kind                              starts      in GT  precision     recall      sole   sole GT
+   RTTI vtable slot                                4          4    1.00000    0.00554         4         4
+   seed: SEHandlerTable entry                     10          4    0.40000    0.00554        10         4
+   seed: entry point                               1          1    1.00000    0.00139         1         1
+   candidates 39 (never counted as starts): 39 are ground-truth starts (tier precision 1.00000), 0 land inside a ground-truth function
+   if candidates were promoted to starts: precision 0.88889, recall 0.06648 (starts 15 -> 54)
+
+== conti/random-padding/x86-64/cryptor.exe
+   274944 bytes, PE32+, ImageBase 0x140000000, ground truth at 0x140000000
+   ground truth 662 starts from 694 lines (0 off-image), 538 merged ranges, 662 of the starts (1.0000) inside an executable section; map built in 0.0s
+   ground truth starts 662, reported starts 651
+   precision 1.00000  (651 true / 651 reported)
+   recall    0.98338  (651 found / 662 ground truth) = coverage 983 per mille, which is recall and not precision
+   F1        0.99162
+   false starts 0 = 0 inside a ground-truth function + 0 outside every ground-truth range
+   missed 11 ground-truth starts = 0 inside a function the map does report + 5 offered as a candidate + 6 no source named
+   evidence kind                              starts      in GT  precision     recall      sole   sole GT
+   .pdata fragment                                24         24    1.00000    0.03625         0         0
+   .pdata primary                                399        399    1.00000    0.60272        62        62
+   RTTI vtable slot                                3          3    1.00000    0.00453         1         1
+   direct call                                   556        556    1.00000    0.83988       247       247
+   import thunk                                    4          4    1.00000    0.00604         0         0
+   seed: __except filter                           9          9    1.00000    0.01360         0         0
+   seed: __finally handler                        16         16    1.00000    0.02417         0         0
+   seed: entry point                               1          1    1.00000    0.00151         0         0
+   seed: exception handler                         5          5    1.00000    0.00755         0         0
+   seed: unwind action                             1          1    1.00000    0.00151         0         0
+   candidates 5 (never counted as starts): 5 are ground-truth starts (tier precision 1.00000), 0 land inside a ground-truth function
+   if candidates were promoted to starts: precision 1.00000, recall 0.99094 (starts 651 -> 656)
+
+# ---------------------------------------------------------------------------
+# totals per dataset / padding / architecture
+
+== chrome/normal-padding/x86
+   ground truth starts 548534, reported starts 202270
+   precision 0.94193  (190525 true / 202270 reported)
+   recall    0.34733  (190525 found / 548534 ground truth) = coverage 347 per mille, which is recall and not precision
+   F1        0.50752
+   false starts 11745 = 0 inside a ground-truth function + 11745 outside every ground-truth range
+   missed 358009 ground-truth starts = 0 inside a function the map does report + 232082 offered as a candidate + 125927 no source named
+   evidence kind                              starts      in GT  precision     recall      sole   sole GT
+   RTTI vtable slot                             2126       2113    0.99389    0.00385         0         0
+   import thunk                                   59          0    0.00000    0.00000         0         0
+   seed: DllMain                                   1          1    1.00000    0.00000         0         0
+   seed: GuardCFFunctionTable entry           202243     190523    0.94205    0.34733    199786    188396
+   seed: SEHandlerTable entry                    289          6    0.02076    0.00001        27         2
+   seed: TLS callback                              5          5    1.00000    0.00001         0         0
+   seed: export                                    5          5    1.00000    0.00001         0         0
+   candidates 232624 (never counted as starts): 232082 are ground-truth starts (tier precision 0.99767), 20 land inside a ground-truth function
+   if candidates were promoted to starts: precision 0.97175, recall 0.77043 (starts 202270 -> 434894)
+
+== chrome/normal-padding/x86-64
+   ground truth starts 542902, reported starts 555913
+   precision 0.97024  (539367 true / 555913 reported)
+   recall    0.99349  (539367 found / 542902 ground truth) = coverage 993 per mille, which is recall and not precision
+   F1        0.98172
+   false starts 16546 = 441 inside a ground-truth function + 16105 outside every ground-truth range
+   missed 3535 ground-truth starts = 0 inside a function the map does report + 0 offered as a candidate + 3535 no source named
+   evidence kind                              starts      in GT  precision     recall      sole   sole GT
+   .pdata fragment                                 6          6    1.00000    0.00001         0         0
+   .pdata primary                             481714     470339    0.97639    0.86634     33583     31080
+   RTTI vtable slot                             2411       2396    0.99378    0.00441         0         0
+   delay-load stub                               645          0    0.00000    0.00000       644         0
+   direct call                                329279     328604    0.99795    0.60527     31622     31209
+   import thunk                                  159         35    0.22013    0.00006         0         0
+   relocated pointer                          148969     138843    0.93203    0.25574         0         0
+   seed: DllMain                                   1          1    1.00000    0.00000         0         0
+   seed: GuardCFFunctionTable entry           203449     191124    0.93942    0.35204      9134      7059
+   seed: TLS callback                              5          5    1.00000    0.00001         0         0
+   seed: __except filter                          19         19    1.00000    0.00003         0         0
+   seed: __finally handler                        63         44    0.69841    0.00008         0         0
+   seed: catch funclet                            32          0    0.00000    0.00000         0         0
+   seed: exception handler                        27          8    0.29630    0.00001        19         0
+   seed: export                                   15         15    1.00000    0.00003         0         0
+   seed: unwind action                           391          1    0.00256    0.00000         0         0
+   candidates 0 (never counted as starts): 0 are ground-truth starts (tier precision 0.00000), 0 land inside a ground-truth function
+
+== chrome/random-padding/x86
+   ground truth starts 548534, reported starts 202270
+   precision 0.94193  (190525 true / 202270 reported)
+   recall    0.34733  (190525 found / 548534 ground truth) = coverage 347 per mille, which is recall and not precision
+   F1        0.50752
+   false starts 11745 = 0 inside a ground-truth function + 11745 outside every ground-truth range
+   missed 358009 ground-truth starts = 0 inside a function the map does report + 232003 offered as a candidate + 126006 no source named
+   evidence kind                              starts      in GT  precision     recall      sole   sole GT
+   RTTI vtable slot                             2126       2113    0.99389    0.00385         0         0
+   import thunk                                   59          0    0.00000    0.00000         0         0
+   seed: DllMain                                   1          1    1.00000    0.00000         0         0
+   seed: GuardCFFunctionTable entry           202243     190523    0.94205    0.34733    199786    188396
+   seed: SEHandlerTable entry                    289          6    0.02076    0.00001        27         2
+   seed: TLS callback                              5          5    1.00000    0.00001         0         0
+   seed: export                                    5          5    1.00000    0.00001         0         0
+   candidates 232545 (never counted as starts): 232003 are ground-truth starts (tier precision 0.99767), 20 land inside a ground-truth function
+   if candidates were promoted to starts: precision 0.97174, recall 0.77029 (starts 202270 -> 434815)
+
+== chrome/random-padding/x86-64
+   ground truth starts 542902, reported starts 555913
+   precision 0.97024  (539367 true / 555913 reported)
+   recall    0.99349  (539367 found / 542902 ground truth) = coverage 993 per mille, which is recall and not precision
+   F1        0.98172
+   false starts 16546 = 441 inside a ground-truth function + 16105 outside every ground-truth range
+   missed 3535 ground-truth starts = 0 inside a function the map does report + 0 offered as a candidate + 3535 no source named
+   evidence kind                              starts      in GT  precision     recall      sole   sole GT
+   .pdata fragment                                 6          6    1.00000    0.00001         0         0
+   .pdata primary                             481714     470339    0.97639    0.86634     33583     31080
+   RTTI vtable slot                             2411       2396    0.99378    0.00441         0         0
+   delay-load stub                               645          0    0.00000    0.00000       644         0
+   direct call                                329279     328604    0.99795    0.60527     31622     31209
+   import thunk                                  159         35    0.22013    0.00006         0         0
+   relocated pointer                          148969     138843    0.93203    0.25574         0         0
+   seed: DllMain                                   1          1    1.00000    0.00000         0         0
+   seed: GuardCFFunctionTable entry           203449     191124    0.93942    0.35204      9134      7059
+   seed: TLS callback                              5          5    1.00000    0.00001         0         0
+   seed: __except filter                          19         19    1.00000    0.00003         0         0
+   seed: __finally handler                        63         44    0.69841    0.00008         0         0
+   seed: catch funclet                            32          0    0.00000    0.00000         0         0
+   seed: exception handler                        27          8    0.29630    0.00001        19         0
+   seed: export                                   15         15    1.00000    0.00003         0         0
+   seed: unwind action                           391          1    0.00256    0.00000         0         0
+   candidates 0 (never counted as starts): 0 are ground-truth starts (tier precision 0.00000), 0 land inside a ground-truth function
+
+== conti/normal-padding/x86
+   ground truth starts 722, reported starts 15
+   precision 0.60000  (9 true / 15 reported)
+   recall    0.01247  (9 found / 722 ground truth) = coverage 12 per mille, which is recall and not precision
+   F1        0.02442
+   false starts 6 = 0 inside a ground-truth function + 6 outside every ground-truth range
+   missed 713 ground-truth starts = 0 inside a function the map does report + 39 offered as a candidate + 674 no source named
+   evidence kind                              starts      in GT  precision     recall      sole   sole GT
+   RTTI vtable slot                                4          4    1.00000    0.00554         4         4
+   seed: SEHandlerTable entry                     10          4    0.40000    0.00554        10         4
+   seed: entry point                               1          1    1.00000    0.00139         1         1
+   candidates 39 (never counted as starts): 39 are ground-truth starts (tier precision 1.00000), 0 land inside a ground-truth function
+   if candidates were promoted to starts: precision 0.88889, recall 0.06648 (starts 15 -> 54)
+
+== conti/normal-padding/x86-64
+   ground truth starts 662, reported starts 651
+   precision 1.00000  (651 true / 651 reported)
+   recall    0.98338  (651 found / 662 ground truth) = coverage 983 per mille, which is recall and not precision
+   F1        0.99162
+   false starts 0 = 0 inside a ground-truth function + 0 outside every ground-truth range
+   missed 11 ground-truth starts = 0 inside a function the map does report + 5 offered as a candidate + 6 no source named
+   evidence kind                              starts      in GT  precision     recall      sole   sole GT
+   .pdata fragment                                24         24    1.00000    0.03625         0         0
+   .pdata primary                                399        399    1.00000    0.60272        62        62
+   RTTI vtable slot                                3          3    1.00000    0.00453         1         1
+   direct call                                   556        556    1.00000    0.83988       247       247
+   import thunk                                    4          4    1.00000    0.00604         0         0
+   seed: __except filter                           9          9    1.00000    0.01360         0         0
+   seed: __finally handler                        16         16    1.00000    0.02417         0         0
+   seed: entry point                               1          1    1.00000    0.00151         0         0
+   seed: exception handler                         5          5    1.00000    0.00755         0         0
+   seed: unwind action                             1          1    1.00000    0.00151         0         0
+   candidates 5 (never counted as starts): 5 are ground-truth starts (tier precision 1.00000), 0 land inside a ground-truth function
+   if candidates were promoted to starts: precision 1.00000, recall 0.99094 (starts 651 -> 656)
+
+== conti/random-padding/x86
+   ground truth starts 722, reported starts 15
+   precision 0.60000  (9 true / 15 reported)
+   recall    0.01247  (9 found / 722 ground truth) = coverage 12 per mille, which is recall and not precision
+   F1        0.02442
+   false starts 6 = 0 inside a ground-truth function + 6 outside every ground-truth range
+   missed 713 ground-truth starts = 0 inside a function the map does report + 39 offered as a candidate + 674 no source named
+   evidence kind                              starts      in GT  precision     recall      sole   sole GT
+   RTTI vtable slot                                4          4    1.00000    0.00554         4         4
+   seed: SEHandlerTable entry                     10          4    0.40000    0.00554        10         4
+   seed: entry point                               1          1    1.00000    0.00139         1         1
+   candidates 39 (never counted as starts): 39 are ground-truth starts (tier precision 1.00000), 0 land inside a ground-truth function
+   if candidates were promoted to starts: precision 0.88889, recall 0.06648 (starts 15 -> 54)
+
+== conti/random-padding/x86-64
+   ground truth starts 662, reported starts 651
+   precision 1.00000  (651 true / 651 reported)
+   recall    0.98338  (651 found / 662 ground truth) = coverage 983 per mille, which is recall and not precision
+   F1        0.99162
+   false starts 0 = 0 inside a ground-truth function + 0 outside every ground-truth range
+   missed 11 ground-truth starts = 0 inside a function the map does report + 5 offered as a candidate + 6 no source named
+   evidence kind                              starts      in GT  precision     recall      sole   sole GT
+   .pdata fragment                                24         24    1.00000    0.03625         0         0
+   .pdata primary                                399        399    1.00000    0.60272        62        62
+   RTTI vtable slot                                3          3    1.00000    0.00453         1         1
+   direct call                                   556        556    1.00000    0.83988       247       247
+   import thunk                                    4          4    1.00000    0.00604         0         0
+   seed: __except filter                           9          9    1.00000    0.01360         0         0
+   seed: __finally handler                        16         16    1.00000    0.02417         0         0
+   seed: entry point                               1          1    1.00000    0.00151         0         0
+   seed: exception handler                         5          5    1.00000    0.00755         0         0
+   seed: unwind action                             1          1    1.00000    0.00151         0         0
+   candidates 5 (never counted as starts): 5 are ground-truth starts (tier precision 1.00000), 0 land inside a ground-truth function
+   if candidates were promoted to starts: precision 1.00000, recall 0.99094 (starts 651 -> 656)
+
+# ---------------------------------------------------------------------------
+# totals per padding / architecture, across every dataset measured in this run
+
+== all datasets / normal-padding/x86
+   ground truth starts 549256, reported starts 202285
+   precision 0.94191  (190534 true / 202285 reported)
+   recall    0.34689  (190534 found / 549256 ground truth) = coverage 346 per mille, which is recall and not precision
+   F1        0.50705
+   false starts 11751 = 0 inside a ground-truth function + 11751 outside every ground-truth range
+   missed 358722 ground-truth starts = 0 inside a function the map does report + 232121 offered as a candidate + 126601 no source named
+   evidence kind                              starts      in GT  precision     recall      sole   sole GT
+   RTTI vtable slot                             2130       2117    0.99390    0.00385         4         4
+   import thunk                                   59          0    0.00000    0.00000         0         0
+   seed: DllMain                                   1          1    1.00000    0.00000         0         0
+   seed: GuardCFFunctionTable entry           202243     190523    0.94205    0.34687    199786    188396
+   seed: SEHandlerTable entry                    299         10    0.03344    0.00002        37         6
+   seed: TLS callback                              5          5    1.00000    0.00001         0         0
+   seed: entry point                               1          1    1.00000    0.00000         1         1
+   seed: export                                    5          5    1.00000    0.00001         0         0
+   candidates 232663 (never counted as starts): 232121 are ground-truth starts (tier precision 0.99767), 20 land inside a ground-truth function
+   if candidates were promoted to starts: precision 0.97174, recall 0.76950 (starts 202285 -> 434948)
+
+== all datasets / normal-padding/x86-64
+   ground truth starts 543564, reported starts 556564
+   precision 0.97027  (540018 true / 556564 reported)
+   recall    0.99348  (540018 found / 543564 ground truth) = coverage 993 per mille, which is recall and not precision
+   F1        0.98174
+   false starts 16546 = 441 inside a ground-truth function + 16105 outside every ground-truth range
+   missed 3546 ground-truth starts = 0 inside a function the map does report + 5 offered as a candidate + 3541 no source named
+   evidence kind                              starts      in GT  precision     recall      sole   sole GT
+   .pdata fragment                                30         30    1.00000    0.00006         0         0
+   .pdata primary                             482113     470738    0.97641    0.86602     33645     31142
+   RTTI vtable slot                             2414       2399    0.99379    0.00441         1         1
+   delay-load stub                               645          0    0.00000    0.00000       644         0
+   direct call                                329835     329160    0.99795    0.60556     31869     31456
+   import thunk                                  163         39    0.23926    0.00007         0         0
+   relocated pointer                          148969     138843    0.93203    0.25543         0         0
+   seed: DllMain                                   1          1    1.00000    0.00000         0         0
+   seed: GuardCFFunctionTable entry           203449     191124    0.93942    0.35161      9134      7059
+   seed: TLS callback                              5          5    1.00000    0.00001         0         0
+   seed: __except filter                          28         28    1.00000    0.00005         0         0
+   seed: __finally handler                        79         60    0.75949    0.00011         0         0
+   seed: catch funclet                            32          0    0.00000    0.00000         0         0
+   seed: entry point                               1          1    1.00000    0.00000         0         0
+   seed: exception handler                        32         13    0.40625    0.00002        19         0
+   seed: export                                   15         15    1.00000    0.00003         0         0
+   seed: unwind action                           392          2    0.00510    0.00000         0         0
+   candidates 5 (never counted as starts): 5 are ground-truth starts (tier precision 1.00000), 0 land inside a ground-truth function
+   if candidates were promoted to starts: precision 0.97027, recall 0.99349 (starts 556564 -> 556569)
+
+== all datasets / random-padding/x86
+   ground truth starts 549256, reported starts 202285
+   precision 0.94191  (190534 true / 202285 reported)
+   recall    0.34689  (190534 found / 549256 ground truth) = coverage 346 per mille, which is recall and not precision
+   F1        0.50705
+   false starts 11751 = 0 inside a ground-truth function + 11751 outside every ground-truth range
+   missed 358722 ground-truth starts = 0 inside a function the map does report + 232042 offered as a candidate + 126680 no source named
+   evidence kind                              starts      in GT  precision     recall      sole   sole GT
+   RTTI vtable slot                             2130       2117    0.99390    0.00385         4         4
+   import thunk                                   59          0    0.00000    0.00000         0         0
+   seed: DllMain                                   1          1    1.00000    0.00000         0         0
+   seed: GuardCFFunctionTable entry           202243     190523    0.94205    0.34687    199786    188396
+   seed: SEHandlerTable entry                    299         10    0.03344    0.00002        37         6
+   seed: TLS callback                              5          5    1.00000    0.00001         0         0
+   seed: entry point                               1          1    1.00000    0.00000         1         1
+   seed: export                                    5          5    1.00000    0.00001         0         0
+   candidates 232584 (never counted as starts): 232042 are ground-truth starts (tier precision 0.99767), 20 land inside a ground-truth function
+   if candidates were promoted to starts: precision 0.97173, recall 0.76936 (starts 202285 -> 434869)
+
+== all datasets / random-padding/x86-64
+   ground truth starts 543564, reported starts 556564
+   precision 0.97027  (540018 true / 556564 reported)
+   recall    0.99348  (540018 found / 543564 ground truth) = coverage 993 per mille, which is recall and not precision
+   F1        0.98174
+   false starts 16546 = 441 inside a ground-truth function + 16105 outside every ground-truth range
+   missed 3546 ground-truth starts = 0 inside a function the map does report + 5 offered as a candidate + 3541 no source named
+   evidence kind                              starts      in GT  precision     recall      sole   sole GT
+   .pdata fragment                                30         30    1.00000    0.00006         0         0
+   .pdata primary                             482113     470738    0.97641    0.86602     33645     31142
+   RTTI vtable slot                             2414       2399    0.99379    0.00441         1         1
+   delay-load stub                               645          0    0.00000    0.00000       644         0
+   direct call                                329835     329160    0.99795    0.60556     31869     31456
+   import thunk                                  163         39    0.23926    0.00007         0         0
+   relocated pointer                          148969     138843    0.93203    0.25543         0         0
+   seed: DllMain                                   1          1    1.00000    0.00000         0         0
+   seed: GuardCFFunctionTable entry           203449     191124    0.93942    0.35161      9134      7059
+   seed: TLS callback                              5          5    1.00000    0.00001         0         0
+   seed: __except filter                          28         28    1.00000    0.00005         0         0
+   seed: __finally handler                        79         60    0.75949    0.00011         0         0
+   seed: catch funclet                            32          0    0.00000    0.00000         0         0
+   seed: entry point                               1          1    1.00000    0.00000         0         0
+   seed: exception handler                        32         13    0.40625    0.00002        19         0
+   seed: export                                   15         15    1.00000    0.00003         0         0
+   seed: unwind action                           392          2    0.00510    0.00000         0         0
+   candidates 5 (never counted as starts): 5 are ground-truth starts (tier precision 1.00000), 0 land inside a ground-truth function
+   if candidates were promoted to starts: precision 0.97027, recall 0.99349 (starts 556564 -> 556569)
+
+# ---------------------------------------------------------------------------
+# the padding negative control (Padding Matters, CODASPY 2025)
+#
+# The same images with the inter-function padding replaced by random bytes.
+# A detector that learned the padding collapses here (the paper measures the
+# 2015 RNN 78.79 -> 6.05 on x86, XDA 86.98 -> 11.50 on x64, Nucleus 97.16 ->
+# 32.99 on x86); a reader of the image's own structures should not move.
+
+dataset / arch                       P normal   P random   R normal   R random    cand N    cand R
+chrome x86                            0.94193    0.94193    0.34733    0.34733    232624    232545
+                                   starts identical: normal 190525/202270 true/reported, random 190525/202270
+chrome x86-64                         0.97024    0.97024    0.99349    0.99349         0         0
+                                   starts identical: normal 539367/555913 true/reported, random 539367/555913
+conti x86                             0.60000    0.60000    0.01247    0.01247        39        39
+                                   starts identical: normal 9/15 true/reported, random 9/15
+conti x86-64                          1.00000    1.00000    0.98338    0.98338         5         5
+                                   starts identical: normal 651/651 true/reported, random 651/651
+
+# ===========================================================================
+# BAP/BYTEWEIGHT PE — the artifact's second corpus, 135 images per padding,
+# MSVC, O1/O2/Od/Ox. A different corpus with a different denominator; never
+# pooled with FuncPEval. Per-image blocks omitted here (270 of them); re-run
+# the command for them.
+#
+#   cargo xtask funcpeval --corpus <the artifact's dataset/ directory>
+# ===========================================================================
+
+# 270 sample(s) under ["D:/w6t11ctmp/repo/dataset"]
+
+# ---------------------------------------------------------------------------
+# totals per dataset / padding / architecture
+
+== byteweight/normal-padding/x86
+   ground truth starts 92899, reported starts 1503
+   precision 0.73852  (1110 true / 1503 reported)
+   recall    0.01195  (1110 found / 92899 ground truth) = coverage 11 per mille, which is recall and not precision
+   F1        0.02352
+   false starts 393 = 0 inside a ground-truth function + 393 outside every ground-truth range
+   missed 91789 ground-truth starts = 0 inside a function the map does report + 6673 offered as a candidate + 85116 no source named
+   evidence kind                              starts      in GT  precision     recall      sole   sole GT
+   RTTI vtable slot                              290        224    0.77241    0.00241       286       224
+   import thunk                                    4          0    0.00000    0.00000         0         0
+   seed: DllMain                                  12         12    1.00000    0.00013        12        12
+   seed: SEHandlerTable entry                    455        130    0.28571    0.00140       455       130
+   seed: entry point                              55         53    0.96364    0.00057        55        53
+   seed: export                                  691        691    1.00000    0.00744       691       691
+   candidates 7383 (never counted as starts): 6673 are ground-truth starts (tier precision 0.90383), 143 land inside a ground-truth function
+   if candidates were promoted to starts: precision 0.87587, recall 0.08378 (starts 1503 -> 8886)
+
+== byteweight/normal-padding/x86-64
+   ground truth starts 94548, reported starts 86347
+   precision 0.94568  (81657 true / 86347 reported)
+   recall    0.86366  (81657 found / 94548 ground truth) = coverage 863 per mille, which is recall and not precision
+   F1        0.90281
+   false starts 4690 = 0 inside a ground-truth function + 4690 outside every ground-truth range
+   missed 12891 ground-truth starts = 0 inside a function the map does report + 1504 offered as a candidate + 11387 no source named
+   evidence kind                              starts      in GT  precision     recall      sole   sole GT
+   .pdata fragment                             10221      10133    0.99139    0.10717         0         0
+   .pdata primary                              74743      74551    0.99743    0.78850     24733     24697
+   RTTI vtable slot                              290        238    0.82069    0.00252       101        53
+   direct call                                 54846      50280    0.91675    0.53179     10148      6326
+   import thunk                                  679         51    0.07511    0.00054         0         0
+   seed: DllMain                                  12         12    1.00000    0.00013         0         0
+   seed: __except filter                         175        175    1.00000    0.00185         0         0
+   seed: __finally handler                      2544       2544    1.00000    0.02691         0         0
+   seed: entry point                              56         56    1.00000    0.00059         0         0
+   seed: exception handler                       146        114    0.78082    0.00121         0         0
+   seed: export                                  672        672    1.00000    0.00711       266       266
+   seed: unwind action                           564        564    1.00000    0.00597       402       402
+   candidates 1506 (never counted as starts): 1504 are ground-truth starts (tier precision 0.99867), 0 land inside a ground-truth function
+   if candidates were promoted to starts: precision 0.94659, recall 0.87956 (starts 86347 -> 87853)
+
+== byteweight/random-padding/x86
+   ground truth starts 92899, reported starts 1503
+   precision 0.73852  (1110 true / 1503 reported)
+   recall    0.01195  (1110 found / 92899 ground truth) = coverage 11 per mille, which is recall and not precision
+   F1        0.02352
+   false starts 393 = 0 inside a ground-truth function + 393 outside every ground-truth range
+   missed 91789 ground-truth starts = 0 inside a function the map does report + 6751 offered as a candidate + 85038 no source named
+   evidence kind                              starts      in GT  precision     recall      sole   sole GT
+   RTTI vtable slot                              290        224    0.77241    0.00241       286       224
+   import thunk                                    4          0    0.00000    0.00000         0         0
+   seed: DllMain                                  12         12    1.00000    0.00013        12        12
+   seed: SEHandlerTable entry                    455        130    0.28571    0.00140       455       130
+   seed: entry point                              55         53    0.96364    0.00057        55        53
+   seed: export                                  691        691    1.00000    0.00744       691       691
+   candidates 7461 (never counted as starts): 6751 are ground-truth starts (tier precision 0.90484), 143 land inside a ground-truth function
+   if candidates were promoted to starts: precision 0.87695, recall 0.08462 (starts 1503 -> 8964)
+
+== byteweight/random-padding/x86-64
+   ground truth starts 94548, reported starts 86347
+   precision 0.94568  (81657 true / 86347 reported)
+   recall    0.86366  (81657 found / 94548 ground truth) = coverage 863 per mille, which is recall and not precision
+   F1        0.90281
+   false starts 4690 = 0 inside a ground-truth function + 4690 outside every ground-truth range
+   missed 12891 ground-truth starts = 0 inside a function the map does report + 1504 offered as a candidate + 11387 no source named
+   evidence kind                              starts      in GT  precision     recall      sole   sole GT
+   .pdata fragment                             10221      10133    0.99139    0.10717         0         0
+   .pdata primary                              74743      74551    0.99743    0.78850     24733     24697
+   RTTI vtable slot                              290        238    0.82069    0.00252       101        53
+   direct call                                 54846      50280    0.91675    0.53179     10148      6326
+   import thunk                                  679         51    0.07511    0.00054         0         0
+   seed: DllMain                                  12         12    1.00000    0.00013         0         0
+   seed: __except filter                         175        175    1.00000    0.00185         0         0
+   seed: __finally handler                      2544       2544    1.00000    0.02691         0         0
+   seed: entry point                              56         56    1.00000    0.00059         0         0
+   seed: exception handler                       146        114    0.78082    0.00121         0         0
+   seed: export                                  672        672    1.00000    0.00711       266       266
+   seed: unwind action                           564        564    1.00000    0.00597       402       402
+   candidates 1506 (never counted as starts): 1504 are ground-truth starts (tier precision 0.99867), 0 land inside a ground-truth function
+   if candidates were promoted to starts: precision 0.94659, recall 0.87956 (starts 86347 -> 87853)
+
+# ---------------------------------------------------------------------------
+# totals per padding / architecture, across every dataset measured in this run
+
+== all datasets / normal-padding/x86
+   ground truth starts 92899, reported starts 1503
+   precision 0.73852  (1110 true / 1503 reported)
+   recall    0.01195  (1110 found / 92899 ground truth) = coverage 11 per mille, which is recall and not precision
+   F1        0.02352
+   false starts 393 = 0 inside a ground-truth function + 393 outside every ground-truth range
+   missed 91789 ground-truth starts = 0 inside a function the map does report + 6673 offered as a candidate + 85116 no source named
+   evidence kind                              starts      in GT  precision     recall      sole   sole GT
+   RTTI vtable slot                              290        224    0.77241    0.00241       286       224
+   import thunk                                    4          0    0.00000    0.00000         0         0
+   seed: DllMain                                  12         12    1.00000    0.00013        12        12
+   seed: SEHandlerTable entry                    455        130    0.28571    0.00140       455       130
+   seed: entry point                              55         53    0.96364    0.00057        55        53
+   seed: export                                  691        691    1.00000    0.00744       691       691
+   candidates 7383 (never counted as starts): 6673 are ground-truth starts (tier precision 0.90383), 143 land inside a ground-truth function
+   if candidates were promoted to starts: precision 0.87587, recall 0.08378 (starts 1503 -> 8886)
+
+== all datasets / normal-padding/x86-64
+   ground truth starts 94548, reported starts 86347
+   precision 0.94568  (81657 true / 86347 reported)
+   recall    0.86366  (81657 found / 94548 ground truth) = coverage 863 per mille, which is recall and not precision
+   F1        0.90281
+   false starts 4690 = 0 inside a ground-truth function + 4690 outside every ground-truth range
+   missed 12891 ground-truth starts = 0 inside a function the map does report + 1504 offered as a candidate + 11387 no source named
+   evidence kind                              starts      in GT  precision     recall      sole   sole GT
+   .pdata fragment                             10221      10133    0.99139    0.10717         0         0
+   .pdata primary                              74743      74551    0.99743    0.78850     24733     24697
+   RTTI vtable slot                              290        238    0.82069    0.00252       101        53
+   direct call                                 54846      50280    0.91675    0.53179     10148      6326
+   import thunk                                  679         51    0.07511    0.00054         0         0
+   seed: DllMain                                  12         12    1.00000    0.00013         0         0
+   seed: __except filter                         175        175    1.00000    0.00185         0         0
+   seed: __finally handler                      2544       2544    1.00000    0.02691         0         0
+   seed: entry point                              56         56    1.00000    0.00059         0         0
+   seed: exception handler                       146        114    0.78082    0.00121         0         0
+   seed: export                                  672        672    1.00000    0.00711       266       266
+   seed: unwind action                           564        564    1.00000    0.00597       402       402
+   candidates 1506 (never counted as starts): 1504 are ground-truth starts (tier precision 0.99867), 0 land inside a ground-truth function
+   if candidates were promoted to starts: precision 0.94659, recall 0.87956 (starts 86347 -> 87853)
+
+== all datasets / random-padding/x86
+   ground truth starts 92899, reported starts 1503
+   precision 0.73852  (1110 true / 1503 reported)
+   recall    0.01195  (1110 found / 92899 ground truth) = coverage 11 per mille, which is recall and not precision
+   F1        0.02352
+   false starts 393 = 0 inside a ground-truth function + 393 outside every ground-truth range
+   missed 91789 ground-truth starts = 0 inside a function the map does report + 6751 offered as a candidate + 85038 no source named
+   evidence kind                              starts      in GT  precision     recall      sole   sole GT
+   RTTI vtable slot                              290        224    0.77241    0.00241       286       224
+   import thunk                                    4          0    0.00000    0.00000         0         0
+   seed: DllMain                                  12         12    1.00000    0.00013        12        12
+   seed: SEHandlerTable entry                    455        130    0.28571    0.00140       455       130
+   seed: entry point                              55         53    0.96364    0.00057        55        53
+   seed: export                                  691        691    1.00000    0.00744       691       691
+   candidates 7461 (never counted as starts): 6751 are ground-truth starts (tier precision 0.90484), 143 land inside a ground-truth function
+   if candidates were promoted to starts: precision 0.87695, recall 0.08462 (starts 1503 -> 8964)
+
+== all datasets / random-padding/x86-64
+   ground truth starts 94548, reported starts 86347
+   precision 0.94568  (81657 true / 86347 reported)
+   recall    0.86366  (81657 found / 94548 ground truth) = coverage 863 per mille, which is recall and not precision
+   F1        0.90281
+   false starts 4690 = 0 inside a ground-truth function + 4690 outside every ground-truth range
+   missed 12891 ground-truth starts = 0 inside a function the map does report + 1504 offered as a candidate + 11387 no source named
+   evidence kind                              starts      in GT  precision     recall      sole   sole GT
+   .pdata fragment                             10221      10133    0.99139    0.10717         0         0
+   .pdata primary                              74743      74551    0.99743    0.78850     24733     24697
+   RTTI vtable slot                              290        238    0.82069    0.00252       101        53
+   direct call                                 54846      50280    0.91675    0.53179     10148      6326
+   import thunk                                  679         51    0.07511    0.00054         0         0
+   seed: DllMain                                  12         12    1.00000    0.00013         0         0
+   seed: __except filter                         175        175    1.00000    0.00185         0         0
+   seed: __finally handler                      2544       2544    1.00000    0.02691         0         0
+   seed: entry point                              56         56    1.00000    0.00059         0         0
+   seed: exception handler                       146        114    0.78082    0.00121         0         0
+   seed: export                                  672        672    1.00000    0.00711       266       266
+   seed: unwind action                           564        564    1.00000    0.00597       402       402
+   candidates 1506 (never counted as starts): 1504 are ground-truth starts (tier precision 0.99867), 0 land inside a ground-truth function
+   if candidates were promoted to starts: precision 0.94659, recall 0.87956 (starts 86347 -> 87853)
+
+# ---------------------------------------------------------------------------
+# the padding negative control (Padding Matters, CODASPY 2025)
+#
+# The same images with the inter-function padding replaced by random bytes.
+# A detector that learned the padding collapses here (the paper measures the
+# 2015 RNN 78.79 -> 6.05 on x86, XDA 86.98 -> 11.50 on x64, Nucleus 97.16 ->
+# 32.99 on x86); a reader of the image's own structures should not move.
+
+dataset / arch                       P normal   P random   R normal   R random    cand N    cand R
+byteweight x86                        0.73852    0.73852    0.01195    0.01195      7383      7461
+                                   starts identical: normal 1110/1503 true/reported, random 1110/1503
+byteweight x86-64                     0.94568    0.94568    0.86366    0.86366      1506      1506
+                                   starts identical: normal 81657/86347 true/reported, random 81657/86347
+
+# ===========================================================================
+# THE AS-SHIPPED CHECK — the same two Chromium images taken from the snapshot
+# storage instead of from the artifact, hashing to the README's own SHA-256
+# values. Same figures, so the artifact's 1,409-byte rewrite costs nothing.
+# ===========================================================================
+
+== chrome/as-shipped/x86/chrome.dll
+   158757376 bytes, PE32, ImageBase 0x10000000, ground truth at 0x140000000 (the corpus wrote it at a different load address)
+   ground truth 548534 starts from 813930 lines (0 off-image), 379926 merged ranges, 548534 of the starts (1.0000) inside an executable section; map built in 5.2s
+   ground truth starts 548534, reported starts 202270
+   precision 0.94193  (190525 true / 202270 reported)
+   recall    0.34733  (190525 found / 548534 ground truth) = coverage 347 per mille, which is recall and not precision
+   F1        0.50752
+   false starts 11745 = 0 inside a ground-truth function + 11745 outside every ground-truth range
+   missed 358009 ground-truth starts = 0 inside a function the map does report + 232082 offered as a candidate + 125927 no source named
+   evidence kind                              starts      in GT  precision     recall      sole   sole GT
+   RTTI vtable slot                             2126       2113    0.99389    0.00385         0         0
+   import thunk                                   59          0    0.00000    0.00000         0         0
+   seed: DllMain                                   1          1    1.00000    0.00000         0         0
+   seed: GuardCFFunctionTable entry           202243     190523    0.94205    0.34733    199786    188396
+   seed: SEHandlerTable entry                    289          6    0.02076    0.00001        27         2
+   seed: TLS callback                              5          5    1.00000    0.00001         0         0
+   seed: export                                    5          5    1.00000    0.00001         0         0
+   candidates 232624 (never counted as starts): 232082 are ground-truth starts (tier precision 0.99767), 20 land inside a ground-truth function
+   if candidates were promoted to starts: precision 0.97175, recall 0.77043 (starts 202270 -> 434894)
+
+== chrome/as-shipped/x86-64/chrome.dll
+   186872832 bytes, PE32+, ImageBase 0x180000000, ground truth at 0x140000000 (the corpus wrote it at a different load address)
+   ground truth 542902 starts from 797089 lines (0 off-image), 382441 merged ranges, 542902 of the starts (1.0000) inside an executable section; map built in 10.3s
+   ground truth starts 542902, reported starts 555913
+   precision 0.97024  (539367 true / 555913 reported)
+   recall    0.99349  (539367 found / 542902 ground truth) = coverage 993 per mille, which is recall and not precision
+   F1        0.98172
+   false starts 16546 = 441 inside a ground-truth function + 16105 outside every ground-truth range
+   missed 3535 ground-truth starts = 0 inside a function the map does report + 0 offered as a candidate + 3535 no source named
+   evidence kind                              starts      in GT  precision     recall      sole   sole GT
+   .pdata fragment                                 6          6    1.00000    0.00001         0         0
+   .pdata primary                             481714     470339    0.97639    0.86634     33583     31080
+   RTTI vtable slot                             2411       2396    0.99378    0.00441         0         0
+   delay-load stub                               645          0    0.00000    0.00000       644         0
+   direct call                                329279     328604    0.99795    0.60527     31622     31209
+   import thunk                                  159         35    0.22013    0.00006         0         0
+   relocated pointer                          148969     138843    0.93203    0.25574         0         0
+   seed: DllMain                                   1          1    1.00000    0.00000         0         0
+   seed: GuardCFFunctionTable entry           203449     191124    0.93942    0.35204      9134      7059
+   seed: TLS callback                              5          5    1.00000    0.00001         0         0
+   seed: __except filter                          19         19    1.00000    0.00003         0         0
+   seed: __finally handler                        63         44    0.69841    0.00008         0         0
+   seed: catch funclet                            32          0    0.00000    0.00000         0         0
+   seed: exception handler                        27          8    0.29630    0.00001        19         0
+   seed: export                                   15         15    1.00000    0.00003         0         0
+   seed: unwind action                           391          1    0.00256    0.00000         0         0
+   candidates 0 (never counted as starts): 0 are ground-truth starts (tier precision 0.00000), 0 land inside a ground-truth function
+

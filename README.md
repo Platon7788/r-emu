@@ -163,7 +163,7 @@ their environment variable is set and exist to answer "what does nothing check?"
 | [`remu64-tui`](remu64-tui) | Terminal UI for stepping traces and inspecting CPU/memory at any point in time. |
 | [`remu64-protocol`](remu64-protocol) | Small binary protocol for remote memory access. |
 | [`remu64-coverage`](remu64-coverage) | Disassembles real shipped binaries and executes every distinct encoding in the engine. Not published; run it through `cargo xtask coverage`. |
-| [`xtask`](xtask) | The gate runner (`cargo xtask gate` / `coverage` / `mutants` / `bench`). Dependency-free, not published. |
+| [`xtask`](xtask) | The gate runner (`cargo xtask gate` / `coverage` / `funcpeval` / `mutants` / `bench`). Dependency-free, not published. |
 
 ## Quick start
 
@@ -517,6 +517,7 @@ flowchart LR
 | **rdex Windows API shims** | <!-- census:api_population -->185<!-- /census --> registered · <!-- census:api_called_unnamed -->0<!-- /census --> called-only-by-a-binary-that-never-names-them · <!-- census:api_never_called -->18<!-- /census --> called by nothing | `█████████░` <!-- census:api_called_pct -->90.3<!-- /census -->% | `RDEX_REQUIRE_API_CENSUS=1 cargo test -p rdex --test api_census` |
 | **Public API documented** | 0 undocumented public items in all four crates, and in `rdex` built without its optional dependency | `██████████` 100% | `cargo rustc -p <crate> --lib -- -W missing_docs` |
 | **Real shipped binaries** | 85.8% of distinct x64 encodings execute, 85.5% of x86; 99.84% of all instructions counted | `████████░░` see note | `cargo xtask coverage` — **a different denominator** |
+| **Function starts vs. PDB ground truth** | FuncPEval x64 (543,564 starts): precision **0.970**, recall **0.993** · x86 (549,256): precision 0.942, recall 0.347 as starts, plus a 232,663-offer candidate tier at 0.998 precision | `█████████░` see note | `cargo xtask funcpeval --corpus <FuncPEval>` — dated, off-line, **not a gate step** |
 | **Instruments audited** | 95 of 129 probed by injection | `███████░░░` 73.6% | `.superpowers/sdd/production/task-64-report.md` §7 |
 | **Mutation coverage** | 8 of 8 files in scope measured · 2615 mutants · 426 survivors, every one named and argued; 31 of the engine's 39 files are outside the scope and priced | `██████████` 100% of scope (8 of 39 files) | `cargo xtask mutants --recheck` |
 | **Hand-written checks** | <!-- census:handwritten_unchecked -->1892<!-- /census --> of <!-- census:handwritten_population -->2264<!-- /census --> oracle-uncovered rows are run by no hand-written test (<!-- census:handwritten_binaries -->123<!-- /census --> binaries, <!-- census:handwritten_encodings -->1142<!-- /census --> encodings) | `██░░░░░░░░` <!-- census:handwritten_checked_pct -->16.4<!-- /census -->% | the census command above |
@@ -540,6 +541,16 @@ particular:
 - **The shipped-binary row has a different denominator from every other row** and is not
   comparable to them: it counts encodings that appear in 101 real binaries, not encodings the
   engine claims. Conflating the two has produced a wrong claim here before.
+- **The function-start row is the one number here measured against somebody else's corpus.**
+  FuncPEval (CODASPY 2025) is Chromium v109 and Conti v3 with ground truth taken from their PDBs
+  through Microsoft's DIA API; the whole corpus was measured, nothing sampled. Read *precision* and
+  *recall* as the two separate numbers they are — the "per mille" coverage figure `rdex`'s oracles
+  print is recall, not precision. `.pdata` alone reaches recall 0.866 on Chromium x64, which is the
+  paper's own published ceiling, so the rest of that 0.993 is exactly what the other evidence kinds
+  are worth. The paper's padding-randomisation control moves no start on any of the 139 image pairs.
+  The metric is function-start-per-address; at least four incompatible metrics circulate in that
+  field, so **no comparison with a published F1 is claimed**. `rdex/tests/funcpeval.recorded`
+  carries the date, the corpus revision, every figure, and what the numbers do not say.
 - **Everything is measured against one host.** Every oracle's reference is this machine's CPU and
   this machine's Windows, and several argued exemptions rest on that explicitly. "Hardware-verified"
   here means *this* hardware.
