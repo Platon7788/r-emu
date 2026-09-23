@@ -752,10 +752,16 @@ const STREAM_TABLE: [Row; 22] = [
         id: 17,
         name: "ThreadInfoListStream",
         readers: &[reader("src/minidump_loader.rs", "thread_info")],
-        compared_by: &[oracle(
-            "tests/minidump_streams_host_oracle.rs",
-            "this_threads_info_in_the_dump_is_what_the_host_reports",
-        )],
+        compared_by: &[
+            oracle(
+                "tests/minidump_streams_host_oracle.rs",
+                "this_threads_info_in_the_dump_is_what_the_host_reports",
+            ),
+            oracle(
+                "tests/minidump_streams_host_oracle.rs",
+                "the_writing_thread_carries_its_flag_in_a_dump_its_writer_is_in",
+            ),
+        ],
         refusal: None,
         status: Status::Compared,
         note: "MiniDumpWithThreadInfo (measured: MiniDumpNormal alone does not write it); the minidump crate parses it. The oracle's own thread: start address against NtQueryInformationThread, creation time exactly, kernel and user times between GetThreadTimes before and after, affinity, and no WRITING_THREAD flag on any of its threads (since wave 6 task G1 a helper process writes it, so the writer is not in it). The WRITING_THREAD flag itself is compared on the helper's dump of itself: exactly one thread carries it, and it is the thread id the helper reported as the caller of MiniDumpWriteDump (G1 fix round 1)",
