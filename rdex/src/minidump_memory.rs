@@ -949,6 +949,33 @@ mod tests {
     }
 
     #[test]
+    fn a_view_built_where_a_dropped_one_lived_does_not_believe_its_hint() {
+        // Assigning over a local puts the new view at the old one's address,
+        // so the slot's owner check passes for a view that never set it. The
+        // slot's bounds and index then name a region of the *old* view; only
+        // the check that the region at that index holds the address stands
+        // between the new view and a region it does not have.
+        let old_bytes = fixture_bytes();
+        let new_bytes = vec![0x5Au8; 0x1000];
+        let mut view = fixture(&old_bytes);
+        let mut buf = [0u8; 1];
+        view.read(A + 3, &mut buf).expect("the old view captures A");
+        view = MinidumpMemory::from_sorted_regions(vec![MemoryRegionRef {
+            address: 0x9_0000,
+            data: &new_bytes,
+            permissions: Permission::READ,
+        }]);
+        assert!(
+            view.find_region(A + 3).is_none(),
+            "the new view has nothing at A"
+        );
+        assert_unmapped(view.read(A + 3, &mut buf), A + 3, 1);
+        view.read(0x9_0000, &mut buf)
+            .expect("the new view's own region");
+        assert_eq!(buf[0], 0x5A);
+    }
+
+    #[test]
     fn protect_is_seen_by_the_next_lookup_whatever_was_looked_up_before() {
         let bytes = fixture_bytes();
         let mut memory = fixture(&bytes);
