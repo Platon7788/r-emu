@@ -26,11 +26,14 @@
 //!   single build; the run checks that it answers every read exactly as the
 //!   shipped type does before it times anything.
 //! - `shipped` — `rdex::MinidumpMemory` as it is in this tree: since task R5
-//!   a sorted vector of regions and a binary search, with no hint.
+//!   a sorted vector of regions and a binary search, behind a last-hit hint
+//!   kept per thread instead of in the view.
 //! - `btree, no hint` — the old tree with the hint taken out, kept so the
-//!   record separates what the hint cost from what the tree cost. (The first
-//!   measurement also carried a bench-local `sorted vec` shape; it became the
-//!   shipped lookup and was removed as a duplicate of `shipped`.)
+//!   record separates what the shared hint cost from what the tree cost.
+//! - `vec, no hint` — the shipped vector with no hint at all, the lookup task
+//!   R5 shipped first; kept because it is what showed the hint was worth
+//!   keeping (it lost about a fifth to `before` on sequential reads), just not
+//!   where every thread writes it.
 //!
 //! Each over three paths: the memory read directly; `CowMemory<VmMemory>` over
 //! it with an empty overlay (VectRE's path, `VmMemory` being
@@ -288,6 +291,39 @@ impl MemoryTrait for Before {
     }
 }
 
+/// The shipped sorted vector with no hint at all — the lookup this task first
+/// shipped, kept so the record shows what the per-thread hint adds on top.
+struct VecNoHint {
+    starts: Vec<u64>,
+    regions: Vec<MemoryRegionRef<'static>>,
+}
+
+impl MemoryTrait for VecNoHint {
+    fn find_region(&self, addr: u64) -> Option<MemoryRegionRef<'_>> {
+        let index = self
+            .starts
+            .partition_point(|&start| start <= addr)
+            .checked_sub(1)?;
+        let region = &self.regions[index];
+        region.contains(addr).then(|| region.clone())
+    }
+    fn find_region_mut(&mut self, _addr: u64) -> Option<MemoryRegionMut<'_>> {
+        None
+    }
+    fn permissions(&self, addr: u64) -> Result<Permission> {
+        permissions_of(self, addr)
+    }
+    fn map(&mut self, _: u64, _: usize, _: Permission) -> Result<()> {
+        refuse()
+    }
+    fn unmap(&mut self, _: u64, _: usize) -> Result<()> {
+        refuse()
+    }
+    fn protect(&mut self, _: u64, _: usize, _: Permission) -> Result<()> {
+        refuse()
+    }
+}
+
 impl MemoryTrait for BTreeNoHint {
     fn find_region(&self, addr: u64) -> Option<MemoryRegionRef<'_>> {
         let (_, region) = self.regions.range(..=addr).next_back()?;
@@ -493,6 +529,14 @@ fn main() {
             paths(
                 "btree, no hint",
                 Arc::new(BTreeNoHint { regions: tree }),
+                &dirty,
+            ),
+            paths(
+                "vec, no hint",
+                Arc::new(VecNoHint {
+                    starts: all.iter().map(|region| region.address).collect(),
+                    regions: all.clone(),
+                }),
                 &dirty,
             ),
         ];

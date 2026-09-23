@@ -19,7 +19,32 @@ use remu64::{
     AccessKind, EmulatorError, Permission, Result,
     memory::{MemoryRegionMut, MemoryRegionRef, MemoryTrait},
 };
+use std::cell::Cell;
 use std::sync::Arc;
+
+thread_local! {
+    /// This thread's last `find_region` hit on any [`MinidumpMemory`], as
+    /// `(address of the view, region start, region end, region index)`.
+    ///
+    /// Per thread rather than in the view, because a hint in the view is one
+    /// cache line every reader of a shared `VmMemory` writes: the `AtomicU64`
+    /// that lived there made eight threads' reads four to ten times slower
+    /// than one thread's (task R5, `benches/region_lookup.recorded`). Here a
+    /// thread writes only its own slot.
+    ///
+    /// Only ever a *hint*, checked before it is believed: the owner must be
+    /// this view, the address inside the recorded bounds, and the region at
+    /// the index must itself contain the address. A view dropped and another
+    /// built at the same address can inherit a stale slot, and the checks are
+    /// what make that harmless — regions do not overlap, so a region of *this*
+    /// view that contains `addr` is the answer, whichever lookup found it. The
+    /// bounds ride in the slot so that a miss is decided without loading the
+    /// hinted region from the view. `protect` edits a region in place and the
+    /// hit returns the region as the view holds it now, so a re-protection is
+    /// seen by the next lookup through the hint as through the search.
+    static THREAD_HINT: Cell<(usize, u64, u64, usize)> =
+        const { Cell::new((0, 0, 0, usize::MAX)) };
+}
 
 /// `MinidumpMemory` must stay `Send + Sync`: `rdex::process_trait::VmMemory`
 /// is `Arc<dyn MemoryTrait + Send + Sync>`, and this is the type behind it
@@ -144,19 +169,21 @@ pub struct MinidumpMemory<'a> {
     /// `find_region` walks a dense array of eight-byte keys rather than
     /// thirty-two-byte regions.
     ///
-    /// A sorted vector and a binary search, **no last-hit hint** (task R5,
-    /// VectRE's request R5, measured 2026-09-23 in
-    /// `benches/region_lookup.rs`, figures in `benches/region_lookup.recorded`).
-    /// This used to be a `BTreeMap` behind a one-slot `AtomicU64` hint, the one
-    /// `OwnedMemory` and `CowMemory` carry. The measurement found three things
-    /// against it for a dump: on random reads the hint misses almost always and
-    /// then costs a tree `get` and a store on top of the search; the store is
-    /// to one cache line every reader of a shared `VmMemory` writes, so reads
-    /// from several threads slowed each other several-fold where the hintless
-    /// lookups did not; and on the hint's best case — reads walking forward
-    /// through one region, a disassembler's shape — the hintless lookups
-    /// measured the same. A dump view is read-only after `new`, so nothing
-    /// here needs a tree's cheap insertion either.
+    /// A sorted vector and a binary search, with the last-hit hint kept per
+    /// thread in [`THREAD_HINT`] rather than here (task R5, VectRE's request
+    /// R5, measured 2026-09-23 in `benches/region_lookup.rs`, figures in
+    /// `benches/region_lookup.recorded`). This used to be a `BTreeMap` behind a
+    /// one-slot `AtomicU64` hint in the view, the one `OwnedMemory` and
+    /// `CowMemory` carry. The measurement found, for a dump: on random reads
+    /// that hint misses almost always and then costs a tree `get` and a store
+    /// on top of the search; the store is to one cache line every reader of a
+    /// shared `VmMemory` writes, so eight threads' reads ran four to ten times
+    /// slower than one thread's; and the vector's search beats the tree's.
+    /// Taking the hint out altogether cost the hint's best case — reads
+    /// walking forward through one region, a disassembler's shape — about a
+    /// fifth; kept per thread, that case came out twice as fast as before
+    /// instead. A dump view is read-only after `new`, so nothing here needs a
+    /// tree's cheap insertion.
     ///
     /// The search is only right if regions never overlap: with two regions
     /// holding one address, "the region starting nearest below it" need not be
@@ -168,8 +195,9 @@ pub struct MinidumpMemory<'a> {
     /// `MinidumpLoader::from_handle` enforces it loudly, refusing a dump whose
     /// captured ranges overlap before any view of it is built.
     ///
-    /// Nothing in a lookup writes to `self`, so any number of threads read one
-    /// view without touching a shared cache line.
+    /// Nothing in a lookup writes to `self` — only to the calling thread's own
+    /// hint slot — so any number of threads read one view without writing a
+    /// shared cache line.
     regions: Vec<MemoryRegionRef<'a>>,
     starts: Vec<u64>,
     /// True when the dump carried no `MemoryInfoListStream` at all, so every
@@ -523,14 +551,33 @@ impl<'a> MinidumpMemory<'a> {
 }
 
 impl<'a> MemoryTrait for MinidumpMemory<'a> {
-    /// One binary search over the region starts: O(log n), no allocation, and
-    /// no write to `self` (see `regions` for what the hint it replaced cost).
+    /// This thread's last hit if it still holds `addr`, else one binary search
+    /// over the region starts: O(log n), no allocation, and no write to
+    /// anything another thread reads (see `regions` and [`THREAD_HINT`]).
     fn find_region(&self, addr: u64) -> Option<MemoryRegionRef<'_>> {
+        let me = self as *const Self as usize;
+        let (owner, start, end, index) = THREAD_HINT.with(Cell::get);
+        if owner == me
+            && start <= addr
+            && addr < end
+            && let Some(region) = self.regions.get(index)
+            && region.contains(addr)
+        {
+            return Some(region.clone());
+        }
+
         // How many regions start at or below `addr`; the last of them is the
         // only one that can hold it, because regions do not overlap.
-        let index = self.starts.partition_point(|&start| start <= addr);
-        let region = &self.regions[index.checked_sub(1)?];
-        region.contains(addr).then(|| region.clone())
+        let index = self
+            .starts
+            .partition_point(|&start| start <= addr)
+            .checked_sub(1)?;
+        let region = &self.regions[index];
+        if !region.contains(addr) {
+            return None;
+        }
+        THREAD_HINT.with(|hint| hint.set((me, region.start(), region.end(), index)));
+        Some(region.clone())
     }
 
     fn find_region_mut(&mut self, _addr: u64) -> Option<MemoryRegionMut<'_>> {
@@ -570,11 +617,11 @@ impl<'a> MemoryTrait for MinidumpMemory<'a> {
     /// as an [`AccessKind::Write`], that being the kind that describes
     /// modifying the mapping.
     ///
-    /// Nothing caches a region, so a re-protected one is seen by the very next
-    /// lookup. (A by-value clone of the last region hit once lived here and
-    /// had to be cleared by this method, or a re-protected page read back as
-    /// a no-op; the key-only hint that followed it is gone too — see
-    /// `regions`.)
+    /// Nothing caches a region's permissions: [`THREAD_HINT`] holds an index
+    /// and bounds, and a hit returns the region as the view holds it now, so
+    /// a re-protected one is seen by the very next lookup. (A by-value clone
+    /// of the last region hit once lived here and had to be cleared by this
+    /// method, or a re-protected page read back as a no-op.)
     fn protect(&mut self, addr: u64, size: usize, perms: Permission) -> Result<()> {
         let end = addr + size as u64;
 
@@ -867,6 +914,38 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn two_views_on_one_thread_each_answer_from_their_own_regions() {
+        // The per-thread hint is shared by every view this thread reads. Two
+        // views whose regions sit at the same indices and addresses but hold
+        // different bytes, looked up alternately: each must answer from its
+        // own regions, whatever the other left in the slot.
+        let first = fixture_bytes();
+        let second: Vec<Vec<u8>> = first
+            .iter()
+            .map(|region| region.iter().map(|b| !b).collect())
+            .collect();
+        let one = fixture(&first);
+        let two = fixture(&second);
+        let mut buf = [0u8; 1];
+        for address in [A, A + 5, B + 9, C, C_END - 1, A + 5, C] {
+            one.read(address, &mut buf).expect("captured in one");
+            assert_eq!(buf[0], byte_at(address), "{address:#x} read through one");
+            two.read(address, &mut buf).expect("captured in two");
+            assert_eq!(buf[0], !byte_at(address), "{address:#x} read through two");
+        }
+        // And one view with a region where the other has a gap: the slot one
+        // leaves for the gap's address must not make two find it.
+        let lone = [0u8; 0x1000];
+        let three = MinidumpMemory::from_sorted_regions(vec![MemoryRegionRef {
+            address: 0x1_2000,
+            data: &lone,
+            permissions: Permission::READ,
+        }]);
+        three.read(0x1_2000, &mut buf).expect("three captures it");
+        assert_unmapped(one.read(0x1_2000, &mut buf), 0x1_2000, 1);
     }
 
     #[test]
