@@ -333,7 +333,23 @@ fn exercise(file: &[u8]) -> String {
             {
                 let _ = memory.write_code(image.base(), image.image());
                 let _ = read_pe_exports_from_memory_with_notes(&memory, image.base());
+                // Task R2: the import and delay-load cores over guest memory.
+                if let Err(error) =
+                    rdex::read_pe_imports_from_memory_with_notes_typed(&memory, image.base())
+                {
+                    let _ = error.to_string();
+                }
+                let _ = rdex::read_pe_delay_imports_from_memory_typed(&memory, image.base());
             }
+            // And over the file's image (the same core since task R2).
+            match rdex::read_pe_imports_typed(&image) {
+                Ok(imports) => outcome.push_str(&format!("imports:{} ", imports.len())),
+                Err(error) => {
+                    let _ = error.to_string();
+                    outcome.push_str("imports:err ");
+                }
+            }
+            let _ = rdex::read_pe_delay_imports_typed(&image);
         }
         Err(_) => outcome.push_str("load:err "),
     }

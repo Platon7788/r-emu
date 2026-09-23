@@ -1274,6 +1274,13 @@ fn every_strict_gate_reads_its_own_variable_name() {
     // `clr_fixture/mod.rs`, read by `clr_metadata_test.rs` and
     // `clr_metadata_host_oracle.rs`), the gate of the .NET metadata reader
     // held to the C# fixture's source and to System.Reflection.Metadata.
+    // **Thirty-two since task R2 (2026-09-23, measured 32 on its tree over
+    // 31):** `RDEX_REQUIRE_PE_IMPORTS_MEMORY_ORACLE` (a `const` in
+    // `pe_imports_memory_host_oracle.rs`), the gate of the import and
+    // delay-load readers over guest memory held to the files' readers over
+    // every System32 module of a full dump of this process, to a
+    // `MiniDumpNormal` dump that holds no module image, and to a fixture DLL
+    // with no lookup table that the host loader binds.
     let mut summary: Vec<String> = found
         .iter()
         .map(|(name, files)| {
@@ -1290,8 +1297,8 @@ fn every_strict_gate_reads_its_own_variable_name() {
     ));
     assert_eq!(
         found.len(),
-        31,
-        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 31. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
+        32,
+        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 32. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
 {}",
         found.len(),
         summary.join("\n")

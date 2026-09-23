@@ -421,8 +421,9 @@ impl PeExport {
     }
 }
 
-/// An image the export core can read by RVA: the file image, or a module
-/// in guest memory. Crate-private — the two backings are the two readers.
+/// An image the export core — and, since task R2, the import core in
+/// [`crate::pe_imports`] — can read by RVA: the file image, or a module in
+/// guest memory. Crate-private — the two backings are the two readers.
 pub(crate) trait RvaSource {
     /// `SizeOfImage`: the bound every RVA is checked against.
     fn size_of_image(&self) -> u32;
@@ -485,11 +486,13 @@ impl RvaSource for PeImage {
     }
 }
 
-/// The module mapped at `base` in guest memory, as an [`RvaSource`].
-struct MappedModule<'a> {
-    memory: &'a dyn MemoryTrait,
-    base: u64,
-    size_of_image: u32,
+/// The module mapped at `base` in guest memory, as an [`RvaSource`] — the
+/// export core's backing and, since task R2, the import core's
+/// ([`crate::pe_imports`]).
+pub(crate) struct MappedModule<'a> {
+    pub(crate) memory: &'a dyn MemoryTrait,
+    pub(crate) base: u64,
+    pub(crate) size_of_image: u32,
 }
 
 impl RvaSource for MappedModule<'_> {

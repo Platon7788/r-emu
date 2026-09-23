@@ -514,7 +514,12 @@ pub const MAX_FORWARDER_DEPTH: usize = 16;
 /// `rebuild_delay_imports_from_memory`) and, since wave 6 task 11 (GW-1),
 /// by `pe_imports.rs` (`read_pe_imports`, `read_pe_delay_imports`) over
 /// the whole directory's slots — the reader the symbolizer and the
-/// function map read imports through.
+/// function map read imports through. Since task R2 the same count
+/// bounds `read_pe_imports_from_memory` and
+/// `read_pe_delay_imports_from_memory` (the one core both backings share),
+/// including the slots of a descriptor with no lookup table that the
+/// memory reader counts but cannot name — so it is the per-module thunk
+/// ceiling of every import reader, and no second one was added.
 pub const MAX_IAT_SLOTS: u32 = 1 << 20;
 
 /// The most candidate IAT runs `find_iat_candidates` will report: 65,536.
@@ -539,7 +544,9 @@ pub const MAX_IAT_CANDIDATES: usize = 0x1_0000;
 ///
 /// Enforced by `pe_imports_rebuild.rs` (`rebuild_delay_imports_from_memory`,
 /// `ImportDirectoryBuilder::build`) and, since wave 6 task 11 (GW-1), by
-/// `pe_imports.rs` (`read_pe_imports`, `read_pe_delay_imports`).
+/// `pe_imports.rs` (`read_pe_imports`, `read_pe_delay_imports`). Since task
+/// R2 also by `read_pe_imports_from_memory` and
+/// `read_pe_delay_imports_from_memory`, the same core.
 pub const MAX_IMPORT_DESCRIPTORS: usize = 0x1_0000;
 
 /// The longest library or hint/name string the rebuild readers will read
@@ -550,7 +557,10 @@ pub const MAX_IMPORT_DESCRIPTORS: usize = 0x1_0000;
 /// address rather than read to the end of the mapping.
 ///
 /// Enforced by `pe_imports_rebuild.rs` (the C-string reader the delay-load
-/// walker uses).
+/// walker uses) and, since task R2, by `pe_imports.rs` (`read_pe_imports`,
+/// `read_pe_delay_imports` and their `_from_memory` twins — one core, and
+/// the file readers, which read names of any length through `object`
+/// until then, now refuse the same name for the same reason).
 pub const MAX_IMPORT_NAME_LENGTH: usize = 4096;
 // ---------------------------------------------------------------------------
 // Wave 6 task 6: type recovery (`rtti/`). The brief names the first four;

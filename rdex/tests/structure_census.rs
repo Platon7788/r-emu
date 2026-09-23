@@ -272,14 +272,27 @@ const PE_TABLE: [Row; 16] = [
     Row {
         id: 1,
         name: "IMPORT",
-        readers: &[reader("src/pe_imports.rs", "read_pe_imports")],
-        compared_by: &[oracle(
-            "tests/pe_process_host_oracle.rs",
-            "binding_the_imports_changes_exactly_the_import_address_table",
-        )],
+        readers: &[
+            reader("src/pe_imports.rs", "read_pe_imports"),
+            reader("src/pe_imports.rs", "read_pe_imports_from_memory"),
+        ],
+        compared_by: &[
+            oracle(
+                "tests/pe_process_host_oracle.rs",
+                "binding_the_imports_changes_exactly_the_import_address_table",
+            ),
+            oracle(
+                "tests/pe_imports_memory_host_oracle.rs",
+                "every_system32_module_of_a_full_dump_reads_the_imports_its_file_declares",
+            ),
+            oracle(
+                "tests/pe_imports_memory_host_oracle.rs",
+                "a_host_bound_descriptor_without_a_lookup_table_is_noted_and_its_range_rebuilds",
+            ),
+        ],
         refusal: None,
         status: Status::Compared,
-        note: "presence counted by RVA (data_directory_rva): Windows ignores this directory's size; the oracle stands behind read_pe_imports, which since wave 6 task 11 (2026-09-22) is also the symbolizer's and type recovery's only import reader (the symbolizer's private parse_import_table, bounded by nothing, is gone — GW-1; type recovery's own walk, which counted no ordinal slot and cut the chain at 4,096 descriptors in silence, is gone — fix round 1, I4) and holds the chain to MAX_IMPORT_DESCRIPTORS and the directory's slots to MAX_IAT_SLOTS, each refused by name",
+        note: "presence counted by RVA (data_directory_rva): Windows ignores this directory's size; the oracle stands behind read_pe_imports, which since wave 6 task 11 (2026-09-22) is also the symbolizer's and type recovery's only import reader (the symbolizer's private parse_import_table, bounded by nothing, is gone — GW-1; type recovery's own walk, which counted no ordinal slot and cut the chain at 4,096 descriptors in silence, is gone — fix round 1, I4) and holds the chain to MAX_IMPORT_DESCRIPTORS and the directory's slots to MAX_IAT_SLOTS, each refused by name. Since task R2 (2026-09-23) it is one core with read_pe_imports_from_memory, which reads a dumped module's descriptors: the second oracle holds it to read_pe_imports on the file for every System32 module of a full dump of the test process (21 modules, 8,222 imports equal, the loader's bind notwithstanding), and the third a host-bound fixture with no lookup table, which memory notes rather than names and whose noted range rebuild_imports_from_memory resolves to GetProcAddress's answers",
     },
     Row {
         id: 2,
@@ -467,6 +480,7 @@ const PE_TABLE: [Row; 16] = [
         name: "IAT",
         readers: &[
             reader("src/pe_imports.rs", "read_pe_imports"),
+            reader("src/pe_imports.rs", "read_pe_imports_from_memory"),
             reader("src/pe_imports.rs", "iat_range"),
             reader("src/pe_imports_rebuild.rs", "rebuild_imports_from_memory"),
             reader("src/pe_imports_rebuild.rs", "find_iat_candidates"),
@@ -490,18 +504,25 @@ const PE_TABLE: [Row; 16] = [
         name: "DELAY_IMPORT",
         readers: &[
             reader("src/pe_imports.rs", "read_pe_delay_imports"),
+            reader("src/pe_imports.rs", "read_pe_delay_imports_from_memory"),
             reader(
                 "src/pe_imports_rebuild.rs",
                 "rebuild_delay_imports_from_memory",
             ),
         ],
-        compared_by: &[oracle(
-            "tests/imports_rebuild_test.rs",
-            "every_system32_module_of_a_full_dump_rebuilds_the_imports_its_file_declares",
-        )],
+        compared_by: &[
+            oracle(
+                "tests/imports_rebuild_test.rs",
+                "every_system32_module_of_a_full_dump_rebuilds_the_imports_its_file_declares",
+            ),
+            oracle(
+                "tests/pe_imports_memory_host_oracle.rs",
+                "every_system32_module_of_a_full_dump_reads_the_imports_its_file_declares",
+            ),
+        ],
         refusal: None,
         status: Status::Compared,
-        note: "presence counted by RVA (data_directory_rva), as for IMPORT; enumerated and optionally bound. pe_process_host_oracle.rs reads the directory itself, to forgive the host's hardening of the delay IAT pages. Compared since wave 6 task 7: rebuild_delay_imports_from_memory reads every descriptor's IAT out of a full dump of the test process — a snapped slot by address through the loaded modules' exports, an unsnapped one through the descriptor's own name table — and the oracle holds 777 slots (85 snapped by the delay helper) to read_pe_delay_imports on the file and to the export the slot's address is",
+        note: "presence counted by RVA (data_directory_rva), as for IMPORT; enumerated and optionally bound. pe_process_host_oracle.rs reads the directory itself, to forgive the host's hardening of the delay IAT pages. Compared since wave 6 task 7: rebuild_delay_imports_from_memory reads every descriptor's IAT out of a full dump of the test process — a snapped slot by address through the loaded modules' exports, an unsnapped one through the descriptor's own name table — and the oracle holds 777 slots (85 snapped by the delay helper) to read_pe_delay_imports on the file and to the export the slot's address is. Since task R2 (2026-09-23) read_pe_delay_imports_from_memory is the file reader's core over guest memory, names from the descriptors' own name tables whatever the slots hold; the second oracle holds it to the file for every System32 module of a full dump (3,328 delay-load imports in 15 modules, equal)",
     },
     Row {
         id: 14,

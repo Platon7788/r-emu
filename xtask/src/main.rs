@@ -412,6 +412,15 @@ const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // Microsoft.WindowsDesktop.App. Unset, a host without `csc.exe` or
     // `dotnet` would skip every comparison and the gate would still be green.
     ("RDEX_REQUIRE_CLR_ORACLE", "1"),
+    // `rdex/tests/pe_imports_memory_host_oracle.rs`'s gate — task R2 (VectRE
+    // request R2, a dump module's imports read from memory). Its references
+    // are full-memory dumps of this process, every System32 module's file on
+    // disk read by `read_pe_imports`, a `MiniDumpNormal` dump that holds no
+    // module image, and a fixture DLL with no lookup table that the host
+    // loader binds and `GetProcAddress` answers for. Windows x86-64 only;
+    // unset elsewhere every comparison would skip and the gate would still
+    // be green.
+    ("RDEX_REQUIRE_PE_IMPORTS_MEMORY_ORACLE", "1"),
     ("REMU64_REQUIRE_MODE32", "1"),
     ("REMU64_REQUIRE_SSE42", "1"),
     ("REMU64_REQUIRE_AVX512F", "1"),

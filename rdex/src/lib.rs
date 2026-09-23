@@ -147,8 +147,12 @@ pub use pe_image::{
     characteristics_to_permission, mapped_data_directory, mapped_headers,
 };
 pub use pe_imports::{
-    BoundImport, ImportBinding, ImportName, PeImport, ThunkWidth, read_pe_delay_imports,
-    read_pe_imports,
+    BoundImport, ImportBinding, ImportName, ImportNote, PeImport, PeImportsError, ThunkWidth,
+    read_pe_delay_imports, read_pe_delay_imports_from_memory,
+    read_pe_delay_imports_from_memory_typed, read_pe_delay_imports_typed, read_pe_imports,
+    read_pe_imports_from_memory, read_pe_imports_from_memory_typed,
+    read_pe_imports_from_memory_with_notes, read_pe_imports_from_memory_with_notes_typed,
+    read_pe_imports_typed,
 };
 pub use pe_inspect::PeInspect;
 pub use pe_load_config::{
