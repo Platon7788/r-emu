@@ -775,3 +775,72 @@ fn a_faulting_rep_movsb_at_16_bit_address_size_keeps_the_halves_above_cx_si_di()
     engine.memory.read(0x2FFC, &mut got).unwrap();
     assert_eq!(&got, &[1, 2, 3, 4], "the four iterations that ran stand");
 }
+
+/// The same claim at the moment the previous test cannot reach: a `REP` at
+/// 16-bit address size that faults on its **first** element, or that has no
+/// element to run at all.
+///
+/// At address size 32 the hardware has already written the count and (for
+/// `MOVS`/`STOS`) the pointers back before the first access, zero-extending
+/// them — re-review finding I-1, measured against the host in
+/// `tests/differential/veh.rs`. At 16-bit address size the same write-back is
+/// **invisible**, because a 16-bit write preserves the 48 bits above it: the
+/// value written is the value that was there. That is not a coincidence to
+/// leave unstated, it is the reason `string_rep_entry_writeback` can skip
+/// every width but four without changing an answer, and the width no host in
+/// this repository can arbitrate — Windows hands out no address below 64 K
+/// and there is no Mode16 excursion, so the SDM's "a 16-bit operation leaves
+/// the upper bits alone" is the authority here, as it is for the test above.
+#[test]
+fn a_first_iteration_fault_at_16_bit_address_size_changes_no_register_at_all() {
+    for (count, what) in [
+        (
+            0xAAAA_BBBB_CCCC_0006u64,
+            "a count of six, faulting on element one",
+        ),
+        (
+            0xAAAA_BBBB_CCCC_0000u64,
+            "a count of zero, running no element",
+        ),
+    ] {
+        let mut engine = Engine::new(EngineMode::Mode32);
+        engine.memory.map(CODE, 0x1000, Permission::ALL).unwrap();
+        engine
+            .memory
+            .map(0x2000, 0x1000, Permission::READ | Permission::WRITE)
+            .unwrap();
+        // Nothing at 0x3000.
+        engine.memory.write(CODE, &[0x67, 0xF3, 0xA4]).unwrap(); // addr16 rep movsb
+
+        let si = 0x1111_2222_3333_2000u64;
+        // DI is aimed straight at the unmapped page, so the very first store
+        // faults; with a count of zero it is never read at all.
+        let di = 0x4444_5555_6666_3000u64;
+        engine.reg_write(Register::RCX, count);
+        engine.reg_write(Register::RSI, si);
+        engine.reg_write(Register::RDI, di);
+
+        let ran = engine.emu_start(CODE, 0, 0, 1);
+        if count & 0xFFFF == 0 {
+            ran.unwrap_or_else(|e| panic!("{what}: a zero count must not fault: {e}"));
+        } else {
+            let error = ran.expect_err("the first store is past the end of the mapped page");
+            assert!(
+                matches!(error, EmulatorError::UnmappedMemory { address, .. } if address == 0x3000),
+                "{what}: the stop names the byte the first element wanted, got {error:?}"
+            );
+        }
+
+        assert_eq!(
+            engine.reg_read(Register::RCX),
+            count,
+            "{what}: no iteration completed, and a 16-bit write-back of CX over CX leaves the 48 bits above it exactly as they were"
+        );
+        assert_eq!(
+            engine.reg_read(Register::RSI),
+            si,
+            "{what}: SI likewise, halves included"
+        );
+        assert_eq!(engine.reg_read(Register::RDI), di, "{what}: and DI");
+    }
+}

@@ -517,6 +517,17 @@ pub trait MemoryTrait<const PS: u64 = DEFAULT_PAGE_SIZE> {
     /// It is NOT required to return a region even if the address is valid.
     /// If this method returns `None`, callers should fall back to using
     /// `read`/`write` methods instead.
+    ///
+    /// It is free to be *less* generous than [`MemoryTrait::find_region`], and
+    /// four implementors in this workspace are — `MinidumpMemory`,
+    /// `&MinidumpMemory`, `DumpWithDiskImages` and `ImageMemory` answer `None`
+    /// for every address, which is how a read-only backing refuses every
+    /// write at its first lookup. What it must not do is answer for a
+    /// *sub-range* of an extent that [`MemoryTrait::write`] is about to
+    /// commit: the default `write` checks the whole extent and commits it
+    /// through **this** method, so a backing whose two lookups disagree part
+    /// of the way through a straddling store would be checked on one map and
+    /// written through another.
     fn find_region_mut(&mut self, addr: u64) -> Option<MemoryRegionMut<'_>>;
 
     /// Get the permissions for the memory at the given address.
@@ -655,12 +666,26 @@ pub trait MemoryTrait<const PS: u64 = DEFAULT_PAGE_SIZE> {
         // Straddling. Walk the whole extent first and refuse before anything
         // is committed; the error is the same one the commit walk below would
         // have raised at the same byte.
+        //
+        // The walk asks [`MemoryTrait::find_region_mut`], the same lookup the
+        // commit walk uses, and that is load-bearing rather than incidental.
+        // Checking with `find_region` and committing with `find_region_mut`
+        // would make the rule only as strong as the agreement between two
+        // methods nothing requires to agree — and four implementors in this
+        // workspace deliberately disagree, answering `find_region_mut` with
+        // `None` for every address so that they are read-only. They are
+        // refused at the fast path today, so nothing was wrong; but an
+        // implementor whose `find_region` was more generous than its
+        // `find_region_mut` over *part* of an extent would have passed the
+        // check and then committed a partial write, which is the one thing
+        // this body exists to prevent (re-review finding M-9). Pinned by
+        // `mem_fault_test.rs`'s `a_backing_whose_two_lookups_disagree…`.
         {
             let mut offset = 0;
             let mut current_addr = addr;
             while offset < data.len() {
                 let region =
-                    self.find_region(current_addr)
+                    self.find_region_mut(current_addr)
                         .ok_or(EmulatorError::UnmappedMemory {
                             address: current_addr,
                             size: data.len() - offset,
@@ -1106,7 +1131,38 @@ impl<T: MemoryTrait<PS>, const PS: u64> CowMemory<T, PS> {
     }
 
     /// The pages that have been copied out of the base, in ascending address
-    /// order — which is to say, everything the guest has modified.
+    /// order — which is to say, every page the guest has *touched* in a way
+    /// that could have modified it.
+    ///
+    /// It is not "everything the guest has modified", and the difference is
+    /// worth a consumer's attention. A page arrives here when it is copied out
+    /// of the base, and a copy can outlive the write that asked for it: a
+    /// straddling store that is then **refused** — because the far page is
+    /// unmapped or read-only — has already copied the near page, and that page
+    /// stays in the overlay holding bytes identical to the base's. `protect`
+    /// over-reports the same way. So this iterator is an *upper bound* on what
+    /// changed, exact in the ordinary case and generous after a refused
+    /// straddling store or a permission change.
+    ///
+    /// The alternative — copying only after the whole store is known to
+    /// succeed — was considered and not taken (re-review finding M-8). The
+    /// pre-pass exists to answer "will every page of this store commit?", and
+    /// on a copy-on-write overlay the honest way to answer it *is* to bring
+    /// each page in: the base's regions can be finer than a page and carry
+    /// their own permissions, so a check that avoided `copy_page` would be a
+    /// second, differently-written model of what `copy_page` already decides —
+    /// exactly the two-models-of-one-question shape that re-review finding M-9
+    /// is about. The behaviour is also unchanged from before wave 6 task H2-R,
+    /// whose commit loop copied the same page before writing it, so nothing a
+    /// consumer relies on moved.
+    ///
+    /// What a consumer sees, concretely. The minidump reader and VectRE use
+    /// this to ask "which pages of the dump did the run dirty?" — for a diff,
+    /// or to write a modified region back out. After a refused straddling
+    /// store they get one extra page whose bytes equal the base's, so a
+    /// consumer that *compares* loses nothing and one that *trusts the list*
+    /// reports a page as modified that is not. Comparing is the cheap answer
+    /// and the reliable one; the page is present and readable either way.
     ///
     /// The region *count* is a fact about the copying, not about the guest: a
     /// write to two adjacent pages produces two regions and they are never
@@ -1485,8 +1541,11 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
                 let page_addr = probe & !(PS - 1);
                 self.copy_page(page_addr)
                     .map_err(|e| restate_fault(e, probe, access_end, AccessKind::Write))?;
+                // `find_region_mut`, not `find_region`: the same lookup the
+                // commit loop below uses, for the reason
+                // [`MemoryTrait::write`] gives (re-review finding M-9).
                 let region = self
-                    .find_region(probe)
+                    .find_region_mut(probe)
                     .ok_or(EmulatorError::UnmappedMemory {
                         address: probe,
                         size: (access_end - probe) as usize,

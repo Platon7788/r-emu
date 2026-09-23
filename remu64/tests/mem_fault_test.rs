@@ -2099,6 +2099,12 @@ fn a_repaired_straddling_store_lands_whole() {
 /// an empty write is what a zero-length `rep movsb` repair or a generic
 /// buffer copy can produce, and turning it into an `UnmappedMemory` would be a
 /// refusal no caller asked for.
+///
+/// `CowMemory::write` is a **separate body** and had to be asked separately
+/// (re-review finding M-7). Its answer is protected by a different expression
+/// — `data.len() > 1`, which gates the whole per-page pre-pass — and that is
+/// exactly the expression to get wrong, since the pre-pass computes
+/// `access_end - 1` and an empty write would underflow it.
 #[test]
 fn a_write_of_nothing_succeeds_even_where_nothing_is_mapped() {
     let mut engine = engine();
@@ -2113,5 +2119,166 @@ fn a_write_of_nothing_succeeds_even_where_nothing_is_mapped() {
     assert!(
         !engine.memory.is_mapped(UNMAPPED),
         "and it maps nothing on the way"
+    );
+
+    let mut base = OwnedMemory::new();
+    base.map(DATA, 0x1000, Permission::READ | Permission::WRITE)
+        .unwrap();
+    let mut cow: CowMemory<OwnedMemory> = CowMemory::new(base);
+    cow.write(UNMAPPED, &[])
+        .expect("the overlay's own write body answers an empty write the same way");
+    cow.write(DATA, &[])
+        .expect("and the same where the base has a page");
+    assert_eq!(
+        cow.overlay_regions().count(),
+        0,
+        "an empty write copies no page out of the base either"
+    );
+    assert!(
+        !cow.is_mapped(UNMAPPED),
+        "and the overlay maps nothing on the way"
+    );
+}
+
+/// A **refused** straddling store through a `CowMemory` still leaves the near
+/// page in the overlay, and `overlay_regions()` says so rather than pretending
+/// otherwise.
+///
+/// Re-review finding M-8. The per-page pre-pass calls `copy_page` before it
+/// knows the far page will accept the store, so a store that is then refused
+/// has already brought the near page across. This is not a regression — the
+/// commit loop that preceded the pre-pass copied the same page before writing
+/// it — and the doc on `overlay_regions()` now states the bound rather than
+/// claiming the list is exactly what the guest modified. The test is here so
+/// that the statement is a measurement: if the copy is ever made conditional,
+/// this goes red and the doc has to be rewritten with it.
+#[test]
+fn a_refused_straddling_store_leaves_the_near_page_in_the_overlay() {
+    let mut base = OwnedMemory::new();
+    base.map(DATA, 0x1000, Permission::READ | Permission::WRITE)
+        .unwrap();
+    base.write(DATA + 0x1000 - 8, &[0xECu8; 8]).unwrap();
+    let mut cow: CowMemory<OwnedMemory> = CowMemory::new(base);
+    assert_eq!(
+        cow.overlay_regions().count(),
+        0,
+        "nothing has been copied out yet"
+    );
+
+    // Nothing is mapped at DATA + 0x1000, so the second half of this store has
+    // nowhere to go and the whole store is refused.
+    expect_unmapped(
+        cow.write(DATA + 0x1000 - 4, &[0xA5u8; 8]),
+        AccessKind::Write,
+        DATA + 0x1000,
+        4,
+        "an eight-byte store four bytes below the end of the base's only page",
+    );
+
+    let mut got = [0u8; 8];
+    cow.read(DATA + 0x1000 - 8, &mut got).unwrap();
+    assert_eq!(
+        got, [0xECu8; 8],
+        "the refusal is still all-or-nothing: not one byte of the near page changed"
+    );
+    assert_eq!(
+        cow.overlay_regions().count(),
+        1,
+        "and the near page is in the overlay anyway, holding the base's own bytes -- which is what overlay_regions() documents itself as an upper bound for"
+    );
+}
+
+/// A base whose two lookups **disagree**: `find_region` knows about both of
+/// its regions, `find_region_mut` only about the first.
+///
+/// Nothing in `MemoryTrait` used to require the two to agree, and four
+/// implementors in this workspace deliberately make them differ — but all four
+/// refuse *every* address through `find_region_mut`, so they are turned away
+/// at `write`'s fast path before either walk runs. This one disagrees over
+/// **part of an extent**, which is the shape re-review finding M-9 names: with
+/// the check walk asking `find_region` and the commit walk asking
+/// `find_region_mut`, the check passes and the commit then stops half way,
+/// leaving exactly the partial write the all-or-nothing rule exists to
+/// prevent.
+///
+/// It breaks the contract `find_region_mut`'s doc now states. That is the
+/// point: the rule is enforced by the body rather than trusted to the
+/// implementor, so even a backing that breaks it cannot commit half a store.
+struct TwoFacedBase {
+    near: MemoryRegion,
+    far: MemoryRegion,
+}
+
+const SEAM: u64 = DATA + 0x800;
+
+impl TwoFacedBase {
+    fn new() -> Self {
+        Self {
+            near: MemoryRegion::new(DATA, 0x800, Permission::READ | Permission::WRITE),
+            far: MemoryRegion::new(SEAM, 0x800, Permission::READ | Permission::WRITE),
+        }
+    }
+}
+
+impl MemoryTrait for TwoFacedBase {
+    fn find_region(&self, addr: u64) -> Option<MemoryRegionRef<'_>> {
+        [&self.near, &self.far]
+            .into_iter()
+            .find(|r| r.contains(addr))
+            .map(|r| r.as_ref())
+    }
+
+    /// The far region is invisible here, and only here.
+    fn find_region_mut(&mut self, addr: u64) -> Option<MemoryRegionMut<'_>> {
+        if self.near.contains(addr) {
+            Some(self.near.as_mut())
+        } else {
+            None
+        }
+    }
+
+    fn permissions(&self, addr: u64) -> remu64::Result<Permission> {
+        self.find_region(addr)
+            .map(|r| r.permissions)
+            .ok_or(EmulatorError::UnmappedMemory {
+                address: addr,
+                size: 1,
+                kind: AccessKind::Read,
+            })
+    }
+
+    fn map(&mut self, _addr: u64, _size: usize, _perms: Permission) -> remu64::Result<()> {
+        Err(EmulatorError::InvalidArgument("fixed layout".into()))
+    }
+
+    fn unmap(&mut self, _addr: u64, _size: usize) -> remu64::Result<()> {
+        Err(EmulatorError::InvalidArgument("fixed layout".into()))
+    }
+
+    fn protect(&mut self, _addr: u64, _size: usize, _perms: Permission) -> remu64::Result<()> {
+        Err(EmulatorError::InvalidArgument("fixed layout".into()))
+    }
+}
+
+#[test]
+fn a_backing_whose_two_lookups_disagree_still_cannot_commit_half_a_store() {
+    let mut base = TwoFacedBase::new();
+    base.near.data[0x7FC..].copy_from_slice(&[0xECu8; 4]);
+
+    // Four bytes in the near region, four in the far one. The fast path cannot
+    // serve it (the near region ends four bytes in), so it goes to the two
+    // walks -- which is where the two lookups have to be the same question.
+    expect_unmapped(
+        base.write(SEAM - 4, &[0xA5u8; 8]),
+        AccessKind::Write,
+        SEAM,
+        4,
+        "a store across the seam of a backing whose mutable lookup stops at it",
+    );
+
+    assert_eq!(
+        &base.near.data[0x7FC..],
+        &[0xECu8; 4],
+        "the half the commit walk could have written must not have been written: the check has to ask the lookup the commit will use"
     );
 }

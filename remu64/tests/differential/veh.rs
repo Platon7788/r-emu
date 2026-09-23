@@ -653,18 +653,22 @@ mod tests {
 /// # The shape of a case
 ///
 /// Three pages, allocated low so a `0x67` address-size-32 form can name them
-/// at all: one `PAGE_READWRITE` page with a `PAGE_NOACCESS` page on each side.
-/// The pointer under test starts [`GOOD`] elements away from a guard page and
-/// the count is [`COUNT`], so four iterations commit and the fifth faults with
-/// two still to do. Forwards it walks into the upper guard, backwards (DF = 1)
-/// into the lower one.
+/// at all: one `PAGE_READWRITE` page with a `PAGE_NOACCESS` page on each side
+/// — or, for the permission case, a `PAGE_READONLY` upper guard.
+/// The count is [`COUNT`] and the pointer under test starts [`GOODS`] elements
+/// away from a guard page: at `GOOD` four iterations commit and the fifth
+/// faults with two still to do, and at zero the **first** element faults with
+/// nothing committed at all. Forwards it walks into the upper guard, backwards
+/// (DF = 1) into the lower one, and the faulting element either lies wholly
+/// inside the guard page or is cut by it at one of [`splits`]'s offsets.
 ///
 /// The host runs it through `NativeOracle` — the same stub every other roster
 /// uses, with the same fault net armed around it — and the `CONTEXT` the
 /// handler captured is the answer. remu64 runs the identical bytes over the
 /// identical buffer with only the middle page mapped, so its `UnmappedMemory`
 /// names the same byte the hardware's access violation did. Then: RCX, RSI,
-/// RDI, AL, the faulting address, the access kind, the instruction pointer,
+/// RDI, the whole accumulator, the flags (from a nonzero seed — [`ENTRY_SEEDS`]),
+/// the faulting address, the access kind, the instruction pointer,
 /// and **the page itself** — because for `STOS` and `MOVS` the committed work
 /// is in memory, and registers alone would not see an iteration too many.
 ///
@@ -673,13 +677,24 @@ mod tests {
 /// * **16-bit address size.** A `67` in 32-bit mode selects CX/SI/DI, whose
 ///   addresses are below `0x10000` — an address range no Windows process can
 ///   map, so the host cannot be asked.
-/// * **A REP that faults on its first iteration.** That is an ordinary
-///   faulting access and `mem_fault_test.rs` already covers it; what this
-///   module is about is the state *between* iterations, which only exists
-///   when some of them succeeded.
 /// * **Anything about how the fault is delivered.** remu64 does not deliver
 ///   exceptions, it stops and says why — `faults.rs`'s header makes that
 ///   distinction and it is unchanged here.
+///
+/// # What used to be here under that heading, and was wrong
+///
+/// Until wave 6 task H2R2 this list also excluded **a REP that faults on its
+/// first iteration**, on the grounds that it is "an ordinary faulting access
+/// that `mem_fault_test.rs` already covers" and that this module is about the
+/// state *between* iterations. Both halves were true and the conclusion was
+/// not: at address size 32 the hardware has already written the count back —
+/// and, for `MOVS` and `STOS`, the pointers — before the first access, so a
+/// first-iteration fault leaves state that no other row could see, and remu64
+/// left dirt there instead (re-review finding I-1). The exclusion was not a
+/// scoping decision that turned out to be inconvenient; it was the sentence
+/// that kept a divergence invisible, and it is recorded here rather than
+/// silently deleted because a "deliberately not here" list is exactly where
+/// the next blind spot will be written down as a reason.
 #[cfg(test)]
 mod rep_state_at_a_fault {
     use super::{HostAccess, HostFault};
@@ -700,6 +715,7 @@ mod rep_state_at_a_fault {
 
     const MEM_COMMIT_RESERVE: u32 = 0x1000 | 0x2000;
     const PAGE_NOACCESS: u32 = 0x01;
+    const PAGE_READONLY: u32 = 0x02;
     const PAGE_READWRITE: u32 = 0x04;
     const PAGE: u64 = 0x1000;
 
@@ -715,6 +731,46 @@ mod rep_state_at_a_fault {
     /// off-by-one in either direction is a different number.
     const COUNT: u64 = 6;
     const GOOD: u64 = 4;
+
+    /// How many iterations are allowed to succeed before the fault, as an axis.
+    ///
+    /// [`GOOD`] is the state *between* iterations, which is what the matrix was
+    /// built for. **Zero** is the row the matrix could not express until wave 6
+    /// task H2R2: a REP that faults on its **first** element. Re-review finding
+    /// I-1 is that the two are different questions — with no iteration behind
+    /// it there is nothing the engine has written back, so whatever the host
+    /// writes back anyway is the answer, and at address size 32 the host writes
+    /// back a *zero-extension* the engine was not performing. A constant `GOOD`
+    /// made every row of the old matrix blind to it.
+    const GOODS: [u64; 2] = [GOOD, 0];
+
+    /// The six status flags, by name, so a row can seed them.
+    ///
+    /// `state::STATE_FLAGS` is the mask the comparison uses and `ARITH_FLAGS`
+    /// is its arithmetic half; neither names the individual bits, and a seed
+    /// has to.
+    const CF: u64 = 0x001;
+    const PF: u64 = 0x004;
+    const AF: u64 = 0x010;
+    const ZF: u64 = 0x040;
+    const SF: u64 = 0x080;
+    const OF: u64 = 0x800;
+
+    /// The status flags a row starts with.
+    ///
+    /// Re-review finding M-3: every row used to start at `RFLAGS_BASE` with
+    /// all six status flags clear, so "the engine restores the entry flags"
+    /// and "the engine clears the status flags" were the *same prediction* on
+    /// all 532 rows — measured, by clearing them in `string_restartable` and
+    /// watching the whole matrix stay green. A nonzero seed tells the two
+    /// apart, and four different seeds spread over the matrix mean no single
+    /// bit pattern is doing all the work.
+    ///
+    /// `ZF` is safe to seed: `REPE`/`REPNE` test it *after* the iteration's own
+    /// comparison has written it, so a seeded value cannot decide whether the
+    /// loop runs at all. On a first-iteration row nothing writes it and the
+    /// seed is what both engines must still be holding.
+    const ENTRY_SEEDS: [u64; 4] = [CF | AF | SF | OF, ZF | PF, CF | ZF | SF | PF, AF | OF];
 
     /// The byte `STOS` stores and the register `LODS` loads into, distinct
     /// from anything the seeded buffer holds so a comparison naming it cannot
@@ -795,6 +851,31 @@ mod rep_state_at_a_fault {
             region
         }
 
+        /// The same three pages with the **upper** guard made `PAGE_READONLY`
+        /// instead of `PAGE_NOACCESS`.
+        ///
+        /// Re-review finding M-6: `MemoryTrait::write`'s doc says the
+        /// all-or-nothing rule was measured on this host, and half of it was
+        /// not — `PAGE_NOACCESS` is what the engine models as *unmapped*, so
+        /// every host-backed straddling row produced `UnmappedMemory` and the
+        /// `PermissionDenied` half rested on a hand-written test alone. A page
+        /// the host will read but not write is the shape that asks it, and the
+        /// oracle can express it after all.
+        fn with_read_only_upper_guard() -> Self {
+            let region = Self::new();
+            let mut old = 0u32;
+            let ok = unsafe {
+                VirtualProtect(
+                    region.base.add(2 * PAGE as usize) as *mut c_void,
+                    PAGE as usize,
+                    PAGE_READONLY,
+                    &mut old,
+                )
+            };
+            assert!(ok != 0, "the upper guard would not become read-only");
+            region
+        }
+
         fn mid(&self) -> u64 {
             self.base as u64 + PAGE
         }
@@ -843,15 +924,22 @@ mod rep_state_at_a_fault {
     }
 
     impl Form {
+        /// The family, and which of its pointers this row aims at the guard.
+        ///
+        /// No repeat prefix here, although three of these once carried one:
+        /// the prefix is a separate axis and the row's name appends it, so a
+        /// `REPNE` row printed itself as `repe scas … repne` — a
+        /// self-contradiction in the one string a failing row hands the reader
+        /// (re-review finding M-4).
         fn label(self) -> &'static str {
             match self {
                 Form::Movs => "movs (store faults)",
                 Form::MovsSrc => "movs (load faults)",
                 Form::Stos => "stos",
                 Form::Lods => "lods",
-                Form::Scas => "repe scas",
-                Form::Cmps => "repe cmps (di faults)",
-                Form::CmpsSrc => "repe cmps (si faults)",
+                Form::Scas => "scas",
+                Form::Cmps => "cmps (di faults)",
+                Form::CmpsSrc => "cmps (si faults)",
             }
         }
 
@@ -902,13 +990,53 @@ mod rep_state_at_a_fault {
         addr32: bool,
         /// DF = 1: the pointers walk down into the *lower* guard page.
         back: bool,
-        /// The faulting element is **split** by the boundary instead of lying
-        /// wholly inside the guard page. Only expressible above one byte.
-        straddle: bool,
+        /// How many bytes of the faulting element sit **below the boundary**,
+        /// which is the guard page's lower edge walking up and the readable
+        /// page's lower edge walking down.
+        ///
+        /// `0` is the aligned geometry: the element lies wholly inside the
+        /// guard page. Anything in `1..elem` splits it, and *which* value
+        /// matters — until re-review finding M-5 the only split ever asked for
+        /// was `elem / 2`, so at width 8 the matrix knew about 4/4 and nothing
+        /// about 1/7 or 7/1. See [`splits`].
+        split: u64,
+        /// How many iterations complete before the fault: [`GOODS`].
+        good: u64,
         /// `0xF2` instead of `0xF3`. On `MOVS`/`STOS`/`LODS` the two prefixes
         /// mean the same thing; on `SCAS`/`CMPS` they are opposite exit
         /// conditions, which is why the matrix needs both.
         repne: bool,
+    }
+
+    /// Every displacement of the faulting element across the boundary this
+    /// width can express: wholly inside the guard page, one byte below it, one
+    /// byte above it, and cut in half.
+    ///
+    /// Deduplicated rather than listed, because at width 2 all three splits are
+    /// the same byte and at width 4 the half-split is neither edge. A one-byte
+    /// element cannot be split by anything, so it has only the aligned row.
+    fn splits(elem: u64) -> Vec<u64> {
+        let mut out = vec![0];
+        for candidate in [1, elem - 1, elem / 2] {
+            if candidate > 0 && candidate < elem && !out.contains(&candidate) {
+                out.push(candidate);
+            }
+        }
+        out
+    }
+
+    /// Which entry-flag seed this row carries. Deterministic in the row, so a
+    /// failure names a state that can be rebuilt, and spread across the four
+    /// seeds so that neighbouring rows differ.
+    fn entry_flags(shape: &Shape) -> u64 {
+        let spread = shape.form as usize
+            + shape.elem.trailing_zeros() as usize
+            + usize::from(shape.addr32)
+            + usize::from(shape.back)
+            + usize::from(shape.repne)
+            + shape.split as usize
+            + usize::from(shape.good == 0);
+        ENTRY_SEEDS[spread % ENTRY_SEEDS.len()]
     }
 
     struct Plan {
@@ -921,6 +1049,13 @@ mod rep_state_at_a_fault {
         back: bool,
         form: Form,
         fault_address: u64,
+        /// The status flags both engines start the row with — see
+        /// [`ENTRY_SEEDS`]. Not masked into [`Plan::rax`]: it goes into RFLAGS
+        /// on both sides and is what the comparison expects to come back.
+        entry_flags: u64,
+        /// Iterations this row expects to complete before the fault, which is
+        /// also `COUNT - good` iterations left in the count register.
+        good: u64,
         /// What the readable page holds when the run starts. Both engines are
         /// given this same page, and both are read back from it afterwards.
         page: Vec<u8>,
@@ -948,13 +1083,15 @@ mod rep_state_at_a_fault {
             elem,
             addr32,
             back,
-            straddle,
+            split,
+            good,
             repne,
         } = shape;
         assert!(
-            !straddle || elem > 1,
-            "a one-byte element cannot straddle anything"
+            split < elem,
+            "a split has to leave the boundary inside the element"
         );
+        let straddle = split > 0;
         let opcode = match (form, elem) {
             (Form::Movs | Form::MovsSrc, 1) => 0xA4,
             (Form::Movs | Form::MovsSrc, _) => 0xA5,
@@ -983,25 +1120,24 @@ mod rep_state_at_a_fault {
         // Where the faulting element sits relative to the boundary.
         //
         // Aligned rows put it wholly inside the guard page — the geometry this
-        // matrix had before fix round 1. Straddling rows split it in half, so
-        // that half the element is in memory the access may touch and half is
-        // not. That is the shape review finding F1 is about: the host commits
-        // neither half, and an emulator whose memory walks region by region
-        // commits the first.
-        let split = if straddle { elem / 2 } else { 0 };
+        // matrix had before fix round 1. Straddling rows cut it at `split`, so
+        // that part of the element is in memory the access may touch and part
+        // is not. That is the shape review finding F1 is about: the host
+        // commits neither part, and an emulator whose memory walks region by
+        // region commits the first.
         let (crossing, fault_address) = if back {
             // Walking down: `below` bytes of the faulting element lie under
             // the lower guard boundary, and the access starts on one of them,
             // so the address the fault names is the element's own.
             let below = if straddle { split } else { elem };
             let faulting = region.mid() - below;
-            (faulting + GOOD * elem, faulting)
+            (faulting + good * elem, faulting)
         } else {
             // Walking up: `split` bytes of the faulting element are still
             // inside the readable page, and the first byte the access cannot
             // have is the boundary itself.
             let faulting = region.end() - split;
-            (faulting - GOOD * elem, region.end())
+            (faulting - good * elem, region.end())
         };
         let safe = if back {
             region.mid() + 0x800
@@ -1021,12 +1157,16 @@ mod rep_state_at_a_fault {
 
         Plan {
             name: format!(
-                "{} elem={elem} addr={} df={} {}{}",
+                "{} elem={elem} addr={} df={} {} done={good}{}",
                 form.label(),
                 if addr32 { 32 } else { 64 },
                 u8::from(back),
                 if repne { "repne" } else { "rep" },
-                if straddle { " straddling" } else { "" }
+                if straddle {
+                    format!(" straddling {split}+{}", elem - split)
+                } else {
+                    String::new()
+                }
             ),
             bytes,
             rax: if form.conditional() {
@@ -1053,6 +1193,8 @@ mod rep_state_at_a_fault {
             back,
             form,
             fault_address,
+            entry_flags: entry_flags(&shape),
+            good,
             page: match (form, repne) {
                 // `REPNE CMPS` needs its two operands to differ every
                 // iteration, and both of its pointers read this one page. The
@@ -1077,6 +1219,14 @@ mod rep_state_at_a_fault {
         }
     }
 
+    impl Plan {
+        /// The RFLAGS both engines are handed: the harness's base, the row's
+        /// direction, and the row's status-flag seed.
+        fn rflags(&self) -> u64 {
+            RFLAGS_BASE | if self.back { DF } else { 0 } | self.entry_flags
+        }
+    }
+
     /// Mode32's plans: the same builder, with the address size the mode makes
     /// the default and no REX to widen an element with.
     fn build32(shape: Shape, region: &Guarded) -> Plan {
@@ -1097,7 +1247,7 @@ mod rep_state_at_a_fault {
         state.gpr[4] = rsp;
         state.gpr[6] = plan.rsi;
         state.gpr[7] = plan.rdi;
-        state.rflags = RFLAGS_BASE | if plan.back { DF } else { 0 };
+        state.rflags = plan.rflags();
         state
     }
 
@@ -1164,12 +1314,30 @@ mod rep_state_at_a_fault {
     /// what the hardware met as `PAGE_NOACCESS` the engine meets as nothing
     /// mapped, and both name the same byte.
     fn in_remu64(plan: &Plan, mode: EngineMode, region: &Guarded) -> EngineOut {
+        in_remu64_guarded(plan, mode, region, None)
+    }
+
+    /// The same, with the upper guard page **mapped read-only** instead of
+    /// left unmapped — the engine's side of
+    /// [`Guarded::with_read_only_upper_guard`]. The stop is then
+    /// `PermissionDenied` rather than `UnmappedMemory`, and that is the half
+    /// of the all-or-nothing rule re-review finding M-6 says no host row
+    /// reached.
+    fn in_remu64_guarded(
+        plan: &Plan,
+        mode: EngineMode,
+        region: &Guarded,
+        upper_guard: Option<Permission>,
+    ) -> EngineOut {
         let mut engine: Engine<OwnedMemory> = Engine::new(mode);
         engine.memory.map(CODE, 0x1000, Permission::ALL).unwrap();
         engine
             .memory
             .map(region.mid(), 0x1000, Permission::READ | Permission::WRITE)
             .unwrap();
+        if let Some(permission) = upper_guard {
+            engine.memory.map(region.end(), 0x1000, permission).unwrap();
+        }
         engine.memory.write(CODE, &plan.bytes).unwrap();
         engine.memory.write(region.mid(), &plan.page).unwrap();
 
@@ -1177,19 +1345,26 @@ mod rep_state_at_a_fault {
         engine.reg_write(Register::RCX, plan.rcx);
         engine.reg_write(Register::RSI, plan.rsi);
         engine.reg_write(Register::RDI, plan.rdi);
-        engine.reg_write(
-            Register::RFLAGS,
-            RFLAGS_BASE | if plan.back { DF } else { 0 },
-        );
+        engine.reg_write(Register::RFLAGS, plan.rflags());
 
         let end = CODE + plan.bytes.len() as u64;
         let error = engine
             .emu_start(CODE, end, 0, 1)
             .expect_err("a REP aimed into unmapped memory must stop");
-        let (address, kind) = match error {
-            EmulatorError::UnmappedMemory { address, kind, .. } => (address, kind),
-            other => panic!(
+        // Which refusal is the right one is a property of how the guard page
+        // was built, so it is asserted rather than accepted: an unmapped guard
+        // must produce `UnmappedMemory` and a read-only one `PermissionDenied`.
+        // A row that quietly got the other refusal would still compare its
+        // address and its buffer and look like a pass.
+        let (address, kind) = match (error, upper_guard) {
+            (EmulatorError::UnmappedMemory { address, kind, .. }, None) => (address, kind),
+            (EmulatorError::PermissionDenied { address, kind, .. }, Some(_)) => (address, kind),
+            (other, None) => panic!(
                 "{}: expected an unmapped-memory stop, got {other:?}",
+                plan.name
+            ),
+            (other, Some(_)) => panic!(
+                "{}: expected a permission-denied stop from the read-only guard page, got {other:?}",
                 plan.name
             ),
         };
@@ -1228,10 +1403,17 @@ mod rep_state_at_a_fault {
             }),
             "{name}: the host faulted somewhere other than the element this case aimed at the guard page"
         );
+        // The geometry check, on the *count slice* rather than the whole
+        // register: this asks how many iterations the host had left, and at
+        // address size 32 the question is about ECX. Whether the bits above it
+        // are the dirt the row seeded or a zero-extension is a different
+        // question, and the whole-register comparison below is the one that
+        // asks it.
         assert_eq!(
-            host.rcx,
-            COUNT - GOOD,
-            "{name}: the host leaves the iterations still to do in the count register; if this is {COUNT} or 0 the geometry is wrong and the comparison below proves nothing"
+            host.rcx & 0xFFFF_FFFF,
+            COUNT - plan.good,
+            "{name}: the host leaves the iterations still to do in the count register, and this row asked for {good} of {COUNT} to complete first; another number means the geometry is wrong and the comparison below proves nothing",
+            good = plan.good
         );
         assert_eq!(
             host.rip, host.address,
@@ -1322,26 +1504,24 @@ mod rep_state_at_a_fault {
                 for addr32 in [false, true] {
                     for back in [false, true] {
                         for repne in [false, true] {
-                            // A one-byte element cannot be split by anything,
-                            // so the straddling axis starts at two.
-                            for straddle in if elem == 1 {
-                                &[false][..]
-                            } else {
-                                &[false, true][..]
-                            } {
-                                let shape = Shape {
-                                    form,
-                                    elem,
-                                    addr32,
-                                    back,
-                                    straddle: *straddle,
-                                    repne,
-                                };
-                                let plan = build(shape, &region);
-                                let (host, host_page) = on_the_host(&mut oracle, &plan, &region);
-                                let out = in_remu64(&plan, EngineMode::Mode64, &region);
-                                compare(&plan, &host, &host_page, &out);
-                                ran += 1;
+                            for good in GOODS {
+                                for split in splits(elem) {
+                                    let shape = Shape {
+                                        form,
+                                        elem,
+                                        addr32,
+                                        back,
+                                        split,
+                                        good,
+                                        repne,
+                                    };
+                                    let plan = build(shape, &region);
+                                    let (host, host_page) =
+                                        on_the_host(&mut oracle, &plan, &region);
+                                    let out = in_remu64(&plan, EngineMode::Mode64, &region);
+                                    compare(&plan, &host, &host_page, &out);
+                                    ran += 1;
+                                }
                             }
                         }
                     }
@@ -1351,9 +1531,17 @@ mod rep_state_at_a_fault {
         assert_eq!(
             ran,
             // 7 forms x 2 address sizes x 2 directions x 2 prefixes x
-            // (1 width with one geometry + 3 widths with two).
-            ALL_FORMS.len() * 2 * 2 * 2 * (1 + 3 * 2),
-            "every form, width, address size, direction, prefix and geometry"
+            // 2 fault points x the geometries each width can express.
+            ALL_FORMS.len()
+                * 2
+                * 2
+                * 2
+                * GOODS.len()
+                * [1u64, 2, 4, 8]
+                    .iter()
+                    .map(|e| splits(*e).len())
+                    .sum::<usize>(),
+            "every form, width, address size, direction, prefix, fault point and geometry"
         );
     }
 
@@ -1373,22 +1561,84 @@ mod rep_state_at_a_fault {
             for elem in [1u64, 2, 4] {
                 for back in [false, true] {
                     for repne in [false, true] {
-                        for straddle in if elem == 1 {
-                            &[false][..]
-                        } else {
-                            &[false, true][..]
-                        } {
+                        for good in GOODS {
+                            for split in splits(elem) {
+                                let shape = Shape {
+                                    form,
+                                    elem,
+                                    addr32: false,
+                                    back,
+                                    split,
+                                    good,
+                                    repne,
+                                };
+                                let plan = build32(shape, &region);
+                                let (host, host_page) = on_the_host32(&mut oracle, &plan, &region);
+                                let out = in_remu64(&plan, EngineMode::Mode32, &region);
+                                compare(&plan, &host, &host_page, &out);
+                                ran += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            ran,
+            ALL_FORMS.len()
+                * 2
+                * 2
+                * GOODS.len()
+                * [1u64, 2, 4].iter().map(|e| splits(*e).len()).sum::<usize>(),
+            "every form, width, direction, prefix, fault point and geometry Mode32 can express"
+        );
+    }
+
+    /// The other half of the all-or-nothing rule: a store refused because the
+    /// page is **read-only** rather than absent.
+    ///
+    /// `MemoryTrait::write`'s doc says the rule was measured on this host
+    /// through the differential oracle's fault net, and until wave 6 task
+    /// H2R2 only the `UnmappedMemory` half had been — the guard page was
+    /// `PAGE_NOACCESS`, which the engine models as nothing mapped, so no
+    /// host-backed row could ever produce `PermissionDenied` (re-review
+    /// finding M-6). A `PAGE_READONLY` guard asks the same question through
+    /// the other door, and the answer has to be the same: the bytes below the
+    /// boundary are the ones the completed iterations wrote and not one byte
+    /// more.
+    ///
+    /// Only the two store forms are here, and only walking forwards. A
+    /// read-only page is a page a `LODS`, `SCAS` or `CMPS` can read perfectly
+    /// well, so those rows would not fault at all, and the lower guard stays
+    /// `PAGE_NOACCESS` because `VirtualProtect` is what distinguishes the two
+    /// edges.
+    #[test]
+    fn a_store_refused_by_permission_leaves_the_same_bytes_a_refused_page_does() {
+        let region = Guarded::with_read_only_upper_guard();
+        let mut oracle = NativeOracle::new();
+        let mut ran = 0usize;
+        for form in [Form::Movs, Form::Stos] {
+            for elem in [1u64, 2, 4, 8] {
+                for addr32 in [false, true] {
+                    for good in GOODS {
+                        for split in splits(elem) {
                             let shape = Shape {
                                 form,
                                 elem,
-                                addr32: false,
-                                back,
-                                straddle: *straddle,
-                                repne,
+                                addr32,
+                                back: false,
+                                split,
+                                good,
+                                repne: false,
                             };
-                            let plan = build32(shape, &region);
-                            let (host, host_page) = on_the_host32(&mut oracle, &plan, &region);
-                            let out = in_remu64(&plan, EngineMode::Mode32, &region);
+                            let plan = build(shape, &region);
+                            let (host, host_page) = on_the_host(&mut oracle, &plan, &region);
+                            let out = in_remu64_guarded(
+                                &plan,
+                                EngineMode::Mode64,
+                                &region,
+                                Some(Permission::READ),
+                            );
                             compare(&plan, &host, &host_page, &out);
                             ran += 1;
                         }
@@ -1398,8 +1648,13 @@ mod rep_state_at_a_fault {
         }
         assert_eq!(
             ran,
-            ALL_FORMS.len() * 2 * 2 * (1 + 2 * 2),
-            "every form, width, direction, prefix and geometry Mode32 can express"
+            2 * 2
+                * GOODS.len()
+                * [1u64, 2, 4, 8]
+                    .iter()
+                    .map(|e| splits(*e).len())
+                    .sum::<usize>(),
+            "both store forms, every width, address size, fault point and geometry"
         );
     }
 
@@ -1408,6 +1663,14 @@ mod rep_state_at_a_fault {
     /// a `PAGE_NOACCESS` page. The rule an implementation written as a
     /// do-while gets wrong, asked of the hardware in the one shape where
     /// getting it wrong cannot be mistaken for anything else.
+    ///
+    /// "Nothing at all" is not quite the whole answer, and the `0x67` half of
+    /// this case is what says so: at address size 32 the hardware has still
+    /// zero-extended `ECX`, and `MOVS`/`STOS` have still zero-extended the
+    /// pointers they write back, before deciding there is no work to do. That
+    /// is the completed-REP half of re-review finding I-1 — the same
+    /// write-back a first-iteration fault leaves behind — and it is
+    /// unfalsifiable without the dirt `build` seeds above a 32-bit register.
     #[test]
     fn a_rep_with_a_zero_count_does_not_touch_the_guard_page() {
         let region = Guarded::new();
@@ -1419,76 +1682,85 @@ mod rep_state_at_a_fault {
         // families they are different instructions.
         for form in ALL_FORMS {
             for elem in [1u64, 2, 4, 8] {
-                for repne in [false, true] {
-                    let mut plan = build(
-                        Shape {
-                            form,
-                            elem,
-                            addr32: false,
-                            back: false,
-                            straddle: false,
-                            repne,
-                        },
-                        &region,
-                    );
-                    plan.rcx = 0;
-                    plan.rsi = region.end();
-                    plan.rdi = region.end();
+                for addr32 in [false, true] {
+                    for repne in [false, true] {
+                        let mut plan = build(
+                            Shape {
+                                form,
+                                elem,
+                                addr32,
+                                back: false,
+                                split: 0,
+                                good: GOOD,
+                                repne,
+                            },
+                            &region,
+                        );
+                        // The count is zero in the slice the instruction repeats
+                        // on; the dirt above it stays, because what the hardware
+                        // does with that dirt is the question.
+                        plan.rcx &= DIRT;
+                        plan.rsi = region.end() | (plan.rsi & DIRT);
+                        plan.rdi = region.end() | (plan.rdi & DIRT);
 
-                    oracle.compile(&plan.bytes, false).unwrap();
-                    region.install(&plan.page);
-                    let state = host_state(&plan, oracle.stack_pointer());
-                    let stack = vec![0u8; STACK_HI - STACK_LO];
-                    let (host_out, _) = oracle.run(&state, &stack);
-                    assert!(
-                        oracle.last_fault().is_none(),
-                        "{}: a zero count must not touch memory at all",
-                        plan.name
-                    );
+                        oracle.compile(&plan.bytes, false).unwrap();
+                        region.install(&plan.page);
+                        let state = host_state(&plan, oracle.stack_pointer());
+                        let stack = vec![0u8; STACK_HI - STACK_LO];
+                        let (host_out, _) = oracle.run(&state, &stack);
+                        assert!(
+                            oracle.last_fault().is_none(),
+                            "{}: a zero count must not touch memory at all",
+                            plan.name
+                        );
 
-                    let mut engine: Engine<OwnedMemory> = Engine::new(EngineMode::Mode64);
-                    engine.memory.map(CODE, 0x1000, Permission::ALL).unwrap();
-                    engine
-                        .memory
-                        .map(region.mid(), 0x1000, Permission::READ | Permission::WRITE)
-                        .unwrap();
-                    engine.memory.write(CODE, &plan.bytes).unwrap();
-                    engine.reg_write(Register::RAX, plan.rax);
-                    engine.reg_write(Register::RCX, plan.rcx);
-                    engine.reg_write(Register::RSI, plan.rsi);
-                    engine.reg_write(Register::RDI, plan.rdi);
-                    engine.reg_write(Register::RFLAGS, RFLAGS_BASE);
-                    let end = CODE + plan.bytes.len() as u64;
-                    engine.emu_start(CODE, end, 0, 1).unwrap_or_else(|e| {
-                        panic!("{}: a zero count must not fault: {e}", plan.name)
-                    });
+                        let mut engine: Engine<OwnedMemory> = Engine::new(EngineMode::Mode64);
+                        engine.memory.map(CODE, 0x1000, Permission::ALL).unwrap();
+                        engine
+                            .memory
+                            .map(region.mid(), 0x1000, Permission::READ | Permission::WRITE)
+                            .unwrap();
+                        engine.memory.write(CODE, &plan.bytes).unwrap();
+                        engine.reg_write(Register::RAX, plan.rax);
+                        engine.reg_write(Register::RCX, plan.rcx);
+                        engine.reg_write(Register::RSI, plan.rsi);
+                        engine.reg_write(Register::RDI, plan.rdi);
+                        // The same seeded entry flags the host was given, so that
+                        // "a zero-count REP leaves the flags alone" is a claim
+                        // about flags that were set rather than about zero.
+                        engine.reg_write(Register::RFLAGS, plan.rflags());
+                        let end = CODE + plan.bytes.len() as u64;
+                        engine.emu_start(CODE, end, 0, 1).unwrap_or_else(|e| {
+                            panic!("{}: a zero count must not fault: {e}", plan.name)
+                        });
 
-                    for (reg, index, what) in [
-                        (Register::RCX, 1usize, "RCX"),
-                        (Register::RSI, 6, "RSI"),
-                        (Register::RDI, 7, "RDI"),
-                    ] {
+                        for (reg, index, what) in [
+                            (Register::RCX, 1usize, "RCX"),
+                            (Register::RSI, 6, "RSI"),
+                            (Register::RDI, 7, "RDI"),
+                        ] {
+                            assert_eq!(
+                                engine.reg_read(reg),
+                                host_out.gpr[index],
+                                "{}: {what} after a zero-count REP. Host {host:#x}, remu64 {emu:#x}",
+                                plan.name,
+                                host = host_out.gpr[index],
+                                emu = engine.reg_read(reg)
+                            );
+                        }
                         assert_eq!(
-                            engine.reg_read(reg),
-                            host_out.gpr[index],
-                            "{}: {what} after a zero-count REP. Host {host:#x}, remu64 {emu:#x}",
-                            plan.name,
-                            host = host_out.gpr[index],
-                            emu = engine.reg_read(reg)
+                            engine.reg_read(Register::RIP),
+                            end,
+                            "{}: a REP that did nothing still retired, so RIP is past it",
+                            plan.name
+                        );
+                        assert_eq!(
+                            engine.flags_read().bits() & STATE_FLAGS,
+                            host_out.rflags & STATE_FLAGS,
+                            "{}: a zero-count REP leaves the flags alone on both sides",
+                            plan.name
                         );
                     }
-                    assert_eq!(
-                        engine.reg_read(Register::RIP),
-                        end,
-                        "{}: a REP that did nothing still retired, so RIP is past it",
-                        plan.name
-                    );
-                    assert_eq!(
-                        engine.flags_read().bits() & STATE_FLAGS,
-                        host_out.rflags & STATE_FLAGS,
-                        "{}: a zero-count REP leaves the flags alone on both sides",
-                        plan.name
-                    );
                 }
             }
         }

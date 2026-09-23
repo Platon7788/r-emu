@@ -144,6 +144,75 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
     }
 
+    /// The write-back a **repeated** string instruction has already performed
+    /// before its first element, and which a fault on that first element
+    /// leaves behind.
+    ///
+    /// # The question
+    ///
+    /// At address size 32 the count and the pointers are `ECX`, `ESI` and
+    /// `EDI`, and a 32-bit write zero-extends. Every iteration's write-back
+    /// therefore clears bits 63:32 — but until wave 6 task H2R2 the *first*
+    /// write-back happened only after an iteration had completed, so a REP
+    /// that faulted on element one, or completed no element at all because its
+    /// count was already zero, left whatever bits 63:32 held on entry. That is
+    /// re-review finding I-1.
+    ///
+    /// # The answer, measured
+    ///
+    /// The SDM says nothing about the halves above a 32-bit string register at
+    /// an interruption, so the host arbitrates (the repository's rule). Asked
+    /// on this host through the differential fault net — `veh.rs`'s
+    /// `rep_state_at_a_fault`, both the first-iteration rows and the
+    /// zero-count case, with `0xDEAD_BEEF` seeded above every 32-bit register:
+    ///
+    /// * the count register is zero-extended for **every** family, whether the
+    ///   REP faulted on its first element or did nothing at all;
+    /// * `MOVS` zero-extends **both** pointers and `STOS` zero-extends `EDI`,
+    ///   before the access that faults, whichever of the two pointers it is;
+    /// * `LODS`, `SCAS` and `CMPS` zero-extend **neither** — their pointer
+    ///   halves come back exactly as they went in, although `LODS` reads
+    ///   `ESI` and `SCAS` reads `EDI`. The write-back is not "the registers
+    ///   this form uses";
+    /// * an **unrepeated** string instruction that faults writes back nothing
+    ///   at all, count or pointer. The write-back belongs to the repeat
+    ///   prefix, not to the string family, which is why this is guarded on it.
+    ///
+    /// # Why it is cheap
+    ///
+    /// Only address size 4 can be observed: at 8 this would write `RCX` back
+    /// over itself, and at 2 it would merge `CX` over `CX`. The early return
+    /// is a cost decision rather than a semantic one, and it is what keeps a
+    /// 64-bit `rep movsb` at one address-width walk and no register writes.
+    /// (No bench workload executes a string instruction at all, so the cost
+    /// here is argued rather than gated; see `remu64/benches/perf.recorded`.)
+    fn string_rep_entry_writeback(&mut self, inst: &Instruction, pointers: &[Register]) {
+        if !(inst.has_rep_prefix() || inst.has_repne_prefix()) {
+            return;
+        }
+        let width = self.string_addr_width(inst);
+        if width != 4 {
+            return;
+        }
+        let count = self.engine.cpu.read_reg(Register::RCX);
+        self.string_write_sized(Register::RCX, count, width);
+        for &reg in pointers {
+            let value = self.engine.cpu.read_reg(reg);
+            self.string_write_sized(reg, value, width);
+        }
+    }
+
+    /// The entry state a conditional form has to carry: the flags
+    /// [`Self::string_restartable`] puts back, taken after the entry
+    /// write-back [`Self::string_rep_entry_writeback`] performs.
+    ///
+    /// `SCAS` and `CMPS` write back no pointer on entry — measured, see there
+    /// — so the list is empty and only the count is zero-extended.
+    fn string_conditional_entry(&mut self, inst: &Instruction) -> Flags {
+        self.string_rep_entry_writeback(inst, &[]);
+        self.engine.cpu.rflags
+    }
+
     /// One element of a `MOVS`, `STOS` or `LODS`: the accesses, then the
     /// pointer advance.
     ///
@@ -216,15 +285,19 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// accumulator, the flags, the instruction pointer, the faulting address
     /// and kind, and the buffer itself, at every element width, both
     /// directions, both repeat prefixes, both address sizes 64-bit mode can
-    /// express, and in Mode32 — with the faulting element both wholly inside
-    /// the guard page and **split by it**. Two of those rows are not this
-    /// function's doing and are worth naming here because a reader looking for
-    /// them will look here first: a split element commits neither half because
-    /// `MemoryTrait::write` refuses before it commits (review finding F1), and
-    /// the conditional families' entry flags are restored by
-    /// [`Self::string_restartable`] (F2). A 16-bit address size is the one
-    /// shape no host in this repository can arbitrate — see
-    /// `x86_string_ops_mode_test.rs`, which pins it against the SDM alone.
+    /// express, and in Mode32 — with the faulting element wholly inside the
+    /// guard page or split by it at each of three offsets, with a nonzero
+    /// status-flag seed, and faulting **either** after four iterations or on
+    /// its first. Three of those rows are not this loop's doing and are worth
+    /// naming here because a reader looking for them will look here first: a
+    /// split element commits neither half because `MemoryTrait::write` refuses
+    /// before it commits (review finding F1), the conditional families' entry
+    /// flags are restored by [`Self::string_restartable`] (F2), and what a
+    /// first-iteration fault leaves in the halves above a 32-bit register is
+    /// [`Self::string_rep_entry_writeback`]'s (re-review finding I-1). A
+    /// 16-bit address size is the one shape no host in this repository can
+    /// arbitrate — see `x86_string_ops_mode_test.rs`, which pins it against
+    /// the SDM alone.
     fn string_rep(&mut self, inst: &Instruction, op: StringOp, size: usize) -> Result<()> {
         let repeated = inst.has_rep_prefix() || inst.has_repne_prefix();
         let mut remaining = if repeated { self.string_count(inst) } else { 1 };
@@ -240,6 +313,19 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         } else {
             0
         };
+
+        // What the hardware has written back before the first access, which is
+        // all a first-iteration fault — or a count of zero — leaves behind.
+        // The pointer list is the host's answer per family, not a guess; see
+        // [`Self::string_rep_entry_writeback`].
+        self.string_rep_entry_writeback(
+            inst,
+            match op {
+                StringOp::Movs => &[Register::RSI, Register::RDI][..],
+                StringOp::Stos => &[Register::RDI][..],
+                StringOp::Lods => &[][..],
+            },
+        );
 
         while remaining > 0 {
             if let Err(error) = self.string_element(inst, op, size, step, store) {
@@ -357,50 +443,50 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     }
 
     pub(crate) fn execute_scasb(&mut self, inst: &Instruction) -> Result<()> {
-        let entry_flags = self.engine.cpu.rflags;
+        let entry_flags = self.string_conditional_entry(inst);
         let outcome = self.scasb_body(inst);
         self.string_restartable(inst, entry_flags, outcome)
     }
 
     pub(crate) fn execute_scasw(&mut self, inst: &Instruction) -> Result<()> {
-        let entry_flags = self.engine.cpu.rflags;
+        let entry_flags = self.string_conditional_entry(inst);
         let outcome = self.scasw_body(inst);
         self.string_restartable(inst, entry_flags, outcome)
     }
 
     pub(crate) fn execute_scasd(&mut self, inst: &Instruction) -> Result<()> {
-        let entry_flags = self.engine.cpu.rflags;
+        let entry_flags = self.string_conditional_entry(inst);
         let outcome = self.scasd_body(inst);
         self.string_restartable(inst, entry_flags, outcome)
     }
 
     pub(crate) fn execute_scasq(&mut self, inst: &Instruction) -> Result<()> {
-        let entry_flags = self.engine.cpu.rflags;
+        let entry_flags = self.string_conditional_entry(inst);
         let outcome = self.scasq_body(inst);
         self.string_restartable(inst, entry_flags, outcome)
     }
 
     pub(crate) fn execute_cmpsb(&mut self, inst: &Instruction) -> Result<()> {
-        let entry_flags = self.engine.cpu.rflags;
+        let entry_flags = self.string_conditional_entry(inst);
         let outcome = self.cmpsb_body(inst);
         self.string_restartable(inst, entry_flags, outcome)
     }
 
     pub(crate) fn execute_cmpsw(&mut self, inst: &Instruction) -> Result<()> {
-        let entry_flags = self.engine.cpu.rflags;
+        let entry_flags = self.string_conditional_entry(inst);
         let outcome = self.cmpsw_body(inst);
         self.string_restartable(inst, entry_flags, outcome)
     }
 
     /// `CMPSD` the string operation, not the SSE scalar double compare.
     pub(crate) fn execute_cmpsd_string(&mut self, inst: &Instruction) -> Result<()> {
-        let entry_flags = self.engine.cpu.rflags;
+        let entry_flags = self.string_conditional_entry(inst);
         let outcome = self.cmpsd_string_body(inst);
         self.string_restartable(inst, entry_flags, outcome)
     }
 
     pub(crate) fn execute_cmpsq(&mut self, inst: &Instruction) -> Result<()> {
-        let entry_flags = self.engine.cpu.rflags;
+        let entry_flags = self.string_conditional_entry(inst);
         let outcome = self.cmpsq_body(inst);
         self.string_restartable(inst, entry_flags, outcome)
     }

@@ -1193,3 +1193,92 @@ fn naming_a_selector_again_replaces_its_width() {
         .expect("0x33 is now named 32-bit, so the jump from 0x23 is same-width");
     assert_eq!(engine.cpu.segments.cs.selector, 0x33);
 }
+
+/// The words a refused far transfer says, pinned.
+///
+/// The variant's *fields* are pinned all over this file, and
+/// `docs/VECTRE-HANDOFF.md` §1.5 tells a consumer what the refusal is and what
+/// to do about it — but nothing held the sentence itself. Changing
+/// `Far transfer refused:` to `Far transfer denied:` in `error.rs`'s `Display`
+/// left both this file and `isa_surface` green, although that sentence is the
+/// whole of what a consumer who only prints the error ever sees, and it is
+/// what a bug report will quote back.
+///
+/// So: the prefix, and each of the three tails the `match` on `to_width` can
+/// produce, in the three shapes that reach them. Phrases rather than whole
+/// sentences, so that rewording the explanation is free and changing what the
+/// refusal *is called* is not.
+#[test]
+fn the_sentence_a_refused_far_transfer_prints_is_the_one_the_handoff_describes() {
+    // 1. A real width switch: the model names the target at another width.
+    let mut engine = wow64(EngineMode::Mode32);
+    let named = refusal(
+        try_one(&mut engine, &[0xEA, 0x00, 0x11, 0x00, 0x00, 0x33, 0x00]),
+        "jmp 0x33:target from 32-bit code",
+    );
+
+    // 2. A selector nobody named, from a mode that has an RPL.
+    let mut engine = wow64(EngineMode::Mode32);
+    let unnamed = refusal(
+        try_one(&mut engine, &[0xEA, 0x00, 0x11, 0x00, 0x00, 0x43, 0x00]),
+        "jmp 0x43:target, a selector the model does not name",
+    );
+
+    // 3. The Mode16 tail, which is a different refusal for a different reason:
+    //    the width is not in doubt, the segment base is.
+    let mut engine = Engine::new(EngineMode::Mode16);
+    engine.memory.map(CODE, 0x1000, Permission::ALL).unwrap();
+    let mode16 = refusal(
+        try_one(&mut engine, &[0xEA, 0x00, 0x11, 0x13, 0x00]),
+        "Mode16 jmp 0x13:… from 0x10",
+    );
+
+    for (what, r) in [
+        ("a named other width", &named),
+        ("an unnamed selector", &unnamed),
+        ("Mode16", &mode16),
+    ] {
+        assert!(
+            r.message.starts_with("Far transfer refused: "),
+            "{what}: the refusal introduces itself by that name, which is what a consumer printing the error sees and what a bug report quotes: {}",
+            r.message
+        );
+        assert!(
+            r.message.contains("goes from CS "),
+            "{what}: and says where it was going from: {}",
+            r.message
+        );
+    }
+
+    assert!(
+        named
+            .message
+            .contains("switching the code width is not implemented"),
+        "the named-other-width tail says the thing that is not implemented, not merely that something was refused: {}",
+        named.message
+    );
+    assert!(
+        unnamed
+            .message
+            .contains("a selector the code-segment model does not name"),
+        "the unnamed tail says which model is silent: {}",
+        unnamed.message
+    );
+    assert!(
+        unnamed.message.contains("Engine::set_code_segment_width"),
+        "and names the call that fixes it, which is the one actionable thing in the sentence: {}",
+        unnamed.message
+    );
+    assert!(
+        mode16
+            .message
+            .contains("Mode16 is flat and applies no segment base"),
+        "the Mode16 tail is about the base rather than the width: {}",
+        mode16.message
+    );
+    assert!(
+        mode16.message.contains("Engine::set_code_segment_width"),
+        "and it too names the way out: {}",
+        mode16.message
+    );
+}

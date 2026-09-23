@@ -740,7 +740,42 @@
 
 host: Intel Core i7-11700, 8 cores / 16 threads, 2.50 GHz base, Windows 11 Pro 26200, quiet but not bare (see the preamble)
 measured: 2026-09-18, the commit this file is part of (wave 2 merged on top of 2318f3c), rustc 1.98.1 (48a229cea 2026-09-01)
-engine-digest: 8a5487f825c3a05b 39
+engine-digest: 751ba79bfc372eb8 39
+note: Re-digested on 2026-09-23 (wave 6 task H2R2) with a note, not a run: the
+note: host is running another lane's build, so the absolutes below were NOT
+note: re-taken. The claim here is the **middle** form -- the measured path is
+note: untouched, and code layout is not ruled out.
+note: Two files under `remu64/src` changed.
+note: `engine/instructions/string_ops.rs` gains
+note: `string_rep_entry_writeback`, called once per string instruction (not
+note: per element) from `string_rep` and from the eight conditional wrappers.
+note: It returns on its first line unless the instruction carries `F3`/`F2`,
+note: and on its second unless the address size is 4, so the cost on a 64-bit
+note: `rep movsb` is one predicate over `inst.has_rep_prefix()` plus one
+note: `string_addr_width` walk, and the cost on an unrepeated `movsb` is the
+note: predicate alone. At address size 4 it adds one masked register write for
+note: the count and, for MOVS/STOS, one or two more for the pointers -- again
+note: per instruction, not per element, so it is amortised away by any count
+note: worth measuring.
+note: `memory.rs`: the straddling check walk now asks `find_region_mut` where
+note: it asked `find_region` (re-review finding M-9). Same number of lookups,
+note: same search inside `OwnedMemory`; what changes is which method the
+note: borrow goes through. The fast path -- one `find_region_mut`, one
+note: permission test, one compare, one `copy_from_slice` -- is byte for byte
+note: what it was, and it is the only path any workload here takes. The rest
+note: of this task's `memory.rs` diff is doc comments, which the digest drops.
+note: Why no gated ratio can see it: unchanged from the H2-R entry below --
+note: no workload in `benches/common/mod.rs` executes a string instruction or
+note: a straddling store, and `decode` and `fetch` reach no handler at all.
+note: What this note does NOT rule out is the layout mechanism `a924d90`
+note: recorded: `string_ops.rs` really does gain two compiled functions and a
+note: call site in four bodies, and whether that moves an unrelated workload's
+note: code across a cache line is not a question an argument answers.
+note: **What is owed at D4**, added to the H2-R debt below rather than
+note: replacing it: the same `rep movsb`/`stosb`/`lodsb` A/B, now also at a
+note: count of **one** and a count of **zero** at `0x67` address size, which
+note: are the two shapes where the entry write-back is the whole of the work
+note: and where a per-instruction cost cannot hide behind a long count.
 note: Re-digested on 2026-09-23 (wave 6 task ERRSIZE) with a note, and this
 note: note is the weak form on purpose: the numbers below MAY have moved and
 note: this record does not say they did not. What changed is the width of the
@@ -811,18 +846,33 @@ note: `memory.rs`: `MemoryTrait::write` and `CowMemory::write` became
 note: all-or-nothing for a guest store (a straddling store must commit neither
 note: half -- measured against silicon, review finding F1). The single-region
 note: store, which is every store any bench workload makes, takes the same one
-note: lookup and one copy it always did; only a store that spans two regions
-note: (OwnedMemory) or two pages (CowMemory) walks the extent twice. One
-note: compare was added ahead of that lookup, for the empty write the old walk
-note: answered by never entering its loop.
+note: lookup and one copy it always did.
+note: [Corrected 2026-09-23, wave 6 task H2R2, re-review finding M-2: the
+note: sentence that followed said a straddling store "walks the extent twice"
+note: and left the reader to count four lookups. It is **five**, and the fifth
+note: is the one the sentence hid: the fast path spends a `find_region_mut` on
+note: the base address *before* it discovers the store does not fit, and only
+note: then do the check walk and the commit walk each make two. Five where the
+note: old body made two, for a store that spans two regions. This note's whole
+note: value is that it enumerates the deltas exactly, so an enumeration that
+note: needs arithmetic to be wrong by one is the same defect review finding F6
+note: was raised for.] One compare was added ahead of that first lookup, for
+note: the empty write the old walk answered by never entering its loop.
 note: Why the four gated ratios cannot have moved: no workload in
 note: `benches/common/mod.rs` executes a string instruction or a straddling
 note: store at all -- hot_loop, straight_line and cold_line are
 note: inc/jmp/ALU/memory mixes over one dense region, and decode and fetch
 note: reach no handler. The dispatch match is the same shape (the same twelve
-note: `Mnemonic::` arms, each now one call), and nothing was added to the
+note: `Mnemonic::` arms, each now one call).
+note: [Corrected 2026-09-23, wave 6 task H2R2, re-review finding M-2: the
+note: clause that closed the paragraph said "nothing was added to the
 note: non-repeated per-instruction path beyond one `Result::is_err` on the
-note: success path of the eight conditional wrappers.
+note: success path of the eight conditional wrappers", and it missed the other
+note: half of what those wrappers gained. Each of the eight now also reads
+note: `self.engine.cpu.rflags` into `entry_flags` on **every** execution,
+note: repeated or not, because the value has to be captured before the body
+note: runs. It is one register copy and it cannot matter; it was still
+note: missing from a list whose only job is to be complete.]
 note: **What is owed at D4**, and what this note cannot answer: an A/B
 note: absolute, `5b26101` versus this tree, of the **repeated** path -- `rep
 note: movsb`, `rep stosb` and `rep lodsb` at element widths 1/2/4/8 with a
