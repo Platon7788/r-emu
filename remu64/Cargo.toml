@@ -9,7 +9,21 @@ license.workspace = true
 [dependencies]
 bitflags = "2.13"
 bit-vec = "0.10"
-iced-x86 = "1.21.0"
+# The engine decodes and reads operand/register facts (`Register::is_ymm`,
+# `MemorySize::size`, `Instruction::encoding`, all behind `instr_info`). It
+# never formats, encodes or reads `OpCodeInfo`, so the formatters, the encoder
+# and the op-code tables are left out (task DEPS, 2026-09-23). `std` +
+# `decoder` alone fails to compile with 76 errors, so this is the minimal set.
+# Decoding does not depend on these features: only `no_vex`, `no_evex`,
+# `no_xop`, `no_d3now` and `mvex` change the decode tables, and none is set.
+# The dev-dependency below turns everything back on for the tests, the
+# oracle and the benches, as do rdex, remu64-tui and remu64-coverage in a
+# workspace build. The saving is for a consumer that builds `remu64` alone.
+iced-x86 = { version = "1.21.0", default-features = false, features = [
+    "std",
+    "decoder",
+    "instr_info",
+] }
 
 [dev-dependencies]
 # The differential oracle assembles the instruction under test and JITs the
