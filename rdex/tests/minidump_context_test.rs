@@ -1946,7 +1946,7 @@ fn overlapping_spec() -> DumpSpec {
 
 /// A dump that describes one byte two ways is refused at load, naming both
 /// ranges. This is the loud half of the overlap invariant `MinidumpMemory`'s
-/// region hint rests on (its doc on `last_hit` says why regions must not
+/// region lookup rests on (its doc on `regions` says why regions must not
 /// overlap); the quiet half is the next test.
 #[test]
 fn a_dump_whose_captured_ranges_overlap_is_refused_at_load() {

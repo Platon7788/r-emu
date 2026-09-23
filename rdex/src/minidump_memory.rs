@@ -283,8 +283,8 @@ impl<'a> MinidumpMemory<'a> {
                 // The region set must be overlap-free for `find_region` to
                 // name the region that holds an address (see `regions`). A
                 // range that starts inside the one kept before it is *left
-                // out whole* rather than truncated: truncation would keep a tail the writer described together
-                // with a head it did not, a region the dump never held, and
+                // out whole* rather than truncated: truncation would keep a
+                // tail the writer described together with a head it did not, a region the dump never held, and
                 // which bytes were "right" for the overlap is not knowable
                 // here. Left out is recorded, so nothing is silent — and a
                 // dump that reaches here through `MinidumpLoader` never has
@@ -554,6 +554,13 @@ impl<'a> MemoryTrait for MinidumpMemory<'a> {
     /// This thread's last hit if it still holds `addr`, else one binary search
     /// over the region starts: O(log n), no allocation, and no write to
     /// anything another thread reads (see `regions` and [`THREAD_HINT`]).
+    ///
+    /// The slot is one per thread across **all** views, not one per view: a
+    /// caller that alternates reads between two views on one thread (code
+    /// fetch through one, stack through another) overwrites it every time and
+    /// pays the random-pattern cost, a search per read. Correct either way. A
+    /// second slot, or trying `index + 1` on a miss, would be the cheap
+    /// improvement if that pattern shows up; not done here.
     fn find_region(&self, addr: u64) -> Option<MemoryRegionRef<'_>> {
         let me = self as *const Self as usize;
         let (owner, start, end, index) = THREAD_HINT.with(Cell::get);

@@ -24,7 +24,10 @@
 //!   reader of the memory loads and, on a hint miss, stores), over the same
 //!   regions. A copy because the shipped type can only be one of the two in a
 //!   single build; the run checks that it answers every read exactly as the
-//!   shipped type does before it times anything.
+//!   shipped type does before it times anything. Its `BTreeMap` is built by
+//!   bulk `collect()`, which packs nodes denser than the ascending `insert`
+//!   loop `new` used at c3155cd, so `before` is if anything a little faster
+//!   here than it was in rdex: the ratios are conservative.
 //! - `shipped` — `rdex::MinidumpMemory` as it is in this tree: since task R5
 //!   a sorted vector of regions and a binary search, behind a last-hit hint
 //!   kept per thread instead of in the view.
@@ -79,9 +82,11 @@ struct Counting;
 
 static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
 
-// SAFETY-free: a forwarding allocator; the bench crate is not under rdex's
-// `deny(unsafe_code)` (it is a separate crate), and the `unsafe` here is only
-// the trait's own signature, forwarded verbatim to `System`.
+// The forwarding `unsafe` a `GlobalAlloc` requires: the trait and its methods
+// are `unsafe` by definition, and each body only counts and then calls
+// `System` with the arguments it was given, so `System`'s own contract is the
+// one upheld. The bench crate is separate from rdex and not under its
+// `deny(unsafe_code)`.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
