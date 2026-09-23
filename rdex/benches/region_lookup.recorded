@@ -1,0 +1,99 @@
+# rdex's region-lookup record — VectRE request R5, task R5.
+#
+#   cargo bench -p rdex --bench region_lookup            all three region counts
+#   cargo bench -p rdex --bench region_lookup -- 10000   one of them
+#
+# THIS IS NOT A GATE STEP, AND NOTHING COMPARES AGAINST IT AUTOMATICALLY
+#
+# Like `readers.recorded`: a dated measurement for the next one to be put
+# beside. What `region_lookup.rs` measures, and why it is its own harness
+# rather than criterion, is in that file's header.
+#
+# WHAT IS A GUARANTEE HERE AND WHAT IS NOT (owner's ruling, 2026-09-23)
+#
+# The host was not idle and was not going to be: another session's VectRE
+# `cargo test`, two `cargo fuzz` runs and release builds, and a remu64
+# `cargo xtask gate` ran through all three runs below (the process lists are
+# in the `load:` lines). So only three things below are claims:
+#   - allocations per read (a count, which load cannot move);
+#   - before/after RATIOS, each taken inside one interleaved run of one build,
+#     given as the min..max over three runs;
+#   - the growth from 10^3 to 10^5 regions, as far as it goes (see `scaling:`).
+# Every absolute nanosecond figure is TAKEN UNDER LOAD, is listed so the next
+# reader can see the spread, and is not a number to quote. The idle-host
+# absolutes are deferred to the `cargo xtask bench` re-take already queued.
+#
+# WHAT EACH LINE IS
+#
+# `ratio:` — before/shipped, the ns per read of `before` (a verbatim copy of
+# `find_region` at c3155cd: a BTreeMap behind one AtomicU64 last-hit hint in
+# the view) over `shipped` (MinidumpMemory at 293af56: a sorted vector, a
+# binary search, the last-hit hint in a per-thread slot), per run, then the
+# spread. Above 1 means shipped is faster. Each run's figure is the fastest
+# of 5 interleaved rounds of 10^7 reads of 16 bytes; at 8 threads every
+# thread makes all 10^7 reads (starting at a different offset), so the
+# figure is per-thread cost and equals the 1-thread figure when threads do
+# not slow each other. `direct` is the view behind `Arc<dyn MemoryTrait>`;
+# `cow empty` is `CowMemory<VmMemory>` with nothing written; `cow 1024 pages`
+# the same with 1,024 region pages written into the overlay.
+
+host: Intel Core i7-11700, 8 cores / 16 threads, 2.50 GHz base, Windows 11 Pro 26200, NOT quiet (see load:)
+measured: 2026-09-23, task R5, three full runs back to back from one release build of 293af56 (the bench file is unchanged since), rustc 1.98.1 (48a229cea 2026-09-01), N = 8 threads
+load: run 1 17:19-17:55, CPU load sampled every ~20 s: mean 83%, 45 of 93 samples at 100%; alive: VectRE `cargo test --workspace --no-fail-fast`, VectRE `cargo build --release -p vect-cli -p vect-ui -p vect-mcp`, VectRE `cargo xtask fuzz image_open 3600` and `minidump_open 3600` (nightly `cargo fuzz run`, `image_open.exe`), a remu64 `cargo xtask gate` (task G1's worktree `wg1`: its `link.exe` calls were in the list), up to 35 rustc/cl/link at once
+load: run 2 17:56-18:40: mean 95%, 75 of 106 samples at 100%; alive at its start: the same fuzzers, `cargo test --workspace`, `cargo xtask gate`; at its end: `cargo test --workspace` and `cargo xtask gate`
+load: run 3 18:40-19:06: mean 66%, 20 of 68 samples at 100%; alive at its start: `cargo test --workspace` and `cargo xtask gate`; at its end: nothing (load 7%)
+allocations: 0.000 per read in every configuration of every run — 36 configurations x 4 shapes x 3 runs, each 5 x 10^7 reads per thread, counted by a global allocator between two barriers around the reads
+equality: before every timing, every shape's reads (bytes and faults) were checked equal to `before`'s on every path — 10^7 random reads with ~9% faults, and 10^7 sequential
+
+ratio: regions pattern    thr path            | shipped ns per run | before/shipped per run | spread | allocs
+ratio:    1000 random       1 direct          |  107.1   40.9   34.9 |  2.11  2.92  2.88 | 2.11..2.92 | 0.000
+ratio:    1000 random       1 cow empty       |   81.0   68.9   75.6 |  1.80  2.27  1.59 | 1.59..2.27 | 0.000
+ratio:    1000 random       1 cow 1024 pages  |   84.5  153.6   78.9 |  1.57  1.14  1.40 | 1.14..1.57 | 0.000
+ratio:    1000 random       8 direct          |  174.1  153.0   91.9 |  2.99  3.22  3.75 | 2.99..3.75 | 0.000
+ratio:    1000 random       8 cow empty       |   62.6  125.5  122.1 |  7.86  4.15  3.31 | 3.31..7.86 | 0.000
+ratio:    1000 random       8 cow 1024 pages  |  190.2  339.7  414.5 |  1.80  1.09  1.06 | 1.06..1.80 | 0.000
+ratio:    1000 sequential   1 direct          |   12.4   10.5   13.3 |  1.83  1.97  2.22 | 1.83..2.22 | 0.000
+ratio:    1000 sequential   1 cow empty       |   16.8   14.4   28.5 |  1.59  1.66  1.50 | 1.50..1.66 | 0.000
+ratio:    1000 sequential   1 cow 1024 pages  |   27.4   30.2   52.1 |  1.26  1.23  1.44 | 1.23..1.44 | 0.000
+ratio:    1000 sequential   8 direct          |   22.9   27.7   36.5 | 11.34  9.78  6.93 | 6.93..11.34 | 0.000
+ratio:    1000 sequential   8 cow empty       |   25.4   31.8   50.0 | 11.30 10.17  6.59 | 6.59..11.30 | 0.000
+ratio:    1000 sequential   8 cow 1024 pages  |   75.0  128.1  131.6 |  3.44  2.26  2.12 | 2.12..3.44 | 0.000
+ratio:   10000 random       1 direct          |  114.2  115.2  105.4 |  2.11  2.17  2.00 | 2.00..2.17 | 0.000
+ratio:   10000 random       1 cow empty       |  118.1  234.4  106.6 |  1.78  1.61  1.75 | 1.61..1.78 | 0.000
+ratio:   10000 random       1 cow 1024 pages  |  208.6  327.5  192.3 |  1.33  1.44  1.31 | 1.31..1.44 | 0.000
+ratio:   10000 random       8 direct          |  132.9  211.1  119.0 |  3.65  2.56  4.16 | 2.56..4.16 | 0.000
+ratio:   10000 random       8 cow empty       |  234.9  307.6  127.4 |  2.32  2.07  4.02 | 2.07..4.02 | 0.000
+ratio:   10000 random       8 cow 1024 pages  |  262.9  423.6  266.0 |  2.18  1.69  1.95 | 1.69..2.18 | 0.000
+ratio:   10000 sequential   1 direct          |   26.4   26.8   10.8 |  2.37  1.86  2.03 | 1.86..2.37 | 0.000
+ratio:   10000 sequential   1 cow empty       |   22.9   27.8   14.1 |  1.93  1.67  1.82 | 1.67..1.93 | 0.000
+ratio:   10000 sequential   1 cow 1024 pages  |   52.3   81.4   30.1 |  1.26  1.37  1.40 | 1.26..1.40 | 0.000
+ratio:   10000 sequential   8 direct          |   38.2   35.8   18.9 |  7.46  7.88 13.60 | 7.46..13.60 | 0.000
+ratio:   10000 sequential   8 cow empty       |   38.3   27.3   24.1 |  9.38 12.07 12.24 | 9.38..12.24 | 0.000
+ratio:   10000 sequential   8 cow 1024 pages  |  153.1  109.1   50.7 |  2.92  4.08  7.67 | 2.92..7.67 | 0.000
+ratio:  100000 random       1 direct          |  301.2  309.9  141.8 |  1.82  1.74  2.06 | 1.74..2.06 | 0.000
+ratio:  100000 random       1 cow empty       |  595.6  392.3  177.2 |  0.79  0.92  1.66 | 0.79..1.66 | 0.000
+ratio:  100000 random       1 cow 1024 pages  |  349.0  936.2  323.7 |  1.17  0.95  1.16 | 0.95..1.17 | 0.000
+ratio:  100000 random       8 direct          |  228.6  151.3  179.1 |  2.41  3.50  2.70 | 2.41..3.50 | 0.000
+ratio:  100000 random       8 cow empty       |  273.2  456.5  184.5 |  2.05  1.71  2.64 | 1.71..2.64 | 0.000
+ratio:  100000 random       8 cow 1024 pages  |  393.4  688.8  336.2 |  1.75  1.64  1.73 | 1.64..1.75 | 0.000
+ratio:  100000 sequential   1 direct          |   11.4   10.0   10.6 |  2.15  2.37  2.42 | 2.15..2.42 | 0.000
+ratio:  100000 sequential   1 cow empty       |   18.1   45.0   13.6 |  1.92  1.80  2.10 | 1.80..2.10 | 0.000
+ratio:  100000 sequential   1 cow 1024 pages  |   48.0   29.0   31.6 |  1.55  1.49  1.46 | 1.46..1.55 | 0.000
+ratio:  100000 sequential   8 direct          |   24.0   17.0   16.4 | 10.34 14.18 13.63 | 10.34..14.18 | 0.000
+ratio:  100000 sequential   8 cow empty       |   40.6   55.1   22.7 |  7.79  7.76 11.64 | 7.76..11.64 | 0.000
+ratio:  100000 sequential   8 cow 1024 pages  |  101.2   49.2   53.6 |  4.15  7.78  7.16 | 4.15..7.78 | 0.000
+
+scaling: ns per read at 10^3 / 10^4 / 10^5 regions, random pattern, 1 thread, direct — UNDER LOAD, three runs:
+scaling:   before          225.7/241.3/548.0 (x2.43) ; 119.3/249.6/539.9 (x4.53) ; 100.5/211.0/291.6 (x2.90)
+scaling:   shipped         107.1/114.2/301.2 (x2.81) ; 40.9/115.2/309.9 (x7.58) ; 34.9/105.4/141.8 (x4.06)
+scaling:   btree, no hint  126.3/130.0/201.9 (x1.60) ; 70.9/133.2/313.2 (x4.42) ; 50.9/115.3/180.0 (x3.54)
+scaling:   vec, no hint    83.3/90.2/119.4 (x1.43) ; 47.9/88.9/267.6 (x5.59) ; 30.1/83.0/136.7 (x4.54)
+scaling: what this shows and what it does not. 100x the regions cost 2.8x to 7.6x per read (shipped; before 2.4x to 4.5x): far from linear, which would be 100x. It does not isolate log n: the captured bytes grow with the regions too (6 MiB, 63 MiB, 645 MiB), so at 10^5 each random read also misses the caches and the TLB on the data it copies, and under this load the spread is wider than the effect. The lookup is O(log n) by construction — one `partition_point` over the region starts, at most 18 comparisons for 10^5 regions — and that, not a wall-clock curve, is the complexity claim.
+
+note: why the shape changed, each from a ratio that held in all three runs:
+note: (1) the shared hint made threads slow each other: before/shipped at 8 threads, sequential 6.6x..14.2x and random 1.7x..7.9x on the direct and empty-cow paths.
+note: (2) the vector's search beats the tree's: `btree, no hint` / `vec, no hint` on random reads, 1 thread, direct, 1.17x..1.69x (9 of 9 cells).
+note: (3) the per-thread hint earns its place on sequential reads: `vec, no hint` / shipped 1.03x..2.76x (all 36 sequential cells at 1 and 8 threads, direct and empty cow). It COSTS on uniformly random reads: `vec, no hint` / shipped 0.40..1.17 at 1 thread direct (median ~0.8, so ~20% slower than no hint), roughly neutral at 8 threads. Kept because a disassembler's reads are the sequential shape; shipped still beats `before` on random reads, 1.74x..2.92x at 1 thread direct.
+note: (4) not every path gained. `cow 1024 pages`, random, 1 thread: 0.95..1.17 at 10^5 and 1.14..1.57 at 10^3 — the overlay's own lookup (remu64's CowMemory: a Bloom check, a BTreeMap range per read, and its own shared AtomicU64 hint) dominates, and was not changed here (it is under remu64/src and owes `cargo xtask bench`). `cow empty` random at 10^5, 1 thread: 0.79..1.66 — not a robust gain.
+
+absolute: the three runs' raw printouts are not reproduced here; re-run the command above. As an order of magnitude only, UNDER LOAD: shipped, 10^5 regions, random, 1 thread, direct 142..310 ns per read; sequential 10.0..11.4 ns.
