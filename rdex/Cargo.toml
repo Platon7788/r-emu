@@ -164,3 +164,12 @@ required-features = ["cli"]
 name = "readers"
 path = "benches/readers.rs"
 harness = false
+
+# VectRE request R5 (task R5, 2026-09-23): region lookup in a minidump's
+# memory, 10^7 reads over 10^3..10^5 regions, 1 and N threads, allocations
+# counted. Its own harness (interleaved before/after rounds in one build, not
+# criterion); `benches/region_lookup.recorded` carries the dated figures.
+[[bench]]
+name = "region_lookup"
+path = "benches/region_lookup.rs"
+harness = false

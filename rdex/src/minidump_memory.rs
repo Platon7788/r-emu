@@ -423,6 +423,30 @@ impl<'a> MinidumpMemory<'a> {
         memory
     }
 
+    /// A view over regions a test built by hand — ascending, non-overlapping,
+    /// non-empty, the three things [`new`](Self::new) establishes from a dump.
+    #[cfg(test)]
+    fn from_sorted_regions(regions: Vec<MemoryRegionRef<'a>>) -> Self {
+        assert!(
+            regions
+                .windows(2)
+                .all(|pair| pair[0].end() <= pair[1].start())
+                && regions.iter().all(|region| !region.data.is_empty()),
+            "a test's regions must be what `new` would build"
+        );
+        MinidumpMemory {
+            regions: regions
+                .into_iter()
+                .map(|region| (region.address, region))
+                .collect(),
+            last_hit: AtomicU64::new(NO_REGION),
+            protections_synthetic: true,
+            guessed_regions: Vec::new(),
+            overlapping_regions: Vec::new(),
+            _dump: None,
+        }
+    }
+
     /// Whether the region protections are invented rather than read from the
     /// dump.
     ///
@@ -641,6 +665,267 @@ mod tests {
     const PAGE_GUARD: u32 = 0x100;
     const PAGE_NOCACHE: u32 = 0x200;
     const PAGE_WRITECOMBINE: u32 = 0x400;
+
+    // -----------------------------------------------------------------------
+    // Region lookup (task R5). These pin what `find_region` and `read` answer
+    // at every edge a lookup structure can get wrong — a region's first and
+    // last byte, one past it, a read straddling into an adjacent region and
+    // into a gap, below the first region and above the last — and hold the
+    // lookup to a linear scan over every address near every boundary, in an
+    // order that defeats any last-hit memory. They were written against the
+    // `BTreeMap`-and-hint lookup and pass there; the lookup that replaced it
+    // is held to the same answers.
+    // -----------------------------------------------------------------------
+
+    /// Three regions: two adjacent (`A` then `B`), a gap, then `C`, each byte
+    /// its own address's low byte plus a per-region tag, so a read from the
+    /// wrong region reads back wrong bytes.
+    const A: u64 = 0x1_0000;
+    const B: u64 = 0x1_1000; // A's end: A and B touch
+    const C: u64 = 0x1_4000; // B ends at 0x1_2000; 0x1_2000..0x1_4000 is a gap
+    const C_END: u64 = 0x1_6000;
+
+    fn byte_at(address: u64) -> u8 {
+        let tag = if address < B {
+            0x10
+        } else if address < C {
+            0x20
+        } else {
+            0x30
+        };
+        (address as u8).wrapping_add(tag)
+    }
+
+    fn fixture_bytes() -> Vec<Vec<u8>> {
+        [(A, B), (B, 0x1_2000), (C, C_END)]
+            .iter()
+            .map(|&(start, end)| (start..end).map(byte_at).collect())
+            .collect()
+    }
+
+    fn fixture(bytes: &[Vec<u8>]) -> MinidumpMemory<'_> {
+        MinidumpMemory::from_sorted_regions(
+            [A, B, C]
+                .iter()
+                .zip(bytes)
+                .map(|(&address, data)| MemoryRegionRef {
+                    address,
+                    data,
+                    permissions: Permission::READ | Permission::EXEC,
+                })
+                .collect(),
+        )
+    }
+
+    #[track_caller]
+    fn assert_unmapped(result: Result<()>, address: u64, size: usize) {
+        match result {
+            Err(EmulatorError::UnmappedMemory {
+                address: a,
+                size: s,
+                kind: AccessKind::Read,
+            }) => assert_eq!(
+                (a, s),
+                (address, size),
+                "the fault names the first missing byte and what was left"
+            ),
+            other => {
+                panic!("expected an unmapped read at {address:#x} ({size} left), got {other:?}")
+            }
+        }
+    }
+
+    #[test]
+    fn a_region_answers_for_its_first_and_last_byte_and_not_one_past_it() {
+        let bytes = fixture_bytes();
+        let memory = fixture(&bytes);
+        for (start, end, next) in [(A, B, Some(B)), (B, 0x1_2000, None), (C, C_END, None)] {
+            assert_eq!(memory.find_region(start).map(|r| r.address), Some(start));
+            assert_eq!(memory.find_region(end - 1).map(|r| r.address), Some(start));
+            assert_eq!(
+                memory.find_region(end).map(|r| r.address),
+                next,
+                "one past {start:#x}'s end"
+            );
+        }
+    }
+
+    #[test]
+    fn nothing_below_the_first_region_in_a_gap_or_above_the_last_is_found() {
+        let bytes = fixture_bytes();
+        let memory = fixture(&bytes);
+        for address in [
+            0,
+            1,
+            A - 1,
+            0x1_2000,
+            0x1_3fff,
+            C_END,
+            C_END + 1,
+            u64::MAX - 1,
+            u64::MAX,
+        ] {
+            assert!(
+                memory.find_region(address).is_none(),
+                "{address:#x} is not captured"
+            );
+            let mut buf = [0u8; 16];
+            assert_unmapped(memory.read(address, &mut buf), address, 16);
+        }
+    }
+
+    #[test]
+    fn a_read_of_a_regions_last_byte_succeeds_and_one_more_byte_faults_past_it() {
+        let bytes = fixture_bytes();
+        let memory = fixture(&bytes);
+        let last = 0x1_2000 - 1; // B's last byte; a gap follows
+        let mut one = [0u8; 1];
+        memory
+            .read(last, &mut one)
+            .expect("the last byte is captured");
+        assert_eq!(one[0], byte_at(last));
+        let mut two = [0u8; 2];
+        assert_unmapped(memory.read(last, &mut two), 0x1_2000, 1);
+        let mut end = [0u8; 1];
+        memory
+            .read(C_END - 1, &mut end)
+            .expect("the last region's last byte");
+        assert_eq!(end[0], byte_at(C_END - 1));
+    }
+
+    #[test]
+    fn a_read_straddling_two_adjacent_regions_takes_each_part_from_its_own_region() {
+        let bytes = fixture_bytes();
+        let memory = fixture(&bytes);
+        let mut buf = [0u8; 16];
+        memory.read(B - 8, &mut buf).expect("A and B touch");
+        let expected: Vec<u8> = (B - 8..B + 8).map(byte_at).collect();
+        assert_eq!(buf.as_slice(), expected.as_slice());
+    }
+
+    #[test]
+    fn a_read_straddling_into_a_gap_faults_at_the_regions_end_with_the_remainder() {
+        let bytes = fixture_bytes();
+        let memory = fixture(&bytes);
+        let mut buf = [0u8; 16];
+        assert_unmapped(memory.read(0x1_2000 - 8, &mut buf), 0x1_2000, 8);
+        // And from a gap into a region: the first byte is already missing.
+        assert_unmapped(memory.read(C - 8, &mut buf), C - 8, 16);
+    }
+
+    #[test]
+    fn every_address_near_every_boundary_is_answered_as_a_linear_scan_answers_it() {
+        // Many regions of varied size and gap, so the lookup's structure has
+        // depth; every address within 2 bytes of every boundary, visited in
+        // an order that jumps between far regions so no last-hit memory can
+        // carry an answer from one lookup to the next.
+        let mut layout = Vec::new();
+        let mut address = 0x1000u64;
+        for i in 0..300u64 {
+            let size = 1 + (i * 37) % 0x300;
+            layout.push((address, size as usize));
+            address += size + [0, 1, 0x40, 0][i as usize % 4];
+        }
+        let bytes: Vec<Vec<u8>> = layout
+            .iter()
+            .map(|&(start, size)| (0..size).map(|k| (start as usize + k) as u8).collect())
+            .collect();
+        let memory = MinidumpMemory::from_sorted_regions(
+            layout
+                .iter()
+                .zip(&bytes)
+                .map(|(&(address, _), data)| MemoryRegionRef {
+                    address,
+                    data,
+                    permissions: Permission::READ,
+                })
+                .collect(),
+        );
+        let scan = |address: u64| {
+            layout
+                .iter()
+                .find(|&&(start, size)| start <= address && address < start + size as u64)
+                .map(|&(start, _)| start)
+        };
+        let mut probes: Vec<u64> = layout
+            .iter()
+            .flat_map(|&(start, size)| {
+                let end = start + size as u64;
+                [
+                    start.saturating_sub(2),
+                    start.saturating_sub(1),
+                    start,
+                    start + 1,
+                    end - 1,
+                    end,
+                    end + 1,
+                ]
+            })
+            .collect();
+        // Far-apart order: alternate from both ends.
+        let mut order = Vec::with_capacity(probes.len());
+        while !probes.is_empty() {
+            order.push(probes.remove(0));
+            if let Some(last) = probes.pop() {
+                order.push(last);
+            }
+        }
+        for address in order {
+            assert_eq!(
+                memory.find_region(address).map(|r| r.address),
+                scan(address),
+                "find_region({address:#x})"
+            );
+            let mut buf = [0u8; 1];
+            assert_eq!(
+                memory.read(address, &mut buf).is_ok(),
+                scan(address).is_some(),
+                "read({address:#x})"
+            );
+            if scan(address).is_some() {
+                assert_eq!(
+                    buf[0], address as u8,
+                    "read({address:#x}) came from the wrong region"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn protect_is_seen_by_the_next_lookup_whatever_was_looked_up_before() {
+        let bytes = fixture_bytes();
+        let mut memory = fixture(&bytes);
+        let mut buf = [0u8; 4];
+        memory.read(C, &mut buf).expect("readable before");
+        memory.read(A, &mut buf).expect("readable before");
+        memory
+            .protect(C, 0x1000, Permission::NONE)
+            .expect("C is captured");
+        // C was looked up, then A; C's next lookup must see NONE either way.
+        assert!(matches!(
+            memory.read(C, &mut buf),
+            Err(EmulatorError::PermissionDenied { address: C, .. })
+        ));
+        memory.read(A, &mut buf).expect("A is untouched");
+        assert!(matches!(
+            memory.read(C + 0x1000, &mut buf),
+            Err(EmulatorError::PermissionDenied { .. })
+        ));
+        // A protect that reaches no region is the whole request, as a write.
+        assert!(matches!(
+            memory.protect(0x1_2000, 0x2000, Permission::READ),
+            Err(EmulatorError::UnmappedMemory {
+                address: 0x1_2000,
+                size: 0x2000,
+                kind: AccessKind::Write
+            })
+        ));
+        // One spanning A and B re-protects both.
+        memory
+            .protect(B - 1, 2, Permission::NONE)
+            .expect("A and B are captured");
+        assert!(memory.read(A, &mut buf).is_err() && memory.read(B, &mut buf).is_err());
+    }
 
     /// `Permission` is a `bitflags` type without `PartialEq`, so tests compare
     /// the raw bits rather than the flag sets.
