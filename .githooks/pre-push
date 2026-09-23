@@ -30,7 +30,7 @@ cd "$root" || exit 1
 
 if ! command -v cargo >/dev/null 2>&1; then
     echo "pre-push: cargo is not on PATH, so the gate cannot run." >&2
-    echo "pre-push: install the pinned toolchain, or push with --no-verify if" >&2
+    echo "pre-push: install the toolchain (rust-toolchain.toml: stable), or push with --no-verify if" >&2
     echo "pre-push: you mean to skip the gate on purpose." >&2
     exit 1
 fi
