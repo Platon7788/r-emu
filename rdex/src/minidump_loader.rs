@@ -550,8 +550,8 @@ impl<'a> MinidumpLoader<'a> {
 
         // The memory list is a core stream, so it may refuse. Two captured
         // ranges holding one address is a dump that describes one byte two
-        // ways, and every reader here — `MinidumpMemory`'s region hint and its
-        // tree search, `memory_regions` below keyed by base — assumes it does
+        // ways, and every reader here — `MinidumpMemory`'s binary search over its
+        // sorted regions, `memory_regions` below keyed by base — assumes it does
         // not happen. `MinidumpMemory::new` stays infallible by leaving such a
         // range out and recording it; this is the one place that can say no
         // instead, before any view is built. Same rule VectRE's `vect-image`

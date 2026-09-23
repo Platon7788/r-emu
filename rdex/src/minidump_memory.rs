@@ -19,21 +19,12 @@ use remu64::{
     AccessKind, EmulatorError, Permission, Result,
     memory::{MemoryRegionMut, MemoryRegionRef, MemoryTrait},
 };
-use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-
-/// "No hint yet" for [`MinidumpMemory::last_hit`], the same choice `remu64`'s
-/// own `NO_REGION` makes. `new` does not refuse a descriptor based at
-/// `u64::MAX`, so the sentinel *can* collide with a real key; the collision
-/// costs a hint, never an answer — that one region is simply never hinted and
-/// every lookup of it goes through the tree.
-const NO_REGION: u64 = u64::MAX;
 
 /// `MinidumpMemory` must stay `Send + Sync`: `rdex::process_trait::VmMemory`
 /// is `Arc<dyn MemoryTrait + Send + Sync>`, and this is the type behind it
-/// for a dump. A `RefCell` or `Cell` in the region hint — which is exactly
-/// what the hint used to be — would silently make `create_memory` fail to
+/// for a dump. A `RefCell` or `Cell` in a lookup cache — which is exactly what
+/// the region hint once was — would silently make `create_memory` fail to
 /// type-check for a dump. This refuses to compile the day that happens.
 const fn assert_send_sync<T: Send + Sync>() {}
 const _: () = assert_send_sync::<MinidumpMemory<'static>>();
@@ -147,40 +138,40 @@ fn translate_protection(protection: u32) -> Option<Permission> {
 /// the dump's own bytes stay as the file recorded them.
 // MinidumpMemoryRegion holds a slice directly from the mmap'd minidump
 pub struct MinidumpMemory<'a> {
-    regions: BTreeMap<u64, MemoryRegionRef<'a>>,
-    /// Start address of the region the last successful `find_region` hit, or
-    /// [`NO_REGION`] before the first one — the one-slot hint `OwnedMemory`
-    /// and `CowMemory` in `remu64` carry, copied here for the same reasons.
+    /// Every captured range, ascending by address, non-overlapping, none
+    /// empty — the order [`new`](Self::new) builds them in. `starts[i]` is
+    /// `regions[i].address`, kept beside it so the binary search in
+    /// `find_region` walks a dense array of eight-byte keys rather than
+    /// thirty-two-byte regions.
     ///
-    /// This is only ever a *key* into `regions`, never a copy of what the key
-    /// held: on every use it is re-fetched from the live tree with `get` and
-    /// the region that comes back is `contains`-checked before it is believed.
-    /// So nothing resets it on mutation, and nothing needs to. The region
-    /// *set* of a dump view never changes (`map`/`unmap` refuse, nothing
-    /// splits), and the one mutation there is — `protect` editing a region's
-    /// permissions in place — is seen through the key on the next lookup,
-    /// because what the key reaches is the tree's entry and not a snapshot of
-    /// it. The previous design memoised a by-value clone of the region,
-    /// permissions and all, so `protect` had to remember to clear it or a
-    /// re-protected page read back as a no-op. A key cannot go stale that way.
+    /// A sorted vector and a binary search, **no last-hit hint** (task R5,
+    /// VectRE's request R5, measured 2026-09-23 in
+    /// `benches/region_lookup.rs`, figures in `benches/region_lookup.recorded`).
+    /// This used to be a `BTreeMap` behind a one-slot `AtomicU64` hint, the one
+    /// `OwnedMemory` and `CowMemory` carry. The measurement found three things
+    /// against it for a dump: on random reads the hint misses almost always and
+    /// then costs a tree `get` and a store on top of the search; the store is
+    /// to one cache line every reader of a shared `VmMemory` writes, so reads
+    /// from several threads slowed each other several-fold where the hintless
+    /// lookups did not; and on the hint's best case — reads walking forward
+    /// through one region, a disassembler's shape — the hintless lookups
+    /// measured the same. A dump view is read-only after `new`, so nothing
+    /// here needs a tree's cheap insertion either.
     ///
-    /// Like the tree search under it, the hint is only right if regions
-    /// never overlap: with two regions holding one address, "the hinted region
-    /// contains it" and "the region starting nearest below it" can name
-    /// different regions, and the answer would depend on what was looked up
-    /// last. `OwnedMemory` gets that from `map` refusing an overlap; a dump's
-    /// memory list promises nothing, so [`new`](Self::new) establishes it by
-    /// construction — a range that starts inside a kept range is left out and
-    /// recorded in [`overlapping_regions`](Self::overlapping_regions) — and
+    /// The search is only right if regions never overlap: with two regions
+    /// holding one address, "the region starting nearest below it" need not be
+    /// the one that holds it. `OwnedMemory` gets that from `map` refusing an
+    /// overlap; a dump's memory list promises nothing, so [`new`](Self::new)
+    /// establishes it by construction — a range that starts inside a kept
+    /// range is left out and recorded in
+    /// [`overlapping_regions`](Self::overlapping_regions) — and
     /// `MinidumpLoader::from_handle` enforces it loudly, refusing a dump whose
     /// captured ranges overlap before any view of it is built.
     ///
-    /// `AtomicU64`/`Relaxed` rather than `Cell` or `RefCell` so that
-    /// `MinidumpMemory` is `Sync`, which `VmMemory` now requires of it — see
-    /// the `const` assertion at the top of the file. Relaxed is enough because
-    /// the value is a hint, not a source of truth: a stale read costs a tree
-    /// scan, never a wrong answer.
-    last_hit: AtomicU64,
+    /// Nothing in a lookup writes to `self`, so any number of threads read one
+    /// view without touching a shared cache line.
+    regions: Vec<MemoryRegionRef<'a>>,
+    starts: Vec<u64>,
     /// True when the dump carried no `MemoryInfoListStream` at all, so every
     /// region's protection is a guess. See
     /// [`protections_are_synthetic`](Self::protections_are_synthetic).
@@ -232,7 +223,7 @@ impl<'a> MinidumpMemory<'a> {
     /// breaking change. Whoever adds it has to look at every caller and decide
     /// what the failure means there, which is the point.
     pub fn new(dump: &'a MmapMinidump) -> Self {
-        let mut regions = BTreeMap::new();
+        let mut regions = Vec::new();
         let mut guessed_regions = Vec::new();
         let mut overlapping_regions = Vec::new();
 
@@ -262,10 +253,9 @@ impl<'a> MinidumpMemory<'a> {
                 let size = bytes.len();
 
                 // The region set must be overlap-free for `find_region` to
-                // answer the same way through its hint and through the tree
-                // (see `last_hit`). A range that starts inside the one kept
-                // before it is *left out whole* rather than truncated:
-                // truncation would keep a tail the writer described together
+                // name the region that holds an address (see `regions`). A
+                // range that starts inside the one kept before it is *left
+                // out whole* rather than truncated: truncation would keep a tail the writer described together
                 // with a head it did not, a region the dump never held, and
                 // which bytes were "right" for the overlap is not knowable
                 // here. Left out is recorded, so nothing is silent — and a
@@ -313,13 +303,15 @@ impl<'a> MinidumpMemory<'a> {
                     permissions,
                 };
 
-                regions.insert(base_address, region);
+                // Ascending, because `captured` was sorted and every range
+                // kept starts at or after the end of the one before it.
+                regions.push(region);
             }
         }
 
         MinidumpMemory {
+            starts: regions.iter().map(|region| region.address).collect(),
             regions,
-            last_hit: AtomicU64::new(NO_REGION),
             protections_synthetic,
             guessed_regions,
             overlapping_regions,
@@ -400,7 +392,7 @@ impl<'a> MinidumpMemory<'a> {
         //   `&[(u64, usize)]` tied to `&self`, and their elements are integers
         //   regardless.
         // - `region_count()`, `protections_are_synthetic()` return scalars.
-        // - `last_hit` is private, and `_dump` has no accessor.
+        // - `starts` is private and holds integers; `_dump` has no accessor.
         //
         // Anything added to this type that returns `'a` in its output must
         // either shorten to `&self` or be `pub(crate)`.
@@ -435,11 +427,8 @@ impl<'a> MinidumpMemory<'a> {
             "a test's regions must be what `new` would build"
         );
         MinidumpMemory {
-            regions: regions
-                .into_iter()
-                .map(|region| (region.address, region))
-                .collect(),
-            last_hit: AtomicU64::new(NO_REGION),
+            starts: regions.iter().map(|region| region.address).collect(),
+            regions,
             protections_synthetic: true,
             guessed_regions: Vec::new(),
             overlapping_regions: Vec::new(),
@@ -506,7 +495,7 @@ impl<'a> MinidumpMemory<'a> {
     /// those bytes live in — had dropped. `MemoryRegionRef` is covariant in its
     /// lifetime, so shortening it costs nothing.
     pub fn regions(&self) -> impl Iterator<Item = &MemoryRegionRef<'_>> {
-        self.regions.values()
+        self.regions.iter()
     }
 
     /// How many captured ranges this dump held — a scalar, so it escapes the
@@ -527,30 +516,21 @@ impl<'a> MinidumpMemory<'a> {
     /// [`regions`](Self::regions) about handing out `'a`-tied data.
     pub fn memory_ranges(&self) -> Vec<(u64, u64)> {
         self.regions
-            .values()
+            .iter()
             .map(|region| (region.start(), region.end()))
             .collect()
     }
 }
 
 impl<'a> MemoryTrait for MinidumpMemory<'a> {
+    /// One binary search over the region starts: O(log n), no allocation, and
+    /// no write to `self` (see `regions` for what the hint it replaced cost).
     fn find_region(&self, addr: u64) -> Option<MemoryRegionRef<'_>> {
-        let hint = self.last_hit.load(Relaxed);
-        if hint != NO_REGION
-            && let Some(region) = self.regions.get(&hint)
-            && region.contains(addr)
-        {
-            return Some(region.clone());
-        }
-
-        // Hint miss: the tree search, and the hit becomes the next hint. A
-        // miss is not remembered — there is no key to remember it by.
-        let (start, region) = self.regions.range(..=addr).next_back()?;
-        if !region.contains(addr) {
-            return None;
-        }
-        self.last_hit.store(*start, Relaxed);
-        Some(region.clone())
+        // How many regions start at or below `addr`; the last of them is the
+        // only one that can hold it, because regions do not overlap.
+        let index = self.starts.partition_point(|&start| start <= addr);
+        let region = &self.regions[index.checked_sub(1)?];
+        region.contains(addr).then(|| region.clone())
     }
 
     fn find_region_mut(&mut self, _addr: u64) -> Option<MemoryRegionMut<'_>> {
@@ -590,22 +570,22 @@ impl<'a> MemoryTrait for MinidumpMemory<'a> {
     /// as an [`AccessKind::Write`], that being the kind that describes
     /// modifying the mapping.
     ///
-    /// The `find_region` hint needs no invalidation here: it is a key into
-    /// `self.regions`, and the edit below is made to the entry that key
-    /// reaches, so the next lookup through it sees the new permissions. (The
-    /// hint used to be a by-value clone of the region, and this method had to
-    /// clear it or a re-protected page read back as a no-op; see `last_hit`.)
+    /// Nothing caches a region, so a re-protected one is seen by the very next
+    /// lookup. (A by-value clone of the last region hit once lived here and
+    /// had to be cleared by this method, or a re-protected page read back as
+    /// a no-op; the key-only hint that followed it is gone too — see
+    /// `regions`.)
     fn protect(&mut self, addr: u64, size: usize, perms: Permission) -> Result<()> {
         let end = addr + size as u64;
 
-        let mut regions_to_update = Vec::new();
-        for (&start, region) in &self.regions {
-            if addr < region.end() && region.start() < end {
-                regions_to_update.push(start);
-            }
-        }
+        // The regions overlapping `[addr, end)` are a contiguous run of the
+        // sorted list: the first whose end is past `addr`, up to the last
+        // that starts before `end`. Regions are disjoint and ascending, so
+        // their ends ascend too and both bounds are one binary search each.
+        let first = self.regions.partition_point(|region| region.end() <= addr);
+        let past = self.starts.partition_point(|&start| start < end);
 
-        if regions_to_update.is_empty() {
+        if first >= past {
             return Err(EmulatorError::UnmappedMemory {
                 address: addr,
                 size,
@@ -613,10 +593,8 @@ impl<'a> MemoryTrait for MinidumpMemory<'a> {
             });
         }
 
-        for start in regions_to_update {
-            if let Some(region) = self.regions.get_mut(&start) {
-                region.permissions = perms;
-            }
+        for region in &mut self.regions[first..past] {
+            region.permissions = perms;
         }
 
         Ok(())
