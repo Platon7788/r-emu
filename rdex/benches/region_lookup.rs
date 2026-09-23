@@ -25,9 +25,12 @@
 //!   regions. A copy because the shipped type can only be one of the two in a
 //!   single build; the run checks that it answers every read exactly as the
 //!   shipped type does before it times anything.
-//! - `shipped` — `rdex::MinidumpMemory` as it is in this tree.
-//! - `btree, no hint` and `sorted vec` — the two candidate shapes the
-//!   measurement had to choose between, kept so the choice stays visible.
+//! - `shipped` — `rdex::MinidumpMemory` as it is in this tree: since task R5
+//!   a sorted vector of regions and a binary search, with no hint.
+//! - `btree, no hint` — the old tree with the hint taken out, kept so the
+//!   record separates what the hint cost from what the tree cost. (The first
+//!   measurement also carried a bench-local `sorted vec` shape; it became the
+//!   shipped lookup and was removed as a duplicate of `shipped`.)
 //!
 //! Each over three paths: the memory read directly; `CowMemory<VmMemory>` over
 //! it with an empty overlay (VectRE's path, `VmMemory` being
@@ -252,12 +255,6 @@ struct BTreeNoHint {
     regions: BTreeMap<u64, MemoryRegionRef<'static>>,
 }
 
-/// A sorted vector and a binary search, no hint.
-struct SortedVec {
-    starts: Vec<u64>,
-    regions: Vec<MemoryRegionRef<'static>>,
-}
-
 impl MemoryTrait for Before {
     fn find_region(&self, addr: u64) -> Option<MemoryRegionRef<'_>> {
         let hint = self.last_hit.load(Ordering::Relaxed);
@@ -294,29 +291,6 @@ impl MemoryTrait for Before {
 impl MemoryTrait for BTreeNoHint {
     fn find_region(&self, addr: u64) -> Option<MemoryRegionRef<'_>> {
         let (_, region) = self.regions.range(..=addr).next_back()?;
-        region.contains(addr).then(|| region.clone())
-    }
-    fn find_region_mut(&mut self, _addr: u64) -> Option<MemoryRegionMut<'_>> {
-        None
-    }
-    fn permissions(&self, addr: u64) -> Result<Permission> {
-        permissions_of(self, addr)
-    }
-    fn map(&mut self, _: u64, _: usize, _: Permission) -> Result<()> {
-        refuse()
-    }
-    fn unmap(&mut self, _: u64, _: usize) -> Result<()> {
-        refuse()
-    }
-    fn protect(&mut self, _: u64, _: usize, _: Permission) -> Result<()> {
-        refuse()
-    }
-}
-
-impl MemoryTrait for SortedVec {
-    fn find_region(&self, addr: u64) -> Option<MemoryRegionRef<'_>> {
-        let index = self.starts.partition_point(|&start| start <= addr);
-        let region = &self.regions[index.checked_sub(1)?];
         region.contains(addr).then(|| region.clone())
     }
     fn find_region_mut(&mut self, _addr: u64) -> Option<MemoryRegionMut<'_>> {
@@ -513,18 +487,12 @@ fn main() {
                 }),
                 &dirty,
             ),
-            paths("shipped", Arc::new(ShippedRef(shipped)), &dirty),
+            // Its own view, owned by the `Arc` as `create_memory` owns one,
+            // so it stands behind `VmMemory` exactly as `before` does.
+            paths("shipped", Arc::new(MinidumpMemory::new(dump)), &dirty),
             paths(
                 "btree, no hint",
                 Arc::new(BTreeNoHint { regions: tree }),
-                &dirty,
-            ),
-            paths(
-                "sorted vec",
-                Arc::new(SortedVec {
-                    starts: all.iter().map(|region| region.address).collect(),
-                    regions: all,
-                }),
                 &dirty,
             ),
         ];
@@ -616,33 +584,5 @@ fn main() {
             }
         }
         let _ = std::fs::remove_file(&path);
-    }
-}
-
-/// `&'static MinidumpMemory` as an owned `MemoryTrait` value, so it can stand
-/// behind a `VmMemory` like the other shapes.
-struct ShippedRef(&'static MinidumpMemory<'static>);
-
-impl MemoryTrait for ShippedRef {
-    fn find_region(&self, addr: u64) -> Option<MemoryRegionRef<'_>> {
-        self.0.find_region(addr)
-    }
-    fn find_region_mut(&mut self, _addr: u64) -> Option<MemoryRegionMut<'_>> {
-        None
-    }
-    fn permissions(&self, addr: u64) -> Result<Permission> {
-        self.0.permissions(addr)
-    }
-    fn read(&self, addr: u64, buf: &mut [u8]) -> Result<()> {
-        self.0.read(addr, buf)
-    }
-    fn map(&mut self, _: u64, _: usize, _: Permission) -> Result<()> {
-        refuse()
-    }
-    fn unmap(&mut self, _: u64, _: usize) -> Result<()> {
-        refuse()
-    }
-    fn protect(&mut self, _: u64, _: usize, _: Permission) -> Result<()> {
-        refuse()
     }
 }
