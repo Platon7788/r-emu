@@ -289,10 +289,14 @@ const PE_TABLE: [Row; 16] = [
                 "tests/pe_imports_memory_host_oracle.rs",
                 "a_host_bound_descriptor_without_a_lookup_table_is_noted_and_its_range_rebuilds",
             ),
+            oracle(
+                "tests/pe_imports_memory_host_oracle.rs",
+                "the_core_reads_what_objects_import_reader_reads_on_every_system_image",
+            ),
         ],
         refusal: None,
         status: Status::Compared,
-        note: "presence counted by RVA (data_directory_rva): Windows ignores this directory's size; the oracle stands behind read_pe_imports, which since wave 6 task 11 (2026-09-22) is also the symbolizer's and type recovery's only import reader (the symbolizer's private parse_import_table, bounded by nothing, is gone — GW-1; type recovery's own walk, which counted no ordinal slot and cut the chain at 4,096 descriptors in silence, is gone — fix round 1, I4) and holds the chain to MAX_IMPORT_DESCRIPTORS and the directory's slots to MAX_IAT_SLOTS, each refused by name. Since task R2 (2026-09-23) it is one core with read_pe_imports_from_memory, which reads a dumped module's descriptors: the second oracle holds it to read_pe_imports on the file for every System32 module of a full dump of the test process (21 modules, 8,222 imports equal, the loader's bind notwithstanding), and the third a host-bound fixture with no lookup table, which memory notes rather than names and whose noted range rebuild_imports_from_memory resolves to GetProcAddress's answers",
+        note: "presence counted by RVA (data_directory_rva): Windows ignores this directory's size; the oracle stands behind read_pe_imports, which since wave 6 task 11 (2026-09-22) is also the symbolizer's and type recovery's only import reader (the symbolizer's private parse_import_table, bounded by nothing, is gone — GW-1; type recovery's own walk, which counted no ordinal slot and cut the chain at 4,096 descriptors in silence, is gone — fix round 1, I4) and holds the chain to MAX_IMPORT_DESCRIPTORS and the directory's slots to MAX_IAT_SLOTS, each refused by name. Since task R2 (2026-09-23) it is one core with read_pe_imports_from_memory, which reads a dumped module's descriptors: the second oracle holds it to read_pe_imports on the file for every System32 module of a full dump of the test process (21 modules, 8,222 imports equal, the loader's bind notwithstanding), and the third a host-bound fixture with no lookup table, which memory notes rather than names and whose noted range rebuild_imports_from_memory resolves to GetProcAddress's answers. Fix round 1 (2026-09-24): the fourth holds the core to object 0.40's import reader, which it replaced, over every System32 and SysWOW64 image both read (6,066 images, 865,848 imports and 134,374 delay-load imports equal, every declared class 0)",
     },
     Row {
         id: 2,
@@ -518,6 +522,10 @@ const PE_TABLE: [Row; 16] = [
             oracle(
                 "tests/pe_imports_memory_host_oracle.rs",
                 "every_system32_module_of_a_full_dump_reads_the_imports_its_file_declares",
+            ),
+            oracle(
+                "tests/pe_imports_memory_host_oracle.rs",
+                "the_core_reads_what_objects_import_reader_reads_on_every_system_image",
             ),
         ],
         refusal: None,
