@@ -20,7 +20,18 @@ iced-x86 = "1.21"
 # Binary-only dependencies
 rdex = { version = "0.1.0", path = "../rdex" }
 clap = { version = "4.6", features = ["derive"] }
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# The defaults minus `ansi`: the log goes to a file and `main.rs` already sets
+# `.with_ansi(false)`, so `nu-ansi-term` was compiled for nothing.
+# `tracing-log` stays: `.init()` installs the `LogTracer` that carries
+# `notify`'s `log` records into `remu64-tui.log`, and without it they vanish
+# silently (task DEPS, 2026-09-23).
+tracing-subscriber = { version = "0.3", default-features = false, features = [
+    "std",
+    "fmt",
+    "smallvec",
+    "tracing-log",
+    "env-filter",
+] }
 serde = { version = "1.0", features = ["derive"] }
 toml = "1.1"
 notify-debouncer-full = "0.7.0"
