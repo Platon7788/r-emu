@@ -12,7 +12,12 @@ minidump = "0.27"
 anyhow = "1.0"
 memmap2 = "0.9"
 iced-x86 = "1.21"
-clap = { version = "4.6", features = ["derive"] }
+# The `rdex` command-line binary (`src/main.rs`) and the `handler_trace`
+# example parse their arguments with this, and nothing in the library does.
+# It is therefore optional, behind the `cli` feature (default on): a consumer
+# of the library that sets `default-features = false` does not compile clap's
+# fifteen crates for a binary it never builds (task DEPS, 2026-09-23).
+clap = { version = "4.6", features = ["derive"], optional = true }
 colored = "3.1"
 # PDB symbolication, and both halves of this line are deliberate — see P5.6.
 #
@@ -87,8 +92,14 @@ serde = { version = "1.0.229", features = ["derive"], optional = true }
 #
 # `pe_symbolizer` still resolves exports and imports without it; what goes away is
 # reading a `.pdb` beside the module. The symbolizer says so at the call site.
-default = ["pdb-symbols", "parallel"]
+default = ["pdb-symbols", "parallel", "cli"]
 pdb-symbols = ["dep:pdb"]
+# Task DEPS (2026-09-23): the `rdex` binary and the `handler_trace` example,
+# which are the only users of `clap`. On by default, so `cargo run -p rdex` and
+# `cargo clippy --workspace --all-targets` still build and lint `src/main.rs`.
+# The publishable shape (`--no-default-features --features serde`, the gate's
+# `clippy-no-pdb` step) leaves it off and has no clap in its graph.
+cli = ["dep:clap"]
 # Wave 6 (D4): rayon fan-out in the section and module sweeps. On by default
 # because a sweep over a 300 MiB dump is the common case; `--no-default-features`
 # (or `default-features = false, features = ["pdb-symbols"]`) gives the
@@ -131,6 +142,18 @@ criterion = { version = "0.8.2", default-features = false, features = [
 # in the lock through criterion; the latest stable on crates.io the day it
 # was added (`cargo search serde_json`, 2026-09-19: 1.0.151).
 serde_json = "1.0.151"
+
+# The two targets that need `clap` (see the `cli` feature). Without the
+# feature Cargo skips them rather than failing to compile them.
+[[bin]]
+name = "rdex"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[[example]]
+name = "handler_trace"
+path = "examples/handler_trace/main.rs"
+required-features = ["cli"]
 
 # Wave 6 (D4): the reader benchmarks. Criterion needs `harness = false`;
 # `benches/readers.recorded` beside it carries the dated absolutes and says in
