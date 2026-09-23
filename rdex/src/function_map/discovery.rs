@@ -120,6 +120,81 @@ fn near_target(image: &PeImage, instruction: &Instruction) -> Option<u32> {
 }
 
 // ===========================================================================
+// x64: where a `.pdata` primary's code actually begins
+// ===========================================================================
+
+/// `int3` — the byte a linker writes between functions so that a stray branch
+/// traps. It is the one filler form that cannot be a function's first
+/// instruction in compiled code.
+const INT3: u8 = 0xCC;
+
+/// Where the code of a primary `RUNTIME_FUNCTION` begins — see
+/// [`pdata_start`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PdataStart {
+    /// `BeginAddress` is not `int3`: it is the start, as read.
+    AtBegin,
+    /// `BeginAddress` is `filler` bytes of `int3`, and the first byte of the
+    /// entry that is not is `start`.
+    AfterFiller {
+        /// The first non-`int3` byte of the entry.
+        start: u32,
+        /// How many `int3` bytes `BeginAddress` began with.
+        filler: u32,
+    },
+    /// Every byte of `begin..end` is `int3`: the entry holds no instruction,
+    /// so there is nothing to move the start to.
+    AllFiller,
+}
+
+/// Where the code of the primary `RUNTIME_FUNCTION` `begin..end` begins
+/// (wave 6 task PAD, defect D1 of task 11d).
+///
+/// `BeginAddress` itself, unless the byte there is `0xcc`. `0xcc` is `int3`:
+/// it traps, and a compiler does not open a function with it, so a
+/// `BeginAddress` that lands on one is not an instruction boundary — the
+/// linker named the filler run in front of the function rather than the
+/// function. The start is then the first byte of the entry that is not
+/// `0xcc`, and the extent stays exactly what the table holds.
+///
+/// **The rule reaches `int3` and no further.** `0x90`, `66 90` and the
+/// `0f 1f` multi-byte NOPs are filler too, but they are also legal first
+/// instructions, and MSVC's `/hotpatch` puts one at the top of a function on
+/// purpose so that a jump may later replace it. Measured over the FuncPEval
+/// corpus (Chromium x64 and x86, 68 MSVC ByteWeight x64 images): **no**
+/// `.pdata` primary anywhere in it begins at a NOP, and **46** ground-truth
+/// function starts do — so a rule that skipped NOP filler would have nothing
+/// to gain and 46 correct starts to lose.
+///
+/// The scan is bounded by `end`, which is the table's own: an entry that is
+/// `int3` from end to end names no instruction and keeps its address
+/// ([`PdataStart::AllFiller`]; Chromium x64 has one, `0x091411bc..0x091411c4`).
+pub(super) fn pdata_start(image: &PeImage, begin: u32, end: u32) -> PdataStart {
+    let bytes = image.image();
+    if bytes.get(begin as usize) != Some(&INT3) {
+        return PdataStart::AtBegin;
+    }
+    let mut at = begin;
+    while at < end {
+        match bytes.get(at as usize) {
+            Some(&INT3) => at = match at.checked_add(1) {
+                Some(next) => next,
+                None => return PdataStart::AllFiller,
+            },
+            Some(_) => {
+                return PdataStart::AfterFiller {
+                    start: at,
+                    filler: at - begin,
+                };
+            }
+            // Past the image: the entry describes bytes that are not there.
+            None => return PdataStart::AllFiller,
+        }
+    }
+    PdataStart::AllFiller
+}
+
+// ===========================================================================
 // x64: the direct calls inside `.pdata`'s extents
 // ===========================================================================
 

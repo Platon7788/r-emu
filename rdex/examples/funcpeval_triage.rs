@@ -645,6 +645,156 @@ fn parse_args() -> Result<Args, String> {
     })
 }
 
+/// How many `0xcc` bytes `rva` begins with, bounded at one page: the longest
+/// inter-function filler run a linker emits is an alignment's worth, and a
+/// bound keeps a whole `int3` section from being walked byte by byte.
+fn int3_run(bytes: &[u8], rva: u32) -> usize {
+    let mut n = 0usize;
+    while n < 0x1000 && bytes.get(rva as usize + n).is_some_and(|b| *b == 0xcc) {
+        n += 1;
+    }
+    n
+}
+
+/// Whether the first instruction at `rva` is a `nop` in any of its encodings
+/// (`90`, `66 90`, `0f 1f /0` and the longer forms MSVC and clang-cl emit).
+fn begins_with_nop(bytes: &[u8], bitness: u32, base: u64, rva: u32) -> bool {
+    let at = rva as usize;
+    let Some(window) = bytes.get(at..(at + 16).min(bytes.len())) else {
+        return false;
+    };
+    if window.is_empty() {
+        return false;
+    }
+    let mut decoder = Decoder::with_ip(
+        bitness,
+        window,
+        base.wrapping_add(u64::from(rva)),
+        DecoderOptions::NONE,
+    );
+    let inst = decoder.decode();
+    !inst.is_invalid() && inst.mnemonic() == Mnemonic::Nop
+}
+
+/// What a `.pdata` `BeginAddress` and a ground-truth function start actually
+/// begin with — the measurement behind task PAD's rule, and the one that says
+/// how far that rule may reach.
+///
+/// The three filler forms a linker emits between functions are counted
+/// separately, because they are not the same kind of thing. `0xcc` (`int3`)
+/// traps: no compiler emits it as a function's *first* instruction, so an
+/// address that begins one is not an instruction boundary. `0x90` and the
+/// multi-byte `0f 1f` NOPs are legal first instructions, and MSVC's
+/// `/hotpatch` puts one at the top of a function on purpose so that a jump
+/// may replace it. The last two rows are therefore the control: they count
+/// the correct starts a rule that skipped *those* fillers would move.
+fn filler_census(
+    bytes: &[u8],
+    bitness: u32,
+    base: u64,
+    primary: &HashMap<u32, (u32, Unwind)>,
+    truth: &Truth,
+) {
+    println!();
+    println!("=== what a .pdata BeginAddress and a ground-truth start begin with ===");
+    let mut int3_begins: Vec<(u32, usize, u32)> = Vec::new();
+    let mut nop_begins = 0usize;
+    let mut nop_begins_in_truth = 0usize;
+    for (&begin, &(end, _)) in primary {
+        let run = int3_run(bytes, begin);
+        if run > 0 {
+            int3_begins.push((begin, run, end));
+        } else if begins_with_nop(bytes, bitness, base, begin) {
+            nop_begins += 1;
+            if truth.starts.contains(&begin) {
+                nop_begins_in_truth += 1;
+            }
+        }
+    }
+    int3_begins.sort_unstable();
+    let in_truth = int3_begins
+        .iter()
+        .filter(|(begin, _, _)| truth.starts.contains(begin))
+        .count();
+    let past_end = int3_begins
+        .iter()
+        .filter(|&&(begin, run, end)| u64::from(begin) + run as u64 >= u64::from(end))
+        .count();
+    println!(
+        "{:>8}  .pdata primaries whose BeginAddress byte is 0xcc (int3 filler)",
+        int3_begins.len()
+    );
+    println!("{in_truth:>8}  ... of them ground-truth function starts");
+    println!(
+        "{past_end:>8}  ... whose int3 run reaches or passes their own EndAddress (no code in the entry at all)"
+    );
+    let mut runs: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut aligned: BTreeMap<u32, usize> = BTreeMap::new();
+    for &(begin, run, _) in &int3_begins {
+        *runs.entry(run).or_default() += 1;
+        let first = begin + run as u32;
+        let align = [16u32, 8, 4, 2, 1]
+            .into_iter()
+            .find(|a| first % a == 0)
+            .unwrap_or(1);
+        *aligned.entry(align).or_default() += 1;
+    }
+    for (run, n) in &runs {
+        println!("{n:>8}  ... with a run of {run} byte(s) before the first other byte");
+    }
+    for (align, n) in aligned.iter().rev() {
+        println!("{n:>8}  ... whose first non-0xcc byte is {align}-byte aligned");
+    }
+    // The outliers by name: the entries whose run is not the common one, and
+    // the entry whose run swallows its own extent. A rule is argued from
+    // these, not from the modal case.
+    let common = runs.iter().max_by_key(|(_, n)| **n).map(|(run, _)| *run);
+    for &(begin, run, end) in &int3_begins {
+        let odd_run = Some(run) != common;
+        let odd_align = (begin + run as u32) % 16 != 0;
+        let no_code = u64::from(begin) + run as u64 >= u64::from(end);
+        if odd_run || odd_align || no_code {
+            let window = bytes
+                .get(begin as usize..(begin as usize + 16).min(bytes.len()))
+                .unwrap_or(&[]);
+            let hex: Vec<String> = window.iter().map(|b| format!("{b:02x}")).collect();
+            println!(
+                "          {begin:#010x}..{end:#010x} run {run}, first other byte {:#010x}: {}",
+                begin + run as u32,
+                hex.join(" ")
+            );
+        }
+    }
+    println!("{nop_begins:>8}  .pdata primaries whose first instruction is a nop (90, 66 90, 0f 1f ...)");
+    println!("{nop_begins_in_truth:>8}  ... of them ground-truth function starts");
+    let truth_int3 = truth
+        .starts
+        .iter()
+        .filter(|rva| int3_run(bytes, **rva) > 0)
+        .count();
+    let truth_nop = truth
+        .starts
+        .iter()
+        .filter(|rva| begins_with_nop(bytes, bitness, base, **rva))
+        .count();
+    println!("{truth_int3:>8}  ground-truth function starts whose first byte is 0xcc");
+    println!("{truth_nop:>8}  ground-truth function starts whose first instruction is a nop");
+    // Named, because these are the correct starts a wider rule would move.
+    for rva in truth.starts.iter().filter(|rva| {
+        int3_run(bytes, **rva) > 0 || begins_with_nop(bytes, bitness, base, **rva)
+    }) {
+        let window = bytes
+            .get(*rva as usize..(*rva as usize + 12).min(bytes.len()))
+            .unwrap_or(&[]);
+        let hex: Vec<String> = window.iter().map(|b| format!("{b:02x}")).collect();
+        println!(
+            "          {rva:#010x} is a ground-truth start, and a .pdata primary: {}; its bytes: {}",
+            primary.contains_key(rva),
+            hex.join(" ")
+        );
+    }
+}
+
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
@@ -721,6 +871,35 @@ fn run() -> Result<(), String> {
         pdata.len(),
         primary.len(),
         fragment.len()
+    );
+    filler_census(bytes, bitness, base, &primary, &truth);
+    // Every entry, once, before the aliases below are added — what the twin
+    // search walks and what the census counted.
+    let primary_entries: Vec<(u32, u32)> = primary.iter().map(|(&b, &(e, _))| (b, e)).collect();
+    // A `BeginAddress` inside the `int3` filler names the same entry as the
+    // first byte of it that is not `0xcc` (task PAD): both addresses are
+    // listed here, so that "the image's own .pdata declares it a function
+    // start" is true of whichever of the two the map reports. Without this
+    // the tool would read the *rule's* move as the entry disappearing, and
+    // 657 addresses would change class for a reason that is the tool's.
+    let mut aliases: Vec<(u32, u32, (u32, Unwind))> = Vec::new();
+    for (&begin, &(end, unwind)) in &primary {
+        let run = int3_run(bytes, begin) as u64;
+        if run > 0 && u64::from(begin) + run < u64::from(end) {
+            aliases.push((begin + run as u32, begin, (end, unwind)));
+        }
+    }
+    let moved_begins = aliases.len();
+    // The alias back to the entry's own `BeginAddress`, which is where its
+    // body starts for the byte-identical-twin search.
+    let mut begin_of: HashMap<u32, u32> = HashMap::new();
+    for (rva, begin, entry) in aliases {
+        begin_of.insert(rva, begin);
+        primary.entry(rva).or_insert(entry);
+    }
+    println!(
+        "{:<11}{moved_begins} primary BeginAddress(es) are int3 filler and are listed here under the first byte of the entry that is not, so that a map which reports either address is read the same way",
+        "filler"
     );
 
     let mut exports: BTreeMap<u32, String> = BTreeMap::new();
@@ -921,7 +1100,7 @@ fn run() -> Result<(), String> {
     // Over every `.pdata` primary, because a twin is only interesting when the
     // other copy is a *named* function, and named functions are in the truth.
     let mut by_body: HashMap<u64, Vec<u32>> = HashMap::new();
-    for (begin, (end, _)) in &primary {
+    for (begin, end) in &primary_entries {
         let (Some(from), Some(to)) = (usize::try_from(*begin).ok(), usize::try_from(*end).ok())
         else {
             continue;
@@ -977,15 +1156,18 @@ fn run() -> Result<(), String> {
             });
         let (twin, twin_in_truth) = match primary.get(&rva) {
             Some((end, _)) => {
-                let from = rva as usize;
+                // The body is the entry's, from its own `BeginAddress` — the
+                // same bytes `by_body` hashed, filler prefix and all.
+                let begin = begin_of.get(&rva).copied().unwrap_or(rva);
+                let from = begin as usize;
                 let to = *end as usize;
                 if to > from && to <= bytes.len() && to - from >= MIN_TWIN_BODY {
                     let others = by_body
                         .get(&body_hash(&bytes[from..to]))
                         .map(Vec::as_slice)
                         .unwrap_or(&[]);
-                    let other = others.iter().copied().find(|o| *o != rva);
-                    let in_truth = others.iter().any(|o| *o != rva && truth.starts.contains(o));
+                    let other = others.iter().copied().find(|o| *o != begin);
+                    let in_truth = others.iter().any(|o| *o != begin && truth.starts.contains(o));
                     (other, in_truth)
                 } else {
                     (None, false)

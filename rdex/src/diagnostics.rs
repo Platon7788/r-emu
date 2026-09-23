@@ -116,6 +116,7 @@
 //! | `PE0113` | `scope-table-refused` | Degraded | a scope table the handler's kind says is there could not be read (the reader's refusal quoted), or the image's `MAX_SCOPE_RECORDS_PER_IMAGE` was spent and the tables after it were not read (wave 6 task 11b) |
 //! | `PE0114` | `function-discovery-summary` | Note | what function discovery added to the map: `call rel32` targets found by the walk of `.pdata`'s extents, code pointers found through base relocations, the pointers each structural rule rejected, and on x86 the unproven call-target candidates (wave 6 task 11b) |
 //! | `PE0115` | `function-discovery-ceiling` | Degraded | a function-discovery ceiling was reached: a walked range longer than `MAX_FUNCTION_DECODE_BYTES` (decoded up to the cap), the image's `MAX_DISCOVERY_DECODE_BYTES_PER_IMAGE` spent (the walks after it not made), or `MAX_FUNCTION_CANDIDATES` candidates held (wave 6 task 11b) |
+//! | `PE0116` | `pdata-begin-in-filler` | Note | a primary `RUNTIME_FUNCTION` whose `BeginAddress` is inside the `int3` filler between functions: the start is the first byte of the entry that is not `0xcc`, the extent stays the one the table holds, and the entry is named with both addresses — or, when the entry is `int3` end to end, with the fact that it holds no instruction (wave 6 task PAD) |
 //!
 //! The table is in code order and the registry is asserted to be in the
 //! same order, so each task's range is appended rather than interleaved:
@@ -665,6 +666,9 @@ pub const SCOPE_TABLE_REFUSED: &str = "PE0113";
 pub const FUNCTION_DISCOVERY_SUMMARY: &str = "PE0114";
 /// `PE0115`.
 pub const FUNCTION_DISCOVERY_CEILING: &str = "PE0115";
+// Wave 6 task PAD, in the block task 11b reserved.
+/// `PE0116`.
+pub const PDATA_BEGIN_IN_FILLER: &str = "PE0116";
 
 /// The `PE0xxx` table, in code order — the module doc's table as data, so a
 /// test can hold the two to each other and a consumer can list what a code
@@ -1077,6 +1081,11 @@ pub const REGISTRY: &[CodeEntry] = &[
         code: FUNCTION_DISCOVERY_CEILING,
         name: "function-discovery-ceiling",
         severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: PDATA_BEGIN_IN_FILLER,
+        name: "pdata-begin-in-filler",
+        severities: &[Severity::Note],
     },
 ];
 

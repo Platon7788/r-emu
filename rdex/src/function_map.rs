@@ -15,7 +15,7 @@
 //!
 //! | evidence | gives | read by |
 //! |---|---|---|
-//! | `.pdata` (x64) | the **extent** `Begin..End` of every function that unwinds, and its chained fragments ([`UNW_FLAG_CHAININFO`], `RUNTIME_FUNCTION_INDIRECT`) joined to their primary | [`read_pe_exception_directory`], [`chain_parent`] |
+//! | `.pdata` (x64) | the **extent** `Begin..End` of every function that unwinds, and its chained fragments ([`UNW_FLAG_CHAININFO`], `RUNTIME_FUNCTION_INDIRECT`) joined to their primary. The **start** is `Begin` unless `Begin` is inside the `int3` filler between functions, when it is the first byte of the entry that is not `0xcc` and the extent is left as read ("A `BeginAddress` in the filler", below) | [`read_pe_exception_directory`], [`chain_parent`], [`discovery::pdata_start`] |
 //! | the entry point, TLS callbacks | starts, named by the header ([`Name::HeaderDerived`], [`Name::TlsCallback`]) | [`PeImage::entry_point_rva`], [`PeImage::tls_callbacks`] |
 //! | Guard CF function table | a start per address-taken function | [`read_guard_table`] |
 //! | SafeSEH table (x86) | starts — the one list x86 has, where there is no `.pdata` | [`read_se_handler_table`] |
@@ -74,6 +74,50 @@
 //! a function a table did not name. The starts discovery adds (below) have
 //! no extent either: a call target is where a function begins, not how long
 //! it is.
+//!
+//! # A `BeginAddress` in the filler (wave 6 task PAD)
+//!
+//! A `.pdata` `BeginAddress` is not guaranteed to be an instruction
+//! boundary. On Chromium x64 **658** primary `RUNTIME_FUNCTION`s name an
+//! address one to eight bytes inside the `int3` run a linker writes between
+//! functions (task 11d, defect D1) — the whole of them in the statically
+//! linked runtime at the tail of `.text`. Taken literally, those are 658
+//! starts a consumer would disassemble as `int3`, and 658 bodies the call
+//! walk never entered, because an `int3` ends a walked path.
+//!
+//! The rule, in [`discovery::pdata_start`]: **the start is the first byte of
+//! the entry that is not `0xcc`; the extent is left exactly as the table
+//! holds it.** Three things follow, and each is the reason for a choice that
+//! was open:
+//!
+//! * **The extent is not narrowed**, so every address that belonged to this
+//!   function before the rule still does — `lookup`, [`FunctionMap::function_at`]
+//!   and [`Function::contains`] answer what they answered, and a stack walk
+//!   or a dump's instruction pointer cannot fall into a hole this crate
+//!   invented. The price is that `extent.start` may be a few bytes below
+//!   [`Function::start`]: the bytes to decode are `start..extent.end`, and
+//!   both numbers are documented on the struct. The same shape already
+//!   existed for a chained fragment placed below its function's start.
+//! * **The entry is not refused where it holds code.** Refusing all 658
+//!   would drop that many real functions — the bytes after the filler are
+//!   prologues and thunk heads — and with them the only record that `.pdata`
+//!   named them. An entry that is `int3` from `Begin` to `End` is the one
+//!   case with no code to keep: it holds no address that could be a
+//!   function's first byte, so it is named in `PE0116` and **not listed**.
+//!   Chromium x64 has one of those and 657 of the other kind.
+//! * **The rule reaches `int3` and no further.** `0x90`, `66 90` and the
+//!   `0f 1f` multi-byte NOPs are filler too, but they are legal *first*
+//!   instructions, and MSVC's `/hotpatch` puts one at the top of a function
+//!   on purpose. Measured over the FuncPEval corpus — Chromium x64 and x86
+//!   and 68 MSVC ByteWeight x64 images — **no** `.pdata` primary in it
+//!   begins at a NOP and **46** ground-truth function starts do. Skipping
+//!   NOP filler would have nothing to gain and 46 correct starts to lose.
+//!
+//! The rule is the `.pdata` primary source's alone. A start another table
+//! names is left where that table put it, because `int3` *can* be a real
+//! function's first byte: Chromium x64 has two ground-truth functions whose
+//! bodies are `cc 0f 0b cc e9 …` and `cc c3`, and neither has a `.pdata`
+//! entry.
 //!
 //! # Discovery (wave 6 task 11b)
 //!
@@ -428,7 +472,11 @@ impl NameSource {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum Evidence {
-    /// A primary `RUNTIME_FUNCTION`: its `Begin` is this start.
+    /// A primary `RUNTIME_FUNCTION` names this function. Its `Begin` is the
+    /// start, except where `Begin` is inside the `int3` filler between
+    /// functions and the start is the first byte of the entry that is not
+    /// `0xcc` (wave 6 task PAD); `begin` here is always the table's own
+    /// number, which is what the unwind codes' offsets are measured from.
     Pdata {
         /// `BeginAddress`.
         begin: u32,
@@ -515,12 +563,22 @@ pub enum FunctionCode {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub struct Function {
-    /// Its first byte, as an RVA.
+    /// Its first byte, as an RVA — the address to disassemble from, and an
+    /// instruction boundary. Where a primary `RUNTIME_FUNCTION`'s
+    /// `BeginAddress` is inside the `int3` filler between functions, this is
+    /// the first byte of the entry that is not `0xcc` rather than
+    /// `BeginAddress` itself (wave 6 task PAD; 658 entries on Chromium x64,
+    /// none anywhere else measured). `BeginAddress` is kept, unchanged, in
+    /// [`Evidence::Pdata`] and in [`extent`](Self::extent).
     pub start: u32,
-    /// `start..end` from its primary `RUNTIME_FUNCTION` — `None` when this
-    /// crate measured no extent (x86; an x64 function without `.pdata`; a
-    /// start a table names inside another function's extent). Never an
-    /// estimate.
+    /// `Begin..End` as the primary `RUNTIME_FUNCTION` holds them — `None`
+    /// when this crate measured no extent (x86; an x64 function without
+    /// `.pdata`; a start a table names inside another function's extent).
+    /// Never an estimate, and never narrowed: where the table's
+    /// `BeginAddress` is inside the `int3` filler, `extent.start` is that
+    /// address and is a few bytes **below** [`start`](Self::start), so that
+    /// every address the entry covers is still answered by this function.
+    /// The bytes to decode are `start..extent.end`.
     pub extent: Option<Range<u32>>,
     /// The chained fragments `.pdata` joins to it (a hot/cold split, a
     /// separated epilogue), in address order. An address inside one is
@@ -881,6 +939,64 @@ pub(crate) fn primaries(
     primary_of
 }
 
+/// The `PE0116` notes for the primaries whose `BeginAddress` is inside the
+/// `int3` filler between functions (wave 6 task PAD). Two notes — the entries
+/// whose start moved, and the entries that hold no instruction at all — each
+/// naming a bounded sample rather than every address, because on Chromium x64
+/// the first kind has 658 members.
+fn pdata_filler_notes(
+    diagnostics: &mut Diagnostics,
+    in_filler: &[(u32, u32, u32)],
+    no_instruction: &[(u32, u32)],
+    kept: usize,
+) {
+    /// How many entries a note spells out before saying how many are left.
+    const NAMED: usize = 8;
+    let and_more = |listed: usize, total: usize| {
+        if total > listed {
+            format!(", and {} more", total - listed)
+        } else {
+            String::new()
+        }
+    };
+    if !in_filler.is_empty() {
+        let sample = in_filler
+            .iter()
+            .take(NAMED)
+            .map(|(begin, start, filler)| {
+                format!("{begin:#x} -> {start:#x} ({filler} byte(s) of int3)")
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        diagnostics.push(Refusal::note(
+            "exception directory",
+            format!(
+                "{} primary RUNTIME_FUNCTION(s) have a BeginAddress inside the int3 filler a linker writes between functions, which is not an instruction boundary: the start is the first byte of the entry that is not 0xcc, and the extent is left exactly as the table holds it, so no address changes which function it belongs to (the unwind codes and any chained fragments are keyed to BeginAddress, which Evidence::Pdata keeps). {sample}{}",
+                in_filler.len(),
+                and_more(NAMED.min(in_filler.len()), in_filler.len())
+            ),
+            diagnostics::PDATA_BEGIN_IN_FILLER,
+        ));
+    }
+    if !no_instruction.is_empty() {
+        let sample = no_instruction
+            .iter()
+            .take(NAMED)
+            .map(|(begin, end)| format!("{begin:#x}..{end:#x}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        diagnostics.push(Refusal::note(
+            "exception directory",
+            format!(
+                "{} primary RUNTIME_FUNCTION(s) are int3 from BeginAddress to EndAddress and so hold no instruction at all: they are named here and not listed as functions, because there is no address in them to call a function's first byte. {kept} of them are listed all the same, being the primary a chained fragment is joined to, so the function's code is in that fragment. {sample}{}",
+                no_instruction.len(),
+                and_more(NAMED.min(no_instruction.len()), no_instruction.len())
+            ),
+            diagnostics::PDATA_BEGIN_IN_FILLER,
+        ));
+    }
+}
+
 impl FunctionMap {
     /// The map of `image`, from its own tables and — when the caller has
     /// run type recovery — its vtables (`types`). Never fails: a table a
@@ -922,16 +1038,56 @@ impl FunctionMap {
             }
         };
         let primary_of = primaries(&table, &memory, base, &mut b.diagnostics, &mut b.work);
-        // begin -> end of every primary; primary begin -> its fragments.
-        let mut extents: BTreeMap<u32, u32> = BTreeMap::new();
+        // Where each primary's code begins: its `BeginAddress`, or the first
+        // byte of the entry that is not `int3` when the linker named the
+        // filler run in front of the function instead (wave 6 task PAD,
+        // task 11d defect D1 — 658 entries on Chromium x64). The extent is
+        // not touched: it is the table's, and moving it would change which
+        // function an address belongs to, which this fix must not do.
+        let mut start_of: Vec<u32> = table.iter().map(|entry| entry.begin).collect();
+        let mut in_filler: Vec<(u32, u32, u32)> = Vec::new();
+        let mut no_instruction: Vec<(u32, u32)> = Vec::new();
+        // A primary that a chained fragment is joined to has code in that
+        // fragment even when its own range holds none, so it is listed
+        // whatever its own bytes are.
+        let mut chained_to = vec![false; table.len()];
+        for index in 0..table.len() {
+            if primary_of[index] != index {
+                chained_to[primary_of[index]] = true;
+            }
+        }
+        let mut names_no_code = vec![false; table.len()];
+        for (index, entry) in table.iter().enumerate() {
+            if primary_of[index] != index {
+                continue;
+            }
+            match discovery::pdata_start(image, entry.begin, entry.end) {
+                discovery::PdataStart::AtBegin => {}
+                discovery::PdataStart::AfterFiller { start, filler } => {
+                    start_of[index] = start;
+                    in_filler.push((entry.begin, start, filler));
+                }
+                discovery::PdataStart::AllFiller => {
+                    no_instruction.push((entry.begin, entry.end));
+                    names_no_code[index] = !chained_to[index];
+                }
+            }
+        }
+        let kept = no_instruction.len() - names_no_code.iter().filter(|x| **x).count();
+        pdata_filler_notes(&mut b.diagnostics, &in_filler, &no_instruction, kept);
+        // start -> the extent `.pdata` holds for it; start -> its fragments.
+        let mut extents: BTreeMap<u32, Range<u32>> = BTreeMap::new();
         let mut fragments: BTreeMap<u32, Vec<Range<u32>>> = BTreeMap::new();
         let mut fragment_begins: BTreeMap<u32, u32> = BTreeMap::new();
         for (index, entry) in table.iter().enumerate() {
-            let primary = table[primary_of[index]];
+            let primary_start = start_of[primary_of[index]];
             if primary_of[index] == index {
-                extents.insert(entry.begin, entry.end);
+                if names_no_code[index] {
+                    continue;
+                }
+                extents.insert(primary_start, entry.begin..entry.end);
                 b.starts
-                    .entry(entry.begin)
+                    .entry(primary_start)
                     .or_default()
                     .push(Evidence::Pdata {
                         begin: entry.begin,
@@ -939,10 +1095,10 @@ impl FunctionMap {
                     });
             } else {
                 fragments
-                    .entry(primary.begin)
+                    .entry(primary_start)
                     .or_default()
                     .push(entry.begin..entry.end);
-                fragment_begins.insert(entry.begin, primary.begin);
+                fragment_begins.insert(entry.begin, primary_start);
             }
         }
         // --- The header: the entry point and the TLS callbacks.
@@ -1208,7 +1364,14 @@ impl FunctionMap {
             .flat_map(|(&primary, list)| list.iter().map(move |f| (f.start, f.end, primary)))
             .collect();
         fragment_index.sort_unstable();
-        let extent_index: Vec<(u32, u32)> = extents.iter().map(|(&b, &e)| (b, e)).collect();
+        // `(the extent's first byte, its end, the function's start)` — the
+        // first two are `.pdata`'s and the third is where the code begins,
+        // which task PAD's rule can put a few filler bytes later.
+        let mut extent_index: Vec<(u32, u32, u32)> = extents
+            .iter()
+            .map(|(&start, extent)| (extent.start, extent.end, start))
+            .collect();
+        extent_index.sort_unstable();
         let starts = std::mem::take(&mut b.starts);
         let mut functions: Vec<Function> = Vec::with_capacity(starts.len());
         let mut joined: Vec<(u32, Vec<Evidence>)> = Vec::new();
@@ -1232,22 +1395,22 @@ impl FunctionMap {
                 joined.push((primary, evidence));
                 continue;
             }
-            let extent = extents.get(&start).map(|&end| start..end);
+            let extent = extents.get(&start).cloned();
             if extent.is_none() {
                 // Inside another function's extent or fragment? Every
                 // comparison the two searches make is counted where it is
                 // made (fix round 2: the count was a formula charged per
                 // start, so a scan put back beside it went unseen).
                 let compared = std::cell::Cell::new(0u64);
-                let at = extent_index.partition_point(|&(begin, _)| {
+                let at = extent_index.partition_point(|&(begin, _, _)| {
                     compared.set(compared.get() + 1);
                     begin < start
                 });
                 let inside = at
                     .checked_sub(1)
                     .map(|i| extent_index[i])
-                    .filter(|&(_, end)| start < end)
-                    .map(|(begin, _)| begin)
+                    .filter(|&(_, end, _)| start < end)
+                    .map(|(_, _, enclosing)| enclosing)
                     .or_else(|| {
                         let at = fragment_index.partition_point(|&(begin, _, _)| {
                             compared.set(compared.get() + 1);
@@ -1822,7 +1985,7 @@ fn image_base_of(file: &[u8]) -> std::result::Result<(u64, bool), ClrMetadataErr
 /// x64 starts go into `b`, the x86 candidates are returned.
 fn discover(
     b: &mut Builder<'_>,
-    extents: &BTreeMap<u32, u32>,
+    extents: &BTreeMap<u32, Range<u32>>,
     fragments: &BTreeMap<u32, Vec<Range<u32>>>,
     mut budget: discovery::Budget,
 ) -> Vec<Candidate> {
@@ -1832,12 +1995,16 @@ fn discover(
     let mut summary: Vec<String> = Vec::new();
     let mut candidates = Vec::new();
     if image.is_64_bit() {
-        // Every primary's ranges: its extent and its fragments, sorted.
+        // Every primary's ranges: its extent and its fragments, sorted. The
+        // walk begins at the function's **start**, not at the extent's first
+        // byte: where task PAD's rule moved the start over `int3` filler,
+        // starting at the extent would decode an `int3`, which ends a path —
+        // the whole body would go unwalked (Chromium x64: 658 functions).
         let functions: Vec<Vec<Range<u32>>> = extents
             .iter()
-            .map(|(&begin, &end)| {
-                let mut ranges: Vec<Range<u32>> = std::iter::once(begin..end).collect();
-                if let Some(list) = fragments.get(&begin) {
+            .map(|(&start, extent)| {
+                let mut ranges: Vec<Range<u32>> = std::iter::once(start..extent.end).collect();
+                if let Some(list) = fragments.get(&start) {
                     ranges.extend(list.iter().cloned());
                 }
                 ranges.retain(|r| r.start < r.end);
@@ -1849,8 +2016,11 @@ fn discover(
         // address strictly inside a range — a fragment's first byte
         // included — is inside a function `.pdata` says begins elsewhere
         // (review C1, M3, M4: a retpoline's and an RSB-fill chain's calls
-        // land there, measured on ntoskrnl — 2,312).
-        let mut ranges: Vec<(u32, u32)> = extents.iter().map(|(&b, &e)| (b, e)).collect();
+        // land there, measured on ntoskrnl — 2,312). The ranges are the
+        // table's own, filler and all, so the rejection covers exactly what
+        // it covered before task PAD; the exempt addresses are the starts.
+        let mut ranges: Vec<(u32, u32)> =
+            extents.values().map(|e| (e.start, e.end)).collect();
         ranges.extend(
             fragments
                 .values()
@@ -2729,6 +2899,190 @@ mod tests {
             ceiling.len() == 1 && ceiling[0].message.contains("MAX_FUNCTION_CANDIDATES (3)"),
             "{}",
             capped.diagnostics()
+        );
+    }
+
+    // --- Wave 6 task PAD: a `.pdata` `BeginAddress` inside the `int3` filler.
+
+    /// An image whose `.pdata` names five ranges, three of which say
+    /// something the bytes do not agree with (task PAD, defect D1):
+    ///
+    /// | RVA | what `.pdata` says | what the bytes are |
+    /// |---|---|---|
+    /// | `0x1000..0x1010` | a function | a prologue: the table is right |
+    /// | `0x1010..0x1030` | a function | four `int3`, then a `call` at `0x1014` |
+    /// | `0x1040..0x1048` | a function | `int3` to the end: no instruction at all |
+    /// | `0x1050..0x1060` | a function | `66 90` — a **nop**, which is a legal first instruction |
+    ///
+    /// Beside them, two starts that are **not** `.pdata` primaries: the
+    /// entry point at `0x1070`, whose first byte is an `int3` and whose body
+    /// is `int3; ret` (Chromium x64 has two real functions of exactly that
+    /// shape), and the leaf at `0x1080` that only the call at `0x1014`
+    /// reaches.
+    fn pdata_naming_filler() -> PeImage {
+        let mut code = vec![0xCCu8; 0x100];
+        // 0x1000: sub rsp, 0x28; ret — the control, a begin the bytes agree with.
+        code[0x00..0x05].copy_from_slice(&[0x48, 0x83, 0xEC, 0x28, 0xC3]);
+        // 0x1014: call 0x1080; ret. 0x1010..0x1014 stays `int3`.
+        let rel = 0x1080i64 - (0x1014i64 + 5);
+        code[0x14] = 0xE8;
+        code[0x15..0x19].copy_from_slice(&(rel as i32).to_le_bytes());
+        code[0x19] = 0xC3;
+        // 0x1040..0x1048 stays `int3` from end to end.
+        // 0x1050: nop; ret.
+        code[0x50..0x53].copy_from_slice(&[0x66, 0x90, 0xC3]);
+        // 0x1070: int3; ret — a whole function, and its first byte is filler.
+        code[0x71] = 0xC3;
+        // 0x1080: the leaf the call reaches.
+        code[0x80] = 0xC3;
+        let mut unwind = vec![0u8; 0x10];
+        unwind[..4].copy_from_slice(&[1, 0, 0, 0]);
+        let pdata = test_image::pdata(&[
+            (0x1000, 0x1010, 0x2000),
+            (0x1010, 0x1030, 0x2000),
+            (0x1040, 0x1048, 0x2000),
+            (0x1050, 0x1060, 0x2000),
+        ]);
+        test_image::build(
+            true,
+            &[
+                (".text", 0x1000, CODE, code),
+                (".xdata", 0x2000, RDATA, unwind),
+                (".pdata", 0x3000, RDATA, pdata.clone()),
+            ],
+            &[(3, 0x3000, pdata.len() as u32)],
+            0x1070,
+        )
+    }
+
+    fn starts_of(map: &FunctionMap) -> Vec<u32> {
+        map.functions().iter().map(|f| f.start).collect()
+    }
+
+    /// Task PAD / T11d defect D1: the start is the first instruction, and the
+    /// extent stays the one `.pdata` was read to hold — so no address changes
+    /// which function it belongs to.
+    #[test]
+    fn a_pdata_begin_inside_int3_filler_starts_at_the_first_instruction() {
+        let image = pdata_naming_filler();
+        let map = FunctionMap::of(&image, None);
+        let starts = starts_of(&map);
+        assert!(
+            !starts.contains(&0x1010),
+            "0x1010 is four int3 bytes, not a function start: {starts:#x?} — {}",
+            map.diagnostics()
+        );
+        let moved = map
+            .functions()
+            .iter()
+            .find(|f| f.start == 0x1014)
+            .unwrap_or_else(|| {
+                panic!(
+                    "the function .pdata names at 0x1010 starts at its first instruction, 0x1014: {starts:#x?}"
+                )
+            });
+        assert_eq!(
+            moved.extent,
+            Some(0x1010..0x1030),
+            "the extent is .pdata's own Begin..End, unchanged by the move"
+        );
+        assert!(
+            moved.evidence.contains(&Evidence::Pdata {
+                begin: 0x1010,
+                end: 0x1030
+            }),
+            "the table's own numbers are kept: {:#x?}",
+            moved.evidence
+        );
+        // Coverage is unchanged: every address the entry covered before the
+        // move is still answered by the same function.
+        for rva in [0x1010u32, 0x1011, 0x1014, 0x102f] {
+            assert_eq!(
+                map.function_containing(rva).map(|f| f.start),
+                Some(0x1014),
+                "the filler byte {rva:#x} is still inside the function .pdata puts there"
+            );
+        }
+        let note = map.diagnostics().by_code(diagnostics::PDATA_BEGIN_IN_FILLER);
+        assert!(
+            note.iter().any(|e| e.message.contains("0x1010")
+                && e.message.contains("0x1014")
+                && e.message.contains("4 byte")),
+            "a note names the entry, the filler run and the instruction it moved to: {}",
+            map.diagnostics()
+        );
+    }
+
+    /// The rule reaches `int3` and stops there. A `nop` — `90`, `66 90`, the
+    /// `0f 1f` forms — is a legal first instruction, and MSVC's `/hotpatch`
+    /// puts one at the top of a function on purpose: measured over the
+    /// FuncPEval corpus, **no** `.pdata` primary begins at one and 46
+    /// ground-truth function starts do, so skipping it would only ever move
+    /// a correct start.
+    #[test]
+    fn a_pdata_begin_at_a_nop_is_left_where_the_table_put_it() {
+        let image = pdata_naming_filler();
+        let map = FunctionMap::of(&image, None);
+        let starts = starts_of(&map);
+        assert!(
+            starts.contains(&0x1050),
+            "0x1050 begins with `66 90`, a nop, which is an instruction: {starts:#x?}"
+        );
+        assert_eq!(
+            map.function_at(0x1050).and_then(|f| f.extent.clone()),
+            Some(0x1050..0x1060)
+        );
+    }
+
+    /// An entry that is `int3` from end to end holds no instruction, so there
+    /// is no address in it that could be a function's first byte: it is named
+    /// rather than listed. (Chromium x64 has one, `0x091411bc..0x091411c4`.)
+    #[test]
+    fn a_pdata_entry_that_is_filler_end_to_end_is_named_and_not_listed() {
+        let image = pdata_naming_filler();
+        let map = FunctionMap::of(&image, None);
+        let starts = starts_of(&map);
+        assert!(
+            !starts.contains(&0x1040),
+            "0x1040..0x1048 is int3 end to end: there is no function there: {starts:#x?}"
+        );
+        assert_eq!(map.function_containing(0x1044).map(|f| f.start), None);
+        let note = map.diagnostics().by_code(diagnostics::PDATA_BEGIN_IN_FILLER);
+        assert!(
+            note.iter()
+                .any(|e| e.message.contains("0x1040") && e.message.contains("no instruction")),
+            "a note says the entry holds no instruction: {}",
+            map.diagnostics()
+        );
+    }
+
+    /// The rule is the `.pdata` primary source's, not the map's. Chromium x64
+    /// has two ground-truth functions whose first byte is an `int3`
+    /// (`cc 0f 0b …` and `cc c3`), and neither has a `.pdata` entry: a start
+    /// another table names is left exactly where that table put it.
+    #[test]
+    fn a_start_no_pdata_entry_names_is_never_moved_off_an_int3() {
+        let image = pdata_naming_filler();
+        let map = FunctionMap::of(&image, None);
+        let starts = starts_of(&map);
+        assert!(
+            starts.contains(&0x1070),
+            "the entry point is `int3; ret` and stays at 0x1070: {starts:#x?}"
+        );
+    }
+
+    /// The second cost of the defect, and the one nothing was watching: the
+    /// call walk starts at each extent's first byte, an `int3` ends a path,
+    /// so the whole body of every one of those functions went unwalked.
+    #[test]
+    fn the_call_walk_reaches_the_body_behind_the_filler() {
+        let image = pdata_naming_filler();
+        let map = FunctionMap::of(&image, None);
+        let starts = starts_of(&map);
+        assert!(
+            starts.contains(&0x1080),
+            "the leaf is reached only by the call at 0x1014, behind four int3 bytes: {starts:#x?} — {}",
+            map.diagnostics()
         );
     }
 
