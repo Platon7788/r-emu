@@ -227,8 +227,14 @@ fn x64_fixture() -> X64Fixture {
         rdata.extend_from_slice(&word.to_le_bytes());
     }
 
-    // `.text`: `int3` everywhere, the thunk at THUNK.
+    // `.text`: `int3` everywhere, a `ret` at each `.pdata` primary, the thunk
+    // at THUNK. The `ret`s are not decoration: a `.pdata` entry that is
+    // filler from end to end holds no code and is not listed (wave 6 task
+    // PAD), so a primary of pure `int3` would not be a function.
     let mut text = vec![0xCC; 0x200];
+    for rva in [F_A, F_B] {
+        text[(rva - TEXT_RVA) as usize] = 0xC3;
+    }
     let disp = (i64::from(iat_slot) - (i64::from(THUNK) + 6)) as i32;
     let at = (THUNK - TEXT_RVA) as usize;
     text[at..at + 2].copy_from_slice(&[0xFF, 0x25]);
