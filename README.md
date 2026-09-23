@@ -107,8 +107,9 @@ calls `memcpy`), and it does so behind a small, hackable, trait-based API.
 ## Architecture
 
 Every box below is a real crate or a real group of modules, and every arrow is a real
-dependency: a `[dependencies]` line between workspace crates, or a `use crate::…` from a module in
-one group to a module in the other. Inside `rdex` the arrows are the principal ones — the module
+dependency (dotted: `cargo` invocations), pointing from the user to what it uses: a
+`[dependencies]` line between workspace crates, or a `use crate::…` from a module in one group to a
+module in the other. Inside `rdex` the arrows are the principal ones — the module
 graph has cycles (`function_map` uses `rtti`, which uses `pe_symbolizer`, which uses
 `function_map`), and drawing every edge would hide the shape. Re-derive it with
 `grep -oE 'crate::[a-z_0-9]+' rdex/src/<module>.rs`. Taken from the tree on 2026-09-23.
@@ -148,7 +149,7 @@ flowchart TB
     COV["remu64-coverage<br/>real-binary sweep"]
     XT["xtask<br/>gate · coverage · funcpeval · mutants · bench"]
 
-    DEC --> ENG
+    ENG --> DEC
     ENG --> EVEX
     ENG --> INSTR
     ENG --> ERR
@@ -168,14 +169,17 @@ flowchart TB
     PROC --> MD
     PROC -->|"VmMemory is an Arc of dyn MemoryTrait"| MEM
     MD --> PEF
+    MD --> PROC
     MD -->|"MinidumpMemory implements"| MEM
     SYM --> FUNC
+    SYM --> PEF
     SYM --> VEND
     FUNC --> PEF
     FUNC --> PROV
     PEF --> PROV
 
     TUI --> ENG
+    TUI --> RUN
     TUI -->|"places the stack"| PROC
     TUI --> MD
     TUI --> SYM
@@ -567,7 +571,7 @@ flowchart LR
 | **The 2×2 deliverable** | 4 of 4 cells load *and* run a function | `██████████` 100% of cells | `cargo test --workspace` (the `*_oracle` binaries) |
 | **PE and minidump structures** | <!-- census:pe_classified -->12<!-- /census --> of <!-- census:pe_directories -->16<!-- /census --> data directories and <!-- census:stream_classified -->18<!-- /census --> of <!-- census:stream_types -->22<!-- /census --> stream types read, compared or refused by name | `██████████` <!-- census:pe_ignored -->0<!-- /census --> directories and <!-- census:stream_ignored -->0<!-- /census --> streams present in real input and ignored | `RDEX_REQUIRE_STRUCTURE_CENSUS=1 cargo test -p rdex --test structure_census -- --nocapture` |
 | **rdex Windows API shims** | <!-- census:api_population -->185<!-- /census --> registered · <!-- census:api_called_unnamed -->0<!-- /census --> called-only-by-a-binary-that-never-names-them · <!-- census:api_never_called -->18<!-- /census --> called by nothing | `█████████░` <!-- census:api_called_pct -->90.3<!-- /census -->% | `RDEX_REQUIRE_API_CENSUS=1 cargo test -p rdex --test api_census` |
-| **Public API documented** | 0 undocumented public items in all four library crates, and in `rdex` built in its publishable shape (`--no-default-features --features serde`); held by `#![warn(missing_docs)]` under the gate's `clippy -D warnings` and `clippy-no-pdb` steps | `██████████` 100% | `cargo rustc -p <crate> --lib -- -W missing_docs` |
+| **Public API documented** | 0 undocumented public items on 2026-09-23 in the project's own four library crates (`remu64`, `rdex`, `remu64-protocol`, `remu64-tui`; not the vendored `msvc-demangler`, which has no `missing_docs` lint), and in `rdex` built in its publishable shape (`--no-default-features --features serde`); held by `#![warn(missing_docs)]` under the gate's `clippy -D warnings` and `clippy-no-pdb` steps | `██████████` 100% | `cargo rustc -p <crate> --lib -- -W missing_docs` |
 | **Real shipped binaries** | 85.8% of distinct x64 encodings execute, 85.5% of x86; 99.84% of all instructions counted — taken 2026-09-07, **not re-measured since** | `████████░░` see note | `cargo xtask coverage` — **a different denominator** |
 | **Function starts vs. PDB ground truth** | FuncPEval, measured 2026-09-23 **before task PAD's filler rule** and not re-measured since: x64 (543,564 starts) precision **0.970**, recall **0.993** · x86 (549,256): precision 0.942, recall 0.347 as starts, plus a 232,663-offer candidate tier at 0.998 precision | `█████████░` see note | `cargo xtask funcpeval --corpus <FuncPEval>` — dated, off-line, **not a gate step**; figures in `rdex/tests/funcpeval.recorded` |
 | **Instruments audited** | probed by injection in tasks 64, 86 and 91 (2026-09-06 to 2026-09-11); **not re-counted since**, and every oracle added after that is unprobed unless its own task says otherwise | not re-measured | `docs/plans/production.md`, "The instruments, probed rather than trusted — 2026-09-11" |
@@ -611,7 +615,9 @@ particular:
   `rdex/tests/funcpeval.recorded` carries the date (2026-09-23), the corpus revision, every figure,
   both definitions, and what the numbers do not say. Those figures predate wave 6 task PAD, which
   moves a `.pdata` begin inside `int3` alignment filler to the first instruction; its own triage
-  run took the "int3 padding" false-start class from 658 to 0 on Chromium x64, but the precision
+  run (`cargo run --release -p rdex --example funcpeval_triage`, 2026-09-23, recorded in
+  `docs/VECTRE-REQUESTS-STATUS.md`) took the "int3 padding" false-start class from 658 to 0 on
+  Chromium x64, but the precision
   and recall above have **not** been re-taken on the tree that carries it.
 - **Everything is measured against one host.** Every oracle's reference is this machine's CPU and
   this machine's Windows, and several argued exemptions rest on that explicitly. "Hardware-verified"

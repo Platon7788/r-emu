@@ -113,7 +113,8 @@ C-тулчейна, без мучений с линковкой. Он реали
 ## Архитектура
 
 Каждый блок ниже — настоящий крейт или настоящая группа модулей, а каждая стрелка — настоящая
-зависимость: строка `[dependencies]` между крейтами воркспейса или `use crate::…` из модуля одной
+зависимость (пунктир — вызовы `cargo`), направленная от того, кто использует, к тому, что
+используется: строка `[dependencies]` между крейтами воркспейса или `use crate::…` из модуля одной
 группы в модуль другой. Внутри `rdex` нарисованы главные стрелки: в графе модулей есть циклы
 (`function_map` использует `rtti`, тот — `pe_symbolizer`, а тот — `function_map`), и все рёбра
 скрыли бы форму. Пересобрать граф можно командой
@@ -154,7 +155,7 @@ flowchart TB
     COV["remu64-coverage<br/>обход реальных бинарей"]
     XT["xtask<br/>gate · coverage · funcpeval · mutants · bench"]
 
-    DEC --> ENG
+    ENG --> DEC
     ENG --> EVEX
     ENG --> INSTR
     ENG --> ERR
@@ -174,14 +175,17 @@ flowchart TB
     PROC --> MD
     PROC -->|"VmMemory — Arc от dyn MemoryTrait"| MEM
     MD --> PEF
+    MD --> PROC
     MD -->|"MinidumpMemory реализует"| MEM
     SYM --> FUNC
+    SYM --> PEF
     SYM --> VEND
     FUNC --> PEF
     FUNC --> PROV
     PEF --> PROV
 
     TUI --> ENG
+    TUI --> RUN
     TUI -->|"размещает стек"| PROC
     TUI --> MD
     TUI --> SYM
@@ -579,7 +583,7 @@ flowchart LR
 | **Результат 2×2** | 4 клетки из 4 загружают **и** запускают функцию | `██████████` 100% клеток | `cargo test --workspace` (бинари `*_oracle`) |
 | **Структуры PE и minidump** | <!-- census:pe_classified -->12<!-- /census --> из <!-- census:pe_directories -->16<!-- /census --> директорий данных и <!-- census:stream_classified -->18<!-- /census --> из <!-- census:stream_types -->22<!-- /census --> типов потоков читаются, сверяются или отвергаются по имени | `██████████` <!-- census:pe_ignored -->0<!-- /census --> директорий и <!-- census:stream_ignored -->0<!-- /census --> потоков есть в реальном вводе и игнорируются | `RDEX_REQUIRE_STRUCTURE_CENSUS=1 cargo test -p rdex --test structure_census -- --nocapture` |
 | **Шимы Windows API в rdex** | <!-- census:api_population -->185<!-- /census --> зарегистрировано · <!-- census:api_called_unnamed -->0<!-- /census --> вызывается только бинарём, который их не называет · <!-- census:api_never_called -->18<!-- /census --> не вызывается ничем | `█████████░` <!-- census:api_called_pct -->90,3<!-- /census -->% | `RDEX_REQUIRE_API_CENSUS=1 cargo test -p rdex --test api_census` |
-| **Публичный API документирован** | 0 недокументированных публичных элементов во всех четырёх библиотечных крейтах и в `rdex` в публикуемой форме (`--no-default-features --features serde`); держится `#![warn(missing_docs)]` под шагами гейта `clippy -D warnings` и `clippy-no-pdb` | `██████████` 100% | `cargo rustc -p <crate> --lib -- -W missing_docs` |
+| **Публичный API документирован** | 0 недокументированных публичных элементов на 2026-09-23 в четырёх собственных библиотечных крейтах проекта (`remu64`, `rdex`, `remu64-protocol`, `remu64-tui`; без вендорённого `msvc-demangler`, у которого нет линта `missing_docs`) и в `rdex` в публикуемой форме (`--no-default-features --features serde`); держится `#![warn(missing_docs)]` под шагами гейта `clippy -D warnings` и `clippy-no-pdb` | `██████████` 100% | `cargo rustc -p <crate> --lib -- -W missing_docs` |
 | **Реальные поставляемые бинари** | 85,8% различных x64-кодировок исполняются, 85,5% x86; 99,84% всех учтённых инструкций — снято 2026-09-07, **с тех пор не перемерялось** | `████████░░` см. примечание | `cargo xtask coverage` — **другой знаменатель** |
 | **Начала функций против PDB** | FuncPEval, измерено 2026-09-23 **до правила о заполнителе из задачи PAD** и с тех пор не перемерялось: x64 (543 564 начала) — precision **0,970**, recall **0,993** · x86 (549 256): precision 0,942, recall 0,347 как начала, плюс ярус кандидатов из 232 663 предложений с precision 0,998 | `█████████░` см. примечание | `cargo xtask funcpeval --corpus <FuncPEval>` — датировано, офлайн, **не шаг гейта**; числа — в `rdex/tests/funcpeval.recorded` |
 | **Инструменты проверены** | проверялись инъекцией в задачах 64, 86 и 91 (с 2026-09-06 по 2026-09-11); **с тех пор не пересчитывались**, и каждый оракул, добавленный позже, не проверен, если его собственная задача не говорит иного | не перемерялось | `docs/plans/production.md`, раздел «The instruments, probed rather than trusted — 2026-09-11» |
@@ -623,7 +627,9 @@ flowchart LR
   `rdex/tests/funcpeval.recorded` несёт дату (2026-09-23), ревизию корпуса, все числа, оба
   определения и то, чего числа не говорят. Эти числа старше задачи PAD волны 6, которая переносит
   начало из `.pdata`, попавшее в выравнивающий заполнитель `int3`, на первую инструкцию; её
-  собственный прогон triage свёл класс ложных начал «int3 padding» на Chromium x64 с 658 к 0, но
+  собственный прогон triage (`cargo run --release -p rdex --example funcpeval_triage`, 2026-09-23,
+  записан в `docs/VECTRE-REQUESTS-STATUS.md`) свёл класс ложных начал «int3 padding» на Chromium
+  x64 с 658 до 0, но
   precision и recall выше на дереве с этим правилом **не** перемерены.
 - **Всё измерено на одном хосте.** Эталон каждого оракула — этот CPU и эта Windows, и несколько
   аргументированных исключений опираются на это прямо. «Проверено железом» здесь означает
