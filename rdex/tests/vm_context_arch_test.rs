@@ -335,12 +335,13 @@ fn jmp_far_32(selector: u16) -> Vec<u8> {
 fn a_32_bit_guest_s_jump_into_64_bit_code_is_refused_by_name() {
     let mut ctx = context_with_code(ProcessArchitecture::X86, &jmp_far_32(0x33), STACK_TOP);
     match ctx.engine.emu_start(CODE_BASE, 0, 0, 1) {
-        Err(remu64::EmulatorError::FarTransferChangesCodeWidth {
-            to_selector: 0x33,
-            to_width: Some(remu64::EngineMode::Mode64),
-            from_width: remu64::EngineMode::Mode32,
-            ..
-        }) => {}
+        Err(remu64::EmulatorError::FarTransferChangesCodeWidth(detail))
+            if (detail.to_selector, detail.to_width, detail.from_width)
+                == (
+                    0x33,
+                    Some(remu64::EngineMode::Mode64),
+                    remu64::EngineMode::Mode32,
+                ) => {}
         other => panic!(
             "jmp 0x33:… from a 32-bit guest must be refused as a switch to 64-bit code, got {other:?}"
         ),
@@ -379,12 +380,9 @@ fn a_64_bit_guest_s_far_return_into_32_bit_code_is_refused_and_to_its_own_cs_run
             assert_eq!(ctx.engine.reg_read(Register::RSP), stack_ptr + 16);
         } else {
             match result {
-                Err(remu64::EmulatorError::FarTransferChangesCodeWidth {
-                    from_selector: 0x33,
-                    to_selector: 0x23,
-                    to_width: Some(remu64::EngineMode::Mode32),
-                    ..
-                }) => {}
+                Err(remu64::EmulatorError::FarTransferChangesCodeWidth(detail))
+                    if (detail.from_selector, detail.to_selector, detail.to_width)
+                        == (0x33, 0x23, Some(remu64::EngineMode::Mode32)) => {}
                 other => panic!(
                     "retfq to 0x23 from a 64-bit guest must be refused as a switch to 32-bit code, got {other:?}"
                 ),

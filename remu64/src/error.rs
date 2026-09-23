@@ -276,23 +276,11 @@ pub enum EmulatorError {
     /// where it starts. Not offered to
     /// [`on_invalid`](crate::hooks::HookManager::on_invalid): nothing a hook
     /// could emulate would change the engine's mode.
-    FarTransferChangesCodeWidth {
-        /// Address of the far transfer.
-        address: u64,
-        /// The instruction, as iced's `Code` name (`Jmp_ptr1632`, `Retfq`, …),
-        /// which carries the operand size the frame was read at.
-        instruction: String,
-        /// The CS selector before the transfer.
-        from_selector: u16,
-        /// The CS selector the transfer would load.
-        to_selector: u16,
-        /// The offset it would continue at.
-        target: u64,
-        /// The code width the engine runs at, which is its mode.
-        from_width: crate::EngineMode,
-        /// What the code-segment model names `to_selector` as, if anything.
-        to_width: Option<crate::EngineMode>,
-    },
+    ///
+    /// The fields are behind a [`Box`] ([`FarTransferDetail`]) so that this
+    /// variant does not set the width of every `Result` the engine returns;
+    /// see the size assertion below the enum for what that is worth.
+    FarTransferChangesCodeWidth(Box<FarTransferDetail>),
     /// A `RETF` popped a CS selector whose requested privilege level is
     /// numerically above the current one (`CPL = CS & 3`): a return to an
     /// outer, less privileged level.
@@ -304,40 +292,83 @@ pub enum EmulatorError {
     /// arises when the embedder put the guest on a CS with RPL below 3. Raised
     /// before anything moves, like
     /// [`FarTransferChangesCodeWidth`](Self::FarTransferChangesCodeWidth).
-    FarReturnToOuterPrivilege {
-        /// Address of the `RETF`.
-        address: u64,
-        /// The instruction, as iced's `Code` name (`Retfd`, `Retfq_imm16`, …).
-        instruction: String,
-        /// The CS selector before the return; its low two bits are the CPL.
-        from_selector: u16,
-        /// The CS selector popped; its low two bits are the outer level.
-        to_selector: u16,
-        /// The offset popped with it.
-        target: u64,
-    },
+    ///
+    /// Boxed for the same reason as its sibling; the fields are
+    /// [`FarReturnDetail`]'s.
+    FarReturnToOuterPrivilege(Box<FarReturnDetail>),
 }
 
-/// **[`EmulatorError`] is 48 bytes, and a change to that is a compile error.**
+/// The fields of [`EmulatorError::FarTransferChangesCodeWidth`], which are
+/// boxed inside it.
+///
+/// They live in a struct rather than in the variant because the variant's
+/// payload would otherwise be the widest in [`EmulatorError`] — 46 bytes —
+/// and so would set the size of every `Result` the per-instruction path
+/// returns, for a refusal that ends the run. Constructing one allocates; that
+/// happens once, on the way out of a run that is over.
+#[derive(Debug)]
+pub struct FarTransferDetail {
+    /// Address of the far transfer.
+    pub address: u64,
+    /// The instruction, as iced's `Code` name (`Jmp_ptr1632`, `Retfq`, …),
+    /// which carries the operand size the frame was read at.
+    pub instruction: String,
+    /// The CS selector before the transfer.
+    pub from_selector: u16,
+    /// The CS selector the transfer would load.
+    pub to_selector: u16,
+    /// The offset it would continue at.
+    pub target: u64,
+    /// The code width the engine runs at, which is its mode.
+    pub from_width: crate::EngineMode,
+    /// What the code-segment model names `to_selector` as, if anything.
+    pub to_width: Option<crate::EngineMode>,
+}
+
+/// The fields of [`EmulatorError::FarReturnToOuterPrivilege`], which are boxed
+/// inside it. Boxed for the reason [`FarTransferDetail`] gives.
+#[derive(Debug)]
+pub struct FarReturnDetail {
+    /// Address of the `RETF`.
+    pub address: u64,
+    /// The instruction, as iced's `Code` name (`Retfd`, `Retfq_imm16`, …).
+    pub instruction: String,
+    /// The CS selector before the return; its low two bits are the CPL.
+    pub from_selector: u16,
+    /// The CS selector popped; its low two bits are the outer level.
+    pub to_selector: u16,
+    /// The offset popped with it.
+    pub target: u64,
+}
+
+/// **[`EmulatorError`] is 32 bytes, and a change to that is a compile error.**
 ///
 /// The number is measured, not added up from the fields: a probe of the form
 /// `const _: [(); 0] = [(); size_of::<EmulatorError>()];` was compiled and the
-/// mismatch it printed is the 48 below (stable 1.98.1, x86-64, 2026-09-23).
-/// The same probe put `Result<u64>` and `Result<()>` at 48 as well — the tag
+/// mismatch it printed is the 32 below (stable 1.98.1, x86-64, 2026-09-23).
+/// The same probe puts `Result<u64>` and `Result<()>` at 32 as well — the tag
 /// of this enum leaves a niche wide enough for `Ok`'s payload, so a `Result`
-/// built from it costs exactly what the error does and not a word more.
+/// built from it costs exactly what the error does and not a word more. Those
+/// two are pinned below, because they are what the engine actually returns.
 ///
 /// Why it is worth a line here at all: this type is the `E` of every `Result`
 /// the per-instruction path returns — `read_operand`'s `Result<u64>`, the
 /// `Result<()>` of every handler — so a variant that widens the enum widens
-/// every one of those returns at once. That happened already and nothing
-/// said so: the two far-transfer variants took it from 32 bytes to these 48.
+/// every one of those returns at once. That happened once already and nothing
+/// said so: the two far-transfer variants took it from 32 bytes to 48 in
+/// `5b26101`. They are boxed now (see [`FarTransferDetail`]), which is what
+/// brought all three numbers back to 32 — measured before and after, in the
+/// commit that did it, not inferred.
 ///
 /// Written as `==` rather than `<=` on purpose. A shrink is as much a change
-/// to the per-instruction path as a growth, and boxing a payload — which is
-/// the next thing anyone will do to this enum — should have to say so in a
-/// reviewed diff rather than pass under a ceiling.
-const _: () = assert!(std::mem::size_of::<EmulatorError>() == 48);
+/// to the per-instruction path as a growth, so the next payload that moves
+/// one of these has to say so in a reviewed diff rather than pass under a
+/// ceiling. What is *not* claimed here is a speed win: whether 32 rather than
+/// 48 costs anything on `hot_loop` is a question only an idle-host
+/// `cargo xtask bench` answers, and it has not been asked yet.
+const _: () = assert!(std::mem::size_of::<EmulatorError>() == 32);
+const _: () = assert!(std::mem::size_of::<Result<u64>>() == 32);
+const _: () = assert!(std::mem::size_of::<Result<()>>() == 32);
 
 /// `16`, `32` or `64`: the bits of a code width, for a message.
 fn code_width_bits(width: crate::EngineMode) -> u32 {
@@ -394,15 +425,16 @@ impl fmt::Display for EmulatorError {
                 write!(f, "Unaligned memory access at address: {:#x}", addr)
             }
             EmulatorError::InternalError(msg) => write!(f, "Internal error: {}", msg),
-            EmulatorError::FarTransferChangesCodeWidth {
-                address,
-                instruction,
-                from_selector,
-                to_selector,
-                target,
-                from_width,
-                to_width,
-            } => {
+            EmulatorError::FarTransferChangesCodeWidth(detail) => {
+                let FarTransferDetail {
+                    address,
+                    instruction,
+                    from_selector,
+                    to_selector,
+                    target,
+                    from_width,
+                    to_width,
+                } = &**detail;
                 let from = code_width_bits(*from_width);
                 write!(
                     f,
@@ -424,18 +456,21 @@ impl fmt::Display for EmulatorError {
                     ),
                 }
             }
-            EmulatorError::FarReturnToOuterPrivilege {
-                address,
-                instruction,
-                from_selector,
-                to_selector,
-                target,
-            } => write!(
-                f,
-                "Far return refused: {instruction} at {address:#x} returns from CS {from_selector:#06x} (privilege level {}) to {to_selector:#06x}:{target:#x} (privilege level {}), a return to an outer privilege level, which also pops the outer SS:ESP; privilege levels are not modelled",
-                from_selector & 3,
-                to_selector & 3
-            ),
+            EmulatorError::FarReturnToOuterPrivilege(detail) => {
+                let FarReturnDetail {
+                    address,
+                    instruction,
+                    from_selector,
+                    to_selector,
+                    target,
+                } = &**detail;
+                write!(
+                    f,
+                    "Far return refused: {instruction} at {address:#x} returns from CS {from_selector:#06x} (privilege level {}) to {to_selector:#06x}:{target:#x} (privilege level {}), a return to an outer privilege level, which also pops the outer SS:ESP; privilege levels are not modelled",
+                    from_selector & 3,
+                    to_selector & 3
+                )
+            }
         }
     }
 }

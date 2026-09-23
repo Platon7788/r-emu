@@ -740,7 +740,31 @@
 
 host: Intel Core i7-11700, 8 cores / 16 threads, 2.50 GHz base, Windows 11 Pro 26200, quiet but not bare (see the preamble)
 measured: 2026-09-18, the commit this file is part of (wave 2 merged on top of 2318f3c), rustc 1.98.1 (48a229cea 2026-09-01)
-engine-digest: a6646effe1337b65 39
+engine-digest: 8a5487f825c3a05b 39
+note: Re-digested on 2026-09-23 (wave 6 task ERRSIZE) with a note, and this
+note: note is the weak form on purpose: the numbers below MAY have moved and
+note: this record does not say they did not. What changed is the width of the
+note: value every fallible engine function returns. `EmulatorError`'s two
+note: far-transfer payloads are behind a `Box` now, and the sizes were
+note: measured on this host before and after, by compiling
+note: `const _: [(); 0] = [(); size_of::<T>()];` and reading the mismatch:
+note: `EmulatorError` 48 -> 32, `Result<u64>` 48 -> 32, `Result<()>` 48 -> 32
+note: (stable 1.98.1, x86-64). All three are pinned in `remu64/src/error.rs`
+note: with `const _: () = assert!(...)`, so the next payload that moves one of
+note: them is a compile error rather than a silence.
+note: That is the per-instruction return path itself, which is why no
+note: argument from what the diff touched is offered here in place of a
+note: measurement: `read_operand` returns `Result<u64>` and every handler
+note: returns `Result<()>`, and whether a 32-byte return slot beats a 48-byte
+note: one on this interpreter is a question about register allocation and
+note: `sret` that only the instrument answers. **The A/B belongs in the
+note: wave's idle-host `cargo xtask bench` run** -- the one FAR, T6b and H2-R
+note: already owe -- taken as two arms in one session, `hot_loop` and
+note: `straight_line` absolutes compared within that session, with `decode`,
+note: `fetch`, `inst_bytes_buf` and `exec_check` as the control. The
+note: absolutes below were NOT re-taken here: the host is running another
+note: lane's build, and a wall-clock figure from a busy machine would be
+note: worse than no figure.
 note: Re-digested on 2026-09-23 by the controller over the MERGED tree of
 note: tasks HYG and H2-R: neither task's own digest describes this tree, so
 note: the value here was taken from the ratchet over the union rather than

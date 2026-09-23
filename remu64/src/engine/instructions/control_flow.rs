@@ -186,13 +186,15 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 )));
             }
             if rpl > cpl {
-                return Err(EmulatorError::FarReturnToOuterPrivilege {
-                    address: inst.ip(),
-                    instruction: format!("{:?}", inst.code()),
-                    from_selector: current,
-                    to_selector: selector,
-                    target,
-                });
+                return Err(EmulatorError::FarReturnToOuterPrivilege(Box::new(
+                    crate::error::FarReturnDetail {
+                        address: inst.ip(),
+                        instruction: format!("{:?}", inst.code()),
+                        from_selector: current,
+                        to_selector: selector,
+                        target,
+                    },
+                )));
             }
         }
 
@@ -203,15 +205,17 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             None => same_segment,
         };
         if !allowed {
-            return Err(EmulatorError::FarTransferChangesCodeWidth {
-                address: inst.ip(),
-                instruction: format!("{:?}", inst.code()),
-                from_selector: current,
-                to_selector: selector,
-                target,
-                from_width,
-                to_width: self.engine.code_segment_width(selector),
-            });
+            return Err(EmulatorError::FarTransferChangesCodeWidth(Box::new(
+                crate::error::FarTransferDetail {
+                    address: inst.ip(),
+                    instruction: format!("{:?}", inst.code()),
+                    from_selector: current,
+                    to_selector: selector,
+                    target,
+                    from_width,
+                    to_width: self.engine.code_segment_width(selector),
+                },
+            )));
         }
 
         // RETF's RPL equals the CPL by now, so `key | cpl` is the popped

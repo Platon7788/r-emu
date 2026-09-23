@@ -667,24 +667,14 @@ struct Refusal {
 
 fn refusal(result: remu64::Result<()>, what: &str) -> Refusal {
     match result {
-        Err(
-            ref err @ EmulatorError::FarTransferChangesCodeWidth {
-                address,
-                ref instruction,
-                from_selector,
-                to_selector,
-                target,
-                from_width,
-                to_width,
-            },
-        ) => Refusal {
-            address,
-            instruction: instruction.clone(),
-            from_selector,
-            to_selector,
-            target,
-            from_width,
-            to_width,
+        Err(ref err @ EmulatorError::FarTransferChangesCodeWidth(ref detail)) => Refusal {
+            address: detail.address,
+            instruction: detail.instruction.clone(),
+            from_selector: detail.from_selector,
+            to_selector: detail.to_selector,
+            target: detail.target,
+            from_width: detail.from_width,
+            to_width: detail.to_width,
             message: err.to_string(),
         },
         other => panic!(
@@ -1116,16 +1106,13 @@ fn a_far_return_to_an_outer_privilege_level_is_refused_by_name() {
 
         let result = try_one(&mut engine, bytes);
         match &result {
-            Err(
-                err @ EmulatorError::FarReturnToOuterPrivilege {
-                    from_selector,
-                    to_selector,
-                    target,
-                    ..
-                },
-            ) => {
-                assert_eq!((*from_selector, *to_selector), (inner, outer), "{mode:?}");
-                assert_eq!(*target, TARGET, "{mode:?}");
+            Err(err @ EmulatorError::FarReturnToOuterPrivilege(detail)) => {
+                assert_eq!(
+                    (detail.from_selector, detail.to_selector),
+                    (inner, outer),
+                    "{mode:?}"
+                );
+                assert_eq!(detail.target, TARGET, "{mode:?}");
                 let message = err.to_string();
                 assert!(message.contains("privilege"), "{message}");
             }

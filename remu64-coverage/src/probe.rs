@@ -168,8 +168,8 @@ pub fn classify(outcome: &Result<(), EmulatorError>, mnemonic_debug: &str) -> Cl
         // is a refused form with the engine's own message — a Heaven's Gate
         // the engine refused must not be counted as one it ran.
         Err(
-            err @ (EmulatorError::FarTransferChangesCodeWidth { .. }
-            | EmulatorError::FarReturnToOuterPrivilege { .. }),
+            err @ (EmulatorError::FarTransferChangesCodeWidth(_)
+            | EmulatorError::FarReturnToOuterPrivilege(_)),
         ) => Class::Executes {
             refused_form: Some(err.to_string()),
         },
@@ -402,22 +402,26 @@ mod tests {
     #[test]
     fn a_refused_far_transfer_reaches_an_arm_but_does_not_run() {
         for outcome in [
-            Err(EmulatorError::FarTransferChangesCodeWidth {
-                address: CODE_ADDR,
-                instruction: "Jmp_ptr1632".to_string(),
-                from_selector: 0x23,
-                to_selector: 0x33,
-                target: 0x1000,
-                from_width: EngineMode::Mode32,
-                to_width: Some(EngineMode::Mode64),
-            }),
-            Err(EmulatorError::FarReturnToOuterPrivilege {
-                address: CODE_ADDR,
-                instruction: "Retfd".to_string(),
-                from_selector: 0x20,
-                to_selector: 0x23,
-                target: 0x1000,
-            }),
+            Err(EmulatorError::FarTransferChangesCodeWidth(Box::new(
+                remu64::FarTransferDetail {
+                    address: CODE_ADDR,
+                    instruction: "Jmp_ptr1632".to_string(),
+                    from_selector: 0x23,
+                    to_selector: 0x33,
+                    target: 0x1000,
+                    from_width: EngineMode::Mode32,
+                    to_width: Some(EngineMode::Mode64),
+                },
+            ))),
+            Err(EmulatorError::FarReturnToOuterPrivilege(Box::new(
+                remu64::FarReturnDetail {
+                    address: CODE_ADDR,
+                    instruction: "Retfd".to_string(),
+                    from_selector: 0x20,
+                    to_selector: 0x23,
+                    target: 0x1000,
+                },
+            ))),
         ] {
             let class = classify(&outcome, "Jmp");
             assert!(class.reaches_arm(), "{class:?}");
