@@ -9,12 +9,28 @@
 //! read/write loop, no handle table, no state, no policy. And they are what a
 //! string-decryption routine calls, which is this crate's own worked example.
 //!
-//! # Chunked, because a guest may ask for a lot
+//! # Chunked at the page, because the memory layer commits at the page
 //!
 //! Nothing here allocates a host buffer the size of the guest's request. A
-//! copy moves [`CHUNK`] bytes at a time, so `memcpy(dst, src, 1 << 30)` costs
-//! one page of host memory rather than a gigabyte, and a fault partway through
-//! is reported at the address that faulted.
+//! copy moves at most [`CHUNK`] bytes at a time, so `memcpy(dst, src, 1 << 30)`
+//! costs one page of host memory rather than a gigabyte, and a fault partway
+//! through is reported at the address that faulted.
+//!
+//! Each *store* also stops at the next page boundary, and that is a correctness
+//! rule rather than a tuning choice. `MemoryTrait::write` is all-or-nothing —
+//! a store that cannot finish must not start — and `CowMemory`, which is what
+//! [`GuestEngine`] writes through, decides that per page. A 4096-byte store at
+//! a guest-chosen, therefore unaligned, address straddles two pages, so a
+//! `memset` that runs off the end of its mapping used to commit **none** of the
+//! chunk containing the boundary: up to 4,095 bytes a real `rep stosb` would
+//! have written were silently not written, and a guest whose handler caught the
+//! fault and read its own buffer saw them missing. Cutting at the page puts
+//! every store inside one region again, which restores the byte semantics and
+//! costs fewer region lookups rather than more — see [`step_to_page_end`].
+//!
+//! The *reads* are not cut: `read` walks regions, transfers what it can and
+//! reports what it could not, so a straddling read is already honest and
+//! splitting it would only cost lookups.
 //!
 //! # Return values, measured
 //!
@@ -138,7 +154,50 @@ use remu64::memory::MemoryTrait;
 use crate::syscall::GuestEngine;
 
 /// How much of a copy or compare crosses the host at once.
-const CHUNK: usize = 0x1000;
+///
+/// One page, and the equality is load-bearing rather than tidy: every *write*
+/// below is cut at the next page boundary, so a chunk can never be larger than
+/// a page and this buffer can never be too small for one. The assertion under
+/// it is what keeps the two numbers together if either moves.
+const CHUNK: usize = PAGE as usize;
+
+/// The granule the memory layer commits in, and therefore the granule these
+/// helpers write in.
+///
+/// [`GuestEngine`] is `Engine<CowMemory<VmMemory>>` at the default page size,
+/// and `CowMemory::write` refuses or commits **a whole store** — its
+/// preparation walk is per page, so a store that stays inside one page is
+/// served by one overlay region and cannot be half-refused. Cutting at this
+/// boundary is therefore what makes "the bytes before the fault land" true
+/// again; see [`step_to_page_end`].
+const PAGE: u64 = remu64::DEFAULT_PAGE_SIZE;
+
+const _: () = assert!(
+    CHUNK as u64 == PAGE,
+    "the copy buffer has to hold a whole page, because that is the largest chunk the splitters emit"
+);
+
+/// The largest step starting at `address` that stays inside one page, capped at
+/// the `remaining` bytes.
+///
+/// Never zero for a non-zero `remaining`: `address` is at most `PAGE - 1` bytes
+/// into its page, so the distance to the next boundary is at least one.
+fn step_to_page_end(address: u64, remaining: u64) -> usize {
+    let to_page_end = PAGE - (address & (PAGE - 1));
+    remaining.min(to_page_end) as usize
+}
+
+/// The largest step *ending* at `end` (exclusive) that stays inside one page,
+/// capped at the `remaining` bytes — the backward twin of
+/// [`step_to_page_end`].
+///
+/// `end` is the exclusive end of the bytes still to copy, so `end - 1` is the
+/// last byte this step will write and the page it lives in is the one the step
+/// must not leave.
+fn step_from_page_start(end: u64, remaining: u64) -> usize {
+    let page_start = (end - 1) & !(PAGE - 1);
+    remaining.min(end - page_start) as usize
+}
 
 /// `EINVAL`, the `errno_t` `memcpy_s` returns for a null pointer.
 pub const EINVAL: u64 = 22;
@@ -148,11 +207,16 @@ pub const EINVAL: u64 = 22;
 pub const ERANGE: u64 = 34;
 
 /// Fill `count` bytes at `destination` with `value`.
+///
+/// Each store stops at the next page boundary, so a fill that runs off the end
+/// of a mapping writes every byte below the boundary and then faults — which is
+/// what `rep stosb` does, and what this stopped doing when
+/// [`MemoryTrait::write`] became all-or-nothing.
 pub fn fill(engine: &mut GuestEngine, destination: u64, value: u8, count: u64) -> Result<()> {
     let block = [value; CHUNK];
     let mut done = 0u64;
     while done < count {
-        let step = (count - done).min(CHUNK as u64) as usize;
+        let step = step_to_page_end(destination + done, count - done);
         engine.memory.write(destination + done, &block[..step])?;
         done += step as u64;
     }
@@ -160,6 +224,11 @@ pub fn fill(engine: &mut GuestEngine, destination: u64, value: u8, count: u64) -
 }
 
 /// Copy `count` bytes from `source` to `destination`, low addresses first.
+///
+/// The step is cut at the **destination's** next page boundary, for the reason
+/// [`fill`] gives: the read walks regions and reports what it could not fetch
+/// without pretending to have fetched it, while the write is the side that
+/// commits or refuses as a whole.
 pub fn copy_forward(
     engine: &mut GuestEngine,
     destination: u64,
@@ -169,7 +238,7 @@ pub fn copy_forward(
     let mut block = [0u8; CHUNK];
     let mut done = 0u64;
     while done < count {
-        let step = (count - done).min(CHUNK as u64) as usize;
+        let step = step_to_page_end(destination + done, count - done);
         engine.memory.read(source + done, &mut block[..step])?;
         engine.memory.write(destination + done, &block[..step])?;
         done += step as u64;
@@ -178,6 +247,10 @@ pub fn copy_forward(
 }
 
 /// Copy `count` bytes from `source` to `destination`, high addresses first.
+///
+/// Cut at the destination's page boundaries like [`copy_forward`], but from the
+/// top down: the boundary this direction meets last is the *low* one, and the
+/// bytes above it have to land before it is reached.
 fn copy_backward(
     engine: &mut GuestEngine,
     destination: u64,
@@ -187,9 +260,8 @@ fn copy_backward(
     let mut block = [0u8; CHUNK];
     let mut left = count;
     while left > 0 {
-        let step = left.min(CHUNK as u64);
-        left -= step;
-        let step = step as usize;
+        let step = step_from_page_start(destination + left, left);
+        left -= step as u64;
         engine.memory.read(source + left, &mut block[..step])?;
         engine.memory.write(destination + left, &block[..step])?;
     }
@@ -853,6 +925,149 @@ pub fn memchr(call: &mut ApiCall<'_>) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use remu64::memory::{CowMemory, OwnedMemory, Permission};
+    use remu64::{Engine, EngineMode};
+    use std::sync::Arc;
+
+    use crate::process_trait::VmMemory;
+
+    /// An engine whose *base* holds exactly the regions described, so a copy
+    /// that runs past one of them faults where a dump's would.
+    ///
+    /// The regions go in the base rather than the overlay on purpose: that is
+    /// the shape `rdex` actually runs in, and it is what makes
+    /// [`CowMemory`]'s per-page rule — not [`OwnedMemory`]'s per-region one —
+    /// the rule these helpers meet.
+    fn engine_with(regions: &[(u64, usize, Permission)]) -> GuestEngine {
+        let mut backing = OwnedMemory::new();
+        for (address, size, permissions) in regions {
+            backing
+                .map(*address, *size, *permissions)
+                .expect("the fixture's regions are page-aligned and do not overlap");
+        }
+        let backing: VmMemory = Arc::new(backing);
+        Engine::new_memory(EngineMode::Mode64, CowMemory::new(backing))
+    }
+
+    /// Every byte of `[base, base + expected.len())`, named when one of them
+    /// is not what the call claims to have left there.
+    fn assert_bytes(engine: &GuestEngine, base: u64, expected: &[u8], what: &str) {
+        let mut seen = vec![0u8; expected.len()];
+        engine
+            .memory
+            .read(base, &mut seen)
+            .expect("the fixture's own mapping is readable");
+        let Some(index) = (0..expected.len()).find(|index| seen[*index] != expected[*index]) else {
+            return;
+        };
+        let wrong = (index..expected.len())
+            .filter(|index| seen[*index] != expected[*index])
+            .count();
+        panic!(
+            "{what}: {:#x} holds {:#04x} where the call left {:#04x}, and {} of the {} bytes in the mapping disagree — a chunk that straddled the boundary was refused whole and the bytes before the boundary never landed",
+            base + index as u64,
+            seen[index],
+            expected[index],
+            wrong,
+            expected.len()
+        );
+    }
+
+    /// Where the straddling cases put their mapping: clear of everything else,
+    /// two pages long, with nothing mapped after it.
+    const CLIFF: u64 = 0x2_0000;
+
+    #[test]
+    fn a_fill_that_runs_off_the_end_of_its_mapping_writes_every_byte_below_the_boundary() {
+        let mut engine = engine_with(&[(CLIFF, 0x2000, Permission::READ | Permission::WRITE)]);
+
+        // A `rep stosb` from CLIFF+0x10 fills up to CLIFF+0x2000 and faults on
+        // the first byte past it. The offset is deliberately *not* page
+        // aligned: that is the address a guest hands `memset`.
+        let error = fill(&mut engine, CLIFF + 0x10, 0xAB, 0x2100)
+            .expect_err("the fill runs 0x110 bytes past the end of the mapping");
+        assert!(
+            format!("{error}").contains(&format!("{:#x}", CLIFF + 0x2000)),
+            "the fault names the first unmapped byte, not the start of a chunk: {error}"
+        );
+
+        let mut expected = vec![0u8; 0x2000];
+        expected[0x10..].fill(0xAB);
+        assert_bytes(
+            &engine,
+            CLIFF,
+            &expected,
+            "memset off the end of its mapping",
+        );
+    }
+
+    #[test]
+    fn a_forward_copy_that_runs_off_the_end_writes_every_byte_below_the_boundary() {
+        const SOURCE: u64 = 0x1_0000;
+        let mut engine = engine_with(&[
+            (SOURCE, 0x3000, Permission::READ | Permission::WRITE),
+            (CLIFF, 0x2000, Permission::READ | Permission::WRITE),
+        ]);
+        let seed: Vec<u8> = (0..0x3000).map(|index| (index % 251) as u8).collect();
+        engine.memory.write(SOURCE, &seed).unwrap();
+
+        let error = copy_forward(&mut engine, CLIFF + 0x10, SOURCE, 0x2100)
+            .expect_err("the copy runs 0x110 bytes past the end of the destination");
+        assert!(
+            format!("{error}").contains(&format!("{:#x}", CLIFF + 0x2000)),
+            "the fault names the first unmapped byte: {error}"
+        );
+
+        let mut expected = vec![0u8; 0x2000];
+        expected[0x10..].copy_from_slice(&seed[..0x1FF0]);
+        assert_bytes(
+            &engine,
+            CLIFF,
+            &expected,
+            "memcpy off the end of its mapping",
+        );
+    }
+
+    #[test]
+    fn a_backward_copy_that_runs_into_a_read_only_page_writes_every_byte_above_it() {
+        // `memmove` copies high addresses first when the windows overlap
+        // upwards, so the boundary it meets last is the *low* one. A
+        // read-only page under a writable one puts that boundary where the
+        // source is still readable, which is the only layout in which the
+        // backward direction can reach it at all.
+        const LOW: u64 = 0x3_0000;
+        let seed: Vec<u8> = (0..0x4000).map(|index| (index % 241) as u8).collect();
+        // Seeded and then protected in the base, because the low page is not
+        // writable through the overlay either once it is read-only.
+        let mut backing = OwnedMemory::new();
+        backing
+            .map(LOW, 0x4000, Permission::READ | Permission::WRITE)
+            .unwrap();
+        backing.write(LOW, &seed).unwrap();
+        backing.protect(LOW, 0x1000, Permission::READ).unwrap();
+        let backing: VmMemory = Arc::new(backing);
+        let mut engine = Engine::new_memory(EngineMode::Mode64, CowMemory::new(backing));
+
+        let source = LOW + 0x080;
+        let destination = LOW + 0x100;
+        let error = copy_overlapping(&mut engine, destination, source, 0x2000)
+            .expect_err("the low 0xF00 bytes of the destination are not writable");
+        assert!(
+            format!("{error}").contains(&format!("{:#x}", LOW + 0x100)),
+            "the fault names the lowest byte the copy could not write: {error}"
+        );
+
+        // Everything from the first writable byte upwards is the source
+        // window shifted by 0x80; below it the read-only page is untouched.
+        let mut expected = seed.clone();
+        expected[0x1000..0x2100].copy_from_slice(&seed[0x0F80..0x2080]);
+        assert_bytes(
+            &engine,
+            LOW,
+            &expected[..0x2100],
+            "memmove into a read-only page",
+        );
+    }
 
     #[test]
     fn the_fold_is_ascii_only_and_downward() {

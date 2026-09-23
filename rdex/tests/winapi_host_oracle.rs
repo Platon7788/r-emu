@@ -5807,6 +5807,150 @@ mod oracle {
         assert_eq!(guest_bytes(&executor, BUFFER_A, 64), host);
     }
 
+    /// The whole `PROTECT` window, named when one byte of it is not what the
+    /// host left in its own copy.
+    ///
+    /// `assert_eq!` on two 8,192-byte vectors prints both of them and says
+    /// nothing about *where* they parted; the address and the count are the
+    /// two facts that distinguish "the splitter dropped a chunk" from "the
+    /// copy went the wrong way round".
+    fn agree_with_host(executor: &FunctionExecutor<'_>, host: &[u8], what: &str) {
+        let guest = guest_bytes(executor, PROTECT, host.len());
+        let Some(index) = (0..host.len()).find(|index| guest[*index] != host[*index]) else {
+            return;
+        };
+        let wrong = (index..host.len())
+            .filter(|index| guest[*index] != host[*index])
+            .count();
+        panic!(
+            "{what}: the guest's {:#x} holds {:#04x} where the host's CRT left {:#04x}, and {} of the {} bytes in the window disagree",
+            PROTECT + index as u64,
+            guest[index],
+            host[index],
+            wrong,
+            host.len()
+        );
+    }
+
+    /// The `PROTECT` window is two pages, and every buffer below is placed so
+    /// that it crosses the boundary between them.
+    ///
+    /// The host has no page boundary to cross — it is one heap buffer — which
+    /// is exactly what makes it the reference: whatever `rdex` does about the
+    /// seam, the bytes either side of it must be the ones a flat `memset` left.
+    #[test]
+    fn the_crt_block_moves_every_byte_of_a_buffer_that_crosses_a_guest_page_boundary() {
+        const WINDOW: usize = 0x2000;
+        // Offsets inside the window. The boundary is at 0x1000, and the
+        // source and destination of each copy are given different distances
+        // from it so that a split taken on the wrong pointer's phase shows up.
+        const CROSSING: usize = 0x0F00;
+        const LOW: usize = 0x0080;
+
+        let seed: Vec<u8> = (0..WINDOW).map(|index| (index % 251) as u8).collect();
+        let mut executor = executor();
+
+        let reseed = |executor: &mut FunctionExecutor<'_>| {
+            executor
+                .vm_context
+                .engine
+                .memory
+                .write(PROTECT, &seed)
+                .unwrap();
+        };
+
+        // memset, 0x1000 bytes starting 0x100 below the boundary.
+        let mut host = seed.clone();
+        // SAFETY: the window is 0x2000 bytes and this writes [0xF00, 0x1F00).
+        unsafe { crt::memset(host.as_mut_ptr().add(CROSSING).cast(), 0xAB, 0x1000) };
+        reseed(&mut executor);
+        let returned = call_api(
+            &mut executor,
+            "memset",
+            vec![
+                ArgumentType::Pointer(PROTECT + CROSSING as u64),
+                ArgumentType::Integer(0xAB),
+                ArgumentType::Integer(0x1000),
+            ],
+        )
+        .unwrap();
+        assert_eq!(returned, PROTECT + CROSSING as u64);
+        agree_with_host(&executor, &host, "memset across a page boundary");
+
+        // memcpy from a source in the low page to a destination that straddles
+        // the boundary; the two windows are disjoint.
+        let mut host = seed.clone();
+        // SAFETY: [0x80, 0xE80) and [0xF00, 0x1D00) are disjoint and inside
+        // the window.
+        unsafe {
+            crt::memcpy(
+                host.as_mut_ptr().add(CROSSING).cast(),
+                host.as_ptr().add(LOW).cast(),
+                0x0E00,
+            )
+        };
+        reseed(&mut executor);
+        call_api(
+            &mut executor,
+            "memcpy",
+            vec![
+                ArgumentType::Pointer(PROTECT + CROSSING as u64),
+                ArgumentType::Pointer(PROTECT + LOW as u64),
+                ArgumentType::Integer(0x0E00),
+            ],
+        )
+        .unwrap();
+        agree_with_host(&executor, &host, "memcpy across a page boundary");
+
+        // memmove upwards across the boundary — the direction that copies
+        // high addresses first, so the boundary is met from above.
+        let mut host = seed.clone();
+        // SAFETY: both windows are inside the buffer and memmove is defined
+        // for overlap.
+        unsafe {
+            crt::memmove(
+                host.as_mut_ptr().add(CROSSING + 0x80).cast(),
+                host.as_ptr().add(CROSSING).cast(),
+                0x1000,
+            )
+        };
+        reseed(&mut executor);
+        call_api(
+            &mut executor,
+            "memmove",
+            vec![
+                ArgumentType::Pointer(PROTECT + (CROSSING + 0x80) as u64),
+                ArgumentType::Pointer(PROTECT + CROSSING as u64),
+                ArgumentType::Integer(0x1000),
+            ],
+        )
+        .unwrap();
+        agree_with_host(&executor, &host, "memmove upwards across a page boundary");
+
+        // memmove downwards, which copies low addresses first.
+        let mut host = seed.clone();
+        // SAFETY: as above.
+        unsafe {
+            crt::memmove(
+                host.as_mut_ptr().add(CROSSING - 0x80).cast(),
+                host.as_ptr().add(CROSSING).cast(),
+                0x1000,
+            )
+        };
+        reseed(&mut executor);
+        call_api(
+            &mut executor,
+            "memmove",
+            vec![
+                ArgumentType::Pointer(PROTECT + (CROSSING - 0x80) as u64),
+                ArgumentType::Pointer(PROTECT + CROSSING as u64),
+                ArgumentType::Integer(0x1000),
+            ],
+        )
+        .unwrap();
+        agree_with_host(&executor, &host, "memmove downwards across a page boundary");
+    }
+
     #[test]
     fn memcmp_and_wcscmp_normalise_the_way_this_hosts_ucrt_does() {
         // The C standard permits any sign-correct value; this UCRT returns
