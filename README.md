@@ -519,7 +519,7 @@ flowchart LR
 | **Real shipped binaries** | 85.8% of distinct x64 encodings execute, 85.5% of x86; 99.84% of all instructions counted | `████████░░` see note | `cargo xtask coverage` — **a different denominator** |
 | **Instruments audited** | 95 of 129 probed by injection | `███████░░░` 73.6% | `.superpowers/sdd/production/task-64-report.md` §7 |
 | **Mutation coverage** | 8 of 8 files in scope measured · 2615 mutants · 426 survivors, every one named and argued; 31 of the engine's 39 files are outside the scope and priced | `██████████` 100% of scope (8 of 39 files) | `cargo xtask mutants --recheck` |
-| **Hand-written checks** | <!-- census:handwritten_unchecked -->1892<!-- /census --> of <!-- census:handwritten_population -->2264<!-- /census --> oracle-uncovered rows are run by no hand-written test (<!-- census:handwritten_binaries -->123<!-- /census --> binaries, <!-- census:handwritten_encodings -->1140<!-- /census --> encodings) | `██░░░░░░░░` <!-- census:handwritten_checked_pct -->16.4<!-- /census -->% | the census command above |
+| **Hand-written checks** | <!-- census:handwritten_unchecked -->1892<!-- /census --> of <!-- census:handwritten_population -->2264<!-- /census --> oracle-uncovered rows are run by no hand-written test (<!-- census:handwritten_binaries -->123<!-- /census --> binaries, <!-- census:handwritten_encodings -->1142<!-- /census --> encodings) | `██░░░░░░░░` <!-- census:handwritten_checked_pct -->16.4<!-- /census -->% | the census command above |
 
 **Read the last three rows as the honest ones.** The first five say what has been proven; these
 say what has not been *asked*. Every number in a census row — the ISA rows, the structures row, the

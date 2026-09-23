@@ -597,7 +597,89 @@ pub trait MemoryTrait<const PS: u64 = DEFAULT_PAGE_SIZE> {
     /// bytes were still wanted from there, and always reports
     /// [`AccessKind::Write`]. As with [`MemoryTrait::read`], that pair is what
     /// reaches a fault hook unchanged.
+    ///
+    /// # A guest store is all-or-nothing
+    ///
+    /// A store that runs off the end of a mapping commits **none** of itself,
+    /// which is what the hardware does and is not what this walk used to do.
+    /// It wrote region by region and kept whatever fit, so a four-byte store
+    /// two bytes below a guard page left those two bytes changed and then
+    /// reported the fault. Measured on this host through the differential
+    /// oracle's fault net (wave 6 task H2-R, review finding F1): a
+    /// `rep movsw` whose element straddles the boundary leaves the bytes below
+    /// it **untouched** on silicon, and remu64 had overwritten them. A guest
+    /// that handles the fault and reads its own buffer — exactly rdex's shape,
+    /// a VEH running on a page fault — could see bytes no processor would have
+    /// written there.
+    ///
+    /// The cost is paid only by a store that spans more than one region: the
+    /// first lookup answers the common case, and only a straddling access
+    /// walks the extent twice, once to check it and once to commit it.
+    /// [`MemoryTrait::write_code`] keeps the opposite contract on purpose —
+    /// it is the *host's* door and its doc says so.
     fn write(&mut self, addr: u64, data: &[u8]) -> Result<()> {
+        // A write of nothing succeeds anywhere, including at an address
+        // nothing is mapped at. That is what the walk this replaced did — its
+        // `while offset < data.len()` never ran — and it is the same answer
+        // `read` gives an empty buffer. Stated rather than inherited, because
+        // the single-region path below looks up the region *before* it looks
+        // at the length and would otherwise refuse.
+        if data.is_empty() {
+            return Ok(());
+        }
+
+        // The whole store inside one region, which is nearly every store: one
+        // lookup, one copy, and no second walk.
+        {
+            let region = self
+                .find_region_mut(addr)
+                .ok_or(EmulatorError::UnmappedMemory {
+                    address: addr,
+                    size: data.len(),
+                    kind: AccessKind::Write,
+                })?;
+            if !region.permissions.contains(Permission::WRITE) {
+                return Err(EmulatorError::PermissionDenied {
+                    address: addr,
+                    size: data.len(),
+                    kind: AccessKind::Write,
+                });
+            }
+            let region_offset = region.offset(addr);
+            if region.size() - region_offset >= data.len() {
+                region.data[region_offset..region_offset + data.len()].copy_from_slice(data);
+                return Ok(());
+            }
+        }
+
+        // Straddling. Walk the whole extent first and refuse before anything
+        // is committed; the error is the same one the commit walk below would
+        // have raised at the same byte.
+        {
+            let mut offset = 0;
+            let mut current_addr = addr;
+            while offset < data.len() {
+                let region =
+                    self.find_region(current_addr)
+                        .ok_or(EmulatorError::UnmappedMemory {
+                            address: current_addr,
+                            size: data.len() - offset,
+                            kind: AccessKind::Write,
+                        })?;
+                if !region.permissions.contains(Permission::WRITE) {
+                    return Err(EmulatorError::PermissionDenied {
+                        address: current_addr,
+                        size: data.len() - offset,
+                        kind: AccessKind::Write,
+                    });
+                }
+                let available = region.size() - region.offset(current_addr);
+                let step = std::cmp::min(available, data.len() - offset);
+                offset += step;
+                current_addr += step as u64;
+            }
+        }
+
         let mut offset = 0;
         let mut current_addr = addr;
 
@@ -1386,6 +1468,41 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
         let mut offset = 0;
         let mut current_addr = addr;
         let access_end = addr + data.len() as u64;
+
+        // All-or-nothing, for the reason [`MemoryTrait::write`]'s doc gives and
+        // measured the same way: a store that cannot finish must not start.
+        // Here the check is per *page*, because that is the granule this
+        // overlay works in — a store that stays inside one page is served by
+        // one overlay region and is already atomic, and only a store that
+        // crosses a page can find the far side missing after committing the
+        // near one. The preparation is `copy_page` plus the same two refusals
+        // the commit loop makes, and `copy_page` is idempotent, so the loop
+        // below re-finds every page in the overlay and cannot fail where this
+        // succeeded.
+        if data.len() > 1 && (addr & !(PS - 1)) != ((access_end - 1) & !(PS - 1)) {
+            let mut probe = addr;
+            while probe < access_end {
+                let page_addr = probe & !(PS - 1);
+                self.copy_page(page_addr)
+                    .map_err(|e| restate_fault(e, probe, access_end, AccessKind::Write))?;
+                let region = self
+                    .find_region(probe)
+                    .ok_or(EmulatorError::UnmappedMemory {
+                        address: probe,
+                        size: (access_end - probe) as usize,
+                        kind: AccessKind::Write,
+                    })?;
+                if !region.permissions.contains(Permission::WRITE) {
+                    return Err(EmulatorError::PermissionDenied {
+                        address: probe,
+                        size: (access_end - probe) as usize,
+                        kind: AccessKind::Write,
+                    });
+                }
+                let available = (region.size() - region.offset(probe)) as u64;
+                probe += available.max(1);
+            }
+        }
 
         while offset < data.len() {
             let page_addr = current_addr & !(PS - 1);

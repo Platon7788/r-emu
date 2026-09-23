@@ -3581,7 +3581,18 @@ const HAND_WRITTEN_BINARY_FLOOR: usize = 123;
 /// printout): `tests/far_branch_test.rs` runs the far `JMP`/`CALL`/`RETF`
 /// forms at both bitnesses to reach the width refusal and the RPL rules,
 /// eight encodings under tags no hand-written test had put them under.
-const HAND_WRITTEN_ROW_FLOOR: usize = 1140;
+/// **1,142, measured on 2026-09-22** (wave 6 task H2-R, two rows in two
+/// commits, both from `tests/x86_string_ops_mode_test.rs`): `CODE64 Std` —
+/// the backwards-REP fault test's `std`, the first one any hand-written test
+/// has executed in 64-bit mode, the only other one being a `Mode32` test in
+/// the same file — and `CODE64 Stosw_m16_AX`, the straddling-store test's
+/// `rep stosw`, a width that file had at `CODE32` and not at `CODE64`.
+/// Measured rather than attributed: every other hand-written binary was run
+/// with `REMU64_INSN_CENSUS` pointed at one file and the rows this binary
+/// alone contributes were taken from the difference. Neither is a string
+/// encoding the oracle does not already cover, which is why
+/// `handwritten_unchecked` did not move for either.
+const HAND_WRITTEN_ROW_FLOOR: usize = 1142;
 
 /// The ceiling on how many distinct encodings any **one** hand-written test
 /// binary may execute.

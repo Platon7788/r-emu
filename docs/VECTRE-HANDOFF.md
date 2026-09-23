@@ -25,11 +25,17 @@ the commit) — see §1.1.
 
 **Declared breaks since the owner's ruling of 2026-09-21** (a break is allowed
 when the correct design needs it; each moves `rdex/semver-baseline.rev` with a
-`breaking:` line and gets a row here):
+`breaking:` line and gets a row here).
+
+A row here may also record a change `cargo semver-checks` **cannot** see: same
+signatures, different answer. Those move no baseline and owe no `breaking:`
+line — the last cell says which kind a row is, because a consumer reading this
+table wants both kinds and the tool only finds one of them.
 
 | old | new | why | what VectRE changes |
 |---|---|---|---|
 | `rdex::symbolizer::SymbolInfo { name, module }`, constructible with a struct literal | `SymbolInfo { name, module, source: SymbolSource, aliases: Vec<String> }`, `#[non_exhaustive]`, built with `SymbolInfo::new(name, module, source)` (+ `.with_aliases(..)`); `SymbolSource::{Pdb, Image(NameSource), Module}` (wave 6 task 11, final shape after its fix round 1) | the symbolizer now names addresses from the image's own tables (`sub_<VA>`, an export, a vtable slot) as well as from a PDB, and a name this crate assembled must never be mistaken for one a PDB recorded — the answer has to say which; every other name the image gives the same address (export aliases of a folded body: `NtClose`/`ZwClose`) is kept in `aliases` rather than dropped; `#[non_exhaustive]` so the next field is not a second break | nothing (grep 2026-09-22: VectRE neither constructs nor matches `SymbolInfo`; `vect-image/src/exports.rs` mentions `PeSymbolizer` in a comment only). Reading `resolved.symbol.name` is unchanged; read `resolved.symbol.source` to tell a recorded name from an assembled one |
+| a faulting instruction always left `RIP` **past** itself, and a faulting `REP` string instruction left the count register at its entry value with the pointers advanced; a guest store that ran off the end of a mapping kept the part that fit | a faulting **repeated** string instruction (`REP`/`REPE`/`REPNE` on `MOVS`/`STOS`/`LODS`/`SCAS`/`CMPS`) leaves `RIP` **on** the instruction, the count at the iterations still to do, the pointers on the element that faulted, and — for `SCAS`/`CMPS` — the flags the instruction started with; a guest store that cannot finish commits **none** of itself (wave 6 task H2-R) | all four are what this host's own `CONTEXT` leaves at the fault, measured through the differential oracle's VEH net rather than read off the manual; the old state made a REP that a handler resumed re-run the wrong count, and made a straddling store leave bytes no processor would have written | nothing for a consumer that goes through `rdex` — `rdex/src/winapi/exceptions.rs:2424` already sets the guest context's `RIP` to the fault site it tracks from `on_code`, so what the guest sees is unchanged. A **direct `Engine`** consumer that read `RIP` after an `Err` to find the instruction *after* the faulting one must now use the `on_code` address for a repeated string instruction; every other instruction is as it was. `cargo semver-checks` cannot see this: no signature, variant or visibility moved, so no `breaking:` line and no baseline move is owed |
 | `remu64::EmulatorError` without far-transfer variants; a far `JMP`/`CALL`/`RETF` to any selector recorded CS and ran on in the old width | `EmulatorError::FarTransferChangesCodeWidth { .. }` and `EmulatorError::FarReturnToOuterPrivilege { .. }`; the enum is not `#[non_exhaustive]`; a selector the engine's code-segment model does not name is refused unless it is the current CS (`Engine::set_code_segment_width`) (wave 6 task FAR) | a transfer that would change the code width was a silently wrong answer; a named refusal replaces it until the width switch itself is implemented (step 2, queued with H2) | nothing (grep 2026-09-22: VectRE neither matches `EmulatorError` exhaustively nor builds an engine that far-transfers); an engine built by hand that far-jumps to an invented selector names it with `set_code_segment_width(sel, engine.mode())` — see §1.5 |
 | `rdex::function_map::Evidence::ExceptionHandler` | `Evidence::Seed(EntryKind::ExceptionHandler)` — the new `rdex::pe_seeds::EntryKind::ExceptionHandler` (wave 6 task 11b) | the language handler an `UNWIND_INFO` names became a seed kind of its own (your `read_pe_seh_targets` request, §1.4), and the map's private word for the same fact would have been a second spelling of one thing | nothing (grep 2026-09-22: VectRE does not use `rdex::function_map`). A match on `Evidence` spells the handler `Evidence::Seed(EntryKind::ExceptionHandler)` |
 
@@ -1171,6 +1177,31 @@ InvalidInstruction(rip), InvalidRegister(String), UnalignedMemoryAccess(u64),
 DivisionByZero, EmulationStopped, HookError(String)}`. `FaultsInUserMode` is
 "real hardware would raise here" — surface it as such; `UnsupportedInstruction`
 is "remu64 has no handler" — a gap, report it upstream with the bytes.
+
+**What a fault leaves behind, when the faulting instruction is a repeated
+string one (wave 6 task H2-R, 2026-09-22).** `REP`/`REPE`/`REPNE` on
+`MOVS`/`STOS`/`LODS`/`SCAS`/`CMPS` is **restartable**, and after an `Err` the
+engine now leaves exactly the state this host's `CONTEXT` carries at the same
+fault: the count register holds the iterations **still to do**, `RSI`/`RDI`
+name the element that faulted, `RAX` holds the last element `LODS` actually
+loaded, `RIP` is **on the instruction** (so re-executing it finishes the job),
+and `SCAS`/`CMPS` leave the flags the instruction *started* with rather than
+the last completed comparison's. Re-running the instruction after mapping the
+page is therefore correct, and it is what an `on_mem_fault` hook answering
+`FaultOutcome::Handled` already does in-flight.
+
+Two consequences for a **direct** `Engine` consumer, neither of which
+`semver-checks` can see. First, `RIP` after an `Err` is now
+instruction-dependent: on the faulting instruction for a repeated string form,
+past it for everything else (an instruction that commits nothing has nothing
+to restart). Code that wanted "the instruction that faulted" should use the
+last `on_code` address, which is what `rdex` has always done
+(`rdex/src/winapi/exceptions.rs:2424`), and which is why nothing in `rdex`
+changed. Second, a guest store that runs off the end of a mapping now commits
+**none** of itself — a four-byte store two bytes below a guard page leaves
+those two bytes alone, as the hardware does — so a fault hook that reads the
+destination sees what a processor would have left there. `write_code`, the
+host's own door, keeps its documented non-atomic behaviour.
 
 **Far transfers and the code width (wave 6 task FAR, 2026-09-22 — step 1 of
 2).** A far `JMP`, far `CALL` or `RETF` (every operand size) now runs only if

@@ -1988,3 +1988,130 @@ fn a_cow_page_copy_refuses_a_page_whose_tail_is_mapped_but_unreadable() {
         "the mapped-but-unreadable tail",
     );
 }
+
+// ---------------------------------------------------------------------------
+// A guest store that cannot finish does not start (wave 6 task H2-R, F1)
+//
+// `MemoryTrait::write` used to walk region by region and keep whatever fit
+// before the fault, so an eight-byte store four bytes below the end of a
+// mapping left those four bytes changed and then reported the fault. The
+// authority that this is wrong is the host, not the manual: the differential
+// oracle's `rep_state_at_a_fault` runs a `rep movsw` whose element straddles a
+// `PAGE_NOACCESS` boundary and the hardware leaves **both** halves of that
+// element untouched. These are the same rule asked of one plain `mov`, in the
+// file that owns what a fault says about itself, so it keeps holding on a host
+// the oracle skips.
+// ---------------------------------------------------------------------------
+
+/// A mapped page whose successor is not mapped at all. Away from every other
+/// constant in this file so that nothing else can be repaired into it.
+const LONE: u64 = 0x5_0000;
+
+#[test]
+fn a_store_that_runs_off_the_end_of_a_mapping_commits_none_of_itself() {
+    let mut engine = engine();
+    engine
+        .memory
+        .map(LONE, 0x1000, Permission::READ | Permission::WRITE)
+        .unwrap();
+    // Nothing at LONE + 0x1000.
+    let seeded = [0xECu8; 8];
+    engine.memory.write(LONE + 0x1000 - 8, &seeded).unwrap();
+
+    arm(&mut engine, &MOV_MEM_RDI_RAX, LONE + 0x1000 - 4);
+    engine.reg_write(Register::RAX, 0xA5A5_A5A5_A5A5_A5A5);
+
+    expect_unmapped(
+        engine.emu_start(CODE, 0, 0, 1),
+        AccessKind::Write,
+        LONE + 0x1000,
+        4,
+        "an eight-byte store four bytes below the end of the mapping",
+    );
+
+    let mut got = [0u8; 8];
+    engine.memory.read(LONE + 0x1000 - 8, &mut got).unwrap();
+    assert_eq!(
+        got, seeded,
+        "the half of the store that had somewhere to go must not have gone there: the hardware commits neither half"
+    );
+}
+
+#[test]
+fn a_store_that_runs_into_a_read_only_page_commits_none_of_itself() {
+    let mut engine = engine();
+    let seeded = [0xECu8; 8];
+    engine.memory.write(DATA + 0x1000 - 8, &seeded).unwrap();
+
+    // DATA's successor is READ_ONLY, so the second half of this store is
+    // refused for a different reason than the test above and must be refused
+    // just as completely.
+    arm(&mut engine, &MOV_MEM_RDI_RAX, DATA + 0x1000 - 4);
+    engine.reg_write(Register::RAX, 0xA5A5_A5A5_A5A5_A5A5);
+
+    expect_denied(
+        engine.emu_start(CODE, 0, 0, 1),
+        AccessKind::Write,
+        READ_ONLY,
+        4,
+        "an eight-byte store four bytes below a page whose successor is read-only",
+    );
+
+    let mut got = [0u8; 8];
+    engine.memory.read(DATA + 0x1000 - 8, &mut got).unwrap();
+    assert_eq!(
+        got, seeded,
+        "a store refused on permissions commits nothing either"
+    );
+}
+
+#[test]
+fn a_repaired_straddling_store_lands_whole() {
+    let mut engine = engine();
+    engine
+        .memory
+        .map(LONE, 0x1000, Permission::READ | Permission::WRITE)
+        .unwrap();
+
+    arm(&mut engine, &MOV_MEM_RDI_RAX, LONE + 0x1000 - 4);
+    engine.reg_write(Register::RAX, 0xA5A5_A5A5_A5A5_A5A5);
+
+    let mut mapper = Mapper::default();
+    engine
+        .emu_start_with_hooks(CODE, 0, 0, 1, &mut mapper)
+        .expect("mapping the page the store ran into must let the retry finish it");
+
+    assert_eq!(mapper.calls, 1, "the retry must not fault a second time");
+    let mut got = [0u8; 8];
+    engine.memory.read(LONE + 0x1000 - 4, &mut got).unwrap();
+    assert_eq!(
+        got, [0xA5u8; 8],
+        "the retry writes the whole store, both halves, exactly once"
+    );
+}
+
+/// A write of no bytes succeeds anywhere, including where nothing is mapped.
+///
+/// The walk that `MemoryTrait::write` replaced answered this by accident — its
+/// loop condition was `offset < data.len()` and never ran — and the
+/// all-or-nothing path answers it on purpose, because that path looks up the
+/// region before it looks at the length. Worth a test rather than a comment:
+/// an empty write is what a zero-length `rep movsb` repair or a generic
+/// buffer copy can produce, and turning it into an `UnmappedMemory` would be a
+/// refusal no caller asked for.
+#[test]
+fn a_write_of_nothing_succeeds_even_where_nothing_is_mapped() {
+    let mut engine = engine();
+    engine
+        .memory
+        .write(UNMAPPED, &[])
+        .expect("an empty write touches no page, so no page has to be there");
+    engine
+        .memory
+        .write(DATA, &[])
+        .expect("and the same where a page is there");
+    assert!(
+        !engine.memory.is_mapped(UNMAPPED),
+        "and it maps nothing on the way"
+    );
+}

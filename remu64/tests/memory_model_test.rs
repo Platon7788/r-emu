@@ -262,10 +262,22 @@ impl Model {
     /// overlay before the check rejects the write, and it stays there: a later
     /// `protect` now edits a real overlay page instead of having to copy one.
     /// A failed write is not a no-op.
+    /// A guest store is **all-or-nothing**: a write that cannot finish commits
+    /// none of itself.
+    ///
+    /// This model walked page by page and kept whatever fit, because that is
+    /// what `MemoryTrait::write` did. The hardware does not, and since wave 6
+    /// task H2-R (review finding F1) neither does the engine: a `rep movsw`
+    /// whose element straddles a `PAGE_NOACCESS` boundary leaves both halves
+    /// untouched on silicon, measured through the differential oracle's fault
+    /// net. So the model checks the whole extent first — the same two refusals
+    /// in the same order, which is what keeps the reported address and size
+    /// identical — and only then copies. `copy_page` is idempotent, so the
+    /// commit pass cannot fail where the check pass succeeded.
     fn write(&mut self, addr: u64, data: &[u8]) -> Outcome {
         let end = addr + data.len() as u64;
-        let mut cur = addr;
 
+        let mut cur = addr;
         while cur < end {
             let page = page_index(cur);
             if let Err(e) = self.copy_page(page) {
@@ -275,7 +287,7 @@ impl Model {
                 // is replaced by `cur` otherwise — the same answer either way.
                 return Err(restate_at(e, cur, end, AccessKind::Write));
             }
-            let ov = self.overlay[page].as_mut().expect("just copied in");
+            let ov = self.overlay[page].as_ref().expect("just copied in");
             if !ov.perms.contains(Permission::WRITE) {
                 return Err(EmulatorError::PermissionDenied {
                     address: cur,
@@ -283,6 +295,13 @@ impl Model {
                     kind: AccessKind::Write,
                 });
             }
+            cur = (page_addr(page) + PS).min(end);
+        }
+
+        let mut cur = addr;
+        while cur < end {
+            let page = page_index(cur);
+            let ov = self.overlay[page].as_mut().expect("checked above");
             let stop = (page_addr(page) + PS).min(end);
             for a in cur..stop {
                 ov.data[(a - page_addr(page)) as usize] = data[(a - addr) as usize];

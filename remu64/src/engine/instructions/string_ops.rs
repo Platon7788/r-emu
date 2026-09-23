@@ -5,6 +5,22 @@ use crate::memory::MemoryTrait;
 use crate::{Flags, HookManager, Register};
 use iced_x86::{Instruction, OpKind};
 
+/// The three string families whose repetition is unconditional: they run
+/// exactly the count they were given, with no data-dependent exit.
+///
+/// One enum rather than twelve near-identical handlers, because the twelve
+/// differed only in an element width and an accumulator merge — and because
+/// the per-iteration count rule of [`ExecutionContext::string_rep`] is a rule
+/// a thirteenth copy would be free to get wrong. The conditional families
+/// (`SCAS`, `CMPS`) are not here: their loops test flags and can stop early,
+/// and they already kept the count per iteration.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StringOp {
+    Movs,
+    Stos,
+    Lods,
+}
+
 impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<'_, H, M, PS> {
     /// Address-size attribute of a string instruction, in bytes: which slice of
     /// RCX repeats and which slice of RSI/RDI addresses.
@@ -83,110 +99,313 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         self.engine.cpu.write_reg(reg, merged);
     }
 
-    pub(crate) fn execute_movsb(&mut self, inst: &Instruction) -> Result<()> {
-        // MOVSB: Move Byte from [RSI] to [RDI]
-        let count = if inst.has_rep_prefix() || inst.has_repne_prefix() {
-            self.string_count(inst)
+    /// The accumulator a `STOS` writes, at this element width.
+    ///
+    /// Reading it once, before the loop, is deliberate and is what the
+    /// per-width handlers did: nothing inside a `STOS` iteration writes RAX,
+    /// so a re-read every iteration would be the same value at the cost of a
+    /// register read per element.
+    fn string_accumulator(&self, size: usize) -> u64 {
+        let rax = self.engine.cpu.read_reg(Register::RAX);
+        match size {
+            1 => rax & 0xFF,
+            2 => rax & 0xFFFF,
+            4 => rax & 0xFFFF_FFFF,
+            _ => rax,
+        }
+    }
+
+    /// Put a `LODS` element into the accumulator at this element width.
+    ///
+    /// The widths are not interchangeable and the 32-bit one is the reason
+    /// this is a `match` rather than a mask: `LODSD`'s destination is EAX, and
+    /// a 32-bit write clears bits 63:32, which merging into RAX would not do.
+    /// The byte and word forms merge, because AL and AX leave the rest of RAX
+    /// alone.
+    fn string_load_accumulator(&mut self, size: usize, value: u64) {
+        match size {
+            1 => {
+                let rax = self.engine.cpu.read_reg(Register::RAX);
+                self.engine
+                    .cpu
+                    .write_reg(Register::RAX, (rax & !0xFF) | (value & 0xFF));
+            }
+            2 => {
+                let rax = self.engine.cpu.read_reg(Register::RAX);
+                self.engine
+                    .cpu
+                    .write_reg(Register::RAX, (rax & !0xFFFF) | (value & 0xFFFF));
+            }
+            4 => self
+                .engine
+                .cpu
+                .write_reg(Register::EAX, value & 0xFFFF_FFFF),
+            _ => self.engine.cpu.write_reg(Register::RAX, value),
+        }
+    }
+
+    /// One element of a `MOVS`, `STOS` or `LODS`: the accesses, then the
+    /// pointer advance.
+    ///
+    /// The order is the whole point. Every access this iteration needs happens
+    /// **before** any register the next iteration would read is written, so an
+    /// iteration that faults has changed nothing: RSI and RDI still name the
+    /// element that faulted, which is what [`Self::string_rep`] then leaves
+    /// behind together with the count.
+    fn string_element(
+        &mut self,
+        inst: &Instruction,
+        op: StringOp,
+        size: usize,
+        step: u64,
+        store: u64,
+    ) -> Result<()> {
+        match op {
+            StringOp::Movs => {
+                let rsi = self.string_ptr(inst, Register::RSI);
+                let rdi = self.string_ptr(inst, Register::RDI);
+                let value = self.read_memory_sized(rsi, size)?;
+                self.write_memory_sized(rdi, value, size)?;
+                self.string_set_ptr(inst, Register::RSI, rsi.wrapping_add(step));
+                self.string_set_ptr(inst, Register::RDI, rdi.wrapping_add(step));
+            }
+            StringOp::Stos => {
+                let rdi = self.string_ptr(inst, Register::RDI);
+                self.write_memory_sized(rdi, store, size)?;
+                self.string_set_ptr(inst, Register::RDI, rdi.wrapping_add(step));
+            }
+            StringOp::Lods => {
+                let rsi = self.string_ptr(inst, Register::RSI);
+                let value = self.read_memory_sized(rsi, size)?;
+                self.string_load_accumulator(size, value);
+                self.string_set_ptr(inst, Register::RSI, rsi.wrapping_add(step));
+            }
+        }
+        Ok(())
+    }
+
+    /// `MOVS`, `STOS` and `LODS` at every element width, repeated or not.
+    ///
+    /// # Why the count is written every iteration
+    ///
+    /// A REP string instruction is **restartable**: the SDM allows it to be
+    /// interrupted between iterations, and says what the architectural state
+    /// then holds — (E)CX is the iterations *still to do*, (E)SI/(E)DI name
+    /// the element that was being worked on, and the instruction pointer is
+    /// still on the instruction, so re-executing it finishes the job. That is
+    /// what makes `rep movsb` over a guard page work on a real machine: the
+    /// page fault lands, the handler maps the page, and the instruction runs
+    /// again from where it stopped.
+    ///
+    /// Until wave 6 task H2-R these three families set the count to zero
+    /// **after** the loop, so a fault four elements into a six-element
+    /// `rep movsb` left RSI and RDI advanced by four and RCX still holding
+    /// six. A consumer that continued — rdex dispatches a guest exception and
+    /// can resume — re-ran six more elements from the wrong place. `SCAS` and
+    /// `CMPS` already decremented per iteration and were never wrong about
+    /// this. The case that measured it against the host's own `CONTEXT` is
+    /// `remu64/tests/differential/veh.rs`'s `rep_state_at_a_fault`.
+    ///
+    /// The cost is one masked register write per element, on a path that
+    /// already does a memory access per element. No gated bench ratio runs a
+    /// REP; see `remu64/benches/perf.recorded`.
+    ///
+    /// # What "the state the hardware leaves" covers, and where the rest lives
+    ///
+    /// The matrix in `veh.rs` compares the count, both pointers, the
+    /// accumulator, the flags, the instruction pointer, the faulting address
+    /// and kind, and the buffer itself, at every element width, both
+    /// directions, both repeat prefixes, both address sizes 64-bit mode can
+    /// express, and in Mode32 — with the faulting element both wholly inside
+    /// the guard page and **split by it**. Two of those rows are not this
+    /// function's doing and are worth naming here because a reader looking for
+    /// them will look here first: a split element commits neither half because
+    /// `MemoryTrait::write` refuses before it commits (review finding F1), and
+    /// the conditional families' entry flags are restored by
+    /// [`Self::string_restartable`] (F2). A 16-bit address size is the one
+    /// shape no host in this repository can arbitrate — see
+    /// `x86_string_ops_mode_test.rs`, which pins it against the SDM alone.
+    fn string_rep(&mut self, inst: &Instruction, op: StringOp, size: usize) -> Result<()> {
+        let repeated = inst.has_rep_prefix() || inst.has_repne_prefix();
+        let mut remaining = if repeated { self.string_count(inst) } else { 1 };
+        // DF cannot change while one instruction runs, so it is read once.
+        let step = if self.engine.cpu.rflags.contains(Flags::DF) {
+            (size as u64).wrapping_neg()
         } else {
-            1
+            size as u64
+        };
+        // Only STOS has anything to store, and only it pays the register read.
+        let store = if op == StringOp::Stos {
+            self.string_accumulator(size)
+        } else {
+            0
         };
 
-        let mut remaining = count;
         while remaining > 0 {
-            let rsi = self.string_ptr(inst, Register::RSI);
-            let rdi = self.string_ptr(inst, Register::RDI);
-
-            // Move byte from [RSI] to [RDI]
-            let byte = self.read_memory_sized(rsi, 1)? as u8;
-            self.write_memory_sized(rdi, byte as u64, 1)?;
-
-            // Update RSI and RDI based on direction flag
-            let df = self.engine.cpu.rflags.contains(Flags::DF);
-            let increment = if df { -1i64 as u64 } else { 1 };
-
-            self.string_set_ptr(inst, Register::RSI, rsi.wrapping_add(increment));
-            self.string_set_ptr(inst, Register::RDI, rdi.wrapping_add(increment));
-
+            if let Err(error) = self.string_element(inst, op, size, step, store) {
+                if repeated {
+                    // The iterations that completed stand, the count names
+                    // what is left, and RIP goes back on the instruction so
+                    // that whoever repairs the fault can re-execute it. The
+                    // engine advances RIP before an instruction runs, which is
+                    // the right answer for an instruction that committed
+                    // nothing and the wrong one for a REP that committed part
+                    // of its work.
+                    self.engine.cpu.rip = inst.ip();
+                }
+                return Err(error);
+            }
             remaining -= 1;
-        }
-
-        if inst.has_rep_prefix() || inst.has_repne_prefix() {
-            self.string_set_count(inst, 0);
+            if repeated {
+                self.string_set_count(inst, remaining);
+            }
         }
 
         Ok(())
+    }
+
+    /// The same restart rule for the conditional forms, plus the one piece of
+    /// state only they have: the flags.
+    ///
+    /// Their bodies already keep the count per iteration, so the instruction
+    /// pointer would be the whole story — except that `REPE`/`REPNE`
+    /// `SCAS`/`CMPS` write the flags on *every* iteration, and a fault leaves
+    /// the question of which iteration's flags the guest sees.
+    ///
+    /// **The SDM does not answer it.** It promises that an interrupted REP is
+    /// restartable through (E)CX, (E)SI and (E)DI and says nothing about the
+    /// status flags, which makes sense: re-executing the instruction re-does
+    /// every remaining comparison, so no flag value is needed to resume. The
+    /// repository's rule for a question the manual leaves open is that the
+    /// host answers it, and this host is unambiguous — measured through the
+    /// differential fault net (wave 6 task H2-R, review finding F2), a
+    /// `REPE`/`REPNE` `SCAS`/`CMPS` that faults mid-way carries the flags the
+    /// instruction **started** with (`0x202` here, plus the dispatch's RF),
+    /// while `RCX` in the same context proves four iterations completed and
+    /// committed their pointers. So the completed comparisons' flag writes are
+    /// not architecturally visible; only their pointer and count writes are.
+    /// remu64 left the last completed comparison's flags, and now restores the
+    /// entry value instead.
+    ///
+    /// Unrepeated forms are left alone: a single `SCASB` that faults committed
+    /// nothing — its flag update comes after the load it faulted on — and RIP
+    /// past it is the engine's convention for every other instruction that
+    /// refuses.
+    ///
+    /// `MOVS`, `STOS` and `LODS` need none of this and do not call it: they
+    /// write no flag, so their entry value is still in place.
+    fn string_restartable(
+        &mut self,
+        inst: &Instruction,
+        entry_flags: Flags,
+        outcome: Result<()>,
+    ) -> Result<()> {
+        if outcome.is_err() && (inst.has_rep_prefix() || inst.has_repne_prefix()) {
+            self.engine.cpu.rip = inst.ip();
+            self.engine.cpu.rflags = entry_flags;
+        }
+        outcome
+    }
+
+    pub(crate) fn execute_movsb(&mut self, inst: &Instruction) -> Result<()> {
+        self.string_rep(inst, StringOp::Movs, 1)
+    }
+
+    pub(crate) fn execute_movsw(&mut self, inst: &Instruction) -> Result<()> {
+        self.string_rep(inst, StringOp::Movs, 2)
+    }
+
+    /// `MOVSD` the string operation, not the SSE scalar double move.
+    pub(crate) fn execute_movsd_string(&mut self, inst: &Instruction) -> Result<()> {
+        self.string_rep(inst, StringOp::Movs, 4)
+    }
+
+    pub(crate) fn execute_movsq(&mut self, inst: &Instruction) -> Result<()> {
+        self.string_rep(inst, StringOp::Movs, 8)
     }
 
     pub(crate) fn execute_stosb(&mut self, inst: &Instruction) -> Result<()> {
-        // STOSB: Store AL to [RDI]
-        let count = if inst.has_rep_prefix() || inst.has_repne_prefix() {
-            self.string_count(inst)
-        } else {
-            1
-        };
+        self.string_rep(inst, StringOp::Stos, 1)
+    }
 
-        let al_value = (self.engine.cpu.read_reg(Register::RAX) & 0xFF) as u8;
-        let mut remaining = count;
+    pub(crate) fn execute_stosw(&mut self, inst: &Instruction) -> Result<()> {
+        self.string_rep(inst, StringOp::Stos, 2)
+    }
 
-        while remaining > 0 {
-            let rdi = self.string_ptr(inst, Register::RDI);
+    pub(crate) fn execute_stosd(&mut self, inst: &Instruction) -> Result<()> {
+        self.string_rep(inst, StringOp::Stos, 4)
+    }
 
-            // Store AL to [RDI]
-            self.write_memory_sized(rdi, al_value as u64, 1)?;
-
-            // Update RDI based on direction flag
-            let df = self.engine.cpu.rflags.contains(Flags::DF);
-            let increment = if df { -1i64 as u64 } else { 1 };
-
-            self.string_set_ptr(inst, Register::RDI, rdi.wrapping_add(increment));
-
-            remaining -= 1;
-        }
-
-        if inst.has_rep_prefix() || inst.has_repne_prefix() {
-            self.string_set_count(inst, 0);
-        }
-
-        Ok(())
+    pub(crate) fn execute_stosq(&mut self, inst: &Instruction) -> Result<()> {
+        self.string_rep(inst, StringOp::Stos, 8)
     }
 
     pub(crate) fn execute_lodsb(&mut self, inst: &Instruction) -> Result<()> {
-        // LODSB: Load byte from [RSI] into AL
-        let count = if inst.has_rep_prefix() || inst.has_repne_prefix() {
-            self.string_count(inst)
-        } else {
-            1
-        };
+        self.string_rep(inst, StringOp::Lods, 1)
+    }
 
-        let mut remaining = count;
+    pub(crate) fn execute_lodsw(&mut self, inst: &Instruction) -> Result<()> {
+        self.string_rep(inst, StringOp::Lods, 2)
+    }
 
-        while remaining > 0 {
-            let rsi = self.string_ptr(inst, Register::RSI);
+    pub(crate) fn execute_lodsd(&mut self, inst: &Instruction) -> Result<()> {
+        self.string_rep(inst, StringOp::Lods, 4)
+    }
 
-            // Load byte from [RSI] into AL
-            let byte = self.read_memory_sized(rsi, 1)? as u8;
-            let rax = self.engine.cpu.read_reg(Register::RAX);
-            self.engine
-                .cpu
-                .write_reg(Register::RAX, (rax & !0xFF) | (byte as u64));
-
-            // Update RSI based on direction flag
-            let df = self.engine.cpu.rflags.contains(Flags::DF);
-            let increment = if df { -1i64 as u64 } else { 1 };
-
-            self.string_set_ptr(inst, Register::RSI, rsi.wrapping_add(increment));
-
-            remaining -= 1;
-        }
-
-        if inst.has_rep_prefix() || inst.has_repne_prefix() {
-            self.string_set_count(inst, 0);
-        }
-
-        Ok(())
+    pub(crate) fn execute_lodsq(&mut self, inst: &Instruction) -> Result<()> {
+        self.string_rep(inst, StringOp::Lods, 8)
     }
 
     pub(crate) fn execute_scasb(&mut self, inst: &Instruction) -> Result<()> {
+        let entry_flags = self.engine.cpu.rflags;
+        let outcome = self.scasb_body(inst);
+        self.string_restartable(inst, entry_flags, outcome)
+    }
+
+    pub(crate) fn execute_scasw(&mut self, inst: &Instruction) -> Result<()> {
+        let entry_flags = self.engine.cpu.rflags;
+        let outcome = self.scasw_body(inst);
+        self.string_restartable(inst, entry_flags, outcome)
+    }
+
+    pub(crate) fn execute_scasd(&mut self, inst: &Instruction) -> Result<()> {
+        let entry_flags = self.engine.cpu.rflags;
+        let outcome = self.scasd_body(inst);
+        self.string_restartable(inst, entry_flags, outcome)
+    }
+
+    pub(crate) fn execute_scasq(&mut self, inst: &Instruction) -> Result<()> {
+        let entry_flags = self.engine.cpu.rflags;
+        let outcome = self.scasq_body(inst);
+        self.string_restartable(inst, entry_flags, outcome)
+    }
+
+    pub(crate) fn execute_cmpsb(&mut self, inst: &Instruction) -> Result<()> {
+        let entry_flags = self.engine.cpu.rflags;
+        let outcome = self.cmpsb_body(inst);
+        self.string_restartable(inst, entry_flags, outcome)
+    }
+
+    pub(crate) fn execute_cmpsw(&mut self, inst: &Instruction) -> Result<()> {
+        let entry_flags = self.engine.cpu.rflags;
+        let outcome = self.cmpsw_body(inst);
+        self.string_restartable(inst, entry_flags, outcome)
+    }
+
+    /// `CMPSD` the string operation, not the SSE scalar double compare.
+    pub(crate) fn execute_cmpsd_string(&mut self, inst: &Instruction) -> Result<()> {
+        let entry_flags = self.engine.cpu.rflags;
+        let outcome = self.cmpsd_string_body(inst);
+        self.string_restartable(inst, entry_flags, outcome)
+    }
+
+    pub(crate) fn execute_cmpsq(&mut self, inst: &Instruction) -> Result<()> {
+        let entry_flags = self.engine.cpu.rflags;
+        let outcome = self.cmpsq_body(inst);
+        self.string_restartable(inst, entry_flags, outcome)
+    }
+
+    fn scasb_body(&mut self, inst: &Instruction) -> Result<()> {
         // SCASB: Compare AL with [RDI]
         let al_value = (self.engine.cpu.read_reg(Register::RAX) & 0xFF) as u8;
 
@@ -267,7 +486,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         Ok(())
     }
 
-    pub(crate) fn execute_cmpsb(&mut self, inst: &Instruction) -> Result<()> {
+    fn cmpsb_body(&mut self, inst: &Instruction) -> Result<()> {
         // CMPSB: Compare bytes at [RSI] and [RDI]
         if inst.has_repne_prefix() {
             // REPNE CMPSB: Repeat while not equal and RCX > 0
@@ -355,304 +574,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         Ok(())
     }
 
-    pub(crate) fn execute_movsw(&mut self, inst: &Instruction) -> Result<()> {
-        // MOVSW: Move Word from [RSI] to [RDI]
-        let count = if inst.has_rep_prefix() || inst.has_repne_prefix() {
-            self.string_count(inst)
-        } else {
-            1
-        };
-
-        let mut remaining = count;
-        while remaining > 0 {
-            let rsi = self.string_ptr(inst, Register::RSI);
-            let rdi = self.string_ptr(inst, Register::RDI);
-
-            // Move word from [RSI] to [RDI]
-            let word = self.read_memory_sized(rsi, 2)? as u16;
-            self.write_memory_sized(rdi, word as u64, 2)?;
-
-            // Update RSI and RDI
-            let df = self.engine.cpu.rflags.contains(Flags::DF);
-            let increment = if df { -2i64 as u64 } else { 2 };
-            self.string_set_ptr(inst, Register::RSI, rsi.wrapping_add(increment));
-            self.string_set_ptr(inst, Register::RDI, rdi.wrapping_add(increment));
-
-            remaining -= 1;
-        }
-
-        if inst.has_rep_prefix() || inst.has_repne_prefix() {
-            self.string_set_count(inst, 0);
-        }
-
-        Ok(())
-    }
-
-    pub(crate) fn execute_movsd_string(&mut self, inst: &Instruction) -> Result<()> {
-        // MOVSD: Move Doubleword from [RSI] to [RDI] (string operation, not SSE)
-        let count = if inst.has_rep_prefix() || inst.has_repne_prefix() {
-            self.string_count(inst)
-        } else {
-            1
-        };
-
-        let mut remaining = count;
-        while remaining > 0 {
-            let rsi = self.string_ptr(inst, Register::RSI);
-            let rdi = self.string_ptr(inst, Register::RDI);
-
-            // Move dword from [RSI] to [RDI]
-            let dword = self.read_memory_sized(rsi, 4)? as u32;
-            self.write_memory_sized(rdi, dword as u64, 4)?;
-
-            // Update RSI and RDI
-            let df = self.engine.cpu.rflags.contains(Flags::DF);
-            let increment = if df { -4i64 as u64 } else { 4 };
-            self.string_set_ptr(inst, Register::RSI, rsi.wrapping_add(increment));
-            self.string_set_ptr(inst, Register::RDI, rdi.wrapping_add(increment));
-
-            remaining -= 1;
-        }
-
-        if inst.has_rep_prefix() || inst.has_repne_prefix() {
-            self.string_set_count(inst, 0);
-        }
-
-        Ok(())
-    }
-
-    pub(crate) fn execute_movsq(&mut self, inst: &Instruction) -> Result<()> {
-        // MOVSQ: Move Quadword from [RSI] to [RDI]
-        let count = if inst.has_rep_prefix() || inst.has_repne_prefix() {
-            self.string_count(inst)
-        } else {
-            1
-        };
-
-        let mut remaining = count;
-        while remaining > 0 {
-            let rsi = self.string_ptr(inst, Register::RSI);
-            let rdi = self.string_ptr(inst, Register::RDI);
-
-            // Move qword from [RSI] to [RDI]
-            let qword = self.read_memory_sized(rsi, 8)?;
-            self.write_memory_sized(rdi, qword, 8)?;
-
-            // Update RSI and RDI
-            let df = self.engine.cpu.rflags.contains(Flags::DF);
-            let increment = if df { -8i64 as u64 } else { 8 };
-            self.string_set_ptr(inst, Register::RSI, rsi.wrapping_add(increment));
-            self.string_set_ptr(inst, Register::RDI, rdi.wrapping_add(increment));
-
-            remaining -= 1;
-        }
-
-        if inst.has_rep_prefix() || inst.has_repne_prefix() {
-            self.string_set_count(inst, 0);
-        }
-
-        Ok(())
-    }
-
-    pub(crate) fn execute_stosw(&mut self, inst: &Instruction) -> Result<()> {
-        // STOSW: Store AX to [RDI]
-        let count = if inst.has_rep_prefix() || inst.has_repne_prefix() {
-            self.string_count(inst)
-        } else {
-            1
-        };
-
-        let ax_value = (self.engine.cpu.read_reg(Register::RAX) & 0xFFFF) as u16;
-        let mut remaining = count;
-
-        while remaining > 0 {
-            let rdi = self.string_ptr(inst, Register::RDI);
-
-            // Store AX to [RDI]
-            self.write_memory_sized(rdi, ax_value as u64, 2)?;
-
-            // Update RDI
-            let df = self.engine.cpu.rflags.contains(Flags::DF);
-            let increment = if df { -2i64 as u64 } else { 2 };
-            self.string_set_ptr(inst, Register::RDI, rdi.wrapping_add(increment));
-
-            remaining -= 1;
-        }
-
-        if inst.has_rep_prefix() || inst.has_repne_prefix() {
-            self.string_set_count(inst, 0);
-        }
-
-        Ok(())
-    }
-
-    pub(crate) fn execute_stosd(&mut self, inst: &Instruction) -> Result<()> {
-        // STOSD: Store EAX to [RDI]
-        let count = if inst.has_rep_prefix() || inst.has_repne_prefix() {
-            self.string_count(inst)
-        } else {
-            1
-        };
-
-        let eax_value = (self.engine.cpu.read_reg(Register::RAX) & 0xFFFFFFFF) as u32;
-        let mut remaining = count;
-
-        while remaining > 0 {
-            let rdi = self.string_ptr(inst, Register::RDI);
-
-            // Store EAX to [RDI]
-            self.write_memory_sized(rdi, eax_value as u64, 4)?;
-
-            // Update RDI
-            let df = self.engine.cpu.rflags.contains(Flags::DF);
-            let increment = if df { -4i64 as u64 } else { 4 };
-            self.string_set_ptr(inst, Register::RDI, rdi.wrapping_add(increment));
-
-            remaining -= 1;
-        }
-
-        if inst.has_rep_prefix() || inst.has_repne_prefix() {
-            self.string_set_count(inst, 0);
-        }
-
-        Ok(())
-    }
-
-    pub(crate) fn execute_stosq(&mut self, inst: &Instruction) -> Result<()> {
-        // STOSQ: Store RAX to [RDI]
-        let count = if inst.has_rep_prefix() || inst.has_repne_prefix() {
-            self.string_count(inst)
-        } else {
-            1
-        };
-
-        let rax_value = self.engine.cpu.read_reg(Register::RAX);
-        let mut remaining = count;
-
-        while remaining > 0 {
-            let rdi = self.string_ptr(inst, Register::RDI);
-
-            // Store RAX to [RDI]
-            self.write_memory_sized(rdi, rax_value, 8)?;
-
-            // Update RDI
-            let df = self.engine.cpu.rflags.contains(Flags::DF);
-            let increment = if df { -8i64 as u64 } else { 8 };
-            self.string_set_ptr(inst, Register::RDI, rdi.wrapping_add(increment));
-
-            remaining -= 1;
-        }
-
-        if inst.has_rep_prefix() || inst.has_repne_prefix() {
-            self.string_set_count(inst, 0);
-        }
-
-        Ok(())
-    }
-
-    pub(crate) fn execute_lodsw(&mut self, inst: &Instruction) -> Result<()> {
-        // LODSW: Load word from [RSI] into AX
-        let count = if inst.has_rep_prefix() || inst.has_repne_prefix() {
-            self.string_count(inst)
-        } else {
-            1
-        };
-
-        let mut remaining = count;
-
-        while remaining > 0 {
-            let rsi = self.string_ptr(inst, Register::RSI);
-
-            // Load word from [RSI] into AX
-            let word = self.read_memory_sized(rsi, 2)? as u16;
-            let rax = self.engine.cpu.read_reg(Register::RAX);
-            self.engine
-                .cpu
-                .write_reg(Register::RAX, (rax & !0xFFFF) | (word as u64));
-
-            // Update RSI
-            let df = self.engine.cpu.rflags.contains(Flags::DF);
-            let increment = if df { -2i64 as u64 } else { 2 };
-            self.string_set_ptr(inst, Register::RSI, rsi.wrapping_add(increment));
-
-            remaining -= 1;
-        }
-
-        if inst.has_rep_prefix() || inst.has_repne_prefix() {
-            self.string_set_count(inst, 0);
-        }
-
-        Ok(())
-    }
-
-    pub(crate) fn execute_lodsd(&mut self, inst: &Instruction) -> Result<()> {
-        // LODSD: Load doubleword from [RSI] into EAX
-        let count = if inst.has_rep_prefix() || inst.has_repne_prefix() {
-            self.string_count(inst)
-        } else {
-            1
-        };
-
-        let mut remaining = count;
-
-        while remaining > 0 {
-            let rsi = self.string_ptr(inst, Register::RSI);
-
-            // Load dword from [RSI] into EAX. The destination is EAX, not the
-            // low half of RAX: a 32-bit write clears bits 63:32, which is what
-            // writing through Register::EAX does and what merging into RAX
-            // would not.
-            let dword = self.read_memory_sized(rsi, 4)? as u32;
-            self.engine.cpu.write_reg(Register::EAX, dword as u64);
-
-            // Update RSI
-            let df = self.engine.cpu.rflags.contains(Flags::DF);
-            let increment = if df { -4i64 as u64 } else { 4 };
-            self.string_set_ptr(inst, Register::RSI, rsi.wrapping_add(increment));
-
-            remaining -= 1;
-        }
-
-        if inst.has_rep_prefix() || inst.has_repne_prefix() {
-            self.string_set_count(inst, 0);
-        }
-
-        Ok(())
-    }
-
-    pub(crate) fn execute_lodsq(&mut self, inst: &Instruction) -> Result<()> {
-        // LODSQ: Load quadword from [RSI] into RAX
-        let count = if inst.has_rep_prefix() || inst.has_repne_prefix() {
-            self.string_count(inst)
-        } else {
-            1
-        };
-
-        let mut remaining = count;
-
-        while remaining > 0 {
-            let rsi = self.string_ptr(inst, Register::RSI);
-
-            // Load qword from [RSI] into RAX
-            let qword = self.read_memory_sized(rsi, 8)?;
-            self.engine.cpu.write_reg(Register::RAX, qword);
-
-            // Update RSI
-            let df = self.engine.cpu.rflags.contains(Flags::DF);
-            let increment = if df { -8i64 as u64 } else { 8 };
-            self.string_set_ptr(inst, Register::RSI, rsi.wrapping_add(increment));
-
-            remaining -= 1;
-        }
-
-        if inst.has_rep_prefix() || inst.has_repne_prefix() {
-            self.string_set_count(inst, 0);
-        }
-
-        Ok(())
-    }
-
-    pub(crate) fn execute_scasw(&mut self, inst: &Instruction) -> Result<()> {
+    fn scasw_body(&mut self, inst: &Instruction) -> Result<()> {
         // SCASW: Scan Word - Compare AX with word at [RDI]
         let ax_value = (self.engine.cpu.read_reg(Register::RAX) & 0xFFFF) as u16;
 
@@ -743,7 +665,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         Ok(())
     }
 
-    pub(crate) fn execute_scasd(&mut self, inst: &Instruction) -> Result<()> {
+    fn scasd_body(&mut self, inst: &Instruction) -> Result<()> {
         // SCASD: Scan Doubleword - Compare EAX with dword at [RDI]
         let eax_value = (self.engine.cpu.read_reg(Register::RAX) & 0xFFFFFFFF) as u32;
 
@@ -834,7 +756,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         Ok(())
     }
 
-    pub(crate) fn execute_scasq(&mut self, inst: &Instruction) -> Result<()> {
+    fn scasq_body(&mut self, inst: &Instruction) -> Result<()> {
         // SCASQ: Scan Quadword - Compare RAX with qword at [RDI]
         let rax_value = self.engine.cpu.read_reg(Register::RAX);
 
@@ -925,7 +847,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         Ok(())
     }
 
-    pub(crate) fn execute_cmpsw(&mut self, inst: &Instruction) -> Result<()> {
+    fn cmpsw_body(&mut self, inst: &Instruction) -> Result<()> {
         // CMPSW: Compare words at [RSI] and [RDI]
         if inst.has_repne_prefix() {
             // REPNE CMPSW: Repeat while not equal and RCX > 0
@@ -1023,7 +945,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         Ok(())
     }
 
-    pub(crate) fn execute_cmpsd_string(&mut self, inst: &Instruction) -> Result<()> {
+    fn cmpsd_string_body(&mut self, inst: &Instruction) -> Result<()> {
         // CMPSD: Compare doublewords at [RSI] and [RDI] (string operation, not SSE)
         if inst.has_repne_prefix() {
             // REPNE CMPSD: Repeat while not equal and RCX > 0
@@ -1121,7 +1043,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         Ok(())
     }
 
-    pub(crate) fn execute_cmpsq(&mut self, inst: &Instruction) -> Result<()> {
+    fn cmpsq_body(&mut self, inst: &Instruction) -> Result<()> {
         // CMPSQ: Compare quadwords at [RSI] and [RDI]
         if inst.has_repne_prefix() {
             // REPNE CMPSQ: Repeat while not equal and RCX > 0

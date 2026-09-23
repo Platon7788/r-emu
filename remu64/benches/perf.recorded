@@ -740,7 +740,12 @@
 
 host: Intel Core i7-11700, 8 cores / 16 threads, 2.50 GHz base, Windows 11 Pro 26200, quiet but not bare (see the preamble)
 measured: 2026-09-18, the commit this file is part of (wave 2 merged on top of 2318f3c), rustc 1.98.1 (48a229cea 2026-09-01)
-engine-digest: 6b5b3acd6228be27 39
+engine-digest: a6646effe1337b65 39
+note: Re-digested on 2026-09-23 by the controller over the MERGED tree of
+note: tasks HYG and H2-R: neither task's own digest describes this tree, so
+note: the value here was taken from the ratchet over the union rather than
+note: carried over from either lane. Both lanes' arguments stand and are kept
+note: below, and the A/B absolute H2-R owes at D4 is unchanged by the merge.
 note: Re-digested on 2026-09-23 (wave 6 task HYG) with a note, not a run, and
 note: this time the claim is the strong one: the numbers below cannot have
 note: moved, because nothing that reaches the code generator changed.
@@ -761,6 +766,53 @@ note: The layout mechanism `a924d90` recorded is ruled out here rather than
 note: merely hoped away: no compiled function gained or lost an instruction,
 note: and nothing changed size -- the two new const items assert that, at 64
 note: bytes for `decode_cache::Entry` and 48 for `EmulatorError`.
+note: Re-digested on 2026-09-22 (wave 6 task H2-R, fix round 1) with a note,
+note: not a run, and with an A/B measurement OWED. The host was not idle
+note: (other lanes building), so the record was NOT re-taken.
+note: Two files under `remu64/src` changed, and the per-element delta is not
+note: one-signed -- the first version of this note said "one masked register
+note: write per REP element" and was wrong in both directions (review finding
+note: F6).
+note: `engine/instructions/string_ops.rs`: the twelve MOVS/STOS/LODS handlers
+note: became three calls into one `string_rep`. Per element it now **adds** a
+note: masked count write (`string_set_count`) and, with it, another
+note: `string_addr_width` walk over `inst.op_kind(i)` -- a fifth such walk per
+note: MOVS element where there were four -- and it **removes** the
+note: per-iteration `rflags.contains(Flags::DF)` read that every one of the
+note: twelve loops did, hoisting it above the loop. Net is plausibly a wash and
+note: is not claimed either way here; what is claimed is that no gated ratio
+note: can see it. On the fault path only: RIP goes back on the instruction and
+note: the conditional families restore their entry flags.
+note: `memory.rs`: `MemoryTrait::write` and `CowMemory::write` became
+note: all-or-nothing for a guest store (a straddling store must commit neither
+note: half -- measured against silicon, review finding F1). The single-region
+note: store, which is every store any bench workload makes, takes the same one
+note: lookup and one copy it always did; only a store that spans two regions
+note: (OwnedMemory) or two pages (CowMemory) walks the extent twice. One
+note: compare was added ahead of that lookup, for the empty write the old walk
+note: answered by never entering its loop.
+note: Why the four gated ratios cannot have moved: no workload in
+note: `benches/common/mod.rs` executes a string instruction or a straddling
+note: store at all -- hot_loop, straight_line and cold_line are
+note: inc/jmp/ALU/memory mixes over one dense region, and decode and fetch
+note: reach no handler. The dispatch match is the same shape (the same twelve
+note: `Mnemonic::` arms, each now one call), and nothing was added to the
+note: non-repeated per-instruction path beyond one `Result::is_err` on the
+note: success path of the eight conditional wrappers.
+note: **What is owed at D4**, and what this note cannot answer: an A/B
+note: absolute, `5b26101` versus this tree, of the **repeated** path -- `rep
+note: movsb`, `rep stosb` and `rep lodsb` at element widths 1/2/4/8 with a
+note: count large enough that the per-element cost dominates the dispatch, so
+note: the figure is **nanoseconds per element**, not per instruction -- at
+note: 64-bit and at `0x67` address size, because the width-4
+note: `string_write_sized` branch masks and the width-8 one does not. Plus a
+note: **non-repeated control**: one `movsb` and one `scasb` with no prefix, to
+note: confirm the single-element path did not regress. That control is the
+note: half this note's argument does not cover and the half no ratio will ever
+note: see. The workload itself was not added by this task:
+note: `benches/common/mod.rs` and `benches/ratios.rs` belong to H2-A in this
+note: wave, and this file refuses a workload that has no `absolute:` line --
+note: a line a busy host cannot honestly produce.
 note: Re-digested on 2026-09-22 (wave 6 task FAR) with a note, not a run: the
 note: host was not idle (other worktrees building), so the record was NOT
 note: re-taken. What changed under `remu64/src`: `control_flow.rs` gained
