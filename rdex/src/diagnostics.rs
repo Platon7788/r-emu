@@ -117,6 +117,7 @@
 //! | `PE0114` | `function-discovery-summary` | Note | what function discovery added to the map: `call rel32` targets found by the walk of `.pdata`'s extents, code pointers found through base relocations, the pointers each structural rule rejected, and on x86 the unproven call-target candidates (wave 6 task 11b) |
 //! | `PE0115` | `function-discovery-ceiling` | Degraded | a function-discovery ceiling was reached: a walked range longer than `MAX_FUNCTION_DECODE_BYTES` (decoded up to the cap), the image's `MAX_DISCOVERY_DECODE_BYTES_PER_IMAGE` spent (the walks after it not made), or `MAX_FUNCTION_CANDIDATES` candidates held (wave 6 task 11b) |
 //! | `PE0116` | `pdata-begin-in-filler` | Note | a primary `RUNTIME_FUNCTION` whose `BeginAddress` is inside the `int3` filler between functions: the run of `int3` there ends on a 16-byte boundary more aligned than `BeginAddress`, so it is alignment filler: the start is the first byte after it, the extent stays the one the table holds, and the entry is named with both addresses — or, when the entry is filler (`int3`, and any `nop`s) end to end, with the fact that it holds no instruction, and so belongs to no function here although the host's `RtlLookupFunctionEntry` still answers it; or a table naming a moved entry's own `BeginAddress`, joined to that function with any name it gives, and the name the function then has (wave 6 task PAD) |
+//! | `PE0120` | `import-descriptor-unnamed` | Degraded | an import descriptor with no lookup table (`OriginalFirstThunk == 0`) in an image read back out of memory: the loader overwrote its `FirstThunk`, the only table its names were in, so its slots are not listed; the entry names the library and the slot range `rebuild_imports_from_memory` resolves by address (`pe_imports::read_pe_imports_with_diagnostics`, and the function map and type recovery, which read imports through it; task R2 fix round 1) |
 //!
 //! The table is in code order and the registry is asserted to be in the
 //! same order, so each task's range is appended rather than interleaved:
@@ -669,6 +670,9 @@ pub const FUNCTION_DISCOVERY_CEILING: &str = "PE0115";
 // Wave 6 task PAD, in the block task 11b reserved.
 /// `PE0116`.
 pub const PDATA_BEGIN_IN_FILLER: &str = "PE0116";
+// Task R2 fix round 1, in the block PE0120..PE0129 it takes.
+/// `PE0120`.
+pub const IMPORT_DESCRIPTOR_UNNAMED: &str = "PE0120";
 
 /// The `PE0xxx` table, in code order — the module doc's table as data, so a
 /// test can hold the two to each other and a consumer can list what a code
@@ -1086,6 +1090,11 @@ pub const REGISTRY: &[CodeEntry] = &[
         code: PDATA_BEGIN_IN_FILLER,
         name: "pdata-begin-in-filler",
         severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: IMPORT_DESCRIPTOR_UNNAMED,
+        name: "import-descriptor-unnamed",
+        severities: &[Severity::Degraded],
     },
 ];
 

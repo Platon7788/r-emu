@@ -93,6 +93,10 @@ pub(crate) struct Module<'a> {
     /// `imports` then means "refused", not "none" (wave 6 task 11 fix
     /// round 1, I4).
     pub imports_refused: Option<String>,
+    /// Import descriptors of a module read back from memory whose names the
+    /// loader overwrote (no lookup table): their slots are not in `imports`,
+    /// and each sentence says which (R2 fix round 1, I1; `PE0120`).
+    pub imports_unnamed: Vec<String>,
     /// `(section, rva, length)` ranges a dump did not hold, read as zero.
     pub missing: Vec<(String, u32, u32)>,
     /// `file` or `memory`, for the summary.
@@ -179,6 +183,7 @@ impl<'a> Module<'a> {
             exports,
             imports: Vec::new(),
             imports_refused: None,
+            imports_unnamed: Vec::new(),
             missing: Vec::new(),
             source: "file",
             rich_verified: crate::pe_rich::read_rich_header(image.image())
@@ -186,13 +191,14 @@ impl<'a> Module<'a> {
             guard_fids: guard_fids(image),
         };
         module.functions.sort_by_key(|f| f.begin);
-        let (imports, refused) = import_slots(
+        let (imports, refused, unnamed) = import_slots(
             image.base(),
-            crate::pe_imports::read_pe_imports(image),
+            crate::pe_imports::read_pe_imports_with_notes(image),
             |va| module.read_ptr(va),
         );
         module.imports = imports;
         module.imports_refused = refused;
+        module.imports_unnamed = unnamed;
         Ok(module)
     }
 
@@ -303,6 +309,7 @@ impl<'a> Module<'a> {
             exports,
             imports: Vec::new(),
             imports_refused: None,
+            imports_unnamed: Vec::new(),
             missing,
             source: "memory",
             rich_verified: {
@@ -321,15 +328,16 @@ impl<'a> Module<'a> {
         // each slot's value is what the memory holds (a dump's bound
         // address).
         let listed = crate::pe_image::PeImage::from_mapped_memory(memory, base)
-            .and_then(|image| crate::pe_imports::read_pe_imports(&image));
+            .and_then(|image| crate::pe_imports::read_pe_imports_with_notes(&image));
         let width = module.width();
-        let (imports, refused) = import_slots(base, listed, |va| {
+        let (imports, refused, unnamed) = import_slots(base, listed, |va| {
             let mut word = [0u8; 8];
             memory.read(va, &mut word[..width]).ok()?;
             Some(u64::from_le_bytes(word))
         });
         module.imports = imports;
         module.imports_refused = refused;
+        module.imports_unnamed = unnamed;
         Ok(module)
     }
 
@@ -625,13 +633,17 @@ fn should_scan(characteristics: u32, raw_size: u32, options: &RecoverOptions) ->
 /// returned as its sentence, for the scan summary.
 fn import_slots(
     base: u64,
-    listed: anyhow::Result<Vec<crate::pe_imports::PeImport>>,
+    listed: anyhow::Result<(
+        Vec<crate::pe_imports::PeImport>,
+        Vec<crate::pe_imports::ImportNote>,
+    )>,
     value_at: impl Fn(u64) -> Option<u64>,
-) -> (Vec<ImportSlot>, Option<String>) {
-    let list = match listed {
-        Ok(list) => list,
-        Err(error) => return (Vec::new(), Some(format!("{error:#}"))),
+) -> (Vec<ImportSlot>, Option<String>, Vec<String>) {
+    let (list, notes) = match listed {
+        Ok(listed) => listed,
+        Err(error) => return (Vec::new(), Some(format!("{error:#}")), Vec::new()),
     };
+    let unnamed = notes.iter().map(ToString::to_string).collect();
     let mut out = Vec::new();
     for import in list {
         let crate::pe_imports::ImportName::Named(name) = import.name else {
@@ -647,7 +659,7 @@ fn import_slots(
             value: value_at(slot_va).unwrap_or(0),
         });
     }
-    (out, None)
+    (out, None, unnamed)
 }
 
 // ===========================================================================
@@ -887,6 +899,16 @@ pub(crate) fn recover(
             format!("section {section}"),
             format!(
                 "RVA {rva:#x}+{len:#x} of section `{section}` is not in the memory: read as zero, so nothing in it was found"
+            ),
+        );
+    }
+    for sentence in &module.imports_unnamed {
+        sink.degraded(
+            diagnostics::IMPORT_DESCRIPTOR_UNNAMED,
+            "import directory",
+            "import descriptor",
+            format!(
+                "no Itanium typeinfo is resolved through this descriptor's imports: {sentence}"
             ),
         );
     }
@@ -1268,6 +1290,7 @@ mod tests {
             exports: HashMap::new(),
             imports: Vec::new(),
             imports_refused: None,
+            imports_unnamed: Vec::new(),
             missing: Vec::new(),
             source: "test",
             rich_verified: false,

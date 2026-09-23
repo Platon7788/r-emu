@@ -114,8 +114,10 @@ mod host {
     ) -> usize {
         let in_note = |import: &PeImport| {
             notes.iter().any(|note| {
-                note.iat_range()
-                    .is_some_and(|(rva, size)| import.iat_rva >= rva && import.iat_rva < rva + size)
+                note.iat_range().is_some_and(|(rva, size)| {
+                    let end = u64::from(rva) + u64::from(size);
+                    import.iat_rva >= rva && u64::from(import.iat_rva) < end
+                })
             })
         };
         let noted: Vec<&PeImport> = file.iter().filter(|import| in_note(import)).collect();
@@ -362,10 +364,20 @@ mod host {
                 ),
             };
             *kinds.entry(kind).or_default() += 1;
-            assert!(
-                read_pe_delay_imports_from_memory_typed(&memory, module.base_address).is_err(),
-                "{name}: delay-load read from a dump that holds none of its pages"
-            );
+            let delay = read_pe_delay_imports_from_memory_typed(&memory, module.base_address)
+                .err()
+                .unwrap_or_else(|| {
+                    panic!("{name}: delay-load read from a dump that holds none of its pages")
+                });
+            match (&delay, headers_captured) {
+                (PeImportsError::Headers { .. }, false) => {}
+                (PeImportsError::Unreadable { what, .. }, true) => {
+                    assert!(what.contains("delay-load descriptor 0"), "{name}: {delay}");
+                }
+                (other, _) => panic!(
+                    "{name} (header page captured: {headers_captured}): the delay-load reader refused, but not for the missing pages: {other}"
+                ),
+            }
         }
         assert_eq!(
             kinds.get("unreadable"),
@@ -500,6 +512,236 @@ mod host {
         eprintln!(
             "imports from memory (no lookup table, host-bound): {note}\n  rebuilt by address: {}",
             lines.join(", ")
+        );
+    }
+
+    /// One import as both readers are compared on: library, name or
+    /// `#ordinal`, slot RVA.
+    type Row = (String, String, u32);
+
+    /// `object` 0.40's own import and delay-load readers over the raw file —
+    /// the reader `read_pe_imports` used until task R2, and still a
+    /// dependency: `Err` when it cannot read the tables.
+    fn object_rows<Pe: object::read::pe::ImageNtHeaders>(
+        bytes: &[u8],
+        width: u32,
+    ) -> Result<(Vec<Row>, Vec<Row>), String> {
+        use object::LittleEndian as LE;
+        use object::read::pe::{ImageThunkData, Import, PeFile};
+        let file = PeFile::<Pe>::parse(bytes).map_err(|e| format!("parse: {e}"))?;
+        let text = |import: Import<'_>| match import {
+            Import::Ordinal(ordinal) => format!("#{ordinal}"),
+            Import::Name(_, name) => String::from_utf8_lossy(name).into_owned(),
+        };
+        let mut imports = Vec::new();
+        if let Some(table) = file
+            .import_table()
+            .map_err(|e| format!("import table: {e}"))?
+        {
+            let mut descriptors = table
+                .descriptors()
+                .map_err(|e| format!("descriptors: {e}"))?;
+            while let Some(descriptor) = descriptors.next().map_err(|e| format!("chain: {e}"))? {
+                let library = String::from_utf8_lossy(
+                    table
+                        .name(descriptor.name.get(LE))
+                        .map_err(|e| format!("library: {e}"))?,
+                )
+                .into_owned();
+                let first_thunk = descriptor.first_thunk.get(LE);
+                let original = descriptor.original_first_thunk.get(LE);
+                let mut thunks = table
+                    .thunks(if original != 0 { original } else { first_thunk })
+                    .map_err(|e| format!("thunks of {library}: {e}"))?;
+                let mut index = 0u32;
+                while let Some(thunk) = thunks
+                    .next::<Pe>()
+                    .map_err(|e| format!("thunk of {library}: {e}"))?
+                {
+                    let import = table.import::<Pe>(thunk).map_err(|e| {
+                        format!("import of {library} at {:#x}: {e}", thunk.address())
+                    })?;
+                    imports.push((library.clone(), text(import), first_thunk + index * width));
+                    index += 1;
+                }
+            }
+        }
+        let mut delay = Vec::new();
+        if let Some(table) = file
+            .delay_load_import_table()
+            .map_err(|e| format!("delay table: {e}"))?
+        {
+            let mut descriptors = table
+                .descriptors()
+                .map_err(|e| format!("delay descriptors: {e}"))?;
+            while let Some(descriptor) = descriptors
+                .next()
+                .map_err(|e| format!("delay chain: {e}"))?
+            {
+                let library = String::from_utf8_lossy(
+                    table
+                        .name(descriptor.dll_name_rva.get(LE))
+                        .map_err(|e| format!("delay library: {e}"))?,
+                )
+                .into_owned();
+                let iat = descriptor.import_address_table_rva.get(LE);
+                let mut thunks = table
+                    .thunks(descriptor.import_name_table_rva.get(LE))
+                    .map_err(|e| format!("delay thunks of {library}: {e}"))?;
+                let mut index = 0u32;
+                while let Some(thunk) = thunks
+                    .next::<Pe>()
+                    .map_err(|e| format!("delay thunk of {library}: {e}"))?
+                {
+                    let import = table
+                        .import::<Pe>(thunk)
+                        .map_err(|e| format!("delay import of {library}: {e}"))?;
+                    delay.push((library.clone(), text(import), iat + index * width));
+                    index += 1;
+                }
+            }
+        }
+        Ok((imports, delay))
+    }
+
+    fn our_rows(imports: &[PeImport]) -> Vec<Row> {
+        imports
+            .iter()
+            .map(|import| {
+                let name = match &import.name {
+                    ImportName::Named(name) => name.clone(),
+                    ImportName::Ordinal(ordinal) => format!("#{ordinal}"),
+                };
+                (import.library.clone(), name, import.iat_rva)
+            })
+            .collect()
+    }
+
+    /// Leg 4 (R2 fix round 1, I3): the core that replaced `object`'s import
+    /// reader, held to it over every System32 and SysWOW64 image both can
+    /// read. Every import and delay-load import must match, entry for entry;
+    /// the five answers the core changed on purpose (whole-zero terminator,
+    /// `ThunkNotAnRva`, `NameTooLong`, `EmptyImportName`,
+    /// `BoundWithoutLookupTable`) are counted by name, and on these shipped
+    /// images every count must be 0. An image `object` cannot read, or
+    /// `PeImage::load` refuses, is counted and left out; one the core
+    /// refuses and `object` reads fails the test naming the refusal.
+    #[test]
+    fn the_core_reads_what_objects_import_reader_reads_on_every_system_image() {
+        if dump_fixture::skip_unless_windows_x64(STRICT) {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let mut lines = Vec::new();
+        let mut longest_name = (0usize, String::new());
+        let mut longest_library = (0usize, String::new());
+        for dir in [r"C:\Windows\System32", r"C:\Windows\SysWOW64"] {
+            let (mut files, mut compared, mut unloadable, mut object_refused) =
+                (0usize, 0usize, 0usize, 0usize);
+            let (mut rows, mut delay_rows) = (0usize, 0usize);
+            let mut declared: BTreeMap<&'static str, usize> = BTreeMap::new();
+            let mut entries: Vec<_> = std::fs::read_dir(dir)
+                .unwrap()
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    let name = path.to_string_lossy().to_ascii_lowercase();
+                    name.ends_with(".dll") || name.ends_with(".exe")
+                })
+                .collect();
+            entries.sort();
+            for path in entries {
+                let Ok(bytes) = std::fs::read(&path) else {
+                    continue;
+                };
+                files += 1;
+                let Ok(image) = PeImage::load(&bytes) else {
+                    unloadable += 1;
+                    continue;
+                };
+                let reference = if image.is_64_bit() {
+                    object_rows::<object::pe::ImageNtHeaders64>(&bytes, 8)
+                } else {
+                    object_rows::<object::pe::ImageNtHeaders32>(&bytes, 4)
+                };
+                let Ok((object_imports, object_delay)) = reference else {
+                    object_refused += 1;
+                    continue;
+                };
+                let name = path.display().to_string();
+                let ours = match rdex::read_pe_imports_typed(&image) {
+                    Ok(ours) => ours,
+                    Err(error) => {
+                        let class = match error {
+                            PeImportsError::ThunkNotAnRva { .. } => "ThunkNotAnRva",
+                            PeImportsError::NameTooLong { .. } => "NameTooLong",
+                            PeImportsError::EmptyImportName { .. } => "EmptyImportName",
+                            PeImportsError::BoundWithoutLookupTable { .. } => {
+                                "BoundWithoutLookupTable"
+                            }
+                            other => {
+                                panic!("{name}: the core refuses what object reads: {other}")
+                            }
+                        };
+                        *declared.entry(class).or_default() += 1;
+                        continue;
+                    }
+                };
+                let ours_delay = rdex::read_pe_delay_imports_typed(&image)
+                    .unwrap_or_else(|error| panic!("{name}: delay-load: {error}"));
+                for import in ours.iter().chain(&ours_delay) {
+                    if let ImportName::Named(text) = &import.name
+                        && text.len() > longest_name.0
+                    {
+                        longest_name = (text.len(), format!("{name}: {text}"));
+                    }
+                    if import.library.len() > longest_library.0 {
+                        longest_library =
+                            (import.library.len(), format!("{name}: {}", import.library));
+                    }
+                }
+                for (what, ours, theirs) in [
+                    ("imports", our_rows(&ours), object_imports),
+                    ("delay-load imports", our_rows(&ours_delay), object_delay),
+                ] {
+                    if ours != theirs {
+                        // The one declared class that shows as a longer list:
+                        // object stops at a thunk whose low 31 bits are zero.
+                        if theirs.len() < ours.len() && ours.starts_with(&theirs) {
+                            *declared.entry("WholeZeroTerminator").or_default() += 1;
+                            continue;
+                        }
+                        let first = ours.iter().zip(&theirs).position(|(a, b)| a != b);
+                        panic!(
+                            "{name}: {what} differ ({} ours, {} object's), first at {first:?}: ours {:?}, object's {:?}",
+                            ours.len(),
+                            theirs.len(),
+                            first.and_then(|i| ours.get(i)),
+                            first.and_then(|i| theirs.get(i))
+                        );
+                    }
+                }
+                rows += ours.len();
+                delay_rows += ours_delay.len();
+                compared += 1;
+            }
+            assert!(compared >= 1000, "{dir}: only {compared} images compared");
+            assert!(
+                declared.values().all(|&count| count == 0),
+                "{dir}: a declared class on a shipped image: {declared:?}"
+            );
+            lines.push(format!(
+                "{dir}: {files} files, {compared} compared ({rows} imports and {delay_rows} delay-load imports equal to object's), {unloadable} refused by PeImage::load, {object_refused} object could not read, declared classes {declared:?}"
+            ));
+        }
+        eprintln!(
+            "imports core vs object 0.40 ({:.1} s):\n  {}\n  longest import name: {} bytes ({})\n  longest library name: {} bytes ({})",
+            started.elapsed().as_secs_f64(),
+            lines.join("\n  "),
+            longest_name.0,
+            longest_name.1,
+            longest_library.0,
+            longest_library.1
         );
     }
 

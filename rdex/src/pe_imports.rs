@@ -111,10 +111,11 @@ use anyhow::{Context, Result, bail};
 use object::pe;
 use remu64::memory::MemoryTrait;
 
+use crate::diagnostics::{self, Diagnostics, Refusal};
 use crate::executor::FunctionExecutor;
 use crate::limits::{MAX_IAT_SLOTS, MAX_IMPORT_DESCRIPTORS, MAX_IMPORT_NAME_LENGTH};
-use crate::pe_exports::{MappedModule, RvaSource};
-use crate::pe_image::{MappedHeaders, PeImage, directory_slot, mapped_headers};
+use crate::pe_exports::{MappedModule, RvaSource, TaintedRead};
+use crate::pe_image::{ImageSource, MappedHeaders, PeImage, directory_slot, mapped_headers};
 use crate::process_trait::ProcessArchitecture;
 use crate::winapi::WindowsEnvironment;
 
@@ -415,15 +416,36 @@ impl ImportBinding {
 /// mapped image, and [`read_pe_imports_from_memory`] is the same core over
 /// guest memory, through the [`RvaSource`] the export readers share; the
 /// one rule that differs between the backings — a descriptor with no lookup
-/// table — is argued there. Until R2 this reader went through `object`'s
-/// `ImportTable`; the core reads by RVA with the loader's rules instead,
-/// and the three places that changes an answer are all refusals of input
-/// `object` accepted: a thunk list ends at a thunk whose **whole** value is
-/// zero (`object` stopped at one whose low 31 bits were), a named thunk
-/// whose value does not fit a 32-bit RVA is refused naming it
-/// ([`PeImportsError::ThunkNotAnRva`]; `object` masked it to 31 bits), and
-/// a library or import name longer than [`MAX_IMPORT_NAME_LENGTH`] is
-/// refused, as the export readers refuse theirs.
+/// table — is argued there. **An image whose bytes came out of a process**
+/// — [`PeImage::from_mapped_memory`] ([`ImageSource::Mapped`]) or a
+/// consumer's dump copy ([`ImageSource::Dump`]) — is read as memory, not as
+/// a file (R2 fix round 1, I1): its `FirstThunk` is bound, so a descriptor
+/// with no lookup table is noted ([`read_pe_imports_with_notes`]), never
+/// named out of an address.
+///
+/// Until R2 this reader went through `object`'s `ImportTable`; the core
+/// reads by RVA with the loader's rules instead, and the five places that
+/// changes an answer are all refusals of input `object` accepted:
+///
+/// 1. a thunk list ends at a thunk whose **whole** value is zero (`object`
+///    stopped at one whose low 31 bits were);
+/// 2. a named thunk whose value does not fit a 32-bit RVA is refused naming
+///    it ([`PeImportsError::ThunkNotAnRva`]; `object` masked it to 31 bits);
+/// 3. a library or import name longer than [`MAX_IMPORT_NAME_LENGTH`] is
+///    refused, as the export readers refuse theirs;
+/// 4. a hint/name entry whose name is empty is refused
+///    ([`PeImportsError::EmptyImportName`]; the old reader answered
+///    `Named("")` — R2 fix round 1, I2);
+/// 5. a descriptor the file says was bound (`TimeDateStamp != 0`) that has
+///    no lookup table is refused
+///    ([`PeImportsError::BoundWithoutLookupTable`]): its `FirstThunk` holds
+///    addresses and no table holds the names (R2 fix round 1, M4; measured
+///    2026-09-23: none of the 548 descriptors without a lookup table on
+///    this host is marked bound).
+///
+/// Held to `object` 0.40's reader over every System32 and SysWOW64 image it
+/// parses by `pe_imports_memory_host_oracle.rs`
+/// (`the_core_reads_what_objects_import_reader_reads_on_every_system_image`).
 pub fn read_pe_imports(image: &PeImage) -> Result<Vec<PeImport>> {
     read_pe_imports_typed(image).map_err(anyhow::Error::from)
 }
@@ -434,17 +456,100 @@ pub fn read_pe_imports(image: &PeImage) -> Result<Vec<PeImport>> {
 pub fn read_pe_imports_typed(
     image: &PeImage,
 ) -> std::result::Result<Vec<PeImport>, PeImportsError> {
+    read_pe_imports_with_notes_typed(image).map(|(imports, _)| imports)
+}
+
+/// [`read_pe_imports`], with every descriptor whose slots could not be named
+/// said — which happens only for an image read back from memory (R2 fix
+/// round 1, I1).
+pub fn read_pe_imports_with_notes(image: &PeImage) -> Result<(Vec<PeImport>, Vec<ImportNote>)> {
+    read_pe_imports_with_notes_typed(image).map_err(anyhow::Error::from)
+}
+
+/// [`read_pe_imports_with_notes`] with its refusal typed.
+pub fn read_pe_imports_with_notes_typed(
+    image: &PeImage,
+) -> std::result::Result<(Vec<PeImport>, Vec<ImportNote>), PeImportsError> {
+    walk_image_imports(image).map(|walk| (walk.imports, walk.notes))
+}
+
+/// [`read_pe_imports_typed`] with everything the walk found as a
+/// [`Diagnostics`] (R2 fix round 1, I1 and M3): one `Degraded`
+/// [`diagnostics::IMPORT_DESCRIPTOR_UNNAMED`] (`PE0120`) entry per
+/// descriptor an image read back from memory could not name, and — over an
+/// image loaded under `TruncatedFilePolicy::MapWhatIsThere` — one
+/// `Degraded` `PE0016` entry per table or string read from a zeroed tail,
+/// as [`crate::pe_exports::read_pe_exports_with_diagnostics`] reports its
+/// own.
+pub fn read_pe_imports_with_diagnostics(
+    image: &PeImage,
+) -> std::result::Result<(Vec<PeImport>, Diagnostics), PeImportsError> {
+    let walk = walk_image_imports(image)?;
+    let mut found = Diagnostics::new();
+    for note in &walk.notes {
+        found.push(note_diagnostic(note));
+    }
+    push_tainted(&mut found, image, &walk.tainted);
+    Ok((walk.imports, found))
+}
+
+/// The import walk over a [`PeImage`], by the backing its source is.
+fn walk_image_imports(image: &PeImage) -> Walk<ImportWalk> {
     let Some(directory_rva) = image.data_directory_rva(pe::IMAGE_DIRECTORY_ENTRY_IMPORT) else {
-        return Ok(Vec::new());
+        return Ok(ImportWalk {
+            imports: Vec::new(),
+            notes: Vec::new(),
+            tainted: Vec::new(),
+        });
     };
     walk_imports(
         image,
         ThunkWidth::of(image),
         directory_rva,
         image.data_directory(pe::IMAGE_DIRECTORY_ENTRY_IAT),
-        Backing::File,
+        Backing::of(image),
     )
-    .map(|(imports, _)| imports)
+}
+
+/// An [`ImportNote`] as a `Degraded` `PE0120` entry.
+fn note_diagnostic(note: &ImportNote) -> Refusal {
+    let subject = match note {
+        ImportNote::NoNameTable {
+            library,
+            descriptor,
+            ..
+        } => format!("import descriptor {descriptor} (`{library}`)"),
+    };
+    Refusal::degraded(
+        subject,
+        note.to_string(),
+        diagnostics::IMPORT_DESCRIPTOR_UNNAMED,
+    )
+}
+
+/// One `Degraded` `PE0016` entry per read from a zeroed tail, naming the
+/// section — the export core's shape.
+fn push_tainted(found: &mut Diagnostics, image: &PeImage, tainted: &[TaintedRead]) {
+    for read in tainted {
+        let (tail_rva, tail_len) = read.range;
+        let section = image
+            .sections()
+            .iter()
+            .find(|s| s.rva <= tail_rva && tail_rva < s.end_rva())
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| "no section".to_string());
+        found.push(Refusal::degraded(
+            format!("section {section}"),
+            format!(
+                "{} at RVA {:#x} ({:#x} bytes) overlaps RVA {tail_rva:#x}..{:#x} of section `{section}`, which is zero because the file ended inside it (PE0008): what was read there is zeros, not the file",
+                read.what,
+                read.rva,
+                read.size,
+                u64::from(tail_rva) + u64::from(tail_len)
+            ),
+            diagnostics::READ_FROM_TRUNCATED_TAIL,
+        ));
+    }
 }
 
 /// Read the delay-load import directory into the same [`PeImport`] shape as
@@ -465,11 +570,22 @@ pub fn read_pe_delay_imports(image: &PeImage) -> Result<Vec<PeImport>> {
 pub fn read_pe_delay_imports_typed(
     image: &PeImage,
 ) -> std::result::Result<Vec<PeImport>, PeImportsError> {
+    read_pe_delay_imports_with_diagnostics(image).map(|(imports, _)| imports)
+}
+
+/// [`read_pe_delay_imports_typed`] with every read from a zeroed tail as a
+/// `Degraded` `PE0016` entry (R2 fix round 1, M3).
+pub fn read_pe_delay_imports_with_diagnostics(
+    image: &PeImage,
+) -> std::result::Result<(Vec<PeImport>, Diagnostics), PeImportsError> {
     let Some(directory_rva) = image.data_directory_rva(pe::IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT)
     else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Diagnostics::new()));
     };
-    walk_delay_imports(image, ThunkWidth::of(image), directory_rva)
+    let (imports, tainted) = walk_delay_imports(image, ThunkWidth::of(image), directory_rva)?;
+    let mut found = Diagnostics::new();
+    push_tainted(&mut found, image, &tainted);
+    Ok((imports, found))
 }
 
 /// The import directory of the module **mapped in guest memory** at `base`
@@ -569,6 +685,7 @@ pub fn read_pe_imports_from_memory_with_notes_typed(
         iat_directory,
         Backing::Memory,
     )
+    .map(|walk| (walk.imports, walk.notes))
 }
 
 /// The delay-load import directory of the module mapped in guest memory at
@@ -617,7 +734,7 @@ pub fn read_pe_delay_imports_from_memory_typed(
     if directory_rva == 0 {
         return Ok(Vec::new());
     }
-    walk_delay_imports(&module, width_of(&headers), directory_rva)
+    walk_delay_imports(&module, width_of(&headers), directory_rva).map(|(imports, _)| imports)
 }
 
 /// The module at `base` as an [`RvaSource`], with its headers.
@@ -653,10 +770,29 @@ fn width_of(headers: &MappedHeaders) -> ThunkWidth {
 /// of a descriptor with no lookup table come from.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Backing {
-    /// The file's mapped image: `FirstThunk` still holds hint/name RVAs.
+    /// The file's mapped image: `FirstThunk` still holds hint/name RVAs —
+    /// unless the descriptor says it was bound, which is refused
+    /// ([`PeImportsError::BoundWithoutLookupTable`]).
     File,
     /// A loaded module: `FirstThunk` holds what the loader bound.
     Memory,
+}
+
+impl Backing {
+    /// The backing a [`PeImage`] is: memory when its bytes came out of a
+    /// process — read back by [`PeImage::from_mapped_memory`]
+    /// ([`ImageSource::Mapped`]) or taken from a dump by the consumer
+    /// ([`ImageSource::Dump`]) — and the file otherwise (R2 fix round 1,
+    /// I1: the symbolizer, the function map and type recovery all hand
+    /// [`read_pe_imports`] an image read back from memory, whose
+    /// `FirstThunk` the loader has bound).
+    fn of(image: &PeImage) -> Self {
+        if matches!(image.source(), ImageSource::Mapped | ImageSource::Dump) {
+            Backing::Memory
+        } else {
+            Backing::File
+        }
+    }
 }
 
 /// `sizeof(IMAGE_IMPORT_DESCRIPTOR)`.
@@ -667,15 +803,32 @@ const DELAY_DESCRIPTOR_SIZE: u32 = 32;
 /// a page the backing does not hold is read and one that runs into it is
 /// refused naming the read.
 const STRING_CHUNK: u32 = 0x1000;
+/// The first read of a string: most import names are shorter, so a string
+/// costs one small read rather than the rest of its page (fix round 1, M5).
+const STRING_FIRST_CHUNK: u32 = 64;
 
 type Walk<T> = std::result::Result<T, PeImportsError>;
 
+/// What a thing being read is called in an error — built only when there is
+/// an error (or a read from a zeroed tail) to name it in (fix round 1, M5).
+type What<'w> = &'w dyn Fn() -> String;
+
+/// What the import walk produced: the imports, what memory could not name,
+/// and the reads that came from a zeroed tail.
+struct ImportWalk {
+    imports: Vec<PeImport>,
+    notes: Vec<ImportNote>,
+    tainted: Vec<TaintedRead>,
+}
+
 /// Bounds-checked reads by RVA over an [`RvaSource`], every range checked
-/// against `SizeOfImage` before it is read.
+/// against `SizeOfImage` before it is read, and every read that overlaps a
+/// range the file did not hold ([`RvaSource::truncated_ranges`]) recorded.
 struct Reader<'a> {
     source: &'a dyn RvaSource,
     who: String,
     size_of_image: u32,
+    tainted: std::cell::RefCell<Vec<TaintedRead>>,
 }
 
 impl<'a> Reader<'a> {
@@ -684,14 +837,15 @@ impl<'a> Reader<'a> {
             source,
             who: source.who(),
             size_of_image: source.size_of_image(),
+            tainted: std::cell::RefCell::new(Vec::new()),
         }
     }
 
-    fn inside(&self, what: &str, rva: u32, size: u32) -> Walk<()> {
+    fn inside(&self, what: What<'_>, rva: u32, size: u32) -> Walk<()> {
         if u64::from(rva) + u64::from(size) > u64::from(self.size_of_image) {
             return Err(PeImportsError::OutsideImage {
                 image: self.who.clone(),
-                what: what.to_string(),
+                what: what(),
                 rva,
                 size,
                 size_of_image: self.size_of_image,
@@ -700,42 +854,61 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    fn read(&self, what: &str, rva: u32, into: &mut [u8]) -> Walk<()> {
+    fn read(&self, what: What<'_>, rva: u32, into: &mut [u8]) -> Walk<()> {
         let size = u32::try_from(into.len()).unwrap_or(u32::MAX);
         self.inside(what, rva, size)?;
         self.source
             .read(rva, into)
             .map_err(|error| PeImportsError::Unreadable {
                 image: self.who.clone(),
-                what: what.to_string(),
+                what: what(),
                 rva,
                 reason: format!("{error:#}"),
-            })
+            })?;
+        let read_end = u64::from(rva) + u64::from(size);
+        for &(tail_rva, tail_len) in self.source.truncated_ranges() {
+            let tail_end = u64::from(tail_rva) + u64::from(tail_len);
+            if u64::from(rva) < tail_end && u64::from(tail_rva) < read_end {
+                self.tainted.borrow_mut().push(TaintedRead {
+                    what: what(),
+                    rva,
+                    size,
+                    range: (tail_rva, tail_len),
+                });
+            }
+        }
+        Ok(())
     }
 
-    fn thunk(&self, what: &str, rva: u32, width: ThunkWidth) -> Walk<u64> {
+    fn thunk(&self, what: What<'_>, rva: u32, width: ThunkWidth) -> Walk<u64> {
         let mut bytes = [0u8; 8];
         self.read(what, rva, &mut bytes[..width.bytes()])?;
         Ok(u64::from_le_bytes(bytes))
     }
 
     /// A NUL-terminated string at `rva`, at most [`MAX_IMPORT_NAME_LENGTH`]
-    /// bytes before the NUL, read a page at a time.
-    fn c_string(&self, what: &str, rva: u32) -> Walk<Vec<u8>> {
+    /// bytes before the NUL: a first read of [`STRING_FIRST_CHUNK`] bytes,
+    /// then the rest a page at a time.
+    fn c_string(&self, what: What<'_>, rva: u32) -> Walk<Vec<u8>> {
         self.inside(what, rva, 1)?;
         let mut bytes = Vec::new();
         let mut at = rva;
+        let mut first = true;
         loop {
             if at >= self.size_of_image {
                 return Err(PeImportsError::StringUnterminated {
                     image: self.who.clone(),
-                    what: what.to_string(),
+                    what: what(),
                     rva,
                     size_of_image: self.size_of_image,
                 });
             }
             let page_end = (at / STRING_CHUNK + 1).saturating_mul(STRING_CHUNK);
-            let chunk_end = page_end.min(self.size_of_image);
+            let mut chunk_end = page_end.min(self.size_of_image);
+            if first {
+                chunk_end = chunk_end.min(at.saturating_add(STRING_FIRST_CHUNK));
+                first = false;
+            }
             let mut chunk = vec![0u8; (chunk_end - at) as usize];
             self.read(what, at, &mut chunk)?;
             let nul = chunk.iter().position(|&byte| byte == 0);
@@ -743,7 +916,7 @@ impl<'a> Reader<'a> {
             if bytes.len() > MAX_IMPORT_NAME_LENGTH {
                 return Err(PeImportsError::NameTooLong {
                     image: self.who.clone(),
-                    what: what.to_string(),
+                    what: what(),
                     rva,
                     cap: MAX_IMPORT_NAME_LENGTH,
                 });
@@ -757,17 +930,21 @@ impl<'a> Reader<'a> {
 
     /// `base + index * stride` as an RVA, refused as outside the image when
     /// it overflows 32 bits.
-    fn element(&self, what: &str, base: u32, index: u32, stride: u32) -> Walk<u32> {
+    fn element(&self, what: What<'_>, base: u32, index: u32, stride: u32) -> Walk<u32> {
         u64::from(index)
             .checked_mul(u64::from(stride))
             .and_then(|offset| u32::try_from(u64::from(base) + offset).ok())
             .ok_or_else(|| PeImportsError::OutsideImage {
                 image: self.who.clone(),
-                what: what.to_string(),
+                what: what(),
                 rva: base,
                 size: index.saturating_mul(stride).saturating_add(stride),
                 size_of_image: self.size_of_image,
             })
+    }
+
+    fn into_tainted(self) -> Vec<TaintedRead> {
+        self.tainted.into_inner()
     }
 }
 
@@ -789,7 +966,7 @@ fn thunk_name(
         value,
     })?;
     // The two-byte hint first, then the name after it.
-    let what = format!("the hint/name entry of import {index} of `{library}`");
+    let what = || format!("the hint/name entry of import {index} of `{library}`");
     reader.inside(&what, hint_name_rva, 2)?;
     let name_rva = hint_name_rva + 2;
     let name = reader.c_string(&what, name_rva)?;
@@ -807,16 +984,17 @@ fn thunk_name(
 
 /// **The import core.** The descriptor chain at `directory_rva`, each
 /// descriptor's names from its lookup table — or, with none, from
-/// `FirstThunk` on a [`Backing::File`] and nowhere on a
-/// [`Backing::Memory`] (an [`ImportNote::NoNameTable`] instead) — and each
-/// slot held to `iat_directory` when the image declares one.
+/// `FirstThunk` on a [`Backing::File`] whose descriptor is not bound, and
+/// nowhere on a [`Backing::Memory`] (an [`ImportNote::NoNameTable`]
+/// instead) — and each slot held to `iat_directory` when the image
+/// declares one.
 fn walk_imports(
     source: &dyn RvaSource,
     width: ThunkWidth,
     directory_rva: u32,
     iat_directory: Option<(u32, u32)>,
     backing: Backing,
-) -> Walk<(Vec<PeImport>, Vec<ImportNote>)> {
+) -> Walk<ImportWalk> {
     let reader = Reader::new(source);
     let stride = width.bytes() as u32;
     let mut imports = Vec::new();
@@ -824,7 +1002,7 @@ fn walk_imports(
     let mut slots_read = 0u32;
     let mut descriptor_count = 0usize;
     for descriptor in 0u32.. {
-        let what = format!("import descriptor {descriptor}");
+        let what = || format!("import descriptor {descriptor}");
         let at = reader.element(&what, directory_rva, descriptor, IMPORT_DESCRIPTOR_SIZE)?;
         let mut raw = [0u8; IMPORT_DESCRIPTOR_SIZE as usize];
         reader
@@ -843,10 +1021,11 @@ fn walk_imports(
             ])
         };
         let original = field(0);
+        let time_date_stamp = field(4);
         let library_rva = field(12);
         let first_thunk = field(16);
         let library = String::from_utf8_lossy(&reader.c_string(
-            &format!("the library name of import descriptor {descriptor}"),
+            &|| format!("the library name of import descriptor {descriptor}"),
             library_rva,
         )?)
         .into_owned();
@@ -859,19 +1038,11 @@ fn walk_imports(
 
         if original == 0 && backing == Backing::Memory {
             // The loader wrote over the only table the names were in.
+            let table = || format!("the import address table of `{library}`");
             let mut slots = 0u32;
             loop {
-                let slot = reader.element(
-                    &format!("the import address table of `{library}`"),
-                    first_thunk,
-                    slots,
-                    stride,
-                )?;
-                let value = reader.thunk(
-                    &format!("the import address table of `{library}`"),
-                    slot,
-                    width,
-                )?;
+                let slot = reader.element(&table, first_thunk, slots, stride)?;
+                let value = reader.thunk(&table, slot, width)?;
                 if value == 0 {
                     break;
                 }
@@ -890,9 +1061,19 @@ fn walk_imports(
             }
             continue;
         }
+        if original == 0 && time_date_stamp != 0 {
+            // The file says this descriptor was bound: its FirstThunk holds
+            // addresses, and there is no other table the names are in.
+            return Err(PeImportsError::BoundWithoutLookupTable {
+                image: reader.who.clone(),
+                library,
+                descriptor,
+                time_date_stamp,
+            });
+        }
 
         let name_thunks_rva = if original != 0 { original } else { first_thunk };
-        let table = format!("the thunk table of `{library}`");
+        let table = || format!("the thunk table of `{library}`");
         for index in 0u32.. {
             let thunk_rva = reader.element(&table, name_thunks_rva, index, stride)?;
             let value = reader.thunk(&table, thunk_rva, width)?;
@@ -945,24 +1126,29 @@ fn walk_imports(
             });
         }
     }
-    Ok((imports, notes))
+    Ok(ImportWalk {
+        imports,
+        notes,
+        tainted: reader.into_tainted(),
+    })
 }
 
 /// **The delay-load core.** The descriptor chain at `directory_rva`, each
 /// descriptor's names from its own name table, each slot at
-/// `ImportAddressTableRVA + index * width`.
+/// `ImportAddressTableRVA + index * width`; with the reads that came from a
+/// zeroed tail.
 fn walk_delay_imports(
     source: &dyn RvaSource,
     width: ThunkWidth,
     directory_rva: u32,
-) -> Walk<Vec<PeImport>> {
+) -> Walk<(Vec<PeImport>, Vec<TaintedRead>)> {
     let reader = Reader::new(source);
     let stride = width.bytes() as u32;
     let mut imports = Vec::new();
     let mut slots_read = 0u32;
     let mut descriptor_count = 0usize;
     for descriptor in 0u32.. {
-        let what = format!("delay-load descriptor {descriptor}");
+        let what = || format!("delay-load descriptor {descriptor}");
         let at = reader.element(&what, directory_rva, descriptor, DELAY_DESCRIPTOR_SIZE)?;
         let mut raw = [0u8; DELAY_DESCRIPTOR_SIZE as usize];
         reader
@@ -988,7 +1174,7 @@ fn walk_delay_imports(
             });
         }
         let library = String::from_utf8_lossy(&reader.c_string(
-            &format!("the library name of delay-load descriptor {descriptor}"),
+            &|| format!("the library name of delay-load descriptor {descriptor}"),
             field(4),
         )?)
         .into_owned();
@@ -1003,7 +1189,7 @@ fn walk_delay_imports(
             });
         }
 
-        let table = format!("the delay-load name table of `{library}`");
+        let table = || format!("the delay-load name table of `{library}`");
         for index in 0u32.. {
             let thunk_rva = reader.element(&table, name_thunks_rva, index, stride)?;
             let value = reader.thunk(&table, thunk_rva, width)?;
@@ -1034,7 +1220,7 @@ fn walk_delay_imports(
             });
         }
     }
-    Ok(imports)
+    Ok((imports, reader.into_tainted()))
 }
 
 /// Count one more descriptor of a chain, refusing the one past
@@ -1167,6 +1353,19 @@ pub enum PeImportsError {
         index: u32,
         /// The thunk's value.
         value: u64,
+    },
+    /// An import descriptor the file says was bound (`TimeDateStamp != 0`)
+    /// with no lookup table: its `FirstThunk` holds addresses, and no table
+    /// holds the names (R2 fix round 1, M4).
+    BoundWithoutLookupTable {
+        /// Which image.
+        image: String,
+        /// The library it names.
+        library: String,
+        /// The descriptor's index in the chain.
+        descriptor: u32,
+        /// The descriptor's `TimeDateStamp`.
+        time_date_stamp: u32,
     },
     /// An import descriptor with a null `FirstThunk`.
     NullFirstThunk {
@@ -1334,6 +1533,15 @@ impl fmt::Display for PeImportsError {
             } => write!(
                 f,
                 "import {index} of `{library}` in {image} is a thunk of {value:#x}, which is neither an ordinal nor a 32-bit hint/name RVA"
+            ),
+            PeImportsError::BoundWithoutLookupTable {
+                image,
+                library,
+                descriptor,
+                time_date_stamp,
+            } => write!(
+                f,
+                "import descriptor {descriptor} (`{library}`) of {image} declares TimeDateStamp {time_date_stamp:#x}, so the file says it was bound: its FirstThunk holds addresses, not hint/name RVAs, and with no OriginalFirstThunk there is no table the names are in. It is refused rather than read as names"
             ),
             PeImportsError::NullFirstThunk { image, library } => write!(
                 f,

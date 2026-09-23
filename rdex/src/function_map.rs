@@ -22,7 +22,7 @@
 //! | scope tables, C++ `FuncInfo` | the `__except` filters, `__finally` and `catch` funclets, unwind actions | [`crate::pe_seh`] (a scope table by the handler's name, code shape or structure), [`cxx_seeds`] |
 //! | an `UNWIND_INFO`'s handler | a start (the language handler, often an import thunk) — [`EntryKind::ExceptionHandler`] | [`crate::pe_seh::read_pe_seh_targets`] |
 //! | exports | starts **with names**; a data export is a data symbol | [`read_pe_exports`] |
-//! | import thunks (`FF 25`) | a start that is exactly one `jmp [slot]`, named by the import the slot is | [`read_pe_imports`] |
+//! | import thunks (`FF 25`) | a start that is exactly one `jmp [slot]`, named by the import the slot is | [`read_pe_imports`](crate::pe_imports::read_pe_imports) |
 //! | RTTI vtables | starts, and `Class::vftable[n]` for a method only one class hierarchy claims | [`TypeInfo`] |
 //! | `call rel32` inside `.pdata`'s extents (x64) | starts — module doc, "Discovery" | the call walk |
 //! | `DIR64` relocations outside code (x64) | starts — module doc, "Discovery" | [`crate::pe_relocations::relocation_blocks`] |
@@ -323,7 +323,7 @@ use crate::pe_exception::{
 };
 use crate::pe_exports::{PeExport, PeExportTarget, read_pe_exports};
 use crate::pe_image::PeImage;
-use crate::pe_imports::{ImportName, PeImport, read_pe_imports};
+use crate::pe_imports::{ImportName, PeImport, read_pe_imports_with_diagnostics};
 use crate::pe_load_config::{
     GuardTable, guard_table_stride, read_guard_table, read_guard_table_declaration,
     read_pe_load_config, read_se_handler_table,
@@ -1268,10 +1268,17 @@ impl FunctionMap {
         }
 
         // --- Imports: the thunks' names, and the IAT slots as data.
-        let imports: Vec<PeImport> = match read_pe_imports(image) {
-            Ok(imports) => imports,
+        // Through the diagnostics door: an image read back from memory can
+        // have a descriptor whose names the loader overwrote, and the map says
+        // which (`PE0120`, R2 fix round 1) rather than reading names out of an
+        // address.
+        let imports: Vec<PeImport> = match read_pe_imports_with_diagnostics(image) {
+            Ok((imports, mut found)) => {
+                b.diagnostics.entries.append(&mut found.entries);
+                imports
+            }
             Err(error) => {
-                b.refused("import directory", &error);
+                b.refused("import directory", &anyhow::Error::from(error));
                 Vec::new()
             }
         };

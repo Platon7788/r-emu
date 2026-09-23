@@ -552,3 +552,237 @@ fn slots_counted_but_not_named_are_held_to_max_iat_slots() {
         }
     }
 }
+
+// ===========================================================================
+// Fix round 1, I1: an image read back out of memory is memory
+// ===========================================================================
+
+/// An image mapped at `base` whose one descriptor has no lookup table and
+/// whose `FirstThunk` the "loader" bound to `bound`, read back through
+/// `PeImage::from_mapped_memory` — what the symbolizer, the function map and
+/// type recovery hand `read_pe_imports`.
+fn bound_without_lookup_table(width: u32, bound: u64) -> (PeImage, ImportBlob, Memory) {
+    let libraries = [
+        Library::new("KERNEL32.dll", &[Wanted::Name("GetCurrentThreadId")]),
+        Library::new("exporter.dll", &[Wanted::Name("Alpha")]),
+    ];
+    let mut blob = build_import_blob(RDATA_RVA, width, &libraries);
+    blob.bytes[20..24].copy_from_slice(&0u32.to_le_bytes());
+    let fixture = if width == 8 {
+        Fixture::x64()
+    } else {
+        Fixture::x86()
+    };
+    let file = fixture
+        .section(Section::text(vec![0xC3; 0x10]))
+        .imports(&blob)
+        .build();
+    let base = base_for(width);
+    let mut memory = Memory::new();
+    map(&mut memory, &file, base);
+    write_slot(
+        &mut memory,
+        base + u64::from(blob.slot_of("Alpha")),
+        bound,
+        width,
+    );
+    let image = PeImage::from_mapped_memory(&memory, base).expect("the module reads back");
+    (image, blob, memory)
+}
+
+/// PE32 with a bound address at or above 2^31 (a large-address-aware
+/// process under WOW64) and PE32+: `read_pe_imports` over the image read
+/// back from memory names the descriptor with a lookup table and nothing
+/// out of the bound `FirstThunk` — never `Ordinal(low 16 bits)`, never a
+/// refusal of the whole directory.
+#[test]
+fn an_image_read_back_from_memory_does_not_name_a_bound_first_thunk() {
+    for (width, bound) in [(4u32, 0x8012_3450u64), (8, 0x7ffa_1234_5678)] {
+        let (image, blob, memory) = bound_without_lookup_table(width, bound);
+        let imports =
+            read_pe_imports(&image).unwrap_or_else(|error| panic!("width {width}: {error:#}"));
+        assert_eq!(
+            imports,
+            read_pe_imports_from_memory(&memory, base_for(width)).unwrap(),
+            "width {width}: the image read back from memory is read as memory"
+        );
+        assert_eq!(imports.len(), 1, "width {width}: {imports:?}");
+        assert_eq!(
+            imports[0].name,
+            ImportName::Named("GetCurrentThreadId".to_string())
+        );
+        assert!(
+            imports
+                .iter()
+                .all(|import| import.iat_rva != blob.slot_of("Alpha")),
+            "width {width}: the bound slot was named: {imports:?}"
+        );
+    }
+}
+
+/// The same image, through the doors that say what was not named: a note
+/// from `read_pe_imports_with_notes`, a `Degraded` `PE0120` from
+/// `read_pe_imports_with_diagnostics`, and the function map built over the
+/// module carries it — the symbolizer's view of a module is that map.
+#[test]
+fn an_image_read_back_from_memory_says_which_descriptor_it_could_not_name() {
+    for (width, bound) in [(4u32, 0x8012_3450u64), (8, 0x7ffa_1234_5678)] {
+        let (image, blob, memory) = bound_without_lookup_table(width, bound);
+        let (_, notes) = rdex::read_pe_imports_with_notes(&image).unwrap();
+        assert_eq!(
+            notes,
+            vec![ImportNote::NoNameTable {
+                library: "exporter.dll".to_string(),
+                descriptor: 1,
+                first_thunk: blob.slot_of("Alpha"),
+                slots: 1,
+                slot_width: width,
+            }],
+            "width {width}"
+        );
+        let (_, found) = rdex::read_pe_imports_with_diagnostics(&image).unwrap();
+        let unnamed = found.by_code("PE0120");
+        assert_eq!(unnamed.len(), 1, "width {width}: {found}");
+        assert!(unnamed[0].message.contains("exporter.dll"), "{found}");
+        let map = rdex::function_map::FunctionMap::of_mapped_memory(&memory, base_for(width), None)
+            .unwrap();
+        assert_eq!(
+            map.diagnostics().by_code("PE0120").len(),
+            1,
+            "width {width}: {}",
+            map.diagnostics()
+        );
+    }
+}
+
+// ===========================================================================
+// Fix round 1, I2 and M4: the refusals the file readers gained
+// ===========================================================================
+
+/// A hint/name entry whose name is empty: the old `object` reader answered
+/// `Named("")`; the core refuses it naming the entry.
+#[test]
+fn an_empty_import_name_is_refused_in_both_backings() {
+    let mut blob = build_import_blob(
+        RDATA_RVA,
+        8,
+        &[Library::new(
+            "KERNEL32.dll",
+            &[Wanted::Name("GetCurrentThreadId")],
+        )],
+    );
+    let lookup = (blob.lookup_table_rva() - blob.rva) as usize;
+    let hint_name = u64::from_le_bytes(blob.bytes[lookup..lookup + 8].try_into().unwrap());
+    let name_at = (hint_name as u32 - blob.rva + 2) as usize;
+    blob.bytes[name_at] = 0;
+    let file = Fixture::x64()
+        .section(Section::text(vec![0xC3; 0x10]))
+        .imports(&blob)
+        .build();
+    let mut memory = Memory::new();
+    let image = map(&mut memory, &file, BASE_64);
+    for error in [
+        read_pe_imports_typed(&image).unwrap_err(),
+        read_pe_imports_from_memory_typed(&memory, BASE_64).unwrap_err(),
+    ] {
+        assert!(
+            matches!(error, PeImportsError::EmptyImportName { .. }),
+            "{error:?}"
+        );
+    }
+}
+
+/// A file whose descriptor says it was bound (`TimeDateStamp != 0`) and has
+/// no lookup table holds addresses in `FirstThunk`: refused by that name,
+/// not as whatever an address reads as.
+#[test]
+fn a_bound_file_descriptor_without_a_lookup_table_is_refused_as_bound() {
+    let mut blob = build_import_blob(
+        RDATA_RVA,
+        8,
+        &[Library::new(
+            "KERNEL32.dll",
+            &[Wanted::Name("GetCurrentThreadId")],
+        )],
+    )
+    .without_lookup_tables();
+    blob.bytes[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+    let file = Fixture::x64()
+        .section(Section::text(vec![0xC3; 0x10]))
+        .imports(&blob)
+        .build();
+    let image = PeImage::load(&file).unwrap();
+    let error = read_pe_imports_typed(&image).unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            PeImportsError::BoundWithoutLookupTable {
+                time_date_stamp: u32::MAX,
+                descriptor: 0,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("bound"), "{error}");
+}
+
+// ===========================================================================
+// Fix round 1, M3: reads from a zeroed tail are named
+// ===========================================================================
+
+/// The file cut `keep` bytes into its last section (header index 1).
+fn cut_last_section(mut file: Vec<u8>, keep: usize) -> Vec<u8> {
+    let section_table = 0x40 + 4 + 20 + 112 + 8 * 16;
+    let header = section_table + 40;
+    let raw = u32::from_le_bytes(file[header + 20..header + 24].try_into().unwrap()) as usize;
+    let raw_size = u32::from_le_bytes(file[header + 16..header + 20].try_into().unwrap()) as usize;
+    assert_eq!(raw + raw_size, file.len(), "the section is last");
+    file.truncate(raw + keep);
+    file
+}
+
+#[test]
+fn import_tables_read_from_a_zeroed_tail_are_named_pe0016() {
+    let libraries = three_kinds();
+    let regular = build_import_blob(RDATA_RVA, 8, &libraries);
+    let file = Fixture::x64()
+        .section(Section::text(vec![0xC3; 0x10]))
+        .imports(&regular)
+        .build();
+    // Keep the descriptors; the lookup tables and strings read as zeros.
+    let keep = 20 * (libraries.len() + 1);
+    let (image, _) = PeImage::load_lenient(&cut_last_section(file, keep)).unwrap();
+    assert_eq!(image.truncated_ranges().len(), 1);
+    let (_, found) = rdex::read_pe_imports_with_diagnostics(&image).unwrap();
+    let tainted = found.by_code("PE0016");
+    assert!(!tainted.is_empty(), "{found}");
+    assert!(
+        tainted
+            .iter()
+            .all(|entry| entry.subject == "section .rdata"),
+        "{found}"
+    );
+    assert!(
+        tainted
+            .iter()
+            .any(|entry| entry.message.contains("the thunk table of")),
+        "{found}"
+    );
+
+    let delay = build_delay_import_blob(DATA_RVA, 8, &libraries);
+    let file = Fixture::x64()
+        .section(Section::text(vec![0xC3; 0x10]))
+        .delay_imports(&delay)
+        .build();
+    let keep = 32 * (libraries.len() + 1);
+    let (image, _) = PeImage::load_lenient(&cut_last_section(file, keep)).unwrap();
+    let (_, found) = rdex::read_pe_delay_imports_with_diagnostics(&image).unwrap();
+    let tainted = found.by_code("PE0016");
+    assert!(
+        tainted
+            .iter()
+            .any(|entry| entry.message.contains("the delay-load name table of")),
+        "{found}"
+    );
+}
