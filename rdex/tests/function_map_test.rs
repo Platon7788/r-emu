@@ -1389,3 +1389,128 @@ fn x86_call_targets_are_candidates_never_starts() {
         "the tail target is walked but not offered; a call into a walked body is dropped"
     );
 }
+
+// ===========================================================================
+// Wave 6 task PAD, fix round 1: a `.pdata` begin in the filler, as the
+// symbolizer and the other tables see it
+// ===========================================================================
+
+/// The entry `.pdata` names at 0x101c..0x1030: four `int3` to the 16-byte
+/// boundary, then `ret` at 0x1020 — Chromium x64's shape (`0x090a99bc` →
+/// `0x090a99c0`). The map's start is 0x1020 and the extent stays
+/// 0x101c..0x1030.
+const PAD_BEGIN: u32 = 0x101c;
+const PAD_START: u32 = 0x1020;
+
+/// An image with that one entry, and — when `export_old_begin` — an export
+/// `Filler_Head` at the table's own `BeginAddress`, 0x101c.
+fn filler_fixture(export_old_begin: bool) -> Vec<u8> {
+    let mut code = vec![0xCCu8; 0x100];
+    code[(PAD_START - TEXT_RVA) as usize] = 0xC3;
+    let mut rdata = vec![0u8; 0x10];
+    rdata[0] = 0x01;
+    let pdata = build_exception_blob(&[(PAD_BEGIN, 0x1030, RDATA_RVA)]);
+    let mut fixture = Fixture::x64()
+        .section(Section::text(code))
+        .section(Section::rdata(rdata))
+        .exception_directory(PDATA_RVA, &pdata);
+    if export_old_begin {
+        let exports = build_export_blob(
+            DATA_RVA,
+            "filler.dll",
+            1,
+            &[(Some("Filler_Head"), Exported::Rva(PAD_BEGIN))],
+        );
+        fixture = fixture
+            .section(Section::data(exports.bytes.clone()))
+            .directory(
+                DIRECTORY_EXPORT,
+                exports.directory_rva,
+                exports.directory_size,
+            );
+    }
+    fixture.build()
+}
+
+/// Fix round 1, I2: an address in the filler the start moved over is inside
+/// the function's extent, but it is not the function's entry. Before the
+/// fix, 0x101c (an `int3`) and 0x1020 (the first instruction) both answered
+/// `sub_…1020+0x0` — a crash at the padding read as a crash at the entry.
+/// The filler answers `<function>$filler_<extent VA>`, measured from the
+/// extent's begin, the shape a chained fragment below its primary already
+/// has.
+#[test]
+fn an_address_in_the_filler_before_a_moved_start_does_not_answer_the_entry() {
+    let file = filler_fixture(false);
+    let (memory, mut symbolizer, base) = symbolize(&file);
+    let mut resolved = |rva: u32| {
+        symbolizer
+            .resolve_address(&memory, base + u64::from(rva))
+            .map(|r| (r.symbol.name.clone(), r.offset))
+    };
+    let entry = resolved(PAD_START);
+    let function = format!("sub_{:X}", base + u64::from(PAD_START));
+    assert_eq!(entry, Some((Some(function.clone()), 0)));
+    let filler = resolved(PAD_BEGIN);
+    assert_ne!(
+        filler, entry,
+        "the int3 at {PAD_BEGIN:#x} answers what the first instruction at {PAD_START:#x} answers"
+    );
+    assert_eq!(
+        filler,
+        Some((
+            Some(format!(
+                "{function}$filler_{:X}",
+                base + u64::from(PAD_BEGIN)
+            )),
+            0
+        )),
+        "the filler is named as the filler of the function whose extent holds it"
+    );
+    assert_eq!(
+        resolved(PAD_BEGIN + 2),
+        Some((
+            Some(format!(
+                "{function}$filler_{:X}",
+                base + u64::from(PAD_BEGIN)
+            )),
+            2
+        ))
+    );
+    assert_eq!(resolved(PAD_START + 1), Some((Some(function), 1)));
+}
+
+/// Fix round 1, I3: a table that names the `.pdata` entry's own
+/// `BeginAddress` — here an export — names the function the entry is, not a
+/// second function at the filler. Before the fix, 0x101c was listed as a
+/// function of its own, with no extent and no note.
+#[test]
+fn a_table_naming_the_old_begin_joins_the_moved_function() {
+    let file = filler_fixture(true);
+    let image = PeImage::load(&file).unwrap();
+    let map = FunctionMap::of(&image, None);
+    let starts: Vec<u32> = map.functions().iter().map(|f| f.start).collect();
+    assert_eq!(
+        starts,
+        [PAD_START],
+        "the export at the old begin {PAD_BEGIN:#x} is not a function of its own: {}",
+        map.diagnostics()
+    );
+    let moved = function(&map, PAD_START);
+    assert!(
+        moved
+            .evidence
+            .iter()
+            .any(|e| matches!(e, Evidence::Seed(EntryKind::Export { .. }))),
+        "the export's evidence joins the function .pdata puts there: {:?}",
+        moved.evidence
+    );
+    let note = map.diagnostics().by_code("PE0116");
+    assert!(
+        note.iter().any(|e| e.message.contains("0x101c")
+            && e.message.contains("0x1020")
+            && e.message.contains("export")),
+        "PE0116 says a table named the old begin and where it was joined: {}",
+        map.diagnostics()
+    );
+}

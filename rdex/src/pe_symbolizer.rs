@@ -159,7 +159,10 @@ struct ModuleMap {
     /// `<primary's name>$chunk_<fragment VA>`, so that no two addresses
     /// answer the same name and offset (see [`ResolvedSymbol::offset`]).
     /// Built once the PDB (if any) is read, so the primary's name is the
-    /// one that wins.
+    /// one that wins. The `int3` filler between a `.pdata` entry's
+    /// `BeginAddress` and the start the map moved it to (wave 6 task PAD)
+    /// is here too, keyed by `BeginAddress`: `<primary's name>$filler_<VA>`,
+    /// so an address in the padding never answers the function's entry.
     chunks: HashMap<u32, SymbolInfo>,
 }
 
@@ -486,6 +489,30 @@ impl PeSymbolizer {
                     .map(|name| format!("{name}$chunk_{chunk_va:X}"));
                 chunks.insert(
                     fragment.start,
+                    SymbolInfo::new(name, primary.module.clone(), primary.source),
+                );
+            }
+            // Task PAD fix round 1, I2: the filler a moved start stepped
+            // over is inside the extent but is not the entry. Measured from
+            // the extent's begin under its own name, as a chunk below the
+            // start is, so `name + offset` is the padding's address and
+            // never the function's first instruction.
+            if let Some(extent) = function
+                .extent
+                .as_ref()
+                .filter(|extent| extent.start < function.start)
+            {
+                let primary = base
+                    .checked_add(u64::from(function.start))
+                    .and_then(|va| self.pdb_points.get(&va))
+                    .unwrap_or(&module.functions[index]);
+                let filler_va = base.saturating_add(u64::from(extent.start));
+                let name = primary
+                    .name
+                    .as_ref()
+                    .map(|name| format!("{name}$filler_{filler_va:X}"));
+                chunks.insert(
+                    extent.start,
                     SymbolInfo::new(name, primary.module.clone(), primary.source),
                 );
             }

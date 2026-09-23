@@ -9,6 +9,7 @@ use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKi
 
 use crate::limits::{
     MAX_DISCOVERY_DECODE_BYTES_PER_IMAGE, MAX_FUNCTION_CANDIDATES, MAX_FUNCTION_DECODE_BYTES,
+    MAX_PDATA_FILLER_RUN,
 };
 use crate::pe_image::PeImage;
 use crate::pe_relocations::{IMAGE_REL_BASED_DIR64, relocation_blocks};
@@ -28,6 +29,9 @@ pub(crate) struct Budget {
     pub walks_not_made: usize,
     /// Whether [`MAX_FUNCTION_CANDIDATES`] was reached.
     pub candidates_capped: bool,
+    /// `.pdata` entries whose filler decode ([`pdata_start`]) the budget
+    /// could not pay for, and which were therefore taken to hold code.
+    pub filler_scans_cut: usize,
     /// Whether the byte limit is the image's proportional one (`4 × code +
     /// 1 MiB`) rather than the registry's ceiling — for the message.
     pub proportional: bool,
@@ -69,6 +73,7 @@ impl Budget {
             long_walks: 0,
             walks_not_made: 0,
             candidates_capped: false,
+            filler_scans_cut: 0,
         }
     }
 
@@ -128,6 +133,12 @@ fn near_target(image: &PeImage, instruction: &Instruction) -> Option<u32> {
 /// x64's `DbgBreakPoint` is `int3; ret`, and `.pdata` names it.
 const INT3: u8 = 0xCC;
 
+/// The alignment an `int3` run must end on for [`pdata_start`] to call it
+/// alignment filler (task PAD fix round 1, m5): all 655 runs measured on
+/// Chromium x64 end on a 16-byte boundary, which is MSVC's and lld's function
+/// alignment on x64.
+const FILLER_ALIGNMENT: u32 = 16;
+
 /// Where the code of a primary `RUNTIME_FUNCTION` begins — see
 /// [`pdata_start`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,7 +146,7 @@ pub(super) enum PdataStart {
     /// `BeginAddress` is the start, as read: its byte is not `int3`, or it
     /// is an `int3` that is not alignment filler.
     AtBegin,
-    /// `BeginAddress` is `filler` bytes of `int3` padding up to an alignment
+    /// `BeginAddress` is `filler` bytes of `int3` padding up to a 16-byte
     /// boundary, and the first byte after them, `start`, is the start.
     AfterFiller {
         /// The first non-`int3` byte of the entry.
@@ -153,12 +164,13 @@ pub(super) enum PdataStart {
 /// (wave 6 task PAD, defect D1 of task 11d).
 ///
 /// `BeginAddress` itself, unless the byte there is `0xcc` **and** the `int3`
-/// run it opens is alignment filler: the run ends on an address *more*
-/// aligned than `BeginAddress` (more trailing zero bits). Padding exists only
-/// to reach an alignment the address before it did not have, so a run that
-/// ends somewhere no more aligned than where it began is not padding — it is
-/// an `int3` the function executes. The start is then the first byte after
-/// the run, and the extent stays exactly what the table holds.
+/// run it opens is alignment filler: the run ends on a 16-byte boundary
+/// ([`FILLER_ALIGNMENT`]) that is *more* aligned than `BeginAddress` (more
+/// trailing zero bits). Padding exists only to reach an alignment the address
+/// before it did not have, so a run that ends somewhere no more aligned than
+/// where it began is not padding — it is an `int3` the function executes. The
+/// start is then the first byte after the run, and the extent stays exactly
+/// what the table holds.
 ///
 /// Both halves are measured, not assumed:
 ///
@@ -182,24 +194,44 @@ pub(super) enum PdataStart {
 /// at a NOP, and **46** ground-truth function starts do. A `nop` is counted
 /// as filler only inside an entry that begins at `int3`, and only to find an
 /// entry with no code at all.
-pub(super) fn pdata_start(image: &PeImage, begin: u32, end: u32) -> PdataStart {
+///
+/// **What it costs** (fix round 1, I1): at most [`MAX_PDATA_FILLER_RUN`]
+/// bytes of `int3` read per entry, and the decode of the `nop`s after the run
+/// is charged to the image's discovery `budget` — the same budget the call
+/// walk spends, which names itself in `PE0115` when it runs out. An honest
+/// entry pays one instruction there, since its first non-`int3` instruction
+/// is not a `nop`; an entry the budget cannot pay for is taken to hold code.
+pub(super) fn pdata_start(
+    image: &PeImage,
+    begin: u32,
+    end: u32,
+    budget: &mut Budget,
+) -> PdataStart {
     let bytes = image.image();
     if bytes.get(begin as usize) != Some(&INT3) {
         return PdataStart::AtBegin;
     }
-    if only_filler(image, begin, end) {
-        return PdataStart::AllFiller;
-    }
+    let ceiling = begin.saturating_add(MAX_PDATA_FILLER_RUN).min(end);
     let mut at = begin;
-    while at < end && bytes.get(at as usize) == Some(&INT3) {
+    while at < ceiling && bytes.get(at as usize) == Some(&INT3) {
         at += 1;
     }
-    if bytes.get(at as usize).is_none() {
-        // Past the image: the entry describes bytes that are not there.
+    if at == end {
+        // `int3` from `BeginAddress` to `EndAddress`, inside the ceiling.
         return PdataStart::AllFiller;
     }
-    // `at < end` here, since an entry of `int3` alone is `only_filler`.
-    if at < end && at.trailing_zeros() > begin.trailing_zeros() {
+    match bytes.get(at as usize) {
+        // Past the image: the entry describes bytes that are not there.
+        None => return PdataStart::AllFiller,
+        // Still `int3` at the ceiling: not alignment filler by any
+        // measurement, so the table's word stands.
+        Some(&INT3) => return PdataStart::AtBegin,
+        Some(_) => {}
+    }
+    if nops_to_end(image, at, end, budget) {
+        return PdataStart::AllFiller;
+    }
+    if at.is_multiple_of(FILLER_ALIGNMENT) && at.trailing_zeros() > begin.trailing_zeros() {
         PdataStart::AfterFiller {
             start: at,
             filler: at - begin,
@@ -209,22 +241,26 @@ pub(super) fn pdata_start(image: &PeImage, begin: u32, end: u32) -> PdataStart {
     }
 }
 
-/// Whether every instruction of `begin..end` is an `int3` or a `nop`. Bytes
-/// that do not decode, or an instruction that runs past `end`, are not
-/// filler; nor is a range the image does not hold.
-fn only_filler(image: &PeImage, begin: u32, end: u32) -> bool {
+/// Whether every instruction of `from..end` is an `int3` or a `nop`, each
+/// decoded instruction charged to `budget`. Bytes that do not decode, an
+/// instruction that runs past `end`, a range the image does not hold, or a
+/// budget that cannot pay are all "not filler": the entry is taken to hold
+/// code, and a budget that ran out is counted for `PE0115`.
+fn nops_to_end(image: &PeImage, from: u32, end: u32, budget: &mut Budget) -> bool {
     let bytes = image.image();
-    let Some(slice) = bytes.get(begin as usize..(end as usize).min(bytes.len())) else {
-        return false;
-    };
-    if slice.is_empty() || (end as usize) > bytes.len() {
+    if from >= end || (end as usize) > bytes.len() {
         return false;
     }
+    let slice = &bytes[from as usize..end as usize];
     let bitness = if image.is_64_bit() { 64 } else { 32 };
-    let ip = image.base().wrapping_add(u64::from(begin));
+    let ip = image.base().wrapping_add(u64::from(from));
     let mut decoder = Decoder::with_ip(bitness, slice, ip, DecoderOptions::NONE);
     while decoder.can_decode() {
         let instruction = decoder.decode();
+        if !budget.charge(instruction.len() as u64) {
+            budget.filler_scans_cut += 1;
+            return false;
+        }
         if instruction.is_invalid()
             || !matches!(instruction.mnemonic(), Mnemonic::Int3 | Mnemonic::Nop)
         {

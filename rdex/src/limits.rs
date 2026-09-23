@@ -869,6 +869,20 @@ pub const MAX_JUMP_TABLE_ENTRIES: usize = 65_536;
 /// Enforced by `pointer_tables/jump.rs`.
 pub const MAX_FUNCTION_DECODE_BYTES: u32 = 1 << 20;
 
+/// The longest run of `int3` at a `.pdata` `BeginAddress` that the function
+/// map reads to decide whether the run is alignment filler (wave 6 task PAD,
+/// fix round 1, I1): 64 bytes. `EndAddress` is the file's word, so without a
+/// ceiling an image of `int3` with many overlapping entries ending at
+/// `SizeOfImage` costs every entry a scan of the whole image. The longest run
+/// in front of code measured anywhere is 5 bytes (Chromium x64), and
+/// alignment filler is at most 15 bytes to a 16-byte boundary; an entry whose
+/// run reaches its own `EndAddress` inside the ceiling is filler end to end
+/// (Chromium x64's `0x091411bc..0x091411c4`: 8 bytes of a 68-byte run), and
+/// a run still `int3` at the ceiling keeps the table's `BeginAddress`.
+///
+/// Enforced by `function_map/discovery.rs` (`pdata_start`).
+pub const MAX_PDATA_FILLER_RUN: u32 = 64;
+
 /// The most bytes the jump-table decoder decodes for one image: 256 MiB —
 /// [`MAX_FUNCTION_DECODE_BYTES`] bounds one function, not the product with
 /// the entry count (the lesson of Task 6's review M7). Once spent, the

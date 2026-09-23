@@ -86,9 +86,14 @@
 //! walk never entered, because an `int3` ends a walked path.
 //!
 //! The rule, in [`discovery::pdata_start`]: **where `Begin` opens a run of
-//! `int3` that ends on an address more aligned than `Begin` — alignment
-//! filler — the start is the first byte after the run; the extent is left
-//! exactly as the table holds it.** The alignment half is not decoration:
+//! `int3` that ends on a 16-byte boundary more aligned than `Begin` —
+//! alignment filler — the start is the first byte after the run; the extent
+//! is left exactly as the table holds it.** The run is read to a fixed
+//! ceiling (`MAX_PDATA_FILLER_RUN`, 64 bytes; the longest measured in front
+//! of code is 5), and the `nop`s decoded after it to find an entry of filler
+//! alone are charged to the image's discovery budget (`PE0115` when it runs
+//! out), because `EndAddress` is the file's word. The alignment half is not
+//! decoration:
 //! `int3` *is* a real first instruction in `ntdll.dll` x64, whose
 //! `DbgBreakPoint`, `DbgUserBreakPoint` and `DbgBreakPointWithStatus` are
 //! `int3; ret` at a 16-byte boundary with `.pdata` entries of their own. The
@@ -97,14 +102,21 @@
 //! every `int3` begin, moved all three (task PAD report §7). Three things
 //! follow, and each is the reason for a choice that was open:
 //!
-//! * **The extent is not narrowed**, so every address that belonged to this
-//!   function before the rule still does — `lookup`, [`FunctionMap::function_at`]
-//!   and [`Function::contains`] answer what they answered, and a stack walk
-//!   or a dump's instruction pointer cannot fall into a hole this crate
-//!   invented. The price is that `extent.start` may be a few bytes below
-//!   [`Function::start`]: the bytes to decode are `start..extent.end`, and
-//!   both numbers are documented on the struct. The same shape already
-//!   existed for a chained fragment placed below its function's start.
+//! * **The extent is not narrowed**, so every address that belonged to a
+//!   *moved* function before the rule still does — `lookup`,
+//!   [`FunctionMap::function_at`] and [`Function::contains`] answer what they
+//!   answered, and a stack walk or a dump's instruction pointer cannot fall
+//!   into a hole this crate invented there. The price is that `extent.start`
+//!   may be a few bytes below [`Function::start`]: the bytes to decode are
+//!   `start..extent.end`, and both numbers are documented on the struct. The
+//!   same shape already existed for a chained fragment placed below its
+//!   function's start. The symbolizer answers an address in those filler
+//!   bytes as `<function>$filler_<VA>`, never as the function's `+0`.
+//!   **The claim is scoped to moved entries.** An entry that is filler end to
+//!   end (the next point) is not listed, so its range belongs to **no**
+//!   function here, while the host's `RtlLookupFunctionEntry` still answers
+//!   an address in it with that entry — three ranges on Chromium x64, eight
+//!   bytes each at most.
 //! * **The entry is not refused where it holds code.** Refusing all 658
 //!   would drop that many real functions — the bytes after the filler are
 //!   prologues and thunk heads — and with them the only record that `.pdata`
@@ -127,7 +139,15 @@
 //! names is left where that table put it, because `int3` *can* be a real
 //! function's first byte: Chromium x64 has two ground-truth functions whose
 //! bodies are `cc 0f 0b cc e9 …` and `cc c3`, and neither has a `.pdata`
-//! entry.
+//! entry. The one exception is the moved entry's own `BeginAddress`: a table
+//! that names exactly that address (an export, a Guard CF entry, a handler)
+//! names the function the entry is, so its evidence is **joined** to that
+//! function — as a table naming a chained fragment's first byte already is —
+//! and `PE0116` names it; the function keeps its own name.
+//!
+//! **Not measured:** a chained fragment whose own `BeginAddress` is in
+//! `int3` filler. The rule reads primaries only; such a fragment keeps its
+//! begin, and the call walk still stops at its `int3`.
 //!
 //! # Discovery (wave 6 task 11b)
 //!
@@ -981,7 +1001,7 @@ fn pdata_filler_notes(
         diagnostics.push(Refusal::note(
             "exception directory",
             format!(
-                "{} primary RUNTIME_FUNCTION(s) have a BeginAddress inside the int3 filler a linker writes between functions, which is not an instruction boundary: the start is the first byte after the run of int3, which ends on an address more aligned than BeginAddress, and the extent is left exactly as the table holds it, so no address changes which function it belongs to (the unwind codes and any chained fragments are keyed to BeginAddress, which Evidence::Pdata keeps). {sample}{}",
+                "{} primary RUNTIME_FUNCTION(s) have a BeginAddress inside the int3 filler a linker writes between functions, which is not an instruction boundary: the start is the first byte after the run of int3, which ends on a 16-byte boundary more aligned than BeginAddress, and the extent is left exactly as the table holds it, so no address of these entries changes which function it belongs to (the unwind codes and any chained fragments are keyed to BeginAddress, which Evidence::Pdata keeps). {sample}{}",
                 in_filler.len(),
                 and_more(NAMED.min(in_filler.len()), in_filler.len())
             ),
@@ -998,7 +1018,7 @@ fn pdata_filler_notes(
         diagnostics.push(Refusal::note(
             "exception directory",
             format!(
-                "{} primary RUNTIME_FUNCTION(s) are filler (int3, and any nops among it) from BeginAddress to EndAddress and so hold no instruction at all: they are named here and not listed as functions, because there is no address in them to call a function's first byte. {kept} of them are listed all the same, being the primary a chained fragment is joined to, so the function's code is in that fragment. {sample}{}",
+                "{} primary RUNTIME_FUNCTION(s) are filler (int3, and any nops among it) from BeginAddress to EndAddress and so hold no instruction at all: they are named here and not listed as functions, because there is no address in them to call a function's first byte, so their ranges belong to no function in this map although the host's RtlLookupFunctionEntry still answers them. {kept} of them are listed all the same, being the primary a chained fragment is joined to, so the function's code is in that fragment. {sample}{}",
                 no_instruction.len(),
                 and_more(NAMED.min(no_instruction.len()), no_instruction.len())
             ),
@@ -1025,7 +1045,7 @@ impl FunctionMap {
     pub(crate) fn of_with_budgets(
         image: &PeImage,
         types: Option<&TypeInfo>,
-        discovery_budget: discovery::Budget,
+        mut discovery_budget: discovery::Budget,
         scope_records: u64,
     ) -> FunctionMap {
         let base = image.base();
@@ -1071,7 +1091,7 @@ impl FunctionMap {
             if primary_of[index] != index {
                 continue;
             }
-            match discovery::pdata_start(image, entry.begin, entry.end) {
+            match discovery::pdata_start(image, entry.begin, entry.end, &mut discovery_budget) {
                 discovery::PdataStart::AtBegin => {}
                 discovery::PdataStart::AfterFiller { start, filler } => {
                     start_of[index] = start;
@@ -1085,6 +1105,13 @@ impl FunctionMap {
         }
         let kept = no_instruction.len() - names_no_code.iter().filter(|x| **x).count();
         pdata_filler_notes(&mut b.diagnostics, &in_filler, &no_instruction, kept);
+        // The table's own `BeginAddress` of every moved primary -> the start
+        // it moved to (fix round 1, I3): another table naming that address
+        // names this function, not a second one in the filler.
+        let moved_begins: BTreeMap<u32, u32> = in_filler
+            .iter()
+            .map(|&(begin, start, _)| (begin, start))
+            .collect();
         // start -> the extent `.pdata` holds for it; start -> its fragments.
         let mut extents: BTreeMap<u32, Range<u32>> = BTreeMap::new();
         let mut fragments: BTreeMap<u32, Vec<Range<u32>>> = BTreeMap::new();
@@ -1385,7 +1412,16 @@ impl FunctionMap {
         let starts = std::mem::take(&mut b.starts);
         let mut functions: Vec<Function> = Vec::with_capacity(starts.len());
         let mut joined: Vec<(u32, Vec<Evidence>)> = Vec::new();
+        let mut old_begin_hits: Vec<(u32, u32, String)> = Vec::new();
         for (start, evidence) in starts {
+            if let Some(&moved) = moved_begins.get(&start) {
+                // A table named the `.pdata` entry's own `BeginAddress`,
+                // which is filler: its evidence joins the function the entry
+                // is, and PE0116 says so below.
+                old_begin_hits.push((start, moved, describe(&evidence)));
+                joined.push((moved, evidence));
+                continue;
+            }
             if let Some(&primary) = fragment_begins.get(&start) {
                 // A table named a fragment's first byte: it is a chunk of
                 // the primary's function, not a function.
@@ -1465,6 +1501,29 @@ impl FunctionMap {
                 .is_err()
         });
 
+        if !old_begin_hits.is_empty() {
+            const NAMED: usize = 8;
+            let sample = old_begin_hits
+                .iter()
+                .take(NAMED)
+                .map(|(begin, start, what)| format!("{begin:#x} ({what}) -> {start:#x}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let more = old_begin_hits.len().saturating_sub(NAMED);
+            b.diagnostics.push(Refusal::note(
+                "exception directory",
+                format!(
+                    "{} address(es) another table names are the BeginAddress of a .pdata entry whose start moved over int3 filler: each is joined to the function that entry is, with its evidence, and is not listed as a function of its own; the function keeps its own name, since the table's address is not its first instruction. {sample}{}",
+                    old_begin_hits.len(),
+                    if more > 0 {
+                        format!(", and {more} more")
+                    } else {
+                        String::new()
+                    }
+                ),
+                diagnostics::PDATA_BEGIN_IN_FILLER,
+            ));
+        }
         for (primary, evidence) in joined {
             if let Ok(index) = functions.binary_search_by_key(&primary, |f| f.start) {
                 functions[index].evidence.extend(evidence);
@@ -2205,11 +2264,15 @@ fn discover(
             })
             .collect();
     }
-    if budget.long_walks > 0 || budget.walks_not_made > 0 || budget.candidates_capped {
+    if budget.long_walks > 0
+        || budget.walks_not_made > 0
+        || budget.candidates_capped
+        || budget.filler_scans_cut > 0
+    {
         b.diagnostics.push(Refusal::degraded(
             "function discovery",
             format!(
-                "function discovery reached a ceiling: {} walk(s) cut at MAX_FUNCTION_DECODE_BYTES ({MAX_FUNCTION_DECODE_BYTES}), {} walk(s) not made or cut once {} ({}) was spent{}",
+                "function discovery reached a ceiling: {} walk(s) cut at MAX_FUNCTION_DECODE_BYTES ({MAX_FUNCTION_DECODE_BYTES}), {} walk(s) not made or cut once {} ({}) was spent, and {} .pdata filler decode(s) cut there (each such entry taken to hold code){}",
                 budget.long_walks,
                 budget.walks_not_made,
                 if budget.proportional {
@@ -2218,6 +2281,7 @@ fn discover(
                     "MAX_DISCOVERY_DECODE_BYTES_PER_IMAGE"
                 },
                 budget.byte_limit,
+                budget.filler_scans_cut,
                 if budget.candidates_capped {
                     format!(
                         "; MAX_FUNCTION_CANDIDATES ({}) candidates held and the rest dropped",
@@ -2913,7 +2977,7 @@ mod tests {
 
     // --- Wave 6 task PAD: a `.pdata` `BeginAddress` inside the `int3` filler.
 
-    /// An image whose `.pdata` names six ranges, three of which say
+    /// An image whose `.pdata` names seven ranges, three of which say
     /// something the bytes do not agree with (task PAD, defect D1):
     ///
     /// | RVA | what `.pdata` says | what the bytes are |
@@ -2924,6 +2988,7 @@ mod tests {
     /// | `0x1050..0x1060` | a function | `66 90` — a **nop**, which is a legal first instruction |
     /// | `0x1090..0x1092` | a function | `int3; ret` at a 16-byte boundary — `ntdll`'s `DbgBreakPoint`: the table is right |
     /// | `0x10ac..0x10b4` | a function | five `int3`, `nop`, `66 90`: filler end to end, no code (Chromium x64 has two) |
+    /// | `0x10c1..0x10c3` | a function | `int3; ret` at an odd address: the run ends at `0x10c2`, not a 16-byte boundary — the table is right |
     ///
     /// Beside them, two starts that are **not** `.pdata` primaries: the
     /// entry point at `0x1070`, whose first byte is an `int3` and whose body
@@ -2950,6 +3015,9 @@ mod tests {
         code[0x91] = 0xC3;
         // 0x10ac..0x10b4: five int3, nop, 66 90 — nothing but filler.
         code[0xB1..0xB4].copy_from_slice(&[0x90, 0x66, 0x90]);
+        // 0x10c1: int3; ret — the run ends at 0x10c2, more aligned than
+        // 0x10c1 but not on a 16-byte boundary.
+        code[0xC2] = 0xC3;
         let mut unwind = vec![0u8; 0x10];
         unwind[..4].copy_from_slice(&[1, 0, 0, 0]);
         let pdata = test_image::pdata(&[
@@ -2959,6 +3027,7 @@ mod tests {
             (0x1050, 0x1060, 0x2000),
             (0x1090, 0x1092, 0x2000),
             (0x10ac, 0x10b4, 0x2000),
+            (0x10c1, 0x10c3, 0x2000),
         ]);
         test_image::build(
             true,
@@ -3150,6 +3219,86 @@ mod tests {
                 .any(|e| e.message.contains("0x10ac") && e.message.contains("no instruction")),
             "a note names the entry: {}",
             map.diagnostics()
+        );
+    }
+
+    /// Fix round 1, m5: a run of `int3` is alignment filler only when it ends
+    /// on a 16-byte boundary — all 655 runs measured on Chromium x64 do.
+    /// "More trailing zero bits" alone would move an odd `int3; ret` to its
+    /// `ret`.
+    #[test]
+    fn an_int3_run_that_does_not_end_on_16_bytes_is_not_alignment_filler() {
+        let image = pdata_naming_filler();
+        let map = FunctionMap::of(&image, None);
+        let starts = starts_of(&map);
+        assert!(
+            starts.contains(&0x10c1) && !starts.contains(&0x10c2),
+            "0x10c1 is `int3; ret`; the run ends at 0x10c2, which is not a 16-byte boundary, so the table is right: {starts:#x?}"
+        );
+    }
+
+    /// An image whose `.pdata` names two entries a hostile file could
+    /// multiply (fix round 1, I1): `0x1204..0x1290`, 124 bytes of `int3`
+    /// before a `ret` at `0x1280`, and `0x1304..0x1400`, twelve `int3` then
+    /// 240 one-byte `nop`s to `EndAddress`.
+    fn pdata_naming_long_filler() -> PeImage {
+        let mut code = vec![0xCCu8; 0x400];
+        code[0x280] = 0xC3;
+        code[0x310..0x400].fill(0x90);
+        let mut unwind = vec![0u8; 0x10];
+        unwind[..4].copy_from_slice(&[1, 0, 0, 0]);
+        let pdata = test_image::pdata(&[(0x1204, 0x1290, 0x2000), (0x1304, 0x1400, 0x2000)]);
+        test_image::build(
+            true,
+            &[
+                (".text", 0x1000, CODE, code),
+                (".xdata", 0x2000, RDATA, unwind),
+                (".pdata", 0x3000, RDATA, pdata.clone()),
+            ],
+            &[(3, 0x3000, pdata.len() as u32)],
+            0x1000,
+        )
+    }
+
+    /// Fix round 1, I1: the `int3` run is read to a fixed ceiling
+    /// (`MAX_PDATA_FILLER_RUN`, 64 bytes; the longest run measured in front
+    /// of code is 5), not to the file's `EndAddress`. A run still `int3` at
+    /// the ceiling is not alignment filler by any measurement, so the table's
+    /// `BeginAddress` stands.
+    #[test]
+    fn an_int3_run_longer_than_the_ceiling_leaves_the_begin_where_the_table_put_it() {
+        let image = pdata_naming_long_filler();
+        let map = FunctionMap::of(&image, None);
+        let starts = starts_of(&map);
+        assert!(
+            starts.contains(&0x1204) && !starts.contains(&0x1280),
+            "124 bytes of int3 are not a filler run: {starts:#x?}"
+        );
+    }
+
+    /// Fix round 1, I1: the `nop`s decoded after the run, to tell an entry of
+    /// filler alone, are charged to the image's discovery budget, and a
+    /// budget that runs out says so in `PE0115`. Before, the decode ran to
+    /// the file's `EndAddress`, per entry, charged to nothing.
+    #[test]
+    fn the_filler_decode_is_charged_to_the_image_budget_and_named_when_it_runs_out() {
+        let image = pdata_naming_long_filler();
+        let map = FunctionMap::of_with_budgets(
+            &image,
+            None,
+            discovery::Budget::with_limits(64, 1 << 20),
+            crate::limits::MAX_SCOPE_RECORDS_PER_IMAGE,
+        );
+        let ceiling = map.diagnostics().by_code("PE0115");
+        assert!(
+            ceiling.iter().any(|e| e.message.contains("filler")),
+            "the budget ran out in the filler decode and PE0115 names it: {}",
+            map.diagnostics()
+        );
+        assert!(
+            starts_of(&map).contains(&0x1310),
+            "an entry the budget could not read to its end is taken to hold code: {:#x?}",
+            starts_of(&map)
         );
     }
 

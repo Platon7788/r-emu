@@ -102,7 +102,11 @@ pub struct ResolvedSymbol<'a> {
     /// the function, and two addresses never answer the same name and
     /// offset (the function's own `+5` and the chunk's `+5` carry different
     /// names). A fragment **above** the start is measured from the start,
-    /// as the rest of the function is.
+    /// as the rest of the function is. The `int3` filler between a `.pdata`
+    /// entry's `BeginAddress` and the start the map moved it to (wave 6 task
+    /// PAD) is the same shape: it answers `<function>$filler_<VA>`, measured
+    /// from the filler's first byte, so a padding address never answers the
+    /// function's entry.
     pub offset: u64, // Offset from the symbol's base address
 }
 

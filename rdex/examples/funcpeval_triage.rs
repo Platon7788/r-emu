@@ -776,14 +776,17 @@ fn filler_census(
     // and nops (an entry of filler alone holds no code)?
     let more_aligned = int3_begins
         .iter()
-        .filter(|&&(begin, run, _)| (begin + run as u32).trailing_zeros() > begin.trailing_zeros())
+        .filter(|&&(begin, run, _)| {
+            let end = begin + run as u32;
+            end.is_multiple_of(16) && end.trailing_zeros() > begin.trailing_zeros()
+        })
         .count();
     let only_filler = int3_begins
         .iter()
         .filter(|&&(begin, _, end)| only_int3_and_nops(bytes, bitness, base, begin, end))
         .count();
     println!(
-        "{more_aligned:>8}  ... whose first non-0xcc byte is more aligned than the BeginAddress (the run is alignment filler)"
+        "{more_aligned:>8}  ... whose first non-0xcc byte is on a 16-byte boundary more aligned than the BeginAddress (the run is alignment filler)"
     );
     println!(
         "{only_filler:>8}  ... that hold nothing but int3 and nops from BeginAddress to EndAddress"
@@ -923,17 +926,23 @@ fn run() -> Result<(), String> {
     // Every entry, once, before the aliases below are added — what the twin
     // search walks and what the census counted.
     let primary_entries: Vec<(u32, u32)> = primary.iter().map(|(&b, &(e, _))| (b, e)).collect();
-    // A `BeginAddress` inside the `int3` filler names the same entry as the
-    // first byte of it that is not `0xcc` (task PAD): both addresses are
-    // listed here, so that "the image's own .pdata declares it a function
-    // start" is true of whichever of the two the map reports. Without this
-    // the tool would read the *rule's* move as the entry disappearing, and
-    // 657 addresses would change class for a reason that is the tool's.
+    // A `BeginAddress` the map moved over `int3` filler (task PAD) names the
+    // same entry as the start the map moved it to: both addresses are listed
+    // here, so that "the image's own .pdata declares it a function start" is
+    // true of whichever of the two the map reports. The alias is read off the
+    // map itself — every function whose `Evidence::Pdata { begin, .. }` is
+    // not its `start` — rather than from a copy of the rule (task PAD fix
+    // round 1, m6), so the tool cannot disagree with the map it measures.
+    let map = FunctionMap::of_with_type_recovery(&image);
     let mut aliases: Vec<(u32, u32, (u32, Unwind))> = Vec::new();
-    for (&begin, &(end, unwind)) in &primary {
-        let run = int3_run(bytes, begin) as u64;
-        if run > 0 && u64::from(begin) + run < u64::from(end) {
-            aliases.push((begin + run as u32, begin, (end, unwind)));
+    for function in map.functions() {
+        for evidence in &function.evidence {
+            if let Evidence::Pdata { begin, .. } = evidence
+                && *begin != function.start
+                && let Some(&entry) = primary.get(begin)
+            {
+                aliases.push((function.start, *begin, entry));
+            }
         }
     }
     let moved_begins = aliases.len();
@@ -945,7 +954,7 @@ fn run() -> Result<(), String> {
         primary.entry(rva).or_insert(entry);
     }
     println!(
-        "{:<11}{moved_begins} primary BeginAddress(es) are int3 filler and are listed here under the first byte of the entry that is not, so that a map which reports either address is read the same way",
+        "{:<11}{moved_begins} primary BeginAddress(es) the map moved over int3 filler are listed here under the start the map reports too, so that a map which reports either address is read the same way",
         "filler"
     );
 
@@ -1093,8 +1102,7 @@ fn run() -> Result<(), String> {
         "           {unresolved_with_cxx_data} function(s) name a handler nothing identifies AND carry C++ FuncInfo data — those are the funclets a reader gap would be losing"
     );
 
-    // ---- the map ----------------------------------------------------------
-    let map = FunctionMap::of_with_type_recovery(&image);
+    // ---- the map (built above, where the filler aliases are read off it) --
     let reported: BTreeSet<u32> = map.functions().iter().map(|f| f.start).collect();
     let mut evidence_of: HashMap<u32, BTreeSet<String>> = HashMap::new();
     for function in map.functions() {
@@ -1555,8 +1563,9 @@ fn run() -> Result<(), String> {
                 let func_info = u32::from_le_bytes([window[1], window[2], window[3], window[4]]);
                 let jump = i32::from_le_bytes([window[6], window[7], window[8], window[9]]);
                 let target = u32::try_from(probe as i64 + 10 + i64::from(jump)).ok();
-                let magic = magic_at(func_info)
-                    .is_some_and(|m| (EH_MAGIC_NUMBER1..=EH_MAGIC_NUMBER3).contains(&m));
+                let magic = magic_at(func_info).is_some_and(|m| {
+                    (EH_MAGIC_NUMBER1..=EH_MAGIC_NUMBER3).contains(&(m & 0x1FFF_FFFF))
+                });
                 let code = target.is_some_and(|t| image.is_code_rva(t));
                 with_magic += usize::from(magic);
                 to_code += usize::from(code);

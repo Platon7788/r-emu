@@ -346,15 +346,26 @@ const FALSE_START_CAPS: &[(&str, usize)] = &[
 /// compared no class count at all. The class is now absent from
 /// [`FALSE_START_CAPS`], so the x64 leg holds it at 0 (the bound a PE32+
 /// image actually has), and the x86 leg holds each image to
-/// [`EH_THUNK_HANDLERS_CAP`], which is derived from the rule. A count is not
+/// [`EH_THUNK_HANDLERS_CAP`]. A count is not
 /// capped: every member satisfies the rule on its own bytes, and how many
 /// thunks an image has is how many functions with C++ EH it compiled.
 ///
 /// How many distinct handlers one image's `__ehhandler$` false starts may
-/// jump to (task PAD, D2). Derived from the rule rather than fitted: every
-/// member of the class jumps to the image's C++ frame handler, and an x86
-/// image links one (`__CxxFrameHandler3`; FH4 is x64 only). A second target
-/// is a `mov eax, <FuncInfo>; jmp` the rule should not have accepted.
+/// jump to (task PAD, D2). The expectation behind it: every member of the
+/// class jumps to the image's C++ frame handler, and an x86 image links one
+/// (`__CxxFrameHandler3`; FH4 is x64 only), so a second target would be a
+/// `mov eax, <FuncInfo>; jmp` the recogniser should not have accepted. That
+/// is a hypothesis with **one** data point, not a derivation.
+///
+/// **What holds it, plainly (fix round 1, I4):** it is **vacuous on the
+/// gate's own store** — the store holds only `wntdll.pdb`, and `ntdll` has no
+/// member of the class, so the x86 leg's check compares an empty set. It is
+/// **held by the crafted fixture only**
+/// (`an_image_whose_eh_thunks_jump_to_two_handlers_is_red`). It was
+/// **measured 1 on Chromium x86 alone** (the FuncPEval corpus, off-line, not
+/// a gate step), and it is **unmeasured on the held-out SysWOW64 images**
+/// (`combase`, `ucrtbase`, where task 11b saw the class) because their PDBs
+/// are not on this host; task T9 restores that store.
 ///
 /// measured: 1 on 2026-09-23 by cargo run --release -p rdex --example funcpeval_triage -- --binary <FuncPEval chromium x86 chrome.dll> --truth <its ground truth> (283 thunks, one handler, 0x07d5bc70)
 #[allow(dead_code)]
@@ -1640,12 +1651,20 @@ mod oracle {
             }
             let func_info = u32::from_le_bytes(window[1..5].try_into().unwrap());
             let jump = i32::from_le_bytes(window[6..10].try_into().unwrap());
-            let handler = u32::try_from(probe as i64 + 10 + i64::from(jump)).ok()?;
-            let is_func_info = word(func_info).is_some_and(|magic| {
+            let Ok(handler) = u32::try_from(probe as i64 + 10 + i64::from(jump)) else {
+                continue;
+            };
+            // The magic is the low 29 bits; `bbtFlags` are the top three
+            // (fix round 1, m7 — `pe_cxx_eh` reads it so).
+            let is_func_info = word(func_info).is_some_and(|first| {
                 (rdex::pe_cxx_eh::EH_MAGIC_NUMBER1..=rdex::pe_cxx_eh::EH_MAGIC_NUMBER3)
-                    .contains(&magic)
+                    .contains(&(first & 0x1FFF_FFFF))
             });
-            return (is_func_info && image.is_code_rva(handler)).then_some(handler);
+            // A pair that fails the checks is not the thunk's tail; the scan
+            // goes on (fix round 1, m7).
+            if is_func_info && image.is_code_rva(handler) {
+                return Some(handler);
+            }
         }
         None
     }
@@ -3383,8 +3402,14 @@ struct EhThunkFixture {
     /// of Chromium x86's 283).
     guarded: u32,
     /// The cookie-free form: `mov eax, <FuncInfo>; jmp <__CxxFrameHandler>`
-    /// and nothing else (258 of Chromium x86's 283, task 11d D2).
+    /// and nothing else (258 of Chromium x86's 283, task 11d D2). Its
+    /// `FuncInfo`'s first dword carries `bbtFlags` in bits 29..31 (fix round
+    /// 1, m7: the magic is the low 29 bits, as `pe_cxx_eh` reads it).
     lean: u32,
+    /// A `mov eax, imm32; jmp rel32` whose immediate is not a `FuncInfo`,
+    /// then — at the jump's own target — a real thunk tail (fix round 1,
+    /// m7: the scan goes on past a pair that fails the checks).
+    scan_on: u32,
     /// A SafeSEH entry that is not a thunk: `ret`.
     plain: u32,
     /// `mov eax, imm32; jmp rel32` whose immediate is **not** a `FuncInfo`:
@@ -3412,8 +3437,11 @@ fn eh_thunk_fixture(lean_handler: u32) -> EhThunkFixture {
     const LEAN: u32 = 0x1180;
     const PLAIN: u32 = 0x1200;
     const NOT_FUNC_INFO: u32 = 0x1280;
+    const SCAN_ON: u32 = 0x1380;
     const COOKIE: u32 = 0x1340;
     const FUNC_INFO: u32 = 0x3100;
+    /// A `FuncInfo` whose first dword has `bbtFlags` set.
+    const FUNC_INFO_FLAGGED: u32 = 0x3180;
     /// Zeros in `.data`: an in-image address that is not a `FuncInfo`.
     const NOT_A_FUNC_INFO: u32 = 0x3200;
     let mut code = vec![0xCCu8; 0x400];
@@ -3433,14 +3461,16 @@ fn eh_thunk_fixture(lean_handler: u32) -> EhThunkFixture {
         code[o + 6..o + 10].copy_from_slice(&jump.to_le_bytes());
     };
     tail(THUNK + 19, FUNC_INFO, EH_HANDLER);
-    tail(LEAN, FUNC_INFO, lean_handler);
+    tail(LEAN, FUNC_INFO_FLAGGED, lean_handler);
     tail(NOT_FUNC_INFO, NOT_A_FUNC_INFO, EH_HANDLER);
+    tail(SCAN_ON, NOT_A_FUNC_INFO, SCAN_ON + 10);
+    tail(SCAN_ON + 10, FUNC_INFO, EH_HANDLER);
     for rva in [PLAIN, EH_HANDLER, EH_HANDLER_2, COOKIE] {
         code[(rva - TEXT_RVA) as usize] = 0xC3;
     }
     // The SafeSEH table, in `.data`, and a load config that declares it.
     let table_rva = DATA_RVA + 0x800;
-    let entries = [THUNK, LEAN, PLAIN, NOT_FUNC_INFO];
+    let entries = [THUNK, LEAN, PLAIN, NOT_FUNC_INFO, SCAN_ON];
     let config = build_load_config_blob(
         false,
         &LoadConfig {
@@ -3463,6 +3493,8 @@ fn eh_thunk_fixture(lean_handler: u32) -> EhThunkFixture {
     // The `FuncInfo` both thunks name begins with the magic (x86 FH3's).
     let o = (FUNC_INFO - DATA_RVA) as usize;
     data[o..o + 4].copy_from_slice(&0x1993_0522u32.to_le_bytes());
+    let o = (FUNC_INFO_FLAGGED - DATA_RVA) as usize;
+    data[o..o + 4].copy_from_slice(&(0x1993_0522u32 | 1 << 29).to_le_bytes());
     let file = Fixture::x86()
         .section(Section::text(code))
         .load_config(&config)
@@ -3474,6 +3506,7 @@ fn eh_thunk_fixture(lean_handler: u32) -> EhThunkFixture {
         lean: LEAN,
         plain: PLAIN,
         not_func_info: NOT_FUNC_INFO,
+        scan_on: SCAN_ON,
     }
 }
 
@@ -3490,6 +3523,7 @@ fn measure_eh_thunk_fixture(fixture: &EhThunkFixture) -> oracle::Measure {
         fixture.lean,
         fixture.plain,
         fixture.not_func_info,
+        fixture.scan_on,
     ] {
         assert!(
             map.function_starting_at(rva).is_some(),
@@ -3524,10 +3558,11 @@ fn the_eh_handler_thunk_class_is_read_from_the_bytes() {
         m.false_starts
             .get(FALSE_START_EH_THUNK)
             .map(|(count, _)| *count),
-        Some(2),
-        "both thunk forms are the class's, the /GS one at {:#x} and the cookie-free one at {:#x}; classes seen: {:?}; unexplained: {:?}",
+        Some(3),
+        "both thunk forms are the class's, the /GS one at {:#x}, the cookie-free one at {:#x} whose FuncInfo carries bbtFlags, and the tail found past a failing pair at {:#x}; classes seen: {:?}; unexplained: {:?}",
         fixture.guarded,
         fixture.lean,
+        fixture.scan_on,
         m.false_starts.keys().collect::<Vec<_>>(),
         m.unexplained
     );
