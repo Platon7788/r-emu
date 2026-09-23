@@ -17,8 +17,12 @@ bit-vec = "0.10"
 # Decoding does not depend on these features: only `no_vex`, `no_evex`,
 # `no_xop`, `no_d3now` and `mvex` change the decode tables, and none is set.
 # The dev-dependency below turns everything back on for the tests, the
-# oracle and the benches, as do rdex, remu64-tui and remu64-coverage in a
+# oracle and the benches, as do rdex, remu64-tui, remu64-coverage and
+# remu64-protocol (its dev-dependency asks for `code_asm`) in a
 # workspace build. The saving is for a consumer that builds `remu64` alone.
+# Because of that, no workspace build can notice a formatter or encoder call
+# added to `src`. The gate's `clippy-no-pdb` step therefore ends with
+# `cargo clippy -p remu64 --lib`, which builds this feature set as written.
 iced-x86 = { version = "1.21.0", default-features = false, features = [
     "std",
     "decoder",

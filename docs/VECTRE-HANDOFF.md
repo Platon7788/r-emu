@@ -1327,7 +1327,9 @@ remu64/rdex are path-deps; after bumping the path, run
 
 Since wave 6 task 0 the gate has **six** steps — `preflight`, `fmt`, `clippy`,
 `clippy-no-pdb` (now also `--no-default-features --features serde`: no `pdb`,
-no `rayon`, `serde` on), `test` with every strict variable, and **`api`** — and
+no `rayon`, no `clap`, `serde` on; and, since task DEPS, `clippy -p remu64
+--lib` on remu64's own minimal `iced-x86` features), `test` with every strict
+variable, and **`api`** — and
 its pass line says `all 6 steps passed`.
 
 **The `api` step is the contract this document describes, checked by a tool.**

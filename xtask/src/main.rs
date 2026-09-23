@@ -496,7 +496,8 @@ const GATE: &[Step] = &[
     // is the one configuration nothing else builds — a `#[cfg(feature =
     // "serde")]` derive that stopped compiling would otherwise be found by
     // the first consumer to turn it on. One step, both configurations that
-    // would otherwise rot: no `pdb`, no `rayon`, `serde` on.
+    // would otherwise rot: no `pdb`, no `rayon`, no `clap` (task DEPS moved
+    // it behind the default-on `cli` feature), `serde` on.
     //
     // Wave 6 task 5 (fix round 1, L9): the same shape is then *run*, not
     // only linted — `tests/pe_anomalies_test.rs` pins the anomaly list's
@@ -504,9 +505,22 @@ const GATE: &[Step] = &[
     // every `Anomaly` variant, and both pins are only ever exercised in
     // this configuration. Until then the serial-shape pin was a claim the
     // gate never checked; now the step's line ends `&& cargo test …`.
+    //
+    // Task DEPS, fix round 1: a second shape nothing else builds is `remu64`
+    // alone. Its own `iced-x86` dependency asks only for `std`, `decoder`
+    // and `instr_info`, but every other build in the gate turns iced's
+    // defaults back on (rdex, remu64-tui, remu64-coverage, remu64-protocol's
+    // `code_asm`, remu64's own dev-dependency), so a formatter or encoder
+    // call added to `remu64/src` would pass every other step and break only
+    // a consumer that depends on `remu64` by itself. `clippy -p remu64 --lib`
+    // resolves remu64's features on their own (resolver 2 activates no
+    // dev-dependency for a `--lib` build), so it is the command that sees it.
+    // It is a second follow-up rather than a seventh step: the step already
+    // proves "the shapes the workspace build hides", and the step count is
+    // part of what the pass line and the docs say.
     Step {
         name: "clippy-no-pdb",
-        proves: "rdex still builds and lints clean without its optional dependencies (no pdb, no rayon) and with the serde feature on, and its no-rayon output pins pass",
+        proves: "rdex still builds and lints clean without its optional dependencies (no pdb, no rayon, no clap) and with the serde feature on, its no-rayon output pins pass, and remu64 builds and lints clean on its own minimal iced-x86 feature set",
         args: &[
             "clippy",
             "-p",
@@ -520,16 +534,19 @@ const GATE: &[Step] = &[
             "warnings",
         ],
         env: &[],
-        then: &[&[
-            "test",
-            "-p",
-            "rdex",
-            "--no-default-features",
-            "--features",
-            "serde",
-            "--test",
-            "pe_anomalies_test",
-        ]],
+        then: &[
+            &[
+                "test",
+                "-p",
+                "rdex",
+                "--no-default-features",
+                "--features",
+                "serde",
+                "--test",
+                "pe_anomalies_test",
+            ],
+            &["clippy", "-p", "remu64", "--lib", "--", "-D", "warnings"],
+        ],
     },
     Step {
         name: "test",
@@ -4559,7 +4576,7 @@ mod tests {
     #[test]
     fn the_feature_step_runs_the_no_rayon_output_pins_after_linting() {
         let step = step("clippy-no-pdb");
-        assert_eq!(step.then.len(), 1, "{:?}", step.then);
+        assert_eq!(step.then.len(), 2, "{:?}", step.then);
         let then = step.then[0];
         assert_eq!(then[0], "test");
         assert!(then.contains(&"--no-default-features"), "{then:?}");
@@ -4574,17 +4591,43 @@ mod tests {
             .map(|at| then[at + 1]);
         assert_eq!(binary, Some("pe_anomalies_test"), "{then:?}");
         assert!(
-            describe(step).ends_with(
-                " && cargo test -p rdex --no-default-features --features serde --test pe_anomalies_test"
+            describe(step).contains(
+                " && cargo test -p rdex --no-default-features --features serde --test pe_anomalies_test && "
             ),
             "{}",
             describe(step)
         );
         // No other step has a follow-up: this is the one step that proves
-        // one thing in two commands.
+        // the shapes the workspace build hides, in three commands.
         for other in GATE.iter().filter(|s| s.name != "clippy-no-pdb") {
             assert!(other.then.is_empty(), "{} has a follow-up", other.name);
         }
+    }
+
+    /// Task DEPS, fix round 1: the feature step also lints `remu64` on its
+    /// own, because that is the only command in the gate that builds
+    /// remu64's minimal `iced-x86` feature set rather than the defaults
+    /// every other crate and the dev-dependency turn back on. It is `--lib`
+    /// (so no dev-dependency is activated), has no `--all-targets` and no
+    /// `--features`, and it comes last, after the rdex pins.
+    #[test]
+    fn the_feature_step_lints_remu64_alone_on_its_own_feature_set() {
+        let step = step("clippy-no-pdb");
+        let last = *step.then.last().expect("the step has follow-ups");
+        assert_eq!(
+            last,
+            &["clippy", "-p", "remu64", "--lib", "--", "-D", "warnings"],
+            "{last:?}"
+        );
+        assert!(!last.contains(&"--all-targets"), "{last:?}");
+        assert!(!last.contains(&"--workspace"), "{last:?}");
+        assert!(
+            describe(step).ends_with(" && cargo clippy -p remu64 --lib -- -D warnings"),
+            "{}",
+            describe(step)
+        );
+        assert!(step.proves.contains("no clap"), "{}", step.proves);
+        assert!(step.proves.contains("iced-x86"), "{}", step.proves);
     }
 
     // -----------------------------------------------------------------
