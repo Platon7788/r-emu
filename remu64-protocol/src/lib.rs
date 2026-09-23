@@ -15,6 +15,14 @@
 // `cargo xtask gate` runs clippy with `-D warnings`, so a new `pub` item with
 // nothing to say about itself fails the gate rather than accumulating quietly.
 #![warn(missing_docs)]
+// A dependency this crate declares and never uses is a compile error (task
+// DEPS, fix round 1). The instrument that found rdex's dead `memmap2` was
+// rustc's own `unused_crate_dependencies` lint on the library target, and
+// `cargo udeps` missed it because a test used the crate. Denying the lint here
+// makes both clippy steps of the gate enforce it. `not(test)`: the unit-test
+// build of this target also receives every dev-dependency, which the library
+// is not supposed to use.
+#![cfg_attr(not(test), deny(unused_crate_dependencies))]
 
 pub mod client;
 pub use client::RemoteMemory;

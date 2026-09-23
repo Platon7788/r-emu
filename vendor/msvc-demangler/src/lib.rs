@@ -26,6 +26,14 @@
 #![no_std]
 #![deny(missing_debug_implementations)]
 #![deny(unsafe_code)]
+// A dependency this crate declares and never uses is a compile error (task
+// DEPS, fix round 1). The instrument that found rdex's dead `memmap2` was
+// rustc's own `unused_crate_dependencies` lint on the library target, and
+// `cargo udeps` missed it because a test used the crate. Denying the lint here
+// makes both clippy steps of the gate enforce it. `not(test)`: the unit-test
+// build of this target also receives every dev-dependency, which the library
+// is not supposed to use.
+#![cfg_attr(not(test), deny(unused_crate_dependencies))]
 
 extern crate alloc;
 

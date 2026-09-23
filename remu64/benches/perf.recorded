@@ -740,7 +740,20 @@
 
 host: Intel Core i7-11700, 8 cores / 16 threads, 2.50 GHz base, Windows 11 Pro 26200, quiet but not bare (see the preamble)
 measured: 2026-09-18, the commit this file is part of (wave 2 merged on top of 2318f3c), rustc 1.98.1 (48a229cea 2026-09-01)
-engine-digest: a59e12b8fe355aba 40
+engine-digest: 8d0b75aca379d6ae 40
+note: Re-digested on 2026-09-23 (task DEPS, fix round 1) with a note, not a
+note: run. One code line changed under `remu64/src`: `lib.rs` gains the crate
+note: attribute `#![cfg_attr(not(test), deny(unused_crate_dependencies))]`
+note: (plus comments, which the digest drops). **This is the strong form, and
+note: it was measured rather than argued.** A lint level is a diagnostic and
+note: cannot reach codegen. To check that, `cargo rustc -p remu64 --lib
+note: --release -- --emit=asm -C codegen-units=1` was run with and without the
+note: attribute. The two 8,061,026-byte listings differ in exactly one line:
+note: the `.cv_file` record for `lib.rs`, which carries that file's own
+note: SHA-256 for the debugger. Every instruction, symbol and section is
+note: identical, so neither the measured path nor the code layout moved.
+note: The absolutes below were not re-taken, because there is nothing for them to
+note: have moved by.
 note: Re-digested on 2026-09-23 (wave 6 task H2-0) with a note, not a run. The
 note: task added the budget vocabulary and no behaviour: `remu64/src/budget.rs`
 note: (new: `Budget`, `BudgetResource`, `BudgetSpent`, one `const fn unit`, one

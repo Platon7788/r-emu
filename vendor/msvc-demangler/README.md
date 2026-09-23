@@ -52,5 +52,8 @@ counter, and nothing else in the grammar moved.
   contract: it writes the whole rendering (`usize::MAX`), does not panic,
   and replaces invalid UTF-8 the way `String::from_utf8_lossy` does.
   The bounded entry points are `demangle` and `demangle_with_output_limit`.
+- `lib.rs` denies `unused_crate_dependencies` outside `cfg(test)` (task DEPS,
+  2026-09-23), the same lint the workspace's own library crates carry. It changes
+  no code.
 - `Cargo.toml` renames the package and points `readme` here. `Cargo.toml.upstream`
   is the 0.11.0 manifest, unchanged.
