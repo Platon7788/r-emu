@@ -676,14 +676,39 @@ fn begins_with_nop(bytes: &[u8], bitness: u32, base: u64, rva: u32) -> bool {
     !inst.is_invalid() && inst.mnemonic() == Mnemonic::Nop
 }
 
+/// Whether every instruction of `begin..end` is an `int3` or a `nop` (an
+/// instruction that runs past `end`, or bytes that do not decode, are not).
+fn only_int3_and_nops(bytes: &[u8], bitness: u32, base: u64, begin: u32, end: u32) -> bool {
+    let Some(window) = bytes.get(begin as usize..(end as usize).min(bytes.len())) else {
+        return false;
+    };
+    if window.is_empty() {
+        return false;
+    }
+    let mut decoder = Decoder::with_ip(
+        bitness,
+        window,
+        base.wrapping_add(u64::from(begin)),
+        DecoderOptions::NONE,
+    );
+    while decoder.can_decode() {
+        let inst = decoder.decode();
+        if inst.is_invalid() || !matches!(inst.mnemonic(), Mnemonic::Int3 | Mnemonic::Nop) {
+            return false;
+        }
+    }
+    true
+}
+
 /// What a `.pdata` `BeginAddress` and a ground-truth function start actually
 /// begin with — the measurement behind task PAD's rule, and the one that says
 /// how far that rule may reach.
 ///
 /// The three filler forms a linker emits between functions are counted
 /// separately, because they are not the same kind of thing. `0xcc` (`int3`)
-/// traps: no compiler emits it as a function's *first* instruction, so an
-/// address that begins one is not an instruction boundary. `0x90` and the
+/// traps, and a compiler does not open a function with it, but hand-written
+/// code can (ntdll x64's `DbgBreakPoint` is `int3; ret`), so the rule asks
+/// whether the run is alignment filler. `0x90` and the
 /// multi-byte `0f 1f` NOPs are legal first instructions, and MSVC's
 /// `/hotpatch` puts one at the top of a function on purpose so that a jump
 /// may replace it. The last two rows are therefore the control: they count
@@ -735,7 +760,7 @@ fn filler_census(
         let first = begin + run as u32;
         let align = [16u32, 8, 4, 2, 1]
             .into_iter()
-            .find(|a| first % a == 0)
+            .find(|a| first.is_multiple_of(*a))
             .unwrap_or(1);
         *aligned.entry(align).or_default() += 1;
     }
@@ -745,13 +770,31 @@ fn filler_census(
     for (align, n) in aligned.iter().rev() {
         println!("{n:>8}  ... whose first non-0xcc byte is {align}-byte aligned");
     }
+    // The two questions the rule asks of an int3 begin (task PAD §7): does
+    // the run end on an address more aligned than the one it began at (the
+    // run is alignment filler), and does the entry hold anything but int3
+    // and nops (an entry of filler alone holds no code)?
+    let more_aligned = int3_begins
+        .iter()
+        .filter(|&&(begin, run, _)| (begin + run as u32).trailing_zeros() > begin.trailing_zeros())
+        .count();
+    let only_filler = int3_begins
+        .iter()
+        .filter(|&&(begin, _, end)| only_int3_and_nops(bytes, bitness, base, begin, end))
+        .count();
+    println!(
+        "{more_aligned:>8}  ... whose first non-0xcc byte is more aligned than the BeginAddress (the run is alignment filler)"
+    );
+    println!(
+        "{only_filler:>8}  ... that hold nothing but int3 and nops from BeginAddress to EndAddress"
+    );
     // The outliers by name: the entries whose run is not the common one, and
     // the entry whose run swallows its own extent. A rule is argued from
     // these, not from the modal case.
     let common = runs.iter().max_by_key(|(_, n)| **n).map(|(run, _)| *run);
     for &(begin, run, end) in &int3_begins {
         let odd_run = Some(run) != common;
-        let odd_align = (begin + run as u32) % 16 != 0;
+        let odd_align = !(begin + run as u32).is_multiple_of(16);
         let no_code = u64::from(begin) + run as u64 >= u64::from(end);
         if odd_run || odd_align || no_code {
             let window = bytes
@@ -765,7 +808,9 @@ fn filler_census(
             );
         }
     }
-    println!("{nop_begins:>8}  .pdata primaries whose first instruction is a nop (90, 66 90, 0f 1f ...)");
+    println!(
+        "{nop_begins:>8}  .pdata primaries whose first instruction is a nop (90, 66 90, 0f 1f ...)"
+    );
     println!("{nop_begins_in_truth:>8}  ... of them ground-truth function starts");
     let truth_int3 = truth
         .starts
@@ -780,9 +825,11 @@ fn filler_census(
     println!("{truth_int3:>8}  ground-truth function starts whose first byte is 0xcc");
     println!("{truth_nop:>8}  ground-truth function starts whose first instruction is a nop");
     // Named, because these are the correct starts a wider rule would move.
-    for rva in truth.starts.iter().filter(|rva| {
-        int3_run(bytes, **rva) > 0 || begins_with_nop(bytes, bitness, base, **rva)
-    }) {
+    for rva in truth
+        .starts
+        .iter()
+        .filter(|rva| int3_run(bytes, **rva) > 0 || begins_with_nop(bytes, bitness, base, **rva))
+    {
         let window = bytes
             .get(*rva as usize..(*rva as usize + 12).min(bytes.len()))
             .unwrap_or(&[]);
@@ -1167,7 +1214,9 @@ fn run() -> Result<(), String> {
                         .map(Vec::as_slice)
                         .unwrap_or(&[]);
                     let other = others.iter().copied().find(|o| *o != begin);
-                    let in_truth = others.iter().any(|o| *o != begin && truth.starts.contains(o));
+                    let in_truth = others
+                        .iter()
+                        .any(|o| *o != begin && truth.starts.contains(o));
                     (other, in_truth)
                 } else {
                     (None, false)
@@ -1466,6 +1515,74 @@ fn run() -> Result<(), String> {
                 ))
             );
         }
+        // Task PAD, D2: the guards the oracle's `is_eh_handler_thunk` is to
+        // rely on, each measured before it is relied on. The old recogniser
+        // required the `/GS` cookie preamble; the new one reads the tail from
+        // the entry and asks the immediate to be a C++ `FuncInfo`.
+        let magic_at = |va: u32| -> Option<u32> {
+            let rva = u64::from(va).checked_sub(base)?;
+            let at = usize::try_from(rva).ok()?;
+            bytes
+                .get(at..at + 4)
+                .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+        };
+        let mut gs_preamble = 0usize;
+        let mut tail_at_entry = 0usize;
+        let mut with_magic = 0usize;
+        let mut to_code = 0usize;
+        let mut accepted = 0usize;
+        let mut accepted_in_truth = 0usize;
+        let mut accepted_targets: BTreeSet<u32> = BTreeSet::new();
+        for rva in &safeseh {
+            let at = *rva as usize;
+            let mut head = at;
+            while bytes.get(head) == Some(&0x90) && head < at + 2 {
+                head += 1;
+            }
+            if bytes.get(head..head + 7) == Some(&[0x8b, 0x54, 0x24, 0x08, 0x8d, 0x42, 0x0c]) {
+                gs_preamble += 1;
+            }
+            if bytes.get(at) == Some(&0xb8) && bytes.get(at + 5) == Some(&0xe9) {
+                tail_at_entry += 1;
+            }
+            for probe in at..at + 0x40 {
+                let Some(window) = bytes.get(probe..probe + 10) else {
+                    break;
+                };
+                if window[0] != 0xb8 || window[5] != 0xe9 {
+                    continue;
+                }
+                let func_info = u32::from_le_bytes([window[1], window[2], window[3], window[4]]);
+                let jump = i32::from_le_bytes([window[6], window[7], window[8], window[9]]);
+                let target = u32::try_from(probe as i64 + 10 + i64::from(jump)).ok();
+                let magic = magic_at(func_info)
+                    .is_some_and(|m| (EH_MAGIC_NUMBER1..=EH_MAGIC_NUMBER3).contains(&m));
+                let code = target.is_some_and(|t| image.is_code_rva(t));
+                with_magic += usize::from(magic);
+                to_code += usize::from(code);
+                if magic && code {
+                    accepted += 1;
+                    accepted_in_truth += usize::from(truth.starts.contains(rva));
+                    accepted_targets.extend(target);
+                }
+                break;
+            }
+        }
+        println!(
+            "{gs_preamble:>8}  begin (after at most two nops) with the /GS preamble 8b 54 24 08 8d 42 0c — what the old recogniser required"
+        );
+        println!(
+            "{tail_at_entry:>8}  are `mov eax, imm32; jmp rel32` at the entry itself, with nothing in front"
+        );
+        println!(
+            "{with_magic:>8}  of the tails name an immediate whose first dword is a C++ FuncInfo magic (0x19930520..=0x19930522)"
+        );
+        println!("{to_code:>8}  of the tails jump to a code RVA");
+        println!(
+            "{accepted:>8}  are the __ehhandler$ class by the new rule (tail within 0x40 bytes, FuncInfo magic, jump into code), {accepted_in_truth} of them ground-truth function starts, over {} distinct handler(s): {:#x?}",
+            accepted_targets.len(),
+            accepted_targets.iter().take(8).collect::<Vec<_>>()
+        );
         for rva in safeseh.iter().take(args.samples) {
             let (_, first, _) = shape_at(bytes, *rva, base, bitness, &iat);
             let window = bytes

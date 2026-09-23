@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 
-use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, OpKind};
+use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind};
 
 use crate::limits::{
     MAX_DISCOVERY_DECODE_BYTES_PER_IMAGE, MAX_FUNCTION_CANDIDATES, MAX_FUNCTION_DECODE_BYTES,
@@ -124,74 +124,114 @@ fn near_target(image: &PeImage, instruction: &Instruction) -> Option<u32> {
 // ===========================================================================
 
 /// `int3` — the byte a linker writes between functions so that a stray branch
-/// traps. It is the one filler form that cannot be a function's first
-/// instruction in compiled code.
+/// traps. It is also, rarely, a function's real first instruction: `ntdll.dll`
+/// x64's `DbgBreakPoint` is `int3; ret`, and `.pdata` names it.
 const INT3: u8 = 0xCC;
 
 /// Where the code of a primary `RUNTIME_FUNCTION` begins — see
 /// [`pdata_start`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PdataStart {
-    /// `BeginAddress` is not `int3`: it is the start, as read.
+    /// `BeginAddress` is the start, as read: its byte is not `int3`, or it
+    /// is an `int3` that is not alignment filler.
     AtBegin,
-    /// `BeginAddress` is `filler` bytes of `int3`, and the first byte of the
-    /// entry that is not is `start`.
+    /// `BeginAddress` is `filler` bytes of `int3` padding up to an alignment
+    /// boundary, and the first byte after them, `start`, is the start.
     AfterFiller {
         /// The first non-`int3` byte of the entry.
         start: u32,
         /// How many `int3` bytes `BeginAddress` began with.
         filler: u32,
     },
-    /// Every byte of `begin..end` is `int3`: the entry holds no instruction,
-    /// so there is nothing to move the start to.
+    /// `begin..end` is filler from end to end — `int3`, and any `nop`s among
+    /// it — so the entry holds no instruction that does anything but trap or
+    /// fall out of the entry, and there is nothing to move the start to.
     AllFiller,
 }
 
 /// Where the code of the primary `RUNTIME_FUNCTION` `begin..end` begins
 /// (wave 6 task PAD, defect D1 of task 11d).
 ///
-/// `BeginAddress` itself, unless the byte there is `0xcc`. `0xcc` is `int3`:
-/// it traps, and a compiler does not open a function with it, so a
-/// `BeginAddress` that lands on one is not an instruction boundary — the
-/// linker named the filler run in front of the function rather than the
-/// function. The start is then the first byte of the entry that is not
-/// `0xcc`, and the extent stays exactly what the table holds.
+/// `BeginAddress` itself, unless the byte there is `0xcc` **and** the `int3`
+/// run it opens is alignment filler: the run ends on an address *more*
+/// aligned than `BeginAddress` (more trailing zero bits). Padding exists only
+/// to reach an alignment the address before it did not have, so a run that
+/// ends somewhere no more aligned than where it began is not padding — it is
+/// an `int3` the function executes. The start is then the first byte after
+/// the run, and the extent stays exactly what the table holds.
 ///
-/// **The rule reaches `int3` and no further.** `0x90`, `66 90` and the
+/// Both halves are measured, not assumed:
+///
+/// * Chromium x64: 658 primaries begin at `0xcc`. 655 are four bytes of
+///   `int3` from a 4-byte-aligned `BeginAddress` to a 16-byte boundary
+///   (`0x090a99bc` → `0x090a99c0`), and move. The other three hold no code
+///   ([`PdataStart::AllFiller`]): one is `int3` for all its eight bytes, and
+///   two are `cc cc cc cc cc 90 66 90` end to end.
+/// * `ntdll.dll` x64 (this host, 2026-09-23): `DbgBreakPoint`,
+///   `DbgUserBreakPoint` and `DbgBreakPointWithStatus` are each `int3; ret`
+///   at a 16-byte boundary with a two-byte entry of their own. The run ends
+///   at `…1`, less aligned than `…0`, so they stay where the table put them.
+///   A rule that moved every `int3` begin (this task's first cut) moved all
+///   three off their first instruction.
+///
+/// **The rule starts at `int3` and nowhere else.** `0x90`, `66 90` and the
 /// `0f 1f` multi-byte NOPs are filler too, but they are also legal first
 /// instructions, and MSVC's `/hotpatch` puts one at the top of a function on
-/// purpose so that a jump may later replace it. Measured over the FuncPEval
-/// corpus (Chromium x64 and x86, 68 MSVC ByteWeight x64 images): **no**
-/// `.pdata` primary anywhere in it begins at a NOP, and **46** ground-truth
-/// function starts do — so a rule that skipped NOP filler would have nothing
-/// to gain and 46 correct starts to lose.
-///
-/// The scan is bounded by `end`, which is the table's own: an entry that is
-/// `int3` from end to end names no instruction and keeps its address
-/// ([`PdataStart::AllFiller`]; Chromium x64 has one, `0x091411bc..0x091411c4`).
+/// purpose. Measured over the FuncPEval corpus (Chromium x64 and x86, 68
+/// MSVC ByteWeight x64 images): **no** `.pdata` primary anywhere in it begins
+/// at a NOP, and **46** ground-truth function starts do. A `nop` is counted
+/// as filler only inside an entry that begins at `int3`, and only to find an
+/// entry with no code at all.
 pub(super) fn pdata_start(image: &PeImage, begin: u32, end: u32) -> PdataStart {
     let bytes = image.image();
     if bytes.get(begin as usize) != Some(&INT3) {
         return PdataStart::AtBegin;
     }
+    if only_filler(image, begin, end) {
+        return PdataStart::AllFiller;
+    }
     let mut at = begin;
-    while at < end {
-        match bytes.get(at as usize) {
-            Some(&INT3) => at = match at.checked_add(1) {
-                Some(next) => next,
-                None => return PdataStart::AllFiller,
-            },
-            Some(_) => {
-                return PdataStart::AfterFiller {
-                    start: at,
-                    filler: at - begin,
-                };
-            }
-            // Past the image: the entry describes bytes that are not there.
-            None => return PdataStart::AllFiller,
+    while at < end && bytes.get(at as usize) == Some(&INT3) {
+        at += 1;
+    }
+    if bytes.get(at as usize).is_none() {
+        // Past the image: the entry describes bytes that are not there.
+        return PdataStart::AllFiller;
+    }
+    // `at < end` here, since an entry of `int3` alone is `only_filler`.
+    if at < end && at.trailing_zeros() > begin.trailing_zeros() {
+        PdataStart::AfterFiller {
+            start: at,
+            filler: at - begin,
+        }
+    } else {
+        PdataStart::AtBegin
+    }
+}
+
+/// Whether every instruction of `begin..end` is an `int3` or a `nop`. Bytes
+/// that do not decode, or an instruction that runs past `end`, are not
+/// filler; nor is a range the image does not hold.
+fn only_filler(image: &PeImage, begin: u32, end: u32) -> bool {
+    let bytes = image.image();
+    let Some(slice) = bytes.get(begin as usize..(end as usize).min(bytes.len())) else {
+        return false;
+    };
+    if slice.is_empty() || (end as usize) > bytes.len() {
+        return false;
+    }
+    let bitness = if image.is_64_bit() { 64 } else { 32 };
+    let ip = image.base().wrapping_add(u64::from(begin));
+    let mut decoder = Decoder::with_ip(bitness, slice, ip, DecoderOptions::NONE);
+    while decoder.can_decode() {
+        let instruction = decoder.decode();
+        if instruction.is_invalid()
+            || !matches!(instruction.mnemonic(), Mnemonic::Int3 | Mnemonic::Nop)
+        {
+            return false;
         }
     }
-    PdataStart::AllFiller
+    true
 }
 
 // ===========================================================================

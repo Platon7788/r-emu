@@ -307,11 +307,13 @@ const FALSE_START_JUMP_BLOCK: &str = "a jump-table block inside a PDB function";
 const FALSE_START_UNJUDGED: &str =
     "a start in code whose PDB module carries no procedure record (the reference cannot judge it)";
 /// Wave 6 task 11b fix round 1 (review I3): a SafeSEH entry that is an
-/// `__ehhandler$` thunk — `mov edx, [esp+8]; lea eax, [edx+0xC]; mov ecx,
-/// [edx+N]; xor ecx, eax; call __security_check_cookie; mov eax, <FuncInfo>;
-/// jmp <__CxxFrameHandler*>`. The OS dispatcher calls it, so it is a real
-/// entry point; the public PDBs do not flag it a function, as they do not
-/// flag `__tailMerge_*`. Recognised by its **bytes**, never by a name.
+/// `__ehhandler$` thunk — `mov eax, <FuncInfo>; jmp <__CxxFrameHandler*>`,
+/// with a `/GS` cookie check in front (`mov edx, [esp+8]; lea eax,
+/// [edx+0xC]; mov ecx, [edx+N]; xor ecx, eax; call __security_check_cookie`)
+/// or with nothing in front (task PAD, D2). The OS dispatcher calls it, so
+/// it is a real entry point; the public PDBs do not flag it a function, as
+/// they do not flag `__tailMerge_*`. Recognised by its **bytes**, never by a
+/// name: [`oracle::eh_handler_thunk_target`].
 #[allow(dead_code)]
 const FALSE_START_EH_THUNK: &str = "a SafeSEH entry that is an __ehhandler$ thunk by its code shape, with no PDB symbol flagged a function";
 #[allow(dead_code)]
@@ -334,17 +336,29 @@ const FALSE_START_LABEL_CAP: usize = 5;
 const FALSE_START_CAPS: &[(&str, usize)] = &[
     (FALSE_START_TAILMERGE, FALSE_START_TAILMERGE_CAP),
     (FALSE_START_LABEL, FALSE_START_LABEL_CAP),
-    (FALSE_START_EH_THUNK, FALSE_START_EH_THUNK_CAP),
 ];
 
-/// The `__ehhandler$` thunks the SafeSEH tables of the x86 modules name,
-/// where this host's store holds their PDBs (review I3: `combase` 11 and
-/// `ucrtbase` 22 — the report's 21 was wrong). Zero on a store that holds
-/// only `wntdll.pdb`, which is the gate's.
+/// Task PAD, D2: there is no count cap on [`FALSE_START_EH_THUNK`] any more,
+/// and the one there was could not fail. `FALSE_START_EH_THUNK_CAP = 33` was
+/// fitted to two SysWOW64 images (`combase` 11, `ucrtbase` 22) but read only
+/// by the x64 leg, over `System32` images — PE32+ has no SafeSEH table, so the
+/// class is 0 there by construction, and the x86 leg, where the class lives,
+/// compared no class count at all. The class is now absent from
+/// [`FALSE_START_CAPS`], so the x64 leg holds it at 0 (the bound a PE32+
+/// image actually has), and the x86 leg holds each image to
+/// [`EH_THUNK_HANDLERS_CAP`], which is derived from the rule. A count is not
+/// capped: every member satisfies the rule on its own bytes, and how many
+/// thunks an image has is how many functions with C++ EH it compiled.
 ///
-/// measured: 33 on 2026-09-22 by cargo test -p rdex --test function_map_host_oracle -- --nocapture with RDEX_SYMBOL_STORE naming a store with the SysWOW64 PDBs
+/// How many distinct handlers one image's `__ehhandler$` false starts may
+/// jump to (task PAD, D2). Derived from the rule rather than fitted: every
+/// member of the class jumps to the image's C++ frame handler, and an x86
+/// image links one (`__CxxFrameHandler3`; FH4 is x64 only). A second target
+/// is a `mov eax, <FuncInfo>; jmp` the rule should not have accepted.
+///
+/// measured: 1 on 2026-09-23 by cargo run --release -p rdex --example funcpeval_triage -- --binary <FuncPEval chromium x86 chrome.dll> --truth <its ground truth> (283 thunks, one handler, 0x07d5bc70)
 #[allow(dead_code)]
-const FALSE_START_EH_THUNK_CAP: usize = 33;
+const EH_THUNK_HANDLERS_CAP: usize = 1;
 
 /// The name-disagreement classes (a PDB name matching none of the map's
 /// names at the address), each capped.
@@ -997,6 +1011,9 @@ mod oracle {
         pub candidates_false: BTreeMap<&'static str, usize>,
         /// Every PDB function start, for the printouts.
         pub reference_starts: BTreeSet<u32>,
+        /// The distinct handlers the image's `__ehhandler$` false starts
+        /// jump to ([`EH_THUNK_HANDLERS_CAP`]; task PAD, D2).
+        pub eh_thunk_handlers: BTreeSet<u32>,
     }
 
     fn tally(
@@ -1445,8 +1462,9 @@ mod oracle {
             {
                 Some(FALSE_START_LABEL)
             } else if has(&|e| matches!(e, Evidence::Seed(EntryKind::SeHandler)))
-                && is_eh_handler_thunk(image, start)
+                && let Some(handler) = eh_handler_thunk_target(image, start)
             {
+                m.eh_thunk_handlers.insert(handler);
                 Some(FALSE_START_EH_THUNK)
             } else if has(&|e| matches!(e, Evidence::ImportThunk { .. }))
                 && pdb.publics.contains_key(&start)
@@ -1584,41 +1602,65 @@ mod oracle {
         }
     }
 
-    /// Whether the bytes at `rva` are an x86 `__ehhandler$` thunk (review
-    /// I3): up to two `nop`s, `mov edx, [esp+8]` (`8B 54 24 08`), `lea eax,
-    /// [edx+0xC]` (`8D 42 0C`), and — within the next 0x40 bytes — `mov eax,
-    /// imm32` (`B8`) whose immediate lies in the image, immediately followed
-    /// by `jmp rel32` (`E9`) into code. Read here from the bytes; no name is
-    /// consulted.
-    pub(super) fn is_eh_handler_thunk(image: &PeImage, rva: u32) -> bool {
+    /// The handler an x86 `__ehhandler$` thunk at `rva` jumps to, or `None`
+    /// when the bytes there are not one (review I3; task PAD, D2). Read here
+    /// from the bytes; no name is consulted.
+    ///
+    /// The thunk is `mov eax, <FuncInfo>` (`B8 imm32`) immediately followed
+    /// by `jmp rel32` (`E9`) to the image's C++ frame handler, within the
+    /// first 0x40 bytes of the entry — with a `/GS` cookie check in front of
+    /// it or with nothing in front of it. Task 11b's recogniser required the
+    /// `/GS` preamble (`8B 54 24 08 8D 42 0C`), which 258 of Chromium x86's
+    /// 283 thunks do not have (task 11d, D2); what every one of the 283 does
+    /// have is the pair itself, so the pair is what is read. It is held
+    /// tight by what makes it an `__ehhandler$` thunk rather than any
+    /// `mov eax; jmp`: the immediate is an address in the image whose first
+    /// dword is a C++ `FuncInfo` magic (`0x19930520..=0x19930522`; all 283
+    /// on Chromium x86), and the jump lands on a code RVA (all 283). The
+    /// guard task 11d proposed besides — that the target resolve to a C++
+    /// frame handler through `resolve_handler_kind` — does **not** hold on
+    /// Chromium x86: its one target, `0x07d5bc70`, is x86 `__CxxFrameHandler3`
+    /// (`55 8b ec 83 ec 08 53 56 57 fc 89 45 fc`), and the shape table is
+    /// x64's, so it resolves to nothing. What stands in for it is
+    /// [`EH_THUNK_HANDLERS_CAP`]: one handler per image.
+    pub(super) fn eh_handler_thunk_target(image: &PeImage, rva: u32) -> Option<u32> {
         let bytes = image.image();
-        let mut at = rva as usize;
-        while bytes.get(at) == Some(&0x90) && at < rva as usize + 2 {
-            at += 1;
-        }
-        if bytes.get(at..at + 7) != Some(&[0x8B, 0x54, 0x24, 0x08, 0x8D, 0x42, 0x0C]) {
-            return false;
-        }
-        for probe in at + 7..at + 0x40 {
-            let Some(window) = bytes.get(probe..probe + 10) else {
-                return false;
-            };
+        let at = rva as usize;
+        let word = |va: u32| {
+            let rva = u64::from(va).checked_sub(image.base())?;
+            let rva = usize::try_from(rva).ok()?;
+            bytes
+                .get(rva..rva + 4)
+                .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+        };
+        for probe in at..at + 0x40 {
+            let window = bytes.get(probe..probe + 10)?;
             if window[0] != 0xB8 || window[5] != 0xE9 {
                 continue;
             }
             let func_info = u32::from_le_bytes(window[1..5].try_into().unwrap());
             let jump = i32::from_le_bytes(window[6..10].try_into().unwrap());
-            let handler = (probe as i64 + 10 + i64::from(jump)) as u64;
-            let inside = |va: u64| {
-                va.checked_sub(image.base())
-                    .is_some_and(|rva| rva < image.size_of_image())
-            };
-            return inside(u64::from(func_info))
-                && u32::try_from(handler)
-                    .ok()
-                    .is_some_and(|rva| image.is_code_rva(rva));
+            let handler = u32::try_from(probe as i64 + 10 + i64::from(jump)).ok()?;
+            let is_func_info = word(func_info).is_some_and(|magic| {
+                (rdex::pe_cxx_eh::EH_MAGIC_NUMBER1..=rdex::pe_cxx_eh::EH_MAGIC_NUMBER3)
+                    .contains(&magic)
+            });
+            return (is_func_info && image.is_code_rva(handler)).then_some(handler);
         }
-        false
+        None
+    }
+
+    /// [`EH_THUNK_HANDLERS_CAP`] on one image's measure: `None` when its
+    /// `__ehhandler$` thunks jump to at most that many distinct handlers, or
+    /// the red line naming every handler they jump to.
+    pub(super) fn eh_thunk_handler_red(label: &str, m: &Measure) -> Option<String> {
+        (m.eh_thunk_handlers.len() > EH_THUNK_HANDLERS_CAP).then(|| {
+            format!(
+                "{label}: the __ehhandler$ thunks jump to {} distinct handlers, above EH_THUNK_HANDLERS_CAP ({EH_THUNK_HANDLERS_CAP}) — an image links one C++ frame handler, so a second is a thunk the rule should not have accepted: {:#x?}",
+                m.eh_thunk_handlers.len(),
+                m.eh_thunk_handlers
+            )
+        })
     }
 
     /// The identifier an MSVC-mangled name spells: `?Name@@YA…` is `Name`
@@ -2126,6 +2168,7 @@ fn the_x86_map_is_measured_against_the_pdb_and_states_no_extent() {
             }
         }
         candidate_red.extend(discovery_red(&m, Some(BROAD_RELOCATED_MISSED_CAP)));
+        candidate_red.extend(eh_thunk_handler_red(&format!("wow64 {label}"), &m));
         compared += 1;
         pdb_functions += m.pdb_functions;
         at_start += m.at_start;
@@ -3330,20 +3373,49 @@ fn a_pdb_name_wins_over_the_map_at_a_start_the_map_knows() {
 // held on a crafted image rather than on a host's symbol store
 // ===========================================================================
 
-/// A PE32 image whose SafeSEH table names one `__ehhandler$` thunk (the
-/// shape `ucrtbase.dll` and `combase.dll` carry: `nop; nop; mov edx,
-/// [esp+8]; lea eax, [edx+0xC]; mov ecx, [edx+N]; xor ecx, eax; call
-/// __security_check_cookie; mov eax, <FuncInfo>; jmp <__CxxFrameHandler>`)
-/// and one entry that is not one, and whose `.text` also holds the handler
-/// and the cookie check the thunk names.
+/// The addresses [`eh_thunk_fixture`] puts its SafeSEH entries at.
 #[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
-fn eh_thunk_fixture() -> (Vec<u8>, u32, u32) {
+struct EhThunkFixture {
+    file: Vec<u8>,
+    /// The `/GS` form: `nop; nop; mov edx, [esp+8]; lea eax, [edx+0xC]; mov
+    /// ecx, [edx+N]; xor ecx, eax; call __security_check_cookie; mov eax,
+    /// <FuncInfo>; jmp <__CxxFrameHandler>` (`ucrtbase`, `combase`, and 25
+    /// of Chromium x86's 283).
+    guarded: u32,
+    /// The cookie-free form: `mov eax, <FuncInfo>; jmp <__CxxFrameHandler>`
+    /// and nothing else (258 of Chromium x86's 283, task 11d D2).
+    lean: u32,
+    /// A SafeSEH entry that is not a thunk: `ret`.
+    plain: u32,
+    /// `mov eax, imm32; jmp rel32` whose immediate is **not** a `FuncInfo`:
+    /// the shape without the thing that makes it an `__ehhandler$` thunk.
+    not_func_info: u32,
+}
+
+/// The C++ frame handler the fixture's thunks jump to.
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
+const EH_HANDLER: u32 = 0x1300;
+/// A second one, which a real image does not link.
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
+const EH_HANDLER_2: u32 = 0x1320;
+
+/// A PE32 image whose SafeSEH table names four entries — the two
+/// `__ehhandler$` forms, an entry that is not a thunk, and a `mov eax, imm32;
+/// jmp rel32` whose immediate names no `FuncInfo` — and whose `.text` also
+/// holds the handler and the cookie check the thunks name. `lean_handler`
+/// is where the cookie-free thunk jumps: [`EH_HANDLER`] like the other, or
+/// [`EH_HANDLER_2`], a second handler.
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
+fn eh_thunk_fixture(lean_handler: u32) -> EhThunkFixture {
     use pe_fixture::*;
     const THUNK: u32 = 0x1100;
+    const LEAN: u32 = 0x1180;
     const PLAIN: u32 = 0x1200;
-    const HANDLER: u32 = 0x1300;
+    const NOT_FUNC_INFO: u32 = 0x1280;
     const COOKIE: u32 = 0x1340;
     const FUNC_INFO: u32 = 0x3100;
+    /// Zeros in `.data`: an in-image address that is not a `FuncInfo`.
+    const NOT_A_FUNC_INFO: u32 = 0x3200;
     let mut code = vec![0xCCu8; 0x400];
     let at = (THUNK - TEXT_RVA) as usize;
     code[at..at + 9].copy_from_slice(&[0x90, 0x90, 0x8B, 0x54, 0x24, 0x08, 0x8D, 0x42, 0x0C]);
@@ -3351,59 +3423,79 @@ fn eh_thunk_fixture() -> (Vec<u8>, u32, u32) {
     code[at + 14] = 0xE8; // call __security_check_cookie
     let call = (i64::from(COOKIE) - i64::from(THUNK + 14 + 5)) as i32;
     code[at + 15..at + 19].copy_from_slice(&call.to_le_bytes());
-    code[at + 19] = 0xB8; // mov eax, <FuncInfo>
-    code[at + 20..at + 24].copy_from_slice(&(PREFERRED_BASE_32 as u32 + FUNC_INFO).to_le_bytes());
-    code[at + 24] = 0xE9; // jmp __CxxFrameHandler3
-    let jump = (i64::from(HANDLER) - i64::from(THUNK + 24 + 5)) as i32;
-    code[at + 25..at + 29].copy_from_slice(&jump.to_le_bytes());
-    for rva in [PLAIN, HANDLER, COOKIE] {
+    // `mov eax, <imm>; jmp <handler>` at `rva`.
+    let mut tail = |rva: u32, imm_rva: u32, handler: u32| {
+        let o = (rva - TEXT_RVA) as usize;
+        code[o] = 0xB8;
+        code[o + 1..o + 5].copy_from_slice(&(PREFERRED_BASE_32 as u32 + imm_rva).to_le_bytes());
+        code[o + 5] = 0xE9;
+        let jump = (i64::from(handler) - i64::from(rva + 10)) as i32;
+        code[o + 6..o + 10].copy_from_slice(&jump.to_le_bytes());
+    };
+    tail(THUNK + 19, FUNC_INFO, EH_HANDLER);
+    tail(LEAN, FUNC_INFO, lean_handler);
+    tail(NOT_FUNC_INFO, NOT_A_FUNC_INFO, EH_HANDLER);
+    for rva in [PLAIN, EH_HANDLER, EH_HANDLER_2, COOKIE] {
         code[(rva - TEXT_RVA) as usize] = 0xC3;
     }
     // The SafeSEH table, in `.data`, and a load config that declares it.
     let table_rva = DATA_RVA + 0x800;
+    let entries = [THUNK, LEAN, PLAIN, NOT_FUNC_INFO];
     let config = build_load_config_blob(
         false,
         &LoadConfig {
             size: LOAD_CONFIG_32_THROUGH_GUARD_FLAGS,
             security_cookie: 0,
-            se_handler_table: (PREFERRED_BASE_32 + u64::from(table_rva), 2),
+            se_handler_table: (
+                PREFERRED_BASE_32 + u64::from(table_rva),
+                entries.len() as u64,
+            ),
             guard_cf_check_function_pointer: 0,
             guard_cf_function_table: (0, 0),
             guard_flags: 0,
         },
     );
     let mut data = vec![0u8; 0x900];
-    data[(table_rva - DATA_RVA) as usize..(table_rva - DATA_RVA) as usize + 4]
-        .copy_from_slice(&THUNK.to_le_bytes());
-    data[(table_rva - DATA_RVA) as usize + 4..(table_rva - DATA_RVA) as usize + 8]
-        .copy_from_slice(&PLAIN.to_le_bytes());
+    for (i, rva) in entries.iter().enumerate() {
+        let o = (table_rva - DATA_RVA) as usize + 4 * i;
+        data[o..o + 4].copy_from_slice(&rva.to_le_bytes());
+    }
+    // The `FuncInfo` both thunks name begins with the magic (x86 FH3's).
+    let o = (FUNC_INFO - DATA_RVA) as usize;
+    data[o..o + 4].copy_from_slice(&0x1993_0522u32.to_le_bytes());
     let file = Fixture::x86()
         .section(Section::text(code))
         .load_config(&config)
         .section(Section::data(data))
         .build();
-    (file, THUNK, PLAIN)
+    EhThunkFixture {
+        file,
+        guarded: THUNK,
+        lean: LEAN,
+        plain: PLAIN,
+        not_func_info: NOT_FUNC_INFO,
+    }
 }
 
-/// The `__ehhandler$` class is recognised by **bytes**, on any host: the
-/// thunk the SafeSEH table names is an explained false start, and the entry
-/// that is not a thunk stays unexplained. Before fix round 2 the only pin
-/// for this class was the x86 leg over SysWOW64 PDBs, which the gate's own
-/// store does not hold (re-review N4).
+/// Measure the fixture against a PDB that knows nothing, so every SafeSEH
+/// entry is a false start and the classes say which are explained.
 #[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
-#[test]
-fn the_eh_handler_thunk_class_is_read_from_the_bytes() {
+fn measure_eh_thunk_fixture(fixture: &EhThunkFixture) -> oracle::Measure {
     use oracle::*;
     use std::collections::BTreeMap;
-    let (file, thunk, plain) = eh_thunk_fixture();
-    let image = rdex::PeImage::load(&file).unwrap();
+    let image = rdex::PeImage::load(&fixture.file).unwrap();
     let map = rdex::FunctionMap::of(&image, None);
-    assert!(
-        map.function_starting_at(thunk).is_some() && map.function_starting_at(plain).is_some(),
-        "the SafeSEH table gives both entries a start"
-    );
-    // A PDB that knows nothing: both starts are false starts, and only the
-    // thunk is explained.
+    for rva in [
+        fixture.guarded,
+        fixture.lean,
+        fixture.plain,
+        fixture.not_func_info,
+    ] {
+        assert!(
+            map.function_starting_at(rva).is_some(),
+            "the SafeSEH table gives {rva:#x} a start"
+        );
+    }
     let pdb = Pdb {
         publics: BTreeMap::new(),
         procs: BTreeMap::new(),
@@ -3411,24 +3503,72 @@ fn the_eh_handler_thunk_class_is_read_from_the_bytes() {
         procless: Vec::new(),
         full: false,
     };
-    let m = measure("eh-thunk fixture", &image, &map, &pdb);
+    measure("eh-thunk fixture", &image, &map, &pdb)
+}
+
+/// The `__ehhandler$` class is recognised by **bytes**, on any host: both
+/// thunk forms the SafeSEH table names are explained false starts, and the
+/// entries that are not thunks stay unexplained. Before fix round 2 the only
+/// pin for this class was the x86 leg over SysWOW64 PDBs, which the gate's
+/// own store does not hold (re-review N4). Task PAD, D2: the cookie-free
+/// form — 258 of Chromium x86's 283 — was missed, because the recogniser
+/// required the `/GS` preamble; and a `mov eax, imm32; jmp rel32` whose
+/// immediate is not a `FuncInfo` is not the class.
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
+#[test]
+fn the_eh_handler_thunk_class_is_read_from_the_bytes() {
+    use oracle::*;
+    let fixture = eh_thunk_fixture(EH_HANDLER);
+    let m = measure_eh_thunk_fixture(&fixture);
     assert_eq!(
         m.false_starts
             .get(FALSE_START_EH_THUNK)
             .map(|(count, _)| *count),
-        Some(1),
-        "the thunk is the class's; classes seen: {:?}",
-        m.false_starts.keys().collect::<Vec<_>>()
+        Some(2),
+        "both thunk forms are the class's, the /GS one at {:#x} and the cookie-free one at {:#x}; classes seen: {:?}; unexplained: {:?}",
+        fixture.guarded,
+        fixture.lean,
+        m.false_starts.keys().collect::<Vec<_>>(),
+        m.unexplained
     );
     assert_eq!(
         m.unexplained.len(),
-        1,
-        "and the SafeSEH entry that is not a thunk is not explained: {:?}",
+        2,
+        "the entry that is not a thunk and the tail whose immediate is not a FuncInfo are not explained: {:?}",
         m.unexplained
     );
+    for rva in [fixture.plain, fixture.not_func_info] {
+        assert!(
+            m.unexplained
+                .iter()
+                .any(|e| e.contains(&format!("{rva:#x}"))),
+            "{rva:#x} is not explained: {:?}",
+            m.unexplained
+        );
+    }
     assert!(
-        m.unexplained[0].contains(&format!("{plain:#x}")),
-        "{:?}",
-        m.unexplained
+        eh_thunk_handler_red("eh-thunk fixture", &m).is_none(),
+        "one handler: {:?}",
+        m.eh_thunk_handlers
+    );
+}
+
+/// Task PAD, D2: the class's ratchet is **derived from the rule** rather than
+/// fitted to two images. Every member jumps to a C++ frame handler, and an
+/// image links one — so two distinct jump targets among one image's thunks
+/// is red, whatever the count of thunks.
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
+#[test]
+fn an_image_whose_eh_thunks_jump_to_two_handlers_is_red() {
+    use oracle::*;
+    let fixture = eh_thunk_fixture(EH_HANDLER_2);
+    let m = measure_eh_thunk_fixture(&fixture);
+    let red = eh_thunk_handler_red("eh-thunk fixture", &m);
+    assert!(
+        red.as_deref()
+            .is_some_and(|r| r.contains(&format!("{EH_HANDLER:#x}"))
+                && r.contains(&format!("{EH_HANDLER_2:#x}"))),
+        "two handlers, both named: {red:?}; the measure holds {:?}",
+        m.eh_thunk_handlers
     );
 }
