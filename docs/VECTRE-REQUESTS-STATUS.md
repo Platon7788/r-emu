@@ -60,6 +60,14 @@ Nothing here is a claim about a number; the census printouts are
 | 38 | R4: a documented, tested guarantee that each `captured_ranges()` range lies in exactly one region of `create_memory()` (VectRE `docs/handoff/2026-09-23-remu64-requests.md`, R4) | — | — | queued — Phase 1 |
 | 39 | R5: region lookup in minidump memory O(log n) with no allocation per read, proven by a benchmark (10^7 random `read(addr, 16)` over 10^5 regions, before and after) (VectRE `docs/handoff/2026-09-23-remu64-requests.md`, R5) | — | — | in progress (task R5) |
 | R6 | R6: ceilings on every declared count — a reminder of item 25 above, not a new item (VectRE `docs/handoff/2026-09-23-remu64-requests.md`, R6) | see item 25 | — | = row 25, queued — Phase 2 (T9 ceilings) |
+| 40 | R7: `rdex::function_map::FunctionMap` in a stable shape fit to be a salsa input (`Arc` wrapper, `Eq`, cheap comparison such as a content hash), so VectRE takes its seeds and names from rdex (VectRE `docs/handoff/2026-09-23-remu64-requests.md`, R7) | — | — | queued — order pending owner |
+| 41 | R8: cancellation in every long rdex API (`vsig::Matcher::match_image`, building a `FunctionMap`, dump scans) through `&dyn Fn() -> bool` or `&AtomicBool`, so a closed tab stops work within 100 ms (VectRE `docs/handoff/2026-09-23-remu64-requests.md`, R8) | — | — | queued — order pending owner |
+| 42 | R9: type seeds — Windows API prototypes, MSVC/Itanium RTTI, .NET metadata and the calling convention from unwind/prologue as one `TypeSeed` fact stream; the interprocedural fixpoint stays VectRE's (VectRE `docs/handoff/2026-09-23-remu64-requests.md`, R9) | — | — | queued — order pending owner |
+| 43 | R10: `rdex::demangle` as the one demangler on both sides; VectRE drops its own from `vect-symbols` (VectRE `docs/handoff/2026-09-23-remu64-requests.md`, R10) | — | — | queued — order pending owner |
+| 44 | R11: a stable facade `rdex::facts` (or `prelude`) with a versioned set of the types and functions VectRE relies on, so a breaking change is caught in one place (VectRE `docs/handoff/2026-09-23-remu64-requests.md`, R11) | — | — | queued — order pending owner |
+| 45 | R12: dependency versions — informational; VectRE found no outdated direct dependency in `remu64` or `rdex` (VectRE `docs/handoff/2026-09-23-remu64-requests.md`, R12) | — | — | answered by task DEPS: all direct deps current; clap optional in rdex behind a default-on cli feature. **Noted constraint (R12's one wish):** when `pdb` moves from git to crates.io, keep `scroll` on minidump's line (0.13) |
+
+VectRE's proposed order for R1–R11 (its request file, "Приоритет (предложение VectRE)", verbatim): R5 → R2 → R7 → R11 → R1 → R4 → R8 → R10 → R9 → R3 → R6. Recorded, not adopted: the owner decides the merged order, and the owner's line below stands until then.
 
 Owner's priority order for VectRE's 2026-09-23 requests (R1–R6, items 35–39 and item 25; recorded 2026-09-23): R5 and R2 first; then R1 and R4; then R3.
 
