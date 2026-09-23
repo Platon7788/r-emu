@@ -3015,7 +3015,7 @@ mod tests {
 
     // --- Wave 6 task PAD: a `.pdata` `BeginAddress` inside the `int3` filler.
 
-    /// An image whose `.pdata` names seven ranges, three of which say
+    /// An image whose `.pdata` names eight ranges, three of which say
     /// something the bytes do not agree with (task PAD, defect D1):
     ///
     /// | RVA | what `.pdata` says | what the bytes are |
@@ -3027,6 +3027,7 @@ mod tests {
     /// | `0x1090..0x1092` | a function | `int3; ret` at a 16-byte boundary — `ntdll`'s `DbgBreakPoint`: the table is right |
     /// | `0x10ac..0x10b4` | a function | five `int3`, `nop`, `66 90`: filler end to end, no code (Chromium x64 has two) |
     /// | `0x10c1..0x10c3` | a function | `int3; ret` at an odd address: the run ends at `0x10c2`, not a 16-byte boundary — the table is right |
+    /// | `0x10d4..0x10e0` | a function | four `int3`, then `sub rsp, 0x28; ret` at `0x10d8`: the run ends 8-aligned (more aligned than `0x10d4`) but not on a 16-byte boundary — the table is right |
     ///
     /// Beside them, two starts that are **not** `.pdata` primaries: the
     /// entry point at `0x1070`, whose first byte is an `int3` and whose body
@@ -3056,6 +3057,10 @@ mod tests {
         // 0x10c1: int3; ret — the run ends at 0x10c2, more aligned than
         // 0x10c1 but not on a 16-byte boundary.
         code[0xC2] = 0xC3;
+        // 0x10d4..0x10d8 stays int3; 0x10d8: sub rsp, 0x28; ret — the run
+        // ends on 8, not 16 (fix round 3: the case "more aligned" alone and
+        // an 8-byte boundary would both move).
+        code[0xD8..0xDD].copy_from_slice(&[0x48, 0x83, 0xEC, 0x28, 0xC3]);
         let mut unwind = vec![0u8; 0x10];
         unwind[..4].copy_from_slice(&[1, 0, 0, 0]);
         let pdata = test_image::pdata(&[
@@ -3066,6 +3071,7 @@ mod tests {
             (0x1090, 0x1092, 0x2000),
             (0x10ac, 0x10b4, 0x2000),
             (0x10c1, 0x10c3, 0x2000),
+            (0x10d4, 0x10e0, 0x2000),
         ]);
         test_image::build(
             true,
@@ -3272,6 +3278,30 @@ mod tests {
         assert!(
             starts.contains(&0x10c1) && !starts.contains(&0x10c2),
             "0x10c1 is `int3; ret`; the run ends at 0x10c2, which is not a 16-byte boundary, so the table is right: {starts:#x?}"
+        );
+    }
+
+    /// Fix round 3: the 16 is pinned, not only "some alignment". An `int3`
+    /// run from `0x10d4` (4 mod 16) to `0x10d8` (8 mod 16) ends more aligned
+    /// than it began, and on an 8-byte boundary — but not on 16, where every
+    /// one of the 655 runs measured on Chromium x64 ends. The start stays at
+    /// `BeginAddress`, and PE0116 does not name the entry as moved.
+    #[test]
+    fn an_int3_run_that_ends_8_aligned_but_not_16_is_not_alignment_filler() {
+        let image = pdata_naming_filler();
+        let map = FunctionMap::of(&image, None);
+        let starts = starts_of(&map);
+        assert!(
+            starts.contains(&0x10d4) && !starts.contains(&0x10d8),
+            "0x10d4..0x10d8 is four int3 ending on an 8-byte boundary, not 16: the start stays at 0x10d4: {starts:#x?}"
+        );
+        let note = map
+            .diagnostics()
+            .by_code(diagnostics::PDATA_BEGIN_IN_FILLER);
+        assert!(
+            note.iter().all(|e| !e.message.contains("0x10d4")),
+            "PE0116 does not name 0x10d4 as moved: {}",
+            map.diagnostics()
         );
     }
 
