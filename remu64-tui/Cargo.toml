@@ -11,7 +11,18 @@ license.workspace = true
 # Core library dependencies
 remu64 = { version = "0.1.0", path = "../remu64" }
 remu64-protocol = { version = "0.1.0", path = "../remu64-protocol" }
-ratatui = "0.30"
+# Only the crossterm backend and the layout cache (task DEPS, 2026-09-23). Left out:
+# `macros` (no `line!`/`span!`/`constraints!` here), `all-widgets` (only adds
+# the calendar widget, which is not used), and `underline-color`.
+# `ratatui-crossterm`'s own defaults turn `ratatui-core/underline-color` back on,
+# so `Style::underline_color` still works. What ratatui's own
+# `underline-color` added was `ratatui-termwiz?/underline-color`, a weak
+# reference that kept the never-built termwiz and termina backends in
+# Cargo.lock.
+ratatui = { version = "0.30", default-features = false, features = [
+    "crossterm",
+    "layout-cache",
+] }
 crossterm = "0.29"
 anyhow = "1.0"
 tracing = "0.1"
