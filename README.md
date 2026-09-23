@@ -4,7 +4,7 @@
 
 **A pure-Rust x86-64 CPU emulator with a Unicorn-Engine-like API.**
 
-[![Rust](https://img.shields.io/badge/rust-1.98-orange.svg)](https://www.rust-lang.org)
+[![MSRV](https://img.shields.io/badge/MSRV-1.98-orange.svg)](https://www.rust-lang.org)
 [![Edition](https://img.shields.io/badge/edition-2024-blue.svg)](https://doc.rust-lang.org/edition-guide/)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-green.svg)](#license)
 [![Arch](https://img.shields.io/badge/target-x86--64-lightgrey.svg)](#)
@@ -16,7 +16,7 @@
 ---
 
 <!-- claims-pointer -->
-**Claims vocabulary.** What a green command actually proves — and what it does not — is spelled in [`docs/CLAIMS.md`](docs/CLAIMS.md). Remaining honesty/docs work is queued in [`docs/plans/hardening.md`](docs/plans/hardening.md).
+**Claims vocabulary.** What a green command actually proves — and what it does not — is spelled in [`docs/CLAIMS.md`](docs/CLAIMS.md). The hardening queue in [`docs/plans/hardening.md`](docs/plans/hardening.md) is closed (H7–H9 on 2026-09-18); the live work is wave 6, whose stop point of 2026-09-23 is in [`docs/superpowers/plans/2026-09-18-vectre-requests-wave-6.md`](docs/superpowers/plans/2026-09-18-vectre-requests-wave-6.md).
 
 remu64 decodes and executes 64-bit x86 machine code entirely in Rust — no QEMU, no C
 toolchain, no linking headaches. It implements the modern **AVX / AVX2** instructions that
@@ -61,6 +61,9 @@ calls `memcpy`), and it does so behind a small, hackable, trait-based API.
   any the sweep fed an unaligned address would have counted as a halt. Measured, it did not —
   distinct encodings executing went **up**, 1269→1271 at x64 and 996→999 at x86, and the halting
   percentages did not move. The command remains the authority; this table is a dated snapshot.
+  **Not re-measured since 2026-09-07**, and the engine has changed since — among other things a
+  far transfer that would change the code width is now refused by name (2026-09-22) and a fault
+  inside a `REP` leaves the hardware's state (2026-09-23) — so read the table as that day's answer.
 - **AVX-512 is refused, on purpose, and that is the feature.** An EVEX encoding decodes to the
   same mnemonic as its VEX sibling, so a naive dispatcher runs it on the VEX handler and ignores
   the opmask — a wrong vector, silently. remu64 checks what an encoding *carries* against what
@@ -89,81 +92,117 @@ calls `memcpy`), and it does so behind a small, hackable, trait-based API.
   which prints both modes with a floor under every figure. See
   [Coverage, in the engine's own words](#coverage-in-the-engines-own-words).
 - **Coverage is a checked fact, not a claim.** `remu64/tests/isa_surface.expected` records how the
-  engine answers **every** encoding in the claimed instruction set, in both modes — 7,567 rows on
-  2026-09-08, and `wc -l` on that file is the authority rather than this sentence.
+  engine answers **every** encoding in the claimed instruction set, in both modes — 7,567 lines on
+  2026-09-23 (the file last changed on 2026-09-13), and `wc -l` on that file is the authority
+  rather than this sentence.
   Implement something and the file must change in the same commit; regress and it fails the same
   way. A second test, the census, then asks which of those rows an oracle case actually stands
   behind, and floors every number so it cannot shrink quietly.
-- **Batteries included.** A minidump loader + function caller (`rdex`), a trace/inspection
-  **TUI** (`remu64-tui`, built on ratatui), and a real-binary coverage measurer
-  (`remu64-coverage`, driven by `cargo xtask coverage`).
+- **Batteries included.** `rdex`, the Windows machine layer: minidump and PE readers at both
+  widths, function and type recovery without a PDB, a symbolizer, and a function caller over a
+  synthetic TEB/PEB and an emulated Windows API. Also a trace/inspection **TUI** (`remu64-tui`,
+  built on ratatui), a remote-memory protocol (`remu64-protocol`), and a real-binary coverage
+  measurer (`remu64-coverage`, driven by `cargo xtask coverage`).
 
 ## Architecture
 
+Every box below is a real crate or a real group of modules, and every arrow is a real
+dependency: a `[dependencies]` line between workspace crates, or a `use crate::…` from a module in
+one group to a module in the other. Inside `rdex` the arrows are the principal ones — the module
+graph has cycles (`function_map` uses `rtti`, which uses `pe_symbolizer`, which uses
+`function_map`), and drawing every edge would hide the shape. Re-derive it with
+`grep -oE 'crate::[a-z_0-9]+' rdex/src/<module>.rs`. Taken from the tree on 2026-09-23.
+
 ```mermaid
 flowchart TB
-    subgraph WS["remu64 workspace — the runtime crates<br/>(remu64-coverage and xtask are tooling, not shown)"]
+    subgraph REMU["remu64 · the engine"]
         direction TB
-        subgraph CORE["remu64 · core engine"]
-            direction TB
-            DEC["iced-x86 decoder"]
-            ENG["Engine&lt;M, const PS&gt;<br/>Mode64 · Mode32 · Mode16"]
-            INSTR["instructions/*<br/>arith · bitwise · control_flow<br/>sse · avx · x87 · strings · system"]
-            CPU["CpuState<br/>GPR · XMM/YMM · RFLAGS · x87"]
-            F80["f80 · soft 80-bit float<br/>the x87 stack's real width"]
-            MEM["MemoryTrait"]
-            HOOK["HookManager trait"]
-        end
-        OWNED["OwnedMemory"]
-        COW["CowMemory<br/>read-only base + CoW overlay"]
-        subgraph RDEX["rdex · two input formats, two widths"]
-            direction TB
-            LOAD["MinidumpLoader<br/>+ thread_context · Wow64View"]
-            PE["PE loader<br/>pe_image · pe_imports · pe_process"]
-            SPACE["AddressSpaceLayout<br/>synthetic TEB + PEB, by architecture"]
-            WIN["WindowsEnvironment<br/>174 API shims · INT3 trampolines"]
-            CALL["executor<br/>Win64 ABI · Win32 ABI ×4"]
-            SYM["PE symbolizer + PDB<br/>(PE32+ only)"]
-        end
-        TUI["remu64-tui · ratatui TUI"]
-        PROTO["remu64-protocol · remote memory"]
+        DEC["iced-x86 decoder<br/>+ engine/decode_cache.rs"]
+        ENG["engine.rs · Engine&lt;M, const PS&gt;<br/>EngineMode: Mode64 · Mode32 · Mode16"]
+        EVEX["engine/evex.rs<br/>EVEX guard: AVX-512 refused by feature"]
+        INSTR["engine/instructions/<br/>27 family modules"]
+        CPU["cpu.rs · CpuState<br/>GPR · XMM/YMM · k0-k7 · RFLAGS · MXCSR · x87"]
+        F80["f80.rs · soft 80-bit float"]
+        MEM["memory.rs · MemoryTrait<br/>OwnedMemory · CowMemory"]
+        HOOK["hooks.rs · HookManager"]
+        TRACE["trace.rs · DeltaRecorder<br/>per-instruction state delta"]
+        ERR["error.rs · EmulatorError<br/>budget.rs · Budget, vocabulary only"]
     end
 
+    subgraph RDEX["rdex · the Windows machine layer · 54 modules + the rdex CLI"]
+        direction TB
+        RUN["running code<br/>vm_context · executor · execution_controller<br/>fastcall · win32_call · tracer"]
+        WIN["emulated Windows<br/>winapi/ (24 files: shims, exception dispatch,<br/>heap, TLS, sync, loader …) · syscall"]
+        PROC["process model<br/>process_trait (VmMemory) · pe_process<br/>address_space · peb · unwind"]
+        MD["minidumps<br/>minidump_loader · minidump_memory · minidump_streams<br/>minidump_modules · thread_context · call_stack · zero_fill"]
+        PEF["PE readers<br/>pe_file · pe_inspect · pe_image · pe_relocations<br/>pe_imports · pe_exports · pe_exception · pe_debug<br/>pe_load_config · pe_resources · pe_certificates · pe_load_note"]
+        PROV["provenance, identity, .NET<br/>pe_provenance · pe_identity · pe_rich · pe_security<br/>pe_dvrt · pe_anomalies · pe_clr · clr_metadata"]
+        FUNC["functions and types without a PDB<br/>function_map · pe_seeds · pe_seh · pe_cxx_eh<br/>rtti · pointer_tables"]
+        SYM["names<br/>pe_symbolizer · symbolizer · demangle<br/>apiset · pe_imports_rebuild"]
+        XC["used by most of the above<br/>diagnostics · limits · api_census"]
+    end
+
+    VEND["vendor/msvc-demangler<br/>package rdex-msvc-demangler"]
+    TUI["remu64-tui<br/>ratatui trace debugger + protocol server"]
+    PROTO["remu64-protocol<br/>wire format + RemoteMemory client"]
+    COV["remu64-coverage<br/>real-binary sweep"]
+    XT["xtask<br/>gate · coverage · funcpeval · mutants · bench"]
+
     DEC --> ENG
-    INSTR --> ENG
-    ENG --> CPU
+    ENG --> EVEX
+    ENG --> INSTR
+    ENG --> ERR
+    INSTR --> CPU
     CPU --> F80
     ENG --> MEM
     ENG --> HOOK
-    MEM --> OWNED
-    MEM --> COW
-    LOAD --> COW
-    PE --> OWNED
-    LOAD --> SPACE
-    PE --> SPACE
-    SPACE --> WIN
-    WIN --> CALL
-    CALL --> CORE
-    SYM --> LOAD
-    TUI --> CORE
-    TUI --> RDEX
+    TRACE -->|"implements"| HOOK
+
+    RUN -->|"drives"| ENG
+    RUN --> WIN
+    RUN --> PROC
+    RUN --> SYM
+    WIN --> PROC
+    WIN --> PEF
+    PROC --> PEF
+    PROC --> MD
+    PROC -->|"VmMemory is an Arc of dyn MemoryTrait"| MEM
+    MD --> PEF
+    MD -->|"MinidumpMemory implements"| MEM
+    SYM --> FUNC
+    SYM --> VEND
+    FUNC --> PEF
+    FUNC --> PROV
+    PEF --> PROV
+
+    TUI --> ENG
+    TUI --> MD
+    TUI --> SYM
     TUI --> PROTO
+    PROTO -->|"RemoteMemory implements"| MEM
+    COV --> ENG
+    XT -.->|"cargo run -p remu64-coverage"| COV
+    XT -.->|"cargo run --example funcpeval"| FUNC
 ```
 
-*`remu64-coverage` and `xtask` are tooling and are deliberately not drawn; so are the two
-census recorders (`remu64/src/insn_census.rs`, `rdex/src/api_census.rs`), which are off unless
-their environment variable is set and exist to answer "what does nothing check?".*
+*The two census recorders (`remu64/src/insn_census.rs`, `rdex/src/api_census.rs`) are off unless
+their environment variable is set and exist to answer "what does nothing check?"; `xtask` has no
+dependencies and reaches the other crates only by running `cargo`.*
 
 ### Crates
 
+The workspace has seven members (`Cargo.toml`); `remu64-coverage` and `xtask` are
+`publish = false`.
+
 | Crate | Role |
 |-------|------|
-| [`remu64`](remu64) | The engine: CPU state, memory traits, hooks, and instruction semantics split by family under `src/engine/instructions/`. |
-| [`rdex`](rdex) | Minidump loader + PE loader + utilities to call functions inside either, at both widths. What is still refused by name rather than answered wrongly is the **64-bit view of a WoW64 process** (it carries no 32-bit register state at all) and PE32 symbolization. |
-| [`remu64-tui`](remu64-tui) | Terminal UI for stepping traces and inspecting CPU/memory at any point in time. |
-| [`remu64-protocol`](remu64-protocol) | Small binary protocol for remote memory access. |
+| [`remu64`](remu64) | The engine: `Engine` over a `MemoryTrait`, `CpuState`, hooks, the EVEX guard, a per-instruction trace recorder, and instruction semantics split into 27 family modules under `src/engine/instructions/`. |
+| [`rdex`](rdex) | The Windows machine layer. Reads minidumps (threads, modules, streams, call stacks, hidden modules) and PE images at both widths (relocations by the Windows loader's rule, imports and exports with API-set resolution, exception and unwind data, debug, load config, resources, certificates, Rich header, import hash and Authenticode digest, mitigations, anomalies, the .NET CLR header and metadata tables). Recovers functions and types without a PDB (`function_map`, RTTI for MSVC, Itanium and Rust, pointer and jump tables). Symbolizes addresses, from a PDB when the `pdb-symbols` feature is on and from the image's own tables otherwise. Calls a function inside either kind of process under the Win64 ABI or one of four 32-bit conventions, over a synthetic TEB/PEB and an emulated Windows API with an x64 and an x86 exception dispatcher. Still refused by name rather than answered wrongly: the **64-bit view of a WoW64 process** (it carries no 32-bit register state at all). |
+| [`remu64-tui`](remu64-tui) | Terminal UI for stepping traces and inspecting CPU/memory at any point in time; serves `remu64-protocol`. |
+| [`remu64-protocol`](remu64-protocol) | Small binary protocol for remote memory access: the messages and a `RemoteMemory` client that is itself a `MemoryTrait`. |
 | [`remu64-coverage`](remu64-coverage) | Disassembles real shipped binaries and executes every distinct encoding in the engine. Not published; run it through `cargo xtask coverage`. |
 | [`xtask`](xtask) | The gate runner (`cargo xtask gate` / `coverage` / `funcpeval` / `mutants` / `bench`). Dependency-free, not published. |
+| [`vendor/msvc-demangler`](vendor/msvc-demangler) | msvc-demangler 0.11.0, vendored as `rdex-msvc-demangler` with a recursion-depth counter and an output limit, so hostile input cannot exhaust the host process. Its README says what changed. |
 
 ## Quick start
 
@@ -255,7 +294,7 @@ See more in [`remu64/examples`](remu64/examples) and [`rdex/examples`](rdex/exam
 cargo build --workspace
 cargo test  --workspace          # unit + integration + the differential oracle
 cargo clippy --workspace --all-targets
-cargo xtask gate                 # preflight, fmt --check, clippy -D warnings, clippy-no-pdb, then the suite
+cargo xtask gate                 # preflight, fmt --check, clippy -D warnings, clippy-no-pdb, the suite, api
 ```
 
 **Enable the pre-push hook once per clone:**
@@ -270,8 +309,10 @@ then `clippy-no-pdb`, then the suite with
 `RDEX_REQUIRE_*` for the `rdex` oracles and censuses; the list is `ORACLE_STRICT_ENV` in
 `xtask/src/main.rs`, a test derives it from the sources rather than from this sentence, and it is
 the authority — do not hand-count it here, which this sentence itself used to do: it used to
-print a total and a split here, and both were a wave out of date) — stopping at the first
-failure and naming it. Every oracle gets a strict-mode variable and a `preflight` term, so a
+print a total and a split here, and both were a wave out of date), then `api` —
+`cargo semver-checks check-release` on `rdex` and `remu64` against the commit in
+`rdex/semver-baseline.rev`, red on a breaking change unless the baseline moved with a declared
+`breaking:` line — stopping at the first failure and naming it; six steps. Every oracle gets a strict-mode variable and a `preflight` term, so a
 green run cannot mean a skipped oracle; the gate refuses to start on a host that cannot execute
 the differential oracle at all — or that lacks a tool a step needs: `cargo-semver-checks` for the
 api step, and Python with `pefile` (`pip install pefile==2024.8.26`) for the imphash and Rich-header
@@ -292,9 +333,7 @@ accident* is what it exists to prevent.
 | `REMU64_REQUIRE_AVX=1` | Turn an AVX host-capability *skip* into a hard failure (use in CI on capable hardware). |
 | `REMU64_REQUIRE_AVX512F=1` | Same, for the AVX-512F comparisons. |
 | `REMU64_REQUIRE_MODE32=1` | Turn the 32-bit oracle's *skip* into a hard failure. It skips only where the host offers no 32-bit user code segment. |
-| `RDEX_REQUIRE_API_CENSUS/CXX_EH_ORACLE/CXX_FIXTURES/DEMANGLE_ORACLE/LOADER_PARITY_ORACLE/MINIDUMP_EXCEPTION_ORACLE/MINIDUMP_ORACLE/MINIDUMP_STREAMS_ORACLE/PE_CERTIFICATES_ORACLE/PE_EXCEPTION_ORACLE/PE_LOAD_ORACLE/PE_PROCESS_ORACLE/PE_RESOURCES_ORACLE/PE_SEEDS_ORACLE/PE_SYMBOLIZER_ORACLE/SEH_ORACLE/SEH32_ORACLE/STRUCTURE_CENSUS/UNWIND_ORACLE/VIRTUAL_UNWIND_ORACLE/WIN32_ABI_ORACLE/WIN32_JOIN_ORACLE/WIN64_ORACLE/WINAPI_ORACLE/WOW64_ORACLE=1` | One per `rdex` oracle or census. Each turns "this host cannot run these comparisons" from a printed skip into a failure naming the missing capability. `cargo xtask gate` sets every one; the count lives in `ORACLE_STRICT_ENV`, not here. |
-| `RDEX_REQUIRE_API_CENSUS/APISET_ORACLE/CXX_FIXTURES/DEMANGLE_ORACLE/LOADER_PARITY_ORACLE/MINIDUMP_EXCEPTION_ORACLE/MINIDUMP_ORACLE/MINIDUMP_STREAMS_ORACLE/PE_CERTIFICATES_ORACLE/PE_EXCEPTION_ORACLE/PE_LOAD_ORACLE/PE_PROCESS_ORACLE/PE_RESOURCES_ORACLE/PE_SEEDS_ORACLE/PE_SYMBOLIZER_ORACLE/SEH_ORACLE/SEH32_ORACLE/STRUCTURE_CENSUS/UNWIND_ORACLE/VIRTUAL_UNWIND_ORACLE/WIN32_ABI_ORACLE/WIN32_JOIN_ORACLE/WIN64_ORACLE/WINAPI_ORACLE/WOW64_ORACLE=1` | One per `rdex` oracle or census. Each turns "this host cannot run these comparisons" from a printed skip into a failure naming the missing capability. `cargo xtask gate` sets every one; the count lives in `ORACLE_STRICT_ENV`, not here. |
-| `RDEX_REQUIRE_API_CENSUS/CXX_FIXTURES/DEMANGLE_ORACLE/LOADER_PARITY_ORACLE/MINIDUMP_EXCEPTION_ORACLE/MINIDUMP_ORACLE/MINIDUMP_STREAMS_ORACLE/PE_CERTIFICATES_ORACLE/PE_EXCEPTION_ORACLE/PE_LOAD_ORACLE/PE_PROCESS_ORACLE/PE_PROVENANCE_ORACLE/PE_RESOURCES_ORACLE/PE_SEEDS_ORACLE/PE_SYMBOLIZER_ORACLE/RTTI_ORACLE/SEH_ORACLE/SEH32_ORACLE/STRUCTURE_CENSUS/UNWIND_ORACLE/VIRTUAL_UNWIND_ORACLE/WIN32_ABI_ORACLE/WIN32_JOIN_ORACLE/WIN64_ORACLE/WINAPI_ORACLE/WOW64_ORACLE=1` | One per `rdex` oracle or census. Each turns "this host cannot run these comparisons" from a printed skip into a failure naming the missing capability. `cargo xtask gate` sets every one; the count lives in `ORACLE_STRICT_ENV`, not here. |
+| `RDEX_REQUIRE_API_CENSUS/APISET_ORACLE/CALL_STACK_ORACLE/CLR_ORACLE/CXX_EH_ORACLE/CXX_FIXTURES/DEMANGLE_ORACLE/FUNCTION_MAP_ORACLE/LOADER_PARITY_ORACLE/MINIDUMP_EXCEPTION_ORACLE/MINIDUMP_ORACLE/MINIDUMP_STREAMS_ORACLE/PE_CERTIFICATES_ORACLE/PE_EXCEPTION_ORACLE/PE_LOAD_ORACLE/PE_PROCESS_ORACLE/PE_PROVENANCE_ORACLE/PE_RESOURCES_ORACLE/PE_SEEDS_ORACLE/PE_SYMBOLIZER_ORACLE/POINTER_TABLES_ORACLE/RTTI_ORACLE/SEH_ORACLE/SEH32_ORACLE/STRUCTURE_CENSUS/UNWIND_ORACLE/VIRTUAL_UNWIND_ORACLE/WIN32_ABI_ORACLE/WIN32_JOIN_ORACLE/WIN64_ORACLE/WINAPI_ORACLE/WOW64_ORACLE=1` | One per `rdex` oracle or census; the names are the `RDEX_REQUIRE_*` entries of `ORACLE_STRICT_ENV` on 2026-09-23. Each turns "this host cannot run these comparisons" from a printed skip into a failure naming the missing capability. `cargo xtask gate` sets every one; the count lives in `ORACLE_STRICT_ENV`, not here. |
 | `REMU64_REQUIRE_AVX2/FMA/SSE42/AVX512VL/AVX512BW/AVX512DQ/PCLMULQDQ/VPCLMULQDQ/ADX/BMI1/BMI2/SHA/AES/VAES/CMPXCHG16B/HANDWRITTEN_CENSUS=1` | The same, per host feature (and, for `HANDWRITTEN_CENSUS`, per the sibling test binaries the census re-runs). `cargo xtask gate` sets all of them; a CPU-capability skip is never silent under it. |
 | `REMU64_ISA_SURFACE_BLESS=1` | Regenerate `remu64/tests/isa_surface.expected` after a deliberate change to what dispatches. |
 
@@ -354,11 +393,13 @@ class of bug structurally by using the **host CPU as the source of truth**:
 
 ```mermaid
 flowchart LR
-    SEED["seeded RNG<br/>machine state"] --> ST["encoded instruction"]
-    ST --> REMU["remu64 executes"]
-    ST --> HOST["host CPU executes<br/>(JIT stub)"]
+    SEED["seeded SplitMix64<br/>REMU64_DIFF_SEED · 320 draws per case by default"] --> ST["machine state<br/>+ encoded instruction"]
+    ST --> REMU["remu64 executes<br/>Mode64 or Mode32"]
+    ST --> HOST["host CPU executes<br/>JIT stub, 64-bit"]
+    ST --> HOST32["host CPU executes in compatibility mode<br/>far jump to selector 0x23, retf back"]
     REMU --> CMP{compare<br/>regs · flags · mem}
     HOST --> CMP
+    HOST32 --> CMP
     CMP -->|match| OK["pass"]
     CMP -->|diverge| FAIL["fail + exact repro seed"]
 ```
@@ -392,9 +433,10 @@ twin-covered is the *same* handler, proven in 64-bit mode and then probed in bot
 identical state — real evidence for the arithmetic, and evidence for what the modes do
 differently only where the probe can reach it. That was closed on 2026-09-17
 ([X9](docs/plans/production.md)): every uncovered `CODE32` row is twin-covered or names its
-exemption; the residue is **0**. What remains is H7 in
-[docs/plans/hardening.md](docs/plans/hardening.md): the twin rule is blind to what the SDM defines
-differently "in 64-bit mode", and those families are run in the mode one by one.
+exemption; the residue is **0**. The twin rule is blind to what the SDM defines differently
+"in 64-bit mode", so H7 in [docs/plans/hardening.md](docs/plans/hardening.md) ran those families in
+the mode one by one and was closed on 2026-09-18; the blindness is a property of the rule, which is
+why twin coverage is counted and floored apart from coverage.
 
 `EngineMode::Mode16` is **not** covered and cannot be by this route — an exhaustive scan of every
 user-reachable descriptor on this host found no 16-bit code segment. That is why it is documented
@@ -466,10 +508,13 @@ What a user should know before reaching for `rdex`:
   its rules were measured by hand against `cl.exe`; `extern "thiscall"` compiles on the stable
   toolchain for `i686-pc-windows-msvc`, so the fixture can grow a `__thiscall` callee — until it
   does, the convention is measured by hand only.
-- **`pe_symbolizer` is PE32+ only**, and separate from the loader: it reads symbols out of memory
-  something else already mapped, and refuses anything whose optional header is not `0x20b`
-  (`"Not PE_64BIT"`). Loading a PE32 image was item **X6** and is done; symbolizing one is not
-  covered by it.
+- **`pe_symbolizer` reads both widths now, and is still separate from the loader**: it reads
+  symbols out of memory something else already mapped. The `"Not PE_64BIT"` refusal went with wave
+  6 task 11 (`ec5f198`, 2026-09-22), which put the PDB-free `function_map` behind it. A PE32 image
+  has no `.pdata`, so its functions have starts (Guard CF table, SafeSEH table, exports, RTTI
+  vtables, entry point, TLS callbacks) and **no extents** (`FunctionMap` reports `None`, never an
+  estimate). `function_map_host_oracle.rs` holds the map to the PDBs on six `SysWOW64` modules as
+  well as on x64 ones, where the symbol store has the PDB.
 - **The end-to-end 32-bit run is now measured, not inferred.** `rdex/tests/win32_join_oracle.rs`
   cross-compiles a 32-bit fixture, runs it as a **real WoW64 process** so its answers come from
   this CPU, and then runs the *same* functions two more ways: out of the **PE file** through
@@ -493,19 +538,25 @@ All of these are planned in full, in the order the measurements suggest: see
 
 ## Readiness, measured
 
-**Every figure below is printed by a command, and the command is named beside it.** They are a
-snapshot taken on **2026-09-18**; nothing here is maintained by hand, and if this table and the
-tool disagree, the tool is right. That rule is not decoration — a stale number copied into a
-document is the specific defect this project has been bitten by more than once.
+**Every figure below is printed by a command, and the command is named beside it.** They were
+taken on different days, and each row says which; the census cells are held to
+`remu64/tests/census.recorded` by `cargo test -p xtask`, the rest are dated snapshots. If this table
+and the tool disagree, the tool is right. That rule is not decoration — a stale number copied into
+a document is the specific defect this project has been bitten by more than once.
+
+The phases are `docs/plans/production.md`'s; wave 6 is the `rdex` work that followed them, for the
+consumer VectRE. Status as of 2026-09-23:
 
 ```mermaid
 flowchart LR
-    P1["Phase 1<br/>64-bit ISA<br/>■■■■■■■■■■ done"]
-    P2["Phase 2<br/>PE images<br/>■■■■■■■■■■ done"]
-    P3["Phase 3<br/>32-bit process layer<br/>■■■■■■■■■■ done"]
-    P4["Phase 4<br/>performance<br/>■■■■■■■□□□ P4.0–P4.2 + H9 done; 3B long-term items open"]
-    P5["Phase 5<br/>product<br/>■■■■□□□□□□ partial"]
+    P1["Phase 1 · 64-bit ISA<br/>done 2026-09-06"]
+    P2["Phase 2 · PE images<br/>done"]
+    P3["Phase 3 · 32-bit process layer<br/>done"]
+    P4["Phase 4 · performance<br/>P4.0-P4.3 done, and H9<br/>open: basic-block translation, long-term"]
+    P5["Phase 5 · product<br/>P5.2, P5.5, P5.6 done · P5.1, P5.3 decided against<br/>open: P5.4, TUI breakpoints and state editing"]
+    W6["Wave 6 · rdex for VectRE<br/>15 tasks merged, stopped 2026-09-23<br/>open: Task PAD, H2 budgets, unpack by emulation"]
     P1 --> P2 --> P3 --> P4 --> P5
+    P3 -.-> W6
 ```
 
 | What | Measured | Ready | Printed by |
@@ -515,29 +566,30 @@ flowchart LR
 | **The 2×2 deliverable** | 4 of 4 cells load *and* run a function | `██████████` 100% of cells | `cargo test --workspace` (the `*_oracle` binaries) |
 | **PE and minidump structures** | <!-- census:pe_classified -->12<!-- /census --> of <!-- census:pe_directories -->16<!-- /census --> data directories and <!-- census:stream_classified -->18<!-- /census --> of <!-- census:stream_types -->22<!-- /census --> stream types read, compared or refused by name | `██████████` <!-- census:pe_ignored -->0<!-- /census --> directories and <!-- census:stream_ignored -->0<!-- /census --> streams present in real input and ignored | `RDEX_REQUIRE_STRUCTURE_CENSUS=1 cargo test -p rdex --test structure_census -- --nocapture` |
 | **rdex Windows API shims** | <!-- census:api_population -->185<!-- /census --> registered · <!-- census:api_called_unnamed -->0<!-- /census --> called-only-by-a-binary-that-never-names-them · <!-- census:api_never_called -->18<!-- /census --> called by nothing | `█████████░` <!-- census:api_called_pct -->90.3<!-- /census -->% | `RDEX_REQUIRE_API_CENSUS=1 cargo test -p rdex --test api_census` |
-| **Public API documented** | 0 undocumented public items in all four crates, and in `rdex` built without its optional dependency | `██████████` 100% | `cargo rustc -p <crate> --lib -- -W missing_docs` |
-| **Real shipped binaries** | 85.8% of distinct x64 encodings execute, 85.5% of x86; 99.84% of all instructions counted | `████████░░` see note | `cargo xtask coverage` — **a different denominator** |
-| **Function starts vs. PDB ground truth** | FuncPEval x64 (543,564 starts): precision **0.970**, recall **0.993** · x86 (549,256): precision 0.942, recall 0.347 as starts, plus a 232,663-offer candidate tier at 0.998 precision | `█████████░` see note | `cargo xtask funcpeval --corpus <FuncPEval>` — dated, off-line, **not a gate step** |
-| **Instruments audited** | 95 of 129 probed by injection | `███████░░░` 73.6% | `.superpowers/sdd/production/task-64-report.md` §7 |
-| **Mutation coverage** | 8 of 8 files in scope measured · 2615 mutants · 426 survivors, every one named and argued; 31 of the engine's 39 files are outside the scope and priced | `██████████` 100% of scope (8 of 39 files) | `cargo xtask mutants --recheck` |
+| **Public API documented** | 0 undocumented public items in all four library crates, and in `rdex` built in its publishable shape (`--no-default-features --features serde`); held by `#![warn(missing_docs)]` under the gate's `clippy -D warnings` and `clippy-no-pdb` steps | `██████████` 100% | `cargo rustc -p <crate> --lib -- -W missing_docs` |
+| **Real shipped binaries** | 85.8% of distinct x64 encodings execute, 85.5% of x86; 99.84% of all instructions counted — taken 2026-09-07, **not re-measured since** | `████████░░` see note | `cargo xtask coverage` — **a different denominator** |
+| **Function starts vs. PDB ground truth** | FuncPEval, measured 2026-09-23: x64 (543,564 starts) precision **0.970**, recall **0.993** · x86 (549,256): precision 0.942, recall 0.347 as starts, plus a 232,663-offer candidate tier at 0.998 precision | `█████████░` see note | `cargo xtask funcpeval --corpus <FuncPEval>` — dated, off-line, **not a gate step**; figures in `rdex/tests/funcpeval.recorded` |
+| **Instruments audited** | probed by injection in tasks 64, 86 and 91 (2026-09-06 to 2026-09-11); **not re-counted since**, and every oracle added after that is unprobed unless its own task says otherwise | not re-measured | `docs/plans/production.md`, "The instruments, probed rather than trusted — 2026-09-11" |
+| **Mutation coverage** | `remu64`: all 8 files in the sweep's scope measured (2026-09-03 to 2026-09-13) · 2615 mutants · 426 survivors, every one named and argued; the other 32 of the engine's 40 files are outside the scope, listed with the price of each. `rdex`: 2 files outside that sweep (`pe_relocations.rs`, `pe_exports.rs`, 2026-09-19) · 202 mutants · 21 survivors | `██░░░░░░░░` 8 of 40 engine files | `cargo xtask mutants --recheck` (the 8-file scope, `remu64/tests/mutants.recorded`); `rdex/tests/mutants.recorded` |
 | **Hand-written checks** | <!-- census:handwritten_unchecked -->1892<!-- /census --> of <!-- census:handwritten_population -->2264<!-- /census --> oracle-uncovered rows are run by no hand-written test (<!-- census:handwritten_binaries -->124<!-- /census --> binaries, <!-- census:handwritten_encodings -->1142<!-- /census --> encodings) | `██░░░░░░░░` <!-- census:handwritten_checked_pct -->16.4<!-- /census -->% | the census command above |
 
-**Read the last three rows as the honest ones.** The first five say what has been proven; these
-say what has not been *asked*. Every number in a census row — the ISA rows, the structures row, the
+**Read the last three rows as the honest ones.** The rows above them say what has been proven;
+these say what has not been *asked*. Every number in a census row — the ISA rows, the structures row, the
 shims row, the hand-written row — is an HTML-comment `census:key` marker over
 `remu64/tests/census.recorded`, which the census that prints the number writes under its `BLESS`
 variable (`REMU64_CENSUS_BLESS=1`, `RDEX_CENSUS_BLESS=1`) and checks on every other run; `cargo test
 -p xtask` holds the markers to the record, so a cell here cannot outlive its measurement. In
 particular:
 
-- **"Instruments audited" is the count of measuring mechanisms that were made to fail on purpose.**
-  Of the 55 probed in the first pass, five could pass while measuring nothing — including the
-  entire `rdex` oracle surface, which reported `ok` with all strict variables set. 34 remain
-  unprobed.
+- **"Instruments audited" is about measuring mechanisms that were made to fail on purpose.** Of
+  the 55 probed in the first pass (task 64, 2026-09-06), several could pass while measuring nothing
+  — including the entire `rdex` oracle surface, which reported `ok` with all strict variables set.
+  Tasks 86 and 91 probed more by 2026-09-11. The population has grown with every wave since and
+  nobody has re-counted it, so this row carries no number rather than an old one.
 - **Mutation coverage is the strongest available test of "can these tests fail at all"**, and every
   file in scope has now been run — `packed_misc.rs` alone took 11 h 11 m for its 587
-  mutants. What the row does *not* say is that the scope is the whole engine: it is eight of 39
-  files, and `remu64/tests/mutants.recorded` names all 39 with the price of each unmeasured one.
+  mutants. What the row does *not* say is that the scope is the whole engine: it is eight of 40
+  files, and `remu64/tests/mutants.recorded` names all 40 with the price of each unmeasured one.
 - **The shipped-binary row has a different denominator from every other row** and is not
   comparable to them: it counts encodings that appear in 101 real binaries, not encodings the
   engine claims. Conflating the two has produced a wrong claim here before.
@@ -549,8 +601,14 @@ particular:
   paper's own published ceiling, so the rest of that 0.993 is exactly what the other evidence kinds
   are worth. The paper's padding-randomisation control moves no start on any of the 139 image pairs.
   The metric is function-start-per-address; at least four incompatible metrics circulate in that
-  field, so **no comparison with a published F1 is claimed**. `rdex/tests/funcpeval.recorded`
-  carries the date, the corpus revision, every figure, and what the numbers do not say.
+  field, so **no comparison with a published F1 is claimed**. The corpus's ground truth is not a
+  partition of the code — 16,105 of the 16,546 x64 "false" starts lie in the ~6.9 MB of code it
+  claims no function for — so the record also prints precision under a second, stated definition
+  (the corpus's starts, plus an address outside every ground-truth function that the image's own
+  Guard CF, `.pdata`, thunk or SafeSEH tables make the first byte of a separately entered unit):
+  **0.99749** on Chromium x64. On the Conti x64 half, precision is 1.00000.
+  `rdex/tests/funcpeval.recorded` carries the date (2026-09-23), the corpus revision, every figure,
+  both definitions, and what the numbers do not say.
 - **Everything is measured against one host.** Every oracle's reference is this machine's CPU and
   this machine's Windows, and several argued exemptions rest on that explicitly. "Hardware-verified"
   here means *this* hardware.
@@ -560,12 +618,15 @@ particular:
 Correctness-first, staged, with a **test gate on every task**.
 
 - [docs/plans/production.md](docs/plans/production.md) — **start here.** The ordering, and what
-  "done" means per crate. It also carries the six rules that actually find the bugs here, each
+  "done" means per crate; every item in it is done or decided against except P5.4 (the TUI). It also carries the six rules that actually find the bugs here, each
   earned by a specific finding: a list is never the authority, ask by execution; the reference
   must sit outside the implementation; a green test is not evidence until it has been broken.
 - [DOREALIZATSIYA.md](DOREALIZATSIYA.md) — the operational entry for the hardening work (VectRE
-  contract, stop-list, session journal); [docs/plans/hardening.md](docs/plans/hardening.md) is its
-  queue (H7–H9); [docs/VECTRE-HANDOFF.md](docs/VECTRE-HANDOFF.md) — what the consumer was told.
+  contract, stop-list, session journal); [docs/plans/hardening.md](docs/plans/hardening.md) was its
+  queue and is closed (H7–H9 on 2026-09-18);
+  [the wave-6 plan](docs/superpowers/plans/2026-09-18-vectre-requests-wave-6.md) is the live one,
+  and its "Stop point 2026-09-23" says what resumes first;
+  [docs/VECTRE-HANDOFF.md](docs/VECTRE-HANDOFF.md) — what the consumer was told.
 - [docs/ROADMAP.md](docs/ROADMAP.md) — ISA and performance detail.
 - [docs/plans/dual-architecture.md](docs/plans/dual-architecture.md) — 32-bit, PE loading, and
   the devirtualization workbench.
