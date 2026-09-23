@@ -883,11 +883,24 @@ impl WindowsEnvironment {
     /// 32-bit environment possible: nothing here is a constant that happens to
     /// work at one width any more.
     pub fn from_process(process: &dyn ProcessTrait) -> anyhow::Result<Self> {
+        let layout = AddressSpaceLayout::for_architecture(process.get_architecture())?;
+        Self::from_process_in_layout(process, &layout)
+    }
+
+    /// [`from_process`](Self::from_process) with the bands of a layout the
+    /// caller already holds — the executor's, whose stack band
+    /// `VMContext::new` has placed clear of the process's own memory (wave 6
+    /// task BAND). Taking the architecture's default instead would leave the
+    /// environment's stack band — the one the `FS:[0]` chain is bounded by —
+    /// naming a place the stack is not.
+    pub(crate) fn from_process_in_layout(
+        process: &dyn ProcessTrait,
+        layout: &AddressSpaceLayout,
+    ) -> anyhow::Result<Self> {
         let teb = process
             .get_teb_address()
             .context("the Windows API layer needs a TEB for GetLastError and TLS")?;
-        let layout = AddressSpaceLayout::for_architecture(process.get_architecture())?;
-        let mut environment = Self::for_layout(teb, &layout);
+        let mut environment = Self::for_layout(teb, layout);
         environment.state.modules = process.list_modules();
         environment.state.dynamic_function_tables = process.dynamic_function_tables();
         Ok(environment)

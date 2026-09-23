@@ -119,8 +119,9 @@ use crate::winapi::TebLayout;
 /// [`DEFAULT_HEAP_BASE`](crate::winapi::DEFAULT_HEAP_BASE)
 /// (`0x7FFC_0000_0000`), the API trampolines at
 /// [`DEFAULT_TRAMPOLINE_BASE`](crate::winapi::DEFAULT_TRAMPOLINE_BASE)
-/// (`0x7FFE_0000_0000`) and the executor's stack, which ends at
-/// `0x7FFF_F000_0000`. `0x7FFD_0000_0000` is between the heap and the
+/// (`0x7FFE_0000_0000`); the executor's stack ended at `0x7FFF_F000_0000`
+/// until wave 6 task BAND and now sits below all of them, under
+/// `0x7000_0000_0000`. `0x7FFD_0000_0000` is between the heap and the
 /// trampolines and is also where a real x64 process keeps its TEBs, so guest
 /// code that sanity-checks the value against `lpMaximumApplicationAddress` is
 /// satisfied.

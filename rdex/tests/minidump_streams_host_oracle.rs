@@ -47,19 +47,33 @@
 //! before the dump and one after:
 //!
 //! - **Dynamic function tables (13).** The fixture `VirtualAlloc`s a page,
-//!   writes a two-entry `RUNTIME_FUNCTION` array into it with a gap between
-//!   the entries, and registers it with `RtlAddFunctionTable`. The host's own
-//!   `RtlLookupFunctionEntry` is then asked about five addresses — inside
-//!   each entry, in the gap, below and above the range — and its answers
-//!   (the pointer, and what it wrote to `*ImageBase`) are the reference for
-//!   two things: the loader's `dynamic_function_tables()` must list the
-//!   table at that base with that array address and those entries, and the
+//!   writes two two-entry `RUNTIME_FUNCTION` arrays into it, each with a gap
+//!   between its entries and with ranges that do not overlap, and registers
+//!   both with `RtlAddFunctionTable` over the page. The host's own
+//!   `RtlLookupFunctionEntry` is then asked about nine addresses — inside
+//!   each table's entries, at their ends, in the gaps, between, below and
+//!   above the ranges — and its answers (the pointer, and what it wrote to
+//!   `*ImageBase`) are the reference for two things: the loader's
+//!   `dynamic_function_tables()` must list the tables at that base with
+//!   those array addresses and those entries, and the
 //!   `RtlLookupFunctionEntry` **shim**, run out of the dump through its
 //!   trampoline exactly as `unwind_host_oracle.rs` runs it, must answer each
-//!   of the five with the host's pointer and the host's `*ImageBase`. The
+//!   probe with the host's pointer and the host's `*ImageBase`. The
 //!   dump is of this process, so the pointers are comparable as numbers,
 //!   not as offsets. The page is offered to the writer so the guest can read
 //!   the entry at the returned address.
+//!
+//!   The two tables used to **overlap** (the second's range inside the
+//!   first's), to measure what the host does with that. There is nothing to
+//!   measure: ntdll keeps dynamic tables in a tree ordered by range, and with
+//!   overlapping ranges the answer depends on the tree's shape, which depends
+//!   on every other table in the process — the system DLLs', at bases chosen
+//!   once per boot. After the reboot of 2026-09-23 the host answered NULL for
+//!   the first table's own second entry, and the fixture failed on every
+//!   test that used it (wave 6 task BAND; `host-oracle-diagnosis.md`). So the
+//!   host is never asked a question while two tables overlap, and a fixture
+//!   that fails after registering deletes what it registered, so one failure
+//!   does not change the next attempt's tree.
 //! - **Thread info (17).** This thread's Win32 start address
 //!   (`NtQueryInformationThread(ThreadQuerySetWin32StartAddress)`), its
 //!   `GetThreadTimes` quartet read before and after the dump, and the
@@ -352,15 +366,18 @@ mod oracle {
     /// The first table's entries cover `0x100..0x180` and `0x200..0x280` of
     /// the page with a gap between them, so that "inside the table's range
     /// but inside no entry" is an address that exists. The second table,
-    /// registered after the first, **overlaps** it — its range
-    /// `0x1b0..0x230` lies inside the first's, its first entry sits in the
-    /// first table's gap and its second entry overlaps the first table's
-    /// second entry — so that what the host does with overlapping dynamic
-    /// ranges (`RtlAddGrowableFunctionTable` takes its range explicitly; a
-    /// sparse `RtlAddFunctionTable` array spans its gaps) is measured rather
-    /// than inferred. Neither of the first table's entry ends (`0x180`,
-    /// `0x280`) is inside the second table, so the end probes stay probes
-    /// of the end.
+    /// registered after the first over the same base, covers `0x2c0..0x2e0`
+    /// and `0x320..0x340`, with a gap of its own: two tables at one base, the
+    /// second listed after the first, and a range **above** the first's
+    /// rather than inside it.
+    ///
+    /// It used to sit inside it (`0x1b0..0x230`), to measure what the host
+    /// does with overlapping dynamic ranges. The host's answer there is not a
+    /// property of the host but of the shape of its range-ordered tree of
+    /// every dynamic table in the process, and a reboot changed it — see the
+    /// module docs. The ranges are therefore disjoint, with `0x280..0x2c0`
+    /// between them, so no probe below depends on anything but these two
+    /// tables.
     const TABLE_OFFSET: u64 = 0x800;
     const SECOND_TABLE_OFFSET: u64 = 0x900;
     const UNWIND_INFO_OFFSET: u64 = 0x400;
@@ -378,13 +395,13 @@ mod oracle {
     ];
     const SECOND_TABLE_ENTRIES: [win32::RuntimeFunction; 2] = [
         win32::RuntimeFunction {
-            begin: 0x1b0,
-            end: 0x1d0,
+            begin: 0x2c0,
+            end: 0x2e0,
             unwind_info: UNWIND_INFO_OFFSET as u32,
         },
         win32::RuntimeFunction {
-            begin: 0x210,
-            end: 0x230,
+            begin: 0x320,
+            end: 0x340,
             unwind_info: UNWIND_INFO_OFFSET as u32,
         },
     ];
@@ -437,10 +454,10 @@ mod oracle {
         unloaded_base: u64,
         /// `SizeOfImage` out of the file's optional header, via `PeImage`.
         unloaded_size: u64,
-        /// The page the dynamic function table was registered over, which is
-        /// also its `BaseAddress`.
+        /// The page both dynamic function tables were registered over, which is
+        /// also their `BaseAddress`.
         table_page: u64,
-        /// The host's `RtlLookupFunctionEntry` answers for the five probes,
+        /// The host's `RtlLookupFunctionEntry` answers for the nine table probes,
         /// plus one for a stack address.
         host_lookups: Vec<HostLookup>,
         /// `ThreadQuerySetWin32StartAddress` of this thread.
@@ -457,8 +474,12 @@ mod oracle {
             // --- the thread name, set and read back through the host ---
             let thread_description = name_this_thread();
 
-            // --- the dynamic function table, registered and asked back ---
-            let (table_page, host_lookups) = register_function_table();
+            // --- the dynamic function tables, registered and asked back ---
+            // Deleted by `tables` if anything below panics before the dumps
+            // are written, so a failed build leaves no table behind to change
+            // the next attempt's tree (see `RegisteredTables`).
+            let (tables, host_lookups) = register_function_table();
+            let table_page = tables.page;
 
             // --- this thread's start address and affinity ---
             let thread_start_address = win32_start_address_of_this_thread();
@@ -530,7 +551,7 @@ mod oracle {
             let normal_dump = directory.join("normal.dmp");
             write_dump(&normal_dump, MINIDUMP_NORMAL, Vec::new());
             // Both dumps hold the tables; nothing else in this binary should.
-            delete_function_tables(table_page);
+            tables.delete();
 
             Fixture {
                 dump,
@@ -606,13 +627,68 @@ mod oracle {
     /// the shim test can refuse a run that compared fewer.
     const PROBES: usize = 10;
 
+    /// The dynamic function tables registered over the fixture's page.
+    ///
+    /// Dropping this deletes every table still registered, which is what a
+    /// panic between the registration and the dumps does: before wave 6 task
+    /// BAND a failed `Fixture::build` leaked both tables, the `OnceLock` let
+    /// the next test run `build` again on a new page, and each retry asked
+    /// the host about a tree holding every earlier attempt's tables — so one
+    /// root failure became up to eighteen, a different number each run. The
+    /// normal path is [`delete`](Self::delete), which asserts the host agreed.
+    struct RegisteredTables {
+        /// The page both tables are registered over, and their base.
+        page: u64,
+        /// The offsets, in the page, of the arrays still registered.
+        registered: Vec<u64>,
+    }
+
+    impl RegisteredTables {
+        /// `RtlDeleteFunctionTable` for every table, once the dumps hold them,
+        /// asserting each one was still registered.
+        fn delete(mut self) {
+            for offset in std::mem::take(&mut self.registered) {
+                // SAFETY: the pointer is the one `RtlAddFunctionTable` was
+                // handed and the table is still registered.
+                let ok = unsafe {
+                    win32::RtlDeleteFunctionTable(
+                        (self.page + offset) as *const win32::RuntimeFunction,
+                    )
+                };
+                assert_ne!(
+                    ok,
+                    0,
+                    "RtlDeleteFunctionTable refused the table at {:#x}",
+                    self.page + offset
+                );
+            }
+        }
+    }
+
+    impl Drop for RegisteredTables {
+        fn drop(&mut self) {
+            // Only a table `delete` did not reach gets here, which means the
+            // fixture is unwinding: no assertion, because a panic inside a
+            // panic aborts the test binary and loses the first message.
+            for offset in self.registered.drain(..) {
+                // SAFETY: as in `delete`.
+                unsafe {
+                    win32::RtlDeleteFunctionTable(
+                        (self.page + offset) as *const win32::RuntimeFunction,
+                    );
+                }
+            }
+        }
+    }
+
     /// A page of this process with two `RUNTIME_FUNCTION` tables in it,
-    /// both registered with `RtlAddFunctionTable` over the page (the second
-    /// overlapping the first — see [`TABLE_ENTRIES`]), and the host's own
+    /// both registered with `RtlAddFunctionTable` over the page, with ranges
+    /// that do not overlap (see [`SECOND_TABLE_ENTRIES`]), and the host's own
     /// `RtlLookupFunctionEntry` answers about them. The page is never freed;
-    /// the tables are deleted by [`delete_function_tables`] once the dumps
-    /// are written, so nothing else in this binary sees them.
-    fn register_function_table() -> (u64, Vec<HostLookup>) {
+    /// the tables are deleted by [`RegisteredTables`] — on the normal path
+    /// once the dumps are written, and on the way out of a panic otherwise —
+    /// so nothing else in this binary sees them.
+    fn register_function_table() -> (RegisteredTables, Vec<HostLookup>) {
         // SAFETY: a fresh committed page; every write below is inside it.
         let page = unsafe {
             let page = win32::VirtualAlloc(
@@ -627,58 +703,66 @@ mod oracle {
             // prologue, no codes, no frame register.
             std::ptr::write_bytes((page + UNWIND_INFO_OFFSET) as *mut u8, 0, 8);
             *((page + UNWIND_INFO_OFFSET) as *mut u8) = 1;
-            for (offset, entries) in [
-                (TABLE_OFFSET, &TABLE_ENTRIES[..]),
-                (SECOND_TABLE_OFFSET, &SECOND_TABLE_ENTRIES[..]),
-            ] {
+            page
+        };
+        let mut tables = RegisteredTables {
+            page,
+            registered: Vec::new(),
+        };
+        for (offset, entries) in [
+            (TABLE_OFFSET, &TABLE_ENTRIES[..]),
+            (SECOND_TABLE_OFFSET, &SECOND_TABLE_ENTRIES[..]),
+        ] {
+            // SAFETY: the array is written inside the page allocated above,
+            // and the page outlives the registration.
+            let ok = unsafe {
                 let table = (page + offset) as *mut win32::RuntimeFunction;
                 for (index, entry) in entries.iter().enumerate() {
                     table.add(index).write(*entry);
                 }
-                let ok = win32::RtlAddFunctionTable(table, entries.len() as u32, page);
-                assert_ne!(
-                    ok,
-                    0,
-                    "RtlAddFunctionTable refused the table at {:#x}",
-                    page + offset
-                );
-            }
-            page
-        };
+                win32::RtlAddFunctionTable(table, entries.len() as u32, page)
+            };
+            assert_ne!(
+                ok,
+                0,
+                "RtlAddFunctionTable refused the table at {:#x}",
+                page + offset
+            );
+            tables.registered.push(offset);
+        }
 
         let probes: [(&'static str, u64); PROBES - 1] = [
             ("inside entry 0 of the first table", page + 0x104),
             ("last byte of entry 1 of the first table", page + 0x27f),
+            ("inside entry 0 of the second table", page + 0x2c4),
+            ("last byte of entry 1 of the second table", page + 0x33f),
             (
                 "first byte past entry 0 of the first table (its end)",
                 page + 0x180,
             ),
-            ("the first table's MaximumAddress itself", page + 0x280),
             (
-                "in the first table's gap, inside the second table's entry 0",
-                page + 0x1c0,
+                "the first table's MaximumAddress itself, between the two ranges",
+                page + 0x280,
             ),
-            (
-                "inside entry 1 of the first table and entry 1 of the second",
-                page + 0x220,
-            ),
-            (
-                "in both tables' ranges, inside no entry of either",
-                page + 0x1e0,
-            ),
+            ("in the second table's gap", page + 0x300),
             ("below both ranges", page + 0x50),
-            ("above both ranges", page + 0x300),
+            ("above both ranges", page + 0x380),
         ];
         let mut lookups: Vec<HostLookup> = probes
             .iter()
             .map(|&(what, control_pc)| host_lookup(what, control_pc))
             .collect();
-        // The premise: the host's answers for the first table's two entry
-        // probes are pointers into *that* array with *this* page as the
-        // base. If they are not, the table was not registered the way the
-        // test believes, and nothing below compares what it claims to.
-        for (index, lookup) in lookups.iter().take(2).enumerate() {
-            let expected = page + TABLE_OFFSET + index as u64 * 12;
+        // The premise: the host's answers for the four entry probes are
+        // pointers into the array this test registered for that entry, with
+        // *this* page as the base. If they are not, the tables were not
+        // registered the way the test believes, and nothing below compares
+        // what it claims to.
+        for (lookup, expected) in lookups.iter().zip([
+            page + TABLE_OFFSET,
+            page + TABLE_OFFSET + 12,
+            page + SECOND_TABLE_OFFSET,
+            page + SECOND_TABLE_OFFSET + 12,
+        ]) {
             assert_eq!(
                 lookup.entry, expected,
                 "the host's RtlLookupFunctionEntry({:#x}) ({}) returned {:#x}, not the entry this test registered at {expected:#x}",
@@ -718,24 +802,7 @@ mod oracle {
                 .collect::<Vec<_>>()
                 .join("; ")
         );
-        (page, lookups)
-    }
-
-    /// `RtlDeleteFunctionTable` for both tables, once the dumps hold them.
-    fn delete_function_tables(page: u64) {
-        for offset in [TABLE_OFFSET, SECOND_TABLE_OFFSET] {
-            // SAFETY: the pointer is the one `RtlAddFunctionTable` was
-            // handed and the table is still registered.
-            let ok = unsafe {
-                win32::RtlDeleteFunctionTable((page + offset) as *const win32::RuntimeFunction)
-            };
-            assert_ne!(
-                ok,
-                0,
-                "RtlDeleteFunctionTable refused the table at {:#x}",
-                page + offset
-            );
-        }
+        (tables, lookups)
     }
 
     /// `RtlLookupFunctionEntry(control_pc, &slot, NULL)` on the host, with the
@@ -1143,7 +1210,7 @@ mod oracle {
                 ours[1],
                 SECOND_TABLE_OFFSET,
                 &SECOND_TABLE_ENTRIES[..],
-                (0x1b0, 0x230),
+                (0x2c0, 0x340),
             ),
         ] {
             let table = &tables[index];
@@ -1244,11 +1311,10 @@ mod oracle {
     /// The shim, run out of the dump through its trampoline — the way
     /// `unwind_host_oracle.rs` runs it — answers every probe with the host's
     /// pointer and the host's `*ImageBase`: the entry inside the registered
-    /// array for an address inside an entry (with `*ImageBase` written),
-    /// `NULL` with the slot untouched for the gap, outside the ranges and
-    /// for a stack address, and whatever the host measured for the two
-    /// overlapping-table probes. The comparison is numeric, since the dump
-    /// is of this process.
+    /// array for an address inside an entry of either table (with
+    /// `*ImageBase` written), and `NULL` with the slot untouched for the
+    /// gaps, between, outside the ranges and for a stack address. The
+    /// comparison is numeric, since the dump is of this process.
     #[test]
     fn the_shim_answers_a_control_pc_in_the_registered_table_as_the_host_did() {
         let fixture = fixture();

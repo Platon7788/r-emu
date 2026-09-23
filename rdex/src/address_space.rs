@@ -117,19 +117,69 @@ const STACK_SIZE_32: u64 = 0x0010_0000;
 const VIRTUAL_SIZE_32: u64 = STACK_BASE_32 - VIRTUAL_BASE_32;
 
 // ---------------------------------------------------------------------------
-// The 64-bit band — the addresses rdex has always used, restated here as one
-// layout instead of five constants in five modules. The values are *read from*
+// The 64-bit band — the addresses rdex has always used (the stack moved in wave
+// 6 task BAND), restated here as one layout instead of five constants in five
+// modules. The values other than the stack's are *read from*
 // those constants rather than copied, so this is not a second statement of any
 // of them.
 // ---------------------------------------------------------------------------
 
-/// Lowest address of the 64-bit call stack. `FunctionExecutor` has always
-/// reported `0x0000_7FFF_F000_0000` as its `stack_base`, meaning the **top**;
-/// this is that minus [`STACK_SIZE_64`].
-const STACK_TOP_64: u64 = 0x0000_7FFF_F000_0000;
+/// The **top** of the 64-bit call stack, which is what `FunctionExecutor`
+/// reports as its `stack_base`; the band is this minus [`STACK_SIZE_64`].
+///
+/// It was `0x0000_7FFF_F000_0000` until wave 6 task BAND, and that was inside
+/// the range Windows loads images into: see [`WINDOWS_IMAGE_RANGE_64`]. On the
+/// boot of 2026-09-23 the host put `ntdll`, `kernel32`, `KernelBase` and
+/// `wintrust` inside `0x7FFF_E000_0000..0x7FFF_F000_0000`, and every executor
+/// built over a process holding one of them was refused with "Memory overlap
+/// with base".
+///
+/// `0x7000_0000_0000` is almost 16 TiB below that range. Measured the same day over
+/// all 255 processes on the host whose address space could be read
+/// (`VirtualQueryEx`, every region that was not free): no region of any kind —
+/// image, mapped or private, committed or only reserved — touched the 256 MiB
+/// below it, while the old band was covered by committed memory in 253 of
+/// them. That is a measurement and not a rule: a JIT reserves where it likes,
+/// and a dump can hold anything. So this is only the *preferred* place, and
+/// [`AddressSpaceLayout::with_stack_clear_of`] moves the band down past
+/// whatever the process really has mapped there.
+const STACK_TOP_64: u64 = 0x0000_7000_0000_0000;
 /// 256 MiB, unchanged from the value `FunctionExecutor::setup_stack` has always
 /// passed.
 const STACK_SIZE_64: u64 = 0x1000_0000;
+/// The lowest a 64-bit stack is moved to when its preferred band is taken:
+/// 4 GiB, so no stack address survives truncation to 32 bits. A guest that
+/// drops the top half of a stack pointer then faults on it rather than
+/// reading some other stack slot.
+const STACK_FLOOR_64: u64 = 0x0000_0001_0000_0000;
+
+/// Where 64-bit Windows puts relocated images: EXEs from `0x7FF6_0000_0000`,
+/// DLLs from `0x7FF8_0000_0000` up to the top of the user address space.
+///
+/// The rule relied on is the entropy high-entropy ASLR (Windows 8 and later)
+/// is documented with — 17 bits for a 64-bit EXE and 19 for a 64-bit DLL
+/// (Johnson and Miller, "Exploit Mitigation Improvements in Windows 8", Black
+/// Hat USA 2012). At the 64 KiB allocation granularity that is 8 GiB and
+/// 32 GiB of range, and ending at the top of the user address space they are
+/// `0x7FF6_…..0x7FF8_…` and `0x7FF8_…..0x8000_…`, which is where every image
+/// measured below lies. The DLL base is chosen once per boot — which is why a
+/// band that was clear yesterday is not clear today — and the DLLs are packed
+/// downward from it.
+///
+/// Measured on this host on 2026-09-23 over 242 processes and 13,225 loaded
+/// modules: every EXE based at or above `0x7FF0_0000_0000` lay in
+/// `0x7FF6_0AD4_0000..0x7FF7_F3DA_A000`, and every DLL there in
+/// `0x7FFF_3E32_0000..0x7FFF_E9CE_7000`. The only exception was an
+/// `ntoskrnl.exe` mapped as a data file at `0x7FF6_A086_0000`, inside the EXE
+/// range. The modules below `0x7FF0_0000_0000` (904 rows) were images at
+/// their preferred bases and files mapped by the CLR, none of them relocated
+/// by ASLR.
+///
+/// Used by the tests to hold the preferred stack band out of this range. The
+/// other 64-bit bands sit inside it, and what protects each of them is written
+/// on [`AddressSpaceLayout`].
+#[cfg_attr(not(test), allow(dead_code))]
+const WINDOWS_IMAGE_RANGE_64: (u64, u64) = (0x0000_7FF6_0000_0000, 0x0000_8000_0000_0000);
 /// The synthetic TEB band, whose base is
 /// [`DEFAULT_SYNTHETIC_TEB_BASE`](crate::pe_process::DEFAULT_SYNTHETIC_TEB_BASE).
 const TEB_SIZE_64: u64 = crate::pe_process::SYNTHETIC_TEB_SIZE;
@@ -179,6 +229,27 @@ impl Band {
 /// Build one with [`for_architecture`](Self::for_architecture), which validates
 /// it. There is no way to construct an unvalidated layout from outside this
 /// module, so a `AddressSpaceLayout` in hand is a layout whose invariants hold.
+///
+/// # What keeps each 64-bit band off the process's own memory
+///
+/// A band is an address this crate *prefers*; the process under analysis — a
+/// dump, or an image placed at the base the host loader gave it — may already
+/// hold memory there. Audited in wave 6 task BAND against the range Windows
+/// loads images into (`WINDOWS_IMAGE_RANGE_64` in this module, `0x7FF6_0000_0000..0x8000_0000_0000`):
+///
+/// | Band | Where | In the image range? | What protects it |
+/// |---|---|---|---|
+/// | stack | `0x6FFF_F000_0000..0x7000_0000_0000` | no | `with_stack_clear_of`, run by `VMContext::new` over the process's memory: the band moves down past every mapped page, unbounded down to 4 GiB, and a process that leaves no room is an error naming the span |
+/// | `VirtualAlloc` | `0x7FF0_0000_0000..0x7FFC_0000_0000` | the EXE range and the bottom of the DLL range | nothing needs to: it is a range `VirtualAlloc(NULL, …)` *searches*, page by page with `is_mapped`, and nothing is mapped until a guest asks |
+/// | heap | `0x7FFC_0000_0000`, 1 MiB | the DLL range | `HeapAllocator::install` retries 64 times, 1 MiB up each time: a DLL cluster longer than 64 MiB over the base defeats it, and the refusal names `WindowsEnvironment::with_heap_region` |
+/// | synthetic TEB, PEB | `0x7FFD_0000_0000`, `0x7FFD_0010_0000` | the DLL range | used only by `PeProcess`, which has no other image mapped; it checks both against its own image and [`with_synthetic_bands_clear_of`](Self::with_synthetic_bands_clear_of) moves them |
+/// | trampolines | `0x7FFE_0000_0000`, 64 KiB | the DLL range | `Trampolines::install` retries 256 times, one region (64 KiB) up each time: 16 MiB of cluster defeats it, and the refusal names `WindowsEnvironment::with_trampoline_base` |
+///
+/// Only the stack was mapped with no retry at all, and it is the one that
+/// failed. The heap and the trampolines fail *loudly*, with an escape hatch,
+/// on a boot whose DLL cluster covers their base by more than their retry
+/// reach; on the boot measured it did not (the cluster was
+/// `0x7FFF_3E32_0000..0x7FFF_E9CE_7000`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AddressSpaceLayout {
     architecture: ProcessArchitecture,
@@ -458,6 +529,96 @@ impl AddressSpaceLayout {
                 image.0,
                 image.1
             ),
+        }
+    }
+
+    /// The same layout with the stack moved down, if it has to be, until no
+    /// page of it is one `is_mapped` answers `true` for and it overlaps no other
+    /// band.
+    ///
+    /// # Why the stack is placed and not only preferred
+    ///
+    /// Wave 6 task BAND. The stack is the one band this crate maps into a
+    /// process's address space the moment a `VMContext` exists, before the
+    /// caller has asked for anything — and it used to be mapped at a constant,
+    /// with no retry. The constant was inside the range Windows loads DLLs
+    /// into, and on the boot of 2026-09-23 four system DLLs sat in it, so every
+    /// executor over a process holding them was refused. Moving the constant
+    /// fixes the case measured; placing the band against the memory that is
+    /// actually there fixes the class, because no fixed address is clear in
+    /// every process (a JIT reserves where it likes).
+    ///
+    /// # How the address is chosen
+    ///
+    /// Downward from the band's current top, a page at a time: a mapped page
+    /// puts the top at that page, and another band puts it at that band's base.
+    /// Every page is asked about at most once, so the cost is the number of
+    /// pages between the preferred top and the place the stack lands. Downward,
+    /// because the preferred top is chosen clear of the image range (64-bit)
+    /// or under `SharedUserData` (32-bit), and moving up would walk towards the
+    /// thing it was chosen to avoid.
+    ///
+    /// The search stops at a floor — 4 GiB for a 64-bit guest (so no stack
+    /// address survives truncation to 32 bits), just above
+    /// [`TYPICAL_IMAGE_BASE_32`] for a 32-bit one — and a process that leaves
+    /// no room above it is an **error** naming the band, the span searched and
+    /// the floor, never a stack mapped over something. The result goes through
+    /// [`validate`](Self::validate) before it is returned.
+    ///
+    /// A band nothing is mapped in comes back unchanged, which is the common
+    /// case and what makes this safe to call unconditionally.
+    pub(crate) fn with_stack_clear_of(mut self, is_mapped: impl Fn(u64) -> bool) -> Result<Self> {
+        let page = remu64::DEFAULT_PAGE_SIZE;
+        let size = self.stack.size;
+        let floor = self.stack_search_floor();
+        let preferred_top = self.stack.end();
+        let others: Vec<Band> = self
+            .bands()
+            .into_iter()
+            .filter(|band| *band != self.stack)
+            .collect();
+
+        let mut top = preferred_top;
+        loop {
+            let Some(low) = top.checked_sub(size).filter(|low| *low >= floor) else {
+                bail!(
+                    "there is no room for the {} band ({size:#x} bytes) between the floor {floor:#x} and {preferred_top:#x}: every candidate below the preferred top overlaps memory the process already has mapped or another band",
+                    self.stack.name
+                );
+            };
+            if let Some(below) = others
+                .iter()
+                .filter(|band| band.base < top && low < band.end())
+                .map(|band| band.base)
+                .min()
+            {
+                top = below;
+                continue;
+            }
+            // Topmost mapped page in `[low, top)`, asked from the top down so
+            // the first one found is the one the next candidate must sit under.
+            // `top` and the size are whole pages, so `low` is too.
+            match (low / page..top / page)
+                .rev()
+                .map(|index| index * page)
+                .find(|&candidate| is_mapped(candidate))
+            {
+                Some(mapped) => top = mapped,
+                None => break,
+            }
+        }
+
+        self.stack.base = top - size;
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// The lowest address [`with_stack_clear_of`](Self::with_stack_clear_of)
+    /// may put the bottom of the stack at.
+    fn stack_search_floor(&self) -> u64 {
+        match self.architecture {
+            ProcessArchitecture::X86 => TYPICAL_IMAGE_BASE_32 + remu64::DEFAULT_PAGE_SIZE,
+            ProcessArchitecture::X64 | ProcessArchitecture::Arm64 => STACK_FLOOR_64,
         }
     }
 
@@ -844,7 +1005,9 @@ mod tests {
     #[test]
     fn the_64_bit_layout_is_the_one_rdex_already_had() {
         let layout = AddressSpaceLayout::for_architecture(ProcessArchitecture::X64).unwrap();
-        assert_eq!(layout.stack_top(), 0x0000_7FFF_F000_0000);
+        // The one that moved: `0x7FFF_F000_0000` until wave 6 task BAND, which
+        // was inside the range Windows loads DLLs into.
+        assert_eq!(layout.stack_top(), 0x0000_7000_0000_0000);
         assert_eq!(layout.stack().size, 0x1000_0000);
         assert_eq!(layout.heap().base, DEFAULT_HEAP_BASE);
         assert_eq!(layout.heap().size, DEFAULT_HEAP_SIZE);
@@ -1030,6 +1193,116 @@ mod tests {
             "only {moved_at_least_once} of the swept spans moved a band, so this case is close \
              to vacuous"
         );
+    }
+
+    /// Wave 6 task BAND: the band the stack prefers is outside the range
+    /// Windows loads 64-bit images into, and above the floor the search stops
+    /// at — so the common case, a process with nothing mapped there, keeps the
+    /// same `stack_base` on every boot.
+    #[test]
+    fn the_preferred_64_bit_stack_is_outside_the_windows_image_range() {
+        let stack = AddressSpaceLayout::for_architecture(ProcessArchitecture::X64)
+            .unwrap()
+            .stack();
+        let (images, images_end) = WINDOWS_IMAGE_RANGE_64;
+        assert!(
+            stack.end() <= images || stack.base >= images_end,
+            "the preferred stack {:#x}..{:#x} is inside the image range {images:#x}..{images_end:#x}",
+            stack.base,
+            stack.end()
+        );
+        assert!(stack.base >= STACK_FLOOR_64);
+    }
+
+    /// Nothing mapped under the band: the layout comes back as it was, which
+    /// is what makes the placement safe to run for every `VMContext`.
+    #[test]
+    fn a_stack_nothing_is_mapped_under_stays_where_it_was() {
+        for layout in layouts() {
+            let placed = layout.with_stack_clear_of(|_| false).unwrap();
+            assert_eq!(placed, layout, "{:?}", layout.architecture());
+        }
+    }
+
+    /// A mapped page in the band puts the top under it, and a band the search
+    /// then lands on is stepped over rather than overlapped: in a 32-bit layout
+    /// the `VirtualAlloc` band sits directly below the stack, so a stack moved
+    /// one page down would overlap it, and the answer is the gap under it.
+    #[test]
+    fn a_stack_over_a_mapped_page_moves_under_it_and_over_every_other_band() {
+        let layout = AddressSpaceLayout::for_architecture(ProcessArchitecture::X86).unwrap();
+        let mapped = layout.stack().end() - remu64::DEFAULT_PAGE_SIZE;
+        let placed = layout
+            .with_stack_clear_of(|address| address == mapped)
+            .unwrap();
+        assert_eq!(
+            placed.stack().end(),
+            layout.virtual_alloc().base,
+            "the stack must land directly under the VirtualAlloc band it would otherwise overlap"
+        );
+        assert_eq!(placed.stack().size, layout.stack().size);
+        for band in placed.bands() {
+            if band == placed.stack() {
+                continue;
+            }
+            assert!(
+                placed.stack().end() <= band.base || band.end() <= placed.stack().base,
+                "the moved stack overlaps the {} band",
+                band.name
+            );
+        }
+
+        // 64-bit: a mapped run across the top of the band, and the stack sits
+        // directly under the run's lowest page.
+        let layout = AddressSpaceLayout::for_architecture(ProcessArchitecture::X64).unwrap();
+        let run = (
+            layout.stack().base + 0x10_0000,
+            layout.stack().end() + 0x10_0000,
+        );
+        let placed = layout
+            .with_stack_clear_of(|address| run.0 <= address && address < run.1)
+            .unwrap();
+        assert_eq!(placed.stack().end(), run.0);
+    }
+
+    /// Every page is asked about at most once, so the cost of a placement is
+    /// the distance it moves and not that distance times the band's size.
+    #[test]
+    fn the_stack_search_asks_about_each_page_at_most_once() {
+        let layout = AddressSpaceLayout::for_architecture(ProcessArchitecture::X64).unwrap();
+        let page = remu64::DEFAULT_PAGE_SIZE;
+        // Every fourth page of the band's top half is mapped.
+        let (low, top) = (
+            layout.stack().base + layout.stack().size / 2,
+            layout.stack().end(),
+        );
+        let asked = std::cell::RefCell::new(std::collections::HashSet::new());
+        let placed = layout
+            .with_stack_clear_of(|address| {
+                assert!(
+                    asked.borrow_mut().insert(address),
+                    "page {address:#x} was asked about twice"
+                );
+                (low..top).contains(&address) && (address / page).is_multiple_of(4)
+            })
+            .unwrap();
+        assert!(placed.stack().end() <= low);
+        assert!(asked.borrow().len() as u64 <= (top - placed.stack().base) / page);
+    }
+
+    /// A process that leaves no room is refused, naming the band and the
+    /// floor, and not answered with a stack over somebody's memory.
+    #[test]
+    fn a_process_that_leaves_the_stack_no_room_is_refused_naming_the_floor() {
+        let layout = AddressSpaceLayout::for_architecture(ProcessArchitecture::X86).unwrap();
+        let error = layout
+            .with_stack_clear_of(|_| true)
+            .expect_err("nothing is free, so there is nowhere to put the stack")
+            .to_string();
+        let floor = TYPICAL_IMAGE_BASE_32 + remu64::DEFAULT_PAGE_SIZE;
+        assert!(error.contains("no room"), "said: {error}");
+        assert!(error.contains("stack"), "said: {error}");
+        assert!(error.contains(&format!("{floor:#x}")), "said: {error}");
     }
 
     /// ARM64 is a `ProcessArchitecture` a dump can report. It is not one this

@@ -172,8 +172,9 @@ pub const ERROR_INVALID_ADDRESS: u32 = 487;
 
 /// Where a `VirtualAlloc(NULL, …)` starts looking for room.
 ///
-/// Below the default heap (`0x7FFC_0000_0000`), the trampoline page
-/// (`0x7FFE_0000_0000`) and the executor's stack (`0x7FFF_F000_0000`), with 48
+/// Below the default heap (`0x7FFC_0000_0000`) and the trampoline page
+/// (`0x7FFE_0000_0000`) — and above the executor's stack, which has sat under
+/// `0x7000_0000_0000` since wave 6 task BAND — with 48
 /// GiB of room in front of the first of them.
 pub const DEFAULT_VIRTUAL_BASE: u64 = 0x0000_7FF0_0000_0000;
 

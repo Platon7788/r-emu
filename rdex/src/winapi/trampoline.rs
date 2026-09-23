@@ -85,8 +85,10 @@ pub const DEFAULT_TRAMPOLINE_REGION_SIZE: usize =
 
 /// Where the trampoline page goes if the caller does not choose.
 ///
-/// Picked to sit below the stack [`FunctionExecutor`](crate::FunctionExecutor)
-/// maps for itself and clear of the heap region, while still looking like a
+/// Picked (when the stack [`FunctionExecutor`](crate::FunctionExecutor) maps for
+/// itself was above it, before wave 6 task BAND moved the stack below every
+/// band) to sit below that stack
+/// and clear of the heap region, while still looking like a
 /// user-mode address so guest code that sanity-checks a function pointer is
 /// satisfied. A real dump may already own this range, which is why
 /// [`Trampolines::install`] probes upwards rather than insisting.

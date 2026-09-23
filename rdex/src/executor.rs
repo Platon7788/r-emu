@@ -114,6 +114,13 @@ pub struct FunctionExecutor<'a> {
     /// minidump's thread record means the same thing, and reading it as a
     /// lower bound is a mistake this crate has recorded before; see
     /// [`AddressSpaceLayout`](crate::AddressSpaceLayout).
+    ///
+    /// Not a constant. It is the top of the layout's stack band as
+    /// `VMContext::new` placed it: `0x7000_0000_0000` for a 64-bit guest whose
+    /// process has nothing mapped in the 256 MiB below that (it was
+    /// `0x7FFF_F000_0000` until wave 6 task BAND, inside the range Windows
+    /// loads DLLs into), and lower when the process does. The same process
+    /// gets the same value every time.
     pub stack_base: u64,
     tracer: InstructionTracer,
     fstring_addresses: Vec<u64>,
@@ -156,8 +163,11 @@ impl<'a> FunctionExecutor<'a> {
     pub fn new(process: &'a dyn ProcessTrait) -> Result<Self> {
         let vm_context = VMContext::new(process)?;
         // The stack's address is the layout's, not a constant here: a 32-bit
-        // guest cannot reach `0x0000_7FFF_F000_0000` at all, and the failure
-        // would be a truncated stack pointer rather than a refusal.
+        // guest cannot reach a 64-bit stack at all, and the failure would be a
+        // truncated stack pointer rather than a refusal. And it is the layout
+        // `VMContext::new` placed against the process's memory, so a process
+        // holding the preferred band gets a stack beside it rather than a
+        // refusal (wave 6 task BAND).
         let stack_base = vm_context.layout.stack_top();
         let tracer = InstructionTracer::new(false);
 
@@ -206,7 +216,10 @@ impl<'a> FunctionExecutor<'a> {
     /// loader; this is the environment, which the caller asked for).
     pub fn install_windows_environment(&mut self) -> Result<&mut WindowsEnvironment> {
         if self.environment.is_none() {
-            let mut environment = WindowsEnvironment::from_process(self.process)?;
+            // In the executor's own layout, so the environment's stack band is
+            // the one `VMContext::new` placed and this executor mapped.
+            let mut environment =
+                WindowsEnvironment::from_process_in_layout(self.process, &self.vm_context.layout)?;
             // The dumped process's own handles, bound at the values it held
             // them, so a HANDLE the dump's memory carries resolves to an
             // object of its kind and name rather than to "a handle this

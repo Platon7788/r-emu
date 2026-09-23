@@ -11,7 +11,8 @@
 use anyhow::Result;
 use rdex::process_trait::{ModuleInfo, ProcessArchitecture, ProcessTrait, VmMemory};
 use rdex::{AddressSpaceLayout, FunctionExecutor, ThunkWidth, WindowsEnvironment};
-use remu64::memory::OwnedMemory;
+use remu64::Permission;
+use remu64::memory::{MemoryTrait as _, OwnedMemory};
 
 /// A process source with nothing in it but an architecture and a TEB — the two
 /// things the layout and the engine mode are chosen from.
@@ -131,18 +132,187 @@ fn an_installed_32_bit_environment_maps_nothing_a_32_bit_pointer_cannot_name() {
     assert!(executor.stack_base <= 0x1_0000_0000);
 }
 
-/// The 64-bit environment is unchanged — the same addresses rdex has always
-/// used, now stated once in the layout instead of five times in five modules.
+/// The 64-bit environment lands on the addresses rdex has always used, now
+/// stated once in the layout instead of five times in five modules — except
+/// the stack, which moved from `0x7FFF_F000_0000` (inside the range Windows
+/// loads DLLs into) to `0x7000_0000_0000` in wave 6 task BAND.
 #[test]
-fn a_64_bit_environment_still_lands_on_the_addresses_it_always_did() {
+fn a_64_bit_environment_lands_on_the_layouts_addresses() {
     let mut executor = FunctionExecutor::new(&FakeProcess {
         architecture: ProcessArchitecture::X64,
     })
     .unwrap();
     executor.install_windows_environment().unwrap();
 
-    assert_eq!(executor.stack_base, 0x0000_7FFF_F000_0000);
+    assert_eq!(executor.stack_base, 0x0000_7000_0000_0000);
     let state = executor.windows_environment().unwrap().state();
     assert_eq!(state.trampolines.base(), 0x0000_7FFE_0000_0000);
     assert_eq!(state.heap.handle(), 0x0000_7FFC_0000_0000);
+}
+
+// ---------------------------------------------------------------------------
+// Wave 6 task BAND: the stack is placed clear of what the process has mapped.
+// ---------------------------------------------------------------------------
+
+/// A process source whose memory already holds `mapped` — the shape a dump or
+/// a host-placed image gives the executor, without depending on which address
+/// this boot's ASLR happened to choose.
+struct MappedProcess {
+    architecture: ProcessArchitecture,
+    mapped: Vec<(u64, u64)>,
+}
+
+impl ProcessTrait for MappedProcess {
+    fn get_module_by_name(&self, _name: &str) -> Option<ModuleInfo> {
+        None
+    }
+    fn get_module_base_address(&self, _name: &str) -> Option<u64> {
+        None
+    }
+    fn list_modules(&self) -> Vec<ModuleInfo> {
+        Vec::new()
+    }
+    fn find_module_for_address(&self, _address: u64) -> Option<rdex::ModuleHit> {
+        None
+    }
+    fn create_memory(&self) -> Result<VmMemory> {
+        let mut memory = OwnedMemory::new();
+        for &(base, size) in &self.mapped {
+            memory.map(base, size as usize, Permission::READ | Permission::EXEC)?;
+        }
+        Ok(std::sync::Arc::new(memory))
+    }
+    fn get_teb_address(&self) -> Result<u64> {
+        Ok(AddressSpaceLayout::for_architecture(self.architecture)?
+            .teb()
+            .base)
+    }
+    fn get_architecture(&self) -> ProcessArchitecture {
+        self.architecture
+    }
+}
+
+/// The four system DLLs `host-oracle-diagnosis.md` found inside the old
+/// 64-bit stack band `0x7FFF_E000_0000..0x7FFF_F000_0000`, at the bases and
+/// `SizeOfImage`s the host reported for them on 2026-09-23 (read from every
+/// process on the host with `Get-Process | % Modules`). Written down, so the
+/// test does not depend on where the next boot puts them.
+const SYSTEM_DLLS_OF_2026_09_23: [(&str, u64, u64); 4] = [
+    ("ntdll.dll", 0x7FFF_E9A8_0000, 0x26_7000),
+    ("kernel32.dll", 0x7FFF_E89B_0000, 0xC_9000),
+    ("KernelBase.dll", 0x7FFF_E742_0000, 0x3F_1000),
+    ("wintrust.dll", 0x7FFF_E6E9_0000, 0x8_1000),
+];
+
+fn overlaps(a: (u64, u64), b: (u64, u64)) -> bool {
+    a.0 < b.1 && b.0 < a.1
+}
+
+/// The stack `executor` mapped, as `[low, top)`, checked against the layout
+/// it reports and against every span in `mapped`.
+fn assert_stack_is_clear(executor: &FunctionExecutor<'_>, mapped: &[(u64, u64)]) {
+    let band = executor.vm_context.layout.stack();
+    assert_eq!(
+        executor.stack_base,
+        band.end(),
+        "stack_base must be the top of the band the layout reports, or exception dispatch and the executor disagree about where the stack is"
+    );
+    for &(base, size) in mapped {
+        assert!(
+            !overlaps((band.base, band.end()), (base, base + size)),
+            "the stack {:#x}..{:#x} was placed over memory the process already holds at {base:#x}..{:#x}",
+            band.base,
+            band.end(),
+            base + size
+        );
+    }
+}
+
+/// **B1's red.** A 64-bit process whose system DLLs sit where this host's
+/// loader put them on 2026-09-23 — inside the band the executor used to map
+/// its stack over unconditionally — still gets an executor, whose stack
+/// overlaps none of them, and a call runs on it.
+#[test]
+fn a_process_whose_system_dlls_sit_in_the_old_stack_band_still_gets_an_executor() {
+    let code = 0x0000_0001_4000_1000u64;
+    let mut mapped: Vec<(u64, u64)> = SYSTEM_DLLS_OF_2026_09_23
+        .iter()
+        .map(|&(_, base, size)| (base, size))
+        .collect();
+    mapped.push((code, 0x1000));
+    let process = MappedProcess {
+        architecture: ProcessArchitecture::X64,
+        mapped: mapped.clone(),
+    };
+    let mut executor = FunctionExecutor::new(&process).unwrap_or_else(|error| {
+        panic!(
+            "FunctionExecutor::new over a process holding {SYSTEM_DLLS_OF_2026_09_23:x?}: {error:#}"
+        )
+    });
+    assert_stack_is_clear(&executor, &mapped);
+
+    // A `ret` at `code`, run through the executor, pops the return address
+    // from the stack it placed: the stack is mapped, not only chosen.
+    executor
+        .vm_context
+        .engine
+        .memory
+        .write_code(code, &[0xC3])
+        .unwrap();
+    executor
+        .execute_function(code, Vec::new())
+        .unwrap_or_else(|error| panic!("a bare `ret` on the placed stack: {error:#}"));
+}
+
+/// A process that already holds memory inside the band the layout would
+/// choose — whatever that band is — gets a stack moved clear of it, at both
+/// widths, and the same process gets the same stack every time and after
+/// `reset_for_reuse`, so the placement is a function of the process and not
+/// of the run.
+#[test]
+fn a_process_that_owns_the_default_stack_band_gets_a_stack_moved_clear_of_it() {
+    for architecture in [ProcessArchitecture::X64, ProcessArchitecture::X86] {
+        let default = AddressSpaceLayout::for_architecture(architecture)
+            .unwrap()
+            .stack();
+        // One page in the middle and the band's last page: a search that
+        // checked only the ends, or only the middle, is caught by one of them.
+        let mapped = vec![
+            (default.base + default.size / 2, 0x1000),
+            (default.end() - 0x1000, 0x1000),
+        ];
+        let process = MappedProcess {
+            architecture,
+            mapped: mapped.clone(),
+        };
+        let mut executor = FunctionExecutor::new(&process).unwrap_or_else(|error| {
+            panic!("{architecture:?}: FunctionExecutor::new over a process holding {mapped:x?}: {error:#}")
+        });
+        assert_stack_is_clear(&executor, &mapped);
+        assert_ne!(
+            executor.stack_base,
+            default.end(),
+            "{architecture:?}: the stack did not move, so this case measured nothing"
+        );
+        let placed = executor.stack_base;
+
+        let again = FunctionExecutor::new(&process).unwrap();
+        assert_eq!(
+            again.stack_base, placed,
+            "{architecture:?}: the same process got a different stack on a second executor"
+        );
+        executor.reset_for_reuse().unwrap();
+        assert_eq!(executor.stack_base, placed);
+        assert_stack_is_clear(&executor, &mapped);
+
+        // The environment's layout names the same stack band as the
+        // executor's, because the SEH chain's bounds are read from it.
+        executor.install_windows_environment().unwrap();
+        let environment_stack = executor.windows_environment().unwrap().layout().stack();
+        assert_eq!(
+            environment_stack,
+            executor.vm_context.layout.stack(),
+            "{architecture:?}: the environment's layout and the executor's disagree about the stack"
+        );
+    }
 }

@@ -10,7 +10,7 @@
 
 use crate::address_space::AddressSpaceLayout;
 use crate::process_trait::{ProcessArchitecture, ProcessTrait, VmMemory};
-use anyhow::{Result, bail};
+use anyhow::{Context as _, Result, bail};
 use remu64::memory::{CowMemory, MemoryTrait};
 use remu64::{Engine, EngineMode, Permission, Register};
 
@@ -104,6 +104,16 @@ impl VMContext {
         let layout = AddressSpaceLayout::for_architecture(architecture)?;
 
         let base_memory = process.create_memory()?;
+        // The stack band is placed against the memory the process really has
+        // (wave 6 task BAND): it is the one band mapped for every guest, and
+        // the band the layout prefers can hold a dump's memory or an image the
+        // host loader put there. Placed here, before anything is mapped over
+        // the base, so every user of this layout — the executor, the SEH
+        // chain's bounds, a caller mapping `layout.stack()` itself — names the
+        // same band.
+        let layout = layout
+            .with_stack_clear_of(|address| base_memory.is_mapped(address))
+            .context("placing the guest stack clear of the process's own memory")?;
         let cow_memory = CowMemory::new(base_memory);
 
         let mode = match architecture {
