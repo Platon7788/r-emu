@@ -1,0 +1,106 @@
+# The history of `rdex::facts`' item set (VectRE request R11, task R11).
+#
+# Read by `rdex/tests/facts_test.rs`, which folds the blocks below in order and
+# is red unless the result is exactly the set of paths `rdex/src/facts.rs`
+# re-exports, and the last block's number is `rdex::facts::FACTS_VERSION`.
+#
+# Grammar (anything else is red, with its line number):
+#   version <N> additive <note>     a block that only adds
+#   version <N> breaking: <why>     a block that removes (it may also add)
+#   + <path>                        added in this block
+#   - <path>                        removed in this block
+#   # ...                           a comment; blank lines are ignored
+# Versions start at 1 and go up by one. A block with no `+`/`-` line is red: a
+# new number with nothing changed is a bump VectRE would chase for nothing.
+# `<path>` is the `pub use` path without `crate::` (`pe_image::PeImage`), or
+# the external crate's full path (`remu64::memory::MemoryTrait`).
+#
+# To change the facade: edit `rdex/src/facts.rs`, append ONE new block here
+# listing exactly what moved, raise `FACTS_VERSION` to its number, and add a
+# row to `docs/VECTRE-HANDOFF.md` §6. Never edit a block that is already on
+# `main`: VectRE may have pinned its number.
+
+version 1 additive 2026-09-24 (task R11: VectRE's rdex imports on 65807ea, R2, R4, the typed doors)
+# PE image
++ limits::MAX_IMAGE_SIZE
++ pe_image::MappedHeaders
++ pe_image::PeImage
++ pe_image::PeLoadError
++ pe_image::mapped_headers
++ pe_inspect::PeInspect
+# Exports
++ pe_exports::PeExport
++ pe_exports::PeExportTarget
++ pe_exports::PeExportsError
++ pe_exports::read_pe_exports
++ pe_exports::read_pe_exports_from_memory
++ pe_exports::read_pe_exports_from_memory_typed
++ pe_exports::read_pe_exports_typed
+# Imports and delay imports (R2)
++ pe_imports::ImportName
++ pe_imports::ImportNote
++ pe_imports::PeImport
++ pe_imports::PeImportsError
++ pe_imports::read_pe_delay_imports
++ pe_imports::read_pe_delay_imports_from_memory
++ pe_imports::read_pe_delay_imports_from_memory_typed
++ pe_imports::read_pe_delay_imports_typed
++ pe_imports::read_pe_delay_imports_with_diagnostics
++ pe_imports::read_pe_imports
++ pe_imports::read_pe_imports_from_memory
++ pe_imports::read_pe_imports_from_memory_typed
++ pe_imports::read_pe_imports_from_memory_with_notes
++ pe_imports::read_pe_imports_from_memory_with_notes_typed
++ pe_imports::read_pe_imports_typed
++ pe_imports::read_pe_imports_with_diagnostics
++ pe_imports::read_pe_imports_with_notes
++ pe_imports::read_pe_imports_with_notes_typed
+# Exception directory
++ pe_exception::HandlerNames
++ pe_exception::PeExceptionError
++ pe_exception::PeRuntimeFunction
++ pe_exception::chain_parent
++ pe_exception::read_pe_exception_directory
++ pe_exception::read_pe_exception_directory_from_memory
++ pe_exception::read_pe_exception_directory_from_memory_typed
++ pe_exception::read_pe_exception_directory_typed
+# Seeds
++ pe_seeds::CxxFuncletKind
++ pe_seeds::EntryKind
++ pe_seeds::Seed
++ pe_seeds::cxx_seeds
++ pe_seeds::entry_points_with_diagnostics
++ pe_seeds::scope_seeds
++ pointer_tables::PointerTablesError
++ pointer_tables::PtrTable
++ pointer_tables::TableEnd
++ pointer_tables::TableShape
++ pointer_tables::pointer_tables_with_diagnostics
+# Minidump: loader, captured memory (R4), streams
++ minidump_loader::ExceptionRecord
++ minidump_loader::MinidumpLoader
++ minidump_memory::CapturedRegion
++ minidump_memory::ProtectionSource
++ minidump_streams::MiscInfo
+# Minidump: call stacks, the crash, hidden modules
++ call_stack::Frame
++ call_stack::FrameKind
++ call_stack::WalkStop
++ minidump_modules::CrashSummary
++ minidump_modules::HiddenEvidence
++ minidump_modules::HiddenModule
++ peb::LdrList
+# Process
++ process_trait::HandleEntry
++ process_trait::ModuleHit
++ process_trait::ModuleInfo
++ process_trait::ProcessArchitecture
++ process_trait::ProcessTrait
++ process_trait::VmMemory
+# Diagnostics
++ diagnostics::Diagnostics
++ diagnostics::Refusal
++ diagnostics::Severity
+# Memory (remu64's)
++ remu64::memory::MemoryTrait
++ remu64::memory::Permission

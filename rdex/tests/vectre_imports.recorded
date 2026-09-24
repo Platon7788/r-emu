@@ -1,0 +1,73 @@
+# Every rdex item VectRE's sources name, pinned so `rdex/tests/facts_test.rs`
+# can check each one is reachable through `rdex::facts` (VectRE request R11).
+#
+# source: D:\GitHub\Rust_Projects\VectRE, branch `stage-quality-hardening`,
+#   commit 65807ea (2026-09-23), working tree as found on 2026-09-24 (its only
+#   uncommitted rdex-facing edit adds `PeRuntimeFunction` to seeds.rs's import,
+#   already named by directories.rs); read with
+#   `grep -rn "rdex" --include=*.rs crates` over every `use rdex::…` line and
+#   block and every `rdex::…` path in code (not in comments).
+#
+# One line per (item, file): `<path> <file>`. Items only; an enum variant or a
+# method (`rdex::LdrList::InLoadOrder`, `PeImage::load`) is reached through
+# its type and is listed as the type. The two `remu64::` lines are the
+# remu64 types vect-image imports only to call rdex with (a `&dyn MemoryTrait`
+# for the memory readers, a `Permission` out of a dump's memory).
+#
+# This is VectRE's list, not rdex's: refresh it from VectRE's sources (with a
+# new `source:` line), never from `rdex/src/facts.rs`.
+
+rdex::pe_exception::PeRuntimeFunction crates/vect-image/src/directories.rs
+rdex::pe_exception::chain_parent crates/vect-image/src/directories.rs
+rdex::pe_exception::read_pe_exception_directory crates/vect-image/src/directories.rs
+rdex::pe_exception::read_pe_exception_directory_from_memory crates/vect-image/src/directories.rs
+rdex::pe_exports::PeExport crates/vect-image/src/directories.rs
+rdex::pe_exports::PeExportTarget crates/vect-image/src/directories.rs
+rdex::pe_exports::read_pe_exports crates/vect-image/src/directories.rs
+rdex::pe_image::PeImage crates/vect-image/src/directories.rs
+rdex::pe_imports::PeImport crates/vect-image/src/directories.rs
+rdex::pe_imports::read_pe_delay_imports crates/vect-image/src/directories.rs
+rdex::pe_imports::read_pe_imports crates/vect-image/src/directories.rs
+remu64::memory::MemoryTrait crates/vect-image/src/directories.rs
+rdex::pe_exports::PeExportTarget crates/vect-image/src/exports.rs
+rdex::pe_exports::read_pe_exports_from_memory crates/vect-image/src/exports.rs
+remu64::memory::MemoryTrait crates/vect-image/src/exports.rs
+rdex::pe_imports::ImportName crates/vect-image/src/imports.rs
+rdex::pe_imports::PeImport crates/vect-image/src/imports.rs
+rdex::minidump_loader::MinidumpLoader crates/vect-image/src/minidump.rs
+rdex::minidump_streams::MiscInfo crates/vect-image/src/minidump.rs
+rdex::process_trait::HandleEntry crates/vect-image/src/minidump.rs
+rdex::process_trait::ProcessArchitecture crates/vect-image/src/minidump.rs
+rdex::process_trait::ProcessTrait crates/vect-image/src/minidump.rs
+rdex::process_trait::VmMemory crates/vect-image/src/minidump.rs
+rdex::CrashSummary crates/vect-image/src/minidump.rs
+rdex::ExceptionRecord crates/vect-image/src/minidump.rs
+rdex::Frame crates/vect-image/src/minidump.rs
+rdex::HiddenModule crates/vect-image/src/minidump.rs
+rdex::HiddenEvidence crates/vect-image/src/minidump.rs
+rdex::LdrList crates/vect-image/src/minidump.rs
+rdex::pe_image::mapped_headers crates/vect-image/src/minidump.rs
+remu64::Permission crates/vect-image/src/minidump.rs
+remu64::memory::MemoryTrait crates/vect-image/src/minidump.rs
+rdex::pe_image::PeImage crates/vect-image/src/pe.rs
+rdex::pe_image::PeLoadError crates/vect-image/src/pe.rs
+rdex::limits::MAX_IMAGE_SIZE crates/vect-image/src/pe.rs
+rdex::diagnostics::Severity crates/vect-image/src/seeds.rs
+rdex::pe_exception::HandlerNames crates/vect-image/src/seeds.rs
+rdex::pe_exception::PeRuntimeFunction crates/vect-image/src/seeds.rs
+rdex::pe_image::PeImage crates/vect-image/src/seeds.rs
+rdex::pe_seeds::EntryKind crates/vect-image/src/seeds.rs
+rdex::pe_seeds::cxx_seeds crates/vect-image/src/seeds.rs
+rdex::pe_seeds::entry_points_with_diagnostics crates/vect-image/src/seeds.rs
+rdex::pe_seeds::scope_seeds crates/vect-image/src/seeds.rs
+rdex::pe_seeds::Seed crates/vect-image/src/seeds.rs
+rdex::pointer_tables::TableShape crates/vect-image/src/seeds.rs
+rdex::pointer_tables::pointer_tables_with_diagnostics crates/vect-image/src/seeds.rs
+rdex::Diagnostics crates/vect-image/src/seeds.rs
+rdex::pe_image::PeImage crates/vect-image/tests/fixture_test.rs
+rdex::pe_image::PeImage crates/vect-image/tests/link_test.rs
+rdex::pe_image::PeImage crates/vect-image/tests/minidump_test.rs
+rdex::CrashSummary crates/vect-ui/src/debug_pane.rs
+rdex::Frame crates/vect-ui/src/debug_pane.rs
+rdex::PeInspect crates/vect-ui/src/sample_probe.rs
+rdex::ExceptionRecord crates/vect-ui/src/worker.rs

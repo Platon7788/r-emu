@@ -103,6 +103,8 @@ pub mod function_map;
 // Wave 6 task 11b: exception handlers and scope tables (VectRE's
 // `read_pe_seh_targets`).
 pub mod pe_seh;
+// VectRE request R11: the versioned facade VectRE imports, re-exports only.
+pub mod facts;
 
 pub use address_space::{
     AddressSpaceLayout, Band, MAX_USER_ADDRESS_32, MAX_USER_ADDRESS_64, SHARED_USER_DATA_32,
