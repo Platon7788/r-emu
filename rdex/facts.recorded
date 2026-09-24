@@ -152,3 +152,6 @@ baseline: 9fc3aff772b9510f4e8c094bf393f11f58779d4e
 
 version 5 breaking: 2026-09-24 (wave 6 task H2-C) rdex::winapi::ExceptionState's pub fields vectored, landing, depth, last_unhandled and int3_is_no_op went private; the vectored list is read through vectored_handlers() and vectored_len(). No facade item is changed.
 baseline: 9a517392ace9edb0e38ca1fcae9efa7138b6db09
+
+version 6 breaking: 2026-09-24 (wave 6 task H2-D) rdex::winapi::object::CreateOutcome gains TableFull, HandleTable::open_named and HandleTable::duplicate return Result<Option<u64>, IssueRefusal> (duplicate takes close_source), and rdex::winapi::etw::EtwProviders::register returns Result<u64, RegisterRefusal>: the handle table and the ETW pool hold the limits measured on the host. No facade item is changed.
+baseline: e97cfe24a88fd6ca1bde00c3530431d8899dde62

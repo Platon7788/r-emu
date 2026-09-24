@@ -34,6 +34,7 @@
 //! | `EtwEventRegister(guid, cb, ctx, &h)` | `ERROR_SUCCESS` and a nonzero `h` | **untouched** |
 //! | `EtwEventRegister(NULL, …, &h)` | `ERROR_INVALID_PARAMETER` (87), `h` **untouched** | 87 |
 //! | `EtwEventRegister(guid, …, NULL)` | `ERROR_INVALID_PARAMETER` (87) | 87 |
+//! | `EtwEventRegister` with [`ETW_REGISTRATIONS_PER_PROCESS`] held (`tests/guest_limits_host_oracle.rs`, O-E) | `ERROR_OUTOFMEMORY` (14), `h` **written with 0** | 14 |
 //! | `EtwEventUnregister(live h)` | `ERROR_SUCCESS` | **untouched** |
 //! | `EtwEventUnregister(0)` / a dead `h` | `ERROR_INVALID_HANDLE` (6) | 6 |
 //! | `EtwEventEnabled(anything, anything)` | `FALSE` | **untouched** |
@@ -182,6 +183,56 @@ pub const ERROR_INVALID_PARAMETER: u32 = 87;
 /// returned instead and why that is the honest answer.
 pub const ERROR_WMI_INSTANCE_NOT_FOUND: u32 = 4201;
 
+/// `ERROR_OUTOFMEMORY`: what `EventRegister` **returns** — and sets as the
+/// last error — once the process holds [`ETW_REGISTRATIONS_PER_PROCESS`]
+/// registrations. Measured; see there.
+pub const ERROR_OUTOFMEMORY: u32 = 14;
+
+/// How many ETW provider registrations one process can hold: 2,047, as the
+/// host counts them.
+///
+/// Measured by `tests/guest_limits_host_oracle.rs` (O-E, three children of
+/// the test binary, 2026-09-24, Windows 10.0.26200 x64). Each child counts
+/// its own registrations the way the host lists them —
+/// `EnumerateTraceGuidsEx`, every provider GUID on the machine and each one's
+/// instances whose `Pid` is the child — then calls `EventRegister` until it
+/// fails:
+///
+/// | leg | held before | successes | held at the failure | status, last error |
+/// |---|---|---|---|---|
+/// | one GUID throughout | 18 | 2,029 | 2,047 | 14, 14 |
+/// | a new GUID each call | 18 | 2,029 | 2,047 | 14, 14 |
+/// | 100 of one GUID first, then another | 118 | 1,929 | 2,047 | 14, 14 |
+///
+/// So the limit is **per process, not per GUID**, and it is the same count
+/// every time: the next registration fails when the process holds 2,047.
+/// (The outside measurement the design started from saw 2,026 successes in
+/// a C program, the same pool with 21 already held.) One unregistration frees
+/// exactly one: the next `EventRegister` succeeds and the one after fails
+/// again. Whether the host's pool is 2,048 with one registration its own
+/// listing does not show cannot be told from outside, and makes no
+/// difference to a guest: what a guest sees is how many calls succeed.
+///
+/// On the failing call the host **writes zero** into the `REGHANDLE`
+/// out-parameter (a sentinel written first was overwritten with `0` in all
+/// three legs) — unlike the null-argument failures, which leave it alone.
+/// The design expected the opposite; the host overruled it.
+///
+/// Not in `crate::limits`: a Windows fact a guest can observe, not a
+/// ceiling on what a reader allocates.
+pub const ETW_REGISTRATIONS_PER_PROCESS: usize = 2047;
+
+/// How many registrations a guest's process is taken to hold before the
+/// guest makes its first: 18, what the oracle's child — a fresh process of
+/// the test binary, with only the DLLs it loads at start — holds (the table
+/// above), so a guest gets the 2,029 successes that process got.
+///
+/// A **declared divergence**: a dumped process held however many its DLLs
+/// had registered, and a minidump does not record that number, so no dump
+/// can say. A process that loaded more DLLs than a bare one holds more, and
+/// its guest code would see fewer successes than this gives it.
+pub const ETW_REGISTRATIONS_HELD_AT_START: usize = 18;
+
 /// Bytes of a `GUID`, which is what a `LPCGUID` parameter points at.
 pub const GUID_SIZE: u64 = 16;
 
@@ -200,13 +251,25 @@ pub const FIRST_REGISTRATION_HANDLE: u64 = 0x0000_00E7_0000_0001;
 /// that plainly is not one.
 pub const REGISTRATION_HANDLE_STRIDE: u64 = 0x10;
 
+/// Why [`EtwProviders::register`] made no registration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegisterRefusal {
+    /// The process holds [`ETW_REGISTRATIONS_PER_PROCESS`] registrations:
+    /// the host's [`ERROR_OUTOFMEMORY`].
+    PoolFull,
+    /// The handle numbering would wrap. Not a Windows answer — handles here
+    /// are never reused, so the run stops naming it; reaching it takes about
+    /// 2^60 registrations.
+    HandlesExhausted,
+}
+
 /// The provider registrations a guest currently holds.
 ///
 /// Kept out of guest memory, like the heap's bookkeeping and unlike the
 /// critical-section structures: `REGHANDLE` is opaque on Windows too — nothing
 /// documents a layout behind it — so there is no field a guest could read and
 /// no reason to invent one.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct EtwProviders {
     /// Live handle to the provider GUID it was registered with, as raw bytes.
     ///
@@ -218,24 +281,52 @@ pub struct EtwProviders {
     /// use-after-unregister is `ERROR_INVALID_HANDLE` rather than a silent hit
     /// on somebody else's registration.
     next: u64,
+    /// Registrations the process is taken to hold that are not the guest's;
+    /// see [`ETW_REGISTRATIONS_HELD_AT_START`].
+    held_at_start: usize,
+}
+
+impl Default for EtwProviders {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl EtwProviders {
-    /// An environment with no provider registered, which is where every run
-    /// starts.
+    /// An environment with no provider of the guest's registered, in a
+    /// process holding [`ETW_REGISTRATIONS_HELD_AT_START`] — which is where
+    /// every run starts.
     pub fn new() -> Self {
         Self {
             live: BTreeMap::new(),
             next: FIRST_REGISTRATION_HANDLE,
+            held_at_start: ETW_REGISTRATIONS_HELD_AT_START,
         }
     }
 
-    /// Record a registration and return the handle the guest will hold.
-    pub fn register(&mut self, provider: [u8; GUID_SIZE as usize]) -> u64 {
+    /// How many registrations the process holds, the guest's and the ones it
+    /// started with: the count [`ETW_REGISTRATIONS_PER_PROCESS`] is held
+    /// against.
+    pub fn held(&self) -> usize {
+        self.held_at_start + self.live.len()
+    }
+
+    /// Record a registration and return the handle the guest will hold, or
+    /// why there is none.
+    pub fn register(
+        &mut self,
+        provider: [u8; GUID_SIZE as usize],
+    ) -> std::result::Result<u64, RegisterRefusal> {
+        if self.held() >= ETW_REGISTRATIONS_PER_PROCESS {
+            return Err(RegisterRefusal::PoolFull);
+        }
         let handle = self.next;
-        self.next = self.next.wrapping_add(REGISTRATION_HANDLE_STRIDE);
+        self.next = self
+            .next
+            .checked_add(REGISTRATION_HANDLE_STRIDE)
+            .ok_or(RegisterRefusal::HandlesExhausted)?;
         self.live.insert(handle, provider);
-        handle
+        Ok(handle)
     }
 
     /// Forget a registration. `false` when the handle was never live, or was
@@ -291,7 +382,22 @@ pub fn event_register(call: &mut ApiCall<'_>) -> Result<u64> {
     let mut guid = [0u8; GUID_SIZE as usize];
     call.engine_ref().memory.read(provider, &mut guid)?;
 
-    let handle = call.state_mut().etw.register(guid);
+    let handle = match call.state_mut().etw.register(guid) {
+        Ok(handle) => handle,
+        Err(RegisterRefusal::PoolFull) => {
+            // Measured (O-E): the status is the return value, the last
+            // error is set to the same code, and the out-parameter is
+            // overwritten with zero.
+            call.engine().memory.write_u64(out, 0)?;
+            call.set_last_error(ERROR_OUTOFMEMORY)?;
+            return Ok(u64::from(ERROR_OUTOFMEMORY));
+        }
+        Err(RegisterRefusal::HandlesExhausted) => {
+            return Err(call.fail(format!(
+                "the REGHANDLE numbering is exhausted: this environment hands out registration handles from {FIRST_REGISTRATION_HANDLE:#x} in steps of {REGISTRATION_HANDLE_STRIDE:#x} and never reuses one, and the next would wrap past 2^64"
+            )));
+        }
+    };
     call.engine().memory.write_u64(out, handle)?;
     // No `set_last_error`: the host leaves it alone on the success path.
     Ok(u64::from(ERROR_SUCCESS))
@@ -429,11 +535,11 @@ mod tests {
     #[test]
     fn handles_are_monotonic_and_never_reused() {
         let mut providers = EtwProviders::new();
-        let first = providers.register([1; 16]);
-        let second = providers.register([2; 16]);
+        let first = providers.register([1; 16]).unwrap();
+        let second = providers.register([2; 16]).unwrap();
         assert_ne!(first, second);
         assert!(providers.unregister(first));
-        let third = providers.register([3; 16]);
+        let third = providers.register([3; 16]).unwrap();
         assert_ne!(
             third, first,
             "a freed handle must not come back: a guest that unregisters twice would then hit a \
@@ -450,7 +556,7 @@ mod tests {
         assert_ne!(FIRST_REGISTRATION_HANDLE & 0xffff_ffff, 0);
         assert_ne!(FIRST_REGISTRATION_HANDLE >> 32, 0);
         let mut providers = EtwProviders::new();
-        let handle = providers.register([0; 16]);
+        let handle = providers.register([0; 16]).unwrap();
         assert_eq!(handle, FIRST_REGISTRATION_HANDLE);
         assert_ne!(handle >> 32, 0);
     }
@@ -461,7 +567,7 @@ mod tests {
     fn a_registration_remembers_the_provider_it_was_made_for() {
         let mut providers = EtwProviders::new();
         let guid = [0xab; 16];
-        let handle = providers.register(guid);
+        let handle = providers.register(guid).unwrap();
         assert_eq!(providers.provider_of(handle), Some(guid));
         assert_eq!(providers.provider_of(handle ^ 1), None);
         assert!(providers.is_live(handle));
@@ -483,5 +589,41 @@ mod tests {
         assert_ne!(ERROR_INVALID_HANDLE, ERROR_WMI_INSTANCE_NOT_FOUND);
         assert_eq!(ERROR_INVALID_HANDLE, 6);
         assert_eq!(ERROR_WMI_INSTANCE_NOT_FOUND, 4201);
+    }
+
+    /// D2 (task H2-D): the pool holds [`ETW_REGISTRATIONS_PER_PROCESS`]
+    /// registrations counting the ones the process started with, the next
+    /// one is refused as the pool, one unregistration frees exactly one, and
+    /// the GUID does not matter — the limit is per process, measured.
+    #[test]
+    fn the_registration_pool_is_per_process_and_frees_one_for_one() {
+        let mut providers = EtwProviders::new();
+        let room = ETW_REGISTRATIONS_PER_PROCESS - ETW_REGISTRATIONS_HELD_AT_START;
+        assert_eq!(room, 2029, "the successes the oracle's child got");
+        let handles: Vec<u64> = (0..room)
+            .map(|i| providers.register([(i % 3) as u8; 16]).unwrap())
+            .collect();
+        assert_eq!(providers.held(), ETW_REGISTRATIONS_PER_PROCESS);
+        assert_eq!(
+            providers.register([9; 16]),
+            Err(RegisterRefusal::PoolFull),
+            "a new GUID does not get a pool of its own"
+        );
+        assert!(providers.unregister(handles[room / 2]));
+        assert!(providers.register([9; 16]).is_ok(), "one freed, one back");
+        assert_eq!(providers.register([9; 16]), Err(RegisterRefusal::PoolFull));
+    }
+
+    /// The numbering cannot wrap onto a live handle: the step past the last
+    /// is a named refusal, not `wrapping_add`.
+    #[test]
+    fn the_handle_numbering_refuses_to_wrap() {
+        let mut providers = EtwProviders::new();
+        providers.next = u64::MAX - REGISTRATION_HANDLE_STRIDE + 1;
+        assert_eq!(
+            providers.register([1; 16]),
+            Err(RegisterRefusal::HandlesExhausted)
+        );
+        assert_eq!(providers.live_count(), 0, "nothing was registered");
     }
 }

@@ -444,6 +444,212 @@ mod emulator {
         memory.read(LOG, &mut letters).unwrap();
         String::from_utf8(letters).unwrap()
     }
+
+    // --- calling one API ---------------------------------------------------
+
+    /// Call the emulated `name` with `args`, through its trampoline, as
+    /// compiled guest code would; its RAX.
+    pub fn call(executor: &mut FunctionExecutor<'_>, name: &str, args: &[u64]) -> u64 {
+        let target = trampoline(executor, name);
+        place(executor, CODE, |a| {
+            a.mov(rax, target)?;
+            a.jmp(rax)
+        });
+        executor
+            .execute_function(
+                CODE,
+                args.iter()
+                    .map(|&value| rdex::ArgumentType::Integer(value))
+                    .collect(),
+            )
+            .unwrap_or_else(|e| panic!("{name}{args:x?} ended the run: {e}"));
+        executor.get_return_value()
+    }
+
+    /// Call `name` with the last error cleared first; `(RAX, GetLastError)`.
+    pub fn call_with_error(
+        executor: &mut FunctionExecutor<'_>,
+        name: &str,
+        args: &[u64],
+    ) -> (u64, u64) {
+        call(executor, "SetLastError", &[0]);
+        let value = call(executor, name, args);
+        (value, call(executor, "GetLastError", &[]) & 0xffff_ffff)
+    }
+
+    pub fn write_wide(executor: &mut FunctionExecutor<'_>, at: u64, text: &str) {
+        let bytes: Vec<u8> = text
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        executor.vm_context.engine.memory.write(at, &bytes).unwrap();
+    }
+
+    pub fn read_u64(executor: &FunctionExecutor<'_>, at: u64) -> u64 {
+        executor.vm_context.engine.memory.read_u64(at).unwrap()
+    }
+
+    pub fn write_u64(executor: &mut FunctionExecutor<'_>, at: u64, value: u64) {
+        executor
+            .vm_context
+            .engine
+            .memory
+            .write(at, &value.to_le_bytes())
+            .unwrap();
+    }
+
+    // --- O-H ---------------------------------------------------------------
+
+    /// The current-process pseudo-handle.
+    const ME: u64 = u64::MAX;
+    const SAME_ACCESS: u64 = 2;
+    const CLOSE_SOURCE: u64 = 1;
+    const SYNCHRONIZE: u64 = 0x0010_0000;
+
+    /// The emulator's answer to O-H, the host probe's calls in the host
+    /// probe's order, on a table whose limit is `limit`; the same `O-H` line
+    /// the host child prints, plus `dupclose_target_live`.
+    pub fn o_h_line(limit: usize) -> String {
+        let mut executor = executor();
+        executor.windows_environment().unwrap().state_mut().objects =
+            rdex::winapi::object::HandleTable::with_table_limit(limit);
+        let name = DATA + 0x100;
+        let out = DATA + 0x200;
+        let flags = DATA + 0x208;
+        write_wide(&mut executor, name, "rdex-guest-limits-o-h");
+        let before = executor
+            .windows_environment()
+            .unwrap()
+            .state()
+            .objects
+            .live_handles();
+
+        let named = call(&mut executor, "CreateEventW", &[0, 1, 0, name]);
+        assert_ne!(named, 0, "the named event");
+        let mut successes = 1u64;
+        let mut last = 0;
+        let error = loop {
+            let (handle, error) = call_with_error(&mut executor, "CreateEventW", &[0, 0, 0, 0]);
+            if handle == 0 {
+                break error;
+            }
+            last = handle;
+            successes += 1;
+            assert!(successes <= limit as u64 + 1, "no limit at {limit}");
+        };
+        let full = executor
+            .windows_environment()
+            .unwrap()
+            .state()
+            .objects
+            .live_handles();
+
+        let (opened, open_error) =
+            call_with_error(&mut executor, "OpenEventW", &[SYNCHRONIZE, 0, name]);
+        write_u64(&mut executor, out, 0);
+        let (duplicated, duplicate_error) = call_with_error(
+            &mut executor,
+            "DuplicateHandle",
+            &[ME, named, ME, out, 0, 0, SAME_ACCESS],
+        );
+        let duplicate = read_u64(&executor, out);
+        let (unnamed_fail, unnamed_error) =
+            call_with_error(&mut executor, "CreateEventW", &[0, 0, 0, 0]);
+        let (named_fail, named_error) =
+            call_with_error(&mut executor, "CreateEventW", &[0, 1, 0, name]);
+
+        let closed = call(&mut executor, "CloseHandle", &[last]);
+        let refill = call(&mut executor, "CreateEventW", &[0, 0, 0, 0]);
+        let (over, over_error) = call_with_error(&mut executor, "CreateEventW", &[0, 0, 0, 0]);
+
+        write_u64(&mut executor, out, 0);
+        let (closing, closing_error) = call_with_error(
+            &mut executor,
+            "DuplicateHandle",
+            &[ME, refill, ME, out, 0, 0, SAME_ACCESS | CLOSE_SOURCE],
+        );
+        let target = read_u64(&executor, out);
+        let source_alive = call(&mut executor, "GetHandleInformation", &[refill, flags]);
+        let target_live = call(&mut executor, "GetHandleInformation", &[target, flags]);
+
+        format!(
+            "O-H before={before} successes={successes} error={error} full_count={full} open_null={} open_error={open_error} dup_ret={duplicated} dup_error={duplicate_error} dup_out_null={} create_null={} create_error={unnamed_error} named_null={} named_error={named_error} close={closed} refill_null={} over_null={} over_error={over_error} dupclose_ret={closing} dupclose_error={closing_error} dupclose_source_alive={source_alive} dupclose_same_value={} dupclose_target_live={target_live}",
+            u8::from(opened == 0),
+            u8::from(duplicate == 0),
+            u8::from(unnamed_fail == 0),
+            u8::from(named_fail == 0),
+            u8::from(refill == 0),
+            u8::from(over == 0),
+            u8::from(target == refill),
+        )
+    }
+
+    // --- O-E ---------------------------------------------------------------
+
+    const SENTINEL: u64 = 0x5EE1_5EE1_5EE1_5EE1;
+
+    /// A provider GUID for call `n`, written at `DATA + 0x300`.
+    fn guid_at(executor: &mut FunctionExecutor<'_>, n: u32) -> u64 {
+        let at = DATA + 0x300;
+        let mut bytes = [0u8; 16];
+        bytes[..4].copy_from_slice(&(0x6d6f_c0de ^ n).to_le_bytes());
+        bytes[4..8].copy_from_slice(&[0x32, 0x48, 0xd2, 0x0c]);
+        bytes[8..].copy_from_slice(&[0x9a, 0x51, 0x07, 0xe3, 0x11, 0x2b, 0x44, n as u8]);
+        executor.vm_context.engine.memory.write(at, &bytes).unwrap();
+        at
+    }
+
+    /// `EventRegister` for GUID `n`, the out-parameter holding
+    /// [`SENTINEL`] first: `(status, GetLastError, out)`.
+    fn register(executor: &mut FunctionExecutor<'_>, n: u32) -> (u64, u64, u64) {
+        let out = DATA + 0x400;
+        write_u64(executor, out, SENTINEL);
+        let guid = guid_at(executor, n);
+        let (status, error) = call_with_error(executor, "EventRegister", &[guid, 0, 0, out]);
+        (status & 0xffff_ffff, error, read_u64(executor, out))
+    }
+
+    /// The emulator's answer to one O-E leg: the line the host child prints,
+    /// with `held_before`/`held_full` as the environment counts them.
+    pub fn o_e_line(leg: &str) -> String {
+        let mut executor = executor();
+        let held = |executor: &mut FunctionExecutor<'_>| {
+            executor.windows_environment().unwrap().state().etw.held()
+        };
+        let mut pre = 0;
+        if leg == "c" {
+            for _ in 0..100 {
+                assert_eq!(register(&mut executor, 7).0, 0);
+                pre += 1;
+            }
+        }
+        let held_before = held(&mut executor);
+        let mut handles = Vec::new();
+        let (status, last_error, out) = loop {
+            let n = match leg {
+                "b" => 1000 + handles.len() as u32,
+                _ => 1,
+            };
+            let (status, error, out) = register(&mut executor, n);
+            if status != 0 {
+                break (status, error, out);
+            }
+            handles.push(out);
+            assert!(handles.len() < 100_000, "no limit");
+        };
+        let held_full = held(&mut executor);
+        let freed = *handles.last().expect("at least one registration");
+        let unregistered = call(&mut executor, "EventUnregister", &[freed]) & 0xffff_ffff;
+        let (again_status, _, _) = register(&mut executor, 1);
+        let (over_status, _, over) = register(&mut executor, 2);
+        format!(
+            "O-E {leg} held_before={held_before} held_full={held_full} pre={pre} successes={} status={status} last_error={last_error} out_after_failure={out:#x} out_untouched={} unregister={unregistered} again_status={again_status} over_status={over_status} over_out_untouched={}",
+            handles.len(),
+            u8::from(out == SENTINEL),
+            u8::from(over == SENTINEL),
+        )
+    }
 }
 
 // ===========================================================================
@@ -744,9 +950,693 @@ fn a_fault_under_a_million_handlers_reads_only_the_handlers_it_calls() {
 // O-H: the process handle table (H2-D)
 // ===========================================================================
 
+/// O-H: the host's handle table, filled in a child.
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod o_h_host {
+    use std::ffi::c_void;
+
+    type Handle = *mut c_void;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> Handle;
+        fn GetProcessHandleCount(process: Handle, count: *mut u32) -> i32;
+        fn CreateEventW(
+            attributes: *const c_void,
+            manual: i32,
+            initial: i32,
+            name: *const u16,
+        ) -> Handle;
+        fn OpenEventW(access: u32, inherit: i32, name: *const u16) -> Handle;
+        fn DuplicateHandle(
+            source_process: Handle,
+            source: Handle,
+            target_process: Handle,
+            target: *mut Handle,
+            access: u32,
+            inherit: i32,
+            options: u32,
+        ) -> i32;
+        fn GetHandleInformation(handle: Handle, flags: *mut u32) -> i32;
+        fn CloseHandle(handle: Handle) -> i32;
+        fn GetLastError() -> u32;
+        fn SetLastError(code: u32);
+    }
+
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const DUPLICATE_CLOSE_SOURCE: u32 = 1;
+    const DUPLICATE_SAME_ACCESS: u32 = 2;
+    /// Far past any limit the host was measured to have; a loop that
+    /// reaches it says there was none.
+    const CEILING: u64 = 0x0120_0000;
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// Fill the table with unnamed events, then ask what the full table
+    /// answers; prints one `O-H` line.
+    pub fn probe() {
+        let name = wide(&format!("rdex-guest-limits-o-h-{}", std::process::id()));
+        // SAFETY: host calls on this process's own handles; every pointer
+        // is to a local that outlives the call.
+        unsafe {
+            let me = GetCurrentProcess();
+            let mut before = 0u32;
+            assert_ne!(GetProcessHandleCount(me, &mut before), 0);
+            let named = CreateEventW(std::ptr::null(), 1, 0, name.as_ptr());
+            assert!(!named.is_null(), "the named event");
+            let mut successes: u64 = 1;
+            let mut last: Handle = std::ptr::null_mut();
+            let error = loop {
+                SetLastError(0);
+                let handle = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
+                if handle.is_null() {
+                    break GetLastError();
+                }
+                last = handle;
+                successes += 1;
+                if successes >= CEILING {
+                    break 0;
+                }
+            };
+            let mut full = 0u32;
+            GetProcessHandleCount(me, &mut full);
+
+            // What the full table answers to the other handle-creating calls.
+            SetLastError(0);
+            let opened = OpenEventW(SYNCHRONIZE, 0, name.as_ptr());
+            let open_error = GetLastError();
+            SetLastError(0);
+            let mut duplicate: Handle = std::ptr::null_mut();
+            let duplicated =
+                DuplicateHandle(me, named, me, &mut duplicate, 0, 0, DUPLICATE_SAME_ACCESS);
+            let duplicate_error = GetLastError();
+            SetLastError(0);
+            let unnamed_fail = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
+            let unnamed_error = GetLastError();
+            SetLastError(0);
+            let named_fail = CreateEventW(std::ptr::null(), 1, 0, name.as_ptr());
+            let named_error = GetLastError();
+
+            // One close frees exactly one slot.
+            let closed = CloseHandle(last);
+            let refill = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
+            SetLastError(0);
+            let over = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
+            let over_error = GetLastError();
+
+            // DUPLICATE_CLOSE_SOURCE on a full table: is the source closed
+            // although the duplicate failed?
+            SetLastError(0);
+            let mut target: Handle = std::ptr::null_mut();
+            let closing = DuplicateHandle(
+                me,
+                refill,
+                me,
+                &mut target,
+                0,
+                0,
+                DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE,
+            );
+            let closing_error = GetLastError();
+            let mut flags = 0u32;
+            let source_alive = GetHandleInformation(refill, &mut flags);
+
+            println!(
+                "O-H before={before} successes={successes} error={error} full_count={full} open_null={} open_error={open_error} dup_ret={duplicated} dup_error={duplicate_error} dup_out_null={} create_null={} create_error={unnamed_error} named_null={} named_error={named_error} close={closed} refill_null={} over_null={} over_error={over_error} dupclose_ret={closing} dupclose_error={closing_error} dupclose_source_alive={source_alive} dupclose_same_value={}",
+                u8::from(opened.is_null()),
+                u8::from(duplicate.is_null()),
+                u8::from(unnamed_fail.is_null()),
+                u8::from(named_fail.is_null()),
+                u8::from(refill.is_null()),
+                u8::from(over.is_null()),
+                u8::from(target == refill),
+            );
+        }
+    }
+}
+/// The keys the emulator's O-H line must share with the host's: every
+/// answer a guest sees, and not the counts, which differ by design (the
+/// emulator's table starts empty and is held to a small limit here).
+const O_H_SHARED_KEYS: &[&str] = &[
+    "error",
+    "open_null",
+    "open_error",
+    "dup_ret",
+    "dup_error",
+    "dup_out_null",
+    "create_null",
+    "create_error",
+    "named_null",
+    "named_error",
+    "close",
+    "refill_null",
+    "over_null",
+    "over_error",
+    "dupclose_ret",
+    "dupclose_error",
+];
+
+/// D1: the limit the emulator leg is held to. Small, so the shape is
+/// reached in a few dozen calls; the default is checked at full size by
+/// `the_default_table_holds_the_hosts_limit`.
+const O_H_EMULATOR_LIMIT: usize = 24;
+
+/// A field of an `O-H`/`O-E` line, as text.
+fn field_of(line: &str, key: &str) -> String {
+    line.split_whitespace()
+        .find_map(|word| word.strip_prefix(&format!("{key}=")))
+        .unwrap_or_else(|| panic!("no `{key}=` in {line}"))
+        .to_string()
+}
+
+/// A field of an `O-H`/`O-E` line, as a number (decimal, or hex with `0x`).
+fn number_of(line: &str, key: &str) -> u64 {
+    let text = field_of(line, key);
+    match text.strip_prefix("0x") {
+        Some(hex) => u64::from_str_radix(hex, 16),
+        None => text.parse(),
+    }
+    .unwrap_or_else(|e| panic!("`{key}={text}` is not a number: {e}"))
+}
+
+/// The line starting `tag` in a child's output.
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn line_of(out: &str, tag: &str) -> String {
+    out.lines()
+        .find_map(|line| line.find(tag).map(|at| &line[at..]))
+        .unwrap_or_else(|| panic!("the child printed no `{tag}` line:\n{out}"))
+        .to_string()
+}
+
+/// O-H and D1: the emulator's full table answers what the host's does, call
+/// for call; the host's own table holds `PROCESS_HANDLE_TABLE_ENTRIES`
+/// live handles, counting the ones open before the probe.
+#[test]
+fn o_h_the_handle_table_limit_is_the_hosts() {
+    use rdex::winapi::object::ERROR_NO_SYSTEM_RESOURCES;
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        if probe::role().as_deref() == Some("o-h") {
+            o_h_host::probe();
+            return;
+        }
+    }
+    let emulated = emulator::o_h_line(O_H_EMULATOR_LIMIT);
+    eprintln!("emulator: {emulated}");
+    assert_eq!(number_of(&emulated, "before"), 0);
+    assert_eq!(
+        number_of(&emulated, "successes"),
+        O_H_EMULATOR_LIMIT as u64,
+        "the emulator's table did not fill at its limit"
+    );
+    assert_eq!(
+        number_of(&emulated, "full_count"),
+        O_H_EMULATOR_LIMIT as u64
+    );
+    assert_eq!(
+        number_of(&emulated, "error"),
+        u64::from(ERROR_NO_SYSTEM_RESOURCES)
+    );
+    // The declared divergence: the host hands the closed source's value to
+    // the duplicate; this table never reuses a value, so the source reads
+    // closed and the duplicate is a new, live value.
+    assert_eq!(number_of(&emulated, "dupclose_source_alive"), 0);
+    assert_eq!(number_of(&emulated, "dupclose_same_value"), 0);
+    assert_eq!(number_of(&emulated, "dupclose_target_live"), 1);
+
+    if host_leg_skips() {
+        return;
+    }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        use rdex::winapi::object::PROCESS_HANDLE_TABLE_ENTRIES;
+        let out = probe::run(
+            "o_h_the_handle_table_limit_is_the_hosts",
+            "o-h",
+            std::time::Duration::from_secs(300),
+        );
+        let line = line_of(&out, "O-H ");
+        eprintln!("host: {line}");
+        let before = number_of(&line, "before");
+        let successes = number_of(&line, "successes");
+        assert_eq!(
+            before + successes,
+            PROCESS_HANDLE_TABLE_ENTRIES as u64,
+            "this host's table held {before} + {successes} handles at the limit, not PROCESS_HANDLE_TABLE_ENTRIES"
+        );
+        assert_eq!(
+            number_of(&line, "full_count"),
+            PROCESS_HANDLE_TABLE_ENTRIES as u64,
+            "GetProcessHandleCount at the full table"
+        );
+        for key in O_H_SHARED_KEYS {
+            assert_eq!(
+                field_of(&emulated, key),
+                field_of(&line, key),
+                "`{key}`: the emulator's full table answers differently from this host's\n  emulator: {emulated}\n  host: {line}"
+            );
+        }
+        assert_eq!(
+            number_of(&line, "dupclose_same_value"),
+            1,
+            "the host no longer hands the closed source's value to the duplicate; the divergence this table declares may be gone"
+        );
+    }
+}
+
+/// D1 and D3: the default table is the host's, at full size — exactly
+/// `PROCESS_HANDLE_TABLE_ENTRIES` unnamed events, then `TableFull`; one
+/// close, one more, full again — and its bytes per live handle at that size.
+#[test]
+fn the_default_table_holds_the_hosts_limit() {
+    use rdex::winapi::object::{CreateOutcome, HandleTable, PROCESS_HANDLE_TABLE_ENTRIES};
+    let before = counting::live();
+    let mut table = HandleTable::new();
+    let mut last = 0;
+    let mut created = 0usize;
+    loop {
+        match table.create_event(false, false, None) {
+            CreateOutcome::Created(handle) => {
+                last = handle;
+                created += 1;
+                assert!(created <= PROCESS_HANDLE_TABLE_ENTRIES, "no limit");
+            }
+            CreateOutcome::TableFull => break,
+            other => panic!("{other:?} before the table was full"),
+        }
+    }
+    let per = (counting::live() - before) as f64 / created as f64;
+    eprintln!(
+        "D3: {per:.1} host bytes per live handle at the full default table ({created} unnamed events)"
+    );
+    assert_eq!(created, PROCESS_HANDLE_TABLE_ENTRIES);
+    assert!(
+        per <= D3_CEILING,
+        "{per:.1} host bytes per live handle at the full table, above the {D3_CEILING} the slab decision was made against"
+    );
+    table.close(last);
+    assert!(matches!(
+        table.create_event(false, false, None),
+        CreateOutcome::Created(_)
+    ));
+    assert_eq!(
+        table.create_event(false, false, None),
+        CreateOutcome::TableFull
+    );
+}
+
 // ===========================================================================
 // O-E: the ETW registration pool (H2-D)
 // ===========================================================================
+
+/// O-E: the host's ETW registrations, in children.
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod o_e_host {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn EventRegister(
+            provider: *const Guid,
+            callback: *const c_void,
+            context: *const c_void,
+            handle: *mut u64,
+        ) -> u32;
+        fn EventUnregister(handle: u64) -> u32;
+        fn EnumerateTraceGuidsEx(
+            class: u32,
+            input: *const c_void,
+            input_size: u32,
+            output: *mut c_void,
+            output_size: u32,
+            returned: *mut u32,
+        ) -> u32;
+    }
+
+    const TRACE_GUID_QUERY_LIST: u32 = 0;
+    const TRACE_GUID_QUERY_INFO: u32 = 1;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+
+    /// One `EnumerateTraceGuidsEx` query into a buffer grown until it fits;
+    /// `None` when the host refuses it otherwise.
+    fn query(class: u32, input: Option<&Guid>) -> Option<Vec<u8>> {
+        let mut buffer = vec![0u8; 4096];
+        loop {
+            let mut returned = 0u32;
+            let (input_at, input_size) = match input {
+                Some(guid) => ((guid as *const Guid).cast::<c_void>(), 16),
+                None => (std::ptr::null(), 0),
+            };
+            // SAFETY: the buffer is live and its length is what is passed.
+            let status = unsafe {
+                EnumerateTraceGuidsEx(
+                    class,
+                    input_at,
+                    input_size,
+                    buffer.as_mut_ptr().cast(),
+                    buffer.len() as u32,
+                    &mut returned,
+                )
+            };
+            match status {
+                0 => {
+                    buffer.truncate(returned as usize);
+                    return Some(buffer);
+                }
+                ERROR_INSUFFICIENT_BUFFER => {
+                    buffer = vec![0u8; (returned as usize).max(buffer.len() * 2)];
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    /// How many ETW provider registrations this process holds, counted by
+    /// the host: every registered provider GUID on the machine
+    /// (`TraceGuidQueryList`), and for each its instances
+    /// (`TraceGuidQueryInfo`, one `TRACE_PROVIDER_INSTANCE_INFO` per
+    /// registration) whose `Pid` is this process.
+    fn registrations_of_this_process() -> u64 {
+        let me = std::process::id();
+        let list = query(TRACE_GUID_QUERY_LIST, None).expect("the provider list");
+        let mut count = 0u64;
+        for raw in list.as_chunks::<16>().0 {
+            let guid = Guid {
+                data1: u32::from_le_bytes(raw[0..4].try_into().unwrap()),
+                data2: u16::from_le_bytes(raw[4..6].try_into().unwrap()),
+                data3: u16::from_le_bytes(raw[6..8].try_into().unwrap()),
+                data4: raw[8..16].try_into().unwrap(),
+            };
+            let Some(info) = query(TRACE_GUID_QUERY_INFO, Some(&guid)) else {
+                continue;
+            };
+            let instances = u32::from_le_bytes(info[0..4].try_into().unwrap());
+            let mut at = 8usize;
+            for _ in 0..instances {
+                let next = u32::from_le_bytes(info[at..at + 4].try_into().unwrap()) as usize;
+                let pid = u32::from_le_bytes(info[at + 8..at + 12].try_into().unwrap());
+                if pid == me {
+                    count += 1;
+                }
+                if next == 0 {
+                    break;
+                }
+                at += next;
+            }
+        }
+        count
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetLastError() -> u32;
+        fn SetLastError(code: u32);
+    }
+
+    /// Far past the limit measured outside (2,026); a loop that reaches it
+    /// says there was none.
+    const CEILING: u64 = 100_000;
+    /// What the out-parameter holds before a call, so a failure that writes
+    /// it is seen.
+    const SENTINEL: u64 = 0x5EE1_5EE1_5EE1_5EE1;
+
+    fn guid(n: u32) -> Guid {
+        Guid {
+            data1: 0x6d6f_c0de ^ n,
+            data2: 0x4832,
+            data3: 0x0cd2,
+            data4: [0x9a, 0x51, 0x07, 0xe3, 0x11, 0x2b, 0x44, (n & 0xff) as u8],
+        }
+    }
+
+    struct Filled {
+        successes: u64,
+        status: u32,
+        last_error: u32,
+        out: u64,
+        handles: Vec<u64>,
+    }
+
+    /// Register until one fails; `next` gives each call's GUID.
+    fn fill(mut next: impl FnMut(u64) -> Guid) -> Filled {
+        let mut handles = Vec::new();
+        loop {
+            let provider = next(handles.len() as u64);
+            let mut out = SENTINEL;
+            // SAFETY: a local GUID and out-parameter that outlive the call.
+            let status = unsafe {
+                SetLastError(0);
+                EventRegister(&provider, std::ptr::null(), std::ptr::null(), &mut out)
+            };
+            if status != 0 {
+                // SAFETY: a host call with no arguments.
+                let last_error = unsafe { GetLastError() };
+                return Filled {
+                    successes: handles.len() as u64,
+                    status,
+                    last_error,
+                    out,
+                    handles,
+                };
+            }
+            handles.push(out);
+            if handles.len() as u64 >= CEILING {
+                return Filled {
+                    successes: handles.len() as u64,
+                    status: 0,
+                    last_error: 0,
+                    out,
+                    handles,
+                };
+            }
+        }
+    }
+
+    /// One leg, printing `O-E <leg> ...`. `pre` registrations of one GUID
+    /// are made first; then `next` fills.
+    pub fn probe(leg: &str) {
+        let mut pre = Vec::new();
+        if leg == "c" {
+            for _ in 0..100 {
+                let mut out = 0u64;
+                // SAFETY: as in `fill`.
+                let status = unsafe {
+                    EventRegister(&guid(7), std::ptr::null(), std::ptr::null(), &mut out)
+                };
+                assert_eq!(status, 0);
+                pre.push(out);
+            }
+        }
+        let held_before = registrations_of_this_process();
+        let filled = match leg {
+            "a" | "c" => fill(|_| guid(1)),
+            "b" => fill(|n| guid(1000 + n as u32)),
+            other => panic!("no leg {other}"),
+        };
+        let held_full = registrations_of_this_process();
+        // Unregister one, then register again: does one free slot come back?
+        let freed = filled.handles.last().copied().unwrap_or(0);
+        // SAFETY: a handle this process registered.
+        let unregistered = unsafe { EventUnregister(freed) };
+        let mut again = SENTINEL;
+        // SAFETY: as in `fill`.
+        let again_status =
+            unsafe { EventRegister(&guid(1), std::ptr::null(), std::ptr::null(), &mut again) };
+        let mut over = SENTINEL;
+        // SAFETY: as in `fill`.
+        let over_status =
+            unsafe { EventRegister(&guid(2), std::ptr::null(), std::ptr::null(), &mut over) };
+        println!(
+            "O-E {leg} held_before={held_before} held_full={held_full} pre={} successes={} status={} last_error={} out_after_failure={:#x} out_untouched={} unregister={unregistered} again_status={again_status} over_status={over_status} over_out_untouched={}",
+            pre.len(),
+            filled.successes,
+            filled.status,
+            filled.last_error,
+            filled.out,
+            u8::from(filled.out == SENTINEL),
+            u8::from(over == SENTINEL),
+        );
+    }
+}
+
+/// O-E and D2: the emulator's pool answers what the host's does, leg for
+/// leg; the host's limit is per process and is
+/// `ETW_REGISTRATIONS_PER_PROCESS` registrations as it counts them.
+#[test]
+fn o_e_the_etw_registration_limit_is_the_hosts() {
+    use rdex::winapi::etw::{
+        ERROR_OUTOFMEMORY, ETW_REGISTRATIONS_HELD_AT_START, ETW_REGISTRATIONS_PER_PROCESS,
+    };
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        if let Some(role) = probe::role()
+            && let Some(leg) = role.strip_prefix("o-e-")
+        {
+            o_e_host::probe(leg);
+            return;
+        }
+    }
+    let mut emulated = Vec::new();
+    for (leg, pre) in [("a", 0), ("b", 0), ("c", 100)] {
+        let line = emulator::o_e_line(leg);
+        eprintln!("emulator: {line}");
+        assert_eq!(
+            number_of(&line, "held_before"),
+            (ETW_REGISTRATIONS_HELD_AT_START + pre) as u64
+        );
+        assert_eq!(
+            number_of(&line, "held_full"),
+            ETW_REGISTRATIONS_PER_PROCESS as u64
+        );
+        assert_eq!(number_of(&line, "status"), u64::from(ERROR_OUTOFMEMORY));
+        assert_eq!(number_of(&line, "last_error"), u64::from(ERROR_OUTOFMEMORY));
+        assert_eq!(number_of(&line, "out_after_failure"), 0);
+        emulated.push(line);
+    }
+
+    if host_leg_skips() {
+        return;
+    }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        for (leg, emulated) in ["a", "b", "c"].into_iter().zip(&emulated) {
+            let out = probe::run(
+                "o_e_the_etw_registration_limit_is_the_hosts",
+                &format!("o-e-{leg}"),
+                std::time::Duration::from_secs(120),
+            );
+            let line = line_of(&out, "O-E ");
+            eprintln!("host: {line}");
+            assert_eq!(
+                number_of(&line, "held_full"),
+                ETW_REGISTRATIONS_PER_PROCESS as u64,
+                "leg {leg}: this host's process held a different count when EventRegister failed"
+            );
+            for key in [
+                "held_before",
+                "held_full",
+                "pre",
+                "successes",
+                "status",
+                "last_error",
+                "out_after_failure",
+                "out_untouched",
+                "unregister",
+                "again_status",
+                "over_status",
+                "over_out_untouched",
+            ] {
+                assert_eq!(
+                    field_of(emulated, key),
+                    field_of(&line, key),
+                    "leg {leg}, `{key}`: the emulator's pool answers differently from this host's (held_before is ETW_REGISTRATIONS_HELD_AT_START, this binary's own baseline)\n  emulator: {emulated}\n  host: {line}"
+                );
+            }
+        }
+    }
+}
+
+// ===========================================================================
+// D3: host bytes per live handle (H2-D)
+// ===========================================================================
+
+/// Counts the bytes this **thread** holds, so a measurement is not moved by
+/// the tests running beside it.
+mod counting {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    pub struct Counting;
+
+    thread_local! {
+        static LIVE: Cell<isize> = const { Cell::new(0) };
+    }
+
+    fn add(delta: isize) {
+        let _ = LIVE.try_with(|live| live.set(live.get() + delta));
+    }
+
+    /// Bytes allocated and not freed by this thread so far.
+    pub fn live() -> isize {
+        LIVE.with(Cell::get)
+    }
+
+    // SAFETY: every call is forwarded to `System` unchanged; the counter
+    // only observes the sizes, in a const-initialised thread local that
+    // allocates nothing itself.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            // SAFETY: forwarded as received.
+            let p = unsafe { System.alloc(layout) };
+            if !p.is_null() {
+                add(layout.size() as isize);
+            }
+            p
+        }
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            // SAFETY: forwarded as received.
+            let p = unsafe { System.alloc_zeroed(layout) };
+            if !p.is_null() {
+                add(layout.size() as isize);
+            }
+            p
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            // SAFETY: forwarded as received.
+            unsafe { System.dealloc(ptr, layout) };
+            add(-(layout.size() as isize));
+        }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            // SAFETY: forwarded as received.
+            let p = unsafe { System.realloc(ptr, layout, new_size) };
+            if !p.is_null() {
+                add(new_size as isize - layout.size() as isize);
+            }
+            p
+        }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: counting::Counting = counting::Counting;
+
+/// D3: the most host bytes one live handle may cost — the design's
+/// threshold for moving to slabs (task-h2-design.md §4). The two trees the
+/// slabs replaced measured 148.6.
+const D3_CEILING: f64 = 64.0;
+
+/// D3: what one live handle costs the host, for a million unnamed events,
+/// counted by this thread's allocator.
+#[test]
+fn d3_bytes_per_live_handle() {
+    use rdex::winapi::object::{CreateOutcome, HandleTable};
+    let n = 1_000_000;
+    let before = counting::live();
+    let mut table = HandleTable::new();
+    for _ in 0..n {
+        assert!(matches!(
+            table.create_event(false, false, None),
+            CreateOutcome::Created(_)
+        ));
+    }
+    let per = (counting::live() - before) as f64 / n as f64;
+    eprintln!("D3: {per:.1} host bytes per live handle, {n} unnamed events");
+    assert!(
+        per <= D3_CEILING,
+        "{per:.1} host bytes per live handle, above {D3_CEILING}"
+    );
+}
 
 // ===========================================================================
 // O-C: the commit limit (H2-B adds this section)

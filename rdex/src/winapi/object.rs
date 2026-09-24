@@ -74,6 +74,17 @@
 //! `ERROR_INVALID_HANDLE` it deserves. It also makes the three-way distinction
 //! below possible at all.
 //!
+//! That is a **declared divergence** from Windows (the owner's decision on
+//! task H2, 2026-09-22, and a row in `docs/VECTRE-HANDOFF.md`): the values a
+//! guest is handed differ from the ones the host would hand it. The **limit**
+//! a guest sees does not. The table holds at most
+//! [`PROCESS_HANDLE_TABLE_ENTRIES`] live handles, counted as the host counts
+//! them, and past that every call that would create a handle answers what the
+//! host answers, [`ERROR_NO_SYSTEM_RESOURCES`] — measured, call by call, in
+//! `tests/guest_limits_host_oracle.rs`. Running out of *values* is a
+//! different thing, [`CreateOutcome::Exhausted`], which only a guest that
+//! makes about a billion handles can reach, and it stops the run by name.
+//!
 //! [`HandleStatus`] is that distinction, and each arm gets a different answer:
 //!
 //! * **Live** — the handle names an object. Do the thing.
@@ -283,6 +294,40 @@ pub const OBJECT_HANDLE_STRIDE: u64 = 4;
 /// that names itself rather than a wrap back onto a live handle.
 pub const LAST_OBJECT_HANDLE: u64 = 0xFFFF_FFFC;
 
+/// How many handles a process's handle table holds at once: `0xFF0000`,
+/// 16,711,680 — the limit a guest sees, copied from the host.
+///
+/// Measured by `tests/guest_limits_host_oracle.rs` (O-H, a child of the
+/// test binary, 2026-09-24, Windows 10.0.26200 x64): 76 handles open, then
+/// 16,711,604 `CreateEventW` successes, then `NULL` with
+/// [`ERROR_NO_SYSTEM_RESOURCES`] — `76 + 16,711,604 = 0xFF0000`, and
+/// `GetProcessHandleCount` at the full table reads `0xFF0000` too. The
+/// outside measurement the design started from found the same sum at x64
+/// (59 open) and x86 (78 open). So the table copies the **invariant**, not
+/// a success count: it counts the handles **live** in it — its own and the
+/// ones seeded from a dump's handle stream — and every call that would
+/// create one more fails once that count is this constant.
+///
+/// What a full table answers, per call (the same probe): `CreateEventW`,
+/// named or not, `OpenEventW` and `DuplicateHandle` all fail with 1450;
+/// closing one handle frees exactly one slot; and a `DuplicateHandle` with
+/// `DUPLICATE_CLOSE_SOURCE` **succeeds**, because the source is closed
+/// before the duplicate is made. A guest lifted without a dump's handle
+/// stream starts with none of the dozens a real process holds, so it gets
+/// that many more creates than the host would give it; with the stream, the
+/// count matches.
+///
+/// Not in `crate::limits`: this is a Windows fact a guest can observe, not
+/// a ceiling on what a reader allocates. Host memory is the budget's
+/// business (task H2-E); at this many live handles the table holds about
+/// 16.7 million slots of the size `tests/guest_limits_host_oracle.rs`
+/// measures (D3).
+pub const PROCESS_HANDLE_TABLE_ENTRIES: usize = 0x00FF_0000;
+
+/// `ERROR_NO_SYSTEM_RESOURCES`: what every handle-creating call answers once
+/// the table holds [`PROCESS_HANDLE_TABLE_ENTRIES`] live handles, measured.
+pub const ERROR_NO_SYSTEM_RESOURCES: u32 = 1450;
+
 /// `INVALID_HANDLE_VALUE`, which is `-1` and **not** what a failing
 /// `CreateEventW` returns — that is `NULL`. Both are here because the whole
 /// point of the numbering above is that a guest can tell the two apart.
@@ -477,28 +522,34 @@ impl ObjectState {
     }
 }
 
-/// One object, and how many handles name it.
+/// One object, and how many handles name it. Its name, if it has one, is
+/// kept beside it in [`HandleTable`]'s `object_names`, so an unnamed object
+/// — the common one — carries no room for a name.
 #[derive(Debug, Clone)]
 struct KernelObject {
     state: ObjectState,
-    /// The name it was created under, if any — kept so a failure can say which
-    /// object it was, and so [`HandleTable::forget_name`] can take it out of
-    /// the namespace when the last handle goes.
-    name: Option<String>,
     /// How many live handles name this object. The object dies at zero, which
     /// is what makes `DuplicateHandle` followed by one close leave a usable
     /// handle behind.
-    handles: usize,
+    handles: u32,
 }
 
-/// One handle: which object it names, and its per-handle flags. (The
-/// public `process_trait::HandleEntry` is a *dump's* record of a handle;
-/// this is the table's own slot, and the names differ on purpose.)
-#[derive(Debug, Clone, Copy)]
-struct HandleSlot {
-    object: u32,
-    flags: u32,
+/// One entry of the object slab: an object, or a free entry naming the
+/// next free one ([`NO_FREE_OBJECT`] ends the list). Object numbers are
+/// this table's own and are reused; handle values are what a guest sees,
+/// and are not.
+#[derive(Debug, Clone)]
+enum ObjectSlot {
+    Live(KernelObject),
+    Free { next: u32 },
 }
+
+/// The end of the object slab's free list.
+const NO_FREE_OBJECT: u32 = u32::MAX;
+
+/// A slot of the handle slab that names no object: the handle was issued and
+/// has been closed.
+const CLOSED_SLOT: u32 = u32::MAX;
 
 /// What a handle is, from this table's point of view.
 ///
@@ -527,8 +578,34 @@ pub enum CreateOutcome {
     /// answers `NULL` with `ERROR_INVALID_HANDLE`, because the name resolves
     /// and the object is not of the type asked for.
     KindMismatch,
-    /// The handle space is exhausted; see [`LAST_OBJECT_HANDLE`].
+    /// The table already holds [`PROCESS_HANDLE_TABLE_ENTRIES`] live handles
+    /// (or the limit [`HandleTable::with_table_limit`] set): Windows answers
+    /// `NULL` with [`ERROR_NO_SYSTEM_RESOURCES`], measured, and so does this.
+    /// Nothing was created.
+    TableFull,
+    /// The handle *numbering* is exhausted; see [`LAST_OBJECT_HANDLE`]. Not a
+    /// Windows answer — Windows reuses values and this table does not — so
+    /// the run stops naming it.
     Exhausted,
+}
+
+/// Why a handle could not be issued.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IssueRefusal {
+    /// The live-handle limit; see [`CreateOutcome::TableFull`].
+    TableFull,
+    /// The numbering; see [`CreateOutcome::Exhausted`].
+    Exhausted,
+}
+
+impl IssueRefusal {
+    /// The same answer as a [`CreateOutcome`], for a caller that reports both.
+    pub fn outcome(self) -> CreateOutcome {
+        match self {
+            IssueRefusal::TableFull => CreateOutcome::TableFull,
+            IssueRefusal::Exhausted => CreateOutcome::Exhausted,
+        }
+    }
 }
 
 /// What closing a handle did.
@@ -548,14 +625,61 @@ pub enum CloseOutcome {
 /// [`etw`](super::etw)'s registrations: a `HANDLE` is opaque on Windows too, so
 /// there is no layout behind it a guest could read and nothing an invented one
 /// would be faithful to.
-#[derive(Debug, Default)]
+///
+/// # Two slabs, not two trees (task H2-D)
+///
+/// The table can be asked to hold [`PROCESS_HANDLE_TABLE_ENTRIES`] live
+/// handles, because Windows lets a process hold that many. With a
+/// `BTreeMap` of handles and one of objects that cost **148.6 host bytes per
+/// live unnamed handle**, measured (`tests/guest_limits_host_oracle.rs`, D3,
+/// a million events), about 2.5 GB at the limit. So handles and objects live
+/// in two vectors instead:
+///
+/// - **handles** — one `u32` per handle ever issued, at index
+///   `(handle - FIRST_OBJECT_HANDLE) / 4`: the object it names, or
+///   a closed marker. The numbering is monotonic (module docs), so the index
+///   is the arithmetic that already told "closed" from "never issued". The
+///   price: a slot is kept for every handle ever issued, closed ones too — 4
+///   bytes each, so a guest that creates and closes in a loop grows it by 4
+///   bytes a call (4 GiB at the numbering's end, [`LAST_OBJECT_HANDLE`],
+///   after about 1.07 billion calls, which the run's call budget bounds).
+/// - **objects** — a slab with a free list: object numbers are this table's
+///   own, never shown to a guest, so they are reused and the slab is as long
+///   as the most objects ever alive at once.
+///
+/// Flags (`HANDLE_FLAG_*`) are kept only for handles that have any, and names
+/// only for objects that have one. Handles seeded from a dump sit below
+/// [`FIRST_OBJECT_HANDLE`], where the index does not reach, and keep a small
+/// map of their own.
+#[derive(Debug)]
 pub struct HandleTable {
-    objects: BTreeMap<u32, KernelObject>,
-    handles: BTreeMap<u64, HandleSlot>,
+    /// The object each issued handle names, or [`CLOSED_SLOT`]; index
+    /// `(handle - FIRST_OBJECT_HANDLE) / OBJECT_HANDLE_STRIDE`, so the next
+    /// handle to issue is the one at `issued.len()`.
+    issued: Vec<u32>,
+    /// Live handles seeded from a dump: value → object.
+    seeded: BTreeMap<u64, u32>,
+    /// The `HANDLE_FLAG_*` bits of every live handle that has any.
+    flags: BTreeMap<u64, u32>,
+    /// The object slab.
+    objects: Vec<ObjectSlot>,
+    /// The first free entry of `objects`, or [`NO_FREE_OBJECT`].
+    free_object: u32,
+    /// How many objects are alive.
+    live_objects: usize,
+    /// How many handles are live, issued and seeded together: what the limit
+    /// is held against.
+    live_handles: usize,
+    /// The live-handle limit: [`PROCESS_HANDLE_TABLE_ENTRIES`] unless a test
+    /// set another with [`with_table_limit`](Self::with_table_limit).
+    table_limit: usize,
     /// The object namespace, keyed by kind *and* name because two kinds may not
     /// share a name — that clash is [`CreateOutcome::KindMismatch`], and
     /// keying by name alone would lose the kind that makes it detectable.
     names: BTreeMap<(ObjectKind, String), u32>,
+    /// The name each named object was created under, the other way round, so
+    /// the last close takes it out of `names` in one lookup.
+    object_names: BTreeMap<u32, (ObjectKind, String)>,
     /// Every handle value [`adopt`](Self::adopt) has taken from a dump, kept
     /// for the life of the table. A seeded handle sits below
     /// [`FIRST_OBJECT_HANDLE`], where the arithmetic that tells a closed
@@ -564,20 +688,70 @@ pub struct HandleTable {
     /// `ERROR_INVALID_HANDLE` a double `CloseHandle` deserves — rather than
     /// stopping the run as a handle from nowhere.
     adopted: BTreeSet<u64>,
-    next_handle: u64,
-    next_object: u32,
+}
+
+impl Default for HandleTable {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl HandleTable {
     /// A table with no objects in it, which is where every run starts.
     pub fn new() -> Self {
+        Self::with_table_limit(PROCESS_HANDLE_TABLE_ENTRIES)
+    }
+
+    /// A table whose live-handle limit is `limit` rather than
+    /// [`PROCESS_HANDLE_TABLE_ENTRIES`] — so a test can reach the full-table
+    /// answers without creating sixteen million objects.
+    pub fn with_table_limit(limit: usize) -> Self {
         Self {
-            objects: BTreeMap::new(),
-            handles: BTreeMap::new(),
+            issued: Vec::new(),
+            seeded: BTreeMap::new(),
+            flags: BTreeMap::new(),
+            objects: Vec::new(),
+            free_object: NO_FREE_OBJECT,
+            live_objects: 0,
+            live_handles: 0,
+            table_limit: limit,
             names: BTreeMap::new(),
+            object_names: BTreeMap::new(),
             adopted: BTreeSet::new(),
-            next_handle: FIRST_OBJECT_HANDLE,
-            next_object: 1,
+        }
+    }
+
+    /// The live-handle limit this table holds calls to.
+    pub fn table_limit(&self) -> usize {
+        self.table_limit
+    }
+
+    /// The next handle value to issue.
+    fn next_handle(&self) -> u64 {
+        FIRST_OBJECT_HANDLE + self.issued.len() as u64 * OBJECT_HANDLE_STRIDE
+    }
+
+    /// The slab index of a value this table's numbering can have issued.
+    fn issued_index(&self, handle: u64) -> Option<usize> {
+        if handle < FIRST_OBJECT_HANDLE {
+            return None;
+        }
+        let offset = handle - FIRST_OBJECT_HANDLE;
+        if !offset.is_multiple_of(OBJECT_HANDLE_STRIDE) {
+            return None;
+        }
+        let index = usize::try_from(offset / OBJECT_HANDLE_STRIDE).ok()?;
+        (index < self.issued.len()).then_some(index)
+    }
+
+    /// The object a live handle names.
+    fn object_of(&self, handle: u64) -> Option<u32> {
+        match self.issued_index(handle) {
+            Some(index) => {
+                let object = self.issued[index];
+                (object != CLOSED_SLOT).then_some(object)
+            }
+            None => self.seeded.get(&handle).copied(),
         }
     }
 
@@ -589,16 +763,10 @@ impl HandleTable {
     /// exact for the same reason: an adopted value is never given out again
     /// either.
     pub fn status(&self, handle: u64) -> HandleStatus {
-        if let Some(entry) = self.handles.get(&handle) {
-            let kind = self.objects[&entry.object].state.kind();
-            return HandleStatus::Live(kind);
+        if let Some(object) = self.object_of(handle) {
+            return HandleStatus::Live(self.live_object(object).state.kind());
         }
-        if (FIRST_OBJECT_HANDLE..self.next_handle).contains(&handle)
-            && (handle - FIRST_OBJECT_HANDLE).is_multiple_of(OBJECT_HANDLE_STRIDE)
-        {
-            return HandleStatus::Closed;
-        }
-        if self.adopted.contains(&handle) {
+        if self.issued_index(handle).is_some() || self.adopted.contains(&handle) {
             return HandleStatus::Closed;
         }
         HandleStatus::Unknown
@@ -645,6 +813,14 @@ impl HandleTable {
     /// with one path are two file objects and nothing here can open a foreign
     /// object by name anyway.
     ///
+    /// # The table limit
+    ///
+    /// A seeded handle counts toward [`PROCESS_HANDLE_TABLE_ENTRIES`] as it
+    /// did in the dumped process, and seeding is **not** refused at the
+    /// limit: the dump's table is a fact about that process, and a process
+    /// cannot have held more than the limit. What the limit refuses is the
+    /// guest's own next handle.
+    ///
     /// # What is refused, by name
     ///
     /// A value this table cannot bind without contradicting itself is an
@@ -669,12 +845,11 @@ impl HandleTable {
         if handle >= FIRST_OBJECT_HANDLE {
             return Err(AdoptError::AboveRealHandles { handle });
         }
-        if let Some(live) = self.handles.get(&handle) {
-            let object = &self.objects[&live.object];
+        if let Some(&live) = self.seeded.get(&handle) {
             return Err(AdoptError::Taken {
                 handle,
-                kind: object.state.kind(),
-                name: object.name.clone(),
+                kind: self.live_object(live).state.kind(),
+                name: self.object_names.get(&live).map(|(_, name)| name.clone()),
             });
         }
 
@@ -697,43 +872,19 @@ impl HandleTable {
 
         // A modelled kind with a name joins the object that already holds it,
         // exactly as `create` would; a foreign one never enters the namespace.
-        let id = match (kind, name.as_deref()) {
+        let existing = match (kind, name.as_deref()) {
             (ObjectKind::Foreign, _) | (_, None) => None,
             (kind, Some(name)) => self.names.get(&(kind, name.to_string())).copied(),
         };
-        let id = match id {
+        let id = match existing {
             Some(id) => id,
-            None => {
-                let id = self.next_object;
-                self.next_object += 1;
-                self.objects.insert(
-                    id,
-                    KernelObject {
-                        state,
-                        name: name.clone(),
-                        handles: 0,
-                    },
-                );
-                if kind != ObjectKind::Foreign
-                    && let Some(name) = name
-                {
-                    self.names.insert((kind, name), id);
-                }
-                id
-            }
+            None => self.new_object(state, name),
         };
 
-        self.handles.insert(
-            handle,
-            HandleSlot {
-                object: id,
-                flags: 0,
-            },
-        );
+        self.seeded.insert(handle, id);
         self.adopted.insert(handle);
-        if let Some(object) = self.objects.get_mut(&id) {
-            object.handles += 1;
-        }
+        self.live_handles += 1;
+        self.live_object_mut(id).handles += 1;
         Ok(kind)
     }
 
@@ -759,23 +910,29 @@ impl HandleTable {
         handle == CURRENT_PROCESS_HANDLE || handle == CURRENT_THREAD_HANDLE
     }
 
-    /// How many handles are open. Nothing in the shim path reads this; the
-    /// tests do, because "the object went away when its last handle closed" is
-    /// otherwise unobservable.
+    /// How many handles are open, the table's own and the seeded ones: the
+    /// count the table limit is held against.
     pub fn live_handles(&self) -> usize {
-        self.handles.len()
+        self.live_handles
     }
 
     /// How many objects exist. Differs from [`live_handles`](Self::live_handles)
     /// exactly when a handle has been duplicated or a name reopened.
     pub fn live_objects(&self) -> usize {
-        self.objects.len()
+        self.live_objects
     }
 
     /// Which kinds of object currently exist, so a test can put a floor under
     /// how much of this table it actually exercised.
     pub fn kinds_in_use(&self) -> Vec<ObjectKind> {
-        let mut kinds: Vec<ObjectKind> = self.objects.values().map(|o| o.state.kind()).collect();
+        let mut kinds: Vec<ObjectKind> = self
+            .objects
+            .iter()
+            .filter_map(|slot| match slot {
+                ObjectSlot::Live(object) => Some(object.state.kind()),
+                ObjectSlot::Free { .. } => None,
+            })
+            .collect();
         kinds.sort_unstable();
         kinds.dedup();
         kinds
@@ -783,22 +940,81 @@ impl HandleTable {
 
     /// The name `handle`'s object was created under, for a failure message.
     pub fn name_of(&self, handle: u64) -> Option<&str> {
-        let entry = self.handles.get(&handle)?;
-        self.objects[&entry.object].name.as_deref()
+        let object = self.object_of(handle)?;
+        self.object_names
+            .get(&object)
+            .map(|(_, name)| name.as_str())
     }
 
-    /// A fresh handle naming `object`, or `None` when the space is exhausted.
-    fn issue(&mut self, object: u32) -> Option<u64> {
-        if self.next_handle > LAST_OBJECT_HANDLE {
-            return None;
+    /// Whether one more handle may be issued: the live-handle limit first
+    /// (the Windows answer), then the numbering.
+    fn room(&self) -> std::result::Result<(), IssueRefusal> {
+        if self.live_handles >= self.table_limit {
+            return Err(IssueRefusal::TableFull);
         }
-        let handle = self.next_handle;
-        self.next_handle += OBJECT_HANDLE_STRIDE;
-        self.handles.insert(handle, HandleSlot { object, flags: 0 });
-        if let Some(entry) = self.objects.get_mut(&object) {
-            entry.handles += 1;
+        if self.next_handle() > LAST_OBJECT_HANDLE {
+            return Err(IssueRefusal::Exhausted);
         }
-        Some(handle)
+        Ok(())
+    }
+
+    /// A fresh handle naming `object`, or why there is none.
+    fn issue(&mut self, object: u32) -> std::result::Result<u64, IssueRefusal> {
+        self.room()?;
+        let handle = self.next_handle();
+        self.issued.push(object);
+        self.live_handles += 1;
+        self.live_object_mut(object).handles += 1;
+        Ok(handle)
+    }
+
+    /// Put `state` in the slab, reusing a free entry if there is one.
+    fn new_object(&mut self, state: ObjectState, name: Option<String>) -> u32 {
+        let object = KernelObject { state, handles: 0 };
+        let kind = object.state.kind();
+        let id = if self.free_object == NO_FREE_OBJECT {
+            let id = u32::try_from(self.objects.len())
+                .ok()
+                .filter(|&id| id != NO_FREE_OBJECT)
+                .expect("fewer live objects than live handles, and those are held under u32::MAX by the table limit");
+            self.objects.push(ObjectSlot::Live(object));
+            id
+        } else {
+            let id = self.free_object;
+            let ObjectSlot::Free { next } = self.objects[id as usize] else {
+                unreachable!("the free list names only free entries");
+            };
+            self.free_object = next;
+            self.objects[id as usize] = ObjectSlot::Live(object);
+            id
+        };
+        self.live_objects += 1;
+        if let Some(name) = name {
+            // A foreign object keeps its path for the failure messages and
+            // never enters the namespace (see `adopt`).
+            if kind != ObjectKind::Foreign {
+                self.names.insert((kind, name.clone()), id);
+            }
+            self.object_names.insert(id, (kind, name));
+        }
+        id
+    }
+
+    /// Take an object out of the slab and, if it had a name, out of the
+    /// namespace — so a later `CreateEventW` with the same name creates a new
+    /// event rather than finding a dead one, which is what Windows does when
+    /// the last handle to a named object closes.
+    fn free(&mut self, id: u32) {
+        if let Some(key) = self.object_names.remove(&id)
+            && self.names.get(&key) == Some(&id)
+        {
+            self.names.remove(&key);
+        }
+        self.objects[id as usize] = ObjectSlot::Free {
+            next: self.free_object,
+        };
+        self.free_object = id;
+        self.live_objects -= 1;
     }
 
     /// Create an object, or find the one that already holds `name`.
@@ -808,41 +1024,32 @@ impl HandleTable {
             let key = (kind, name.to_string());
             if let Some(&existing) = self.names.get(&key) {
                 return match self.issue(existing) {
-                    Some(handle) => CreateOutcome::Existing(handle),
-                    None => CreateOutcome::Exhausted,
+                    Ok(handle) => CreateOutcome::Existing(handle),
+                    Err(refusal) => refusal.outcome(),
                 };
             }
             // A name held by a *different* kind resolves and then fails the
             // type check, which is a different answer from "no such name".
-            if self
-                .names
-                .keys()
-                .any(|(other, held)| *other != kind && held == name)
+            // It needs no handle, so it is answered before the table limit
+            // is asked: the kernel resolves the name before it inserts a
+            // handle (not measured on a full table).
+            if [ObjectKind::Event, ObjectKind::Mutex, ObjectKind::Semaphore]
+                .into_iter()
+                .any(|other| other != kind && self.names.contains_key(&(other, name.to_string())))
             {
                 return CreateOutcome::KindMismatch;
             }
         }
-
-        let id = self.next_object;
-        self.next_object += 1;
-        self.objects.insert(
-            id,
-            KernelObject {
-                state,
-                name: name.map(str::to_string),
-                handles: 0,
-            },
-        );
+        if let Err(refusal) = self.room() {
+            return refusal.outcome();
+        }
+        let id = self.new_object(state, name.map(str::to_string));
         match self.issue(id) {
-            Some(handle) => {
-                if let Some(name) = name {
-                    self.names.insert((kind, name.to_string()), id);
-                }
-                CreateOutcome::Created(handle)
-            }
-            None => {
-                self.objects.remove(&id);
-                CreateOutcome::Exhausted
+            Ok(handle) => CreateOutcome::Created(handle),
+            Err(refusal) => {
+                // `room` said yes a moment ago and nothing changed since.
+                self.free(id);
+                refusal.outcome()
             }
         }
     }
@@ -895,17 +1102,54 @@ impl HandleTable {
         )
     }
 
-    /// A second handle to the object called `name`, or `None` when no object of
-    /// that kind holds it.
-    pub fn open_named(&mut self, kind: ObjectKind, name: &str) -> Option<u64> {
-        let id = *self.names.get(&(kind, name.to_string()))?;
-        self.issue(id)
+    /// A second handle to the object called `name`: `Ok(None)` when no
+    /// object of that kind holds it, and the refusal when one does but no
+    /// handle can be issued (a full table answers 1450 to `OpenEventW`,
+    /// measured).
+    pub fn open_named(
+        &mut self,
+        kind: ObjectKind,
+        name: &str,
+    ) -> std::result::Result<Option<u64>, IssueRefusal> {
+        let Some(&id) = self.names.get(&(kind, name.to_string())) else {
+            return Ok(None);
+        };
+        self.issue(id).map(Some)
     }
 
-    /// A second handle to whatever `handle` names, which is `DuplicateHandle`.
-    pub fn duplicate(&mut self, handle: u64) -> Option<u64> {
-        let object = self.handles.get(&handle)?.object;
-        self.issue(object)
+    /// A second handle to whatever `handle` names, which is `DuplicateHandle`:
+    /// `Ok(None)` when `handle` is not live.
+    ///
+    /// With `close_source`, `handle` is closed **first** and the duplicate
+    /// takes its slot — which is why the host's `DuplicateHandle` with
+    /// `DUPLICATE_CLOSE_SOURCE` succeeds on a full table (measured) — unless
+    /// it carries [`HANDLE_FLAG_PROTECT_FROM_CLOSE`], which keeps it open and
+    /// leaves the duplicate to need a slot of its own. The object lives on
+    /// through the move whatever else holds it. On a refusal the source has
+    /// still been closed, as Windows documents for `DUPLICATE_CLOSE_SOURCE`
+    /// ("regardless of any error status returned").
+    pub fn duplicate(
+        &mut self,
+        handle: u64,
+        close_source: bool,
+    ) -> std::result::Result<Option<u64>, IssueRefusal> {
+        let Some(object) = self.object_of(handle) else {
+            return Ok(None);
+        };
+        if !close_source || self.flags(handle).unwrap_or(0) & HANDLE_FLAG_PROTECT_FROM_CLOSE != 0 {
+            return self.issue(object).map(Some);
+        }
+        // Keep the object alive across the close: count the duplicate's
+        // reference before the source's goes.
+        self.live_object_mut(object).handles += 1;
+        self.close(handle);
+        let issued = self.issue(object);
+        let holder = self.live_object_mut(object);
+        holder.handles -= 1;
+        if holder.handles == 0 {
+            self.free(object);
+        }
+        issued.map(Some)
     }
 
     /// `SetEvent`/`ResetEvent`. `None` when the handle does not name an event.
@@ -996,55 +1240,69 @@ impl HandleTable {
 
     /// This handle's `HANDLE_FLAG_*` bits.
     pub fn flags(&self, handle: u64) -> Option<u32> {
-        Some(self.handles.get(&handle)?.flags)
+        self.object_of(handle)?;
+        Some(self.flags.get(&handle).copied().unwrap_or(0))
     }
 
     /// `SetHandleInformation`: replace the bits named by `mask` with those in
     /// `flags`, leaving the rest alone.
     pub fn set_flags(&mut self, handle: u64, mask: u32, flags: u32) -> Option<()> {
-        let entry = self.handles.get_mut(&handle)?;
-        entry.flags = (entry.flags & !mask) | (flags & mask);
+        let old = self.flags(handle)?;
+        let new = (old & !mask) | (flags & mask);
+        if new == 0 {
+            self.flags.remove(&handle);
+        } else {
+            self.flags.insert(handle, new);
+        }
         Some(())
     }
 
     /// Close `handle`, dropping its object when the last handle to it goes.
     pub fn close(&mut self, handle: u64) -> CloseOutcome {
-        let Some(entry) = self.handles.get(&handle).copied() else {
+        let Some(object) = self.object_of(handle) else {
             return CloseOutcome::NotOpen;
         };
-        if entry.flags & HANDLE_FLAG_PROTECT_FROM_CLOSE != 0 {
+        if self.flags(handle).unwrap_or(0) & HANDLE_FLAG_PROTECT_FROM_CLOSE != 0 {
             return CloseOutcome::Protected;
         }
-        self.handles.remove(&handle);
-        let dead = match self.objects.get_mut(&entry.object) {
-            Some(object) => {
-                object.handles = object.handles.saturating_sub(1);
-                object.handles == 0
+        match self.issued_index(handle) {
+            Some(index) => self.issued[index] = CLOSED_SLOT,
+            None => {
+                self.seeded.remove(&handle);
             }
-            None => false,
-        };
-        if dead {
-            self.forget_name(entry.object);
-            self.objects.remove(&entry.object);
+        }
+        self.flags.remove(&handle);
+        self.live_handles -= 1;
+        let holder = self.live_object_mut(object);
+        holder.handles -= 1;
+        if holder.handles == 0 {
+            self.free(object);
         }
         CloseOutcome::Closed
     }
 
-    /// Take an object out of the namespace, so a later `CreateEventW` with the
-    /// same name creates a new event rather than finding a dead one — which is
-    /// what Windows does when the last handle to a named object closes.
-    fn forget_name(&mut self, object: u32) {
-        self.names.retain(|_, &mut id| id != object);
+    fn live_object(&self, id: u32) -> &KernelObject {
+        match &self.objects[id as usize] {
+            ObjectSlot::Live(object) => object,
+            ObjectSlot::Free { .. } => unreachable!("a live handle names a live object"),
+        }
+    }
+
+    fn live_object_mut(&mut self, id: u32) -> &mut KernelObject {
+        match &mut self.objects[id as usize] {
+            ObjectSlot::Live(object) => object,
+            ObjectSlot::Free { .. } => unreachable!("a live handle names a live object"),
+        }
     }
 
     fn object(&self, handle: u64) -> Option<&KernelObject> {
-        let entry = self.handles.get(&handle)?;
-        self.objects.get(&entry.object)
+        let id = self.object_of(handle)?;
+        Some(self.live_object(id))
     }
 
     fn object_mut(&mut self, handle: u64) -> Option<&mut KernelObject> {
-        let entry = *self.handles.get(&handle)?;
-        self.objects.get_mut(&entry.object)
+        let id = self.object_of(handle)?;
+        Some(self.live_object_mut(id))
     }
 }
 
@@ -1173,13 +1431,33 @@ fn finish_create(call: &mut ApiCall<'_>, outcome: CreateOutcome) -> Result<u64> 
             call.set_last_error(ERROR_INVALID_HANDLE)?;
             Ok(0)
         }
-        CreateOutcome::Exhausted => Err(call.fail(format!(
-            "the handle space is exhausted: this table hands out handles from {:#x} in steps of \
-             {} and has reached {:#x}, which is the largest value a 32-bit guest's HANDLE can \
-             hold. Wrapping would hand back a handle that is already live.",
-            FIRST_OBJECT_HANDLE, OBJECT_HANDLE_STRIDE, LAST_OBJECT_HANDLE
-        ))),
+        CreateOutcome::TableFull => {
+            call.set_last_error(ERROR_NO_SYSTEM_RESOURCES)?;
+            Ok(0)
+        }
+        CreateOutcome::Exhausted => Err(numbering_exhausted(call)),
     }
+}
+
+/// The answer to a handle that could not be issued: a full table is the
+/// host's `NULL`/`FALSE` with [`ERROR_NO_SYSTEM_RESOURCES`] (the caller
+/// returns its own failure value), the end of the numbering stops the run.
+fn refuse_issue(call: &mut ApiCall<'_>, refusal: IssueRefusal) -> Result<u64> {
+    match refusal {
+        IssueRefusal::TableFull => {
+            call.set_last_error(ERROR_NO_SYSTEM_RESOURCES)?;
+            Ok(0)
+        }
+        IssueRefusal::Exhausted => Err(numbering_exhausted(call)),
+    }
+}
+
+/// The run's end when the numbering runs out. Not a Windows answer: Windows
+/// reuses handle values, and this table does not (module docs).
+fn numbering_exhausted(call: &ApiCall<'_>) -> remu64::EmulatorError {
+    call.fail(format!(
+        "the handle numbering is exhausted: this table hands out handles from {FIRST_OBJECT_HANDLE:#x} in steps of {OBJECT_HANDLE_STRIDE} and never reuses one, and it has reached {LAST_OBJECT_HANDLE:#x}, the largest value a 32-bit guest's HANDLE can hold. Wrapping would hand back a handle that is already live, or one closed earlier, where Windows would hand back a free value; the live-handle limit a guest can see is {PROCESS_HANDLE_TABLE_ENTRIES:#x}, and this is not it."
+    ))
 }
 
 /// The failure for a handle this table never handed out.
@@ -1310,11 +1588,13 @@ fn open_named(call: &mut ApiCall<'_>, kind: ObjectKind) -> Result<u64> {
     }
     let name = call.read_wide_string(name_pointer)?;
     match call.state_mut().objects.open_named(kind, &name) {
-        Some(handle) => Ok(handle),
-        None => {
+        Ok(Some(handle)) => Ok(handle),
+        Ok(None) => {
             call.set_last_error(ERROR_FILE_NOT_FOUND)?;
             Ok(0)
         }
+        // A full table: `NULL` with 1450, measured on the host.
+        Err(refusal) => refuse_issue(call, refusal),
     }
 }
 
@@ -1838,13 +2118,22 @@ pub fn duplicate_handle(call: &mut ApiCall<'_>) -> Result<u64> {
     // nothing", which is `DUPLICATE_CLOSE_SOURCE` with nowhere to put the
     // duplicate. Returning `ERROR_INVALID_PARAMETER` there, which is what this
     // handler did first, would fail a call the host completes.
+    let close_source = options & DUPLICATE_CLOSE_SOURCE != 0;
     if target_out != 0 {
-        let Some(duplicate) = call.state_mut().objects.duplicate(source) else {
-            return Err(call.fail("the handle space is exhausted"));
-        };
-        call.write_pointer(target_out, duplicate)?;
-    }
-    if options & DUPLICATE_CLOSE_SOURCE != 0 {
+        // With `DUPLICATE_CLOSE_SOURCE` the source is closed first and the
+        // duplicate takes its slot, which is why the host succeeds here on a
+        // full table (measured, O-H); without it, a full table is `FALSE`
+        // with 1450 (measured), and nothing is written here.
+        match call.state_mut().objects.duplicate(source, close_source) {
+            Ok(Some(duplicate)) => call.write_pointer(target_out, duplicate)?,
+            Ok(None) => {
+                return Err(call.fail(format!(
+                    "handle {source:#x} was live a moment ago and the table no longer has it; the object table is inconsistent"
+                )));
+            }
+            Err(refusal) => return refuse_issue(call, refusal),
+        }
+    } else if close_source {
         call.state_mut().objects.close(source);
     }
     Ok(1)
@@ -2095,12 +2384,126 @@ mod tests {
         table.close(first);
         assert_eq!(
             table.open_named(ObjectKind::Event, "shared"),
-            Some(second + OBJECT_HANDLE_STRIDE)
+            Ok(Some(second + OBJECT_HANDLE_STRIDE))
         );
         table.close(second);
         table.close(second + OBJECT_HANDLE_STRIDE);
         assert_eq!(table.live_objects(), 0);
-        assert_eq!(table.open_named(ObjectKind::Event, "shared"), None);
+        assert_eq!(table.open_named(ObjectKind::Event, "shared"), Ok(None));
+    }
+
+    /// D1 (task H2-D): the live-handle limit, at a small one. Every call that
+    /// would create a handle is refused as the table, not the numbering;
+    /// one close frees one slot; `DUPLICATE_CLOSE_SOURCE` moves the source's
+    /// slot to the duplicate; seeded handles count; and the default is the
+    /// host's constant.
+    #[test]
+    fn a_full_table_refuses_every_new_handle_and_a_close_frees_one() {
+        assert_eq!(
+            HandleTable::new().table_limit(),
+            PROCESS_HANDLE_TABLE_ENTRIES
+        );
+        assert_eq!(PROCESS_HANDLE_TABLE_ENTRIES, 0xFF_0000);
+
+        let mut table = HandleTable::with_table_limit(4);
+        table
+            .adopt(&dumped(0x40, "Event", r"\Sessions\1\BaseNamedObjects\seed"))
+            .unwrap();
+        let CreateOutcome::Created(named) = table.create_event(true, false, Some("n")) else {
+            panic!("room for the second");
+        };
+        let mut last = 0;
+        for _ in 0..2 {
+            let CreateOutcome::Created(handle) = table.create_event(false, false, None) else {
+                panic!("room up to the limit");
+            };
+            last = handle;
+        }
+        assert_eq!(table.live_handles(), 4, "the seeded handle counts");
+        assert_eq!(
+            table.create_event(false, false, None),
+            CreateOutcome::TableFull
+        );
+        assert_eq!(
+            table.create_event(true, false, Some("n")),
+            CreateOutcome::TableFull,
+            "an existing name needs a handle too"
+        );
+        assert_eq!(
+            table.create_mutex(false, Some("n")),
+            CreateOutcome::KindMismatch,
+            "a kind clash needs no handle"
+        );
+        assert_eq!(
+            table.open_named(ObjectKind::Event, "n"),
+            Err(IssueRefusal::TableFull)
+        );
+        assert_eq!(
+            table.open_named(ObjectKind::Event, "absent"),
+            Ok(None),
+            "no such name is still no such name"
+        );
+        assert_eq!(table.duplicate(named, false), Err(IssueRefusal::TableFull));
+        let objects = table.live_objects();
+        assert_eq!(
+            table.live_objects(),
+            objects,
+            "a refused create left no object"
+        );
+
+        // DUPLICATE_CLOSE_SOURCE: the source's slot goes to the duplicate.
+        let moved = table
+            .duplicate(last, true)
+            .expect("the source's slot")
+            .expect("live");
+        assert_eq!(table.status(last), HandleStatus::Closed);
+        assert_eq!(table.status(moved), HandleStatus::Live(ObjectKind::Event));
+        assert_eq!(table.live_handles(), 4);
+        assert_eq!(
+            table.live_objects(),
+            objects,
+            "the object lived through the move"
+        );
+
+        // A protected source is not closed, so its duplicate needs a slot.
+        table.set_flags(
+            moved,
+            HANDLE_FLAG_PROTECT_FROM_CLOSE,
+            HANDLE_FLAG_PROTECT_FROM_CLOSE,
+        );
+        assert_eq!(table.duplicate(moved, true), Err(IssueRefusal::TableFull));
+        assert_eq!(table.status(moved), HandleStatus::Live(ObjectKind::Event));
+
+        // One close, one create, and full again.
+        assert_eq!(table.close(named), CloseOutcome::Closed);
+        assert!(matches!(
+            table.create_event(false, false, None),
+            CreateOutcome::Created(_)
+        ));
+        assert_eq!(
+            table.create_event(false, false, None),
+            CreateOutcome::TableFull
+        );
+        assert_eq!(IssueRefusal::TableFull.outcome(), CreateOutcome::TableFull);
+        assert_eq!(IssueRefusal::Exhausted.outcome(), CreateOutcome::Exhausted);
+    }
+
+    /// The object slab reuses its entries and the namespace forgets a dead
+    /// object's name in one lookup, so a create/close loop holds one object
+    /// and a named object's name is free again after its last close.
+    #[test]
+    fn the_object_slab_reuses_entries_and_names_are_forgotten() {
+        let mut table = HandleTable::new();
+        for _ in 0..1000 {
+            let CreateOutcome::Created(handle) = table.create_event(false, false, Some("loop"))
+            else {
+                panic!("a fresh name each time round: the last close forgot it");
+            };
+            table.close(handle);
+        }
+        assert_eq!(table.live_objects(), 0);
+        assert_eq!(table.objects.len(), 1, "one slab entry, reused");
+        assert!(table.names.is_empty() && table.object_names.is_empty());
     }
 
     /// A duplicate outlives the handle it was made from, which is the only
@@ -2112,7 +2515,10 @@ mod tests {
         let CreateOutcome::Created(source) = table.create_event(true, true, None) else {
             panic!("created");
         };
-        let duplicate = table.duplicate(source).expect("a handle is available");
+        let duplicate = table
+            .duplicate(source, false)
+            .expect("room for a handle")
+            .expect("the source is live");
         assert_ne!(duplicate, source);
         assert_eq!(table.live_objects(), 1);
 
@@ -2316,6 +2722,7 @@ mod tests {
         assert_eq!(table.name_of(0x118), Some("x"));
         let opened = table
             .open_named(ObjectKind::Event, "x")
+            .expect("room for a handle")
             .expect("found by name");
         table.set_event(opened, true);
         assert_eq!(table.event_is_signalled(0x11c), Some(true));

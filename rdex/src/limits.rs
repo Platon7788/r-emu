@@ -32,6 +32,15 @@
 //! allocation caps, and are here because the registry's rule is "every
 //! `MAX_*`", not "every allocation cap" — a rule with an exception list is a
 //! rule the next reader has to remember.
+//!
+//! Two limits a guest can observe are **not** here, because they are
+//! Windows facts copied from the host, not ceilings on what a reader
+//! allocates, and each lives beside its handler (task H2-D):
+//!
+//! - Not an allocation cap: the process handle table's live-handle limit,
+//!   [`PROCESS_HANDLE_TABLE_ENTRIES`](crate::winapi::object::PROCESS_HANDLE_TABLE_ENTRIES), in `winapi/object.rs`.
+//! - Not an allocation cap: the per-process ETW registration pool,
+//!   [`ETW_REGISTRATIONS_PER_PROCESS`](crate::winapi::etw::ETW_REGISTRATIONS_PER_PROCESS), in `winapi/etw.rs`.
 
 /// The largest `SizeOfImage` [`PeImage::load`](crate::pe_image::PeImage::load)
 /// will allocate for: 1 GiB.

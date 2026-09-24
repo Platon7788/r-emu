@@ -112,9 +112,10 @@
 //!
 //! An unwind that lands (an `__except` chosen, or a guest's own
 //! `RtlUnwindEx`) abandons the nested runs between the handler and the
-//! frame it lands in: the shim records the landing context in
-//! [`ExceptionState::landing`], stops the engine, and each run's owner on
-//! the way out hands the context up until the owner of the frame walk
+//! frame it lands in: the shim records the landing context as the
+//! dispatcher's pending landing
+//! ([`ExceptionState::has_pending_landing`]), stops the engine, and each
+//! run's owner on the way out hands the context up until the owner of the frame walk
 //! applies it. That is [`Dispatch::Unwound`].
 //!
 //! # The records, measured against the host's
