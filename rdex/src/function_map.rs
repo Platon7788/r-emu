@@ -1287,7 +1287,7 @@ impl FunctionMap {
                 &[]
             }
         };
-        let primary_of = primaries(&table, &memory, base, &mut b.diagnostics, &mut b.work);
+        let primary_of = primaries(table, &memory, base, &mut b.diagnostics, &mut b.work);
         // Where each primary's code begins: its `BeginAddress`, or the first
         // byte after the `int3` alignment filler when the linker named the
         // filler run in front of the function instead (wave 6 task PAD,
@@ -1540,7 +1540,7 @@ impl FunctionMap {
             let names = HandlerNames::new(image, slots, exports);
             let resolve = |va: u64| names.resolve(va);
             let seh =
-                crate::pe_seh::seh_targets_of(image, &table, &primary_of, &resolve, scope_records);
+                crate::pe_seh::seh_targets_of(image, table, &primary_of, &resolve, scope_records);
             for &handler in &seh.handlers {
                 b.start(
                     Some(handler),
