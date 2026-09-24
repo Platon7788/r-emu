@@ -819,6 +819,19 @@ fn import_tables_read_from_a_zeroed_tail_are_named_pe0016() {
             .any(|entry| entry.message.contains("the thunk table of")),
         "{found}"
     );
+    // Task FACADE2 (its own probe): the function map carries these entries
+    // — it read them through `read_pe_imports_with_diagnostics` before, and
+    // through the `ParsedImage` it builds over now, which keeps them for a
+    // context that reads the imports itself. Dropping them there went
+    // unseen by every test until this assertion.
+    let map = rdex::facts::FunctionMap::of(&image, None);
+    let carried: Vec<_> = map.diagnostics().by_code("PE0016");
+    let imported: Vec<_> = tainted.clone();
+    assert!(
+        imported.iter().all(|entry| carried.contains(entry)),
+        "the map lost the import walk's PE0016 entries: {}",
+        map.diagnostics()
+    );
 
     let delay = build_delay_import_blob(DATA_RVA, 8, &libraries);
     let file = Fixture::x64()
