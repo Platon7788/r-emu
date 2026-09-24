@@ -105,6 +105,9 @@ pub mod function_map;
 pub mod pe_seh;
 // VectRE request R11: the versioned facade VectRE imports, re-exports only.
 pub mod facts;
+// VectRE request R1: one image's directories, read once and shared by the
+// seed and pointer-table readers.
+pub mod parsed_image;
 
 pub use address_space::{
     AddressSpaceLayout, Band, MAX_USER_ADDRESS_32, MAX_USER_ADDRESS_64, SHARED_USER_DATA_32,

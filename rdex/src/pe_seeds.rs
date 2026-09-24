@@ -66,11 +66,12 @@
 //! read by the same reader the exception dispatcher's shim uses.
 
 use crate::diagnostics::{self, Diagnostics, Refusal};
+use crate::parsed_image::ParsedImage;
 use crate::pe_cxx_eh::{CxxFuncInfo, cxx_func_info_of_typed};
 use crate::pe_exception::{HandlerKind, resolve_handler_kind_with_evidence};
 use crate::pe_exception::{
     RUNTIME_FUNCTION_INDIRECT, ScopeTable, UNW_FLAG_CHAININFO, UNW_FLAG_EHANDLER,
-    UNW_FLAG_UHANDLER, read_pe_exception_directory, read_unwind_info, scope_table_of,
+    UNW_FLAG_UHANDLER, read_unwind_info, scope_table_of,
 };
 use crate::pe_exports::{PeExportTarget, read_pe_exports};
 /// The read-only [`MemoryTrait`](remu64::memory::MemoryTrait) view of a
@@ -462,6 +463,17 @@ pub fn handler_data_seeds(table: &ScopeTable, base: u64) -> Vec<Seed> {
     seeds
 }
 
+/// The context's exception directory, its refusal as the `anyhow::Error`
+/// [`crate::pe_exception::read_pe_exception_directory`] gives for it — the
+/// same typed error inside, so a caller's `downcast_ref` still finds it.
+fn exception_directory_of<'p>(
+    parsed: &'p ParsedImage<'_>,
+) -> Result<&'p [crate::pe_exception::PeRuntimeFunction]> {
+    parsed
+        .exception_directory()
+        .map_err(|error| anyhow::Error::from(error.clone()))
+}
+
 /// The scope-table funclets of every function in the image's `.pdata`
 /// table whose handler `handler_names` resolves to a scope-table kind
 /// (`__C_specific_handler`, `__GSHandlerCheck_SEH`), as seeds, each held to
@@ -477,11 +489,26 @@ pub fn scope_seeds(
     image: &PeImage,
     handler_names: &dyn Fn(u64) -> Option<String>,
 ) -> Result<(Vec<Seed>, Diagnostics)> {
+    scope_seeds_from_parsed(&ParsedImage::new(image), handler_names)
+}
+
+/// [`scope_seeds`] over a [`ParsedImage`]: the exception directory is the
+/// context's — read once for every reader that shares the context, or handed
+/// in by the caller — rather than read again here (VectRE request R1). The
+/// same seeds, diagnostics and errors as [`scope_seeds`] on the context's
+/// image: a refused exception directory is the same
+/// [`PeExceptionError`](crate::pe_exception::PeExceptionError), inside the
+/// same `anyhow::Error`.
+pub fn scope_seeds_from_parsed(
+    parsed: &ParsedImage<'_>,
+    handler_names: &dyn Fn(u64) -> Option<String>,
+) -> Result<(Vec<Seed>, Diagnostics)> {
+    let image = parsed.image();
     let mut seeds = Vec::new();
     let mut diagnostics = Diagnostics::new();
     let memory = image.as_memory();
     let base = image.base();
-    for entry in read_pe_exception_directory(image)? {
+    for entry in exception_directory_of(parsed)? {
         if entry.unwind_info & RUNTIME_FUNCTION_INDIRECT != 0 {
             // A fragment registered through another entry: the primary's
             // scopes are read at the primary.
@@ -576,6 +603,19 @@ pub fn cxx_seeds(
     image: &PeImage,
     handler_names: &dyn Fn(u64) -> Option<String>,
 ) -> Result<(Vec<Seed>, Diagnostics)> {
+    cxx_seeds_from_parsed(&ParsedImage::new(image), handler_names)
+}
+
+/// [`cxx_seeds`] over a [`ParsedImage`]: the exception directory is the
+/// context's — read once for every reader that shares the context, or handed
+/// in by the caller — rather than read again here (VectRE request R1). The
+/// same seeds, diagnostics and errors as [`cxx_seeds`] on the context's
+/// image.
+pub fn cxx_seeds_from_parsed(
+    parsed: &ParsedImage<'_>,
+    handler_names: &dyn Fn(u64) -> Option<String>,
+) -> Result<(Vec<Seed>, Diagnostics)> {
+    let image = parsed.image();
     let mut seeds = Vec::new();
     let mut diagnostics = Diagnostics::new();
     let memory = image.as_memory();
@@ -584,7 +624,7 @@ pub fn cxx_seeds(
     // shape note is written once per handler rather than once per function.
     let mut handlers: BTreeMap<u32, (Option<HandlerKind>, Option<&'static str>, usize)> =
         BTreeMap::new();
-    for entry in read_pe_exception_directory(image)? {
+    for entry in exception_directory_of(parsed)? {
         if entry.unwind_info & RUNTIME_FUNCTION_INDIRECT != 0 {
             continue;
         }

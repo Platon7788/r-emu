@@ -38,6 +38,7 @@ use super::{
 };
 use crate::diagnostics::{self, Diagnostics};
 use crate::limits::{MAX_GUARD_CF_ENTRIES, MAX_POINTER_TABLE_SLOTS, MAX_TLS_CALLBACKS};
+use crate::parsed_image::ParsedImage;
 use crate::pe_exception::{
     PeRuntimeFunction, RUNTIME_FUNCTION_INDIRECT, UNW_FLAG_CHAININFO, chain_parent,
 };
@@ -75,16 +76,16 @@ fn module_error(error: PeRttiError) -> PointerTablesError {
     }
 }
 
-pub(crate) fn from_image(
-    image: &PeImage,
+pub(crate) fn from_parsed(
+    parsed: &ParsedImage<'_>,
     types: Option<&TypeInfo>,
     functions: &[PeRuntimeFunction],
     symbols: Option<&dyn SymbolLookup>,
     decode_budget: &DecodeBudget,
     table_budget: &TableBudget,
 ) -> Found {
-    let module = Module::from_image(image, &RecoverOptions::new()).map_err(module_error)?;
-    let memory = image.as_memory();
+    let module = Module::from_parsed(parsed, &RecoverOptions::new()).map_err(module_error)?;
+    let memory = parsed.image().as_memory();
     run(
         &module,
         &memory,

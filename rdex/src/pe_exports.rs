@@ -538,6 +538,8 @@ pub fn read_pe_exports_with_notes(image: &PeImage) -> Result<(Vec<PeExport>, Vec
 pub fn read_pe_exports_with_notes_typed(
     image: &PeImage,
 ) -> std::result::Result<(Vec<PeExport>, Vec<LoadNote>), PeExportsError> {
+    #[cfg(test)]
+    crate::parsed_image::reads::exports();
     let Some(directory) = image.data_directory(pe::IMAGE_DIRECTORY_ENTRY_EXPORT) else {
         return Ok((Vec::new(), Vec::new()));
     };

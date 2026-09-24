@@ -1281,6 +1281,11 @@ fn every_strict_gate_reads_its_own_variable_name() {
     // every System32 module of a full dump of this process, to a
     // `MiniDumpNormal` dump that holds no module image, and to a fixture DLL
     // with no lookup table that the host loader binds.
+    // **Thirty-three since task R1 (2026-09-24, measured 33 on its tree over
+    // 32):** `RDEX_REQUIRE_PARSED_IMAGE_ORACLE` (a `const` in
+    // `parsed_image_host_oracle.rs`), the gate of the seed and pointer-table
+    // readers over one parsed-image context held to the old readers' seeds,
+    // tables, diagnostics and errors over this host's System32 images.
     let mut summary: Vec<String> = found
         .iter()
         .map(|(name, files)| {
@@ -1297,8 +1302,8 @@ fn every_strict_gate_reads_its_own_variable_name() {
     ));
     assert_eq!(
         found.len(),
-        32,
-        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 32. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
+        33,
+        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 33. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
 {}",
         found.len(),
         summary.join("\n")

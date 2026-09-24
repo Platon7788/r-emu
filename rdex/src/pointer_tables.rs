@@ -174,6 +174,7 @@ use anyhow::Result;
 use remu64::memory::MemoryTrait;
 
 use crate::diagnostics::Diagnostics;
+use crate::parsed_image::ParsedImage;
 use crate::pe_exception::PeRuntimeFunction;
 use crate::pe_image::PeImage;
 use crate::rtti::{ClassId, PeRttiError, SymbolLookup, TypeInfo, VTableId};
@@ -773,14 +774,7 @@ pub fn pointer_tables_with_diagnostics(
     types: Option<&TypeInfo>,
     functions: &[PeRuntimeFunction],
 ) -> std::result::Result<(Vec<PtrTable>, Diagnostics), PointerTablesError> {
-    scan::from_image(
-        image,
-        types,
-        functions,
-        None,
-        &jump::DecodeBudget::new(),
-        &jump::TableBudget::new(),
-    )
+    pointer_tables_from_parsed(&ParsedImage::new(image), types, functions)
 }
 
 /// [`pointer_tables_with_diagnostics`] given the image's symbols (a PDB,
@@ -794,8 +788,43 @@ pub fn pointer_tables_with_symbols(
     functions: &[PeRuntimeFunction],
     symbols: &dyn SymbolLookup,
 ) -> std::result::Result<(Vec<PtrTable>, Diagnostics), PointerTablesError> {
-    scan::from_image(
-        image,
+    pointer_tables_from_parsed_with_symbols(&ParsedImage::new(image), types, functions, symbols)
+}
+
+/// [`pointer_tables_with_diagnostics`] over a [`ParsedImage`]: the
+/// exception, export and import directories are the context's — read once
+/// for every reader that shares the context, or handed in by the caller —
+/// rather than read again here (VectRE request R1). The same tables,
+/// diagnostics and errors as [`pointer_tables_with_diagnostics`] on the
+/// context's image: a refused exception directory is still `PE0065` with the
+/// same sentence, and refused exports or imports still leave the pass
+/// without them, as before. The Guard CF table, the TLS directory and the
+/// load config are still read here, once per call.
+pub fn pointer_tables_from_parsed(
+    parsed: &ParsedImage<'_>,
+    types: Option<&TypeInfo>,
+    functions: &[PeRuntimeFunction],
+) -> std::result::Result<(Vec<PtrTable>, Diagnostics), PointerTablesError> {
+    scan::from_parsed(
+        parsed,
+        types,
+        functions,
+        None,
+        &jump::DecodeBudget::new(),
+        &jump::TableBudget::new(),
+    )
+}
+
+/// [`pointer_tables_with_symbols`] over a [`ParsedImage`] — see
+/// [`pointer_tables_from_parsed`].
+pub fn pointer_tables_from_parsed_with_symbols(
+    parsed: &ParsedImage<'_>,
+    types: Option<&TypeInfo>,
+    functions: &[PeRuntimeFunction],
+    symbols: &dyn SymbolLookup,
+) -> std::result::Result<(Vec<PtrTable>, Diagnostics), PointerTablesError> {
+    scan::from_parsed(
+        parsed,
         types,
         functions,
         Some(symbols),
@@ -819,8 +848,8 @@ pub fn pointer_tables_with_budgets(
     decode_bytes: u64,
     slots: usize,
 ) -> std::result::Result<(Vec<PtrTable>, Diagnostics), PointerTablesError> {
-    scan::from_image(
-        image,
+    scan::from_parsed(
+        &ParsedImage::new(image),
         None,
         functions,
         None,

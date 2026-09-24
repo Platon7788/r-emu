@@ -142,3 +142,10 @@ baseline: 392c056fb8c4713c16a26147624b107a62245369
 version 3 breaking: function_map::Hit is #[non_exhaustive] (task R7 fix round 1, the owner's ruling on review M3: lookup's answer may gain a kind without a break)
 baseline: 9fc3aff772b9510f4e8c094bf393f11f58779d4e
 ~ function_map::Hit
+
+version 4 additive 2026-09-24 (task R1: one parsed-image context the seed and pointer-table readers share, so .pdata, the exports and the imports are read once per image, or not at all when the caller hands them in)
+baseline: 9fc3aff772b9510f4e8c094bf393f11f58779d4e
++ parsed_image::ParsedImage
++ pe_seeds::cxx_seeds_from_parsed
++ pe_seeds::scope_seeds_from_parsed
++ pointer_tables::pointer_tables_from_parsed

@@ -393,6 +393,15 @@ const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // unset on any other host, every comparison would skip and the gate
     // would still be green.
     ("RDEX_REQUIRE_POINTER_TABLES_ORACLE", "1"),
+    // `rdex/tests/parsed_image_host_oracle.rs`'s gate — task R1 (VectRE
+    // request R1, the seed and pointer-table readers over one parsed-image
+    // context). Its references are the old readers themselves: every seed,
+    // pointer table, diagnostic and error of the new readers is compared with
+    // theirs over this host's System32 images (the seed and pointer-table
+    // oracles' corpora, kernelbase, ntdll, shell32, mshtml, the function-map
+    // oracle's held-out images). Windows x86-64 only; unset elsewhere, the
+    // System32 leg would skip and the gate would still be green.
+    ("RDEX_REQUIRE_PARSED_IMAGE_ORACLE", "1"),
     // `rdex/tests/function_map_host_oracle.rs`'s gate — wave 6, task 11 (the
     // symbol map without a PDB). Its references are the PDBs of this host's
     // own System32 and SysWOW64 DLLs in the local symbol store (withheld

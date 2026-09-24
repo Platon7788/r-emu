@@ -18,6 +18,7 @@ use crate::limits::{
     MAX_HIERARCHY_PATH_DEPTH, MAX_RTTI_CLASSES, MAX_RTTI_DIAGNOSTICS_PER_CODE,
     MAX_RTTI_NAME_LENGTH, MAX_RTTI_SLOTS_PER_IMAGE, MAX_RTTI_VTABLES, MAX_VTABLE_SLOTS,
 };
+use crate::parsed_image::ParsedImage;
 use crate::pe_exception::{PeRuntimeFunction, lookup_runtime_function};
 use crate::pe_image::{MACHINE_AMD64, MACHINE_I386, PeImage, mapped_headers};
 
@@ -125,6 +126,17 @@ pub(crate) fn guard_fids(image: &PeImage) -> Option<HashSet<u32>> {
 
 impl<'a> Module<'a> {
     pub fn from_image(image: &'a PeImage, options: &RecoverOptions) -> Result<Self, PeRttiError> {
+        Self::from_parsed(&ParsedImage::new(image), options)
+    }
+
+    /// [`Module::from_image`] with the exception, export and import
+    /// directories taken from `parsed` — read once per context, or handed in
+    /// by the caller (task R1) — rather than read again here.
+    pub fn from_parsed(
+        parsed: &ParsedImage<'a>,
+        options: &RecoverOptions,
+    ) -> Result<Self, PeRttiError> {
+        let image: &'a PeImage = parsed.image();
         let machine = image.machine();
         if machine != MACHINE_AMD64 && machine != MACHINE_I386 {
             return Err(PeRttiError::UnsupportedMachine { machine });
@@ -150,19 +162,24 @@ impl<'a> Module<'a> {
             });
         }
         let (functions, functions_refused) = if is_64 {
-            match crate::pe_exception::read_pe_exception_directory(image) {
-                Ok(functions) => (functions, None),
-                Err(error) => (Vec::new(), Some(format!("{error:#}"))),
+            match parsed.exception_directory() {
+                Ok(functions) => (functions.to_vec(), None),
+                // The sentence the `anyhow` door gave, word for word.
+                Err(error) => (
+                    Vec::new(),
+                    Some(format!("{:#}", anyhow::Error::from(error.clone()))),
+                ),
             }
         } else {
             (Vec::new(), None)
         };
-        let exports = crate::pe_exports::read_pe_exports(image)
+        let exports = parsed
+            .exports()
             .map(|exports| {
                 exports
-                    .into_iter()
+                    .iter()
                     .filter_map(|export| {
-                        let name = export.name?;
+                        let name = export.name.clone()?;
                         match export.target {
                             crate::pe_exports::PeExportTarget::Address { rva } => {
                                 Some((name, image.base() + u64::from(rva)))
@@ -191,11 +208,11 @@ impl<'a> Module<'a> {
             guard_fids: guard_fids(image),
         };
         module.functions.sort_by_key(|f| f.begin);
-        let (imports, refused, unnamed) = import_slots(
-            image.base(),
-            crate::pe_imports::read_pe_imports_with_notes(image),
-            |va| module.read_ptr(va),
-        );
+        let listed = parsed
+            .imports_with_notes()
+            .map_err(|error| format!("{:#}", anyhow::Error::from(error.clone())));
+        let (imports, refused, unnamed) =
+            import_slots(image.base(), listed, |va| module.read_ptr(va));
         module.imports = imports;
         module.imports_refused = refused;
         module.imports_unnamed = unnamed;
@@ -328,7 +345,12 @@ impl<'a> Module<'a> {
         // each slot's value is what the memory holds (a dump's bound
         // address).
         let listed = crate::pe_image::PeImage::from_mapped_memory(memory, base)
-            .and_then(|image| crate::pe_imports::read_pe_imports_with_notes(&image));
+            .and_then(|image| crate::pe_imports::read_pe_imports_with_notes(&image))
+            .map_err(|error| format!("{error:#}"));
+        let listed = listed
+            .as_ref()
+            .map(|(imports, notes)| (&imports[..], &notes[..]))
+            .map_err(Clone::clone);
         let width = module.width();
         let (imports, refused, unnamed) = import_slots(base, listed, |va| {
             let mut word = [0u8; 8];
@@ -633,28 +655,31 @@ fn should_scan(characteristics: u32, raw_size: u32, options: &RecoverOptions) ->
 /// returned as its sentence, for the scan summary.
 fn import_slots(
     base: u64,
-    listed: anyhow::Result<(
-        Vec<crate::pe_imports::PeImport>,
-        Vec<crate::pe_imports::ImportNote>,
-    )>,
+    listed: Result<
+        (
+            &[crate::pe_imports::PeImport],
+            &[crate::pe_imports::ImportNote],
+        ),
+        String,
+    >,
     value_at: impl Fn(u64) -> Option<u64>,
 ) -> (Vec<ImportSlot>, Option<String>, Vec<String>) {
     let (list, notes) = match listed {
         Ok(listed) => listed,
-        Err(error) => return (Vec::new(), Some(format!("{error:#}")), Vec::new()),
+        Err(error) => return (Vec::new(), Some(error), Vec::new()),
     };
     let unnamed = notes.iter().map(ToString::to_string).collect();
     let mut out = Vec::new();
     for import in list {
-        let crate::pe_imports::ImportName::Named(name) = import.name else {
+        let crate::pe_imports::ImportName::Named(name) = &import.name else {
             continue;
         };
         let Some(slot_va) = base.checked_add(u64::from(import.iat_rva)) else {
             continue;
         };
         out.push(ImportSlot {
-            library: import.library,
-            name,
+            library: import.library.clone(),
+            name: name.clone(),
             slot_va,
             value: value_at(slot_va).unwrap_or(0),
         });

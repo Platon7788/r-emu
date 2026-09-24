@@ -243,6 +243,8 @@ pub fn read_pe_exception_directory(image: &PeImage) -> Result<Vec<PeRuntimeFunct
 pub fn read_pe_exception_directory_typed(
     image: &PeImage,
 ) -> std::result::Result<Vec<PeRuntimeFunction>, PeExceptionError> {
+    #[cfg(test)]
+    crate::parsed_image::reads::exception_directory();
     if !image.is_64_bit() {
         return Ok(Vec::new());
     }

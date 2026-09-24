@@ -495,6 +495,8 @@ pub fn read_pe_imports_with_diagnostics(
 
 /// The import walk over a [`PeImage`], by the backing its source is.
 fn walk_image_imports(image: &PeImage) -> Walk<ImportWalk> {
+    #[cfg(test)]
+    crate::parsed_image::reads::imports();
     let Some(directory_rva) = image.data_directory_rva(pe::IMAGE_DIRECTORY_ENTRY_IMPORT) else {
         return Ok(ImportWalk {
             imports: Vec::new(),

@@ -22,7 +22,8 @@
 //!   `rdex/tests/vectre_imports.recorded` with the date and commit it was
 //!   taken from); the readers VectRE asked for on 2026-09-23 and that landed
 //!   since (R2's imports out of memory with their notes and typed errors, R4's
-//!   [`CapturedRegion`] and [`ProtectionSource`]); the typed-error doors of
+//!   [`CapturedRegion`] and [`ProtectionSource`], R1's [`ParsedImage`] and the
+//!   three seed and pointer-table readers over it, since version 4); the typed-error doors of
 //!   the readers VectRE already calls (a typed refusal instead of
 //!   `anyhow::Error::downcast_ref`, VectRE's IMG-6); and the rdex types one
 //!   field or one signature away from those, which VectRE's code handles
@@ -104,8 +105,8 @@
 /// what each version changed.
 ///
 /// To hear about every such change at one line of your build:
-/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 3);`.
-pub const FACTS_VERSION: u32 = 3;
+/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 4);`.
+pub const FACTS_VERSION: u32 = 4;
 
 // ── PE image: loading a file, the headers of a mapped one ──────────────────
 pub use crate::limits::MAX_IMAGE_SIZE;
@@ -137,11 +138,14 @@ pub use crate::pe_exception::{
 };
 
 // ── Seeds: entry points, scope and C++ EH funclets, pointer tables ─────────
+pub use crate::parsed_image::ParsedImage;
 pub use crate::pe_seeds::{
-    CxxFuncletKind, EntryKind, Seed, cxx_seeds, entry_points_with_diagnostics, scope_seeds,
+    CxxFuncletKind, EntryKind, Seed, cxx_seeds, cxx_seeds_from_parsed,
+    entry_points_with_diagnostics, scope_seeds, scope_seeds_from_parsed,
 };
 pub use crate::pointer_tables::{
-    PointerTablesError, PtrTable, TableEnd, TableShape, pointer_tables_with_diagnostics,
+    PointerTablesError, PtrTable, TableEnd, TableShape, pointer_tables_from_parsed,
+    pointer_tables_with_diagnostics,
 };
 pub use crate::rtti::TypeInfo;
 
