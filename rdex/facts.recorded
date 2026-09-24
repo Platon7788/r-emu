@@ -176,3 +176,7 @@ baseline: e97cfe24a88fd6ca1bde00c3530431d8899dde62
 + pe_imports_rebuild::rebuild_imports_from_memory_with_diagnostics
 # Memory (remu64's): what MemoryTrait::find_region answers
 + remu64::memory::MemoryRegionRef
+
+version 8 breaking: 2026-09-24 (task FACADE2) rdex::pe_image::MappedSection is #[non_exhaustive]: only the loader builds one, so its permission is its characteristics' and rva + mapped_size fits the image, and a field can be added without a break. VectRE neither builds nor names one (grep of VectRE stage-quality-hardening, working tree of 2026-09-24: its only MappedSection is its own, in crates/vect-db/tests/oracle3); reading the fields is unchanged.
+baseline: 4cd776526ebe7d37ecbc69447986af100d9040ed
+~ pe_image::MappedSection

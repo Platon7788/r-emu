@@ -114,6 +114,15 @@ pub const RAW_DATA_SECTOR: u32 = 512;
 pub use crate::limits::MAX_IMAGE_SIZE;
 
 /// One section as it was mapped.
+///
+/// `#[non_exhaustive]` since task FACADE2 (a declared break, `rdex::facts`
+/// version 8): only the loader builds one, which is what makes its fields
+/// agree with each other — `permission` is what
+/// [`characteristics_to_permission`] derives from `characteristics`, and
+/// `rva + mapped_size` fits the image, so [`end_rva`](Self::end_rva) cannot
+/// overflow. A section built outside this crate could hold neither, and a
+/// field added later (the file offset of the raw data, say) is not a break.
+#[non_exhaustive]
 #[derive(Clone, Debug)]
 pub struct MappedSection {
     /// The 8-byte name with its NUL padding stripped. Long names (`/4`) are

@@ -66,7 +66,12 @@
 //!   [`find_iat_candidates`] — with what their signatures name
 //!   ([`ExportsOf`], [`RebuiltImports`], [`UnresolvedSlot`],
 //!   [`PeImportsRebuildError`]) and the reader of the range the rebuild takes
-//!   ([`iat_range_from_memory`]).
+//!   ([`iat_range_from_memory`]). [`MappedSection`] is `#[non_exhaustive]`
+//!   since version 8 (a declared break: only the loader builds one);
+//!   [`ImageMemory`] has a private field; [`RebuiltImports`],
+//!   [`UnresolvedSlot`] and [`PeImportsRebuildError`] were `#[non_exhaustive]`
+//!   already. [`MemoryRegionRef`] is built by every `MemoryTrait`
+//!   implementor, so it stays a plain struct of public fields.
 //! * **What is not in it:** deeper payloads (the class and vtable ids inside a
 //!   [`TableShape`] or a [`TypeInfo`], the jump-table sites, the unwind
 //!   codes), the managed metadata's own types
@@ -118,8 +123,8 @@
 /// what each version changed.
 ///
 /// To hear about every such change at one line of your build:
-/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 7);`.
-pub const FACTS_VERSION: u32 = 7;
+/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 8);`.
+pub const FACTS_VERSION: u32 = 8;
 
 // ── PE image: a file, its sections, as memory, a mapped one's headers ──────
 pub use crate::limits::MAX_IMAGE_SIZE;
