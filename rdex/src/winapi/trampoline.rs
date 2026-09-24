@@ -88,8 +88,11 @@ pub const DEFAULT_TRAMPOLINE_REGION_SIZE: usize =
 /// It sits above the heap region and looks like a user-mode address, so guest
 /// code that sanity-checks a function pointer is satisfied. It is inside the
 /// range Windows loads 64-bit DLLs into, and a real dump may already own it,
-/// which is why [`Trampolines::install`] probes upwards rather than insisting
-/// (placing it the way the stack is placed is H10 in `docs/plans/hardening.md`).
+/// which is why `VMContext::new` and `WindowsEnvironment::from_process` place
+/// the region against the process's memory
+/// ([`AddressSpaceLayout::with_trampolines_placed`](crate::AddressSpaceLayout::with_trampolines_placed),
+/// H10) before anything installs it. [`Trampolines::install`] still probes
+/// upwards, as a net under that placement.
 pub const DEFAULT_TRAMPOLINE_BASE: u64 = 0x0000_7FFE_0000_0000;
 
 /// How many page-sized steps [`Trampolines::install`] will take looking for

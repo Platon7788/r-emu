@@ -11,7 +11,7 @@ authority on what is left.** The authority now is [`DOREALIZATSIYA.md`](../DOREA
 (the operational entry and its journal) plus the wave-6 plan,
 [`docs/superpowers/plans/2026-09-18-vectre-requests-wave-6.md`](superpowers/plans/2026-09-18-vectre-requests-wave-6.md),
 whose "Stop point 2026-09-23" names what resumes first; [`docs/plans/hardening.md`](plans/hardening.md)
-was the queue before it: H1–H9 closed (H7–H9 on 2026-09-18), and H10 (the 64-bit heap and trampolines at fixed addresses inside the DLL range) queued there on 2026-09-23 by wave 6 task BAND; [`docs/plans/production.md`](plans/production.md) is the completed
+was the queue before it: H1–H9 closed (H7–H9 on 2026-09-18), and H10 (the 64-bit heap and trampolines at fixed addresses inside the DLL range), queued there on 2026-09-23 by wave 6 task BAND and closed on 2026-09-24 by task H10 (`36889f4`); [`docs/plans/production.md`](plans/production.md) is the completed
 production queue and its history, and several items here were closed under a `production.md`
 name (`P1.1`…`P1.14`, `P4.1`, `P4.2`, `P5.2`) with this file lagging behind them. Reconciled
 against the tree on **2026-09-05** and again on **2026-09-18** — every `[x]` below that says

@@ -85,14 +85,16 @@ pub use crate::limits::MAX_USER_ADDRESS_32;
 // ---------------------------------------------------------------------------
 // The 32-bit band.
 //
-// Ordered ascending, with a gap between each pair. `HeapAllocator::install`
-// retries one heap size (1 MiB) further up, 64 times — 64 MiB of reach — and
-// `Trampolines::install` one region (64 KiB) further up, 256 times — 16 MiB —
-// when a real process image already owns the address they wanted. Neither
-// retry asks the layout, so the 1 MiB gaps here do **not** keep a retrying
-// heap out of the TEB, PEB or trampoline band above it: they only mean a
-// single retry lands in a gap. Placing those two the way the stack is placed
-// is queued as H10 in `docs/plans/hardening.md` (wave 6 task BAND, fix round 1).
+// Ordered ascending, with a gap between each pair. Since H10 the heap and the
+// trampolines are *placed* (`with_heap_placed`, `with_trampolines_placed`) by
+// the stack's search: when the process holds memory at their preferred base
+// they move down under it, stepping over every other band, so neither lands
+// in the TEB, PEB or trampoline band. `HeapAllocator::install` (one heap size,
+// 1 MiB, further up, 64 times) and `Trampolines::install` (one region, 64 KiB,
+// further up, 256 times) still retry, but only as a net for memory mapped
+// after the layout was placed; that retry does not ask the layout, and before
+// H10 it walked a 32-bit heap whose base was covered for 2 MiB into the TEB's
+// band at `0x7020_0000`.
 // ---------------------------------------------------------------------------
 
 /// 32-bit heap band: 1 MiB at `0x7000_0000`, the same size the 64-bit heap gets.
@@ -179,8 +181,8 @@ const STACK_FLOOR_64: u64 = 0x0000_0001_0000_0000;
 /// by ASLR.
 ///
 /// Used by the tests to hold the preferred stack band out of this range. The
-/// other 64-bit bands sit inside it, and what protects each of them is written
-/// on [`AddressSpaceLayout`].
+/// other 64-bit bands prefer addresses inside it, and what protects each of
+/// them is written on [`AddressSpaceLayout`].
 #[cfg(test)]
 const WINDOWS_IMAGE_RANGE_64: (u64, u64) = (0x0000_7FF6_0000_0000, 0x0000_8000_0000_0000);
 /// The synthetic TEB band, whose base is
@@ -244,15 +246,17 @@ impl Band {
 /// |---|---|---|---|
 /// | stack | `0x6FFF_F000_0000..0x7000_0000_0000` | no | [`with_stack_placed`](Self::with_stack_placed), run by `VMContext::new`, `WindowsEnvironment::from_process` and `remu64-tui`: the band moves down past every captured range and module (byte-exact, walked as ranges) and every mapped page, unbounded down to 4 GiB, and a process that leaves no room is an error naming the span |
 /// | `VirtualAlloc` | `0x7FF0_0000_0000..0x7FFC_0000_0000` | the EXE range and the bottom of the DLL range | nothing needs to: it is a range `VirtualAlloc(NULL, …)` *searches*, page by page with `is_mapped`, and nothing is mapped until a guest asks |
-/// | heap | `0x7FFC_0000_0000`, 1 MiB | the DLL range | `HeapAllocator::install` retries 64 times, 1 MiB up each time: a DLL cluster longer than 64 MiB over the base defeats it, and the refusal names `WindowsEnvironment::with_heap_region`; placement is queued as H10 in `docs/plans/hardening.md` |
+/// | heap | `0x7FFC_0000_0000`, 1 MiB | the DLL range | [`with_heap_placed`](Self::with_heap_placed) (H10), run by `VMContext::new` and `WindowsEnvironment::from_process` after the stack: the stack's search, so a heap whose base is taken lands directly under the `VirtualAlloc` band, below the image range; `HeapAllocator::install`'s retry (64 steps of 1 MiB up) stays as a net |
 /// | synthetic TEB, PEB | `0x7FFD_0000_0000`, `0x7FFD_0010_0000` | the DLL range | used only by `PeProcess`, which has no other image mapped; it checks both against its own image and [`with_synthetic_bands_clear_of`](Self::with_synthetic_bands_clear_of) moves them |
-/// | trampolines | `0x7FFE_0000_0000`, 64 KiB | the DLL range | `Trampolines::install` retries 256 times, one region (64 KiB) up each time: 16 MiB of cluster defeats it, and the refusal names `WindowsEnvironment::with_trampoline_base`; H10, as for the heap |
+/// | trampolines | `0x7FFE_0000_0000`, 64 KiB | the DLL range | [`with_trampolines_placed`](Self::with_trampolines_placed) (H10), after the heap: the same search, so the region lands under whatever covers its base; `Trampolines::install`'s retry (256 steps of 64 KiB up) stays as a net |
 ///
 /// Only the stack was mapped with no retry at all, and it is the one that
-/// failed. The heap and the trampolines fail *loudly*, with an escape hatch,
-/// on a boot whose DLL cluster covers their base by more than their retry
-/// reach; on the boot measured it did not (the cluster was
-/// `0x7FFF_3E32_0000..0x7FFF_E9CE_7000`).
+/// failed first (wave 6 task BAND). The heap and the trampolines had a retry
+/// that failed *loudly* on a boot whose DLL cluster covered their base by
+/// more than its reach (64 MiB, 16 MiB), and that never told the layout where
+/// it had moved them; since H10 all three are placed by one search against
+/// the process, and `layout.heap()` / `layout.trampolines()` name what is
+/// mapped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AddressSpaceLayout {
     architecture: ProcessArchitecture,
@@ -1050,7 +1054,10 @@ fn occupied_by(process: &dyn crate::ProcessTrait) -> Vec<(u64, u64)> {
 /// or `None` if there is none.
 ///
 /// This is the search behind
-/// [`AddressSpaceLayout::with_stack_placed`], public so that a caller with
+/// [`AddressSpaceLayout::with_stack_placed`] (and, since H10,
+/// [`with_heap_placed`](AddressSpaceLayout::with_heap_placed) and
+/// [`with_trampolines_placed`](AddressSpaceLayout::with_trampolines_placed)),
+/// public so that a caller with
 /// its own idea of what is occupied can ask the same question: `remu64-tui`
 /// uses it to suggest a free top when a configured one collides, over the
 /// dump's memory alone (wave 6 task BAND, fix round 2).
