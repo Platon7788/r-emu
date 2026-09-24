@@ -904,7 +904,12 @@ const POPULATION_FLOOR: usize = 185;
 /// gate's printout over FAR — measured, not added.
 /// **74** since task 11b (2026-09-23: `pe_seh_host_oracle`), from the
 /// merged gate's printout over task 12 — measured, not added.
-const BINARY_FLOOR: usize = 74;
+/// **85** since task R9 slice T0 (2026-09-24: `win32_metadata_store`),
+/// the printout of `RDEX_REQUIRE_API_CENSUS=1 cargo test -p rdex --test
+/// api_census` over `a3f1020`. The floor had drifted again: it said 74
+/// while `402648d` held 84 sibling binaries, ten test files added since
+/// task 11b without this line moving.
+const BINARY_FLOOR: usize = 85;
 
 /// The ceiling on registered APIs that **no** counted test binary calls.
 ///
