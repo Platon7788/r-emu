@@ -444,7 +444,7 @@ mode.
 
 Only a minority of the suite runs a case in `Mode32` — the census prints how many tests, how
 many cases, and how many `CODE32` rows have a case of their own (<!-- census:mode32_tests -->59<!-- /census --> / <!-- census:mode32_cases -->665<!-- /census --> / <!-- census:code32_covered -->584<!-- /census --> of <!-- census:code32_total -->2267<!-- /census --> on
-<!-- census:differential_census_measured -->2026-09-23<!-- /census -->); the rest is twin-covered, which the census defines and floors separately. Everything
+<!-- census:differential_census_measured -->2026-09-24<!-- /census -->); the rest is twin-covered, which the census defines and floors separately. Everything
 twin-covered is the *same* handler, proven in 64-bit mode and then probed in both modes from
 identical state — real evidence for the arithmetic, and evidence for what the modes do
 differently only where the probe can reach it. That was closed on 2026-09-17
@@ -480,7 +480,7 @@ because conflating them has caused a wrong claim here before:
 | the census | every encoding `isa_surface.expected` says the engine *claims and executes* | is there an oracle case behind this encoding? |
 | `cargo xtask coverage` | every distinct encoding that actually appears in 101 shipped binaries (the 58 x64 + 43 x86 of the recorded sweep) | does the engine run the code people ship? |
 
-On **<!-- census:differential_census_measured -->2026-09-23<!-- /census -->** the census answered **CODE64: <!-- census:code64_covered -->2283<!-- /census --> covered / <!-- census:code64_uncovered -->0<!-- /census --> uncovered / <!-- census:code64_exempt -->135<!-- /census --> named exemptions
+On **<!-- census:differential_census_measured -->2026-09-24<!-- /census -->** the census answered **CODE64: <!-- census:code64_covered -->2283<!-- /census --> covered / <!-- census:code64_uncovered -->0<!-- /census --> uncovered / <!-- census:code64_exempt -->135<!-- /census --> named exemptions
 of <!-- census:code64_total -->2418<!-- /census -->**, and **CODE32: <!-- census:code32_covered -->584<!-- /census --> covered / <!-- census:code32_twin_covered -->1551<!-- /census --> twin-covered / <!-- census:code32_exempt -->132<!-- /census --> exempt / <!-- census:code32_residue -->0<!-- /census --> residue of <!-- census:code32_total -->2267<!-- /census -->**. That snapshot is carried here to say
 what shape the answer has; it moves with every wave, the command above is the authority, and the
 numbers in this paragraph and in the table below are held to `remu64/tests/census.recorded` — the
@@ -587,7 +587,7 @@ flowchart LR
 | **Function starts vs. PDB ground truth** | FuncPEval, measured 2026-09-23 **before task PAD's filler rule** and not re-measured since: x64 (543,564 starts) precision **0.970**, recall **0.993** · x86 (549,256): precision 0.942, recall 0.347 as starts, plus a 232,663-offer candidate tier at 0.998 precision | `█████████░` see note | `cargo xtask funcpeval --corpus <FuncPEval>` — dated, off-line, **not a gate step**; figures in `rdex/tests/funcpeval.recorded` |
 | **Instruments audited** | probed by injection in tasks 64, 86 and 91 (2026-09-06 to 2026-09-11); **not re-counted since**, and every oracle added after that is unprobed unless its own task says otherwise | not re-measured | `docs/plans/production.md`, "The instruments, probed rather than trusted — 2026-09-11" |
 | **Mutation coverage** | `remu64`: all 8 files in the sweep's scope measured (2026-09-03 to 2026-09-13) · 2615 mutants · 426 survivors, every one named and argued; the other 32 of the engine's 40 files are outside the scope, listed with the price of each. `rdex`: 2 files outside that sweep (`pe_relocations.rs`, `pe_exports.rs`, 2026-09-19) · 202 mutants · 21 survivors | `██░░░░░░░░` 8 of 40 engine files | `cargo xtask mutants --recheck` (the 8-file scope, `remu64/tests/mutants.recorded`); `rdex/tests/mutants.recorded` |
-| **Hand-written checks** | <!-- census:handwritten_unchecked -->1892<!-- /census --> of <!-- census:handwritten_population -->2264<!-- /census --> oracle-uncovered rows are run by no hand-written test (<!-- census:handwritten_binaries -->124<!-- /census --> binaries, <!-- census:handwritten_encodings -->1142<!-- /census --> encodings) | `██░░░░░░░░` <!-- census:handwritten_checked_pct -->16.4<!-- /census -->% | the census command above |
+| **Hand-written checks** | <!-- census:handwritten_unchecked -->1892<!-- /census --> of <!-- census:handwritten_population -->2264<!-- /census --> oracle-uncovered rows are run by no hand-written test (<!-- census:handwritten_binaries -->125<!-- /census --> binaries, <!-- census:handwritten_encodings -->1142<!-- /census --> encodings) | `██░░░░░░░░` <!-- census:handwritten_checked_pct -->16.4<!-- /census -->% | the census command above |
 
 **Read the last three rows as the honest ones.** The rows above them say what has been proven;
 these say what has not been *asked*. Every number in a census row — the ISA rows, the structures row, the
