@@ -474,6 +474,16 @@ fn unmap_range<S: RegionSlot>(regions: &mut BTreeMap<u64, S>, addr: u64, end: u6
     Ok(())
 }
 
+/// The message [`CowMemory::read`] refuses with when an overlay region starts
+/// at the address being read and `find_region` did not report it: the page
+/// filter has fallen out of step with the overlay map. Stated once because the
+/// `debug_assert!` and the returned `InternalError` both carry it.
+fn hidden_overlay_region(addr: u64) -> String {
+    format!(
+        "overlay region at {addr:#x} is hidden from find_region (page filter out of step with the overlay)"
+    )
+}
+
 /// The message [`CowMemory::unmap`] refuses a base-backed page with.
 ///
 /// One function so the wording is stated once. `tests/memory_model_test.rs`'s
@@ -1478,6 +1488,9 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
     ///
     /// A region found here is this memory's own: if a clone still shares it,
     /// it is copied first (and the page map with it, if that is shared too).
+    /// So calling this unshares the region — code that only wants to look
+    /// should call [`find_region`](MemoryTrait::find_region), which never
+    /// copies.
     /// A miss never copies a region. A miss that gets past the Bloom filter
     /// and the hint may unshare the page *map* — its pointers — which the
     /// next write to this clone would have done anyway; the callers only ask
@@ -1533,6 +1546,11 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
     fn read(&self, addr: u64, buf: &mut [u8]) -> Result<()> {
         let mut offset = 0;
         let mut current_addr = addr;
+        // Checked: an access whose end is past `u64::MAX` is refused by name
+        // rather than wrapped (release) or panicked on (debug). The engine
+        // passes a guest's address and length through unchanged, so this is
+        // the first place that can refuse it.
+        let read_end = region_end(addr, buf.len(), "read")?;
 
         while offset < buf.len() {
             // First check overlay
@@ -1575,7 +1593,6 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
                 // reaches the caller restated below. Only the overlay branch
                 // above has to check for itself, because it copies out of a
                 // region directly.
-                let read_end = addr + buf.len() as u64;
                 let chunk_end = self
                     .overlay
                     .range(current_addr..)
@@ -1584,6 +1601,19 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
                     .filter(|&start| start < read_end)
                     .unwrap_or(read_end);
                 let chunk_len = (chunk_end - current_addr) as usize;
+
+                // A chunk that ends where it starts means an overlay region
+                // begins at `current_addr` and `find_region` did not see it —
+                // the page filter is out of step with the map. The filter and
+                // the map are separate fields (and since COWSNAP are cloned
+                // separately), so this is refused by name rather than looped
+                // on forever, which is what a zero-length chunk did.
+                debug_assert!(chunk_len > 0, "{}", hidden_overlay_region(current_addr));
+                if chunk_len == 0 {
+                    return Err(EmulatorError::InternalError(hidden_overlay_region(
+                        current_addr,
+                    )));
+                }
 
                 // The base is only being asked for this chunk, so a fault
                 // from it reports the bytes remaining in the *chunk*. The
@@ -1623,7 +1653,7 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
     fn write(&mut self, addr: u64, data: &[u8]) -> Result<()> {
         let mut offset = 0;
         let mut current_addr = addr;
-        let access_end = addr + data.len() as u64;
+        let access_end = region_end(addr, data.len(), "write")?;
 
         // All-or-nothing, for the reason [`MemoryTrait::write`]'s doc gives and
         // measured the same way: a store that cannot finish must not start.
@@ -1711,7 +1741,7 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
     fn write_code(&mut self, addr: u64, data: &[u8]) -> Result<()> {
         let mut offset = 0;
         let mut current_addr = addr;
-        let access_end = addr + data.len() as u64;
+        let access_end = region_end(addr, data.len(), "write_code")?;
 
         while offset < data.len() {
             let page_addr = current_addr & !(PS - 1);
@@ -2754,5 +2784,100 @@ mod tests {
 
         cow.write_u8(0x800, 7).unwrap();
         assert_eq!(cow.read_u8(0x800).unwrap(), 7);
+    }
+
+    /// Run `f` on its own thread and give it `seconds` to return. A read that
+    /// fails to advance spins forever, and a test that hangs is not a test
+    /// that fails, so the hang is turned into a failure here. On a timeout the
+    /// spinning thread is left behind; the harness ends the process when the
+    /// tests are done.
+    ///
+    /// `Err` carries the thread's panic message, if it panicked.
+    fn within<R: Send + 'static>(
+        seconds: u64,
+        f: impl FnOnce() -> R + Send + 'static,
+    ) -> std::result::Result<R, String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        match rx.recv_timeout(std::time::Duration::from_secs(seconds)) {
+            Ok(value) => Ok(value),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                panic!("did not return within {seconds} s: the access loop failed to advance")
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                let payload = worker.join().expect_err("the sender only drops on a panic");
+                Err(payload
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+                    .unwrap_or_default())
+            }
+        }
+    }
+
+    /// COWSNAP review finding 1: the page filter and the overlay map are two
+    /// fields, and since COWSNAP they are cloned separately (the map by
+    /// reference count, the filter by copy). If they ever fall out of step so
+    /// that the filter hides a region the map holds, `read`'s base branch
+    /// computed a chunk that ended where it started — at that region — and
+    /// looped forever (task COWSNAP's injection A, which hung the property
+    /// test for ten minutes). It must refuse instead, by name.
+    ///
+    /// A debug build stops at the `debug_assert!`, a release build returns
+    /// the error; both carry the same message, and both are accepted here.
+    #[test]
+    fn a_page_filter_out_of_step_with_the_overlay_is_refused_and_not_a_hang() {
+        let mut base = OwnedMemory::<DEFAULT_PAGE_SIZE>::new();
+        base.map(0x1000, 0x2000, Permission::READ | Permission::WRITE)
+            .unwrap();
+        let mut cow = CowMemory::new(base);
+        cow.write(0x1800, &[1]).unwrap();
+        // The out-of-step state: the overlay holds the page at 0x1000, the
+        // filter says nothing is there.
+        cow.page_filter = [0; FILTER_WORDS];
+
+        let outcome = within(10, move || {
+            let mut buf = [0u8; 4];
+            cow.read(0x1000, &mut buf).map(|()| buf)
+        });
+        let message = match outcome {
+            Ok(Err(EmulatorError::InternalError(message))) => message,
+            Err(panic) => panic,
+            Ok(other) => panic!("expected the out-of-step filter to be refused, got {other:?}"),
+        };
+        assert!(
+            message.contains("overlay region at 0x1000 is hidden from find_region"),
+            "{message}"
+        );
+    }
+
+    /// COWSNAP review finding 1, second half: an access whose end is past
+    /// `u64::MAX` is refused with the module's named range error. `read`,
+    /// `write` and `write_code` each computed `addr + len` unchecked, which
+    /// panicked in a debug build and wrapped in a release one. The engine does
+    /// not refuse such an access before it gets here: `mem_read_with_hooks`
+    /// hands the guest's address and length to `MemoryTrait::read` as they
+    /// are.
+    #[test]
+    fn a_cow_access_that_runs_past_the_top_of_the_address_space_is_refused() {
+        let top = u64::MAX - 1;
+        let refused = |what: &str, outcome: std::result::Result<Result<()>, String>| match outcome {
+            Ok(Err(EmulatorError::InvalidArgument(message))) => {
+                assert!(message.contains("above u64::MAX"), "{what}: {message}")
+            }
+            other => panic!("{what}: expected the range error, got {other:?}"),
+        };
+
+        let cow = CowMemory::new(OwnedMemory::<DEFAULT_PAGE_SIZE>::new());
+        refused("read", within(10, move || cow.read(top, &mut [0u8; 4])));
+        let mut cow = CowMemory::new(OwnedMemory::<DEFAULT_PAGE_SIZE>::new());
+        refused("write", within(10, move || cow.write(top, &[1, 2, 3, 4])));
+        let mut cow = CowMemory::new(OwnedMemory::<DEFAULT_PAGE_SIZE>::new());
+        refused(
+            "write_code",
+            within(10, move || cow.write_code(top, &[1, 2, 3, 4])),
+        );
     }
 }

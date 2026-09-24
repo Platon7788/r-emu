@@ -243,7 +243,7 @@ pub enum EmulatorError {
     UnalignedMemoryAccess(u64),
     /// An invariant this crate believes in did not hold.
     ///
-    /// Two places construct it, and neither expects to.
+    /// Three places construct it, and none expects to.
     ///
     /// `remu64-protocol` does, for a memory peer that *refused* a request — a
     /// case that must not be reported as
@@ -260,6 +260,12 @@ pub enum EmulatorError {
     /// failure is silent: a short window makes the decoder say `NoMoreBytes`,
     /// which the decode loop answers by fetching again, so either bug is a
     /// **hang** rather than an error unless something refuses it.
+    ///
+    /// `CowMemory::read` does, when an overlay region starts at the address
+    /// being read and its page filter hid it from `find_region`: the filter
+    /// and the overlay map have fallen out of step. The base branch would
+    /// otherwise read a zero-length chunk and loop forever — the same shape
+    /// as above, a hang unless refused (task COWSNAP, review finding 1).
     InternalError(String),
     /// A far `JMP`, far `CALL` or `RETF` would load a CS selector whose code
     /// width is not the engine's own, or that the engine cannot show is — and
