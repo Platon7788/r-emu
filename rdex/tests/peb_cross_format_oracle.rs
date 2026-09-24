@@ -214,6 +214,113 @@ fn the_process_heap_in_the_peb_is_the_handle_the_environment_hands_out() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// H10 fix round 1 (I1, I2): the heap *moves* when the process holds its band,
+// and `PEB.ProcessHeap` has to move with it on every path that installs it.
+// ---------------------------------------------------------------------------
+
+/// Where the 64-bit and 32-bit layouts prefer the heap. An image mapped there
+/// forces `VMContext::new` and `WindowsEnvironment::from_process` to place it
+/// somewhere else, while `PeProcess` wrote its PEB from the default band.
+const DEFAULT_HEAP_BASE_64: u64 = 0x0000_7FFC_0000_0000;
+const DEFAULT_HEAP_BASE_32: u64 = 0x7000_0000;
+
+/// `mov eax, fs:[0x30]; mov eax, [eax + 0x18]; ret` — `PEB32.ProcessHeap`.
+const LOAD_PROCESS_HEAP_32: [u8; 10] = [0x64, 0xA1, 0x30, 0x00, 0x00, 0x00, 0x8B, 0x40, 0x18, 0xC3];
+
+/// A PE32 process over `code`, mapped at `base`.
+fn pe32_process(code: Vec<u8>, base: u64) -> PeProcess {
+    let bytes = Fixture::x86()
+        .section(Section::text(code))
+        .reloc_block(
+            TEXT_RVA,
+            &[(IMAGE_REL_BASED_ABSOLUTE, 0), (IMAGE_REL_BASED_ABSOLUTE, 0)],
+        )
+        .build();
+    PeProcess::from_bytes_at("x8-fixture32.exe", &bytes, base).unwrap()
+}
+
+/// Both processes whose image sits on the default heap base, with the
+/// guest's inline read of `PEB.ProcessHeap` as their code, the PEB field's
+/// offset and width, and a name for the failure message.
+fn processes_over_the_heap_band() -> [(PeProcess, u64, &'static str); 2] {
+    [
+        (
+            pe_process(thunk(&LOAD_PROCESS_HEAP), Some(DEFAULT_HEAP_BASE_64)),
+            0x30,
+            "x64",
+        ),
+        (
+            pe32_process(LOAD_PROCESS_HEAP_32.to_vec(), DEFAULT_HEAP_BASE_32),
+            0x18,
+            "x86",
+        ),
+    ]
+}
+
+/// **I2, the executor path.** The image is on the default heap base, so the
+/// heap moves; the guest's own inline `PEB.ProcessHeap` read and
+/// `GetProcessHeap`'s handle must still be one number, at both widths.
+#[test]
+fn a_moved_heap_is_what_the_peb_names_through_the_executor() {
+    for (process, _, width) in processes_over_the_heap_band() {
+        let entry = process.base() + u64::from(TEXT_RVA);
+        let mut executor = FunctionExecutor::new(&process).unwrap();
+        let handle = executor
+            .install_windows_environment()
+            .unwrap()
+            .state()
+            .heap
+            .handle();
+        assert_ne!(
+            handle,
+            process.peb().process_heap(),
+            "{width}: the heap did not move off the image, so this case measured nothing"
+        );
+        assert_eq!(handle, executor.vm_context.layout.heap().base);
+
+        executor
+            .execute_function(entry, Vec::new())
+            .unwrap_or_else(|error| panic!("{width}: {error:#}"));
+        assert_eq!(
+            executor.get_return_value(),
+            handle,
+            "{width}: the guest's inline PEB.ProcessHeap read and GetProcessHeap disagree once the heap has moved"
+        );
+    }
+}
+
+/// **I1's red, the manual path.** A caller that builds the environment with
+/// `WindowsEnvironment::from_process` and installs it into its own
+/// `VMContext` — the route `from_process`'s docs name for moving the heap —
+/// gets a PEB whose `ProcessHeap` is the heap that was installed. Before the
+/// republish moved into `WindowsEnvironment::install` the field kept the
+/// default band's base, which is where the image is.
+#[test]
+fn a_moved_heap_is_what_the_peb_names_through_from_process_and_install() {
+    for (process, offset, width) in processes_over_the_heap_band() {
+        let mut environment = rdex::WindowsEnvironment::from_process(&process).unwrap();
+        let mut context = rdex::VMContext::new(&process).unwrap();
+        environment.install(&mut context.engine).unwrap();
+        let handle = environment.state().heap.handle();
+        assert_ne!(
+            handle,
+            process.peb().process_heap(),
+            "{width}: the heap did not move off the image, so this case measured nothing"
+        );
+
+        let field = process.peb().base() + offset;
+        let in_the_peb = if width == "x64" {
+            context.engine.memory.read_u64(field).unwrap()
+        } else {
+            u64::from(context.engine.memory.read_u32(field).unwrap())
+        };
+        assert_eq!(
+            in_the_peb, handle,
+            "{width}: PEB.ProcessHeap is {in_the_peb:#x} but the installed heap is {handle:#x}"
+        );
+    }
+}
 /// `IsDebuggerPresent` now goes *through* the synthetic PEB rather than
 /// short-circuiting on a null pointer, and the two paths a guest can take —
 /// calling the shim, or inlining the same byte read — agree.

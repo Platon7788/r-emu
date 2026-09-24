@@ -760,7 +760,11 @@ impl AddressSpaceLayout {
             .bands()
             .into_iter()
             .filter(|other| *other != band)
-            .map(|other| (other.base, other.end()))
+            // Every other band reaches `PLACEMENT_GUARD` further down, so a
+            // band moved under it ends that far short of it (H10 fix round 1,
+            // M1). No preferred placement has another band that close above
+            // it, so a band nothing is in still stays where it was.
+            .map(|other| (other.base.saturating_sub(PLACEMENT_GUARD), other.end()))
             .collect();
         obstacles.extend_from_slice(occupied);
 
@@ -1032,6 +1036,31 @@ enum PlacedBand {
     Heap,
     Trampolines,
 }
+
+/// Unmapped space a placed band keeps between its end and the base of any
+/// other band above it: 1 MiB.
+///
+/// # Why there is one
+///
+/// The search moves a band down to the highest free top, and the highest
+/// free top under another band is that band's base. For the 64-bit heap that
+/// band is `VirtualAlloc`'s, whose base is the **first** address
+/// `VirtualAlloc(NULL, …)` hands out — so a displaced heap sat flush against
+/// the guest's first live allocation, and a write that ran off the heap's end
+/// landed in a block instead of faulting on unmapped memory. At its preferred
+/// place the heap has nothing mapped above it; the gap keeps that true after
+/// a move (H10 fix round 1, M1).
+///
+/// # Why 1 MiB
+///
+/// It is the gap the 32-bit layout already leaves between every pair of its
+/// bands, and it is one default heap: an overrun would have to be as long as
+/// the heap itself to cross it. It is also exactly the step of
+/// `HeapAllocator::install`'s retry, so the net's first step off a displaced
+/// heap lands in the gap, not in the `VirtualAlloc` band. It applies to every
+/// placed band and every band above it — one rule rather than a special
+/// case — and costs 1 MiB of address space only when a band has moved.
+const PLACEMENT_GUARD: u64 = 0x10_0000;
 
 /// What `process` says it holds: its
 /// [`captured_ranges`](crate::ProcessTrait::captured_ranges) and its modules'
@@ -1499,7 +1528,8 @@ mod tests {
     /// A mapped page in the band puts the top under it, and a band the search
     /// then lands on is stepped over rather than overlapped: in a 32-bit layout
     /// the `VirtualAlloc` band sits directly below the stack, so a stack moved
-    /// one page down would overlap it, and the answer is the gap under it.
+    /// one page down would overlap it, and the answer is the gap under it —
+    /// [`PLACEMENT_GUARD`] short of it since H10 fix round 1.
     #[test]
     fn a_stack_over_a_mapped_page_moves_under_it_and_over_every_other_band() {
         let layout = AddressSpaceLayout::for_architecture(ProcessArchitecture::X86).unwrap();
@@ -1509,8 +1539,8 @@ mod tests {
             .unwrap();
         assert_eq!(
             placed.stack().end(),
-            layout.virtual_alloc().base,
-            "the stack must land directly under the VirtualAlloc band it would otherwise overlap"
+            layout.virtual_alloc().base - PLACEMENT_GUARD,
+            "the stack must land one guard under the VirtualAlloc band it would otherwise overlap"
         );
         assert_eq!(placed.stack().size, layout.stack().size);
         for band in placed.bands() {
@@ -1633,7 +1663,8 @@ mod tests {
 
     /// One mapped page at the base, known only to `is_mapped` (the account of
     /// ranges is empty): the 64-bit heap steps under the `VirtualAlloc` band
-    /// directly below it, rather than overlapping it; the 32-bit heap, which
+    /// below it, one [`PLACEMENT_GUARD`] short of it, rather than overlapping
+    /// it; the 32-bit heap, which
     /// has no band below it, lands directly under the page. This is the test
     /// that goes red if the last candidate is not asked about.
     #[test]
@@ -1643,7 +1674,10 @@ mod tests {
         let placed = layout
             .with_heap_clear_of(&[], |address| address == taken)
             .unwrap();
-        assert_eq!(placed.heap().end(), layout.virtual_alloc().base);
+        assert_eq!(
+            placed.heap().end(),
+            layout.virtual_alloc().base - PLACEMENT_GUARD
+        );
         assert_eq!(placed.heap().size, layout.heap().size);
 
         let layout = AddressSpaceLayout::for_architecture(ProcessArchitecture::X86).unwrap();
@@ -1726,9 +1760,48 @@ mod tests {
             .with_heap_clear_of(&[(tail_page + 0xF00, tail_page + 0xF01)], |_| false)
             .unwrap();
         assert_eq!(placed.heap().size, 0x1800);
-        // Two whole pages directly under the `VirtualAlloc` band: searched as
+        // Two whole pages one guard under the `VirtualAlloc` band: searched as
         // 0x1800 bytes the base would be 0x800 short of a page.
-        assert_eq!(placed.heap().base, layout.virtual_alloc().base - 0x2000);
+        assert_eq!(
+            placed.heap().base,
+            layout.virtual_alloc().base - PLACEMENT_GUARD - 0x2000
+        );
+    }
+
+    /// H10 fix round 1, M1: a displaced 64-bit heap does not end flush
+    /// against the `VirtualAlloc` band, whose base is the first address
+    /// `VirtualAlloc(NULL, …)` hands out. The page directly under that base
+    /// and every page up to [`PLACEMENT_GUARD`] below it stay unmapped, so a
+    /// write off the heap's end faults instead of landing in a live block;
+    /// and a slot that would be free only without the guard is not taken.
+    #[test]
+    fn a_displaced_64_bit_heap_keeps_a_guard_under_the_virtual_alloc_band() {
+        let layout = AddressSpaceLayout::for_architecture(ProcessArchitecture::X64).unwrap();
+        let virtual_alloc = layout.virtual_alloc().base;
+        let placed = layout
+            .with_heap_clear_of(&[(layout.heap().base, layout.heap().base + 1)], |_| false)
+            .unwrap();
+        let heap = placed.heap();
+        assert!(
+            heap.end() + PLACEMENT_GUARD <= virtual_alloc,
+            "the heap {:#x}..{:#x} ends less than {PLACEMENT_GUARD:#x} under the VirtualAlloc band at {virtual_alloc:#x}",
+            heap.base,
+            heap.end()
+        );
+        assert_eq!(heap.end(), virtual_alloc - PLACEMENT_GUARD);
+
+        // The guard is not only where the search happens to stop: with
+        // memory mapped so that the only free heap-sized slot near the top is
+        // flush against the band, the heap goes under that memory instead.
+        let flush = (virtual_alloc - heap.size, virtual_alloc);
+        let blocker = (virtual_alloc - 0x30_0000, flush.0);
+        let placed = layout
+            .with_heap_clear_of(
+                &[(layout.heap().base, layout.heap().base + 1), blocker],
+                |_| false,
+            )
+            .unwrap();
+        assert_eq!(placed.heap().end(), blocker.0);
     }
 
     /// No room is an error naming the band and the floor, for the heap and

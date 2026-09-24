@@ -935,3 +935,143 @@ fn a_module_over_the_heap_and_trampolines_moves_both() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// H10 fix round 1: the retry net (M3) and two more cost and refusal cases (M4).
+// ---------------------------------------------------------------------------
+
+/// **M3, the net that keeps its band.** Memory mapped over the placed heap
+/// and trampolines *after* `VMContext::new` placed them is the one case
+/// `install`'s retry still decides. It moves each one region up — into free
+/// space here — and the layout adopts where it went, so `layout.heap()`,
+/// `layout.trampolines()`, the executor's layout and `GetProcessHeap` all
+/// name what is mapped.
+#[test]
+fn memory_mapped_over_the_bands_after_placement_is_stepped_over_and_the_layout_follows() {
+    let mut executor = FunctionExecutor::new(&FakeProcess {
+        architecture: ProcessArchitecture::X64,
+    })
+    .unwrap();
+    let placed = executor.vm_context.layout;
+    for band in [placed.heap(), placed.trampolines()] {
+        executor
+            .vm_context
+            .engine
+            .memory
+            .map(band.base, 0x1000, Permission::READ)
+            .unwrap();
+    }
+    executor.install_windows_environment().unwrap();
+
+    let environment = executor.windows_environment().unwrap();
+    let layout = *environment.layout();
+    let state = environment.state();
+    assert_eq!(state.heap.handle(), placed.heap().base + placed.heap().size);
+    assert_eq!(
+        state.trampolines.base(),
+        placed.trampolines().base + placed.trampolines().size
+    );
+    assert_eq!(layout.heap().base, state.heap.handle());
+    assert_eq!(layout.trampolines().base, state.trampolines.base());
+    assert_eq!(
+        executor.vm_context.layout, layout,
+        "the executor's layout must follow the environment's once the net has moved a band"
+    );
+    let handle = layout.heap().base;
+    assert_eq!(get_process_heap(&mut executor), handle);
+}
+
+/// **M3, the net that would walk into a band.** At 32 bits the retry steps a
+/// heap whose band was mapped over for 2 MiB from `0x7000_0000` to
+/// `0x7020_0000`, the synthetic TEB's band. That is refused, naming the band
+/// and the escape hatch, instead of installed.
+#[test]
+fn a_net_move_into_another_band_is_refused_naming_it() {
+    let mut executor = FunctionExecutor::new(&FakeProcess {
+        architecture: ProcessArchitecture::X86,
+    })
+    .unwrap();
+    let heap = executor.vm_context.layout.heap();
+    executor
+        .vm_context
+        .engine
+        .memory
+        .map(heap.base, 2 * MIB as usize, Permission::READ)
+        .unwrap();
+    let error = match executor.install_windows_environment() {
+        Ok(_) => panic!("the retry landed the heap in the TEB band and was installed"),
+        Err(error) => format!("{error:#}"),
+    };
+    assert!(error.contains("synthetic TEB"), "said: {error}");
+    assert!(error.contains("with_heap_region"), "said: {error}");
+}
+
+/// **M4, cost with the heap displaced.** One captured page every MiB for
+/// 256 MiB under the slot a displaced heap would take (one guard under the
+/// `VirtualAlloc` band), plus one page on the heap's base and one on the
+/// trampolines': the heap walks past all 256 ranges and the trampolines move
+/// too, and the memory is asked about no more pages than one of each band's
+/// final candidate.
+#[test]
+fn placing_a_displaced_heap_past_many_sparse_regions_costs_regions_not_pages() {
+    const GUARD: u64 = 0x10_0000; // `PLACEMENT_GUARD`, private to rdex.
+    let preferred = AddressSpaceLayout::for_architecture(ProcessArchitecture::X64).unwrap();
+    let slot_top = preferred.virtual_alloc().base - GUARD;
+    let mut regions: Vec<(u64, u64)> = (1..=256u64)
+        .rev()
+        .map(|index| {
+            let start = slot_top - index * MIB;
+            (start, start + 0x1000)
+        })
+        .collect();
+    let lowest = regions[0].0;
+    regions.push((preferred.heap().base, preferred.heap().base + 0x1000));
+    regions.push((
+        preferred.trampolines().base,
+        preferred.trampolines().base + 0x1000,
+    ));
+    regions.sort_unstable();
+    let probes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let process = DumpShapedProcess {
+        regions,
+        probes: std::sync::Arc::clone(&probes),
+    };
+    let context = rdex::VMContext::new(&process).unwrap();
+    let layout = context.layout;
+    assert!(
+        layout.heap().end() <= lowest,
+        "the heap {:#x}..{:#x} is not below the lowest region {lowest:#x}",
+        layout.heap().base,
+        layout.heap().end()
+    );
+    assert_ne!(layout.trampolines(), preferred.trampolines());
+    let asked = probes.load(std::sync::atomic::Ordering::Relaxed);
+    let one_of_each = (layout.stack().size
+        + layout.heap().size.div_ceil(0x1000) * 0x1000
+        + layout.trampolines().size.div_ceil(0x1000) * 0x1000)
+        / 0x1000;
+    assert!(
+        asked <= one_of_each,
+        "placing the bands asked about {asked} pages; one of each band is {one_of_each}, so a search walked page by page past the regions it had been told about"
+    );
+}
+
+/// **M4, no room through `VMContext::new`.** A 32-bit process whose captured
+/// ranges cover everything from the conventional image base up through the
+/// heap's band leaves the heap nowhere: the executor is refused, and the
+/// refusal says which placement failed, naming the band and the floor.
+#[test]
+fn a_process_that_leaves_the_heap_no_room_is_refused_by_vm_context_naming_it() {
+    let process = RandomProcess {
+        architecture: ProcessArchitecture::X86,
+        captured: vec![(0x40_0000, 0x7010_0000)],
+        modules: Vec::new(),
+    };
+    let error = match rdex::VMContext::new(&process) {
+        Ok(_) => panic!("nothing between the floor and the heap's band is free"),
+        Err(error) => format!("{error:#}"),
+    };
+    assert!(error.contains("placing the guest heap"), "said: {error}");
+    assert!(error.contains("no room"), "said: {error}");
+    assert!(error.contains("0x401000"), "said: {error}");
+}

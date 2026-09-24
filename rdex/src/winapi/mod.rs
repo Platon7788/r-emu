@@ -820,6 +820,11 @@ pub struct WindowsEnvironment {
     /// Syscall number to the API name bound to it. Empty by default; see
     /// [`crate::syscall`] for why no numbers are guessed.
     syscalls: HashMap<u64, String>,
+    /// The PEB the process invented, when it invented one — kept so that
+    /// [`install`](Self::install) can republish `PEB.ProcessHeap` as the
+    /// heap it really installed. `None` for a dump (its PEB is real) and for
+    /// an environment built by hand.
+    synthetic_peb: Option<crate::peb::SyntheticPeb>,
     installed: bool,
 }
 
@@ -848,6 +853,7 @@ impl WindowsEnvironment {
                 .expect("the x64 layout is validated by rdex's own tests"),
             handlers: HashMap::new(),
             syscalls: HashMap::new(),
+            synthetic_peb: None,
             installed: false,
         }
     }
@@ -934,6 +940,7 @@ impl WindowsEnvironment {
         let mut environment = Self::for_layout(teb, layout);
         environment.state.modules = process.list_modules();
         environment.state.dynamic_function_tables = process.dynamic_function_tables();
+        environment.synthetic_peb = process.synthetic_peb();
         Ok(environment)
     }
 
@@ -1021,6 +1028,30 @@ impl WindowsEnvironment {
 
         self.state.trampolines.install(engine)?;
         self.state.heap.install(engine)?;
+        self.adopt_where_the_net_put_them()?;
+
+        // `PEB.ProcessHeap` and `GetProcessHeap` have to be one number. A
+        // synthetic PEB was written from its process's own layout, whose heap
+        // band is the default — but this environment's heap can be somewhere
+        // else: placed off a process that holds the default band (H10), moved
+        // by `with_heap_region`, or moved by `install`'s retry. A stale
+        // `ProcessHeap` is worse than none: a guest that allocates through
+        // `GetProcessHeap` and frees through its own inline PEB read hands the
+        // block to an allocator that does not own it. So the real handle is
+        // republished here, where every path that installs the heap passes —
+        // `FunctionExecutor::install_windows_environment` and a caller that
+        // builds the environment with `from_process` and installs it itself
+        // (H10 fix round 1, I1; the republish used to live only in the
+        // executor).
+        if let Some(peb) = &self.synthetic_peb {
+            peb.write_process_heap(&mut engine.memory, self.state.heap.handle())
+                .map_err(|error| {
+                    EmulatorError::HookError(format!(
+                        "republishing PEB.ProcessHeap as the installed heap's handle {:#x}: {error:#}",
+                        self.state.heap.handle()
+                    ))
+                })?;
+        }
 
         // `installed` is set last, after the default API set is in place. Set
         // before, a failure inside `register_defaults` would leave a
@@ -1028,6 +1059,54 @@ impl WindowsEnvironment {
         // idempotence check then refuses to try again.
         self.register_defaults()?;
         self.installed = true;
+        Ok(())
+    }
+
+    /// Make the layout name where `install`'s retry put the heap and the
+    /// trampolines, or refuse naming the band it walked into.
+    ///
+    /// # Why the retry is made layout-aware rather than an error
+    ///
+    /// Since H10 the layout is placed against the process before anything is
+    /// installed, so the retry in `HeapAllocator::install` /
+    /// `Trampolines::install` (one region further up, 64 or 256 times) fires
+    /// only for memory mapped *after* placement — a caller that built the
+    /// environment with [`from_process`](Self::from_process) and mapped
+    /// something over `layout().heap()` before installing. The spec keeps
+    /// that retry as a net. Refusing every time it fires would turn the net
+    /// into a second refusal and leave it untestable as a net; letting it
+    /// fire silently leaves `layout().heap()` naming a band nothing is mapped
+    /// in, and at 32 bits walks the heap from `0x7000_0000` into the synthetic
+    /// TEB's band two steps up. So the address the retry chose is **adopted
+    /// through the layout's own movers**, which re-validate it: a move into
+    /// free space is kept and the layout says so, and a move into another band
+    /// is refused here, naming the band and the escape hatch, instead of
+    /// running with two bands on one page.
+    fn adopt_where_the_net_put_them(&mut self) -> Result<()> {
+        let heap = (self.state.heap.handle(), self.layout.heap());
+        if heap.0 != heap.1.base {
+            self.layout = self
+                .layout
+                .with_heap_region(heap.0, heap.1.size)
+                .map_err(|error| {
+                    EmulatorError::HookError(format!(
+                        "the heap's band at {:#x} was mapped over after the layout was placed, and install's retry moved the heap to {:#x}, where the layout refuses it: {error:#}. Choose an unused range with WindowsEnvironment::with_heap_region.",
+                        heap.1.base, heap.0
+                    ))
+                })?;
+        }
+        let trampolines = (self.state.trampolines.base(), self.layout.trampolines());
+        if trampolines.0 != trampolines.1.base {
+            self.layout = self
+                .layout
+                .with_trampoline_base(trampolines.0)
+                .map_err(|error| {
+                    EmulatorError::HookError(format!(
+                        "the trampoline band at {:#x} was mapped over after the layout was placed, and install's retry moved the trampolines to {:#x}, where the layout refuses them: {error:#}. Choose an unused range with WindowsEnvironment::with_trampoline_base.",
+                        trampolines.1.base, trampolines.0
+                    ))
+                })?;
+        }
         Ok(())
     }
 

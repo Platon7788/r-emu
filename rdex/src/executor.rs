@@ -235,21 +235,15 @@ impl<'a> FunctionExecutor<'a> {
             .environment
             .as_mut()
             .expect("the environment was just installed");
+        // `install` republishes `PEB.ProcessHeap` as the heap it installed
+        // (H10 fix round 1: it used to be done here, which left a caller who
+        // installs an environment from `WindowsEnvironment::from_process`
+        // itself with a stale field), and adopts into its layout wherever
+        // install's retry had to move the heap or the trampolines.
         environment.install(&mut self.vm_context.engine)?;
-
-        // `PEB.ProcessHeap` and `GetProcessHeap` have to be one number. The
-        // process filled the field from the address-space layout's heap band
-        // when it built its PEB, which is the right answer for every default
-        // configuration — but `WindowsEnvironment::with_heap_region` can have
-        // moved the heap since, and a stale `ProcessHeap` is worse than none: a
-        // guest that allocates through `GetProcessHeap` and frees through its
-        // own inline PEB read would hand the block to an allocator that does
-        // not own it. So the environment's real handle is republished here,
-        // where both facts are in hand, rather than left to agree by luck.
-        let heap_handle = environment.state().heap.handle();
-        if let Some(peb) = self.process.synthetic_peb() {
-            peb.write_process_heap(&mut self.vm_context.engine.memory, heap_handle)?;
-        }
+        // One statement of where the bands are: the executor's layout follows
+        // the environment's, which differs only if the retry moved something.
+        self.vm_context.layout = *environment.layout();
 
         Ok(self
             .environment
