@@ -45,7 +45,7 @@
 //! backstop for an invariant is not redundant with the invariant.
 
 use crate::process_trait::ProcessArchitecture;
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 
 use crate::winapi::{
     DEFAULT_HEAP_BASE, DEFAULT_HEAP_SIZE, DEFAULT_TRAMPOLINE_BASE, DEFAULT_TRAMPOLINE_SLOTS,
@@ -621,14 +621,7 @@ impl AddressSpaceLayout {
         process: &dyn crate::ProcessTrait,
         is_mapped: impl Fn(u64) -> bool,
     ) -> Result<Self> {
-        let mut occupied = process.captured_ranges();
-        occupied.extend(process.list_modules().iter().map(|module| {
-            (
-                module.base_address,
-                module.base_address.saturating_add(module.size),
-            )
-        }));
-        self.with_stack_clear_of(&occupied, is_mapped)
+        self.with_stack_clear_of(&occupied_by(process), is_mapped)
     }
 
     /// [`with_stack_placed`](Self::with_stack_placed) over an explicit list of
@@ -636,35 +629,163 @@ impl AddressSpaceLayout {
     /// other bands are added to the list, and the search is
     /// [`highest_free_top`].
     pub(crate) fn with_stack_clear_of(
-        mut self,
+        self,
         occupied: &[(u64, u64)],
         is_mapped: impl Fn(u64) -> bool,
     ) -> Result<Self> {
-        let size = self.stack.size;
-        let floor = self.stack_search_floor();
-        let preferred_top = self.stack.end();
+        self.with_band_clear_of(PlacedBand::Stack, occupied, is_mapped)
+    }
+
+    /// The same layout with the heap moved down, if it has to be, clear of
+    /// everything `process` says it holds, everything `is_mapped` answers
+    /// `true` for, and every other band — the search
+    /// [`with_stack_placed`](Self::with_stack_placed) runs for the stack, run
+    /// for the heap (H10 in `docs/plans/hardening.md`).
+    ///
+    /// # Why the heap is placed and not only retried
+    ///
+    /// The 64-bit heap prefers `0x7FFC_0000_0000`, inside the range Windows
+    /// loads 64-bit DLLs into, whose base is chosen once per boot. Until H10
+    /// the only thing between it and a dump's DLL cluster was
+    /// `HeapAllocator::install`'s retry — 64 steps of one heap size (1 MiB)
+    /// upward — which asks the engine and not this layout: a cluster covering
+    /// more than 64 MiB from the base made `install_windows_environment`
+    /// refuse, and a retry that succeeded left `layout.heap()` naming a band
+    /// the heap was not in. At 32 bits the same retry walked from
+    /// `0x7000_0000` into the synthetic TEB's band two steps up. The retry
+    /// stays in `install`, as a net under this placement rather than as the
+    /// placement.
+    ///
+    /// # Where it goes
+    ///
+    /// Down from the band's current top, stepping over captured ranges and
+    /// modules (byte-exact, walked as ranges), mapped pages, and every other
+    /// band — so a 64-bit heap whose base is taken lands under the
+    /// `VirtualAlloc` band, below the whole range Windows puts images in, and
+    /// a 32-bit one lands under whatever covers `0x7000_0000`, never in the
+    /// TEB, PEB or trampoline band above it. The floor is the stack's: 4 GiB
+    /// for a 64-bit guest, just above [`TYPICAL_IMAGE_BASE_32`] for a 32-bit
+    /// one; a process that leaves no room is an error naming the band and the
+    /// floor. A heap whose size is not whole pages is searched for as the
+    /// whole pages it touches, so nothing shares a page with it.
+    ///
+    /// A band nothing is in comes back unchanged, which is the common case.
+    /// `GetProcessHeap` returns the base this chooses, because
+    /// [`WindowsEnvironment`](crate::WindowsEnvironment) builds its heap from
+    /// the layout.
+    pub fn with_heap_placed(
+        self,
+        process: &dyn crate::ProcessTrait,
+        is_mapped: impl Fn(u64) -> bool,
+    ) -> Result<Self> {
+        self.with_heap_clear_of(&occupied_by(process), is_mapped)
+    }
+
+    /// [`with_heap_placed`](Self::with_heap_placed) over an explicit list of
+    /// occupied ranges.
+    pub(crate) fn with_heap_clear_of(
+        self,
+        occupied: &[(u64, u64)],
+        is_mapped: impl Fn(u64) -> bool,
+    ) -> Result<Self> {
+        self.with_band_clear_of(PlacedBand::Heap, occupied, is_mapped)
+    }
+
+    /// The same layout with the import trampolines moved down, if they have
+    /// to be, clear of the process and of every other band: the sibling of
+    /// [`with_heap_placed`](Self::with_heap_placed), for the region
+    /// `Trampolines::install` used to protect alone with 256 steps of one
+    /// region (64 KiB) upward — 16 MiB of DLL cluster from
+    /// `0x7FFE_0000_0000` was enough to refuse the environment. The same
+    /// search, floor and refusal; at 32 bits the region lands under whatever
+    /// covers `0x7040_0000`, never in the PEB, TEB or heap band below it.
+    pub fn with_trampolines_placed(
+        self,
+        process: &dyn crate::ProcessTrait,
+        is_mapped: impl Fn(u64) -> bool,
+    ) -> Result<Self> {
+        self.with_trampolines_clear_of(&occupied_by(process), is_mapped)
+    }
+
+    /// [`with_trampolines_placed`](Self::with_trampolines_placed) over an
+    /// explicit list of occupied ranges.
+    pub(crate) fn with_trampolines_clear_of(
+        self,
+        occupied: &[(u64, u64)],
+        is_mapped: impl Fn(u64) -> bool,
+    ) -> Result<Self> {
+        self.with_band_clear_of(PlacedBand::Trampolines, occupied, is_mapped)
+    }
+
+    /// The stack, the heap and the trampolines, placed in that order against
+    /// one account of the process. `VMContext::new` and
+    /// [`WindowsEnvironment::from_process`](crate::WindowsEnvironment::from_process)
+    /// both run this, so the two cannot place differently. Each placement sees
+    /// the ones before it as bands to step over.
+    pub(crate) fn with_bands_placed(
+        self,
+        process: &dyn crate::ProcessTrait,
+        is_mapped: impl Fn(u64) -> bool,
+    ) -> Result<Self> {
+        let occupied = occupied_by(process);
+        self.with_stack_clear_of(&occupied, &is_mapped)
+            .context("placing the guest stack clear of the process's own memory")?
+            .with_heap_clear_of(&occupied, &is_mapped)
+            .context("placing the guest heap clear of the process's own memory")?
+            .with_trampolines_clear_of(&occupied, &is_mapped)
+            .context("placing the import trampolines clear of the process's own memory")
+    }
+
+    /// The one search behind every `with_*_placed`: the band `which` names,
+    /// moved down to the highest top [`highest_free_top`] finds at or under
+    /// its current one, over `occupied` plus every other band, and no lower
+    /// than [`placement_floor`](Self::placement_floor).
+    fn with_band_clear_of(
+        mut self,
+        which: PlacedBand,
+        occupied: &[(u64, u64)],
+        is_mapped: impl Fn(u64) -> bool,
+    ) -> Result<Self> {
+        let band = *self.band_mut(which);
+        // Whole pages: `highest_free_top` wants them, and a band that ends
+        // inside a page must not share that page with anything.
+        let size = band.size.next_multiple_of(remu64::DEFAULT_PAGE_SIZE);
+        let floor = self.placement_floor();
+        let preferred_top = band.base.saturating_add(size);
         let mut obstacles: Vec<(u64, u64)> = self
             .bands()
             .into_iter()
-            .filter(|band| *band != self.stack)
-            .map(|band| (band.base, band.end()))
+            .filter(|other| *other != band)
+            .map(|other| (other.base, other.end()))
             .collect();
         obstacles.extend_from_slice(occupied);
 
         let Some(top) = highest_free_top(preferred_top, size, floor, &obstacles, is_mapped) else {
             bail!(
                 "there is no room for the {} band ({size:#x} bytes) between the floor {floor:#x} and {preferred_top:#x}: every candidate below the preferred top overlaps memory the process already has or another band",
-                self.stack.name
+                band.name
             );
         };
-        self.stack.base = top - size;
+        self.band_mut(which).base = top - size;
         self.validate()?;
         Ok(self)
     }
 
-    /// The lowest address [`with_stack_clear_of`](Self::with_stack_clear_of)
-    /// may put the bottom of the stack at.
-    fn stack_search_floor(&self) -> u64 {
+    /// The field behind `which`.
+    fn band_mut(&mut self, which: PlacedBand) -> &mut Band {
+        match which {
+            PlacedBand::Stack => &mut self.stack,
+            PlacedBand::Heap => &mut self.heap,
+            PlacedBand::Trampolines => &mut self.trampolines,
+        }
+    }
+
+    /// The lowest address a placed band — the stack, the heap or the
+    /// trampolines — may start at: 4 GiB for a 64-bit guest, so no address in
+    /// them survives truncation to 32 bits, and one page above
+    /// [`TYPICAL_IMAGE_BASE_32`] for a 32-bit one, which is what
+    /// [`validate`](Self::validate) requires of every band.
+    fn placement_floor(&self) -> u64 {
         match self.architecture {
             ProcessArchitecture::X86 => TYPICAL_IMAGE_BASE_32 + remu64::DEFAULT_PAGE_SIZE,
             ProcessArchitecture::X64 | ProcessArchitecture::Arm64 => STACK_FLOOR_64,
@@ -892,6 +1013,34 @@ impl AddressSpaceLayout {
 
         Ok(())
     }
+}
+
+/// The bands [`AddressSpaceLayout`] places against the process rather than
+/// only preferring: the three it maps into a process's address space itself.
+/// The synthetic TEB and PEB are not here — they are used only by `PeProcess`,
+/// which moves them with
+/// [`with_synthetic_bands_clear_of`](AddressSpaceLayout::with_synthetic_bands_clear_of)
+/// before its image is mapped — nor is the `VirtualAlloc` band, which is a
+/// range searched page by page and not a region mapped whole.
+#[derive(Debug, Clone, Copy)]
+enum PlacedBand {
+    Stack,
+    Heap,
+    Trampolines,
+}
+
+/// What `process` says it holds: its
+/// [`captured_ranges`](crate::ProcessTrait::captured_ranges) and its modules'
+/// spans, as byte-exact half-open `(start, end)` ranges.
+fn occupied_by(process: &dyn crate::ProcessTrait) -> Vec<(u64, u64)> {
+    let mut occupied = process.captured_ranges();
+    occupied.extend(process.list_modules().iter().map(|module| {
+        (
+            module.base_address,
+            module.base_address.saturating_add(module.size),
+        )
+    }));
+    occupied
 }
 
 /// The highest page-aligned `top` at or below `preferred_top` such that
@@ -1456,6 +1605,143 @@ mod tests {
         assert!(layout.with_stack(0x7000_0000_0800, 0x10_0000).is_err());
         assert!(layout.with_stack(0x7000_0000_0000, 0x10_0800).is_err());
         assert!(layout.with_stack(0x7000_0000_0000, 0).is_err());
+    }
+
+    // -----------------------------------------------------------------------
+    // H10: the heap and the trampolines are placed by the stack's search.
+    // -----------------------------------------------------------------------
+
+    /// Nothing in the way: both bands come back where they were, at both
+    /// widths, so placing them is safe to run for every `VMContext`.
+    #[test]
+    fn a_heap_and_trampolines_nothing_is_in_stay_where_they_were() {
+        for layout in layouts() {
+            let placed = layout
+                .with_heap_clear_of(&[], |_| false)
+                .and_then(|placed| placed.with_trampolines_clear_of(&[], |_| false))
+                .unwrap();
+            assert_eq!(placed, layout, "{:?}", layout.architecture());
+        }
+    }
+
+    /// One mapped page at the base, known only to `is_mapped` (the account of
+    /// ranges is empty): the 64-bit heap steps under the `VirtualAlloc` band
+    /// directly below it, rather than overlapping it; the 32-bit heap, which
+    /// has no band below it, lands directly under the page. This is the test
+    /// that goes red if the last candidate is not asked about.
+    #[test]
+    fn a_heap_over_a_mapped_page_moves_under_it_and_over_every_other_band() {
+        let layout = AddressSpaceLayout::for_architecture(ProcessArchitecture::X64).unwrap();
+        let taken = layout.heap().base;
+        let placed = layout
+            .with_heap_clear_of(&[], |address| address == taken)
+            .unwrap();
+        assert_eq!(placed.heap().end(), layout.virtual_alloc().base);
+        assert_eq!(placed.heap().size, layout.heap().size);
+
+        let layout = AddressSpaceLayout::for_architecture(ProcessArchitecture::X86).unwrap();
+        let taken = layout.heap().base;
+        let placed = layout
+            .with_heap_clear_of(&[], |address| address == taken)
+            .unwrap();
+        assert_eq!(placed.heap().end(), taken);
+    }
+
+    /// The trampolines, the same way: a 32-bit region whose base page is
+    /// taken lands under it, above the PEB band below.
+    #[test]
+    fn trampolines_over_a_mapped_page_move_under_it() {
+        for layout in layouts() {
+            let taken = layout.trampolines().base;
+            let placed = layout
+                .with_trampolines_clear_of(&[], |address| address == taken)
+                .unwrap();
+            assert_eq!(
+                placed.trampolines().end(),
+                taken,
+                "{:?}",
+                layout.architecture()
+            );
+            assert_eq!(placed.trampolines().size, layout.trampolines().size);
+        }
+    }
+
+    /// A captured range that starts and ends inside one page of the heap's
+    /// band puts the heap under that page, byte-exact, the way it does the
+    /// stack.
+    #[test]
+    fn a_range_inside_one_page_puts_the_heap_under_that_page() {
+        let layout = AddressSpaceLayout::for_architecture(ProcessArchitecture::X86).unwrap();
+        let page = layout.heap().base + layout.heap().size / 2;
+        let placed = layout
+            .with_heap_clear_of(&[(page + 0x800, page + 0xC00)], |_| false)
+            .unwrap();
+        assert_eq!(placed.heap().end(), page);
+    }
+
+    /// A 32-bit heap covered from its base upward over every band above it
+    /// is placed below that memory — never in the TEB, PEB or trampoline band
+    /// the old one-MiB retry would have walked into.
+    #[test]
+    fn a_32_bit_heap_placed_off_its_base_lands_in_no_other_band() {
+        let layout = AddressSpaceLayout::for_architecture(ProcessArchitecture::X86).unwrap();
+        for covered_mib in [1u64, 2, 3, 4, 17, 65] {
+            let covered = (
+                layout.heap().base,
+                layout.heap().base + covered_mib * 0x10_0000,
+            );
+            let placed = layout.with_heap_clear_of(&[covered], |_| false).unwrap();
+            assert_eq!(placed.heap().end(), covered.0, "{covered_mib} MiB");
+            for band in placed.bands() {
+                if band == placed.heap() {
+                    continue;
+                }
+                assert!(
+                    placed.heap().end() <= band.base || band.end() <= placed.heap().base,
+                    "{covered_mib} MiB: the heap landed in the {} band",
+                    band.name
+                );
+            }
+        }
+    }
+
+    /// A heap that is not whole pages is searched for as the pages it
+    /// touches: the result is page-aligned, which `validate` requires, and
+    /// the page its tail sits in is clear too.
+    #[test]
+    fn a_heap_that_is_not_whole_pages_is_placed_as_the_pages_it_touches() {
+        let layout = AddressSpaceLayout::for_architecture(ProcessArchitecture::X64)
+            .unwrap()
+            .with_heap_region(DEFAULT_HEAP_BASE, 0x1800)
+            .unwrap();
+        let tail_page = DEFAULT_HEAP_BASE + 0x1000;
+        let placed = layout
+            .with_heap_clear_of(&[(tail_page + 0xF00, tail_page + 0xF01)], |_| false)
+            .unwrap();
+        assert_eq!(placed.heap().size, 0x1800);
+        // Two whole pages directly under the `VirtualAlloc` band: searched as
+        // 0x1800 bytes the base would be 0x800 short of a page.
+        assert_eq!(placed.heap().base, layout.virtual_alloc().base - 0x2000);
+    }
+
+    /// No room is an error naming the band and the floor, for the heap and
+    /// the trampolines as for the stack.
+    #[test]
+    fn a_process_that_leaves_the_heap_or_trampolines_no_room_is_refused_naming_the_floor() {
+        let layout = AddressSpaceLayout::for_architecture(ProcessArchitecture::X86).unwrap();
+        let floor = format!("{:#x}", TYPICAL_IMAGE_BASE_32 + remu64::DEFAULT_PAGE_SIZE);
+        for (error, name) in [
+            (layout.with_heap_clear_of(&[], |_| true).map(|_| ()), "heap"),
+            (
+                layout.with_trampolines_clear_of(&[], |_| true).map(|_| ()),
+                "import trampolines",
+            ),
+        ] {
+            let error = error.expect_err("nothing is free").to_string();
+            assert!(error.contains("no room"), "said: {error}");
+            assert!(error.contains(name), "said: {error}");
+            assert!(error.contains(&floor), "said: {error}");
+        }
     }
 
     /// A process that leaves no room is refused, naming the band and the

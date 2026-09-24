@@ -883,33 +883,38 @@ impl WindowsEnvironment {
     /// 32-bit environment possible: nothing here is a constant that happens to
     /// work at one width any more.
     ///
-    /// # The stack band is placed, not defaulted
+    /// # The stack, heap and trampoline bands are placed, not defaulted
     ///
-    /// The layout's stack band is placed exactly as `VMContext::new` places it
-    /// — [`AddressSpaceLayout::with_stack_placed`] over the process's captured
-    /// ranges, its modules and the memory
+    /// The layout's stack, heap and trampoline bands are placed exactly as
+    /// `VMContext::new` places them —
+    /// [`AddressSpaceLayout::with_stack_placed`], then
+    /// [`with_heap_placed`](AddressSpaceLayout::with_heap_placed) and
+    /// [`with_trampolines_placed`](AddressSpaceLayout::with_trampolines_placed),
+    /// over the process's captured ranges, its modules and the memory
     /// [`create_memory`](ProcessTrait::create_memory) hands back — so an
     /// environment built here for a process names the stack a
     /// [`FunctionExecutor`](crate::FunctionExecutor) over the same process
-    /// maps. That matters because this is the public way in for a caller who
-    /// needs to move the heap or the trampolines
+    /// maps, and installs its heap and trampolines where that executor's
+    /// would go. That matters because this is the public way in for a caller
+    /// who needs to move the heap or the trampolines by hand
     /// (`from_process(p)?.with_heap_region(..)`, then
     /// `ExecutionController::with_environment`), and the environment's stack
     /// band is what the `FS:[0]` chain is bounded by. Before wave 6 task BAND's
     /// fix round 1 it took the architecture's default band, which is not where
-    /// the stack is when the process holds that band.
+    /// the stack is when the process holds that band; before H10 the heap and
+    /// the trampolines were the defaults, and only `install`'s retry moved
+    /// them.
     ///
     /// The cost is one `create_memory` — a handle onto a dump's mapping, or a
-    /// build of a `PeProcess`'s image — and one stack's worth of `is_mapped`
-    /// questions at most, when the process's account of its ranges is
-    /// complete.
+    /// build of a `PeProcess`'s image — and, when the process's account of its
+    /// ranges is complete, `is_mapped` questions for one stack, one heap and
+    /// one trampoline region at most.
     pub fn from_process(process: &dyn ProcessTrait) -> anyhow::Result<Self> {
         let memory = process
             .create_memory()
             .context("building the process memory the stack is placed against")?;
         let layout = AddressSpaceLayout::for_architecture(process.get_architecture())?
-            .with_stack_placed(process, |address| memory.is_mapped(address))
-            .context("placing the guest stack clear of the process's own memory")?;
+            .with_bands_placed(process, |address| memory.is_mapped(address))?;
         Self::from_process_in_layout(process, &layout)
     }
 
