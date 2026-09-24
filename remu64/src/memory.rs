@@ -476,8 +476,8 @@ fn unmap_range<S: RegionSlot>(regions: &mut BTreeMap<u64, S>, addr: u64, end: u6
 
 /// The message [`CowMemory::read`] refuses with when an overlay region starts
 /// at the address being read and `find_region` did not report it: the page
-/// filter has fallen out of step with the overlay map. Stated once because the
-/// `debug_assert!` and the returned `InternalError` both carry it.
+/// filter has fallen out of step with the overlay map. A function so the test
+/// in this file and the returned `InternalError` cannot drift apart unnoticed.
 fn hidden_overlay_region(addr: u64) -> String {
     format!(
         "overlay region at {addr:#x} is hidden from find_region (page filter out of step with the overlay)"
@@ -1607,8 +1607,11 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
                 // the page filter is out of step with the map. The filter and
                 // the map are separate fields (and since COWSNAP are cloned
                 // separately), so this is refused by name rather than looped
-                // on forever, which is what a zero-length chunk did.
-                debug_assert!(chunk_len > 0, "{}", hidden_overlay_region(current_addr));
+                // on forever, which is what a zero-length chunk did. No
+                // `debug_assert!` in front of it: the tests run with debug
+                // assertions on, so one would fire first and this refusal —
+                // the only thing a release build has — would never run under
+                // test (COWSNAP fix round 2).
                 if chunk_len == 0 {
                     return Err(EmulatorError::InternalError(hidden_overlay_region(
                         current_addr,
@@ -2825,8 +2828,11 @@ mod tests {
     /// looped forever (task COWSNAP's injection A, which hung the property
     /// test for ten minutes). It must refuse instead, by name.
     ///
-    /// A debug build stops at the `debug_assert!`, a release build returns
-    /// the error; both carry the same message, and both are accepted here.
+    /// Only the returned `InternalError` passes, naming the region's address:
+    /// a panic, a timeout or any other answer fails. (Fix round 1 also
+    /// accepted a `debug_assert!`'s panic, which let the refusal itself go
+    /// unexercised in every test build; with the refusal deleted the test
+    /// stayed green. Without the assertion, deleting it hits the deadline.)
     #[test]
     fn a_page_filter_out_of_step_with_the_overlay_is_refused_and_not_a_hang() {
         let mut base = OwnedMemory::<DEFAULT_PAGE_SIZE>::new();
@@ -2842,15 +2848,16 @@ mod tests {
             let mut buf = [0u8; 4];
             cow.read(0x1000, &mut buf).map(|()| buf)
         });
-        let message = match outcome {
-            Ok(Err(EmulatorError::InternalError(message))) => message,
-            Err(panic) => panic,
-            Ok(other) => panic!("expected the out-of-step filter to be refused, got {other:?}"),
-        };
-        assert!(
-            message.contains("overlay region at 0x1000 is hidden from find_region"),
-            "{message}"
-        );
+        match outcome {
+            Ok(Err(EmulatorError::InternalError(message))) => assert_eq!(
+                message,
+                "overlay region at 0x1000 is hidden from find_region (page filter out of step with the overlay)"
+            ),
+            Ok(other) => panic!("expected InternalError for the out-of-step filter, got {other:?}"),
+            Err(panic) => panic!(
+                "expected InternalError for the out-of-step filter, the read panicked: {panic}"
+            ),
+        }
     }
 
     /// COWSNAP review finding 1, second half: an access whose end is past
