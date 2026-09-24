@@ -1004,6 +1004,88 @@ fn a_net_move_into_another_band_is_refused_naming_it() {
     };
     assert!(error.contains("synthetic TEB"), "said: {error}");
     assert!(error.contains("with_heap_region"), "said: {error}");
+
+    // Fix round 2, N2: the region the retry mapped before the refusal is
+    // gone, so a stray pointer into the TEB band still faults, and a second
+    // install makes the same move and gets the same refusal.
+    let teb = executor.vm_context.layout.teb();
+    assert!(
+        !executor.vm_context.engine.memory.is_mapped(teb.base),
+        "the refused heap region at {:#x} is still mapped",
+        teb.base
+    );
+    let again = match executor.install_windows_environment() {
+        Ok(_) => panic!("the second install was accepted"),
+        Err(error) => format!("{error:#}"),
+    };
+    assert_eq!(again, error);
+}
+
+/// **Fix round 2, N2 and N3, the trampolines.** Eleven MiB mapped over the
+/// placed 32-bit trampoline band after placement: the retry, 64 KiB at a
+/// time, stops at `0x70F0_0000`, a region ending `0xF_0000` bytes under the
+/// `VirtualAlloc` band at `0x7100_0000` — inside the guard a moved band
+/// keeps. `validate` would accept it (nothing overlaps); the adoption
+/// refuses it naming the guard, and the 64 KiB of `INT3` the retry wrote
+/// there is unmapped.
+#[test]
+fn a_net_move_inside_the_guard_is_refused_and_its_trampolines_are_unmapped() {
+    let mut executor = FunctionExecutor::new(&FakeProcess {
+        architecture: ProcessArchitecture::X86,
+    })
+    .unwrap();
+    let layout = executor.vm_context.layout;
+    let trampolines = layout.trampolines();
+    let covered = layout.virtual_alloc().base - 0x10_0000 - trampolines.base;
+    executor
+        .vm_context
+        .engine
+        .memory
+        .map(trampolines.base, covered as usize, Permission::READ)
+        .unwrap();
+    let error = match executor.install_windows_environment() {
+        Ok(_) => panic!("the retry's move inside the guard was adopted"),
+        Err(error) => format!("{error:#}"),
+    };
+    assert!(error.contains("guard"), "said: {error}");
+    assert!(error.contains("VirtualAlloc"), "said: {error}");
+    assert!(error.contains("with_trampoline_base"), "said: {error}");
+    let landed = trampolines.base + covered;
+    assert!(
+        !executor.vm_context.engine.memory.is_mapped(landed),
+        "the refused trampoline region at {landed:#x} is still mapped"
+    );
+}
+
+/// **Fix round 2, N3, the heap.** A 64-bit heap already displaced to one
+/// guard under the `VirtualAlloc` band, then mapped over after placement: the
+/// retry's first step would end it flush against the first address
+/// `VirtualAlloc(NULL)` hands out. That is refused naming the guard, not
+/// adopted, and the region is unmapped.
+#[test]
+fn a_net_move_of_a_displaced_heap_flush_against_virtual_alloc_is_refused() {
+    let default = AddressSpaceLayout::for_architecture(ProcessArchitecture::X64).unwrap();
+    let process = MappedProcess {
+        architecture: ProcessArchitecture::X64,
+        mapped: vec![(default.heap().base, 0x1000)],
+    };
+    let mut executor = FunctionExecutor::new(&process).unwrap();
+    let heap = executor.vm_context.layout.heap();
+    assert_eq!(heap.end(), default.virtual_alloc().base - 0x10_0000);
+    executor
+        .vm_context
+        .engine
+        .memory
+        .map(heap.base, 0x1000, Permission::READ)
+        .unwrap();
+    let error = match executor.install_windows_environment() {
+        Ok(_) => panic!("the heap was adopted flush against the VirtualAlloc band"),
+        Err(error) => format!("{error:#}"),
+    };
+    assert!(error.contains("guard"), "said: {error}");
+    assert!(error.contains("VirtualAlloc"), "said: {error}");
+    assert!(error.contains("with_heap_region"), "said: {error}");
+    assert!(!executor.vm_context.engine.memory.is_mapped(heap.end()));
 }
 
 /// **M4, cost with the heap displaced.** One captured page every MiB for

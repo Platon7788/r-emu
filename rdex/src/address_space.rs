@@ -780,6 +780,18 @@ impl AddressSpaceLayout {
         Ok(self)
     }
 
+    /// The other band whose base lies less than [`PLACEMENT_GUARD`] above the
+    /// end of `band`, if there is one — a band that `band` would sit flush
+    /// against, or nearly so. [`validate`](Self::validate) checks overlap
+    /// only; this is the guard the placement search keeps, stated as a check,
+    /// for a move the search did not choose (`WindowsEnvironment::install`
+    /// adopting where its retry put a band, H10 fix round 2).
+    pub(crate) fn band_inside_the_guard_above(&self, band: Band) -> Option<Band> {
+        self.bands().into_iter().find(|other| {
+            *other != band && other.base >= band.end() && other.base - band.end() < PLACEMENT_GUARD
+        })
+    }
+
     /// The field behind `which`.
     fn band_mut(&mut self, which: PlacedBand) -> &mut Band {
         match which {
@@ -1061,7 +1073,7 @@ enum PlacedBand {
 /// heap lands in the gap, not in the `VirtualAlloc` band. It applies to every
 /// placed band and every band above it — one rule rather than a special
 /// case — and costs 1 MiB of address space only when a band has moved.
-const PLACEMENT_GUARD: u64 = 0x10_0000;
+pub(crate) const PLACEMENT_GUARD: u64 = 0x10_0000;
 
 /// What `process` says it holds: its
 /// [`captured_ranges`](crate::ProcessTrait::captured_ranges) and its modules'

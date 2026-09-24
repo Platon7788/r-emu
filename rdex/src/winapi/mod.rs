@@ -554,6 +554,30 @@ fn canonical_directory(directory: &str) -> String {
     components.join("\\").to_ascii_lowercase()
 }
 
+/// The layout with a net move adopted, or why it is refused: the layout's
+/// own mover refused it (it overlaps another band, or leaves the guest's
+/// width), or the moved band — `band` picks it out of the result — ends
+/// inside the guard the placement search keeps under any band above it.
+fn adopt_net_move(
+    adopted: anyhow::Result<AddressSpaceLayout>,
+    band: impl Fn(&AddressSpaceLayout) -> crate::address_space::Band,
+) -> std::result::Result<AddressSpaceLayout, String> {
+    let layout = adopted.map_err(|error| format!("{error:#}"))?;
+    let moved = band(&layout);
+    if let Some(above) = layout.band_inside_the_guard_above(moved) {
+        return Err(format!(
+            "the {} band would end at {:#x}, {:#x} bytes under the {} band at {:#x} — inside the {:#x}-byte guard a moved band keeps under any band above it",
+            moved.name,
+            moved.end(),
+            above.base - moved.end(),
+            above.name,
+            above.base,
+            crate::address_space::PLACEMENT_GUARD
+        ));
+    }
+    Ok(layout)
+}
+
 /// Reject a value [`MemoryTrait::map`] would assert on rather than reject.
 fn check_page_aligned(what: &str, value: u64) -> Result<()> {
     if value.is_multiple_of(remu64::DEFAULT_PAGE_SIZE) {
@@ -915,6 +939,12 @@ impl WindowsEnvironment {
     /// build of a `PeProcess`'s image — and, when the process's account of its
     /// ranges is complete, `is_mapped` questions for one stack, one heap and
     /// one trampoline region at most.
+    ///
+    /// If you install this environment into a `VMContext` of your own, read
+    /// the bands from [`layout`](Self::layout) after
+    /// [`install`](Self::install), not from the context's `layout`: see
+    /// `install` for the one case (memory mapped over a band after placement)
+    /// in which they differ.
     pub fn from_process(process: &dyn ProcessTrait) -> anyhow::Result<Self> {
         let memory = process
             .create_memory()
@@ -1021,6 +1051,23 @@ impl WindowsEnvironment {
     ///
     /// Idempotent, so re-running a function through the same executor does not
     /// double-map anything.
+    ///
+    /// Also republishes `PEB.ProcessHeap` as the installed heap's handle when
+    /// the process invented its PEB (so it equals `GetProcessHeap` on every
+    /// path that installs the heap).
+    ///
+    /// # After `install`, [`layout`](Self::layout) is the authority
+    ///
+    /// If memory was mapped over the heap's or the trampolines' band after the
+    /// layout was placed, `install`'s retry moves the region and this
+    /// environment's layout adopts the move — or `install` refuses, naming the
+    /// band or the guard the move broke, and unmaps what the retry mapped. A
+    /// `VMContext` the caller built separately keeps the layout it placed:
+    /// its `layout.heap()` / `layout.trampolines()` do **not** follow such a
+    /// move, and `environment.layout()` is the one that names what is mapped.
+    /// [`FunctionExecutor::install_windows_environment`](crate::FunctionExecutor::install_windows_environment)
+    /// copies it back into its own `vm_context.layout`; a caller on the
+    /// `from_process` path has to read it from here.
     pub fn install(&mut self, engine: &mut GuestEngine) -> Result<()> {
         if self.installed {
             return Ok(());
@@ -1028,7 +1075,7 @@ impl WindowsEnvironment {
 
         self.state.trampolines.install(engine)?;
         self.state.heap.install(engine)?;
-        self.adopt_where_the_net_put_them()?;
+        self.adopt_where_the_net_put_them(engine)?;
 
         // `PEB.ProcessHeap` and `GetProcessHeap` have to be one number. A
         // synthetic PEB was written from its process's own layout, whose heap
@@ -1063,7 +1110,8 @@ impl WindowsEnvironment {
     }
 
     /// Make the layout name where `install`'s retry put the heap and the
-    /// trampolines, or refuse naming the band it walked into.
+    /// trampolines, or refuse, naming the band it walked into or the guard it
+    /// broke, and take the rejected region back out of the engine.
     ///
     /// # Why the retry is made layout-aware rather than an error
     ///
@@ -1082,30 +1130,71 @@ impl WindowsEnvironment {
     /// free space is kept and the layout says so, and a move into another band
     /// is refused here, naming the band and the escape hatch, instead of
     /// running with two bands on one page.
-    fn adopt_where_the_net_put_them(&mut self) -> Result<()> {
-        let heap = (self.state.heap.handle(), self.layout.heap());
-        if heap.0 != heap.1.base {
-            self.layout = self
-                .layout
-                .with_heap_region(heap.0, heap.1.size)
-                .map_err(|error| {
-                    EmulatorError::HookError(format!(
-                        "the heap's band at {:#x} was mapped over after the layout was placed, and install's retry moved the heap to {:#x}, where the layout refuses it: {error:#}. Choose an unused range with WindowsEnvironment::with_heap_region.",
-                        heap.1.base, heap.0
-                    ))
-                })?;
+    ///
+    /// # The guard is enforced on adoption too, by refusal
+    ///
+    /// `validate` checks overlap and not the 1 MiB guard the placement search
+    /// keeps under any band above a moved one (H10 fix round 1, M1). Adopting
+    /// a net move that ends inside that guard — a displaced 64-bit heap at
+    /// `0x7FEF_FFE0_0000` whose band was mapped over, stepped to
+    /// `0x7FEF_FFF0_0000`, flush against the first address `VirtualAlloc(NULL)`
+    /// hands out — would reopen exactly the hazard the guard closed. The
+    /// alternative, stepping further until the guard holds, is a second
+    /// search inside the net, and the net is not a search: it is one fixed
+    /// step pattern in `heap.rs` that H2-B owns. So such a move is **refused
+    /// by name** (fix round 2, N3), like a move into a band: the case needs
+    /// memory mapped after placement, the refusal says what to do, and the
+    /// guard stays a property of every band a layout names.
+    ///
+    /// # A refused region does not stay behind
+    ///
+    /// The retry has already mapped the region it chose. On refusal it is
+    /// unmapped and the allocator or trampoline table is rebuilt at the
+    /// layout's band, uninstalled (fix round 2, N2), so a caller that recovers
+    /// on the same engine — `with_heap_region` / `with_trampoline_base`, then
+    /// `install` again — finds no live read/write megabyte or 64 KiB of `INT3`
+    /// where a stray pointer ought to fault. Installing again without moving
+    /// anything makes the same move and gets the same refusal. No trampoline
+    /// slot can have been reserved yet: `reserve` refuses before `install`.
+    fn adopt_where_the_net_put_them(&mut self, engine: &mut GuestEngine) -> Result<()> {
+        let placed = self.layout.trampolines();
+        let installed_at = self.state.trampolines.base();
+        if installed_at != placed.base {
+            match adopt_net_move(self.layout.with_trampoline_base(installed_at), |layout| {
+                layout.trampolines()
+            }) {
+                Ok(adopted) => self.layout = adopted,
+                Err(reason) => {
+                    engine
+                        .memory
+                        .unmap(installed_at, self.state.trampolines.region_size())?;
+                    self.state.trampolines =
+                        Trampolines::with_slots(placed.base, self.state.trampolines.capacity());
+                    return Err(EmulatorError::HookError(format!(
+                        "the trampoline band at {:#x} was mapped over after the layout was placed, and install's retry moved the trampolines to {installed_at:#x}, where the layout refuses them: {reason}. Choose an unused range with WindowsEnvironment::with_trampoline_base.",
+                        placed.base
+                    )));
+                }
+            }
         }
-        let trampolines = (self.state.trampolines.base(), self.layout.trampolines());
-        if trampolines.0 != trampolines.1.base {
-            self.layout = self
-                .layout
-                .with_trampoline_base(trampolines.0)
-                .map_err(|error| {
-                    EmulatorError::HookError(format!(
-                        "the trampoline band at {:#x} was mapped over after the layout was placed, and install's retry moved the trampolines to {:#x}, where the layout refuses them: {error:#}. Choose an unused range with WindowsEnvironment::with_trampoline_base.",
-                        trampolines.1.base, trampolines.0
-                    ))
-                })?;
+
+        let placed = self.layout.heap();
+        let installed_at = self.state.heap.handle();
+        if installed_at != placed.base {
+            match adopt_net_move(
+                self.layout.with_heap_region(installed_at, placed.size),
+                |layout| layout.heap(),
+            ) {
+                Ok(adopted) => self.layout = adopted,
+                Err(reason) => {
+                    engine.memory.unmap(installed_at, placed.size as usize)?;
+                    self.state.heap = HeapAllocator::new(placed.base, placed.size);
+                    return Err(EmulatorError::HookError(format!(
+                        "the heap's band at {:#x} was mapped over after the layout was placed, and install's retry moved the heap to {installed_at:#x}, where the layout refuses it: {reason}. Choose an unused range with WindowsEnvironment::with_heap_region.",
+                        placed.base
+                    )));
+                }
+            }
         }
         Ok(())
     }
