@@ -2411,7 +2411,7 @@ impl FunctionMap {
     }
 
     fn file_under(file: &[u8], checkpoint: &Checkpoint<'_>) -> Result<FunctionMap> {
-        if let Some(map) = Self::managed_under(file, checkpoint)? {
+        if let Some(map) = Self::managed_under(file, checkpoint)?? {
             return Ok(map);
         }
         checkpoint.check()?;
@@ -2440,24 +2440,38 @@ impl FunctionMap {
     /// Nothing native is read: the loader refuses a managed image, and its
     /// only native code is the runtime's entry stub.
     pub fn of_managed(file: &[u8]) -> std::result::Result<Option<FunctionMap>, ClrMetadataError> {
-        Self::managed_under(file, &Checkpoint::never())
+        cancel::uncancelled(Self::managed_under(file, &Checkpoint::never()))
     }
 
     /// The body of [`of_managed`](Self::of_managed), asking `checkpoint`
     /// between the metadata read and the build and every
     /// [`cancel::PER_ITEM`] methods (task R8: 74 ms for
     /// `System.Private.CoreLib.dll`, 29 of them the metadata read, which is
-    /// one piece). Once cancelled the answer is not the file's — a map built
-    /// in part and not sealed — and the caller settles it.
+    /// one piece). Once cancelled it refuses — the outer `Err` — whatever it
+    /// had built, and buries that (fix round 1, F3: it used to hand back a
+    /// map built in part and unsealed, and one `settle` at the door was all
+    /// that stood between it and the caller). The inner result is the
+    /// metadata reader's own answer.
+    #[allow(clippy::type_complexity)]
     fn managed_under(
         file: &[u8],
         checkpoint: &Checkpoint<'_>,
-    ) -> std::result::Result<Option<FunctionMap>, ClrMetadataError> {
-        let Some(header) = crate::pe_clr::read_clr_header_typed(file)? else {
-            return Ok(None);
+    ) -> std::result::Result<std::result::Result<Option<FunctionMap>, ClrMetadataError>, Cancelled>
+    {
+        let header = match crate::pe_clr::read_clr_header_typed(file) {
+            Ok(Some(header)) => header,
+            Ok(None) => return Ok(Ok(None)),
+            Err(error) => return Ok(Err(error.into())),
         };
-        let image = header.read_metadata(file)?;
-        let (base, is_64_bit) = image_base_of(file)?;
+        let image = match header.read_metadata(file) {
+            Ok(image) => image,
+            Err(error) => return Ok(Err(error)),
+        };
+        checkpoint.check()?;
+        let (base, is_64_bit) = match image_base_of(file) {
+            Ok(found) => found,
+            Err(error) => return Ok(Err(error)),
+        };
         let mut stride = checkpoint.stride(cancel::PER_ITEM);
         // Every method with an RVA, by start; several rows naming one RVA
         // (hostile, or a writer that shares bodies) give one function with
@@ -2562,9 +2576,10 @@ impl FunctionMap {
             fingerprint: FunctionMapFingerprint::UNSET,
         };
         if checkpoint.was_cancelled() {
-            return Ok(Some(map));
+            checkpoint.bury(map);
+            return Err(Cancelled);
         }
-        Ok(Some(map.sealed()))
+        Ok(Ok(Some(map.sealed())))
     }
 
     /// The metadata of a managed image, when this map is one

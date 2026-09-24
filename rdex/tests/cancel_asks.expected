@@ -1,0 +1,34 @@
+# How often each cancellable door asks its probe over one full run, on
+# fixed inputs (task R8 fix round 1, F2). Generated: never edit by hand.
+#   RDEX_CANCEL_ASKS_BLESS=1 cargo test -p rdex --test cancel_latency every_door_asks
+sources-digest: a40a5148a23184492d2a64111416c06ec035e02afc401d4b0789575d2dea2a8f
+input mshtml.dll: 24055808 bytes, sha256 fb55c42faf7e8ba9
+input SysWOW64/mshtml.dll: 18688000 bytes, sha256 c5d55311b668c263
+input mscorlib.dll: 5445432 bytes, sha256 5bffb20e1217bad3
+FunctionMap::of_with on mshtml.dll: 21734 asks
+FunctionMap::of_with on SysWOW64/mshtml.dll: 14655 asks
+FunctionMap::of_parsed_with on mshtml.dll: 21734 asks
+FunctionMap::of_parsed_with on SysWOW64/mshtml.dll: 14655 asks
+FunctionMap::of_with_type_recovery_with on mshtml.dll: 22562 asks
+FunctionMap::of_with_type_recovery_with on SysWOW64/mshtml.dll: 15524 asks
+FunctionMap::of_file_with on mshtml.dll: 22591 asks
+FunctionMap::of_file_with on SysWOW64/mshtml.dll: 15547 asks
+FunctionMap::of_file_with on mscorlib.dll: 54 asks
+rtti::recover_types_with on mshtml.dll: 827 asks
+rtti::recover_types_with on SysWOW64/mshtml.dll: 868 asks
+pointer_tables_from_parsed_with (the .pdata functions) on mshtml.dll: 3069 asks
+pointer_tables_from_parsed_with (the .pdata functions) on SysWOW64/mshtml.dll: 1191 asks
+pointer_tables_from_parsed_with (no functions) on mshtml.dll: 3356 asks
+pointer_tables_from_parsed_with (no functions) on SysWOW64/mshtml.dll: 1191 asks
+pe_seeds::scope_seeds_from_parsed_with on mshtml.dll: 958 asks
+pe_seeds::cxx_seeds_from_parsed_with on mshtml.dll: 958 asks
+pe_seh::read_pe_seh_targets_with_options on mshtml.dll: 2037 asks
+pe_identity::authentihash_with (SHA-256) on mshtml.dll: 16 asks
+pe_identity::authentihash_with (SHA-256) on SysWOW64/mshtml.dll: 13 asks
+pe_identity::authentihash_with (SHA-256) on mscorlib.dll: 6 asks
+pe_image::checksum_matches_with on mshtml.dll: 23 asks
+pe_image::checksum_matches_with on SysWOW64/mshtml.dll: 18 asks
+pe_image::checksum_matches_with on mscorlib.dll: 6 asks
+pe_anomalies::read_pe_anomalies_with on mshtml.dll: 13 asks
+pe_anomalies::read_pe_anomalies_with on SysWOW64/mshtml.dll: 10 asks
+pe_anomalies::read_pe_anomalies_with on mscorlib.dll: 3 asks

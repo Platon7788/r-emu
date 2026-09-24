@@ -276,9 +276,8 @@ impl<'p> Checkpoint<'p> {
 
     /// Hand `value` — what a cancelled call built — to the graveyard: when
     /// the checkpoint is dropped, at the end of the door, everything buried
-    /// is freed on rayon's pool rather than on the caller's thread (without
-    /// the `parallel` feature, there and then: that shape promises one
-    /// thread). Freeing is the one piece of a cancelled call that grows with
+    /// goes to the reaper thread ([`reap`]) and is freed there, never on the
+    /// caller's thread, in every feature shape. Freeing is the one piece of a cancelled call that grows with
     /// how far it got: half a million starts' evidence lists took 61 to
     /// 72 ms to free on Chromium x64 (task R8, measured), a finished map 61
     /// to 72 ms more — more than the whole latency budget once the probe
@@ -393,10 +392,64 @@ impl Drop for Checkpoint<'_> {
         if buried.is_empty() {
             return;
         }
-        #[cfg(feature = "parallel")]
-        rayon::spawn(move || drop(buried));
-        #[cfg(not(feature = "parallel"))]
-        drop(buried);
+        reap(buried);
+    }
+}
+
+/// What a cancelled call buried, on its way to the reaper.
+type Buried = Vec<Box<dyn Send>>;
+
+/// Hand `buried` to the reaper: one `std` thread, `rdex-cancel-reaper`,
+/// that frees what cancelled calls built, so the caller's thread never pays
+/// for it — in every feature shape (fix round 1, F1: VectRE builds rdex with
+/// `default-features = false`, and freeing inline there held a cancel on
+/// `msedge.dll` to 75–101 ms).
+///
+/// * **Lifetime.** Started by the first cancel that buries anything, never
+///   before: a process that never cancels never has the thread. It then
+///   lives as long as the process, blocked in `recv` between batches — no
+///   CPU, one parked thread, about 64 KiB of reserved stack. Nothing stops
+///   it: its sender is a `static` that is never dropped.
+/// * **Bounded memory.** The queue holds only what cancelled calls had
+///   already allocated — memory the caller would otherwise have held until
+///   it freed it inline — and each batch is sent once, when its call's
+///   checkpoint drops. The queue grows only if cancels bury faster than the
+///   reaper frees; a batch is freed in at most the time its call took to
+///   build it (freeing half a million entries is 61–72 ms, building them is
+///   seconds), so one caller cannot outrun it, and memory in flight is at
+///   most the sum of the builds cancelled in the last few hundred
+///   milliseconds.
+/// * **No leak at exit.** The graveyard holds values, never resources: what
+///   rdex buries is heap memory (maps, tables, image copies, the
+///   collections a build holds). At process exit the OS takes the thread and
+///   the queue's pages with the rest of the address space; no destructor
+///   there has an effect outside the process.
+/// * **If the thread cannot be started** (the process is out of threads or
+///   memory), the batch is freed inline: the one path on the caller's thread,
+///   and the only alternative to leaking.
+fn reap(buried: Buried) {
+    use std::sync::OnceLock;
+    use std::sync::mpsc::{Sender, channel};
+    static REAPER: OnceLock<Option<Sender<Buried>>> = OnceLock::new();
+    let reaper = REAPER.get_or_init(|| {
+        let (sender, receiver) = channel::<Buried>();
+        std::thread::Builder::new()
+            .name("rdex-cancel-reaper".to_string())
+            .spawn(move || {
+                for batch in receiver {
+                    drop(batch);
+                }
+            })
+            .ok()
+            .map(|_| sender)
+    });
+    match reaper {
+        Some(sender) => {
+            if let Err(returned) = sender.send(buried) {
+                drop(returned.0);
+            }
+        }
+        None => drop(buried),
     }
 }
 
@@ -576,6 +629,57 @@ mod tests {
         assert!(checkpoint.poll(), "sticky");
         assert_eq!(checkpoint.finish(7), Err(Cancelled));
         assert_eq!(checkpoint.check(), Err(Cancelled));
+    }
+
+    /// Contract 5 in every feature shape: what a cancelled call buried is
+    /// freed on the reaper thread, never on the caller's (fix round 1, F1).
+    #[test]
+    fn a_cancelled_calls_work_is_freed_on_the_reaper_thread() {
+        struct Tell(std::sync::mpsc::Sender<Option<String>>);
+        impl Drop for Tell {
+            fn drop(&mut self) {
+                let _ = self
+                    .0
+                    .send(std::thread::current().name().map(str::to_string));
+            }
+        }
+        let (sender, receiver) = std::sync::mpsc::channel();
+        {
+            let probe: CancelProbe = Arc::new(|| true);
+            let checkpoint = Checkpoint::new(Some(&probe));
+            assert!(checkpoint.poll());
+            checkpoint.bury(Tell(sender));
+        }
+        let freed_on = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the buried value is freed");
+        assert_eq!(freed_on.as_deref(), Some("rdex-cancel-reaper"));
+    }
+
+    /// The cost of one ask on this build: what the per-ask ceiling of
+    /// `tests/cancel_latency.rs::the_asks_cost_under_one_percent_of_each_run`
+    /// (50 ns) is argued from (fix round 1, F4). An instrument, run by hand in
+    /// release: `cargo test --release -p rdex --lib -- --ignored --nocapture
+    /// measure_the_cost_of_one_ask`.
+    #[test]
+    #[ignore = "an instrument, run by hand in release"]
+    fn measure_the_cost_of_one_ask() {
+        const ASKS: u32 = 50_000_000;
+        let flag = Arc::new(AtomicBool::new(false));
+        let probe = probe_from_flag(flag);
+        let checkpoint = Checkpoint::new(Some(&probe));
+        let start = std::time::Instant::now();
+        let mut seen = 0u32;
+        for _ in 0..ASKS {
+            seen += u32::from(std::hint::black_box(&checkpoint).poll());
+        }
+        let took = start.elapsed();
+        assert_eq!(seen, 0);
+        eprintln!(
+            "ONE ASK: {:.2} ns ({ASKS} asks in {:.1} ms)",
+            took.as_secs_f64() * 1e9 / f64::from(ASKS),
+            took.as_secs_f64() * 1e3
+        );
     }
 
     #[test]

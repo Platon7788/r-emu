@@ -1598,6 +1598,13 @@ fn header_sweep(
     let regions: Vec<&MemoryRegionRef<'_>> = memory.regions().collect();
     let sweep = |region: &&MemoryRegionRef<'_>| -> Vec<(u64, u16, u32)> {
         let mut out = Vec::new();
+        // Asked once per region as well as every `PER_READ` pages inside one
+        // (fix round 1, F9): a full dump holds tens of thousands of regions
+        // under 64 pages, and a stride that starts afresh per region never
+        // reached zero in them. One ask per region is a flag load and a call.
+        if checkpoint.poll() {
+            return out;
+        }
         // A range that starts in the last page (0xFFFF_FFFF_FFFF_F001 and
         // up) holds no page start: the next one does not fit in a u64.
         // `next_multiple_of` panicked there in a debug build and wrapped in
