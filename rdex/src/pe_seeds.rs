@@ -65,6 +65,7 @@
 //! `seh.c`'s functions get are compared with the source's `__try` shapes and
 //! read by the same reader the exception dispatcher's shim uses.
 
+use crate::cancel::{self, Checkpoint, ReadOptions};
 use crate::diagnostics::{self, Diagnostics, Refusal};
 use crate::parsed_image::ParsedImage;
 use crate::pe_cxx_eh::{CxxFuncInfo, cxx_func_info_of_typed};
@@ -503,12 +504,41 @@ pub fn scope_seeds_from_parsed(
     parsed: &ParsedImage<'_>,
     handler_names: &dyn Fn(u64) -> Option<String>,
 ) -> Result<(Vec<Seed>, Diagnostics)> {
+    scope_seeds_under(parsed, handler_names, &Checkpoint::never())
+}
+
+/// [`scope_seeds_from_parsed`] under `options` (task R8): the same seeds
+/// and diagnostics, or an error whose root is
+/// [`Cancelled`](crate::cancel::Cancelled) once the options' probe answers
+/// `true` — never a list read in part. [`scope_seeds`] over an image is this
+/// over `ParsedImage::new(image)`.
+pub fn scope_seeds_from_parsed_with(
+    parsed: &ParsedImage<'_>,
+    handler_names: &dyn Fn(u64) -> Option<String>,
+    options: &ReadOptions,
+) -> Result<(Vec<Seed>, Diagnostics)> {
+    let checkpoint = options.checkpoint();
+    let found = scope_seeds_under(parsed, handler_names, &checkpoint)?;
+    Ok(checkpoint.finish(found)?)
+}
+
+/// The body of the scope-seed doors: one `UNWIND_INFO` and at most one
+/// scope table per entry, asked every [`cancel::PER_READ`] entries.
+fn scope_seeds_under(
+    parsed: &ParsedImage<'_>,
+    handler_names: &dyn Fn(u64) -> Option<String>,
+    checkpoint: &Checkpoint<'_>,
+) -> Result<(Vec<Seed>, Diagnostics)> {
     let image = parsed.image();
     let mut seeds = Vec::new();
     let mut diagnostics = Diagnostics::new();
     let memory = image.as_memory();
     let base = image.base();
+    let mut stride = checkpoint.stride(cancel::PER_READ);
     for entry in exception_directory_of(parsed)? {
+        if stride.tick() {
+            return Err(cancel::Cancelled.into());
+        }
         if entry.unwind_info & RUNTIME_FUNCTION_INDIRECT != 0 {
             // A fragment registered through another entry: the primary's
             // scopes are read at the primary.
@@ -615,6 +645,33 @@ pub fn cxx_seeds_from_parsed(
     parsed: &ParsedImage<'_>,
     handler_names: &dyn Fn(u64) -> Option<String>,
 ) -> Result<(Vec<Seed>, Diagnostics)> {
+    cxx_seeds_under(parsed, handler_names, &Checkpoint::never())
+}
+
+/// [`cxx_seeds_from_parsed`] under `options` (task R8): the same seeds and
+/// diagnostics, or an error whose root is
+/// [`Cancelled`](crate::cancel::Cancelled) once the options' probe answers
+/// `true` — never a list read in part. [`cxx_seeds`] over an image is this
+/// over `ParsedImage::new(image)`.
+pub fn cxx_seeds_from_parsed_with(
+    parsed: &ParsedImage<'_>,
+    handler_names: &dyn Fn(u64) -> Option<String>,
+    options: &ReadOptions,
+) -> Result<(Vec<Seed>, Diagnostics)> {
+    let checkpoint = options.checkpoint();
+    let found = cxx_seeds_under(parsed, handler_names, &checkpoint)?;
+    Ok(checkpoint.finish(found)?)
+}
+
+/// The body of the C++ seed doors, and what the function map runs: one
+/// `UNWIND_INFO` and at most one `FuncInfo` per entry, asked every
+/// [`cancel::PER_READ`] entries; a cancel is an error whose root is
+/// [`Cancelled`](crate::cancel::Cancelled).
+pub(crate) fn cxx_seeds_under(
+    parsed: &ParsedImage<'_>,
+    handler_names: &dyn Fn(u64) -> Option<String>,
+    checkpoint: &Checkpoint<'_>,
+) -> Result<(Vec<Seed>, Diagnostics)> {
     let image = parsed.image();
     let mut seeds = Vec::new();
     let mut diagnostics = Diagnostics::new();
@@ -624,7 +681,11 @@ pub fn cxx_seeds_from_parsed(
     // shape note is written once per handler rather than once per function.
     let mut handlers: BTreeMap<u32, (Option<HandlerKind>, Option<&'static str>, usize)> =
         BTreeMap::new();
+    let mut stride = checkpoint.stride(cancel::PER_READ);
     for entry in exception_directory_of(parsed)? {
+        if stride.tick() {
+            return Err(cancel::Cancelled.into());
+        }
         if entry.unwind_info & RUNTIME_FUNCTION_INDIRECT != 0 {
             continue;
         }

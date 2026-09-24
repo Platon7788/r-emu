@@ -314,6 +314,7 @@ use anyhow::Result;
 use object::pe;
 use remu64::memory::MemoryTrait;
 
+use crate::cancel::{self, Cancelled, Checkpoint};
 use crate::clr_metadata::{ClrMetadataError, IlBody, ManagedImage, Token};
 use crate::diagnostics::{self, Diagnostics, Refusal};
 use crate::limits::MAX_FUNCTION_DECODE_BYTES;
@@ -323,13 +324,13 @@ use crate::pe_exception::{
     read_unwind_info,
 };
 use crate::pe_exports::{PeExport, PeExportTarget};
-use crate::pe_image::PeImage;
+use crate::pe_image::{LoadOptions, PeImage};
 use crate::pe_imports::{ImportName, PeImport};
 use crate::pe_load_config::{
     GuardTable, guard_table_stride, read_guard_table, read_guard_table_declaration,
     read_pe_load_config, read_se_handler_table,
 };
-use crate::pe_seeds::{CxxFuncletKind, EntryKind, cxx_seeds_from_parsed, handler_data_seeds};
+use crate::pe_seeds::{CxxFuncletKind, EntryKind, handler_data_seeds};
 use crate::rtti::{ClassId, SlotKind, TypeInfo, VTable};
 
 pub(crate) mod discovery;
@@ -850,7 +851,7 @@ impl From<FunctionMapWire> for FunctionMap {
         FunctionMap {
             base,
             is_64_bit,
-            ranges: function_ranges(&functions),
+            ranges: function_ranges(&functions, &Checkpoint::never()),
             data_segments: data_segments(&data),
             functions,
             candidates,
@@ -992,16 +993,31 @@ fn rva_of(image: &PeImage, va: u64) -> Option<u32> {
 }
 
 /// The collector the sources write into.
-struct Builder<'a> {
+struct Builder<'a, 'c, 'p> {
     image: &'a PeImage,
     starts: BTreeMap<u32, Vec<Evidence>>,
     data: Vec<DataSymbol>,
     diagnostics: Diagnostics,
     /// See [`FunctionMap::build_work`].
     work: u64,
+    /// The build's checkpoint: a cancelled build buries what it collected
+    /// (task R8, [`Checkpoint::bury`]).
+    checkpoint: &'c Checkpoint<'p>,
 }
 
-impl Builder<'_> {
+impl Drop for Builder<'_, '_, '_> {
+    fn drop(&mut self) {
+        if self.checkpoint.was_cancelled() {
+            self.checkpoint.bury((
+                std::mem::take(&mut self.starts),
+                std::mem::take(&mut self.data),
+                std::mem::take(&mut self.diagnostics),
+            ));
+        }
+    }
+}
+
+impl Builder<'_, '_, '_> {
     /// A table the map reads was refused: named, and the map goes on.
     fn refused(&mut self, what: &str, error: &anyhow::Error) {
         self.diagnostics.push(Refusal::degraded(
@@ -1061,6 +1077,7 @@ pub(crate) fn primaries(
     base: u64,
     diagnostics: &mut Diagnostics,
     work: &mut u64,
+    checkpoint: &Checkpoint<'_>,
 ) -> Vec<usize> {
     let mut primary_of: Vec<usize> = (0..table.len()).collect();
     let unjoined = |diagnostics: &mut Diagnostics, entry: &PeRuntimeFunction, why: String| {
@@ -1074,7 +1091,13 @@ pub(crate) fn primaries(
         ))
     };
     let index_of = |begin: u32| table.binary_search_by_key(&begin, |e| e.begin).ok();
+    // Reads an `UNWIND_INFO` per entry (task R8). Stopped early, the join is
+    // partial, and every caller refuses its call on the same checkpoint.
+    let mut stride = checkpoint.stride(cancel::PER_READ);
     for (index, entry) in table.iter().enumerate() {
+        if stride.tick() {
+            return primary_of;
+        }
         let from = if entry.unwind_info & RUNTIME_FUNCTION_INDIRECT != 0 {
             let target_rva = entry.unwind_info & !RUNTIME_FUNCTION_INDIRECT;
             let mut raw = [0u8; 12];
@@ -1121,7 +1144,11 @@ pub(crate) fn primaries(
     let direct = primary_of.clone();
     // 0 = unresolved, 1 = on the current path, 2 = resolved.
     let mut state = vec![0u8; table.len()];
+    let mut stride = checkpoint.stride(cancel::PER_ITEM);
     for start in 0..table.len() {
+        if stride.tick() {
+            return primary_of;
+        }
         if state[start] == 2 {
             continue;
         }
@@ -1218,6 +1245,52 @@ fn pdata_filler_notes(
     }
 }
 
+/// How a [`FunctionMap`] is built — the options of the `_with` builders
+/// ([`FunctionMap::of_with`], [`FunctionMap::of_parsed_with`],
+/// [`FunctionMap::of_mapped_memory_with`],
+/// [`FunctionMap::of_with_type_recovery_with`], [`FunctionMap::of_file_with`]).
+/// Owned (`'static + Send + Sync + Clone`), built with [`new`](Self::new) and
+/// the builder methods (task R8; the shape is the R9 design's I12). The
+/// default asks no probe: the `_with` builders then return exactly what
+/// their doors without options return, wrapped in `Ok`.
+#[non_exhaustive]
+#[derive(Clone, Default)]
+pub struct FunctionMapOptions {
+    cancel: Option<crate::cancel::CancelProbe>,
+}
+
+impl FunctionMapOptions {
+    /// No probe: the build runs to the end.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Ask `probe` between pieces of the build, and return
+    /// [`Cancelled`](crate::cancel::Cancelled) once it answers `true` — see
+    /// [`crate::cancel`] for the contract.
+    pub fn with_cancel(mut self, probe: crate::cancel::CancelProbe) -> Self {
+        self.cancel = Some(probe);
+        self
+    }
+
+    /// The probe, if one was given.
+    pub fn cancel(&self) -> Option<&crate::cancel::CancelProbe> {
+        self.cancel.as_ref()
+    }
+
+    fn checkpoint(&self) -> Checkpoint<'_> {
+        Checkpoint::new(self.cancel.as_ref())
+    }
+}
+
+impl std::fmt::Debug for FunctionMapOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FunctionMapOptions")
+            .field("cancel", &crate::cancel::probe_label(self.cancel.as_ref()))
+            .finish()
+    }
+}
+
 impl FunctionMap {
     /// The map of `image`, from its own tables and — when the caller has
     /// run type recovery — its vtables (`types`). Never fails: a table a
@@ -1227,6 +1300,39 @@ impl FunctionMap {
     /// map, each directory read once.
     pub fn of(image: &PeImage, types: Option<&TypeInfo>) -> FunctionMap {
         Self::of_parsed(&ParsedImage::new(image), types)
+    }
+
+    /// [`of`](Self::of) under `options`: the same map, or
+    /// [`Cancelled`](crate::cancel::Cancelled) once the options' probe
+    /// answers `true` (task R8) — never a map built in part.
+    pub fn of_with(
+        image: &PeImage,
+        types: Option<&TypeInfo>,
+        options: &FunctionMapOptions,
+    ) -> std::result::Result<FunctionMap, crate::cancel::Cancelled> {
+        Self::of_parsed_with(&ParsedImage::new(image), types, options)
+    }
+
+    /// [`of_parsed`](Self::of_parsed) under `options`: the same map, or
+    /// [`Cancelled`](crate::cancel::Cancelled) once the options' probe
+    /// answers `true` (task R8) — never a map built in part. A cancel leaves
+    /// `parsed` as it found it or with whole directories read: nothing
+    /// cached in the context is read under the probe.
+    pub fn of_parsed_with(
+        parsed: &ParsedImage<'_>,
+        types: Option<&TypeInfo>,
+        options: &FunctionMapOptions,
+    ) -> std::result::Result<FunctionMap, crate::cancel::Cancelled> {
+        let image = parsed.image();
+        let checkpoint = options.checkpoint();
+        let map = Self::of_parsed_with_budgets(
+            parsed,
+            types,
+            discovery::Budget::for_image(image),
+            crate::limits::MAX_SCOPE_RECORDS_PER_IMAGE,
+            &checkpoint,
+        )?;
+        checkpoint.finish(map)
     }
 
     /// The map of `parsed.image()`, taking the exception directory, the
@@ -1257,12 +1363,13 @@ impl FunctionMap {
     /// and SafeSEH tables, and the relocations discovery follows.
     pub fn of_parsed(parsed: &ParsedImage<'_>, types: Option<&TypeInfo>) -> FunctionMap {
         let image = parsed.image();
-        Self::of_parsed_with_budgets(
+        crate::cancel::uncancelled(Self::of_parsed_with_budgets(
             parsed,
             types,
             discovery::Budget::for_image(image),
             crate::limits::MAX_SCOPE_RECORDS_PER_IMAGE,
-        )
+            &Checkpoint::never(),
+        ))
     }
 
     /// [`of`](Self::of) with the discovery budget and the scope-record
@@ -1274,12 +1381,13 @@ impl FunctionMap {
         discovery_budget: discovery::Budget,
         scope_records: u64,
     ) -> FunctionMap {
-        Self::of_parsed_with_budgets(
+        crate::cancel::uncancelled(Self::of_parsed_with_budgets(
             &ParsedImage::new(image),
             types,
             discovery_budget,
             scope_records,
-        )
+            &Checkpoint::never(),
+        ))
     }
 
     /// [`of_parsed`](Self::of_parsed) with the two budgets given.
@@ -1288,7 +1396,8 @@ impl FunctionMap {
         types: Option<&TypeInfo>,
         mut discovery_budget: discovery::Budget,
         scope_records: u64,
-    ) -> FunctionMap {
+        checkpoint: &Checkpoint<'_>,
+    ) -> std::result::Result<FunctionMap, Cancelled> {
         let image = parsed.image();
         let base = image.base();
         let memory = image.as_memory();
@@ -1298,6 +1407,7 @@ impl FunctionMap {
             data: Vec::new(),
             diagnostics: Diagnostics::new(),
             work: 0,
+            checkpoint,
         };
         let va = |rva: u32| base.saturating_add(u64::from(rva));
 
@@ -1311,7 +1421,15 @@ impl FunctionMap {
                 &[]
             }
         };
-        let primary_of = primaries(table, &memory, base, &mut b.diagnostics, &mut b.work);
+        let primary_of = primaries(
+            table,
+            &memory,
+            base,
+            &mut b.diagnostics,
+            &mut b.work,
+            checkpoint,
+        );
+        checkpoint.check()?;
         // Where each primary's code begins: its `BeginAddress`, or the first
         // byte after the `int3` alignment filler when the linker named the
         // filler run in front of the function instead (wave 6 task PAD,
@@ -1331,9 +1449,13 @@ impl FunctionMap {
             }
         }
         let mut names_no_code = vec![false; table.len()];
+        let mut stride = checkpoint.stride(cancel::PER_READ);
         for (index, entry) in table.iter().enumerate() {
             if primary_of[index] != index {
                 continue;
+            }
+            if stride.tick() {
+                break;
             }
             match discovery::pdata_start(image, entry.begin, entry.end, &mut discovery_budget) {
                 discovery::PdataStart::AtBegin => {}
@@ -1347,20 +1469,27 @@ impl FunctionMap {
                 }
             }
         }
+        checkpoint.check()?;
         let kept = no_instruction.len() - names_no_code.iter().filter(|x| **x).count();
         pdata_filler_notes(&mut b.diagnostics, &in_filler, &no_instruction, kept);
         // The table's own `BeginAddress` of every moved primary -> the start
         // it moved to (fix round 1, I3): another table naming that address
         // names this function, not a second one in the filler.
-        let moved_begins: BTreeMap<u32, u32> = in_filler
-            .iter()
-            .map(|&(begin, start, _)| (begin, start))
-            .collect();
+        let moved_begins = checkpoint.heavy(
+            in_filler
+                .iter()
+                .map(|&(begin, start, _)| (begin, start))
+                .collect::<BTreeMap<u32, u32>>(),
+        );
         // start -> the extent `.pdata` holds for it; start -> its fragments.
-        let mut extents: BTreeMap<u32, Range<u32>> = BTreeMap::new();
-        let mut fragments: BTreeMap<u32, Vec<Range<u32>>> = BTreeMap::new();
-        let mut fragment_begins: BTreeMap<u32, u32> = BTreeMap::new();
+        let mut extents = checkpoint.heavy(BTreeMap::<u32, Range<u32>>::new());
+        let mut fragments = checkpoint.heavy(BTreeMap::<u32, Vec<Range<u32>>>::new());
+        let mut fragment_begins = checkpoint.heavy(BTreeMap::<u32, u32>::new());
+        let mut stride = checkpoint.stride(cancel::PER_ITEM);
         for (index, entry) in table.iter().enumerate() {
+            if stride.tick() {
+                break;
+            }
             let primary_start = start_of[primary_of[index]];
             if primary_of[index] == index {
                 if names_no_code[index] {
@@ -1382,6 +1511,7 @@ impl FunctionMap {
                 fragment_begins.insert(entry.begin, primary_start);
             }
         }
+        checkpoint.check()?;
         // --- The header: the entry point and the TLS callbacks.
         if let Some(entry) = image.entry_point_rva() {
             let kind = if image.is_dll() {
@@ -1417,7 +1547,11 @@ impl FunctionMap {
         // --- The load config: Guard CF and SafeSEH.
         match read_guard_table(image, GuardTable::CfFunction) {
             Ok(entries) => {
+                let mut stride = checkpoint.stride(cancel::PER_ITEM);
                 for entry in entries {
+                    if stride.tick() {
+                        break;
+                    }
                     b.start(
                         Some(entry.rva),
                         va(entry.rva),
@@ -1444,6 +1578,7 @@ impl FunctionMap {
             }
             Err(error) => b.refused("SEHandlerTable", &error),
         }
+        checkpoint.check()?;
 
         // --- Exports: starts with names; a data export is data.
         let exports: &[PeExport] = match parsed.exports() {
@@ -1456,7 +1591,11 @@ impl FunctionMap {
         let mut export_names: BTreeMap<u32, BTreeSet<(std::cmp::Reverse<u16>, String)>> =
             BTreeMap::new();
         let mut export_ordinals: BTreeMap<u32, u16> = BTreeMap::new();
+        let mut stride = checkpoint.stride(cancel::PER_ITEM);
         for export in exports {
+            if stride.tick() {
+                break;
+            }
             let PeExportTarget::Address { rva } = export.target else {
                 continue;
             };
@@ -1505,6 +1644,7 @@ impl FunctionMap {
                 DataKind::ExportDirectory,
             );
         }
+        checkpoint.check()?;
 
         // --- Imports: the thunks' names, and the IAT slots as data.
         // Through the diagnostics door: an image read back from memory can
@@ -1525,7 +1665,11 @@ impl FunctionMap {
         };
         let width: u32 = if image.is_64_bit() { 8 } else { 4 };
         let mut imports_by_slot: BTreeMap<u32, &PeImport> = BTreeMap::new();
+        let mut stride = checkpoint.stride(cancel::PER_ITEM);
         for import in imports {
+            if stride.tick() {
+                break;
+            }
             imports_by_slot.insert(import.iat_rva, import);
             let name = match &import.name {
                 ImportName::Named(name) => format!("__imp_{name}"),
@@ -1539,6 +1683,7 @@ impl FunctionMap {
                 DataKind::IatSlot,
             );
         }
+        checkpoint.check()?;
 
         // --- Handlers, scope tables and C++ FuncInfo (x64 only; all are
         // empty without `.pdata`). The handlers and the scope tables come
@@ -1561,8 +1706,15 @@ impl FunctionMap {
             let slots = first_listing_per_slot(imports, delay);
             let names = HandlerNames::new(image, &slots, exports);
             let resolve = |va: u64| names.resolve(va);
-            let seh =
-                crate::pe_seh::seh_targets_of(image, table, &primary_of, &resolve, scope_records);
+            let seh = crate::pe_seh::seh_targets_of(
+                image,
+                table,
+                &primary_of,
+                &resolve,
+                scope_records,
+                checkpoint,
+            );
+            checkpoint.check()?;
             for &handler in &seh.handlers {
                 b.start(
                     Some(handler),
@@ -1584,7 +1736,7 @@ impl FunctionMap {
                 }
             }
             b.diagnostics.entries.extend(seh.diagnostics.entries);
-            match cxx_seeds_from_parsed(parsed, &resolve) {
+            match crate::pe_seeds::cxx_seeds_under(parsed, &resolve, checkpoint) {
                 Ok((seeds, _)) => {
                     for seed in seeds {
                         let is_start = matches!(
@@ -1605,6 +1757,7 @@ impl FunctionMap {
                 }
                 Err(error) => b.refused("C++ FuncInfo", &error),
             }
+            checkpoint.check()?;
         }
 
         // --- RTTI: vtable slots are starts; vtables and RTTI objects data.
@@ -1629,24 +1782,43 @@ impl FunctionMap {
                 {
                     b.diagnostics.push(entry.clone());
                 }
+                let mut stride = checkpoint.stride(cancel::PER_READ);
                 for vtable in &types.vtables {
+                    if stride.tick() {
+                        break;
+                    }
                     vtable_evidence(&mut b, types, vtable, &mut vtable_claims);
                 }
+                checkpoint.check()?;
                 rtti_data(&mut b, types, width);
             }
         }
+        checkpoint.check()?;
 
         // --- The load config, the Guard tables and SafeSEH, and TLS, as data.
         structure_data(&mut b, width);
+        checkpoint.check()?;
 
         // --- Discovery (wave 6 task 11b): direct calls inside `.pdata`'s
         // extents and relocated code pointers on x64, starts; the x86
         // descent's call targets, candidates only. See the module doc.
-        let mut discovered = discover(&mut b, &extents, &fragments, parsed, discovery_budget);
+        let mut discovered = discover(
+            &mut b,
+            &extents,
+            &fragments,
+            parsed,
+            discovery_budget,
+            checkpoint,
+        );
+        checkpoint.check()?;
 
         // --- Import thunks: a start that is one `jmp [slot]` of an import.
         let mut thunk_of: BTreeMap<u32, u32> = BTreeMap::new();
+        let mut stride = checkpoint.stride(cancel::PER_READ);
         for &start in b.starts.keys() {
+            if stride.tick() {
+                break;
+            }
             if let Some(slot) = thunk_slot(image, start)
                 && imports_by_slot.contains_key(&slot)
             {
@@ -1658,6 +1830,7 @@ impl FunctionMap {
                 evidence.push(Evidence::ImportThunk { iat_rva: slot });
             }
         }
+        checkpoint.check()?;
 
         // --- Resolve every start into a function. Every fragment range,
         // sorted, so "inside a fragment" is one binary search (fix round 1,
@@ -1667,6 +1840,7 @@ impl FunctionMap {
             .flat_map(|(&primary, list)| list.iter().map(move |f| (f.start, f.end, primary)))
             .collect();
         fragment_index.sort_unstable();
+        checkpoint.check()?;
         // `(the extent's first byte, its end, the function's start)` — the
         // first two are `.pdata`'s and the third is where the code begins,
         // which task PAD's rule can put a few filler bytes later.
@@ -1676,10 +1850,17 @@ impl FunctionMap {
             .collect();
         extent_index.sort_unstable();
         let starts = std::mem::take(&mut b.starts);
-        let mut functions: Vec<Function> = Vec::with_capacity(starts.len());
-        let mut joined: Vec<(u32, Vec<Evidence>)> = Vec::new();
+        let mut functions = checkpoint.heavy(Vec::<Function>::with_capacity(starts.len()));
+        let mut joined = checkpoint.heavy(Vec::<(u32, Vec<Evidence>)>::new());
         let mut old_begin_hits: Vec<(u32, u32, String)> = Vec::new();
-        for (start, evidence) in starts {
+        let mut stride = checkpoint.stride(cancel::PER_ITEM);
+        let mut starts = starts.into_iter();
+        while let Some((start, evidence)) = starts.next() {
+            if stride.tick() {
+                // What is left of the starts is freed with the rest.
+                checkpoint.bury(starts);
+                break;
+            }
             if let Some(&moved) = moved_begins.get(&start) {
                 // A table named the `.pdata` entry's own `BeginAddress`,
                 // which is filler: its evidence joins the function the entry
@@ -1756,6 +1937,7 @@ impl FunctionMap {
                 code: FunctionCode::Native,
             });
         }
+        checkpoint.check()?;
         // A candidate is an address this crate could **not** prove; one the
         // map already has as a start is not a candidate at all (fix round 2,
         // re-review N1: 1,303 of `vectre.exe`'s 2,111 were starts, and the
@@ -1767,12 +1949,16 @@ impl FunctionMap {
                 .is_err()
         });
 
-        for (primary, evidence) in joined {
+        for (primary, evidence) in joined.into_inner() {
             if let Ok(index) = functions.binary_search_by_key(&primary, |f| f.start) {
                 functions[index].evidence.extend(evidence);
             }
         }
-        for function in &mut functions {
+        let mut stride = checkpoint.stride(cancel::PER_ITEM);
+        for function in functions.iter_mut() {
+            if stride.tick() {
+                break;
+            }
             function.fragments.sort_by_key(|f| f.start);
             for fragment in &function.fragments {
                 function.evidence.push(Evidence::Fragment {
@@ -1794,7 +1980,12 @@ impl FunctionMap {
             .iter()
             .map(|(&begin, &start)| (start, begin))
             .collect();
-        for function in &mut functions {
+        checkpoint.check()?;
+        let mut stride = checkpoint.stride(cancel::PER_ITEM);
+        for function in functions.iter_mut() {
+            if stride.tick() {
+                break;
+            }
             let start = function.start;
             let keys: Vec<u32> = std::iter::once(start)
                 .chain(old_begin_of.get(&start).copied())
@@ -1865,6 +2056,7 @@ impl FunctionMap {
             function.source = source;
             function.aliases = names.collect();
         }
+        checkpoint.check()?;
         if !old_begin_hits.is_empty() {
             const NAMED: usize = 8;
             let named_now = |start: u32| {
@@ -1910,20 +2102,30 @@ impl FunctionMap {
         }
 
         // --- The lookup index.
-        let ranges = function_ranges(&functions);
+        checkpoint.check()?;
+        // Three sorts over every function and data symbol (task R8: 60 ms
+        // from here to the fingerprint on Chromium x64 before these asks).
+        let ranges = function_ranges(&functions, checkpoint);
+        checkpoint.check()?;
         let mut data = std::mem::take(&mut b.data);
         data.sort_by(|a, b| (a.start, &a.name).cmp(&(b.start, &b.name)));
+        checkpoint.check()?;
         data.dedup_by(|a, b| a.start == b.start && a.name == b.name);
         let data_segments = data_segments(&data);
+        checkpoint.check()?;
 
-        // --- The summary.
-        let with_extent = functions.iter().filter(|f| f.extent.is_some()).count();
-        let named = functions
-            .iter()
-            .filter(|f| f.name != Name::Synthetic)
-            .count();
+        // --- The summary: one pass over the functions (task R8: three
+        // passes and no ask were 25 ms on Chromium x64).
+        let mut with_extent = 0usize;
+        let mut named = 0usize;
         let mut by_source: BTreeMap<&'static str, usize> = BTreeMap::new();
-        for function in &functions {
+        let mut stride = checkpoint.stride(cancel::PER_ITEM);
+        for function in functions.iter() {
+            if stride.tick() {
+                return Err(Cancelled);
+            }
+            with_extent += usize::from(function.extent.is_some());
+            named += usize::from(function.name != Name::Synthetic);
             *by_source.entry(function.source.label()).or_default() += 1;
         }
         b.diagnostics.push(Refusal::note(
@@ -1951,17 +2153,17 @@ impl FunctionMap {
         FunctionMap {
             base,
             is_64_bit: image.is_64_bit(),
-            functions,
+            functions: functions.into_inner(),
             candidates: discovered,
             data,
             ranges,
             data_segments,
             work: b.work,
-            diagnostics: b.diagnostics,
+            diagnostics: std::mem::take(&mut b.diagnostics),
             managed: None,
             fingerprint: FunctionMapFingerprint::UNSET,
         }
-        .sealed()
+        .sealed_with(checkpoint)
     }
 
     /// The map with its fingerprint taken — the last step of every build (and
@@ -1969,6 +2171,23 @@ impl FunctionMap {
     fn sealed(mut self) -> FunctionMap {
         self.fingerprint = fingerprint::fingerprint(&self);
         self
+    }
+
+    /// [`sealed`](Self::sealed) under a build's checkpoint (task R8).
+    fn sealed_with(
+        mut self,
+        checkpoint: &Checkpoint<'_>,
+    ) -> std::result::Result<FunctionMap, Cancelled> {
+        match fingerprint::fingerprint_with(&self, checkpoint) {
+            Ok(fingerprint) => {
+                self.fingerprint = fingerprint;
+                Ok(self)
+            }
+            Err(cancelled) => {
+                checkpoint.bury(self);
+                Err(cancelled)
+            }
+        }
     }
 
     /// The content fingerprint of this map's facts — see
@@ -2015,18 +2234,88 @@ impl FunctionMap {
     /// the map is built without vtables — never a silent loss of those
     /// names (fix round 1, I5). What `PeSymbolizer` builds per module.
     pub fn of_with_type_recovery(image: &PeImage) -> FunctionMap {
-        Self::of_with_types_result(image, crate::rtti::recover_types_typed(image, None))
+        cancel::uncancelled(Self::recovering_under(image, &Checkpoint::never()))
     }
 
-    /// [`of`](Self::of) over a type recovery's result, its refusal named.
+    /// [`of_with_type_recovery`](Self::of_with_type_recovery) under
+    /// `options` (task R8): the same map, or
+    /// [`Cancelled`](crate::cancel::Cancelled) once the options' probe
+    /// answers `true` — during the type recovery or the build — never a map
+    /// built in part, and never a map "built without vtables" because the
+    /// recovery was cancelled.
+    pub fn of_with_type_recovery_with(
+        image: &PeImage,
+        options: &FunctionMapOptions,
+    ) -> std::result::Result<FunctionMap, Cancelled> {
+        let checkpoint = options.checkpoint();
+        let map = Self::recovering_under(image, &checkpoint);
+        checkpoint.settle(map)
+    }
+
+    /// The body of the two type-recovering doors.
+    fn recovering_under(
+        image: &PeImage,
+        checkpoint: &Checkpoint<'_>,
+    ) -> std::result::Result<FunctionMap, Cancelled> {
+        let types = crate::rtti::recover_types_under(
+            image,
+            None,
+            &crate::rtti::RecoverOptions::default(),
+            checkpoint,
+        );
+        if checkpoint.was_cancelled() {
+            // A refusal here is the cancel's, not the image's: never a
+            // `PE0091` naming it.
+            checkpoint.bury(types);
+            return Err(Cancelled);
+        }
+        Self::with_types_result_under(image, types, checkpoint)
+    }
+
+    /// [`of`](Self::of) over a type recovery's result, its refusal named —
+    /// the test's door to a refusal no real image produces.
+    #[cfg(test)]
     pub(crate) fn of_with_types_result(
         image: &PeImage,
         types: std::result::Result<TypeInfo, crate::rtti::PeRttiError>,
     ) -> FunctionMap {
+        cancel::uncancelled(Self::with_types_result_under(
+            image,
+            types,
+            &Checkpoint::never(),
+        ))
+    }
+
+    fn with_types_result_under(
+        image: &PeImage,
+        types: std::result::Result<TypeInfo, crate::rtti::PeRttiError>,
+        checkpoint: &Checkpoint<'_>,
+    ) -> std::result::Result<FunctionMap, Cancelled> {
+        let parsed = ParsedImage::new(image);
+        let budget = || discovery::Budget::for_image(image);
+        let scope_records = crate::limits::MAX_SCOPE_RECORDS_PER_IMAGE;
         match types {
-            Ok(types) => Self::of(image, Some(&types)),
+            Ok(types) => {
+                let map = Self::of_parsed_with_budgets(
+                    &parsed,
+                    Some(&types),
+                    budget(),
+                    scope_records,
+                    checkpoint,
+                );
+                if checkpoint.was_cancelled() {
+                    checkpoint.bury(types);
+                }
+                map
+            }
             Err(error) => {
-                let mut map = Self::of(image, None);
+                let mut map = Self::of_parsed_with_budgets(
+                    &parsed,
+                    None,
+                    budget(),
+                    scope_records,
+                    checkpoint,
+                )?;
                 map.diagnostics.push(Refusal::degraded(
                     "RTTI",
                     format!(
@@ -2034,7 +2323,7 @@ impl FunctionMap {
                     ),
                     diagnostics::FUNCTION_MAP_SOURCE_REFUSED,
                 ));
-                map
+                Ok(map)
             }
         }
     }
@@ -2048,8 +2337,47 @@ impl FunctionMap {
         base: u64,
         types: Option<&TypeInfo>,
     ) -> Result<FunctionMap> {
-        let image = PeImage::from_mapped_memory(memory, base)?;
-        let mut map = FunctionMap::of(&image, types);
+        Self::mapped_under(memory, base, types, &Checkpoint::never())
+    }
+
+    /// [`of_mapped_memory`](Self::of_mapped_memory) under `options` (task
+    /// R8): the same map, or an error whose root is
+    /// [`Cancelled`](crate::cancel::Cancelled) once the options' probe
+    /// answers `true` — while the module's pages are read back, or during
+    /// the build — never a map built in part.
+    pub fn of_mapped_memory_with(
+        memory: &dyn MemoryTrait,
+        base: u64,
+        types: Option<&TypeInfo>,
+        options: &FunctionMapOptions,
+    ) -> Result<FunctionMap> {
+        let checkpoint = options.checkpoint();
+        let map = Self::mapped_under(memory, base, types, &checkpoint);
+        checkpoint.settle(map)
+    }
+
+    fn mapped_under(
+        memory: &dyn MemoryTrait,
+        base: u64,
+        types: Option<&TypeInfo>,
+        checkpoint: &Checkpoint<'_>,
+    ) -> Result<FunctionMap> {
+        let image = PeImage::from_mapped_memory_under(memory, base, checkpoint)?;
+        let built = Self::of_parsed_with_budgets(
+            &ParsedImage::new(&image),
+            types,
+            discovery::Budget::for_image(&image),
+            crate::limits::MAX_SCOPE_RECORDS_PER_IMAGE,
+            checkpoint,
+        );
+        let mut map = match built {
+            Ok(map) => map,
+            Err(cancelled) => {
+                // A third of a gigabyte of pages to free (task R8).
+                checkpoint.bury(image);
+                return Err(cancelled.into());
+            }
+        };
         let mut diagnostics = image.diagnostics().clone();
         diagnostics.entries.append(&mut map.diagnostics.entries);
         map.diagnostics = diagnostics;
@@ -2063,11 +2391,38 @@ impl FunctionMap {
     /// An error when the loader refuses the native image, or the metadata
     /// reader the managed one.
     pub fn of_file(file: &[u8]) -> Result<FunctionMap> {
-        if let Some(map) = Self::of_managed(file)? {
+        Self::file_under(file, &Checkpoint::never())
+    }
+
+    /// [`of_file`](Self::of_file) under `options` (task R8): the same map,
+    /// or an error whose root is [`Cancelled`](crate::cancel::Cancelled)
+    /// once the options' probe answers `true` — while the metadata or the
+    /// image is read, during the type recovery or the build — never a map
+    /// built in part.
+    pub fn of_file_with(file: &[u8], options: &FunctionMapOptions) -> Result<FunctionMap> {
+        let checkpoint = options.checkpoint();
+        let map = Self::file_under(file, &checkpoint);
+        checkpoint.settle(map)
+    }
+
+    fn file_under(file: &[u8], checkpoint: &Checkpoint<'_>) -> Result<FunctionMap> {
+        if let Some(map) = Self::managed_under(file, checkpoint)? {
             return Ok(map);
         }
-        let image = PeImage::load(file)?;
-        let mut map = Self::of_with_type_recovery(&image);
+        checkpoint.check()?;
+        let loaded = PeImage::load_under(file, LoadOptions::strict(), checkpoint);
+        if checkpoint.was_cancelled() {
+            checkpoint.bury(loaded);
+            return Err(Cancelled.into());
+        }
+        let (image, _) = loaded?;
+        let mut map = match Self::recovering_under(&image, checkpoint) {
+            Ok(map) => map,
+            Err(cancelled) => {
+                checkpoint.bury(image);
+                return Err(cancelled.into());
+            }
+        };
         let mut diagnostics = image.diagnostics().clone();
         diagnostics.entries.append(&mut map.diagnostics.entries);
         map.diagnostics = diagnostics;
@@ -2080,11 +2435,25 @@ impl FunctionMap {
     /// Nothing native is read: the loader refuses a managed image, and its
     /// only native code is the runtime's entry stub.
     pub fn of_managed(file: &[u8]) -> std::result::Result<Option<FunctionMap>, ClrMetadataError> {
+        Self::managed_under(file, &Checkpoint::never())
+    }
+
+    /// The body of [`of_managed`](Self::of_managed), asking `checkpoint`
+    /// between the metadata read and the build and every
+    /// [`cancel::PER_ITEM`] methods (task R8: 74 ms for
+    /// `System.Private.CoreLib.dll`, 29 of them the metadata read, which is
+    /// one piece). Once cancelled the answer is not the file's — a map built
+    /// in part and not sealed — and the caller settles it.
+    fn managed_under(
+        file: &[u8],
+        checkpoint: &Checkpoint<'_>,
+    ) -> std::result::Result<Option<FunctionMap>, ClrMetadataError> {
         let Some(header) = crate::pe_clr::read_clr_header_typed(file)? else {
             return Ok(None);
         };
         let image = header.read_metadata(file)?;
         let (base, is_64_bit) = image_base_of(file)?;
+        let mut stride = checkpoint.stride(cancel::PER_ITEM);
         // Every method with an RVA, by start; several rows naming one RVA
         // (hostile, or a writer that shares bodies) give one function with
         // the others as aliases, the lowest token primary.
@@ -2094,6 +2463,9 @@ impl FunctionMap {
         let mut unreadable = 0usize;
         let mut work: u64 = 0;
         for (ty, method) in image.methods() {
+            if stride.tick() {
+                break;
+            }
             work = work.saturating_add(1);
             let Some(rva) = method.rva else {
                 without_rva += 1;
@@ -2121,6 +2493,9 @@ impl FunctionMap {
         }
         let mut functions = Vec::with_capacity(starts.len());
         for (start, mut rows) in starts {
+            if stride.tick() {
+                break;
+            }
             rows.sort_by_key(|(token, _, _, _)| *token);
             let extent = rows
                 .iter()
@@ -2151,7 +2526,7 @@ impl FunctionMap {
         }
         // The same index a native map builds: a managed function has no
         // fragments, so it is its extents.
-        let ranges = function_ranges(&functions);
+        let ranges = function_ranges(&functions, &Checkpoint::never());
         let methods = image.methods().count();
         let mut diagnostics = image.diagnostics.clone();
         diagnostics.push(Refusal::note(
@@ -2165,25 +2540,26 @@ impl FunctionMap {
             ),
             diagnostics::MANAGED_FUNCTION_MAP,
         ));
-        Ok(Some(
-            FunctionMap {
-                base,
-                is_64_bit,
-                functions,
-                // A managed map is the metadata's rows: discovery does not run
-                // on it, so there is nothing unproven to offer (wave 6, the
-                // union of tasks 11b and 12).
-                candidates: Vec::new(),
-                data: Vec::new(),
-                ranges,
-                data_segments: Vec::new(),
-                work,
-                diagnostics,
-                managed: Some(Box::new(image)),
-                fingerprint: FunctionMapFingerprint::UNSET,
-            }
-            .sealed(),
-        ))
+        let map = FunctionMap {
+            base,
+            is_64_bit,
+            functions,
+            // A managed map is the metadata's rows: discovery does not run
+            // on it, so there is nothing unproven to offer (wave 6, the
+            // union of tasks 11b and 12).
+            candidates: Vec::new(),
+            data: Vec::new(),
+            ranges,
+            data_segments: Vec::new(),
+            work,
+            diagnostics,
+            managed: Some(Box::new(image)),
+            fingerprint: FunctionMapFingerprint::UNSET,
+        };
+        if checkpoint.was_cancelled() {
+            return Ok(Some(map));
+        }
+        Ok(Some(map.sealed()))
     }
 
     /// The metadata of a managed image, when this map is one
@@ -2388,12 +2764,15 @@ fn image_base_of(file: &[u8]) -> std::result::Result<(u64, bool), ClrMetadataErr
 /// context; its delay-load directory is asked for inside the x64 branch only,
 /// for the stubs, so a PE32 image never reads it (task FACADE2, fix round 1 M5).
 fn discover(
-    b: &mut Builder<'_>,
+    b: &mut Builder<'_, '_, '_>,
     extents: &BTreeMap<u32, Range<u32>>,
     fragments: &BTreeMap<u32, Vec<Range<u32>>>,
     parsed: &ParsedImage<'_>,
     mut budget: discovery::Budget,
+    checkpoint: &Checkpoint<'_>,
 ) -> Vec<Candidate> {
+    // Cancelled (task R8), each phase stops and returns what it has; the
+    // build that called refuses its call on the same checkpoint.
     let image = b.image;
     let base = image.base();
     let va = |rva: u32| base.saturating_add(u64::from(rva));
@@ -2405,18 +2784,21 @@ fn discover(
         // byte: where task PAD's rule moved the start over `int3` filler,
         // starting at the extent would decode an `int3`, which ends a path —
         // the whole body would go unwalked (Chromium x64: 658 functions).
-        let functions: Vec<Vec<Range<u32>>> = extents
-            .iter()
-            .map(|(&start, extent)| {
-                let mut ranges: Vec<Range<u32>> = std::iter::once(start..extent.end).collect();
-                if let Some(list) = fragments.get(&start) {
-                    ranges.extend(list.iter().cloned());
-                }
-                ranges.retain(|r| r.start < r.end);
-                ranges.sort_by_key(|r| r.start);
-                ranges
-            })
-            .collect();
+        // One fragment lookup per `.pdata` function, half a million on
+        // Chromium x64 (task R8: 107 ms between two asks before this loop
+        // counted), into one flat list: a list per function was half a
+        // million allocations to make and to free.
+        let mut functions = discovery::FunctionRanges::with_capacity(extents.len());
+        let mut stride = checkpoint.stride(cancel::PER_ITEM);
+        for (&start, extent) in extents.iter() {
+            if stride.tick() {
+                return candidates;
+            }
+            functions.push(
+                std::iter::once(start..extent.end)
+                    .chain(fragments.get(&start).into_iter().flatten().cloned()),
+            );
+        }
         // Every `.pdata` range, merged, and the primaries' first bytes: an
         // address strictly inside a range — a fragment's first byte
         // included — is inside a function `.pdata` says begins elsewhere
@@ -2430,21 +2812,55 @@ fn discover(
                 .values()
                 .flat_map(|list| list.iter().map(|f| (f.start, f.end))),
         );
-        let primary_begins: BTreeSet<u32> = extents.keys().copied().collect();
-        let merged_ranges = discovery::merged(ranges.clone());
+        if checkpoint.poll() {
+            return candidates;
+        }
+        let primary_begins = checkpoint.heavy(extents.keys().copied().collect::<BTreeSet<u32>>());
+        if checkpoint.poll() {
+            return candidates;
+        }
+        let merged_ranges = discovery::merged(ranges);
+        if checkpoint.poll() {
+            return candidates;
+        }
         let inside_a_function =
             |rva: u32| discovery::in_merged(&merged_ranges, rva) && !primary_begins.contains(&rva);
-        let mut calls = discovery::call_targets(image, &functions, &mut budget);
+        let mut calls = discovery::call_targets(image, &functions, &mut budget, checkpoint);
+        if checkpoint.was_cancelled() {
+            return candidates;
+        }
         let reached = calls.len();
-        calls.retain(|&target, _| !inside_a_function(target));
-        let new = calls.keys().filter(|t| !b.starts.contains_key(t)).count();
+        // A binary search and a set lookup per target (task R8: with the
+        // count below, 77 ms between two asks on Chromium x64). Once
+        // cancelled, every target is kept without a lookup: the build is
+        // refused anyway.
+        let mut stride = checkpoint.stride(cancel::PER_ITEM);
+        let mut stopped = false;
+        calls.retain(|&target, _| {
+            stopped = stopped || stride.tick();
+            stopped || !inside_a_function(target)
+        });
+        if stopped {
+            return candidates;
+        }
+        let mut new = 0usize;
+        for target in calls.keys() {
+            if stride.tick() {
+                return candidates;
+            }
+            new += usize::from(!b.starts.contains_key(target));
+        }
         summary.push(format!(
             "{} call rel32 target(s) reached by the walk of {} .pdata function(s) ({new} named by no table); {} call target(s) strictly inside a .pdata range rejected",
             calls.len(),
             functions.len(),
             reached - calls.len()
         ));
+        let mut stride = checkpoint.stride(cancel::PER_ITEM);
         for (target, site) in calls {
+            if stride.tick() {
+                return candidates;
+            }
             b.start(
                 Some(target),
                 va(target),
@@ -2473,6 +2889,9 @@ fn discover(
             data.push((symbol.start, end));
         }
         let data = discovery::merged(data);
+        if checkpoint.poll() {
+            return candidates;
+        }
         // The slots the loader rewrites: a delay-load IAT slot holds the
         // file's stub until the import is bound and another module's
         // address after, so a dump's value is not the file's (measured:
@@ -2498,7 +2917,10 @@ fn discover(
                         .map(|i| (i.iat_rva, i.iat_rva.saturating_add(8))),
                 );
                 let slots: BTreeSet<u32> = delay.iter().map(|i| i.iat_rva).collect();
-                let mut stubs = discovery::delay_load_stubs(image, &slots);
+                let mut stubs = discovery::delay_load_stubs(image, &slots, checkpoint);
+                if checkpoint.was_cancelled() {
+                    return candidates;
+                }
                 let found = stubs.len();
                 stubs.retain(|&stub, _| !inside_a_function(stub));
                 let new = stubs.keys().filter(|t| !b.starts.contains_key(t)).count();
@@ -2533,23 +2955,41 @@ fn discover(
             .ok()
             .filter(|entries| !entries.is_empty())
             .map(|entries| entries.iter().map(|e| e.rva).collect());
+        if checkpoint.poll() {
+            return candidates;
+        }
         match discovery::relocated_code_pointers(
             image,
             &loader_written,
             &data,
-            &ranges,
+            &merged_ranges,
             &primary_begins,
+            checkpoint,
         ) {
+            Ok(_) if checkpoint.was_cancelled() => return candidates,
             Ok(found) => {
-                let (proven, unproven): (PointerSlots, PointerSlots) = found
-                    .found
-                    .iter()
-                    .map(|(&t, &s)| (t, s))
-                    .partition(|(t, _)| listed.as_ref().is_some_and(|l| l.contains(t)));
-                let new = proven
-                    .iter()
-                    .filter(|(t, _)| !b.starts.contains_key(t))
-                    .count();
+                // A set lookup per pointer and per proven one (task R8: with
+                // the starts below, 62 ms between two asks on Chromium x64).
+                let mut stride = checkpoint.stride(cancel::PER_ITEM);
+                let mut proven: PointerSlots = Vec::new();
+                let mut unproven: PointerSlots = Vec::new();
+                for (&target, &site) in &found.found {
+                    if stride.tick() {
+                        return candidates;
+                    }
+                    if listed.as_ref().is_some_and(|l| l.contains(&target)) {
+                        proven.push((target, site));
+                    } else {
+                        unproven.push((target, site));
+                    }
+                }
+                let mut new = 0usize;
+                for (target, _) in &proven {
+                    if stride.tick() {
+                        return candidates;
+                    }
+                    new += usize::from(!b.starts.contains_key(target));
+                }
                 summary.push(format!(
                     "{} relocated code pointer(s) of {} DIR64 slot(s) outside code naming code: {} proven by the Guard CF table ({new} named by nothing before), {} candidate(s) ({}); rejected: {}",
                     found.found.len(),
@@ -2573,6 +3013,9 @@ fn discover(
                     }
                 ));
                 for (target, site) in proven {
+                    if stride.tick() {
+                        return candidates;
+                    }
                     b.start(
                         Some(target),
                         va(target),
@@ -2589,7 +3032,10 @@ fn discover(
         }
     } else {
         let known: BTreeSet<u32> = b.starts.keys().copied().collect();
-        let found = discovery::x86_candidates(image, &known, &mut budget);
+        let found = discovery::x86_candidates(image, &known, &mut budget, checkpoint);
+        if checkpoint.was_cancelled() {
+            return candidates;
+        }
         summary.push(format!(
             "{} unproven x86 call-target candidate(s) from the straight-line descent over {} start(s) — published beside the map, never starts",
             found.len(),
@@ -2690,9 +3136,17 @@ fn load_config_pointer_slots(image: &PeImage) -> Vec<u32> {
 /// — the function half of the lookup index, built from the facts alone, by
 /// every constructor and by a `serde` read (which never takes an index it is
 /// handed; task R7 fix round 1, M2).
-fn function_ranges(functions: &[Function]) -> Vec<(u32, u32, u32)> {
+///
+/// Asks `checkpoint` every [`cancel::PER_ITEM`] functions (task R8: 30 ms
+/// between two asks on Chromium x64 before it did); stopped, the index is
+/// partial and the build refuses its call.
+fn function_ranges(functions: &[Function], checkpoint: &Checkpoint<'_>) -> Vec<(u32, u32, u32)> {
     let mut ranges: Vec<(u32, u32, u32)> = Vec::new();
+    let mut stride = checkpoint.stride(cancel::PER_ITEM);
     for (index, function) in functions.iter().enumerate() {
+        if stride.tick() {
+            return ranges;
+        }
         let index = u32::try_from(index).unwrap_or(u32::MAX);
         if let Some(extent) = &function.extent {
             ranges.push((extent.start, extent.end, index));
@@ -2788,7 +3242,7 @@ type VtableClaim = (Option<ClassId>, Option<ClassId>, u16);
 
 /// Record every code slot of `vtable` as a start, and its claim.
 fn vtable_evidence(
-    b: &mut Builder<'_>,
+    b: &mut Builder<'_, '_, '_>,
     types: &TypeInfo,
     vtable: &VTable,
     claims: &mut BTreeMap<u32, Vec<VtableClaim>>,
@@ -2885,7 +3339,7 @@ fn vtable_name(types: &TypeInfo, claims: &[VtableClaim], work: &mut u64) -> Opti
 }
 
 /// The vtables and RTTI objects as data symbols.
-fn rtti_data(b: &mut Builder<'_>, types: &TypeInfo, width: u32) {
+fn rtti_data(b: &mut Builder<'_, '_, '_>, types: &TypeInfo, width: u32) {
     for vtable in &types.vtables {
         let (Some(symbol), Some(start)) = (&vtable.symbol, rva_of(b.image, vtable.symbol_va))
         else {
@@ -2947,7 +3401,7 @@ fn rtti_data(b: &mut Builder<'_>, types: &TypeInfo, width: u32) {
 /// The load config, the Guard tables, SafeSEH and TLS as data symbols —
 /// only what their readers read without refusal (a refusal was already
 /// named when the table was read as a source of starts).
-fn structure_data(b: &mut Builder<'_>, width: u32) {
+fn structure_data(b: &mut Builder<'_, '_, '_>, width: u32) {
     let image = b.image;
     if let Some((rva, _)) = image.data_directory(pe::IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG)
         && let Ok(Some(config)) = read_pe_load_config(image)

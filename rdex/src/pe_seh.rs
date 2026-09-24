@@ -78,6 +78,7 @@ use std::ops::Range;
 use anyhow::Result;
 use remu64::memory::MemoryTrait;
 
+use crate::cancel::{self, Checkpoint, ReadOptions};
 use crate::diagnostics::{self, Diagnostics, Refusal};
 use crate::limits::{MAX_SCOPE_RECORDS, MAX_SCOPE_RECORDS_PER_IMAGE};
 use crate::pe_exception::{
@@ -229,6 +230,30 @@ pub fn read_pe_seh_targets_with(
     image: &PeImage,
     symbols: &dyn Fn(u64) -> Option<String>,
 ) -> Result<SehTargets> {
+    targets_under(image, symbols, &Checkpoint::never())
+}
+
+/// [`read_pe_seh_targets_with`] under `options` (task R8): the same answer,
+/// or an error whose root is [`Cancelled`](crate::cancel::Cancelled) once
+/// the options' probe answers `true` — never a list read in part.
+pub fn read_pe_seh_targets_with_options(
+    image: &PeImage,
+    symbols: &dyn Fn(u64) -> Option<String>,
+    options: &ReadOptions,
+) -> Result<SehTargets> {
+    let checkpoint = options.checkpoint();
+    let targets = targets_under(image, symbols, &checkpoint)?;
+    Ok(checkpoint.finish(targets)?)
+}
+
+/// The body of both doors; a cancel is an error whose root is
+/// [`Cancelled`](crate::cancel::Cancelled), and never happens on
+/// [`Checkpoint::never`].
+fn targets_under(
+    image: &PeImage,
+    symbols: &dyn Fn(u64) -> Option<String>,
+    checkpoint: &Checkpoint<'_>,
+) -> Result<SehTargets> {
     let mut diagnostics = Diagnostics::new();
     let imports = crate::pe_imports::read_pe_imports(image).unwrap_or_else(|error| {
         diagnostics.push(names_refused("import directory", &error));
@@ -242,15 +267,24 @@ pub fn read_pe_seh_targets_with(
     let table = read_pe_exception_directory(image)?;
     let memory = image.as_memory();
     let mut work = 0u64;
-    let primary_of =
-        crate::function_map::primaries(&table, &memory, image.base(), &mut diagnostics, &mut work);
+    let primary_of = crate::function_map::primaries(
+        &table,
+        &memory,
+        image.base(),
+        &mut diagnostics,
+        &mut work,
+        checkpoint,
+    );
+    checkpoint.check()?;
     let mut targets = seh_targets_of(
         image,
         &table,
         &primary_of,
         &|va| names.resolve_with(symbols, va),
         MAX_SCOPE_RECORDS_PER_IMAGE,
+        checkpoint,
     );
+    checkpoint.check()?;
     diagnostics.entries.append(&mut targets.diagnostics.entries);
     targets.diagnostics = diagnostics;
     Ok(targets)
@@ -277,12 +311,20 @@ pub(crate) fn seh_targets_of(
     primary_of: &[usize],
     resolve: &dyn Fn(u64) -> Option<String>,
     record_budget: u64,
+    checkpoint: &Checkpoint<'_>,
 ) -> SehTargets {
     let base = image.base();
     let memory = image.as_memory();
     let mut diagnostics = Diagnostics::new();
     let mut fragments: BTreeMap<usize, Vec<Range<u32>>> = BTreeMap::new();
+    // Stopped early (task R8), every loop below leaves its list partial and
+    // the caller refuses the call: `SehTargets` is never returned from here
+    // to a caller whose checkpoint was cancelled.
+    let mut stride = checkpoint.stride(cancel::PER_ITEM);
     for (index, entry) in table.iter().enumerate() {
+        if stride.tick() {
+            break;
+        }
         let primary = primary_of.get(index).copied().unwrap_or(index);
         if primary != index {
             fragments
@@ -292,7 +334,11 @@ pub(crate) fn seh_targets_of(
         }
     }
     let mut functions: Vec<SehFunction> = Vec::new();
+    let mut stride = checkpoint.stride(cancel::PER_READ);
     for (index, entry) in table.iter().enumerate() {
+        if stride.tick() {
+            break;
+        }
         if primary_of.get(index).copied().unwrap_or(index) != index
             || entry.unwind_info & RUNTIME_FUNCTION_INDIRECT != 0
         {
@@ -347,7 +393,11 @@ pub(crate) fn seh_targets_of(
     }
     let mut budget = record_budget;
     let mut budget_lost = 0usize;
-    for (&handler, members) in &by_handler {
+    let mut stride = checkpoint.stride(cancel::PER_READ);
+    'handlers: for (&handler, members) in &by_handler {
+        if stride.tick() {
+            break;
+        }
         let resolved = resolve_handler_kind_with_evidence(&memory, base, handler, resolve);
         let kind = resolved.as_ref().map(|(kind, _)| kind.clone());
         for &member in members {
@@ -364,6 +414,9 @@ pub(crate) fn seh_targets_of(
                     ScopeRecognition::Name
                 };
                 for &member in members {
+                    if stride.tick() {
+                        break 'handlers;
+                    }
                     let function = &mut functions[member];
                     match read_table(&memory, base, function, &mut budget, None) {
                         Ok(table) => {
@@ -388,6 +441,9 @@ pub(crate) fn seh_targets_of(
                 let mut tables = Vec::with_capacity(members.len());
                 let mut failed: Option<(usize, String)> = None;
                 for &member in members {
+                    if stride.tick() {
+                        break 'handlers;
+                    }
                     let function = &functions[member];
                     let ranges = function.ranges();
                     match read_table(&memory, base, function, &mut budget, Some((image, &ranges))) {
@@ -637,7 +693,14 @@ mod tests {
     fn targets(image: &PeImage, budget: u64) -> SehTargets {
         let table = read_pe_exception_directory(image).expect("the .pdata reads");
         let primary_of: Vec<usize> = (0..table.len()).collect();
-        seh_targets_of(image, &table, &primary_of, &|_| None, budget)
+        seh_targets_of(
+            image,
+            &table,
+            &primary_of,
+            &|_| None,
+            budget,
+            &Checkpoint::never(),
+        )
     }
 
     /// `MAX_SCOPE_RECORDS_PER_IMAGE` bounds the reading: the twelve records

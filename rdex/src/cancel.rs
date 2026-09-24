@@ -1,0 +1,630 @@
+//! Cancellation of the long readers — VectRE request R8 (task R8).
+//!
+//! VectRE ties every long rdex call to its session's `CancelToken`, and
+//! closing a tab must stop the work **in under 100 ms**. This module is the
+//! vocabulary every long reader shares for that:
+//!
+//! * [`CancelProbe`] — the caller's question "should I stop?", an owned
+//!   `Arc<dyn Fn() -> bool + Send + Sync>`. Owned, so the options that carry
+//!   it stay `'static + Send + Sync + Clone` and can live in a salsa input
+//!   (the shape decided in the R9 design, §7 / I12; R9-T4's
+//!   `PrototypeOptions` takes this same type). A caller holding an
+//!   `Arc<AtomicBool>` adapts it in one line with [`probe_from_flag`]:
+//!
+//!   ```
+//!   use std::sync::Arc;
+//!   use std::sync::atomic::AtomicBool;
+//!   let flag = Arc::new(AtomicBool::new(false));
+//!   let options = rdex::function_map::FunctionMapOptions::new()
+//!       .with_cancel(rdex::cancel::probe_from_flag(flag.clone()));
+//!   # let _ = options;
+//!   ```
+//!
+//!   which is `Arc::new(move || flag.load(Ordering::Relaxed))` written once.
+//! * [`Cancelled`] — the typed refusal a cancelled call returns. A cancelled
+//!   call **never** returns a result: not an empty one, not a partial one
+//!   marked complete. The typed doors carry it as their error enum's
+//!   `Cancelled` variant ([`crate::rtti::PeRttiError::Cancelled`],
+//!   [`crate::pointer_tables::PointerTablesError::Cancelled`],
+//!   [`crate::pe_imports_rebuild::PeImportsRebuildError::Cancelled`]) or as
+//!   the error itself (`Result<FunctionMap, Cancelled>`); the `anyhow` doors
+//!   carry it as the root of the `anyhow::Error`, so
+//!   `error.is::<Cancelled>()` answers. [`is_cancelled`] asks both shapes.
+//! * [`ReadOptions`] — the options of a reader whose one setting is its
+//!   probe (the seed, SEH and hash readers, the anomaly scan, the hidden-module
+//!   sweep, the IAT-candidate scan, a module read back out of guest memory).
+//!   The three builders with settings of their own have their own options:
+//!   [`crate::function_map::FunctionMapOptions`],
+//!   [`crate::pointer_tables::PointerTableOptions`] and
+//!   [`crate::rtti::RecoverOptions`].
+//!
+//! # The contract every cancellable door keeps
+//!
+//! 1. **No probe, no change.** A door given options without a probe returns
+//!    exactly what the door without options returns — the same value, the
+//!    same diagnostics (pinned per door in `tests/cancel_latency.rs`).
+//! 2. **A cancel is a refusal, never a partial result.** Once the probe has
+//!    answered `true` the door returns [`Cancelled`], whatever it had built.
+//! 3. **A cancel after the work is done is not an error.** The probe is
+//!    asked while there is work left; a door whose work finished before the
+//!    probe said `true` returns its complete result.
+//! 4. **Sticky.** Once the probe has answered `true` the call is cancelled,
+//!    even if a later ask would answer `false`.
+//! 5. **Latency.** From the probe turning `true` to the door returning, the
+//!    measured worst case on this host's largest images (`msedge.dll`, 348 MB,
+//!    the Chromium build Edge ships, standing in for `chrome.dll`;
+//!    `mshtml.dll`) and on a full-memory dump of a process holding both is
+//!    recorded per door in `docs/VECTRE-HANDOFF.md` and held by
+//!    `tests/cancel_latency.rs`.
+//!
+//! # How the work asks: one checkpoint, counted strides
+//!
+//! Inside, every door builds one private `Checkpoint` over its options'
+//! probe. Loops ask it through a `Stride`: a counter decremented once per
+//! iteration (or by a weight — bytes hashed, bytes decoded) that asks the
+//! probe only when it reaches zero, so an inner loop pays a decrement and a
+//! branch, never a clock read or an indirect call per iteration. Each stride
+//! is argued at its site from the measured cost of one iteration; the target
+//! is a probe asked at least every millisecond or so of work, which keeps
+//! the probe's own cost far below the 1 % ceiling and the latency far below
+//! 100 ms. A checkpoint is shared by `&` across rayon's workers (the flag is
+//! an atomic), so a parallel sweep stops on every worker.
+//!
+//! Nothing lazily cached is ever computed under a checkpoint: a
+//! [`crate::parsed_image::ParsedImage`]'s directories are read whole or not
+//! at all, so a cancelled build cannot leave a truncated table behind for the
+//! next caller of the same context.
+//!
+//! # Out of scope, by measurement or by owner
+//!
+//! * The emulator (`remu64`) — its runs stop through `count`, `until` and
+//!   hooks today and through the H2-E budget later.
+//! * `vsig::Matcher` (the signature database, not yet written) **gets
+//!   cancellation at birth**: its options take a [`CancelProbe`] from its
+//!   first commit.
+//! * Every other reader measured under 100 ms on the inputs above; the
+//!   table is in the task R8 report and the HANDOFF row.
+
+use std::fmt;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// The caller's "should I stop?" — asked by a long reader between pieces of
+/// work; `true` cancels the call (see the module doc). Owned and shareable:
+/// one probe can serve every call a session makes.
+pub type CancelProbe = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// A [`CancelProbe`] that answers `flag`'s value: the one-line adapter for a
+/// caller whose token is an `Arc<AtomicBool>`. Equivalent to
+/// `Arc::new(move || flag.load(Ordering::Relaxed))`; `Relaxed` is enough,
+/// because the flag publishes no data — the reader only needs to see it turn
+/// `true` eventually, and an atomic store is visible to the next load on
+/// every thread without further ordering.
+pub fn probe_from_flag(flag: Arc<AtomicBool>) -> CancelProbe {
+    Arc::new(move || flag.load(Ordering::Relaxed))
+}
+
+/// The refusal of a cancelled call: its [`CancelProbe`] answered `true`
+/// before the work was done, and nothing the call had built is returned.
+///
+/// `#[non_exhaustive]`: built only by rdex, so a field (which phase was
+/// running, say) can be added without a break; match it as `Cancelled { .. }`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct Cancelled;
+
+impl fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(
+            "cancelled: the caller's cancel probe answered true before the work was done, and nothing it had built is returned",
+        )
+    }
+}
+
+impl std::error::Error for Cancelled {}
+
+/// Whether `error` is a cancellation: a [`Cancelled`] anywhere in its
+/// chain, or one of the typed errors' `Cancelled` variants inside it. The
+/// question an `anyhow` door's caller asks before reporting an error.
+pub fn is_cancelled(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.is::<Cancelled>()
+            || matches!(
+                cause.downcast_ref::<crate::rtti::PeRttiError>(),
+                Some(crate::rtti::PeRttiError::Cancelled)
+            )
+            || matches!(
+                cause.downcast_ref::<crate::pointer_tables::PointerTablesError>(),
+                Some(crate::pointer_tables::PointerTablesError::Cancelled)
+            )
+            || matches!(
+                cause.downcast_ref::<crate::pe_imports_rebuild::PeImportsRebuildError>(),
+                Some(crate::pe_imports_rebuild::PeImportsRebuildError::Cancelled)
+            )
+    })
+}
+
+/// The options of a reader whose one setting is its [`CancelProbe`] — see
+/// the module doc for which readers take it. Owned (`'static + Send + Sync`),
+/// built with [`new`](Self::new) and the builder methods; the default asks
+/// no probe and the reader behaves exactly as its door without options.
+#[non_exhaustive]
+#[derive(Clone, Default)]
+pub struct ReadOptions {
+    cancel: Option<CancelProbe>,
+}
+
+impl ReadOptions {
+    /// No probe: the reader runs to the end.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Ask `probe` between pieces of work, and return [`Cancelled`] once it
+    /// answers `true`.
+    pub fn with_cancel(mut self, probe: CancelProbe) -> Self {
+        self.cancel = Some(probe);
+        self
+    }
+
+    /// The probe, if one was given.
+    pub fn cancel(&self) -> Option<&CancelProbe> {
+        self.cancel.as_ref()
+    }
+
+    /// The checkpoint a reader asks.
+    pub(crate) fn checkpoint(&self) -> Checkpoint<'_> {
+        Checkpoint::new(self.cancel.as_ref())
+    }
+}
+
+impl fmt::Debug for ReadOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReadOptions")
+            .field("cancel", &probe_label(self.cancel.as_ref()))
+            .finish()
+    }
+}
+
+/// How an options type's `Debug` prints its probe: whether there is one
+/// (a closure has no `Debug` of its own).
+pub(crate) fn probe_label(probe: Option<&CancelProbe>) -> impl fmt::Debug {
+    struct Label(bool);
+    impl fmt::Debug for Label {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(if self.0 { "Some(<probe>)" } else { "None" })
+        }
+    }
+    Label(probe.is_some())
+}
+
+// ===========================================================================
+// Inside: the checkpoint every door asks, and the counted stride
+// ===========================================================================
+
+/// The stride of a loop whose iteration is bookkeeping: a map insert or
+/// lookup, a binary search, a short clone — tens to hundreds of nanoseconds
+/// each, so 1,024 of them are well under a millisecond.
+pub(crate) const PER_ITEM: u32 = 1024;
+
+/// The stride of a loop whose iteration reads the image: an `UNWIND_INFO`,
+/// a filler decode, a table entry's bytes — about a microsecond each.
+pub(crate) const PER_READ: u32 = 64;
+
+/// The stride of a loop whose iteration is a walk: a function's decode, a
+/// scope table with its records — up to tens of microseconds each.
+pub(crate) const PER_WALK: u32 = 4;
+
+/// The stride of a decode loop weighed by bytes: the probe is asked once
+/// per 256 KiB decoded, a function counting at least 1 KiB. Decoding with
+/// instruction info runs at about 25 ms a megabyte (task R8, the pointer
+/// tables' jump-table pass on `msedge.dll`), so this is about 6 ms of work.
+pub(crate) const PER_DECODED_KIB: u32 = 256;
+
+/// One call's cancellation state: the caller's probe, a sticky flag, and
+/// the graveyard — what a cancelled call built, freed off the caller's
+/// thread (see [`bury`](Self::bury)). `Sync` — shared by `&` across rayon's
+/// workers.
+pub(crate) struct Checkpoint<'p> {
+    probe: Option<&'p (dyn Fn() -> bool + Send + Sync)>,
+    cancelled: AtomicBool,
+    graveyard: Mutex<Vec<Box<dyn Send>>>,
+}
+
+impl<'p> Checkpoint<'p> {
+    /// A checkpoint over `probe`.
+    pub(crate) fn new(probe: Option<&'p CancelProbe>) -> Self {
+        Checkpoint {
+            probe: probe.map(|probe| &**probe),
+            cancelled: AtomicBool::new(false),
+            graveyard: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// A checkpoint with no probe: every door without options runs on it.
+    pub(crate) fn never() -> Checkpoint<'static> {
+        Checkpoint::new(None)
+    }
+
+    /// Hand `value` — what a cancelled call built — to the graveyard: when
+    /// the checkpoint is dropped, at the end of the door, everything buried
+    /// is freed on rayon's pool rather than on the caller's thread (without
+    /// the `parallel` feature, there and then: that shape promises one
+    /// thread). Freeing is the one piece of a cancelled call that grows with
+    /// how far it got: half a million starts' evidence lists took 61 to
+    /// 72 ms to free on Chromium x64 (task R8, measured), a finished map 61
+    /// to 72 ms more — more than the whole latency budget once the probe
+    /// had been asked every 30 ms. Moving a value here copies its handle, not
+    /// its contents.
+    pub(crate) fn bury<T: Send + 'static>(&self, value: T) {
+        let mut graveyard = self
+            .graveyard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        graveyard.push(Box::new(value));
+    }
+
+    /// Whether the call is cancelled: the sticky flag, or else the probe
+    /// asked now (and its `true` made sticky).
+    #[inline]
+    pub(crate) fn poll(&self) -> bool {
+        if self.cancelled.load(Ordering::Relaxed) {
+            return true;
+        }
+        match self.probe {
+            Some(probe) if probe() => {
+                self.cancelled.store(true, Ordering::Relaxed);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// [`poll`](Self::poll) as a `Result`, for a phase boundary.
+    #[inline]
+    pub(crate) fn check(&self) -> Result<(), Cancelled> {
+        if self.poll() { Err(Cancelled) } else { Ok(()) }
+    }
+
+    /// Whether some poll of this call has seen the probe answer `true` —
+    /// the probe is **not** asked again: work that finished is kept.
+    #[inline]
+    pub(crate) fn was_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+
+    /// `value`, unless the call was cancelled: the last line of every
+    /// cancellable door, so a loop that stopped early can never hand its
+    /// partial work out as the result. A refused value is
+    /// [buried](Self::bury).
+    #[inline]
+    pub(crate) fn finish<T: Send + 'static>(&self, value: T) -> Result<T, Cancelled> {
+        if self.was_cancelled() {
+            self.bury(value);
+            Err(Cancelled)
+        } else {
+            Ok(value)
+        }
+    }
+
+    /// `result`, unless the call was cancelled: then `Cancelled`, whatever
+    /// `result` was — an error that a stopped loop caused is not the
+    /// input's, and an `Ok` built in part is not the answer. The last line
+    /// of every cancellable door whose body can fail on its own. A refused
+    /// `Ok` is [buried](Self::bury).
+    pub(crate) fn settle<T: Send + 'static, E: From<Cancelled>>(
+        &self,
+        result: Result<T, E>,
+    ) -> Result<T, E> {
+        if !self.was_cancelled() {
+            return result;
+        }
+        if let Ok(value) = result {
+            self.bury(value);
+        }
+        Err(E::from(Cancelled))
+    }
+
+    /// `value` behind a guard that [buries](Self::bury) it if the call is
+    /// cancelled while it is alive: for the large collections a build holds,
+    /// so an early return at any checkpoint frees them off the caller's
+    /// thread without each return naming them.
+    pub(crate) fn heavy<T: Default + Send + 'static>(&self, value: T) -> Heavy<'_, 'p, T> {
+        Heavy {
+            value,
+            checkpoint: self,
+        }
+    }
+
+    /// A counted stride over this checkpoint asking the probe once every
+    /// `every` ticks (at least 1).
+    #[inline]
+    pub(crate) fn stride(&self, every: u32) -> Stride<'_, 'p> {
+        // Without a probe the counter never needs to reach zero: a poll is a
+        // flag load that answers false, so the stride is as long as it goes.
+        let every = if self.probe.is_some() {
+            every.max(1)
+        } else {
+            u32::MAX
+        };
+        Stride {
+            checkpoint: self,
+            left: every,
+            every,
+        }
+    }
+}
+
+impl Drop for Checkpoint<'_> {
+    fn drop(&mut self) {
+        let buried = std::mem::take(
+            self.graveyard
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        if buried.is_empty() {
+            return;
+        }
+        #[cfg(feature = "parallel")]
+        rayon::spawn(move || drop(buried));
+        #[cfg(not(feature = "parallel"))]
+        drop(buried);
+    }
+}
+
+/// A collection a build holds, buried by its checkpoint if the call is
+/// cancelled while it is alive (see [`Checkpoint::heavy`]). Dereferences to
+/// the collection; [`into_inner`](Self::into_inner) takes it out.
+pub(crate) struct Heavy<'c, 'p, T: Default + Send + 'static> {
+    value: T,
+    checkpoint: &'c Checkpoint<'p>,
+}
+
+impl<T: Default + Send + 'static> Heavy<'_, '_, T> {
+    /// The collection, out of the guard.
+    pub(crate) fn into_inner(mut self) -> T {
+        std::mem::take(&mut self.value)
+    }
+}
+
+impl<T: Default + Send + 'static> std::ops::Deref for Heavy<'_, '_, T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.value
+    }
+}
+
+impl<T: Default + Send + 'static> std::ops::DerefMut for Heavy<'_, '_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.value
+    }
+}
+
+impl<T: Default + Send + 'static> Drop for Heavy<'_, '_, T> {
+    fn drop(&mut self) {
+        if self.checkpoint.was_cancelled() {
+            self.checkpoint.bury(std::mem::take(&mut self.value));
+        }
+    }
+}
+
+/// `values` sorted by `key`, **stably** — the order `slice::sort_by_key`
+/// gives, so a tie keeps its first-pushed element first — with `checkpoint`
+/// asked between runs and during the merges: a bottom-up merge sort over
+/// runs of 64 Ki elements, each run sorted by the standard library. `false`
+/// when the checkpoint stopped it, `values` then in no promised order (the
+/// caller refuses its call). For the sorts of millions of elements a build
+/// holds, which in one piece held the probe off for longer than the whole
+/// latency budget (task R8: 185 ms for two million on `msedge.dll`).
+pub(crate) fn sort_by_key_under<T: Copy, K: Ord>(
+    values: &mut Vec<T>,
+    key: impl Fn(&T) -> K,
+    checkpoint: &Checkpoint<'_>,
+) -> bool {
+    const RUN: usize = 1 << 16;
+    for run in values.chunks_mut(RUN) {
+        if checkpoint.poll() {
+            return false;
+        }
+        run.sort_by_key(&key);
+    }
+    let len = values.len();
+    let mut width = RUN;
+    if len <= RUN {
+        return true;
+    }
+    let mut merged: Vec<T> = Vec::with_capacity(len);
+    let mut stride = checkpoint.stride(PER_ITEM * 16);
+    while width < len {
+        merged.clear();
+        let mut start = 0;
+        while start < len {
+            let middle = (start + width).min(len);
+            let end = (start + 2 * width).min(len);
+            let (mut left, mut right) = (start, middle);
+            while left < middle && right < end {
+                if stride.tick() {
+                    return false;
+                }
+                // `<`, not `<=`: on a tie the left run — pushed first — wins.
+                if key(&values[right]) < key(&values[left]) {
+                    merged.push(values[right]);
+                    right += 1;
+                } else {
+                    merged.push(values[left]);
+                    left += 1;
+                }
+            }
+            merged.extend_from_slice(&values[left..middle]);
+            merged.extend_from_slice(&values[right..end]);
+            start = end;
+        }
+        std::mem::swap(values, &mut merged);
+        width *= 2;
+    }
+    true
+}
+
+/// The value of a call made on [`Checkpoint::never`]: the doors without
+/// options share the cancellable body, and a checkpoint without a probe
+/// never reports a cancel — its flag is set only by a probe's `true` — so
+/// the `Err` arm is unreachable by construction.
+pub(crate) fn uncancelled<T>(result: Result<T, Cancelled>) -> T {
+    result.expect("a checkpoint without a probe never reports a cancel")
+}
+
+/// A countdown over a [`Checkpoint`]: an inner loop's tick costs a
+/// decrement and a branch, and asks the probe once per stride.
+pub(crate) struct Stride<'c, 'p> {
+    checkpoint: &'c Checkpoint<'p>,
+    left: u32,
+    every: u32,
+}
+
+impl Stride<'_, '_> {
+    /// One unit of work: `true` when the call is cancelled (asked once per
+    /// stride; between asks, `false`).
+    #[inline]
+    pub(crate) fn tick(&mut self) -> bool {
+        self.tick_by(1)
+    }
+
+    /// `units` of work at once — bytes hashed, bytes decoded.
+    #[inline]
+    pub(crate) fn tick_by(&mut self, units: u32) -> bool {
+        if self.left > units {
+            self.left -= units;
+            return false;
+        }
+        self.left = self.every;
+        self.checkpoint.poll()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    fn counting(answer_true_from: usize) -> (CancelProbe, Arc<AtomicUsize>) {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let seen = asked.clone();
+        let probe: CancelProbe =
+            Arc::new(move || seen.fetch_add(1, Ordering::Relaxed) + 1 >= answer_true_from);
+        (probe, asked)
+    }
+
+    #[test]
+    fn a_stride_asks_the_probe_once_per_stride() {
+        let (probe, asked) = counting(usize::MAX);
+        let checkpoint = Checkpoint::new(Some(&probe));
+        let mut stride = checkpoint.stride(64);
+        for _ in 0..64 * 10 {
+            assert!(!stride.tick());
+        }
+        assert_eq!(asked.load(Ordering::Relaxed), 10);
+        let mut weighted = checkpoint.stride(1000);
+        for _ in 0..10 {
+            assert!(!weighted.tick_by(250));
+        }
+        // 2,500 units over a stride of 1,000: two asks (at 1,000 and 2,000).
+        assert_eq!(asked.load(Ordering::Relaxed), 12);
+    }
+
+    #[test]
+    fn the_first_true_is_sticky_and_finish_refuses_after_it() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let probe = probe_from_flag(flag.clone());
+        let checkpoint = Checkpoint::new(Some(&probe));
+        assert!(!checkpoint.poll());
+        assert_eq!(checkpoint.finish(7), Ok(7));
+        flag.store(true, Ordering::Relaxed);
+        // Not asked yet: the work that finished is kept.
+        assert_eq!(checkpoint.finish(7), Ok(7));
+        assert!(checkpoint.poll());
+        flag.store(false, Ordering::Relaxed);
+        assert!(checkpoint.poll(), "sticky");
+        assert_eq!(checkpoint.finish(7), Err(Cancelled));
+        assert_eq!(checkpoint.check(), Err(Cancelled));
+    }
+
+    #[test]
+    fn without_a_probe_nothing_is_ever_cancelled() {
+        let checkpoint = Checkpoint::never();
+        let mut stride = checkpoint.stride(1);
+        for _ in 0..10_000 {
+            assert!(!stride.tick());
+        }
+        assert!(!checkpoint.poll());
+        assert_eq!(checkpoint.finish(()), Ok(()));
+    }
+
+    #[test]
+    fn is_cancelled_sees_the_struct_and_every_typed_variant() {
+        assert!(is_cancelled(&anyhow::Error::from(Cancelled)));
+        assert!(is_cancelled(
+            &anyhow::Error::from(Cancelled).context("building the map")
+        ));
+        assert!(is_cancelled(&anyhow::Error::from(
+            crate::rtti::PeRttiError::Cancelled
+        )));
+        assert!(is_cancelled(&anyhow::Error::from(
+            crate::pointer_tables::PointerTablesError::Cancelled
+        )));
+        assert!(is_cancelled(&anyhow::Error::from(
+            crate::pe_imports_rebuild::PeImportsRebuildError::Cancelled
+        )));
+        assert!(!is_cancelled(&anyhow::anyhow!("not a cancel")));
+    }
+
+    #[test]
+    fn the_cancellable_sort_is_the_standard_stable_sort() {
+        // Keys with many ties, so stability is visible: (key, position).
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        for len in [0usize, 1, 7, (1 << 16) - 1, 1 << 16, (1 << 16) + 1, 300_001] {
+            let values: Vec<(u32, usize)> = (0..len)
+                .map(|i| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    ((state % 1000) as u32, i)
+                })
+                .collect();
+            let mut expected = values.clone();
+            expected.sort_by_key(|&(k, _)| k);
+            let mut got = values;
+            assert!(sort_by_key_under(
+                &mut got,
+                |&(k, _)| k,
+                &Checkpoint::never()
+            ));
+            assert_eq!(got, expected, "{len} elements");
+        }
+    }
+
+    #[test]
+    fn a_cancelled_sort_says_so() {
+        let probe: CancelProbe = Arc::new(|| true);
+        let checkpoint = Checkpoint::new(Some(&probe));
+        let mut values: Vec<u32> = (0..200_000).rev().collect();
+        assert!(!sort_by_key_under(&mut values, |&v| v, &checkpoint));
+    }
+
+    #[test]
+    fn options_are_owned_shareable_values() {
+        fn pinned<T: 'static + Send + Sync + Clone + Default>() {}
+        pinned::<ReadOptions>();
+        let options = ReadOptions::new().with_cancel(Arc::new(|| false));
+        assert_eq!(
+            format!("{options:?}"),
+            "ReadOptions { cancel: Some(<probe>) }"
+        );
+        assert_eq!(
+            format!("{:?}", ReadOptions::new()),
+            "ReadOptions { cancel: None }"
+        );
+    }
+}

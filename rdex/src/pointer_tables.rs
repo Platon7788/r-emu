@@ -173,6 +173,7 @@ use std::fmt;
 use anyhow::Result;
 use remu64::memory::MemoryTrait;
 
+use crate::cancel::{CancelProbe, Checkpoint};
 use crate::diagnostics::Diagnostics;
 use crate::parsed_image::ParsedImage;
 use crate::pe_exception::PeRuntimeFunction;
@@ -638,6 +639,50 @@ pub struct PtrTable {
 // Errors
 // ===========================================================================
 
+/// How a pointer-table scan runs — the options of
+/// [`pointer_tables_from_parsed_with`] and [`pointer_tables_from_memory_with`]
+/// (task R8). Owned (`'static + Send + Sync + Clone`), built with
+/// [`new`](Self::new) and the builder methods; the default asks no probe,
+/// and the `_with` doors then return exactly what the doors without options
+/// return.
+#[non_exhaustive]
+#[derive(Clone, Default)]
+pub struct PointerTableOptions {
+    cancel: Option<CancelProbe>,
+}
+
+impl PointerTableOptions {
+    /// No probe: the scan runs to the end.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Ask `probe` between pieces of the scan, and refuse with
+    /// [`PointerTablesError::Cancelled`] once it answers `true` — see
+    /// [`crate::cancel`] for the contract.
+    pub fn with_cancel(mut self, probe: CancelProbe) -> Self {
+        self.cancel = Some(probe);
+        self
+    }
+
+    /// The probe, if one was given.
+    pub fn cancel(&self) -> Option<&CancelProbe> {
+        self.cancel.as_ref()
+    }
+
+    fn checkpoint(&self) -> Checkpoint<'_> {
+        Checkpoint::new(self.cancel.as_ref())
+    }
+}
+
+impl fmt::Debug for PointerTableOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PointerTableOptions")
+            .field("cancel", &crate::cancel::probe_label(self.cancel.as_ref()))
+            .finish()
+    }
+}
+
 /// Why [`pointer_tables`] or [`jump_tables_in`] refused an image whole.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -688,6 +733,10 @@ pub enum PointerTablesError {
         /// Its `EndAddress`.
         end: u32,
     },
+    /// The caller's probe answered `true` ([`PointerTableOptions::with_cancel`],
+    /// task R8) — in the scan or in the type-recovery pass it runs: no table
+    /// is returned.
+    Cancelled,
 }
 
 impl fmt::Display for PointerTablesError {
@@ -722,6 +771,9 @@ impl fmt::Display for PointerTablesError {
                 f,
                 "jump tables: the range (begin {begin:#x}, end {end:#x}) begins inside an entry of the image's exception directory but is not that entry"
             ),
+            PointerTablesError::Cancelled => {
+                write!(f, "pointer tables: {}", crate::cancel::Cancelled)
+            }
         }
     }
 }
@@ -729,8 +781,19 @@ impl fmt::Display for PointerTablesError {
 impl std::error::Error for PointerTablesError {}
 
 impl From<PeRttiError> for PointerTablesError {
+    /// A type-recovery refusal is the scan's `TypeRecovery` refusal — except
+    /// a cancel, which is the scan's own `Cancelled`: one probe, one answer.
     fn from(error: PeRttiError) -> Self {
-        PointerTablesError::TypeRecovery(error)
+        match error {
+            PeRttiError::Cancelled => PointerTablesError::Cancelled,
+            error => PointerTablesError::TypeRecovery(error),
+        }
+    }
+}
+
+impl From<crate::cancel::Cancelled> for PointerTablesError {
+    fn from(_: crate::cancel::Cancelled) -> Self {
+        PointerTablesError::Cancelled
     }
 }
 // ===========================================================================
@@ -812,7 +875,35 @@ pub fn pointer_tables_from_parsed(
         None,
         &jump::DecodeBudget::new(),
         &jump::TableBudget::new(),
+        &Checkpoint::never(),
     )
+}
+
+/// [`pointer_tables_from_parsed`] (or, given `symbols`,
+/// [`pointer_tables_from_parsed_with_symbols`]) under `options` (task R8):
+/// the same tables and diagnostics, or [`PointerTablesError::Cancelled`] once
+/// the options' probe answers `true` — in the scan or in the private type
+/// recovery it runs when `types` is `None` — never a list read in part.
+/// [`pointer_tables_with_diagnostics`] over an image is this over
+/// `ParsedImage::new(image)`.
+pub fn pointer_tables_from_parsed_with(
+    parsed: &ParsedImage<'_>,
+    types: Option<&TypeInfo>,
+    functions: &[PeRuntimeFunction],
+    symbols: Option<&dyn SymbolLookup>,
+    options: &PointerTableOptions,
+) -> std::result::Result<(Vec<PtrTable>, Diagnostics), PointerTablesError> {
+    let checkpoint = options.checkpoint();
+    let found = scan::from_parsed(
+        parsed,
+        types,
+        functions,
+        symbols,
+        &jump::DecodeBudget::new(),
+        &jump::TableBudget::new(),
+        &checkpoint,
+    );
+    checkpoint.settle(found)
 }
 
 /// [`pointer_tables_with_symbols`] over a [`ParsedImage`] — see
@@ -830,6 +921,7 @@ pub fn pointer_tables_from_parsed_with_symbols(
         Some(symbols),
         &jump::DecodeBudget::new(),
         &jump::TableBudget::new(),
+        &Checkpoint::never(),
     )
 }
 
@@ -855,6 +947,7 @@ pub fn pointer_tables_with_budgets(
         None,
         &jump::DecodeBudget::with_limit(decode_bytes),
         &jump::TableBudget::with_slot_cap(slots),
+        &Checkpoint::never(),
     )
 }
 
@@ -878,7 +971,25 @@ pub fn pointer_tables_from_memory_with_diagnostics(
     types: Option<&TypeInfo>,
     functions: &[PeRuntimeFunction],
 ) -> std::result::Result<(Vec<PtrTable>, Diagnostics), PointerTablesError> {
-    scan::from_memory(memory, base, types, functions, None)
+    scan::from_memory(memory, base, types, functions, None, &Checkpoint::never())
+}
+
+/// [`pointer_tables_from_memory_with_diagnostics`] (or, given `symbols`,
+/// [`pointer_tables_from_memory_with_symbols`]) under `options` (task R8):
+/// the same tables and diagnostics, or [`PointerTablesError::Cancelled`] once
+/// the options' probe answers `true` — while the module's pages are read, in
+/// the scan, or in the private type recovery — never a list read in part.
+pub fn pointer_tables_from_memory_with(
+    memory: &dyn MemoryTrait,
+    base: u64,
+    types: Option<&TypeInfo>,
+    functions: &[PeRuntimeFunction],
+    symbols: Option<&dyn SymbolLookup>,
+    options: &PointerTableOptions,
+) -> std::result::Result<(Vec<PtrTable>, Diagnostics), PointerTablesError> {
+    let checkpoint = options.checkpoint();
+    let found = scan::from_memory(memory, base, types, functions, symbols, &checkpoint);
+    checkpoint.settle(found)
 }
 
 /// [`pointer_tables_from_memory_with_diagnostics`] given the module's
@@ -890,7 +1001,14 @@ pub fn pointer_tables_from_memory_with_symbols(
     functions: &[PeRuntimeFunction],
     symbols: &dyn SymbolLookup,
 ) -> std::result::Result<(Vec<PtrTable>, Diagnostics), PointerTablesError> {
-    scan::from_memory(memory, base, types, functions, Some(symbols))
+    scan::from_memory(
+        memory,
+        base,
+        types,
+        functions,
+        Some(symbols),
+        &Checkpoint::never(),
+    )
 }
 
 /// The jump tables whose every target lies in `function` — what a

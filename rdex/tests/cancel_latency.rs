@@ -1,0 +1,1552 @@
+//! Cancellation of every long rdex API — task R8, VectRE request R8
+//! (`VectRE/docs/handoff/2026-09-23-remu64-requests.md` §R8): closing a tab
+//! must stop the work in under 100 ms.
+//!
+//! # What is held, and where
+//!
+//! Every door that takes a [`rdex::cancel::CancelProbe`] is a [`Door`] below,
+//! over the real inputs it was measured on, and each has two tests named
+//! after it:
+//!
+//! * **`<door>_is_unchanged_and_never_partial`** (every build, the gate's
+//!   debug one included). Asks are counted, not timed, so nothing here
+//!   depends on the host's speed:
+//!   - the door with options and no probe, and with a probe that never says
+//!     `true`, answer exactly what the door without options answers (the
+//!     same digest of the whole result, or the same refusal) — the
+//!     checkpoints change nothing;
+//!   - a probe that says `true` from its first ask, from the middle ask and
+//!     from the last ask of a full run makes the door answer `Cancelled` —
+//!     never an `Ok` built in part, never another refusal;
+//!   - a token set *during* the last ask — the tab closed while the door was
+//!     finishing — is not a cancel: the door answers its complete result
+//!     (the checkpoint never asks again after its last piece of work).
+//! * **`<door>_stops_within_100_ms`** (release only; in a debug build they
+//!   are `ignore`d with the command that runs them): a full run with a probe
+//!   that records when it is asked, whose largest gap between two asks —
+//!   the start of the call to the first ask included — must be under
+//!   [`BOUND`]; and cancels at [`POINTS`] instants spread over the run, each
+//!   of which must return `Cancelled` under [`BOUND`] after the instant. The
+//!   gap bounds the latency at *every* instant of the run, the cancels
+//!   measure what a caller sees, the drop of what was built included. Each
+//!   prints one `LATENCY` line — the distribution the HANDOFF row records.
+//!
+//! and `a_never_cancelling_probe_costs_under_one_percent` (release only).
+//!
+//! ```text
+//! cargo test --release -p rdex --test cancel_latency -- --nocapture --test-threads 1
+//! ```
+//!
+//! # The inputs
+//!
+//! `mshtml.dll` from System32 (24 MB, 74k functions, MSVC C++ with RTTI,
+//! CFG, delay imports) in every build, and in a release build the largest
+//! Chromium image the host has — `RDEX_CANCEL_CHROMIUM` names one, else the
+//! largest `msedge.dll` under Edge's or WebView's install directory or
+//! `chrome.dll` under Chrome's (348 MB on the host this was measured on, the
+//! Chromium build Edge 153 ships; the FuncPEval `chrome.dll` the R7 figures
+//! used is 187 MB and is not on this host). The dump doors read a
+//! full-memory dump of this process with `mshtml.dll` loaded and, in
+//! release, the Chromium image mapped too (`DONT_RESOLVE_DLL_REFERENCES`:
+//! mapped and listed, its `DllMain` not run), through `dump_fixture`.
+//!
+//! `RDEX_REQUIRE_CANCEL_ORACLE=1` (which `cargo xtask gate` sets) turns a
+//! host that cannot run these — not Windows on x86-64, no `mshtml.dll`, or in
+//! a release build no Chromium image — into a failure naming what is
+//! missing.
+
+#[allow(dead_code)]
+mod dump_fixture;
+
+use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use rdex::cancel::{CancelProbe, ReadOptions, probe_from_flag};
+use rdex::facts::{FunctionMap, ParsedImage, PeImage, ProcessTrait};
+use rdex::function_map::FunctionMapOptions;
+use rdex::minidump_loader::MinidumpLoader;
+use rdex::pe_exception::PeRuntimeFunction;
+use rdex::pointer_tables::{PointerTableOptions, PointerTablesError};
+use rdex::process_trait::ModuleInfo;
+use rdex::rtti::{PeRttiError, RecoverOptions};
+
+const STRICT: &str = "RDEX_REQUIRE_CANCEL_ORACLE";
+
+/// VectRE's requirement: from the token turning `true` to the call
+/// returning.
+const BOUND: Duration = Duration::from_millis(100);
+
+/// How many instants of a run a latency test cancels at.
+const POINTS: u32 = 8;
+
+fn strict() -> bool {
+    std::env::var(STRICT).as_deref() == Ok("1")
+}
+
+/// A host that cannot run the doors: a failure under [`STRICT`], a printed
+/// skip otherwise.
+fn missing(what: &str) {
+    assert!(
+        !strict(),
+        "{STRICT}=1 but {what}: the cancellation tests did not run, so they verified nothing"
+    );
+    eprintln!("skipping: {what}");
+}
+
+// ===========================================================================
+// What a door answers
+// ===========================================================================
+
+/// A door's answer, reduced to what the tests compare.
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome {
+    /// A result, by the digest of all of it — taken when first compared,
+    /// so a latency measurement never counts the digest of a result.
+    Done(Digest),
+    /// A refusal other than a cancel, by its sentence.
+    Refused(String),
+    /// The typed cancel.
+    Cancelled,
+}
+
+/// The digest of a result, taken when first asked for: the result is held
+/// until then, and dropped after.
+struct Digest {
+    value: std::cell::OnceCell<u64>,
+    pending: std::cell::RefCell<Option<Box<dyn FnOnce() -> u64>>>,
+}
+
+impl Digest {
+    fn later<T: 'static>(value: T, digest: impl Fn(&T) -> u64 + 'static) -> Digest {
+        Digest {
+            value: std::cell::OnceCell::new(),
+            pending: std::cell::RefCell::new(Some(Box::new(move || digest(&value)))),
+        }
+    }
+
+    fn get(&self) -> u64 {
+        *self.value.get_or_init(|| {
+            let take = self.pending.borrow_mut().take();
+            take.expect("a digest is taken once")()
+        })
+    }
+}
+
+impl PartialEq for Digest {
+    fn eq(&self, other: &Self) -> bool {
+        self.get() == other.get()
+    }
+}
+
+impl Eq for Digest {}
+
+impl fmt::Debug for Digest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:#018x}", self.get())
+    }
+}
+
+/// A 64-bit digest of `value`'s `Debug` form, streamed: the form of a map of
+/// half a million functions is never held whole.
+fn digest(value: &impl fmt::Debug) -> u64 {
+    struct Writer(std::collections::hash_map::DefaultHasher);
+    impl fmt::Write for Writer {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            s.hash(&mut self.0);
+            Ok(())
+        }
+    }
+    let mut writer = Writer(std::collections::hash_map::DefaultHasher::new());
+    fmt::write(&mut writer, format_args!("{value:?}")).expect("a Debug form is written");
+    writer.0.finish()
+}
+
+/// A mapped image's digest: its bytes, sections and diagnostics (its
+/// `Debug` would print a third of a gigabyte byte by byte).
+fn image_digest(image: &PeImage) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    image.image().hash(&mut hasher);
+    digest(&(image.base(), image.sections(), image.diagnostics())).hash(&mut hasher);
+    hasher.finish()
+}
+
+fn map_digest(map: &FunctionMap) -> u64 {
+    digest(&(map.fingerprint(), map.diagnostics(), map))
+}
+
+/// An `anyhow` door's answer.
+fn from_anyhow<T: 'static>(
+    result: anyhow::Result<T>,
+    done: impl Fn(&T) -> u64 + 'static,
+) -> Outcome {
+    match result {
+        Ok(value) => Outcome::Done(Digest::later(value, done)),
+        Err(error) if rdex::cancel::is_cancelled(&error) => Outcome::Cancelled,
+        Err(error) => Outcome::Refused(format!("{error:#}")),
+    }
+}
+
+/// A typed door's answer.
+fn from_typed<T: 'static, E: fmt::Display>(
+    result: Result<T, E>,
+    cancelled: impl Fn(&E) -> bool,
+    done: impl Fn(&T) -> u64 + 'static,
+) -> Outcome {
+    match result {
+        Ok(value) => Outcome::Done(Digest::later(value, done)),
+        Err(error) if cancelled(&error) => Outcome::Cancelled,
+        Err(error) => Outcome::Refused(error.to_string()),
+    }
+}
+
+/// One cancellable door over one input: the door without options, and the
+/// door with them.
+struct Door {
+    /// `<door> on <input>`, for every message.
+    name: String,
+    plain: Box<dyn Fn() -> Outcome>,
+    with: Box<dyn Fn(Option<CancelProbe>) -> Outcome>,
+}
+
+impl Door {
+    fn new(
+        door: &str,
+        input: &str,
+        plain: impl Fn() -> Outcome + 'static,
+        with: impl Fn(Option<CancelProbe>) -> Outcome + 'static,
+    ) -> Door {
+        Door {
+            name: format!("{door} on {input}"),
+            plain: Box::new(plain),
+            with: Box::new(with),
+        }
+    }
+}
+
+// ===========================================================================
+// The two properties
+// ===========================================================================
+
+/// A probe that counts its asks and answers `true` from ask `from` on
+/// (`usize::MAX`: never).
+fn counting(from: usize) -> (CancelProbe, Arc<AtomicUsize>) {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let seen = asked.clone();
+    let probe: CancelProbe = Arc::new(move || seen.fetch_add(1, Ordering::SeqCst) + 1 >= from);
+    (probe, asked)
+}
+
+/// Unchanged without a probe or with one that never says `true`; cancelled
+/// at the first, middle and last ask; complete when the token is set
+/// during the last ask. See the module doc.
+fn unchanged_and_never_partial(door: &Door) {
+    let name = &door.name;
+    let plain = (door.plain)();
+    assert!(
+        !matches!(plain, Outcome::Cancelled),
+        "{name}: the door without options answered Cancelled"
+    );
+    assert_eq!(
+        (door.with)(None),
+        plain,
+        "{name}: the door with options and no probe answered otherwise than the door without options"
+    );
+    let (probe, asked) = counting(usize::MAX);
+    assert_eq!(
+        (door.with)(Some(probe)),
+        plain,
+        "{name}: a probe that never says true changed the answer"
+    );
+    let asks = asked.load(Ordering::SeqCst);
+    assert!(
+        asks > 0,
+        "{name}: the probe was never asked — the door cannot be cancelled at all"
+    );
+    for from in [1, asks.div_ceil(2), asks] {
+        let (probe, _) = counting(from);
+        let answer = (door.with)(Some(probe));
+        assert_eq!(
+            answer,
+            Outcome::Cancelled,
+            "{name}: a probe saying true from ask {from} of {asks} answered {answer:?} — a cancelled call returns Cancelled, never a result built in part and never another refusal"
+        );
+    }
+    // The token set while the last ask is answered `false`: the work that
+    // remains is the door's tail, after its last checkpoint, and a cancel
+    // that fires there is not an error.
+    let flag = Arc::new(AtomicBool::new(false));
+    let token = probe_from_flag(flag.clone());
+    let count = AtomicUsize::new(0);
+    let late: CancelProbe = Arc::new(move || {
+        let answer = token();
+        if count.fetch_add(1, Ordering::SeqCst) + 1 == asks {
+            flag.store(true, Ordering::SeqCst);
+        }
+        answer
+    });
+    assert_eq!(
+        (door.with)(Some(late)),
+        plain,
+        "{name}: the token set during the last of {asks} asks — after the door's last piece of work was checked — turned a finished call into another answer"
+    );
+    eprintln!(
+        "{name}: unchanged, cancelled at asks 1, {}, {asks} of {asks}",
+        asks.div_ceil(2)
+    );
+}
+
+/// When a timing probe was asked, for the largest gap.
+struct Asks {
+    start: Instant,
+    last: Duration,
+    largest: Duration,
+    largest_ends: Duration,
+    count: usize,
+}
+
+/// The latency of `door`: the largest gap between two asks over a full run,
+/// and cancels at [`POINTS`] instants — see the module doc.
+fn stops_within_the_bound(door: &Door) {
+    let name = &door.name;
+    let asks = Arc::new(Mutex::new(Asks {
+        start: Instant::now(),
+        last: Duration::ZERO,
+        largest: Duration::ZERO,
+        largest_ends: Duration::ZERO,
+        count: 0,
+    }));
+    let seen = asks.clone();
+    let recording: CancelProbe = Arc::new(move || {
+        let mut asks = seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = asks.start.elapsed();
+        let gap = now.saturating_sub(asks.last);
+        if gap > asks.largest {
+            asks.largest = gap;
+            asks.largest_ends = now;
+        }
+        asks.last = now;
+        asks.count += 1;
+        false
+    });
+    // One run first, unmeasured: a dump's pages are faulted in by the first
+    // read of them (the hidden-module sweep: 115 ms cold, 5 ms warm), and the
+    // cancel instants are spread over a warm run.
+    drop((door.with)(None));
+    asks.lock().unwrap().start = Instant::now();
+    let start = Instant::now();
+    let answer = (door.with)(Some(recording));
+    let total = start.elapsed();
+    assert!(
+        matches!(answer, Outcome::Done(_) | Outcome::Refused(_)),
+        "{name}: a probe that never says true answered {answer:?}"
+    );
+    let asks = asks.lock().unwrap();
+    assert!(
+        asks.largest < BOUND,
+        "{name}: {:.1} ms passed between two asks of the probe, ending {:.1} ms into a {:.1} ms run of {} asks — a cancel in that stretch waits at least that long; the bound is {} ms",
+        asks.largest.as_secs_f64() * 1e3,
+        asks.largest_ends.as_secs_f64() * 1e3,
+        total.as_secs_f64() * 1e3,
+        asks.count,
+        BOUND.as_millis()
+    );
+    let mut latencies: Vec<Duration> = Vec::new();
+    let mut after_completion = 0usize;
+    for point in 1..=POINTS {
+        let at = total * point / (POINTS + 1);
+        let started = Instant::now();
+        let timed: CancelProbe = Arc::new(move || started.elapsed() >= at);
+        let answer = (door.with)(Some(timed));
+        let returned = started.elapsed();
+        match answer {
+            Outcome::Cancelled => {
+                let latency = returned.saturating_sub(at);
+                assert!(
+                    latency < BOUND,
+                    "{name}: cancelled {:.1} ms into the run, it returned {:.1} ms later; the bound is {} ms",
+                    at.as_secs_f64() * 1e3,
+                    latency.as_secs_f64() * 1e3,
+                    BOUND.as_millis()
+                );
+                latencies.push(latency);
+            }
+            // The run was faster this time and ended before the instant.
+            Outcome::Done(_) | Outcome::Refused(_) if returned <= at + BOUND => {
+                after_completion += 1;
+            }
+            other => panic!(
+                "{name}: cancelled {:.1} ms into the run, it answered {other:?} {:.1} ms later",
+                at.as_secs_f64() * 1e3,
+                returned.as_secs_f64() * 1e3
+            ),
+        }
+    }
+    latencies.sort();
+    let ms = |d: &Duration| format!("{:.2}", d.as_secs_f64() * 1e3);
+    eprintln!(
+        "LATENCY {name}: run {:.1} ms, {} asks, largest gap {:.2} ms (ending at {:.1} ms); {} cancels: worst {} ms, median {} ms, all [{}]{}",
+        total.as_secs_f64() * 1e3,
+        asks.count,
+        asks.largest.as_secs_f64() * 1e3,
+        asks.largest_ends.as_secs_f64() * 1e3,
+        latencies.len(),
+        latencies.last().map(ms).unwrap_or_default(),
+        latencies
+            .get(latencies.len() / 2)
+            .map(ms)
+            .unwrap_or_default(),
+        latencies.iter().map(ms).collect::<Vec<_>>().join(", "),
+        if after_completion > 0 {
+            format!("; {after_completion} instant(s) after the run had finished")
+        } else {
+            String::new()
+        }
+    );
+}
+
+/// One latency test at a time: each is a timing.
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+// ===========================================================================
+// The inputs
+// ===========================================================================
+
+const MSHTML: &str = "C:/Windows/System32/mshtml.dll";
+
+/// The largest Chromium image on this host — see the module doc.
+fn chromium() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("RDEX_CANCEL_CHROMIUM") {
+        return Some(PathBuf::from(path));
+    }
+    let roots = [
+        ("C:/Program Files (x86)/Microsoft/EdgeCore", "msedge.dll"),
+        (
+            "C:/Program Files (x86)/Microsoft/Edge/Application",
+            "msedge.dll",
+        ),
+        (
+            "C:/Program Files (x86)/Microsoft/EdgeWebView/Application",
+            "msedge.dll",
+        ),
+        ("C:/Program Files/Google/Chrome/Application", "chrome.dll"),
+    ];
+    let mut found: Vec<(u64, PathBuf)> = Vec::new();
+    for (root, file) in roots {
+        let Ok(versions) = std::fs::read_dir(root) else {
+            continue;
+        };
+        for version in versions.flatten() {
+            let path = version.path().join(file);
+            if let Ok(meta) = std::fs::metadata(&path) {
+                found.push((meta.len(), path));
+            }
+        }
+    }
+    found.into_iter().max().map(|(_, path)| path)
+}
+
+/// One image the file doors read.
+struct Input {
+    name: String,
+    file: Vec<u8>,
+    image: PeImage,
+    pdata: Vec<PeRuntimeFunction>,
+}
+
+/// The paths of the images: `mshtml.dll`, and in release the Chromium
+/// image. `None` (after the skip or the strict failure) when the host has
+/// neither.
+fn image_paths() -> Option<Vec<PathBuf>> {
+    if dump_fixture::skip_unless_windows_x64(STRICT) {
+        return None;
+    }
+    let mut paths = Vec::new();
+    if Path::new(MSHTML).exists() {
+        paths.push(PathBuf::from(MSHTML));
+    } else {
+        missing("this host has no System32 mshtml.dll");
+    }
+    if !cfg!(debug_assertions) {
+        match chromium() {
+            Some(path) => paths.push(path),
+            None => missing(
+                "this host has no Chromium image (msedge.dll or chrome.dll; RDEX_CANCEL_CHROMIUM names one)",
+            ),
+        }
+    }
+    (!paths.is_empty()).then_some(paths)
+}
+
+/// The images, read and loaded once per test binary.
+fn inputs() -> &'static [Input] {
+    static INPUTS: OnceLock<Vec<Input>> = OnceLock::new();
+    INPUTS.get_or_init(|| {
+        image_paths()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|path| {
+                let file = std::fs::read(&path)
+                    .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+                let image = PeImage::load(&file)
+                    .unwrap_or_else(|error| panic!("{}: {error:#}", path.display()));
+                let pdata =
+                    rdex::pe_exception::read_pe_exception_directory(&image).unwrap_or_default();
+                Input {
+                    name: path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    file,
+                    image,
+                    pdata,
+                }
+            })
+            .collect()
+    })
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+unsafe extern "system" {
+    fn LoadLibraryExW(
+        name: *const u16,
+        file: *mut std::ffi::c_void,
+        flags: u32,
+    ) -> *mut std::ffi::c_void;
+}
+
+/// `LoadLibraryExW`'s flag that maps and lists a DLL without running its
+/// `DllMain` or resolving its imports.
+#[cfg(all(windows, target_arch = "x86_64"))]
+const DONT_RESOLVE_DLL_REFERENCES: u32 = 0x1;
+
+/// A full-memory dump of this process with the input images loaded,
+/// written once per test binary.
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn full_dump() -> Option<&'static Path> {
+    static DUMP: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DUMP.get_or_init(|| {
+        let paths = image_paths()?;
+        for path in &paths {
+            let wide: Vec<u16> = path
+                .as_os_str()
+                .to_string_lossy()
+                .encode_utf16()
+                .chain(Some(0))
+                .collect();
+            // mshtml is loaded as a program loads it, so its IAT is bound
+            // (what `find_iat_candidates` looks for); the Chromium image is
+            // mapped without its `DllMain`.
+            let flags = if path == Path::new(MSHTML) {
+                0
+            } else {
+                DONT_RESOLVE_DLL_REFERENCES
+            };
+            // SAFETY: the name is NUL-terminated by construction; the handle
+            // is checked, and the module stays loaded for the process.
+            let handle = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), flags) };
+            assert!(
+                !handle.is_null(),
+                "{} loads into this process",
+                path.display()
+            );
+        }
+        let dump = dump_fixture::dump_directory("rdex-cancel-").join("full.dmp");
+        dump_fixture::write_dump(
+            &dump,
+            dump_fixture::MINIDUMP_WITH_FULL_MEMORY | dump_fixture::MINIDUMP_WITH_FULL_MEMORY_INFO,
+            Vec::new(),
+        );
+        Some(dump)
+    })
+    .as_deref()
+}
+
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+fn full_dump() -> Option<&'static Path> {
+    dump_fixture::skip_unless_windows_x64(STRICT);
+    None
+}
+
+/// The dump, opened for one test: the loader, its memory, its modules, and
+/// the input images as the dump holds them (`(name, base)`).
+struct Dumped {
+    loader: MinidumpLoader<'static>,
+    memory: rdex::facts::VmMemory,
+    modules: Vec<ModuleInfo>,
+    targets: Vec<(String, u64)>,
+}
+
+fn dumped() -> Option<Arc<Dumped>> {
+    let path = full_dump()?;
+    let loader = MinidumpLoader::load(path).expect("the dump this binary wrote loads");
+    let memory = loader.create_memory().expect("the dump's memory");
+    let modules = ProcessTrait::list_modules(&loader);
+    let targets = inputs()
+        .iter()
+        .map(|input| {
+            let module = modules
+                .iter()
+                .find(|m| {
+                    m.name
+                        .rsplit(['/', '\\'])
+                        .next()
+                        .is_some_and(|file| file.eq_ignore_ascii_case(&input.name))
+                })
+                .unwrap_or_else(|| panic!("the dump lists {}", input.name));
+            (input.name.clone(), module.base_address)
+        })
+        .collect();
+    Some(Arc::new(Dumped {
+        loader,
+        memory,
+        modules,
+        targets,
+    }))
+}
+
+// ===========================================================================
+// The doors
+// ===========================================================================
+
+fn map_options(probe: Option<CancelProbe>) -> FunctionMapOptions {
+    match probe {
+        Some(probe) => FunctionMapOptions::new().with_cancel(probe),
+        None => FunctionMapOptions::new(),
+    }
+}
+
+fn read_options(probe: Option<CancelProbe>) -> ReadOptions {
+    match probe {
+        Some(probe) => ReadOptions::new().with_cancel(probe),
+        None => ReadOptions::new(),
+    }
+}
+
+fn table_options(probe: Option<CancelProbe>) -> PointerTableOptions {
+    match probe {
+        Some(probe) => PointerTableOptions::new().with_cancel(probe),
+        None => PointerTableOptions::new(),
+    }
+}
+
+fn recover_options(probe: Option<CancelProbe>) -> RecoverOptions {
+    match probe {
+        Some(probe) => RecoverOptions::new().with_cancel(probe),
+        None => RecoverOptions::new(),
+    }
+}
+
+fn map_outcome(result: Result<FunctionMap, rdex::cancel::Cancelled>) -> Outcome {
+    match result {
+        Ok(map) => Outcome::Done(Digest::later(map, map_digest)),
+        Err(_) => Outcome::Cancelled,
+    }
+}
+
+fn is_rtti_cancel(error: &PeRttiError) -> bool {
+    matches!(error, PeRttiError::Cancelled)
+}
+
+fn is_table_cancel(error: &PointerTablesError) -> bool {
+    matches!(error, PointerTablesError::Cancelled)
+}
+
+/// Every image input, as a door built by `make`.
+fn over_images(make: impl Fn(&'static Input) -> Door) -> Vec<Door> {
+    inputs().iter().map(make).collect()
+}
+
+/// Every dump target, as a door built by `make`.
+fn over_dump(make: impl Fn(Arc<Dumped>, String, u64) -> Door) -> Vec<Door> {
+    let Some(dumped) = dumped() else {
+        return Vec::new();
+    };
+    dumped
+        .targets
+        .clone()
+        .into_iter()
+        .map(|(name, base)| make(dumped.clone(), name, base))
+        .collect()
+}
+
+fn function_map_of() -> Vec<Door> {
+    over_images(|input| {
+        Door::new(
+            "FunctionMap::of_with",
+            &input.name,
+            || map_outcome(Ok(FunctionMap::of(&input.image, None))),
+            |probe| {
+                map_outcome(FunctionMap::of_with(
+                    &input.image,
+                    None,
+                    &map_options(probe),
+                ))
+            },
+        )
+    })
+}
+
+fn function_map_of_parsed() -> Vec<Door> {
+    over_images(|input| {
+        Door::new(
+            "FunctionMap::of_parsed_with",
+            &input.name,
+            || {
+                map_outcome(Ok(FunctionMap::of_parsed(
+                    &ParsedImage::new(&input.image),
+                    None,
+                )))
+            },
+            |probe| {
+                map_outcome(FunctionMap::of_parsed_with(
+                    &ParsedImage::new(&input.image),
+                    None,
+                    &map_options(probe),
+                ))
+            },
+        )
+    })
+}
+
+fn function_map_of_with_type_recovery() -> Vec<Door> {
+    over_images(|input| {
+        Door::new(
+            "FunctionMap::of_with_type_recovery_with",
+            &input.name,
+            || map_outcome(Ok(FunctionMap::of_with_type_recovery(&input.image))),
+            |probe| {
+                map_outcome(FunctionMap::of_with_type_recovery_with(
+                    &input.image,
+                    &map_options(probe),
+                ))
+            },
+        )
+    })
+}
+
+fn function_map_of_file() -> Vec<Door> {
+    over_images(|input| {
+        Door::new(
+            "FunctionMap::of_file_with",
+            &input.name,
+            || from_anyhow(FunctionMap::of_file(&input.file), map_digest),
+            |probe| {
+                from_anyhow(
+                    FunctionMap::of_file_with(&input.file, &map_options(probe)),
+                    map_digest,
+                )
+            },
+        )
+    })
+}
+
+fn type_recovery() -> Vec<Door> {
+    over_images(|input| {
+        Door::new(
+            "rtti::recover_types_with",
+            &input.name,
+            || {
+                from_typed(
+                    rdex::rtti::recover_types_typed(&input.image, None),
+                    is_rtti_cancel,
+                    digest,
+                )
+            },
+            |probe| {
+                from_typed(
+                    rdex::rtti::recover_types_with(&input.image, None, &recover_options(probe)),
+                    is_rtti_cancel,
+                    digest,
+                )
+            },
+        )
+    })
+}
+
+fn pointer_tables_over_pdata() -> Vec<Door> {
+    over_images(|input| {
+        Door::new(
+            "pointer_tables_from_parsed_with (the .pdata functions)",
+            &input.name,
+            || {
+                from_typed(
+                    rdex::pointer_tables::pointer_tables_from_parsed(
+                        &ParsedImage::new(&input.image),
+                        None,
+                        &input.pdata,
+                    ),
+                    is_table_cancel,
+                    digest,
+                )
+            },
+            |probe| {
+                from_typed(
+                    rdex::pointer_tables::pointer_tables_from_parsed_with(
+                        &ParsedImage::new(&input.image),
+                        None,
+                        &input.pdata,
+                        None,
+                        &table_options(probe),
+                    ),
+                    is_table_cancel,
+                    digest,
+                )
+            },
+        )
+    })
+}
+
+fn pointer_tables_without_functions() -> Vec<Door> {
+    over_images(|input| {
+        Door::new(
+            "pointer_tables_from_parsed_with (no functions)",
+            &input.name,
+            || {
+                from_typed(
+                    rdex::pointer_tables::pointer_tables_from_parsed(
+                        &ParsedImage::new(&input.image),
+                        None,
+                        &[],
+                    ),
+                    is_table_cancel,
+                    digest,
+                )
+            },
+            |probe| {
+                from_typed(
+                    rdex::pointer_tables::pointer_tables_from_parsed_with(
+                        &ParsedImage::new(&input.image),
+                        None,
+                        &[],
+                        None,
+                        &table_options(probe),
+                    ),
+                    is_table_cancel,
+                    digest,
+                )
+            },
+        )
+    })
+}
+
+fn no_names(_: u64) -> Option<String> {
+    None
+}
+
+fn scope_seeds() -> Vec<Door> {
+    over_images(|input| {
+        Door::new(
+            "pe_seeds::scope_seeds_from_parsed_with",
+            &input.name,
+            || {
+                from_anyhow(
+                    rdex::pe_seeds::scope_seeds_from_parsed(
+                        &ParsedImage::new(&input.image),
+                        &no_names,
+                    ),
+                    digest,
+                )
+            },
+            |probe| {
+                from_anyhow(
+                    rdex::pe_seeds::scope_seeds_from_parsed_with(
+                        &ParsedImage::new(&input.image),
+                        &no_names,
+                        &read_options(probe),
+                    ),
+                    digest,
+                )
+            },
+        )
+    })
+}
+
+fn cxx_seeds() -> Vec<Door> {
+    over_images(|input| {
+        Door::new(
+            "pe_seeds::cxx_seeds_from_parsed_with",
+            &input.name,
+            || {
+                from_anyhow(
+                    rdex::pe_seeds::cxx_seeds_from_parsed(
+                        &ParsedImage::new(&input.image),
+                        &no_names,
+                    ),
+                    digest,
+                )
+            },
+            |probe| {
+                from_anyhow(
+                    rdex::pe_seeds::cxx_seeds_from_parsed_with(
+                        &ParsedImage::new(&input.image),
+                        &no_names,
+                        &read_options(probe),
+                    ),
+                    digest,
+                )
+            },
+        )
+    })
+}
+
+fn seh_targets() -> Vec<Door> {
+    over_images(|input| {
+        Door::new(
+            "pe_seh::read_pe_seh_targets_with_options",
+            &input.name,
+            || {
+                from_anyhow(
+                    rdex::pe_seh::read_pe_seh_targets_with(&input.image, &no_names),
+                    digest,
+                )
+            },
+            |probe| {
+                from_anyhow(
+                    rdex::pe_seh::read_pe_seh_targets_with_options(
+                        &input.image,
+                        &no_names,
+                        &read_options(probe),
+                    ),
+                    digest,
+                )
+            },
+        )
+    })
+}
+
+fn authentihash() -> Vec<Door> {
+    use rdex::pe_identity::DigestAlgorithm;
+    over_images(|input| {
+        Door::new(
+            "pe_identity::authentihash_with (SHA-256)",
+            &input.name,
+            || {
+                from_anyhow(
+                    rdex::pe_identity::authentihash(&input.file, DigestAlgorithm::Sha256),
+                    digest,
+                )
+            },
+            |probe| {
+                from_anyhow(
+                    rdex::pe_identity::authentihash_with(
+                        &input.file,
+                        DigestAlgorithm::Sha256,
+                        &read_options(probe),
+                    ),
+                    digest,
+                )
+            },
+        )
+    })
+}
+
+fn checksum() -> Vec<Door> {
+    over_images(|input| {
+        Door::new(
+            "pe_image::checksum_matches_with",
+            &input.name,
+            || from_anyhow(rdex::pe_image::checksum_matches(&input.file), digest),
+            |probe| {
+                from_anyhow(
+                    rdex::pe_image::checksum_matches_with(&input.file, &read_options(probe)),
+                    digest,
+                )
+            },
+        )
+    })
+}
+
+fn anomalies() -> Vec<Door> {
+    over_images(|input| {
+        Door::new(
+            "pe_anomalies::read_pe_anomalies_with",
+            &input.name,
+            || from_anyhow(rdex::pe_anomalies::read_pe_anomalies(&input.file), digest),
+            |probe| {
+                from_anyhow(
+                    rdex::pe_anomalies::read_pe_anomalies_with(&input.file, &read_options(probe)),
+                    digest,
+                )
+            },
+        )
+    })
+}
+
+fn image_from_memory() -> Vec<Door> {
+    over_dump(|dumped, name, base| {
+        let plain = dumped.clone();
+        Door::new(
+            "PeImage::from_mapped_memory_with",
+            &format!("{name} in a full dump"),
+            move || {
+                from_anyhow(
+                    PeImage::from_mapped_memory(&*plain.memory, base),
+                    image_digest,
+                )
+            },
+            move |probe| {
+                from_anyhow(
+                    PeImage::from_mapped_memory_with(&*dumped.memory, base, &read_options(probe)),
+                    image_digest,
+                )
+            },
+        )
+    })
+}
+
+fn function_map_from_memory() -> Vec<Door> {
+    over_dump(|dumped, name, base| {
+        let plain = dumped.clone();
+        Door::new(
+            "FunctionMap::of_mapped_memory_with",
+            &format!("{name} in a full dump"),
+            move || {
+                from_anyhow(
+                    FunctionMap::of_mapped_memory(&*plain.memory, base, None),
+                    map_digest,
+                )
+            },
+            move |probe| {
+                from_anyhow(
+                    FunctionMap::of_mapped_memory_with(
+                        &*dumped.memory,
+                        base,
+                        None,
+                        &map_options(probe),
+                    ),
+                    map_digest,
+                )
+            },
+        )
+    })
+}
+
+fn type_recovery_from_memory() -> Vec<Door> {
+    over_dump(|dumped, name, base| {
+        let plain = dumped.clone();
+        Door::new(
+            "rtti::recover_types_from_memory_with",
+            &format!("{name} in a full dump"),
+            move || {
+                from_typed(
+                    rdex::rtti::recover_types_from_memory_typed(&*plain.memory, base, None),
+                    is_rtti_cancel,
+                    digest,
+                )
+            },
+            move |probe| {
+                from_typed(
+                    rdex::rtti::recover_types_from_memory_with(
+                        &*dumped.memory,
+                        base,
+                        None,
+                        &recover_options(probe),
+                    ),
+                    is_rtti_cancel,
+                    digest,
+                )
+            },
+        )
+    })
+}
+
+fn pointer_tables_from_memory() -> Vec<Door> {
+    over_dump(|dumped, name, base| {
+        let plain = dumped.clone();
+        let pdata = rdex::read_pe_exception_directory_from_memory(&*dumped.memory, base)
+            .unwrap_or_default();
+        let pdata_plain = pdata.clone();
+        Door::new(
+            "pointer_tables_from_memory_with",
+            &format!("{name} in a full dump"),
+            move || {
+                from_typed(
+                    rdex::pointer_tables::pointer_tables_from_memory_with_diagnostics(
+                        &*plain.memory,
+                        base,
+                        None,
+                        &pdata_plain,
+                    ),
+                    is_table_cancel,
+                    digest,
+                )
+            },
+            move |probe| {
+                from_typed(
+                    rdex::pointer_tables::pointer_tables_from_memory_with(
+                        &*dumped.memory,
+                        base,
+                        None,
+                        &pdata,
+                        None,
+                        &table_options(probe),
+                    ),
+                    is_table_cancel,
+                    digest,
+                )
+            },
+        )
+    })
+}
+
+fn iat_candidates() -> Vec<Door> {
+    over_dump(|dumped, name, base| {
+        let plain = dumped.clone();
+        Door::new(
+            "pe_imports_rebuild::find_iat_candidates_with",
+            &format!("{name} in a full dump"),
+            move || {
+                let exports_of =
+                    |module: u64| rdex::read_pe_exports_from_memory(&*plain.memory, module).ok();
+                from_typed(
+                    rdex::pe_imports_rebuild::find_iat_candidates_typed(
+                        &*plain.memory,
+                        base,
+                        &plain.modules,
+                        &exports_of,
+                    ),
+                    |error| {
+                        matches!(
+                            error,
+                            rdex::pe_imports_rebuild::PeImportsRebuildError::Cancelled
+                        )
+                    },
+                    digest,
+                )
+            },
+            move |probe| {
+                let exports_of =
+                    |module: u64| rdex::read_pe_exports_from_memory(&*dumped.memory, module).ok();
+                from_typed(
+                    rdex::pe_imports_rebuild::find_iat_candidates_with(
+                        &*dumped.memory,
+                        base,
+                        &dumped.modules,
+                        &exports_of,
+                        &read_options(probe),
+                    ),
+                    |error| {
+                        matches!(
+                            error,
+                            rdex::pe_imports_rebuild::PeImportsRebuildError::Cancelled
+                        )
+                    },
+                    digest,
+                )
+            },
+        )
+    })
+}
+
+fn hidden_modules() -> Vec<Door> {
+    let Some(dumped) = dumped() else {
+        return Vec::new();
+    };
+    let plain = dumped.clone();
+    vec![Door::new(
+        "MinidumpLoader::hidden_modules_with",
+        "a full dump",
+        move || from_anyhow(plain.loader.hidden_modules_with_diagnostics(), digest),
+        move |probe| {
+            from_anyhow(
+                dumped.loader.hidden_modules_with(&read_options(probe)),
+                digest,
+            )
+        },
+    )]
+}
+
+// ===========================================================================
+// The tests: two per door
+// ===========================================================================
+
+/// The two tests of a door family: see the module doc.
+macro_rules! door_tests {
+    ($doors:ident, $unchanged:ident, $latency:ident) => {
+        #[test]
+        fn $unchanged() {
+            for door in $doors() {
+                unchanged_and_never_partial(&door);
+            }
+        }
+
+        #[test]
+        #[cfg_attr(
+            debug_assertions,
+            ignore = "latency is measured in release: cargo test --release -p rdex --test cancel_latency -- --nocapture --test-threads 1"
+        )]
+        fn $latency() {
+            let _serial = serial();
+            for door in $doors() {
+                stops_within_the_bound(&door);
+            }
+        }
+    };
+}
+
+door_tests!(
+    function_map_of,
+    function_map_of_is_unchanged_and_never_partial,
+    function_map_of_stops_within_100_ms
+);
+door_tests!(
+    function_map_of_parsed,
+    function_map_of_parsed_is_unchanged_and_never_partial,
+    function_map_of_parsed_stops_within_100_ms
+);
+door_tests!(
+    function_map_of_with_type_recovery,
+    function_map_of_with_type_recovery_is_unchanged_and_never_partial,
+    function_map_of_with_type_recovery_stops_within_100_ms
+);
+door_tests!(
+    function_map_of_file,
+    function_map_of_file_is_unchanged_and_never_partial,
+    function_map_of_file_stops_within_100_ms
+);
+door_tests!(
+    type_recovery,
+    type_recovery_is_unchanged_and_never_partial,
+    type_recovery_stops_within_100_ms
+);
+door_tests!(
+    pointer_tables_over_pdata,
+    pointer_tables_over_pdata_is_unchanged_and_never_partial,
+    pointer_tables_over_pdata_stops_within_100_ms
+);
+door_tests!(
+    pointer_tables_without_functions,
+    pointer_tables_without_functions_is_unchanged_and_never_partial,
+    pointer_tables_without_functions_stops_within_100_ms
+);
+door_tests!(
+    scope_seeds,
+    scope_seeds_is_unchanged_and_never_partial,
+    scope_seeds_stops_within_100_ms
+);
+door_tests!(
+    cxx_seeds,
+    cxx_seeds_is_unchanged_and_never_partial,
+    cxx_seeds_stops_within_100_ms
+);
+door_tests!(
+    seh_targets,
+    seh_targets_is_unchanged_and_never_partial,
+    seh_targets_stops_within_100_ms
+);
+door_tests!(
+    authentihash,
+    authentihash_is_unchanged_and_never_partial,
+    authentihash_stops_within_100_ms
+);
+door_tests!(
+    checksum,
+    checksum_is_unchanged_and_never_partial,
+    checksum_stops_within_100_ms
+);
+door_tests!(
+    anomalies,
+    anomalies_is_unchanged_and_never_partial,
+    anomalies_stops_within_100_ms
+);
+door_tests!(
+    image_from_memory,
+    image_from_memory_is_unchanged_and_never_partial,
+    image_from_memory_stops_within_100_ms
+);
+door_tests!(
+    function_map_from_memory,
+    function_map_from_memory_is_unchanged_and_never_partial,
+    function_map_from_memory_stops_within_100_ms
+);
+door_tests!(
+    type_recovery_from_memory,
+    type_recovery_from_memory_is_unchanged_and_never_partial,
+    type_recovery_from_memory_stops_within_100_ms
+);
+door_tests!(
+    pointer_tables_from_memory,
+    pointer_tables_from_memory_is_unchanged_and_never_partial,
+    pointer_tables_from_memory_stops_within_100_ms
+);
+door_tests!(
+    iat_candidates,
+    iat_candidates_is_unchanged_and_never_partial,
+    iat_candidates_stops_within_100_ms
+);
+door_tests!(
+    hidden_modules,
+    hidden_modules_is_unchanged_and_never_partial,
+    hidden_modules_stops_within_100_ms
+);
+
+// ===========================================================================
+// The probe's cost, and the options' shape
+// ===========================================================================
+
+/// A never-cancelling probe costs under 1 % of a `mshtml.dll` build: the
+/// same build, interleaved rounds, the fastest of each compared (release;
+/// the figure is in the HANDOFF row).
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "a cost is measured in release: cargo test --release -p rdex --test cancel_latency -- --nocapture --test-threads 1"
+)]
+fn a_never_cancelling_probe_costs_under_one_percent() {
+    let _serial = serial();
+    let Some(input) = inputs().iter().find(|input| input.name == "mshtml.dll") else {
+        return;
+    };
+    const ROUNDS: usize = 9;
+    let flag = Arc::new(AtomicBool::new(false));
+    let options = FunctionMapOptions::new().with_cancel(probe_from_flag(flag));
+    let parsed = ParsedImage::new(&input.image);
+    let time = |f: &dyn Fn()| {
+        let start = Instant::now();
+        f();
+        start.elapsed()
+    };
+    let plain = || drop(FunctionMap::of_parsed(&parsed, None));
+    let probed = || drop(FunctionMap::of_parsed_with(&parsed, None, &options));
+    // One of each first, so both paths are warm.
+    plain();
+    probed();
+    let mut without: Vec<Duration> = Vec::new();
+    let mut with: Vec<Duration> = Vec::new();
+    for round in 0..ROUNDS {
+        if round % 2 == 0 {
+            without.push(time(&plain));
+            with.push(time(&probed));
+        } else {
+            with.push(time(&probed));
+            without.push(time(&plain));
+        }
+    }
+    without.sort();
+    with.sort();
+    let (fast_without, fast_with) = (without[0], with[0]);
+    let cost = (fast_with.as_secs_f64() - fast_without.as_secs_f64()) / fast_without.as_secs_f64();
+    eprintln!(
+        "PROBE COST FunctionMap::of_parsed on mshtml.dll: fastest of {ROUNDS} without {:.1} ms, with a probe {:.1} ms ({:+.2} %); medians {:.1} ms and {:.1} ms",
+        fast_without.as_secs_f64() * 1e3,
+        fast_with.as_secs_f64() * 1e3,
+        cost * 100.0,
+        without[ROUNDS / 2].as_secs_f64() * 1e3,
+        with[ROUNDS / 2].as_secs_f64() * 1e3,
+    );
+    assert!(
+        cost < 0.01,
+        "a probe that never says true cost {:.2} % of the build (fastest of {ROUNDS} each, interleaved); the ceiling is 1 %",
+        cost * 100.0
+    );
+}
+
+/// The options are what the R9 design's I12 decided: owned, so they can
+/// live in a salsa input — `'static + Send + Sync + Clone + Default`.
+#[test]
+fn every_options_type_is_an_owned_shareable_value() {
+    fn pinned<T: 'static + Send + Sync + Clone + Default>() {}
+    pinned::<FunctionMapOptions>();
+    pinned::<PointerTableOptions>();
+    pinned::<ReadOptions>();
+    pinned::<RecoverOptions>();
+    fn shareable<T: 'static + Send + Sync>() {}
+    shareable::<CancelProbe>();
+    shareable::<rdex::cancel::Cancelled>();
+}
+
+/// The one-line adapter: an `Arc<AtomicBool>` token is a probe.
+#[test]
+fn an_atomic_flag_is_a_probe_in_one_line() {
+    let flag = Arc::new(AtomicBool::new(false));
+    let probe = probe_from_flag(flag.clone());
+    assert!(!probe());
+    flag.store(true, Ordering::Relaxed);
+    assert!(probe());
+}
+
+// ===========================================================================
+// The instrument that decided the scope
+// ===========================================================================
+
+/// The wall time of every public reader that could be long, uncancelled, on
+/// the inputs above: what chose the doors (the task R8 report's table).
+/// Everything over 100 ms on some input got a cancellable door; everything
+/// else is under it with its input named. Not a check: run it by hand.
+#[test]
+#[ignore = "an instrument: cargo test --release -p rdex --test cancel_latency -- --ignored --nocapture measure_every_candidate"]
+fn measure_every_candidate_reader() {
+    fn time<T>(label: &str, input: &str, f: impl FnOnce() -> T) {
+        let start = Instant::now();
+        let out = f();
+        let took = start.elapsed();
+        drop(out);
+        eprintln!(
+            "SCOPE {:>9.1} ms  {label} on {input}",
+            took.as_secs_f64() * 1e3
+        );
+    }
+    for input in inputs() {
+        let n = input.name.as_str();
+        time("PeImage::load", n, || PeImage::load(&input.file).is_ok());
+        time("ParsedImage: every cached directory", n, || {
+            let parsed = ParsedImage::new(&input.image);
+            (
+                parsed.exception_directory().is_ok(),
+                parsed.exports().is_ok(),
+                parsed.imports_with_notes().is_ok(),
+                parsed.delay_imports().is_ok(),
+            )
+        });
+        time("FunctionMap::of", n, || FunctionMap::of(&input.image, None));
+        time("FunctionMap::of_file", n, || {
+            FunctionMap::of_file(&input.file).is_ok()
+        });
+        time("rtti::recover_types", n, || {
+            rdex::rtti::recover_types(&input.image, None).is_ok()
+        });
+        time("pointer_tables_with_diagnostics", n, || {
+            rdex::pointer_tables::pointer_tables_with_diagnostics(&input.image, None, &input.pdata)
+                .is_ok()
+        });
+        time("pe_seeds::scope_seeds", n, || {
+            rdex::pe_seeds::scope_seeds(&input.image, &no_names).is_ok()
+        });
+        time("pe_seeds::cxx_seeds", n, || {
+            rdex::pe_seeds::cxx_seeds(&input.image, &no_names).is_ok()
+        });
+        time("pe_seeds::entry_points_with_diagnostics", n, || {
+            rdex::pe_seeds::entry_points_with_diagnostics(&input.image).is_ok()
+        });
+        time("pe_seh::read_pe_seh_targets", n, || {
+            rdex::pe_seh::read_pe_seh_targets(&input.image).is_ok()
+        });
+        time("pe_identity::authentihash (SHA-256)", n, || {
+            rdex::pe_identity::authentihash(&input.file, rdex::pe_identity::DigestAlgorithm::Sha256)
+                .is_ok()
+        });
+        time("pe_identity::authentihash (SHA-1)", n, || {
+            rdex::pe_identity::authentihash(&input.file, rdex::pe_identity::DigestAlgorithm::Sha1)
+                .is_ok()
+        });
+        time("pe_identity::imphash", n, || {
+            rdex::pe_identity::imphash(&input.image).is_ok()
+        });
+        time("pe_image::checksum_matches", n, || {
+            rdex::pe_image::checksum_matches(&input.file).is_ok()
+        });
+        time("pe_image::overlay", n, || {
+            rdex::pe_image::overlay(&input.file).is_ok()
+        });
+        time("pe_anomalies::read_pe_anomalies", n, || {
+            rdex::pe_anomalies::read_pe_anomalies(&input.file).is_ok()
+        });
+        time("pe_security::security_features", n, || {
+            rdex::pe_security::security_features(&input.file).is_ok()
+        });
+        time("pe_dvrt::read_dynamic_relocation_table", n, || {
+            rdex::pe_dvrt::read_dynamic_relocation_table(&input.file).is_ok()
+        });
+        time("pe_rich::read_rich_header", n, || {
+            rdex::pe_rich::read_rich_header(&input.file).is_some()
+        });
+        time("pe_certificates::read_pe_certificates", n, || {
+            rdex::read_pe_certificates(&input.file).is_ok()
+        });
+        time("pe_resources::embedded_images", n, || {
+            rdex::pe_resources::embedded_images(&input.image).is_ok()
+        });
+        time("pe_debug::read_pe_debug_directory", n, || {
+            rdex::read_pe_debug_directory(&input.image).is_ok()
+        });
+        time("pe_load_config::read_guard_cf_function_table", n, || {
+            rdex::pe_load_config::read_guard_cf_function_table(&input.image).is_ok()
+        });
+        time("pe_relocations::relocation_blocks", n, || {
+            rdex::pe_relocations::relocation_blocks(&input.image).is_ok()
+        });
+        time(
+            "FunctionMap::of_managed (a native image: its header)",
+            n,
+            || FunctionMap::of_managed(&input.file).is_ok(),
+        );
+    }
+    let Some(dumped) = dumped() else {
+        return;
+    };
+    time("MinidumpLoader::load", "the full dump", || {
+        MinidumpLoader::load(full_dump().unwrap()).is_ok()
+    });
+    time("MinidumpLoader::captured_regions", "the full dump", || {
+        dumped.loader.captured_regions().count()
+    });
+    time(
+        "MinidumpLoader::hidden_modules_with_diagnostics",
+        "the full dump",
+        || dumped.loader.hidden_modules_with_diagnostics().is_ok(),
+    );
+    time(
+        "MinidumpLoader::thread_stacks_all(256)",
+        "the full dump",
+        || dumped.loader.thread_stacks_all(256).len(),
+    );
+    time("MinidumpLoader::crash_summary", "the full dump", || {
+        dumped.loader.crash_summary().is_some()
+    });
+    for (name, base) in &dumped.targets {
+        let memory = &*dumped.memory;
+        time("PeImage::from_mapped_memory", name, || {
+            PeImage::from_mapped_memory(memory, *base).is_ok()
+        });
+        time("FunctionMap::of_mapped_memory", name, || {
+            FunctionMap::of_mapped_memory(memory, *base, None).is_ok()
+        });
+        time("rtti::recover_types_from_memory", name, || {
+            rdex::rtti::recover_types_from_memory(memory, *base, None).is_ok()
+        });
+        let exports_of = |module: u64| rdex::read_pe_exports_from_memory(memory, module).ok();
+        time("pe_imports_rebuild::find_iat_candidates", name, || {
+            rdex::pe_imports_rebuild::find_iat_candidates(
+                memory,
+                *base,
+                &dumped.modules,
+                &exports_of,
+            )
+            .is_ok()
+        });
+        if let Ok(Some(iat)) = rdex::pe_imports::iat_range_from_memory(memory, *base) {
+            time(
+                "pe_imports_rebuild::rebuild_imports_from_memory",
+                name,
+                || {
+                    rdex::pe_imports_rebuild::rebuild_imports_from_memory(
+                        memory,
+                        *base,
+                        iat,
+                        &dumped.modules,
+                        &exports_of,
+                    )
+                    .is_ok()
+                },
+            );
+        }
+        let pdata =
+            rdex::read_pe_exception_directory_from_memory(memory, *base).unwrap_or_default();
+        time("pointer_tables_from_memory_with_diagnostics", name, || {
+            rdex::pointer_tables::pointer_tables_from_memory_with_diagnostics(
+                memory, *base, None, &pdata,
+            )
+            .is_ok()
+        });
+    }
+}

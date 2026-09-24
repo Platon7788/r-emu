@@ -57,12 +57,13 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use remu64::memory::MemoryTrait;
 
-use super::scan::{Found, Module, Scope, Sink, SlotBudget, over_sections, words};
+use super::scan::{Found, Module, Scope, Sink, SlotBudget, find_all, over_sections, words};
 use super::{
     Abi, BaseOffset, BaseRef, Class, ClassId, HierarchyStatus, ItaniumHeader, RecoverOptions,
     RttiKind, RttiObject, SlotKind, SymbolLookup, SymbolSource, TypeDescriptor, TypeDescriptorId,
     TypeKind, VTable, VTableEnd, VTableHeader, VTableId, VTableKind, Vtt,
 };
+use crate::cancel::{self, Checkpoint};
 use crate::demangle::itanium_symbols::{self as names, CxxabiKind};
 use crate::diagnostics;
 use crate::limits::{
@@ -127,6 +128,7 @@ pub(crate) fn scan(
     memory: Option<&dyn MemoryTrait>,
     budget: &SlotBudget,
     sink: &mut Sink,
+    checkpoint: &Checkpoint<'_>,
 ) -> Found {
     let width = module.width();
     let w = width as u64;
@@ -159,7 +161,7 @@ pub(crate) fn scan(
             how.push(format!("{name} given by the caller"));
         }
     }
-    let statically = static_chain(module, &abi);
+    let statically = static_chain(module, &abi, checkpoint);
     for (ap, kind, name) in statically {
         if abi.insert(ap, kind).is_none() {
             how.push(format!("{name} statically linked (string chain)"));
@@ -189,7 +191,7 @@ pub(crate) fn scan(
     }
     let mut hits: Vec<Hit> = over_sections(module, Scope::Data, |section| {
         let mut out = Vec::new();
-        for (offset, value) in words(&section.bytes, width) {
+        for (offset, value) in words(&section.bytes, width, checkpoint) {
             if let Some(&kind) = abi.get(&value) {
                 out.push(Hit {
                     va: module.base + u64::from(section.rva) + offset as u64,
@@ -424,7 +426,7 @@ pub(crate) fn scan(
     let class_ti_vas: HashMap<u64, usize> = class_tis.iter().map(|&i| (tis[i].va, i)).collect();
     let mut vts: Vec<Vt> = over_sections(module, Scope::Data, |section| {
         let mut out = Vec::new();
-        for (offset, value) in words(&section.bytes, width) {
+        for (offset, value) in words(&section.bytes, width, checkpoint) {
             let Some(&ti_index) = class_ti_vas.get(&value) else {
                 continue;
             };
@@ -531,7 +533,7 @@ pub(crate) fn scan(
         let mut out = Vec::new();
         let mut run: Vec<u64> = Vec::new();
         let mut run_start = 0u64;
-        for (offset, value) in words(&section.bytes, width) {
+        for (offset, value) in words(&section.bytes, width, checkpoint) {
             let at = module.base + u64::from(section.rva) + offset as u64;
             if ap_set.contains(&value) {
                 if run.is_empty() {
@@ -1076,7 +1078,7 @@ pub(crate) fn scan(
     // address point, or a libstdc++ import that is not a typeinfo vtable,
     // followed by a pointer to a readable name.
     let vtt_vas: Vec<u64> = vtts.iter().map(|(va, _, _)| *va).collect();
-    let unknown_vptrs = count_unknown_vptrs(module, &ap_set, &abi, &vtt_vas);
+    let unknown_vptrs = count_unknown_vptrs(module, &ap_set, &abi, &vtt_vas, checkpoint);
     let summary = format!(
         "Itanium: {} `__cxxabiv1` vtable address point(s) resolved ({}); {examined} typeinfo-shaped word(s), {} typeinfo(s) ({} class-like), {} vtable(s) in {} group(s), {} VTT(s), {} construction vtable(s); {unknown_vptrs} typeinfo-shaped word(s) with an unknown vptr not reported",
         abi.len(),
@@ -1107,9 +1109,15 @@ pub(crate) fn walk(
     symbols: Option<&dyn SymbolLookup>,
     memory: Option<&dyn MemoryTrait>,
     budget: &SlotBudget,
+    checkpoint: &Checkpoint<'_>,
 ) {
     let accept = |at: u64, value: u64| vacant_slot(module, headers, at, value);
+    // One vtable's slot walk per iteration (task R8).
+    let mut stride = checkpoint.stride(cancel::PER_READ);
     for vtable in &mut found.vtables {
+        if stride.tick() {
+            return;
+        }
         let (slots, ended_by) =
             module.walk_slots(vtable.va, headers, &accept, symbols, memory, budget);
         vtable.slots = slots;
@@ -1127,6 +1135,7 @@ pub(crate) fn walk(
 fn static_chain(
     module: &Module<'_>,
     known: &HashMap<u64, CxxabiKind>,
+    checkpoint: &Checkpoint<'_>,
 ) -> Vec<(u64, CxxabiKind, String)> {
     let width = module.width();
     let w = width as u64;
@@ -1142,8 +1151,7 @@ fn static_chain(
         needle.push(0);
         let strings: Vec<u64> = over_sections(module, Scope::Data, |section| {
             let finder = memchr::memmem::Finder::new(&needle);
-            finder
-                .find_iter(&section.bytes)
+            find_all(&finder, &section.bytes, checkpoint)
                 .filter(|&at| {
                     at == 0
                         || section.bytes[at - 1] == 0
@@ -1159,7 +1167,7 @@ fn static_chain(
         // Typeinfos whose __type_name is one of the strings: the word at
         // +w of the object.
         let typeinfos: Vec<u64> = over_sections(module, Scope::Data, |section| {
-            words(&section.bytes, width)
+            words(&section.bytes, width, checkpoint)
                 .filter(|(offset, value)| *offset >= width && string_set.contains(value))
                 .map(|(offset, _)| module.base + u64::from(section.rva) + offset as u64 - w)
                 .collect()
@@ -1170,7 +1178,7 @@ fn static_chain(
         let ti_set: HashSet<u64> = typeinfos.into_iter().collect();
         // Vtables whose header names such a typeinfo with offset_to_top 0.
         let aps: Vec<u64> = over_sections(module, Scope::Data, |section| {
-            words(&section.bytes, width)
+            words(&section.bytes, width, checkpoint)
                 .filter(|(offset, value)| *offset >= width && ti_set.contains(value))
                 .map(|(offset, _)| module.base + u64::from(section.rva) + offset as u64)
                 .filter(|&at| module.read_iptr(at - w) == Some(0))
@@ -1346,6 +1354,7 @@ fn count_unknown_vptrs(
     class_aps: &HashSet<u64>,
     abi: &HashMap<u64, CxxabiKind>,
     vtts: &[u64],
+    checkpoint: &Checkpoint<'_>,
 ) -> usize {
     let width = module.width();
     let w = width as u64;
@@ -1369,7 +1378,7 @@ fn count_unknown_vptrs(
     }
     let count: Vec<usize> = over_sections(module, Scope::Data, |section| {
         let mut n = 0;
-        for (offset, value) in words(&section.bytes, width) {
+        for (offset, value) in words(&section.bytes, width, checkpoint) {
             if !suspects.contains(&value) {
                 continue;
             }

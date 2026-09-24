@@ -46,6 +46,7 @@ use remu64::memory::{MemoryRegionMut, MemoryRegionRef, MemoryTrait};
 use remu64::{AccessKind, EmulatorError, Permission};
 
 use crate::call_stack::{CallStackOptions, Frame, UnwindTables, call_stack_with};
+use crate::cancel::{self, Checkpoint, ReadOptions};
 use crate::diagnostics::{
     DISK_IMAGE_IDENTITY_MISMATCH, DISK_IMAGE_NOT_FOUND, Diagnostics, HIDDEN_MODULE,
     LDR_LIST_UNREADABLE, MEMORY_INFO_ABSENT, MEMORY_INFO_ROW_INCONSISTENT,
@@ -1061,6 +1062,30 @@ impl MinidumpLoader<'_> {
     /// [`MAX_HIDDEN_MODULE_CANDIDATES`] or a result past
     /// [`MAX_HIDDEN_MODULES`].
     pub fn hidden_modules_with_diagnostics(&self) -> Result<(Vec<HiddenModule>, Diagnostics)> {
+        self.hidden_under(&Checkpoint::never())
+    }
+
+    /// [`hidden_modules_with_diagnostics`](Self::hidden_modules_with_diagnostics)
+    /// under `options` (task R8): the same modules and diagnostics, or an
+    /// error whose root is [`Cancelled`](crate::cancel::Cancelled) once the
+    /// options' probe answers `true` — the header sweep reads every captured
+    /// page start, 110 ms on a full dump holding `msedge.dll` — never a list
+    /// swept in part.
+    pub fn hidden_modules_with(
+        &self,
+        options: &ReadOptions,
+    ) -> Result<(Vec<HiddenModule>, Diagnostics)> {
+        let checkpoint = options.checkpoint();
+        let found = self.hidden_under(&checkpoint);
+        checkpoint.settle(found)
+    }
+
+    /// The body of the lenient doors; once `checkpoint` says the call is
+    /// cancelled, the answer is not the dump's and the caller settles.
+    fn hidden_under(
+        &self,
+        checkpoint: &Checkpoint<'_>,
+    ) -> Result<(Vec<HiddenModule>, Diagnostics)> {
         let mut diagnostics = Diagnostics::new();
         let mut found = Vec::new();
         let listed: Vec<(u64, u64, String)> = self
@@ -1137,7 +1162,9 @@ impl MinidumpLoader<'_> {
                 return Ok(finish(found, diagnostics));
             }
         };
-        let candidates = header_sweep(&memory, &|address| covered.contains(address))?;
+        checkpoint.check()?;
+        let candidates = header_sweep(&memory, &|address| covered.contains(address), checkpoint)?;
+        checkpoint.check()?;
         let from_memory_info = memory_info_evidence(
             &rows,
             &covered,
@@ -1558,9 +1585,13 @@ fn executable_allocations(rows: &[InfoRow], addresses: &[u64]) -> Vec<bool> {
 /// the sweep, and the sweep stops and refuses at
 /// [`MAX_HIDDEN_MODULE_CANDIDATES`] + 1, so the list it allocates never
 /// grows past the ceiling.
+///
+/// Asks `checkpoint` every [`cancel::PER_READ`] pages of every region, on
+/// every worker (task R8); a cancelled sweep stops, and the caller refuses.
 fn header_sweep(
     memory: &MinidumpMemory<'_>,
     covered: &(dyn Fn(u64) -> bool + Sync),
+    checkpoint: &Checkpoint<'_>,
 ) -> Result<Vec<(u64, u16, u32)>> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let counted = AtomicUsize::new(0);
@@ -1574,12 +1605,13 @@ fn header_sweep(
         let Some(mut address) = region.address.checked_next_multiple_of(PAGE) else {
             return out;
         };
+        let mut stride = checkpoint.stride(cancel::PER_READ);
         while let Some(offset) = address
             .checked_sub(region.address)
             .and_then(|offset| usize::try_from(offset).ok())
             .filter(|&offset| offset < region.data.len())
         {
-            if counted.load(Ordering::Relaxed) > MAX_HIDDEN_MODULE_CANDIDATES {
+            if counted.load(Ordering::Relaxed) > MAX_HIDDEN_MODULE_CANDIDATES || stride.tick() {
                 break;
             }
             let end = offset.saturating_add(PAGE as usize).min(region.data.len());

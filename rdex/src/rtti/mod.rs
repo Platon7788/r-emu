@@ -1466,8 +1466,13 @@ impl<T: SymbolLookup + ?Sized> SymbolLookup for &T {
     }
 }
 
-/// What the caller knows that the image does not.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// What the caller knows that the image does not, and (task R8) when to
+/// stop: [`with_cancel`](Self::with_cancel).
+///
+/// `==` compares the two public fields and whether the two options hold
+/// **the same** probe (`Arc::ptr_eq`): a probe is a closure, and two
+/// closures cannot be compared by what they answer.
+#[derive(Clone, Default)]
 #[non_exhaustive]
 pub struct RecoverOptions {
     /// The `__cxxabiv1` vtable **address points** (the vtable's first
@@ -1484,14 +1489,58 @@ pub struct RecoverOptions {
     /// linked `/MERGE:.rdata=.text`. Off by default: a hash before an XFG
     /// function, an immediate, is never a slot unless asked.
     pub scan_code_sections: bool,
+    /// Asked between pieces of the scan (task R8); private, set by
+    /// [`with_cancel`](Self::with_cancel).
+    cancel: Option<crate::cancel::CancelProbe>,
 }
 
 impl RecoverOptions {
-    /// The defaults: no foreign vtables, data sections only.
+    /// The defaults: no foreign vtables, data sections only, no probe.
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// Ask `probe` between pieces of the scan, and refuse with
+    /// [`PeRttiError::Cancelled`] once it answers `true` — see
+    /// [`crate::cancel`] for the contract (task R8).
+    pub fn with_cancel(mut self, probe: crate::cancel::CancelProbe) -> Self {
+        self.cancel = Some(probe);
+        self
+    }
+
+    /// The probe, if one was given.
+    pub fn cancel(&self) -> Option<&crate::cancel::CancelProbe> {
+        self.cancel.as_ref()
+    }
+
+    pub(crate) fn checkpoint(&self) -> crate::cancel::Checkpoint<'_> {
+        crate::cancel::Checkpoint::new(self.cancel.as_ref())
+    }
 }
+
+impl fmt::Debug for RecoverOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RecoverOptions")
+            .field("known_cxxabi_vtables", &self.known_cxxabi_vtables)
+            .field("scan_code_sections", &self.scan_code_sections)
+            .field("cancel", &crate::cancel::probe_label(self.cancel.as_ref()))
+            .finish()
+    }
+}
+
+impl PartialEq for RecoverOptions {
+    fn eq(&self, other: &Self) -> bool {
+        self.known_cxxabi_vtables == other.known_cxxabi_vtables
+            && self.scan_code_sections == other.scan_code_sections
+            && match (&self.cancel, &other.cancel) {
+                (None, None) => true,
+                (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+                _ => false,
+            }
+    }
+}
+
+impl Eq for RecoverOptions {}
 
 // ===========================================================================
 // Errors
@@ -1541,6 +1590,9 @@ pub enum PeRttiError {
         /// The cap.
         cap: usize,
     },
+    /// The caller's probe answered `true` ([`RecoverOptions::with_cancel`],
+    /// task R8): nothing recovered is returned.
+    Cancelled,
 }
 
 impl fmt::Display for PeRttiError {
@@ -1572,11 +1624,18 @@ impl fmt::Display for PeRttiError {
                 f,
                 "the image carries {count} vtables, above MAX_RTTI_VTABLES ({cap}); refused rather than modelled in part"
             ),
+            PeRttiError::Cancelled => write!(f, "type recovery: {}", crate::cancel::Cancelled),
         }
     }
 }
 
 impl std::error::Error for PeRttiError {}
+
+impl From<crate::cancel::Cancelled> for PeRttiError {
+    fn from(_: crate::cancel::Cancelled) -> Self {
+        PeRttiError::Cancelled
+    }
+}
 
 // ===========================================================================
 // The doors
@@ -1599,14 +1658,29 @@ pub fn recover_types_typed(
     recover_types_with(image, symbols, &RecoverOptions::default())
 }
 
-/// [`recover_types`] with [`RecoverOptions`].
+/// [`recover_types`] with [`RecoverOptions`] — including its probe
+/// ([`RecoverOptions::with_cancel`], task R8): [`PeRttiError::Cancelled`]
+/// once it answers `true`, never a recovery made in part.
 pub fn recover_types_with(
     image: &PeImage,
     symbols: Option<&dyn SymbolLookup>,
     options: &RecoverOptions,
 ) -> std::result::Result<TypeInfo, PeRttiError> {
+    let checkpoint = options.checkpoint();
+    let recovered = recover_types_under(image, symbols, options, &checkpoint);
+    checkpoint.settle(recovered)
+}
+
+/// [`recover_types_with`] on a caller's checkpoint (the function map's,
+/// the pointer tables'); the caller settles.
+pub(crate) fn recover_types_under(
+    image: &PeImage,
+    symbols: Option<&dyn SymbolLookup>,
+    options: &RecoverOptions,
+    checkpoint: &crate::cancel::Checkpoint<'_>,
+) -> std::result::Result<TypeInfo, PeRttiError> {
     let module = scan::Module::from_image(image, options)?;
-    scan::recover(&module, symbols, options, None)
+    scan::recover(&module, symbols, options, None, checkpoint)
 }
 
 /// Recover every ABI's types from the module **mapped in guest memory** at
@@ -1641,13 +1715,24 @@ pub fn recover_types_from_memory_typed(
     recover_types_from_memory_with(memory, base, symbols, &RecoverOptions::default())
 }
 
-/// [`recover_types_from_memory`] with [`RecoverOptions`].
+/// [`recover_types_from_memory`] with [`RecoverOptions`] — including its
+/// probe ([`RecoverOptions::with_cancel`], task R8):
+/// [`PeRttiError::Cancelled`] once it answers `true`, never a recovery made
+/// in part.
 pub fn recover_types_from_memory_with(
     memory: &dyn MemoryTrait,
     base: u64,
     symbols: Option<&dyn SymbolLookup>,
     options: &RecoverOptions,
 ) -> std::result::Result<TypeInfo, PeRttiError> {
-    let module = scan::Module::from_memory(memory, base, options)?;
-    scan::recover(&module, symbols, options, Some(memory))
+    let checkpoint = options.checkpoint();
+    let recovered =
+        scan::Module::from_memory(memory, base, options, &checkpoint).and_then(|module| {
+            let recovered = scan::recover(&module, symbols, options, Some(memory), &checkpoint);
+            if checkpoint.was_cancelled() {
+                module.bury(&checkpoint);
+            }
+            recovered
+        });
+    checkpoint.settle(recovered)
 }

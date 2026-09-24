@@ -53,6 +53,7 @@ use super::{
     Candidate, DataKind, DataSymbol, Evidence, Function, FunctionCode, FunctionMap,
     FunctionMapFingerprint, HeaderName, Name, NameSource,
 };
+use crate::cancel::{Cancelled, Checkpoint};
 use crate::clr_metadata::{
     AssemblyVersion, ClrStream, ClrTable, HeapBytes, IlBody, IlBodyError, ManagedAssembly,
     ManagedAssemblyRef, ManagedCustomAttribute, ManagedField, ManagedGenericParam, ManagedImage,
@@ -71,6 +72,19 @@ const CHUNK: usize = 64 * 1024;
 
 /// The fingerprint of `map`'s facts — see the module doc.
 pub(super) fn fingerprint(map: &FunctionMap) -> FunctionMapFingerprint {
+    crate::cancel::uncancelled(fingerprint_with(map, &Checkpoint::never()))
+}
+
+/// [`fingerprint`] asking `checkpoint` once per [`CHUNK`] hashed (task R8):
+/// the last step of a build, 65 ms on Chromium x64's 555,911 functions
+/// (task R7), so it is a piece of the build a cancel must be able to stop.
+/// A chunk is 64 KiB of encoding, about 0.1 ms of work, so the probe is
+/// asked about 10,000 times a second here — each ask a flag load and one
+/// call.
+pub(super) fn fingerprint_with(
+    map: &FunctionMap,
+    checkpoint: &Checkpoint<'_>,
+) -> Result<FunctionMapFingerprint, Cancelled> {
     let FunctionMap {
         base,
         is_64_bit,
@@ -84,7 +98,7 @@ pub(super) fn fingerprint(map: &FunctionMap) -> FunctionMapFingerprint {
         managed,
         fingerprint: _,
     } = map;
-    let mut e = Encoder::new();
+    let mut e = Encoder::new(checkpoint);
     e.bytes_raw(DOMAIN);
     e.u64(*base);
     e.bool(*is_64_bit);
@@ -92,19 +106,25 @@ pub(super) fn fingerprint(map: &FunctionMap) -> FunctionMapFingerprint {
     e.seq(candidates, Encoder::candidate);
     e.seq(data, Encoder::data_symbol);
     e.option(managed.as_deref(), Encoder::managed);
-    e.finish()
+    let fingerprint = e.finish();
+    checkpoint.finish(fingerprint)
 }
 
-struct Encoder {
+struct Encoder<'c, 'p> {
     hasher: Sha256,
     buffer: Vec<u8>,
+    /// Asked once per chunk hashed; once it says cancelled, `seq` stops.
+    checkpoint: &'c Checkpoint<'p>,
+    stopped: bool,
 }
 
-impl Encoder {
-    fn new() -> Self {
+impl<'c, 'p> Encoder<'c, 'p> {
+    fn new(checkpoint: &'c Checkpoint<'p>) -> Self {
         Encoder {
             hasher: Sha256::new(),
             buffer: Vec::with_capacity(CHUNK),
+            checkpoint,
+            stopped: false,
         }
     }
 
@@ -117,6 +137,7 @@ impl Encoder {
         if self.buffer.len() + bytes.len() > CHUNK {
             self.hasher.update(&self.buffer);
             self.buffer.clear();
+            self.stopped = self.checkpoint.poll();
             if bytes.len() > CHUNK {
                 self.hasher.update(bytes);
                 return;
@@ -161,6 +182,9 @@ impl Encoder {
     fn seq<T>(&mut self, items: &[T], mut each: impl FnMut(&mut Self, &T)) {
         self.len(items.len());
         for item in items {
+            if self.stopped {
+                return;
+            }
             each(self, item);
         }
     }
@@ -932,8 +956,9 @@ mod tests {
 
     /// The bytes `write` hands the encoder (well under one chunk, so all of
     /// them are still in the buffer).
-    fn encoded(write: impl FnOnce(&mut Encoder)) -> Vec<u8> {
-        let mut e = Encoder::new();
+    fn encoded(write: impl FnOnce(&mut Encoder<'_, '_>)) -> Vec<u8> {
+        let never = Checkpoint::never();
+        let mut e = Encoder::new(&never);
         write(&mut e);
         e.buffer
     }

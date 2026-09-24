@@ -7,6 +7,7 @@ use std::ops::Range;
 
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind};
 
+use crate::cancel::{self, Checkpoint};
 use crate::limits::{
     MAX_DISCOVERY_DECODE_BYTES_PER_IMAGE, MAX_FUNCTION_CANDIDATES, MAX_FUNCTION_DECODE_BYTES,
     MAX_PDATA_FILLER_RUN,
@@ -274,6 +275,44 @@ fn nops_to_end(image: &PeImage, from: u32, end: u32, budget: &mut Budget) -> boo
 // x64: the direct calls inside `.pdata`'s extents
 // ===========================================================================
 
+/// Every `.pdata` function's ranges — its extent and its chained fragments,
+/// each function's sorted by start and without empty ranges — in one flat
+/// list (task R8: a list per function was half a million allocations on
+/// Chromium x64, and freeing them alone held a cancelled build 10 ms).
+pub(super) struct FunctionRanges {
+    ranges: Vec<Range<u32>>,
+    /// Function `i` is `ranges[bounds[i]..bounds[i + 1]]`.
+    bounds: Vec<usize>,
+}
+
+impl FunctionRanges {
+    pub(super) fn with_capacity(functions: usize) -> Self {
+        let mut bounds = Vec::with_capacity(functions + 1);
+        bounds.push(0);
+        FunctionRanges {
+            ranges: Vec::with_capacity(functions),
+            bounds,
+        }
+    }
+
+    /// One more function: `ranges`, sorted by start, the empty ones left out.
+    pub(super) fn push(&mut self, ranges: impl IntoIterator<Item = Range<u32>>) {
+        let first = self.ranges.len();
+        self.ranges
+            .extend(ranges.into_iter().filter(|r| r.start < r.end));
+        self.ranges[first..].sort_by_key(|r| r.start);
+        self.bounds.push(self.ranges.len());
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.bounds.len() - 1
+    }
+
+    fn get(&self, index: usize) -> &[Range<u32>] {
+        &self.ranges[self.bounds[index]..self.bounds[index + 1]]
+    }
+}
+
 /// Every `call rel32` target the walk of each function's `.pdata` ranges
 /// reaches (target → the lowest call site), for the functions `functions`
 /// lists — each one's primary extent and chained fragments, sorted.
@@ -286,13 +325,22 @@ fn nops_to_end(image: &PeImage, from: u32, end: u32, budget: &mut Budget) -> boo
 /// not followed. So only bytes the function's own control flow reaches from
 /// its entry are decoded — data a compiler placed inside an extent (a jump
 /// table after the `jmp` that reads it) is not read as code.
+///
+/// Asks `checkpoint` every [`cancel::PER_WALK`] functions (task R8); a
+/// cancelled walk returns what it found so far, which the build refuses.
 pub(super) fn call_targets(
     image: &PeImage,
-    functions: &[Vec<Range<u32>>],
+    functions: &FunctionRanges,
     budget: &mut Budget,
+    checkpoint: &Checkpoint<'_>,
 ) -> BTreeMap<u32, u32> {
     let mut targets: BTreeMap<u32, u32> = BTreeMap::new();
-    for (index, ranges) in functions.iter().enumerate() {
+    let mut stride = checkpoint.stride(cancel::PER_WALK);
+    for index in 0..functions.len() {
+        if stride.tick() {
+            break;
+        }
+        let ranges = functions.get(index);
         if budget.spent() {
             budget.walks_not_made += functions.len() - index;
             break;
@@ -391,13 +439,24 @@ fn walk_extent(
 /// rather than from the slot's value because the slot is rewritten when the
 /// import is bound — a dump's slot names the other module, the file's names
 /// the stub — and the code is the same in both.
-pub(super) fn delay_load_stubs(image: &PeImage, delay_slots: &BTreeSet<u32>) -> BTreeMap<u32, u32> {
+///
+/// Asks `checkpoint` once per section and every [`cancel::PER_ITEM`] `lea`
+/// matches (task R8).
+pub(super) fn delay_load_stubs(
+    image: &PeImage,
+    delay_slots: &BTreeSet<u32>,
+    checkpoint: &Checkpoint<'_>,
+) -> BTreeMap<u32, u32> {
     let mut out = BTreeMap::new();
     if !image.is_64_bit() || delay_slots.is_empty() {
         return out;
     }
     let bytes = image.image();
+    let mut stride = checkpoint.stride(cancel::PER_ITEM);
     for section in image.sections() {
+        if checkpoint.poll() {
+            break;
+        }
         if !image.is_code_rva(section.rva) {
             continue;
         }
@@ -407,6 +466,9 @@ pub(super) fn delay_load_stubs(image: &PeImage, delay_slots: &BTreeSet<u32>) -> 
             continue;
         };
         for at in memchr::memmem::find_iter(code, &[0x48, 0x8D, 0x05]) {
+            if stride.tick() {
+                break;
+            }
             let Some(stub) = code.get(at..at + 12) else {
                 continue;
             };
@@ -484,15 +546,17 @@ pub(super) fn in_merged(intervals: &[(u32, u32)], rva: u32) -> bool {
 /// section's `VirtualSize`; not the first half of a `[section start, section
 /// end)` pair; not inside a data directory or data symbol (`data`, merged);
 /// not strictly inside a `.pdata` range (`function_ranges`: every primary
-/// extent and fragment; `range_starts`: the **primaries'** first bytes — a
-/// fragment's first byte is inside its function, review M3). An error when
-/// the relocation directory is refused.
+/// extent and fragment, [`merged`] — the caller has merged them already
+/// for its own rule, task R8; `range_starts`: the **primaries'** first
+/// bytes — a fragment's first byte is inside its function, review M3). An
+/// error when the relocation directory is refused.
 pub(super) fn relocated_code_pointers(
     image: &PeImage,
     loader_written: &[(u32, u32)],
     data: &[(u32, u32)],
     function_ranges: &[(u32, u32)],
     range_starts: &BTreeSet<u32>,
+    checkpoint: &Checkpoint<'_>,
 ) -> anyhow::Result<RelocatedPointers> {
     let mut out = RelocatedPointers {
         found: BTreeMap::new(),
@@ -508,8 +572,20 @@ pub(super) fn relocated_code_pointers(
     // Every DIR64 site's pointer, as an RVA of this image when it is one.
     let mut pointers: HashMap<u32, Option<u32>> = HashMap::new();
     let mut sites: Vec<u32> = Vec::new();
+    // Every relocation entry and every site (task R8): stopped early, the
+    // answer is partial and the build that asked refuses its call.
+    // Asked per entry, not per block: a block holds up to 2,048 entries and
+    // each costs a hash insert (task R8: 31 ms between two asks on Chromium
+    // x64 when the stride counted blocks).
+    let mut stride = checkpoint.stride(cancel::PER_ITEM);
+    if checkpoint.poll() {
+        return Ok(out);
+    }
     for block in &blocks {
         for &(kind, offset) in &block.entries {
+            if stride.tick() {
+                return Ok(out);
+            }
             if kind != IMAGE_REL_BASED_DIR64 {
                 continue;
             }
@@ -534,6 +610,9 @@ pub(super) fn relocated_code_pointers(
         }
     }
     sites.sort_unstable();
+    if checkpoint.poll() {
+        return Ok(out);
+    }
     let sections = image.sections();
     let section_of = |rva: u32| sections.iter().find(|s| s.rva <= rva && rva < s.end_rva());
     let effective_size = |s: &crate::pe_image::MappedSection| {
@@ -543,8 +622,11 @@ pub(super) fn relocated_code_pointers(
             s.virtual_size
         }
     };
-    let range_intervals = merged(function_ranges.to_vec());
+    let range_intervals = function_ranges;
     for &site in &sites {
+        if stride.tick() {
+            return Ok(out);
+        }
         // The site: inside a section, and not an executable one.
         if section_of(site).is_none() || image.is_code_rva(site) {
             continue;
@@ -590,7 +672,7 @@ pub(super) fn relocated_code_pointers(
             Some(REJECT_SECTION_BOUNDS)
         } else if in_merged(data, target) {
             Some(REJECT_DATA)
-        } else if in_merged(&range_intervals, target) && !range_starts.contains(&target) {
+        } else if in_merged(range_intervals, target) && !range_starts.contains(&target) {
             Some(REJECT_INSIDE_FUNCTION)
         } else {
             None
@@ -633,6 +715,7 @@ pub(super) fn x86_candidates(
     image: &PeImage,
     known: &BTreeSet<u32>,
     budget: &mut Budget,
+    checkpoint: &Checkpoint<'_>,
 ) -> BTreeMap<u32, u32> {
     let size = usize::try_from(image.size_of_image()).unwrap_or(usize::MAX);
     let end = u32::try_from(image.size_of_image()).unwrap_or(u32::MAX);
@@ -741,7 +824,13 @@ pub(super) fn x86_candidates(
             }
         }
     };
+    // One walk per known start and per target (task R8): asked every
+    // `PER_WALK` walks; stopped early, the build refuses its call.
+    let mut stride = checkpoint.stride(cancel::PER_WALK);
     for &start in known {
+        if stride.tick() {
+            return candidates;
+        }
         if budget.spent() {
             budget.walks_not_made += 1;
             continue;
@@ -750,6 +839,9 @@ pub(super) fn x86_candidates(
         offer(&mut found, &mut candidates, &mut pending, &settled, budget);
     }
     while let Some((start, walker)) = pending.pop_first() {
+        if stride.tick() {
+            return candidates;
+        }
         settled.insert(start);
         if is_covered(&covered, start) {
             if walker == Walker::Candidate {

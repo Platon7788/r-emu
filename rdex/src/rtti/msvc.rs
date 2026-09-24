@@ -69,12 +69,15 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use remu64::memory::MemoryTrait;
 
-use super::scan::{Found, Module, NameError, Scope, Sink, SlotBudget, over_sections, words};
+use super::scan::{
+    Found, Module, NameError, Scope, Sink, SlotBudget, find_all, over_sections, words,
+};
 use super::{
     Abi, BaseOffset, BaseRef, Class, ClassId, HierarchyStatus, MsvcHeader, RttiKind, RttiObject,
     SymbolLookup, SymbolSource, TypeDescriptor, TypeDescriptorId, TypeKind, VTable, VTableEnd,
     VTableHeader, VTableId, VTableKind,
 };
+use crate::cancel::{self, Checkpoint};
 use crate::demangle::msvc_symbols as names;
 use crate::diagnostics;
 use crate::limits::{
@@ -173,6 +176,7 @@ pub(crate) fn scan(
     module: &Module<'_>,
     symbols: Option<&dyn SymbolLookup>,
     sink: &mut Sink,
+    checkpoint: &Checkpoint<'_>,
 ) -> Found {
     let width = module.width();
     let w = width as u64;
@@ -181,7 +185,7 @@ pub(crate) fn scan(
     let mut candidates: Vec<Candidate> = over_sections(module, Scope::DataAndCode, |section| {
         let mut out = Vec::new();
         let finder = memchr::memmem::Finder::new(b".?A");
-        for at in finder.find_iter(&section.bytes) {
+        for at in find_all(&finder, &section.bytes, checkpoint) {
             if at < 2 * width || !at.is_multiple_of(width) {
                 continue;
             }
@@ -202,6 +206,11 @@ pub(crate) fn scan(
         }
         out
     });
+    // A scan stopped by the checkpoint answered in part: nothing after it
+    // runs on that (task R8), and the caller refuses the call.
+    if checkpoint.was_cancelled() {
+        return Found::empty("MSVC: cancelled".into());
+    }
     candidates.sort_by_key(|c| c.va);
     let examined = candidates.len();
     if candidates.is_empty() {
@@ -230,7 +239,7 @@ pub(crate) fn scan(
     // carry no `.?A`. The two lists are merged by address.
     let by_vftable: Vec<Candidate> = over_sections(module, Scope::DataAndCode, |section| {
         let mut out = Vec::new();
-        for (offset, value) in words(&section.bytes, width) {
+        for (offset, value) in words(&section.bytes, width, checkpoint) {
             if value != type_info_vftable {
                 continue;
             }
@@ -251,6 +260,9 @@ pub(crate) fn scan(
         }
         out
     });
+    if checkpoint.was_cancelled() {
+        return Found::empty("MSVC: cancelled".into());
+    }
     let known: HashSet<u64> = candidates.iter().map(|c| c.va).collect();
     candidates.extend(by_vftable.into_iter().filter(|c| !known.contains(&c.va)));
     candidates.sort_by_key(|c| c.va);
@@ -323,7 +335,7 @@ pub(crate) fn scan(
         .collect();
     let hits: Vec<(u64, usize)> = over_sections(module, Scope::DataAndCode, |section| {
         let mut out = Vec::new();
-        for (offset, value) in words(&section.bytes, 4) {
+        for (offset, value) in words(&section.bytes, 4, checkpoint) {
             if let Some(&td) = td_by_key.get(&(value as u32)) {
                 out.push((module.base + u64::from(section.rva) + offset as u64, td));
                 if out.len() >= MAX_RTTI_CANDIDATES {
@@ -334,6 +346,9 @@ pub(crate) fn scan(
         out
     });
 
+    if checkpoint.was_cancelled() {
+        return Found::empty("MSVC: cancelled".into());
+    }
     let mut cols: Vec<Col> = Vec::new();
     let mut chds: BTreeMap<u64, Chd> = BTreeMap::new();
     let mut bcds_seen: HashMap<u64, Bcd> = HashMap::new();
@@ -536,7 +551,7 @@ pub(crate) fn scan(
     let col_by_va: HashMap<u64, usize> = cols.iter().enumerate().map(|(i, c)| (c.va, i)).collect();
     let col_refs: Vec<(u64, usize)> = over_sections(module, Scope::DataAndCode, |section| {
         let mut out = Vec::new();
-        for (offset, value) in words(&section.bytes, width) {
+        for (offset, value) in words(&section.bytes, width, checkpoint) {
             if let Some(&col) = col_by_va.get(&value) {
                 out.push((
                     module.base + u64::from(section.rva) + offset as u64 + w,
@@ -546,6 +561,9 @@ pub(crate) fn scan(
         }
         out
     });
+    if checkpoint.was_cancelled() {
+        return Found::empty("MSVC: cancelled".into());
+    }
     for &(address_point, col) in &col_refs {
         cols[col].vftables.push(address_point);
     }
@@ -1029,9 +1047,15 @@ pub(crate) fn walk(
     symbols: Option<&dyn SymbolLookup>,
     memory: Option<&dyn MemoryTrait>,
     budget: &SlotBudget,
+    checkpoint: &Checkpoint<'_>,
 ) {
     let accept = |_: u64, _: u64| None;
+    // One vtable's slot walk per iteration (task R8).
+    let mut stride = checkpoint.stride(cancel::PER_READ);
     for vtable in &mut found.vtables {
+        if stride.tick() {
+            return;
+        }
         let (slots, ended_by) =
             module.walk_slots(vtable.va, headers, &accept, symbols, memory, budget);
         vtable.slots = slots;

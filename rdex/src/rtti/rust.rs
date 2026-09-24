@@ -75,11 +75,14 @@ use std::collections::HashSet;
 
 use remu64::memory::MemoryTrait;
 
-use super::scan::{Found, Module, Scope, Sink, SlotBudget, over_sections, words};
+use super::scan::{
+    Found, Module, Scope, Sink, SlotBudget, WORDS_PER_ASK, find_all, over_sections, words,
+};
 use super::{
     Abi, RustHeader, SlotKind, SymbolLookup, SymbolSource, VTable, VTableEnd, VTableHeader,
     VTableId, VTableKind,
 };
+use crate::cancel::{self, Checkpoint};
 use crate::diagnostics;
 use crate::limits::MAX_RTTI_CANDIDATES;
 
@@ -103,12 +106,18 @@ const RUST_EVIDENCE: &[&[u8]] = &[
     b"called `Result::unwrap()` on an `Err` value",
 ];
 
-/// Whether the image carries any [`RUST_EVIDENCE`].
-fn rust_evidence(module: &Module<'_>) -> bool {
+/// Whether the image carries any [`RUST_EVIDENCE`]. Six searches over every
+/// section, asking `checkpoint` between 16 MiB pieces (task R8: 2 GB of
+/// search on `msedge.dll`, over 100 ms in one piece); a cancelled search
+/// answers `false`, and the scan is refused after.
+fn rust_evidence(module: &Module<'_>, checkpoint: &Checkpoint<'_>) -> bool {
     module.sections.iter().any(|section| {
-        RUST_EVIDENCE
-            .iter()
-            .any(|needle| memchr::memmem::find(&section.bytes, needle).is_some())
+        RUST_EVIDENCE.iter().any(|needle| {
+            let finder = memchr::memmem::Finder::new(needle);
+            find_all(&finder, &section.bytes, checkpoint)
+                .next()
+                .is_some()
+        })
     })
 }
 
@@ -121,14 +130,15 @@ const MINGW_RUNTIME: &[u8] = b"Mingw-w64 runtime failure";
 /// Rich block whose key verifies (the Microsoft linker), or the MinGW-w64
 /// runtime's strings (GNU ld). `None` for an image that names none — lld,
 /// or a hand-built image such as the blind fixture.
-fn producer(module: &Module<'_>) -> Option<&'static str> {
+fn producer(module: &Module<'_>, checkpoint: &Checkpoint<'_>) -> Option<&'static str> {
+    let finder = memchr::memmem::Finder::new(MINGW_RUNTIME);
     if module.rich_verified {
         Some("a verified Rich header (the Microsoft linker)")
-    } else if module
-        .sections
-        .iter()
-        .any(|section| memchr::memmem::find(&section.bytes, MINGW_RUNTIME).is_some())
-    {
+    } else if module.sections.iter().any(|section| {
+        find_all(&finder, &section.bytes, checkpoint)
+            .next()
+            .is_some()
+    }) {
         Some("the MinGW-w64 runtime's strings (GNU ld)")
     } else {
         None
@@ -149,6 +159,7 @@ pub(crate) fn scan(
     memory: Option<&dyn MemoryTrait>,
     budget: &SlotBudget,
     sink: &mut Sink,
+    checkpoint: &Checkpoint<'_>,
 ) -> Found {
     if !module.is_64 {
         sink.note(
@@ -184,8 +195,18 @@ pub(crate) fn scan(
                 return vec![(accepted, refused)];
             }
             let bytes = &section.bytes;
-            let all: Vec<u64> = words(bytes, width).map(|(_, v)| v).collect();
+            // Sized up front: a scan that can stop early has no exact size
+            // hint, and collecting by doubling would allocate a different
+            // set of blocks than the word count asks for.
+            let mut all: Vec<u64> = Vec::with_capacity(bytes.len() / width);
+            all.extend(words(bytes, width, checkpoint).map(|(_, v)| v));
             for (index, window) in all.windows(3).enumerate() {
+                // A code-slot classification per window: tens of
+                // nanoseconds, 162 ms over `msedge.dll`'s `.rdata` (task
+                // R8), so asked every `WORDS_PER_ASK` windows.
+                if index % WORDS_PER_ASK == 0 && checkpoint.poll() {
+                    break;
+                }
                 let (w0, size, align) = (window[0], window[1], window[2]);
                 let drop = w0;
                 // A drop slot is a function's first byte, never a label in
@@ -279,13 +300,21 @@ pub(crate) fn scan(
     // that names no producer (lld, a hand-built image) is judged by the
     // shape alone, and the summary says so. Every slot is a function's
     // first byte: a label in the middle of a function is no method.
-    let evidence = rust_evidence(module);
-    let refusing_producer = if evidence { None } else { producer(module) };
+    let evidence = rust_evidence(module, checkpoint);
+    let refusing_producer = if evidence {
+        None
+    } else {
+        producer(module, checkpoint)
+    };
     let mut kept: Vec<Candidate> = Vec::new();
     let mut no_method = 0usize;
     let mut unevidenced = 0usize;
     let mut mid_function = 0usize;
+    let mut stride = checkpoint.stride(cancel::PER_READ);
     for candidate in candidates {
+        if stride.tick() {
+            break;
+        }
         if refusing_producer.is_some() {
             unevidenced += 1;
             continue;
@@ -374,11 +403,17 @@ pub(crate) fn walk(
     symbols: Option<&dyn SymbolLookup>,
     memory: Option<&dyn MemoryTrait>,
     budget: &SlotBudget,
+    checkpoint: &Checkpoint<'_>,
 ) {
     let w = module.width() as u64;
     let starts: HashSet<u64> = found.vtables.iter().map(|v| v.va).collect();
     let accept = |_: u64, value: u64| starts.contains(&value).then_some(SlotKind::TraitVPtr);
+    // One vtable's slot walk per iteration (task R8).
+    let mut stride = checkpoint.stride(cancel::PER_READ);
     for vtable in &mut found.vtables {
+        if stride.tick() {
+            return;
+        }
         let (slots, ended_by) =
             module.walk_slots(vtable.va + 3 * w, headers, &accept, symbols, memory, budget);
         vtable.slots = slots;

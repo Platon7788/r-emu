@@ -36,8 +36,11 @@ use super::jump::{DecodeBudget, Extents, Registry, TableBudget, Unit, analyse};
 use super::{
     ComIid, ExtentEvidence, PointerTablesError, PtrTable, SlotsBound, TableEnd, TableShape,
 };
+use crate::cancel::{self, Checkpoint};
 use crate::diagnostics::{self, Diagnostics};
-use crate::limits::{MAX_GUARD_CF_ENTRIES, MAX_POINTER_TABLE_SLOTS, MAX_TLS_CALLBACKS};
+use crate::limits::{
+    MAX_FUNCTION_DECODE_BYTES, MAX_GUARD_CF_ENTRIES, MAX_POINTER_TABLE_SLOTS, MAX_TLS_CALLBACKS,
+};
 use crate::parsed_image::ParsedImage;
 use crate::pe_exception::{
     PeRuntimeFunction, RUNTIME_FUNCTION_INDIRECT, UNW_FLAG_CHAININFO, chain_parent,
@@ -72,6 +75,7 @@ fn module_error(error: PeRttiError) -> PointerTablesError {
             PointerTablesError::UnsupportedMachine { machine }
         }
         PeRttiError::Headers { reason } => PointerTablesError::Headers { reason },
+        PeRttiError::Cancelled => PointerTablesError::Cancelled,
         other => PointerTablesError::TypeRecovery(other),
     }
 }
@@ -83,6 +87,7 @@ pub(crate) fn from_parsed(
     symbols: Option<&dyn SymbolLookup>,
     decode_budget: &DecodeBudget,
     table_budget: &TableBudget,
+    checkpoint: &Checkpoint<'_>,
 ) -> Found {
     let module = Module::from_parsed(parsed, &RecoverOptions::new()).map_err(module_error)?;
     let memory = parsed.image().as_memory();
@@ -94,6 +99,7 @@ pub(crate) fn from_parsed(
         functions,
         symbols,
         (decode_budget, table_budget),
+        checkpoint,
     )
 }
 
@@ -103,9 +109,11 @@ pub(crate) fn from_memory(
     types: Option<&TypeInfo>,
     functions: &[PeRuntimeFunction],
     symbols: Option<&dyn SymbolLookup>,
+    checkpoint: &Checkpoint<'_>,
 ) -> Found {
-    let module = Module::from_memory(memory, base, &RecoverOptions::new()).map_err(module_error)?;
-    run(
+    let module = Module::from_memory(memory, base, &RecoverOptions::new(), checkpoint)
+        .map_err(module_error)?;
+    let found = run(
         &module,
         memory,
         Some(memory),
@@ -113,7 +121,12 @@ pub(crate) fn from_memory(
         functions,
         symbols,
         (&DecodeBudget::new(), &TableBudget::new()),
-    )
+        checkpoint,
+    );
+    if checkpoint.was_cancelled() {
+        module.bury(checkpoint);
+    }
+    found
 }
 
 /// `base + rva`, checked (item 26).
@@ -150,7 +163,7 @@ pub(crate) fn jump_tables_of_image_function(
                     end: function.end,
                 });
             }
-            let chains = chain_map(&module, &memory, &mut sink);
+            let chains = chain_map(&module, &memory, &mut sink, &Checkpoint::never());
             let primary = chains.primary_of.get(&index).copied().unwrap_or(index);
             let ranges = chains.ranges_of(&module.functions, primary);
             let unit = Unit::decode(&module, &ranges, &budget, &mut sink);
@@ -248,7 +261,16 @@ impl Chains {
 /// bit only chose whose `UNWIND_INFO` to read, and a fragment named this
 /// way was decoded as a function of its own). A refused chain is `PE0066`
 /// and the entry stays a function of its own.
-fn chain_map(module: &Module<'_>, memory: &dyn MemoryTrait, sink: &mut Sink) -> Chains {
+///
+/// Reads one `UNWIND_INFO` flag byte per entry, asking `checkpoint` every
+/// [`cancel::PER_READ`] entries (task R8: 95 ms over `msedge.dll`'s table
+/// in one piece); stopped, the map is partial and the scan refuses.
+fn chain_map(
+    module: &Module<'_>,
+    memory: &dyn MemoryTrait,
+    sink: &mut Sink,
+    checkpoint: &Checkpoint<'_>,
+) -> Chains {
     let mut chains = Chains {
         primary_of: HashMap::new(),
         fragments: BTreeMap::new(),
@@ -264,7 +286,11 @@ fn chain_map(module: &Module<'_>, memory: &dyn MemoryTrait, sink: &mut Sink) -> 
             ),
         )
     };
+    let mut stride = checkpoint.stride(cancel::PER_READ);
     for (index, entry) in module.functions.iter().enumerate() {
+        if stride.tick() {
+            return chains;
+        }
         // The entry an indirect one names, by its own table position.
         let named = if entry.unwind_info & RUNTIME_FUNCTION_INDIRECT != 0 {
             let target_rva = entry.unwind_info & !RUNTIME_FUNCTION_INDIRECT;
@@ -314,7 +340,11 @@ fn chain_map(module: &Module<'_>, memory: &dyn MemoryTrait, sink: &mut Sink) -> 
     // An indirect entry may name an entry that is itself a fragment: follow
     // to the root, at most once round the table (a loop is refused).
     let direct = chains.primary_of.clone();
+    let mut stride = checkpoint.stride(cancel::PER_ITEM);
     for (&fragment, &first) in &direct {
+        if stride.tick() {
+            return chains;
+        }
         let mut primary = first;
         let mut steps = 0usize;
         while let Some(&next) = direct.get(&primary) {
@@ -336,9 +366,15 @@ fn chain_map(module: &Module<'_>, memory: &dyn MemoryTrait, sink: &mut Sink) -> 
         chains.primary_of.insert(fragment, primary);
     }
     for (&fragment, &primary) in &chains.primary_of {
+        if stride.tick() {
+            return chains;
+        }
         chains.fragments.entry(primary).or_default().push(fragment);
     }
     for fragments in chains.fragments.values_mut() {
+        if stride.tick() {
+            return chains;
+        }
         fragments.sort_unstable();
     }
     chains
@@ -519,6 +555,10 @@ fn between(
     (begin, end)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the scan's inputs, its two budgets and its checkpoint (task R8): each is a separate caller's choice"
+)]
 fn run(
     module: &Module<'_>,
     memory: &dyn MemoryTrait,
@@ -527,7 +567,10 @@ fn run(
     functions: &[PeRuntimeFunction],
     symbols: Option<&dyn SymbolLookup>,
     budgets: (&DecodeBudget, &TableBudget),
+    checkpoint: &Checkpoint<'_>,
 ) -> Found {
+    // Asked between the passes and inside every long loop (task R8); a loop
+    // stopped by it leaves its pass partial, and the next check refuses.
     let (decode_budget, budget) = budgets;
     let mut sink = Sink::new();
     let w = module.width() as u64;
@@ -545,7 +588,13 @@ fn run(
             (types, true)
         }
         None => {
-            private = crate::rtti::scan::recover(module, symbols, &RecoverOptions::new(), foreign)?;
+            private = crate::rtti::scan::recover(
+                module,
+                symbols,
+                &RecoverOptions::new(),
+                foreign,
+                checkpoint,
+            )?;
             (&private, false)
         }
     };
@@ -686,6 +735,7 @@ fn run(
         entries.insert(start);
         boundaries.push((start, ExtentEvidence::GuardCf));
     }
+    checkpoint.check()?;
 
     // 2. Jump tables, each function decoded once.
     let mut registry = Registry::new(budget);
@@ -717,8 +767,15 @@ fn run(
                 ),
             );
         }
-        let chains = chain_map(module, memory, &mut sink);
+        let chains = chain_map(module, memory, &mut sink, checkpoint);
+        checkpoint.check()?;
+        // One function's decode per iteration, weighed by its bytes: a
+        // megabyte of decode with instruction info is about 25 ms (task R8).
+        let mut stride = checkpoint.stride(cancel::PER_DECODED_KIB);
         for (index, entry) in module.functions.iter().enumerate() {
+            if stride.tick_by(entry.end.saturating_sub(entry.begin) / 1024 + 1) {
+                break;
+            }
             if let Some(b) = va_of(module, entry.begin) {
                 entries.insert(b);
                 boundaries.push((b, ExtentEvidence::PdataBegin));
@@ -746,8 +803,15 @@ fn run(
         // The code between the entries: decoded once, its call targets
         // taken; the units with a dispatch kept for after every function
         // start is known.
+        checkpoint.check()?;
         let mut leaves: Vec<Unit> = Vec::new();
         for gap in uncovered_code(module) {
+            // A gap is decoded up to a megabyte: weighed like a function
+            // (task R8: 261 ms between two asks when four gaps were one).
+            if stride.tick_by(gap.1.saturating_sub(gap.0).min(MAX_FUNCTION_DECODE_BYTES) / 1024 + 1)
+            {
+                break;
+            }
             let unit = Unit::decode(module, &[gap], decode_budget, &mut sink);
             decoded_units += 1;
             calls.extend(unit.calls());
@@ -755,10 +819,16 @@ fn run(
                 leaves.push(unit);
             }
         }
+        checkpoint.check()?;
+        let mut inserts = checkpoint.stride(cancel::PER_ITEM);
         for &call in &calls {
+            if inserts.tick() {
+                break;
+            }
             entries.insert(call);
             boundaries.push((call, ExtentEvidence::CallTarget));
         }
+        checkpoint.check()?;
         // The code's own ends: padding between functions in the gaps whose
         // leaves dispatch.
         for unit in &leaves {
@@ -767,9 +837,17 @@ fn run(
                 boundaries.push((begin, ExtentEvidence::Padding));
             }
         }
-        boundaries.sort_by_key(|&(va, _)| va);
+        // Two million boundaries on `msedge.dll`: a stable sort of them in
+        // one piece held the probe off for 185 ms (task R8).
+        if !cancel::sort_by_key_under(&mut boundaries, |&(va, _)| va, checkpoint) {
+            return Err(PointerTablesError::Cancelled);
+        }
         boundaries.dedup_by_key(|&mut (va, _)| va);
+        checkpoint.check()?;
         for unit in &leaves {
+            if stride.tick() {
+                break;
+            }
             leaf_units += 1;
             let lookup = |site: u64| {
                 let section = module.section_of(site);
@@ -795,9 +873,14 @@ fn run(
             )?);
         }
     } else {
-        let chains = chain_map(module, memory, &mut sink);
+        let chains = chain_map(module, memory, &mut sink, checkpoint);
+        checkpoint.check()?;
         let mut seen: HashSet<usize> = HashSet::new();
+        let mut stride = checkpoint.stride(cancel::PER_DECODED_KIB);
         for function in functions {
+            if stride.tick_by(function.end.saturating_sub(function.begin) / 1024 + 1) {
+                break;
+            }
             if let Some(b) = va_of(module, function.begin) {
                 entries.insert(b);
             }
@@ -837,16 +920,27 @@ fn run(
                 }
             }
         }
-        entries.extend(calls.iter().copied());
+        // A hash insert per call target and per `.pdata` entry: two million
+        // on `msedge.dll`, 261 ms in one piece (task R8).
+        let mut stride = checkpoint.stride(cancel::PER_ITEM);
+        for &call in &calls {
+            if stride.tick() {
+                break;
+            }
+            entries.insert(call);
+        }
         if module.is_64 {
-            entries.extend(
-                module
-                    .functions
-                    .iter()
-                    .filter_map(|f| va_of(module, f.begin)),
-            );
+            for function in &module.functions {
+                if stride.tick() {
+                    break;
+                }
+                if let Some(va) = va_of(module, function.begin) {
+                    entries.insert(va);
+                }
+            }
         }
     }
+    checkpoint.check()?;
     if decode_budget.skipped.get() > 0 {
         sink.degraded(
             diagnostics::POINTER_TABLE_CEILING,
@@ -895,10 +989,11 @@ fn run(
         }
     };
     let lone = std::sync::atomic::AtomicUsize::new(0);
+    checkpoint.check()?;
     let scanned: Vec<Result<Vec<Run>, PointerTablesError>> =
         over_sections(module, Scope::Data, |section| {
             vec![scan_section(
-                module, section, &claims, &starts, &classify, budget, &lone,
+                module, section, &claims, &starts, &classify, budget, &lone, checkpoint,
             )]
         });
     let mut runs: Vec<Run> = Vec::new();
@@ -982,7 +1077,14 @@ fn run(
     let mut com_splits = 0usize;
     let mut same_object_splits = 0usize;
     let mut symbol_splits = 0usize;
+    checkpoint.check()?;
+    // A run's slots are decoded for their `QueryInterface` shape (cached per
+    // target): asked every `PER_READ` runs.
+    let mut stride = checkpoint.stride(cancel::PER_READ);
     for run in runs {
+        if stride.tick() {
+            return Err(PointerTablesError::Cancelled);
+        }
         let n = run.slots.len();
         let qi_at: Vec<bool> = run.slots.iter().map(|&(v, _)| is_qi(v).is_some()).collect();
         // A delegating IUnknown: three slots that forward to offsets 0, 8
@@ -1262,6 +1364,10 @@ fn end_after(module: &Module<'_>, at: u64, starts: &HashSet<u64>) -> TableEnd {
 /// The data scan of one section: maximal runs of code pointers, skipping
 /// every claimed range; every slot charged before it is held, a run of one
 /// refunded and counted as a lone pointer.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one section's scan over the pass's shared state, and its checkpoint (task R8)"
+)]
 fn scan_section(
     module: &Module<'_>,
     section: &SectionView<'_>,
@@ -1270,6 +1376,7 @@ fn scan_section(
     classify: &(dyn Fn(u64) -> Option<Word> + Sync),
     budget: &TableBudget,
     lone: &std::sync::atomic::AtomicUsize,
+    checkpoint: &Checkpoint<'_>,
 ) -> Result<Vec<Run>, PointerTablesError> {
     let width = module.width();
     let base = module.base.saturating_add(u64::from(section.rva));
@@ -1288,7 +1395,13 @@ fn scan_section(
         }
     };
     let mut at = base;
+    // One word classified per iteration, tens of nanoseconds each: asked
+    // every `PER_ITEM` words, on every section's worker.
+    let mut stride = checkpoint.stride(cancel::PER_ITEM);
     while at + width as u64 <= end {
+        if stride.tick() {
+            return Err(PointerTablesError::Cancelled);
+        }
         if let Some(claim_end) = claims.end_of_claim_at(at) {
             let value = module.read_ptr(at).unwrap_or(0);
             let ended_by = if starts.contains(&at) {

@@ -909,7 +909,11 @@ const POPULATION_FLOOR: usize = 185;
 /// api_census` over `a3f1020`. The floor had drifted again: it said 74
 /// while `402648d` held 84 sibling binaries, ten test files added since
 /// task 11b without this line moving.
-const BINARY_FLOOR: usize = 85;
+/// **86** since task R8 (2026-09-24: `cancel_latency`), the printout of
+/// `RDEX_REQUIRE_API_CENSUS=1 cargo test -p rdex --test api_census` over
+/// `4f8b32d` with the task's tree ("measured by re-running 86 sibling test
+/// binaries").
+const BINARY_FLOOR: usize = 86;
 
 /// The ceiling on registered APIs that **no** counted test binary calls.
 ///
@@ -1298,6 +1302,12 @@ fn every_strict_gate_reads_its_own_variable_name() {
     // this host in child processes: the vectored-handler list under a
     // dispatch, the process handle table filled to its limit and the ETW
     // registration pool.
+    // **Thirty-five since task R8 (2026-09-24, measured 35 on its tree over
+    // 34):** `RDEX_REQUIRE_CANCEL_ORACLE` (a `const` in
+    // `cancel_latency.rs`), the gate of the cancellable doors held to their
+    // doors without options, to a cancel at the first, middle and last ask,
+    // and to a token set during the last ask, over `mshtml.dll` and a full
+    // dump of this process.
     let mut summary: Vec<String> = found
         .iter()
         .map(|(name, files)| {
@@ -1314,8 +1324,8 @@ fn every_strict_gate_reads_its_own_variable_name() {
     ));
     assert_eq!(
         found.len(),
-        34,
-        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 34. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
+        35,
+        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 35. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
 {}",
         found.len(),
         summary.join("\n")

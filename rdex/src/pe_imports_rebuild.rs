@@ -78,6 +78,7 @@ use anyhow::Result;
 use object::pe;
 use remu64::memory::MemoryTrait;
 
+use crate::cancel::{Checkpoint, ReadOptions};
 use crate::diagnostics::{self, Diagnostics, Refusal};
 use crate::limits::{
     MAX_IAT_CANDIDATES, MAX_IAT_SLOTS, MAX_IMPORT_DESCRIPTORS, MAX_IMPORT_NAME_LENGTH,
@@ -214,6 +215,10 @@ pub enum PeImportsRebuildError {
         /// What overflowed.
         what: String,
     },
+    /// The caller's probe answered `true`
+    /// ([`crate::cancel::ReadOptions::with_cancel`], task R8): the scan
+    /// returns no candidates.
+    Cancelled,
 }
 
 impl fmt::Display for PeImportsRebuildError {
@@ -283,11 +288,18 @@ impl fmt::Display for PeImportsRebuildError {
                 f,
                 "the rebuilt import directory laid out from RVA {rva:#x} does not fit: {what}"
             ),
+            E::Cancelled => write!(f, "the IAT candidate scan: {}", crate::cancel::Cancelled),
         }
     }
 }
 
 impl std::error::Error for PeImportsRebuildError {}
+
+impl From<crate::cancel::Cancelled> for PeImportsRebuildError {
+    fn from(_: crate::cancel::Cancelled) -> Self {
+        PeImportsRebuildError::Cancelled
+    }
+}
 
 type RebuildResult<T> = std::result::Result<T, PeImportsRebuildError>;
 
@@ -775,6 +787,35 @@ pub fn find_iat_candidates_typed(
     modules: &[ModuleInfo],
     exports_of: &ExportsOf<'_>,
 ) -> RebuildResult<Vec<(u64, u32)>> {
+    candidates_under(memory, base, modules, exports_of, &Checkpoint::never())
+}
+
+/// [`find_iat_candidates_typed`] under `options` (task R8): the same runs,
+/// or [`PeImportsRebuildError::Cancelled`] once the options' probe answers
+/// `true` — the scan reads the whole module, 199 ms for `msedge.dll` in a
+/// full dump — never a list scanned in part. The probe is asked between
+/// the scan's 64 KiB reads and between its passes, not inside the caller's
+/// `exports_of`.
+pub fn find_iat_candidates_with(
+    memory: &dyn MemoryTrait,
+    base: u64,
+    modules: &[ModuleInfo],
+    exports_of: &ExportsOf<'_>,
+    options: &ReadOptions,
+) -> RebuildResult<Vec<(u64, u32)>> {
+    let checkpoint = options.checkpoint();
+    let found = candidates_under(memory, base, modules, exports_of, &checkpoint);
+    checkpoint.settle(found)
+}
+
+/// The body of the candidate doors.
+fn candidates_under(
+    memory: &dyn MemoryTrait,
+    base: u64,
+    modules: &[ModuleInfo],
+    exports_of: &ExportsOf<'_>,
+    checkpoint: &Checkpoint<'_>,
+) -> RebuildResult<Vec<(u64, u32)>> {
     let headers = headers_of(memory, base)?;
     let width = width_of(&headers);
     let width_bytes = width.bytes();
@@ -818,6 +859,8 @@ pub fn find_iat_candidates_typed(
     let mut chunk = vec![0u8; CHUNK as usize];
     let mut rva = 0u32;
     while rva < headers.size_of_image {
+        // One 64 KiB read and its needle searches: tens of microseconds.
+        checkpoint.check()?;
         let len = (headers.size_of_image - rva).min(CHUNK);
         let at = checked_va(base, u64::from(rva), "the image scan")?;
         let buffer = &mut chunk[..len as usize];
@@ -883,11 +926,13 @@ pub fn find_iat_candidates_typed(
     // Pass 2: confirm each hit against the module's exports (fanned out per
     // module).
     let slots: Vec<(u32, u64)> = hits.into_iter().collect();
+    checkpoint.check()?;
     let resolving: Vec<u32> = resolve_slots(slots, &table, exports_of)
         .into_iter()
         .filter(|slot| matches!(slot.outcome, Outcome::Import(..)))
         .map(|slot| slot.iat_rva)
         .collect();
+    checkpoint.check()?;
 
     // Pass 3: runs. One zero slot joins; anything else ends the run.
     let width_u32 = width_bytes as u32;

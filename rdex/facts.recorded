@@ -180,3 +180,21 @@ baseline: e97cfe24a88fd6ca1bde00c3530431d8899dde62
 version 8 breaking: 2026-09-24 (task FACADE2) rdex::pe_image::MappedSection is #[non_exhaustive]: only the loader builds one, so its permission is its characteristics' and rva + mapped_size fits the image, and a field can be added without a break. VectRE neither builds nor names one (grep of VectRE stage-quality-hardening, working tree of 2026-09-24: its only MappedSection is its own, in crates/vect-db/tests/oracle3); reading the fields is unchanged.
 baseline: 4cd776526ebe7d37ecbc69447986af100d9040ed
 ~ pe_image::MappedSection
+
+version 9 additive 2026-09-24 (task R8: cancellation of the long doors — one owned probe type, one typed refusal, the options the long builders take; VectRE request R8)
+baseline: 4cd776526ebe7d37ecbc69447986af100d9040ed
+# Cancellation: the probe, its adapter, the refusal
++ cancel::CancelProbe
++ cancel::Cancelled
++ cancel::ReadOptions
++ cancel::is_cancelled
++ cancel::probe_from_flag
+# The long doors' options and the free doors that take them
++ function_map::FunctionMapOptions
++ pe_imports_rebuild::find_iat_candidates_with
++ pe_seeds::cxx_seeds_from_parsed_with
++ pe_seeds::scope_seeds_from_parsed_with
++ pointer_tables::PointerTableOptions
++ pointer_tables::pointer_tables_from_parsed_with
+# Named by pointer_tables_from_parsed_with's `symbols` argument
++ rtti::SymbolLookup

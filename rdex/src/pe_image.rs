@@ -93,6 +93,7 @@ use object::read::pe::{ImageNtHeaders, ImageOptionalHeader};
 use remu64::memory::{MemoryRegionMut, MemoryRegionRef, MemoryTrait};
 use remu64::{AccessKind, EmulatorError, Permission};
 
+use crate::cancel::{self, Checkpoint, ReadOptions};
 use crate::diagnostics::{self, Diagnostics, Refusal, Severity};
 use crate::minidump_memory::protection_to_permission;
 use crate::pe_load_note::LoadNote;
@@ -843,6 +844,11 @@ pub struct PeImage {
 /// code.
 pub const CODE_PAGE: u64 = 0x1000;
 
+/// How much of a section the loader copies between two asks of a
+/// cancellable load's checkpoint (task R8): a megabyte, about 0.2 ms into
+/// fresh pages on the host `msedge.dll` was measured on.
+const COPY_CHUNK: usize = 1 << 20;
+
 impl PeImage {
     /// Map `file` at the base the image asks for.
     ///
@@ -936,7 +942,32 @@ impl PeImage {
     /// second time. A copy of a module moved away from where it was
     /// relocated is [`from_mapped_memory_moved`](Self::from_mapped_memory_moved).
     pub fn from_mapped_memory(memory: &dyn MemoryTrait, base: u64) -> Result<Self> {
-        Self::from_pages(memory, base, None)
+        Self::from_pages(memory, base, None, &Checkpoint::never())
+    }
+
+    /// [`from_mapped_memory`](Self::from_mapped_memory) under `options`
+    /// (task R8): the same image, or an error whose root is
+    /// [`Cancelled`](crate::cancel::Cancelled) once the options' probe
+    /// answers `true`. Reading `msedge.dll`'s 333 MB back out of a full dump
+    /// took 274 ms: the page reads and the load's copy both ask.
+    pub fn from_mapped_memory_with(
+        memory: &dyn MemoryTrait,
+        base: u64,
+        options: &ReadOptions,
+    ) -> Result<Self> {
+        let checkpoint = options.checkpoint();
+        let image = Self::from_pages(memory, base, None, &checkpoint);
+        checkpoint.settle(image)
+    }
+
+    /// [`from_mapped_memory`](Self::from_mapped_memory) on a build's own
+    /// checkpoint; the caller settles.
+    pub(crate) fn from_mapped_memory_under(
+        memory: &dyn MemoryTrait,
+        base: u64,
+        checkpoint: &Checkpoint<'_>,
+    ) -> Result<Self> {
+        Self::from_pages(memory, base, None, checkpoint)
     }
 
     /// A **copy** of a module whose bytes were relocated for
@@ -951,10 +982,15 @@ impl PeImage {
         base: u64,
         relocated_for: u64,
     ) -> Result<Self> {
-        Self::from_pages(memory, base, Some(relocated_for))
+        Self::from_pages(memory, base, Some(relocated_for), &Checkpoint::never())
     }
 
-    fn from_pages(memory: &dyn MemoryTrait, base: u64, relocated_for: Option<u64>) -> Result<Self> {
+    fn from_pages(
+        memory: &dyn MemoryTrait,
+        base: u64,
+        relocated_for: Option<u64>,
+        checkpoint: &Checkpoint<'_>,
+    ) -> Result<Self> {
         let headers = mapped_headers(memory, base)?;
         // `mapped_headers` holds SizeOfImage to MAX_IMAGE_SIZE.
         let size = headers.size_of_image as usize;
@@ -962,7 +998,15 @@ impl PeImage {
         let mut absent: Vec<(u32, u32)> = Vec::new();
         let page = CODE_PAGE as usize;
         let mut offset = 0usize;
+        // A page read out of guest memory: about 2 µs from a dump's mapping
+        // (task R8), so the checkpoint is asked every `PER_READ` pages.
+        let mut stride = checkpoint.stride(cancel::PER_READ);
         while offset < size {
+            if stride.tick() {
+                // Freeing a third of a gigabyte of pages is 11 ms (task R8).
+                checkpoint.bury(file);
+                bail!(cancel::Cancelled);
+            }
             let len = page.min(size - offset);
             let address = base.checked_add(offset as u64).ok_or_else(|| {
                 anyhow!(
@@ -1055,7 +1099,15 @@ impl PeImage {
         let options = LoadOptions::lenient()
             .base(base)
             .relocate(bytes_are_for != base);
-        let (mut image, _) = Self::load_with(&file, options).map_err(|error| {
+        let loaded = Self::load_under(&file, options, checkpoint);
+        if checkpoint.was_cancelled() {
+            checkpoint.bury(file);
+            if let Ok(loaded) = loaded {
+                checkpoint.bury(loaded);
+            }
+            bail!(cancel::Cancelled);
+        }
+        let (mut image, _) = loaded.map_err(|error| {
             anyhow!("the module mapped at {base:#x} could not be loaded from its pages: {error}")
         })?;
         image.source = ImageSource::Mapped;
@@ -1081,16 +1133,29 @@ impl PeImage {
         file: &[u8],
         options: LoadOptions,
     ) -> std::result::Result<(Self, Diagnostics), PeLoadError> {
+        Self::load_under(file, options, &Checkpoint::never())
+    }
+
+    /// [`load_with`](Self::load_with) asking `checkpoint` between megabytes
+    /// of the section copy (task R8: mapping `msedge.dll`'s 348 MB took
+    /// 83 ms, most of it this copy). Once cancelled the copy stops and what
+    /// comes back — an image or a refusal — is not the file's: every caller
+    /// asks the checkpoint first and answers `Cancelled` instead.
+    pub(crate) fn load_under(
+        file: &[u8],
+        options: LoadOptions,
+        checkpoint: &Checkpoint<'_>,
+    ) -> std::result::Result<(Self, Diagnostics), PeLoadError> {
         let magic =
             object::read::pe::optional_header_magic(file).map_err(|error| PeLoadError::NotPe {
                 reason: format!("this file is not a PE image: {error}"),
             })?;
         let image = match magic {
             pe::IMAGE_NT_OPTIONAL_HDR32_MAGIC => {
-                Self::load_typed::<pe::ImageNtHeaders32>(file, options)?
+                Self::load_typed::<pe::ImageNtHeaders32>(file, options, checkpoint)?
             }
             pe::IMAGE_NT_OPTIONAL_HDR64_MAGIC => {
-                Self::load_typed::<pe::ImageNtHeaders64>(file, options)?
+                Self::load_typed::<pe::ImageNtHeaders64>(file, options, checkpoint)?
             }
             other => {
                 return Err(PeLoadError::NotPe {
@@ -1109,6 +1174,7 @@ impl PeImage {
     fn load_typed<Nt: ImageNtHeaders>(
         file: &[u8],
         options: LoadOptions,
+        checkpoint: &Checkpoint<'_>,
     ) -> std::result::Result<Self, PeLoadError> {
         let not_pe = |reason: String| PeLoadError::NotPe { reason };
         let dos = pe::ImageDosHeader::parse(file)
@@ -1336,7 +1402,18 @@ impl PeImage {
                 let stop = (start + sector_rounded as usize).min(file.len());
                 if stop > start {
                     let at = rva as usize;
-                    image[at..at + (stop - start)].copy_from_slice(&file[start..stop]);
+                    // In megabytes, asking the checkpoint between them: one
+                    // megabyte is about 0.2 ms of copy into fresh pages.
+                    let mut from = start;
+                    while from < stop {
+                        if checkpoint.poll() {
+                            break;
+                        }
+                        let to = stop.min(from.saturating_add(COPY_CHUNK));
+                        image[at + (from - start)..at + (to - start)]
+                            .copy_from_slice(&file[from..to]);
+                        from = to;
+                    }
                 }
             }
             // Everything from `copy_len` to `mapped_size` stays as the buffer
@@ -2972,6 +3049,36 @@ pub fn checksum(file: &[u8]) -> Result<u32> {
 pub fn checksum_typed(
     file: &[u8],
 ) -> std::result::Result<u32, crate::pe_provenance::PeProvenanceError> {
+    checksum_under(file, &Checkpoint::never())
+}
+
+/// [`checksum`] under `options` (task R8): the same number, or an error
+/// whose root is [`Cancelled`](crate::cancel::Cancelled) once the options'
+/// probe answers `true` — the sum reads every byte of the file, 185 ms for
+/// `msedge.dll`'s 348 MB.
+pub fn checksum_with(file: &[u8], options: &ReadOptions) -> Result<u32> {
+    let checkpoint = options.checkpoint();
+    let sum = checksum_under(file, &checkpoint).map_err(anyhow::Error::from);
+    checkpoint.settle(sum)
+}
+
+/// [`checksum_matches`] under `options` (task R8) — see [`checksum_with`].
+pub fn checksum_matches_with(file: &[u8], options: &ReadOptions) -> Result<Option<bool>> {
+    let checkpoint = options.checkpoint();
+    let matches = checksum_matches_under(file, &checkpoint).map_err(anyhow::Error::from);
+    checkpoint.settle(matches)
+}
+
+/// How many bytes the checksum sums between two asks of a cancellable
+/// call's checkpoint: a megabyte, about half a millisecond (task R8).
+const CHECKSUM_CHUNK: usize = 1 << 20;
+
+/// The body of the checksum doors; once `checkpoint` says the call is
+/// cancelled, the number is not the file's and the caller settles.
+fn checksum_under(
+    file: &[u8],
+    checkpoint: &Checkpoint<'_>,
+) -> std::result::Result<u32, crate::pe_provenance::PeProvenanceError> {
     let view = crate::pe_file::FileView::parse(file)?;
     let field = view.checksum_field_offset();
     if field + 4 > file.len() {
@@ -2990,8 +3097,13 @@ pub fn checksum_typed(
         }
     };
     let (words, remainder) = file.as_chunks::<2>();
-    for word in words {
-        fold(&mut sum, u32::from(u16::from_le_bytes(*word)));
+    for piece in words.chunks(CHECKSUM_CHUNK / 2) {
+        if checkpoint.poll() {
+            break;
+        }
+        for word in piece {
+            fold(&mut sum, u32::from(u16::from_le_bytes(*word)));
+        }
     }
     if let [last] = remainder {
         fold(&mut sum, u32::from(*last));
@@ -3029,11 +3141,18 @@ pub fn checksum_matches(file: &[u8]) -> Result<Option<bool>> {
 pub fn checksum_matches_typed(
     file: &[u8],
 ) -> std::result::Result<Option<bool>, crate::pe_provenance::PeProvenanceError> {
+    checksum_matches_under(file, &Checkpoint::never())
+}
+
+fn checksum_matches_under(
+    file: &[u8],
+    checkpoint: &Checkpoint<'_>,
+) -> std::result::Result<Option<bool>, crate::pe_provenance::PeProvenanceError> {
     let view = crate::pe_file::FileView::parse(file)?;
     if view.checksum == 0 {
         return Ok(None);
     }
-    Ok(Some(checksum_typed(file)? == view.checksum))
+    Ok(Some(checksum_under(file, checkpoint)? == view.checksum))
 }
 
 #[cfg(test)]

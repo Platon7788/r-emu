@@ -13,6 +13,7 @@ use super::{
     Abi, Class, ClassHierarchy, PeRttiError, RecoverOptions, Slot, SlotKind, SymbolLookup,
     TypeDescriptor, TypeInfo, VTable, VTableEnd, VTableId, Vtt,
 };
+use crate::cancel::{self, Checkpoint};
 use crate::diagnostics::{self, Diagnostics, Refusal, Severity};
 use crate::limits::{
     MAX_HIERARCHY_PATH_DEPTH, MAX_RTTI_CLASSES, MAX_RTTI_DIAGNOSTICS_PER_CODE,
@@ -219,10 +220,17 @@ impl<'a> Module<'a> {
         Ok(module)
     }
 
+    /// The module mapped at `base`, its sections read page by page and its
+    /// image loaded once for the Guard CF table and the imports. Asks
+    /// `checkpoint` every [`cancel::PER_READ`] pages and inside the load
+    /// (task R8: `msedge.dll`'s 333 MB are a quarter of a second of reads);
+    /// once cancelled the module is not the memory's, and the caller
+    /// refuses the call.
     pub fn from_memory(
         memory: &dyn MemoryTrait,
         base: u64,
         options: &RecoverOptions,
+        checkpoint: &Checkpoint<'_>,
     ) -> Result<Self, PeRttiError> {
         let headers = mapped_headers(memory, base).map_err(|error| PeRttiError::Headers {
             reason: format!("{error:#}"),
@@ -247,6 +255,7 @@ impl<'a> Module<'a> {
         }
         let mut sections = Vec::new();
         let mut missing = Vec::new();
+        let mut stride = checkpoint.stride(cancel::PER_READ);
         for index in 0..headers.section_count {
             let header = table + u64::from(index) * 40;
             let mut raw = [0u8; 40];
@@ -273,6 +282,11 @@ impl<'a> Module<'a> {
             if scanned || is_code {
                 let mut at = rva;
                 while at < end {
+                    if stride.tick() {
+                        checkpoint.bury(bytes);
+                        bury_sections(checkpoint, sections);
+                        return Err(PeRttiError::Cancelled);
+                    }
                     let len = PAGE.min(end - at);
                     let into = &mut bytes[(at - rva) as usize..(at - rva + len) as usize];
                     if memory.read(base + u64::from(at), into).is_err() {
@@ -291,6 +305,17 @@ impl<'a> Module<'a> {
                 scanned,
                 writable: characteristics & SCN_WRITE != 0,
             });
+        }
+        // The module's pages read as an image, once: for the Guard CF table
+        // and for the import reader (task R8: this was two loads of the same
+        // pages, 274 ms each for `msedge.dll`).
+        let as_image = crate::pe_image::PeImage::from_mapped_memory_under(memory, base, checkpoint);
+        if checkpoint.was_cancelled() {
+            // Two thirds of a gigabyte of pages, the image and the sections,
+            // freed off the caller's thread (task R8: 11 ms each).
+            checkpoint.bury(as_image);
+            bury_sections(checkpoint, sections);
+            return Err(PeRttiError::Cancelled);
         }
         let (functions, functions_refused) = if is_64 {
             match crate::pe_exception::read_pe_exception_directory_from_memory(memory, base) {
@@ -336,17 +361,19 @@ impl<'a> Module<'a> {
                 memory.read(base, &mut page).is_ok()
                     && crate::pe_rich::read_rich_header(&page).is_some_and(|rich| rich.checksum_ok)
             },
-            guard_fids: crate::pe_image::PeImage::from_mapped_memory(memory, base)
-                .ok()
-                .and_then(|image| guard_fids(&image)),
+            guard_fids: as_image.as_ref().ok().and_then(guard_fids),
         };
         module.functions.sort_by_key(|f| f.begin);
         // The one import reader, over the module's pages read as an image;
         // each slot's value is what the memory holds (a dump's bound
         // address).
-        let listed = crate::pe_image::PeImage::from_mapped_memory(memory, base)
-            .and_then(|image| crate::pe_imports::read_pe_imports_with_notes(&image))
-            .map_err(|error| format!("{error:#}"));
+        let listed = as_image
+            .as_ref()
+            .map_err(|error| format!("{error:#}"))
+            .and_then(|image| {
+                crate::pe_imports::read_pe_imports_with_notes(image)
+                    .map_err(|error| format!("{error:#}"))
+            });
         let listed = listed
             .as_ref()
             .map(|(imports, notes)| (&imports[..], &notes[..]))
@@ -691,19 +718,89 @@ fn import_slots(
 // Scanning helpers
 // ===========================================================================
 
-/// Every aligned `width`-byte word of `bytes` as `(offset, value)`.
-pub(crate) fn words(bytes: &[u8], width: usize) -> impl Iterator<Item = (usize, u64)> + '_ {
+impl Module<'_> {
+    /// A cancelled call's module: the section bytes it copied out of guest
+    /// memory go to the checkpoint's graveyard (task R8: a third of a
+    /// gigabyte for `msedge.dll`, 11 ms to free).
+    pub(crate) fn bury(self, checkpoint: &Checkpoint<'_>) {
+        bury_sections(checkpoint, self.sections);
+    }
+}
+
+/// The bytes a cancelled read of a module had copied, handed to the
+/// checkpoint's graveyard (task R8).
+fn bury_sections(checkpoint: &Checkpoint<'_>, sections: Vec<SectionView<'_>>) {
+    let owned: Vec<Vec<u8>> = sections
+        .into_iter()
+        .filter_map(|section| match section.bytes {
+            Cow::Owned(bytes) => Some(bytes),
+            Cow::Borrowed(_) => None,
+        })
+        .collect();
+    checkpoint.bury(owned);
+}
+
+/// Every aligned `width`-byte word of `bytes` as `(offset, value)` — until
+/// `checkpoint` says the call is cancelled: it is asked once every
+/// [`WORDS_PER_ASK`] words, and a cancelled scan ends early (the caller's
+/// phase boundary then refuses the call; task R8).
+pub(crate) fn words<'b>(
+    bytes: &'b [u8],
+    width: usize,
+    checkpoint: &'b Checkpoint<'_>,
+) -> impl Iterator<Item = (usize, u64)> + 'b {
     bytes
         .chunks_exact(width)
         .enumerate()
-        .map(move |(index, chunk)| {
+        .map_while(move |(index, chunk)| {
+            if index % WORDS_PER_ASK == 0 && index != 0 && checkpoint.poll() {
+                return None;
+            }
             let value = if width == 8 {
                 u64::from_le_bytes(chunk.try_into().unwrap())
             } else {
                 u64::from(u32::from_le_bytes(chunk.try_into().unwrap()))
             };
-            (index * width, value)
+            Some((index * width, value))
         })
+}
+
+/// How many words a scan reads between two asks of its checkpoint: a word
+/// is a load and a compare or a hash lookup, a few nanoseconds, so 16,384
+/// of them are well under a tenth of a millisecond (task R8).
+pub(crate) const WORDS_PER_ASK: usize = 16 * 1024;
+
+/// How many bytes a `memmem` search covers between two asks of its
+/// checkpoint: 16 MiB, about 2 ms of search (task R8: `msedge.dll`'s code
+/// section is 250 MB, 25 ms of search in one piece).
+const BYTES_PER_SEARCH: usize = 16 << 20;
+
+/// Every offset of `finder`'s needle in `bytes` — in order, each once — the
+/// search made in [`BYTES_PER_SEARCH`] pieces with the checkpoint asked
+/// between them; a cancelled search ends early.
+pub(crate) fn find_all<'b>(
+    finder: &'b memchr::memmem::Finder<'_>,
+    bytes: &'b [u8],
+    checkpoint: &'b Checkpoint<'_>,
+) -> impl Iterator<Item = usize> + 'b {
+    let overlap = finder.needle().len().saturating_sub(1);
+    (0..bytes.len().div_ceil(BYTES_PER_SEARCH))
+        .map_while(move |piece| {
+            if piece != 0 && checkpoint.poll() {
+                return None;
+            }
+            let start = piece * BYTES_PER_SEARCH;
+            let end = (start + BYTES_PER_SEARCH).min(bytes.len());
+            // A match that starts in this piece may end in the next one.
+            let window = &bytes[start..(end + overlap).min(bytes.len())];
+            Some(
+                finder
+                    .find_iter(window)
+                    .map(move |at| start + at)
+                    .filter(move |&at| at < end),
+            )
+        })
+        .flatten()
 }
 
 /// Which sections a scan reads.
@@ -909,6 +1006,7 @@ pub(crate) fn recover(
     symbols: Option<&dyn SymbolLookup>,
     options: &RecoverOptions,
     memory: Option<&dyn MemoryTrait>,
+    checkpoint: &Checkpoint<'_>,
 ) -> Result<TypeInfo, PeRttiError> {
     let mut sink = Sink::new();
     let scanned: Vec<String> = module
@@ -959,9 +1057,17 @@ pub(crate) fn recover(
     // Phase 1: every ABI discovers its headers and objects.
     let mut founds: Vec<(Abi, Found)> = Vec::new();
     let budget = SlotBudget::new();
-    let msvc = super::msvc::scan(module, symbols, &mut sink);
-    let itanium = super::itanium::scan(module, symbols, options, memory, &budget, &mut sink);
-    let rust = super::rust::scan(module, symbols, memory, &budget, &mut sink);
+    // Asked between the phases here and inside every scanner's loops
+    // (task R8); a scanner stopped early answers in part, and the phase
+    // boundary after it refuses the call.
+    let msvc = super::msvc::scan(module, symbols, &mut sink, checkpoint);
+    checkpoint.check()?;
+    let itanium = super::itanium::scan(
+        module, symbols, options, memory, &budget, &mut sink, checkpoint,
+    );
+    checkpoint.check()?;
+    let rust = super::rust::scan(module, symbols, memory, &budget, &mut sink, checkpoint);
+    checkpoint.check()?;
     let mut headers: HashSet<u64> = HashSet::new();
     for found in [&msvc, &itanium, &rust] {
         headers.extend(found.headers.iter().copied());
@@ -970,9 +1076,24 @@ pub(crate) fn recover(
     let mut msvc = msvc;
     let mut itanium = itanium;
     let mut rust = rust;
-    super::msvc::walk(module, &mut msvc, &headers, symbols, memory, &budget);
-    super::itanium::walk(module, &mut itanium, &headers, symbols, memory, &budget);
-    super::rust::walk(module, &mut rust, &headers, symbols, memory, &budget);
+    super::msvc::walk(
+        module, &mut msvc, &headers, symbols, memory, &budget, checkpoint,
+    );
+    checkpoint.check()?;
+    super::itanium::walk(
+        module,
+        &mut itanium,
+        &headers,
+        symbols,
+        memory,
+        &budget,
+        checkpoint,
+    );
+    checkpoint.check()?;
+    super::rust::walk(
+        module, &mut rust, &headers, symbols, memory, &budget, checkpoint,
+    );
+    checkpoint.check()?;
     let summaries = [
         msvc.summary.clone(),
         itanium.summary.clone(),
@@ -1082,6 +1203,7 @@ pub(crate) fn recover(
     // Sort every list by address across the ABI blocks and renumber — the
     // pinned order is "ascending by VA", the same under `parallel` and
     // without it — rewriting every id that points into a list.
+    checkpoint.check()?;
     let class_order = permutation(classes.len(), |i| classes[i].type_descriptor_va);
     let descriptor_order = permutation(type_descriptors.len(), |i| type_descriptors[i].va);
     let vtable_order = permutation(vtables.len(), |i| vtables[i].va);
@@ -1147,7 +1269,9 @@ pub(crate) fn recover(
         }
     }
     vtts.sort_by_key(|v| v.va);
+    checkpoint.check()?;
     let hierarchy = ClassHierarchy::build(&classes, all_bases);
+    checkpoint.check()?;
     // A base chain deeper than the search will walk is named **here**, where
     // every other ceiling in this task is named, rather than left for the
     // consumer's first `paths_to` to discover (review H1: a well-formed

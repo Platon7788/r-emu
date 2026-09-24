@@ -108,6 +108,9 @@ pub mod facts;
 // VectRE request R1: one image's directories, read once and shared by the
 // seed and pointer-table readers.
 pub mod parsed_image;
+// VectRE request R8: cancellation of the long readers, one probe type and
+// one refusal.
+pub mod cancel;
 
 pub use address_space::{
     AddressSpaceLayout, Band, MAX_USER_ADDRESS_32, MAX_USER_ADDRESS_64, SHARED_USER_DATA_32,

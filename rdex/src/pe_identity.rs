@@ -77,6 +77,7 @@ use md5::{Digest as _, Md5};
 use sha1::Sha1;
 use sha2::Sha256;
 
+use crate::cancel::{Checkpoint, ReadOptions};
 use crate::pe_file::{DIRECTORY_SECURITY, FileView};
 use crate::pe_image::PeImage;
 use crate::pe_imports::{ImportName, PeImport, read_pe_imports};
@@ -168,20 +169,53 @@ pub fn authentihash_typed(
     file: &[u8],
     algorithm: DigestAlgorithm,
 ) -> std::result::Result<Vec<u8>, PeProvenanceError> {
+    authentihash_under(file, algorithm, &Checkpoint::never())
+}
+
+/// [`authentihash`] under `options` (task R8): the same digest, or an
+/// error whose root is [`Cancelled`](crate::cancel::Cancelled) once the
+/// options' probe answers `true` — the digest reads nearly every byte of
+/// the file, 280 ms under SHA-256 for `msedge.dll`'s 348 MB.
+pub fn authentihash_with(
+    file: &[u8],
+    algorithm: DigestAlgorithm,
+    options: &ReadOptions,
+) -> Result<Vec<u8>> {
+    let checkpoint = options.checkpoint();
+    let digest = authentihash_under(file, algorithm, &checkpoint).map_err(anyhow::Error::from);
+    checkpoint.settle(digest)
+}
+
+/// How many bytes are hashed between two asks of a cancellable call's
+/// checkpoint: 4 MiB, about 3 ms of SHA-256 on the host measured (task R8).
+const HASH_CHUNK: usize = 4 << 20;
+
+/// The body of the Authenticode doors: every piece hashed in
+/// [`HASH_CHUNK`]s; once `checkpoint` says the call is cancelled, the
+/// digest is not the file's and the caller settles.
+fn authentihash_under(
+    file: &[u8],
+    algorithm: DigestAlgorithm,
+    checkpoint: &Checkpoint<'_>,
+) -> std::result::Result<Vec<u8>, PeProvenanceError> {
     let mut pieces = Vec::new();
     authenticode_stream(file, |piece| pieces.push(piece))?;
+    let chunks = pieces
+        .into_iter()
+        .flat_map(|piece| piece.chunks(HASH_CHUNK))
+        .take_while(|_| !checkpoint.poll());
     Ok(match algorithm {
         DigestAlgorithm::Sha1 => {
             let mut hasher = Sha1::new();
-            for piece in pieces {
-                hasher.update(piece);
+            for chunk in chunks {
+                hasher.update(chunk);
             }
             hasher.finalize().to_vec()
         }
         DigestAlgorithm::Sha256 => {
             let mut hasher = Sha256::new();
-            for piece in pieces {
-                hasher.update(piece);
+            for chunk in chunks {
+                hasher.update(chunk);
             }
             hasher.finalize().to_vec()
         }

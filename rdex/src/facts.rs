@@ -74,6 +74,18 @@
 //!   fields in a variant, and does not stop code outside rdex building a
 //!   variant. [`MemoryRegionRef`] is built by every `MemoryTrait`
 //!   implementor, so it stays a plain struct of public fields.
+//! * **Since version 9 (R8, cancellation):** the cancellation vocabulary —
+//!   [`CancelProbe`] (an owned `Arc<dyn Fn() -> bool + Send + Sync>`), the
+//!   one-line adapter [`probe_from_flag`] for an `Arc<AtomicBool>` token, the
+//!   typed refusal [`Cancelled`] and [`is_cancelled`] for an `anyhow` door's
+//!   error — and the options the long doors take: [`FunctionMapOptions`]
+//!   (the `_with` builders of [`FunctionMap`]), [`PointerTableOptions`]
+//!   ([`pointer_tables_from_parsed_with`], which names [`SymbolLookup`]) and
+//!   [`ReadOptions`] ([`scope_seeds_from_parsed_with`],
+//!   [`cxx_seeds_from_parsed_with`], [`find_iat_candidates_with`], and the
+//!   inherent `PeImage::from_mapped_memory_with` and
+//!   `MinidumpLoader::hidden_modules_with`). Every options type has private
+//!   fields and builder methods only; [`Cancelled`] is `#[non_exhaustive]`.
 //! * **What is not in it:** deeper payloads (the class and vtable ids inside a
 //!   [`TableShape`] or a [`TypeInfo`], the jump-table sites, the unwind
 //!   codes), the managed metadata's own types
@@ -125,8 +137,8 @@
 /// what each version changed.
 ///
 /// To hear about every such change at one line of your build:
-/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 8);`.
-pub const FACTS_VERSION: u32 = 8;
+/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 9);`.
+pub const FACTS_VERSION: u32 = 9;
 
 // ── PE image: a file, its sections, as memory, a mapped one's headers ──────
 pub use crate::limits::MAX_IMAGE_SIZE;
@@ -179,6 +191,14 @@ pub use crate::pointer_tables::{
     pointer_tables_with_diagnostics,
 };
 pub use crate::rtti::TypeInfo;
+
+// ── Cancellation: the probe, the refusal, the long doors' options (R8) ─────
+pub use crate::cancel::{CancelProbe, Cancelled, ReadOptions, is_cancelled, probe_from_flag};
+pub use crate::function_map::FunctionMapOptions;
+pub use crate::pe_imports_rebuild::find_iat_candidates_with;
+pub use crate::pe_seeds::{cxx_seeds_from_parsed_with, scope_seeds_from_parsed_with};
+pub use crate::pointer_tables::{PointerTableOptions, pointer_tables_from_parsed_with};
+pub use crate::rtti::SymbolLookup;
 
 // ── Function map: starts, extents, evidence, names with rank (R7) ──────────
 pub use crate::clr_metadata::Token;

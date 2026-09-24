@@ -411,6 +411,14 @@ const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // unset elsewhere every comparison would skip and the gate would still
     // be green.
     ("RDEX_REQUIRE_FUNCTION_MAP_ORACLE", "1"),
+    // `rdex/tests/cancel_latency.rs`'s gate — task R8 (VectRE request R8,
+    // cancellation of the long doors). Its inputs are this host's System32
+    // `mshtml.dll` and a full-memory dump of the test process with it
+    // loaded, written through `dump_fixture` (and, in a release build, the
+    // host's largest Chromium image). Windows x86-64 only; unset elsewhere
+    // every door's no-partial-result check would skip and the gate would
+    // still be green.
+    ("RDEX_REQUIRE_CANCEL_ORACLE", "1"),
     // `rdex/tests/clr_metadata_test.rs` and `clr_metadata_host_oracle.rs`'s
     // gate — wave 6, task 12 (managed images, the .NET metadata tables). Its
     // references are the C# fixture's own source, compiled at test time by

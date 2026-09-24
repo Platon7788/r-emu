@@ -56,6 +56,7 @@ use std::borrow::Cow;
 use anyhow::Result;
 use object::pe;
 
+use crate::cancel::{Checkpoint, ReadOptions};
 use crate::diagnostics::{self, Refusal, Severity};
 use crate::pe_file::{FileView, SectionRange};
 use crate::pe_provenance::PeProvenanceError;
@@ -484,14 +485,40 @@ impl From<Anomaly> for Refusal {
 /// Shannon entropy of `bytes` in bits per byte: `-Σ p(b) log2 p(b)` over
 /// the 256 byte values, 0.0 for an empty slice, at most 8.0.
 pub fn shannon_entropy(bytes: &[u8]) -> f64 {
-    if bytes.is_empty() {
-        return 0.0;
-    }
     let mut counts = [0u64; 256];
     for &byte in bytes {
         counts[usize::from(byte)] += 1;
     }
-    let total = bytes.len() as f64;
+    entropy_of(&counts, bytes.len())
+}
+
+/// How many bytes the entropy count reads between two asks of a
+/// cancellable scan's checkpoint: 4 MiB, about 1.5 ms of counting (task R8:
+/// `msedge.dll`'s 250 MB code section is 100 ms in one piece).
+const ENTROPY_CHUNK: usize = 4 << 20;
+
+/// [`shannon_entropy`] asking `checkpoint` between [`ENTROPY_CHUNK`]s:
+/// `None` once it says the call is cancelled. The same number: the counts
+/// are the same, only gathered in pieces.
+fn shannon_entropy_under(bytes: &[u8], checkpoint: &Checkpoint<'_>) -> Option<f64> {
+    let mut counts = [0u64; 256];
+    for chunk in bytes.chunks(ENTROPY_CHUNK) {
+        if checkpoint.poll() {
+            return None;
+        }
+        for &byte in chunk {
+            counts[usize::from(byte)] += 1;
+        }
+    }
+    Some(entropy_of(&counts, bytes.len()))
+}
+
+/// The entropy of a byte histogram over `len` bytes.
+fn entropy_of(counts: &[u64; 256], len: usize) -> f64 {
+    if len == 0 {
+        return 0.0;
+    }
+    let total = len as f64;
     counts
         .iter()
         .filter(|&&count| count != 0)
@@ -517,17 +544,29 @@ pub fn read_pe_anomalies_typed(
     file: &[u8],
 ) -> std::result::Result<Vec<Anomaly>, PeProvenanceError> {
     let view = FileView::parse(file)?;
-    Ok(scan(&view))
+    Ok(scan(&view, &Checkpoint::never()))
+}
+
+/// [`read_pe_anomalies`] under `options` (task R8): the same findings, or
+/// an error whose root is [`Cancelled`](crate::cancel::Cancelled) once the
+/// options' probe answers `true` — the entropy pass reads every section's
+/// raw bytes, 100 ms on `msedge.dll` — never a list read in part.
+pub fn read_pe_anomalies_with(file: &[u8], options: &ReadOptions) -> Result<Vec<Anomaly>> {
+    let checkpoint = options.checkpoint();
+    let view = FileView::parse(file)?;
+    let found = scan(&view, &checkpoint);
+    checkpoint.settle(Ok(found))
 }
 
 /// The scan proper, over a parsed view: image-level findings, the
 /// per-section pass (fanned out under `parallel`), the overlap sweep, then
-/// one sort into the documented order.
-pub(crate) fn scan(view: &FileView<'_>) -> Vec<Anomaly> {
+/// one sort into the documented order. Once `checkpoint` says the call is
+/// cancelled, the findings are not the file's and the caller settles.
+pub(crate) fn scan(view: &FileView<'_>, checkpoint: &Checkpoint<'_>) -> Vec<Anomaly> {
     let mut out: Vec<(Option<usize>, Anomaly)> = Vec::new();
     image_level(view, &mut out);
 
-    let per_section = per_section_pass(view);
+    let per_section = per_section_pass(view, checkpoint);
     out.extend(
         per_section
             .into_iter()
@@ -687,7 +726,11 @@ fn raw_bytes<'a>(view: &FileView<'a>, section: &SectionRange) -> &'a [u8] {
 }
 
 /// The findings about one section, in the module doc's order.
-fn one_section(view: &FileView<'_>, section: &SectionRange) -> Vec<Anomaly> {
+fn one_section(
+    view: &FileView<'_>,
+    section: &SectionRange,
+    checkpoint: &Checkpoint<'_>,
+) -> Vec<Anomaly> {
     let name = section.name_text();
     let mut out = Vec::new();
     if is_executable(section) {
@@ -717,7 +760,9 @@ fn one_section(view: &FileView<'_>, section: &SectionRange) -> Vec<Anomaly> {
     }
     let raw = raw_bytes(view, section);
     if !raw.is_empty() {
-        let entropy = shannon_entropy(raw);
+        let Some(entropy) = shannon_entropy_under(raw, checkpoint) else {
+            return out;
+        };
         if entropy > ENTROPY_THRESHOLD {
             out.push(Anomaly::HighEntropy {
                 section: name,
@@ -733,22 +778,28 @@ fn one_section(view: &FileView<'_>, section: &SectionRange) -> Vec<Anomaly> {
 /// [`one_section`] over every section, as `(table index, findings)` —
 /// rayon under `parallel`, a plain iterator otherwise; the caller sorts.
 #[cfg(feature = "parallel")]
-fn per_section_pass(view: &FileView<'_>) -> Vec<(usize, Vec<Anomaly>)> {
+fn per_section_pass(
+    view: &FileView<'_>,
+    checkpoint: &Checkpoint<'_>,
+) -> Vec<(usize, Vec<Anomaly>)> {
     use rayon::prelude::*;
     view.sections
         .par_iter()
         .enumerate()
-        .map(|(index, section)| (index, one_section(view, section)))
+        .map(|(index, section)| (index, one_section(view, section, checkpoint)))
         .collect()
 }
 
 /// [`one_section`] over every section, single-threaded.
 #[cfg(not(feature = "parallel"))]
-fn per_section_pass(view: &FileView<'_>) -> Vec<(usize, Vec<Anomaly>)> {
+fn per_section_pass(
+    view: &FileView<'_>,
+    checkpoint: &Checkpoint<'_>,
+) -> Vec<(usize, Vec<Anomaly>)> {
     view.sections
         .iter()
         .enumerate()
-        .map(|(index, section)| (index, one_section(view, section)))
+        .map(|(index, section)| (index, one_section(view, section, checkpoint)))
         .collect()
 }
 
