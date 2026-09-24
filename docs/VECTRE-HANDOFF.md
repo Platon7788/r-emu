@@ -1519,10 +1519,18 @@ published and then edited in place, the gate's `api` step refuses: the
 working tree's `rdex/facts.recorded` must extend, byte for byte, the copy
 the branch inherited from `origin/main` and from `main` (the one your path
 dependency reads): the file at `git merge-base HEAD <ref>`, not at the ref's
-tip, so a branch cut before a block was published is never held to it. A
-clone with neither ref is refused rather than passed (nothing to compare
-with is nothing measured). And anything after the published text must open a new `version` block, so the
-last published block is closed too.
+tip, so a branch cut before a block was published is never held to it;
+**and** every copy `main` or `origin/main` has held (their reflogs, at
+commits in the branch's history), so an edit committed on local `main`
+itself, before any push, is red too. A task's fix rounds that rewrite its
+own record before it reaches `main` are not an edit of anything published,
+and stay green after a fast-forward merge. A clone with neither ref is
+refused at the gate's pre-flight (`[1/6]`) rather than passed: nothing to
+compare with is nothing measured. And anything after the published text
+must open a new `version` block, so the last published block is closed too.
+Limits: a reflog is local and expires (90 days by default), and a copy
+whose commit is no longer in the branch's history (a rewrite of `main`
+itself) is not compared.
 
 **The semver baseline did not move for R11.** R11 is additive, and §5 moves
 `rdex/semver-baseline.rev` only with a `breaking:` line, so version 1's
