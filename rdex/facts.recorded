@@ -127,6 +127,7 @@ baseline: 392c056fb8c4713c16a26147624b107a62245369
 # Function map (R7)
 + function_map::FunctionMap
 + function_map::FunctionMapFingerprint
++ function_map::Hit
 + function_map::Function
 + function_map::Candidate
 + function_map::DataSymbol
@@ -137,3 +138,7 @@ baseline: 392c056fb8c4713c16a26147624b107a62245369
 + function_map::NameSource
 + function_map::FunctionCode
 + clr_metadata::Token
+
+version 3 breaking: function_map::Hit is #[non_exhaustive] (task R7 fix round 1, the owner's ruling on review M3: lookup's answer may gain a kind without a break)
+baseline: 9fc3aff772b9510f4e8c094bf393f11f58779d4e
+~ function_map::Hit

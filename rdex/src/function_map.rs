@@ -720,7 +720,12 @@ pub struct DataSymbol {
 }
 
 /// What [`FunctionMap::lookup`] found.
+///
+/// `#[non_exhaustive]` since task R7 fix round 1 (a declared break, facade
+/// version 3): a later kind of hit (a candidate, say) is then not a break.
+/// Match it with a wildcard arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Hit<'a> {
     /// A function: `rva` is inside its extent or a fragment, or is its
     /// start.
