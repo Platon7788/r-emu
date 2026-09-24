@@ -149,3 +149,6 @@ baseline: 9fc3aff772b9510f4e8c094bf393f11f58779d4e
 + pe_seeds::cxx_seeds_from_parsed
 + pe_seeds::scope_seeds_from_parsed
 + pointer_tables::pointer_tables_from_parsed
+
+version 5 breaking: 2026-09-24 (wave 6 task H2-C) rdex::winapi::ExceptionState's pub fields vectored, landing, depth, last_unhandled and int3_is_no_op went private; the vectored list is read through vectored_handlers() and vectored_len(). No facade item is changed.
+baseline: 9a517392ace9edb0e38ca1fcae9efa7138b6db09

@@ -214,6 +214,7 @@
 //! add; the fault is still a nested exception one depth deeper, reported
 //! with the depth when nothing handles it.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use remu64::memory::{CowMemory, MemoryTrait};
@@ -809,10 +810,14 @@ pub struct Landing {
 }
 
 /// The dispatcher's state, kept in [`WinEnvState::exceptions`].
+///
+/// Every field but the unhandled filter is crate-private since wave 6 task
+/// H2-C (a declared break): the loops own them, and the doors below read
+/// them.
 #[derive(Debug, Clone, Default)]
 pub struct ExceptionState {
-    /// The vectored exception handlers, in call order: `(handle, address)`.
-    pub vectored: Vec<(u64, u64)>,
+    /// The vectored exception handlers; see [`VectoredList`].
+    vectored: VectoredList,
     /// The next handle `AddVectoredExceptionHandler` hands out.
     next_handle: u64,
     /// The unhandled-exception filter, or zero.
@@ -821,21 +826,15 @@ pub struct ExceptionState {
     /// [`Landing::depth`] to apply once the engine has stopped — the runs
     /// between abandoned, each handing it up until that one.
     ///
-    /// **Do not write this.** The dispatcher's loops consume every landing
-    /// they produce, and a landing written from outside breaks the sentinel
-    /// discipline every refusal in this file assumes — the run refuses it by
-    /// name. It stays `pub` only because making it crate-private is a
-    /// semver-major change (`cargo semver-checks`, `struct_pub_field_missing`,
-    /// measured 2026-09-19 — wave-5 final review L7, decided in wave 6 task
-    /// 1); the next declared baseline move makes it `pub(crate)`. Read it
+    /// The dispatcher's loops consume every landing they produce, and a
+    /// landing written from outside breaks the sentinel discipline every
+    /// refusal in this file assumes — the run refuses it by name. Read it
     /// through [`has_pending_landing`](Self::has_pending_landing); a test
     /// plants one through [`__plant_landing_for_tests`](Self::__plant_landing_for_tests).
-    pub landing: Option<Landing>,
-    /// How many guest calls are in flight: zero in the run itself.
-    ///
-    /// **Do not write this** — the loops own it; see [`landing`](Self::landing)
-    /// for why it is still `pub`. Read it through [`depth`](Self::depth).
-    pub depth: usize,
+    pub(crate) landing: Option<Landing>,
+    /// How many guest calls are in flight: zero in the run itself. The
+    /// loops own it; read it through [`depth`](Self::depth).
+    pub(crate) depth: usize,
     /// How many exception dispatches are in flight on the host stack: zero
     /// between runs. Held to
     /// [`MAX_DISPATCH_NESTING`] (task H1, G-S1).
@@ -851,16 +850,14 @@ pub struct ExceptionState {
     /// (`ExecutionController::execute_with_hooks` with rdex's hooks) it
     /// stays here for the caller to read, and the next run clears it.
     ///
-    /// **The door is [`WindowsEnvironment::take_unhandled_exception`]**, not
-    /// this field; see [`landing`](Self::landing) for why it is still `pub`.
-    pub last_unhandled: Option<UnhandledException>,
+    /// The door is [`WindowsEnvironment::take_unhandled_exception`].
+    pub(crate) last_unhandled: Option<UnhandledException>,
     /// Whether an `int3` outside the trampoline page is left alone — the
     /// behaviour before the dispatcher existed — instead of raised as
     /// `STATUS_BREAKPOINT`. Off by default.
     ///
-    /// **The door is [`WindowsEnvironment::keep_int3_as_no_op`]**, not this
-    /// field; see [`landing`](Self::landing) for why it is still `pub`.
-    pub int3_is_no_op: bool,
+    /// The door is [`WindowsEnvironment::keep_int3_as_no_op`].
+    pub(crate) int3_is_no_op: bool,
     /// How the last unhandled walk ended, for the error that reports it.
     last_ending: String,
 }
@@ -893,12 +890,37 @@ impl ExceptionState {
     /// **Test door.** Plant `landing` as if a loop had produced it, so the
     /// guards that refuse a stale or mislabelled one can be exercised
     /// (`winapi_test.rs`, two tests). Not part of the API: no consumer has a
-    /// reason to write a landing (wave-5 final review, L7), and the tests go
-    /// through this door so the field can go crate-private at the next
-    /// baseline move without touching them.
+    /// reason to write a landing (wave-5 final review, L7).
     #[doc(hidden)]
     pub fn __plant_landing_for_tests(&mut self, landing: Landing) {
         self.landing = Some(landing);
+    }
+
+    /// The registered vectored handlers in the order a dispatch calls them:
+    /// `(handle, handler address)`.
+    pub fn vectored_handlers(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.vectored
+            .by_seq
+            .values()
+            .map(|entry| entry.clone().into_pair())
+    }
+
+    /// How many vectored handlers are registered.
+    pub fn vectored_len(&self) -> usize {
+        self.vectored.by_seq.len()
+    }
+
+    /// **Test door.** The work the vectored list has done **on this
+    /// thread** since the thread started: `(comparisons, entries read)`.
+    /// A comparison is one [`Ord::cmp`] of two list positions, counted in
+    /// the comparison itself; an entry read is one entry copied out of the
+    /// list, counted in its `Clone`, which is the only way out. Both are
+    /// counted where they happen rather than derived from a formula, so a
+    /// change that makes an operation linear moves them (task H2-C, tests
+    /// C1–C3). Per thread, so parallel tests do not see each other's work.
+    #[doc(hidden)]
+    pub fn __vectored_work_for_tests() -> (u64, u64) {
+        VECTORED_WORK.with(|work| (work.comparisons.get(), work.entries_read.get()))
     }
 }
 
@@ -907,25 +929,159 @@ impl ExceptionState {
 /// guest that passes one where an address is expected is caught by name.
 const FIRST_VECTORED_HANDLE: u64 = 0x0000_7FFE_2000_0010;
 
+/// The vectored handlers: an ordered map keyed by a signed position, and a
+/// map from handle to position (task H2-C, design §3 GU-3).
+///
+/// # Why this shape
+///
+/// A registration at the head takes the position one below the lowest
+/// ever given (`front`), one at the tail one above the highest (`back`), so
+/// both ends are O(log n) where the `Vec` this replaced shifted every entry
+/// for a head insert, and removal by handle is O(log n) where it walked the
+/// whole list. There is no cap: the host has none up to 1,000,000
+/// registrations at either end (outside measurement, design §3), and every
+/// registration and every handler call is guest work the run's budget
+/// (task H2-E) pays for.
+///
+/// # A dispatch walks the live list, not a copy
+///
+/// [`next_after`](Self::next_after) is the one step of a dispatch: the first
+/// entry after the position of the handler just called. So a dispatch costs
+/// O(log n) per handler actually called, and one whose first handler
+/// continues costs O(log n) whatever the length — the `Vec` was cloned in
+/// full on every fault. It is also what the host does, measured
+/// (`tests/guest_limits_host_oracle.rs`, O-V, 2026-09-24): with A, B and C
+/// registered at the tail, a handler A that removes B and registers D at
+/// the tail sees C and then D called in the same dispatch, and B not; with
+/// D registered at the head instead, D is not called. A position below the
+/// cursor is never reached and an entry gone from the map is never read,
+/// which is those two answers by construction.
+#[derive(Debug, Clone, Default)]
+struct VectoredList {
+    /// Position → the registration there.
+    by_seq: BTreeMap<Seq, VectoredEntry>,
+    /// Handle → its position, for removal.
+    by_handle: BTreeMap<u64, Seq>,
+    /// The position of the lowest registration ever made at the head (zero
+    /// before any); the next one takes one below it.
+    front: i64,
+    /// The position the next registration at the tail takes.
+    back: i64,
+}
+
+/// A position in [`VectoredList`]. Its `Ord` counts itself (see
+/// [`ExceptionState::__vectored_work_for_tests`]).
+///
+/// An `i64` cannot run out: each position is one guest call to
+/// `AddVectoredExceptionHandler`, and 2^63 of them is centuries of calls at
+/// any speed this emulator has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Seq(i64);
+
+impl Ord for Seq {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        VECTORED_WORK.with(|work| work.comparisons.set(work.comparisons.get() + 1));
+        self.0.cmp(&other.0)
+    }
+}
+
+impl PartialOrd for Seq {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// One registration. Not `Copy`: its `Clone` is the only way an entry
+/// leaves the list, and it counts itself.
+#[derive(Debug)]
+struct VectoredEntry {
+    handle: u64,
+    handler: u64,
+}
+
+impl Clone for VectoredEntry {
+    fn clone(&self) -> Self {
+        VECTORED_WORK.with(|work| work.entries_read.set(work.entries_read.get() + 1));
+        Self {
+            handle: self.handle,
+            handler: self.handler,
+        }
+    }
+}
+
+impl VectoredEntry {
+    fn into_pair(self) -> (u64, u64) {
+        (self.handle, self.handler)
+    }
+}
+
+/// The per-thread counters behind [`ExceptionState::__vectored_work_for_tests`].
+struct VectoredWork {
+    comparisons: std::cell::Cell<u64>,
+    entries_read: std::cell::Cell<u64>,
+}
+
+thread_local! {
+    static VECTORED_WORK: VectoredWork = const {
+        VectoredWork {
+            comparisons: std::cell::Cell::new(0),
+            entries_read: std::cell::Cell::new(0),
+        }
+    };
+}
+
+impl VectoredList {
+    /// Register at the head (`first`) or the tail.
+    fn add(&mut self, first: bool, handle: u64, handler: u64) {
+        let seq = if first {
+            self.front -= 1;
+            Seq(self.front)
+        } else {
+            let seq = Seq(self.back);
+            self.back += 1;
+            seq
+        };
+        self.by_seq.insert(seq, VectoredEntry { handle, handler });
+        self.by_handle.insert(handle, seq);
+    }
+
+    /// Unregister `handle`; `false` when nothing is registered under it.
+    fn remove(&mut self, handle: u64) -> bool {
+        match self.by_handle.remove(&handle) {
+            Some(seq) => self.by_seq.remove(&seq).is_some(),
+            None => false,
+        }
+    }
+
+    /// The registration a dispatch calls after the one at `cursor` (the
+    /// first, for `None`), with its position: the list as it is **now**,
+    /// so a handler removed since is skipped and one added at the tail is
+    /// reached.
+    fn next_after(&self, cursor: Option<Seq>) -> Option<(Seq, u64)> {
+        let next = match cursor {
+            None => self.by_seq.iter().next(),
+            Some(at) => self
+                .by_seq
+                .range((std::ops::Bound::Excluded(at), std::ops::Bound::Unbounded))
+                .next(),
+        };
+        next.map(|(seq, entry)| (*seq, entry.clone().handler))
+    }
+}
+
 impl ExceptionState {
     /// Register `handler` at the head (`first`) or the tail of the list, as
     /// `AddVectoredExceptionHandler` does, and hand back its handle.
     pub fn add_vectored(&mut self, first: bool, handler: u64) -> u64 {
         let handle = FIRST_VECTORED_HANDLE + self.next_handle * 0x10;
         self.next_handle += 1;
-        if first {
-            self.vectored.insert(0, (handle, handler));
-        } else {
-            self.vectored.push((handle, handler));
-        }
+        self.vectored.add(first, handle, handler);
         handle
     }
 
     /// Remove the handler `handle` names; `false` when none does.
     pub fn remove_vectored(&mut self, handle: u64) -> bool {
-        let before = self.vectored.len();
-        self.vectored.retain(|(h, _)| *h != handle);
-        self.vectored.len() != before
+        self.vectored.remove(handle)
     }
 }
 
@@ -2018,6 +2174,11 @@ impl WindowsEnvironment {
     /// too. Anything else — `EXCEPTION_CONTINUE_SEARCH`, or a value that is
     /// neither — is the next handler's turn, as `RtlCallVectoredHandlers`
     /// treats it. `None` when every handler declined.
+    ///
+    /// The list is read as it is when each handler returns, as the host
+    /// reads it (task H2-C, O-V): a handler a called handler removed is not
+    /// called, one it registered at the tail is, and one it registered at
+    /// the head is not.
     fn run_vectored(
         &mut self,
         engine: &mut GuestEngine,
@@ -2026,8 +2187,12 @@ impl WindowsEnvironment {
         pointers_at: u64,
         context_at: u64,
     ) -> Result<Option<Dispatch>> {
-        let vectored = self.state.exceptions.vectored.clone();
-        for (_, handler) in vectored {
+        // A cursor over the live list, not a copy of it: the host's own
+        // answer (O-V, see `VectoredList`), and O(log n) per handler called
+        // where the copy was O(n) per fault.
+        let mut cursor = None;
+        while let Some((at, handler)) = self.state.exceptions.vectored.next_after(cursor) {
+            cursor = Some(at);
             let outcome = self.call_guest(
                 engine,
                 rest,
@@ -3552,7 +3717,10 @@ mod tests {
         let b = state.add_vectored(false, 0x2000);
         let c = state.add_vectored(true, 0x3000);
         assert_eq!(
-            state.vectored.iter().map(|(_, h)| *h).collect::<Vec<_>>(),
+            state
+                .vectored_handlers()
+                .map(|(_, h)| h)
+                .collect::<Vec<_>>(),
             vec![0x3000, 0x1000, 0x2000]
         );
         assert!(state.remove_vectored(b));
@@ -3561,10 +3729,138 @@ mod tests {
             "a handle removed twice is not found the second time"
         );
         assert_eq!(
-            state.vectored.iter().map(|(_, h)| *h).collect::<Vec<_>>(),
+            state
+                .vectored_handlers()
+                .map(|(_, h)| h)
+                .collect::<Vec<_>>(),
             vec![0x3000, 0x1000]
         );
         assert_ne!(a, c);
+    }
+
+    /// The bound every counted operation on the vectored list is held to:
+    /// `c · log2(n) + k` comparisons. A B-tree node is searched linearly, up
+    /// to eleven keys, so `c` is sixteen (eleven, rounded up to leave room
+    /// for a split); `k` covers the lookups a small map makes.
+    fn log_bound(n: usize) -> u64 {
+        16 * u64::from(usize::BITS - n.leading_zeros()) + 16
+    }
+
+    /// The counters of this thread, as `(comparisons, entries read)`.
+    fn work() -> (u64, u64) {
+        ExceptionState::__vectored_work_for_tests()
+    }
+
+    /// C1 (task H2-C): a million registrations at the head, each one's
+    /// counted work held to `c · log2(n) + k`. The `Vec` this replaced moved
+    /// every entry for each of them. Two more guards: the counters must see
+    /// every add (a list that stops going through [`Seq`] is not the design,
+    /// and counts nothing), and the whole run has a deadline that fails
+    /// rather than waits — a quadratic list does not finish a million head
+    /// inserts in any time a test can spend.
+    #[test]
+    fn a_million_registrations_at_the_head_each_cost_logarithmic_work() {
+        const ADDS: usize = 1_000_000;
+        const DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
+        let started = std::time::Instant::now();
+        let mut state = ExceptionState::default();
+        let mut worst = (0u64, 0usize);
+        for n in 0..ADDS {
+            let (before, _) = work();
+            state.add_vectored(true, 0x1000 + n as u64);
+            let (after, _) = work();
+            let spent = after - before;
+            if n > 0 {
+                assert!(
+                    spent >= 1,
+                    "registration {n} at the head compared no positions: the list no longer goes through Seq, so this test measures nothing"
+                );
+            }
+            assert!(
+                spent <= log_bound(n + 1),
+                "registration {n} at the head cost {spent} comparisons, above {} = 16*log2(n)+16: a head insert is no longer logarithmic",
+                log_bound(n + 1)
+            );
+            if spent > worst.0 {
+                worst = (spent, n);
+            }
+            if n % 4096 == 0 {
+                assert!(
+                    started.elapsed() < DEADLINE,
+                    "{n} registrations at the head took {:.1} s, past the {} s deadline: a head insert is no longer logarithmic",
+                    started.elapsed().as_secs_f64(),
+                    DEADLINE.as_secs()
+                );
+            }
+        }
+        assert_eq!(state.vectored_len(), ADDS);
+        eprintln!(
+            "C1: {ADDS} head registrations in {:.2} s, the most any one cost is {} comparisons (at n = {})",
+            started.elapsed().as_secs_f64(),
+            worst.0,
+            worst.1
+        );
+        // The head is the last one registered.
+        let (_, first) = state.vectored.next_after(None).expect("a handler");
+        assert_eq!(first, 0x1000 + ADDS as u64 - 1);
+    }
+
+    /// C2 (task H2-C): removal by handle is counted logarithmic too, from a
+    /// list of 2^17 entries mixed at both ends, removing from the middle.
+    #[test]
+    fn removing_a_handler_by_handle_costs_logarithmic_work() {
+        const N: usize = 1 << 17;
+        let mut state = ExceptionState::default();
+        let handles: Vec<u64> = (0..N)
+            .map(|i| state.add_vectored(i % 2 == 0, 0x1000 + i as u64))
+            .collect();
+        for (i, &handle) in handles.iter().enumerate().skip(N / 3).step_by(7) {
+            let (before, read_before) = work();
+            assert!(state.remove_vectored(handle));
+            let (after, read_after) = work();
+            let live = N - (i - N / 3) / 7;
+            assert!(
+                after - before <= log_bound(live),
+                "removing handle {handle:#x} cost {} comparisons, above {}",
+                after - before,
+                log_bound(live)
+            );
+            assert!(
+                after > before,
+                "a removal compared no positions: the list no longer goes through Seq"
+            );
+            assert_eq!(read_after, read_before, "a removal copies no entry out");
+        }
+    }
+
+    /// The cursor's rule, which is the host's (O-V): a handler removed after
+    /// the cursor is skipped, one added at the tail is reached, one added at
+    /// the head is not.
+    #[test]
+    fn a_dispatch_reads_the_list_as_it_is_now() {
+        let mut state = ExceptionState::default();
+        let _a = state.add_vectored(false, 0xA);
+        let b = state.add_vectored(false, 0xB);
+        let _c = state.add_vectored(false, 0xC);
+        let (at_a, first) = state.vectored.next_after(None).unwrap();
+        assert_eq!(first, 0xA);
+        assert!(state.remove_vectored(b));
+        state.add_vectored(false, 0xD);
+        state.add_vectored(true, 0xE);
+        let mut called = Vec::new();
+        let mut cursor = Some(at_a);
+        while let Some((at, handler)) = state.vectored.next_after(cursor) {
+            called.push(handler);
+            cursor = Some(at);
+        }
+        assert_eq!(called, vec![0xC, 0xD]);
+        assert_eq!(
+            state
+                .vectored_handlers()
+                .map(|(_, h)| h)
+                .collect::<Vec<_>>(),
+            vec![0xE, 0xA, 0xC, 0xD]
+        );
     }
 
     /// The sentinels are distinct per depth and from the executor's own, and

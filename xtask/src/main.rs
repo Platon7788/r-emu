@@ -430,6 +430,13 @@ const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // unset elsewhere every comparison would skip and the gate would still
     // be green.
     ("RDEX_REQUIRE_PE_IMPORTS_MEMORY_ORACLE", "1"),
+    // `rdex/tests/guest_limits_host_oracle.rs`'s gate — wave 6, task H2-CD
+    // (guest resource budgets). Its references are this host's own
+    // vectored-handler list under a dispatch, its process handle table
+    // filled to the limit, and its ETW registration pool, each measured in a
+    // child process of the test binary. Windows x86-64 only; unset elsewhere
+    // every host probe would skip and the gate would still be green.
+    ("RDEX_REQUIRE_GUEST_LIMITS_ORACLE", "1"),
     ("REMU64_REQUIRE_MODE32", "1"),
     ("REMU64_REQUIRE_SSE42", "1"),
     ("REMU64_REQUIRE_AVX512F", "1"),

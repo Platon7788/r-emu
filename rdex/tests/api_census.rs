@@ -1286,6 +1286,13 @@ fn every_strict_gate_reads_its_own_variable_name() {
     // `parsed_image_host_oracle.rs`), the gate of the seed and pointer-table
     // readers over one parsed-image context held to the old readers' seeds,
     // tables, diagnostics and errors over this host's System32 images.
+    // **Thirty-four since wave 6 task H2-CD (2026-09-24, rebased onto R1;
+    // measured 33 on its own tree over 32, and 34 on the union):**
+    // `RDEX_REQUIRE_GUEST_LIMITS_ORACLE` (a `const` in
+    // `guest_limits_host_oracle.rs`), the gate of the guest limits held to
+    // this host in child processes: the vectored-handler list under a
+    // dispatch, the process handle table filled to its limit and the ETW
+    // registration pool.
     let mut summary: Vec<String> = found
         .iter()
         .map(|(name, files)| {
@@ -1302,8 +1309,8 @@ fn every_strict_gate_reads_its_own_variable_name() {
     ));
     assert_eq!(
         found.len(),
-        33,
-        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 33. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
+        34,
+        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 34. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
 {}",
         found.len(),
         summary.join("\n")

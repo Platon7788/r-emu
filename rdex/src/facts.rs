@@ -105,8 +105,8 @@
 /// what each version changed.
 ///
 /// To hear about every such change at one line of your build:
-/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 4);`.
-pub const FACTS_VERSION: u32 = 4;
+/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 5);`.
+pub const FACTS_VERSION: u32 = 5;
 
 // ── PE image: loading a file, the headers of a mapped one ──────────────────
 pub use crate::limits::MAX_IMAGE_SIZE;
