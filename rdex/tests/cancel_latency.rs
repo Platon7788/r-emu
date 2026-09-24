@@ -275,6 +275,18 @@ fn unchanged_and_never_partial(door: &Door) {
             "{name}: a probe saying true from ask {from} of {asks} answered {answer:?} — a cancelled call returns Cancelled, never a result built in part and never another refusal"
         );
     }
+    // Sticky: a probe that says `true` once, at ask `at`, and `false` ever
+    // after still cancels the call — the first `true` is the answer.
+    for at in [1, asks.div_ceil(2)] {
+        let count = AtomicUsize::new(0);
+        let once: CancelProbe = Arc::new(move || count.fetch_add(1, Ordering::SeqCst) + 1 == at);
+        let answer = (door.with)(Some(once));
+        assert_eq!(
+            answer,
+            Outcome::Cancelled,
+            "{name}: a probe that said true once, at ask {at} of {asks}, and false after it answered {answer:?} — the first true must cancel the call"
+        );
+    }
     // The token set while the last ask is answered `false`: the work that
     // remains is the door's tail, after its last checkpoint, and a cancel
     // that fires there is not an error.
@@ -294,7 +306,7 @@ fn unchanged_and_never_partial(door: &Door) {
         "{name}: the token set during the last of {asks} asks — after the door's last piece of work was checked — turned a finished call into another answer"
     );
     eprintln!(
-        "{name}: unchanged, cancelled at asks 1, {}, {asks} of {asks}",
+        "{name}: unchanged; cancelled from asks 1, {0}, {asks} of {asks} and by a single true at 1 and {0}",
         asks.div_ceil(2)
     );
 }
@@ -1307,7 +1319,10 @@ fn a_never_cancelling_probe_costs_under_one_percent() {
     let Some(input) = inputs().iter().find(|input| input.name == "mshtml.dll") else {
         return;
     };
-    const ROUNDS: usize = 9;
+    // Fifteen, not nine: in one of two full-suite runs nine rounds each
+    // left 1.6 % between the fastest of the two on a host that was not idle,
+    // where run alone the same build measured 0.02 to 0.17 % (task R8).
+    const ROUNDS: usize = 15;
     let flag = Arc::new(AtomicBool::new(false));
     let options = FunctionMapOptions::new().with_cancel(probe_from_flag(flag));
     let parsed = ParsedImage::new(&input.image);
