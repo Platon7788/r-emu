@@ -1276,7 +1276,10 @@ fn check_facts_record(workspace: &Path) -> Result<String, String> {
 /// the deliberate `git update-ref refs/facts/published <commit>`, never
 /// the gate's). `Err` only when git itself fails: a green run whose
 /// publication was not recorded must not look like one that was.
-fn advance_facts_marker(workspace: &Path, head_at_start: Option<&str>) -> Result<String, String> {
+fn advance_facts_marker(
+    workspace: &Path,
+    head_at_start: Option<&str>,
+) -> Result<MarkerOutcome, String> {
     let git = |args: &[&str]| {
         Command::new("git")
             .arg("-C")
@@ -1287,7 +1290,13 @@ fn advance_facts_marker(workspace: &Path, head_at_start: Option<&str>) -> Result
     };
     let text =
         |output: &std::process::Output| String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let not_moved = |why: String| Ok(format!("{FACTS_MARKER_REF}: not moved, {why}"));
+    let not_moved = |brief: String, why: String| {
+        Ok(MarkerOutcome {
+            line: format!("{FACTS_MARKER_REF}: not moved, {why}"),
+            brief: format!("facts marker not moved: {brief}"),
+        })
+    };
+    let short = |commit: &str| commit[..commit.len().min(12)].to_string();
 
     let branch = git(&["symbolic-ref", "-q", "HEAD"])?;
     let branch = if branch.status.success() {
@@ -1296,9 +1305,10 @@ fn advance_facts_marker(workspace: &Path, head_at_start: Option<&str>) -> Result
         "a detached HEAD".to_string()
     };
     if branch != "refs/heads/main" {
-        return not_moved(format!(
-            "HEAD is {branch}, not refs/heads/main: only a green gate on main publishes"
-        ));
+        return not_moved(
+            format!("HEAD is {branch}, not main"),
+            format!("HEAD is {branch}, not refs/heads/main: only a green gate on main publishes"),
+        );
     }
     let head = git(&["rev-parse", "--verify", "HEAD^{commit}"])?;
     if !head.status.success() {
@@ -1311,12 +1321,16 @@ fn advance_facts_marker(workspace: &Path, head_at_start: Option<&str>) -> Result
     match head_at_start {
         Some(start) if start == head => {}
         Some(start) => {
-            return not_moved(format!(
-                "HEAD moved during the run ({start} at the start, {head} now), so the commit now on main is not the one gated"
-            ));
+            return not_moved(
+                "HEAD moved during the run".to_string(),
+                format!(
+                    "HEAD moved during the run ({start} at the start, {head} now), so the commit now on main is not the one gated"
+                ),
+            );
         }
         None => {
             return not_moved(
+                "HEAD was not read before the first step".to_string(),
                 "HEAD could not be read before the first step, so which commit was gated is unknown".to_string(),
             );
         }
@@ -1329,9 +1343,12 @@ fn advance_facts_marker(workspace: &Path, head_at_start: Option<&str>) -> Result
         ));
     }
     if !text(&dirty).is_empty() {
-        return not_moved(format!(
-            "tracked files differ from {head}: the gate measured the working tree, not that commit. Commit, re-run the gate"
-        ));
+        return not_moved(
+            "tracked files differ from HEAD".to_string(),
+            format!(
+                "tracked files differ from {head}: the gate measured the working tree, not that commit. Commit, re-run the gate"
+            ),
+        );
     }
     let marker = git(&[
         "rev-parse",
@@ -1342,15 +1359,26 @@ fn advance_facts_marker(workspace: &Path, head_at_start: Option<&str>) -> Result
     let old = if marker.status.success() {
         let old = text(&marker);
         if old == head {
-            return Ok(format!("{FACTS_MARKER_REF}: already at {head}"));
+            return Ok(MarkerOutcome {
+                line: format!("{FACTS_MARKER_REF}: already at {head}"),
+                brief: format!("facts marker already at {}", short(&head)),
+            });
         }
         let forward = git(&["merge-base", "--is-ancestor", &old, &head])?;
         match forward.status.code() {
             Some(0) => {}
             Some(1) => {
-                return not_moved(format!(
-                    "it is at {old}, which is not an ancestor of {head}: it only moves forward. If main was rewritten on purpose, move it deliberately: `git update-ref {FACTS_MARKER_REF} <commit>`"
-                ));
+                // The stranded marker: main was reset or rewritten behind it.
+                // Named in the pass line itself, not only on a line above it.
+                return not_moved(
+                    format!(
+                        "stranded at {}, not an ancestor of HEAD (`git update-ref {FACTS_MARKER_REF} <commit>`)",
+                        short(&old)
+                    ),
+                    format!(
+                        "it is at {old}, which is not an ancestor of {head}: it only moves forward. If main was rewritten on purpose, move it deliberately: `git update-ref {FACTS_MARKER_REF} <commit>`"
+                    ),
+                );
             }
             _ => {
                 return Err(format!(
@@ -1379,10 +1407,46 @@ fn advance_facts_marker(workspace: &Path, head_at_start: Option<&str>) -> Result
         ));
     }
     Ok(if old.bytes().all(|b| b == b'0') {
-        format!("{FACTS_MARKER_REF}: created at {head} (published by this green gate on main)")
+        MarkerOutcome {
+            line: format!(
+                "{FACTS_MARKER_REF}: created at {head} (published by this green gate on main)"
+            ),
+            brief: format!("facts marker created at {}", short(&head)),
+        }
     } else {
-        format!("{FACTS_MARKER_REF}: moved {old} -> {head} (published by this green gate on main)")
+        MarkerOutcome {
+            line: format!(
+                "{FACTS_MARKER_REF}: moved {old} -> {head} (published by this green gate on main)"
+            ),
+            brief: format!("facts marker moved to {}", short(&head)),
+        }
     })
+}
+
+/// What [`advance_facts_marker`] did (R11 fix round 5): `line`, the full
+/// account printed above the pass line, and `brief`, the clause the pass
+/// line itself ends with, so a marker left behind (stranded by a reset of
+/// `main`, or not moved for any other reason) shows in the one line people
+/// read rather than only on the line above it.
+#[derive(Debug)]
+struct MarkerOutcome {
+    line: String,
+    brief: String,
+}
+
+/// The gate's pass line when every step passed and the tree is unchanged
+/// across the run, ending with what the facts marker did.
+fn gate_pass_line(
+    total: usize,
+    elapsed: f64,
+    hash: u64,
+    counted: &str,
+    marker: &MarkerOutcome,
+) -> String {
+    format!(
+        "gate: all {total} steps passed in {elapsed:.1}s (tree {hash:016x}, {counted}, unchanged across the run), {}",
+        marker.brief
+    )
 }
 
 /// How `coverage` invokes the measurement binary.
@@ -4933,7 +4997,7 @@ fn run_gate() -> ExitCode {
             // Every step passed and the tree is the one they ran on: the one
             // place the facts marker may move (R11 fix round 4).
             let marker = match advance_facts_marker(&workspace, head_at_start.as_deref()) {
-                Ok(line) => line,
+                Ok(outcome) => outcome,
                 Err(why) => {
                     return fail(
                         "facts marker",
@@ -4944,10 +5008,10 @@ fn run_gate() -> ExitCode {
                     );
                 }
             };
-            eprintln!("{marker}");
+            eprintln!("{}", marker.line);
             eprintln!(
-                "\ngate: all {total} steps passed in {elapsed:.1}s \
-                 (tree {hash:016x}, {counted}, unchanged across the run)"
+                "\n{}",
+                gate_pass_line(total, elapsed, hash, &counted, &marker)
             );
         }
         (Some(was), Ok(now)) => {
@@ -5324,8 +5388,23 @@ mod tests {
     /// the marker to `HEAD` (`advance_facts_marker` with the `HEAD` read at
     /// the start).
     fn green_gate(repo: &ScratchRepo) -> String {
+        green_gate_outcome(repo).line
+    }
+
+    fn green_gate_outcome(repo: &ScratchRepo) -> MarkerOutcome {
         let head = repo.git(&["rev-parse", "HEAD"]);
         advance_facts_marker(&repo.path, Some(&head)).expect("git works in the scratch repo")
+    }
+
+    /// The pass line a green gate in `repo` prints, with fixed timings.
+    fn green_gate_pass_line(repo: &ScratchRepo) -> String {
+        gate_pass_line(
+            6,
+            1.0,
+            0xabc,
+            "1 .rs + 1 data files",
+            &green_gate_outcome(repo),
+        )
     }
 
     fn marker(repo: &ScratchRepo) -> String {
@@ -5554,12 +5633,12 @@ mod tests {
         // HEAD, is not the commit that was gated.
         repo.git(&["checkout", "-q", "main"]);
         repo.git(&["merge", "-q", "--ff-only", "task"]);
-        let moved_mid_run = advance_facts_marker(&repo.path, Some(&base)).unwrap();
+        let moved_mid_run = advance_facts_marker(&repo.path, Some(&base)).unwrap().line;
         assert!(
             moved_mid_run.contains("HEAD moved during the run"),
             "{moved_mid_run}"
         );
-        let unread = advance_facts_marker(&repo.path, None).unwrap();
+        let unread = advance_facts_marker(&repo.path, None).unwrap().line;
         assert!(unread.contains("not moved"), "{unread}");
         repo.write("a.txt", "dirty");
         let dirty = green_gate(&repo);
@@ -5593,6 +5672,45 @@ mod tests {
         assert!(
             after_override.contains(&format!("moved {base} -> ")),
             "{after_override}"
+        );
+    }
+
+    /// R11 fix round 5: the pass line itself ends with what the facts marker
+    /// did, so a marker stranded behind a reset of `main` is in the one line
+    /// people read, not only on the stderr line above it.
+    #[test]
+    fn the_gate_pass_line_ends_with_the_facts_marker_state() {
+        let repo = ScratchRepo::new("rdex-facts-pass-line");
+        repo.write("a.txt", "a");
+        let base = repo.commit("base");
+        let prefix = "gate: all 6 steps passed in 1.0s (tree 0000000000000abc, 1 .rs + 1 data files, unchanged across the run), ";
+        assert_eq!(
+            green_gate_pass_line(&repo),
+            format!("{prefix}facts marker created at {}", &base[..12])
+        );
+        assert_eq!(
+            green_gate_pass_line(&repo),
+            format!("{prefix}facts marker already at {}", &base[..12])
+        );
+        repo.write("a.txt", "b");
+        let next = repo.commit("next");
+        assert_eq!(
+            green_gate_pass_line(&repo),
+            format!("{prefix}facts marker moved to {}", &next[..12])
+        );
+        // main reset behind the marker: stranded, and the pass line says so.
+        repo.git(&["reset", "-q", "--hard", &base]);
+        assert_eq!(
+            green_gate_pass_line(&repo),
+            format!(
+                "{prefix}facts marker not moved: stranded at {}, not an ancestor of HEAD (`git update-ref refs/facts/published <commit>`)",
+                &next[..12]
+            )
+        );
+        repo.git(&["checkout", "-q", "-b", "task"]);
+        assert_eq!(
+            green_gate_pass_line(&repo),
+            format!("{prefix}facts marker not moved: HEAD is refs/heads/task, not main")
         );
     }
 
