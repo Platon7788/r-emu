@@ -1196,10 +1196,15 @@ fn check_facts_record(workspace: &Path) -> Result<String, String> {
         present += 1;
         let base = git(&["merge-base", "HEAD", reference])?;
         if !base.status.success() {
-            return Err(format!(
-                "git merge-base HEAD {reference} failed: {}",
-                String::from_utf8_lossy(&base.stderr).trim()
-            ));
+            // Exit 1 with nothing on stderr is git's "no common ancestor".
+            let stderr = String::from_utf8_lossy(&base.stderr).trim().to_string();
+            return Err(if stderr.is_empty() {
+                format!(
+                    "{FACTS_RECORD_FILE}: HEAD has no common ancestor with {reference}, so the record it inherited cannot be found: a shallow clone? `git fetch --unshallow`, then re-run."
+                )
+            } else {
+                format!("git merge-base HEAD {reference} failed: {stderr}")
+            });
         }
         let base = String::from_utf8_lossy(&base.stdout).trim().to_string();
         let short = &base[..base.len().min(SEMVER_BASELINE_ABBREV)];
@@ -1224,7 +1229,141 @@ fn check_facts_record(workspace: &Path) -> Result<String, String> {
             "{FACTS_RECORD_FILE}: neither origin/main nor main exists in this clone, so there is no published record to hold it to and nothing was measured. Fetch or create main (`git fetch origin main:main`) and re-run."
         ));
     }
+    let held = copies_the_published_refs_held(workspace)?;
+    for (label, text) in &held {
+        facts_record_extends(text, &tree, label)?;
+    }
+    compared.push(format!(
+        "{} distinct cop{} held by main or origin/main (reflog) extended",
+        held.len(),
+        if held.len() == 1 { "y" } else { "ies" }
+    ));
     Ok(format!("{FACTS_RECORD_FILE}: {}", compared.join(", ")))
+}
+
+/// Every distinct copy of [`FACTS_RECORD_FILE`] that `main` or
+/// `origin/main` has **held** — their reflogs — at a commit that is an
+/// ancestor of `HEAD` (R11 fix round 3).
+///
+/// Why the reflog. On `main` the merge base with `main` is `HEAD`, so the
+/// merge-base leg sees only an uncommitted edit, and `origin/main` has no
+/// record until the owner pushes: an edit **committed** on local `main`,
+/// where VectRE's path dependency reads, passed both. A walk of every
+/// commit since `origin/main` that touched the file would catch it, and
+/// would also red a task whose fix rounds rewrote its own record before
+/// it reached `main` — this project merges by fast-forward, so those
+/// commits land on `main`'s history although `main` never held them, and
+/// the walk would red `main` itself until the next push (measured on R11's
+/// own branch: two of its three record commits edit version 1). What was
+/// published is what `main` pointed at, and that is exactly the reflog.
+///
+/// Limits, stated: a reflog is local and expires (`gc.reflogExpire`, 90
+/// days by default), so a fresh clone has only the tips, which the
+/// merge-base legs already cover; and a copy whose commit is no longer an
+/// ancestor of `HEAD` (a rewrite of `main`'s own history) is not compared,
+/// the same blind spot a commit walk has.
+fn copies_the_published_refs_held(workspace: &Path) -> Result<Vec<(String, String)>, String> {
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .arg("-C")
+            .arg(workspace)
+            .args(args)
+            .output()
+            .map_err(|error| format!("git could not be run: {error}"))
+    };
+    let ancestors = git(&["rev-list", "HEAD"])?;
+    if !ancestors.status.success() {
+        return Err(format!(
+            "git rev-list HEAD failed: {}",
+            String::from_utf8_lossy(&ancestors.stderr).trim()
+        ));
+    }
+    let ancestors: std::collections::HashSet<String> = String::from_utf8_lossy(&ancestors.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let mut seen_commits = std::collections::HashSet::new();
+    let mut held: Vec<(&str, String)> = Vec::new();
+    for (name, refname) in [
+        ("main", "refs/heads/main"),
+        ("origin/main", "refs/remotes/origin/main"),
+    ] {
+        // No reflog (a fresh clone, logging off) is not an error: the tips
+        // are the merge-base legs' to compare.
+        let log = git(&["reflog", "show", "--format=%H", refname])?;
+        if !log.status.success() {
+            continue;
+        }
+        for commit in String::from_utf8_lossy(&log.stdout).lines() {
+            if ancestors.contains(commit) && seen_commits.insert(commit.to_string()) {
+                held.push((name, commit.to_string()));
+            }
+        }
+    }
+    // One `cat-file --batch-check` for every commit rather than a
+    // `rev-parse` each: this project's `main` reflog holds ~300 entries, and
+    // one process per entry measured 12 s on Windows (2026-09-24).
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(workspace)
+        .args(["cat-file", "--batch-check=%(objectname) %(objecttype)"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("git could not be run: {error}"))?;
+    let specs: String = held
+        .iter()
+        .map(|(_, commit)| format!("{commit}:{FACTS_RECORD_FILE}\n"))
+        .collect();
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    let writer = thread::spawn(move || stdin.write_all(specs.as_bytes()));
+    let output = child
+        .wait_with_output()
+        .map_err(|error| format!("git cat-file --batch-check: {error}"))?;
+    writer
+        .join()
+        .expect("the writer thread does not panic")
+        .map_err(|error| format!("git cat-file --batch-check: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git cat-file --batch-check failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let answers = String::from_utf8_lossy(&output.stdout).into_owned();
+    let answers: Vec<&str> = answers.lines().collect();
+    if answers.len() != held.len() {
+        return Err(format!(
+            "git cat-file --batch-check answered {} of {} lookups of {FACTS_RECORD_FILE}",
+            answers.len(),
+            held.len()
+        ));
+    }
+    let mut seen_blobs = std::collections::HashSet::new();
+    let mut copies = Vec::new();
+    for ((name, commit), answer) in held.iter().zip(answers) {
+        // `<oid> blob`, or `<spec> missing` where the commit has no record.
+        let Some(blob) = answer.strip_suffix(" blob") else {
+            continue;
+        };
+        if !seen_blobs.insert(blob.to_string()) {
+            continue;
+        }
+        let shown = git(&["cat-file", "blob", blob])?;
+        if !shown.status.success() {
+            return Err(format!(
+                "git cat-file blob {blob} ({commit}:{FACTS_RECORD_FILE}) failed: {}",
+                String::from_utf8_lossy(&shown.stderr).trim()
+            ));
+        }
+        let short = &commit[..commit.len().min(SEMVER_BASELINE_ABBREV)];
+        copies.push((
+            format!("{name}@{short} (a commit {name} held, per its reflog)"),
+            String::from_utf8_lossy(&shown.stdout).into_owned(),
+        ));
+    }
+    Ok(copies)
 }
 
 /// How `coverage` invokes the measurement binary.
@@ -2631,6 +2770,12 @@ struct HostFacts {
     /// The roots `missing_pdbs` was looked for in: `RDEX_SYMBOL_STORE`'s,
     /// else the `DEFAULT_ROOTS` of the same file.
     symbol_roots: Vec<String>,
+    /// `origin/main` or `main` resolves in this clone (R11 fix round 3). The
+    /// `api` step holds `rdex/facts.recorded` to the copy the branch
+    /// inherited from them and to every copy `main` held; with neither there
+    /// is nothing to compare with, and a guard that measured nothing must be
+    /// a refusal here, not a pass or a red at step 6.
+    published_ref: bool,
 }
 
 impl HostFacts {
@@ -2652,6 +2797,7 @@ impl HostFacts {
             unreadable_pdb_keys: check.unreadable,
             verified_pdbs: check.verified,
             symbol_roots,
+            published_ref: published_ref_present(&workspace_root()),
         }
     }
 }
@@ -2860,6 +3006,20 @@ fn check_gate_pdbs(roots: &[String]) -> StoreCheck {
     check
 }
 
+/// Whether any of [`FACTS_PUBLISHED_REFS`] resolves to a commit in the
+/// clone at `workspace` — [`HostFacts::published_ref`].
+fn published_ref_present(workspace: &Path) -> bool {
+    FACTS_PUBLISHED_REFS.iter().any(|reference| {
+        Command::new("git")
+            .arg("-C")
+            .arg(workspace)
+            .args(["rev-parse", "--verify", "--quiet"])
+            .arg(format!("{reference}^{{commit}}"))
+            .output()
+            .is_ok_and(|output| output.status.success())
+    })
+}
+
 /// `pefile.__version__` through the first Python that imports it —
 /// `python`, `python3`, `py -3`, the same list the oracle tries — or `None`.
 fn pefile_version() -> Option<String> {
@@ -2980,6 +3140,11 @@ fn preflight(facts: HostFacts) -> Result<(), String> {
     );
     if !facts.unreadable_pdb_keys.is_empty() {
         missing.push(&unreadable_line);
+    }
+    if !facts.published_ref {
+        missing.push(
+            "  - neither origin/main nor main: the api step holds rdex/facts.recorded (rdex::facts' version history) to the copy this branch inherited from them and to every copy main has held, so without either it would compare with nothing. Fetch or create main (`git fetch origin main:main`); this check does not skip",
+        );
     }
     if missing.is_empty() {
         return Ok(());
@@ -4822,6 +4987,7 @@ mod tests {
         unreadable_pdb_keys: Vec::new(),
         verified_pdbs: 0,
         symbol_roots: Vec::new(),
+        published_ref: true,
     };
 
     #[test]
@@ -5163,6 +5329,58 @@ mod tests {
         );
     }
 
+    /// R11 fix round 3: an edit of a published block **committed on local
+    /// `main`** — where VectRE's path dependency reads — and gated there.
+    /// On `main` the merge base with `main` is `HEAD`, so the merge-base leg
+    /// sees only uncommitted edits, and `origin/main` has no record until the
+    /// owner pushes: both legs are green. What `main` published is in its
+    /// reflog, and the record must extend every copy `main` held.
+    ///
+    /// The second half is the case that decided the reflog rather than a
+    /// walk of every commit since `origin/main`: a task branch whose record
+    /// was rewritten in its own fix rounds, **before** it reached `main`,
+    /// then fast-forwarded into `main` (how this project merges). Its
+    /// intermediate copies were never on `main`, so nobody pinned them, and
+    /// the check must stay green there — a commit walk would red it forever.
+    #[test]
+    fn an_edit_committed_on_local_main_is_red_and_a_fix_round_before_the_merge_is_not() {
+        let v1 = "version 1 additive 2026-09-24\nbaseline: 1111\n+ a::Alpha\n";
+        let repo = ScratchRepo::new("rdex-facts-on-main");
+        repo.write("a.txt", "a");
+        repo.commit("base");
+        repo.write(FACTS_RECORD_FILE, v1);
+        repo.commit("publish the record on main");
+        repo.write(FACTS_RECORD_FILE, &v1.replace("a::Alpha", "a::Gamma"));
+        repo.commit("a later task edits version 1 in place, on main");
+        let red = check_facts_record(&repo.path)
+            .expect_err("an edit of a block main already held, committed on main, is red");
+        assert!(red.contains("line 3") && red.contains("reflog"), "{red}");
+        // A history with no common ancestor (an orphan branch here; a
+        // shallow clone in the field) is named, not an empty `failed:`.
+        repo.git(&["checkout", "-q", "--orphan", "lone"]);
+        repo.commit("an unrelated root");
+        let lone = check_facts_record(&repo.path).expect_err("no merge base, no comparison");
+        assert!(
+            lone.contains("no common ancestor with main") && lone.contains("git fetch --unshallow"),
+            "{lone}"
+        );
+
+        let repo = ScratchRepo::new("rdex-facts-fix-rounds");
+        repo.write("a.txt", "a");
+        repo.commit("base");
+        repo.git(&["checkout", "-q", "-b", "task"]);
+        repo.write(FACTS_RECORD_FILE, v1);
+        repo.commit("the task creates the record");
+        repo.write(FACTS_RECORD_FILE, &v1.replace("a::Alpha", "a::Gamma"));
+        repo.commit("its fix round rewrites version 1 before the merge");
+        repo.git(&["checkout", "-q", "main"]);
+        repo.git(&["merge", "-q", "--ff-only", "task"]);
+        let merged = check_facts_record(&repo.path).expect(
+            "a record rewritten before it ever reached main is not an edit of a published block",
+        );
+        assert!(merged.contains("main: extended"), "{merged}");
+    }
+
     /// R11 fix round 2: an edit of the baseline file that leaves the hash it
     /// names alone (a comment, say) is not a move, `breaking:` line or not.
     #[test]
@@ -5344,6 +5562,7 @@ mod tests {
             unreadable_pdb_keys: vec!["C:/nowhere.dll: cannot be read".to_string()],
             verified_pdbs: 0,
             symbol_roots: Vec::new(),
+            published_ref: false,
         })
         .expect_err("nothing about this host can run the oracle");
         assert!(err.contains("the symbol store lacks"), "{err}");
@@ -5354,6 +5573,25 @@ mod tests {
         assert!(err.contains("no compatibility mode"), "{err}");
         assert!(err.contains("no cargo-semver-checks"), "{err}");
         assert!(err.contains("no pefile"), "{err}");
+        assert!(err.contains("neither origin/main nor main"), "{err}");
+    }
+
+    /// R11 fix round 3: a clone with neither `origin/main` nor `main` is
+    /// refused at `[1/6]`, not at the `api` step twenty minutes in.
+    #[test]
+    fn a_clone_without_main_is_refused_at_preflight() {
+        let err = preflight(HostFacts {
+            published_ref: false,
+            ..CAPABLE
+        })
+        .expect_err("nothing to hold rdex/facts.recorded to must not pass the pre-flight");
+        assert!(err.contains("neither origin/main nor main"), "{err}");
+        assert!(err.contains("git fetch origin main:main"), "{err}");
+        assert!(err.contains("does not skip"), "{err}");
+        assert!(
+            published_ref_present(&workspace_root()),
+            "this workspace has main, so the fact detect() records here is true"
+        );
     }
 
     /// Wave 6 task 4 (fix round 1, M2): a host without `pefile` cannot run
@@ -5922,7 +6160,11 @@ mod tests {
     ///    the move;
     /// 4. (R1) a second, undeclared break after the declared move → red,
     ///    "second break after a declared one";
-    /// 5. (R1) that break declared by a second move → green, two movers;
+    /// 5. (R1) that break declared by a second move → green, declared by
+    ///    **one** mover: the move names `first_move`, so the range since the
+    ///    baseline holds only the declaring commit (a real move since R11
+    ///    fix round 2; several movers in one range are covered by the unit
+    ///    tests of `api_reference` and `baseline_moved`);
     /// 6. (M1) a rev the tool cannot check out → "nothing was measured".
     ///
     /// The direction of the first injection matters and was measured the
@@ -6091,7 +6333,8 @@ mod tests {
         );
         eprintln!("undeclared second break, as expected: {second}");
 
-        // 5. R1: the second break declared by a second move: green, two movers.
+        // 5. R1: the second break declared by a second move: green, one mover
+        //    (the range starts at the hash the file now names).
         // To the first move, which predates the second break: a hash the
         // file has not named before, so a real move.
         scratch.move_baseline(&first_move);
@@ -6101,10 +6344,18 @@ mod tests {
             "-am",
             "inject: declare the second break\n\nbreaking: ThunkWidth non-exhaustive — an injection",
         ]);
-        let twice = scratch.api().0.expect("two declared moves are green");
+        let twice = scratch
+            .api()
+            .0
+            .expect("a second break declared by a second move is green");
+        let second_move = scratch.git(&["rev-parse", "HEAD"]);
         assert!(
-            twice.contains("declared") && twice.contains(&first_move[..12]),
-            "{twice}"
+            twice.contains(&format!(
+                "breaks against {}, declared: every commit that moved {SEMVER_BASELINE_FILE} since ({})",
+                &first_move[..12],
+                &second_move[..12]
+            )),
+            "checked against the first move, declared by the one commit since it: {twice}"
         );
         eprintln!("second declared move, as expected: {twice}");
 

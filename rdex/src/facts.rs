@@ -75,7 +75,9 @@
 //! What the files alone cannot show, a block edited in place rather than a
 //! new one appended, the gate's `api` step refuses: the record must extend,
 //! byte for byte, the copy this branch inherited from `origin/main` and from
-//! `main` (the file at the merge base with each).
+//! `main` (the file at the merge base with each), and every copy `main` or
+//! `origin/main` has held (their reflogs), so an edit committed on local
+//! `main` is refused too.
 
 /// The version of this module: it moves by one every time an item is added
 /// to or removed from [`facts`](self), and every time a declared break moves
