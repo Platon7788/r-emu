@@ -2245,8 +2245,9 @@ fn the_x86_map_is_measured_against_the_pdb_and_states_no_extent() {
     // variable that is a failure naming every module it did not compare.
     // Until this floor the leg read zero for five of its six modules on the
     // gate's store and stayed green.
+    let mut unmeasured: Vec<String> = Vec::new();
     if compared < X86_MIN_COMPARED {
-        skip(&format!(
+        unmeasured.push(format!(
             "the x86 leg compared {compared} of the {} SysWOW64 modules with a PDB (X86_MIN_COMPARED is {X86_MIN_COMPARED}); not compared: {}",
             WOW64_MODULES.len(),
             not_compared.join("; ")
@@ -2254,13 +2255,17 @@ fn the_x86_map_is_measured_against_the_pdb_and_states_no_extent() {
     }
     // Task HOS: the zero-cap on what the `__ehhandler$` class could not
     // measure — an image with thunks and no PDB is an image
-    // `EH_THUNK_HANDLERS_CAP` was not held on.
+    // `EH_THUNK_HANDLERS_CAP` was not held on. Reported with the floor, in
+    // one failure, so a store missing PDBs is told both at once.
     if eh_unmeasured.len() > EH_THUNK_UNMEASURED_CAP {
-        skip(&format!(
+        unmeasured.push(format!(
             "{} SysWOW64 image(s) have __ehhandler$ thunks and no PDB to judge them, above EH_THUNK_UNMEASURED_CAP ({EH_THUNK_UNMEASURED_CAP}): {}",
             eh_unmeasured.len(),
             eh_unmeasured.join("; ")
         ));
+    }
+    if !unmeasured.is_empty() {
+        skip(&unmeasured.join("\n"));
     }
     if compared == 0 {
         return;
