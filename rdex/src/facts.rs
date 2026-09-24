@@ -41,9 +41,23 @@
 //!   what the facade is for. The inherent methods of the types here
 //!   (`PeImage`'s, `MinidumpLoader`'s) and the other `ProcessTrait` methods
 //!   are not covered by that sentence.
+//! * **Since version 2 (R7):** the function map as an analysis input —
+//!   [`FunctionMap`] with its content [`FunctionMapFingerprint`], and the
+//!   vocabulary its facts are written in: [`Function`], [`Candidate`],
+//!   [`DataSymbol`], [`DataKind`], [`Evidence`], [`Name`], [`HeaderName`],
+//!   [`NameSource`], [`FunctionCode`], and [`Token`] (inside
+//!   [`Evidence::MethodDef`]). Every one of these enums and structs is
+//!   `#[non_exhaustive]` except the fingerprint (opaque) and [`Token`] (an
+//!   ECMA-335 token is a `u32` by definition). `FunctionMap`'s `==` means
+//!   "the same facts", diagnostics excluded — see its doc.
 //! * **What is not in it:** deeper payloads (the class and vtable ids inside a
 //!   [`TableShape`] or a [`TypeInfo`], the jump-table sites, the unwind
-//!   codes), the emulator and the executor (VectRE does not run guest code
+//!   codes), the map's lookup answer `function_map::Hit` (an exhaustive enum
+//!   that `FunctionMap::lookup` returns: in the facade it would make a third
+//!   kind of hit a break, and `function_containing` / `data_at` answer the
+//!   same question), the managed metadata's own types
+//!   (`clr_metadata::ManagedImage` and the rows under it, behind
+//!   `FunctionMap::managed`), the emulator and the executor (VectRE does not run guest code
 //!   through rdex) and their surface, such as the synthetic PEB
 //!   (`ProcessTrait::synthetic_peb`, a default method VectRE does not call),
 //!   and every reader VectRE does not call. Each stays
@@ -90,8 +104,8 @@
 /// what each version changed.
 ///
 /// To hear about every such change at one line of your build:
-/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 1);`.
-pub const FACTS_VERSION: u32 = 1;
+/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 2);`.
+pub const FACTS_VERSION: u32 = 2;
 
 // ── PE image: loading a file, the headers of a mapped one ──────────────────
 pub use crate::limits::MAX_IMAGE_SIZE;
@@ -130,6 +144,13 @@ pub use crate::pointer_tables::{
     PointerTablesError, PtrTable, TableEnd, TableShape, pointer_tables_with_diagnostics,
 };
 pub use crate::rtti::TypeInfo;
+
+// ── Function map: starts, extents, evidence, names with rank (R7) ──────────
+pub use crate::clr_metadata::Token;
+pub use crate::function_map::{
+    Candidate, DataKind, DataSymbol, Evidence, Function, FunctionCode, FunctionMap,
+    FunctionMapFingerprint, HeaderName, Name, NameSource,
+};
 
 // ── Minidump: the loader, its captured memory (R4), its streams ────────────
 pub use crate::minidump_loader::{ExceptionRecord, MinidumpLoader};

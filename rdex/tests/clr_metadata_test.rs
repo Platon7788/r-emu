@@ -1718,3 +1718,22 @@ fn the_managed_map_says_it_is_the_metadatas_rows_and_nothing_else() {
         "{note}"
     );
 }
+
+/// Task R7: a managed map is the same facts however often it is built, on
+/// whichever thread, and its fingerprint covers the metadata `managed()`
+/// answers.
+#[test]
+fn a_managed_map_is_the_same_facts_every_time_it_is_built() {
+    let Some(small) = built(Variant::SmallX64) else {
+        return;
+    };
+    let bytes = small.bytes().to_vec();
+    let first = FunctionMap::of_file(&bytes).expect("maps");
+    let copy = bytes.clone();
+    let threaded = std::thread::spawn(move || FunctionMap::of_file(&copy).expect("maps"))
+        .join()
+        .expect("no panic");
+    assert!(first.managed().is_some());
+    assert_eq!(first.fingerprint(), threaded.fingerprint());
+    assert_eq!(first, threaded);
+}

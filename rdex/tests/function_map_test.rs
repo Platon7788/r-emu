@@ -1580,3 +1580,63 @@ fn the_note_on_a_table_at_the_old_begin_says_what_the_function_is_named() {
         joined.message
     );
 }
+
+// ===========================================================================
+// Task R7: the map as an analysis input — its fingerprint, recorded, and `==`
+// as "the same facts"
+// ===========================================================================
+
+/// The fingerprints of two fixture maps, hex: the x64 fixture above
+/// (`.pdata` extents and a fragment, exports named and by ordinal, an import
+/// thunk, the entry point, a data export) and the discovery fixture with its
+/// Guard CF table (direct calls, relocated pointers, candidates). A platform,
+/// a Rust version or a hash library that moved either is red here by name.
+/// Re-take them only with a new `DOMAIN` in `function_map/fingerprint.rs`:
+/// consumers store fingerprints.
+const X64_FIXTURE_FINGERPRINT: &str =
+    "c500ceb985fa7059175cec4a7be0ef6d8362cba5689a58a8b89fbb3eb91271d2";
+const DISCOVERY_FIXTURE_FINGERPRINT: &str =
+    "16857995cd1406694ed449ca1fcce01d5865f5853b921b8fc02061d656793372";
+
+#[test]
+fn the_fingerprints_of_the_fixture_maps_are_recorded() {
+    for (what, file, recorded) in [
+        ("x64 fixture", x64_fixture().file, X64_FIXTURE_FINGERPRINT),
+        (
+            "discovery fixture",
+            discovery_fixture(true),
+            DISCOVERY_FIXTURE_FINGERPRINT,
+        ),
+    ] {
+        let image = PeImage::load(&file).unwrap();
+        let map = FunctionMap::of(&image, None);
+        assert_eq!(
+            map.fingerprint().to_string(),
+            recorded,
+            "the {what}'s map has another fingerprint than the one recorded: the facts of the fixture changed (then re-take it, with a new DOMAIN if the encoding moved), or the encoding, SHA-256 or the platform did; {map:#?}"
+        );
+    }
+}
+
+/// The same image read from a file and from guest memory is the same facts:
+/// `of_mapped_memory` prepends the loader's notes about the mapped headers to
+/// the diagnostics, which are carried beside the facts and not compared.
+#[test]
+fn a_map_read_from_memory_is_the_map_of_the_file_whatever_its_diagnostics() {
+    for file in [x64_fixture().file, discovery_fixture(true)] {
+        let image = PeImage::load(&file).unwrap();
+        let mut memory = OwnedMemory::new();
+        image.map_into(&mut memory).expect("the fixture maps");
+        let filed = FunctionMap::of(&image, None);
+        let mapped = FunctionMap::of_mapped_memory(&memory, image.base(), None).unwrap();
+        assert_eq!(filed.functions(), mapped.functions());
+        assert_eq!(filed.fingerprint(), mapped.fingerprint());
+        assert_eq!(filed, mapped);
+        let mut hashes = std::collections::HashSet::new();
+        hashes.insert(std::sync::Arc::new(filed));
+        assert!(
+            hashes.contains(&std::sync::Arc::new(mapped)),
+            "Hash agrees with =="
+        );
+    }
+}

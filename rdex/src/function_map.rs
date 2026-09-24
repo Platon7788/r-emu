@@ -309,6 +309,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
+use std::sync::OnceLock;
 
 use anyhow::Result;
 use object::pe;
@@ -332,6 +333,7 @@ use crate::pe_seeds::{CxxFuncletKind, EntryKind, cxx_seeds, handler_data_seeds};
 use crate::rtti::{ClassId, SlotKind, TypeInfo, VTable};
 
 pub(crate) mod discovery;
+mod fingerprint;
 
 // ===========================================================================
 // The vocabulary
@@ -743,7 +745,30 @@ pub(crate) enum IndexedHit {
 
 /// Every function and data symbol an image's own tables know — see the
 /// module doc.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// # As an analysis input (task R7, VectRE request R7)
+///
+/// `FunctionMap` is `Send + Sync`, and meant to be shared as
+/// `Arc<FunctionMap>`: `Arc<T>`'s `Eq` compares pointers first when `T: Eq`,
+/// and forwards `Hash`, so an `Arc` needs no wrapper to be a salsa input.
+///
+/// **`==` means "the same facts"**: the same `base` and width, and the same
+/// [`functions`](Self::functions), [`candidates`](Self::candidates),
+/// [`data`](Self::data) and [`managed`](Self::managed) metadata, each in the
+/// order this map documents (sorted by start; evidence in the order the
+/// tables were read; aliases in rank order). **Not** compared:
+/// [`diagnostics`](Self::diagnostics), carried beside the facts rather than
+/// in them (the loader's notes are prepended after the build by
+/// [`of_file`](Self::of_file) and [`of_mapped_memory`](Self::of_mapped_memory),
+/// so the same facts read two ways would otherwise differ), and the build's
+/// accounting ([`build_work`](Self::build_work)). The lookup indexes are
+/// built from the facts, so they cannot differ where the facts do not.
+///
+/// `==` compares [`fingerprint`](Self::fingerprint)s first — two maps with
+/// different facts are told apart in one comparison of 32 bytes — and, when
+/// they are equal, the facts themselves, so equality never rests on the
+/// hash. [`Hash`] hashes the fingerprint. Both are consistent with `==`.
+#[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct FunctionMap {
     base: u64,
@@ -769,6 +794,74 @@ pub struct FunctionMap {
     /// The metadata of a managed image ([`FunctionMap::of_managed`]);
     /// `None` for a native one.
     managed: Option<Box<ManagedImage>>,
+    /// [`fingerprint`](Self::fingerprint): set at the end of every build;
+    /// a map read back through `serde` computes it on first use rather than
+    /// trusting a stored one.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    fingerprint: OnceLock<FunctionMapFingerprint>,
+}
+
+/// The content fingerprint of a [`FunctionMap`]'s facts: SHA-256 over a fixed
+/// byte encoding of `base`, the width, every function, candidate and data
+/// symbol, and the managed metadata — never the diagnostics or the build's
+/// accounting ([`FunctionMap`]'s `==` says the same). Stable across runs,
+/// threads, platforms and Rust versions: the encoding is written out field by
+/// field and variant by variant (`function_map/fingerprint.rs`), never
+/// `std::hash::Hash`, and it opens with a string naming its version, so a
+/// change to it is a new version and the recorded fingerprints in rdex's tests
+/// go red until they are re-taken.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct FunctionMapFingerprint([u8; 32]);
+
+impl FunctionMapFingerprint {
+    /// The 32 bytes of the SHA-256 digest.
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for FunctionMapFingerprint {
+    /// Lower-case hex, 64 digits: what `sha256sum` would print.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for byte in self.0 {
+            write!(f, "{byte:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::fmt::Debug for FunctionMapFingerprint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "FunctionMapFingerprint({self})")
+    }
+}
+
+impl PartialEq for FunctionMap {
+    fn eq(&self, other: &Self) -> bool {
+        let same_hash = self.fingerprint() == other.fingerprint();
+        // In a debug build both halves always run and must agree: a
+        // fingerprint that differs where the facts do not, or agrees where
+        // they differ, is an encoding that hashes more or less than
+        // `facts_eq` compares — a bug in one of the two, not a collision.
+        #[cfg(debug_assertions)]
+        {
+            let same_facts = self.facts_eq(other);
+            debug_assert_eq!(
+                same_hash, same_facts,
+                "FunctionMap's fingerprint and its facts disagree: fingerprint.rs and facts_eq list different fields"
+            );
+        }
+        same_hash && self.facts_eq(other)
+    }
+}
+
+impl Eq for FunctionMap {}
+
+impl std::hash::Hash for FunctionMap {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.fingerprint().hash(state);
+    }
 }
 
 // ===========================================================================
@@ -1715,7 +1808,56 @@ impl FunctionMap {
             work: b.work,
             diagnostics: b.diagnostics,
             managed: None,
+            fingerprint: OnceLock::new(),
         }
+        .sealed()
+    }
+
+    /// The map with its fingerprint taken — the last step of every build, so
+    /// the hashing is paid once, where the map is made.
+    fn sealed(self) -> FunctionMap {
+        let _ = self.fingerprint();
+        self
+    }
+
+    /// The content fingerprint of this map's facts — see
+    /// [`FunctionMapFingerprint`] and `==` on [`FunctionMap`]. Taken at the
+    /// end of the build, so this is a copy of 32 bytes; a map deserialised
+    /// through `serde` takes it on its first call.
+    pub fn fingerprint(&self) -> FunctionMapFingerprint {
+        *self
+            .fingerprint
+            .get_or_init(|| fingerprint::fingerprint(self))
+    }
+
+    /// The same facts as `other` — `==` without the fingerprint, field by
+    /// field. Every field is named here, so a new one does not compile until
+    /// someone decides whether it is a fact (and says so in
+    /// `fingerprint.rs` too).
+    fn facts_eq(&self, other: &FunctionMap) -> bool {
+        let FunctionMap {
+            base,
+            is_64_bit,
+            functions,
+            candidates,
+            data,
+            ranges: _,
+            data_segments: _,
+            work: _,
+            diagnostics: _,
+            managed,
+            fingerprint: _,
+        } = self;
+        *base == other.base
+            && *is_64_bit == other.is_64_bit
+            && *functions == other.functions
+            && *candidates == other.candidates
+            && *data == other.data
+            && match (managed, &other.managed) {
+                (None, None) => true,
+                (Some(a), Some(b)) => fingerprint::managed_facts_eq(a, b),
+                _ => false,
+            }
     }
 
     /// The map of `image` with its type recovery run here
@@ -1881,21 +2023,25 @@ impl FunctionMap {
             ),
             diagnostics::MANAGED_FUNCTION_MAP,
         ));
-        Ok(Some(FunctionMap {
-            base,
-            is_64_bit,
-            functions,
-            // A managed map is the metadata's rows: discovery does not run
-            // on it, so there is nothing unproven to offer (wave 6, the
-            // union of tasks 11b and 12).
-            candidates: Vec::new(),
-            data: Vec::new(),
-            ranges,
-            data_segments: Vec::new(),
-            work,
-            diagnostics,
-            managed: Some(Box::new(image)),
-        }))
+        Ok(Some(
+            FunctionMap {
+                base,
+                is_64_bit,
+                functions,
+                // A managed map is the metadata's rows: discovery does not run
+                // on it, so there is nothing unproven to offer (wave 6, the
+                // union of tasks 11b and 12).
+                candidates: Vec::new(),
+                data: Vec::new(),
+                ranges,
+                data_segments: Vec::new(),
+                work,
+                diagnostics,
+                managed: Some(Box::new(image)),
+                fingerprint: OnceLock::new(),
+            }
+            .sealed(),
+        ))
     }
 
     /// The metadata of a managed image, when this map is one
@@ -3448,5 +3594,669 @@ mod tests {
             "{}",
             map.diagnostics()
         );
+    }
+}
+
+/// Task R7: `==`, the fingerprint and their agreement, on a map built by hand
+/// so that every variant of every type the fingerprint encodes is in it.
+#[cfg(test)]
+mod facts_tests {
+    use super::*;
+    use crate::clr_metadata::{
+        AssemblyVersion, ClrStream, ClrTable, HeapBytes, IlBody, IlBodyError, ManagedAssembly,
+        ManagedAssemblyRef, ManagedCustomAttribute, ManagedField, ManagedGenericParam,
+        ManagedMemberRef, ManagedMethod, ManagedModule, ManagedParam, ManagedType, ManagedTypeRef,
+    };
+    use proptest::prelude::*;
+
+    /// The fingerprint of [`every_variant`], hex. Re-take it only with a new
+    /// `fingerprint::DOMAIN`: a different number under the same domain string
+    /// is a fingerprint that moved for maps a consumer has already stored.
+    const EVERY_VARIANT_FINGERPRINT: &str =
+        "3308319e2f75232afc2da7729419072aeb7e37e076d501c0fd8a9896657d6f84";
+
+    fn every_entry_kind() -> Vec<Evidence> {
+        [
+            EntryKind::EntryPoint,
+            EntryKind::DllMain,
+            EntryKind::TlsCallback,
+            EntryKind::GuardCfFunction {
+                flags: 1,
+                xfg_hash: None,
+            },
+            EntryKind::GuardCfFunction {
+                flags: 9,
+                xfg_hash: Some(0x0123_4567_89AB_CDEF),
+            },
+            EntryKind::GuardEhContinuation,
+            EntryKind::GuardAddressTakenIatEntry,
+            EntryKind::GuardLongJumpTarget,
+            EntryKind::SeHandler,
+            EntryKind::Export { ordinal: 3 },
+            EntryKind::ScopeFilter,
+            EntryKind::ScopeHandler,
+            EntryKind::CxxFunclet {
+                kind: CxxFuncletKind::Catch,
+            },
+            EntryKind::CxxFunclet {
+                kind: CxxFuncletKind::UnwindAction,
+            },
+            EntryKind::CxxFunclet {
+                kind: CxxFuncletKind::SeparatedSegment,
+            },
+            EntryKind::ExceptionHandler,
+        ]
+        .into_iter()
+        .map(Evidence::Seed)
+        .collect()
+    }
+
+    fn managed_image() -> ManagedImage {
+        let generic = ManagedGenericParam {
+            token: Token(0x2A00_0001),
+            number: 0,
+            flags: 4,
+            name: "T".to_string(),
+        };
+        let body = IlBody {
+            header_size: 12,
+            code_size: 40,
+            max_stack: 8,
+            local_var_sig: Some(Token(0x1100_0001)),
+            more_sections: true,
+            init_locals: false,
+        };
+        let errors = [
+            IlBodyError::HeaderNotInFile,
+            IlBodyError::NeitherTinyNorFat { first: 0x07 },
+            IlBodyError::FatHeaderNotInFile,
+            IlBodyError::FatHeaderNotTwelveBytes { size: 14 },
+            IlBodyError::LocalSignatureNotStandAloneSig { token: 0x0600_0001 },
+            IlBodyError::CodeNotInFile {
+                header_size: 12,
+                code_size: 99,
+            },
+            IlBodyError::PastVirtualSize {
+                end: 0x3000,
+                virtual_end: 0x2800,
+            },
+        ];
+        let method = |rid: u32, il_body| ManagedMethod {
+            token: Token(0x0600_0000 | rid),
+            rva: Some(0x2050 + rid),
+            impl_flags: 0,
+            flags: 0x86,
+            name: format!("M{rid}"),
+            signature: vec![0x20, 0x00, 0x01],
+            il_body,
+            params: vec![ManagedParam {
+                token: Token(0x0800_0000 | rid),
+                flags: 0,
+                sequence: 1,
+                name: "x".to_string(),
+            }],
+            generic_params: vec![generic.clone()],
+        };
+        let mut methods = vec![method(1, Some(Ok(body))), method(2, None)];
+        for (i, error) in errors.into_iter().enumerate() {
+            methods.push(method(3 + i as u32, Some(Err(error))));
+        }
+        methods[1].rva = None;
+        let version = AssemblyVersion {
+            major: 1,
+            minor: 2,
+            build: 3,
+            revision: 4,
+        };
+        ManagedImage {
+            version: "v4.0.30319".to_string(),
+            root_version: (1, 1),
+            streams: vec![ClrStream {
+                name: "#~".to_string(),
+                offset: 0x6C,
+                size: 0x200,
+            }],
+            uncompressed_tables: false,
+            tables_version: (2, 0),
+            heap_sizes: 1,
+            valid: 0x0000_0009_0000_0047,
+            sorted: 0x0000_1600_3301_FA00,
+            tables: vec![ClrTable {
+                rows: 1,
+                row_size: 10,
+                offset: 0x80,
+            }],
+            heap_bytes: HeapBytes {
+                strings: 0x100,
+                user_strings: 0x10,
+                guid: 0x10,
+                blob: 0x40,
+            },
+            module: ManagedModule {
+                generation: 0,
+                name: "Fixture.dll".to_string(),
+                mvid: Some([7; 16]),
+            },
+            types: vec![ManagedType {
+                token: Token(0x0200_0002),
+                flags: 0x0010_0001,
+                namespace: "Ns".to_string(),
+                name: "Widget".to_string(),
+                full_name: "Ns.Widget".to_string(),
+                extends: Some(Token(0x0100_0001)),
+                enclosing: None,
+                generic_params: vec![generic.clone()],
+                fields: vec![ManagedField {
+                    token: Token(0x0400_0001),
+                    flags: 1,
+                    name: "count".to_string(),
+                    signature: vec![0x06, 0x08],
+                }],
+                methods,
+            }],
+            type_refs: vec![ManagedTypeRef {
+                token: Token(0x0100_0001),
+                resolution_scope: Some(Token(0x2300_0001)),
+                namespace: "System".to_string(),
+                name: "Object".to_string(),
+            }],
+            member_refs: vec![ManagedMemberRef {
+                token: Token(0x0A00_0001),
+                parent: Token(0x0100_0001),
+                name: ".ctor".to_string(),
+                signature: vec![0x20, 0x00, 0x01],
+            }],
+            custom_attributes: vec![ManagedCustomAttribute {
+                token: Token(0x0C00_0001),
+                parent: Token(0x2000_0001),
+                constructor: Token(0x0A00_0001),
+                value: vec![1, 0, 0, 0],
+            }],
+            assembly: Some(ManagedAssembly {
+                hash_algorithm: 0x8004,
+                version,
+                flags: 0,
+                public_key: vec![],
+                name: "Fixture".to_string(),
+                culture: String::new(),
+            }),
+            assembly_refs: vec![ManagedAssemblyRef {
+                token: Token(0x2300_0001),
+                version,
+                flags: 0,
+                public_key_or_token: vec![0xB7, 0x7A],
+                name: "mscorlib".to_string(),
+                culture: String::new(),
+                hash_value: vec![],
+            }],
+            entry_point: Some(Token(0x0600_0001)),
+            native_entry_point: Some(0x2000),
+            diagnostics: Diagnostics::new(),
+        }
+    }
+
+    /// A map holding every variant of `Name`, `HeaderName`, `NameSource`,
+    /// `Evidence`, `EntryKind`, `CxxFuncletKind`, `ImportName`,
+    /// `FunctionCode` and `DataKind`, and a managed image with every
+    /// `IlBodyError` — built by hand, so the recorded fingerprint covers every
+    /// tag `fingerprint.rs` writes.
+    fn every_variant() -> FunctionMap {
+        let mut evidence = vec![
+            Evidence::Pdata {
+                begin: 0x1000,
+                end: 0x1040,
+            },
+            Evidence::Fragment {
+                begin: 0x1100,
+                end: 0x1110,
+            },
+            Evidence::DirectCall { site: 0x1234 },
+            Evidence::DelayLoadStub { iat_rva: 0x3008 },
+            Evidence::RelocatedPointer { site: 0x3100 },
+            Evidence::VtableSlot {
+                vtable: 0x1_8000_3200,
+                class: Some("ns::Widget".to_string()),
+                slot: 2,
+            },
+            Evidence::VtableSlot {
+                vtable: 0x1_8000_3300,
+                class: None,
+                slot: 0,
+            },
+            Evidence::ImportThunk { iat_rva: 0x3000 },
+            Evidence::MethodDef {
+                token: Token(0x0600_0001),
+            },
+        ];
+        evidence.extend(every_entry_kind());
+        let functions = vec![
+            Function {
+                start: 0x1000,
+                extent: Some(0x1000..0x1040),
+                fragments: vec![0x1100..0x1110],
+                name: Name::Exported("Alpha".to_string()),
+                source: NameSource::ExportTable,
+                aliases: vec![
+                    (Name::ExportedOrdinal(7), NameSource::ExportTable),
+                    (
+                        Name::HeaderDerived(HeaderName::DllEntryPoint),
+                        NameSource::EntryPoint,
+                    ),
+                    (
+                        Name::HeaderDerived(HeaderName::Start),
+                        NameSource::EntryPoint,
+                    ),
+                    (Name::TlsCallback { index: 2 }, NameSource::TlsDirectory),
+                ],
+                evidence,
+                code: FunctionCode::Native,
+            },
+            Function {
+                start: 0x2000,
+                extent: None,
+                fragments: Vec::new(),
+                name: Name::ImportThunk {
+                    library: "KERNEL32.dll".to_string(),
+                    name: ImportName::Named("GetTickCount".to_string()),
+                },
+                source: NameSource::ImportDirectory,
+                aliases: vec![
+                    (
+                        Name::ImportThunk {
+                            library: "WS2_32.dll".to_string(),
+                            name: ImportName::Ordinal(115),
+                        },
+                        NameSource::ImportDirectory,
+                    ),
+                    (
+                        Name::VtableSlot {
+                            class: "ns::Widget".to_string(),
+                            for_base: Some("ns::Base".to_string()),
+                            slot: 1,
+                        },
+                        NameSource::Rtti,
+                    ),
+                    (
+                        Name::VtableSlot {
+                            class: "ns::Gadget".to_string(),
+                            for_base: None,
+                            slot: 0,
+                        },
+                        NameSource::Rtti,
+                    ),
+                    (Name::Synthetic, NameSource::Address),
+                ],
+                evidence: vec![Evidence::ImportThunk { iat_rva: 0x3000 }],
+                code: FunctionCode::Native,
+            },
+            Function {
+                start: 0x2051,
+                extent: Some(0x2051..0x2091),
+                fragments: Vec::new(),
+                name: Name::ManagedMethod {
+                    type_name: "Ns.Widget".to_string(),
+                    method: "M1".to_string(),
+                },
+                source: NameSource::ClrMetadata,
+                aliases: Vec::new(),
+                evidence: vec![Evidence::MethodDef {
+                    token: Token(0x0600_0001),
+                }],
+                code: FunctionCode::Il,
+            },
+        ];
+        let kinds = [
+            (DataKind::VTable, NameSource::Rtti),
+            (DataKind::Rtti, NameSource::Rtti),
+            (DataKind::TypeDescriptor, NameSource::Rtti),
+            (DataKind::GuardTable, NameSource::LoadConfig),
+            (DataKind::IatSlot, NameSource::ImportDirectory),
+            (DataKind::TlsDirectory, NameSource::TlsDirectory),
+            (DataKind::TlsCallbackArray, NameSource::TlsDirectory),
+            (DataKind::LoadConfig, NameSource::LoadConfig),
+            (DataKind::ExportDirectory, NameSource::DataDirectory),
+            (DataKind::ExportedData, NameSource::ExportTable),
+        ];
+        let data = kinds
+            .into_iter()
+            .enumerate()
+            .map(|(i, (kind, source))| {
+                let start = 0x3000 + 0x10 * i as u32;
+                DataSymbol {
+                    start,
+                    extent: (i % 2 == 0).then(|| start..start + 8),
+                    name: format!("data_{i}"),
+                    source,
+                    kind,
+                }
+            })
+            .collect();
+        FunctionMap {
+            base: 0x1_8000_0000,
+            is_64_bit: true,
+            functions,
+            candidates: vec![Candidate {
+                start: 0x2800,
+                evidence: vec![Evidence::DirectCall { site: 0x1010 }],
+            }],
+            data,
+            ranges: Vec::new(),
+            data_segments: Vec::new(),
+            work: 17,
+            diagnostics: Diagnostics::new(),
+            managed: Some(Box::new(managed_image())),
+            fingerprint: OnceLock::new(),
+        }
+        .sealed()
+    }
+
+    /// `map` with its fingerprint forgotten and taken again, as after a
+    /// mutation.
+    fn resealed(mut map: FunctionMap) -> FunctionMap {
+        map.fingerprint = OnceLock::new();
+        map.sealed()
+    }
+
+    /// How many facts [`flip`] knows how to change.
+    const FLIPS: usize = 30;
+
+    /// Change fact number `which` of `map` by `delta` (never 0) — one start,
+    /// extent, name, rank, evidence kind, ... — and say what it changed.
+    fn flip(map: &mut FunctionMap, which: usize, delta: u32) -> &'static str {
+        match which {
+            0 => {
+                map.base ^= u64::from(delta);
+                "base"
+            }
+            1 => {
+                map.is_64_bit = !map.is_64_bit;
+                "width"
+            }
+            2 => {
+                map.functions[0].start ^= delta;
+                "a start"
+            }
+            3 => {
+                let extent = map.functions[0].extent.as_mut().expect("an extent");
+                extent.end ^= delta;
+                "an extent's end"
+            }
+            4 => {
+                map.functions[1].extent = Some(0x2000..0x2000u32.wrapping_add(delta));
+                "an extent where there was none"
+            }
+            5 => {
+                map.functions[0].fragments[0].start ^= delta;
+                "a fragment"
+            }
+            6 => {
+                map.functions[0].name = Name::Exported(format!("Alpha{delta}"));
+                "a name"
+            }
+            7 => {
+                map.functions[0].source = NameSource::Rtti;
+                "a name's source"
+            }
+            8 => {
+                let f = &mut map.functions[0];
+                let primary = std::mem::replace(&mut f.name, Name::Synthetic);
+                let (alias, _) = std::mem::replace(&mut f.aliases[0], (primary, f.source));
+                f.name = alias;
+                "the rank of two names (the primary and the first alias swapped)"
+            }
+            9 => {
+                map.functions[0].aliases.swap(0, 1);
+                "the rank of two aliases"
+            }
+            10 => {
+                map.functions[0].evidence[0] = Evidence::Fragment {
+                    begin: 0x1000,
+                    end: 0x1040,
+                };
+                "an evidence kind (Pdata to Fragment, the same numbers)"
+            }
+            11 => {
+                map.functions[0].evidence.swap(0, 1);
+                "the order of the evidence"
+            }
+            12 => {
+                map.functions[0].evidence.pop();
+                "one piece of evidence fewer"
+            }
+            13 => {
+                for e in &mut map.functions[0].evidence {
+                    if let Evidence::Seed(EntryKind::Export { ordinal }) = e {
+                        *ordinal ^= delta;
+                    }
+                }
+                "an export's ordinal in its evidence"
+            }
+            14 => {
+                for e in &mut map.functions[0].evidence {
+                    if let Evidence::Seed(EntryKind::GuardCfFunction { xfg_hash, .. }) = e
+                        && xfg_hash.is_none()
+                    {
+                        *xfg_hash = Some(u64::from(delta));
+                    }
+                }
+                "an XFG hash where there was none"
+            }
+            15 => {
+                map.functions[0].code = FunctionCode::Il;
+                "what the bytes are"
+            }
+            16 => {
+                map.candidates[0].start ^= delta;
+                "a candidate's start"
+            }
+            17 => {
+                map.candidates[0].evidence[0] = Evidence::RelocatedPointer { site: 0x1010 };
+                "a candidate's evidence kind"
+            }
+            18 => {
+                map.data[0].name.push('x');
+                "a data symbol's name"
+            }
+            19 => {
+                map.data[0].kind = DataKind::Rtti;
+                "a data symbol's kind"
+            }
+            20 => {
+                map.data[1].extent = Some(0x3010..0x3010u32.wrapping_add(delta));
+                "a data symbol's extent where there was none"
+            }
+            21 => {
+                map.managed = None;
+                "the managed metadata, gone"
+            }
+            22 => {
+                let managed = map.managed.as_deref_mut().expect("managed");
+                managed.types[0].full_name.push('x');
+                "a managed type's name"
+            }
+            23 => {
+                let managed = map.managed.as_deref_mut().expect("managed");
+                managed.types[0].methods[0].il_body = Some(Err(IlBodyError::HeaderNotInFile));
+                "a managed method's IL body"
+            }
+            24 => {
+                map.functions.remove(1);
+                "a function, gone"
+            }
+            25 => {
+                for e in &mut map.functions[0].evidence {
+                    if let Evidence::VtableSlot { class, .. } = e {
+                        *class = None;
+                    }
+                }
+                "a vtable slot's class"
+            }
+            26 => {
+                map.functions[1].name = Name::ImportThunk {
+                    library: "KERNEL32.dll".to_string(),
+                    name: ImportName::Ordinal((delta as u16) | 1),
+                };
+                "an import by name made one by ordinal"
+            }
+            27 => {
+                map.functions[2].name = Name::ManagedMethod {
+                    type_name: "Ns.Widget".to_string(),
+                    method: format!("M{delta}x"),
+                };
+                "a managed method's name"
+            }
+            28 => {
+                map.functions[2].evidence[0] = Evidence::MethodDef {
+                    token: Token(0x0600_0001 ^ delta),
+                };
+                "a MethodDef token"
+            }
+            29 => {
+                map.functions[1].aliases[1].0 = Name::VtableSlot {
+                    class: "ns::Widget".to_string(),
+                    for_base: None,
+                    slot: 1,
+                };
+                "a vtable name's base qualifier"
+            }
+            _ => unreachable!("FLIPS is {FLIPS}"),
+        }
+    }
+
+    #[test]
+    fn the_fingerprint_of_every_variant_is_recorded() {
+        let map = every_variant();
+        assert_eq!(
+            map.fingerprint().to_string(),
+            EVERY_VARIANT_FINGERPRINT,
+            "the fingerprint of the hand-built map holding every variant moved: the encoding in function_map/fingerprint.rs, its DOMAIN, or SHA-256 changed. Consumers store fingerprints (VectRE's salsa inputs); re-take this constant only together with a new DOMAIN"
+        );
+    }
+
+    #[test]
+    fn what_is_not_a_fact_moves_neither_eq_nor_the_fingerprint() {
+        let map = every_variant();
+        let mut other = map.clone();
+        other.diagnostics.push(Refusal::note(
+            "function map",
+            "a note that is not a fact",
+            diagnostics::FUNCTION_MAP_SUMMARY,
+        ));
+        other.work += 1000;
+        other.ranges.push((1, 2, 0));
+        other.data_segments.push((1, 2, 0));
+        other
+            .managed
+            .as_deref_mut()
+            .expect("managed")
+            .diagnostics
+            .push(Refusal::note(
+                "CLR",
+                "nor is this",
+                diagnostics::FUNCTION_MAP_SUMMARY,
+            ));
+        let other = resealed(other);
+        assert_eq!(map.fingerprint(), other.fingerprint());
+        assert_eq!(map, other);
+    }
+
+    #[test]
+    fn a_fingerprint_taken_late_is_the_one_taken_at_the_build() {
+        let map = every_variant();
+        let late = FunctionMap {
+            fingerprint: OnceLock::new(),
+            ..map.clone()
+        };
+        assert!(late.fingerprint.get().is_none());
+        assert_eq!(late.fingerprint(), map.fingerprint());
+        assert_eq!(late, map);
+    }
+
+    #[test]
+    fn every_flip_changes_the_facts() {
+        // The enumeration itself: every arm of `flip` moves the facts as
+        // `facts_eq` sees them, so the property below is over FLIPS
+        // distinct changes, not over arms that do nothing.
+        for which in 0..FLIPS {
+            let mut flipped = every_variant();
+            let what = flip(&mut flipped, which, 1);
+            assert!(
+                !every_variant().facts_eq(&flipped),
+                "flip {which} ({what}) did not change the facts"
+            );
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 512, ..ProptestConfig::default() })]
+
+        /// Sensitivity: one fact flipped (a start, an extent, a name, a rank,
+        /// an evidence kind, ...) moves the fingerprint and breaks `==`.
+        #[test]
+        fn flipping_one_fact_moves_the_fingerprint_and_breaks_eq(
+            which in 0..FLIPS,
+            delta in 1u32..=u32::MAX,
+        ) {
+            let map = every_variant();
+            let mut flipped = map.clone();
+            let what = flip(&mut flipped, which, delta);
+            let flipped = resealed(flipped);
+            prop_assert_ne!(map.fingerprint(), flipped.fingerprint(), "{} did not move the fingerprint", what);
+            prop_assert_ne!(&map, &flipped, "{} left the maps ==", what);
+        }
+    }
+
+    /// What the fingerprint costs on the largest images at hand: the build
+    /// (which includes it), the fingerprint alone, the encoded size, and `==`
+    /// on two equal maps built apart (fingerprints, then every fact) and on a
+    /// map against itself. Not a check: timings want a release build on an
+    /// idle host, by hand —
+    /// `RDEX_FINGERPRINT_COST_IMAGES="C:/Windows/System32/mshtml.dll;<chrome.dll>" cargo test --release -p rdex --lib fingerprint_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement, not a check: run it by hand in release on an idle host"]
+    fn fingerprint_cost_on_large_images() {
+        let images = std::env::var("RDEX_FINGERPRINT_COST_IMAGES")
+            .unwrap_or_else(|_| "C:/Windows/System32/mshtml.dll".to_string());
+        for path in images.split(';').filter(|p| !p.is_empty()) {
+            let bytes = std::fs::read(path).expect("the image is readable");
+            let image = PeImage::load(&bytes).expect("the image loads");
+            let types = crate::rtti::recover_types(&image, None).ok();
+            let started = std::time::Instant::now();
+            let map = FunctionMap::of(&image, types.as_ref());
+            let build = started.elapsed();
+            let twin = FunctionMap::of(&image, types.as_ref());
+            let rounds = 5;
+            let started = std::time::Instant::now();
+            for _ in 0..rounds {
+                std::hint::black_box(fingerprint::fingerprint(std::hint::black_box(&map)));
+            }
+            let fingerprint = started.elapsed() / rounds;
+            let started = std::time::Instant::now();
+            let equal = std::hint::black_box(&map) == std::hint::black_box(&twin);
+            let eq_apart = started.elapsed();
+            let shared = std::sync::Arc::new(map.clone());
+            let started = std::time::Instant::now();
+            let same = shared == shared.clone();
+            let eq_arc = started.elapsed();
+            let mut other = twin.clone();
+            other.functions[0].start ^= 1;
+            let other = FunctionMap {
+                fingerprint: OnceLock::new(),
+                ..other
+            }
+            .sealed();
+            let started = std::time::Instant::now();
+            let unequal = std::hint::black_box(&map) != std::hint::black_box(&other);
+            let eq_differ = started.elapsed();
+            println!(
+                "{path}: {} bytes; {} functions, {} candidates, {} data symbols; build {build:?} (fingerprint included); fingerprint alone {fingerprint:?} = {:.2}% of the build; == on equal maps built apart {eq_apart:?} ({equal}), on one Arc {eq_arc:?} ({same}), on maps one start apart {eq_differ:?} ({unequal}); the map's own size grows by {} bytes",
+                bytes.len(),
+                map.functions.len(),
+                map.candidates.len(),
+                map.data.len(),
+                100.0 * fingerprint.as_secs_f64() / build.as_secs_f64(),
+                std::mem::size_of::<OnceLock<FunctionMapFingerprint>>(),
+            );
+        }
     }
 }
