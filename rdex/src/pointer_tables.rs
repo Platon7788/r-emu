@@ -648,7 +648,7 @@ pub struct PtrTable {
 #[non_exhaustive]
 #[derive(Clone, Default)]
 pub struct PointerTableOptions {
-    cancel: Option<CancelProbe>,
+    cancel: Option<crate::cancel::HeldProbe>,
 }
 
 impl PointerTableOptions {
@@ -661,24 +661,29 @@ impl PointerTableOptions {
     /// [`PointerTablesError::Cancelled`] once it answers `true` — see
     /// [`crate::cancel`] for the contract.
     pub fn with_cancel(mut self, probe: CancelProbe) -> Self {
-        self.cancel = Some(probe);
+        self.cancel = Some(crate::cancel::HeldProbe(probe));
         self
     }
 
     /// The probe, if one was given.
     pub fn cancel(&self) -> Option<&CancelProbe> {
-        self.cancel.as_ref()
+        self.cancel.as_ref().map(crate::cancel::HeldProbe::get)
     }
 
     fn checkpoint(&self) -> Checkpoint<'_> {
-        Checkpoint::new(self.cancel.as_ref())
+        Checkpoint::new(self.cancel.as_ref().map(crate::cancel::HeldProbe::get))
     }
 }
 
 impl fmt::Debug for PointerTableOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PointerTableOptions")
-            .field("cancel", &crate::cancel::probe_label(self.cancel.as_ref()))
+            .field(
+                "cancel",
+                &crate::cancel::probe_label(
+                    self.cancel.as_ref().map(crate::cancel::HeldProbe::get),
+                ),
+            )
             .finish()
     }
 }

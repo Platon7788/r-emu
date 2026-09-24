@@ -152,7 +152,7 @@ pub fn is_cancelled(error: &anyhow::Error) -> bool {
 #[non_exhaustive]
 #[derive(Clone, Default)]
 pub struct ReadOptions {
-    cancel: Option<CancelProbe>,
+    cancel: Option<crate::cancel::HeldProbe>,
 }
 
 impl ReadOptions {
@@ -164,28 +164,55 @@ impl ReadOptions {
     /// Ask `probe` between pieces of work, and return [`Cancelled`] once it
     /// answers `true`.
     pub fn with_cancel(mut self, probe: CancelProbe) -> Self {
-        self.cancel = Some(probe);
+        self.cancel = Some(crate::cancel::HeldProbe(probe));
         self
     }
 
     /// The probe, if one was given.
     pub fn cancel(&self) -> Option<&CancelProbe> {
-        self.cancel.as_ref()
+        self.cancel.as_ref().map(crate::cancel::HeldProbe::get)
     }
 
     /// The checkpoint a reader asks.
     pub(crate) fn checkpoint(&self) -> Checkpoint<'_> {
-        Checkpoint::new(self.cancel.as_ref())
+        Checkpoint::new(self.cancel.as_ref().map(crate::cancel::HeldProbe::get))
     }
 }
 
 impl fmt::Debug for ReadOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ReadOptions")
-            .field("cancel", &probe_label(self.cancel.as_ref()))
+            .field(
+                "cancel",
+                &probe_label(self.cancel.as_ref().map(crate::cancel::HeldProbe::get)),
+            )
             .finish()
     }
 }
+
+/// A probe as an options type holds it: the [`CancelProbe`], asserted
+/// unwind-safe.
+///
+/// `Arc<dyn Fn() -> bool + Send + Sync>` is neither `UnwindSafe` nor
+/// `RefUnwindSafe` (a `dyn` type is not, unless it says so), and an options
+/// type holding one would lose both — `cargo semver-checks` names that a
+/// break of `RecoverOptions`, which had them. The assertion is true here: the
+/// options only hand the probe to a call's checkpoint, which calls it and
+/// reads its `bool`; a probe that panics leaves no state of ours half-written
+/// (the sticky flag is set only after the probe returned `true`). What the
+/// probe itself shares with the caller is the caller's, as with any closure
+/// handed to `catch_unwind` through `AssertUnwindSafe`.
+#[derive(Clone)]
+pub(crate) struct HeldProbe(pub(crate) CancelProbe);
+
+impl HeldProbe {
+    pub(crate) fn get(&self) -> &CancelProbe {
+        &self.0
+    }
+}
+
+impl std::panic::UnwindSafe for HeldProbe {}
+impl std::panic::RefUnwindSafe for HeldProbe {}
 
 /// How an options type's `Debug` prints its probe: whether there is one
 /// (a closure has no `Debug` of its own).
@@ -617,6 +644,12 @@ mod tests {
     fn options_are_owned_shareable_values() {
         fn pinned<T: 'static + Send + Sync + Clone + Default>() {}
         pinned::<ReadOptions>();
+        // `RecoverOptions` had both before task R8, and keeps them.
+        fn unwind_safe<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+        unwind_safe::<ReadOptions>();
+        unwind_safe::<crate::rtti::RecoverOptions>();
+        unwind_safe::<crate::function_map::FunctionMapOptions>();
+        unwind_safe::<crate::pointer_tables::PointerTableOptions>();
         let options = ReadOptions::new().with_cancel(Arc::new(|| false));
         assert_eq!(
             format!("{options:?}"),

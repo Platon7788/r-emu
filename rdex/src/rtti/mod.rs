@@ -1491,7 +1491,7 @@ pub struct RecoverOptions {
     pub scan_code_sections: bool,
     /// Asked between pieces of the scan (task R8); private, set by
     /// [`with_cancel`](Self::with_cancel).
-    cancel: Option<crate::cancel::CancelProbe>,
+    cancel: Option<crate::cancel::HeldProbe>,
 }
 
 impl RecoverOptions {
@@ -1504,17 +1504,17 @@ impl RecoverOptions {
     /// [`PeRttiError::Cancelled`] once it answers `true` — see
     /// [`crate::cancel`] for the contract (task R8).
     pub fn with_cancel(mut self, probe: crate::cancel::CancelProbe) -> Self {
-        self.cancel = Some(probe);
+        self.cancel = Some(crate::cancel::HeldProbe(probe));
         self
     }
 
     /// The probe, if one was given.
     pub fn cancel(&self) -> Option<&crate::cancel::CancelProbe> {
-        self.cancel.as_ref()
+        self.cancel.as_ref().map(crate::cancel::HeldProbe::get)
     }
 
     pub(crate) fn checkpoint(&self) -> crate::cancel::Checkpoint<'_> {
-        crate::cancel::Checkpoint::new(self.cancel.as_ref())
+        crate::cancel::Checkpoint::new(self.cancel.as_ref().map(crate::cancel::HeldProbe::get))
     }
 }
 
@@ -1523,7 +1523,12 @@ impl fmt::Debug for RecoverOptions {
         f.debug_struct("RecoverOptions")
             .field("known_cxxabi_vtables", &self.known_cxxabi_vtables)
             .field("scan_code_sections", &self.scan_code_sections)
-            .field("cancel", &crate::cancel::probe_label(self.cancel.as_ref()))
+            .field(
+                "cancel",
+                &crate::cancel::probe_label(
+                    self.cancel.as_ref().map(crate::cancel::HeldProbe::get),
+                ),
+            )
             .finish()
     }
 }
@@ -1534,7 +1539,7 @@ impl PartialEq for RecoverOptions {
             && self.scan_code_sections == other.scan_code_sections
             && match (&self.cancel, &other.cancel) {
                 (None, None) => true,
-                (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+                (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a.get(), b.get()),
                 _ => false,
             }
     }

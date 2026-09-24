@@ -1256,7 +1256,7 @@ fn pdata_filler_notes(
 #[non_exhaustive]
 #[derive(Clone, Default)]
 pub struct FunctionMapOptions {
-    cancel: Option<crate::cancel::CancelProbe>,
+    cancel: Option<crate::cancel::HeldProbe>,
 }
 
 impl FunctionMapOptions {
@@ -1269,24 +1269,29 @@ impl FunctionMapOptions {
     /// [`Cancelled`](crate::cancel::Cancelled) once it answers `true` — see
     /// [`crate::cancel`] for the contract.
     pub fn with_cancel(mut self, probe: crate::cancel::CancelProbe) -> Self {
-        self.cancel = Some(probe);
+        self.cancel = Some(crate::cancel::HeldProbe(probe));
         self
     }
 
     /// The probe, if one was given.
     pub fn cancel(&self) -> Option<&crate::cancel::CancelProbe> {
-        self.cancel.as_ref()
+        self.cancel.as_ref().map(crate::cancel::HeldProbe::get)
     }
 
     fn checkpoint(&self) -> Checkpoint<'_> {
-        Checkpoint::new(self.cancel.as_ref())
+        Checkpoint::new(self.cancel.as_ref().map(crate::cancel::HeldProbe::get))
     }
 }
 
 impl std::fmt::Debug for FunctionMapOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FunctionMapOptions")
-            .field("cancel", &crate::cancel::probe_label(self.cancel.as_ref()))
+            .field(
+                "cancel",
+                &crate::cancel::probe_label(
+                    self.cancel.as_ref().map(crate::cancel::HeldProbe::get),
+                ),
+            )
             .finish()
     }
 }
