@@ -5054,23 +5054,28 @@ mod facts_tests {
         s.starts_with(|c: char| c.is_ascii_uppercase()) && s != "Self"
     }
 
-    /// Every field `fingerprint.rs` writes, read out of its source: the
-    /// fields of each exhaustive `let Type { .. } = ` destructuring (as
-    /// `Type.field`) and of each `Enum::Variant { .. } =>` or
-    /// `Enum::Variant(..) =>` match arm (as `Enum::Variant.field`, a tuple
-    /// field as `.0`), a `name: _` left out; and, as `<owner>.field#some`,
-    /// each field the encoder writes through `option(..)`, attributed to the
-    /// nearest destructuring before it that names that field. Since the
-    /// encoder must take every struct apart exhaustively and match every
-    /// enum exhaustively (a compile error otherwise), a field added to the
-    /// vocabulary shows up here, and [`every_field_the_encoder_writes_has_a_flip`]
-    /// asks for its flip by name.
-    fn encoded_fields() -> std::collections::BTreeSet<String> {
-        let source = include_str!("function_map/fingerprint.rs");
-        let source = &source[..source
-            .find("pub(super) fn managed_facts_eq")
-            .expect("fingerprint.rs has managed_facts_eq after the encoder")];
-        let mut anchors: Vec<(usize, String, Vec<String>)> = Vec::new();
+    /// The fields the fingerprint deliberately does not hash — bound `_` in
+    /// `fingerprint.rs` — and, by the same list, the fields `==` does not
+    /// compare (bound `_` in `facts_eq` and `managed_facts_eq`): the lookup
+    /// indexes (built from the facts), the build's step count, the
+    /// diagnostics (carried beside the facts), and the fingerprint itself.
+    /// Fix round 2 (re-review (a)): a field bound `_` anywhere else in the
+    /// encoder is a field the fingerprint silently skips while `==` still
+    /// compares it, and is refused by name.
+    const NON_FACT_FIELDS: &[&str] = &[
+        "FunctionMap.data_segments",
+        "FunctionMap.diagnostics",
+        "FunctionMap.fingerprint",
+        "FunctionMap.ranges",
+        "FunctionMap.work",
+        "ManagedImage.diagnostics",
+    ];
+
+    /// Every `let Type { .. } =` destructuring in `source`, as its position,
+    /// `Type`, the fields it binds to a name (a renamed binding `field: x`
+    /// counts as the field), and the fields it binds to `_`.
+    fn destructurings(source: &str) -> Vec<(usize, String, Vec<String>, Vec<String>)> {
+        let mut found = Vec::new();
         for (at, _) in source.match_indices("let ") {
             let rest = &source[at + 4..];
             let owner = ident(rest);
@@ -5079,14 +5084,94 @@ mod facts_tests {
                 continue;
             }
             let body = &after[1..after.find('}').expect("a closed pattern")];
-            let fields = body
-                .split(',')
-                .map(str::trim)
-                .filter(|f| !f.is_empty() && !f.contains(':') && *f != "..")
-                .map(String::from)
-                .collect();
-            anchors.push((at, owner.to_string(), fields));
+            let (mut bound, mut ignored) = (Vec::new(), Vec::new());
+            for part in body.split(',').map(str::trim) {
+                if part.is_empty() || part == ".." {
+                    continue;
+                }
+                match part.split_once(':') {
+                    Some((field, "_")) | Some((field, " _")) => {
+                        ignored.push(field.trim().to_string())
+                    }
+                    Some((field, _)) => bound.push(field.trim().to_string()),
+                    None => bound.push(part.to_string()),
+                }
+            }
+            found.push((at, owner.to_string(), bound, ignored));
         }
+        found
+    }
+
+    /// `Owner.field` for every field bound `_` by a destructuring in `source`.
+    fn wildcards(source: &str) -> std::collections::BTreeSet<String> {
+        destructurings(source)
+            .into_iter()
+            .flat_map(|(_, owner, _, ignored)| {
+                ignored.into_iter().map(move |f| format!("{owner}.{f}"))
+            })
+            .collect()
+    }
+
+    /// The encoder's source: `fingerprint.rs` up to `managed_facts_eq`.
+    fn encoder_source() -> &'static str {
+        let source = include_str!("function_map/fingerprint.rs");
+        &source[..source
+            .find("pub(super) fn managed_facts_eq")
+            .expect("fingerprint.rs has managed_facts_eq after the encoder")]
+    }
+
+    /// Every field `fingerprint.rs` writes, read out of its source: the
+    /// fields of each exhaustive `let Type { .. } = ` destructuring (as
+    /// `Type.field`; a field bound `_` is not written, and must be one of
+    /// [`NON_FACT_FIELDS`]) and of each `Enum::Variant { .. } =>` or
+    /// `Enum::Variant(..) =>` match arm (as `Enum::Variant.field`, a tuple
+    /// field as `.0`); and, as `<owner>.field#some`, each field the encoder
+    /// writes through `option(..)`, attributed to the nearest destructuring
+    /// before it that names that field. An `Option` written any other way (a
+    /// `Some(` or `None` in the encoder outside the `option` helper) is
+    /// refused here, so every `Option` is asked for its `#some` flip. Since
+    /// the encoder must take every struct apart exhaustively and match every
+    /// enum exhaustively (a compile error otherwise), a field added to the
+    /// vocabulary shows up here, and [`every_field_the_encoder_writes_has_a_flip`]
+    /// asks for its flip by name.
+    fn encoded_fields() -> std::collections::BTreeSet<String> {
+        let source = encoder_source();
+        // Fix round 2 (re-review (a), probe A): an `Option` matched by hand
+        // is never asked for a `#some` flip, so none is allowed.
+        let helper = source
+            .find("fn option<T>")
+            .expect("the encoder has its option helper");
+        let helper_end = helper
+            + source[helper..]
+                .find("\n    }\n")
+                .expect("the option helper ends");
+        let mut stray = Vec::new();
+        for token in ["Some(", "None"] {
+            for (at, _) in source.match_indices(token) {
+                let word_before = source[..at]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+                let word_after = token == "None"
+                    && source[at + 4..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+                if word_before || word_after || (helper..helper_end).contains(&at) {
+                    continue;
+                }
+                let line = source[..at].lines().count();
+                stray.push(format!("`{token}` at fingerprint.rs line {line}"));
+            }
+        }
+        assert!(
+            stray.is_empty(),
+            "the encoder matches an Option by hand ({stray:?}); write every Option through Encoder::option, so the field is asked for a #some flip that changes the value inside Some"
+        );
+        let mut anchors: Vec<(usize, String, Vec<String>)> = destructurings(source)
+            .into_iter()
+            .map(|(at, owner, bound, _)| (at, owner, bound))
+            .collect();
         for (at, _) in source.match_indices("::") {
             let before = &source[..at];
             let start = before
@@ -5113,10 +5198,23 @@ mod facts_tests {
                 .split(',')
                 .map(str::trim)
                 .filter(|f| !f.is_empty() && *f != "..");
+            let parts: Vec<&str> = parts.collect();
+            // A variant's payload is never skipped: every one is a fact.
+            if let Some(skipped) = parts
+                .iter()
+                .find(|p| **p == "_" || p.split_once(':').is_some_and(|(_, b)| b.trim() == "_"))
+            {
+                panic!(
+                    "fingerprint.rs binds `{skipped}` of {owner}::{variant} to `_`: a variant's payload is a fact, and the fingerprint must write it"
+                );
+            }
             let fields = if tuple {
-                parts.enumerate().map(|(i, _)| i.to_string()).collect()
+                (0..parts.len()).map(|i| i.to_string()).collect()
             } else {
-                parts.map(String::from).collect()
+                parts
+                    .iter()
+                    .map(|p| p.split_once(':').map_or(*p, |(f, _)| f).trim().to_string())
+                    .collect()
             };
             anchors.push((at, format!("{owner}::{variant}"), fields));
         }
@@ -5157,6 +5255,41 @@ mod facts_tests {
             wanted.len() > 150,
             "the source reader found only {} fields; it has stopped reading fingerprint.rs",
             wanted.len()
+        );
+    }
+
+    /// Fix round 2 (re-review (a), probe B): the fields the fingerprint skips
+    /// are exactly [`NON_FACT_FIELDS`], and so are the fields `==` skips
+    /// (`facts_eq`, `managed_facts_eq`), so the two cannot drift apart: a
+    /// field bound `_` in the encoder alone is a field `==` compares and the
+    /// stored identity does not.
+    #[test]
+    fn the_fingerprint_and_eq_leave_out_exactly_the_listed_non_facts() {
+        let listed: std::collections::BTreeSet<String> =
+            NON_FACT_FIELDS.iter().map(|f| f.to_string()).collect();
+        assert_eq!(
+            wildcards(encoder_source()),
+            listed,
+            "the fields fingerprint.rs binds to `_` (left) are not the listed non-facts (right): a field the encoder skips must be one == skips too, named in NON_FACT_FIELDS with the reason"
+        );
+        let map_source = include_str!("function_map.rs");
+        let at = map_source
+            .find("    fn facts_eq(&self")
+            .expect("function_map.rs has facts_eq");
+        let end = at + map_source[at..].find("\n    }\n").expect("facts_eq ends");
+        let fingerprint_source = include_str!("function_map/fingerprint.rs");
+        let managed = fingerprint_source
+            .find("pub(super) fn managed_facts_eq")
+            .expect("fingerprint.rs has managed_facts_eq");
+        let managed_end = managed
+            + fingerprint_source[managed..]
+                .find("\n}\n")
+                .expect("managed_facts_eq ends");
+        let mut eq = wildcards(&map_source[at..end]);
+        eq.extend(wildcards(&fingerprint_source[managed..managed_end]));
+        assert_eq!(
+            eq, listed,
+            "the fields == leaves out (facts_eq and managed_facts_eq bind them to `_`; left) are not the listed non-facts (right)"
         );
     }
 

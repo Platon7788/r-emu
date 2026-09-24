@@ -34,6 +34,11 @@
 //! Every struct is taken apart with an exhaustive `let` pattern and every
 //! enum with an exhaustive `match`, so a field or a variant added to any of
 //! them is a compile error here until someone decides whether it is a fact.
+//! Two rules keep that decision honest, both enforced by
+//! `function_map::facts_tests` reading this file: a field bound `_` here must
+//! be one of its `NON_FACT_FIELDS`, which `==` leaves out too; and every
+//! `Option` is written through [`Encoder::option`], never matched by hand, so
+//! each one is asked for a test that changes the value inside `Some`.
 //!
 //! The encoding opens with [`DOMAIN`], which names its version. A change to
 //! what is hashed or how is a new domain string, and the recorded
