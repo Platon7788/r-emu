@@ -1047,9 +1047,99 @@ fn api_step_over(
     api_step_over_detailed(workspace, cargo, step_args, packages).0
 }
 
-/// The `api` step as the gate runs it: [`API_PACKAGES`] in `workspace`.
+/// The `api` step as the gate runs it: [`API_PACKAGES`] in `workspace`,
+/// after [`check_facts_record`].
 fn run_api_step(workspace: &Path, cargo: &str, step: &Step) -> Result<String, String> {
+    let facts = check_facts_record(workspace)?;
     api_step_over(workspace, cargo, step.args, API_PACKAGES)
+        .map(|lines| format!("{lines}\n{facts}"))
+}
+
+/// The history of `rdex::facts` (VectRE request R11): one block per
+/// `FACTS_VERSION`, read by `rdex/tests/facts_test.rs`.
+const FACTS_RECORD_FILE: &str = "rdex/facts.recorded";
+
+/// The refs whose copy of [`FACTS_RECORD_FILE`] the working tree must
+/// extend. `origin/main` is what was pushed; `main` is what VectRE's path
+/// dependency reads (`../remu64` is a checkout, and this project's `main` is
+/// often ahead of its remote), so a branch that edits a block already merged
+/// is red before it is merged, not after.
+const FACTS_PUBLISHED_REFS: &[&str] = &["origin/main", "main"];
+
+/// Whether `tree` extends `published`: every byte of the published record,
+/// in order, then anything. Line endings are compared as LF, so a checkout
+/// that converts to CRLF is not a false red.
+///
+/// `facts_test` checks that the record, the facade and `FACTS_VERSION`
+/// agree, and it cannot see a block that was edited rather than appended:
+/// the edited file is self-consistent, and the number VectRE pinned now
+/// means something else. That edit is only visible against a copy the
+/// consumer may have read, which is git's to give, so the check lives here,
+/// in the step that already runs git and never skips (task R11, fix round 1).
+fn facts_record_extends(published: &str, tree: &str, reference: &str) -> Result<(), String> {
+    let published = published.replace("\r\n", "\n");
+    let tree = tree.replace("\r\n", "\n");
+    if let Some(appended) = tree.strip_prefix(&published) {
+        // A byte prefix alone would let a line be added to the *last*
+        // published block (at the end of the file, so after every published
+        // byte): the appended text must open a new block before it says
+        // anything.
+        let first = appended
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && !l.starts_with('#'));
+        return match first {
+            Some(line) if !line.starts_with("version ") => Err(format!(
+                "{FACTS_RECORD_FILE} adds `{line}` to the last block published on {reference}, after its last line: a published block is closed, so a change opens a new `version` block with a new number (docs/VECTRE-HANDOFF.md section 6)."
+            )),
+            _ => Ok(()),
+        };
+    }
+    let same = published
+        .bytes()
+        .zip(tree.bytes())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let line = published.as_bytes()[..same]
+        .iter()
+        .filter(|b| **b == b'\n')
+        .count()
+        + 1;
+    Err(format!(
+        "{FACTS_RECORD_FILE} does not extend its copy on {reference}: the first difference is on line {line}. A block already on {reference} may be the FACTS_VERSION VectRE pinned, so it is never edited or removed; restore it and append a new block with a new number instead (docs/VECTRE-HANDOFF.md section 6)."
+    ))
+}
+
+/// [`facts_record_extends`] against each of [`FACTS_PUBLISHED_REFS`] that
+/// exists and holds the file; returns the line the step prints.
+fn check_facts_record(workspace: &Path) -> Result<String, String> {
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .arg("-C")
+            .arg(workspace)
+            .args(args)
+            .output()
+            .map_err(|error| format!("git could not be run: {error}"))
+    };
+    let tree = std::fs::read_to_string(workspace.join(FACTS_RECORD_FILE)).unwrap_or_default();
+    let mut compared = Vec::new();
+    for reference in FACTS_PUBLISHED_REFS {
+        let spec = format!("{reference}:{FACTS_RECORD_FILE}");
+        if !git(&["cat-file", "-e", &spec])?.status.success() {
+            compared.push(format!("{reference}: no record yet"));
+            continue;
+        }
+        let shown = git(&["show", &spec])?;
+        if !shown.status.success() {
+            return Err(format!(
+                "git show {spec} failed: {}",
+                String::from_utf8_lossy(&shown.stderr).trim()
+            ));
+        }
+        facts_record_extends(&String::from_utf8_lossy(&shown.stdout), &tree, reference)?;
+        compared.push(format!("{reference}: extended"));
+    }
+    Ok(format!("{FACTS_RECORD_FILE}: {}", compared.join(", ")))
 }
 
 /// How `coverage` invokes the measurement binary.
@@ -4880,6 +4970,44 @@ mod tests {
             line,
             "symbol store: the PDBs of 25 image(s) verified by name, GUID and age in D:\\remu64-symbols; C:\\Symbols"
         );
+    }
+
+    /// Task R11, fix round 1: the `api` step's guard on `rdex/facts.recorded`,
+    /// on synthetic pairs — a record that appends is green, one that edits
+    /// or drops a published line is red and says on which line.
+    #[test]
+    fn a_facts_record_that_edits_a_published_block_is_red_and_one_that_appends_is_green() {
+        let published = "# history\nversion 1 additive 2026-09-24\nbaseline: 1111\n+ a::Alpha\n";
+        facts_record_extends(published, published, "main").expect("the same record extends itself");
+        let appended =
+            format!("{published}version 2 additive 2026-09-25\nbaseline: 1111\n+ a::Beta\n");
+        facts_record_extends(published, &appended, "main").expect("an appended block extends it");
+        let crlf = appended.replace('\n', "\r\n");
+        facts_record_extends(published, &crlf, "main")
+            .expect("CRLF in the checkout is not an edit");
+        let commented = format!("{published}\n# a note\n{}", &appended[published.len()..]);
+        facts_record_extends(published, &commented, "main")
+            .expect("a comment before the new block is fine");
+        // The case a byte prefix alone lets through: a line added to the last
+        // published block, after every published byte.
+        let extended = published.replace("+ a::Alpha\n", "+ a::Alpha\n+ a::Beta\n");
+        let e = facts_record_extends(published, &extended, "main")
+            .expect_err("the last published block is closed");
+        assert!(e.contains("adds `+ a::Beta` to the last block"), "{e}");
+        let in_place = published.replace("+ a::Alpha", "+ a::Gamma");
+        let e = facts_record_extends(published, &in_place, "origin/main")
+            .expect_err("an edited block is red");
+        assert!(e.contains("on origin/main") && e.contains("line 4"), "{e}");
+        let renumbered = published.replace("version 1 additive", "version 1 breaking: x");
+        let e = facts_record_extends(published, &renumbered, "main")
+            .expect_err("an edited header is red");
+        assert!(e.contains("line 2"), "{e}");
+        let truncated = &published[..published.len() - 3];
+        let e =
+            facts_record_extends(published, truncated, "main").expect_err("a dropped line is red");
+        assert!(e.contains("line 4"), "{e}");
+        let e = facts_record_extends(published, "", "main").expect_err("a deleted record is red");
+        assert!(e.contains("line 1"), "{e}");
     }
 
     #[test]

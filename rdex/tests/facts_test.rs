@@ -1,5 +1,18 @@
-//! `rdex::facts` (VectRE request R11): the facade's item set, its version and
-//! its record agree, and every item VectRE's sources name from rdex is in it.
+//! `rdex::facts` (VectRE request R11): the facade's item set, its version,
+//! its record and the semver baseline agree, and every item VectRE's sources
+//! name from rdex is in it.
+//!
+//! # What `FACTS_VERSION` tracks
+//!
+//! Membership **and every declared break**. Membership: an item added to or
+//! removed from `rdex/src/facts.rs` needs a new block in `rdex/facts.recorded`
+//! and a new number. Declared breaks: every block records the
+//! `rdex/semver-baseline.rev` it was written against, and the last block's
+//! must be the file's current hash. The baseline moves only with a declared
+//! break (`docs/VECTRE-HANDOFF.md` §5: the `api` step is red on a break that
+//! does not move it), so every declared break, to a facade item's signature
+//! or anywhere else in rdex or remu64, forces a new block and a new number.
+//! A block names the facade items such a break changes with `~ <path>`.
 //!
 //! # Why the source is parsed rather than rustdoc's JSON
 //!
@@ -9,29 +22,40 @@
 //! step, not a unit test. Parsing `rdex/src/facts.rs` is milliseconds, and it
 //! is exact **because the parser accepts only what that file is allowed to
 //! contain**: comments, `pub use crate::<module>::{<names>};` (or
-//! `remu64::…`), and one `pub const FACTS_VERSION: u32 = N;`. Everything a
-//! looser parser would get wrong is refused by line number instead of
-//! guessed: a glob (`*`, whose set changes when the module changes, without
-//! this file changing), a rename (`as`), an attribute (`#[cfg]` makes the
-//! compiled set depend on features), a `pub fn` / `pub type` / `pub mod` (a
-//! second API instead of a re-export), a `self`/`super` path. So the parsed
-//! set is the compiled set, and the compiler has already checked that each
-//! path resolves.
+//! `remu64::memory::…`), and one `pub const FACTS_VERSION: u32 = N;`.
+//! Everything a looser parser would get wrong is refused by line number
+//! instead of guessed: a glob (`*`, whose set changes when the module
+//! changes, without this file changing), a name that is a `pub mod` of the
+//! module it is taken from (a glob in effect), a rename (`as`), an attribute
+//! (`#[cfg]` makes the compiled set depend on features), a `pub fn` /
+//! `pub type` / `pub mod` (a second API instead of a re-export), a
+//! `self`/`super` path. So the parsed set is the compiled set, and the
+//! compiler has already checked that each path resolves.
 //!
 //! # What goes red
 //!
-//! [`the_facade_its_record_and_its_version_agree`] on the real files; the
-//! checker's own tests below inject each change on synthetic copies (an item
-//! added or removed without a new block, a new block without a new number, a
-//! new number without a change, a removal not marked `breaking:`, each
-//! refused shape), so the instrument is shown to fail on every one of them in
-//! every run, not only on the day it was written.
+//! [`the_facade_its_record_its_version_and_the_baseline_agree`] on the real
+//! files; the checker's own tests below inject each change on synthetic
+//! copies (an item added or removed without a new block, a new block without
+//! a new number, a new number without a change, a removal or a `~` not marked
+//! `breaking:`, a baseline moved without a block, each refused shape), so the
+//! instrument is shown to fail on every one of them in every run. The one
+//! thing the files alone cannot show, a block edited in place, is the `api`
+//! step's (see the last test).
 
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 
 const FACADE_SOURCE: &str = include_str!("../src/facts.rs");
 const FACADE_RECORD: &str = include_str!("../facts.recorded");
+const SEMVER_BASELINE: &str = include_str!("../semver-baseline.rev");
 const VECTRE_IMPORTS: &str = include_str!("vectre_imports.recorded");
+const THIS_TEST: &str = include_str!("facts_test.rs");
+const XTASK_SOURCE: &str = include_str!("../../xtask/src/main.rs");
+
+/// The one external module the facade may take items from: remu64's two
+/// memory types. Any wider prefix could re-export a module.
+const EXTERNAL_PREFIX: &str = "remu64::memory::";
 
 /// What `facts.rs` re-exports, as record paths (`pe_image::PeImage`,
 /// `remu64::memory::Permission`), and the number it declares.
@@ -40,6 +64,10 @@ struct Facade {
     paths: BTreeSet<String>,
     version: u32,
 }
+
+/// The names declared `pub mod` in a module's source, so a re-export of one
+/// (a whole module under one name, a glob in effect) can be refused.
+type Submodules<'a> = &'a dyn Fn(&str) -> Result<BTreeSet<String>, String>;
 
 fn is_identifier(s: &str) -> bool {
     let mut chars = s.chars();
@@ -50,8 +78,39 @@ fn is_identifier(s: &str) -> bool {
         && s != "crate"
 }
 
+fn pub_mods_in(source: &str) -> BTreeSet<String> {
+    source
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("pub mod "))
+        .filter_map(|rest| rest.split([';', ' ', '{']).next())
+        .map(str::to_string)
+        .collect()
+}
+
+/// The real resolver: `a::b::` is `rdex/src/a/b.rs` or `rdex/src/a/b/mod.rs`,
+/// and `remu64::memory::` is `remu64/src/memory.rs`.
+fn real_submodules(module: &str) -> Result<BTreeSet<String>, String> {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let (root, relative) = match module.strip_prefix("remu64::") {
+        Some(rest) => (manifest.join("../remu64/src"), rest),
+        None => (manifest.join("src"), module),
+    };
+    let relative = relative.trim_end_matches("::").replace("::", "/");
+    for candidate in [
+        root.join(format!("{relative}.rs")),
+        root.join(relative).join("mod.rs"),
+    ] {
+        if let Ok(source) = std::fs::read_to_string(&candidate) {
+            return Ok(pub_mods_in(&source));
+        }
+    }
+    Err(format!(
+        "no source file for module `{module}`; the facade takes items from modules that are files"
+    ))
+}
+
 /// One `pub use …;` statement, whitespace-joined, into record paths.
-fn parse_use(statement: &str, line: usize) -> Result<Vec<String>, String> {
+fn parse_use(statement: &str, line: usize, submodules: Submodules) -> Result<Vec<String>, String> {
     let body = statement
         .strip_prefix("pub use ")
         .and_then(|s| s.strip_suffix(';'))
@@ -85,11 +144,11 @@ fn parse_use(statement: &str, line: usize) -> Result<Vec<String>, String> {
     };
     let module = if let Some(rest) = prefix.strip_prefix("crate::") {
         rest.to_string()
-    } else if prefix.starts_with("remu64::") {
+    } else if prefix == EXTERNAL_PREFIX {
         prefix.to_string()
     } else {
         return Err(format!(
-            "line {line}: `{statement}` re-exports from `{prefix}`; the facade re-exports from `crate::<module>::` or `remu64::` only"
+            "line {line}: `{statement}` re-exports from `{prefix}`; the facade re-exports from `crate::<module>::` or `{EXTERNAL_PREFIX}` only"
         ));
     };
     let segments: Vec<&str> = module.trim_end_matches("::").split("::").collect();
@@ -101,19 +160,22 @@ fn parse_use(statement: &str, line: usize) -> Result<Vec<String>, String> {
     if names.is_empty() {
         return Err(format!("line {line}: `{statement}` re-exports nothing"));
     }
+    let modules = submodules(&module).map_err(|e| format!("line {line}: {e}"))?;
     names
         .into_iter()
         .map(|name| {
-            if is_identifier(name) {
-                Ok(format!("{module}{name}"))
-            } else {
+            if !is_identifier(name) {
                 Err(format!("line {line}: `{name}` in `{statement}` is not a plain item name; a glob, a rename or `self` would make the parsed set and the compiled set differ"))
+            } else if modules.contains(name) {
+                Err(format!("line {line}: `{name}` in `{statement}` is a `pub mod` of `{module}`; a module re-exported under one name is a glob in effect, so its items are listed one by one"))
+            } else {
+                Ok(format!("{module}{name}"))
             }
         })
         .collect()
 }
 
-fn parse_facade(source: &str) -> Result<Facade, String> {
+fn parse_facade(source: &str, submodules: Submodules) -> Result<Facade, String> {
     let mut paths = BTreeSet::new();
     let mut names = BTreeSet::new();
     let mut version = None;
@@ -161,7 +223,8 @@ fn parse_facade(source: &str) -> Result<Facade, String> {
         statement.push_str(text);
         if text.ends_with(';') {
             let (start, statement) = open.take().expect("a statement is open");
-            for path in parse_use(&statement.replace("{ ", "{").replace(" }", "}"), start)? {
+            let statement = statement.replace("{ ", "{").replace(" }", "}");
+            for path in parse_use(&statement, start, submodules)? {
                 let name = path
                     .rsplit("::")
                     .next()
@@ -189,8 +252,14 @@ struct Block {
     version: u32,
     breaking: bool,
     line: usize,
+    baseline: Option<String>,
     added: Vec<String>,
     removed: Vec<String>,
+    changed: Vec<String>,
+}
+
+fn is_commit_hash(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn parse_record(record: &str) -> Result<Vec<Block>, String> {
@@ -227,92 +296,165 @@ fn parse_record(record: &str) -> Result<Vec<Block>, String> {
                 version,
                 breaking,
                 line,
+                baseline: None,
                 added: Vec::new(),
                 removed: Vec::new(),
+                changed: Vec::new(),
             });
             continue;
         }
-        let (sign, path) = text.split_at(1);
-        let path = path.trim().to_string();
         let block = blocks
             .last_mut()
             .ok_or_else(|| format!("line {line}: `{text}` before any `version` line"))?;
-        match sign {
-            "+" => block.added.push(path),
-            "-" => block.removed.push(path),
-            _ => {
+        if let Some(hash) = text.strip_prefix("baseline:") {
+            let hash = hash.trim();
+            if !is_commit_hash(hash) {
                 return Err(format!(
-                    "line {line}: `{text}` is not a comment, a `version` line, or a `+`/`-` path"
+                    "line {line}: `{hash}` is not a full 40-digit commit hash"
                 ));
             }
+            if block.baseline.replace(hash.to_string()).is_some() {
+                return Err(format!(
+                    "line {line}: a second `baseline:` line in version {}",
+                    block.version
+                ));
+            }
+        } else if let Some(path) = text.strip_prefix('+') {
+            block.added.push(path.trim().to_string());
+        } else if let Some(path) = text.strip_prefix('-') {
+            block.removed.push(path.trim().to_string());
+        } else if let Some(path) = text.strip_prefix('~') {
+            block.changed.push(path.trim().to_string());
+        } else {
+            return Err(format!(
+                "line {line}: `{text}` is not a comment, a `version` or `baseline:` line, or a `+`/`-`/`~` path"
+            ));
         }
     }
     Ok(blocks)
 }
 
-/// The record's blocks applied in order: the item set they describe and the
-/// last version, or the first rule a block breaks.
-fn fold(blocks: &[Block]) -> Result<(BTreeSet<String>, u32), String> {
+/// What the record's blocks, applied in order, describe.
+struct Folded {
+    set: BTreeSet<String>,
+    version: u32,
+    baseline: String,
+}
+
+/// The record's blocks applied in order, or the first rule a block breaks.
+fn fold(blocks: &[Block]) -> Result<Folded, String> {
     let mut set = BTreeSet::new();
     let mut last = 0;
+    let mut previous: Option<&str> = None;
     for block in blocks {
+        let at = format!("line {}: version {}", block.line, block.version);
         if block.version != last + 1 {
             return Err(format!(
-                "line {}: version {} follows version {last}; versions start at 1 and go up by one",
-                block.line, block.version
+                "{at} follows version {last}; versions start at 1 and go up by one"
             ));
         }
-        if block.added.is_empty() && block.removed.is_empty() {
+        let baseline = block.baseline.as_deref().ok_or_else(|| {
+            format!(
+                "{at} has no `baseline:` line (the rdex/semver-baseline.rev it was written against)"
+            )
+        })?;
+        let baseline_moved = previous.is_some_and(|p| p != baseline);
+        if block.added.is_empty()
+            && block.removed.is_empty()
+            && block.changed.is_empty()
+            && !baseline_moved
+        {
             return Err(format!(
-                "line {}: version {} changes nothing; a new number with no change is a bump VectRE would chase for nothing",
-                block.line, block.version
+                "{at} changes nothing and its baseline did not move; a new number with no change is a bump VectRE would chase for nothing"
             ));
         }
-        if !block.removed.is_empty() && !block.breaking {
-            return Err(format!(
-                "line {}: version {} removes {:?} but is marked `additive`; a removal from the facade is a break, so the block says `breaking: <why>`",
-                block.line, block.version, block.removed
-            ));
+        if !block.breaking {
+            if !block.removed.is_empty() {
+                return Err(format!(
+                    "{at} removes {:?} but is marked `additive`; a removal from the facade is a break, so the block says `breaking: <why>`",
+                    block.removed
+                ));
+            }
+            if !block.changed.is_empty() {
+                return Err(format!(
+                    "{at} marks {:?} changed (`~`) but is marked `additive`; a changed item is a declared break, so the block says `breaking: <why>`",
+                    block.changed
+                ));
+            }
+            if baseline_moved {
+                return Err(format!(
+                    "{at} moves the baseline to {baseline} but is marked `additive`; the baseline moves only with a declared break, so the block says `breaking: <why>`"
+                ));
+            }
+        }
+        for path in &block.changed {
+            if !set.contains(path) || block.added.contains(path) || block.removed.contains(path) {
+                return Err(format!(
+                    "{at} marks `{path}` changed, which is not an item the facade already had and keeps in this version"
+                ));
+            }
         }
         for path in &block.removed {
             if !set.remove(path) {
                 return Err(format!(
-                    "line {}: version {} removes `{path}`, which no earlier version added",
-                    block.line, block.version
+                    "{at} removes `{path}`, which no earlier version added"
                 ));
             }
         }
         for path in &block.added {
             if !set.insert(path.clone()) {
                 return Err(format!(
-                    "line {}: version {} adds `{path}`, which is already in the facade",
-                    block.line, block.version
+                    "{at} adds `{path}`, which is already in the facade"
                 ));
             }
         }
         last = block.version;
+        previous = Some(baseline);
     }
-    Ok((set, last))
+    let baseline = previous
+        .ok_or("the record has no `version` block")?
+        .to_string();
+    Ok(Folded {
+        set,
+        version: last,
+        baseline,
+    })
+}
+
+/// The hash `rdex/semver-baseline.rev` holds: its first line that is not
+/// blank or a comment.
+fn baseline_of(rev_file: &str) -> &str {
+    rev_file
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with('#'))
+        .unwrap_or("")
 }
 
 /// The whole rule: the facade parses, the record folds, the two sets are
-/// equal, and the record's last version is the facade's number.
-fn check(source: &str, record: &str) -> Result<Facade, String> {
-    let facade = parse_facade(source).map_err(|e| format!("rdex/src/facts.rs: {e}"))?;
+/// equal, the record's last block was written against the current semver
+/// baseline, and its version is the facade's number.
+fn check(
+    source: &str,
+    record: &str,
+    baseline: &str,
+    submodules: Submodules,
+) -> Result<Facade, String> {
+    let facade = parse_facade(source, submodules).map_err(|e| format!("rdex/src/facts.rs: {e}"))?;
     let blocks = parse_record(record).map_err(|e| format!("rdex/facts.recorded: {e}"))?;
-    let (recorded, last) = fold(&blocks).map_err(|e| format!("rdex/facts.recorded: {e}"))?;
-    if recorded != facade.paths {
-        let added: Vec<&String> = facade.paths.difference(&recorded).collect();
-        let removed: Vec<&String> = recorded.difference(&facade.paths).collect();
-        let next = last + 1;
-        let header = if removed.is_empty() {
+    let folded = fold(&blocks).map_err(|e| format!("rdex/facts.recorded: {e}"))?;
+    let next = folded.version + 1;
+    if folded.set != facade.paths {
+        let added: Vec<&String> = facade.paths.difference(&folded.set).collect();
+        let removed: Vec<&String> = folded.set.difference(&facade.paths).collect();
+        let mut block = if removed.is_empty() && folded.baseline == baseline {
             format!("version {next} additive <date> (<task>)")
         } else {
             format!(
                 "version {next} breaking: <what VectRE loses, and the grep of VectRE that says whether it uses it>"
             )
         };
-        let mut block = header;
+        block.push_str(&format!("\nbaseline: {baseline}"));
         for path in &added {
             block.push_str(&format!("\n+ {path}"));
         }
@@ -323,18 +465,30 @@ fn check(source: &str, record: &str) -> Result<Facade, String> {
             "rdex::facts changed without a new version: in rdex/src/facts.rs but not in rdex/facts.recorded: {added:?}; in the record but not in facts.rs: {removed:?}.\nAppend this block to rdex/facts.recorded, raise FACTS_VERSION to {next}, and add a row to docs/VECTRE-HANDOFF.md section 6:\n\n{block}\n"
         ));
     }
-    if facade.version != last {
+    if folded.baseline != baseline {
         return Err(format!(
-            "FACTS_VERSION in rdex/src/facts.rs is {}, and the last block of rdex/facts.recorded is version {last}; the item sets agree, so either the number moved without a block saying what changed, or a block was appended and the number was not raised",
-            facade.version
+            "rdex/semver-baseline.rev names {baseline}, and the last block of rdex/facts.recorded (version {}) was written against {}: a declared break moved the baseline and FACTS_VERSION did not hear of it. Append this block, with a `~ <path>` line for each facade item the break changes, raise FACTS_VERSION to {next}, and add a row to docs/VECTRE-HANDOFF.md section 6:\n\nversion {next} breaking: <what broke, as the commit that moved the baseline says>\nbaseline: {baseline}\n",
+            folded.version, folded.baseline
+        ));
+    }
+    if facade.version != folded.version {
+        return Err(format!(
+            "FACTS_VERSION in rdex/src/facts.rs is {}, and the last block of rdex/facts.recorded is version {}; the item sets and the baseline agree, so either the number moved without a block saying what changed, or a block was appended and the number was not raised",
+            facade.version, folded.version
         ));
     }
     Ok(facade)
 }
 
 #[test]
-fn the_facade_its_record_and_its_version_agree() {
-    let facade = check(FACADE_SOURCE, FACADE_RECORD).unwrap_or_else(|e| panic!("{e}"));
+fn the_facade_its_record_its_version_and_the_baseline_agree() {
+    let facade = check(
+        FACADE_SOURCE,
+        FACADE_RECORD,
+        baseline_of(SEMVER_BASELINE),
+        &real_submodules,
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(
         facade.version,
         rdex::facts::FACTS_VERSION,
@@ -343,25 +497,32 @@ fn the_facade_its_record_and_its_version_agree() {
         rdex::facts::FACTS_VERSION
     );
     println!(
-        "rdex::facts version {}: {} items",
+        "rdex::facts version {}: {} items, baseline {}",
         facade.version,
-        facade.paths.len()
+        facade.paths.len(),
+        baseline_of(SEMVER_BASELINE)
     );
 }
 
 /// VectRE's pinned imports, each resolved against the facade: a module path
 /// (`rdex::pe_image::PeImage`) must be re-exported from exactly that module;
 /// a root path (`rdex::Frame`, `remu64::Permission`) must be in the facade by
-/// name, and the compile-time half below says it is the same item.
+/// name, and the compile-time test below says it is the same item. The
+/// record's `source:` line carries `items: N`, a floor: a truncated or
+/// emptied copy is red rather than a smaller green.
 #[test]
 fn every_item_vectre_imports_from_rdex_is_in_the_facade() {
-    let facade = parse_facade(FACADE_SOURCE).unwrap_or_else(|e| panic!("rdex/src/facts.rs: {e}"));
-    assert!(
-        VECTRE_IMPORTS
-            .lines()
-            .any(|l| l.trim_start_matches(['#', ' ']).starts_with("source: ")),
-        "rdex/tests/vectre_imports.recorded has no `source:` line; a pinned copy of another repository's imports says where and when it was taken"
-    );
+    let facade = parse_facade(FACADE_SOURCE, &real_submodules)
+        .unwrap_or_else(|e| panic!("rdex/src/facts.rs: {e}"));
+    let source_line = VECTRE_IMPORTS
+        .lines()
+        .map(|l| l.trim_start_matches(['#', ' ']))
+        .find(|l| l.starts_with("source: "))
+        .expect("rdex/tests/vectre_imports.recorded has no `source:` line; a pinned copy of another repository's imports says where and when it was taken");
+    let declared: usize = source_line
+        .split_once("items: ")
+        .and_then(|(_, n)| n.trim().parse().ok())
+        .expect("the `source:` line of rdex/tests/vectre_imports.recorded ends with `items: <distinct item count>`");
     let mut items = BTreeSet::new();
     for (index, raw) in VECTRE_IMPORTS.lines().enumerate() {
         let text = raw.trim();
@@ -381,9 +542,11 @@ fn every_item_vectre_imports_from_rdex_is_in_the_facade() {
         );
         items.insert(path.to_string());
     }
-    assert!(
-        !items.is_empty(),
-        "rdex/tests/vectre_imports.recorded lists nothing"
+    assert_eq!(
+        items.len(),
+        declared,
+        "rdex/tests/vectre_imports.recorded lists {} distinct items and its `source:` line says `items: {declared}`; a copy that lost lines (or gained them without a new `source:` line) is not VectRE's list",
+        items.len()
     );
     let names: BTreeSet<(&str, &str)> = facade
         .paths
@@ -420,9 +583,26 @@ fn every_item_vectre_imports_from_rdex_is_in_the_facade() {
         "VectRE names {} item(s) that rdex::facts does not re-export (from the module VectRE names them by, for a module path): {missing:?}. Add each to rdex/src/facts.rs with a new block in rdex/facts.recorded, or say in docs/VECTRE-HANDOFF.md section 6 what replaces it",
         missing.len()
     );
+    // The root paths are matched by name above; the coercions below are what
+    // make each name the same item, so the two lists must be the same list.
+    let root_paths: BTreeSet<&str> = items
+        .iter()
+        .map(String::as_str)
+        .filter(|p| p.matches("::").count() == 1)
+        .collect();
+    let coerced: BTreeSet<&str> = THIS_TEST
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("let _: fn("))
+        .filter_map(|rest| rest.split_once(')').map(|(ty, _)| ty))
+        .collect();
+    assert_eq!(
+        root_paths, coerced,
+        "the root-path items in rdex/tests/vectre_imports.recorded (left) and the coercions in the_root_path_items_vectre_names_are_the_facade_items (right) differ; a root path matched by name and never coerced is matched by name only"
+    );
     println!(
-        "VectRE's {} distinct rdex/remu64 items: all in rdex::facts",
-        items.len()
+        "VectRE's {} distinct rdex/remu64 items ({} by root path, each coerced): all in rdex::facts",
+        items.len(),
+        root_paths.len()
     );
 }
 
@@ -431,6 +611,7 @@ fn every_item_vectre_imports_from_rdex_is_in_the_facade() {
 /// compiler: a facade item of the same name but a different type would not
 /// coerce. (Module paths need no such line: `facts.rs` re-exports from the
 /// very module path VectRE names, which the test above compares as text.)
+/// The test above also holds this list equal to the record's root paths.
 #[test]
 fn the_root_path_items_vectre_names_are_the_facade_items() {
     let _: fn(rdex::CrashSummary) -> rdex::facts::CrashSummary = |x| x;
@@ -446,19 +627,37 @@ fn the_root_path_items_vectre_names_are_the_facade_items() {
 
 // ── The checker, shown red on each change it exists to catch ──────────────
 
+const BASE: &str = "1111111111111111111111111111111111111111";
+const MOVED: &str = "2222222222222222222222222222222222222222";
 const SOURCE_V1: &str = "//! doc\n\n/// doc\npub const FACTS_VERSION: u32 = 1;\n\n// group\npub use crate::a::{Alpha, beta};\npub use remu64::memory::Permission;\n";
-const RECORD_V1: &str = "# comment\nversion 1 additive 2026-09-24\n+ a::Alpha\n+ a::beta\n+ remu64::memory::Permission\n";
+const RECORD_V1: &str = "# comment\nversion 1 additive 2026-09-24\nbaseline: 1111111111111111111111111111111111111111\n+ a::Alpha\n+ a::beta\n+ remu64::memory::Permission\n";
 
-fn red(source: &str, record: &str) -> String {
-    match check(source, record) {
+/// Module `a` of the synthetic crate declares `pub mod inner`.
+fn synthetic_submodules(module: &str) -> Result<BTreeSet<String>, String> {
+    Ok(match module {
+        "a::" => BTreeSet::from(["inner".to_string()]),
+        _ => BTreeSet::new(),
+    })
+}
+
+fn check_at(source: &str, record: &str, baseline: &str) -> Result<Facade, String> {
+    check(source, record, baseline, &synthetic_submodules)
+}
+
+fn red_at(source: &str, record: &str, baseline: &str) -> String {
+    match check_at(source, record, baseline) {
         Ok(facade) => panic!("expected red, got green with {:?}", facade.paths),
         Err(e) => e,
     }
 }
 
+fn red(source: &str, record: &str) -> String {
+    red_at(source, record, BASE)
+}
+
 #[test]
 fn the_checker_is_green_on_a_facade_that_matches_its_record() {
-    let facade = check(SOURCE_V1, RECORD_V1).expect("the synthetic v1 agrees");
+    let facade = check_at(SOURCE_V1, RECORD_V1, BASE).expect("the synthetic v1 agrees");
     assert_eq!(facade.version, 1);
     assert_eq!(facade.paths.len(), 3);
 }
@@ -468,7 +667,10 @@ fn an_item_added_without_a_new_block_is_red() {
     let source = SOURCE_V1.replace("{Alpha, beta}", "{Alpha, Gamma, beta}");
     let e = red(&source, RECORD_V1);
     assert!(
-        e.contains("\"a::Gamma\"") && e.contains("version 2 additive") && e.contains("+ a::Gamma"),
+        e.contains("\"a::Gamma\"")
+            && e.contains("version 2 additive")
+            && e.contains("+ a::Gamma")
+            && e.contains(&format!("baseline: {BASE}")),
         "{e}"
     );
 }
@@ -486,14 +688,15 @@ fn an_item_removed_without_a_new_block_is_red_and_asks_for_a_breaking_block() {
 #[test]
 fn a_new_block_without_raising_the_number_is_red() {
     let source = SOURCE_V1.replace("{Alpha, beta}", "{Alpha, Gamma, beta}");
-    let record = format!("{RECORD_V1}version 2 additive 2026-09-25\n+ a::Gamma\n");
+    let record =
+        format!("{RECORD_V1}version 2 additive 2026-09-25\nbaseline: {BASE}\n+ a::Gamma\n");
     let e = red(&source, &record);
     assert!(
         e.contains("FACTS_VERSION in rdex/src/facts.rs is 1") && e.contains("version 2"),
         "{e}"
     );
     let raised = source.replace("= 1;", "= 2;");
-    check(&raised, &record).expect("the block and the number together are green");
+    check_at(&raised, &record, BASE).expect("the block and the number together are green");
 }
 
 #[test]
@@ -501,7 +704,7 @@ fn a_raised_number_with_no_change_is_red() {
     let source = SOURCE_V1.replace("= 1;", "= 2;");
     let e = red(&source, RECORD_V1);
     assert!(e.contains("FACTS_VERSION in rdex/src/facts.rs is 2"), "{e}");
-    let record = format!("{RECORD_V1}version 2 additive 2026-09-25\n");
+    let record = format!("{RECORD_V1}version 2 additive 2026-09-25\nbaseline: {BASE}\n");
     let e = red(&source, &record);
     assert!(e.contains("version 2 changes nothing"), "{e}");
 }
@@ -511,13 +714,14 @@ fn a_removal_in_a_block_marked_additive_is_red() {
     let source = SOURCE_V1
         .replace("{Alpha, beta}", "{Alpha}")
         .replace("= 1;", "= 2;");
-    let additive = format!("{RECORD_V1}version 2 additive 2026-09-25\n- a::beta\n");
+    let additive =
+        format!("{RECORD_V1}version 2 additive 2026-09-25\nbaseline: {BASE}\n- a::beta\n");
     let e = red(&source, &additive);
     assert!(e.contains("marked `additive`"), "{e}");
     let declared = format!(
-        "{RECORD_V1}version 2 breaking: beta is gone, VectRE does not use it (grep 2026-09-25)\n- a::beta\n"
+        "{RECORD_V1}version 2 breaking: beta is gone, VectRE does not use it (grep 2026-09-25)\nbaseline: {BASE}\n- a::beta\n"
     );
-    check(&source, &declared).expect("a declared removal is green");
+    check_at(&source, &declared, BASE).expect("a declared removal is green");
 }
 
 #[test]
@@ -527,14 +731,75 @@ fn a_skipped_or_repeated_version_number_is_red() {
         .replace("= 1;", "= 3;");
     let e = red(
         &source,
-        &format!("{RECORD_V1}version 3 additive 2026-09-25\n+ a::Gamma\n"),
+        &format!("{RECORD_V1}version 3 additive 2026-09-25\nbaseline: {BASE}\n+ a::Gamma\n"),
     );
     assert!(e.contains("version 3 follows version 1"), "{e}");
     let e = red(
         &source,
-        &format!("{RECORD_V1}version 1 additive 2026-09-25\n+ a::Gamma\n"),
+        &format!("{RECORD_V1}version 1 additive 2026-09-25\nbaseline: {BASE}\n+ a::Gamma\n"),
     );
     assert!(e.contains("version 1 follows version 1"), "{e}");
+}
+
+#[test]
+fn a_moved_semver_baseline_without_a_new_block_is_red() {
+    let e = red_at(SOURCE_V1, RECORD_V1, MOVED);
+    assert!(
+        e.contains(&format!("rdex/semver-baseline.rev names {MOVED}"))
+            && e.contains(&format!("written against {BASE}"))
+            && e.contains("version 2 breaking:"),
+        "{e}"
+    );
+    // The same move, declared: a block at the new baseline and a new number,
+    // with or without a `~` naming the facade items it changes.
+    let source = SOURCE_V1.replace("= 1;", "= 2;");
+    let bare =
+        format!("{RECORD_V1}version 2 breaking: PeImage::load re-typed\nbaseline: {MOVED}\n");
+    check_at(&source, &bare, MOVED).expect("a break outside the facade is one block, no paths");
+    let named = format!("{bare}~ a::Alpha\n");
+    check_at(&source, &named, MOVED).expect("a break to a facade item names it with `~`");
+    // ... but not at the old number.
+    let e = red_at(SOURCE_V1, &named, MOVED);
+    assert!(e.contains("FACTS_VERSION in rdex/src/facts.rs is 1"), "{e}");
+}
+
+#[test]
+fn a_moved_baseline_or_a_changed_item_in_a_block_marked_additive_is_red() {
+    let source = SOURCE_V1.replace("= 1;", "= 2;");
+    let moved = format!("{RECORD_V1}version 2 additive 2026-09-25\nbaseline: {MOVED}\n");
+    let e = red_at(&source, &moved, MOVED);
+    assert!(
+        e.contains("moves the baseline") && e.contains("marked `additive`"),
+        "{e}"
+    );
+    let changed =
+        format!("{RECORD_V1}version 2 additive 2026-09-25\nbaseline: {BASE}\n~ a::Alpha\n");
+    let e = red(&source, &changed);
+    assert!(e.contains("marks [\"a::Alpha\"] changed"), "{e}");
+    let absent = format!("{RECORD_V1}version 2 breaking: gone\nbaseline: {MOVED}\n~ a::Gamma\n");
+    let e = red_at(&source, &absent, MOVED);
+    assert!(e.contains("marks `a::Gamma` changed"), "{e}");
+}
+
+#[test]
+fn a_record_line_the_grammar_does_not_know_is_refused_not_a_panic() {
+    for (line, expected) in [
+        ("\u{2014} a::beta", "is not a comment"),
+        ("\u{2212} a::beta", "is not a comment"),
+        ("baseline: 123", "not a full 40-digit commit hash"),
+        (
+            "baseline: 3333333333333333333333333333333333333333",
+            "a second `baseline:` line",
+        ),
+    ] {
+        let e = red(SOURCE_V1, &format!("{RECORD_V1}{line}\n"));
+        assert!(
+            e.contains(expected) && e.contains("line 7"),
+            "`{line}`: {e}"
+        );
+    }
+    let no_baseline = RECORD_V1.replace(&format!("baseline: {BASE}\n"), "");
+    assert!(red(SOURCE_V1, &no_baseline).contains("has no `baseline:` line"));
 }
 
 #[test]
@@ -546,13 +811,26 @@ fn every_shape_the_parser_cannot_read_exactly_is_refused_by_line() {
             "not a plain item name",
         ),
         ("pub use crate::a::{self};", "not a plain item name"),
+        ("pub use crate::a::inner;", "is a `pub mod` of `a::`"),
+        (
+            "pub use crate::a::{Gamma, inner};",
+            "is a `pub mod` of `a::`",
+        ),
         ("#[cfg(feature = \"parallel\")]", "is not a comment"),
         ("pub fn helper() {}", "is not a comment"),
         ("pub type Alias = u8;", "is not a comment"),
         ("pub mod inner {}", "is not a comment"),
         (
             "pub use super::a::Alpha;",
-            "`crate::<module>::` or `remu64::` only",
+            "`crate::<module>::` or `remu64::memory::` only",
+        ),
+        (
+            "pub use remu64::memory;",
+            "`crate::<module>::` or `remu64::memory::` only",
+        ),
+        (
+            "pub use remu64::Engine;",
+            "`crate::<module>::` or `remu64::memory::` only",
         ),
         ("pub use crate::Frame;", "never from the crate root"),
         ("pub use crate::a::{b::{C}};", "nests braces"),
@@ -573,24 +851,51 @@ fn every_shape_the_parser_cannot_read_exactly_is_refused_by_line() {
     assert!(red(&second, RECORD_V1).contains("a second FACTS_VERSION"));
 }
 
+/// The resolver the real check uses finds real submodules: `rtti` declares
+/// `pub mod msvc`, so `pub use crate::rtti::msvc;` is refused on the real
+/// crate, not only on the synthetic one.
+#[test]
+fn the_real_resolver_sees_the_submodules_of_a_real_module() {
+    let rtti = real_submodules("rtti::").expect("rdex/src/rtti/mod.rs");
+    assert!(
+        ["itanium", "msvc", "rust"]
+            .iter()
+            .all(|m| rtti.contains(*m)),
+        "{rtti:?}"
+    );
+    real_submodules("remu64::memory::").expect("remu64/src/memory.rs");
+    assert!(real_submodules("no_such_module::").is_err());
+}
+
 #[test]
 fn a_multi_line_use_as_rustfmt_writes_it_parses_to_the_same_set() {
     let source = SOURCE_V1.replace(
         "pub use crate::a::{Alpha, beta};",
         "pub use crate::a::{\n    Alpha,\n    beta,\n};",
     );
-    let facade = check(&source, RECORD_V1).expect("rustfmt's layout is the same set");
+    let facade = check_at(&source, RECORD_V1, BASE).expect("rustfmt's layout is the same set");
     assert!(facade.paths.contains("a::Alpha") && facade.paths.contains("a::beta"));
 }
 
-/// The limit, stated where it is tested: a block already in the record,
-/// edited in place, is indistinguishable from one written that way. This
-/// test is green on purpose, so the day someone closes the gap (by comparing
-/// with the record on `main`, say) it goes red and this comment goes with it.
+/// A block already published, edited in place, looks from the files alone
+/// exactly like one written that way (the first half, green on purpose).
+/// So the guard is where git is: the gate's `api` step refuses a record
+/// that does not extend, byte for byte, the copy on `origin/main` and on
+/// `main` (the second half: that guard exists and the step calls it).
 #[test]
-fn an_existing_block_edited_in_place_is_not_seen_and_this_test_says_so() {
+fn an_existing_block_edited_in_place_is_the_api_steps_to_refuse_and_it_does() {
     let source = SOURCE_V1.replace("{Alpha, beta}", "{Alpha, Gamma, beta}");
     let record = RECORD_V1.replace("+ a::beta\n", "+ a::beta\n+ a::Gamma\n");
-    check(&source, &record)
+    check_at(&source, &record, BASE)
         .expect("an in-place edit of version 1 is not detectable from the files alone");
+    for needle in [
+        "const FACTS_RECORD_FILE: &str = \"rdex/facts.recorded\";",
+        "fn facts_record_extends(",
+        "check_facts_record(workspace)?",
+    ] {
+        assert!(
+            XTASK_SOURCE.contains(needle),
+            "xtask/src/main.rs no longer contains `{needle}`: the api step's guard against an edited facts.recorded block is gone, and nothing else sees that edit"
+        );
+    }
 }

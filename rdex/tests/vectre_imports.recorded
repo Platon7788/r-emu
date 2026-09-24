@@ -1,14 +1,17 @@
 # Every rdex item VectRE's sources name, pinned so `rdex/tests/facts_test.rs`
 # can check each one is reachable through `rdex::facts` (VectRE request R11).
 #
-# source: D:\GitHub\Rust_Projects\VectRE, branch `stage-quality-hardening`,
-#   commit 65807ea (2026-09-23), working tree as found on 2026-09-24 (its only
-#   uncommitted rdex-facing edit adds `PeRuntimeFunction` to seeds.rs's import,
-#   already named by directories.rs); read with
-#   `grep -rn "rdex" --include=*.rs crates` over every `use rdex::…` line and
-#   block and every `rdex::…` path in code (not in comments).
+# source: VectRE `stage-quality-hardening` at 65807ea (2026-09-23), working tree as found on 2026-09-24; items: 41
 #
-# One line per (item, file): `<path> <file>`. Items only; an enum variant or a
+# The `source:` line above is read by the test: `items:` is the number of
+# distinct paths below, and a copy with fewer (or more) is red. The working
+# tree's only uncommitted rdex-facing edit adds `PeRuntimeFunction` to
+# seeds.rs's import, already named by directories.rs. Read with
+# `grep -rn "rdex" --include=*.rs crates` in D:\GitHub\Rust_Projects\VectRE,
+# over every `use rdex::…` line and block and every `rdex::…` path in code
+# (not in comments).
+#
+# One line per (item, file): `<path> <file>`, 54 lines. Items only; an enum variant or a
 # method (`rdex::LdrList::InLoadOrder`, `PeImage::load`) is reached through
 # its type and is listed as the type. The two `remu64::` lines are the
 # remu64 types vect-image imports only to call rdex with (a `&dyn MemoryTrait`

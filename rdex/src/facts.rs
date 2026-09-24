@@ -5,8 +5,8 @@
 //! eleven rdex modules and the crate root directly and `vect-ui` two more
 //! paths, so a change that touched what VectRE relies on could land anywhere
 //! in rdex. This module is the one place it now shows up: **import from
-//! `rdex::facts`**, and a change to what this module offers moves
-//! [`FACTS_VERSION`].
+//! `rdex::facts`**, and pin [`FACTS_VERSION`], which moves on every change to
+//! what this module holds and on every declared break.
 //!
 //! # What it is, and what it is not
 //!
@@ -28,43 +28,58 @@
 //!   field or one signature away from those, which VectRE's code handles
 //!   without naming ([`ModuleInfo`] out of `list_modules`, [`ModuleHit`] and
 //!   [`WalkStop`] inside a [`Frame`], [`Refusal`] inside [`Diagnostics`],
-//!   [`PtrTable`] out of [`pointer_tables_with_diagnostics`], …). Two items
-//!   are remu64's rather than rdex's — [`MemoryTrait`] and [`Permission`] —
-//!   because the signatures here take and return them, and a facade whose
-//!   signatures name types it cannot supply is not one place.
+//!   [`PtrTable`] out of [`pointer_tables_with_diagnostics`], …). Stated
+//!   exactly, and checked by hand on 2026-09-24: **the free functions here
+//!   and the methods of [`ProcessTrait`] name no type outside this module**
+//!   other than `std`'s and `anyhow`'s — which is why [`TypeInfo`] (the
+//!   optional argument of [`pointer_tables_with_diagnostics`]) and
+//!   [`ThreadContext`], [`SyntheticPeb`] and [`DynamicFunctionTable`]
+//!   (`ProcessTrait` answers) are here, and why two items are remu64's
+//!   rather than rdex's, [`MemoryTrait`] and [`Permission`]. The inherent
+//!   methods of the types here (`PeImage`'s, `MinidumpLoader`'s) are not
+//!   covered by that sentence: they name more of rdex than a facade should.
 //! * **What is not in it:** deeper payloads (the class and vtable ids inside a
-//!   [`TableShape`], the jump-table sites, the unwind codes), the emulator and
-//!   the executor (VectRE does not run guest code through rdex), and every
-//!   reader VectRE does not call. Each stays reachable at its module path; if
-//!   VectRE starts naming one, it comes in here with a version bump.
+//!   [`TableShape`] or a [`TypeInfo`], the jump-table sites, the unwind
+//!   codes), the emulator and the executor (VectRE does not run guest code
+//!   through rdex), and every reader VectRE does not call. Each stays
+//!   reachable at its module path; if VectRE starts naming one, it comes in
+//!   here with a version bump.
 //!
 //! # The version, and the instrument behind it
 //!
-//! `rdex/facts.recorded` is the history of this module's item set: one
+//! `rdex/facts.recorded` is this module's history: one
 //! `version N additive <date>` or `version N breaking: <why>` block per
-//! version, each listing the paths it added (`+`) and removed (`-`). The test
-//! `rdex/tests/facts_test.rs` parses this file's `pub use` lines, folds the
-//! record's blocks, and is red unless the two sets are equal and the record's
-//! last version is [`FACTS_VERSION`]. So an item added or removed here without
-//! a new block and a new number is red; a new number without a change is red
-//! (an empty block); a removal in a block not marked `breaking:` is red. The
-//! parser accepts only what this file is made of — comments, `pub use` of
-//! named items, and the one constant — and is red on anything else (a glob, a
-//! rename, a `#[cfg]`, a `pub fn`), because each of those would make the
-//! parsed set and the compiled set two different things.
+//! version, each with the `rdex/semver-baseline.rev` it was written against
+//! (`baseline: <hash>`) and the paths it added (`+`), removed (`-`) or kept
+//! but changed by a declared break (`~`). The test `rdex/tests/facts_test.rs`
+//! parses this file's `pub use` lines, folds the record's blocks, and is red
+//! unless the two sets are equal, the last block's baseline is the current
+//! `rdex/semver-baseline.rev`, and the last block's number is
+//! [`FACTS_VERSION`]. So **`FACTS_VERSION` tracks membership plus every
+//! declared break**: an item added or removed here needs a new block and a
+//! new number; and since the baseline moves only with a declared break (the
+//! gate's `api` step, `docs/VECTRE-HANDOFF.md` §5), a break to a facade
+//! item's signature, or anywhere else in rdex or remu64, needs one too. A
+//! new number without a change is red, and so is a removal, a `~` or a moved
+//! baseline in a block not marked `breaking:`. The parser accepts only what
+//! this file is made of — comments, `pub use` of named items, and the one
+//! constant — and is red on anything else (a glob, a name that is a
+//! submodule, a rename, a `#[cfg]`, a `pub fn`), because each of those would
+//! make the parsed set and the compiled set two different things.
 //!
-//! What the test cannot see: an existing block edited in place, rather than a
-//! new block appended. That is a modified line in a reviewed diff, not an
-//! accident; the rule is in `docs/VECTRE-HANDOFF.md` §6. Removing an item
-//! from this module is also a break `cargo semver-checks` reports (the gate's
-//! `api` step), once `rdex/semver-baseline.rev` names a commit that has it.
+//! What the files alone cannot show, a block edited in place rather than a
+//! new one appended, the gate's `api` step refuses: the record must extend,
+//! byte for byte, its copy on `origin/main` and on `main`.
 
-/// The version of this module's item set. It moves by one every time an item
-/// is added to or removed from [`facts`](self), and `rdex/facts.recorded` says
+/// The version of this module: it moves by one every time an item is added
+/// to or removed from [`facts`](self), and every time a declared break moves
+/// `rdex/semver-baseline.rev` (a break to a facade item's signature or
+/// anywhere else in rdex or remu64). It moves on nothing else: an additive
+/// change outside this module leaves it alone. `rdex/facts.recorded` says
 /// what each version changed.
 ///
-/// A consumer that wants to hear about every change can pin it at compile
-/// time: `const _: () = assert!(rdex::facts::FACTS_VERSION == 1);`.
+/// To hear about every such change at one line of your build:
+/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 1);`.
 pub const FACTS_VERSION: u32 = 1;
 
 // ── PE image: loading a file, the headers of a mapped one ──────────────────
@@ -103,6 +118,7 @@ pub use crate::pe_seeds::{
 pub use crate::pointer_tables::{
     PointerTablesError, PtrTable, TableEnd, TableShape, pointer_tables_with_diagnostics,
 };
+pub use crate::rtti::TypeInfo;
 
 // ── Minidump: the loader, its captured memory (R4), its streams ────────────
 pub use crate::minidump_loader::{ExceptionRecord, MinidumpLoader};
@@ -115,9 +131,12 @@ pub use crate::minidump_modules::{CrashSummary, HiddenEvidence, HiddenModule};
 pub use crate::peb::LdrList;
 
 // ── Process: what a dump (or any process source) answers ───────────────────
+pub use crate::peb::SyntheticPeb;
 pub use crate::process_trait::{
-    HandleEntry, ModuleHit, ModuleInfo, ProcessArchitecture, ProcessTrait, VmMemory,
+    DynamicFunctionTable, HandleEntry, ModuleHit, ModuleInfo, ProcessArchitecture, ProcessTrait,
+    VmMemory,
 };
+pub use crate::thread_context::ThreadContext;
 
 // ── Diagnostics: what a reader skipped, noted or refused ───────────────────
 pub use crate::diagnostics::{Diagnostics, Refusal, Severity};

@@ -1,26 +1,37 @@
-# The history of `rdex::facts`' item set (VectRE request R11, task R11).
+# The history of `rdex::facts` (VectRE request R11, task R11): what the
+# facade holds, and every declared break it has heard of.
 #
 # Read by `rdex/tests/facts_test.rs`, which folds the blocks below in order and
 # is red unless the result is exactly the set of paths `rdex/src/facts.rs`
-# re-exports, and the last block's number is `rdex::facts::FACTS_VERSION`.
+# re-exports, the last block's `baseline:` is the hash in
+# `rdex/semver-baseline.rev`, and the last block's number is
+# `rdex::facts::FACTS_VERSION`. So FACTS_VERSION moves on membership (an item
+# added or removed) AND on every declared break (the baseline moves only with
+# one, docs/VECTRE-HANDOFF.md §5), whether or not the break touches a facade
+# item.
 #
 # Grammar (anything else is red, with its line number):
-#   version <N> additive <note>     a block that only adds
-#   version <N> breaking: <why>     a block that removes (it may also add)
+#   version <N> additive <note>     a block that only adds, at an unmoved baseline
+#   version <N> breaking: <why>     a block that removes, changes, or moves the baseline
+#   baseline: <40-digit hash>       exactly one per block: rdex/semver-baseline.rev when written
 #   + <path>                        added in this block
-#   - <path>                        removed in this block
+#   - <path>                        removed in this block (breaking: only)
+#   ~ <path>                        kept, but changed by this block's declared break (breaking: only)
 #   # ...                           a comment; blank lines are ignored
-# Versions start at 1 and go up by one. A block with no `+`/`-` line is red: a
-# new number with nothing changed is a bump VectRE would chase for nothing.
-# `<path>` is the `pub use` path without `crate::` (`pe_image::PeImage`), or
-# the external crate's full path (`remu64::memory::MemoryTrait`).
+# Versions start at 1 and go up by one. A block that neither lists a path nor
+# moves the baseline is red: a new number with nothing changed is a bump
+# VectRE would chase for nothing. `<path>` is the `pub use` path without
+# `crate::` (`pe_image::PeImage`), or `remu64::memory::<name>`.
 #
-# To change the facade: edit `rdex/src/facts.rs`, append ONE new block here
-# listing exactly what moved, raise `FACTS_VERSION` to its number, and add a
-# row to `docs/VECTRE-HANDOFF.md` §6. Never edit a block that is already on
-# `main`: VectRE may have pinned its number.
+# To change the facade, or after a commit that moves rdex/semver-baseline.rev:
+# append ONE new block here (with the new baseline, and a `~` line for each
+# facade item the break changes), raise `FACTS_VERSION` to its number, and add
+# a row to `docs/VECTRE-HANDOFF.md` §6. Never edit a block that is already on
+# `origin/main` or `main`: VectRE may have pinned its number, and the gate's
+# `api` step refuses a record that does not extend those copies byte for byte.
 
-version 1 additive 2026-09-24 (task R11: VectRE's rdex imports on 65807ea, R2, R4, the typed doors)
+version 1 additive 2026-09-24 (task R11: VectRE's rdex imports on 65807ea, R2, R4, the typed doors, the types the signatures name)
+baseline: 392c056fb8c4713c16a26147624b107a62245369
 # PE image
 + limits::MAX_IMAGE_SIZE
 + pe_image::MappedHeaders
@@ -76,6 +87,7 @@ version 1 additive 2026-09-24 (task R11: VectRE's rdex imports on 65807ea, R2, R
 + pointer_tables::TableEnd
 + pointer_tables::TableShape
 + pointer_tables::pointer_tables_with_diagnostics
++ rtti::TypeInfo
 # Minidump: loader, captured memory (R4), streams
 + minidump_loader::ExceptionRecord
 + minidump_loader::MinidumpLoader
@@ -97,6 +109,9 @@ version 1 additive 2026-09-24 (task R11: VectRE's rdex imports on 65807ea, R2, R
 + process_trait::ProcessArchitecture
 + process_trait::ProcessTrait
 + process_trait::VmMemory
++ process_trait::DynamicFunctionTable
++ peb::SyntheticPeb
++ thread_context::ThreadContext
 # Diagnostics
 + diagnostics::Diagnostics
 + diagnostics::Refusal
