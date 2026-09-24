@@ -69,8 +69,10 @@
 //! address and so has no single right answer to compare.
 
 use proptest::prelude::*;
+use proptest::test_runner::TestRunner;
 use remu64::memory::MemoryTrait;
 use remu64::{AccessKind, CowMemory, EmulatorError, OwnedMemory, Permission};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// Page size under test. Deliberately the real [`remu64::DEFAULT_PAGE_SIZE`]
 /// rather than something small: `CowMemory`'s bloom filter hashes
@@ -720,15 +722,47 @@ fn snap_op_strategy() -> impl Strategy<Value = SnapOp> {
 /// **every** memory alive is re-probed against its model — so a write that
 /// leaks into another clone is caught at the step that made it, in the clone
 /// it leaked into.
-fn compare_clones(mem: SharedCow, model: Model, ops: &[SnapOp]) -> Result<(), TestCaseError> {
+fn compare_clones(
+    mem: SharedCow,
+    model: Model,
+    ops: &[SnapOp],
+    reach: &AtomicU64,
+) -> Result<(), TestCaseError> {
     let mut alive: Vec<(SharedCow, Model)> = vec![(mem, model)];
     for (i, &step) in ops.iter().enumerate() {
         let n = alive.len();
         match step {
             SnapOp::On { on, op } => {
-                let (mem, model) = &mut alive[on as usize % n];
+                let acting = on as usize % n;
+                // The reach: a write or protect that succeeds on a page the
+                // acting memory's overlay holds while another live memory's
+                // overlay holds it too — the step that must copy a shared
+                // page rather than edit it, asked before the step runs.
+                let pages = match op {
+                    Op::Write { at, len, .. } => {
+                        let first = page_index(ORIGIN + at as u64);
+                        Some(first..=page_index(ORIGIN + at as u64 + len as u64 - 1))
+                    }
+                    Op::Protect { first, count, .. } => {
+                        Some(first as usize..=first as usize + count as usize - 1)
+                    }
+                    _ => None,
+                };
+                let shared_overlay_page = pages.is_some_and(|mut pages| {
+                    pages.any(|page| {
+                        alive[acting].1.overlay[page].is_some()
+                            && alive
+                                .iter()
+                                .enumerate()
+                                .any(|(k, (_, other))| k != acting && other.overlay[page].is_some())
+                    })
+                });
+                let (mem, model) = &mut alive[acting];
                 let real = apply(mem, op);
                 let want = apply_model(model, op);
+                if shared_overlay_page && real.is_ok() {
+                    reach.fetch_add(1, Relaxed);
+                }
                 prop_assert!(
                     agree(&real, &want),
                     "step {i} {step:?}: got {}, model says {}{}",
@@ -959,22 +993,6 @@ proptest! {
         compare(&mut mem, &mut model, &ops)?;
     }
 
-    /// Clones are independent copies (task COWSNAP). `CowMemory`'s clone
-    /// shares its overlay's pages and copies one only when a clone writes it,
-    /// which is invisible by contract: random interleavings of accesses,
-    /// mapping operations, resets, clones and drops across up to four clones
-    /// must leave each one answering exactly as its own deep-copied model does,
-    /// on every result and on the whole address space after every step.
-    #[test]
-    fn clones_are_independent_and_each_agrees_with_its_own_model(
-        layout in base_strategy(),
-        ops in prop::collection::vec(snap_op_strategy(), 1..=12),
-    ) {
-        let mem = SharedCow::new(std::sync::Arc::new(build_base(&layout)));
-        let model = Model::new(std::array::from_fn(|i| layout[i].map(Perms::get)));
-        compare_clones(mem, model, &ops)?;
-    }
-
     /// The same model with an empty base describes a bare `OwnedMemory`, so the
     /// two implementations are checked against one specification rather than
     /// two. Where they genuinely differ — `CowMemory`'s page copies, its
@@ -1025,6 +1043,58 @@ proptest! {
             }
         }
     }
+}
+
+/// How many successful writes or protects, over one run of
+/// [`clones_are_independent_and_each_agrees_with_its_own_model`], acted on a
+/// page that the acting memory's overlay held while another live memory's
+/// overlay held it too. The seed is random per run, so this is a floor under
+/// the least any run was seen to reach, not an identity.
+///
+/// measured: 2026-09-24 (task COWSNAP fix round 1), 30 runs of 1,024 cases,
+/// debug build: 21..46 per run, median 31. The floor is 10, under half the
+/// least run, because a floor at the observed minimum would fail on some
+/// future random seed with nothing wrong. What it catches is the generator
+/// no longer reaching the path at all: with clones taken out of the
+/// generator (`SnapOp::Clone` weighted 0) the tally is 0.
+const SHARED_OVERLAY_STEP_FLOOR: u64 = 10;
+
+/// Clones are independent copies (task COWSNAP). `CowMemory`'s clone
+/// shares its overlay's pages and copies one only when a clone writes it,
+/// which is invisible by contract: random interleavings of accesses,
+/// mapping operations, resets, clones and drops across up to four clones
+/// must leave each one answering exactly as its own deep-copied model does,
+/// on every result and on the whole address space after every step.
+///
+/// Run through [`TestRunner`] rather than `proptest!` so the reach can be
+/// asserted after the last case: a property whose generator stopped producing
+/// the one step that matters — a write to a page another clone shares — would
+/// otherwise pass on nothing ([`SHARED_OVERLAY_STEP_FLOOR`]).
+#[test]
+fn clones_are_independent_and_each_agrees_with_its_own_model() {
+    let reach = AtomicU64::new(0);
+    let strategy = (
+        base_strategy(),
+        prop::collection::vec(snap_op_strategy(), 1..=12),
+    );
+    let mut runner = TestRunner::new(config());
+    let outcome = runner.run(&strategy, |(layout, ops)| {
+        let mem = SharedCow::new(std::sync::Arc::new(build_base(&layout)));
+        let model = Model::new(std::array::from_fn(|i| layout[i].map(Perms::get)));
+        compare_clones(mem, model, &ops, &reach)
+    });
+    if let Err(failure) = outcome {
+        panic!("{failure}");
+    }
+    let reached = reach.load(Relaxed);
+    println!(
+        "clone property: {reached} successful writes or protects on a page another live clone's overlay also held, over {} cases (floor {SHARED_OVERLAY_STEP_FLOOR})",
+        config().cases
+    );
+    assert!(
+        reached >= SHARED_OVERLAY_STEP_FLOOR,
+        "only {reached} steps wrote or protected a page another live clone's overlay also held; the floor is {SHARED_OVERLAY_STEP_FLOOR}. The generator has stopped reaching the copy-on-write path this property exists for"
+    );
 }
 
 /// A `CowMemory` cannot unmap what its base holds, so it refuses — it does not
