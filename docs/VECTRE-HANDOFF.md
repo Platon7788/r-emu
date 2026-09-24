@@ -1644,10 +1644,17 @@ door by `cancel_latency.rs`):
    only while work remains, and a token set during the last ask gives the
    complete result;
 4. sticky — the first `true` cancels the call;
-5. what a cancelled call built is freed off your thread: on rayon's pool
-   under the `parallel` feature (the default); inline without it. Half a
-   million starts' evidence lists took 61–72 ms to free on the Chromium
-   image, a finished map as much again — that is why.
+5. what a cancelled call built is freed off your thread, in every feature
+   shape — yours (`default-features = false`) included: on one `std` thread,
+   `rdex-cancel-reaper`, started by the first cancel that has anything to
+   free and parked in `recv` for the rest of the process (fix round 1, F1;
+   the first cut freed inline without `parallel`, and your shape then took
+   75–101 ms per cancel on `msedge.dll`). Half a million starts' evidence
+   lists took 61–72 ms to free on the Chromium image, a finished map as much
+   again — that is why. The queue holds only what cancelled calls had
+   already allocated; if the thread cannot be started, the free happens
+   inline, the one path on your thread (`rdex::cancel`'s `reap` doc argues
+   the lifetime, the memory bound and process exit).
 
 **The doors (exact signatures):**
 
