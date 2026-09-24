@@ -630,20 +630,29 @@ fn read_semver_baseline(workspace: &Path) -> Result<String, String> {
     parse_semver_baseline(&text)
 }
 
-/// The first non-comment line of the baseline file, which must be a git
-/// object hash (7 to 40 hex digits).
+/// The first non-comment line of the baseline file, abbreviated for the
+/// command line; see [`parse_semver_baseline_full`].
 fn parse_semver_baseline(text: &str) -> Result<String, String> {
+    let hash = parse_semver_baseline_full(text)?;
+    Ok(hash[..SEMVER_BASELINE_ABBREV].to_string())
+}
+
+/// The first non-comment line of the baseline file, which must be a full
+/// 40-digit commit hash (R11 fix round 2: `rdex/facts.recorded` records it
+/// per block and compares by equality, so the two files name a commit one
+/// way).
+fn parse_semver_baseline_full(text: &str) -> Result<String, String> {
     let hash = text
         .lines()
         .map(str::trim)
         .find(|line| !line.is_empty() && !line.starts_with('#'))
         .ok_or_else(|| format!("{SEMVER_BASELINE_FILE} names no commit"))?;
-    if hash.len() < 7 || hash.len() > 40 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if hash.len() != 40 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(format!(
-            "{SEMVER_BASELINE_FILE} holds `{hash}`, which is not a git commit hash"
+            "{SEMVER_BASELINE_FILE} holds `{hash}`, which is not a full 40-digit git commit hash"
         ));
     }
-    Ok(hash[..hash.len().min(SEMVER_BASELINE_ABBREV)].to_string())
+    Ok(hash.to_string())
 }
 
 /// How the baseline file moved since the baseline commit: the fact the
@@ -669,6 +678,10 @@ struct BaselineMove {
     commit: String,
     /// Its message carries a line starting `breaking:`.
     declared: bool,
+    /// The hash the file names is the one its parent named: the commit
+    /// edited the file (a comment, whitespace) without moving it. R11 fix
+    /// round 2: such an edit is refused, `breaking:` line or not.
+    keeps_hash: bool,
 }
 
 impl BaselineMove {
@@ -719,9 +732,27 @@ fn baseline_moved(workspace: &Path, baseline: &str) -> Result<BaselineMoved, Str
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
-    Ok(parse_baseline_moves(&String::from_utf8_lossy(
-        &output.stdout,
-    )))
+    let mut moved = parse_baseline_moves(&String::from_utf8_lossy(&output.stdout));
+    if let BaselineMoved::Committed(moves) = &mut moved {
+        // The hash each mover names against its parent's. `--diff-filter=M`
+        // means the parent has the file. A side that does not parse is not
+        // "the same hash": that is a different refusal, made where the file
+        // is read.
+        let hash_at = |spec: String| -> Result<Option<String>, String> {
+            let shown = git(&["show", &spec])?;
+            Ok(shown
+                .status
+                .success()
+                .then(|| parse_semver_baseline_full(&String::from_utf8_lossy(&shown.stdout)).ok())
+                .flatten())
+        };
+        for mv in moves.iter_mut() {
+            let after = hash_at(format!("{}:{SEMVER_BASELINE_FILE}", mv.commit))?;
+            let before = hash_at(format!("{}^:{SEMVER_BASELINE_FILE}", mv.commit))?;
+            mv.keeps_hash = after.is_some() && after == before;
+        }
+    }
+    Ok(moved)
 }
 
 /// The `%H%x00%B%x01` records of [`baseline_moved`]'s `git log`.
@@ -733,6 +764,7 @@ fn parse_baseline_moves(log: &str) -> BaselineMoved {
             Some(BaselineMove {
                 commit: commit.trim().to_string(),
                 declared: message_has_breaking_line(message),
+                keeps_hash: false,
             })
         })
         .collect();
@@ -878,6 +910,17 @@ fn api_reference(
             movers: Vec::new(),
         }),
         BaselineMoved::Committed(moves) => {
+            let kept: Vec<&str> = moves
+                .iter()
+                .filter(|m| m.keeps_hash)
+                .map(BaselineMove::short)
+                .collect();
+            if !kept.is_empty() {
+                return Err(format!(
+                    "{SEMVER_BASELINE_FILE} was edited by {} without changing the hash it names; a `breaking:` line with no baseline change declares nothing, and `rdex/facts.recorded` (which records the hash per FACTS_VERSION) would not hear of it. Move the file to the parent of the breaking commit, or revert the edit.",
+                    kept.join(", ")
+                ));
+            }
             let undeclared: Vec<&str> = moves
                 .iter()
                 .filter(|m| !m.declared)
@@ -1110,8 +1153,23 @@ fn facts_record_extends(published: &str, tree: &str, reference: &str) -> Result<
     ))
 }
 
-/// [`facts_record_extends`] against each of [`FACTS_PUBLISHED_REFS`] that
-/// exists and holds the file; returns the line the step prints.
+/// [`facts_record_extends`] against the record this branch **inherited**
+/// from each of [`FACTS_PUBLISHED_REFS`]: the file at `merge-base HEAD
+/// <ref>`, not at the ref's tip (fix round 2). The tip is wrong twice: a
+/// branch cut before a record reached `main` inherited none and would be
+/// told to restore blocks it never saw, and a branch behind `main` would be
+/// held to blocks appended after it forked. The merge base is what the
+/// branch was given, so a block it changed is a block it had; on `main`
+/// itself the merge base is `HEAD`, so the rule there is unchanged.
+///
+/// Each ref ends one of three ways, each named in the printed line: the
+/// ref is absent; the ref exists and the merge base holds no record (a
+/// pass: nothing was published to this branch, so there is nothing to
+/// edit); the record there is extended. When **neither** ref exists the
+/// step is red: that clone has nothing to compare with, and a guard that
+/// passes a clone where it measured nothing is the kind of green this gate
+/// is built not to print (`git fetch origin main`, or create `main`, and
+/// re-run).
 fn check_facts_record(workspace: &Path) -> Result<String, String> {
     let git = |args: &[&str]| {
         Command::new("git")
@@ -1123,10 +1181,31 @@ fn check_facts_record(workspace: &Path) -> Result<String, String> {
     };
     let tree = std::fs::read_to_string(workspace.join(FACTS_RECORD_FILE)).unwrap_or_default();
     let mut compared = Vec::new();
+    let mut present = 0;
     for reference in FACTS_PUBLISHED_REFS {
-        let spec = format!("{reference}:{FACTS_RECORD_FILE}");
+        let resolved = git(&[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{reference}^{{commit}}"),
+        ])?;
+        if !resolved.status.success() {
+            compared.push(format!("{reference}: ref absent"));
+            continue;
+        }
+        present += 1;
+        let base = git(&["merge-base", "HEAD", reference])?;
+        if !base.status.success() {
+            return Err(format!(
+                "git merge-base HEAD {reference} failed: {}",
+                String::from_utf8_lossy(&base.stderr).trim()
+            ));
+        }
+        let base = String::from_utf8_lossy(&base.stdout).trim().to_string();
+        let short = &base[..base.len().min(SEMVER_BASELINE_ABBREV)];
+        let spec = format!("{base}:{FACTS_RECORD_FILE}");
         if !git(&["cat-file", "-e", &spec])?.status.success() {
-            compared.push(format!("{reference}: no record yet"));
+            compared.push(format!("{reference}: no record at the merge base {short}"));
             continue;
         }
         let shown = git(&["show", &spec])?;
@@ -1136,8 +1215,14 @@ fn check_facts_record(workspace: &Path) -> Result<String, String> {
                 String::from_utf8_lossy(&shown.stderr).trim()
             ));
         }
-        facts_record_extends(&String::from_utf8_lossy(&shown.stdout), &tree, reference)?;
-        compared.push(format!("{reference}: extended"));
+        let at = format!("{reference} (the merge base {short})");
+        facts_record_extends(&String::from_utf8_lossy(&shown.stdout), &tree, &at)?;
+        compared.push(format!("{reference}: extended (merge base {short})"));
+    }
+    if present == 0 {
+        return Err(format!(
+            "{FACTS_RECORD_FILE}: neither origin/main nor main exists in this clone, so there is no published record to hold it to and nothing was measured. Fetch or create main (`git fetch origin main:main`) and re-run."
+        ));
     }
     Ok(format!("{FACTS_RECORD_FILE}: {}", compared.join(", ")))
 }
@@ -4972,6 +5057,151 @@ mod tests {
         );
     }
 
+    /// A scratch git repository under TEMP, named per process and test,
+    /// removed on drop.
+    struct ScratchRepo {
+        path: PathBuf,
+    }
+
+    impl ScratchRepo {
+        fn new(name: &str) -> ScratchRepo {
+            let path = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(path.join("rdex")).expect("scratch repo");
+            let repo = ScratchRepo { path };
+            repo.git(&["init", "-q"]);
+            repo.git(&["symbolic-ref", "HEAD", "refs/heads/main"]);
+            repo.git(&["config", "user.email", "t@t"]);
+            repo.git(&["config", "user.name", "t"]);
+            repo.git(&["config", "commit.gpgsign", "false"]);
+            repo
+        }
+
+        fn git(&self, args: &[&str]) -> String {
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(&self.path)
+                .args(args)
+                .output()
+                .expect("git runs");
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        }
+
+        fn write(&self, rel: &str, text: &str) {
+            std::fs::write(self.path.join(rel), text).expect("write");
+        }
+
+        fn commit(&self, message: &str) -> String {
+            self.git(&["add", "-A"]);
+            self.git(&["commit", "-q", "-m", message]);
+            self.git(&["rev-parse", "HEAD"])
+        }
+    }
+
+    impl Drop for ScratchRepo {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    /// R11 fix round 2: the guard compares with the record the branch
+    /// *inherited* (at its merge base with each ref), not with the ref's tip.
+    /// Against the tip, a branch cut before R11 merged has no record, and
+    /// the step went red telling its author to restore a block they never
+    /// touched.
+    #[test]
+    fn the_facts_record_is_compared_with_the_copy_the_branch_inherited() {
+        let v1 = "version 1 additive 2026-09-24\nbaseline: 1111\n+ a::Alpha\n";
+        let repo = ScratchRepo::new("rdex-facts-inherited");
+        repo.write("a.txt", "a");
+        repo.commit("base");
+        repo.git(&["branch", "stale"]);
+        repo.write(FACTS_RECORD_FILE, v1);
+        repo.commit("the record");
+
+        let on_main = check_facts_record(&repo.path).expect("main's own record extends itself");
+        assert!(
+            on_main.contains("origin/main: ref absent") && on_main.contains("main: extended"),
+            "{on_main}"
+        );
+
+        repo.git(&["checkout", "-q", "stale"]);
+        let stale = check_facts_record(&repo.path)
+            .expect("a branch cut before the record existed inherited none, and is not red");
+        assert!(
+            stale.contains("main: no record at the merge base"),
+            "{stale}"
+        );
+
+        repo.git(&["checkout", "-q", "main"]);
+        repo.git(&["checkout", "-q", "-b", "edits"]);
+        repo.write(FACTS_RECORD_FILE, &v1.replace("a::Alpha", "a::Gamma"));
+        let edited = check_facts_record(&repo.path)
+            .expect_err("a branch that edits the block it inherited is red");
+        assert!(edited.contains("line 3"), "{edited}");
+        repo.commit("edit the published block");
+        check_facts_record(&repo.path).expect_err("committed, it is still red");
+
+        repo.write(
+            FACTS_RECORD_FILE,
+            &format!("{v1}version 2 additive 2026-09-25\nbaseline: 1111\n+ a::Beta\n"),
+        );
+        check_facts_record(&repo.path).expect("an appended block is green");
+
+        // A clone with neither ref measures nothing, and says so as a red.
+        repo.git(&["branch", "-m", "main", "trunk"]);
+        let neither = check_facts_record(&repo.path)
+            .expect_err("with neither origin/main nor main there is nothing to compare with");
+        assert!(
+            neither.contains("neither origin/main nor main"),
+            "{neither}"
+        );
+    }
+
+    /// R11 fix round 2: an edit of the baseline file that leaves the hash it
+    /// names alone (a comment, say) is not a move, `breaking:` line or not.
+    #[test]
+    fn a_declared_move_that_keeps_the_hash_declares_nothing() {
+        let repo = ScratchRepo::new("rdex-baseline-same-hash");
+        repo.write("a.txt", "a");
+        let base = repo.commit("base");
+        repo.write(SEMVER_BASELINE_FILE, &format!("{base}\n"));
+        repo.commit("create the baseline file");
+        repo.write(SEMVER_BASELINE_FILE, &format!("{base}\n# a comment\n"));
+        let nudge = repo.commit("rdex: break\n\nbreaking: X re-typed; VectRE does not use it");
+        let moved = baseline_moved(&repo.path, &base[..SEMVER_BASELINE_ABBREV]).unwrap();
+        let red = api_reference(&base[..SEMVER_BASELINE_ABBREV], &moved, &nudge)
+            .expect_err("a comment-only edit declares nothing");
+        assert!(
+            red.contains("declares nothing") && red.contains(&nudge[..SEMVER_BASELINE_ABBREV]),
+            "{red}"
+        );
+        // The file moved to a new hash, declared: accepted.
+        let parent = repo.git(&["rev-parse", "HEAD"]);
+        repo.write(SEMVER_BASELINE_FILE, &format!("{parent}\n"));
+        repo.commit("rdex: break again\n\nbreaking: Y re-typed; VectRE does not use it");
+        let moved = baseline_moved(&repo.path, &base[..SEMVER_BASELINE_ABBREV]).unwrap();
+        let red = api_reference(
+            &base[..SEMVER_BASELINE_ABBREV],
+            &moved,
+            &repo.git(&["rev-parse", "HEAD"]),
+        )
+        .expect_err("the earlier comment-only move is still in the range");
+        assert!(red.contains(&nudge[..SEMVER_BASELINE_ABBREV]), "{red}");
+        let moved = baseline_moved(&repo.path, &nudge[..SEMVER_BASELINE_ABBREV]).unwrap();
+        api_reference(
+            &parent[..SEMVER_BASELINE_ABBREV],
+            &moved,
+            &repo.git(&["rev-parse", "HEAD"]),
+        )
+        .expect("a move to a new hash with a `breaking:` line is a declaration");
+    }
+
     /// Task R11, fix round 1: the `api` step's guard on `rdex/facts.recorded`,
     /// on synthetic pairs — a record that appends is green, one that edits
     /// or drops a published line is red and says on which line.
@@ -5305,7 +5535,16 @@ mod tests {
             "cf5178a2d027",
             "abbreviated to SEMVER_BASELINE_ABBREV digits for the command line"
         );
-        assert_eq!(parse_semver_baseline("cf5178a\n").unwrap(), "cf5178a");
+        // R11 fix round 2: the full hash only. `rdex/facts.recorded` records
+        // the baseline each block was written against and compares it by
+        // equality, so an abbreviation here would make the two files name
+        // one commit two ways.
+        assert!(
+            parse_semver_baseline("cf5178a\n")
+                .unwrap_err()
+                .contains("not a full 40-digit"),
+            "an abbreviated hash is refused"
+        );
         assert!(
             parse_semver_baseline("# nothing\n")
                 .unwrap_err()
@@ -5314,7 +5553,7 @@ mod tests {
         assert!(
             parse_semver_baseline("main\n")
                 .unwrap_err()
-                .contains("not a git commit hash")
+                .contains("not a full 40-digit")
         );
         assert!(
             parse_semver_baseline("cf51\n").is_err(),
@@ -5345,6 +5584,7 @@ mod tests {
         let mv = |commit: &str, declared: bool| BaselineMove {
             commit: commit.into(),
             declared,
+            keeps_hash: false,
         };
         let no = BaselineMoved::No;
         let declared_head = BaselineMoved::Committed(vec![mv(a, true)]);
@@ -5464,11 +5704,13 @@ mod tests {
             BaselineMoved::Committed(vec![
                 BaselineMove {
                     commit: "abc1234abc1234abc1234abc1234abc1234abc12".into(),
-                    declared: true
+                    declared: true,
+                    keeps_hash: false
                 },
                 BaselineMove {
                     commit: "def5678def5678def5678def5678def5678def56".into(),
-                    declared: false
+                    declared: false,
+                    keeps_hash: false
                 },
             ])
         );
@@ -5528,7 +5770,8 @@ mod tests {
             baseline_moved(&repo, &base).unwrap(),
             BaselineMoved::Committed(vec![BaselineMove {
                 commit: undeclared.clone(),
-                declared: false
+                declared: false,
+                keeps_hash: true
             }])
         );
         std::fs::write(
@@ -5548,11 +5791,13 @@ mod tests {
             BaselineMoved::Committed(vec![
                 BaselineMove {
                     commit: undeclared,
-                    declared: false
+                    declared: false,
+                    keeps_hash: true
                 },
                 BaselineMove {
                     commit: declared,
-                    declared: true
+                    declared: true,
+                    keeps_hash: true
                 },
             ])
         );
@@ -5638,12 +5883,12 @@ mod tests {
             std::fs::write(&path, text).expect("inject");
         }
 
-        /// Append a comment line to the baseline file (the hash it names
-        /// stays), so a commit "moves" it.
-        fn nudge_baseline(&self, note: &str) {
+        /// Move the baseline file to `to`, a full hash. A real move: since
+        /// R11 fix round 2 an edit that keeps the hash (the comment this
+        /// helper used to append) is refused as declaring nothing.
+        fn move_baseline(&self, to: &str) {
             let path = self.path.join(SEMVER_BASELINE_FILE);
-            let text = std::fs::read_to_string(&path).expect("baseline file");
-            std::fs::write(&path, format!("{text}# {note}\n")).expect("move the baseline");
+            std::fs::write(&path, format!("{to}\n")).expect("move the baseline");
         }
 
         fn api(&self) -> (Result<String, String>, String) {
@@ -5770,7 +6015,10 @@ mod tests {
         eprintln!("api step red, as expected: {red}");
 
         // 1. The same break with an undeclared committed move.
-        scratch.nudge_baseline("moved by the injection test");
+        // To the parent of the commit that carries the break, as §5 says:
+        // the scratch's HEAD, since the injections are not committed yet.
+        let parent = scratch.git(&["rev-parse", "HEAD"]);
+        scratch.move_baseline(&parent);
         scratch.git(&[
             "commit",
             "-q",
@@ -5844,7 +6092,9 @@ mod tests {
         eprintln!("undeclared second break, as expected: {second}");
 
         // 5. R1: the second break declared by a second move: green, two movers.
-        scratch.nudge_baseline("moved again by the injection test");
+        // To the first move, which predates the second break: a hash the
+        // file has not named before, so a real move.
+        scratch.move_baseline(&first_move);
         scratch.git(&[
             "commit",
             "-q",

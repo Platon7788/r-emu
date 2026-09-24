@@ -28,7 +28,8 @@
 # facade item the break changes), raise `FACTS_VERSION` to its number, and add
 # a row to `docs/VECTRE-HANDOFF.md` §6. Never edit a block that is already on
 # `origin/main` or `main`: VectRE may have pinned its number, and the gate's
-# `api` step refuses a record that does not extend those copies byte for byte.
+# `api` step refuses a record that does not extend, byte for byte, the copy
+# this branch inherited from them (the file at the merge base with each).
 
 version 1 additive 2026-09-24 (task R11: VectRE's rdex imports on 65807ea, R2, R4, the typed doors, the types the signatures name)
 baseline: 392c056fb8c4713c16a26147624b107a62245369
@@ -110,7 +111,6 @@ baseline: 392c056fb8c4713c16a26147624b107a62245369
 + process_trait::ProcessTrait
 + process_trait::VmMemory
 + process_trait::DynamicFunctionTable
-+ peb::SyntheticPeb
 + thread_context::ThreadContext
 # Diagnostics
 + diagnostics::Diagnostics

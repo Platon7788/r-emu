@@ -42,6 +42,16 @@
 //! instrument is shown to fail on every one of them in every run. The one
 //! thing the files alone cannot show, a block edited in place, is the `api`
 //! step's (see the last test).
+//!
+//! # Workspace only
+//!
+//! This test reads `xtask/src/main.rs` (`include_str!`, at compile time) and
+//! `remu64/src/memory.rs` (at run time), so it builds and runs in this
+//! workspace and not from a packaged rdex. Deliberately not gated behind a
+//! "workspace present" check: a gate is a skip, and a skipped check of the
+//! `api` step's guard is the silent pass this project's gate exists to
+//! refuse. The gate's `test` step runs it in the workspace on every push;
+//! `cargo package` verifies rdex's library, not its tests.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -880,8 +890,9 @@ fn a_multi_line_use_as_rustfmt_writes_it_parses_to_the_same_set() {
 /// A block already published, edited in place, looks from the files alone
 /// exactly like one written that way (the first half, green on purpose).
 /// So the guard is where git is: the gate's `api` step refuses a record
-/// that does not extend, byte for byte, the copy on `origin/main` and on
-/// `main` (the second half: that guard exists and the step calls it).
+/// that does not extend, byte for byte, the copy the branch inherited from
+/// `origin/main` and from `main` (the second half: that guard exists and
+/// the step calls it).
 #[test]
 fn an_existing_block_edited_in_place_is_the_api_steps_to_refuse_and_it_does() {
     let source = SOURCE_V1.replace("{Alpha, beta}", "{Alpha, Gamma, beta}");

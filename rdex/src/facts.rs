@@ -29,19 +29,24 @@
 //!   without naming ([`ModuleInfo`] out of `list_modules`, [`ModuleHit`] and
 //!   [`WalkStop`] inside a [`Frame`], [`Refusal`] inside [`Diagnostics`],
 //!   [`PtrTable`] out of [`pointer_tables_with_diagnostics`], …). Stated
-//!   exactly, and checked by hand on 2026-09-24: **the free functions here
-//!   and the methods of [`ProcessTrait`] name no type outside this module**
-//!   other than `std`'s and `anyhow`'s — which is why [`TypeInfo`] (the
-//!   optional argument of [`pointer_tables_with_diagnostics`]) and
-//!   [`ThreadContext`], [`SyntheticPeb`] and [`DynamicFunctionTable`]
-//!   (`ProcessTrait` answers) are here, and why two items are remu64's
-//!   rather than rdex's, [`MemoryTrait`] and [`Permission`]. The inherent
-//!   methods of the types here (`PeImage`'s, `MinidumpLoader`'s) are not
-//!   covered by that sentence: they name more of rdex than a facade should.
+//!   exactly, and checked by hand on 2026-09-24: **the free functions here,
+//!   and the [`ProcessTrait`] methods VectRE calls (`list_modules`,
+//!   `create_memory`, `get_architecture`, `captured_ranges`, `handles`),
+//!   name no type outside this module** other than `std`'s and `anyhow`'s —
+//!   which is why [`TypeInfo`] (the optional argument of
+//!   [`pointer_tables_with_diagnostics`]) is here, and why two items are
+//!   remu64's rather than rdex's, [`MemoryTrait`] and [`Permission`].
+//!   [`ThreadContext`] and [`DynamicFunctionTable`] are here as dump facts
+//!   (a thread's registers, a dump's runtime function tables), which is
+//!   what the facade is for. The inherent methods of the types here
+//!   (`PeImage`'s, `MinidumpLoader`'s) and the other `ProcessTrait` methods
+//!   are not covered by that sentence.
 //! * **What is not in it:** deeper payloads (the class and vtable ids inside a
 //!   [`TableShape`] or a [`TypeInfo`], the jump-table sites, the unwind
 //!   codes), the emulator and the executor (VectRE does not run guest code
-//!   through rdex), and every reader VectRE does not call. Each stays
+//!   through rdex) and their surface, such as the synthetic PEB
+//!   (`ProcessTrait::synthetic_peb`, a default method VectRE does not call),
+//!   and every reader VectRE does not call. Each stays
 //!   reachable at its module path; if VectRE starts naming one, it comes in
 //!   here with a version bump.
 //!
@@ -69,7 +74,8 @@
 //!
 //! What the files alone cannot show, a block edited in place rather than a
 //! new one appended, the gate's `api` step refuses: the record must extend,
-//! byte for byte, its copy on `origin/main` and on `main`.
+//! byte for byte, the copy this branch inherited from `origin/main` and from
+//! `main` (the file at the merge base with each).
 
 /// The version of this module: it moves by one every time an item is added
 /// to or removed from [`facts`](self), and every time a declared break moves
@@ -131,7 +137,6 @@ pub use crate::minidump_modules::{CrashSummary, HiddenEvidence, HiddenModule};
 pub use crate::peb::LdrList;
 
 // ── Process: what a dump (or any process source) answers ───────────────────
-pub use crate::peb::SyntheticPeb;
 pub use crate::process_trait::{
     DynamicFunctionTable, HandleEntry, ModuleHit, ModuleInfo, ProcessArchitecture, ProcessTrait,
     VmMemory,
