@@ -377,27 +377,8 @@ fn recorded_run(door: &Door) -> (Asks, Duration) {
     (asks, total)
 }
 
-/// Trim this process's working set, so a dump's pages are faulted in again
-/// by the next read (fix round 1, F6). They come back from the standby
-/// list, not from the disk: evicting the file cache takes a privilege a
-/// test does not have, so this is "cold" as far as this process's mappings
-/// go — the page-fault cost of a first scan — not a cold disk.
-#[cfg(all(windows, target_arch = "x86_64"))]
-fn trim_the_working_set() {
-    unsafe extern "system" {
-        fn GetCurrentProcess() -> *mut std::ffi::c_void;
-        fn K32EmptyWorkingSet(process: *mut std::ffi::c_void) -> i32;
-    }
-    // SAFETY: the pseudo-handle of this process, valid for the call.
-    let trimmed = unsafe { K32EmptyWorkingSet(GetCurrentProcess()) };
-    assert!(trimmed != 0, "EmptyWorkingSet on this process");
-}
-
-#[cfg(not(all(windows, target_arch = "x86_64")))]
-fn trim_the_working_set() {}
-
 /// The latency of `door`: the largest gap between two asks over a full warm
-/// run (and, for a dump door, over one cold run first), and cancels at
+/// run (and, for a dump door, over its first run on a fresh mapping), and cancels at
 /// [`POINTS`] instants — see the module doc.
 fn stops_within_the_bound(door: &Door) {
     let name = &door.name;
@@ -413,8 +394,16 @@ fn stops_within_the_bound(door: &Door) {
             BOUND.as_millis()
         );
     };
+    // A dump door's first run is on a mapping of the dump made for this
+    // test (`dumped()` loads the file afresh for every family), so its
+    // pages are faulted in by that run: the tab-close case, a cancel
+    // during the first scan (fix round 1, F6). They come back from the file
+    // cache, not the disk — evicting that takes a privilege a test does not
+    // have — so this is the page-fault cost of a fresh mapping, not a cold
+    // disk. (Trimming the whole process with `EmptyWorkingSet` was tried
+    // and dropped: it pushed the test's own image copies to the pagefile
+    // and made the doors that ran next measure the disk.)
     let cold = if door.dump {
-        trim_the_working_set();
         let (asks, total) = recorded_run(door);
         within(&asks, total, "cold");
         Some((asks, total))
