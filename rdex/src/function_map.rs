@@ -960,6 +960,30 @@ fn thunk_slot(image: &PeImage, rva: u32) -> Option<u32> {
     }
 }
 
+/// The imports and then the delay-load imports, each slot RVA once: the
+/// first listing of a slot is kept and a later one dropped, so on a slot both
+/// tables list the import-table name names the handler (task FACADE2 fix
+/// round 1, M1). Borrowed as is when there is nothing to add.
+fn first_listing_per_slot<'a>(
+    imports: &'a [PeImport],
+    delay: &[PeImport],
+) -> std::borrow::Cow<'a, [PeImport]> {
+    let mut seen: BTreeSet<u32> = BTreeSet::new();
+    let unique = imports.iter().all(|import| seen.insert(import.iat_rva));
+    if unique && delay.is_empty() {
+        return std::borrow::Cow::Borrowed(imports);
+    }
+    let mut seen: BTreeSet<u32> = BTreeSet::new();
+    std::borrow::Cow::Owned(
+        imports
+            .iter()
+            .chain(delay)
+            .filter(|import| seen.insert(import.iat_rva))
+            .cloned()
+            .collect(),
+    )
+}
+
 /// `va` as an RVA of `image`, when it lies inside it.
 fn rva_of(image: &PeImage, va: u64) -> Option<u32> {
     va.checked_sub(image.base())
@@ -1526,18 +1550,16 @@ impl FunctionMap {
             // ordinary IAT slot **or a delay-load one** (task FACADE2 B2,
             // R7's gap 5: VectRE's IMG-3 names them so, and a thunk through
             // a delay-load slot is a `jmp [slot]` like any other). The
-            // delay-load imports come after the imports, VectRE's order; a
-            // refused delay-load directory names nothing here and is named
-            // once, by discovery, as `PE0091`.
+            // imports come first and the delay-load imports after, and on a
+            // slot RVA listed twice (hostile input only, in one table or in
+            // both) the **first** listing names it, so an import-table name
+            // wins over a delay-load one (fix round 1, M1: `HandlerNames`
+            // keeps the last value it is given, so the duplicates are
+            // dropped here). A refused delay-load directory names nothing
+            // here and is named once, by discovery, as `PE0091`.
             let delay: &[PeImport] = parsed.delay_imports().unwrap_or(&[]);
-            let with_delay: Vec<PeImport>;
-            let slots: &[PeImport] = if delay.is_empty() {
-                imports
-            } else {
-                with_delay = imports.iter().chain(delay).cloned().collect();
-                &with_delay
-            };
-            let names = HandlerNames::new(image, slots, exports);
+            let slots = first_listing_per_slot(imports, delay);
+            let names = HandlerNames::new(image, &slots, exports);
             let resolve = |va: u64| names.resolve(va);
             let seh =
                 crate::pe_seh::seh_targets_of(image, table, &primary_of, &resolve, scope_records);
@@ -1620,13 +1642,7 @@ impl FunctionMap {
         // --- Discovery (wave 6 task 11b): direct calls inside `.pdata`'s
         // extents and relocated code pointers on x64, starts; the x86
         // descent's call targets, candidates only. See the module doc.
-        let mut discovered = discover(
-            &mut b,
-            &extents,
-            &fragments,
-            parsed.delay_imports(),
-            discovery_budget,
-        );
+        let mut discovered = discover(&mut b, &extents, &fragments, parsed, discovery_budget);
 
         // --- Import thunks: a start that is one `jmp [slot]` of an import.
         let mut thunk_of: BTreeMap<u32, u32> = BTreeMap::new();
@@ -2368,13 +2384,14 @@ fn image_base_of(file: &[u8]) -> std::result::Result<(u64, bool), ClrMetadataErr
 }
 
 /// Function discovery (wave 6 task 11b) — module doc, "Discovery": the
-/// x64 starts go into `b`, the x86 candidates are returned. `delay_imports`
-/// is the context's delay-load directory (task FACADE2), for its stubs.
+/// x64 starts go into `b`, the x86 candidates are returned. `parsed` is the
+/// context; its delay-load directory is asked for inside the x64 branch only,
+/// for the stubs, so a PE32 image never reads it (task FACADE2, fix round 1 M5).
 fn discover(
     b: &mut Builder<'_>,
     extents: &BTreeMap<u32, Range<u32>>,
     fragments: &BTreeMap<u32, Vec<Range<u32>>>,
-    delay_imports: std::result::Result<&[PeImport], &crate::pe_imports::PeImportsError>,
+    parsed: &ParsedImage<'_>,
     mut budget: discovery::Budget,
 ) -> Vec<Candidate> {
     let image = b.image;
@@ -2473,7 +2490,7 @@ fn discover(
         for slot in load_config_pointer_slots(image) {
             loader_written.push((slot, slot.saturating_add(8)));
         }
-        match delay_imports {
+        match parsed.delay_imports() {
             Ok(delay) => {
                 loader_written.extend(
                     delay

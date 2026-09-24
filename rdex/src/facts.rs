@@ -70,7 +70,9 @@
 //!   since version 8 (a declared break: only the loader builds one);
 //!   [`ImageMemory`] has a private field; [`RebuiltImports`],
 //!   [`UnresolvedSlot`] and [`PeImportsRebuildError`] were `#[non_exhaustive]`
-//!   already. [`MemoryRegionRef`] is built by every `MemoryTrait`
+//!   already — which, on an error enum here, admits new variants, not new
+//!   fields in a variant, and does not stop code outside rdex building a
+//!   variant. [`MemoryRegionRef`] is built by every `MemoryTrait`
 //!   implementor, so it stays a plain struct of public fields.
 //! * **What is not in it:** deeper payloads (the class and vtable ids inside a
 //!   [`TableShape`] or a [`TypeInfo`], the jump-table sites, the unwind

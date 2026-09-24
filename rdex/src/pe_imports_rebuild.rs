@@ -93,7 +93,13 @@ use crate::process_trait::ModuleInfo;
 /// `Sync`; a closure over a `MinidumpMemory` or a `Mutex`ed cache is.
 pub type ExportsOf<'a> = dyn Fn(u64) -> Option<Vec<PeExport>> + Sync + 'a;
 
-/// Why a rebuild was refused (wave 6 task 7). `#[non_exhaustive]`.
+/// Why a rebuild was refused (wave 6 task 7).
+///
+/// `#[non_exhaustive]` on the enum, as on every error enum `rdex::facts`
+/// re-exports: a new **variant** is not a break, but a new **field** in an
+/// existing variant is (a match that names a variant's fields without `..`
+/// stops compiling), and code outside rdex can still build a variant. Such
+/// a field is added only as a declared break (task FACADE2, review M4).
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PeImportsRebuildError {

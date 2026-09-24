@@ -311,3 +311,108 @@ fn a_handler_named_through_a_delay_load_slot_has_its_scope_table_read() {
         "without the delay-load slot's name the structural test decides, and it refuses the record"
     );
 }
+
+/// Fix round 1, M1: on a slot RVA listed in both the import table and the
+/// delay-load table (hostile input only), the **import-table** name names
+/// the handler — the first listing wins. The tables are handed in, so the
+/// same slot can be put in both: the fixture's delay-load handler slot is
+/// also listed as an import, once under a name that is not a handler's
+/// (`GetTickCount`: the structure then decides, and refuses the record) and
+/// once as `__C_specific_handler` with the delay-load table naming it
+/// `GetTickCount`. Either way the import-table listing decides.
+#[test]
+fn on_a_slot_both_tables_list_the_import_table_name_wins() {
+    let file = fixture_image();
+    let image = PeImage::load(&file).expect("the fixture loads");
+    let (imports, notes) = read_pe_imports_with_notes_typed(&image).expect("imports");
+    let delay = read_pe_delay_imports_typed(&image).expect("delay imports");
+    let slot = delay[0].iat_rva;
+    let listed = |name: &str| PeImport {
+        library: "hostile.dll".to_string(),
+        name: ImportName::Named(name.to_string()),
+        iat_rva: slot,
+    };
+    let renamed = |name: &str| {
+        let mut table = delay.clone();
+        table[0].name = ImportName::Named(name.to_string());
+        table
+    };
+    let build = |imports: Vec<PeImport>, delay: Vec<PeImport>| {
+        FunctionMap::of_parsed(
+            &ParsedImage::new(&image)
+                .with_imports(imports, &notes[..])
+                .with_delay_imports(delay),
+            None,
+        )
+    };
+
+    // The import table says `GetTickCount`, the delay-load table
+    // `__C_specific_handler`: the import's name, which is no handler's, so
+    // the structure decides and the filter is not a start.
+    let mut with_other = imports.clone();
+    with_other.push(listed("GetTickCount"));
+    let map = build(with_other, delay.clone());
+    assert!(
+        !is_scope_filter(&map, DELAY_FILTER),
+        "the import table names slot {slot:#x} GetTickCount and must win over the delay-load table's __C_specific_handler"
+    );
+
+    // The other way round: the import table says `__C_specific_handler`.
+    let mut with_handler = imports.clone();
+    with_handler.push(listed("__C_specific_handler"));
+    let map = build(with_handler, renamed("GetTickCount"));
+    assert!(
+        is_scope_filter(&map, DELAY_FILTER),
+        "the import table names slot {slot:#x} __C_specific_handler and must win over the delay-load table's GetTickCount"
+    );
+}
+
+/// Fix round 1, M1 and M5: `first_listing_per_slot` keeps the first listing
+/// of each slot, borrows when there is nothing to change; and a PE32 image's
+/// map never reads the delay-load directory.
+#[test]
+fn the_first_listing_of_a_slot_is_kept() {
+    let at = |library: &str, iat_rva: u32| PeImport {
+        library: library.to_string(),
+        name: ImportName::Ordinal(1),
+        iat_rva,
+    };
+    let imports = vec![at("a", 8), at("b", 16), at("c", 8)];
+    let delay = vec![at("d", 16), at("e", 24)];
+    let kept: Vec<String> = first_listing_per_slot(&imports, &delay)
+        .iter()
+        .map(|i| i.library.clone())
+        .collect();
+    assert_eq!(kept, ["a", "b", "e"]);
+    let plain = vec![at("a", 8), at("b", 16)];
+    assert!(matches!(
+        first_listing_per_slot(&plain, &[]),
+        std::borrow::Cow::Borrowed(_)
+    ));
+}
+
+/// Fix round 1, M5: the map of a PE32 image does not read the delay-load
+/// directory (it has no use for it: no `.pdata` to name handlers for, and
+/// the stubs are an x64 rule), as before FACADE2.
+#[test]
+fn a_pe32_map_does_not_read_the_delay_load_directory() {
+    let delay = build_delay_import_blob(
+        DIDAT_RVA,
+        4,
+        &[Library::new(
+            "vcruntime140.dll",
+            &[Wanted::Name("Anything")],
+        )],
+    );
+    let file = Fixture::x86()
+        .size_of_image(0x6000)
+        .section(Section::text(vec![0xC3; 0x10]))
+        .delay_imports(&delay)
+        .build();
+    let image = PeImage::load(&file).expect("the PE32 fixture loads");
+    assert_eq!(read_pe_delay_imports_typed(&image).map(|d| d.len()), Ok(1));
+    reads::take_all();
+    let _ = FunctionMap::of(&image, None);
+    let (_, _, _, delay_reads) = reads::take_all();
+    assert_eq!(delay_reads, 0, "a PE32 map read the delay-load directory");
+}

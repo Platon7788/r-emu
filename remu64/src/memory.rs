@@ -166,6 +166,13 @@ pub struct MemoryRegion {
 /// borrow of `self` lets a caller keep the slice after the owner is gone;
 /// `rdex`'s `minidump_memory.rs` documents that trap in full, and it is why the
 /// trait's signature says `MemoryRegionRef<'_>`.
+///
+/// It stays a plain struct of public fields, **not** `#[non_exhaustive]`, on
+/// purpose: every [`MemoryTrait`] implementor outside this crate builds one in
+/// `find_region` (rdex's `ImageMemory` and `MinidumpMemory` do, and so would
+/// a consumer's own backing), so a new field or `#[non_exhaustive]` is a
+/// breaking change for every backing — and for `rdex::facts`, which
+/// re-exports this type since its version 7.
 #[derive(Clone)]
 pub struct MemoryRegionRef<'a> {
     /// Guest address of `data[0]`.
