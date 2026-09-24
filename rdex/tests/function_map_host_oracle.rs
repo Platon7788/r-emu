@@ -143,9 +143,9 @@ fn lenient_mode_skips_quietly() {
 }
 
 /// The x64 reference modules: `symbol_store::X64_REFERENCE_MODULES`, the
-/// one list this file and `pe_seh_host_oracle.rs` read (task HOS fix round
-/// 1) — each compared only when the store holds its PDB, and under the
-/// strict variable every one must be.
+/// one list this file and `pe_seh_host_oracle.rs` read (task HOS, fix
+/// round 1) — each compared only when the store holds its PDB, and under
+/// the strict variable every one must be.
 #[allow(dead_code)]
 const REFERENCE_MODULES: &[&str] = symbol_store::X64_REFERENCE_MODULES;
 
