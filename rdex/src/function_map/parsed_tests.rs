@@ -260,3 +260,54 @@ fn a_refusal_handed_in_is_the_refusal_the_map_names() {
         "a refused .pdata gives no Pdata evidence"
     );
 }
+
+/// Whether `map` lists a function starting at `rva` with a scope-filter
+/// seed among its evidence.
+fn is_scope_filter(map: &FunctionMap, rva: u32) -> bool {
+    map.function_starting_at(rva).is_some_and(|f| {
+        f.evidence
+            .iter()
+            .any(|e| matches!(e, Evidence::Seed(EntryKind::ScopeFilter)))
+    })
+}
+
+/// Task FACADE2 B2 (R7's gap 5): a handler reached through a thunk on a
+/// **delay-load** IAT slot is named by that slot's import, so its scope
+/// table is read by name. The fixture's second function names
+/// `vcruntime140!__C_specific_handler` that way, and its one record fails
+/// the structural test (its `JumpTarget` is outside the function), so its
+/// filter is a start only through the name. The first function's handler is
+/// an ordinary import thunk and its record passes the structure: its filter
+/// is a start either way (the fixture's control). With the delay-load
+/// directory handed in empty, the second filter is gone — the delay-load
+/// slot is what names it.
+#[test]
+fn a_handler_named_through_a_delay_load_slot_has_its_scope_table_read() {
+    let file = fixture_image();
+    let image = PeImage::load(&file).expect("the fixture loads");
+    let map = FunctionMap::of(&image, None);
+    assert!(
+        is_scope_filter(&map, IMPORT_FILTER),
+        "control: the import-named handler's filter at {IMPORT_FILTER:#x} is a start: {:#?}",
+        map.functions()
+    );
+    assert!(
+        is_scope_filter(&map, DELAY_FILTER),
+        "the handler named through the delay-load IAT slot: its scope table is read by name, so the filter at {DELAY_FILTER:#x} is a start: {:#?}\n{}",
+        map.functions(),
+        map.diagnostics()
+    );
+
+    let without = FunctionMap::of_parsed(
+        &ParsedImage::new(&image).with_delay_imports(Vec::new()),
+        None,
+    );
+    assert!(
+        is_scope_filter(&without, IMPORT_FILTER),
+        "control, without the delay-load directory"
+    );
+    assert!(
+        !is_scope_filter(&without, DELAY_FILTER),
+        "without the delay-load slot's name the structural test decides, and it refuses the record"
+    );
+}

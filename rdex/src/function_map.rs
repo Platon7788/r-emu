@@ -19,7 +19,7 @@
 //! | the entry point, TLS callbacks | starts, named by the header ([`Name::HeaderDerived`], [`Name::TlsCallback`]) | [`PeImage::entry_point_rva`], [`PeImage::tls_callbacks`] |
 //! | Guard CF function table | a start per address-taken function | [`read_guard_table`] |
 //! | SafeSEH table (x86) | starts — the one list x86 has, where there is no `.pdata` | [`read_se_handler_table`] |
-//! | scope tables, C++ `FuncInfo` | the `__except` filters, `__finally` and `catch` funclets, unwind actions | [`crate::pe_seh`] (a scope table by the handler's name, code shape or structure), [`cxx_seeds`](crate::pe_seeds::cxx_seeds) |
+//! | scope tables, C++ `FuncInfo` | the `__except` filters, `__finally` and `catch` funclets, unwind actions | [`crate::pe_seh`] (a scope table by the handler's name — an export, or a thunk through an import or, since task FACADE2, a delay-load import slot — its code shape or its structure), [`cxx_seeds`](crate::pe_seeds::cxx_seeds) |
 //! | an `UNWIND_INFO`'s handler | a start (the language handler, often an import thunk) — [`EntryKind::ExceptionHandler`] | [`crate::pe_seh::read_pe_seh_targets`] |
 //! | exports | starts **with names**; a data export is a data symbol | [`read_pe_exports`](crate::pe_exports::read_pe_exports) |
 //! | import thunks (`FF 25`) | a start that is exactly one `jmp [slot]`, named by the import the slot is | [`read_pe_imports`](crate::pe_imports::read_pe_imports) |
@@ -1522,7 +1522,22 @@ impl FunctionMap {
         // handler's name, its code shape or — when neither knows it — the
         // data's structure says it is one; a `JumpTarget` is never a start.
         if !table.is_empty() {
-            let names = HandlerNames::new(image, imports, exports);
+            // A handler is named through an import thunk's slot, an
+            // ordinary IAT slot **or a delay-load one** (task FACADE2 B2,
+            // R7's gap 5: VectRE's IMG-3 names them so, and a thunk through
+            // a delay-load slot is a `jmp [slot]` like any other). The
+            // delay-load imports come after the imports, VectRE's order; a
+            // refused delay-load directory names nothing here and is named
+            // once, by discovery, as `PE0091`.
+            let delay: &[PeImport] = parsed.delay_imports().unwrap_or(&[]);
+            let with_delay: Vec<PeImport>;
+            let slots: &[PeImport] = if delay.is_empty() {
+                imports
+            } else {
+                with_delay = imports.iter().chain(delay).cloned().collect();
+                &with_delay
+            };
+            let names = HandlerNames::new(image, slots, exports);
             let resolve = |va: u64| names.resolve(va);
             let seh =
                 crate::pe_seh::seh_targets_of(image, &table, &primary_of, &resolve, scope_records);
