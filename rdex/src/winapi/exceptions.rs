@@ -968,6 +968,23 @@ const FIRST_VECTORED_HANDLE: u64 = 0x0000_7FFE_2000_0010;
 /// counts the calls in flight on each entry and unlinks a removed one only
 /// when the last returns, so this list does the same (`running`,
 /// `removed`, [`VectoredList::end_call`]).
+///
+/// Fix round 2 measured the corner after that: a handler that removes
+/// itself **twice** during its own call gets 1 both times, the second
+/// removal unlinks it at once (the nested dispatch that follows does not
+/// call it), and when the call returns the host ends the process with
+/// `STATUS_STACK_BUFFER_OVERRUN`. This list answers the same and the run
+/// ends there, naming it (`torn`).
+///
+/// **Unmeasured ([I]):** a handler call **abandoned by an unwind** — a
+/// nested exception inside the handler handled by a frame outside it, or a
+/// handler that leaves through `RtlRestoreContext` — never returns to the
+/// host's walker, which has no `__finally` to drop its reference, so on the
+/// host that entry most likely stays referenced for good: linked after a
+/// later removal, and still called. This list ends the call when the run
+/// comes back through `run_vectored` either way, and unlinks such an entry
+/// on its removal. Copying the host's leak would be the owner's decision;
+/// it is recorded, and measured if a guest ever depends on it.
 #[derive(Debug, Clone, Default)]
 struct VectoredList {
     /// Position → the registration there.
@@ -979,6 +996,9 @@ struct VectoredList {
     front: i64,
     /// The position the next registration at the tail takes.
     back: i64,
+    /// Positions removed twice while a call of them was in flight, for
+    /// [`VectoredList::end_call`] to report (O-V `double`).
+    torn: std::collections::BTreeSet<Seq>,
 }
 
 /// A position in [`VectoredList`]. Its `Ord` counts itself (see
@@ -1081,20 +1101,39 @@ impl VectoredList {
     /// marked, a nested dispatch still calls it, and [`end_call`](Self::end_call)
     /// unlinks it when the last call returns. That is the host's answer
     /// (O-V (f)): a handler that removes itself and then raises is called
-    /// again by the nested dispatch. Its handle is gone at once, so a second
-    /// removal answers `false` (not measured on the host).
+    /// again by the nested dispatch.
+    ///
+    /// A **second** removal of such a handler, while the call is still in
+    /// flight, is measured too (O-V `double`, fix round 2): the host answers
+    /// 1 again and unlinks it at once — the nested dispatch that follows
+    /// does not call it — and when the call returns, the host ends the
+    /// process with `STATUS_STACK_BUFFER_OVERRUN` (a fail-fast on the list
+    /// entry it had already freed). So the second removal answers `true` and
+    /// unlinks, and the position is remembered in `torn` for
+    /// [`end_call`](Self::end_call) to report.
     fn remove(&mut self, handle: u64) -> bool {
-        let Some(seq) = self.by_handle.remove(&handle) else {
+        let Some(&seq) = self.by_handle.get(&handle) else {
             return false;
         };
-        match self.by_seq.get_mut(&seq) {
-            Some(entry) if entry.running > 0 => {
-                entry.removed = true;
-                true
-            }
-            Some(_) => self.by_seq.remove(&seq).is_some(),
-            None => false,
+        let Some(entry) = self.by_seq.get_mut(&seq) else {
+            self.by_handle.remove(&handle);
+            return false;
+        };
+        if entry.removed {
+            // The second removal while running: unlinked now, torn when
+            // the call in flight returns.
+            self.by_seq.remove(&seq);
+            self.by_handle.remove(&handle);
+            self.torn.insert(seq);
+        } else if entry.running > 0 {
+            // The handle stays findable while the entry is linked, as the
+            // host's list entry is: a second removal finds it.
+            entry.removed = true;
+        } else {
+            self.by_seq.remove(&seq);
+            self.by_handle.remove(&handle);
         }
+        true
     }
 
     /// A dispatch is about to call the handler at `at`.
@@ -1106,14 +1145,21 @@ impl VectoredList {
 
     /// The call of the handler at `at` returned (or the run ended inside
     /// it): unlink it if it was removed meanwhile and no other call of it is
-    /// in flight.
-    fn end_call(&mut self, at: Seq) {
+    /// in flight. `Err` names the case the host does not survive: the entry
+    /// was removed twice during the call (see [`remove`](Self::remove)).
+    fn end_call(&mut self, at: Seq) -> std::result::Result<(), ()> {
+        if self.torn.remove(&at) {
+            return Err(());
+        }
         if let Some(entry) = self.by_seq.get_mut(&at) {
             entry.running = entry.running.saturating_sub(1);
             if entry.running == 0 && entry.removed {
+                let handle = entry.handle;
                 self.by_seq.remove(&at);
+                self.by_handle.remove(&handle);
             }
         }
+        Ok(())
     }
 
     /// The registration a dispatch calls after the one at `cursor` (the
@@ -2269,8 +2315,22 @@ impl WindowsEnvironment {
                 &format!("the vectored exception handler at {handler:#x}"),
                 Some(record),
             );
-            self.state.exceptions.vectored.end_call(at);
+            // `end_call` before the `?`, on purpose: a call that failed (a
+            // refusal inside the handler, a budget stop) has still ended,
+            // and an entry left counted as in flight could never be
+            // unlinked — a removal would only mark it, and every later
+            // dispatch in this environment would keep calling it. Pinned by
+            // `winapi_test`'s `a_handler_whose_call_failed_is_unlinked_by_a_later_removal`
+            // (fix round 2, N3).
+            let ended = self.state.exceptions.vectored.end_call(at);
             let outcome = outcome?;
+            if ended.is_err() {
+                // Measured (O-V `double`): the host fail-fasts the process
+                // here, so the run ends, naming it.
+                return Err(EmulatorError::HookError(format!(
+                    "the vectored exception handler at {handler:#x} was removed twice during its own call (RemoveVectoredExceptionHandler answered 1 both times, and the second removal unlinked it); when that call returns, Windows ends the process with STATUS_STACK_BUFFER_OVERRUN (0xC0000409), measured, so the run ends here"
+                )));
+            }
             match outcome {
                 CallOutcome::Returned(value) => {
                     if value as u32 as i32 == EXCEPTION_CONTINUE_EXECUTION {
@@ -3915,8 +3975,7 @@ mod tests {
         assert_eq!(first, 0xA);
         state.vectored.begin_call(at_a);
         assert!(state.remove_vectored(a));
-        assert!(!state.remove_vectored(a), "its handle is gone at once");
-        state.vectored.end_call(at_a);
+        assert_eq!(state.vectored.end_call(at_a), Ok(()));
         assert_eq!(
             state.vectored.next_after(Some(at_a)).map(|(_, h)| h),
             Some(0xB),
@@ -3928,6 +3987,40 @@ mod tests {
                 .map(|(_, h)| h)
                 .collect::<Vec<_>>(),
             vec![0xB, 0xC]
+        );
+    }
+
+    /// O-V `double` (fix round 2, N1): B removes itself twice inside its own
+    /// call. Both removals answer `true`, the second unlinks it at once (a
+    /// nested dispatch no longer meets it), and the end of the call is the
+    /// host's fail-fast: `end_call` answers `Err`. A third removal finds
+    /// nothing.
+    #[test]
+    fn a_handler_removed_twice_during_its_own_call_is_unlinked_and_the_call_end_is_torn() {
+        let mut state = ExceptionState::default();
+        state.add_vectored(false, 0xA);
+        let b = state.add_vectored(false, 0xB);
+        state.add_vectored(false, 0xC);
+        let (at_a, _) = state.vectored.next_after(None).unwrap();
+        let (at_b, _) = state.vectored.next_after(Some(at_a)).unwrap();
+        state.vectored.begin_call(at_b);
+        assert!(state.remove_vectored(b), "the first removal");
+        assert_eq!(state.vectored_len(), 3, "still linked after one");
+        assert!(state.remove_vectored(b), "the second removal answers 1 too");
+        assert_eq!(state.vectored_len(), 2, "unlinked by the second");
+        assert!(!state.remove_vectored(b), "a third finds nothing");
+        let mut nested = Vec::new();
+        let mut cursor = None;
+        while let Some((at, handler)) = state.vectored.next_after(cursor) {
+            nested.push(handler);
+            cursor = Some(at);
+        }
+        assert_eq!(nested, vec![0xA, 0xC], "the nested dispatch skips B");
+        assert_eq!(state.vectored.end_call(at_b), Err(()));
+        assert_eq!(
+            state.vectored.end_call(at_b),
+            Ok(()),
+            "reported once, not left behind"
         );
     }
 
@@ -3952,7 +4045,7 @@ mod tests {
         while let Some((at, handler)) = state.vectored.next_after(cursor) {
             state.vectored.begin_call(at);
             nested.push(handler);
-            state.vectored.end_call(at);
+            assert_eq!(state.vectored.end_call(at), Ok(()));
             cursor = Some(at);
         }
         assert_eq!(
@@ -3962,7 +4055,7 @@ mod tests {
         );
         assert_eq!(state.vectored_len(), 3);
 
-        state.vectored.end_call(at_b);
+        assert_eq!(state.vectored.end_call(at_b), Ok(()));
         assert_eq!(
             state.vectored_len(),
             2,

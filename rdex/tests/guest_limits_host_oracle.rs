@@ -149,6 +149,31 @@ mod probe {
         }
     }
 
+    /// [`run`], for a child the host is expected to end: its stdout and its
+    /// exit code, whatever the code is. A timeout or a child that cannot
+    /// start is still a failure.
+    pub fn run_to_its_end(test: &str, role: &str, timeout: Duration) -> (String, Option<i32>) {
+        let _one = ONE_CHILD_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut command = Command::new(std::env::current_exe().expect("this test binary"));
+        command
+            .args([test, "--exact", "--nocapture", "--test-threads=1"])
+            .env(PROBE_ENV, role);
+        let what = format!("the {role} probe child");
+        match child_run::run(command, &what, timeout, Duration::from_secs(30)) {
+            child_run::Outcome::Finished(done) => {
+                if let Some(text) = &done.pipes_left_open {
+                    panic!("{what}: {text}");
+                }
+                (done.stdout, done.status.code())
+            }
+            child_run::Outcome::TimedOut { report, .. }
+            | child_run::Outcome::WaitFailed { report, .. } => panic!("{what}: {report}"),
+            child_run::Outcome::NotStarted(why) => panic!("{what}: {why}"),
+        }
+    }
+
     /// The value of `key=` on the child's line starting `tag`, as text.
     pub fn field(stdout: &str, tag: &str, key: &str) -> String {
         let line = stdout
@@ -486,7 +511,21 @@ mod emulator {
     /// its own call, which C continues (lower-case letters). The same
     /// handlers as the host probe's `probe_self`.
     pub fn o_v_self_log(mode: &str) -> String {
-        let nested_mode = mode == "nested";
+        let (log, ended) = o_v_self_run(mode);
+        assert_eq!(
+            ended.expect("the O-V guest runs to its end"),
+            0x600d,
+            "the dispatch returned to the guest after RaiseException"
+        );
+        log
+    }
+
+    /// [`o_v_self_log`], and `double` (fix round 2): B removes itself
+    /// twice, then raises. The log, and how the run ended (RAX, or the
+    /// error's text).
+    pub fn o_v_self_run(mode: &str) -> (String, Result<u64, String>) {
+        let nested_mode = mode == "nested" || mode == "double";
+        let double = mode == "double";
         let mut executor = executor();
         let add = trampoline(&mut executor, "AddVectoredExceptionHandler");
         let remove = trampoline(&mut executor, "RemoveVectoredExceptionHandler");
@@ -528,6 +567,12 @@ mod emulator {
                 a.mov(rcx, qword_ptr(rax))?;
                 a.mov(rax, remove)?;
                 a.call(rax)?;
+                if double {
+                    a.mov(rax, HANDLE_SB)?;
+                    a.mov(rcx, qword_ptr(rax))?;
+                    a.mov(rax, remove)?;
+                    a.call(rax)?;
+                }
                 a.mov(ecx, super::o_v::NESTED_CODE)?;
                 a.xor(edx, edx)?;
                 a.xor(r8d, r8d)?;
@@ -595,16 +640,12 @@ mod emulator {
             a.add(rsp, 0x28)?;
             a.ret()
         });
-        assert_eq!(
-            run(&mut executor).expect("the O-V guest runs to its end"),
-            0x600d,
-            "the dispatch returned to the guest after RaiseException"
-        );
+        let ended = run(&mut executor).map_err(|e| e.to_string());
         let memory = &executor.vm_context.engine.memory;
         let len = memory.read_u64(LOG_LEN).unwrap() as usize;
         let mut letters = vec![0u8; len.min(16)];
         memory.read(LOG, &mut letters).unwrap();
-        String::from_utf8(letters).unwrap()
+        (String::from_utf8(letters).unwrap(), ended)
     }
 
     // --- calling one API ---------------------------------------------------
@@ -889,6 +930,15 @@ mod o_v {
         static HANDLE_D: AtomicUsize = AtomicUsize::new(0);
         static REMOVE_B: AtomicU32 = AtomicU32::new(u32::MAX);
 
+        /// The log so far, as letters.
+        fn letters() -> String {
+            let len = LEN.load(Ordering::SeqCst).min(LOG.len());
+            LOG[..len]
+                .iter()
+                .map(|b| b.load(Ordering::SeqCst) as char)
+                .collect()
+        }
+
         fn log(byte: u8) {
             let at = LEN.fetch_add(1, Ordering::SeqCst);
             if at < LOG.len() {
@@ -1000,6 +1050,7 @@ mod o_v {
         static HANDLE_SA: AtomicUsize = AtomicUsize::new(0);
         static HANDLE_SB: AtomicUsize = AtomicUsize::new(0);
         static SELF_REMOVE: AtomicU32 = AtomicU32::new(u32::MAX);
+        static SELF_REMOVE_AGAIN: AtomicU32 = AtomicU32::new(u32::MAX);
 
         /// The code of the record, or 0 for none.
         unsafe fn code(pointers: *mut ExceptionPointers) -> u32 {
@@ -1033,9 +1084,10 @@ mod o_v {
             match unsafe { code(pointers) } {
                 PROBE_CODE => {
                     log(b'B');
-                    if SELF_MODE.load(Ordering::SeqCst) == 1 {
-                        // SAFETY: B's own handle, then a continuable raise
-                        // that C continues.
+                    let mode = SELF_MODE.load(Ordering::SeqCst);
+                    if mode >= 1 {
+                        // SAFETY: B's own handle (twice in `double`), then a
+                        // continuable raise that C continues.
                         unsafe {
                             SELF_REMOVE.store(
                                 RemoveVectoredExceptionHandler(
@@ -1043,12 +1095,43 @@ mod o_v {
                                 ),
                                 Ordering::SeqCst,
                             );
+                            if mode == 2 {
+                                // The host may end the process in here or
+                                // later (the walker's reference on a freed
+                                // entry), so each step is printed as it
+                                // happens.
+                                println!(
+                                    "O-V double stage=first remove={}",
+                                    SELF_REMOVE.load(Ordering::SeqCst)
+                                );
+                                SELF_REMOVE_AGAIN.store(
+                                    RemoveVectoredExceptionHandler(
+                                        HANDLE_SB.load(Ordering::SeqCst) as *mut c_void,
+                                    ),
+                                    Ordering::SeqCst,
+                                );
+                                println!(
+                                    "O-V double stage=second remove={}",
+                                    SELF_REMOVE_AGAIN.load(Ordering::SeqCst)
+                                );
+                            }
                             RaiseException(super::NESTED_CODE, 0, 0, std::ptr::null());
+                            if mode == 2 {
+                                println!("O-V double stage=raised");
+                            }
                         }
                     }
                 }
-                super::NESTED_CODE => log(b'b'),
+                super::NESTED_CODE => {
+                    log(b'b');
+                    if SELF_MODE.load(Ordering::SeqCst) == 2 {
+                        println!("O-V double stage=nested-b");
+                    }
+                }
                 _ => {}
+            }
+            if SELF_MODE.load(Ordering::SeqCst) == 2 {
+                println!("O-V double stage=b-returns log={}", letters());
             }
             CONTINUE_SEARCH
         }
@@ -1089,7 +1172,14 @@ mod o_v {
         /// continues. Prints `O-V <mode> log=<letters> remove_self=<ret>`.
         pub fn probe_self(mode: &str) {
             LEN.store(0, Ordering::SeqCst);
-            SELF_MODE.store(u32::from(mode == "nested"), Ordering::SeqCst);
+            SELF_MODE.store(
+                match mode {
+                    "nested" => 1,
+                    "double" => 2,
+                    _ => 0,
+                },
+                Ordering::SeqCst,
+            );
             // SAFETY: as in `probe`.
             unsafe {
                 let previous = SetUnhandledExceptionFilter(Some(sf));
@@ -1111,8 +1201,9 @@ mod o_v {
                 .map(|b| b.load(Ordering::SeqCst) as char)
                 .collect();
             println!(
-                "O-V {mode} log={letters} remove_self={}",
-                SELF_REMOVE.load(Ordering::SeqCst)
+                "O-V {mode} log={letters} remove_self={} remove_again={}",
+                SELF_REMOVE.load(Ordering::SeqCst),
+                SELF_REMOVE_AGAIN.load(Ordering::SeqCst)
             );
         }
     }
@@ -1211,6 +1302,72 @@ fn o_v_the_vectored_list_under_a_dispatch_is_the_hosts() {
                 "the host refused a handler's removal of itself inside its own call"
             );
         }
+    }
+}
+
+/// O-V `double` (fix round 2, N1), measured 2026-09-24: B removes itself
+/// **twice** inside its own call, then raises a second code. On the host:
+/// - both `RemoveVectoredExceptionHandler` calls return 1;
+/// - the nested dispatch calls A and C, not B, so the second removal
+///   unlinked it at once. The log when B's call returns is `ABac`;
+/// - when B's call returns, the process ends with
+///   `STATUS_STACK_BUFFER_OVERRUN` (`0xC0000409`), a fail-fast. The walker
+///   drops its reference on the entry the second removal already freed.
+///
+/// Stable over three runs. The emulator answers the same removals and
+/// ends the run there, naming the status.
+const O_V_RECORDED_DOUBLE: &str = "ABac";
+
+/// `STATUS_STACK_BUFFER_OVERRUN`, the exit code of a fail-fast.
+const STATUS_STACK_BUFFER_OVERRUN: u32 = 0xC000_0409;
+
+#[test]
+fn o_v_a_handler_removed_twice_during_its_own_call_ends_the_process_as_on_the_host() {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        if probe::role().as_deref() == Some("o-v-double") {
+            o_v::host::probe_self("double");
+            return;
+        }
+    }
+    let (log, ended) = emulator::o_v_self_run("double");
+    assert_eq!(
+        log, O_V_RECORDED_DOUBLE,
+        "the emulator's nested dispatch after a double removal is not the host's"
+    );
+    let error = ended.expect_err("the run must end where the host's process ends");
+    assert!(
+        error.contains("removed twice during its own call") && error.contains("0xC0000409"),
+        "the run ended, but not naming the host's fail-fast: {error}"
+    );
+
+    if host_leg_skips() {
+        return;
+    }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        let (out, code) = probe::run_to_its_end(
+            "o_v_a_handler_removed_twice_during_its_own_call_ends_the_process_as_on_the_host",
+            "o-v-double",
+            std::time::Duration::from_secs(60),
+        );
+        eprintln!("O-V double: host exit {code:x?}; emulator log={log}, run ended: {error}");
+        assert_eq!(
+            code.map(|c| c as u32),
+            Some(STATUS_STACK_BUFFER_OVERRUN),
+            "the host's process no longer fail-fasts after a double removal:\n{out}"
+        );
+        assert_eq!(probe::number(&out, "O-V double stage=first", "remove"), 1);
+        assert_eq!(probe::number(&out, "O-V double stage=second", "remove"), 1);
+        assert!(
+            !out.contains("stage=nested-b"),
+            "the host's nested dispatch called B after its second removal:\n{out}"
+        );
+        assert_eq!(
+            probe::field(&out, "O-V double stage=b-returns", "log"),
+            log,
+            "the host's log when B returned (left) is not the emulator's (right)"
+        );
     }
 }
 

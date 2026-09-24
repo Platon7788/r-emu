@@ -1544,6 +1544,64 @@ fn an_int3_nothing_handles_ends_the_run_naming_it() {
     );
 }
 
+/// Fix round 2 of task H2-C (N3): a vectored handler whose call **fails** has
+/// still ended. Here the handler closes a handle nothing issued, so the run
+/// stops. A later removal must then unlink it. If the dispatcher had skipped
+/// `end_call` on the error path, the entry would stay counted as in flight
+/// for good: the removal would only mark it, it would stay in the list, and
+/// every later dispatch in this environment would call it again.
+#[test]
+fn a_handler_whose_call_failed_is_unlinked_by_a_later_removal() {
+    let mut executor = executor();
+    let close_handle = trampoline(&mut executor, "CloseHandle");
+    let mut assembler = CodeAssembler::new(64).unwrap();
+    assembler.sub(rsp, 0x28).unwrap();
+    assembler.mov(ecx, 0x1234u32).unwrap();
+    assembler.mov(rax, close_handle).unwrap();
+    assembler.call(rax).unwrap();
+    assembler.add(rsp, 0x28).unwrap();
+    assembler.xor(eax, eax).unwrap();
+    assembler.ret().unwrap();
+    let handler = assembler.assemble(INT3_HANDLER).unwrap();
+    executor
+        .vm_context
+        .engine
+        .memory
+        .write(INT3_HANDLER, &handler)
+        .unwrap();
+    let registered = executor
+        .windows_environment()
+        .unwrap()
+        .state_mut()
+        .exceptions
+        .add_vectored(false, INT3_HANDLER);
+
+    let body = assemble(|a| {
+        a.int3()?;
+        a.mov(eax, 0x1234u32)?;
+        a.ret()
+    });
+    let error = run(&mut executor, &body).unwrap_err().to_string();
+    assert!(
+        error.contains("0x1234"),
+        "the handler's CloseHandle of a handle nothing issued ends the run, naming it: {error}"
+    );
+
+    let exceptions = &mut executor
+        .windows_environment()
+        .unwrap()
+        .state_mut()
+        .exceptions;
+    assert_eq!(exceptions.vectored_len(), 1);
+    assert!(exceptions.remove_vectored(registered));
+    assert_eq!(
+        exceptions.vectored_len(),
+        0,
+        "the handler whose call failed is still linked after its removal: its call was never ended"
+    );
+    assert_eq!(exceptions.vectored_handlers().count(), 0);
+}
+
 #[test]
 fn a_landing_left_from_a_previous_run_is_refused_by_name() {
     // A consistency guard: the dispatcher's loops consume every landing
