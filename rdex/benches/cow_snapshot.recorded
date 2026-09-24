@@ -9,10 +9,11 @@
 #
 # WHAT IS A CLAIM HERE AND WHAT IS NOT
 #
-# Three runs back to back from one release build, 03:46-03:50 local. The host
-# was quieter than on R5's night (no rustc, cargo or link.exe alive at the
-# start of any run) but it is a desktop with other sessions open, so, as in
-# `region_lookup.recorded`, only these are claims:
+# Three runs back to back from one release build, 04:42-04:49 local (fix
+# round 1; the first record's runs, 03:46-03:50, are superseded by these,
+# which add the 128-aligned layout). No rustc, cargo or link.exe was alive at
+# the start of any run, but the host is a desktop with other sessions open,
+# so, as in `region_lookup.recorded`, only these are claims:
 #   - allocations and bytes per clone and per first write (counts, which load
 #     cannot move);
 #   - RATIOS taken inside one interleaved run of one build, given as the
@@ -24,36 +25,42 @@
 #
 # `clone:` — per `clone()` of a `CowMemory<VmMemory>` over a 10^4-region dump
 # whose overlay holds 0, 1,024 or 10,000 written pages. `shipped` is the clone
-# as it is in this tree; `before` is a deep copy of the same overlay regions
-# plus the 512-byte filter, which is what `Clone` did at 850c158. `first
-# write` is a clone followed by one write to the middle region of the dump,
-# then the drop: what the sharing costs when it is paid. That region is in the
-# overlay (shared with the source) at 10,000 pages, and not at 0 or 1,024,
-# where the write brings the page in from the base.
+# as it is in this tree. `before` is a RECONSTRUCTION, not the old code run: a
+# `BTreeMap<u64, MemoryRegion>` clone of the same overlay regions plus a
+# 512-byte buffer, which is what `Clone` copied at 850c158 (the shipped type
+# can only be one of the two in a build). `first write` is a clone followed by
+# one write to the middle region of the dump, then the drop: what the sharing
+# costs when it is paid. That region is in the overlay (shared with the
+# source) at 10,000 pages; at 0 and 1,024 it is not, and the write brings the
+# page in from the base.
 # `reads:` — ns per read, 10^7 reads of 16 bytes per thread, fastest of 5
-# interleaved rounds. `shared`: every thread reads one `&CowMemory`;
-# `per-thread`: each thread reads its own clone of it. The ratio is
-# shared/per-thread; above 1 means the clones are faster.
+# interleaved rounds. `shared`: every thread reads one `&CowMemory`.
+# `adjacent`: each thread reads its own clone, the clones side by side in one
+# `Vec` (a clone is not a multiple of a cache line, so neighbours share a line
+# at each boundary). `aligned`: each clone in its own 128-byte-aligned box.
+# The ratios are shared/adjacent and shared/aligned; above 1 means the clones
+# are faster.
 
 host: Intel Core i7-11700, 8 cores / 16 threads, 2.50 GHz base, Windows 11 Pro 26200, not idle (desktop; other sessions open; no build running at the start of any run)
-measured: 2026-09-24, task COWSNAP, three runs from one release build of the COWSNAP commit, rustc stable, N = 8 threads
+measured: 2026-09-24, task COWSNAP fix round 1, three runs from one release build (engine at daa643a, bench as committed with this record), rustc stable, N = 8 threads
 
-clone: pages | shipped allocs, bytes | before allocs, bytes     | first write allocs, bytes | shipped ns per run | before ns per run            | before/shipped per run
-clone:     0 | 0, 0                  | 1, 512                   | 5, 8480                   | 20.4 19.2 20.8     | 46.8 40.8 46.7              | 2.3 2.1 2.2
-clone:  1024 | 0, 0                  | 1120, 4247363            | 175, 43520                | 19.9 19.2 20.8     | 1287225 1154920 1443480     | 64685 60152 69398
-clone: 10000 | 0, 0                  | 10912, 41463491          | 1669, 346912              | 19.0 19.3 19.1     | 7484600 7294675 7380760     | 393926 377962 386427
-clone: first write ns per run (clone + write + drop): 0 pages 399.2 364.6 424.5; 1024 pages 22247.5 19682.0 23134.5; 10000 pages 200439.5 198792.0 198073.5
-clone: what the first write copies. At 0 pages, one page brought in from the base (two page-sized buffers, as `copy_page` always made) and a one-entry map. At 1,024 pages, the same page brought in plus the page map's pointers; at 10,000, the shared page copied plus the map's pointers: 43,520 and 346,912 bytes, 1.0% and 0.84% of the 4.2 MB and 41.5 MB the deep copy moved. The map copy is O(pages) in pointers, paid once per clone by the first write, never by a read.
+clone: pages | shipped allocs, bytes | before (reconstructed) allocs, bytes | first write allocs, bytes | shipped ns per run | before ns per run         | before/shipped per run
+clone:     0 | 0, 0                  | 1, 512                               | 5, 8480                   | 19.0 19.0 19.8     | 39.0 39.3 38.7            | 2.1 2.1 2.0
+clone:  1024 | 0, 0                  | 1120, 4247363                        | 175, 43520                | 19.0 19.0 19.9     | 1298620 1272445 1248545   | 68348 66971 62741
+clone: 10000 | 0, 0                  | 10912, 41463491                      | 1669, 346912              | 19.0 19.1 19.9     | 7819425 8287415 7836955   | 411549 433896 393817
+clone: first write ns per run (clone + write + drop): 0 pages 370.8 368.0 373.1; 1024 pages 19743.5 19663.0 19777.5; 10000 pages 199051.0 200019.0 203390.5
+clone: what the first write copies. At 0 pages: one page brought in from the base (`copy_page`'s two page-sized buffers, as before COWSNAP) and a one-entry map. At 1,024 pages: the same base page brought in (two page buffers, 8,192 of the 43,520 bytes) plus the page map's pointers, not a copy of a shared page. At 10,000 pages: the shared page copied (one page buffer) plus the map's pointers, 346,912 bytes in all, 0.84% of the 41.5 MB the reconstructed deep copy moved. The map copy is O(pages) in pointers, paid once per clone by the first write, never by a read.
 
-reads: regions dirty pattern    thr | shared ns per run    | per-thread ns per run | shared/per-thread per run | spread     | allocs/read
-reads:    1000   512 random       1 |  69.1  67.3  67.3    |  69.3  67.4  69.5     | 1.00 1.00 0.97            | 0.97..1.00 | 0.000
-reads:    1000   512 random       8 | 126.5 127.2 128.4    |  99.9  96.4 111.7     | 1.27 1.32 1.15            | 1.15..1.32 | 0.000
-reads:    1000   512 sequential   1 |  24.2  24.4  24.2    |  24.0  24.3  24.0     | 1.00 1.01 1.01            | 1.00..1.01 | 0.000
-reads:    1000   512 sequential   8 |  49.2  45.0  45.0    |  44.3  41.8  42.9     | 1.11 1.08 1.05            | 1.05..1.11 | 0.000
-reads:   10000  1024 random       1 | 160.2 157.3 160.2    | 162.7 157.6 159.0     | 0.98 1.00 1.01            | 0.98..1.01 | 0.000
-reads:   10000  1024 random       8 | 201.5 191.2 191.9    | 206.0 186.4 196.7     | 0.98 1.03 0.98            | 0.98..1.03 | 0.000
-reads:   10000  1024 sequential   1 |  26.9  27.2  28.0    |  27.3  27.3  27.0     | 0.99 1.00 1.04            | 0.99..1.04 | 0.000
-reads:   10000  1024 sequential   8 |  39.4  40.2  51.6    |  46.1  44.2  56.9     | 0.85 0.91 0.91            | 0.85..0.91 | 0.000
+reads: regions dirty pattern    thr | shared ns per run | adjacent ns per run | aligned ns per run | shared/adjacent per run | spread     | shared/aligned per run | spread     | allocs/read
+reads:    1000   512 random       1 |  73.0  69.9  68.8 |  70.6  68.3  70.0   |  71.5  68.6  68.5  | 1.03 1.02 0.98          | 0.98..1.03 | 1.02 1.02 1.00         | 1.00..1.02 | 0.000
+reads:    1000   512 random       8 | 126.5 130.5 129.6 | 103.3  98.9  96.5   |  86.0  96.2  92.4  | 1.22 1.32 1.34          | 1.22..1.34 | 1.47 1.36 1.40         | 1.36..1.47 | 0.000
+reads:    1000   512 sequential   1 |  25.3  25.1  25.4 |  25.3  25.1  25.4   |  25.4  25.1  25.5  | 1.00 1.00 1.00          | 1.00..1.00 | 1.00 1.00 1.00         | 1.00..1.00 | 0.000
+reads:    1000   512 sequential   8 |  51.5  50.3  45.6 |  44.6  36.9  40.2   |  48.3  43.3  46.4  | 1.15 1.36 1.13          | 1.13..1.36 | 1.07 1.16 0.98         | 0.98..1.16 | 0.000
+reads:   10000  1024 random       1 | 159.8 159.4 161.2 | 159.3 158.7 159.8   | 157.9 160.4 160.7  | 1.00 1.00 1.01          | 1.00..1.01 | 1.01 0.99 1.00         | 0.99..1.01 | 0.000
+reads:   10000  1024 random       8 | 197.1 199.8 205.8 | 201.9 193.4 190.1   | 192.2 200.2 197.9  | 0.98 1.03 1.08          | 0.98..1.08 | 1.03 1.00 1.04         | 1.00..1.04 | 0.000
+reads:   10000  1024 sequential   1 |  28.7  29.0  29.7 |  28.5  28.6  31.7   |  28.5  28.6  31.8  | 1.01 1.01 0.94          | 0.94..1.01 | 1.01 1.01 0.94         | 0.94..1.01 | 0.000
+reads:   10000  1024 sequential   8 |  41.9  41.9  52.1 |  42.6  50.0  52.8   |  49.9  49.5  52.0  | 0.98 0.84 0.99          | 0.84..0.99 | 0.84 0.85 1.00         | 0.84..1.00 | 0.000
 
-note: what the read rows show. Per-thread clones pay off where the shared hint is written most: at 8 threads over an overlay holding half the regions, 1.15..1.32x on random reads and 1.05..1.11x on sequential ones, every run. Where 10% of the regions are in the overlay the shared hint is not the cost (0.98..1.03 random), which matches R5's note that its `cow 1024 pages` rows showed no clear contention.
-note: one row went the other way in all three runs: 10^4 regions, sequential, 8 threads, per-thread clones 0.85..0.91 of shared. Not explained. The clones share every page and the page map with the source and have their own filter and hint, so nothing a read touches is less shared than before; what differs is where the eight `CowMemory` structs live (one `Vec`, 8 x ~550 bytes, against one struct). It is recorded rather than argued away, and it is why the HANDOFF recommends per-thread clones as free and safe rather than as a speed-up on every shape.
+note: what the read rows show. Per-thread clones pay off where the shared hint is written most, which is random reads over an overlay holding half the regions: at 8 threads 1.22..1.34x adjacent and 1.36..1.47x aligned. With 10% of the regions in the overlay the shared hint is not the cost (random, 8 threads, 0.98..1.08 adjacent, 1.00..1.04 aligned), which matches R5's note that its `cow 1024 pages` rows showed no clear contention.
+note: false sharing between neighbouring clones is real where the hints are written often. At 10^3 regions, random, 8 threads, the aligned clones beat the adjacent ones in all three runs (shared/aligned 1.47, 1.36, 1.40 against shared/adjacent 1.22, 1.32, 1.34), so a consumer should make each thread's clone on that thread, or box it, rather than pack clones into one `Vec`.
+note: the row the first record called "slower in all three runs" (10^4 regions, sequential, 8 threads, 0.85..0.91 then) is NOT explained by false sharing: here the adjacent layout reads 0.98, 0.84, 0.99 and the aligned one 0.84, 0.85, 1.00, the same spread. Across the two layouts, three of the six figures are at parity (0.98..1.00) and three at 0.84..0.85, so the row is noisy at this load rather than reliably slower, and the first record's "all three runs" was three draws from that spread. Still not explained; recorded as it came out.

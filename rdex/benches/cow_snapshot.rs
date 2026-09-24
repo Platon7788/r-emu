@@ -15,16 +15,20 @@
 //!
 //! - **Clone.** ns and allocations per `clone()` of a `CowMemory<VmMemory>`
 //!   whose overlay holds 0, 1,024 or 10,000 written pages, beside `before`: a
-//!   deep copy of the same overlay regions (a `BTreeMap<u64, MemoryRegion>`
-//!   clone plus the 512-byte filter), which is what `Clone` did at `850c158`.
+//!   **reconstruction** of the old clone, not the old code run — a deep copy
+//!   of the same overlay regions (a `BTreeMap<u64, MemoryRegion>` clone plus a
+//!   512-byte buffer), which is what `Clone` copied at `850c158`.
 //!   Also the first write into a fresh clone, which is where the sharing is
 //!   paid for: the page map's pointers and the one page written (copied from
 //!   the source when the overlay holds it, as at 10,000 pages; brought in
 //!   from the base when it does not, as at 0 and 1,024).
 //! - **Reads, 1 and N threads, over a populated overlay.** `shared`: every
-//!   thread reads one `&CowMemory` (one hint, written by all). `per-thread
-//!   clones`: every thread reads its own clone of it, made before the timed
-//!   reads. `shared / per-thread` above 1 means the clones are faster.
+//!   thread reads one `&CowMemory` (one hint, written by all). Per-thread
+//!   clones, made before the timed reads, in two layouts: `adjacent`, side by
+//!   side in one `Vec`, and `128-aligned`, each in its own box on cache lines
+//!   of its own, which separates false sharing between neighbouring clones'
+//!   hints from anything the clones themselves cost. `shared / ...` above 1
+//!   means the clones are faster.
 //!
 //! Not a gate step. `cow_snapshot.recorded` beside this file carries the
 //! dated figures, and what in them is a claim.
@@ -220,6 +224,11 @@ fn sequential_reads(layout: &Layout64) -> Vec<u64> {
 
 type Cow = CowMemory<VmMemory>;
 
+/// A clone on cache lines of its own: 128 bytes, the i7-11700's line pair
+/// that the adjacent-line prefetcher fetches together.
+#[repr(align(128))]
+struct Padded(Cow);
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Outcome {
     checksum: u64,
@@ -414,11 +423,20 @@ fn main() {
                 "a clone reads differently from its source"
             );
             for &n in &[1usize, threads] {
+                // Two shapes of per-thread clone: side by side in one `Vec`
+                // (a `CowMemory<VmMemory>` is not a multiple of a cache line,
+                // so neighbours share the line at each boundary, and each
+                // thread's hint is written on it), and each in its own
+                // 128-byte-aligned box, so no two share a line or an
+                // adjacent-line prefetch pair (review finding 3).
                 let clones: Vec<Cow> = (0..n).map(|_| shared.clone()).collect();
+                let padded: Vec<Box<Padded>> =
+                    (0..n).map(|_| Box::new(Padded(shared.clone()))).collect();
                 let one: Vec<&Cow> = vec![&shared; n];
                 let own: Vec<&Cow> = clones.iter().collect();
-                let (mut a, mut b) = (vec![], vec![]);
-                let (mut allocs_a, mut allocs_b) = (0, 0);
+                let own_padded: Vec<&Cow> = padded.iter().map(|p| &p.0).collect();
+                let (mut a, mut b, mut c) = (vec![], vec![], vec![]);
+                let (mut allocs_a, mut allocs_b, mut allocs_c) = (0, 0, 0);
                 for _ in 0..ROUNDS {
                     let (ns, allocs) = timed(&one, &addresses);
                     a.push(ns as f64 / READS as f64);
@@ -426,15 +444,21 @@ fn main() {
                     let (ns, allocs) = timed(&own, &addresses);
                     b.push(ns as f64 / READS as f64);
                     allocs_b += allocs;
+                    let (ns, allocs) = timed(&own_padded, &addresses);
+                    c.push(ns as f64 / READS as f64);
+                    allocs_c += allocs;
                 }
                 let per_read = |allocs: u64| allocs as f64 / (ROUNDS * READS * n) as f64;
                 println!(
-                    "  {pattern:<10} {n:>2} thr  shared {:7.1} ns ({:.3} alloc/read) | per-thread clones {:7.1} ns ({:.3} alloc/read) | shared/per-thread {:5.2}",
+                    "  {pattern:<10} {n:>2} thr  shared {:7.1} ns ({:.3} alloc/read) | clones, adjacent {:7.1} ns ({:.3}) | clones, 128-aligned {:7.1} ns ({:.3}) | shared/adjacent {:5.2} | shared/aligned {:5.2}",
                     fastest(&a),
                     per_read(allocs_a),
                     fastest(&b),
                     per_read(allocs_b),
+                    fastest(&c),
+                    per_read(allocs_c),
                     fastest(&a) / fastest(&b),
+                    fastest(&a) / fastest(&c),
                 );
             }
         }
