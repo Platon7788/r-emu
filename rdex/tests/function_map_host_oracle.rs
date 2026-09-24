@@ -55,7 +55,8 @@
 //!   code, cap 0) or **unexplained**, cap zero
 //!   ([`UNEXPLAINED_FALSE_START_CAP`]).
 //!
-//! The x86 leg (`SysWOW64`, where the store has the PDB) measures coverage
+//! The x86 leg (`SysWOW64`, all six modules with their PDBs under the
+//! strict variable since task HOS: `X86_MIN_COMPARED`) measures coverage
 //! only: a PE32 image has no `.pdata`, and the leg asserts that **every**
 //! extent is `None` — Step 3's "absent, never guessed" pinned on a real
 //! 32-bit sample.
@@ -230,19 +231,30 @@ const JOIN_MISMATCH_CAP: usize = 0;
 
 /// Of the PDBs' functions on the `SysWOW64` modules, how many the map has at
 /// the right start, per mille — from SafeSEH, Guard CF, the exports and the
-/// header alone.
+/// header alone. `ntdll.dll`'s figure, which the leg requires among its
+/// modules; the per-module floors are [`X86_COVERAGE_RATCHETS`], and the
+/// six-module aggregate (507 on 2026-09-24: 21,014 of 41,373) is printed.
 ///
 /// measured: 512 on 2026-09-22 by cargo test -p rdex --test function_map_host_oracle -- --nocapture
+/// measured: 512 on 2026-09-24 by RDEX_REQUIRE_FUNCTION_MAP_ORACLE=1 cargo test -p rdex --test function_map_host_oracle -- --nocapture (2,257 of 4,401; unchanged)
 #[allow(dead_code)]
 const X86_COVERAGE_AT_START_FLOOR: usize = 512;
 
 /// Per module, because the aggregate depends on which PDBs a host's store
 /// holds (fix round 1: with the held-out SysWOW64 PDBs in a scratch store
 /// the six-module aggregate is 507, not `ntdll`'s 512 — a floor that moves
-/// with the store measures the store). `ntdll.dll` is the module the gate's
-/// store has; a module with no floor here is printed.
+/// with the store measures the store). Until task HOS only `ntdll.dll`'s
+/// floor was read on the gate's store, which held `wntdll.pdb` alone; the
+/// other five were fitted in task 11b's scratch store and printed nowhere
+/// once it was deleted. Since task HOS the leg compares all six
+/// ([`X86_MIN_COMPARED`]) and every floor here is read. Re-measured
+/// 2026-09-24 with the store restored, and every figure is what task 11b
+/// fitted: ntdll 2,257 of 4,401; kernelbase 3,450 of 7,254; kernel32 1,526
+/// of 2,699; combase 9,662 of 16,595; ucrtbase 2,536 of 4,814; user32 1,583
+/// of 5,610.
 ///
 /// measured: 2026-09-22 by cargo test -p rdex --test function_map_host_oracle -- --nocapture
+/// measured: 2026-09-24 by RDEX_REQUIRE_FUNCTION_MAP_ORACLE=1 cargo test -p rdex --test function_map_host_oracle -- --nocapture (unchanged)
 #[allow(dead_code)]
 const X86_COVERAGE_RATCHETS: &[(&str, usize)] = &[
     ("ntdll.dll", 512),
@@ -257,11 +269,22 @@ const X86_COVERAGE_RATCHETS: &[(&str, usize)] = &[
 /// store has the PDB — `(module, floor on candidates the PDB calls
 /// functions, cap on candidates it does not)`. A candidate is never a start;
 /// these hold the tier's precision where it was measured, and a change to
-/// the descent that makes it worse goes red.
+/// the descent that makes it worse goes red. Task HOS added the other five
+/// SysWOW64 modules at their first measurement on the gate's store; the
+/// precision they print is 97.5% (kernelbase), 93.9% (kernel32), 99.8%
+/// (combase), 65.4% (ucrtbase) and 97.8% (user32).
 ///
 /// measured: SysWOW64 ntdll.dll on 2026-09-22 by cargo test -p rdex --test function_map_host_oracle -- --nocapture
+/// measured: the other five on 2026-09-24 by RDEX_REQUIRE_FUNCTION_MAP_ORACLE=1 cargo test -p rdex --test function_map_host_oracle -- --nocapture (ntdll unchanged, 774 and 72)
 #[allow(dead_code)]
-const X86_CANDIDATE_RATCHETS: &[(&str, usize, usize)] = &[("ntdll.dll", 774, 72)];
+const X86_CANDIDATE_RATCHETS: &[(&str, usize, usize)] = &[
+    ("ntdll.dll", 774, 72),
+    ("kernelbase.dll", 1501, 39),
+    ("kernel32.dll", 367, 24),
+    ("combase.dll", 3321, 8),
+    ("ucrtbase.dll", 931, 493),
+    ("user32.dll", 722, 16),
+];
 
 /// `??_7` vtables held to the PDB's public of the same name at the same
 /// address: 17 on each of the compiled `hierarchy.dll`s, 11 on `ucrtbase`,
@@ -358,18 +381,25 @@ const FALSE_START_CAPS: &[(&str, usize)] = &[
 /// class jumps to the image's C++ frame handler, and an x86 image links one
 /// (`__CxxFrameHandler3`; FH4 is x64 only), so a second target would be a
 /// `mov eax, <FuncInfo>; jmp` the recogniser should not have accepted. That
-/// is a hypothesis with **one** data point, not a derivation.
+/// is a hypothesis — with **one** data point when PAD wrote it, three since
+/// task HOS (below) — not a derivation.
 ///
-/// **What holds it, plainly (fix round 1, I4):** it is **vacuous on the
-/// gate's own store** — the store holds only `wntdll.pdb`, and `ntdll` has no
-/// member of the class, so the x86 leg's check compares an empty set. It is
-/// **held by the crafted fixture only**
-/// (`an_image_whose_eh_thunks_jump_to_two_handlers_is_red`). It was
-/// **measured 1 on Chromium x86 alone** (the FuncPEval corpus, off-line, not
-/// a gate step), and it is **unmeasured on the held-out SysWOW64 images**
-/// (`combase`, `ucrtbase`, where task 11b saw the class) because their PDBs
-/// are not on this host; task T9 restores that store.
+/// **What holds it, plainly (task HOS, 2026-09-24):** the x86 leg now
+/// compares all six SysWOW64 modules with their PDBs ([`X86_MIN_COMPARED`]),
+/// and it reads **1 on each image that has the class**: `combase` 11 thunks,
+/// one handler (`0x13bfa0`); `ucrtbase` 22 thunks, one handler (`0x94800`);
+/// the other four have no member (0 handlers). With Chromium x86 (283
+/// thunks, one handler, `0x07d5bc70`, off-line, not a gate step) that is
+/// three images and 316 thunks, each image's thunks jumping to one handler —
+/// still an observation over three images, not a derivation, but no longer a
+/// check the gate runs over an empty set. The crafted fixture
+/// (`an_image_whose_eh_thunks_jump_to_two_handlers_is_red`) holds the red
+/// side. Until task HOS it was vacuous on the gate's store (only
+/// `wntdll.pdb` was there, and `ntdll` has no member), and an image with
+/// thunks and no PDB went unmeasured in silence; that bucket now has
+/// [`EH_THUNK_UNMEASURED_CAP`] = 0.
 ///
+/// measured: 1 on 2026-09-24 by RDEX_REQUIRE_FUNCTION_MAP_ORACLE=1 cargo test -p rdex --test function_map_host_oracle -- --nocapture (SysWOW64 combase 11 thunks -> 0x13bfa0, ucrtbase 22 -> 0x94800)
 /// measured: 1 on 2026-09-23 by cargo run --release -p rdex --example funcpeval_triage -- --binary <FuncPEval chromium x86 chrome.dll> --truth <its ground truth> (283 thunks, one handler, 0x07d5bc70)
 #[allow(dead_code)]
 const EH_THUNK_HANDLERS_CAP: usize = 1;
@@ -2370,8 +2400,15 @@ fn rtti_data_symbols_sit_where_the_pdb_puts_them() {
             continue;
         };
         let image = rdex::PeImage::load(&bytes).unwrap();
-        let Ok(pdb_path) = store_pdb(&image) else {
-            continue;
+        // Task HOS: a module this leg could not compare is named, under the
+        // strict variable a failure, rather than left for the floors below
+        // to notice as a smaller count.
+        let pdb_path = match store_pdb(&image) {
+            Ok(pdb) => pdb,
+            Err(why) => {
+                skip(&format!("{path} is not compared: {why}"));
+                continue;
+            }
         };
         subjects.push((path.to_string(), image, pdb_path));
     }
@@ -2807,9 +2844,10 @@ const WOW64CPU_INSIDE_REJECTS_FLOOR: usize = 41;
 /// The rules held where they were not fitted. Always, with no PDB: no start
 /// only discovery names lies strictly inside another function's `.pdata`
 /// range, and `wow64cpu.dll`'s rejections by that rule are at their floor.
-/// Where the store holds the module's PDB (fetched once with `symchk`; a host
-/// without it prints a skip, never a failure): every discovery source's false
-/// starts are 0, and the candidate tier's precision is printed.
+/// With the module's PDB (in `D:\remu64-symbols`, fetched with `symchk`:
+/// `symbol_store`; a module not compared with one is a failure by name under
+/// the strict variable, [`HELD_OUT_MIN_COMPARED`]): every discovery source's
+/// false starts are 0, and the candidate tier's precision is printed.
 #[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
 #[test]
 fn held_out_images_hold_every_discovery_source_at_zero_false_starts() {
@@ -3668,11 +3706,11 @@ fn the_eh_handler_thunk_class_is_read_from_the_bytes() {
 
 /// Task PAD, D2: [`EH_THUNK_HANDLERS_CAP`] — two distinct jump targets among
 /// one image's `__ehhandler$` thunks are red, whatever the count of thunks.
-/// The expectation is one C++ frame handler per image, a hypothesis with one
-/// data point: **measured 1 on Chromium x86 alone**. **This fixture is the
-/// only thing that holds it**; on the gate's own store the check is vacuous
-/// (only `wntdll.pdb`, no member of the class) until task T9 restores the
-/// held-out SysWOW64 PDBs.
+/// The expectation is one C++ frame handler per image, a hypothesis
+/// measured 1 on Chromium x86 and, since task HOS restored the SysWOW64
+/// PDBs to the gate's store (2026-09-24), on SysWOW64 `combase` and
+/// `ucrtbase` in the x86 leg. This fixture holds the red side, which no
+/// real image has shown.
 #[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
 #[test]
 fn an_image_whose_eh_thunks_jump_to_two_handlers_is_red() {
