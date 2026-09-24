@@ -93,6 +93,10 @@ const ORIGIN: u64 = 0x1_0000;
 
 type Cow = CowMemory<OwnedMemory<PS>, PS>;
 
+/// The clone property needs a base that can be cloned; `OwnedMemory` cannot
+/// (its hint is an atomic), and a shared base is how `rdex` builds one anyway.
+type SharedCow = CowMemory<std::sync::Arc<OwnedMemory<PS>>, PS>;
+
 /// The byte the base holds at `addr`.
 ///
 /// Always has its high bit set, so the three sources of a byte stay
@@ -129,6 +133,11 @@ struct OverlayPage {
 /// both address and size, so no operation can ever produce a permission
 /// boundary inside a page. Bytes are held per page for the same reason the
 /// implementation does — a page is the unit `copy_page` deals in.
+///
+/// `Clone` is a plain deep copy, which is what makes it the reference for
+/// `CowMemory`'s clone: whatever sharing the implementation does between
+/// clones, each one must answer exactly as an independent copy would.
+#[derive(Clone)]
 struct Model {
     /// The base, fixed for the life of a case: `CowMemory` exposes `base()` by
     /// shared reference only, so nothing under test can change it.
@@ -149,6 +158,12 @@ impl Model {
 
     fn is_mapped(&self, page: usize) -> bool {
         self.overlay[page].is_some() || self.base[page].is_some()
+    }
+
+    /// `CowMemory::reset_to_base`: every overlay page goes, including the
+    /// ones the overlay mapped itself.
+    fn reset(&mut self) {
+        self.overlay = [const { None }; NPAGES];
     }
 
     /// Mirrors `CowMemory::permissions`: the overlay answers if it has the
@@ -673,6 +688,82 @@ fn clamp_len(at: u16, len: u16) -> u16 {
     len.min(SPACE as u16 - at).max(1)
 }
 
+/// One step of a program over several clones of one `CowMemory` (task
+/// COWSNAP). Indices are taken modulo the number of memories alive, so every
+/// generated step is meaningful whatever came before it.
+#[derive(Debug, Clone, Copy)]
+enum SnapOp {
+    /// Run `op` on memory `on`.
+    On { on: u8, op: Op },
+    /// Clone memory `from` and keep the clone, up to [`MAX_CLONES`] alive.
+    Clone { from: u8 },
+    /// Drop memory `which`, unless it is the last one — so a memory whose
+    /// pages were shared becomes their only owner again, and writes in place.
+    Drop { which: u8 },
+    /// `reset_to_base` on memory `on`.
+    Reset { on: u8 },
+}
+
+const MAX_CLONES: usize = 4;
+
+fn snap_op_strategy() -> impl Strategy<Value = SnapOp> {
+    prop_oneof![
+        6 => (any::<u8>(), op_strategy()).prop_map(|(on, op)| SnapOp::On { on, op }),
+        2 => any::<u8>().prop_map(|from| SnapOp::Clone { from }),
+        1 => any::<u8>().prop_map(|which| SnapOp::Drop { which }),
+        1 => any::<u8>().prop_map(|on| SnapOp::Reset { on }),
+    ]
+}
+
+/// Drive a program over clones: every memory is paired with its own
+/// deep-copied model, every step's result is compared, and after every step
+/// **every** memory alive is re-probed against its model — so a write that
+/// leaks into another clone is caught at the step that made it, in the clone
+/// it leaked into.
+fn compare_clones(mem: SharedCow, model: Model, ops: &[SnapOp]) -> Result<(), TestCaseError> {
+    let mut alive: Vec<(SharedCow, Model)> = vec![(mem, model)];
+    for (i, &step) in ops.iter().enumerate() {
+        let n = alive.len();
+        match step {
+            SnapOp::On { on, op } => {
+                let (mem, model) = &mut alive[on as usize % n];
+                let real = apply(mem, op);
+                let want = apply_model(model, op);
+                prop_assert!(
+                    agree(&real, &want),
+                    "step {i} {step:?}: got {}, model says {}{}",
+                    describe(&real),
+                    describe(&want),
+                    first_difference(&real, &want),
+                );
+            }
+            SnapOp::Clone { from } => {
+                if n < MAX_CLONES {
+                    let (mem, model) = &alive[from as usize % n];
+                    let pair = (mem.clone(), model.clone());
+                    alive.push(pair);
+                }
+            }
+            SnapOp::Drop { which } => {
+                if n > 1 {
+                    alive.remove(which as usize % n);
+                }
+            }
+            SnapOp::Reset { on } => {
+                let (mem, model) = &mut alive[on as usize % n];
+                mem.reset_to_base();
+                model.reset();
+            }
+        }
+        for (k, (mem, model)) in alive.iter().enumerate() {
+            if let Err(why) = probe(mem, model) {
+                prop_assert!(false, "after step {i} {step:?}, memory {k}: {why}");
+            }
+        }
+    }
+    Ok(())
+}
+
 fn base_strategy() -> impl Strategy<Value = [Option<Perms>; NPAGES]> {
     proptest::array::uniform(prop_oneof![
         3 => perms_strategy().prop_map(Some),
@@ -866,6 +957,22 @@ proptest! {
         let mut mem = Cow::new(build_base(&layout));
         let mut model = Model::new(std::array::from_fn(|i| layout[i].map(Perms::get)));
         compare(&mut mem, &mut model, &ops)?;
+    }
+
+    /// Clones are independent copies (task COWSNAP). `CowMemory`'s clone
+    /// shares its overlay's pages and copies one only when a clone writes it,
+    /// which is invisible by contract: random interleavings of accesses,
+    /// mapping operations, resets, clones and drops across up to four clones
+    /// must leave each one answering exactly as its own deep-copied model does,
+    /// on every result and on the whole address space after every step.
+    #[test]
+    fn clones_are_independent_and_each_agrees_with_its_own_model(
+        layout in base_strategy(),
+        ops in prop::collection::vec(snap_op_strategy(), 1..=12),
+    ) {
+        let mem = SharedCow::new(std::sync::Arc::new(build_base(&layout)));
+        let model = Model::new(std::array::from_fn(|i| layout[i].map(Perms::get)));
+        compare_clones(mem, model, &ops)?;
     }
 
     /// The same model with an empty base describes a bare `OwnedMemory`, so the

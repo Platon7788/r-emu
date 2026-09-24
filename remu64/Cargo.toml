@@ -8,7 +8,6 @@ license.workspace = true
 
 [dependencies]
 bitflags = "2.13"
-bit-vec = "0.10"
 # The engine decodes and reads operand/register facts (`Register::is_ymm`,
 # `MemorySize::size`, `Instruction::encoding`, all behind `instr_info`). It
 # never formats, encodes or reads `OpCodeInfo`, so the formatters, the encoder
@@ -43,8 +42,8 @@ iced-x86 = { version = "1.21.0", features = ["code_asm"] }
 # its bits: a `bit_set::BitSet` with it, a `Vec<bool>` without
 # (`proptest-1.11.0/src/bits.rs`, `mod varsize`). Collection and subsequence
 # shrinking run either way and visit indices in the same order, and nothing
-# here names `proptest::bits`. Dropping it removes bit-set 0.8 and a second
-# bit-vec (0.8, beside this crate's 0.10) from the dev build.
+# here names `proptest::bits`. Dropping it removes bit-set 0.8 and a bit-vec
+# 0.8 from the dev build.
 proptest = { version = "1.11", default-features = false, features = ["std"] }
 # The benchmark harness. `default-features = false` drops `plotters` and
 # `rayon`: the first draws HTML reports nobody reads from a terminal, the second

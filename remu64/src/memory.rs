@@ -31,12 +31,14 @@
 
 use crate::DEFAULT_PAGE_SIZE;
 use crate::error::{AccessKind, EmulatorError, Result};
-use bit_vec::BitVec;
 use bitflags::bitflags;
 use std::{
     collections::BTreeMap,
     ops::Range,
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
 };
 
 /// "No hint yet." Region starts are page-aligned, so `u64::MAX` is never a
@@ -398,11 +400,47 @@ fn restate_fault(
     }
 }
 
+/// How a region map holds its regions: [`OwnedMemory`] owns each one
+/// outright, [`CowMemory`]'s overlay holds each behind an `Arc` so clones can
+/// share it. The two carving operations below are written once over this.
+trait RegionSlot: Sized {
+    fn region(&self) -> &MemoryRegion;
+    /// The region by value — for a shared one, a copy, which is the
+    /// copy-on-write: carving edits the region, so this map's holder must
+    /// stop sharing it first.
+    fn into_region(self) -> MemoryRegion;
+    fn from_region(region: MemoryRegion) -> Self;
+}
+
+impl RegionSlot for MemoryRegion {
+    fn region(&self) -> &MemoryRegion {
+        self
+    }
+    fn into_region(self) -> MemoryRegion {
+        self
+    }
+    fn from_region(region: MemoryRegion) -> Self {
+        region
+    }
+}
+
+impl RegionSlot for Arc<MemoryRegion> {
+    fn region(&self) -> &MemoryRegion {
+        self
+    }
+    fn into_region(self) -> MemoryRegion {
+        Arc::unwrap_or_clone(self)
+    }
+    fn from_region(region: MemoryRegion) -> Self {
+        Arc::new(region)
+    }
+}
+
 /// Keys of every region that overlaps `[addr, end)`, in address order.
-fn overlapping_starts(regions: &BTreeMap<u64, MemoryRegion>, addr: u64, end: u64) -> Vec<u64> {
+fn overlapping_starts<S: RegionSlot>(regions: &BTreeMap<u64, S>, addr: u64, end: u64) -> Vec<u64> {
     regions
         .iter()
-        .filter(|(_, region)| addr < region.end() && region.start() < end)
+        .filter(|(_, slot)| addr < slot.region().end() && slot.region().start() < end)
         .map(|(&start, _)| start)
         .collect()
 }
@@ -414,7 +452,7 @@ fn overlapping_starts(regions: &BTreeMap<u64, MemoryRegion>, addr: u64, end: u64
 /// [`AccessKind`] for "there was nothing here to unmap". It reports the whole
 /// requested range as an [`AccessKind::Write`], that being the kind that
 /// describes *modifying* the mapping.
-fn unmap_range(regions: &mut BTreeMap<u64, MemoryRegion>, addr: u64, end: u64) -> Result<()> {
+fn unmap_range<S: RegionSlot>(regions: &mut BTreeMap<u64, S>, addr: u64, end: u64) -> Result<()> {
     let overlapping = overlapping_starts(regions, addr, end);
     if overlapping.is_empty() {
         return Err(EmulatorError::UnmappedMemory {
@@ -425,10 +463,10 @@ fn unmap_range(regions: &mut BTreeMap<u64, MemoryRegion>, addr: u64, end: u64) -
     }
 
     for start in overlapping {
-        if let Some(region) = regions.remove(&start) {
-            let (below, _inside, above) = region.carve(addr, end);
+        if let Some(slot) = regions.remove(&start) {
+            let (below, _inside, above) = slot.into_region().carve(addr, end);
             for part in [below, above].into_iter().flatten() {
-                regions.insert(part.address, part);
+                regions.insert(part.address, S::from_region(part));
             }
         }
     }
@@ -457,8 +495,8 @@ fn cow_unmap_refusal(page_addr: u64) -> String {
 /// Reports a miss the way [`unmap_range`] does: the whole requested range, as
 /// an [`AccessKind::Write`], because re-protecting modifies the mapping rather
 /// than reading or writing guest data.
-fn protect_range(
-    regions: &mut BTreeMap<u64, MemoryRegion>,
+fn protect_range<S: RegionSlot>(
+    regions: &mut BTreeMap<u64, S>,
     addr: u64,
     end: u64,
     perms: Permission,
@@ -473,11 +511,11 @@ fn protect_range(
     }
 
     for start in overlapping {
-        if let Some(region) = regions.remove(&start) {
-            let (below, mut inside, above) = region.carve(addr, end);
+        if let Some(slot) = regions.remove(&start) {
+            let (below, mut inside, above) = slot.into_region().carve(addr, end);
             inside.permissions = perms;
             for part in [below, Some(inside), above].into_iter().flatten() {
-                regions.insert(part.address, part);
+                regions.insert(part.address, S::from_region(part));
             }
         }
     }
@@ -1050,12 +1088,38 @@ impl<const PS: u64> MemoryTrait<PS> for OwnedMemory<PS> {
 /// A Bloom filter over page addresses keeps the common case — a read of a page
 /// with no overlay — from touching the overlay map at all. It is consulted only
 /// as a negative test, so a false positive costs a lookup and nothing else.
+///
+/// # Clones share, and copy a page only when one of them writes it
+///
+/// [`Clone`] is O(1) whatever the overlay holds (task COWSNAP): the page map
+/// sits behind one `Arc`, each overlay region behind another, and a clone takes
+/// two reference counts, copies the 512-byte filter and clones the base. So a
+/// clone is a cheap snapshot — to fork a run, to reset one, or to give each
+/// reader thread its own copy and with it its own last-hit hint.
+///
+/// Sharing is invisible. Every path that changes the overlay goes through
+/// `Arc::make_mut`: the first write after a clone copies the page map (its
+/// pointers, not its pages) and the one region it writes, and every later
+/// write to that region is in place. A write through one clone is never seen
+/// by another, which `tests/memory_model_test.rs` checks against deep-copied
+/// models over random interleavings of accesses, clones, drops and resets,
+/// and `tests/cow_clone_cost_test.rs` counts the allocations of.
+///
+/// [`find_region_mut`](MemoryTrait::find_region_mut) is where a shared region
+/// is copied, because a mutable borrow is a promise to write: the region it
+/// returns is always this clone's own.
 pub struct CowMemory<T: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
     base: T,
-    overlay: BTreeMap<u64, MemoryRegion>,
-    // Bloom filter using page addresses as keys
-    page_filter: BitVec,
-    filter_mask: u64, // Size mask for the filter
+    /// The overlay's regions by start address. Shared between clones until one
+    /// of them changes it; see the struct doc.
+    overlay: Arc<BTreeMap<u64, Arc<MemoryRegion>>>,
+    /// Bloom filter over page addresses, one bit per `(page >> 12) % 4096`.
+    /// Held inline rather than on the heap: a clone copies 512 bytes and
+    /// allocates nothing, and a test reads it without a pointer chase. Task
+    /// COWSNAP measured the three candidates side by side (under load, three
+    /// runs): clone 4.0 ns inline, 8.4 ns as a shared `Arc<BitVec>`, 36 ns as
+    /// the `BitVec` this replaced; one membership test 0.67, 0.94 and 0.85 ns.
+    page_filter: [u64; FILTER_WORDS],
     /// Start address of the region the last successful overlay
     /// `find_region`/`find_region_mut` hit, or [`NO_REGION`] before the first
     /// one. Keyed on the **overlay** map only — the base is never cached here,
@@ -1077,43 +1141,57 @@ pub struct CowMemory<T: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
     /// filter: a filter negative already means no overlay region holds the
     /// address, so the hint could not hit, and asking it first would cost a
     /// base-only access the overlay-map lookup the filter exists to spare.
-    /// `AtomicU64`/`Relaxed`, not `Cell`, so `CowMemory` stays `Sync`.
+    /// `AtomicU64`/`Relaxed`, not `Cell`, so `CowMemory` stays `Sync`. Each
+    /// clone has its own, so threads that each read their own clone never
+    /// write a shared line — the pattern the struct doc recommends.
     last_hit: AtomicU64,
 }
+
+/// Bits in [`CowMemory`]'s page filter, and the words that hold them.
+const FILTER_BITS: u64 = 4096;
+const FILTER_WORDS: usize = (FILTER_BITS / 64) as usize;
 
 impl<T: MemoryTrait<PS>, const PS: u64> CowMemory<T, PS> {
     /// Wrap `base` with an empty overlay: every read still comes from the base,
     /// and nothing is copied until something is written.
     pub fn new(base: T) -> Self {
-        let filter_size = 4096; // 512 bytes for 4096 bits
         Self {
             base,
-            overlay: BTreeMap::new(),
-            page_filter: BitVec::from_elem(filter_size, false),
-            filter_mask: (filter_size - 1) as u64,
+            overlay: Arc::default(),
+            page_filter: [0; FILTER_WORDS],
             last_hit: AtomicU64::new(NO_REGION),
         }
     }
 
     /// Reset the copy-on-write overlay, discarding all modifications
-    /// and returning to the original base memory state
+    /// and returning to the original base memory state.
+    ///
+    /// Only this memory's view: a clone taken earlier keeps its overlay. The
+    /// map is replaced rather than cleared, so resetting a memory whose map is
+    /// shared with a clone copies nothing.
     pub fn reset_to_base(&mut self) {
-        self.overlay.clear();
-        self.page_filter.fill(false);
+        self.overlay = Arc::default();
+        self.page_filter = [0; FILTER_WORDS];
     }
 
     fn bloom_hash(&self, page_addr: u64) -> usize {
-        ((page_addr >> 12) & self.filter_mask) as usize
+        ((page_addr >> 12) & (FILTER_BITS - 1)) as usize
     }
 
     fn bloom_insert(&mut self, page_addr: u64) {
         let hash = self.bloom_hash(page_addr);
-        self.page_filter.set(hash, true);
+        self.page_filter[hash / 64] |= 1 << (hash % 64);
     }
 
     fn bloom_might_contain(&self, page_addr: u64) -> bool {
         let hash = self.bloom_hash(page_addr);
-        self.page_filter[hash]
+        self.page_filter[hash / 64] & (1 << (hash % 64)) != 0
+    }
+
+    /// The overlay map, for a change. Copies the map — its pointers, not the
+    /// regions they point at — if a clone still shares it.
+    fn overlay_mut(&mut self) -> &mut BTreeMap<u64, Arc<MemoryRegion>> {
+        Arc::make_mut(&mut self.overlay)
     }
 
     /// The backing, unmodified — reading through it sees the original bytes,
@@ -1176,7 +1254,7 @@ impl<T: MemoryTrait<PS>, const PS: u64> CowMemory<T, PS> {
     /// merged. `tests/memory_region_split_test.rs` asserts on it for exactly
     /// that reason.
     pub fn overlay_regions(&self) -> impl Iterator<Item = &MemoryRegion> {
-        self.overlay.values()
+        self.overlay.values().map(|region| &**region)
     }
 
     /// Bring the page containing `addr` into the overlay, copying it out of the
@@ -1286,7 +1364,7 @@ impl<T: MemoryTrait<PS>, const PS: u64> CowMemory<T, PS> {
         let mut cow_region = MemoryRegion::new(page_addr, actual_size, perms);
         cow_region.data.copy_from_slice(&page_data);
 
-        self.overlay.insert(page_addr, cow_region);
+        self.overlay_mut().insert(page_addr, Arc::new(cow_region));
         // Update bloom filter after successful page copy
         self.bloom_insert(page_addr);
         Ok(())
@@ -1339,18 +1417,20 @@ impl<T: MemoryTrait<PS>, const PS: u64> CowMemory<T, PS> {
     }
 }
 
+/// O(1) in the overlay: two reference counts, the 512-byte filter copied, and
+/// whatever `T::clone` costs (one reference count for an `Arc` base such as
+/// `rdex`'s `VmMemory`). See the struct doc for how writes stay private.
+///
 /// Written by hand because `AtomicU64` is not `Clone`: `#[derive(Clone)]`
 /// would refuse to compile once `last_hit` was added. The clone starts with
 /// no hint. Copying the source's key would be just as sound — the overlay it
-/// indexes is cloned alongside it — but there is nothing to gain, and a
-/// fresh slot costs one full scan.
+/// indexes is the same map — but a fresh slot costs one full lookup, once.
 impl<T: MemoryTrait<PS> + Clone, const PS: u64> Clone for CowMemory<T, PS> {
     fn clone(&self) -> Self {
         Self {
             base: self.base.clone(),
-            overlay: self.overlay.clone(),
-            page_filter: self.page_filter.clone(),
-            filter_mask: self.filter_mask,
+            overlay: Arc::clone(&self.overlay),
+            page_filter: self.page_filter,
             last_hit: AtomicU64::new(NO_REGION),
         }
     }
@@ -1378,7 +1458,7 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
             && let Some(region) = self.overlay.get(&hint)
             && region.contains(addr)
         {
-            return Some(region.as_ref());
+            return Some(MemoryRegion::as_ref(region));
         }
 
         // Proceed with existing tree search
@@ -1387,7 +1467,7 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
             return None;
         }
         self.last_hit.store(*start, Relaxed);
-        Some(region.as_ref())
+        Some(MemoryRegion::as_ref(region))
     }
 
     /// Find a mutable region in the CoW overlay only (optimization method).
@@ -1395,6 +1475,13 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
     /// This only searches overlay regions for performance. If no overlay
     /// region is found, this returns `None` even if the address exists
     /// in the base memory. Callers must fall back to `read`/`write`.
+    ///
+    /// A region found here is this memory's own: if a clone still shares it,
+    /// it is copied first (and the page map with it, if that is shared too).
+    /// A miss never copies a region. A miss that gets past the Bloom filter
+    /// and the hint may unshare the page *map* — its pointers — which the
+    /// next write to this clone would have done anyway; the callers only ask
+    /// this on the way to writing.
     fn find_region_mut(&mut self, addr: u64) -> Option<MemoryRegionMut<'_>> {
         let page_addr = addr & !(PS - 1);
 
@@ -1414,17 +1501,23 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
                 .get(&hint)
                 .is_some_and(|region| region.contains(addr));
         if hint_hits {
-            return self.overlay.get_mut(&hint).map(|region| region.as_mut());
+            return self
+                .overlay_mut()
+                .get_mut(&hint)
+                .map(|region| Arc::make_mut(region).as_mut());
         }
 
-        // Proceed with existing tree search
-        let (start, region) = self.overlay.range_mut(..=addr).next_back()?;
+        // Proceed with existing tree search — one lookup, as before COWSNAP,
+        // which is why the map is taken for writing before it rather than
+        // after (see the doc above for what a miss costs).
+        let (&start, region) = Arc::make_mut(&mut self.overlay)
+            .range_mut(..=addr)
+            .next_back()?;
         if !region.contains(addr) {
             return None;
         }
-        let start = *start;
         self.last_hit.store(start, Relaxed);
-        Some(region.as_mut())
+        Some(Arc::make_mut(region).as_mut())
     }
 
     fn permissions(&self, addr: u64) -> Result<Permission> {
@@ -1690,7 +1783,7 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
         }
 
         let region = MemoryRegion::new(addr, size, perms);
-        self.overlay.insert(addr, region);
+        self.overlay_mut().insert(addr, Arc::new(region));
         // Update bloom filter for each page in the mapped region
         let mut page_addr = addr;
         while page_addr < end {
@@ -1761,7 +1854,7 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
             page_addr += PS;
         }
 
-        unmap_range(&mut self.overlay, addr, end)
+        unmap_range(self.overlay_mut(), addr, end)
     }
 
     /// Set the permissions of `[addr, addr + size)`.
@@ -1789,7 +1882,7 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
         assert_valid_region(addr, size, PS, "protect");
         let end = region_end(addr, size, "protect")?;
         self.ensure_overlay_covers_base(addr, end)?;
-        protect_range(&mut self.overlay, addr, end, perms)
+        protect_range(self.overlay_mut(), addr, end, perms)
     }
 }
 
