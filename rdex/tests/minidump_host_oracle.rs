@@ -1525,9 +1525,13 @@ mod oracle {
             /// seam crosses two regions.
             adjacent_pairs: usize,
             /// Of those, the pairs whose memory-info entries carry one
-            /// protection: the ones a merge would not have to lose a
-            /// permission to join.
+            /// protection (printed only: how many there are is this
+            /// process's layout).
             adjacent_same_protection: usize,
+            /// Of those, the pairs whose entries share the allocation base as
+            /// well: the pairs a merge could honestly join, one protection
+            /// inside one allocation.
+            adjacent_mergeable: usize,
             /// Whether the dump carries both lists, so that the crate serves
             /// one and silently ignores the other.
             both_lists: bool,
@@ -1566,20 +1570,24 @@ mod oracle {
                 }
             }
             ranges.sort_unstable();
-            let protection_at = |address: u64| {
+            // (protection, allocation base) of the info entry holding an
+            // address.
+            let entry_at = |address: u64| {
                 info.as_ref()
                     .and_then(|info| info.memory_info_at_address(address))
-                    .map(|entry| entry.raw.protection)
+                    .map(|entry| (entry.raw.protection, entry.raw.allocation_base))
             };
             for pair in ranges.windows(2) {
                 if pair[1].0 < pair[0].1 {
                     shape.overlapping += 1;
                 } else if pair[1].0 == pair[0].1 {
                     shape.adjacent_pairs += 1;
-                    if protection_at(pair[0].0).is_some()
-                        && protection_at(pair[0].0) == protection_at(pair[1].0)
-                    {
+                    let (first, second) = (entry_at(pair[0].0), entry_at(pair[1].0));
+                    if first.is_some() && first.map(|e| e.0) == second.map(|e| e.0) {
                         shape.adjacent_same_protection += 1;
+                        if first == second {
+                            shape.adjacent_mergeable += 1;
+                        }
                     }
                 }
             }
@@ -1661,12 +1669,17 @@ mod oracle {
                     shape.spanning_mixed_protection, 0,
                     "{name}: a descriptor whose memory-info entries carry two protections, which rdex tags Mixed"
                 );
-                // What the no-merge decision rests on: adjacent descriptors
-                // exist in a full-memory dump, and none of them share a
-                // protection, so merging would give one region two.
+                // What the no-merge decision rests on, as far as it is a fact
+                // about rdex's input rather than about this process: no
+                // adjacent pair shares both protection and allocation base,
+                // so the writer's every cut is a boundary a merge would have
+                // to erase. Pairs that share only a protection are printed,
+                // not asserted: `MiniDumpWriteDump` also cuts where the
+                // allocation base changes, and how many such pairs a process
+                // has is its layout, not an rdex defect.
                 assert_eq!(
-                    shape.adjacent_same_protection, 0,
-                    "{name}: adjacent descriptors with one protection, which a merge could join without losing a permission; the no-merge argument in MinidumpLoader::captured_regions no longer rests on a measurement"
+                    shape.adjacent_mergeable, 0,
+                    "{name}: adjacent descriptors sharing protection and allocation base, which a merge could join honestly; the no-merge argument in MinidumpLoader::captured_regions no longer rests on this measurement"
                 );
                 if name.starts_with("FullMemory") {
                     assert!(

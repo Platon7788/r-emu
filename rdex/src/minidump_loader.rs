@@ -1014,11 +1014,11 @@ impl<'a> MinidumpLoader<'a> {
     /// - **Never merged, never split.** Two descriptors that touch are two
     ///   regions, not one: a read across the seam crosses two regions, and a
     ///   caller wanting bytes for `[a, b)` gets them from one region only when
-    ///   one captured range holds all of it. Not merging is deliberate: on a
-    ///   `MiniDumpWithFullMemory` dump of a live process (task R4's
-    ///   measurement, `minidump_host_oracle.rs`) the writer's adjacent
-    ///   descriptors are where the memory-info protection changes, and
-    ///   merging them would give one region two permissions.
+    ///   one captured range holds all of it. Not merging is deliberate: the
+    ///   writer cuts its descriptors where the protection or the allocation
+    ///   changes, so no two adjacent descriptors share both
+    ///   (`minidump_host_oracle.rs` asserts it on every run), and a merge
+    ///   would give one region two permissions or join two allocations.
     /// - **Ascending and disjoint.** A dump whose descriptors overlap is
     ///   refused at load, so no captured range is partly or wholly missing
     ///   from the regions of a loaded dump.

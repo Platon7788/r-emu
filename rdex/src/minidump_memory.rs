@@ -491,10 +491,10 @@ impl<'a> MinidumpMemory<'a> {
                 }
                 kept_end = end;
 
-                let (permissions, source) = match info_list
-                    .as_ref()
-                    .and_then(|list| list.memory_info_at_address(base_address))
-                {
+                let (permissions, source) = match info_list.as_ref().and_then(|list| {
+                    list.memory_info_at_address(base_address)
+                        .map(|info| (list, info))
+                }) {
                     // A described range whose protection value means nothing
                     // to us — `0` from a writer that left the field blank,
                     // most often — is denied outright, which is the safe
@@ -503,15 +503,11 @@ impl<'a> MinidumpMemory<'a> {
                     // the caller sees bytes that were readable under the old
                     // blanket-RWX behaviour turn into a hard
                     // `PermissionDenied` with nothing to explain it.
-                    Some(info) => (
+                    Some((list, info)) => (
                         protection_to_permission(info.raw.protection),
                         if !protection_is_recognised(info.raw.protection) {
                             ProtectionSource::Unrecognised
-                        } else if described_one_way(
-                            info_list.as_ref().expect("an entry came from it"),
-                            info,
-                            end,
-                        ) {
+                        } else if described_one_way(list, info, end) {
                             ProtectionSource::Recorded
                         } else {
                             ProtectionSource::Mixed
