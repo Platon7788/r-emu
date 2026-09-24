@@ -173,3 +173,12 @@ harness = false
 name = "region_lookup"
 path = "benches/region_lookup.rs"
 harness = false
+
+# Task COWSNAP (2026-09-24): what a `CowMemory<VmMemory>` clone costs against
+# the deep copy it replaced, and reads at 1 and N threads through one shared
+# `CowMemory` against per-thread clones of it. `region_lookup`'s harness
+# shape; `benches/cow_snapshot.recorded` carries the dated figures.
+[[bench]]
+name = "cow_snapshot"
+path = "benches/cow_snapshot.rs"
+harness = false
