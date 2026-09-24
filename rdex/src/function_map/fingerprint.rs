@@ -37,7 +37,7 @@
 //!
 //! The encoding opens with [`DOMAIN`], which names its version. A change to
 //! what is hashed or how is a new domain string, and the recorded
-//! fingerprints (`function_map::tests::the_fingerprint_of_every_variant_is_recorded`,
+//! fingerprints (`function_map::facts_tests::the_fingerprint_of_every_variant_is_recorded`,
 //! `tests/function_map_test.rs`) go red by name until they are re-taken.
 
 use std::ops::Range;

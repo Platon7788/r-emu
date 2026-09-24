@@ -309,7 +309,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
-use std::sync::OnceLock;
 
 use anyhow::Result;
 use object::pe;
@@ -770,6 +769,7 @@ pub(crate) enum IndexedHit {
 /// hash. [`Hash`] hashes the fingerprint. Both are consistent with `==`.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(from = "FunctionMapWire"))]
 pub struct FunctionMap {
     base: u64,
     is_64_bit: bool,
@@ -794,11 +794,63 @@ pub struct FunctionMap {
     /// The metadata of a managed image ([`FunctionMap::of_managed`]);
     /// `None` for a native one.
     managed: Option<Box<ManagedImage>>,
-    /// [`fingerprint`](Self::fingerprint): set at the end of every build;
-    /// a map read back through `serde` computes it on first use rather than
-    /// trusting a stored one.
-    #[cfg_attr(feature = "serde", serde(skip))]
-    fingerprint: OnceLock<FunctionMapFingerprint>,
+    /// [`fingerprint`](Self::fingerprint): taken at the end of every build
+    /// ([`sealed`](Self::sealed)). Not serialised: a map read back through
+    /// `serde` takes its own (`FunctionMapWire`) rather than trusting one it
+    /// was handed. A plain value, not a lazy cell: a type with interior
+    /// mutability as a `HashMap` key is what clippy's `mutable_key_type`
+    /// refuses, in this crate's tests and in a consumer's code alike.
+    #[cfg_attr(feature = "serde", serde(skip_serializing))]
+    fingerprint: FunctionMapFingerprint,
+}
+
+/// What `serde` reads a [`FunctionMap`] from: every field but the
+/// fingerprint, which [`From`] takes afresh from the facts read.
+#[cfg(feature = "serde")]
+#[derive(serde::Deserialize)]
+struct FunctionMapWire {
+    base: u64,
+    is_64_bit: bool,
+    functions: Vec<Function>,
+    candidates: Vec<Candidate>,
+    data: Vec<DataSymbol>,
+    ranges: Vec<(u32, u32, u32)>,
+    data_segments: Vec<(u32, u32, u32)>,
+    work: u64,
+    diagnostics: Diagnostics,
+    managed: Option<Box<ManagedImage>>,
+}
+
+#[cfg(feature = "serde")]
+impl From<FunctionMapWire> for FunctionMap {
+    fn from(wire: FunctionMapWire) -> FunctionMap {
+        let FunctionMapWire {
+            base,
+            is_64_bit,
+            functions,
+            candidates,
+            data,
+            ranges,
+            data_segments,
+            work,
+            diagnostics,
+            managed,
+        } = wire;
+        FunctionMap {
+            base,
+            is_64_bit,
+            functions,
+            candidates,
+            data,
+            ranges,
+            data_segments,
+            work,
+            diagnostics,
+            managed,
+            fingerprint: FunctionMapFingerprint::UNSET,
+        }
+        .sealed()
+    }
 }
 
 /// The content fingerprint of a [`FunctionMap`]'s facts: SHA-256 over a fixed
@@ -815,6 +867,10 @@ pub struct FunctionMap {
 pub struct FunctionMapFingerprint([u8; 32]);
 
 impl FunctionMapFingerprint {
+    /// What a map holds between being assembled and being
+    /// [`sealed`](FunctionMap::sealed) — never what `fingerprint` answers.
+    const UNSET: FunctionMapFingerprint = FunctionMapFingerprint([0; 32]);
+
     /// The 32 bytes of the SHA-256 digest.
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
@@ -1808,26 +1864,23 @@ impl FunctionMap {
             work: b.work,
             diagnostics: b.diagnostics,
             managed: None,
-            fingerprint: OnceLock::new(),
+            fingerprint: FunctionMapFingerprint::UNSET,
         }
         .sealed()
     }
 
-    /// The map with its fingerprint taken — the last step of every build, so
-    /// the hashing is paid once, where the map is made.
-    fn sealed(self) -> FunctionMap {
-        let _ = self.fingerprint();
+    /// The map with its fingerprint taken — the last step of every build (and
+    /// of a `serde` read), so the hashing is paid once, where the map is made.
+    fn sealed(mut self) -> FunctionMap {
+        self.fingerprint = fingerprint::fingerprint(&self);
         self
     }
 
     /// The content fingerprint of this map's facts — see
     /// [`FunctionMapFingerprint`] and `==` on [`FunctionMap`]. Taken at the
-    /// end of the build, so this is a copy of 32 bytes; a map deserialised
-    /// through `serde` takes it on its first call.
+    /// end of the build, so this is a copy of 32 bytes.
     pub fn fingerprint(&self) -> FunctionMapFingerprint {
-        *self
-            .fingerprint
-            .get_or_init(|| fingerprint::fingerprint(self))
+        self.fingerprint
     }
 
     /// The same facts as `other` — `==` without the fingerprint, field by
@@ -2038,7 +2091,7 @@ impl FunctionMap {
                 work,
                 diagnostics,
                 managed: Some(Box::new(image)),
-                fingerprint: OnceLock::new(),
+                fingerprint: FunctionMapFingerprint::UNSET,
             }
             .sealed(),
         ))
@@ -3833,7 +3886,7 @@ mod facts_tests {
             Function {
                 start: 0x1000,
                 extent: Some(0x1000..0x1040),
-                fragments: vec![0x1100..0x1110],
+                fragments: std::iter::once(0x1100..0x1110).collect(),
                 name: Name::Exported("Alpha".to_string()),
                 source: NameSource::ExportTable,
                 aliases: vec![
@@ -3945,15 +3998,14 @@ mod facts_tests {
             work: 17,
             diagnostics: Diagnostics::new(),
             managed: Some(Box::new(managed_image())),
-            fingerprint: OnceLock::new(),
+            fingerprint: FunctionMapFingerprint::UNSET,
         }
         .sealed()
     }
 
     /// `map` with its fingerprint forgotten and taken again, as after a
     /// mutation.
-    fn resealed(mut map: FunctionMap) -> FunctionMap {
-        map.fingerprint = OnceLock::new();
+    fn resealed(map: FunctionMap) -> FunctionMap {
         map.sealed()
     }
 
@@ -4161,15 +4213,15 @@ mod facts_tests {
     }
 
     #[test]
-    fn a_fingerprint_taken_late_is_the_one_taken_at_the_build() {
+    fn the_stored_fingerprint_is_what_the_facts_give_and_never_unset() {
         let map = every_variant();
-        let late = FunctionMap {
-            fingerprint: OnceLock::new(),
+        assert_eq!(map.fingerprint(), fingerprint::fingerprint(&map));
+        assert_ne!(map.fingerprint(), FunctionMapFingerprint::UNSET);
+        let unsealed = FunctionMap {
+            fingerprint: FunctionMapFingerprint::UNSET,
             ..map.clone()
         };
-        assert!(late.fingerprint.get().is_none());
-        assert_eq!(late.fingerprint(), map.fingerprint());
-        assert_eq!(late, map);
+        assert_eq!(unsealed.sealed(), map);
     }
 
     #[test]
@@ -4241,7 +4293,7 @@ mod facts_tests {
             let mut other = twin.clone();
             other.functions[0].start ^= 1;
             let other = FunctionMap {
-                fingerprint: OnceLock::new(),
+                fingerprint: FunctionMapFingerprint::UNSET,
                 ..other
             }
             .sealed();
@@ -4255,7 +4307,7 @@ mod facts_tests {
                 map.candidates.len(),
                 map.data.len(),
                 100.0 * fingerprint.as_secs_f64() / build.as_secs_f64(),
-                std::mem::size_of::<OnceLock<FunctionMapFingerprint>>(),
+                std::mem::size_of::<FunctionMapFingerprint>(),
             );
         }
     }

@@ -156,3 +156,22 @@ fn the_same_image_gives_equal_maps_however_it_is_built() {
         eprintln!("skipping: none of the images is on this host");
     }
 }
+
+/// A map read back through `serde` does not carry a fingerprint it could
+/// have been handed: it takes its own on first use, and is the same facts.
+#[cfg(feature = "serde")]
+#[test]
+fn a_map_read_back_through_serde_takes_its_own_fingerprint() {
+    let Some(bytes) = read("C:/Windows/System32/ntdll.dll") else {
+        return;
+    };
+    let map = map_of(&bytes);
+    let json = serde_json::to_vec(&map).expect("serialises");
+    assert!(
+        !String::from_utf8_lossy(&json).contains("fingerprint"),
+        "the fingerprint is not serialised"
+    );
+    let back: FunctionMap = serde_json::from_slice(&json).expect("deserialises");
+    assert_eq!(back.fingerprint(), map.fingerprint());
+    assert!(back == map);
+}
