@@ -44,7 +44,7 @@ use remu64::memory::MemoryTrait;
 use crate::pe_image::{PeImage, directory_slot, mapped_headers};
 
 /// `sizeof(RUNTIME_FUNCTION)` on x64: three `u32` RVAs.
-const RUNTIME_FUNCTION_SIZE: usize = 12;
+pub(crate) const RUNTIME_FUNCTION_SIZE: usize = 12;
 
 /// Why an exception directory (the `.pdata` table) was refused — one variant
 /// per refusal the two table readers make (wave 6 task 1, VectRE item 4; the

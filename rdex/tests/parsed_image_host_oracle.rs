@@ -1,51 +1,77 @@
 //! The readers over a [`ParsedImage`] against the readers they replace —
 //! VectRE request R1 (their IMG-5), task R1.
 //!
+//! # What this proves, and what it does not
+//!
 //! [`scope_seeds_from_parsed`], [`cxx_seeds_from_parsed`] and
 //! [`pointer_tables_from_parsed`] read the exception, export and import
 //! directories from a context shared between them instead of each reading
-//! them again. That is a change to *where* a directory is read, and nothing
-//! else may change: for every image here, the seeds, the pointer tables,
-//! **and** the diagnostics and errors of each new reader are compared with
-//! the old reader's by their full `Debug` rendering, over two contexts — one
-//! that reads each directory itself (shared by all three readers, in the
-//! order VectRE calls them), and one whose directories the caller read first
-//! and handed in (`with_exception_directory`, `with_exports`,
-//! `with_imports`), which is what VectRE's `open_pe` does. An error is
-//! compared by its `{:#}` chain, its `Debug`, and the typed error a caller
-//! downcasts to.
+//! them again, and the old doors (`scope_seeds`, `cxx_seeds`,
+//! `pointer_tables_with_diagnostics`) are now one-line wrappers that build a
+//! fresh context and call them. So comparing the old doors with the new
+//! readers compares the code with itself **except for where each directory
+//! comes from**. That is what the corpus leg here proves, and all it proves:
+//! a fresh context, one shared by all three readers in the order VectRE calls
+//! them, and one whose directories were read first and handed in, give the
+//! same seeds, pointer tables, diagnostics and errors (full `Debug`; an error
+//! also by its `{:#}` chain and the typed error a caller downcasts to).
+//!
+//! **Equality with the code before R1** (`36ac88f`) was shown **once,
+//! off-line**, on the 26 corpus paths: `old_doors_digest.rs` (an `#[ignore]`d
+//! test that says how to run it against a base revision) printed identical
+//! digests of the old doors' output at `36ac88f` and at R1, and the review
+//! reproduced it. It is not a gate step, and no per-host digest is checked
+//! in (a Windows update would turn it into re-blessing).
+//!
+//! **What pins the lines R1 rewrote**, on every host, is the hand-built leg
+//! (fix round 1, review F1), each fixture's answer stated before the reader
+//! ran and asserted through every door: here, the scope-table funclets and
+//! the C++ EH funclets read from a `.pdata` the context read and one handed
+//! in, and a handed-in table that is not the image's (discarded, review F2);
+//! in `pointer_tables_test.rs`, a leaf function whose jump table's range an
+//! **export** bounds, and the imported Itanium vtables found through the
+//! **import** slots.
 //!
 //! # The corpus
 //!
-//! * **Hand-built images** (always, on every host): an x64 image whose
-//!   exception directory is refused, one whose `.pdata` names an
+//! * **Hand-built images** (always, on every host): the fixtures above; an x64
+//!   image whose exception directory is refused; one whose `.pdata` names an
 //!   `UNWIND_INFO` outside the image (the error the seed readers give per
-//!   entry), and a PE32 image that declares `.pdata` (read as empty).
-//! * **Shipped `System32` images**: every image the `pe_seeds` and
-//!   `pointer_tables` host oracles read, plus `kernelbase.dll`, `ntdll.dll`,
-//!   `shell32.dll` and `mshtml.dll` (VectRE's request names these four), the
-//!   `function_map` host oracle's held-out images, and `SysWOW64\kernel32.dll`
-//!   for the PE32 path.
+//!   entry); and a PE32 image that declares `.pdata` (read as empty).
+//! * **Shipped images** (`parsed_image_corpus`): 25 `System32` paths and 1
+//!   `SysWOW64` path — every image the `pe_seeds` and `pointer_tables` host
+//!   oracles read, `kernelbase.dll`, `ntdll.dll`, `shell32.dll` and
+//!   `mshtml.dll` (VectRE's request names these four), the `function_map`
+//!   host oracle's held-out images, and `SysWOW64\kernel32.dll` for PE32.
 //!
 //! # Host requirements
 //!
-//! Windows on x86-64. `RDEX_REQUIRE_PARSED_IMAGE_ORACLE=1` turns every skip
-//! — this host not being one, or an image of the corpus missing (only
-//! `appverifUI.dll` is optional elsewhere, and it is optional here too) —
-//! into a failure; `cargo xtask gate` sets it.
+//! The shipped leg needs Windows on x86-64; the test is compiled everywhere
+//! and decides at run time. `RDEX_REQUIRE_PARSED_IMAGE_ORACLE=1` turns every
+//! skip — this host not being one, or an image of the corpus missing (only
+//! `appverifUI.dll` is optional, as elsewhere) — into a failure; `cargo
+//! xtask gate` sets it.
 
+mod parsed_image_corpus;
 mod pe_fixture;
 
 use std::fmt::Debug;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use parsed_image_corpus::{CORPUS, OPTIONAL};
 use pe_fixture::*;
 use rdex::parsed_image::ParsedImage;
-use rdex::pe_exception::{HandlerNames, PeExceptionError, read_pe_exception_directory_typed};
+use rdex::pe_cxx_eh::EH_MAGIC_NUMBER3;
+use rdex::pe_exception::{
+    HandlerNames, PeExceptionError, PeRuntimeFunction, read_pe_exception_directory_typed,
+};
 use rdex::pe_exports::read_pe_exports_typed;
 use rdex::pe_image::PeImage;
 use rdex::pe_imports::read_pe_imports_with_notes_typed;
-use rdex::pe_seeds::{cxx_seeds, cxx_seeds_from_parsed, scope_seeds, scope_seeds_from_parsed};
+use rdex::pe_seeds::{
+    CxxFuncletKind, EntryKind, Seed, cxx_seeds, cxx_seeds_from_parsed, scope_seeds,
+    scope_seeds_from_parsed,
+};
 use rdex::pointer_tables::{pointer_tables_from_parsed, pointer_tables_with_diagnostics};
 
 /// The strict-mode variable this file answers to.
@@ -299,54 +325,332 @@ fn a_pe32_image_is_the_same() {
 }
 
 // ===========================================================================
+// Hand-built images: the rewritten lines, pinned (fix round 1, review F1)
+// ===========================================================================
+
+/// Where each fixture's handler, funclets and `UNWIND_INFO` sit.
+const SCOPE_FILTER_RVA: u32 = TEXT_RVA + 0x100;
+const SCOPE_FINALLY_RVA: u32 = TEXT_RVA + 0x110;
+const THUNK_RVA: u32 = TEXT_RVA + 0x200;
+const CXX_HANDLER_RVA: u32 = TEXT_RVA + 0x220;
+const CXX_UNWIND_FUNCLET_RVA: u32 = TEXT_RVA + 0x120;
+const CXX_CATCH_RVA: u32 = TEXT_RVA + 0x130;
+const UNWIND_INFO_RVA: u32 = DATA_RVA + 0x200;
+const FUNC_INFO_RVA: u32 = DATA_RVA + 0x300;
+
+/// `UNWIND_INFO` version 1, `EHANDLER | UHANDLER`, no codes, the handler
+/// RVA, then `data`.
+fn unwind_info(handler_rva: u32, data: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![(3 << 3) | 1, 0, 0, 0];
+    bytes.extend_from_slice(&handler_rva.to_le_bytes());
+    bytes.extend_from_slice(data);
+    bytes
+}
+
+fn put(data: &mut [u8], rva: u32, bytes: &[u8]) {
+    let at = (rva - DATA_RVA) as usize;
+    data[at..at + bytes.len()].copy_from_slice(bytes);
+}
+
+/// An x64 image with **two** handled functions, so a reader that skips or
+/// loses an entry of `.pdata` changes the answer:
+/// * `TEXT_RVA..+0x30`, behind an `FF 25` import thunk to
+///   `ntdll!__C_specific_handler`, with a scope table of a filter
+///   (`SCOPE_FILTER_RVA`), an `EXCEPTION_EXECUTE_HANDLER` record (no seed)
+///   and a `__finally` (`SCOPE_FINALLY_RVA`);
+/// * `TEXT_RVA+0x40..+0x70`, behind a local handler the resolver names
+///   `__CxxFrameHandler3`, whose v3 `FuncInfo` (laid out as `ehdata.h`
+///   states it, as in `pe_cxx_eh_test.rs`) has one unwind funclet
+///   (`CXX_UNWIND_FUNCLET_RVA`) and one `catch(...)` (`CXX_CATCH_RVA`).
+///
+/// An export directory is in `.data` too, so every directory the context
+/// holds is present.
+fn handled_image() -> Vec<u8> {
+    let imports = build_import_blob(
+        RDATA_RVA,
+        8,
+        &[Library::new(
+            "ntdll.dll",
+            &[Wanted::Name("__C_specific_handler")],
+        )],
+    );
+    let mut code = vec![0xC3u8; 0x300];
+    let disp = i64::from(imports.slot_of("__C_specific_handler")) - i64::from(THUNK_RVA + 6);
+    let at = (THUNK_RVA - TEXT_RVA) as usize;
+    code[at..at + 2].copy_from_slice(&[0xFF, 0x25]);
+    code[at + 2..at + 6].copy_from_slice(&(disp as i32).to_le_bytes());
+
+    let exports = build_export_blob(
+        DATA_RVA,
+        "handled.dll",
+        1,
+        &[(Some("Handled"), Exported::Rva(TEXT_RVA))],
+    );
+    let mut data = exports.bytes.clone();
+    assert!(
+        data.len() <= 0x200,
+        "the export blob fits before the UNWIND_INFOs"
+    );
+    data.resize(0x400, 0);
+
+    // The scope table: count, then (begin, end, handler, jump target).
+    let mut scope = 3u32.to_le_bytes().to_vec();
+    for record in [
+        [TEXT_RVA, TEXT_RVA + 0x10, SCOPE_FILTER_RVA, TEXT_RVA + 0x08],
+        [TEXT_RVA + 0x10, TEXT_RVA + 0x20, 1, TEXT_RVA + 0x18],
+        [TEXT_RVA + 0x20, TEXT_RVA + 0x30, SCOPE_FINALLY_RVA, 0],
+    ] {
+        for field in record {
+            scope.extend_from_slice(&field.to_le_bytes());
+        }
+    }
+    let scope_info = unwind_info(THUNK_RVA, &scope);
+    put(&mut data, UNWIND_INFO_RVA, &scope_info);
+    let cxx_info_rva = UNWIND_INFO_RVA + 0x80;
+    put(
+        &mut data,
+        cxx_info_rva,
+        &unwind_info(CXX_HANDLER_RVA, &FUNC_INFO_RVA.to_le_bytes()),
+    );
+
+    // The v3 x64 FuncInfo (`ehdata.h` `FuncInfo`, all RVAs).
+    let fi = FUNC_INFO_RVA;
+    let (unwind_map, try_map, handlers, ip_map) = (fi + 0x40, fi + 0x60, fi + 0x80, fi + 0xA0);
+    let mut words = |rva: u32, values: &[u32]| {
+        for (i, value) in values.iter().enumerate() {
+            put(&mut data, rva + 4 * i as u32, &value.to_le_bytes());
+        }
+    };
+    words(
+        fi,
+        &[
+            EH_MAGIC_NUMBER3,
+            2, // maxState
+            unwind_map,
+            1, // nTryBlocks
+            try_map,
+            2, // nIPMapEntries
+            ip_map,
+            0x50, // dispUwindHelp
+            0,    // dispESTypeList
+            0,    // EHFlags
+        ],
+    );
+    // Unwind map: state 0 -> -1, no action; state 1 -> 0, the funclet.
+    words(unwind_map, &[u32::MAX, 0, 0, CXX_UNWIND_FUNCLET_RVA]);
+    // Try block [0, 0], catches up to 1, one handler.
+    words(try_map, &[0, 0, 1, 1, handlers]);
+    // One `catch(...)`: adjectives HT_IsStdDotDot, no type, no object.
+    words(handlers, &[0x40, 0, 0, CXX_CATCH_RVA, 0x38]);
+    // IP map: the function's start in state -1, then state 0.
+    words(ip_map, &[TEXT_RVA + 0x40, u32::MAX, TEXT_RVA + 0x48, 0]);
+
+    Fixture::x64()
+        .section(Section::text(code))
+        .imports(&imports)
+        .section(Section::data(data))
+        .directory(
+            DIRECTORY_EXPORT,
+            exports.directory_rva,
+            exports.directory_size,
+        )
+        .exception_directory(
+            PDATA_RVA,
+            &build_exception_blob(&[
+                (TEXT_RVA, TEXT_RVA + 0x30, UNWIND_INFO_RVA),
+                (TEXT_RVA + 0x40, TEXT_RVA + 0x70, cxx_info_rva),
+            ]),
+        )
+        .build()
+}
+
+/// The handler names of [`handled_image`]: the import thunk resolves to
+/// `__C_specific_handler` through the image's imports, and the local C++
+/// handler is named as a PDB would name it.
+fn handled_names(image: &PeImage) -> impl Fn(u64) -> Option<String> + '_ {
+    let imports = rdex::pe_imports::read_pe_imports_typed(image).expect("imports");
+    let exports = read_pe_exports_typed(image).expect("exports");
+    let base = image.base();
+    move |va: u64| {
+        if va == base + u64::from(CXX_HANDLER_RVA) {
+            return Some("__CxxFrameHandler3".to_string());
+        }
+        HandlerNames::new(image, &imports, &exports).resolve(va)
+    }
+}
+
+/// Every door a seed reader has after R1: the old one, a context reading
+/// itself, and one with every directory handed in (checked: none discarded).
+fn seed_doors<'a>(
+    image: &'a PeImage,
+    pdata: &'a [PeRuntimeFunction],
+    exports: &'a [rdex::pe_exports::PeExport],
+    imports: &'a (
+        Vec<rdex::pe_imports::PeImport>,
+        Vec<rdex::pe_imports::ImportNote>,
+    ),
+) -> Vec<(&'static str, Option<ParsedImage<'a>>)> {
+    let handed = ParsedImage::new(image)
+        .with_exception_directory(pdata)
+        .with_exports(exports)
+        .with_imports(&imports.0[..], &imports.1[..]);
+    assert!(handed.discarded().is_empty(), "{:?}", handed.discarded());
+    vec![
+        ("old", None),
+        ("shared", Some(ParsedImage::new(image))),
+        ("handed in", Some(handed)),
+    ]
+}
+
+/// The scope-table funclets and the C++ EH funclets of [`handled_image`],
+/// stated before the readers ran, through every door: the `.pdata` the
+/// context read and the one handed in are the lines R1 rewrote
+/// (`exception_directory_of`).
+#[test]
+fn the_scope_and_cxx_funclets_of_a_hand_built_image_through_every_door() {
+    let file = handled_image();
+    let image = PeImage::load(&file).expect("loads");
+    let base = image.base();
+    let names = handled_names(&image);
+    let pdata = read_pe_exception_directory_typed(&image).expect("pdata");
+    let exports = read_pe_exports_typed(&image).expect("exports");
+    let imports = read_pe_imports_with_notes_typed(&image).expect("imports");
+    let scope_expected = vec![
+        Seed::new(base + u64::from(SCOPE_FILTER_RVA), EntryKind::ScopeFilter),
+        Seed::new(base + u64::from(SCOPE_FINALLY_RVA), EntryKind::ScopeHandler),
+    ];
+    let cxx_expected = vec![
+        Seed::new(
+            base + u64::from(CXX_UNWIND_FUNCLET_RVA),
+            EntryKind::CxxFunclet {
+                kind: CxxFuncletKind::UnwindAction,
+            },
+        ),
+        Seed::new(
+            base + u64::from(CXX_CATCH_RVA),
+            EntryKind::CxxFunclet {
+                kind: CxxFuncletKind::Catch,
+            },
+        ),
+    ];
+    for (door, parsed) in seed_doors(&image, &pdata, &exports, &imports) {
+        let (scope, scope_diagnostics) = match &parsed {
+            None => scope_seeds(&image, &names),
+            Some(parsed) => scope_seeds_from_parsed(parsed, &names),
+        }
+        .unwrap_or_else(|error| panic!("{door}: {error:#}"));
+        assert_eq!(scope, scope_expected, "{door}: scope seeds");
+        assert!(scope_diagnostics.is_empty(), "{door}: {scope_diagnostics}");
+        let (cxx, cxx_diagnostics) = match &parsed {
+            None => cxx_seeds(&image, &names),
+            Some(parsed) => cxx_seeds_from_parsed(parsed, &names),
+        }
+        .unwrap_or_else(|error| panic!("{door}: {error:#}"));
+        assert_eq!(
+            cxx, cxx_expected,
+            "{door}: C++ EH seeds ({cxx_diagnostics})"
+        );
+    }
+}
+
+/// Review F2: a `.pdata` the reader refuses, with an **empty table handed
+/// in** in its place (what `pdata.as_deref().unwrap_or(&[])` would do): the
+/// table is discarded, so both seed readers still fail with today's
+/// `PeExceptionError` and the pointer-table pass still says `PE0065` in
+/// today's sentence. And the refusal handed in whole gives the same.
+#[test]
+fn an_empty_table_in_place_of_a_refusal_is_discarded_and_the_refusal_survives() {
+    let mut blob = build_exception_blob(&[(TEXT_RVA, TEXT_RVA + 1, TEXT_RVA)]);
+    blob.push(0);
+    let file = Fixture::x64()
+        .section(Section::text(code()))
+        .exception_directory(PDATA_RVA, &blob)
+        .build();
+    let image = PeImage::load(&file).expect("loads");
+    let refusal = read_pe_exception_directory_typed(&image).expect_err("37 bytes is refused");
+    let old_scope = scope_seeds(&image, &|_| None).expect_err("refused");
+    let old_tables = pointer_tables_with_diagnostics(&image, None, &[]).expect("carries on");
+    let empty = ParsedImage::new(&image).with_exception_directory(&[][..]);
+    assert_eq!(empty.discarded().len(), 1, "{:?}", empty.discarded());
+    let whole = ParsedImage::new(&image).with_exception_directory_result(Err(&refusal));
+    assert!(whole.discarded().is_empty());
+    for (door, parsed) in [("empty handed in", empty), ("refusal handed in", whole)] {
+        let error = scope_seeds_from_parsed(&parsed, &|_| None).expect_err(door);
+        assert_eq!(format!("{error:#}"), format!("{old_scope:#}"), "{door}");
+        assert_eq!(
+            error.downcast_ref::<PeExceptionError>(),
+            Some(&refusal),
+            "{door}"
+        );
+        let error = cxx_seeds_from_parsed(&parsed, &|_| None).expect_err(door);
+        assert_eq!(
+            error.downcast_ref::<PeExceptionError>(),
+            Some(&refusal),
+            "{door}"
+        );
+        let tables = pointer_tables_from_parsed(&parsed, None, &[]).expect("carries on");
+        assert!(
+            tables.1.to_string().contains("PE0065"),
+            "{door}: {}",
+            tables.1
+        );
+        same("refused .pdata", door, &old_tables, &tables);
+    }
+}
+
+/// Review F2: another image's `.pdata` handed in is discarded, and the
+/// answers are this image's.
+#[test]
+fn a_table_from_another_image_is_discarded() {
+    let file = handled_image();
+    let image = PeImage::load(&file).expect("loads");
+    let names = handled_names(&image);
+    let other_file = Fixture::x64()
+        .section(Section::text(code()))
+        .exception_directory(
+            PDATA_RVA,
+            &build_exception_blob(&[
+                (TEXT_RVA, TEXT_RVA + 0x2, UNWIND_INFO_RVA),
+                (TEXT_RVA + 0x40, TEXT_RVA + 0x42, UNWIND_INFO_RVA),
+            ]),
+        )
+        .build();
+    let other = PeImage::load(&other_file).expect("loads");
+    let foreign = read_pe_exception_directory_typed(&other).expect("pdata");
+    assert_eq!(foreign.len(), 2, "the same length, so only the ends tell");
+    let parsed = ParsedImage::new(&image).with_exception_directory(foreign);
+    assert_eq!(parsed.discarded().len(), 1, "{:?}", parsed.discarded());
+    same_seeds(
+        "another image's .pdata",
+        "scope_seeds",
+        &scope_seeds(&image, &names),
+        &scope_seeds_from_parsed(&parsed, &names),
+    );
+    same_seeds(
+        "another image's .pdata",
+        "cxx_seeds",
+        &cxx_seeds(&image, &names),
+        &cxx_seeds_from_parsed(&parsed, &names),
+    );
+    same(
+        "another image's .pdata",
+        "pointer tables",
+        &pointer_tables_with_diagnostics(&image, None, &[]),
+        &pointer_tables_from_parsed(&parsed, None, &[]),
+    );
+}
+
+// ===========================================================================
 // Shipped images
 // ===========================================================================
 
-/// The corpus (module doc): the `pe_seeds` oracle's seven, the
-/// `pointer_tables` oracle's, VectRE's four, the held-out images, one PE32.
-#[allow(dead_code)]
-const CORPUS: &[&str] = &[
-    // pe_seeds_host_oracle.rs REFERENCE_MODULES
-    "C:\\Windows\\System32\\wintrust.dll",
-    "C:\\Windows\\System32\\netapi32.dll",
-    "C:\\Windows\\System32\\winhttp.dll",
-    "C:\\Windows\\System32\\esent.dll",
-    "C:\\Windows\\System32\\shlwapi.dll",
-    "C:\\Windows\\System32\\dbghelp.dll",
-    "C:\\Windows\\System32\\appverifUI.dll",
-    // pointer_tables_host_oracle.rs
-    "C:\\Windows\\System32\\combase.dll",
-    "C:\\Windows\\System32\\ole32.dll",
-    "C:\\Windows\\System32\\WindowsCodecs.dll",
-    "C:\\Windows\\System32\\ExplorerFrame.dll",
-    "C:\\Windows\\System32\\twinapi.appcore.dll",
-    "C:\\Windows\\System32\\msctf.dll",
-    "C:\\Windows\\System32\\user32.dll",
-    "C:\\Windows\\System32\\ucrtbase.dll",
-    // VectRE's request (kernelbase, ntdll, shell32, mshtml)
-    "C:\\Windows\\System32\\kernelbase.dll",
-    "C:\\Windows\\System32\\ntdll.dll",
-    "C:\\Windows\\System32\\shell32.dll",
-    "C:\\Windows\\System32\\mshtml.dll",
-    // function_map_host_oracle.rs HELD_OUT_MODULES
-    "C:\\Windows\\System32\\ntoskrnl.exe",
-    "C:\\Windows\\System32\\win32kbase_rs.sys",
-    "C:\\Windows\\System32\\drivers\\tpm.sys",
-    "C:\\Windows\\System32\\tcblaunch.exe",
-    "C:\\Windows\\System32\\wow64cpu.dll",
-    "C:\\Windows\\System32\\mscories.dll",
-    // PE32
-    "C:\\Windows\\SysWOW64\\kernel32.dll",
-];
-
-/// Images of [`CORPUS`] a host may lack, as in `pe_seeds_host_oracle.rs`.
-#[allow(dead_code)]
-const OPTIONAL: &[&str] = &["appverifUI.dll"];
-
-#[cfg(all(windows, target_arch = "x86_64"))]
+/// Every corpus image (`parsed_image_corpus`) through every door. Always
+/// compiled: on a host that is not Windows on x86-64 it skips, and under
+/// the strict variable it fails (fix round 1, review F4 — the
+/// `pointer_tables_host_oracle.rs` pattern).
 #[test]
 fn every_corpus_image_gives_the_same_seeds_tables_and_diagnostics_through_a_parsed_image() {
-    if !oracle_check(true, strict()) {
+    if !oracle_check(cfg!(all(windows, target_arch = "x86_64")), strict()) {
         return;
     }
     let mut compared = 0usize;

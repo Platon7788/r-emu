@@ -293,6 +293,10 @@ pub use pe_seh::{
     scope_structure_mismatch,
 };
 pub use symbolizer::SymbolSource;
+// Task R1: one parsed-image context the seed and pointer-table readers share.
+pub use parsed_image::ParsedImage;
+pub use pe_seeds::{cxx_seeds_from_parsed, scope_seeds_from_parsed};
+pub use pointer_tables::{pointer_tables_from_parsed, pointer_tables_from_parsed_with_symbols};
 
 use anyhow::Result;
 use minidump::MmapMinidump;

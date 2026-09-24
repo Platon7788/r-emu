@@ -425,6 +425,79 @@ fn the_whole_image_scan_reports_the_decoded_tables_once() {
     }
 }
 
+/// The pointer tables of `image` through every door R1 left (task R1, review
+/// F1): the old one, a [`ParsedImage`] that reads each directory itself, and
+/// one whose exception, export and import directories were read first and
+/// handed in. Each is `(door, tables)`; the diagnostics are compared too.
+fn every_door(image: &PeImage) -> Vec<(&'static str, Vec<PtrTable>)> {
+    use rdex::parsed_image::ParsedImage;
+    let old = pointer_tables::pointer_tables_with_diagnostics(image, None, &[]).unwrap();
+    let shared =
+        pointer_tables::pointer_tables_from_parsed(&ParsedImage::new(image), None, &[]).unwrap();
+    let pdata = rdex::pe_exception::read_pe_exception_directory_typed(image).unwrap();
+    let exports = rdex::pe_exports::read_pe_exports_typed(image).unwrap();
+    let (imports, notes) = rdex::pe_imports::read_pe_imports_with_notes_typed(image).unwrap();
+    let parsed = ParsedImage::new(image)
+        .with_exception_directory(&pdata[..])
+        .with_exports(&exports[..])
+        .with_imports(&imports[..], &notes[..]);
+    assert!(parsed.discarded().is_empty(), "{:?}", parsed.discarded());
+    let handed = pointer_tables::pointer_tables_from_parsed(&parsed, None, &[]).unwrap();
+    assert_eq!(format!("{:?}", old.1), format!("{:?}", shared.1));
+    assert_eq!(format!("{:?}", old.1), format!("{:?}", handed.1));
+    vec![
+        ("old", old.0),
+        ("shared", shared.0),
+        ("handed in", handed.0),
+    ]
+}
+
+/// Task R1 (review F1): the Itanium images whose `__cxxabiv1` vtables are
+/// **imported** find every vtable through the IAT slots the import
+/// directory names — the path `Module::from_parsed` builds from the
+/// context's imports (`import_slots`). A context that lost the imports
+/// finds no typeinfo, so no vtable. Pinned through every door.
+#[test]
+fn an_imported_itanium_vtable_is_found_through_the_iat_through_every_door() {
+    let mut checked = 0;
+    for expected in rtti_fixture::all_images() {
+        if expected.abi != rtti_fixture::ExpectedAbi::Itanium || expected.cxxabi_imports.is_empty()
+        {
+            continue;
+        }
+        let image = PeImage::load(&expected.file).unwrap();
+        for (door, tables) in every_door(&image) {
+            for vtable in &expected.vtables {
+                if matches!(
+                    vtable.kind,
+                    rtti_fixture::ExpectedVTableKind::Construction { .. }
+                ) {
+                    continue;
+                }
+                let table = tables
+                    .iter()
+                    .find(|t| t.va == vtable.va)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{} ({door}): no table at {} ({:#x})",
+                            expected.name, vtable.symbol, vtable.va
+                        )
+                    });
+                assert!(
+                    matches!(table.shape, TableShape::ItaniumVTable { .. }),
+                    "{} ({door}): {} is {:?}",
+                    expected.name,
+                    vtable.symbol,
+                    table.shape
+                );
+                assert_eq!(table.slots, vtable.slots, "{} ({door})", expected.name);
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked > 0, "no imported Itanium image in the fixtures");
+}
+
 /// The RTTI fixtures: every vtable Task 6 recovers is a table with the
 /// shape naming its class, the C-style COM object with its IID beside it
 /// is a `ComVTable` naming `IUnknown`, the one whose IID is elsewhere is
@@ -632,8 +705,8 @@ mod synthetic {
     use iced_x86::code_asm::*;
     use iced_x86::{BlockEncoderOptions, Code, IcedError, Instruction, MemoryOperand};
     use pe_fixture::{
-        PDATA_RVA, PREFERRED_BASE_64, RDATA_RVA, Section, TEXT_RVA, build_exception_blob, write32,
-        write64,
+        DATA_RVA, Exported, PDATA_RVA, PREFERRED_BASE_64, RDATA_RVA, Section, TEXT_RVA,
+        build_exception_blob, build_export_blob, write32, write64,
     };
     use remu64::memory::MemoryTrait;
     use remu64::{Engine, EngineMode, HookAction, HookManager, OwnedMemory, Permission, Register};
@@ -677,10 +750,20 @@ mod synthetic {
     /// optional `.data`, and `.pdata` entries for `functions` (VA ranges).
     fn image(
         code: Vec<u8>,
-        mut rdata: Vec<u8>,
+        rdata: Vec<u8>,
         data: Option<Vec<u8>>,
         functions: &[(u64, u64)],
     ) -> Vec<u8> {
+        image_fixture(code, rdata, data, functions).build()
+    }
+
+    /// [`image`] as a builder, for a test that adds a directory to it.
+    fn image_fixture(
+        code: Vec<u8>,
+        mut rdata: Vec<u8>,
+        data: Option<Vec<u8>>,
+        functions: &[(u64, u64)],
+    ) -> pe_fixture::Fixture {
         rdata.resize(0x900, 0);
         rdata[(UNWIND - RDATA_RVA) as usize] = 1;
         let entries: Vec<(u32, u32, u32)> = functions
@@ -696,7 +779,7 @@ mod synthetic {
         if !entries.is_empty() {
             fixture = fixture.exception_directory(PDATA_RVA, &build_exception_blob(&entries));
         }
-        fixture.build()
+        fixture
     }
 
     fn rva_table(targets: &[u64]) -> Vec<u8> {
@@ -782,7 +865,12 @@ mod synthetic {
     /// The MSVC RVA dispatch with `cases` arms after a `cmp ecx, cases-1;
     /// ja`. Labels: `[entry, jump, end, arm_0..]`.
     fn msvc_switch(cases: u32) -> (Vec<u8>, Vec<u64>) {
-        assemble(|a| {
+        assemble(|a| msvc_switch_in(a, cases))
+    }
+
+    /// [`msvc_switch`]'s code, emitted into `a` wherever it stands.
+    fn msvc_switch_in(a: &mut CodeAssembler, cases: u32) -> Result<Vec<CodeLabel>, IcedError> {
+        {
             let mut entry = a.create_label();
             let mut jump = a.create_label();
             let mut end = a.create_label();
@@ -810,7 +898,53 @@ mod synthetic {
             let mut labels = vec![entry, jump, end];
             labels.extend(arms);
             Ok(labels)
-        })
+        }
+    }
+
+    /// Task R1 (review F1): an **export** is what bounds a leaf function's
+    /// range. The leaf has no `RUNTIME_FUNCTION`; before it, a `ret` and
+    /// filler open the section, so without the export the range would begin
+    /// at the section (`ExtentEvidence::Section`). The export read through
+    /// the parsed-image context (`Module::from_parsed`) moves the begin to
+    /// the leaf's entry; `.pdata` (the framed function after it) ends it.
+    /// Pinned through every door.
+    #[test]
+    fn an_export_bounds_a_leaf_function_s_jump_table_through_every_door() {
+        let (mut code, l) = assemble(|a| {
+            a.ret()?;
+            for _ in 0..15 {
+                a.int3()?;
+            }
+            msvc_switch_in(a, 4)
+        });
+        let framed = BASE + u64::from(TEXT_RVA) + code.len() as u64;
+        code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x28, 0x48, 0x83, 0xC4, 0x28, 0xC3]);
+        assert!(
+            l[0] > BASE + u64::from(TEXT_RVA),
+            "the leaf is not the section's start"
+        );
+        let file = image_fixture(code, rva_table(&l[3..7]), None, &[(framed, framed + 9)])
+            .exports(&build_export_blob(
+                DATA_RVA,
+                "leaf.dll",
+                1,
+                &[(Some("Leaf"), Exported::Rva(rva(l[0])))],
+            ))
+            .build();
+        let pe = PeImage::load(&file).unwrap();
+        for (door, tables) in every_door(&pe) {
+            let table = only_jump_table(&tables);
+            assert_eq!(
+                only_site(table).function,
+                FunctionExtent::Derived {
+                    range: (l[0], framed),
+                    begin: ExtentEvidence::Export,
+                    end: ExtentEvidence::PdataBegin,
+                },
+                "{door}"
+            );
+            assert_eq!(table.slots, l[3..7], "{door}");
+        }
     }
 
     /// MSVC writes 0 for a case the code before the dispatch excluded: a

@@ -26,14 +26,31 @@
 //! pointer-table pass still carries on without `.pdata` and says why
 //! (`PE0065`), exactly as it did.
 //!
-//! # What the caller vouches for
+//! # What the caller vouches for, and what is checked
 //!
-//! A table handed in through a `with_*` method is used as given: it is not
-//! compared with the image. It must be what the matching reader returned for
-//! **this** image — [`crate::pe_exception::read_pe_exception_directory_typed`],
+//! A table handed in through a `with_*` method must be what the matching
+//! reader returned for **this** image —
+//! [`crate::pe_exception::read_pe_exception_directory_typed`],
 //! [`crate::pe_exports::read_pe_exports_typed`],
-//! [`crate::pe_imports::read_pe_imports_with_notes_typed`] — or the answers are
-//! about the table that was handed in, not about the image.
+//! [`crate::pe_imports::read_pe_imports_with_notes_typed`]. **When that
+//! reader refused, hand in nothing** (or, for the exception directory, the
+//! refusal itself: [`ParsedImage::with_exception_directory_result`]): the
+//! context then reads the directory and fails the readers that need it with
+//! the same error. Never hand in an empty table in place of a refusal.
+//!
+//! The exception table is checked in O(1) against what the image's headers
+//! say its reader would return (fix round 1, review F2). Its length must be
+//! the declared directory size over 12 (0 for a PE32 image or an absent
+//! directory; no table at all for a directory the reader refuses by its
+//! size or its bounds), and its first and last entries must be the
+//! directory's first and last 12 bytes. A table that fails is **discarded**:
+//! the directory is read from the image instead, so the answers are the
+//! image's, and the reason is kept in [`ParsedImage::discarded`]. A refusal
+//! handed in for an image whose reader cannot refuse (a PE32 image, no
+//! directory) is discarded the same way. What the check cannot see: a table
+//! of the right length with the right ends and different entries between,
+//! or a refusal handed in for a directory the reader would accept. The
+//! exports and imports have no O(1) check and are used as given.
 //!
 //! # What is not in it
 //!
@@ -50,7 +67,11 @@
 use std::borrow::Cow;
 use std::sync::OnceLock;
 
-use crate::pe_exception::{PeExceptionError, PeRuntimeFunction, read_pe_exception_directory_typed};
+use object::pe::IMAGE_DIRECTORY_ENTRY_EXCEPTION;
+
+use crate::pe_exception::{
+    PeExceptionError, PeRuntimeFunction, RUNTIME_FUNCTION_SIZE, read_pe_exception_directory_typed,
+};
 use crate::pe_exports::{PeExport, PeExportsError, read_pe_exports_typed};
 use crate::pe_image::PeImage;
 use crate::pe_imports::{ImportNote, PeImport, PeImportsError, read_pe_imports_with_notes_typed};
@@ -65,12 +86,19 @@ type Imports<'a> = (Cow<'a, [PeImport]>, Cow<'a, [ImportNote]>);
 /// Borrows the image; holds each directory's table, or its refusal, once
 /// something asked for it. `Send + Sync`: a directory is read at most once
 /// even when two threads ask at the same time.
-#[derive(Debug)]
+///
+/// It borrows the image, so it cannot live in the struct that owns that
+/// image. To share tables across calls, keep them (read by the `_typed`
+/// readers) beside the image and build a `ParsedImage` per call, handing
+/// them in as borrowed slices: that costs nothing but the O(1) check.
+/// `Clone` copies whatever has been read (a borrowed table stays borrowed).
+#[derive(Debug, Clone)]
 pub struct ParsedImage<'a> {
     image: &'a PeImage,
     exception_directory: OnceLock<Result<Cow<'a, [PeRuntimeFunction]>, PeExceptionError>>,
     exports: OnceLock<Result<Cow<'a, [PeExport]>, PeExportsError>>,
     imports: OnceLock<Result<Imports<'a>, PeImportsError>>,
+    discarded: Vec<String>,
 }
 
 impl<'a> ParsedImage<'a> {
@@ -82,35 +110,103 @@ impl<'a> ParsedImage<'a> {
             exception_directory: OnceLock::new(),
             exports: OnceLock::new(),
             imports: OnceLock::new(),
+            discarded: Vec::new(),
         }
     }
 
     /// This context with the image's exception directory already read by
-    /// the caller — what
-    /// [`read_pe_exception_directory_typed`] returned for this image (empty
-    /// for a PE32 image) — so it is not read again. Takes a borrowed slice or
-    /// an owned `Vec`.
+    /// the caller — what [`read_pe_exception_directory_typed`] returned
+    /// **`Ok`** for this image (empty for a PE32 image) — so it is not read
+    /// again. Takes a borrowed slice or an owned `Vec`. **On `Err`, do not
+    /// call this**: leave the directory unset, or hand the refusal in with
+    /// [`ParsedImage::with_exception_directory_result`]. An empty table in
+    /// place of a refusal would turn today's error into an empty answer; the
+    /// O(1) check below discards one whatever the refusal was (every refusal
+    /// is of a directory declaring at least one entry, or of one the check
+    /// itself finds refused), but do not rely on that.
+    ///
+    /// Checked in O(1) against the image's headers (module doc): a table
+    /// that cannot be this image's is discarded, the directory is read from
+    /// the image when a reader asks, and [`ParsedImage::discarded`] says why.
     pub fn with_exception_directory(
         mut self,
         functions: impl Into<Cow<'a, [PeRuntimeFunction]>>,
     ) -> Self {
-        self.exception_directory = OnceLock::from(Ok(functions.into()));
+        let functions = functions.into();
+        match not_this_images_table(self.image, &functions) {
+            Some(why) => {
+                self.exception_directory = OnceLock::new();
+                self.discarded.push(format!(
+                    "the exception table handed in ({} entries) was discarded and the image's own is read instead: {why}",
+                    functions.len()
+                ));
+            }
+            None => self.exception_directory = OnceLock::from(Ok(functions)),
+        }
         self
     }
 
+    /// This context with what [`read_pe_exception_directory_typed`]
+    /// returned for this image, **refusal included**, so a caller that kept
+    /// the typed result hands it in whole:
+    /// `.with_exception_directory_result(pdata.as_deref())` for a
+    /// `pdata: Result<Vec<PeRuntimeFunction>, PeExceptionError>`. The
+    /// argument has the shape [`ParsedImage::exception_directory`] returns,
+    /// so one context's answer hands in to another. `Ok` is
+    /// [`ParsedImage::with_exception_directory`], checked the same way.
+    /// `Err` is kept as the directory's refusal (a clone): every reader that
+    /// needs the directory fails with it exactly as if the context had read
+    /// it — unless this image's reader cannot refuse (a PE32 image, no
+    /// directory), when it is discarded as another image's.
+    pub fn with_exception_directory_result(
+        mut self,
+        read: Result<&'a [PeRuntimeFunction], &PeExceptionError>,
+    ) -> Self {
+        match read {
+            Ok(functions) => self.with_exception_directory(functions),
+            Err(error) => {
+                if !self.image.is_64_bit()
+                    || self
+                        .image
+                        .data_directory(IMAGE_DIRECTORY_ENTRY_EXCEPTION)
+                        .is_none()
+                {
+                    self.exception_directory = OnceLock::new();
+                    self.discarded.push(format!(
+                        "the exception-directory refusal handed in was discarded and the image's own table is read instead: this image's reader cannot refuse (a PE32 image, or no exception directory), so the refusal is another image's: {error}"
+                    ));
+                } else {
+                    self.exception_directory = OnceLock::from(Err(error.clone()));
+                }
+                self
+            }
+        }
+    }
+
+    /// Why each table handed in was discarded (the O(1) check in the module
+    /// doc), one sentence each; empty when every one was taken.
+    pub fn discarded(&self) -> &[String] {
+        &self.discarded
+    }
+
     /// This context with the image's exports already read by the caller —
-    /// what [`read_pe_exports_typed`] returned for this image — so they are
-    /// not read again.
+    /// what [`read_pe_exports_typed`] returned **`Ok`** for this image — so
+    /// they are not read again. On `Err`, do not call this: leave them
+    /// unset, and the context reads them and gives the same refusal. Not
+    /// checked against the image.
     pub fn with_exports(mut self, exports: impl Into<Cow<'a, [PeExport]>>) -> Self {
         self.exports = OnceLock::from(Ok(exports.into()));
         self
     }
 
     /// This context with the image's imports already read by the caller —
-    /// what [`read_pe_imports_with_notes_typed`] returned for this image, the
-    /// imports and their notes (a file's notes are empty: a note names a
-    /// descriptor the loader overwrote in memory) — so they are not read
-    /// again.
+    /// what [`read_pe_imports_with_notes_typed`] returned **`Ok`** for this
+    /// image, the imports **and** their notes — so they are not read again.
+    /// The notes are empty for an image loaded from a file, but not for one
+    /// whose `source()` is `ImageSource::Mapped` or `ImageSource::Dump`,
+    /// where a descriptor the loader overwrote in memory is a note: hand in
+    /// both as the reader returned them, or neither. On `Err`, do not call
+    /// this. Not checked against the image.
     pub fn with_imports(
         mut self,
         imports: impl Into<Cow<'a, [PeImport]>>,
@@ -164,6 +260,59 @@ impl<'a> ParsedImage<'a> {
     }
 }
 
+/// Why `functions` cannot be what [`read_pe_exception_directory_typed`]
+/// returns for `image`, from the headers and at most 24 bytes of the
+/// directory (module doc), or `None` when it may be.
+fn not_this_images_table(image: &PeImage, functions: &[PeRuntimeFunction]) -> Option<String> {
+    let declared = if image.is_64_bit() {
+        image.data_directory(IMAGE_DIRECTORY_ENTRY_EXCEPTION)
+    } else {
+        None
+    };
+    let Some((rva, size)) = declared else {
+        return (!functions.is_empty()).then(|| {
+            "this image has no exception table to read (a PE32 image, or no exception directory), so its reader answers an empty one".to_string()
+        });
+    };
+    if !(size as usize).is_multiple_of(RUNTIME_FUNCTION_SIZE) {
+        return Some(format!(
+            "the image's exception directory is {size:#x} bytes, not a whole number of 12-byte entries, so its reader refuses it and no table is its answer"
+        ));
+    }
+    let bytes = image.image();
+    if rva
+        .checked_add(size)
+        .is_none_or(|end| end as usize > bytes.len())
+    {
+        return Some(format!(
+            "the image's exception directory ({rva:#x}, {size:#x} bytes) does not lie inside the image, so its reader refuses it and no table is its answer"
+        ));
+    }
+    let len = size as usize / RUNTIME_FUNCTION_SIZE;
+    if functions.len() != len {
+        return Some(format!(
+            "the image's exception directory declares {len} entries"
+        ));
+    }
+    let entry = |index: usize| {
+        let at = rva as usize + index * RUNTIME_FUNCTION_SIZE;
+        bytes
+            .get(at..at + RUNTIME_FUNCTION_SIZE)
+            .and_then(|slice| <&[u8; RUNTIME_FUNCTION_SIZE]>::try_from(slice).ok())
+            .map(PeRuntimeFunction::from_bytes)
+    };
+    if len > 0 {
+        for index in [0, len - 1] {
+            if entry(index).as_ref() != functions.get(index) {
+                return Some(format!(
+                    "its entry {index} is not the image's (the first and last entries are compared)"
+                ));
+            }
+        }
+    }
+    None
+}
+
 /// How many times this thread ran each directory reader over a [`PeImage`]:
 /// the count leg of task R1's evidence that a [`ParsedImage`] reads each
 /// directory once. Test builds only.
@@ -207,45 +356,94 @@ pub(crate) mod reads {
     }
 }
 
+/// The byte-level PE builder the integration tests use, borrowed so the count
+/// leg runs on a crate-built image on every host (fix round 1, review F7).
+#[cfg(test)]
+#[path = "../tests/pe_fixture/mod.rs"]
+#[allow(dead_code, unused_imports, clippy::all)]
+mod pe_fixture;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pe_seeds::{cxx_seeds, cxx_seeds_from_parsed, scope_seeds, scope_seeds_from_parsed};
+    use crate::pointer_tables::{pointer_tables_from_parsed, pointer_tables_with_diagnostics};
 
     #[test]
-    fn a_parsed_image_is_send_and_sync() {
-        fn check<T: Send + Sync>() {}
+    fn a_parsed_image_is_send_sync_and_clone() {
+        fn check<T: Send + Sync + Clone>() {}
         check::<ParsedImage<'static>>();
     }
 
-    /// The count leg (task R1): the three readers over one context read each
-    /// directory once, and not at all when the caller handed it in; the three
-    /// old doors read `.pdata` three times. `kernelbase.dll` because it has
-    /// `.pdata`, C++-free SEH scopes, exports and imports.
-    #[test]
-    #[cfg(all(windows, target_arch = "x86_64"))]
-    fn each_directory_is_read_once_per_context_and_never_when_handed_in() {
-        use crate::pe_seeds::{
-            cxx_seeds, cxx_seeds_from_parsed, scope_seeds, scope_seeds_from_parsed,
-        };
-        use crate::pointer_tables::{pointer_tables_from_parsed, pointer_tables_with_diagnostics};
+    /// An x64 image with every directory the context holds: `.pdata` (one
+    /// function whose `UNWIND_INFO` names `__C_specific_handler` through an
+    /// import thunk, with a one-record scope table), an import directory
+    /// and an export directory.
+    fn fixture_image() -> Vec<u8> {
+        use pe_fixture::*;
+        let imports = build_import_blob(
+            RDATA_RVA,
+            8,
+            &[Library::new(
+                "ntdll.dll",
+                &[Wanted::Name("__C_specific_handler")],
+            )],
+        );
+        let thunk_rva = TEXT_RVA + 0x200;
+        let mut code = vec![0xC3u8; 0x300];
+        let disp = i64::from(imports.slot_of("__C_specific_handler")) - i64::from(thunk_rva + 6);
+        let at = (thunk_rva - TEXT_RVA) as usize;
+        code[at..at + 2].copy_from_slice(&[0xFF, 0x25]);
+        code[at + 2..at + 6].copy_from_slice(&(disp as i32).to_le_bytes());
+        let exports = build_export_blob(
+            DATA_RVA,
+            "fixture.dll",
+            1,
+            &[(Some("Exported"), Exported::Rva(TEXT_RVA + 0x40))],
+        );
+        let mut data = exports.bytes.clone();
+        let info_rva = DATA_RVA + 0x200;
+        data.resize(0x300, 0);
+        let mut info = vec![(3 << 3) | 1, 0, 0, 0];
+        info.extend_from_slice(&thunk_rva.to_le_bytes());
+        info.extend_from_slice(&1u32.to_le_bytes());
+        for field in [TEXT_RVA, TEXT_RVA + 0x10, TEXT_RVA + 0x100, TEXT_RVA + 0x08] {
+            info.extend_from_slice(&field.to_le_bytes());
+        }
+        let at = (info_rva - DATA_RVA) as usize;
+        data[at..at + info.len()].copy_from_slice(&info);
+        Fixture::x64()
+            .section(Section::text(code))
+            .imports(&imports)
+            .section(Section::data(data))
+            .directory(
+                DIRECTORY_EXPORT,
+                exports.directory_rva,
+                exports.directory_size,
+            )
+            .exception_directory(
+                PDATA_RVA,
+                &build_exception_blob(&[(TEXT_RVA, TEXT_RVA + 0x30, info_rva)]),
+            )
+            .build()
+    }
 
-        let path = r"C:\Windows\System32\kernelbase.dll";
-        let file = std::fs::read(path).unwrap_or_else(|error| panic!("{path}: {error}"));
-        let image = PeImage::load(&file).expect("kernelbase.dll loads");
+    /// The count leg over `image`: the three old doors read `.pdata` three
+    /// times, one context once, a context with every directory handed in
+    /// never. Returns the old doors' count.
+    fn count_reads(image: &PeImage) {
         let names = |_: u64| None::<String>;
-
         reads::take();
-        scope_seeds(&image, &names).expect("scope seeds");
-        cxx_seeds(&image, &names).expect("cxx seeds");
-        pointer_tables_with_diagnostics(&image, None, &[]).expect("pointer tables");
-        let old = reads::take();
+        scope_seeds(image, &names).expect("scope seeds");
+        cxx_seeds(image, &names).expect("cxx seeds");
+        pointer_tables_with_diagnostics(image, None, &[]).expect("pointer tables");
         assert_eq!(
-            old,
+            reads::take(),
             (3, 1, 1),
             "the old doors: .pdata three times, exports and imports once (the pointer-table pass)"
         );
 
-        let parsed = ParsedImage::new(&image);
+        let parsed = ParsedImage::new(image);
         assert_eq!(reads::take(), (0, 0, 0), "building a context reads nothing");
         scope_seeds_from_parsed(&parsed, &names).expect("scope seeds");
         cxx_seeds_from_parsed(&parsed, &names).expect("cxx seeds");
@@ -256,14 +454,15 @@ mod tests {
             "one context: each directory read once across the three readers"
         );
 
-        let functions = read_pe_exception_directory_typed(&image).expect("pdata");
-        let exports = read_pe_exports_typed(&image).expect("exports");
-        let (imports, notes) = read_pe_imports_with_notes_typed(&image).expect("imports");
+        let functions = read_pe_exception_directory_typed(image).expect("pdata");
+        let exports = read_pe_exports_typed(image).expect("exports");
+        let (imports, notes) = read_pe_imports_with_notes_typed(image).expect("imports");
         reads::take();
-        let handed = ParsedImage::new(&image)
+        let handed = ParsedImage::new(image)
             .with_exception_directory(&functions[..])
             .with_exports(exports)
             .with_imports(imports, notes);
+        assert!(handed.discarded().is_empty(), "{:?}", handed.discarded());
         scope_seeds_from_parsed(&handed, &names).expect("scope seeds");
         cxx_seeds_from_parsed(&handed, &names).expect("cxx seeds");
         pointer_tables_from_parsed(&handed, None, &[]).expect("pointer tables");
@@ -274,17 +473,113 @@ mod tests {
         );
     }
 
+    /// The count leg (task R1) on a crate-built image, every host.
+    #[test]
+    fn each_directory_is_read_once_per_context_and_never_when_handed_in() {
+        let file = fixture_image();
+        let image = PeImage::load(&file).expect("the fixture loads");
+        assert_eq!(
+            read_pe_exception_directory_typed(&image).map(|t| t.len()),
+            Ok(1)
+        );
+        assert_eq!(read_pe_exports_typed(&image).map(|e| e.len()), Ok(1));
+        assert_eq!(
+            read_pe_imports_with_notes_typed(&image).map(|(i, _)| i.len()),
+            Ok(1)
+        );
+        count_reads(&image);
+    }
+
+    /// The same leg on a shipped image, the realistic one (second leg).
+    #[test]
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    fn each_directory_is_read_once_per_context_on_kernelbase() {
+        let path = r"C:\Windows\System32\kernelbase.dll";
+        let file = std::fs::read(path).unwrap_or_else(|error| panic!("{path}: {error}"));
+        let image = PeImage::load(&file).expect("kernelbase.dll loads");
+        count_reads(&image);
+    }
+
     /// A context whose exception directory is never asked for never reads it.
     #[test]
-    #[cfg(windows)]
     fn an_unused_directory_costs_nothing() {
-        let path = r"C:\Windows\System32\kernel32.dll";
-        let file = std::fs::read(path).unwrap_or_else(|error| panic!("{path}: {error}"));
-        let image = PeImage::load(&file).expect("kernel32.dll loads");
+        let file = fixture_image();
+        let image = PeImage::load(&file).expect("the fixture loads");
         reads::take();
         let parsed = ParsedImage::new(&image);
         let _ = parsed.exports().expect("exports");
         let _ = parsed.exports().expect("exports");
         assert_eq!(reads::take(), (0, 1, 0));
+    }
+
+    /// Review F2: a table that is not this image's is discarded — the
+    /// directory is read from the image — and a refusal handed in is kept.
+    #[test]
+    fn a_handed_in_table_that_is_not_the_image_s_is_discarded() {
+        let file = fixture_image();
+        let image = PeImage::load(&file).expect("the fixture loads");
+        let own = read_pe_exception_directory_typed(&image).expect("pdata");
+
+        // Empty, in place of the one entry the headers declare.
+        let parsed = ParsedImage::new(&image).with_exception_directory(Vec::new());
+        assert_eq!(parsed.discarded().len(), 1, "{:?}", parsed.discarded());
+        assert!(parsed.discarded()[0].contains("declares 1 entries"));
+        reads::take();
+        assert_eq!(parsed.exception_directory(), Ok(&own[..]));
+        assert_eq!(reads::take(), (1, 0, 0), "the image's own is read");
+
+        // The right length, another image's entry.
+        let mut other = own.clone();
+        other[0].end += 1;
+        let parsed = ParsedImage::new(&image).with_exception_directory(other);
+        assert_eq!(parsed.discarded().len(), 1, "{:?}", parsed.discarded());
+        assert!(parsed.discarded()[0].contains("entry 0 is not the image's"));
+        assert_eq!(parsed.exception_directory(), Ok(&own[..]));
+
+        // Its own table is taken, and so is its own refusal-free answer.
+        let parsed = ParsedImage::new(&image).with_exception_directory_result(Ok(&own[..]));
+        assert!(parsed.discarded().is_empty());
+        reads::take();
+        assert_eq!(parsed.exception_directory(), Ok(&own[..]));
+        assert_eq!(reads::take(), (0, 0, 0));
+
+        // A refusal handed in is the directory's refusal.
+        let refusal = PeExceptionError::NotSorted {
+            rva: 1,
+            first_unsorted: 1,
+            begin: 1,
+            previous_begin: 2,
+        };
+        let parsed = ParsedImage::new(&image).with_exception_directory_result(Err(&refusal));
+        assert!(parsed.discarded().is_empty());
+        assert_eq!(parsed.exception_directory(), Err(&refusal));
+        let error = scope_seeds_from_parsed(&parsed, &|_| None).expect_err("the refusal");
+        assert_eq!(error.downcast_ref::<PeExceptionError>(), Some(&refusal));
+    }
+
+    /// Review F2: an image whose reader cannot refuse (no exception
+    /// directory) discards a refusal handed in, and a non-empty table too.
+    #[test]
+    fn an_image_without_pdata_takes_neither_a_refusal_nor_a_table() {
+        use pe_fixture::*;
+        let file = Fixture::x64()
+            .section(Section::text(vec![0xC3; 0x10]))
+            .build();
+        let image = PeImage::load(&file).expect("loads");
+        let refusal = PeExceptionError::NotSorted {
+            rva: 1,
+            first_unsorted: 1,
+            begin: 1,
+            previous_begin: 2,
+        };
+        let parsed = ParsedImage::new(&image).with_exception_directory_result(Err(&refusal));
+        assert_eq!(parsed.discarded().len(), 1);
+        assert_eq!(parsed.exception_directory(), Ok(&[][..]));
+        let one = PeRuntimeFunction::from_bytes(&[0; RUNTIME_FUNCTION_SIZE]);
+        let parsed = ParsedImage::new(&image).with_exception_directory(vec![one]);
+        assert_eq!(parsed.discarded().len(), 1);
+        assert_eq!(parsed.exception_directory(), Ok(&[][..]));
+        let parsed = ParsedImage::new(&image).with_exception_directory(Vec::new());
+        assert!(parsed.discarded().is_empty());
     }
 }
