@@ -574,6 +574,57 @@ mod tests {
         assert_eq!(error.downcast_ref::<PeExceptionError>(), Some(&refusal));
     }
 
+    /// A three-entry image, so its first and last entries are different
+    /// indexes (a one-entry table cannot tell the two comparisons apart).
+    fn three_entry_image() -> Vec<u8> {
+        use pe_fixture::*;
+        Fixture::x64()
+            .section(Section::text(vec![0xC3; 0x60]))
+            .exception_directory(
+                PDATA_RVA,
+                &build_exception_blob(&[
+                    (TEXT_RVA, TEXT_RVA + 0x10, TEXT_RVA),
+                    (TEXT_RVA + 0x20, TEXT_RVA + 0x30, TEXT_RVA),
+                    (TEXT_RVA + 0x40, TEXT_RVA + 0x50, TEXT_RVA),
+                ]),
+            )
+            .build()
+    }
+
+    /// Fix round 3 (controller probe): a table of the right length, sorted,
+    /// with the image's last entry but another **first** one — a begin one
+    /// past the image's, still below the second entry — is discarded, and
+    /// so is one with another **last** entry. Each end is compared on its own.
+    #[test]
+    fn a_sorted_table_with_either_end_changed_is_discarded() {
+        let file = three_entry_image();
+        let image = PeImage::load(&file).expect("loads");
+        let own = read_pe_exception_directory_typed(&image).expect("sorted, so read");
+        for (index, what) in [(0usize, "first"), (2, "last")] {
+            let mut changed = own.clone();
+            changed[index].begin += 1;
+            assert!(
+                changed.windows(2).all(|w| w[0].begin < w[1].begin),
+                "{what}: the table stays sorted, so only the end comparison can refuse it"
+            );
+            let parsed = ParsedImage::new(&image).with_exception_directory(changed);
+            assert_eq!(
+                parsed.discarded().len(),
+                1,
+                "{what} entry changed: {:?}",
+                parsed.discarded()
+            );
+            assert!(
+                parsed.discarded()[0].contains(&format!("its entry {index} is not the image's")),
+                "{what}: {}",
+                parsed.discarded()[0]
+            );
+            assert_eq!(parsed.exception_directory(), Ok(&own[..]), "{what}");
+        }
+        let parsed = ParsedImage::new(&image).with_exception_directory(own.clone());
+        assert!(parsed.discarded().is_empty(), "{:?}", parsed.discarded());
+    }
+
     /// Re-review F2-b: a handed-in table of the right length whose first and
     /// last entries are the image's, but whose middle is out of order, is
     /// discarded for its order, and the image's own sorted table is read.
