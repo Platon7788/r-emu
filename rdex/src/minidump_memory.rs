@@ -112,6 +112,39 @@ pub fn protection_is_recognised(protection: u32) -> bool {
     translate_protection(protection).is_some()
 }
 
+/// Whether the info list describes all of `[first.base, end)` — from the
+/// entry `first` at a region's base to the region's exclusive `end` — one
+/// way: every byte in an entry, every entry carrying `first`'s protection
+/// value. `false` marks the region [`ProtectionSource::Mixed`].
+///
+/// Walks entry to entry from the end of `first`; each step starts at the end
+/// of the entry before it, so it moves forward by at least one byte or stops,
+/// and it visits no more entries than the list holds. An entry whose end
+/// would pass `u64::MAX` covers the rest of the address space (its end
+/// saturates); one that does not advance (a zero size) ends the walk as a
+/// description this code cannot follow, which is `false`.
+fn described_one_way(
+    list: &MinidumpMemoryInfoList<'_>,
+    first: &minidump::MinidumpMemoryInfo<'_>,
+    end: u64,
+) -> bool {
+    let entry_end = |entry: &minidump::MinidumpMemoryInfo<'_>| {
+        entry.raw.base_address.saturating_add(entry.raw.region_size)
+    };
+    let mut at = entry_end(first);
+    while at < end {
+        let Some(next) = list.memory_info_at_address(at) else {
+            return false; // a byte no entry covers
+        };
+        let next_end = entry_end(next);
+        if next.raw.protection != first.raw.protection || next_end <= at {
+            return false;
+        }
+        at = next_end;
+    }
+    true
+}
+
 /// The single translation both public functions read: `None` for a protection
 /// value this code does not understand.
 fn translate_protection(protection: u32) -> Option<Permission> {
@@ -184,11 +217,31 @@ pub enum ProtectionSource {
     /// [`protections_are_synthetic`](MinidumpMemory::protections_are_synthetic)
     /// is `true`.
     NoInfoStream,
+    /// The entry at the region's base carries a Win32 constant and the
+    /// permission is its translation — but the info list describes the rest
+    /// of the region's span another way: a later byte lies in an entry with a
+    /// different protection value, or in no entry at all. The permission is
+    /// the dump's word for the **head** of the region only; extending it over
+    /// the whole region is this code's choice, since a region carries one
+    /// permission. Listed in
+    /// [`guessed_protection_regions`](MinidumpMemory::guessed_protection_regions).
+    ///
+    /// Measured 0 such regions on real `MiniDumpWriteDump` output (task R4:
+    /// the writer cuts its descriptors where the protection changes), so this
+    /// is a malformed or foreign writer's case.
+    Mixed,
 }
 
 impl ProtectionSource {
     /// Whether the permission is this code's choice rather than the dump's —
     /// every variant but [`Recorded`](Self::Recorded).
+    ///
+    /// [`Mixed`](Self::Mixed) counts as a guess. The question is asked of the
+    /// region, and a region has one permission: for a mixed one, that
+    /// permission is the dump's word about some of its bytes and this code's
+    /// extrapolation about the others, so "the dump said this region is X"
+    /// would be false. A caller that wants the head's recorded value can
+    /// still read it — it *is* the permission — but only after being told.
     pub fn is_guess(self) -> bool {
         self != ProtectionSource::Recorded
     }
@@ -218,8 +271,8 @@ impl<'a> CapturedRegion<'a> {
     }
 
     /// One past the last address: the region is `[start, end)`. Never wraps —
-    /// a dump holding a descriptor whose end would pass `u64::MAX` is refused
-    /// at load (see [`MinidumpMemory::unaddressable_regions`]).
+    /// a dump holding a descriptor whose exclusive end would be 2^64 or more
+    /// is refused at load (see [`MinidumpMemory::unaddressable_regions`]).
     pub fn end(&self) -> u64 {
         self.address + self.data.len() as u64
     }
@@ -236,6 +289,13 @@ impl<'a> CapturedRegion<'a> {
 
     /// The permission the region is mapped with in the memory
     /// `create_memory` builds, until a caller re-protects it there.
+    ///
+    /// One permission for the whole region, taken from the memory-info entry
+    /// at the region's **base**. When the info list describes the rest of the
+    /// region another way — a later byte in an entry with a different
+    /// protection value, or in no entry — that one permission is right for
+    /// the head only, and [`protection_source`](Self::protection_source) says
+    /// so: [`ProtectionSource::Mixed`], a guess. Read the two together.
     pub fn permissions(&self) -> Permission {
         self.permissions
     }
@@ -403,9 +463,10 @@ impl<'a> MinidumpMemory<'a> {
                 let size = bytes.len();
 
                 // A region is `[start, end)` with `end` a `u64`, so a range
-                // whose last byte is at or past the top of the address space
-                // has no end to give: kept, it made `memory_ranges` and every
-                // `find_region` near it overflow (task R4 found it; a panic
+                // whose exclusive end would be 2^64 or more has no end to
+                // give (so a byte at `u64::MAX` can never be captured): kept,
+                // it made `memory_ranges` and every `find_region` near it
+                // overflow (task R4 found it; a panic
                 // in a debug build, a range ending at a wrapped address in a
                 // release one). Left out and recorded, like an overlap, and
                 // refused by the loader the same way.
@@ -444,10 +505,16 @@ impl<'a> MinidumpMemory<'a> {
                     // `PermissionDenied` with nothing to explain it.
                     Some(info) => (
                         protection_to_permission(info.raw.protection),
-                        if protection_is_recognised(info.raw.protection) {
+                        if !protection_is_recognised(info.raw.protection) {
+                            ProtectionSource::Unrecognised
+                        } else if described_one_way(
+                            info_list.as_ref().expect("an entry came from it"),
+                            info,
+                            end,
+                        ) {
                             ProtectionSource::Recorded
                         } else {
-                            ProtectionSource::Unrecognised
+                            ProtectionSource::Mixed
                         },
                     ),
                     // Either there is no memory-info stream, or there is one
@@ -485,7 +552,9 @@ impl<'a> MinidumpMemory<'a> {
             .filter(|(_, source)| {
                 matches!(
                     source,
-                    ProtectionSource::Unrecognised | ProtectionSource::Undescribed
+                    ProtectionSource::Unrecognised
+                        | ProtectionSource::Undescribed
+                        | ProtectionSource::Mixed
                 )
             })
             .map(|(region, _)| (region.address, region.data.len()))
@@ -669,15 +738,19 @@ impl<'a> MinidumpMemory<'a> {
     }
 
     /// Ranges, as `(base_address, size)`, whose permission this code chose
-    /// rather than read out of the dump. Two things land here:
+    /// rather than read out of the dump. Three things land here:
     ///
     /// - a range the memory-info stream did not describe at all, which keeps a
     ///   guessed `READ | WRITE | EXEC`;
     /// - a range it *did* describe with a protection value that is not a Win32
     ///   constant — `0` from a writer that never filled the field in — which is
     ///   conservatively denied all access. Left unlisted this is the nastier of
-    ///   the two: bytes that used to read fine become a hard `PermissionDenied`
-    ///   with no signal anywhere that a guess was involved.
+    ///   the first two: bytes that used to read fine become a hard `PermissionDenied`
+    ///   with no signal anywhere that a guess was involved;
+    /// - a range whose base entry carries a Win32 constant but whose span the
+    ///   info list describes another way — a later byte under a different
+    ///   protection, or under no entry ([`ProtectionSource::Mixed`]): the
+    ///   permission is the head's, extended over the rest by this code.
     ///
     /// Always empty when [`protections_are_synthetic`](Self::protections_are_synthetic)
     /// is `true` — there, *every* region is a guess and the flag already says so.
@@ -701,8 +774,9 @@ impl<'a> MinidumpMemory<'a> {
         &self.overlapping_regions
     }
 
-    /// Captured ranges this view left out because their last byte is at or
-    /// past the top of the 64-bit address space, as `(base_address, size)`.
+    /// Captured ranges this view left out because their exclusive end would
+    /// be 2^64 or more — so a byte at `u64::MAX` can never be captured — as
+    /// `(base_address, size)`.
     ///
     /// A region is `[start, end)` with `end` a `u64`, and such a range has no
     /// `end` to give. No user-mode dump holds one — the top of the address
@@ -834,7 +908,14 @@ impl<'a> MemoryTrait for MinidumpMemory<'a> {
     /// of the last region hit once lived here and had to be cleared by this
     /// method, or a re-protected page read back as a no-op.)
     fn protect(&mut self, addr: u64, size: usize, perms: Permission) -> Result<()> {
-        let end = addr + size as u64;
+        // A range with no `u64` end is refused whole, by name — the answer
+        // remu64's own backings give (`region_end` in `remu64/src/memory.rs`,
+        // private there). `addr + size` overflowed here until R4's fix round.
+        let end = addr.checked_add(size as u64).ok_or_else(|| {
+            EmulatorError::InvalidArgument(format!(
+                "protect() range {addr:#x}+{size:#x} has no end this module can represent: the sum is above u64::MAX, so the range reaches the top of the address space"
+            ))
+        })?;
 
         // The regions overlapping `[addr, end)` are a contiguous run of the
         // sorted list: the first whose end is past `addr`, up to the last
@@ -1243,6 +1324,32 @@ mod tests {
             .protect(B - 1, 2, Permission::NONE)
             .expect("A and B are captured");
         assert!(memory.read(A, &mut buf).is_err() && memory.read(B, &mut buf).is_err());
+    }
+
+    /// A `protect` whose range has no `u64` end — reaching exactly 2^64 or
+    /// past it — is refused by name for the whole request, as remu64's own
+    /// backings refuse it (`region_end` in `remu64/src/memory.rs`), rather
+    /// than overflowing `addr + size` (a panic in a debug build before R4's
+    /// fix round, a wrapped end in a release one).
+    #[test]
+    fn a_protect_whose_range_passes_the_top_of_the_address_space_is_refused() {
+        let bytes = fixture_bytes();
+        let mut memory = fixture(&bytes);
+        for (addr, size) in [
+            (u64::MAX - 0xfff, 0x1000usize),
+            (u64::MAX - 0x10, 0x100),
+            (A, usize::MAX),
+        ] {
+            match memory.protect(addr, size, Permission::NONE) {
+                Err(EmulatorError::InvalidArgument(message)) => assert!(
+                    message.contains(&format!("{addr:#x}+{size:#x}")),
+                    "the refusal names the range: {message}"
+                ),
+                other => panic!("protect({addr:#x}, {size:#x}) answered {other:?}"),
+            }
+        }
+        let mut buf = [0u8; 4];
+        memory.read(A, &mut buf).expect("nothing was re-protected");
     }
 
     /// `Permission` is a `bitflags` type without `PartialEq`, so tests compare

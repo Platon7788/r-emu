@@ -1648,6 +1648,32 @@ mod oracle {
                     shape.overlapping, 0,
                     "{name}: a writer's descriptors overlap"
                 );
+                // The zeros the contract's documentation states as measured.
+                // The descriptor and adjacent-pair *counts* move with the
+                // process's thread count and are not asserted; they are
+                // printed above and quoted in the docs as dated one-offs.
+                assert_eq!(shape.empty, 0, "{name}: an empty descriptor");
+                assert_eq!(
+                    shape.spanning_info_entries, 0,
+                    "{name}: a descriptor spanning two memory-info entries"
+                );
+                assert_eq!(
+                    shape.spanning_mixed_protection, 0,
+                    "{name}: a descriptor whose memory-info entries carry two protections, which rdex tags Mixed"
+                );
+                // What the no-merge decision rests on: adjacent descriptors
+                // exist in a full-memory dump, and none of them share a
+                // protection, so merging would give one region two.
+                assert_eq!(
+                    shape.adjacent_same_protection, 0,
+                    "{name}: adjacent descriptors with one protection, which a merge could join without losing a permission; the no-merge argument in MinidumpLoader::captured_regions no longer rests on a measurement"
+                );
+                if name.starts_with("FullMemory") {
+                    assert!(
+                        shape.adjacent_pairs > 0,
+                        "{name}: no adjacent descriptors, so the no-merge argument measured nothing"
+                    );
+                }
                 let loader = MinidumpLoader::load(path).expect("the dump this test wrote loads");
                 let memory = loader.create_memory().expect("a dump's memory");
                 let ranges = loader.captured_ranges();

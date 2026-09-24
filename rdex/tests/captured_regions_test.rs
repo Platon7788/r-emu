@@ -61,6 +61,9 @@ struct Spec {
     info: Option<Vec<Info>>,
     /// Write a 32-bit `MemoryListStream` instead of a `Memory64ListStream`.
     list32: bool,
+    /// Also write a `MemoryListStream` holding these descriptors beside the
+    /// `Memory64ListStream` (ignored when `list32`): the dump with both lists.
+    extra_list32: Option<Vec<(u64, u64)>>,
 }
 
 /// The byte at `offset` of descriptor `index`: distinct per descriptor, so a
@@ -78,7 +81,8 @@ fn bytes_of(spec: &Spec, index: usize) -> Vec<u8> {
 }
 
 fn build(spec: &Spec) -> Vec<u8> {
-    let streams = 2 + u32::from(spec.info.is_some());
+    let extra = spec.extra_list32.is_some() && !spec.list32;
+    let streams = 2 + u32::from(spec.info.is_some()) + u32::from(extra);
     let directory = 32u32;
     let mut out = Vec::new();
     let u16le = |out: &mut Vec<u8>, v: u16| out.extend_from_slice(&v.to_le_bytes());
@@ -144,6 +148,24 @@ fn build(spec: &Spec) -> Vec<u8> {
         entries.push((MEMORY64_LIST_STREAM, out.len() as u32 - rva, rva));
         for index in 0..spec.descriptors.len() {
             out.extend_from_slice(&bytes_of(spec, index));
+        }
+    }
+
+    if let Some(extra) = spec.extra_list32.as_ref().filter(|_| !spec.list32) {
+        // A second, 32-bit list beside the 64-bit one; its bytes are tagged
+        // apart from the 64-bit list's so a region serving them would show.
+        let rva = out.len() as u32;
+        let mut data_rva = rva + 4 + 16 * extra.len() as u32;
+        u32le(&mut out, extra.len() as u32);
+        for &(base, size) in extra {
+            u64le(&mut out, base);
+            u32le(&mut out, size as u32);
+            u32le(&mut out, data_rva);
+            data_rva += size as u32;
+        }
+        entries.push((MEMORY_LIST_STREAM, out.len() as u32 - rva, rva));
+        for (index, &(_, size)) in extra.iter().enumerate() {
+            out.extend((0..size).map(|offset| byte_of(1000 + index, offset)));
         }
     }
 
@@ -226,27 +248,36 @@ fn expected_kept(spec: &Spec) -> (Vec<Kept>, Vec<(u64, u64)>) {
     (kept, left_out)
 }
 
-/// The permission and its source the list the test wrote says a region at
-/// `base` gets: the entry containing `base`, by a linear scan.
-fn expected_protection(spec: &Spec, base: u64) -> (u32, ProtectionSource) {
+/// The permission and its source the list the test wrote says the region
+/// `[base, base + size)` gets, by linear scans over the info entries: the
+/// entry containing `base` decides the permission; the region is `Mixed`
+/// when that entry is a recognised constant but some later byte of the region
+/// is in an entry with another protection value, or in no entry at all.
+fn expected_protection(spec: &Spec, base: u64, size: u64) -> (u32, ProtectionSource) {
     const RWX: u32 = 0x7;
     let Some(info) = &spec.info else {
         return (RWX, ProtectionSource::NoInfoStream);
     };
-    match info
-        .iter()
-        .find(|entry| entry.base <= base && base < entry.base + entry.size)
-    {
-        None => (RWX, ProtectionSource::Undescribed),
-        Some(entry) if recognised(entry.protection) => (
-            protection_to_permission(entry.protection).bits(),
-            ProtectionSource::Recorded,
-        ),
-        Some(entry) => (
-            protection_to_permission(entry.protection).bits(),
-            ProtectionSource::Unrecognised,
-        ),
+    let containing = |address: u64| {
+        info.iter()
+            .find(|entry| entry.base <= address && address < entry.base + entry.size)
+    };
+    let Some(first) = containing(base) else {
+        return (RWX, ProtectionSource::Undescribed);
+    };
+    let bits = protection_to_permission(first.protection).bits();
+    if !recognised(first.protection) {
+        return (bits, ProtectionSource::Unrecognised);
     }
+    let end = base + size;
+    let mut at = first.base + first.size;
+    while at < end {
+        match containing(at) {
+            Some(entry) if entry.protection == first.protection => at = entry.base + entry.size,
+            _ => return (bits, ProtectionSource::Mixed),
+        }
+    }
+    (bits, ProtectionSource::Recorded)
 }
 
 /// Every claim of the contract, on one synthetic dump. Returns what it saw
@@ -329,7 +360,7 @@ fn check(spec: &Spec) -> Outcome {
             bytes_of(spec, index).as_slice(),
             "descriptor {index}'s bytes"
         );
-        let (bits, source) = expected_protection(spec, base);
+        let (bits, source) = expected_protection(spec, base, size);
         assert_eq!(
             (region.permissions().bits(), region.protection_source()),
             (bits, source),
@@ -356,10 +387,10 @@ fn check(spec: &Spec) -> Outcome {
         loader.guessed_protection_regions(),
         regions
             .iter()
-            .filter(|region| matches!(
-                region.protection_source(),
-                ProtectionSource::Unrecognised | ProtectionSource::Undescribed
-            ))
+            .filter(|region| {
+                region.protection_source().is_guess()
+                    && region.protection_source() != ProtectionSource::NoInfoStream
+            })
             .map(|region| (region.start(), region.size()))
             .collect::<Vec<_>>()
     );
@@ -469,6 +500,7 @@ fn adjacent_descriptors_are_two_regions_and_neither_is_merged_into_the_other() {
             info: info_exact(&descriptors, 0x04),
             descriptors: descriptors.clone(),
             list32,
+            extra_list32: None,
         };
         assert_eq!(
             check(&spec),
@@ -492,6 +524,7 @@ fn an_empty_descriptor_is_no_region_and_no_captured_range() {
         info: info_exact(&descriptors, 0x02),
         descriptors,
         list32: false,
+        extra_list32: None,
     };
     assert_eq!(
         check(&spec),
@@ -514,6 +547,7 @@ fn an_unsorted_list_comes_out_in_address_order() {
         info: None,
         descriptors,
         list32: false,
+        extra_list32: None,
     };
     assert_eq!(
         check(&spec),
@@ -537,6 +571,7 @@ fn an_overlap_is_refused_by_the_loader_and_left_out_whole_by_the_view() {
         info: info_exact(&descriptors[..1], 0x04),
         descriptors,
         list32: false,
+        extra_list32: None,
     };
     assert_eq!(check(&spec), Outcome::Refused);
 }
@@ -565,6 +600,7 @@ fn each_regions_permission_says_whether_it_was_recorded_or_guessed_and_how() {
         ]),
         descriptors: descriptors.clone(),
         list32: false,
+        extra_list32: None,
     };
     check(&spec);
     let file = DumpFile::new(&spec);
@@ -586,6 +622,7 @@ fn each_regions_permission_says_whether_it_was_recorded_or_guessed_and_how() {
         info: None,
         descriptors,
         list32: false,
+        extra_list32: None,
     };
     check(&spec);
     let file = DumpFile::new(&spec);
@@ -603,6 +640,7 @@ fn a_dump_with_no_memory_list_has_no_regions() {
         info: None,
         descriptors: Vec::new(),
         list32: false,
+        extra_list32: None,
     };
     assert_eq!(
         check(&spec),
@@ -701,6 +739,7 @@ fn spec() -> impl Strategy<Value = Spec> {
             descriptors: order.iter().map(|&i| descriptors[i]).collect(),
             info,
             list32,
+            extra_list32: None,
         })
 }
 
@@ -738,9 +777,9 @@ fn every_captured_range_is_exactly_one_region_on_any_memory_list() {
                 loaded += 1;
                 adjacent += pairs;
                 empty += holes;
-                for (_, base, _) in expected_kept(&spec).0 {
+                for (_, base, size) in expected_kept(&spec).0 {
                     *sources
-                        .entry(expected_protection(&spec, base).1)
+                        .entry(expected_protection(&spec, base, size).1)
                         .or_default() += 1;
                 }
             }
@@ -768,6 +807,7 @@ fn every_captured_range_is_exactly_one_region_on_any_memory_list() {
         ProtectionSource::Unrecognised,
         ProtectionSource::Undescribed,
         ProtectionSource::NoInfoStream,
+        ProtectionSource::Mixed,
     ] {
         let count = sources.get(&source).copied().unwrap_or(0);
         assert!(
@@ -777,9 +817,9 @@ fn every_captured_range_is_exactly_one_region_on_any_memory_list() {
     }
 }
 
-/// A descriptor whose last byte is at or past the top of the address space
-/// has no exclusive `u64` end. Before task R4 the view kept it, and
-/// `captured_ranges()` and a `find_region` at its base overflowed (measured:
+/// A descriptor whose exclusive end would be 2^64 or more (so a byte at
+/// `u64::MAX` can never be captured) has no `u64` end. Before task R4 the view
+/// kept it, and `captured_ranges()` and a `find_region` at its base overflowed (measured:
 /// a panic in the debug build for both shapes below). Now the view leaves it
 /// out and records it, and the loader refuses the dump naming it.
 #[test]
@@ -790,6 +830,7 @@ fn a_range_running_past_the_top_of_the_address_space_is_refused_not_wrapped() {
             descriptors: vec![(WINDOW, PAGE), (base, size)],
             info: None,
             list32: false,
+            extra_list32: None,
         };
         let file = DumpFile::new(&spec);
         let dump = minidump::Minidump::read_path(&file.0).expect("the synthetic dump parses");
@@ -806,8 +847,117 @@ fn a_range_running_past_the_top_of_the_address_space_is_refused_not_wrapped() {
         let message = format!("{error:#}");
         assert!(
             message.contains(&format!("captured range at {base:#x}"))
-                && message.contains("runs past the top of the 64-bit address space"),
+                && message.contains("has its exclusive end at 2^64 or beyond"),
             "the refusal names the range: {message}"
         );
     }
+}
+
+/// A dump carrying both a `MemoryListStream` and a `Memory64ListStream`: the
+/// `minidump` crate serves the 64-bit list, so the 32-bit list's ranges would
+/// be in no region with nothing saying so. The loader refuses it by name when
+/// the 32-bit list holds any descriptor; an empty 32-bit list beside the
+/// 64-bit one loses nothing and loads.
+#[test]
+fn a_dump_carrying_both_memory_lists_is_refused_rather_than_losing_one() {
+    let descriptors = vec![(WINDOW, PAGE), (WINDOW + 4 * PAGE, PAGE)];
+    let spec = Spec {
+        info: None,
+        descriptors: descriptors.clone(),
+        list32: false,
+        extra_list32: Some(vec![
+            (WINDOW + 8 * PAGE, 0x200),
+            (WINDOW + 10 * PAGE, 0x100),
+        ]),
+    };
+    let file = DumpFile::new(&spec);
+    let error = MinidumpLoader::load(&file.0)
+        .err()
+        .expect("a dump whose 32-bit memory list would be ignored must not load");
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("both a MemoryListStream (2 descriptors) and a Memory64ListStream")
+            && message.contains("rdex reads one address space from one list"),
+        "the refusal names both lists: {message}"
+    );
+
+    // An empty 32-bit list beside the 64-bit one drops nothing.
+    let spec = Spec {
+        extra_list32: Some(Vec::new()),
+        ..spec
+    };
+    assert_eq!(
+        check(&spec),
+        Outcome::Loaded {
+            regions: 2,
+            adjacent: 0,
+            empty: 0
+        }
+    );
+}
+
+/// A region the memory-info list describes more than one way. The permission
+/// is the entry at the base's, which is right for the head only, so the
+/// region is tagged `Mixed`, counts as a guess and is listed in
+/// `guessed_protection_regions`. A region covered by several entries that all
+/// carry the same protection is still `Recorded`, and a base whose own entry
+/// is not a Win32 constant stays `Unrecognised`.
+#[test]
+fn a_region_the_info_list_describes_more_than_one_way_is_tagged_mixed() {
+    let info = |base: u64, pages: u64, protection: u32| Info {
+        base,
+        size: pages * PAGE,
+        protection,
+    };
+    let a = WINDOW; // two entries, two protections
+    let b = WINDOW + 4 * PAGE; // an entry, then a tail no entry covers
+    let c = WINDOW + 8 * PAGE; // two entries, one protection
+    let d = WINDOW + 12 * PAGE; // an unrecognised base entry, then another
+    let spec = Spec {
+        descriptors: vec![(a, 2 * PAGE), (b, 2 * PAGE), (c, 2 * PAGE), (d, 2 * PAGE)],
+        info: Some(vec![
+            info(a, 1, 0x02),
+            info(a + PAGE, 1, 0x04),
+            info(b, 1, 0x20),
+            info(c, 1, 0x02),
+            info(c + PAGE, 1, 0x02),
+            info(d, 1, 0),
+            info(d + PAGE, 1, 0x04),
+        ]),
+        list32: false,
+        extra_list32: None,
+    };
+    check(&spec);
+    let file = DumpFile::new(&spec);
+    let loader = MinidumpLoader::load(&file.0).unwrap();
+    let got: Vec<(u64, ProtectionSource, u32, bool)> = loader
+        .captured_regions()
+        .map(|region| {
+            (
+                region.start(),
+                region.protection_source(),
+                region.permissions().bits(),
+                region.protection_source().is_guess(),
+            )
+        })
+        .collect();
+    let read = protection_to_permission(0x02).bits();
+    let read_exec = protection_to_permission(0x20).bits();
+    assert_eq!(
+        got,
+        [
+            (a, ProtectionSource::Mixed, read, true),
+            (b, ProtectionSource::Mixed, read_exec, true),
+            (c, ProtectionSource::Recorded, read, false),
+            (d, ProtectionSource::Unrecognised, 0, true),
+        ]
+    );
+    assert_eq!(
+        loader.guessed_protection_regions(),
+        [
+            (a, 2 * PAGE as usize),
+            (b, 2 * PAGE as usize),
+            (d, 2 * PAGE as usize)
+        ]
+    );
 }

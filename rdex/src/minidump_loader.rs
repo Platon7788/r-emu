@@ -528,8 +528,22 @@ impl<'a> MinidumpLoader<'a> {
         // `ZeroPageFiller` reads as "nothing is captured, invent freely". The
         // one place that *can* refuse is here, once, at load.
         stream_or_absent::<MinidumpThreadList>(dump, "thread list")?;
-        stream_or_absent::<MinidumpMemoryList>(dump, "memory list")?;
-        stream_or_absent::<MinidumpMemory64List>(dump, "64-bit memory list")?;
+        let memory_list = stream_or_absent::<MinidumpMemoryList>(dump, "memory list")?;
+        let memory64_list = stream_or_absent::<MinidumpMemory64List>(dump, "64-bit memory list")?;
+        // Both lists at once: `Minidump::get_memory` serves the 64-bit one and
+        // never looks at the other, so every range in the 32-bit list would be
+        // in no region, with nothing saying so (R4 fix round 1). No
+        // `MiniDumpWriteDump` shape writes both (measured, task R4); a dump
+        // that does describes its memory two ways, and which list is the
+        // truth is not knowable here. An empty 32-bit list loses nothing.
+        if let (Some(list), Some(_)) = (&memory_list, &memory64_list) {
+            let descriptors = list.iter().count();
+            if descriptors != 0 {
+                bail!(
+                    "minidump carries both a MemoryListStream ({descriptors} descriptors) and a Memory64ListStream; rdex reads one address space from one list, and reading the 64-bit one would silently drop every range of the other"
+                );
+            }
+        }
         stream_or_absent::<MinidumpMemoryInfoList>(dump, "memory info list")?;
 
         // Read once, here, for the same reason as the streams above: the trait
@@ -569,14 +583,14 @@ impl<'a> MinidumpLoader<'a> {
             captured.sort_by_key(|&(base_address, _)| base_address);
             let mut previous: Option<(u64, u64)> = None;
             for &(base_address, size) in &captured {
-                // A range whose last byte is at or past the top of the
-                // address space has no exclusive `u64` end, so it cannot be a
-                // region or a `(start, end)` in `captured_ranges`; before task
-                // R4 it loaded and those overflowed (see
-                // `MinidumpMemory::unaddressable_regions`).
+                // A range whose exclusive end would be 2^64 or more (so a
+                // byte at `u64::MAX` can never be captured) has no `u64` end,
+                // so it cannot be a region or a `(start, end)` in
+                // `captured_ranges`; before task R4 it loaded and those
+                // overflowed (see `MinidumpMemory::unaddressable_regions`).
                 let Some(end) = base_address.checked_add(size as u64) else {
                     bail!(
-                        "minidump's memory list is malformed: captured range at {base_address:#x} of {size:#x} bytes runs past the top of the 64-bit address space"
+                        "minidump's memory list is malformed: captured range at {base_address:#x} of {size:#x} bytes has its exclusive end at 2^64 or beyond, which no (start, end) of u64 can hold, so a byte at u64::MAX can never be captured"
                     );
                 };
                 if let Some((kept_start, kept_end)) = previous
@@ -993,8 +1007,10 @@ impl<'a> MinidumpLoader<'a> {
     ///
     /// - **One region per non-empty descriptor** of the memory list the dump
     ///   serves (`Memory64ListStream` when it has one, else
-    ///   `MemoryListStream`; the `minidump` crate reads one, never both). A
-    ///   descriptor holding no bytes is no region.
+    ///   `MemoryListStream`). A descriptor holding no bytes is no region. A
+    ///   dump carrying both lists with a non-empty `MemoryListStream` is
+    ///   refused at load: the `minidump` crate reads only the 64-bit one, and
+    ///   the other's ranges would be in no region.
     /// - **Never merged, never split.** Two descriptors that touch are two
     ///   regions, not one: a read across the seam crosses two regions, and a
     ///   caller wanting bytes for `[a, b)` gets them from one region only when
@@ -1018,15 +1034,23 @@ impl<'a> MinidumpLoader<'a> {
     ///   answers that range's region.
     /// - **Each region says where its permission came from**
     ///   ([`ProtectionSource`](crate::minidump_memory::ProtectionSource)):
-    ///   recorded by the dump, or which of three guesses.
+    ///   recorded by the dump, or which of four guesses. A region's one
+    ///   permission is the memory-info entry at its base's; when the info
+    ///   list describes the rest of the region another way (a different
+    ///   protection, or no entry) the source is `Mixed`.
     ///   [`guessed_protection_regions`](Self::guessed_protection_regions) is
-    ///   exactly the regions whose source is `Unrecognised` or
-    ///   `Undescribed`.
+    ///   exactly the regions whose source is `Unrecognised`, `Undescribed`
+    ///   or `Mixed`.
     ///
     /// The bytes are the dump's, borrowed for as long as the loader: this
     /// belongs to the loader and its base view, not to a
     /// [`CowMemory`](remu64::CowMemory) over the `VmMemory`, whose overlay
     /// may hold writes these do not show.
+    ///
+    /// **Each call rebuilds the view** — it walks the memory and memory-info
+    /// streams and sorts every descriptor, O(n log n) in the number of
+    /// ranges, copying no bytes. Call it once and keep the result (or the
+    /// ranges); do not call it per lookup.
     ///
     /// Held by `tests/captured_regions_test.rs` (a property over synthetic
     /// memory lists: unsorted, adjacent, empty, overlapping, unaligned) and
@@ -1042,6 +1066,10 @@ impl<'a> MinidumpLoader<'a> {
     /// its order, and under its contract. This is what
     /// [`FunctionExecutor::enable_zero_fill`](crate::FunctionExecutor::enable_zero_fill)
     /// wants.
+    ///
+    /// Like [`captured_regions`](Self::captured_regions), each call rebuilds
+    /// the view and allocates the list: keep the result rather than calling
+    /// this per lookup.
     pub fn captured_ranges(&self) -> Vec<(u64, u64)> {
         self.captured_regions()
             .map(|region| (region.start(), region.end()))
