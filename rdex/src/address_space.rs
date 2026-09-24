@@ -246,7 +246,7 @@ impl Band {
 /// |---|---|---|---|
 /// | stack | `0x6FFF_F000_0000..0x7000_0000_0000` | no | [`with_stack_placed`](Self::with_stack_placed), run by `VMContext::new`, `WindowsEnvironment::from_process` and `remu64-tui`: the band moves down past every captured range and module (byte-exact, walked as ranges) and every mapped page, unbounded down to 4 GiB, and a process that leaves no room is an error naming the span |
 /// | `VirtualAlloc` | `0x7FF0_0000_0000..0x7FFC_0000_0000` | the EXE range and the bottom of the DLL range | nothing needs to: it is a range `VirtualAlloc(NULL, …)` *searches*, page by page with `is_mapped`, and nothing is mapped until a guest asks |
-/// | heap | `0x7FFC_0000_0000`, 1 MiB | the DLL range | [`with_heap_placed`](Self::with_heap_placed) (H10), run by `VMContext::new` and `WindowsEnvironment::from_process` after the stack: the stack's search, so a heap whose base is taken lands directly under the `VirtualAlloc` band, below the image range; `HeapAllocator::install`'s retry (64 steps of 1 MiB up) stays as a net |
+/// | heap | `0x7FFC_0000_0000`, 1 MiB | the DLL range | [`with_heap_placed`](Self::with_heap_placed) (H10), run by `VMContext::new` and `WindowsEnvironment::from_process` after the stack: the stack's search, so a heap anything overlaps lands under the `VirtualAlloc` band with a [`PLACEMENT_GUARD`] between them (`0x7FEF_FFE0_0000` when that slot is free), below the image range; `HeapAllocator::install`'s retry (64 steps of 1 MiB up) stays as a net for memory mapped after placement, and `WindowsEnvironment::install` adopts its move into the layout or refuses a move into another band |
 /// | synthetic TEB, PEB | `0x7FFD_0000_0000`, `0x7FFD_0010_0000` | the DLL range | used only by `PeProcess`, which has no other image mapped; it checks both against its own image and [`with_synthetic_bands_clear_of`](Self::with_synthetic_bands_clear_of) moves them |
 /// | trampolines | `0x7FFE_0000_0000`, 64 KiB | the DLL range | [`with_trampolines_placed`](Self::with_trampolines_placed) (H10), after the heap: the same search, so the region lands under whatever covers its base; `Trampolines::install`'s retry (256 steps of 64 KiB up) stays as a net |
 ///
@@ -664,7 +664,8 @@ impl AddressSpaceLayout {
     ///
     /// Down from the band's current top, stepping over captured ranges and
     /// modules (byte-exact, walked as ranges), mapped pages, and every other
-    /// band — so a 64-bit heap whose base is taken lands under the
+    /// band, keeping [`PLACEMENT_GUARD`] under any band above it — so a 64-bit
+    /// heap that anything overlaps, by as little as a byte, lands under the
     /// `VirtualAlloc` band, below the whole range Windows puts images in, and
     /// a 32-bit one lands under whatever covers `0x7000_0000`, never in the
     /// TEB, PEB or trampoline band above it. The floor is the stack's: 4 GiB

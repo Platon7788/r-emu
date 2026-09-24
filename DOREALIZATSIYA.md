@@ -12,7 +12,7 @@
 | Файл | Зачем |
 | --- | --- |
 | [`docs/CLAIMS.md`](docs/CLAIMS.md) | словарь утверждений; ISA vs machine; какая команда что доказывает |
-| [`docs/plans/hardening.md`](docs/plans/hardening.md) | очередь H1–H10 (H1–H4, H7–H9 закрыты по census 2026-09-18; H5 = TUI — **игнорировать**; H10 — куча и трамплины на фиксированных адресах в диапазоне DLL — открыт 2026-09-23 задачей BAND волны 6, закрыт 2026-09-24 задачей H10, `36889f4`); волна 5 закрыта 2026-09-18; дальше — волна 6 `docs/superpowers/plans/2026-09-18-vectre-requests-wave-6.md` |
+| [`docs/plans/hardening.md`](docs/plans/hardening.md) | очередь H1–H10 (H1–H4, H7–H9 закрыты по census 2026-09-18; H5 = TUI — **игнорировать**; H10 — куча и трамплины на фиксированных адресах в диапазоне DLL — открыт 2026-09-23 задачей BAND волны 6, закрыт 2026-09-24 задачей H10, `af30b9a`, fix round 1 `c766e47`); волна 5 закрыта 2026-09-18; дальше — волна 6 `docs/superpowers/plans/2026-09-18-vectre-requests-wave-6.md` |
 | [`docs/VECTRE-HANDOFF.md`](docs/VECTRE-HANDOFF.md) | что remu64/rdex дают VectRE и как этим пользоваться (для агента на стороне VectRE; 2026-09-18) |
 | [`docs/plans/production.md`](docs/plans/production.md) | историческая очередь production; не раздувать scope |
 | [`docs/ROADMAP.md`](docs/ROADMAP.md) | детали по ISA и производительности; **не** порядок работ |
