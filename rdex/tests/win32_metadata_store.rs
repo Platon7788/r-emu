@@ -1,0 +1,189 @@
+//! The pinned Windows metadata store, checked from the rdex side (task R9,
+//! slice T0).
+//!
+//! `win32_metadata/mod.rs` is the module every R9 oracle opens the store
+//! through. Until slice T1 there is no such oracle, so this file is its only
+//! caller: without it `open` would be a module no target compiles, and
+//! `RDEX_REQUIRE_WIN32_METADATA_ORACLE` a strict variable nothing reads.
+//!
+//! Two kinds of test:
+//! - the store on this host, verified by `sha2` against `PINNED` and the
+//!   store's own `SHA256SUMS` (the gate's pre-flight makes the same check
+//!   with xtask's hand-written SHA-256, so the two hashes and `sha256sum`
+//!   are three witnesses of one digest);
+//! - a scratch store that is wrong in every way at once, to hold `open` to
+//!   naming each failure together.
+
+mod win32_metadata;
+
+use std::path::PathBuf;
+
+use win32_metadata::{
+    DEFAULT_ROOT, MANIFEST, PINNED, STRICT_ENV, metadata_root, open_in, parse_manifest, sha256_hex,
+    verify_store,
+};
+
+/// Every pinned file under the store this run reads is the pinned bytes, and
+/// the store's manifest agrees. Under `RDEX_REQUIRE_WIN32_METADATA_ORACLE=1`
+/// a store that is not is a failure naming each file; without it, a skip
+/// that says why.
+#[test]
+fn every_pinned_file_is_verified_in_the_store() {
+    let root = metadata_root();
+    match verify_store(&root) {
+        Ok(names) => assert_eq!(names.len(), PINNED.len()),
+        Err(problems) => {
+            let message = format!(
+                "the Windows metadata store {} is not the pinned one ({} problem(s)):\n  - {}",
+                root.display(),
+                problems.len(),
+                problems.join("\n  - ")
+            );
+            if win32_metadata::strict() {
+                panic!("{message}\nUnder {STRICT_ENV}=1 this is a failure, not a skip.");
+            }
+            eprintln!("skipped: {message}");
+        }
+    }
+}
+
+/// `PINNED` is well formed: unique names, lowercase SHA-256 digests, and a
+/// NuGet package and version for each, which the refusal text names.
+#[test]
+fn the_pinned_list_is_well_formed() {
+    assert!(PINNED.len() >= 4, "{PINNED:?}");
+    for (index, (name, digest, source)) in PINNED.iter().enumerate() {
+        assert!(
+            digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "{name}: {digest}"
+        );
+        assert!(source.starts_with("Microsoft.Windows."), "{name}: {source}");
+        assert!(
+            PINNED[..index].iter().all(|(other, _, _)| other != name),
+            "{name} is pinned twice"
+        );
+    }
+    assert_eq!(DEFAULT_ROOT, "D:\\remu64-metadata");
+}
+
+/// The SHA-256 `open` uses is SHA-256: the FIPS 180-4 example of `abc`.
+#[test]
+fn the_hash_is_sha256() {
+    assert_eq!(
+        sha256_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+}
+
+/// Both spellings `sha256sum` writes are read, and a line in neither is
+/// named with its number.
+#[test]
+fn the_manifest_is_read_as_sha256sum_writes_it() {
+    let a = "a".repeat(64);
+    let b = "B".repeat(64);
+    let (entries, malformed) = parse_manifest(&format!(
+        "{a} *one.winmd\r\n{b}  two.nupkg\n\nnot a line\n{a} three\n"
+    ));
+    assert_eq!(
+        entries,
+        vec![
+            ("one.winmd".to_string(), a.clone()),
+            ("two.nupkg".to_string(), b.to_ascii_lowercase()),
+        ]
+    );
+    assert_eq!(malformed.len(), 2, "{malformed:?}");
+    assert!(malformed[0].contains("line 4"), "{malformed:?}");
+    assert!(malformed[1].contains("line 5"), "{malformed:?}");
+}
+
+/// A scratch store under TEMP, removed on drop.
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A store wrong in every way at once: one pinned file absent, one present
+/// with other bytes, the manifest missing a line for one file and
+/// contradicting `PINNED` for another. `open` names each failure of the
+/// file asked for, together, and `verify_store` names every file's.
+#[test]
+fn a_wrong_store_is_refused_naming_every_failure_at_once() {
+    let root = std::env::temp_dir().join(format!("rdex-r9t0-store-{}", std::process::id()));
+    let _scratch = Scratch(root.clone());
+    std::fs::create_dir_all(&root).unwrap();
+    let (win32, win32_digest, _) = PINNED[0];
+    let (wdk, wdk_digest, _) = PINNED[1];
+    // Win32 is absent. Wdk is present with other bytes, and the manifest
+    // says it is the pinned digest, which the bytes are not.
+    std::fs::write(root.join(wdk), b"not the WDK metadata").unwrap();
+    let wrong = "0".repeat(64);
+    std::fs::write(
+        root.join(MANIFEST),
+        format!("{wrong} *{win32}\n{wdk_digest} *{wdk}\nnonsense\n"),
+    )
+    .unwrap();
+
+    let err = open_in(&root, win32).expect_err("an absent file must be refused");
+    assert_eq!(err.name, win32);
+    let text = err.to_string();
+    assert!(text.contains(&format!("{win32} is missing from")), "{text}");
+    assert!(
+        text.contains(&format!(
+            "SHA256SUMS says {win32} is {wrong}, and PINNED says {win32_digest}"
+        )),
+        "{text}"
+    );
+    assert!(text.contains("line 3"), "{text}");
+    assert!(text.contains(STRICT_ENV), "{text}");
+    assert!(text.contains(&root.display().to_string()), "{text}");
+
+    let err = open_in(&root, wdk).expect_err("other bytes must be refused");
+    let found = sha256_hex(b"not the WDK metadata");
+    assert_eq!(
+        err.problems[0],
+        format!("{wdk} has SHA-256 {found}, and PINNED says {wdk_digest}")
+    );
+
+    let err = open_in(&root, "crt.winmd").expect_err("an unpinned name is refused");
+    assert!(err.problems[0].contains("not in PINNED"), "{err}");
+
+    let problems = verify_store(&root).expect_err("the whole store is refused");
+    for (name, _, _) in &PINNED[2..] {
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.starts_with(&format!("{name} is missing from"))),
+            "{problems:#?}"
+        );
+        assert!(
+            problems.contains(&format!("SHA256SUMS has no line for {name}")),
+            "{problems:#?}"
+        );
+    }
+    assert_eq!(
+        problems.iter().filter(|p| p.contains("line 3")).count(),
+        1,
+        "a malformed line is named once, not once per file: {problems:#?}"
+    );
+}
+
+/// A store whose manifest is absent is refused naming it, not trusted.
+#[test]
+fn a_store_without_its_manifest_is_refused() {
+    let root = std::env::temp_dir().join(format!("rdex-r9t0-nomanifest-{}", std::process::id()));
+    let _scratch = Scratch(root.clone());
+    std::fs::create_dir_all(&root).unwrap();
+    let problems = verify_store(&root).expect_err("no manifest, no store");
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.starts_with("SHA256SUMS in ") && p.contains("cannot be read")),
+        "{problems:#?}"
+    );
+}

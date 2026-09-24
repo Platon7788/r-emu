@@ -437,6 +437,15 @@ const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // child process of the test binary. Windows x86-64 only; unset elsewhere
     // every host probe would skip and the gate would still be green.
     ("RDEX_REQUIRE_GUEST_LIMITS_ORACLE", "1"),
+    // `rdex/tests/win32_metadata/mod.rs`'s gate — task R9, slice T0. Every R9
+    // leg that reads Microsoft's Win32 and WDK metadata opens it through that
+    // module, which returns a file only when its SHA-256 is the pinned one;
+    // `rdex/tests/win32_metadata_store.rs` verifies the whole store. The files
+    // are under the Windows SDK licence and are placed by hand, so a clone
+    // without them is the normal case off this host, and unset there every
+    // metadata leg would skip and the gate would still be green. The
+    // pre-flight refuses a missing or wrong store at `[1/N]` as well.
+    ("RDEX_REQUIRE_WIN32_METADATA_ORACLE", "1"),
     ("REMU64_REQUIRE_MODE32", "1"),
     ("REMU64_REQUIRE_SSE42", "1"),
     ("REMU64_REQUIRE_AVX512F", "1"),
@@ -2886,10 +2895,29 @@ struct HostFacts {
     /// publish from, and a guard that measured nothing must be a refusal
     /// here, not a pass or a red at step 6.
     published_ref: bool,
+    /// Every failed check of the Windows metadata store the R9 oracles read
+    /// (task R9, slice T0), one line each and every one at once: a pinned
+    /// file missing, a file whose SHA-256 is not the one `PINNED` in
+    /// `rdex/tests/win32_metadata/mod.rs` gives, and a `SHA256SUMS` line
+    /// that is absent, malformed or says another digest. The files are
+    /// under the Windows SDK licence and are placed by hand, so a host
+    /// without them is refused here, at `[1/N]`, and never a leg that
+    /// skipped under the gate.
+    metadata_problems: Vec<String>,
+    /// How many pinned files were verified.
+    verified_metadata: usize,
+    /// The store checked: `RDEX_WIN32_METADATA`, else the `DEFAULT_ROOT` of
+    /// the same file.
+    metadata_root: String,
 }
 
 impl HostFacts {
     fn detect() -> Self {
+        let metadata_root = metadata_store_root();
+        let metadata = check_metadata_store(
+            Path::new(&metadata_root),
+            &const_string_tuples(WIN32_METADATA_SOURCE, "PINNED", 3),
+        );
         let symbol_roots = symbol_store_roots();
         let check = check_gate_pdbs(&symbol_roots);
         HostFacts {
@@ -2908,6 +2936,9 @@ impl HostFacts {
             verified_pdbs: check.verified,
             symbol_roots,
             published_ref: published_ref_present(&workspace_root()),
+            metadata_problems: metadata.problems,
+            verified_metadata: metadata.verified,
+            metadata_root,
         }
     }
 }
@@ -3116,6 +3147,271 @@ fn check_gate_pdbs(roots: &[String]) -> StoreCheck {
     check
 }
 
+/// The file that pins the Windows metadata store the R9 oracles read: its
+/// `PINNED` list (name, SHA-256, NuGet package and version) and its
+/// `DEFAULT_ROOT` (task R9, slice T0). Compiled in, so the pre-flight and the
+/// legs read one list, and that list is in the tree the gate digests.
+const WIN32_METADATA_SOURCE: &str = include_str!("../../rdex/tests/win32_metadata/mod.rs");
+
+/// The store's own manifest, written by `sha256sum`.
+const METADATA_MANIFEST: &str = "SHA256SUMS";
+
+/// The string literal of `pub const {name}: &str = "...";` in `source`, with
+/// `\\` read as `\`, or `None` when the constant is not there in that shape.
+fn const_str(source: &str, name: &str) -> Option<String> {
+    let header = format!("pub const {name}: &str = \"");
+    let start = source.find(&header)? + header.len();
+    let body = &source[start..];
+    Some(body[..body.find("\";")?].replace("\\\\", "\\"))
+}
+
+/// The string literals of `pub const {name}: &[(&str, ...)] = &[ ... ];` in
+/// `source`, `width` per entry, with `\\` read as `\`. Empty when the constant
+/// is not there, or its literals do not divide into entries of `width` — so a
+/// reshaped list reads as no list, which the pre-flight refuses rather than
+/// passing a store checked against nothing.
+fn const_string_tuples(source: &str, name: &str, width: usize) -> Vec<Vec<String>> {
+    let header = format!("pub const {name}: &[(");
+    let Some(start) = source.find(&header) else {
+        return Vec::new();
+    };
+    let body = &source[start..];
+    let Some(open) = body.find("= &[") else {
+        return Vec::new();
+    };
+    let body = &body[open + 4..];
+    let body = &body[..body.find("];").unwrap_or(body.len())];
+    let literals: Vec<String> = body
+        .split('"')
+        .skip(1)
+        .step_by(2)
+        .map(|literal| literal.replace("\\\\", "\\"))
+        .collect();
+    if width == 0 || !literals.len().is_multiple_of(width) {
+        return Vec::new();
+    }
+    literals.chunks(width).map(<[String]>::to_vec).collect()
+}
+
+/// `RDEX_WIN32_METADATA` when it is set, else the `DEFAULT_ROOT` of
+/// `rdex/tests/win32_metadata/mod.rs` — the rule the legs use.
+fn metadata_store_root() -> String {
+    match std::env::var("RDEX_WIN32_METADATA") {
+        Ok(value) if !value.trim().is_empty() => value.trim().to_string(),
+        _ => const_str(WIN32_METADATA_SOURCE, "DEFAULT_ROOT").unwrap_or_default(),
+    }
+}
+
+/// The SHA-256 round constants (FIPS 180-4 §4.2.2).
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+/// The SHA-256 initial hash value (FIPS 180-4 §5.3.3).
+const SHA256_H0: [u32; 8] = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+];
+
+/// One SHA-256 compression of a 64-byte block into `state` (FIPS 180-4
+/// §6.2.2).
+fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
+    let mut w = [0u32; 64];
+    for (t, word) in block.as_chunks::<4>().0.iter().enumerate() {
+        w[t] = u32::from_be_bytes(*word);
+    }
+    for t in 16..64 {
+        let s0 = w[t - 15].rotate_right(7) ^ w[t - 15].rotate_right(18) ^ (w[t - 15] >> 3);
+        let s1 = w[t - 2].rotate_right(17) ^ w[t - 2].rotate_right(19) ^ (w[t - 2] >> 10);
+        w[t] = w[t - 16]
+            .wrapping_add(s0)
+            .wrapping_add(w[t - 7])
+            .wrapping_add(s1);
+    }
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+    for t in 0..64 {
+        let big_s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f) ^ (!e & g);
+        let t1 = h
+            .wrapping_add(big_s1)
+            .wrapping_add(ch)
+            .wrapping_add(SHA256_K[t])
+            .wrapping_add(w[t]);
+        let big_s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let t2 = big_s0.wrapping_add(maj);
+        h = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(t1);
+        d = c;
+        c = b;
+        b = a;
+        a = t1.wrapping_add(t2);
+    }
+    for (word, add) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+        *word = word.wrapping_add(add);
+    }
+}
+
+/// SHA-256 (FIPS 180-4), hand-written because xtask has no dependencies.
+/// Held by the NIST vectors in `the_sha256_is_the_nist_one`, and on every
+/// gate run by agreement with the store's `SHA256SUMS`, which `sha256sum`
+/// wrote.
+fn sha256(bytes: &[u8]) -> [u8; 32] {
+    let mut state = SHA256_H0;
+    let (blocks, tail) = bytes.as_chunks::<64>();
+    for block in blocks {
+        sha256_compress(&mut state, block);
+    }
+    // Padding (§5.1.1): a 1 bit, zeros to 56 mod 64, the length in bits.
+    let mut last = [0u8; 128];
+    last[..tail.len()].copy_from_slice(tail);
+    last[tail.len()] = 0x80;
+    let end = if tail.len() < 56 { 64 } else { 128 };
+    let bits = (bytes.len() as u64).wrapping_mul(8);
+    last[end - 8..end].copy_from_slice(&bits.to_be_bytes());
+    for block in last[..end].as_chunks::<64>().0 {
+        sha256_compress(&mut state, block);
+    }
+    let mut digest = [0u8; 32];
+    for (out, word) in digest.as_chunks_mut::<4>().0.iter_mut().zip(state) {
+        *out = word.to_be_bytes();
+    }
+    digest
+}
+
+/// [`sha256`] as lowercase hex, `sha256sum`'s spelling.
+fn sha256_hex(bytes: &[u8]) -> String {
+    sha256(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// What [`check_metadata_store`] found: how many pinned files are verified,
+/// and one line per failed check, each naming its file.
+#[derive(Debug, Default)]
+struct MetadataCheck {
+    verified: usize,
+    problems: Vec<String>,
+}
+
+/// The entries of a `sha256sum` manifest as (name, digest), and one problem
+/// per line in neither of the two spellings `sha256sum` writes
+/// (`<hex> *<name>` binary, `<hex>  <name>` text).
+fn parse_sha256sums(text: &str) -> (Vec<(String, String)>, Vec<String>) {
+    let mut listed = Vec::new();
+    let mut malformed = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        let line = line.trim_end_matches('\r');
+        if line.trim().is_empty() {
+            continue;
+        }
+        let parsed = line.split_once(' ').and_then(|(digest, rest)| {
+            let name = rest.strip_prefix('*').or_else(|| rest.strip_prefix(' '))?;
+            let hex = digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit());
+            (hex && !name.is_empty()).then(|| (name.to_string(), digest.to_ascii_lowercase()))
+        });
+        match parsed {
+            Some(entry) => listed.push(entry),
+            None => malformed.push(format!(
+                "{METADATA_MANIFEST} line {} is not `<sha256> *<name>`: {line:?}",
+                index + 1
+            )),
+        }
+    }
+    (listed, malformed)
+}
+
+/// Every file of `pinned` (name, SHA-256, NuGet package and version) checked
+/// under `root`, every failure named at once: the file exists, its SHA-256
+/// is the pinned value, and the store's `SHA256SUMS` has a line for it that
+/// says the same. The manifest is checked against `pinned`, never trusted
+/// instead of it, so a store swapped together with its manifest is refused.
+/// An empty `pinned` is itself a problem: a check against nothing is not a
+/// pass.
+fn check_metadata_store(root: &Path, pinned: &[Vec<String>]) -> MetadataCheck {
+    let mut check = MetadataCheck::default();
+    if pinned.is_empty() {
+        check.problems.push(
+            "PINNED in rdex/tests/win32_metadata/mod.rs reads as no list at all (reshaped?), so there is nothing to check the store against".to_string(),
+        );
+        return check;
+    }
+    let manifest = std::fs::read(root.join(METADATA_MANIFEST))
+        .map_err(|e| e.to_string())
+        .and_then(|bytes| String::from_utf8(bytes).map_err(|e| e.to_string()));
+    let listed = match &manifest {
+        Err(why) => {
+            check.problems.push(format!(
+                "{METADATA_MANIFEST} in {} cannot be read ({why}), so the store says nothing about what it holds",
+                root.display()
+            ));
+            Vec::new()
+        }
+        Ok(text) => {
+            let (listed, malformed) = parse_sha256sums(text);
+            check.problems.extend(malformed);
+            listed
+        }
+    };
+    for entry in pinned {
+        let [name, digest, source] = entry.as_slice() else {
+            continue;
+        };
+        let mut problems = Vec::new();
+        match std::fs::read(root.join(name)) {
+            Err(why) => problems.push(format!(
+                "{name} is missing from {} ({why}); fetch {source} from nuget.org by hand",
+                root.display()
+            )),
+            Ok(bytes) => {
+                let found = sha256_hex(&bytes);
+                if found != *digest {
+                    problems.push(format!(
+                        "{name} has SHA-256 {found}, pinned {digest}; fetch {source} from nuget.org by hand"
+                    ));
+                }
+            }
+        }
+        if manifest.is_ok() {
+            let lines: Vec<&String> = listed
+                .iter()
+                .filter(|(listed, _)| listed == name)
+                .map(|(_, listed)| listed)
+                .collect();
+            if lines.is_empty() {
+                problems.push(format!("{METADATA_MANIFEST} has no line for {name}"));
+            }
+            for listed in lines {
+                if listed != digest {
+                    problems.push(format!(
+                        "{METADATA_MANIFEST} says {name} is {listed}, pinned {digest}"
+                    ));
+                }
+            }
+        }
+        if problems.is_empty() && manifest.is_ok() {
+            check.verified += 1;
+        }
+        check.problems.extend(problems);
+    }
+    check
+}
+
+/// The pre-flight's line about the metadata store when it passed (task R9,
+/// slice T0), so a log says which store the metadata legs measured against.
+fn metadata_store_pass_line(facts: &HostFacts) -> String {
+    format!(
+        "metadata store: {} file(s) verified by SHA-256 in {}",
+        facts.verified_metadata, facts.metadata_root
+    )
+}
+
 /// Whether any of [`FACTS_CLONE_REFS`] resolves to a commit in the
 /// clone at `workspace` — [`HostFacts::published_ref`].
 fn published_ref_present(workspace: &Path) -> bool {
@@ -3250,6 +3546,15 @@ fn preflight(facts: HostFacts) -> Result<(), String> {
     );
     if !facts.unreadable_pdb_keys.is_empty() {
         missing.push(&unreadable_line);
+    }
+    let metadata_line = format!(
+        "  - the Windows metadata store {} is not the pinned one: {} problem(s), every one named. The authority is PINNED in rdex/tests/win32_metadata/mod.rs; the store's own SHA256SUMS is checked against it, never trusted instead of it (RDEX_WIN32_METADATA, else DEFAULT_ROOT in the same file):\n      {}\n    The files are under the Windows SDK licence terms: the owner places them by hand from the NuGet package named beside each, never a script, and none of them goes into git. Under RDEX_REQUIRE_WIN32_METADATA_ORACLE=1 the legs that read them fail by name at step 5; they do not skip",
+        facts.metadata_root,
+        facts.metadata_problems.len(),
+        facts.metadata_problems.join("\n      ")
+    );
+    if !facts.metadata_problems.is_empty() {
+        missing.push(&metadata_line);
     }
     if !facts.published_ref {
         missing.push(
@@ -4832,10 +5137,12 @@ fn run_gate() -> ExitCode {
     eprintln!("== [1/{total}] preflight ==");
     let facts = HostFacts::detect();
     let store_line = symbol_store_pass_line(&facts);
+    let metadata_line = metadata_store_pass_line(&facts);
     if let Err(why) = preflight(facts) {
         return fail("preflight", &why, 1);
     }
     eprintln!("{store_line}");
+    eprintln!("{metadata_line}");
     eprintln!(
         "host: x86-64 Windows with AVX — the differential oracle will really run; {}; pefile {}",
         semver_checks_version().unwrap_or_else(|| "cargo-semver-checks (version unknown)".into()),
@@ -5123,6 +5430,9 @@ mod tests {
         verified_pdbs: 0,
         symbol_roots: Vec::new(),
         published_ref: true,
+        metadata_problems: Vec::new(),
+        verified_metadata: 0,
+        metadata_root: String::new(),
     };
 
     #[test]
@@ -5355,6 +5665,272 @@ mod tests {
         assert_eq!(
             line,
             "symbol store: the PDBs of 25 image(s) verified by name, GUID and age in D:\\remu64-symbols; C:\\Symbols"
+        );
+    }
+
+    /// The hand-written SHA-256 is FIPS 180-4's: the NIST example vectors
+    /// (the one-block `abc`, the empty message, the 448-bit message whose
+    /// padding needs a second block, the 896-bit two-block message, and a
+    /// million `a`), plus the lengths either side of each padding boundary
+    /// against `sha256sum`'s answers for them (task R9, slice T0).
+    #[test]
+    fn the_sha256_is_the_nist_one() {
+        let vectors: [(&[u8], &str); 4] = [
+            (
+                b"abc",
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            ),
+            (
+                b"",
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            ),
+            (
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+                "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+            ),
+            (
+                b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu",
+                "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1",
+            ),
+        ];
+        for (message, digest) in vectors {
+            assert_eq!(sha256_hex(message), digest, "{message:?}");
+        }
+        assert_eq!(
+            sha256_hex(&vec![b'a'; 1_000_000]),
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
+        for (length, digest) in SHA256SUM_BOUNDARIES {
+            assert_eq!(
+                sha256_hex(&vec![b'a'; *length]),
+                *digest,
+                "{length} bytes of `a`"
+            );
+        }
+    }
+
+    /// `head -c N /dev/zero | tr '\0' a | sha256sum` for the lengths either
+    /// side of the padding boundaries (55/56 bytes: the length fits the last
+    /// block or needs another; 63/64/65: a block less one, a whole block, a
+    /// block and one; 119/120: the same boundary a block later), taken on
+    /// 2026-09-24 with GNU coreutils 8.32's `sha256sum` in Git Bash.
+    const SHA256SUM_BOUNDARIES: &[(usize, &str)] = &[
+        (
+            55,
+            "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318",
+        ),
+        (
+            56,
+            "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a",
+        ),
+        (
+            63,
+            "7d3e74a05d7db15bce4ad9ec0658ea98e3f06eeecf16b4c6fff2da457ddc2f34",
+        ),
+        (
+            64,
+            "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb",
+        ),
+        (
+            65,
+            "635361c48bb9eab14198e76ea8ab7f1a41685d6ad62aa9146d301d4f17eb0ae0",
+        ),
+        (
+            119,
+            "31eba51c313a5c08226adf18d4a359cfdfd8d2e816b13f4af952f7ea6584dcfb",
+        ),
+        (
+            120,
+            "2f3d335432c70b580af0e8e1b3674a7c020d683aa5f73aaaedfdc55af904c21c",
+        ),
+    ];
+
+    /// A scratch metadata store under TEMP, removed on drop.
+    struct ScratchStore(PathBuf);
+
+    impl Drop for ScratchStore {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Task R9, slice T0: a store that is wrong is refused at the pre-flight
+    /// naming each failure, all at once. A scratch store of three files whose
+    /// digests are NIST's (so the pinned values do not come from the hash
+    /// under test) is verified whole; then one file is deleted, one has a
+    /// byte flipped and the manifest's line for the third says another
+    /// digest, and the refusal names all three, the found and pinned
+    /// digests, the package to fetch by hand and the licence.
+    #[test]
+    fn a_host_whose_metadata_store_is_wrong_is_refused_by_name() {
+        let root = std::env::temp_dir().join(format!("xtask-r9t0-store-{}", std::process::id()));
+        let _scratch = ScratchStore(root.clone());
+        std::fs::create_dir_all(&root).unwrap();
+        let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let two_block = "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1";
+        let empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let pinned: Vec<Vec<String>> = [
+            ("One.winmd", abc, "Pkg.One 1.0.0"),
+            ("Two.winmd", two_block, "Pkg.Two 2.0.0"),
+            ("three.nupkg", empty, "Pkg.Three 3.0.0"),
+        ]
+        .iter()
+        .map(|(n, d, s)| vec![n.to_string(), d.to_string(), s.to_string()])
+        .collect();
+        std::fs::write(root.join("One.winmd"), b"abc").unwrap();
+        std::fs::write(
+            root.join("Two.winmd"),
+            b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+        )
+        .unwrap();
+        std::fs::write(root.join("three.nupkg"), b"").unwrap();
+        let manifest = format!("{abc} *One.winmd\n{two_block} *Two.winmd\n{empty} *three.nupkg\n");
+        std::fs::write(root.join(METADATA_MANIFEST), &manifest).unwrap();
+
+        // The control: the store as placed is verified, every file.
+        let check = check_metadata_store(&root, &pinned);
+        assert!(check.problems.is_empty(), "{:#?}", check.problems);
+        assert_eq!(check.verified, 3);
+
+        // The three injections, together.
+        std::fs::remove_file(root.join("One.winmd")).unwrap();
+        std::fs::write(
+            root.join("Two.winmd"),
+            b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopr",
+        )
+        .unwrap();
+        let wrong = "1".repeat(64);
+        std::fs::write(
+            root.join(METADATA_MANIFEST),
+            manifest.replace(
+                &format!("{empty} *three.nupkg"),
+                &format!("{wrong} *three.nupkg"),
+            ),
+        )
+        .unwrap();
+        let check = check_metadata_store(&root, &pinned);
+        assert_eq!(check.verified, 0, "{:#?}", check.problems);
+        assert_eq!(check.problems.len(), 3, "{:#?}", check.problems);
+        let flipped = sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopr");
+        let err = preflight(HostFacts {
+            metadata_problems: check.problems,
+            metadata_root: root.display().to_string(),
+            ..CAPABLE
+        })
+        .expect_err("a wrong metadata store must not pass the pre-flight");
+        assert!(
+            err.contains(&format!(
+                "the Windows metadata store {} is not the pinned one: 3 problem(s)",
+                root.display()
+            )),
+            "{err}"
+        );
+        assert!(
+            err.contains("One.winmd is missing from")
+                && err.contains("fetch Pkg.One 1.0.0 from nuget.org by hand"),
+            "{err}"
+        );
+        assert!(
+            err.contains(&format!(
+                "Two.winmd has SHA-256 {flipped}, pinned {two_block}; fetch Pkg.Two 2.0.0 from nuget.org by hand"
+            )),
+            "{err}"
+        );
+        assert!(
+            err.contains(&format!(
+                "SHA256SUMS says three.nupkg is {wrong}, pinned {empty}"
+            )),
+            "{err}"
+        );
+        assert!(err.contains("Windows SDK licence"), "{err}");
+        assert!(err.contains("never a script"), "{err}");
+        assert!(
+            err.contains("RDEX_REQUIRE_WIN32_METADATA_ORACLE=1"),
+            "{err}"
+        );
+
+        // A manifest line in neither `sha256sum` spelling is named by its
+        // number, and a manifest that is gone is named, not trusted absent.
+        std::fs::write(root.join(METADATA_MANIFEST), "not a manifest line\n").unwrap();
+        let check = check_metadata_store(&root, &pinned);
+        assert!(
+            check.problems.contains(
+                &"SHA256SUMS line 1 is not `<sha256> *<name>`: \"not a manifest line\"".to_string()
+            ),
+            "{:#?}",
+            check.problems
+        );
+        assert!(
+            check
+                .problems
+                .contains(&"SHA256SUMS has no line for three.nupkg".to_string()),
+            "{:#?}",
+            check.problems
+        );
+        std::fs::remove_file(root.join(METADATA_MANIFEST)).unwrap();
+        let check = check_metadata_store(&root, &pinned);
+        assert!(
+            check.problems[0].starts_with("SHA256SUMS in ")
+                && check.problems[0].contains("cannot be read"),
+            "{:#?}",
+            check.problems
+        );
+        assert_eq!(check.verified, 0);
+    }
+
+    /// Task R9, slice T0: the pre-flight's list is parsed out of
+    /// `rdex/tests/win32_metadata/mod.rs`, so a reshaped constant would make
+    /// it empty and the check vacuous. Held here: the four pinned files are
+    /// read with 64-hex digests and a package each, the default root is the
+    /// project's store, and an empty list is a problem, not a pass.
+    #[test]
+    fn the_metadata_store_list_is_read_from_its_file() {
+        let pinned = const_string_tuples(WIN32_METADATA_SOURCE, "PINNED", 3);
+        let names: Vec<&str> = pinned.iter().map(|entry| entry[0].as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "Windows.Win32.winmd",
+                "Windows.Wdk.winmd",
+                "w32md.nupkg",
+                "wdk.nupkg"
+            ]
+        );
+        for entry in &pinned {
+            assert!(
+                entry[1].len() == 64
+                    && entry[1]
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "{entry:?}"
+            );
+            assert!(entry[2].starts_with("Microsoft.Windows."), "{entry:?}");
+        }
+        assert_eq!(
+            const_str(WIN32_METADATA_SOURCE, "DEFAULT_ROOT").as_deref(),
+            Some("D:\\remu64-metadata")
+        );
+        assert!(const_string_tuples(WIN32_METADATA_SOURCE, "PINNED", 5).is_empty());
+        let check = check_metadata_store(Path::new("D:\\nowhere"), &[]);
+        assert_eq!(check.verified, 0);
+        assert!(
+            check.problems[0].contains("reads as no list"),
+            "{:?}",
+            check.problems
+        );
+    }
+
+    /// The metadata store's pass line is the design's words (§2c).
+    #[test]
+    fn the_metadata_store_pass_line_names_its_root() {
+        let line = metadata_store_pass_line(&HostFacts {
+            verified_metadata: 4,
+            metadata_root: "D:\\remu64-metadata".into(),
+            ..CAPABLE
+        });
+        assert_eq!(
+            line,
+            "metadata store: 4 file(s) verified by SHA-256 in D:\\remu64-metadata"
         );
     }
 
@@ -5953,9 +6529,16 @@ mod tests {
             verified_pdbs: 0,
             symbol_roots: Vec::new(),
             published_ref: false,
+            metadata_problems: vec!["wdk.nupkg is missing from D:\\nowhere".to_string()],
+            verified_metadata: 0,
+            metadata_root: "D:\\nowhere".to_string(),
         })
         .expect_err("nothing about this host can run the oracle");
         assert!(err.contains("the symbol store lacks"), "{err}");
+        assert!(
+            err.contains("the Windows metadata store D:\\nowhere is not the pinned one"),
+            "{err}"
+        );
         assert!(err.contains("whose PDB key could not be read"), "{err}");
         assert!(err.contains("not Windows"), "{err}");
         assert!(err.contains("not x86-64"), "{err}");
