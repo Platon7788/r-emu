@@ -265,6 +265,21 @@ const X86_COVERAGE_RATCHETS: &[(&str, usize)] = &[
 /// precision they print is 97.5% (kernelbase), 93.9% (kernel32), 99.8%
 /// (combase), 65.4% (ucrtbase) and 97.8% (user32).
 ///
+/// ucrtbase's 493 false candidates, classified from a look at all of them
+/// (fix round 1, 2026-09-24): 487 lie **inside** a PDB function and are the
+/// normal-path `call` MSVC x86 makes into a `__finally` block of that same
+/// function — the termination handler run as a local subroutine. 390 of
+/// them are the eight bytes `mov cl, bl; call <unlock>; ret`, 375 of those
+/// in the CRT's `__crt_seh_guarded_call` and `wrapped_invoke` lock guards;
+/// the block's own entry, where it reloads its locals from the frame, is a
+/// few bytes earlier, which is why the call target is named by no table
+/// (checked: 9 of the 493 addresses appear anywhere in the file as a
+/// pointer).
+/// The other 6 follow a PDB function with no end (`__rtfortnhinf` 3,
+/// `__rtforexpinf`, `__fFATN2`, `__ctrandisp2`: the x87 math helpers), so
+/// the reference cannot place them. A code-shape rule could drop the
+/// first class; none is written, and the cap holds it where it is.
+///
 /// measured: SysWOW64 ntdll.dll on 2026-09-22 by cargo test -p rdex --test function_map_host_oracle -- --nocapture
 /// measured: the other five on 2026-09-24 by RDEX_REQUIRE_FUNCTION_MAP_ORACLE=1 cargo test -p rdex --test function_map_host_oracle -- --nocapture (ntdll unchanged, 774 and 72)
 #[allow(dead_code)]

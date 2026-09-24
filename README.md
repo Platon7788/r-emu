@@ -325,11 +325,14 @@ legs of `rdex/tests/pe_provenance_host_oracle.rs`, both named by `preflight` wit
 It also needs a **local symbol store** holding the Microsoft public PDBs the PDB legs of three
 `rdex` oracles compare against (`function_map_host_oracle.rs`, `pe_seh_host_oracle.rs`,
 `pointer_tables_host_oracle.rs`): `RDEX_SYMBOL_STORE` (`;`-separated roots), else
-`D:\remu64-symbols` then `C:\Symbols`, in `symstore` layout. The list of PDBs is `GATE_PDBS` in
-`rdex/tests/symbol_store/mod.rs`, which also gives the `symchk` line that fetches them from the
-Microsoft public symbol server (about 260 MB for this host's builds). `preflight` names every one
-no root holds; a leg that still compares fewer modules than its floor fails by name under its
-`RDEX_REQUIRE_*` variable rather than reading zero. `git push --no-verify` bypasses it on purpose; skipping it *by
+`D:\remu64-symbols` then `C:\Symbols`, in `symstore` layout. The list is `GATE_IMAGES` in
+`rdex/tests/symbol_store/mod.rs` — the images, not the PDB names, because `System32` and `SysWOW64`
+`combase.dll` both name `combase.pdb` with different keys — and that file gives the `symchk` loop
+that rebuilds the store from the Microsoft public symbol server (about 260 MB for this host's
+builds; again after every Windows update, which changes every key). `preflight` reads each image's
+`RSDS` record and names every image whose exact PDB key no root holds, with the command that
+fetches it; its pass line names the roots it verified. A leg that still compares fewer modules than
+its floor fails by name under its `RDEX_REQUIRE_*` variable rather than reading zero. `git push --no-verify` bypasses it on purpose; skipping it *by
 accident* is what it exists to prevent.
 
 - **Toolchain is `stable`** (`rust-toolchain.toml`, which records why the exact pin was
