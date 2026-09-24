@@ -4,8 +4,9 @@
 //! # The reference
 //!
 //! On every sample DLL for which this host has a PDB in its local symbol
-//! store (`RDEX_SYMBOL_STORE`, else `C:\Symbols`, laid out as `symstore`
-//! does, the GUID and age checked), the map is built **with the PDB
+//! store (`RDEX_SYMBOL_STORE`, else `D:\remu64-symbols` then `C:\Symbols`,
+//! laid out as `symstore` does, the GUID and age checked; `symbol_store`
+//! says where each root came from and how to fetch it again), the map is built **with the PDB
 //! withheld** — [`FunctionMap::of`] over the file, type recovery with no
 //! symbols — and then the PDB is read and the two compared. The PDB is the
 //! reference the way the host loader is the reference elsewhere: it is not
@@ -73,6 +74,8 @@
 
 #[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
 mod cxx_fixture;
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
+mod symbol_store;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -531,6 +534,22 @@ const NAMES_PRIMARY_AGREE_FLOOR: usize = 8779;
 #[allow(dead_code)]
 const NAMES_ANY_AGREE_FLOOR: usize = 9067;
 
+/// The fewest `SysWOW64` modules the strict run must compare with a PDB:
+/// all of them (task HOS). Before it the leg's only floor was "at least
+/// one", and on a store holding `wntdll.pdb` alone it compared one module of
+/// six, read zero for the rest and stayed green — which is how the store
+/// task 11b fetched into a scratch directory could be deleted without
+/// anything noticing.
+#[allow(dead_code)]
+const X86_MIN_COMPARED: usize = WOW64_MODULES.len();
+
+/// SysWOW64 images with `__ehhandler$` thunks by their bytes and **no** PDB
+/// to judge them against: a zero-cap on what [`FALSE_START_EH_THUNK`] and
+/// [`EH_THUNK_HANDLERS_CAP`] could not measure (task HOS; PAD's deferred
+/// item). The floor on what was measured is [`X86_MIN_COMPARED`].
+#[allow(dead_code)]
+const EH_THUNK_UNMEASURED_CAP: usize = 0;
+
 /// The fewest x64 reference modules the strict run must compare: all of
 /// them (fix round 1, M5 — with fewer, the absolute caps pass on a host
 /// whose store lacks PDBs).
@@ -552,56 +571,10 @@ mod oracle {
     use rdex::{FunctionMap, chain_parent, read_pe_exception_directory};
 
     /// The PDB `image`'s `RSDS` record names, in the local symbol store —
-    /// only one whose GUID and age are the image's.
+    /// only one whose GUID and age are the image's. The roots, their
+    /// defaults and the layout are `symbol_store`'s (task HOS).
     pub(super) fn store_pdb(image: &PeImage) -> Result<PathBuf, String> {
-        use rdex::pe_debug::{DebugPayload, read_pe_debug_directory};
-        let entries = read_pe_debug_directory(image).map_err(|e| format!("{e:#}"))?;
-        let info = entries
-            .iter()
-            .find_map(|e| match &e.payload {
-                DebugPayload::CodeView(info) => Some(info.clone()),
-                _ => None,
-            })
-            .ok_or("the image has no RSDS record")?;
-        let name = info
-            .filename
-            .rsplit(['\\', '/'])
-            .next()
-            .filter(|n| !n.is_empty())
-            .ok_or("the RSDS record names no file")?
-            .to_string();
-        let g = info.guid;
-        let word = |at: usize| u32::from_le_bytes([g[at], g[at + 1], g[at + 2], g[at + 3]]);
-        let half = |at: usize| u16::from_le_bytes([g[at], g[at + 1]]);
-        let key = format!(
-            "{:08X}{:04X}{:04X}{}{:X}",
-            word(0),
-            half(4),
-            half(6),
-            g[8..]
-                .iter()
-                .map(|b| format!("{b:02X}"))
-                .collect::<String>(),
-            info.age
-        );
-        // `RDEX_SYMBOL_STORE` may name several roots, `;`-separated (wave 6
-        // task 11b: held-out PDBs fetched into a scratch store are measured
-        // without touching the host's own).
-        let roots: Vec<PathBuf> = std::env::var("RDEX_SYMBOL_STORE")
-            .map(|value| {
-                value
-                    .split(';')
-                    .map(str::trim)
-                    .filter(|root| !root.is_empty())
-                    .map(PathBuf::from)
-                    .collect()
-            })
-            .unwrap_or_else(|_| vec![PathBuf::from("C:\\Symbols")]);
-        roots
-            .iter()
-            .map(|root| root.join(&name).join(&key).join(&name))
-            .find(|path| path.is_file())
-            .ok_or_else(|| format!("{name} ({key}) is not in the symbol store {roots:?}"))
+        crate::symbol_store::store_pdb(image)
     }
 
     /// What a PDB says about functions: publics (with their code/function
@@ -1669,6 +1642,22 @@ mod oracle {
         None
     }
 
+    /// How many of the map's SafeSEH starts are `__ehhandler$` thunks by
+    /// their bytes alone ([`eh_handler_thunk_target`]) — the members of
+    /// [`FALSE_START_EH_THUNK`] before a PDB says which of them it flags a
+    /// function. Task HOS: what an image with no PDB leaves unmeasured.
+    pub(super) fn eh_thunks_by_bytes(image: &PeImage, map: &FunctionMap) -> usize {
+        map.functions()
+            .iter()
+            .filter(|f| {
+                f.evidence
+                    .iter()
+                    .any(|e| matches!(e, Evidence::Seed(EntryKind::SeHandler)))
+                    && eh_handler_thunk_target(image, f.start).is_some()
+            })
+            .count()
+    }
+
     /// [`EH_THUNK_HANDLERS_CAP`] on one image's measure: `None` when its
     /// `__ehhandler$` thunks jump to at most that many distinct handlers, or
     /// the red line naming every handler they jump to.
@@ -2113,9 +2102,15 @@ fn the_x86_map_is_measured_against_the_pdb_and_states_no_extent() {
     // `(module, its floor, what it measured)`, per module: see
     // `X86_COVERAGE_RATCHETS`.
     let mut coverage: Vec<(String, usize, usize)> = Vec::new();
+    // Task HOS: every module the leg could not compare, and every one of
+    // those with `__ehhandler$` thunks the PDB would have judged.
+    let mut not_compared: Vec<String> = Vec::new();
+    let mut eh_unmeasured: Vec<String> = Vec::new();
+    let mut eh_thunks_measured = 0usize;
     for path in WOW64_MODULES {
         let Ok(bytes) = std::fs::read(path) else {
             eprintln!("not compared: {path} is not on this host");
+            not_compared.push(format!("{path} (not on this host)"));
             continue;
         };
         let image = rdex::PeImage::load(&bytes).unwrap();
@@ -2142,11 +2137,20 @@ fn the_x86_map_is_measured_against_the_pdb_and_states_no_extent() {
         let pdb_path = match store_pdb(&image) {
             Ok(pdb) => pdb,
             Err(why) => {
+                // Task HOS: the class the PDB would judge, read from the
+                // bytes alone, so what went unmeasured is counted, not
+                // guessed.
+                let thunks = eh_thunks_by_bytes(&image, &map);
                 eprintln!(
-                    "{path}: {} functions, none with an extent, {} unproven candidates; not compared: {why}",
+                    "{path}: {} functions, none with an extent, {} unproven candidates, {} __ehhandler$ thunks by their bytes; not compared: {why}",
                     map.functions().len(),
-                    map.candidates().len()
+                    map.candidates().len(),
+                    thunks
                 );
+                not_compared.push(format!("{path} ({why})"));
+                if thunks > 0 {
+                    eh_unmeasured.push(format!("{path}: {thunks} thunks"));
+                }
                 continue;
             }
         };
@@ -2188,6 +2192,16 @@ fn the_x86_map_is_measured_against_the_pdb_and_states_no_extent() {
         }
         candidate_red.extend(discovery_red(&m, Some(BROAD_RELOCATED_MISSED_CAP)));
         candidate_red.extend(eh_thunk_handler_red(&format!("wow64 {label}"), &m));
+        let eh_thunks = m
+            .false_starts
+            .get(FALSE_START_EH_THUNK)
+            .map_or(0, |(count, _)| *count);
+        eh_thunks_measured += eh_thunks;
+        eprintln!(
+            "wow64 {label}: {eh_thunks} __ehhandler$ thunks against the PDB, jumping to {} distinct handler(s) {:#x?} (EH_THUNK_HANDLERS_CAP {EH_THUNK_HANDLERS_CAP})",
+            m.eh_thunk_handlers.len(),
+            m.eh_thunk_handlers
+        );
         compared += 1;
         pdb_functions += m.pdb_functions;
         at_start += m.at_start;
@@ -2226,10 +2240,36 @@ fn the_x86_map_is_measured_against_the_pdb_and_states_no_extent() {
             m.missed_reader_bug.len()
         );
     }
+    // Task HOS: a leg that compared fewer modules than its floor for want of
+    // PDBs has not measured what its ratchets claim; under the strict
+    // variable that is a failure naming every module it did not compare.
+    // Until this floor the leg read zero for five of its six modules on the
+    // gate's store and stayed green.
+    if compared < X86_MIN_COMPARED {
+        skip(&format!(
+            "the x86 leg compared {compared} of the {} SysWOW64 modules with a PDB (X86_MIN_COMPARED is {X86_MIN_COMPARED}); not compared: {}",
+            WOW64_MODULES.len(),
+            not_compared.join("; ")
+        ));
+    }
+    // Task HOS: the zero-cap on what the `__ehhandler$` class could not
+    // measure — an image with thunks and no PDB is an image
+    // `EH_THUNK_HANDLERS_CAP` was not held on.
+    if eh_unmeasured.len() > EH_THUNK_UNMEASURED_CAP {
+        skip(&format!(
+            "{} SysWOW64 image(s) have __ehhandler$ thunks and no PDB to judge them, above EH_THUNK_UNMEASURED_CAP ({EH_THUNK_UNMEASURED_CAP}): {}",
+            eh_unmeasured.len(),
+            eh_unmeasured.join("; ")
+        ));
+    }
     if compared == 0 {
-        skip("no SysWOW64 reference module has its PDB in the symbol store");
         return;
     }
+    eprintln!(
+        "x86: {compared} of {} modules compared with a PDB (floor {X86_MIN_COMPARED}); __ehhandler$ thunks measured {eh_thunks_measured}, on images with no PDB {}",
+        WOW64_MODULES.len(),
+        eh_unmeasured.len()
+    );
     let per_mille = 1000 * at_start / pdb_functions.max(1);
     eprintln!(
         "x86 TOTAL over {compared} DLLs: PDB {pdb_functions} functions, {at_start} at the right start ({per_mille} per mille) from SafeSEH, Guard CF, exports and the header alone; unexplained false starts {unexplained}"
@@ -2250,6 +2290,39 @@ fn the_x86_map_is_measured_against_the_pdb_and_states_no_extent() {
         "x86: {unexplained} false starts are unexplained"
     );
     assert!(candidate_red.is_empty(), "{}", candidate_red.join("\n"));
+}
+
+/// Task HOS: every module a leg of this file compares names, in its `RSDS`
+/// record, a PDB that `symbol_store::GATE_PDBS` lists — the list `cargo
+/// xtask gate`'s pre-flight reads to name a missing store before any step
+/// runs. A module added to a leg without its PDB in that list would be
+/// found missing twenty minutes in instead of at `[1/6]`.
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
+#[test]
+fn every_pdb_a_leg_needs_is_one_the_preflight_names() {
+    if !host_can_run_the_oracle() {
+        return;
+    }
+    let mut unlisted = Vec::new();
+    for path in REFERENCE_MODULES
+        .iter()
+        .chain(WOW64_MODULES)
+        .chain(HELD_OUT_MODULES)
+    {
+        let Ok(bytes) = std::fs::read(path) else {
+            skip(&format!("{path} is not on this host"));
+            continue;
+        };
+        let image = rdex::PeImage::load(&bytes).unwrap();
+        let (name, _) = symbol_store::pdb_key(&image).unwrap();
+        if !symbol_store::GATE_PDBS.contains(&name.as_str()) {
+            unlisted.push(format!("{path} names {name}"));
+        }
+    }
+    assert!(
+        unlisted.is_empty(),
+        "these PDBs are compared by a leg and missing from symbol_store::GATE_PDBS, so the gate's pre-flight does not check them: {unlisted:?}"
+    );
 }
 
 // ===========================================================================

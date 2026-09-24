@@ -2394,7 +2394,7 @@ fn run_mutants(args: &[String]) -> ExitCode {
 }
 
 /// What the host can offer the differential oracle.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct HostFacts {
     /// The oracle allocates and marks its stub executable through the Win32
     /// API; the whole module is `cfg(windows)`.
@@ -2434,6 +2434,17 @@ struct HostFacts {
     /// requirement outside cargo, MSVC and the SDK, named with its install
     /// line like `cargo-semver-checks` above.
     pefile: bool,
+    /// The PDBs of `GATE_PDBS` in `rdex/tests/symbol_store/mod.rs` that no
+    /// root of the local symbol store holds (task HOS). The strict PDB legs
+    /// of three rdex oracles compare against them, and under their
+    /// `RDEX_REQUIRE_*` variables a missing one is a failure by name at step
+    /// 5 — or, before task HOS, a leg that read zero and stayed green. Only
+    /// the name's directory is looked for here; the GUID and age are the
+    /// legs' to check.
+    missing_pdbs: Vec<String>,
+    /// The roots `missing_pdbs` was looked for in: `RDEX_SYMBOL_STORE`'s,
+    /// else the `DEFAULT_ROOTS` of the same file.
+    symbol_roots: Vec<String>,
 }
 
 impl HostFacts {
@@ -2449,8 +2460,63 @@ impl HostFacts {
             mode32: cfg!(windows) && cfg!(target_arch = "x86_64"),
             semver_checks: semver_checks_version().is_some(),
             pefile: pefile_version().is_some(),
+            missing_pdbs: missing_gate_pdbs(&symbol_store_roots()),
+            symbol_roots: symbol_store_roots(),
         }
     }
+}
+
+/// The file that says which PDBs the strict legs compare and where the store
+/// is looked for (task HOS). Compiled in, so the pre-flight and the legs read
+/// one list.
+const SYMBOL_STORE_SOURCE: &str = include_str!("../../rdex/tests/symbol_store/mod.rs");
+
+/// The string literals of `pub const {name}: &[&str] = &[ ... ];` in
+/// `source`, one per line, with `\\` read as `\`. Empty when the constant is
+/// not there — which `the_symbol_store_lists_are_read_from_their_file`
+/// refuses.
+fn const_string_list(source: &str, name: &str) -> Vec<String> {
+    let header = format!("pub const {name}: &[&str] = &[");
+    let Some(start) = source.find(&header) else {
+        return Vec::new();
+    };
+    let body = &source[start + header.len()..];
+    let body = &body[..body.find("];").unwrap_or(body.len())];
+    body.split('"')
+        .skip(1)
+        .step_by(2)
+        .map(|literal| literal.replace("\\\\", "\\"))
+        .collect()
+}
+
+/// `RDEX_SYMBOL_STORE`'s `;`-separated roots when it is set, else the
+/// `DEFAULT_ROOTS` of `rdex/tests/symbol_store/mod.rs` — the rule the legs
+/// use.
+fn symbol_store_roots() -> Vec<String> {
+    match std::env::var("RDEX_SYMBOL_STORE") {
+        Ok(value) => value
+            .split(';')
+            .map(str::trim)
+            .filter(|root| !root.is_empty())
+            .map(str::to_string)
+            .collect(),
+        Err(_) => const_string_list(SYMBOL_STORE_SOURCE, "DEFAULT_ROOTS"),
+    }
+}
+
+/// The `GATE_PDBS` no root holds: a PDB is held when some root has
+/// `name\<key>\name` for some key.
+fn missing_gate_pdbs(roots: &[String]) -> Vec<String> {
+    let held = |pdb: &str| {
+        roots.iter().any(|root| {
+            std::fs::read_dir(Path::new(root).join(pdb))
+                .is_ok_and(|keys| keys.flatten().any(|key| key.path().join(pdb).is_file()))
+        })
+    };
+    const_string_list(SYMBOL_STORE_SOURCE, "GATE_PDBS")
+        .into_iter()
+        .filter(|pdb| !held(pdb))
+        .collect()
 }
 
 /// `pefile.__version__` through the first Python that imports it —
@@ -2556,6 +2622,15 @@ fn preflight(facts: HostFacts) -> Result<(), String> {
         missing.push(
             "  - no pefile: the imphash and Rich-header legs of rdex/tests/pe_provenance_host_oracle.rs compare rdex with pefile, the reference implementation of the VirusTotal conventions, and RDEX_REQUIRE_PE_PROVENANCE_ORACLE=1 makes their skip a failure at step 5. Install it with `pip install pefile==2024.8.26` (the version the comparisons were measured against, 2026-09-19); this leg does not skip under the gate",
         );
+    }
+    let symbol_line = format!(
+        "  - the symbol store lacks {} PDB(s) the strict PDB legs compare: {}. Roots searched: {} (RDEX_SYMBOL_STORE, `;`-separated, else DEFAULT_ROOTS in rdex/tests/symbol_store/mod.rs). Fetch each from the Microsoft public symbol server with `symchk <the image> /s srv*D:\\remu64-symbols*https://msdl.microsoft.com/download/symbols`; that file names the images. Under the RDEX_REQUIRE_* variables these legs fail by name at step 5; they do not skip",
+        facts.missing_pdbs.len(),
+        facts.missing_pdbs.join(", "),
+        facts.symbol_roots.join("; ")
+    );
+    if !facts.missing_pdbs.is_empty() {
+        missing.push(&symbol_line);
     }
     if missing.is_empty() {
         return Ok(());
@@ -4391,11 +4466,48 @@ mod tests {
         mode32: true,
         semver_checks: true,
         pefile: true,
+        missing_pdbs: Vec::new(),
+        symbol_roots: Vec::new(),
     };
 
     #[test]
     fn a_capable_host_passes_preflight() {
         assert!(preflight(CAPABLE).is_ok());
+    }
+
+    /// Task HOS: a host whose symbol store lacks a PDB a strict leg compares
+    /// is refused at the pre-flight, naming the PDB, the roots it looked in
+    /// and the fetch line — never a leg that reads zero, and never a red
+    /// twenty minutes later without the list.
+    #[test]
+    fn a_host_whose_symbol_store_lacks_a_pdb_is_refused_by_name() {
+        let err = preflight(HostFacts {
+            missing_pdbs: vec!["wkernelbase.pdb".to_string(), "wuser32.pdb".to_string()],
+            symbol_roots: vec!["D:\\empty".to_string()],
+            ..CAPABLE
+        })
+        .expect_err("a store missing a gate PDB must not pass the pre-flight");
+        assert!(err.contains("lacks 2 PDB(s)"), "{err}");
+        assert!(err.contains("wkernelbase.pdb, wuser32.pdb"), "{err}");
+        assert!(err.contains("Roots searched: D:\\empty"), "{err}");
+        assert!(err.contains("msdl.microsoft.com"), "{err}");
+        assert!(err.contains("do not skip"), "{err}");
+    }
+
+    /// Task HOS: the pre-flight's lists are parsed out of
+    /// `rdex/tests/symbol_store/mod.rs`, so a reshaped constant would make
+    /// them empty and the check vacuous — an instrument that cannot fail.
+    /// Held here: both lists are read, the defaults name the project's store
+    /// on `D:`, and every entry is a `.pdb` name.
+    #[test]
+    fn the_symbol_store_lists_are_read_from_their_file() {
+        let roots = const_string_list(SYMBOL_STORE_SOURCE, "DEFAULT_ROOTS");
+        assert_eq!(roots, vec!["D:\\remu64-symbols", "C:\\Symbols"]);
+        let pdbs = const_string_list(SYMBOL_STORE_SOURCE, "GATE_PDBS");
+        assert!(pdbs.len() >= 20, "{pdbs:?}");
+        assert!(pdbs.iter().all(|p| p.ends_with(".pdb")), "{pdbs:?}");
+        assert!(pdbs.contains(&"wkernelbase.pdb".to_string()), "{pdbs:?}");
+        assert!(missing_gate_pdbs(&[]).len() == pdbs.len());
     }
 
     #[test]
@@ -4498,8 +4610,11 @@ mod tests {
             mode32: false,
             semver_checks: false,
             pefile: false,
+            missing_pdbs: vec!["wntdll.pdb".to_string()],
+            symbol_roots: Vec::new(),
         })
         .expect_err("nothing about this host can run the oracle");
+        assert!(err.contains("the symbol store lacks"), "{err}");
         assert!(err.contains("not Windows"), "{err}");
         assert!(err.contains("not x86-64"), "{err}");
         assert!(err.contains("no AVX"), "{err}");

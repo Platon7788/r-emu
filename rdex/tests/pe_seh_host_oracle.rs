@@ -52,6 +52,8 @@
 //! two SEH oracles, as `RDEX_REQUIRE_APISET_ORACLE` is one for its two files.
 
 mod cxx_fixture;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod symbol_store;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -259,54 +261,11 @@ mod oracle {
     }
 
     /// The PDB `image`'s `RSDS` record names, in the local symbol store
-    /// (`RDEX_SYMBOL_STORE`, `;`-separated roots, else `C:\Symbols`) — only
-    /// one whose GUID and age are the image's.
+    /// (`RDEX_SYMBOL_STORE`, `;`-separated roots, else `D:\remu64-symbols`
+    /// then `C:\Symbols`: `symbol_store`, task HOS) — only one whose GUID
+    /// and age are the image's.
     pub(super) fn store_pdb(image: &PeImage) -> Result<PathBuf, String> {
-        use rdex::pe_debug::{DebugPayload, read_pe_debug_directory};
-        let entries = read_pe_debug_directory(image).map_err(|e| format!("{e:#}"))?;
-        let info = entries
-            .iter()
-            .find_map(|e| match &e.payload {
-                DebugPayload::CodeView(info) => Some(info.clone()),
-                _ => None,
-            })
-            .ok_or("the image has no RSDS record")?;
-        let name = info
-            .filename
-            .rsplit(['\\', '/'])
-            .next()
-            .filter(|n| !n.is_empty())
-            .ok_or("the RSDS record names no file")?
-            .to_string();
-        let g = info.guid;
-        let word = |at: usize| u32::from_le_bytes([g[at], g[at + 1], g[at + 2], g[at + 3]]);
-        let half = |at: usize| u16::from_le_bytes([g[at], g[at + 1]]);
-        let key = format!(
-            "{:08X}{:04X}{:04X}{}{:X}",
-            word(0),
-            half(4),
-            half(6),
-            g[8..]
-                .iter()
-                .map(|b| format!("{b:02X}"))
-                .collect::<String>(),
-            info.age
-        );
-        let roots: Vec<PathBuf> = std::env::var("RDEX_SYMBOL_STORE")
-            .map(|value| {
-                value
-                    .split(';')
-                    .map(str::trim)
-                    .filter(|root| !root.is_empty())
-                    .map(PathBuf::from)
-                    .collect()
-            })
-            .unwrap_or_else(|_| vec![PathBuf::from("C:\\Symbols")]);
-        roots
-            .iter()
-            .map(|root| root.join(&name).join(&key).join(&name))
-            .find(|path| path.is_file())
-            .ok_or_else(|| format!("{name} ({key}) is not in the symbol store {roots:?}"))
+        crate::symbol_store::store_pdb(image)
     }
 
     /// A copy of `image_path` with `pdb` beside it under the test's scratch

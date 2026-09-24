@@ -51,6 +51,8 @@
 //! naming this variable; `cargo xtask gate` sets it.
 
 mod cxx_fixture;
+#[cfg(feature = "pdb-symbols")]
+mod symbol_store;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -1159,48 +1161,15 @@ fn every_known_interface_is_what_the_sdk_declares() {
 }
 
 /// The PDB `image`'s `RSDS` record names, in the local symbol store
-/// (`RDEX_SYMBOL_STORE`, else `C:\Symbols`, laid out as `symstore` does:
-/// `name.pdb\<GUID><age>\name.pdb`) — only a PDB whose GUID and age are
-/// the image's, so a stale one is never compared.
+/// (`RDEX_SYMBOL_STORE`, `;`-separated roots, else `D:\remu64-symbols` then
+/// `C:\Symbols`, laid out as `symstore` does: `name.pdb\<GUID><age>\name.pdb`)
+/// — only a PDB whose GUID and age are the image's, so a stale one is never
+/// compared. Task HOS: the roots are `symbol_store`'s, shared with the other
+/// two oracles that read the store; until then this file alone read one root
+/// and no `;` list.
 #[cfg(feature = "pdb-symbols")]
 fn store_pdb(image: &PeImage) -> Result<PathBuf, String> {
-    use rdex::pe_debug::{DebugPayload, read_pe_debug_directory};
-    let entries = read_pe_debug_directory(image).map_err(|e| format!("{e:#}"))?;
-    let info = entries
-        .iter()
-        .find_map(|e| match &e.payload {
-            DebugPayload::CodeView(info) => Some(info.clone()),
-            _ => None,
-        })
-        .ok_or("the image has no RSDS record")?;
-    let name = info
-        .filename
-        .rsplit(['\\', '/'])
-        .next()
-        .filter(|n| !n.is_empty())
-        .ok_or("the RSDS record names no file")?
-        .to_string();
-    let g = info.guid;
-    let key = format!(
-        "{:08X}{:04X}{:04X}{}{:X}",
-        u32::from_le_bytes(g[0..4].try_into().unwrap()),
-        u16::from_le_bytes(g[4..6].try_into().unwrap()),
-        u16::from_le_bytes(g[6..8].try_into().unwrap()),
-        g[8..]
-            .iter()
-            .map(|b| format!("{b:02X}"))
-            .collect::<String>(),
-        info.age
-    );
-    let root = std::env::var_os("RDEX_SYMBOL_STORE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("C:\\Symbols"));
-    let path = root.join(&name).join(&key).join(&name);
-    if path.is_file() {
-        Ok(path)
-    } else {
-        Err(format!("{} is not in the symbol store", path.display()))
-    }
+    symbol_store::store_pdb(image)
 }
 
 /// Whether a PDB name is exactly a `QueryInterface` method: the mangled
@@ -1304,9 +1273,12 @@ fn com_vtables_are_what_the_pdb_says_they_are() {
         return;
     }
     let mut compared = 0;
+    // Task HOS: every DLL not compared, named in the strict failure.
+    let mut not_compared: Vec<String> = Vec::new();
     for (path, floor) in COM_RECALL_FLOORS {
         let Ok(bytes) = std::fs::read(path) else {
             eprintln!("skipping {path}: not on this host");
+            not_compared.push(format!("{path} (not on this host)"));
             continue;
         };
         let image = PeImage::load(&bytes).unwrap();
@@ -1314,6 +1286,7 @@ fn com_vtables_are_what_the_pdb_says_they_are() {
             Ok(pdb) => pdb,
             Err(why) => {
                 eprintln!("skipping {path}: {why}");
+                not_compared.push(format!("{path} ({why})"));
                 continue;
             }
         };
@@ -1504,8 +1477,15 @@ fn com_vtables_are_what_the_pdb_says_they_are() {
         );
         compared += 1;
     }
-    if compared == 0 {
-        skip("no COM reference DLL has its PDB in the symbol store");
+    // Task HOS: the floor is every DLL, as the recall leg's is. With "at
+    // least one" a store missing all but one PDB passed the strict run with
+    // the other floors unread.
+    if compared < COM_RECALL_FLOORS.len() {
+        skip(&format!(
+            "the COM leg compared {compared} of {} DLLs with a PDB; not compared: {}",
+            COM_RECALL_FLOORS.len(),
+            not_compared.join("; ")
+        ));
     }
 }
 
@@ -1647,6 +1627,7 @@ fn every_pdb_checked_jump_table_is_still_found() {
     }
     let mut total = 0;
     let mut compared = 0;
+    let mut not_compared: Vec<String> = Vec::new();
     for (path, floor) in RECALL_FLOORS {
         let Ok(bytes) = std::fs::read(path) else {
             skip(&format!("{path} is not on this host"));
@@ -1657,6 +1638,7 @@ fn every_pdb_checked_jump_table_is_still_found() {
             Ok(pdb) => pdb,
             Err(why) => {
                 eprintln!("skipping {path}: {why}");
+                not_compared.push(format!("{path} ({why})"));
                 continue;
             }
         };
@@ -1710,9 +1692,40 @@ fn every_pdb_checked_jump_table_is_still_found() {
         compared += 1;
     }
     if compared < RECALL_FLOORS.len() {
-        skip("a recall DLL has no matching PDB in the symbol store");
+        skip(&format!(
+            "the recall leg compared {compared} of {} DLLs with a PDB; not compared: {}",
+            RECALL_FLOORS.len(),
+            not_compared.join("; ")
+        ));
     }
     eprintln!("recall: {total} PDB-checked dispatch sites");
+}
+
+/// Task HOS: every DLL the COM and recall legs compare names, in its `RSDS`
+/// record, a PDB that `symbol_store::GATE_PDBS` lists — the list the gate's
+/// pre-flight checks the store for.
+#[cfg(feature = "pdb-symbols")]
+#[test]
+fn every_pdb_the_pdb_legs_need_is_one_the_preflight_names() {
+    if !host_can_run_the_oracle() {
+        return;
+    }
+    let mut unlisted = Vec::new();
+    for (path, _) in COM_RECALL_FLOORS.iter().chain(RECALL_FLOORS) {
+        let Ok(bytes) = std::fs::read(path) else {
+            skip(&format!("{path} is not on this host"));
+            continue;
+        };
+        let image = PeImage::load(&bytes).unwrap();
+        let (name, _) = symbol_store::pdb_key(&image).unwrap();
+        if !symbol_store::GATE_PDBS.contains(&name.as_str()) {
+            unlisted.push(format!("{path} names {name}"));
+        }
+    }
+    assert!(
+        unlisted.is_empty(),
+        "these PDBs are compared by a leg and missing from symbol_store::GATE_PDBS, so the gate's pre-flight does not check them: {unlisted:?}"
+    );
 }
 
 // ===========================================================================
