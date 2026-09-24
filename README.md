@@ -321,7 +321,15 @@ print a total and a split here, and both were a wave out of date), then `api` â€
 green run cannot mean a skipped oracle; the gate refuses to start on a host that cannot execute
 the differential oracle at all â€” or that lacks a tool a step needs: `cargo-semver-checks` for the
 api step, and Python with `pefile` (`pip install pefile==2024.8.26`) for the imphash and Rich-header
-legs of `rdex/tests/pe_provenance_host_oracle.rs`, both named by `preflight` with their install line. `git push --no-verify` bypasses it on purpose; skipping it *by
+legs of `rdex/tests/pe_provenance_host_oracle.rs`, both named by `preflight` with their install line.
+It also needs a **local symbol store** holding the Microsoft public PDBs the PDB legs of three
+`rdex` oracles compare against (`function_map_host_oracle.rs`, `pe_seh_host_oracle.rs`,
+`pointer_tables_host_oracle.rs`): `RDEX_SYMBOL_STORE` (`;`-separated roots), else
+`D:\remu64-symbols` then `C:\Symbols`, in `symstore` layout. The list of PDBs is `GATE_PDBS` in
+`rdex/tests/symbol_store/mod.rs`, which also gives the `symchk` line that fetches them from the
+Microsoft public symbol server (about 260 MB for this host's builds). `preflight` names every one
+no root holds; a leg that still compares fewer modules than its floor fails by name under its
+`RDEX_REQUIRE_*` variable rather than reading zero. `git push --no-verify` bypasses it on purpose; skipping it *by
 accident* is what it exists to prevent.
 
 - **Toolchain is `stable`** (`rust-toolchain.toml`, which records why the exact pin was
