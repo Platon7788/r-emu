@@ -1453,13 +1453,13 @@ module that defines it, so `rdex::facts::PeImage` *is*
 drift. The old paths stay; move your imports at your own pace. The facade
 compiles in the shape you build (`default-features = false`).
 
-**`rdex::facts::FACTS_VERSION: u32`, now `8`. It tracks membership plus
+**`rdex::facts::FACTS_VERSION: u32`, now `9`. It tracks membership plus
 every declared break,** and nothing else. It goes up by one when an item is
 added to or removed from the facade, **and** whenever a declared break moves
 `rdex/semver-baseline.rev` (§5), whether the break re-types a facade item or
 something elsewhere in rdex or remu64. An additive change outside the facade
 leaves it alone. To hear about each of those changes at one line of your
-build: `const _: () = assert!(rdex::facts::FACTS_VERSION == 8);`, taken
+build: `const _: () = assert!(rdex::facts::FACTS_VERSION == 9);`, taken
 from a published commit (below: at or behind `refs/facts/published` or
 `origin/main`).
 `rdex/facts.recorded` says what each version changed: a block
@@ -1469,8 +1469,8 @@ line per item: `+ <path>` added, `- <path>` removed, `~ <path>` kept but
 changed by the block's break. A breaking block that lists no path is a break
 outside the facade that you may still want to read about.
 
-**Version 8, 108 items** — version 1's 76, the thirteen version 2 added (version
-3 changed one of them) in the last row, and the four version 4 added (R1) in the seeds row; versions 5 and 6 moved the baseline and changed no item; version 7 added fifteen (task FACADE2) in the PE image, rebuilt imports and memory rows, and version 8 changed one of them, `MappedSection` (paths below are where each item is defined):
+**Version 9, 120 items** — version 1's 76, the thirteen version 2 added (version
+3 changed one of them) in the last row, and the four version 4 added (R1) in the seeds row; versions 5 and 6 moved the baseline and changed no item; version 7 added fifteen (task FACADE2) in the PE image, rebuilt imports and memory rows, and version 8 changed one of them, `MappedSection`; version 9 added twelve (task R8) in the cancellation row (paths below are where each item is defined):
 
 | group | items |
 |---|---|
@@ -1486,6 +1486,7 @@ outside the facade that you may still want to read about.
 | diagnostics | `diagnostics::{Diagnostics, Refusal, Severity}` |
 | memory (remu64's) | `remu64::memory::{MemoryTrait, Permission}` — the facade's signatures take and return them, so they are here; since version 7 (FACADE2) `remu64::memory::MemoryRegionRef`, what `MemoryTrait::find_region` answers; your `remu64::Engine` code keeps importing from remu64 |
 | function map (R7, versions 2 and 3) | `function_map::{FunctionMap, FunctionMapFingerprint, Hit, Function, Candidate, DataSymbol, DataKind, Evidence, Name, HeaderName, NameSource, FunctionCode}`; `clr_metadata::Token` (inside `Evidence::MethodDef`). None of them can be built or exhaustively matched outside rdex: every enum here and every struct with public fields is `#[non_exhaustive]` (`Hit` since version 3, a declared break — §0's `Hit` row); `FunctionMap` and `FunctionMapFingerprint` have only private fields; `Token` is the exception, a `pub u32` newtype, because an ECMA-335 token is a `u32`. Not in: `clr_metadata::ManagedImage` with the rows under it (behind `FunctionMap::managed()`). `FunctionMap`'s `==` is "the same facts", diagnostics excluded — §0's R7 row |
+| cancellation (R8, version 9) | `cancel::{CancelProbe, Cancelled, ReadOptions, probe_from_flag, is_cancelled}`; `function_map::FunctionMapOptions`; `pointer_tables::{PointerTableOptions, pointer_tables_from_parsed_with}`; `pe_seeds::{scope_seeds_from_parsed_with, cxx_seeds_from_parsed_with}`; `pe_imports_rebuild::find_iat_candidates_with`; `rtti::SymbolLookup` (the trait `pointer_tables_from_parsed_with`'s optional `symbols` argument names) — §7 says what each door does when its probe answers `true` |
 
 **What decided the list.** Every item your sources name from rdex: 41 items,
 taken from `VectRE` `stage-quality-hardening` at `65807ea` (working tree of
@@ -1597,3 +1598,150 @@ facade test is what catches such a removal.
 | 6 | 2026-09-24 | breaking, no facade item changed: `rdex::winapi::object` and `rdex::winapi::etw` gained their Windows limits (`CreateOutcome::TableFull`, `IssueRefusal`, `RegisterRefusal`; `open_named`, `duplicate` and `EtwProviders::register` re-typed) (§0, wave 6 task H2-D), 93 items, baseline moved to `e97cfe2` |
 | 7 | 2026-09-24 | additive, +15 items: `pe_image::{MappedSection, ImageMemory}`, `remu64::memory::MemoryRegionRef`, `pe_imports::iat_range_from_memory` and the rebuild family of `pe_imports_rebuild` with the four types its signatures name, 108 items, baseline `e97cfe2` unmoved (task FACADE2, the owner-relayed request of 2026-09-24) |
 | 8 | 2026-09-24 | breaking: `pe_image::MappedSection` is `#[non_exhaustive]` (`~ pe_image::MappedSection`; §0 FACADE2 row), 108 items, baseline moved to `4cd7765` (task FACADE2) |
+| 9 | 2026-09-24 | additive, +12 items: `cancel::{CancelProbe, Cancelled, ReadOptions, probe_from_flag, is_cancelled}`, `function_map::FunctionMapOptions`, `pointer_tables::{PointerTableOptions, pointer_tables_from_parsed_with}`, `pe_seeds::{scope_seeds_from_parsed_with, cxx_seeds_from_parsed_with}`, `pe_imports_rebuild::find_iat_candidates_with`, `rtti::SymbolLookup` (named by `pointer_tables_from_parsed_with`), 120 items, baseline `4cd7765` unmoved (task R8, §7) |
+
+## 7. Cancellation (your R8; task R8, 2026-09-24)
+
+**What you asked:** cancellation in every long rdex API through
+`&dyn Fn() -> bool` or `&AtomicBool`, so closing a tab stops the work in
+under 100 ms. **What you get:** an owned probe, one typed refusal, and a
+`_with` door beside every long reader, each measured on this host's largest
+images and a full dump.
+
+**The vocabulary (`rdex::cancel`, in the facade since version 9):**
+
+```rust
+pub type CancelProbe = Arc<dyn Fn() -> bool + Send + Sync>;
+pub fn probe_from_flag(flag: Arc<AtomicBool>) -> CancelProbe; // your one-line adapter:
+//   Arc::new(move || flag.load(Ordering::Relaxed)), written once
+#[non_exhaustive] #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Cancelled;                                   // match as `Cancelled { .. }`
+pub fn is_cancelled(error: &anyhow::Error) -> bool;     // for the anyhow doors
+#[non_exhaustive] #[derive(Clone, Default)]
+pub struct ReadOptions { /* private */ }                // new(), with_cancel(CancelProbe), cancel()
+```
+
+A probe is owned (the R9 design's I12): the options that carry it are
+`'static + Send + Sync + Clone + Default` (pinned by
+`rdex/tests/cancel_latency.rs::every_options_type_is_an_owned_shareable_value`),
+so they can sit in a salsa input. R9-T4's `PrototypeOptions` takes this same
+`CancelProbe` (the R9 design put the type in T4; R8 declares it, T4 reuses it).
+With your `CancelToken` over an `Arc<AtomicBool>`:
+`FunctionMapOptions::new().with_cancel(rdex::facts::probe_from_flag(token.flag()))`.
+
+**The contract every door keeps** (`rdex::cancel`'s module doc; each held per
+door by `cancel_latency.rs`):
+
+1. no probe, no change — the `_with` door without a probe, or with one that
+   never answers `true`, returns exactly what its door without options
+   returns (the whole result's digest compared, on `mshtml.dll` and a dump);
+2. a cancel is a refusal, never a partial result — once the probe answers
+   `true` the door returns `Cancelled` (typed: the error enum's `Cancelled`
+   variant, or `Cancelled` itself, or an `anyhow::Error` whose root is
+   `Cancelled`), whatever it had built; a refusal the stopped work caused is
+   not reported either;
+3. a cancel after the work is done is not an error — the probe is asked
+   only while work remains, and a token set during the last ask gives the
+   complete result;
+4. sticky — the first `true` cancels the call;
+5. what a cancelled call built is freed off your thread: on rayon's pool
+   under the `parallel` feature (the default); inline without it. Half a
+   million starts' evidence lists took 61–72 ms to free on the Chromium
+   image, a finished map as much again — that is why.
+
+**The doors (exact signatures):**
+
+| reader | cancellable door | refusal on cancel |
+|---|---|---|
+| `FunctionMap::of` | `FunctionMap::of_with(image: &PeImage, types: Option<&TypeInfo>, options: &FunctionMapOptions) -> Result<FunctionMap, Cancelled>` | `Cancelled` |
+| `FunctionMap::of_parsed` | `FunctionMap::of_parsed_with(parsed: &ParsedImage<'_>, types: Option<&TypeInfo>, options: &FunctionMapOptions) -> Result<FunctionMap, Cancelled>` | `Cancelled` |
+| `FunctionMap::of_with_type_recovery` | `FunctionMap::of_with_type_recovery_with(image: &PeImage, options: &FunctionMapOptions) -> Result<FunctionMap, Cancelled>` | `Cancelled` (never a map "built without vtables" because the recovery was cancelled) |
+| `FunctionMap::of_mapped_memory` | `FunctionMap::of_mapped_memory_with(memory: &dyn MemoryTrait, base: u64, types: Option<&TypeInfo>, options: &FunctionMapOptions) -> anyhow::Result<FunctionMap>` | root `Cancelled` |
+| `FunctionMap::of_file` | `FunctionMap::of_file_with(file: &[u8], options: &FunctionMapOptions) -> anyhow::Result<FunctionMap>` | root `Cancelled` |
+| `rtti::recover_types_with` | the same door: `RecoverOptions::with_cancel(self, CancelProbe) -> Self` (a private field; `==` compares probes by `Arc::ptr_eq`) | `PeRttiError::Cancelled` |
+| `rtti::recover_types_from_memory_with` | the same door, the same option | `PeRttiError::Cancelled` |
+| `pointer_tables_from_parsed` / `_with_symbols` | `pointer_tables_from_parsed_with(parsed: &ParsedImage<'_>, types: Option<&TypeInfo>, functions: &[PeRuntimeFunction], symbols: Option<&dyn SymbolLookup>, options: &PointerTableOptions) -> Result<(Vec<PtrTable>, Diagnostics), PointerTablesError>` | `PointerTablesError::Cancelled` (also when the private type recovery is the one cancelled) |
+| `pointer_tables_from_memory_with_diagnostics` / `_with_symbols` | `pointer_tables_from_memory_with(memory: &dyn MemoryTrait, base: u64, types: Option<&TypeInfo>, functions: &[PeRuntimeFunction], symbols: Option<&dyn SymbolLookup>, options: &PointerTableOptions) -> Result<(Vec<PtrTable>, Diagnostics), PointerTablesError>` | `PointerTablesError::Cancelled` |
+| `pe_seeds::scope_seeds_from_parsed` | `scope_seeds_from_parsed_with(parsed, handler_names: &dyn Fn(u64) -> Option<String>, options: &ReadOptions) -> anyhow::Result<(Vec<Seed>, Diagnostics)>` | root `Cancelled` |
+| `pe_seeds::cxx_seeds_from_parsed` | `cxx_seeds_from_parsed_with(parsed, handler_names, options: &ReadOptions) -> anyhow::Result<(Vec<Seed>, Diagnostics)>` | root `Cancelled` |
+| `pe_seh::read_pe_seh_targets_with` | `read_pe_seh_targets_with_options(image: &PeImage, symbols: &dyn Fn(u64) -> Option<String>, options: &ReadOptions) -> anyhow::Result<SehTargets>` | root `Cancelled` |
+| `pe_identity::authentihash` | `authentihash_with(file: &[u8], algorithm: DigestAlgorithm, options: &ReadOptions) -> anyhow::Result<Vec<u8>>` | root `Cancelled` |
+| `pe_image::checksum`, `checksum_matches` | `checksum_with(file, &ReadOptions) -> anyhow::Result<u32>`, `checksum_matches_with(file, &ReadOptions) -> anyhow::Result<Option<bool>>` | root `Cancelled` |
+| `pe_anomalies::read_pe_anomalies` | `read_pe_anomalies_with(file: &[u8], options: &ReadOptions) -> anyhow::Result<Vec<Anomaly>>` | root `Cancelled` |
+| `PeImage::from_mapped_memory` | `PeImage::from_mapped_memory_with(memory: &dyn MemoryTrait, base: u64, options: &ReadOptions) -> anyhow::Result<PeImage>` | root `Cancelled` |
+| `find_iat_candidates_typed` | `find_iat_candidates_with(memory, base, modules: &[ModuleInfo], exports_of: &ExportsOf<'_>, options: &ReadOptions) -> Result<Vec<(u64, u32)>, PeImportsRebuildError>` (the probe is not asked inside your `exports_of`) | `PeImportsRebuildError::Cancelled` |
+| `MinidumpLoader::hidden_modules_with_diagnostics` | `MinidumpLoader::hidden_modules_with(&self, options: &ReadOptions) -> anyhow::Result<(Vec<HiddenModule>, Diagnostics)>` | root `Cancelled` |
+
+`FunctionMapOptions` and `PointerTableOptions` have the same shape as
+`ReadOptions` (`new()`, `with_cancel`, `cancel()`); `ReadOptions` is the one
+options type of the readers whose only setting is the probe — a reader that
+grows a setting of its own gets its own type then, beside this door.
+Every new enum variant is on a `#[non_exhaustive]` enum, every new method
+beside an unchanged one: **additive**, the baseline did not move.
+
+**Measured (release, this host, 2026-09-24; `cargo test --release -p rdex --test
+cancel_latency -- --nocapture --test-threads 1`).** Inputs: `mshtml.dll`
+(24 MB) and, as the Chromium image, Edge 153's `msedge.dll` (348 MB — larger
+than the 187 MB FuncPEval `chrome.dll`, which is not on this host); the dump
+doors on a full-memory dump of the test process holding both. "Largest gap"
+is the longest stretch between two asks of a probe over a whole run — the
+worst latency at any instant; "cancels" are eight cancels spread over a run,
+measured from the instant to the return:
+
+| door | input | uncancelled run | asks | largest gap | cancels: worst / median (count) |
+|---|---|---|---|---|---|
+| `pe_anomalies::read_pe_anomalies_with` | mshtml.dll | 6.2 ms | 13 | 1.54 ms | 3.19 ms / 1.13 ms (8) |
+| `pe_anomalies::read_pe_anomalies_with` | msedge.dll | 93.4 ms | 95 | 1.81 ms | 2.10 ms / 1.15 ms (8) |
+| `pe_identity::authentihash_with (SHA-256)` | mshtml.dll | 12.5 ms | 16 | 2.38 ms | 1.75 ms / 0.80 ms (8) |
+| `pe_identity::authentihash_with (SHA-256)` | msedge.dll | 181.9 ms | 98 | 2.59 ms | 2.11 ms / 1.43 ms (8) |
+| `pe_image::checksum_matches_with` | mshtml.dll | 10.5 ms | 23 | 0.59 ms | 0.36 ms / 0.19 ms (8) |
+| `pe_image::checksum_matches_with` | msedge.dll | 155.9 ms | 333 | 0.78 ms | 0.52 ms / 0.19 ms (8) |
+| `pe_seeds::cxx_seeds_from_parsed_with` | mshtml.dll | 7.5 ms | 958 | 0.09 ms | 0.07 ms / 0.01 ms (8) |
+| `pe_seeds::cxx_seeds_from_parsed_with` | msedge.dll | 122.7 ms | 15566 | 2.54 ms | 0.47 ms / 0.39 ms (8) |
+| `FunctionMap::of_mapped_memory_with` | mshtml.dll in a full dump | 428.5 ms | 21854 | 3.69 ms | 0.91 ms / 0.31 ms (8) |
+| `FunctionMap::of_mapped_memory_with` | msedge.dll in a full dump | 6354.7 ms | 296646 | 22.51 ms | 6.69 ms / 4.81 ms (8) |
+| `FunctionMap::of_file_with` | mshtml.dll | 488.2 ms | 22591 | 3.62 ms | 2.00 ms / 0.34 ms (8) |
+| `FunctionMap::of_file_with` | msedge.dll | 8128.2 ms | 307123 | 28.98 ms | 9.78 ms / 4.45 ms (8) |
+| `FunctionMap::of_parsed_with` | mshtml.dll | 423.8 ms | 21734 | 3.60 ms | 1.06 ms / 0.39 ms (8) |
+| `FunctionMap::of_parsed_with` | msedge.dll | 6231.5 ms | 294966 | 22.49 ms | 7.25 ms / 5.06 ms (8) |
+| `FunctionMap::of_with` | mshtml.dll | 419.5 ms | 21734 | 3.52 ms | 0.93 ms / 0.36 ms (8) |
+| `FunctionMap::of_with` | msedge.dll | 6226.9 ms | 294966 | 22.77 ms | 6.91 ms / 5.04 ms (8) |
+| `FunctionMap::of_with_type_recovery_with` | mshtml.dll | 489.1 ms | 22562 | 3.72 ms | 6.91 ms / 0.42 ms (8) |
+| `FunctionMap::of_with_type_recovery_with` | msedge.dll | 7984.9 ms | 306778 | 27.42 ms | 15.76 ms / 4.62 ms (8) |
+| `MinidumpLoader::hidden_modules_with` | a full dump | 2.1 ms | 4505 | 0.29 ms | 0.29 ms / 0.13 ms (7) |
+| `pe_imports_rebuild::find_iat_candidates_with` | mshtml.dll in a full dump | 10.9 ms | 371 | 3.14 ms | 1.56 ms / 0.08 ms (8) |
+| `pe_imports_rebuild::find_iat_candidates_with` | msedge.dll in a full dump | 59.2 ms | 5341 | 0.50 ms | 0.16 ms / 0.02 ms (8) |
+| `PeImage::from_mapped_memory_with` | mshtml.dll in a full dump | 10.1 ms | 120 | 0.19 ms | 0.14 ms / 0.05 ms (7) |
+| `PeImage::from_mapped_memory_with` | msedge.dll in a full dump | 121.9 ms | 1680 | 0.30 ms | 0.22 ms / 0.11 ms (8) |
+| `pointer_tables_from_memory_with` | mshtml.dll in a full dump | 559.9 ms | 3279 | 8.03 ms | 3.18 ms / 1.31 ms (8) |
+| `pointer_tables_from_memory_with` | msedge.dll in a full dump | 9364.7 ms | 47872 | 36.62 ms | 24.98 ms / 20.11 ms (8) |
+| `pointer_tables_from_parsed_with (the .pdata functions)` | mshtml.dll | 556.4 ms | 3069 | 7.91 ms | 4.24 ms / 1.20 ms (8) |
+| `pointer_tables_from_parsed_with (the .pdata functions)` | msedge.dll | 9198.6 ms | 44868 | 30.40 ms | 24.94 ms / 19.78 ms (8) |
+| `pointer_tables_from_parsed_with (no functions)` | mshtml.dll | 643.0 ms | 3356 | 8.54 ms | 3.52 ms / 1.26 ms (8) |
+| `pointer_tables_from_parsed_with (no functions)` | msedge.dll | 9467.8 ms | 49244 | 31.34 ms | 24.45 ms / 21.39 ms (8) |
+| `pe_seeds::scope_seeds_from_parsed_with` | mshtml.dll | 7.8 ms | 958 | 0.08 ms | 0.11 ms / 0.02 ms (8) |
+| `pe_seeds::scope_seeds_from_parsed_with` | msedge.dll | 118.8 ms | 15566 | 2.65 ms | 0.39 ms / 0.38 ms (8) |
+| `pe_seh::read_pe_seh_targets_with_options` | mshtml.dll | 16.8 ms | 2037 | 0.37 ms | 0.22 ms / 0.09 ms (8) |
+| `pe_seh::read_pe_seh_targets_with_options` | msedge.dll | 331.7 ms | 33081 | 8.71 ms | 9.40 ms / 1.67 ms (8) |
+| `rtti::recover_types_from_memory_with` | mshtml.dll in a full dump | 82.5 ms | 1037 | 3.75 ms | 6.00 ms / 0.29 ms (8) |
+| `rtti::recover_types_from_memory_with` | msedge.dll in a full dump | 1909.0 ms | 14756 | 35.47 ms | 12.19 ms / 1.31 ms (8) |
+| `rtti::recover_types_with` | mshtml.dll | 66.2 ms | 827 | 3.58 ms | 6.61 ms / 0.31 ms (8) |
+| `rtti::recover_types_with` | msedge.dll | 1659.9 ms | 11752 | 26.61 ms | 19.91 ms / 1.31 ms (8) |
+
+
+Over every door and both inputs: **largest gap 36.6 ms** (`pointer_tables_from_memory_with` on `msedge.dll`), **worst measured cancel 25.0 ms** (the same door; the function-map builders 6.7–15.8 ms). A bound, not a sample: the gap bounds every instant of the run, and the latency tests fail over 100 ms, naming the door, the input and where in the run the gap ended.
+
+**The probe's cost:** a probe that never says `true`, against no probe, over the same `FunctionMap::of_parsed` build of `mshtml.dll` (423 ms, 21,734 asks), fastest of fifteen interleaved rounds each: **+0.02 %, −0.07 %, +0.17 %, +0.60 %** in four runs of the test alone; inside the whole suite with nine rounds it read +0.73 % once and +1.62 % once, which is why the test takes fifteen (the host was not idle). By construction each ask is one atomic load and one indirect call, about 2 ns, 21,734 of them: 0.01 % of the build — the measured spread is the host, not the probe. `a_never_cancelling_probe_costs_under_one_percent` holds it under 1 %.
+
+**Not covered, and why.** Readers measured under 100 ms on every input above
+(the rest of the PE readers, the minidump loader, captured regions, call
+stacks, `rebuild_imports_from_memory`, a managed image's map — 74 ms for
+`System.Private.CoreLib.dll`, all of it covered anyway inside
+`of_file_with`). `PeSymbolizer`: its first resolve in a module builds that
+module's map and reads its PDB (15 s for `msedge.dll`); the map is now
+cancellable through the doors above, but the `Symbolizer` trait's answer has
+no refusal to carry a cancel, and the PDB reader is the `pdb` crate's — you
+do not call it. The emulator (`remu64`): its runs stop through `count`,
+`until` and hooks, and through the H2-E budget later. `vsig::Matcher`
+(the signature database) does not exist yet and **gets cancellation at
+birth**: its options take a `CancelProbe` from the first commit.
