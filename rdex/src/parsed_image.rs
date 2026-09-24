@@ -62,29 +62,42 @@
 //! none of the other readers here reads them, so there is no second read to
 //! share, and the pass reads the Guard table twice in two different ways
 //! (the reader for its address-taken set, a raw walk for its function starts)
-//! whose merge would change what it finds. `FunctionMap`'s builder reads
-//! `.pdata`, the exports and the imports itself and then calls
-//! [`crate::pe_seeds::cxx_seeds`], which reads `.pdata` again; it does not
-//! take a [`ParsedImage`] yet (task R1 did not touch `function_map`).
+//! whose merge would change what it finds.
+//!
+//! # The function map (task FACADE2)
+//!
+//! [`crate::function_map::FunctionMap::of_parsed`] builds the map over a
+//! context, so the same one serves the three readers above and the map: the
+//! map takes the exception directory, the exports, the imports **with their
+//! notes** (each a `PE0120` in the map's diagnostics) and the delay-load
+//! imports ([`ParsedImage::with_delay_imports`], [`ParsedImage::delay_imports`],
+//! the one directory added for it) from here. Before FACADE2 its builder read
+//! `.pdata`, the exports and the imports itself and then called
+//! [`crate::pe_seeds::cxx_seeds`], which read `.pdata` a second time.
 
 use std::borrow::Cow;
 use std::sync::OnceLock;
 
 use object::pe::IMAGE_DIRECTORY_ENTRY_EXCEPTION;
 
+use crate::diagnostics::Diagnostics;
 use crate::pe_exception::{
     PeExceptionError, PeRuntimeFunction, RUNTIME_FUNCTION_SIZE, read_pe_exception_directory_typed,
 };
 use crate::pe_exports::{PeExport, PeExportsError, read_pe_exports_typed};
 use crate::pe_image::PeImage;
-use crate::pe_imports::{ImportNote, PeImport, PeImportsError, read_pe_imports_with_notes_typed};
+use crate::pe_imports::{
+    ImportNote, PeImport, PeImportsError, imports_diagnostics, read_pe_delay_imports_typed,
+    read_pe_imports_with_notes_and_tainted,
+};
 
-/// The imports as [`read_pe_imports_with_notes_typed`] lists them, with its
-/// notes.
-type Imports<'a> = (Cow<'a, [PeImport]>, Cow<'a, [ImportNote]>);
+/// The imports as [`crate::pe_imports::read_pe_imports_with_notes_typed`]
+/// lists them, with its notes, and the `PE0016` entries of the walk's reads
+/// from a zeroed tail (empty for a table handed in: task FACADE2).
+type Imports<'a> = (Cow<'a, [PeImport]>, Cow<'a, [ImportNote]>, Diagnostics);
 
-/// One PE image and the directories the seed and pointer-table readers need,
-/// each read at most once (module doc).
+/// One PE image and the directories the seed and pointer-table readers and
+/// the function map need, each read at most once (module doc).
 ///
 /// Borrows the image; holds each directory's table, or its refusal, once
 /// something asked for it. `Send + Sync`: a directory is read at most once
@@ -101,6 +114,7 @@ pub struct ParsedImage<'a> {
     exception_directory: OnceLock<Result<Cow<'a, [PeRuntimeFunction]>, PeExceptionError>>,
     exports: OnceLock<Result<Cow<'a, [PeExport]>, PeExportsError>>,
     imports: OnceLock<Result<Imports<'a>, PeImportsError>>,
+    delay_imports: OnceLock<Result<Cow<'a, [PeImport]>, PeImportsError>>,
     discarded: Vec<String>,
 }
 
@@ -113,6 +127,7 @@ impl<'a> ParsedImage<'a> {
             exception_directory: OnceLock::new(),
             exports: OnceLock::new(),
             imports: OnceLock::new(),
+            delay_imports: OnceLock::new(),
             discarded: Vec::new(),
         }
     }
@@ -204,19 +219,38 @@ impl<'a> ParsedImage<'a> {
     }
 
     /// This context with the image's imports already read by the caller —
-    /// what [`read_pe_imports_with_notes_typed`] returned **`Ok`** for this
-    /// image, the imports **and** their notes — so they are not read again.
-    /// The notes are empty for an image loaded from a file, but not for one
-    /// whose `source()` is `ImageSource::Mapped` or `ImageSource::Dump`,
-    /// where a descriptor the loader overwrote in memory is a note: hand in
-    /// both as the reader returned them, or neither. On `Err`, do not call
-    /// this. Not checked against the image.
+    /// what [`crate::pe_imports::read_pe_imports_with_notes_typed`] returned
+    /// **`Ok`** for this image, the imports **and** their notes — so they are
+    /// not read again. The notes are empty for an image loaded from a file,
+    /// but not for one whose `source()` is `ImageSource::Mapped` or
+    /// `ImageSource::Dump`, where a descriptor the loader overwrote in memory
+    /// is a note: hand in both as the reader returned them, or neither — the
+    /// function map says each note as a `PE0120`
+    /// ([`crate::function_map::FunctionMap::of_parsed`]). On `Err`, do not
+    /// call this. Not checked against the image.
+    ///
+    /// One thing a table handed in does not carry: over an image loaded
+    /// under `TruncatedFilePolicy::MapWhatIsThere`, the `PE0016` entries of
+    /// the import walk's reads from a zeroed tail
+    /// ([`crate::pe_imports::read_pe_imports_with_diagnostics`] has them, the
+    /// `_with_notes` reader does not). A context that reads the imports
+    /// itself keeps them.
     pub fn with_imports(
         mut self,
         imports: impl Into<Cow<'a, [PeImport]>>,
         notes: impl Into<Cow<'a, [ImportNote]>>,
     ) -> Self {
-        self.imports = OnceLock::from(Ok((imports.into(), notes.into())));
+        self.imports = OnceLock::from(Ok((imports.into(), notes.into(), Diagnostics::new())));
+        self
+    }
+
+    /// This context with the image's delay-load imports already read by the
+    /// caller — what [`read_pe_delay_imports_typed`] returned **`Ok`** for
+    /// this image — so they are not read again (task FACADE2). On `Err`, do
+    /// not call this: leave them unset, and the context reads them and gives
+    /// the same refusal. Not checked against the image.
+    pub fn with_delay_imports(mut self, delay_imports: impl Into<Cow<'a, [PeImport]>>) -> Self {
+        self.delay_imports = OnceLock::from(Ok(delay_imports.into()));
         self
     }
 
@@ -250,15 +284,47 @@ impl<'a> ParsedImage<'a> {
         }
     }
 
+    /// The import walk, read now if nothing asked before.
+    fn import_walk(&self) -> &Result<Imports<'a>, PeImportsError> {
+        self.imports.get_or_init(|| {
+            read_pe_imports_with_notes_and_tainted(self.image)
+                .map(|(imports, notes, tainted)| (Cow::Owned(imports), Cow::Owned(notes), tainted))
+        })
+    }
+
     /// The imports and their notes, as
-    /// [`read_pe_imports_with_notes_typed`] reads them (read now if nothing
-    /// asked before), or their refusal.
+    /// [`crate::pe_imports::read_pe_imports_with_notes_typed`] reads them
+    /// (read now if nothing asked before), or their refusal.
     pub fn imports_with_notes(&self) -> Result<(&[PeImport], &[ImportNote]), &PeImportsError> {
-        match self.imports.get_or_init(|| {
-            read_pe_imports_with_notes_typed(self.image)
-                .map(|(imports, notes)| (Cow::Owned(imports), Cow::Owned(notes)))
-        }) {
-            Ok((imports, notes)) => Ok((imports, notes)),
+        match self.import_walk() {
+            Ok((imports, notes, _)) => Ok((imports, notes)),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The imports and what
+    /// [`crate::pe_imports::read_pe_imports_with_diagnostics`] reports for
+    /// them — a `PE0120` per note, then the `PE0016` entries this context
+    /// read itself (none for a table handed in) — or their refusal.
+    pub(crate) fn imports_with_diagnostics(
+        &self,
+    ) -> Result<(&[PeImport], Diagnostics), &PeImportsError> {
+        match self.import_walk() {
+            Ok((imports, notes, tainted)) => {
+                Ok((imports, imports_diagnostics(notes, tainted.clone())))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The delay-load imports, as [`read_pe_delay_imports_typed`] reads them
+    /// (read now if nothing asked before), or their refusal (task FACADE2).
+    pub fn delay_imports(&self) -> Result<&[PeImport], &PeImportsError> {
+        match self
+            .delay_imports
+            .get_or_init(|| read_pe_delay_imports_typed(self.image).map(Cow::Owned))
+        {
+            Ok(imports) => Ok(imports),
             Err(error) => Err(error),
         }
     }
@@ -332,7 +398,8 @@ fn not_this_images_table(image: &PeImage, functions: &[PeRuntimeFunction]) -> Op
 
 /// How many times this thread ran each directory reader over a [`PeImage`]:
 /// the count leg of task R1's evidence that a [`ParsedImage`] reads each
-/// directory once. Test builds only.
+/// directory once, and of task FACADE2's that the function map built over one
+/// reads nothing again. Test builds only.
 #[cfg(test)]
 pub(crate) mod reads {
     use std::cell::Cell;
@@ -341,6 +408,7 @@ pub(crate) mod reads {
         static EXCEPTION_DIRECTORY: Cell<usize> = const { Cell::new(0) };
         static EXPORTS: Cell<usize> = const { Cell::new(0) };
         static IMPORTS: Cell<usize> = const { Cell::new(0) };
+        static DELAY_IMPORTS: Cell<usize> = const { Cell::new(0) };
     }
 
     fn bump(counter: &'static std::thread::LocalKey<Cell<usize>>) {
@@ -362,27 +430,42 @@ pub(crate) mod reads {
         bump(&IMPORTS);
     }
 
+    /// The delay-load import directory was read (task FACADE2).
+    pub(crate) fn delay_imports() {
+        bump(&DELAY_IMPORTS);
+    }
+
     /// `(exception directory, exports, imports)` reads on this thread since
-    /// the last call, and the counters back to zero.
+    /// the last call, and every counter back to zero.
     pub(crate) fn take() -> (usize, usize, usize) {
+        let (pdata, exports, imports, _) = take_all();
+        (pdata, exports, imports)
+    }
+
+    /// `(exception directory, exports, imports, delay-load imports)` reads on
+    /// this thread since the last call, and every counter back to zero.
+    pub(crate) fn take_all() -> (usize, usize, usize, usize) {
         (
             EXCEPTION_DIRECTORY.with(|c| c.replace(0)),
             EXPORTS.with(|c| c.replace(0)),
             IMPORTS.with(|c| c.replace(0)),
+            DELAY_IMPORTS.with(|c| c.replace(0)),
         )
     }
 }
 
 /// The byte-level PE builder the integration tests use, borrowed so the count
-/// leg runs on a crate-built image on every host (fix round 1, review F7).
+/// leg runs on a crate-built image on every host (fix round 1, review F7), and
+/// shared with the function map's parsed-image tests (task FACADE2).
 #[cfg(test)]
 #[path = "../tests/pe_fixture/mod.rs"]
 #[allow(dead_code, unused_imports, clippy::all)]
-mod pe_fixture;
+pub(crate) mod pe_fixture;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pe_imports::read_pe_imports_with_notes_typed;
     use crate::pe_seeds::{cxx_seeds, cxx_seeds_from_parsed, scope_seeds, scope_seeds_from_parsed};
     use crate::pointer_tables::{pointer_tables_from_parsed, pointer_tables_with_diagnostics};
 

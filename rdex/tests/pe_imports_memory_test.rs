@@ -664,6 +664,47 @@ fn an_image_read_back_from_memory_says_which_descriptor_it_could_not_name() {
     }
 }
 
+/// Task FACADE2 B1 (R1 review F3's follow-up): the function map built over a
+/// `ParsedImage` whose imports were **handed in** keeps the unnamed
+/// descriptor's `PE0120`, as long as the notes were handed in with them —
+/// for an image read back from memory (`Mapped`) and for a consumer's dump
+/// copy (`Dump`), at both widths. The map is the one `FunctionMap::of`
+/// builds: `==`, the same fingerprint, and the same diagnostics, the note
+/// included.
+#[test]
+fn a_mapped_image_s_import_notes_survive_a_handed_in_import_table() {
+    use rdex::facts::{FunctionMap, ParsedImage};
+    for (width, bound) in [(4u32, 0x8012_3450u64), (8, 0x7ffa_1234_5678)] {
+        let (mapped, _, _) = bound_without_lookup_table(width, bound);
+        let dump = mapped.clone().with_source(rdex::ImageSource::Dump);
+        for (source, image) in [("Mapped", &mapped), ("Dump", &dump)] {
+            let label = format!("width {width}, {source}");
+            let old = FunctionMap::of(image, None);
+            assert_eq!(
+                old.diagnostics().by_code("PE0120").len(),
+                1,
+                "{label}: {}",
+                old.diagnostics()
+            );
+            let (imports, notes) = rdex::read_pe_imports_with_notes_typed(image).unwrap();
+            assert_eq!(
+                notes.len(),
+                1,
+                "{label}: the image has its unnamed descriptor"
+            );
+            let handed = ParsedImage::new(image).with_imports(&imports[..], &notes[..]);
+            let map = FunctionMap::of_parsed(&handed, None);
+            assert!(map == old, "{label}: the maps are not ==");
+            assert_eq!(map.fingerprint(), old.fingerprint(), "{label}");
+            assert_eq!(
+                map.diagnostics(),
+                old.diagnostics(),
+                "{label}: the handed-in import table lost what the map says about it"
+            );
+        }
+    }
+}
+
 // ===========================================================================
 // Fix round 1, I2 and M4: the refusals the file readers gained
 // ===========================================================================

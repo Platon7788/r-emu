@@ -16,6 +16,15 @@
 //! same seeds, pointer tables, diagnostics and errors (full `Debug`; an error
 //! also by its `{:#}` chain and the typed error a caller downcasts to).
 //!
+//! **Since task FACADE2** the same holds for the function map:
+//! `FunctionMap::of` is a wrapper over `FunctionMap::of_parsed`, and on
+//! every image each context — the shared one after the three readers, and
+//! the handed-in one with the delay-load imports handed in too — gives a map
+//! `==` to `FunctionMap::of`'s, with the same fingerprint and the same
+//! diagnostics. Equality with the builder before FACADE2 is the off-line
+//! `function_map_digest.rs` (the fingerprint of every map, at two
+//! revisions); the read count is `function_map::parsed_tests`.
+//!
 //! **Equality with the code before R1** (`36ac88f`) was shown **once,
 //! off-line**, on the 26 corpus paths: `old_doors_digest.rs` (an `#[ignore]`d
 //! test that says how to run it against a base revision) printed identical
@@ -60,6 +69,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use parsed_image_corpus::{CORPUS, OPTIONAL};
 use pe_fixture::*;
+use rdex::function_map::FunctionMap;
 use rdex::parsed_image::ParsedImage;
 use rdex::pe_cxx_eh::EH_MAGIC_NUMBER3;
 use rdex::pe_exception::{
@@ -67,7 +77,7 @@ use rdex::pe_exception::{
 };
 use rdex::pe_exports::read_pe_exports_typed;
 use rdex::pe_image::PeImage;
-use rdex::pe_imports::read_pe_imports_with_notes_typed;
+use rdex::pe_imports::{read_pe_delay_imports_typed, read_pe_imports_with_notes_typed};
 use rdex::pe_seeds::{
     CxxFuncletKind, EntryKind, Seed, cxx_seeds, cxx_seeds_from_parsed, scope_seeds,
     scope_seeds_from_parsed,
@@ -197,9 +207,32 @@ struct Compared {
     cxx: usize,
     tables: usize,
     pdata: Option<usize>,
+    functions: usize,
 }
 
-/// Compares the three readers, old and new, over `image`, both contexts.
+/// The function map built the old way (`FunctionMap::of`) and over a
+/// context are one map: `==`, the same fingerprint, the same diagnostics
+/// (task FACADE2 B1).
+fn same_map(label: &str, old: &FunctionMap, new: &FunctionMap) {
+    assert!(
+        old == new,
+        "{label}: FunctionMap::of_parsed is not == FunctionMap::of"
+    );
+    assert_eq!(
+        old.fingerprint(),
+        new.fingerprint(),
+        "{label}: FunctionMap fingerprint"
+    );
+    same(
+        label,
+        "FunctionMap diagnostics",
+        old.diagnostics(),
+        new.diagnostics(),
+    );
+}
+
+/// Compares the three readers and the function map, old and new, over
+/// `image`, both contexts.
 fn compare_image(label: &str, image: &PeImage) -> Compared {
     let imports = rdex::pe_imports::read_pe_imports_typed(image).unwrap_or_default();
     let exports = read_pe_exports_typed(image).unwrap_or_default();
@@ -209,11 +242,13 @@ fn compare_image(label: &str, image: &PeImage) -> Compared {
     let old_scope = scope_seeds(image, &resolver);
     let old_cxx = cxx_seeds(image, &resolver);
     let old_tables = pointer_tables_with_diagnostics(image, None, &[]);
+    let old_map = FunctionMap::of(image, None);
 
     let pdata = read_pe_exception_directory_typed(image);
     let pdata_len = pdata.as_ref().ok().map(Vec::len);
     let listed_exports = read_pe_exports_typed(image);
     let listed_imports = read_pe_imports_with_notes_typed(image);
+    let listed_delay = read_pe_delay_imports_typed(image);
     for context in [Context::ReadsItself, Context::HandedIn] {
         let mut parsed = ParsedImage::new(image);
         if let Context::HandedIn = context {
@@ -226,9 +261,13 @@ fn compare_image(label: &str, image: &PeImage) -> Compared {
             if let Ok((imports, notes)) = &listed_imports {
                 parsed = parsed.with_imports(&imports[..], &notes[..]);
             }
+            if let Ok(delay) = &listed_delay {
+                parsed = parsed.with_delay_imports(&delay[..]);
+            }
         }
         let label = format!("{label} ({context:?})");
-        // VectRE's order: the seeds, then the pointer tables, one context.
+        // VectRE's order: the seeds, then the pointer tables, then the
+        // function map, one context.
         same_seeds(
             &label,
             "scope_seeds",
@@ -247,12 +286,14 @@ fn compare_image(label: &str, image: &PeImage) -> Compared {
             &old_tables,
             &pointer_tables_from_parsed(&parsed, None, &[]),
         );
+        same_map(&label, &old_map, &FunctionMap::of_parsed(&parsed, None));
     }
     Compared {
         scope: old_scope.as_ref().map_or(0, |(seeds, _)| seeds.len()),
         cxx: old_cxx.as_ref().map_or(0, |(seeds, _)| seeds.len()),
         tables: old_tables.as_ref().map_or(0, |(tables, _)| tables.len()),
         pdata: pdata_len,
+        functions: old_map.functions().len(),
     }
 }
 
@@ -686,11 +727,12 @@ fn every_corpus_image_gives_the_same_seeds_tables_and_diagnostics_through_a_pars
         let started = std::time::Instant::now();
         let seen = compare_image(name, &image);
         eprintln!(
-            "{name}: .pdata {}, scope seeds {}, C++ EH seeds {}, pointer tables {}, the same in both contexts ({:.1?})",
+            "{name}: .pdata {}, scope seeds {}, C++ EH seeds {}, pointer tables {}, function map {} functions, the same in both contexts ({:.1?})",
             seen.pdata.map_or("refused".to_string(), |n| n.to_string()),
             seen.scope,
             seen.cxx,
             seen.tables,
+            seen.functions,
             started.elapsed()
         );
         compared += 1;

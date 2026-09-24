@@ -15,13 +15,13 @@
 //!
 //! | evidence | gives | read by |
 //! |---|---|---|
-//! | `.pdata` (x64) | the **extent** `Begin..End` of every function that unwinds, and its chained fragments ([`UNW_FLAG_CHAININFO`], `RUNTIME_FUNCTION_INDIRECT`) joined to their primary. The **start** is `Begin` unless `Begin` is inside the `int3` alignment filler between functions, when it is the first byte after that filler and the extent is left as read ("A `BeginAddress` in the filler", below) | [`read_pe_exception_directory`], [`chain_parent`], [`discovery::pdata_start`] |
+//! | `.pdata` (x64) | the **extent** `Begin..End` of every function that unwinds, and its chained fragments ([`UNW_FLAG_CHAININFO`], `RUNTIME_FUNCTION_INDIRECT`) joined to their primary. The **start** is `Begin` unless `Begin` is inside the `int3` alignment filler between functions, when it is the first byte after that filler and the extent is left as read ("A `BeginAddress` in the filler", below) | [`read_pe_exception_directory`](crate::pe_exception::read_pe_exception_directory), [`chain_parent`], [`discovery::pdata_start`] |
 //! | the entry point, TLS callbacks | starts, named by the header ([`Name::HeaderDerived`], [`Name::TlsCallback`]) | [`PeImage::entry_point_rva`], [`PeImage::tls_callbacks`] |
 //! | Guard CF function table | a start per address-taken function | [`read_guard_table`] |
 //! | SafeSEH table (x86) | starts — the one list x86 has, where there is no `.pdata` | [`read_se_handler_table`] |
-//! | scope tables, C++ `FuncInfo` | the `__except` filters, `__finally` and `catch` funclets, unwind actions | [`crate::pe_seh`] (a scope table by the handler's name, code shape or structure), [`cxx_seeds`] |
+//! | scope tables, C++ `FuncInfo` | the `__except` filters, `__finally` and `catch` funclets, unwind actions | [`crate::pe_seh`] (a scope table by the handler's name, code shape or structure), [`cxx_seeds`](crate::pe_seeds::cxx_seeds) |
 //! | an `UNWIND_INFO`'s handler | a start (the language handler, often an import thunk) — [`EntryKind::ExceptionHandler`] | [`crate::pe_seh::read_pe_seh_targets`] |
-//! | exports | starts **with names**; a data export is a data symbol | [`read_pe_exports`] |
+//! | exports | starts **with names**; a data export is a data symbol | [`read_pe_exports`](crate::pe_exports::read_pe_exports) |
 //! | import thunks (`FF 25`) | a start that is exactly one `jmp [slot]`, named by the import the slot is | [`read_pe_imports`](crate::pe_imports::read_pe_imports) |
 //! | RTTI vtables | starts, and `Class::vftable[n]` for a method only one class hierarchy claims | [`TypeInfo`] |
 //! | `call rel32` inside `.pdata`'s extents (x64) | starts — module doc, "Discovery" | the call walk |
@@ -317,22 +317,25 @@ use remu64::memory::MemoryTrait;
 use crate::clr_metadata::{ClrMetadataError, IlBody, ManagedImage, Token};
 use crate::diagnostics::{self, Diagnostics, Refusal};
 use crate::limits::MAX_FUNCTION_DECODE_BYTES;
+use crate::parsed_image::ParsedImage;
 use crate::pe_exception::{
     HandlerNames, PeRuntimeFunction, RUNTIME_FUNCTION_INDIRECT, UNW_FLAG_CHAININFO, chain_parent,
-    read_pe_exception_directory, read_unwind_info,
+    read_unwind_info,
 };
-use crate::pe_exports::{PeExport, PeExportTarget, read_pe_exports};
+use crate::pe_exports::{PeExport, PeExportTarget};
 use crate::pe_image::PeImage;
-use crate::pe_imports::{ImportName, PeImport, read_pe_imports_with_diagnostics};
+use crate::pe_imports::{ImportName, PeImport};
 use crate::pe_load_config::{
     GuardTable, guard_table_stride, read_guard_table, read_guard_table_declaration,
     read_pe_load_config, read_se_handler_table,
 };
-use crate::pe_seeds::{CxxFuncletKind, EntryKind, cxx_seeds, handler_data_seeds};
+use crate::pe_seeds::{CxxFuncletKind, EntryKind, cxx_seeds_from_parsed, handler_data_seeds};
 use crate::rtti::{ClassId, SlotKind, TypeInfo, VTable};
 
 pub(crate) mod discovery;
 mod fingerprint;
+#[cfg(test)]
+mod parsed_tests;
 
 // ===========================================================================
 // The vocabulary
@@ -1195,9 +1198,43 @@ impl FunctionMap {
     /// The map of `image`, from its own tables and — when the caller has
     /// run type recovery — its vtables (`types`). Never fails: a table a
     /// reader refuses is left out and named (`PE0091`), see the module doc.
+    ///
+    /// [`of_parsed`](Self::of_parsed) over a fresh [`ParsedImage`]: the same
+    /// map, each directory read once.
     pub fn of(image: &PeImage, types: Option<&TypeInfo>) -> FunctionMap {
-        Self::of_with_budgets(
-            image,
+        Self::of_parsed(&ParsedImage::new(image), types)
+    }
+
+    /// The map of `parsed.image()`, taking the exception directory, the
+    /// exports, the imports (with their notes) and the delay-load imports
+    /// from `parsed` (task FACADE2, the follow-up of R1 and R7): each is read
+    /// at most once per context — `.pdata` included, which the builder read
+    /// itself and then [`cxx_seeds`](crate::pe_seeds::cxx_seeds) read again before — and not at all when
+    /// the caller handed it in, as VectRE's `open_pe` can. So one context
+    /// serves [`crate::pe_seeds::scope_seeds_from_parsed`],
+    /// [`crate::pe_seeds::cxx_seeds_from_parsed`],
+    /// [`crate::pointer_tables::pointer_tables_from_parsed`] and this map.
+    ///
+    /// The same map as [`of`](Self::of) — `==`, the same fingerprint and the
+    /// same diagnostics — whenever what was handed in is what the typed
+    /// readers return for this image (the contract of
+    /// [`ParsedImage::with_exports`] and the other `with_*` methods). A
+    /// directory's refusal, read or handed in, is named as `PE0091` exactly
+    /// as [`of`](Self::of) names it. Handing in the imports **with their
+    /// notes** matters for an image read back from memory
+    /// (`ImageSource::Mapped` or `Dump`): each note is a `PE0120` here, and
+    /// notes dropped on the way in are a `PE0120` lost. What a handed-in
+    /// import table cannot carry: the `PE0016` entries of the walk's reads
+    /// from a zeroed tail, over an image loaded under
+    /// `TruncatedFilePolicy::MapWhatIsThere` ([`ParsedImage::with_imports`]).
+    ///
+    /// Still read here, once per call, because no other reader over a
+    /// context reads them: the TLS directory, the load config with its Guard
+    /// and SafeSEH tables, and the relocations discovery follows.
+    pub fn of_parsed(parsed: &ParsedImage<'_>, types: Option<&TypeInfo>) -> FunctionMap {
+        let image = parsed.image();
+        Self::of_parsed_with_budgets(
+            parsed,
             types,
             discovery::Budget::for_image(image),
             crate::limits::MAX_SCOPE_RECORDS_PER_IMAGE,
@@ -1206,12 +1243,29 @@ impl FunctionMap {
 
     /// [`of`](Self::of) with the discovery budget and the scope-record
     /// budget given — the ceilings' own tests set them small.
+    #[cfg(test)]
     pub(crate) fn of_with_budgets(
         image: &PeImage,
+        types: Option<&TypeInfo>,
+        discovery_budget: discovery::Budget,
+        scope_records: u64,
+    ) -> FunctionMap {
+        Self::of_parsed_with_budgets(
+            &ParsedImage::new(image),
+            types,
+            discovery_budget,
+            scope_records,
+        )
+    }
+
+    /// [`of_parsed`](Self::of_parsed) with the two budgets given.
+    fn of_parsed_with_budgets(
+        parsed: &ParsedImage<'_>,
         types: Option<&TypeInfo>,
         mut discovery_budget: discovery::Budget,
         scope_records: u64,
     ) -> FunctionMap {
+        let image = parsed.image();
         let base = image.base();
         let memory = image.as_memory();
         let mut b = Builder {
@@ -1224,11 +1278,13 @@ impl FunctionMap {
         let va = |rva: u32| base.saturating_add(u64::from(rva));
 
         // --- `.pdata`: extents, and fragments joined to their primary.
-        let table = match read_pe_exception_directory(image) {
+        // A refusal is named as the `anyhow` door
+        // (`read_pe_exception_directory`) words it: the same typed error.
+        let table: &[PeRuntimeFunction] = match parsed.exception_directory() {
             Ok(table) => table,
             Err(error) => {
-                b.refused("exception directory", &error);
-                Vec::new()
+                b.refused("exception directory", &anyhow::Error::from(error.clone()));
+                &[]
             }
         };
         let primary_of = primaries(&table, &memory, base, &mut b.diagnostics, &mut b.work);
@@ -1366,17 +1422,17 @@ impl FunctionMap {
         }
 
         // --- Exports: starts with names; a data export is data.
-        let exports: Vec<PeExport> = match read_pe_exports(image) {
+        let exports: &[PeExport] = match parsed.exports() {
             Ok(exports) => exports,
             Err(error) => {
-                b.refused("export directory", &error);
-                Vec::new()
+                b.refused("export directory", &anyhow::Error::from(error.clone()));
+                &[]
             }
         };
         let mut export_names: BTreeMap<u32, BTreeSet<(std::cmp::Reverse<u16>, String)>> =
             BTreeMap::new();
         let mut export_ordinals: BTreeMap<u32, u16> = BTreeMap::new();
-        for export in &exports {
+        for export in exports {
             let PeExportTarget::Address { rva } = export.target else {
                 continue;
             };
@@ -1431,19 +1487,21 @@ impl FunctionMap {
         // have a descriptor whose names the loader overwrote, and the map says
         // which (`PE0120`, R2 fix round 1) rather than reading names out of an
         // address.
-        let imports: Vec<PeImport> = match read_pe_imports_with_diagnostics(image) {
+        // Taken from the context with its notes, which say what
+        // `read_pe_imports_with_diagnostics` says (task FACADE2).
+        let imports: &[PeImport] = match parsed.imports_with_diagnostics() {
             Ok((imports, mut found)) => {
                 b.diagnostics.entries.append(&mut found.entries);
                 imports
             }
             Err(error) => {
-                b.refused("import directory", &anyhow::Error::from(error));
-                Vec::new()
+                b.refused("import directory", &anyhow::Error::from(error.clone()));
+                &[]
             }
         };
         let width: u32 = if image.is_64_bit() { 8 } else { 4 };
         let mut imports_by_slot: BTreeMap<u32, &PeImport> = BTreeMap::new();
-        for import in &imports {
+        for import in imports {
             imports_by_slot.insert(import.iat_rva, import);
             let name = match &import.name {
                 ImportName::Named(name) => format!("__imp_{name}"),
@@ -1464,7 +1522,7 @@ impl FunctionMap {
         // handler's name, its code shape or — when neither knows it — the
         // data's structure says it is one; a `JumpTarget` is never a start.
         if !table.is_empty() {
-            let names = HandlerNames::new(image, &imports, &exports);
+            let names = HandlerNames::new(image, imports, exports);
             let resolve = |va: u64| names.resolve(va);
             let seh =
                 crate::pe_seh::seh_targets_of(image, &table, &primary_of, &resolve, scope_records);
@@ -1489,7 +1547,7 @@ impl FunctionMap {
                 }
             }
             b.diagnostics.entries.extend(seh.diagnostics.entries);
-            match cxx_seeds(image, &resolve) {
+            match cxx_seeds_from_parsed(parsed, &resolve) {
                 Ok((seeds, _)) => {
                     for seed in seeds {
                         let is_start = matches!(
@@ -1547,7 +1605,13 @@ impl FunctionMap {
         // --- Discovery (wave 6 task 11b): direct calls inside `.pdata`'s
         // extents and relocated code pointers on x64, starts; the x86
         // descent's call targets, candidates only. See the module doc.
-        let mut discovered = discover(&mut b, &extents, &fragments, discovery_budget);
+        let mut discovered = discover(
+            &mut b,
+            &extents,
+            &fragments,
+            parsed.delay_imports(),
+            discovery_budget,
+        );
 
         // --- Import thunks: a start that is one `jmp [slot]` of an import.
         let mut thunk_of: BTreeMap<u32, u32> = BTreeMap::new();
@@ -2289,11 +2353,13 @@ fn image_base_of(file: &[u8]) -> std::result::Result<(u64, bool), ClrMetadataErr
 }
 
 /// Function discovery (wave 6 task 11b) — module doc, "Discovery": the
-/// x64 starts go into `b`, the x86 candidates are returned.
+/// x64 starts go into `b`, the x86 candidates are returned. `delay_imports`
+/// is the context's delay-load directory (task FACADE2), for its stubs.
 fn discover(
     b: &mut Builder<'_>,
     extents: &BTreeMap<u32, Range<u32>>,
     fragments: &BTreeMap<u32, Vec<Range<u32>>>,
+    delay_imports: std::result::Result<&[PeImport], &crate::pe_imports::PeImportsError>,
     mut budget: discovery::Budget,
 ) -> Vec<Candidate> {
     let image = b.image;
@@ -2392,7 +2458,7 @@ fn discover(
         for slot in load_config_pointer_slots(image) {
             loader_written.push((slot, slot.saturating_add(8)));
         }
-        match crate::pe_imports::read_pe_delay_imports(image) {
+        match delay_imports {
             Ok(delay) => {
                 loader_written.extend(
                     delay
@@ -2419,7 +2485,10 @@ fn discover(
                     );
                 }
             }
-            Err(error) => b.refused("delay-load import directory", &error),
+            Err(error) => b.refused(
+                "delay-load import directory",
+                &anyhow::Error::from(error.clone()),
+            ),
         }
         let loader_written = discovery::merged(loader_written);
         // A relocated pointer is proven a function only by the image's own

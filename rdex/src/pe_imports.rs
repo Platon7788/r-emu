@@ -484,13 +484,33 @@ pub fn read_pe_imports_with_notes_typed(
 pub fn read_pe_imports_with_diagnostics(
     image: &PeImage,
 ) -> std::result::Result<(Vec<PeImport>, Diagnostics), PeImportsError> {
+    let (imports, notes, tainted) = read_pe_imports_with_notes_and_tainted(image)?;
+    Ok((imports, imports_diagnostics(&notes, tainted)))
+}
+
+/// One walk, kept whole: the imports, their notes, and the `PE0016` entries
+/// of the reads from a zeroed tail — what [`crate::parsed_image::ParsedImage`]
+/// holds, so a reader over it can say what
+/// [`read_pe_imports_with_diagnostics`] says without a second walk (task
+/// FACADE2).
+pub(crate) fn read_pe_imports_with_notes_and_tainted(
+    image: &PeImage,
+) -> std::result::Result<(Vec<PeImport>, Vec<ImportNote>, Diagnostics), PeImportsError> {
     let walk = walk_image_imports(image)?;
+    let mut tainted = Diagnostics::new();
+    push_tainted(&mut tainted, image, &walk.tainted);
+    Ok((walk.imports, walk.notes, tainted))
+}
+
+/// What [`read_pe_imports_with_diagnostics`] reports for a walk: one `PE0120`
+/// per note, in note order, then the `PE0016` entries.
+pub(crate) fn imports_diagnostics(notes: &[ImportNote], tainted: Diagnostics) -> Diagnostics {
     let mut found = Diagnostics::new();
-    for note in &walk.notes {
+    for note in notes {
         found.push(note_diagnostic(note));
     }
-    push_tainted(&mut found, image, &walk.tainted);
-    Ok((walk.imports, found))
+    found.entries.extend(tainted.entries);
+    found
 }
 
 /// The import walk over a [`PeImage`], by the backing its source is.
@@ -580,6 +600,8 @@ pub fn read_pe_delay_imports_typed(
 pub fn read_pe_delay_imports_with_diagnostics(
     image: &PeImage,
 ) -> std::result::Result<(Vec<PeImport>, Diagnostics), PeImportsError> {
+    #[cfg(test)]
+    crate::parsed_image::reads::delay_imports();
     let Some(directory_rva) = image.data_directory_rva(pe::IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT)
     else {
         return Ok((Vec::new(), Diagnostics::new()));
