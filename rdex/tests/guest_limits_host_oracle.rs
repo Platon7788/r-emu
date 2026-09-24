@@ -445,6 +445,168 @@ mod emulator {
         String::from_utf8(letters).unwrap()
     }
 
+    // --- O-V (e) and (f): a handler that removes itself ------------------
+
+    const SA: u64 = CODE + 0x900;
+    const SB: u64 = CODE + 0xa00;
+    const SC: u64 = CODE + 0xb00;
+    const SF: u64 = CODE + 0xc00;
+    /// A's and B's own handles.
+    const HANDLE_SA: u64 = DATA + 0x40;
+    const HANDLE_SB: u64 = DATA + 0x48;
+
+    /// Append `letter` to the log. Clobbers `rax`, `r9`, `r10`.
+    fn log_letter(a: &mut CodeAssembler, letter: u8) -> Result<(), IcedError> {
+        a.mov(rax, LOG_LEN)?;
+        a.mov(r9, qword_ptr(rax))?;
+        a.mov(r10, LOG)?;
+        a.mov(byte_ptr(r10 + r9), letter as u32)?;
+        a.inc(qword_ptr(rax))
+    }
+
+    /// Jump to `probe` for the probe's code, to `nested` for the nested one,
+    /// to `other` for anything else. Reads `[rcx]`.
+    fn by_code(
+        a: &mut CodeAssembler,
+        probe: CodeLabel,
+        nested: CodeLabel,
+        other: CodeLabel,
+    ) -> Result<(), IcedError> {
+        a.mov(rax, qword_ptr(rcx))?;
+        a.mov(eax, dword_ptr(rax))?;
+        a.cmp(eax, super::o_v::PROBE_CODE as i32)?;
+        a.je(probe)?;
+        a.cmp(eax, super::o_v::NESTED_CODE as i32)?;
+        a.je(nested)?;
+        a.jmp(other)
+    }
+
+    /// The emulator's answer to O-V (e) `self` — A removes itself — and (f)
+    /// `nested` — B removes itself and raises the nested code from inside
+    /// its own call, which C continues (lower-case letters). The same
+    /// handlers as the host probe's `probe_self`.
+    pub fn o_v_self_log(mode: &str) -> String {
+        let nested_mode = mode == "nested";
+        let mut executor = executor();
+        let add = trampoline(&mut executor, "AddVectoredExceptionHandler");
+        let remove = trampoline(&mut executor, "RemoveVectoredExceptionHandler");
+        let set_filter = trampoline(&mut executor, "SetUnhandledExceptionFilter");
+        let raise = trampoline(&mut executor, "RaiseException");
+
+        place(&mut executor, SA, |a| {
+            let mut probe = a.create_label();
+            let mut nested = a.create_label();
+            let mut done = a.create_label();
+            a.sub(rsp, 0x28)?;
+            by_code(a, probe, nested, done)?;
+            a.set_label(&mut probe)?;
+            log_letter(a, b'A')?;
+            if !nested_mode {
+                a.mov(rax, HANDLE_SA)?;
+                a.mov(rcx, qword_ptr(rax))?;
+                a.mov(rax, remove)?;
+                a.call(rax)?;
+            }
+            a.jmp(done)?;
+            a.set_label(&mut nested)?;
+            log_letter(a, b'a')?;
+            a.set_label(&mut done)?;
+            a.add(rsp, 0x28)?;
+            a.xor(eax, eax)?;
+            a.ret()
+        });
+        place(&mut executor, SB, |a| {
+            let mut probe = a.create_label();
+            let mut nested = a.create_label();
+            let mut done = a.create_label();
+            a.sub(rsp, 0x28)?;
+            by_code(a, probe, nested, done)?;
+            a.set_label(&mut probe)?;
+            log_letter(a, b'B')?;
+            if nested_mode {
+                a.mov(rax, HANDLE_SB)?;
+                a.mov(rcx, qword_ptr(rax))?;
+                a.mov(rax, remove)?;
+                a.call(rax)?;
+                a.mov(ecx, super::o_v::NESTED_CODE)?;
+                a.xor(edx, edx)?;
+                a.xor(r8d, r8d)?;
+                a.xor(r9d, r9d)?;
+                a.mov(rax, raise)?;
+                a.call(rax)?;
+            }
+            a.jmp(done)?;
+            a.set_label(&mut nested)?;
+            log_letter(a, b'b')?;
+            a.set_label(&mut done)?;
+            a.add(rsp, 0x28)?;
+            a.xor(eax, eax)?;
+            a.ret()
+        });
+        // C: continue the search for the probe's code, continue execution
+        // for the nested one. F: continue execution for either.
+        for (at, upper, lower, upper_continues) in [(SC, b'C', b'c', false), (SF, b'F', b'f', true)]
+        {
+            place(&mut executor, at, |a| {
+                let mut probe = a.create_label();
+                let mut nested = a.create_label();
+                let mut other = a.create_label();
+                by_code(a, probe, nested, other)?;
+                a.set_label(&mut probe)?;
+                log_letter(a, upper)?;
+                if upper_continues {
+                    a.mov(eax, 0xffff_ffffu32)?;
+                } else {
+                    a.xor(eax, eax)?;
+                }
+                a.ret()?;
+                a.set_label(&mut nested)?;
+                log_letter(a, lower)?;
+                a.mov(eax, 0xffff_ffffu32)?;
+                a.ret()?;
+                a.set_label(&mut other)?;
+                a.xor(eax, eax)?;
+                a.ret()
+            });
+        }
+
+        place(&mut executor, CODE, |a| {
+            a.sub(rsp, 0x28)?;
+            a.mov(rcx, SF)?;
+            a.mov(rax, set_filter)?;
+            a.call(rax)?;
+            for (handler, slot) in [(SA, Some(HANDLE_SA)), (SB, Some(HANDLE_SB)), (SC, None)] {
+                a.xor(ecx, ecx)?;
+                a.mov(rdx, handler)?;
+                a.mov(rax, add)?;
+                a.call(rax)?;
+                if let Some(slot) = slot {
+                    a.mov(rcx, slot)?;
+                    a.mov(qword_ptr(rcx), rax)?;
+                }
+            }
+            a.mov(ecx, super::o_v::PROBE_CODE)?;
+            a.xor(edx, edx)?;
+            a.xor(r8d, r8d)?;
+            a.xor(r9d, r9d)?;
+            a.mov(rax, raise)?;
+            a.call(rax)?;
+            a.mov(eax, 0x600du32)?;
+            a.add(rsp, 0x28)?;
+            a.ret()
+        });
+        assert_eq!(
+            run(&mut executor).expect("the O-V guest runs to its end"),
+            0x600d,
+            "the dispatch returned to the guest after RaiseException"
+        );
+        let memory = &executor.vm_context.engine.memory;
+        let len = memory.read_u64(LOG_LEN).unwrap() as usize;
+        let mut letters = vec![0u8; len.min(16)];
+        memory.read(LOG, &mut letters).unwrap();
+        String::from_utf8(letters).unwrap()
+    }
+
     // --- calling one API ---------------------------------------------------
 
     /// Call the emulated `name` with `args`, through its trampoline, as
@@ -617,8 +779,12 @@ mod emulator {
 
     /// The emulator's answer to one O-E leg: the line the host child prints,
     /// with `held_before`/`held_full` as the environment counts them.
-    pub fn o_e_line(leg: &str) -> String {
+    /// The pool starts with `held_at_start` registrations taken (the
+    /// constant, or a host child's own count).
+    pub fn o_e_line(leg: &str, held_at_start: usize) -> String {
         let mut executor = executor();
+        executor.windows_environment().unwrap().state_mut().etw =
+            rdex::winapi::etw::EtwProviders::__with_held_at_start_for_tests(held_at_start);
         let held = |executor: &mut FunctionExecutor<'_>| {
             executor.windows_environment().unwrap().state().etw.held()
         };
@@ -827,7 +993,132 @@ mod o_v {
                 u8::from(HANDLE_D.load(Ordering::SeqCst) != 0)
             );
         }
+
+        // --- (e) and (f): a handler that removes itself ------------------
+
+        static SELF_MODE: AtomicU32 = AtomicU32::new(0);
+        static HANDLE_SA: AtomicUsize = AtomicUsize::new(0);
+        static HANDLE_SB: AtomicUsize = AtomicUsize::new(0);
+        static SELF_REMOVE: AtomicU32 = AtomicU32::new(u32::MAX);
+
+        /// The code of the record, or 0 for none.
+        unsafe fn code(pointers: *mut ExceptionPointers) -> u32 {
+            // SAFETY: the dispatcher's pointers are live for the call.
+            unsafe { (*(*pointers).record).code }
+        }
+
+        unsafe extern "system" fn sa(pointers: *mut ExceptionPointers) -> i32 {
+            // SAFETY: see `code`.
+            match unsafe { code(pointers) } {
+                PROBE_CODE => {
+                    log(b'A');
+                    if SELF_MODE.load(Ordering::SeqCst) == 0 {
+                        // SAFETY: A's own handle, registered by `probe_self`.
+                        let removed = unsafe {
+                            RemoveVectoredExceptionHandler(
+                                HANDLE_SA.load(Ordering::SeqCst) as *mut c_void
+                            )
+                        };
+                        SELF_REMOVE.store(removed, Ordering::SeqCst);
+                    }
+                }
+                super::NESTED_CODE => log(b'a'),
+                _ => {}
+            }
+            CONTINUE_SEARCH
+        }
+
+        unsafe extern "system" fn sb(pointers: *mut ExceptionPointers) -> i32 {
+            // SAFETY: see `code`.
+            match unsafe { code(pointers) } {
+                PROBE_CODE => {
+                    log(b'B');
+                    if SELF_MODE.load(Ordering::SeqCst) == 1 {
+                        // SAFETY: B's own handle, then a continuable raise
+                        // that C continues.
+                        unsafe {
+                            SELF_REMOVE.store(
+                                RemoveVectoredExceptionHandler(
+                                    HANDLE_SB.load(Ordering::SeqCst) as *mut c_void
+                                ),
+                                Ordering::SeqCst,
+                            );
+                            RaiseException(super::NESTED_CODE, 0, 0, std::ptr::null());
+                        }
+                    }
+                }
+                super::NESTED_CODE => log(b'b'),
+                _ => {}
+            }
+            CONTINUE_SEARCH
+        }
+
+        unsafe extern "system" fn sc(pointers: *mut ExceptionPointers) -> i32 {
+            // SAFETY: see `code`.
+            match unsafe { code(pointers) } {
+                PROBE_CODE => {
+                    log(b'C');
+                    CONTINUE_SEARCH
+                }
+                super::NESTED_CODE => {
+                    log(b'c');
+                    CONTINUE_EXECUTION
+                }
+                _ => CONTINUE_SEARCH,
+            }
+        }
+
+        unsafe extern "system" fn sf(pointers: *mut ExceptionPointers) -> i32 {
+            // SAFETY: see `code`.
+            match unsafe { code(pointers) } {
+                PROBE_CODE => {
+                    log(b'F');
+                    CONTINUE_EXECUTION
+                }
+                super::NESTED_CODE => {
+                    log(b'f');
+                    CONTINUE_EXECUTION
+                }
+                _ => CONTINUE_SEARCH,
+            }
+        }
+
+        /// (e) `mode = "self"`: A removes itself. (f) `mode = "nested"`: B
+        /// removes itself and raises [`super::NESTED_CODE`] from inside its
+        /// own call; lower-case letters are the nested dispatch, which C
+        /// continues. Prints `O-V <mode> log=<letters> remove_self=<ret>`.
+        pub fn probe_self(mode: &str) {
+            LEN.store(0, Ordering::SeqCst);
+            SELF_MODE.store(u32::from(mode == "nested"), Ordering::SeqCst);
+            // SAFETY: as in `probe`.
+            unsafe {
+                let previous = SetUnhandledExceptionFilter(Some(sf));
+                let ha = AddVectoredExceptionHandler(0, sa);
+                let hb = AddVectoredExceptionHandler(0, sb);
+                let hc = AddVectoredExceptionHandler(0, sc);
+                assert!(!ha.is_null() && !hb.is_null() && !hc.is_null());
+                HANDLE_SA.store(ha as usize, Ordering::SeqCst);
+                HANDLE_SB.store(hb as usize, Ordering::SeqCst);
+                RaiseException(PROBE_CODE, 0, 0, std::ptr::null());
+                for handle in [ha, hb, hc] {
+                    RemoveVectoredExceptionHandler(handle);
+                }
+                SetUnhandledExceptionFilter(previous);
+            }
+            let len = LEN.load(Ordering::SeqCst).min(LOG.len());
+            let letters: String = LOG[..len]
+                .iter()
+                .map(|b| b.load(Ordering::SeqCst) as char)
+                .collect();
+            println!(
+                "O-V {mode} log={letters} remove_self={}",
+                SELF_REMOVE.load(Ordering::SeqCst)
+            );
+        }
     }
+
+    /// The code of the exception (f) raises inside B's own call.
+    pub const NESTED_CODE: u32 = 0xE0A1_B2C4;
 }
 
 /// What this host answered, 2026-09-24 (Windows 10.0.26200, x64): with D
@@ -840,6 +1131,17 @@ mod o_v {
 const O_V_RECORDED_TAIL: &str = "ACDF";
 const O_V_RECORDED_HEAD: &str = "ACF";
 
+/// (e), measured the same day (fix round 1): A removes **itself** and
+/// continues the search — `ABCF`, the dispatch goes on to B.
+const O_V_RECORDED_SELF: &str = "ABCF";
+
+/// (f), measured the same day: B removes itself, then raises a second code
+/// from inside its own call (lower case; C continues it) — `ABabcCF`. The
+/// nested dispatch **still calls B**: a handler removed while it runs stays
+/// in the list until its call returns (ntdll's per-entry reference count),
+/// and only then is it unlinked, so the outer dispatch goes on to C.
+const O_V_RECORDED_NESTED: &str = "ABabcCF";
+
 #[test]
 fn o_v_the_vectored_list_under_a_dispatch_is_the_hosts() {
     #[cfg(all(windows, target_arch = "x86_64"))]
@@ -847,16 +1149,25 @@ fn o_v_the_vectored_list_under_a_dispatch_is_the_hosts() {
         if probe::role().as_deref() == Some("o-v") {
             o_v::host::probe("tail", false);
             o_v::host::probe("head", true);
+            o_v::host::probe_self("self");
+            o_v::host::probe_self("nested");
             return;
         }
     }
     // C4: the emulator, on the same registrations.
     let tail = emulator::o_v_log(false);
     let head = emulator::o_v_log(true);
+    let own = emulator::o_v_self_log("self");
+    let nested = emulator::o_v_self_log("nested");
     assert_eq!(
-        (tail.as_str(), head.as_str()),
-        (O_V_RECORDED_TAIL, O_V_RECORDED_HEAD),
-        "the emulator's dispatch does not read the vectored list the way the host was measured to (D at the tail, D at the head)"
+        (tail.as_str(), head.as_str(), own.as_str(), nested.as_str()),
+        (
+            O_V_RECORDED_TAIL,
+            O_V_RECORDED_HEAD,
+            O_V_RECORDED_SELF,
+            O_V_RECORDED_NESTED
+        ),
+        "the emulator's dispatch does not read the vectored list the way the host was measured to (D at the tail, D at the head, A removing itself, B removing itself and raising inside its own call)"
     );
     if host_leg_skips() {
         return;
@@ -868,13 +1179,18 @@ fn o_v_the_vectored_list_under_a_dispatch_is_the_hosts() {
             "o-v",
             std::time::Duration::from_secs(60),
         );
-        let host_tail = o_v::parse(&out, "tail");
-        let host_head = o_v::parse(&out, "head");
-        eprintln!("O-V: host tail={host_tail} head={host_head}; emulator tail={tail} head={head}");
+        let host: Vec<String> = ["tail", "head", "self", "nested"]
+            .into_iter()
+            .map(|mode| o_v::parse(&out, mode))
+            .collect();
+        eprintln!(
+            "O-V: host tail={} head={} self={} nested={}; emulator tail={tail} head={head} self={own} nested={nested}",
+            host[0], host[1], host[2], host[3]
+        );
         assert_eq!(
-            (host_tail.as_str(), host_head.as_str()),
-            (tail.as_str(), head.as_str()),
-            "this host's dispatch (left) and the emulator's (right) call different handlers: D at the tail, D at the head"
+            host,
+            vec![tail, head, own, nested],
+            "this host's dispatch (left) and the emulator's (right) call different handlers: D at the tail, D at the head, A removing itself, B removing itself and raising inside its own call"
         );
         for mode in ["tail", "head"] {
             assert_eq!(
@@ -886,6 +1202,13 @@ fn o_v_the_vectored_list_under_a_dispatch_is_the_hosts() {
                 probe::number(&out, &format!("O-V {mode}"), "d_registered"),
                 1,
                 "the host refused to register D inside A"
+            );
+        }
+        for mode in ["self", "nested"] {
+            assert_eq!(
+                probe::number(&out, &format!("O-V {mode}"), "remove_self"),
+                1,
+                "the host refused a handler's removal of itself inside its own call"
             );
         }
     }
@@ -1229,6 +1552,9 @@ fn o_h_the_handle_table_limit_is_the_hosts() {
 #[test]
 fn the_default_table_holds_the_hosts_limit() {
     use rdex::winapi::object::{CreateOutcome, HandleTable, PROCESS_HANDLE_TABLE_ENTRIES};
+    // About 600 MB for about a second: never while the O-H child holds its
+    // 16.7 million kernel objects.
+    let _heavy = one_heavy_thing_at_a_time();
     let before = counting::live();
     let mut table = HandleTable::new();
     let mut last = 0;
@@ -1504,9 +1830,8 @@ fn o_e_the_etw_registration_limit_is_the_hosts() {
             return;
         }
     }
-    let mut emulated = Vec::new();
     for (leg, pre) in [("a", 0), ("b", 0), ("c", 100)] {
-        let line = emulator::o_e_line(leg);
+        let line = emulator::o_e_line(leg, ETW_REGISTRATIONS_HELD_AT_START);
         eprintln!("emulator: {line}");
         assert_eq!(
             number_of(&line, "held_before"),
@@ -1519,7 +1844,6 @@ fn o_e_the_etw_registration_limit_is_the_hosts() {
         assert_eq!(number_of(&line, "status"), u64::from(ERROR_OUTOFMEMORY));
         assert_eq!(number_of(&line, "last_error"), u64::from(ERROR_OUTOFMEMORY));
         assert_eq!(number_of(&line, "out_after_failure"), 0);
-        emulated.push(line);
     }
 
     if host_leg_skips() {
@@ -1527,7 +1851,7 @@ fn o_e_the_etw_registration_limit_is_the_hosts() {
     }
     #[cfg(all(windows, target_arch = "x86_64"))]
     {
-        for (leg, emulated) in ["a", "b", "c"].into_iter().zip(&emulated) {
+        for (leg, pre) in [("a", 0u64), ("b", 0), ("c", 100)] {
             let out = probe::run(
                 "o_e_the_etw_registration_limit_is_the_hosts",
                 &format!("o-e-{leg}"),
@@ -1535,6 +1859,12 @@ fn o_e_the_etw_registration_limit_is_the_hosts() {
             );
             let line = line_of(&out, "O-E ");
             eprintln!("host: {line}");
+            // The shape, with the emulator started from the host child's own
+            // start-up count, so a host whose DLLs register a different
+            // number is still compared.
+            let host_start = number_of(&line, "held_before") - pre;
+            let emulated = &emulator::o_e_line(leg, host_start as usize);
+            eprintln!("emulator at the host's start count: {emulated}");
             assert_eq!(
                 number_of(&line, "held_full"),
                 ETW_REGISTRATIONS_PER_PROCESS as u64,
@@ -1557,9 +1887,15 @@ fn o_e_the_etw_registration_limit_is_the_hosts() {
                 assert_eq!(
                     field_of(emulated, key),
                     field_of(&line, key),
-                    "leg {leg}, `{key}`: the emulator's pool answers differently from this host's (held_before is ETW_REGISTRATIONS_HELD_AT_START, this binary's own baseline)\n  emulator: {emulated}\n  host: {line}"
+                    "leg {leg}, `{key}`: the emulator's pool answers differently from this host's, both starting from the host child's own count\n  emulator: {emulated}\n  host: {line}"
                 );
             }
+            // Apart from the shape: the constant every guest starts from is
+            // this count. Only a host change can move it.
+            assert_eq!(
+                host_start, ETW_REGISTRATIONS_HELD_AT_START as u64,
+                "leg {leg}: this binary's fresh process held {host_start} ETW registrations at start, not ETW_REGISTRATIONS_HELD_AT_START; re-record ETW_REGISTRATIONS_HELD_AT_START (it is this test binary's start-up count on this Windows build). This is not an emulator defect: the shape above matched at the host's own count"
+            );
         }
     }
 }
@@ -1629,9 +1965,58 @@ mod counting {
 static ALLOCATOR: counting::Counting = counting::Counting;
 
 /// D3: the most host bytes one live handle may cost — the design's
-/// threshold for moving to slabs (task-h2-design.md §4). The two trees the
-/// slabs replaced measured 148.6.
+/// threshold (task-h2-design.md §4). The two trees of the first version
+/// measured 148.6; the live map plus object slab measure 53.2 at a million
+/// and 51.7 at the full table.
 const D3_CEILING: f64 = 64.0;
+
+/// Hold the lock the host children take, so an in-process test of the same
+/// size class never runs while one of them does. (No children run on a host
+/// that is not Windows on x86-64, so there is nothing to wait for there.)
+fn one_heavy_thing_at_a_time() -> Option<std::sync::MutexGuard<'static, ()>> {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        Some(
+            probe::ONE_CHILD_AT_A_TIME
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    {
+        None
+    }
+}
+
+/// I1 (fix round 1 of H2-D): a create/close loop holds the table's host
+/// memory flat. With nothing live, a million cycles must leave the table
+/// holding what it held after the first: the numbering never reuses a
+/// value, and a closed handle must cost nothing. The slab this replaced grew
+/// by 4 bytes a cycle (4 MB here, 4 GiB at the numbering's end).
+#[test]
+fn a_create_close_loop_holds_the_tables_host_memory_flat() {
+    use rdex::winapi::object::{CreateOutcome, HandleTable};
+    const CYCLES: usize = 1_000_000;
+    let mut table = HandleTable::new();
+    let cycle = |table: &mut HandleTable| {
+        let CreateOutcome::Created(handle) = table.create_event(false, false, None) else {
+            panic!("an empty table has room");
+        };
+        table.close(handle);
+    };
+    cycle(&mut table);
+    let after_one = counting::live();
+    for _ in 1..CYCLES {
+        cycle(&mut table);
+    }
+    let grown = counting::live() - after_one;
+    eprintln!("I1: {CYCLES} create/close cycles grew the table by {grown} host bytes");
+    assert_eq!(table.live_handles(), 0);
+    assert!(
+        grown <= 1024,
+        "{CYCLES} create/close cycles with nothing live grew the table by {grown} host bytes: a closed handle still costs memory"
+    );
+}
 
 /// D3: what one live handle costs the host, for a million unnamed events,
 /// counted by this thread's allocator.

@@ -547,10 +547,6 @@ enum ObjectSlot {
 /// The end of the object slab's free list.
 const NO_FREE_OBJECT: u32 = u32::MAX;
 
-/// A slot of the handle slab that names no object: the handle was issued and
-/// has been closed.
-const CLOSED_SLOT: u32 = u32::MAX;
-
 /// What a handle is, from this table's point of view.
 ///
 /// The three arms get three different answers; see the module docs for why the
@@ -626,26 +622,31 @@ pub enum CloseOutcome {
 /// there is no layout behind it a guest could read and nothing an invented one
 /// would be faithful to.
 ///
-/// # Two slabs, not two trees (task H2-D)
+/// # Sized by the live handles, not by the handles ever issued (task H2-D)
 ///
 /// The table can be asked to hold [`PROCESS_HANDLE_TABLE_ENTRIES`] live
 /// handles, because Windows lets a process hold that many. With a
 /// `BTreeMap` of handles and one of objects that cost **148.6 host bytes per
 /// live unnamed handle**, measured (`tests/guest_limits_host_oracle.rs`, D3,
-/// a million events), about 2.5 GB at the limit. So handles and objects live
-/// in two vectors instead:
+/// a million events), about 2.5 GB at the limit. So:
 ///
-/// - **handles** — one `u32` per handle ever issued, at index
-///   `(handle - FIRST_OBJECT_HANDLE) / 4`: the object it names, or
-///   a closed marker. The numbering is monotonic (module docs), so the index
-///   is the arithmetic that already told "closed" from "never issued". The
-///   price: a slot is kept for every handle ever issued, closed ones too — 4
-///   bytes each, so a guest that creates and closes in a loop grows it by 4
-///   bytes a call (4 GiB at the numbering's end, [`LAST_OBJECT_HANDLE`],
-///   after about 1.07 billion calls, which the run's call budget bounds).
+/// - **handles** — a high-water mark, `next_index`, and a map from index
+///   `(handle - FIRST_OBJECT_HANDLE) / 4` to the object, holding **live**
+///   handles only. "Issued" is `index < next_index`, "live" is "in the map",
+///   and "closed" is the one without the other: that is all the numbering's
+///   closed-versus-never-issued split needs, so a closed handle costs
+///   nothing. (Fix round 1 of H2-D: the first version kept a `u32` slot per
+///   handle **ever issued**, which a create/close loop grew without limit —
+///   67 MB after ten million cycles with nothing live, 4 GiB at the end of
+///   the numbering's 1,040,187,391 values — and no default budget reaches
+///   this table.) A `BTreeMap` rather than a hash map: the keys arrive in
+///   order, so its leaves fill to a steady half and there is no rehash that
+///   holds two tables at once at sixteen million entries; lookups are
+///   deterministic and need no hasher.
 /// - **objects** — a slab with a free list: object numbers are this table's
 ///   own, never shown to a guest, so they are reused and the slab is as long
-///   as the most objects ever alive at once.
+///   as the most objects ever alive at once, which the live-handle limit
+///   bounds.
 ///
 /// Flags (`HANDLE_FLAG_*`) are kept only for handles that have any, and names
 /// only for objects that have one. Handles seeded from a dump sit below
@@ -653,10 +654,14 @@ pub enum CloseOutcome {
 /// map of their own.
 #[derive(Debug)]
 pub struct HandleTable {
-    /// The object each issued handle names, or [`CLOSED_SLOT`]; index
-    /// `(handle - FIRST_OBJECT_HANDLE) / OBJECT_HANDLE_STRIDE`, so the next
-    /// handle to issue is the one at `issued.len()`.
-    issued: Vec<u32>,
+    /// How many handle values the numbering has issued: the next handle is
+    /// the one at this index, `FIRST_OBJECT_HANDLE + 4 * next_index`.
+    next_index: u32,
+    /// Every **live** issued handle, by index
+    /// `(handle - FIRST_OBJECT_HANDLE) / OBJECT_HANDLE_STRIDE`: the object it
+    /// names. A closed handle is removed, so the map is as large as the live
+    /// handles and no larger.
+    live: BTreeMap<u32, u32>,
     /// Live handles seeded from a dump: value → object.
     seeded: BTreeMap<u64, u32>,
     /// The `HANDLE_FLAG_*` bits of every live handle that has any.
@@ -707,7 +712,8 @@ impl HandleTable {
     /// answers without creating sixteen million objects.
     pub fn with_table_limit(limit: usize) -> Self {
         Self {
-            issued: Vec::new(),
+            next_index: 0,
+            live: BTreeMap::new(),
             seeded: BTreeMap::new(),
             flags: BTreeMap::new(),
             objects: Vec::new(),
@@ -728,11 +734,12 @@ impl HandleTable {
 
     /// The next handle value to issue.
     fn next_handle(&self) -> u64 {
-        FIRST_OBJECT_HANDLE + self.issued.len() as u64 * OBJECT_HANDLE_STRIDE
+        FIRST_OBJECT_HANDLE + u64::from(self.next_index) * OBJECT_HANDLE_STRIDE
     }
 
-    /// The slab index of a value this table's numbering can have issued.
-    fn issued_index(&self, handle: u64) -> Option<usize> {
+    /// The index of a value this table's numbering has issued, live or
+    /// closed: below the high-water mark `next_index`.
+    fn issued_index(&self, handle: u64) -> Option<u32> {
         if handle < FIRST_OBJECT_HANDLE {
             return None;
         }
@@ -740,17 +747,14 @@ impl HandleTable {
         if !offset.is_multiple_of(OBJECT_HANDLE_STRIDE) {
             return None;
         }
-        let index = usize::try_from(offset / OBJECT_HANDLE_STRIDE).ok()?;
-        (index < self.issued.len()).then_some(index)
+        let index = u32::try_from(offset / OBJECT_HANDLE_STRIDE).ok()?;
+        (index < self.next_index).then_some(index)
     }
 
     /// The object a live handle names.
     fn object_of(&self, handle: u64) -> Option<u32> {
         match self.issued_index(handle) {
-            Some(index) => {
-                let object = self.issued[index];
-                (object != CLOSED_SLOT).then_some(object)
-            }
+            Some(index) => self.live.get(&index).copied(),
             None => self.seeded.get(&handle).copied(),
         }
     }
@@ -962,7 +966,8 @@ impl HandleTable {
     fn issue(&mut self, object: u32) -> std::result::Result<u64, IssueRefusal> {
         self.room()?;
         let handle = self.next_handle();
-        self.issued.push(object);
+        self.live.insert(self.next_index, object);
+        self.next_index += 1;
         self.live_handles += 1;
         self.live_object_mut(object).handles += 1;
         Ok(handle)
@@ -1266,7 +1271,9 @@ impl HandleTable {
             return CloseOutcome::Protected;
         }
         match self.issued_index(handle) {
-            Some(index) => self.issued[index] = CLOSED_SLOT,
+            Some(index) => {
+                self.live.remove(&index);
+            }
             None => {
                 self.seeded.remove(&handle);
             }
@@ -2420,6 +2427,9 @@ mod tests {
             last = handle;
         }
         assert_eq!(table.live_handles(), 4, "the seeded handle counts");
+        // Counted before any refused call, so a refusal that left an object
+        // behind moves it.
+        let objects = table.live_objects();
         assert_eq!(
             table.create_event(false, false, None),
             CreateOutcome::TableFull
@@ -2444,7 +2454,6 @@ mod tests {
             "no such name is still no such name"
         );
         assert_eq!(table.duplicate(named, false), Err(IssueRefusal::TableFull));
-        let objects = table.live_objects();
         assert_eq!(
             table.live_objects(),
             objects,

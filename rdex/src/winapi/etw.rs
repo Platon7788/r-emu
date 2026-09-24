@@ -304,6 +304,20 @@ impl EtwProviders {
         }
     }
 
+    /// **Test door.** A pool whose process is taken to start with `held`
+    /// registrations rather than [`ETW_REGISTRATIONS_HELD_AT_START`] — so the
+    /// host oracle can hold the emulator to a host child's shape at that
+    /// child's own measured start-up count, which a Windows update or a DLL
+    /// the test binary loads can move (`tests/guest_limits_host_oracle.rs`,
+    /// O-E). Not part of the API.
+    #[doc(hidden)]
+    pub fn __with_held_at_start_for_tests(held: usize) -> Self {
+        Self {
+            held_at_start: held,
+            ..Self::new()
+        }
+    }
+
     /// How many registrations the process holds, the guest's and the ones it
     /// started with: the count [`ETW_REGISTRATIONS_PER_PROCESS`] is held
     /// against.

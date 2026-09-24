@@ -898,7 +898,10 @@ impl ExceptionState {
     }
 
     /// The registered vectored handlers in the order a dispatch calls them:
-    /// `(handle, handler address)`.
+    /// `(handle, handler address)`. A handler removed while a call of it is
+    /// in flight is still here, as it is still in the host's list, until
+    /// that call returns (and so is it counted by
+    /// [`vectored_len`](Self::vectored_len)).
     pub fn vectored_handlers(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
         self.vectored
             .by_seq
@@ -957,6 +960,14 @@ const FIRST_VECTORED_HANDLE: u64 = 0x0000_7FFE_2000_0010;
 /// D registered at the head instead, D is not called. A position below the
 /// cursor is never reached and an entry gone from the map is never read,
 /// which is those two answers by construction.
+///
+/// Two more, measured in fix round 1 of task H2-C. A handler that removes
+/// **itself** is followed by the next one (`ABCF`): the cursor need not be
+/// in the map. And a handler that removes itself and then raises inside its
+/// own call is **called again** by the nested dispatch (`ABabcCF`): the host
+/// counts the calls in flight on each entry and unlinks a removed one only
+/// when the last returns, so this list does the same (`running`,
+/// `removed`, [`VectoredList::end_call`]).
 #[derive(Debug, Clone, Default)]
 struct VectoredList {
     /// Position → the registration there.
@@ -998,6 +1009,13 @@ impl PartialOrd for Seq {
 struct VectoredEntry {
     handle: u64,
     handler: u64,
+    /// How many calls of this handler are in flight: a dispatch raised
+    /// inside the handler calls it again (O-V (f)).
+    running: u32,
+    /// Removed while a call of it was in flight: it stays in the list, and a
+    /// nested dispatch still calls it, until the last such call returns —
+    /// ntdll's per-entry reference count, measured (O-V (f)).
+    removed: bool,
 }
 
 impl Clone for VectoredEntry {
@@ -1006,6 +1024,8 @@ impl Clone for VectoredEntry {
         Self {
             handle: self.handle,
             handler: self.handler,
+            running: self.running,
+            removed: self.removed,
         }
     }
 }
@@ -1042,22 +1062,66 @@ impl VectoredList {
             self.back += 1;
             seq
         };
-        self.by_seq.insert(seq, VectoredEntry { handle, handler });
+        self.by_seq.insert(
+            seq,
+            VectoredEntry {
+                handle,
+                handler,
+                running: 0,
+                removed: false,
+            },
+        );
         self.by_handle.insert(handle, seq);
     }
 
     /// Unregister `handle`; `false` when nothing is registered under it.
+    ///
+    /// A handler with a call in flight (it is removing itself, or a handler
+    /// of a nested dispatch is removing it) is not unlinked yet: it is
+    /// marked, a nested dispatch still calls it, and [`end_call`](Self::end_call)
+    /// unlinks it when the last call returns. That is the host's answer
+    /// (O-V (f)): a handler that removes itself and then raises is called
+    /// again by the nested dispatch. Its handle is gone at once, so a second
+    /// removal answers `false` (not measured on the host).
     fn remove(&mut self, handle: u64) -> bool {
-        match self.by_handle.remove(&handle) {
-            Some(seq) => self.by_seq.remove(&seq).is_some(),
+        let Some(seq) = self.by_handle.remove(&handle) else {
+            return false;
+        };
+        match self.by_seq.get_mut(&seq) {
+            Some(entry) if entry.running > 0 => {
+                entry.removed = true;
+                true
+            }
+            Some(_) => self.by_seq.remove(&seq).is_some(),
             None => false,
+        }
+    }
+
+    /// A dispatch is about to call the handler at `at`.
+    fn begin_call(&mut self, at: Seq) {
+        if let Some(entry) = self.by_seq.get_mut(&at) {
+            entry.running += 1;
+        }
+    }
+
+    /// The call of the handler at `at` returned (or the run ended inside
+    /// it): unlink it if it was removed meanwhile and no other call of it is
+    /// in flight.
+    fn end_call(&mut self, at: Seq) {
+        if let Some(entry) = self.by_seq.get_mut(&at) {
+            entry.running = entry.running.saturating_sub(1);
+            if entry.running == 0 && entry.removed {
+                self.by_seq.remove(&at);
+            }
         }
     }
 
     /// The registration a dispatch calls after the one at `cursor` (the
     /// first, for `None`), with its position: the list as it is **now**,
-    /// so a handler removed since is skipped and one added at the tail is
-    /// reached.
+    /// so a handler removed since is skipped (unless a call of it is still
+    /// in flight, see [`remove`](Self::remove)) and one added at the tail is
+    /// reached. The cursor need not be in the list any more: a handler that
+    /// removed itself is followed by the next one (O-V (e)).
     fn next_after(&self, cursor: Option<Seq>) -> Option<(Seq, u64)> {
         let next = match cursor {
             None => self.by_seq.iter().next(),
@@ -2194,6 +2258,9 @@ impl WindowsEnvironment {
         let mut cursor = None;
         while let Some((at, handler)) = self.state.exceptions.vectored.next_after(cursor) {
             cursor = Some(at);
+            // In flight from here until it returns: a removal meanwhile
+            // (its own, or a nested dispatch's) leaves it linked until then.
+            self.state.exceptions.vectored.begin_call(at);
             let outcome = self.call_guest(
                 engine,
                 rest,
@@ -2201,7 +2268,9 @@ impl WindowsEnvironment {
                 &[pointers_at],
                 &format!("the vectored exception handler at {handler:#x}"),
                 Some(record),
-            )?;
+            );
+            self.state.exceptions.vectored.end_call(at);
+            let outcome = outcome?;
             match outcome {
                 CallOutcome::Returned(value) => {
                     if value as u32 as i32 == EXCEPTION_CONTINUE_EXECUTION {
@@ -3832,6 +3901,77 @@ mod tests {
             );
             assert_eq!(read_after, read_before, "a removal copies no entry out");
         }
+    }
+
+    /// O-V (e), a handler that removes itself during its own call.
+    #[test]
+    fn a_handler_that_removes_itself_is_followed_by_the_next_one() {
+        // O-V (e): A, B, C; A's call removes A. The dispatch goes on to B.
+        let mut state = ExceptionState::default();
+        let a = state.add_vectored(false, 0xA);
+        state.add_vectored(false, 0xB);
+        state.add_vectored(false, 0xC);
+        let (at_a, first) = state.vectored.next_after(None).unwrap();
+        assert_eq!(first, 0xA);
+        state.vectored.begin_call(at_a);
+        assert!(state.remove_vectored(a));
+        assert!(!state.remove_vectored(a), "its handle is gone at once");
+        state.vectored.end_call(at_a);
+        assert_eq!(
+            state.vectored.next_after(Some(at_a)).map(|(_, h)| h),
+            Some(0xB),
+            "the cursor's own entry is gone and the next one follows"
+        );
+        assert_eq!(
+            state
+                .vectored_handlers()
+                .map(|(_, h)| h)
+                .collect::<Vec<_>>(),
+            vec![0xB, 0xC]
+        );
+    }
+
+    /// O-V (f): B removes itself inside its own call and raises; the nested
+    /// dispatch still calls B, and B is unlinked only when its outer call
+    /// returns — then the outer dispatch goes on to C.
+    #[test]
+    fn a_handler_removed_during_its_own_call_stays_until_the_call_returns() {
+        let mut state = ExceptionState::default();
+        state.add_vectored(false, 0xA);
+        let b = state.add_vectored(false, 0xB);
+        state.add_vectored(false, 0xC);
+        let (at_a, _) = state.vectored.next_after(None).unwrap();
+        let (at_b, second) = state.vectored.next_after(Some(at_a)).unwrap();
+        assert_eq!(second, 0xB);
+        state.vectored.begin_call(at_b);
+        assert!(state.remove_vectored(b));
+
+        // The nested dispatch, from the start, calling each handler it meets.
+        let mut nested = Vec::new();
+        let mut cursor = None;
+        while let Some((at, handler)) = state.vectored.next_after(cursor) {
+            state.vectored.begin_call(at);
+            nested.push(handler);
+            state.vectored.end_call(at);
+            cursor = Some(at);
+        }
+        assert_eq!(
+            nested,
+            vec![0xA, 0xB, 0xC],
+            "B is still linked while it runs"
+        );
+        assert_eq!(state.vectored_len(), 3);
+
+        state.vectored.end_call(at_b);
+        assert_eq!(
+            state.vectored_len(),
+            2,
+            "unlinked when its own call returned"
+        );
+        assert_eq!(
+            state.vectored.next_after(Some(at_b)).map(|(_, h)| h),
+            Some(0xC)
+        );
     }
 
     /// The cursor's rule, which is the host's (O-V): a handler removed after
