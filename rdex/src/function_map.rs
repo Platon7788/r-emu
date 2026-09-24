@@ -778,13 +778,15 @@ pub struct FunctionMap {
     candidates: Vec<Candidate>,
     data: Vec<DataSymbol>,
     /// `(begin, end, index into functions)` of every extent and fragment,
-    /// sorted by `begin`.
+    /// sorted by `begin`. Built from `functions`, never serialised.
+    #[cfg_attr(feature = "serde", serde(skip_serializing))]
     ranges: Vec<(u32, u32, u32)>,
     /// Disjoint `(begin, end, index into data)` segments, sorted: in each,
     /// the data symbol with the greatest start among those covering it —
     /// built once by a sweep, so a lookup is one binary search whatever the
     /// symbols' overlap (fix round 1, M7: a hostile export-directory size
     /// covering the image no longer turns each lookup into a walk).
+    #[cfg_attr(feature = "serde", serde(skip_serializing))]
     data_segments: Vec<(u32, u32, u32)>,
     /// Comparisons and steps the build made resolving starts against
     /// extents and fragments, following chains and naming vtable slots —
@@ -804,8 +806,13 @@ pub struct FunctionMap {
     fingerprint: FunctionMapFingerprint,
 }
 
-/// What `serde` reads a [`FunctionMap`] from: every field but the
-/// fingerprint, which [`From`] takes afresh from the facts read.
+/// What `serde` reads a [`FunctionMap`] from: the facts, the build's
+/// accounting and the diagnostics. **Not** the lookup indexes and not the
+/// fingerprint: [`From`] builds both afresh from the facts read
+/// (`function_ranges`, `data_segments`, `sealed`), so a blob carrying stale
+/// or edited indexes (an older rdex's, a hand-edited one; serde ignores the
+/// fields it does not name) cannot make two `==` maps answer a lookup
+/// differently (task R7 fix round 1, M2).
 #[cfg(feature = "serde")]
 #[derive(serde::Deserialize)]
 struct FunctionMapWire {
@@ -814,8 +821,6 @@ struct FunctionMapWire {
     functions: Vec<Function>,
     candidates: Vec<Candidate>,
     data: Vec<DataSymbol>,
-    ranges: Vec<(u32, u32, u32)>,
-    data_segments: Vec<(u32, u32, u32)>,
     work: u64,
     diagnostics: Diagnostics,
     managed: Option<Box<ManagedImage>>,
@@ -830,8 +835,6 @@ impl From<FunctionMapWire> for FunctionMap {
             functions,
             candidates,
             data,
-            ranges,
-            data_segments,
             work,
             diagnostics,
             managed,
@@ -839,11 +842,11 @@ impl From<FunctionMapWire> for FunctionMap {
         FunctionMap {
             base,
             is_64_bit,
+            ranges: function_ranges(&functions),
+            data_segments: data_segments(&data),
             functions,
             candidates,
             data,
-            ranges,
-            data_segments,
             work,
             diagnostics,
             managed,
@@ -900,15 +903,17 @@ impl PartialEq for FunctionMap {
         // fingerprint that differs where the facts do not, or agrees where
         // they differ, is an encoding that hashes more or less than
         // `facts_eq` compares — a bug in one of the two, not a collision.
-        #[cfg(debug_assertions)]
-        {
+        // Each half runs at most once either way.
+        if cfg!(debug_assertions) {
             let same_facts = self.facts_eq(other);
-            debug_assert_eq!(
+            assert_eq!(
                 same_hash, same_facts,
                 "FunctionMap's fingerprint and its facts disagree: fingerprint.rs and facts_eq list different fields"
             );
+            same_facts
+        } else {
+            same_hash && self.facts_eq(other)
         }
-        same_hash && self.facts_eq(other)
     }
 }
 
@@ -1805,17 +1810,7 @@ impl FunctionMap {
         }
 
         // --- The lookup index.
-        let mut ranges: Vec<(u32, u32, u32)> = Vec::new();
-        for (index, function) in functions.iter().enumerate() {
-            let index = u32::try_from(index).unwrap_or(u32::MAX);
-            if let Some(extent) = &function.extent {
-                ranges.push((extent.start, extent.end, index));
-            }
-            for fragment in &function.fragments {
-                ranges.push((fragment.start, fragment.end, index));
-            }
-        }
-        ranges.sort_unstable();
+        let ranges = function_ranges(&functions);
         let mut data = std::mem::take(&mut b.data);
         data.sort_by(|a, b| (a.start, &a.name).cmp(&(b.start, &b.name)));
         data.dedup_by(|a, b| a.start == b.start && a.name == b.name);
@@ -2054,15 +2049,9 @@ impl FunctionMap {
                 code,
             });
         }
-        let mut ranges: Vec<(u32, u32, u32)> = functions
-            .iter()
-            .enumerate()
-            .filter_map(|(index, f)| {
-                let extent = f.extent.as_ref()?;
-                Some((extent.start, extent.end, u32::try_from(index).ok()?))
-            })
-            .collect();
-        ranges.sort_unstable();
+        // The same index a native map builds: a managed function has no
+        // fragments, so it is its extents.
+        let ranges = function_ranges(&functions);
         let methods = image.methods().count();
         let mut diagnostics = image.diagnostics.clone();
         diagnostics.push(Refusal::note(
@@ -2589,6 +2578,25 @@ fn load_config_pointer_slots(image: &PeImage) -> Vec<u32> {
             rva_of(image, va)
         })
         .collect()
+}
+
+/// `(begin, end, index into functions)` of every extent and fragment, sorted
+/// — the function half of the lookup index, built from the facts alone, by
+/// every constructor and by a `serde` read (which never takes an index it is
+/// handed; task R7 fix round 1, M2).
+fn function_ranges(functions: &[Function]) -> Vec<(u32, u32, u32)> {
+    let mut ranges: Vec<(u32, u32, u32)> = Vec::new();
+    for (index, function) in functions.iter().enumerate() {
+        let index = u32::try_from(index).unwrap_or(u32::MAX);
+        if let Some(extent) = &function.extent {
+            ranges.push((extent.start, extent.end, index));
+        }
+        for fragment in &function.fragments {
+            ranges.push((fragment.start, fragment.end, index));
+        }
+    }
+    ranges.sort_unstable();
+    ranges
 }
 
 /// The disjoint segments of `data` (sorted by start): at every point, the
@@ -3662,11 +3670,17 @@ mod facts_tests {
     };
     use proptest::prelude::*;
 
-    /// The fingerprint of [`every_variant`], hex. Re-take it only with a new
-    /// `fingerprint::DOMAIN`: a different number under the same domain string
-    /// is a fingerprint that moved for maps a consumer has already stored.
+    /// The fingerprint of [`every_variant`], hex. Re-take it when
+    /// `every_variant` itself changes (a fix-round-1 re-take: a second managed
+    /// type, type ref and IL body, so every repeated `Option` is both `None` and
+    /// `Some`; the one-per-image ones are `Some` and their flips take them to `None`);
+    /// for a change to the encoding, only with a new `fingerprint::DOMAIN` — a
+    /// different number for the same facts under the same domain string is a
+    /// fingerprint that moved for maps a consumer has already stored. The
+    /// constant is the last line of defence, not the first: the tag and
+    /// per-field tests below hold the encoding whatever the constant says.
     const EVERY_VARIANT_FINGERPRINT: &str =
-        "3308319e2f75232afc2da7729419072aeb7e37e076d501c0fd8a9896657d6f84";
+        "423548ca57fa9216185678389f7db8493d25f615dc1aaa0667f4aaec9f273404";
 
     fn every_entry_kind() -> Vec<Evidence> {
         [
@@ -3755,6 +3769,16 @@ mod facts_tests {
             methods.push(method(3 + i as u32, Some(Err(error))));
         }
         methods[1].rva = None;
+        // A body whose `LocalVarSigTok` is nil, beside the one whose is not.
+        methods.push(method(
+            10,
+            Some(Ok(IlBody {
+                local_var_sig: None,
+                more_sections: false,
+                init_locals: true,
+                ..body
+            })),
+        ));
         let version = AssemblyVersion {
             major: 1,
             minor: 2,
@@ -3790,29 +3814,53 @@ mod facts_tests {
                 name: "Fixture.dll".to_string(),
                 mvid: Some([7; 16]),
             },
-            types: vec![ManagedType {
-                token: Token(0x0200_0002),
-                flags: 0x0010_0001,
-                namespace: "Ns".to_string(),
-                name: "Widget".to_string(),
-                full_name: "Ns.Widget".to_string(),
-                extends: Some(Token(0x0100_0001)),
-                enclosing: None,
-                generic_params: vec![generic.clone()],
-                fields: vec![ManagedField {
-                    token: Token(0x0400_0001),
-                    flags: 1,
-                    name: "count".to_string(),
-                    signature: vec![0x06, 0x08],
-                }],
-                methods,
-            }],
-            type_refs: vec![ManagedTypeRef {
-                token: Token(0x0100_0001),
-                resolution_scope: Some(Token(0x2300_0001)),
-                namespace: "System".to_string(),
-                name: "Object".to_string(),
-            }],
+            types: vec![
+                ManagedType {
+                    token: Token(0x0200_0002),
+                    flags: 0x0010_0001,
+                    namespace: "Ns".to_string(),
+                    name: "Widget".to_string(),
+                    full_name: "Ns.Widget".to_string(),
+                    extends: Some(Token(0x0100_0001)),
+                    enclosing: None,
+                    generic_params: vec![generic.clone()],
+                    fields: vec![ManagedField {
+                        token: Token(0x0400_0001),
+                        flags: 1,
+                        name: "count".to_string(),
+                        signature: vec![0x06, 0x08],
+                    }],
+                    methods,
+                },
+                // Nested in the type above: `enclosing` is `Some` here and
+                // `None` there, `extends` the other way round.
+                ManagedType {
+                    token: Token(0x0200_0003),
+                    flags: 0x0000_0002,
+                    namespace: String::new(),
+                    name: "Inner".to_string(),
+                    full_name: "Ns.Widget+Inner".to_string(),
+                    extends: None,
+                    enclosing: Some(Token(0x0200_0002)),
+                    generic_params: Vec::new(),
+                    fields: Vec::new(),
+                    methods: Vec::new(),
+                },
+            ],
+            type_refs: vec![
+                ManagedTypeRef {
+                    token: Token(0x0100_0001),
+                    resolution_scope: Some(Token(0x2300_0001)),
+                    namespace: "System".to_string(),
+                    name: "Object".to_string(),
+                },
+                ManagedTypeRef {
+                    token: Token(0x0100_0002),
+                    resolution_scope: None,
+                    namespace: String::new(),
+                    name: "Orphan".to_string(),
+                },
+            ],
             member_refs: vec![ManagedMemberRef {
                 token: Token(0x0A00_0001),
                 parent: Token(0x0100_0001),
@@ -4181,7 +4229,7 @@ mod facts_tests {
         assert_eq!(
             map.fingerprint().to_string(),
             EVERY_VARIANT_FINGERPRINT,
-            "the fingerprint of the hand-built map holding every variant moved: the encoding in function_map/fingerprint.rs, its DOMAIN, or SHA-256 changed. Consumers store fingerprints (VectRE's salsa inputs); re-take this constant only together with a new DOMAIN"
+            "the fingerprint of the hand-built map holding every variant moved: the map every_variant builds, the encoding in function_map/fingerprint.rs, its DOMAIN, or SHA-256 changed. Consumers store fingerprints (VectRE salsa inputs): re-take this constant for a change to every_variant, and for a change to the encoding only together with a new DOMAIN"
         );
     }
 
@@ -4208,6 +4256,13 @@ mod facts_tests {
                 diagnostics::FUNCTION_MAP_SUMMARY,
             ));
         let other = resealed(other);
+        assert_ne!(map.diagnostics, other.diagnostics, "the diagnostics differ");
+        assert_ne!(
+            map.managed.as_ref().map(|m| &m.diagnostics),
+            other.managed.as_ref().map(|m| &m.diagnostics),
+            "the managed diagnostics differ"
+        );
+        assert_ne!(map.work, other.work, "the step count differs");
         assert_eq!(map.fingerprint(), other.fingerprint());
         assert_eq!(map, other);
     }
@@ -4237,6 +4292,991 @@ mod facts_tests {
                 "flip {which} ({what}) did not change the facts"
             );
         }
+    }
+
+    // --- Fix round 1, I1: every field and every variant, structurally.
+
+    fn mi(map: &mut FunctionMap) -> &mut ManagedImage {
+        map.managed
+            .as_deref_mut()
+            .expect("every_variant is managed")
+    }
+
+    /// `Some` becomes `None` and `None` becomes `Some(some)`.
+    fn toggle<T>(option: &mut Option<T>, some: T) {
+        *option = match option.take() {
+            Some(_) => None,
+            None => Some(some),
+        };
+    }
+
+    /// Every name of every function, primaries and aliases.
+    fn names_mut(map: &mut FunctionMap) -> Vec<&mut Name> {
+        map.functions
+            .iter_mut()
+            .flat_map(|f| {
+                let Function { name, aliases, .. } = f;
+                std::iter::once(name).chain(aliases.iter_mut().map(|(n, _)| n))
+            })
+            .collect()
+    }
+
+    /// Every piece of evidence, of functions and of candidates.
+    fn evidence_mut(map: &mut FunctionMap) -> Vec<&mut Evidence> {
+        let FunctionMap {
+            functions,
+            candidates,
+            ..
+        } = map;
+        functions
+            .iter_mut()
+            .flat_map(|f| f.evidence.iter_mut())
+            .chain(candidates.iter_mut().flat_map(|c| c.evidence.iter_mut()))
+            .collect()
+    }
+
+    /// The `EntryKind` of every `Evidence::Seed`.
+    fn seeds_mut(map: &mut FunctionMap) -> Vec<&mut EntryKind> {
+        evidence_mut(map)
+            .into_iter()
+            .filter_map(|e| match e {
+                Evidence::Seed(kind) => Some(kind),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn methods_mut(map: &mut FunctionMap) -> Vec<&mut ManagedMethod> {
+        mi(map)
+            .types
+            .iter_mut()
+            .flat_map(|t| t.methods.iter_mut())
+            .collect()
+    }
+
+    fn il_errors_mut(map: &mut FunctionMap) -> Vec<&mut IlBodyError> {
+        methods_mut(map)
+            .into_iter()
+            .filter_map(|m| match &mut m.il_body {
+                Some(Err(error)) => Some(error),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn il_bodies_mut(map: &mut FunctionMap) -> Vec<&mut IlBody> {
+        methods_mut(map)
+            .into_iter()
+            .filter_map(|m| match &mut m.il_body {
+                Some(Ok(body)) => Some(body),
+                _ => None,
+            })
+            .collect()
+    }
+
+    type FieldFlip = (&'static str, fn(&mut FunctionMap));
+
+    /// One change per field the encoder writes, named `Type.field` or
+    /// `Enum::Variant.field` (a tuple field is `.0`) as
+    /// [`encoded_fields`] reads them out of `fingerprint.rs`; a field the
+    /// encoder writes through `option(..)` has a second change, `#some`,
+    /// that alters the value inside `Some` without touching the tag (the
+    /// review's probe: a `Some` whose payload is dropped). Each change is
+    /// made to [`every_variant`] alone and must move the fingerprint.
+    fn field_flips() -> Vec<FieldFlip> {
+        vec![
+            ("FunctionMap.base", |m| m.base ^= 1),
+            ("FunctionMap.is_64_bit", |m| m.is_64_bit = !m.is_64_bit),
+            ("FunctionMap.functions", |m| {
+                m.functions.remove(1);
+            }),
+            ("FunctionMap.candidates", |m| {
+                m.candidates.push(Candidate {
+                    start: 0x2900,
+                    evidence: Vec::new(),
+                })
+            }),
+            ("FunctionMap.data", |m| {
+                m.data.pop();
+            }),
+            ("FunctionMap.managed", |m| m.managed = None),
+            ("FunctionMap.managed#some", |m| mi(m).heap_sizes ^= 0x80),
+            // Function
+            ("Function.start", |m| m.functions[0].start ^= 1),
+            ("Function.extent", |m| {
+                toggle(&mut m.functions[1].extent, 0x2000..0x2010)
+            }),
+            ("Function.extent#some", |m| {
+                if let Some(extent) = &mut m.functions[0].extent {
+                    extent.end += 1;
+                }
+            }),
+            ("Function.fragments", |m| {
+                m.functions[0].fragments.push(0x1200..0x1210)
+            }),
+            ("Function.name", |m| m.functions[0].name = Name::Synthetic),
+            ("Function.source", |m| {
+                m.functions[0].source = NameSource::Rtti
+            }),
+            ("Function.aliases", |m| {
+                m.functions[0].aliases.pop();
+            }),
+            ("Function.evidence", |m| {
+                m.functions[0].evidence.pop();
+            }),
+            ("Function.code", |m| m.functions[0].code = FunctionCode::Il),
+            // Candidate
+            ("Candidate.start", |m| m.candidates[0].start ^= 1),
+            ("Candidate.evidence", |m| m.candidates[0].evidence.clear()),
+            // DataSymbol
+            ("DataSymbol.start", |m| m.data[0].start ^= 1),
+            ("DataSymbol.extent", |m| toggle(&mut m.data[1].extent, 1..2)),
+            ("DataSymbol.extent#some", |m| {
+                if let Some(extent) = &mut m.data[0].extent {
+                    extent.end += 1;
+                }
+            }),
+            ("DataSymbol.name", |m| m.data[0].name.push('x')),
+            ("DataSymbol.source", |m| {
+                m.data[0].source = NameSource::Address
+            }),
+            ("DataSymbol.kind", |m| {
+                m.data[0].kind = DataKind::ExportedData
+            }),
+            // Name
+            ("Name::Exported.0", |m| {
+                for n in names_mut(m) {
+                    if let Name::Exported(s) = n {
+                        s.push('x');
+                    }
+                }
+            }),
+            ("Name::ExportedOrdinal.0", |m| {
+                for n in names_mut(m) {
+                    if let Name::ExportedOrdinal(o) = n {
+                        *o ^= 1;
+                    }
+                }
+            }),
+            ("Name::HeaderDerived.0", |m| {
+                for n in names_mut(m) {
+                    if let Name::HeaderDerived(h @ HeaderName::Start) = n {
+                        *h = HeaderName::DllEntryPoint;
+                    }
+                }
+            }),
+            ("Name::TlsCallback.index", |m| {
+                for n in names_mut(m) {
+                    if let Name::TlsCallback { index } = n {
+                        *index ^= 1;
+                    }
+                }
+            }),
+            ("Name::ImportThunk.library", |m| {
+                for n in names_mut(m) {
+                    if let Name::ImportThunk { library, .. } = n {
+                        library.push('x');
+                    }
+                }
+            }),
+            ("Name::ImportThunk.name", |m| {
+                for n in names_mut(m) {
+                    if let Name::ImportThunk { name, .. } = n {
+                        *name = ImportName::Ordinal(9999);
+                    }
+                }
+            }),
+            ("Name::VtableSlot.class", |m| {
+                for n in names_mut(m) {
+                    if let Name::VtableSlot { class, .. } = n {
+                        class.push('x');
+                    }
+                }
+            }),
+            ("Name::VtableSlot.for_base", |m| {
+                for n in names_mut(m) {
+                    if let Name::VtableSlot { for_base, .. } = n {
+                        toggle(for_base, "ns::Other".to_string());
+                    }
+                }
+            }),
+            ("Name::VtableSlot.for_base#some", |m| {
+                for n in names_mut(m) {
+                    if let Name::VtableSlot {
+                        for_base: Some(base),
+                        ..
+                    } = n
+                    {
+                        base.push('x');
+                    }
+                }
+            }),
+            ("Name::VtableSlot.slot", |m| {
+                for n in names_mut(m) {
+                    if let Name::VtableSlot { slot, .. } = n {
+                        *slot ^= 1;
+                    }
+                }
+            }),
+            ("Name::ManagedMethod.type_name", |m| {
+                for n in names_mut(m) {
+                    if let Name::ManagedMethod { type_name, .. } = n {
+                        type_name.push('x');
+                    }
+                }
+            }),
+            ("Name::ManagedMethod.method", |m| {
+                for n in names_mut(m) {
+                    if let Name::ManagedMethod { method, .. } = n {
+                        method.push('x');
+                    }
+                }
+            }),
+            // ImportName
+            ("ImportName::Named.0", |m| {
+                for n in names_mut(m) {
+                    if let Name::ImportThunk {
+                        name: ImportName::Named(s),
+                        ..
+                    } = n
+                    {
+                        s.push('x');
+                    }
+                }
+            }),
+            ("ImportName::Ordinal.0", |m| {
+                for n in names_mut(m) {
+                    if let Name::ImportThunk {
+                        name: ImportName::Ordinal(o),
+                        ..
+                    } = n
+                    {
+                        *o ^= 1;
+                    }
+                }
+            }),
+            // Evidence
+            ("Evidence::Pdata.begin", |m| {
+                for e in evidence_mut(m) {
+                    if let Evidence::Pdata { begin, .. } = e {
+                        *begin ^= 1;
+                    }
+                }
+            }),
+            ("Evidence::Pdata.end", |m| {
+                for e in evidence_mut(m) {
+                    if let Evidence::Pdata { end, .. } = e {
+                        *end ^= 1;
+                    }
+                }
+            }),
+            ("Evidence::Fragment.begin", |m| {
+                for e in evidence_mut(m) {
+                    if let Evidence::Fragment { begin, .. } = e {
+                        *begin ^= 1;
+                    }
+                }
+            }),
+            ("Evidence::Fragment.end", |m| {
+                for e in evidence_mut(m) {
+                    if let Evidence::Fragment { end, .. } = e {
+                        *end ^= 1;
+                    }
+                }
+            }),
+            ("Evidence::Seed.0", |m| {
+                if let Some(kind) = seeds_mut(m).into_iter().next() {
+                    *kind = EntryKind::SeHandler;
+                }
+            }),
+            ("Evidence::DirectCall.site", |m| {
+                for e in evidence_mut(m) {
+                    if let Evidence::DirectCall { site } = e {
+                        *site ^= 1;
+                    }
+                }
+            }),
+            ("Evidence::DelayLoadStub.iat_rva", |m| {
+                for e in evidence_mut(m) {
+                    if let Evidence::DelayLoadStub { iat_rva } = e {
+                        *iat_rva ^= 1;
+                    }
+                }
+            }),
+            ("Evidence::RelocatedPointer.site", |m| {
+                for e in evidence_mut(m) {
+                    if let Evidence::RelocatedPointer { site } = e {
+                        *site ^= 1;
+                    }
+                }
+            }),
+            ("Evidence::VtableSlot.vtable", |m| {
+                for e in evidence_mut(m) {
+                    if let Evidence::VtableSlot { vtable, .. } = e {
+                        *vtable ^= 1;
+                    }
+                }
+            }),
+            ("Evidence::VtableSlot.class", |m| {
+                for e in evidence_mut(m) {
+                    if let Evidence::VtableSlot { class, .. } = e {
+                        toggle(class, "ns::Other".to_string());
+                    }
+                }
+            }),
+            ("Evidence::VtableSlot.class#some", |m| {
+                for e in evidence_mut(m) {
+                    if let Evidence::VtableSlot {
+                        class: Some(class), ..
+                    } = e
+                    {
+                        class.push('x');
+                    }
+                }
+            }),
+            ("Evidence::VtableSlot.slot", |m| {
+                for e in evidence_mut(m) {
+                    if let Evidence::VtableSlot { slot, .. } = e {
+                        *slot ^= 1;
+                    }
+                }
+            }),
+            ("Evidence::ImportThunk.iat_rva", |m| {
+                for e in evidence_mut(m) {
+                    if let Evidence::ImportThunk { iat_rva } = e {
+                        *iat_rva ^= 1;
+                    }
+                }
+            }),
+            ("Evidence::MethodDef.token", |m| {
+                for e in evidence_mut(m) {
+                    if let Evidence::MethodDef { token } = e {
+                        token.0 ^= 1;
+                    }
+                }
+            }),
+            // EntryKind
+            ("EntryKind::GuardCfFunction.flags", |m| {
+                for k in seeds_mut(m) {
+                    if let EntryKind::GuardCfFunction { flags, .. } = k {
+                        *flags ^= 1;
+                    }
+                }
+            }),
+            ("EntryKind::GuardCfFunction.xfg_hash", |m| {
+                for k in seeds_mut(m) {
+                    if let EntryKind::GuardCfFunction { xfg_hash, .. } = k {
+                        toggle(xfg_hash, 7);
+                    }
+                }
+            }),
+            ("EntryKind::GuardCfFunction.xfg_hash#some", |m| {
+                for k in seeds_mut(m) {
+                    if let EntryKind::GuardCfFunction {
+                        xfg_hash: Some(hash),
+                        ..
+                    } = k
+                    {
+                        *hash ^= 1;
+                    }
+                }
+            }),
+            ("EntryKind::Export.ordinal", |m| {
+                for k in seeds_mut(m) {
+                    if let EntryKind::Export { ordinal } = k {
+                        *ordinal ^= 1;
+                    }
+                }
+            }),
+            ("EntryKind::CxxFunclet.kind", |m| {
+                for k in seeds_mut(m) {
+                    if let EntryKind::CxxFunclet {
+                        kind: kind @ CxxFuncletKind::Catch,
+                    } = k
+                    {
+                        *kind = CxxFuncletKind::SeparatedSegment;
+                    }
+                }
+            }),
+            // ManagedImage
+            ("ManagedImage.version", |m| mi(m).version.push('x')),
+            ("ManagedImage.root_version", |m| mi(m).root_version.1 ^= 1),
+            ("ManagedImage.streams", |m| {
+                mi(m).streams.clear();
+            }),
+            ("ManagedImage.uncompressed_tables", |m| {
+                let image = mi(m);
+                image.uncompressed_tables = !image.uncompressed_tables;
+            }),
+            ("ManagedImage.tables_version", |m| {
+                mi(m).tables_version.1 ^= 1
+            }),
+            ("ManagedImage.heap_sizes", |m| mi(m).heap_sizes ^= 1),
+            ("ManagedImage.valid", |m| mi(m).valid ^= 1),
+            ("ManagedImage.sorted", |m| mi(m).sorted ^= 1),
+            ("ManagedImage.tables", |m| {
+                mi(m).tables.clear();
+            }),
+            ("ManagedImage.heap_bytes", |m| {
+                mi(m).heap_bytes = HeapBytes::default();
+            }),
+            ("ManagedImage.module", |m| {
+                let image = mi(m);
+                image.module = ManagedModule {
+                    generation: 0,
+                    name: String::new(),
+                    mvid: None,
+                };
+            }),
+            ("ManagedImage.types", |m| {
+                mi(m).types.pop();
+            }),
+            ("ManagedImage.type_refs", |m| {
+                mi(m).type_refs.pop();
+            }),
+            ("ManagedImage.member_refs", |m| {
+                mi(m).member_refs.clear();
+            }),
+            ("ManagedImage.custom_attributes", |m| {
+                mi(m).custom_attributes.clear();
+            }),
+            ("ManagedImage.assembly", |m| mi(m).assembly = None),
+            ("ManagedImage.assembly#some", |m| {
+                if let Some(assembly) = &mut mi(m).assembly {
+                    assembly.flags ^= 1;
+                }
+            }),
+            ("ManagedImage.assembly_refs", |m| {
+                mi(m).assembly_refs.clear();
+            }),
+            ("ManagedImage.entry_point", |m| mi(m).entry_point = None),
+            ("ManagedImage.entry_point#some", |m| {
+                mi(m).entry_point = Some(Token(0x0600_0002))
+            }),
+            ("ManagedImage.native_entry_point", |m| {
+                mi(m).native_entry_point = None
+            }),
+            ("ManagedImage.native_entry_point#some", |m| {
+                mi(m).native_entry_point = Some(0x2001)
+            }),
+            // ClrStream, ClrTable, HeapBytes, ManagedModule
+            ("ClrStream.name", |m| mi(m).streams[0].name.push('x')),
+            ("ClrStream.offset", |m| mi(m).streams[0].offset ^= 1),
+            ("ClrStream.size", |m| mi(m).streams[0].size ^= 1),
+            ("ClrTable.rows", |m| mi(m).tables[0].rows ^= 1),
+            ("ClrTable.row_size", |m| mi(m).tables[0].row_size ^= 1),
+            ("ClrTable.offset", |m| mi(m).tables[0].offset ^= 1),
+            ("HeapBytes.strings", |m| mi(m).heap_bytes.strings ^= 1),
+            ("HeapBytes.user_strings", |m| {
+                mi(m).heap_bytes.user_strings ^= 1
+            }),
+            ("HeapBytes.guid", |m| mi(m).heap_bytes.guid ^= 1),
+            ("HeapBytes.blob", |m| mi(m).heap_bytes.blob ^= 1),
+            ("ManagedModule.generation", |m| mi(m).module.generation ^= 1),
+            ("ManagedModule.name", |m| mi(m).module.name.push('x')),
+            ("ManagedModule.mvid", |m| mi(m).module.mvid = None),
+            ("ManagedModule.mvid#some", |m| {
+                mi(m).module.mvid = Some([8; 16])
+            }),
+            // ManagedTypeRef, ManagedMemberRef, ManagedCustomAttribute
+            ("ManagedTypeRef.token", |m| mi(m).type_refs[0].token.0 ^= 1),
+            ("ManagedTypeRef.resolution_scope", |m| {
+                toggle(&mut mi(m).type_refs[1].resolution_scope, Token(0x2300_0001))
+            }),
+            ("ManagedTypeRef.resolution_scope#some", |m| {
+                mi(m).type_refs[0].resolution_scope = Some(Token(0x2300_0002))
+            }),
+            ("ManagedTypeRef.namespace", |m| {
+                mi(m).type_refs[0].namespace.push('x')
+            }),
+            ("ManagedTypeRef.name", |m| mi(m).type_refs[0].name.push('x')),
+            ("ManagedMemberRef.token", |m| {
+                mi(m).member_refs[0].token.0 ^= 1
+            }),
+            ("ManagedMemberRef.parent", |m| {
+                mi(m).member_refs[0].parent.0 ^= 1
+            }),
+            ("ManagedMemberRef.name", |m| {
+                mi(m).member_refs[0].name.push('x')
+            }),
+            ("ManagedMemberRef.signature", |m| {
+                mi(m).member_refs[0].signature.push(0)
+            }),
+            ("ManagedCustomAttribute.token", |m| {
+                mi(m).custom_attributes[0].token.0 ^= 1
+            }),
+            ("ManagedCustomAttribute.parent", |m| {
+                mi(m).custom_attributes[0].parent.0 ^= 1
+            }),
+            ("ManagedCustomAttribute.constructor", |m| {
+                mi(m).custom_attributes[0].constructor.0 ^= 1
+            }),
+            ("ManagedCustomAttribute.value", |m| {
+                mi(m).custom_attributes[0].value.push(0)
+            }),
+            // ManagedAssembly, ManagedAssemblyRef, AssemblyVersion
+            ("ManagedAssembly.hash_algorithm", |m| {
+                mi(m).assembly.as_mut().unwrap().hash_algorithm ^= 1
+            }),
+            ("ManagedAssembly.version", |m| {
+                mi(m).assembly.as_mut().unwrap().version.major ^= 1
+            }),
+            ("ManagedAssembly.flags", |m| {
+                mi(m).assembly.as_mut().unwrap().flags ^= 1
+            }),
+            ("ManagedAssembly.public_key", |m| {
+                mi(m).assembly.as_mut().unwrap().public_key.push(0)
+            }),
+            ("ManagedAssembly.name", |m| {
+                mi(m).assembly.as_mut().unwrap().name.push('x')
+            }),
+            ("ManagedAssembly.culture", |m| {
+                mi(m).assembly.as_mut().unwrap().culture.push('x')
+            }),
+            ("ManagedAssemblyRef.token", |m| {
+                mi(m).assembly_refs[0].token.0 ^= 1
+            }),
+            ("ManagedAssemblyRef.version", |m| {
+                mi(m).assembly_refs[0].version.minor ^= 1
+            }),
+            ("ManagedAssemblyRef.flags", |m| {
+                mi(m).assembly_refs[0].flags ^= 1
+            }),
+            ("ManagedAssemblyRef.public_key_or_token", |m| {
+                mi(m).assembly_refs[0].public_key_or_token.push(0)
+            }),
+            ("ManagedAssemblyRef.name", |m| {
+                mi(m).assembly_refs[0].name.push('x')
+            }),
+            ("ManagedAssemblyRef.culture", |m| {
+                mi(m).assembly_refs[0].culture.push('x')
+            }),
+            ("ManagedAssemblyRef.hash_value", |m| {
+                mi(m).assembly_refs[0].hash_value.push(0)
+            }),
+            ("AssemblyVersion.major", |m| {
+                mi(m).assembly_refs[0].version.major ^= 1
+            }),
+            ("AssemblyVersion.minor", |m| {
+                mi(m).assembly_refs[0].version.minor ^= 1
+            }),
+            ("AssemblyVersion.build", |m| {
+                mi(m).assembly_refs[0].version.build ^= 1
+            }),
+            ("AssemblyVersion.revision", |m| {
+                mi(m).assembly_refs[0].version.revision ^= 1
+            }),
+            // ManagedGenericParam, ManagedType, ManagedField
+            ("ManagedGenericParam.token", |m| {
+                mi(m).types[0].generic_params[0].token.0 ^= 1
+            }),
+            ("ManagedGenericParam.number", |m| {
+                mi(m).types[0].generic_params[0].number ^= 1
+            }),
+            ("ManagedGenericParam.flags", |m| {
+                mi(m).types[0].generic_params[0].flags ^= 1
+            }),
+            ("ManagedGenericParam.name", |m| {
+                mi(m).types[0].generic_params[0].name.push('x')
+            }),
+            ("ManagedType.token", |m| mi(m).types[0].token.0 ^= 1),
+            ("ManagedType.flags", |m| mi(m).types[0].flags ^= 1),
+            ("ManagedType.namespace", |m| {
+                mi(m).types[0].namespace.push('x')
+            }),
+            ("ManagedType.name", |m| mi(m).types[0].name.push('x')),
+            ("ManagedType.full_name", |m| {
+                mi(m).types[0].full_name.push('x')
+            }),
+            ("ManagedType.extends", |m| {
+                toggle(&mut mi(m).types[1].extends, Token(0x0100_0001))
+            }),
+            ("ManagedType.extends#some", |m| {
+                mi(m).types[0].extends = Some(Token(0x0100_0002))
+            }),
+            ("ManagedType.enclosing", |m| {
+                toggle(&mut mi(m).types[0].enclosing, Token(0x0200_0003))
+            }),
+            ("ManagedType.enclosing#some", |m| {
+                mi(m).types[1].enclosing = Some(Token(0x0200_0009))
+            }),
+            ("ManagedType.generic_params", |m| {
+                mi(m).types[0].generic_params.clear()
+            }),
+            ("ManagedType.fields", |m| mi(m).types[0].fields.clear()),
+            ("ManagedType.methods", |m| {
+                mi(m).types[0].methods.pop();
+            }),
+            ("ManagedField.token", |m| {
+                mi(m).types[0].fields[0].token.0 ^= 1
+            }),
+            ("ManagedField.flags", |m| {
+                mi(m).types[0].fields[0].flags ^= 1
+            }),
+            ("ManagedField.name", |m| {
+                mi(m).types[0].fields[0].name.push('x')
+            }),
+            ("ManagedField.signature", |m| {
+                mi(m).types[0].fields[0].signature.push(0)
+            }),
+            // ManagedMethod, ManagedParam, IlBody, IlBodyError
+            ("ManagedMethod.token", |m| methods_mut(m)[0].token.0 ^= 1),
+            ("ManagedMethod.rva", |m| {
+                toggle(&mut methods_mut(m)[1].rva, 0x3000)
+            }),
+            ("ManagedMethod.rva#some", |m| {
+                methods_mut(m)[0].rva = Some(0x3001)
+            }),
+            ("ManagedMethod.impl_flags", |m| {
+                methods_mut(m)[0].impl_flags ^= 1
+            }),
+            ("ManagedMethod.flags", |m| methods_mut(m)[0].flags ^= 1),
+            ("ManagedMethod.name", |m| methods_mut(m)[0].name.push('x')),
+            ("ManagedMethod.signature", |m| {
+                methods_mut(m)[0].signature.push(0)
+            }),
+            ("ManagedMethod.il_body", |m| {
+                toggle(
+                    &mut methods_mut(m)[1].il_body,
+                    Err(IlBodyError::HeaderNotInFile),
+                )
+            }),
+            ("ManagedMethod.il_body#some", |m| {
+                methods_mut(m)[0].il_body = Some(Err(IlBodyError::FatHeaderNotInFile))
+            }),
+            ("ManagedMethod.params", |m| methods_mut(m)[0].params.clear()),
+            ("ManagedMethod.generic_params", |m| {
+                methods_mut(m)[0].generic_params.clear()
+            }),
+            ("ManagedParam.token", |m| {
+                methods_mut(m)[0].params[0].token.0 ^= 1
+            }),
+            ("ManagedParam.flags", |m| {
+                methods_mut(m)[0].params[0].flags ^= 1
+            }),
+            ("ManagedParam.sequence", |m| {
+                methods_mut(m)[0].params[0].sequence ^= 1
+            }),
+            ("ManagedParam.name", |m| {
+                methods_mut(m)[0].params[0].name.push('x')
+            }),
+            ("IlBody.header_size", |m| {
+                il_bodies_mut(m)[0].header_size ^= 1
+            }),
+            ("IlBody.code_size", |m| il_bodies_mut(m)[0].code_size ^= 1),
+            ("IlBody.max_stack", |m| il_bodies_mut(m)[0].max_stack ^= 1),
+            ("IlBody.local_var_sig", |m| {
+                for body in il_bodies_mut(m) {
+                    toggle(&mut body.local_var_sig, Token(0x1100_0002));
+                }
+            }),
+            ("IlBody.local_var_sig#some", |m| {
+                for body in il_bodies_mut(m) {
+                    if let Some(token) = &mut body.local_var_sig {
+                        token.0 ^= 1;
+                    }
+                }
+            }),
+            ("IlBody.more_sections", |m| {
+                let body = &mut il_bodies_mut(m)[0];
+                body.more_sections = !body.more_sections;
+            }),
+            ("IlBody.init_locals", |m| {
+                let body = &mut il_bodies_mut(m)[0];
+                body.init_locals = !body.init_locals;
+            }),
+            ("IlBodyError::NeitherTinyNorFat.first", |m| {
+                for e in il_errors_mut(m) {
+                    if let IlBodyError::NeitherTinyNorFat { first } = e {
+                        *first ^= 1;
+                    }
+                }
+            }),
+            ("IlBodyError::FatHeaderNotTwelveBytes.size", |m| {
+                for e in il_errors_mut(m) {
+                    if let IlBodyError::FatHeaderNotTwelveBytes { size } = e {
+                        *size ^= 1;
+                    }
+                }
+            }),
+            ("IlBodyError::LocalSignatureNotStandAloneSig.token", |m| {
+                for e in il_errors_mut(m) {
+                    if let IlBodyError::LocalSignatureNotStandAloneSig { token } = e {
+                        *token ^= 1;
+                    }
+                }
+            }),
+            ("IlBodyError::CodeNotInFile.header_size", |m| {
+                for e in il_errors_mut(m) {
+                    if let IlBodyError::CodeNotInFile { header_size, .. } = e {
+                        *header_size ^= 1;
+                    }
+                }
+            }),
+            ("IlBodyError::CodeNotInFile.code_size", |m| {
+                for e in il_errors_mut(m) {
+                    if let IlBodyError::CodeNotInFile { code_size, .. } = e {
+                        *code_size ^= 1;
+                    }
+                }
+            }),
+            ("IlBodyError::PastVirtualSize.end", |m| {
+                for e in il_errors_mut(m) {
+                    if let IlBodyError::PastVirtualSize { end, .. } = e {
+                        *end ^= 1;
+                    }
+                }
+            }),
+            ("IlBodyError::PastVirtualSize.virtual_end", |m| {
+                for e in il_errors_mut(m) {
+                    if let IlBodyError::PastVirtualSize { virtual_end, .. } = e {
+                        *virtual_end ^= 1;
+                    }
+                }
+            }),
+        ]
+    }
+
+    /// The identifier at the start of `s`.
+    fn ident(s: &str) -> &str {
+        let end = s
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(s.len());
+        &s[..end]
+    }
+
+    fn is_type_name(s: &str) -> bool {
+        s.starts_with(|c: char| c.is_ascii_uppercase()) && s != "Self"
+    }
+
+    /// Every field `fingerprint.rs` writes, read out of its source: the
+    /// fields of each exhaustive `let Type { .. } = ` destructuring (as
+    /// `Type.field`) and of each `Enum::Variant { .. } =>` or
+    /// `Enum::Variant(..) =>` match arm (as `Enum::Variant.field`, a tuple
+    /// field as `.0`), a `name: _` left out; and, as `<owner>.field#some`,
+    /// each field the encoder writes through `option(..)`, attributed to the
+    /// nearest destructuring before it that names that field. Since the
+    /// encoder must take every struct apart exhaustively and match every
+    /// enum exhaustively (a compile error otherwise), a field added to the
+    /// vocabulary shows up here, and [`every_field_the_encoder_writes_has_a_flip`]
+    /// asks for its flip by name.
+    fn encoded_fields() -> std::collections::BTreeSet<String> {
+        let source = include_str!("function_map/fingerprint.rs");
+        let source = &source[..source
+            .find("pub(super) fn managed_facts_eq")
+            .expect("fingerprint.rs has managed_facts_eq after the encoder")];
+        let mut anchors: Vec<(usize, String, Vec<String>)> = Vec::new();
+        for (at, _) in source.match_indices("let ") {
+            let rest = &source[at + 4..];
+            let owner = ident(rest);
+            let after = rest[owner.len()..].trim_start();
+            if !is_type_name(owner) || !after.starts_with('{') {
+                continue;
+            }
+            let body = &after[1..after.find('}').expect("a closed pattern")];
+            let fields = body
+                .split(',')
+                .map(str::trim)
+                .filter(|f| !f.is_empty() && !f.contains(':') && *f != "..")
+                .map(String::from)
+                .collect();
+            anchors.push((at, owner.to_string(), fields));
+        }
+        for (at, _) in source.match_indices("::") {
+            let before = &source[..at];
+            let start = before
+                .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .map_or(0, |i| i + 1);
+            let owner = &source[start..at];
+            let variant = ident(&source[at + 2..]);
+            if !is_type_name(owner) || !is_type_name(variant) {
+                continue;
+            }
+            let after = source[at + 2 + variant.len()..].trim_start();
+            let (tuple, close) = match after.chars().next() {
+                Some('{') => (false, '}'),
+                Some('(') => (true, ')'),
+                _ => continue,
+            };
+            let Some(end) = after.find(close) else {
+                continue;
+            };
+            if !after[end + 1..].trim_start().starts_with("=>") {
+                continue;
+            }
+            let parts = after[1..end]
+                .split(',')
+                .map(str::trim)
+                .filter(|f| !f.is_empty() && *f != "..");
+            let fields = if tuple {
+                parts.enumerate().map(|(i, _)| i.to_string()).collect()
+            } else {
+                parts.map(String::from).collect()
+            };
+            anchors.push((at, format!("{owner}::{variant}"), fields));
+        }
+        anchors.sort_by_key(|(at, _, _)| *at);
+        let mut fields: std::collections::BTreeSet<String> = anchors
+            .iter()
+            .flat_map(|(_, owner, fields)| fields.iter().map(move |f| format!("{owner}.{f}")))
+            .collect();
+        for (at, _) in source.match_indices("option(") {
+            let field = ident(source[at + 7..].trim_start().trim_start_matches('*'));
+            let owner = anchors
+                .iter()
+                .rev()
+                .filter(|(a, _, _)| *a < at)
+                .find(|(_, _, f)| f.iter().any(|f| f == field))
+                .unwrap_or_else(|| {
+                    panic!("fingerprint.rs writes `{field}` through option(..) at byte {at}, and no destructuring before it names that field")
+                });
+            fields.insert(format!("{}.{field}#some", owner.1));
+        }
+        fields
+    }
+
+    #[test]
+    fn every_field_the_encoder_writes_has_a_flip() {
+        let wanted = encoded_fields();
+        let flips: std::collections::BTreeSet<String> = field_flips()
+            .iter()
+            .map(|(name, _)| name.to_string())
+            .collect();
+        let missing: Vec<&String> = wanted.difference(&flips).collect();
+        let stale: Vec<&String> = flips.difference(&wanted).collect();
+        assert!(
+            missing.is_empty() && stale.is_empty(),
+            "field_flips() and the fields fingerprint.rs writes disagree. Fields written with no flip (add one that changes that field alone in every_variant): {missing:?}. Flips naming no field written (rename or remove): {stale:?}"
+        );
+        assert!(
+            wanted.len() > 150,
+            "the source reader found only {} fields; it has stopped reading fingerprint.rs",
+            wanted.len()
+        );
+    }
+
+    #[test]
+    fn changing_any_one_field_moves_the_fingerprint_and_breaks_eq() {
+        let map = every_variant();
+        let mut same = Vec::new();
+        for (name, flip) in field_flips() {
+            let mut flipped = map.clone();
+            flip(&mut flipped);
+            assert!(
+                !map.facts_eq(&flipped),
+                "the flip for {name} did not change the facts: fix the flip (every_variant must hold a value it can change)"
+            );
+            let flipped = resealed(flipped);
+            if flipped.fingerprint() == map.fingerprint() {
+                same.push(name);
+            }
+        }
+        assert!(
+            same.is_empty(),
+            "changing each of these fields alone left the fingerprint where it was, so two maps that differ only there would share a stored identity: {same:?}"
+        );
+    }
+
+    /// `every_variant` holds every variant of every enum the encoding tags:
+    /// held to the exhaustive sample lists in `fingerprint::samples`.
+    #[test]
+    fn the_hand_built_map_holds_every_variant() {
+        use std::collections::HashSet;
+        use std::mem::discriminant;
+        fn check<T>(what: &str, held: &[&T], all: &[T]) {
+            let held: HashSet<_> = held.iter().map(|v| discriminant(*v)).collect();
+            let missing = all
+                .iter()
+                .filter(|v| !held.contains(&discriminant(*v)))
+                .count();
+            assert_eq!(
+                missing, 0,
+                "every_variant lacks {missing} variant(s) of {what}"
+            );
+        }
+        let mut map = every_variant();
+        let names: Vec<Name> = names_mut(&mut map).into_iter().map(|n| n.clone()).collect();
+        check(
+            "Name",
+            &names.iter().collect::<Vec<_>>(),
+            &fingerprint::samples::names(),
+        );
+        let headers: Vec<&HeaderName> = names
+            .iter()
+            .filter_map(|n| match n {
+                Name::HeaderDerived(h) => Some(h),
+                _ => None,
+            })
+            .collect();
+        check(
+            "HeaderName",
+            &headers,
+            &fingerprint::samples::header_names(),
+        );
+        let imports: Vec<&ImportName> = names
+            .iter()
+            .filter_map(|n| match n {
+                Name::ImportThunk { name, .. } => Some(name),
+                _ => None,
+            })
+            .collect();
+        check(
+            "ImportName",
+            &imports,
+            &fingerprint::samples::import_names(),
+        );
+        let sources: Vec<NameSource> = map
+            .functions
+            .iter()
+            .flat_map(|f| std::iter::once(f.source).chain(f.aliases.iter().map(|(_, s)| *s)))
+            .chain(map.data.iter().map(|d| d.source))
+            .collect();
+        check(
+            "NameSource",
+            &sources.iter().collect::<Vec<_>>(),
+            &fingerprint::samples::name_sources(),
+        );
+        let evidence: Vec<Evidence> = evidence_mut(&mut map)
+            .into_iter()
+            .map(|e| e.clone())
+            .collect();
+        check(
+            "Evidence",
+            &evidence.iter().collect::<Vec<_>>(),
+            &fingerprint::samples::evidence(),
+        );
+        let kinds: Vec<EntryKind> = seeds_mut(&mut map).into_iter().map(|k| *k).collect();
+        check(
+            "EntryKind",
+            &kinds.iter().collect::<Vec<_>>(),
+            &fingerprint::samples::entry_kinds(),
+        );
+        let funclets: Vec<&CxxFuncletKind> = kinds
+            .iter()
+            .filter_map(|k| match k {
+                EntryKind::CxxFunclet { kind } => Some(kind),
+                _ => None,
+            })
+            .collect();
+        check(
+            "CxxFuncletKind",
+            &funclets,
+            &fingerprint::samples::cxx_funclet_kinds(),
+        );
+        let codes: Vec<&FunctionCode> = map.functions.iter().map(|f| &f.code).collect();
+        check(
+            "FunctionCode",
+            &codes,
+            &fingerprint::samples::function_codes(),
+        );
+        let data: Vec<&DataKind> = map.data.iter().map(|d| &d.kind).collect();
+        check("DataKind", &data, &fingerprint::samples::data_kinds());
+        let errors: Vec<IlBodyError> = il_errors_mut(&mut map).into_iter().map(|e| *e).collect();
+        check(
+            "IlBodyError",
+            &errors.iter().collect::<Vec<_>>(),
+            &fingerprint::samples::il_body_errors(),
+        );
     }
 
     proptest! {

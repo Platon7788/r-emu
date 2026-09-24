@@ -515,6 +515,14 @@ const GATE: &[Step] = &[
     // this configuration. Until then the serial-shape pin was a claim the
     // gate never checked; now the step's line ends `&& cargo test …`.
     //
+    // Task R7, fix round 1 (review M1): the same command also runs
+    // `tests/function_map_test.rs`, whose `serde` legs read a function map
+    // back through `FunctionMapWire` (the fingerprint and the lookup indexes
+    // rebuilt from the facts, never taken from the blob) — code only this
+    // shape compiles. That file needs no host image and no strict variable
+    // (its fixtures are built in the test), so it runs here whole: its other
+    // legs are the default shape's, a few seconds, now pinned without rayon too.
+    //
     // Task DEPS, fix round 1: a second shape nothing else builds is `remu64`
     // alone. Its own `iced-x86` dependency asks only for `std`, `decoder`
     // and `instr_info`, but every other build in the gate turns iced's
@@ -553,6 +561,8 @@ const GATE: &[Step] = &[
                 "serde",
                 "--test",
                 "pe_anomalies_test",
+                "--test",
+                "function_map_test",
             ],
             &["clippy", "-p", "remu64", "--lib", "--", "-D", "warnings"],
         ],
@@ -6045,9 +6055,15 @@ mod tests {
             .position(|a| *a == "--test")
             .map(|at| then[at + 1]);
         assert_eq!(binary, Some("pe_anomalies_test"), "{then:?}");
+        // Task R7 fix round 1 (M1): the function map's serde read runs here.
+        assert!(
+            then.windows(2)
+                .any(|w| w == ["--test", "function_map_test"]),
+            "{then:?}"
+        );
         assert!(
             describe(step).contains(
-                " && cargo test -p rdex --no-default-features --features serde --test pe_anomalies_test && "
+                " && cargo test -p rdex --no-default-features --features serde --test pe_anomalies_test --test function_map_test && "
             ),
             "{}",
             describe(step)

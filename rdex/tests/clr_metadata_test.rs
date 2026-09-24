@@ -1737,3 +1737,38 @@ fn a_managed_map_is_the_same_facts_every_time_it_is_built() {
     assert_eq!(first.fingerprint(), threaded.fingerprint());
     assert_eq!(first, threaded);
 }
+
+/// Task R7 fix round 1 (review I1): the fingerprint of a managed map,
+/// recorded, as the two native fixtures' are in `function_map_test.rs`. The
+/// C# fixture is compiled on the host by the Framework's `csc.exe`, which has
+/// no deterministic mode: every compile writes a fresh MVID into `#GUID`. That
+/// heap is zeroed here before the map is built (the MVID is then `Some` of 16
+/// zero bytes), so the facts are a function of `fixture.cs` and the compiler
+/// alone. A change to either moves this number; so does a change to the
+/// encoding, which must come with a new `DOMAIN`.
+/// Measured stable across a fresh compile (the fixture cache moved aside and
+/// rebuilt, 2026-09-24): the same number both times.
+const SMALL_X64_FINGERPRINT: &str =
+    "d28cb1c4446f599d9c4f25ae7291101304e68efc8ab6ffa0f0c4a6a4e6a37297";
+
+#[test]
+fn the_fingerprint_of_the_managed_fixture_map_is_recorded() {
+    let Some(small) = built(Variant::SmallX64) else {
+        return;
+    };
+    let mut bytes = small.bytes().to_vec();
+    let (_, guid, size) = clr_fixture::locate(&bytes).stream("#GUID");
+    bytes[guid..guid + size as usize].fill(0);
+    let map = FunctionMap::of_file(&bytes).expect("maps");
+    let managed = map.managed().expect("managed");
+    assert_eq!(managed.module.mvid, Some([0; 16]), "the MVID was zeroed");
+    assert!(
+        managed.types.iter().any(|t| t.enclosing.is_some()),
+        "the fixture has a nested type, so `enclosing` is `Some` somewhere in what is recorded"
+    );
+    assert_eq!(
+        map.fingerprint().to_string(),
+        SMALL_X64_FINGERPRINT,
+        "the managed fixture's map has another fingerprint than the one recorded: fixture.cs or the host's csc.exe changed (re-take it), or the encoding did (then with a new DOMAIN)"
+    );
+}

@@ -100,6 +100,10 @@ fn the_same_image_gives_equal_maps_however_it_is_built() {
     let mut images: Vec<String> = SYSTEM_IMAGES.iter().map(|s| s.to_string()).collect();
     images.extend(corpus_sample());
     let mut checked = 0;
+    // Images where `of_file` and `of_with_type_recovery` carry different
+    // diagnostics: the leg below proves "diagnostics are not facts" only on
+    // those, so it must have met at least one (review M5).
+    let mut diagnostics_differed = 0;
     for path in &images {
         let Some(bytes) = read(path) else {
             continue;
@@ -139,6 +143,9 @@ fn the_same_image_gives_equal_maps_however_it_is_built() {
             first == direct,
             "{path}: of_file and of_with_type_recovery are not =="
         );
+        if first.diagnostics() != direct.diagnostics() {
+            diagnostics_differed += 1;
+        }
         let shared = Arc::new(first);
         assert!(Arc::clone(&shared) == shared, "{path}: an Arc is == itself");
         eprintln!(
@@ -155,23 +162,8 @@ fn the_same_image_gives_equal_maps_however_it_is_built() {
     if checked == 0 {
         eprintln!("skipping: none of the images is on this host");
     }
-}
-
-/// A map read back through `serde` does not carry a fingerprint it could
-/// have been handed: it takes its own on first use, and is the same facts.
-#[cfg(feature = "serde")]
-#[test]
-fn a_map_read_back_through_serde_takes_its_own_fingerprint() {
-    let Some(bytes) = read("C:/Windows/System32/ntdll.dll") else {
-        return;
-    };
-    let map = map_of(&bytes);
-    let json = serde_json::to_vec(&map).expect("serialises");
     assert!(
-        !String::from_utf8_lossy(&json).contains("fingerprint"),
-        "the fingerprint is not serialised"
+        checked == 0 || diagnostics_differed > 0,
+        "none of the {checked} images had loader notes that of_file carries and of_with_type_recovery does not, so the leg that says diagnostics are not facts compared equal diagnostics and proved nothing"
     );
-    let back: FunctionMap = serde_json::from_slice(&json).expect("deserialises");
-    assert_eq!(back.fingerprint(), map.fingerprint());
-    assert!(back == map);
 }

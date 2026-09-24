@@ -1621,14 +1621,28 @@ fn the_fingerprints_of_the_fixture_maps_are_recorded() {
 /// The same image read from a file and from guest memory is the same facts:
 /// `of_mapped_memory` prepends the loader's notes about the mapped headers to
 /// the diagnostics, which are carried beside the facts and not compared.
+/// Whether the two reads' diagnostics differ is pinned per fixture (review
+/// M5): the x64 fixture's mapped headers draw no note, so its leg is plain
+/// equality; the discovery fixture's do, so its leg is `==` over different
+/// diagnostics, and that leg is the one this test exists for.
 #[test]
 fn a_map_read_from_memory_is_the_map_of_the_file_whatever_its_diagnostics() {
-    for file in [x64_fixture().file, discovery_fixture(true)] {
+    for (what, file, diagnostics_differ) in [
+        ("x64 fixture", x64_fixture().file, false),
+        ("discovery fixture", discovery_fixture(true), true),
+    ] {
         let image = PeImage::load(&file).unwrap();
         let mut memory = OwnedMemory::new();
         image.map_into(&mut memory).expect("the fixture maps");
         let filed = FunctionMap::of(&image, None);
         let mapped = FunctionMap::of_mapped_memory(&memory, image.base(), None).unwrap();
+        assert_eq!(
+            filed.diagnostics() != mapped.diagnostics(),
+            diagnostics_differ,
+            "{what}: whether the file read and the memory read carry different diagnostics changed; file: {}; memory: {}",
+            filed.diagnostics(),
+            mapped.diagnostics()
+        );
         assert_eq!(filed.functions(), mapped.functions());
         assert_eq!(filed.fingerprint(), mapped.fingerprint());
         assert_eq!(filed, mapped);
@@ -1639,4 +1653,70 @@ fn a_map_read_from_memory_is_the_map_of_the_file_whatever_its_diagnostics() {
             "Hash agrees with =="
         );
     }
+}
+
+/// Task R7 fix round 1 (review M1, M2): a map read back through `serde` is
+/// the map that was written — the same facts, the same fingerprint, and the
+/// same answer to every lookup — and the blob carries neither the fingerprint
+/// nor the lookup indexes, which the read rebuilds from the facts. Runs in the
+/// gate's `clippy-no-pdb` step, the one shape with `serde` on.
+#[cfg(feature = "serde")]
+#[test]
+fn a_map_read_back_through_serde_is_the_map_that_was_written() {
+    for file in [x64_fixture().file, discovery_fixture(true)] {
+        let image = PeImage::load(&file).unwrap();
+        let map = FunctionMap::of(&image, None);
+        let json = serde_json::to_value(&map).expect("serialises");
+        let object = json.as_object().expect("a map is an object");
+        for absent in ["fingerprint", "ranges", "data_segments"] {
+            assert!(!object.contains_key(absent), "{absent} is not serialised");
+        }
+        let back: FunctionMap = serde_json::from_value(json).expect("deserialises");
+        assert_eq!(back.fingerprint(), map.fingerprint());
+        assert_eq!(back, map);
+        assert_same_lookups(&map, &back, image.size_of_image());
+    }
+}
+
+/// Every lookup `map` answers for an RVA below `size`, `other` answers the
+/// same.
+#[cfg(feature = "serde")]
+fn assert_same_lookups(map: &FunctionMap, other: &FunctionMap, size: u64) {
+    let size = u32::try_from(size).expect("a fixture is small");
+    for rva in 0..size {
+        assert_eq!(map.lookup(rva), other.lookup(rva), "lookup at {rva:#x}");
+        assert_eq!(
+            map.function_containing(rva),
+            other.function_containing(rva),
+            "function_containing at {rva:#x}"
+        );
+        assert_eq!(map.data_at(rva), other.data_at(rva), "data_at at {rva:#x}");
+    }
+}
+
+/// Review M2: a blob whose lookup indexes were edited (or written by an
+/// older rdex, which serialised them) is read with indexes rebuilt from its
+/// facts, so it is `==` the original and answers every lookup the same.
+#[cfg(feature = "serde")]
+#[test]
+fn indexes_in_a_serialised_map_are_never_believed() {
+    let file = x64_fixture().file;
+    let image = PeImage::load(&file).unwrap();
+    let map = FunctionMap::of(&image, None);
+    assert!(
+        map.lookup(F_A).is_some() && map.data_at(G_COUNTER).is_some(),
+        "the fixture answers a function and a data lookup, so a wrong index would show"
+    );
+    let mut json = serde_json::to_value(&map).expect("serialises");
+    let object = json.as_object_mut().expect("an object");
+    // Every range claims the whole image for function 0, and every data
+    // segment the whole image for symbol 0.
+    object.insert("ranges".to_string(), serde_json::json!([[0, u32::MAX, 0]]));
+    object.insert(
+        "data_segments".to_string(),
+        serde_json::json!([[0, u32::MAX, 0]]),
+    );
+    let tampered: FunctionMap = serde_json::from_value(json).expect("deserialises");
+    assert_eq!(tampered, map);
+    assert_same_lookups(&map, &tampered, image.size_of_image());
 }

@@ -192,6 +192,10 @@ impl Encoder {
             e.name_source(*source);
         });
         self.seq(evidence, Self::evidence);
+        self.function_code(*code);
+    }
+
+    fn function_code(&mut self, code: FunctionCode) {
         self.u8(match code {
             FunctionCode::Native => 1,
             FunctionCode::Il => 2,
@@ -216,6 +220,10 @@ impl Encoder {
         self.option(extent.as_ref(), Self::range);
         self.str(name);
         self.name_source(*source);
+        self.data_kind(*kind);
+    }
+
+    fn data_kind(&mut self, kind: DataKind) {
         self.u8(match kind {
             DataKind::VTable => 1,
             DataKind::Rtti => 2,
@@ -242,10 +250,7 @@ impl Encoder {
             }
             Name::HeaderDerived(header) => {
                 self.u8(3);
-                self.u8(match header {
-                    HeaderName::DllEntryPoint => 1,
-                    HeaderName::Start => 2,
-                });
+                self.header_name(*header);
             }
             Name::TlsCallback { index } => {
                 self.u8(4);
@@ -286,6 +291,13 @@ impl Encoder {
                 self.u16(*ordinal);
             }
         }
+    }
+
+    fn header_name(&mut self, header: HeaderName) {
+        self.u8(match header {
+            HeaderName::DllEntryPoint => 1,
+            HeaderName::Start => 2,
+        });
     }
 
     fn name_source(&mut self, s: NameSource) {
@@ -373,14 +385,18 @@ impl Encoder {
             EntryKind::ScopeHandler => self.u8(11),
             EntryKind::CxxFunclet { kind } => {
                 self.u8(12);
-                self.u8(match kind {
-                    CxxFuncletKind::Catch => 1,
-                    CxxFuncletKind::UnwindAction => 2,
-                    CxxFuncletKind::SeparatedSegment => 3,
-                });
+                self.cxx_funclet_kind(*kind);
             }
             EntryKind::ExceptionHandler => self.u8(13),
         }
+    }
+
+    fn cxx_funclet_kind(&mut self, kind: CxxFuncletKind) {
+        self.u8(match kind {
+            CxxFuncletKind::Catch => 1,
+            CxxFuncletKind::UnwindAction => 2,
+            CxxFuncletKind::SeparatedSegment => 3,
+        });
     }
 
     // --- A managed image's metadata, its diagnostics left out.
@@ -725,4 +741,248 @@ pub(super) fn managed_facts_eq(a: &ManagedImage, b: &ManagedImage) -> bool {
         && *assembly_refs == b.assembly_refs
         && *entry_point == b.entry_point
         && *native_entry_point == b.native_entry_point
+}
+
+/// One value of every variant of every enum the encoding tags, each list built
+/// by [`every_variant_of!`] from `pattern => value` pairs: the patterns are
+/// matched exhaustively, so a variant added to any of these enums does not
+/// compile here until it has a sample, and each sample is checked to be the
+/// variant its pattern names. Used by the tag test below and by
+/// `function_map::facts_tests`, which holds its hand-built map to the same
+/// lists.
+#[cfg(test)]
+pub(super) mod samples {
+    use super::*;
+
+    /// `pattern => value` pairs: an exhaustive match over the patterns (a new
+    /// variant is a compile error; a repeated one is `unreachable_patterns`),
+    /// and each value must be the variant of its own pattern.
+    macro_rules! every_variant_of {
+        ($ty:ty; $($pat:pat => $value:expr),+ $(,)?) => {{
+            fn exhaustive(x: &$ty) {
+                match x {
+                    $($pat => {}),+
+                }
+            }
+            let values: Vec<$ty> = vec![$($value),+];
+            let patterns: Vec<(&str, fn(&$ty) -> bool)> =
+                vec![$((stringify!($pat), |v: &$ty| matches!(v, $pat))),+];
+            for (value, (pattern, is)) in values.iter().zip(&patterns) {
+                exhaustive(value);
+                assert!(is(value), "the sample for `{pattern}` is another variant");
+            }
+            values
+        }};
+    }
+
+    pub(crate) fn names() -> Vec<Name> {
+        every_variant_of!(Name;
+            Name::Exported(_) => Name::Exported("a".to_string()),
+            Name::ExportedOrdinal(_) => Name::ExportedOrdinal(1),
+            Name::HeaderDerived(_) => Name::HeaderDerived(HeaderName::Start),
+            Name::TlsCallback { .. } => Name::TlsCallback { index: 1 },
+            Name::ImportThunk { .. } => Name::ImportThunk {
+                library: "L".to_string(),
+                name: ImportName::Ordinal(1),
+            },
+            Name::VtableSlot { .. } => Name::VtableSlot {
+                class: "C".to_string(),
+                for_base: None,
+                slot: 1,
+            },
+            Name::Synthetic => Name::Synthetic,
+            Name::ManagedMethod { .. } => Name::ManagedMethod {
+                type_name: "T".to_string(),
+                method: "M".to_string(),
+            },
+        )
+    }
+
+    pub(crate) fn header_names() -> Vec<HeaderName> {
+        every_variant_of!(HeaderName;
+            HeaderName::DllEntryPoint => HeaderName::DllEntryPoint,
+            HeaderName::Start => HeaderName::Start,
+        )
+    }
+
+    pub(crate) fn import_names() -> Vec<ImportName> {
+        every_variant_of!(ImportName;
+            ImportName::Named(_) => ImportName::Named("n".to_string()),
+            ImportName::Ordinal(_) => ImportName::Ordinal(1),
+        )
+    }
+
+    pub(crate) fn name_sources() -> Vec<NameSource> {
+        every_variant_of!(NameSource;
+            NameSource::ExportTable => NameSource::ExportTable,
+            NameSource::EntryPoint => NameSource::EntryPoint,
+            NameSource::TlsDirectory => NameSource::TlsDirectory,
+            NameSource::ImportDirectory => NameSource::ImportDirectory,
+            NameSource::Rtti => NameSource::Rtti,
+            NameSource::LoadConfig => NameSource::LoadConfig,
+            NameSource::DataDirectory => NameSource::DataDirectory,
+            NameSource::Address => NameSource::Address,
+            NameSource::ClrMetadata => NameSource::ClrMetadata,
+        )
+    }
+
+    pub(crate) fn evidence() -> Vec<Evidence> {
+        every_variant_of!(Evidence;
+            Evidence::Pdata { .. } => Evidence::Pdata { begin: 1, end: 2 },
+            Evidence::Fragment { .. } => Evidence::Fragment { begin: 1, end: 2 },
+            Evidence::Seed(_) => Evidence::Seed(EntryKind::EntryPoint),
+            Evidence::DirectCall { .. } => Evidence::DirectCall { site: 1 },
+            Evidence::DelayLoadStub { .. } => Evidence::DelayLoadStub { iat_rva: 1 },
+            Evidence::RelocatedPointer { .. } => Evidence::RelocatedPointer { site: 1 },
+            Evidence::VtableSlot { .. } => Evidence::VtableSlot {
+                vtable: 1,
+                class: None,
+                slot: 1,
+            },
+            Evidence::ImportThunk { .. } => Evidence::ImportThunk { iat_rva: 1 },
+            Evidence::MethodDef { .. } => Evidence::MethodDef { token: Token(1) },
+        )
+    }
+
+    pub(crate) fn entry_kinds() -> Vec<EntryKind> {
+        every_variant_of!(EntryKind;
+            EntryKind::EntryPoint => EntryKind::EntryPoint,
+            EntryKind::DllMain => EntryKind::DllMain,
+            EntryKind::TlsCallback => EntryKind::TlsCallback,
+            EntryKind::GuardCfFunction { .. } => EntryKind::GuardCfFunction {
+                flags: 0,
+                xfg_hash: None,
+            },
+            EntryKind::GuardEhContinuation => EntryKind::GuardEhContinuation,
+            EntryKind::GuardAddressTakenIatEntry => EntryKind::GuardAddressTakenIatEntry,
+            EntryKind::GuardLongJumpTarget => EntryKind::GuardLongJumpTarget,
+            EntryKind::SeHandler => EntryKind::SeHandler,
+            EntryKind::Export { .. } => EntryKind::Export { ordinal: 1 },
+            EntryKind::ScopeFilter => EntryKind::ScopeFilter,
+            EntryKind::ScopeHandler => EntryKind::ScopeHandler,
+            EntryKind::CxxFunclet { .. } => EntryKind::CxxFunclet {
+                kind: CxxFuncletKind::Catch,
+            },
+            EntryKind::ExceptionHandler => EntryKind::ExceptionHandler,
+        )
+    }
+
+    pub(crate) fn cxx_funclet_kinds() -> Vec<CxxFuncletKind> {
+        every_variant_of!(CxxFuncletKind;
+            CxxFuncletKind::Catch => CxxFuncletKind::Catch,
+            CxxFuncletKind::UnwindAction => CxxFuncletKind::UnwindAction,
+            CxxFuncletKind::SeparatedSegment => CxxFuncletKind::SeparatedSegment,
+        )
+    }
+
+    pub(crate) fn function_codes() -> Vec<FunctionCode> {
+        every_variant_of!(FunctionCode;
+            FunctionCode::Native => FunctionCode::Native,
+            FunctionCode::Il => FunctionCode::Il,
+        )
+    }
+
+    pub(crate) fn data_kinds() -> Vec<DataKind> {
+        every_variant_of!(DataKind;
+            DataKind::VTable => DataKind::VTable,
+            DataKind::Rtti => DataKind::Rtti,
+            DataKind::TypeDescriptor => DataKind::TypeDescriptor,
+            DataKind::GuardTable => DataKind::GuardTable,
+            DataKind::IatSlot => DataKind::IatSlot,
+            DataKind::TlsDirectory => DataKind::TlsDirectory,
+            DataKind::TlsCallbackArray => DataKind::TlsCallbackArray,
+            DataKind::LoadConfig => DataKind::LoadConfig,
+            DataKind::ExportDirectory => DataKind::ExportDirectory,
+            DataKind::ExportedData => DataKind::ExportedData,
+        )
+    }
+
+    pub(crate) fn il_body_errors() -> Vec<IlBodyError> {
+        every_variant_of!(IlBodyError;
+            IlBodyError::HeaderNotInFile => IlBodyError::HeaderNotInFile,
+            IlBodyError::NeitherTinyNorFat { .. } => IlBodyError::NeitherTinyNorFat { first: 1 },
+            IlBodyError::FatHeaderNotInFile => IlBodyError::FatHeaderNotInFile,
+            IlBodyError::FatHeaderNotTwelveBytes { .. } => {
+                IlBodyError::FatHeaderNotTwelveBytes { size: 1 }
+            },
+            IlBodyError::LocalSignatureNotStandAloneSig { .. } => {
+                IlBodyError::LocalSignatureNotStandAloneSig { token: 1 }
+            },
+            IlBodyError::CodeNotInFile { .. } => IlBodyError::CodeNotInFile {
+                header_size: 1,
+                code_size: 1,
+            },
+            IlBodyError::PastVirtualSize { .. } => IlBodyError::PastVirtualSize {
+                end: 1,
+                virtual_end: 1,
+            },
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::samples;
+    use super::*;
+
+    /// The bytes `write` hands the encoder (well under one chunk, so all of
+    /// them are still in the buffer).
+    fn encoded(write: impl FnOnce(&mut Encoder)) -> Vec<u8> {
+        let mut e = Encoder::new();
+        write(&mut e);
+        e.buffer
+    }
+
+    /// The first byte each variant writes — its tag — must differ from every
+    /// other variant's of the same enum. Payloads are not what this checks:
+    /// two variants with the same tag and payloads of different lengths
+    /// still encode differently, and the decodability argument in the module
+    /// doc needs the tags themselves to be distinct.
+    fn tags_are_distinct<T: std::fmt::Debug>(
+        what: &str,
+        values: &[T],
+        write: fn(&mut Encoder, &T),
+    ) {
+        let mut seen: Vec<(u8, &T)> = Vec::new();
+        for value in values {
+            let bytes = encoded(|e| write(e, value));
+            let tag = *bytes.first().expect("every variant writes a tag");
+            if let Some((_, other)) = seen.iter().find(|(t, _)| *t == tag) {
+                panic!(
+                    "{what}: {value:?} and {other:?} are both written with tag {tag}; every variant of an enum the fingerprint encodes needs its own tag, or two maps with different facts share a fingerprint"
+                );
+            }
+            seen.push((tag, value));
+        }
+    }
+
+    #[test]
+    fn every_variant_of_every_encoded_enum_has_its_own_tag() {
+        tags_are_distinct("Name", &samples::names(), |e, v| e.name(v));
+        tags_are_distinct("HeaderName", &samples::header_names(), |e, v| {
+            e.header_name(*v)
+        });
+        tags_are_distinct("ImportName", &samples::import_names(), |e, v| {
+            e.import_name(v)
+        });
+        tags_are_distinct("NameSource", &samples::name_sources(), |e, v| {
+            e.name_source(*v)
+        });
+        tags_are_distinct("Evidence", &samples::evidence(), |e, v| e.evidence(v));
+        tags_are_distinct("EntryKind", &samples::entry_kinds(), |e, v| e.entry_kind(v));
+        tags_are_distinct("CxxFuncletKind", &samples::cxx_funclet_kinds(), |e, v| {
+            e.cxx_funclet_kind(*v)
+        });
+        tags_are_distinct("FunctionCode", &samples::function_codes(), |e, v| {
+            e.function_code(*v)
+        });
+        tags_are_distinct("DataKind", &samples::data_kinds(), |e, v| e.data_kind(*v));
+        tags_are_distinct("IlBodyError", &samples::il_body_errors(), |e, v| {
+            e.il_body_error(v)
+        });
+        // `Option` and `Result`: the two tags each writes.
+        let none = encoded(|e| e.option(None::<u32>, Encoder::u32));
+        let some = encoded(|e| e.option(Some(0u32), Encoder::u32));
+        assert_ne!(none[0], some[0], "Option's None and Some share a tag");
+    }
 }
