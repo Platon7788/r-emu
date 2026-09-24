@@ -149,6 +149,39 @@ fn the_manifest_parser_answers_the_shared_cases() {
     assert!(kinds[0] >= 6 && kinds[1] >= 9 && kinds[2] >= 1, "{kinds:?}");
 }
 
+/// Fix round 2 (the controller's probe, mirrored from xtask): a digest that
+/// differs from the true one only in its last hex character is refused by
+/// name, in both comparisons — the file's hash against the pinned value, and
+/// the manifest's line against it. A flipped byte changes the whole digest,
+/// so only this catches a compare of part of it.
+#[test]
+fn a_digest_wrong_only_in_its_last_character_is_refused() {
+    let root = std::path::Path::new("D:\\scratch");
+    let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    let near = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ae";
+    assert_eq!(abc[..63], near[..63]);
+    let bytes = Ok(b"abc".to_vec());
+
+    let manifest = Ok(format!("{abc} *One.winmd\n"));
+    assert_eq!(
+        win32_metadata::problems_of(root, "One.winmd", near, &manifest, &bytes),
+        vec![
+            format!("One.winmd has SHA-256 {abc}, and PINNED says {near}"),
+            format!("SHA256SUMS says One.winmd is {abc}, and PINNED says {near}"),
+        ]
+    );
+
+    let manifest = Ok(format!("{near} *One.winmd\n"));
+    assert_eq!(
+        win32_metadata::problems_of(root, "One.winmd", abc, &manifest, &bytes),
+        vec![format!(
+            "SHA256SUMS says One.winmd is {near}, and PINNED says {abc}"
+        )]
+    );
+    let manifest = Ok(format!("{abc} *One.winmd\n"));
+    assert!(win32_metadata::problems_of(root, "One.winmd", abc, &manifest, &bytes).is_empty());
+}
+
 /// A scratch store under TEMP, removed on drop.
 struct Scratch(PathBuf);
 

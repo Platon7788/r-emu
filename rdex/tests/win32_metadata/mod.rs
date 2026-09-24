@@ -176,8 +176,10 @@ pub fn parse_manifest(text: &str) -> (Vec<(String, String)>, Vec<String>) {
 
 /// The problems with pinned file `name` under `root`, given the store's
 /// manifest text (`Err` when it could not be read) and a way to read the
-/// file. Empty when the file is verified.
-fn problems_of(
+/// file. Empty when the file is verified. Public so that
+/// `win32_metadata_store.rs` can hold both comparisons to the whole digest
+/// with a pinned value of its choosing (fix round 2).
+pub fn problems_of(
     root: &std::path::Path,
     name: &str,
     pinned: &str,

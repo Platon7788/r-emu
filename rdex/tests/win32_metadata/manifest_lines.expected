@@ -23,3 +23,6 @@ malformed | aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\t*t
 malformed |  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa *leading.winmd
 malformed | not a manifest line
 skip | \t
+# A digest that differs from the `abc` one (FIPS 180-4) only in its last hex
+# character is carried whole: a parser that kept part of it is wrong (fix round 2).
+ok lastchar.winmd ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ae | ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ae *lastchar.winmd

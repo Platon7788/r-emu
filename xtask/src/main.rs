@@ -5795,6 +5795,55 @@ mod tests {
         }
     }
 
+    /// Fix round 2 (the controller's probe): a digest that differs from the
+    /// true one **only in its last hex character** is refused by name, in
+    /// both comparisons — the file's hash against `PINNED`, and the manifest's
+    /// line against `PINNED`. A flipped byte changes the whole digest, so
+    /// every other injection here survives a compare of only the first half;
+    /// a typo at the end of a `PINNED` or `SHA256SUMS` digest would not.
+    #[test]
+    fn a_digest_wrong_only_in_its_last_character_is_refused() {
+        let root = std::env::temp_dir().join(format!("xtask-r9t0-last-{}", std::process::id()));
+        let _scratch = ScratchStore(root.clone());
+        std::fs::create_dir_all(&root).unwrap();
+        let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let near = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ae";
+        assert_eq!(abc[..63], near[..63]);
+        std::fs::write(root.join("One.winmd"), b"abc").unwrap();
+        let pinned = |digest: &str| {
+            vec![vec![
+                "One.winmd".to_string(),
+                digest.to_string(),
+                "Pkg.One 1.0.0".to_string(),
+            ]]
+        };
+
+        // `PINNED` is wrong in its last character; the file and the manifest
+        // are the true bytes and digest.
+        std::fs::write(root.join(METADATA_MANIFEST), format!("{abc} *One.winmd\n")).unwrap();
+        let check = check_metadata_store(&root, &pinned(near));
+        assert_eq!(check.verified, 0, "{:#?}", check.problems);
+        assert_eq!(
+            check.problems,
+            vec![
+                format!(
+                    "One.winmd has SHA-256 {abc}, pinned {near}; fetch Pkg.One 1.0.0 from nuget.org by hand"
+                ),
+                format!("SHA256SUMS says One.winmd is {abc}, pinned {near}"),
+            ]
+        );
+
+        // The manifest's line is wrong in its last character; `PINNED` and
+        // the file agree.
+        std::fs::write(root.join(METADATA_MANIFEST), format!("{near} *One.winmd\n")).unwrap();
+        let check = check_metadata_store(&root, &pinned(abc));
+        assert_eq!(check.verified, 0, "{:#?}", check.problems);
+        assert_eq!(
+            check.problems,
+            vec![format!("SHA256SUMS says One.winmd is {near}, pinned {abc}")]
+        );
+    }
+
     /// Task R9, slice T0: a store that is wrong is refused at the pre-flight
     /// naming each failure, all at once. A scratch store of three files whose
     /// digests are NIST's (so the pinned values do not come from the hash
