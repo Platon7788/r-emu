@@ -1772,3 +1772,256 @@ fn the_fingerprint_of_the_managed_fixture_map_is_recorded() {
         "the managed fixture's map has another fingerprint than the one recorded: fixture.cs or the host's csc.exe changed (re-take it), or the encoding did (then with a new DOMAIN)"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Signatures, held to the source (task R9 slice T1)
+// ---------------------------------------------------------------------------
+
+use rdex::clr_metadata::sig::{self, MemberRefSig, MethodSig, Primitive, SigType};
+
+/// A type in ILAsm's spelling, its tokens named through `image` — the form
+/// the expectations below are written in, read off `signatures.cs`.
+fn spell(image: &ManagedImage, ty: &SigType) -> String {
+    let name = |token: &Token| -> String {
+        if let Some(def) = image.type_def(*token) {
+            return def.full_name.clone();
+        }
+        let r = image
+            .type_refs
+            .iter()
+            .find(|r| r.token == *token)
+            .unwrap_or_else(|| panic!("the token {token} names no TypeDef or TypeRef"));
+        // A nested type's reference has no namespace of its own.
+        if r.namespace.is_empty() {
+            r.name.clone()
+        } else {
+            format!("{}.{}", r.namespace, r.name)
+        }
+    };
+    let join = |types: &[SigType]| {
+        types
+            .iter()
+            .map(|t| spell(image, t))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match ty {
+        SigType::Primitive(p) => match p {
+            Primitive::Void => "void",
+            Primitive::Boolean => "bool",
+            Primitive::Char => "char",
+            Primitive::I1 => "int8",
+            Primitive::U1 => "uint8",
+            Primitive::I2 => "int16",
+            Primitive::U2 => "uint16",
+            Primitive::I4 => "int32",
+            Primitive::U4 => "uint32",
+            Primitive::I8 => "int64",
+            Primitive::U8 => "uint64",
+            Primitive::R4 => "float32",
+            Primitive::R8 => "float64",
+            Primitive::String => "string",
+            Primitive::TypedReference => "typedref",
+            Primitive::I => "native int",
+            Primitive::U => "native uint",
+            Primitive::Object => "object",
+            other => panic!("{other:?}"),
+        }
+        .to_string(),
+        SigType::Pointer(t) => format!("{}*", spell(image, t)),
+        SigType::ByRef(t) => format!("{}&", spell(image, t)),
+        SigType::Pinned(t) => format!("{} pinned", spell(image, t)),
+        SigType::SzArray(t) => format!("{}[]", spell(image, t)),
+        SigType::Array { element, shape } => format!(
+            "{}[rank {}; sizes {:?}; bounds {:?}]",
+            spell(image, element),
+            shape.rank,
+            shape.sizes,
+            shape.lower_bounds
+        ),
+        SigType::FnPtr(m) => format!("method {}", spell_method(image, m)),
+        SigType::Modified {
+            required,
+            modifier,
+            ty,
+        } => format!(
+            "{} {}({})",
+            spell(image, ty),
+            if *required { "modreq" } else { "modopt" },
+            name(modifier)
+        ),
+        SigType::GenericInst { generic, args } => {
+            format!("{}<{}>", spell(image, generic), join(args))
+        }
+        SigType::Var(n) => format!("!{n}"),
+        SigType::MVar(n) => format!("!!{n}"),
+        SigType::Class(t) => format!("class {}", name(t)),
+        SigType::ValueType(t) => format!("valuetype {}", name(t)),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A method signature: its header, generic count, return type and
+/// parameters, a `...` where the sentinel stands.
+fn spell_method(image: &ManagedImage, m: &MethodSig) -> String {
+    let mut params: Vec<String> = m.params.iter().map(|t| spell(image, t)).collect();
+    if (m.required_params as usize) < params.len() {
+        params.insert(m.required_params as usize, "...".to_string());
+    }
+    format!(
+        "{:02X} <{}> {} ({})",
+        m.header,
+        m.generic_params,
+        spell(image, &m.ret),
+        params.join(", ")
+    )
+}
+
+/// Each member of `signatures.cs`, decoded, is what its declaration says:
+/// the source is the truth here, independently of the host's reader
+/// (`clr_metadata_host_oracle.rs` holds every signature of the same
+/// assembly to SRM's).
+#[test]
+fn the_signature_fixture_decodes_to_what_its_source_declares() {
+    let built = match clr_fixture::build_signatures() {
+        Ok(built) => built,
+        Err(skip) => {
+            skip.require(REQUIRE_CLR_ORACLE);
+            return;
+        }
+    };
+    let image = read(&built.bytes());
+    let shapes = image
+        .types
+        .iter()
+        .find(|t| t.full_name == "Rdex.Signatures.Shapes`1")
+        .expect("Shapes`1");
+    let fields: &[(&str, &str)] = &[
+        (
+            "Volatile",
+            "int32 modreq(System.Runtime.CompilerServices.IsVolatile)",
+        ),
+        ("Pointer", "int32*"),
+        ("PointerToPointer", "uint8**"),
+        ("Untyped", "void*"),
+        ("Grid", "int32[rank 2; sizes []; bounds [0, 0]]"),
+        ("Cube", "float64[rank 3; sizes []; bounds [0, 0, 0]]"),
+        ("Jagged", "string[][]"),
+        ("JaggedOfGrid", "int32[rank 2; sizes []; bounds [0, 0]][]"),
+        ("Own", "!0"),
+        ("OwnList", "class System.Collections.Generic.List`1<!0>"),
+        (
+            "Nested",
+            "class System.Collections.Generic.Dictionary`2<string, valuetype Rdex.Signatures.Pair`2<int32, !0>>",
+        ),
+        (
+            "Enumerator",
+            "valuetype Enumerator<int32, class System.Collections.Generic.List`1<string>>",
+        ),
+        ("Enum", "valuetype Rdex.Signatures.Small"),
+        ("Z", "bool"),
+        ("C", "char"),
+        ("I1", "int8"),
+        ("U1", "uint8"),
+        ("I2", "int16"),
+        ("U2", "uint16"),
+        ("I4", "int32"),
+        ("U4", "uint32"),
+        ("I8", "int64"),
+        ("U8", "uint64"),
+        ("R4", "float32"),
+        ("R8", "float64"),
+        ("I", "native int"),
+        ("U", "native uint"),
+        ("O", "object"),
+        ("S", "string"),
+    ];
+    for (field, expected) in fields {
+        let f = shapes
+            .fields
+            .iter()
+            .find(|f| f.name == *field)
+            .unwrap_or_else(|| panic!("no field {field}"));
+        let decoded = sig::decode_field_signature(&f.signature)
+            .unwrap_or_else(|error| panic!("{field}: {error}"));
+        assert_eq!(decoded.trailing, 0, "{field}");
+        assert_eq!(decoded.value.header, 0x06, "{field}");
+        assert_eq!(spell(&image, &decoded.value.ty), *expected, "{field}");
+    }
+    let method = |ty: &str, name: &str| -> String {
+        let (_, m) = image
+            .methods()
+            .find(|(t, m)| t.full_name == ty && m.name == name)
+            .unwrap_or_else(|| panic!("no method {ty}::{name}"));
+        let decoded = sig::decode_method_signature(&m.signature)
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert_eq!(decoded.trailing, 0, "{name}");
+        spell_method(&image, &decoded.value)
+    };
+    let shapes_name = "Rdex.Signatures.Shapes`1";
+    for (name, expected) in [
+        // HASTHIS | GENERIC, one generic parameter.
+        (
+            "Convert",
+            "30 <1> !!0 (!0&, !!0&, class System.Collections.Generic.List`1<!!0>)",
+        ),
+        ("Typed", "00 <0> int32 (typedref)"),
+        ("Walk", "00 <0> uint8* (uint8*, int32*&, int32)"),
+        (
+            "Wide",
+            "00 <0> int64 (int32, int32, int32, int32, int32, int32, int32, int32, int32, int32, int32, int32, int32, int32, int32, int32, int32, int32)",
+        ),
+        (
+            "Both",
+            "10 <1> valuetype System.Collections.Generic.KeyValuePair`2<!0, !!0> (!0, !!0)",
+        ),
+        ("Instance", "20 <0> int32 (int32[])"),
+    ] {
+        assert_eq!(method(shapes_name, name), expected, "{name}");
+    }
+    // VARARG: the definition has no sentinel; the call site has one, and
+    // the three extra arguments' types after it.
+    assert_eq!(
+        method("Rdex.Signatures.Varargs", "Variadic"),
+        "05 <0> int32 (int32)"
+    );
+    let call_site = image
+        .member_refs
+        .iter()
+        .find(|r| r.name == "Variadic")
+        .expect("the vararg call site is a MemberRef");
+    let decoded =
+        sig::decode_member_ref_signature(&call_site.signature).expect("the call site decodes");
+    let MemberRefSig::Method(m) = &decoded.value else {
+        panic!("a method reference");
+    };
+    assert_eq!(
+        spell_method(&image, m),
+        "05 <0> int32 (int32, ..., int32, string, float64)"
+    );
+    // The generic instantiations the fixture uses are TypeSpec rows.
+    let specs = rdex::clr_metadata::read_type_specs(&built.bytes())
+        .expect("read")
+        .expect("managed");
+    let spelled: BTreeSet<String> = specs
+        .iter()
+        .map(|s| {
+            spell(
+                &image,
+                &sig::decode_type_spec_signature(&s.signature)
+                    .expect("a TypeSpec decodes")
+                    .value,
+            )
+        })
+        .collect();
+    for expected in [
+        "class Rdex.Signatures.Shapes`1<string>",
+        "valuetype Rdex.Signatures.Pair`2<int32, string>",
+        "int32[rank 2; sizes []; bounds [0, 0]]",
+    ] {
+        assert!(
+            spelled.contains(expected),
+            "no TypeSpec spells {expected}: {spelled:?}"
+        );
+    }
+}

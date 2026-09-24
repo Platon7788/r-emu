@@ -30,8 +30,31 @@
 // the oracle writes rdex's answer in the same format: every name escaped by
 // `Esc` (backslash, tab, CR, LF and the other C0 controls), every blob as
 // lower-case hex, every token as eight upper-case hex digits.
+//
+// Two more modes (task R9 slice T1, the signature decoder):
+//
+// srm_dump --signatures <output file> <assembly or @list file>...
+//   Per assembly, every `Field`, `MethodDef`, `MemberRef` and `TypeSpec`
+//   signature decoded by SRM's own `SignatureDecoder` (`DecodeFieldSignature`,
+//   `DecodeMethodSignature`, `DecodeType`; a `MemberRef` by
+//   `MemberReference.GetKind()`), one line each:
+//   `<kind>\t<token>\t<text>\trest=<bytes after it>`, or
+//   `<kind>\t<token>\trefused` where SRM throws `BadImageFormatException`
+//   (any other exception is `error\t<type>`, which rdex never writes).
+//   `<text>` is `SigText`'s rendering below; the oracle renders rdex's tree
+//   the same way.
+//
+// srm_dump --blobs <output file> <input file>
+//   Each input line `<kind>\t<lower-case hex>` (kind `method`, `field`,
+//   `memberref` or `typespec`) decoded from the bytes alone, with no
+//   metadata reader: `blob\t<line number>\t<kind>\t<text or refused>`. A
+//   `memberref` blob is dispatched on its header exactly as
+//   `MemberReference.GetKind()` does it (a method kind to the method
+//   decoder, `FIELD` to the field decoder, anything else refused).
+//   Compiled with `-unsafe`: `BlobReader` over a byte array takes a pointer.
 
 using System;
+using System.Collections.Immutable;
 using System.IO;
 using System.Reflection;
 using System.Reflection.Metadata;
@@ -220,19 +243,197 @@ static class SrmDump
         }
     }
 
+    // --- The signature modes (R9 slice T1) ---------------------------------
+
+    static string FieldText(SignatureDecoder<string, object> decoder, BlobReader reader)
+    {
+        try
+        {
+            var peek = reader;
+            string type = decoder.DecodeFieldSignature(ref reader);
+            return "field(" + peek.ReadSignatureHeader().RawValue.ToString("X2") + ";" + type + ")\trest=" + reader.RemainingBytes;
+        }
+        catch (BadImageFormatException)
+        {
+            return "refused";
+        }
+        catch (Exception e)
+        {
+            return "error\t" + e.GetType().Name;
+        }
+    }
+
+    static string MethodText(SignatureDecoder<string, object> decoder, BlobReader reader)
+    {
+        try
+        {
+            var signature = decoder.DecodeMethodSignature(ref reader);
+            return SigText.Method(signature) + "\trest=" + reader.RemainingBytes;
+        }
+        catch (BadImageFormatException)
+        {
+            return "refused";
+        }
+        catch (Exception e)
+        {
+            return "error\t" + e.GetType().Name;
+        }
+    }
+
+    static string TypeText(SignatureDecoder<string, object> decoder, BlobReader reader)
+    {
+        try
+        {
+            string type = decoder.DecodeType(ref reader);
+            return type + "\trest=" + reader.RemainingBytes;
+        }
+        catch (BadImageFormatException)
+        {
+            return "refused";
+        }
+        catch (Exception e)
+        {
+            return "error\t" + e.GetType().Name;
+        }
+    }
+
+    // `MemberReference.GetKind()`'s rule on a blob with no metadata reader
+    // behind it: the header's kind, `Method` or `Field`, and anything else
+    // refused (it throws `BadImageFormatException`).
+    static string MemberRefBlobText(SignatureDecoder<string, object> decoder, BlobReader reader)
+    {
+        SignatureKind kind;
+        try
+        {
+            var peek = reader;
+            kind = peek.ReadSignatureHeader().Kind;
+        }
+        catch (BadImageFormatException)
+        {
+            return "refused";
+        }
+        if (kind == SignatureKind.Method) return MethodText(decoder, reader);
+        if (kind == SignatureKind.Field) return FieldText(decoder, reader);
+        return "refused";
+    }
+
+    static void DumpSignatures(TextWriter w, string path)
+    {
+        using (var stream = File.OpenRead(path))
+        using (var pe = new PEReader(stream))
+        {
+            if (!pe.HasMetadata)
+            {
+                w.WriteLine("native");
+                return;
+            }
+            var md = pe.GetMetadataReader();
+            var decoder = new SignatureDecoder<string, object>(SigText.Instance, md, null);
+            foreach (var th in md.TypeDefinitions)
+            {
+                var t = md.GetTypeDefinition(th);
+                foreach (var fh in t.GetFields())
+                {
+                    w.WriteLine("field\t" + Tok(fh) + "\t" + FieldText(decoder, md.GetBlobReader(md.GetFieldDefinition(fh).Signature)));
+                }
+                foreach (var mh in t.GetMethods())
+                {
+                    w.WriteLine("method\t" + Tok(mh) + "\t" + MethodText(decoder, md.GetBlobReader(md.GetMethodDefinition(mh).Signature)));
+                }
+            }
+            foreach (var h in md.MemberReferences)
+            {
+                var r = md.GetMemberReference(h);
+                string text;
+                MemberReferenceKind kind;
+                try
+                {
+                    kind = r.GetKind();
+                    text = kind == MemberReferenceKind.Method
+                        ? MethodText(decoder, md.GetBlobReader(r.Signature))
+                        : FieldText(decoder, md.GetBlobReader(r.Signature));
+                }
+                catch (BadImageFormatException)
+                {
+                    text = "refused";
+                }
+                w.WriteLine("memberref\t" + Tok(h) + "\t" + text);
+            }
+            int specs = md.GetTableRowCount(TableIndex.TypeSpec);
+            for (int i = 1; i <= specs; i++)
+            {
+                var h = MetadataTokens.TypeSpecificationHandle(i);
+                w.WriteLine("typespec\t" + Tok(h) + "\t" + TypeText(decoder, md.GetBlobReader(md.GetTypeSpecification(h).Signature)));
+            }
+        }
+    }
+
+    static byte[] FromHex(string hex)
+    {
+        var bytes = new byte[hex.Length / 2];
+        for (int i = 0; i < bytes.Length; i++)
+        {
+            bytes[i] = Convert.ToByte(hex.Substring(2 * i, 2), 16);
+        }
+        return bytes;
+    }
+
+    static unsafe int DumpBlobs(string output, string input)
+    {
+        var decoder = new SignatureDecoder<string, object>(SigText.Instance, null, null);
+        using (var w = new StreamWriter(output, false, new UTF8Encoding(false)))
+        {
+            w.NewLine = "\n";
+            w.WriteLine("srm\t" + typeof(MetadataReader).Assembly.GetName().Version);
+            int number = 0;
+            foreach (var line in File.ReadAllLines(input))
+            {
+                number++;
+                if (line.Length == 0) continue;
+                var parts = line.Split('\t');
+                var bytes = FromHex(parts.Length > 1 ? parts[1] : "");
+                // One byte more than the blob, so the pointer is never null;
+                // the reader is told the blob's own length.
+                var buffer = new byte[bytes.Length + 1];
+                Array.Copy(bytes, buffer, bytes.Length);
+                string text;
+                fixed (byte* p = buffer)
+                {
+                    var reader = new BlobReader(p, bytes.Length);
+                    switch (parts[0])
+                    {
+                        case "method": text = MethodText(decoder, reader); break;
+                        case "field": text = FieldText(decoder, reader); break;
+                        case "memberref": text = MemberRefBlobText(decoder, reader); break;
+                        case "typespec": text = TypeText(decoder, reader); break;
+                        default: text = "error\tunknown kind " + parts[0]; break;
+                    }
+                }
+                w.WriteLine("blob\t" + number + "\t" + parts[0] + "\t" + text);
+            }
+        }
+        return 0;
+    }
+
     static int Main(string[] args)
     {
-        if (args.Length < 2)
+        if (args.Length >= 3 && args[0] == "--blobs")
         {
-            Console.Error.WriteLine("usage: srm_dump <output file> <assembly>...");
+            return DumpBlobs(args[1], args[2]);
+        }
+        bool signatures = args.Length >= 1 && args[0] == "--signatures";
+        int first = signatures ? 1 : 0;
+        if (args.Length < first + 2)
+        {
+            Console.Error.WriteLine("usage: srm_dump [--signatures] <output file> <assembly>... | srm_dump --blobs <output file> <input file>");
             return 2;
         }
-        using (var w = new StreamWriter(args[0], false, new UTF8Encoding(false)))
+        using (var w = new StreamWriter(args[first], false, new UTF8Encoding(false)))
         {
             w.NewLine = "\n";
             w.WriteLine("srm\t" + typeof(MetadataReader).Assembly.GetName().Version);
             var paths = new System.Collections.Generic.List<string>();
-            for (int i = 1; i < args.Length; i++)
+            for (int i = first + 1; i < args.Length; i++)
             {
                 if (args[i].StartsWith("@"))
                 {
@@ -251,7 +452,8 @@ static class SrmDump
                 w.WriteLine("file\t" + path);
                 try
                 {
-                    Dump(w, path);
+                    if (signatures) DumpSignatures(w, path);
+                    else Dump(w, path);
                 }
                 catch (Exception e)
                 {
@@ -262,4 +464,45 @@ static class SrmDump
         }
         return 0;
     }
+}
+
+// The one text form of a decoded signature, SRM's side (R9 slice T1). Each
+// provider callback returns the text of what SRM decoded: a primitive by
+// SRM's own `PrimitiveTypeCode` name, a type token as eight upper-case hex
+// digits (`class(…)`/`valuetype(…)` by the raw type kind SRM hands over,
+// bare for a modifier's token, whose kind SRM gives as 0), and every
+// constructor as `name(parts)`. The oracle's `render` in
+// `tests/clr_metadata_host_oracle.rs` writes rdex's tree in the same form.
+sealed class SigText : ISignatureTypeProvider<string, object>
+{
+    public static readonly SigText Instance = new SigText();
+
+    static string Kinded(EntityHandle handle, byte rawTypeKind)
+    {
+        string token = MetadataTokens.GetToken(handle).ToString("X8");
+        if (rawTypeKind == 0x12) return "class(" + token + ")";
+        if (rawTypeKind == 0x11) return "valuetype(" + token + ")";
+        if (rawTypeKind == 0) return token;
+        return "kind" + rawTypeKind.ToString("X2") + "(" + token + ")";
+    }
+
+    public static string Method(MethodSignature<string> m)
+    {
+        return "method(" + m.Header.RawValue.ToString("X2") + ";" + m.GenericParameterCount + ";" + m.RequiredParameterCount + ";" + m.ReturnType + ";" + string.Join(",", m.ParameterTypes) + ")";
+    }
+
+    public string GetPrimitiveType(PrimitiveTypeCode typeCode) { return typeCode.ToString(); }
+    public string GetTypeFromDefinition(MetadataReader reader, TypeDefinitionHandle handle, byte rawTypeKind) { return Kinded(handle, rawTypeKind); }
+    public string GetTypeFromReference(MetadataReader reader, TypeReferenceHandle handle, byte rawTypeKind) { return Kinded(handle, rawTypeKind); }
+    public string GetTypeFromSpecification(MetadataReader reader, object genericContext, TypeSpecificationHandle handle, byte rawTypeKind) { return Kinded(handle, rawTypeKind); }
+    public string GetSZArrayType(string elementType) { return "szarray(" + elementType + ")"; }
+    public string GetPointerType(string elementType) { return "ptr(" + elementType + ")"; }
+    public string GetByReferenceType(string elementType) { return "byref(" + elementType + ")"; }
+    public string GetPinnedType(string elementType) { return "pinned(" + elementType + ")"; }
+    public string GetGenericInstantiation(string genericType, ImmutableArray<string> typeArguments) { return "inst(" + genericType + ";" + string.Join(",", typeArguments) + ")"; }
+    public string GetArrayType(string elementType, ArrayShape shape) { return "array(" + elementType + ";" + shape.Rank + ";" + string.Join(",", shape.Sizes) + ";" + string.Join(",", shape.LowerBounds) + ")"; }
+    public string GetFunctionPointerType(MethodSignature<string> signature) { return "fnptr(" + Method(signature) + ")"; }
+    public string GetGenericMethodParameter(object genericContext, int index) { return "!!" + index; }
+    public string GetGenericTypeParameter(object genericContext, int index) { return "!" + index; }
+    public string GetModifiedType(string modifier, string unmodifiedType, bool isRequired) { return (isRequired ? "modreq(" : "modopt(") + modifier + ";" + unmodifiedType + ")"; }
 }

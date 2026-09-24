@@ -537,9 +537,11 @@ const PE_TABLE: [Row; 16] = [
         name: "COM_DESCRIPTOR",
         readers: &[
             reader("src/pe_clr.rs", "read_clr_header"),
-            reader("src/clr_metadata.rs", "read_managed_image"),
-            reader("src/clr_metadata.rs", "ClrHeader::read_metadata"),
-            reader("src/clr_metadata.rs", "read_clr_metadata"),
+            reader("src/clr_metadata/mod.rs", "read_managed_image"),
+            reader("src/clr_metadata/mod.rs", "ClrHeader::read_metadata"),
+            reader("src/clr_metadata/mod.rs", "read_clr_metadata"),
+            reader("src/clr_metadata/mod.rs", "read_type_specs"),
+            reader("src/clr_metadata/mod.rs", "read_clr_type_specs"),
         ],
         compared_by: &[
             oracle(
@@ -554,10 +556,22 @@ const PE_TABLE: [Row; 16] = [
                 "tests/clr_metadata_host_oracle.rs",
                 "every_shipped_managed_assembly_equals_the_hosts_reader_row_for_row",
             ),
+            oracle(
+                "tests/clr_metadata_host_oracle.rs",
+                "every_signature_of_the_fixture_decodes_as_the_hosts_decoder_does",
+            ),
+            oracle(
+                "tests/clr_metadata_host_oracle.rs",
+                "every_signature_of_the_shipped_assemblies_decodes_as_the_hosts_decoder_does",
+            ),
+            oracle(
+                "tests/clr_metadata_host_oracle.rs",
+                "every_signature_of_the_pinned_winmd_files_decodes_as_the_hosts_decoder_does",
+            ),
         ],
         refusal: None,
         status: Status::Compared,
-        note: "two answers on purpose (wave 6 task 4, VectRE item 8): the reader reads the IMAGE_COR20_HEADER from the file — cb, runtime version, MetaData, Flags, the entry point, the six other directories — and the oracle compares every field with ImageDirectoryEntryToDataEx's bytes on the managed image the host mapped (mscorlib.dll), while PeImage::load still refuses a managed image by name (pe_image.rs check_not_managed, PE0006: the entry point is a stub for the runtime and the program is IL), and PeInspect::from_bytes no longer refuses it, so PeInspect::clr_header is how a consumer says .NET before trying to load. Since wave 6 task 12 (2026-09-22) the header has its second reader: clr_metadata.rs follows MetaData to the BSJB root and reads the streams, the row-count vector with every column width it implies, and the Module, TypeRef, TypeDef, Field, MethodDef (with the IL method header), Param, GenericParam, MemberRef, CustomAttribute, Assembly, AssemblyRef and NestedClass rows, every count under a MAX_CLR_* ceiling and every refusal a named ClrMetadataError (PE0100..PE0102); clr_metadata_host_oracle.rs compares every row, name, flag and blob and every table's row count, row size and offset with System.Reflection.Metadata on the C# fixture's four builds and on the host's 481 shipped managed assemblies, zero lines apart. The directory is present in no sample image (0/9), which is why the row was refused-by-design with no presence count until a reader existed — the comparison runs on an off-sample image, mscorlib.dll, and the census denominator does not count it",
+        note: "two answers on purpose (wave 6 task 4, VectRE item 8): the reader reads the IMAGE_COR20_HEADER from the file — cb, runtime version, MetaData, Flags, the entry point, the six other directories — and the oracle compares every field with ImageDirectoryEntryToDataEx's bytes on the managed image the host mapped (mscorlib.dll), while PeImage::load still refuses a managed image by name (pe_image.rs check_not_managed, PE0006: the entry point is a stub for the runtime and the program is IL), and PeInspect::from_bytes no longer refuses it, so PeInspect::clr_header is how a consumer says .NET before trying to load. Since wave 6 task 12 (2026-09-22) the header has its second reader: clr_metadata.rs follows MetaData to the BSJB root and reads the streams, the row-count vector with every column width it implies, and the Module, TypeRef, TypeDef, Field, MethodDef (with the IL method header), Param, GenericParam, MemberRef, CustomAttribute, Assembly, AssemblyRef and NestedClass rows, every count under a MAX_CLR_* ceiling and every refusal a named ClrMetadataError (PE0100..PE0102); clr_metadata_host_oracle.rs compares every row, name, flag and blob and every table's row count, row size and offset with System.Reflection.Metadata on the C# fixture's four builds and on the host's 481 shipped managed assemblies, zero lines apart. The directory is present in no sample image (0/9), which is why the row was refused-by-design with no presence count until a reader existed — the comparison runs on an off-sample image, mscorlib.dll, and the census denominator does not count it. Since task R9 slice T1 (2026-09-24) the TypeSpec rows are read too, beside ManagedImage (read_type_specs), and every Field, MethodDef, MemberRef and TypeSpec signature decodes to a tree (clr_metadata/sig.rs) held to SRM's SignatureDecoder on the fixture, the shipped assemblies and both pinned winmd files, zero lines apart",
     },
     ignored(15, "RESERVED", "reserved by the format, always zero"),
 ];

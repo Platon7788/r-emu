@@ -2,9 +2,9 @@
 //! slice T0).
 //!
 //! `win32_metadata/mod.rs` is the module every R9 oracle opens the store
-//! through. Until slice T1 there is no such oracle, so this file is its only
-//! caller: without it `open` would be a module no target compiles, and
-//! `RDEX_REQUIRE_WIN32_METADATA_ORACLE` a strict variable nothing reads.
+//! through. Slice T0 had no such oracle, so this file was its first caller;
+//! since slice T1, `clr_metadata_host_oracle.rs` reads both pinned winmd
+//! files through it as well.
 //!
 //! Two kinds of test:
 //! - the store on this host, verified by `sha2` against `PINNED` and the

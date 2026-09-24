@@ -37,14 +37,16 @@
 //!
 //! # What is deliberately not here
 //!
-//! IL decoding, generic instantiation, signature decoding beyond keeping
-//! the blob, `#US` strings, and anything that would make this a decompiler.
-//! The claim is names and shapes, not semantics. In particular **nothing
-//! here recurses**: a signature blob is kept as bytes, not walked, and a
-//! nested type's enclosing chain is followed by a loop bounded by
-//! [`MAX_CLR_NESTING_DEPTH`] — the recursive shapes metadata can express
-//! (nested types, generic instantiations inside signatures) are bounded by
-//! construction.
+//! IL decoding, generic instantiation, `#US` strings, and anything that
+//! would make this a decompiler. The claim is names and shapes, not
+//! semantics. The rows keep each signature as its blob; [`sig`] decodes a
+//! blob to a tree when a caller asks (task R9 slice T1), and
+//! [`read_type_specs`] reads the `TypeSpec` rows beside the image rather
+//! than into [`ManagedImage`], whose shape the function map's fingerprint
+//! covers. **Nothing in this file recurses**: a nested type's enclosing
+//! chain is followed by a loop bounded by [`MAX_CLR_NESTING_DEPTH`]. The
+//! signature decoder recurses once per nested type, and
+//! [`crate::limits::MAX_CLR_SIG_DEPTH`] bounds it.
 //!
 //! # Refusals and ceilings
 //!
@@ -81,6 +83,8 @@ use crate::limits::{
 use crate::pe_clr::{ClrHeader, read_clr_header_typed};
 use crate::pe_file::FileView;
 use crate::pe_provenance::PeProvenanceError;
+
+pub mod sig;
 
 /// `BSJB`, the metadata root's signature.
 pub const METADATA_SIGNATURE: u32 = 0x424A_5342;
@@ -611,6 +615,18 @@ pub struct ManagedAssemblyRef {
     pub culture: String,
     /// `HashValue`: the blob.
     pub hash_value: Vec<u8>,
+}
+
+/// A `TypeSpec` row (ECMA-335 II.22.39): its token and its signature blob,
+/// which [`sig::decode_type_spec_signature`] decodes. Read by
+/// [`read_type_specs`], beside [`ManagedImage`] rather than in it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ManagedTypeSpec {
+    /// Its token (`0x1B……`).
+    pub token: Token,
+    /// `Signature`: the blob.
+    pub signature: Vec<u8>,
 }
 
 /// A managed image's metadata, as far as names and shapes — see the module
@@ -1753,18 +1769,36 @@ pub fn read_managed_image(file: &[u8]) -> Result<Option<ManagedImage>> {
     header.read_metadata(file).map(Some)
 }
 
+/// The `TypeSpec` rows of the managed image in `file` ([`ManagedTypeSpec`]):
+/// `Ok(None)` for a native image, as [`read_managed_image`] answers. The
+/// metadata is located and its header read and refused as
+/// [`read_managed_image`] does it; only the `TypeSpec` table's rows are
+/// walked (see [`read_clr_type_specs`]).
+pub fn read_type_specs(file: &[u8]) -> Result<Option<Vec<ManagedTypeSpec>>> {
+    let Some(header) = read_clr_header_typed(file)? else {
+        return Ok(None);
+    };
+    let view = FileView::parse(file)?;
+    read_clr_type_specs(header.metadata_root(&view)?).map(Some)
+}
+
 impl ClrHeader {
+    /// The bytes this header's [`metadata`](Self::metadata) directory
+    /// names, from `view`.
+    fn metadata_root<'a>(&self, view: &FileView<'a>) -> Result<&'a [u8]> {
+        let (rva, size) = self.metadata;
+        usize::try_from(size)
+            .ok()
+            .and_then(|len| view.bytes_at_rva(rva, len))
+            .ok_or(ClrMetadataError::MetadataNotInFile { rva, size })
+    }
+
     /// The metadata this header's [`metadata`](Self::metadata) directory
     /// points at, read from `file` — the reader that follows the header
     /// (see [`crate::clr_metadata`]).
     pub fn read_metadata(&self, file: &[u8]) -> Result<ManagedImage> {
         let view = FileView::parse(file)?;
-        let (rva, size) = self.metadata;
-        let root = usize::try_from(size)
-            .ok()
-            .and_then(|len| view.bytes_at_rva(rva, len))
-            .ok_or(ClrMetadataError::MetadataNotInFile { rva, size })?;
-        let mut image = read_clr_metadata(root)?;
+        let mut image = read_clr_metadata(self.metadata_root(&view)?)?;
         if self.has_native_entry_point() {
             image.native_entry_point = Some(self.entry_point_token_or_rva);
         } else if self.entry_point_token_or_rva != 0 {
@@ -1906,6 +1940,35 @@ const STREAM_JTD: &str = "#JTD";
 /// read ([`ManagedMethod::il_body`] is `None` throughout) and there is no
 /// entry point. [`read_managed_image`] is the whole read.
 pub fn read_clr_metadata(root: &[u8]) -> Result<ManagedImage> {
+    let (reader, header) = open_root(root)?;
+    reader.read(header)
+}
+
+/// The `TypeSpec` rows of the metadata at `root` (see
+/// [`read_clr_metadata`]), in table order. The root, its streams and the
+/// table stream are read and refused exactly as [`read_clr_metadata`]
+/// reads and refuses them — one function does it for both — and then only
+/// the `TypeSpec` table's rows are walked, each blob charged to the same
+/// `MAX_CLR_HEAP_BYTES_COPIED` budget.
+pub fn read_clr_type_specs(root: &[u8]) -> Result<Vec<ManagedTypeSpec>> {
+    let (mut reader, _) = open_root(root)?;
+    let rows = reader.tables.rows(table::TYPE_SPEC);
+    let mut specs = Vec::with_capacity(rows as usize);
+    for rid in 1..=rows {
+        specs.push(ManagedTypeSpec {
+            token: Token::new(table::TYPE_SPEC, rid),
+            signature: reader.blob(table::TYPE_SPEC, rid, 0)?,
+        });
+    }
+    Ok(specs)
+}
+
+/// The root, its streams and the sized table stream: everything a read of
+/// rows needs, every header-level refusal made. The one place the row
+/// counts are held to `MAX_CLR_TABLE_ROWS` and `MAX_CLR_TOTAL_ROWS` — the
+/// seam where a reader with its own row budget (the R9 prototype reader,
+/// slice T4) will pass it.
+fn open_root(root: &[u8]) -> Result<(Reader<'_>, ReadHeader)> {
     let metadata_size = root.len();
     let truncated = |field| ClrMetadataError::RootTruncated {
         field,
@@ -2120,18 +2183,21 @@ pub fn read_clr_metadata(root: &[u8]) -> Result<ManagedImage> {
         widths,
         layouts,
     };
-    Reader { tables, heaps }.read(ReadHeader {
-        table_places,
-        version,
-        root_version,
-        streams,
-        uncompressed_tables,
-        tables_version,
-        heap_sizes,
-        valid,
-        sorted,
-        heap_bytes,
-    })
+    Ok((
+        Reader { tables, heaps },
+        ReadHeader {
+            table_places,
+            version,
+            root_version,
+            streams,
+            uncompressed_tables,
+            tables_version,
+            heap_sizes,
+            valid,
+            sorted,
+            heap_bytes,
+        },
+    ))
 }
 
 struct ReadHeader {

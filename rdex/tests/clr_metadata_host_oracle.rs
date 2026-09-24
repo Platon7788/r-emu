@@ -103,10 +103,43 @@
 //! `Ok(None)`), and an assembly one reader refuses must be refused by the
 //! other.
 //!
+//! # Signatures (task R9 slice T1)
+//!
+//! `rdex::clr_metadata::sig` decodes a signature blob to a tree; SRM's
+//! `SignatureDecoder` is its reference, through the helper's
+//! `--signatures` and `--blobs` modes. Both sides write one text form
+//! (`srm_dump.cs`'s `SigText`, [`render_type`] here): a primitive by SRM's
+//! `PrimitiveTypeCode` name, tokens as eight hex digits, every constructor,
+//! custom modifier, array shape, generic argument, header byte, generic
+//! count and required-parameter count spelled out, and the bytes left
+//! after the signature (`rest=`). Four legs, every signature line for line
+//! and nothing on either side alone:
+//!
+//! * the fixture's four builds and `src/signatures.cs` (one member per
+//!   shape C# 5 writes: `volatile`'s `modreq`, pointers, general arrays,
+//!   `__arglist` and its call site's `SENTINEL`, `TypedReference`, nested
+//!   generic instantiations);
+//! * every managed assembly the host ships (the population below);
+//! * both pinned winmd files of the R9 metadata store, opened through
+//!   `win32_metadata::open`, under `RDEX_REQUIRE_WIN32_METADATA_ORACLE`;
+//! * blobs from their bytes alone: every header byte and every element-type
+//!   byte in place, each compressed width's edges, the token rules, the
+//!   sentinel's places, both ceilings at their last accepted value and one
+//!   past, every prefix of the short cases, and 20,000 generated blobs a
+//!   quarter of them damaged.
+//!
+//! rdex is stricter than SRM in three named places, each pinned by a
+//! hand-written blob that must diverge exactly so: a type token whose row
+//! does not fit 24 bits (SRM ORs the high bits into the table byte and
+//! reads TypeRef row 0x1000001 as row 1 — measured, and a witness below),
+//! a type nested past `MAX_CLR_SIG_DEPTH` and a list longer than
+//! `MAX_CLR_SIG_PARAMS` (SRM has neither ceiling).
+//!
 //! `RDEX_REQUIRE_CLR_ORACLE=1` turns every skip — no `csc.exe`, no `dotnet`
 //! — into a failure by name; `cargo xtask gate` sets it.
 
 mod clr_fixture;
+mod win32_metadata;
 
 /// This file's strict-mode variable — one gate for the task's two files, as
 /// `RDEX_REQUIRE_APISET_ORACLE` is for its two.
@@ -955,4 +988,1407 @@ fn every_shipped_managed_assembly_equals_the_hosts_reader_row_for_row() {
         "rdex's #Strings size is the stream header's in every assembly it read"
     );
     assert_eq!(tally.strings_header_unlocated, 0);
+}
+
+// ===========================================================================
+// Signatures (task R9 slice T1): rdex's decoder held to SRM's
+// ===========================================================================
+
+use rdex::clr_metadata::sig::{
+    self, Decoded, FieldSig, MemberRefSig, MethodSig, Primitive, SigError, SigType,
+};
+
+/// A primitive by SRM's own `PrimitiveTypeCode` name, the one `SigText`
+/// prints.
+fn primitive_name(p: Primitive) -> &'static str {
+    match p {
+        Primitive::Void => "Void",
+        Primitive::Boolean => "Boolean",
+        Primitive::Char => "Char",
+        Primitive::I1 => "SByte",
+        Primitive::U1 => "Byte",
+        Primitive::I2 => "Int16",
+        Primitive::U2 => "UInt16",
+        Primitive::I4 => "Int32",
+        Primitive::U4 => "UInt32",
+        Primitive::I8 => "Int64",
+        Primitive::U8 => "UInt64",
+        Primitive::R4 => "Single",
+        Primitive::R8 => "Double",
+        Primitive::String => "String",
+        Primitive::TypedReference => "TypedReference",
+        Primitive::I => "IntPtr",
+        Primitive::U => "UIntPtr",
+        Primitive::Object => "Object",
+        other => panic!("a primitive the oracle does not render: {other:?}"),
+    }
+}
+
+fn join(parts: impl IntoIterator<Item = String>) -> String {
+    parts.into_iter().collect::<Vec<_>>().join(",")
+}
+
+/// rdex's tree in `srm_dump.cs`'s `SigText` form.
+fn render_type(ty: &SigType) -> String {
+    let token = |t: &Token| format!("{:08X}", t.0);
+    match ty {
+        SigType::Primitive(p) => primitive_name(*p).to_string(),
+        SigType::Pointer(t) => format!("ptr({})", render_type(t)),
+        SigType::ByRef(t) => format!("byref({})", render_type(t)),
+        SigType::Pinned(t) => format!("pinned({})", render_type(t)),
+        SigType::SzArray(t) => format!("szarray({})", render_type(t)),
+        SigType::Array { element, shape } => format!(
+            "array({};{};{};{})",
+            render_type(element),
+            shape.rank,
+            join(shape.sizes.iter().map(u32::to_string)),
+            join(shape.lower_bounds.iter().map(i32::to_string))
+        ),
+        SigType::FnPtr(m) => format!("fnptr({})", render_method(m)),
+        SigType::Modified {
+            required,
+            modifier,
+            ty,
+        } => format!(
+            "{}({};{})",
+            if *required { "modreq" } else { "modopt" },
+            token(modifier),
+            render_type(ty)
+        ),
+        SigType::GenericInst { generic, args } => format!(
+            "inst({};{})",
+            render_type(generic),
+            join(args.iter().map(render_type))
+        ),
+        SigType::Var(n) => format!("!{n}"),
+        SigType::MVar(n) => format!("!!{n}"),
+        SigType::Class(t) => format!("class({})", token(t)),
+        SigType::ValueType(t) => format!("valuetype({})", token(t)),
+        other => panic!("a type the oracle does not render: {other:?}"),
+    }
+}
+
+fn render_method(m: &MethodSig) -> String {
+    format!(
+        "method({:02X};{};{};{};{})",
+        m.header,
+        m.generic_params,
+        m.required_params,
+        render_type(&m.ret),
+        join(m.params.iter().map(render_type))
+    )
+}
+
+fn render_field(f: &FieldSig) -> String {
+    format!("field({:02X};{})", f.header, render_type(&f.ty))
+}
+
+fn render_member_ref(m: &MemberRefSig) -> String {
+    match m {
+        MemberRefSig::Method(m) => render_method(m),
+        MemberRefSig::Field(f) => render_field(f),
+        other => panic!("a MemberRef signature the oracle does not render: {other:?}"),
+    }
+}
+
+/// One decoded blob as a line's tail, and the refusal when there is one.
+fn rendered<T>(
+    result: Result<Decoded<T>, SigError>,
+    render: impl Fn(&T) -> String,
+) -> (String, Option<SigError>) {
+    match result {
+        Ok(decoded) => (
+            format!("{}\trest={}", render(&decoded.value), decoded.trailing),
+            None,
+        ),
+        Err(error) => ("refused".to_string(), Some(error)),
+    }
+}
+
+/// The levels and the longest list of a decoded type, counted as the
+/// decoder counts them: one level per type read, a function pointer's
+/// types one level below it.
+#[derive(Debug, Default, Clone, Copy)]
+struct Shape {
+    depth: usize,
+    list: usize,
+}
+
+impl Shape {
+    fn max(self, other: Shape) -> Shape {
+        Shape {
+            depth: self.depth.max(other.depth),
+            list: self.list.max(other.list),
+        }
+    }
+
+    fn of_type(ty: &SigType) -> Shape {
+        let (below, list) = match ty {
+            SigType::Pointer(t) | SigType::ByRef(t) | SigType::Pinned(t) | SigType::SzArray(t) => {
+                (Shape::of_type(t), 0)
+            }
+            SigType::Modified { ty, .. } => (Shape::of_type(ty), 0),
+            SigType::Array { element, shape } => (
+                Shape::of_type(element),
+                shape.sizes.len().max(shape.lower_bounds.len()),
+            ),
+            SigType::GenericInst { generic, args } => (
+                args.iter()
+                    .map(Shape::of_type)
+                    .fold(Shape::of_type(generic), Shape::max),
+                args.len(),
+            ),
+            SigType::FnPtr(m) => (Shape::of_method(m), 0),
+            _ => (Shape::default(), 0),
+        };
+        Shape {
+            depth: below.depth + 1,
+            list: below.list.max(list),
+        }
+    }
+
+    fn of_method(m: &MethodSig) -> Shape {
+        std::iter::once(&m.ret)
+            .chain(&m.params)
+            .map(Shape::of_type)
+            .fold(
+                Shape {
+                    depth: 0,
+                    list: m.params.len(),
+                },
+                Shape::max,
+            )
+    }
+}
+
+/// rdex's `--signatures` answer for one file, noting in `deepest` the
+/// deepest type decoded (and where) and the longest list.
+fn rdex_signature_lines(bytes: &[u8], deepest: &mut (Shape, String), path: &str) -> Answer {
+    let image = match read_managed_image(bytes) {
+        Ok(None) => return Answer::Native,
+        Ok(Some(image)) => image,
+        Err(error) => return Answer::Refused(format!("{} {error}", error.code())),
+    };
+    let specs = match rdex::clr_metadata::read_type_specs(bytes) {
+        Ok(Some(specs)) => specs,
+        Ok(None) => return Answer::Native,
+        Err(error) => return Answer::Refused(format!("{} {error}", error.code())),
+    };
+    let mut note = |s: Shape| {
+        if s.depth > deepest.0.depth {
+            deepest.0.depth = s.depth;
+            deepest.1 = path.to_string();
+        }
+        deepest.0.list = deepest.0.list.max(s.list);
+    };
+    let mut lines = Vec::new();
+    for ty in &image.types {
+        for f in &ty.fields {
+            let result = sig::decode_field_signature(&f.signature);
+            if let Ok(d) = &result {
+                note(Shape::of_type(&d.value.ty));
+            }
+            let (text, _) = rendered(result, render_field);
+            lines.push(format!("field\t{}\t{text}", tok(Some(f.token))));
+        }
+        for m in &ty.methods {
+            let result = sig::decode_method_signature(&m.signature);
+            if let Ok(d) = &result {
+                note(Shape::of_method(&d.value));
+            }
+            let (text, _) = rendered(result, render_method);
+            lines.push(format!("method\t{}\t{text}", tok(Some(m.token))));
+        }
+    }
+    for r in &image.member_refs {
+        let result = sig::decode_member_ref_signature(&r.signature);
+        if let Ok(d) = &result {
+            note(match &d.value {
+                MemberRefSig::Method(m) => Shape::of_method(m),
+                MemberRefSig::Field(f) => Shape::of_type(&f.ty),
+                _ => Shape::default(),
+            });
+        }
+        let (text, _) = rendered(result, render_member_ref);
+        lines.push(format!("memberref\t{}\t{text}", tok(Some(r.token))));
+    }
+    for s in &specs {
+        let result = sig::decode_type_spec_signature(&s.signature);
+        if let Ok(d) = &result {
+            note(Shape::of_type(&d.value));
+        }
+        let (text, _) = rendered(result, render_type);
+        lines.push(format!("typespec\t{}\t{text}", tok(Some(s.token))));
+    }
+    Answer::Lines(lines)
+}
+
+/// What a signature leg found.
+#[derive(Debug, Default)]
+struct SigTally {
+    files: u64,
+    managed: u64,
+    native: u64,
+    both_refused: u64,
+    /// Per kind (`field`, `method`, `memberref`, `typespec`).
+    kinds: BTreeMap<String, Agreement>,
+    /// Of the agreed lines, the ones both readers answered `refused`, per
+    /// kind.
+    refused_agreed: BTreeMap<String, u64>,
+    /// Of the agreed lines, the ones decoded with bytes left after the
+    /// signature.
+    trailing_agreed: u64,
+    disagreements: Vec<String>,
+    disagreement_count: u64,
+    /// The deepest type rdex decoded and where; the longest list.
+    deepest: (Shape, String),
+    srm_version: String,
+}
+
+impl SigTally {
+    fn disagree(&mut self, what: String) {
+        self.disagreement_count += 1;
+        if self.disagreements.len() < 60 {
+            self.disagreements.push(what);
+        }
+    }
+
+    fn agreed(&self, kind: &str) -> u64 {
+        self.kinds.get(kind).map_or(0, |a| a.agreed)
+    }
+}
+
+fn compare_signatures_one(tally: &mut SigTally, path: &str, srm: Answer) {
+    tally.files += 1;
+    let bytes = std::fs::read(path).unwrap_or_else(|error| panic!("reading {path}: {error}"));
+    let mut deepest = std::mem::take(&mut tally.deepest);
+    let rdex = rdex_signature_lines(&bytes, &mut deepest, path);
+    tally.deepest = deepest;
+    match (srm, rdex) {
+        (Answer::Native, Answer::Native) => tally.native += 1,
+        (Answer::Refused(_), Answer::Refused(_)) => tally.both_refused += 1,
+        (Answer::Lines(srm), Answer::Lines(rdex)) => {
+            tally.managed += 1;
+            let mut counts: BTreeMap<&str, i64> = BTreeMap::new();
+            for line in &srm {
+                *counts.entry(line.as_str()).or_default() += 1;
+            }
+            for line in &rdex {
+                *counts.entry(line.as_str()).or_default() -= 1;
+            }
+            // Agreed: per line, the copies both sides hold.
+            let mut srm_copies: BTreeMap<&str, u64> = BTreeMap::new();
+            for line in &srm {
+                *srm_copies.entry(line.as_str()).or_default() += 1;
+            }
+            let mut rdex_copies: BTreeMap<&str, u64> = BTreeMap::new();
+            for line in &rdex {
+                *rdex_copies.entry(line.as_str()).or_default() += 1;
+            }
+            for (line, &n) in &srm_copies {
+                let shared = n.min(rdex_copies.get(line).copied().unwrap_or(0));
+                if shared == 0 {
+                    continue;
+                }
+                let kind = kind_of(line).to_string();
+                tally.kinds.entry(kind.clone()).or_default().agreed += shared;
+                if line.ends_with("\trefused") {
+                    *tally.refused_agreed.entry(kind).or_default() += shared;
+                } else if !line.ends_with("\trest=0") {
+                    tally.trailing_agreed += shared;
+                }
+            }
+            for (line, count) in counts {
+                let entry = tally.kinds.entry(kind_of(line).to_string()).or_default();
+                if count > 0 {
+                    entry.srm_only += count as u64;
+                    tally.disagree(format!("{path}: SRM only ({count}x): {line}"));
+                } else if count < 0 {
+                    entry.rdex_only += (-count) as u64;
+                    tally.disagree(format!("{path}: rdex only ({}x): {line}", -count));
+                }
+            }
+        }
+        (srm, rdex) => {
+            let (srm, rdex) = (describe(&srm), describe(&rdex));
+            tally.disagree(format!("{path}: SRM answered {srm} and rdex {rdex}"));
+        }
+    }
+}
+
+/// Run the helper's `--signatures` mode over `paths` and compare each
+/// assembly as its section streams in.
+fn compare_signatures(helper: &clr_fixture::Helper, paths: &[PathBuf]) -> SigTally {
+    let out = helper.dump_signatures(paths);
+    let file = std::fs::File::open(&out)
+        .unwrap_or_else(|error| panic!("opening {}: {error}", out.display()));
+    let mut tally = SigTally::default();
+    let mut current: Option<(String, Option<Answer>, Vec<String>)> = None;
+    for line in std::io::BufReader::new(file).lines() {
+        let line = line.unwrap_or_else(|error| panic!("reading the SRM dump: {error}"));
+        if let Some(version) = line.strip_prefix("srm\t") {
+            tally.srm_version = version.to_string();
+        } else if let Some(path) = line.strip_prefix("file\t") {
+            current = Some((path.to_string(), None, Vec::new()));
+        } else if line == "end" {
+            let (path, answer, lines) = current.take().expect("an `end` after a `file`");
+            compare_signatures_one(&mut tally, &path, answer.unwrap_or(Answer::Lines(lines)));
+        } else if let Some((_, answer, lines)) = current.as_mut() {
+            if line == "native" {
+                *answer = Some(Answer::Native);
+            } else if let Some(why) = line.strip_prefix("refused\t") {
+                *answer = Some(Answer::Refused(why.to_string()));
+            } else {
+                lines.push(line);
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&out);
+    assert_eq!(
+        tally.files,
+        paths.len() as u64,
+        "the SRM signature dump covered {} of the {} assemblies asked for",
+        tally.files,
+        paths.len()
+    );
+    tally
+}
+
+fn signature_report(title: &str, tally: &SigTally) -> String {
+    let mut out = format!(
+        "\n{title} — reference: System.Reflection.Metadata {} SignatureDecoder (via srm_dump.cs --signatures)\n  assemblies: {} ({} managed and compared, {} native to both, {} refused by both)\n  signatures per kind (agreed / SRM only / rdex only; of the agreed, refused by both):\n",
+        tally.srm_version, tally.files, tally.managed, tally.native, tally.both_refused
+    );
+    for (kind, a) in &tally.kinds {
+        let _ = writeln!(
+            out,
+            "    {kind:<10} {:>9} / {} / {}; refused by both {}",
+            a.agreed,
+            a.srm_only,
+            a.rdex_only,
+            tally.refused_agreed.get(kind).copied().unwrap_or(0)
+        );
+    }
+    let _ = writeln!(
+        out,
+        "  of the agreed, decoded with bytes after the signature: {}\n  measured maxima (rdex's trees): depth {} ({}), longest list {}\n  disagreements: {}",
+        tally.trailing_agreed,
+        tally.deepest.0.depth,
+        tally.deepest.1,
+        tally.deepest.0.list,
+        tally.disagreement_count
+    );
+    for line in &tally.disagreements {
+        let _ = writeln!(out, "    {line}");
+    }
+    out
+}
+
+/// The fixture's four builds and the signature fixture: every `Field`,
+/// `MethodDef`, `MemberRef` and `TypeSpec` signature, decoded by both
+/// readers, line for line.
+#[test]
+fn every_signature_of_the_fixture_decodes_as_the_hosts_decoder_does() {
+    let Some(helper) = helper_or_skip() else {
+        return;
+    };
+    let mut paths = Vec::new();
+    for variant in Variant::ALL {
+        match clr_fixture::build(variant) {
+            Ok(built) => paths.push(built.exe),
+            Err(skip) => {
+                skip.require(REQUIRE_CLR_ORACLE);
+                return;
+            }
+        }
+    }
+    match clr_fixture::build_signatures() {
+        Ok(built) => paths.push(built.exe),
+        Err(skip) => {
+            skip.require(REQUIRE_CLR_ORACLE);
+            return;
+        }
+    }
+    let tally = compare_signatures(&helper, &paths);
+    eprintln!(
+        "{}",
+        signature_report(
+            "signatures: the fixture's four variants and the signature fixture",
+            &tally
+        )
+    );
+    assert_eq!(
+        tally.disagreement_count, 0,
+        "rdex's signature decoder and SRM's disagree on the fixture; the lines are above"
+    );
+    assert_eq!(tally.managed, paths.len() as u64);
+    // Anti-vacuity: every kind is present, and the filler's methods too.
+    let filler = (clr_fixture::LARGE_FILLER + clr_fixture::HUGE_FILLER) as u64;
+    assert!(tally.agreed("method") >= 2 * filler);
+    for kind in ["field", "memberref", "typespec"] {
+        assert!(tally.agreed(kind) > 0, "no {kind} signature compared");
+    }
+}
+
+/// Every managed assembly the host ships (the directories the module doc
+/// names): every signature, line for line.
+#[test]
+fn every_signature_of_the_shipped_assemblies_decodes_as_the_hosts_decoder_does() {
+    let Some(helper) = helper_or_skip() else {
+        return;
+    };
+    let paths = shipped_assemblies();
+    let tally = compare_signatures(&helper, &paths);
+    eprintln!(
+        "{}",
+        signature_report("signatures: the host's shipped assemblies", &tally)
+    );
+    assert_eq!(
+        tally.disagreement_count, 0,
+        "rdex's signature decoder and SRM's disagree on a shipped assembly; the lines are above"
+    );
+    assert!(tally.managed >= 300, "{} managed assemblies", tally.managed);
+    // Floors: this slice's first run (2026-09-24, this host: Framework 4.8
+    // and .NET 10.0.12) compared 398,713 field, 697,507 method, 253,314
+    // MemberRef and 38,656 TypeSpec signatures; the floors are those counts
+    // rounded down to the thousand, so a runtime update that drops a few
+    // members does not read as a defect and a population that quietly
+    // shrinks does.
+    for (kind, floor) in [
+        ("field", 398_000u64),
+        ("method", 697_000),
+        ("memberref", 253_000),
+        ("typespec", 38_000),
+    ] {
+        assert!(
+            tally.agreed(kind) >= floor,
+            "{} {kind} signatures agreed, below the floor of {floor}: the population shrank",
+            tally.agreed(kind)
+        );
+    }
+}
+
+/// Both pinned winmd files of the R9 metadata store, opened through its
+/// verified `open`: every signature, line for line.
+#[test]
+fn every_signature_of_the_pinned_winmd_files_decodes_as_the_hosts_decoder_does() {
+    let Some(helper) = helper_or_skip() else {
+        return;
+    };
+    let leg = "every_signature_of_the_pinned_winmd_files_decodes_as_the_hosts_decoder_does";
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("r9t1-winmd");
+    std::fs::create_dir_all(&dir)
+        .unwrap_or_else(|error| panic!("creating {}: {error}", dir.display()));
+    let mut paths = Vec::new();
+    for name in ["Windows.Win32.winmd", "Windows.Wdk.winmd"] {
+        let Some(bytes) = win32_metadata::open_or_skip(leg, name) else {
+            return;
+        };
+        // The helper reads a path: the verified bytes, written where it can
+        // read them.
+        let path = dir.join(name);
+        std::fs::write(&path, &bytes)
+            .unwrap_or_else(|error| panic!("writing {}: {error}", path.display()));
+        paths.push(path);
+    }
+    let tally = compare_signatures(&helper, &paths);
+    eprintln!(
+        "{}",
+        signature_report("signatures: the pinned winmd files", &tally)
+    );
+    assert_eq!(
+        tally.disagreement_count, 0,
+        "rdex's signature decoder and SRM's disagree on a pinned winmd file; the lines are above"
+    );
+    assert_eq!(tally.managed, 2, "both winmd files are managed metadata");
+    // The files are pinned by SHA-256, so their counts are exact: the first
+    // run's (2026-09-24). Neither file has a TypeSpec row.
+    for (kind, count) in [
+        ("field", 266_670u64),
+        ("method", 75_192),
+        ("memberref", 60),
+        ("typespec", 0),
+    ] {
+        assert_eq!(
+            tally.agreed(kind),
+            count,
+            "{kind} signatures of the pinned winmd files"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The blob leg: signatures no compiler writes, decoded by both readers
+// ---------------------------------------------------------------------------
+
+/// ECMA-335 II.23.2's compressed unsigned encoding of `value` (at most
+/// 0x1FFF_FFFF).
+fn enc(value: u32) -> Vec<u8> {
+    match value {
+        0..=0x7F => vec![value as u8],
+        0x80..=0x3FFF => vec![0x80 | (value >> 8) as u8, value as u8],
+        _ => {
+            assert!(
+                value <= 0x1FFF_FFFF,
+                "{value:#x} has no compressed encoding"
+            );
+            (0xC000_0000 | value).to_be_bytes().to_vec()
+        }
+    }
+}
+
+/// II.23.2's compressed signed encoding: the value's low 6, 13 or 28 bits
+/// rotated left by one with the sign in bit 0.
+fn enc_signed(value: i32) -> Vec<u8> {
+    let sign = u32::from(value < 0);
+    let bits = value as u32;
+    if (-64..64).contains(&value) {
+        enc(((bits & 0x3F) << 1) | sign)
+    } else if (-8192..8192).contains(&value) {
+        let raw = ((bits & 0x1FFF) << 1) | sign;
+        vec![0x80 | (raw >> 8) as u8, raw as u8]
+    } else {
+        let raw = ((bits & 0x0FFF_FFFF) << 1) | sign;
+        (0xC000_0000 | raw).to_be_bytes().to_vec()
+    }
+}
+
+/// A `TypeDefOrRefOrSpecEncoded` token: tag 0 `TypeDef`, 1 `TypeRef`, 2
+/// `TypeSpec`, 3 none.
+fn enc_token(tag: u32, row: u32) -> Vec<u8> {
+    enc((row << 2) | tag)
+}
+
+fn cat(parts: &[&[u8]]) -> Vec<u8> {
+    parts.concat()
+}
+
+/// The rule by which rdex is stricter than SRM on purpose: the name of the
+/// `SigError` variant, when it is one of the three.
+fn stricter_rule(error: &SigError) -> Option<&'static str> {
+    match error {
+        SigError::TypeTokenRowOutOfRange { .. } => Some("TypeTokenRowOutOfRange"),
+        SigError::DepthCeiling { .. } => Some("DepthCeiling"),
+        SigError::ListCeiling { .. } => Some("ListCeiling"),
+        _ => None,
+    }
+}
+
+/// One blob for both readers.
+struct BlobCase {
+    kind: &'static str,
+    bytes: Vec<u8>,
+    label: String,
+    /// `Some(rule)`: this blob exists to show rdex refusing by `rule` where
+    /// SRM decodes — it must diverge exactly so.
+    diverges_by: Option<&'static str>,
+}
+
+fn case(kind: &'static str, bytes: Vec<u8>, label: impl Into<String>) -> BlobCase {
+    BlobCase {
+        kind,
+        bytes,
+        label: label.into(),
+        diverges_by: None,
+    }
+}
+
+fn diverging(
+    kind: &'static str,
+    bytes: Vec<u8>,
+    label: impl Into<String>,
+    rule: &'static str,
+) -> BlobCase {
+    BlobCase {
+        kind,
+        bytes,
+        label: label.into(),
+        diverges_by: Some(rule),
+    }
+}
+
+/// The hand-written cases: each boundary and each rule, named.
+fn hand_blob_cases() -> Vec<BlobCase> {
+    use rdex::limits::{MAX_CLR_SIG_DEPTH, MAX_CLR_SIG_PARAMS};
+    let mut cases = Vec::new();
+    // Compressed-integer boundaries, where nothing else can go wrong: a
+    // generic parameter's number.
+    for value in [0u32, 1, 0x7F, 0x80, 0x3FFF, 0x4000, 0x1FFF_FFFF] {
+        cases.push(case(
+            "typespec",
+            cat(&[&[0x13], &enc(value)]),
+            format!("VAR {value:#x}"),
+        ));
+        cases.push(case(
+            "typespec",
+            cat(&[&[0x1E], &enc(value)]),
+            format!("MVAR {value:#x}"),
+        ));
+    }
+    // The same values in wider encodings than they need, and the element
+    // type itself in two and four bytes.
+    cases.push(case(
+        "typespec",
+        vec![0x13, 0x80, 0x7F],
+        "VAR 0x7F in two bytes",
+    ));
+    cases.push(case(
+        "typespec",
+        vec![0x13, 0xC0, 0, 0, 0x7F],
+        "VAR 0x7F in four bytes",
+    ));
+    cases.push(case("typespec", vec![0x80, 0x08], "I4 in two bytes"));
+    cases.push(case("typespec", vec![0xC0, 0, 0, 0x08], "I4 in four bytes"));
+    cases.push(case("typespec", vec![0x80, 0x0F, 0x08], "PTR in two bytes"));
+    for bad in [0xE0u8, 0xF0, 0xFF] {
+        cases.push(case(
+            "typespec",
+            vec![bad, 0, 0, 0, 0],
+            format!("element {bad:#x}"),
+        ));
+        cases.push(case(
+            "typespec",
+            vec![0x13, bad, 0, 0, 0],
+            format!("VAR count {bad:#x}"),
+        ));
+    }
+    // A general array: rank, sizes and signed lower bounds at every width's
+    // edge.
+    let sizes = [0x7Fu32, 0x80, 0x3FFF, 0x4000, 0x1FFF_FFFF];
+    let bounds = [
+        -64i32,
+        63,
+        64,
+        -65,
+        -8192,
+        8191,
+        8192,
+        -8193,
+        -0x1000_0000,
+        0x0FFF_FFFF,
+        0,
+        -1,
+    ];
+    let mut array = vec![0x14, 0x08];
+    array.extend(enc(0x80));
+    array.extend(enc(sizes.len() as u32));
+    for s in sizes {
+        array.extend(enc(s));
+    }
+    array.extend(enc(bounds.len() as u32));
+    for b in bounds {
+        array.extend(enc_signed(b));
+    }
+    cases.push(case(
+        "typespec",
+        array,
+        "ARRAY: sizes and lower bounds at every edge",
+    ));
+    cases.push(case(
+        "typespec",
+        vec![0x14, 0x08, 0x02, 0x00, 0x00],
+        "ARRAY rank 2, nothing given",
+    ));
+    cases.push(case(
+        "typespec",
+        vec![0x14, 0x08, 0x01, 0x03, 0x01, 0x02, 0x03, 0x00],
+        "ARRAY with more sizes than its rank",
+    ));
+    // Type tokens: every table, rows at each width's edge, and the rules.
+    for (tag, table) in [(0u32, "TypeDef"), (1, "TypeRef")] {
+        for row in [1u32, 0x1F, 0x20, 0xFFF, 0x1000, 0x7F_FFFF, 0xFF_FFFF] {
+            for (code, name) in [(0x12u8, "CLASS"), (0x11, "VALUETYPE")] {
+                cases.push(case(
+                    "typespec",
+                    cat(&[&[code], &enc_token(tag, row)]),
+                    format!("{name} {table} row {row:#x}"),
+                ));
+            }
+        }
+    }
+    cases.push(case(
+        "typespec",
+        cat(&[&[0x12], &enc_token(2, 1)]),
+        "CLASS TypeSpec 1",
+    ));
+    cases.push(case(
+        "typespec",
+        cat(&[&[0x11], &enc_token(2, 1)]),
+        "VALUETYPE TypeSpec 1",
+    ));
+    cases.push(case("typespec", vec![0x12, 0x03], "CLASS tag 3"));
+    cases.push(case("typespec", vec![0x12, 0x00], "CLASS TypeDef row 0"));
+    cases.push(case("typespec", vec![0x12, 0x01], "CLASS TypeRef row 0"));
+    cases.push(diverging(
+        "typespec",
+        cat(&[&[0x12], &enc_token(1, 0x100_0001)]),
+        "CLASS TypeRef row 0x1000001 (past 24 bits)",
+        "TypeTokenRowOutOfRange",
+    ));
+    cases.push(case(
+        "typespec",
+        cat(&[&[0x12], &enc_token(0, 0x100_0001)]),
+        "CLASS TypeDef row 0x1000001 (past 24 bits)",
+    ));
+    for (code, name) in [(0x1Fu8, "modreq"), (0x20, "modopt")] {
+        for tag in 0..3u32 {
+            cases.push(case(
+                "typespec",
+                cat(&[&[code], &enc_token(tag, 7), &[0x08]]),
+                format!("{name} tag {tag}"),
+            ));
+        }
+        cases.push(case(
+            "typespec",
+            cat(&[
+                &[code],
+                &enc_token(1, 1),
+                &[code],
+                &enc_token(2, 2),
+                &[0x0F, code],
+                &enc_token(0, 3),
+                &[0x08],
+            ]),
+            format!("{name} chain around a pointer"),
+        ));
+        cases.push(case(
+            "typespec",
+            vec![code, 0x03, 0x08],
+            format!("{name} tag 3"),
+        ));
+        cases.push(case(
+            "typespec",
+            vec![code, 0x05],
+            format!("{name} with no type after it"),
+        ));
+    }
+    cases.push(diverging(
+        "typespec",
+        cat(&[&[0x1F], &enc_token(1, 0x100_0001), &[0x08]]),
+        "modreq TypeRef row 0x1000001 (past 24 bits)",
+        "TypeTokenRowOutOfRange",
+    ));
+    // GENERICINST: arguments, none, and a generic type that is no class.
+    cases.push(case(
+        "typespec",
+        cat(&[&[0x15, 0x12], &enc_token(1, 2), &[0x02, 0x08, 0x13, 0x00]]),
+        "GENERICINST CLASS, two arguments",
+    ));
+    cases.push(case(
+        "typespec",
+        cat(&[
+            &[0x15, 0x11],
+            &enc_token(0, 2),
+            &[0x01, 0x15, 0x12],
+            &enc_token(1, 3),
+            &[0x01, 0x1E, 0x01],
+        ]),
+        "GENERICINST nested in GENERICINST",
+    ));
+    cases.push(case(
+        "typespec",
+        cat(&[&[0x15, 0x12], &enc_token(1, 2), &[0x00]]),
+        "GENERICINST, no argument",
+    ));
+    cases.push(case(
+        "typespec",
+        vec![0x15, 0x08, 0x01, 0x08],
+        "GENERICINST of I4",
+    ));
+    cases.push(case(
+        "typespec",
+        vec![0x15, 0x13, 0x00, 0x01, 0x0E],
+        "GENERICINST of VAR",
+    ));
+    // SENTINEL: where it may stand and where it may not.
+    cases.push(case(
+        "method",
+        vec![0x05, 0x03, 0x01, 0x08, 0x41, 0x08, 0x0E],
+        "VARARG, sentinel after one",
+    ));
+    cases.push(case(
+        "method",
+        vec![0x05, 0x02, 0x01, 0x41, 0x08, 0x08],
+        "VARARG, sentinel first",
+    ));
+    cases.push(case(
+        "method",
+        vec![0x05, 0x01, 0x01, 0x41, 0x08],
+        "VARARG, sentinel then the only one",
+    ));
+    cases.push(case(
+        "method",
+        vec![0x05, 0x01, 0x01, 0x41],
+        "VARARG, sentinel and nothing after",
+    ));
+    cases.push(case(
+        "method",
+        vec![0x05, 0x02, 0x01, 0x41, 0x41, 0x08],
+        "two sentinels",
+    ));
+    cases.push(case(
+        "method",
+        vec![0x00, 0x02, 0x01, 0x08, 0x41, 0x08],
+        "DEFAULT with a sentinel",
+    ));
+    cases.push(case(
+        "method",
+        vec![0x05, 0x00, 0x41],
+        "sentinel as the return type",
+    ));
+    cases.push(case("typespec", vec![0x41, 0x08], "sentinel as a type"));
+    cases.push(case(
+        "typespec",
+        vec![0x15, 0x08, 0x01, 0x41],
+        "sentinel as a type argument",
+    ));
+    cases.push(case(
+        "memberref",
+        vec![0x05, 0x02, 0x01, 0x08, 0x41, 0x0E],
+        "a vararg call site",
+    ));
+    // Every header byte, for every kind that has one, and inside FNPTR.
+    for h in 0..=0xFFu8 {
+        cases.push(case(
+            "method",
+            vec![h, 0x01, 0x01, 0x08, 0x08],
+            format!("method header {h:#04x}"),
+        ));
+        cases.push(case(
+            "field",
+            vec![h, 0x08],
+            format!("field header {h:#04x}"),
+        ));
+        cases.push(case(
+            "memberref",
+            vec![h, 0x01, 0x01, 0x08, 0x08],
+            format!("memberref header {h:#04x} (method shape)"),
+        ));
+        cases.push(case(
+            "memberref",
+            vec![h, 0x08],
+            format!("memberref header {h:#04x} (field shape)"),
+        ));
+        cases.push(case(
+            "typespec",
+            vec![0x1B, h, 0x01, 0x01, 0x08, 0x08],
+            format!("FNPTR header {h:#04x}"),
+        ));
+    }
+    // Every element-type byte in a type's place, with the same tail.
+    for code in 0..=0xFFu8 {
+        cases.push(case(
+            "typespec",
+            vec![code, 0x08, 0x01, 0x00, 0x00],
+            format!("element byte {code:#04x}"),
+        ));
+        cases.push(case(
+            "field",
+            vec![0x06, code, 0x08, 0x01, 0x00, 0x00],
+            format!("field of element byte {code:#04x}"),
+        ));
+    }
+    // Empty blobs and bytes after the signature.
+    for kind in ["method", "field", "memberref", "typespec"] {
+        cases.push(case(kind, Vec::new(), format!("empty {kind}")));
+    }
+    cases.push(case(
+        "typespec",
+        vec![0x08, 0xFF, 0xFF],
+        "I4 and two bytes after it",
+    ));
+    cases.push(case(
+        "field",
+        vec![0x06, 0x08, 0x00],
+        "a field and a zero after it",
+    ));
+    cases.push(case(
+        "method",
+        vec![0x00, 0x00, 0x01, 0x01, 0x01],
+        "a method and two bytes after it",
+    ));
+    // The depth ceiling: its last level read, the next refused, through
+    // pointers, modifiers and function pointers.
+    let deep = |levels: usize, head: &[u8]| -> Vec<u8> {
+        let mut blob: Vec<u8> = head.repeat(levels - 1);
+        blob.push(0x08);
+        blob
+    };
+    cases.push(case(
+        "typespec",
+        deep(MAX_CLR_SIG_DEPTH, &[0x0F]),
+        "64 levels of PTR",
+    ));
+    cases.push(diverging(
+        "typespec",
+        deep(MAX_CLR_SIG_DEPTH + 1, &[0x0F]),
+        "65 levels of PTR",
+        "DepthCeiling",
+    ));
+    cases.push(case(
+        "typespec",
+        deep(MAX_CLR_SIG_DEPTH, &[0x20, 0x05]),
+        "64 levels of modopt",
+    ));
+    cases.push(diverging(
+        "typespec",
+        deep(MAX_CLR_SIG_DEPTH + 1, &[0x20, 0x05]),
+        "65 levels of modopt",
+        "DepthCeiling",
+    ));
+    cases.push(case(
+        "typespec",
+        deep(MAX_CLR_SIG_DEPTH, &[0x1B, 0x00, 0x00]),
+        "64 levels of FNPTR returning",
+    ));
+    cases.push(diverging(
+        "typespec",
+        deep(MAX_CLR_SIG_DEPTH + 1, &[0x1B, 0x00, 0x00]),
+        "65 levels of FNPTR returning",
+        "DepthCeiling",
+    ));
+    cases.push(case(
+        "field",
+        cat(&[&[0x06], &deep(MAX_CLR_SIG_DEPTH, &[0x1D])]),
+        "a field of 64 levels",
+    ));
+    cases.push(diverging(
+        "field",
+        cat(&[&[0x06], &deep(MAX_CLR_SIG_DEPTH + 1, &[0x1D])]),
+        "a field of 65 levels",
+        "DepthCeiling",
+    ));
+    // The list ceiling: its last entry read, the next refused, per list.
+    let params = |count: u32| cat(&[&[0x00], &enc(count), &[0x01], &vec![0x08; count as usize]]);
+    let args = |count: u32| {
+        cat(&[
+            &[0x15, 0x12, 0x05],
+            &enc(count),
+            &vec![0x08; count as usize],
+        ])
+    };
+    let sizes = |count: u32| {
+        cat(&[
+            &[0x14, 0x08, 0x01],
+            &enc(count),
+            &vec![0x01; count as usize],
+            &[0x00],
+        ])
+    };
+    let bounds = |count: u32| {
+        cat(&[
+            &[0x14, 0x08, 0x01, 0x00],
+            &enc(count),
+            &vec![0x7F; count as usize],
+        ])
+    };
+    let at = MAX_CLR_SIG_PARAMS;
+    cases.push(case("method", params(at), "1024 parameters"));
+    cases.push(diverging(
+        "method",
+        params(at + 1),
+        "1025 parameters",
+        "ListCeiling",
+    ));
+    cases.push(case("typespec", args(at), "1024 generic arguments"));
+    cases.push(diverging(
+        "typespec",
+        args(at + 1),
+        "1025 generic arguments",
+        "ListCeiling",
+    ));
+    cases.push(case("typespec", sizes(at), "1024 array sizes"));
+    cases.push(diverging(
+        "typespec",
+        sizes(at + 1),
+        "1025 array sizes",
+        "ListCeiling",
+    ));
+    cases.push(case("typespec", bounds(at), "1024 array lower bounds"));
+    cases.push(diverging(
+        "typespec",
+        bounds(at + 1),
+        "1025 array lower bounds",
+        "ListCeiling",
+    ));
+    // A count far past the blob: both refuse, and rdex reserves nothing.
+    cases.push(case(
+        "method",
+        vec![0x00, 0xDF, 0xFF, 0xFF, 0xFF, 0x01],
+        "0x1FFFFFFF parameters, none there",
+    ));
+    cases.push(case(
+        "typespec",
+        vec![0x15, 0x08, 0xDF, 0xFF, 0xFF, 0xFF],
+        "0x1FFFFFFF arguments, none there",
+    ));
+    cases.push(case(
+        "typespec",
+        vec![0x14, 0x08, 0x01, 0xDF, 0xFF, 0xFF, 0xFF],
+        "0x1FFFFFFF sizes, none there",
+    ));
+    // Every shape a real signature has, together.
+    cases.push(case(
+        "method",
+        cat(&[
+            &[0x30, 0x02, 0x04],
+            &[0x10, 0x1E, 0x00],
+            &[0x0F, 0x1F],
+            &enc_token(1, 9),
+            &[0x08],
+            &[0x10, 0x15, 0x11],
+            &enc_token(0, 4),
+            &[0x01, 0x13, 0x01],
+            &[0x1B, 0x09, 0x01, 0x18, 0x1D, 0x0E],
+            &[0x16],
+        ]),
+        "generic instance method with every constructor",
+    ));
+    // Every prefix of every short case: the blob ending anywhere.
+    let mut prefixes = Vec::new();
+    for c in &cases {
+        if c.bytes.len() <= 48 && c.diverges_by.is_none() {
+            for end in 0..c.bytes.len() {
+                prefixes.push(case(
+                    c.kind,
+                    c.bytes[..end].to_vec(),
+                    format!("{} cut at {end}", c.label),
+                ));
+            }
+        }
+    }
+    cases.extend(prefixes);
+    cases
+}
+
+/// SplitMix64: the generated cases are the same on every run.
+struct SplitMix(u64);
+
+impl SplitMix {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+
+    fn pick<T: Copy>(&mut self, items: &[T]) -> T {
+        items[self.below(items.len() as u64) as usize]
+    }
+}
+
+/// A value for a compressed position: small mostly, and each width's edges.
+fn gen_number(rng: &mut SplitMix) -> u32 {
+    match rng.below(8) {
+        0 => rng.pick(&[0x7F, 0x80, 0x3FFF, 0x4000, 0x1FFF_FFFF]),
+        1 => rng.below(0x1FFF_FFFF) as u32,
+        _ => rng.below(20) as u32,
+    }
+}
+
+fn gen_token(rng: &mut SplitMix, out: &mut Vec<u8>) {
+    let tag = if rng.below(16) == 0 {
+        3
+    } else {
+        rng.below(3) as u32
+    };
+    let row = match rng.below(6) {
+        0 => rng.pick(&[0u32, 0x1F, 0x20, 0xFFF, 0x1000, 0xFF_FFFF]),
+        _ => 1 + rng.below(40) as u32,
+    };
+    out.extend(enc_token(tag, row));
+}
+
+fn gen_type(rng: &mut SplitMix, depth: u32, out: &mut Vec<u8>) {
+    const PRIMITIVES: &[u8] = &[
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x16,
+        0x18, 0x19, 0x1C,
+    ];
+    if depth >= 12 || rng.below(3) == 0 {
+        out.push(rng.pick(PRIMITIVES));
+        return;
+    }
+    let code = rng.pick(&[
+        0x0Fu8, 0x10, 0x45, 0x1D, 0x14, 0x15, 0x1B, 0x1F, 0x20, 0x13, 0x1E, 0x12, 0x11,
+    ]);
+    out.push(code);
+    match code {
+        0x0F | 0x10 | 0x45 | 0x1D => gen_type(rng, depth + 1, out),
+        0x14 => {
+            gen_type(rng, depth + 1, out);
+            out.extend(enc(gen_number(rng) % 40));
+            let sizes = rng.below(4) as u32;
+            out.extend(enc(sizes));
+            for _ in 0..sizes {
+                out.extend(enc(gen_number(rng)));
+            }
+            let bounds = rng.below(4) as u32;
+            out.extend(enc(bounds));
+            for _ in 0..bounds {
+                let magnitude = gen_number(rng) & 0x0FFF_FFFF;
+                let value = if rng.below(2) == 0 {
+                    magnitude as i32
+                } else {
+                    -(magnitude as i32)
+                };
+                out.extend(enc_signed(value.clamp(-0x1000_0000, 0x0FFF_FFFF)));
+            }
+        }
+        0x15 => {
+            gen_type(rng, depth + 1, out);
+            let count = rng.below(4) as u32;
+            out.extend(enc(count));
+            for _ in 0..count {
+                gen_type(rng, depth + 1, out);
+            }
+        }
+        0x1B => gen_method(rng, depth + 1, out),
+        0x1F | 0x20 => {
+            gen_token(rng, out);
+            gen_type(rng, depth + 1, out);
+        }
+        0x13 | 0x1E => out.extend(enc(gen_number(rng))),
+        _ => gen_token(rng, out),
+    }
+}
+
+fn gen_method(rng: &mut SplitMix, depth: u32, out: &mut Vec<u8>) {
+    let kind = if rng.below(10) == 0 {
+        rng.below(16) as u8
+    } else {
+        rng.pick(&[0x00u8, 0x01, 0x02, 0x03, 0x04, 0x05, 0x08, 0x09])
+    };
+    let flags = rng.pick(&[0x00u8, 0x10, 0x20, 0x30, 0x60, 0x70]);
+    let header = kind | flags;
+    out.push(header);
+    if header & 0x10 != 0 {
+        out.extend(enc(gen_number(rng) % 8));
+    }
+    let count = rng.below(6) as u32;
+    out.extend(enc(count));
+    gen_type(rng, depth, out);
+    let sentinel = if rng.below(4) == 0 {
+        Some(rng.below(u64::from(count) + 1) as u32)
+    } else {
+        None
+    };
+    for index in 0..count {
+        if sentinel == Some(index) {
+            out.push(0x41);
+        }
+        gen_type(rng, depth, out);
+    }
+}
+
+/// `count` generated blobs, a quarter of them then damaged: a byte
+/// replaced, the blob cut, or bytes appended.
+fn generated_blob_cases(seed: u64, count: usize) -> Vec<BlobCase> {
+    let mut rng = SplitMix(seed);
+    let mut cases = Vec::with_capacity(count);
+    for index in 0..count {
+        let kind = rng.pick(&["method", "field", "memberref", "typespec"]);
+        let mut bytes = Vec::new();
+        match kind {
+            "method" => gen_method(&mut rng, 0, &mut bytes),
+            "field" => {
+                bytes.push(if rng.below(10) == 0 {
+                    rng.below(256) as u8
+                } else {
+                    0x06
+                });
+                gen_type(&mut rng, 0, &mut bytes);
+            }
+            "memberref" => {
+                if rng.below(2) == 0 {
+                    gen_method(&mut rng, 0, &mut bytes);
+                } else {
+                    bytes.push(0x06);
+                    gen_type(&mut rng, 0, &mut bytes);
+                }
+            }
+            _ => gen_type(&mut rng, 0, &mut bytes),
+        }
+        let damage = match rng.below(12) {
+            0 if !bytes.is_empty() => {
+                let at = rng.below(bytes.len() as u64) as usize;
+                bytes[at] = rng.below(256) as u8;
+                "a byte replaced"
+            }
+            1 if !bytes.is_empty() => {
+                let at = rng.below(bytes.len() as u64) as usize;
+                bytes.truncate(at);
+                "cut"
+            }
+            2 => {
+                for _ in 0..=rng.below(3) {
+                    bytes.push(rng.below(256) as u8);
+                }
+                "bytes appended"
+            }
+            _ => "intact",
+        };
+        cases.push(case(kind, bytes, format!("generated {index} ({damage})")));
+    }
+    cases
+}
+
+/// rdex's answer for one blob: the line's tail, and its refusal.
+fn rdex_blob(kind: &str, bytes: &[u8]) -> (String, Option<SigError>) {
+    match kind {
+        "method" => rendered(sig::decode_method_signature(bytes), render_method),
+        "field" => rendered(sig::decode_field_signature(bytes), render_field),
+        "memberref" => rendered(sig::decode_member_ref_signature(bytes), render_member_ref),
+        "typespec" => rendered(sig::decode_type_spec_signature(bytes), render_type),
+        other => panic!("no decoder for {other}"),
+    }
+}
+
+/// Hand-written blobs at every boundary and every rule of the grammar,
+/// every prefix of the short ones, and 20,000 generated ones (a quarter
+/// damaged), decoded from their bytes alone by SRM's `SignatureDecoder` and
+/// by rdex: each answer equal — the text, `rest=`, or both refusing —
+/// except where rdex refuses by one of its three stricter rules, which the
+/// hand-written cases show one by one and the printout counts.
+#[test]
+fn signature_blobs_at_every_boundary_decode_as_the_hosts_decoder_does() {
+    let Some(helper) = helper_or_skip() else {
+        return;
+    };
+    let hand = hand_blob_cases();
+    let hand_count = hand.len();
+    let mut cases = hand;
+    cases.extend(generated_blob_cases(0x5239_5431_5349_4753, 20_000));
+    let input: Vec<(&str, Vec<u8>)> = cases.iter().map(|c| (c.kind, c.bytes.clone())).collect();
+    let out = helper.dump_blobs(&input);
+    let text = std::fs::read_to_string(&out)
+        .unwrap_or_else(|error| panic!("reading {}: {error}", out.display()));
+    let _ = std::fs::remove_file(&out);
+    let mut srm_version = String::new();
+    let mut srm: Vec<Option<String>> = vec![None; cases.len()];
+    for line in text.lines() {
+        if let Some(version) = line.strip_prefix("srm\t") {
+            srm_version = version.to_string();
+            continue;
+        }
+        let mut parts = line.splitn(4, '\t');
+        let (Some("blob"), Some(number), Some(_kind), Some(answer)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            panic!("an SRM blob line out of format: {line:?}");
+        };
+        let number: usize = number.parse().expect("a line number");
+        srm[number - 1] = Some(answer.to_string());
+    }
+    let mut decoded = 0u64;
+    let mut refused = 0u64;
+    let mut stricter: BTreeMap<(&'static str, bool), u64> = BTreeMap::new();
+    let mut disagreements = Vec::new();
+    for (index, c) in cases.iter().enumerate() {
+        let srm = srm[index]
+            .as_deref()
+            .unwrap_or_else(|| panic!("SRM gave no answer for {}", c.label));
+        let (rdex, error) = rdex_blob(c.kind, &c.bytes);
+        let rule = error.as_ref().and_then(stricter_rule);
+        let hand = index < hand_count;
+        match (c.diverges_by, rdex == srm) {
+            (None, true) => {
+                if srm == "refused" {
+                    refused += 1;
+                } else {
+                    decoded += 1;
+                }
+            }
+            (None, false) if rule.is_some() && srm != "refused" && !hand => {
+                // A generated blob that happens to cross one of the three
+                // rules: counted, not failed — the hand cases pin each rule.
+                *stricter
+                    .entry((rule.unwrap_or_default(), hand))
+                    .or_default() += 1;
+            }
+            (Some(expected), false)
+                if rule == Some(expected) && srm != "refused" && !srm.starts_with("error") =>
+            {
+                *stricter.entry((expected, hand)).or_default() += 1;
+            }
+            _ => disagreements.push(format!(
+                "{} [{} {}]: SRM {srm:?}, rdex {rdex:?}{}{}",
+                c.label,
+                c.kind,
+                c.bytes
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>(),
+                error.map_or(String::new(), |e| format!(" ({e})")),
+                c.diverges_by
+                    .map_or(String::new(), |r| format!("; expected to diverge by {r}")),
+            )),
+        }
+    }
+    let mut report = format!(
+        "\nsignature blobs — reference: System.Reflection.Metadata {srm_version} SignatureDecoder (via srm_dump.cs --blobs)\n  blobs: {} ({hand_count} hand-written with their prefixes, {} generated)\n  equal answers: {decoded} decoded, {refused} refused by both\n  rdex stricter by rule (SRM decodes, rdex refuses by name):\n",
+        cases.len(),
+        cases.len() - hand_count
+    );
+    for ((rule, hand), n) in &stricter {
+        let _ = writeln!(
+            report,
+            "    {rule:<24} {n:>5} ({})",
+            if *hand { "hand-written" } else { "generated" }
+        );
+    }
+    let _ = writeln!(report, "  disagreements: {}", disagreements.len());
+    for line in disagreements.iter().take(60) {
+        let _ = writeln!(report, "    {line}");
+    }
+    eprintln!("{report}");
+    assert!(
+        disagreements.is_empty(),
+        "rdex's signature decoder and SRM's answer a blob differently; the blobs are above"
+    );
+    // Every stricter rule is shown by its hand-written cases, each one
+    // diverging exactly so (the loop above failed any that did not).
+    for rule in ["TypeTokenRowOutOfRange", "DepthCeiling", "ListCeiling"] {
+        let shown = cases[..hand_count]
+            .iter()
+            .filter(|c| c.diverges_by == Some(rule))
+            .count() as u64;
+        assert!(shown > 0, "no hand-written case shows {rule}");
+        assert_eq!(stricter.get(&(rule, true)).copied(), Some(shown), "{rule}");
+    }
+    // Witnesses: what SRM answered for four hand-written blobs, as text —
+    // so a helper that decodes nothing, or renders every type alike, cannot
+    // pass as agreement. The divergence witness is the measured reason for
+    // the row rule: SRM reads TypeRef row 0x1000001 as row 1.
+    for (label, expected) in [
+        (
+            "generic instance method with every constructor",
+            "method(30;2;4;byref(!!0);ptr(modreq(01000009;Int32)),byref(inst(valuetype(02000004);!1)),fnptr(method(09;0;1;IntPtr;szarray(String))),TypedReference)\trest=0",
+        ),
+        (
+            "ARRAY: sizes and lower bounds at every edge",
+            "array(Int32;128;127,128,16383,16384,536870911;-64,63,64,-65,-8192,8191,8192,-8193,-268435456,268435455,0,-1)\trest=0",
+        ),
+        (
+            "VARARG, sentinel after one",
+            "method(05;0;1;Void;Int32,Int32,String)\trest=0",
+        ),
+        (
+            "modreq TypeRef row 0x1000001 (past 24 bits)",
+            "modreq(01000001;Int32)\trest=0",
+        ),
+    ] {
+        let index = cases
+            .iter()
+            .position(|c| c.label == label)
+            .unwrap_or_else(|| panic!("no case {label:?}"));
+        assert_eq!(srm[index].as_deref(), Some(expected), "{label}");
+    }
+    // Anti-vacuity: most generated blobs decode, and many are refused.
+    assert!(decoded > 10_000, "{decoded} decoded");
+    assert!(refused > 1_000, "{refused} refused");
 }

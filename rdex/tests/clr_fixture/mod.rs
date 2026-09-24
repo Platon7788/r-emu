@@ -603,6 +603,39 @@ pub fn build(variant: Variant) -> Result<Built, Skip> {
     })
 }
 
+/// Build `src/signatures.cs` (R9 slice T1): a library with one member per
+/// signature shape the C# 5 compiler writes, `-unsafe` for its pointers.
+pub fn build_signatures() -> Result<Built, Skip> {
+    let csc = find_csc()?;
+    let source = std::fs::read_to_string(source_path("signatures.cs"))
+        .unwrap_or_else(|error| panic!("reading signatures.cs: {error}"));
+    let args = vec![
+        "/platform:anycpu".to_string(),
+        "-target:library".to_string(),
+        "-unsafe".to_string(),
+        "-optimize-".to_string(),
+        "-debug-".to_string(),
+    ];
+    let key = hash_key(&[
+        source.as_bytes(),
+        args.join(" ").as_bytes(),
+        csc.to_string_lossy().as_bytes(),
+    ]);
+    let (exe, command) = compile(
+        &key,
+        "signatures",
+        "signatures.cs",
+        &source,
+        "signatures.dll",
+        &args,
+    )?;
+    Ok(Built {
+        exe,
+        source,
+        command,
+    })
+}
+
 /// The `srm_dump` helper, built and ready to run.
 #[derive(Debug, Clone)]
 pub struct Helper {
@@ -622,6 +655,9 @@ pub fn build_helper() -> Result<Helper, Skip> {
         "-nostdlib+".to_string(),
         "-noconfig".to_string(),
         "-target:exe".to_string(),
+        // `--blobs` builds a `BlobReader` over a byte array, which takes a
+        // pointer (R9 slice T1).
+        "-unsafe".to_string(),
         reference("System.Private.CoreLib.dll"),
         reference("System.Runtime.dll"),
         reference("System.Reflection.Metadata.dll"),
@@ -659,12 +695,51 @@ impl Helper {
     /// shipped assemblies are more than one command line holds) and return
     /// the path of its output, which the caller reads and removes.
     pub fn dump(&self, assemblies: &[PathBuf]) -> PathBuf {
-        let stem = format!(
-            "dump-{}-{:?}",
+        self.run_over_list(None, assemblies)
+    }
+
+    /// [`dump`](Self::dump) in the helper's `--signatures` mode: every
+    /// `Field`, `MethodDef`, `MemberRef` and `TypeSpec` signature decoded by
+    /// SRM's `SignatureDecoder` (R9 slice T1).
+    pub fn dump_signatures(&self, assemblies: &[PathBuf]) -> PathBuf {
+        self.run_over_list(Some("--signatures"), assemblies)
+    }
+
+    /// The helper's `--blobs` mode over `blobs` (`(kind, bytes)`, kind
+    /// `method`, `field`, `memberref` or `typespec`): the path of its
+    /// output, one `blob\t<line>\t<kind>\t<answer>` line per blob, numbered
+    /// from 1 (R9 slice T1).
+    pub fn dump_blobs(&self, blobs: &[(&str, Vec<u8>)]) -> PathBuf {
+        let stem = self.stem("blobs");
+        let out = self.dll.with_file_name(format!("{stem}.txt"));
+        let input = self.dll.with_file_name(format!("{stem}.in"));
+        let mut text = String::new();
+        for (kind, bytes) in blobs {
+            text.push_str(kind);
+            text.push('\t');
+            for b in bytes {
+                text.push_str(&format!("{b:02x}"));
+            }
+            text.push('\n');
+        }
+        std::fs::write(&input, text)
+            .unwrap_or_else(|error| panic!("writing {}: {error}", input.display()));
+        self.run(&["--blobs".as_ref(), out.as_os_str(), input.as_os_str()]);
+        let _ = std::fs::remove_file(&input);
+        out
+    }
+
+    fn stem(&self, what: &str) -> String {
+        format!(
+            "{what}-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
         )
-        .replace(['(', ')'], "");
+        .replace(['(', ')'], "")
+    }
+
+    fn run_over_list(&self, mode: Option<&str>, assemblies: &[PathBuf]) -> PathBuf {
+        let stem = self.stem(mode.map_or("dump", |m| m.trim_start_matches('-')));
         let out = self.dll.with_file_name(format!("{stem}.txt"));
         let list = self.dll.with_file_name(format!("{stem}.list"));
         let mut text = String::new();
@@ -674,13 +749,24 @@ impl Helper {
         }
         std::fs::write(&list, text)
             .unwrap_or_else(|error| panic!("writing {}: {error}", list.display()));
+        let list_arg = std::ffi::OsString::from(format!("@{}", list.display()));
+        let mut args: Vec<&std::ffi::OsStr> = Vec::new();
+        if let Some(mode) = mode {
+            args.push(mode.as_ref());
+        }
+        args.push(out.as_os_str());
+        args.push(&list_arg);
+        self.run(&args);
+        let _ = std::fs::remove_file(&list);
+        out
+    }
+
+    fn run(&self, args: &[&std::ffi::OsStr]) {
         let result = Command::new(&self.dotnet.host)
             .arg(&self.dll)
-            .arg(&out)
-            .arg(format!("@{}", list.display()))
+            .args(args)
             .output()
             .unwrap_or_else(|error| panic!("running {}: {error}", self.dotnet.host.display()));
-        let _ = std::fs::remove_file(&list);
         assert!(
             result.status.success(),
             "the srm_dump helper exited {}: {}{}",
@@ -688,7 +774,6 @@ impl Helper {
             String::from_utf8_lossy(&result.stdout),
             String::from_utf8_lossy(&result.stderr)
         );
-        out
     }
 }
 

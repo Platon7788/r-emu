@@ -1054,7 +1054,7 @@ pub const MAX_MANGLED_LENGTH: usize = 65_536;
 pub const DEMANGLER_STACK_SIZE: usize = 128 << 20;
 
 // ---------------------------------------------------------------------------
-// Wave 6 task 12: the .NET metadata tables (`clr_metadata.rs`).
+// Wave 6 task 12: the .NET metadata tables (`clr_metadata/mod.rs`).
 // ---------------------------------------------------------------------------
 
 /// The most stream headers the metadata root may declare: 16.
@@ -1066,7 +1066,7 @@ pub const DEMANGLER_STACK_SIZE: usize = 128 << 20;
 /// (the shipped Framework and .NET assemblies and the fixture, 2026-09-22).
 /// A root declaring more is refused naming the count.
 ///
-/// Enforced by `clr_metadata.rs` (`read_clr_metadata`).
+/// Enforced by `clr_metadata/mod.rs` (`read_clr_metadata`).
 pub const MAX_CLR_STREAMS: u16 = 16;
 
 /// The most bytes the metadata root may allot to its version string: 256.
@@ -1076,7 +1076,7 @@ pub const MAX_CLR_STREAMS: u16 = 16;
 /// more is refused naming the length, rather than read as a string that
 /// runs into the stream headers.
 ///
-/// Enforced by `clr_metadata.rs` (`read_clr_metadata`).
+/// Enforced by `clr_metadata/mod.rs` (`read_clr_metadata`).
 pub const MAX_CLR_VERSION_LENGTH: u32 = 256;
 
 /// The most rows one metadata table may declare: `0x00FF_FFFF`.
@@ -1085,7 +1085,7 @@ pub const MAX_CLR_VERSION_LENGTH: u32 = 256;
 /// 24-bit row number, so a row past this one has no token that can name
 /// it. The table-stream header's row counts are `u32`s the file chooses.
 ///
-/// Enforced by `clr_metadata.rs` (the table-stream reader).
+/// Enforced by `clr_metadata/mod.rs` (the table-stream reader).
 pub const MAX_CLR_TABLE_ROWS: u32 = 0x00FF_FFFF;
 
 /// The most rows all the metadata tables together may declare: 1,000,000.
@@ -1108,7 +1108,7 @@ pub const MAX_CLR_TABLE_ROWS: u32 = 0x00FF_FFFF;
 /// is `TypeDef`'s: 243 bytes times 1,000,000 rows, 231 MiB. (It was 4,000,000 until the review measured
 /// 1,166 MB resident for 3,999,000 `TypeDef` rows.)
 ///
-/// Enforced by `clr_metadata.rs` (the table-stream reader), before any row
+/// Enforced by `clr_metadata/mod.rs` (the table-stream reader), before any row
 /// is sized or walked.
 pub const MAX_CLR_TOTAL_ROWS: u64 = 1_000_000;
 
@@ -1121,7 +1121,7 @@ pub const MAX_CLR_TOTAL_ROWS: u64 = 1_000_000;
 /// method or field name has no such rule, so the cap is four times that.
 /// Longer is refused naming the offset.
 ///
-/// Enforced by `clr_metadata.rs` (the `#Strings` reader).
+/// Enforced by `clr_metadata/mod.rs` (the `#Strings` reader).
 pub const MAX_CLR_NAME_LENGTH: usize = 4096;
 
 /// The most heap bytes — names, signature blobs, custom-attribute values,
@@ -1131,7 +1131,7 @@ pub const MAX_CLR_NAME_LENGTH: usize = 4096;
 /// read that copies per row copies; this does, for work and for memory
 /// alike. Exceeding it is a refusal naming the constant.
 ///
-/// Enforced by `clr_metadata.rs` (every heap read goes through one budget).
+/// Enforced by `clr_metadata/mod.rs` (every heap read goes through one budget).
 pub const MAX_CLR_HEAP_BYTES_COPIED: u64 = 64 << 20;
 
 /// The most **enclosing types** one type may have: 64 — so a full name
@@ -1144,8 +1144,47 @@ pub const MAX_CLR_HEAP_BYTES_COPIED: u64 = 64 << 20;
 /// (`System.Net.Sockets`, 2026-09-22); `clr_metadata_test.rs` pins 64
 /// read and 65 refused.
 ///
-/// Enforced by `clr_metadata.rs` (the nesting pass).
+/// Enforced by `clr_metadata/mod.rs` (the nesting pass).
 pub const MAX_CLR_NESTING_DEPTH: usize = 64;
+
+// Task R9 slice T1: the ECMA-335 signature decoder (`clr_metadata/sig.rs`).
+
+/// The deepest a signature's types may nest: 64 levels.
+///
+/// A type in a signature blob (ECMA-335 II.23.2.12) is a tree the file
+/// chooses: `PTR`, `BYREF`, `PINNED`, `SZARRAY`, `ARRAY`, `GENERICINST`, a
+/// custom modifier and `FNPTR` each hold another type, and nothing in the
+/// format bounds the chain. The decoder recurses once per level, so this is
+/// also what bounds its stack. A level is one type read: a field of type
+/// `int` is one level, `int*` two, and a function pointer's return and
+/// parameter types sit one level below the `FNPTR`. A type at level 64 is
+/// read; one at level 65 is refused naming this constant (`PE0107`).
+/// `System.Reflection.Metadata`'s `SignatureDecoder` has no such bound, so
+/// the host oracle pins the 65-level blob as a measured divergence.
+/// **Measured** (2026-09-24, `tests/clr_metadata_host_oracle.rs`'s
+/// printout): the deepest type in any signature of the fixture, the host's
+/// 481 shipped managed assemblies and both pinned winmd files is 7 levels
+/// (`Microsoft.VisualBasic.Activities.Compiler.dll`); the winmd files reach
+/// 4.
+///
+/// Enforced by `clr_metadata/sig.rs` (every type read).
+pub const MAX_CLR_SIG_DEPTH: usize = 64;
+
+/// The most entries one list inside a signature may declare: 1,024.
+///
+/// The lists are a method's parameters, a generic instantiation's type
+/// arguments, and an array shape's sizes and lower bounds (ECMA-335
+/// II.23.2.1, II.23.2.12, II.23.2.13). Each count is a compressed integer
+/// the file chooses, up to 0x1FFF_FFFF, and each entry is a decoded type or
+/// number kept in the tree. A count above this is refused naming this
+/// constant (`PE0107`) before any entry is read, and the decoder never
+/// reserves more entries than the blob has bytes left. The CLR's own array
+/// rank limit is 32. **Measured** (2026-09-24, the same printout): the
+/// longest list in any signature of the same population is 64 (the winmd
+/// files: 21 parameters).
+///
+/// Enforced by `clr_metadata/sig.rs` (every list count).
+pub const MAX_CLR_SIG_PARAMS: u32 = 1024;
 // Wave 6 task 11b (function discovery II).
 
 /// The most `SCOPE_TABLE_AMD64` records the SEH reader reads for one image,
@@ -1383,6 +1422,9 @@ mod tests {
             "MAX_CLR_NAME_LENGTH",
             "MAX_CLR_HEAP_BYTES_COPIED",
             "MAX_CLR_NESTING_DEPTH",
+            // Task R9 slice T1 (the signature decoder).
+            "MAX_CLR_SIG_DEPTH",
+            "MAX_CLR_SIG_PARAMS",
             // Wave 6 task 11b (function discovery II).
             "MAX_SCOPE_RECORDS_PER_IMAGE",
             "MAX_DISCOVERY_DECODE_BYTES_PER_IMAGE",

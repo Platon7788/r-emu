@@ -110,6 +110,8 @@
 //! | `PE0103` | `managed-function-map` | Note | `FunctionMap::of_file` read a managed image: its functions are the `MethodDef` rows — an IL method at its body's RVA with the header-and-code extent its method header states, a native (`MethodImplAttributes.Native`) method at its RVA with no extent — and a method with no RVA (abstract, P/Invoke, runtime-implemented) is in `FunctionMap::managed` only; the entry names the counts and that the native entry stub is not the program (wave 6 task 12) |
 //! | `PE0104` | `clr-name-not-utf8` | Note | a `#Strings` name that is not UTF-8 was read with each invalid sequence replaced by U+FFFD — what `System.Reflection.Metadata`'s `GetString` answers — and the entry counts them, so a name that is not the file's bytes is never passed off as one (wave 6 task 12) |
 //! | `PE0105` | `clr-il-body-unreadable` | Degraded | IL method headers that could not be read (`clr_metadata::IlBodyError`: outside the file, neither tiny nor fat, a local signature that is not a `StandAloneSig`, code past the section — a body encrypted in place reads so): the entry counts them and names the first; each such method keeps its name, token and RVA, and has no body and no function-map extent — the rest of the image is read (wave 6 task 12 fix round 1) |
+//! | `PE0106` | `clr-signature-malformed` | Refused | [`crate::clr_metadata::sig::SigError`] — one signature blob (a `MethodDef`, `Field`, `MemberRef` or `TypeSpec` signature, ECMA-335 II.23.2) is not what the grammar allows: it ends early, a compressed integer is malformed, an element type or a header kind is not one the position allows, a type token is nil or of no `TypeDefOrRefOrSpec` table, a `TypeSpec` follows `CLASS`/`VALUETYPE`, a type list is empty; the decoder names the byte offset, and the refusal is that signature's only — the image and its other signatures are unaffected (task R9 slice T1) |
+//! | `PE0107` | `clr-signature-ceiling` | Refused | [`crate::clr_metadata::sig::SigError`] — one signature blob nests its types past `MAX_CLR_SIG_DEPTH` or declares a list (parameters, generic arguments, array sizes or lower bounds) longer than `MAX_CLR_SIG_PARAMS`; the refusal names the constant, the offset and the count, and is that signature's only (task R9 slice T1) |
 //! | `PE0110` | `seh-unwind-info-unreadable` | Degraded | the SEH reader (`read_pe_seh_targets`) could not read a primary `RUNTIME_FUNCTION`'s `UNWIND_INFO`: that function's handler and scope table are absent from the answer and the entry quotes the reader's refusal; the rest of the image is read (wave 6 task 11b) |
 //! | `PE0111` | `scope-table-by-structure` | Note | a language handler no name and no measured code shape identifies had handler data that is a `SCOPE_TABLE_AMD64` by structure in every function naming it (count within `MAX_SCOPE_RECORDS`, every `BeginAddress`/`EndAddress` inside the owning function, `HandlerAddress` 1 or code, `JumpTarget` 0 or inside the same function): read as one, counted once per handler (wave 6 task 11b) |
 //! | `PE0112` | `scope-table-not-recognised` | Note | a language handler no name and no measured code shape identifies, whose handler data fails the structural test in some function naming it: no table of that handler is read, and the entry names the function and the check that failed — never a guess (wave 6 task 11b) |
@@ -653,6 +655,12 @@ pub const MANAGED_FUNCTION_MAP: &str = "PE0103";
 pub const CLR_NAME_NOT_UTF8: &str = "PE0104";
 /// `PE0105`.
 pub const CLR_IL_BODY_UNREADABLE: &str = "PE0105";
+// Task R9 slice T1 (the signature decoder), in the block task 12 reserved
+// for the .NET metadata; allocated at merge, renumbered then if taken.
+/// `PE0106`.
+pub const CLR_SIGNATURE_MALFORMED: &str = "PE0106";
+/// `PE0107`.
+pub const CLR_SIGNATURE_CEILING: &str = "PE0107";
 // Wave 6 task 11b (function discovery II): `PE0110`..`PE0119`, reserved
 // for it by the wave's controller.
 /// `PE0110`.
@@ -1055,6 +1063,17 @@ pub const REGISTRY: &[CodeEntry] = &[
         name: "clr-il-body-unreadable",
         severities: &[Severity::Degraded],
     },
+    // Task R9 slice T1 (in the PE0100..PE0109 block).
+    CodeEntry {
+        code: CLR_SIGNATURE_MALFORMED,
+        name: "clr-signature-malformed",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: CLR_SIGNATURE_CEILING,
+        name: "clr-signature-ceiling",
+        severities: &[Severity::Refused],
+    },
     // Wave 6 task 11b (PE0110..PE0119).
     CodeEntry {
         code: SEH_UNWIND_INFO_UNREADABLE,
@@ -1164,9 +1183,9 @@ mod tests {
         assert_eq!(known_code("PE1013"), Some("PE1013"));
         assert_eq!(known_code("PE0099"), None);
         assert_eq!(
-            known_code("PE0106"),
+            known_code("PE0108"),
             None,
-            "task 12 issued PE0100..PE0105 only"
+            "task 12 issued PE0100..PE0105 and R9 slice T1 PE0106..PE0107, nothing past them"
         );
         assert_eq!(known_code("PE2001"), None, "reserved, not yet issued");
     }

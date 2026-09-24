@@ -418,8 +418,10 @@ const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // host's .NET shared framework, called by a helper `csc.exe` builds and
     // `dotnet` runs, on the fixture and on every assembly the host ships under
     // Framework64 v4.0.30319, Microsoft.NETCore.App and
-    // Microsoft.WindowsDesktop.App. Unset, a host without `csc.exe` or
-    // `dotnet` would skip every comparison and the gate would still be green.
+    // Microsoft.WindowsDesktop.App (and, since task R9 slice T1, every
+    // signature of those assemblies against SRM's `SignatureDecoder`). Unset,
+    // a host without `csc.exe` or `dotnet` would skip every comparison and the
+    // gate would still be green.
     ("RDEX_REQUIRE_CLR_ORACLE", "1"),
     // `rdex/tests/pe_imports_memory_host_oracle.rs`'s gate — task R2 (VectRE
     // request R2, a dump module's imports read from memory). Its references
@@ -440,7 +442,9 @@ const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // `rdex/tests/win32_metadata/mod.rs`'s gate — task R9, slice T0. Every R9
     // leg that reads Microsoft's Win32 and WDK metadata opens it through that
     // module, which returns a file only when its SHA-256 is the pinned one;
-    // `rdex/tests/win32_metadata_store.rs` verifies the whole store. The files
+    // `rdex/tests/win32_metadata_store.rs` verifies the whole store, and since
+    // slice T1 `clr_metadata_host_oracle.rs` decodes every signature of both
+    // winmd files against System.Reflection.Metadata. The files
     // are under the Windows SDK licence and are placed by hand, so a clone
     // without them is the normal case off this host, and unset there every
     // metadata leg would skip and the gate would still be green. The
