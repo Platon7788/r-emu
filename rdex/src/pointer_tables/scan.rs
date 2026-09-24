@@ -230,6 +230,7 @@ fn va_ranges(module: &Module<'_>, ranges: &[(u32, u32)]) -> Vec<(u64, u64)> {
 }
 
 /// Which `RUNTIME_FUNCTION`s are fragments of which primary.
+#[derive(Default)]
 struct Chains {
     /// fragment index → primary index.
     primary_of: HashMap<usize, usize>,
@@ -576,7 +577,10 @@ fn run(
     let w = module.width() as u64;
 
     // 1. Vtables, VTTs and RTTI objects.
-    let private;
+    // A private type recovery is buried on a cancel, not freed here: its
+    // classes and vtables of `msedge.dll` took 2–10 ms to free on the
+    // caller's thread (fix round 2, measured).
+    let mut private = checkpoint.heavy(None::<TypeInfo>);
     let (info, ids) = match types {
         Some(types) => {
             if types.image_base != module.base || types.is_64_bit != module.is_64 {
@@ -588,14 +592,14 @@ fn run(
             (types, true)
         }
         None => {
-            private = crate::rtti::scan::recover(
+            *private = Some(crate::rtti::scan::recover(
                 module,
                 symbols,
                 &RecoverOptions::new(),
                 foreign,
                 checkpoint,
-            )?;
-            (&private, false)
+            )?);
+            (private.as_ref().expect("recovered above"), false)
         }
     };
     let mut tables: Vec<PtrTable> = Vec::new();
@@ -606,7 +610,14 @@ fn run(
     // Function entries by evidence, and the evidence for the leaf extents.
     let mut entries: HashSet<u64> = HashSet::new();
     let mut boundaries: Vec<(u64, ExtentEvidence)> = Vec::new();
+    // A table per vtable, VTT, RTTI object, descriptor and export, asked
+    // every `PER_ITEM` (fix round 2: this pass over the type recovery's
+    // 60,000 vtables was 25 ms between two asks on `msedge.dll`).
+    let mut stride = checkpoint.stride(cancel::PER_ITEM);
     for vtable in &info.vtables {
+        if stride.tick() {
+            return Err(PointerTablesError::Cancelled);
+        }
         budget.table()?;
         budget.slots(vtable.slots.len())?;
         let table = vtable_table(module, vtable, ids);
@@ -632,6 +643,9 @@ fn run(
     }
     let mut vtts = 0usize;
     for vtt in &info.vtts {
+        if stride.tick() {
+            return Err(PointerTablesError::Cancelled);
+        }
         let slots: Vec<u64> = vtt
             .entries
             .iter()
@@ -658,12 +672,18 @@ fn run(
     }
     let mut rtti_objects = 0usize;
     for class in &info.classes {
+        if stride.tick() {
+            return Err(PointerTablesError::Cancelled);
+        }
         for object in &class.rtti_objects {
             claimed.push((object.va, object.va.saturating_add(u64::from(object.len))));
             rtti_objects += 1;
         }
     }
     for descriptor in &info.type_descriptors {
+        if stride.tick() {
+            return Err(PointerTablesError::Cancelled);
+        }
         claimed.push((descriptor.va, descriptor.va.saturating_add(2 * w)));
     }
 
@@ -721,9 +741,13 @@ fn run(
         }
     }
     for &export in module.exports.values() {
+        if stride.tick() {
+            return Err(PointerTablesError::Cancelled);
+        }
         entries.insert(export);
         boundaries.push((export, ExtentEvidence::Export));
     }
+    checkpoint.check()?;
     if let Ok(headers) = crate::pe_image::mapped_headers(memory, module.base)
         && headers.entry_rva != 0
         && let Some(entry) = va_of(module, headers.entry_rva)
@@ -767,7 +791,10 @@ fn run(
                 ),
             );
         }
-        let chains = chain_map(module, memory, &mut sink, checkpoint);
+        // The chain map is buried on a cancel, not freed here: its fragment
+        // lists for `msedge.dll` took 11–40 ms to free on the caller's
+        // thread, most of a cancel's 50–65 ms (fix round 2, measured).
+        let chains = checkpoint.heavy(chain_map(module, memory, &mut sink, checkpoint));
         checkpoint.check()?;
         // One function's decode per iteration, weighed by its bytes: a
         // megabyte of decode with instruction info is about 25 ms (task R8).
@@ -820,6 +847,12 @@ fn run(
             }
         }
         checkpoint.check()?;
+        // Room for every call before the inserts, so neither the set nor
+        // the list grows inside the loop: a growth re-hashes or copies
+        // everything held so far in one piece — 15 ms between two asks on
+        // `msedge.dll` (fix round 2, measured).
+        entries.reserve(calls.len());
+        boundaries.reserve(calls.len());
         let mut inserts = checkpoint.stride(cancel::PER_ITEM);
         for &call in &calls {
             if inserts.tick() {
@@ -842,8 +875,14 @@ fn run(
         if !cancel::sort_by_key_under(&mut boundaries, |&(va, _)| va, checkpoint) {
             return Err(PointerTablesError::Cancelled);
         }
-        boundaries.dedup_by_key(|&mut (va, _)| va);
+        if !cancel::dedup_by_key_under(&mut boundaries, |&(va, _)| va, checkpoint) {
+            return Err(PointerTablesError::Cancelled);
+        }
         checkpoint.check()?;
+        // One leaf unit's dispatch analysis per iteration — its own stride,
+        // not the decode stride's leftover count, which asked once per 256
+        // leaves (fix round 2).
+        let mut stride = checkpoint.stride(cancel::PER_WALK);
         for unit in &leaves {
             if stride.tick() {
                 break;
@@ -873,7 +912,7 @@ fn run(
             )?);
         }
     } else {
-        let chains = chain_map(module, memory, &mut sink, checkpoint);
+        let chains = checkpoint.heavy(chain_map(module, memory, &mut sink, checkpoint));
         checkpoint.check()?;
         let mut seen: HashSet<usize> = HashSet::new();
         let mut stride = checkpoint.stride(cancel::PER_DECODED_KIB);
@@ -921,7 +960,16 @@ fn run(
             }
         }
         // A hash insert per call target and per `.pdata` entry: two million
-        // on `msedge.dll`, 261 ms in one piece (task R8).
+        // on `msedge.dll`, 261 ms in one piece (task R8). Room for all of
+        // them first, so the set never grows inside the loop (fix round 2).
+        entries.reserve(
+            calls.len()
+                + if module.is_64 {
+                    module.functions.len()
+                } else {
+                    0
+                },
+        );
         let mut stride = checkpoint.stride(cancel::PER_ITEM);
         for &call in &calls {
             if stride.tick() {
@@ -957,6 +1005,7 @@ fn run(
     claimed.extend(registry.claimed());
     let entries_read = registry.entries_read();
     let jump_tables = registry.into_tables(module);
+    checkpoint.check()?;
     for table in &jump_tables {
         starts.insert(table.va);
     }

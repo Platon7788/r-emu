@@ -310,12 +310,20 @@ impl<'a> Module<'a> {
         // and for the import reader (task R8: this was two loads of the same
         // pages, 274 ms each for `msedge.dll`).
         let as_image = crate::pe_image::PeImage::from_mapped_memory_under(memory, base, checkpoint);
-        if checkpoint.was_cancelled() {
-            // Two thirds of a gigabyte of pages, the image and the sections,
-            // freed off the caller's thread (task R8: 11 ms each).
+        // Asked after the load and after each of the table reads that
+        // follow (fix round 2: the load's tail after its last ask, the
+        // exception directory — 7 ms — and the Guard CF table — 8 ms — ran
+        // into the first scan's first ask, 47 ms in one piece on a fresh
+        // mapping of `msedge.dll`, 147 ms on a loaded host). Two thirds of a
+        // gigabyte of pages, the image and the sections, are freed off the
+        // caller's thread when it says so (task R8: 11 ms each).
+        let refuse = |as_image, sections| {
             checkpoint.bury(as_image);
             bury_sections(checkpoint, sections);
-            return Err(PeRttiError::Cancelled);
+            Err(PeRttiError::Cancelled)
+        };
+        if checkpoint.poll() {
+            return refuse(as_image, sections);
         }
         let (functions, functions_refused) = if is_64 {
             match crate::pe_exception::read_pe_exception_directory_from_memory(memory, base) {
@@ -325,6 +333,9 @@ impl<'a> Module<'a> {
         } else {
             (Vec::new(), None)
         };
+        if checkpoint.poll() {
+            return refuse(as_image, sections);
+        }
         let exports = crate::pe_exports::read_pe_exports_from_memory(memory, base)
             .map(|exports| {
                 exports
@@ -364,6 +375,11 @@ impl<'a> Module<'a> {
             guard_fids: as_image.as_ref().ok().and_then(guard_fids),
         };
         module.functions.sort_by_key(|f| f.begin);
+        if checkpoint.poll() {
+            checkpoint.bury(as_image);
+            module.bury(checkpoint);
+            return Err(PeRttiError::Cancelled);
+        }
         // The one import reader, over the module's pages read as an image;
         // each slot's value is what the memory holds (a dump's bound
         // address).
@@ -1015,7 +1031,16 @@ pub(crate) fn recover(
         .filter(|s| s.scanned)
         .map(|s| s.name.clone())
         .collect();
+    // A sentence per missing page range and per unnamed descriptor, asked
+    // every `PER_ITEM` (fix round 2: the Chromium image mapped without its
+    // `DllMain` in a full dump has thousands of ranges the dump does not
+    // hold, and their sentences were 17 ms of a 47 ms stretch without an
+    // ask, 147 ms on a loaded host).
+    let mut stride = checkpoint.stride(cancel::PER_ITEM);
     for (section, rva, len) in &module.missing {
+        if stride.tick() {
+            return Err(PeRttiError::Cancelled);
+        }
         sink.degraded(
             diagnostics::RTTI_SCAN_SUMMARY,
             "missing page",
@@ -1026,6 +1051,9 @@ pub(crate) fn recover(
         );
     }
     for sentence in &module.imports_unnamed {
+        if stride.tick() {
+            return Err(PeRttiError::Cancelled);
+        }
         sink.degraded(
             diagnostics::IMPORT_DESCRIPTOR_UNNAMED,
             "import directory",

@@ -515,6 +515,11 @@ impl<T: Default + Send + 'static> Drop for Heavy<'_, '_, T> {
 /// caller refuses its call). For the sorts of millions of elements a build
 /// holds, which in one piece held the probe off for longer than the whole
 /// latency budget (task R8: 185 ms for two million on `msedge.dll`).
+///
+/// The tail a merge copies once one run is exhausted is ticked by its length
+/// too (fix round 2): the boundaries of `msedge.dll` arrive nearly sorted,
+/// so the last pass exhausted one half at once and copied the other — tens
+/// of megabytes — between two asks (24.6 ms measured).
 pub(crate) fn sort_by_key_under<T: Copy, K: Ord>(
     values: &mut Vec<T>,
     key: impl Fn(&T) -> K,
@@ -554,13 +559,46 @@ pub(crate) fn sort_by_key_under<T: Copy, K: Ord>(
                     left += 1;
                 }
             }
-            merged.extend_from_slice(&values[left..middle]);
-            merged.extend_from_slice(&values[right..end]);
+            for tail in [left..middle, right..end] {
+                for piece in values[tail].chunks(PER_ITEM as usize * 16) {
+                    if stride.tick_by(piece.len() as u32) {
+                        return false;
+                    }
+                    merged.extend_from_slice(piece);
+                }
+            }
             start = end;
         }
         std::mem::swap(values, &mut merged);
         width *= 2;
     }
+    true
+}
+
+/// `values` with every run of elements of equal `key` reduced to its first —
+/// `Vec::dedup_by_key` — with `checkpoint` asked every [`PER_ITEM`] elements.
+/// `false` when the checkpoint stopped it, `values` then partial (the caller
+/// refuses its call). For the millions of boundaries the pointer-table scan
+/// holds, whose dedup in one piece was 5 ms of a 24.6 ms stretch without an
+/// ask on `msedge.dll` (fix round 2).
+pub(crate) fn dedup_by_key_under<T: Copy, K: PartialEq>(
+    values: &mut Vec<T>,
+    key: impl Fn(&T) -> K,
+    checkpoint: &Checkpoint<'_>,
+) -> bool {
+    let mut write = 0usize;
+    let mut stride = checkpoint.stride(PER_ITEM);
+    for read in 0..values.len() {
+        if stride.tick() {
+            values.truncate(write);
+            return false;
+        }
+        if write == 0 || key(&values[read]) != key(&values[write - 1]) {
+            values[write] = values[read];
+            write += 1;
+        }
+    }
+    values.truncate(write);
     true
 }
 
@@ -750,6 +788,55 @@ mod tests {
             ));
             assert_eq!(got, expected, "{len} elements");
         }
+    }
+
+    /// The tails a merge copies are ticked: a nearly sorted input of two
+    /// runs asks the probe during the copy, not only in the comparison loop.
+    #[test]
+    fn a_merge_that_copies_its_tail_asks_the_probe_while_copying() {
+        let (probe, asked) = counting(usize::MAX);
+        let checkpoint = Checkpoint::new(Some(&probe));
+        // Two runs of 64 Ki, the first entirely below the second: the one
+        // merge pass walks the left run through its comparison loop (64 Ki
+        // ticks, 4 asks at PER_ITEM * 16) and then copies the whole right
+        // run as a tail.
+        let mut values: Vec<u32> = (0..(1 << 17)).collect();
+        assert!(sort_by_key_under(&mut values, |&v| v, &checkpoint));
+        let asks = asked.load(Ordering::Relaxed);
+        // One poll per run, 4 asks in the comparison loop, and 4 for the
+        // tail's 64 Ki elements in PER_ITEM * 16 pieces: 10. Without the
+        // tail ticks it was 6.
+        assert_eq!(asks, 10, "{asks} asks");
+        assert!(values.windows(2).all(|w| w[0] <= w[1]));
+    }
+
+    #[test]
+    fn the_cancellable_dedup_is_the_standard_dedup() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        for len in [0usize, 1, 2, 5, 1023, 1024, 1025, 300_001] {
+            let mut values: Vec<(u32, usize)> = (0..len)
+                .map(|i| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    ((state % 7) as u32, i)
+                })
+                .collect();
+            values.sort_by_key(|&(k, _)| k);
+            let mut expected = values.clone();
+            expected.dedup_by_key(|&mut (k, _)| k);
+            let mut got = values;
+            assert!(dedup_by_key_under(
+                &mut got,
+                |&(k, _)| k,
+                &Checkpoint::never()
+            ));
+            assert_eq!(got, expected, "{len} elements");
+        }
+        let probe: CancelProbe = Arc::new(|| true);
+        let checkpoint = Checkpoint::new(Some(&probe));
+        let mut values: Vec<u32> = (0..10_000).map(|i| i / 3).collect();
+        assert!(!dedup_by_key_under(&mut values, |&v| v, &checkpoint));
     }
 
     #[test]

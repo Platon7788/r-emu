@@ -622,7 +622,16 @@ pub(crate) fn scan(
     let mut col_path_name: Vec<Option<Vec<usize>>> = vec![None; cols.len()];
     let mut col_named: Vec<bool> = vec![false; cols.len()];
     let mut vbase_resolved: Vec<HashMap<(i32, i32), i64>> = vec![HashMap::new(); n];
+    // From here to the end the work is per class, per descriptor and per
+    // locator — paths, a demangle each, the vftables, the class records —
+    // asked every `PER_READ` of them (fix round 2: 40 ms between two asks
+    // on `msedge.dll` from the last word scan to the end of this pass, 30 of
+    // them the demangling of every descriptor; 66 ms on a loaded host).
+    let mut stride = checkpoint.stride(cancel::PER_READ);
     for ci in 0..n {
+        if stride.tick() {
+            return Found::empty("MSVC: cancelled".into());
+        }
         let Some((nodes, entries)) = trees[ci].as_ref() else {
             // No hierarchy: a single COL at offset 0 is the class's own,
             // unqualified.
@@ -797,6 +806,9 @@ pub(crate) fn scan(
     // ---- 8. assemble ----------------------------------------------------
     let mut descriptors: Vec<TypeDescriptor> = Vec::new();
     for (index, td) in tds.iter().enumerate() {
+        if stride.tick() {
+            return Found::empty("MSVC: cancelled".into());
+        }
         let name = match crate::demangle::msvc(&td.name) {
             Ok(name) if name.len() > MAX_DEMANGLED_LEN => {
                 // rdex holds the returned String, so its length is rdex's to
@@ -858,6 +870,9 @@ pub(crate) fn scan(
     let mut col_symbols: Vec<Option<String>> = vec![None; cols.len()];
     let mut headers = HashSet::new();
     for (col_index, col) in cols.iter().enumerate() {
+        if stride.tick() {
+            return Found::empty("MSVC: cancelled".into());
+        }
         let td = &tds[col.td];
         let Some(class) = td.class else {
             continue;
@@ -940,6 +955,9 @@ pub(crate) fn scan(
 
     let mut classes: Vec<Class> = Vec::new();
     for (ci, local) in classes_local.iter().enumerate() {
+        if stride.tick() {
+            return Found::empty("MSVC: cancelled".into());
+        }
         let td = &tds[local.td];
         let id = ClassId(ci as u32);
         let mut objects = vec![RttiObject {

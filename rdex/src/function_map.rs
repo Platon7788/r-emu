@@ -2826,20 +2826,28 @@ fn discover(
         // land there, measured on ntoskrnl — 2,312). The ranges are the
         // table's own, filler and all, so the rejection covers exactly what
         // it covered before task PAD; the exempt addresses are the starts.
-        let mut ranges: Vec<(u32, u32)> = extents.values().map(|e| (e.start, e.end)).collect();
-        ranges.extend(
-            fragments
-                .values()
-                .flat_map(|list| list.iter().map(|f| (f.start, f.end))),
-        );
-        if checkpoint.poll() {
-            return candidates;
+        // Three passes over the half-million extents (the ranges, the
+        // primaries' set, the merge), each asked every `PER_ITEM` — the three
+        // in one piece were 12, 12 and 31 ms between two asks on Chromium
+        // x64, 107 ms on a loaded host (fix round 2, measured).
+        let mut ranges: Vec<(u32, u32)> =
+            Vec::with_capacity(extents.len() + fragments.values().map(Vec::len).sum::<usize>());
+        let mut primary_begins = checkpoint.heavy(BTreeSet::<u32>::new());
+        let mut stride = checkpoint.stride(cancel::PER_ITEM);
+        for (&start, extent) in extents.iter() {
+            if stride.tick() {
+                return candidates;
+            }
+            ranges.push((extent.start, extent.end));
+            primary_begins.insert(start);
         }
-        let primary_begins = checkpoint.heavy(extents.keys().copied().collect::<BTreeSet<u32>>());
-        if checkpoint.poll() {
-            return candidates;
+        for list in fragments.values() {
+            if stride.tick() {
+                return candidates;
+            }
+            ranges.extend(list.iter().map(|f| (f.start, f.end)));
         }
-        let merged_ranges = discovery::merged(ranges);
+        let merged_ranges = discovery::merged_under(ranges, checkpoint);
         if checkpoint.poll() {
             return candidates;
         }
@@ -3158,8 +3166,11 @@ fn load_config_pointer_slots(image: &PeImage) -> Vec<u32> {
 /// handed; task R7 fix round 1, M2).
 ///
 /// Asks `checkpoint` every [`cancel::PER_ITEM`] functions (task R8: 30 ms
-/// between two asks on Chromium x64 before it did); stopped, the index is
-/// partial and the build refuses its call.
+/// between two asks on Chromium x64 before it did) and inside the sort
+/// ([`cancel::sort_by_key_under`] by the whole triple — the order
+/// `sort_unstable` gave, equal triples being indistinguishable; fix round 2:
+/// the sort of a million triples in one piece was 31 ms between two asks);
+/// stopped, the index is partial and the build refuses its call.
 fn function_ranges(functions: &[Function], checkpoint: &Checkpoint<'_>) -> Vec<(u32, u32, u32)> {
     let mut ranges: Vec<(u32, u32, u32)> = Vec::new();
     let mut stride = checkpoint.stride(cancel::PER_ITEM);
@@ -3175,7 +3186,9 @@ fn function_ranges(functions: &[Function], checkpoint: &Checkpoint<'_>) -> Vec<(
             ranges.push((fragment.start, fragment.end, index));
         }
     }
-    ranges.sort_unstable();
+    if !cancel::sort_by_key_under(&mut ranges, |&range| range, checkpoint) {
+        return Vec::new();
+    }
     ranges
 }
 

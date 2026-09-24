@@ -519,11 +519,31 @@ pub(super) struct RelocatedPointers {
 }
 
 /// Disjoint, sorted intervals covering `ranges`.
-pub(super) fn merged(mut ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+pub(super) fn merged(ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    merged_under(ranges, &Checkpoint::never())
+}
+
+/// [`merged`] asking `checkpoint`: the sort in runs and merges
+/// ([`cancel::sort_by_key_under`] — by the whole pair, which orders the
+/// pairs exactly as `sort_unstable` does, since equal pairs are
+/// indistinguishable), and the sweep every [`cancel::PER_ITEM`] ranges.
+/// Stopped, the answer is partial and the build that asked refuses its call
+/// (fix round 2: the million-range sort of `msedge.dll`'s `.pdata` in one
+/// piece was 31 ms between two asks, 107 ms on a loaded host).
+pub(super) fn merged_under(
+    mut ranges: Vec<(u32, u32)>,
+    checkpoint: &Checkpoint<'_>,
+) -> Vec<(u32, u32)> {
     ranges.retain(|(start, end)| start < end);
-    ranges.sort_unstable();
+    if !cancel::sort_by_key_under(&mut ranges, |&range| range, checkpoint) {
+        return Vec::new();
+    }
     let mut out: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
+    let mut stride = checkpoint.stride(cancel::PER_ITEM);
     for (start, end) in ranges {
+        if stride.tick() {
+            return out;
+        }
         match out.last_mut() {
             Some(last) if start <= last.1 => last.1 = last.1.max(end),
             _ => out.push((start, end)),
@@ -570,8 +590,14 @@ pub(super) fn relocated_code_pointers(
     let bytes = image.image();
     let base = image.base();
     // Every DIR64 site's pointer, as an RVA of this image when it is one.
-    let mut pointers: HashMap<u32, Option<u32>> = HashMap::new();
-    let mut sites: Vec<u32> = Vec::new();
+    // Sized for every entry up front, so the map never grows inside the
+    // loop below: a growth re-hashes every entry held so far in one piece,
+    // and at a million entries that was 19 ms between two asks on Chromium
+    // x64 (fix round 2, measured). The count is an upper bound (it takes
+    // every kind of entry); the memory is what the map reached anyway.
+    let entries: usize = blocks.iter().map(|block| block.entries.len()).sum();
+    let mut pointers: HashMap<u32, Option<u32>> = HashMap::with_capacity(entries);
+    let mut sites: Vec<u32> = Vec::with_capacity(entries);
     // Every relocation entry and every site (task R8): stopped early, the
     // answer is partial and the build that asked refuses its call.
     // Asked per entry, not per block: a block holds up to 2,048 entries and
