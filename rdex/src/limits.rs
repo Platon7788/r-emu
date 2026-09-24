@@ -1185,6 +1185,38 @@ pub const MAX_CLR_SIG_DEPTH: usize = 64;
 ///
 /// Enforced by `clr_metadata/sig.rs` (every list count).
 pub const MAX_CLR_SIG_PARAMS: u32 = 1024;
+
+/// The longest signature blob the decoder reads: 65,536 bytes.
+///
+/// [`MAX_CLR_SIG_DEPTH`] and [`MAX_CLR_SIG_PARAMS`] bound each dimension of
+/// a signature's tree, not their product. A blob is bounded otherwise only
+/// by [`MAX_CLR_HEAP_BYTES_COPIED`] (64 MiB). A method of 1,024 parameters,
+/// each a `GENERICINST` of 1,024 `GENERICINST`s of 64 arguments, is about
+/// 71 MB of blob and some 67 million tree nodes of 64 bytes each: over 4 GB
+/// from one call (task R9 slice T1 review, I2). Every node consumes at least
+/// one blob byte, so this ceiling bounds the tree to 65,536 nodes, and it is
+/// judged on the blob's length before a byte is read. A longer blob is
+/// refused naming this constant (`PE0107`), and nothing is allocated.
+/// **Measured** (2026-09-24):
+/// * the longest signature blob of the fixture, the host's 481 shipped
+///   managed assemblies and both pinned winmd files (1.8 million
+///   signatures, `tests/clr_metadata_host_oracle.rs`'s printout) is 124
+///   bytes (`mscorlib.dll`); the winmd files reach 69;
+/// * the dearest tree a blob at this ceiling can hold (1,024 parameters of
+///   60 generic arguments, 64,516 bytes, 63,489 nodes) holds 3.9 MiB at
+///   the decode's peak (`tests/clr_metadata_memory.rs`, which holds it
+///   under a cap), about 62 bytes a blob byte.
+///
+/// **Why 64 KiB and not closer to 124 bytes:** the ceiling must not refuse
+/// what [`MAX_CLR_SIG_PARAMS`] admits. A 1,024-parameter signature whose
+/// parameters are small generic instantiations needs tens of kilobytes. At
+/// 64 KiB, one decode holds at most about 4 MiB, against more than 4 GB
+/// without it, and the margin over the measured maximum is 528 times. SRM
+/// has no such bound, so the host oracle pins a blob one byte over the
+/// ceiling as a measured divergence.
+///
+/// Enforced by `clr_metadata/sig.rs` (every decode, before it reads).
+pub const MAX_CLR_SIG_BYTES: usize = 65_536;
 // Wave 6 task 11b (function discovery II).
 
 /// The most `SCOPE_TABLE_AMD64` records the SEH reader reads for one image,
@@ -1425,6 +1457,7 @@ mod tests {
             // Task R9 slice T1 (the signature decoder).
             "MAX_CLR_SIG_DEPTH",
             "MAX_CLR_SIG_PARAMS",
+            "MAX_CLR_SIG_BYTES",
             // Wave 6 task 11b (function discovery II).
             "MAX_SCOPE_RECORDS_PER_IMAGE",
             "MAX_DISCOVERY_DECODE_BYTES_PER_IMAGE",

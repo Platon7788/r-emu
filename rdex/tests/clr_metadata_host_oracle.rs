@@ -128,12 +128,23 @@
 //!   past, every prefix of the short cases, and 20,000 generated blobs a
 //!   quarter of them damaged.
 //!
-//! rdex is stricter than SRM in three named places, each pinned by a
-//! hand-written blob that must diverge exactly so: a type token whose row
-//! does not fit 24 bits (SRM ORs the high bits into the table byte and
-//! reads TypeRef row 0x1000001 as row 1 — measured, and a witness below),
-//! a type nested past `MAX_CLR_SIG_DEPTH` and a list longer than
-//! `MAX_CLR_SIG_PARAMS` (SRM has neither ceiling).
+//! rdex is stricter than SRM in four named places, each pinned by
+//! hand-written blobs that must diverge exactly so, and no generated blob
+//! may reach any of them:
+//! * a type token whose row does not fit 24 bits (SRM ORs the high bits into
+//!   the table byte and reads TypeRef and TypeSpec row 0x1000001 as row 1 —
+//!   measured, and witnesses below);
+//! * a type nested past `MAX_CLR_SIG_DEPTH`;
+//! * a list longer than `MAX_CLR_SIG_PARAMS`;
+//! * a blob longer than `MAX_CLR_SIG_BYTES` (SRM has none of the three
+//!   ceilings).
+//!
+//! Where SRM is looser than ECMA-335 (an element type in more than one byte,
+//! an array of rank 0 or with more sizes or bounds than its rank), both
+//! readers print the same text, and rdex marks the place in
+//! `Decoded::non_canonical`: named hand cases are checked marked, canonical
+//! ones unmarked, and every signature of the three compiled populations is
+//! asserted canonical.
 //!
 //! `RDEX_REQUIRE_CLR_ORACLE=1` turns every skip — no `csc.exe`, no `dotnet`
 //! — into a failure by name; `cargo xtask gate` sets it.
@@ -1161,9 +1172,46 @@ impl Shape {
     }
 }
 
-/// rdex's `--signatures` answer for one file, noting in `deepest` the
-/// deepest type decoded (and where) and the longest list.
-fn rdex_signature_lines(bytes: &[u8], deepest: &mut (Shape, String), path: &str) -> Answer {
+/// The measured maxima of a signature leg, over rdex's trees: the deepest
+/// type and where, the longest list, the longest blob and where, and the
+/// signatures `Decoded::non_canonical` or `trailing` marks.
+#[derive(Debug, Default)]
+struct Maxima {
+    shape: Shape,
+    deepest_in: String,
+    bytes: usize,
+    largest_in: String,
+    non_canonical: u64,
+}
+
+impl Maxima {
+    fn note<T>(
+        &mut self,
+        path: &str,
+        blob: &[u8],
+        result: &Result<Decoded<T>, SigError>,
+        shape: impl Fn(&T) -> Shape,
+    ) {
+        if blob.len() > self.bytes {
+            self.bytes = blob.len();
+            self.largest_in = path.to_string();
+        }
+        let Ok(d) = result else { return };
+        if !d.is_canonical() {
+            self.non_canonical += 1;
+        }
+        let s = shape(&d.value);
+        if s.depth > self.shape.depth {
+            self.shape.depth = s.depth;
+            self.deepest_in = path.to_string();
+        }
+        self.shape.list = self.shape.list.max(s.list);
+    }
+}
+
+/// rdex's `--signatures` answer for one file, noting what it measured in
+/// `maxima`.
+fn rdex_signature_lines(bytes: &[u8], maxima: &mut Maxima, path: &str) -> Answer {
     let image = match read_managed_image(bytes) {
         Ok(None) => return Answer::Native,
         Ok(Some(image)) => image,
@@ -1174,49 +1222,34 @@ fn rdex_signature_lines(bytes: &[u8], deepest: &mut (Shape, String), path: &str)
         Ok(None) => return Answer::Native,
         Err(error) => return Answer::Refused(format!("{} {error}", error.code())),
     };
-    let mut note = |s: Shape| {
-        if s.depth > deepest.0.depth {
-            deepest.0.depth = s.depth;
-            deepest.1 = path.to_string();
-        }
-        deepest.0.list = deepest.0.list.max(s.list);
-    };
     let mut lines = Vec::new();
     for ty in &image.types {
         for f in &ty.fields {
             let result = sig::decode_field_signature(&f.signature);
-            if let Ok(d) = &result {
-                note(Shape::of_type(&d.value.ty));
-            }
+            maxima.note(path, &f.signature, &result, |v| Shape::of_type(&v.ty));
             let (text, _) = rendered(result, render_field);
             lines.push(format!("field\t{}\t{text}", tok(Some(f.token))));
         }
         for m in &ty.methods {
             let result = sig::decode_method_signature(&m.signature);
-            if let Ok(d) = &result {
-                note(Shape::of_method(&d.value));
-            }
+            maxima.note(path, &m.signature, &result, Shape::of_method);
             let (text, _) = rendered(result, render_method);
             lines.push(format!("method\t{}\t{text}", tok(Some(m.token))));
         }
     }
     for r in &image.member_refs {
         let result = sig::decode_member_ref_signature(&r.signature);
-        if let Ok(d) = &result {
-            note(match &d.value {
-                MemberRefSig::Method(m) => Shape::of_method(m),
-                MemberRefSig::Field(f) => Shape::of_type(&f.ty),
-                _ => Shape::default(),
-            });
-        }
+        maxima.note(path, &r.signature, &result, |v| match v {
+            MemberRefSig::Method(m) => Shape::of_method(m),
+            MemberRefSig::Field(f) => Shape::of_type(&f.ty),
+            _ => Shape::default(),
+        });
         let (text, _) = rendered(result, render_member_ref);
         lines.push(format!("memberref\t{}\t{text}", tok(Some(r.token))));
     }
     for s in &specs {
         let result = sig::decode_type_spec_signature(&s.signature);
-        if let Ok(d) = &result {
-            note(Shape::of_type(&d.value));
-        }
+        maxima.note(path, &s.signature, &result, Shape::of_type);
         let (text, _) = rendered(result, render_type);
         lines.push(format!("typespec\t{}\t{text}", tok(Some(s.token))));
     }
@@ -1240,8 +1273,8 @@ struct SigTally {
     trailing_agreed: u64,
     disagreements: Vec<String>,
     disagreement_count: u64,
-    /// The deepest type rdex decoded and where; the longest list.
-    deepest: (Shape, String),
+    /// What rdex's trees measured.
+    maxima: Maxima,
     srm_version: String,
 }
 
@@ -1261,9 +1294,9 @@ impl SigTally {
 fn compare_signatures_one(tally: &mut SigTally, path: &str, srm: Answer) {
     tally.files += 1;
     let bytes = std::fs::read(path).unwrap_or_else(|error| panic!("reading {path}: {error}"));
-    let mut deepest = std::mem::take(&mut tally.deepest);
-    let rdex = rdex_signature_lines(&bytes, &mut deepest, path);
-    tally.deepest = deepest;
+    let mut maxima = std::mem::take(&mut tally.maxima);
+    let rdex = rdex_signature_lines(&bytes, &mut maxima, path);
+    tally.maxima = maxima;
     match (srm, rdex) {
         (Answer::Native, Answer::Native) => tally.native += 1,
         (Answer::Refused(_), Answer::Refused(_)) => tally.both_refused += 1,
@@ -1371,11 +1404,14 @@ fn signature_report(title: &str, tally: &SigTally) -> String {
     }
     let _ = writeln!(
         out,
-        "  of the agreed, decoded with bytes after the signature: {}\n  measured maxima (rdex's trees): depth {} ({}), longest list {}\n  disagreements: {}",
+        "  of the agreed, decoded with bytes after the signature: {}\n  measured maxima (rdex's trees): depth {} ({}), longest list {}, longest blob {} bytes ({})\n  decoded by rdex and not canonical (Decoded::non_canonical or trailing): {}\n  disagreements: {}",
         tally.trailing_agreed,
-        tally.deepest.0.depth,
-        tally.deepest.1,
-        tally.deepest.0.list,
+        tally.maxima.shape.depth,
+        tally.maxima.deepest_in,
+        tally.maxima.shape.list,
+        tally.maxima.bytes,
+        tally.maxima.largest_in,
+        tally.maxima.non_canonical,
         tally.disagreement_count
     );
     for line in &tally.disagreements {
@@ -1421,6 +1457,10 @@ fn every_signature_of_the_fixture_decodes_as_the_hosts_decoder_does() {
         tally.disagreement_count, 0,
         "rdex's signature decoder and SRM's disagree on the fixture; the lines are above"
     );
+    assert_eq!(
+        tally.maxima.non_canonical, 0,
+        "a compiled signature rdex decoded is not canonical (a wide element type, an array shape past its rank, or bytes after it)"
+    );
     assert_eq!(tally.managed, paths.len() as u64);
     // Anti-vacuity: every kind is present, and the filler's methods too.
     let filler = (clr_fixture::LARGE_FILLER + clr_fixture::HUGE_FILLER) as u64;
@@ -1446,6 +1486,10 @@ fn every_signature_of_the_shipped_assemblies_decodes_as_the_hosts_decoder_does()
     assert_eq!(
         tally.disagreement_count, 0,
         "rdex's signature decoder and SRM's disagree on a shipped assembly; the lines are above"
+    );
+    assert_eq!(
+        tally.maxima.non_canonical, 0,
+        "a compiled signature rdex decoded is not canonical (a wide element type, an array shape past its rank, or bytes after it)"
     );
     assert!(tally.managed >= 300, "{} managed assemblies", tally.managed);
     // Floors: this slice's first run (2026-09-24, this host: Framework 4.8
@@ -1499,6 +1543,10 @@ fn every_signature_of_the_pinned_winmd_files_decodes_as_the_hosts_decoder_does()
     assert_eq!(
         tally.disagreement_count, 0,
         "rdex's signature decoder and SRM's disagree on a pinned winmd file; the lines are above"
+    );
+    assert_eq!(
+        tally.maxima.non_canonical, 0,
+        "a compiled signature rdex decoded is not canonical (a wide element type, an array shape past its rank, or bytes after it)"
     );
     assert_eq!(tally.managed, 2, "both winmd files are managed metadata");
     // The files are pinned by SHA-256, so their counts are exact: the first
@@ -1569,6 +1617,7 @@ fn stricter_rule(error: &SigError) -> Option<&'static str> {
     match error {
         SigError::TypeTokenRowOutOfRange { .. } => Some("TypeTokenRowOutOfRange"),
         SigError::DepthCeiling { .. } => Some("DepthCeiling"),
+        SigError::BlobCeiling { .. } => Some("BlobCeiling"),
         SigError::ListCeiling { .. } => Some("ListCeiling"),
         _ => None,
     }
@@ -1694,6 +1743,24 @@ fn hand_blob_cases() -> Vec<BlobCase> {
         vec![0x14, 0x08, 0x01, 0x03, 0x01, 0x02, 0x03, 0x00],
         "ARRAY with more sizes than its rank",
     ));
+    // II.23.2.13: rank 1 or more, one size and one bound per dimension at
+    // most. SRM reads these; rdex reads them too and marks them
+    // `NonCanonical` (checked below).
+    cases.push(case(
+        "typespec",
+        vec![0x14, 0x08, 0x00, 0x00, 0x00],
+        "ARRAY rank 0",
+    ));
+    cases.push(case(
+        "typespec",
+        vec![0x14, 0x08, 0x00, 0x02, 0x01, 0x01, 0x01, 0x7F],
+        "ARRAY rank 0 with sizes and a bound",
+    ));
+    cases.push(case(
+        "typespec",
+        vec![0x14, 0x08, 0x01, 0x00, 0x02, 0x00, 0x7F],
+        "ARRAY with more lower bounds than its rank",
+    ));
     // Type tokens: every table, rows at each width's edge, and the rules.
     for (tag, table) in [(0u32, "TypeDef"), (1, "TypeRef")] {
         for row in [1u32, 0x1F, 0x20, 0xFFF, 0x1000, 0x7F_FFFF, 0xFF_FFFF] {
@@ -1767,6 +1834,32 @@ fn hand_blob_cases() -> Vec<BlobCase> {
         cat(&[&[0x1F], &enc_token(1, 0x100_0001), &[0x08]]),
         "modreq TypeRef row 0x1000001 (past 24 bits)",
         "TypeTokenRowOutOfRange",
+    ));
+    for (code, name) in [(0x1Fu8, "modreq"), (0x20, "modopt")] {
+        cases.push(diverging(
+            "typespec",
+            cat(&[&[code], &enc_token(2, 0x100_0001), &[0x08]]),
+            format!("{name} TypeSpec row 0x1000001 (past 24 bits)"),
+            "TypeTokenRowOutOfRange",
+        ));
+    }
+    // The blob ceiling: a blob of exactly MAX_CLR_SIG_BYTES is read (an
+    // `I4` and the rest trailing), one byte more is refused before reading.
+    let long = |len: usize| {
+        let mut blob = vec![0x08];
+        blob.resize(len, 0x00);
+        blob
+    };
+    cases.push(case(
+        "typespec",
+        long(rdex::limits::MAX_CLR_SIG_BYTES),
+        "a blob of exactly MAX_CLR_SIG_BYTES",
+    ));
+    cases.push(diverging(
+        "typespec",
+        long(rdex::limits::MAX_CLR_SIG_BYTES + 1),
+        "a blob one byte past MAX_CLR_SIG_BYTES",
+        "BlobCeiling",
     ));
     // GENERICINST: arguments, none, and a generic type that is no class.
     cases.push(case(
@@ -2303,13 +2396,6 @@ fn signature_blobs_at_every_boundary_decode_as_the_hosts_decoder_does() {
                     decoded += 1;
                 }
             }
-            (None, false) if rule.is_some() && srm != "refused" && !hand => {
-                // A generated blob that happens to cross one of the three
-                // rules: counted, not failed — the hand cases pin each rule.
-                *stricter
-                    .entry((rule.unwrap_or_default(), hand))
-                    .or_default() += 1;
-            }
             (Some(expected), false)
                 if rule == Some(expected) && srm != "refused" && !srm.starts_with("error") =>
             {
@@ -2352,7 +2438,12 @@ fn signature_blobs_at_every_boundary_decode_as_the_hosts_decoder_does() {
     );
     // Every stricter rule is shown by its hand-written cases, each one
     // diverging exactly so (the loop above failed any that did not).
-    for rule in ["TypeTokenRowOutOfRange", "DepthCeiling", "ListCeiling"] {
+    for rule in [
+        "TypeTokenRowOutOfRange",
+        "DepthCeiling",
+        "ListCeiling",
+        "BlobCeiling",
+    ] {
         let shown = cases[..hand_count]
             .iter()
             .filter(|c| c.diverges_by == Some(rule))
@@ -2360,10 +2451,46 @@ fn signature_blobs_at_every_boundary_decode_as_the_hosts_decoder_does() {
         assert!(shown > 0, "no hand-written case shows {rule}");
         assert_eq!(stricter.get(&(rule, true)).copied(), Some(shown), "{rule}");
     }
-    // Witnesses: what SRM answered for four hand-written blobs, as text —
+    // No generated blob reaches a stricter rule: a divergence there is a
+    // disagreement above, never counted here (review M3).
+    assert!(
+        stricter.keys().all(|(_, hand)| *hand),
+        "a generated blob diverged by a stricter rule: {stricter:?}"
+    );
+    // Where SRM is looser than ECMA-335, rdex agrees on the text and marks
+    // the place in `Decoded::non_canonical`; a canonical blob is unmarked.
+    for (label, marked) in [
+        ("I4 in two bytes", true),
+        ("I4 in four bytes", true),
+        ("PTR in two bytes", true),
+        ("VAR 0x7F in two bytes", false),
+        ("ARRAY rank 0", true),
+        ("ARRAY rank 0 with sizes and a bound", true),
+        ("ARRAY with more sizes than its rank", true),
+        ("ARRAY with more lower bounds than its rank", true),
+        ("ARRAY rank 2, nothing given", false),
+        ("generic instance method with every constructor", false),
+    ] {
+        let c = cases
+            .iter()
+            .find(|c| c.label == label)
+            .unwrap_or_else(|| panic!("no case {label:?}"));
+        let non_canonical = match c.kind {
+            "typespec" => sig::decode_type_spec_signature(&c.bytes).map(|d| d.non_canonical),
+            "method" => sig::decode_method_signature(&c.bytes).map(|d| d.non_canonical),
+            other => panic!("{other}"),
+        }
+        .unwrap_or_else(|error| panic!("{label}: {error}"));
+        assert_eq!(
+            !non_canonical.is_empty(),
+            marked,
+            "{label}: {non_canonical:?}"
+        );
+    }
+    // Witnesses: what SRM answered for five hand-written blobs, as text —
     // so a helper that decodes nothing, or renders every type alike, cannot
     // pass as agreement. The divergence witness is the measured reason for
-    // the row rule: SRM reads TypeRef row 0x1000001 as row 1.
+    // the row rule: SRM reads TypeRef and TypeSpec row 0x1000001 as row 1.
     for (label, expected) in [
         (
             "generic instance method with every constructor",
@@ -2380,6 +2507,10 @@ fn signature_blobs_at_every_boundary_decode_as_the_hosts_decoder_does() {
         (
             "modreq TypeRef row 0x1000001 (past 24 bits)",
             "modreq(01000001;Int32)\trest=0",
+        ),
+        (
+            "modreq TypeSpec row 0x1000001 (past 24 bits)",
+            "modreq(1B000001;Int32)\trest=0",
         ),
     ] {
         let index = cases

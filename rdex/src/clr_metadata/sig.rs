@@ -21,50 +21,66 @@
 //!
 //! # Whose grammar
 //!
-//! The grammar is the standard's, and where the standard leaves a choice
-//! the answer is `System.Reflection.Metadata`'s `SignatureDecoder` — the
-//! reader the .NET runtime's tooling and Roslyn are built on — because that
-//! is what `tests/clr_metadata_host_oracle.rs` holds this module to, blob
-//! for blob:
+//! The decoder reads what `System.Reflection.Metadata`'s `SignatureDecoder`
+//! reads, the reader the .NET tooling and Roslyn are built on, because that
+//! is what `tests/clr_metadata_host_oracle.rs` holds it to, blob for blob.
+//! Where SRM is **looser than the standard**, the looseness is kept in the
+//! tree or in [`Decoded`], never erased, so a later reader can refuse it by
+//! name. Seeds are the prototype database (slice T4) and `ManagedSeeds`
+//! (slice T8), and they refuse all of it. Each loose place:
 //!
-//! * every item is read as a compressed integer (II.23.2), the element type
-//!   included, so a two-byte encoding of a one-byte value reads as that
-//!   value;
-//! * a custom modifier may stand before any type, and its token may name a
-//!   `TypeSpec`; the token after `CLASS` or `VALUETYPE` may not (the rule
-//!   that keeps `TypeSpec` chains acyclic);
-//! * `GENERICINST` takes any type as its generic type, and at least one
-//!   argument;
-//! * a method signature's header may be any method calling convention
-//!   (`DEFAULT`, `C`, `STDCALL`, `THISCALL`, `FASTCALL`, `VARARG`,
-//!   `UNMANAGED`) or `PROPERTY`; a `MemberRef`'s header is a method one or
-//!   `FIELD`, and a field signature's is `FIELD`;
-//! * `SENTINEL` may stand before any parameter, once, and is not a
-//!   parameter; the parameters before it are the required ones;
-//! * bytes after the signature are not an error: they are counted in
-//!   [`Decoded::trailing`], so a caller that wants a blob read to its end
-//!   can say so.
+//! * **The element type is read as a compressed integer**, so `80 08` reads
+//!   as `I4`. ECMA-335 II.23.1.16 and II.23.2.12 make an element type one
+//!   byte, and the CLR reads one byte there. Every element type or
+//!   `SENTINEL` written in more than one byte is recorded in
+//!   [`Decoded::non_canonical`] ([`NonCanonicalKind::WideElementType`]).
+//!   Counts, numbers and tokens written wider than needed are not recorded:
+//!   II.23.2 makes those compressed integers, and the CLR reads them so.
+//! * **An `ARRAY` of rank 0, or with more sizes or lower bounds than its
+//!   rank.** II.23.2.13 wants a rank of 1 or more, and at most one size and
+//!   one bound per dimension. These are recorded in
+//!   [`Decoded::non_canonical`].
+//! * **A custom modifier's token may name a `TypeSpec`.** II.23.2.7 names a
+//!   `TypeDef` or `TypeRef`. It is kept: the token's table says it. The
+//!   token after `CLASS` or `VALUETYPE` may not be a `TypeSpec` for SRM
+//!   either (the rule that keeps `TypeSpec` chains acyclic).
+//! * **`GENERICINST` takes any type as its generic type.** II.23.2.12 wants
+//!   a `CLASS` or `VALUETYPE`. It is kept in [`SigType::GenericInst`]'s
+//!   `generic`. At least one argument is required, by SRM too.
+//! * **A method signature's header may be any method calling convention or
+//!   `PROPERTY`.** A `MethodDef`'s is `DEFAULT` or `VARARG` in II.23.2.1. It
+//!   is kept in [`MethodSig::header`]. A `MemberRef`'s header is a method one
+//!   or `FIELD`, and a field signature's is `FIELD`.
+//! * **`SENTINEL` may stand once, before any parameter, whatever the calling
+//!   convention.** II.23.2.2 allows it only in a `VARARG` `MethodRefSig`. It
+//!   is kept as `required_params < params.len()`.
+//! * **Bytes after the signature are not an error.** They are counted in
+//!   [`Decoded::trailing`].
 //!
-//! Where this decoder is stricter than `SignatureDecoder`, it is on
-//! purpose, named, and pinned by the host oracle as a measured divergence:
-//! a type token whose row does not fit a token's 24 bits is refused (the
-//! host reader ORs it into the table byte), and the two ceilings below
-//! refuse what the host reader would walk.
+//! Where this decoder is **stricter** than SRM, it is on purpose, named, and
+//! pinned by the host oracle as a measured divergence:
+//! * a type token whose row does not fit a token's 24 bits is refused (SRM
+//!   ORs the high bits into the table byte);
+//! * the three ceilings below refuse what SRM would walk.
 //!
 //! # Ceilings
 //!
-//! The decoder recurses once per nested type, and the file chooses the
-//! nesting: [`MAX_CLR_SIG_DEPTH`] bounds it, and so the stack. Every list
-//! count is held to [`MAX_CLR_SIG_PARAMS`] before an entry is read, and no
-//! list reserves more entries than the blob has bytes left. Each refusal is
-//! a named [`SigError`] with its registry code (`PE0106` malformed,
-//! `PE0107` a ceiling), and it is that signature's only.
+//! A blob longer than [`MAX_CLR_SIG_BYTES`] is refused before a byte of it
+//! is read. Every tree node consumes at least one blob byte, so this bounds
+//! the tree's size and memory as well. The decoder recurses once per nested
+//! type, and the file chooses the nesting: [`MAX_CLR_SIG_DEPTH`] bounds it,
+//! and so the stack. Every list count is held to [`MAX_CLR_SIG_PARAMS`]
+//! before an entry is read, and no list reserves more entries than the blob
+//! has bytes left.
+//!
+//! Each refusal is a named [`SigError`] with its registry code (`PE0106`
+//! malformed, `PE0107` a ceiling), and it refuses that signature only.
 
 use core::fmt;
 
 use super::{Token, compressed_u32, table};
 use crate::diagnostics::{self, Refusal};
-use crate::limits::{MAX_CLR_SIG_DEPTH, MAX_CLR_SIG_PARAMS, MAX_CLR_TABLE_ROWS};
+use crate::limits::{MAX_CLR_SIG_BYTES, MAX_CLR_SIG_DEPTH, MAX_CLR_SIG_PARAMS, MAX_CLR_TABLE_ROWS};
 
 /// `ELEMENT_TYPE_*` (ECMA-335 II.23.1.16).
 pub mod element {
@@ -407,7 +423,8 @@ pub enum MemberRefSig {
     Field(FieldSig),
 }
 
-/// A decoded signature and how many bytes of its blob were left after it.
+/// A decoded signature, how many bytes of its blob were left after it, and
+/// where it departs from the standard's encoding.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct Decoded<T> {
@@ -416,6 +433,60 @@ pub struct Decoded<T> {
     /// Bytes of the blob after the signature's end (0 for every blob a
     /// compiler writes; not an error — see the module doc).
     pub trailing: usize,
+    /// Every place the blob is read as the host's reader reads it where
+    /// ECMA-335 says otherwise, in blob order (empty for every blob a
+    /// compiler writes; see the module doc). A seed built from a signature
+    /// with any is refused by name (R9 slices T4 and T8).
+    pub non_canonical: Vec<NonCanonical>,
+}
+
+impl<T> Decoded<T> {
+    /// Whether the blob is written as the standard writes it: no
+    /// [`non_canonical`](Self::non_canonical) place and nothing trailing.
+    pub fn is_canonical(&self) -> bool {
+        self.non_canonical.is_empty() && self.trailing == 0
+    }
+}
+
+/// One place a signature departs from ECMA-335's encoding and was read as
+/// `System.Reflection.Metadata` reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct NonCanonical {
+    /// The byte offset in the blob.
+    pub at: usize,
+    /// What departs.
+    pub kind: NonCanonicalKind,
+}
+
+/// What departs from the standard's encoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum NonCanonicalKind {
+    /// An element type (or `SENTINEL`) written in more than one byte:
+    /// II.23.1.16 makes it one byte, and the CLR reads one byte there.
+    WideElementType {
+        /// The value read.
+        code: u32,
+        /// The bytes it took (2 or 4).
+        width: u8,
+    },
+    /// An `ARRAY` of rank 0 (II.23.2.13: "Rank shall be 1 or more").
+    ArrayRankZero,
+    /// An `ARRAY` with more sizes than dimensions (II.23.2.13).
+    ArraySizesPastRank {
+        /// The rank.
+        rank: u32,
+        /// The sizes given.
+        sizes: u32,
+    },
+    /// An `ARRAY` with more lower bounds than dimensions (II.23.2.13).
+    ArrayBoundsPastRank {
+        /// The rank.
+        rank: u32,
+        /// The lower bounds given.
+        bounds: u32,
+    },
 }
 
 /// Why one signature blob was not decoded. Every variant names the byte
@@ -494,15 +565,20 @@ pub enum SigError {
         /// The count the blob declares.
         count: u32,
     },
+    /// A blob longer than [`MAX_CLR_SIG_BYTES`], refused before it is read.
+    BlobCeiling {
+        /// The blob's length.
+        len: usize,
+    },
 }
 
 impl SigError {
     /// The registry code: `PE0106` malformed, `PE0107` a ceiling.
     pub fn code(&self) -> &'static str {
         match self {
-            SigError::DepthCeiling { .. } | SigError::ListCeiling { .. } => {
-                diagnostics::CLR_SIGNATURE_CEILING
-            }
+            SigError::DepthCeiling { .. }
+            | SigError::ListCeiling { .. }
+            | SigError::BlobCeiling { .. } => diagnostics::CLR_SIGNATURE_CEILING,
             SigError::Truncated { .. }
             | SigError::BadCompressedInteger { .. }
             | SigError::UnexpectedHeader { .. }
@@ -576,6 +652,10 @@ impl fmt::Display for SigError {
                 f,
                 "byte {at} of the signature blob declares {count} {list}, more than MAX_CLR_SIG_PARAMS ({MAX_CLR_SIG_PARAMS})"
             ),
+            SigError::BlobCeiling { len } => write!(
+                f,
+                "the signature blob is {len} bytes long, more than MAX_CLR_SIG_BYTES ({MAX_CLR_SIG_BYTES}); it was not read"
+            ),
         }
     }
 }
@@ -588,14 +668,14 @@ type Result<T> = std::result::Result<T, SigError>;
 /// property's: the header may be any method calling convention or
 /// `PROPERTY`).
 pub fn decode_method_signature(blob: &[u8]) -> Result<Decoded<MethodSig>> {
-    let mut cursor = Cursor::new(blob);
+    let mut cursor = Cursor::open(blob)?;
     let value = cursor.method()?;
     Ok(cursor.finish(value))
 }
 
 /// Decode a `Field` signature: a `FIELD` header and a type.
 pub fn decode_field_signature(blob: &[u8]) -> Result<Decoded<FieldSig>> {
-    let mut cursor = Cursor::new(blob);
+    let mut cursor = Cursor::open(blob)?;
     let value = cursor.field()?;
     Ok(cursor.finish(value))
 }
@@ -605,7 +685,7 @@ pub fn decode_field_signature(blob: &[u8]) -> Result<Decoded<FieldSig>> {
 /// `FIELD`, and refused otherwise (`PROPERTY` included — a `MemberRef`
 /// names a method or a field).
 pub fn decode_member_ref_signature(blob: &[u8]) -> Result<Decoded<MemberRefSig>> {
-    let mut cursor = Cursor::new(blob);
+    let mut cursor = Cursor::open(blob)?;
     let first = *blob.first().ok_or(SigError::Truncated { at: 0 })?;
     let value = if header::is_method_kind(first) {
         MemberRefSig::Method(cursor.method()?)
@@ -623,7 +703,7 @@ pub fn decode_member_ref_signature(blob: &[u8]) -> Result<Decoded<MemberRefSig>>
 
 /// Decode a `TypeSpec` signature: one type.
 pub fn decode_type_spec_signature(blob: &[u8]) -> Result<Decoded<SigType>> {
-    let mut cursor = Cursor::new(blob);
+    let mut cursor = Cursor::open(blob)?;
     let value = cursor.ty()?;
     Ok(cursor.finish(value))
 }
@@ -634,6 +714,8 @@ struct Cursor<'a> {
     at: usize,
     /// Types being read, outermost first: at most [`MAX_CLR_SIG_DEPTH`].
     depth: usize,
+    /// What [`Decoded::non_canonical`] will hold.
+    non_canonical: Vec<NonCanonical>,
 }
 
 impl<'a> Cursor<'a> {
@@ -642,14 +724,48 @@ impl<'a> Cursor<'a> {
             blob,
             at: 0,
             depth: 0,
+            non_canonical: Vec::new(),
         }
     }
 
-    fn finish<T>(&self, value: T) -> Decoded<T> {
+    /// A cursor over `blob`, or the ceiling's refusal before any of it is
+    /// read: [`MAX_CLR_SIG_BYTES`] bounds the tree (every node takes a byte)
+    /// and so what one decode may allocate.
+    fn open(blob: &'a [u8]) -> Result<Cursor<'a>> {
+        if blob.len() > MAX_CLR_SIG_BYTES {
+            return Err(SigError::BlobCeiling { len: blob.len() });
+        }
+        Ok(Cursor::new(blob))
+    }
+
+    fn finish<T>(self, value: T) -> Decoded<T> {
         Decoded {
             value,
             trailing: self.blob.len() - self.at,
+            non_canonical: self.non_canonical,
         }
+    }
+
+    fn note(&mut self, at: usize, kind: NonCanonicalKind) {
+        self.non_canonical.push(NonCanonical { at, kind });
+    }
+
+    /// An element type (or `SENTINEL`): a compressed integer, as the host
+    /// reader reads it, noted when it took more than the one byte ECMA-335
+    /// gives it.
+    fn element_type(&mut self) -> Result<(u32, usize)> {
+        let at = self.at;
+        let (code, width) = self.compressed_with_width()?;
+        if width > 1 {
+            self.note(
+                at,
+                NonCanonicalKind::WideElementType {
+                    code,
+                    width: width as u8,
+                },
+            );
+        }
+        Ok((code, at))
     }
 
     fn byte(&mut self) -> Result<u8> {
@@ -741,8 +857,7 @@ impl<'a> Cursor<'a> {
 
     /// A type, its element type read here.
     fn ty(&mut self) -> Result<SigType> {
-        let at = self.at;
-        let code = self.compressed()?;
+        let (code, at) = self.element_type()?;
         self.ty_after(code, at)
     }
 
@@ -799,13 +914,34 @@ impl<'a> Cursor<'a> {
             }
             e::ARRAY => {
                 let element = self.ty()?;
+                let rank_at = self.at;
                 let rank = self.compressed()?;
+                if rank == 0 {
+                    self.note(rank_at, NonCanonicalKind::ArrayRankZero);
+                }
+                let sizes_at = self.at;
                 let (count, reserve) = self.count("array sizes")?;
+                if count > rank {
+                    self.note(
+                        sizes_at,
+                        NonCanonicalKind::ArraySizesPastRank { rank, sizes: count },
+                    );
+                }
                 let mut sizes = Vec::with_capacity(reserve);
                 for _ in 0..count {
                     sizes.push(self.compressed()?);
                 }
+                let bounds_at = self.at;
                 let (count, reserve) = self.count("array lower bounds")?;
+                if count > rank {
+                    self.note(
+                        bounds_at,
+                        NonCanonicalKind::ArrayBoundsPastRank {
+                            rank,
+                            bounds: count,
+                        },
+                    );
+                }
                 let mut lower_bounds = Vec::with_capacity(reserve);
                 for _ in 0..count {
                     lower_bounds.push(self.signed()?);
@@ -849,8 +985,7 @@ impl<'a> Cursor<'a> {
         // a second `SENTINEL` is an element type like any other: refused.
         let mut index = 0u32;
         while index < count {
-            let at = self.at;
-            let code = self.compressed()?;
+            let (code, at) = self.element_type()?;
             if code == element::SENTINEL {
                 required_params = index;
                 break;
@@ -1154,8 +1289,121 @@ mod tests {
         );
         assert_eq!(ty(&[0x80]), Err(SigError::Truncated { at: 1 }));
         assert_eq!(ty(&[]), Err(SigError::Truncated { at: 0 }));
-        // The element type is a compressed integer too: 0x80 0x08 is I4.
+        // The element type is read as a compressed integer too, as the host
+        // reader reads it: 0x80 0x08 is I4 (and marked; see below).
         assert_eq!(ty(&[0x80, 0x08]), Ok(i4()));
+    }
+
+    /// II.23.1.16 gives an element type one byte; the host reader takes a
+    /// compressed integer. rdex reads what the host reads and marks where.
+    #[test]
+    fn a_wide_element_type_is_read_as_the_host_reads_it_and_marked() {
+        let wide = |code, width| NonCanonicalKind::WideElementType { code, width };
+        let decoded = decode_type_spec_signature(&[0x80, 0x08]).expect("decodes");
+        assert_eq!(decoded.value, i4());
+        assert_eq!(
+            decoded.non_canonical,
+            vec![NonCanonical {
+                at: 0,
+                kind: wide(0x08, 2)
+            }]
+        );
+        assert!(!decoded.is_canonical());
+        let decoded = decode_type_spec_signature(&[0x0F, 0xC0, 0, 0, 0x08]).expect("decodes");
+        assert_eq!(decoded.value, SigType::Pointer(Box::new(i4())));
+        assert_eq!(
+            decoded.non_canonical,
+            vec![NonCanonical {
+                at: 1,
+                kind: wide(0x08, 4)
+            }]
+        );
+        // A sentinel written in two bytes is still the sentinel, and marked.
+        let decoded =
+            decode_method_signature(&[0x05, 0x02, 0x01, 0x08, 0x80, 0x41, 0x0E]).expect("decodes");
+        assert_eq!(decoded.value.required_params, 1);
+        assert_eq!(
+            decoded.non_canonical,
+            vec![NonCanonical {
+                at: 4,
+                kind: wide(element::SENTINEL, 2)
+            }]
+        );
+        // One byte each: canonical. A number written wide is not an element
+        // type, and II.23.2 makes it a compressed integer: not marked.
+        assert!(
+            decode_type_spec_signature(&[0x0F, 0x08])
+                .expect("decodes")
+                .is_canonical()
+        );
+        assert!(
+            decode_type_spec_signature(&[0x13, 0x80, 0x7F])
+                .expect("decodes")
+                .is_canonical()
+        );
+    }
+
+    /// II.23.2.13: rank 1 or more, at most one size and one lower bound per
+    /// dimension. Read, and marked.
+    #[test]
+    fn an_array_shape_past_the_standard_is_read_and_marked() {
+        let marks = |blob: &[u8]| {
+            let decoded = decode_type_spec_signature(blob).expect("decodes");
+            decoded
+                .non_canonical
+                .iter()
+                .map(|n| (n.at, n.kind))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            marks(&[0x14, 0x08, 0x00, 0x00, 0x00]),
+            vec![(2, NonCanonicalKind::ArrayRankZero)]
+        );
+        assert_eq!(
+            marks(&[0x14, 0x08, 0x01, 0x02, 0x03, 0x04, 0x00]),
+            vec![(
+                3,
+                NonCanonicalKind::ArraySizesPastRank { rank: 1, sizes: 2 }
+            )]
+        );
+        assert_eq!(
+            marks(&[0x14, 0x08, 0x01, 0x00, 0x02, 0x00, 0x00]),
+            vec![(
+                4,
+                NonCanonicalKind::ArrayBoundsPastRank { rank: 1, bounds: 2 }
+            )]
+        );
+        assert_eq!(
+            marks(&[0x14, 0x08, 0x02, 0x02, 0x03, 0x04, 0x02, 0x00, 0x00]),
+            vec![]
+        );
+    }
+
+    /// A blob of `MAX_CLR_SIG_BYTES` is read; one byte more is refused
+    /// before a byte of it is.
+    #[test]
+    fn the_blob_ceiling_reads_its_last_byte_and_refuses_the_next() {
+        let mut blob = vec![0x08];
+        blob.resize(MAX_CLR_SIG_BYTES, 0);
+        let decoded = decode_type_spec_signature(&blob).expect("at the ceiling");
+        assert_eq!(decoded.trailing, MAX_CLR_SIG_BYTES - 1);
+        blob.push(0);
+        let error = decode_type_spec_signature(&blob).expect_err("one byte past");
+        assert_eq!(
+            error,
+            SigError::BlobCeiling {
+                len: MAX_CLR_SIG_BYTES + 1
+            }
+        );
+        assert_eq!(error.code(), diagnostics::CLR_SIGNATURE_CEILING);
+        assert!(error.to_string().contains("MAX_CLR_SIG_BYTES"));
+        for decode in [
+            |b: &[u8]| decode_method_signature(b).map(|_| ()),
+            |b: &[u8]| decode_field_signature(b).map(|_| ()),
+            |b: &[u8]| decode_member_ref_signature(b).map(|_| ()),
+        ] {
+            assert!(matches!(decode(&blob), Err(SigError::BlobCeiling { .. })));
+        }
     }
 
     #[test]

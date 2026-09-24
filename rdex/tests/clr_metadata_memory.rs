@@ -75,6 +75,15 @@ fn peak_of<T>(f: impl FnOnce() -> T) -> (T, usize) {
     (out, PEAK.load(Ordering::Relaxed) - start)
 }
 
+/// The counters are process-wide: one measurement at a time.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Rows per measurement: below 2^16, so every simple index stays two
 /// bytes and the rows below are laid out by hand.
 const ROWS: u32 = 60_000;
@@ -125,6 +134,7 @@ fn root(tables: &[(u8, u32)], before: Vec<u8>, row: &[u8], rows: u32, after: Vec
 
 #[test]
 fn a_walked_row_holds_a_bounded_number_of_bytes() {
+    let _serial = serial();
     use table as t;
     let n = ROWS;
     let cases: Vec<(&str, Vec<u8>)> = vec![
@@ -267,5 +277,102 @@ fn a_walked_row_holds_a_bounded_number_of_bytes() {
         worst.0,
         rdex::limits::MAX_CLR_TOTAL_ROWS,
         at_ceiling >> 20
+    );
+}
+
+// ---------------------------------------------------------------------------
+// One signature's tree (task R9 slice T1, fix round 1: review I2)
+// ---------------------------------------------------------------------------
+
+use rdex::clr_metadata::sig::{SigError, decode_method_signature};
+use rdex::limits::{MAX_CLR_SIG_BYTES, MAX_CLR_SIG_PARAMS};
+
+/// What the dearest signature at `MAX_CLR_SIG_BYTES` holds at the decode's
+/// peak, measured 2026-09-24 on this host. The one place this number is
+/// written; `MAX_CLR_SIG_BYTES`'s doc quotes this test.
+const DEAREST_SIGNATURE_BYTES: usize = 4_063_718;
+
+/// The cap: the measurement plus about a third, as for a row above.
+const SIGNATURE_BYTES_CAP: usize = DEAREST_SIGNATURE_BYTES + DEAREST_SIGNATURE_BYTES / 3;
+
+fn compressed(value: u32) -> Vec<u8> {
+    match value {
+        0..=0x7F => vec![value as u8],
+        0x80..=0x3FFF => vec![0x80 | (value >> 8) as u8, value as u8],
+        _ => (0xC000_0000 | value).to_be_bytes().to_vec(),
+    }
+}
+
+/// A method signature of 1,024 parameters, each a `GENERICINST` of `I4`
+/// with `args` `I4` arguments, and each of those `nest`ed once more when
+/// `inner` is given: `GENERICINST I4 inner I4…`.
+fn wide_method(args: u32, inner: Option<u32>) -> Vec<u8> {
+    let mut blob = vec![0x00];
+    blob.extend(compressed(MAX_CLR_SIG_PARAMS));
+    blob.push(0x01);
+    let argument: Vec<u8> = match inner {
+        None => vec![0x08],
+        Some(n) => {
+            let mut a = vec![0x15, 0x08];
+            a.extend(compressed(n));
+            a.extend(std::iter::repeat_n(0x08, n as usize));
+            a
+        }
+    };
+    let mut param = vec![0x15, 0x08];
+    param.extend(compressed(args));
+    for _ in 0..args {
+        param.extend_from_slice(&argument);
+    }
+    for _ in 0..MAX_CLR_SIG_PARAMS {
+        blob.extend_from_slice(&param);
+    }
+    blob
+}
+
+/// The review's blob: 1,024 parameters, each a `GENERICINST` of 1,024
+/// `GENERICINST`s of 64 arguments — about 71 MB of blob and 67 million tree
+/// nodes, over 4 GB had it been decoded. It is refused by its length before
+/// a byte is read, and the refusal allocates nothing.
+#[test]
+fn a_signature_past_the_byte_ceiling_is_refused_before_anything_is_allocated() {
+    let _serial = serial();
+    let blob = wide_method(MAX_CLR_SIG_PARAMS, Some(64));
+    assert!(blob.len() > 70_000_000, "{} bytes", blob.len());
+    let (result, peak) = peak_of(|| decode_method_signature(&blob));
+    assert_eq!(
+        result.map(|_| ()),
+        Err(SigError::BlobCeiling { len: blob.len() })
+    );
+    assert_eq!(peak, 0, "the refusal allocated {peak} bytes");
+}
+
+/// The dearest tree a signature at the ceiling can hold — every byte a node,
+/// 1,024 parameters of 60 arguments each, 64,516 bytes — decodes, and what
+/// it holds at the peak is under the cap.
+#[test]
+fn the_dearest_signature_under_the_byte_ceiling_holds_a_bounded_tree() {
+    let _serial = serial();
+    let blob = wide_method(60, None);
+    assert!(blob.len() <= MAX_CLR_SIG_BYTES, "{} bytes", blob.len());
+    assert!(
+        blob.len() + 1024 > MAX_CLR_SIG_BYTES,
+        "{} bytes",
+        blob.len()
+    );
+    let (result, peak) = peak_of(|| decode_method_signature(&blob).map(drop));
+    result.expect("decodes");
+    eprintln!(
+        "a {}-byte signature of 63,489 tree nodes holds {peak} bytes at the decode's peak ({} a blob byte)",
+        blob.len(),
+        peak / blob.len()
+    );
+    assert!(
+        peak <= SIGNATURE_BYTES_CAP,
+        "{peak} bytes at the decode's peak, above the cap of {SIGNATURE_BYTES_CAP}"
+    );
+    assert!(
+        peak.abs_diff(DEAREST_SIGNATURE_BYTES) * 10 <= DEAREST_SIGNATURE_BYTES,
+        "the dearest signature measures {peak} bytes and DEAREST_SIGNATURE_BYTES says {DEAREST_SIGNATURE_BYTES}: re-take it, or say why a node grew"
     );
 }
