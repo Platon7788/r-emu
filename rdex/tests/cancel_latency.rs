@@ -331,6 +331,7 @@ struct Asks {
 
 /// One recorded run of `door`: its asks and its duration.
 fn recorded_run(door: &Door) -> (Asks, Duration) {
+    reaper_idle();
     let asks = Arc::new(Mutex::new(Asks {
         start: Instant::now(),
         last: Duration::ZERO,
@@ -419,6 +420,7 @@ fn stops_within_the_bound(door: &Door) {
     let mut after_completion = 0usize;
     for point in 1..=POINTS {
         let at = total * point / (POINTS + 1);
+        reaper_idle();
         let started = Instant::now();
         let timed: CancelProbe = Arc::new(move || started.elapsed() >= at);
         let answer = (door.with)(Some(timed));
@@ -477,6 +479,10 @@ fn stops_within_the_bound(door: &Door) {
             String::new()
         }
     );
+    eprintln!(
+        "  (longest wait for the reaper so far: {:.1} ms)",
+        LONGEST_REAPER_WAIT.load(Ordering::Relaxed) as f64 / 1e3
+    );
 }
 
 /// The feature shape this binary was built in, for the `LATENCY` lines.
@@ -485,6 +491,27 @@ const SHAPE: &str = if cfg!(feature = "parallel") {
 } else {
     "no parallel"
 };
+
+/// The longest wait for the reaper so far, in microseconds, for the report.
+static LONGEST_REAPER_WAIT: AtomicUsize = AtomicUsize::new(0);
+
+/// Wait until the reaper has freed every batch handed to it: a free in
+/// flight shares the heap with the run about to be timed. The test cancels
+/// Chromium-sized builds back to back, which no caller does; measured
+/// without this wait, the frees of the cancel before stretched the next
+/// run's gaps to 140–290 ms.
+fn reaper_idle() {
+    let start = Instant::now();
+    while rdex::cancel::reaper_backlog() > 0 {
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "the reaper has not drained in a minute"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let waited = usize::try_from(start.elapsed().as_micros()).unwrap_or(usize::MAX);
+    LONGEST_REAPER_WAIT.fetch_max(waited, Ordering::Relaxed);
+}
 
 /// One latency test at a time: each is a timing.
 fn serial() -> std::sync::MutexGuard<'static, ()> {
@@ -600,6 +627,10 @@ fn image_paths() -> Option<Vec<PathBuf>> {
 fn inputs() -> &'static [Input] {
     static INPUTS: OnceLock<Vec<Input>> = OnceLock::new();
     INPUTS.get_or_init(|| {
+        // The dump first, before this process reads the inputs: the dump
+        // captures what the process holds, and written after the inputs'
+        // copies it was 1.2 GB instead of 0.4 GB (fix round 1).
+        let _ = full_dump();
         let Some(native) = image_paths() else {
             return Vec::new();
         };

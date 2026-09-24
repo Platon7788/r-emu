@@ -438,6 +438,7 @@ fn reap(buried: Buried) {
             .spawn(move || {
                 for batch in receiver {
                     drop(batch);
+                    BACKLOG.fetch_sub(1, Ordering::Release);
                 }
             })
             .ok()
@@ -445,12 +446,27 @@ fn reap(buried: Buried) {
     });
     match reaper {
         Some(sender) => {
+            BACKLOG.fetch_add(1, Ordering::AcqRel);
             if let Err(returned) = sender.send(buried) {
+                BACKLOG.fetch_sub(1, Ordering::Release);
                 drop(returned.0);
             }
         }
         None => drop(buried),
     }
+}
+
+/// Batches handed to the reaper and not yet freed.
+static BACKLOG: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// How many cancelled calls' batches the reaper has not freed yet. For the
+/// latency tests, which wait for zero before they time a run: a free in
+/// flight shares the process heap with the run being timed, and back-to-back
+/// cancels of Chromium-sized builds are the test's pattern, not a caller's
+/// (fix round 1). Not part of the supported surface.
+#[doc(hidden)]
+pub fn reaper_backlog() -> usize {
+    BACKLOG.load(Ordering::Acquire)
 }
 
 /// A collection a build holds, buried by its checkpoint if the call is
