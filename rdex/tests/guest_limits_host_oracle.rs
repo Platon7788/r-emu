@@ -571,7 +571,12 @@ mod emulator {
         );
         let target = read_u64(&executor, out);
         let source_alive = call(&mut executor, "GetHandleInformation", &[refill, flags]);
-        let target_live = call(&mut executor, "GetHandleInformation", &[target, flags]);
+        // A failed duplicate wrote nothing: there is no target to ask about.
+        let target_live = if target == 0 {
+            0
+        } else {
+            call(&mut executor, "GetHandleInformation", &[target, flags])
+        };
 
         format!(
             "O-H before={before} successes={successes} error={error} full_count={full} open_null={} open_error={open_error} dup_ret={duplicated} dup_error={duplicate_error} dup_out_null={} create_null={} create_error={unnamed_error} named_null={} named_error={named_error} close={closed} refill_null={} over_null={} over_error={over_error} dupclose_ret={closing} dupclose_error={closing_error} dupclose_source_alive={source_alive} dupclose_same_value={} dupclose_target_live={target_live}",
@@ -1162,9 +1167,21 @@ fn o_h_the_handle_table_limit_is_the_hosts() {
     // The declared divergence: the host hands the closed source's value to
     // the duplicate; this table never reuses a value, so the source reads
     // closed and the duplicate is a new, live value.
-    assert_eq!(number_of(&emulated, "dupclose_source_alive"), 0);
-    assert_eq!(number_of(&emulated, "dupclose_same_value"), 0);
-    assert_eq!(number_of(&emulated, "dupclose_target_live"), 1);
+    assert_eq!(
+        number_of(&emulated, "dupclose_source_alive"),
+        0,
+        "DuplicateHandle(DUPLICATE_CLOSE_SOURCE) left its source open: {emulated}"
+    );
+    assert_eq!(
+        number_of(&emulated, "dupclose_same_value"),
+        0,
+        "the duplicate reused the closed source's value, which this table never does: {emulated}"
+    );
+    assert_eq!(
+        number_of(&emulated, "dupclose_target_live"),
+        1,
+        "DuplicateHandle(DUPLICATE_CLOSE_SOURCE) on a full table made no live duplicate, where the host's succeeds by closing the source first: {emulated}"
+    );
 
     if host_leg_skips() {
         return;
