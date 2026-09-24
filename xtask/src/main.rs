@@ -1102,12 +1102,27 @@ fn run_api_step(workspace: &Path, cargo: &str, step: &Step) -> Result<String, St
 /// `FACTS_VERSION`, read by `rdex/tests/facts_test.rs`.
 const FACTS_RECORD_FILE: &str = "rdex/facts.recorded";
 
-/// The refs whose copy of [`FACTS_RECORD_FILE`] the working tree must
-/// extend. `origin/main` is what was pushed; `main` is what VectRE's path
-/// dependency reads (`../remu64` is a checkout, and this project's `main` is
-/// often ahead of its remote), so a branch that edits a block already merged
-/// is red before it is merged, not after.
-const FACTS_PUBLISHED_REFS: &[&str] = &["origin/main", "main"];
+/// The ref a **green** `cargo xtask gate` on `main` moves to the commit it
+/// gated (R11 fix round 4): what the gate announced as `main`, and so what
+/// VectRE's path dependency may have read and pinned. It moves by success,
+/// not by movement — a fast-forward, a probe and a reset leave it alone —
+/// and only forward ([`advance_facts_marker`]). The deliberate override is
+/// `git update-ref refs/facts/published <commit>` (docs/VECTRE-HANDOFF.md
+/// section 6).
+const FACTS_MARKER_REF: &str = "refs/facts/published";
+
+/// The refs whose copy of [`FACTS_RECORD_FILE`], at the merge base with
+/// `HEAD`, the working tree must extend: `origin/main` is what was pushed,
+/// and [`FACTS_MARKER_REF`] is what the last green gate on `main`
+/// published. A block on local `main` past the marker is not yet final.
+const FACTS_GUARD_REFS: &[&str] = &["origin/main", FACTS_MARKER_REF];
+
+/// The refs the pre-flight requires one of ([`HostFacts::published_ref`]):
+/// a clone with neither has no `main` a gate could ever publish from and
+/// nothing pushed to compare with. A missing [`FACTS_MARKER_REF`] alone is
+/// not a refusal: before the first green gate on `main` nothing was
+/// published through it.
+const FACTS_CLONE_REFS: &[&str] = &["origin/main", "main"];
 
 /// Whether `tree` extends `published`: every byte of the published record,
 /// in order, then anything. Line endings are compared as LF, so a checkout
@@ -1154,22 +1169,30 @@ fn facts_record_extends(published: &str, tree: &str, reference: &str) -> Result<
 }
 
 /// [`facts_record_extends`] against the record this branch **inherited**
-/// from each of [`FACTS_PUBLISHED_REFS`]: the file at `merge-base HEAD
-/// <ref>`, not at the ref's tip (fix round 2). The tip is wrong twice: a
-/// branch cut before a record reached `main` inherited none and would be
-/// told to restore blocks it never saw, and a branch behind `main` would be
-/// held to blocks appended after it forked. The merge base is what the
-/// branch was given, so a block it changed is a block it had; on `main`
-/// itself the merge base is `HEAD`, so the rule there is unchanged.
+/// from each of [`FACTS_GUARD_REFS`]: the file at `merge-base HEAD <ref>`,
+/// not at the ref's tip (fix round 2). The tip is wrong twice: a branch cut
+/// before a record was published inherited none and would be told to
+/// restore blocks it never saw, and a branch behind the ref would be held
+/// to blocks appended after it forked. The merge base is what the branch
+/// was given, so a block it changed is a block it had.
+///
+/// Why a marker and not `main` (fix round 4). On `main` the merge base with
+/// `main` is `HEAD`, so a `main` leg sees only uncommitted edits; and
+/// `main`'s reflog confuses "main pointed here for a moment" with
+/// "published": the merge cycle fast-forwards `main` to a task, resets it
+/// after a red probe, and fast-forwards again to a fix on top, so a copy
+/// that was never published is back in `HEAD`'s history. What was
+/// published is what a green gate on `main` announced, and that is
+/// [`FACTS_MARKER_REF`]: an edit committed on `main` after it is red,
+/// naming the marker; a rewrite before it is green.
 ///
 /// Each ref ends one of three ways, each named in the printed line: the
-/// ref is absent; the ref exists and the merge base holds no record (a
-/// pass: nothing was published to this branch, so there is nothing to
-/// edit); the record there is extended. When **neither** ref exists the
-/// step is red: that clone has nothing to compare with, and a guard that
-/// passes a clone where it measured nothing is the kind of green this gate
-/// is built not to print (`git fetch origin main`, or create `main`, and
-/// re-run).
+/// ref is absent (a missing marker is not a refusal: no green gate on
+/// `main` has published anything yet); the ref exists and the merge base
+/// holds no record (a pass: nothing was published to this branch, so there
+/// is nothing to edit); the record there is extended. When neither
+/// `origin/main` nor `main` exists the step is red, the same refusal the
+/// pre-flight makes at `[1/6]`: that clone has nothing to compare with.
 fn check_facts_record(workspace: &Path) -> Result<String, String> {
     let git = |args: &[&str]| {
         Command::new("git")
@@ -1179,10 +1202,14 @@ fn check_facts_record(workspace: &Path) -> Result<String, String> {
             .output()
             .map_err(|error| format!("git could not be run: {error}"))
     };
+    if !published_ref_present(workspace) {
+        return Err(format!(
+            "{FACTS_RECORD_FILE}: neither origin/main nor main exists in this clone, so there is no published record to hold it to and nothing was measured. Fetch or create main (`git fetch origin main:main`) and re-run."
+        ));
+    }
     let tree = std::fs::read_to_string(workspace.join(FACTS_RECORD_FILE)).unwrap_or_default();
     let mut compared = Vec::new();
-    let mut present = 0;
-    for reference in FACTS_PUBLISHED_REFS {
+    for reference in FACTS_GUARD_REFS {
         let resolved = git(&[
             "rev-parse",
             "--verify",
@@ -1193,7 +1220,6 @@ fn check_facts_record(workspace: &Path) -> Result<String, String> {
             compared.push(format!("{reference}: ref absent"));
             continue;
         }
-        present += 1;
         let base = git(&["merge-base", "HEAD", reference])?;
         if !base.status.success() {
             // Exit 1 with nothing on stderr is git's "no common ancestor".
@@ -1220,49 +1246,37 @@ fn check_facts_record(workspace: &Path) -> Result<String, String> {
                 String::from_utf8_lossy(&shown.stderr).trim()
             ));
         }
-        let at = format!("{reference} (the merge base {short})");
+        let at = if *reference == FACTS_MARKER_REF {
+            format!(
+                "{reference} (the merge base {short}; the marker a green gate on main moves to what it published)"
+            )
+        } else {
+            format!("{reference} (the merge base {short})")
+        };
         facts_record_extends(&String::from_utf8_lossy(&shown.stdout), &tree, &at)?;
         compared.push(format!("{reference}: extended (merge base {short})"));
     }
-    if present == 0 {
-        return Err(format!(
-            "{FACTS_RECORD_FILE}: neither origin/main nor main exists in this clone, so there is no published record to hold it to and nothing was measured. Fetch or create main (`git fetch origin main:main`) and re-run."
-        ));
-    }
-    let held = copies_the_published_refs_held(workspace)?;
-    for (label, text) in &held {
-        facts_record_extends(text, &tree, label)?;
-    }
-    compared.push(format!(
-        "{} distinct cop{} held by main or origin/main (reflog) extended",
-        held.len(),
-        if held.len() == 1 { "y" } else { "ies" }
-    ));
     Ok(format!("{FACTS_RECORD_FILE}: {}", compared.join(", ")))
 }
 
-/// Every distinct copy of [`FACTS_RECORD_FILE`] that `main` or
-/// `origin/main` has **held** — their reflogs — at a commit that is an
-/// ancestor of `HEAD` (R11 fix round 3).
+/// What a green `cargo xtask gate` does last (R11 fix round 4): move
+/// [`FACTS_MARKER_REF`] to the commit it gated, **forward only**, and only
+/// when that commit is what `main` is. Called from exactly one place, the
+/// arm of `run_gate` that has just proved every step passed and the tree
+/// unchanged across the run; a red gate, or one whose tree moved, never
+/// reaches it.
 ///
-/// Why the reflog. On `main` the merge base with `main` is `HEAD`, so the
-/// merge-base leg sees only an uncommitted edit, and `origin/main` has no
-/// record until the owner pushes: an edit **committed** on local `main`,
-/// where VectRE's path dependency reads, passed both. A walk of every
-/// commit since `origin/main` that touched the file would catch it, and
-/// would also red a task whose fix rounds rewrote its own record before
-/// it reached `main` — this project merges by fast-forward, so those
-/// commits land on `main`'s history although `main` never held them, and
-/// the walk would red `main` itself until the next push (measured on R11's
-/// own branch: two of its three record commits edit version 1). What was
-/// published is what `main` pointed at, and that is exactly the reflog.
-///
-/// Limits, stated: a reflog is local and expires (`gc.reflogExpire`, 90
-/// days by default), so a fresh clone has only the tips, which the
-/// merge-base legs already cover; and a copy whose commit is no longer an
-/// ancestor of `HEAD` (a rewrite of `main`'s own history) is not compared,
-/// the same blind spot a commit walk has.
-fn copies_the_published_refs_held(workspace: &Path) -> Result<Vec<(String, String)>, String> {
+/// `head_at_start` is `HEAD` as the gate read it before the first step.
+/// The marker is left where it is, with the reason as the returned line,
+/// when: `HEAD` is not `refs/heads/main` (a task branch's green gate
+/// publishes nothing); `HEAD` is not the commit read at the start; a
+/// tracked file differs from `HEAD` (the gate measured the working tree,
+/// so it did not measure that commit); or the marker is not an ancestor of
+/// `HEAD` (`main` was rewritten behind it: moving it back or sideways is
+/// the deliberate `git update-ref refs/facts/published <commit>`, never
+/// the gate's). `Err` only when git itself fails: a green run whose
+/// publication was not recorded must not look like one that was.
+fn advance_facts_marker(workspace: &Path, head_at_start: Option<&str>) -> Result<String, String> {
     let git = |args: &[&str]| {
         Command::new("git")
             .arg("-C")
@@ -1271,99 +1285,104 @@ fn copies_the_published_refs_held(workspace: &Path) -> Result<Vec<(String, Strin
             .output()
             .map_err(|error| format!("git could not be run: {error}"))
     };
-    let ancestors = git(&["rev-list", "HEAD"])?;
-    if !ancestors.status.success() {
-        return Err(format!(
-            "git rev-list HEAD failed: {}",
-            String::from_utf8_lossy(&ancestors.stderr).trim()
+    let text =
+        |output: &std::process::Output| String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let not_moved = |why: String| Ok(format!("{FACTS_MARKER_REF}: not moved, {why}"));
+
+    let branch = git(&["symbolic-ref", "-q", "HEAD"])?;
+    let branch = if branch.status.success() {
+        text(&branch)
+    } else {
+        "a detached HEAD".to_string()
+    };
+    if branch != "refs/heads/main" {
+        return not_moved(format!(
+            "HEAD is {branch}, not refs/heads/main: only a green gate on main publishes"
         ));
     }
-    let ancestors: std::collections::HashSet<String> = String::from_utf8_lossy(&ancestors.stdout)
-        .lines()
-        .map(str::to_string)
-        .collect();
-    let mut seen_commits = std::collections::HashSet::new();
-    let mut held: Vec<(&str, String)> = Vec::new();
-    for (name, refname) in [
-        ("main", "refs/heads/main"),
-        ("origin/main", "refs/remotes/origin/main"),
-    ] {
-        // No reflog (a fresh clone, logging off) is not an error: the tips
-        // are the merge-base legs' to compare.
-        let log = git(&["reflog", "show", "--format=%H", refname])?;
-        if !log.status.success() {
-            continue;
-        }
-        for commit in String::from_utf8_lossy(&log.stdout).lines() {
-            if ancestors.contains(commit) && seen_commits.insert(commit.to_string()) {
-                held.push((name, commit.to_string()));
-            }
-        }
-    }
-    // One `cat-file --batch-check` for every commit rather than a
-    // `rev-parse` each: this project's `main` reflog holds ~300 entries, and
-    // one process per entry measured 12 s on Windows (2026-09-24).
-    let mut child = Command::new("git")
-        .arg("-C")
-        .arg(workspace)
-        .args(["cat-file", "--batch-check=%(objectname) %(objecttype)"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| format!("git could not be run: {error}"))?;
-    let specs: String = held
-        .iter()
-        .map(|(_, commit)| format!("{commit}:{FACTS_RECORD_FILE}\n"))
-        .collect();
-    let mut stdin = child.stdin.take().expect("stdin is piped");
-    let writer = thread::spawn(move || stdin.write_all(specs.as_bytes()));
-    let output = child
-        .wait_with_output()
-        .map_err(|error| format!("git cat-file --batch-check: {error}"))?;
-    writer
-        .join()
-        .expect("the writer thread does not panic")
-        .map_err(|error| format!("git cat-file --batch-check: {error}"))?;
-    if !output.status.success() {
+    let head = git(&["rev-parse", "--verify", "HEAD^{commit}"])?;
+    if !head.status.success() {
         return Err(format!(
-            "git cat-file --batch-check failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
+            "git rev-parse HEAD failed: {}",
+            String::from_utf8_lossy(&head.stderr).trim()
         ));
     }
-    let answers = String::from_utf8_lossy(&output.stdout).into_owned();
-    let answers: Vec<&str> = answers.lines().collect();
-    if answers.len() != held.len() {
-        return Err(format!(
-            "git cat-file --batch-check answered {} of {} lookups of {FACTS_RECORD_FILE}",
-            answers.len(),
-            held.len()
-        ));
-    }
-    let mut seen_blobs = std::collections::HashSet::new();
-    let mut copies = Vec::new();
-    for ((name, commit), answer) in held.iter().zip(answers) {
-        // `<oid> blob`, or `<spec> missing` where the commit has no record.
-        let Some(blob) = answer.strip_suffix(" blob") else {
-            continue;
-        };
-        if !seen_blobs.insert(blob.to_string()) {
-            continue;
-        }
-        let shown = git(&["cat-file", "blob", blob])?;
-        if !shown.status.success() {
-            return Err(format!(
-                "git cat-file blob {blob} ({commit}:{FACTS_RECORD_FILE}) failed: {}",
-                String::from_utf8_lossy(&shown.stderr).trim()
+    let head = text(&head);
+    match head_at_start {
+        Some(start) if start == head => {}
+        Some(start) => {
+            return not_moved(format!(
+                "HEAD moved during the run ({start} at the start, {head} now), so the commit now on main is not the one gated"
             ));
         }
-        let short = &commit[..commit.len().min(SEMVER_BASELINE_ABBREV)];
-        copies.push((
-            format!("{name}@{short} (a commit {name} held, per its reflog)"),
-            String::from_utf8_lossy(&shown.stdout).into_owned(),
+        None => {
+            return not_moved(
+                "HEAD could not be read before the first step, so which commit was gated is unknown".to_string(),
+            );
+        }
+    }
+    let dirty = git(&["status", "--porcelain", "--untracked-files=no"])?;
+    if !dirty.status.success() {
+        return Err(format!(
+            "git status failed: {}",
+            String::from_utf8_lossy(&dirty.stderr).trim()
         ));
     }
-    Ok(copies)
+    if !text(&dirty).is_empty() {
+        return not_moved(format!(
+            "tracked files differ from {head}: the gate measured the working tree, not that commit. Commit, re-run the gate"
+        ));
+    }
+    let marker = git(&[
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        &format!("{FACTS_MARKER_REF}^{{commit}}"),
+    ])?;
+    let old = if marker.status.success() {
+        let old = text(&marker);
+        if old == head {
+            return Ok(format!("{FACTS_MARKER_REF}: already at {head}"));
+        }
+        let forward = git(&["merge-base", "--is-ancestor", &old, &head])?;
+        match forward.status.code() {
+            Some(0) => {}
+            Some(1) => {
+                return not_moved(format!(
+                    "it is at {old}, which is not an ancestor of {head}: it only moves forward. If main was rewritten on purpose, move it deliberately: `git update-ref {FACTS_MARKER_REF} <commit>`"
+                ));
+            }
+            _ => {
+                return Err(format!(
+                    "git merge-base --is-ancestor {old} {head} failed: {}",
+                    String::from_utf8_lossy(&forward.stderr).trim()
+                ));
+            }
+        }
+        old
+    } else {
+        // All zeros as the old value: update only if the ref does not exist.
+        "0".repeat(head.len())
+    };
+    let updated = git(&[
+        "update-ref",
+        "-m",
+        "xtask gate: green on main",
+        FACTS_MARKER_REF,
+        &head,
+        &old,
+    ])?;
+    if !updated.status.success() {
+        return Err(format!(
+            "git update-ref {FACTS_MARKER_REF} {head} failed: {}",
+            String::from_utf8_lossy(&updated.stderr).trim()
+        ));
+    }
+    Ok(if old.bytes().all(|b| b == b'0') {
+        format!("{FACTS_MARKER_REF}: created at {head} (published by this green gate on main)")
+    } else {
+        format!("{FACTS_MARKER_REF}: moved {old} -> {head} (published by this green gate on main)")
+    })
 }
 
 /// How `coverage` invokes the measurement binary.
@@ -2772,9 +2791,10 @@ struct HostFacts {
     symbol_roots: Vec<String>,
     /// `origin/main` or `main` resolves in this clone (R11 fix round 3). The
     /// `api` step holds `rdex/facts.recorded` to the copy the branch
-    /// inherited from them and to every copy `main` held; with neither there
-    /// is nothing to compare with, and a guard that measured nothing must be
-    /// a refusal here, not a pass or a red at step 6.
+    /// inherited from what was pushed and from what a green gate on `main`
+    /// published; with neither ref there is nothing pushed and no `main` to
+    /// publish from, and a guard that measured nothing must be a refusal
+    /// here, not a pass or a red at step 6.
     published_ref: bool,
 }
 
@@ -3006,10 +3026,10 @@ fn check_gate_pdbs(roots: &[String]) -> StoreCheck {
     check
 }
 
-/// Whether any of [`FACTS_PUBLISHED_REFS`] resolves to a commit in the
+/// Whether any of [`FACTS_CLONE_REFS`] resolves to a commit in the
 /// clone at `workspace` — [`HostFacts::published_ref`].
 fn published_ref_present(workspace: &Path) -> bool {
-    FACTS_PUBLISHED_REFS.iter().any(|reference| {
+    FACTS_CLONE_REFS.iter().any(|reference| {
         Command::new("git")
             .arg("-C")
             .arg(workspace)
@@ -3143,7 +3163,7 @@ fn preflight(facts: HostFacts) -> Result<(), String> {
     }
     if !facts.published_ref {
         missing.push(
-            "  - neither origin/main nor main: the api step holds rdex/facts.recorded (rdex::facts' version history) to the copy this branch inherited from them and to every copy main has held, so without either it would compare with nothing. Fetch or create main (`git fetch origin main:main`); this check does not skip",
+            "  - neither origin/main nor main: the api step holds rdex/facts.recorded (rdex::facts' version history) to the copy this branch inherited from what was pushed and from what a green gate on main published, so without either there is nothing to compare with. Fetch or create main (`git fetch origin main:main`); this check does not skip",
         );
     }
     if missing.is_empty() {
@@ -4757,6 +4777,16 @@ fn run_gate() -> ExitCode {
     // is spelled identically — `every_step_failure_names_the_tree_it_was_about`
     // counts those call sites in the source.
     let before = before_tree.as_ref();
+    // The commit a green run on main publishes (`advance_facts_marker`),
+    // read before the first step so a HEAD that moved mid-run is not it.
+    let head_at_start = Command::new("git")
+        .arg("-C")
+        .arg(&workspace)
+        .args(["rev-parse", "--verify", "HEAD^{commit}"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string());
 
     let cargo = cargo_bin();
 
@@ -4900,6 +4930,21 @@ fn run_gate() -> ExitCode {
     match (before, tree_digest(&workspace)) {
         (Some(was), Ok(now)) if was.same_as(&now) => {
             let (hash, counted) = (was.hash, was.counted());
+            // Every step passed and the tree is the one they ran on: the one
+            // place the facts marker may move (R11 fix round 4).
+            let marker = match advance_facts_marker(&workspace, head_at_start.as_deref()) {
+                Ok(line) => line,
+                Err(why) => {
+                    return fail(
+                        "facts marker",
+                        &format!(
+                            "all {total} steps passed on tree {hash:016x}, but {FACTS_MARKER_REF} could not be moved: {why}. The publication this green run makes was not recorded, so an edit of what main now holds would not be red; fix git and re-run the gate."
+                        ),
+                        1,
+                    );
+                }
+            };
+            eprintln!("{marker}");
             eprintln!(
                 "\ngate: all {total} steps passed in {elapsed:.1}s \
                  (tree {hash:016x}, {counted}, unchanged across the run)"
@@ -5275,11 +5320,24 @@ mod tests {
         }
     }
 
+    /// What `run_gate` does on a green run on `main`, in a scratch repo: move
+    /// the marker to `HEAD` (`advance_facts_marker` with the `HEAD` read at
+    /// the start).
+    fn green_gate(repo: &ScratchRepo) -> String {
+        let head = repo.git(&["rev-parse", "HEAD"]);
+        advance_facts_marker(&repo.path, Some(&head)).expect("git works in the scratch repo")
+    }
+
+    fn marker(repo: &ScratchRepo) -> String {
+        repo.git(&["rev-parse", FACTS_MARKER_REF])
+    }
+
     /// R11 fix round 2: the guard compares with the record the branch
     /// *inherited* (at its merge base with each ref), not with the ref's tip.
     /// Against the tip, a branch cut before R11 merged has no record, and
     /// the step went red telling its author to restore a block they never
-    /// touched.
+    /// touched. Fix round 4: the published ref is the marker a green gate on
+    /// `main` moves.
     #[test]
     fn the_facts_record_is_compared_with_the_copy_the_branch_inherited() {
         let v1 = "version 1 additive 2026-09-24\nbaseline: 1111\n+ a::Alpha\n";
@@ -5287,12 +5345,21 @@ mod tests {
         repo.write("a.txt", "a");
         repo.commit("base");
         repo.git(&["branch", "stale"]);
+        let unmarked = check_facts_record(&repo.path)
+            .expect("no marker yet is not a refusal: nothing was published through it");
+        assert!(
+            unmarked.contains("origin/main: ref absent")
+                && unmarked.contains("refs/facts/published: ref absent"),
+            "{unmarked}"
+        );
         repo.write(FACTS_RECORD_FILE, v1);
         repo.commit("the record");
+        green_gate(&repo);
 
         let on_main = check_facts_record(&repo.path).expect("main's own record extends itself");
         assert!(
-            on_main.contains("origin/main: ref absent") && on_main.contains("main: extended"),
+            on_main.contains("origin/main: ref absent")
+                && on_main.contains("refs/facts/published: extended"),
             "{on_main}"
         );
 
@@ -5300,7 +5367,7 @@ mod tests {
         let stale = check_facts_record(&repo.path)
             .expect("a branch cut before the record existed inherited none, and is not red");
         assert!(
-            stale.contains("main: no record at the merge base"),
+            stale.contains("refs/facts/published: no record at the merge base"),
             "{stale}"
         );
 
@@ -5319,7 +5386,8 @@ mod tests {
         );
         check_facts_record(&repo.path).expect("an appended block is green");
 
-        // A clone with neither ref measures nothing, and says so as a red.
+        // A clone with neither origin/main nor main measures nothing, and
+        // says so as a red, marker or not.
         repo.git(&["branch", "-m", "main", "trunk"]);
         let neither = check_facts_record(&repo.path)
             .expect_err("with neither origin/main nor main there is nothing to compare with");
@@ -5329,56 +5397,234 @@ mod tests {
         );
     }
 
-    /// R11 fix round 3: an edit of a published block **committed on local
-    /// `main`** — where VectRE's path dependency reads — and gated there.
-    /// On `main` the merge base with `main` is `HEAD`, so the merge-base leg
-    /// sees only uncommitted edits, and `origin/main` has no record until the
-    /// owner pushes: both legs are green. What `main` published is in its
-    /// reflog, and the record must extend every copy `main` held.
-    ///
-    /// The second half is the case that decided the reflog rather than a
-    /// walk of every commit since `origin/main`: a task branch whose record
-    /// was rewritten in its own fix rounds, **before** it reached `main`,
-    /// then fast-forwarded into `main` (how this project merges). Its
-    /// intermediate copies were never on `main`, so nobody pinned them, and
-    /// the check must stay green there — a commit walk would red it forever.
+    /// R11 fix round 4: the controller's merge cycle. `main` is
+    /// fast-forwarded to a task, the probe fails, `main` is reset back, the
+    /// task adds a fix commit **on top** of the commit that was reset away,
+    /// and `main` is fast-forwarded again. The reset-away commit is back in
+    /// `HEAD`'s history and its copy of the record was never published (no
+    /// green gate on `main` held it), so the fix that rewrote it is green.
+    /// The fix round 3 design (every copy in `main`'s reflog) was red here,
+    /// and stayed red for the reflog's 90 days. Then the gate is green, the
+    /// marker moves, and an edit committed on `main` after that is red.
     #[test]
-    fn an_edit_committed_on_local_main_is_red_and_a_fix_round_before_the_merge_is_not() {
+    fn the_probe_reset_fix_on_top_cycle_is_green() {
+        let v1 = "version 1 additive 2026-09-24\nbaseline: 1111\n+ a::Alpha\n";
+        let repo = ScratchRepo::new("rdex-facts-probe-cycle");
+        repo.write("a.txt", "a");
+        let base = repo.commit("base");
+        green_gate(&repo);
+        repo.git(&["checkout", "-q", "-b", "task"]);
+        repo.write(FACTS_RECORD_FILE, v1);
+        repo.commit("the task creates the record");
+        repo.git(&["checkout", "-q", "main"]);
+        repo.git(&["merge", "-q", "--ff-only", "task"]);
+        // The probe on main is red: the marker stays, main goes back.
+        repo.git(&["reset", "-q", "--hard", &base]);
+        repo.git(&["checkout", "-q", "task"]);
+        let fixed = v1.replace("a::Alpha", "a::Gamma");
+        repo.write(FACTS_RECORD_FILE, &fixed);
+        repo.commit("the fix round rewrites version 1, on top");
+        repo.git(&["checkout", "-q", "main"]);
+        repo.git(&["merge", "-q", "--ff-only", "task"]);
+        let cycle = check_facts_record(&repo.path).expect(
+            "a record main held only between a fast-forward and a reset was never published",
+        );
+        assert!(
+            cycle.contains("origin/main: ref absent")
+                && cycle.contains(&format!(
+                    "refs/facts/published: no record at the merge base {}",
+                    &base[..SEMVER_BASELINE_ABBREV]
+                )),
+            "{cycle}"
+        );
+
+        // The merge gate is green: what main holds is published.
+        let moved = green_gate(&repo);
+        assert!(moved.contains(&format!("moved {base} -> ")), "{moved}");
+        repo.write(FACTS_RECORD_FILE, &fixed.replace("a::Gamma", "a::Delta"));
+        repo.commit("a later task edits version 1 in place, on main");
+        let red = check_facts_record(&repo.path)
+            .expect_err("an edit of a block a green gate on main published is red");
+        assert!(
+            red.contains("line 3")
+                && red.contains("does not extend its copy on refs/facts/published"),
+            "{red}"
+        );
+    }
+
+    /// R11 fix round 4: an edit committed on `main` **before** a green gate
+    /// published it is not yet final (the docs say so: VectRE pins at or
+    /// behind the marker), so it is green; the same edit after the marker
+    /// moved is red, naming the marker. A history with no common ancestor
+    /// with the marker is named, not an empty `failed:`.
+    #[test]
+    fn an_edit_on_main_past_the_marker_is_not_final_and_one_behind_it_is_red() {
         let v1 = "version 1 additive 2026-09-24\nbaseline: 1111\n+ a::Alpha\n";
         let repo = ScratchRepo::new("rdex-facts-on-main");
         repo.write("a.txt", "a");
         repo.commit("base");
+        green_gate(&repo);
         repo.write(FACTS_RECORD_FILE, v1);
-        repo.commit("publish the record on main");
+        repo.commit("a record on main, not yet gated");
         repo.write(FACTS_RECORD_FILE, &v1.replace("a::Alpha", "a::Gamma"));
-        repo.commit("a later task edits version 1 in place, on main");
+        repo.commit("rewritten before any green gate");
+        check_facts_record(&repo.path).expect("past the marker nothing is final yet");
+        green_gate(&repo);
+        repo.write(FACTS_RECORD_FILE, v1);
+        repo.commit("an edit after the green gate");
         let red = check_facts_record(&repo.path)
-            .expect_err("an edit of a block main already held, committed on main, is red");
-        assert!(red.contains("line 3") && red.contains("reflog"), "{red}");
-        // A history with no common ancestor (an orphan branch here; a
-        // shallow clone in the field) is named, not an empty `failed:`.
+            .expect_err("an edit of what the marker published is red");
+        assert!(
+            red.contains("line 3") && red.contains(FACTS_MARKER_REF),
+            "{red}"
+        );
+
         repo.git(&["checkout", "-q", "--orphan", "lone"]);
         repo.commit("an unrelated root");
         let lone = check_facts_record(&repo.path).expect_err("no merge base, no comparison");
         assert!(
-            lone.contains("no common ancestor with main") && lone.contains("git fetch --unshallow"),
+            lone.contains("no common ancestor with refs/facts/published")
+                && lone.contains("git fetch --unshallow"),
             "{lone}"
         );
+    }
 
-        let repo = ScratchRepo::new("rdex-facts-fix-rounds");
-        repo.write("a.txt", "a");
-        repo.commit("base");
-        repo.git(&["checkout", "-q", "-b", "task"]);
+    /// R11 fix round 4: a branch **behind** the marker is held to the copy
+    /// at its merge base with it — its own `HEAD` — not to blocks the marker
+    /// published after the branch forked; an edit of a block it did inherit
+    /// is still red.
+    #[test]
+    fn a_branch_behind_the_marker_is_held_to_its_merge_base_with_it() {
+        let v1 = "version 1 additive 2026-09-24\nbaseline: 1111\n+ a::Alpha\n";
+        let v2 = format!("{v1}version 2 additive 2026-09-25\nbaseline: 1111\n+ a::Beta\n");
+        let repo = ScratchRepo::new("rdex-facts-behind");
         repo.write(FACTS_RECORD_FILE, v1);
-        repo.commit("the task creates the record");
+        let first = repo.commit("version 1");
+        repo.write(FACTS_RECORD_FILE, &v2);
+        repo.commit("version 2");
+        green_gate(&repo);
+        repo.git(&["checkout", "-q", "-b", "behind", &first]);
+        let behind = check_facts_record(&repo.path)
+            .expect("a branch without version 2 is not told to restore it");
+        assert!(
+            behind.contains(&format!(
+                "refs/facts/published: extended (merge base {})",
+                &first[..SEMVER_BASELINE_ABBREV]
+            )),
+            "{behind}"
+        );
         repo.write(FACTS_RECORD_FILE, &v1.replace("a::Alpha", "a::Gamma"));
-        repo.commit("its fix round rewrites version 1 before the merge");
+        repo.commit("edits the version 1 it inherited");
+        let red = check_facts_record(&repo.path).expect_err("version 1 was published to it");
+        assert!(
+            red.contains("line 3") && red.contains(&first[..SEMVER_BASELINE_ABBREV]),
+            "{red}"
+        );
+    }
+
+    /// R11 fix round 4: the marker moves by a green gate on `main` only, and
+    /// only forward. Each refusal leaves it where it was and says why.
+    #[test]
+    fn the_marker_moves_forward_only_and_only_from_a_green_gate_on_main() {
+        let repo = ScratchRepo::new("rdex-facts-marker");
+        repo.write("a.txt", "a");
+        let base = repo.commit("base");
+        let created = green_gate(&repo);
+        assert!(created.contains(&format!("created at {base}")), "{created}");
+        assert_eq!(marker(&repo), base);
+        let again = green_gate(&repo);
+        assert!(again.contains(&format!("already at {base}")), "{again}");
+
+        // A green gate on a task branch publishes nothing.
+        repo.git(&["checkout", "-q", "-b", "task"]);
+        repo.write("a.txt", "b");
+        let task = repo.commit("task");
+        let off_main = green_gate(&repo);
+        assert!(
+            off_main.contains("not moved") && off_main.contains("refs/heads/task"),
+            "{off_main}"
+        );
+        assert_eq!(marker(&repo), base);
+        repo.git(&["checkout", "-q", "--detach", &task]);
+        let detached = green_gate(&repo);
+        assert!(detached.contains("a detached HEAD"), "{detached}");
+        assert_eq!(marker(&repo), base);
+
+        // On main: HEAD that moved mid-run, or a working tree that is not
+        // HEAD, is not the commit that was gated.
         repo.git(&["checkout", "-q", "main"]);
         repo.git(&["merge", "-q", "--ff-only", "task"]);
-        let merged = check_facts_record(&repo.path).expect(
-            "a record rewritten before it ever reached main is not an edit of a published block",
+        let moved_mid_run = advance_facts_marker(&repo.path, Some(&base)).unwrap();
+        assert!(
+            moved_mid_run.contains("HEAD moved during the run"),
+            "{moved_mid_run}"
         );
-        assert!(merged.contains("main: extended"), "{merged}");
+        let unread = advance_facts_marker(&repo.path, None).unwrap();
+        assert!(unread.contains("not moved"), "{unread}");
+        repo.write("a.txt", "dirty");
+        let dirty = green_gate(&repo);
+        assert!(dirty.contains("tracked files differ"), "{dirty}");
+        assert_eq!(marker(&repo), base);
+        repo.git(&["checkout", "--", "a.txt"]);
+
+        let forward = green_gate(&repo);
+        assert!(
+            forward.contains(&format!("moved {base} -> {task}")),
+            "{forward}"
+        );
+        assert_eq!(marker(&repo), task);
+
+        // Backward (main reset behind the marker) and sideways (main
+        // rewritten) are refused; the override is `git update-ref`.
+        repo.git(&["reset", "-q", "--hard", &base]);
+        let backward = green_gate(&repo);
+        assert!(
+            backward.contains("not an ancestor")
+                && backward.contains("git update-ref refs/facts/published <commit>"),
+            "{backward}"
+        );
+        assert_eq!(marker(&repo), task);
+        repo.write("a.txt", "c");
+        repo.commit("a rewrite of main");
+        green_gate(&repo);
+        assert_eq!(marker(&repo), task);
+        repo.git(&["update-ref", FACTS_MARKER_REF, &base]);
+        let after_override = green_gate(&repo);
+        assert!(
+            after_override.contains(&format!("moved {base} -> ")),
+            "{after_override}"
+        );
+    }
+
+    /// R11 fix round 4: a red gate, or a green one whose tree moved, never
+    /// moves the marker. `run_gate` calls `advance_facts_marker` exactly
+    /// once, inside the arm that has proved every step passed and the tree
+    /// unchanged; every red returns before the loop ends, so none reaches it.
+    #[test]
+    fn only_a_green_gate_with_an_unchanged_tree_moves_the_marker() {
+        let source = include_str!("main.rs");
+        let call = "advance_facts_marker(&workspace, head_at_start.as_deref())";
+        let non_test = source
+            .split_once("\n#[cfg(test)]\nmod tests")
+            .expect("the tests module")
+            .0;
+        assert_eq!(non_test.matches(call).count(), 1, "one call site");
+        let gate = source
+            .split_once("fn run_gate() -> ExitCode {")
+            .expect("run_gate exists")
+            .1
+            .split_once("\nfn main() -> ExitCode {")
+            .expect("main follows run_gate")
+            .0;
+        let (before_the_arm, arm) = gate
+            .split_once("(Some(was), Ok(now)) if was.same_as(&now) => {")
+            .expect("the green arm");
+        assert!(!before_the_arm.contains(call), "not in the steps' loop");
+        let arm = arm
+            .split_once("(Some(was), Ok(now)) => {")
+            .expect("the tree-moved arm follows")
+            .0;
+        assert!(arm.contains(call), "in the green, unchanged-tree arm");
     }
 
     /// R11 fix round 2: an edit of the baseline file that leaves the hash it
@@ -5588,10 +5834,6 @@ mod tests {
         assert!(err.contains("neither origin/main nor main"), "{err}");
         assert!(err.contains("git fetch origin main:main"), "{err}");
         assert!(err.contains("does not skip"), "{err}");
-        assert!(
-            published_ref_present(&workspace_root()),
-            "this workspace has main, so the fact detect() records here is true"
-        );
     }
 
     /// Wave 6 task 4 (fix round 1, M2): a host without `pefile` cannot run

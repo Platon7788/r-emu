@@ -74,10 +74,13 @@
 //!
 //! What the files alone cannot show, a block edited in place rather than a
 //! new one appended, the gate's `api` step refuses: the record must extend,
-//! byte for byte, the copy this branch inherited from `origin/main` and from
-//! `main` (the file at the merge base with each), and every copy `main` or
-//! `origin/main` has held (their reflogs), so an edit committed on local
-//! `main` is refused too.
+//! byte for byte, the copy this branch inherited from `origin/main` (what
+//! was pushed) and from `refs/facts/published` (the file at the merge base
+//! with each). That ref moves only at the end of a green `cargo xtask gate`
+//! on `main`, forward only, to the commit it gated. So pin
+//! [`FACTS_VERSION`] from a commit at or behind `refs/facts/published` or
+//! `origin/main`: a block on local `main` past both is not yet final and
+//! may be rewritten before the next green gate publishes it.
 
 /// The version of this module: it moves by one every time an item is added
 /// to or removed from [`facts`](self), and every time a declared break moves

@@ -891,8 +891,9 @@ fn a_multi_line_use_as_rustfmt_writes_it_parses_to_the_same_set() {
 /// exactly like one written that way (the first half, green on purpose).
 /// So the guard is where git is: the gate's `api` step refuses a record
 /// that does not extend, byte for byte, the copy the branch inherited from
-/// `origin/main` and from `main` (the second half: that guard exists and
-/// the step calls it).
+/// `origin/main` and from `refs/facts/published`, the marker a green gate
+/// on `main` moves (the second half: that guard exists and the step calls
+/// it).
 #[test]
 fn an_existing_block_edited_in_place_is_the_api_steps_to_refuse_and_it_does() {
     let source = SOURCE_V1.replace("{Alpha, beta}", "{Alpha, Gamma, beta}");
