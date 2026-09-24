@@ -287,9 +287,28 @@ fn a_refused_exception_directory_is_the_same_refusal_in_every_reader() {
     let error = cxx_seeds_from_parsed(&parsed, &|_| None).expect_err("refused");
     assert_eq!(error.downcast_ref::<PeExceptionError>(), Some(&refusal));
     let (_, diagnostics) = pointer_tables_from_parsed(&parsed, None, &[]).expect("carries on");
+    pe0065_quotes_the_refusal("refused .pdata", &diagnostics, &refusal);
+    let (_, diagnostics) = pointer_tables_with_diagnostics(&image, None, &[]).expect("carries on");
+    pe0065_quotes_the_refusal("refused .pdata, old door", &diagnostics, &refusal);
+}
+
+/// The pointer-table pass's `PE0065` for a refused `.pdata` quotes the
+/// refusal in the sentence the `anyhow` door gives, `{:#}` of
+/// `anyhow::Error::from(refusal)` — the sentence the HANDOFF promises is
+/// unchanged (fix round 2, re-review F1-r: `{:?}` in its place stayed green
+/// while only `contains("PE0065")` was asserted).
+fn pe0065_quotes_the_refusal(
+    label: &str,
+    diagnostics: &rdex::Diagnostics,
+    refusal: &PeExceptionError,
+) {
+    let sentence = format!("{:#}", anyhow::Error::from(refusal.clone()));
+    let found = diagnostics.by_code("PE0065");
+    assert_eq!(found.len(), 1, "{label}: one PE0065: {diagnostics}");
     assert!(
-        diagnostics.to_string().contains("PE0065"),
-        "the pass names the refused directory: {diagnostics}"
+        found[0].message.contains(&sentence),
+        "{label}: PE0065 must quote the refusal as `{sentence}`, but said: {}",
+        found[0].message
     );
 }
 
@@ -589,11 +608,7 @@ fn an_empty_table_in_place_of_a_refusal_is_discarded_and_the_refusal_survives() 
             "{door}"
         );
         let tables = pointer_tables_from_parsed(&parsed, None, &[]).expect("carries on");
-        assert!(
-            tables.1.to_string().contains("PE0065"),
-            "{door}: {}",
-            tables.1
-        );
+        pe0065_quotes_the_refusal(door, &tables.1, &refusal);
         same("refused .pdata", door, &old_tables, &tables);
     }
 }

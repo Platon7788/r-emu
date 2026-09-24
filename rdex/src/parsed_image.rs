@@ -38,19 +38,22 @@
 //! context then reads the directory and fails the readers that need it with
 //! the same error. Never hand in an empty table in place of a refusal.
 //!
-//! The exception table is checked in O(1) against what the image's headers
-//! say its reader would return (fix round 1, review F2). Its length must be
-//! the declared directory size over 12 (0 for a PE32 image or an absent
-//! directory; no table at all for a directory the reader refuses by its
-//! size or its bounds), and its first and last entries must be the
-//! directory's first and last 12 bytes. A table that fails is **discarded**:
-//! the directory is read from the image instead, so the answers are the
-//! image's, and the reason is kept in [`ParsedImage::discarded`]. A refusal
-//! handed in for an image whose reader cannot refuse (a PE32 image, no
-//! directory) is discarded the same way. What the check cannot see: a table
-//! of the right length with the right ends and different entries between,
-//! or a refusal handed in for a directory the reader would accept. The
-//! exports and imports have no O(1) check and are used as given.
+//! The exception table is checked against what the image's headers say its
+//! reader would return, without reading the table from the image (fix round
+//! 1, review F2; fix round 2, F2-b). Its length must be the declared
+//! directory size over 12 (0 for a PE32 image or an absent directory; no
+//! table at all for a directory the reader refuses by its size or its
+//! bounds); its first and last entries must be the directory's first and
+//! last 12 bytes (O(1)); and it must be sorted strictly by `BeginAddress`,
+//! as the reader requires (O(n) over the table handed in). A table that
+//! fails is **discarded**: the directory is read from the image instead, so
+//! the answers are the image's, and the reason is kept in
+//! [`ParsedImage::discarded`]. A refusal handed in for an image whose reader
+//! cannot refuse (a PE32 image, no directory) is discarded the same way.
+//! What the check cannot see: a sorted table of the right length with the
+//! right ends and different entries between, or a refusal handed in for a
+//! directory the reader would accept. The exports and imports have no cheap
+//! check and are used as given.
 //!
 //! # What is not in it
 //!
@@ -90,7 +93,7 @@ type Imports<'a> = (Cow<'a, [PeImport]>, Cow<'a, [ImportNote]>);
 /// It borrows the image, so it cannot live in the struct that owns that
 /// image. To share tables across calls, keep them (read by the `_typed`
 /// readers) beside the image and build a `ParsedImage` per call, handing
-/// them in as borrowed slices: that costs nothing but the O(1) check.
+/// them in as borrowed slices: that costs nothing but the check (module doc).
 /// `Clone` copies whatever has been read (a borrowed table stays borrowed).
 #[derive(Debug, Clone)]
 pub struct ParsedImage<'a> {
@@ -121,13 +124,14 @@ impl<'a> ParsedImage<'a> {
     /// call this**: leave the directory unset, or hand the refusal in with
     /// [`ParsedImage::with_exception_directory_result`]. An empty table in
     /// place of a refusal would turn today's error into an empty answer; the
-    /// O(1) check below discards one whatever the refusal was (every refusal
+    /// check below discards one whatever the refusal was (every refusal
     /// is of a directory declaring at least one entry, or of one the check
     /// itself finds refused), but do not rely on that.
     ///
-    /// Checked in O(1) against the image's headers (module doc): a table
-    /// that cannot be this image's is discarded, the directory is read from
-    /// the image when a reader asks, and [`ParsedImage::discarded`] says why.
+    /// Checked against the image's headers and for sortedness (module
+    /// doc): a table that cannot be this image's is discarded, the directory
+    /// is read from the image when a reader asks, and
+    /// [`ParsedImage::discarded`] says why.
     pub fn with_exception_directory(
         mut self,
         functions: impl Into<Cow<'a, [PeRuntimeFunction]>>,
@@ -183,7 +187,7 @@ impl<'a> ParsedImage<'a> {
         }
     }
 
-    /// Why each table handed in was discarded (the O(1) check in the module
+    /// Why each table handed in was discarded (the check in the module
     /// doc), one sentence each; empty when every one was taken.
     pub fn discarded(&self) -> &[String] {
         &self.discarded
@@ -261,8 +265,8 @@ impl<'a> ParsedImage<'a> {
 }
 
 /// Why `functions` cannot be what [`read_pe_exception_directory_typed`]
-/// returns for `image`, from the headers and at most 24 bytes of the
-/// directory (module doc), or `None` when it may be.
+/// returns for `image`, from the headers, at most 24 bytes of the directory
+/// and one pass over `functions` (module doc), or `None` when it may be.
 fn not_this_images_table(image: &PeImage, functions: &[PeRuntimeFunction]) -> Option<String> {
     let declared = if image.is_64_bit() {
         image.data_directory(IMAGE_DIRECTORY_ENTRY_EXCEPTION)
@@ -309,6 +313,19 @@ fn not_this_images_table(image: &PeImage, functions: &[PeRuntimeFunction]) -> Op
                 ));
             }
         }
+    }
+    // The reader refuses a table whose `BeginAddress`es are not strictly
+    // ascending, and every lookup binary-searches on it, so a handed-in one
+    // must be too (fix round 2, re-review F2-b). O(n), no read of the image.
+    if let Some(index) =
+        (1..functions.len()).find(|&index| functions[index].begin <= functions[index - 1].begin)
+    {
+        return Some(format!(
+            "it is not sorted by BeginAddress (entry {index} begins at {:#x}, not after entry {}'s {:#x}), which the image's reader refuses and every lookup assumes",
+            functions[index].begin,
+            index - 1,
+            functions[index - 1].begin
+        ));
     }
     None
 }
@@ -555,6 +572,42 @@ mod tests {
         assert_eq!(parsed.exception_directory(), Err(&refusal));
         let error = scope_seeds_from_parsed(&parsed, &|_| None).expect_err("the refusal");
         assert_eq!(error.downcast_ref::<PeExceptionError>(), Some(&refusal));
+    }
+
+    /// Re-review F2-b: a handed-in table of the right length whose first and
+    /// last entries are the image's, but whose middle is out of order, is
+    /// discarded for its order, and the image's own sorted table is read.
+    #[test]
+    fn an_unsorted_table_with_the_right_ends_is_discarded() {
+        use pe_fixture::*;
+        let entries = [
+            (TEXT_RVA, TEXT_RVA + 0x10, TEXT_RVA),
+            (TEXT_RVA + 0x20, TEXT_RVA + 0x30, TEXT_RVA),
+            (TEXT_RVA + 0x40, TEXT_RVA + 0x50, TEXT_RVA),
+        ];
+        let file = Fixture::x64()
+            .section(Section::text(vec![0xC3; 0x60]))
+            .exception_directory(PDATA_RVA, &build_exception_blob(&entries))
+            .build();
+        let image = PeImage::load(&file).expect("loads");
+        let own = read_pe_exception_directory_typed(&image).expect("sorted, so read");
+        let mut unsorted = own.clone();
+        unsorted[1].begin = TEXT_RVA.saturating_sub(0x10);
+        assert_eq!(
+            (unsorted[0], unsorted[2]),
+            (own[0], own[2]),
+            "the ends agree"
+        );
+        let parsed = ParsedImage::new(&image).with_exception_directory(unsorted);
+        assert_eq!(parsed.discarded().len(), 1, "{:?}", parsed.discarded());
+        assert!(
+            parsed.discarded()[0].contains("not sorted by BeginAddress (entry 1"),
+            "{}",
+            parsed.discarded()[0]
+        );
+        reads::take();
+        assert_eq!(parsed.exception_directory(), Ok(&own[..]));
+        assert_eq!(reads::take(), (1, 0, 0), "the image's own is read");
     }
 
     /// Review F2: an image whose reader cannot refuse (no exception
