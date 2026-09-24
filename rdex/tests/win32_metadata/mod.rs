@@ -21,9 +21,14 @@
 //! Download each NuGet package named in the third column of [`PINNED`] from
 //! nuget.org by hand, accepting its licence. Keep the `.nupkg` under the name
 //! [`PINNED`] gives it, and extract the `.winmd` from the package's root.
-//! Then write the manifest in the store with `sha256sum * > SHA256SUMS`
-//! (leaving `README.txt` and `SHA256SUMS` out of it) and compare it with
-//! [`PINNED`].
+//! Then write the manifest in the store, naming the four files so that
+//! neither `README.txt` nor the half-written `SHA256SUMS` is hashed into it:
+//!
+//! ```text
+//! sha256sum -b Windows.Win32.winmd Windows.Wdk.winmd w32md.nupkg wdk.nupkg > SHA256SUMS
+//! ```
+//!
+//! and compare it with [`PINNED`].
 //!
 //! # What is checked
 //!
@@ -142,7 +147,9 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 /// The lines of a `sha256sum` manifest as (name, digest), in order, and one
 /// problem per line that is not in that format. `sha256sum` writes
 /// `<64 hex> *<name>` in binary mode and `<64 hex>  <name>` in text mode;
-/// both are read.
+/// both are read. xtask's `parse_sha256sums` is a second copy of this rule
+/// (xtask has no dependencies and cannot use this module); both are held to
+/// the cases in `manifest_lines.expected` beside this file.
 pub fn parse_manifest(text: &str) -> (Vec<(String, String)>, Vec<String>) {
     let mut entries = Vec::new();
     let mut malformed = Vec::new();

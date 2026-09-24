@@ -2913,11 +2913,20 @@ struct HostFacts {
 
 impl HostFacts {
     fn detect() -> Self {
-        let metadata_root = metadata_store_root();
-        let metadata = check_metadata_store(
-            Path::new(&metadata_root),
-            &const_string_tuples(WIN32_METADATA_SOURCE, "PINNED", 3),
-        );
+        Self::detect_with(metadata_store_root(
+            std::env::var("RDEX_WIN32_METADATA").ok(),
+            WIN32_METADATA_SOURCE,
+        ))
+    }
+
+    /// [`HostFacts::detect`] with the metadata store's root handed in, so a
+    /// test can run the real detection against a scratch store and hold the
+    /// wiring from the store check into `preflight` (fix round 1, M5): a
+    /// `detect` that stopped carrying the check would move the refusal from
+    /// `[1/N]` to step 5, and every test that builds `HostFacts` by hand would
+    /// stay green.
+    fn detect_with(metadata_root: Result<String, String>) -> Self {
+        let (metadata_root, metadata) = metadata_facts(metadata_root);
         let symbol_roots = symbol_store_roots();
         let check = check_gate_pdbs(&symbol_roots);
         HostFacts {
@@ -3193,12 +3202,41 @@ fn const_string_tuples(source: &str, name: &str, width: usize) -> Vec<Vec<String
     literals.chunks(width).map(<[String]>::to_vec).collect()
 }
 
-/// `RDEX_WIN32_METADATA` when it is set, else the `DEFAULT_ROOT` of
-/// `rdex/tests/win32_metadata/mod.rs` — the rule the legs use.
-fn metadata_store_root() -> String {
-    match std::env::var("RDEX_WIN32_METADATA") {
-        Ok(value) if !value.trim().is_empty() => value.trim().to_string(),
-        _ => const_str(WIN32_METADATA_SOURCE, "DEFAULT_ROOT").unwrap_or_default(),
+/// `RDEX_WIN32_METADATA` (`from_env`) when it is set, else the
+/// `DEFAULT_ROOT` of `rdex/tests/win32_metadata/mod.rs` (`source`) — the rule
+/// the legs use. A `DEFAULT_ROOT` that is not a plain, non-empty `&str`
+/// literal (a raw string, say) is a named problem, never the empty path the
+/// files would then be looked for under (fix round 1, M4).
+fn metadata_store_root(from_env: Option<String>, source: &str) -> Result<String, String> {
+    match from_env {
+        Some(value) if !value.trim().is_empty() => Ok(value.trim().to_string()),
+        _ => const_str(source, "DEFAULT_ROOT")
+            .filter(|root| !root.is_empty())
+            .ok_or_else(|| {
+                "DEFAULT_ROOT in rdex/tests/win32_metadata/mod.rs is not a plain, non-empty `&str` literal (reshaped?), so there is no store to check; set RDEX_WIN32_METADATA or restore its shape".to_string()
+            }),
+    }
+}
+
+/// The store's root as the pass line and the refusal name it, and what
+/// [`check_metadata_store`] found there; a root that could not be read is
+/// itself the one problem.
+fn metadata_facts(root: Result<String, String>) -> (String, MetadataCheck) {
+    match root {
+        Ok(root) => {
+            let check = check_metadata_store(
+                Path::new(&root),
+                &const_string_tuples(WIN32_METADATA_SOURCE, "PINNED", 3),
+            );
+            (root, check)
+        }
+        Err(why) => (
+            "(no root)".to_string(),
+            MetadataCheck {
+                verified: 0,
+                problems: vec![why],
+            },
+        ),
     }
 }
 
@@ -3302,7 +3340,10 @@ struct MetadataCheck {
 
 /// The entries of a `sha256sum` manifest as (name, digest), and one problem
 /// per line in neither of the two spellings `sha256sum` writes
-/// (`<hex> *<name>` binary, `<hex>  <name>` text).
+/// (`<hex> *<name>` binary, `<hex>  <name>` text). A second copy of
+/// `parse_manifest` in `rdex/tests/win32_metadata/mod.rs`, because xtask has
+/// no dependencies; both are held to the cases in
+/// `rdex/tests/win32_metadata/manifest_lines.expected` (fix round 1, M5).
 fn parse_sha256sums(text: &str) -> (Vec<(String, String)>, Vec<String>) {
     let mut listed = Vec::new();
     let mut malformed = Vec::new();
@@ -5932,6 +5973,130 @@ mod tests {
             line,
             "metadata store: 4 file(s) verified by SHA-256 in D:\\remu64-metadata"
         );
+    }
+
+    /// Fix round 1, M4: a `DEFAULT_ROOT` rewritten out of the shape the
+    /// pre-flight reads (a raw string, an empty literal) is a named problem
+    /// at `[1/N]`, not the empty path, under which every file would be
+    /// "missing from" a blank root with no cause given. `RDEX_WIN32_METADATA`
+    /// still wins when it is set, and a blank value of it is not a root.
+    #[test]
+    fn an_unreadable_default_root_is_a_named_problem() {
+        assert_eq!(
+            metadata_store_root(None, WIN32_METADATA_SOURCE).as_deref(),
+            Ok("D:\\remu64-metadata")
+        );
+        assert_eq!(
+            metadata_store_root(Some(" E:\\store ".into()), WIN32_METADATA_SOURCE).as_deref(),
+            Ok("E:\\store")
+        );
+        for reshaped in [
+            "pub const DEFAULT_ROOT: &str = r\"D:\\remu64-metadata\";",
+            "pub const DEFAULT_ROOT: &str = \"\";",
+            "",
+        ] {
+            let root = metadata_store_root(Some("  ".into()), reshaped);
+            let why = root.clone().expect_err(reshaped);
+            assert!(
+                why.contains("DEFAULT_ROOT in rdex/tests/win32_metadata/mod.rs is not a plain"),
+                "{why}"
+            );
+            let (named, check) = metadata_facts(root);
+            assert_eq!((named.as_str(), check.verified), ("(no root)", 0));
+            let err = preflight(HostFacts {
+                metadata_problems: check.problems,
+                metadata_root: named,
+                ..CAPABLE
+            })
+            .expect_err("a store with no root must not pass");
+            assert!(
+                err.contains(
+                    "the Windows metadata store (no root) is not the pinned one: 1 problem(s)"
+                ) && err
+                    .contains("DEFAULT_ROOT in rdex/tests/win32_metadata/mod.rs is not a plain"),
+                "{err}"
+            );
+        }
+    }
+
+    /// Fix round 1, M5: the real detection carries the store check into the
+    /// pre-flight. `HostFacts::detect_with` runs every probe `detect` runs,
+    /// against a scratch store holding nothing, and the pre-flight must name
+    /// that store and a pinned file missing from it. Every other test builds
+    /// `HostFacts` by hand, so without this one a `detect` that dropped the
+    /// check would move the refusal from `[1/N]` to step 5 unseen.
+    #[test]
+    fn detect_carries_the_metadata_store_into_the_preflight() {
+        let root = std::env::temp_dir().join(format!("xtask-r9t0-detect-{}", std::process::id()));
+        let _scratch = ScratchStore(root.clone());
+        std::fs::create_dir_all(&root).unwrap();
+        let named = root.display().to_string();
+        let facts = HostFacts::detect_with(Ok(named.clone()));
+        assert_eq!(facts.metadata_root, named);
+        assert_eq!(facts.verified_metadata, 0);
+        let err = preflight(facts).expect_err("an empty store must not pass the pre-flight");
+        assert!(
+            err.contains(&format!(
+                "the Windows metadata store {named} is not the pinned one"
+            )),
+            "{err}"
+        );
+        assert!(
+            err.contains(&format!("Windows.Win32.winmd is missing from {named}")),
+            "{err}"
+        );
+        assert!(err.contains("SHA256SUMS in "), "{err}");
+    }
+
+    /// The manifest cases both `sha256sum` parsers are held to (fix round 1,
+    /// M5): this one and `parse_manifest` in
+    /// `rdex/tests/win32_metadata/mod.rs`, whose test runs the same file.
+    const MANIFEST_CASES: &str =
+        include_str!("../../rdex/tests/win32_metadata/manifest_lines.expected");
+
+    /// Every case of `manifest_lines.expected`, read alone as a one-line
+    /// manifest, gives the answer the file states: the entry, the named
+    /// malformed line, or nothing.
+    #[test]
+    fn the_manifest_parser_answers_the_shared_cases() {
+        let mut kinds = [0usize; 3];
+        for case in MANIFEST_CASES
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.is_empty())
+        {
+            let (expect, line) = case.split_once(" | ").expect("`<expect> | <line>`");
+            let line = line
+                .replace("\\r", "\r")
+                .replace("\\t", "\t")
+                .replace("\\u{feff}", "\u{feff}");
+            let (entries, malformed) = parse_sha256sums(&line);
+            if expect == "malformed" {
+                kinds[1] += 1;
+                assert!(entries.is_empty(), "{case}: {entries:?}");
+                assert_eq!(
+                    malformed,
+                    vec![format!(
+                        "SHA256SUMS line 1 is not `<sha256> *<name>`: {:?}",
+                        line.trim_end_matches('\r')
+                    )],
+                    "{case}"
+                );
+            } else if expect == "skip" {
+                kinds[2] += 1;
+                assert!(entries.is_empty() && malformed.is_empty(), "{case}");
+            } else {
+                let entry = expect.strip_prefix("ok ").expect("ok, malformed or skip");
+                let (name, digest) = entry.rsplit_once(' ').expect("ok <name> <digest>");
+                kinds[0] += 1;
+                assert!(malformed.is_empty(), "{case}: {malformed:?}");
+                assert_eq!(
+                    entries,
+                    vec![(name.to_string(), digest.to_string())],
+                    "{case}"
+                );
+            }
+        }
+        assert!(kinds[0] >= 6 && kinds[1] >= 9 && kinds[2] >= 1, "{kinds:?}");
     }
 
     /// A scratch git repository under TEMP, named per process and test,

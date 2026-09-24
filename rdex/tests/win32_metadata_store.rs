@@ -99,6 +99,56 @@ fn the_manifest_is_read_as_sha256sum_writes_it() {
     assert!(malformed[1].contains("line 5"), "{malformed:?}");
 }
 
+/// The manifest cases both `sha256sum` parsers are held to (fix round 1,
+/// M5): this one and xtask's `parse_sha256sums`, which runs the same file in
+/// `the_manifest_parser_answers_the_shared_cases` there.
+const MANIFEST_CASES: &str = include_str!("win32_metadata/manifest_lines.expected");
+
+/// Every case of `manifest_lines.expected`, read alone as a one-line
+/// manifest, gives the answer the file states: the entry, the named
+/// malformed line, or nothing.
+#[test]
+fn the_manifest_parser_answers_the_shared_cases() {
+    let mut kinds = [0usize; 3];
+    for case in MANIFEST_CASES
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.is_empty())
+    {
+        let (expect, line) = case.split_once(" | ").expect("`<expect> | <line>`");
+        let line = line
+            .replace("\\r", "\r")
+            .replace("\\t", "\t")
+            .replace("\\u{feff}", "\u{feff}");
+        let (entries, malformed) = parse_manifest(&line);
+        if expect == "malformed" {
+            kinds[1] += 1;
+            assert!(entries.is_empty(), "{case}: {entries:?}");
+            assert_eq!(
+                malformed,
+                vec![format!(
+                    "SHA256SUMS line 1 is not `<sha256> *<name>`: {:?}",
+                    line.trim_end_matches('\r')
+                )],
+                "{case}"
+            );
+        } else if expect == "skip" {
+            kinds[2] += 1;
+            assert!(entries.is_empty() && malformed.is_empty(), "{case}");
+        } else {
+            let entry = expect.strip_prefix("ok ").expect("ok, malformed or skip");
+            let (name, digest) = entry.rsplit_once(' ').expect("ok <name> <digest>");
+            kinds[0] += 1;
+            assert!(malformed.is_empty(), "{case}: {malformed:?}");
+            assert_eq!(
+                entries,
+                vec![(name.to_string(), digest.to_string())],
+                "{case}"
+            );
+        }
+    }
+    assert!(kinds[0] >= 6 && kinds[1] >= 9 && kinds[2] >= 1, "{kinds:?}");
+}
+
 /// A scratch store under TEMP, removed on drop.
 struct Scratch(PathBuf);
 

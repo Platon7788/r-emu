@@ -66,14 +66,20 @@ debug-assertions = true
 # every gate run. Measured on this 16-core Windows host, 2026-09-24, three
 # passes each:
 #
-#     opt-level = 0   the store 2.59-2.66 s   52 MB 3.74-4.04 s   xtask rebuild 1.6 s
-#     opt-level = 3   the store 0.14-0.15 s   52 MB 0.19-0.21 s   xtask rebuild 7.2 s
+#     opt-level = 0   the store 2.59-2.66 s   52 MB 3.74-4.04 s   xtask rebuild 1.6 s   test harness 2.7 s
+#     opt-level = 3   the store 0.14-0.15 s   52 MB 0.19-0.21 s   xtask rebuild 7.2 s   test harness 10.8 s
+#
+# (The test harness column is the review's measurement: `touch
+# xtask/src/main.rs` then `cargo test -p xtask --no-run`.)
 #
 # The R9 design's alternative above one second was a cache keyed on (length,
 # mtime) under `target/`. It was not taken: a file copied over the store with
 # its mtime kept (`cp -p`, robocopy's default) would hit such a cache, and a
 # check that reads every byte every run cannot be fooled that way. The
-# 5.6 s is paid only when xtask's own source changes. `overflow-checks` and
+# price is two rebuilds, both paid only when xtask's own source changes: the
+# binary's 5.6 s, and 8.1 s for the test harness, which the gate's step 5
+# builds and every `cargo test -p xtask` iteration rebuilds — about 14 s per
+# xtask edit, against 2.5 s saved on every gate run. `overflow-checks` and
 # `debug-assertions` stay on, for the reason the remu64 block gives.
 [profile.dev.package.xtask]
 opt-level = 3

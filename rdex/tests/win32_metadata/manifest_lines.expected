@@ -1,0 +1,25 @@
+# One line of a `sha256sum` manifest per case, and what both parsers must answer
+# for it: `rdex/tests/win32_metadata/mod.rs` (`parse_manifest`) and xtask's
+# `parse_sha256sums`, each held to this file by its own test (task R9 slice T0,
+# fix round 1, M5). Format: `<expect> | <line>`, split at the first ` | `.
+# `<expect>` is `ok <name> <digest>` (the line is read as that entry), `malformed`
+# (the line is named: SHA256SUMS line 1 is not `<sha256> *<name>`: <line, Debug>)
+# or `skip` (a blank line, read as nothing). In `<line>`, `\r`, `\t` and
+# `\u{feff}` are escapes (and nothing else is), so the file itself stays plain
+# ASCII with no trailing blanks for an editor to strip.
+ok one.winmd aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa | aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa *one.winmd
+ok two.nupkg 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef | 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  two.nupkg
+ok upper.winmd 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef | 0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF *upper.winmd
+ok crlf.winmd aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa | aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa *crlf.winmd\r
+ok my file.winmd 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef | 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef *my file.winmd
+ok *starred.winmd 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef | 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef **starred.winmd
+malformed | \u{feff}aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa *bom.winmd
+malformed | aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa *short.winmd
+malformed | aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa *long.winmd
+malformed | aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaag *nonhex.winmd
+malformed | aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa single.winmd
+malformed | aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa *
+malformed | aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\t*tab.winmd
+malformed |  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa *leading.winmd
+malformed | not a manifest line
+skip | \t
