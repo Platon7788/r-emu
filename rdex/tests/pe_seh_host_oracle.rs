@@ -52,7 +52,6 @@
 //! two SEH oracles, as `RDEX_REQUIRE_APISET_ORACLE` is one for its two files.
 
 mod cxx_fixture;
-#[cfg(all(windows, target_arch = "x86_64"))]
 mod symbol_store;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -95,18 +94,11 @@ fn lenient_mode_skips_quietly() {
     skip_decision("a test skip", false);
 }
 
-/// The x64 `System32` DLLs the function-map oracle measures.
+/// The x64 `System32` DLLs the function-map oracle measures: the one list
+/// in `symbol_store` both oracles read (task HOS fix round 1; this was a
+/// second copy of it).
 #[allow(dead_code)]
-const REFERENCE_MODULES: &[&str] = &[
-    "C:\\Windows\\System32\\ntdll.dll",
-    "C:\\Windows\\System32\\kernelbase.dll",
-    "C:\\Windows\\System32\\kernel32.dll",
-    "C:\\Windows\\System32\\combase.dll",
-    "C:\\Windows\\System32\\ucrtbase.dll",
-    "C:\\Windows\\System32\\wintrust.dll",
-    "C:\\Windows\\System32\\advapi32.dll",
-    "C:\\Windows\\System32\\user32.dll",
-];
+const REFERENCE_MODULES: &[&str] = symbol_store::X64_REFERENCE_MODULES;
 
 /// Scope tables compared record for record with `dumpbin`, over the corpus
 /// without `vectre.exe` (whose count moves with its builds).
@@ -328,9 +320,11 @@ fn the_seh_reader_agrees_with_dumpbin_on_every_handler_and_scope_table() {
     // (label, the file dumpbin reads with its PDB beside it, counted in the
     // floors).
     let mut subjects: Vec<(String, PathBuf, bool)> = Vec::new();
+    // Task HOS fix round 1: every module not compared, named at once.
+    let mut not_compared: Vec<String> = Vec::new();
     for path in REFERENCE_MODULES {
         let Ok(bytes) = std::fs::read(path) else {
-            skip(&format!("{path} is not on this host"));
+            not_compared.push(format!("{path} (not on this host)"));
             continue;
         };
         let image = rdex::PeImage::load(&bytes).unwrap();
@@ -340,8 +334,16 @@ fn the_seh_reader_agrees_with_dumpbin_on_every_handler_and_scope_table() {
                 let copy = beside(&label, std::path::Path::new(path), &pdb);
                 subjects.push((label, copy, true));
             }
-            Err(why) => skip(&format!("{path} is not compared: {why}")),
+            Err(why) => not_compared.push(format!("{path} ({why})")),
         }
+    }
+    if !not_compared.is_empty() {
+        skip(&format!(
+            "the SEH corpus did not compare {} of the {} x64 reference modules: {}",
+            not_compared.len(),
+            REFERENCE_MODULES.len(),
+            not_compared.join("; ")
+        ));
     }
     for (source, target, label) in [
         ("seh.c", cxx_fixture::Target::MSVC_X64, "seh.dll x64 /Od"),

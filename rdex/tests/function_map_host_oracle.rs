@@ -75,7 +75,6 @@
 
 #[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
 mod cxx_fixture;
-#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
 mod symbol_store;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -143,20 +142,12 @@ fn lenient_mode_skips_quietly() {
     assert!(!oracle_check(false, false));
 }
 
-/// The x64 reference modules: `System32` DLLs the census already samples,
-/// plus `kernelbase.dll` and `user32.dll` (which joined the sample with
-/// this oracle) — each compared only when the store holds its PDB.
+/// The x64 reference modules: `symbol_store::X64_REFERENCE_MODULES`, the
+/// one list this file and `pe_seh_host_oracle.rs` read (task HOS fix round
+/// 1) — each compared only when the store holds its PDB, and under the
+/// strict variable every one must be.
 #[allow(dead_code)]
-const REFERENCE_MODULES: &[&str] = &[
-    "C:\\Windows\\System32\\ntdll.dll",
-    "C:\\Windows\\System32\\kernelbase.dll",
-    "C:\\Windows\\System32\\kernel32.dll",
-    "C:\\Windows\\System32\\combase.dll",
-    "C:\\Windows\\System32\\ucrtbase.dll",
-    "C:\\Windows\\System32\\wintrust.dll",
-    "C:\\Windows\\System32\\advapi32.dll",
-    "C:\\Windows\\System32\\user32.dll",
-];
+const REFERENCE_MODULES: &[&str] = symbol_store::X64_REFERENCE_MODULES;
 
 /// The x86 leg: `SysWOW64` twins, compared where the store holds the PDB
 /// (`wntdll.pdb` for `ntdll.dll`). Not in the census sample, which samples
@@ -570,6 +561,8 @@ const NAMES_ANY_AGREE_FLOOR: usize = 9067;
 /// six, read zero for the rest and stayed green — which is how the store
 /// task 11b fetched into a scratch directory could be deleted without
 /// anything noticing.
+///
+/// measured: 6 on 2026-09-24 by RDEX_REQUIRE_FUNCTION_MAP_ORACLE=1 cargo test -p rdex --test function_map_host_oracle -- --nocapture
 #[allow(dead_code)]
 const X86_MIN_COMPARED: usize = WOW64_MODULES.len();
 
@@ -577,6 +570,8 @@ const X86_MIN_COMPARED: usize = WOW64_MODULES.len();
 /// to judge them against: a zero-cap on what [`FALSE_START_EH_THUNK`] and
 /// [`EH_THUNK_HANDLERS_CAP`] could not measure (task HOS; PAD's deferred
 /// item). The floor on what was measured is [`X86_MIN_COMPARED`].
+///
+/// measured: 0 on 2026-09-24 by RDEX_REQUIRE_FUNCTION_MAP_ORACLE=1 cargo test -p rdex --test function_map_host_oracle -- --nocapture (33 thunks measured, on combase 11 and ucrtbase 22)
 #[allow(dead_code)]
 const EH_THUNK_UNMEASURED_CAP: usize = 0;
 
@@ -1832,16 +1827,21 @@ fn the_map_is_measured_against_the_pdbs_it_does_not_need() {
     let mut compared = 0usize;
     let mut compared_names: Vec<String> = Vec::new();
     let mut alias_counts: Vec<(String, usize)> = Vec::new();
+    // Task HOS fix round 1: every module not compared, named at once in the
+    // one failure below rather than one per strict run.
+    let mut not_compared: Vec<String> = Vec::new();
     for path in REFERENCE_MODULES {
         let Ok(bytes) = std::fs::read(path) else {
-            skip(&format!("{path} is not on this host"));
+            eprintln!("not compared: {path} is not on this host");
+            not_compared.push(format!("{path} (not on this host)"));
             continue;
         };
         let image = rdex::PeImage::load(&bytes).unwrap();
         let pdb_path = match store_pdb(&image) {
             Ok(pdb) => pdb,
             Err(why) => {
-                skip(&format!("{path} is not compared: {why}"));
+                eprintln!("not compared: {path}: {why}");
+                not_compared.push(format!("{path} ({why})"));
                 continue;
             }
         };
@@ -2014,7 +2014,8 @@ fn the_map_is_measured_against_the_pdbs_it_does_not_need() {
     );
     if compared < MIN_COMPARED {
         skip(&format!(
-            "only {compared} of the x64 reference modules have their PDB in the symbol store (MIN_COMPARED is {MIN_COMPARED})"
+            "only {compared} of the x64 reference modules have their PDB in the symbol store (MIN_COMPARED is {MIN_COMPARED}); not compared: {}",
+            not_compared.join("; ")
         ));
         return;
     }
@@ -2327,36 +2328,34 @@ fn the_x86_map_is_measured_against_the_pdb_and_states_no_extent() {
     assert!(candidate_red.is_empty(), "{}", candidate_red.join("\n"));
 }
 
-/// Task HOS: every module a leg of this file compares names, in its `RSDS`
-/// record, a PDB that `symbol_store::GATE_PDBS` lists — the list `cargo
-/// xtask gate`'s pre-flight reads to name a missing store before any step
-/// runs. A module added to a leg without its PDB in that list would be
-/// found missing twenty minutes in instead of at `[1/6]`.
-#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
+/// Task HOS: `symbol_store::GATE_IMAGES` — the list `cargo xtask gate`'s
+/// pre-flight checks the store against — is exactly the union of the
+/// images the PDB legs compare, both ways (fix round 1). A module a leg
+/// gains without an entry there would be found missing twenty minutes in
+/// instead of at `[1/6]`; an entry no leg reads would make the pre-flight
+/// demand a PDB nothing measures. `POINTER_TABLES_MODULES` is held to that
+/// file's own lists by `pointer_tables_host_oracle.rs`.
 #[test]
-fn every_pdb_a_leg_needs_is_one_the_preflight_names() {
-    if !host_can_run_the_oracle() {
-        return;
-    }
-    let mut unlisted = Vec::new();
-    for path in REFERENCE_MODULES
+fn the_preflight_image_list_is_the_union_of_what_the_legs_compare() {
+    use std::collections::BTreeSet;
+    let listed: BTreeSet<&str> = symbol_store::GATE_IMAGES.iter().copied().collect();
+    assert_eq!(
+        listed.len(),
+        symbol_store::GATE_IMAGES.len(),
+        "symbol_store::GATE_IMAGES lists an image twice"
+    );
+    let read: BTreeSet<&str> = REFERENCE_MODULES
         .iter()
         .chain(WOW64_MODULES)
         .chain(HELD_OUT_MODULES)
-    {
-        let Ok(bytes) = std::fs::read(path) else {
-            skip(&format!("{path} is not on this host"));
-            continue;
-        };
-        let image = rdex::PeImage::load(&bytes).unwrap();
-        let (name, _) = symbol_store::pdb_key(&image).unwrap();
-        if !symbol_store::GATE_PDBS.contains(&name.as_str()) {
-            unlisted.push(format!("{path} names {name}"));
-        }
-    }
+        .chain(symbol_store::POINTER_TABLES_MODULES)
+        .copied()
+        .collect();
+    let unlisted: Vec<&&str> = read.difference(&listed).collect();
+    let unread: Vec<&&str> = listed.difference(&read).collect();
     assert!(
-        unlisted.is_empty(),
-        "these PDBs are compared by a leg and missing from symbol_store::GATE_PDBS, so the gate's pre-flight does not check them: {unlisted:?}"
+        unlisted.is_empty() && unread.is_empty(),
+        "symbol_store::GATE_IMAGES is not the union of the legs' images. Compared by a leg and not listed, so the pre-flight does not check their PDBs: {unlisted:?}. Listed and read by no leg, so the pre-flight demands a PDB nothing measures: {unread:?}"
     );
 }
 
@@ -2395,22 +2394,33 @@ fn rtti_data_symbols_sit_where_the_pdb_puts_them() {
             Err(why) => why.require(REQUIRE_FUNCTION_MAP_ORACLE),
         }
     }
+    // Task HOS: a module this leg could not compare — not on this host, or
+    // no PDB with its key — is named, all of them in one failure under the
+    // strict variable, rather than left for the floors below to notice as a
+    // smaller count.
+    let mut not_compared: Vec<String> = Vec::new();
     for path in REFERENCE_MODULES {
         let Ok(bytes) = std::fs::read(path) else {
+            not_compared.push(format!("{path} (not on this host)"));
             continue;
         };
         let image = rdex::PeImage::load(&bytes).unwrap();
-        // Task HOS: a module this leg could not compare is named, under the
-        // strict variable a failure, rather than left for the floors below
-        // to notice as a smaller count.
         let pdb_path = match store_pdb(&image) {
             Ok(pdb) => pdb,
             Err(why) => {
-                skip(&format!("{path} is not compared: {why}"));
+                not_compared.push(format!("{path} ({why})"));
                 continue;
             }
         };
         subjects.push((path.to_string(), image, pdb_path));
+    }
+    if !not_compared.is_empty() {
+        skip(&format!(
+            "the RTTI data-symbol leg did not compare {} of the {} x64 reference modules: {}",
+            not_compared.len(),
+            REFERENCE_MODULES.len(),
+            not_compared.join("; ")
+        ));
     }
     for (path, image, pdb_path) in &subjects {
         let image = image.clone();
@@ -2857,9 +2867,12 @@ fn held_out_images_hold_every_discovery_source_at_zero_false_starts() {
     }
     let mut red = Vec::new();
     let mut compared = 0usize;
+    // Task HOS fix round 1: named at once in the one failure below.
+    let mut not_compared: Vec<String> = Vec::new();
     for path in HELD_OUT_MODULES {
         let Ok(bytes) = std::fs::read(path) else {
-            skip(&format!("the held-out image {path} is not on this host"));
+            eprintln!("not compared: the held-out image {path} is not on this host");
+            not_compared.push(format!("{path} (not on this host)"));
             continue;
         };
         let label = path.rsplit('\\').next().unwrap_or(path);
@@ -2931,9 +2944,8 @@ fn held_out_images_hold_every_discovery_source_at_zero_false_starts() {
         let pdb_path = match store_pdb(&image) {
             Ok(pdb) => pdb,
             Err(why) => {
-                skip(&format!(
-                    "the held-out image {label} is not compared with a PDB: {why}"
-                ));
+                eprintln!("not compared: the held-out image {label}: {why}");
+                not_compared.push(format!("{path} ({why})"));
                 continue;
             }
         };
@@ -2965,8 +2977,9 @@ fn held_out_images_hold_every_discovery_source_at_zero_false_starts() {
     // A leg that compared nothing proves nothing (re-review N2).
     if compared < HELD_OUT_MIN_COMPARED {
         skip(&format!(
-            "only {compared} of the {} held-out images were compared with a PDB (HELD_OUT_MIN_COMPARED is {HELD_OUT_MIN_COMPARED}); the zero-false-start claim is what this leg exists for",
-            HELD_OUT_MODULES.len()
+            "only {compared} of the {} held-out images were compared with a PDB (HELD_OUT_MIN_COMPARED is {HELD_OUT_MIN_COMPARED}); the zero-false-start claim is what this leg exists for; not compared: {}",
+            HELD_OUT_MODULES.len(),
+            not_compared.join("; ")
         ));
     }
     eprintln!("held out: {compared} image(s) compared with a PDB (floor {HELD_OUT_MIN_COMPARED})");

@@ -1701,30 +1701,29 @@ fn every_pdb_checked_jump_table_is_still_found() {
     eprintln!("recall: {total} PDB-checked dispatch sites");
 }
 
-/// Task HOS: every DLL the COM and recall legs compare names, in its `RSDS`
-/// record, a PDB that `symbol_store::GATE_PDBS` lists — the list the gate's
-/// pre-flight checks the store for.
+/// Task HOS: the images the COM and recall legs compare are exactly
+/// `symbol_store::POINTER_TABLES_MODULES`, both ways (fix round 1) — the
+/// list `function_map_host_oracle.rs` folds into `GATE_IMAGES`, which `cargo
+/// xtask gate`'s pre-flight checks the store against. A DLL added to a leg
+/// here without it would be found missing twenty minutes in instead of at
+/// `[1/6]`; one left there after a leg drops it would make the pre-flight
+/// demand a PDB nothing measures.
 #[cfg(feature = "pdb-symbols")]
 #[test]
-fn every_pdb_the_pdb_legs_need_is_one_the_preflight_names() {
-    if !host_can_run_the_oracle() {
-        return;
-    }
-    let mut unlisted = Vec::new();
-    for (path, _) in COM_RECALL_FLOORS.iter().chain(RECALL_FLOORS) {
-        let Ok(bytes) = std::fs::read(path) else {
-            skip(&format!("{path} is not on this host"));
-            continue;
-        };
-        let image = PeImage::load(&bytes).unwrap();
-        let (name, _) = symbol_store::pdb_key(&image).unwrap();
-        if !symbol_store::GATE_PDBS.contains(&name.as_str()) {
-            unlisted.push(format!("{path} names {name}"));
-        }
-    }
-    assert!(
-        unlisted.is_empty(),
-        "these PDBs are compared by a leg and missing from symbol_store::GATE_PDBS, so the gate's pre-flight does not check them: {unlisted:?}"
+fn the_pointer_table_legs_compare_exactly_the_images_the_preflight_checks() {
+    use std::collections::BTreeSet;
+    let read: BTreeSet<&str> = COM_RECALL_FLOORS
+        .iter()
+        .chain(RECALL_FLOORS)
+        .map(|(path, _)| *path)
+        .collect();
+    let listed: BTreeSet<&str> = symbol_store::POINTER_TABLES_MODULES
+        .iter()
+        .copied()
+        .collect();
+    assert_eq!(
+        read, listed,
+        "the COM and recall legs' images and symbol_store::POINTER_TABLES_MODULES differ"
     );
 }
 

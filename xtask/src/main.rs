@@ -2434,14 +2434,20 @@ struct HostFacts {
     /// requirement outside cargo, MSVC and the SDK, named with its install
     /// line like `cargo-semver-checks` above.
     pefile: bool,
-    /// The PDBs of `GATE_PDBS` in `rdex/tests/symbol_store/mod.rs` that no
-    /// root of the local symbol store holds (task HOS). The strict PDB legs
-    /// of three rdex oracles compare against them, and under their
-    /// `RDEX_REQUIRE_*` variables a missing one is a failure by name at step
-    /// 5 — or, before task HOS, a leg that read zero and stayed green. Only
-    /// the name's directory is looked for here; the GUID and age are the
-    /// legs' to check.
+    /// The images of `GATE_IMAGES` in `rdex/tests/symbol_store/mod.rs` whose
+    /// PDB, by the exact name, GUID and age of the image's `RSDS` record, no
+    /// root of the local symbol store holds — one line each, with the
+    /// `symchk` command that fetches it (task HOS). The strict PDB legs of
+    /// three rdex oracles compare against these PDBs, and under their
+    /// `RDEX_REQUIRE_*` variables a missing one is a failure at step 5 — or,
+    /// before task HOS, a leg that read zero and stayed green. Keyed by the
+    /// image, not the PDB name, because `System32\combase.dll` and
+    /// `SysWOW64\combase.dll` both name `combase.pdb` with different keys,
+    /// and a monthly update changes every key while every name stays (fix
+    /// round 1).
     missing_pdbs: Vec<String>,
+    /// How many images' PDBs were found by their exact key.
+    verified_pdbs: usize,
     /// The roots `missing_pdbs` was looked for in: `RDEX_SYMBOL_STORE`'s,
     /// else the `DEFAULT_ROOTS` of the same file.
     symbol_roots: Vec<String>,
@@ -2449,6 +2455,8 @@ struct HostFacts {
 
 impl HostFacts {
     fn detect() -> Self {
+        let symbol_roots = symbol_store_roots();
+        let (verified_pdbs, missing_pdbs) = check_gate_pdbs(&symbol_roots);
         HostFacts {
             windows: cfg!(windows),
             x86_64: cfg!(target_arch = "x86_64"),
@@ -2460,16 +2468,21 @@ impl HostFacts {
             mode32: cfg!(windows) && cfg!(target_arch = "x86_64"),
             semver_checks: semver_checks_version().is_some(),
             pefile: pefile_version().is_some(),
-            missing_pdbs: missing_gate_pdbs(&symbol_store_roots()),
-            symbol_roots: symbol_store_roots(),
+            missing_pdbs,
+            verified_pdbs,
+            symbol_roots,
         }
     }
 }
 
-/// The file that says which PDBs the strict legs compare and where the store
-/// is looked for (task HOS). Compiled in, so the pre-flight and the legs read
-/// one list.
+/// The file that says which images the strict PDB legs compare and where
+/// the store is looked for (task HOS). Compiled in, so the pre-flight and
+/// the legs read one list.
 const SYMBOL_STORE_SOURCE: &str = include_str!("../../rdex/tests/symbol_store/mod.rs");
+
+/// The Microsoft public symbol server, the only one the store is fetched
+/// from.
+const SYMBOL_SERVER: &str = "https://msdl.microsoft.com/download/symbols";
 
 /// The string literals of `pub const {name}: &[&str] = &[ ... ];` in
 /// `source`, one per line, with `\\` read as `\`. Empty when the constant is
@@ -2504,19 +2517,142 @@ fn symbol_store_roots() -> Vec<String> {
     }
 }
 
-/// The `GATE_PDBS` no root holds: a PDB is held when some root has
-/// `name\<key>\name` for some key.
-fn missing_gate_pdbs(roots: &[String]) -> Vec<String> {
-    let held = |pdb: &str| {
-        roots.iter().any(|root| {
-            std::fs::read_dir(Path::new(root).join(pdb))
-                .is_ok_and(|keys| keys.flatten().any(|key| key.path().join(pdb).is_file()))
-        })
+/// The PDB file name and the store key (`<GUID><age>`, uppercase hex, the
+/// age unpadded — `symstore`'s spelling, and `symbol_store::pdb_key`'s) the
+/// image's CodeView `RSDS` debug record names. Plain byte parsing of the PE
+/// headers, the section table and the debug directory: xtask has no
+/// dependencies, and this is all of the format the question needs.
+fn rsds_key(image: &[u8]) -> Result<(String, String), String> {
+    let u16_at = |at: usize| {
+        image
+            .get(at..at + 2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+            .ok_or_else(|| format!("truncated at {at:#x}"))
     };
-    const_string_list(SYMBOL_STORE_SOURCE, "GATE_PDBS")
-        .into_iter()
-        .filter(|pdb| !held(pdb))
-        .collect()
+    let u32_at = |at: usize| {
+        image
+            .get(at..at + 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .ok_or_else(|| format!("truncated at {at:#x}"))
+    };
+    if image.get(..2) != Some(b"MZ") {
+        return Err("no MZ header".into());
+    }
+    let pe = u32_at(0x3C)? as usize;
+    if image.get(pe..pe + 4) != Some(b"PE\0\0") {
+        return Err("no PE signature".into());
+    }
+    let sections = u16_at(pe + 6)? as usize;
+    let optional_size = u16_at(pe + 20)? as usize;
+    let optional = pe + 24;
+    let directories = match u16_at(optional)? {
+        0x10B => optional + 96,
+        0x20B => optional + 112,
+        magic => return Err(format!("optional header magic {magic:#x}")),
+    };
+    let (debug_rva, debug_size) = (
+        u32_at(directories + 6 * 8)?,
+        u32_at(directories + 6 * 8 + 4)?,
+    );
+    if debug_rva == 0 {
+        return Err("no debug directory".into());
+    }
+    let table = optional + optional_size;
+    let file_offset = |rva: u32| -> Result<usize, String> {
+        for index in 0..sections {
+            let header = table + index * 40;
+            let virtual_size = u32_at(header + 8)?;
+            let virtual_address = u32_at(header + 12)?;
+            let raw_size = u32_at(header + 16)?;
+            let raw_pointer = u32_at(header + 20)?;
+            let span = virtual_size.max(raw_size);
+            if rva >= virtual_address && rva - virtual_address < span {
+                return Ok((raw_pointer + (rva - virtual_address)) as usize);
+            }
+        }
+        Err(format!("RVA {rva:#x} is in no section"))
+    };
+    let debug = file_offset(debug_rva)?;
+    for entry in 0..(debug_size as usize / 28) {
+        let at = debug + entry * 28;
+        if u32_at(at + 12)? != 2 {
+            continue; // not IMAGE_DEBUG_TYPE_CODEVIEW
+        }
+        let size = u32_at(at + 16)? as usize;
+        let record = u32_at(at + 24)? as usize;
+        let bytes = image
+            .get(record..record + size)
+            .ok_or("the CodeView record is past the end of the file")?;
+        if bytes.len() < 25 || &bytes[..4] != b"RSDS" {
+            continue;
+        }
+        let g = &bytes[4..20];
+        let age = u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        let path = &bytes[24..];
+        let path = &path[..path.iter().position(|&b| b == 0).unwrap_or(path.len())];
+        let path = String::from_utf8_lossy(path);
+        let name = path
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        if name.is_empty() {
+            return Err("the RSDS record names no file".into());
+        }
+        let key = format!(
+            "{:08X}{:04X}{:04X}{}{age:X}",
+            u32::from_le_bytes([g[0], g[1], g[2], g[3]]),
+            u16::from_le_bytes([g[4], g[5]]),
+            u16::from_le_bytes([g[6], g[7]]),
+            g[8..]
+                .iter()
+                .map(|b| format!("{b:02X}"))
+                .collect::<String>()
+        );
+        return Ok((name, key));
+    }
+    Err("no RSDS record in the debug directory".into())
+}
+
+/// The pre-flight's line about the store when it passed: how many images'
+/// PDBs were verified by their exact key, and in which roots (task HOS fix
+/// round 1) — so a log says which store the PDB legs measured against.
+fn symbol_store_pass_line(facts: &HostFacts) -> String {
+    format!(
+        "symbol store: the PDBs of {} image(s) verified by name, GUID and age in {}",
+        facts.verified_pdbs,
+        facts.symbol_roots.join("; ")
+    )
+}
+
+/// Every image of `GATE_IMAGES` checked against `roots`: how many have the
+/// exact `root\name\<key>\name` in some root, and one line for each that
+/// does not (or whose `RSDS` record could not be read), naming the image,
+/// the PDB and its key, and the command that fetches it.
+fn check_gate_pdbs(roots: &[String]) -> (usize, Vec<String>) {
+    let mut verified = 0;
+    let mut missing = Vec::new();
+    for image in const_string_list(SYMBOL_STORE_SOURCE, "GATE_IMAGES") {
+        let key = std::fs::read(&image)
+            .map_err(|e| format!("cannot be read: {e}"))
+            .and_then(|bytes| rsds_key(&bytes));
+        match key {
+            Ok((name, key)) => {
+                let held = roots
+                    .iter()
+                    .any(|root| Path::new(root).join(&name).join(&key).join(&name).is_file());
+                if held {
+                    verified += 1;
+                } else {
+                    missing.push(format!(
+                        "{image} needs {name}\\{key} — symchk \"{image}\" /s \"srv*D:\\remu64-symbols*{SYMBOL_SERVER}\""
+                    ));
+                }
+            }
+            Err(why) => missing.push(format!("{image}: its PDB key is unknown, {why}")),
+        }
+    }
+    (verified, missing)
 }
 
 /// `pefile.__version__` through the first Python that imports it —
@@ -2624,10 +2760,10 @@ fn preflight(facts: HostFacts) -> Result<(), String> {
         );
     }
     let symbol_line = format!(
-        "  - the symbol store lacks {} PDB(s) the strict PDB legs compare: {}. Roots searched: {} (RDEX_SYMBOL_STORE, `;`-separated, else DEFAULT_ROOTS in rdex/tests/symbol_store/mod.rs). Fetch each from the Microsoft public symbol server with `symchk <the image> /s srv*D:\\remu64-symbols*https://msdl.microsoft.com/download/symbols`; that file names the images. Under the RDEX_REQUIRE_* variables these legs fail by name at step 5; they do not skip",
+        "  - the symbol store lacks the PDB of {} image(s) the strict PDB legs compare, by the exact name, GUID and age each image's RSDS record gives (a Windows update changes every one). Roots searched: {} (RDEX_SYMBOL_STORE, `;`-separated, else DEFAULT_ROOTS in rdex/tests/symbol_store/mod.rs, whose GATE_IMAGES is the list). Fetch each from the Microsoft public symbol server with the command beside it:\n      {}\n    Under the RDEX_REQUIRE_* variables these legs fail by name at step 5; they do not skip",
         facts.missing_pdbs.len(),
-        facts.missing_pdbs.join(", "),
-        facts.symbol_roots.join("; ")
+        facts.symbol_roots.join("; "),
+        facts.missing_pdbs.join("\n      ")
     );
     if !facts.missing_pdbs.is_empty() {
         missing.push(&symbol_line);
@@ -4206,9 +4342,12 @@ fn run_gate() -> ExitCode {
     let total = GATE.len() + 1;
 
     eprintln!("== [1/{total}] preflight ==");
-    if let Err(why) = preflight(HostFacts::detect()) {
+    let facts = HostFacts::detect();
+    let store_line = symbol_store_pass_line(&facts);
+    if let Err(why) = preflight(facts) {
         return fail("preflight", &why, 1);
     }
+    eprintln!("{store_line}");
     eprintln!(
         "host: x86-64 Windows with AVX — the differential oracle will really run; {}; pefile {}",
         semver_checks_version().unwrap_or_else(|| "cargo-semver-checks (version unknown)".into()),
@@ -4467,6 +4606,7 @@ mod tests {
         semver_checks: true,
         pefile: true,
         missing_pdbs: Vec::new(),
+        verified_pdbs: 0,
         symbol_roots: Vec::new(),
     };
 
@@ -4476,21 +4616,31 @@ mod tests {
     }
 
     /// Task HOS: a host whose symbol store lacks a PDB a strict leg compares
-    /// is refused at the pre-flight, naming the PDB, the roots it looked in
-    /// and the fetch line — never a leg that reads zero, and never a red
-    /// twenty minutes later without the list.
+    /// is refused at the pre-flight, naming each image, the roots it looked
+    /// in and the fetch command — never a leg that reads zero, and never a
+    /// red twenty minutes later one module per run.
     #[test]
     fn a_host_whose_symbol_store_lacks_a_pdb_is_refused_by_name() {
         let err = preflight(HostFacts {
-            missing_pdbs: vec!["wkernelbase.pdb".to_string(), "wuser32.pdb".to_string()],
+            missing_pdbs: vec![
+                "C:\\Windows\\SysWOW64\\kernelbase.dll needs wkernelbase.pdb\\F1C6 — symchk …"
+                    .to_string(),
+                "C:\\Windows\\SysWOW64\\user32.dll needs wuser32.pdb\\710C — symchk …".to_string(),
+            ],
             symbol_roots: vec!["D:\\empty".to_string()],
             ..CAPABLE
         })
         .expect_err("a store missing a gate PDB must not pass the pre-flight");
-        assert!(err.contains("lacks 2 PDB(s)"), "{err}");
-        assert!(err.contains("wkernelbase.pdb, wuser32.pdb"), "{err}");
+        assert!(err.contains("the PDB of 2 image(s)"), "{err}");
+        assert!(
+            err.contains("SysWOW64\\kernelbase.dll needs wkernelbase.pdb"),
+            "{err}"
+        );
+        assert!(
+            err.contains("SysWOW64\\user32.dll needs wuser32.pdb"),
+            "{err}"
+        );
         assert!(err.contains("Roots searched: D:\\empty"), "{err}");
-        assert!(err.contains("msdl.microsoft.com"), "{err}");
         assert!(err.contains("do not skip"), "{err}");
     }
 
@@ -4498,16 +4648,102 @@ mod tests {
     /// `rdex/tests/symbol_store/mod.rs`, so a reshaped constant would make
     /// them empty and the check vacuous — an instrument that cannot fail.
     /// Held here: both lists are read, the defaults name the project's store
-    /// on `D:`, and every entry is a `.pdb` name.
+    /// on `D:`, and every entry is an image under `C:\Windows`, the SysWOW64
+    /// twins among them.
     #[test]
     fn the_symbol_store_lists_are_read_from_their_file() {
         let roots = const_string_list(SYMBOL_STORE_SOURCE, "DEFAULT_ROOTS");
         assert_eq!(roots, vec!["D:\\remu64-symbols", "C:\\Symbols"]);
-        let pdbs = const_string_list(SYMBOL_STORE_SOURCE, "GATE_PDBS");
-        assert!(pdbs.len() >= 20, "{pdbs:?}");
-        assert!(pdbs.iter().all(|p| p.ends_with(".pdb")), "{pdbs:?}");
-        assert!(pdbs.contains(&"wkernelbase.pdb".to_string()), "{pdbs:?}");
-        assert!(missing_gate_pdbs(&[]).len() == pdbs.len());
+        let images = const_string_list(SYMBOL_STORE_SOURCE, "GATE_IMAGES");
+        assert!(images.len() >= 20, "{images:?}");
+        assert!(
+            images.iter().all(|p| p.starts_with("C:\\Windows\\")),
+            "{images:?}"
+        );
+        assert!(
+            images.contains(&"C:\\Windows\\SysWOW64\\combase.dll".to_string()),
+            "{images:?}"
+        );
+        let (verified, missing) = check_gate_pdbs(&[]);
+        assert_eq!((verified, missing.len()), (0, images.len()), "{missing:?}");
+    }
+
+    /// Task HOS fix round 1, the defect the review found: `System32` and
+    /// `SysWOW64` `combase.dll` both name `combase.pdb`, with different keys,
+    /// and a pre-flight that looked for the name alone passed a store holding
+    /// only the x64 one (measured red on 9a74c52: its `missing_gate_pdbs`
+    /// did not name combase). Here a store with exactly the x64 key is built
+    /// from the image's own record, and the SysWOW64 twin is named with its
+    /// key while the x64 one is verified.
+    #[cfg(windows)]
+    #[test]
+    fn a_store_with_only_the_x64_combase_key_is_refused_naming_the_syswow64_twin() {
+        let x64 = std::fs::read("C:\\Windows\\System32\\combase.dll").unwrap();
+        let x86 = std::fs::read("C:\\Windows\\SysWOW64\\combase.dll").unwrap();
+        let (name, key) = rsds_key(&x64).unwrap();
+        let (x86_name, x86_key) = rsds_key(&x86).unwrap();
+        assert_eq!(
+            (name.as_str(), x86_name.as_str()),
+            ("combase.pdb", "combase.pdb")
+        );
+        assert_ne!(key, x86_key, "the twins' keys are the point of this test");
+        let root = std::env::temp_dir().join(format!("xtask-hos-store-{}", std::process::id()));
+        let dir = root.join(&name).join(&key);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(&name), b"").unwrap();
+        let (verified, missing) = check_gate_pdbs(&[root.display().to_string()]);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(verified, 1, "{missing:?}");
+        let twin = format!("C:\\Windows\\SysWOW64\\combase.dll needs combase.pdb\\{x86_key}");
+        assert!(
+            missing.iter().any(|line| line.starts_with(&twin)),
+            "{twin}\n{missing:#?}"
+        );
+        assert!(
+            !missing
+                .iter()
+                .any(|line| line.starts_with("C:\\Windows\\System32\\combase.dll")),
+            "{missing:#?}"
+        );
+        let err = preflight(HostFacts {
+            missing_pdbs: missing,
+            symbol_roots: vec![root.display().to_string()],
+            ..CAPABLE
+        })
+        .expect_err("a store without the SysWOW64 combase key must be refused");
+        assert!(err.contains(&twin), "{err}");
+    }
+
+    /// The pre-flight reads the `RSDS` record the way `symstore` spells the
+    /// key: `SysWOW64\ntdll.dll` names `wntdll.pdb`, and the key is 32 hex
+    /// digits of GUID and the age.
+    #[cfg(windows)]
+    #[test]
+    fn the_rsds_record_is_read_as_symstore_spells_it() {
+        let (name, key) =
+            rsds_key(&std::fs::read("C:\\Windows\\SysWOW64\\ntdll.dll").unwrap()).unwrap();
+        assert_eq!(name, "wntdll.pdb");
+        assert!(key.len() > 32, "{key}");
+        assert!(
+            key.chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_lowercase()),
+            "{key}"
+        );
+        assert!(rsds_key(b"not a PE").is_err());
+    }
+
+    /// The pass line names the roots it verified (fix round 1).
+    #[test]
+    fn the_store_pass_line_names_its_roots() {
+        let line = symbol_store_pass_line(&HostFacts {
+            verified_pdbs: 25,
+            symbol_roots: vec!["D:\\remu64-symbols".into(), "C:\\Symbols".into()],
+            ..CAPABLE
+        });
+        assert_eq!(
+            line,
+            "symbol store: the PDBs of 25 image(s) verified by name, GUID and age in D:\\remu64-symbols; C:\\Symbols"
+        );
     }
 
     #[test]
@@ -4611,6 +4847,7 @@ mod tests {
             semver_checks: false,
             pefile: false,
             missing_pdbs: vec!["wntdll.pdb".to_string()],
+            verified_pdbs: 0,
             symbol_roots: Vec::new(),
         })
         .expect_err("nothing about this host can run the oracle");
