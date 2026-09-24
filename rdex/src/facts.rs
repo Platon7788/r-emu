@@ -35,8 +35,10 @@
 //!   `create_memory`, `get_architecture`, `captured_ranges`, `handles`),
 //!   name no type outside this module** other than `std`'s and `anyhow`'s —
 //!   which is why [`TypeInfo`] (the optional argument of
-//!   [`pointer_tables_with_diagnostics`]) is here, and why two items are
-//!   remu64's rather than rdex's, [`MemoryTrait`] and [`Permission`].
+//!   [`pointer_tables_with_diagnostics`]) is here, and why three items are
+//!   remu64's rather than rdex's, [`MemoryTrait`], [`Permission`] and
+//!   (since version 7) [`MemoryRegionRef`], what `MemoryTrait::find_region`
+//!   answers.
 //!   [`ThreadContext`] and [`DynamicFunctionTable`] are here as dump facts
 //!   (a thread's registers, a dump's runtime function tables), which is
 //!   what the facade is for. The inherent methods of the types here
@@ -54,6 +56,17 @@
 //!   private fields; [`Token`] is the exception, a `pub u32` newtype, because
 //!   an ECMA-335 token is a `u32` by definition. `FunctionMap`'s `==` means
 //!   "the same facts", diagnostics excluded — see its doc.
+//! * **Since version 7 (task FACADE2, the owner-relayed request of
+//!   2026-09-24):** what VectRE still reached past the facade for. A
+//!   [`PeImage`]'s sections ([`MappedSection`], out of `PeImage::sections`)
+//!   and the image as read-only guest memory ([`ImageMemory`], out of
+//!   `PeImage::as_memory`); [`MemoryRegionRef`]; and the imports rebuilt out
+//!   of a dump by address — [`rebuild_imports_from_memory`] and its typed
+//!   and diagnostics doors, [`rebuild_delay_imports_from_memory`],
+//!   [`find_iat_candidates`] — with what their signatures name
+//!   ([`ExportsOf`], [`RebuiltImports`], [`UnresolvedSlot`],
+//!   [`PeImportsRebuildError`]) and the reader of the range the rebuild takes
+//!   ([`iat_range_from_memory`]).
 //! * **What is not in it:** deeper payloads (the class and vtable ids inside a
 //!   [`TableShape`] or a [`TypeInfo`], the jump-table sites, the unwind
 //!   codes), the managed metadata's own types
@@ -105,12 +118,14 @@
 /// what each version changed.
 ///
 /// To hear about every such change at one line of your build:
-/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 6);`.
-pub const FACTS_VERSION: u32 = 6;
+/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 7);`.
+pub const FACTS_VERSION: u32 = 7;
 
-// ── PE image: loading a file, the headers of a mapped one ──────────────────
+// ── PE image: a file, its sections, as memory, a mapped one's headers ──────
 pub use crate::limits::MAX_IMAGE_SIZE;
-pub use crate::pe_image::{MappedHeaders, PeImage, PeLoadError, mapped_headers};
+pub use crate::pe_image::{
+    ImageMemory, MappedHeaders, MappedSection, PeImage, PeLoadError, mapped_headers,
+};
 pub use crate::pe_inspect::PeInspect;
 
 // ── Exports: of a file, of a module mapped in a dump ───────────────────────
@@ -128,6 +143,15 @@ pub use crate::pe_imports::{
     read_pe_imports_from_memory_with_notes, read_pe_imports_from_memory_with_notes_typed,
     read_pe_imports_typed, read_pe_imports_with_diagnostics, read_pe_imports_with_notes,
     read_pe_imports_with_notes_typed,
+};
+
+// ── Imports rebuilt out of a dump: the IAT read back by address (FACADE2) ──
+pub use crate::pe_imports::iat_range_from_memory;
+pub use crate::pe_imports_rebuild::{
+    ExportsOf, PeImportsRebuildError, RebuiltImports, UnresolvedSlot, find_iat_candidates,
+    find_iat_candidates_typed, rebuild_delay_imports_from_memory,
+    rebuild_delay_imports_from_memory_typed, rebuild_imports_from_memory,
+    rebuild_imports_from_memory_typed, rebuild_imports_from_memory_with_diagnostics,
 };
 
 // ── Exception directory: `.pdata`, chains, handler names ───────────────────
@@ -176,5 +200,5 @@ pub use crate::thread_context::ThreadContext;
 // ── Diagnostics: what a reader skipped, noted or refused ───────────────────
 pub use crate::diagnostics::{Diagnostics, Refusal, Severity};
 
-// ── Memory: remu64's two types the signatures above take and return ────────
-pub use remu64::memory::{MemoryTrait, Permission};
+// ── Memory: remu64's three types the signatures above take and return ──────
+pub use remu64::memory::{MemoryRegionRef, MemoryTrait, Permission};

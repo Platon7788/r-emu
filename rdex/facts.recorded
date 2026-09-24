@@ -155,3 +155,24 @@ baseline: 9a517392ace9edb0e38ca1fcae9efa7138b6db09
 
 version 6 breaking: 2026-09-24 (wave 6 task H2-D) rdex::winapi::object::CreateOutcome gains TableFull, HandleTable::open_named and HandleTable::duplicate return Result<Option<u64>, IssueRefusal> (duplicate takes close_source), and rdex::winapi::etw::EtwProviders::register returns Result<u64, RegisterRefusal>: the handle table and the ETW pool hold the limits measured on the host. No facade item is changed.
 baseline: e97cfe24a88fd6ca1bde00c3530431d8899dde62
+
+version 7 additive 2026-09-24 (task FACADE2, the owner-relayed VectRE request of 2026-09-24: a PeImage's sections and the image as memory, MemoryRegionRef, and the imports rebuilt out of a dump with the types their signatures name)
+baseline: e97cfe24a88fd6ca1bde00c3530431d8899dde62
+# PE image: its sections, the image as read-only guest memory
++ pe_image::MappedSection
++ pe_image::ImageMemory
+# Imports rebuilt out of a dump (wave 6 task 7's readers)
++ pe_imports::iat_range_from_memory
++ pe_imports_rebuild::ExportsOf
++ pe_imports_rebuild::PeImportsRebuildError
++ pe_imports_rebuild::RebuiltImports
++ pe_imports_rebuild::UnresolvedSlot
++ pe_imports_rebuild::find_iat_candidates
++ pe_imports_rebuild::find_iat_candidates_typed
++ pe_imports_rebuild::rebuild_delay_imports_from_memory
++ pe_imports_rebuild::rebuild_delay_imports_from_memory_typed
++ pe_imports_rebuild::rebuild_imports_from_memory
++ pe_imports_rebuild::rebuild_imports_from_memory_typed
++ pe_imports_rebuild::rebuild_imports_from_memory_with_diagnostics
+# Memory (remu64's): what MemoryTrait::find_region answers
++ remu64::memory::MemoryRegionRef
