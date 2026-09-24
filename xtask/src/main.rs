@@ -2446,6 +2446,11 @@ struct HostFacts {
     /// and a monthly update changes every key while every name stays (fix
     /// round 1).
     missing_pdbs: Vec<String>,
+    /// The images of `GATE_IMAGES` whose PDB key could not be read at all
+    /// (the image is not on this host, or its `RSDS` record is not there or
+    /// not well formed), one line each — counted apart from `missing_pdbs`,
+    /// because no store could answer for them (fix round 2).
+    unreadable_pdb_keys: Vec<String>,
     /// How many images' PDBs were found by their exact key.
     verified_pdbs: usize,
     /// The roots `missing_pdbs` was looked for in: `RDEX_SYMBOL_STORE`'s,
@@ -2456,7 +2461,7 @@ struct HostFacts {
 impl HostFacts {
     fn detect() -> Self {
         let symbol_roots = symbol_store_roots();
-        let (verified_pdbs, missing_pdbs) = check_gate_pdbs(&symbol_roots);
+        let check = check_gate_pdbs(&symbol_roots);
         HostFacts {
             windows: cfg!(windows),
             x86_64: cfg!(target_arch = "x86_64"),
@@ -2468,8 +2473,9 @@ impl HostFacts {
             mode32: cfg!(windows) && cfg!(target_arch = "x86_64"),
             semver_checks: semver_checks_version().is_some(),
             pefile: pefile_version().is_some(),
-            missing_pdbs,
-            verified_pdbs,
+            missing_pdbs: check.missing,
+            unreadable_pdb_keys: check.unreadable,
+            verified_pdbs: check.verified,
             symbol_roots,
         }
     }
@@ -2525,13 +2531,13 @@ fn symbol_store_roots() -> Vec<String> {
 fn rsds_key(image: &[u8]) -> Result<(String, String), String> {
     let u16_at = |at: usize| {
         image
-            .get(at..at + 2)
+            .get(at..at.saturating_add(2))
             .map(|b| u16::from_le_bytes([b[0], b[1]]))
             .ok_or_else(|| format!("truncated at {at:#x}"))
     };
     let u32_at = |at: usize| {
         image
-            .get(at..at + 4)
+            .get(at..at.saturating_add(4))
             .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
             .ok_or_else(|| format!("truncated at {at:#x}"))
     };
@@ -2539,21 +2545,28 @@ fn rsds_key(image: &[u8]) -> Result<(String, String), String> {
         return Err("no MZ header".into());
     }
     let pe = u32_at(0x3C)? as usize;
-    if image.get(pe..pe + 4) != Some(b"PE\0\0") {
+    if image.get(pe..pe.saturating_add(4)) != Some(b"PE\0\0") {
         return Err("no PE signature".into());
     }
     let sections = u16_at(pe + 6)? as usize;
     let optional_size = u16_at(pe + 20)? as usize;
     let optional = pe + 24;
-    let directories = match u16_at(optional)? {
-        0x10B => optional + 96,
-        0x20B => optional + 112,
+    // Where the data directories start inside the optional header, and where
+    // `NumberOfRvaAndSizes` is (fix round 2: a short optional header, or one
+    // declaring fewer than seven directories, has no debug entry, and the
+    // bytes past it are the section table).
+    let (directories_at, count_at) = match u16_at(optional)? {
+        0x10B => (96, 92),
+        0x20B => (112, 108),
         magic => return Err(format!("optional header magic {magic:#x}")),
     };
-    let (debug_rva, debug_size) = (
-        u32_at(directories + 6 * 8)?,
-        u32_at(directories + 6 * 8 + 4)?,
-    );
+    const DEBUG: usize = 6;
+    let debug_entry_end = directories_at + (DEBUG + 1) * 8;
+    if optional_size < debug_entry_end || (u32_at(optional + count_at)? as usize) <= DEBUG {
+        return Err("no debug directory entry".into());
+    }
+    let entry = optional + directories_at + DEBUG * 8;
+    let (debug_rva, debug_size) = (u32_at(entry)?, u32_at(entry + 4)?);
     if debug_rva == 0 {
         return Err("no debug directory".into());
     }
@@ -2567,21 +2580,26 @@ fn rsds_key(image: &[u8]) -> Result<(String, String), String> {
             let raw_pointer = u32_at(header + 20)?;
             let span = virtual_size.max(raw_size);
             if rva >= virtual_address && rva - virtual_address < span {
-                return Ok((raw_pointer + (rva - virtual_address)) as usize);
+                // Fix round 2: a crafted `PointerToRawData` near `u32::MAX`
+                // must be a named refusal, not an overflow panic.
+                return raw_pointer
+                    .checked_add(rva - virtual_address)
+                    .map(|offset| offset as usize)
+                    .ok_or_else(|| "section offset overflows".to_string());
             }
         }
         Err(format!("RVA {rva:#x} is in no section"))
     };
     let debug = file_offset(debug_rva)?;
     for entry in 0..(debug_size as usize / 28) {
-        let at = debug + entry * 28;
-        if u32_at(at + 12)? != 2 {
+        let at = debug.saturating_add(entry * 28);
+        if u32_at(at.saturating_add(12))? != 2 {
             continue; // not IMAGE_DEBUG_TYPE_CODEVIEW
         }
-        let size = u32_at(at + 16)? as usize;
-        let record = u32_at(at + 24)? as usize;
+        let size = u32_at(at.saturating_add(16))? as usize;
+        let record = u32_at(at.saturating_add(24))? as usize;
         let bytes = image
-            .get(record..record + size)
+            .get(record..record.saturating_add(size))
             .ok_or("the CodeView record is past the end of the file")?;
         if bytes.len() < 25 || &bytes[..4] != b"RSDS" {
             continue;
@@ -2625,13 +2643,25 @@ fn symbol_store_pass_line(facts: &HostFacts) -> String {
     )
 }
 
-/// Every image of `GATE_IMAGES` checked against `roots`: how many have the
-/// exact `root\name\<key>\name` in some root, and one line for each that
-/// does not (or whose `RSDS` record could not be read), naming the image,
-/// the PDB and its key, and the command that fetches it.
-fn check_gate_pdbs(roots: &[String]) -> (usize, Vec<String>) {
-    let mut verified = 0;
-    let mut missing = Vec::new();
+/// What [`check_gate_pdbs`] found: the images whose PDB is held by its exact
+/// key, one line per image whose PDB is not (with the command that fetches
+/// it), and one line per image whose key could not be read at all — counted
+/// apart, because "the store lacks it" is not what a missing or malformed
+/// image means (fix round 2).
+#[derive(Debug, Default)]
+struct StoreCheck {
+    verified: usize,
+    missing: Vec<String>,
+    unreadable: Vec<String>,
+}
+
+/// Every image of `GATE_IMAGES` checked against `roots`. The fetch command
+/// on a missing line names the first root searched as the downstream store
+/// (fix round 2: it named `D:\remu64-symbols` whatever `RDEX_SYMBOL_STORE`
+/// said), or the default store when there is no root at all.
+fn check_gate_pdbs(roots: &[String]) -> StoreCheck {
+    let mut check = StoreCheck::default();
+    let downstream = roots.first().map_or("D:\\remu64-symbols", String::as_str);
     for image in const_string_list(SYMBOL_STORE_SOURCE, "GATE_IMAGES") {
         let key = std::fs::read(&image)
             .map_err(|e| format!("cannot be read: {e}"))
@@ -2642,17 +2672,17 @@ fn check_gate_pdbs(roots: &[String]) -> (usize, Vec<String>) {
                     .iter()
                     .any(|root| Path::new(root).join(&name).join(&key).join(&name).is_file());
                 if held {
-                    verified += 1;
+                    check.verified += 1;
                 } else {
-                    missing.push(format!(
-                        "{image} needs {name}\\{key} — symchk \"{image}\" /s \"srv*D:\\remu64-symbols*{SYMBOL_SERVER}\""
+                    check.missing.push(format!(
+                        "{image} needs {name}\\{key} — symchk \"{image}\" /s \"srv*{downstream}*{SYMBOL_SERVER}\""
                     ));
                 }
             }
-            Err(why) => missing.push(format!("{image}: its PDB key is unknown, {why}")),
+            Err(why) => check.unreadable.push(format!("{image}: {why}")),
         }
     }
-    (verified, missing)
+    check
 }
 
 /// `pefile.__version__` through the first Python that imports it —
@@ -2767,6 +2797,14 @@ fn preflight(facts: HostFacts) -> Result<(), String> {
     );
     if !facts.missing_pdbs.is_empty() {
         missing.push(&symbol_line);
+    }
+    let unreadable_line = format!(
+        "  - {} image(s) whose PDB key could not be read, so no store can be checked for them (the strict PDB legs compare these images, listed in GATE_IMAGES in rdex/tests/symbol_store/mod.rs):\n      {}",
+        facts.unreadable_pdb_keys.len(),
+        facts.unreadable_pdb_keys.join("\n      ")
+    );
+    if !facts.unreadable_pdb_keys.is_empty() {
+        missing.push(&unreadable_line);
     }
     if missing.is_empty() {
         return Ok(());
@@ -4606,6 +4644,7 @@ mod tests {
         semver_checks: true,
         pefile: true,
         missing_pdbs: Vec::new(),
+        unreadable_pdb_keys: Vec::new(),
         verified_pdbs: 0,
         symbol_roots: Vec::new(),
     };
@@ -4664,7 +4703,8 @@ mod tests {
             images.contains(&"C:\\Windows\\SysWOW64\\combase.dll".to_string()),
             "{images:?}"
         );
-        let (verified, missing) = check_gate_pdbs(&[]);
+        let check = check_gate_pdbs(&[]);
+        let (verified, missing) = (check.verified, check.missing);
         assert_eq!((verified, missing.len()), (0, images.len()), "{missing:?}");
     }
 
@@ -4691,7 +4731,9 @@ mod tests {
         let dir = root.join(&name).join(&key);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(&name), b"").unwrap();
-        let (verified, missing) = check_gate_pdbs(&[root.display().to_string()]);
+        let check = check_gate_pdbs(&[root.display().to_string()]);
+        let (verified, missing) = (check.verified, check.missing);
+        assert!(check.unreadable.is_empty(), "{:?}", check.unreadable);
         std::fs::remove_dir_all(&root).unwrap();
         assert_eq!(verified, 1, "{missing:?}");
         let twin = format!("C:\\Windows\\SysWOW64\\combase.dll needs combase.pdb\\{x86_key}");
@@ -4714,6 +4756,100 @@ mod tests {
         assert!(err.contains(&twin), "{err}");
     }
 
+    /// A PE32+ image cut to what `rsds_key` reads (fix round 2): one section
+    /// at RVA 0x1000 whose `PointerToRawData` is `raw_pointer`, an optional
+    /// header of `optional_size` bytes declaring `rva_count` data
+    /// directories, and the debug entry (index 6) at RVA 0x1010, 28 bytes.
+    fn crafted_pe(optional_size: u16, rva_count: u32, raw_pointer: u32) -> Vec<u8> {
+        let mut b = vec![0u8; 0x400];
+        b[..2].copy_from_slice(b"MZ");
+        b[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        b[0x80..0x84].copy_from_slice(b"PE\0\0");
+        let coff = 0x84;
+        b[coff + 2..coff + 4].copy_from_slice(&1u16.to_le_bytes());
+        b[coff + 16..coff + 18].copy_from_slice(&optional_size.to_le_bytes());
+        let optional = coff + 20;
+        b[optional..optional + 2].copy_from_slice(&0x20Bu16.to_le_bytes());
+        b[optional + 108..optional + 112].copy_from_slice(&rva_count.to_le_bytes());
+        let debug = optional + 112 + 6 * 8;
+        b[debug..debug + 4].copy_from_slice(&0x1010u32.to_le_bytes());
+        b[debug + 4..debug + 8].copy_from_slice(&28u32.to_le_bytes());
+        let section = optional + usize::from(optional_size);
+        b[section + 8..section + 12].copy_from_slice(&0x1000u32.to_le_bytes());
+        b[section + 12..section + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+        b[section + 16..section + 20].copy_from_slice(&0x200u32.to_le_bytes());
+        b[section + 20..section + 24].copy_from_slice(&raw_pointer.to_le_bytes());
+        b
+    }
+
+    /// The control: a well-formed crafted header parses as far as the debug
+    /// directory, which holds no CodeView entry.
+    #[test]
+    fn a_crafted_header_is_read_as_far_as_its_debug_directory() {
+        assert_eq!(
+            rsds_key(&crafted_pe(240, 16, 0x200)),
+            Err("no RSDS record in the debug directory".to_string())
+        );
+    }
+
+    /// Fix round 2: a `PointerToRawData` near `u32::MAX` is a named refusal,
+    /// never an overflow panic in a dev-profile pre-flight.
+    #[test]
+    fn a_section_offset_that_overflows_is_refused_by_name() {
+        assert_eq!(
+            rsds_key(&crafted_pe(240, 16, 0xFFFF_FFF8)),
+            Err("section offset overflows".to_string())
+        );
+    }
+
+    /// Fix round 2: an optional header too short to hold the debug entry, or
+    /// declaring six data directories or fewer, has no debug directory — its
+    /// bytes past the end are the section table, never read as one.
+    #[test]
+    fn a_header_without_a_debug_entry_is_refused_by_name() {
+        for (optional_size, rva_count) in [(112u16, 16u32), (167, 16), (240, 6), (240, 0)] {
+            assert_eq!(
+                rsds_key(&crafted_pe(optional_size, rva_count, 0x200)),
+                Err("no debug directory entry".to_string()),
+                "SizeOfOptionalHeader {optional_size}, NumberOfRvaAndSizes {rva_count}"
+            );
+        }
+    }
+
+    /// Fix round 2: the fetch command names the first root searched, not the
+    /// default store, when `RDEX_SYMBOL_STORE` names another.
+    #[cfg(windows)]
+    #[test]
+    fn the_fetch_command_names_the_first_root_searched() {
+        let check = check_gate_pdbs(&["E:\\elsewhere".to_string(), "C:\\Symbols".to_string()]);
+        assert!(!check.missing.is_empty());
+        assert!(
+            check
+                .missing
+                .iter()
+                .all(|line| line.contains("\"srv*E:\\elsewhere*https://msdl.microsoft.com")),
+            "{:#?}",
+            check.missing
+        );
+    }
+
+    /// Fix round 2: an image whose key cannot be read is counted as such,
+    /// not as a PDB the store lacks.
+    #[test]
+    fn an_unreadable_image_is_counted_apart_from_a_missing_pdb() {
+        let err = preflight(HostFacts {
+            unreadable_pdb_keys: vec![
+                "C:\\Windows\\System32\\gone.dll: cannot be read".to_string(),
+            ],
+            ..CAPABLE
+        })
+        .expect_err("an image whose key cannot be read must not pass");
+        assert!(
+            err.contains("1 image(s) whose PDB key could not be read"),
+            "{err}"
+        );
+        assert!(!err.contains("lacks the PDB"), "{err}");
+    }
     /// The pre-flight reads the `RSDS` record the way `symstore` spells the
     /// key: `SysWOW64\ntdll.dll` names `wntdll.pdb`, and the key is 32 hex
     /// digits of GUID and the age.
@@ -4847,11 +4983,13 @@ mod tests {
             semver_checks: false,
             pefile: false,
             missing_pdbs: vec!["wntdll.pdb".to_string()],
+            unreadable_pdb_keys: vec!["C:/nowhere.dll: cannot be read".to_string()],
             verified_pdbs: 0,
             symbol_roots: Vec::new(),
         })
         .expect_err("nothing about this host can run the oracle");
         assert!(err.contains("the symbol store lacks"), "{err}");
+        assert!(err.contains("whose PDB key could not be read"), "{err}");
         assert!(err.contains("not Windows"), "{err}");
         assert!(err.contains("not x86-64"), "{err}");
         assert!(err.contains("no AVX"), "{err}");

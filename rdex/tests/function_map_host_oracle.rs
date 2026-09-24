@@ -265,8 +265,13 @@ const X86_COVERAGE_RATCHETS: &[(&str, usize)] = &[
 /// precision they print is 97.5% (kernelbase), 93.9% (kernel32), 99.8%
 /// (combase), 65.4% (ucrtbase) and 97.8% (user32).
 ///
-/// ucrtbase's 493 false candidates, classified from a look at all of them
-/// (fix round 1, 2026-09-24): 487 lie **inside** a PDB function and are the
+/// ucrtbase's 493 false candidates — a **one-off look, 2026-09-24, not a
+/// gated measurement**. Method: a temporary print in this leg (not kept)
+/// placed each false candidate against the PDB's functions (inside one's
+/// extent, after one with no end, or neither) with its first eight bytes;
+/// the shapes were tallied by hand, one was read in context, and the file
+/// was searched for each address as a little-endian pointer. What it
+/// found: 487 lie **inside** a PDB function and are the
 /// normal-path `call` MSVC x86 makes into a `__finally` block of that same
 /// function — the termination handler run as a local subroutine. 390 of
 /// them are the eight bytes `mov cl, bl; call <unlock>; ret`, 375 of those
