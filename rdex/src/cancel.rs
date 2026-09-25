@@ -437,8 +437,21 @@ fn reap(buried: Buried) {
             .name("rdex-cancel-reaper".to_string())
             .spawn(move || {
                 for batch in receiver {
-                    drop(batch);
-                    BACKLOG.fetch_sub(1, Ordering::Release);
+                    // The count comes down whatever the drop does (fix
+                    // round 3, R7): a value whose `Drop` panics is caught
+                    // here, so the thread lives on and the next batch is
+                    // freed on it — no rdex type panics in `Drop`, but a
+                    // buried value is a caller's data shape too. The guard
+                    // decrements even if the catch itself were to unwind.
+                    struct Freed;
+                    impl Drop for Freed {
+                        fn drop(&mut self) {
+                            BACKLOG.fetch_sub(1, Ordering::Release);
+                        }
+                    }
+                    let freed = Freed;
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(batch)));
+                    drop(freed);
                 }
             })
             .ok()
@@ -463,7 +476,12 @@ static BACKLOG: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize:
 /// latency tests, which wait for zero before they time a run: a free in
 /// flight shares the process heap with the run being timed, and back-to-back
 /// cancels of Chromium-sized builds are the test's pattern, not a caller's
-/// (fix round 1). Not part of the supported surface.
+/// (fix round 1). **Not part of the supported surface and not in the
+/// `rdex::facts` facade**: a test hook, `#[doc(hidden)]`, that a later
+/// version may rename or remove without a facts version (fix round 3, R8).
+/// Measured interference for a caller who does not wait (the re-review's
+/// probe, release, VectRE's shape): a reaper freeing a cancelled Chromium
+/// build added at most 8 ms to the largest gap of a concurrent build.
 #[doc(hidden)]
 pub fn reaper_backlog() -> usize {
     BACKLOG.load(Ordering::Acquire)
@@ -708,6 +726,60 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("the buried value is freed");
         assert_eq!(freed_on.as_deref(), Some("rdex-cancel-reaper"));
+    }
+
+    /// R7 (fix round 3): a buried value whose `Drop` panics does not take
+    /// the reaper with it — the next cancelled call's work is still freed on
+    /// the reaper thread, and the backlog returns to zero.
+    #[test]
+    fn a_panicking_drop_does_not_kill_the_reaper() {
+        struct Bomb;
+        impl Drop for Bomb {
+            fn drop(&mut self) {
+                panic!("a buried value whose Drop panics");
+            }
+        }
+        struct Tell(std::sync::mpsc::Sender<Option<String>>);
+        impl Drop for Tell {
+            fn drop(&mut self) {
+                let _ = self
+                    .0
+                    .send(std::thread::current().name().map(str::to_string));
+            }
+        }
+        // The panic's message would otherwise print on the reaper thread.
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let probe: CancelProbe = Arc::new(|| true);
+        {
+            let checkpoint = Checkpoint::new(Some(&probe));
+            assert!(checkpoint.poll());
+            checkpoint.bury(Bomb);
+        }
+        let (sender, receiver) = std::sync::mpsc::channel();
+        {
+            let checkpoint = Checkpoint::new(Some(&probe));
+            assert!(checkpoint.poll());
+            checkpoint.bury(Tell(sender));
+        }
+        let freed_on = receiver.recv_timeout(std::time::Duration::from_secs(10));
+        std::panic::set_hook(hook);
+        assert_eq!(
+            freed_on
+                .expect("the value buried after the bomb is freed")
+                .as_deref(),
+            Some("rdex-cancel-reaper"),
+            "the reaper thread survived the panicking Drop and freed the next batch"
+        );
+        let start = std::time::Instant::now();
+        while reaper_backlog() > 0 {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(10),
+                "the backlog is stuck at {} after a panicking Drop",
+                reaper_backlog()
+            );
+            std::thread::yield_now();
+        }
     }
 
     /// The cost of one ask on this build: what the per-ask ceiling of

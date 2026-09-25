@@ -86,7 +86,9 @@
 //!   inherent `PeImage::from_mapped_memory_with` and
 //!   `MinidumpLoader::hidden_modules_with`). Every options type has private
 //!   fields and builder methods only; [`Cancelled`] is `#[non_exhaustive]`.
-//! * **What is not in it:** deeper payloads (the class and vtable ids inside a
+//! * **What is not in it:** the test hook `cancel::reaper_backlog`
+//!   (`#[doc(hidden)]`, task R8 fix round 3: not a supported item, no facts
+//!   version guards it), deeper payloads (the class and vtable ids inside a
 //!   [`TableShape`] or a [`TypeInfo`], the jump-table sites, the unwind
 //!   codes), the managed metadata's own types
 //!   (`clr_metadata::ManagedImage` and the rows under it, behind

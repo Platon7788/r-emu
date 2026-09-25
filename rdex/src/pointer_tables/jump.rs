@@ -1489,12 +1489,13 @@ fn decode_entry(module: &Module<'_>, entries: JumpEntryKind, table: u64, chunk: 
 /// 55 ms on a loaded host, every millisecond the thread's own CPU time).
 const ENTRY_WEIGHT: u64 = 32;
 
-/// `stride` ticked by `entries` table entries — as [`ENTRY_WEIGHT`] bytes
-/// each, at most a stride at a time — and the cancel carried as the fatal
-/// refusal every caller propagates.
-fn tick_entries(stride: &mut Stride<'_, '_>, entries: u64) -> Result<(), SiteError> {
-    let units = u32::try_from(entries.saturating_mul(ENTRY_WEIGHT)).unwrap_or(u32::MAX);
-    if stride.tick_by(units) {
+/// `stride` ticked by one table entry — [`ENTRY_WEIGHT`] bytes — **inside**
+/// the entry loops, so the asks follow the entries (fix round 3, R2: a
+/// whole table charged before its loop was one poll for up to 65,536
+/// checks, 13 ms in one piece); the cancel is carried as the fatal refusal
+/// every caller propagates.
+fn tick_entry(stride: &mut Stride<'_, '_>) -> Result<(), SiteError> {
+    if stride.tick_by(ENTRY_WEIGHT as u32) {
         return Err(SiteError::Fatal(PointerTablesError::Cancelled));
     }
     Ok(())
@@ -1609,13 +1610,13 @@ fn finish_site(
             });
             let from = check.entries;
             registry.reserve(entries - from)?;
-            tick_entries(stride, entries - from)?;
             check.entries = entries;
             for (i, chunk) in bytes
                 .chunks_exact(width as usize)
                 .enumerate()
                 .skip(from as usize)
             {
+                tick_entry(stride)?;
                 registry.entries_read += 1;
                 let t = decode_entry(module, load.entries, load.table, chunk);
                 if t == 0 {
@@ -1670,7 +1671,6 @@ fn finish_site(
     };
     let targets: Option<Vec<u64>> = if held > have {
         registry.reserve(held - have)?;
-        tick_entries(stride, held - have)?;
         if existing.is_none() {
             registry.budget.table().map_err(SiteError::Fatal)?;
             charge.table = true;
@@ -1690,15 +1690,12 @@ fn finish_site(
                 load.table
             ))
         })?;
-        let mut decoded = 0u64;
-        let targets = bytes[(have * width) as usize..]
-            .chunks_exact(width as usize)
-            .map(|chunk| {
-                decoded += 1;
-                decode_entry(module, load.entries, load.table, chunk)
-            })
-            .collect();
-        registry.entries_read += decoded;
+        let mut targets = Vec::with_capacity(more);
+        for chunk in bytes[(have * width) as usize..].chunks_exact(width as usize) {
+            tick_entry(stride)?;
+            targets.push(decode_entry(module, load.entries, load.table, chunk));
+        }
+        registry.entries_read += targets.len() as u64;
         Some(targets)
     } else {
         None
@@ -1826,10 +1823,13 @@ pub(crate) fn analyse(
     let mut plans: Vec<Plan> = Vec::new();
     for (c, code) in unit.codes.iter().enumerate() {
         for at in 0..code.insns.len() {
-            if stride.tick() {
+            let site = &code.insns[at];
+            // Weighed like the decode, by the instruction's length (fix
+            // round 3, R2: one unit per instruction weighed the slice built
+            // at every dispatch site a quarter of a decoded byte).
+            if stride.tick_by(u32::from(site.len() as u8)) {
                 return Err(PointerTablesError::Cancelled);
             }
-            let site = &code.insns[at];
             let stub = match site.flow_control() {
                 FlowControl::IndirectBranch => None,
                 FlowControl::UnconditionalBranch if is_near_branch(site) => {

@@ -327,51 +327,77 @@ struct Asks {
     /// Each thread's last ask (fix round 1, F5): a worker's own gaps.
     threads: std::collections::HashMap<std::thread::ThreadId, Duration>,
     largest_on_one_thread: Duration,
-    /// Each thread's CPU time at its last ask, and how much of the largest
-    /// gap on one thread was that thread's own CPU time (fix round 2): a
-    /// gap the code made and a gap a loaded host made by descheduling the
-    /// thread look the same on the wall clock; the thread's CPU clock tells
-    /// them apart. `None` where the host has no thread clock.
-    threads_cpu: std::collections::HashMap<std::thread::ThreadId, Duration>,
+    /// Each thread's cycle count at its last ask, and how much of the
+    /// largest gap on one thread was that thread's own CPU time (fix round
+    /// 2; fix round 3, R1: the cycle clock, not the scheduler's 15.6 ms
+    /// tick): a gap the code made and a gap a loaded host made by
+    /// descheduling the thread look the same on the wall clock; the
+    /// thread's CPU clock tells them apart. `None` where the host has no
+    /// thread clock.
+    threads_cpu: std::collections::HashMap<std::thread::ThreadId, u64>,
     largest_on_one_thread_cpu: Option<Duration>,
 }
 
-/// The calling thread's CPU time (user and kernel), from the host's thread
-/// clock; `None` off Windows.
+/// The calling thread's CPU cycle count (`QueryThreadCycleTime`: the cycles
+/// the thread was scheduled for, user and kernel, counted by the processor
+/// — not the scheduler's 15.6 ms tick that `GetThreadTimes` reports in);
+/// `None` off Windows.
 #[cfg(windows)]
-fn thread_cpu() -> Option<Duration> {
-    #[repr(C)]
-    #[derive(Default, Clone, Copy)]
-    struct FileTime {
-        low: u32,
-        high: u32,
-    }
+fn thread_cycles() -> Option<u64> {
     unsafe extern "system" {
         fn GetCurrentThread() -> *mut std::ffi::c_void;
-        fn GetThreadTimes(
-            thread: *mut std::ffi::c_void,
-            creation: *mut FileTime,
-            exit: *mut FileTime,
-            kernel: *mut FileTime,
-            user: *mut FileTime,
-        ) -> i32;
+        fn QueryThreadCycleTime(thread: *mut std::ffi::c_void, cycles: *mut u64) -> i32;
     }
-    let mut times = [FileTime::default(); 4];
-    let [creation, exit, kernel, user] = &mut times;
-    // SAFETY: the pseudo handle names this thread, and the four out-pointers
-    // are to live stack values of the type the call writes.
-    let ok = unsafe { GetThreadTimes(GetCurrentThread(), creation, exit, kernel, user) };
-    if ok == 0 {
-        return None;
-    }
-    let ticks = |t: &FileTime| (u64::from(t.high) << 32) | u64::from(t.low);
-    // FILETIME counts 100 ns.
-    Some(Duration::from_nanos((ticks(kernel) + ticks(user)) * 100))
+    let mut cycles = 0u64;
+    // SAFETY: the pseudo handle names this thread, and the out-pointer is to
+    // a live stack `u64`, the type the call writes.
+    let ok = unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut cycles) };
+    (ok != 0).then_some(cycles)
 }
 
 #[cfg(not(windows))]
-fn thread_cpu() -> Option<Duration> {
+fn thread_cycles() -> Option<u64> {
     None
+}
+
+/// Cycles per second of this thread's cycle clock, calibrated once per test
+/// binary by spinning for [`CALIBRATION`] of wall time on a thread that is
+/// running and reading the cycle clock across it. It is a rate, and the
+/// processor's clock moves with its load and its power state, so a CPU
+/// figure converted with it is good to about [`CYCLE_RATE_TOLERANCE`], not
+/// to a cycle; that tolerance is printed beside every figure.
+fn cycle_rate() -> Option<f64> {
+    static RATE: OnceLock<Option<f64>> = OnceLock::new();
+    *RATE.get_or_init(|| {
+        let before = thread_cycles()?;
+        let start = Instant::now();
+        let mut spin = 0u64;
+        while start.elapsed() < CALIBRATION {
+            spin = spin
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            std::hint::black_box(spin);
+        }
+        let elapsed = start.elapsed();
+        let after = thread_cycles()?;
+        let cycles = after.saturating_sub(before);
+        (cycles > 0).then(|| cycles as f64 / elapsed.as_secs_f64())
+    })
+}
+
+/// How long the cycle-rate calibration spins.
+const CALIBRATION: Duration = Duration::from_millis(50);
+
+/// The tolerance printed beside every CPU figure: what frequency scaling
+/// between the calibration and the measured stretch can move a converted
+/// figure by on this class of host (a laptop or desktop part under a
+/// changing load; measured spread of repeated calibrations on this host
+/// stayed inside it).
+const CYCLE_RATE_TOLERANCE: &str = "±10 %";
+
+/// `cycles` as CPU time, through the calibrated rate.
+fn cycles_to_cpu(cycles: u64) -> Option<Duration> {
+    cycle_rate().map(|rate| Duration::from_secs_f64(cycles as f64 / rate))
 }
 
 /// One recorded run of `door`: its asks and its duration.
@@ -388,9 +414,11 @@ fn recorded_run(door: &Door) -> (Asks, Duration) {
         threads_cpu: std::collections::HashMap::new(),
         largest_on_one_thread_cpu: None,
     }));
+    // Calibrated before the run, so the spin is not inside it.
+    let _ = cycle_rate();
     let seen = asks.clone();
     let recording: CancelProbe = Arc::new(move || {
-        let cpu = thread_cpu();
+        let cpu = thread_cycles();
         let mut asks = seen
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -405,7 +433,12 @@ fn recorded_run(door: &Door) -> (Asks, Duration) {
         if own > asks.largest_on_one_thread {
             asks.largest_on_one_thread = own;
             asks.largest_on_one_thread_cpu = match (cpu, asks.threads_cpu.get(&this)) {
-                (Some(now), Some(&then)) => Some(now.saturating_sub(then)),
+                // Capped at the gap: the rate is calibrated once, and a
+                // stretch run at a higher clock than the calibration would
+                // otherwise convert to more CPU time than wall time.
+                (Some(now), Some(&then)) => {
+                    cycles_to_cpu(now.saturating_sub(then)).map(|cpu| cpu.min(own))
+                }
                 _ => None,
             };
         }
@@ -444,10 +477,12 @@ fn stops_within_the_bound(door: &Door) {
     // How much of the largest gap on one thread was that thread's own CPU
     // time: what tells a stretch the code made from a thread the host
     // descheduled (fix round 2; the host these are measured on runs a
-    // virus scanner at full load during the suite).
+    // virus scanner at full load during the suite). From the cycle clock
+    // through a calibrated rate, so a tolerance goes with it (fix round 3,
+    // R1).
     let cpu = |asks: &Asks| match asks.largest_on_one_thread_cpu {
         Some(cpu) => format!(
-            "{:.2} ms of the largest on one thread was that thread's CPU time",
+            "{:.2} ms of the largest on one thread was that thread's CPU time, cycle clock {CYCLE_RATE_TOLERANCE}",
             ms(cpu)
         ),
         None => "no CPU time known for the largest on one thread".to_string(),
@@ -464,6 +499,23 @@ fn stops_within_the_bound(door: &Door) {
             ms(asks.largest_on_one_thread),
             cpu(asks)
         );
+        // The gap on one thread is the work's own gap only where the work is
+        // one thread: VectRE's shape, without `parallel`. Under `parallel` a
+        // section fans out on rayon's pool and the thread that asked before
+        // it is the one that joins it, so its "gap" is the join's wait, not
+        // a stretch without an ask; a worker silent for the whole section
+        // would show there only through the any-thread figure above (fix
+        // round 3, R4; the per-worker recording that would close that is
+        // not in this round).
+        if !cfg!(feature = "parallel") {
+            assert!(
+                asks.largest_on_one_thread < BOUND,
+                "{name}: {:.1} ms passed between two asks on the one thread of a {run} run without the parallel feature; the bound is {} ms ({})",
+                ms(asks.largest_on_one_thread),
+                BOUND.as_millis(),
+                cpu(asks)
+            );
+        }
     };
     // A dump door's first run is on a mapping of the dump made for this
     // test (`dumped()` loads the file afresh for every family), so its
@@ -1963,26 +2015,166 @@ fn every_door_asks_as_often_as_blessed() {
         return;
     }
     let recorded = std::fs::read_to_string(&path).unwrap_or_default();
-    if recorded != now {
-        let recorded: Vec<&str> = recorded.lines().collect();
-        let differ: Vec<String> = now
-            .lines()
-            .filter(|line| !recorded.contains(line))
-            .map(|line| {
-                let key = line.rsplit_once(':').map_or(line, |(key, _)| key);
-                let was = recorded
-                    .iter()
-                    .find(|r| r.rsplit_once(':').map(|(k, _)| k) == Some(key))
-                    .copied()
-                    .unwrap_or("(absent)");
-                format!("  now: {line}\n  was: {was}")
-            })
-            .collect();
-        panic!(
-            "the cancellable doors are not what {ASKS_EXPECTED} blessed — a checkpoint was added, removed or moved, a file that holds one changed, or an input file differs:\n{}\nIf the change is deliberate, rerun with {ASKS_BLESS}=1 and review the diff.",
-            differ.join("\n")
-        );
+    if let Err(why) = compare_asks(&recorded, &now) {
+        panic!("{why}");
     }
+}
+
+/// The bless command, as the messages name it.
+const ASKS_BLESS_COMMAND: &str =
+    "RDEX_CANCEL_ASKS_BLESS=1 cargo test -p rdex --test cancel_latency every_door_asks";
+
+/// `now` against `recorded`, the two texts of `cancel_asks.expected`, each
+/// cause named apart (fix round 3, R6): a **pinned input file** that
+/// changed on this host (a Windows update shipping a new `mshtml.dll` — the
+/// counts after it are the new file's, not a checkpoint's fault), a
+/// **checkpoint source** that changed (the digest), and the **counts**
+/// themselves. `Ok(())` when the texts agree.
+fn compare_asks(recorded: &str, now: &str) -> Result<(), String> {
+    if recorded == now {
+        return Ok(());
+    }
+    let recorded_lines: Vec<&str> = recorded.lines().collect();
+    let key_of = |line: &str| -> Option<String> {
+        let line = line.trim_end();
+        if let Some(rest) = line.strip_prefix("input ") {
+            rest.split_once(':')
+                .map(|(file, _)| format!("input {file}"))
+        } else if line.starts_with("sources-digest:") {
+            Some("sources-digest".to_string())
+        } else if line.starts_with('#') || line.is_empty() {
+            None
+        } else {
+            line.rsplit_once(':').map(|(key, _)| key.to_string())
+        }
+    };
+    let recorded_of = |key: &str| -> Option<&str> {
+        recorded_lines
+            .iter()
+            .find(|r| key_of(r).as_deref() == Some(key))
+            .copied()
+    };
+    let mut inputs: Vec<String> = Vec::new();
+    let mut digest: Option<String> = None;
+    let mut counts: Vec<String> = Vec::new();
+    for line in now.lines() {
+        let Some(key) = key_of(line) else {
+            continue;
+        };
+        let was = recorded_of(&key);
+        if was == Some(line) {
+            continue;
+        }
+        let was = was.unwrap_or("(absent)");
+        if let Some(file) = key.strip_prefix("input ") {
+            let identity = |l: &str| {
+                l.split_once(": ")
+                    .map_or(l.to_string(), |(_, v)| v.to_string())
+            };
+            inputs.push(format!(
+                "the pinned input {file} changed ({}; pinned {})",
+                identity(line),
+                identity(was)
+            ));
+        } else if key == "sources-digest" {
+            digest = Some(format!("  now: {line}\n  was: {was}"));
+        } else {
+            counts.push(format!("  now: {line}\n  was: {was}"));
+        }
+    }
+    if !inputs.is_empty() {
+        return Err(format!(
+            "{}: this host's copy of the file is not the one {ASKS_EXPECTED} was blessed on (a Windows update ships a new one), so the counts below are the new file's and say nothing about the checkpoints — re-bless with `{ASKS_BLESS_COMMAND}` after checking that the new counts are what the new file's size and tables explain{}{}",
+            inputs.join("; "),
+            if counts.is_empty() {
+                String::new()
+            } else {
+                format!(":\n{}", counts.join("\n"))
+            },
+            match &digest {
+                Some(digest) => format!(
+                    "\nThe checkpoint sources changed as well, which the same bless re-accepts — review that diff on its own:\n{digest}"
+                ),
+                None => String::new(),
+            }
+        ));
+    }
+    let mut why = String::from("the cancellable doors are not what ");
+    why.push_str(ASKS_EXPECTED);
+    why.push_str(" blessed");
+    if let Some(digest) = &digest {
+        why.push_str(
+            " — a file that holds a checkpoint changed (the checkpoint sources' digest):\n",
+        );
+        why.push_str(digest);
+    }
+    if !counts.is_empty() {
+        why.push_str(if digest.is_some() {
+            "\nand these doors ask otherwise than blessed"
+        } else {
+            " — a checkpoint was added, removed or moved: these doors ask otherwise than blessed, on the same inputs and the same sources"
+        });
+        why.push_str(":\n");
+        why.push_str(&counts.join("\n"));
+    }
+    if digest.is_none() && counts.is_empty() {
+        why.push_str(" (a line outside the pinned ones differs)");
+    }
+    why.push_str(&format!(
+        "\nIf the change is deliberate, rerun with `{ASKS_BLESS_COMMAND}` and review the diff."
+    ));
+    Err(why)
+}
+
+/// R6: an input that changed and a checkpoint source that changed are
+/// named apart, each with its own sentence, and the bless command is in
+/// both.
+#[test]
+fn a_changed_input_and_a_changed_source_are_named_apart() {
+    let recorded = "# head\nsources-digest: aaaa\ninput mshtml.dll: 100 bytes, sha256 0011\nFunctionMap::of_with on mshtml.dll: 10 asks\n";
+    assert_eq!(compare_asks(recorded, recorded), Ok(()));
+    // Only the input changed (and, as it would, the count with it).
+    let new_input = "# head\nsources-digest: aaaa\ninput mshtml.dll: 200 bytes, sha256 2233\nFunctionMap::of_with on mshtml.dll: 12 asks\n";
+    let why = compare_asks(recorded, new_input).expect_err("an input mismatch is red");
+    assert!(
+        why.starts_with("the pinned input mshtml.dll changed (200 bytes, sha256 2233; pinned 100 bytes, sha256 0011)"),
+        "{why}"
+    );
+    assert!(why.contains(ASKS_BLESS_COMMAND), "{why}");
+    assert!(why.contains("12 asks") && why.contains("10 asks"), "{why}");
+    assert!(!why.contains("checkpoint sources changed"), "{why}");
+    // Only a source changed: the digest, the counts the same.
+    let new_source = "# head\nsources-digest: bbbb\ninput mshtml.dll: 100 bytes, sha256 0011\nFunctionMap::of_with on mshtml.dll: 10 asks\n";
+    let why = compare_asks(recorded, new_source).expect_err("a source change is red");
+    assert!(
+        why.contains("a file that holds a checkpoint changed"),
+        "{why}"
+    );
+    assert!(!why.contains("pinned input"), "{why}");
+    assert!(why.contains(ASKS_BLESS_COMMAND), "{why}");
+    // A count moved with nothing else: a checkpoint moved.
+    let new_count = "# head\nsources-digest: aaaa\ninput mshtml.dll: 100 bytes, sha256 0011\nFunctionMap::of_with on mshtml.dll: 11 asks\n";
+    let why = compare_asks(recorded, new_count).expect_err("a moved count is red");
+    assert!(
+        why.contains("a checkpoint was added, removed or moved"),
+        "{why}"
+    );
+    assert!(
+        !why.contains("pinned input") && !why.contains("digest"),
+        "{why}"
+    );
+    // Both the input and a source: the input's sentence leads, the digest is
+    // named as its own diff.
+    let both = "# head\nsources-digest: bbbb\ninput mshtml.dll: 200 bytes, sha256 2233\nFunctionMap::of_with on mshtml.dll: 12 asks\n";
+    let why = compare_asks(recorded, both).expect_err("red");
+    assert!(
+        why.starts_with("the pinned input mshtml.dll changed"),
+        "{why}"
+    );
+    assert!(
+        why.contains("The checkpoint sources changed as well"),
+        "{why}"
+    );
 }
 
 /// The probe's cost, deterministically (fix round 1, F4): every door on

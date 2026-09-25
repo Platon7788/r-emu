@@ -2451,8 +2451,15 @@ impl FunctionMap {
     /// had built, and buries that (fix round 1, F3: it used to hand back a
     /// map built in part and unsealed, and one `settle` at the door was all
     /// that stood between it and the caller). The inner result is the
-    /// metadata reader's own answer.
-    #[allow(clippy::type_complexity)]
+    /// metadata reader's own answer. Once the probe has said `true` no work
+    /// runs after it (fix round 3, R3): the metadata is buried, not freed
+    /// inline (10.8 ms on `mscorlib.dll`), and the loops refuse as soon as
+    /// they stop, before the summary and the map are built (2–6 ms).
+    ///
+    /// The outer `Result` is the cancel, the inner the metadata reader's own
+    /// answer: a caller must be able to tell them apart. (Round 1 carried an
+    /// `#[allow(clippy::type_complexity)]` here; the lint never fires on
+    /// this signature, so fix round 3 removed it rather than `expect` it.)
     fn managed_under(
         file: &[u8],
         checkpoint: &Checkpoint<'_>,
@@ -2467,7 +2474,10 @@ impl FunctionMap {
             Ok(image) => image,
             Err(error) => return Ok(Err(error)),
         };
-        checkpoint.check()?;
+        if checkpoint.poll() {
+            checkpoint.bury(image);
+            return Err(Cancelled);
+        }
         let (base, is_64_bit) = match image_base_of(file) {
             Ok(found) => found,
             Err(error) => return Ok(Err(error)),
@@ -2510,10 +2520,17 @@ impl FunctionMap {
                 .or_default()
                 .push((method.token, name, len, code));
         }
+        if checkpoint.was_cancelled() {
+            checkpoint.bury((starts, image));
+            return Err(Cancelled);
+        }
         let mut functions = Vec::with_capacity(starts.len());
-        for (start, mut rows) in starts {
+        let mut starts = starts.into_iter();
+        while let Some((start, mut rows)) = starts.next() {
             if stride.tick() {
-                break;
+                // What is left of the starts is freed with the rest.
+                checkpoint.bury((starts, functions, image));
+                return Err(Cancelled);
             }
             rows.sort_by_key(|(token, _, _, _)| *token);
             let extent = rows
