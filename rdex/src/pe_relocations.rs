@@ -16,9 +16,13 @@
 //! What is refused, by name: a block whose `SizeOfBlock` is below the 8-byte
 //! header (zero included — the host refuses it, measured, so `PE1002` is
 //! reserved and never emitted), a block that runs past the directory's
-//! declared size, more than
-//! [`MAX_RELOCATION_BLOCKS`] blocks, a relocation type the loader does not
-//! apply (`ntdll` returns `NULL` from the block, which becomes
+//! declared size, fewer than eight bytes of the declared size left after the
+//! last block (ntdll reads a header there anyway; measured), more than
+//! [`MAX_RELOCATION_BLOCKS`] blocks — the walk's refusals, typed as
+//! [`RelocationRefusal`], plus its own check that the source holds the
+//! directory at all — and, when the blocks are applied, a relocation type
+//! the loader does not apply (`ntdll` returns `NULL` from the block, which
+//! becomes
 //! `STATUS_INVALID_IMAGE_FORMAT`), an entry whose target leaves the image
 //! (the loader would fault writing it), and a `HIGHADJ` with no entry after
 //! it. What is accepted and **named** ([`LoadNote`]): an unaligned block
@@ -54,7 +58,9 @@ impl RelocationApplyError {
 }
 
 /// Why the walk refused the chain, typed (task FACADE3 fix round 1). Each
-/// variant is the loader's refusal of the same name in the module doc.
+/// variant is one of the walk's refusals described in the module doc;
+/// [`DirectoryOutsideImage`](Self::DirectoryOutsideImage) is the walk's own
+/// check that the source holds the directory, not a loader refusal.
 ///
 /// `#[non_exhaustive]`, and so is every variant: only the walk builds one,
 /// and a refusal or a field added later is not a break.
@@ -62,7 +68,8 @@ impl RelocationApplyError {
 #[non_exhaustive]
 pub enum RelocationRefusal {
     /// `rva..rva + size` of the directory does not lie inside the bytes the
-    /// source holds.
+    /// source holds — the walk's own check, before any block is read (the
+    /// loader maps the whole image and never meets it).
     #[non_exhaustive]
     DirectoryOutsideImage {
         /// The directory's RVA.
