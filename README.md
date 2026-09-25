@@ -444,7 +444,7 @@ mode.
 
 Only a minority of the suite runs a case in `Mode32` — the census prints how many tests, how
 many cases, and how many `CODE32` rows have a case of their own (<!-- census:mode32_tests -->59<!-- /census --> / <!-- census:mode32_cases -->665<!-- /census --> / <!-- census:code32_covered -->584<!-- /census --> of <!-- census:code32_total -->2267<!-- /census --> on
-<!-- census:differential_census_measured -->2026-09-24<!-- /census -->); the rest is twin-covered, which the census defines and floors separately. Everything
+<!-- census:differential_census_measured -->2026-09-25<!-- /census -->); the rest is twin-covered, which the census defines and floors separately. Everything
 twin-covered is the *same* handler, proven in 64-bit mode and then probed in both modes from
 identical state — real evidence for the arithmetic, and evidence for what the modes do
 differently only where the probe can reach it. That was closed on 2026-09-17
@@ -480,7 +480,7 @@ because conflating them has caused a wrong claim here before:
 | the census | every encoding `isa_surface.expected` says the engine *claims and executes* | is there an oracle case behind this encoding? |
 | `cargo xtask coverage` | every distinct encoding that actually appears in 101 shipped binaries (the 58 x64 + 43 x86 of the recorded sweep) | does the engine run the code people ship? |
 
-On **<!-- census:differential_census_measured -->2026-09-24<!-- /census -->** the census answered **CODE64: <!-- census:code64_covered -->2283<!-- /census --> covered / <!-- census:code64_uncovered -->0<!-- /census --> uncovered / <!-- census:code64_exempt -->135<!-- /census --> named exemptions
+On **<!-- census:differential_census_measured -->2026-09-25<!-- /census -->** the census answered **CODE64: <!-- census:code64_covered -->2283<!-- /census --> covered / <!-- census:code64_uncovered -->0<!-- /census --> uncovered / <!-- census:code64_exempt -->135<!-- /census --> named exemptions
 of <!-- census:code64_total -->2418<!-- /census -->**, and **CODE32: <!-- census:code32_covered -->584<!-- /census --> covered / <!-- census:code32_twin_covered -->1551<!-- /census --> twin-covered / <!-- census:code32_exempt -->132<!-- /census --> exempt / <!-- census:code32_residue -->0<!-- /census --> residue of <!-- census:code32_total -->2267<!-- /census -->**. That snapshot is carried here to say
 what shape the answer has; it moves with every wave, the command above is the authority, and the
 numbers in this paragraph and in the table below are held to `remu64/tests/census.recorded` — the

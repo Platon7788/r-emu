@@ -70,7 +70,7 @@
 # `<section>_measured`.
 
 [differential-census]
-measured: 2026-09-24
+measured: 2026-09-25
 mode32_tests: 59
 mode32_cases: 665
 code64_covered: 2283
