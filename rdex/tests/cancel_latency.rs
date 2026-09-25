@@ -336,12 +336,71 @@ struct Asks {
     /// thread clock.
     threads_cpu: std::collections::HashMap<std::thread::ThreadId, u64>,
     largest_on_one_thread_cpu: Option<Duration>,
+    /// The thread of the last ask, and how much of the largest gap (any
+    /// thread) was CPU time (fix round 4: the gap's CPU-backed part is what
+    /// the bound asserts): the asking thread's own when both asks that bound
+    /// it were on one thread — every gap without `parallel` — and the whole
+    /// process's when they were on two, which bounds any one thread's from
+    /// above (a worker that ran 100 ms without asking puts at least 100 ms
+    /// into the process's count), so it can only read high.
+    last_thread: Option<std::thread::ThreadId>,
+    last_process: Option<u64>,
+    largest_cpu: Option<Duration>,
 }
 
-/// The calling thread's CPU cycle count (`QueryThreadCycleTime`: the cycles
-/// the thread was scheduled for, user and kernel, counted by the processor
-/// — not the scheduler's 15.6 ms tick that `GetThreadTimes` reports in);
-/// `None` off Windows.
+/// The wall-clock ceiling no gap and no cancel may pass, host or not (fix
+/// round 4, the controller's ruling): a gap whose CPU-backed part is under
+/// [`BOUND`] but whose wall time is over it is host starvation, recorded by
+/// name, not a pass of the 100 ms contract and not a failure of the code; a
+/// wait past this ceiling is red whatever the CPU figure says, so a runaway
+/// wait — a lock, a sleep, a stall the thread clock cannot see — still
+/// fails.
+const CEILING: Duration = Duration::from_millis(400);
+
+/// What a wall-clock stretch and its CPU-backed part say against the bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    /// Under [`BOUND`] on the wall clock.
+    Within,
+    /// Over [`BOUND`] on the wall clock, its CPU-backed part under it and
+    /// the wall time under [`CEILING`]: the host held the thread off.
+    Starved,
+    /// Over [`BOUND`] with the CPU to show for it, or with no CPU figure, or
+    /// over [`CEILING`]: red.
+    Over,
+}
+
+/// `wall` against the bound, with `cpu` its CPU-backed part (the asking
+/// thread's cycle clock over the same stretch, or the process's when it
+/// spans two threads — an upper bound on any one thread's; `None` where
+/// the host has no cycle clock).
+fn judge(wall: Duration, cpu: Option<Duration>) -> Verdict {
+    if wall < BOUND {
+        Verdict::Within
+    } else if wall < CEILING && cpu.is_some_and(|cpu| cpu < BOUND) {
+        Verdict::Starved
+    } else {
+        Verdict::Over
+    }
+}
+
+/// Every host-starvation verdict of this binary, printed at each `LATENCY`
+/// line and in the summary the report quotes.
+static STARVED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn starved(what: String) {
+    eprintln!("HOST STARVATION: {what}");
+    STARVED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(what);
+}
+
+/// The calling thread's CPU cycle count (`QueryThreadCycleTime`: ticks of
+/// the invariant time-stamp counter while the thread was scheduled, user and
+/// kernel — not core cycles, so frequency scaling does not move it, and not
+/// the scheduler's 15.6 ms tick that `GetThreadTimes` reports in); `None`
+/// off Windows.
 #[cfg(windows)]
 fn thread_cycles() -> Option<u64> {
     unsafe extern "system" {
@@ -360,12 +419,35 @@ fn thread_cycles() -> Option<u64> {
     None
 }
 
-/// Cycles per second of this thread's cycle clock, calibrated once per test
-/// binary by spinning for [`CALIBRATION`] of wall time on a thread that is
-/// running and reading the cycle clock across it. It is a rate, and the
-/// processor's clock moves with its load and its power state, so a CPU
-/// figure converted with it is good to about [`CYCLE_RATE_TOLERANCE`], not
-/// to a cycle; that tolerance is printed beside every figure.
+/// This process's CPU cycle count, every thread's (`QueryProcessCycleTime`,
+/// the same invariant counter as [`thread_cycles`]); `None` off Windows.
+#[cfg(windows)]
+fn process_cycles() -> Option<u64> {
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn QueryProcessCycleTime(process: *mut std::ffi::c_void, cycles: *mut u64) -> i32;
+    }
+    let mut cycles = 0u64;
+    // SAFETY: the pseudo handle names this process, and the out-pointer is
+    // to a live stack `u64`, the type the call writes.
+    let ok = unsafe { QueryProcessCycleTime(GetCurrentProcess(), &mut cycles) };
+    (ok != 0).then_some(cycles)
+}
+
+#[cfg(not(windows))]
+fn process_cycles() -> Option<u64> {
+    None
+}
+
+/// Ticks per second of this thread's cycle clock, calibrated once per test
+/// binary by spinning for [`CALIBRATION`] of wall time and reading the clock
+/// across it. The clock is the invariant time-stamp counter, which ticks at
+/// a fixed rate whatever the core's frequency (2.49 GHz on the host this was
+/// measured on, its nominal clock); what can bias the calibration is the
+/// spin being descheduled for part of its 50 ms, which reads a rate too low.
+/// Forty calibrations on a loaded host spread 0.6 % (fix round 4, the
+/// re-review's measurement), so [`CYCLE_RATE_TOLERANCE`] is a conservative
+/// bound, printed beside every figure.
 fn cycle_rate() -> Option<f64> {
     static RATE: OnceLock<Option<f64>> = OnceLock::new();
     *RATE.get_or_init(|| {
@@ -388,11 +470,12 @@ fn cycle_rate() -> Option<f64> {
 /// How long the cycle-rate calibration spins.
 const CALIBRATION: Duration = Duration::from_millis(50);
 
-/// The tolerance printed beside every CPU figure: what frequency scaling
-/// between the calibration and the measured stretch can move a converted
-/// figure by on this class of host (a laptop or desktop part under a
-/// changing load; measured spread of repeated calibrations on this host
-/// stayed inside it).
+/// The tolerance printed beside every CPU figure: a conservative bound on
+/// the calibration's error, which is a spin descheduled for part of its run
+/// — 0.6 % spread over forty calibrations on a loaded host (fix round 4),
+/// not frequency scaling, which the invariant counter does not see. A figure
+/// is capped at the gap it describes, so a figure **equal to the gap** means
+/// the whole gap was the thread's own time — never "possibly the host".
 const CYCLE_RATE_TOLERANCE: &str = "±10 %";
 
 /// `cycles` as CPU time, through the calibrated rate.
@@ -413,29 +496,45 @@ fn recorded_run(door: &Door) -> (Asks, Duration) {
         largest_on_one_thread: Duration::ZERO,
         threads_cpu: std::collections::HashMap::new(),
         largest_on_one_thread_cpu: None,
+        last_thread: None,
+        last_process: None,
+        largest_cpu: None,
     }));
     // Calibrated before the run, so the spin is not inside it.
     let _ = cycle_rate();
     let seen = asks.clone();
     let recording: CancelProbe = Arc::new(move || {
         let cpu = thread_cycles();
+        let process = process_cycles();
         let mut asks = seen
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = asks.start.elapsed();
         let gap = now.saturating_sub(asks.last);
+        let this = std::thread::current().id();
         if gap > asks.largest {
             asks.largest = gap;
             asks.largest_ends = now;
+            asks.largest_cpu = match (cpu, asks.threads_cpu.get(&this)) {
+                (Some(now), Some(&then)) if asks.last_thread == Some(this) => {
+                    cycles_to_cpu(now.saturating_sub(then)).map(|cpu| cpu.min(gap))
+                }
+                _ => match (process, asks.last_process) {
+                    (Some(now), Some(then)) => {
+                        cycles_to_cpu(now.saturating_sub(then)).map(|cpu| cpu.min(gap))
+                    }
+                    _ => None,
+                },
+            };
         }
-        let this = std::thread::current().id();
         let own = now.saturating_sub(asks.threads.get(&this).copied().unwrap_or_default());
         if own > asks.largest_on_one_thread {
             asks.largest_on_one_thread = own;
             asks.largest_on_one_thread_cpu = match (cpu, asks.threads_cpu.get(&this)) {
-                // Capped at the gap: the rate is calibrated once, and a
-                // stretch run at a higher clock than the calibration would
-                // otherwise convert to more CPU time than wall time.
+                // Capped at the gap: a calibration read slightly low (its
+                // spin descheduled) converts a fully-running stretch to a
+                // little more CPU time than wall time. Equal to the gap
+                // means all of it was the thread's own time.
                 (Some(now), Some(&then)) => {
                     cycles_to_cpu(now.saturating_sub(then)).map(|cpu| cpu.min(own))
                 }
@@ -447,10 +546,23 @@ fn recorded_run(door: &Door) -> (Asks, Duration) {
             asks.threads_cpu.insert(this, cpu);
         }
         asks.last = now;
+        asks.last_thread = Some(this);
+        asks.last_process = process;
         asks.count += 1;
         false
     });
-    asks.lock().unwrap().start = Instant::now();
+    {
+        // The call's first stretch — its start to the first ask — is the
+        // calling thread's: its clock starts here.
+        let mut asks = asks.lock().unwrap();
+        let this = std::thread::current().id();
+        asks.last_thread = Some(this);
+        if let Some(cycles) = thread_cycles() {
+            asks.threads_cpu.insert(this, cycles);
+        }
+        asks.last_process = process_cycles();
+        asks.start = Instant::now();
+    }
     let start = Instant::now();
     let answer = (door.with)(Some(recording));
     let total = start.elapsed();
@@ -487,17 +599,44 @@ fn stops_within_the_bound(door: &Door) {
         ),
         None => "no CPU time known for the largest on one thread".to_string(),
     };
-    let within = |asks: &Asks, total: Duration, run: &str| {
-        assert!(
-            asks.largest < BOUND,
-            "{name}: {:.1} ms passed between two asks of the probe, ending {:.1} ms into a {:.1} ms {run} run of {} asks — a cancel in that stretch waits at least that long; the bound is {} ms ({:.2} ms on one thread, and {})",
-            ms(asks.largest),
-            ms(asks.largest_ends),
-            ms(total),
-            asks.count,
+    let cpu_part = |cpu: Option<Duration>| match cpu {
+        Some(cpu) => format!("{:.2} ms of it CPU", ms(cpu)),
+        None => "its CPU part unknown: this host has no cycle clock".to_string(),
+    };
+    // The bound is asserted on a stretch's CPU-backed part, the wall clock
+    // on a ceiling (fix round 4, the controller's ruling): a gap over 100 ms
+    // whose CPU part is under it is the host holding the thread off —
+    // recorded by name as starvation, neither a pass nor a failure of the
+    // code. A gap whose two asks were on two threads takes the process's
+    // CPU time as its part, which bounds every thread's from above.
+    let judge_gap = |wall: Duration, part: Option<Duration>, what: String| match judge(wall, part) {
+        Verdict::Within => {}
+        Verdict::Starved => starved(format!(
+            "{name}: {what}: {:.1} ms on the wall clock, {} — over the {} ms bound only by the time the host did not run the thread",
+            ms(wall),
+            cpu_part(part),
+            BOUND.as_millis()
+        )),
+        Verdict::Over => panic!(
+            "{name}: {what}: {:.1} ms on the wall clock, {} — a cancel in that stretch waits at least that long; the bound is {} ms on the CPU-backed part (the wall clock where the part is unknown) and {} ms on the wall clock",
+            ms(wall),
+            cpu_part(part),
             BOUND.as_millis(),
-            ms(asks.largest_on_one_thread),
-            cpu(asks)
+            CEILING.as_millis()
+        ),
+    };
+    let within = |asks: &Asks, total: Duration, run: &str| {
+        judge_gap(
+            asks.largest,
+            asks.largest_cpu,
+            format!(
+                "the largest gap between two asks of the probe, ending {:.1} ms into a {:.1} ms {run} run of {} asks ({:.2} ms on one thread, and {})",
+                ms(asks.largest_ends),
+                ms(total),
+                asks.count,
+                ms(asks.largest_on_one_thread),
+                cpu(asks)
+            ),
         );
         // The gap on one thread is the work's own gap only where the work is
         // one thread: VectRE's shape, without `parallel`. Under `parallel` a
@@ -508,12 +647,12 @@ fn stops_within_the_bound(door: &Door) {
         // round 3, R4; the per-worker recording that would close that is
         // not in this round).
         if !cfg!(feature = "parallel") {
-            assert!(
-                asks.largest_on_one_thread < BOUND,
-                "{name}: {:.1} ms passed between two asks on the one thread of a {run} run without the parallel feature; the bound is {} ms ({})",
-                ms(asks.largest_on_one_thread),
-                BOUND.as_millis(),
-                cpu(asks)
+            judge_gap(
+                asks.largest_on_one_thread,
+                asks.largest_on_one_thread_cpu,
+                format!(
+                    "the largest gap on the one thread of a {run} run without the parallel feature"
+                ),
             );
         }
     };
@@ -538,26 +677,74 @@ fn stops_within_the_bound(door: &Door) {
     };
     let (asks, total) = recorded_run(door);
     within(&asks, total, "warm");
-    let mut latencies: Vec<Duration> = Vec::new();
+    let mut latencies: Vec<(Duration, Option<Duration>)> = Vec::new();
     let mut after_completion = 0usize;
     for point in 1..=POINTS {
         let at = total * point / (POINTS + 1);
         reaper_idle();
         let started = Instant::now();
-        let timed: CancelProbe = Arc::new(move || started.elapsed() >= at);
+        // The thread and cycle count of the last ask that answered `false`,
+        // frozen at the first `true`: the cancel's CPU-backed part is the
+        // returning thread's cycles since then — from before the instant,
+        // so it can only read high, never excuse a stretch the code made.
+        type Mark = (Option<(std::thread::ThreadId, u64)>, Option<u64>, bool);
+        let before_true: Arc<Mutex<Mark>> = Arc::new(Mutex::new((None, None, false)));
+        let mark = before_true.clone();
+        let timed: CancelProbe = Arc::new(move || {
+            let cancel = started.elapsed() >= at;
+            let mut mark = mark
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if cancel {
+                mark.2 = true;
+            } else if !mark.2 {
+                mark.0 = thread_cycles().map(|cycles| (std::thread::current().id(), cycles));
+                mark.1 = process_cycles();
+            }
+            cancel
+        });
         let answer = (door.with)(Some(timed));
         let returned = started.elapsed();
+        let cycles_now = thread_cycles();
+        let process_now = process_cycles();
         match answer {
             Outcome::Cancelled => {
                 let latency = returned.saturating_sub(at);
-                assert!(
-                    latency < BOUND,
-                    "{name}: cancelled {:.1} ms into the run, it returned {:.1} ms later; the bound is {} ms",
-                    ms(at),
-                    ms(latency),
-                    BOUND.as_millis()
-                );
-                latencies.push(latency);
+                let mark = *before_true
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                // The returning thread's cycles when it made the last
+                // `false` ask; else the process's, an upper bound.
+                let part = match (mark.0, cycles_now, mark.1, process_now) {
+                    (Some((thread, then)), Some(now), _, _)
+                        if thread == std::thread::current().id() =>
+                    {
+                        cycles_to_cpu(now.saturating_sub(then)).map(|cpu| cpu.min(latency))
+                    }
+                    (_, _, Some(then), Some(now)) => {
+                        cycles_to_cpu(now.saturating_sub(then)).map(|cpu| cpu.min(latency))
+                    }
+                    _ => None,
+                };
+                match judge(latency, part) {
+                    Verdict::Within => {}
+                    Verdict::Starved => starved(format!(
+                        "{name}: cancelled {:.1} ms into the run, it returned {:.1} ms later, {} — over the {} ms bound only by the time the host did not run the thread",
+                        ms(at),
+                        ms(latency),
+                        cpu_part(part),
+                        BOUND.as_millis()
+                    )),
+                    Verdict::Over => panic!(
+                        "{name}: cancelled {:.1} ms into the run, it returned {:.1} ms later, {}; the bound is {} ms on the CPU-backed part (the wall clock where the part is unknown) and {} ms on the wall clock",
+                        ms(at),
+                        ms(latency),
+                        cpu_part(part),
+                        BOUND.as_millis(),
+                        CEILING.as_millis()
+                    ),
+                }
+                latencies.push((latency, part));
             }
             // The run was faster this time and ended before the instant.
             Outcome::Done(_) | Outcome::Refused(_) if returned <= at + BOUND => {
@@ -571,20 +758,26 @@ fn stops_within_the_bound(door: &Door) {
         }
     }
     latencies.sort();
-    let two = |d: &Duration| format!("{:.2}", ms(*d));
+    let two = |d: &(Duration, Option<Duration>)| format!("{:.2}", ms(d.0));
+    let bracket = |part: Option<Duration>| match part {
+        Some(cpu) => format!("[{:.2} ms CPU]", ms(cpu)),
+        None => "[CPU unknown]".to_string(),
+    };
     eprintln!(
-        "LATENCY [{SHAPE}] {name}: run {:.1} ms, {} asks, largest gap {:.2} ms (ending at {:.1} ms), largest on one thread {:.2} ms ({}){}; {} cancels: worst {} ms, median {} ms, all [{}]{}",
+        "LATENCY [{SHAPE}] {name}: run {:.1} ms, {} asks, largest gap {:.2} ms {} (ending at {:.1} ms), largest on one thread {:.2} ms ({}){}; {} cancels: worst {} ms {}, median {} ms, all [{}]{}{}",
         ms(total),
         asks.count,
         ms(asks.largest),
+        bracket(asks.largest_cpu),
         ms(asks.largest_ends),
         ms(asks.largest_on_one_thread),
         cpu(&asks),
         match &cold {
             Some((cold, cold_total)) => format!(
-                "; cold run {:.1} ms, largest gap {:.2} ms, on one thread {:.2} ms ({})",
+                "; cold run {:.1} ms, largest gap {:.2} ms {}, on one thread {:.2} ms ({})",
                 ms(*cold_total),
                 ms(cold.largest),
+                bracket(cold.largest_cpu),
                 ms(cold.largest_on_one_thread),
                 cpu(cold)
             ),
@@ -592,6 +785,10 @@ fn stops_within_the_bound(door: &Door) {
         },
         latencies.len(),
         latencies.last().map(two).unwrap_or_default(),
+        latencies
+            .last()
+            .map(|worst| bracket(worst.1))
+            .unwrap_or_default(),
         latencies
             .get(latencies.len() / 2)
             .map(two)
@@ -601,6 +798,19 @@ fn stops_within_the_bound(door: &Door) {
             format!("; {after_completion} instant(s) after the run had finished")
         } else {
             String::new()
+        },
+        {
+            let starved = STARVED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .filter(|what| what.starts_with(name.as_str()))
+                .count();
+            if starved > 0 {
+                format!("; HOST STARVATION recorded {starved} time(s) for this door")
+            } else {
+                String::new()
+            }
         }
     );
     eprintln!(
@@ -1873,6 +2083,237 @@ fn measure_every_candidate_reader() {
     }
 }
 
+/// Where the largest gaps between two asks are in the code (fix round 4):
+/// the re-review's technique — a backtrace at each of the two asks that
+/// bound a gap — made one run and repeatable, so a stretch is named by the
+/// lines that end it rather than guessed from a phase.
+///
+/// Every ask captures `Backtrace::force_capture()` (unresolved, a stack
+/// walk); the gap is measured from the moment the previous ask's capture
+/// had finished to the moment this ask was entered, so the capture's own
+/// cost is outside every gap. The `RDEX_CANCEL_WHERE_TOP` largest gaps
+/// (default 6) are kept with both backtraces and printed as the `rdex/src`
+/// frames of each end, innermost first: the stretch runs from the line the
+/// first names to the line the second names. The gap is the any-thread one
+/// (in VectRE's shape, one thread, it is the only one; under `parallel` it is
+/// the figure `stops_within_the_bound` asserts). A release build has
+/// `debug = true`, so the frames resolve to file and line. Each gap whose two
+/// asks were on one thread carries that thread's CPU time over it (the
+/// cycle clock, capped at the gap): equal to the gap, the whole stretch was
+/// the code's own work; far below it, the host held the thread off.
+///
+/// `RDEX_CANCEL_WHERE_TALLY=1` also counts the asks per site (its two
+/// innermost `rdex/src` frames past the ask plumbing): which checkpoints a
+/// moved count in `cancel_asks.expected` came from.
+///
+/// `RDEX_CANCEL_WHERE` picks the doors by a substring of their name
+/// (default `pointer_tables`); each runs once unmeasured, then once
+/// recorded.
+#[test]
+#[ignore = "an instrument: RDEX_CANCEL_WHERE=<door substring> cargo test --release -p rdex --test cancel_latency -- --ignored --nocapture where_the_largest_gaps_are"]
+fn where_the_largest_gaps_are() {
+    use std::backtrace::Backtrace;
+    struct Gap {
+        gap: Duration,
+        ask: usize,
+        same_thread: bool,
+        /// The asking thread's CPU time over the gap, when both ends were
+        /// on it (the cycle clock, as in `recorded_run`).
+        cpu: Option<Duration>,
+        from: Arc<Backtrace>,
+        to: Arc<Backtrace>,
+    }
+    struct Seen {
+        start: Instant,
+        last_out: Duration,
+        last: Option<(Arc<Backtrace>, std::thread::ThreadId, Option<u64>)>,
+        count: usize,
+        top: Vec<Gap>,
+        /// Every ask's trace, for `RDEX_CANCEL_WHERE_TALLY`.
+        every: Vec<Arc<Backtrace>>,
+    }
+    let pick = std::env::var("RDEX_CANCEL_WHERE").unwrap_or_else(|_| "pointer_tables".into());
+    let keep: usize = std::env::var("RDEX_CANCEL_WHERE_TOP")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(6);
+    let frames = |trace: &Backtrace| -> Vec<String> {
+        let text = trace.to_string();
+        let lines: Vec<&str> = text.lines().collect();
+        let mut out = Vec::new();
+        for (i, line) in lines.iter().enumerate() {
+            let line = line.trim();
+            let Some(at) = line.strip_prefix("at ") else {
+                continue;
+            };
+            // rdex's own frames: the package compiles with paths relative
+            // to its manifest (`.\src\…`), a workspace build with the
+            // package's directory in front.
+            let at = at.replace('\\', "/");
+            let at = match at.strip_prefix("./src/") {
+                Some(rest) => format!("rdex/src/{rest}"),
+                None => at,
+            };
+            let Some(from) = at.find("rdex/src/") else {
+                continue;
+            };
+            let symbol = lines[..i]
+                .iter()
+                .rev()
+                .map(|l| l.trim())
+                .find(|l| !l.starts_with("at "))
+                .map(|l| l.split_once(": ").map_or(l, |(_, s)| s))
+                .unwrap_or("?");
+            let symbol = symbol.rsplit("::").take(2).collect::<Vec<_>>();
+            out.push(format!(
+                "{} ({})",
+                &at[from..],
+                symbol.into_iter().rev().collect::<Vec<_>>().join("::")
+            ));
+        }
+        out.dedup();
+        out
+    };
+    // How many asks each site made, by its innermost `rdex/src` frames:
+    // what attributes a moved count in `cancel_asks.expected` to the
+    // checkpoints that moved it (fix round 4).
+    let tally = std::env::var_os("RDEX_CANCEL_WHERE_TALLY").is_some();
+    let _serial = serial();
+    let families = [
+        every_door as fn() -> Vec<Door>,
+        image_from_memory,
+        function_map_from_memory,
+        type_recovery_from_memory,
+        pointer_tables_from_memory,
+        iat_candidates,
+        hidden_modules,
+    ];
+    for door in families
+        .into_iter()
+        .flat_map(|family| family())
+        .filter(|door| door.name.contains(&pick))
+    {
+        drop((door.with)(None));
+        reaper_idle();
+        let seen = Arc::new(Mutex::new(Seen {
+            start: Instant::now(),
+            last_out: Duration::ZERO,
+            last: None,
+            count: 0,
+            top: Vec::new(),
+            every: Vec::new(),
+        }));
+        let inside = seen.clone();
+        let probe: CancelProbe = Arc::new(move || {
+            let entered = Instant::now();
+            let cycles_in = thread_cycles();
+            let trace = Arc::new(Backtrace::force_capture());
+            let this = std::thread::current().id();
+            let mut seen = inside
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let gap = entered
+                .saturating_duration_since(seen.start)
+                .saturating_sub(seen.last_out);
+            seen.count += 1;
+            if let Some((from, thread, cycles_out)) = seen.last.clone()
+                && (seen.top.len() < keep || seen.top.last().is_some_and(|g| gap > g.gap))
+            {
+                let ask = seen.count;
+                seen.top.push(Gap {
+                    gap,
+                    ask,
+                    same_thread: thread == this,
+                    cpu: match (cycles_in, cycles_out) {
+                        (Some(now), Some(then)) if thread == this => {
+                            cycles_to_cpu(now.saturating_sub(then)).map(|cpu| cpu.min(gap))
+                        }
+                        _ => None,
+                    },
+                    from,
+                    to: trace.clone(),
+                });
+                seen.top.sort_by_key(|gap| std::cmp::Reverse(gap.gap));
+                seen.top.truncate(keep);
+            }
+            if tally {
+                seen.every.push(trace.clone());
+            }
+            seen.last = Some((trace, this, thread_cycles()));
+            seen.last_out = seen.start.elapsed();
+            false
+        });
+        seen.lock().unwrap().start = Instant::now();
+        let start = Instant::now();
+        drop((door.with)(Some(probe)));
+        let total = start.elapsed();
+        let seen = seen.lock().unwrap();
+        eprintln!(
+            "WHERE [{SHAPE}] {}: run {:.1} ms (the captures included), {} asks",
+            door.name,
+            total.as_secs_f64() * 1e3,
+            seen.count
+        );
+        if tally {
+            let mut sites: std::collections::BTreeMap<String, usize> =
+                std::collections::BTreeMap::new();
+            for trace in &seen.every {
+                // The plumbing every ask goes through is not a site.
+                let named: Vec<String> = frames(trace)
+                    .into_iter()
+                    .filter(|frame| {
+                        ![
+                            "(Checkpoint::poll)",
+                            "(Checkpoint::check)",
+                            "(Stride::tick)",
+                            "(Stride::tick_by)",
+                        ]
+                        .iter()
+                        .any(|plumbing| frame.ends_with(plumbing))
+                    })
+                    .collect();
+                *sites
+                    .entry(named.into_iter().take(2).collect::<Vec<_>>().join(" <- "))
+                    .or_default() += 1;
+            }
+            for (site, asks) in &sites {
+                eprintln!("  TALLY {asks:>7} {site}");
+            }
+        }
+        for gap in &seen.top {
+            eprintln!(
+                "  {:.1} ms{}, ask {} -> {}{}",
+                gap.gap.as_secs_f64() * 1e3,
+                match gap.cpu {
+                    Some(cpu) => format!(" ({:.1} CPU)", cpu.as_secs_f64() * 1e3),
+                    None => String::new(),
+                },
+                gap.ask - 1,
+                gap.ask,
+                if gap.same_thread {
+                    ""
+                } else {
+                    " (another thread)"
+                }
+            );
+            for (end, trace) in [("from", &gap.from), ("to", &gap.to)] {
+                let named = frames(trace);
+                if std::env::var_os("RDEX_CANCEL_WHERE_RAW").is_some() {
+                    eprintln!("{trace}");
+                }
+                eprintln!(
+                    "    {end}: {}",
+                    if named.is_empty() {
+                        "(no rdex/src frame)".to_string()
+                    } else {
+                        named.into_iter().take(4).collect::<Vec<_>>().join(" <- ")
+                    }
+                );
+            }
+        }
+    }
+}
+
 // ===========================================================================
 // The ask counts, blessed — what the gate sees of the checkpoints
 // ===========================================================================
@@ -2082,9 +2523,34 @@ fn compare_asks(recorded: &str, now: &str) -> Result<(), String> {
             counts.push(format!("  now: {line}\n  was: {was}"));
         }
     }
+    // A pinned line the run no longer produced (fix round 4, N4): an input
+    // this host no longer has — its doors go with it — or a door dropped
+    // from the families. Walking only the new lines left these to the
+    // catch-all sentence, which named nothing.
+    let now_keys: std::collections::HashSet<String> = now.lines().filter_map(key_of).collect();
+    for line in &recorded_lines {
+        let Some(key) = key_of(line) else {
+            continue;
+        };
+        if now_keys.contains(&key) {
+            continue;
+        }
+        if let Some(file) = key.strip_prefix("input ") {
+            let identity = line
+                .split_once(": ")
+                .map_or(line.to_string(), |(_, v)| v.to_string());
+            inputs.push(format!(
+                "the pinned input {file} is no longer present (pinned {identity})"
+            ));
+        } else if key == "sources-digest" {
+            digest = Some(format!("  was: {line}\n  now: (no longer present)"));
+        } else {
+            counts.push(format!("  was: {line}\n  now: (no longer present)"));
+        }
+    }
     if !inputs.is_empty() {
         return Err(format!(
-            "{}: this host's copy of the file is not the one {ASKS_EXPECTED} was blessed on (a Windows update ships a new one), so the counts below are the new file's and say nothing about the checkpoints — re-bless with `{ASKS_BLESS_COMMAND}` after checking that the new counts are what the new file's size and tables explain{}{}",
+            "{}: this host's copy of the file is not the one {ASKS_EXPECTED} was blessed on (a Windows update ships a new one; a host without the file has none), so the counts below are the new file's, or gone with it, and say nothing about the checkpoints — re-bless with `{ASKS_BLESS_COMMAND}` after checking that the new counts are what the new file's size and tables explain{}{}",
             inputs.join("; "),
             if counts.is_empty() {
                 String::new()
@@ -2124,6 +2590,54 @@ fn compare_asks(recorded: &str, now: &str) -> Result<(), String> {
         "\nIf the change is deliberate, rerun with `{ASKS_BLESS_COMMAND}` and review the diff."
     ));
     Err(why)
+}
+
+/// N4 (fix round 4): a pinned line that is no longer produced — a door
+/// dropped from the families, an input this host no longer has — is named,
+/// not reported as "a line outside the pinned ones differs". An input that
+/// vanished is an input's sentence (its doors go with it); a door that
+/// vanished with its input still present is a count's.
+#[test]
+fn a_pinned_line_that_is_no_longer_present_is_named() {
+    let recorded = "# head\nsources-digest: aaaa\ninput mshtml.dll: 100 bytes, sha256 0011\ninput SysWOW64/mshtml.dll: 50 bytes, sha256 4455\nFunctionMap::of_with on mshtml.dll: 10 asks\nFunctionMap::of_with on SysWOW64/mshtml.dll: 7 asks\n";
+    // SysWOW64 is absent on this host: its input line and its door's line
+    // are both gone.
+    let no_wow64 = "# head\nsources-digest: aaaa\ninput mshtml.dll: 100 bytes, sha256 0011\nFunctionMap::of_with on mshtml.dll: 10 asks\n";
+    let why = compare_asks(recorded, no_wow64).expect_err("a vanished input is red");
+    assert!(
+        why.starts_with("the pinned input SysWOW64/mshtml.dll is no longer present (pinned 50 bytes, sha256 4455)"),
+        "{why}"
+    );
+    assert!(
+        why.contains("FunctionMap::of_with on SysWOW64/mshtml.dll: 7 asks")
+            && why.contains("no longer present"),
+        "{why}"
+    );
+    assert!(!why.contains("a line outside the pinned ones"), "{why}");
+    assert!(why.contains(ASKS_BLESS_COMMAND), "{why}");
+    // A door no longer produced, its input still here: a count's sentence,
+    // naming the door.
+    let no_door = "# head\nsources-digest: aaaa\ninput mshtml.dll: 100 bytes, sha256 0011\ninput SysWOW64/mshtml.dll: 50 bytes, sha256 4455\nFunctionMap::of_with on mshtml.dll: 10 asks\n";
+    let why = compare_asks(recorded, no_door).expect_err("a vanished door is red");
+    assert!(
+        why.contains("a checkpoint was added, removed or moved"),
+        "{why}"
+    );
+    assert!(
+        why.contains(
+            "  was: FunctionMap::of_with on SysWOW64/mshtml.dll: 7 asks\n  now: (no longer present)"
+        ),
+        "{why}"
+    );
+    assert!(!why.contains("a line outside the pinned ones"), "{why}");
+    // The digest line gone: named as the digest.
+    let no_digest = "# head\ninput mshtml.dll: 100 bytes, sha256 0011\ninput SysWOW64/mshtml.dll: 50 bytes, sha256 4455\nFunctionMap::of_with on mshtml.dll: 10 asks\nFunctionMap::of_with on SysWOW64/mshtml.dll: 7 asks\n";
+    let why = compare_asks(recorded, no_digest).expect_err("a vanished digest is red");
+    assert!(
+        why.contains("a file that holds a checkpoint changed"),
+        "{why}"
+    );
+    assert!(why.contains("now: (no longer present)"), "{why}");
 }
 
 /// R6: an input that changed and a checkpoint source that changed are
@@ -2261,4 +2775,19 @@ fn the_asks_cost_under_one_percent_of_each_run() {
             run.as_secs_f64() * 1e3
         );
     }
+}
+
+/// The controller's ruling (fix round 4): the bound is asserted on a
+/// stretch's CPU-backed part; a wall-clock stretch over it with the CPU part
+/// under it is host starvation, and the wall-clock ceiling holds whatever
+/// the CPU says; a stretch with no CPU figure keeps the wall-clock bound.
+#[test]
+fn the_bound_holds_the_code_and_the_ceiling_holds_the_wait() {
+    let ms = Duration::from_millis;
+    assert_eq!(judge(ms(99), None), Verdict::Within);
+    assert_eq!(judge(ms(99), Some(ms(99))), Verdict::Within);
+    assert_eq!(judge(ms(116), Some(ms(4))), Verdict::Starved);
+    assert_eq!(judge(ms(116), Some(ms(100))), Verdict::Over);
+    assert_eq!(judge(ms(116), None), Verdict::Over);
+    assert_eq!(judge(ms(400), Some(ms(1))), Verdict::Over);
 }

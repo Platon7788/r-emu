@@ -55,7 +55,10 @@
 //!    the Chromium build Edge ships, standing in for `chrome.dll`;
 //!    `mshtml.dll`) and on a full-memory dump of a process holding both is
 //!    recorded per door in `docs/VECTRE-HANDOFF.md` and held by
-//!    `tests/cancel_latency.rs`.
+//!    `tests/cancel_latency.rs`. The bound is on the thread's own running
+//!    time: a cancel returns within 100 ms of CPU-backed work, which the
+//!    tests read from the cycle clock; a starved host adds its own
+//!    descheduling time on top, which no library can bound (fix round 4).
 //!
 //! # How the work asks: one checkpoint, counted strides
 //!
@@ -291,6 +294,23 @@ impl<'p> Checkpoint<'p> {
         graveyard.push(Box::new(value));
     }
 
+    /// `value`, which the call has finished with, freed now — on the reaper
+    /// thread when the call has a probe, inline when it has none. For the
+    /// few frees that are long in one piece on a call that finishes: a
+    /// module's pages copied out of a dump, a third of a gigabyte for
+    /// `msedge.dll`, took 31–52 ms to free between two asks on a loaded
+    /// host (fix round 4, measured). Unlike [`bury`](Self::bury) it does not
+    /// wait for the end of the door, so the memory is not held through the
+    /// rest of the call; a call without a probe promised no latency and
+    /// keeps the plain drop.
+    pub(crate) fn release<T: Send + 'static>(&self, value: T) {
+        if self.probe.is_some() {
+            reap(vec![Box::new(value)]);
+        } else {
+            drop(value);
+        }
+    }
+
     /// Whether the call is cancelled: the sticky flag, or else the probe
     /// asked now (and its `true` made sticky).
     #[inline]
@@ -523,6 +543,138 @@ impl<T: Default + Send + 'static> Drop for Heavy<'_, '_, T> {
             self.checkpoint.bury(std::mem::take(&mut self.value));
         }
     }
+}
+
+/// A list that grows a fixed-size chunk at a time and is never re-allocated
+/// whole: the collection a long loop pushes an unknown number of elements
+/// into between two asks (fix round 4, N1).
+///
+/// A `Vec` that outgrows its capacity copies everything it holds in one
+/// piece, and the fresh block's pages are faulted in by that copy: 16 ms for
+/// two million 16-byte boundaries on an idle host, measured, and each page
+/// fault cost up to 60 µs on the loaded host the re-review ran on. A
+/// `HashSet` that grows re-hashes everything into a fresh table in one piece
+/// (32–66 ms for the pointer-table scan's entries, measured, 70–145 ms in the
+/// re-review). Here a push fills the last chunk or starts a new one — as
+/// large as the list already is, from 16 up to [`CHUNK`](Self::CHUNK)
+/// elements: no element is ever moved, and the pages
+/// are touched in the order the pushes reach them. The one copy is
+/// [`gather_under`], which lays the chunks end to end under the checkpoint
+/// once the count is known.
+pub(crate) struct Chunked<T> {
+    chunks: Vec<Vec<T>>,
+    len: usize,
+}
+
+impl<T> Default for Chunked<T> {
+    fn default() -> Self {
+        Chunked {
+            chunks: Vec::new(),
+            len: 0,
+        }
+    }
+}
+
+impl<T> Chunked<T> {
+    /// The largest chunk: 64 Ki elements, half a megabyte of `u64`s — large
+    /// enough that the chunk headers are a few hundred bytes for millions of
+    /// elements, small enough that a new chunk's allocation is one call.
+    pub(crate) const CHUNK: usize = 1 << 16;
+
+    /// The first chunk: a list of a few elements — a small image's — does not
+    /// take half a megabyte. Each new chunk holds as many as the list does
+    /// already, up to [`CHUNK`](Self::CHUNK), so the headers stay
+    /// logarithmic while the list is small and linear in 64 Ki steps after.
+    const FIRST: usize = 16;
+
+    /// An empty list; no allocation until the first push.
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// `value` at the end.
+    #[inline]
+    pub(crate) fn push(&mut self, value: T) {
+        match self.chunks.last_mut() {
+            Some(last) if last.len() < last.capacity() => last.push(value),
+            _ => {
+                let mut chunk = Vec::with_capacity(self.len.clamp(Self::FIRST, Self::CHUNK));
+                chunk.push(value);
+                self.chunks.push(chunk);
+            }
+        }
+        self.len += 1;
+    }
+
+    /// Every element of `values` at the end, in order.
+    pub(crate) fn extend(&mut self, values: impl IntoIterator<Item = T>) {
+        for value in values {
+            self.push(value);
+        }
+    }
+
+    /// How many elements it holds.
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    /// The elements in push order, a chunk at a time.
+    pub(crate) fn slices(&self) -> impl Iterator<Item = &[T]> {
+        self.chunks.iter().map(Vec::as_slice)
+    }
+}
+
+/// The elements of `parts` laid end to end in push order in one `Vec`
+/// allocated once at its final length, with `checkpoint` asked every [`PER_ITEM`]` * 16` elements copied (a 16 Ki-element piece is
+/// a memcpy of 128–256 KiB and its first-touch faults: 0.08 ms measured on an
+/// idle host). `None` when the checkpoint stopped it. What turns the
+/// [`Chunked`] lists a scan collected into the sorted, de-duplicated vectors
+/// it looks things up in (fix round 4, N1).
+pub(crate) fn gather_under<T: Copy>(
+    parts: &[&Chunked<T>],
+    checkpoint: &Checkpoint<'_>,
+) -> Option<Vec<T>> {
+    lay_out_under(
+        parts.iter().map(|part| part.len()).sum(),
+        parts.iter().flat_map(|part| part.slices()),
+        checkpoint,
+    )
+}
+
+/// `values` copied into a `Vec` whose capacity is its length, under the
+/// checkpoint as in [`gather_under`], the old block freed after: for a list
+/// sized for more than it kept (a de-duplicated one) that is held on
+/// through a long pass. `Vec::shrink_to_fit` does the same copy in one
+/// piece (3.4–4.0 ms for 9 MB on an idle host, measured).
+pub(crate) fn compact_under<T: Copy>(
+    values: Vec<T>,
+    checkpoint: &Checkpoint<'_>,
+) -> Option<Vec<T>> {
+    if values.capacity() == values.len() {
+        return Some(values);
+    }
+    lay_out_under(values.len(), std::iter::once(values.as_slice()), checkpoint)
+}
+
+/// `len` elements from `slices`, in order, into one `Vec` of capacity
+/// `len`, asking every [`PER_ITEM`]` * 16` elements.
+fn lay_out_under<'a, T: Copy + 'a>(
+    len: usize,
+    slices: impl Iterator<Item = &'a [T]>,
+    checkpoint: &Checkpoint<'_>,
+) -> Option<Vec<T>> {
+    const PIECE: usize = PER_ITEM as usize * 16;
+    let mut out = Vec::with_capacity(len);
+    let mut stride = checkpoint.stride(PER_ITEM * 16);
+    for slice in slices {
+        for piece in slice.chunks(PIECE) {
+            if stride.tick_by(piece.len() as u32) {
+                return None;
+            }
+            out.extend_from_slice(piece);
+        }
+    }
+    Some(out)
 }
 
 /// `values` sorted by `key`, **stably** — the order `slice::sort_by_key`
@@ -909,6 +1061,76 @@ mod tests {
         let checkpoint = Checkpoint::new(Some(&probe));
         let mut values: Vec<u32> = (0..10_000).map(|i| i / 3).collect();
         assert!(!dedup_by_key_under(&mut values, |&v| v, &checkpoint));
+    }
+
+    /// Fix round 4: a chunked list laid out is the `Vec` the same pushes
+    /// build, element for element and in order, across chunk boundaries and
+    /// over several lists; compacting keeps the elements and drops the
+    /// spare capacity; a cancel stops both.
+    #[test]
+    fn a_chunked_list_lays_out_as_the_vec_of_the_same_pushes() {
+        let chunk = Chunked::<u64>::CHUNK;
+        for lens in [
+            [0usize, 0],
+            [1, 0],
+            [0, 1],
+            [chunk - 1, 1],
+            [chunk, chunk],
+            [chunk + 1, 2 * chunk + 7],
+        ] {
+            let mut lists = [Chunked::new(), Chunked::new()];
+            let mut expected: Vec<u64> = Vec::new();
+            for (which, &len) in lens.iter().enumerate() {
+                let values = (0..len as u64).map(|i| i * 3 + which as u64);
+                lists[which].extend(values.clone());
+                expected.extend(values);
+                assert_eq!(lists[which].len(), len);
+            }
+            let got = gather_under(&[&lists[0], &lists[1]], &Checkpoint::never())
+                .expect("a checkpoint without a probe never stops it");
+            assert_eq!(got, expected, "lists of {lens:?}");
+            assert_eq!(got.capacity(), got.len(), "sized once, at its final length");
+        }
+        let mut spare: Vec<u32> = Vec::with_capacity(10_000);
+        spare.extend(0..1_000);
+        let compact = compact_under(spare.clone(), &Checkpoint::never()).expect("uncancelled");
+        assert_eq!(compact, spare);
+        assert_eq!(compact.capacity(), compact.len());
+
+        let probe: CancelProbe = Arc::new(|| true);
+        let checkpoint = Checkpoint::new(Some(&probe));
+        let mut long = Chunked::new();
+        long.extend(0..100_000u64);
+        assert_eq!(gather_under(&[&long], &checkpoint), None);
+        let mut spare: Vec<u32> = Vec::with_capacity(200_000);
+        spare.extend(0..100_000);
+        assert_eq!(compact_under(spare, &checkpoint), None);
+    }
+
+    /// Fix round 4: `release` frees on the reaper thread when the call has a
+    /// probe — the latency it promised — and inline when it has none.
+    #[test]
+    fn a_released_value_is_freed_off_the_thread_only_under_a_probe() {
+        struct Tell(std::sync::mpsc::Sender<Option<String>>);
+        impl Drop for Tell {
+            fn drop(&mut self) {
+                let _ = self
+                    .0
+                    .send(std::thread::current().name().map(str::to_string));
+            }
+        }
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let probe: CancelProbe = Arc::new(|| false);
+        Checkpoint::new(Some(&probe)).release(Tell(sender.clone()));
+        let freed_on = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the released value is freed");
+        assert_eq!(freed_on.as_deref(), Some("rdex-cancel-reaper"));
+        Checkpoint::never().release(Tell(sender));
+        let freed_on = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the released value is freed");
+        assert_eq!(freed_on, std::thread::current().name().map(str::to_string));
     }
 
     #[test]

@@ -117,12 +117,29 @@ pub(crate) struct Module<'a> {
 
 /// Every RVA `image`'s `GuardCFFunctionTable` lists, or `None` when it has
 /// none (or its reader refuses it — an unlisted table is no evidence).
-pub(crate) fn guard_fids(image: &PeImage) -> Option<HashSet<u32>> {
+/// `checkpoint` is asked every [`cancel::PER_ITEM`] inserts: `msedge.dll`
+/// lists 345,850, whose set took 14–20 ms to build between two asks (fix
+/// round 4, measured); `Err` once it says the call is cancelled.
+pub(crate) fn guard_fids(
+    image: &PeImage,
+    checkpoint: &Checkpoint<'_>,
+) -> Result<Option<HashSet<u32>>, cancel::Cancelled> {
     use crate::pe_load_config::{GuardTable, read_guard_table};
-    read_guard_table(image, GuardTable::CfFunction)
+    let Some(entries) = read_guard_table(image, GuardTable::CfFunction)
         .ok()
         .filter(|entries| !entries.is_empty())
-        .map(|entries| entries.iter().map(|entry| entry.rva).collect())
+    else {
+        return Ok(None);
+    };
+    let mut fids = HashSet::with_capacity(entries.len());
+    let mut stride = checkpoint.stride(cancel::PER_ITEM);
+    for entry in &entries {
+        if stride.tick() {
+            return Err(cancel::Cancelled);
+        }
+        fids.insert(entry.rva);
+    }
+    Ok(Some(fids))
 }
 
 impl<'a> Module<'a> {
@@ -218,6 +235,7 @@ impl<'a> Module<'a> {
             })
             .unwrap_or_default();
         checkpoint.check()?;
+        let guard_fids = guard_fids(image, checkpoint)?;
         let mut module = Module {
             base: image.base(),
             is_64,
@@ -233,7 +251,7 @@ impl<'a> Module<'a> {
             source: "file",
             rich_verified: crate::pe_rich::read_rich_header(image.image())
                 .is_some_and(|rich| rich.checksum_ok),
-            guard_fids: guard_fids(image),
+            guard_fids,
         };
         module.functions.sort_by_key(|f| f.begin);
         checkpoint.check()?;
@@ -380,6 +398,15 @@ impl<'a> Module<'a> {
                     .collect()
             })
             .unwrap_or_default();
+        let guard_fids = match as_image
+            .as_ref()
+            .ok()
+            .map(|image| guard_fids(image, checkpoint))
+        {
+            Some(Err(cancel::Cancelled)) => return refuse(as_image, sections),
+            Some(Ok(fids)) => fids,
+            None => None,
+        };
         let mut module = Module {
             base,
             is_64,
@@ -400,7 +427,7 @@ impl<'a> Module<'a> {
                 memory.read(base, &mut page).is_ok()
                     && crate::pe_rich::read_rich_header(&page).is_some_and(|rich| rich.checksum_ok)
             },
-            guard_fids: as_image.as_ref().ok().and_then(guard_fids),
+            guard_fids,
         };
         module.functions.sort_by_key(|f| f.begin);
         if checkpoint.poll() {
@@ -418,6 +445,11 @@ impl<'a> Module<'a> {
                 crate::pe_imports::read_pe_imports_with_notes(image)
                     .map_err(|error| format!("{error:#}"))
             });
+        // The pages read as an image are done with: a third of a gigabyte
+        // for `msedge.dll`, freed off the caller's thread when the call can
+        // be cancelled, not in one piece before the scan's next ask (fix
+        // round 4, measured with the page copy's free: 31–52 ms).
+        checkpoint.release(as_image);
         let listed = listed
             .as_ref()
             .map(|(imports, notes)| (&imports[..], &notes[..]))

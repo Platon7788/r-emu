@@ -1107,6 +1107,11 @@ impl PeImage {
             }
             bail!(cancel::Cancelled);
         }
+        // The page copy was only the loader's input: a third of a gigabyte
+        // for `msedge.dll`, whose free was 31–52 ms in one piece on a loaded
+        // host — freed off the caller's thread when the call can be
+        // cancelled (fix round 4, measured).
+        checkpoint.release(file);
         let (mut image, _) = loaded.map_err(|error| {
             anyhow!("the module mapped at {base:#x} could not be loaded from its pages: {error}")
         })?;

@@ -36,7 +36,7 @@ use super::jump::{DecodeBudget, Extents, Registry, TableBudget, Unit, analyse};
 use super::{
     ComIid, ExtentEvidence, PointerTablesError, PtrTable, SlotsBound, TableEnd, TableShape,
 };
-use crate::cancel::{self, Checkpoint};
+use crate::cancel::{self, Checkpoint, Chunked};
 use crate::diagnostics::{self, Diagnostics};
 use crate::limits::{MAX_GUARD_CF_ENTRIES, MAX_POINTER_TABLE_SLOTS, MAX_TLS_CALLBACKS};
 use crate::parsed_image::ParsedImage;
@@ -235,18 +235,20 @@ fn va_ranges(module: &Module<'_>, ranges: &[(u32, u32)]) -> Vec<(u64, u64)> {
 struct Chains {
     /// fragment index → primary index.
     primary_of: HashMap<usize, usize>,
-    /// primary index → its fragments, in table order.
-    fragments: BTreeMap<usize, Vec<usize>>,
+    /// `(primary, fragment)` for every fragment, sorted: a primary's
+    /// fragments are one run, in table order. Flat, so it is freed in one
+    /// piece: a `BTreeMap` holding a `Vec` per primary took 12–14 ms to free
+    /// on `msedge.dll`, between two asks (fix round 4, measured).
+    fragments: Vec<(usize, usize)>,
 }
 
 impl Chains {
     fn ranges_of(&self, table: &[PeRuntimeFunction], primary: usize) -> Vec<(u32, u32)> {
         let mut ranges = vec![(table[primary].begin, table[primary].end)];
-        for &fragment in self
-            .fragments
-            .get(&primary)
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
+        let from = self.fragments.partition_point(|&(of, _)| of < primary);
+        for &(_, fragment) in self.fragments[from..]
+            .iter()
+            .take_while(|&&(of, _)| of == primary)
         {
             ranges.push((table[fragment].begin, table[fragment].end));
         }
@@ -275,7 +277,7 @@ fn chain_map(
 ) -> Chains {
     let mut chains = Chains {
         primary_of: HashMap::new(),
-        fragments: BTreeMap::new(),
+        fragments: Vec::new(),
     };
     let refuse = |sink: &mut Sink, entry: &PeRuntimeFunction, why: String| {
         sink.degraded(
@@ -367,17 +369,17 @@ fn chain_map(
         }
         chains.primary_of.insert(fragment, primary);
     }
+    let mut fragments = Vec::with_capacity(chains.primary_of.len());
     for (&fragment, &primary) in &chains.primary_of {
         if stride.tick() {
             return chains;
         }
-        chains.fragments.entry(primary).or_default().push(fragment);
+        fragments.push((primary, fragment));
     }
-    for fragments in chains.fragments.values_mut() {
-        if stride.tick() {
-            return chains;
-        }
-        fragments.sort_unstable();
+    // By primary, then table order: the pairs are distinct, so the order is
+    // total and the sort's stability does not matter.
+    if cancel::sort_by_key_under(&mut fragments, |&pair| pair, checkpoint) {
+        chains.fragments = fragments;
     }
     chains
 }
@@ -459,19 +461,35 @@ impl Claims {
 /// monotone on a hostile table and cannot be binary-searched (review M-1).
 /// Empty when the image has no `.pdata`: then nothing vouches for any
 /// range, and a whole section is too wide to hold a table's targets to.
-fn uncovered_code(module: &Module<'_>) -> Vec<(u32, u32)> {
+///
+/// A million entries on `msedge.dll`, 10–15 ms in one piece before the
+/// first ask of the gap decode (fix round 4, measured): `checkpoint` is
+/// asked every [`cancel::PER_ITEM`] entries of each pass and through the
+/// sort; `None` once it says the call is cancelled.
+fn uncovered_code(module: &Module<'_>, checkpoint: &Checkpoint<'_>) -> Option<Vec<(u32, u32)>> {
     if module.functions.is_empty() {
-        return Vec::new();
+        return Some(Vec::new());
     }
-    let mut covered: Vec<(u32, u32)> = module
-        .functions
-        .iter()
-        .filter(|f| f.end > f.begin)
-        .map(|f| (f.begin, f.end))
-        .collect();
-    covered.sort_unstable();
+    let mut stride = checkpoint.stride(cancel::PER_ITEM);
+    let mut covered: Vec<(u32, u32)> = Vec::with_capacity(module.functions.len());
+    for f in &module.functions {
+        if stride.tick() {
+            return None;
+        }
+        if f.end > f.begin {
+            covered.push((f.begin, f.end));
+        }
+    }
+    // Equal pairs are identical, so the stable sort is the unstable one's
+    // order.
+    if !cancel::sort_by_key_under(&mut covered, |&range| range, checkpoint) {
+        return None;
+    }
     let mut merged: Vec<(u32, u32)> = Vec::with_capacity(covered.len());
     for (b, e) in covered {
+        if stride.tick() {
+            return None;
+        }
         match merged.last_mut() {
             Some(last) if b <= last.1 => last.1 = last.1.max(e),
             _ => merged.push((b, e)),
@@ -486,6 +504,9 @@ fn uncovered_code(module: &Module<'_>) -> Vec<(u32, u32)> {
         let (start, end) = (section.rva, section.end_rva());
         let mut at = start;
         for &(b, e) in &merged {
+            if stride.tick() {
+                return None;
+            }
             if e <= start {
                 continue;
             }
@@ -501,18 +522,24 @@ fn uncovered_code(module: &Module<'_>) -> Vec<(u32, u32)> {
             out.push((at, end));
         }
     }
-    out
+    Some(out)
 }
 
 /// The Guard CF function table's entries as VAs (the load config's
 /// `GuardCFFunctionTable`/`Count`, stride from `GuardFlags`): function
 /// starts the image declares. Read only where `Size` covers the fields.
-fn guard_cf_starts(module: &Module<'_>, load_config: Option<(u64, u64)>) -> Vec<u64> {
+/// `stride` ticks once per entry read; `None` when it says the call is
+/// cancelled.
+fn guard_cf_starts(
+    module: &Module<'_>,
+    load_config: Option<(u64, u64)>,
+    stride: &mut cancel::Stride<'_, '_>,
+) -> Option<Vec<u64>> {
     let Some((lc, _)) = load_config else {
-        return Vec::new();
+        return Some(Vec::new());
     };
     let Some(size) = module.read_u32(lc) else {
-        return Vec::new();
+        return Some(Vec::new());
     };
     let (table_at, count_at, flags_at, needed) = if module.is_64 {
         (0x80u64, 0x88u64, 0x90u64, 0x94u32)
@@ -520,7 +547,7 @@ fn guard_cf_starts(module: &Module<'_>, load_config: Option<(u64, u64)>) -> Vec<
         (0x50, 0x54, 0x58, 0x5C)
     };
     if size < needed {
-        return Vec::new();
+        return Some(Vec::new());
     }
     let read = |at: u64| {
         if module.is_64 {
@@ -534,16 +561,22 @@ fn guard_cf_starts(module: &Module<'_>, load_config: Option<(u64, u64)>) -> Vec<
         read(count_at),
         module.read_u32(lc + flags_at),
     ) else {
-        return Vec::new();
+        return Some(Vec::new());
     };
     if table == 0 || count == 0 {
-        return Vec::new();
+        return Some(Vec::new());
     }
-    let stride = 4 + u64::from(flags >> 28);
-    let mut out = Vec::new();
-    for i in 0..count.min(MAX_GUARD_CF_ENTRIES) {
+    let step = 4 + u64::from(flags >> 28);
+    // Sized once from the declared count, which MAX_GUARD_CF_ENTRIES bounds
+    // (8 MB at most): a growth would copy what is held in one piece.
+    let count = count.min(MAX_GUARD_CF_ENTRIES);
+    let mut out = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+    for i in 0..count {
+        if stride.tick() {
+            return None;
+        }
         let Some(rva) = table
-            .checked_add(i * stride)
+            .checked_add(i * step)
             .and_then(|at| module.read_u32(at))
         else {
             break;
@@ -552,7 +585,7 @@ fn guard_cf_starts(module: &Module<'_>, load_config: Option<(u64, u64)>) -> Vec<
             out.push(va);
         }
     }
-    out
+    Some(out)
 }
 
 /// The nearest function starts around a site, from sorted boundary
@@ -623,9 +656,15 @@ fn run(
     // Where a recognised table begins — its first word, header included —
     // for `TableEnd::NextTable`.
     let mut starts: HashSet<u64> = HashSet::new();
-    // Function entries by evidence, and the evidence for the leaf extents.
-    let mut entries: HashSet<u64> = HashSet::new();
-    let mut boundaries: Vec<(u64, ExtentEvidence)> = Vec::new();
+    // Function entries by evidence, and the evidence for the leaf extents:
+    // collected in chunks and laid out once, sorted, when every source is in
+    // (fix round 4, N1). A `HashSet` here grew, or was reserved for the
+    // calls, by re-hashing everything it held into a fresh table in one piece
+    // (70–145 ms between two asks on `msedge.dll` in the re-review), and a
+    // `Vec` grows by copying itself whole; a [`Chunked`] list never moves an
+    // element.
+    let mut entries: Chunked<u64> = Chunked::new();
+    let mut boundaries: Chunked<(u64, ExtentEvidence)> = Chunked::new();
     // A table per vtable, VTT, RTTI object, descriptor and export, asked
     // every `PER_ITEM` (fix round 2: this pass over the type recovery's
     // 60,000 vtables was 25 ms between two asks on `msedge.dll`).
@@ -651,7 +690,7 @@ fn run(
                 slot.kind,
                 SlotKind::FunctionEntry | SlotKind::Code | SlotKind::Thunk
             ) {
-                entries.insert(slot.va);
+                entries.push(slot.va);
                 boundaries.push((slot.va, ExtentEvidence::VtableSlot));
             }
         }
@@ -747,7 +786,7 @@ fn run(
                 );
                 break;
             }
-            entries.insert(callback);
+            entries.push(callback);
             boundaries.push((callback, ExtentEvidence::TlsCallback));
             walked += 1;
             let Some(next) = at.checked_add(w) else {
@@ -760,7 +799,7 @@ fn run(
         if stride.tick() {
             return Err(PointerTablesError::Cancelled);
         }
-        entries.insert(export);
+        entries.push(export);
         boundaries.push((export, ExtentEvidence::Export));
     }
     checkpoint.check()?;
@@ -768,11 +807,20 @@ fn run(
         && headers.entry_rva != 0
         && let Some(entry) = va_of(module, headers.entry_rva)
     {
-        entries.insert(entry);
+        entries.push(entry);
         boundaries.push((entry, ExtentEvidence::EntryPoint));
     }
-    for start in guard_cf_starts(module, load_config) {
-        entries.insert(start);
+    // Up to a million entries, read and pushed with the probe asked every
+    // `PER_ITEM` of each (fix round 4, N1: this stretch had no ask, and
+    // with the set it inserted into it was 36–122 ms on `msedge.dll`).
+    let Some(guard_cf) = guard_cf_starts(module, load_config, &mut stride) else {
+        return Err(PointerTablesError::Cancelled);
+    };
+    for start in guard_cf {
+        if stride.tick() {
+            return Err(PointerTablesError::Cancelled);
+        }
+        entries.push(start);
         boundaries.push((start, ExtentEvidence::GuardCf));
     }
     checkpoint.check()?;
@@ -784,7 +832,10 @@ fn run(
     let mut undecoded = 0usize;
     let mut not_tables = 0usize;
     let mut refused = 0usize;
-    let mut calls: Vec<u64> = Vec::new();
+    // Five million on `msedge.dll`, in chunks: a `Vec` that doubles to 40 MB
+    // copies what it holds in one piece inside the decode loop (a 34 MB
+    // growth measured 16 ms on an idle host; fix round 4).
+    let mut calls: Chunked<u64> = Chunked::new();
     let mut tally = |c: super::jump::Counts| {
         undecoded += c.undecoded;
         not_tables += c.not_tables;
@@ -823,7 +874,7 @@ fn run(
                 break;
             }
             if let Some(b) = va_of(module, entry.begin) {
-                entries.insert(b);
+                entries.push(b);
                 boundaries.push((b, ExtentEvidence::PdataBegin));
             }
             if let Some(e) = va_of(module, entry.end) {
@@ -855,7 +906,10 @@ fn run(
         // start is known.
         checkpoint.check()?;
         let mut leaves: Vec<Unit> = Vec::new();
-        for gap in uncovered_code(module) {
+        let Some(gaps) = uncovered_code(module, checkpoint) else {
+            return Err(PointerTablesError::Cancelled);
+        };
+        for gap in gaps {
             // A gap is decoded up to a megabyte, and ticked like a function
             // (task R8: 261 ms between two asks when four gaps were one).
             if stride.tick_by(1 << 10) {
@@ -872,31 +926,43 @@ fn run(
             }
         }
         checkpoint.check()?;
-        // Room for every call before the inserts, so neither the set nor
-        // the list grows inside the loop: a growth re-hashes or copies
-        // everything held so far in one piece — 15 ms between two asks on
-        // `msedge.dll` (fix round 2, measured).
-        entries.reserve(calls.len());
-        boundaries.reserve(calls.len());
-        let mut inserts = checkpoint.stride(cancel::PER_ITEM);
-        for &call in &calls {
-            if inserts.tick() {
-                break;
+        // The calls go into the entries with every other source, after both
+        // branches; here they are boundaries. A push into a chunked list
+        // moves nothing (fix round 4, N1: the `reserve` that stood here
+        // re-hashed the whole entry set in one piece, 70–145 ms between two
+        // asks in the re-review), and a stride of pushes is at most a few
+        // first-touch page faults, so the pushes ask every `PER_ITEM`.
+        let mut pushes = checkpoint.stride(cancel::PER_ITEM);
+        'calls: for chunk in calls.slices() {
+            for &call in chunk {
+                if pushes.tick() {
+                    break 'calls;
+                }
+                boundaries.push((call, ExtentEvidence::CallTarget));
             }
-            entries.insert(call);
-            boundaries.push((call, ExtentEvidence::CallTarget));
         }
         checkpoint.check()?;
         // The code's own ends: padding between functions in the gaps whose
         // leaves dispatch.
         for unit in &leaves {
+            if pushes.tick() {
+                return Err(PointerTablesError::Cancelled);
+            }
             for (end, begin) in unit.padding_boundaries() {
                 boundaries.push((end, ExtentEvidence::Padding));
                 boundaries.push((begin, ExtentEvidence::Padding));
             }
         }
-        // Two million boundaries on `msedge.dll`: a stable sort of them in
-        // one piece held the probe off for 185 ms (task R8).
+        // Laid out once at their final count, then sorted: seven million
+        // boundaries on `msedge.dll`, whose stable sort in one piece held the
+        // probe off for 185 ms (task R8). The stable sort keeps the push
+        // order among equal addresses, so the dedup keeps the same evidence
+        // for each address as before the chunked list (fix round 4).
+        let Some(laid_out) = cancel::gather_under(&[&boundaries], checkpoint) else {
+            return Err(PointerTablesError::Cancelled);
+        };
+        drop(boundaries);
+        let mut boundaries = laid_out;
         if !cancel::sort_by_key_under(&mut boundaries, |&(va, _)| va, checkpoint) {
             return Err(PointerTablesError::Cancelled);
         }
@@ -939,6 +1005,8 @@ fn run(
             )?);
         }
     } else {
+        // Only the branch above looks between boundaries.
+        drop(boundaries);
         let chains = checkpoint.heavy(chain_map(module, memory, &mut sink, checkpoint));
         checkpoint.check()?;
         let mut seen: HashSet<usize> = HashSet::new();
@@ -950,7 +1018,7 @@ fn run(
                 break;
             }
             if let Some(b) = va_of(module, function.begin) {
-                entries.insert(b);
+                entries.push(b);
             }
             match entry_at(module, function.begin) {
                 Some(index) => {
@@ -998,39 +1066,56 @@ fn run(
                 }
             }
         }
-        // A cancel in the decode loop refuses here, before the reserve
-        // below re-hashes a million entries for a call it will refuse.
+        // A cancel in the decode loop refuses here, before the pushes below.
         checkpoint.check()?;
-        // A hash insert per call target and per `.pdata` entry: two million
-        // on `msedge.dll`, 261 ms in one piece (task R8). Room for all of
-        // them first, so the set never grows inside the loop (fix round 2).
-        entries.reserve(
-            calls.len()
-                + if module.is_64 {
-                    module.functions.len()
-                } else {
-                    0
-                },
-        );
+        // Every `.pdata` begin is an entry too: a million on `msedge.dll`,
+        // pushed into the chunked list (the calls join them after both
+        // branches), asked every `PER_ITEM` (fix round 4, N1: into the set
+        // reserved for them, one stride of these was 60 ms in the re-review,
+        // each insert a first-touch fault of the fresh table).
         let mut stride = checkpoint.stride(cancel::PER_ITEM);
-        for &call in &calls {
-            if stride.tick() {
-                break;
-            }
-            entries.insert(call);
-        }
         if module.is_64 {
             for function in &module.functions {
                 if stride.tick() {
                     break;
                 }
                 if let Some(va) = va_of(module, function.begin) {
-                    entries.insert(va);
+                    entries.push(va);
                 }
             }
         }
     }
     checkpoint.check()?;
+    // The entries, laid out once from every source — phase 1's, the `.pdata`
+    // begins or the caller's ranges, and the call targets — then sorted and
+    // de-duplicated under the checkpoint: 6.3 million pushed, 1.15 million
+    // distinct on `msedge.dll`. A sorted `Vec` rather than a `HashSet` (fix
+    // round 4, N1, measured on those values): built in 235–320 ms against
+    // 275–460 ms for a set sized once for them all, every stride of the build
+    // under 2.4 ms; 9 MB kept against a 75 MB table, because the set must be
+    // sized for the 6.3 million pushes before the duplicates are known; and
+    // the data scan's 638,000 lookups cost 22–41 ms by binary search against
+    // 16–24 ms hashed, under 0.3 % of the run. Either answers the same
+    // membership; this one is laid out the same way on every run.
+    let entries: Vec<u64> = {
+        let Some(mut all) = cancel::gather_under(&[&entries, &calls], checkpoint) else {
+            return Err(PointerTablesError::Cancelled);
+        };
+        drop(calls);
+        drop(entries);
+        if !cancel::sort_by_key_under(&mut all, |&va| va, checkpoint)
+            || !cancel::dedup_by_key_under(&mut all, |&va| va, checkpoint)
+        {
+            return Err(PointerTablesError::Cancelled);
+        }
+        // Compacted: the list was sized for every push, duplicates included
+        // (50 MB on `msedge.dll`, 9 MB distinct), and it is held through
+        // the data scan.
+        let Some(entries) = cancel::compact_under(all, checkpoint) else {
+            return Err(PointerTablesError::Cancelled);
+        };
+        entries
+    };
     if decode_budget.skipped.get() > 0 {
         sink.degraded(
             diagnostics::POINTER_TABLE_CEILING,
@@ -1076,7 +1161,7 @@ fn run(
         match module.slot_kind(value, None) {
             SlotKind::FunctionEntry => Some(Word::Entry),
             SlotKind::MidFunction => Some(Word::Mid),
-            SlotKind::Code if entries.contains(&value) => Some(Word::Entry),
+            SlotKind::Code if entries.binary_search(&value).is_ok() => Some(Word::Entry),
             SlotKind::Code => Some(Word::Code),
             _ => None,
         }
