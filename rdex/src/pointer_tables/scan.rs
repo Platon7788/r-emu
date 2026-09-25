@@ -38,9 +38,7 @@ use super::{
 };
 use crate::cancel::{self, Checkpoint};
 use crate::diagnostics::{self, Diagnostics};
-use crate::limits::{
-    MAX_FUNCTION_DECODE_BYTES, MAX_GUARD_CF_ENTRIES, MAX_POINTER_TABLE_SLOTS, MAX_TLS_CALLBACKS,
-};
+use crate::limits::{MAX_GUARD_CF_ENTRIES, MAX_POINTER_TABLE_SLOTS, MAX_TLS_CALLBACKS};
 use crate::parsed_image::ParsedImage;
 use crate::pe_exception::{
     PeRuntimeFunction, RUNTIME_FUNCTION_INDIRECT, UNW_FLAG_CHAININFO, chain_parent,
@@ -89,7 +87,8 @@ pub(crate) fn from_parsed(
     table_budget: &TableBudget,
     checkpoint: &Checkpoint<'_>,
 ) -> Found {
-    let module = Module::from_parsed(parsed, &RecoverOptions::new()).map_err(module_error)?;
+    let module = Module::from_parsed_under(parsed, &RecoverOptions::new(), checkpoint)
+        .map_err(module_error)?;
     let memory = parsed.image().as_memory();
     run(
         &module,
@@ -173,6 +172,7 @@ pub(crate) fn jump_tables_of_image_function(
                 &Extents::Pdata(va_ranges(&module, &ranges)),
                 &mut registry,
                 &mut sink,
+                &mut Checkpoint::never().stride(1),
             )?;
         }
         None => {
@@ -198,6 +198,7 @@ pub(crate) fn jump_tables_of_image_function(
                 &Extents::Caller(range),
                 &mut registry,
                 &mut sink,
+                &mut Checkpoint::never().stride(1),
             )?;
         }
     }
@@ -415,11 +416,26 @@ struct Claims {
 }
 
 impl Claims {
-    fn normalise(mut ranges: Vec<(u64, u64)>) -> Self {
+    /// The claims sorted (through [`cancel::sort_by_key_under`], by the
+    /// whole pair — the order `sort_unstable` gives, equal pairs being
+    /// indistinguishable) and merged, `checkpoint` asked every
+    /// [`cancel::PER_ITEM`] ranges of the merge; once cancelled the claims
+    /// are partial and the caller refuses. Fix round 2: the sort of the
+    /// Chromium image's claims — a vtable, a descriptor, every RTTI object,
+    /// every jump table — in one piece was the longest stretch of the scan
+    /// without an ask, 59 ms on a loaded host, every millisecond of it the
+    /// thread's own CPU time.
+    fn normalise_under(mut ranges: Vec<(u64, u64)>, checkpoint: &Checkpoint<'_>) -> Self {
         ranges.retain(|&(start, end)| end > start);
-        ranges.sort_unstable();
+        if !cancel::sort_by_key_under(&mut ranges, |&range| range, checkpoint) {
+            return Claims { ranges: Vec::new() };
+        }
         let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+        let mut stride = checkpoint.stride(cancel::PER_ITEM);
         for (start, end) in ranges {
+            if stride.tick() {
+                break;
+            }
             match merged.last_mut() {
                 Some(last) if start <= last.1 => last.1 = last.1.max(end),
                 _ => merged.push((start, end)),
@@ -796,11 +812,14 @@ fn run(
         // thread, most of a cancel's 50–65 ms (fix round 2, measured).
         let chains = checkpoint.heavy(chain_map(module, memory, &mut sink, checkpoint));
         checkpoint.check()?;
-        // One function's decode per iteration, weighed by its bytes: a
-        // megabyte of decode with instruction info is about 25 ms (task R8).
-        let mut stride = checkpoint.stride(cancel::PER_DECODED_KIB);
+        // Asked by the bytes decoded, a function counting at least 1 KiB and
+        // every instruction its length inside the decode ([`Unit::decode_under`]): a
+        // megabyte of decode with instruction info is about 25 ms (task R8),
+        // and a stride counted per function left one function's megabyte
+        // between two asks (fix round 2).
+        let mut stride = checkpoint.stride(cancel::PER_DECODED_KIB << 10);
         for (index, entry) in module.functions.iter().enumerate() {
-            if stride.tick_by(entry.end.saturating_sub(entry.begin) / 1024 + 1) {
+            if stride.tick_by(1 << 10) {
                 break;
             }
             if let Some(b) = va_of(module, entry.begin) {
@@ -814,7 +833,10 @@ fn run(
                 continue;
             }
             let ranges = chains.ranges_of(&module.functions, index);
-            let unit = Unit::decode(module, &ranges, decode_budget, &mut sink);
+            let unit = Unit::decode_under(module, &ranges, decode_budget, &mut sink, &mut stride);
+            if checkpoint.was_cancelled() {
+                break;
+            }
             decoded_units += 1;
             calls.extend(unit.calls());
             if unit.has_dispatch() {
@@ -824,6 +846,7 @@ fn run(
                     &Extents::Pdata(va_ranges(module, &ranges)),
                     &mut registry,
                     &mut sink,
+                    &mut stride,
                 )?);
             }
         }
@@ -833,13 +856,15 @@ fn run(
         checkpoint.check()?;
         let mut leaves: Vec<Unit> = Vec::new();
         for gap in uncovered_code(module) {
-            // A gap is decoded up to a megabyte: weighed like a function
+            // A gap is decoded up to a megabyte, and ticked like a function
             // (task R8: 261 ms between two asks when four gaps were one).
-            if stride.tick_by(gap.1.saturating_sub(gap.0).min(MAX_FUNCTION_DECODE_BYTES) / 1024 + 1)
-            {
+            if stride.tick_by(1 << 10) {
                 break;
             }
-            let unit = Unit::decode(module, &[gap], decode_budget, &mut sink);
+            let unit = Unit::decode_under(module, &[gap], decode_budget, &mut sink, &mut stride);
+            if checkpoint.was_cancelled() {
+                break;
+            }
             decoded_units += 1;
             calls.extend(unit.calls());
             if unit.has_dispatch() {
@@ -879,12 +904,13 @@ fn run(
             return Err(PointerTablesError::Cancelled);
         }
         checkpoint.check()?;
-        // One leaf unit's dispatch analysis per iteration — its own stride,
-        // not the decode stride's leftover count, which asked once per 256
-        // leaves (fix round 2).
-        let mut stride = checkpoint.stride(cancel::PER_WALK);
+        // One leaf unit's dispatch analysis per iteration, on a stride of
+        // its own in the decode's units — a unit 1 KiB up front and its
+        // table entries inside `analyse` — not the decode stride's leftover
+        // count, which asked once per 256 leaves (fix round 2).
+        let mut stride = checkpoint.stride(cancel::PER_DECODED_KIB << 10);
         for unit in &leaves {
-            if stride.tick() {
+            if stride.tick_by(1 << 10) {
                 break;
             }
             leaf_units += 1;
@@ -909,15 +935,18 @@ fn run(
                 &Extents::Between(&lookup),
                 &mut registry,
                 &mut sink,
+                &mut stride,
             )?);
         }
     } else {
         let chains = checkpoint.heavy(chain_map(module, memory, &mut sink, checkpoint));
         checkpoint.check()?;
         let mut seen: HashSet<usize> = HashSet::new();
-        let mut stride = checkpoint.stride(cancel::PER_DECODED_KIB);
+        // The same weighing as the branch above: a function 1 KiB up front,
+        // then every instruction inside the decode (fix round 2).
+        let mut stride = checkpoint.stride(cancel::PER_DECODED_KIB << 10);
         for function in functions {
-            if stride.tick_by(function.end.saturating_sub(function.begin) / 1024 + 1) {
+            if stride.tick_by(1 << 10) {
                 break;
             }
             if let Some(b) = va_of(module, function.begin) {
@@ -930,7 +959,11 @@ fn run(
                         continue;
                     }
                     let ranges = chains.ranges_of(&module.functions, primary);
-                    let unit = Unit::decode(module, &ranges, decode_budget, &mut sink);
+                    let unit =
+                        Unit::decode_under(module, &ranges, decode_budget, &mut sink, &mut stride);
+                    if checkpoint.was_cancelled() {
+                        break;
+                    }
                     decoded_units += 1;
                     calls.extend(unit.calls());
                     tally(analyse(
@@ -939,11 +972,16 @@ fn run(
                         &Extents::Pdata(va_ranges(module, &ranges)),
                         &mut registry,
                         &mut sink,
+                        &mut stride,
                     )?);
                 }
                 None => {
                     let ranges = [(function.begin, function.end)];
-                    let unit = Unit::decode(module, &ranges, decode_budget, &mut sink);
+                    let unit =
+                        Unit::decode_under(module, &ranges, decode_budget, &mut sink, &mut stride);
+                    if checkpoint.was_cancelled() {
+                        break;
+                    }
                     decoded_units += 1;
                     calls.extend(unit.calls());
                     let Some(&range) = va_ranges(module, &ranges).first() else {
@@ -955,10 +993,14 @@ fn run(
                         &Extents::Caller(range),
                         &mut registry,
                         &mut sink,
+                        &mut stride,
                     )?);
                 }
             }
         }
+        // A cancel in the decode loop refuses here, before the reserve
+        // below re-hashes a million entries for a call it will refuse.
+        checkpoint.check()?;
         // A hash insert per call target and per `.pdata` entry: two million
         // on `msedge.dll`, 261 ms in one piece (task R8). Room for all of
         // them first, so the set never grows inside the loop (fix round 2).
@@ -1027,7 +1069,9 @@ fn run(
     tables.extend(jump_tables);
 
     // 3. The data scan.
-    let claims = Claims::normalise(claimed);
+    checkpoint.check()?;
+    let claims = Claims::normalise_under(claimed, checkpoint);
+    checkpoint.check()?;
     let classify = |value: u64| -> Option<Word> {
         match module.slot_kind(value, None) {
             SlotKind::FunctionEntry => Some(Word::Entry),
@@ -1127,35 +1171,53 @@ fn run(
     let mut same_object_splits = 0usize;
     let mut symbol_splits = 0usize;
     checkpoint.check()?;
-    // A run's slots are decoded for their `QueryInterface` shape (cached per
-    // target): asked every `PER_READ` runs.
+    // A run's slots are decoded for their `QueryInterface` shape, for
+    // whether they forward and whether they take only `this` (each cached
+    // per target): asked every `PER_READ` **slots**, in each of the three
+    // passes — a run holds up to `MAX_POINTER_TABLE_SLOTS`, so a stride
+    // counted per run left one run's decodes without an ask (fix round 2:
+    // 111 ms on a loaded host).
     let mut stride = checkpoint.stride(cancel::PER_READ);
     for run in runs {
         if stride.tick() {
             return Err(PointerTablesError::Cancelled);
         }
         let n = run.slots.len();
-        let qi_at: Vec<bool> = run.slots.iter().map(|&(v, _)| is_qi(v).is_some()).collect();
+        let mut qi_at: Vec<bool> = Vec::with_capacity(n);
+        for &(v, _) in &run.slots {
+            if stride.tick() {
+                return Err(PointerTablesError::Cancelled);
+            }
+            qi_at.push(is_qi(v).is_some());
+        }
         // A delegating IUnknown: three slots that forward to offsets 0, 8
         // and 16 of another object's vtable — its QueryInterface, AddRef and
         // Release handed on. A vtable begins there.
-        let delegating: Vec<bool> = (0..n)
-            .map(|k| {
+        let mut delegating: Vec<bool> = Vec::with_capacity(n);
+        for k in 0..n {
+            if stride.tick() {
+                return Err(PointerTablesError::Cancelled);
+            }
+            delegating.push(
                 k + 3 <= n
                     && forwards(run.slots[k].0) == Some(0)
                     && forwards(run.slots[k + 1].0) == Some(8)
-                    && forwards(run.slots[k + 2].0) == Some(16)
-            })
-            .collect();
-        let com_at: Vec<bool> = (0..n)
-            .map(|k| {
+                    && forwards(run.slots[k + 2].0) == Some(16),
+            );
+        }
+        let mut com_at: Vec<bool> = Vec::with_capacity(n);
+        for k in 0..n {
+            if stride.tick() {
+                return Err(PointerTablesError::Cancelled);
+            }
+            com_at.push(
                 qi_at[k]
                     && n - k >= 3
                     && !qi_at[k + 1]
                     && this_only(run.slots[k + 1].0)
-                    && this_only(run.slots[k + 2].0)
-            })
-            .collect();
+                    && this_only(run.slots[k + 2].0),
+            );
+        }
         let com_start = |k: usize| com_at[k];
         let delegation_starts = |k: usize| delegating[k];
         let symbol_at =
@@ -1164,6 +1226,9 @@ fn run(
         let mut boundaries: Vec<bool> = vec![false];
         let mut current = 0usize;
         for k in 1..n {
+            if stride.tick() {
+                return Err(PointerTablesError::Cancelled);
+            }
             let by_symbol = symbol_at(k);
             let mut split = by_symbol || com_start(k) || delegation_starts(k);
             if !split && com_start(current) && k >= current + 3 && k + 2 < n {

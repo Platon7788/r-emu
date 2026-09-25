@@ -326,8 +326,14 @@ impl FunctionRanges {
 /// its entry are decoded — data a compiler placed inside an extent (a jump
 /// table after the `jmp` that reads it) is not read as code.
 ///
-/// Asks `checkpoint` every [`cancel::PER_WALK`] functions (task R8); a
-/// cancelled walk returns what it found so far, which the build refuses.
+/// Asks `checkpoint` by the bytes the walks decode — once per
+/// [`cancel::PER_DECODED_KIB`] KiB, a function counting at least 1 KiB and
+/// every instruction its length, asked *inside* a walk — so a run of the
+/// largest functions asks as often as a run of the smallest (fix round 2:
+/// the stride was four walks per ask, and four of Chromium x64's largest
+/// bodies — a walk decodes up to `MAX_FUNCTION_DECODE_BYTES` — held the
+/// probe off for 138 ms on a loaded host). A cancelled walk returns what it
+/// found so far, which the build refuses.
 pub(super) fn call_targets(
     image: &PeImage,
     functions: &FunctionRanges,
@@ -335,9 +341,9 @@ pub(super) fn call_targets(
     checkpoint: &Checkpoint<'_>,
 ) -> BTreeMap<u32, u32> {
     let mut targets: BTreeMap<u32, u32> = BTreeMap::new();
-    let mut stride = checkpoint.stride(cancel::PER_WALK);
+    let mut stride = checkpoint.stride(cancel::PER_DECODED_KIB << 10);
     for index in 0..functions.len() {
-        if stride.tick() {
+        if stride.tick_by(1 << 10) {
             break;
         }
         let ranges = functions.get(index);
@@ -345,18 +351,22 @@ pub(super) fn call_targets(
             budget.walks_not_made += functions.len() - index;
             break;
         }
-        walk_extent(image, ranges, budget, &mut targets);
+        if walk_extent(image, ranges, budget, &mut targets, &mut stride) {
+            break;
+        }
     }
     targets
 }
 
-/// One function's walk — see [`call_targets`].
+/// One function's walk — see [`call_targets`]; `true` when `stride` said
+/// the call is cancelled.
 fn walk_extent(
     image: &PeImage,
     ranges: &[Range<u32>],
     budget: &mut Budget,
     targets: &mut BTreeMap<u32, u32>,
-) {
+    stride: &mut cancel::Stride<'_, '_>,
+) -> bool {
     let range_of = |rva: u32| -> Option<&Range<u32>> {
         let at = ranges.partition_point(|r| r.start <= rva);
         at.checked_sub(1)
@@ -375,13 +385,16 @@ fn walk_extent(
                 break;
             };
             let len = instruction.len() as u32;
+            if stride.tick_by(len) {
+                return true;
+            }
             if decoded_here + u64::from(len) > u64::from(MAX_FUNCTION_DECODE_BYTES) {
                 budget.long_walks += 1;
-                return;
+                return false;
             }
             if !budget.charge(u64::from(len)) {
                 budget.walks_not_made += 1;
-                return;
+                return false;
             }
             decoded_here += u64::from(len);
             let Some(next) = at.checked_add(len) else {
@@ -422,6 +435,7 @@ fn walk_extent(
             }
         }
     }
+    false
 }
 
 // ===========================================================================

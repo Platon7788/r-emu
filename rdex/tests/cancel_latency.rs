@@ -327,6 +327,51 @@ struct Asks {
     /// Each thread's last ask (fix round 1, F5): a worker's own gaps.
     threads: std::collections::HashMap<std::thread::ThreadId, Duration>,
     largest_on_one_thread: Duration,
+    /// Each thread's CPU time at its last ask, and how much of the largest
+    /// gap on one thread was that thread's own CPU time (fix round 2): a
+    /// gap the code made and a gap a loaded host made by descheduling the
+    /// thread look the same on the wall clock; the thread's CPU clock tells
+    /// them apart. `None` where the host has no thread clock.
+    threads_cpu: std::collections::HashMap<std::thread::ThreadId, Duration>,
+    largest_on_one_thread_cpu: Option<Duration>,
+}
+
+/// The calling thread's CPU time (user and kernel), from the host's thread
+/// clock; `None` off Windows.
+#[cfg(windows)]
+fn thread_cpu() -> Option<Duration> {
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    unsafe extern "system" {
+        fn GetCurrentThread() -> *mut std::ffi::c_void;
+        fn GetThreadTimes(
+            thread: *mut std::ffi::c_void,
+            creation: *mut FileTime,
+            exit: *mut FileTime,
+            kernel: *mut FileTime,
+            user: *mut FileTime,
+        ) -> i32;
+    }
+    let mut times = [FileTime::default(); 4];
+    let [creation, exit, kernel, user] = &mut times;
+    // SAFETY: the pseudo handle names this thread, and the four out-pointers
+    // are to live stack values of the type the call writes.
+    let ok = unsafe { GetThreadTimes(GetCurrentThread(), creation, exit, kernel, user) };
+    if ok == 0 {
+        return None;
+    }
+    let ticks = |t: &FileTime| (u64::from(t.high) << 32) | u64::from(t.low);
+    // FILETIME counts 100 ns.
+    Some(Duration::from_nanos((ticks(kernel) + ticks(user)) * 100))
+}
+
+#[cfg(not(windows))]
+fn thread_cpu() -> Option<Duration> {
+    None
 }
 
 /// One recorded run of `door`: its asks and its duration.
@@ -340,9 +385,12 @@ fn recorded_run(door: &Door) -> (Asks, Duration) {
         count: 0,
         threads: std::collections::HashMap::new(),
         largest_on_one_thread: Duration::ZERO,
+        threads_cpu: std::collections::HashMap::new(),
+        largest_on_one_thread_cpu: None,
     }));
     let seen = asks.clone();
     let recording: CancelProbe = Arc::new(move || {
+        let cpu = thread_cpu();
         let mut asks = seen
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -354,8 +402,17 @@ fn recorded_run(door: &Door) -> (Asks, Duration) {
         }
         let this = std::thread::current().id();
         let own = now.saturating_sub(asks.threads.get(&this).copied().unwrap_or_default());
-        asks.largest_on_one_thread = asks.largest_on_one_thread.max(own);
+        if own > asks.largest_on_one_thread {
+            asks.largest_on_one_thread = own;
+            asks.largest_on_one_thread_cpu = match (cpu, asks.threads_cpu.get(&this)) {
+                (Some(now), Some(&then)) => Some(now.saturating_sub(then)),
+                _ => None,
+            };
+        }
         asks.threads.insert(this, now);
+        if let Some(cpu) = cpu {
+            asks.threads_cpu.insert(this, cpu);
+        }
         asks.last = now;
         asks.count += 1;
         false
@@ -384,15 +441,28 @@ fn recorded_run(door: &Door) -> (Asks, Duration) {
 fn stops_within_the_bound(door: &Door) {
     let name = &door.name;
     let ms = |d: Duration| d.as_secs_f64() * 1e3;
+    // How much of the largest gap on one thread was that thread's own CPU
+    // time: what tells a stretch the code made from a thread the host
+    // descheduled (fix round 2; the host these are measured on runs a
+    // virus scanner at full load during the suite).
+    let cpu = |asks: &Asks| match asks.largest_on_one_thread_cpu {
+        Some(cpu) => format!(
+            "{:.2} ms of the largest on one thread was that thread's CPU time",
+            ms(cpu)
+        ),
+        None => "no CPU time known for the largest on one thread".to_string(),
+    };
     let within = |asks: &Asks, total: Duration, run: &str| {
         assert!(
             asks.largest < BOUND,
-            "{name}: {:.1} ms passed between two asks of the probe, ending {:.1} ms into a {:.1} ms {run} run of {} asks — a cancel in that stretch waits at least that long; the bound is {} ms",
+            "{name}: {:.1} ms passed between two asks of the probe, ending {:.1} ms into a {:.1} ms {run} run of {} asks — a cancel in that stretch waits at least that long; the bound is {} ms ({:.2} ms on one thread, and {})",
             ms(asks.largest),
             ms(asks.largest_ends),
             ms(total),
             asks.count,
-            BOUND.as_millis()
+            BOUND.as_millis(),
+            ms(asks.largest_on_one_thread),
+            cpu(asks)
         );
     };
     // A dump door's first run is on a mapping of the dump made for this
@@ -451,18 +521,20 @@ fn stops_within_the_bound(door: &Door) {
     latencies.sort();
     let two = |d: &Duration| format!("{:.2}", ms(*d));
     eprintln!(
-        "LATENCY [{SHAPE}] {name}: run {:.1} ms, {} asks, largest gap {:.2} ms (ending at {:.1} ms), largest on one thread {:.2} ms{}; {} cancels: worst {} ms, median {} ms, all [{}]{}",
+        "LATENCY [{SHAPE}] {name}: run {:.1} ms, {} asks, largest gap {:.2} ms (ending at {:.1} ms), largest on one thread {:.2} ms ({}){}; {} cancels: worst {} ms, median {} ms, all [{}]{}",
         ms(total),
         asks.count,
         ms(asks.largest),
         ms(asks.largest_ends),
         ms(asks.largest_on_one_thread),
+        cpu(&asks),
         match &cold {
             Some((cold, cold_total)) => format!(
-                "; cold run {:.1} ms, largest gap {:.2} ms, on one thread {:.2} ms",
+                "; cold run {:.1} ms, largest gap {:.2} ms, on one thread {:.2} ms ({})",
                 ms(*cold_total),
                 ms(cold.largest),
-                ms(cold.largest_on_one_thread)
+                ms(cold.largest_on_one_thread),
+                cpu(cold)
             ),
             None => String::new(),
         },

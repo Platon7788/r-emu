@@ -1684,7 +1684,7 @@ pub(crate) fn recover_types_under(
     options: &RecoverOptions,
     checkpoint: &crate::cancel::Checkpoint<'_>,
 ) -> std::result::Result<TypeInfo, PeRttiError> {
-    let module = scan::Module::from_image(image, options)?;
+    let module = scan::Module::from_image_under(image, options, checkpoint)?;
     scan::recover(&module, symbols, options, None, checkpoint)
 }
 

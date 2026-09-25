@@ -130,12 +130,36 @@ impl<'a> Module<'a> {
         Self::from_parsed(&ParsedImage::new(image), options)
     }
 
+    /// [`Module::from_image`] asking `checkpoint` between its reads.
+    pub(crate) fn from_image_under(
+        image: &'a PeImage,
+        options: &RecoverOptions,
+        checkpoint: &Checkpoint<'_>,
+    ) -> Result<Self, PeRttiError> {
+        Self::from_parsed_under(&ParsedImage::new(image), options, checkpoint)
+    }
+
     /// [`Module::from_image`] with the exception, export and import
     /// directories taken from `parsed` — read once per context, or handed in
     /// by the caller (task R1) — rather than read again here.
     pub fn from_parsed(
         parsed: &ParsedImage<'a>,
         options: &RecoverOptions,
+    ) -> Result<Self, PeRttiError> {
+        Self::from_parsed_under(parsed, options, &Checkpoint::never())
+    }
+
+    /// [`Module::from_parsed`] asking `checkpoint` between its reads — the
+    /// exception directory, the exports, the Rich header with the Guard CF
+    /// table, the imports: each read whole (a context's directory is never
+    /// left half read), and each about 10 ms on `msedge.dll`. Before this
+    /// the four ran into the first scan's first ask in one piece: 35 ms
+    /// nominal, 62 ms on a loaded host (fix round 2, measured). Once
+    /// cancelled the module is not built and the caller refuses.
+    pub(crate) fn from_parsed_under(
+        parsed: &ParsedImage<'a>,
+        options: &RecoverOptions,
+        checkpoint: &Checkpoint<'_>,
     ) -> Result<Self, PeRttiError> {
         let image: &'a PeImage = parsed.image();
         let machine = image.machine();
@@ -162,6 +186,7 @@ impl<'a> Module<'a> {
                 writable: section.characteristics & SCN_WRITE != 0,
             });
         }
+        checkpoint.check()?;
         let (functions, functions_refused) = if is_64 {
             match parsed.exception_directory() {
                 Ok(functions) => (functions.to_vec(), None),
@@ -174,6 +199,7 @@ impl<'a> Module<'a> {
         } else {
             (Vec::new(), None)
         };
+        checkpoint.check()?;
         let exports = parsed
             .exports()
             .map(|exports| {
@@ -191,6 +217,7 @@ impl<'a> Module<'a> {
                     .collect()
             })
             .unwrap_or_default();
+        checkpoint.check()?;
         let mut module = Module {
             base: image.base(),
             is_64,
@@ -209,6 +236,7 @@ impl<'a> Module<'a> {
             guard_fids: guard_fids(image),
         };
         module.functions.sort_by_key(|f| f.begin);
+        checkpoint.check()?;
         let listed = parsed
             .imports_with_notes()
             .map_err(|error| format!("{:#}", anyhow::Error::from(error.clone())));

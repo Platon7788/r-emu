@@ -77,6 +77,7 @@ use super::{
     BoundSource, ExtentEvidence, FunctionExtent, IndexRule, JumpEntryKind, JumpSite, JumpTableKind,
     PointerTablesError, PtrTable, TableEnd, TableShape,
 };
+use crate::cancel::{Checkpoint, Stride};
 use crate::diagnostics;
 use crate::limits::{
     MAX_DECODE_BYTES_PER_IMAGE, MAX_FUNCTION_DECODE_BYTES, MAX_JUMP_TABLE_ENTRIES,
@@ -248,7 +249,13 @@ fn is_near_branch(instruction: &Instruction) -> bool {
 }
 
 impl Code {
-    pub fn decode(bytes: &[u8], va: u64, is_64: bool) -> Code {
+    /// `bytes` decoded with instruction info, `stride` ticked by every
+    /// instruction's length: once it says the call is cancelled the decode
+    /// stops where it is, and the caller — which sees its checkpoint's
+    /// sticky flag — refuses. A range is up to `MAX_FUNCTION_DECODE_BYTES`
+    /// (a megabyte, 25 ms of decode), which a stride counted per function
+    /// left in one piece between two asks (fix round 2).
+    pub fn decode(bytes: &[u8], va: u64, is_64: bool, stride: &mut Stride<'_, '_>) -> Code {
         let mut decoder =
             Decoder::with_ip(if is_64 { 64 } else { 32 }, bytes, va, DecoderOptions::NONE);
         let mut info = InstructionInfoFactory::new();
@@ -264,6 +271,9 @@ impl Code {
         let mut last_call = NONE;
         while decoder.can_decode() {
             let instruction = decoder.decode();
+            if stride.tick_by(u32::from(instruction.len() as u8)) {
+                break;
+            }
             let index = code.insns.len() as u32;
             let mask = info
                 .info(&instruction)
@@ -391,6 +401,20 @@ impl Unit {
         budget: &DecodeBudget,
         sink: &mut Sink,
     ) -> Unit {
+        let never = Checkpoint::never();
+        Self::decode_under(module, ranges, budget, sink, &mut never.stride(1))
+    }
+
+    /// [`decode`](Self::decode) with `stride` ticked by every decoded
+    /// instruction's length ([`Code::decode`]); a unit whose decode was
+    /// stopped is partial, and its caller refuses the call.
+    pub fn decode_under(
+        module: &Module<'_>,
+        ranges: &[(u32, u32)],
+        budget: &DecodeBudget,
+        sink: &mut Sink,
+        stride: &mut Stride<'_, '_>,
+    ) -> Unit {
         let mut codes = Vec::new();
         for &(begin, end) in ranges {
             let Some(section) = module.section_of_rva(begin) else {
@@ -422,7 +446,7 @@ impl Unit {
             let Some(bytes) = module.bytes_at(va, len as usize) else {
                 continue;
             };
-            codes.push(Code::decode(bytes, va, module.is_64));
+            codes.push(Code::decode(bytes, va, module.is_64, stride));
         }
         Unit {
             codes,
@@ -1457,6 +1481,25 @@ fn decode_entry(module: &Module<'_>, entries: JumpEntryKind, table: u64, chunk: 
     target.unwrap_or(u64::MAX)
 }
 
+/// What one table entry weighs on the decode stride, in decoded bytes: a
+/// decoded byte with instruction info is about 25 ns, an entry's check —
+/// its decode, the extent test and the binary search for an instruction
+/// boundary — about 200 ns, so eight bytes; thirty-two is the margin (fix
+/// round 2: one function's sites over its tables held the probe off for
+/// 55 ms on a loaded host, every millisecond the thread's own CPU time).
+const ENTRY_WEIGHT: u64 = 32;
+
+/// `stride` ticked by `entries` table entries — as [`ENTRY_WEIGHT`] bytes
+/// each, at most a stride at a time — and the cancel carried as the fatal
+/// refusal every caller propagates.
+fn tick_entries(stride: &mut Stride<'_, '_>, entries: u64) -> Result<(), SiteError> {
+    let units = u32::try_from(entries.saturating_mul(ENTRY_WEIGHT)).unwrap_or(u32::MAX);
+    if stride.tick_by(units) {
+        return Err(SiteError::Fatal(PointerTablesError::Cancelled));
+    }
+    Ok(())
+}
+
 /// Read the table a plan names, hold it to the function, and register it.
 fn finish_site(
     module: &Module<'_>,
@@ -1464,6 +1507,7 @@ fn finish_site(
     plan: Plan,
     next_table: Option<u64>,
     registry: &mut Registry<'_>,
+    stride: &mut Stride<'_, '_>,
 ) -> Result<(), SiteError> {
     let Plan {
         site,
@@ -1565,6 +1609,7 @@ fn finish_site(
             });
             let from = check.entries;
             registry.reserve(entries - from)?;
+            tick_entries(stride, entries - from)?;
             check.entries = entries;
             for (i, chunk) in bytes
                 .chunks_exact(width as usize)
@@ -1625,6 +1670,7 @@ fn finish_site(
     };
     let targets: Option<Vec<u64>> = if held > have {
         registry.reserve(held - have)?;
+        tick_entries(stride, held - have)?;
         if existing.is_none() {
             registry.budget.table().map_err(SiteError::Fatal)?;
             charge.table = true;
@@ -1763,18 +1809,26 @@ fn describe(extent: &FunctionExtent) -> String {
     }
 }
 
-/// Analyse every dispatch site of one unit and register its tables.
+/// Analyse every dispatch site of one unit and register its tables, `stride`
+/// (the caller's decode stride, in bytes) ticked once per instruction
+/// looked at and by every table entry checked or held ([`ENTRY_WEIGHT`]);
+/// once it says the call is cancelled the answer is `Cancelled`, which
+/// every caller propagates.
 pub(crate) fn analyse(
     module: &Module<'_>,
     unit: &Unit,
     extents: &Extents<'_>,
     registry: &mut Registry<'_>,
     sink: &mut Sink,
+    stride: &mut Stride<'_, '_>,
 ) -> Result<Counts, PointerTablesError> {
     let mut counts = Counts::default();
     let mut plans: Vec<Plan> = Vec::new();
     for (c, code) in unit.codes.iter().enumerate() {
         for at in 0..code.insns.len() {
+            if stride.tick() {
+                return Err(PointerTablesError::Cancelled);
+            }
             let site = &code.insns[at];
             let stub = match site.flow_control() {
                 FlowControl::IndirectBranch => None,
@@ -1818,7 +1872,7 @@ pub(crate) fn analyse(
             tables.get(at).copied()
         });
         let site = plan.site;
-        if let Err(error) = finish_site(module, unit, plan, next, registry) {
+        if let Err(error) = finish_site(module, unit, plan, next, registry, stride) {
             report(error, site, &mut counts, sink)?;
         }
     }
