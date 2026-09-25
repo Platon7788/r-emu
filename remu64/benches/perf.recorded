@@ -740,7 +740,31 @@
 
 host: Intel Core i7-11700, 8 cores / 16 threads, 2.50 GHz base, Windows 11 Pro 26200, quiet but not bare (see the preamble)
 measured: 2026-09-18, the commit this file is part of (wave 2 merged on top of 2318f3c), rustc 1.98.1 (48a229cea 2026-09-01)
-engine-digest: 8d0b75aca379d6ae 40
+engine-digest: 7a08df53a2ff4104 40
+note: Re-digested on 2026-09-25 (wave 6 task COWSNAP, rebased onto 47670c3)
+note: with a note, NOT a re-take. The task makes `CowMemory`'s clone O(1)
+note: (the overlay's page map and every page behind an `Arc`, `make_mut` on
+note: every change, an inline `[u64; 64]` Bloom filter); every workload here
+note: runs on `OwnedMemory`, whose hot path it did not change, and the only
+note: `OwnedMemory` edit is the carving helpers made generic (map management,
+note: not reached per instruction). The two questions this raised were
+note: measured by the controller on the idle host, 2026-09-25:
+note: (a) **Code layout, not a cost of the change** (review finding 5). The
+note: `ratios` bench built with `codegen-units=1` at base 850c158 and at
+note: COWSNAP 9953990, run interleaved for 6 rounds, median of the fastest
+note: passes, ns/insn, base vs COWSNAP: `hot_loop` 47.57 vs 47.68 (+0.2%),
+note: `straight_line` 45.16 vs 45.12, `cold_line` 73.25 vs 71.57 (-2.3%). In
+note: the default profile `hot_loop` was 47.00 vs 48.20 (+2.6%). The
+note: default-profile difference is therefore the `a924d90` mechanism --
+note: where codegen puts things -- and goes away when one codegen unit
+note: fixes the layout on both sides.
+note: (b) **The record's drift predates COWSNAP.** `decode_share` reads
+note: 0.48-0.49 on main against the recorded 0.5437. The controller bisected
+note: that move to 6064b55 (ERRSIZE): `hot_loop` went 39.00 -> 48.62 ns at
+note: `codegen-units=1`. It is being fixed as task PERFREG, which will re-take
+note: this record. The absolutes and ratios below are deliberately left
+note: un-re-centred here, so that re-centring them does not bless that
+note: regression.
 note: Re-digested on 2026-09-23 (task DEPS, fix round 1) with a note, not a
 note: run. One code line changed under `remu64/src`: `lib.rs` gains the crate
 note: attribute `#![cfg_attr(not(test), deny(unused_crate_dependencies))]`

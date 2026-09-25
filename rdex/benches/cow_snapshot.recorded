@@ -64,3 +64,20 @@ reads:   10000  1024 sequential   8 |  41.9  41.9  52.1 |  42.6  50.0  52.8   | 
 note: what the read rows show. Per-thread clones pay off where the shared hint is written most, which is random reads over an overlay holding half the regions: at 8 threads 1.22..1.34x adjacent and 1.36..1.47x aligned. With 10% of the regions in the overlay the shared hint is not the cost (random, 8 threads, 0.98..1.08 adjacent, 1.00..1.04 aligned), which matches R5's note that its `cow 1024 pages` rows showed no clear contention.
 note: false sharing between neighbouring clones is real where the hints are written often. At 10^3 regions, random, 8 threads, the aligned clones beat the adjacent ones in all three runs (shared/aligned 1.47, 1.36, 1.40 against shared/adjacent 1.22, 1.32, 1.34), so a consumer should make each thread's clone on that thread, or put it in a 128-byte-aligned box, rather than pack clones into one `Vec` (a plain `Box` of a clone can still sit next to another one).
 note: the row the first record called "slower in all three runs" (10^4 regions, sequential, 8 threads, 0.85..0.91 then) is NOT explained by false sharing: here the adjacent layout reads 0.98, 0.84, 0.99 and the aligned one 0.84, 0.85, 1.00, the same spread. Across the two layouts, three of the six figures are at parity (0.98..1.00) and three at 0.84..0.85, so the row is noisy at this load rather than reliably slower, and the first record's "all three runs" was three draws from that spread. Still not explained; recorded as it came out.
+
+# PER ACCESS ON VECTRE'S PATH, IDLE HOST (review finding 4)
+#
+# Taken by the controller on 2026-09-25 on the idle host, not by this bench:
+# `cargo bench -p rdex --bench region_lookup`, its `shipped` column, base
+# 850c158 against COWSNAP 9953990, three alternated runs of each, and only the
+# fastest of three read, because the spread within one commit reached 45% on
+# some rows. `region:` lines are ns per read, base -> COWSNAP.
+
+measured-idle: 2026-09-25, the controller, region_lookup `shipped`, 850c158 vs 9953990, 3 alternated runs each, fastest of 3
+region: 8 threads, cow 1024 pages, random      220.8 -> 174.2  (-21%)
+region: 8 threads, cow 1024 pages, sequential   81.4 ->  64.2  (-21%)
+region: 1 thread,  cow 1024 pages, random       75.4 ->  77.1  (unchanged)
+region: 8 threads, cow empty,      random       56.6 ->  55.9  (unchanged)
+region: 1 thread,  cow empty,      sequential   13.1..13.5 -> 14.4..14.8 across the three pattern repeats
+note: what COWSNAP wins is the contended populated path VectRE uses: 8 threads over a populated overlay, 21% per read in both patterns.
+note: the price is 1-thread sequential CoW reads, 7-10% (about 1 ns a read) slower, consistently in all three pattern repeats, and 8-thread sequential reads over an empty overlay, 5-9% slower.
