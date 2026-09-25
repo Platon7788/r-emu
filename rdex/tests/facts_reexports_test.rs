@@ -1,0 +1,583 @@
+//! The items `rdex::facts` gained in version 10 (task FACADE3, VectRE
+//! requests R14.5, R15, R17 and R18), each used **only through the facade**,
+//! the way VectRE's `vect-image` and `vect-db` will once their fence
+//! (`crates/vect-image/tests/rdex_facade_only.rs`) stops them reaching past
+//! it: every rdex item below is named `rdex::facts::…`, nothing else.
+//!
+//! * R18 — the demangler: `any`, `Demangled`, `Flavor`, `DemangleError`.
+//! * R17.1 — the base-relocation walk over a dump module's directory bytes
+//!   alone, and the same blocks out of a whole image.
+//! * R17.2 — type recovery without the function map, its `_with` doors,
+//!   `RecoverOptions` and `PeRttiError`.
+//! * R15 — `pdata_start`, pinned against the function map's own starts on
+//!   a fixture that carries each of its three answers and on shipped x64
+//!   images (`parsed_image_corpus`'s, the R1 corpus).
+//! * R14.5 — `ImageSource`.
+//!
+//! # Host requirements
+//!
+//! The fixture legs run everywhere. The shipped-image legs read `System32`
+//! and skip an image the host lacks, except under
+//! `RDEX_REQUIRE_FUNCTION_MAP_ORACLE=1` (which `cargo xtask gate` sets),
+//! where a missing image is a failure naming it.
+
+mod parsed_image_corpus;
+mod pe_fixture;
+
+use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use pe_fixture::{Fixture, RDATA_RVA, Section, TEXT_RVA, build_exception_blob};
+use rdex::facts::{
+    DemangleError, Demangled, Flavor, FunctionMap, IMAGE_REL_BASED_ABSOLUTE, IMAGE_REL_BASED_DIR64,
+    IMAGE_REL_BASED_HIGH, IMAGE_REL_BASED_HIGHADJ, IMAGE_REL_BASED_HIGHLOW, IMAGE_REL_BASED_LOW,
+    ImageSource, LoadNote, PdataStart, PeImage, PeRttiError, PeRuntimeFunction, RecoverOptions,
+    RelocationBlock, RelocationSource, TypeInfo, any, chain_parent, pdata_start, probe_from_flag,
+    read_pe_exception_directory_typed, recover_types_from_memory_typed,
+    recover_types_from_memory_with, recover_types_typed, recover_types_with, relocation_blocks_of,
+};
+
+const REQUIRE: &str = "RDEX_REQUIRE_FUNCTION_MAP_ORACLE";
+
+fn strict() -> bool {
+    std::env::var(REQUIRE).as_deref() == Ok("1")
+}
+
+/// The bytes of `path`, or a skip — a failure under the strict variable.
+fn read(path: &str) -> Option<Vec<u8>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Some(bytes),
+        Err(error) => {
+            assert!(
+                !strict(),
+                "{REQUIRE}=1 but {path} could not be read ({error}); the leg for it did not run, so it verified nothing"
+            );
+            eprintln!("skipping {path}: {error}");
+            None
+        }
+    }
+}
+
+// ===========================================================================
+// R18: the demangler
+// ===========================================================================
+
+#[test]
+fn the_demangler_answers_through_the_facade() {
+    // What VectRE's listing demangles: an RTTI type descriptor's name and a
+    // vftable's symbol.
+    let class: Demangled = any(".?AVFoo@@").expect("an MSVC type descriptor name demangles");
+    assert_eq!(class.flavor, Flavor::Msvc);
+    assert!(
+        class.name.contains("Foo"),
+        "the class is named: {}",
+        class.name
+    );
+    let vftable = any("??_7Foo@@6B@").expect("an MSVC vftable symbol demangles");
+    assert_eq!(vftable.flavor, Flavor::Msvc);
+    assert!(
+        vftable.name.contains("Foo") && vftable.name.contains("vftable"),
+        "the vftable is named: {}",
+        vftable.name
+    );
+    let itanium = any("_ZN3foo3barEv").expect("an Itanium name demangles");
+    assert!(
+        matches!(itanium.flavor, Flavor::Itanium | Flavor::Rust),
+        "{itanium:?}"
+    );
+    match any("plain_name") {
+        Err(DemangleError::NotMangled { input }) => assert_eq!(input, "plain_name"),
+        other => panic!("a name with no mangling prefix is NotMangled, not {other:?}"),
+    }
+}
+
+// ===========================================================================
+// R17.1: the base-relocation walk over the directory's bytes alone
+// ===========================================================================
+
+/// A dump module's relocation directory, copied out of captured pages: the
+/// directory and nothing else, at offset 0.
+struct DirectoryBytes(Vec<u8>);
+
+impl RelocationSource for DirectoryBytes {
+    fn image_bytes(&self) -> &[u8] {
+        &self.0
+    }
+    fn relocation_directory(&self) -> Option<(u32, u32)> {
+        Some((0, u32::try_from(self.0.len()).expect("a small directory")))
+    }
+}
+
+fn block(page_rva: u32, entries: &[(u16, u16)], pad_to: Option<u32>) -> Vec<u8> {
+    let natural = 8 + 2 * entries.len() as u32;
+    let size = pad_to.unwrap_or(natural);
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&page_rva.to_le_bytes());
+    bytes.extend_from_slice(&size.to_le_bytes());
+    for &(kind, offset) in entries {
+        bytes.extend_from_slice(&((kind << 12) | offset).to_le_bytes());
+    }
+    bytes
+}
+
+#[test]
+fn the_relocation_walk_reads_a_directory_handed_in_as_bytes() {
+    // Every type the facade names, in two blocks; the second is ten bytes,
+    // `Engine.dll`'s shape, which the loader accepts and rdex names.
+    let mut directory = block(
+        0x1000,
+        &[
+            (IMAGE_REL_BASED_DIR64, 0x010),
+            (IMAGE_REL_BASED_HIGHLOW, 0x020),
+            (IMAGE_REL_BASED_HIGH, 0x030),
+            (IMAGE_REL_BASED_LOW, 0x040),
+            (IMAGE_REL_BASED_HIGHADJ, 0x050),
+            (IMAGE_REL_BASED_ABSOLUTE, 0x234), // HIGHADJ's addend entry, raw
+            (IMAGE_REL_BASED_ABSOLUTE, 0),
+            (IMAGE_REL_BASED_ABSOLUTE, 0),
+        ],
+        None,
+    );
+    directory.extend(block(0x2000, &[(IMAGE_REL_BASED_DIR64, 0x008)], None));
+    assert_eq!(directory.len(), 24 + 10);
+
+    let (blocks, notes): (Vec<RelocationBlock>, Vec<LoadNote>) =
+        relocation_blocks_of(&DirectoryBytes(directory)).expect("the directory walks");
+    assert_eq!(blocks.len(), 2);
+    assert_eq!((blocks[0].page_rva, blocks[0].size_of_block), (0x1000, 24));
+    assert_eq!(
+        blocks[0].entries,
+        vec![
+            (IMAGE_REL_BASED_DIR64, 0x010),
+            (IMAGE_REL_BASED_HIGHLOW, 0x020),
+            (IMAGE_REL_BASED_HIGH, 0x030),
+            (IMAGE_REL_BASED_LOW, 0x040),
+            (IMAGE_REL_BASED_HIGHADJ, 0x050),
+            (IMAGE_REL_BASED_ABSOLUTE, 0x234),
+            (IMAGE_REL_BASED_ABSOLUTE, 0),
+            (IMAGE_REL_BASED_ABSOLUTE, 0),
+        ],
+        "entries are (type, offset) as the file holds them"
+    );
+    assert_eq!(
+        (
+            blocks[1].page_rva,
+            blocks[1].size_of_block,
+            &blocks[1].entries
+        ),
+        (0x2000, 10, &vec![(IMAGE_REL_BASED_DIR64, 0x008)])
+    );
+    assert!(
+        matches!(
+            notes.as_slice(),
+            [LoadNote::UnalignedRelocationBlock {
+                page_rva: 0x2000,
+                size_of_block: 10,
+                ..
+            }]
+        ),
+        "the ten-byte block is accepted and named: {notes:?}"
+    );
+
+    // The loader's refusals hold on bytes too: a block below its own header.
+    let short = block(0x1000, &[], Some(4));
+    assert!(relocation_blocks_of(&DirectoryBytes(short)).is_err());
+}
+
+#[test]
+fn the_directory_bytes_alone_walk_to_the_blocks_the_whole_image_walks_to() {
+    for path in [
+        "C:\\Windows\\System32\\ntdll.dll",
+        "C:\\Windows\\System32\\combase.dll",
+        "C:\\Windows\\SysWOW64\\kernel32.dll",
+    ] {
+        let Some(file) = read(path) else { continue };
+        let image = PeImage::load(&file).expect("a shipped image loads");
+        let whole = relocation_blocks_of(&image).expect("the image's relocations walk");
+        let (rva, size) = image
+            .relocation_directory()
+            .expect("a shipped DLL has a relocation directory");
+        let copied = image.image_bytes()[rva as usize..(rva + size) as usize].to_vec();
+        let alone = relocation_blocks_of(&DirectoryBytes(copied)).expect("the copy walks");
+        assert!(!whole.0.is_empty(), "{path} has relocation blocks");
+        assert_eq!(
+            alone, whole,
+            "{path}: the directory's bytes alone give the image's blocks and notes"
+        );
+    }
+}
+
+// ===========================================================================
+// R17.2: type recovery without the function map
+// ===========================================================================
+
+#[test]
+fn types_are_recovered_through_the_facade_from_a_file_and_from_memory() {
+    let path = "C:\\Windows\\System32\\combase.dll";
+    let Some(file) = read(path) else { return };
+    let image = PeImage::load(&file).expect("combase loads");
+
+    let typed: TypeInfo = recover_types_typed(&image, None).expect("combase's types recover");
+    assert!(
+        !typed.classes.is_empty() && !typed.vtables.is_empty(),
+        "combase carries MSVC RTTI: {} classes, {} vtables",
+        typed.classes.len(),
+        typed.vtables.len()
+    );
+    let with = recover_types_with(&image, None, &RecoverOptions::new())
+        .expect("the _with door with default options recovers");
+    assert_eq!(with, typed, "the default options are the typed door's");
+
+    let memory = image.as_memory();
+    let mapped = recover_types_from_memory_typed(&memory, image.base(), None)
+        .expect("combase's types recover from the image as memory");
+    assert_eq!(
+        (mapped.classes.len(), mapped.vtables.len()),
+        (typed.classes.len(), typed.vtables.len()),
+        "the image read as memory has the file's classes and vtables"
+    );
+    let mapped_with =
+        recover_types_from_memory_with(&memory, image.base(), None, &RecoverOptions::new())
+            .expect("the memory _with door recovers");
+    assert_eq!(mapped_with, mapped);
+
+    // The refusal, typed: a probe that has already answered `true`.
+    let cancelled =
+        RecoverOptions::new().with_cancel(probe_from_flag(Arc::new(AtomicBool::new(true))));
+    assert_eq!(
+        recover_types_with(&image, None, &cancelled),
+        Err(PeRttiError::Cancelled)
+    );
+    assert_eq!(
+        recover_types_from_memory_with(&memory, image.base(), None, &cancelled),
+        Err(PeRttiError::Cancelled)
+    );
+}
+
+// ===========================================================================
+// R15: `pdata_start`, the map's rule, pure
+// ===========================================================================
+
+#[test]
+fn pdata_start_answers_each_shape_as_its_contract_says() {
+    const CC: u8 = 0xCC;
+    // Chromium x64's shape: four `int3` from a 4-byte-aligned begin to the
+    // 16-byte boundary, then code.
+    let moved = pdata_start(&[CC, CC, CC, CC, 0xC3], 0x101c, 0x1030, true);
+    assert!(
+        matches!(
+            moved,
+            PdataStart::AfterFiller {
+                start: 0x1020,
+                filler: 4,
+                ..
+            }
+        ),
+        "{moved:?}"
+    );
+    // ntdll's `DbgBreakPoint`: `int3; ret` at a 16-byte boundary.
+    assert_eq!(
+        pdata_start(&[CC, 0xC3], 0x1040, 0x1042, true),
+        PdataStart::AtBegin
+    );
+    // Filler end to end: `int3` alone, and `int3` then `nop`s.
+    assert_eq!(
+        pdata_start(&[CC; 8], 0x1060, 0x1068, true),
+        PdataStart::AllFiller
+    );
+    assert_eq!(
+        pdata_start(
+            &[CC, CC, CC, CC, CC, 0x90, 0x66, 0x90],
+            0x1078,
+            0x1080,
+            true
+        ),
+        PdataStart::AllFiller
+    );
+    // Not `int3` first: the table's word.
+    assert_eq!(
+        pdata_start(&[0x90, 0xC3], 0x101c, 0x1030, true),
+        PdataStart::AtBegin
+    );
+    // Total: nothing held, an empty entry, an entry past what is held.
+    assert_eq!(pdata_start(&[], 0x1000, 0x1010, true), PdataStart::AtBegin);
+    assert_eq!(
+        pdata_start(&[CC], 0x1000, 0x1000, true),
+        PdataStart::AllFiller
+    );
+    assert_eq!(
+        pdata_start(&[CC, CC], 0x101e, 0x1030, true),
+        PdataStart::AllFiller
+    );
+    // A window shorter than the entry: the `nop` scan answers "code", so
+    // four `int3` then `nop`s the window cannot see to the end of move.
+    assert!(matches!(
+        pdata_start(&[CC, CC, CC, CC, 0x90, 0x90], 0x101c, 0x1030, true),
+        PdataStart::AfterFiller { start: 0x1020, .. }
+    ));
+}
+
+/// What the map must hold for one primary `.pdata` entry, by
+/// [`pdata_start`]'s answer; `Err` names the disagreement.
+fn check_entry(
+    by_start: &HashMap<u32, Option<Range<u32>>>,
+    entry: &PeRuntimeFunction,
+    answer: PdataStart,
+    chained_to: bool,
+) -> Result<(), String> {
+    let at = |rva: u32| by_start.get(&rva);
+    let extent_start = |rva: u32| at(rva).and_then(|extent| extent.as_ref().map(|e| e.start));
+    match answer {
+        PdataStart::AtBegin => match extent_start(entry.begin) {
+            Some(begin) if begin == entry.begin => Ok(()),
+            other => Err(format!(
+                "AtBegin, and the map has no function starting at {:#x} with its extent there (extent start {other:x?})",
+                entry.begin
+            )),
+        },
+        PdataStart::AfterFiller { start, filler, .. } => {
+            if start - entry.begin != filler {
+                return Err(format!(
+                    "AfterFiller {{ start: {start:#x}, filler: {filler} }} from {:#x}",
+                    entry.begin
+                ));
+            }
+            if at(entry.begin).is_some() {
+                return Err(format!(
+                    "AfterFiller at {start:#x}, and the map still starts a function at the table's begin {:#x}",
+                    entry.begin
+                ));
+            }
+            match extent_start(start) {
+                Some(begin) if begin == entry.begin => Ok(()),
+                other => Err(format!(
+                    "AfterFiller at {start:#x}, and the map's function there has extent start {other:x?}, not the table's {:#x}",
+                    entry.begin
+                )),
+            }
+        }
+        PdataStart::AllFiller => {
+            if chained_to || at(entry.begin).is_none() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "AllFiller {:#x}..{:#x} with no fragment joined to it, and the map lists a function there",
+                    entry.begin, entry.end
+                ))
+            }
+        }
+        other => Err(format!("an answer this test does not know: {other:?}")),
+    }
+}
+
+/// Every primary of `image`'s `.pdata` checked against `map`; the answers
+/// counted by kind.
+fn pin(name: &str, image: &PeImage, map: &FunctionMap) -> [usize; 3] {
+    let table = read_pe_exception_directory_typed(image).expect("the exception directory reads");
+    let memory = image.as_memory();
+    let mut primary = vec![true; table.len()];
+    let mut chained_to = vec![false; table.len()];
+    for (index, is_primary) in primary.iter_mut().enumerate() {
+        match chain_parent(&table, &memory, image.base(), index) {
+            Ok(None) => {}
+            Ok(Some(parent)) => {
+                *is_primary = false;
+                chained_to[parent] = true;
+            }
+            // A chain rdex refuses: the map joins it by its own walk, and
+            // the question here is only the start rule.
+            Err(_) => *is_primary = false,
+        }
+    }
+    let by_start: HashMap<u32, Option<Range<u32>>> = map
+        .functions()
+        .iter()
+        .map(|f| (f.start, f.extent.clone()))
+        .collect();
+    let mut counts = [0usize; 3];
+    let mut disagreements = Vec::new();
+    for (index, entry) in table.iter().enumerate() {
+        if !primary[index] {
+            continue;
+        }
+        let code = image.image().get(entry.begin as usize..).unwrap_or(&[]);
+        let answer = pdata_start(code, entry.begin, entry.end, image.is_64_bit());
+        counts[match answer {
+            PdataStart::AtBegin => 0,
+            PdataStart::AfterFiller { .. } => 1,
+            _ => 2,
+        }] += 1;
+        if let Err(why) = check_entry(&by_start, entry, answer, chained_to[index]) {
+            disagreements.push(format!(
+                "{name} entry {index} ({:#x}..{:#x}): {why}",
+                entry.begin, entry.end
+            ));
+        }
+    }
+    assert!(
+        disagreements.is_empty(),
+        "{} of {name}'s .pdata primaries disagree with the function map (first 10): {:#?}",
+        disagreements.len(),
+        &disagreements[..disagreements.len().min(10)]
+    );
+    counts
+}
+
+/// The three answers side by side in one image, as the PAD tests build it:
+/// `int3` filler to a boundary then `ret`, `int3; ret` at a boundary, and
+/// an entry of `int3` alone.
+fn three_shapes_fixture() -> Vec<u8> {
+    let mut code = vec![0xCCu8; 0x100];
+    code[0x20] = 0xC3; // 0x101c..0x1030 moves to 0x1020
+    code[0x41] = 0xC3; // 0x1040..0x1042 stays: `int3; ret`
+    // 0x1060..0x1068 is `int3` end to end
+    let mut rdata = vec![0u8; 0x10];
+    rdata[0] = 0x01;
+    let pdata = build_exception_blob(&[
+        (TEXT_RVA + 0x1c, TEXT_RVA + 0x30, RDATA_RVA),
+        (TEXT_RVA + 0x40, TEXT_RVA + 0x42, RDATA_RVA),
+        (TEXT_RVA + 0x60, TEXT_RVA + 0x68, RDATA_RVA),
+    ]);
+    Fixture::x64()
+        .section(Section::text(code))
+        .section(Section::rdata(rdata))
+        .exception_directory(pe_fixture::PDATA_RVA, &pdata)
+        .build()
+}
+
+#[test]
+fn pdata_start_is_the_function_maps_start_on_a_fixture_with_each_answer() {
+    let file = three_shapes_fixture();
+    let image = PeImage::load(&file).expect("the fixture loads");
+    let map = FunctionMap::of(&image, None);
+    assert_eq!(
+        pin("the three-shapes fixture", &image, &map),
+        [1, 1, 1],
+        "one entry of each answer"
+    );
+}
+
+#[test]
+fn pdata_start_is_the_function_maps_start_on_the_shipped_x64_images() {
+    let mut totals = [0usize; 3];
+    let mut images = 0;
+    for &path in parsed_image_corpus::CORPUS {
+        let optional = parsed_image_corpus::OPTIONAL
+            .iter()
+            .any(|name| path.ends_with(name));
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if optional || !strict() => {
+                eprintln!("skipping {path}: {error}");
+                continue;
+            }
+            Err(error) => panic!(
+                "{REQUIRE}=1 but {path} could not be read ({error}); the leg for it did not run, so it verified nothing"
+            ),
+        };
+        let image = PeImage::load(&bytes).expect("a corpus image loads");
+        if !image.is_64_bit() {
+            continue;
+        }
+        let map = FunctionMap::of(&image, None);
+        let counts = pin(path, &image, &map);
+        eprintln!(
+            "{path}: {} at begin, {} after filler, {} all filler",
+            counts[0], counts[1], counts[2]
+        );
+        for (total, count) in totals.iter_mut().zip(counts) {
+            *total += count;
+        }
+        images += 1;
+    }
+    eprintln!(
+        "{images} x64 images: {} at begin, {} after filler, {} all filler",
+        totals[0], totals[1], totals[2]
+    );
+}
+
+/// The largest Chromium image on this host (`msedge.dll` under Edge's or
+/// WebView's install directory, or `chrome.dll`), the search
+/// `cancel_latency.rs` makes.
+fn chromium() -> Option<std::path::PathBuf> {
+    let roots = [
+        ("C:/Program Files (x86)/Microsoft/EdgeCore", "msedge.dll"),
+        (
+            "C:/Program Files (x86)/Microsoft/Edge/Application",
+            "msedge.dll",
+        ),
+        (
+            "C:/Program Files (x86)/Microsoft/EdgeWebView/Application",
+            "msedge.dll",
+        ),
+        ("C:/Program Files/Google/Chrome/Application", "chrome.dll"),
+    ];
+    let mut found = Vec::new();
+    for (root, file) in roots {
+        let Ok(versions) = std::fs::read_dir(root) else {
+            continue;
+        };
+        for version in versions.flatten() {
+            let path = version.path().join(file);
+            if let Ok(meta) = std::fs::metadata(&path) {
+                found.push((meta.len(), path));
+            }
+        }
+    }
+    found.into_iter().max().map(|(_, path)| path)
+}
+
+/// No `System32` image on the hosts measured so far has a `.pdata` begin in
+/// the filler (the leg above counts none); Chromium x64 has hundreds (task
+/// PAD: 655 moved, 3 filler end to end). Release builds only, as in
+/// `cancel_latency.rs` — the map of a Chromium image takes minutes in a debug
+/// build — and a host without Chromium skips it, strict or not: no Chromium
+/// is installed by Windows.
+#[test]
+fn pdata_start_is_the_function_maps_start_on_a_chromium_image() {
+    if cfg!(debug_assertions) {
+        eprintln!("skipping the Chromium leg: a debug build");
+        return;
+    }
+    let Some(path) = chromium() else {
+        eprintln!("skipping the Chromium leg: this host has no msedge.dll or chrome.dll");
+        return;
+    };
+    let bytes = std::fs::read(&path).expect("the Chromium image reads");
+    let image = PeImage::load(&bytes).expect("the Chromium image loads");
+    let map = FunctionMap::of(&image, None);
+    let counts = pin(&path.display().to_string(), &image, &map);
+    eprintln!(
+        "{}: {} at begin, {} after filler, {} all filler",
+        path.display(),
+        counts[0],
+        counts[1],
+        counts[2]
+    );
+    assert!(
+        counts[1] > 0,
+        "a Chromium x64 image has .pdata begins in the filler; none here means the leg measured nothing"
+    );
+}
+
+// ===========================================================================
+// R14.5: where a PeImage's bytes came from
+// ===========================================================================
+
+#[test]
+fn an_images_source_is_named_through_the_facade() {
+    let image = PeImage::load(&three_shapes_fixture()).expect("the fixture loads");
+    assert_eq!(image.source(), ImageSource::File);
+    let tagged = image.with_source(ImageSource::Dump);
+    assert_eq!(tagged.source(), ImageSource::Dump);
+    let named = match tagged.source() {
+        ImageSource::File => "file",
+        ImageSource::Dump => "dump",
+        ImageSource::Disk => "disk",
+        ImageSource::Mapped => "mapped",
+        _ => "a source added later",
+    };
+    assert_eq!(named, "dump");
+}

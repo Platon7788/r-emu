@@ -140,19 +140,25 @@ const INT3: u8 = 0xCC;
 /// alignment on x64.
 const FILLER_ALIGNMENT: u32 = 16;
 
-/// Where the code of a primary `RUNTIME_FUNCTION` begins — see
-/// [`pdata_start`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum PdataStart {
+/// Where the code of a primary `RUNTIME_FUNCTION` begins — the answer of
+/// [`pdata_start`] (public since task FACADE3, VectRE request R15).
+///
+/// `#[non_exhaustive]`, and so is [`AfterFiller`](Self::AfterFiller): only
+/// [`pdata_start`] builds one, a match needs a `_` arm, and a later kind of
+/// start or a field on the moved one is not a break.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum PdataStart {
     /// `BeginAddress` is the start, as read: its byte is not `int3`, or it
     /// is an `int3` that is not alignment filler.
     AtBegin,
     /// `BeginAddress` is `filler` bytes of `int3` padding up to a 16-byte
     /// boundary, and the first byte after them, `start`, is the start.
+    #[non_exhaustive]
     AfterFiller {
-        /// The first non-`int3` byte of the entry.
+        /// The RVA of the first non-`int3` byte of the entry.
         start: u32,
-        /// How many `int3` bytes `BeginAddress` began with.
+        /// How many `int3` bytes `BeginAddress` began with (`start - begin`).
         filler: u32,
     },
     /// `begin..end` is filler from end to end — `int3`, and any `nop`s among
@@ -162,11 +168,15 @@ pub(super) enum PdataStart {
 }
 
 /// Where the code of the primary `RUNTIME_FUNCTION` `begin..end` begins
-/// (wave 6 task PAD, defect D1 of task 11d).
+/// (wave 6 task PAD, defect D1 of task 11d) — the rule
+/// [`FunctionMap`](crate::function_map::FunctionMap) applies to every x64
+/// `.pdata` primary, as a pure function (public since task FACADE3, VectRE
+/// request R15, so the rule is one on both sides and a consumer holds no
+/// copy of it).
 ///
 /// `BeginAddress` itself, unless the byte there is `0xcc` **and** the `int3`
 /// run it opens is alignment filler: the run ends on a 16-byte boundary
-/// ([`FILLER_ALIGNMENT`]) that is *more* aligned than `BeginAddress` (more
+/// (`FILLER_ALIGNMENT`) that is *more* aligned than `BeginAddress` (more
 /// trailing zero bits). Padding exists only to reach an alignment the address
 /// before it did not have, so a run that ends somewhere no more aligned than
 /// where it began is not padding — it is an `int3` the function executes. The
@@ -196,40 +206,115 @@ pub(super) enum PdataStart {
 /// as filler only inside an entry that begins at `int3`, and only to find an
 /// entry with no code at all.
 ///
-/// **What it costs** (fix round 1, I1): at most [`MAX_PDATA_FILLER_RUN`]
-/// bytes of `int3` read per entry, and the decode of the `nop`s after the run
-/// is charged to the image's discovery `budget` — the same budget the call
-/// walk spends, which names itself in `PE0115` when it runs out. An honest
-/// entry pays one instruction there, since its first non-`int3` instruction
-/// is not a `nop`; an entry the budget cannot pay for is taken to hold code.
-pub(super) fn pdata_start(
+/// # Contract
+///
+/// * **Input.** `code` is the image's bytes **from RVA `begin` on**
+///   (`code[0]` is the byte at `begin`); `begin..end` is the entry as the
+///   table holds it (`BeginAddress..EndAddress`); `is_64_bit` is the
+///   decoder's width for the `nop` scan. Pass the whole entry, or more (the
+///   rest of the image is fine). With fewer bytes the image is taken to end
+///   where `code` ends, which is what the map does with an entry that runs
+///   past its image: an `int3` run that reaches the end of `code` inside the
+///   entry is [`PdataStart::AllFiller`], and a `nop` scan that would read
+///   past it answers "code" (so a caller that wants the decode bounded
+///   passes a window; one of at least [`MAX_PDATA_FILLER_RUN`] + 1 bytes
+///   leaves every other answer as the whole entry's).
+/// * **The answer.** [`PdataStart::AtBegin`]: the function starts at
+///   `begin`. [`PdataStart::AfterFiller`] `{ start, filler }`: it starts at
+///   `start`, `filler` bytes of `int3` after `begin`; its extent is still
+///   `begin..end`. [`PdataStart::AllFiller`]: the entry holds no code.
+/// * **Pure and total.** The same inputs give the same answer; nothing is
+///   allocated; no input panics (an empty `code`, `end <= begin`, an `end`
+///   past `code` are all answered).
+/// * **What the map does with it** (`FunctionMap::of` and every builder):
+///   a primary's [`Function::start`](crate::function_map::Function::start)
+///   is `begin` for `AtBegin` and `start` for `AfterFiller`, with the extent
+///   `begin..end` either way; every moved entry and every `AllFiller` one
+///   is named in a `PE0116` note (`pdata-begin-in-filler`), and an
+///   address in its filler symbolizes as `<function>$filler_<VA>`, not as
+///   the function's `+0`. An `AllFiller` primary is not listed as a
+///   function, unless a chained fragment is joined to it. Pinned against the
+///   map on shipped images by `rdex/tests/facts_reexports_test.rs`.
+/// * **The one difference from the map:** the map charges the `nop` decode
+///   to the image's discovery budget, and an entry the budget cannot pay for
+///   is taken to hold code (counted in `PE0115`); this function has no
+///   budget and decodes to `end`.
+///
+/// **What it costs:** at most [`MAX_PDATA_FILLER_RUN`] bytes of `int3` read,
+/// then — only when a byte other than `int3` follows the run inside the
+/// entry — one decode per instruction up to the first that
+/// is neither `int3` nor `nop`, never past `end` or the end of `code`. An
+/// honest entry pays one instruction there.
+pub fn pdata_start(code: &[u8], begin: u32, end: u32, is_64_bit: bool) -> PdataStart {
+    pdata_start_in(code, begin, end, is_64_bit, 0, &mut |_| true)
+}
+
+/// [`pdata_start`] on `image`, the decode of the `nop`s after the run charged
+/// to the image's discovery `budget` (fix round 1 of task PAD, I1) — the
+/// same budget the call walk spends, which names itself in `PE0115` when it
+/// runs out. An entry the budget cannot pay for is taken to hold code and
+/// counted in [`Budget::filler_scans_cut`].
+pub(super) fn pdata_start_charged(
     image: &PeImage,
     begin: u32,
     end: u32,
     budget: &mut Budget,
 ) -> PdataStart {
-    let bytes = image.image();
-    if bytes.get(begin as usize) != Some(&INT3) {
+    let code = image.image().get(begin as usize..).unwrap_or(&[]);
+    pdata_start_in(
+        code,
+        begin,
+        end,
+        image.is_64_bit(),
+        image.base(),
+        &mut |bytes| {
+            if budget.charge(bytes) {
+                true
+            } else {
+                budget.filler_scans_cut += 1;
+                false
+            }
+        },
+    )
+}
+
+/// The rule, over the bytes from `begin` on; `charge` pays for each decoded
+/// instruction's length and says whether it could; `base` only sets the
+/// decoder's instruction pointer.
+fn pdata_start_in(
+    code: &[u8],
+    begin: u32,
+    end: u32,
+    is_64_bit: bool,
+    base: u64,
+    charge: &mut dyn FnMut(u64) -> bool,
+) -> PdataStart {
+    let byte_at = |rva: u32| {
+        rva.checked_sub(begin)
+            .and_then(|offset| code.get(offset as usize))
+            .copied()
+    };
+    if code.first() != Some(&INT3) {
         return PdataStart::AtBegin;
     }
     let ceiling = begin.saturating_add(MAX_PDATA_FILLER_RUN).min(end);
     let mut at = begin;
-    while at < ceiling && bytes.get(at as usize) == Some(&INT3) {
+    while at < ceiling && byte_at(at) == Some(INT3) {
         at += 1;
     }
     if at == end {
         // `int3` from `BeginAddress` to `EndAddress`, inside the ceiling.
         return PdataStart::AllFiller;
     }
-    match bytes.get(at as usize) {
+    match byte_at(at) {
         // Past the image: the entry describes bytes that are not there.
         None => return PdataStart::AllFiller,
         // Still `int3` at the ceiling: not alignment filler by any
         // measurement, so the table's word stands.
-        Some(&INT3) => return PdataStart::AtBegin,
+        Some(INT3) => return PdataStart::AtBegin,
         Some(_) => {}
     }
-    if nops_to_end(image, at, end, budget) {
+    if nops_to_end(code, begin, at, end, is_64_bit, base, charge) {
         return PdataStart::AllFiller;
     }
     if at.is_multiple_of(FILLER_ALIGNMENT) && at.trailing_zeros() > begin.trailing_zeros() {
@@ -243,23 +328,33 @@ pub(super) fn pdata_start(
 }
 
 /// Whether every instruction of `from..end` is an `int3` or a `nop`, each
-/// decoded instruction charged to `budget`. Bytes that do not decode, an
-/// instruction that runs past `end`, a range the image does not hold, or a
-/// budget that cannot pay are all "not filler": the entry is taken to hold
-/// code, and a budget that ran out is counted for `PE0115`.
-fn nops_to_end(image: &PeImage, from: u32, end: u32, budget: &mut Budget) -> bool {
-    let bytes = image.image();
-    if from >= end || (end as usize) > bytes.len() {
+/// decoded instruction's length handed to `charge`. Bytes that do not
+/// decode, an instruction that runs past `end`, a range `code` (the bytes
+/// from `begin` on) does not hold, or a `charge` that cannot pay are all "not
+/// filler": the entry is taken to hold code.
+fn nops_to_end(
+    code: &[u8],
+    begin: u32,
+    from: u32,
+    end: u32,
+    is_64_bit: bool,
+    base: u64,
+    charge: &mut dyn FnMut(u64) -> bool,
+) -> bool {
+    if from >= end || from < begin {
         return false;
     }
-    let slice = &bytes[from as usize..end as usize];
-    let bitness = if image.is_64_bit() { 64 } else { 32 };
-    let ip = image.base().wrapping_add(u64::from(from));
+    let (low, high) = ((from - begin) as usize, (end - begin) as usize);
+    if high > code.len() {
+        return false;
+    }
+    let slice = &code[low..high];
+    let bitness = if is_64_bit { 64 } else { 32 };
+    let ip = base.wrapping_add(u64::from(from));
     let mut decoder = Decoder::with_ip(bitness, slice, ip, DecoderOptions::NONE);
     while decoder.can_decode() {
         let instruction = decoder.decode();
-        if !budget.charge(instruction.len() as u64) {
-            budget.filler_scans_cut += 1;
+        if !charge(instruction.len() as u64) {
             return false;
         }
         if instruction.is_invalid()

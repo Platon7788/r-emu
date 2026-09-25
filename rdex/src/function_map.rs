@@ -334,6 +334,9 @@ use crate::pe_seeds::{CxxFuncletKind, EntryKind, handler_data_seeds};
 use crate::rtti::{ClassId, SlotKind, TypeInfo, VTable};
 
 pub(crate) mod discovery;
+// Where a `.pdata` primary's code begins, the rule this map applies to
+// every x64 `.pdata` primary (public since task FACADE3, VectRE request R15).
+pub use discovery::{PdataStart, pdata_start};
 mod fingerprint;
 #[cfg(test)]
 mod parsed_tests;
@@ -1462,7 +1465,12 @@ impl FunctionMap {
             if stride.tick() {
                 break;
             }
-            match discovery::pdata_start(image, entry.begin, entry.end, &mut discovery_budget) {
+            match discovery::pdata_start_charged(
+                image,
+                entry.begin,
+                entry.end,
+                &mut discovery_budget,
+            ) {
                 discovery::PdataStart::AtBegin => {}
                 discovery::PdataStart::AfterFiller { start, filler } => {
                     start_of[index] = start;

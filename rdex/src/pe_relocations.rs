@@ -73,6 +73,13 @@ pub const IMAGE_REL_BASED_HIGHADJ: u16 = 4;
 pub const IMAGE_REL_BASED_DIR64: u16 = 10;
 
 /// One `IMAGE_BASE_RELOCATION` block, entries decoded as `(type, offset)`.
+///
+/// A plain struct of public fields, **not** `#[non_exhaustive]`, on purpose
+/// (task FACADE3): it is also the input of [`apply_relocations`] and
+/// [`apply_relocations_recording`], and callers build it by hand there (this
+/// crate's own relocation and never-panic tests do). Its three fields are the
+/// block as the format lays it out, header and entries; anything derived
+/// from them is a method, not a field.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RelocationBlock {
     /// The block's `VirtualAddress`: the page its offsets are relative to.
@@ -97,6 +104,17 @@ pub struct AppliedSite {
 
 /// The bytes of an image, RVA-indexed, that the walk reads the directory
 /// from. `PeImage` is one; a test's buffer is another.
+///
+/// **The directory's bytes alone are enough** (task FACADE3, VectRE request
+/// R17): the walk reads nothing outside `rva..rva + size` of
+/// [`relocation_directory`](Self::relocation_directory) — the entries'
+/// targets are only decoded, never read — so a dump module whose directory
+/// was copied out of captured pages is a source with those bytes as
+/// [`image_bytes`](Self::image_bytes) and `Some((0, len))` as its directory.
+///
+/// An open trait, on purpose: implementing it is how a caller hands the walk
+/// its bytes. A method added to it later comes with a default body, or it
+/// is a declared break.
 pub trait RelocationSource {
     /// The image, RVA == offset.
     fn image_bytes(&self) -> &[u8];

@@ -86,6 +86,27 @@
 //!   inherent `PeImage::from_mapped_memory_with` and
 //!   `MinidumpLoader::hidden_modules_with`). Every options type has private
 //!   fields and builder methods only; [`Cancelled`] is `#[non_exhaustive]`.
+//! * **Since version 10 (task FACADE3, VectRE requests R14.5, R15, R17,
+//!   R18):** what VectRE still reached past the facade for, or held a copy
+//!   of. The demangler, [`any`] with its answer [`Demangled`], the
+//!   [`Flavor`] that answer names and its refusal [`DemangleError`] (R18);
+//!   the base-relocation walk over any bytes, [`relocation_blocks_of`] with
+//!   [`RelocationSource`] (a dump module's directory read out of captured
+//!   pages is one: see the trait), its [`RelocationBlock`], the
+//!   [`LoadNote`] it names what it accepted with, and the six
+//!   `IMAGE_REL_BASED_*` types (R17.1); type recovery without the function
+//!   map, [`recover_types_typed`], [`recover_types_from_memory_typed`] and
+//!   their `_with` doors, with [`RecoverOptions`] and [`PeRttiError`]
+//!   (R17.2); [`pdata_start`] and its answer [`PdataStart`], the map's own
+//!   rule for where a `.pdata` primary's code begins, made public as a pure
+//!   function (R15); and [`ImageSource`], what `PeImage::source` answers
+//!   (R14.5). [`Flavor`], [`DemangleError`], [`LoadNote`], [`PeRttiError`],
+//!   [`PdataStart`] and [`ImageSource`] are `#[non_exhaustive]`;
+//!   [`RecoverOptions`] has a private field; [`RelocationBlock`] stays a
+//!   plain struct of public fields, because it is also the input of
+//!   `pe_relocations::apply_relocations`, which callers build by hand; and
+//!   [`RelocationSource`] stays an open trait, because implementing it is
+//!   how a caller hands the walk its bytes.
 //! * **What is not in it:** the test hook `cancel::reaper_backlog`
 //!   (`#[doc(hidden)]`, task R8 fix round 3: not a supported item, no facts
 //!   version guards it), deeper payloads (the class and vtable ids inside a
@@ -139,13 +160,13 @@
 /// what each version changed.
 ///
 /// To hear about every such change at one line of your build:
-/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 9);`.
-pub const FACTS_VERSION: u32 = 9;
+/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 10);`.
+pub const FACTS_VERSION: u32 = 10;
 
 // ── PE image: a file, its sections, as memory, a mapped one's headers ──────
 pub use crate::limits::MAX_IMAGE_SIZE;
 pub use crate::pe_image::{
-    ImageMemory, MappedHeaders, MappedSection, PeImage, PeLoadError, mapped_headers,
+    ImageMemory, ImageSource, MappedHeaders, MappedSection, PeImage, PeLoadError, mapped_headers,
 };
 pub use crate::pe_inspect::PeInspect;
 
@@ -208,6 +229,8 @@ pub use crate::function_map::{
     Candidate, DataKind, DataSymbol, Evidence, Function, FunctionCode, FunctionMap,
     FunctionMapFingerprint, HeaderName, Hit, Name, NameSource,
 };
+// Where a `.pdata` primary's code begins: the map's rule, pure (FACADE3, R15)
+pub use crate::function_map::{PdataStart, pdata_start};
 
 // ── Minidump: the loader, its captured memory (R4), its streams ────────────
 pub use crate::minidump_loader::{ExceptionRecord, MinidumpLoader};
@@ -225,6 +248,23 @@ pub use crate::process_trait::{
     VmMemory,
 };
 pub use crate::thread_context::ThreadContext;
+
+// ── Base relocations: the loader's walk over any bytes (FACADE3, R17.1) ────
+pub use crate::pe_load_note::LoadNote;
+pub use crate::pe_relocations::{
+    IMAGE_REL_BASED_ABSOLUTE, IMAGE_REL_BASED_DIR64, IMAGE_REL_BASED_HIGH, IMAGE_REL_BASED_HIGHADJ,
+    IMAGE_REL_BASED_HIGHLOW, IMAGE_REL_BASED_LOW, RelocationBlock, RelocationSource,
+    relocation_blocks_of,
+};
+
+// ── Types without the function map (FACADE3, R17.2) ────────────────────────
+pub use crate::rtti::{
+    PeRttiError, RecoverOptions, recover_types_from_memory_typed, recover_types_from_memory_with,
+    recover_types_typed, recover_types_with,
+};
+
+// ── Names: the one demangler (FACADE3, R18) ────────────────────────────────
+pub use crate::demangle::{DemangleError, Demangled, Flavor, any};
 
 // ── Diagnostics: what a reader skipped, noted or refused ───────────────────
 pub use crate::diagnostics::{Diagnostics, Refusal, Severity};

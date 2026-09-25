@@ -198,3 +198,34 @@ baseline: 4cd776526ebe7d37ecbc69447986af100d9040ed
 + pointer_tables::pointer_tables_from_parsed_with
 # Named by pointer_tables_from_parsed_with's `symbols` argument
 + rtti::SymbolLookup
+
+version 10 additive 2026-09-25 (task FACADE3, VectRE requests R14.5, R15, R17 and R18: the items VectRE still reached past the facade for, or held a copy of)
+baseline: 4cd776526ebe7d37ecbc69447986af100d9040ed
+# PE image: where a PeImage's bytes came from (R14.5)
++ pe_image::ImageSource
+# Base relocations: the loader's walk over any bytes, and what it names (R17.1)
++ pe_relocations::relocation_blocks_of
++ pe_relocations::RelocationSource
++ pe_relocations::RelocationBlock
++ pe_relocations::IMAGE_REL_BASED_ABSOLUTE
++ pe_relocations::IMAGE_REL_BASED_HIGH
++ pe_relocations::IMAGE_REL_BASED_LOW
++ pe_relocations::IMAGE_REL_BASED_HIGHLOW
++ pe_relocations::IMAGE_REL_BASED_HIGHADJ
++ pe_relocations::IMAGE_REL_BASED_DIR64
++ pe_load_note::LoadNote
+# Types without the function map, and what their signatures name (R17.2)
++ rtti::recover_types_typed
++ rtti::recover_types_from_memory_typed
++ rtti::recover_types_with
++ rtti::recover_types_from_memory_with
++ rtti::RecoverOptions
++ rtti::PeRttiError
+# Where a .pdata primary's code begins: the function map's rule, public and pure (R15)
++ function_map::pdata_start
++ function_map::PdataStart
+# The one demangler (R18)
++ demangle::any
++ demangle::Demangled
++ demangle::DemangleError
++ demangle::Flavor
