@@ -93,16 +93,23 @@
 //!   the base-relocation walk over any bytes, [`relocation_blocks_of`] with
 //!   [`RelocationSource`] (a dump module's directory read out of captured
 //!   pages is one: see the trait), its [`RelocationBlock`], the
-//!   [`LoadNote`] it names what it accepted with, and the six
-//!   `IMAGE_REL_BASED_*` types (R17.1); type recovery without the function
+//!   [`LoadNote`] it names what it accepted with (and the [`ExportTable`]
+//!   one of its variants names), the six `IMAGE_REL_BASED_*` constants, and
+//!   the typed door [`relocation_blocks_of_typed`], whose refusal
+//!   [`RelocationWalkError`] carries the blocks walked before it with a
+//!   typed [`RelocationRefusal`] (R17.1, fix round 1: a broken chain's
+//!   blocks in front of the break are kept); type recovery without the function
 //!   map, [`recover_types_typed`], [`recover_types_from_memory_typed`] and
 //!   their `_with` doors, with [`RecoverOptions`] and [`PeRttiError`]
 //!   (R17.2); [`pdata_start`] and its answer [`PdataStart`], the map's own
 //!   rule for where a `.pdata` primary's code begins, made public as a pure
-//!   function (R15); and [`ImageSource`], what `PeImage::source` answers
+//!   function, with [`MAX_PDATA_FILLER_RUN`], the ceiling its window is
+//!   sized by (R15); and [`ImageSource`], what `PeImage::source` answers
 //!   (R14.5). [`Demangled`] is `#[non_exhaustive]` since version 11 (a
 //!   declared break: only the demangler builds one); [`Flavor`], [`DemangleError`], [`LoadNote`], [`PeRttiError`],
-//!   [`PdataStart`] and [`ImageSource`] are `#[non_exhaustive]`;
+//!   [`PdataStart`], [`ImageSource`], [`RelocationWalkError`] and
+//!   [`RelocationRefusal`] are `#[non_exhaustive]`; [`ExportTable`] stays
+//!   exhaustive, because the export directory has exactly three tables;
 //!   [`RecoverOptions`] has a private field; [`RelocationBlock`] stays a
 //!   plain struct of public fields, because it is also the input of
 //!   `pe_relocations::apply_relocations`, which callers build by hand; and
@@ -165,7 +172,7 @@
 pub const FACTS_VERSION: u32 = 11;
 
 // ── PE image: a file, its sections, as memory, a mapped one's headers ──────
-pub use crate::limits::MAX_IMAGE_SIZE;
+pub use crate::limits::{MAX_IMAGE_SIZE, MAX_PDATA_FILLER_RUN};
 pub use crate::pe_image::{
     ImageMemory, ImageSource, MappedHeaders, MappedSection, PeImage, PeLoadError, mapped_headers,
 };
@@ -251,11 +258,11 @@ pub use crate::process_trait::{
 pub use crate::thread_context::ThreadContext;
 
 // ── Base relocations: the loader's walk over any bytes (FACADE3, R17.1) ────
-pub use crate::pe_load_note::LoadNote;
+pub use crate::pe_load_note::{ExportTable, LoadNote};
 pub use crate::pe_relocations::{
     IMAGE_REL_BASED_ABSOLUTE, IMAGE_REL_BASED_DIR64, IMAGE_REL_BASED_HIGH, IMAGE_REL_BASED_HIGHADJ,
-    IMAGE_REL_BASED_HIGHLOW, IMAGE_REL_BASED_LOW, RelocationBlock, RelocationSource,
-    relocation_blocks_of,
+    IMAGE_REL_BASED_HIGHLOW, IMAGE_REL_BASED_LOW, RelocationBlock, RelocationRefusal,
+    RelocationSource, RelocationWalkError, relocation_blocks_of, relocation_blocks_of_typed,
 };
 
 // ── Types without the function map (FACADE3, R17.2) ────────────────────────

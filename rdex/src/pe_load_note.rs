@@ -54,6 +54,10 @@
 use core::fmt;
 
 /// Which of the export directory's three tables a note is about.
+///
+/// Exhaustive on purpose (task FACADE3): `IMAGE_EXPORT_DIRECTORY` has
+/// exactly these three arrays, so a `match` over them is complete by the
+/// format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportTable {
     /// `AddressOfFunctions`.

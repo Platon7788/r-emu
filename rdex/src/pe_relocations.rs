@@ -31,25 +31,120 @@ use anyhow::Result;
 use crate::pe_image::{PeImage, RelocationKind};
 use crate::pe_load_note::LoadNote;
 
-/// Where the walk stopped and why — what `PeLoadError::MalformedRelocations`
-/// is built from (wave 6 task 1). Crate-private: the public doors are the
-/// `anyhow` functions below and the typed load.
+/// Where applying the blocks stopped and why — what
+/// `PeLoadError::MalformedRelocations` is built from when the blocks walked
+/// but one of them cannot be applied (wave 6 task 1). Crate-private: the
+/// public doors are the `anyhow` functions below and the typed load. The
+/// walk's own refusal is the public [`RelocationWalkError`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RelocationWalkError {
-    /// The block being read or applied when the walk stopped, from zero.
+pub(crate) struct RelocationApplyError {
+    /// The block being applied when it stopped, from zero.
     pub block_index: u32,
     /// The sentence.
     pub reason: String,
 }
 
-impl RelocationWalkError {
+impl RelocationApplyError {
     fn new(block_index: usize, reason: String) -> Self {
-        RelocationWalkError {
+        RelocationApplyError {
             block_index: u32::try_from(block_index).unwrap_or(u32::MAX),
             reason,
         }
     }
 }
+
+/// Why the walk refused the chain, typed (task FACADE3 fix round 1). Each
+/// variant is the loader's refusal of the same name in the module doc.
+///
+/// `#[non_exhaustive]`, and so is every variant: only the walk builds one,
+/// and a refusal or a field added later is not a break.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum RelocationRefusal {
+    /// `rva..rva + size` of the directory does not lie inside the bytes the
+    /// source holds.
+    #[non_exhaustive]
+    DirectoryOutsideImage {
+        /// The directory's RVA.
+        rva: u32,
+        /// Its declared size.
+        size: u32,
+        /// How many bytes the source holds.
+        image_size: u32,
+    },
+    /// Fewer than eight bytes of the declared size are left after the last
+    /// block: ntdll reads a header there anyway, and the loader refuses.
+    #[non_exhaustive]
+    TrailingBytes {
+        /// The bytes left.
+        remaining: u32,
+    },
+    /// A block's `SizeOfBlock` is below its own 8-byte header (zero
+    /// included: it is not a terminator).
+    #[non_exhaustive]
+    BlockBelowHeader {
+        /// The block's `VirtualAddress`.
+        page_rva: u32,
+        /// Its `SizeOfBlock`.
+        size_of_block: u32,
+    },
+    /// A block's `SizeOfBlock` is larger than what is left of the
+    /// directory's declared size.
+    #[non_exhaustive]
+    BlockPastDirectory {
+        /// The block's `VirtualAddress`.
+        page_rva: u32,
+        /// Its `SizeOfBlock`.
+        size_of_block: u32,
+        /// The bytes of the declared size left at its header.
+        remaining: u32,
+    },
+    /// More than [`MAX_RELOCATION_BLOCKS`] blocks.
+    #[non_exhaustive]
+    TooManyBlocks {
+        /// The ceiling.
+        max: u32,
+    },
+}
+
+/// The walk's refusal, with **what it walked before it** (task FACADE3 fix
+/// round 1, VectRE request R17): the answer of [`relocation_blocks_of_typed`].
+///
+/// A dump saved as a PE often carries a broken chain; the blocks in front of
+/// the break are still the loader's blocks, and a reader that wants the
+/// pointer sites they name keeps them from [`blocks`](Self::blocks). The
+/// walk itself refuses, as the loader does: [`relocation_blocks_of`] and the
+/// image load answer the same chain with an error and no blocks.
+///
+/// `#[non_exhaustive]`: only the walk builds one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RelocationWalkError {
+    /// The block the walk stopped at, from zero — `blocks.len()`: every
+    /// block before it walked.
+    pub block_index: u32,
+    /// Where that block's header is, in bytes from the directory's start
+    /// (the loader's pointer: for an odd `SizeOfBlock` one byte short of
+    /// the declared sizes' sum); `0` for [`RelocationRefusal::DirectoryOutsideImage`].
+    pub offset: u32,
+    /// Why, typed.
+    pub refusal: RelocationRefusal,
+    /// Why, as the sentence [`relocation_blocks_of`]'s error carries.
+    pub reason: String,
+    /// The blocks walked before the refusal, in order, exactly as a walk of
+    /// the directory cut before the refused block would answer them.
+    pub blocks: Vec<RelocationBlock>,
+    /// The notes on those blocks (`PE1001`); none about the refused one.
+    pub notes: Vec<LoadNote>,
+}
+
+impl std::fmt::Display for RelocationWalkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+impl std::error::Error for RelocationWalkError {}
 
 /// `sizeof(IMAGE_BASE_RELOCATION)`.
 const BLOCK_HEADER_SIZE: u32 = 8;
@@ -145,8 +240,17 @@ pub fn relocation_blocks_of(
     relocation_blocks_walk(source).map_err(|error| anyhow::anyhow!("{}", error.reason))
 }
 
-/// [`relocation_blocks_of`], the error saying which block the walk stopped
-/// at.
+/// [`relocation_blocks_of`] with its refusal typed: which block, where, why
+/// ([`RelocationRefusal`]), and the blocks and notes walked before it (task
+/// FACADE3 fix round 1, VectRE request R17). The `Ok` answer is
+/// [`relocation_blocks_of`]'s; so is the refusal's sentence.
+pub fn relocation_blocks_of_typed(
+    source: &dyn RelocationSource,
+) -> std::result::Result<(Vec<RelocationBlock>, Vec<LoadNote>), RelocationWalkError> {
+    relocation_blocks_walk(source)
+}
+
+/// [`relocation_blocks_of_typed`]: the one walk.
 pub(crate) fn relocation_blocks_walk(
     source: &dyn RelocationSource,
 ) -> std::result::Result<(Vec<RelocationBlock>, Vec<LoadNote>), RelocationWalkError> {
@@ -159,16 +263,36 @@ pub(crate) fn relocation_blocks_walk(
         .checked_add(directory_size)
         .is_none_or(|end| end > image_size)
     {
-        return Err(RelocationWalkError::new(
-            0,
-            format!(
+        return Err(RelocationWalkError {
+            block_index: 0,
+            offset: 0,
+            refusal: RelocationRefusal::DirectoryOutsideImage {
+                rva: directory_rva,
+                size: directory_size,
+                image_size,
+            },
+            reason: format!(
                 "the base relocation directory at RVA {directory_rva:#x} with size {directory_size:#x} does not lie inside the image's {image_size:#x} bytes"
             ),
-        ));
+            blocks: Vec::new(),
+            notes: Vec::new(),
+        });
     };
 
     let mut blocks = Vec::new();
     let mut notes = Vec::new();
+    let refuse = |blocks: Vec<RelocationBlock>,
+                  notes: Vec<LoadNote>,
+                  offset: u32,
+                  refusal: RelocationRefusal,
+                  reason: String| RelocationWalkError {
+        block_index: u32::try_from(blocks.len()).unwrap_or(u32::MAX),
+        offset,
+        refusal,
+        reason,
+        blocks,
+        notes,
+    };
     // ntdll's walk, mirrored (fix round 1, B2): `LdrRelocateImageWithBias`
     // keeps `TotalCountBytes`, subtracts each block's `SizeOfBlock` from it,
     // and takes the next block from where `LdrProcessRelocationBlockLongLong`
@@ -181,8 +305,11 @@ pub(crate) fn relocation_blocks_walk(
     let mut remaining = directory_size;
     while remaining != 0 {
         if remaining < BLOCK_HEADER_SIZE {
-            return Err(RelocationWalkError::new(
-                blocks.len(),
+            return Err(refuse(
+                blocks,
+                notes,
+                offset,
+                RelocationRefusal::TrailingBytes { remaining },
                 format!(
                     "the base relocation directory has {remaining} byte(s) left after its last block, at offset {offset:#x} of its declared size {directory_size:#x}: ntdll reads a block header there and walks whatever it says; the loader refuses the image (measured)"
                 ),
@@ -197,18 +324,47 @@ pub(crate) fn relocation_blocks_walk(
         // header from the size and walks the underflow — so it is refused
         // here too, by name, with the rest of the too-small sizes.
         if size_of_block < BLOCK_HEADER_SIZE {
-            return Err(RelocationWalkError::new(
-                blocks.len(),
+            return Err(refuse(
+                blocks,
+                notes,
+                offset,
+                RelocationRefusal::BlockBelowHeader {
+                    page_rva,
+                    size_of_block,
+                },
                 format!(
                     "the base relocation block at offset {offset:#x} of the directory (page {page_rva:#x}) declares SizeOfBlock {size_of_block:#x}, smaller than its own 8-byte header; ntdll computes (SizeOfBlock - 8) / 2 entries from it and walks the underflow, and the loader refuses the image (measured: ERROR_BAD_EXE_FORMAT from the x64 loader, ERROR_NOACCESS from the x86 one)"
                 ),
             ));
         }
         if size_of_block > remaining {
-            return Err(RelocationWalkError::new(
-                blocks.len(),
+            return Err(refuse(
+                blocks,
+                notes,
+                offset,
+                RelocationRefusal::BlockPastDirectory {
+                    page_rva,
+                    size_of_block,
+                    remaining,
+                },
                 format!(
                     "the base relocation block at offset {offset:#x} of the directory (page {page_rva:#x}) declares SizeOfBlock {size_of_block:#x} with only {remaining:#x} byte(s) of the directory's declared size {directory_size:#x} left; ntdll's running count would underflow"
+                ),
+            ));
+        }
+        // The ceiling before the block's note (fix round 1 of task FACADE3),
+        // so a refusal's notes are about the blocks it hands back; the `Ok`
+        // answer's notes are unchanged.
+        if blocks.len() as u32 >= MAX_RELOCATION_BLOCKS {
+            return Err(refuse(
+                blocks,
+                notes,
+                offset,
+                RelocationRefusal::TooManyBlocks {
+                    max: MAX_RELOCATION_BLOCKS,
+                },
+                format!(
+                    "the base relocation directory holds more than {MAX_RELOCATION_BLOCKS} blocks (pe_relocations::MAX_RELOCATION_BLOCKS); a block covers a page, so that is a table for an image larger than the address space"
                 ),
             ));
         }
@@ -217,14 +373,6 @@ pub(crate) fn relocation_blocks_walk(
                 page_rva,
                 size_of_block,
             });
-        }
-        if blocks.len() as u32 >= MAX_RELOCATION_BLOCKS {
-            return Err(RelocationWalkError::new(
-                blocks.len(),
-                format!(
-                    "the base relocation directory holds more than {MAX_RELOCATION_BLOCKS} blocks (pe_relocations::MAX_RELOCATION_BLOCKS); a block covers a page, so that is a table for an image larger than the address space"
-                ),
-            ));
         }
         let count = (size_of_block - BLOCK_HEADER_SIZE) / 2;
         let entries_at = at + BLOCK_HEADER_SIZE as usize;
@@ -291,7 +439,7 @@ pub(crate) fn apply_relocations_walk(
     image: &mut [u8],
     blocks: &[RelocationBlock],
     delta: u64,
-) -> std::result::Result<(Vec<AppliedSite>, Vec<LoadNote>), RelocationWalkError> {
+) -> std::result::Result<(Vec<AppliedSite>, Vec<LoadNote>), RelocationApplyError> {
     let image_size = image.len() as u64;
     let mut sites = Vec::new();
     let mut notes = Vec::new();
@@ -310,7 +458,7 @@ pub(crate) fn apply_relocations_walk(
             // the 32-bit loader does not wrap onto the header either). So
             // it is refused here by name (fix round 1, L5).
             let Some(rva) = block.page_rva.checked_add(u32::from(offset)) else {
-                return Err(RelocationWalkError::new(
+                return Err(RelocationApplyError::new(
                     block_index,
                     format!(
                         "a {} relocation in the block for page {:#x} at offset {offset:#x} targets an RVA above 4 GiB, outside this image's {image_size:#x} bytes; the loader faults writing it and refuses the image (measured at both widths)",
@@ -322,7 +470,7 @@ pub(crate) fn apply_relocations_walk(
             let width: u64 = match RelocationKind::from_type(typ) {
                 Some(kind) => kind.width() as u64,
                 None => {
-                    return Err(RelocationWalkError::new(
+                    return Err(RelocationApplyError::new(
                         block_index,
                         format!(
                             "unsupported base relocation type {typ} ({}) at RVA {rva:#x}, in the relocation block for page {:#x}. ntdll's LdrProcessRelocationBlockLongLong applies ABSOLUTE, HIGH, LOW, HIGHLOW, HIGHADJ and DIR64 and returns NULL for anything else, which the loader turns into STATUS_INVALID_IMAGE_FORMAT; this loader refuses the same set",
@@ -333,7 +481,7 @@ pub(crate) fn apply_relocations_walk(
                 }
             };
             if width > 0 && u64::from(rva) + width > image_size {
-                return Err(RelocationWalkError::new(
+                return Err(RelocationApplyError::new(
                     block_index,
                     format!(
                         "a {} relocation in the block for page {:#x} targets RVA {rva:#x}, which is outside this image's {image_size:#x} bytes; the loader would fault writing it",
@@ -357,7 +505,7 @@ pub(crate) fn apply_relocations_walk(
                 }
                 IMAGE_REL_BASED_HIGHADJ => {
                     let Some(&(addend_type, addend_offset)) = entries.next() else {
-                        return Err(RelocationWalkError::new(
+                        return Err(RelocationApplyError::new(
                             block_index,
                             format!(
                                 "an IMAGE_REL_BASED_HIGHADJ relocation at RVA {rva:#x} is the last entry of the block for page {:#x}: its addend is the entry after it, and there is none; ntdll would read the next block's header as the addend",

@@ -234,7 +234,11 @@ pub enum PdataStart {
 ///   address in its filler symbolizes as `<function>$filler_<VA>`, not as
 ///   the function's `+0`. An `AllFiller` primary is not listed as a
 ///   function, unless a chained fragment is joined to it. Pinned against the
-///   map on shipped images by `rdex/tests/facts_reexports_test.rs`.
+///   map by `rdex/tests/facts_reexports_test.rs`: in every build on a
+///   fixture that carries each answer (an `AllFiller` entry of `int3` alone
+///   and one of `int3` then `nop`s, so the `nop` scan is pinned too) and on
+///   the shipped x64 images of the R1 corpus, and in release builds on the
+///   host's Chromium image.
 /// * **The one difference from the map:** the map charges the `nop` decode
 ///   to the image's discovery budget, and an entry the budget cannot pay for
 ///   is taken to hold code (counted in `PE0115`); this function has no
@@ -244,7 +248,16 @@ pub enum PdataStart {
 /// then — only when a byte other than `int3` follows the run inside the
 /// entry — one decode per instruction up to the first that
 /// is neither `int3` nor `nop`, never past `end` or the end of `code`. An
-/// honest entry pays one instruction there.
+/// honest entry pays one instruction there. **The worst case is linear in
+/// `end - begin`, with no cap:** an entry that opens with `int3` in front
+/// of a `nop` sled running to `end` is decoded to `end`, and a hostile table
+/// of many such entries costs the sum of their lengths. The map bounds this
+/// with its budget; a caller facing untrusted `.pdata` bounds it by passing
+/// a window rather than the whole entry — the entry's first bytes, at least
+/// `MAX_PDATA_FILLER_RUN + 1` of them (VectRE keeps 256) — which caps the
+/// decode at the window's length and leaves every answer the whole entry's
+/// except an entry longer than the window that is filler end to end
+/// (`AllFiller` with the whole entry, code with the window).
 pub fn pdata_start(code: &[u8], begin: u32, end: u32, is_64_bit: bool) -> PdataStart {
     pdata_start_in(code, begin, end, is_64_bit, 0, &mut |_| true)
 }

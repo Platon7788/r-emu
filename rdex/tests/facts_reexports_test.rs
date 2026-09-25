@@ -31,12 +31,14 @@ use std::sync::atomic::AtomicBool;
 
 use pe_fixture::{Fixture, RDATA_RVA, Section, TEXT_RVA, build_exception_blob};
 use rdex::facts::{
-    DemangleError, Demangled, Flavor, FunctionMap, IMAGE_REL_BASED_ABSOLUTE, IMAGE_REL_BASED_DIR64,
-    IMAGE_REL_BASED_HIGH, IMAGE_REL_BASED_HIGHADJ, IMAGE_REL_BASED_HIGHLOW, IMAGE_REL_BASED_LOW,
-    ImageSource, LoadNote, PdataStart, PeImage, PeRttiError, PeRuntimeFunction, RecoverOptions,
-    RelocationBlock, RelocationSource, TypeInfo, any, chain_parent, pdata_start, probe_from_flag,
-    read_pe_exception_directory_typed, recover_types_from_memory_typed,
+    DemangleError, Demangled, ExportTable, Flavor, FunctionMap, IMAGE_REL_BASED_ABSOLUTE,
+    IMAGE_REL_BASED_DIR64, IMAGE_REL_BASED_HIGH, IMAGE_REL_BASED_HIGHADJ, IMAGE_REL_BASED_HIGHLOW,
+    IMAGE_REL_BASED_LOW, ImageSource, LoadNote, MAX_PDATA_FILLER_RUN, PdataStart, PeImage,
+    PeRttiError, PeRuntimeFunction, RecoverOptions, RelocationBlock, RelocationRefusal,
+    RelocationSource, RelocationWalkError, TypeInfo, any, chain_parent, pdata_start,
+    probe_from_flag, read_pe_exception_directory_typed, recover_types_from_memory_typed,
     recover_types_from_memory_with, recover_types_typed, recover_types_with, relocation_blocks_of,
+    relocation_blocks_of_typed,
 };
 
 const REQUIRE: &str = "RDEX_REQUIRE_FUNCTION_MAP_ORACLE";
@@ -186,6 +188,116 @@ fn the_relocation_walk_reads_a_directory_handed_in_as_bytes() {
     assert!(relocation_blocks_of(&DirectoryBytes(short)).is_err());
 }
 
+/// VectRE's `vect-image/src/relocs.rs`
+/// `a_broken_block_is_refused_but_what_came_before_it_is_kept`, through the
+/// facade alone (task FACADE3 fix round 1, review I1): one good `HIGHLOW`
+/// block, then an 8-byte header whose `SizeOfBlock` is 4. The block in front
+/// of the break is kept and the refusal is named, by type and by sentence;
+/// the `anyhow` door still refuses the chain whole.
+#[test]
+fn a_broken_block_is_refused_but_what_came_before_it_is_kept() {
+    let mut directory = block(0x2000, &[(IMAGE_REL_BASED_HIGHLOW, 0x10)], None);
+    directory.extend(0x3000u32.to_le_bytes());
+    directory.extend(4u32.to_le_bytes()); // SizeOfBlock below its own header
+    let source = DirectoryBytes(directory);
+
+    let error: RelocationWalkError =
+        relocation_blocks_of_typed(&source).expect_err("the chain is refused");
+    assert!(error.reason.contains("SizeOfBlock"), "{error}");
+    assert_eq!(error.to_string(), error.reason);
+    assert_eq!((error.block_index, error.offset), (1, 10));
+    assert!(
+        matches!(
+            error.refusal,
+            RelocationRefusal::BlockBelowHeader {
+                page_rva: 0x3000,
+                size_of_block: 4,
+                ..
+            }
+        ),
+        "{:?}",
+        error.refusal
+    );
+    assert_eq!(error.blocks.len(), 1, "the good block is kept");
+    let kept = &error.blocks[0];
+    assert_eq!(
+        (kept.page_rva, kept.size_of_block, &kept.entries),
+        (0x2000, 10, &vec![(IMAGE_REL_BASED_HIGHLOW, 0x10)])
+    );
+    // What VectRE reads off it: base + page + offset per HIGHLOW entry.
+    let base = 0x1000_0000u64;
+    let sites: Vec<u64> = error
+        .blocks
+        .iter()
+        .flat_map(|b| {
+            b.entries
+                .iter()
+                .filter(|(kind, _)| *kind == IMAGE_REL_BASED_HIGHLOW)
+                .map(move |(_, offset)| base + u64::from(b.page_rva) + u64::from(*offset))
+        })
+        .collect();
+    assert_eq!(sites, vec![0x1000_2010]);
+    assert!(
+        matches!(
+            error.notes.as_slice(),
+            [LoadNote::UnalignedRelocationBlock {
+                page_rva: 0x2000,
+                ..
+            }]
+        ),
+        "the kept ten-byte block's note is kept with it: {:?}",
+        error.notes
+    );
+
+    // The anyhow door's answer is unchanged: refused whole, the same sentence.
+    let whole = relocation_blocks_of(&source).expect_err("refused");
+    assert_eq!(whole.to_string(), error.reason);
+
+    // A torn header and no directory, as VectRE's test goes on to check.
+    let torn = DirectoryBytes(source.0[..5].to_vec());
+    let torn = relocation_blocks_of_typed(&torn).expect_err("a torn header");
+    assert!(
+        matches!(
+            torn.refusal,
+            RelocationRefusal::TrailingBytes { remaining: 5, .. }
+        ),
+        "{:?}",
+        torn.refusal
+    );
+    assert!(torn.blocks.is_empty());
+    assert_eq!(
+        relocation_blocks_of_typed(&DirectoryBytes(Vec::new())),
+        Ok((Vec::new(), Vec::new())),
+        "no directory, no blocks"
+    );
+
+    // A block longer than the rest: the blocks before it kept too.
+    let mut past = block(
+        0x2000,
+        &[(IMAGE_REL_BASED_DIR64, 0x8), (IMAGE_REL_BASED_ABSOLUTE, 0)],
+        None,
+    );
+    past.extend(block(0x4000, &[], Some(0x40)));
+    let past = relocation_blocks_of_typed(&DirectoryBytes(past)).expect_err("refused");
+    assert!(
+        matches!(
+            past.refusal,
+            RelocationRefusal::BlockPastDirectory {
+                page_rva: 0x4000,
+                size_of_block: 0x40,
+                remaining: 8,
+                ..
+            }
+        ),
+        "{:?}",
+        past.refusal
+    );
+    assert_eq!(
+        (past.block_index, past.offset, past.blocks.len()),
+        (1, 12, 1)
+    );
+}
+
 #[test]
 fn the_directory_bytes_alone_walk_to_the_blocks_the_whole_image_walks_to() {
     for path in [
@@ -205,6 +317,11 @@ fn the_directory_bytes_alone_walk_to_the_blocks_the_whole_image_walks_to() {
         assert_eq!(
             alone, whole,
             "{path}: the directory's bytes alone give the image's blocks and notes"
+        );
+        assert_eq!(
+            relocation_blocks_of_typed(&image).expect("the typed door walks"),
+            whole,
+            "{path}: the typed door's answer is the anyhow door's"
         );
     }
 }
@@ -310,6 +427,15 @@ fn pdata_start_answers_each_shape_as_its_contract_says() {
     assert_eq!(
         pdata_start(&[CC, CC], 0x101e, 0x1030, true),
         PdataStart::AllFiller
+    );
+    // The window the contract advises: MAX_PDATA_FILLER_RUN + 1 bytes hold
+    // any run the rule reads, so a long entry's answer is the whole entry's.
+    let mut long = vec![CC; 4];
+    long.resize(0x400, 0x48);
+    let window = usize::try_from(MAX_PDATA_FILLER_RUN).expect("small") + 1;
+    assert_eq!(
+        pdata_start(&long[..window], 0x101c, 0x101c + 0x400, true),
+        pdata_start(&long, 0x101c, 0x101c + 0x400, true)
     );
     // A window shorter than the entry: the `nop` scan answers "code", so
     // four `int3` then `nop`s the window cannot see to the end of move.
@@ -433,12 +559,18 @@ fn three_shapes_fixture() -> Vec<u8> {
     code[0x20] = 0xC3; // 0x101c..0x1030 moves to 0x1020
     code[0x41] = 0xC3; // 0x1040..0x1042 stays: `int3; ret`
     // 0x1060..0x1068 is `int3` end to end
+    // 0x1078..0x1080 is `int3` x5, `nop`, `66 90`: filler end to end, found
+    // by the `nop` scan (review M1: the map's charged path is pinned in debug)
+    code[0x7d] = 0x90;
+    code[0x7e] = 0x66;
+    code[0x7f] = 0x90;
     let mut rdata = vec![0u8; 0x10];
     rdata[0] = 0x01;
     let pdata = build_exception_blob(&[
         (TEXT_RVA + 0x1c, TEXT_RVA + 0x30, RDATA_RVA),
         (TEXT_RVA + 0x40, TEXT_RVA + 0x42, RDATA_RVA),
         (TEXT_RVA + 0x60, TEXT_RVA + 0x68, RDATA_RVA),
+        (TEXT_RVA + 0x78, TEXT_RVA + 0x80, RDATA_RVA),
     ]);
     Fixture::x64()
         .section(Section::text(code))
@@ -454,8 +586,8 @@ fn pdata_start_is_the_function_maps_start_on_a_fixture_with_each_answer() {
     let map = FunctionMap::of(&image, None);
     assert_eq!(
         pin("the three-shapes fixture", &image, &map),
-        [1, 1, 1],
-        "one entry of each answer"
+        [1, 1, 2],
+        "one entry at begin, one after filler, two filler end to end (int3 alone; int3 then nops)"
     );
 }
 
@@ -565,6 +697,26 @@ fn pdata_start_is_the_function_maps_start_on_a_chromium_image() {
 // ===========================================================================
 // R14.5: where a PeImage's bytes came from
 // ===========================================================================
+
+/// `LoadNote`'s `PE1004` variant names `ExportTable`; the facade carries it
+/// (review M4), so a match on a note can name the table.
+#[test]
+fn the_export_table_a_note_names_is_in_the_facade() {
+    let tables = [
+        ExportTable::Functions,
+        ExportTable::Names,
+        ExportTable::NameOrdinals,
+    ];
+    let fields: Vec<&str> = tables.iter().map(|table| table.field()).collect();
+    assert_eq!(
+        fields,
+        [
+            "AddressOfFunctions",
+            "AddressOfNames",
+            "AddressOfNameOrdinals"
+        ]
+    );
+}
 
 #[test]
 fn an_images_source_is_named_through_the_facade() {
