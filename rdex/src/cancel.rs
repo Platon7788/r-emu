@@ -416,25 +416,34 @@ impl Drop for Checkpoint<'_> {
     }
 }
 
-/// What a cancelled call buried, on its way to the reaper.
+/// What a call handed to the reaper — a cancelled call's work, or a large
+/// value a probed call was done with ([`Checkpoint::release`]) — on its way.
 type Buried = Vec<Box<dyn Send>>;
 
 /// Hand `buried` to the reaper: one `std` thread, `rdex-cancel-reaper`,
-/// that frees what cancelled calls built, so the caller's thread never pays
-/// for it — in every feature shape (fix round 1, F1: VectRE builds rdex with
+/// that frees what cancelled calls built, and the large values a call with a
+/// probe is done with ([`Checkpoint::release`], fix round 4), so the
+/// caller's thread never pays for it — in every feature shape (fix round 1, F1: VectRE builds rdex with
 /// `default-features = false`, and freeing inline there held a cancel on
 /// `msedge.dll` to 75–101 ms).
 ///
-/// * **Lifetime.** Started by the first cancel that buries anything, never
-///   before: a process that never cancels never has the thread. It then
+/// * **Lifetime.** Started by the first batch — a cancel that buries
+///   anything, or a probed call's release — never before: a process that
+///   never passes a probe never has the thread. It then
 ///   lives as long as the process, blocked in `recv` between batches — no
 ///   CPU, one parked thread, about 64 KiB of reserved stack. Nothing stops
 ///   it: its sender is a `static` that is never dropped.
-/// * **Bounded memory.** The queue holds only what cancelled calls had
-///   already allocated — memory the caller would otherwise have held until
-///   it freed it inline — and each batch is sent once, when its call's
-///   checkpoint drops. The queue grows only if cancels bury faster than the
-///   reaper frees; a batch is freed in at most the time its call took to
+/// * **Bounded memory.** The queue holds only what calls had already
+///   allocated — memory the caller would otherwise have held until it freed
+///   it inline: a cancelled call's work, sent once when its checkpoint
+///   drops, and since fix round 4 the two buffers a probed dump read is done
+///   with (`Checkpoint::release`: a module's page copy and the image loaded
+///   from it, a third of a gigabyte each for `msedge.dll`), sent the moment
+///   the call no longer needs them, while the call goes on. So a successful
+///   call's release, too, is memory it held a moment before, never more; it
+///   stays allocated until the reaper reaches it, a few tens of milliseconds
+///   behind (31–52 ms to free each on a loaded host, measured). The queue
+///   grows only if calls hand over faster than the reaper frees; a batch is freed in at most the time its call took to
 ///   build it (freeing half a million entries is 61–72 ms, building them is
 ///   seconds), so one caller cannot outrun it, and memory in flight is at
 ///   most the sum of the builds cancelled in the last few hundred
@@ -492,7 +501,8 @@ fn reap(buried: Buried) {
 /// Batches handed to the reaper and not yet freed.
 static BACKLOG: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// How many cancelled calls' batches the reaper has not freed yet. For the
+/// How many batches the reaper has not freed yet — cancelled calls' work
+/// and, since fix round 4, the large values probed calls released. For the
 /// latency tests, which wait for zero before they time a run: a free in
 /// flight shares the process heap with the run being timed, and back-to-back
 /// cancels of Chromium-sized builds are the test's pattern, not a caller's

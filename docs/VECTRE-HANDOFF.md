@@ -1651,8 +1651,9 @@ door by `cancel_latency.rs`):
    the first cut freed inline without `parallel`, and your shape then took
    75–101 ms per cancel on `msedge.dll`). Half a million starts' evidence
    lists took 61–72 ms to free on the Chromium image, a finished map as much
-   again — that is why. The queue holds only what cancelled calls had
-   already allocated; if the thread cannot be started, the free happens
+   again — that is why. The queue holds only what calls had already
+   allocated (cancelled calls' work, and since fix round 4 the two dump
+   buffers a probed call releases, below); if the thread cannot be started, the free happens
    inline, the one path on your thread (`rdex::cancel`'s `reap` doc argues
    the lifetime, the memory bound and process exit). Measured interference
    (the re-review's probe, release, your shape): a reaper freeing a
@@ -1665,7 +1666,7 @@ door by `cancel_latency.rs`):
    batch; four and eight concurrent cancels of `msedge.dll` builds all
    returned in 18–23 ms and their batches drained in 0.44 s and 1.1 s, and
    the peak commit was the moment before the cancel — the queue never holds
-   more than the cancelled calls already held. Since fix round 4 the same
+   more than the calls had already allocated. Since fix round 4 the same
    thread also frees, when the call has a probe, the two buffers a dump
    read is done with before its scan starts (a module's pages copied out of
    the dump and the image loaded from them, a third of a gigabyte each for
@@ -1702,7 +1703,7 @@ grows a setting of its own gets its own type then, beside this door.
 Every new enum variant is on a `#[non_exhaustive]` enum, every new method
 beside an unchanged one: **additive**, the baseline did not move.
 
-**Measured (release, this host, 2026-09-25, after fix round 4; both feature
+**Measured (release, this host, 2026-09-25, after fix round 5; both feature
 shapes — yours, `--no-default-features --features serde`, and the default
 one with `parallel`; `cargo test --release -p rdex --test cancel_latency --
 --nocapture --test-threads 1`).** Inputs: `mshtml.dll` (24 MB, System32 and
@@ -1721,10 +1722,12 @@ is not in the figure).
 **What the 100 ms is a bound on** (fix round 4, the controller's ruling).
 Every gap and every cancel is reported twice: its wall-clock time and its
 **CPU-backed part** — how much of it the work actually ran. The part is
-the asking thread's own cycle count over the stretch when both ends are on
-one thread (every stretch in your shape), and the whole process's when the
-stretch spans two threads (under `parallel`), which bounds any one
-thread's from above and so can only read high. The clock is
+the asking thread's own cycle count over the stretch in your shape (one
+thread), and under `parallel` the whole process's for every stretch —
+which bounds any one thread's from above and so can only read high (fix
+round 5: a thread that asks on both sides of a rayon section waits in its
+join meanwhile, so its own cycles would have excused a stall in a
+worker). The clock is
 `QueryThreadCycleTime` / `QueryProcessCycleTime`: ticks of the invariant
 time-stamp counter while the thread (or process) is scheduled, at a fixed
 rate — 2.49 GHz on this host, its nominal clock — so frequency scaling does
@@ -1746,7 +1749,12 @@ was the code's own time** — never "possibly the host". The tests assert:
 **So the contract you get is: a cancel returns within 100 ms of the
 thread's own running time.** A starved host adds its own descheduling time
 on top — a thread the scheduler does not run cannot return — and rdex
-cannot bound that. Without `parallel` the gap on one thread is the work's
+cannot bound that. **A limit of the rule** (fix round 5): time a thread
+spends waiting on I/O the code itself caused is not CPU either, so it is
+judged as starvation too — hard page faults on a dump that is not in the
+file cache, a lock. A cold dump on slow storage can pass 100 ms by its I/O
+and still be within the ruling; the test hosts read the dump from the file
+cache, so that case is not measured here. Without `parallel` the gap on one thread is the work's
 own and is judged the same way; with `parallel` the thread that asked
 before a rayon section is the one that joins it, so its "largest on one
 thread" is that join's wait, not a stretch without an ask, and only the
@@ -1756,121 +1764,121 @@ Your shape (`default-features = false`, one thread):
 
 | door | input | run | asks | largest gap (its CPU part) | cold run: largest gap (CPU) | cancels: worst (CPU) / median (count) |
 |---|---|---|---|---|---|---|
-| `FunctionMap::of_file_with` | SysWOW64/mshtml.dll | 215.3 ms | 15585 | 1.11 ms (1.10 CPU) | — | 0.48 ms (0.48 CPU) / 0.37 ms (8) |
-| `FunctionMap::of_file_with` | mscorlib.dll | 33.3 ms | 54 | 11.90 ms (11.80 CPU) | — | 7.78 ms (CPU unknown) / 0.20 ms (7) |
-| `FunctionMap::of_file_with` | msedge.dll | 9215.2 ms | 109181 | 7.63 ms (7.61 CPU) | — | 7.90 ms (7.90 CPU) / 5.36 ms (8) |
-| `FunctionMap::of_file_with` | mshtml.dll | 563.6 ms | 7758 | 3.55 ms (3.54 CPU) | — | 1.84 ms (1.84 CPU) / 1.04 ms (8) |
-| `FunctionMap::of_mapped_memory_with` | msedge.dll in a full dump | 7196.3 ms | 98200 | 9.59 ms (9.53 CPU) | 7273.9 ms: 7.68 ms (7.66 CPU) | 8.42 ms (8.42 CPU) / 6.15 ms (8) |
-| `FunctionMap::of_mapped_memory_with` | mshtml.dll in a full dump | 483.1 ms | 6983 | 2.55 ms (2.54 CPU) | 491.2 ms: 2.61 ms (2.61 CPU) | 1.42 ms (1.42 CPU) / 0.97 ms (8) |
-| `FunctionMap::of_parsed_with` | SysWOW64/mshtml.dll | 153.5 ms | 14655 | 0.83 ms (0.81 CPU) | — | 0.44 ms (0.43 CPU) / 0.40 ms (8) |
-| `FunctionMap::of_parsed_with` | msedge.dll | 7035.9 ms | 96520 | 7.91 ms (7.90 CPU) | — | 7.82 ms (7.82 CPU) / 5.38 ms (8) |
-| `FunctionMap::of_parsed_with` | mshtml.dll | 479.2 ms | 6863 | 2.56 ms (2.56 CPU) | — | 1.56 ms (1.56 CPU) / 1.02 ms (8) |
-| `FunctionMap::of_with` | SysWOW64/mshtml.dll | 153.3 ms | 14655 | 0.82 ms (0.79 CPU) | — | 0.44 ms (0.42 CPU) / 0.38 ms (8) |
-| `FunctionMap::of_with` | msedge.dll | 7011.5 ms | 96520 | 7.75 ms (7.74 CPU) | — | 7.18 ms (7.18 CPU) / 5.24 ms (8) |
-| `FunctionMap::of_with` | mshtml.dll | 476.9 ms | 6863 | 2.65 ms (2.65 CPU) | — | 1.53 ms (1.53 CPU) / 0.82 ms (8) |
-| `FunctionMap::of_with_type_recovery_with` | SysWOW64/mshtml.dll | 206.3 ms | 15562 | 1.15 ms (1.14 CPU) | — | 0.50 ms (0.50 CPU) / 0.37 ms (8) |
-| `FunctionMap::of_with_type_recovery_with` | msedge.dll | 9211.6 ms | 108836 | 7.80 ms (7.77 CPU) | — | 10.16 ms (10.16 CPU) / 5.54 ms (8) |
-| `FunctionMap::of_with_type_recovery_with` | mshtml.dll | 562.9 ms | 7729 | 2.50 ms (2.50 CPU) | — | 2.08 ms (2.08 CPU) / 0.86 ms (8) |
-| `MinidumpLoader::hidden_modules_with` | a full dump | 10.1 ms | 1916 | 0.17 ms (0.17 CPU) | 114.7 ms: 0.32 ms (0.31 CPU) | 0.01 ms (0.01 CPU) / 0.01 ms (8) |
-| `PeImage::from_mapped_memory_with` | msedge.dll in a full dump | 166.8 ms | 1680 | 0.48 ms (0.27 CPU) | 200.9 ms: 0.28 ms (0.23 CPU) | 0.21 ms (0.21 CPU) / 0.12 ms (6) |
-| `PeImage::from_mapped_memory_with` | mshtml.dll in a full dump | 9.0 ms | 120 | 0.20 ms (0.20 CPU) | 14.6 ms: 0.19 ms (0.19 CPU) | 0.16 ms (0.16 CPU) / 0.06 ms (8) |
-| `pe_anomalies::read_pe_anomalies_with` | SysWOW64/mshtml.dll | 8.5 ms | 10 | 2.63 ms (2.57 CPU) | — | 1.56 ms (1.56 CPU) / 0.91 ms (8) |
-| `pe_anomalies::read_pe_anomalies_with` | mscorlib.dll | 3.1 ms | 3 | 2.26 ms (2.16 CPU) | — | 1.79 ms (1.79 CPU) / 0.56 ms (8) |
-| `pe_anomalies::read_pe_anomalies_with` | msedge.dll | 132.9 ms | 95 | 3.09 ms (3.09 CPU) | — | 1.78 ms (1.78 CPU) / 1.20 ms (8) |
-| `pe_anomalies::read_pe_anomalies_with` | mshtml.dll | 11.4 ms | 13 | 3.70 ms (3.70 CPU) | — | 3.69 ms (3.69 CPU) / 0.68 ms (8) |
-| `pe_identity::authentihash_with (SHA-256)` | SysWOW64/mshtml.dll | 10.1 ms | 13 | 2.23 ms (2.23 CPU) | — | 2.23 ms (2.22 CPU) / 1.20 ms (8) |
-| `pe_identity::authentihash_with (SHA-256)` | mscorlib.dll | 2.9 ms | 6 | 2.21 ms (2.15 CPU) | — | 1.81 ms (1.81 CPU) / 0.85 ms (8) |
-| `pe_identity::authentihash_with (SHA-256)` | msedge.dll | 186.3 ms | 98 | 2.67 ms (2.61 CPU) | — | 2.16 ms (2.16 CPU) / 1.56 ms (8) |
-| `pe_identity::authentihash_with (SHA-256)` | mshtml.dll | 13.1 ms | 16 | 2.22 ms (2.21 CPU) | — | 1.74 ms (1.74 CPU) / 1.06 ms (8) |
-| `pe_image::checksum_matches_with` | SysWOW64/mshtml.dll | 9.3 ms | 18 | 0.65 ms (0.63 CPU) | — | 0.58 ms (0.58 CPU) / 0.33 ms (8) |
-| `pe_image::checksum_matches_with` | mscorlib.dll | 2.8 ms | 6 | 0.55 ms (0.55 CPU) | — | 0.44 ms (0.44 CPU) / 0.25 ms (8) |
-| `pe_image::checksum_matches_with` | msedge.dll | 179.0 ms | 333 | 0.73 ms (0.73 CPU) | — | 0.36 ms (0.36 CPU) / 0.33 ms (8) |
-| `pe_image::checksum_matches_with` | mshtml.dll | 11.8 ms | 23 | 0.54 ms (0.52 CPU) | — | 0.54 ms (0.54 CPU) / 0.28 ms (8) |
-| `pe_imports_rebuild::find_iat_candidates_with` | msedge.dll in a full dump | 84.9 ms | 5341 | 0.60 ms (0.59 CPU) | 185.6 ms: 0.61 ms (0.60 CPU) | 0.15 ms (0.15 CPU) / 0.05 ms (8) |
-| `pe_imports_rebuild::find_iat_candidates_with` | mshtml.dll in a full dump | 18.0 ms | 371 | 8.70 ms (8.68 CPU) | 26.2 ms: 9.03 ms (9.00 CPU) | 7.83 ms (7.83 CPU) / 2.60 ms (8) |
-| `pe_seeds::cxx_seeds_from_parsed_with` | msedge.dll | 201.3 ms | 15566 | 2.95 ms (2.95 CPU) | — | 0.44 ms (0.44 CPU) / 0.42 ms (8) |
-| `pe_seeds::cxx_seeds_from_parsed_with` | mshtml.dll | 14.1 ms | 958 | 0.15 ms (0.15 CPU) | — | 0.02 ms (0.02 CPU) / 0.01 ms (8) |
-| `pe_seeds::scope_seeds_from_parsed_with` | msedge.dll | 202.4 ms | 15566 | 2.60 ms (2.60 CPU) | — | 0.41 ms (0.41 CPU) / 0.39 ms (8) |
-| `pe_seeds::scope_seeds_from_parsed_with` | mshtml.dll | 15.0 ms | 958 | 0.18 ms (0.18 CPU) | — | 0.05 ms (0.05 CPU) / 0.02 ms (7) |
-| `pe_seh::read_pe_seh_targets_with_options` | msedge.dll | 496.7 ms | 33081 | 7.24 ms (7.21 CPU) | — | 7.92 ms (7.92 CPU) / 2.30 ms (8) |
-| `pe_seh::read_pe_seh_targets_with_options` | mshtml.dll | 27.5 ms | 2037 | 0.45 ms (0.45 CPU) | — | 0.13 ms (0.13 CPU) / 0.08 ms (8) |
-| `pointer_tables_from_memory_with` | msedge.dll in a full dump | 10274.4 ms | 118861 | 8.18 ms (8.18 CPU) | 10369.4 ms: 8.36 ms (8.33 CPU) | 15.07 ms (15.07 CPU) / 6.76 ms (8) |
-| `pointer_tables_from_memory_with` | mshtml.dll in a full dump | 668.8 ms | 16504 | 3.44 ms (3.43 CPU) | 682.6 ms: 3.59 ms (3.59 CPU) | 0.93 ms (0.93 CPU) / 0.45 ms (8) |
-| `pointer_tables_from_parsed_with (no functions)` | SysWOW64/mshtml.dll | 66.4 ms | 1870 | 1.12 ms (1.10 CPU) | — | 3.58 ms (0.78 CPU) / 0.47 ms (8) |
-| `pointer_tables_from_parsed_with (no functions)` | msedge.dll | 10371.2 ms | 136151 | 6.09 ms (6.09 CPU) | — | 9.33 ms (9.33 CPU) / 5.56 ms (8) |
-| `pointer_tables_from_parsed_with (no functions)` | mshtml.dll | 742.3 ms | 17610 | 2.48 ms (2.45 CPU) | — | 3.17 ms (3.17 CPU) / 1.16 ms (8) |
-| `pointer_tables_from_parsed_with (the .pdata functions)` | SysWOW64/mshtml.dll | 65.0 ms | 1870 | 1.13 ms (1.12 CPU) | — | 0.49 ms (0.49 CPU) / 0.44 ms (8) |
-| `pointer_tables_from_parsed_with (the .pdata functions)` | msedge.dll | 10073.7 ms | 115859 | 7.92 ms (7.92 CPU) | — | 7.91 ms (7.91 CPU) / 5.85 ms (8) |
-| `pointer_tables_from_parsed_with (the .pdata functions)` | mshtml.dll | 647.8 ms | 16305 | 2.28 ms (2.26 CPU) | — | 6.19 ms (6.19 CPU) / 0.84 ms (8) |
-| `rtti::recover_types_from_memory_with` | msedge.dll in a full dump | 2360.8 ms | 15259 | 5.83 ms (5.81 CPU) | 2416.9 ms: 6.38 ms (6.37 CPU) | 19.75 ms (19.75 CPU) / 2.21 ms (8) |
-| `rtti::recover_types_from_memory_with` | mshtml.dll in a full dump | 101.2 ms | 1074 | 3.48 ms (3.45 CPU) | 108.7 ms: 3.72 ms (3.71 CPU) | 6.43 ms (6.43 CPU) / 0.62 ms (8) |
-| `rtti::recover_types_with` | SysWOW64/mshtml.dll | 56.2 ms | 906 | 1.11 ms (1.09 CPU) | — | 0.52 ms (0.52 CPU) / 0.43 ms (8) |
-| `rtti::recover_types_with` | msedge.dll | 2171.2 ms | 12256 | 6.08 ms (6.05 CPU) | — | 27.71 ms (27.71 CPU) / 2.05 ms (8) |
-| `rtti::recover_types_with` | mshtml.dll | 83.4 ms | 865 | 2.42 ms (2.41 CPU) | — | 6.43 ms (6.43 CPU) / 0.64 ms (8) |
+| `FunctionMap::of_file_with` | SysWOW64/mshtml.dll | 302.7 ms | 15585 | 2.43 ms (1.54 CPU) | — | 0.90 ms (0.90 CPU) / 0.71 ms (8) |
+| `FunctionMap::of_file_with` | mscorlib.dll | 63.7 ms | 54 | 35.11 ms (34.84 CPU) | — | 24.82 ms (CPU unknown) / 0.41 ms (7) |
+| `FunctionMap::of_file_with` | msedge.dll | 9568.8 ms | 109181 | 9.24 ms (9.24 CPU) | — | 21.27 ms (21.27 CPU) / 5.63 ms (8) |
+| `FunctionMap::of_file_with` | mshtml.dll | 568.2 ms | 7758 | 2.51 ms (2.51 CPU) | — | 1.12 ms (1.12 CPU) / 0.49 ms (8) |
+| `FunctionMap::of_mapped_memory_with` | msedge.dll in a full dump | 8820.8 ms | 98200 | 11.87 ms (1.17 CPU) | 7807.9 ms: 10.51 ms (10.51 CPU) | 10.28 ms (10.28 CPU) / 7.15 ms (7) |
+| `FunctionMap::of_mapped_memory_with` | mshtml.dll in a full dump | 526.8 ms | 6983 | 3.86 ms (3.86 CPU) | 525.8 ms: 3.10 ms (3.10 CPU) | 1.99 ms (1.99 CPU) / 1.26 ms (8) |
+| `FunctionMap::of_parsed_with` | SysWOW64/mshtml.dll | 186.3 ms | 14655 | 1.13 ms (1.13 CPU) | — | 0.57 ms (0.57 CPU) / 0.53 ms (8) |
+| `FunctionMap::of_parsed_with` | msedge.dll | 8622.1 ms | 96520 | 16.98 ms (16.98 CPU) | — | 15.33 ms (15.33 CPU) / 7.91 ms (8) |
+| `FunctionMap::of_parsed_with` | mshtml.dll | 587.0 ms | 6863 | 3.20 ms (3.20 CPU) | — | 1.50 ms (1.50 CPU) / 1.13 ms (8) |
+| `FunctionMap::of_with` | SysWOW64/mshtml.dll | 253.8 ms | 14655 | 2.69 ms (1.36 CPU) | — | 1.15 ms (1.15 CPU) / 0.53 ms (6) |
+| `FunctionMap::of_with` | msedge.dll | 8626.8 ms | 96520 | 11.43 ms (11.43 CPU) | — | 10.34 ms (10.34 CPU) / 6.52 ms (8) |
+| `FunctionMap::of_with` | mshtml.dll | 568.7 ms | 6863 | 4.12 ms (4.12 CPU) | — | 1.35 ms (1.35 CPU) / 1.05 ms (8) |
+| `FunctionMap::of_with_type_recovery_with` | SysWOW64/mshtml.dll | 223.2 ms | 15562 | 1.23 ms (1.23 CPU) | — | 0.47 ms (0.47 CPU) / 0.42 ms (8) |
+| `FunctionMap::of_with_type_recovery_with` | msedge.dll | 9595.8 ms | 108836 | 8.55 ms (8.55 CPU) | — | 15.22 ms (15.22 CPU) / 6.05 ms (8) |
+| `FunctionMap::of_with_type_recovery_with` | mshtml.dll | 612.7 ms | 7729 | 2.86 ms (2.83 CPU) | — | 1.30 ms (1.30 CPU) / 1.00 ms (8) |
+| `MinidumpLoader::hidden_modules_with` | a full dump | 10.1 ms | 1910 | 0.16 ms (0.16 CPU) | 115.3 ms: 0.29 ms (0.29 CPU) | 0.01 ms (0.01 CPU) / 0.01 ms (8) |
+| `PeImage::from_mapped_memory_with` | msedge.dll in a full dump | 143.7 ms | 1680 | 0.29 ms (0.18 CPU) | 218.6 ms: 0.30 ms (0.21 CPU) | 0.14 ms (0.14 CPU) / 0.04 ms (7) |
+| `PeImage::from_mapped_memory_with` | mshtml.dll in a full dump | 9.5 ms | 120 | 0.20 ms (0.20 CPU) | 15.6 ms: 0.28 ms (0.24 CPU) | 0.14 ms (0.14 CPU) / 0.09 ms (8) |
+| `pe_anomalies::read_pe_anomalies_with` | SysWOW64/mshtml.dll | 9.0 ms | 10 | 2.82 ms (2.82 CPU) | — | 1.94 ms (1.94 CPU) / 1.03 ms (8) |
+| `pe_anomalies::read_pe_anomalies_with` | mscorlib.dll | 3.1 ms | 3 | 2.31 ms (2.31 CPU) | — | 1.93 ms (1.93 CPU) / 0.79 ms (8) |
+| `pe_anomalies::read_pe_anomalies_with` | msedge.dll | 164.8 ms | 95 | 3.86 ms (3.86 CPU) | — | 1.68 ms (1.68 CPU) / 1.12 ms (7) |
+| `pe_anomalies::read_pe_anomalies_with` | mshtml.dll | 13.2 ms | 13 | 4.30 ms (4.30 CPU) | — | 3.08 ms (3.08 CPU) / 0.61 ms (8) |
+| `pe_identity::authentihash_with (SHA-256)` | SysWOW64/mshtml.dll | 10.8 ms | 13 | 2.41 ms (2.41 CPU) | — | 2.35 ms (2.35 CPU) / 1.02 ms (8) |
+| `pe_identity::authentihash_with (SHA-256)` | mscorlib.dll | 3.0 ms | 6 | 2.22 ms (2.22 CPU) | — | 2.11 ms (2.11 CPU) / 1.04 ms (8) |
+| `pe_identity::authentihash_with (SHA-256)` | msedge.dll | 194.8 ms | 98 | 2.55 ms (2.55 CPU) | — | 2.96 ms (2.96 CPU) / 1.25 ms (8) |
+| `pe_identity::authentihash_with (SHA-256)` | mshtml.dll | 13.5 ms | 16 | 2.33 ms (2.33 CPU) | — | 1.99 ms (1.99 CPU) / 1.01 ms (8) |
+| `pe_image::checksum_matches_with` | SysWOW64/mshtml.dll | 9.7 ms | 18 | 0.57 ms (0.57 CPU) | — | 0.54 ms (0.54 CPU) / 0.45 ms (8) |
+| `pe_image::checksum_matches_with` | mscorlib.dll | 2.8 ms | 6 | 0.58 ms (0.58 CPU) | — | 0.50 ms (0.50 CPU) / 0.31 ms (8) |
+| `pe_image::checksum_matches_with` | msedge.dll | 178.9 ms | 333 | 0.77 ms (0.77 CPU) | — | 0.53 ms (0.53 CPU) / 0.31 ms (8) |
+| `pe_image::checksum_matches_with` | mshtml.dll | 13.1 ms | 23 | 0.68 ms (0.68 CPU) | — | 0.40 ms (0.40 CPU) / 0.32 ms (8) |
+| `pe_imports_rebuild::find_iat_candidates_with` | msedge.dll in a full dump | 85.4 ms | 5341 | 0.59 ms (0.59 CPU) | 185.4 ms: 0.61 ms (0.61 CPU) | 0.16 ms (0.16 CPU) / 0.03 ms (8) |
+| `pe_imports_rebuild::find_iat_candidates_with` | mshtml.dll in a full dump | 18.4 ms | 371 | 8.63 ms (8.63 CPU) | 26.6 ms: 8.97 ms (8.97 CPU) | 7.85 ms (7.85 CPU) / 1.63 ms (8) |
+| `pe_seeds::cxx_seeds_from_parsed_with` | msedge.dll | 207.6 ms | 15566 | 2.90 ms (2.90 CPU) | — | 0.52 ms (0.52 CPU) / 0.46 ms (8) |
+| `pe_seeds::cxx_seeds_from_parsed_with` | mshtml.dll | 14.6 ms | 958 | 0.24 ms (0.24 CPU) | — | 0.01 ms (0.01 CPU) / 0.01 ms (7) |
+| `pe_seeds::scope_seeds_from_parsed_with` | msedge.dll | 222.8 ms | 15566 | 2.87 ms (2.87 CPU) | — | 0.46 ms (0.46 CPU) / 0.43 ms (8) |
+| `pe_seeds::scope_seeds_from_parsed_with` | mshtml.dll | 14.3 ms | 958 | 0.15 ms (0.15 CPU) | — | 0.13 ms (0.13 CPU) / 0.02 ms (8) |
+| `pe_seh::read_pe_seh_targets_with_options` | msedge.dll | 554.9 ms | 33081 | 8.46 ms (8.46 CPU) | — | 9.18 ms (9.18 CPU) / 0.84 ms (8) |
+| `pe_seh::read_pe_seh_targets_with_options` | mshtml.dll | 30.0 ms | 2037 | 0.51 ms (0.51 CPU) | — | 0.18 ms (0.18 CPU) / 0.13 ms (8) |
+| `pointer_tables_from_memory_with` | msedge.dll in a full dump | 11493.6 ms | 118861 | 8.94 ms (8.94 CPU) | 11136.5 ms: 9.76 ms (9.76 CPU) | 9.29 ms (9.29 CPU) / 6.13 ms (8) |
+| `pointer_tables_from_memory_with` | mshtml.dll in a full dump | 682.6 ms | 16504 | 4.47 ms (4.47 CPU) | 700.7 ms: 3.50 ms (3.50 CPU) | 1.42 ms (1.42 CPU) / 0.61 ms (8) |
+| `pointer_tables_from_parsed_with (no functions)` | SysWOW64/mshtml.dll | 68.5 ms | 1870 | 1.16 ms (1.16 CPU) | — | 0.57 ms (0.57 CPU) / 0.46 ms (8) |
+| `pointer_tables_from_parsed_with (no functions)` | msedge.dll | 11596.1 ms | 136151 | 6.78 ms (6.78 CPU) | — | 32.82 ms (32.82 CPU) / 8.52 ms (8) |
+| `pointer_tables_from_parsed_with (no functions)` | mshtml.dll | 792.8 ms | 17610 | 2.59 ms (2.59 CPU) | — | 6.16 ms (6.16 CPU) / 0.90 ms (8) |
+| `pointer_tables_from_parsed_with (the .pdata functions)` | SysWOW64/mshtml.dll | 78.7 ms | 1870 | 1.28 ms (1.28 CPU) | — | 0.81 ms (0.81 CPU) / 0.54 ms (8) |
+| `pointer_tables_from_parsed_with (the .pdata functions)` | msedge.dll | 11102.6 ms | 115859 | 8.39 ms (8.39 CPU) | — | 10.38 ms (10.38 CPU) / 6.04 ms (8) |
+| `pointer_tables_from_parsed_with (the .pdata functions)` | mshtml.dll | 676.6 ms | 16305 | 2.33 ms (2.33 CPU) | — | 2.67 ms (2.67 CPU) / 1.06 ms (8) |
+| `rtti::recover_types_from_memory_with` | msedge.dll in a full dump | 2359.2 ms | 15259 | 7.80 ms (7.80 CPU) | 2604.0 ms: 8.16 ms (8.16 CPU) | 20.38 ms (20.38 CPU) / 2.16 ms (8) |
+| `rtti::recover_types_from_memory_with` | mshtml.dll in a full dump | 102.0 ms | 1074 | 3.87 ms (3.87 CPU) | 114.0 ms: 5.04 ms (5.04 CPU) | 7.01 ms (7.01 CPU) / 0.67 ms (8) |
+| `rtti::recover_types_with` | SysWOW64/mshtml.dll | 64.2 ms | 906 | 1.28 ms (1.28 CPU) | — | 0.50 ms (0.50 CPU) / 0.41 ms (8) |
+| `rtti::recover_types_with` | msedge.dll | 2245.0 ms | 12256 | 6.99 ms (6.99 CPU) | — | 2.81 ms (2.81 CPU) / 2.34 ms (8) |
+| `rtti::recover_types_with` | mshtml.dll | 87.5 ms | 865 | 2.42 ms (2.42 CPU) | — | 6.85 ms (6.85 CPU) / 0.67 ms (8) |
 
-The default shape (`parallel`, rayon's pool; the CPU part of a stretch that spans two threads is the process's):
+The default shape (`parallel`, rayon's pool; every CPU part is the process's, fix round 5):
 
 | door | input | run | asks | largest gap (its CPU part) | cold run: largest gap (CPU) | cancels: worst (CPU) / median (count) |
 |---|---|---|---|---|---|---|
-| `FunctionMap::of_file_with` | SysWOW64/mshtml.dll | 215.3 ms | 15585 | 1.25 ms (1.25 CPU) | — | 0.44 ms (0.43 CPU) / 0.31 ms (8) |
-| `FunctionMap::of_file_with` | mscorlib.dll | 33.8 ms | 54 | 12.46 ms (12.46 CPU) | — | 8.63 ms (CPU unknown) / 0.71 ms (6) |
-| `FunctionMap::of_file_with` | msedge.dll | 9092.6 ms | 109181 | 11.02 ms (10.99 CPU) | — | 6.88 ms (6.88 CPU) / 4.19 ms (8) |
-| `FunctionMap::of_file_with` | mshtml.dll | 557.3 ms | 7758 | 2.51 ms (2.51 CPU) | — | 6.81 ms (6.81 CPU) / 0.83 ms (8) |
-| `FunctionMap::of_mapped_memory_with` | msedge.dll in a full dump | 7322.8 ms | 98200 | 7.92 ms (7.90 CPU) | 7394.9 ms: 8.07 ms (8.06 CPU) | 8.99 ms (8.99 CPU) / 6.42 ms (8) |
-| `FunctionMap::of_mapped_memory_with` | mshtml.dll in a full dump | 499.0 ms | 6983 | 2.66 ms (2.66 CPU) | 504.9 ms: 2.58 ms (2.58 CPU) | 1.50 ms (1.50 CPU) / 0.96 ms (8) |
-| `FunctionMap::of_parsed_with` | SysWOW64/mshtml.dll | 154.5 ms | 14655 | 1.04 ms (1.02 CPU) | — | 0.43 ms (0.43 CPU) / 0.40 ms (8) |
-| `FunctionMap::of_parsed_with` | msedge.dll | 7101.7 ms | 96520 | 7.86 ms (7.85 CPU) | — | 7.16 ms (7.16 CPU) / 5.08 ms (8) |
-| `FunctionMap::of_parsed_with` | mshtml.dll | 477.4 ms | 6863 | 2.59 ms (2.59 CPU) | — | 1.05 ms (1.05 CPU) / 0.72 ms (8) |
-| `FunctionMap::of_with` | SysWOW64/mshtml.dll | 155.1 ms | 14655 | 0.81 ms (0.80 CPU) | — | 0.45 ms (0.45 CPU) / 0.38 ms (8) |
-| `FunctionMap::of_with` | msedge.dll | 7059.3 ms | 96520 | 7.81 ms (7.78 CPU) | — | 8.10 ms (8.10 CPU) / 5.40 ms (8) |
-| `FunctionMap::of_with` | mshtml.dll | 484.6 ms | 6863 | 2.71 ms (2.70 CPU) | — | 2.06 ms (2.06 CPU) / 0.90 ms (8) |
-| `FunctionMap::of_with_type_recovery_with` | SysWOW64/mshtml.dll | 212.7 ms | 15562 | 1.29 ms (1.29 CPU) | — | 0.52 ms (0.52 CPU) / 0.35 ms (8) |
-| `FunctionMap::of_with_type_recovery_with` | msedge.dll | 9147.8 ms | 108836 | 10.04 ms (1.90 CPU) | — | 6.75 ms (6.75 CPU) / 4.55 ms (8) |
-| `FunctionMap::of_with_type_recovery_with` | mshtml.dll | 569.8 ms | 7729 | 2.84 ms (2.83 CPU) | — | 6.26 ms (6.26 CPU) / 0.96 ms (8) |
-| `MinidumpLoader::hidden_modules_with` | a full dump | 6.3 ms | 1913 | 0.17 ms (0.17 CPU) | 82.8 ms: 0.23 ms (0.23 CPU) | 0.08 ms (0.08 CPU) / 0.07 ms (8) |
-| `PeImage::from_mapped_memory_with` | msedge.dll in a full dump | 134.1 ms | 1680 | 0.28 ms (0.05 CPU) | 229.2 ms: 0.35 ms (0.30 CPU) | 0.26 ms (0.26 CPU) / 0.16 ms (8) |
-| `PeImage::from_mapped_memory_with` | mshtml.dll in a full dump | 8.6 ms | 120 | 0.19 ms (0.18 CPU) | 14.7 ms: 0.21 ms (0.20 CPU) | 0.15 ms (0.15 CPU) / 0.05 ms (8) |
-| `pe_anomalies::read_pe_anomalies_with` | SysWOW64/mshtml.dll | 7.6 ms | 10 | 2.58 ms (2.58 CPU) | — | 1.87 ms (1.87 CPU) / 0.83 ms (8) |
-| `pe_anomalies::read_pe_anomalies_with` | mscorlib.dll | 2.9 ms | 3 | 1.99 ms (1.99 CPU) | — | 1.73 ms (1.73 CPU) / 1.12 ms (6) |
-| `pe_anomalies::read_pe_anomalies_with` | msedge.dll | 103.8 ms | 95 | 2.45 ms (2.45 CPU) | — | 2.45 ms (2.45 CPU) / 0.61 ms (8) |
-| `pe_anomalies::read_pe_anomalies_with` | mshtml.dll | 6.6 ms | 13 | 1.55 ms (1.55 CPU) | — | 3.20 ms (3.20 CPU) / 1.28 ms (8) |
-| `pe_identity::authentihash_with (SHA-256)` | SysWOW64/mshtml.dll | 10.1 ms | 13 | 2.30 ms (2.30 CPU) | — | 2.01 ms (2.01 CPU) / 1.07 ms (8) |
-| `pe_identity::authentihash_with (SHA-256)` | mscorlib.dll | 3.3 ms | 6 | 2.41 ms (2.31 CPU) | — | 1.86 ms (1.86 CPU) / 0.75 ms (7) |
-| `pe_identity::authentihash_with (SHA-256)` | msedge.dll | 181.1 ms | 98 | 2.52 ms (2.52 CPU) | — | 1.95 ms (1.95 CPU) / 1.46 ms (8) |
-| `pe_identity::authentihash_with (SHA-256)` | mshtml.dll | 12.8 ms | 16 | 2.14 ms (2.14 CPU) | — | 1.82 ms (1.82 CPU) / 0.78 ms (8) |
-| `pe_image::checksum_matches_with` | SysWOW64/mshtml.dll | 9.9 ms | 18 | 0.78 ms (0.78 CPU) | — | 0.47 ms (0.47 CPU) / 0.38 ms (8) |
-| `pe_image::checksum_matches_with` | mscorlib.dll | 2.7 ms | 6 | 0.53 ms (0.52 CPU) | — | 0.51 ms (0.51 CPU) / 0.21 ms (8) |
-| `pe_image::checksum_matches_with` | msedge.dll | 178.2 ms | 333 | 0.70 ms (0.70 CPU) | — | 0.53 ms (0.53 CPU) / 0.37 ms (8) |
-| `pe_image::checksum_matches_with` | mshtml.dll | 12.1 ms | 23 | 0.64 ms (0.64 CPU) | — | 0.55 ms (0.53 CPU) / 0.40 ms (8) |
-| `pe_imports_rebuild::find_iat_candidates_with` | msedge.dll in a full dump | 85.0 ms | 5341 | 0.60 ms (0.58 CPU) | 182.7 ms: 0.61 ms (0.60 CPU) | 0.13 ms (0.13 CPU) / 0.03 ms (8) |
-| `pe_imports_rebuild::find_iat_candidates_with` | mshtml.dll in a full dump | 13.1 ms | 371 | 2.66 ms (0.15 CPU) | 19.5 ms: 2.54 ms (0.19 CPU) | 1.42 ms (0.18 CPU) / 0.05 ms (8) |
-| `pe_seeds::cxx_seeds_from_parsed_with` | msedge.dll | 200.7 ms | 15566 | 2.64 ms (2.64 CPU) | — | 0.45 ms (0.45 CPU) / 0.42 ms (8) |
-| `pe_seeds::cxx_seeds_from_parsed_with` | mshtml.dll | 13.5 ms | 958 | 0.25 ms (0.25 CPU) | — | 0.02 ms (0.02 CPU) / 0.01 ms (8) |
-| `pe_seeds::scope_seeds_from_parsed_with` | msedge.dll | 195.5 ms | 15566 | 2.61 ms (2.61 CPU) | — | 0.41 ms (0.41 CPU) / 0.39 ms (8) |
-| `pe_seeds::scope_seeds_from_parsed_with` | mshtml.dll | 13.6 ms | 958 | 0.14 ms (0.14 CPU) | — | 0.08 ms (0.08 CPU) / 0.01 ms (8) |
-| `pe_seh::read_pe_seh_targets_with_options` | msedge.dll | 486.5 ms | 33081 | 7.54 ms (7.52 CPU) | — | 8.68 ms (8.68 CPU) / 3.34 ms (8) |
-| `pe_seh::read_pe_seh_targets_with_options` | mshtml.dll | 29.1 ms | 2037 | 0.48 ms (0.47 CPU) | — | 0.15 ms (0.15 CPU) / 0.09 ms (8) |
-| `pointer_tables_from_memory_with` | msedge.dll in a full dump | 10243.9 ms | 118861 | 8.27 ms (8.26 CPU) | 10198.6 ms: 8.79 ms (8.76 CPU) | 7.87 ms (7.87 CPU) / 5.58 ms (8) |
-| `pointer_tables_from_memory_with` | mshtml.dll in a full dump | 655.8 ms | 16504 | 3.41 ms (0.18 CPU) | 667.6 ms: 3.29 ms (0.14 CPU) | 6.28 ms (6.28 CPU) / 0.85 ms (8) |
-| `pointer_tables_from_parsed_with (no functions)` | SysWOW64/mshtml.dll | 70.2 ms | 1870 | 1.47 ms (1.47 CPU) | — | 0.33 ms (0.33 CPU) / 0.23 ms (8) |
-| `pointer_tables_from_parsed_with (no functions)` | msedge.dll | 10276.7 ms | 136151 | 6.55 ms (6.49 CPU) | — | 9.14 ms (9.14 CPU) / 6.63 ms (8) |
-| `pointer_tables_from_parsed_with (no functions)` | mshtml.dll | 727.3 ms | 17610 | 2.23 ms (0.11 CPU) | — | 4.05 ms (4.05 CPU) / 1.10 ms (8) |
-| `pointer_tables_from_parsed_with (the .pdata functions)` | SysWOW64/mshtml.dll | 65.8 ms | 1870 | 1.23 ms (1.23 CPU) | — | 0.29 ms (0.29 CPU) / 0.24 ms (8) |
-| `pointer_tables_from_parsed_with (the .pdata functions)` | msedge.dll | 9917.1 ms | 115859 | 8.26 ms (8.26 CPU) | — | 8.14 ms (8.14 CPU) / 5.48 ms (8) |
-| `pointer_tables_from_parsed_with (the .pdata functions)` | mshtml.dll | 639.7 ms | 16305 | 2.82 ms (2.82 CPU) | — | 1.43 ms (1.43 CPU) / 1.15 ms (8) |
-| `rtti::recover_types_from_memory_with` | msedge.dll in a full dump | 2067.9 ms | 15259 | 6.07 ms (6.05 CPU) | 2143.9 ms: 6.10 ms (6.07 CPU) | 1.63 ms (1.63 CPU) / 1.26 ms (8) |
-| `rtti::recover_types_from_memory_with` | mshtml.dll in a full dump | 87.8 ms | 1074 | 3.41 ms (0.18 CPU) | 96.8 ms: 3.88 ms (0.23 CPU) | 6.57 ms (6.57 CPU) / 0.22 ms (8) |
-| `rtti::recover_types_with` | SysWOW64/mshtml.dll | 57.8 ms | 906 | 1.29 ms (1.29 CPU) | — | 0.26 ms (0.26 CPU) / 0.14 ms (8) |
-| `rtti::recover_types_with` | msedge.dll | 1884.8 ms | 12256 | 6.07 ms (6.06 CPU) | — | 18.66 ms (18.66 CPU) / 1.35 ms (8) |
-| `rtti::recover_types_with` | mshtml.dll | 73.5 ms | 865 | 2.26 ms (0.08 CPU) | — | 6.50 ms (6.50 CPU) / 0.30 ms (8) |
+| `FunctionMap::of_file_with` | SysWOW64/mshtml.dll | 248.6 ms | 15585 | 1.30 ms (1.30 CPU) | — | 0.52 ms (0.52 CPU) / 0.44 ms (8) |
+| `FunctionMap::of_file_with` | mscorlib.dll | 36.4 ms | 54 | 13.89 ms (13.87 CPU) | — | 9.34 ms (CPU unknown) / 1.33 ms (6) |
+| `FunctionMap::of_file_with` | msedge.dll | 10202.1 ms | 109181 | 18.68 ms (0.37 CPU) | — | 8.44 ms (8.44 CPU) / 5.33 ms (8) |
+| `FunctionMap::of_file_with` | mshtml.dll | 625.7 ms | 7758 | 3.13 ms (3.13 CPU) | — | 2.08 ms (2.08 CPU) / 0.68 ms (8) |
+| `FunctionMap::of_mapped_memory_with` | msedge.dll in a full dump | 7789.1 ms | 98200 | 9.79 ms (9.79 CPU) | 8427.2 ms: 12.30 ms (12.21 CPU) | 10.70 ms (10.70 CPU) / 7.03 ms (8) |
+| `FunctionMap::of_mapped_memory_with` | mshtml.dll in a full dump | 714.1 ms | 6983 | 4.36 ms (4.28 CPU) | 960.4 ms: 5.67 ms (5.64 CPU) | 1.84 ms (1.84 CPU) / 0.66 ms (7) |
+| `FunctionMap::of_parsed_with` | SysWOW64/mshtml.dll | 162.8 ms | 14655 | 0.92 ms (0.92 CPU) | — | 0.52 ms (0.52 CPU) / 0.42 ms (8) |
+| `FunctionMap::of_parsed_with` | msedge.dll | 8992.2 ms | 96520 | 8.90 ms (8.89 CPU) | — | 8.45 ms (8.45 CPU) / 3.91 ms (7) |
+| `FunctionMap::of_parsed_with` | mshtml.dll | 515.3 ms | 6863 | 3.76 ms (3.76 CPU) | — | 1.57 ms (1.57 CPU) / 0.88 ms (8) |
+| `FunctionMap::of_with` | SysWOW64/mshtml.dll | 172.4 ms | 14655 | 1.11 ms (1.11 CPU) | — | 0.54 ms (0.54 CPU) / 0.45 ms (8) |
+| `FunctionMap::of_with` | msedge.dll | 7426.4 ms | 96520 | 8.90 ms (8.90 CPU) | — | 8.08 ms (8.08 CPU) / 5.90 ms (8) |
+| `FunctionMap::of_with` | mshtml.dll | 483.4 ms | 6863 | 2.89 ms (2.89 CPU) | — | 1.91 ms (1.91 CPU) / 1.04 ms (8) |
+| `FunctionMap::of_with_type_recovery_with` | SysWOW64/mshtml.dll | 220.0 ms | 15562 | 1.52 ms (1.52 CPU) | — | 0.46 ms (0.46 CPU) / 0.40 ms (8) |
+| `FunctionMap::of_with_type_recovery_with` | msedge.dll | 9307.4 ms | 108836 | 14.64 ms (1.60 CPU) | — | 25.75 ms (25.75 CPU) / 5.74 ms (8) |
+| `FunctionMap::of_with_type_recovery_with` | mshtml.dll | 559.7 ms | 7729 | 2.52 ms (2.52 CPU) | — | 6.21 ms (6.21 CPU) / 1.36 ms (8) |
+| `MinidumpLoader::hidden_modules_with` | a full dump | 6.4 ms | 1910 | 0.22 ms (0.22 CPU) | 85.4 ms: 0.22 ms (0.22 CPU) | 0.09 ms (0.09 CPU) / 0.06 ms (8) |
+| `PeImage::from_mapped_memory_with` | msedge.dll in a full dump | 128.7 ms | 1680 | 0.21 ms (0.19 CPU) | 199.9 ms: 0.25 ms (0.21 CPU) | 0.22 ms (0.22 CPU) / 0.14 ms (8) |
+| `PeImage::from_mapped_memory_with` | mshtml.dll in a full dump | 9.4 ms | 120 | 0.17 ms (0.17 CPU) | 14.8 ms: 0.20 ms (0.20 CPU) | 0.13 ms (0.13 CPU) / 0.03 ms (7) |
+| `pe_anomalies::read_pe_anomalies_with` | SysWOW64/mshtml.dll | 7.3 ms | 10 | 2.54 ms (2.54 CPU) | — | 2.03 ms (2.03 CPU) / 1.17 ms (8) |
+| `pe_anomalies::read_pe_anomalies_with` | mscorlib.dll | 2.7 ms | 3 | 1.97 ms (1.97 CPU) | — | 1.72 ms (1.72 CPU) / 1.39 ms (6) |
+| `pe_anomalies::read_pe_anomalies_with` | msedge.dll | 98.8 ms | 95 | 1.90 ms (1.89 CPU) | — | 2.90 ms (2.90 CPU) / 0.83 ms (8) |
+| `pe_anomalies::read_pe_anomalies_with` | mshtml.dll | 6.9 ms | 13 | 1.65 ms (1.65 CPU) | — | 3.32 ms (3.32 CPU) / 1.59 ms (8) |
+| `pe_identity::authentihash_with (SHA-256)` | SysWOW64/mshtml.dll | 10.3 ms | 13 | 2.34 ms (2.33 CPU) | — | 1.32 ms (1.32 CPU) / 0.97 ms (8) |
+| `pe_identity::authentihash_with (SHA-256)` | mscorlib.dll | 2.9 ms | 6 | 2.25 ms (2.24 CPU) | — | 2.01 ms (2.01 CPU) / 1.01 ms (8) |
+| `pe_identity::authentihash_with (SHA-256)` | msedge.dll | 187.3 ms | 98 | 3.40 ms (3.40 CPU) | — | 2.09 ms (2.09 CPU) / 1.21 ms (8) |
+| `pe_identity::authentihash_with (SHA-256)` | mshtml.dll | 13.5 ms | 16 | 2.47 ms (2.47 CPU) | — | 1.39 ms (1.39 CPU) / 1.15 ms (8) |
+| `pe_image::checksum_matches_with` | SysWOW64/mshtml.dll | 9.4 ms | 18 | 0.62 ms (0.54 CPU) | — | 0.56 ms (0.56 CPU) / 0.52 ms (8) |
+| `pe_image::checksum_matches_with` | mscorlib.dll | 2.7 ms | 6 | 0.53 ms (0.53 CPU) | — | 0.42 ms (0.42 CPU) / 0.38 ms (8) |
+| `pe_image::checksum_matches_with` | msedge.dll | 177.3 ms | 333 | 0.72 ms (0.70 CPU) | — | 0.42 ms (0.42 CPU) / 0.28 ms (8) |
+| `pe_image::checksum_matches_with` | mshtml.dll | 12.2 ms | 23 | 0.63 ms (0.63 CPU) | — | 0.43 ms (0.43 CPU) / 0.32 ms (8) |
+| `pe_imports_rebuild::find_iat_candidates_with` | msedge.dll in a full dump | 89.3 ms | 5341 | 0.60 ms (0.60 CPU) | 186.7 ms: 0.60 ms (0.60 CPU) | 0.08 ms (0.08 CPU) / 0.03 ms (8) |
+| `pe_imports_rebuild::find_iat_candidates_with` | mshtml.dll in a full dump | 13.1 ms | 371 | 2.90 ms (2.90 CPU) | 21.8 ms: 3.42 ms (3.42 CPU) | 2.37 ms (2.37 CPU) / 0.07 ms (7) |
+| `pe_seeds::cxx_seeds_from_parsed_with` | msedge.dll | 208.0 ms | 15566 | 2.70 ms (2.70 CPU) | — | 0.45 ms (0.45 CPU) / 0.42 ms (8) |
+| `pe_seeds::cxx_seeds_from_parsed_with` | mshtml.dll | 15.3 ms | 958 | 0.16 ms (0.16 CPU) | — | 0.02 ms (0.02 CPU) / 0.01 ms (7) |
+| `pe_seeds::scope_seeds_from_parsed_with` | msedge.dll | 205.1 ms | 15566 | 2.66 ms (2.66 CPU) | — | 0.42 ms (0.42 CPU) / 0.40 ms (8) |
+| `pe_seeds::scope_seeds_from_parsed_with` | mshtml.dll | 13.9 ms | 958 | 0.14 ms (0.14 CPU) | — | 0.05 ms (0.05 CPU) / 0.02 ms (8) |
+| `pe_seh::read_pe_seh_targets_with_options` | msedge.dll | 502.7 ms | 33081 | 7.52 ms (7.52 CPU) | — | 9.42 ms (9.42 CPU) / 2.43 ms (8) |
+| `pe_seh::read_pe_seh_targets_with_options` | mshtml.dll | 29.7 ms | 2037 | 0.48 ms (0.48 CPU) | — | 0.19 ms (0.19 CPU) / 0.10 ms (8) |
+| `pointer_tables_from_memory_with` | msedge.dll in a full dump | 10125.5 ms | 118861 | 8.10 ms (8.10 CPU) | 10367.6 ms: 9.23 ms (2.39 CPU) | 9.40 ms (9.40 CPU) / 5.97 ms (8) |
+| `pointer_tables_from_memory_with` | mshtml.dll in a full dump | 652.0 ms | 16504 | 3.30 ms (3.30 CPU) | 661.3 ms: 3.27 ms (3.27 CPU) | 1.29 ms (1.29 CPU) / 0.36 ms (8) |
+| `pointer_tables_from_parsed_with (no functions)` | SysWOW64/mshtml.dll | 66.9 ms | 1870 | 1.21 ms (1.21 CPU) | — | 0.33 ms (0.33 CPU) / 0.20 ms (8) |
+| `pointer_tables_from_parsed_with (no functions)` | msedge.dll | 10396.3 ms | 136151 | 6.32 ms (6.25 CPU) | — | 10.93 ms (10.93 CPU) / 6.15 ms (8) |
+| `pointer_tables_from_parsed_with (no functions)` | mshtml.dll | 730.6 ms | 17610 | 2.76 ms (2.76 CPU) | — | 2.51 ms (2.51 CPU) / 0.97 ms (8) |
+| `pointer_tables_from_parsed_with (the .pdata functions)` | SysWOW64/mshtml.dll | 85.8 ms | 1870 | 1.46 ms (1.46 CPU) | — | 0.38 ms (0.38 CPU) / 0.33 ms (8) |
+| `pointer_tables_from_parsed_with (the .pdata functions)` | msedge.dll | 9944.4 ms | 115859 | 8.06 ms (8.06 CPU) | — | 10.88 ms (10.88 CPU) / 5.79 ms (8) |
+| `pointer_tables_from_parsed_with (the .pdata functions)` | mshtml.dll | 673.3 ms | 16305 | 2.58 ms (2.58 CPU) | — | 7.18 ms (7.18 CPU) / 0.94 ms (8) |
+| `rtti::recover_types_from_memory_with` | msedge.dll in a full dump | 2096.3 ms | 15259 | 8.35 ms (8.35 CPU) | 2484.9 ms: 7.90 ms (7.90 CPU) | 1.76 ms (1.76 CPU) / 1.47 ms (8) |
+| `rtti::recover_types_from_memory_with` | mshtml.dll in a full dump | 92.1 ms | 1074 | 3.30 ms (3.30 CPU) | 96.7 ms: 3.45 ms (3.45 CPU) | 6.85 ms (6.85 CPU) / 0.22 ms (8) |
+| `rtti::recover_types_with` | SysWOW64/mshtml.dll | 58.8 ms | 906 | 1.24 ms (1.24 CPU) | — | 0.29 ms (0.29 CPU) / 0.23 ms (8) |
+| `rtti::recover_types_with` | msedge.dll | 1945.4 ms | 12256 | 6.16 ms (6.16 CPU) | — | 1.78 ms (1.78 CPU) / 1.62 ms (8) |
+| `rtti::recover_types_with` | mshtml.dll | 76.4 ms | 865 | 2.58 ms (2.58 CPU) | — | 6.89 ms (6.89 CPU) / 0.27 ms (8) |
 
 Over every door and input, **both shapes green** (49 passed each, 3
 ignored instruments), the same code, the same test file:
 
-| shape | largest gap, wall clock (its CPU part), where | largest CPU-backed gap | worst cancel, wall clock (CPU part), where | host starvation |
+| shape | largest gap, wall clock (its CPU part), where | largest CPU-backed gap | worst cancel, wall clock (CPU part) | host starvation |
 |---|---|---|---|---|
-| yours (`default-features = false`) | **11.9 ms (11.8 ms CPU)**, `FunctionMap::of_file_with` on `mscorlib.dll`: from the call to its first ask (`function_map.rs:2477`), the CLR metadata read (`read_metadata`, `function_map.rs:2473`) in one piece | the same stretch | **27.7 ms (27.7 ms CPU)**, `rtti::recover_types_with` on `msedge.dll`: the probe said `true` inside the Rust vtable scan (`rtti/rust.rs:207`, under `over_sections`, `rtti/scan.rs:925`) and the scan's tail — the refused candidates' notes and the evidence searches — ran on before the phase check refused (one cancel of eight; the median 2.1 ms) | none in this run; earlier runs of the round under another session's compile (100 % of the host) recorded it by name, e.g. `FunctionMap::of_parsed_with` on `msedge.dll`, 172.8 ms with 0.05 ms of CPU |
-| default (`parallel`) | **12.5 ms (12.5 ms CPU)**, the same stretch of `FunctionMap::of_file_with` on `mscorlib.dll` | the same stretch | **18.7 ms (18.7 ms CPU)**, `rtti::recover_types_with` on `msedge.dll`, the same place (median 1.4 ms) | none in this run |
+| yours (`default-features = false`) | **35.1 ms (34.8 ms CPU)**, `FunctionMap::of_file_with` on `mscorlib.dll`: from the call to its first ask (`function_map.rs:2477`), the CLR metadata read (`read_metadata`, `function_map.rs:2473`) in one piece, cold (12–18 ms in other runs) | the same stretch | **32.8 ms (32.8 ms CPU)**, `pointer_tables_from_parsed_with (no functions)` on `msedge.dll`, one cancel of eight (median 8.5 ms) | none |
+| default (`parallel`; every CPU part the process's) | **18.7 ms (0.4 ms CPU)**, `FunctionMap::of_file_with` on `msedge.dll`: the whole process was off the processor, the host | **13.9 ms (13.9 ms CPU)**, the `mscorlib.dll` metadata read above | **25.8 ms (25.8 ms CPU)**, `FunctionMap::of_with_type_recovery_with` on `msedge.dll`, one of eight (median 5.7 ms) | none |
 
 **The pointer tables (fix round 4, N1).** The re-review located three
 stretches of `pointer_tables/scan.rs` that never asked, by a backtrace at
@@ -1886,11 +1894,11 @@ the module view and the two dump buffers a scan is done with were the next
 stretches the same technique found (each argued in the task R8 report). The
 result is the same, digest for digest, on `mshtml.dll` (System32 and
 SysWOW64) and `msedge.dll`, both branches, both shapes. On `msedge.dll` the
-pointer-table doors now read, in your shape, largest gaps of 6.1 ms (no
-functions, was 69.3), 7.9 ms (the `.pdata` functions, was 39.3) and 8.2 ms
-warm / 8.4 ms cold (the dump, was 45.7), all of it CPU; worst cancels 9.3,
-7.9 and 15.1 ms. In the default shape 6.6, 8.3 and 8.3 / 8.8 ms, cancels
-9.1, 8.1 and 7.9 ms.
+pointer-table doors now read, in your shape, largest gaps of 6.8 ms (no
+functions, was 69.3), 8.4 ms (the `.pdata` functions, was 39.3) and 8.9 ms
+warm / 9.8 ms cold (the dump, was 45.7), all of it CPU; worst cancels 32.8,
+10.4 and 9.3 ms. In the default shape 6.3, 8.1 and 8.1 / 9.2 ms, cancels
+10.9, 10.9 and 9.4 ms.
 
 **Where a gap is, not only how long** — `cargo test --release -p rdex
 --test cancel_latency -- --ignored --nocapture where_the_largest_gaps_are`

@@ -338,10 +338,11 @@ struct Asks {
     largest_on_one_thread_cpu: Option<Duration>,
     /// The thread of the last ask, and how much of the largest gap (any
     /// thread) was CPU time (fix round 4: the gap's CPU-backed part is what
-    /// the bound asserts): the asking thread's own when both asks that bound
-    /// it were on one thread — every gap without `parallel` — and the whole
-    /// process's when they were on two, which bounds any one thread's from
-    /// above (a worker that ran 100 ms without asking puts at least 100 ms
+    /// the bound asserts): without `parallel`, the asking thread's own (every
+    /// gap there is on one thread); under `parallel`, the whole process's for
+    /// every gap, one thread or two (fix round 5, N5: a thread that asked on
+    /// both sides of a rayon section sat in its join meanwhile), which bounds
+    /// any one thread's from above (a worker that ran 100 ms without asking puts at least 100 ms
     /// into the process's count), so it can only read high.
     last_thread: Option<std::thread::ThreadId>,
     last_process: Option<u64>,
@@ -371,8 +372,8 @@ enum Verdict {
 }
 
 /// `wall` against the bound, with `cpu` its CPU-backed part (the asking
-/// thread's cycle clock over the same stretch, or the process's when it
-/// spans two threads — an upper bound on any one thread's; `None` where
+/// thread's cycle clock over the same stretch without `parallel`, the
+/// process's under it — an upper bound on any one thread's; `None` where
 /// the host has no cycle clock).
 fn judge(wall: Duration, cpu: Option<Duration>) -> Verdict {
     if wall < BOUND {
@@ -516,7 +517,15 @@ fn recorded_run(door: &Door) -> (Asks, Duration) {
             asks.largest = gap;
             asks.largest_ends = now;
             asks.largest_cpu = match (cpu, asks.threads_cpu.get(&this)) {
-                (Some(now), Some(&then)) if asks.last_thread == Some(this) => {
+                // The thread's own cycles only where the work is one thread
+                // (VectRE's shape). Under `parallel` the asking thread may have
+                // sat in a rayon join while workers ran the stretch, so every
+                // gap takes the process's cycles, which can only read high (fix
+                // round 5, N5: a 150 ms stall in a worker read 0.3–0.6 ms on
+                // the joining thread and passed as host starvation).
+                (Some(now), Some(&then))
+                    if !cfg!(feature = "parallel") && asks.last_thread == Some(this) =>
+                {
                     cycles_to_cpu(now.saturating_sub(then)).map(|cpu| cpu.min(gap))
                 }
                 _ => match (process, asks.last_process) {
@@ -607,8 +616,8 @@ fn stops_within_the_bound(door: &Door) {
     // on a ceiling (fix round 4, the controller's ruling): a gap over 100 ms
     // whose CPU part is under it is the host holding the thread off —
     // recorded by name as starvation, neither a pass nor a failure of the
-    // code. A gap whose two asks were on two threads takes the process's
-    // CPU time as its part, which bounds every thread's from above.
+    // code. Under `parallel` every gap takes the process's CPU time as its
+    // part, which bounds every thread's from above (fix round 5, N5).
     let judge_gap = |wall: Duration, part: Option<Duration>, what: String| match judge(wall, part) {
         Verdict::Within => {}
         Verdict::Starved => starved(format!(
@@ -714,10 +723,12 @@ fn stops_within_the_bound(door: &Door) {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 // The returning thread's cycles when it made the last
-                // `false` ask; else the process's, an upper bound.
+                // `false` ask; else the process's, an upper bound. Under
+                // `parallel` always the process's: the returning thread may
+                // have waited in a join while a worker ran (fix round 5, N5).
                 let part = match (mark.0, cycles_now, mark.1, process_now) {
                     (Some((thread, then)), Some(now), _, _)
-                        if thread == std::thread::current().id() =>
+                        if !cfg!(feature = "parallel") && thread == std::thread::current().id() =>
                     {
                         cycles_to_cpu(now.saturating_sub(then)).map(|cpu| cpu.min(latency))
                     }
