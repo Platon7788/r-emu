@@ -100,7 +100,8 @@
 //!   (R17.2); [`pdata_start`] and its answer [`PdataStart`], the map's own
 //!   rule for where a `.pdata` primary's code begins, made public as a pure
 //!   function (R15); and [`ImageSource`], what `PeImage::source` answers
-//!   (R14.5). [`Flavor`], [`DemangleError`], [`LoadNote`], [`PeRttiError`],
+//!   (R14.5). [`Demangled`] is `#[non_exhaustive]` since version 11 (a
+//!   declared break: only the demangler builds one); [`Flavor`], [`DemangleError`], [`LoadNote`], [`PeRttiError`],
 //!   [`PdataStart`] and [`ImageSource`] are `#[non_exhaustive]`;
 //!   [`RecoverOptions`] has a private field; [`RelocationBlock`] stays a
 //!   plain struct of public fields, because it is also the input of
@@ -160,8 +161,8 @@
 /// what each version changed.
 ///
 /// To hear about every such change at one line of your build:
-/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 10);`.
-pub const FACTS_VERSION: u32 = 10;
+/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 11);`.
+pub const FACTS_VERSION: u32 = 11;
 
 // ── PE image: a file, its sections, as memory, a mapped one's headers ──────
 pub use crate::limits::MAX_IMAGE_SIZE;

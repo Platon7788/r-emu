@@ -73,8 +73,13 @@ impl fmt::Display for Flavor {
 }
 
 /// A name that demangled, and which demangler did it.
+///
+/// `#[non_exhaustive]` since task FACADE3 (a declared break): only the
+/// demangler builds one, which is what makes `flavor` the demangler that
+/// accepted `name`, and a field it knows can be added without a break.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub struct Demangled {
     /// The demangler that accepted the name.
     pub flavor: Flavor,

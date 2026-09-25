@@ -229,3 +229,7 @@ baseline: 4cd776526ebe7d37ecbc69447986af100d9040ed
 + demangle::Demangled
 + demangle::DemangleError
 + demangle::Flavor
+
+version 11 breaking: 2026-09-25 (task FACADE3) rdex::demangle::Demangled is #[non_exhaustive]: only the demangler builds one, so its flavor is the demangler that accepted its name, and a field can be added without a break. VectRE neither builds nor destructures one (grep of VectRE ab311b8, 2026-09-25: no Demangled in crates/; rdex_gap.rs reads .name off any's answer); reading the fields is unchanged.
+baseline: 9766d309e91d2512eebb4b32dbd6fbd6fd6444dc
+~ demangle::Demangled
