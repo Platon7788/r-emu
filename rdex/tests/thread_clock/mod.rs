@@ -87,34 +87,54 @@ pub fn process_cycles() -> Option<u64> {
 }
 
 /// Ticks per second of this thread's cycle clock, calibrated once per test
-/// binary by spinning for [`CALIBRATION`] of wall time and reading the clock
-/// across it. The clock is the invariant time-stamp counter, which ticks at
-/// a fixed rate whatever the core's frequency (2.49 GHz on the host this was
-/// measured on, its nominal clock); what can bias the calibration is the
-/// spin being descheduled for part of its 50 ms, which reads a rate too low.
-/// Forty calibrations on a loaded host spread 0.6 % (R8 fix round 4, the
-/// re-review's measurement), so [`CYCLE_RATE_TOLERANCE`] is a conservative
-/// bound, printed beside every figure.
+/// binary by spinning for [`CALIBRATION`] of wall time in
+/// [`CALIBRATION_SPINS`] short spins and reading the clock across each. The
+/// clock is the invariant time-stamp counter, which ticks at a fixed rate
+/// whatever the core's frequency (2.49 GHz on the host this was measured
+/// on, its nominal clock).
+///
+/// **The rate is the fastest spin's, not one long spin's** (GATEFLAKE-A fix
+/// round 2). What biases a calibration is the spin being descheduled for part
+/// of it: the counter stops while the wall clock runs on, so a spin can read
+/// the rate too low and never too high. One 50 ms spin on a host with more
+/// runnable threads than cores (the loaded run: 24 spinning threads on 16)
+/// is descheduled for a share of it, and the clock then reads every CPU
+/// figure high by that share, which the clock's own self-test below would
+/// call a miscalibration. Ten spins of 5 ms, each far shorter than a
+/// scheduler quantum, give one that ran uninterrupted, and the fastest is
+/// the rate. R8 measured a 0.6 % spread of the single spin on a loaded
+/// host, so [`CYCLE_RATE_TOLERANCE`] is a conservative bound, printed beside
+/// every figure.
 pub fn cycle_rate() -> Option<f64> {
     static RATE: OnceLock<Option<f64>> = OnceLock::new();
     *RATE.get_or_init(|| {
-        let before = thread_cycles()?;
-        let start = Instant::now();
-        let mut spin = 0u64;
-        while start.elapsed() < CALIBRATION {
-            spin = spin
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            std::hint::black_box(spin);
+        let mut fastest: Option<f64> = None;
+        for _ in 0..CALIBRATION_SPINS {
+            let before = thread_cycles()?;
+            let start = Instant::now();
+            let mut spin = 0u64;
+            while start.elapsed() < CALIBRATION / CALIBRATION_SPINS {
+                spin = spin
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                std::hint::black_box(spin);
+            }
+            let elapsed = start.elapsed();
+            let after = thread_cycles()?;
+            let cycles = after.saturating_sub(before);
+            if cycles > 0 {
+                let rate = cycles as f64 / elapsed.as_secs_f64();
+                fastest = Some(fastest.map_or(rate, |best| best.max(rate)));
+            }
         }
-        let elapsed = start.elapsed();
-        let after = thread_cycles()?;
-        let cycles = after.saturating_sub(before);
-        (cycles > 0).then(|| cycles as f64 / elapsed.as_secs_f64())
+        fastest
     })
 }
 
-/// How long the cycle-rate calibration spins.
+/// How many spins [`CALIBRATION`] is cut into.
+pub const CALIBRATION_SPINS: u32 = 10;
+
+/// How long the cycle-rate calibration spins, in all.
 pub const CALIBRATION: Duration = Duration::from_millis(50);
 
 /// The tolerance printed beside every CPU figure: a conservative bound on
@@ -175,4 +195,154 @@ impl Stopwatch {
             _ => u64::try_from(self.wall.elapsed().as_nanos()).unwrap_or(u64::MAX),
         }
     }
+}
+
+// ===========================================================================
+// The clock's own check (GATEFLAKE-A fix round 2)
+// ===========================================================================
+//
+// Every CPU-time ceiling in the binaries that include this module is judged
+// on this clock, and until this test nothing judged the clock: the
+// controller's probe made `Stopwatch::cpu()` answer zero, and apiset,
+// cancel_latency, function_map_test and pointer_tables_budget_test all stayed
+// green, because a ceiling is met by a clock that reads nothing. The test
+// sits in this module so every binary that uses the clock runs it.
+
+/// How much of this thread's CPU the self-test burns, on the independent
+/// reference clock, before it compares: enough that the reference's
+/// scheduler tick (15.6 ms) is a few per cent of it.
+const SELF_TEST_WORK: Duration = Duration::from_millis(250);
+
+/// How far the calibrated clock may sit from the reference over
+/// [`SELF_TEST_WORK`]: the reference is tick-sampled (a few ticks either
+/// way) and the calibration is within [`CYCLE_RATE_TOLERANCE`]. A clock that
+/// reads zero, or ten times too much, is far outside it.
+const SELF_TEST_BAND: (f64, f64) = (0.6, 1.6);
+
+/// The wall-clock backstop on the burn. The burn ends when the thread has
+/// had [`SELF_TEST_WORK`] of CPU, however long a busy host takes to give it
+/// that, so load only delays it; this is here so a reference clock that
+/// never moves fails by name rather than hanging the gate.
+const SELF_TEST_BACKSTOP: Duration = Duration::from_secs(600);
+
+/// The reference: this thread's user plus kernel time from
+/// `GetThreadTimes`. A different API and a different mechanism (the
+/// scheduler's tick) from the cycle clock under test, so one broken clock
+/// cannot vouch for itself.
+#[cfg(windows)]
+fn reference_cpu() -> Duration {
+    unsafe extern "system" {
+        fn GetCurrentThread() -> *mut std::ffi::c_void;
+        fn GetThreadTimes(
+            thread: *mut std::ffi::c_void,
+            creation: *mut u64,
+            exit: *mut u64,
+            kernel: *mut u64,
+            user: *mut u64,
+        ) -> i32;
+    }
+    let mut times = [0u64; 4];
+    let [creation, exit, kernel, user] = &mut times;
+    // SAFETY: the pseudo handle names this thread, and the four
+    // out-pointers are live stack `u64`s, the size and a stricter alignment
+    // than the `FILETIME`s the call writes.
+    let ok = unsafe { GetThreadTimes(GetCurrentThread(), creation, exit, kernel, user) };
+    assert!(
+        ok != 0,
+        "GetThreadTimes failed on this thread, so the thread clock has no reference to be checked against"
+    );
+    Duration::from_nanos((times[2] + times[3]).saturating_mul(100))
+}
+
+/// **The thread clock measures this thread's own work** (GATEFLAKE-A fix
+/// round 2). Burns real work until the reference clock says this thread has
+/// had [`SELF_TEST_WORK`] of CPU, then requires of the clock every consumer
+/// uses:
+///
+/// - the raw thread and process cycle counts exist on this host, and never
+///   go backwards across the burn (checked at every step);
+/// - [`Stopwatch::cpu`] agrees with the reference within [`SELF_TEST_BAND`]
+///   (a zero clock, or a clock ten times fast, fails here);
+/// - [`Stopwatch::cpu`] is no more than the wall time over the same stretch,
+///   plus the calibration's tolerance: one thread cannot have more CPU than
+///   there was time;
+/// - the process's cycles moved at least as far as this thread's.
+///
+/// Robust to load by construction: the burn is measured in the thread's
+/// own CPU, so a host that holds the thread off only makes it take longer,
+/// and every comparison is between two clocks that both stop while it is
+/// held off (and the wall clock, which can only run ahead of them).
+#[cfg(windows)]
+#[test]
+fn the_thread_clock_measures_this_threads_own_work() {
+    let rate = cycle_rate().expect(
+        "QueryThreadCycleTime gave no rate on Windows, so every CPU-time ceiling in this binary would fall back to the wall clock",
+    );
+    let thread_start = thread_cycles().expect("QueryThreadCycleTime failed on Windows");
+    let process_start = process_cycles().expect("QueryProcessCycleTime failed on Windows");
+    let reference_start = reference_cpu();
+    let clock = Stopwatch::start();
+    let wall_start = Instant::now();
+
+    let mut last = thread_start;
+    let mut spin = 1u64;
+    while reference_cpu().saturating_sub(reference_start) < SELF_TEST_WORK {
+        for _ in 0..100_000 {
+            spin = std::hint::black_box(spin.wrapping_mul(6364136223846793005).wrapping_add(1));
+        }
+        let now = thread_cycles().expect("QueryThreadCycleTime failed on Windows");
+        assert!(
+            now >= last,
+            "this thread's cycle count went backwards, from {last} to {now}"
+        );
+        last = now;
+        assert!(
+            wall_start.elapsed() < SELF_TEST_BACKSTOP,
+            "this thread burned CPU for {:?} of wall time and the reference clock (GetThreadTimes) moved only {:?}: the reference does not advance, so the thread clock cannot be checked",
+            wall_start.elapsed(),
+            reference_cpu().saturating_sub(reference_start)
+        );
+    }
+    let cpu = clock.cpu();
+    let wall = clock.wall();
+    let reference = reference_cpu().saturating_sub(reference_start);
+    let thread_moved = thread_cycles()
+        .expect("QueryThreadCycleTime failed on Windows")
+        .saturating_sub(thread_start);
+    let process_moved = process_cycles()
+        .expect("QueryProcessCycleTime failed on Windows")
+        .saturating_sub(process_start);
+
+    let (low, high) = SELF_TEST_BAND;
+    let ratio = cpu.as_secs_f64() / reference.as_secs_f64();
+    assert!(
+        (low..=high).contains(&ratio),
+        "the thread clock read {cpu:?} for work the reference clock (GetThreadTimes) read as {reference:?}: {ratio:.2} times, outside {low}..{high}. Every CPU-time ceiling judged on it is judged on a clock that does not measure this thread's work (rate {rate:.0} ticks/s)"
+    );
+    assert!(
+        cpu <= wall.mul_f64(1.10) + Duration::from_millis(5),
+        "the thread clock read {cpu:?} of CPU over {wall:?} of wall time: one thread cannot have more CPU than there was time, so the clock or its calibration (rate {rate:.0} ticks/s) is wrong"
+    );
+    assert!(
+        process_moved >= thread_moved,
+        "this process's cycles moved {process_moved} while one of its threads moved {thread_moved}"
+    );
+}
+
+/// Off Windows there is no cycle clock, and [`Stopwatch`] must say so by
+/// falling back to the wall clock, not by reading zero.
+#[cfg(not(windows))]
+#[test]
+fn the_thread_clock_measures_this_threads_own_work() {
+    assert!(thread_cycles().is_none() && process_cycles().is_none());
+    let clock = Stopwatch::start();
+    let wall_start = Instant::now();
+    while wall_start.elapsed() < SELF_TEST_WORK {
+        std::hint::black_box(0u64);
+    }
+    assert!(
+        clock.cpu() >= SELF_TEST_WORK,
+        "with no cycle clock, Stopwatch::cpu must be the wall time, and it read {:?} after {SELF_TEST_WORK:?}",
+        clock.cpu()
+    );
 }
