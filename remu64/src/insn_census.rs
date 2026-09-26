@@ -50,7 +50,7 @@
 
 use std::collections::HashSet;
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 /// Set to the path of the census file by whatever is measuring; unset
@@ -66,16 +66,70 @@ pub const INSN_CENSUS_ENV: &str = "REMU64_INSN_CENSUS";
 /// one.
 pub const INSN_MARKER: &str = "insn-census:";
 
+/// Prefix of the line this module writes to the process's **stderr** when a
+/// row could not be written to the census file, followed by the row, the
+/// binary and the error (task GATEFLAKE-A).
+///
+/// A row that cannot be written is lost to the file, and the file is the
+/// only thing the census reads. So the loss has to be said somewhere the
+/// census also reads, or a failed open looks like an encoding nobody
+/// executes. The census pipes each child's stderr and fails naming every
+/// row reported here that the file does not hold in the end. The line goes
+/// to the real stderr, past libtest's capture, which only takes `print!`
+/// and `eprint!`.
+pub const INSN_LOST_MARKER: &str = "insn-census-lost:";
+
 /// Read once. `None` means "not measuring", which is the fast path.
 static SINK: OnceLock<Option<PathBuf>> = OnceLock::new();
 
-/// The `(bitness, code)` pairs this process has already written.
+/// What this process has written, and where.
 ///
 /// The dedupe is not an optimisation, it is what makes the recorder usable at
 /// all: a test that runs a loop a million times would otherwise append a
 /// million identical lines. With it a process writes at most one line per
 /// distinct encoding it executes, bounded by the `Code` space.
-static SEEN: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
+static RECORDER: Mutex<Option<Recorder>> = Mutex::new(None);
+
+/// The `(bitness, code)` pairs this process has written, and the census file,
+/// opened once and held for the life of the process.
+#[derive(Default)]
+struct Recorder {
+    seen: HashSet<u32>,
+    file: Option<std::fs::File>,
+}
+
+impl Recorder {
+    /// Append `line` for `key` to the file at `path`, unless `key` is already
+    /// written. `Ok(true)` if it wrote now, `Ok(false)` if it had before.
+    ///
+    /// **A key is marked seen only after its line is written** (task
+    /// GATEFLAKE-A). It was marked first, and a failed open or write was
+    /// discarded, so one failure lost the row for good: the key was never
+    /// tried again, and nothing said so. Now a failure leaves the key
+    /// unwritten, so the next execution of that encoding tries again, and the
+    /// error goes back to the caller, which says so on stderr.
+    ///
+    /// The file is opened once, not once per row. An open per row made every
+    /// row another chance for a transient refusal on Windows, such as a
+    /// scanner holding a new file. A write that fails drops the handle, so
+    /// the next row opens the file afresh.
+    fn note(&mut self, key: u32, line: &str, path: &Path) -> std::io::Result<bool> {
+        if self.seen.contains(&key) {
+            return Ok(false);
+        }
+        let mut file = match self.file.take() {
+            Some(file) => file,
+            None => std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)?,
+        };
+        file.write_all(line.as_bytes())?;
+        self.file = Some(file);
+        self.seen.insert(key);
+        Ok(true)
+    }
+}
 
 /// Note that this engine is about to dispatch `code` at `bitness`.
 ///
@@ -89,9 +143,9 @@ pub(crate) fn record(code: iced_x86::Code, bitness: u32) {
         return;
     };
     let key = (bitness << 16) | code as u32;
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    let seen = seen.get_or_insert_with(HashSet::new);
-    if !seen.insert(key) {
+    let mut recorder = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
+    let recorder = recorder.get_or_insert_with(Recorder::default);
+    if recorder.seen.contains(&key) {
         return;
     }
     let tag = match bitness {
@@ -106,11 +160,50 @@ pub(crate) fn record(code: iced_x86::Code, bitness: u32) {
     // The lock above is held across the write, so two threads of this process
     // cannot interleave halves of a line; two *processes* can only interleave
     // whole appends, which is why each line is written with one `write_all`.
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    {
-        let _ = file.write_all(format!("{INSN_MARKER} {tag} {code:?}\t{exe}\n").as_bytes());
+    let line = format!("{INSN_MARKER} {tag} {code:?}\t{exe}\n");
+    if let Err(error) = recorder.note(key, &line, path) {
+        // Nothing else is left to report it with: if stderr fails too, the
+        // census reads the missing row as a smaller population, as before.
+        let _ = std::io::stderr().lock().write_all(
+            format!(
+                "{INSN_LOST_MARKER} {tag} {code:?}\t{exe}\t{} could not be written: {error}\n",
+                path.display()
+            )
+            .as_bytes(),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Recorder;
+
+    /// A failed write leaves the row unwritten and unseen, so the next
+    /// execution of the encoding writes it; only a written row is seen.
+    #[test]
+    fn a_row_is_seen_only_once_it_is_written() {
+        let dir =
+            std::env::temp_dir().join(format!("remu64-insn-census-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a scratch directory");
+        let good = dir.join("census.txt");
+        let mut recorder = Recorder::default();
+
+        // A directory cannot be opened for append: the write fails.
+        assert!(recorder.note(7, "row seven\n", &dir).is_err());
+        assert!(
+            !recorder.seen.contains(&7),
+            "a row that was not written is not seen, or it is never tried again"
+        );
+
+        assert!(matches!(recorder.note(7, "row seven\n", &good), Ok(true)));
+        assert!(matches!(recorder.note(7, "row seven\n", &good), Ok(false)));
+        assert!(matches!(recorder.note(8, "row eight\n", &good), Ok(true)));
+        drop(recorder);
+        assert_eq!(
+            std::fs::read_to_string(&good).expect("the census file"),
+            "row seven\nrow eight\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

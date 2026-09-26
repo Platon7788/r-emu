@@ -657,8 +657,78 @@ fn listed_tests(stdout: &str) -> Option<usize> {
 /// Did the child actually run a suite? Its exit status cannot answer that —
 /// one iteration per case makes most of this binary's coverage checks unmet, so
 /// a *correct* census run exits non-zero — but libtest's result line can.
+///
+/// This is the test for **this binary's own** census child only. A
+/// hand-written sibling has no such excuse, and [`hand_written_child_failed`]
+/// holds it to a pass.
 fn ran_a_suite(text: &str) -> bool {
     text.lines().any(|line| line.starts_with("test result:"))
+}
+
+/// Why a re-run hand-written test binary does not count as having run its
+/// suite whole, or `None` if it does (task GATEFLAKE-A).
+///
+/// Only a child that exited successfully **and** printed `test result: ok`
+/// executed everything it would have executed. A child whose tests failed
+/// stopped each failing test at its panic, so the encodings after that point
+/// never ran. Until this, such a child was counted as "ran" because it had
+/// printed a result line, `FAILED` included, and the census reported the
+/// encodings it skipped as executed by nothing. Under host load that made
+/// 1,142 read as 1,085 with no binary named. Its failing tests are named
+/// here, so the census failure says which binary failed and where.
+fn hand_written_child_failed(success: bool, stdout: &str, stderr: &str) -> Option<String> {
+    let text = format!("{stdout}\n{stderr}");
+    let passed = text.lines().any(|line| line.starts_with("test result: ok"));
+    let failed_result = text
+        .lines()
+        .any(|line| line.starts_with("test result: FAILED"));
+    if success && passed && !failed_result {
+        return None;
+    }
+    let failing: Vec<&str> = text
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix("test ")?
+                .strip_suffix(" ... FAILED")
+                .map(str::trim)
+        })
+        .collect();
+    Some(format!(
+        "{}{}{}",
+        if success {
+            "exited successfully"
+        } else {
+            "exited unsuccessfully"
+        },
+        if passed && !failed_result {
+            ""
+        } else {
+            ", without `test result: ok`"
+        },
+        if failing.is_empty() {
+            String::new()
+        } else {
+            format!("; failing: {}", failing.join(", "))
+        }
+    ))
+}
+
+/// The rows a child said on stderr it could not write to its census file
+/// (`remu64::insn_census::INSN_LOST_MARKER`), each with the reason, keyed as
+/// [`census_rows`] keys the rows it did write.
+fn census_lost_rows(stderr: &str) -> BTreeMap<String, String> {
+    stderr
+        .lines()
+        .filter_map(|line| {
+            line.trim_end()
+                .strip_prefix(remu64::insn_census::INSN_LOST_MARKER)
+        })
+        .filter_map(|rest| {
+            let (row, why) = rest.trim().split_once(TAB_CH)?;
+            let why = why.split_once(TAB_CH).map_or(why, |(_, why)| why);
+            Some((row.trim().to_string(), why.trim().to_string()))
+        })
+        .collect()
 }
 
 /// The strict-mode variables the census sets on its child.
@@ -3267,6 +3337,16 @@ struct HandWritten {
     /// Binaries that produced no libtest result line, so they did not run.
     /// Must be empty, for the reason [`census_run`] gives about its own child.
     silent: Vec<String>,
+    /// Binaries that ran but did not pass, each with why
+    /// ([`hand_written_child_failed`]). Must be empty: a failing test stops
+    /// at its panic, so what it would have executed after it is missing
+    /// from the count, and that is a failure to name, not a smaller
+    /// population (task GATEFLAKE-A).
+    failed: Vec<String>,
+    /// Rows a binary executed but could not write to its census file, which
+    /// it said on stderr and which the file still lacks at the end. Must be
+    /// empty, for the same reason (task GATEFLAKE-A).
+    unwritten: Vec<String>,
 }
 
 /// Every test target under `remu64/tests/`, less the ones
@@ -3454,6 +3534,8 @@ fn hand_written_census() -> &'static HandWritten {
         let stale = stale_sibling_binaries(&found);
 
         let mut silent = Vec::new();
+        let mut failed = Vec::new();
+        let mut unwritten = Vec::new();
         let mut rows: BTreeSet<String> = BTreeSet::new();
         let mut per_binary: BTreeMap<String, usize> = BTreeMap::new();
         for (stem, exe) in &found {
@@ -3474,13 +3556,19 @@ fn hand_written_census() -> &'static HandWritten {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .output();
+            let mut lost = BTreeMap::new();
             match run {
                 Ok(out) => {
                     let stdout = String::from_utf8_lossy(&out.stdout);
                     let stderr = String::from_utf8_lossy(&out.stderr);
                     if !ran_a_suite(&stdout) && !ran_a_suite(&stderr) {
                         silent.push(stem.clone());
+                    } else if let Some(why) =
+                        hand_written_child_failed(out.status.success(), &stdout, &stderr)
+                    {
+                        failed.push(format!("{stem}: {why}"));
                     }
+                    lost = census_lost_rows(&stderr);
                 }
                 Err(_) => silent.push(stem.clone()),
             }
@@ -3490,6 +3578,14 @@ fn hand_written_census() -> &'static HandWritten {
             // what that number must not silently absorb.
             let mine = census_rows(&std::fs::read_to_string(&path).unwrap_or_default());
             let _ = std::fs::remove_file(&path);
+            // A row the child could not write at first may have been written
+            // when it executed that encoding again; only one still missing
+            // from the file is lost.
+            for (row, why) in lost {
+                if !mine.contains(&row) {
+                    unwritten.push(format!("{stem}: {row} ({why})"));
+                }
+            }
             per_binary.insert(stem.clone(), mine.len());
             rows.extend(mine);
         }
@@ -3506,6 +3602,8 @@ fn hand_written_census() -> &'static HandWritten {
             missing,
             stale,
             silent,
+            failed,
+            unwritten,
         }
     })
 }
@@ -3823,6 +3921,16 @@ fn the_population_nothing_checks() {
          run and the encodings they would have executed are being reported as \
          checked by nothing: {:?}",
         hand.silent
+    );
+    assert!(
+        hand.failed.is_empty(),
+        "these hand-written test binaries ran but did not pass, so each stopped its failing tests at the panic and the encodings after it are missing from the count below. A failing sibling is its own finding, not a smaller population; run it on its own to see why:\n  {}",
+        hand.failed.join("\n  ")
+    );
+    assert!(
+        hand.unwritten.is_empty(),
+        "these hand-written test binaries executed encodings they could not write to their census file (they said so on stderr), so the count below would report them as executed by nothing:\n  {}",
+        hand.unwritten.join("\n  ")
     );
     assert!(
         hand.binaries >= HAND_WRITTEN_BINARY_FLOOR,
@@ -4183,12 +4291,47 @@ mode32-census: counters32::the_loop_family_counts_in_ecx\tloop
         assert_eq!(listed_tests("error: could not run\n"), None);
     }
 
-    /// The child's exit status is ignored, so this line is the only evidence
-    /// that a suite ran at all.
+    /// This binary's own census child's exit status is ignored, so this line
+    /// is the only evidence that its suite ran at all.
     #[test]
     fn a_result_line_is_what_proves_the_child_ran() {
         assert!(ran_a_suite("test result: FAILED. 84 passed; 185 failed\n"));
         assert!(!ran_a_suite("error[E0432]: unresolved import\n"));
+    }
+
+    /// A hand-written sibling counts only if it passed: a success exit and
+    /// `test result: ok`. A failed one is named with its failing tests
+    /// (task GATEFLAKE-A).
+    #[test]
+    fn a_hand_written_child_counts_only_if_it_passed() {
+        let ok = "running 2 tests\ntest a ... ok\ntest b ... ok\n\ntest result: ok. 2 passed; 0 failed\n";
+        assert_eq!(hand_written_child_failed(true, ok, ""), None);
+
+        let failed = "running 2 tests\ntest a ... ok\ntest b ... FAILED\n\ntest result: FAILED. 1 passed; 1 failed\n";
+        let why = hand_written_child_failed(false, failed, "").expect("a failed child");
+        assert!(why.contains("exited unsuccessfully"), "{why}");
+        assert!(why.contains("failing: b"), "{why}");
+
+        // A success exit is not enough without the pass line, and the pass
+        // line is not enough without the success exit.
+        assert!(hand_written_child_failed(true, failed, "").is_some());
+        assert!(hand_written_child_failed(false, ok, "").is_some());
+    }
+
+    /// A row the child reported it could not write is read back with its
+    /// reason; any other stderr line is not such a row.
+    #[test]
+    fn a_row_the_child_could_not_write_is_read_from_its_stderr() {
+        let marker = remu64::insn_census::INSN_LOST_MARKER;
+        let stderr = format!(
+            "noise\n{marker} CODE64 Aaa\tlegacy_bcd_test-0123\tD:\\x could not be written: Access is denied. (os error 5)\n"
+        );
+        let lost = census_lost_rows(&stderr);
+        assert_eq!(lost.len(), 1, "{lost:?}");
+        let why = lost
+            .get("CODE64 Aaa")
+            .expect("the row, keyed as census_rows keys it");
+        assert!(why.contains("Access is denied"), "{why}");
     }
 
     // -----------------------------------------------------------------------
