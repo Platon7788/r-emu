@@ -1766,16 +1766,82 @@ fn the_population_nothing_calls() {
 /// [`a_child_that_outlives_its_deadline_is_killed_and_named`].
 const DEADLINE_ROLE_ENV: &str = "RDEX_API_CENSUS_DEADLINE_ROLE";
 
+/// Where that test's sleeper and grandchild hold their lock files: a path
+/// prefix, `-sleeper.lock` and `-grandchild.lock` appended.
+const DEADLINE_LOCKS_ENV: &str = "RDEX_API_CENSUS_DEADLINE_LOCKS";
+
+/// The deadline the sleeper is given. **A hang detector, not a race**
+/// (task GATEFLAKE-A).
+///
+/// It was 3 s. The sleeper has to be *ready* before it passes: started,
+/// its grandchild started and holding its lock, its line printed. Only then
+/// does a kill at the deadline test anything. How long that takes is how
+/// long the host takes to schedule two process starts, which a loaded host
+/// decides and this test cannot. At 3 s the test asserted that the host was
+/// quick, not that the runner was right. 60 s is several hundred times the
+/// quiet start (about 0.1 s here), so a sleeper not ready by then is a hang
+/// and not a busy host. If it is not ready, the test says that, rather than
+/// failing on a missing line as if the runner had lost it. The cost is 60 s
+/// of one test thread, run beside the census, which takes minutes anyway.
+const DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How long the sleeper and its grandchild would live if nothing killed
+/// them: long past [`DEADLINE`] and [`GONE_CEILING`], so that a runner that
+/// waited instead of killing, or a grandchild the kill missed, is still
+/// there when the test looks.
+const OUTLIVES: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// How long the test waits for the killed processes to let go of their lock
+/// files. Termination is asynchronous. The wait ends as soon as both are
+/// gone, so this bound decides only how long a *survivor* is waited for, and
+/// a survivor lives [`OUTLIVES`], ten times longer: raising it cannot turn a
+/// surviving process green, and a busy host's slow teardown cannot turn a
+/// dead one red.
+const GONE_CEILING: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// This role's lock file, created and held with no sharing for as long as
+/// the process lives, so another process can open it only once this one is
+/// gone.
+///
+/// This replaces "is the pid still running". A pid is reused as soon as the
+/// process is gone and its last handle closed, and a busy host starts
+/// processes all the time: a new process on the grandchild's old pid made
+/// "is it running" true about a process that had nothing to do with the test
+/// (task GATEFLAKE-A). A file held open belongs to the one process that
+/// opened it.
+#[cfg(windows)]
+fn hold_deadline_lock(role: &str) -> Option<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let prefix = std::env::var_os(DEADLINE_LOCKS_ENV)?;
+    let path = PathBuf::from(format!("{}-{role}.lock", prefix.to_string_lossy()));
+    Some(
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap_or_else(|e| panic!("the {role} could not create {}: {e}", path.display())),
+    )
+}
+
+/// Whether nothing holds `path` open any more. `false` while the process
+/// that created it without sharing is alive.
+#[cfg(windows)]
+fn lock_released(path: &Path) -> bool {
+    std::fs::OpenOptions::new().read(true).open(path).is_ok()
+}
+
 /// **A re-run child that does not finish is killed and named, and so is
 /// everything it started** (wave 6 task G1).
 ///
 /// The census's runner, [`child_run::run`], on a child built to overrun: this
 /// binary again, as a "sleeper" that starts a grandchild (this binary once
-/// more, sleeping too), prints both pids and a line to be quoted, and sleeps
-/// for two minutes. With a three-second deadline the runner must come back
-/// in seconds, not minutes, with a failure that names the child, says how
-/// long it had and quotes its last line — and both the child and the
-/// grandchild must be gone.
+/// more, sleeping too), waits until the grandchild holds its lock, prints both
+/// pids and a line to be quoted, and sleeps for [`OUTLIVES`]. At [`DEADLINE`]
+/// the runner must kill it and come back with a failure that names the child,
+/// says how long it had and quotes its last line. Both the child and the
+/// grandchild must then be gone, which is read from their lock files rather
+/// than from their pids.
 #[test]
 fn a_child_that_outlives_its_deadline_is_killed_and_named() {
     const NAME: &str = "a_child_that_outlives_its_deadline_is_killed_and_named";
@@ -1789,22 +1855,37 @@ fn a_child_that_outlives_its_deadline_is_killed_and_named() {
     };
     match std::env::var(DEADLINE_ROLE_ENV).as_deref() {
         Ok("grandchild") => {
-            std::thread::sleep(std::time::Duration::from_secs(120));
+            #[cfg(windows)]
+            let _held = hold_deadline_lock("grandchild");
+            std::thread::sleep(OUTLIVES);
             return;
         }
         Ok("sleeper") => {
+            #[cfg(windows)]
+            let _held = hold_deadline_lock("sleeper");
             let mut grandchild = as_role("grandchild")
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .spawn()
                 .expect("the grandchild starts");
+            // Ready means the grandchild holds its lock: from then on, "the
+            // lock is released" can only mean "the grandchild is gone". No
+            // bound here: the runner's deadline is the bound, and the test
+            // below says so if it passed first.
+            #[cfg(windows)]
+            if let Some(prefix) = std::env::var_os(DEADLINE_LOCKS_ENV) {
+                let lock = PathBuf::from(format!("{}-grandchild.lock", prefix.to_string_lossy()));
+                while !lock.exists() {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
             println!(
                 "SLEEPER: pid {} started grandchild {}; now sleeping past the deadline",
                 process::id(),
                 grandchild.id()
             );
             let _ = std::io::stdout().flush();
-            std::thread::sleep(std::time::Duration::from_secs(120));
+            std::thread::sleep(OUTLIVES);
             // Never reached under the test: the runner kills both first.
             let _ = grandchild.kill();
             let _ = grandchild.wait();
@@ -1813,45 +1894,67 @@ fn a_child_that_outlives_its_deadline_is_killed_and_named() {
         _ => {}
     }
 
-    let deadline = std::time::Duration::from_secs(3);
+    let locks = std::env::temp_dir().join(format!("rdex-api-census-deadline-{}", process::id()));
+    let lock_of = |role: &str| PathBuf::from(format!("{}-{role}.lock", locks.display()));
+    for role in ["sleeper", "grandchild"] {
+        let _ = std::fs::remove_file(lock_of(role));
+    }
+    let mut sleeper = as_role("sleeper");
+    sleeper.env(DEADLINE_LOCKS_ENV, &locks);
     let started = std::time::Instant::now();
     let outcome = child_run::run(
-        as_role("sleeper"),
+        sleeper,
         "the sleeper",
-        deadline,
-        std::time::Duration::from_secs(1),
+        DEADLINE,
+        std::time::Duration::from_secs(10),
     );
     let returned_after = started.elapsed();
-    let (elapsed, last_lines, pid, report) = match outcome {
+    let (elapsed, last_lines, report) = match outcome {
         child_run::Outcome::TimedOut {
             name,
             elapsed,
             last_lines,
-            pid,
             report,
             job_refused,
+            ..
         } => {
             assert_eq!(name, "the sleeper");
             assert_eq!(
                 job_refused, None,
                 "the sleeper was not put in a kill-on-close job, so this test cannot show that nothing it started survives"
             );
-            (elapsed, last_lines, pid, report)
+            (elapsed, last_lines, report)
         }
-        other => panic!("a child sleeping 120 s against a 3 s deadline came back as {other:?}"),
+        other => panic!(
+            "a child sleeping {} s against a {} s deadline came back as {other:?}",
+            OUTLIVES.as_secs(),
+            DEADLINE.as_secs()
+        ),
     };
     assert!(
-        returned_after < std::time::Duration::from_secs(30),
+        returned_after < OUTLIVES,
         "the runner came back after {returned_after:?}: it waited for the child instead of killing it"
     );
     assert!(
-        elapsed >= deadline,
+        elapsed >= DEADLINE,
         "killed after {elapsed:?}, before its deadline"
     );
     assert!(
         report.starts_with("the sleeper (pid ")
-            && report.contains("did not finish within 3 s: killed after"),
+            && report.contains(&format!(
+                "did not finish within {} s: killed after",
+                DEADLINE.as_secs()
+            )),
         "the failure must name the child and its deadline: {report}"
+    );
+    // The precondition, apart from the runner: a sleeper that never got as
+    // far as its line was not ready, and nothing below would test anything.
+    // Which of the two it is, the lock file says.
+    #[cfg(windows)]
+    assert!(
+        lock_of("sleeper").exists(),
+        "the sleeper never created its lock file within {} s of being started: the host did not run it, so this test checked nothing (a hang, at this deadline, not a busy host). The runner's report: {report}",
+        DEADLINE.as_secs()
     );
     let sleeper_line = last_lines
         .iter()
@@ -1860,32 +1963,33 @@ fn a_child_that_outlives_its_deadline_is_killed_and_named() {
                 .map(|(_, rest)| rest.trim_end().to_string())
         })
         .unwrap_or_else(|| {
-            panic!("the failure must quote the child's last lines; it quoted {last_lines:?}")
+            panic!(
+                "the failure must quote the child's last lines; it quoted {last_lines:?} (a sleeper that had not printed its line within {} s would be a hang, not a busy host)",
+                DEADLINE.as_secs()
+            )
         });
     assert!(report.contains(&sleeper_line), "{report}");
     #[cfg(windows)]
     {
-        let grandchild: u32 = sleeper_line
-            .split("grandchild ")
-            .nth(1)
-            .and_then(|rest| rest.split(';').next())
-            .and_then(|pid| pid.trim().parse().ok())
-            .unwrap_or_else(|| panic!("no grandchild pid in {sleeper_line:?}"));
-        // Termination is asynchronous; give the kernel a moment.
         let gone = std::time::Instant::now();
-        while (child_run::is_running(pid) || child_run::is_running(grandchild))
-            && gone.elapsed() < std::time::Duration::from_secs(10)
+        while !(lock_released(&lock_of("sleeper")) && lock_released(&lock_of("grandchild")))
+            && gone.elapsed() < GONE_CEILING
         {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         assert!(
-            !child_run::is_running(pid),
-            "the timed-out child {pid} is still running"
+            lock_released(&lock_of("sleeper")),
+            "the timed-out child still holds its lock file {} s after the kill: it is still running",
+            GONE_CEILING.as_secs()
         );
         assert!(
-            !child_run::is_running(grandchild),
-            "the timed-out child's own child {grandchild} outlived it: the job did not take it"
+            lock_released(&lock_of("grandchild")),
+            "the timed-out child's own child still holds its lock file {} s after the kill: it outlived it, and the job did not take it",
+            GONE_CEILING.as_secs()
         );
+        for role in ["sleeper", "grandchild"] {
+            let _ = std::fs::remove_file(lock_of(role));
+        }
     }
     self::report(&format!("api_census deadline test: {report}\n"));
 }

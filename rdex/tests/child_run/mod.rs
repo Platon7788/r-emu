@@ -26,10 +26,19 @@
 //!   `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`; whatever it starts inherits the job.
 //!   A timeout terminates the job, and the job's handle is closed when the
 //!   child is done, which kills anything it left behind — and, because the
-//!   handle dies with this process, if *this* process is killed too. The one
-//!   window it does not cover is a grandchild started between the child's
-//!   creation and its assignment to the job (std has no suspended spawn); a
-//!   test binary starts none in its first microseconds.
+//!   handle dies with this process, if *this* process is killed too.
+//! - **In the job before it runs (task GATEFLAKE-A).** The child is created
+//!   suspended (`CREATE_SUSPENDED`), assigned to the job, and only then
+//!   resumed, so nothing it starts can be started outside the job. Until then
+//!   the child ran from its creation and was assigned afterwards, and this doc
+//!   said "a test binary starts none in its first microseconds". That holds
+//!   only while this thread is scheduled: on a loaded host it can be held off
+//!   between the spawn and the assignment long enough for the child to start
+//!   a child of its own outside the job. Made red on purpose by putting 1.5 s
+//!   between the two: `api_census`'s deadline test failed with "the timed-out
+//!   child's own child … outlived it: the job did not take it". A child that
+//!   cannot be resumed is killed, and the outcome is [`Outcome::NotStarted`]
+//!   with the reason.
 //! - **No unbounded wait anywhere** (fix round 1, #4). A child the host
 //!   would not put in a job says so — `job_refused`, with the API and the
 //!   error — and its survivors may hold its pipes after it exits, so the
@@ -122,6 +131,7 @@ pub fn run(mut command: Command, name: &str, timeout: Duration, heartbeat: Durat
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    job::create_suspended(&mut command);
     let started = Instant::now();
     let mut child = match command.spawn() {
         Ok(child) => child,
@@ -137,6 +147,13 @@ pub fn run(mut command: Command, name: &str, timeout: Duration, heartbeat: Durat
             (None, Some(why))
         }
     };
+    // Only now, in its job (or known not to be in one), may the child run.
+    if let Err(why) = job::resume(&child) {
+        kill(&mut child, job.as_ref());
+        return Outcome::NotStarted(format!(
+            "{name} (pid {pid}) was created suspended and could not be resumed ({why}), so it was killed"
+        ));
+    }
 
     let collected = Arc::new(Mutex::new(Collected::default()));
     let readers = [
@@ -351,13 +368,6 @@ fn heartbeat_line(text: &str) {
     let _ = std::io::stderr().lock().write_all(text.as_bytes());
 }
 
-/// Whether process `pid` is still running. For the tests that prove a killed
-/// child and its children are gone.
-#[cfg(windows)]
-pub fn is_running(pid: u32) -> bool {
-    job::is_running(pid)
-}
-
 #[cfg(windows)]
 mod job {
     use std::ffi::c_void;
@@ -382,8 +392,106 @@ mod job {
             pub fn TerminateJobObject(job: Handle, exit_code: u32) -> i32;
             pub fn CloseHandle(handle: Handle) -> i32;
             pub fn GetLastError() -> u32;
-            pub fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
-            pub fn GetExitCodeProcess(process: Handle, code: *mut u32) -> i32;
+            pub fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> Handle;
+            pub fn Thread32First(snapshot: Handle, entry: *mut super::ThreadEntry32) -> i32;
+            pub fn Thread32Next(snapshot: Handle, entry: *mut super::ThreadEntry32) -> i32;
+            pub fn OpenThread(access: u32, inherit: i32, tid: u32) -> Handle;
+            pub fn ResumeThread(thread: Handle) -> u32;
+        }
+    }
+
+    /// `THREADENTRY32` (tlhelp32.h): seven 32-bit fields, 28 bytes.
+    #[repr(C)]
+    pub struct ThreadEntry32 {
+        size: u32,
+        usage: u32,
+        thread_id: u32,
+        owner_process_id: u32,
+        base_priority: i32,
+        delta_priority: i32,
+        flags: u32,
+    }
+
+    const _: () = assert!(std::mem::size_of::<ThreadEntry32>() == 28);
+
+    const CREATE_SUSPENDED: u32 = 0x0000_0004;
+    const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
+    const THREAD_SUSPEND_RESUME: u32 = 0x0002;
+    const INVALID_HANDLE_VALUE: Handle = usize::MAX as Handle;
+
+    /// Have `command` create its process with the initial thread suspended,
+    /// so it can be put in a job before it runs any code. No caller of
+    /// [`super::run`] sets creation flags of its own; this sets the only one.
+    pub fn create_suspended(command: &mut std::process::Command) {
+        use std::os::windows::process::CommandExt as _;
+        command.creation_flags(CREATE_SUSPENDED);
+    }
+
+    /// Resume the thread of a child created by [`create_suspended`].
+    ///
+    /// std does not expose the child's main-thread handle on stable Rust, so
+    /// the thread is found the documented way: a Toolhelp thread snapshot,
+    /// filtered by the child's process id. A process created suspended has
+    /// exactly one thread, which cannot have exited, and this process holds
+    /// the child's handle, so the id cannot name another process. Every
+    /// thread of the child found is resumed; none found, or one that would
+    /// not resume, is an error.
+    pub fn resume(child: &std::process::Child) -> Result<(), String> {
+        let pid = child.id();
+        // SAFETY: host calls. The snapshot and every thread handle opened
+        // here are checked for failure and closed on every path; `entry` is
+        // a `THREADENTRY32` with `dwSize` set, as `Thread32First` requires.
+        unsafe {
+            let snapshot = ffi::CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
+                return Err(format!(
+                    "CreateToolhelp32Snapshot failed: error {}",
+                    ffi::GetLastError()
+                ));
+            }
+            let mut entry = ThreadEntry32 {
+                size: std::mem::size_of::<ThreadEntry32>() as u32,
+                usage: 0,
+                thread_id: 0,
+                owner_process_id: 0,
+                base_priority: 0,
+                delta_priority: 0,
+                flags: 0,
+            };
+            let mut resumed = 0usize;
+            let mut failure = None;
+            let mut more = ffi::Thread32First(snapshot, &mut entry) != 0;
+            while more {
+                if entry.owner_process_id == pid {
+                    let thread = ffi::OpenThread(THREAD_SUSPEND_RESUME, 0, entry.thread_id);
+                    if thread.is_null() {
+                        failure = Some(format!(
+                            "OpenThread({}) failed: error {}",
+                            entry.thread_id,
+                            ffi::GetLastError()
+                        ));
+                    } else {
+                        if ffi::ResumeThread(thread) == u32::MAX {
+                            failure = Some(format!(
+                                "ResumeThread({}) failed: error {}",
+                                entry.thread_id,
+                                ffi::GetLastError()
+                            ));
+                        } else {
+                            resumed += 1;
+                        }
+                        ffi::CloseHandle(thread);
+                    }
+                }
+                entry.size = std::mem::size_of::<ThreadEntry32>() as u32;
+                more = ffi::Thread32Next(snapshot, &mut entry) != 0;
+            }
+            ffi::CloseHandle(snapshot);
+            match (failure, resumed) {
+                (Some(why), _) => Err(why),
+                (None, 0) => Err(format!("no thread of process {pid} in the snapshot")),
+                (None, _) => Ok(()),
+            }
         }
     }
 
@@ -461,22 +569,6 @@ mod job {
     }
 
     const _: () = assert!(std::mem::size_of::<ExtendedLimits>() == 144);
-
-    pub fn is_running(pid: u32) -> bool {
-        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-        const STILL_ACTIVE: u32 = 259;
-        // SAFETY: host calls; the handle is checked and closed.
-        unsafe {
-            let process = ffi::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            if process.is_null() {
-                return false;
-            }
-            let mut code = 0u32;
-            let ok = ffi::GetExitCodeProcess(process, &mut code);
-            ffi::CloseHandle(process);
-            ok != 0 && code == STILL_ACTIVE
-        }
-    }
 }
 
 #[cfg(not(windows))]
@@ -487,5 +579,10 @@ mod job {
             Err("this host has no job objects".to_string())
         }
         pub fn terminate(&self) {}
+    }
+    /// No job objects here, so nothing to create suspended for.
+    pub fn create_suspended(_: &mut std::process::Command) {}
+    pub fn resume(_: &std::process::Child) -> Result<(), String> {
+        Ok(())
     }
 }
