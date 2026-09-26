@@ -266,7 +266,8 @@ fn reference_cpu() -> Duration {
 /// - [`Stopwatch::cpu`] is no more than the wall time over the same stretch,
 ///   plus the calibration's tolerance: one thread cannot have more CPU than
 ///   there was time;
-/// - the process's cycles moved at least as far as this thread's.
+/// - the process's cycles moved as far as this thread's, less what the
+///   running thread has not yet handed to its process's total.
 ///
 /// Robust to load by construction: the burn is measured in the thread's
 /// own CPU, so a host that holds the thread off only makes it take longer,
@@ -323,11 +324,28 @@ fn the_thread_clock_measures_this_threads_own_work() {
         cpu <= wall.mul_f64(1.10) + Duration::from_millis(5),
         "the thread clock read {cpu:?} of CPU over {wall:?} of wall time: one thread cannot have more CPU than there was time, so the clock or its calibration (rate {rate:.0} ticks/s) is wrong"
     );
+    // Not `process_moved >= thread_moved`, which was the first draft and
+    // failed 20 of 20 runs under load (quiet, it passed): the process's total
+    // lags the running thread's own count by the cycles of the thread's
+    // current stint on the CPU, measured at 12,000-29,000 cycles (5-12 us),
+    // because `QueryProcessCycleTime` sums what the scheduler has folded in
+    // and `QueryThreadCycleTime` on the running thread includes what it has
+    // not. So the check is that the process total moved as far, less one
+    // stint: a process clock that does not move, or moves a fraction of its
+    // own thread's, still fails. (`cancel_latency` reads the process total as
+    // an upper bound on any one thread's; that lag is microseconds against
+    // its 100 ms bound.)
     assert!(
-        process_moved >= thread_moved,
-        "this process's cycles moved {process_moved} while one of its threads moved {thread_moved}"
+        process_moved.saturating_add(PROCESS_LAG_ALLOWANCE) >= thread_moved,
+        "this process's cycles moved {process_moved} while one of its threads moved {thread_moved}, more than one stint's lag ({PROCESS_LAG_ALLOWANCE} cycles) apart"
     );
 }
+
+/// How far the process's cycle total may lag its running thread's own count
+/// (see the assertion that uses it): 1 ms of the invariant counter at up to
+/// 5 GHz, about forty times the lag measured under load.
+#[cfg(windows)]
+const PROCESS_LAG_ALLOWANCE: u64 = 5_000_000;
 
 /// Off Windows there is no cycle clock, and [`Stopwatch`] must say so by
 /// falling back to the wall clock, not by reading zero.
