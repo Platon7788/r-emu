@@ -26,8 +26,10 @@
 //!   stuck and whether the host is busy, and on a loaded host the second
 //!   one answered for the first: `api_census`'s 900 s deadline saw a live
 //!   sibling at 568 s of it on a loaded run. A child the host holds off
-//!   still gets some CPU, and a child that is stuck gets none and says
-//!   nothing.
+//!   still gets some CPU, and a child blocked on a wait gets none and says
+//!   nothing. A child hung in a **spin** burns CPU, which counts as
+//!   progress: only the backstop ends it, and the caller chooses the
+//!   backstop knowing that (GATEFLAKE-A fix round 2, N1).
 //! - **A heartbeat.** While a child runs longer than the heartbeat interval,
 //!   a line goes to this process's real stderr every interval, with the
 //!   child's last line — so a slow child and a stuck one look different in
@@ -161,7 +163,9 @@ pub fn run(command: Command, name: &str, timeout: Duration, heartbeat: Duration)
 /// processes in its job (user plus kernel, every process that is or was in
 /// it) nor its output (a whole line on either stream) moved. `backstop` is a
 /// wall-clock ceiling behind that, for a child whose progress never stops
-/// but never ends either; it is meant to be far above any run.
+/// but never ends either, which includes a child hung in a spin: its CPU
+/// time moves, so the stall window never fires and only the backstop does.
+/// It is meant to be far above any run.
 ///
 /// Where the child could not be put in a job, its own process's CPU time
 /// stands in for the job's; off Windows only its output counts. The outcome

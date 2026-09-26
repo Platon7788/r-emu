@@ -614,8 +614,12 @@ mod child_run;
 /// Progress is either of two things: the CPU time of everything in the
 /// child's kill-on-close job (the sibling and whatever it started, user plus
 /// kernel) moved, or a line of its output arrived. A busy host slows a
-/// sibling down but does not stop it: it still gets CPU. A hung sibling gets
-/// none and says nothing. So this asks the question the old 900 s wall-clock
+/// sibling down but does not stop it: it still gets CPU. A sibling hung on
+/// a wait (a deadlock, a pipe, a lock nobody releases) gets none and says
+/// nothing. A sibling hung in a *spin* (a guest loop with no instruction cap,
+/// a busy-wait on a condition that never comes) burns CPU, which is progress
+/// by this definition: only [`CHILD_BACKSTOP`] catches it. So this asks the
+/// question the old 900 s wall-clock
 /// deadline answered badly. That deadline also asked whether the host was
 /// busy, and on a loaded run (24 spinning threads on 16) the slowest sibling
 /// reached 568 s of it from 125 s quiet.
@@ -633,9 +637,21 @@ mod child_run;
 const CHILD_STALL: std::time::Duration = std::time::Duration::from_secs(420);
 
 /// The wall-clock ceiling behind [`CHILD_STALL`]: for a sibling whose
-/// progress never stops but never ends either (a loop that prints).
-/// **Four hours**, a backstop only: the whole strict suite took 94 minutes
-/// under the loaded run above, and the slowest sibling 568 s.
+/// progress never stops but never ends either, a loop that prints or a hang
+/// that spins (GATEFLAKE-A fix round 2, N1). Those are the one kind of hang
+/// that now holds the gate until this fires, where the old 900 s deadline
+/// named it in 15 minutes.
+///
+/// **Four hours, chosen over one** (the re-review's alternative). The whole
+/// strict suite took 94 minutes on the loaded run above and its slowest
+/// sibling 568 s, so one hour is only about six times that sibling, and a
+/// host twice as loaded as that run (two lanes' gates at once, or the thirty
+/// foreign `rustc` of the case-2 incident) could bring a live sibling to
+/// it. The trade is written down: a spinning hang costs up to four hours of
+/// gate before it is named, and in exchange no load this host has seen can
+/// reach the backstop with a sibling that was only slow. A verdict that
+/// load can move is the defect this task exists to remove; a slow report of
+/// a real hang is not.
 const CHILD_BACKSTOP: std::time::Duration = std::time::Duration::from_secs(4 * 3600);
 
 /// What a child needs above one writer's worst case: its slowest measured
