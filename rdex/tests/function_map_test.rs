@@ -2,6 +2,9 @@
 
 mod pe_fixture;
 
+/// The calling thread's CPU clock (task GATEFLAKE-A).
+mod thread_clock;
+
 use pe_fixture::*;
 use rdex::pe_symbolizer::PeSymbolizer;
 use rdex::process_trait::VmMemory;
@@ -706,23 +709,32 @@ fn resolving_the_starts_is_n_log_n_in_the_fragments_and_the_starts() {
     // is also a floor — a search replaced by an uncounted scan drops it
     // below n·log2(n)/2 — and the clock is the second instrument: a ratio
     // of two builds in this one process (the host's speed divides out).
+    //
+    // The clock is this thread's cycle clock, not the wall clock (task
+    // GATEFLAKE-A). The host's *speed* divided out of a wall-clock ratio;
+    // its *descheduling* did not: one preemption of a 10 ms build on a busy
+    // host is a scheduler quantum, and three of them in the large builds
+    // came near the factor below. Blind spot, stated: `FunctionMap::of`
+    // runs the RTTI scan, which fans out over rayon under `parallel`, and
+    // a worker's cycles are not this thread's. That reads low, never high;
+    // the counted ratio above it is the instrument that does not care.
     let (small, large) = (4096u32, 32768u32);
     let timed = |n: u32| {
-        let mut best = std::time::Duration::MAX;
+        let mut best = u64::MAX;
         let mut work = 0;
         for _ in 0..3 {
-            let started = std::time::Instant::now();
+            let clock = thread_clock::Stopwatch::start();
             work = work_at(n);
-            best = best.min(started.elapsed());
+            best = best.min(clock.cycles());
         }
         (work, best)
     };
     let ((w_small, t_small), (w_large, t_large)) = (timed(small), timed(large));
     let bound = |n: u32| 16 * u64::from(n) * u64::from(n.ilog2() + 1);
     let floor = |n: u32| u64::from(n) * u64::from(n.ilog2()) / 2;
-    let clock = t_large.as_secs_f64() / t_small.as_secs_f64().max(1e-6);
+    let clock = t_large as f64 / t_small.max(1) as f64;
     eprintln!(
-        "build work: {w_small} at n = {small} ({t_small:?}), {w_large} at n = {large} ({t_large:?}); count ratio {:.2}, clock ratio {clock:.2}",
+        "build work: {w_small} at n = {small} ({t_small} cycles), {w_large} at n = {large} ({t_large} cycles); count ratio {:.2}, clock ratio {clock:.2}",
         w_large as f64 / w_small.max(1) as f64
     );
     assert!(
@@ -742,7 +754,7 @@ fn resolving_the_starts_is_n_log_n_in_the_fragments_and_the_starts() {
     );
     assert!(
         clock < 32.0,
-        "8× the fragments and starts took {clock:.1}× the time ({t_small:?} → {t_large:?}) in this one process; n log n is about 9–10×, quadratic 64×"
+        "8× the fragments and starts took {clock:.1}× this thread's cycles ({t_small} → {t_large}); n log n is about 9–10×, quadratic 64×"
     );
 }
 

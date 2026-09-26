@@ -512,17 +512,13 @@ fn a_stale_lock_is_taken_and_a_live_one_is_waited_on() {
     file.set_modified(SystemTime::now() - Duration::from_secs(3600))
         .expect("set an old mtime");
     drop(file);
-    let started = Instant::now();
-    let lock = cxx_fixture::ProcessLock::acquire_with(
-        &stale,
-        Duration::from_secs(60),
-        Duration::from_secs(5),
-    );
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "a stale lock must be taken without waiting; took {:?}",
-        started.elapsed()
-    );
+    // "Without waiting" is asked of the lock, not of the clock (task
+    // GATEFLAKE-A): with `give_up` zero, the first pass through the wait
+    // branch panics, so a lock that waited even once fails here however
+    // quick the host is, and one that did not passes however slow. It was
+    // "took under 2 s" on the wall clock, which a busy host could fail.
+    let lock =
+        cxx_fixture::ProcessLock::acquire_with(&stale, Duration::from_secs(60), Duration::ZERO);
     assert!(
         std::fs::read_dir(&dir)
             .expect("dir")
@@ -539,6 +535,11 @@ fn a_stale_lock_is_taken_and_a_live_one_is_waited_on() {
     // taking it.
     let live = dir.join("live.lock");
     std::fs::File::create(&live).expect("live lock");
+    // Started before the holder, not after it (task GATEFLAKE-A): the
+    // holder's 400 ms begin after this instant, so the wait below is at
+    // least that long whatever the host does. Taken after the spawn, a
+    // thread held off between the two read less than 350 ms and failed.
+    let started = Instant::now();
     let holder = {
         let live = live.clone();
         std::thread::spawn(move || {
@@ -546,7 +547,6 @@ fn a_stale_lock_is_taken_and_a_live_one_is_waited_on() {
             std::fs::remove_file(&live).expect("the holder releases");
         })
     };
-    let started = Instant::now();
     let lock = cxx_fixture::ProcessLock::acquire_with(
         &live,
         Duration::from_secs(60),

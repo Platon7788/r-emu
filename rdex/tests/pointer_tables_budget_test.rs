@@ -13,12 +13,15 @@
 //!   written: before the fix every site walked the whole function for its
 //!   writers (1,000 sites 0.9 s, 8,000 sites 55 s in the review). Now each
 //!   function is decoded once and indexed, and the time per site does not
-//!   grow with the function. A wall-clock guard holds it.
+//!   grow with the function. A guard on the calling thread's CPU clock holds it.
 //!
 //! The tests in this binary share the counting allocator, so they take one
 //! lock and run one at a time.
 
 mod pe_fixture;
+
+/// The calling thread's CPU clock (task GATEFLAKE-A).
+mod thread_clock;
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::Mutex;
@@ -326,42 +329,51 @@ fn unwritten_base(sites: usize) -> Vec<u8> {
         .build()
 }
 
-/// The wall clock for 8,000 sites in one function (debug build). Measured
-/// 2026-09-22: 5.5 ms for 1,000 sites, 32 ms for 8,000; the guard is set
-/// well above it, for a loaded host, and far below the 55 s the review
-/// measured before the fix.
+/// The guard on 8,000 sites in one function (debug build). Measured
+/// 2026-09-22 on the wall clock: 5.5 ms for 1,000 sites, 32 ms for 8,000;
+/// the guard is far below the 55 s the review measured before the fix.
+///
+/// Judged on the calling thread's CPU time since task GATEFLAKE-A: the scan
+/// runs on that thread (no rayon in `pointer_tables`), so the CPU clock
+/// holds all of its work and none of a busy host's descheduling, which the
+/// wall clock counted against the code.
 const EIGHT_THOUSAND_SITES_GUARD: Duration = Duration::from_secs(2);
 
 #[test]
 fn the_work_per_site_does_not_grow_with_the_function() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let mut times = Vec::new();
+    let mut cpu = Vec::new();
+    let mut cycles = Vec::new();
     for sites in [1_000usize, 8_000] {
         let file = unwritten_base(sites);
         let image = PeImage::load(&file).unwrap();
-        let started = Instant::now();
+        let clock = thread_clock::Stopwatch::start();
         let (_, diagnostics) =
             pointer_tables::pointer_tables_with_diagnostics(&image, None, &[]).unwrap();
-        let elapsed = started.elapsed();
-        eprintln!("{sites} sites: {elapsed:?}");
+        let (on_cpu, spent, wall) = (clock.cpu(), clock.cycles(), clock.wall());
+        eprintln!("{sites} sites: {on_cpu:?} on this thread's CPU, {spent} cycles, {wall:?} wall");
         assert!(
             !diagnostics.by_code("PE0064").is_empty(),
             "the scan ran to its summary"
         );
-        times.push(elapsed);
+        cpu.push(on_cpu);
+        cycles.push(spent);
     }
     assert!(
-        times[1] < EIGHT_THOUSAND_SITES_GUARD,
-        "8,000 sites took {:?}, above the guard {EIGHT_THOUSAND_SITES_GUARD:?}",
-        times[1]
+        cpu[1] < EIGHT_THOUSAND_SITES_GUARD,
+        "8,000 sites took {:?} of this thread's CPU, above the guard {EIGHT_THOUSAND_SITES_GUARD:?}",
+        cpu[1]
     );
-    // Eight times the sites: linear work is about eight times the time,
-    // quadratic sixty-four. Sixteen leaves room for a noisy host.
+    // Eight times the sites: linear work is about eight times the cycles,
+    // quadratic sixty-four. On the thread's cycle clock rather than the wall
+    // clock (task GATEFLAKE-A), which does not count the time the host held
+    // the thread off, so the 200 ms that stood beside the factor for a noisy
+    // host is gone: a busy host no longer enters the reading at all.
     assert!(
-        times[1] < times[0] * 16 + Duration::from_millis(200),
-        "1,000 sites {:?}, 8,000 sites {:?}: the time grew faster than the sites",
-        times[0],
-        times[1]
+        cycles[1] < cycles[0].saturating_mul(16),
+        "1,000 sites {} cycles, 8,000 sites {} cycles of this thread: the work grew faster than the sites",
+        cycles[0],
+        cycles[1]
     );
 }
 

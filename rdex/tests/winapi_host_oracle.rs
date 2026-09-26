@@ -8518,8 +8518,13 @@ mod oracle {
             "a guest that sleeps five seconds and then reads the tick count must see five \
              seconds of them"
         );
+        // Under the five seconds the guest asked for, not under one (task
+        // GATEFLAKE-A): a host sleep of what the guest asked takes at least
+        // that, whatever the host's load, so this bound catches it exactly,
+        // and a call that did not sleep cannot reach it short of a hang. At
+        // one second a busy host could fail a call that never slept.
         assert!(
-            elapsed < std::time::Duration::from_secs(1),
+            elapsed < std::time::Duration::from_secs(5),
             "and the analysis run must not actually have waited five seconds — it waited {:?}. \
              Sleeping the host thread is the version of this that looks right and burns an \
              afternoon on a target that polls",

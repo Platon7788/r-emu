@@ -24,6 +24,9 @@
 
 mod dump_fixture;
 
+/// The calling thread's CPU clock (task GATEFLAKE-A).
+mod thread_clock;
+
 /// The strict-mode variable this oracle reads (through
 /// `dump_fixture::skip_unless_windows_x64`).
 const STRICT: &str = "RDEX_REQUIRE_APISET_ORACLE";
@@ -377,18 +380,22 @@ mod host {
             .sum::<usize>();
 
         const RUNS: u32 = 20;
-        let start = std::time::Instant::now();
+        // Judged on this thread's CPU time, not the wall clock (task
+        // GATEFLAKE-A): the read runs on this thread alone, and a ceiling
+        // on the wall clock also asks whether a busy host let it run.
+        let start = crate::thread_clock::Stopwatch::start();
         for _ in 0..RUNS {
             let parsed = ApiSetMap::from_schema_file(&file).expect("the schema reads");
             std::hint::black_box(&parsed);
         }
-        let per_read = start.elapsed() / RUNS;
+        let per_read = start.cpu() / RUNS;
+        let per_read_wall = start.wall() / RUNS;
         eprintln!(
-            "apiset oracle (fix round 3): the whole schema — {entries} entries, {units} hashed UTF-16 units — reads with every invariant checked in {per_read:?} per read, averaged over {RUNS} reads. `check_entries` is one pass over those units on top of the parse, on both construction doors."
+            "apiset oracle (fix round 3): the whole schema — {entries} entries, {units} hashed UTF-16 units — reads with every invariant checked in {per_read:?} of this thread's CPU per read ({per_read_wall:?} wall), averaged over {RUNS} reads. `check_entries` is one pass over those units on top of the parse, on both construction doors."
         );
         assert!(
             per_read < std::time::Duration::from_millis(250),
-            "reading the schema took {per_read:?}, which is far above the measured cost — an accidental quadratic in check_entries or check_hash_table would look like this"
+            "reading the schema took {per_read:?} of this thread's CPU, which is far above the measured cost — an accidental quadratic in check_entries or check_hash_table would look like this"
         );
     }
 
