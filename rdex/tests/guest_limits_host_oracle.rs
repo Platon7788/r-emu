@@ -1132,11 +1132,18 @@ mod o_v {
                                 // the ending (task GATEFLAKE-B, measured;
                                 // see `DoubleEnding`). `double-alloc` is
                                 // the one shape that allocates, once, to
-                                // stand for a guest that does.
+                                // stand for a guest that does. That is not
+                                // a comment's promise: the allocator's
+                                // window (`counting::open_window`) counts
+                                // every call it sees from here to B's
+                                // return, the child reports the count, and
+                                // the parent requires the shape's number
+                                // (fix round 1, I1).
                                 println!(
                                     "O-V double stage=first remove={}",
                                     SELF_REMOVE.load(Ordering::SeqCst)
                                 );
+                                crate::counting::open_window();
                                 SELF_REMOVE_AGAIN.store(
                                     RemoveVectoredExceptionHandler(
                                         HANDLE_SB.load(Ordering::SeqCst) as *mut c_void,
@@ -1173,6 +1180,11 @@ mod o_v {
                     *byte = slot.load(Ordering::SeqCst);
                 }
                 say(&[b"O-V double stage=b-returns log=", &bytes[..len]], None);
+                // The window closes after the line above, so that line's
+                // path is inside it; the one line below, which reports the
+                // window, takes the same path a third time outside it.
+                let ops = crate::counting::close_window();
+                say(&[b"O-V double stage=window heap_ops="], Some(ops as u32));
             }
             CONTINUE_SEARCH
         }
@@ -1437,6 +1449,15 @@ enum DoubleEnding {
     Survived,
 }
 
+/// How many allocator calls the `double` shape's window sees: none. The
+/// child counts them (`counting::open_window`) and the parent requires
+/// this number, so the pinned ending rests on a measurement.
+const DOUBLE_WINDOW_HEAP_OPS: usize = 0;
+
+/// How many the `double-alloc` shape's window sees: exactly its one
+/// four-byte allocation.
+const DOUBLE_ALLOC_WINDOW_HEAP_OPS: usize = 1;
+
 impl DoubleEnding {
     /// Every ending, for the reach check.
     const ALL: [Self; 2] = [Self::FailFast, Self::Survived];
@@ -1444,9 +1465,14 @@ impl DoubleEnding {
     /// Which ending a host child's stdout and exit code are; `Err` names
     /// what is outside the set, or an invariant every run holds broken
     /// (the two removals answer 1, the nested dispatch skips B, the log
-    /// when B returns is [`O_V_RECORDED_DOUBLE`]).
+    /// when B returns is [`O_V_RECORDED_DOUBLE`]), or a window whose
+    /// allocator calls are not `window_heap_ops`, the shape's number
+    /// ([`DOUBLE_WINDOW_HEAP_OPS`], [`DOUBLE_ALLOC_WINDOW_HEAP_OPS`]): a
+    /// child whose window saw more than its shape's allocations did not
+    /// run the shape, and its ending is a lottery this classifier must not
+    /// score as the pinned one (fix round 1, I1).
     #[cfg(all(windows, target_arch = "x86_64"))]
-    fn of_host(out: &str, code: Option<i32>) -> Result<Self, String> {
+    fn of_host(out: &str, code: Option<i32>, window_heap_ops: usize) -> Result<Self, String> {
         let first = probe::number(out, "O-V double stage=first", "remove");
         let second = probe::number(out, "O-V double stage=second", "remove");
         if (first, second) != (1, 1) {
@@ -1456,6 +1482,12 @@ impl DoubleEnding {
         }
         if out.contains("stage=nested-b") {
             return Err("the nested dispatch called B after its second removal".to_string());
+        }
+        let ops = probe::number(out, "O-V double stage=window", "heap_ops") as usize;
+        if ops != window_heap_ops {
+            return Err(format!(
+                "the child's allocator saw {ops} call(s) between the second removal and B's return, not the {window_heap_ops} this shape makes: something in the handler's path touched the heap, and the ending is a lottery, not the shape's"
+            ));
         }
         let at_return = probe::field(out, "O-V double stage=b-returns", "log");
         if at_return != O_V_RECORDED_DOUBLE {
@@ -1562,45 +1594,75 @@ fn the_emulator_answers_the_double_removal_with_one_of_the_hosts_endings() {
 #[test]
 #[cfg(all(windows, target_arch = "x86_64"))]
 fn a_host_ending_outside_the_set_is_refused_by_name() {
-    const FAIL_FAST: &str = "O-V double stage=first remove=1\nO-V double stage=second remove=1\nO-V double stage=raised\nO-V double stage=b-returns log=ABac\n";
-    const SURVIVED: &str = "O-V double stage=first remove=1\nO-V double stage=second remove=1\nO-V double stage=raised\nO-V double stage=b-returns log=ABac\nO-V double log=ABacCF remove_self=1 remove_again=1\n";
+    const FAIL_FAST: &str = "O-V double stage=first remove=1\nO-V double stage=second remove=1\nO-V double stage=raised\nO-V double stage=b-returns log=ABac\nO-V double stage=window heap_ops=0\n";
+    const SURVIVED: &str = "O-V double stage=first remove=1\nO-V double stage=second remove=1\nO-V double stage=raised\nO-V double stage=b-returns log=ABac\nO-V double stage=window heap_ops=1\nO-V double log=ABacCF remove_self=1 remove_again=1\n";
     let fail_fast = STATUS_STACK_BUFFER_OVERRUN as i32;
     assert_eq!(
-        DoubleEnding::of_host(FAIL_FAST, Some(fail_fast)),
+        DoubleEnding::of_host(FAIL_FAST, Some(fail_fast), DOUBLE_WINDOW_HEAP_OPS),
         Ok(DoubleEnding::FailFast)
     );
     assert_eq!(
-        DoubleEnding::of_host(SURVIVED, Some(0)),
+        DoubleEnding::of_host(SURVIVED, Some(0), DOUBLE_ALLOC_WINDOW_HEAP_OPS),
         Ok(DoubleEnding::Survived)
     );
-    for (out, code, names) in [
+    for (out, code, ops, names) in [
         (
             FAIL_FAST,
             Some(0xC000_0005u32 as i32),
+            DOUBLE_WINDOW_HEAP_OPS,
             "exit Some(c0000005)",
         ),
-        (FAIL_FAST, Some(0), "exit Some(0) with the final log None"),
+        (
+            FAIL_FAST,
+            Some(0),
+            DOUBLE_WINDOW_HEAP_OPS,
+            "exit Some(0) with the final log None",
+        ),
         (
             SURVIVED,
             Some(fail_fast),
+            DOUBLE_ALLOC_WINDOW_HEAP_OPS,
             "exit Some(c0000409) with the final log Some(\"ABacCF\")",
         ),
-        (FAIL_FAST, None, "exit None"),
+        (FAIL_FAST, None, DOUBLE_WINDOW_HEAP_OPS, "exit None"),
         (
-            "O-V double stage=first remove=1\nO-V double stage=second remove=1\nO-V double stage=nested-b\nO-V double stage=raised\nO-V double stage=b-returns log=ABacb\n",
+            "O-V double stage=first remove=1\nO-V double stage=second remove=1\nO-V double stage=nested-b\nO-V double stage=raised\nO-V double stage=b-returns log=ABacb\nO-V double stage=window heap_ops=0\n",
             Some(fail_fast),
+            DOUBLE_WINDOW_HEAP_OPS,
             "called B after its second removal",
         ),
         (
-            "O-V double stage=first remove=1\nO-V double stage=second remove=0\nO-V double stage=raised\nO-V double stage=b-returns log=ABac\n",
+            "O-V double stage=first remove=1\nO-V double stage=second remove=0\nO-V double stage=raised\nO-V double stage=b-returns log=ABac\nO-V double stage=window heap_ops=0\n",
             Some(fail_fast),
+            DOUBLE_WINDOW_HEAP_OPS,
             "answered 1 and 0",
         ),
+        // The window (fix round 1, I1): a `double` child whose handler
+        // touched the heap, and a `double-alloc` child that allocated
+        // nothing or twice, are not their shapes, whatever the ending.
+        (
+            SURVIVED,
+            Some(0),
+            DOUBLE_WINDOW_HEAP_OPS,
+            "allocator saw 1 call(s) between the second removal and B's return, not the 0 this shape makes",
+        ),
+        (
+            FAIL_FAST,
+            Some(fail_fast),
+            DOUBLE_ALLOC_WINDOW_HEAP_OPS,
+            "allocator saw 0 call(s) between the second removal and B's return, not the 1 this shape makes",
+        ),
+        (
+            "O-V double stage=first remove=1\nO-V double stage=second remove=1\nO-V double stage=raised\nO-V double stage=b-returns log=ABac\nO-V double stage=window heap_ops=2\n",
+            Some(fail_fast),
+            DOUBLE_ALLOC_WINDOW_HEAP_OPS,
+            "allocator saw 2 call(s)",
+        ),
     ] {
-        let refused = DoubleEnding::of_host(out, code).expect_err("outside the set");
+        let refused = DoubleEnding::of_host(out, code, ops).expect_err("outside the set");
         assert!(
             refused.contains(names),
-            "the refusal of exit {code:x?} must say `{names}`: {refused}"
+            "the refusal of exit {code:x?} with {ops} expected heap call(s) must say `{names}`: {refused}"
         );
     }
 }
@@ -1707,7 +1769,7 @@ fn o_v_a_handler_removed_twice_during_its_own_call_ends_the_process_as_on_the_ho
             std::time::Duration::from_secs(60),
             O_V_DOUBLE_CPU_CEILING,
         );
-        let ending = DoubleEnding::of_host(&out, code);
+        let ending = DoubleEnding::of_host(&out, code, DOUBLE_WINDOW_HEAP_OPS);
         eprintln!(
             "O-V double: host child ended {ending:?} (exit {code:x?}); the emulator answers {answer:?} (log {log}, {})",
             match &ended {
@@ -1765,7 +1827,8 @@ fn the_host_lottery_after_a_double_removal_with_an_allocation_reaches_each_named
                 std::time::Duration::from_secs(60),
                 O_V_DOUBLE_CPU_CEILING,
             );
-            let ending = DoubleEnding::of_host(&out, code).unwrap_or_else(|why| {
+            let ending = DoubleEnding::of_host(&out, code, DOUBLE_ALLOC_WINDOW_HEAP_OPS)
+                .unwrap_or_else(|why| {
                 panic!(
                     "host child {run} of {O_V_DOUBLE_RUNS}: an ending outside {:?}: {why}\n{out}",
                     DoubleEnding::ALL
@@ -2485,6 +2548,7 @@ fn o_e_the_etw_registration_limit_is_the_hosts() {
 mod counting {
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::Cell;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     pub struct Counting;
 
@@ -2494,6 +2558,9 @@ mod counting {
 
     fn add(delta: isize) {
         let _ = LIVE.try_with(|live| live.set(live.get() + delta));
+        if WINDOW_OPEN.load(Ordering::Relaxed) {
+            WINDOW_OPS.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Bytes allocated and not freed by this thread so far.
@@ -2501,9 +2568,30 @@ mod counting {
         LIVE.with(Cell::get)
     }
 
-    // SAFETY: every call is forwarded to `System` unchanged; the counter
-    // only observes the sizes, in a const-initialised thread local that
-    // allocates nothing itself.
+    /// The **window** (task GATEFLAKE-B fix round 1): while it is open,
+    /// every call into this allocator from any thread — an allocation, a
+    /// zeroed one, a reallocation, a free — is counted, process-wide. The
+    /// double-removal probe opens it before the second removal and closes
+    /// it as B returns, and reports the count, so the claim that nothing
+    /// touched the heap in that window is measured, not commented.
+    static WINDOW_OPEN: AtomicBool = AtomicBool::new(false);
+    static WINDOW_OPS: AtomicUsize = AtomicUsize::new(0);
+
+    /// Open the window: counting starts from zero.
+    pub fn open_window() {
+        WINDOW_OPS.store(0, Ordering::SeqCst);
+        WINDOW_OPEN.store(true, Ordering::SeqCst);
+    }
+
+    /// Close the window; how many allocator calls it saw.
+    pub fn close_window() -> usize {
+        WINDOW_OPEN.store(false, Ordering::SeqCst);
+        WINDOW_OPS.load(Ordering::SeqCst)
+    }
+
+    // SAFETY: every call is forwarded to `System` unchanged; the counters
+    // only observe the calls and sizes, in a const-initialised thread local
+    // and two atomics that allocate nothing themselves.
     unsafe impl GlobalAlloc for Counting {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
             // SAFETY: forwarded as received.
