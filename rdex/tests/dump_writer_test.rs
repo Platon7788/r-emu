@@ -227,18 +227,16 @@ mod host {
         }
         let directory = dump_fixture::dump_directory("rdex-dump-writer-test-");
         let path = directory.join(format!("stalled-{}.dmp", std::process::id()));
-        let started = std::time::Instant::now();
-        let outcome = dump_fixture::write_dump_stalled(
+        let (outcome, helper) = dump_fixture::write_dump_stalled(
             &path,
             STALL_WATCHDOG,
             STALL,
             Duration::from_secs(120),
         );
-        let took = started.elapsed();
         let _ = std::fs::remove_file(&path);
         let message = match outcome {
             Ok(()) => panic!(
-                "a helper told to stall {STALL:?} inside MiniDumpWriteDump with a {STALL_WATCHDOG:?} watchdog finished the dump after {took:?}: the watchdog did not fire"
+                "a helper told to stall {STALL:?} inside MiniDumpWriteDump with a {STALL_WATCHDOG:?} watchdog finished the dump after {helper:?}: the watchdog did not fire"
             ),
             Err(message) => message,
         };
@@ -247,11 +245,21 @@ mod host {
                 && message.contains("MiniDumpWriteDump did not return within 5 s"),
             "the failure must name the helper's watchdog: {message}"
         );
+        // The helper's own time, from its spawn, not the time around the
+        // call (task GATEFLAKE-A fix round 1, I1): that also held the wait
+        // for the writer locks, which another test of this binary or another
+        // lane's dump oracle can hold for as long as its write takes, and a
+        // busy machine turned a watchdog that fired on time red. The bound
+        // is structural rather than a fraction: a helper that sat out its
+        // stall ran at least `STALL`, so one that ended before `STALL` was
+        // ended by something else, and the message above says it was the
+        // watchdog.
+        let helper = helper.expect("the helper was started, since it reported its watchdog");
         assert!(
-            took < STALL / 2,
-            "the watchdog ended the helper only after {took:?}, near the {STALL:?} stall itself"
+            helper < STALL,
+            "the helper ran {helper:?}, the whole {STALL:?} stall: the watchdog did not end it early"
         );
-        eprintln!("dump writer test: stalled helper ended after {took:.1?}: {message}");
+        eprintln!("dump writer test: stalled helper ended after {helper:.1?}: {message}");
     }
 
     // =======================================================================

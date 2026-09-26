@@ -840,18 +840,27 @@ mod dumps {
     /// `MiniDumpWriteDump` (in its first memory callback, with this process
     /// suspended) and to end itself after `watchdog` rather than after
     /// [`writer_mutex::HELPER_WATCHDOG`]; this process waits at most
-    /// `parent_deadline`. Returns the failure instead of panicking.
+    /// `parent_deadline`. Returns the failure instead of panicking, and how
+    /// long **the helper** ran, from its spawn to its end (`None` if it never
+    /// started).
     ///
     /// Exists for one test: that a writer stalled inside the write is ended
     /// by the helper's watchdog, by name, even though every deadline this
     /// process keeps is suspended with it (fix round 1, #1).
+    ///
+    /// The helper's own time is returned rather than left for the caller to
+    /// take around this call (task GATEFLAKE-A fix round 1, I1): around the
+    /// call, the time includes the wait for the writer locks, which another
+    /// test of this binary or another lane's dump oracle can hold for as long
+    /// as its own write takes. That wait says how busy the machine's dump
+    /// writers are, not whether the watchdog fired.
     #[allow(dead_code)]
     pub fn write_dump_stalled(
         path: &Path,
         watchdog: std::time::Duration,
         stall: std::time::Duration,
         parent_deadline: std::time::Duration,
-    ) -> Result<(), String> {
+    ) -> (Result<(), String>, Option<std::time::Duration>) {
         let text = format!(
             "pid={}\npath={}\ntype=0\nwatchdog_ms={}\nstall_ms={}\n",
             std::process::id(),
@@ -859,9 +868,8 @@ mod dumps {
             watchdog.as_millis(),
             stall.as_millis()
         );
-        run_helper_process(path, &text, parent_deadline)?;
-        check_written(path);
-        Ok(())
+        let (result, helper) = run_helper_process_timed(path, &text, parent_deadline);
+        (result.map(|()| check_written(path)), helper)
     }
 
     /// A dump of **the helper itself**, written by the helper, to `path`, at
@@ -910,6 +918,28 @@ mod dumps {
         request_text: &str,
         deadline: std::time::Duration,
     ) -> Result<(), String> {
+        run_helper_process_timed(path, request_text, deadline).0
+    }
+
+    /// [`run_helper_process`], also returning how long the helper ran, from
+    /// its spawn (after the writer locks are taken) to its end; `None` if it
+    /// was never started.
+    fn run_helper_process_timed(
+        path: &Path,
+        request_text: &str,
+        deadline: std::time::Duration,
+    ) -> (Result<(), String>, Option<std::time::Duration>) {
+        let mut helper = None;
+        let result = run_helper_process_inner(path, request_text, deadline, &mut helper);
+        (result, helper)
+    }
+
+    fn run_helper_process_inner(
+        path: &Path,
+        request_text: &str,
+        deadline: std::time::Duration,
+        helper_time: &mut Option<std::time::Duration>,
+    ) -> Result<(), String> {
         let _locks = take_writer_locks(path);
 
         let request = sidecar(path, "request");
@@ -952,6 +982,7 @@ mod dumps {
             }
         };
         let elapsed = started.elapsed();
+        *helper_time = Some(elapsed);
         let output = std::fs::read_to_string(&log).unwrap_or_default();
         let _ = std::fs::remove_file(&request);
         let _ = std::fs::remove_file(&log);
