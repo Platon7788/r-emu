@@ -604,7 +604,8 @@ const CENSUS_CHILD_ENV: &str = "RDEX_API_CENSUS_CHILD";
 /// stops meaning anything quietly.
 const REQUIRE_API_CENSUS: &str = "RDEX_REQUIRE_API_CENSUS";
 
-/// Running a child with a deadline — shared with `dump_writer_test.rs`.
+/// Running a child with a deadline, or until it stops making progress —
+/// shared with `dump_writer_test.rs` and the host oracles.
 mod child_run;
 
 /// How long a re-run sibling may go **without progress** before it is
@@ -1973,9 +1974,10 @@ fn lock_released(path: &Path) -> bool {
 /// The census's runner, [`child_run::run`], on a child built to overrun: this
 /// binary again, as a "sleeper" that starts a grandchild (this binary once
 /// more, sleeping too), waits until the grandchild holds its lock, prints both
-/// pids and a line to be quoted, and sleeps for [`OUTLIVES`]. At [`DEADLINE`]
-/// the runner must kill it and come back with a failure that names the child,
-/// says how long it had and quotes its last line. Both the child and the
+/// pids and a line to be quoted, and sleeps for [`OUTLIVES`]. After
+/// [`DEADLINE`] with no progress (no CPU in its job, no output), the runner
+/// the census uses must kill it and come back with a failure that names the
+/// child, says it made no progress and quotes its last line. Both the child and the
 /// grandchild must then be gone, which is read from their lock files rather
 /// than from their pids.
 #[test]
