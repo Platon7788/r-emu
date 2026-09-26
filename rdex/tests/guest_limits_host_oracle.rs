@@ -9,8 +9,12 @@
 //! break every other test in the binary, and one that goes wrong inside a
 //! vectored handler can take the process down. So each probe re-executes
 //! this test binary with [`PROBE_ENV`] set and `--exact <test>`, under
-//! `child_run`'s deadline and kill-on-close job, and reads what the child
-//! printed. At most one child runs at a time ([`ONE_CHILD_AT_A_TIME`]): the
+//! `child_run`'s stall window (no CPU in the child's job and no output for
+//! that long) and kill-on-close job, and reads what the child printed. A
+//! probe that hangs in a loop that keeps spinning (an exception that
+//! re-raises for ever) is bounded only by `child_run::DEFAULT_BACKSTOP`,
+//! four hours, because its CPU keeps moving; sizing a shorter backstop for
+//! these probes is left to task GATEFLAKE-B, which owns this file. At most one child runs at a time ([`ONE_CHILD_AT_A_TIME`]): the
 //! handle probe holds about 16.7 million kernel objects while it runs.
 //!
 //! Under the API census (`api_census.rs` re-runs every sibling binary) the
@@ -118,7 +122,8 @@ mod probe {
     }
 
     /// Run `test` (its full path in this binary) again in a child as
-    /// `role`, killed after `timeout`; the child's stdout. A child that
+    /// `role`, killed once it has made no progress for `timeout` (a stall
+    /// window, not a deadline; see the module doc); the child's stdout. A child that
     /// fails, times out or cannot start is a failure naming it.
     pub fn run(test: &str, role: &str, timeout: Duration) -> String {
         let _one = ONE_CHILD_AT_A_TIME

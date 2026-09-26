@@ -595,6 +595,10 @@ mod census;
 // the module's own header for why it is a `#[path]` include and not a crate.
 #[path = "../census_record/mod.rs"]
 mod census_record;
+/// Whether a re-run hand-written sibling passed, and why not: one copy
+/// shared with `rdex`'s `api_census.rs` (follow-up review F3).
+#[path = "../census_sibling/mod.rs"]
+mod census_sibling;
 mod clmul;
 mod counters32;
 mod decode;

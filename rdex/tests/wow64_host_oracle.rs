@@ -679,11 +679,15 @@ mod oracle {
         };
 
         // The 32-bit view, written by the probe's own (SysWOW64) dbghelp.
-        // With a deadline (G1 fix round 1, M8): the probe takes the
+        // With a stall window (G1 fix round 1, M8; a window on progress
+        // since the GATEFLAKE-A gate follow-up): the probe takes the
         // machine-wide dump-writer mutex, which may wait up to its own
-        // `TIMEOUT` and fail by name, and then writes; past that plus
-        // `HELPER_TIMEOUT` for the write, it is killed and named rather than
-        // waited for.
+        // `TIMEOUT`, saying so every 30 s, and fail by name, and then
+        // writes. After `WRITER_WORST_CASE` with no CPU in its job and no
+        // output it is killed and named rather than waited for. A probe that
+        // hangs while still spinning is bounded only by
+        // `child_run::DEFAULT_BACKSTOP` (four hours): a 32-bit dump writer
+        // has no loop of its own to spin in, so the default is left.
         let mut writer = Command::new(&probe);
         writer
             .arg("--dump")

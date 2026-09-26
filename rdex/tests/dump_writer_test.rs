@@ -104,6 +104,36 @@ mod host {
     /// owned by one of these threads most of the time.
     const STRESS_DLLS: [&str; 4] = ["winhttp.dll", "wininet.dll", "dnsapi.dll", "netapi32.dll"];
 
+    /// The loader-stress child's stall window: how long it may go with no
+    /// CPU in its job and no output before it is killed as hung.
+    ///
+    /// **Above the helper's own timeout** (follow-up review F4). A helper
+    /// that stalls inside the write leaves the child suspended and itself
+    /// blocked, so neither shows progress; the helper's watchdog names that
+    /// stall at [`writer_mutex::HELPER_WATCHDOG`] (270 s) and the child's
+    /// [`writer_mutex::HELPER_TIMEOUT`] (300 s) backs it. The window sits a
+    /// margin above both, so that named failure arrives first and this test
+    /// quotes it rather than a bare "no progress". The `const` assertion
+    /// below holds the relation, as `api_census.rs` holds its own.
+    const LOADER_STRESS_STALL: Duration =
+        Duration::from_secs(writer_mutex::HELPER_TIMEOUT.as_secs() + 120);
+
+    const _: () = assert!(
+        LOADER_STRESS_STALL.as_secs() >= writer_mutex::HELPER_TIMEOUT.as_secs() + 60
+            && LOADER_STRESS_STALL.as_secs() >= writer_mutex::HELPER_WATCHDOG.as_secs() + 60,
+        "the loader-stress child's stall window must sit a margin above the dump helper's watchdog and timeout, or a stalled helper is reported as a silent child instead of by its own name"
+    );
+
+    /// The wall-clock backstop behind [`LOADER_STRESS_STALL`] (follow-up
+    /// review F2). This child's four loader threads spin by design, so its
+    /// job's CPU always moves and a hang of its test thread that no inner
+    /// bound covers is progress by the stall rule: only the backstop ends
+    /// it. Thirty minutes rather than `child_run`'s default four hours: the
+    /// slowest loaded run measured was 202 s (with 5 s of injected work per
+    /// dump) and 183 s under the heaviest churn, so this is about ten times
+    /// that, and a spinning hang here costs half an hour, not four.
+    const LOADER_STRESS_BACKSTOP: Duration = Duration::from_secs(30 * 60);
+
     #[test]
     fn a_self_dump_while_other_threads_load_libraries_finishes() {
         if dump_fixture::skip_unless_windows_x64(REQUIRE_MINIDUMP_ORACLE) {
@@ -118,24 +148,24 @@ mod host {
         // on them, and no CPU anywhere in the child's job. A live child is
         // never silent and idle for long: its four loader threads spin, a
         // dump's helper runs in the same job, and a wait for the machine-wide
-        // writer mutex prints a progress line every 30 s. The 180 s here was
-        // a wall-clock deadline, and under load it killed a child that had
+        // writer mutex prints a progress line every 30 s. It was a 180 s
+        // wall-clock deadline, and under load that killed a child that had
         // 59.9 s of CPU in its job and was still writing its dumps (the merge
-        // gate went red on it); as a stall window it keeps what it proved,
-        // and a busy host cannot reach it. The 30 s is the heartbeat: how
-        // often the parent says, on its stderr, that the child is still
-        // running and what it last printed.
+        // gate went red on it). The 30 s is the heartbeat: how often the
+        // parent says, on its stderr, that the child is still running and
+        // what it last printed.
         let done = finished(
-            child_run::run(
+            child_run::run_until_stalled(
                 this_binary_as(
                     "host::a_self_dump_while_other_threads_load_libraries_finishes",
                     "loader-stress",
                 ),
                 "the loader-stress child",
-                Duration::from_secs(180),
+                LOADER_STRESS_STALL,
+                LOADER_STRESS_BACKSTOP,
                 Duration::from_secs(30),
             ),
-            "a self-dump deadlocked against the loader (or made no progress for 180 s)",
+            "a self-dump deadlocked against the loader (or made no progress)",
         );
         assert!(
             done.status.success(),

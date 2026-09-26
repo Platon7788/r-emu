@@ -472,109 +472,6 @@ fn census_lost_rows(stderr: &str) -> BTreeMap<(String, String), String> {
         .collect()
 }
 
-/// Why a re-run sibling does not count as having run its suite whole, or
-/// `None` if it does (task GATEFLAKE-A).
-///
-/// Only a child that exited successfully **and** printed `test result: ok`
-/// made every call it would have made. A child whose tests failed stopped
-/// each failing test at its panic, and until this it was counted as having
-/// run because it had printed a summary, `FAILED` included, so the APIs it
-/// never reached were reported as called by nothing. Its failing tests are
-/// named here.
-fn sibling_failed(success: bool, stdout: &str, stderr: &str) -> Option<String> {
-    let text = format!("{stdout}\n{stderr}");
-    let passed = text.lines().any(|line| line.starts_with("test result: ok"));
-    let failed_result = text
-        .lines()
-        .any(|line| line.starts_with("test result: FAILED"));
-    if success && passed && !failed_result {
-        return None;
-    }
-    let failing: Vec<&str> = text
-        .lines()
-        .filter_map(|line| {
-            line.strip_prefix("test ")?
-                .strip_suffix(" ... FAILED")
-                .map(str::trim)
-        })
-        .collect();
-    Some(format!(
-        "{}{}{}{}",
-        if success {
-            "exited successfully"
-        } else {
-            "exited unsuccessfully"
-        },
-        if passed && !failed_result {
-            ""
-        } else {
-            ", without `test result: ok`"
-        },
-        if failing.is_empty() {
-            String::new()
-        } else {
-            format!("; failing: {}", failing.join(", "))
-        },
-        {
-            let why = failure_excerpt(&text);
-            if why.is_empty() {
-                "; it printed no panic".to_string()
-            } else {
-                format!(
-                    ". Why, from its own output:\n      | {}",
-                    why.join("\n      | ")
-                )
-            }
-        }
-    ))
-}
-
-/// The part of a failed child's output that says why it failed, bounded
-/// (task GATEFLAKE-A gate follow-up): every `panicked at` line and the lines
-/// after it up to the next blank line or `----` header, at most
-/// [`EXCERPT_LINES_PER_PANIC`] per panic and [`EXCERPT_LINES`] in all, each
-/// cut at [`EXCERPT_LINE_CHARS`]. A child's panic message can quote a
-/// grandchild's whole output, which is how a failure that shows up only in
-/// context carries its reason; the bounds keep one sibling from burying the
-/// rest. "Run it on its own" is no answer to a failure that does not happen
-/// on its own.
-fn failure_excerpt(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut lines = text.lines().peekable();
-    while let Some(line) = lines.next() {
-        if out.len() >= EXCERPT_LINES {
-            out.push("[... the rest is cut ...]".to_string());
-            break;
-        }
-        if !line.contains("panicked at") {
-            continue;
-        }
-        let mut take = vec![line];
-        while let Some(next) = lines.peek() {
-            if next.trim().is_empty()
-                || next.starts_with("---- ")
-                || take.len() >= EXCERPT_LINES_PER_PANIC
-            {
-                break;
-            }
-            take.push(lines.next().unwrap_or_default());
-        }
-        for line in take {
-            let mut line = line.trim_end().to_string();
-            if line.chars().count() > EXCERPT_LINE_CHARS {
-                line = line.chars().take(EXCERPT_LINE_CHARS).collect::<String>() + " [...]";
-            }
-            out.push(line);
-        }
-    }
-    out
-}
-
-/// Bounds on [`failure_excerpt`].
-const EXCERPT_LINES: usize = 60;
-const EXCERPT_LINES_PER_PANIC: usize = 15;
-const EXCERPT_LINE_CHARS: usize = 400;
-
 // ===========================================================================
 // Which binaries *name* which APIs
 // ===========================================================================
@@ -774,7 +671,7 @@ struct Called {
     stale: Vec<String>,
     /// Binaries that produced no libtest result line, so they did not run.
     silent: Vec<String>,
-    /// Binaries that ran but did not pass, each with why ([`sibling_failed`]).
+    /// Binaries that ran but did not pass, each with why ([`census_sibling::child_failed`]).
     /// Must be empty: a failing test stops at its panic, so the calls after
     /// it are missing, and that is a failure to name rather than a smaller
     /// population (task GATEFLAKE-A).
@@ -854,9 +751,11 @@ fn api_census() -> &'static Called {
                     match tests_in_summary(&out.stdout).or_else(|| tests_in_summary(&out.stderr)) {
                         Some(n) => {
                             tests_run.insert(stem.clone(), n);
-                            if let Some(why) =
-                                sibling_failed(out.status.success(), &out.stdout, &out.stderr)
-                            {
+                            if let Some(why) = census_sibling::child_failed(
+                                out.status.success(),
+                                &out.stdout,
+                                &out.stderr,
+                            ) {
                                 failed.push(format!("{stem}: {why}"));
                             }
                         }
@@ -934,6 +833,11 @@ fn report(text: &str) {
 /// section under `RDEX_CENSUS_BLESS=1` and checks it on every other run.
 #[path = "../../remu64/tests/census_record/mod.rs"]
 mod census_record;
+
+/// Whether a re-run sibling passed, and why not, quoted from its output:
+/// one copy shared with `remu64`'s hand-written census (follow-up review F3).
+#[path = "../../remu64/tests/census_sibling/mod.rs"]
+mod census_sibling;
 use census_record::{percent, whole};
 
 /// The command that re-takes this file's section of the census record.
@@ -2421,40 +2325,6 @@ fn only_the_dump_fixture_and_the_i686_children_reach_minidumpwritedump() {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A failed child's reason is quoted from its own output, bounded
-    /// (task GATEFLAKE-A gate follow-up).
-    #[test]
-    fn a_failed_childs_reason_is_quoted_from_its_output() {
-        let output = "test a ... FAILED\n\nfailures:\n\n---- a stdout ----\n\nthread 'a' (1) panicked at x.rs:1:1:\nthe reason, line one\nline two\n\n---- b stdout ----\n";
-        let why = failure_excerpt(output);
-        assert_eq!(
-            why,
-            vec![
-                "thread 'a' (1) panicked at x.rs:1:1:".to_string(),
-                "the reason, line one".to_string(),
-                "line two".to_string()
-            ]
-        );
-        let long = format!("thread 'a' panicked at y:\n{}\n", "z".repeat(1000));
-        assert!(failure_excerpt(&long)[1].ends_with(" [...]"));
-        let many = "thread 'a' panicked at y:\n".repeat(200);
-        assert!(failure_excerpt(&many).len() <= EXCERPT_LINES + 1);
-    }
-
-    /// A sibling counts only if it passed: a success exit and `test result:
-    /// ok`. A failed one is named with its failing tests (task GATEFLAKE-A).
-    #[test]
-    fn a_sibling_counts_only_if_it_passed() {
-        let ok = "running 2 tests\ntest a ... ok\ntest b ... ok\n\ntest result: ok. 2 passed; 0 failed\n";
-        assert_eq!(sibling_failed(true, ok, ""), None);
-        let failed = "running 2 tests\ntest a ... ok\ntest b ... FAILED\n\ntest result: FAILED. 1 passed; 1 failed\n";
-        let why = sibling_failed(false, failed, "").expect("a failed child");
-        assert!(why.contains("exited unsuccessfully"), "{why}");
-        assert!(why.contains("failing: b"), "{why}");
-        assert!(sibling_failed(true, failed, "").is_some());
-        assert!(sibling_failed(false, ok, "").is_some());
-    }
 
     /// A row the child reported it could not write is read back with its
     /// reason, keyed as `census_rows` keys a written one.

@@ -491,10 +491,15 @@ mod join {
         // 64-bit view of one by name, which is X7's decision and not this
         // file's to work around.
         //
-        // With a deadline (G1 fix round 1, M8): the writer takes the
-        // machine-wide dump-writer mutex, which may wait up to its own 300 s
-        // and fail by name, and then writes; 600 s is that plus the write,
-        // and past it the writer is killed and named rather than waited for.
+        // With a stall window (G1 fix round 1, M8; a window on progress
+        // since the GATEFLAKE-A gate follow-up): the writer takes the
+        // machine-wide dump-writer mutex, which may wait up to its own 300 s,
+        // saying so every 30 s, and fail by name, and then writes. After
+        // 600 s with no CPU in its job and no output it is killed and named
+        // rather than waited for. A writer that hangs while still spinning
+        // is bounded only by `child_run::DEFAULT_BACKSTOP` (four hours): a
+        // 32-bit dump writer has no loop of its own to spin in, so the
+        // default is left.
         let mut writer = Command::new(&exe);
         writer
             .arg("--dump")

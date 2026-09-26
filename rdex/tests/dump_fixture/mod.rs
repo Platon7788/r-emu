@@ -1007,7 +1007,12 @@ mod dumps {
                 elapsed.as_secs_f64()
             ));
         }
-        let retried = output.matches("dump helper: attempt ").count();
+        let retried = output.matches("dump helper: attempt ").count()
+            + output
+                .lines()
+                .filter_map(|line| line.split_once(UNLISTED_RETRIES))
+                .filter_map(|(_, rest)| rest.split_whitespace().next()?.parse::<usize>().ok())
+                .sum::<usize>();
         if retried > 0 {
             RETRIES.fetch_add(retried, std::sync::atomic::Ordering::Relaxed);
         }
@@ -1223,7 +1228,20 @@ mod dumps {
         // watchdog would end the helper for them.
         let retry_window = watchdog / 2;
         const RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(10);
-        let mut failures = Vec::new();
+        // What a window that runs out says is bounded (follow-up review F1):
+        // at a 10 ms pause a snapshot that fails fast can fail thousands of
+        // times in the window, and the message, the helper's log and every
+        // panic quoting them would grow with it. So the helper prints the
+        // first `LISTED` retries one per line, then one line counting the
+        // rest, which `run_helper_process` adds to its count; and the
+        // failure keeps the count, the distinct codes, and the first and
+        // last few messages.
+        const LISTED: usize = 10;
+        const KEPT: usize = 3;
+        let mut retried = 0usize;
+        let mut first: Vec<String> = Vec::new();
+        let mut last: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+        let mut codes: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
         let mut result = Err(String::new());
         for attempt in 1.. {
             result = call_writer(
@@ -1238,14 +1256,37 @@ mod dumps {
             );
             match &result {
                 Err(message) if RETRIED.iter().any(|code| message.ends_with(code)) => {
-                    eprintln!("dump helper: attempt {attempt} failed and is retried: {message}");
-                    failures.push(message.clone());
+                    retried += 1;
+                    if retried <= LISTED {
+                        eprintln!(
+                            "dump helper: attempt {attempt} failed and is retried: {message}"
+                        );
+                    }
+                    if let Some(code) = RETRIED.iter().find(|code| message.ends_with(**code)) {
+                        codes.insert(code.trim_start_matches("failed: "));
+                    }
+                    if first.len() < KEPT {
+                        first.push(message.clone());
+                    } else {
+                        last.push_back(message.clone());
+                        if last.len() > KEPT {
+                            last.pop_front();
+                        }
+                    }
                     if retrying_since.elapsed() >= retry_window {
                         result = Err(format!(
-                            "every one of {} attempts in {} s failed: {}",
-                            failures.len(),
+                            "every one of {retried} attempts in {} s failed, with {}: the first {}{}",
                             retry_window.as_secs(),
-                            failures.join("; ")
+                            codes.iter().copied().collect::<Vec<_>>().join(" and "),
+                            first.join("; "),
+                            if last.is_empty() {
+                                String::new()
+                            } else {
+                                format!(
+                                    "; the last {}",
+                                    last.iter().cloned().collect::<Vec<_>>().join("; ")
+                                )
+                            }
                         ));
                         break;
                     }
@@ -1254,10 +1295,21 @@ mod dumps {
                 _ => break,
             }
         }
+        if retried > LISTED {
+            eprintln!(
+                "{UNLISTED_RETRIES} {} (of {retried} in all)",
+                retried - LISTED
+            );
+        }
         // SAFETY: the handle opened above, closed once.
         unsafe { win32::CloseHandle(process) };
         result
     }
+
+    /// The helper's line for the retries it did not list one per line:
+    /// followed by their count, which `run_helper_process` adds to the
+    /// listed ones, so the count it keeps stays exact.
+    const UNLISTED_RETRIES: &str = "dump helper: retried attempts not listed:";
 
     /// The one `MiniDumpWriteDump` call every writer goes through — in this
     /// process for [`write_dump_of`], in the helper for a self-dump. The
