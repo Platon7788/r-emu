@@ -451,6 +451,73 @@ fn census_rows(text: &str) -> BTreeSet<(String, String)> {
         .collect()
 }
 
+/// The rows a child said on stderr it could not write to its census file
+/// (`rdex::api_census::API_LOST_MARKER`), keyed as [`census_rows`] keys the
+/// rows it did write, each with the reason (task GATEFLAKE-A).
+fn census_lost_rows(stderr: &str) -> BTreeMap<(String, String), String> {
+    stderr
+        .lines()
+        .filter_map(|line| {
+            line.trim_end()
+                .strip_prefix(rdex::api_census::API_LOST_MARKER)
+        })
+        .filter_map(|rest| {
+            let mut fields = rest.trim_start().split('\t');
+            let api = fields.next()?.trim();
+            let _exe = fields.next()?;
+            let test = fields.next()?.trim();
+            let why = fields.next().unwrap_or("").trim();
+            Some(((api.to_string(), test.to_string()), why.to_string()))
+        })
+        .collect()
+}
+
+/// Why a re-run sibling does not count as having run its suite whole, or
+/// `None` if it does (task GATEFLAKE-A).
+///
+/// Only a child that exited successfully **and** printed `test result: ok`
+/// made every call it would have made. A child whose tests failed stopped
+/// each failing test at its panic, and until this it was counted as having
+/// run because it had printed a summary, `FAILED` included, so the APIs it
+/// never reached were reported as called by nothing. Its failing tests are
+/// named here.
+fn sibling_failed(success: bool, stdout: &str, stderr: &str) -> Option<String> {
+    let text = format!("{stdout}\n{stderr}");
+    let passed = text.lines().any(|line| line.starts_with("test result: ok"));
+    let failed_result = text
+        .lines()
+        .any(|line| line.starts_with("test result: FAILED"));
+    if success && passed && !failed_result {
+        return None;
+    }
+    let failing: Vec<&str> = text
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix("test ")?
+                .strip_suffix(" ... FAILED")
+                .map(str::trim)
+        })
+        .collect();
+    Some(format!(
+        "{}{}{}",
+        if success {
+            "exited successfully"
+        } else {
+            "exited unsuccessfully"
+        },
+        if passed && !failed_result {
+            ""
+        } else {
+            ", without `test result: ok`"
+        },
+        if failing.is_empty() {
+            String::new()
+        } else {
+            format!("; failing: {}", failing.join(", "))
+        }
+    ))
+}
+
 // ===========================================================================
 // Which binaries *name* which APIs
 // ===========================================================================
@@ -612,6 +679,15 @@ struct Called {
     stale: Vec<String>,
     /// Binaries that produced no libtest result line, so they did not run.
     silent: Vec<String>,
+    /// Binaries that ran but did not pass, each with why ([`sibling_failed`]).
+    /// Must be empty: a failing test stops at its panic, so the calls after
+    /// it are missing, and that is a failure to name rather than a smaller
+    /// population (task GATEFLAKE-A).
+    failed: Vec<String>,
+    /// Rows a binary made but could not write to its census file, which it
+    /// said on stderr and which the file still lacks at the end. Must be
+    /// empty, for the same reason.
+    unwritten: Vec<String>,
     /// Children that did not end cleanly, each as the full failure text
     /// `child_run` wrote, naming the binary: killed at [`CHILD_TIMEOUT`] (the
     /// time and its last lines), killed because it could not be waited for,
@@ -640,6 +716,8 @@ fn api_census() -> &'static Called {
         let stale = stale_sibling_binaries(&found);
 
         let mut silent = Vec::new();
+        let mut failed = Vec::new();
+        let mut unwritten = Vec::new();
         let mut ended_badly = Vec::new();
         let mut no_job = Vec::new();
         let mut elapsed: Vec<(std::time::Duration, String)> = Vec::new();
@@ -660,8 +738,10 @@ fn api_census() -> &'static Called {
                 .env(CENSUS_CHILD_ENV, "1");
             // A deadline per child (wave 6 task G1): `.output()` waited for
             // ever, and one stuck dump oracle held a merge gate for an hour.
+            let mut lost = BTreeMap::new();
             match child_run::run(command, stem, CHILD_TIMEOUT, CHILD_HEARTBEAT) {
                 child_run::Outcome::Finished(out) => {
+                    lost = census_lost_rows(&out.stderr);
                     elapsed.push((out.elapsed, stem.clone()));
                     if let Some(why) = out.job_refused {
                         no_job.push(format!("{stem}: {why}"));
@@ -673,6 +753,11 @@ fn api_census() -> &'static Called {
                     match tests_in_summary(&out.stdout).or_else(|| tests_in_summary(&out.stderr)) {
                         Some(n) => {
                             tests_run.insert(stem.clone(), n);
+                            if let Some(why) =
+                                sibling_failed(out.status.success(), &out.stdout, &out.stderr)
+                            {
+                                failed.push(format!("{stem}: {why}"));
+                            }
                         }
                         None => silent.push(stem.clone()),
                     }
@@ -698,6 +783,13 @@ fn api_census() -> &'static Called {
             }
             let mine = census_rows(&std::fs::read_to_string(&path).unwrap_or_default());
             let _ = std::fs::remove_file(&path);
+            // A row the child could not write at first may have been written
+            // on a later call; only one the file still lacks is lost.
+            for ((api, test), why) in lost {
+                if !mine.contains(&(api.clone(), test.clone())) {
+                    unwritten.push(format!("{stem}: {api} in {test} ({why})"));
+                }
+            }
             for (api, test) in mine {
                 if test == rdex::api_census::UNATTRIBUTED {
                     unattributed.push(format!("{stem}: {api}"));
@@ -719,6 +811,8 @@ fn api_census() -> &'static Called {
             missing,
             stale,
             silent,
+            failed,
+            unwritten,
             ended_badly,
             no_job,
             slowest: {
@@ -1503,6 +1597,16 @@ fn the_population_nothing_calls() {
         called.silent
     );
     assert!(
+        called.failed.is_empty(),
+        "these sibling test binaries ran but did not pass, so each stopped its failing tests at the panic and the calls after it are missing from the count below. A failing sibling is its own finding, not a smaller population; run it on its own to see why:\n  {}",
+        called.failed.join("\n  ")
+    );
+    assert!(
+        called.unwritten.is_empty(),
+        "these sibling test binaries made calls they could not write to their census file (they said so on stderr), so the count below would report them as called by nothing:\n  {}",
+        called.unwritten.join("\n  ")
+    );
+    assert!(
         called.binaries >= BINARY_FLOOR,
         "only {} sibling test binaries were re-run, below the floor of \
          {BINARY_FLOOR}. The number below is taken from what they called, so a \
@@ -2085,6 +2189,36 @@ fn only_the_dump_fixture_and_the_i686_children_reach_minidumpwritedump() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A sibling counts only if it passed: a success exit and `test result:
+    /// ok`. A failed one is named with its failing tests (task GATEFLAKE-A).
+    #[test]
+    fn a_sibling_counts_only_if_it_passed() {
+        let ok = "running 2 tests\ntest a ... ok\ntest b ... ok\n\ntest result: ok. 2 passed; 0 failed\n";
+        assert_eq!(sibling_failed(true, ok, ""), None);
+        let failed = "running 2 tests\ntest a ... ok\ntest b ... FAILED\n\ntest result: FAILED. 1 passed; 1 failed\n";
+        let why = sibling_failed(false, failed, "").expect("a failed child");
+        assert!(why.contains("exited unsuccessfully"), "{why}");
+        assert!(why.contains("failing: b"), "{why}");
+        assert!(sibling_failed(true, failed, "").is_some());
+        assert!(sibling_failed(false, ok, "").is_some());
+    }
+
+    /// A row the child reported it could not write is read back with its
+    /// reason, keyed as `census_rows` keys a written one.
+    #[test]
+    fn a_row_the_child_could_not_write_is_read_from_its_stderr() {
+        let marker = rdex::api_census::API_LOST_MARKER;
+        let stderr = format!(
+            "noise\n{marker} HEAPALLOC\twinapi_test\tan_allocation\tD:\\x could not be written: Access is denied. (os error 5)\n"
+        );
+        let lost = census_lost_rows(&stderr);
+        assert_eq!(lost.len(), 1, "{lost:?}");
+        let why = lost
+            .get(&("HEAPALLOC".to_string(), "an_allocation".to_string()))
+            .expect("the row, keyed as census_rows keys it");
+        assert!(why.contains("Access is denied"), "{why}");
+    }
 
     /// The properties that make this a count of `(API, test)` pairs rather than
     /// of anything else: a pair recorded twice is one, and the same API from two

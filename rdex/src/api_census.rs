@@ -70,7 +70,7 @@
 
 use std::collections::HashSet;
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 /// Set to the path of the census file by whatever is measuring; unset
@@ -84,6 +84,18 @@ pub const API_CENSUS_ENV: &str = "RDEX_API_CENSUS";
 /// more than one process, so a line is only read back as a row if it was
 /// written as one.
 pub const API_MARKER: &str = "api-census:";
+
+/// Prefix of the line this module writes to the process's **stderr** when a
+/// row could not be written to the census file: the row's API, the binary,
+/// the test and the error, tab-separated (task GATEFLAKE-A).
+///
+/// The file is the only thing the census reads, so a row that cannot be
+/// written has to be reported somewhere the census also reads, or a failed
+/// open reads as an API nothing calls. `rdex/tests/api_census.rs` pipes each
+/// child's stderr and fails naming every row reported here that the file
+/// does not hold in the end. The line goes to the real stderr, past
+/// libtest's capture, which only takes `print!` and `eprint!`.
+pub const API_LOST_MARKER: &str = "api-census-lost:";
 
 /// What a caller sees when the recorder could not attribute a call to a named
 /// thread — a call made from a thread the test spawned itself, or from a runner
@@ -99,14 +111,52 @@ pub const UNATTRIBUTED: &str = "<unattributed>";
 /// Read once. `None` means "not measuring", which is the fast path.
 static SINK: OnceLock<Option<PathBuf>> = OnceLock::new();
 
-/// The `(API, thread)` pairs this process has already written, the API
-/// upper-cased.
+/// What this process has written, and where.
 ///
 /// The dedupe is not an optimisation, it is what makes the recorder usable at
 /// all: a guest loop that allocates a million times would otherwise append a
 /// million identical lines. With it a process writes at most one line per
 /// distinct API *per test*, bounded by the registered set times the suite.
-static SEEN: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+static RECORDER: Mutex<Option<Recorder>> = Mutex::new(None);
+
+/// The `(API, thread)` pairs this process has written, the API upper-cased,
+/// and the census file, opened once and held for the life of the process.
+#[derive(Default)]
+struct Recorder {
+    seen: HashSet<String>,
+    file: Option<std::fs::File>,
+}
+
+impl Recorder {
+    /// Append `line` for `key` to the file at `path`, unless `key` is already
+    /// written. `Ok(true)` if it wrote now, `Ok(false)` if it had before.
+    ///
+    /// **A key is marked seen only after its line is written** (task
+    /// GATEFLAKE-A). It was marked first, and a failed open or write was
+    /// discarded, so one failure lost the row for good and nothing said so.
+    /// Now a failure leaves the key unwritten, so the next call tries again,
+    /// and the error goes back to the caller, which says so on stderr. The
+    /// file is opened once rather than once per row, so a transient refusal
+    /// of an open (a scanner holding a new file) has one chance to happen
+    /// rather than one per row; a write that fails drops the handle, and the
+    /// next row opens the file afresh.
+    fn note(&mut self, key: &str, line: &str, path: &Path) -> std::io::Result<bool> {
+        if self.seen.contains(key) {
+            return Ok(false);
+        }
+        let mut file = match self.file.take() {
+            Some(file) => file,
+            None => std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)?,
+        };
+        file.write_all(line.as_bytes())?;
+        self.file = Some(file);
+        self.seen.insert(key.to_string());
+        Ok(true)
+    }
+}
 
 /// Note that this environment is about to dispatch a guest call to `name`.
 ///
@@ -155,9 +205,10 @@ pub(crate) fn record(name: &str) {
             }
         })
         .collect();
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    let seen = seen.get_or_insert_with(HashSet::new);
-    if !seen.insert(format!("{key}\t{test}")) {
+    let pair = format!("{key}\t{test}");
+    let mut recorder = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
+    let recorder = recorder.get_or_insert_with(Recorder::default);
+    if recorder.seen.contains(&pair) {
         return;
     }
     let exe = std::env::current_exe()
@@ -167,11 +218,49 @@ pub(crate) fn record(name: &str) {
     // The lock above is held across the write, so two threads of this process
     // cannot interleave halves of a line; two *processes* can only interleave
     // whole appends, which is why each line is written with one `write_all`.
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    {
-        let _ = file.write_all(format!("{API_MARKER} {key}\t{exe}\t{test}\n").as_bytes());
+    let line = format!("{API_MARKER} {key}\t{exe}\t{test}\n");
+    if let Err(error) = recorder.note(&pair, &line, path) {
+        // Nothing else is left to report it with: if stderr fails too, the
+        // census reads the missing row as an API nothing calls, as before.
+        let _ = std::io::stderr().lock().write_all(
+            format!(
+                "{API_LOST_MARKER} {key}\t{exe}\t{test}\t{} could not be written: {error}\n",
+                path.display()
+            )
+            .as_bytes(),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Recorder;
+
+    /// A failed write leaves the row unwritten and unseen, so the next call
+    /// writes it; only a written row is seen.
+    #[test]
+    fn a_row_is_seen_only_once_it_is_written() {
+        let dir = std::env::temp_dir().join(format!("rdex-api-census-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a scratch directory");
+        let good = dir.join("census.txt");
+        let mut recorder = Recorder::default();
+
+        // A directory cannot be opened for append: the write fails.
+        assert!(recorder.note("A\tt", "row a\n", &dir).is_err());
+        assert!(
+            !recorder.seen.contains("A\tt"),
+            "a row that was not written is not seen, or it is never tried again"
+        );
+
+        assert!(matches!(recorder.note("A\tt", "row a\n", &good), Ok(true)));
+        assert!(matches!(recorder.note("A\tt", "row a\n", &good), Ok(false)));
+        assert!(matches!(recorder.note("B\tt", "row b\n", &good), Ok(true)));
+        drop(recorder);
+        assert_eq!(
+            std::fs::read_to_string(&good).expect("the census file"),
+            "row a\nrow b\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
