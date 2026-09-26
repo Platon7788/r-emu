@@ -58,6 +58,10 @@
 #[allow(dead_code)]
 mod dump_fixture;
 
+/// The calibrated cycle clocks (moved here from this file, GATEFLAKE-A fix
+/// round 1, M1).
+mod thread_clock;
+
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -397,92 +401,12 @@ fn starved(what: String) {
         .push(what);
 }
 
-/// The calling thread's CPU cycle count (`QueryThreadCycleTime`: ticks of
-/// the invariant time-stamp counter while the thread was scheduled, user and
-/// kernel — not core cycles, so frequency scaling does not move it, and not
-/// the scheduler's 15.6 ms tick that `GetThreadTimes` reports in); `None`
-/// off Windows.
-#[cfg(windows)]
-fn thread_cycles() -> Option<u64> {
-    unsafe extern "system" {
-        fn GetCurrentThread() -> *mut std::ffi::c_void;
-        fn QueryThreadCycleTime(thread: *mut std::ffi::c_void, cycles: *mut u64) -> i32;
-    }
-    let mut cycles = 0u64;
-    // SAFETY: the pseudo handle names this thread, and the out-pointer is to
-    // a live stack `u64`, the type the call writes.
-    let ok = unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut cycles) };
-    (ok != 0).then_some(cycles)
-}
-
-#[cfg(not(windows))]
-fn thread_cycles() -> Option<u64> {
-    None
-}
-
-/// This process's CPU cycle count, every thread's (`QueryProcessCycleTime`,
-/// the same invariant counter as [`thread_cycles`]); `None` off Windows.
-#[cfg(windows)]
-fn process_cycles() -> Option<u64> {
-    unsafe extern "system" {
-        fn GetCurrentProcess() -> *mut std::ffi::c_void;
-        fn QueryProcessCycleTime(process: *mut std::ffi::c_void, cycles: *mut u64) -> i32;
-    }
-    let mut cycles = 0u64;
-    // SAFETY: the pseudo handle names this process, and the out-pointer is
-    // to a live stack `u64`, the type the call writes.
-    let ok = unsafe { QueryProcessCycleTime(GetCurrentProcess(), &mut cycles) };
-    (ok != 0).then_some(cycles)
-}
-
-#[cfg(not(windows))]
-fn process_cycles() -> Option<u64> {
-    None
-}
-
-/// Ticks per second of this thread's cycle clock, calibrated once per test
-/// binary by spinning for [`CALIBRATION`] of wall time and reading the clock
-/// across it. The clock is the invariant time-stamp counter, which ticks at
-/// a fixed rate whatever the core's frequency (2.49 GHz on the host this was
-/// measured on, its nominal clock); what can bias the calibration is the
-/// spin being descheduled for part of its 50 ms, which reads a rate too low.
-/// Forty calibrations on a loaded host spread 0.6 % (fix round 4, the
-/// re-review's measurement), so [`CYCLE_RATE_TOLERANCE`] is a conservative
-/// bound, printed beside every figure.
-fn cycle_rate() -> Option<f64> {
-    static RATE: OnceLock<Option<f64>> = OnceLock::new();
-    *RATE.get_or_init(|| {
-        let before = thread_cycles()?;
-        let start = Instant::now();
-        let mut spin = 0u64;
-        while start.elapsed() < CALIBRATION {
-            spin = spin
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            std::hint::black_box(spin);
-        }
-        let elapsed = start.elapsed();
-        let after = thread_cycles()?;
-        let cycles = after.saturating_sub(before);
-        (cycles > 0).then(|| cycles as f64 / elapsed.as_secs_f64())
-    })
-}
-
-/// How long the cycle-rate calibration spins.
-const CALIBRATION: Duration = Duration::from_millis(50);
-
-/// The tolerance printed beside every CPU figure: a conservative bound on
-/// the calibration's error, which is a spin descheduled for part of its run
-/// — 0.6 % spread over forty calibrations on a loaded host (fix round 4),
-/// not frequency scaling, which the invariant counter does not see. A figure
-/// is capped at the gap it describes, so a figure **equal to the gap** means
-/// the whole gap was the thread's own time — never "possibly the host".
-const CYCLE_RATE_TOLERANCE: &str = "±10 %";
-
-/// `cycles` as CPU time, through the calibrated rate.
-fn cycles_to_cpu(cycles: u64) -> Option<Duration> {
-    cycle_rate().map(|rate| Duration::from_secs_f64(cycles as f64 / rate))
-}
+// The cycle clocks, their calibration and its tolerance live in
+// `thread_clock`, shared with the ceilings task GATEFLAKE-A moved off the
+// wall clock (fix round 1, M1): one copy, unchanged, so the two cannot drift.
+use thread_clock::{
+    CYCLE_RATE_TOLERANCE, cycle_rate, cycles_to_cpu, process_cycles, thread_cycles,
+};
 
 /// One recorded run of `door`: its asks and its duration.
 fn recorded_run(door: &Door) -> (Asks, Duration) {
