@@ -18,6 +18,16 @@
 //!   last [`LAST_LINES`] lines of its output (stdout and stderr interleaved as
 //!   they arrived), so a child that was waiting on a contended dump-writer
 //!   mutex says so in the failure, and one that hung does not.
+//! - **Or a judgement on progress, not on time** ([`run_until_stalled`],
+//!   task GATEFLAKE-A fix round 1, I2). A child is hung when neither the
+//!   CPU time of everything in its job nor its output has moved for a
+//!   stall window; a wall-clock backstop far above any run stays behind it.
+//!   A wall-clock deadline asks two questions at once, whether the child is
+//!   stuck and whether the host is busy, and on a loaded host the second
+//!   one answered for the first: `api_census`'s 900 s deadline saw a live
+//!   sibling at 568 s of it on a loaded run. A child the host holds off
+//!   still gets some CPU, and a child that is stuck gets none and says
+//!   nothing.
 //! - **A heartbeat.** While a child runs longer than the heartbeat interval,
 //!   a line goes to this process's real stderr every interval, with the
 //!   child's last line — so a slow child and a stuck one look different in
@@ -117,7 +127,23 @@ struct Collected {
     stdout: Vec<u8>,
     stderr: Vec<u8>,
     lines: Vec<String>,
+    /// How many lines have arrived, on either stream: the output half of
+    /// the progress [`run_until_stalled`] watches.
+    seen: u64,
 }
+
+/// What ends a child that has not ended by itself.
+#[derive(Clone, Copy)]
+enum Limit {
+    /// A wall-clock deadline from the start.
+    Wall(Duration),
+    /// No progress (job CPU time or output) for `stall`, or the wall clock
+    /// past `backstop`.
+    Progress { stall: Duration, backstop: Duration },
+}
+
+/// How often the job's CPU time is read while the child runs.
+const CPU_SAMPLE: Duration = Duration::from_millis(500);
 
 /// Run `command` as `name`, killing it (and everything it started) if it has
 /// not finished within `timeout`. While it runs past `heartbeat`, a line naming
@@ -126,7 +152,37 @@ struct Collected {
 /// `command`'s stdout and stderr are taken over (piped), whatever it had.
 /// Nothing here waits without a bound: not the child, and not the threads
 /// reading its pipes.
-pub fn run(mut command: Command, name: &str, timeout: Duration, heartbeat: Duration) -> Outcome {
+pub fn run(command: Command, name: &str, timeout: Duration, heartbeat: Duration) -> Outcome {
+    run_with(command, name, Limit::Wall(timeout), heartbeat)
+}
+
+/// Run `command` as `name`, killing it (and everything it started) when it
+/// has made **no progress for `stall`**: neither the CPU time of the
+/// processes in its job (user plus kernel, every process that is or was in
+/// it) nor its output (a whole line on either stream) moved. `backstop` is a
+/// wall-clock ceiling behind that, for a child whose progress never stops
+/// but never ends either; it is meant to be far above any run.
+///
+/// Where the child could not be put in a job, its own process's CPU time
+/// stands in for the job's; off Windows only its output counts. The outcome
+/// of a kill is [`Outcome::TimedOut`], whose report says which limit ended
+/// it and quotes the child's CPU time and last lines.
+pub fn run_until_stalled(
+    command: Command,
+    name: &str,
+    stall: Duration,
+    backstop: Duration,
+    heartbeat: Duration,
+) -> Outcome {
+    run_with(
+        command,
+        name,
+        Limit::Progress { stall, backstop },
+        heartbeat,
+    )
+}
+
+fn run_with(mut command: Command, name: &str, limit: Limit, heartbeat: Duration) -> Outcome {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -178,9 +234,18 @@ pub fn run(mut command: Command, name: &str, timeout: Duration, heartbeat: Durat
     enum Ended {
         Exited(ExitStatus),
         OutOfTime,
+        Stalled,
         WaitFailed(std::io::Error),
     }
+    let cpu_of = |child: &Child| match &job {
+        Some(job) => job.cpu_time(),
+        None => job::process_cpu_time(child),
+    };
     let mut next_heartbeat = heartbeat;
+    let mut last_cpu = cpu_of(&child);
+    let mut last_seen = 0u64;
+    let mut progress_at = Instant::now();
+    let mut next_sample = CPU_SAMPLE;
     let ended = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Ended::Exited(status),
@@ -188,15 +253,48 @@ pub fn run(mut command: Command, name: &str, timeout: Duration, heartbeat: Durat
             Err(error) => break Ended::WaitFailed(error),
         }
         let elapsed = started.elapsed();
-        if elapsed >= timeout {
-            break Ended::OutOfTime;
+        match limit {
+            Limit::Wall(timeout) => {
+                if elapsed >= timeout {
+                    break Ended::OutOfTime;
+                }
+            }
+            Limit::Progress { stall, backstop } => {
+                if elapsed >= backstop {
+                    break Ended::OutOfTime;
+                }
+                let seen = collected.lock().unwrap_or_else(|p| p.into_inner()).seen;
+                if seen != last_seen {
+                    last_seen = seen;
+                    progress_at = Instant::now();
+                }
+                if elapsed >= next_sample {
+                    let cpu = cpu_of(&child);
+                    if cpu > last_cpu {
+                        last_cpu = cpu;
+                        progress_at = Instant::now();
+                    }
+                    next_sample = elapsed + CPU_SAMPLE;
+                }
+                if progress_at.elapsed() >= stall {
+                    break Ended::Stalled;
+                }
+            }
         }
         if elapsed >= next_heartbeat {
             let last = last_lines(&collected, 1).pop().unwrap_or_default();
+            let limit_text = match limit {
+                Limit::Wall(timeout) => format!("it is killed at {} s", timeout.as_secs()),
+                Limit::Progress { stall, .. } => format!(
+                    "{:.1} s of CPU in its job, last progress {} s ago; it is killed after {} s without any",
+                    last_cpu.unwrap_or_default().as_secs_f64(),
+                    progress_at.elapsed().as_secs(),
+                    stall.as_secs()
+                ),
+            };
             heartbeat_line(&format!(
-                "{name} is still running after {} s (it is killed at {} s); its last line: {}\n",
+                "{name} is still running after {} s ({limit_text}); its last line: {}\n",
                 elapsed.as_secs(),
-                timeout.as_secs(),
                 if last.is_empty() {
                     "<nothing yet>"
                 } else {
@@ -207,6 +305,7 @@ pub fn run(mut command: Command, name: &str, timeout: Duration, heartbeat: Durat
         }
         std::thread::sleep(Duration::from_millis(20));
     };
+    let cpu_at_end = cpu_of(&child);
 
     let status = match ended {
         Ended::Exited(status) => status,
@@ -225,7 +324,7 @@ pub fn run(mut command: Command, name: &str, timeout: Duration, heartbeat: Durat
                 ),
             };
         }
-        Ended::OutOfTime => {
+        ended @ (Ended::OutOfTime | Ended::Stalled) => {
             // Kill the child and everything in its job, then collect what it
             // had printed.
             kill(&mut child, job.as_ref());
@@ -236,9 +335,25 @@ pub fn run(mut command: Command, name: &str, timeout: Duration, heartbeat: Durat
             // hold a pipe.
             let _ = drain(&readers, Duration::from_secs(2));
             let last = last_lines(&collected, LAST_LINES);
+            let cpu = match cpu_at_end {
+                Some(cpu) => format!("{:.1} s", cpu.as_secs_f64()),
+                None => "unknown".to_string(),
+            };
+            let why = match (ended, limit) {
+                (Ended::Stalled, Limit::Progress { stall, .. }) => format!(
+                    "made no progress for {} s (no CPU time in its job and no line of output; {cpu} of CPU in all)",
+                    stall.as_secs()
+                ),
+                (_, Limit::Progress { backstop, .. }) => format!(
+                    "was still making progress at the {} s backstop ({cpu} of CPU)",
+                    backstop.as_secs()
+                ),
+                (_, Limit::Wall(timeout)) => {
+                    format!("did not finish within {} s", timeout.as_secs())
+                }
+            };
             let report = format!(
-                "{name} (pid {pid}) did not finish within {} s: killed after {:.1} s, {}. Its last {} line(s) of output:\n{}",
-                timeout.as_secs(),
+                "{name} (pid {pid}) {why}: killed after {:.1} s, {}. Its last {} line(s) of output:\n{}",
                 elapsed.as_secs_f64(),
                 if job_refused.is_none() {
                     "with everything it had started"
@@ -338,6 +453,7 @@ fn reader(
                         c.stderr.extend_from_slice(&line);
                     }
                     c.lines.push(String::from_utf8_lossy(&line).into_owned());
+                    c.seen += 1;
                     let excess = c.lines.len().saturating_sub(4 * LAST_LINES);
                     if excess > LAST_LINES {
                         c.lines.drain(..excess);
@@ -390,6 +506,20 @@ mod job {
             ) -> i32;
             pub fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
             pub fn TerminateJobObject(job: Handle, exit_code: u32) -> i32;
+            pub fn QueryInformationJobObject(
+                job: Handle,
+                class: i32,
+                information: *mut c_void,
+                length: u32,
+                returned: *mut u32,
+            ) -> i32;
+            pub fn GetProcessTimes(
+                process: Handle,
+                creation: *mut i64,
+                exit: *mut i64,
+                kernel: *mut i64,
+                user: *mut i64,
+            ) -> i32;
             pub fn CloseHandle(handle: Handle) -> i32;
             pub fn GetLastError() -> u32;
             pub fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> Handle;
@@ -556,6 +686,61 @@ mod job {
                 ffi::TerminateJobObject(self.0, 1);
             }
         }
+
+        /// The CPU time, user plus kernel, of every process that is or was
+        /// in this job (`JOBOBJECT_BASIC_ACCOUNTING_INFORMATION`);
+        /// `None` if the host would not say.
+        pub fn cpu_time(&self) -> Option<std::time::Duration> {
+            let mut info = BasicAccounting::default();
+            // SAFETY: a live job handle and an out-parameter of the class's
+            // documented size, which this frame owns.
+            let ok = unsafe {
+                ffi::QueryInformationJobObject(
+                    self.0,
+                    JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION_CLASS,
+                    (&mut info as *mut BasicAccounting).cast(),
+                    std::mem::size_of::<BasicAccounting>() as u32,
+                    std::ptr::null_mut(),
+                )
+            };
+            (ok != 0).then(|| hundreds_of_ns(info.total_user_time + info.total_kernel_time))
+        }
+    }
+
+    /// `JOBOBJECT_BASIC_ACCOUNTING_INFORMATION` (winnt.h): four
+    /// `LARGE_INTEGER` times in 100 ns units, then four `DWORD` counts.
+    #[repr(C)]
+    #[derive(Default)]
+    struct BasicAccounting {
+        total_user_time: i64,
+        total_kernel_time: i64,
+        this_period_total_user_time: i64,
+        this_period_total_kernel_time: i64,
+        total_page_fault_count: u32,
+        total_processes: u32,
+        active_processes: u32,
+        total_terminated_processes: u32,
+    }
+
+    const _: () = assert!(std::mem::size_of::<BasicAccounting>() == 48);
+
+    const JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION_CLASS: i32 = 1;
+
+    fn hundreds_of_ns(units: i64) -> std::time::Duration {
+        std::time::Duration::from_nanos(u64::try_from(units).unwrap_or(0).saturating_mul(100))
+    }
+
+    /// The CPU time, user plus kernel, of the child's own process, for a
+    /// child the host would not put in a job.
+    pub fn process_cpu_time(child: &std::process::Child) -> Option<std::time::Duration> {
+        let mut times = [0i64; 4];
+        let [creation, exit, kernel, user] = &mut times;
+        // SAFETY: the child's live process handle, which `Child` owns and
+        // keeps open, and four `FILETIME`-sized out-parameters this frame
+        // owns (`FILETIME` is two `DWORD`s, the layout of an `i64`).
+        let ok =
+            unsafe { ffi::GetProcessTimes(child.as_raw_handle(), creation, exit, kernel, user) };
+        (ok != 0).then(|| hundreds_of_ns(times[2] + times[3]))
     }
 
     impl Drop for Job {
@@ -579,6 +764,13 @@ mod job {
             Err("this host has no job objects".to_string())
         }
         pub fn terminate(&self) {}
+        pub fn cpu_time(&self) -> Option<std::time::Duration> {
+            None
+        }
+    }
+    /// No process clock here: only output counts as progress.
+    pub fn process_cpu_time(_: &std::process::Child) -> Option<std::time::Duration> {
+        None
     }
     /// No job objects here, so nothing to create suspended for.
     pub fn create_suspended(_: &mut std::process::Command) {}

@@ -607,29 +607,38 @@ const REQUIRE_API_CENSUS: &str = "RDEX_REQUIRE_API_CENSUS";
 /// Running a child with a deadline — shared with `dump_writer_test.rs`.
 mod child_run;
 
-/// How long one re-run sibling binary may take before it is killed and the
-/// census fails naming it (wave 6 task G1).
+/// How long a re-run sibling may go **without progress** before it is
+/// judged hung, killed and named (task GATEFLAKE-A fix round 1, I2).
 ///
-/// **900 s, from a measurement and one writer's worst case it must sit
-/// above.** Measured 2026-09-23 on this host under `cargo test -p rdex` with
-/// every strict variable set: the slowest three children were
-/// `win32_abi_oracle` 46.2 s, `clr_metadata_host_oracle` 41.4 s and
-/// `pe_resources_host_oracle` 37.0 s (the census prints the current three on
-/// every run). A dump oracle's writer can also legitimately spend up to
-/// [`writer_mutex::WRITER_WORST_CASE`] — both locks within `TIMEOUT` of its
-/// start, then its helper within `HELPER_TIMEOUT` — and then fail *by name*;
-/// the census must not kill it first and turn that named failure into its
-/// own. That is not left to arithmetic in a comment (G1 fix round 1, #3):
-/// the `const` assertion below fails the build if the sum plus
-/// [`CHILD_MARGIN`] outgrows this.
+/// Progress is either of two things: the CPU time of everything in the
+/// child's kill-on-close job (the sibling and whatever it started, user plus
+/// kernel) moved, or a line of its output arrived. A busy host slows a
+/// sibling down but does not stop it: it still gets CPU. A hung sibling gets
+/// none and says nothing. So this asks the question the old 900 s wall-clock
+/// deadline answered badly. That deadline also asked whether the host was
+/// busy, and on a loaded run (24 spinning threads on 16) the slowest sibling
+/// reached 568 s of it from 125 s quiet.
 ///
-/// What it does not bound: a binary with k writers that *each* meet a full
-/// wait. Each is named when its own deadline passes; k of them in a row can
-/// exceed this, and the census then names the binary instead.
-const CHILD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(900);
+/// **420 s, from the longest silence a live sibling can have.** A sibling's
+/// longest stretch with no CPU and no output is a dump: its own threads are
+/// suspended by `MiniDumpWriteDump`, and a helper that stalls inside the
+/// write is ended by its watchdog at [`writer_mutex::HELPER_WATCHDOG`], or
+/// the sibling's own [`writer_mutex::HELPER_TIMEOUT`] fires (300 s), and the
+/// sibling fails by name. The writer-lock waits say so on stderr every
+/// [`writer_mutex::PROGRESS_EVERY`], which is output. So the stall window
+/// sits one [`CHILD_MARGIN`] above the helper's timeout, and a `const`
+/// assertion below holds it there: the census must not kill a sibling
+/// before the sibling's own named failure.
+const CHILD_STALL: std::time::Duration = std::time::Duration::from_secs(420);
 
-/// What a child needs besides one writer's worst case: its slowest measured
-/// run (46.2 s), rounded up, with room for a loaded host.
+/// The wall-clock ceiling behind [`CHILD_STALL`]: for a sibling whose
+/// progress never stops but never ends either (a loop that prints).
+/// **Four hours**, a backstop only: the whole strict suite took 94 minutes
+/// under the loaded run above, and the slowest sibling 568 s.
+const CHILD_BACKSTOP: std::time::Duration = std::time::Duration::from_secs(4 * 3600);
+
+/// What a child needs above one writer's worst case: its slowest measured
+/// quiet run (46.2 s on 2026-09-23), rounded up.
 const CHILD_MARGIN: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// The machine-wide dump-writer mutex's constants, shared by path with
@@ -641,8 +650,20 @@ mod writer_mutex;
 
 #[cfg(windows)]
 const _: () = assert!(
-    CHILD_TIMEOUT.as_secs() >= writer_mutex::WRITER_WORST_CASE.as_secs() + CHILD_MARGIN.as_secs(),
-    "CHILD_TIMEOUT must sit above one dump writer's worst case plus CHILD_MARGIN, or the census kills a child before the child's own named failure"
+    CHILD_STALL.as_secs() >= writer_mutex::HELPER_TIMEOUT.as_secs() + CHILD_MARGIN.as_secs(),
+    "CHILD_STALL must sit above a dump helper's timeout plus CHILD_MARGIN, or the census kills a sibling suspended by a stalled dump before the sibling's own named failure"
+);
+
+#[cfg(windows)]
+const _: () = assert!(
+    CHILD_STALL.as_secs() >= writer_mutex::PROGRESS_EVERY.as_secs() + CHILD_MARGIN.as_secs(),
+    "CHILD_STALL must sit above the writer-lock wait's progress interval, or a sibling waiting its turn for the dump-writer mutex is killed as silent"
+);
+
+#[cfg(windows)]
+const _: () = assert!(
+    CHILD_BACKSTOP.as_secs() >= writer_mutex::WRITER_WORST_CASE.as_secs() + CHILD_MARGIN.as_secs(),
+    "CHILD_BACKSTOP must sit above one dump writer's worst case plus CHILD_MARGIN"
 );
 
 /// How often a child still running says so on the census's stderr: the
@@ -689,7 +710,7 @@ struct Called {
     /// empty, for the same reason.
     unwritten: Vec<String>,
     /// Children that did not end cleanly, each as the full failure text
-    /// `child_run` wrote, naming the binary: killed at [`CHILD_TIMEOUT`] (the
+    /// `child_run` wrote, naming the binary: killed after [`CHILD_STALL`] without progress (the
     /// time and its last lines), killed because it could not be waited for,
     /// or exited with its pipes still held by something it started. Must be
     /// empty.
@@ -699,7 +720,7 @@ struct Called {
     /// 1, #4): without the job, "no child outlives the census" is a hope.
     no_job: Vec<String>,
     /// The three slowest children and how long each took — printed, so the
-    /// margin under [`CHILD_TIMEOUT`] is a number in the log, not a guess.
+    /// time a sibling takes is a number in the log, not a guess.
     slowest: Vec<(std::time::Duration, String)>,
 }
 
@@ -739,7 +760,13 @@ fn api_census() -> &'static Called {
             // A deadline per child (wave 6 task G1): `.output()` waited for
             // ever, and one stuck dump oracle held a merge gate for an hour.
             let mut lost = BTreeMap::new();
-            match child_run::run(command, stem, CHILD_TIMEOUT, CHILD_HEARTBEAT) {
+            match child_run::run_until_stalled(
+                command,
+                stem,
+                CHILD_STALL,
+                CHILD_BACKSTOP,
+                CHILD_HEARTBEAT,
+            ) {
                 child_run::Outcome::Finished(out) => {
                     lost = census_lost_rows(&out.stderr);
                     elapsed.push((out.elapsed, stem.clone()));
@@ -1567,8 +1594,9 @@ fn the_population_nothing_calls() {
         called.stale
     );
     report(&format!(
-        "\napi_census: the slowest re-run children, against a limit of {} s each: {}\n",
-        CHILD_TIMEOUT.as_secs(),
+        "\napi_census: the slowest re-run children (each killed only after {} s without progress, or at a {} s backstop): {}\n",
+        CHILD_STALL.as_secs(),
+        CHILD_BACKSTOP.as_secs(),
         called
             .slowest
             .iter()
@@ -1578,9 +1606,10 @@ fn the_population_nothing_calls() {
     ));
     assert!(
         called.ended_badly.is_empty(),
-        "{} sibling test binaries did not end cleanly (a limit of {} s each), so what they would have called is unmeasured:\n{}",
+        "{} sibling test binaries did not end cleanly ({} s without progress, or the {} s backstop), so what they would have called is unmeasured:\n{}",
         called.ended_badly.len(),
-        CHILD_TIMEOUT.as_secs(),
+        CHILD_STALL.as_secs(),
+        CHILD_BACKSTOP.as_secs(),
         called.ended_badly.join("\n")
     );
     assert!(
@@ -1874,7 +1903,10 @@ const DEADLINE_ROLE_ENV: &str = "RDEX_API_CENSUS_DEADLINE_ROLE";
 /// prefix, `-sleeper.lock` and `-grandchild.lock` appended.
 const DEADLINE_LOCKS_ENV: &str = "RDEX_API_CENSUS_DEADLINE_LOCKS";
 
-/// The deadline the sleeper is given. **A hang detector, not a race**
+/// The stall window the sleeper is given: it is killed once it has made no
+/// progress (no CPU in its job, no output) for this long, through
+/// [`child_run::run_until_stalled`], the path the census itself takes (task
+/// GATEFLAKE-A fix round 1, I2). **A hang detector, not a race**
 /// (task GATEFLAKE-A).
 ///
 /// It was 3 s. The sleeper has to be *ready* before it passes: started,
@@ -2006,10 +2038,11 @@ fn a_child_that_outlives_its_deadline_is_killed_and_named() {
     let mut sleeper = as_role("sleeper");
     sleeper.env(DEADLINE_LOCKS_ENV, &locks);
     let started = std::time::Instant::now();
-    let outcome = child_run::run(
+    let outcome = child_run::run_until_stalled(
         sleeper,
         "the sleeper",
         DEADLINE,
+        OUTLIVES,
         std::time::Duration::from_secs(10),
     );
     let returned_after = started.elapsed();
@@ -2046,7 +2079,7 @@ fn a_child_that_outlives_its_deadline_is_killed_and_named() {
     assert!(
         report.starts_with("the sleeper (pid ")
             && report.contains(&format!(
-                "did not finish within {} s: killed after",
+                "made no progress for {} s (no CPU time in its job and no line of output",
                 DEADLINE.as_secs()
             )),
         "the failure must name the child and its deadline: {report}"
@@ -2096,6 +2129,130 @@ fn a_child_that_outlives_its_deadline_is_killed_and_named() {
         }
     }
     self::report(&format!("api_census deadline test: {report}\n"));
+}
+
+/// Which part a start of this binary plays in the two progress tests below.
+const PROGRESS_ROLE_ENV: &str = "RDEX_API_CENSUS_PROGRESS_ROLE";
+
+/// The stall window the two progress tests give their child. Short, so the
+/// tests are quick; what they show does not depend on its size, because the
+/// staller has no CPU and no output at all, and the two slow children have
+/// progress every second or so for [`SLOW_FOR`], two and a half windows.
+const PROGRESS_STALL: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long each slow child runs: longer than [`PROGRESS_STALL`], so the
+/// wall-clock judgement the census used to make would have killed it.
+const SLOW_FOR: std::time::Duration = std::time::Duration::from_secs(25);
+
+/// This binary again, as `role`, on its own test `name`.
+fn progress_child(name: &str, role: &str) -> Command {
+    let mut command = Command::new(std::env::current_exe().expect("this test binary"));
+    command
+        .args([name, "--exact", "--nocapture", "--test-threads=1"])
+        .env(PROGRESS_ROLE_ENV, role);
+    command
+}
+
+/// **A child that makes no progress is killed and named** (task GATEFLAKE-A
+/// fix round 1, I2): it prints one line and then sleeps, so its job's CPU
+/// time and its output both stop. The runner must kill it one stall window
+/// after that, long before it would end, and say it made no progress.
+#[test]
+fn a_child_that_makes_no_progress_is_killed_and_named() {
+    const NAME: &str = "a_child_that_makes_no_progress_is_killed_and_named";
+    if std::env::var(PROGRESS_ROLE_ENV).as_deref() == Ok("staller") {
+        println!("STALLER: ready, and now silent");
+        let _ = std::io::stdout().flush();
+        std::thread::sleep(OUTLIVES);
+        return;
+    }
+    let outcome = child_run::run_until_stalled(
+        progress_child(NAME, "staller"),
+        "the staller",
+        PROGRESS_STALL,
+        OUTLIVES,
+        std::time::Duration::from_secs(60),
+    );
+    let (elapsed, report) = match outcome {
+        child_run::Outcome::TimedOut {
+            elapsed, report, ..
+        } => (elapsed, report),
+        other => panic!("a child that stops making progress came back as {other:?}"),
+    };
+    assert!(
+        report.starts_with("the staller (pid ")
+            && report.contains(&format!(
+                "made no progress for {} s (no CPU time in its job and no line of output",
+                PROGRESS_STALL.as_secs()
+            ))
+            && report.contains("STALLER: ready, and now silent"),
+        "the failure must name the child, say it made no progress, and quote its last line: {report}"
+    );
+    assert!(
+        elapsed >= PROGRESS_STALL && elapsed < OUTLIVES,
+        "the staller was killed after {elapsed:?}: not one stall window of silence, or not before it would have ended"
+    );
+    self::report(&format!("api_census progress test (staller): {report}\n"));
+}
+
+/// **A slow child that keeps making progress is not killed** (task
+/// GATEFLAKE-A fix round 1, I2): two children each run [`SLOW_FOR`], two and
+/// a half stall windows. One spins on the CPU and prints nothing; the other
+/// uses no CPU to speak of and prints a line every second. Each shows one
+/// half of progress, and each must finish.
+#[test]
+fn a_slow_child_that_keeps_making_progress_is_not_killed() {
+    const NAME: &str = "a_slow_child_that_keeps_making_progress_is_not_killed";
+    match std::env::var(PROGRESS_ROLE_ENV).as_deref() {
+        Ok("spinner") => {
+            let from = std::time::Instant::now();
+            let mut x = 1u64;
+            while from.elapsed() < SLOW_FOR {
+                for _ in 0..100_000 {
+                    x = std::hint::black_box(x.wrapping_mul(6364136223846793005).wrapping_add(1));
+                }
+            }
+            return;
+        }
+        Ok("talker") => {
+            let from = std::time::Instant::now();
+            while from.elapsed() < SLOW_FOR {
+                println!("TALKER: {} s", from.elapsed().as_secs());
+                let _ = std::io::stdout().flush();
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+            return;
+        }
+        _ => {}
+    }
+    for role in ["spinner", "talker"] {
+        let outcome = child_run::run_until_stalled(
+            progress_child(NAME, role),
+            role,
+            PROGRESS_STALL,
+            OUTLIVES,
+            std::time::Duration::from_secs(60),
+        );
+        match outcome {
+            child_run::Outcome::Finished(done) => {
+                assert!(
+                    done.status.success(),
+                    "the {role} exited {}: {}{}",
+                    done.status,
+                    done.stdout,
+                    done.stderr
+                );
+                assert!(
+                    done.elapsed >= SLOW_FOR,
+                    "the {role} ended after {:?}, before the {SLOW_FOR:?} it runs for, so this test showed nothing",
+                    done.elapsed
+                );
+            }
+            other => panic!(
+                "the {role}, making progress for {SLOW_FOR:?} against a {PROGRESS_STALL:?} stall window, was not left to finish: {other:?}"
+            ),
+        }
+    }
 }
 
 /// The two shapes by which a source reaches `MiniDumpWriteDump`: the export
