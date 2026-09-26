@@ -622,6 +622,16 @@ pub trait MemoryTrait<const PS: u64 = DEFAULT_PAGE_SIZE> {
     ///
     /// The kind is always [`AccessKind::Read`]: memory cannot tell that a read
     /// is really an instruction fetch. The engine's fetch path relabels it.
+    //
+    // `#[inline]` because this is the fetch, once per executed instruction,
+    // and the default (multi-codegen-unit) profile stopped inlining it into
+    // the engine's loop at `6064b55` (ERRSIZE): an out-of-line call with a
+    // full eight-register prologue per instruction, 8% more instructions
+    // retired by a `hot_loop`-only build than at `6eb1857`, and a
+    // branch-mispredict storm in that layout. With the hint the loop calls
+    // what it called at `6eb1857` again, and the excess is 4%. The
+    // measurement is in `remu64/benches/perf.recorded` (task PERFREG).
+    #[inline]
     fn read(&self, addr: u64, buf: &mut [u8]) -> Result<()> {
         let mut offset = 0;
         let mut current_addr = addr;
