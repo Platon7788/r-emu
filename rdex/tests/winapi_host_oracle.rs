@@ -8507,27 +8507,36 @@ mod oracle {
 
         // The guest's own clock has to move by what the guest asked for, read
         // through the same `GetTickCount64` a real program would use.
+        //
+        // Ten minutes asked, five seconds allowed (task GATEFLAKE-A fix
+        // round 1, M3). The bound was 1 s against a 5 s sleep, which a busy
+        // host could fail on a call that never slept; raising it to 5 s gave
+        // up a shim that sleeps *part* of what was asked (a cap, `ms / 10`).
+        // Asking for 600 s instead keeps both: a host sleep of any fraction
+        // down to 1/120 of the request reaches the 5 s bound whatever the
+        // load, and a call that did not sleep reaches it only by being held
+        // off for 5 s, which is a hang at this size, not a busy host (the
+        // call is microseconds). What it still cannot see is a shim whose
+        // host sleep is capped under 5 s.
+        const ASKED_MS: u64 = 600_000;
         let before = call_api(&mut executor, "GetTickCount64", vec![]).unwrap();
         let started = std::time::Instant::now();
-        call_api(&mut executor, "Sleep", vec![ArgumentType::Integer(5_000)]).unwrap();
+        call_api(
+            &mut executor,
+            "Sleep",
+            vec![ArgumentType::Integer(ASKED_MS)],
+        )
+        .unwrap();
         let elapsed = started.elapsed();
         let after = call_api(&mut executor, "GetTickCount64", vec![]).unwrap();
         assert_eq!(
             after - before,
-            5_000,
-            "a guest that sleeps five seconds and then reads the tick count must see five \
-             seconds of them"
+            ASKED_MS,
+            "a guest that sleeps ten minutes and then reads the tick count must see ten minutes of them"
         );
-        // Under the five seconds the guest asked for, not under one (task
-        // GATEFLAKE-A): a host sleep of what the guest asked takes at least
-        // that, whatever the host's load, so this bound catches it exactly,
-        // and a call that did not sleep cannot reach it short of a hang. At
-        // one second a busy host could fail a call that never slept.
         assert!(
             elapsed < std::time::Duration::from_secs(5),
-            "and the analysis run must not actually have waited five seconds — it waited {:?}. \
-             Sleeping the host thread is the version of this that looks right and burns an \
-             afternoon on a target that polls",
+            "and the analysis run must not actually have waited any part of the ten minutes — it waited {:?}. Sleeping the host thread is the version of this that looks right and burns an afternoon on a target that polls",
             elapsed
         );
     }
