@@ -1417,8 +1417,8 @@ const O_V_RECORDED_DOUBLE: &str = "ABac";
 const O_V_RECORDED_DOUBLE_SURVIVED: &str = "ABacCF";
 
 /// One of the ways the host's process ends after the double removal (task
-/// GATEFLAKE-B): every one the host produced over 11,750 runs on
-/// 2026-09-26 (Windows 11, build 26200.8037) with at most a four-byte
+/// GATEFLAKE-B): every one the host produced over 14,000 runs on
+/// 2026-09-26/27 (Windows 11, build 26200.8037) with at most a four-byte
 /// allocation after the second removal, and nothing it did not (a
 /// thirty-two-byte allocation there adds a hang, which no shape here
 /// makes). Add a variant only with a run that produced it. The emulator's
@@ -1506,8 +1506,9 @@ const O_V_DOUBLE_RARER_SHARE: f64 = 0.036;
 /// them less than once in a million runs (0.964^400 is 4 in ten million),
 /// and at half that share about once in 1,500 — by then the measurement is
 /// stale, and the failure says to re-measure rather than to retry. About
-/// 240 ms a child quiet through `child_run`; seconds each under a heavy
-/// load, one child at a time.
+/// 50 to 75 ms a child through `child_run` on a quiet host (21 to 30 s for
+/// the 400; 97 s on a busy one); seconds each under a heavy load, one
+/// child at a time.
 const O_V_DOUBLE_RUNS: usize = 400;
 
 /// [`O_V_DOUBLE_RUNS`] is a function of [`O_V_DOUBLE_RARER_SHARE`], not a
@@ -1733,15 +1734,16 @@ fn o_v_a_handler_removed_twice_during_its_own_call_ends_the_process_as_on_the_ho
 /// that is not named — is a failure by name. The emulator does not model
 /// what freed memory holds; its answer is the fail-fast, one of the two.
 ///
-/// Ignored, not gated: 400 children cost 97 s on a quiet host through
-/// `child_run` (about 240 ms a child) and minutes under load, for a claim
-/// that changes only when Windows does. Run it by name:
+/// Ignored, not gated: 400 children cost 21 to 30 s on a quiet host (50 to
+/// 75 ms a child through `child_run`), 97 s on a busy one, and minutes
+/// under a heavy load, for a claim that changes only when Windows does.
+/// Run it by name:
 /// `cargo test -p rdex --test guest_limits_host_oracle the_host_lottery -- --ignored --nocapture`
-/// prints the tally. Last run 2026-09-27: `{FailFast: 390, Survived: 10}`
-/// through this test's shape's ancestor, and 1,919 / 81 over the 2,000
-/// bare runs in the report.
+/// prints the tally. Runs on 2026-09-27: `{FailFast: 384, Survived: 16}`
+/// and `{FailFast: 391, Survived: 9}`; the bare runs in the report, 1,919
+/// / 81 over 2,000.
 #[test]
-#[ignore = "400 host children, about 100 s quiet and minutes under load; run by name (task GATEFLAKE-B)"]
+#[ignore = "400 host children, 20 to 100 s quiet and minutes under load; run by name (task GATEFLAKE-B)"]
 fn the_host_lottery_after_a_double_removal_with_an_allocation_reaches_each_named_ending() {
     let (log, ended) = emulator::o_v_self_run("double");
     let answer = DoubleEnding::of_emulator(&log, &ended).unwrap_or_else(|| {
