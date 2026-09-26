@@ -7,8 +7,9 @@
 //!    the loader deadlocked it (`dump_fixture::write_self` has the stacks and
 //!    the measurement). The child here runs four threads loading and freeing
 //!    DLLs as fast as they can while its test thread writes forty dumps
-//!    through `dump_fixture::write_dump`. It has a deadline, so the old
-//!    writer shows up here as a named failure, not as a hang.
+//!    through `dump_fixture::write_dump`. It is killed once it stops making
+//!    progress, so the old writer shows up here as a named failure, not as a
+//!    hang.
 //! 2. **A writer that cannot take the machine-wide mutex fails by name.**
 //!    This process holds `Global\remu64-dump-writer`; a child asks for it
 //!    with a four-second limit and must be refused with the sentence
@@ -111,6 +112,19 @@ mod host {
         if role().as_deref() == Some("loader-stress") {
             return loader_stress();
         }
+        // A stall window, not a deadline (task GATEFLAKE-A gate follow-up).
+        // What this test must name is the deadlock the in-process writer had:
+        // every loader thread suspended inside the loader, the writer waiting
+        // on them, and no CPU anywhere in the child's job. A live child is
+        // never silent and idle for long: its four loader threads spin, a
+        // dump's helper runs in the same job, and a wait for the machine-wide
+        // writer mutex prints a progress line every 30 s. The 180 s here was
+        // a wall-clock deadline, and under load it killed a child that had
+        // 59.9 s of CPU in its job and was still writing its dumps (the merge
+        // gate went red on it); as a stall window it keeps what it proved,
+        // and a busy host cannot reach it. The 30 s is the heartbeat: how
+        // often the parent says, on its stderr, that the child is still
+        // running and what it last printed.
         let done = finished(
             child_run::run(
                 this_binary_as(
@@ -121,7 +135,7 @@ mod host {
                 Duration::from_secs(180),
                 Duration::from_secs(30),
             ),
-            "a self-dump deadlocked against the loader (or never finished)",
+            "a self-dump deadlocked against the loader (or made no progress for 180 s)",
         );
         assert!(
             done.status.success(),

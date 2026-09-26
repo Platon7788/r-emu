@@ -1,6 +1,8 @@
-//! Running a child process with a deadline: the child is killed when the
-//! deadline passes, the failure names it with the time it had and the last
-//! lines it printed, and no process it started outlives the run.
+//! Running a child process until it stops making progress: the child is
+//! killed when neither its job's CPU time nor its output has moved for a
+//! stall window (or at a wall-clock backstop far above any run), the failure
+//! names it with what it had done and the last lines it printed, and no
+//! process it started outlives the run.
 //!
 //! # Why
 //!
@@ -13,13 +15,18 @@
 //!
 //! # What it guarantees
 //!
-//! - **A deadline per child.** Past it the child is killed, and the outcome
-//!   is [`Outcome::TimedOut`] with the binary's name, the elapsed time and the
-//!   last [`LAST_LINES`] lines of its output (stdout and stderr interleaved as
-//!   they arrived), so a child that was waiting on a contended dump-writer
-//!   mutex says so in the failure, and one that hung does not.
-//! - **Or a judgement on progress, not on time** ([`run_until_stalled`],
-//!   task GATEFLAKE-A fix round 1, I2). A child is hung when neither the
+//! - **A limit per child, on progress and not on time** (every caller since
+//!   the GATEFLAKE-A gate follow-up; [`run_until_stalled`] since fix round 1,
+//!   I2). Past it the child is killed, and the outcome is
+//!   [`Outcome::TimedOut`] with the binary's name, the elapsed time, its CPU
+//!   time and the last [`LAST_LINES`] lines of its output (stdout and stderr
+//!   interleaved as they arrived), so a child that was waiting on a contended
+//!   dump-writer mutex says so in the failure, and one that hung does not.
+//!   Until the follow-up, [`run`] was a wall-clock deadline, and it killed
+//!   `dump_writer_test`'s loader-stress child at 180 s under load while the
+//!   child's job had 59.9 s of CPU to show for it and was still writing
+//!   dumps; the merge gate for this task went red on that class.
+//!   A child is hung when neither the
 //!   CPU time of everything in its job nor its output has moved for a
 //!   stall window; a wall-clock backstop far above any run stays behind it.
 //!   A wall-clock deadline asks two questions at once, whether the child is
@@ -134,28 +141,36 @@ struct Collected {
     seen: u64,
 }
 
-/// What ends a child that has not ended by itself.
+/// What ends a child that has not ended by itself: no progress (job CPU
+/// time or output) for `stall`, or the wall clock past `backstop`.
 #[derive(Clone, Copy)]
-enum Limit {
-    /// A wall-clock deadline from the start.
-    Wall(Duration),
-    /// No progress (job CPU time or output) for `stall`, or the wall clock
-    /// past `backstop`.
-    Progress { stall: Duration, backstop: Duration },
+struct Limit {
+    stall: Duration,
+    backstop: Duration,
 }
+
+/// The wall-clock backstop [`run`] keeps behind its stall window: four
+/// hours, the same choice and the same argument as `api_census.rs`'s
+/// `CHILD_BACKSTOP` (fix round 2, N1). It ends only a child whose progress
+/// never stops but never ends, a loop that prints or a hang that spins; the
+/// whole loaded strict suite took 94 minutes.
+pub const DEFAULT_BACKSTOP: Duration = Duration::from_secs(4 * 3600);
 
 /// How often the job's CPU time is read while the child runs.
 const CPU_SAMPLE: Duration = Duration::from_millis(500);
 
-/// Run `command` as `name`, killing it (and everything it started) if it has
-/// not finished within `timeout`. While it runs past `heartbeat`, a line naming
-/// it goes to this process's stderr every `heartbeat`.
+/// Run `command` as `name`, killing it (and everything it started) once it
+/// has made no progress for `stall`, or at [`DEFAULT_BACKSTOP`]: this is
+/// [`run_until_stalled`] with the default backstop, and every caller's
+/// third argument is a stall window, not a deadline. While it runs past
+/// `heartbeat`, a line naming it goes to this process's stderr every
+/// `heartbeat`.
 ///
 /// `command`'s stdout and stderr are taken over (piped), whatever it had.
 /// Nothing here waits without a bound: not the child, and not the threads
 /// reading its pipes.
-pub fn run(command: Command, name: &str, timeout: Duration, heartbeat: Duration) -> Outcome {
-    run_with(command, name, Limit::Wall(timeout), heartbeat)
+pub fn run(command: Command, name: &str, stall: Duration, heartbeat: Duration) -> Outcome {
+    run_until_stalled(command, name, stall, DEFAULT_BACKSTOP, heartbeat)
 }
 
 /// Run `command` as `name`, killing it (and everything it started) when it
@@ -178,12 +193,7 @@ pub fn run_until_stalled(
     backstop: Duration,
     heartbeat: Duration,
 ) -> Outcome {
-    run_with(
-        command,
-        name,
-        Limit::Progress { stall, backstop },
-        heartbeat,
-    )
+    run_with(command, name, Limit { stall, backstop }, heartbeat)
 }
 
 fn run_with(mut command: Command, name: &str, limit: Limit, heartbeat: Duration) -> Outcome {
@@ -257,45 +267,33 @@ fn run_with(mut command: Command, name: &str, limit: Limit, heartbeat: Duration)
             Err(error) => break Ended::WaitFailed(error),
         }
         let elapsed = started.elapsed();
-        match limit {
-            Limit::Wall(timeout) => {
-                if elapsed >= timeout {
-                    break Ended::OutOfTime;
-                }
+        if elapsed >= limit.backstop {
+            break Ended::OutOfTime;
+        }
+        let seen = collected.lock().unwrap_or_else(|p| p.into_inner()).seen;
+        if seen != last_seen {
+            last_seen = seen;
+            progress_at = Instant::now();
+        }
+        if elapsed >= next_sample {
+            let cpu = cpu_of(&child);
+            if cpu > last_cpu {
+                last_cpu = cpu;
+                progress_at = Instant::now();
             }
-            Limit::Progress { stall, backstop } => {
-                if elapsed >= backstop {
-                    break Ended::OutOfTime;
-                }
-                let seen = collected.lock().unwrap_or_else(|p| p.into_inner()).seen;
-                if seen != last_seen {
-                    last_seen = seen;
-                    progress_at = Instant::now();
-                }
-                if elapsed >= next_sample {
-                    let cpu = cpu_of(&child);
-                    if cpu > last_cpu {
-                        last_cpu = cpu;
-                        progress_at = Instant::now();
-                    }
-                    next_sample = elapsed + CPU_SAMPLE;
-                }
-                if progress_at.elapsed() >= stall {
-                    break Ended::Stalled;
-                }
-            }
+            next_sample = elapsed + CPU_SAMPLE;
+        }
+        if progress_at.elapsed() >= limit.stall {
+            break Ended::Stalled;
         }
         if elapsed >= next_heartbeat {
             let last = last_lines(&collected, 1).pop().unwrap_or_default();
-            let limit_text = match limit {
-                Limit::Wall(timeout) => format!("it is killed at {} s", timeout.as_secs()),
-                Limit::Progress { stall, .. } => format!(
-                    "{:.1} s of CPU in its job, last progress {} s ago; it is killed after {} s without any",
-                    last_cpu.unwrap_or_default().as_secs_f64(),
-                    progress_at.elapsed().as_secs(),
-                    stall.as_secs()
-                ),
-            };
+            let limit_text = format!(
+                "{:.1} s of CPU in its job, last progress {} s ago; it is killed after {} s without any",
+                last_cpu.unwrap_or_default().as_secs_f64(),
+                progress_at.elapsed().as_secs(),
+                limit.stall.as_secs()
+            );
             heartbeat_line(&format!(
                 "{name} is still running after {} s ({limit_text}); its last line: {}\n",
                 elapsed.as_secs(),
@@ -343,18 +341,15 @@ fn run_with(mut command: Command, name: &str, limit: Limit, heartbeat: Duration)
                 Some(cpu) => format!("{:.1} s", cpu.as_secs_f64()),
                 None => "unknown".to_string(),
             };
-            let why = match (ended, limit) {
-                (Ended::Stalled, Limit::Progress { stall, .. }) => format!(
+            let why = match ended {
+                Ended::Stalled => format!(
                     "made no progress for {} s (no CPU time in its job and no line of output; {cpu} of CPU in all)",
-                    stall.as_secs()
+                    limit.stall.as_secs()
                 ),
-                (_, Limit::Progress { backstop, .. }) => format!(
+                _ => format!(
                     "was still making progress at the {} s backstop ({cpu} of CPU)",
-                    backstop.as_secs()
+                    limit.backstop.as_secs()
                 ),
-                (_, Limit::Wall(timeout)) => {
-                    format!("did not finish within {} s", timeout.as_secs())
-                }
             };
             let report = format!(
                 "{name} (pid {pid}) {why}: killed after {:.1} s, {}. Its last {} line(s) of output:\n{}",
