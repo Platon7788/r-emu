@@ -346,6 +346,11 @@ pub(crate) const CENSUS_CHILD_ENV: &str = "REMU64_MODE32_CENSUS_CHILD";
 /// braces: a name can only be read out of a line that was written as one.
 const MARKER: &str = "mode32-census:";
 
+/// The census line [`record_finished`] writes: a test's name, once its
+/// harness ran every case with no divergence and only the reach tallies were
+/// left (task GATEFLAKE-A fix round 1, M4).
+const FINISHED_MARKER: &str = "mode32-census-finished:";
+
 /// Prefix of the `Code` census lines, which share the file with the Mode32
 /// ones. A distinct marker rather than a second file, because a second file is
 /// a second thing to leave behind, a second thing to forget to delete between
@@ -491,6 +496,49 @@ pub(crate) fn record(case: &str) {
     // `append` rather than left to the file system's opinion about concurrent
     // writes to the same handle.
     append(&format!("{MARKER} {name}\t{case}\n"));
+}
+
+/// Note that the calling test's harness ran every case it was handed, with
+/// no divergence, and has only its reach tallies left to check.
+///
+/// Called from `Harness::finish` at exactly that point. One iteration per
+/// case leaves most tallies unmet, so a census child's test that fails
+/// *after* this line fails by design; one that fails before it crashed or
+/// diverged partway through its roster, and the cases after that point never
+/// wrote their rows. [`census_run`] names every failed test of the second
+/// kind (task GATEFLAKE-A fix round 1, M4).
+pub(crate) fn record_finished() {
+    if std::env::var_os(CENSUS_ENV).is_none() {
+        return;
+    }
+    let thread = std::thread::current();
+    let name = thread.name().unwrap_or("<unnamed thread>").to_string();
+    append(&format!("{FINISHED_MARKER} {name}\n"));
+}
+
+/// The census child's failed tests that did not reach [`record_finished`]:
+/// each crashed, diverged or failed before its roster ended, so the rows its
+/// later cases would have written are missing. `output` is the child's
+/// stdout and stderr; `census` its census file.
+fn failed_before_finishing(output: &str, census: &str) -> Vec<String> {
+    let finished: BTreeSet<&str> = census
+        .lines()
+        .filter_map(|line| line.trim_end().strip_prefix(FINISHED_MARKER))
+        .map(str::trim)
+        .collect();
+    let mut failed: Vec<String> = output
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix("test ")?
+                .strip_suffix(" ... FAILED")
+                .map(str::trim)
+        })
+        .filter(|name| !finished.contains(name))
+        .map(str::to_string)
+        .collect();
+    failed.sort();
+    failed.dedup();
+    failed
 }
 
 /// Note the `Code` variants a case is about to execute.
@@ -892,6 +940,20 @@ fn census_run() -> &'static CensusRun {
              the suite and its count of {} names means nothing.\nstdout:\n\
              {stdout}\nstderr:\n{stderr}",
             census_names(&census).len()
+        );
+        // Its exit status, too (task GATEFLAKE-A fix round 1, M4): a census
+        // child fails by design, and libtest says so with 101; anything else
+        // is the process ending some other way.
+        assert!(
+            run.status.success() || run.status.code() == Some(101),
+            "the census child exited {}, which is neither a pass nor libtest's failure code, so it did not end as a test run ends and its count means nothing",
+            run.status
+        );
+        let unfinished = failed_before_finishing(&format!("{stdout}\n{stderr}"), &census);
+        assert!(
+            unfinished.is_empty(),
+            "these tests of the census child failed before their harness finished its roster, so the cases after the failure never ran and their rows are missing from the census; one iteration per case fails only the reach tallies, which come after. Run each on its own to see why:\n  {}",
+            unfinished.join("\n  ")
         );
 
         let listing = Command::new(&exe)
@@ -4333,6 +4395,22 @@ mode32-census: counters32::the_loop_family_counts_in_ecx\tloop
     #[test]
     fn output_that_is_not_a_listing_has_no_count() {
         assert_eq!(listed_tests("error: could not run\n"), None);
+    }
+
+    /// A failed test of the census child is by design only if its harness
+    /// finished its roster first (task GATEFLAKE-A fix round 1, M4).
+    #[test]
+    fn a_failed_census_test_that_did_not_finish_its_roster_is_named() {
+        let output = "test a::x ... FAILED\ntest b::y ... FAILED\ntest c::z ... ok\n";
+        let census = format!("{FINISHED_MARKER} a::x\n{FINISHED_MARKER} c::z\n");
+        assert_eq!(
+            failed_before_finishing(output, &census),
+            vec!["b::y".to_string()]
+        );
+        assert!(
+            failed_before_finishing(output, &format!("{census}{FINISHED_MARKER} b::y\n"))
+                .is_empty()
+        );
     }
 
     /// A census line the child could not write is read back from its

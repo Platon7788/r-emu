@@ -4454,6 +4454,13 @@ impl Harness {
             );
         }
         assert!(self.comparisons > 0, "harness ran no comparisons");
+        // Every case of this harness ran and none diverged; only the reach
+        // tallies below are left, which one iteration per case cannot meet.
+        // The census child says so, so its parent can tell a test that fails
+        // here by design from one that crashed or diverged before its roster
+        // ended (task GATEFLAKE-A fix round 1, M4). Off unless the census run
+        // set its variable.
+        census::record_finished();
 
         // The faulting cases' coverage check, and the one that would be
         // easiest to do without: a `.faulting()` case whose subject faulted on
