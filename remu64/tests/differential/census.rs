@@ -264,7 +264,21 @@ use crate::mode32::host_supports_mode32;
 /// from the same threads, and two independent mutexes over one file is the
 /// interleaving hazard this file's header already argues about, moved one
 /// level down.
-static WRITING: Mutex<()> = Mutex::new(());
+///
+/// It also holds the census file, opened once and kept for the life of the
+/// process (task GATEFLAKE-A): an open per append made every case another
+/// chance for a transient refusal on Windows, such as a scanner holding a new
+/// file.
+static WRITING: Mutex<Option<std::fs::File>> = Mutex::new(None);
+
+/// Prefix of the line [`append`] writes to the process's real stderr when a
+/// census line could not be written to the file (task GATEFLAKE-A).
+///
+/// The failure used to be discarded, and the file is the only thing the
+/// parent reads, so a lost line read as a case that never ran. The parent
+/// already pipes the child's stderr; [`census_run`] fails naming what was
+/// lost.
+const LOST_MARKER: &str = "mode32-census-lost:";
 
 /// Append one already-formatted census line to the census file, if there is
 /// one. The single point at which anything is written.
@@ -272,14 +286,37 @@ fn append(text: &str) {
     let Some(path) = std::env::var_os(CENSUS_ENV) else {
         return;
     };
-    let _held = WRITING.lock().unwrap_or_else(|e| e.into_inner());
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-    {
-        let _ = file.write_all(text.as_bytes());
+    let mut held = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let written = match held.take() {
+        Some(file) => Ok(file),
+        None => std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path),
     }
+    .and_then(|mut file| file.write_all(text.as_bytes()).map(|()| file));
+    match written {
+        Ok(file) => *held = Some(file),
+        Err(error) => {
+            // A failed write drops the handle, so the next append opens the
+            // file afresh.
+            let mut lost = String::new();
+            for line in text.lines() {
+                lost.push_str(&format!("{LOST_MARKER} {line}\t{error}\n"));
+            }
+            let _ = std::io::stderr().lock().write_all(lost.as_bytes());
+        }
+    }
+}
+
+/// The census lines a child said on stderr it could not write
+/// ([`LOST_MARKER`]), each with the reason.
+fn census_lost_lines(stderr: &str) -> Vec<String> {
+    stderr
+        .lines()
+        .filter_map(|line| line.trim_end().strip_prefix(LOST_MARKER))
+        .map(|rest| rest.trim().to_string())
+        .collect()
 }
 
 /// Set on the child to the path of the census file, and read by [`record`].
@@ -842,6 +879,13 @@ fn census_run() -> &'static CensusRun {
         let stdout = String::from_utf8_lossy(&run.stdout).into_owned();
         let census = std::fs::read_to_string(&path).unwrap_or_default();
         let _ = std::fs::remove_file(&path);
+        let lost = census_lost_lines(&stderr);
+        assert!(
+            lost.is_empty(),
+            "the census child could not write {} census line(s) to its file, so the cases behind them would be counted as never run:\n  {}",
+            lost.len(),
+            lost.join("\n  ")
+        );
         assert!(
             ran_a_suite(&stdout) || ran_a_suite(&stderr),
             "the census run produced no libtest result line, so it did not run \
@@ -4289,6 +4333,17 @@ mode32-census: counters32::the_loop_family_counts_in_ecx\tloop
     #[test]
     fn output_that_is_not_a_listing_has_no_count() {
         assert_eq!(listed_tests("error: could not run\n"), None);
+    }
+
+    /// A census line the child could not write is read back from its
+    /// stderr, with the reason; nothing else there is such a line.
+    #[test]
+    fn a_census_line_the_child_could_not_write_is_read_from_its_stderr() {
+        let stderr =
+            format!("noise\n{LOST_MARKER} {MARKER} bcd::t\tcase\tAccess is denied. (os error 5)\n");
+        let lost = census_lost_lines(&stderr);
+        assert_eq!(lost.len(), 1, "{lost:?}");
+        assert!(lost[0].contains("Access is denied"), "{lost:?}");
     }
 
     /// This binary's own census child's exit status is ignored, so this line
