@@ -13,8 +13,16 @@
 //! that long) and kill-on-close job, and reads what the child printed. A
 //! probe that hangs in a loop that keeps spinning (an exception that
 //! re-raises for ever) is bounded only by `child_run::DEFAULT_BACKSTOP`,
-//! four hours, because its CPU keeps moving; sizing a shorter backstop for
-//! these probes is left to task GATEFLAKE-B, which owns this file. At most one child runs at a time ([`ONE_CHILD_AT_A_TIME`]): the
+//! four hours, because its CPU keeps moving — except the one child here
+//! that can plausibly spin, the double-removal probe, which walks a handler
+//! list it has torn: it runs under a **CPU ceiling** as well
+//! ([`O_V_DOUBLE_CPU_CEILING`], `child_run::run_with_cpu_ceiling`, task
+//! GATEFLAKE-B), because a ceiling on CPU time is the one limit a loaded
+//! host cannot bring a slow child to, where a shorter wall-clock backstop
+//! would have asked whether the child spins and whether the host is busy in
+//! one question. The other probes do work whose CPU this file has not
+//! measured (16.7 million handles, an ETW pool), and keep the backstop. At
+//! most one child runs at a time ([`ONE_CHILD_AT_A_TIME`]): the
 //! handle probe holds about 16.7 million kernel objects while it runs.
 //!
 //! Under the API census (`api_census.rs` re-runs every sibling binary) the
@@ -154,10 +162,16 @@ mod probe {
         }
     }
 
-    /// [`run`], for a child the host is expected to end: its stdout and its
-    /// exit code, whatever the code is. A timeout or a child that cannot
-    /// start is still a failure.
-    pub fn run_to_its_end(test: &str, role: &str, timeout: Duration) -> (String, Option<i32>) {
+    /// Start `test` again in a child as `role`, under a stall window of
+    /// `stall` and a ceiling of `cpu_ceiling` on the CPU time of its job
+    /// (`child_run::run_with_cpu_ceiling`, task GATEFLAKE-B), and what came
+    /// of it, undecided: [`run_to_its_end`] and the spin test read it.
+    pub fn launch(
+        test: &str,
+        role: &str,
+        stall: Duration,
+        cpu_ceiling: Duration,
+    ) -> child_run::Outcome {
         let _one = ONE_CHILD_AT_A_TIME
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -166,7 +180,21 @@ mod probe {
             .args([test, "--exact", "--nocapture", "--test-threads=1"])
             .env(PROBE_ENV, role);
         let what = format!("the {role} probe child");
-        match child_run::run(command, &what, timeout, Duration::from_secs(30)) {
+        child_run::run_with_cpu_ceiling(command, &what, stall, cpu_ceiling, Duration::from_secs(30))
+    }
+
+    /// [`run`], for a child the host is expected to end, and whose work is
+    /// small enough for a CPU ceiling ([`launch`]): its stdout and its exit
+    /// code, whatever the code is. A stall, a spin past the ceiling, or a
+    /// child that cannot start is still a failure, naming it.
+    pub fn run_to_its_end(
+        test: &str,
+        role: &str,
+        stall: Duration,
+        cpu_ceiling: Duration,
+    ) -> (String, Option<i32>) {
+        let what = format!("the {role} probe child");
+        match launch(test, role, stall, cpu_ceiling) {
             child_run::Outcome::Finished(done) => {
                 if let Some(text) = &done.pipes_left_open {
                     panic!("{what}: {text}");
@@ -935,15 +963,6 @@ mod o_v {
         static HANDLE_D: AtomicUsize = AtomicUsize::new(0);
         static REMOVE_B: AtomicU32 = AtomicU32::new(u32::MAX);
 
-        /// The log so far, as letters.
-        fn letters() -> String {
-            let len = LEN.load(Ordering::SeqCst).min(LOG.len());
-            LOG[..len]
-                .iter()
-                .map(|b| b.load(Ordering::SeqCst) as char)
-                .collect()
-        }
-
         fn log(byte: u8) {
             let at = LEN.fetch_add(1, Ordering::SeqCst);
             if at < LOG.len() {
@@ -1100,11 +1119,20 @@ mod o_v {
                                 ),
                                 Ordering::SeqCst,
                             );
-                            if mode == 2 {
-                                // The host may end the process in here or
-                                // later (the walker's reference on a freed
-                                // entry), so each step is printed as it
-                                // happens.
+                            if mode >= 2 {
+                                // The host may end the process when this
+                                // call returns, so each step is printed as
+                                // it happens — and this first line, before
+                                // the second removal, is what gives stdout
+                                // its buffer: **nothing below touches the
+                                // heap** until B has returned, on purpose.
+                                // The second removal frees the entry the
+                                // walker still holds, and what a later
+                                // allocation does to that memory decides
+                                // the ending (task GATEFLAKE-B, measured;
+                                // see `DoubleEnding`). `double-alloc` is
+                                // the one shape that allocates, once, to
+                                // stand for a guest that does.
                                 println!(
                                     "O-V double stage=first remove={}",
                                     SELF_REMOVE.load(Ordering::SeqCst)
@@ -1115,30 +1143,64 @@ mod o_v {
                                     ),
                                     Ordering::SeqCst,
                                 );
-                                println!(
-                                    "O-V double stage=second remove={}",
-                                    SELF_REMOVE_AGAIN.load(Ordering::SeqCst)
+                                if mode == 3 {
+                                    std::mem::forget(vec![0xEEu8; DOUBLE_ALLOC_BYTES]);
+                                }
+                                say(
+                                    &[b"O-V double stage=second remove="],
+                                    Some(SELF_REMOVE_AGAIN.load(Ordering::SeqCst)),
                                 );
                             }
                             RaiseException(super::NESTED_CODE, 0, 0, std::ptr::null());
-                            if mode == 2 {
-                                println!("O-V double stage=raised");
+                            if mode >= 2 {
+                                say(&[b"O-V double stage=raised"], None);
                             }
                         }
                     }
                 }
                 super::NESTED_CODE => {
                     log(b'b');
-                    if SELF_MODE.load(Ordering::SeqCst) == 2 {
-                        println!("O-V double stage=nested-b");
+                    if SELF_MODE.load(Ordering::SeqCst) >= 2 {
+                        say(&[b"O-V double stage=nested-b"], None);
                     }
                 }
                 _ => {}
             }
-            if SELF_MODE.load(Ordering::SeqCst) == 2 {
-                println!("O-V double stage=b-returns log={}", letters());
+            if SELF_MODE.load(Ordering::SeqCst) >= 2 {
+                let len = LEN.load(Ordering::SeqCst).min(LOG.len());
+                let mut bytes = [0u8; 16];
+                for (byte, slot) in bytes.iter_mut().zip(&LOG[..len]) {
+                    *byte = slot.load(Ordering::SeqCst);
+                }
+                say(&[b"O-V double stage=b-returns log=", &bytes[..len]], None);
             }
             CONTINUE_SEARCH
+        }
+
+        /// What the `double-alloc` shape allocates after the second
+        /// removal: one block of this many bytes, kept for the life of the
+        /// process. Four, because four is the size that produced survivors
+        /// (10 of 500 quiet; the original probe's `letters()` `String`, the
+        /// accidental source of the gate's flake, was a four-byte one):
+        /// sixteen produced none in 500 and thirty-two produced hangs
+        /// instead (19 of 300), which no oracle here wants.
+        const DOUBLE_ALLOC_BYTES: usize = 4;
+
+        /// A line on stdout with no heap use: `parts`, then `number` if
+        /// given, then a newline, through the buffer the first print of the
+        /// run already made. A write that fails aborts the child (an
+        /// `extern "system"` handler cannot unwind), which the parent names.
+        fn say(parts: &[&[u8]], number: Option<u32>) {
+            use std::io::Write as _;
+            let mut out = std::io::stdout().lock();
+            for part in parts {
+                out.write_all(part).expect("the probe child's stdout");
+            }
+            if let Some(number) = number {
+                write!(out, "{number}").expect("the probe child's stdout");
+            }
+            out.write_all(b"\n").expect("the probe child's stdout");
+            out.flush().expect("the probe child's stdout");
         }
 
         unsafe extern "system" fn sc(pointers: *mut ExceptionPointers) -> i32 {
@@ -1181,10 +1243,18 @@ mod o_v {
                 match mode {
                     "nested" => 1,
                     "double" => 2,
+                    "double-alloc" => 3,
                     _ => 0,
                 },
                 Ordering::SeqCst,
             );
+            // Both double shapes print as `double`: the parent classifies
+            // them alike.
+            let mode = if mode.starts_with("double") {
+                "double"
+            } else {
+                mode
+            };
             // SAFETY: as in `probe`.
             unsafe {
                 let previous = SetUnhandledExceptionFilter(Some(sf));
@@ -1310,40 +1380,315 @@ fn o_v_the_vectored_list_under_a_dispatch_is_the_hosts() {
     }
 }
 
-/// O-V `double` (fix round 2, N1), measured 2026-09-24: B removes itself
-/// **twice** inside its own call, then raises a second code. On the host:
+/// O-V `double` (fix round 2, N1; re-measured by task GATEFLAKE-B on
+/// 2026-09-26): B removes itself **twice** inside its own call, then raises
+/// a second code. On the host, in every one of 6,750 measured runs:
 /// - both `RemoveVectoredExceptionHandler` calls return 1;
 /// - the nested dispatch calls A and C, not B, so the second removal
-///   unlinked it at once. The log when B's call returns is `ABac`;
-/// - when B's call returns, the process ends with
-///   `STATUS_STACK_BUFFER_OVERRUN` (`0xC0000409`), a fail-fast. The walker
-///   drops its reference on the entry the second removal already freed.
+///   unlinked it at once. The log when B's call returns is `ABac`.
 ///
-/// Stable over three runs. The emulator answers the same removals and
-/// ends the run there, naming the status.
+/// What happens when B's call returns depends on **whether anything
+/// touched the heap after the second removal**. The walker still holds
+/// the entry that removal freed. When nothing allocates before B returns
+/// — the emulator's guest, and this probe's `double` shape — the process
+/// ends with `STATUS_STACK_BUFFER_OVERRUN` (`0xC0000409`), a fail-fast,
+/// every time: 2,500 of 2,500, quiet and under load. When something
+/// does, the ending is a lottery decided by what the allocation did to
+/// that memory: one four-byte block after the free let the process go on
+/// to C and F as if nothing had happened (`ABacCF`, exit 0) in 91 of 2,500
+/// runs, a sixteen-byte one changed nothing in 500, and a thirty-two-byte
+/// one hung the process (every thread waiting, no CPU) in 19 of 300. The
+/// share does not move with load: 4.2% and 3.7% survivors over two quiet
+/// series of 2,000, 5.7% over 750 under 64 spinning processes.
+///
+/// The gate's flake was this probe's own doing: until task GATEFLAKE-B it
+/// printed its log through a four-byte `String` inside the window, so the
+/// host child played the lottery while the emulator's guest did not, and
+/// "stable over three runs" was three draws of a 96% coin. The gate saw
+/// the survivor once (2026-09-25) and this test called it a host
+/// regression. Now [`DoubleEnding`] names both endings, the gated test
+/// runs the shape that allocates nothing and requires the fail-fast, and
+/// [`the_host_lottery_after_a_double_removal_with_an_allocation_reaches_each_named_ending`]
+/// runs the shape that allocates and requires both.
 const O_V_RECORDED_DOUBLE: &str = "ABac";
+
+/// The host's log when it survives the double removal: B's outer call
+/// returns, the walker goes on to C, and F continues execution.
+const O_V_RECORDED_DOUBLE_SURVIVED: &str = "ABacCF";
+
+/// One of the ways the host's process ends after the double removal (task
+/// GATEFLAKE-B): every one the host produced over 11,750 runs on
+/// 2026-09-26 (Windows 11, build 26200.8037) with at most a four-byte
+/// allocation after the second removal, and nothing it did not (a
+/// thirty-two-byte allocation there adds a hang, which no shape here
+/// makes). Add a variant only with a run that produced it. The emulator's
+/// answer is one of these by construction ([`DoubleEnding::of_emulator`]);
+/// the pinned shape must end in the first, and the allocating shape must
+/// reach each in [`O_V_DOUBLE_RUNS`] children.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum DoubleEnding {
+    /// The process fail-fasts as B's call returns: exit `0xC0000409` and
+    /// nothing printed after `stage=b-returns`. Every run of the shape
+    /// that allocates nothing; about 24 in 25 of the one that does.
+    FailFast,
+    /// The walker goes on: C and F are called, the log reads `ABacCF`, and
+    /// the process exits 0. Only the shape that allocates, about 1 run in
+    /// 25, and never fewer than 1 in 50 over any measured series.
+    Survived,
+}
+
+impl DoubleEnding {
+    /// Every ending, for the reach check.
+    const ALL: [Self; 2] = [Self::FailFast, Self::Survived];
+
+    /// Which ending a host child's stdout and exit code are; `Err` names
+    /// what is outside the set, or an invariant every run holds broken
+    /// (the two removals answer 1, the nested dispatch skips B, the log
+    /// when B returns is [`O_V_RECORDED_DOUBLE`]).
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    fn of_host(out: &str, code: Option<i32>) -> Result<Self, String> {
+        let first = probe::number(out, "O-V double stage=first", "remove");
+        let second = probe::number(out, "O-V double stage=second", "remove");
+        if (first, second) != (1, 1) {
+            return Err(format!(
+                "the two removals answered {first} and {second}, not 1 and 1"
+            ));
+        }
+        if out.contains("stage=nested-b") {
+            return Err("the nested dispatch called B after its second removal".to_string());
+        }
+        let at_return = probe::field(out, "O-V double stage=b-returns", "log");
+        if at_return != O_V_RECORDED_DOUBLE {
+            return Err(format!(
+                "the log when B returned was {at_return}, not {O_V_RECORDED_DOUBLE}"
+            ));
+        }
+        let survived = out
+            .lines()
+            .find(|line| line.contains("O-V double log="))
+            .map(|_| probe::field(out, "O-V double log=", "log"));
+        match (code.map(|c| c as u32), survived.as_deref()) {
+            (Some(STATUS_STACK_BUFFER_OVERRUN), None) => Ok(Self::FailFast),
+            (Some(0), Some(O_V_RECORDED_DOUBLE_SURVIVED)) => Ok(Self::Survived),
+            (code, survived) => Err(format!(
+                "exit {code:x?} with the final log {survived:?}: neither the fail-fast (0xC0000409, no final log) nor a survivor (0, {O_V_RECORDED_DOUBLE_SURVIVED})"
+            )),
+        }
+    }
+
+    /// Which ending the emulator's run of the same guest is: its log and
+    /// how it ended (RAX, or the error's text), from
+    /// [`emulator::o_v_self_run`]. `None` is an answer the host never
+    /// gives.
+    fn of_emulator(log: &str, ended: &Result<u64, String>) -> Option<Self> {
+        match ended {
+            Err(error)
+                if log == O_V_RECORDED_DOUBLE
+                    && error.contains("removed twice during its own call")
+                    && error.contains("0xC0000409") =>
+            {
+                Some(Self::FailFast)
+            }
+            Ok(0x600d) if log == O_V_RECORDED_DOUBLE_SURVIVED => Some(Self::Survived),
+            _ => None,
+        }
+    }
+}
+
+/// The share of host runs the rarer ending took in the allocating shape
+/// over its measured series (91 of 2,500 with the four-byte allocation,
+/// quiet, 2026-09-26/27). It sizes [`O_V_DOUBLE_RUNS`], and a test below
+/// holds the two together.
+const O_V_DOUBLE_RARER_SHARE: f64 = 0.036;
+
+/// How many host children the lottery test runs: enough that an ending
+/// the host produces at [`O_V_DOUBLE_RARER_SHARE`] is missed by all of
+/// them less than once in a million runs (0.964^400 is 4 in ten million),
+/// and at half that share about once in 1,500 — by then the measurement is
+/// stale, and the failure says to re-measure rather than to retry. About
+/// 240 ms a child quiet through `child_run`; seconds each under a heavy
+/// load, one child at a time.
+const O_V_DOUBLE_RUNS: usize = 400;
+
+/// [`O_V_DOUBLE_RUNS`] is a function of [`O_V_DOUBLE_RARER_SHARE`], not a
+/// number: lowering it without re-measuring the share goes red here.
+#[test]
+fn the_double_removal_run_count_makes_missing_the_rarer_ending_negligible() {
+    let miss = (1.0 - O_V_DOUBLE_RARER_SHARE).powi(O_V_DOUBLE_RUNS as i32);
+    assert!(
+        miss < 1e-6,
+        "{O_V_DOUBLE_RUNS} runs miss an ending the host produces {:.1}% of the time with probability {miss:.2e}, above one in a million",
+        O_V_DOUBLE_RARER_SHARE * 100.0
+    );
+}
+
+/// The emulator's answer to the double removal, the same guest as
+/// [`o_v_self_log`]'s, is one of the host's endings: today the fail-fast,
+/// naming it. A refusal with another status, a run that returns with any
+/// other log, and a nested dispatch that calls B are none of them.
+#[test]
+fn the_emulator_answers_the_double_removal_with_one_of_the_hosts_endings() {
+    let (log, ended) = emulator::o_v_self_run("double");
+    let answer = DoubleEnding::of_emulator(&log, &ended);
+    assert_eq!(
+        answer,
+        Some(DoubleEnding::FailFast),
+        "the emulator's answer to a double removal (log {log}, ended {ended:?}) is not the host's fail-fast; the host's endings are {:?}",
+        DoubleEnding::ALL
+    );
+    // The classifier refuses what the host never does.
+    for (log, ended) in [
+        (
+            "ABac",
+            Err("the handler was removed twice during its own call: 0xC0000005".to_string()),
+        ),
+        ("ABacbcCF", Ok(0x600d)),
+        ("ABacCF", Ok(0x1234)),
+        ("ABac", Ok(0x600d)),
+    ] {
+        assert_eq!(
+            DoubleEnding::of_emulator(log, &ended),
+            None,
+            "log {log}, ended {ended:?} is not one of the host's endings"
+        );
+    }
+}
+
+/// The host classifier's refusals, on shapes the host never produced
+/// (task GATEFLAKE-B's red-first cases, kept): another status, a survivor
+/// without its log, a fail-fast that printed a final log, a nested
+/// dispatch that called B.
+#[test]
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn a_host_ending_outside_the_set_is_refused_by_name() {
+    const FAIL_FAST: &str = "O-V double stage=first remove=1\nO-V double stage=second remove=1\nO-V double stage=raised\nO-V double stage=b-returns log=ABac\n";
+    const SURVIVED: &str = "O-V double stage=first remove=1\nO-V double stage=second remove=1\nO-V double stage=raised\nO-V double stage=b-returns log=ABac\nO-V double log=ABacCF remove_self=1 remove_again=1\n";
+    let fail_fast = STATUS_STACK_BUFFER_OVERRUN as i32;
+    assert_eq!(
+        DoubleEnding::of_host(FAIL_FAST, Some(fail_fast)),
+        Ok(DoubleEnding::FailFast)
+    );
+    assert_eq!(
+        DoubleEnding::of_host(SURVIVED, Some(0)),
+        Ok(DoubleEnding::Survived)
+    );
+    for (out, code, names) in [
+        (
+            FAIL_FAST,
+            Some(0xC000_0005u32 as i32),
+            "exit Some(c0000005)",
+        ),
+        (FAIL_FAST, Some(0), "exit Some(0) with the final log None"),
+        (
+            SURVIVED,
+            Some(fail_fast),
+            "exit Some(c0000409) with the final log Some(\"ABacCF\")",
+        ),
+        (FAIL_FAST, None, "exit None"),
+        (
+            "O-V double stage=first remove=1\nO-V double stage=second remove=1\nO-V double stage=nested-b\nO-V double stage=raised\nO-V double stage=b-returns log=ABacb\n",
+            Some(fail_fast),
+            "called B after its second removal",
+        ),
+        (
+            "O-V double stage=first remove=1\nO-V double stage=second remove=0\nO-V double stage=raised\nO-V double stage=b-returns log=ABac\n",
+            Some(fail_fast),
+            "answered 1 and 0",
+        ),
+    ] {
+        let refused = DoubleEnding::of_host(out, code).expect_err("outside the set");
+        assert!(
+            refused.contains(names),
+            "the refusal of exit {code:x?} must say `{names}`: {refused}"
+        );
+    }
+}
 
 /// `STATUS_STACK_BUFFER_OVERRUN`, the exit code of a fail-fast.
 const STATUS_STACK_BUFFER_OVERRUN: u32 = 0xC000_0409;
+
+/// The ceiling on the CPU time of the `o-v-double` child's job (task
+/// GATEFLAKE-B; the module doc says why a ceiling and not a shorter
+/// backstop). Its work is three handler calls and one nested raise, and a
+/// whole run of it — process start, the test harness, the probe — is 9 to
+/// 22 ms of wall clock on a quiet host (2000 runs, 2026-09-26), so a job at
+/// this much CPU has done a thousand times its work: it is walking the list
+/// it tore, round and round. The stall window never sees that (CPU is
+/// progress) and the four-hour backstop names it in four hours.
+const O_V_DOUBLE_CPU_CEILING: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// **A probe child that spins is named at its CPU ceiling, not at the
+/// four-hour backstop** (task GATEFLAKE-B). This binary again, as a child
+/// that prints one line and then spins for ever, under a 2 s ceiling: the
+/// outcome must be a kill that says the child spent its ceiling and quotes
+/// its line. Nothing here judges the wall clock, which a loaded host owns:
+/// the spinner accrues its 2 s of CPU as slowly as the host lets it, and
+/// the verdict is the same.
+#[test]
+fn a_probe_child_that_spins_is_killed_at_its_cpu_ceiling_and_named() {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        if probe::role().as_deref() == Some("spin") {
+            println!("SPIN: ready, and now spinning");
+            let mut x = 1u64;
+            loop {
+                x = std::hint::black_box(x)
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+            }
+        }
+    }
+    if host_leg_skips() {
+        return;
+    }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        let ceiling = std::time::Duration::from_secs(2);
+        let outcome = probe::launch(
+            "a_probe_child_that_spins_is_killed_at_its_cpu_ceiling_and_named",
+            "spin",
+            std::time::Duration::from_secs(60),
+            ceiling,
+        );
+        let report = match outcome {
+            child_run::Outcome::TimedOut { report, .. } => report,
+            other => {
+                panic!("a child spinning for ever under a 2 s CPU ceiling came back as {other:?}")
+            }
+        };
+        assert!(
+            report.starts_with("the spin probe child (pid ")
+                && report.contains("spent")
+                && report.contains("past the 2 s ceiling")
+                && report.contains("SPIN: ready, and now spinning"),
+            "the failure must name the child, say it spent its CPU ceiling, and quote its line: {report}"
+        );
+        eprintln!("spin probe: {report}");
+    }
+}
 
 #[test]
 fn o_v_a_handler_removed_twice_during_its_own_call_ends_the_process_as_on_the_host() {
     #[cfg(all(windows, target_arch = "x86_64"))]
     {
-        if probe::role().as_deref() == Some("o-v-double") {
-            o_v::host::probe_self("double");
-            return;
+        match probe::role().as_deref() {
+            Some("o-v-double") => {
+                o_v::host::probe_self("double");
+                return;
+            }
+            Some("o-v-double-alloc") => {
+                o_v::host::probe_self("double-alloc");
+                return;
+            }
+            _ => {}
         }
     }
     let (log, ended) = emulator::o_v_self_run("double");
+    let answer = DoubleEnding::of_emulator(&log, &ended);
     assert_eq!(
-        log, O_V_RECORDED_DOUBLE,
-        "the emulator's nested dispatch after a double removal is not the host's"
-    );
-    let error = ended.expect_err("the run must end where the host's process ends");
-    assert!(
-        error.contains("removed twice during its own call") && error.contains("0xC0000409"),
-        "the run ended, but not naming the host's fail-fast: {error}"
+        answer,
+        Some(DoubleEnding::FailFast),
+        "the emulator's answer to a double removal (log {log}, ended {ended:?}) is not the host's fail-fast"
     );
 
     if host_leg_skips() {
@@ -1351,27 +1696,94 @@ fn o_v_a_handler_removed_twice_during_its_own_call_ends_the_process_as_on_the_ho
     }
     #[cfg(all(windows, target_arch = "x86_64"))]
     {
+        // The pinned shape: nothing touches the heap between the second
+        // removal and B's return, as nothing does in the emulator's guest.
+        // One ending, every time (2,500 of 2,500 measured); the lottery a
+        // guest that allocates there plays is the ignored test below.
         let (out, code) = probe::run_to_its_end(
             "o_v_a_handler_removed_twice_during_its_own_call_ends_the_process_as_on_the_host",
             "o-v-double",
             std::time::Duration::from_secs(60),
+            O_V_DOUBLE_CPU_CEILING,
         );
-        eprintln!("O-V double: host exit {code:x?}; emulator log={log}, run ended: {error}");
+        let ending = DoubleEnding::of_host(&out, code);
+        eprintln!(
+            "O-V double: host child ended {ending:?} (exit {code:x?}); the emulator answers {answer:?} (log {log}, {})",
+            match &ended {
+                Ok(value) => format!("returned {value:#x}"),
+                Err(error) => format!("the run ended: {error}"),
+            }
+        );
         assert_eq!(
-            code.map(|c| c as u32),
-            Some(STATUS_STACK_BUFFER_OVERRUN),
-            "the host's process no longer fail-fasts after a double removal:\n{out}"
+            ending,
+            Ok(DoubleEnding::FailFast),
+            "the host's process, allocating nothing after the second removal, did not fail-fast — measured 2,500 of 2,500 on 2026-09-26 (task GATEFLAKE-B); if this host now does otherwise, re-measure with the report's method rather than retrying:\n{out}"
         );
-        assert_eq!(probe::number(&out, "O-V double stage=first", "remove"), 1);
-        assert_eq!(probe::number(&out, "O-V double stage=second", "remove"), 1);
+    }
+}
+
+/// **The lottery, named** (task GATEFLAKE-B): the same double removal with
+/// **one four-byte allocation** after the second one — a guest that touches
+/// the heap while the walker still holds the entry it freed. Then the host
+/// has two endings, [`DoubleEnding::FailFast`] in about 24 runs of 25 and
+/// [`DoubleEnding::Survived`] in the rest, and nothing else in 2,500 runs.
+/// This runs [`O_V_DOUBLE_RUNS`] host children and requires every child to
+/// end in one of the two and every one of the two to be reached, so an
+/// ending named here that the host no longer produces — or one it produces
+/// that is not named — is a failure by name. The emulator does not model
+/// what freed memory holds; its answer is the fail-fast, one of the two.
+///
+/// Ignored, not gated: 400 children cost 97 s on a quiet host through
+/// `child_run` (about 240 ms a child) and minutes under load, for a claim
+/// that changes only when Windows does. Run it by name:
+/// `cargo test -p rdex --test guest_limits_host_oracle the_host_lottery -- --ignored --nocapture`
+/// prints the tally. Last run 2026-09-27: `{FailFast: 390, Survived: 10}`
+/// through this test's shape's ancestor, and 1,919 / 81 over the 2,000
+/// bare runs in the report.
+#[test]
+#[ignore = "400 host children, about 100 s quiet and minutes under load; run by name (task GATEFLAKE-B)"]
+fn the_host_lottery_after_a_double_removal_with_an_allocation_reaches_each_named_ending() {
+    let (log, ended) = emulator::o_v_self_run("double");
+    let answer = DoubleEnding::of_emulator(&log, &ended).unwrap_or_else(|| {
+        panic!(
+            "the emulator's answer to a double removal (log {log}, ended {ended:?}) is none of the host's endings {:?}",
+            DoubleEnding::ALL
+        )
+    });
+    if host_leg_skips() {
+        return;
+    }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        let mut reached = std::collections::BTreeMap::<DoubleEnding, usize>::new();
+        for run in 1..=O_V_DOUBLE_RUNS {
+            let (out, code) = probe::run_to_its_end(
+                "o_v_a_handler_removed_twice_during_its_own_call_ends_the_process_as_on_the_host",
+                "o-v-double-alloc",
+                std::time::Duration::from_secs(60),
+                O_V_DOUBLE_CPU_CEILING,
+            );
+            let ending = DoubleEnding::of_host(&out, code).unwrap_or_else(|why| {
+                panic!(
+                    "host child {run} of {O_V_DOUBLE_RUNS}: an ending outside {:?}: {why}\n{out}",
+                    DoubleEnding::ALL
+                )
+            });
+            *reached.entry(ending).or_default() += 1;
+        }
+        eprintln!(
+            "O-V double-alloc: host endings over {O_V_DOUBLE_RUNS} children: {reached:?}; the emulator answers {answer:?}"
+        );
+        for ending in DoubleEnding::ALL {
+            assert!(
+                reached.contains_key(&ending),
+                "the host never produced {ending:?} in {O_V_DOUBLE_RUNS} children ({reached:?}). The set of endings was measured on 2026-09-26, when the rarer one took {:.1}% of runs; this host no longer matches it, so re-measure (the task GATEFLAKE-B report has the method) and rewrite DoubleEnding and O_V_DOUBLE_RARER_SHARE rather than retrying",
+                O_V_DOUBLE_RARER_SHARE * 100.0
+            );
+        }
         assert!(
-            !out.contains("stage=nested-b"),
-            "the host's nested dispatch called B after its second removal:\n{out}"
-        );
-        assert_eq!(
-            probe::field(&out, "O-V double stage=b-returns", "log"),
-            log,
-            "the host's log when B returned (left) is not the emulator's (right)"
+            reached.contains_key(&answer),
+            "the emulator answers {answer:?}, which this host never produced in {O_V_DOUBLE_RUNS} children ({reached:?})"
         );
     }
 }

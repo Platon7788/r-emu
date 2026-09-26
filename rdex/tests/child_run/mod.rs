@@ -36,7 +36,11 @@
 //!   still gets some CPU, and a child blocked on a wait gets none and says
 //!   nothing. A child hung in a **spin** burns CPU, which counts as
 //!   progress: only the backstop ends it, and the caller chooses the
-//!   backstop knowing that (GATEFLAKE-A fix round 2, N1).
+//!   backstop knowing that (GATEFLAKE-A fix round 2, N1) — or, for a child
+//!   whose work is known to be small, sets a **CPU ceiling**
+//!   ([`run_with_cpu_ceiling`], task GATEFLAKE-B): a job past that much CPU
+//!   is spinning, and a loaded host cannot bring a slow child to it, since
+//!   starvation lowers CPU time and never raises it.
 //! - **A heartbeat.** While a child runs longer than the heartbeat interval,
 //!   a line goes to this process's real stderr every interval, with the
 //!   child's last line — so a slow child and a stuck one look different in
@@ -142,11 +146,13 @@ struct Collected {
 }
 
 /// What ends a child that has not ended by itself: no progress (job CPU
-/// time or output) for `stall`, or the wall clock past `backstop`.
+/// time or output) for `stall`, the wall clock past `backstop`, or, where
+/// the caller set one, the CPU time of its job past `cpu`.
 #[derive(Clone, Copy)]
 struct Limit {
     stall: Duration,
     backstop: Duration,
+    cpu: Option<Duration>,
 }
 
 /// The wall-clock backstop [`run`] keeps behind its stall window: four
@@ -193,7 +199,49 @@ pub fn run_until_stalled(
     backstop: Duration,
     heartbeat: Duration,
 ) -> Outcome {
-    run_with(command, name, Limit { stall, backstop }, heartbeat)
+    run_with(
+        command,
+        name,
+        Limit {
+            stall,
+            backstop,
+            cpu: None,
+        },
+        heartbeat,
+    )
+}
+
+/// [`run`], with a ceiling on the **CPU time** of the child's job as well
+/// (task GATEFLAKE-B). For a child whose work is known and small — the
+/// vectored-handler probes of `guest_limits_host_oracle.rs` make a few
+/// handler calls and are done in milliseconds — a job that has burnt
+/// `cpu_ceiling` of CPU is spinning (a walk of a torn list, a re-raise for
+/// ever), and neither the stall window nor the four-hour backstop would
+/// name it for hours: its CPU keeps moving, which is progress. A loaded
+/// host lowers a child's CPU time and never raises it, so this ceiling is
+/// the one limit here that starvation cannot reach: it separates a spin
+/// from a slow host, where a shorter wall-clock backstop would ask both
+/// questions at once. The outcome is [`Outcome::TimedOut`], whose report
+/// says the child spent its CPU ceiling. The ceiling is read at the CPU
+/// sample, every [`CPU_SAMPLE`], so a spin is named within that of
+/// crossing it.
+pub fn run_with_cpu_ceiling(
+    command: Command,
+    name: &str,
+    stall: Duration,
+    cpu_ceiling: Duration,
+    heartbeat: Duration,
+) -> Outcome {
+    run_with(
+        command,
+        name,
+        Limit {
+            stall,
+            backstop: DEFAULT_BACKSTOP,
+            cpu: Some(cpu_ceiling),
+        },
+        heartbeat,
+    )
 }
 
 fn run_with(mut command: Command, name: &str, limit: Limit, heartbeat: Duration) -> Outcome {
@@ -249,6 +297,8 @@ fn run_with(mut command: Command, name: &str, limit: Limit, heartbeat: Duration)
         Exited(ExitStatus),
         OutOfTime,
         Stalled,
+        /// Its job's CPU time reached the caller's ceiling: a spin.
+        Spent(Duration),
         WaitFailed(std::io::Error),
     }
     let cpu_of = |child: &Child| match &job {
@@ -280,6 +330,11 @@ fn run_with(mut command: Command, name: &str, limit: Limit, heartbeat: Duration)
             if cpu > last_cpu {
                 last_cpu = cpu;
                 progress_at = Instant::now();
+            }
+            if let (Some(ceiling), Some(spent)) = (limit.cpu, cpu)
+                && spent >= ceiling
+            {
+                break Ended::Spent(spent);
             }
             next_sample = elapsed + CPU_SAMPLE;
         }
@@ -326,7 +381,7 @@ fn run_with(mut command: Command, name: &str, limit: Limit, heartbeat: Duration)
                 ),
             };
         }
-        ended @ (Ended::OutOfTime | Ended::Stalled) => {
+        ended @ (Ended::OutOfTime | Ended::Stalled | Ended::Spent(_)) => {
             // Kill the child and everything in its job, then collect what it
             // had printed.
             kill(&mut child, job.as_ref());
@@ -345,6 +400,11 @@ fn run_with(mut command: Command, name: &str, limit: Limit, heartbeat: Duration)
                 Ended::Stalled => format!(
                     "made no progress for {} s (no CPU time in its job and no line of output; {cpu} of CPU in all)",
                     limit.stall.as_secs()
+                ),
+                Ended::Spent(spent) => format!(
+                    "spent {:.1} s of CPU in its job, past the {} s ceiling its caller set for work that takes milliseconds: a spin, not a slow host (a loaded host lowers a child's CPU time and never raises it)",
+                    spent.as_secs_f64(),
+                    limit.cpu.unwrap_or_default().as_secs()
                 ),
                 _ => format!(
                     "was still making progress at the {} s backstop ({cpu} of CPU)",

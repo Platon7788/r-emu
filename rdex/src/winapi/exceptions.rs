@@ -972,9 +972,18 @@ const FIRST_VECTORED_HANDLE: u64 = 0x0000_7FFE_2000_0010;
 /// Fix round 2 measured the corner after that: a handler that removes
 /// itself **twice** during its own call gets 1 both times, the second
 /// removal unlinks it at once (the nested dispatch that follows does not
-/// call it), and when the call returns the host ends the process with
-/// `STATUS_STACK_BUFFER_OVERRUN`. This list answers the same and the run
-/// ends there, naming it (`torn`).
+/// call it), and when the call returns the host's process ends with
+/// `STATUS_STACK_BUFFER_OVERRUN` — every time, **provided nothing touched
+/// the heap after the second removal** (2,500 of 2,500, task GATEFLAKE-B,
+/// 2026-09-26). The walker still holds the entry that removal freed, and
+/// a guest that allocates before the call returns plays a lottery with
+/// what the allocation did to that memory: one four-byte block let the
+/// process go on to the next handler as if nothing had happened in 91 of
+/// 2,500 runs, and a thirty-two-byte one hung it in 19 of 300. This list
+/// answers the fail-fast, the one ending of the guest that allocates
+/// nothing and the one that names the tear, and the run ends there
+/// (`torn`); the oracle (`tests/guest_limits_host_oracle.rs`) pins the
+/// first shape in the gate and names both endings of the second.
 ///
 /// **Unmeasured ([I]):** a handler call **abandoned by an unwind** — a
 /// nested exception inside the handler handled by a frame outside it, or a
@@ -1106,11 +1115,13 @@ impl VectoredList {
     /// A **second** removal of such a handler, while the call is still in
     /// flight, is measured too (O-V `double`, fix round 2): the host answers
     /// 1 again and unlinks it at once — the nested dispatch that follows
-    /// does not call it — and when the call returns, the host ends the
-    /// process with `STATUS_STACK_BUFFER_OVERRUN` (a fail-fast on the list
-    /// entry it had already freed). So the second removal answers `true` and
+    /// does not call it — and when the call returns, the host's process
+    /// ends with `STATUS_STACK_BUFFER_OVERRUN` (a fail-fast on the list
+    /// entry it had already freed), every time when nothing allocates in
+    /// between and in about 24 runs of 25 when something does (task
+    /// GATEFLAKE-B, 2026-09-26). So the second removal answers `true` and
     /// unlinks, and the position is remembered in `torn` for
-    /// [`end_call`](Self::end_call) to report.
+    /// [`end_call`](Self::end_call) to report as the fail-fast.
     fn remove(&mut self, handle: u64) -> bool {
         let Some(&seq) = self.by_handle.get(&handle) else {
             return false;
@@ -2325,10 +2336,12 @@ impl WindowsEnvironment {
             let ended = self.state.exceptions.vectored.end_call(at);
             let outcome = outcome?;
             if ended.is_err() {
-                // Measured (O-V `double`): the host fail-fasts the process
-                // here, so the run ends, naming it.
+                // Measured (O-V `double`, re-measured by task GATEFLAKE-B):
+                // the host fail-fasts the process here, every time when the
+                // handler allocated nothing after its second removal, so
+                // the run ends, naming it.
                 return Err(EmulatorError::HookError(format!(
-                    "the vectored exception handler at {handler:#x} was removed twice during its own call (RemoveVectoredExceptionHandler answered 1 both times, and the second removal unlinked it); when that call returns, Windows ends the process with STATUS_STACK_BUFFER_OVERRUN (0xC0000409), measured, so the run ends here"
+                    "the vectored exception handler at {handler:#x} was removed twice during its own call (RemoveVectoredExceptionHandler answered 1 both times, and the second removal unlinked it); when that call returns, Windows ends the process with STATUS_STACK_BUFFER_OVERRUN (0xC0000409), measured (every time unless the handler allocated after the second removal, when the freed entry is a lottery), so the run ends here"
                 )));
             }
             match outcome {
