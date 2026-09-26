@@ -869,13 +869,15 @@ impl<'a> MemoryTrait for MinidumpMemory<'a> {
     /// a 1-byte [`AccessKind::Read`] — the same convention `OwnedMemory` uses.
     /// A caller that knows the access was really a fetch relabels it.
     fn permissions(&self, addr: u64) -> Result<Permission> {
-        let region = self
-            .find_region(addr)
-            .ok_or(EmulatorError::UnmappedMemory {
+        // Built on the miss only, as `remu64::OwnedMemory::permissions` says
+        // why: the engine asks this twice per instruction (task PERFREG).
+        let Some(region) = self.find_region(addr) else {
+            return Err(EmulatorError::UnmappedMemory {
                 address: addr,
                 size: 1,
                 kind: AccessKind::Read,
-            })?;
+            });
+        };
         Ok(region.permissions)
     }
 

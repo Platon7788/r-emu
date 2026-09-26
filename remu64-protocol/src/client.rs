@@ -383,7 +383,7 @@ impl<const PS: u64> RemoteMemory<PS> {
         while offset < len {
             let (start, decl) =
                 self.declared_containing(current)
-                    .ok_or(EmulatorError::UnmappedMemory {
+                    .ok_or_else(|| EmulatorError::UnmappedMemory {
                         address: current,
                         size: len - offset,
                         kind,
@@ -480,13 +480,16 @@ impl<const PS: u64> MemoryTrait<PS> for RemoteMemory<PS> {
     /// and `MinidumpMemory` both use; the engine's executability check
     /// relabels it.
     fn permissions(&self, addr: u64) -> Result<Permission> {
-        self.declared_containing(addr)
-            .map(|(_, decl)| decl.perms)
-            .ok_or(EmulatorError::UnmappedMemory {
+        // Built on the miss only, as `remu64::OwnedMemory::permissions` says
+        // why: the engine asks this twice per instruction (task PERFREG).
+        let Some((_, decl)) = self.declared_containing(addr) else {
+            return Err(EmulatorError::UnmappedMemory {
                 address: addr,
                 size: 1,
                 kind: AccessKind::Read,
-            })
+            });
+        };
+        Ok(decl.perms)
     }
 
     /// One `ReadRequest`, every time. See the module docs on why there is no

@@ -627,13 +627,13 @@ pub trait MemoryTrait<const PS: u64 = DEFAULT_PAGE_SIZE> {
         let mut current_addr = addr;
 
         while offset < buf.len() {
-            let region = self
-                .find_region(current_addr)
-                .ok_or(EmulatorError::UnmappedMemory {
-                    address: current_addr,
-                    size: buf.len() - offset,
-                    kind: AccessKind::Read,
-                })?;
+            let region =
+                self.find_region(current_addr)
+                    .ok_or_else(|| EmulatorError::UnmappedMemory {
+                        address: current_addr,
+                        size: buf.len() - offset,
+                        kind: AccessKind::Read,
+                    })?;
 
             if !region.permissions.contains(Permission::READ) {
                 return Err(EmulatorError::PermissionDenied {
@@ -697,13 +697,14 @@ pub trait MemoryTrait<const PS: u64 = DEFAULT_PAGE_SIZE> {
         // The whole store inside one region, which is nearly every store: one
         // lookup, one copy, and no second walk.
         {
-            let region = self
-                .find_region_mut(addr)
-                .ok_or(EmulatorError::UnmappedMemory {
+            // Built on the miss only; see `OwnedMemory::permissions`.
+            let Some(region) = self.find_region_mut(addr) else {
+                return Err(EmulatorError::UnmappedMemory {
                     address: addr,
                     size: data.len(),
                     kind: AccessKind::Write,
-                })?;
+                });
+            };
             if !region.permissions.contains(Permission::WRITE) {
                 return Err(EmulatorError::PermissionDenied {
                     address: addr,
@@ -739,13 +740,13 @@ pub trait MemoryTrait<const PS: u64 = DEFAULT_PAGE_SIZE> {
             let mut offset = 0;
             let mut current_addr = addr;
             while offset < data.len() {
-                let region =
-                    self.find_region_mut(current_addr)
-                        .ok_or(EmulatorError::UnmappedMemory {
-                            address: current_addr,
-                            size: data.len() - offset,
-                            kind: AccessKind::Write,
-                        })?;
+                let region = self.find_region_mut(current_addr).ok_or_else(|| {
+                    EmulatorError::UnmappedMemory {
+                        address: current_addr,
+                        size: data.len() - offset,
+                        kind: AccessKind::Write,
+                    }
+                })?;
                 if !region.permissions.contains(Permission::WRITE) {
                     return Err(EmulatorError::PermissionDenied {
                         address: current_addr,
@@ -764,13 +765,13 @@ pub trait MemoryTrait<const PS: u64 = DEFAULT_PAGE_SIZE> {
         let mut current_addr = addr;
 
         while offset < data.len() {
-            let region =
-                self.find_region_mut(current_addr)
-                    .ok_or(EmulatorError::UnmappedMemory {
-                        address: current_addr,
-                        size: data.len() - offset,
-                        kind: AccessKind::Write,
-                    })?;
+            let region = self.find_region_mut(current_addr).ok_or_else(|| {
+                EmulatorError::UnmappedMemory {
+                    address: current_addr,
+                    size: data.len() - offset,
+                    kind: AccessKind::Write,
+                }
+            })?;
 
             if !region.permissions.contains(Permission::WRITE) {
                 return Err(EmulatorError::PermissionDenied {
@@ -815,13 +816,13 @@ pub trait MemoryTrait<const PS: u64 = DEFAULT_PAGE_SIZE> {
         let mut current_addr = addr;
 
         while offset < data.len() {
-            let region =
-                self.find_region_mut(current_addr)
-                    .ok_or(EmulatorError::UnmappedMemory {
-                        address: current_addr,
-                        size: data.len() - offset,
-                        kind: AccessKind::Write,
-                    })?;
+            let region = self.find_region_mut(current_addr).ok_or_else(|| {
+                EmulatorError::UnmappedMemory {
+                    address: current_addr,
+                    size: data.len() - offset,
+                    kind: AccessKind::Write,
+                }
+            })?;
 
             let region_offset = region.offset(current_addr);
             let available = region.size() - region_offset;
@@ -1028,13 +1029,21 @@ impl<const PS: u64> MemoryTrait<PS> for OwnedMemory<PS> {
     /// a 1-byte [`AccessKind::Read`]; a caller that knows better — the engine's
     /// executability check, for one — relabels it.
     fn permissions(&self, addr: u64) -> Result<Permission> {
-        let region = self
-            .find_region(addr)
-            .ok_or(EmulatorError::UnmappedMemory {
+        // The error is built on the miss only, never on the hit. This runs
+        // twice per executed instruction (`check_executable`), and an
+        // `ok_or(EmulatorError::..)` here built one on every call and dropped
+        // it on every hit, through `EmulatorError`'s out-of-line drop glue
+        // (task PERFREG; the figures are in `remu64/benches/perf.recorded`).
+        // `let .. else` rather than `ok_or_else`, because clippy's
+        // `unnecessary_lazy_evaluations` calls a closure around a plain enum
+        // literal unnecessary and asks for exactly that eager form back.
+        let Some(region) = self.find_region(addr) else {
+            return Err(EmulatorError::UnmappedMemory {
                 address: addr,
                 size: 1,
                 kind: AccessKind::Read,
-            })?;
+            });
+        };
         Ok(region.permissions)
     }
 
@@ -1677,13 +1686,13 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
                 // `find_region_mut`, not `find_region`: the same lookup the
                 // commit loop below uses, for the reason
                 // [`MemoryTrait::write`] gives (re-review finding M-9).
-                let region = self
-                    .find_region_mut(probe)
-                    .ok_or(EmulatorError::UnmappedMemory {
-                        address: probe,
-                        size: (access_end - probe) as usize,
-                        kind: AccessKind::Write,
-                    })?;
+                let region =
+                    self.find_region_mut(probe)
+                        .ok_or_else(|| EmulatorError::UnmappedMemory {
+                            address: probe,
+                            size: (access_end - probe) as usize,
+                            kind: AccessKind::Write,
+                        })?;
                 if !region.permissions.contains(Permission::WRITE) {
                     return Err(EmulatorError::PermissionDenied {
                         address: probe,
@@ -1711,13 +1720,13 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
                     .map_err(|e| restate_fault(e, current_addr, access_end, AccessKind::Write))?;
             }
 
-            let region =
-                self.find_region_mut(current_addr)
-                    .ok_or(EmulatorError::UnmappedMemory {
-                        address: current_addr,
-                        size: data.len() - offset,
-                        kind: AccessKind::Write,
-                    })?;
+            let region = self.find_region_mut(current_addr).ok_or_else(|| {
+                EmulatorError::UnmappedMemory {
+                    address: current_addr,
+                    size: data.len() - offset,
+                    kind: AccessKind::Write,
+                }
+            })?;
 
             if !region.permissions.contains(Permission::WRITE) {
                 return Err(EmulatorError::PermissionDenied {
@@ -1761,13 +1770,13 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
                     .map_err(|e| restate_fault(e, current_addr, access_end, AccessKind::Write))?;
             }
 
-            let region =
-                self.find_region_mut(current_addr)
-                    .ok_or(EmulatorError::UnmappedMemory {
-                        address: current_addr,
-                        size: data.len() - offset,
-                        kind: AccessKind::Write,
-                    })?;
+            let region = self.find_region_mut(current_addr).ok_or_else(|| {
+                EmulatorError::UnmappedMemory {
+                    address: current_addr,
+                    size: data.len() - offset,
+                    kind: AccessKind::Write,
+                }
+            })?;
 
             let region_offset = region.offset(current_addr);
             let available = region.size() - region_offset;

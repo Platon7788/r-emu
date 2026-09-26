@@ -740,7 +740,45 @@
 
 host: Intel Core i7-11700, 8 cores / 16 threads, 2.50 GHz base, Windows 11 Pro 26200, quiet but not bare (see the preamble)
 measured: 2026-09-18, the commit this file is part of (wave 2 merged on top of 2318f3c), rustc 1.98.1 (48a229cea 2026-09-01)
-engine-digest: 7a08df53a2ff4104 40
+engine-digest: 9b8451bd38830d38 40
+note: Re-digested on 2026-09-26 (wave 6 task PERFREG) with a note, NOT a
+note: re-take: the controller re-takes this record on an idle host after
+note: PERFREG's review, because the host was not idle while the task ran
+note: (a foreign VectRE test held a core and other lanes built). The
+note: figures below therefore still describe 2026-09-18, and they MAY
+note: have moved; the task's own interleaved A/B is in its report.
+note: THE STEP AT 6064b55, AND ITS MECHANISM. ERRSIZE boxed the two
+note: far-transfer payloads, which own a `String`, so `EmulatorError`'s
+note: drop glue grew a frame and a non-tail call and LLVM stopped inlining
+note: it: 5 out-of-line call sites at 6eb1857, 237 at 6064b55
+note: (codegen-units=1 build of `ratios`). Three ran per instruction,
+note: because `OwnedMemory::permissions` (twice per instruction, from
+note: `check_executable`, which the call pushed out of line) and
+note: `MemoryTrait::read` (the fetch) answered a hit with
+note: `find_region(..).ok_or(EmulatorError::UnmappedMemory {..})?`:
+note: an error built on every call and dropped on every hit. The bench
+note: retired 12% more instructions (PMC InstructionRetired, same run
+note: shape). The fix builds the error on the miss only, in every
+note: `MemoryTrait` backing (remu64, rdex, remu64-protocol), and the xtask
+note: test `no_engine_or_memory_path_builds_an_error_it_may_drop_on_success`
+note: refuses the eager shape, which clippy's `unnecessary_lazy_evaluations`
+note: would otherwise ask for back. The 32-byte `Result` is kept.
+note: WHAT IT BOUGHT. In a hot_loop-only harness (layout-neutral: the same
+note: engine in a different binary), 6 interleaved rounds, median ns/insn,
+note: host under load: 6eb1857 35.7, main 43.8, PERFREG 35.9. In `ratios` at
+note: cg1, `straight_line` and `cold_line` are back on 6eb1857 (40.4 vs
+note: 40.1, 65.6 vs 65.7) and `hot_loop` is 42.7 against 36.9 (main 46.1).
+note: THE REST OF hot_loop IS LAYOUT, AND IT WAS SHOWN RATHER THAN ASSUMED:
+note: a branch-mispredict storm (PMC BranchMispredictsRetired about 15x
+note: 6eb1857's) on always-taken `?` branches in `execute_inc`,
+note: `read_operand` and `update_flags_arithmetic_iced` -- code PERFREG
+note: did not touch and whose control flow is identical to 6eb1857's. It
+note: is present in main's binaries and in some fixed binaries and not in
+note: others, and an alignment-only rebuild of the fix
+note: (`-align-all-functions=6 -align-all-nofallthru-blocks=5`) takes it
+note: from 1761 samples to 140, 6eb1857's level. Whoever re-centres this
+note: record should expect `hot_loop` to be the workload that moves with
+note: layout, and should read `straight_line` for the engine's cost.
 note: Re-digested on 2026-09-25 (wave 6 task COWSNAP, rebased onto 47670c3)
 note: with a note, NOT a re-take. The task makes `CowMemory`'s clone O(1)
 note: (the overlay's page map and every page behind an `Arc`, `make_mut` on
