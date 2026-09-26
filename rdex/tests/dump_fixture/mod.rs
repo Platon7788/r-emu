@@ -1200,14 +1200,32 @@ mod dumps {
         // child in `dump_writer_test.rs`; the in-process writer failed the
         // same way in the same probe when it did not deadlock first). The
         // next attempt snapshots a list that has moved on. Only those two
-        // codes are retried, a bounded number of times, and every retry is
-        // said on the helper's stderr, which the parent counts
-        // (`run_helper_process`) and, in a strict run, fails on.
+        // codes are retried, and every retry is said on the helper's stderr,
+        // which the parent counts (`run_helper_process`) and, in a strict
+        // run, fails on.
+        //
+        // **Bounded by time, not by a count** (task GATEFLAKE-A gate
+        // follow-up). The bound was five attempts. A snapshot fails while a
+        // loader thread of the target is stopped half way through changing
+        // the module list, and on a busy host that thread waits longer for
+        // the CPU, so consecutive attempts fail together more often: ten
+        // loaded runs of the loader-stress child reached "attempt 4 of 5" on
+        // one dump, and five in a row is the child's test failing in seconds,
+        // which is the shape of the merge gate's red (the census recorded the
+        // sibling as finished in under 32 s). A fixed count passes on a quiet
+        // host and fails on a busy one. Now the attempts go on, with a pause
+        // that lets the target's loader thread finish, for up to half this
+        // helper's watchdog, so a list that never settles is still a named
+        // failure.
         const RETRIED: [&str; 2] = ["failed: 0x80070018", "failed: 0x8007012b"];
-        const ATTEMPTS: usize = 5;
+        let retrying_since = std::time::Instant::now();
+        // Half the watchdog: the retries end, by name, well before the
+        // watchdog would end the helper for them.
+        let retry_window = watchdog / 2;
+        const RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(10);
         let mut failures = Vec::new();
         let mut result = Err(String::new());
-        for attempt in 1..=ATTEMPTS {
+        for attempt in 1.. {
             result = call_writer(
                 process,
                 pid,
@@ -1220,17 +1238,21 @@ mod dumps {
             );
             match &result {
                 Err(message) if RETRIED.iter().any(|code| message.ends_with(code)) => {
-                    eprintln!("dump helper: attempt {attempt} of {ATTEMPTS}: {message}");
+                    eprintln!("dump helper: attempt {attempt} failed and is retried: {message}");
                     failures.push(message.clone());
+                    if retrying_since.elapsed() >= retry_window {
+                        result = Err(format!(
+                            "every one of {} attempts in {} s failed: {}",
+                            failures.len(),
+                            retry_window.as_secs(),
+                            failures.join("; ")
+                        ));
+                        break;
+                    }
+                    std::thread::sleep(RETRY_PAUSE);
                 }
                 _ => break,
             }
-        }
-        if result.is_err() && failures.len() == ATTEMPTS {
-            result = Err(format!(
-                "every one of {ATTEMPTS} attempts failed: {}",
-                failures.join("; ")
-            ));
         }
         // SAFETY: the handle opened above, closed once.
         unsafe { win32::CloseHandle(process) };
