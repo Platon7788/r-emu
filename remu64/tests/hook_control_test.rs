@@ -715,6 +715,23 @@ const INC_RAX_FOREVER: [u8; 5] = [0x48, 0xFF, 0xC0, 0xEB, 0xFB];
 /// The `>= ` direction is deliberately *not* claimed: `elapsed() >= timeout`
 /// and `elapsed() > timeout` differ only if the clock lands on exactly that
 /// nanosecond, so no test can tell them apart and none should pretend to.
+///
+/// **"Not before" is judged on the clock the engine uses, not on RAX alone**
+/// (task GATEFLAKE-A fix round 1, M2). The engine takes its start time, then
+/// checks the timeout before the first instruction. A host that holds this
+/// thread off for more than the 1 ms between the two stops a correct run
+/// with RAX at zero, which "RAX > 0" read as a check that fires early. So:
+///
+/// - The call must take at least the timeout on the wall clock, measured
+///   from before it. The engine's start time is later than that instant, and
+///   a correct engine stops only once the timeout has passed since its start,
+///   so no load can make this red; a check that fires early returns in
+///   microseconds on any host that lets this thread run.
+/// - RAX > 0 is required unless the call took the timeout **and** ran
+///   nothing: then the host held the thread past the whole timeout before
+///   the first instruction, which is starvation (the controller's R8
+///   ruling). It is printed by name, and it is neither a pass of "the loop
+///   ran" nor a failure of the engine.
 #[test]
 fn a_nonzero_timeout_ends_a_run_that_would_otherwise_never_finish() {
     let mut e = engine();
@@ -723,13 +740,31 @@ fn a_nonzero_timeout_ends_a_run_that_would_otherwise_never_finish() {
 
     // Microseconds. Small enough to keep the suite quick, long enough that a
     // great many iterations fit inside it.
-    e.emu_start(CODE, 0, 1_000, 0)
+    const TIMEOUT_US: u64 = 1_000;
+    let timeout = std::time::Duration::from_micros(TIMEOUT_US);
+    let before = std::time::Instant::now();
+    e.emu_start(CODE, 0, TIMEOUT_US, 0)
         .expect("a timeout ends the run cleanly; it is not a failure");
+    let took = before.elapsed();
 
     assert!(
-        e.reg_read(Register::RAX) > 0,
-        "the run must stop *at* the timeout, not before it: RAX counts the iterations that actually ran, and a check that fires immediately leaves it at zero"
+        took >= timeout,
+        "the run returned after {took:?}, before its {timeout:?} timeout: the check fired early"
     );
+    let ran = e.reg_read(Register::RAX);
+    if ran == 0 {
+        // `took >= timeout` held above, so the whole timeout passed before
+        // the first instruction's check: the host held this thread off.
+        // Written past libtest's capture, which would swallow it from a
+        // passing test.
+        let _ = std::io::Write::write_all(
+            &mut std::io::stderr().lock(),
+            format!(
+                "HOST STARVATION: a_nonzero_timeout_ends_a_run_that_would_otherwise_never_finish: the host held the thread past the whole {timeout:?} timeout before the first instruction (the call took {took:?}), so the loop ran no iteration; this run says nothing about the engine either way\n"
+            )
+            .as_bytes(),
+        );
+    }
     // Either instruction of the loop, depending on which one the check landed
     // in front of — but never anywhere else, because the loop has no exit.
     let rip = e.reg_read(Register::RIP);
