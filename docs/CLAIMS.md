@@ -41,6 +41,7 @@
 | Реальные бинарники | `cargo xtask coverage` | **другой знаменатель**, не путать с census |
 | Скорость интерпретатора | `cargo xtask bench` vs `remu64/benches/perf.recorded` | не шаг gate; нужен idle host |
 | Начала функций без PDB против чужого эталона | `cargo xtask funcpeval --corpus <FuncPEval>`; запись — `rdex/tests/funcpeval.recorded` | не шаг gate, корпуса нет в репозитории; precision и recall — отдельно, по определению корпуса и по второму, явно названному; датировано |
+| Разбор враждебного ввода `rdex` не паникует, держит память и работу в границах, а `clr_metadata` читает как SRM | `cargo xtask fuzz <target> --time <s>` (`rdex/fuzz/`, cargo-fuzz на nightly; цели — `[[bin]]` в `rdex/fuzz/Cargo.toml`); сохранённый корпус `clr_metadata` против SRM — `RDEX_FUZZ_CORPUS=<dir> cargo test -p rdex --test clr_metadata_host_oracle every_clr_metadata_fuzz_input`; каждая находка — `rdex/tests/fuzz_regressions/<target>/` | не шаг gate (фаззинг открыт); gate прогоняет только регрессии и семена (`tests/fuzz_regressions.rs`); часы и exec — датированы, «ноль находок» значит только «за эти часы» |
 | Тесты вообще могут упасть | `cargo xtask mutants --recheck` (область из 8 файлов `remu64`, `remu64/tests/mutants.recorded`); `rdex/tests/mutants.recorded` | не шаг gate; область — не весь движок, неизмеренные файлы перечислены с ценой |
 | PE / dump / ABI / WoW64 | `cargo test -p rdex --test *_oracle` и `RDEX_REQUIRE_*` | эталон — хост Windows, не CPU-семантика |
 | API-шим перепись | `RDEX_REQUIRE_API_CENSUS=1 cargo test -p rdex --test api_census` | |
