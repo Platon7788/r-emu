@@ -11304,8 +11304,11 @@ reason: unobservable — b is what a already is
                 {
                     Some(i) => used[i] = true,
                     None => offences.push(format!(
-                        "rdex/src/clr_metadata/{name}:{}: {}{}",
-                        r.line, r.call, r.size
+                        "rdex/src/clr_metadata/{name}:{}: {}{}{}",
+                        r.line,
+                        r.call,
+                        r.size,
+                        if r.call.starts_with("vec") { "]" } else { ")" }
                     )),
                 }
             }
