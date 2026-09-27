@@ -874,3 +874,26 @@ fn gh_issues() {
         "class base::IdType<class gpu::GpuDiskCacheDawnWebGPU,int,-2147483648,1> const & __cdecl absl::variant_internal::TypedThrowBadVariantAccess<class base::IdType<class gpu::GpuDiskCacheDawnWebGPU,int,-2147483648,1> const &>(void)"
     );
 }
+
+/// rdex: a `?$XY` string escape takes two hex digits spelled `A` to `P`.
+/// Upstream subtracted `b'A'` from whatever byte came, which panicked in a
+/// debug build on a digit below `A` and wrapped in a release build (found by
+/// rdex's `demangle` fuzz target, task FUZZ).
+#[test]
+fn a_string_escape_digit_outside_a_to_p_is_refused() {
+    for name in [
+        "??_C@_0BA@AAAAAAAA@?$0A@",
+        "??_C@_0BA@AAAAAAAA@?$A0@",
+        "??_C@_0BA@AAAAAAAA@?$QA@",
+        "??_C@_0BA@AAAAAAAA@?$AQ@",
+    ] {
+        let error = demangle(name, DemangleFlags::COMPLETE).expect_err(name);
+        assert!(
+            error.to_string().contains("hex digits A to P"),
+            "{name}: {error}"
+        );
+    }
+    // `?$AA` is the byte 0, the terminator the `hi` literal ends in.
+    demangle("??_C@_02PCEFGMJL@hi?$AA@", DemangleFlags::COMPLETE)
+        .expect("a string literal whose escape is A to P");
+}

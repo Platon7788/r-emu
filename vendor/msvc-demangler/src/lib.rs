@@ -928,6 +928,17 @@ impl<'a> ParserState<'a> {
         }
     }
 
+    /// rdex: one hex digit of a `?$XY` string escape, `A` (0) to `P` (15).
+    fn hex_digit_a_to_p(&mut self) -> Result<u8> {
+        match self.get()? {
+            c @ b'A'..=b'P' => Ok(c - b'A'),
+            c => Err(self.fail_args(format_args!(
+                "the string escape ?$ takes two hex digits A to P, not {}",
+                char::from(c)
+            ))),
+        }
+    }
+
     fn read_encoded_string(&mut self, char_bytes: i32) -> Result<Type<'a>> {
         let byte_length = self.read_number()?; // including null terminator
         let _crc = self.read_number()?;
@@ -947,9 +958,14 @@ impl<'a> ParserState<'a> {
                             let v = b",/\\:. \n\t'-";
                             v[(c - b'0') as usize]
                         }
+                        // rdex: `?$XY` is one byte as two hex digits
+                        // spelled `A`..`P`; a digit outside that range is
+                        // refused. Upstream subtracted `b'A'` unchecked,
+                        // which panics in a debug build and wraps in a
+                        // release build (README.md, "The string escape").
                         b'$' => {
-                            let high = self.get()? - b'A';
-                            let low = self.get()? - b'A';
+                            let high = self.hex_digit_a_to_p()?;
+                            let low = self.hex_digit_a_to_p()?;
                             (high << 4) | low
                         }
                         _ => {

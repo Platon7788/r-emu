@@ -166,16 +166,38 @@ pub fn streams(input: &[u8]) -> Result<Usage, String> {
 ///   (`DEMANGLER_STACK_SIZE`), refuse a name past `MAX_MANGLED_LENGTH`
 ///   (`MAX_MSVC_MANGLED_LENGTH` for MSVC) and cut the output at
 ///   `MAX_DEMANGLED_LEN`; the thread's stack is not heap.
+/// * No panic: `demangle/mod.rs` catches a demangler's panic on its own
+///   thread and answers it as a `Rejected` whose reason begins `the
+///   demangler panicked`. The fuzz target's panic hook sees the panic
+///   before it is caught; the replay test, which has no such hook, sees
+///   only that answer, so the answer is a finding here too. A panic in a
+///   demangler is a debug build's arithmetic overflow or an index out of
+///   bounds, which a release build answers differently or not at all.
 /// * Memory: the name, the output at its cap and the demangler's own
-///   nodes — 256 bytes per input byte and 1 MiB.
+///   nodes — 256 bytes per input byte and 1 MiB at the peak, and 1,024
+///   bytes per input byte and 4 MiB allocated in all, which a parser that
+///   backtracks without bound passes on its discarded attempts.
 pub fn demangle(input: &[u8]) -> Result<Usage, String> {
     let name = String::from_utf8_lossy(input);
-    let (_, usage) = measure(|| rdex::demangle::any(&name));
+    let (answer, usage) = measure(|| rdex::demangle::any(&name));
+    if let Err(rdex::demangle::DemangleError::Rejected { flavor, reason, .. }) = &answer
+        && reason.starts_with("the demangler panicked")
+    {
+        return Err(format!(
+            "the {flavor} demangler's answer is a caught panic: {reason}"
+        ));
+    }
     let n = input.len();
     if usage.peak > 256 * n + (1 << 20) {
         return Err(format!(
             "a {n}-byte name held {} bytes at its peak",
             usage.peak
+        ));
+    }
+    if usage.total > 1024 * n + (4 << 20) {
+        return Err(format!(
+            "a {n}-byte name allocated {} bytes in {} allocations",
+            usage.total, usage.calls
         ));
     }
     Ok(usage)

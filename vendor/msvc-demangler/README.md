@@ -16,7 +16,9 @@ renamed `rdex-msvc-demangler`. The library name stays `msvc_demangler`.
 ## What changed from 0.11.0
 
 No rendering change for a name the counter accepts. The parser grew a depth
-counter, and nothing else in the grammar moved.
+counter, and one rule of the grammar moved: a string escape digit outside
+`A`..`P`, which upstream turned into a wrong byte, is refused (the string
+escape, below).
 
 - `MAX_DEPTH` is 64. `parse`, `read_var_type`, `read_template_name` and
   `read_nested_array` each take one count on entry and release it on return.
@@ -52,6 +54,13 @@ counter, and nothing else in the grammar moved.
   contract: it writes the whole rendering (`usize::MAX`), does not panic,
   and replaces invalid UTF-8 the way `String::from_utf8_lossy` does.
   The bounded entry points are `demangle` and `demangle_with_output_limit`.
+- The string escape. `?$XY` in an encoded string literal is one byte as two
+  hex digits spelled `A` to `P`. Upstream subtracted `b'A'` from whatever
+  byte came, which panicked in a debug build on a digit below `A` (rdex
+  caught it and answered "the demangler panicked") and wrapped to a wrong
+  byte in a release build. A digit outside `A`..`P` is now refused by name
+  (`hex_digit_a_to_p`). Found by rdex's `demangle` fuzz target (task FUZZ,
+  2026-09-27); `tests/test_basics.rs` pins it.
 - `lib.rs` denies `unused_crate_dependencies` outside `cfg(test)` (task DEPS,
   2026-09-23), the same lint the workspace's own library crates carry. It changes
   no code.
