@@ -905,10 +905,41 @@ pub const MAX_PDATA_FILLER_RUN: u32 = 64;
 /// The most bytes the jump-table decoder decodes for one image: 256 MiB —
 /// [`MAX_FUNCTION_DECODE_BYTES`] bounds one function, not the product with
 /// the entry count (the lesson of Task 6's review M7). Once spent, the
-/// functions after it are not decoded and `PE0063` says how many.
+/// functions after it are not decoded and `PE0063` says how many. An image
+/// smaller than 64 MiB has a smaller budget,
+/// [`MAX_DECODE_BYTES_PER_IMAGE_BYTE`] × `SizeOfImage` (task R13).
+/// `msedge.dll` (349,876,224 bytes) reaches this one: it decodes 256 MiB of
+/// the 282,397,233 bytes its scan would, and `PE0063` says so (measured
+/// 2026-09-27, task R13).
 ///
 /// Enforced by `pointer_tables/jump.rs`.
 pub const MAX_DECODE_BYTES_PER_IMAGE: u64 = 256 << 20;
+
+/// The jump-table decoder's image budget in bytes per byte of `SizeOfImage`:
+/// 4. The decoder decodes at most `min(`[`MAX_DECODE_BYTES_PER_IMAGE`]`,
+/// 4 × SizeOfImage)` bytes of one image (task R13, VectRE R13).
+///
+/// The absolute ceiling alone let a small file make the work its table's
+/// sum rather than its code's size: VectRE's fuzz inputs are 245,768-byte
+/// images whose 1,064 sorted `.pdata` entries each run to the end of
+/// `.text`, 143 MB of ranges, below 256 MiB, 2.6–3.9 s a call. Overlapping
+/// entries are now clipped to the next entry's begin (`PE0068`), so the
+/// `.pdata` doors decode each byte of a code section at most once and cannot
+/// exceed 1 × `SizeOfImage`; the ranges a caller passes are the caller's,
+/// may overlap, and are what this multiple bounds.
+///
+/// `measured:` 2026-09-27 (task R13, `tests/pointer_tables_decode_digest.rs`,
+/// release, decoded bytes / `SizeOfImage`): `msedge.dll` 153.0.4234.48
+/// (EdgeWebView) **0.8071** with the absolute ceiling lifted (282,397,233 of
+/// 349,876,224; under it the scan stops at 256 MiB, 0.7672), System32
+/// `mshtml.dll` 0.7384 (no functions) and 0.6886 (its `.pdata`), SysWOW64
+/// `mshtml.dll` 0.7218 over the function map's ranges. The largest is
+/// 0.8071; 4 is five times that, the same multiple function discovery
+/// allows (`4 × the image's executable bytes + 1 MiB`). Once spent, the
+/// ranges after it are not decoded and `PE0063` names this constant.
+///
+/// Enforced by `pointer_tables/jump.rs`.
+pub const MAX_DECODE_BYTES_PER_IMAGE_BYTE: u64 = 4;
 
 /// The most jump-table entries the decoder reads for one image, counting
 /// every decode — an entry checked against a function, an entry held as a
@@ -1440,6 +1471,8 @@ mod tests {
             "MAX_FUNCTION_DECODE_BYTES",
             "MAX_DECODE_BYTES_PER_IMAGE",
             "MAX_JUMP_TABLE_ENTRIES_READ_PER_IMAGE",
+            // Task R13 (VectRE R13).
+            "MAX_DECODE_BYTES_PER_IMAGE_BYTE",
             // Wave 6 task H1 (hostile input).
             "MAX_MEMORY_INFO_ROWS",
             "MAX_HIDDEN_MODULES",

@@ -964,6 +964,25 @@ impl Sink {
         }
     }
 
+    /// [`push`](Self::push) with the subject and message built only when the
+    /// entry is kept: past the cap a finding is counted, not formatted — a
+    /// hostile table can have a million of them (task R13).
+    pub fn push_with(
+        &mut self,
+        severity: Severity,
+        code: &'static str,
+        bucket: &str,
+        entry: impl FnOnce() -> (String, String),
+    ) {
+        let count = self.counts.entry((code, bucket.to_string())).or_insert(0);
+        *count += 1;
+        if *count <= MAX_RTTI_DIAGNOSTICS_PER_CODE {
+            let (subject, message) = entry();
+            self.entries
+                .push(Refusal::new(severity, subject, message, code));
+        }
+    }
+
     pub fn note(
         &mut self,
         code: &'static str,

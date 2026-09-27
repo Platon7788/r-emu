@@ -84,11 +84,12 @@
 //! | `PE0060` | `jump-table-target-outside-function` | Note | pointer tables (wave 6 task 6b, item 13) decoded a `switch` dispatch — the indirect jump, the table's address and encoding, the bound — and the table is not a jump table of that function: a target the table names lies outside the function's extent (its primary `RUNTIME_FUNCTION` and every fragment chained to it with `UNW_FLAG_CHAININFO`; where `.pdata` vouches for nothing, the derived range), or is not an instruction boundary of the function's decoded code, or an exact bound reads into the next table another dispatch of the same function reads, or every entry is null: the table is not reported as a `JumpTable`, and the entry names the dispatch site and the reason |
 //! | `PE0061` | `indirect-jump-not-decoded` | Note | an indirect jump whose table the decoder could not settle from the code before it (no table address, no bound, a bias after the bound check): a tail call through a register, a dispatch through a function pointer, or a switch shape the decoder does not read — counted per image in the summary, the first sites named |
 //! | `PE0062` | `jump-table-ceiling` | Degraded | a decoded jump table whose bound, or byte index table, is larger than `MAX_JUMP_TABLE_ENTRIES`: not read, named with the number |
-//! | `PE0063` | `pointer-table-ceiling` | Degraded | a pointer-table ceiling below the whole-image refusal: a data-scan run reaching `MAX_POINTER_TABLE_SLOTS` (`TableEnd::Ceiling`), a function range longer than `MAX_FUNCTION_DECODE_BYTES` (decoded up to the cap), the image's `MAX_DECODE_BYTES_PER_IMAGE` spent (the functions after it not decoded), the image's `MAX_JUMP_TABLE_ENTRIES_READ_PER_IMAGE` reached (the dispatch sites after it not read), the TLS callback array longer than `MAX_TLS_CALLBACKS` (walked up to the cap) |
-//! | `PE0064` | `pointer-tables-summary` | Note | what the pointer-table scan read and found: the sections scanned, the vtables taken from type recovery, the jump tables decoded per kind and per bound source, the runs per shape, the lone code pointers not reported, the objects excluded by name (the IAT, RTTI objects, the exception, resource, relocation and debug directories) and the indirect jumps not decoded |
+//! | `PE0063` | `pointer-table-ceiling` | Degraded | a pointer-table ceiling below the whole-image refusal: a data-scan run reaching `MAX_POINTER_TABLE_SLOTS` (`TableEnd::Ceiling`), a function range longer than `MAX_FUNCTION_DECODE_BYTES` (decoded up to the cap), the image's decode budget spent — `MAX_DECODE_BYTES_PER_IMAGE`, or `MAX_DECODE_BYTES_PER_IMAGE_BYTE` × `SizeOfImage` when that is smaller (task R13), with the functions after it not decoded, the image's `MAX_JUMP_TABLE_ENTRIES_READ_PER_IMAGE` reached (the dispatch sites after it not read), the TLS callback array longer than `MAX_TLS_CALLBACKS` (walked up to the cap) |
+//! | `PE0064` | `pointer-tables-summary` | Note | what the pointer-table scan read and found: the sections scanned, the vtables taken from type recovery, the jump tables decoded per kind and per bound source, the bytes handed to the decoder and the decode budget they were charged to (task R13), the runs per shape, the lone code pointers not reported, the objects excluded by name (the IAT, RTTI objects, the exception, resource, relocation and debug directories) and the indirect jumps not decoded |
 //! | `PE0065` | `no-exception-directory` | Degraded | an x64 image whose exception directory is absent, or present and refused by the reader (the refusal quoted — the two are different facts): no function is known, so no jump table is decoded unless the caller passes ranges, and a run's code slots cannot be told entries from labels |
 //! | `PE0066` | `function-chain-unresolved` | Degraded | a `RUNTIME_FUNCTION` whose `UNW_FLAG_CHAININFO` chain `chain_parent` refused (a loop, a copy naming no entry, an unreadable `UNWIND_INFO`): the entry is decoded as a function of its own and the refusal is quoted |
 //! | `PE0067` | `jump-table-past-section` | Degraded | a decoded jump table (or its byte index table) whose entries, by the dispatch's bound, run past the end of the section that holds them: a truncated image or a wrong bound, not a ceiling — not read, named with the addresses |
+//! | `PE0068` | `pdata-entries-overlap` | Degraded | a `RUNTIME_FUNCTION` whose range runs past the next entry's `BeginAddress` (the PE format has the entries disjoint): the pointer-table scan clips it to the next entry's begin — `RtlLookupFunctionEntry` answers the next entry for every address from there, and so does `FunctionMap::function_containing` — so the bytes the two share are decoded once, as the next entry's, not again as this one's; the entry is named with both ranges and the shared bytes, and the table is read with every other entry as it is (task R13, VectRE R13) |
 //! | `PE0070` | `disk-image-not-found` | Degraded | `MinidumpLoader::module_image_from_disk` found no file for a dump module — not at the recorded path, not in a caller's store or `_NT_SYMBOL_PATH`'s local stores under `<name>/<TimeDateStamp><SizeOfImage>/<name>` — whose identity is the dump's; the entry names every place looked and why each was passed over, and the answer is `Ok(None)` (wave 6 task 8, item 19) |
 //! | `PE0071` | `disk-image-identity-mismatch` | Note | a file that exists where a dump module's image was looked for, but whose `TimeDateStamp`, `SizeOfImage` or `RSDS` GUID/age is not the one the dump recorded — a different build on disk than in the process; passed over by name, never mapped in the module's place (wave 6 task 8, item 19) |
 //! | `PE0072` | `call-stack-stopped` | Degraded | a call-stack walk ended before the stack did: a frame `virtual_unwind` refused, a pc in no module and no dynamic function table, a `.pdata` that could not be read, a return-address slot the dump did not capture, a stack pointer that did not move up or left the thread's stack, or `MAX_CALL_STACK_FRAMES`; the last `Frame` carries the same `WalkStop` (wave 6 task 8, item 21) |
@@ -626,6 +627,8 @@ pub const NO_EXCEPTION_DIRECTORY: &str = "PE0065";
 pub const FUNCTION_CHAIN_UNRESOLVED: &str = "PE0066";
 /// `PE0067`.
 pub const JUMP_TABLE_PAST_SECTION: &str = "PE0067";
+/// `PE0068` (task R13).
+pub const PDATA_ENTRIES_OVERLAP: &str = "PE0068";
 // Wave 6 task 11 (the symbol map without a PDB): `PE0090`..`PE0099`,
 // reserved for it by the wave's controller.
 /// `PE0090`.
@@ -954,6 +957,11 @@ pub const REGISTRY: &[CodeEntry] = &[
     CodeEntry {
         code: JUMP_TABLE_PAST_SECTION,
         name: "jump-table-past-section",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: PDATA_ENTRIES_OVERLAP,
+        name: "pdata-entries-overlap",
         severities: &[Severity::Degraded],
     },
     // Wave 6 task 8 (PE0070..PE0079).

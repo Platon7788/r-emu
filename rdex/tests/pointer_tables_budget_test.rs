@@ -818,3 +818,264 @@ fn a_hold_past_the_budget_is_not_read() {
     );
     assert_eq!(unread_sites(&diagnostics), Some(1), "{diagnostics}");
 }
+
+// ===========================================================================
+// Task R13 (VectRE R13): overlapping `.pdata` entries
+// ===========================================================================
+
+/// The fuzz shape of VectRE's R13: a `.text` of `0x30000` bytes of small
+/// functions (`sub rsp, 28h; mov eax, ecx; add rsp, 28h; ret` and `int3`
+/// filler, 16 bytes each) and `entries` `RUNTIME_FUNCTION`s sorted by
+/// `BeginAddress`, one every `0xB0` bytes, each running to `0x100` bytes
+/// short of the end of `.text` — so each overlaps every one after it, and
+/// their ranges add up to `entries` times most of the section. VectRE's
+/// three `slow-unit-*` files are 245,768 bytes, 1,064 entries, 143 MB of
+/// ranges; this is the same recipe (1,064 entries: 109 MB of ranges over a
+/// 221,184-byte image).
+fn overlapping_pdata(is_64: bool, entries: u32) -> Vec<u8> {
+    const TEXT_SIZE: u32 = 0x30000;
+    let block: [u8; 16] = [
+        0x48, 0x83, 0xEC, 0x28, 0x8B, 0xC1, 0x48, 0x83, 0xC4, 0x28, 0xC3, 0xCC, 0xCC, 0xCC, 0xCC,
+        0xCC,
+    ];
+    let code: Vec<u8> = block
+        .iter()
+        .copied()
+        .cycle()
+        .take(TEXT_SIZE as usize)
+        .collect();
+    let rdata_rva = TEXT + TEXT_SIZE;
+    let mut rdata = vec![0u8; 0x1000];
+    rdata[0x800] = 1;
+    let end = TEXT + TEXT_SIZE - 0x100;
+    let pdata: Vec<(u32, u32, u32)> = (0..entries)
+        .map(|i| (TEXT + i * 0xB0, end, rdata_rva + 0x800))
+        .collect();
+    assert!(pdata.last().is_none_or(|&(begin, _, _)| begin < end));
+    let pdata_rva = rdata_rva + 0x1000;
+    let pdata_len = (entries * 12 + 0xFFF) & !0xFFF;
+    let fixture = if is_64 {
+        pe_fixture::Fixture::x64()
+    } else {
+        pe_fixture::Fixture::x86()
+    };
+    let fixture = fixture
+        .size_of_image(pdata_rva + pdata_len.max(0x1000))
+        .section(Section::new(".text", TEXT, 0x6000_0020, code))
+        .section(Section::new(".rdata", rdata_rva, 0x4000_0040, rdata));
+    if is_64 && entries > 0 {
+        fixture
+            .exception_directory(pdata_rva, &build_exception_blob(&pdata))
+            .build()
+    } else {
+        fixture.build()
+    }
+}
+
+/// The bytes the scan handed its decoder, from its summary (`PE0064`).
+fn decoded_bytes(diagnostics: &rdex::diagnostics::Diagnostics) -> u64 {
+    let summary = diagnostics.by_code("PE0064")[0].to_string();
+    let (before, _) = summary
+        .split_once(" byte(s) of code decoded for them")
+        .unwrap_or_else(|| panic!("the summary states no bytes decoded: {summary}"));
+    before
+        .rsplit(' ')
+        .next()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("no count before the bytes decoded: {summary}"))
+}
+
+/// R13, the work: on the fuzz shape every door decodes each byte of `.text`
+/// at most once — not each entry's whole range, 109 MB for a 221 KB image —
+/// and names the overlaps, without the image budget's `PE0063`. Before the
+/// fix (red first, on the tree with only the counter, `114d978`): 109,387,968
+/// bytes (no functions) and 109,387,712 (the `.pdata` functions) decoded by
+/// the four doors, 2.7–3.0 s each in release; after it 196,608 and 196,352
+/// bytes, 7–11 ms.
+#[test]
+fn overlapping_pdata_entries_decode_each_byte_once_on_every_door() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    const ENTRIES: u32 = 1_064;
+    let file = overlapping_pdata(true, ENTRIES);
+    let image = PeImage::load(&file).unwrap();
+    let size_of_image = image.size_of_image();
+    let text = 0x30000u64;
+    let pdata = rdex::read_pe_exception_directory(&image).unwrap();
+    assert_eq!(pdata.len(), ENTRIES as usize);
+    let ranges: u64 = pdata.iter().map(|f| u64::from(f.end - f.begin)).sum();
+    let memory = image.as_memory();
+    type Door<'a> = (
+        &'a str,
+        Box<
+            dyn Fn() -> Result<
+                    (
+                        Vec<rdex::pointer_tables::PtrTable>,
+                        rdex::diagnostics::Diagnostics,
+                    ),
+                    rdex::pointer_tables::PointerTablesError,
+                > + 'a,
+        >,
+    );
+    let doors: Vec<Door<'_>> = vec![
+        (
+            "pointer_tables_with_diagnostics (no functions)",
+            Box::new(|| pointer_tables::pointer_tables_with_diagnostics(&image, None, &[])),
+        ),
+        (
+            "pointer_tables_with_diagnostics (the .pdata functions)",
+            Box::new(|| pointer_tables::pointer_tables_with_diagnostics(&image, None, &pdata)),
+        ),
+        (
+            "pointer_tables_from_parsed (the .pdata functions)",
+            Box::new(|| {
+                pointer_tables::pointer_tables_from_parsed(
+                    &rdex::parsed_image::ParsedImage::new(&image),
+                    None,
+                    &pdata,
+                )
+            }),
+        ),
+        (
+            "pointer_tables_from_memory_with_diagnostics (no functions)",
+            Box::new(|| {
+                pointer_tables::pointer_tables_from_memory_with_diagnostics(
+                    &memory,
+                    image.base(),
+                    None,
+                    &[],
+                )
+            }),
+        ),
+    ];
+    // Every door is run and reported before any is judged, so a red names
+    // them all.
+    let mut wrong: Vec<String> = Vec::new();
+    for (door, call) in &doors {
+        let started = Instant::now();
+        let (_, diagnostics) = call().unwrap();
+        let elapsed = started.elapsed();
+        let decoded = decoded_bytes(&diagnostics);
+        eprintln!(
+            "{door}: {ENTRIES} overlapping entries, {ranges} bytes of ranges over a {size_of_image}-byte image: {decoded} bytes decoded, {elapsed:?}"
+        );
+        if decoded > text {
+            wrong.push(format!(
+                "{door}: {decoded} bytes decoded for jump tables over a .text of {text} bytes ({size_of_image}-byte image, {ranges} bytes of .pdata ranges): an overlapping entry's bytes were decoded again"
+            ));
+        }
+        if !diagnostics.by_code("PE0063").is_empty() {
+            wrong.push(format!(
+                "{door}: no ceiling is needed when each byte is decoded once:\n{diagnostics}"
+            ));
+        }
+        // The first 64 overlaps are named one by one, and the rest counted
+        // exactly (the sink's cap per code).
+        let overlaps = diagnostics.by_code("PE0068");
+        let counted = format!("(of {}) not listed", ENTRIES - 1);
+        if overlaps.len() != 65 || !overlaps[64].message.contains(&counted) {
+            wrong.push(format!(
+                "{door}: {} PE0068 entries, not 64 overlaps named and one line counting all {}",
+                overlaps.len(),
+                ENTRIES - 1
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// R13, the names: every overlap is its own `PE0068`, naming the entry that
+/// was clipped, the next entry's begin and the bytes the two share.
+#[test]
+fn every_overlapping_pdata_entry_is_named() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    const ENTRIES: u32 = 8;
+    let file = overlapping_pdata(true, ENTRIES);
+    let image = PeImage::load(&file).unwrap();
+    let (_, diagnostics) =
+        pointer_tables::pointer_tables_with_diagnostics(&image, None, &[]).unwrap();
+    let overlaps = diagnostics.by_code("PE0068");
+    assert_eq!(overlaps.len(), ENTRIES as usize - 1, "{diagnostics}");
+    let end = TEXT + 0x30000 - 0x100;
+    for i in 0..ENTRIES - 1 {
+        let begin = TEXT + i * 0xB0;
+        let next = begin + 0xB0;
+        let named = overlaps.iter().any(|d| {
+            d.subject == format!("RUNTIME_FUNCTION at RVA {begin:#x}")
+                && d.message.contains(&format!("RVA {begin:#x}..{end:#x}"))
+                && d.message.contains(&format!("begins at RVA {next:#x}"))
+                && d.message.contains(&format!("{} byte(s)", end - next))
+        });
+        assert!(named, "entry {i} at RVA {begin:#x}:\n{diagnostics}");
+    }
+}
+
+/// R13, the budget: the `.pdata` doors cannot decode more than the code
+/// sections once each clipped entry is its own, so the image whose decode is
+/// legitimately larger than `MAX_DECODE_BYTES_PER_IMAGE_BYTE × SizeOfImage`
+/// is one whose **caller** asks for more: an x86 image (no `.pdata`: the
+/// caller's ranges are all its decoder has) and 64 overlapping ranges over
+/// its `.text`, 12.5 MB asked of a 208 KB image. The ranges the budget pays
+/// for are decoded, the rest are not, and `PE0063` names the multiple and
+/// how many were left — never a silent truncation. The absolute ceiling's
+/// test door is held to the multiple too: no door decodes past it.
+#[test]
+fn the_image_budget_is_proportional_to_size_of_image_and_named_when_spent() {
+    use rdex::limits::MAX_DECODE_BYTES_PER_IMAGE_BYTE;
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    const RANGES: u32 = 64;
+    let file = overlapping_pdata(false, 0);
+    let image = PeImage::load(&file).unwrap();
+    let size_of_image = image.size_of_image();
+    let text_end = TEXT + 0x30000;
+    let ranges: Vec<rdex::PeRuntimeFunction> = (0..RANGES)
+        .map(|i| rdex::PeRuntimeFunction {
+            begin: TEXT + i * 16,
+            end: text_end,
+            unwind_info: 0,
+        })
+        .collect();
+    let budget = MAX_DECODE_BYTES_PER_IMAGE_BYTE * size_of_image;
+    let mut paid = 0u64;
+    let mut decoded_ranges = 0usize;
+    for range in &ranges {
+        let len = u64::from(range.end - range.begin);
+        if paid + len > budget {
+            break;
+        }
+        paid += len;
+        decoded_ranges += 1;
+    }
+    let asked: u64 = ranges.iter().map(|r| u64::from(r.end - r.begin)).sum();
+    assert!(
+        asked > budget,
+        "{asked} bytes asked of a {budget}-byte budget"
+    );
+    let unread = RANGES as usize - decoded_ranges;
+    let named = format!(
+        "the image decode budget of {budget} bytes (MAX_DECODE_BYTES_PER_IMAGE_BYTE ({MAX_DECODE_BYTES_PER_IMAGE_BYTE}) × SizeOfImage ({size_of_image})) was spent: {unread} function range(s) after it were not decoded"
+    );
+    for (door, found) in [
+        (
+            "pointer_tables_with_diagnostics",
+            pointer_tables::pointer_tables_with_diagnostics(&image, None, &ranges),
+        ),
+        (
+            "pointer_tables_with_budgets (no absolute ceiling)",
+            pointer_tables::pointer_tables_with_budgets(&image, &ranges, u64::MAX, usize::MAX),
+        ),
+    ] {
+        let (_, diagnostics) = found.unwrap();
+        let decoded = decoded_bytes(&diagnostics);
+        eprintln!(
+            "{door}: {RANGES} caller ranges, {asked} bytes asked of a {size_of_image}-byte image: {decoded} decoded"
+        );
+        assert_eq!(decoded, paid, "{door}:\n{diagnostics}");
+        assert!(
+            diagnostics
+                .by_code("PE0063")
+                .iter()
+                .any(|d| d.message.contains(&named)),
+            "{door}: the budget is named, with the {unread} ranges it stopped:\n{diagnostics}"
+        );
+    }
+}

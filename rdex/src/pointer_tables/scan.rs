@@ -143,6 +143,87 @@ fn entry_at(module: &Module<'_>, begin: u32) -> Option<usize> {
         .ok()
 }
 
+/// Each `.pdata` entry's `EndAddress` as the decoder takes it: the table's,
+/// or the next entry's `BeginAddress` when the entry runs past it (task
+/// R13, VectRE R13). Indexed like `module.functions`.
+///
+/// The PE format has `RUNTIME_FUNCTION`s disjoint, and the reader verifies
+/// only that `BeginAddress` ascends. An entry that runs into the next one
+/// is **clipped** to the next one's begin, not skipped: every address from
+/// that begin is the next entry's by `RtlLookupFunctionEntry`'s rule — the
+/// greatest `BeginAddress` at or below the address — which is also how
+/// [`crate::function_map::FunctionMap::function_containing`] answers, so an
+/// address in the overlap belongs to one function here as it does there.
+/// Skipping the entry instead would drop the bytes before the next begin,
+/// which no other entry covers. The bytes the two share are decoded once, as
+/// the next entry's; before the clip each overlapping entry decoded them
+/// again (VectRE's fuzz inputs: 1,064 entries each to the end of `.text`,
+/// 143 MB decoded for a 245 KB file). Bytes of the clipped entry past the
+/// next entry's end (a nested entry) are covered by no entry once clipped,
+/// and are leaf code to [`uncovered_code`], as `RtlLookupFunctionEntry`
+/// finds no entry for them either.
+///
+/// Each clipped entry is named (`PE0068`), the sink keeping the first
+/// [`crate::limits::MAX_RTTI_DIAGNOSTICS_PER_CODE`] and counting the rest;
+/// the rest of the table is read as it is — one bad entry never refuses it.
+/// Asks `checkpoint` every [`cancel::PER_ITEM`] entries; `None` once it
+/// says the call is cancelled.
+fn clipped_ends(
+    module: &Module<'_>,
+    sink: &mut Sink,
+    checkpoint: &Checkpoint<'_>,
+) -> Option<Vec<u32>> {
+    let table = &module.functions;
+    let mut ends = Vec::with_capacity(table.len());
+    let mut stride = checkpoint.stride(cancel::PER_ITEM);
+    for (index, entry) in table.iter().enumerate() {
+        if stride.tick() {
+            return None;
+        }
+        let Some(next) = table.get(index + 1) else {
+            ends.push(entry.end);
+            break;
+        };
+        if entry.end <= next.begin {
+            ends.push(entry.end);
+            continue;
+        }
+        ends.push(next.begin);
+        sink.push_with(
+            crate::diagnostics::Severity::Degraded,
+            diagnostics::PDATA_ENTRIES_OVERLAP,
+            "pdata overlap",
+            || {
+                let shared_end = entry.end.min(next.end.max(next.begin));
+                let nested = if entry.end > shared_end {
+                    format!(
+                        "; RVA {shared_end:#x}..{:#x}, past the next entry's end, is covered by no entry and is decoded as leaf code",
+                        entry.end
+                    )
+                } else {
+                    String::new()
+                };
+                (
+                    format!("RUNTIME_FUNCTION at RVA {:#x}", entry.begin),
+                    format!(
+                        "the entry RVA {:#x}..{:#x} runs past the next entry, which begins at RVA {:#x} (RVA {:#x}..{:#x}): RUNTIME_FUNCTION entries do not overlap, and RtlLookupFunctionEntry answers the next entry for every address from its begin, so this entry is decoded as RVA {:#x}..{:#x} and the {} byte(s) the two share (RVA {:#x}..{shared_end:#x}) are decoded once, as the next entry's, not again as this one's{nested}",
+                        entry.begin,
+                        entry.end,
+                        next.begin,
+                        next.begin,
+                        next.end,
+                        entry.begin,
+                        next.begin,
+                        shared_end - next.begin,
+                        next.begin,
+                    ),
+                )
+            },
+        );
+    }
+    Some(ends)
+}
+
 pub(crate) fn jump_tables_of_image_function(
     image: &PeImage,
     function: &PeRuntimeFunction,
@@ -150,7 +231,7 @@ pub(crate) fn jump_tables_of_image_function(
     let module = Module::from_image(image, &RecoverOptions::new()).map_err(module_error)?;
     let memory = image.as_memory();
     let mut sink = Sink::new();
-    let budget = DecodeBudget::new();
+    let budget = DecodeBudget::new().fitted_to(u64::from(module.size_of_image));
     let table_budget = TableBudget::new();
     let mut registry = Registry::new(&table_budget);
     match entry_at(&module, function.begin) {
@@ -163,8 +244,11 @@ pub(crate) fn jump_tables_of_image_function(
                 });
             }
             let chains = chain_map(&module, &memory, &mut sink, &Checkpoint::never());
+            let Some(ends) = clipped_ends(&module, &mut sink, &Checkpoint::never()) else {
+                return Err(PointerTablesError::Cancelled);
+            };
             let primary = chains.primary_of.get(&index).copied().unwrap_or(index);
-            let ranges = chains.ranges_of(&module.functions, primary);
+            let ranges = chains.ranges_of(&module.functions, &ends, primary);
             let unit = Unit::decode(&module, &ranges, &budget, &mut sink);
             analyse(
                 &module,
@@ -243,14 +327,21 @@ struct Chains {
 }
 
 impl Chains {
-    fn ranges_of(&self, table: &[PeRuntimeFunction], primary: usize) -> Vec<(u32, u32)> {
-        let mut ranges = vec![(table[primary].begin, table[primary].end)];
+    /// The ranges of `primary` and of every fragment chained to it, each
+    /// ended where [`clipped_ends`] ends it.
+    fn ranges_of(
+        &self,
+        table: &[PeRuntimeFunction],
+        ends: &[u32],
+        primary: usize,
+    ) -> Vec<(u32, u32)> {
+        let mut ranges = vec![(table[primary].begin, ends[primary])];
         let from = self.fragments.partition_point(|&(of, _)| of < primary);
         for &(_, fragment) in self.fragments[from..]
             .iter()
             .take_while(|&&(of, _)| of == primary)
         {
-            ranges.push((table[fragment].begin, table[fragment].end));
+            ranges.push((table[fragment].begin, ends[fragment]));
         }
         ranges
     }
@@ -456,7 +547,8 @@ impl Claims {
 
 /// The code no `RUNTIME_FUNCTION` covers, as maximal `(begin, end)` RVA
 /// ranges inside each code section. The covered set is built by sorting and
-/// merging the entries' ranges **linearly** — `.pdata` is verified ascending
+/// merging the entries' ranges, each ended where [`clipped_ends`] ends it
+/// (task R13), **linearly** — `.pdata` is verified ascending
 /// by `BeginAddress`, not free of overlaps, so its `EndAddress`es are not
 /// monotone on a hostile table and cannot be binary-searched (review M-1).
 /// Empty when the image has no `.pdata`: then nothing vouches for any
@@ -466,18 +558,22 @@ impl Claims {
 /// first ask of the gap decode (fix round 4, measured): `checkpoint` is
 /// asked every [`cancel::PER_ITEM`] entries of each pass and through the
 /// sort; `None` once it says the call is cancelled.
-fn uncovered_code(module: &Module<'_>, checkpoint: &Checkpoint<'_>) -> Option<Vec<(u32, u32)>> {
+fn uncovered_code(
+    module: &Module<'_>,
+    ends: &[u32],
+    checkpoint: &Checkpoint<'_>,
+) -> Option<Vec<(u32, u32)>> {
     if module.functions.is_empty() {
         return Some(Vec::new());
     }
     let mut stride = checkpoint.stride(cancel::PER_ITEM);
     let mut covered: Vec<(u32, u32)> = Vec::with_capacity(module.functions.len());
-    for f in &module.functions {
+    for (f, &end) in module.functions.iter().zip(ends) {
         if stride.tick() {
             return None;
         }
-        if f.end > f.begin {
-            covered.push((f.begin, f.end));
+        if end > f.begin {
+            covered.push((f.begin, end));
         }
     }
     // Equal pairs are identical, so the stable sort is the unstable one's
@@ -622,6 +718,9 @@ fn run(
     // Asked between the passes and inside every long loop (task R8); a loop
     // stopped by it leaves its pass partial, and the next check refuses.
     let (decode_budget, budget) = budgets;
+    // Every door comes through here: the budget is the image's before the
+    // first decode (task R13).
+    let decode_budget = &decode_budget.fitted_to(u64::from(module.size_of_image));
     let mut sink = Sink::new();
     let w = module.width() as u64;
 
@@ -841,6 +940,11 @@ fn run(
         not_tables += c.not_tables;
         refused += c.refused;
     };
+    // `.pdata`'s entries as both doors decode them: an entry that runs into
+    // the next is clipped to its begin and named (task R13).
+    let Some(ends) = clipped_ends(module, &mut sink, checkpoint) else {
+        return Err(PointerTablesError::Cancelled);
+    };
     if module.is_64 && functions.is_empty() {
         if module.functions.is_empty() {
             let why = match &module.functions_refused {
@@ -883,7 +987,7 @@ fn run(
             if chains.primary_of.contains_key(&index) {
                 continue;
             }
-            let ranges = chains.ranges_of(&module.functions, index);
+            let ranges = chains.ranges_of(&module.functions, &ends, index);
             let unit = Unit::decode_under(module, &ranges, decode_budget, &mut sink, &mut stride);
             if checkpoint.was_cancelled() {
                 break;
@@ -906,7 +1010,7 @@ fn run(
         // start is known.
         checkpoint.check()?;
         let mut leaves: Vec<Unit> = Vec::new();
-        let Some(gaps) = uncovered_code(module, checkpoint) else {
+        let Some(gaps) = uncovered_code(module, &ends, checkpoint) else {
             return Err(PointerTablesError::Cancelled);
         };
         for gap in gaps {
@@ -1026,7 +1130,7 @@ fn run(
                     if !seen.insert(primary) {
                         continue;
                     }
-                    let ranges = chains.ranges_of(&module.functions, primary);
+                    let ranges = chains.ranges_of(&module.functions, &ends, primary);
                     let unit =
                         Unit::decode_under(module, &ranges, decode_budget, &mut sink, &mut stride);
                     if checkpoint.was_cancelled() {
@@ -1122,8 +1226,9 @@ fn run(
             "image decode budget",
             "pointer tables",
             format!(
-                "the image decode budget of {} bytes (MAX_DECODE_BYTES_PER_IMAGE) was spent: {} function range(s) after it were not decoded for jump tables",
+                "the image decode budget of {} bytes ({}) was spent: {} function range(s) after it were not decoded for jump tables",
                 decode_budget.limit,
+                decode_budget.named(),
                 decode_budget.skipped.get()
             ),
         );
@@ -1442,7 +1547,7 @@ fn run(
                 .join(", "),
             decode_budget.decoded(),
             decode_budget.limit,
-            "MAX_DECODE_BYTES_PER_IMAGE",
+            decode_budget.named(),
             entries_read,
             per_bound
                 .iter()

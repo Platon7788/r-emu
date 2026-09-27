@@ -80,8 +80,9 @@ use super::{
 use crate::cancel::{Checkpoint, Stride};
 use crate::diagnostics;
 use crate::limits::{
-    MAX_DECODE_BYTES_PER_IMAGE, MAX_FUNCTION_DECODE_BYTES, MAX_JUMP_TABLE_ENTRIES,
-    MAX_JUMP_TABLE_ENTRIES_READ_PER_IMAGE, MAX_POINTER_TABLE_SLOTS_PER_IMAGE, MAX_POINTER_TABLES,
+    MAX_DECODE_BYTES_PER_IMAGE, MAX_DECODE_BYTES_PER_IMAGE_BYTE, MAX_FUNCTION_DECODE_BYTES,
+    MAX_JUMP_TABLE_ENTRIES, MAX_JUMP_TABLE_ENTRIES_READ_PER_IMAGE,
+    MAX_POINTER_TABLE_SLOTS_PER_IMAGE, MAX_POINTER_TABLES,
 };
 use crate::rtti::scan::{Module, Sink};
 
@@ -98,11 +99,16 @@ const NONE: u32 = u32::MAX;
 // Budgets
 // ===========================================================================
 
-/// The image's decode budget ([`MAX_DECODE_BYTES_PER_IMAGE`]).
+/// The image's decode budget: [`MAX_DECODE_BYTES_PER_IMAGE`], or
+/// [`MAX_DECODE_BYTES_PER_IMAGE_BYTE`] × `SizeOfImage` when that is smaller
+/// ([`fitted_to`](Self::fitted_to), task R13).
 pub(crate) struct DecodeBudget {
     left: std::cell::Cell<u64>,
     /// What it started at, for the message that says it was spent.
     pub limit: u64,
+    /// `Some(SizeOfImage)` when [`limit`](Self::limit) is the image's
+    /// proportional budget rather than the absolute one — for the message.
+    proportional_to: Option<u64>,
     /// Function ranges not decoded because the budget was gone.
     pub skipped: std::cell::Cell<usize>,
     /// The bytes charged so far — every byte handed to the decoder — for
@@ -120,8 +126,33 @@ impl DecodeBudget {
         DecodeBudget {
             left: std::cell::Cell::new(limit),
             limit,
+            proportional_to: None,
             skipped: std::cell::Cell::new(0),
             decoded: std::cell::Cell::new(0),
+        }
+    }
+
+    /// A fresh budget for an image of `size_of_image` bytes: this one's
+    /// limit, or [`MAX_DECODE_BYTES_PER_IMAGE_BYTE`] × `size_of_image` when
+    /// that is smaller (task R13). Every door fits its budget to the image
+    /// before the first decode, so none decodes past the multiple.
+    pub fn fitted_to(&self, size_of_image: u64) -> DecodeBudget {
+        let proportional = size_of_image.saturating_mul(MAX_DECODE_BYTES_PER_IMAGE_BYTE);
+        let mut fitted = Self::with_limit(self.limit.min(proportional));
+        if proportional < self.limit {
+            fitted.proportional_to = Some(size_of_image);
+        }
+        fitted
+    }
+
+    /// Which ceiling [`limit`](Self::limit) is, in the words the diagnostics
+    /// use.
+    pub fn named(&self) -> String {
+        match self.proportional_to {
+            Some(size) => format!(
+                "MAX_DECODE_BYTES_PER_IMAGE_BYTE ({MAX_DECODE_BYTES_PER_IMAGE_BYTE}) × SizeOfImage ({size})"
+            ),
+            None => "MAX_DECODE_BYTES_PER_IMAGE".to_string(),
         }
     }
 

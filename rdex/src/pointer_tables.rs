@@ -151,7 +151,10 @@
 //! `TableEnd::Ceiling`); [`crate::limits::MAX_JUMP_TABLE_ENTRIES`] (65,536 —
 //! the bound and a byte index table's length);
 //! [`crate::limits::MAX_FUNCTION_DECODE_BYTES`] (per function) and
-//! [`crate::limits::MAX_DECODE_BYTES_PER_IMAGE`] (per image),
+//! [`crate::limits::MAX_DECODE_BYTES_PER_IMAGE`] (per image), or
+//! [`crate::limits::MAX_DECODE_BYTES_PER_IMAGE_BYTE`] × `SizeOfImage` when that
+//! is smaller (task R13: the work is held to the image's size, not only to
+//! the absolute figure),
 //! [`crate::limits::MAX_JUMP_TABLE_ENTRIES_READ_PER_IMAGE`] (every table
 //! entry and index byte decoded, kept table or refused, per image), the chained
 //! unwind depth through [`crate::pe_exception::chain_parent`]'s own bound.
@@ -165,7 +168,20 @@
 //! hold it, and the summary (`PE0064`) states how many were, counted at
 //! each decode. How many functions read one table is the file's choice,
 //! so the image's total is charged against its own ceiling.
-//! Each is named in the diagnostic that reaches it (`PE0060`..`PE0067`).
+//! Each is named in the diagnostic that reaches it (`PE0060`..`PE0068`).
+//!
+//! # Overlapping `.pdata` entries
+//!
+//! The PE format has `RUNTIME_FUNCTION`s disjoint; the reader verifies only
+//! that `BeginAddress` ascends. An entry that runs past the next one's begin
+//! is decoded only up to that begin — the address from there on is the next
+//! entry's by `RtlLookupFunctionEntry`'s rule, and by
+//! [`crate::function_map::FunctionMap::function_containing`]'s — and named
+//! (`PE0068`), so each byte an entry covers is decoded at most once on every
+//! door, whatever the table; a range a caller passes that is no entry is the
+//! caller's and is held by the image budget above (task R13, VectRE R13:
+//! 1,064 sorted entries each to the end of a 0x30000-byte `.text` made a
+//! 245 KB file decode 143 MB).
 
 use std::borrow::Cow;
 use std::fmt;
@@ -836,7 +852,7 @@ pub fn pointer_tables(
 /// indirect jump not decoded (`PE0061`), every ceiling (`PE0062`,
 /// `PE0063`), the scan summary (`PE0064`), an exception directory absent or
 /// refused (`PE0065`), a chain refused (`PE0066`), a table running past its
-/// section (`PE0067`).
+/// section (`PE0067`), an entry of `.pdata` running into the next (`PE0068`).
 pub fn pointer_tables_with_diagnostics(
     image: &PeImage,
     types: Option<&TypeInfo>,
@@ -936,7 +952,9 @@ pub fn pointer_tables_from_parsed_with_symbols(
 /// ([`crate::limits::MAX_POINTER_TABLE_SLOTS_PER_IMAGE`]) by `slots`: the
 /// tests' door to the two refusals (`PE0063`,
 /// [`PointerTablesError::TooManySlots`]), which at the real numbers take
-/// 256 MiB of decoding and 32 MiB of pointers to reach. Not part of the
+/// 256 MiB of decoding and 32 MiB of pointers to reach. `decode_bytes` is
+/// still held to [`crate::limits::MAX_DECODE_BYTES_PER_IMAGE_BYTE`] ×
+/// `SizeOfImage` when that is smaller, as on every door. Not part of the
 /// supported surface.
 #[doc(hidden)]
 pub fn pointer_tables_with_budgets(
