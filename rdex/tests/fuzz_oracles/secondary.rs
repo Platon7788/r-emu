@@ -55,15 +55,17 @@ pub fn relocations(input: &[u8]) -> Result<Usage, String> {
         image: input,
         directory,
     };
-    let (result, usage) = measure(|| {
-        let walked = relocation_blocks_of_typed(&source);
-        let blocks = match &walked {
-            Ok((blocks, _)) => blocks.clone(),
-            Err(error) => error.blocks.clone(),
-        };
-        let mut image = input.to_vec();
-        let applied = apply_relocations_recording(&mut image, &blocks, delta, true);
-        (walked, blocks, applied, image)
+    let ((result, usage), cpu) = super::work::timed(|| {
+        measure(|| {
+            let walked = relocation_blocks_of_typed(&source);
+            let blocks = match &walked {
+                Ok((blocks, _)) => blocks.clone(),
+                Err(error) => error.blocks.clone(),
+            };
+            let mut image = input.to_vec();
+            let applied = apply_relocations_recording(&mut image, &blocks, delta, true);
+            (walked, blocks, applied, image)
+        })
     });
     let (_, blocks, applied, image) = result;
     for block in &blocks {
@@ -118,6 +120,13 @@ pub fn relocations(input: &[u8]) -> Result<Usage, String> {
     if usage.total > 64 * n + (256 << 10) {
         return Err(format!("a {n}-byte image allocated {} bytes", usage.total));
     }
+    super::work::hold(
+        "pe_relocations",
+        "image bytes",
+        cpu,
+        n as u64,
+        RELOCATIONS_WORK,
+    )?;
     Ok(usage)
 }
 
@@ -136,13 +145,15 @@ pub fn streams(input: &[u8]) -> Result<Usage, String> {
     let Some((&which, stream)) = input.split_first() else {
         return Ok(Usage::default());
     };
-    let ((), usage) = measure(|| match which % 6 {
-        0 => drop(parse_function_table_stream(stream)),
-        1 => drop(parse_system_memory_info(stream)),
-        2 => drop(parse_process_vm_counters(stream)),
-        3 => drop(parse_misc_info(stream)),
-        4 => drop(parse_comment_stream_a(stream)),
-        _ => drop(parse_comment_stream_w(stream)),
+    let (((), usage), cpu) = super::work::timed(|| {
+        measure(|| match which % 6 {
+            0 => drop(parse_function_table_stream(stream)),
+            1 => drop(parse_system_memory_info(stream)),
+            2 => drop(parse_process_vm_counters(stream)),
+            3 => drop(parse_misc_info(stream)),
+            4 => drop(parse_comment_stream_a(stream)),
+            _ => drop(parse_comment_stream_w(stream)),
+        })
     });
     let n = stream.len();
     if usage.peak > 16 * n + (64 << 10) {
@@ -159,6 +170,13 @@ pub fn streams(input: &[u8]) -> Result<Usage, String> {
             usage.total
         ));
     }
+    super::work::hold(
+        "minidump_streams",
+        "stream bytes",
+        cpu,
+        n as u64,
+        STREAMS_WORK,
+    )?;
     Ok(usage)
 }
 
@@ -182,7 +200,8 @@ pub fn streams(input: &[u8]) -> Result<Usage, String> {
 pub fn demangle(input: &[u8]) -> Result<Usage, String> {
     super::alloc::assert_installed("demangle");
     let name = String::from_utf8_lossy(input);
-    let (answer, usage) = measure(|| rdex::demangle::any(&name));
+    let ((answer, usage), cpu) =
+        super::work::timed_process(|| measure(|| rdex::demangle::any(&name)));
     if let Err(rdex::demangle::DemangleError::Rejected { flavor, reason, .. }) = &answer
         && reason.starts_with("the demangler panicked")
     {
@@ -203,5 +222,29 @@ pub fn demangle(input: &[u8]) -> Result<Usage, String> {
             usage.total, usage.calls
         ));
     }
+    super::work::hold("demangle", "name bytes", cpu, n as u64, DEMANGLE_WORK)?;
     Ok(usage)
 }
+
+/// The CPU each secondary oracle allows per input byte and per input:
+/// measured in the replay's debug build over the committed inputs and up
+/// to 600 corpus inputs each (task FUZZ fix round 1), each about ten times
+/// the most measured per byte and the most any small input took:
+///
+/// * `pe_relocations`: 1.2 us per byte, 97 us;
+/// * `minidump_streams`: 183 ns per byte, 22 us;
+/// * `demangle`: its process CPU (the demangler runs on a helper thread),
+///   14 ms for a 207-byte name — 66 us per byte, the step and visit
+///   budgets' own linear cost — and the base covers the helper's wake-up.
+pub const RELOCATIONS_WORK: super::work::Linear = super::work::Linear {
+    per_unit: std::time::Duration::from_micros(12),
+    base: std::time::Duration::from_millis(1),
+};
+pub const STREAMS_WORK: super::work::Linear = super::work::Linear {
+    per_unit: std::time::Duration::from_micros(2),
+    base: std::time::Duration::from_millis(1),
+};
+pub const DEMANGLE_WORK: super::work::Linear = super::work::Linear {
+    per_unit: std::time::Duration::from_micros(700),
+    base: std::time::Duration::from_millis(150),
+};

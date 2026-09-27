@@ -25,7 +25,10 @@
 //! * every refusal names a code the diagnostics registry knows;
 //! * the peak heap is at most [`peak_bound`];
 //! * the work — bytes allocated in all, which is what these readers do per
-//!   byte they copy or decode — is at most [`work_bound`].
+//!   byte they copy or decode — is at most [`work_bound`];
+//! * this thread's CPU time is at most [`WORK`], linear in the root and the
+//!   heap bytes copied: the net under work that allocates nothing (fix
+//!   round 1, review M5).
 //!
 //! Both bounds are linear in the root's length and in the heap bytes the
 //! reads copied (which `MAX_CLR_HEAP_BYTES_COPIED` caps per read); their
@@ -362,6 +365,7 @@ pub fn work_bound(len: usize, copied: u64, refused_copied: u64) -> u64 {
 pub struct Checked {
     pub reading: Reading,
     pub usage: Usage,
+    pub cpu: std::time::Duration,
 }
 
 /// Run every reader over [`wrap`]`(root)` and hold the result to the
@@ -369,7 +373,7 @@ pub struct Checked {
 pub fn check(root: &[u8]) -> Result<Checked, String> {
     super::alloc::assert_installed("clr_metadata");
     let file = wrap(root);
-    let (reading, usage) = measure(|| read_all(&file));
+    let ((reading, usage), cpu) = super::work::timed(|| measure(|| read_all(&file)));
     let unknown: Vec<&str> = reading
         .refusals
         .keys()
@@ -397,5 +401,28 @@ pub fn check(root: &[u8]) -> Result<Checked, String> {
             usage.total, usage.calls
         ));
     }
-    Ok(Checked { reading, usage })
+    let units = len as u64 + copied + refused_copied;
+    super::work::hold(
+        "clr_metadata",
+        "root bytes and heap bytes copied",
+        cpu,
+        units,
+        WORK,
+    )?;
+    Ok(Checked {
+        reading,
+        usage,
+        cpu,
+    })
 }
+
+/// The CPU [`check`] allows per root byte and per heap byte copied, and per
+/// root: measured in the replay's debug build over the committed seeds and
+/// regressions and 600 corpus inputs (task FUZZ fix round 1), the most per
+/// unit was 540 ns on a root of any size (2.2 us on a 9-byte one, which the
+/// base covers) and the most any root under 2,000 units took 430 us; this is
+/// about ten times each.
+pub const WORK: super::work::Linear = super::work::Linear {
+    per_unit: std::time::Duration::from_micros(5),
+    base: std::time::Duration::from_millis(5),
+};

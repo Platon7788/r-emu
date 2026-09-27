@@ -5127,9 +5127,24 @@ const FUZZ_SEEDS: &str = "rdex/tests/fuzz_seeds";
 const FUZZ_DEFAULT_JOBS: u32 = 4;
 
 /// The per-input time limit, in seconds, past which libFuzzer names an
-/// input a `timeout-*` artifact: the net under a reader whose work grows
-/// faster than its input, which no memory bound sees.
-const FUZZ_INPUT_TIMEOUT: u32 = 20;
+/// input a `timeout-*` artifact, per target: 2 s for the readers that take
+/// microseconds to milliseconds an input in the fuzz build, 10 s for
+/// `pointer_tables`, whose input is a whole image through every door. Task
+/// FUZZ fix round 1 (review M5) replaced one 20 s limit, which let a
+/// 0.2 ms `clr_metadata` input grow 100,000 times before anything named it;
+/// each oracle also holds its own CPU time to a bound linear in the input
+/// (`rdex/tests/fuzz_oracles/work.rs`), so this is the outer net.
+fn fuzz_input_timeout(target: &str) -> u32 {
+    if target == "pointer_tables" { 10 } else { 2 }
+}
+
+/// The time, in seconds, past which libFuzzer writes a `slow-unit-*`
+/// artifact (`-report_slow_units`): a quarter of the target's timeout. Slow
+/// units are counted and printed apart from the findings (review M5): not a
+/// failure, but a number a reader of the run sees.
+fn fuzz_slow_unit(target: &str) -> u32 {
+    (fuzz_input_timeout(target) / 4).max(1)
+}
 
 /// One `cargo xtask fuzz` run, parsed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -5273,7 +5288,8 @@ fn fuzz_args(run: &FuzzRun, root: &Path) -> Vec<String> {
         "-ignore_crashes=1".to_string(),
         "-ignore_timeouts=1".to_string(),
         "-ignore_ooms=1".to_string(),
-        format!("-timeout={FUZZ_INPUT_TIMEOUT}"),
+        format!("-timeout={}", fuzz_input_timeout(&run.target)),
+        format!("-report_slow_units={}", fuzz_slow_unit(&run.target)),
         "-rss_limit_mb=4096".to_string(),
         "-max_len=65536".to_string(),
         format!("-max_total_time={}", run.seconds),
@@ -5348,21 +5364,25 @@ fn run_fuzz(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let found: Vec<String> = std::fs::read_dir(home.join("artifacts"))
+    let artifacts: Vec<String> = std::fs::read_dir(home.join("artifacts"))
         .map(|entries| {
             entries
                 .filter_map(Result::ok)
                 .map(|e| e.file_name().to_string_lossy().into_owned())
-                .filter(|name| !name.starts_with("slow-unit-"))
                 .collect()
         })
         .unwrap_or_default();
+    let (slow, found): (Vec<&String>, Vec<&String>) = artifacts
+        .iter()
+        .partition(|name| name.starts_with("slow-unit-"));
     eprintln!(
-        "\nfuzz {}: corpus {}, artifacts {} ({} finding(s): crash-*, timeout-*, oom-*)",
+        "\nfuzz {}: corpus {}, artifacts {} ({} finding(s): crash-*, timeout-*, oom-*; {} slow unit(s), over {} s)",
         run.target,
         run.corpus.display(),
         home.join("artifacts").display(),
-        found.len()
+        found.len(),
+        slow.len(),
+        fuzz_slow_unit(&run.target)
     );
     eprintln!(
         "a finding is committed under rdex/tests/fuzz_regressions/{}/, named for what it found, and replayed by `cargo test -p rdex --test fuzz_regressions`",
@@ -8186,6 +8206,16 @@ mod tests {
             .collect();
         let run = parse_fuzz_args(&with_jobs, &root, &targets).expect("parses");
         assert!(fuzz_args(&run, &root).contains(&"-fork=2".to_string()));
+        // Per-target limits (fix round 1, M5): 10 s for pointer_tables, 2 s
+        // for the fast readers, a slow unit at a quarter of each.
+        assert!(argv.contains(&"-timeout=10".to_string()), "{argv:?}");
+        assert!(
+            argv.contains(&"-report_slow_units=2".to_string()),
+            "{argv:?}"
+        );
+        let clr = fuzz_args(&run, &root);
+        assert!(clr.contains(&"-timeout=2".to_string()), "{clr:?}");
+        assert!(clr.contains(&"-report_slow_units=1".to_string()), "{clr:?}");
     }
 
     #[test]
