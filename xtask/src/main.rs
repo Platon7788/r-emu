@@ -11157,90 +11157,115 @@ reason: unobservable — b is what a already is
     }
 
     /// The reviewed reservations of `rdex/src/clr_metadata/` whose size is
-    /// not a compile-time constant: `(file, size, why it is bounded by
-    /// bytes already present)`. An entry covers every site in its file with
-    /// that size; an entry that covers nothing is itself a failure, so the
-    /// list cannot outlive the code it excuses.
-    const CLR_RESERVATIONS_REVIEWED: &[(&str, &str, &str)] = &[
+    /// not a compile-time constant: `(path under clr_metadata/, size, how
+    /// many sites, why it is bounded by bytes already present)`. An entry
+    /// applies only in its own file, and only to the number of sites that
+    /// were reviewed: a new site that reuses a reviewed spelling (a declared
+    /// count renamed `rows`, say) changes the count and fails, and needs its
+    /// own review. An entry whose count no longer matches — fewer sites, or
+    /// none — fails too, so the list cannot outlive the code it excuses
+    /// (the approving review's G1).
+    const CLR_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
         (
             "interop.rs",
             "rows as usize",
+            8,
             "a table's rows, which open_root held to the table stream's bytes (every row is at least two bytes present), to MAX_CLR_TABLE_ROWS and to the rows budget",
         ),
         (
             "interop.rs",
             "self.tables.rows(t::MODULE_REF) as usize",
+            1,
             "the ModuleRef rows, held by open_root as every table's are",
         ),
         (
             "interop.rs",
             "all.len()",
+            1,
             "the keys already read, one per row read",
         ),
         (
             "mod.rs",
             "rows as usize",
+            1,
             "the TypeSpec rows, held by open_root as every table's are",
         ),
         (
             "mod.rs",
             "usize::from(stream_count)",
+            1,
             "the stream headers, held to MAX_CLR_STREAMS before this line",
         ),
         (
             "mod.rs",
             "owners as usize",
+            1,
             "an owner table's rows, held by open_root",
         ),
         (
             "mod.rs",
             "type_rows as usize",
+            3,
             "the TypeDef rows, held by open_root",
         ),
         (
             "mod.rs",
             "self.tables.rows(t::TYPE_REF) as usize",
+            1,
             "the TypeRef rows, held by open_root",
         ),
         (
             "mod.rs",
             "param_lists.len()",
+            1,
             "one list per MethodDef row already read",
         ),
         (
             "mod.rs",
             "range.len()",
+            1,
             "a member list's range, which lists() held inside the member table's rows",
         ),
         (
             "mod.rs",
             "field_lists[index].len()",
+            1,
             "a member list's range, held inside the Field rows",
         ),
         (
             "mod.rs",
             "method_lists[index].len()",
+            1,
             "a member list's range, held inside the MethodDef rows",
         ),
-        ("mod.rs", "types.len()", "one name per TypeDef already read"),
         (
             "mod.rs",
-            "length",
+            "types.len()",
+            1,
+            "one name per TypeDef already read",
+        ),
+        (
+            "mod.rs",
+            "full_name_len",
+            1,
             "a full name's length, charged to MAX_CLR_HEAP_BYTES_COPIED on the line before",
         ),
         (
             "mod.rs",
             "self.tables.rows(t::MEMBER_REF) as usize",
+            1,
             "the MemberRef rows, held by open_root",
         ),
         (
             "mod.rs",
             "self.tables.rows(t::CUSTOM_ATTRIBUTE) as usize",
+            1,
             "the CustomAttribute rows, held by open_root",
         ),
         (
             "mod.rs",
             "self.tables.rows(t::ASSEMBLY_REF) as usize",
+            1,
             "the AssemblyRef rows, held by open_root",
         ),
     ];
@@ -11260,23 +11285,41 @@ reason: unobservable — b is what a already is
     /// entry in [`CLR_RESERVATIONS_REVIEWED`] saying why `n` is bounded by
     /// bytes already present.
     ///
+    /// The walk is recursive: a module grown into a subdirectory
+    /// (`clr_metadata/x/y.rs`) is scanned too.
+    ///
     /// **What it does not see**, being a text scan: a reservation through a
     /// helper or another form (`Vec::from_iter` over a declared range,
     /// `iter::repeat(..).take(n).collect()`, `resize(n, ..)`,
     /// `String::from_utf8(vec_of_len_n)` built elsewhere); code after a
     /// `#[cfg(test)]` line; the rest of a line after a `//` inside a string
-    /// literal; and whether a reviewed size really is bounded. The entry's
-    /// reason is a claim a reviewer checks. A renamed variable leaves its
-    /// entry covering nothing, which fails.
+    /// literal; and whether a reviewed size really is bounded — the entry's
+    /// reason is a claim a reviewer checks. It sees a reviewed site edited
+    /// in place so that its size now comes from a declared count under the
+    /// same name (the count of sites is unchanged): the review of a change
+    /// to a reviewed line is the reviewer's, not the scan's. A renamed
+    /// variable leaves its entry matching fewer sites, which fails. A
+    /// compile-time size of any magnitude passes: a constant size is taken
+    /// as reviewed by its definition (`vec![x; MAX_CLR_TABLE_ROWS as usize]`
+    /// would pass here, and is judged where the constant is written).
     #[test]
     fn no_clr_metadata_reader_reserves_from_a_count_the_file_declares() {
         let dir = workspace_root().join("rdex/src/clr_metadata");
-        let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
-            .expect("reading rdex/src/clr_metadata")
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|e| e == "rs"))
-            .collect();
+        let mut files: Vec<PathBuf> = Vec::new();
+        let mut pending = vec![dir.clone()];
+        while let Some(at) = pending.pop() {
+            for entry in std::fs::read_dir(&at)
+                .unwrap_or_else(|error| panic!("reading {}: {error}", at.display()))
+                .filter_map(Result::ok)
+            {
+                let path = entry.path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    files.push(path);
+                }
+            }
+        }
         files.sort();
         assert!(
             files.len() >= 4,
@@ -11284,14 +11327,14 @@ reason: unobservable — b is what a already is
             files.len()
         );
         let mut offences = Vec::new();
-        let mut used = vec![false; CLR_RESERVATIONS_REVIEWED.len()];
+        let mut matched = vec![0usize; CLR_RESERVATIONS_REVIEWED.len()];
         let mut sites = 0usize;
         for path in &files {
             let name = path
-                .file_name()
-                .expect("a file")
+                .strip_prefix(&dir)
+                .expect("under clr_metadata")
                 .to_string_lossy()
-                .into_owned();
+                .replace('\\', "/");
             let text = std::fs::read_to_string(path).expect("reading a source file");
             for r in reservations_in(&text) {
                 sites += 1;
@@ -11300,9 +11343,9 @@ reason: unobservable — b is what a already is
                 }
                 match CLR_RESERVATIONS_REVIEWED
                     .iter()
-                    .position(|&(file, size, _)| file == name && size == r.size)
+                    .position(|&(file, size, _, _)| file == name && size == r.size)
                 {
-                    Some(i) => used[i] = true,
+                    Some(i) => matched[i] += 1,
                     None => offences.push(format!(
                         "rdex/src/clr_metadata/{name}:{}: {}{}{}",
                         r.line,
@@ -11323,16 +11366,18 @@ reason: unobservable — b is what a already is
             offences.len(),
             offences.join("\n")
         );
-        let stale: Vec<String> = CLR_RESERVATIONS_REVIEWED
+        let miscounted: Vec<String> = CLR_RESERVATIONS_REVIEWED
             .iter()
-            .zip(&used)
-            .filter(|(_, used)| !**used)
-            .map(|((file, size, _), _)| format!("{file}: {size}"))
+            .zip(&matched)
+            .filter(|((_, _, reviewed, _), found)| *reviewed != **found)
+            .map(|((file, size, reviewed, _), found)| {
+                format!("rdex/src/clr_metadata/{file}: `{size}` reviewed at {reviewed} site(s), found at {found}")
+            })
             .collect();
         assert!(
-            stale.is_empty(),
-            "CLR_RESERVATIONS_REVIEWED entries that cover no reservation any more (remove them, or correct the size text they name):\n{}",
-            stale.join("\n")
+            miscounted.is_empty(),
+            "CLR_RESERVATIONS_REVIEWED entries whose reviewed site count no longer matches the code. More sites: a new reservation reuses a reviewed spelling and has not been reviewed itself (review it, then raise the count, or grow the list as it decodes). Fewer: the code changed and the entry must follow it (lower the count, or remove the entry):\n{}",
+            miscounted.join("\n")
         );
     }
 

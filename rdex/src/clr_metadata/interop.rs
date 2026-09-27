@@ -505,6 +505,12 @@ fn find(index: &[(Token, u32)], key: Token) -> Option<usize> {
 /// value, or the key and how many rows name it — and is never read as
 /// [`InteropEntry::Absent`]'s default (default packing, a computed size, no
 /// constant, not a P/Invoke).
+///
+/// **Exhaustive on purpose**, the one public enum of this slice that is not
+/// `#[non_exhaustive]` (design §8's rule, departed from by name): a caller
+/// must name every answer, so a fourth kind of answer must break every
+/// caller rather than fall into a `_` arm that reads it as one of these.
+/// Adding a variant is a declared break.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[must_use]
 pub enum InteropEntry<'a, T> {

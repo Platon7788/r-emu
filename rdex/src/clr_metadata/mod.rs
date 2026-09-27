@@ -2506,10 +2506,10 @@ impl Reader<'_> {
             // MAX_CLR_NESTING_DEPTH times MAX_CLR_NAME_LENGTH bytes per
             // type, and the budget is what bounds that over every type.
             let outermost = parts[parts.len() - 1];
-            let length =
+            let full_name_len =
                 parts.iter().map(|p| p.name.len() + 1).sum::<usize>() + outermost.namespace.len();
-            self.heaps.charge(length)?;
-            let mut name = String::with_capacity(length);
+            self.heaps.charge(full_name_len)?;
+            let mut name = String::with_capacity(full_name_len);
             if !outermost.namespace.is_empty() {
                 name.push_str(&outermost.namespace);
                 name.push('.');
