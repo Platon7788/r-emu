@@ -22,11 +22,14 @@
 //!
 //! # The oracle ([`check`])
 //!
-//! Every door R13 held to its bound — `pointer_tables_with_diagnostics`
-//! with no functions and with the `.pdata` functions, the same over the
-//! caller's ranges when there are any, `pointer_tables_from_memory_with_diagnostics`
-//! when the input asks for it — and `jump_tables_in` on the first entries,
-//! then:
+//! The doors R13 held to its bound, each run once where two were the same
+//! scan (fix round 1, review I3): `pointer_tables_with_diagnostics` with no
+//! functions; the `.pdata` functions through `pointer_tables_from_parsed_with`
+//! with a probe that never cancels (one scan for the door and R8's ask
+//! count); the caller's ranges when there are any;
+//! `pointer_tables_from_memory_with_diagnostics` when the input asks; R8's
+//! pair (the unprobed `.pdata` door to compare with, and the cancelled
+//! run) when the input asks; and `jump_tables_in` on the first entry. Then:
 //!
 //! * no panic;
 //! * **decoded bytes** (the `PE0064` summary's count) at most the image's
@@ -44,6 +47,11 @@
 //!   of the `N` the door makes answers `Cancelled`, within 100 ms of the
 //!   calling thread's CPU time after that ask; a `k` past `N` changes
 //!   nothing.
+//! * **memory** at most [`peak_bound`], from what the input laid out;
+//! * **work** — this thread's CPU time — at most [`cpu_bound`], linear in
+//!   the image, the bytes the doors may decode and the entries, per scan:
+//!   the net under work that grows faster than the input and allocates
+//!   nothing (review M5).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -71,6 +79,17 @@ pub const MAX_TEXT_UNITS: u32 = 1024;
 /// The most entries a seed or a mutation can place (more is ignored): the
 /// input's length bounds them long before this does.
 pub const MAX_ENTRIES: usize = 8192;
+/// The most blocks an input lays out (more is ignored).
+pub const MAX_BLOCKS: usize = 1024;
+/// The most entries a switch's jump table has: 32 (`bound % 32` + 1). The
+/// jump tables are a structured, bounded part of `.rdata` (task FUZZ fix
+/// round 1, review I3): with `bound` a whole byte, one 32-byte switch
+/// wrote up to 2 KiB of table, and 512 of them a MiB of `.rdata` the data
+/// scan read on every door.
+pub const MAX_SWITCH_ENTRIES: u32 = 32;
+/// The filler units a compact `.text` adds after its blocks: `text_units %
+/// 16`, so a small input is a small image.
+pub const COMPACT_EXTRA_UNITS: u32 = 16;
 /// `UNW_FLAG_CHAININFO`, in the flags' place (`Version | Flags << 3`).
 const CHAININFO_BYTE: u8 = 1 | (0x4 << 3);
 
@@ -84,8 +103,8 @@ pub enum Block {
     /// Sixteen bytes of the fuzzer's.
     Raw([u8; 16]),
     /// A dispatch, 32 bytes: `cmp ecx, bound; ja ret; lea rdx, [rip+T];
-    /// jmp [rdx+rcx*8]; ret`, its `bound + 1`-entry `Absolute64` table `T`
-    /// in `.rdata` naming the `ret` — but entry `bad`, which names
+    /// jmp [rdx+rcx*8]; ret`, its `bound % 32 + 1`-entry `Absolute64` table `T`
+    /// in `.rdata` naming the `ret` — but entry `bad` (modulo the entries), which names
     /// `bad_target` instead.
     Switch { bound: u8, bad: u8, bad_target: u32 },
 }
@@ -125,9 +144,18 @@ pub struct GuardCf {
 /// The whole input.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PdataInput {
-    /// `.text` is `16 × (1 + text_units % MAX_TEXT_UNITS)` bytes.
+    /// With [`Self::full_text`], `.text` is `16 × (1 + text_units %
+    /// MAX_TEXT_UNITS)` bytes, the blocks cycled to fill it; without it,
+    /// the blocks laid out once and `text_units % COMPACT_EXTRA_UNITS`
+    /// filler units after them, so the image is as large as the input
+    /// describes and no larger (task FUZZ fix round 1, review I3).
     pub text_units: u16,
-    /// Cycled to fill `.text`; `Leaf` when empty.
+    /// The whole 16 KiB-at-most `.text`, the blocks cycled: R13's shapes
+    /// (every entry to the end of a large section) need it, and they are
+    /// one flag away rather than the size of every input.
+    pub full_text: bool,
+    /// Laid out in order (cycled with [`Self::full_text`]); `Leaf` when
+    /// empty.
     pub blocks: Vec<Block>,
     /// Sorted by begin before they are written, unless `unsorted`.
     pub entries: Vec<Entry>,
@@ -141,6 +169,10 @@ pub struct PdataInput {
     pub guard_cf: Option<GuardCf>,
     /// Function ranges for the caller door: `(begin, len)` in `.text`.
     pub caller_ranges: Vec<(u16, u16)>,
+    /// Run R8's cancellation pair (the unprobed door the never-cancelling
+    /// probe is compared with, and the run the probe cancels): two more
+    /// whole scans, so on the inputs that ask (task FUZZ fix round 1).
+    pub r8: bool,
     /// The ask the cancellation probe says "cancel" at (1-based, modulo
     /// the asks the door makes plus one).
     pub cancel_at: u16,
@@ -263,15 +295,17 @@ impl<'a> Arbitrary<'a> for PdataInput {
         } else {
             None
         };
-        let blocks = list(u, 4096, Block::arbitrary)?;
+        let blocks = list(u, MAX_BLOCKS, Block::arbitrary)?;
         let caller_ranges = list(u, 256, |u| Ok((int(u)?, int(u)?)))?;
         let entries = list(u, MAX_ENTRIES, Entry::arbitrary)?;
         Ok(PdataInput {
             text_units,
+            full_text: flags & 8 != 0,
             blocks,
             entries,
             unsorted: flags & 1 != 0,
             memory_door: flags & 4 != 0,
+            r8: flags & 16 != 0,
             guard_cf,
             caller_ranges,
             cancel_at,
@@ -292,7 +326,9 @@ impl PdataInput {
         out.push(
             u8::from(self.unsorted)
                 | if self.guard_cf.is_some() { 2 } else { 0 }
-                | if self.memory_door { 4 } else { 0 },
+                | if self.memory_door { 4 } else { 0 }
+                | if self.full_text { 8 } else { 0 }
+                | if self.r8 { 16 } else { 0 },
         );
         out.extend_from_slice(&self.cancel_at.to_le_bytes());
         if let Some(g) = &self.guard_cf {
@@ -317,7 +353,22 @@ impl PdataInput {
     }
 
     pub fn text_len(&self) -> u32 {
-        16 * (1 + u32::from(self.text_units) % MAX_TEXT_UNITS)
+        if self.full_text {
+            return 16 * (1 + u32::from(self.text_units) % MAX_TEXT_UNITS);
+        }
+        let blocks: u32 = self
+            .blocks
+            .iter()
+            .map(|b| {
+                if matches!(b, Block::Switch { .. }) {
+                    2
+                } else {
+                    1
+                }
+            })
+            .sum();
+        let units = blocks + u32::from(self.text_units) % COMPACT_EXTRA_UNITS;
+        16 * units.clamp(1, MAX_TEXT_UNITS)
     }
 }
 
@@ -352,11 +403,17 @@ pub fn build(input: &PdataInput) -> Built {
     let mut rdata: Vec<u8> = Vec::new();
     let mut text: Vec<u8> = Vec::with_capacity(text_len as usize);
     let va = |rva: u32| PREFERRED_BASE_64 + u64::from(rva);
-    let mut next = blocks.iter().cycle();
+    // The blocks in order — cycled to fill a full `.text`, laid out once
+    // and followed by filler otherwise.
+    let mut next = blocks.iter().cycle().take(if input.full_text {
+        usize::MAX
+    } else {
+        blocks.len()
+    });
     while (text.len() as u32) < text_len {
         let at = TEXT + text.len() as u32;
         let room = text_len - text.len() as u32;
-        match next.next().expect("a cycle never ends") {
+        match next.next().unwrap_or(&Block::Filler) {
             Block::Leaf => text.extend_from_slice(&[
                 0x48, 0x83, 0xEC, 0x28, 0x8B, 0xC1, 0x48, 0x83, 0xC4, 0x28, 0xC3, 0xCC, 0xCC, 0xCC,
                 0xCC, 0xCC,
@@ -370,9 +427,10 @@ pub fn build(input: &PdataInput) -> Built {
             } if room >= 32 => {
                 let table_rva = rdata_rva + rdata.len() as u32;
                 let ret = at + 22;
-                let entries = u32::from(*bound) + 1;
+                let entries = u32::from(*bound) % MAX_SWITCH_ENTRIES + 1;
+                let bound = entries - 1;
                 for i in 0..entries {
-                    let target = if i == u32::from(*bad) {
+                    let target = if i == u32::from(*bad) % entries {
                         u64::from(*bad_target)
                     } else {
                         va(ret)
@@ -381,7 +439,7 @@ pub fn build(input: &PdataInput) -> Built {
                 }
                 let mut code = Vec::with_capacity(32);
                 code.extend_from_slice(&[0x81, 0xF9]);
-                code.extend_from_slice(&u32::from(*bound).to_le_bytes());
+                code.extend_from_slice(&bound.to_le_bytes());
                 // ja ret: from the end of this 6-byte jcc (at + 12).
                 code.extend_from_slice(&[0x0F, 0x87]);
                 code.extend_from_slice(&(ret - (at + 12)).to_le_bytes());
@@ -626,6 +684,13 @@ pub struct Checked {
     pub asks: usize,
     pub cancelled: bool,
     pub usage: Usage,
+    /// The bytes the doors may decode: [`pdata_bound`] and the caller's
+    /// ranges.
+    pub decode_bound: u64,
+    /// Whole scans run.
+    pub scans: u32,
+    /// This thread's CPU time for all of them.
+    pub cpu: std::time::Duration,
 }
 
 /// A probe that answers "cancel" from ask `at` on, and counts the asks.
@@ -673,31 +738,81 @@ pub const CANCEL_LATENCY: std::time::Duration = std::time::Duration::from_millis
 pub fn check(input: &PdataInput) -> Result<Checked, String> {
     super::alloc::assert_installed("pointer_tables");
     let built = build(input);
+    let clock = thread_clock::Stopwatch::start();
     let (result, usage) = measure(|| run(input, &built));
+    let cpu = clock.cpu();
     let mut checked = result?;
     checked.usage = usage;
-    let bound = peak_bound(built.size_of_image);
+    checked.cpu = cpu;
+    let bound = peak_bound(&built, checked.decode_bound);
     if usage.peak as u64 > bound {
         return Err(format!(
-            "an image of SizeOfImage {} held {} bytes at its peak, above the bound of {bound} (128 per image byte and 2 MiB)",
-            built.size_of_image, usage.peak
+            "an image of SizeOfImage {} with {} .pdata entries and a decode bound of {} held {} bytes at its peak, above the bound of {bound} (8 per image byte, 64 per byte the doors may decode, 256 per entry and 2 MiB)",
+            built.size_of_image,
+            built.pdata.len(),
+            checked.decode_bound,
+            usage.peak
+        ));
+    }
+    let work = work_units(&built, checked.decode_bound);
+    let limit = cpu_bound(work, checked.scans);
+    if cpu > limit {
+        return Err(format!(
+            "{} scans of an image of {work} work units (SizeOfImage, the bytes the doors may decode, 64 per entry) took {cpu:?} of this thread's CPU, above the linear bound of {limit:?} ({CPU_PER_WORK_UNIT:?} per unit per scan and {CPU_BASE:?}): work that grows faster than the input, which no allocation shows",
+            checked.scans
         ));
     }
     Ok(checked)
 }
 
-/// The heap every door together may hold at its peak, for an image of
-/// `size_of_image` bytes: the image's copies (the loaded image, the module's
-/// section views, the parsed image's), a few times `SizeOfImage`; and the
-/// decoded code the scan keeps while it works — a decoded unit is about 26
-/// bytes per byte of code (an `iced_x86::Instruction` is 40 bytes, and the
-/// shortest common instruction two), the units kept for a later pass are
-/// disjoint gaps, and what any door decodes is held to the image decode
-/// budget, 4 × `SizeOfImage`: 128 per image byte covers both. The 2 MiB is
-/// what a door holds whatever the image (measured: an image of 16 KiB
-/// whose table is refused peaks at 0.65 MB, debug build).
-pub fn peak_bound(size_of_image: u32) -> u64 {
-    128 * u64::from(size_of_image) + (2 << 20)
+/// The heap every door together may hold at its peak — derived from the
+/// input the generator laid out, not from the image's size alone (task
+/// FUZZ fix round 1, review M6: `128 × SizeOfImage` grew with the jump
+/// tables, 130 MiB for a switch-heavy image, where finding 1's 8 MB would
+/// have passed):
+///
+/// * the image's copies — the file, the loaded image, the module's section
+///   views, the parsed image's: 8 per image byte;
+/// * the decoded code a scan keeps while it works, about 26 bytes per byte
+///   of code (an `iced_x86::Instruction` is 40 bytes, the shortest common
+///   instruction two), for at most `decode_bound` bytes — every byte of the
+///   code section once per unit covering it, and the caller's ranges — with
+///   growth slack: 64 per byte;
+/// * each `.pdata` entry's function, unit and index: 256 bytes;
+/// * what a door holds whatever the image: 2 MiB (measured: an image of
+///   16 KiB whose table is refused peaks at 0.65 MB, debug build).
+pub fn peak_bound(built: &Built, decode_bound: u64) -> u64 {
+    8 * u64::from(built.size_of_image)
+        + 64 * decode_bound
+        + 256 * built.pdata.len() as u64
+        + (2 << 20)
+}
+
+/// The work one whole scan does, in units linear in what the input laid
+/// out: the image's bytes (the data scan reads every section once), the
+/// bytes the doors may decode, and 64 per `.pdata` entry (its unit, its
+/// chain, its index).
+pub fn work_units(built: &Built, decode_bound: u64) -> u64 {
+    u64::from(built.size_of_image) + decode_bound + 64 * built.pdata.len() as u64
+}
+
+/// This thread's CPU time per work unit per scan, and per input, that
+/// [`check`] allows: measured in the replay's debug build — the slow one;
+/// the fuzz build is optimised — over the committed seeds and 400 corpus
+/// inputs, the most per unit was 330 ns (fix round 1), and this is
+/// ten times that. A scan whose work grows faster than the image — a walk
+/// quadratic in the entries, say, which allocates nothing — passes it long
+/// before libFuzzer's time limit would name it (review M5).
+pub const CPU_PER_WORK_UNIT: std::time::Duration = std::time::Duration::from_nanos(3_300);
+
+/// What any input may take whatever its size: the process's and the
+/// probe's fixed costs.
+pub const CPU_BASE: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// [`CPU_PER_WORK_UNIT`] × `work` × `scans` + [`CPU_BASE`].
+pub fn cpu_bound(work: u64, scans: u32) -> std::time::Duration {
+    CPU_PER_WORK_UNIT * u32::try_from(work.saturating_mul(u64::from(scans))).unwrap_or(u32::MAX)
+        + CPU_BASE
 }
 
 fn run(input: &PdataInput, built: &Built) -> Result<Checked, String> {
@@ -712,34 +827,38 @@ fn run(input: &PdataInput, built: &Built) -> Result<Checked, String> {
         .sum();
     let mut checked = Checked {
         entries: built.pdata.len(),
+        decode_bound: bound + caller_bytes,
         ..Checked::default()
     };
     let pdata = rdex::read_pe_exception_directory(&image).unwrap_or_default();
-    let doors: [(&'static str, &[PeRuntimeFunction], u64); 3] = [
-        ("pointer_tables_with_diagnostics (no functions)", &[], bound),
-        (
-            "pointer_tables_with_diagnostics (the .pdata functions)",
-            &pdata,
-            bound,
-        ),
-        (
-            "pointer_tables_with_diagnostics (the caller's ranges)",
-            &built.caller,
-            bound + caller_bytes,
-        ),
-    ];
-    let mut with_pdata: Option<Door> = None;
-    for (index, (door, functions, bound)) in doors.into_iter().enumerate() {
-        // No caller ranges is the first door again.
-        if index == 2 && functions.is_empty() {
-            continue;
-        }
-        let found = pointer_tables::pointer_tables_with_diagnostics(&image, None, functions);
-        let decoded = hold_decode(door, &found, bound, budget, built.code_len)?;
+    // The empty-slice door: every primary of `.pdata` with its fragments
+    // and the code between the entries — the door a consumer calls.
+    let door = "pointer_tables_with_diagnostics (no functions)";
+    let found = pointer_tables::pointer_tables_with_diagnostics(&image, None, &[]);
+    checked.decoded.push((
+        door,
+        hold_decode(door, &found, bound, budget, built.code_len)?,
+    ));
+    checked.scans += 1;
+    // The `.pdata` door, through R8's cancellable one with a probe that
+    // never cancels: one scan serves both, and counts the asks.
+    let parsed = ParsedImage::new(&image);
+    let (probe, asks, _) = counting_probe(usize::MAX);
+    let options = PointerTableOptions::new().with_cancel(probe);
+    let probed =
+        pointer_tables::pointer_tables_from_parsed_with(&parsed, None, &pdata, None, &options);
+    let door = "pointer_tables_from_parsed_with (the .pdata functions, a probe that never cancels)";
+    checked.decoded.push((
+        door,
+        hold_decode(door, &probed, bound, budget, built.code_len)?,
+    ));
+    checked.scans += 1;
+    if !built.caller.is_empty() {
+        let door = "pointer_tables_with_diagnostics (the caller's ranges)";
+        let found = pointer_tables::pointer_tables_with_diagnostics(&image, None, &built.caller);
+        let decoded = hold_decode(door, &found, bound + caller_bytes, budget, built.code_len)?;
         checked.decoded.push((door, decoded));
-        if index == 1 {
-            with_pdata = Some(found);
-        }
+        checked.scans += 1;
     }
     if input.memory_door {
         let memory = image.as_memory();
@@ -750,32 +869,36 @@ fn run(input: &PdataInput, built: &Built) -> Result<Checked, String> {
             &[],
         );
         let door = "pointer_tables_from_memory_with_diagnostics (no functions)";
-        let decoded = hold_decode(door, &found, bound, budget, built.code_len)?;
-        checked.decoded.push((door, decoded));
+        checked.decoded.push((
+            door,
+            hold_decode(door, &found, bound, budget, built.code_len)?,
+        ));
+        checked.scans += 1;
     }
-    for f in pdata.iter().take(2) {
+    if let Some(f) = pdata.first() {
         let _ = pointer_tables::jump_tables_in_with_diagnostics(&image, f);
     }
-    // R8: a probe that never says "cancel" changes nothing, and counts the
-    // asks the door makes.
-    let parsed = ParsedImage::new(&image);
-    let (probe, asks, _) = counting_probe(usize::MAX);
-    let options = PointerTableOptions::new().with_cancel(probe);
-    let plain = with_pdata.expect("the .pdata door ran");
-    let probed =
-        pointer_tables::pointer_tables_from_parsed_with(&parsed, None, &pdata, None, &options);
+    let n = asks.load(Ordering::Relaxed);
+    checked.asks = n;
+    if !input.r8 {
+        return Ok(checked);
+    }
+    // R8, on the inputs that ask: the probe that never cancels changed
+    // nothing (the same door without it), and a probe that cancels at ask
+    // `at` is obeyed within R8's latency.
+    let plain = pointer_tables::pointer_tables_with_diagnostics(&image, None, &pdata);
+    checked.scans += 1;
     if probed != plain {
         return Err(format!(
             "a probe that never cancels changed the answer of pointer_tables_from_parsed_with: {probed:?} against {plain:?}"
         ));
     }
-    let n = asks.load(Ordering::Relaxed);
-    checked.asks = n;
     let at = 1 + usize::from(input.cancel_at) % (n + 1);
     let (probe, _, mark) = counting_probe(at);
     let options = PointerTableOptions::new().with_cancel(probe);
     let found =
         pointer_tables::pointer_tables_from_parsed_with(&parsed, None, &pdata, None, &options);
+    checked.scans += 1;
     let returned = (
         std::thread::current().id(),
         thread_clock::thread_cycles(),
@@ -839,12 +962,14 @@ fn span(begin: u32, end: u32, unwind: Unwind) -> Entry {
 fn seed(blocks: Vec<Block>, entries: Vec<Entry>) -> PdataInput {
     PdataInput {
         text_units: SEED_TEXT_UNITS,
+        full_text: true,
         blocks,
         entries,
         unsorted: false,
         memory_door: true,
         guard_cf: None,
         caller_ranges: Vec::new(),
+        r8: true,
         cancel_at: 3,
     }
 }
@@ -874,6 +999,21 @@ pub fn seeds() -> Vec<(&'static str, PdataInput)> {
         .map(|i| span(i * 64, i * 64 + 48, Unwind::Own))
         .collect();
     out.push(("honest-table-with-switches", seed(switchy(), honest)));
+    // The same shape compact: the blocks once, an entry each, no full
+    // `.text`, no R8 pair — the size most inputs are (fix round 1, I3).
+    let mut compact = seed(
+        switchy(),
+        vec![
+            span(0, 16, Unwind::Own),
+            span(16, 48, Unwind::Own),
+            span(64, 80, Unwind::ChainedTo(0)),
+        ],
+    );
+    compact.full_text = false;
+    compact.text_units = 0;
+    compact.r8 = false;
+    compact.memory_door = false;
+    out.push(("compact-switches", compact));
     // R13: every entry from its begin to 0x100 short of the end of `.text`.
     let nested: Vec<Entry> = (0..90u32)
         .map(|i| span(i * 0xB0, end, Unwind::Own))
