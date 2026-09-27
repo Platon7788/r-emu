@@ -5132,12 +5132,14 @@ fn bless_the_clr_metadata_fuzz_seeds() {
     }
     let mut total = 0usize;
     for (name, root) in &seeds {
-        let check = fuzz_oracles::clr::check(root)
-            .unwrap_or_else(|finding| panic!("the seed {name} fails the oracle: {finding}"));
+        // The readers only: this binary has no counting allocator, so the
+        // memory half of the oracle is the replay's
+        // (`every_clr_metadata_finding_and_seed_holds_to_its_oracle`, which
+        // runs every seed written here through `clr::check`).
+        let reading = fuzz_oracles::clr::read_all(&fuzz_oracles::clr::wrap(root));
         assert!(
-            !check.reading.native && check.reading.rows > 0,
-            "the seed {name} reads as no metadata: {:?}",
-            check.reading
+            !reading.native && reading.rows > 0,
+            "the seed {name} reads as no metadata: {reading:?}"
         );
         let path = dir.join(format!("{name}.root"));
         std::fs::write(&path, root)
@@ -5146,9 +5148,9 @@ fn bless_the_clr_metadata_fuzz_seeds() {
         eprintln!(
             "{name}: {} bytes, {} rows, {} values, refusals {:?}",
             root.len(),
-            check.reading.rows,
-            check.reading.values,
-            check.reading.refusals
+            reading.rows,
+            reading.values,
+            reading.refusals
         );
     }
     eprintln!("{} seeds, {total} bytes", seeds.len());

@@ -35,8 +35,11 @@ use std::collections::BTreeMap;
 
 use rdex::clr_metadata::attributes::{AttributeContext, LocalTypes};
 use rdex::clr_metadata::interop::{self, ClrReadLimits, InteropTables};
-use rdex::clr_metadata::{ManagedImage, ManagedTypeSpec, read_managed_image, read_type_specs, sig};
-use rdex::limits::{MAX_CLR_ATTR_BLOB_BYTES, MAX_CLR_HEAP_BYTES_COPIED};
+use rdex::clr_metadata::{
+    ManagedImage, ManagedTypeSpec, heap_bytes_copied_on_this_thread, read_managed_image,
+    read_type_specs, sig,
+};
+use rdex::limits::MAX_CLR_ATTR_BLOB_BYTES;
 
 use super::alloc::{Usage, measure};
 use super::pe_fixture::{Fixture, Section};
@@ -104,9 +107,12 @@ pub struct Reading {
     /// The names and blobs the three reads copied into their results.
     pub copied: u64,
     /// Whole reads refused (the image, the `TypeSpec` rows, the interop
-    /// tables): each may have copied up to `MAX_CLR_HEAP_BYTES_COPIED`
-    /// before it refused.
+    /// tables).
     pub reads_refused: u64,
+    /// The heap bytes the refused reads copied before they refused, as
+    /// `rdex::clr_metadata::heap_bytes_copied_on_this_thread` counted them:
+    /// what those reads held that no result shows.
+    pub refused_copied: u64,
     /// Refusals, by code, with how many.
     pub refusals: BTreeMap<&'static str, u64>,
 }
@@ -185,6 +191,7 @@ fn copied_by_interop(tables: &InteropTables) -> u64 {
 /// Every reader and decoder over `file` (a PE, [`wrap`]'s or any other).
 pub fn read_all(file: &[u8]) -> Reading {
     let mut reading = Reading::default();
+    let before = heap_bytes_copied_on_this_thread();
     let image = match read_managed_image(file) {
         Ok(Some(image)) => image,
         Ok(None) => {
@@ -193,6 +200,7 @@ pub fn read_all(file: &[u8]) -> Reading {
         }
         Err(error) => {
             reading.reads_refused += 1;
+            reading.refused_copied += heap_bytes_copied_on_this_thread() - before;
             reading.refuse(error.code());
             return reading;
         }
@@ -216,11 +224,13 @@ pub fn read_all(file: &[u8]) -> Reading {
             }
         }
     }
+    let before = heap_bytes_copied_on_this_thread();
     let specs: Vec<ManagedTypeSpec> = match read_type_specs(file) {
         Ok(Some(specs)) => specs,
         Ok(None) => Vec::new(),
         Err(error) => {
             reading.reads_refused += 1;
+            reading.refused_copied += heap_bytes_copied_on_this_thread() - before;
             reading.refuse(error.code());
             Vec::new()
         }
@@ -257,6 +267,7 @@ pub fn read_all(file: &[u8]) -> Reading {
                 .map(|e| e.code()),
         );
     }
+    let before = heap_bytes_copied_on_this_thread();
     match interop::read_interop(file, &ClrReadLimits::new()) {
         Ok(Some(tables)) => {
             reading.copied += copied_by_interop(&tables);
@@ -289,6 +300,7 @@ pub fn read_all(file: &[u8]) -> Reading {
         Ok(None) => {}
         Err(error) => {
             reading.reads_refused += 1;
+            reading.refused_copied += heap_bytes_copied_on_this_thread() - before;
             reading.refuse(error.code());
         }
     }
@@ -301,7 +313,8 @@ pub fn read_all(file: &[u8]) -> Reading {
 }
 
 /// The heap one image may hold at its peak: `len` bytes of root, `copied`
-/// bytes of names and blobs in the results, `refused` whole reads.
+/// bytes of names and blobs in the results, `refused_copied` bytes the
+/// refused reads copied before they refused.
 ///
 /// * **Rows.** Every row is at least two bytes of the table stream
 ///   (`open_root` holds the declared rows to the bytes present), so a root
@@ -309,26 +322,26 @@ pub fn read_all(file: &[u8]) -> Reading {
 ///   under 256 bytes (`MAX_CLR_TOTAL_ROWS`'s doc: 243 for a `TypeDef`, the
 ///   dearest, measured). The image and the interop tables are held at once,
 ///   each with a sorted index entry per row, and every vector may carry its
-///   growth slack: 512 bytes per root byte.
-/// * **Copies.** The names and blobs held, twice for growth slack; and a
-///   read that refused may have copied up to `MAX_CLR_HEAP_BYTES_COPIED`
-///   before it did.
+///   growth slack: 512 bytes per root byte. A read that refused held at
+///   most the rows it had read, which this term covers too.
+/// * **Copies.** The names and blobs held, twice for growth slack, whether
+///   a result holds them or a refused read held them before it refused —
+///   counted, not assumed at `MAX_CLR_HEAP_BYTES_COPIED` (task FUZZ fix
+///   round 1, review I2: 64 MiB per refused read let a 48 MiB reservation
+///   before a refusal pass).
 /// * **One decode in flight.** A signature (4.1 MiB at its 64 KiB ceiling)
 ///   or an attribute value (3.1 MiB at its ceiling): 72 bytes per ceiling
 ///   byte covers either.
-pub fn peak_bound(len: usize, copied: u64, refused: u64) -> u64 {
-    512 * len as u64
-        + 2 * copied
-        + refused * MAX_CLR_HEAP_BYTES_COPIED
-        + 72 * MAX_CLR_ATTR_BLOB_BYTES as u64
+pub fn peak_bound(len: usize, copied: u64, refused_copied: u64) -> u64 {
+    512 * len as u64 + 2 * copied + 2 * refused_copied + 72 * MAX_CLR_ATTR_BLOB_BYTES as u64
 }
 
 /// The bytes one image may allocate in all.
 ///
 /// What these readers do per byte they read is copy it or decode it into a
 /// node, so allocation is the measure of their work; a walk that did not
-/// allocate would not show here, and the fuzzer's own time limit
-/// (`-timeout`, `cargo xtask fuzz`) is the net under that.
+/// allocate would not show here, and the thread-time bound in [`check`]
+/// is the net under that.
 ///
 /// * The reads: their peak ([`peak_bound`]), and as much again for the
 ///   growth of every vector to it.
@@ -340,8 +353,8 @@ pub fn peak_bound(len: usize, copied: u64, refused: u64) -> u64 {
 ///   constructor's copy and not the attribute row's, and which one
 ///   constructor may lend to every `CustomAttribute` row. That term is rows
 ///   × signature bytes, quadratic in the input.
-pub fn work_bound(len: usize, copied: u64, refused: u64) -> u64 {
-    2 * peak_bound(len, copied, refused) + 72 * copied
+pub fn work_bound(len: usize, copied: u64, refused_copied: u64) -> u64 {
+    2 * peak_bound(len, copied, refused_copied) + 72 * copied
 }
 
 /// What [`check`] measured.
@@ -354,6 +367,7 @@ pub struct Checked {
 /// Run every reader over [`wrap`]`(root)` and hold the result to the
 /// oracle; `Err` names what broke.
 pub fn check(root: &[u8]) -> Result<Checked, String> {
+    super::alloc::assert_installed("clr_metadata");
     let file = wrap(root);
     let (reading, usage) = measure(|| read_all(&file));
     let unknown: Vec<&str> = reading
@@ -368,15 +382,15 @@ pub fn check(root: &[u8]) -> Result<Checked, String> {
         ));
     }
     let len = root.len();
-    let (copied, refused) = (reading.copied, reading.reads_refused);
-    let peak = peak_bound(len, copied, refused);
+    let (copied, refused_copied) = (reading.copied, reading.refused_copied);
+    let peak = peak_bound(len, copied, refused_copied);
     if usage.peak as u64 > peak {
         return Err(format!(
-            "a {len}-byte root held {} bytes at its peak, above the bound of {peak} (512 per root byte, twice the {copied} bytes copied, {refused} refused read(s) at MAX_CLR_HEAP_BYTES_COPIED, one decode at its ceiling): {reading:?}",
+            "a {len}-byte root held {} bytes at its peak, above the bound of {peak} (512 per root byte, twice the {copied} bytes copied and the {refused_copied} bytes refused reads copied, one decode at its ceiling): {reading:?}",
             usage.peak
         ));
     }
-    let work = work_bound(len, copied, refused);
+    let work = work_bound(len, copied, refused_copied);
     if usage.total as u64 > work {
         return Err(format!(
             "a {len}-byte root allocated {} bytes in {} allocations, above the work bound of {work} (twice the peak bound, and 72 per byte of the {copied} copied): {reading:?}",

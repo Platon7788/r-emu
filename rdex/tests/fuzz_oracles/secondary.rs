@@ -47,6 +47,7 @@ fn u32_at(bytes: &[u8], at: usize) -> u32 {
 ///   apply changed lies in a recorded site, and a block's entries are
 ///   `(SizeOfBlock - 8) / 2`.
 pub fn relocations(input: &[u8]) -> Result<Usage, String> {
+    super::alloc::assert_installed("pe_relocations");
     let len = input.len().max(1) as u32;
     let directory = (u32_at(input, 0) % len, u32_at(input, 4) % len);
     let delta = u64::from(u32_at(input, 8)) << (u32_at(input, 12) % 33);
@@ -127,6 +128,7 @@ pub fn relocations(input: &[u8]) -> Result<Usage, String> {
 ///   and the stream bounds it (`could_hold`); 16 bytes per stream byte and
 ///   64 KiB at the peak, 64 bytes and 256 KiB in all.
 pub fn streams(input: &[u8]) -> Result<Usage, String> {
+    super::alloc::assert_installed("minidump_streams");
     use rdex::minidump_streams::{
         parse_comment_stream_a, parse_comment_stream_w, parse_function_table_stream,
         parse_misc_info, parse_process_vm_counters, parse_system_memory_info,
@@ -178,6 +180,7 @@ pub fn streams(input: &[u8]) -> Result<Usage, String> {
 ///   bytes per input byte and 4 MiB allocated in all, which a parser that
 ///   backtracks without bound passes on its discarded attempts.
 pub fn demangle(input: &[u8]) -> Result<Usage, String> {
+    super::alloc::assert_installed("demangle");
     let name = String::from_utf8_lossy(input);
     let (answer, usage) = measure(|| rdex::demangle::any(&name));
     if let Err(rdex::demangle::DemangleError::Rejected { flavor, reason, .. }) = &answer

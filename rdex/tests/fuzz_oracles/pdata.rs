@@ -671,6 +671,7 @@ pub const CANCEL_LATENCY: std::time::Duration = std::time::Duration::from_millis
 
 /// Build the image, run every door, and hold them to the oracle.
 pub fn check(input: &PdataInput) -> Result<Checked, String> {
+    super::alloc::assert_installed("pointer_tables");
     let built = build(input);
     let (result, usage) = measure(|| run(input, &built));
     let mut checked = result?;

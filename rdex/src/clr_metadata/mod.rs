@@ -1653,6 +1653,24 @@ struct Heaps<'a> {
     not_utf8: u32,
 }
 
+thread_local! {
+    /// Every heap byte [`Heaps::charge`] let a read copy on this thread,
+    /// cumulative: [`heap_bytes_copied_on_this_thread`].
+    static HEAP_BYTES_COPIED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The heap bytes (names, blobs) the reads of this module have copied on
+/// this thread since it started, whether the read then answered or refused.
+/// A read's copies are bounded by `MAX_CLR_HEAP_BYTES_COPIED`; this says how
+/// much a read that refused actually copied, which its error does not. **A
+/// test hook** for the `clr_metadata` fuzz target's memory oracle (task FUZZ
+/// fix round 1, review I2), `#[doc(hidden)]`, not in `rdex::facts`: a later
+/// version may rename or remove it.
+#[doc(hidden)]
+pub fn heap_bytes_copied_on_this_thread() -> u64 {
+    HEAP_BYTES_COPIED.with(std::cell::Cell::get)
+}
+
 impl Heaps<'_> {
     fn charge(&mut self, bytes: usize) -> Result<()> {
         let needed = self.copied.saturating_add(bytes as u64);
@@ -1660,6 +1678,7 @@ impl Heaps<'_> {
             return Err(ClrMetadataError::HeapBytesCeiling { needed });
         }
         self.copied = needed;
+        HEAP_BYTES_COPIED.with(|c| c.set(c.get().saturating_add(bytes as u64)));
         Ok(())
     }
 

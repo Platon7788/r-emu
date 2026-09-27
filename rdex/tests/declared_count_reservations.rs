@@ -31,10 +31,7 @@ static SERIAL: Mutex<()> = Mutex::new(());
 /// binary's: without it every peak reads zero and every bound passes.
 fn serial() -> std::sync::MutexGuard<'static, ()> {
     let guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    assert!(
-        alloc::is_installed(),
-        "the counting allocator is not this binary's: every memory bound would pass"
-    );
+    alloc::assert_installed("declared-count reservation");
     guard
 }
 

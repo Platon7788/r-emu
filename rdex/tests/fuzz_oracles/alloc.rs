@@ -112,3 +112,14 @@ pub fn is_installed() -> bool {
     let (_, usage) = measure(|| std::hint::black_box(vec![0u8; 64]));
     usage.total >= 64
 }
+
+/// Panics unless [`is_installed`]: every oracle calls it before it
+/// measures, so a binary that runs one without [`Counting`] as its global
+/// allocator fails loudly instead of passing every memory bound (task FUZZ
+/// fix round 1, review N2).
+pub fn assert_installed(oracle: &str) {
+    assert!(
+        is_installed(),
+        "the counting allocator is not this binary's global allocator: every memory bound of the {oracle} oracle would pass"
+    );
+}
