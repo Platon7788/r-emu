@@ -166,3 +166,34 @@ fn bless_the_pointer_tables_fuzz_seeds() {
     }
     eprintln!("{total} bytes of seeds");
 }
+
+/// The three secondary targets (`pe_relocations`, `minidump_streams`,
+/// `demangle`): each finding and seed through its no-panic, bounded-memory
+/// oracle in `fuzz_oracles::secondary`.
+#[test]
+fn every_secondary_target_finding_and_seed_holds_to_its_oracle() {
+    use fuzz_oracles::secondary::{demangle, relocations, streams};
+    let targets: [(
+        &str,
+        fn(&[u8]) -> Result<fuzz_oracles::alloc::Usage, String>,
+    ); 3] = [
+        ("pe_relocations", relocations),
+        ("minidump_streams", streams),
+        ("demangle", demangle),
+    ];
+    for (target, oracle) in targets {
+        let (regressions, seeds) = replay(target, |bytes| {
+            oracle(bytes).map(|u| {
+                format!(
+                    "peak {} B, {} B in {} allocations",
+                    u.peak, u.total, u.calls
+                )
+            })
+        });
+        assert!(
+            seeds > 0,
+            "no seed of the {target} target was found under rdex/fuzz/seeds/{target}: the replay replayed nothing"
+        );
+        eprintln!("{target}: {regressions} regression(s) and {seeds} seed(s) replayed");
+    }
+}

@@ -1,0 +1,182 @@
+//! The three secondary targets' oracles (task FUZZ, "if time allows"):
+//! `pe_relocations`, `minidump_streams` and `demangle`. Each is a no-panic,
+//! bounded-memory and bounded-work oracle; none has a host reference in the
+//! loop (the loader, the dump writer and `UnDecorateSymbolName` are held to
+//! these readers by their own host oracles on real inputs).
+
+use rdex::pe_relocations::{
+    RelocationSource, apply_relocations_recording, relocation_blocks_of_typed,
+};
+
+use super::alloc::{Usage, measure};
+
+/// A relocation source over the fuzzer's bytes: the image is the input, and
+/// its first eight bytes name the directory `(rva, size)` inside it.
+struct Bytes<'a> {
+    image: &'a [u8],
+    directory: (u32, u32),
+}
+
+impl RelocationSource for Bytes<'_> {
+    fn image_bytes(&self) -> &[u8] {
+        self.image
+    }
+    fn relocation_directory(&self) -> Option<(u32, u32)> {
+        Some(self.directory)
+    }
+}
+
+fn u32_at(bytes: &[u8], at: usize) -> u32 {
+    bytes
+        .get(at..at + 4)
+        .map_or(0, |b| u32::from_le_bytes(b.try_into().expect("four bytes")))
+}
+
+/// `pe_relocations`: the walk over the input, then the blocks applied to a
+/// copy of it with a delta the input chooses.
+///
+/// * The directory is the input's first two words taken modulo its length,
+///   so most inputs name a directory inside the image.
+/// * Memory: a block is at least its 8-byte header and holds a 32-byte
+///   struct and a `Vec` of 4 bytes per 2-byte entry; with growth slack, 32
+///   bytes per input byte and 64 KiB.
+/// * Work: every block is walked once and every entry applied once; 64
+///   bytes allocated per input byte and 256 KiB.
+/// * A recorded site's bytes (`rva..rva + width`; an `ABSOLUTE` entry has
+///   width 0 and is never written) lie inside the image, every byte the
+///   apply changed lies in a recorded site, and a block's entries are
+///   `(SizeOfBlock - 8) / 2`.
+pub fn relocations(input: &[u8]) -> Result<Usage, String> {
+    let len = input.len().max(1) as u32;
+    let directory = (u32_at(input, 0) % len, u32_at(input, 4) % len);
+    let delta = u64::from(u32_at(input, 8)) << (u32_at(input, 12) % 33);
+    let source = Bytes {
+        image: input,
+        directory,
+    };
+    let (result, usage) = measure(|| {
+        let walked = relocation_blocks_of_typed(&source);
+        let blocks = match &walked {
+            Ok((blocks, _)) => blocks.clone(),
+            Err(error) => error.blocks.clone(),
+        };
+        let mut image = input.to_vec();
+        let applied = apply_relocations_recording(&mut image, &blocks, delta, true);
+        (walked, blocks, applied, image)
+    });
+    let (_, blocks, applied, image) = result;
+    for block in &blocks {
+        let expected = (block.size_of_block.saturating_sub(8) / 2) as usize;
+        if block.entries.len() != expected {
+            return Err(format!(
+                "a block of SizeOfBlock {:#x} holds {} entries, not {expected}",
+                block.size_of_block,
+                block.entries.len()
+            ));
+        }
+    }
+    // A site's bytes are `rva..rva + width`; an `ABSOLUTE` entry is a site
+    // of width 0, recorded and never written, so its RVA may be anywhere.
+    let mut written = vec![false; input.len()];
+    if let Ok((sites, _notes)) = &applied {
+        for site in sites {
+            let start = site.rva as usize;
+            let width = site.kind.width();
+            if width == 0 {
+                continue;
+            }
+            let end = start + width;
+            if end > input.len() {
+                return Err(format!(
+                    "a {:?} site was written at RVA {:#x}, past the {}-byte image",
+                    site.kind,
+                    site.rva,
+                    input.len()
+                ));
+            }
+            written[start..end].fill(true);
+        }
+    }
+    // Every byte the apply changed lies in a site it recorded. A refusal
+    // returns no sites for the blocks it applied before it, so the check is
+    // made only when the apply answered.
+    if applied.is_ok()
+        && let Some(at) = (0..input.len()).find(|&i| image[i] != input[i] && !written[i])
+    {
+        return Err(format!(
+            "the byte at RVA {at:#x} changed, and no recorded site covers it"
+        ));
+    }
+    let n = input.len();
+    if usage.peak > 32 * n + (64 << 10) {
+        return Err(format!(
+            "a {n}-byte image held {} bytes at its peak",
+            usage.peak
+        ));
+    }
+    if usage.total > 64 * n + (256 << 10) {
+        return Err(format!("a {n}-byte image allocated {} bytes", usage.total));
+    }
+    Ok(usage)
+}
+
+/// `minidump_streams`: the input's first byte picks one of the stream
+/// parsers, the rest is the stream.
+///
+/// * Memory and work: a stream parser holds at most what the stream names
+///   and the stream bounds it (`could_hold`); 16 bytes per stream byte and
+///   64 KiB at the peak, 64 bytes and 256 KiB in all.
+pub fn streams(input: &[u8]) -> Result<Usage, String> {
+    use rdex::minidump_streams::{
+        parse_comment_stream_a, parse_comment_stream_w, parse_function_table_stream,
+        parse_misc_info, parse_process_vm_counters, parse_system_memory_info,
+    };
+    let Some((&which, stream)) = input.split_first() else {
+        return Ok(Usage::default());
+    };
+    let ((), usage) = measure(|| match which % 6 {
+        0 => drop(parse_function_table_stream(stream)),
+        1 => drop(parse_system_memory_info(stream)),
+        2 => drop(parse_process_vm_counters(stream)),
+        3 => drop(parse_misc_info(stream)),
+        4 => drop(parse_comment_stream_a(stream)),
+        _ => drop(parse_comment_stream_w(stream)),
+    });
+    let n = stream.len();
+    if usage.peak > 16 * n + (64 << 10) {
+        return Err(format!(
+            "parser {} held {} bytes at its peak over a {n}-byte stream",
+            which % 6,
+            usage.peak
+        ));
+    }
+    if usage.total > 64 * n + (256 << 10) {
+        return Err(format!(
+            "parser {} allocated {} bytes over a {n}-byte stream",
+            which % 6,
+            usage.total
+        ));
+    }
+    Ok(usage)
+}
+
+/// `demangle`: the input as a name (lossily UTF-8), through `demangle::any`.
+///
+/// * The demanglers run on their own thread with their own stack
+///   (`DEMANGLER_STACK_SIZE`), refuse a name past `MAX_MANGLED_LENGTH`
+///   (`MAX_MSVC_MANGLED_LENGTH` for MSVC) and cut the output at
+///   `MAX_DEMANGLED_LEN`; the thread's stack is not heap.
+/// * Memory: the name, the output at its cap and the demangler's own
+///   nodes — 256 bytes per input byte and 1 MiB.
+pub fn demangle(input: &[u8]) -> Result<Usage, String> {
+    let name = String::from_utf8_lossy(input);
+    let (_, usage) = measure(|| rdex::demangle::any(&name));
+    let n = input.len();
+    if usage.peak > 256 * n + (1 << 20) {
+        return Err(format!(
+            "a {n}-byte name held {} bytes at its peak",
+            usage.peak
+        ));
+    }
+    Ok(usage)
+}

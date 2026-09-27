@@ -18,3 +18,5 @@ pub mod pdata;
 
 #[path = "../thread_clock/mod.rs"]
 pub mod thread_clock;
+
+pub mod secondary;

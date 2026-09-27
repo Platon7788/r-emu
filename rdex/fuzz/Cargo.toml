@@ -48,3 +48,24 @@ path = "fuzz_targets/pointer_tables.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "pe_relocations"
+path = "fuzz_targets/pe_relocations.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "minidump_streams"
+path = "fuzz_targets/minidump_streams.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "demangle"
+path = "fuzz_targets/demangle.rs"
+test = false
+doc = false
+bench = false

@@ -8115,7 +8115,16 @@ mod tests {
     fn every_fuzz_target_the_manifest_declares_has_committed_seeds() {
         let root = workspace_root();
         let targets = fuzz_targets(&root).expect("rdex/fuzz/Cargo.toml's targets");
-        assert_eq!(targets, ["clr_metadata", "pointer_tables"]);
+        assert_eq!(
+            targets,
+            [
+                "clr_metadata",
+                "pointer_tables",
+                "pe_relocations",
+                "minidump_streams",
+                "demangle"
+            ]
+        );
         for target in &targets {
             let seeds = root.join(FUZZ_DIR).join("seeds").join(target);
             let count = std::fs::read_dir(&seeds)
