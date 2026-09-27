@@ -327,4 +327,25 @@ fn each_clr_metadata_finding_keeps_its_fix_without_the_host() {
             .any(|d| matches!(d, InteropDeparture::ImportNameNotInHeap { .. })),
         "finding 6: ImportNameNotInHeap is recorded and the read answers"
     );
+
+    // Fix round 1, review M2: a ModuleRef name past `#Strings` costs the
+    // imports from it, not the read (the input is the hostile image with
+    // "hostile.dll"'s ModuleRef name moved to 0xFFF0; SRM refuses that
+    // ModuleRef's name and both imports from it, measured by the batch leg).
+    let tables = interop(&root("moduleref-name-past-the-strings-heap"));
+    let module = tables
+        .module_refs
+        .first()
+        .expect("the ModuleRef row is kept");
+    assert_eq!(
+        module.name_not_in_heap,
+        Some(0xFFF0),
+        "M2: the row is marked"
+    );
+    let withheld_imports = tables
+        .departures
+        .iter()
+        .filter(|d| matches!(d, InteropDeparture::ImportModuleNameNotInHeap { .. }))
+        .count();
+    assert_eq!(withheld_imports, 2, "M2: both imports from it are withheld");
 }

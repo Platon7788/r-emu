@@ -2504,3 +2504,52 @@ fn a_heap_reference_past_its_heap_costs_its_interop_row_not_the_read() {
     assert_eq!(row(tables.import_of(method(2))).import_name, "T");
     assert_eq!(tables.impl_maps.len(), 2, "every row stays in its table");
 }
+
+/// Task FUZZ fix round 1 (review M2): a `ModuleRef` whose `Name` the
+/// `#Strings` heap does not hold costs the imports that name it, not the
+/// read. The row is kept with its name empty and marked
+/// (`ModuleRefNameNotInHeap`); each `ImplMap` whose scope it is withholds
+/// its entry (`ImportModuleNameNotInHeap`), as an import that names no DLL
+/// does. SRM reads the name lazily: `GetModuleReference` answers the row
+/// and `GetString` of its name throws, so every import naming it is
+/// unreadable there too. A second `ModuleRef`, sound, keeps its import.
+#[test]
+fn a_module_name_past_the_strings_heap_costs_its_imports_not_the_read() {
+    // ModuleRef 1: name at #Strings 0x40 (the heap is four bytes); ModuleRef
+    // 2: "T". ImplMap: MethodDef 1 from ModuleRef 1, MethodDef 2 from 2.
+    let root = interop_root(&[
+        (
+            table::IMPL_MAP,
+            vec![
+                vec![0x00, 0x01, 0x03, 0x00, 0x01, 0x00, 0x01, 0x00],
+                vec![0x00, 0x01, 0x05, 0x00, 0x01, 0x00, 0x02, 0x00],
+            ],
+        ),
+        (table::MODULE_REF, vec![vec![0x40, 0x00], vec![0x01, 0x00]]),
+    ]);
+    let tables = read_clr_interop(&root, &ClrReadLimits::new()).expect("the read is not refused");
+    let module = |rid| Token::new(table::MODULE_REF, rid);
+    let method = |rid| Token::new(table::METHOD_DEF, rid);
+    let unreadable = tables.module_ref(module(1)).expect("the row is kept");
+    assert_eq!(unreadable.name, "");
+    assert_eq!(unreadable.name_not_in_heap, Some(0x40));
+    assert!(
+        tables
+            .departures
+            .contains(&InteropDeparture::ModuleRefNameNotInHeap {
+                row: module(1),
+                offset: 0x40
+            })
+    );
+    assert_eq!(
+        tables.import_of(method(1)),
+        InteropEntry::Withheld(&InteropDeparture::ImportModuleNameNotInHeap {
+            row: Token::new(table::IMPL_MAP, 1),
+            module: module(1),
+        })
+    );
+    let sound = row(tables.import_of(method(2)));
+    assert_eq!(sound.module, module(2));
+    assert_eq!(tables.module_ref(module(2)).expect("row 2").name, "T");
+    assert_eq!(tables.impl_maps.len(), 2, "every row stays in its table");
+}

@@ -58,7 +58,11 @@
 //!   `ImportScope` past the `ModuleRef` table
 //!   ([`InteropDeparture::ImportScopeOutOfRange`]) or an `ImportName` past
 //!   the `#Strings` heap ([`InteropDeparture::ImportNameNotInHeap`]). SRM
-//!   answers the row and throws naming what it points at.
+//!   answers the row and throws naming what it points at. A `ModuleRef`
+//!   whose `Name` is past the heap is read with no name
+//!   ([`InteropDeparture::ModuleRefNameNotInHeap`]) and every import from
+//!   it is withheld ([`InteropDeparture::ImportModuleNameNotInHeap`]; fix
+//!   round 1, review M2): SRM's `GetString` of the name throws.
 //! * **A `Constant` value the `#Blob` heap does not hold costs that value**
 //!   ([`InteropDeparture::ConstantValueNotInHeap`], task FUZZ): the row is
 //!   read and its parent's lookup answers it, as SRM's `GetDefaultValue`
@@ -224,8 +228,14 @@ pub enum PInvokeCallConv {
 pub struct ModuleRefRow {
     /// Its token (`0x1A……`).
     pub token: Token,
-    /// `Name`: the module's file name, as the file spells it.
+    /// `Name`: the module's file name, as the file spells it; empty when
+    /// the `#Strings` heap does not hold it ([`Self::name_not_in_heap`]).
     pub name: String,
+    /// The `#Strings` offset of a `Name` past the heap: the row is kept,
+    /// its name empty, and every import whose scope it is withheld
+    /// ([`InteropDeparture::ModuleRefNameNotInHeap`],
+    /// [`InteropDeparture::ImportModuleNameNotInHeap`]; task FUZZ fix round 1).
+    pub name_not_in_heap: Option<u32>,
 }
 
 /// An `ImplMap` row: how one P/Invoke method is bound.
@@ -437,6 +447,30 @@ pub enum InteropDeparture {
         /// The `#Blob` offset it names.
         offset: u32,
     },
+    /// A `ModuleRef.Name` past the `#Strings` heap: the row is read with
+    /// [`ModuleRefRow::name_not_in_heap`] set and its name empty, and every
+    /// import whose scope it is withheld
+    /// ([`InteropDeparture::ImportModuleNameNotInHeap`]). SRM's
+    /// `GetModuleReference` answers the row and its `GetString` of the name
+    /// throws (task FUZZ fix round 1, review M2). Before, this refused the
+    /// whole read.
+    ModuleRefNameNotInHeap {
+        /// The `ModuleRef` row.
+        row: Token,
+        /// The `#Strings` offset it names.
+        offset: u32,
+    },
+    /// An `ImplMap` whose `ImportScope` is a `ModuleRef` with no name in
+    /// the heap ([`InteropDeparture::ModuleRefNameNotInHeap`]): the import
+    /// names no DLL, so its entry is **withheld** from
+    /// [`InteropTables::import_of`], as [`Self::ImportScopeOutOfRange`]'s
+    /// is.
+    ImportModuleNameNotInHeap {
+        /// The `ImplMap` row.
+        row: Token,
+        /// The `ModuleRef` it names.
+        module: Token,
+    },
 }
 
 impl InteropDeparture {
@@ -448,6 +482,7 @@ impl InteropDeparture {
                 | InteropDeparture::ValueOutOfRange { .. }
                 | InteropDeparture::ImportScopeOutOfRange { .. }
                 | InteropDeparture::ImportNameNotInHeap { .. }
+                | InteropDeparture::ImportModuleNameNotInHeap { .. }
         )
     }
 }
@@ -491,6 +526,14 @@ impl fmt::Display for InteropDeparture {
             InteropDeparture::ConstantValueNotInHeap { row, offset } => write!(
                 f,
                 "Constant row {row}'s value at #Blob offset 0x{offset:X} is not in the heap: the row is read and its value refused"
+            ),
+            InteropDeparture::ModuleRefNameNotInHeap { row, offset } => write!(
+                f,
+                "ModuleRef row {row}'s Name at #Strings offset 0x{offset:X} is past the heap: the row is read with no name, and every import from it is withheld"
+            ),
+            InteropDeparture::ImportModuleNameNotInHeap { row, module } => write!(
+                f,
+                "ImplMap row {row}'s ImportScope {module} has no name in the heap: the import names no module, and its entry is withheld"
             ),
         }
     }
@@ -814,9 +857,22 @@ impl Reader<'_> {
 
         let mut module_refs = Vec::with_capacity(self.tables.rows(t::MODULE_REF) as usize);
         for rid in 1..=self.tables.rows(t::MODULE_REF) {
+            let token = Token::new(t::MODULE_REF, rid);
+            // A name past the heap costs the imports from this module, not
+            // the read (task FUZZ fix round 1): the standing rule.
+            let (name, name_not_in_heap) = match self.string(t::MODULE_REF, rid, 0) {
+                Ok(name) => (name, None),
+                Err(ClrMetadataError::StringOffsetOutsideHeap { offset, .. }) => {
+                    departures
+                        .push(InteropDeparture::ModuleRefNameNotInHeap { row: token, offset });
+                    (String::new(), Some(offset))
+                }
+                Err(other) => return Err(other),
+            };
             module_refs.push(ModuleRefRow {
-                token: Token::new(t::MODULE_REF, rid),
-                name: self.string(t::MODULE_REF, rid, 0)?,
+                token,
+                name,
+                name_not_in_heap,
             });
         }
 
@@ -841,6 +897,13 @@ impl Reader<'_> {
                     row: token,
                     module,
                     module_refs: module_rows,
+                });
+            } else if module != 0 && module_refs[module as usize - 1].name_not_in_heap.is_some() {
+                usable = false;
+                withheld.push(((t::IMPL_MAP, member), departures.len() as u32));
+                departures.push(InteropDeparture::ImportModuleNameNotInHeap {
+                    row: token,
+                    module: Token::new(t::MODULE_REF, module),
                 });
             }
             // An import name past the heap costs that import, not the read

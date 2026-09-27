@@ -2927,11 +2927,14 @@ fn interop_lines(
     );
     let mut lines = Vec::new();
     for m in &tables.module_refs {
-        lines.push(format!(
-            "moduleref\t{}\t{}",
-            tok(Some(m.token)),
+        // A name past the heap: SRM's `GetString` of it throws, and the
+        // helper prints the row `refused` (task FUZZ fix round 1, M2).
+        let name = if m.name_not_in_heap.is_some() {
+            "refused".to_string()
+        } else {
             esc(&m.name)
-        ));
+        };
+        lines.push(format!("moduleref\t{}\t{name}", tok(Some(m.token))));
     }
     let default_of = |parent: Token| match tables.constant_of(parent) {
         InteropEntry::Row(c) => tok(Some(c.token)),
@@ -2975,7 +2978,8 @@ fn interop_lines(
                 // FUZZ): the helper prints that lookup `refused`.
                 InteropEntry::Withheld(
                     InteropDeparture::ImportScopeOutOfRange { .. }
-                    | InteropDeparture::ImportNameNotInHeap { .. },
+                    | InteropDeparture::ImportNameNotInHeap { .. }
+                    | InteropDeparture::ImportModuleNameNotInHeap { .. },
                 ) => {
                     lines.push(format!("import\t{}\trefused", tok(Some(m.token))));
                 }

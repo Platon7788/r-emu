@@ -783,7 +783,12 @@ static class SrmDump
         for (int i = 1; i <= modules; i++)
         {
             var h = MetadataTokens.ModuleReferenceHandle(i);
-            w.WriteLine("moduleref\t" + Tok(h) + "\t" + Esc(md.GetString(md.GetModuleReference(h).Name)));
+            // A name past the heap throws on `GetString` alone: that row is
+            // `refused` (task FUZZ fix round 1; rdex: `ModuleRefNameNotInHeap`).
+            string name;
+            try { name = Esc(md.GetString(md.GetModuleReference(h).Name)); }
+            catch (BadImageFormatException) { name = "refused"; }
+            w.WriteLine("moduleref\t" + Tok(h) + "\t" + name);
         }
         foreach (var th in md.TypeDefinitions)
         {
@@ -818,7 +823,8 @@ static class SrmDump
                     // The scope's `ModuleRef` row, read alone: one past the
                     // table throws, and that one import is `refused` (task
                     // FUZZ; rdex withholds the entry, `ImportScopeOutOfRange`).
-                    // A bad name in a row that is there still refuses the file.
+                    // A name that row holds past the heap refuses the import
+                    // too (fix round 1; rdex: `ImportModuleNameNotInHeap`).
                     StringHandle moduleName = default(StringHandle);
                     bool scopeRefused = false;
                     if (!imp.Module.IsNil)
@@ -826,6 +832,7 @@ static class SrmDump
                         try
                         {
                             moduleName = md.GetModuleReference(imp.Module).Name;
+                            md.GetString(moduleName);
                         }
                         catch (BadImageFormatException)
                         {
