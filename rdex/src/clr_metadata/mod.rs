@@ -849,13 +849,16 @@ pub enum ClrMetadataError {
         /// Its rows.
         rows: u32,
     },
-    /// A compressed (`#~`) table stream lists an indirection table in
-    /// `Valid`, with rows or without: ECMA-335 II.24.2.6 has those tables
-    /// only in an uncompressed (`#-`) stream, and `System.Reflection.Metadata`
-    /// refuses the image ("Illegal tables in compressed metadata stream";
-    /// measured by the `clr_metadata` fuzz target's batch oracle, task
-    /// FUZZ).
-    IndirectionTableInCompressedStream {
+    /// A compressed (`#~`) table stream lists, in `Valid`, a table only an
+    /// uncompressed (`#-`) stream may carry — an indirection table
+    /// (`FieldPtr`, `MethodPtr`, `ParamPtr`, `EventPtr`, `PropertyPtr`) or
+    /// `ENCMap` — with rows or without (ECMA-335 II.24.2.6).
+    /// `System.Reflection.Metadata` refuses such an image ("Illegal tables in
+    /// compressed metadata stream"; measured by the `clr_metadata` fuzz
+    /// target's batch oracle, task FUZZ); it allows `ENCLog`, which the
+    /// runtime writes into a snapshot of an edited module, and so does this
+    /// reader.
+    TableNotAllowedInCompressedStream {
         /// The table number.
         table: u8,
     },
@@ -1064,7 +1067,7 @@ impl ClrMetadataError {
             | E::MembersOwnedByNobody { .. }
             | E::NestedClassOutOfRange { .. }
             | E::NestedClassDuplicate { .. }
-            | E::IndirectionTableInCompressedStream { .. }
+            | E::TableNotAllowedInCompressedStream { .. }
             | E::CodedIndexRowOutOfRange { .. }
             | E::GenericParamOwnerOutOfRange { .. } => diagnostics::CLR_METADATA_MALFORMED,
         }
@@ -1196,9 +1199,9 @@ impl fmt::Display for ClrMetadataError {
                 "the edit-and-continue indirection table {} (0x{table:02X}) has {rows} rows; this reader does not follow indirection tables",
                 table_name(*table)
             ),
-            E::IndirectionTableInCompressedStream { table } => write!(
+            E::TableNotAllowedInCompressedStream { table } => write!(
                 f,
-                "the compressed (#~) table stream lists the indirection table {} (0x{table:02X}), which only an uncompressed (#-) stream may carry",
+                "the compressed (#~) table stream lists {} (0x{table:02X}), which only an uncompressed (#-) stream may carry",
                 table_name(*table)
             ),
             E::TableRowsCeiling { table, rows } => write!(
@@ -2171,6 +2174,20 @@ fn open_root(root: &[u8], budget: u64) -> Result<(Reader<'_>, ReadHeader)> {
             return Err(short(at));
         }
     }
+    if !uncompressed_tables
+        && let Some(number) = [
+            table::FIELD_PTR,
+            table::METHOD_PTR,
+            table::PARAM_PTR,
+            table::EVENT_PTR,
+            table::PROPERTY_PTR,
+            table::ENC_MAP,
+        ]
+        .into_iter()
+        .find(|&number| valid & (1u64 << number) != 0)
+    {
+        return Err(ClrMetadataError::TableNotAllowedInCompressedStream { table: number });
+    }
     for number in [
         table::FIELD_PTR,
         table::METHOD_PTR,
@@ -2178,9 +2195,6 @@ fn open_root(root: &[u8], budget: u64) -> Result<(Reader<'_>, ReadHeader)> {
         table::EVENT_PTR,
         table::PROPERTY_PTR,
     ] {
-        if !uncompressed_tables && valid & (1u64 << number) != 0 {
-            return Err(ClrMetadataError::IndirectionTableInCompressedStream { table: number });
-        }
         let count = rows[usize::from(number)];
         if count != 0 {
             return Err(ClrMetadataError::IndirectionTable {

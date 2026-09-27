@@ -748,15 +748,19 @@ fn what_no_compiler_writes_is_refused_by_name_and_the_extra_data_word_is_read() 
         (vec![(t::MODULE, 1), (t::ASSEMBLY, 2)], |e| {
             matches!(e, E::AssemblyRows { rows: 2 })
         }),
-        // In a compressed stream an indirection table is refused as listed,
-        // rows or none (task FUZZ; SRM: "Illegal tables in compressed
-        // metadata stream"). In an uncompressed one, below, it is refused
-        // only when it has rows.
+        // In a compressed stream an indirection table or ENCMap is refused
+        // as listed, rows or none (task FUZZ; SRM: "Illegal tables in
+        // compressed metadata stream"). In an uncompressed one, below, an
+        // indirection table is refused only when it has rows. ENCLog reads
+        // (the last case).
         (vec![(t::MODULE, 1), (t::METHOD_PTR, 1)], |e| {
-            matches!(e, E::IndirectionTableInCompressedStream { table: 0x05 })
+            matches!(e, E::TableNotAllowedInCompressedStream { table: 0x05 })
         }),
         (vec![(t::MODULE, 1), (t::EVENT_PTR, 0)], |e| {
-            matches!(e, E::IndirectionTableInCompressedStream { table: 0x13 })
+            matches!(e, E::TableNotAllowedInCompressedStream { table: 0x13 })
+        }),
+        (vec![(t::MODULE, 1), (t::ENC_MAP, 0)], |e| {
+            matches!(e, E::TableNotAllowedInCompressedStream { table: 0x1F })
         }),
         (vec![(t::MODULE, 1), (t::METHOD_DEF, 2)], |e| {
             matches!(
@@ -790,6 +794,10 @@ fn what_no_compiler_writes_is_refused_by_name_and_the_extra_data_word_is_read() 
     let image = read_clr_metadata(&uncompressed(&[(t::MODULE, 1), (t::EVENT_PTR, 0)]))
         .expect("an empty indirection table in #- reads");
     assert!(image.uncompressed_tables);
+    // ENCLog in #~: the runtime writes it into a snapshot of an edited
+    // module, and SRM reads it; so does this reader.
+    read_clr_metadata(&synthetic(&[(t::MODULE, 1), (t::ENC_LOG, 0)], 0, None))
+        .expect("ENCLog in #~ reads");
 }
 
 // ---------------------------------------------------------------------------
