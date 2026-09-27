@@ -1833,8 +1833,29 @@ impl Drop for Charge<'_> {
     }
 }
 
+/// The most ranges of a function's extent a diagnostic names one by one.
+const RANGES_NAMED: usize = 8;
+
 fn describe(extent: &FunctionExtent) -> String {
     match extent {
+        // At most `RANGES_NAMED` ranges, then how many more and the span:
+        // a function of a thousand chained fragments named each one in
+        // every PE0060 of its dispatches, 16 KB a message and 1 MB for one
+        // image (task FUZZ fix round 1, the pointer_tables target).
+        FunctionExtent::Pdata { ranges } if ranges.len() > RANGES_NAMED => {
+            let named = ranges[..RANGES_NAMED]
+                .iter()
+                .map(|(b, e)| format!("{b:#x}..{e:#x}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let low = ranges.iter().map(|r| r.0).min().unwrap_or(0);
+            let high = ranges.iter().map(|r| r.1).max().unwrap_or(0);
+            format!(
+                "{named} and {} more of {} ranges, all within {low:#x}..{high:#x}",
+                ranges.len() - RANGES_NAMED,
+                ranges.len()
+            )
+        }
         FunctionExtent::Pdata { ranges } => ranges
             .iter()
             .map(|(b, e)| format!("{b:#x}..{e:#x}"))

@@ -628,6 +628,10 @@ pub fn decoded_bytes(diagnostics: &Diagnostics) -> Option<u64> {
     before.rsplit(' ').next()?.parse().ok()
 }
 
+/// The longest one diagnostic's text may be: a sentence and the few
+/// addresses it names (fix round 1).
+pub const MAX_DIAGNOSTIC_TEXT: usize = 4096;
+
 /// Whether `PE0063` names the image decode budget as spent.
 fn decode_budget_named(diagnostics: &Diagnostics) -> bool {
     diagnostics
@@ -649,6 +653,20 @@ fn hold_decode(
     let Ok((_, diagnostics)) = found else {
         return Ok(None);
     };
+    // A diagnostic names what it found; it does not copy the input into
+    // its text (fix round 1: PE0060 named every range of a function of a
+    // thousand fragments, 16 KB a message, 1 MB for one image).
+    if let Some(long) = diagnostics
+        .iter()
+        .map(|d| d.to_string())
+        .find(|text| text.len() > MAX_DIAGNOSTIC_TEXT)
+    {
+        return Err(format!(
+            "{door}: a diagnostic of {} bytes, above {MAX_DIAGNOSTIC_TEXT}: {}…",
+            long.len(),
+            long.chars().take(200).collect::<String>()
+        ));
+    }
     let Some(decoded) = decoded_bytes(diagnostics) else {
         return Err(format!(
             "{door}: the result has no PE0064 summary with the bytes decoded"
@@ -841,6 +859,9 @@ fn run(input: &PdataInput, built: &Built) -> Result<Checked, String> {
         hold_decode(door, &found, bound, budget, built.code_len)?,
     ));
     checked.scans += 1;
+    // Each door's answer is held to the oracle and let go: the peak is one
+    // door's, plus the probed `.pdata` answer R8 compares.
+    drop(found);
     // The `.pdata` door, through R8's cancellable one with a probe that
     // never cancels: one scan serves both, and counts the asks.
     let parsed = ParsedImage::new(&image);
@@ -860,6 +881,7 @@ fn run(input: &PdataInput, built: &Built) -> Result<Checked, String> {
         let decoded = hold_decode(door, &found, bound + caller_bytes, budget, built.code_len)?;
         checked.decoded.push((door, decoded));
         checked.scans += 1;
+        drop(found);
     }
     if input.memory_door {
         let memory = image.as_memory();
