@@ -1424,7 +1424,7 @@ fn run(
         "summary",
         "pointer tables",
         format!(
-            "scanned {} data section(s) [{}] of the {} image ({}); {} vtable(s) from {} type recovery, {} VTT(s); {} jump table(s) decoded from {} function range(s), {} of them leaf code no RUNTIME_FUNCTION covers [{}], {} table entr(ies) read to check or hold them (index-table bytes included; the budget is MAX_JUMP_TABLE_ENTRIES_READ_PER_IMAGE), sites by bound source [{}], {} site(s) with an inferred image base, {} decoded table(s) refused, {} indirect jump(s) reading an indexed entry not decoded, {} indirect jump(s) that are not table dispatches; data-scan runs: {} function slice(s), {} COM vtable(s) ({} split from a longer run, {} of those at the next interface of the same object and {} at a symbol; {} distinct slot target(s) examined for a QueryInterface{}), {} unknown, {} lone code pointer(s) not reported as tables; {} slot(s) held of MAX_POINTER_TABLE_SLOTS_PER_IMAGE; excluded by name: {} RTTI object(s){}",
+            "scanned {} data section(s) [{}] of the {} image ({}); {} vtable(s) from {} type recovery, {} VTT(s); {} jump table(s) decoded from {} function range(s), {} of them leaf code no RUNTIME_FUNCTION covers [{}], {} byte(s) of code decoded for them of a decode budget of {} bytes ({}), {} table entr(ies) read to check or hold them (index-table bytes included; the budget is MAX_JUMP_TABLE_ENTRIES_READ_PER_IMAGE), sites by bound source [{}], {} site(s) with an inferred image base, {} decoded table(s) refused, {} indirect jump(s) reading an indexed entry not decoded, {} indirect jump(s) that are not table dispatches; data-scan runs: {} function slice(s), {} COM vtable(s) ({} split from a longer run, {} of those at the next interface of the same object and {} at a symbol; {} distinct slot target(s) examined for a QueryInterface{}), {} unknown, {} lone code pointer(s) not reported as tables; {} slot(s) held of MAX_POINTER_TABLE_SLOTS_PER_IMAGE; excluded by name: {} RTTI object(s){}",
             scanned.len(),
             scanned.join(", "),
             if module.is_64 { "PE32+" } else { "PE32" },
@@ -1440,6 +1440,9 @@ fn run(
                 .map(|(k, n)| format!("{k} {n}"))
                 .collect::<Vec<_>>()
                 .join(", "),
+            decode_budget.decoded(),
+            decode_budget.limit,
+            "MAX_DECODE_BYTES_PER_IMAGE",
             entries_read,
             per_bound
                 .iter()

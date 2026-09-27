@@ -105,6 +105,9 @@ pub(crate) struct DecodeBudget {
     pub limit: u64,
     /// Function ranges not decoded because the budget was gone.
     pub skipped: std::cell::Cell<usize>,
+    /// The bytes charged so far — every byte handed to the decoder — for
+    /// the summary (`PE0064`), which is how a test sees the work (task R13).
+    decoded: std::cell::Cell<u64>,
 }
 
 impl DecodeBudget {
@@ -118,7 +121,13 @@ impl DecodeBudget {
             left: std::cell::Cell::new(limit),
             limit,
             skipped: std::cell::Cell::new(0),
+            decoded: std::cell::Cell::new(0),
         }
+    }
+
+    /// The bytes charged so far.
+    pub fn decoded(&self) -> u64 {
+        self.decoded.get()
     }
 
     fn spend(&self, bytes: u64) -> bool {
@@ -128,6 +137,7 @@ impl DecodeBudget {
             return false;
         }
         self.left.set(left - bytes);
+        self.decoded.set(self.decoded.get() + bytes);
         true
     }
 }
