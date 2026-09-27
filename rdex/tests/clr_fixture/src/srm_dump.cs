@@ -802,14 +802,38 @@ static class SrmDump
                 var a = imp.Attributes;
                 if (a != MethodImportAttributes.None || !imp.Name.IsNil || !imp.Module.IsNil)
                 {
-                    string module = imp.Module.IsNil ? "-" : Esc(md.GetString(md.GetModuleReference(imp.Module).Name));
-                    w.WriteLine("import\t" + Tok(mh) + "\t" + ((int)a).ToString("X4") + "\t" + Esc(md.GetString(imp.Name)) + "\t" + Tok(imp.Module) + "\t" + module
-                        + "\tes=" + Bit((a & MethodImportAttributes.ExactSpelling) != 0)
-                        + ",cs=" + (((int)(a & MethodImportAttributes.CharSetMask)) >> 1)
-                        + ",bf=" + (((int)(a & MethodImportAttributes.BestFitMappingMask)) >> 4)
-                        + ",tu=" + (((int)(a & MethodImportAttributes.ThrowOnUnmappableCharMask)) >> 12)
-                        + ",sle=" + Bit((a & MethodImportAttributes.SetLastError) != 0)
-                        + ",cc=" + (((int)(a & MethodImportAttributes.CallingConventionMask)) >> 8));
+                    // The scope's `ModuleRef` row, read alone: one past the
+                    // table throws, and that one import is `refused` (task
+                    // FUZZ; rdex withholds the entry, `ImportScopeOutOfRange`).
+                    // A bad name in a row that is there still refuses the file.
+                    StringHandle moduleName = default(StringHandle);
+                    bool scopeRefused = false;
+                    if (!imp.Module.IsNil)
+                    {
+                        try
+                        {
+                            moduleName = md.GetModuleReference(imp.Module).Name;
+                        }
+                        catch (BadImageFormatException)
+                        {
+                            scopeRefused = true;
+                        }
+                    }
+                    if (scopeRefused)
+                    {
+                        w.WriteLine("import\t" + Tok(mh) + "\trefused");
+                    }
+                    else
+                    {
+                        string module = imp.Module.IsNil ? "-" : Esc(md.GetString(moduleName));
+                        w.WriteLine("import\t" + Tok(mh) + "\t" + ((int)a).ToString("X4") + "\t" + Esc(md.GetString(imp.Name)) + "\t" + Tok(imp.Module) + "\t" + module
+                            + "\tes=" + Bit((a & MethodImportAttributes.ExactSpelling) != 0)
+                            + ",cs=" + (((int)(a & MethodImportAttributes.CharSetMask)) >> 1)
+                            + ",bf=" + (((int)(a & MethodImportAttributes.BestFitMappingMask)) >> 4)
+                            + ",tu=" + (((int)(a & MethodImportAttributes.ThrowOnUnmappableCharMask)) >> 12)
+                            + ",sle=" + Bit((a & MethodImportAttributes.SetLastError) != 0)
+                            + ",cc=" + (((int)(a & MethodImportAttributes.CallingConventionMask)) >> 8));
+                    }
                 }
                 foreach (var ph in m.GetParameters())
                 {

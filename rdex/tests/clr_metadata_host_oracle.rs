@@ -2964,8 +2964,16 @@ fn interop_lines(
         }
         for m in &ty.methods {
             let import = tables.import_of(m.token);
-            if let InteropEntry::Withheld(_) = import {
-                lines.push(format!("import\t{}\twithheld", tok(Some(m.token))));
+            match import {
+                // SRM answers the row and throws naming its module (task
+                // FUZZ): the helper prints that lookup `refused`.
+                InteropEntry::Withheld(InteropDeparture::ImportScopeOutOfRange { .. }) => {
+                    lines.push(format!("import\t{}\trefused", tok(Some(m.token))));
+                }
+                InteropEntry::Withheld(_) => {
+                    lines.push(format!("import\t{}\twithheld", tok(Some(m.token))));
+                }
+                _ => {}
             }
             if let InteropEntry::Row(row) = import
                 && !(row.flags == 0 && row.import_name.is_empty() && row.module.is_nil())

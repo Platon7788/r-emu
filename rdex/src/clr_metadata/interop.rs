@@ -381,6 +381,20 @@ pub enum InteropDeparture {
         /// The value.
         value: u32,
     },
+    /// An `ImplMap.ImportScope` past the `ModuleRef` table (II.22.22): the
+    /// import names no module, so its entry is **withheld** from
+    /// [`InteropTables::import_of`]. SRM's `GetImport` answers the row and
+    /// its `GetModuleReference` of the scope throws (measured by the
+    /// `clr_metadata` fuzz target's batch oracle, task FUZZ); a P/Invoke
+    /// without its DLL is not one a caller can build a seed from.
+    ImportScopeOutOfRange {
+        /// The `ImplMap` row.
+        row: Token,
+        /// The `ImportScope` as written.
+        module: u32,
+        /// The `ModuleRef` rows there are.
+        module_refs: u32,
+    },
 }
 
 impl InteropDeparture {
@@ -388,7 +402,9 @@ impl InteropDeparture {
     pub const fn withholds(&self) -> bool {
         matches!(
             self,
-            InteropDeparture::DuplicateKey { .. } | InteropDeparture::ValueOutOfRange { .. }
+            InteropDeparture::DuplicateKey { .. }
+                | InteropDeparture::ValueOutOfRange { .. }
+                | InteropDeparture::ImportScopeOutOfRange { .. }
         )
     }
 }
@@ -416,6 +432,14 @@ impl fmt::Display for InteropDeparture {
             InteropDeparture::ValueOutOfRange { row, column, value } => write!(
                 f,
                 "row {row}'s {column} is 0x{value:X}, above i32::MAX, which the runtime and System.Reflection.Metadata refuse; the row is withheld"
+            ),
+            InteropDeparture::ImportScopeOutOfRange {
+                row,
+                module,
+                module_refs,
+            } => write!(
+                f,
+                "ImplMap row {row}'s ImportScope is {module}, past the {module_refs} ModuleRef row(s): the import names no module, and its entry is withheld"
             ),
         }
     }
@@ -746,16 +770,31 @@ impl Reader<'_> {
         }
 
         let rows = self.tables.rows(t::IMPL_MAP);
+        let module_rows = module_refs.len() as u32;
         let mut impl_maps = Vec::with_capacity(rows as usize);
         let mut keys = Vec::with_capacity(rows as usize);
         for rid in 1..=rows {
+            let token = Token::new(t::IMPL_MAP, rid);
             let member = self
                 .tables
                 .coded(t::IMPL_MAP, rid, 1, Coded::MemberForwarded)?;
-            keys.push((member, self.tables.cell(t::IMPL_MAP, rid, 1)?, true));
             let module = self.tables.cell(t::IMPL_MAP, rid, 3)?;
+            // An import scope past the `ModuleRef` table names no module
+            // (task FUZZ): the entry is withheld, as SRM's
+            // `GetModuleReference` of it throws. 0 is the nil scope, which
+            // both readers answer as no module.
+            let usable = module <= module_rows;
+            if !usable {
+                withheld.push(((t::IMPL_MAP, member), departures.len() as u32));
+                departures.push(InteropDeparture::ImportScopeOutOfRange {
+                    row: token,
+                    module,
+                    module_refs: module_rows,
+                });
+            }
+            keys.push((member, self.tables.cell(t::IMPL_MAP, rid, 1)?, usable));
             impl_maps.push(ImplMapRow {
-                token: Token::new(t::IMPL_MAP, rid),
+                token,
                 flags: self.tables.cell(t::IMPL_MAP, rid, 0)? as u16,
                 member,
                 import_name: self.string(t::IMPL_MAP, rid, 2)?,

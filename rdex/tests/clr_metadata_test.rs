@@ -2099,8 +2099,18 @@ fn row<T: std::fmt::Debug>(entry: InteropEntry<'_, T>) -> &T {
     }
 }
 
-/// A root holding only `rows` of `table`, each row's bytes given.
+/// A root holding only `rows` of `table`, each row's bytes given — and,
+/// where `ImplMap` rows are given and `ModuleRef` rows are not, the one
+/// `ModuleRef` row (named `T`) every `ImplMap` row here names as its scope:
+/// a scope past the table withholds the import (task FUZZ).
 fn interop_root(table_rows: &[(u8, Vec<Vec<u8>>)]) -> Vec<u8> {
+    let mut table_rows = table_rows.to_vec();
+    if table_rows.iter().any(|(t, _)| *t == table::IMPL_MAP)
+        && !table_rows.iter().any(|(t, _)| *t == table::MODULE_REF)
+    {
+        table_rows.push((table::MODULE_REF, vec![vec![0x01, 0x00]]));
+    }
+    let table_rows = &table_rows[..];
     let mut data = Vec::new();
     let mut sorted: Vec<&(u8, Vec<Vec<u8>>)> = table_rows.iter().collect();
     sorted.sort_by_key(|(t, _)| *t);
@@ -2195,8 +2205,12 @@ fn an_interop_row_is_found_by_its_key_whatever_the_order_and_departures_are_name
     assert_eq!(import.calling_convention(), PInvokeCallConv::Winapi);
     assert_eq!(import.import_name, "T");
     assert_eq!(import.module, Token::new(table::MODULE_REF, 1));
-    // No ModuleRef rows: the token names nothing, and the lookup says so.
-    assert!(tables.module_ref(import.module).is_none());
+    // The one ModuleRef row `interop_root` adds (a scope past the table is
+    // withheld: `an_import_whose_scope_is_past_the_module_refs_is_withheld`).
+    assert_eq!(
+        tables.module_ref(import.module).map(|m| m.name.as_str()),
+        Some("T")
+    );
 }
 
 /// One invalid entry costs its own lookup and nothing else (fix round 1,
@@ -2375,4 +2389,45 @@ fn every_interop_lookup_answers_withheld_apart_from_absent() {
         );
     }
     assert!(!text.contains("withheld from their lookup: 2"), "{text}");
+}
+
+/// Task FUZZ (the `clr_metadata` target's batch oracle): an `ImplMap` row
+/// whose `ImportScope` is past the `ModuleRef` table names no DLL. Its
+/// entry is withheld (`ImportScopeOutOfRange`, `PE0133`), where SRM's
+/// `GetModuleReference` of the scope throws; a nil scope (0) is an import
+/// with no module, answered, as SRM answers it.
+#[test]
+fn an_import_whose_scope_is_past_the_module_refs_is_withheld() {
+    // ImplMap: Winapi, MethodDef 1 then 2 (MemberForwarded tag 1), name "T",
+    // ModuleRef 2 (one past the one row) then 0 (nil).
+    let root = interop_root(&[
+        (
+            table::IMPL_MAP,
+            vec![
+                vec![0x00, 0x01, 0x03, 0x00, 0x01, 0x00, 0x02, 0x00],
+                vec![0x00, 0x01, 0x05, 0x00, 0x01, 0x00, 0x00, 0x00],
+            ],
+        ),
+        (table::MODULE_REF, vec![vec![0x01, 0x00]]),
+    ]);
+    let tables = read_clr_interop(&root, &ClrReadLimits::new()).expect("the file is read");
+    let method = |rid| Token::new(table::METHOD_DEF, rid);
+    assert_eq!(
+        tables.import_of(method(1)),
+        InteropEntry::Withheld(&InteropDeparture::ImportScopeOutOfRange {
+            row: Token::new(table::IMPL_MAP, 1),
+            module: 2,
+            module_refs: 1,
+        })
+    );
+    let nil = row(tables.import_of(method(2)));
+    assert!(nil.module.is_nil());
+    assert_eq!(tables.module_ref(nil.module), None);
+    assert_eq!(tables.impl_maps.len(), 2, "every row stays in its table");
+    let text = tables.diagnostics.to_string();
+    assert!(
+        text.contains("ImplMap (0x1C) entries withheld from their lookup: 1 ")
+            && text.contains("ImportScope is 2, past the 1 ModuleRef row(s)"),
+        "{text}"
+    );
 }
