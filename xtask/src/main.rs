@@ -3714,7 +3714,7 @@ const DIGESTED_EXTENSIONS: &[&str] = &[
     // digested yet; named in task 12's report as an open question.)
     "cs",
     // The fuzz targets' committed inputs (task FUZZ): the seeds under
-    // `rdex/fuzz/seeds/` and the findings under `rdex/tests/fuzz_regressions/`
+    // `rdex/tests/fuzz_seeds/` and the findings under `rdex/tests/fuzz_regressions/`
     // — a `clr_metadata` metadata root (`.root`) or a `pointer_tables` input
     // (`.bin`) — which `tests/fuzz_regressions.rs` and the host oracle's
     // batch leg read at run time. A regression rewritten mid-run is a gate
@@ -5111,6 +5111,13 @@ fn run_funcpeval(forwarded: &[String]) -> ExitCode {
 /// outside this one's members, built on nightly with libFuzzer.
 const FUZZ_DIR: &str = "rdex/fuzz";
 
+/// The committed seeds, one directory per target: under `rdex/tests/`, not
+/// under the fuzz crate, because `cargo package` leaves a nested package
+/// out and the replay test that reads them (`tests/fuzz_regressions.rs`)
+/// ships with rdex (task FUZZ fix round 1, review N4). The fuzzer reads
+/// them as its second corpus directory and never writes there.
+const FUZZ_SEEDS: &str = "rdex/tests/fuzz_seeds";
+
 /// Workers `cargo xtask fuzz` runs when `--jobs` is not given: four, which
 /// leaves most of a shared host's cores to everything else on it (the brief
 /// of task FUZZ).
@@ -5237,7 +5244,7 @@ fn parse_fuzz_args(args: &[String], root: &Path, targets: &[String]) -> Result<F
 ///   is 60 KiB).
 fn fuzz_args(run: &FuzzRun, root: &Path) -> Vec<String> {
     let home = FuzzRun::home(root, &run.target);
-    let seeds = root.join(FUZZ_DIR).join("seeds").join(&run.target);
+    let seeds = root.join(FUZZ_SEEDS).join(&run.target);
     let artifacts = format!("-artifact_prefix={}/", home.join("artifacts").display());
     let mut args: Vec<String> = [
         "run",
@@ -8122,7 +8129,7 @@ mod tests {
             ]
         );
         for target in &targets {
-            let seeds = root.join(FUZZ_DIR).join("seeds").join(target);
+            let seeds = root.join(FUZZ_SEEDS).join(target);
             let count = std::fs::read_dir(&seeds)
                 .unwrap_or_else(|error| panic!("reading {}: {error}", seeds.display()))
                 .count();

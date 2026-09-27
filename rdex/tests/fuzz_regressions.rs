@@ -3,7 +3,7 @@
 //! Every input a fuzz target under `rdex/fuzz/` ever failed on is committed
 //! under `tests/fuzz_regressions/<target>/`, one file per finding, named for
 //! what it found; the target's committed seeds are under
-//! `rdex/fuzz/seeds/<target>/`. This test runs each of them through the
+//! `tests/fuzz_seeds/<target>/`. This test runs each of them through the
 //! target's own oracle — the code in `tests/fuzz_oracles/`, which the fuzz
 //! target runs on every input — so a finding, once fixed, stays fixed on
 //! every `cargo test`, with no fuzzer and no nightly toolchain.
@@ -46,7 +46,7 @@ fn replay(target: &str, check: impl Fn(&[u8]) -> Result<String, String>) -> (usi
     );
     let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let regressions = inputs_in(&crate_dir.join("tests/fuzz_regressions").join(target));
-    let seeds = inputs_in(&crate_dir.join("fuzz/seeds").join(target));
+    let seeds = inputs_in(&crate_dir.join("tests/fuzz_seeds").join(target));
     let mut failed = Vec::new();
     for path in regressions.iter().chain(&seeds) {
         let bytes =
@@ -99,7 +99,7 @@ fn every_clr_metadata_finding_and_seed_holds_to_its_oracle() {
     });
     assert!(
         seeds > 0,
-        "no seed of the clr_metadata target was found under rdex/fuzz/seeds/clr_metadata: the replay replayed nothing"
+        "no seed of the clr_metadata target was found under rdex/tests/fuzz_seeds/clr_metadata: the replay replayed nothing"
     );
     eprintln!("clr_metadata: {regressions} regression(s) and {seeds} seed(s) replayed");
 }
@@ -126,22 +126,22 @@ fn every_pointer_tables_finding_and_seed_holds_to_its_oracle() {
     });
     assert!(
         seeds > 0,
-        "no seed of the pointer_tables target was found under rdex/fuzz/seeds/pointer_tables: the replay replayed nothing"
+        "no seed of the pointer_tables target was found under rdex/tests/fuzz_seeds/pointer_tables: the replay replayed nothing"
     );
     eprintln!("pointer_tables: {regressions} regression(s) and {seeds} seed(s) replayed");
 }
 
 /// The seeds of the `pointer_tables` fuzz target, written to
-/// `rdex/fuzz/seeds/pointer_tables/` as the shapes R13 and its three review
+/// `rdex/tests/fuzz_seeds/pointer_tables/` as the shapes R13 and its three review
 /// rounds were made of ([`fuzz_oracles::pdata::seeds`]), each through
 /// `PdataInput::to_bytes`. Run by hand after a change to the recipe:
 /// `cargo test -p rdex --test fuzz_regressions bless_the_pointer_tables_fuzz_seeds -- --ignored --nocapture`.
 #[test]
-#[ignore = "writes rdex/fuzz/seeds/pointer_tables; run by hand after a change to the seed recipe"]
+#[ignore = "writes rdex/tests/fuzz_seeds/pointer_tables; run by hand after a change to the seed recipe"]
 fn bless_the_pointer_tables_fuzz_seeds() {
     use fuzz_oracles::pdata::{PdataInput, check, seeds};
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/seeds/pointer_tables");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fuzz_seeds/pointer_tables");
     std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("creating {}: {e}", dir.display()));
     let mut total = 0;
     for (name, input) in seeds() {
@@ -192,7 +192,7 @@ fn every_secondary_target_finding_and_seed_holds_to_its_oracle() {
         });
         assert!(
             seeds > 0,
-            "no seed of the {target} target was found under rdex/fuzz/seeds/{target}: the replay replayed nothing"
+            "no seed of the {target} target was found under rdex/tests/fuzz_seeds/{target}: the replay replayed nothing"
         );
         eprintln!("{target}: {regressions} regression(s) and {seeds} seed(s) replayed");
     }

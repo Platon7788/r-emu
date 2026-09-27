@@ -5017,11 +5017,11 @@ mod fuzz_oracles;
 
 /// Where the `clr_metadata` target's committed seeds live.
 fn fuzz_seed_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/seeds/clr_metadata")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fuzz_seeds/clr_metadata")
 }
 
 /// The seeds of the `clr_metadata` fuzz target (task FUZZ), written to
-/// `rdex/fuzz/seeds/clr_metadata/`: each a bare metadata root, the target's
+/// `rdex/tests/fuzz_seeds/clr_metadata/`: each a bare metadata root, the target's
 /// input.
 ///
 /// * the fixture's `Small` build, the signature fixture and the interop
@@ -5040,7 +5040,7 @@ fn fuzz_seed_dir() -> PathBuf {
 /// Run by hand after a change to the recipe:
 /// `cargo test -p rdex --test clr_metadata_host_oracle bless_the_clr_metadata_fuzz_seeds -- --ignored --nocapture`.
 #[test]
-#[ignore = "writes rdex/fuzz/seeds/clr_metadata; run by hand after a change to the seed recipe"]
+#[ignore = "writes rdex/tests/fuzz_seeds/clr_metadata; run by hand after a change to the seed recipe"]
 fn bless_the_clr_metadata_fuzz_seeds() {
     let helper = clr_fixture::build_helper()
         .unwrap_or_else(|skip| panic!("the seeds need the SRM helper: {skip:?}"));
