@@ -185,15 +185,17 @@
 //! [`crate::function_map::FunctionMap::function_containing`]'s. That clipped
 //! range is the extent a jump table of the earlier function carries
 //! ([`FunctionExtent::Pdata`]), while `function_map` keeps the table's extent
-//! for that function: the two differ there, and a point lookup agrees. One
-//! class repeats: a nested entry that is a **fragment** whose chain resolves
-//! to a unit other than its container's (its primary lies outside that
-//! entry, or is nested in another) is decoded again, with its chain, once per
-//! such entry — folding it would move its primary's own extent — and the
-//! image budget above is what holds those repeats, as it holds a range a
-//! caller passes that is no entry (task R13, VectRE R13: 1,064 sorted entries
-//! each to the end of a 0x30000-byte `.text` made a 245 KB file decode
-//! 143 MB).
+//! for that function: the two differ there, and a point lookup agrees. A
+//! unit whose ranges overlap is decoded as their union, so a byte is decoded
+//! once per distinct unit whose ranges cover it; several units cover it only
+//! through a nested entry that is a **fragment** whose chain resolves to a
+//! unit other than its container's (its primary lies outside that entry, or
+//! is nested in another), whose chain's unit decodes those bytes again, once
+//! per such distinct unit — folding it would move its primary's own extent —
+//! and the image budget above is what holds those repeats, as it holds a
+//! range a caller passes that is no entry (task R13, VectRE R13: 1,064 sorted
+//! entries each to the end of a 0x30000-byte `.text` made a 245 KB file
+//! decode 143 MB).
 
 use std::borrow::Cow;
 use std::fmt;

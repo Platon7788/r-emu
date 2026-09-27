@@ -926,15 +926,18 @@ pub const MAX_DECODE_BYTES_PER_IMAGE: u64 = 256 << 20;
 /// entries are now decoded once (`PE0068`): a nested entry in the unit its
 /// "nested in, fragment of" path resolves to — a cycle to one member — with
 /// the chains on the path folded in (fix rounds 1 and 2), and on a partial
-/// overlap the earlier entry clipped to the later begin. One class still
-/// repeats: a nested entry that is a **fragment** whose chain resolves to a
-/// unit other than the unit of the entry containing it (its primary lies
-/// outside that entry, or is nested in another) is decoded again with its
-/// chain, once per such entry, because folding it would move its primary's
-/// own extent. So on an honest table the `.pdata` doors decode each byte of a
-/// code section once (at most 1 × `SizeOfImage`), and this multiple is what
-/// bounds both the repeats a hostile table can still ask for and the ranges a
-/// caller passes, which are the caller's and may overlap.
+/// overlap the earlier entry clipped to the later begin; a unit whose
+/// ranges overlap is decoded as their union (fix round 3). So a byte is
+/// decoded once per distinct unit whose ranges cover it, and several units
+/// cover it only through a nested entry that is a **fragment** whose chain
+/// resolves to a unit other than the unit of the entry containing it (its
+/// primary lies outside that entry, or is nested in another): its chain's
+/// unit decodes those bytes again, once per such distinct unit, because
+/// folding it would move its primary's own extent. So on an honest table the
+/// `.pdata` doors decode each byte of a code section once (at most
+/// 1 × `SizeOfImage`), and this multiple is what bounds both the repeats a
+/// hostile table can still ask for and the ranges a caller passes, which are
+/// the caller's and may overlap.
 ///
 /// `measured:` 2026-09-27 (task R13, `tests/pointer_tables_decode_digest.rs`,
 /// release, decoded bytes / `SizeOfImage`): `msedge.dll` 153.0.4234.48

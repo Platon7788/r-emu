@@ -251,20 +251,27 @@ impl PdataLayout {
 /// step limit and no recursion.
 ///
 /// A primary whose unit is not itself is **folded** into that unit: its
-/// chained fragments join the unit's ranges, which are merged. Its own range
-/// lies inside the entry that contains it — a fragment of its successor,
-/// which is folded into the same unit, or that unit's own range — so every
-/// byte of the path or cycle is decoded once, in one unit.
+/// chained fragments join the unit's ranges. Its own range lies inside the
+/// entry that contains it — a fragment of its successor, which is folded into
+/// the same unit, or that unit's own range — so the path or cycle is decoded
+/// in one unit. A unit whose ranges overlap, folded or not (fragments of one
+/// primary nested in each other, fix round 3), is decoded as their union
+/// ([`Fold::ranges`]).
 ///
-/// One class is still decoded twice: a nested entry that is a **fragment**
-/// whose chain resolves to a unit other than the unit of the entry that
-/// contains it (its primary lies outside that entry, or is nested in
-/// another). Its bytes are the container's, and they are decoded again with
-/// its chain — once per such entry, because folding the chain into the
-/// container would move its primary's own extent into another function. The
-/// image decode budget (`MAX_DECODE_BYTES_PER_IMAGE_BYTE × SizeOfImage`,
-/// `PE0063`) holds those repeats. Every nested entry is named (`PE0068`),
-/// saying which case applies.
+/// So **a byte is decoded once per distinct unit whose ranges cover it**.
+/// Several units cover a byte only through a nested entry that is a
+/// **fragment** whose chain resolves to a unit other than the unit of the
+/// entry that contains it (its primary lies outside that entry, or is nested
+/// in another): its bytes are the container's, and its chain's unit decodes
+/// them again — once for each such distinct unit, because folding that chain
+/// into the container would move its primary's own extent into another
+/// function. The image decode budget
+/// (`MAX_DECODE_BYTES_PER_IMAGE_BYTE × SizeOfImage`, `PE0063`) holds those
+/// repeats. Every nested entry is named (`PE0068`), saying which case
+/// applies.
+///
+/// The walk asks the door's checkpoint per entry, and per node of a path
+/// longer than one (fix round 3, M-7: only a hostile table has one).
 struct Fold {
     /// Each entry's unit: the entry whose ranges decode it.
     owner: Vec<u32>,
@@ -383,7 +390,7 @@ impl Fold {
                         )
                     } else {
                         format!(
-                            "{inside}, and it is a chained fragment of the entry at RVA {:#x}, whose chain is decoded in the unit of the function at RVA {head:#x}, not in that entry's: its {bytes} byte(s) are decoded again, with that chain, and the image decode budget (MAX_DECODE_BYTES_PER_IMAGE_BYTE × SizeOfImage, PE0063) bounds such repeats",
+                            "{inside}, and it is a chained fragment of the entry at RVA {:#x}, whose chain is decoded in the unit of the function at RVA {head:#x}, not in that entry's: its {bytes} byte(s) are decoded again, with that chain — once in that unit as well as in the container's, as a byte is decoded once per distinct unit covering it — and the image decode budget (MAX_DECODE_BYTES_PER_IMAGE_BYTE × SizeOfImage, PE0063) bounds such repeats",
                             table[primary(index)].begin
                         )
                     };
