@@ -5205,6 +5205,7 @@ const NAMED_DIFFERENCES: &[&str] = &[
     DEPRECATED_TABLES,
     EAGER_IMAGE_READ,
     STRICTER_IMAGE_RULE,
+    INDIRECTION_TABLES,
     "TypeTokenRowOutOfRange",
     "TypeTokenRowOutOfRange(Signature)",
 ];
@@ -5248,6 +5249,12 @@ const EAGER_IMAGE_READ: &str = "rdex refuses a whole read; this mode of SRM neve
 /// by `every_refusal_is_reached_on_a_mutated_fixture_and_named` or
 /// `what_no_compiler_writes_is_refused_by_name_and_the_extra_data_word_is_read`).
 const STRICTER_IMAGE_RULE: &str = "rdex refuses the image by a structural rule SRM does not check";
+
+/// An uncompressed (`#-`) table stream whose edit-and-continue indirection
+/// tables (`FieldPtr`, `MethodPtr`, `ParamPtr`, `EventPtr`, `PropertyPtr`)
+/// have rows: rdex refuses it by name, `PE0102` (a limitation of the
+/// reader, wave 6 task 12's `IndirectionTable`), and SRM follows them.
+const INDIRECTION_TABLES: &str = "an uncompressed stream's indirection tables have rows (rdex: PE0102, not followed; SRM follows them)";
 
 /// SRM's tables: every type-system table but the four deprecated ones, and
 /// the portable PDB tables `0x30..=0x37` (`TableMask.AllTables`).
@@ -5401,14 +5408,10 @@ fn lookup_matches_scan(tables: &InteropTables, kind: &str, key: Token) -> bool {
         ),
         _ => return false,
     };
-    let withheld = [
-        table::IMPL_MAP,
-        table::CLASS_LAYOUT,
-        table::FIELD_LAYOUT,
-        table::CONSTANT,
-    ]
-    .iter()
-    .find_map(|&t| tables.withheld(t, key));
+    // The departure of the table this kind reads, and no other: a field can
+    // be a duplicate `ImplMap` key and have one `Constant` row, and the one
+    // does not excuse the other (task FUZZ).
+    let withheld = table_of_lookup(kind).and_then(|t| tables.withheld(t, key));
     match (rows.as_slice(), entry, withheld) {
         ([], None, None) => true,
         ([row], Some(answered), None) => *row == answered,
@@ -5443,6 +5446,7 @@ fn named_difference(
                     | E::GenericParamOwnerOutOfRange { .. }
                     | E::MembersOwnedByNobody { .. },
                 ) => Some(STRICTER_IMAGE_RULE),
+                (_, E::IndirectionTable { .. }) => Some(INDIRECTION_TABLES),
                 // The SRM mode that reads every row of what rdex refused
                 // refuses the file too.
                 (Read::Image, _) => matches!(tables.get(&key), Some(Outcome::BothRefused { .. }))
@@ -5498,19 +5502,11 @@ fn named_difference(
             && let Some(tables) = interop::read_interop(&bytes, &ClrReadLimits::new())
                 .ok()
                 .flatten()
-            && [
-                table::IMPL_MAP,
-                table::CLASS_LAYOUT,
-                table::FIELD_LAYOUT,
-                table::CONSTANT,
-            ]
-            .iter()
-            .any(|&t| {
-                matches!(
-                    tables.withheld(t, token),
-                    Some(InteropDeparture::DuplicateKey { .. })
-                )
-            })
+            // The table this line's kind reads, and no other (task FUZZ).
+            && matches!(
+                tables.withheld(table, token),
+                Some(InteropDeparture::DuplicateKey { .. })
+            )
         {
             return Some(DUPLICATE_KEY);
         }
