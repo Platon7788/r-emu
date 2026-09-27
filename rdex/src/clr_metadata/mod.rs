@@ -1651,10 +1651,15 @@ impl Heaps<'_> {
     /// `System.Reflection.Metadata` draws the line (measured through the
     /// host oracle's helper, 2026-09-22: `GetString` at the trimmed size
     /// answers "", one past it throws "Read out of bounds").
+    ///
+    /// Offset 0 is read like any other (task FUZZ, the `clr_metadata`
+    /// target's batch oracle): ECMA-335 II.24.2.3 has the heap begin with
+    /// the empty string, and on a heap that does, the name at 0 is "" — but
+    /// SRM does not assume it, it reads the bytes there (measured: a heap
+    /// whose first byte is `Z` gives every nil name as `Z<Module>`, the
+    /// bytes up to the first terminator). rdex answered "" for offset 0
+    /// whatever the heap held, a name the file does not contain.
     fn string(&mut self, offset: u32) -> Result<String> {
-        if offset == 0 {
-            return Ok(String::new());
-        }
         let heap_size = self.strings.len();
         let rest = usize::try_from(offset)
             .ok()
