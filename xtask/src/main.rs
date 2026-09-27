@@ -8696,7 +8696,7 @@ mod tests {
     /// crates: the record stops at the engine because a sweep runs the engine's
     /// suite and nothing else. An argument nothing checks is prose, and prose
     /// about a boundary is exactly how a boundary ends up being wherever the
-    /// glob landed. A seventh member — or a rename of one of these six — makes
+    /// glob landed. A ninth member — or a rename of one of these eight — makes
     /// this fail and puts the question back in front of whoever is adding it:
     /// is the new crate covered by a sweep of `remu64`, and if not, what
     /// measures it? Cheap, and it can fail, which is the whole point.
@@ -8723,14 +8723,11 @@ mod tests {
                 "remu64-coverage",
                 "remu64-protocol",
                 "remu64-tui",
+                "vendor/cpp_demangle",
                 "vendor/msvc-demangler",
                 "xtask",
             ]),
-            "the workspace members changed. {RECORD_PATH} accounts for {ACCOUNTED_TREE} \
-             only, because a sweep passes --test-workspace=false and scores every mutant \
-             with remu64's suite. vendor/msvc-demangler is not in that sweep: its own \
-             tests and rdex's demangle oracle measure it. Decide what measures the next \
-             member before updating this list"
+            "the workspace members changed. {RECORD_PATH} accounts for {ACCOUNTED_TREE} only, because a sweep passes --test-workspace=false and scores every mutant with remu64's suite. vendor/msvc-demangler and vendor/cpp_demangle are not in that sweep: their own tests, rdex's demangle oracle and the demangle fuzz target measure them. Decide what measures the next member before updating this list"
         );
     }
 

@@ -1,0 +1,35 @@
+# Vendored `cpp_demangle` 0.5.1 with a parse step budget — see README.md for
+# why, and for every change made to the upstream source.
+#
+# The package is renamed so that it can never be mistaken for, or silently
+# replaced by, the crates.io `cpp_demangle`: a path dependency is swapped for
+# its registry version on `cargo publish`, and a published rdex that resolved
+# the upstream name would lose the budget without a word. The library keeps
+# its upstream name, `cpp_demangle`, so no call site changes. (The same shape
+# as `vendor/msvc-demangler`.)
+[package]
+name = "rdex-cpp-demangle"
+version = "0.5.1"
+authors = ["Nick Fitzgerald <fitzgen@gmail.com>", "Jim Blandy <jimb@red-bean.com>", "Kyle Huey <khuey@kylehuey.com>"]
+keywords = ["demangle", "symbolicate", "c-plus-plus", "itanium"]
+categories = ["development-tools::debugging", "development-tools::ffi"]
+license = "MIT OR Apache-2.0"
+description = "cpp_demangle 0.5.1, vendored by rdex with a parse step budget (see README)"
+repository = "https://github.com/gimli-rs/cpp_demangle"
+readme = "README.md"
+edition = "2018"
+autobins = false
+autoexamples = false
+
+[lib]
+name = "cpp_demangle"
+path = "src/lib.rs"
+
+[features]
+default = ["std"]
+# Build using the `std` library. Disabling this enables `no_std` support.
+std = ["alloc"]
+# Use collections from the `alloc` crate rather than from `std`.
+alloc = []
+# Upstream's parse and demangle tracing, for hacking on the crate itself.
+logging = ["std"]

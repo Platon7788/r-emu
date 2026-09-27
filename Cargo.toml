@@ -2,7 +2,7 @@
 resolver = "2"
 # `xtask` is a member so that `cargo clippy --workspace --all-targets` and
 # `cargo test --workspace` cover the gate itself — the tool that guards the
-# other six members should not be the one thing nothing checks. It is a
+# other seven members should not be the one thing nothing checks. It is a
 # `publish = false` binary with no dependencies, so it adds one small test
 # binary to the run and nothing else; `cargo build --workspace` picks it up too.
 members = [
@@ -13,6 +13,7 @@ members = [
     "remu64-coverage",
     "xtask",
     "vendor/msvc-demangler",
+    "vendor/cpp_demangle",
 ]
 
 [profile.release]

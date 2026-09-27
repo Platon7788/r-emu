@@ -406,7 +406,11 @@ const MSVC_FLAGS: msvc_demangler::DemangleFlags = msvc_demangler::DemangleFlags:
 ///
 /// **Bounded** (task H1, G6-2, G6-3): a name longer than
 /// [`MAX_MANGLED_LENGTH`] is refused ([`DemangleError::TooLong`]); the
-/// crate's own recursion counters (parse 96, print 128) are kept, and the
+/// crate's own recursion counters (parse 96, print 128) are kept; the parse
+/// also has a step budget, `STEPS_PER_BYTE` per byte of the name plus
+/// `STEPS_BASE` — the crate is vendored for it (`vendor/cpp_demangle`, task
+/// FUZZ), because the depth limit alone let a 67-byte name cost seconds and
+/// 12 MB — and a name past it is [`DemangleError::Rejected`]; the
 /// demangler runs on the stack rdex sizes for them in a debug build — see
 /// `demangle/own_stack.rs`; the rendering is written through a writer that stops at
 /// [`MAX_DEMANGLED_LEN`] ([`DemangleError::RenderingTooLong`]).

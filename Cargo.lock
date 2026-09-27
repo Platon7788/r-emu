@@ -291,15 +291,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
 
 [[package]]
-name = "cpp_demangle"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0667304c32ea56cb4cd6d2d7c0cfe9a2f8041229db8c033af7f8d69492429def"
-dependencies = [
- "cfg-if",
-]
-
-[[package]]
 name = "cpufeatures"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1399,7 +1390,6 @@ dependencies = [
  "cc",
  "clap",
  "colored",
- "cpp_demangle",
  "criterion",
  "iced-x86",
  "md-5",
@@ -1410,6 +1400,7 @@ dependencies = [
  "pdb",
  "proptest",
  "rayon",
+ "rdex-cpp-demangle",
  "rdex-msvc-demangler",
  "remu64",
  "rustc-demangle",
@@ -1418,6 +1409,10 @@ dependencies = [
  "sha1",
  "sha2",
 ]
+
+[[package]]
+name = "rdex-cpp-demangle"
+version = "0.5.1"
 
 [[package]]
 name = "rdex-msvc-demangler"
