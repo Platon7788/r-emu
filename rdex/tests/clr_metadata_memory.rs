@@ -387,9 +387,11 @@ use rdex::clr_metadata::sig::Primitive;
 use rdex::limits::MAX_CLR_ATTR_BLOB_BYTES;
 
 /// What the dearest value at `MAX_CLR_ATTR_BLOB_BYTES` holds at the
-/// decode's peak, measured 2026-09-27 on this host. The one place this
-/// number is written; `MAX_CLR_ATTR_BLOB_BYTES`'s doc quotes this test.
-const DEAREST_VALUE_BYTES: usize = 3_145_440;
+/// decode's peak, measured 2026-09-27 on this host (re-taken in fix round
+/// 1, when the arrays stopped reserving from their counts: 3,145,440 then).
+/// The one place this number is written; `MAX_CLR_ATTR_BLOB_BYTES`'s doc
+/// quotes this test.
+const DEAREST_VALUE_BYTES: usize = 3_145_760;
 
 /// The cap: the measurement plus about a third, as for a row above.
 const VALUE_BYTES_CAP: usize = DEAREST_VALUE_BYTES + DEAREST_VALUE_BYTES / 3;
@@ -489,4 +491,60 @@ fn the_dearest_attribute_value_under_the_byte_ceiling_holds_a_bounded_tree() {
         })
     );
     assert_eq!(peak, 0, "the refusal allocated {peak} bytes");
+}
+
+/// The failing path (task R9 slice T2 fix round 1, review I1): a hostile
+/// value at the ceiling whose arrays each claim every byte left — an
+/// `object[]` whose first element boxes an `object[]` whose first element
+/// boxes another, to the boxing ceiling — and then fails (a zero type code
+/// where a box's type stands). Every array open at the failure must hold
+/// no more than it read: the decode's peak stays under the same cap as the
+/// dearest value that succeeds, and the answer is a refusal.
+#[test]
+fn a_hostile_value_that_fails_holds_no_more_than_the_dearest_that_succeeds() {
+    let _serial = serial();
+    let len = MAX_CLR_ATTR_BLOB_BYTES;
+    let mut blob = vec![1, 0];
+    // The outer object[]'s count: every byte after it.
+    let claim = |blob: &Vec<u8>| ((len - blob.len() - 4) as u32).to_le_bytes();
+    let count = claim(&blob);
+    blob.extend_from_slice(&count);
+    // Fifteen boxed object[]s (the outer array is not a box; sixteen boxes
+    // is the ceiling, and the sixteenth is the zero code below).
+    for _ in 0..rdex::limits::MAX_CLR_ATTR_DEPTH - 1 {
+        blob.extend_from_slice(&[0x1D, 0x51]);
+        let count = claim(&blob);
+        blob.extend_from_slice(&count);
+    }
+    blob.resize(len, 0);
+    let signature = [0x20, 1, 1, 0x1D, 0x1C];
+    let (result, nested_peak) =
+        peak_of(|| decode_attribute_value(&signature, None, &blob, &mut NoTypes).map(drop));
+    assert!(
+        matches!(result, Err(AttrError::UnexpectedType { .. })),
+        "{result:?}"
+    );
+    // And the failure that comes last: an `object[]` of boxed bools that
+    // claims one element more than the blob holds, so every element but
+    // that one decodes first.
+    let element = [0x02u8, 1];
+    let count = (len - 2 - 4) / element.len();
+    let mut late = vec![1, 0];
+    late.extend_from_slice(&(count as u32 + 1).to_le_bytes());
+    for _ in 0..count {
+        late.extend_from_slice(&element);
+    }
+    late.resize(len, 0);
+    let (result, late_peak) =
+        peak_of(|| decode_attribute_value(&signature, None, &late, &mut NoTypes).map(drop));
+    assert!(result.is_err(), "the late failure decoded: {result:?}");
+    eprintln!(
+        "a failing hostile {len}-byte value peaks at {nested_peak} bytes (sixteen nested arrays each claiming every byte left) and {late_peak} bytes (an object[] failing at its last element)"
+    );
+    for (what, peak) in [("nested", nested_peak), ("late", late_peak)] {
+        assert!(
+            peak <= VALUE_BYTES_CAP,
+            "the {what} failing hostile value peaks at {peak} bytes, above the cap of {VALUE_BYTES_CAP} the dearest succeeding value is held to"
+        );
+    }
 }

@@ -671,9 +671,19 @@ pub trait AttributeTypes {
 }
 
 /// The part of a serialized type name before its assembly: the text before
-/// the first `,`.
+/// the first `,` outside `[...]` (a generic's type arguments carry their
+/// own assembly names: ``Ns.G`1+E[[System.Int32, mscorlib]], Asm``).
 pub fn serialized_type_name(name: &str) -> &str {
-    name.split(',').next().unwrap_or(name)
+    let mut depth = 0i32;
+    for (at, c) in name.char_indices() {
+        match c {
+            '[' => depth += 1,
+            ']' => depth -= 1,
+            ',' if depth == 0 => return &name[..at],
+            _ => {}
+        }
+    }
+    name
 }
 
 /// [`AttributeTypes`] from one image alone: its own `TypeDef`s answer as
@@ -941,13 +951,16 @@ pub fn decode_attribute_value(
         Some(bytes) => d.generic_context(bytes)?,
         None => None,
     };
-    let mut fixed = Vec::with_capacity((count as usize).min(value.len()));
+    // No list reserves from a count the file declares: each grows as its
+    // entries decode, so what a decode holds is what it read, on a failing
+    // path as on a succeeding one (fix round 1, review I1).
+    let mut fixed = Vec::new();
     for _ in 0..count {
         let ty = d.fixed_type(context.as_ref(), false)?;
         fixed.push(d.argument(ty, 0)?);
     }
     let named_count = d.value.u16()?;
-    let mut named = Vec::with_capacity(usize::from(named_count).min(d.value.left()));
+    let mut named = Vec::new();
     for _ in 0..named_count {
         let (code, at) = d.serialization_code(Blob::Value)?;
         let kind = match code {
@@ -1098,11 +1111,15 @@ impl<'a> Decoder<'a, '_> {
             _ => &mut self.value,
         };
         let at = reader.at;
+        // The reader's own blob, not `which`: while a `VAR` is resolved the
+        // generic context's reader stands in `self.sig` (fix round 1,
+        // review M5).
+        let blob = reader.blob;
         match reader.try_compressed() {
             Some((code, width)) if code <= 0xFF => {
                 if width > 1 {
                     self.note(
-                        which,
+                        blob,
                         at,
                         ValueNonCanonicalKind::WideTypeCode {
                             code,
@@ -1318,15 +1335,21 @@ impl<'a> Decoder<'a, '_> {
     fn string(&mut self) -> Result<Option<String>> {
         let at = self.value.at;
         let Some((len, _)) = self.value.try_compressed() else {
-            let byte = self.value.byte()?;
-            if byte == 0xFF {
-                return Ok(None);
-            }
-            return Err(AttrError::BadString {
-                blob: Blob::Value,
-                at,
-                byte,
-            });
+            // Not a length: `0xFF` is the null string, any other `111xxxxx`
+            // first byte is no string, and a length cut short by the blob's
+            // end is a truncation (fix round 1, review N3).
+            return match self.value.bad_compressed() {
+                AttrError::BadCompressedInteger { byte: 0xFF, .. } => {
+                    self.value.at += 1;
+                    Ok(None)
+                }
+                AttrError::BadCompressedInteger { byte, .. } => Err(AttrError::BadString {
+                    blob: Blob::Value,
+                    at,
+                    byte,
+                }),
+                truncated => Err(truncated),
+            };
         };
         let bytes = self.value.take(len as usize)?;
         Ok(Some(String::from_utf8_lossy(bytes).into_owned()))
@@ -1386,16 +1409,20 @@ impl<'a> Decoder<'a, '_> {
                     }
                     length => {
                         // Every element takes a byte at least: a count the
-                        // blob cannot hold is refused before anything is
-                        // reserved. The elements are values under the one
-                        // element type, so memory is per byte read.
+                        // blob cannot hold is refused at once. Nothing is
+                        // reserved from the count: arrays open one inside
+                        // another may each claim every byte left, so the
+                        // elements grow as they decode, and what the decode
+                        // holds is what it read (fix round 1, review I1).
+                        // The elements are values under the one element
+                        // type, so memory is per byte read.
                         if length as usize > self.value.left() {
                             return Err(AttrError::Truncated {
                                 blob: Blob::Value,
                                 at: self.value.bytes.len(),
                             });
                         }
-                        let mut elements = Vec::with_capacity(length as usize);
+                        let mut elements = Vec::new();
                         for _ in 0..length {
                             elements.push(self.value_of(element, depth)?);
                         }
@@ -1742,6 +1769,62 @@ mod tests {
                 ValueNonCanonicalKind::WideTypeCode { code: 1, width: 2 },
                 ValueNonCanonicalKind::BooleanByte { byte: 2 },
             ]
+        );
+    }
+
+    /// A wide type code inside a generic attribute's `TypeSpec` is named in
+    /// that blob, at its offset there (fix round 1, review M5).
+    #[test]
+    fn a_wide_code_in_the_generic_context_is_named_in_that_blob() {
+        // `Attr<int32>` with the `I4` written in two bytes, at offset 4.
+        let spec = [0x15, 0x12, 0x0D, 1, 0x80, 0x08];
+        let decoded = decode_attribute_value(
+            &[0x20, 1, 1, 0x13, 0],
+            Some(&spec),
+            &[1, 0, 7, 0, 0, 0, 0, 0],
+            &mut Fixed,
+        )
+        .expect("decodes");
+        assert_eq!(decoded.value.fixed[0].value, AttrValue::I4(7));
+        assert_eq!(
+            decoded.non_canonical,
+            vec![ValueNonCanonical {
+                blob: Blob::GenericContext,
+                at: 4,
+                kind: ValueNonCanonicalKind::WideTypeCode { code: 8, width: 2 }
+            }]
+        );
+    }
+
+    #[test]
+    fn a_serialized_type_name_ends_at_its_first_comma_outside_brackets() {
+        assert_eq!(serialized_type_name("Ns.E, Asm, Version=1.0.0.0"), "Ns.E");
+        assert_eq!(
+            serialized_type_name("Ns.G`1+E[[System.Int32, mscorlib]], Asm"),
+            "Ns.G`1+E[[System.Int32, mscorlib]]"
+        );
+        assert_eq!(serialized_type_name("Ns.E"), "Ns.E");
+    }
+
+    /// A string whose first byte is neither a length nor `0xFF` is no
+    /// string; a length cut short by the blob's end is a truncation.
+    #[test]
+    fn a_string_that_is_not_one_and_a_cut_length_are_named_apart() {
+        let sig = [0x20, 1, 1, 0x0E];
+        assert!(matches!(
+            decode(&sig, &[1, 0, 0xE5, 0, 0]),
+            Err(AttrError::BadString { byte: 0xE5, .. })
+        ));
+        assert!(matches!(
+            decode(&sig, &[1, 0, 0x80]),
+            Err(AttrError::Truncated {
+                blob: Blob::Value,
+                ..
+            })
+        ));
+        assert_eq!(
+            decode(&sig, &[1, 0, 0xFF, 0, 0]).expect("null").value.fixed[0].value,
+            AttrValue::String(None)
         );
     }
 

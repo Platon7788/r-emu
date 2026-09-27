@@ -69,10 +69,13 @@ mod child_run;
 /// nothing until it ends but is never idle.
 const CHILD_STALL: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// Run `command` as `name` under [`child_run`]; its stdout and stderr, and
-/// whether it exited 0. A child that stalls or cannot start is a failure
-/// naming it.
-fn run_child(command: Command, name: &str) -> (bool, String, String) {
+/// Run `command` as `name` under [`child_run`]: its exit status, stdout and
+/// stderr. A child that stalls or cannot start is a failure naming it. A
+/// child the host would not put in a job (`Finished::job_refused`) is
+/// accepted here: `csc` and the helper start no process of their own, so
+/// nothing can outlive them, and a pipe still held after the exit is a
+/// failure below regardless.
+fn run_child(command: Command, name: &str) -> (std::process::ExitStatus, String, String) {
     match child_run::run(
         command,
         name,
@@ -83,7 +86,7 @@ fn run_child(command: Command, name: &str) -> (bool, String, String) {
             if let Some(text) = &done.pipes_left_open {
                 panic!("{name}: {text}");
             }
-            (done.status.success(), done.stdout, done.stderr)
+            (done.status, done.stdout, done.stderr)
         }
         child_run::Outcome::TimedOut { report, .. }
         | child_run::Outcome::WaitFailed { report, .. } => panic!("{name}: {report}"),
@@ -579,10 +582,10 @@ fn compile(
             .collect::<Vec<_>>()
             .join(" ")
     );
-    let (success, stdout, stderr) = run_child(command, &format!("csc building `{label}`"));
-    if !success || !staging.join(output).is_file() {
+    let (status, stdout, stderr) = run_child(command, &format!("csc building `{label}`"));
+    if !status.success() || !staging.join(output).is_file() {
         panic!(
-            "the managed fixture `{label}` did not build — a fixture defect, not a host capability, so a failure and not a skip. {} failed and said:\n{stdout}{stderr}\ncommand: {command_line}",
+            "the managed fixture `{label}` did not build — a fixture defect, not a host capability, so a failure and not a skip. {} exited {status} and said:\n{stdout}{stderr}\ncommand: {command_line}",
             csc.display(),
         );
     }
@@ -850,6 +853,16 @@ impl Helper {
         (out, image)
     }
 
+    /// The helper's `--interophostile` mode (R9 slice T2 fix round 1): the
+    /// path of its `--interop` lines and of the metadata image it built.
+    pub fn dump_interop_hostile(&self) -> (PathBuf, PathBuf) {
+        let stem = self.stem("interophostile");
+        let out = self.dll.with_file_name(format!("{stem}.txt"));
+        self.run(&["--interophostile".as_ref(), out.as_os_str()]);
+        let image = self.dll.with_file_name(format!("{stem}.txt.md"));
+        (out, image)
+    }
+
     fn stem(&self, what: &str) -> String {
         format!(
             "{what}-{}-{:?}",
@@ -885,8 +898,11 @@ impl Helper {
     fn run(&self, args: &[&std::ffi::OsStr]) {
         let mut command = Command::new(&self.dotnet.host);
         command.arg(&self.dll).args(args);
-        let (success, stdout, stderr) = run_child(command, "the srm_dump helper");
-        assert!(success, "the srm_dump helper failed: {stdout}{stderr}");
+        let (status, stdout, stderr) = run_child(command, "the srm_dump helper");
+        assert!(
+            status.success(),
+            "the srm_dump helper exited {status}: {stdout}{stderr}"
+        );
     }
 }
 

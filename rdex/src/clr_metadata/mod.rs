@@ -979,7 +979,13 @@ pub enum ClrMetadataError {
         /// The value.
         value: u32,
     },
-    /// Two `NestedClass` rows for one nested type.
+    /// Two `NestedClass` rows for one nested type. The whole read is
+    /// refused, where the interop reader withholds one key of a duplicate
+    /// and keeps the rest (`interop::InteropDeparture::DuplicateKey`, task
+    /// R9 slice T2 fix round 1): a nested type's enclosing chain is part of
+    /// every full name the image answers, and two chains leave no full name
+    /// of it, or of any type nested in it, that is not a guess; an interop
+    /// key costs its one lookup and nothing else.
     NestedClassDuplicate {
         /// The nested type.
         nested: Token,
@@ -1005,28 +1011,6 @@ pub enum ClrMetadataError {
         rows: u64,
         /// The caller's budget.
         budget: u64,
-    },
-    /// Two rows of an interop table name one key, where ECMA-335 allows one
-    /// (II.22.8 `ClassLayout.Parent`, II.22.9 `Constant.Parent`, II.22.16
-    /// `FieldLayout.Field`, II.22.22 `ImplMap.MemberForwarded`): which one
-    /// the runtime reads is not this reader's to guess (task R9 slice T2).
-    InteropKeyDuplicate {
-        /// The table.
-        table: u8,
-        /// The key both rows name.
-        key: Token,
-    },
-    /// A `ClassLayout.ClassSize` or a `FieldLayout.Offset` above
-    /// `i32::MAX`: `System.Reflection.Metadata` refuses the value ("invalid
-    /// type size", "invalid field offset"), and the runtime reads both as
-    /// signed (task R9 slice T2).
-    LayoutValueOutOfRange {
-        /// The row.
-        row: Token,
-        /// `ClassSize` or `Offset`.
-        column: &'static str,
-        /// The value.
-        value: u32,
     },
 }
 
@@ -1071,8 +1055,6 @@ impl ClrMetadataError {
             | E::NestedClassOutOfRange { .. }
             | E::NestedClassDuplicate { .. }
             | E::CodedIndexRowOutOfRange { .. }
-            | E::InteropKeyDuplicate { .. }
-            | E::LayoutValueOutOfRange { .. }
             | E::GenericParamOwnerOutOfRange { .. } => diagnostics::CLR_METADATA_MALFORMED,
         }
     }
@@ -1297,15 +1279,6 @@ impl fmt::Display for ClrMetadataError {
             E::RowsBudget { rows, budget } => write!(
                 f,
                 "the tables declare {rows} rows in all, above the caller's budget of {budget} rows"
-            ),
-            E::InteropKeyDuplicate { table, key } => write!(
-                f,
-                "two {} (0x{table:02X}) rows name {key}, where ECMA-335 allows one; which one the runtime reads is not this reader's to guess",
-                table_name(*table)
-            ),
-            E::LayoutValueOutOfRange { row, column, value } => write!(
-                f,
-                "row {row}'s {column} is 0x{value:X}, above i32::MAX, which the runtime and System.Reflection.Metadata refuse"
             ),
         }
     }

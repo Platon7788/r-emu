@@ -1260,8 +1260,8 @@ pub const MAX_CLR_SIG_PARAMS: u32 = 1024;
 /// Enforced by `clr_metadata/sig.rs` (every decode, before it reads).
 pub const MAX_CLR_SIG_BYTES: usize = 65_536;
 
-/// The longest custom-attribute or constant value blob the value decoder
-/// reads: 65,536 bytes (task R9 slice T2).
+/// The longest custom-attribute value blob the value decoder reads: 65,536
+/// bytes (task R9 slice T2).
 ///
 /// A value blob (ECMA-335 II.23.3, II.22.9) is bounded otherwise only by
 /// [`MAX_CLR_HEAP_BYTES_COPIED`]. Its tree is one node per argument, array
@@ -1269,7 +1269,10 @@ pub const MAX_CLR_SIG_BYTES: usize = 65_536;
 /// array's count is held to the bytes left before anything is reserved, and
 /// an array's elements are values under its one element type, never a copy
 /// of the type per element), so this ceiling bounds the tree's nodes and
-/// memory, judged on the blob's length before a byte is read. A longer blob
+/// memory, judged on the blob's length before a byte is read. No list is
+/// reserved from a count the file declares, so a value that fails holds no
+/// more than what it read (fix round 1: sixteen nested arrays each claiming
+/// every byte left held 32 MiB at the failure before). A longer blob
 /// is refused naming this constant (`PE0131`), and nothing is allocated.
 /// SRM has no such bound. A `Constant` blob has no ceiling of its own: its
 /// value is at most its bytes (`clr_metadata::attributes::decode_constant`).
@@ -1282,8 +1285,9 @@ pub const MAX_CLR_SIG_BYTES: usize = 65_536;
 ///   length;
 /// * the dearest value a blob at this ceiling can hold, an `object[]` of
 ///   boxed booleans (two bytes an element, each a boxed argument), holds
-///   3.0 MiB at the decode's peak (`tests/clr_metadata_memory.rs`, which
-///   holds it under a cap), 47 bytes a blob byte.
+///   3.0 MiB at the decode's peak, 48 bytes a blob byte; a hostile value
+///   that fails holds no more (`tests/clr_metadata_memory.rs` holds both
+///   under one cap).
 ///
 /// **Why 64 KiB and not closer to 2,282 bytes:** the margin (28 times) is
 /// for real attributes that carry data (a byte array, a long schema string),

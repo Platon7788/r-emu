@@ -43,8 +43,22 @@
 //!   so its answer is the file's, and it records each table that is not
 //!   sorted by its key in [`InteropTables::departures`]
 //!   ([`InteropDeparture::NotSorted`]) — visible, not accepted silently.
-//! * **Two rows for one key are refused** ([`ClrMetadataError::InteropKeyDuplicate`]);
-//!   SRM's binary search answers one of them.
+//! * **Two rows for one key withhold that key** ([`InteropDeparture::DuplicateKey`]):
+//!   the lookup answers nothing for it, since nothing says which row the
+//!   runtime reads, and every other row is kept. SRM's binary search
+//!   answers one of the rows; the host oracle's hostile-image leg measures
+//!   which, and pins the difference by name.
+//! * **A `ClassSize` or `Offset` above `i32::MAX` withholds that row**
+//!   ([`InteropDeparture::ValueOutOfRange`]): SRM refuses that one lookup
+//!   ("invalid type size", "invalid field offset"), and so does this
+//!   reader, which keeps the row's four bytes as written and every other
+//!   row. The host oracle's hostile-image leg compares both with SRM.
+//!
+//! Each withheld entry is named: [`InteropTables::withheld`] says why a
+//! key answers nothing, and [`InteropTables::diagnostics`] carries one
+//! `PE0133` entry per table with withheld keys (the count and the first).
+//! One invalid entry never costs the file its other rows — the project's
+//! standing rule (fix round 1, review M2).
 //!
 //! Where SRM is looser than ECMA-335 and this reader agrees with it, the
 //! place is recorded in [`InteropTables::departures`] too: a `Constant`
@@ -68,8 +82,9 @@
 use core::fmt;
 
 use super::{
-    ClrMetadataError, Coded, ManagedParam, ManagedType, Reader, Result, Token, open_root, table,
+    Coded, ManagedParam, ManagedType, Reader, Result, Token, open_root, table, table_name,
 };
+use crate::diagnostics::{self, Diagnostics, Refusal};
 use crate::limits::MAX_CLR_TOTAL_ROWS;
 use crate::pe_clr::read_clr_header_typed;
 use crate::pe_file::FileView;
@@ -270,7 +285,8 @@ pub struct ClassLayoutRow {
     /// ECMA-335; any other value is kept and recorded
     /// ([`InteropDeparture::PackingSize`]).
     pub packing_size: u16,
-    /// `ClassSize`, at most `i32::MAX` (above it the read is refused).
+    /// `ClassSize`, as written. Above `i32::MAX` the row is withheld from
+    /// [`InteropTables::layout_of`] ([`InteropDeparture::ValueOutOfRange`]).
     pub class_size: u32,
     /// `Parent`: the `TypeDef` it lays out.
     pub parent: Token,
@@ -282,8 +298,9 @@ pub struct ClassLayoutRow {
 pub struct FieldLayoutRow {
     /// Its token (`0x10……`).
     pub token: Token,
-    /// `Offset`, in bytes from the start of the instance, at most
-    /// `i32::MAX` (above it the read is refused).
+    /// `Offset`, in bytes from the start of the instance, as written. Above
+    /// `i32::MAX` the row is withheld from [`InteropTables::offset_of`]
+    /// ([`InteropDeparture::ValueOutOfRange`]).
     pub offset: u32,
     /// `Field`: the `Field` it places.
     pub field: Token,
@@ -335,6 +352,41 @@ pub enum InteropDeparture {
         /// The value.
         value: u16,
     },
+    /// Two or more rows of an interop table name one key, where ECMA-335
+    /// allows one (II.22.8 `ClassLayout.Parent`, II.22.9 `Constant.Parent`,
+    /// II.22.16 `FieldLayout.Field`, II.22.22 `ImplMap.MemberForwarded`):
+    /// the key is **withheld**, since nothing says which row the runtime
+    /// reads. The rows stay in their table's list.
+    DuplicateKey {
+        /// The table.
+        table: u8,
+        /// The key.
+        key: Token,
+        /// How many rows name it.
+        rows: u32,
+    },
+    /// A `ClassLayout.ClassSize` or `FieldLayout.Offset` above `i32::MAX`,
+    /// which the runtime and SRM refuse ("invalid type size", "invalid
+    /// field offset"): the row is **withheld** from its lookup, and its
+    /// value kept as written, here and in the row.
+    ValueOutOfRange {
+        /// The row.
+        row: Token,
+        /// `ClassSize` or `Offset`.
+        column: &'static str,
+        /// The value.
+        value: u32,
+    },
+}
+
+impl InteropDeparture {
+    /// Whether this departure withholds an entry from a lookup.
+    pub const fn withholds(&self) -> bool {
+        matches!(
+            self,
+            InteropDeparture::DuplicateKey { .. } | InteropDeparture::ValueOutOfRange { .. }
+        )
+    }
 }
 
 impl fmt::Display for InteropDeparture {
@@ -351,6 +403,15 @@ impl fmt::Display for InteropDeparture {
             InteropDeparture::PackingSize { row, value } => write!(
                 f,
                 "ClassLayout row {row}'s PackingSize is {value}, not 0 or a power of two up to 128"
+            ),
+            InteropDeparture::DuplicateKey { table, key, rows } => write!(
+                f,
+                "{rows} {} (0x{table:02X}) rows name {key}, where ECMA-335 allows one; the key is withheld, since nothing says which row the runtime reads",
+                table_name(*table)
+            ),
+            InteropDeparture::ValueOutOfRange { row, column, value } => write!(
+                f,
+                "row {row}'s {column} is 0x{value:X}, above i32::MAX, which the runtime and System.Reflection.Metadata refuse; the row is withheld"
             ),
         }
     }
@@ -379,7 +440,7 @@ impl ClrReadLimits {
     }
 
     /// A total-rows budget of the caller's own: the metadata is refused
-    /// ([`ClrMetadataError::RowsBudget`]) when its tables declare more.
+    /// ([`super::ClrMetadataError::RowsBudget`]) when its tables declare more.
     pub const fn with_total_rows(mut self, rows: u64) -> ClrReadLimits {
         self.total_rows = rows;
         self
@@ -408,6 +469,11 @@ pub struct InteropTables {
     pub constants: Vec<ConstantRow>,
     /// Where the tables depart from ECMA-335, in the order found.
     pub departures: Vec<InteropDeparture>,
+    /// One `PE0133` entry per table with withheld keys: how many, and the
+    /// first; empty when nothing is withheld.
+    pub diagnostics: Diagnostics,
+    /// `((table, key), index into departures)`, sorted: the withheld keys.
+    withheld: Vec<((u8, Token), u32)>,
     /// `(key, index)`, sorted by key, one per table above but `ModuleRef`.
     by_member: Vec<(Token, u32)>,
     by_type: Vec<(Token, u32)>,
@@ -423,6 +489,17 @@ fn find(index: &[(Token, u32)], key: Token) -> Option<usize> {
 }
 
 impl InteropTables {
+    /// Why `key` answers nothing in `table`'s lookup (`IMPL_MAP`,
+    /// `CLASS_LAYOUT`, `FIELD_LAYOUT` or `CONSTANT`), when it is withheld:
+    /// the departure that withheld it.
+    pub fn withheld(&self, table: u8, key: Token) -> Option<&InteropDeparture> {
+        let at = self.withheld.partition_point(|&(k, _)| k < (table, key));
+        self.withheld
+            .get(at)
+            .filter(|&&(k, _)| k == (table, key))
+            .map(|&(_, d)| &self.departures[d as usize])
+    }
+
     /// The `ImplMap` row of `method` (a `MethodDef` token), if it has one.
     pub fn import_of(&self, method: Token) -> Option<&ImplMapRow> {
         find(&self.by_member, method).map(|at| &self.impl_maps[at])
@@ -529,32 +606,69 @@ pub fn read_clr_interop(root: &[u8], limits: &ClrReadLimits) -> Result<InteropTa
     reader.interop()
 }
 
-/// The index of `keys` (`(key, raw cell)` per row, in table order): sorted
-/// by key, a duplicate refused, and whether the raw cells ascend.
+/// The index of `keys` (`(key, raw cell, usable)` per row, in table
+/// order): sorted by key; a key two rows name withheld and recorded, a row
+/// already withheld (`usable` false) left out, and whether the raw cells
+/// ascend.
 fn index(
     table: u8,
-    keys: Vec<(Token, u32)>,
+    keys: Vec<(Token, u32, bool)>,
     departures: &mut Vec<InteropDeparture>,
-) -> Result<Vec<(Token, u32)>> {
+    withheld: &mut Vec<((u8, Token), u32)>,
+) -> Vec<(Token, u32)> {
     if keys.windows(2).any(|w| w[1].1 <= w[0].1) {
         departures.push(InteropDeparture::NotSorted { table });
     }
-    let mut index: Vec<(Token, u32)> = keys
+    let mut all: Vec<(Token, u32)> = keys
         .iter()
         .enumerate()
-        .map(|(at, &(key, _))| (key, at as u32))
+        .map(|(at, &(key, _, _))| (key, at as u32))
         .collect();
-    index.sort_unstable();
-    if let Some(w) = index.windows(2).find(|w| w[0].0 == w[1].0) {
-        return Err(ClrMetadataError::InteropKeyDuplicate { table, key: w[0].0 });
+    all.sort_unstable();
+    let mut index = Vec::with_capacity(all.len());
+    for run in all.chunk_by(|a, b| a.0 == b.0) {
+        let key = run[0].0;
+        if run.len() > 1 {
+            withheld.push(((table, key), departures.len() as u32));
+            departures.push(InteropDeparture::DuplicateKey {
+                table,
+                key,
+                rows: run.len() as u32,
+            });
+        } else if keys[run[0].1 as usize].2 {
+            index.push(run[0]);
+        }
     }
-    Ok(index)
+    index
+}
+
+/// One `PE0133` entry per table with withheld keys.
+fn withheld_diagnostics(
+    departures: &[InteropDeparture],
+    withheld: &[((u8, Token), u32)],
+) -> Diagnostics {
+    let mut out = Diagnostics::new();
+    for run in withheld.chunk_by(|a, b| a.0.0 == b.0.0) {
+        let table = run[0].0.0;
+        out.push(Refusal::degraded(
+            "directory 14 (COM_DESCRIPTOR) metadata",
+            format!(
+                "{} (0x{table:02X}) entries withheld from their lookup: {} (the first: {}); every other row is read",
+                table_name(table),
+                run.len(),
+                departures[run[0].1 as usize]
+            ),
+            diagnostics::CLR_INTEROP_ENTRY_WITHHELD,
+        ));
+    }
+    out
 }
 
 impl Reader<'_> {
     fn interop(&mut self) -> Result<InteropTables> {
         use table as t;
         let mut departures = Vec::new();
+        let mut withheld = Vec::new();
 
         let mut module_refs = Vec::with_capacity(self.tables.rows(t::MODULE_REF) as usize);
         for rid in 1..=self.tables.rows(t::MODULE_REF) {
@@ -571,7 +685,7 @@ impl Reader<'_> {
             let member = self
                 .tables
                 .coded(t::IMPL_MAP, rid, 1, Coded::MemberForwarded)?;
-            keys.push((member, self.tables.cell(t::IMPL_MAP, rid, 1)?));
+            keys.push((member, self.tables.cell(t::IMPL_MAP, rid, 1)?, true));
             let module = self.tables.cell(t::IMPL_MAP, rid, 3)?;
             impl_maps.push(ImplMapRow {
                 token: Token::new(t::IMPL_MAP, rid),
@@ -581,7 +695,7 @@ impl Reader<'_> {
                 module: Token::new(t::MODULE_REF, module),
             });
         }
-        let by_member = index(t::IMPL_MAP, keys, &mut departures)?;
+        let by_member = index(t::IMPL_MAP, keys, &mut departures, &mut withheld);
 
         let rows = self.tables.rows(t::CLASS_LAYOUT);
         let mut class_layouts = Vec::with_capacity(rows as usize);
@@ -590,13 +704,6 @@ impl Reader<'_> {
             let token = Token::new(t::CLASS_LAYOUT, rid);
             let packing_size = self.tables.cell(t::CLASS_LAYOUT, rid, 0)? as u16;
             let class_size = self.tables.cell(t::CLASS_LAYOUT, rid, 1)?;
-            if class_size > i32::MAX as u32 {
-                return Err(ClrMetadataError::LayoutValueOutOfRange {
-                    row: token,
-                    column: "ClassSize",
-                    value: class_size,
-                });
-            }
             if packing_size > 128 || (packing_size != 0 && !packing_size.is_power_of_two()) {
                 departures.push(InteropDeparture::PackingSize {
                     row: token,
@@ -605,7 +712,16 @@ impl Reader<'_> {
             }
             let parent_row = self.tables.cell(t::CLASS_LAYOUT, rid, 2)?;
             let parent = Token::new(t::TYPE_DEF, parent_row);
-            keys.push((parent, parent_row));
+            let usable = class_size <= i32::MAX as u32;
+            if !usable {
+                withheld.push(((t::CLASS_LAYOUT, parent), departures.len() as u32));
+                departures.push(InteropDeparture::ValueOutOfRange {
+                    row: token,
+                    column: "ClassSize",
+                    value: class_size,
+                });
+            }
+            keys.push((parent, parent_row, usable));
             class_layouts.push(ClassLayoutRow {
                 token,
                 packing_size,
@@ -613,7 +729,7 @@ impl Reader<'_> {
                 parent,
             });
         }
-        let by_type = index(t::CLASS_LAYOUT, keys, &mut departures)?;
+        let by_type = index(t::CLASS_LAYOUT, keys, &mut departures, &mut withheld);
 
         let rows = self.tables.rows(t::FIELD_LAYOUT);
         let mut field_layouts = Vec::with_capacity(rows as usize);
@@ -621,23 +737,25 @@ impl Reader<'_> {
         for rid in 1..=rows {
             let token = Token::new(t::FIELD_LAYOUT, rid);
             let offset = self.tables.cell(t::FIELD_LAYOUT, rid, 0)?;
-            if offset > i32::MAX as u32 {
-                return Err(ClrMetadataError::LayoutValueOutOfRange {
+            let field_row = self.tables.cell(t::FIELD_LAYOUT, rid, 1)?;
+            let field = Token::new(t::FIELD, field_row);
+            let usable = offset <= i32::MAX as u32;
+            if !usable {
+                withheld.push(((t::FIELD_LAYOUT, field), departures.len() as u32));
+                departures.push(InteropDeparture::ValueOutOfRange {
                     row: token,
                     column: "Offset",
                     value: offset,
                 });
             }
-            let field_row = self.tables.cell(t::FIELD_LAYOUT, rid, 1)?;
-            let field = Token::new(t::FIELD, field_row);
-            keys.push((field, field_row));
+            keys.push((field, field_row, usable));
             field_layouts.push(FieldLayoutRow {
                 token,
                 offset,
                 field,
             });
         }
-        let by_field = index(t::FIELD_LAYOUT, keys, &mut departures)?;
+        let by_field = index(t::FIELD_LAYOUT, keys, &mut departures, &mut withheld);
 
         let rows = self.tables.rows(t::CONSTANT);
         let mut constants = Vec::with_capacity(rows as usize);
@@ -653,7 +771,7 @@ impl Reader<'_> {
                 });
             }
             let parent = self.tables.coded(t::CONSTANT, rid, 1, Coded::HasConstant)?;
-            keys.push((parent, self.tables.cell(t::CONSTANT, rid, 1)?));
+            keys.push((parent, self.tables.cell(t::CONSTANT, rid, 1)?, true));
             constants.push(ConstantRow {
                 token,
                 type_code: type_and_pad as u8,
@@ -662,7 +780,11 @@ impl Reader<'_> {
                 value: self.blob(t::CONSTANT, rid, 2)?,
             });
         }
-        let by_parent = index(t::CONSTANT, keys, &mut departures)?;
+        let by_parent = index(t::CONSTANT, keys, &mut departures, &mut withheld);
+        // Stable: a key withheld twice (a value out of range, and named by
+        // two rows) answers with the first reason found.
+        withheld.sort_by_key(|&(key, _)| key);
+        let diagnostics = withheld_diagnostics(&departures, &withheld);
 
         Ok(InteropTables {
             module_refs,
@@ -671,6 +793,8 @@ impl Reader<'_> {
             field_layouts,
             constants,
             departures,
+            diagnostics,
+            withheld,
             by_member,
             by_type,
             by_field,
@@ -727,15 +851,16 @@ mod tests {
     }
 
     #[test]
-    fn a_duplicate_key_is_refused_and_an_unsorted_table_recorded() {
+    fn a_duplicate_key_is_withheld_and_an_unsorted_table_recorded() {
         let key = |rid| Token::new(table::TYPE_DEF, rid);
         let mut departures = Vec::new();
+        let mut withheld = Vec::new();
         let index_of = index(
             table::CLASS_LAYOUT,
-            vec![(key(3), 3), (key(1), 1)],
+            vec![(key(3), 3, true), (key(1), 1, true)],
             &mut departures,
-        )
-        .expect("no duplicate");
+            &mut withheld,
+        );
         assert_eq!(index_of, vec![(key(1), 1), (key(3), 0)]);
         assert_eq!(
             departures,
@@ -743,18 +868,30 @@ mod tests {
                 table: table::CLASS_LAYOUT
             }]
         );
-        let error = index(
+        assert!(withheld.is_empty());
+        let mut departures = Vec::new();
+        let index_of = index(
             table::CLASS_LAYOUT,
-            vec![(key(1), 1), (key(1), 1)],
-            &mut Vec::new(),
-        )
-        .expect_err("a duplicate");
+            vec![
+                (key(1), 1, true),
+                (key(1), 1, true),
+                (key(2), 2, true),
+                (key(4), 4, false),
+            ],
+            &mut departures,
+            &mut withheld,
+        );
+        // Key 1 withheld (named), key 2 kept, key 4 left out (withheld by
+        // its caller before).
+        assert_eq!(index_of, vec![(key(2), 2)]);
         assert_eq!(
-            error,
-            ClrMetadataError::InteropKeyDuplicate {
+            departures[1],
+            InteropDeparture::DuplicateKey {
                 table: table::CLASS_LAYOUT,
-                key: key(1)
+                key: key(1),
+                rows: 2
             }
         );
+        assert_eq!(withheld, vec![((table::CLASS_LAYOUT, key(1)), 1)]);
     }
 }

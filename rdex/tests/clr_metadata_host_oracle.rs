@@ -2535,7 +2535,8 @@ use rdex::clr_metadata::attributes::{
     DecodedValue, EnumName, LocalTypes, NamedArgKind,
 };
 use rdex::clr_metadata::interop::{
-    self, CharSet, ClrReadLimits, InteropTables, LayoutKind, MappingSwitch, PInvokeCallConv,
+    self, CharSet, ClrReadLimits, InteropDeparture, InteropTables, LayoutKind, MappingSwitch,
+    PInvokeCallConv,
 };
 use rdex::clr_metadata::table;
 
@@ -2812,6 +2813,9 @@ struct InteropStats {
     /// Per file name: rdex's `ImplMap`, `ClassLayout`, `FieldLayout` and
     /// `Constant` rows.
     rows: BTreeMap<String, [u64; 4]>,
+    /// Per (file name, attribute type name): the distinct parents the
+    /// attribute stands on (review M4: instances against fields).
+    parents: BTreeMap<(String, String), std::collections::BTreeSet<Token>>,
 }
 
 /// The attribute type a constructor belongs to, by its simple name.
@@ -2859,6 +2863,24 @@ fn rdex_interop_lines(bytes: &[u8], enums: &Enums, stats: &mut InteropStats, pat
         Ok(None) => return Answer::Native,
         Err(error) => return Answer::Refused(format!("{} {error}", error.code())),
     };
+    Answer::Lines(interop_lines(&image, &specs, &tables, enums, stats, path))
+}
+
+/// The `--interop` lines of one read image: rdex's answer in `srm_dump.cs`'s
+/// text. A withheld entry (`InteropTables::withheld`) is printed as SRM
+/// answers the same lookup where the two agree — a `ClassSize` past
+/// `i32::MAX` as `refused` (`GetLayout` throws), an `Offset` past it as `-1`
+/// (`GetOffset` answers "no offset", measured by the hostile-image leg) —
+/// and a key two rows name as `withheld`, where SRM's binary search answers
+/// one of the rows: the hostile-image leg pins each such line by name.
+fn interop_lines(
+    image: &ManagedImage,
+    specs: &[rdex::clr_metadata::ManagedTypeSpec],
+    tables: &InteropTables,
+    enums: &Enums,
+    stats: &mut InteropStats,
+    path: &str,
+) -> Vec<String> {
     let file = Path::new(path)
         .file_name()
         .map_or(path.to_string(), |n| n.to_string_lossy().into_owned());
@@ -2880,27 +2902,46 @@ fn rdex_interop_lines(bytes: &[u8], enums: &Enums, stats: &mut InteropStats, pat
             esc(&m.name)
         ));
     }
+    let default_of = |parent: Token| match tables.withheld(table::CONSTANT, parent) {
+        Some(_) => "withheld".to_string(),
+        None => tok(tables.constant_of(parent).map(|c| c.token)),
+    };
     for ty in &image.types {
-        let (pack, size) = tables
-            .layout_of(ty.token)
-            .map_or((0, 0), |l| (l.packing_size, l.class_size));
+        let layout = match tables.withheld(table::CLASS_LAYOUT, ty.token) {
+            Some(InteropDeparture::ValueOutOfRange { .. }) => "refused".to_string(),
+            Some(_) => "withheld".to_string(),
+            None => {
+                let (pack, size) = tables
+                    .layout_of(ty.token)
+                    .map_or((0, 0), |l| (l.packing_size, l.class_size));
+                format!("{pack}\t{size}")
+            }
+        };
         lines.push(format!(
-            "layout\t{}\t{pack}\t{size}\t{}",
+            "layout\t{}\t{layout}\t{}",
             tok(Some(ty.token)),
             layout_number(ty.layout_kind())
         ));
         for f in &ty.fields {
-            let offset = tables
-                .offset_of(f.token)
-                .map_or(-1i64, |l| i64::from(l.offset));
+            let offset = match tables.withheld(table::FIELD_LAYOUT, f.token) {
+                Some(InteropDeparture::ValueOutOfRange { .. }) => "-1".to_string(),
+                Some(_) => "withheld".to_string(),
+                None => tables
+                    .offset_of(f.token)
+                    .map_or(-1i64, |l| i64::from(l.offset))
+                    .to_string(),
+            };
             lines.push(format!("offset\t{}\t{offset}", tok(Some(f.token))));
             lines.push(format!(
                 "fdefault\t{}\t{}",
                 tok(Some(f.token)),
-                tok(tables.constant_of(f.token).map(|c| c.token))
+                default_of(f.token)
             ));
         }
         for m in &ty.methods {
+            if tables.withheld(table::IMPL_MAP, m.token).is_some() {
+                lines.push(format!("import\t{}\twithheld", tok(Some(m.token))));
+            }
             if let Some(row) = tables.import_of(m.token)
                 && !(row.flags == 0 && row.import_name.is_empty() && row.module.is_nil())
             {
@@ -2930,9 +2971,10 @@ fn rdex_interop_lines(bytes: &[u8], enums: &Enums, stats: &mut InteropStats, pat
             }
             for p in &m.params {
                 lines.push(format!(
-                    "pflags\t{}\t{}\tin={},out={},opt={},def={},fm={}",
+                    "pflags\t{}\t{}\t{:04X}\tin={},out={},opt={},def={},fm={}",
                     tok(Some(p.token)),
                     p.sequence,
+                    p.flags,
                     bit(p.is_in()),
                     bit(p.is_out()),
                     bit(p.is_optional()),
@@ -2942,7 +2984,7 @@ fn rdex_interop_lines(bytes: &[u8], enums: &Enums, stats: &mut InteropStats, pat
                 lines.push(format!(
                     "pdefault\t{}\t{}",
                     tok(Some(p.token)),
-                    tok(tables.constant_of(p.token).map(|c| c.token))
+                    default_of(p.token)
                 ));
             }
         }
@@ -2963,23 +3005,25 @@ fn rdex_interop_lines(bytes: &[u8], enums: &Enums, stats: &mut InteropStats, pat
             constant_text(&decoded)
         ));
     }
-    let context = AttributeContext::new(&image, &specs);
+    let context = AttributeContext::new(image, specs);
     let mut owners = vec![0usize; image.methods().count()];
     for (index, ty) in image.types.iter().enumerate() {
         for m in &ty.methods {
             owners[m.token.rid() as usize - 1] = index;
         }
     }
-    let mut types = PopulationTypes {
-        image: &image,
-        enums,
-    };
+    let mut types = PopulationTypes { image, enums };
     for a in &image.custom_attributes {
         if a.value.len() > stats.longest_attribute.0 {
             stats.longest_attribute = (a.value.len(), path.to_string());
         }
         let decoded = context.decode(a, &mut types);
-        let name = attribute_type_name(&image, &owners, a.constructor);
+        let name = attribute_type_name(image, &owners, a.constructor);
+        stats
+            .parents
+            .entry((file.clone(), name.clone()))
+            .or_default()
+            .insert(a.parent);
         let slot = stats.attributes.entry((file.clone(), name)).or_default();
         match &decoded {
             Ok(d) => {
@@ -3009,7 +3053,7 @@ fn rdex_interop_lines(bytes: &[u8], enums: &Enums, stats: &mut InteropStats, pat
             attribute_text(&decoded)
         ));
     }
-    Answer::Lines(lines)
+    lines
 }
 
 /// What an interop leg found.
@@ -3418,6 +3462,24 @@ fn every_interop_row_and_value_of_the_pinned_winmd_files_equals_the_hosts_reader
         attribute_tallies(&tally, "Windows.Win32.winmd"),
         attribute_tallies(&tally, "Windows.Wdk.winmd"),
     );
+    // Review M4: instances against the parents they stand on.
+    for file in ["Windows.Win32.winmd", "Windows.Wdk.winmd"] {
+        for name in ["NativeBitfieldAttribute", "SupportedArchitectureAttribute"] {
+            let (all, methods, types) = parents_of(&tally, file, name);
+            eprintln!(
+                "  {file} {name}: {} instances on {all} distinct parents ({methods} methods, {types} types, {} others)",
+                attributes_decoded(&tally, file, name)[0],
+                all - methods - types
+            );
+        }
+    }
+    for (file, name, parents) in WINMD_PARENTS {
+        assert_eq!(
+            parents_of(&tally, file, name),
+            *parents,
+            "{name} on {file}: distinct parents, methods, types"
+        );
+    }
     assert_eq!(
         tally.disagreement_count, 0,
         "rdex's interop tables or values and SRM's disagree on a pinned winmd file; the lines are above"
@@ -3719,7 +3781,7 @@ fn hand_attr_cases() -> Vec<AttrCase> {
     // reads TypeRef row 0x1000001 as row 1, `System.Type` here (measured;
     // the witness below) — rdex refuses by name, the rule T1's decoder has.
     cases.push(AttrCase {
-        diverges_by: Some("TypeTokenRowOutOfRange"),
+        diverges_by: Some("TypeTokenRowOutOfRange(Signature)"),
         ..attr_case(
             "TypeRef row 0x1000001 (past 24 bits)",
             one(cat(&[&[0x12], &enc_token(1, 0x0100_0001)])),
@@ -3789,7 +3851,7 @@ fn hand_attr_cases() -> Vec<AttrCase> {
         value(&[boxed_nest(MAX_CLR_ATTR_DEPTH)], &[]),
     ));
     cases.push(AttrCase {
-        diverges_by: Some("DepthCeiling"),
+        diverges_by: Some("DepthCeiling(Value)"),
         ..attr_case(
             format!("boxing {} deep", MAX_CLR_ATTR_DEPTH + 1),
             object(),
@@ -4005,11 +4067,62 @@ fn hand_attr_cases() -> Vec<AttrCase> {
         filled(MAX_CLR_ATTR_BLOB_BYTES),
     ));
     cases.push(AttrCase {
-        diverges_by: Some("BlobCeiling"),
+        diverges_by: Some("BlobCeiling(Value)"),
         ..attr_case(
             "value blob one past MAX_CLR_ATTR_BLOB_BYTES",
             one(vec![0x1D, 0x05]),
             filled(MAX_CLR_ATTR_BLOB_BYTES + 1),
+        )
+    });
+    // The three stricter places a ceiling fires outside the value blob
+    // (fix round 1, review M7), each pinned: a constructor signature and a
+    // generic TypeSpec longer than MAX_CLR_SIG_BYTES (SRM reads what it
+    // needs and ignores the bytes after), and a type skipped in a generic
+    // context nested past MAX_CLR_SIG_DEPTH (SRM's `SkipType` recurses).
+    let junk = vec![0u8; rdex::limits::MAX_CLR_SIG_BYTES];
+    cases.push(AttrCase {
+        diverges_by: Some("BlobCeiling(Signature)"),
+        ..attr_case(
+            "constructor signature past MAX_CLR_SIG_BYTES",
+            cat(&[&ctor(&[]), &junk]),
+            value(&[], &[]),
+        )
+    });
+    cases.push(AttrCase {
+        spec: Some(cat(&[
+            &[0x15, 0x12],
+            &enc_token(1, ATTR_REF),
+            &[2, 0x08, 0x0E],
+            &junk,
+        ])),
+        diverges_by: Some("BlobCeiling(GenericContext)"),
+        ..attr_case(
+            "generic TypeSpec past MAX_CLR_SIG_BYTES",
+            one(vec![0x13, 0]),
+            value(&[vec![7, 0, 0, 0]], &[]),
+        )
+    });
+    let deep = |levels: usize| {
+        let mut spec = cat(&[&[0x15, 0x12], &enc_token(1, ATTR_REF), &[2]]);
+        spec.extend(std::iter::repeat_n(0x0F, levels));
+        spec.extend_from_slice(&[0x08, 0x08]);
+        spec
+    };
+    cases.push(AttrCase {
+        spec: Some(deep(MAX_CLR_SIG_DEPTH - 1)),
+        ..attr_case(
+            format!("VAR 1 after a type {MAX_CLR_SIG_DEPTH} levels deep"),
+            one(vec![0x13, 1]),
+            value(&[vec![9, 0, 0, 0]], &[]),
+        )
+    });
+    cases.push(AttrCase {
+        spec: Some(deep(MAX_CLR_SIG_DEPTH)),
+        diverges_by: Some("DepthCeiling(GenericContext)"),
+        ..attr_case(
+            format!("VAR 1 after a type {} levels deep", MAX_CLR_SIG_DEPTH + 1),
+            one(vec![0x13, 1]),
+            value(&[vec![9, 0, 0, 0]], &[]),
         )
     });
     // --- Generic attribute types: `Attr<int32, string>` and its kin.
@@ -4332,12 +4445,31 @@ fn generated_attr_cases(seed: u64, count: usize) -> Vec<AttrCase> {
 }
 
 /// The rule by which rdex is stricter than SRM on a value blob on purpose.
+/// Keyed by the rule **and the blob it fires in** (fix round 1, review
+/// M7), so each stricter behaviour is its own pinned case.
 fn stricter_value_rule(error: &AttrError) -> Option<&'static str> {
+    use rdex::clr_metadata::attributes::Blob as B;
     match error {
-        AttrError::DepthCeiling { .. } => Some("DepthCeiling"),
+        AttrError::DepthCeiling { blob: B::Value, .. } => Some("DepthCeiling(Value)"),
+        AttrError::DepthCeiling {
+            blob: B::GenericContext,
+            ..
+        } => Some("DepthCeiling(GenericContext)"),
         AttrError::ParamsCeiling { .. } => Some("ParamsCeiling"),
-        AttrError::BlobCeiling { .. } => Some("BlobCeiling"),
-        AttrError::TypeTokenRowOutOfRange { .. } => Some("TypeTokenRowOutOfRange"),
+        AttrError::BlobCeiling { blob: B::Value, .. } => Some("BlobCeiling(Value)"),
+        AttrError::BlobCeiling {
+            blob: B::Signature, ..
+        } => Some("BlobCeiling(Signature)"),
+        AttrError::BlobCeiling {
+            blob: B::GenericContext,
+            ..
+        } => Some("BlobCeiling(GenericContext)"),
+        AttrError::TypeTokenRowOutOfRange {
+            blob: B::Signature, ..
+        } => Some("TypeTokenRowOutOfRange(Signature)"),
+        AttrError::TypeTokenRowOutOfRange { .. } => Some("TypeTokenRowOutOfRange(elsewhere)"),
+        AttrError::DepthCeiling { .. } => Some("DepthCeiling(elsewhere)"),
+        AttrError::BlobCeiling { .. } => Some("BlobCeiling(elsewhere)"),
         _ => None,
     }
 }
@@ -4472,10 +4604,13 @@ fn attribute_values_at_every_boundary_decode_as_the_hosts_decoder_does() {
         "rdex's value decoder and SRM's answer a value differently; the values are above"
     );
     for rule in [
-        "DepthCeiling",
+        "DepthCeiling(Value)",
+        "DepthCeiling(GenericContext)",
         "ParamsCeiling",
-        "BlobCeiling",
-        "TypeTokenRowOutOfRange",
+        "BlobCeiling(Value)",
+        "BlobCeiling(Signature)",
+        "BlobCeiling(GenericContext)",
+        "TypeTokenRowOutOfRange(Signature)",
     ] {
         let shown = cases[..hand_count]
             .iter()
@@ -4552,7 +4687,7 @@ fn attribute_values_at_every_boundary_decode_as_the_hosts_decoder_does() {
     assert!(refused > 500, "{refused} refused");
 }
 
-use rdex::limits::{MAX_CLR_ATTR_BLOB_BYTES, MAX_CLR_ATTR_DEPTH};
+use rdex::limits::{MAX_CLR_ATTR_BLOB_BYTES, MAX_CLR_ATTR_DEPTH, MAX_CLR_SIG_DEPTH};
 
 /// The shipped leg's floors per line kind: the first run (2026-09-27)
 /// compared 267,486 `cattr`, 174,786 `constant`, 398,713 `fdefault` and
@@ -4665,6 +4800,32 @@ const WINMD_ATTRIBUTES: &[(&str, &str, [u64; 3])] = &[
     ),
 ];
 
+/// Per pinned file and attribute: its distinct parents, and how many of
+/// them are methods and types (first run of fix round 1, review M4).
+/// Measured: the Win32 file's 2,747 `NativeBitfield` attributes stand on
+/// 600 storage fields — several bit-fields to a field, as design §1 says —
+/// so "2,747 fields" in the design's §0 and §1 was a count of bit-fields;
+/// the WDK's 2,142 stand on 353. `SupportedArchitecture`'s 692 are the
+/// design's 153 methods and 539 types exactly.
+const WINMD_PARENTS: &[(&str, &str, (usize, usize, usize))] = &[
+    (
+        "Windows.Win32.winmd",
+        "NativeBitfieldAttribute",
+        (600, 0, 0),
+    ),
+    (
+        "Windows.Win32.winmd",
+        "SupportedArchitectureAttribute",
+        (692, 153, 539),
+    ),
+    ("Windows.Wdk.winmd", "NativeBitfieldAttribute", (353, 0, 0)),
+    (
+        "Windows.Wdk.winmd",
+        "SupportedArchitectureAttribute",
+        (0, 0, 0),
+    ),
+];
+
 /// Per pinned file: `ImplMap`, `ClassLayout`, `FieldLayout` and `Constant`
 /// rows, exact (first run, 2026-09-27). The Win32 file's first three are
 /// the design's probe figures (§6's T2 row: 18,345, 1,250, 4,523).
@@ -4677,3 +4838,127 @@ const WINMD_ROWS: &[(&str, [u64; 4])] = &[
 /// run, 2026-09-27): what becomes `Prototype.set_last_error` (design §1).
 const WINMD_LAST_ERROR: &[(&str, u64)] =
     &[("Windows.Win32.winmd", 3_302), ("Windows.Wdk.winmd", 0)];
+
+/// The distinct parents of `name` on `file`, and how many are methods and
+/// how many types.
+fn parents_of(tally: &InteropTally, file: &str, name: &str) -> (usize, usize, usize) {
+    tally
+        .stats
+        .parents
+        .get(&(file.to_string(), name.to_string()))
+        .map_or((0, 0, 0), |set| {
+            (
+                set.len(),
+                set.iter()
+                    .filter(|t| t.table() == table::METHOD_DEF)
+                    .count(),
+                set.iter().filter(|t| t.table() == table::TYPE_DEF).count(),
+            )
+        })
+}
+
+/// Interop rows ECMA-335 forbids, in one image SRM's own `MetadataBuilder`
+/// writes (`srm_dump.cs --interophostile`; fix round 1, review M2): a type
+/// named by two `ClassLayout` rows, a `ClassSize` past `i32::MAX`, a field
+/// named by two `FieldLayout` rows, an `Offset` past `i32::MAX`, a field
+/// named by two `Constant` rows and a method named by two `ImplMap` rows,
+/// each beside a sound row of its table.
+///
+/// rdex withholds each entry by name and reads the rest; SRM answers per
+/// lookup. Where both refuse or both answer "none" the lines are equal: the
+/// `ClassSize` (`GetLayout` throws; rdex prints `refused`) and the `Offset`
+/// (`GetOffset` answers -1, "no offset"; rdex prints `-1`). Where a key is
+/// named twice, SRM's binary search answers one of the rows and rdex
+/// `withheld`: each such line is a measured, named divergence, and the
+/// witnesses record which row SRM chose.
+#[test]
+fn interop_rows_ecma_forbids_are_withheld_by_name_where_srm_answers_per_lookup() {
+    let Some(helper) = helper_or_skip() else {
+        return;
+    };
+    let (out, image_path) = helper.dump_interop_hostile();
+    let text = std::fs::read_to_string(&out)
+        .unwrap_or_else(|error| panic!("reading {}: {error}", out.display()));
+    let root = std::fs::read(&image_path)
+        .unwrap_or_else(|error| panic!("reading {}: {error}", image_path.display()));
+    let _ = std::fs::remove_file(&out);
+    let _ = std::fs::remove_file(&image_path);
+    let srm: Vec<&str> = text.lines().filter(|l| !l.starts_with("srm\t")).collect();
+    let image = rdex::clr_metadata::read_clr_metadata(&root)
+        .unwrap_or_else(|error| panic!("rdex refuses the hostile image: {error}"));
+    let specs = rdex::clr_metadata::read_clr_type_specs(&root).expect("its TypeSpecs");
+    let tables = interop::read_clr_interop(&root, &ClrReadLimits::new())
+        .unwrap_or_else(|error| panic!("rdex refuses the hostile image's interop tables: {error}"));
+    let rdex = interop_lines(
+        &image,
+        &specs,
+        &tables,
+        &Enums::new(),
+        &mut InteropStats::default(),
+        "hostile.dll",
+    );
+    let key = |line: &str| -> String { line.split('\t').take(2).collect::<Vec<_>>().join("\t") };
+    let srm_by_key: BTreeMap<String, &str> = srm.iter().map(|l| (key(l), *l)).collect();
+    let mut equal = 0u64;
+    let mut named = Vec::new();
+    let mut disagreements = Vec::new();
+    for line in &rdex {
+        match srm_by_key.get(&key(line)) {
+            Some(srm_line) if *srm_line == line.as_str() => equal += 1,
+            Some(srm_line) if line.contains("\twithheld") => {
+                named.push(format!("{line}  <-  SRM: {srm_line}"));
+            }
+            other => disagreements.push(format!("rdex {line:?}, SRM {other:?}")),
+        }
+    }
+    for line in &srm {
+        if !rdex.iter().any(|r| key(r) == key(line)) {
+            disagreements.push(format!("SRM only: {line}"));
+        }
+    }
+    eprintln!(
+        "\ninterop rows ECMA-335 forbids (one MetadataBuilder image): {equal} lines equal; withheld by rdex where SRM answers one row, {}:\n    {}\n  rdex's diagnostics: {}\n  disagreements: {}\n    {}",
+        named.len(),
+        named.join("\n    "),
+        tables.diagnostics,
+        disagreements.len(),
+        disagreements.join("\n    ")
+    );
+    assert!(
+        disagreements.is_empty(),
+        "the hostile image's lines disagree; they are above"
+    );
+    // The divergences, each named: the key two rows name, rdex's
+    // `withheld`, and the row SRM's binary search chose (measured
+    // 2026-09-27, SRM 10.0: the second ClassLayout, Constant and ImplMap
+    // row, the first FieldLayout row — the choice is the search's, not the
+    // file's, which is why rdex answers none of them).
+    let mut expected = vec![
+        "layout\t02000002\twithheld\t1  <-  SRM: layout\t02000002\t0\t8\t1",
+        "offset\t04000002\twithheld  <-  SRM: offset\t04000002\t4",
+        "fdefault\t04000004\twithheld  <-  SRM: fdefault\t04000004\t0B000002",
+        "import\t06000001\twithheld  <-  SRM: import\t06000001\t0240\tSecond\t1A000001\thostile.dll\tes=0,cs=0,bf=0,tu=0,sle=1,cc=2",
+    ];
+    expected.sort_unstable();
+    named.sort_unstable();
+    assert_eq!(named, expected);
+    // Where both answer alike: the size past i32::MAX refused by both, the
+    // offset past it "none" to both, and every sound row equal.
+    for line in [
+        "layout\t02000003\trefused\t1",
+        "offset\t04000001\t-1",
+        "layout\t02000004\t4\t12\t1",
+        "offset\t04000003\t8",
+        "fdefault\t04000005\t0B000003",
+    ] {
+        assert!(rdex.iter().any(|l| l == line), "rdex printed no {line:?}");
+        assert!(srm.contains(&line), "SRM printed no {line:?}");
+    }
+    assert!(
+        rdex.iter()
+            .any(|l| l.starts_with("import\t06000002\t0100\tSound"))
+    );
+    // Named: one PE0133 entry per table with a withheld key.
+    assert_eq!(tables.diagnostics.len(), 4, "{}", tables.diagnostics);
+    assert!(tables.diagnostics.iter().all(|d| d.code == "PE0133"));
+}

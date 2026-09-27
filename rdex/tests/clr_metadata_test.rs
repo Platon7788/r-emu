@@ -2140,43 +2140,92 @@ fn an_interop_row_is_found_by_its_key_whatever_the_order_and_departures_are_name
     assert!(tables.module_ref(import.module).is_none());
 }
 
+/// One invalid entry costs its own lookup and nothing else (fix round 1,
+/// review M2): a key two rows name is withheld and named, a size or an
+/// offset past `i32::MAX` withholds its row and keeps its bytes, and every
+/// other row of the file is read.
 #[test]
-fn an_interop_key_named_twice_or_a_value_past_i32_is_refused_by_name() {
-    let root = interop_root(&[(
-        table::CLASS_LAYOUT,
-        vec![class_layout(0, 4, 1), class_layout(0, 8, 1)],
-    )]);
-    let error = read_clr_interop(&root, &ClrReadLimits::new()).expect_err("a duplicate");
+fn an_interop_key_named_twice_or_a_value_past_i32_is_withheld_and_the_rest_read() {
+    let field_layout =
+        |offset: u32, field: u16| [&offset.to_le_bytes()[..], &field.to_le_bytes()].concat();
+    let root = interop_root(&[
+        (
+            table::CLASS_LAYOUT,
+            vec![
+                class_layout(0, 4, 1),
+                class_layout(0, 8, 1),
+                class_layout(0, 0x8000_0000, 2),
+                class_layout(0, 0x7FFF_FFFF, 3),
+                class_layout(4, 12, 4),
+            ],
+        ),
+        (
+            table::FIELD_LAYOUT,
+            vec![field_layout(0x8000_0000, 1), field_layout(8, 2)],
+        ),
+    ]);
+    let tables = read_clr_interop(&root, &ClrReadLimits::new()).expect("the file is read");
+    let ty = |rid| Token::new(table::TYPE_DEF, rid);
+    let field = |rid| Token::new(table::FIELD, rid);
+    // TypeDef 1: named by two rows, withheld.
+    assert!(tables.layout_of(ty(1)).is_none());
     assert_eq!(
-        error,
-        ClrMetadataError::InteropKeyDuplicate {
+        tables.withheld(table::CLASS_LAYOUT, ty(1)),
+        Some(&InteropDeparture::DuplicateKey {
             table: table::CLASS_LAYOUT,
-            key: Token::new(table::TYPE_DEF, 1)
-        }
+            key: ty(1),
+            rows: 2
+        })
     );
-    assert_eq!(error.code(), "PE0100");
-    let root = interop_root(&[(table::CLASS_LAYOUT, vec![class_layout(0, 0x8000_0000, 1)])]);
+    // TypeDef 2: its size past i32::MAX, withheld; the row keeps its bytes.
+    assert!(tables.layout_of(ty(2)).is_none());
     assert_eq!(
-        read_clr_interop(&root, &ClrReadLimits::new()).expect_err("a size past i32"),
-        ClrMetadataError::LayoutValueOutOfRange {
-            row: Token::new(table::CLASS_LAYOUT, 1),
+        tables.withheld(table::CLASS_LAYOUT, ty(2)),
+        Some(&InteropDeparture::ValueOutOfRange {
+            row: Token::new(table::CLASS_LAYOUT, 3),
             column: "ClassSize",
             value: 0x8000_0000
-        }
+        })
     );
-    // A size of exactly i32::MAX is read: the interop fixture's `Huge`.
-    let root = interop_root(&[(table::CLASS_LAYOUT, vec![class_layout(0, 0x7FFF_FFFF, 1)])]);
-    assert!(read_clr_interop(&root, &ClrReadLimits::new()).is_ok());
-    let field_layout = |offset: u32| [&offset.to_le_bytes()[..], &1u16.to_le_bytes()].concat();
-    let root = interop_root(&[(table::FIELD_LAYOUT, vec![field_layout(0x8000_0000)])]);
+    assert_eq!(tables.class_layouts[2].class_size, 0x8000_0000);
+    // TypeDef 3 (exactly i32::MAX) and 4 are read.
     assert_eq!(
-        read_clr_interop(&root, &ClrReadLimits::new()).expect_err("an offset past i32"),
-        ClrMetadataError::LayoutValueOutOfRange {
-            row: Token::new(table::FIELD_LAYOUT, 1),
-            column: "Offset",
-            value: 0x8000_0000
-        }
+        tables.layout_of(ty(3)).map(|l| l.class_size),
+        Some(0x7FFF_FFFF)
     );
+    assert_eq!(tables.layout_of(ty(4)).map(|l| l.packing_size), Some(4));
+    assert!(tables.withheld(table::CLASS_LAYOUT, ty(3)).is_none());
+    // Field 1: its offset past i32::MAX, withheld; field 2 is read.
+    assert!(tables.offset_of(field(1)).is_none());
+    assert!(matches!(
+        tables.withheld(table::FIELD_LAYOUT, field(1)),
+        Some(InteropDeparture::ValueOutOfRange {
+            column: "Offset",
+            ..
+        })
+    ));
+    assert_eq!(tables.offset_of(field(2)).map(|l| l.offset), Some(8));
+    // The same key in another table is not withheld by this one.
+    assert!(tables.withheld(table::CONSTANT, field(1)).is_none());
+    // Named: one PE0133 entry per table with withheld keys.
+    let text = tables.diagnostics.to_string();
+    assert_eq!(tables.diagnostics.len(), 2, "{text}");
+    assert!(
+        tables.diagnostics.iter().all(|d| d.code == "PE0133"),
+        "{text}"
+    );
+    assert!(
+        text.contains("ClassLayout (0x0F) entries withheld from their lookup: 2"),
+        "{text}"
+    );
+    assert!(
+        text.contains("FieldLayout (0x10) entries withheld from their lookup: 1"),
+        "{text}"
+    );
+    // Nothing withheld, nothing named.
+    let root = interop_root(&[(table::CLASS_LAYOUT, vec![class_layout(0, 4, 1)])]);
+    let tables = read_clr_interop(&root, &ClrReadLimits::new()).expect("reads");
+    assert!(tables.diagnostics.is_empty());
 }
 
 /// The caller's rows budget: the rows it names are read, one row more is

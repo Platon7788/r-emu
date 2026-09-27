@@ -105,8 +105,8 @@
 //! | `PE0093` | `function-map-summary` | Note | what the function map found: functions with and without a measured extent, and why the second kind has none on this image (x86: no `.pdata`), names per source, data symbols, fragments joined (wave 6 task 11) |
 //! | `PE0094` | `function-map-fragment-unjoined` | Degraded | a `RUNTIME_FUNCTION` whose `UNW_FLAG_CHAININFO` chain or `RUNTIME_FUNCTION_INDIRECT` target could not be resolved (`chain_parent`'s refusal quoted): the function map lists it as a function of its own rather than guess its primary (wave 6 task 11) |
 //! | `PE0095` | `function-map-vtable-name-ambiguous` | Note | functions that sit in the vtables of classes none of which is a base of the others (a shared `_purecall`, an identical-code-folded body): not named after any one vtable; counted once per map (wave 6 task 11) |
-//! | `PE0100` | `clr-metadata-malformed` | Refused | [`ClrMetadataError`] — the metadata a managed image's CLR header points at is not what ECMA-335 II.24 lays out: no `BSJB` root, a stream outside the metadata, a row count whose tables overrun the table stream, a heap offset or coded-index tag no row can have, a member list that is not ascending, a `NestedClass` row naming a type that is not there, a coded index whose row does not fit a token's 24 bits — `clr_metadata::read_managed_image` names which, and nothing is returned (wave 6 task 12) |
-//! | `PE0101` | `clr-metadata-ceiling` | Refused | [`ClrMetadataError`] — a count the metadata declares above its `MAX_CLR_*` ceiling in [`crate::limits`]: streams, the version string, rows per table or in all, a name's length, the heap bytes one read copies, a nesting chain (or a cycle); the refusal names the constant and the number (wave 6 task 12) |
+//! | `PE0100` | `clr-metadata-malformed` | Refused | [`ClrMetadataError`] — the metadata a managed image's CLR header points at is not what ECMA-335 II.24 lays out: no `BSJB` root, a stream outside the metadata, a row count whose tables overrun the table stream, a heap offset or coded-index tag no row can have, a member list that is not ascending, a `NestedClass` row naming a type that is not there, a coded index whose row does not fit a token's 24 bits — `clr_metadata::read_managed_image` names which, and nothing is returned; `clr_metadata::interop::read_interop` refuses its header and coded indexes by the same variants (wave 6 task 12; task R9 slice T2) |
+//! | `PE0101` | `clr-metadata-ceiling` | Refused | [`ClrMetadataError`] — a count the metadata declares above its `MAX_CLR_*` ceiling in [`crate::limits`]: streams, the version string, rows per table or in all, a name's length, the heap bytes one read copies, a nesting chain (or a cycle); the refusal names the constant and the number (wave 6 task 12) — or, for `clr_metadata::interop::read_interop`, all tables' rows above the caller's own budget (`ClrMetadataError::RowsBudget`, `ClrReadLimits::with_total_rows`; task R9 slice T2) |
 //! | `PE0102` | `clr-metadata-unsupported` | Refused | [`ClrMetadataError`] — a **limitation of this reader**, not corruption: a table number ECMA-335 does not define for a type-system image (the Portable PDB tables), the edit-and-continue indirection tables (`FieldPtr`, `MethodPtr`, `ParamPtr`, `EventPtr`, `PropertyPtr`) with rows, a `#JTD` stream (every index four bytes wide); named, never read as if it were not there (wave 6 task 12) |
 //! | `PE0103` | `managed-function-map` | Note | `FunctionMap::of_file` read a managed image: its functions are the `MethodDef` rows — an IL method at its body's RVA with the header-and-code extent its method header states, a native (`MethodImplAttributes.Native`) method at its RVA with no extent — and a method with no RVA (abstract, P/Invoke, runtime-implemented) is in `FunctionMap::managed` only; the entry names the counts and that the native entry stub is not the program (wave 6 task 12) |
 //! | `PE0104` | `clr-name-not-utf8` | Note | a `#Strings` name that is not UTF-8 was read with each invalid sequence replaced by U+FFFD — what `System.Reflection.Metadata`'s `GetString` answers — and the entry counts them, so a name that is not the file's bytes is never passed off as one (wave 6 task 12) |
@@ -124,6 +124,7 @@
 //! | `PE0130` | `clr-value-malformed` | Refused | [`crate::clr_metadata::attributes::AttrError`] — one custom-attribute value blob (ECMA-335 II.23.3, read against its constructor's signature) or one `Constant` blob (II.22.9) is not what the grammar allows: no `0x0001` prolog, a constructor that is not a non-generic method returning `void`, a parameter or serialization type code no argument has, a type token that is nil or of no `TypeDef`/`TypeRef` table, an array of arrays, a string that is neither a length nor `0xFF`, a generic parameter the attribute type does not supply, a null-reference constant that is not four zero bytes, or the blob ends early; the decoder names the blob and the byte offset, and the refusal is that value's only (task R9 slice T2; allocated at merge) |
 //! | `PE0131` | `clr-value-ceiling` | Refused | [`crate::clr_metadata::attributes::AttrError`] — one value blob is longer than `MAX_CLR_ATTR_BLOB_BYTES` (refused before it is read), nests boxed values past `MAX_CLR_ATTR_DEPTH`, or its constructor declares more than `MAX_CLR_SIG_PARAMS` parameters or a signature longer than `MAX_CLR_SIG_BYTES`; that value's only (task R9 slice T2; allocated at merge) |
 //! | `PE0132` | `clr-value-type-unresolved` | Refused | [`crate::clr_metadata::attributes::AttrError::Unresolved`] — an attribute argument's type is not `System.Type`, and the caller's [`crate::clr_metadata::attributes::AttributeTypes`] did not resolve it to an enum (a `TypeRef` into a file the caller did not supply, a serialized name no enum has): the value's width is unknown, so the value is not read; that value's only (task R9 slice T2; allocated at merge) |
+//! | `PE0133` | `clr-interop-entry-withheld` | Degraded | [`crate::clr_metadata::interop::InteropTables::diagnostics`] — an interop entry withheld from its lookup, the rest of the file read: a key two or more rows of `ImplMap`, `ClassLayout`, `FieldLayout` or `Constant` name (ECMA-335 allows one, and nothing says which row the runtime reads), or a `ClassSize` or `Offset` above `i32::MAX` (which the runtime and SRM refuse); one entry per table, with the count and the first, each named in `InteropTables::departures` (task R9 slice T2 fix round 1; allocated at merge) |
 //!
 //! The table is in code order and the registry is asserted to be in the
 //! same order, so each task's range is appended rather than interleaved:
@@ -649,8 +650,9 @@ pub const FUNCTION_MAP_VTABLE_NAME_AMBIGUOUS: &str = "PE0095";
 // The .NET metadata block, `PE0100`..`PE0109`, reserved by the wave's controller
 // (task 11b holds `PE0110`..`PE0119`): wave 6 task 12 (managed images, the
 // .NET metadata tables) issued `PE0100`..`PE0105`, task R9 slice T1 (the
-// signature decoder) `PE0106`..`PE0107`, and `PE0108`..`PE0109` remain
-// free for the next .NET metadata slice.
+// signature decoder) `PE0106`..`PE0107`. `PE0108`..`PE0109` are unissued;
+// the controller holds them for work in flight elsewhere, and R9 slice T2's
+// four codes would not fit in two, so T2 took `PE0130`.. below.
 /// `PE0100`.
 pub const CLR_METADATA_MALFORMED: &str = "PE0100";
 /// `PE0101`.
@@ -689,15 +691,18 @@ pub const PDATA_BEGIN_IN_FILLER: &str = "PE0116";
 // Task R2 fix round 1, in the block PE0120..PE0129 it takes.
 /// `PE0120`.
 pub const IMPORT_DESCRIPTOR_UNNAMED: &str = "PE0120";
-// Task R9 slice T2 (custom-attribute and constant values), in a block of its
-// own: the .NET metadata block PE0100..PE0109 is spoken for. Allocated at
-// merge, renumbered then if taken.
+// Task R9 slice T2 (custom-attribute and constant values, the interop
+// tables), in a block of its own: four codes do not fit the two the .NET
+// block has unissued, which the controller holds for work in flight.
+// Allocated at merge, renumbered then if taken.
 /// `PE0130`.
 pub const CLR_VALUE_MALFORMED: &str = "PE0130";
 /// `PE0131`.
 pub const CLR_VALUE_CEILING: &str = "PE0131";
 /// `PE0132`.
 pub const CLR_VALUE_TYPE_UNRESOLVED: &str = "PE0132";
+/// `PE0133`.
+pub const CLR_INTEROP_ENTRY_WITHHELD: &str = "PE0133";
 
 /// The `PE0xxx` table, in code order — the module doc's table as data, so a
 /// test can hold the two to each other and a consumer can list what a code
@@ -1137,7 +1142,7 @@ pub const REGISTRY: &[CodeEntry] = &[
         name: "import-descriptor-unnamed",
         severities: &[Severity::Degraded],
     },
-    // Task R9 slice T2 (PE0130..PE0132, allocated at merge).
+    // Task R9 slice T2 (PE0130..PE0133, allocated at merge).
     CodeEntry {
         code: CLR_VALUE_MALFORMED,
         name: "clr-value-malformed",
@@ -1152,6 +1157,11 @@ pub const REGISTRY: &[CodeEntry] = &[
         code: CLR_VALUE_TYPE_UNRESOLVED,
         name: "clr-value-type-unresolved",
         severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: CLR_INTEROP_ENTRY_WITHHELD,
+        name: "clr-interop-entry-withheld",
+        severities: &[Severity::Degraded],
     },
 ];
 
@@ -1225,11 +1235,11 @@ mod tests {
             None,
             "task 12 issued PE0100..PE0105 and R9 slice T1 PE0106..PE0107, nothing past them"
         );
-        assert_eq!(known_code("PE0132"), Some("PE0132"));
+        assert_eq!(known_code("PE0133"), Some("PE0133"));
         assert_eq!(
-            known_code("PE0133"),
+            known_code("PE0134"),
             None,
-            "R9 slice T2 issued PE0130..PE0132, nothing past them"
+            "R9 slice T2 issued PE0130..PE0133, nothing past them"
         );
         assert_eq!(known_code("PE2001"), None, "reserved, not yet issued");
     }

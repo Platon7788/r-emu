@@ -53,8 +53,8 @@
 //   decoder, `FIELD` to the field decoder, anything else refused).
 //   Compiled with `-unsafe`: `BlobReader` over a byte array takes a pointer.
 //
-// Two more (task R9 slice T2, the interop tables and the values):
-// `--interop` and `--attrblobs`, described above `Main`.
+// Three more (task R9 slice T2, the interop tables and the values):
+// `--interop`, `--attrblobs` and `--interophostile`, described above `Main`.
 
 using System;
 using System.Collections.Immutable;
@@ -564,6 +564,22 @@ static class SrmDump
         }
     }
 
+    // A serialized type name's type part: the text before the first comma
+    // outside `[...]` (a generic's type arguments carry their own assembly
+    // names). rdex's `serialized_type_name` is the same rule.
+    static string TypePart(string name)
+    {
+        int depth = 0;
+        for (int i = 0; i < name.Length; i++)
+        {
+            char c = name[i];
+            if (c == '[') depth++;
+            else if (c == ']') depth--;
+            else if (c == ',' && depth == 0) return name.Substring(0, i);
+        }
+        return name;
+    }
+
     sealed class AttrTypes : ICustomAttributeTypeProvider<AttrType>
     {
         readonly MetadataReader md;
@@ -589,8 +605,7 @@ static class SrmDump
             string name = null;
             if (type.Name != null)
             {
-                int comma = type.Name.IndexOf(',');
-                name = comma < 0 ? type.Name : type.Name.Substring(0, comma);
+                name = TypePart(type.Name);
             }
             else if (type.Handle.Kind == HandleKind.TypeDefinition)
             {
@@ -776,7 +791,7 @@ static class SrmDump
                 {
                     var p = md.GetParameter(ph);
                     var pa = p.Attributes;
-                    w.WriteLine("pflags\t" + Tok(ph) + "\t" + p.SequenceNumber
+                    w.WriteLine("pflags\t" + Tok(ph) + "\t" + p.SequenceNumber + "\t" + ((int)pa).ToString("X4")
                         + "\tin=" + Bit((pa & ParameterAttributes.In) != 0)
                         + ",out=" + Bit((pa & ParameterAttributes.Out) != 0)
                         + ",opt=" + Bit((pa & ParameterAttributes.Optional) != 0)
@@ -882,6 +897,71 @@ static class SrmDump
         return 0;
     }
 
+    // srm_dump --interophostile <output file>
+    //   One metadata image built with SRM's own `MetadataBuilder` (task R9
+    //   slice T2 fix round 1, review M2), holding the interop rows ECMA-335
+    //   forbids and SRM reads anyway: a type named by two `ClassLayout` rows
+    //   (`Dup`, sizes 4 and 8), a `ClassSize` past `i32::MAX` (`Big`), a field
+    //   named by two `FieldLayout` rows (`F2`, offsets 4 and 12), an `Offset`
+    //   past `i32::MAX` (`F1`), a field named by two `Constant` rows (`F4`,
+    //   1 and 2), and a method named by two `ImplMap` rows (`M1`, entries
+    //   `First` and `Second`), each beside a row of its table that is sound.
+    //   The image is written to `<output file>.md` for rdex to read, and the
+    //   `--interop` lines of it to the output file.
+    static unsafe int DumpInteropHostile(string output)
+    {
+        var mb = new MetadataBuilder();
+        mb.AddModule(0, mb.GetOrAddString("hostile.dll"), mb.GetOrAddGuid(new Guid("5e1f3c4e-2b6a-4c1d-8e7f-0a1b2c3d4e60")), default(GuidHandle), default(GuidHandle));
+        mb.AddAssembly(mb.GetOrAddString("hostile"), new Version(1, 0, 0, 0), default(StringHandle), default(BlobHandle), default(AssemblyFlags), AssemblyHashAlgorithm.None);
+        var first = MetadataTokens.FieldDefinitionHandle(1);
+        var firstMethod = MetadataTokens.MethodDefinitionHandle(1);
+        mb.AddTypeDefinition(default(TypeAttributes), default(StringHandle), mb.GetOrAddString("<Module>"), default(EntityHandle), first, firstMethod);
+        var dup = mb.AddTypeDefinition(TypeAttributes.Public | TypeAttributes.SequentialLayout, mb.GetOrAddString("Hostile"), mb.GetOrAddString("Dup"), default(EntityHandle), first, firstMethod);
+        var big = mb.AddTypeDefinition(TypeAttributes.Public | TypeAttributes.SequentialLayout, mb.GetOrAddString("Hostile"), mb.GetOrAddString("Big"), default(EntityHandle), first, firstMethod);
+        var ok = mb.AddTypeDefinition(TypeAttributes.Public | TypeAttributes.SequentialLayout, mb.GetOrAddString("Hostile"), mb.GetOrAddString("Ok"), default(EntityHandle), first, firstMethod);
+        mb.AddTypeDefinition(TypeAttributes.Public | TypeAttributes.ExplicitLayout, mb.GetOrAddString("Hostile"), mb.GetOrAddString("Holder"), default(EntityHandle), first, firstMethod);
+        var int32 = mb.GetOrAddBlob(new byte[] { 0x06, 0x08 });
+        var fields = new FieldDefinitionHandle[6];
+        for (int i = 1; i <= 5; i++)
+        {
+            fields[i] = mb.AddFieldDefinition(FieldAttributes.Public | (i >= 4 ? FieldAttributes.Static | FieldAttributes.Literal | FieldAttributes.HasDefault : (FieldAttributes)0), mb.GetOrAddString("F" + i), int32);
+        }
+        var voidSig = mb.GetOrAddBlob(new byte[] { 0x00, 0x00, 0x01 });
+        var m1 = mb.AddMethodDefinition(MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.PinvokeImpl, MethodImplAttributes.PreserveSig, mb.GetOrAddString("M1"), voidSig, -1, MetadataTokens.ParameterHandle(1));
+        var m2 = mb.AddMethodDefinition(MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.PinvokeImpl, MethodImplAttributes.PreserveSig, mb.GetOrAddString("M2"), voidSig, -1, MetadataTokens.ParameterHandle(1));
+        var module = mb.AddModuleReference(mb.GetOrAddString("hostile.dll"));
+        mb.AddTypeLayout(dup, 0, 4);
+        mb.AddTypeLayout(dup, 0, 8);
+        mb.AddTypeLayout(big, 0, 0x80000000u);
+        mb.AddTypeLayout(ok, 4, 12);
+        mb.AddFieldLayout(fields[1], unchecked((int)0x80000000u));
+        mb.AddFieldLayout(fields[2], 4);
+        mb.AddFieldLayout(fields[2], 12);
+        mb.AddFieldLayout(fields[3], 8);
+        mb.AddConstant(fields[4], 1);
+        mb.AddConstant(fields[4], 2);
+        mb.AddConstant(fields[5], 3);
+        mb.AddMethodImport(m1, MethodImportAttributes.CallingConventionWinApi, mb.GetOrAddString("First"), module);
+        mb.AddMethodImport(m1, MethodImportAttributes.CallingConventionCDecl | MethodImportAttributes.SetLastError, mb.GetOrAddString("Second"), module);
+        mb.AddMethodImport(m2, MethodImportAttributes.CallingConventionWinApi, mb.GetOrAddString("Sound"), module);
+        var built = new BlobBuilder();
+        // Validation off: it is the duplicates it would refuse.
+        new MetadataRootBuilder(mb, null, true).Serialize(built, 0, 0);
+        byte[] image = built.ToArray();
+        File.WriteAllBytes(output + ".md", image);
+        using (var w = new StreamWriter(output, false, new UTF8Encoding(false)))
+        {
+            w.NewLine = "\n";
+            w.WriteLine("srm\t" + typeof(MetadataReader).Assembly.GetName().Version);
+            fixed (byte* p = image)
+            {
+                var md = new MetadataReader(p, image.Length);
+                DumpInteropOf(w, md, new System.Collections.Generic.Dictionary<string, PrimitiveTypeCode?>());
+            }
+        }
+        return 0;
+    }
+
     static int Main(string[] args)
     {
         if (args.Length >= 3 && args[0] == "--blobs")
@@ -891,6 +971,10 @@ static class SrmDump
         if (args.Length >= 3 && args[0] == "--attrblobs")
         {
             return DumpAttrBlobs(args[1], args[2]);
+        }
+        if (args.Length >= 2 && args[0] == "--interophostile")
+        {
+            return DumpInteropHostile(args[1]);
         }
         bool signatures = args.Length >= 1 && args[0] == "--signatures";
         bool interop = args.Length >= 1 && args[0] == "--interop";
