@@ -88,6 +88,8 @@ pub mod pe_cxx_eh;
 // (one hunk, after task 4's, for the same reason).
 pub mod apiset;
 pub mod pe_imports_rebuild;
+// Task FUZZ: a length a file declares, read a page at a time.
+mod read_in_pieces;
 // Wave 6 task 6: type recovery (RTTI and class hierarchies for MSVC, Itanium
 // and Rust).
 pub mod rtti;

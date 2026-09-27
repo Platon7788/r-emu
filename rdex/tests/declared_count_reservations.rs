@@ -146,3 +146,125 @@ fn an_iat_reserves_no_more_than_the_memory_gives() {
         usage.peak
     );
 }
+
+/// The headers of `file` mapped at `BASE` in one page, with `extra`
+/// written at `BASE + at`: a module whose memory holds its first page and
+/// nothing of the tables its directories declare past it.
+fn headers_only(file: &[u8], extra: &[(u32, &[u8])]) -> OwnedMemory {
+    let mut memory = OwnedMemory::new();
+    memory
+        .map(BASE, 0x1000, Permission::READ | Permission::WRITE)
+        .expect("map the headers");
+    memory
+        .write(BASE, &file[..0x400])
+        .expect("write the headers");
+    for &(at, bytes) in extra {
+        memory
+            .write(BASE + u64::from(at), bytes)
+            .expect("write inside the header page");
+    }
+    memory
+}
+
+/// `pe_exception`, the exception directory read out of guest memory
+/// (`read_mapped_table`): a directory of about `MAX_EXCEPTION_DIRECTORY_SIZE`
+/// inside the declared `SizeOfImage` of a module whose memory holds its
+/// headers only. Before the fix the whole directory was reserved, then the
+/// read failed (task FUZZ fix round 1, review I1).
+#[test]
+fn an_exception_directory_reserves_no_more_than_the_memory_gives() {
+    use pe_fixture::{DIRECTORY_EXCEPTION, Fixture};
+    use rdex::pe_exception::{
+        MAX_EXCEPTION_DIRECTORY_SIZE, read_pe_exception_directory_from_memory_typed,
+    };
+    let _serial = serial();
+    let size = MAX_EXCEPTION_DIRECTORY_SIZE / 12 * 12;
+    let file = Fixture::x64()
+        .size_of_image(0x1000 + size + 0x1000)
+        .directory(DIRECTORY_EXCEPTION, 0x1000, size)
+        .build();
+    let memory = headers_only(&file, &[]);
+    let (read, usage) = measure(|| read_pe_exception_directory_from_memory_typed(&memory, BASE));
+    assert!(
+        read.is_err(),
+        "a directory the memory does not hold is refused"
+    );
+    assert!(
+        usage.peak < PEAK,
+        "a {size}-byte exception directory over a module with only its headers mapped held {} bytes at its peak",
+        usage.peak
+    );
+}
+
+/// `pe_exception::read_scope_table`: a `Count` of `MAX_SCOPE_RECORDS` at the
+/// end of a 64 KiB mapping, so no record is readable. Before the fix the
+/// 65,536 records were reserved first.
+#[test]
+fn a_scope_table_count_reserves_nothing_before_its_records_are_read() {
+    use rdex::pe_exception::{MAX_SCOPE_RECORDS, read_scope_table};
+    let _serial = serial();
+    let mut bytes = vec![0u8; 0x1_0000];
+    let at = 0x1_0000 - 8;
+    put32(&mut bytes, at, MAX_SCOPE_RECORDS);
+    let memory = memory_with(&bytes);
+    let (read, usage) = measure(|| read_scope_table(&memory, BASE + at as u64));
+    assert!(read.is_err(), "a scope table past its memory is refused");
+    assert!(
+        usage.peak < PEAK,
+        "a scope table claiming {MAX_SCOPE_RECORDS} records with none readable held {} bytes at its peak",
+        usage.peak
+    );
+}
+
+/// `pe_exports`, the name pointer table read out of guest memory: an
+/// export directory in the header page declaring `MAX_EXPORT_ENTRIES`
+/// names at an RVA inside the declared `SizeOfImage` that the memory does
+/// not hold. Before the fix 4 MB were reserved, then the read failed. The
+/// address table's read is the same closure's twin (`read_u32s`), and the
+/// ordinal table's (`read_u16s`); each reads in pieces now.
+#[test]
+fn an_export_table_reserves_no_more_than_the_memory_gives() {
+    use pe_fixture::{DIRECTORY_EXPORT, Fixture};
+    use rdex::pe_exports::{MAX_EXPORT_ENTRIES, read_pe_exports_from_memory_typed};
+    let _serial = serial();
+    let table = MAX_EXPORT_ENTRIES * 4;
+    let directory_rva = 0xE00u32;
+    let file = Fixture::x64()
+        .size_of_image(0x1000 + 2 * table + 0x1000)
+        .directory(DIRECTORY_EXPORT, directory_rva, 40)
+        .build();
+    for (what, functions, names) in [
+        ("the address table", u32::from(u16::MAX), 0u32),
+        ("the name pointer table", 0, MAX_EXPORT_ENTRIES),
+    ] {
+        let mut directory = vec![0u8; 40];
+        put32(&mut directory, 12, directory_rva + 40); // Name: an empty string
+        put32(&mut directory, 16, 1); // Base
+        put32(&mut directory, 20, functions);
+        put32(&mut directory, 24, names);
+        put32(&mut directory, 28, if functions > 0 { 0x1000 } else { 0 });
+        put32(&mut directory, 32, if names > 0 { 0x1000 } else { 0 });
+        put32(
+            &mut directory,
+            36,
+            if names > 0 { 0x1000 + table } else { 0 },
+        );
+        let memory = headers_only(
+            &file,
+            &[(directory_rva, &directory), (directory_rva + 40, &[0])],
+        );
+        let (read, usage) = measure(|| read_pe_exports_from_memory_typed(&memory, BASE));
+        let refusal = read.expect_err("a table the memory does not hold is refused");
+        assert!(
+            refusal
+                .to_string()
+                .contains(&format!("the export {}", &what[4..])),
+            "{what}: refused for another reason: {refusal}"
+        );
+        assert!(
+            usage.peak < PEAK,
+            "{what}: a table declared past a module's headers held {} bytes at its peak",
+            usage.peak
+        );
+    }
+}

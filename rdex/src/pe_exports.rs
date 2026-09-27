@@ -721,10 +721,14 @@ pub(crate) fn walk_exports(
             })?;
         inside(what, rva, size)?;
         taint(what, rva, size);
-        let mut bytes = vec![0u8; size as usize];
-        source
-            .read(rva, &mut bytes)
-            .map_err(|error| unreadable(what, rva, error))?;
+        // A page at a time: `count` is the directory's claim inside a
+        // declared `SizeOfImage`, and reserving the table whole held 4 MB
+        // for a module whose memory held its headers only (task FUZZ fix
+        // round 1). `inside` has bounded `rva + size`, so no offset wraps.
+        let bytes = crate::read_in_pieces::read_in_pieces(size as usize, |at, into| {
+            source.read(rva + at as u32, into)
+        })
+        .map_err(|error| unreadable(what, rva, error))?;
         Ok(bytes
             .as_chunks::<4>()
             .0
@@ -743,10 +747,14 @@ pub(crate) fn walk_exports(
             })?;
         inside(what, rva, size)?;
         taint(what, rva, size);
-        let mut bytes = vec![0u8; size as usize];
-        source
-            .read(rva, &mut bytes)
-            .map_err(|error| unreadable(what, rva, error))?;
+        // A page at a time: `count` is the directory's claim inside a
+        // declared `SizeOfImage`, and reserving the table whole held 4 MB
+        // for a module whose memory held its headers only (task FUZZ fix
+        // round 1). `inside` has bounded `rva + size`, so no offset wraps.
+        let bytes = crate::read_in_pieces::read_in_pieces(size as usize, |at, into| {
+            source.read(rva + at as u32, into)
+        })
+        .map_err(|error| unreadable(what, rva, error))?;
         Ok(bytes
             .as_chunks::<2>()
             .0

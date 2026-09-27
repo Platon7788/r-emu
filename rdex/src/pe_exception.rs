@@ -425,16 +425,19 @@ pub(crate) fn read_mapped_table(
                 base,
                 rva: directory_rva,
             })?;
-    let mut bytes = vec![0u8; directory_size as usize];
-    memory
-        .read(start, &mut bytes)
-        .map_err(|error| PeExceptionError::Unreadable {
-            base,
-            rva: directory_rva,
-            size: directory_size,
-            address: start,
-            reason: error.to_string(),
-        })?;
+    // A page at a time: the size is the directory's claim inside a declared
+    // `SizeOfImage`, and reserving it whole held 16 MiB for a module whose
+    // memory held its headers only (task FUZZ fix round 1).
+    let bytes = crate::read_in_pieces::read_in_pieces(directory_size as usize, |at, into| {
+        memory.read(start.saturating_add(at as u64), into)
+    })
+    .map_err(|error| PeExceptionError::Unreadable {
+        base,
+        rva: directory_rva,
+        size: directory_size,
+        address: start,
+        reason: error.to_string(),
+    })?;
     decode_table(&bytes, directory_rva)
 }
 
@@ -1316,7 +1319,10 @@ pub fn read_scope_table(memory: &dyn MemoryTrait, address: u64) -> Result<ScopeT
             "the SCOPE_TABLE at {address:#x} claims {count} records, more than any compiler emits ({MAX_SCOPE_RECORDS}); not a scope table"
         );
     }
-    let mut entries = Vec::with_capacity(count as usize);
+    // Grown as each record is read: `Count` is the memory's claim, and
+    // reserving it first held 1 MiB for a table with no readable record
+    // (task FUZZ fix round 1).
+    let mut entries = Vec::new();
     for index in 0..u64::from(count) {
         let at = address
             .checked_add(4)

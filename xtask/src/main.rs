@@ -11488,18 +11488,275 @@ reason: unobservable — b is what a already is
         size.trim_end_matches(',').trim().to_string()
     }
 
-    /// Every reservation in `source` before its `#[cfg(test)]` line and
-    /// outside `//` comments: `with_capacity(n)`, `.reserve(n)`,
-    /// `.reserve_exact(n)` and `vec![x; n]`, each with its size argument.
+    /// `source` with every comment and the contents of every string and
+    /// character literal replaced by spaces, newlines kept, so every byte
+    /// offset and line number is the source's. A brace or a call spelled
+    /// inside a literal or a comment is then neither code nor a site.
+    fn masked(source: &str) -> String {
+        let chars: Vec<char> = source.chars().collect();
+        let mut out: Vec<char> = chars.clone();
+        let blank = |out: &mut Vec<char>, from: usize, to: usize| {
+            for c in &mut out[from..to] {
+                if *c != '\n' {
+                    *c = ' ';
+                }
+            }
+        };
+        let ident = |c: char| c.is_alphanumeric() || c == '_';
+        let mut i = 0;
+        while i < chars.len() {
+            let c = chars[i];
+            let next = chars.get(i + 1).copied();
+            if c == '/' && next == Some('/') {
+                let end = (i..chars.len())
+                    .find(|&j| chars[j] == '\n')
+                    .unwrap_or(chars.len());
+                blank(&mut out, i, end);
+                i = end;
+            } else if c == '/' && next == Some('*') {
+                let (mut depth, mut j) = (1usize, i + 2);
+                while j < chars.len() && depth > 0 {
+                    if chars[j] == '/' && chars.get(j + 1) == Some(&'*') {
+                        depth += 1;
+                        j += 2;
+                    } else if chars[j] == '*' && chars.get(j + 1) == Some(&'/') {
+                        depth -= 1;
+                        j += 2;
+                    } else {
+                        j += 1;
+                    }
+                }
+                blank(&mut out, i, j);
+                i = j;
+            } else if c == 'r'
+                && (i == 0 || !ident(chars[i - 1]) || chars[i - 1] == 'b')
+                && matches!(next, Some('"') | Some('#'))
+                && {
+                    let hashes = chars[i + 1..].iter().take_while(|&&h| h == '#').count();
+                    chars.get(i + 1 + hashes) == Some(&'"')
+                }
+            {
+                let hashes = chars[i + 1..].iter().take_while(|&&h| h == '#').count();
+                let open = i + 1 + hashes;
+                let mut j = open + 1;
+                let end = loop {
+                    if j >= chars.len() {
+                        break chars.len();
+                    }
+                    if chars[j] == '"'
+                        && chars[j + 1..]
+                            .iter()
+                            .take(hashes)
+                            .filter(|&&h| h == '#')
+                            .count()
+                            == hashes
+                    {
+                        break j;
+                    }
+                    j += 1;
+                };
+                blank(&mut out, open + 1, end);
+                i = (end + 1 + hashes).min(chars.len());
+            } else if c == '"' {
+                let mut j = i + 1;
+                while j < chars.len() && chars[j] != '"' {
+                    j += if chars[j] == '\\' { 2 } else { 1 };
+                }
+                let end = j.min(chars.len());
+                blank(&mut out, i + 1, end);
+                i = end + 1;
+            } else if c == '\'' {
+                // A character literal (`'x'`, `'\n'`, `'\u{..}'`), not a
+                // lifetime (`'a`).
+                let close = if next == Some('\\') {
+                    (i + 2..(i + 12).min(chars.len())).find(|&j| chars[j] == '\'')
+                } else if chars.get(i + 2) == Some(&'\'') {
+                    Some(i + 2)
+                } else {
+                    None
+                };
+                match close {
+                    Some(end) => {
+                        blank(&mut out, i + 1, end);
+                        i = end + 1;
+                    }
+                    None => i += 1,
+                }
+            } else {
+                i += 1;
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    /// The code of `source` the scan reads: [`masked`], with the span of
+    /// every `#[cfg(test)]` module blanked — `mod name { .. }` to its
+    /// closing brace, or `mod name;` — and nothing else. A test module in
+    /// the middle of a file hides only itself (review I1), and a
+    /// `#[cfg(test)]` on a function or a statement hides nothing: that code
+    /// is compiled into the tests only, but its reservations are reviewed
+    /// like any other rather than assumed harmless. Also the names of the
+    /// `mod name;` modules, whose files hold tests only.
+    fn production_code(source: &str) -> (String, Vec<String>) {
+        let mut code: Vec<char> = masked(source).chars().collect();
+        let text: String = code.iter().collect();
+        let mut external = Vec::new();
+        let mut spans = Vec::new();
+        for (at, _) in text.match_indices("#[cfg(test)]") {
+            let start = text[..at].chars().count();
+            let mut j = start + "#[cfg(test)]".len();
+            let mut pathed = false;
+            // Further attributes and whitespace, then an optional
+            // visibility, then `mod`.
+            loop {
+                while j < code.len() && code[j].is_whitespace() {
+                    j += 1;
+                }
+                if code.get(j) == Some(&'#') && code.get(j + 1) == Some(&'[') {
+                    pathed |= code[j..].iter().take(7).collect::<String>() == "#[path ";
+                    let mut depth = 0i32;
+                    while j < code.len() {
+                        match code[j] {
+                            '[' => depth += 1,
+                            ']' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    j += 1;
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                    continue;
+                }
+                break;
+            }
+            let rest: String = code[j..(j + 64).min(code.len())].iter().collect();
+            let rest = rest
+                .strip_prefix("pub(crate) ")
+                .or_else(|| rest.strip_prefix("pub(super) "))
+                .or_else(|| rest.strip_prefix("pub "))
+                .unwrap_or(&rest);
+            let Some(after_mod) = rest.strip_prefix("mod ") else {
+                continue;
+            };
+            let name: String = after_mod
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            let Some(stop) = (j..code.len()).find(|&k| code[k] == '{' || code[k] == ';') else {
+                continue;
+            };
+            if code[stop] == ';' {
+                // A `#[path]` module is a file outside this tree (a shared
+                // test fixture), not one to leave out of it.
+                if !pathed {
+                    external.push(name);
+                }
+                spans.push((start, stop + 1));
+                continue;
+            }
+            let mut depth = 0i32;
+            let mut end = code.len();
+            for (k, &c) in code.iter().enumerate().skip(stop) {
+                if c == '{' {
+                    depth += 1;
+                } else if c == '}' {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = k + 1;
+                        break;
+                    }
+                }
+            }
+            spans.push((start, end));
+        }
+        for (from, to) in spans {
+            for c in &mut code[from..to] {
+                if *c != '\n' {
+                    *c = ' ';
+                }
+            }
+        }
+        (code.into_iter().collect(), external)
+    }
+
+    /// Every reservation in the production code of `source`
+    /// ([`production_code`]): `with_capacity(n)`, `.reserve(n)`,
+    /// `.reserve_exact(n)`, `.resize(n, _)`, `.resize_with(n, _)`,
+    /// `vec![x; n]`, `repeat(x).take(n)` and `repeat_n(x, n)`, each with its
+    /// size argument.
     fn reservations_in(source: &str) -> Vec<Reservation> {
-        let code: String = source
-            .lines()
-            .take_while(|l| l.trim() != "#[cfg(test)]")
-            .map(|l| l.find("//").map_or(l, |at| &l[..at]))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let code = production_code(source).0;
         let line_of = |at: usize| code[..at].matches('\n').count() + 1;
         let mut found = Vec::new();
+        // The first argument of a call whose arguments are `inner`.
+        let first_argument = |inner: &str| -> String {
+            let mut depth = 0i32;
+            for (i, c) in inner.char_indices() {
+                match c {
+                    '(' | '[' | '{' | '<' => depth += 1,
+                    ')' | ']' | '}' | '>' => depth -= 1,
+                    ',' if depth == 0 => return collapsed(&inner[..i]),
+                    _ => {}
+                }
+            }
+            collapsed(inner)
+        };
+        for call in [".resize(", ".resize_with("] {
+            for (at, _) in code.match_indices(call) {
+                if let Some(inner) = bracketed(&code, at + call.len(), '(', ')') {
+                    found.push(Reservation {
+                        line: line_of(at),
+                        call,
+                        size: first_argument(inner),
+                    });
+                }
+            }
+        }
+        for (at, _) in code.match_indices("repeat(") {
+            if at > 0 && code[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_') {
+                continue;
+            }
+            let open = at + "repeat(".len();
+            let Some(inner) = bracketed(&code, open, '(', ')') else {
+                continue;
+            };
+            let after = &code[open + inner.len() + 1..];
+            let trimmed = after.trim_start();
+            if let Some(take) = trimmed.strip_prefix(".take(") {
+                let take_at = code.len() - take.len();
+                if let Some(size) = bracketed(&code, take_at, '(', ')') {
+                    found.push(Reservation {
+                        line: line_of(at),
+                        call: "repeat(_).take(",
+                        size: collapsed(size),
+                    });
+                }
+            }
+        }
+        for (at, _) in code.match_indices("repeat_n(") {
+            if let Some(inner) = bracketed(&code, at + "repeat_n(".len(), '(', ')') {
+                let mut depth = 0i32;
+                let comma = inner.char_indices().find(|&(_, c)| {
+                    match c {
+                        '(' | '[' | '{' => depth += 1,
+                        ')' | ']' | '}' => depth -= 1,
+                        _ => {}
+                    }
+                    c == ',' && depth == 0
+                });
+                if let Some((i, _)) = comma {
+                    found.push(Reservation {
+                        line: line_of(at),
+                        call: "repeat_n(_, ",
+                        size: collapsed(&inner[i + 1..]),
+                    });
+                }
+            }
+        }
         for call in RESERVING_CALLS {
             for (at, _) in code.match_indices(call) {
                 if let Some(size) = bracketed(&code, at + call.len(), '(', ')') {
@@ -11967,7 +12224,12 @@ reason: unobservable — b is what a already is
             1,
             "the hierarchy's classes, held",
         ),
-        ("rtti/mod.rs", "n", 3, "the hierarchy's classes, held"),
+        (
+            "rtti/mod.rs",
+            "n",
+            4,
+            "the hierarchy's classes, held (the fourth: `all_bases.resize(n, ..)`, one list per class, found by the resize form, task FUZZ fix round 1)",
+        ),
         (
             "rtti/msvc.rs",
             "n",
@@ -12071,6 +12333,86 @@ reason: unobservable — b is what a already is
             "the trampoline region's size, the table's own configuration",
         ),
         ("zero_fill.rs", "ranges.len()", 1, "ranges already held"),
+        // --- task FUZZ fix round 1: the code after a mid-file test module
+        // (review I1) and the `resize` / `repeat` forms (review M3) ---
+        (
+            "function_map.rs",
+            "table.len()",
+            3,
+            "the .pdata entries already read into `table`, one flag or state byte per entry",
+        ),
+        (
+            "function_map.rs",
+            "starts.len()",
+            2,
+            "the function starts already collected, one Function each",
+        ),
+        (
+            "function_map.rs",
+            "extents.len()",
+            1,
+            "the extents already built, one range list entry each",
+        ),
+        (
+            "function_map.rs",
+            "extents.len() + fragments.values().map(Vec::len).sum::<usize>()",
+            1,
+            "the extents and the fragments already built, one range each",
+        ),
+        (
+            "function_map.rs",
+            "data.len() * 2",
+            1,
+            "two boundaries per data symbol already held",
+        ),
+        (
+            "minidump_memory.rs",
+            "regions.len()",
+            1,
+            "one protection source per region already built (a test constructor)",
+        ),
+        (
+            "minidump_modules.rs",
+            "spans.len()",
+            2,
+            "the spans already collected and sorted",
+        ),
+        (
+            "minidump_modules.rs",
+            "addresses.len()",
+            1,
+            "one answer per address the caller holds",
+        ),
+        (
+            "pe_exception.rs",
+            "usize::from(count) * UNWIND_CODE_SIZE as usize",
+            1,
+            "UNWIND_INFO's CountOfCodes, a u8: at most 255 two-byte slots, 510 bytes",
+        ),
+        (
+            "pe_exports.rs",
+            "addresses.len()",
+            1,
+            "one export per address already read from the address table",
+        ),
+        (
+            "pe_imports.rs",
+            "(chunk_end - at) as usize",
+            1,
+            "a string read a chunk at a time: at most one STRING_CHUNK page, and the first chunk STRING_FIRST_CHUNK",
+        ),
+        (
+            "pe_imports.rs",
+            "imports.len()",
+            1,
+            "one IAT entry per import already resolved",
+        ),
+        (
+            "read_in_pieces.rs",
+            "start + piece",
+            1,
+            "the buffer grown by one PIECE (a page) after the pieces before it were read: at most twice what the memory gave",
+        ),
     ];
 
     /// **No reader in `rdex/src/` reserves memory from a count the file
@@ -12132,6 +12474,33 @@ reason: unobservable — b is what a already is
             "the scan found {} files in rdex/src; a scan that found nothing to scan proves nothing",
             files.len()
         );
+        // The files of `#[cfg(test)] mod name;` modules hold tests only:
+        // `a.rs` declaring `mod t;` is `a/t.rs`; `mod.rs` or `lib.rs`
+        // declaring it is `t.rs` beside it.
+        let mut test_only: Vec<PathBuf> = Vec::new();
+        for path in &files {
+            let text = std::fs::read_to_string(path).expect("reading a source file");
+            for module in production_code(&text).1 {
+                let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                let parent = path.parent().expect("a file has a directory");
+                let base = if stem == "mod" || stem == "lib" {
+                    parent.to_path_buf()
+                } else {
+                    parent.join(stem)
+                };
+                let file = base.join(format!("{module}.rs"));
+                let dir = base.join(&module).join("mod.rs");
+                assert!(
+                    file.is_file() || dir.is_file(),
+                    "{} declares #[cfg(test)] mod {module}; and neither {} nor {} exists: the scan would not know which file to leave out",
+                    path.display(),
+                    file.display(),
+                    dir.display()
+                );
+                test_only.push(if file.is_file() { file } else { dir });
+            }
+        }
+        files.retain(|f| !test_only.contains(f));
         let mut offences = Vec::new();
         let mut matched = vec![0usize; RDEX_RESERVATIONS_REVIEWED.len()];
         let mut sites = 0usize;
@@ -12189,13 +12558,69 @@ reason: unobservable — b is what a already is
         );
     }
 
+    /// A test module in the middle of a file hides nothing after it (task
+    /// FUZZ fix round 1, review I1: the scan used to stop at the first
+    /// `#[cfg(test)]` line, and five readers had one on a helper or a module
+    /// halfway down, with production code — and three declared-size
+    /// reservations — after it). Only the module's own span is left out; a
+    /// `#[cfg(test)]` on anything else hides nothing.
+    #[test]
+    fn a_reservation_after_a_mid_file_test_module_is_found() {
+        let wc = ["with_", "capacity("].concat();
+        let source = format!(
+            "fn a() {{ let v = Vec::{wc}first); }}\n#[cfg(test)]\nmod tests {{\n    fn t() {{ let s = \"}}\"; let c = '}}'; let v = Vec::{wc}inside); }}\n}}\n#[cfg(test)]\nfn helper() {{}}\nfn b() {{ let v = Vec::{wc}after_the_module); }}\n"
+        );
+        let sizes: Vec<(usize, String)> = reservations_in(&source)
+            .into_iter()
+            .map(|r| (r.line, r.size))
+            .collect();
+        assert_eq!(
+            sizes,
+            vec![
+                (1, "first".to_string()),
+                (8, "after_the_module".to_string())
+            ]
+        );
+    }
+
+    /// The other ways to size memory by a value (review M3): `resize`,
+    /// `resize_with`, `repeat(..).take(n)` and `repeat_n(.., n)`, besides
+    /// `with_capacity`, `reserve`, `reserve_exact` and `vec![x; n]`.
+    #[test]
+    fn every_sizing_form_is_found() {
+        let source = [
+            "buf.re",
+            "size(declared as usize, 0);\n",
+            "buf.re",
+            "size_with(rows, Default::default);\n",
+            "let v: Vec<u8> = std::iter::re",
+            "peat(0).take(count).collect();\n",
+            "let w: Vec<u8> = std::iter::re",
+            "peat_n(0, n).collect();\n",
+        ]
+        .concat();
+        let found: Vec<(usize, &str, String)> = reservations_in(&source)
+            .into_iter()
+            .map(|r| (r.line, r.call, r.size))
+            .collect();
+        assert_eq!(
+            found,
+            vec![
+                (1, ".resize(", "declared as usize".to_string()),
+                (2, ".resize_with(", "rows".to_string()),
+                (3, "repeat(_).take(", "count".to_string()),
+                (4, "repeat_n(_, ", "n".to_string()),
+            ]
+        );
+    }
+
     /// The scan's shapes, built at run time so this file holds no example
     /// of its own.
     #[test]
     fn a_reservation_is_found_in_each_shape_and_a_constant_is_told_apart() {
         let wc = ["with_", "capacity("].concat();
         let source = format!(
-            "let a = Vec::{wc}count as usize);\nlet b = Vec::{wc}\n    64,\n);\nv.reserve(n.min(left));\nlet c = vec![None; type_rows as usize];\nlet d = vec![0u8; MAX_X];\n// Vec::{wc}hidden)\nlet e = vec![1, 2, 3];\n#[cfg(test)]\nlet f = Vec::{wc}later);\n"
+            "let a = Vec::{wc}count as usize);\nlet b = Vec::{wc}\n    64,\n);\nv.reserve(n.min(left));\nlet c = vec![None; type_rows as usize];\nlet d = vec![0u8; MAX_X];\n// Vec::{wc}hidden)\nlet e = vec![1, 2, 3];\n#[cfg(test)]\nlet f = Vec::{wc}later);\n#[cfg(test)]\nmod t {{ let g = Vec::{wc}in_a_test_module); }}\n"
         );
         let found = reservations_in(&source);
         let sizes: Vec<(usize, &str)> = found.iter().map(|r| (r.line, r.size.as_str())).collect();
@@ -12207,6 +12632,7 @@ reason: unobservable — b is what a already is
                 (5, "n.min(left)"),
                 (6, "type_rows as usize"),
                 (7, "MAX_X"),
+                (11, "later"),
             ]
         );
         assert!(!is_compile_time_size("count as usize"));

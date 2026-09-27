@@ -550,26 +550,19 @@ impl ApiSetMap {
         // `Size` is the map's claim, and reserving it whole before a byte was
         // read held 16 MiB for a map of one page (task FUZZ, the structural
         // guard's review). What is held is what the memory gave.
-        const PIECE: u32 = 0x1000;
         let unreadable = |reason: String| ApiSetError::Unreadable {
             at: map_va,
             len: size,
             reason,
         };
-        let mut bytes: Vec<u8> = Vec::new();
-        let mut done = 0u32;
-        while done < size {
-            let len = (size - done).min(PIECE);
+        let bytes = crate::read_in_pieces::read_in_pieces(size as usize, |done, into| {
             let at = map_va
-                .checked_add(u64::from(done))
+                .checked_add(done as u64)
                 .ok_or_else(|| unreadable("the map runs past the address space".to_string()))?;
-            let start = bytes.len();
-            bytes.resize(start + len as usize, 0);
             memory
-                .read(at, &mut bytes[start..])
-                .map_err(|error| unreadable(error.to_string()))?;
-            done += len;
-        }
+                .read(at, into)
+                .map_err(|error| unreadable(error.to_string()))
+        })?;
         Self::from_bytes_typed(&bytes)
     }
 

@@ -743,21 +743,14 @@ fn read_iat_slots(
     // module declares, and reserving it whole before a slot was read held
     // 8 MiB for a module whose memory held its headers only (task FUZZ, the
     // structural guard's review).
-    const PIECE: u32 = 0x1000;
-    let mut bytes: Vec<u8> = Vec::new();
-    let mut done = 0u32;
-    while done < iat_size {
-        let len = (iat_size - done).min(PIECE);
-        let start = bytes.len();
-        bytes.resize(start + len as usize, 0);
+    let bytes = crate::read_in_pieces::read_in_pieces(iat_size as usize, |done, into| {
         read_exact(
             memory,
-            checked_va(at, u64::from(done), "the import address table")?,
-            &mut bytes[start..],
+            checked_va(at, done as u64, "the import address table")?,
+            into,
             "the import address table",
-        )?;
-        done += len;
-    }
+        )
+    })?;
     let mut out = Vec::new();
     for (index, chunk) in bytes.chunks_exact(width.bytes()).enumerate() {
         let mut buf = [0u8; 8];
