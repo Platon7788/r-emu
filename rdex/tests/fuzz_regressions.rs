@@ -10,6 +10,19 @@
 //!
 //! The fuzzer itself is not a gate step: it is open-ended. It runs off-line,
 //! `cargo xtask fuzz <target> --time <seconds>`.
+//!
+//! **The two builds differ, on purpose** (task FUZZ fix round 1, review
+//! N1). The fuzz targets build rdex with `default-features = false`: one
+//! thread, so an input's peak heap and its thread-CPU time are its own and
+//! the same on every run, which is what an in-loop bound needs. This replay
+//! builds rdex as `cargo test` does, with the default features — the shape
+//! consumers link, and the one the gate runs — where `parallel` sends the
+//! RTTI section sweep that `pointer_tables` uses through rayon; the
+//! counting allocator is the process's, so every worker's allocations are
+//! in the measure. Same code, the shape a consumer runs: the right one for
+//! the gate. The fuzzer's shape is replayed too, by hand:
+//! `cargo test -p rdex --no-default-features --test fuzz_regressions`
+//! (fix round 1: every committed input passes in both).
 
 mod fuzz_oracles;
 
