@@ -909,8 +909,8 @@ pub enum ClrMetadataError {
         /// The heap's size.
         heap_size: usize,
     },
-    /// A blob's compressed length is not one of the three encodings, or
-    /// the blob runs past the heap.
+    /// A blob's length runs past the heap. (A length that is not one of
+    /// the three encodings is the empty blob, as SRM reads it: task FUZZ.)
     BlobMalformed {
         /// The offset.
         offset: u32,
@@ -1237,7 +1237,7 @@ impl fmt::Display for ClrMetadataError {
             ),
             E::BlobMalformed { offset } => write!(
                 f,
-                "the #Blob entry at 0x{offset:X} has a length that is not a compressed integer, or runs past the heap"
+                "the #Blob entry at 0x{offset:X} has a length that runs past the heap"
             ),
             E::GuidIndexOutsideHeap { index, heap_size } => write!(
                 f,
@@ -1706,21 +1706,24 @@ impl Heaps<'_> {
         })
     }
 
+    /// The blob at `offset`, read as `System.Reflection.Metadata` reads it
+    /// (`BlobHeap.GetBytes`; measured by the `clr_metadata` fuzz target's
+    /// batch oracle, task FUZZ): an offset past the heap is refused; at the
+    /// heap's end, or where the bytes there are not a compressed length (a
+    /// first byte `111xxxxx`, or a two- or four-byte length the heap's end
+    /// cuts short), the blob is **empty**, as SRM answers it; a length that
+    /// runs past the heap is refused. An empty or absent heap answers the
+    /// empty blob at offset 0 by the same rule.
     fn blob(&mut self, offset: u32) -> Result<Vec<u8>> {
         let heap_size = self.blob.len();
-        let malformed = ClrMetadataError::BlobMalformed { offset };
-        let Some(rest) = usize::try_from(offset)
+        let rest = usize::try_from(offset)
             .ok()
             .and_then(|at| self.blob.get(at..))
-            .filter(|rest| !rest.is_empty())
-        else {
-            if offset == 0 {
-                // An empty or absent heap: index 0 is the empty blob.
-                return Ok(Vec::new());
-            }
-            return Err(ClrMetadataError::BlobOffsetOutsideHeap { offset, heap_size });
+            .ok_or(ClrMetadataError::BlobOffsetOutsideHeap { offset, heap_size })?;
+        let Some((len, header)) = compressed_u32(rest) else {
+            return Ok(Vec::new());
         };
-        let (len, header) = compressed_u32(rest).ok_or(malformed.clone())?;
+        let malformed = ClrMetadataError::BlobMalformed { offset };
         let len = usize::try_from(len).map_err(|_| malformed.clone())?;
         let bytes = header
             .checked_add(len)

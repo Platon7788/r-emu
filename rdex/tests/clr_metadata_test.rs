@@ -593,13 +593,17 @@ fn every_refusal_is_reached_on_a_mutated_fixture_and_named() {
     refused!(&clean, MALFORMED, E::BlobOffsetOutsideHeap { .. }, |b| {
         put16(b, at.cell(&image, t::METHOD_DEF, 1, 10), 0xFFF0)
     });
+    // A length that runs past the heap (task FUZZ: a first byte that is no
+    // compressed length at all is the empty blob, as SRM reads it — held by
+    // `a_blob_length_that_is_no_compressed_integer_is_the_empty_blob`).
     refused!(&clean, MALFORMED, E::BlobMalformed { .. }, |b| {
         let offset = u16::from_le_bytes(
             b[at.cell(&image, t::METHOD_DEF, 1, 10)..][..2]
                 .try_into()
                 .unwrap(),
         );
-        b[blob + offset as usize] = 0xFF;
+        b[blob + offset as usize] = 0xBF;
+        b[blob + offset as usize + 1] = 0xFF;
     });
     // An unreadable IL body is not a refusal of the image since fix round
     // 1: `one_unreadable_il_body_costs_that_method_its_body_not_the_image`.
@@ -633,6 +637,49 @@ fn every_refusal_is_reached_on_a_mutated_fixture_and_named() {
     );
     // `strings_header` is used by the stream-size case above.
     let _ = strings_header;
+}
+
+/// Task FUZZ (the `clr_metadata` target's batch oracle): a blob whose bytes
+/// are no compressed length — a first byte `111xxxxx` — and a blob offset at
+/// the heap's very end are the **empty** blob, as SRM's `BlobHeap.GetBytes`
+/// answers them (measured: SRM read such a file whole where rdex refused
+/// it); the rest of the image reads as it did.
+#[test]
+fn a_blob_length_that_is_no_compressed_integer_is_the_empty_blob() {
+    let Some(small) = built(Variant::Small) else {
+        return;
+    };
+    let clean = small.bytes();
+    let image = read(&clean);
+    let at = locate(&clean);
+    let (_, blob, blob_size) = at.stream("#Blob");
+    // MethodDef: RVA 0, ImplFlags 4, Flags 6, Name 8, Signature 10.
+    let cell = at.cell(&image, table::METHOD_DEF, 1, 10);
+    let offset = u16::from_le_bytes(clean[cell..cell + 2].try_into().unwrap());
+    let mut no_length = clean.clone();
+    no_length[blob + offset as usize] = 0xFF;
+    let read_no_length = read(&no_length);
+    let first = |i: &ManagedImage| i.methods().next().expect("a method").1.signature.clone();
+    assert_eq!(first(&read_no_length), Vec::<u8>::new());
+    assert_eq!(read_no_length.types.len(), image.types.len());
+    let mut at_end = clean.clone();
+    put16(
+        &mut at_end,
+        cell,
+        u16::try_from(blob_size).expect("a two-byte index"),
+    );
+    assert_eq!(first(&read(&at_end)), Vec::<u8>::new());
+    // One past the end is outside the heap, as before.
+    let mut past = clean.clone();
+    put16(
+        &mut past,
+        cell,
+        u16::try_from(blob_size + 1).expect("a two-byte index"),
+    );
+    assert!(matches!(
+        read_managed_image(&past),
+        Err(ClrMetadataError::BlobOffsetOutsideHeap { .. })
+    ));
 }
 
 #[test]
