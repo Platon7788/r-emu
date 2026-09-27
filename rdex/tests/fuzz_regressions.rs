@@ -167,16 +167,16 @@ fn bless_the_pointer_tables_fuzz_seeds() {
     eprintln!("{total} bytes of seeds");
 }
 
+/// A secondary target's oracle (`fuzz_oracles::secondary`).
+type SecondaryOracle = fn(&[u8]) -> Result<fuzz_oracles::alloc::Usage, String>;
+
 /// The three secondary targets (`pe_relocations`, `minidump_streams`,
 /// `demangle`): each finding and seed through its no-panic, bounded-memory
 /// oracle in `fuzz_oracles::secondary`.
 #[test]
 fn every_secondary_target_finding_and_seed_holds_to_its_oracle() {
     use fuzz_oracles::secondary::{demangle, relocations, streams};
-    let targets: [(
-        &str,
-        fn(&[u8]) -> Result<fuzz_oracles::alloc::Usage, String>,
-    ); 3] = [
+    let targets: [(&str, SecondaryOracle); 3] = [
         ("pe_relocations", relocations),
         ("minidump_streams", streams),
         ("demangle", demangle),

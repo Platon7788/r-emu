@@ -27,6 +27,17 @@ static ALLOCATOR: Counting = Counting;
 /// One measurement at a time: the counters are the process's.
 static SERIAL: Mutex<()> = Mutex::new(());
 
+/// The measurement lock, and the check that the counting allocator is this
+/// binary's: without it every peak reads zero and every bound passes.
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    let guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(
+        alloc::is_installed(),
+        "the counting allocator is not this binary's: every memory bound would pass"
+    );
+    guard
+}
+
 /// What a refused read of a few hundred bytes may hold at its peak: the
 /// error and its message, and nothing proportional to the count declared.
 const PEAK: usize = 64 << 10;
@@ -55,7 +66,7 @@ fn put32(bytes: &mut [u8], at: usize, value: u32) {
 #[test]
 fn a_cxx_eh_count_reserves_nothing_before_its_entries_are_read() {
     use rdex::pe_cxx_eh::{EH_MAGIC_NUMBER3, Layout, read_func_info3_typed};
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let end = 0x1_0000usize;
     for (field, count, map_field, entry) in [
         ("maxState", 0xFFFFu32, 0x08usize, 8usize),
@@ -88,7 +99,7 @@ fn a_cxx_eh_count_reserves_nothing_before_its_entries_are_read() {
 fn an_api_set_map_reserves_no_more_than_the_memory_gives() {
     use rdex::apiset::ApiSetMap;
     use rdex::limits::MAX_APISET_MAP_SIZE;
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let mut header = vec![0u8; 28];
     put32(&mut header, 0, 6);
     put32(&mut header, 4, MAX_APISET_MAP_SIZE);
@@ -111,7 +122,7 @@ fn an_iat_reserves_no_more_than_the_memory_gives() {
     use pe_fixture::{DIRECTORY_IAT, Fixture};
     use rdex::limits::MAX_IAT_SLOTS;
     use rdex::pe_imports_rebuild::rebuild_imports_from_memory_typed;
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let iat_size = MAX_IAT_SLOTS * 8;
     let file = Fixture::x64()
         .size_of_image(0x1000 + iat_size + 0x1000)

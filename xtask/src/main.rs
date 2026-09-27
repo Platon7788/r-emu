@@ -8100,10 +8100,6 @@ mod tests {
         );
     }
 
-    /// The corpus is gigabytes of binaries this repository does not hold, half
-    /// of it is malware, and the result is a dated record rather than a
-    /// ratchet. Every one of those is a reason it cannot be a step every push
-    /// pays for.
     // -----------------------------------------------------------------
     // `fuzz` (task FUZZ)
     // -----------------------------------------------------------------
@@ -8218,6 +8214,10 @@ mod tests {
         );
     }
 
+    /// The corpus is gigabytes of binaries this repository does not hold, half
+    /// of it is malware, and the result is a dated record rather than a
+    /// ratchet. Every one of those is a reason it cannot be a step every push
+    /// pays for.
     #[test]
     fn funcpeval_is_not_a_gate_step() {
         assert!(

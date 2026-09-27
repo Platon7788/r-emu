@@ -5487,10 +5487,9 @@ fn named_difference(
     // One line: `<path>: SRM only (Nx): <line>` or `<path>: rdex only (Nx): <line>`.
     let (side, rest) = if let Some(at) = line.find(": rdex only (") {
         ("rdex", &line[at + ": rdex only (".len()..])
-    } else if let Some(at) = line.find(": SRM only (") {
-        ("srm", &line[at + ": SRM only (".len()..])
     } else {
-        return None;
+        let at = line.find(": SRM only (")?;
+        ("srm", &line[at + ": SRM only (".len()..])
     };
     let text = rest.split_once("): ")?.1;
     let mut fields = text.split('\t');
