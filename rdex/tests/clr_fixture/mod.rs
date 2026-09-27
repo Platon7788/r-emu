@@ -1670,8 +1670,18 @@ impl Synthetic {
         }
     }
 
-    /// The root's bytes.
+    /// The root's bytes, its table stream compressed (`#~`).
     pub fn root(&self) -> Vec<u8> {
+        self.root_with_table_stream("#~")
+    }
+
+    /// The root's bytes, its table stream uncompressed (`#-`): the one kind
+    /// that may list the edit-and-continue indirection tables (task FUZZ).
+    pub fn root_uncompressed(&self) -> Vec<u8> {
+        self.root_with_table_stream("#-")
+    }
+
+    fn root_with_table_stream(&self, table_stream: &str) -> Vec<u8> {
         let mut tables = Vec::new();
         tables.extend_from_slice(&0u32.to_le_bytes());
         tables.extend_from_slice(&[2, 0, self.heap_sizes, 1]);
@@ -1689,7 +1699,7 @@ impl Synthetic {
         tables.extend_from_slice(&self.table_data);
         let version = b"v4.0.30319\0\0";
         let streams: [(&str, &[u8]); 3] = [
-            ("#~", &tables),
+            (table_stream, &tables),
             ("#Strings", &self.strings),
             ("#Blob", &self.blob),
         ];

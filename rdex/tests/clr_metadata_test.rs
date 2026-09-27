@@ -701,23 +701,15 @@ fn what_no_compiler_writes_is_refused_by_name_and_the_extra_data_word_is_read() 
         (vec![(t::MODULE, 1), (t::ASSEMBLY, 2)], |e| {
             matches!(e, E::AssemblyRows { rows: 2 })
         }),
+        // In a compressed stream an indirection table is refused as listed,
+        // rows or none (task FUZZ; SRM: "Illegal tables in compressed
+        // metadata stream"). In an uncompressed one, below, it is refused
+        // only when it has rows.
         (vec![(t::MODULE, 1), (t::METHOD_PTR, 1)], |e| {
-            matches!(
-                e,
-                E::IndirectionTable {
-                    table: 0x05,
-                    rows: 1
-                }
-            )
+            matches!(e, E::IndirectionTableInCompressedStream { table: 0x05 })
         }),
-        (vec![(t::MODULE, 1), (t::FIELD_PTR, 3)], |e| {
-            matches!(
-                e,
-                E::IndirectionTable {
-                    table: 0x03,
-                    rows: 3
-                }
-            )
+        (vec![(t::MODULE, 1), (t::EVENT_PTR, 0)], |e| {
+            matches!(e, E::IndirectionTableInCompressedStream { table: 0x13 })
         }),
         (vec![(t::MODULE, 1), (t::METHOD_DEF, 2)], |e| {
             matches!(
@@ -734,6 +726,23 @@ fn what_no_compiler_writes_is_refused_by_name_and_the_extra_data_word_is_read() 
         assert!(check(&error), "{rows:?}: {error:?}");
         assert!(matches!(error.code(), "PE0100" | "PE0102"), "{error}");
     }
+    // `#-`: an indirection table with rows is refused by this reader, which
+    // does not follow them (PE0102); one listed with none reads.
+    let uncompressed = |rows: &[(u8, u32)]| Synthetic::zeroed(rows, 4096).root_uncompressed();
+    for (rows, table, count) in [
+        (vec![(t::MODULE, 1), (t::METHOD_PTR, 1)], 0x05u8, 1u32),
+        (vec![(t::MODULE, 1), (t::FIELD_PTR, 3)], 0x03, 3),
+    ] {
+        let error = read_clr_metadata(&uncompressed(&rows)).expect_err("rows to follow");
+        assert!(
+            matches!(error, E::IndirectionTable { table: t, rows: r } if t == table && r == count),
+            "{rows:?}: {error:?}"
+        );
+        assert_eq!(error.code(), "PE0102", "{error}");
+    }
+    let image = read_clr_metadata(&uncompressed(&[(t::MODULE, 1), (t::EVENT_PTR, 0)]))
+        .expect("an empty indirection table in #- reads");
+    assert!(image.uncompressed_tables);
 }
 
 // ---------------------------------------------------------------------------
