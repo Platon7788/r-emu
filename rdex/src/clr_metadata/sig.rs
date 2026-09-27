@@ -70,8 +70,9 @@
 //! the tree's size and memory as well. The decoder recurses once per nested
 //! type, and the file chooses the nesting: [`MAX_CLR_SIG_DEPTH`] bounds it,
 //! and so the stack. Every list count is held to [`MAX_CLR_SIG_PARAMS`]
-//! before an entry is read, and no list reserves more entries than the blob
-//! has bytes left.
+//! before an entry is read, and no list reserves from the count it
+//! declares: each grows as its entries decode (task R9 slice T2 fix round
+//! 2), so a signature that fails holds what it read.
 //!
 //! Each refusal is a named [`SigError`] with its registry code (`PE0106`
 //! malformed, `PE0107` a ceiling), and it refuses that signature only.
@@ -819,16 +820,17 @@ impl<'a> Cursor<'a> {
         Ok(magnitude | extension as i32)
     }
 
-    /// A list count, held to [`MAX_CLR_SIG_PARAMS`]; the capacity to reserve
-    /// for it — never more than the bytes left, one byte an entry at least.
-    fn count(&mut self, list: &'static str) -> Result<(u32, usize)> {
+    /// A list count, held to [`MAX_CLR_SIG_PARAMS`]. Nothing is reserved
+    /// from it: lists nested one in another may each declare the ceiling, so
+    /// each grows as its entries decode and a decode holds what it read,
+    /// failing or not (task R9 slice T2 fix round 2, re-review m1).
+    fn count(&mut self, list: &'static str) -> Result<u32> {
         let at = self.at;
         let count = self.compressed()?;
         if count > MAX_CLR_SIG_PARAMS {
             return Err(SigError::ListCeiling { at, list, count });
         }
-        let reserve = (count as usize).min(self.blob.len() - self.at);
-        Ok((count, reserve))
+        Ok(count)
     }
 
     /// A `TypeDefOrRefOrSpecEncoded` token (II.23.2.8).
@@ -899,11 +901,11 @@ impl<'a> Cursor<'a> {
             e::GENERICINST => {
                 let generic = self.ty()?;
                 let count_at = self.at;
-                let (count, reserve) = self.count("generic arguments")?;
+                let count = self.count("generic arguments")?;
                 if count == 0 {
                     return Err(SigError::EmptyTypeArguments { at: count_at });
                 }
-                let mut args = Vec::with_capacity(reserve);
+                let mut args = Vec::new();
                 for _ in 0..count {
                     args.push(self.ty()?);
                 }
@@ -920,19 +922,19 @@ impl<'a> Cursor<'a> {
                     self.note(rank_at, NonCanonicalKind::ArrayRankZero);
                 }
                 let sizes_at = self.at;
-                let (count, reserve) = self.count("array sizes")?;
+                let count = self.count("array sizes")?;
                 if count > rank {
                     self.note(
                         sizes_at,
                         NonCanonicalKind::ArraySizesPastRank { rank, sizes: count },
                     );
                 }
-                let mut sizes = Vec::with_capacity(reserve);
+                let mut sizes = Vec::new();
                 for _ in 0..count {
                     sizes.push(self.compressed()?);
                 }
                 let bounds_at = self.at;
-                let (count, reserve) = self.count("array lower bounds")?;
+                let count = self.count("array lower bounds")?;
                 if count > rank {
                     self.note(
                         bounds_at,
@@ -942,7 +944,7 @@ impl<'a> Cursor<'a> {
                         },
                     );
                 }
-                let mut lower_bounds = Vec::with_capacity(reserve);
+                let mut lower_bounds = Vec::new();
                 for _ in 0..count {
                     lower_bounds.push(self.signed()?);
                 }
@@ -976,9 +978,9 @@ impl<'a> Cursor<'a> {
         } else {
             0
         };
-        let (count, reserve) = self.count("parameters")?;
+        let count = self.count("parameters")?;
         let ret = self.ty()?;
-        let mut params = Vec::with_capacity(reserve);
+        let mut params = Vec::new();
         let mut required_params = count;
         // Before the sentinel: each parameter's element type is read here,
         // so a `SENTINEL` in its place ends the required ones. After it,

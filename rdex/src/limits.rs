@@ -1245,14 +1245,18 @@ pub const MAX_CLR_SIG_PARAMS: u32 = 1024;
 ///   signatures, `tests/clr_metadata_host_oracle.rs`'s printout) is 124
 ///   bytes (`mscorlib.dll`); the winmd files reach 69;
 /// * the dearest tree a blob at this ceiling can hold (1,024 parameters of
-///   60 generic arguments, 64,516 bytes, 63,489 nodes) holds 3.9 MiB at
-///   the decode's peak (`tests/clr_metadata_memory.rs`, which holds it
-///   under a cap), about 62 bytes a blob byte.
+///   60 generic arguments, 64,516 bytes, 63,489 nodes) holds 4.1 MiB at
+///   the decode's peak, about 67 bytes a blob byte (3.9 MiB before task R9
+///   slice T2 fix round 2, when lists still reserved from their counts; a
+///   list now grows as it decodes, so a signature that fails holds what it
+///   read: 63 nested lists each declaring 1,024 entries held 3.9 MiB at the
+///   failure then, 156 bytes now). `tests/clr_metadata_memory.rs` holds
+///   both under caps.
 ///
 /// **Why 64 KiB and not closer to 124 bytes:** the ceiling must not refuse
 /// what [`MAX_CLR_SIG_PARAMS`] admits. A 1,024-parameter signature whose
 /// parameters are small generic instantiations needs tens of kilobytes. At
-/// 64 KiB, one decode holds at most about 4 MiB, against more than 4 GB
+/// 64 KiB, one decode holds at most about 4.1 MiB, against more than 4 GB
 /// without it, and the margin over the measured maximum is 528 times. SRM
 /// has no such bound, so the host oracle pins a blob one byte over the
 /// ceiling as a measured divergence.

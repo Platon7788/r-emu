@@ -650,9 +650,9 @@ pub const FUNCTION_MAP_VTABLE_NAME_AMBIGUOUS: &str = "PE0095";
 // The .NET metadata block, `PE0100`..`PE0109`, reserved by the wave's controller
 // (task 11b holds `PE0110`..`PE0119`): wave 6 task 12 (managed images, the
 // .NET metadata tables) issued `PE0100`..`PE0105`, task R9 slice T1 (the
-// signature decoder) `PE0106`..`PE0107`. `PE0108`..`PE0109` are unissued;
-// the controller holds them for work in flight elsewhere, and R9 slice T2's
-// four codes would not fit in two, so T2 took `PE0130`.. below.
+// signature decoder) `PE0106`..`PE0107`. `PE0108`..`PE0109` are unissued:
+// R9 slice T2 needs four codes and the block has two left, so T2 took
+// `PE0130`.. below.
 /// `PE0100`.
 pub const CLR_METADATA_MALFORMED: &str = "PE0100";
 /// `PE0101`.
@@ -692,9 +692,8 @@ pub const PDATA_BEGIN_IN_FILLER: &str = "PE0116";
 /// `PE0120`.
 pub const IMPORT_DESCRIPTOR_UNNAMED: &str = "PE0120";
 // Task R9 slice T2 (custom-attribute and constant values, the interop
-// tables), in a block of its own: four codes do not fit the two the .NET
-// block has unissued, which the controller holds for work in flight.
-// Allocated at merge, renumbered then if taken.
+// tables), in a block of its own: T2 needs four codes and the .NET block has
+// two left. Allocated at merge, renumbered then if taken.
 /// `PE0130`.
 pub const CLR_VALUE_MALFORMED: &str = "PE0130";
 /// `PE0131`.

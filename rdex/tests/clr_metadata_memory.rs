@@ -288,9 +288,11 @@ use rdex::clr_metadata::sig::{SigError, decode_method_signature};
 use rdex::limits::{MAX_CLR_SIG_BYTES, MAX_CLR_SIG_PARAMS};
 
 /// What the dearest signature at `MAX_CLR_SIG_BYTES` holds at the decode's
-/// peak, measured 2026-09-24 on this host. The one place this number is
-/// written; `MAX_CLR_SIG_BYTES`'s doc quotes this test.
-const DEAREST_SIGNATURE_BYTES: usize = 4_063_718;
+/// peak, measured 2026-09-24 on this host and re-taken on 2026-09-27 (task
+/// R9 slice T2 fix round 2: lists grow as they decode; 4,063,718 before).
+/// The one place this number is written; `MAX_CLR_SIG_BYTES`'s doc quotes
+/// this test.
+const DEAREST_SIGNATURE_BYTES: usize = 4_325_376;
 
 /// The cap: the measurement plus about a third, as for a row above.
 const SIGNATURE_BYTES_CAP: usize = DEAREST_SIGNATURE_BYTES + DEAREST_SIGNATURE_BYTES / 3;
@@ -548,3 +550,41 @@ fn a_hostile_value_that_fails_holds_no_more_than_the_dearest_that_succeeds() {
         );
     }
 }
+
+/// The signature decoder's failing path (task R9 slice T2 fix round 2,
+/// re-review m1): 63 nested `GENERICINST`s, each declaring
+/// `MAX_CLR_SIG_PARAMS` arguments of which only the first is there (the
+/// next level), then an `END` where a type stands, in a blob padded to the
+/// ceiling. What the decode read before it failed is 252 bytes; what it
+/// holds at the failure must be of that order, not a reservation per
+/// declared count.
+#[test]
+fn a_hostile_signature_that_fails_holds_no_more_than_it_read() {
+    let _serial = serial();
+    let mut blob = Vec::new();
+    for _ in 0..63 {
+        blob.extend_from_slice(&[0x15, 0x08]);
+        blob.extend(compressed(MAX_CLR_SIG_PARAMS));
+    }
+    blob.push(0x00);
+    blob.resize(MAX_CLR_SIG_BYTES, 0);
+    let (result, peak) =
+        peak_of(|| rdex::clr_metadata::sig::decode_type_spec_signature(&blob).map(drop));
+    assert!(
+        matches!(result, Err(SigError::UnexpectedElementType { .. })),
+        "{result:?}"
+    );
+    eprintln!(
+        "a failing hostile signature (63 nested lists of 1,024 declared) peaks at {peak} bytes"
+    );
+    assert!(
+        peak <= FAILING_SIGNATURE_CAP,
+        "a failing hostile signature peaks at {peak} bytes, above {FAILING_SIGNATURE_CAP}: a list reserved from the count it declares, not from what it read"
+    );
+}
+
+/// What a signature that read 252 bytes and failed may hold: its lists
+/// grown as they decode (one element each here, a few words apiece), with
+/// room to spare, and three orders of magnitude under 63 reservations of
+/// 1,024 entries.
+const FAILING_SIGNATURE_CAP: usize = 64 * 1024;

@@ -2535,8 +2535,8 @@ use rdex::clr_metadata::attributes::{
     DecodedValue, EnumName, LocalTypes, NamedArgKind,
 };
 use rdex::clr_metadata::interop::{
-    self, CharSet, ClrReadLimits, InteropDeparture, InteropTables, LayoutKind, MappingSwitch,
-    PInvokeCallConv,
+    self, CharSet, ClrReadLimits, InteropDeparture, InteropEntry, InteropTables, LayoutKind,
+    MappingSwitch, PInvokeCallConv,
 };
 use rdex::clr_metadata::table;
 
@@ -2902,20 +2902,19 @@ fn interop_lines(
             esc(&m.name)
         ));
     }
-    let default_of = |parent: Token| match tables.withheld(table::CONSTANT, parent) {
-        Some(_) => "withheld".to_string(),
-        None => tok(tables.constant_of(parent).map(|c| c.token)),
+    let default_of = |parent: Token| match tables.constant_of(parent) {
+        InteropEntry::Row(c) => tok(Some(c.token)),
+        InteropEntry::Absent => tok(None),
+        InteropEntry::Withheld(_) => "withheld".to_string(),
     };
     for ty in &image.types {
-        let layout = match tables.withheld(table::CLASS_LAYOUT, ty.token) {
-            Some(InteropDeparture::ValueOutOfRange { .. }) => "refused".to_string(),
-            Some(_) => "withheld".to_string(),
-            None => {
-                let (pack, size) = tables
-                    .layout_of(ty.token)
-                    .map_or((0, 0), |l| (l.packing_size, l.class_size));
-                format!("{pack}\t{size}")
+        let layout = match tables.layout_of(ty.token) {
+            InteropEntry::Row(l) => format!("{}\t{}", l.packing_size, l.class_size),
+            InteropEntry::Absent => "0\t0".to_string(),
+            InteropEntry::Withheld(InteropDeparture::ValueOutOfRange { .. }) => {
+                "refused".to_string()
             }
+            InteropEntry::Withheld(_) => "withheld".to_string(),
         };
         lines.push(format!(
             "layout\t{}\t{layout}\t{}",
@@ -2923,13 +2922,13 @@ fn interop_lines(
             layout_number(ty.layout_kind())
         ));
         for f in &ty.fields {
-            let offset = match tables.withheld(table::FIELD_LAYOUT, f.token) {
-                Some(InteropDeparture::ValueOutOfRange { .. }) => "-1".to_string(),
-                Some(_) => "withheld".to_string(),
-                None => tables
-                    .offset_of(f.token)
-                    .map_or(-1i64, |l| i64::from(l.offset))
-                    .to_string(),
+            let offset = match tables.offset_of(f.token) {
+                InteropEntry::Row(l) => l.offset.to_string(),
+                InteropEntry::Absent => "-1".to_string(),
+                InteropEntry::Withheld(InteropDeparture::ValueOutOfRange { .. }) => {
+                    "-1".to_string()
+                }
+                InteropEntry::Withheld(_) => "withheld".to_string(),
             };
             lines.push(format!("offset\t{}\t{offset}", tok(Some(f.token))));
             lines.push(format!(
@@ -2939,10 +2938,11 @@ fn interop_lines(
             ));
         }
         for m in &ty.methods {
-            if tables.withheld(table::IMPL_MAP, m.token).is_some() {
+            let import = tables.import_of(m.token);
+            if let InteropEntry::Withheld(_) = import {
                 lines.push(format!("import\t{}\twithheld", tok(Some(m.token))));
             }
-            if let Some(row) = tables.import_of(m.token)
+            if let InteropEntry::Row(row) = import
                 && !(row.flags == 0 && row.import_name.is_empty() && row.module.is_nil())
             {
                 if row.supports_last_error() {

@@ -54,9 +54,12 @@
 //!   reader, which keeps the row's four bytes as written and every other
 //!   row. The host oracle's hostile-image leg compares both with SRM.
 //!
-//! Each withheld entry is named: [`InteropTables::withheld`] says why a
-//! key answers nothing, and [`InteropTables::diagnostics`] carries one
-//! `PE0133` entry per table with withheld keys (the count and the first).
+//! Each withheld entry is named: every keyed lookup answers an
+//! [`InteropEntry`] — the row, [`InteropEntry::Absent`], or
+//! [`InteropEntry::Withheld`] with the departure — so a caller cannot read a
+//! withheld key as a missing one (fix round 2), and
+//! [`InteropTables::diagnostics`] carries one `PE0133` entry per table with
+//! withheld keys (how many keys, and the first).
 //! One invalid entry never costs the file its other rows — the project's
 //! standing rule (fix round 1, review M2).
 //!
@@ -285,8 +288,9 @@ pub struct ClassLayoutRow {
     /// ECMA-335; any other value is kept and recorded
     /// ([`InteropDeparture::PackingSize`]).
     pub packing_size: u16,
-    /// `ClassSize`, as written. Above `i32::MAX` the row is withheld from
-    /// [`InteropTables::layout_of`] ([`InteropDeparture::ValueOutOfRange`]).
+    /// `ClassSize`, as written. Above `i32::MAX` the row is withheld:
+    /// [`InteropTables::layout_of`] answers [`InteropEntry::Withheld`]
+    /// ([`InteropDeparture::ValueOutOfRange`]).
     pub class_size: u32,
     /// `Parent`: the `TypeDef` it lays out.
     pub parent: Token,
@@ -299,8 +303,8 @@ pub struct FieldLayoutRow {
     /// Its token (`0x10……`).
     pub token: Token,
     /// `Offset`, in bytes from the start of the instance, as written. Above
-    /// `i32::MAX` the row is withheld from [`InteropTables::offset_of`]
-    /// ([`InteropDeparture::ValueOutOfRange`]).
+    /// `i32::MAX` the row is withheld: [`InteropTables::offset_of`] answers
+    /// [`InteropEntry::Withheld`] ([`InteropDeparture::ValueOutOfRange`]).
     pub offset: u32,
     /// `Field`: the `Field` it places.
     pub field: Token,
@@ -488,10 +492,35 @@ fn find(index: &[(Token, u32)], key: Token) -> Option<usize> {
         .map(|at| index[at].1 as usize)
 }
 
+/// What a keyed interop lookup answers: the key's row, no row, or a row the
+/// reader **withheld** — three answers a caller cannot confuse (task R9
+/// slice T2 fix round 2, re-review I1). There is no `Option` form and no
+/// `Default`: a withheld key reads as "no row" only where a caller writes
+/// so.
+///
+/// **The rule for the slices built on these lookups** (T3b's layouts and
+/// enum constants, T4's imports, T8's `DllImport`s): an
+/// [`InteropEntry::Withheld`] answer refuses or degrades the seed built from
+/// it, **by name** — the departure carries the row, the column and the
+/// value, or the key and how many rows name it — and is never read as
+/// [`InteropEntry::Absent`]'s default (default packing, a computed size, no
+/// constant, not a P/Invoke).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub enum InteropEntry<'a, T> {
+    /// The key's one row.
+    Row(&'a T),
+    /// No row names the key.
+    Absent,
+    /// Rows name the key, and the reader withheld the answer: why.
+    Withheld(&'a InteropDeparture),
+}
+
 impl InteropTables {
     /// Why `key` answers nothing in `table`'s lookup (`IMPL_MAP`,
     /// `CLASS_LAYOUT`, `FIELD_LAYOUT` or `CONSTANT`), when it is withheld:
-    /// the departure that withheld it.
+    /// the departure that withheld it. The lookups below answer the same
+    /// through [`InteropEntry::Withheld`].
     pub fn withheld(&self, table: u8, key: Token) -> Option<&InteropDeparture> {
         let at = self.withheld.partition_point(|&(k, _)| k < (table, key));
         self.withheld
@@ -500,12 +529,32 @@ impl InteropTables {
             .map(|&(_, d)| &self.departures[d as usize])
     }
 
-    /// The `ImplMap` row of `method` (a `MethodDef` token), if it has one.
-    pub fn import_of(&self, method: Token) -> Option<&ImplMapRow> {
-        find(&self.by_member, method).map(|at| &self.impl_maps[at])
+    /// The three-way answer of one keyed lookup.
+    fn entry<'a, T>(
+        &'a self,
+        table: u8,
+        index: &[(Token, u32)],
+        rows: &'a [T],
+        key: Token,
+    ) -> InteropEntry<'a, T> {
+        if let Some(why) = self.withheld(table, key) {
+            return InteropEntry::Withheld(why);
+        }
+        match find(index, key) {
+            Some(at) => InteropEntry::Row(&rows[at]),
+            None => InteropEntry::Absent,
+        }
+    }
+
+    /// The `ImplMap` row of `method` (a `MethodDef` token): its row, none
+    /// (the method is not a P/Invoke), or withheld (two rows name it).
+    pub fn import_of(&self, method: Token) -> InteropEntry<'_, ImplMapRow> {
+        self.entry(table::IMPL_MAP, &self.by_member, &self.impl_maps, method)
     }
 
     /// The `ModuleRef` row a token names, if it is one of this module's.
+    /// Not keyed: a token is a row number, and no `ModuleRef` is ever
+    /// withheld, so this is the one lookup without an [`InteropEntry`].
     pub fn module_ref(&self, token: Token) -> Option<&ModuleRefRow> {
         if token.table() != table::MODULE_REF || token.is_nil() {
             return None;
@@ -513,20 +562,29 @@ impl InteropTables {
         self.module_refs.get(token.rid() as usize - 1)
     }
 
-    /// The `ClassLayout` row of `ty` (a `TypeDef` token), if it has one.
-    pub fn layout_of(&self, ty: Token) -> Option<&ClassLayoutRow> {
-        find(&self.by_type, ty).map(|at| &self.class_layouts[at])
+    /// The `ClassLayout` row of `ty` (a `TypeDef` token): its row, none (the
+    /// default packing and a computed size apply), or withheld (two rows
+    /// name it, or its `ClassSize` is past `i32::MAX`).
+    pub fn layout_of(&self, ty: Token) -> InteropEntry<'_, ClassLayoutRow> {
+        self.entry(table::CLASS_LAYOUT, &self.by_type, &self.class_layouts, ty)
     }
 
-    /// The `FieldLayout` row of `field` (a `Field` token), if it has one.
-    pub fn offset_of(&self, field: Token) -> Option<&FieldLayoutRow> {
-        find(&self.by_field, field).map(|at| &self.field_layouts[at])
+    /// The `FieldLayout` row of `field` (a `Field` token): its row, none (no
+    /// explicit offset), or withheld (two rows name it, or its `Offset` is
+    /// past `i32::MAX`).
+    pub fn offset_of(&self, field: Token) -> InteropEntry<'_, FieldLayoutRow> {
+        self.entry(
+            table::FIELD_LAYOUT,
+            &self.by_field,
+            &self.field_layouts,
+            field,
+        )
     }
 
     /// The `Constant` row of `parent` (a `Field`, `Param` or `Property`
-    /// token), if it has one.
-    pub fn constant_of(&self, parent: Token) -> Option<&ConstantRow> {
-        find(&self.by_parent, parent).map(|at| &self.constants[at])
+    /// token): its row, none (no constant), or withheld (two rows name it).
+    pub fn constant_of(&self, parent: Token) -> InteropEntry<'_, ConstantRow> {
+        self.entry(table::CONSTANT, &self.by_parent, &self.constants, parent)
     }
 }
 
@@ -650,12 +708,15 @@ fn withheld_diagnostics(
     let mut out = Diagnostics::new();
     for run in withheld.chunk_by(|a, b| a.0.0 == b.0.0) {
         let table = run[0].0.0;
+        // Keys, not records: a key both out of range and named twice has two
+        // records and is one withheld key (fix round 2, re-review n1).
+        let keys = run.chunk_by(|a, b| a.0 == b.0).count();
         out.push(Refusal::degraded(
             "directory 14 (COM_DESCRIPTOR) metadata",
             format!(
                 "{} (0x{table:02X}) entries withheld from their lookup: {} (the first: {}); every other row is read",
                 table_name(table),
-                run.len(),
+                keys,
                 departures[run[0].1 as usize]
             ),
             diagnostics::CLR_INTEROP_ENTRY_WITHHELD,

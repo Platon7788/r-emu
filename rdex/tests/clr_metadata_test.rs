@@ -2032,8 +2032,16 @@ fn the_signature_fixture_decodes_to_what_its_source_declares() {
 // ===========================================================================
 
 use rdex::clr_metadata::interop::{
-    ClrReadLimits, InteropDeparture, PInvokeCallConv, read_clr_interop,
+    ClrReadLimits, InteropDeparture, InteropEntry, PInvokeCallConv, read_clr_interop,
 };
+
+/// The row an entry answers, or a failure naming what it answered.
+fn row<T: std::fmt::Debug>(entry: InteropEntry<'_, T>) -> &T {
+    match entry {
+        InteropEntry::Row(row) => row,
+        other => panic!("expected a row, the lookup answered {other:?}"),
+    }
+}
 
 /// A root holding only `rows` of `table`, each row's bytes given.
 fn interop_root(table_rows: &[(u8, Vec<Vec<u8>>)]) -> Vec<u8> {
@@ -2093,17 +2101,16 @@ fn an_interop_row_is_found_by_its_key_whatever_the_order_and_departures_are_name
         ),
     ]);
     let tables = read_clr_interop(&root, &ClrReadLimits::new()).expect("reads");
-    let layout = tables
-        .layout_of(Token::new(table::TYPE_DEF, 1))
-        .expect("TypeDef 1's layout");
+    let layout = row(tables.layout_of(Token::new(table::TYPE_DEF, 1)));
     assert_eq!((layout.packing_size, layout.class_size), (3, 4));
     assert_eq!(
-        tables
-            .layout_of(Token::new(table::TYPE_DEF, 2))
-            .map(|l| l.class_size),
-        Some(16)
+        row(tables.layout_of(Token::new(table::TYPE_DEF, 2))).class_size,
+        16
     );
-    assert!(tables.layout_of(Token::new(table::TYPE_DEF, 3)).is_none());
+    assert_eq!(
+        tables.layout_of(Token::new(table::TYPE_DEF, 3)),
+        InteropEntry::Absent
+    );
     // In the order the reader meets them: a row's own departure as it is
     // read, a table's order once its rows are.
     assert_eq!(
@@ -2122,16 +2129,12 @@ fn an_interop_row_is_found_by_its_key_whatever_the_order_and_departures_are_name
             },
         ]
     );
-    let constant = tables
-        .constant_of(Token::new(table::FIELD, 1))
-        .expect("Field 1's constant");
+    let constant = row(tables.constant_of(Token::new(table::FIELD, 1)));
     assert_eq!(
         constant.decode().expect("an I4").value,
         rdex::clr_metadata::attributes::ConstantValue::I4(7)
     );
-    let import = tables
-        .import_of(Token::new(table::METHOD_DEF, 1))
-        .expect("MethodDef 1's import");
+    let import = row(tables.import_of(Token::new(table::METHOD_DEF, 1)));
     assert!(import.supports_last_error());
     assert_eq!(import.calling_convention(), PInvokeCallConv::Winapi);
     assert_eq!(import.import_name, "T");
@@ -2167,8 +2170,16 @@ fn an_interop_key_named_twice_or_a_value_past_i32_is_withheld_and_the_rest_read(
     let tables = read_clr_interop(&root, &ClrReadLimits::new()).expect("the file is read");
     let ty = |rid| Token::new(table::TYPE_DEF, rid);
     let field = |rid| Token::new(table::FIELD, rid);
-    // TypeDef 1: named by two rows, withheld.
-    assert!(tables.layout_of(ty(1)).is_none());
+    // Every lookup answers withheld apart from absent (fix round 2,
+    // re-review I1). TypeDef 1: named by two rows, withheld.
+    assert_eq!(
+        tables.layout_of(ty(1)),
+        InteropEntry::Withheld(&InteropDeparture::DuplicateKey {
+            table: table::CLASS_LAYOUT,
+            key: ty(1),
+            rows: 2
+        })
+    );
     assert_eq!(
         tables.withheld(table::CLASS_LAYOUT, ty(1)),
         Some(&InteropDeparture::DuplicateKey {
@@ -2177,11 +2188,12 @@ fn an_interop_key_named_twice_or_a_value_past_i32_is_withheld_and_the_rest_read(
             rows: 2
         })
     );
+    // A TypeDef no row names is absent, not withheld.
+    assert_eq!(tables.layout_of(ty(9)), InteropEntry::Absent);
     // TypeDef 2: its size past i32::MAX, withheld; the row keeps its bytes.
-    assert!(tables.layout_of(ty(2)).is_none());
     assert_eq!(
-        tables.withheld(table::CLASS_LAYOUT, ty(2)),
-        Some(&InteropDeparture::ValueOutOfRange {
+        tables.layout_of(ty(2)),
+        InteropEntry::Withheld(&InteropDeparture::ValueOutOfRange {
             row: Token::new(table::CLASS_LAYOUT, 3),
             column: "ClassSize",
             value: 0x8000_0000
@@ -2189,22 +2201,19 @@ fn an_interop_key_named_twice_or_a_value_past_i32_is_withheld_and_the_rest_read(
     );
     assert_eq!(tables.class_layouts[2].class_size, 0x8000_0000);
     // TypeDef 3 (exactly i32::MAX) and 4 are read.
-    assert_eq!(
-        tables.layout_of(ty(3)).map(|l| l.class_size),
-        Some(0x7FFF_FFFF)
-    );
-    assert_eq!(tables.layout_of(ty(4)).map(|l| l.packing_size), Some(4));
+    assert_eq!(row(tables.layout_of(ty(3))).class_size, 0x7FFF_FFFF);
+    assert_eq!(row(tables.layout_of(ty(4))).packing_size, 4);
     assert!(tables.withheld(table::CLASS_LAYOUT, ty(3)).is_none());
     // Field 1: its offset past i32::MAX, withheld; field 2 is read.
-    assert!(tables.offset_of(field(1)).is_none());
     assert!(matches!(
-        tables.withheld(table::FIELD_LAYOUT, field(1)),
-        Some(InteropDeparture::ValueOutOfRange {
+        tables.offset_of(field(1)),
+        InteropEntry::Withheld(InteropDeparture::ValueOutOfRange {
             column: "Offset",
             ..
         })
     ));
-    assert_eq!(tables.offset_of(field(2)).map(|l| l.offset), Some(8));
+    assert_eq!(row(tables.offset_of(field(2))).offset, 8);
+    assert_eq!(tables.offset_of(field(7)), InteropEntry::Absent);
     // The same key in another table is not withheld by this one.
     assert!(tables.withheld(table::CONSTANT, field(1)).is_none());
     // Named: one PE0133 entry per table with withheld keys.
@@ -2241,4 +2250,73 @@ fn the_interop_readers_rows_budget_is_the_callers_and_exact() {
         .expect_err("past the budget");
     assert_eq!(error, ClrMetadataError::RowsBudget { rows: 2, budget: 1 });
     assert_eq!(error.code(), "PE0101");
+}
+
+/// Every keyed lookup answers a withheld key apart from an absent one
+/// (fix round 2, re-review I1): `import_of`, `layout_of`, `offset_of` and
+/// `constant_of` each answer `Row`, `Absent` or `Withheld` with the
+/// departure. And a key withheld for two reasons (named twice, one row out
+/// of range) is one withheld key in `PE0133`'s count, its first reason
+/// answered (re-review n1).
+#[test]
+fn every_interop_lookup_answers_withheld_apart_from_absent() {
+    let field_layout =
+        |offset: u32, field: u16| [&offset.to_le_bytes()[..], &field.to_le_bytes()].concat();
+    // Constant: I4, parent Field 1 (HasConstant tag 0), value at #Blob 1.
+    let constant = vec![0x08, 0x00, 0x04, 0x00, 0x01, 0x00];
+    // ImplMap: Winapi, MethodDef 1 (MemberForwarded tag 1), name "T",
+    // ModuleRef 1.
+    let import = vec![0x00, 0x01, 0x03, 0x00, 0x01, 0x00, 0x01, 0x00];
+    let root = interop_root(&[
+        (
+            table::CLASS_LAYOUT,
+            vec![class_layout(0, 0x8000_0000, 5), class_layout(0, 4, 5)],
+        ),
+        (
+            table::FIELD_LAYOUT,
+            vec![field_layout(4, 3), field_layout(8, 3)],
+        ),
+        (table::CONSTANT, vec![constant.clone(), constant]),
+        (table::IMPL_MAP, vec![import.clone(), import]),
+    ]);
+    let tables = read_clr_interop(&root, &ClrReadLimits::new()).expect("the file is read");
+    let ty = |rid| Token::new(table::TYPE_DEF, rid);
+    let field = |rid| Token::new(table::FIELD, rid);
+    let method = |rid| Token::new(table::METHOD_DEF, rid);
+    let doubled = |table, key| InteropDeparture::DuplicateKey {
+        table,
+        key,
+        rows: 2,
+    };
+    // ClassLayout: withheld for both reasons; the first found answers.
+    assert_eq!(
+        tables.layout_of(ty(5)),
+        InteropEntry::Withheld(&InteropDeparture::ValueOutOfRange {
+            row: Token::new(table::CLASS_LAYOUT, 1),
+            column: "ClassSize",
+            value: 0x8000_0000
+        })
+    );
+    assert_eq!(tables.layout_of(ty(6)), InteropEntry::Absent);
+    let d = doubled(table::FIELD_LAYOUT, field(3));
+    assert_eq!(tables.offset_of(field(3)), InteropEntry::Withheld(&d));
+    assert_eq!(tables.offset_of(field(4)), InteropEntry::Absent);
+    let d = doubled(table::CONSTANT, field(1));
+    assert_eq!(tables.constant_of(field(1)), InteropEntry::Withheld(&d));
+    assert_eq!(tables.constant_of(field(2)), InteropEntry::Absent);
+    let d = doubled(table::IMPL_MAP, method(1));
+    assert_eq!(tables.import_of(method(1)), InteropEntry::Withheld(&d));
+    assert_eq!(tables.import_of(method(2)), InteropEntry::Absent);
+    // PE0133 counts keys: one per table here, TypeDef 5's two records
+    // included.
+    let text = tables.diagnostics.to_string();
+    assert_eq!(tables.diagnostics.len(), 4, "{text}");
+    for name in ["ClassLayout", "FieldLayout", "Constant", "ImplMap"] {
+        assert!(
+            text.contains(&format!("{name} (0x"))
+                && text.contains("withheld from their lookup: 1 "),
+            "{name}: {text}"
+        );
+    }
+    assert!(!text.contains("withheld from their lookup: 2"), "{text}");
 }

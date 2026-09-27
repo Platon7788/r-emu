@@ -11052,4 +11052,313 @@ reason: unobservable — b is what a already is
         let source = format!("let fixture = r\"col{}col\";", spaces(6));
         assert_eq!(baked_runs_in(&source), Vec::new());
     }
+
+    // --- No reservation from a count the file declares (task R9 slice T2
+    // fix round 2, the owner's structural guard) -----------------------------
+
+    /// The calls that reserve memory ahead of the entries that fill it.
+    const RESERVING_CALLS: [&str; 3] = ["with_capacity(", ".reserve(", ".reserve_exact("];
+
+    /// One reservation site: its line, the call, and its size argument with
+    /// whitespace collapsed.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Reservation {
+        line: usize,
+        call: &'static str,
+        size: String,
+    }
+
+    /// The text from `open_at` (just past an opening bracket) to its
+    /// matching `close`, or `None` when the text ends first.
+    fn bracketed(source: &str, open_at: usize, open: char, close: char) -> Option<&str> {
+        let mut depth = 1usize;
+        for (at, c) in source[open_at..].char_indices() {
+            if c == open {
+                depth += 1;
+            } else if c == close {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&source[open_at..open_at + at]);
+                }
+            }
+        }
+        None
+    }
+
+    /// A size argument as the scan compares it: whitespace collapsed, and
+    /// the trailing comma of rustfmt's one-argument-per-line form dropped.
+    fn collapsed(size: &str) -> String {
+        let size = size.split_whitespace().collect::<Vec<_>>().join(" ");
+        size.trim_end_matches(',').trim().to_string()
+    }
+
+    /// Every reservation in `source` before its `#[cfg(test)]` line and
+    /// outside `//` comments: `with_capacity(n)`, `.reserve(n)`,
+    /// `.reserve_exact(n)` and `vec![x; n]`, each with its size argument.
+    fn reservations_in(source: &str) -> Vec<Reservation> {
+        let code: String = source
+            .lines()
+            .take_while(|l| l.trim() != "#[cfg(test)]")
+            .map(|l| l.find("//").map_or(l, |at| &l[..at]))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let line_of = |at: usize| code[..at].matches('\n').count() + 1;
+        let mut found = Vec::new();
+        for call in RESERVING_CALLS {
+            for (at, _) in code.match_indices(call) {
+                if let Some(size) = bracketed(&code, at + call.len(), '(', ')') {
+                    found.push(Reservation {
+                        line: line_of(at),
+                        call,
+                        size: collapsed(size),
+                    });
+                }
+            }
+        }
+        for (at, _) in code.match_indices("vec![") {
+            let Some(inner) = bracketed(&code, at + "vec![".len(), '[', ']') else {
+                continue;
+            };
+            // `vec![x; n]`: the count is after the top-level `;`.
+            let mut depth = 0i32;
+            let mut semicolon = None;
+            for (i, c) in inner.char_indices() {
+                match c {
+                    '(' | '[' | '{' => depth += 1,
+                    ')' | ']' | '}' => depth -= 1,
+                    ';' if depth == 0 => semicolon = Some(i),
+                    _ => {}
+                }
+            }
+            if let Some(i) = semicolon {
+                found.push(Reservation {
+                    line: line_of(at),
+                    call: "vec![_; ",
+                    size: collapsed(&inner[i + 1..]),
+                });
+            }
+        }
+        found.sort_by_key(|r| r.line);
+        found
+    }
+
+    /// A size known when the code is compiled: an integer literal (with an
+    /// optional type suffix) or an upper-case constant, optionally `as` a
+    /// type.
+    fn is_compile_time_size(size: &str) -> bool {
+        let size = size.split(" as ").next().unwrap_or(size).trim();
+        let literal = size.starts_with(|c: char| c.is_ascii_digit())
+            && size.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        let constant = size.chars().any(|c| c.is_ascii_uppercase())
+            && size
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+        literal || constant
+    }
+
+    /// The reviewed reservations of `rdex/src/clr_metadata/` whose size is
+    /// not a compile-time constant: `(file, size, why it is bounded by
+    /// bytes already present)`. An entry covers every site in its file with
+    /// that size; an entry that covers nothing is itself a failure, so the
+    /// list cannot outlive the code it excuses.
+    const CLR_RESERVATIONS_REVIEWED: &[(&str, &str, &str)] = &[
+        (
+            "interop.rs",
+            "rows as usize",
+            "a table's rows, which open_root held to the table stream's bytes (every row is at least two bytes present), to MAX_CLR_TABLE_ROWS and to the rows budget",
+        ),
+        (
+            "interop.rs",
+            "self.tables.rows(t::MODULE_REF) as usize",
+            "the ModuleRef rows, held by open_root as every table's are",
+        ),
+        (
+            "interop.rs",
+            "all.len()",
+            "the keys already read, one per row read",
+        ),
+        (
+            "mod.rs",
+            "rows as usize",
+            "the TypeSpec rows, held by open_root as every table's are",
+        ),
+        (
+            "mod.rs",
+            "usize::from(stream_count)",
+            "the stream headers, held to MAX_CLR_STREAMS before this line",
+        ),
+        (
+            "mod.rs",
+            "owners as usize",
+            "an owner table's rows, held by open_root",
+        ),
+        (
+            "mod.rs",
+            "type_rows as usize",
+            "the TypeDef rows, held by open_root",
+        ),
+        (
+            "mod.rs",
+            "self.tables.rows(t::TYPE_REF) as usize",
+            "the TypeRef rows, held by open_root",
+        ),
+        (
+            "mod.rs",
+            "param_lists.len()",
+            "one list per MethodDef row already read",
+        ),
+        (
+            "mod.rs",
+            "range.len()",
+            "a member list's range, which lists() held inside the member table's rows",
+        ),
+        (
+            "mod.rs",
+            "field_lists[index].len()",
+            "a member list's range, held inside the Field rows",
+        ),
+        (
+            "mod.rs",
+            "method_lists[index].len()",
+            "a member list's range, held inside the MethodDef rows",
+        ),
+        ("mod.rs", "types.len()", "one name per TypeDef already read"),
+        (
+            "mod.rs",
+            "length",
+            "a full name's length, charged to MAX_CLR_HEAP_BYTES_COPIED on the line before",
+        ),
+        (
+            "mod.rs",
+            "self.tables.rows(t::MEMBER_REF) as usize",
+            "the MemberRef rows, held by open_root",
+        ),
+        (
+            "mod.rs",
+            "self.tables.rows(t::CUSTOM_ATTRIBUTE) as usize",
+            "the CustomAttribute rows, held by open_root",
+        ),
+        (
+            "mod.rs",
+            "self.tables.rows(t::ASSEMBLY_REF) as usize",
+            "the AssemblyRef rows, held by open_root",
+        ),
+    ];
+
+    /// **No reader in `rdex/src/clr_metadata/` reserves memory from a
+    /// count the file declares** (task R9 slice T2 fix round 2; the
+    /// owner's structural guard). Round 0 of that slice reserved each
+    /// array's declared count before reading an element: sixteen nested
+    /// arrays each claiming every byte left held 33.5 MB at the failure of a
+    /// 64 KiB value whose ceiling promised 3 MiB, and T1's signature decoder
+    /// did the same (4.1 MB, fix round 2). A ceiling that bounds the result
+    /// and not the work in flight is T1's I2 again; this makes the class
+    /// visible where it is written.
+    ///
+    /// Every `with_capacity(n)`, `.reserve(n)`, `.reserve_exact(n)` and
+    /// `vec![x; n]` in the directory must have a compile-time size or an
+    /// entry in [`CLR_RESERVATIONS_REVIEWED`] saying why `n` is bounded by
+    /// bytes already present.
+    ///
+    /// **What it does not see**, being a text scan: a reservation through a
+    /// helper or another form (`Vec::from_iter` over a declared range,
+    /// `iter::repeat(..).take(n).collect()`, `resize(n, ..)`,
+    /// `String::from_utf8(vec_of_len_n)` built elsewhere); code after a
+    /// `#[cfg(test)]` line; the rest of a line after a `//` inside a string
+    /// literal; and whether a reviewed size really is bounded. The entry's
+    /// reason is a claim a reviewer checks. A renamed variable leaves its
+    /// entry covering nothing, which fails.
+    #[test]
+    fn no_clr_metadata_reader_reserves_from_a_count_the_file_declares() {
+        let dir = workspace_root().join("rdex/src/clr_metadata");
+        let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .expect("reading rdex/src/clr_metadata")
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "rs"))
+            .collect();
+        files.sort();
+        assert!(
+            files.len() >= 4,
+            "the scan found {} files in rdex/src/clr_metadata; a scan that found nothing to scan proves nothing",
+            files.len()
+        );
+        let mut offences = Vec::new();
+        let mut used = vec![false; CLR_RESERVATIONS_REVIEWED.len()];
+        let mut sites = 0usize;
+        for path in &files {
+            let name = path
+                .file_name()
+                .expect("a file")
+                .to_string_lossy()
+                .into_owned();
+            let text = std::fs::read_to_string(path).expect("reading a source file");
+            for r in reservations_in(&text) {
+                sites += 1;
+                if is_compile_time_size(&r.size) {
+                    continue;
+                }
+                match CLR_RESERVATIONS_REVIEWED
+                    .iter()
+                    .position(|&(file, size, _)| file == name && size == r.size)
+                {
+                    Some(i) => used[i] = true,
+                    None => offences.push(format!(
+                        "rdex/src/clr_metadata/{name}:{}: {}{}",
+                        r.line, r.call, r.size
+                    )),
+                }
+            }
+        }
+        assert!(
+            sites > 10,
+            "the scan found {sites} reservation sites; it is not reading the code"
+        );
+        assert!(
+            offences.is_empty(),
+            "{} reservation(s) in rdex/src/clr_metadata size memory by a value that is not a compile-time constant and is not reviewed. A count the file declares must never size a reservation: nested lists may each claim every byte left, and a value that then fails holds all of them (task R9 slice T2: 33.5 MB for a 64 KiB value). Grow the list as its entries decode (Vec::new and push). If the size is already proved against the bytes present (a table's rows after open_root, a list already read), add an entry to CLR_RESERVATIONS_REVIEWED in xtask/src/main.rs with the reason:\n{}",
+            offences.len(),
+            offences.join("\n")
+        );
+        let stale: Vec<String> = CLR_RESERVATIONS_REVIEWED
+            .iter()
+            .zip(&used)
+            .filter(|(_, used)| !**used)
+            .map(|((file, size, _), _)| format!("{file}: {size}"))
+            .collect();
+        assert!(
+            stale.is_empty(),
+            "CLR_RESERVATIONS_REVIEWED entries that cover no reservation any more (remove them, or correct the size text they name):\n{}",
+            stale.join("\n")
+        );
+    }
+
+    /// The scan's shapes, built at run time so this file holds no example
+    /// of its own.
+    #[test]
+    fn a_reservation_is_found_in_each_shape_and_a_constant_is_told_apart() {
+        let wc = ["with_", "capacity("].concat();
+        let source = format!(
+            "let a = Vec::{wc}count as usize);\nlet b = Vec::{wc}\n    64,\n);\nv.reserve(n.min(left));\nlet c = vec![None; type_rows as usize];\nlet d = vec![0u8; MAX_X];\n// Vec::{wc}hidden)\nlet e = vec![1, 2, 3];\n#[cfg(test)]\nlet f = Vec::{wc}later);\n"
+        );
+        let found = reservations_in(&source);
+        let sizes: Vec<(usize, &str)> = found.iter().map(|r| (r.line, r.size.as_str())).collect();
+        assert_eq!(
+            sizes,
+            vec![
+                (1, "count as usize"),
+                (2, "64"),
+                (5, "n.min(left)"),
+                (6, "type_rows as usize"),
+                (7, "MAX_X"),
+            ]
+        );
+        assert!(!is_compile_time_size("count as usize"));
+        assert!(!is_compile_time_size("n.min(left)"));
+        assert!(!is_compile_time_size("length"));
+        assert!(is_compile_time_size("64"));
+        assert!(is_compile_time_size("64usize"));
+        assert!(is_compile_time_size("MAX_X"));
+        assert!(is_compile_time_size("MAX_X as usize"));
+    }
 }
