@@ -234,30 +234,37 @@ impl PdataLayout {
     }
 }
 
-/// How many steps [`Fold`] follows from a primary through "nested in" and
-/// "chained to" before it stops and decodes the primary as its own unit: a
-/// hostile table can make the two relations a cycle. A rule constant, not
-/// an allocation cap.
-const FOLD_STEPS: usize = 64;
-
 /// Which unit decodes each `.pdata` entry, once the chains are known (task
-/// R13 fix round 1, the review's I-1). Indexed like `module.functions`.
+/// R13 fix rounds 1 and 2, the reviews' I-1 and I-2). Indexed like
+/// `module.functions`.
 ///
 /// An entry's unit is found from its **primary** (the entry itself, or the
-/// primary its chain names), so both doors attribute a fragment alike. A
-/// primary that is not nested is its own unit. A nested primary is folded
-/// into the unit of the entry that contains it, with its chained fragments;
-/// that entry's own chain is followed, and again if its primary is nested,
-/// up to [`FOLD_STEPS`]. A folded unit's ranges are merged, so the nested
-/// bytes are decoded once, as the container's.
+/// primary its chain names), so both doors attribute a fragment alike. Each
+/// primary has at most one successor: when it is nested, the primary of the
+/// entry that contains it. A primary with none is its own unit; every other
+/// primary takes the unit its successor resolves to — the end of the path,
+/// or, where the path closes on itself (a hostile table can chain an entry
+/// to one nested inside it), the member of that cycle with the smallest
+/// index, for every member and every path into it. The resolution is one
+/// iterative walk with three states per entry (unvisited, in progress,
+/// done): every entry is walked once, so the work is linear, and there is no
+/// step limit and no recursion.
 ///
-/// One shape is not folded: a nested entry chained to a primary that lies
-/// **outside** its container. Folding it would move that primary's own
-/// extent into another function, so it is decoded again, with its chain —
-/// once per such entry — and the image decode budget
-/// (`MAX_DECODE_BYTES_PER_IMAGE_BYTE × SizeOfImage`, `PE0063`) is what holds
-/// the total. Every nested entry is named (`PE0068`), saying which case
-/// applies.
+/// A primary whose unit is not itself is **folded** into that unit: its
+/// chained fragments join the unit's ranges, which are merged. Its own range
+/// lies inside the entry that contains it — a fragment of its successor,
+/// which is folded into the same unit, or that unit's own range — so every
+/// byte of the path or cycle is decoded once, in one unit.
+///
+/// One class is still decoded twice: a nested entry that is a **fragment**
+/// whose chain resolves to a unit other than the unit of the entry that
+/// contains it (its primary lies outside that entry, or is nested in
+/// another). Its bytes are the container's, and they are decoded again with
+/// its chain — once per such entry, because folding the chain into the
+/// container would move its primary's own extent into another function. The
+/// image decode budget (`MAX_DECODE_BYTES_PER_IMAGE_BYTE × SizeOfImage`,
+/// `PE0063`) holds those repeats. Every nested entry is named (`PE0068`),
+/// saying which case applies.
 struct Fold {
     /// Each entry's unit: the entry whose ranges decode it.
     owner: Vec<u32>,
@@ -265,6 +272,10 @@ struct Fold {
     /// sorted.
     folded: Vec<(u32, u32)>,
 }
+
+/// [`Fold`]'s resolution states, in the unit slot of an entry not yet done.
+const UNVISITED: u32 = u32::MAX;
+const IN_PROGRESS: u32 = u32::MAX - 1;
 
 impl Fold {
     fn of(
@@ -276,36 +287,56 @@ impl Fold {
     ) -> Option<Self> {
         let table = &module.functions;
         let primary = |index: usize| chains.primary_of.get(&index).copied().unwrap_or(index);
-        let unit_of = |index: usize| {
-            let start = primary(index);
-            let mut at = start;
-            for _ in 0..FOLD_STEPS {
-                let Some(outer) = layout.within[at] else {
-                    return at;
-                };
-                let next = primary(outer as usize);
-                if next == start {
-                    return start;
-                }
-                at = next;
-            }
-            start
-        };
-        let mut fold = Fold {
-            owner: Vec::with_capacity(table.len()),
-            folded: Vec::new(),
-        };
+        // The unit of every primary reached, resolved once. A table of more
+        // than `IN_PROGRESS` entries cannot be read (`MAX_EXCEPTION_DIRECTORY_SIZE`).
+        let mut unit: Vec<u32> = vec![UNVISITED; table.len()];
+        let mut path: Vec<usize> = Vec::new();
         let mut stride = checkpoint.stride(cancel::PER_ITEM);
         for index in 0..table.len() {
             if stride.tick() {
                 return None;
             }
-            let unit = unit_of(index);
+            let start = primary(index);
+            if unit[start] < IN_PROGRESS {
+                continue;
+            }
+            path.clear();
+            let mut at = start;
+            let resolved = loop {
+                match unit[at] {
+                    UNVISITED => {
+                        unit[at] = IN_PROGRESS;
+                        path.push(at);
+                        match layout.within[at] {
+                            Some(outer) => at = primary(outer as usize),
+                            None => break at,
+                        }
+                    }
+                    // The path closed on itself: `at` and everything pushed
+                    // after it are the cycle.
+                    IN_PROGRESS => {
+                        let from = path.iter().rposition(|&p| p == at).unwrap_or(0);
+                        break path[from..].iter().copied().min().unwrap_or(at);
+                    }
+                    done => break done as usize,
+                }
+            };
+            for &member in &path {
+                unit[member] = resolved as u32;
+            }
+        }
+        let mut fold = Fold {
+            owner: Vec::with_capacity(table.len()),
+            folded: Vec::new(),
+        };
+        for index in 0..table.len() {
+            let unit = unit[primary(index)] as usize;
             fold.owner.push(unit as u32);
             if primary(index) == index && unit != index {
                 fold.folded.push((unit as u32, index as u32));
             }
         }
+        drop(unit);
         if !cancel::sort_by_key_under(&mut fold.folded, |&pair| pair, checkpoint) {
             return None;
         }
@@ -345,7 +376,8 @@ impl Fold {
                         )
                     } else {
                         format!(
-                            "{inside}, and it is chained to the function at RVA {head:#x}, which lies outside that entry: its {bytes} byte(s) are decoded again, with that chain, and the image decode budget (MAX_DECODE_BYTES_PER_IMAGE_BYTE × SizeOfImage, PE0063) bounds such repeats"
+                            "{inside}, and it is a chained fragment of the entry at RVA {:#x}, whose chain is decoded in the unit of the function at RVA {head:#x}, not in that entry's: its {bytes} byte(s) are decoded again, with that chain, and the image decode budget (MAX_DECODE_BYTES_PER_IMAGE_BYTE × SizeOfImage, PE0063) bounds such repeats",
+                            table[primary(index)].begin
                         )
                     };
                     (format!("RUNTIME_FUNCTION at RVA {:#x}", entry.begin), message)
@@ -359,13 +391,18 @@ impl Fold {
     /// a nested primary is folded into it, that primary's fragments too, all
     /// sorted and merged. A folded primary's own range lies inside its
     /// container, whose unit decodes it (or, past a clip, the later entry's
-    /// does), so it is not added again.
+    /// does), so it is not added again. A folded unit can hold a range per
+    /// entry of the table: the collect and the merge tick `stride` once per
+    /// range and the sort asks `checkpoint` (review M-6); stopped, the ranges
+    /// are partial and the caller, which sees the checkpoint, refuses.
     fn ranges(
         &self,
         chains: &Chains,
         table: &[PeRuntimeFunction],
         ends: &[u32],
         unit: usize,
+        checkpoint: &Checkpoint<'_>,
+        stride: &mut cancel::Stride<'_, '_>,
     ) -> Vec<(u32, u32)> {
         let mut ranges = chains.ranges_of(table, ends, unit);
         let from = self.folded.partition_point(|&(of, _)| (of as usize) < unit);
@@ -374,6 +411,9 @@ impl Fold {
             .iter()
             .take_while(|&&(of, _)| of as usize == unit)
         {
+            if stride.tick_by(1) {
+                return ranges;
+            }
             folds = true;
             ranges.extend(
                 chains
@@ -385,9 +425,14 @@ impl Fold {
         if !folds {
             return ranges;
         }
-        ranges.sort_unstable();
+        if !cancel::sort_by_key_under(&mut ranges, |&range| range, checkpoint) {
+            return ranges;
+        }
         let mut merged: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
         for (begin, end) in ranges {
+            if stride.tick_by(1) {
+                break;
+            }
             match merged.last_mut() {
                 Some(last) if begin <= last.1 => last.1 = last.1.max(end),
                 _ => merged.push((begin, end)),
@@ -425,7 +470,14 @@ pub(crate) fn jump_tables_of_image_function(
                 return Err(PointerTablesError::Cancelled);
             };
             let unit = fold.owner[index] as usize;
-            let ranges = fold.ranges(&chains, &module.functions, &layout.ends, unit);
+            let ranges = fold.ranges(
+                &chains,
+                &module.functions,
+                &layout.ends,
+                unit,
+                &never,
+                &mut never.stride(1),
+            );
             let unit = Unit::decode(&module, &ranges, &budget, &mut sink);
             analyse(
                 &module,
@@ -1178,7 +1230,14 @@ fn run(
             if fold.owner[index] as usize != index {
                 continue;
             }
-            let ranges = fold.ranges(&chains, &module.functions, &layout.ends, index);
+            let ranges = fold.ranges(
+                &chains,
+                &module.functions,
+                &layout.ends,
+                index,
+                checkpoint,
+                &mut stride,
+            );
             let unit = Unit::decode_under(module, &ranges, decode_budget, &mut sink, &mut stride);
             if checkpoint.was_cancelled() {
                 break;
@@ -1326,7 +1385,14 @@ fn run(
                     if !seen.insert(unit) {
                         continue;
                     }
-                    let ranges = fold.ranges(&chains, &module.functions, &layout.ends, unit);
+                    let ranges = fold.ranges(
+                        &chains,
+                        &module.functions,
+                        &layout.ends,
+                        unit,
+                        checkpoint,
+                        &mut stride,
+                    );
                     let unit =
                         Unit::decode_under(module, &ranges, decode_budget, &mut sink, &mut stride);
                     if checkpoint.was_cancelled() {

@@ -922,6 +922,74 @@ fn nested_as_fragments(nested: u32) -> Vec<u8> {
     })
 }
 
+/// The re-review's shape (c) (R13 fix round 2, I-2): the fuzz shape with the
+/// outer entry `O` a `RUNTIME_FUNCTION_INDIRECT` fragment of the first
+/// nested entry `N₁` — so `N₁` is nested in its own fragment, a cycle that
+/// no other nested entry's walk passes through its own start.
+fn nested_under_a_cycle(nested: u32) -> Vec<u8> {
+    let end = TEXT + 0x30000 - 0x100;
+    pdata_image(true, |pdata_rva, unwind| {
+        (0..nested)
+            .map(|i| {
+                let unwind = if i == 0 { (pdata_rva + 12) | 1 } else { unwind };
+                (TEXT + i * 0xB0, end, unwind)
+            })
+            .collect()
+    })
+}
+
+/// The re-review's shape (d): the fuzz shape with `O` a fragment of `Q₁`,
+/// and `links` pairs in the last 0x100 bytes of `.text` — `O_m` =
+/// `(ob, ob+2)` a fragment of `Q_{m+1}`, `Q_m` = `(ob+1, ob+2)` nested in
+/// `O_m` — so the nested entries reach their unit through a chain of
+/// `links` "nested in, fragment of" steps, longer than any step limit.
+fn nested_under_a_long_chain(nested: u32, links: u32) -> Vec<u8> {
+    let end = TEXT + 0x30000 - 0x100;
+    assert!(2 * links <= 0x100);
+    pdata_image(true, |pdata_rva, unwind| {
+        let q = |m: u32| nested + 2 * (m - 1) + 1;
+        let mut entries: Vec<(u32, u32, u32)> = (0..nested)
+            .map(|i| {
+                let unwind = if i == 0 {
+                    (pdata_rva + 12 * q(1)) | 1
+                } else {
+                    unwind
+                };
+                (TEXT + i * 0xB0, end, unwind)
+            })
+            .collect();
+        for m in 1..=links {
+            let ob = end + 2 * (m - 1);
+            let o_unwind = if m < links {
+                (pdata_rva + 12 * q(m + 1)) | 1
+            } else {
+                unwind
+            };
+            entries.push((ob, ob + 2, o_unwind));
+            entries.push((ob + 1, ob + 2, unwind));
+        }
+        entries
+    })
+}
+
+/// A shape aimed at the fold's resolution itself (R13 fix round 2): `pairs`
+/// pairs of 4 bytes, `O_k = (b, b+4)` a fragment of `M_{k+1}` and
+/// `M_k = (b+1, b+2)` nested in `O_k`, the last `O` a fragment of `M_0` —
+/// one cycle through every pair, `2 × pairs` entries long.
+fn one_long_cycle(pairs: u32) -> Vec<u8> {
+    assert!(pairs * 4 <= 0x30000);
+    pdata_image(true, |pdata_rva, unwind| {
+        let m = |k: u32| 2 * (k % pairs) + 1;
+        let mut entries = Vec::with_capacity(2 * pairs as usize);
+        for k in 0..pairs {
+            let b = TEXT + 4 * k;
+            entries.push((b, b + 4, (pdata_rva + 12 * m(k + 1)) | 1));
+            entries.push((b + 1, b + 2, unwind));
+        }
+        entries
+    })
+}
+
 /// The residual shape the fold cannot remove: `chains` primaries in the last
 /// 4 KiB of `.text`, outside the entry `O` before them, each with a fragment
 /// nested in `O` running to near `O`'s end. Deduplicating those bytes would
@@ -1007,6 +1075,11 @@ fn four_doors(image: &PeImage) -> Vec<(&'static str, DoorResult, Duration)> {
 /// the entry that contains it. On every door `.text` is decoded at most once
 /// and the budget is never reached. Before the fold (`6c6fe58`) each nested
 /// entry was decoded again with its chain, up to the budget: 3.4 × the image.
+/// Fix round 2 (I-2) adds (c), the outer entry a fragment of a nested one —
+/// a cycle no nested entry's walk returned through — and (d), a chain of 70
+/// "nested in, fragment of" links, longer than the round-1 step limit: on
+/// `b3824fa` both fell back to decoding each nested entry whole, 784,352 and
+/// 783,648–784,353 bytes with `PE0063`.
 #[test]
 fn nested_entries_with_chains_are_decoded_once_on_every_door() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -1023,6 +1096,16 @@ fn nested_entries_with_chains_are_decoded_once_on_every_door() {
             "(b) nested entries that are fragments",
             nested_as_fragments(NESTED),
             "it is a fragment of folded in",
+        ),
+        (
+            "(c) nested entries under a cycle",
+            nested_under_a_cycle(NESTED),
+            "are decoded once, in the unit of the function at RVA",
+        ),
+        (
+            "(d) nested entries under a chain of 70 links",
+            nested_under_a_long_chain(NESTED, 70),
+            "are decoded once, in the unit of the function at RVA",
         ),
     ] {
         let image = PeImage::load(&file).unwrap();
@@ -1051,6 +1134,51 @@ fn nested_entries_with_chains_are_decoded_once_on_every_door() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// R13 fix round 2, aimed at the fold's resolution: one cycle of "nested
+/// in, fragment of" through every entry of the table ([`one_long_cycle`]).
+/// Every member resolves to one unit, `.text` is decoded at most once and
+/// never past the budget, and the resolution's work is linear in the
+/// entries: eight times the pairs costs well under sixteen times the cycles
+/// of this thread (task GATEFLAKE-A's clock), where a walk per entry around
+/// the cycle would cost sixty-four.
+#[test]
+fn a_cycle_through_the_whole_table_resolves_in_linear_work() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cycles = Vec::new();
+    for pairs in [5_000u32, 40_000] {
+        let image = PeImage::load(&one_long_cycle(pairs)).unwrap();
+        let clock = thread_clock::Stopwatch::start();
+        let (_, diagnostics) =
+            pointer_tables::pointer_tables_with_diagnostics(&image, None, &[]).unwrap();
+        let (spent, cpu) = (clock.cycles(), clock.cpu());
+        let decoded = decoded_bytes(&diagnostics);
+        eprintln!(
+            "one cycle of {} entries: {decoded} bytes decoded, {cpu:?} on this thread's CPU, {spent} cycles",
+            2 * pairs
+        );
+        assert!(decoded <= 0x30000, "{pairs} pairs: {decoded} bytes decoded");
+        assert!(
+            diagnostics.by_code("PE0063").is_empty(),
+            "{pairs} pairs:\n{diagnostics}"
+        );
+        assert!(
+            diagnostics
+                .by_code("PE0068")
+                .iter()
+                .filter(|d| !d.message.starts_with("…and"))
+                .all(|d| d.message.contains("are decoded once")),
+            "{pairs} pairs: every member is folded into the one unit:\n{diagnostics}"
+        );
+        cycles.push(spent);
+    }
+    assert!(
+        cycles[1] < cycles[0].saturating_mul(16),
+        "5,000 pairs {} cycles, 40,000 pairs {} cycles of this thread: the resolution grew faster than the table",
+        cycles[0],
+        cycles[1]
+    );
 }
 
 /// R13 fix round 1, I-1's residual: a nested entry chained to a primary
@@ -1092,7 +1220,8 @@ fn nested_fragments_of_primaries_outside_are_held_by_the_budget_on_every_door() 
             .by_code("PE0068")
             .iter()
             .filter(|d| {
-                d.message.contains("which lies outside that entry")
+                d.message
+                    .contains("whose chain is decoded in the unit of the function at RVA")
                     && d.message.contains("are decoded again, with that chain")
             })
             .count();
