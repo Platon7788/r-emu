@@ -494,12 +494,25 @@ static class SrmDump
         return false;
     }
 
+    // rdex's `names_a_row`: a `TypeDef` or `TypeRef` handle whose row is in
+    // its table.
+    static bool NamesARow(MetadataReader md, EntityHandle h)
+    {
+        int row = MetadataTokens.GetRowNumber(h);
+        if (h.Kind == HandleKind.TypeDefinition) return row >= 1 && row <= md.GetTableRowCount(TableIndex.TypeDef);
+        if (h.Kind == HandleKind.TypeReference) return row >= 1 && row <= md.GetTableRowCount(TableIndex.TypeRef);
+        return false;
+    }
+
     // The underlying type of an enum `TypeDef`: its base is `System.Enum`,
-    // and its first instance field's signature is a primitive.
+    // and its first instance field's signature is a primitive. A base that
+    // names no row is no `System.Enum` (the oracle's rule, which rdex's
+    // `enum_underlying_of` follows; task FUZZ: this helper threw reading the
+    // row and printed a value `refused` where the rule says `unresolved`).
     static PrimitiveTypeCode? LocalEnum(MetadataReader md, TypeDefinitionHandle h)
     {
         var d = md.GetTypeDefinition(h);
-        if (d.BaseType.IsNil || !IsTopLevelNamed(md, d.BaseType, "System", "Enum")) return null;
+        if (d.BaseType.IsNil || !NamesARow(md, d.BaseType) || !IsTopLevelNamed(md, d.BaseType, "System", "Enum")) return null;
         var decoder = new SignatureDecoder<string, object>(SigText.Instance, md, null);
         foreach (var fh in d.GetFields())
         {
@@ -819,6 +832,20 @@ static class SrmDump
                             scopeRefused = true;
                         }
                     }
+                    // The import's own name, read alone as well: one past the
+                    // heap refuses that import (rdex: `ImportNameNotInHeap`).
+                    string importName = null;
+                    if (!scopeRefused)
+                    {
+                        try
+                        {
+                            importName = md.GetString(imp.Name);
+                        }
+                        catch (BadImageFormatException)
+                        {
+                            scopeRefused = true;
+                        }
+                    }
                     if (scopeRefused)
                     {
                         w.WriteLine("import\t" + Tok(mh) + "\trefused");
@@ -826,7 +853,9 @@ static class SrmDump
                     else
                     {
                         string module = imp.Module.IsNil ? "-" : Esc(md.GetString(moduleName));
-                        w.WriteLine("import\t" + Tok(mh) + "\t" + ((int)a).ToString("X4") + "\t" + Esc(md.GetString(imp.Name)) + "\t" + Tok(imp.Module) + "\t" + module
+                        // `MethodImportAttributes` is a `short`: printed as
+                        // the row's 16 bits, not sign-extended (task FUZZ).
+                        w.WriteLine("import\t" + Tok(mh) + "\t" + ((ushort)a).ToString("X4") + "\t" + Esc(importName) + "\t" + Tok(imp.Module) + "\t" + module
                             + "\tes=" + Bit((a & MethodImportAttributes.ExactSpelling) != 0)
                             + ",cs=" + (((int)(a & MethodImportAttributes.CharSetMask)) >> 1)
                             + ",bf=" + (((int)(a & MethodImportAttributes.BestFitMappingMask)) >> 4)

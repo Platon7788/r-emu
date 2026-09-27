@@ -1288,6 +1288,9 @@ struct SigTally {
     managed: u64,
     native: u64,
     both_refused: u64,
+    /// The files both readers refused (task FUZZ: the batch leg asks which
+    /// read of rdex's refused, and whether SRM reading every signature did).
+    refused_by_both: std::collections::BTreeSet<String>,
     /// Per kind (`field`, `method`, `memberref`, `typespec`).
     kinds: BTreeMap<String, Agreement>,
     /// Of the agreed lines, the ones both readers answered `refused`, per
@@ -1324,7 +1327,10 @@ fn compare_signatures_one(tally: &mut SigTally, path: &str, srm: Answer) {
     tally.maxima = maxima;
     match (srm, rdex) {
         (Answer::Native, Answer::Native) => tally.native += 1,
-        (Answer::Refused(_), Answer::Refused(_)) => tally.both_refused += 1,
+        (Answer::Refused(_), Answer::Refused(_)) => {
+            tally.both_refused += 1;
+            tally.refused_by_both.insert(path.to_string());
+        }
         (Answer::Lines(srm), Answer::Lines(rdex)) => {
             tally.managed += 1;
             let mut counts: BTreeMap<&str, i64> = BTreeMap::new();
@@ -5184,10 +5190,294 @@ fn fuzz_inputs() -> Vec<PathBuf> {
     paths
 }
 
+/// The differences between rdex and SRM this oracle names, each pinned by a
+/// committed input under `tests/fuzz_regressions/clr_metadata/` or a seed,
+/// and each recognised by re-reading rdex's own answer — never by the text
+/// of the line alone. With no saved corpus, the batch leg asserts every one
+/// of them is met, so a rule nothing exercises any more is noticed.
+const NAMED_DIFFERENCES: &[&str] = &[
+    DUPLICATE_KEY,
+    NOT_SORTED,
+    GENERIC_PARAM_NOT_SORTED,
+    DEPRECATED_TABLES,
+    EAGER_IMAGE_READ,
+    STRICTER_IMAGE_RULE,
+    "TypeTokenRowOutOfRange",
+    "TypeTokenRowOutOfRange(Signature)",
+];
+
+/// A key two interop rows name: rdex withholds it, SRM's binary search
+/// answers one of the rows (R9 slice T2 fix round 1, M2; the four pinned in
+/// `interop_rows_ecma_forbids_are_withheld_by_name_where_srm_answers_per_lookup`).
+const DUPLICATE_KEY: &str = "a key two interop rows name, withheld (SRM answers one of the rows)";
+
+/// An interop table not sorted by its key (T2's `InteropDeparture::NotSorted`,
+/// recorded by rdex): rdex looks the key up in its own index; SRM
+/// binary-searches the file's order, or — when the table's `Sorted` bit is
+/// clear — refuses the image ("Metadata table X not sorted").
+const NOT_SORTED: &str =
+    "an interop table not sorted by its key (rdex's own index, SRM's binary search or refusal)";
+
+/// A `GenericParam` table not sorted by `Owner` (ECMA-335 II.22.20): rdex
+/// attaches every row to its owner; SRM's binary search finds only the run
+/// it lands in, or — its `Sorted` bit clear — SRM refuses the image.
+const GENERIC_PARAM_NOT_SORTED: &str =
+    "GenericParam not sorted by Owner (rdex attaches every row, SRM's binary search does not)";
+
+/// `Valid` lists one of the four deprecated tables (`AssemblyProcessor`,
+/// `AssemblyOS`, `AssemblyRefProcessor`, `AssemblyRefOS`), which ECMA-335
+/// II.22.4–7 has a reader ignore, and rdex does; SRM refuses the image
+/// ("Unknown tables").
+const DEPRECATED_TABLES: &str =
+    "a deprecated table listed (ECMA-335: ignored, as rdex does; SRM refuses)";
+
+/// rdex reads the image and the `TypeSpec` rows whole — every row, a result
+/// complete or refused (task 12's rule, and slice T1's) — and refused one
+/// for a row this leg's mode of SRM never reads; the leg whose SRM mode
+/// reads every such row (the tables leg for the image, the signature leg
+/// for the `TypeSpec` rows) is refused by both.
+const EAGER_IMAGE_READ: &str = "rdex refuses a whole read; this mode of SRM never reads the bad row, and the SRM mode that reads every row refuses too";
+
+/// rdex refuses the image by a structural rule SRM does not check: a nested
+/// type's enclosing chain deeper than `MAX_CLR_NESTING_DEPTH` or a cycle
+/// (every full name needs the chain), a `GenericParam` whose owner is no
+/// row, or member rows before the first owner's list (task 12, each pinned
+/// by `every_refusal_is_reached_on_a_mutated_fixture_and_named` or
+/// `what_no_compiler_writes_is_refused_by_name_and_the_extra_data_word_is_read`).
+const STRICTER_IMAGE_RULE: &str = "rdex refuses the image by a structural rule SRM does not check";
+
+/// SRM's tables: every type-system table but the four deprecated ones, and
+/// the portable PDB tables `0x30..=0x37` (`TableMask.AllTables`).
+fn srm_knows_table(table: u32) -> bool {
+    table <= 0x2C && !matches!(table, 0x21 | 0x22 | 0x24 | 0x25) || (0x30..=0x37).contains(&table)
+}
+
+/// Whether rdex's reading of `bytes` records `table` as not sorted by its
+/// key: T2's departure for an interop table, or — for `GenericParam`, which
+/// rdex reads into the image — owners that do not ascend in row order.
+fn rdex_finds_unsorted(bytes: &[u8], table: u8) -> bool {
+    if table == table::GENERIC_PARAM {
+        let Ok(Some(image)) = read_managed_image(bytes) else {
+            return false;
+        };
+        // TypeOrMethodDef, as the column holds it: row << 1 | tag.
+        let mut owners: Vec<(u32, u32)> = Vec::new();
+        for ty in &image.types {
+            for g in &ty.generic_params {
+                owners.push((g.token.rid(), ty.token.rid() << 1));
+            }
+            for m in &ty.methods {
+                for g in &m.generic_params {
+                    owners.push((g.token.rid(), (m.token.rid() << 1) | 1));
+                }
+            }
+        }
+        owners.sort_unstable();
+        return owners.windows(2).any(|w| w[1].1 < w[0].1);
+    }
+    interop::read_interop(bytes, &ClrReadLimits::new())
+        .ok()
+        .flatten()
+        .is_some_and(|tables| {
+            tables
+                .departures
+                .iter()
+                .any(|d| matches!(d, InteropDeparture::NotSorted { table: t } if *t == table))
+        })
+}
+
+/// The table a lookup line's kind reads.
+fn table_of_lookup(kind: &str) -> Option<u8> {
+    match kind {
+        "import" => Some(table::IMPL_MAP),
+        "layout" => Some(table::CLASS_LAYOUT),
+        "offset" => Some(table::FIELD_LAYOUT),
+        "fdefault" | "pdefault" => Some(table::CONSTANT),
+        "gparam" => Some(table::GENERIC_PARAM),
+        _ => None,
+    }
+}
+
+/// The table SRM's "Metadata table X not sorted." names.
+fn table_named(name: &str) -> Option<u8> {
+    (0..table::COUNT).find(|&t| {
+        let known = match t {
+            table::IMPL_MAP => "ImplMap",
+            table::CLASS_LAYOUT => "ClassLayout",
+            table::FIELD_LAYOUT => "FieldLayout",
+            table::CONSTANT => "Constant",
+            table::GENERIC_PARAM => "GenericParam",
+            _ => return false,
+        };
+        known == name
+    })
+}
+
+/// rdex's first refusal of `bytes` in the reads a leg makes: the image,
+/// then the `TypeSpec` rows, then the interop tables.
+/// Which of rdex's reads refused a file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Read {
+    Image,
+    TypeSpecs,
+    Interop,
+}
+
+/// rdex's first refusal of `bytes` in the reads a leg makes: the image,
+/// then the `TypeSpec` rows, then the interop tables.
+fn rdex_refusal(bytes: &[u8]) -> Option<(Read, rdex::clr_metadata::ClrMetadataError)> {
+    read_managed_image(bytes)
+        .err()
+        .map(|e| (Read::Image, e))
+        .or_else(|| {
+            rdex::clr_metadata::read_type_specs(bytes)
+                .err()
+                .map(|e| (Read::TypeSpecs, e))
+        })
+        .or_else(|| {
+            interop::read_interop(bytes, &ClrReadLimits::new())
+                .err()
+                .map(|e| (Read::Interop, e))
+        })
+}
+
+/// Whether rdex's keyed lookup for `key` answers what a linear scan of the
+/// rows it read answers: the one row naming the key (or its withholding
+/// departure), none (`Absent`), or a key two rows name (`DuplicateKey`) —
+/// so a table not sorted by its key excuses SRM's binary search, never an
+/// error in rdex's own index.
+fn lookup_matches_scan(tables: &InteropTables, kind: &str, key: Token) -> bool {
+    let (rows, entry): (Vec<Token>, Option<Token>) = match kind {
+        "import" => (
+            tables
+                .impl_maps
+                .iter()
+                .filter(|r| r.member == key)
+                .map(|r| r.token)
+                .collect(),
+            match tables.import_of(key) {
+                InteropEntry::Row(r) => Some(r.token),
+                _ => None,
+            },
+        ),
+        "layout" => (
+            tables
+                .class_layouts
+                .iter()
+                .filter(|r| r.parent == key)
+                .map(|r| r.token)
+                .collect(),
+            match tables.layout_of(key) {
+                InteropEntry::Row(r) => Some(r.token),
+                _ => None,
+            },
+        ),
+        "offset" => (
+            tables
+                .field_layouts
+                .iter()
+                .filter(|r| r.field == key)
+                .map(|r| r.token)
+                .collect(),
+            match tables.offset_of(key) {
+                InteropEntry::Row(r) => Some(r.token),
+                _ => None,
+            },
+        ),
+        "fdefault" | "pdefault" => (
+            tables
+                .constants
+                .iter()
+                .filter(|r| r.parent == key)
+                .map(|r| r.token)
+                .collect(),
+            match tables.constant_of(key) {
+                InteropEntry::Row(r) => Some(r.token),
+                _ => None,
+            },
+        ),
+        _ => return false,
+    };
+    let withheld = [
+        table::IMPL_MAP,
+        table::CLASS_LAYOUT,
+        table::FIELD_LAYOUT,
+        table::CONSTANT,
+    ]
+    .iter()
+    .find_map(|&t| tables.withheld(t, key));
+    match (rows.as_slice(), entry, withheld) {
+        ([], None, None) => true,
+        ([row], Some(answered), None) => *row == answered,
+        ([_], None, Some(d)) => d.withholds(),
+        ([_, _, ..], None, Some(d)) => {
+            matches!(d, InteropDeparture::DuplicateKey { .. }) || d.withholds()
+        }
+        _ => false,
+    }
+}
+
 /// A disagreement named: which pinned difference it is, or `None` for one
-/// no rule names — a finding.
-fn named_difference(wrapped: &Path, line: &str) -> Option<&'static str> {
-    // `<path>: SRM only (Nx): <line>` or `<path>: rdex only (Nx): <line>`.
+/// no rule names — a finding. `tables` is how each file came out in the
+/// tables leg, which reads every row, and `signatures_refused` the files
+/// both refused in the signature leg, which reads every `TypeSpec`.
+fn named_difference(
+    wrapped: &Path,
+    line: &str,
+    tables: &BTreeMap<String, Outcome>,
+    signatures_refused: &std::collections::BTreeSet<String>,
+) -> Option<&'static str> {
+    let bytes = std::fs::read(wrapped).ok()?;
+    let key = wrapped.to_string_lossy().into_owned();
+    // A whole file one reader refused and the other read.
+    if let Some((_, answers)) = line.split_once(": SRM answered ") {
+        use rdex::clr_metadata::ClrMetadataError as E;
+        if answers.contains(" and rdex a refusal (") {
+            return match rdex_refusal(&bytes)? {
+                (
+                    _,
+                    E::NestingTooDeep { .. }
+                    | E::GenericParamOwnerOutOfRange { .. }
+                    | E::MembersOwnedByNobody { .. },
+                ) => Some(STRICTER_IMAGE_RULE),
+                // The SRM mode that reads every row of what rdex refused
+                // refuses the file too.
+                (Read::Image, _) => matches!(tables.get(&key), Some(Outcome::BothRefused { .. }))
+                    .then_some(EAGER_IMAGE_READ),
+                (Read::TypeSpecs, _) => signatures_refused
+                    .contains(&key)
+                    .then_some(EAGER_IMAGE_READ),
+                (Read::Interop, _) => None,
+            };
+        }
+        let srm = answers.strip_prefix("a refusal (")?;
+        if let Some(mask) = srm
+            .split_once("Unknown tables: 0x")
+            .and_then(|(_, rest)| rest.get(..16))
+            .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+        {
+            let unknown: Vec<u32> = (0..64)
+                .filter(|&t| mask & (1 << t) != 0 && !srm_knows_table(t))
+                .collect();
+            let deprecated = !unknown.is_empty()
+                && unknown
+                    .iter()
+                    .all(|t| matches!(t, 0x21 | 0x22 | 0x24 | 0x25));
+            return deprecated.then_some(DEPRECATED_TABLES);
+        }
+        let name = srm
+            .split_once("Metadata table ")?
+            .1
+            .split_once(" not sorted")?
+            .0;
+        let table = table_named(name)?;
+        return rdex_finds_unsorted(&bytes, table).then_some(if table == table::GENERIC_PARAM {
+            GENERIC_PARAM_NOT_SORTED
+        } else {
+            NOT_SORTED
+        });
+    }
+    // One line: `<path>: SRM only (Nx): <line>` or `<path>: rdex only (Nx): <line>`.
     let (side, rest) = if let Some(at) = line.find(": rdex only (") {
         ("rdex", &line[at + ": rdex only (".len()..])
     } else if let Some(at) = line.find(": SRM only (") {
@@ -5200,29 +5490,37 @@ fn named_difference(wrapped: &Path, line: &str) -> Option<&'static str> {
     let kind = fields.next()?;
     let token = Token(u32::from_str_radix(fields.next()?, 16).ok()?);
     let last = text.rsplit('\t').next()?;
-    let bytes = std::fs::read(wrapped).ok()?;
-    // A key two rows name: rdex withholds it and SRM's binary search answers
-    // one of the rows (R9 slice T2 fix round 1, M2: the four pinned in
-    // `interop_rows_ecma_forbids_are_withheld_by_name_where_srm_answers_per_lookup`).
-    if matches!(
-        kind,
-        "import" | "layout" | "offset" | "fdefault" | "pdefault"
-    ) {
+    if let Some(table) = table_of_lookup(kind) {
+        if table != table::GENERIC_PARAM
+            && let Some(tables) = interop::read_interop(&bytes, &ClrReadLimits::new())
+                .ok()
+                .flatten()
+            && [
+                table::IMPL_MAP,
+                table::CLASS_LAYOUT,
+                table::FIELD_LAYOUT,
+                table::CONSTANT,
+            ]
+            .iter()
+            .any(|&t| {
+                matches!(
+                    tables.withheld(t, token),
+                    Some(InteropDeparture::DuplicateKey { .. })
+                )
+            })
+        {
+            return Some(DUPLICATE_KEY);
+        }
+        if !rdex_finds_unsorted(&bytes, table) {
+            return None;
+        }
+        if table == table::GENERIC_PARAM {
+            return Some(GENERIC_PARAM_NOT_SORTED);
+        }
+        // SRM's answer is excused by the order; rdex's is not: its index
+        // must answer what a scan of the rows it read answers for the key.
         let tables = interop::read_interop(&bytes, &ClrReadLimits::new()).ok()??;
-        let withheld = [
-            table::IMPL_MAP,
-            table::CLASS_LAYOUT,
-            table::FIELD_LAYOUT,
-            table::CONSTANT,
-        ]
-        .iter()
-        .any(|&t| {
-            matches!(
-                tables.withheld(t, token),
-                Some(InteropDeparture::DuplicateKey { .. })
-            )
-        });
-        return withheld.then_some("a key two rows name, withheld (SRM answers one of the rows)");
+        return lookup_matches_scan(&tables, kind, token).then_some(NOT_SORTED);
     }
     // rdex refuses by a rule stricter than SRM on purpose (T1, T2): the
     // refusal re-read from rdex's own decoder, and the rule named.
@@ -5347,7 +5645,12 @@ fn every_clr_metadata_fuzz_input_reads_as_the_hosts_reader_does() {
     ] {
         for line in lines {
             let path = line.split(": ").next().unwrap_or("");
-            match named_difference(Path::new(path), line) {
+            match named_difference(
+                Path::new(path),
+                line,
+                &tables.outcomes,
+                &signatures.refused_by_both,
+            ) {
                 Some(rule) => *named.entry(rule).or_default() += 1,
                 None => {
                     let kind = line
@@ -5398,4 +5701,18 @@ fn every_clr_metadata_fuzz_input_reads_as_the_hosts_reader_does() {
         "{} disagreement(s) between rdex and System.Reflection.Metadata that no pinned difference names, each a finding; by leg and line kind:\n{summary}",
         unnamed.len()
     );
+    // Every named difference is met by the committed inputs alone, so a rule
+    // nothing exercises any more — a witness deleted, a reader changed so the
+    // rule no longer fires — is noticed rather than kept as a blank excuse.
+    if std::env::var_os(FUZZ_CORPUS_ENV).is_none() {
+        let unmet: Vec<&str> = NAMED_DIFFERENCES
+            .iter()
+            .copied()
+            .filter(|rule| !named.contains_key(rule))
+            .collect();
+        assert!(
+            unmet.is_empty(),
+            "named differences no committed input meets: {unmet:?}"
+        );
+    }
 }
