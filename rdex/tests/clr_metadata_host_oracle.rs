@@ -487,10 +487,21 @@ struct Tally {
 impl Tally {
     fn disagree(&mut self, what: String) {
         self.disagreement_count += 1;
-        if self.disagreements.len() < 60 {
+        if self.disagreements.len() < disagreements_kept() {
             self.disagreements.push(what);
         }
     }
+}
+
+thread_local! {
+    /// How many disagreements a tally keeps to print: the first 60, which
+    /// is what a person reads. The fuzz batch leg classifies every one, so
+    /// it raises this on its own thread (task FUZZ).
+    static DISAGREEMENTS_KEPT: std::cell::Cell<usize> = const { std::cell::Cell::new(60) };
+}
+
+fn disagreements_kept() -> usize {
+    DISAGREEMENTS_KEPT.with(std::cell::Cell::get)
 }
 
 fn kind_of(line: &str) -> &str {
@@ -1281,7 +1292,7 @@ struct SigTally {
 impl SigTally {
     fn disagree(&mut self, what: String) {
         self.disagreement_count += 1;
-        if self.disagreements.len() < 60 {
+        if self.disagreements.len() < disagreements_kept() {
             self.disagreements.push(what);
         }
     }
@@ -2833,7 +2844,7 @@ fn attribute_type_name(image: &ManagedImage, owners: &[usize], ctor: Token) -> S
             match parent.table() {
                 table::TYPE_REF => image
                     .type_refs
-                    .get(parent.rid() as usize - 1)
+                    .get((parent.rid() as usize).wrapping_sub(1))
                     .map_or("?".to_string(), |t| t.name.clone()),
                 table::TYPE_DEF => image
                     .type_def(parent)
@@ -3078,7 +3089,7 @@ struct InteropTally {
 impl InteropTally {
     fn disagree(&mut self, what: String) {
         self.disagreement_count += 1;
-        if self.disagreements.len() < 60 {
+        if self.disagreements.len() < disagreements_kept() {
             self.disagreements.push(what);
         }
     }
@@ -5110,4 +5121,259 @@ fn bless_the_clr_metadata_fuzz_seeds() {
         );
     }
     eprintln!("{} seeds, {total} bytes", seeds.len());
+}
+
+/// Where one fuzz input came from, for the printout: its file.
+struct FuzzInput {
+    source: PathBuf,
+    wrapped: PathBuf,
+}
+
+/// The variable naming the saved fuzz corpus directories (a path list) the
+/// batch leg replays beside the committed inputs.
+const FUZZ_CORPUS_ENV: &str = "RDEX_FUZZ_CORPUS";
+
+/// The `clr_metadata` fuzz target's inputs this leg replays: every committed
+/// seed and regression, and — when `RDEX_FUZZ_CORPUS` names directories —
+/// every file in them (the corpus and the artifacts a fuzz run saved, which
+/// are not committed).
+fn fuzz_inputs() -> Vec<PathBuf> {
+    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut dirs = vec![
+        fuzz_seed_dir(),
+        crate_dir.join("tests/fuzz_regressions/clr_metadata"),
+    ];
+    if let Some(extra) = std::env::var_os(FUZZ_CORPUS_ENV) {
+        dirs.extend(std::env::split_paths(&extra).filter(|p| !p.as_os_str().is_empty()));
+    }
+    let mut paths = Vec::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut found: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.is_file())
+            .collect();
+        found.sort();
+        paths.extend(found);
+    }
+    paths
+}
+
+/// A disagreement named: which pinned difference it is, or `None` for one
+/// no rule names — a finding.
+fn named_difference(wrapped: &Path, line: &str) -> Option<&'static str> {
+    // `<path>: SRM only (Nx): <line>` or `<path>: rdex only (Nx): <line>`.
+    let (side, rest) = if let Some(at) = line.find(": rdex only (") {
+        ("rdex", &line[at + ": rdex only (".len()..])
+    } else if let Some(at) = line.find(": SRM only (") {
+        ("srm", &line[at + ": SRM only (".len()..])
+    } else {
+        return None;
+    };
+    let text = rest.split_once("): ")?.1;
+    let mut fields = text.split('\t');
+    let kind = fields.next()?;
+    let token = Token(u32::from_str_radix(fields.next()?, 16).ok()?);
+    let last = text.rsplit('\t').next()?;
+    let bytes = std::fs::read(wrapped).ok()?;
+    // A key two rows name: rdex withholds it and SRM's binary search answers
+    // one of the rows (R9 slice T2 fix round 1, M2: the four pinned in
+    // `interop_rows_ecma_forbids_are_withheld_by_name_where_srm_answers_per_lookup`).
+    if matches!(
+        kind,
+        "import" | "layout" | "offset" | "fdefault" | "pdefault"
+    ) {
+        let tables = interop::read_interop(&bytes, &ClrReadLimits::new()).ok()??;
+        let withheld = [
+            table::IMPL_MAP,
+            table::CLASS_LAYOUT,
+            table::FIELD_LAYOUT,
+            table::CONSTANT,
+        ]
+        .iter()
+        .any(|&t| {
+            matches!(
+                tables.withheld(t, token),
+                Some(InteropDeparture::DuplicateKey { .. })
+            )
+        });
+        return withheld.then_some("a key two rows name, withheld (SRM answers one of the rows)");
+    }
+    // rdex refuses by a rule stricter than SRM on purpose (T1, T2): the
+    // refusal re-read from rdex's own decoder, and the rule named.
+    let refused_by_rdex = (side == "rdex") == (last == "refused");
+    if !refused_by_rdex {
+        return None;
+    }
+    let image = read_managed_image(&bytes).ok()??;
+    match kind {
+        "field" | "method" | "memberref" | "typespec" => {
+            let error = match kind {
+                "field" => image
+                    .types
+                    .iter()
+                    .flat_map(|ty| &ty.fields)
+                    .find(|f| f.token == token)
+                    .and_then(|f| sig::decode_field_signature(&f.signature).err()),
+                "method" => image
+                    .method(token)
+                    .and_then(|(_, m)| sig::decode_method_signature(&m.signature).err()),
+                "memberref" => image
+                    .member_refs
+                    .iter()
+                    .find(|r| r.token == token)
+                    .and_then(|r| sig::decode_member_ref_signature(&r.signature).err()),
+                _ => rdex::clr_metadata::read_type_specs(&bytes)
+                    .ok()
+                    .flatten()?
+                    .iter()
+                    .find(|s| s.token == token)
+                    .and_then(|s| sig::decode_type_spec_signature(&s.signature).err()),
+            }?;
+            stricter_rule(&error)
+        }
+        "cattr" => {
+            let specs = rdex::clr_metadata::read_type_specs(&bytes).ok()??;
+            let a = image.custom_attributes.iter().find(|a| a.token == token)?;
+            let enums = Enums::new();
+            let mut types = PopulationTypes {
+                image: &image,
+                enums: &enums,
+            };
+            let error = AttributeContext::new(&image, &specs)
+                .decode(a, &mut types)
+                .err()?;
+            stricter_value_rule(&error)
+        }
+        _ => None,
+    }
+}
+
+/// **The batch oracle of the `clr_metadata` fuzz target** (task FUZZ): every
+/// committed seed and regression — and every file of the saved corpus
+/// directories `RDEX_FUZZ_CORPUS` names, when it is set — wrapped in the PE
+/// the target reads it through (`fuzz_oracles::clr::wrap`) and put in front
+/// of SRM in the three modes the other legs use: the tables row for row,
+/// every signature, and every interop row and value (each file's enums its
+/// own: no resolution list). SRM is not run per fuzz input, which would be
+/// thousands of times too slow; the fuzzer saves its corpus and this
+/// compares all of it in one run of each mode.
+///
+/// **Zero unnamed disagreements.** A disagreement is allowed only as one of
+/// the differences already pinned elsewhere in this file, each recognised by
+/// re-reading rdex's own answer: a key two interop rows name (withheld by
+/// rdex, one row answered by SRM), and a signature or value rdex refuses by
+/// one of its stricter-than-SRM rules (`stricter_rule`,
+/// `stricter_value_rule`). Any other is a finding, printed with the input it
+/// came from.
+///
+/// Over a fuzz run's saved corpus:
+/// `RDEX_FUZZ_CORPUS=<corpus dir> cargo test -p rdex --test clr_metadata_host_oracle every_clr_metadata_fuzz_input -- --nocapture`.
+#[test]
+fn every_clr_metadata_fuzz_input_reads_as_the_hosts_reader_does() {
+    let Some(helper) = helper_or_skip() else {
+        return;
+    };
+    let sources = fuzz_inputs();
+    assert!(
+        !sources.is_empty(),
+        "no fuzz input found: the committed seeds are missing"
+    );
+    let dir =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("fuzz-batch-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)
+        .unwrap_or_else(|error| panic!("creating {}: {error}", dir.display()));
+    let inputs: Vec<FuzzInput> = sources
+        .iter()
+        .enumerate()
+        .map(|(index, source)| {
+            let root = std::fs::read(source)
+                .unwrap_or_else(|error| panic!("reading {}: {error}", source.display()));
+            let wrapped = dir.join(format!("{index:06}.dll"));
+            std::fs::write(&wrapped, fuzz_oracles::clr::wrap(&root))
+                .unwrap_or_else(|error| panic!("writing {}: {error}", wrapped.display()));
+            FuzzInput {
+                source: source.clone(),
+                wrapped,
+            }
+        })
+        .collect();
+    let paths: Vec<PathBuf> = inputs.iter().map(|i| i.wrapped.clone()).collect();
+    let source_of = |path: &str| {
+        inputs
+            .iter()
+            .find(|i| i.wrapped.to_string_lossy() == path)
+            .map_or(path.to_string(), |i| i.source.display().to_string())
+    };
+    // Every disagreement is classified, not the first 60 a person reads.
+    DISAGREEMENTS_KEPT.with(|kept| kept.set(usize::MAX));
+    let mut tables = compare(&helper, &paths, &[]);
+    let mut signatures = compare_signatures(&helper, &paths);
+    let mut interop = compare_interop(&helper, &[], &paths, false);
+    DISAGREEMENTS_KEPT.with(|kept| kept.set(60));
+    let mut named: BTreeMap<&'static str, u64> = BTreeMap::new();
+    let mut unnamed: Vec<String> = Vec::new();
+    // Per leg and line kind, the unnamed ones: the classes a reader looks at.
+    let mut classes: BTreeMap<String, (u64, String)> = BTreeMap::new();
+    for (leg, lines) in [
+        ("tables", &tables.disagreements),
+        ("signatures", &signatures.disagreements),
+        ("interop", &interop.disagreements),
+    ] {
+        for line in lines {
+            let path = line.split(": ").next().unwrap_or("");
+            match named_difference(Path::new(path), line) {
+                Some(rule) => *named.entry(rule).or_default() += 1,
+                None => {
+                    let kind = line
+                        .split_once("only (")
+                        .and_then(|(_, rest)| rest.split_once("): "))
+                        .map_or("whole file", |(_, text)| kind_of(text));
+                    let entry = classes
+                        .entry(format!("{leg} {kind}"))
+                        .or_insert_with(|| (0, format!("{} <- {line}", source_of(path))));
+                    entry.0 += 1;
+                    unnamed.push(format!("{leg}: {} <- {line}", source_of(path)));
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    let listing = Path::new(env!("CARGO_TARGET_TMPDIR")).join("fuzz-batch-unnamed.txt");
+    let _ = std::fs::write(&listing, unnamed.join("\n"));
+    for tally in [
+        &mut tables.disagreements,
+        &mut signatures.disagreements,
+        &mut interop.disagreements,
+    ] {
+        tally.truncate(60);
+    }
+    eprintln!("{}", report("fuzz inputs: the tables", &tables));
+    eprintln!(
+        "{}",
+        signature_report("fuzz inputs: signatures", &signatures)
+    );
+    eprintln!(
+        "{}",
+        interop_report("fuzz inputs: interop rows and values", &interop)
+    );
+    eprintln!(
+        "fuzz inputs: {} ({} managed to both in the tables leg); named differences: {named:?}; unnamed: {} (all of them in {})",
+        inputs.len(),
+        tables.managed,
+        unnamed.len(),
+        listing.display()
+    );
+    let mut summary = String::new();
+    for (class, (count, first)) in &classes {
+        let _ = writeln!(summary, "  {class}: {count}, the first: {first}");
+    }
+    assert!(
+        unnamed.is_empty(),
+        "{} disagreement(s) between rdex and System.Reflection.Metadata that no pinned difference names, each a finding; by leg and line kind:\n{summary}",
+        unnamed.len()
+    );
 }
