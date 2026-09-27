@@ -11156,133 +11156,540 @@ reason: unobservable — b is what a already is
         literal || constant
     }
 
-    /// The reviewed reservations of `rdex/src/clr_metadata/` whose size is
-    /// not a compile-time constant: `(path under clr_metadata/, size, how
-    /// many sites, why it is bounded by bytes already present)`. An entry
-    /// applies only in its own file, and only to the number of sites that
-    /// were reviewed: a new site that reuses a reviewed spelling (a declared
-    /// count renamed `rows`, say) changes the count and fails, and needs its
-    /// own review. An entry whose count no longer matches — fewer sites, or
-    /// none — fails too, so the list cannot outlive the code it excuses
-    /// (the approving review's G1).
-    const CLR_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
+    /// The reviewed reservations of `rdex/src/` whose size is not a
+    /// compile-time constant: `(path under rdex/src/, size, how many sites,
+    /// why it is bounded by bytes already present)`. An entry applies only in
+    /// its own file, and only to the number of sites that were reviewed: a
+    /// new site that reuses a reviewed spelling (a declared count renamed
+    /// `rows`, say) changes the count and fails, and needs its own review.
+    /// An entry whose count no longer matches — fewer sites, or none — fails
+    /// too, so the list cannot outlive the code it excuses (R9-T2's approving
+    /// review, G1).
+    ///
+    /// R9-T2 wrote it for `clr_metadata/` alone; task FUZZ extended the scan
+    /// to every reader of rdex (the controller's addendum: "the end state is
+    /// the guard covering all of rdex's hostile-input readers"). That review
+    /// found four sites a hostile input drove — the Guard CF list in
+    /// `pointer_tables/scan.rs`, the `pe_cxx_eh` lists, the API-set map and
+    /// the IAT read — and fixed them (`tests/declared_count_reservations.rs`,
+    /// `tests/fuzz_regressions/pointer_tables/`). Three entries below are
+    /// bounded by a ceiling and not by bytes present, and say so: the image
+    /// buffers sized by `SizeOfImage` (`MAX_IMAGE_SIZE`), a follow-up.
+    const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
+        // --- clr_metadata/ (task R9 slice T2) ---
         (
-            "interop.rs",
+            "clr_metadata/interop.rs",
             "rows as usize",
             8,
             "a table's rows, which open_root held to the table stream's bytes (every row is at least two bytes present), to MAX_CLR_TABLE_ROWS and to the rows budget",
         ),
         (
-            "interop.rs",
+            "clr_metadata/interop.rs",
             "self.tables.rows(t::MODULE_REF) as usize",
             1,
             "the ModuleRef rows, held by open_root as every table's are",
         ),
         (
-            "interop.rs",
+            "clr_metadata/interop.rs",
             "all.len()",
             1,
             "the keys already read, one per row read",
         ),
         (
-            "mod.rs",
+            "clr_metadata/mod.rs",
             "rows as usize",
             1,
             "the TypeSpec rows, held by open_root as every table's are",
         ),
         (
-            "mod.rs",
+            "clr_metadata/mod.rs",
             "usize::from(stream_count)",
             1,
             "the stream headers, held to MAX_CLR_STREAMS before this line",
         ),
         (
-            "mod.rs",
+            "clr_metadata/mod.rs",
             "owners as usize",
             1,
             "an owner table's rows, held by open_root",
         ),
         (
-            "mod.rs",
+            "clr_metadata/mod.rs",
             "type_rows as usize",
             3,
             "the TypeDef rows, held by open_root",
         ),
         (
-            "mod.rs",
+            "clr_metadata/mod.rs",
             "self.tables.rows(t::TYPE_REF) as usize",
             1,
             "the TypeRef rows, held by open_root",
         ),
         (
-            "mod.rs",
+            "clr_metadata/mod.rs",
             "param_lists.len()",
             1,
             "one list per MethodDef row already read",
         ),
         (
-            "mod.rs",
+            "clr_metadata/mod.rs",
             "range.len()",
             1,
             "a member list's range, which lists() held inside the member table's rows",
         ),
         (
-            "mod.rs",
+            "clr_metadata/mod.rs",
             "field_lists[index].len()",
             1,
             "a member list's range, held inside the Field rows",
         ),
         (
-            "mod.rs",
+            "clr_metadata/mod.rs",
             "method_lists[index].len()",
             1,
             "a member list's range, held inside the MethodDef rows",
         ),
         (
-            "mod.rs",
+            "clr_metadata/mod.rs",
             "types.len()",
             1,
             "one name per TypeDef already read",
         ),
         (
-            "mod.rs",
+            "clr_metadata/mod.rs",
             "full_name_len",
             1,
             "a full name's length, charged to MAX_CLR_HEAP_BYTES_COPIED on the line before",
         ),
         (
-            "mod.rs",
+            "clr_metadata/mod.rs",
             "self.tables.rows(t::MEMBER_REF) as usize",
             1,
             "the MemberRef rows, held by open_root",
         ),
         (
-            "mod.rs",
+            "clr_metadata/mod.rs",
             "self.tables.rows(t::CUSTOM_ATTRIBUTE) as usize",
             1,
             "the CustomAttribute rows, held by open_root",
         ),
         (
-            "mod.rs",
+            "clr_metadata/mod.rs",
             "self.tables.rows(t::ASSEMBLY_REF) as usize",
             1,
             "the AssemblyRef rows, held by open_root",
         ),
+        // --- pointer_tables/ (task FUZZ; the controller's addendum) ---
+        (
+            "pointer_tables/jump.rs",
+            "positions",
+            1,
+            "Registry::reserve: the image's read budget, a count of decodes and not memory; the positions' bytes were read by bytes_at on the line before",
+        ),
+        (
+            "pointer_tables/jump.rs",
+            "entries - from",
+            1,
+            "Registry::reserve: the read budget, not memory; the entries' bytes were read by bytes_at above",
+        ),
+        (
+            "pointer_tables/jump.rs",
+            "held - have",
+            1,
+            "Registry::reserve: the read budget, not memory",
+        ),
+        (
+            "pointer_tables/jump.rs",
+            "more",
+            1,
+            "the targets past those the table holds, each an entry whose bytes the check read from the section (at most MAX_JUMP_TABLE_ENTRIES)",
+        ),
+        (
+            "pointer_tables/scan.rs",
+            "table.len()",
+            4,
+            "module.functions: the exception directory, already read",
+        ),
+        (
+            "pointer_tables/scan.rs",
+            "sorted.len()",
+            1,
+            "a unit's ranges, already held",
+        ),
+        (
+            "pointer_tables/scan.rs",
+            "chains.primary_of.len()",
+            1,
+            "the chain map, already held",
+        ),
+        (
+            "pointer_tables/scan.rs",
+            "ranges.len()",
+            1,
+            "the claims, already held",
+        ),
+        (
+            "pointer_tables/scan.rs",
+            "module.functions.len()",
+            1,
+            "the exception directory, already read",
+        ),
+        (
+            "pointer_tables/scan.rs",
+            "covered.len()",
+            1,
+            "the covered ranges, already held",
+        ),
+        (
+            "pointer_tables/scan.rs",
+            "usize::try_from(count.min(held)).unwrap_or(0)",
+            1,
+            "the Guard CF entries the table's section holds from the table on: the section's bytes are the module's, held (task FUZZ fixed this from the declared count; tests/fuzz_regressions/pointer_tables/ pins it)",
+        ),
+        (
+            "pointer_tables/scan.rs",
+            "n",
+            3,
+            "a data-scan run's slots, already held",
+        ),
+        // --- the minidump readers (task FUZZ; the controller's addendum) ---
+        (
+            "minidump_loader.rs",
+            "count.min(64)",
+            1,
+            "at most 64, a constant; the group list grows past it only as groups are read",
+        ),
+        (
+            "minidump_streams.rs",
+            "could_hold( number_of_descriptors, size_of_descriptor.saturating_add(size_of_native_descriptor), )",
+            1,
+            "capped by could_hold at the stream's bytes over the descriptor stride: no more descriptors than the stream, which is held, has room for",
+        ),
+        (
+            "minidump_streams.rs",
+            "could_hold(entry_count, size_of_function_entry)",
+            1,
+            "capped by could_hold at the stream's bytes over the 12-byte entry: no more entries than the stream, which is held, has room for",
+        ),
+        // --- the rest of rdex (task FUZZ) ---
+        (
+            "apiset.rs",
+            "count as usize",
+            2,
+            "the entry and hash-table counts, each checked by range() on the line before to fit in the map, whose bytes are held",
+        ),
+        (
+            "apiset.rs",
+            "value_count as usize",
+            1,
+            "an entry's value count, checked by range() against the map's held bytes on the line before",
+        ),
+        (
+            "cancel.rs",
+            "self.len.clamp(Self::FIRST, Self::CHUNK)",
+            1,
+            "one chunk of Chunked: at most CHUNK, and no more than the list already holds",
+        ),
+        (
+            "cancel.rs",
+            "len",
+            2,
+            "the elements of slices already held (lay_out_under; the merge of a sort under a checkpoint)",
+        ),
+        (
+            "executor.rs",
+            "size",
+            1,
+            "the return block the caller asked for (ReturnKind::ViaHiddenPointer), not a size the guest or a file declares",
+        ),
+        (
+            "fastcall.rs",
+            "data.len() * 2",
+            1,
+            "the caller's FString, two bytes a character",
+        ),
+        (
+            "fastcall.rs",
+            "args.len() + 1",
+            1,
+            "the caller's arguments, and the return slot",
+        ),
+        (
+            "fastcall.rs",
+            "size",
+            1,
+            "the return block the caller asked for",
+        ),
+        (
+            "function_map/discovery.rs",
+            "functions: usize",
+            1,
+            "FunctionRanges::with_capacity's own signature, which the text scan reads as a call",
+        ),
+        (
+            "function_map/discovery.rs",
+            "functions + 1",
+            1,
+            "the function extents already built (function_map.rs, its one caller, passes extents.len())",
+        ),
+        (
+            "function_map/discovery.rs",
+            "functions",
+            1,
+            "the function extents already built",
+        ),
+        (
+            "function_map/discovery.rs",
+            "ranges.len()",
+            1,
+            "ranges already held",
+        ),
+        (
+            "function_map/discovery.rs",
+            "entries",
+            2,
+            "the relocation entries already read, each two bytes of .reloc",
+        ),
+        (
+            "function_map/discovery.rs",
+            "size.div_ceil(64)",
+            1,
+            "one bit per byte of the loaded image, which is held",
+        ),
+        (
+            "pe_cxx_eh.rs",
+            "cont_count",
+            1,
+            "a handler's continuation count, 0 to 2 by the format (a larger code is refused above)",
+        ),
+        (
+            "pe_debug.rs",
+            "count as usize",
+            1,
+            "at most MAX_DEBUG_ENTRIES (64), refused above it before this line",
+        ),
+        (
+            "pe_debug.rs",
+            "size as usize",
+            1,
+            "a payload at most MAX_DEBUG_PAYLOAD_SIZE (64 KiB), refused above it before this line",
+        ),
+        (
+            "pe_dvrt.rs",
+            "entries.len() / width",
+            1,
+            "a block's entry bytes, held",
+        ),
+        (
+            "pe_identity.rs",
+            "imports.len()",
+            1,
+            "an import list already read",
+        ),
+        (
+            "pe_image.rs",
+            "size_of_image as usize",
+            1,
+            "NOT bytes present: the image as the loader maps it, SizeOfImage bytes, which load() holds to MAX_IMAGE_SIZE (1 GiB) before this line — a file of a few KiB may declare it. Bounded by the ceiling only; a sparse image is follow-up FUZZ-F1",
+        ),
+        (
+            "pe_image.rs",
+            "size",
+            1,
+            "NOT bytes present: from_pages's image, SizeOfImage from the mapped headers, which mapped_headers holds to MAX_IMAGE_SIZE — bounded by the ceiling only; follow-up FUZZ-F1",
+        ),
+        (
+            "pe_image.rs",
+            "section_table.len()",
+            1,
+            "the section headers already parsed",
+        ),
+        (
+            "pe_image.rs",
+            "pages.div_ceil(64) as usize",
+            1,
+            "one bit per page of the image, which is held",
+        ),
+        (
+            "pe_imports_rebuild.rs",
+            "groups.len()",
+            2,
+            "the import groups already built from slots read",
+        ),
+        (
+            "pe_imports_rebuild.rs",
+            "total",
+            1,
+            "the directory the builder lays out from the groups it holds",
+        ),
+        (
+            "pe_inspect.rs",
+            "section_table.len()",
+            1,
+            "the section headers already parsed",
+        ),
+        (
+            "pe_resources.rs",
+            "len as usize",
+            1,
+            "a fixed-size header or a name of at most 65,535 UTF-16 units (its length is a u16), checked to lie in the directory on the line before",
+        ),
+        (
+            "pe_rich.rs",
+            "pair_count",
+            1,
+            "the whole pairs of the Rich body, which is held, and at most MAX_RICH_ENTRIES",
+        ),
+        ("pe_seh.rs", "members.len()", 1, "members already read"),
+        (
+            "peb.rs",
+            "length",
+            1,
+            "a UNICODE_STRING's Length, refused above MAX_LDR_NAME_BYTES (4 KiB) before this line",
+        ),
+        (
+            "rtti/itanium.rs",
+            "tis.len()",
+            1,
+            "the type infos already found",
+        ),
+        (
+            "rtti/itanium.rs",
+            "n",
+            6,
+            "the classes already found, at most MAX_RTTI_CLASSES",
+        ),
+        (
+            "rtti/itanium.rs",
+            "groups.len()",
+            1,
+            "the vtable groups already found",
+        ),
+        (
+            "rtti/mod.rs",
+            "self.len()",
+            1,
+            "the hierarchy's classes, held",
+        ),
+        ("rtti/mod.rs", "n", 3, "the hierarchy's classes, held"),
+        (
+            "rtti/msvc.rs",
+            "n",
+            9,
+            "the classes already found, at most MAX_RTTI_CLASSES",
+        ),
+        (
+            "rtti/msvc.rs",
+            "cols.len()",
+            3,
+            "the complete object locators already found",
+        ),
+        (
+            "rtti/rust.rs",
+            "bytes.len() / width",
+            1,
+            "a section's words, whose bytes are held",
+        ),
+        (
+            "rtti/scan.rs",
+            "order.len()",
+            1,
+            "a permutation of a list held",
+        ),
+        (
+            "rtti/scan.rs",
+            "entries.len()",
+            1,
+            "the Guard CF table already read",
+        ),
+        (
+            "rtti/scan.rs",
+            "(end - rva) as usize",
+            1,
+            "NOT bytes present: a section's mapped extent, up to SizeOfImage from the mapped headers (MAX_IMAGE_SIZE), in the module view from_memory builds — bounded by the ceiling only; follow-up FUZZ-F1",
+        ),
+        (
+            "vm_context.rs",
+            "padding_size",
+            1,
+            "at most 15 bytes of alignment padding",
+        ),
+        (
+            "win32_call.rs",
+            "size",
+            1,
+            "the return block the caller asked for",
+        ),
+        (
+            "winapi/exceptions.rs",
+            "count",
+            2,
+            "NumberParameters, held to EXCEPTION_MAXIMUM_PARAMETERS (15) on the line before",
+        ),
+        (
+            "winapi/heap.rs",
+            "committed as usize",
+            1,
+            "a block of the heap region placed at install (at most its size, mapped guest memory the engine holds)",
+        ),
+        (
+            "winapi/heap.rs",
+            "(bytes - block.requested) as usize",
+            1,
+            "inside a block the heap already committed, in its region",
+        ),
+        (
+            "winapi/heap.rs",
+            "carried as usize",
+            1,
+            "the smaller of a block's request and its new size, inside the heap region",
+        ),
+        (
+            "winapi/heap.rs",
+            "(bytes - carried) as usize",
+            1,
+            "inside the block allocate() just placed in the heap region",
+        ),
+        (
+            "winapi/mod.rs",
+            "name, Some(abi)",
+            1,
+            "TrampolineTable::reserve: a trampoline slot for one name, not memory sized by a count",
+        ),
+        (
+            "winapi/mod.rs",
+            "name, None",
+            1,
+            "TrampolineTable::reserve: a trampoline slot for one name",
+        ),
+        (
+            "winapi/object.rs",
+            "count as usize",
+            1,
+            "WaitForMultipleObjects' count, refused above MAXIMUM_WAIT_OBJECTS (64) before this line",
+        ),
+        (
+            "winapi/trampoline.rs",
+            "self.region_size",
+            1,
+            "the trampoline region's size, the table's own configuration",
+        ),
+        ("zero_fill.rs", "ranges.len()", 1, "ranges already held"),
     ];
 
-    /// **No reader in `rdex/src/clr_metadata/` reserves memory from a
-    /// count the file declares** (task R9 slice T2 fix round 2; the
-    /// owner's structural guard). Round 0 of that slice reserved each
-    /// array's declared count before reading an element: sixteen nested
-    /// arrays each claiming every byte left held 33.5 MB at the failure of a
-    /// 64 KiB value whose ceiling promised 3 MiB, and T1's signature decoder
-    /// did the same (4.1 MB, fix round 2). A ceiling that bounds the result
-    /// and not the work in flight is T1's I2 again; this makes the class
-    /// visible where it is written.
+    /// **No reader in `rdex/src/` reserves memory from a count the file
+    /// declares** (task R9 slice T2 fix round 2, the owner's structural
+    /// guard, for `clr_metadata/`; task FUZZ extended it to every reader of
+    /// rdex). Round 0 of that slice reserved each array's declared count
+    /// before reading an element: sixteen nested arrays each claiming every
+    /// byte left held 33.5 MB at the failure of a 64 KiB value whose ceiling
+    /// promised 3 MiB, and T1's signature decoder did the same (4.1 MB, fix
+    /// round 2). A ceiling that bounds the result and not the work in flight
+    /// is T1's I2 again; this makes the class visible where it is written.
     ///
     /// Every `with_capacity(n)`, `.reserve(n)`, `.reserve_exact(n)` and
-    /// `vec![x; n]` in the directory must have a compile-time size or an
-    /// entry in [`CLR_RESERVATIONS_REVIEWED`] saying why `n` is bounded by
+    /// `vec![x; n]` under `rdex/src/` must have a compile-time size or an
+    /// entry in [`RDEX_RESERVATIONS_REVIEWED`] saying why `n` is bounded by
     /// bytes already present.
     ///
     /// The walk is recursive: a module grown into a subdirectory
@@ -11301,10 +11708,13 @@ reason: unobservable — b is what a already is
     /// variable leaves its entry matching fewer sites, which fails. A
     /// compile-time size of any magnitude passes: a constant size is taken
     /// as reviewed by its definition (`vec![x; MAX_CLR_TABLE_ROWS as usize]`
-    /// would pass here, and is judged where the constant is written).
+    /// would pass here, and is judged where the constant is written). A
+    /// method of another type spelled `reserve` (the read budget's
+    /// `Registry::reserve`, the trampoline table's) is found too, and its
+    /// entry says it is not memory.
     #[test]
-    fn no_clr_metadata_reader_reserves_from_a_count_the_file_declares() {
-        let dir = workspace_root().join("rdex/src/clr_metadata");
+    fn no_rdex_reader_reserves_from_a_count_the_file_declares() {
+        let dir = workspace_root().join("rdex/src");
         let mut files: Vec<PathBuf> = Vec::new();
         let mut pending = vec![dir.clone()];
         while let Some(at) = pending.pop() {
@@ -11322,17 +11732,17 @@ reason: unobservable — b is what a already is
         }
         files.sort();
         assert!(
-            files.len() >= 4,
-            "the scan found {} files in rdex/src/clr_metadata; a scan that found nothing to scan proves nothing",
+            files.len() >= 60,
+            "the scan found {} files in rdex/src; a scan that found nothing to scan proves nothing",
             files.len()
         );
         let mut offences = Vec::new();
-        let mut matched = vec![0usize; CLR_RESERVATIONS_REVIEWED.len()];
+        let mut matched = vec![0usize; RDEX_RESERVATIONS_REVIEWED.len()];
         let mut sites = 0usize;
         for path in &files {
             let name = path
                 .strip_prefix(&dir)
-                .expect("under clr_metadata")
+                .expect("under rdex/src")
                 .to_string_lossy()
                 .replace('\\', "/");
             let text = std::fs::read_to_string(path).expect("reading a source file");
@@ -11341,13 +11751,13 @@ reason: unobservable — b is what a already is
                 if is_compile_time_size(&r.size) {
                     continue;
                 }
-                match CLR_RESERVATIONS_REVIEWED
+                match RDEX_RESERVATIONS_REVIEWED
                     .iter()
                     .position(|&(file, size, _, _)| file == name && size == r.size)
                 {
                     Some(i) => matched[i] += 1,
                     None => offences.push(format!(
-                        "rdex/src/clr_metadata/{name}:{}: {}{}{}",
+                        "rdex/src/{name}:{}: {}{}{}",
                         r.line,
                         r.call,
                         r.size,
@@ -11357,26 +11767,28 @@ reason: unobservable — b is what a already is
             }
         }
         assert!(
-            sites > 10,
+            sites > 100,
             "the scan found {sites} reservation sites; it is not reading the code"
         );
         assert!(
             offences.is_empty(),
-            "{} reservation(s) in rdex/src/clr_metadata size memory by a value that is not a compile-time constant and is not reviewed. A count the file declares must never size a reservation: nested lists may each claim every byte left, and a value that then fails holds all of them (task R9 slice T2: 33.5 MB for a 64 KiB value). Grow the list as its entries decode (Vec::new and push). If the size is already proved against the bytes present (a table's rows after open_root, a list already read), add an entry to CLR_RESERVATIONS_REVIEWED in xtask/src/main.rs with the reason:\n{}",
+            "{} reservation(s) in rdex/src size memory by a value that is not a compile-time constant and is not reviewed. A count the file declares must never size a reservation: nested lists may each claim every byte left, and a value that then fails holds all of them (task R9 slice T2: 33.5 MB for a 64 KiB value; task FUZZ: 8 MB for a 28-byte pointer_tables input). Grow the list as its entries decode (Vec::new and push). If the size is already proved against the bytes present (a table's rows after open_root, a list already read), add an entry to RDEX_RESERVATIONS_REVIEWED in xtask/src/main.rs with the reason:\n{}",
             offences.len(),
             offences.join("\n")
         );
-        let miscounted: Vec<String> = CLR_RESERVATIONS_REVIEWED
+        let miscounted: Vec<String> = RDEX_RESERVATIONS_REVIEWED
             .iter()
             .zip(&matched)
             .filter(|((_, _, reviewed, _), found)| *reviewed != **found)
             .map(|((file, size, reviewed, _), found)| {
-                format!("rdex/src/clr_metadata/{file}: `{size}` reviewed at {reviewed} site(s), found at {found}")
+                format!(
+                    "rdex/src/{file}: `{size}` reviewed at {reviewed} site(s), found at {found}"
+                )
             })
             .collect();
         assert!(
             miscounted.is_empty(),
-            "CLR_RESERVATIONS_REVIEWED entries whose reviewed site count no longer matches the code. More sites: a new reservation reuses a reviewed spelling and has not been reviewed itself (review it, then raise the count, or grow the list as it decodes). Fewer: the code changed and the entry must follow it (lower the count, or remove the entry):\n{}",
+            "RDEX_RESERVATIONS_REVIEWED entries whose reviewed site count no longer matches the code. More sites: a new reservation reuses a reviewed spelling and has not been reviewed itself (review it, then raise the count, or grow the list as it decodes). Fewer: the code changed and the entry must follow it (lower the count, or remove the entry):\n{}",
             miscounted.join("\n")
         );
     }
