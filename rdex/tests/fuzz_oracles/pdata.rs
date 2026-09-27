@@ -164,14 +164,15 @@ pub struct PdataInput {
     pub unsorted: bool,
     /// Run the memory door too (`pointer_tables_from_memory_with_diagnostics`,
     /// the module read from a mapped image rather than parsed): another
-    /// whole scan, so on half the inputs rather than all.
+    /// whole scan, so on a quarter of the inputs (two flag bits; fix round 1).
     pub memory_door: bool,
     pub guard_cf: Option<GuardCf>,
     /// Function ranges for the caller door: `(begin, len)` in `.text`.
     pub caller_ranges: Vec<(u16, u16)>,
     /// Run R8's cancellation pair (the unprobed door the never-cancelling
     /// probe is compared with, and the run the probe cancels): two more
-    /// whole scans, so on the inputs that ask (task FUZZ fix round 1).
+    /// whole scans, so on a quarter of the inputs (two flag bits; task FUZZ
+    /// fix round 1).
     pub r8: bool,
     /// The ask the cancellation probe says "cancel" at (1-based, modulo
     /// the asks the door makes plus one).
@@ -304,8 +305,8 @@ impl<'a> Arbitrary<'a> for PdataInput {
             blocks,
             entries,
             unsorted: flags & 1 != 0,
-            memory_door: flags & 4 != 0,
-            r8: flags & 16 != 0,
+            memory_door: flags & 0x44 == 0x44,
+            r8: flags & 0x30 == 0x30,
             guard_cf,
             caller_ranges,
             cancel_at,
@@ -326,9 +327,9 @@ impl PdataInput {
         out.push(
             u8::from(self.unsorted)
                 | if self.guard_cf.is_some() { 2 } else { 0 }
-                | if self.memory_door { 4 } else { 0 }
+                | if self.memory_door { 0x44 } else { 0 }
                 | if self.full_text { 8 } else { 0 }
-                | if self.r8 { 16 } else { 0 },
+                | if self.r8 { 0x30 } else { 0 },
         );
         out.extend_from_slice(&self.cancel_at.to_le_bytes());
         if let Some(g) = &self.guard_cf {
