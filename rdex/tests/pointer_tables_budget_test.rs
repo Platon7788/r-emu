@@ -990,6 +990,27 @@ fn one_long_cycle(pairs: u32) -> Vec<u8> {
     })
 }
 
+/// The second re-review's shapes (R13 fix round 3, I-3): the fuzz shape of
+/// `nested` entries, each nested entry a `RUNTIME_FUNCTION_INDIRECT`
+/// fragment of one 16-byte primary `P` in the tail of `.text` — and, with
+/// `outer_too`, the outer entry `O` a fragment of `P` too (e); without, `O`
+/// its own primary (f). Either way `P`'s one chain holds a thousand ranges
+/// nested in each other.
+fn nested_fragments_of_one_primary(nested: u32, outer_too: bool) -> Vec<u8> {
+    let end = TEXT + 0x30000 - 0x100;
+    pdata_image(true, |pdata_rva, unwind| {
+        let to_p = (pdata_rva + 12 * nested) | 1;
+        let mut entries: Vec<(u32, u32, u32)> = (0..nested)
+            .map(|i| {
+                let unwind = if i == 0 && !outer_too { unwind } else { to_p };
+                (TEXT + i * 0xB0, end, unwind)
+            })
+            .collect();
+        entries.push((end, end + 0x10, unwind));
+        entries
+    })
+}
+
 /// The residual shape the fold cannot remove: `chains` primaries in the last
 /// 4 KiB of `.text`, outside the entry `O` before them, each with a fragment
 /// nested in `O` running to near `O`'s end. Deduplicating those bytes would
@@ -1079,33 +1100,54 @@ fn four_doors(image: &PeImage) -> Vec<(&'static str, DoorResult, Duration)> {
 /// a cycle no nested entry's walk returned through — and (d), a chain of 70
 /// "nested in, fragment of" links, longer than the round-1 step limit: on
 /// `b3824fa` both fell back to decoding each nested entry whole, 784,352 and
-/// 783,648–784,353 bytes with `PE0063`.
+/// 783,648–784,353 bytes with `PE0063`. Fix round 3 (I-3) adds (e) and
+/// (f): every nested entry a fragment of one primary, the outer entry too (e)
+/// or its own primary (f). That one unit held a thousand ranges nested in
+/// each other, unmerged: on `c26de9c` 784,368 bytes with `PE0063`. Its ranges
+/// are merged now, so (e) decodes `.text` once and (f) twice — once in the
+/// outer function's unit, once in the primary's.
 #[test]
 fn nested_entries_with_chains_are_decoded_once_on_every_door() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     const NESTED: u32 = 1_000;
     let text = 0x30000u64;
     let mut wrong: Vec<String> = Vec::new();
-    for (shape, file, case) in [
+    for (shape, file, case, times) in [
         (
             "(a) nested entries with fragments",
             nested_with_fragments(NESTED),
             "with its chained fragments folded in",
+            1,
         ),
         (
             "(b) nested entries that are fragments",
             nested_as_fragments(NESTED),
             "it is a fragment of folded in",
+            1,
         ),
         (
             "(c) nested entries under a cycle",
             nested_under_a_cycle(NESTED),
             "are decoded once, in the unit of the function at RVA",
+            1,
         ),
         (
             "(d) nested entries under a chain of 70 links",
             nested_under_a_long_chain(NESTED, 70),
             "are decoded once, in the unit of the function at RVA",
+            1,
+        ),
+        (
+            "(e) the outer entry and every nested entry fragments of one primary",
+            nested_fragments_of_one_primary(NESTED, true),
+            "are decoded once, in the unit of the function at RVA",
+            1,
+        ),
+        (
+            "(f) every nested entry a fragment of one primary, the outer its own",
+            nested_fragments_of_one_primary(NESTED, false),
+            "are decoded again, with that chain",
+            2,
         ),
     ] {
         let image = PeImage::load(&file).unwrap();
@@ -1126,9 +1168,9 @@ fn nested_entries_with_chains_are_decoded_once_on_every_door() {
                 .by_code("PE0068")
                 .iter()
                 .any(|d| d.message.contains(case));
-            if decoded > text || !ceilings.is_empty() || !named {
+            if decoded > times * text || !ceilings.is_empty() || !named {
                 wrong.push(format!(
-                    "{shape}, {door}: {decoded} bytes decoded over a .text of {text} bytes ({size_of_image}-byte image); PE0063: {ceilings:?}; a PE0068 saying `{case}`: {named}"
+                    "{shape}, {door}: {decoded} bytes decoded, above {times} × a .text of {text} bytes ({size_of_image}-byte image), or PE0063: {ceilings:?}, or no PE0068 saying `{case}`: {named}"
                 ));
             }
         }

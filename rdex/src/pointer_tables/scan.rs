@@ -307,6 +307,13 @@ impl Fold {
                     UNVISITED => {
                         unit[at] = IN_PROGRESS;
                         path.push(at);
+                        // A path longer than one node is a hostile table's
+                        // (an honest one nests nothing): asked per node, so
+                        // a chain or cycle through the whole table is not
+                        // walked in one piece (fix round 3, M-7).
+                        if path.len() > 1 && stride.tick() {
+                            return None;
+                        }
                         match layout.within[at] {
                             Some(outer) => at = primary(outer as usize),
                             None => break at,
@@ -388,13 +395,17 @@ impl Fold {
     }
 
     /// The ranges of `unit`: its chain's ([`Chains::ranges_of`]), and, when
-    /// a nested primary is folded into it, that primary's fragments too, all
-    /// sorted and merged. A folded primary's own range lies inside its
-    /// container, whose unit decodes it (or, past a clip, the later entry's
-    /// does), so it is not added again. A folded unit can hold a range per
-    /// entry of the table: the collect and the merge tick `stride` once per
-    /// range and the sort asks `checkpoint` (review M-6); stopped, the ranges
-    /// are partial and the caller, which sees the checkpoint, refuses.
+    /// a nested primary is folded into it, that primary's fragments too. A
+    /// folded primary's own range lies inside its container, whose unit
+    /// decodes it (or, past a clip, the later entry's does), so it is not
+    /// added again. When any two of the ranges overlap — a folded chain, or
+    /// fragments of one primary nested in each other (fix round 3, I-3) —
+    /// they are sorted and the overlaps merged, so the unit decodes each byte
+    /// once; ranges that only abut stay apart, and with no overlap the chain's
+    /// own order is kept. A unit can hold a range per entry of the table: the
+    /// collect and the merge tick `stride` once per range and a long sort asks
+    /// `checkpoint` (review M-6); stopped, the ranges are partial and the
+    /// caller, which sees the checkpoint, refuses.
     fn ranges(
         &self,
         chains: &Chains,
@@ -406,7 +417,6 @@ impl Fold {
     ) -> Vec<(u32, u32)> {
         let mut ranges = chains.ranges_of(table, ends, unit);
         let from = self.folded.partition_point(|&(of, _)| (of as usize) < unit);
-        let mut folds = false;
         for &(_, nested) in self.folded[from..]
             .iter()
             .take_while(|&&(of, _)| of as usize == unit)
@@ -414,7 +424,6 @@ impl Fold {
             if stride.tick_by(1) {
                 return ranges;
             }
-            folds = true;
             ranges.extend(
                 chains
                     .ranges_of(table, ends, nested as usize)
@@ -422,19 +431,30 @@ impl Fold {
                     .skip(1),
             );
         }
-        if !folds {
+        if ranges.len() < 2 {
             return ranges;
         }
-        if !cancel::sort_by_key_under(&mut ranges, |&range| range, checkpoint) {
+        // Sorted, to look for two ranges that overlap (fix round 3, I-3):
+        // fragments of one primary nested in each other are decoded once, in
+        // the one unit, as the union of its ranges. Ranges that only abut
+        // are not an overlap, and a unit with no overlap keeps its ranges in
+        // the order its chain gives them — every honest table's.
+        let mut sorted = ranges.clone();
+        if sorted.len() <= cancel::PER_ITEM as usize {
+            sorted.sort_unstable();
+        } else if !cancel::sort_by_key_under(&mut sorted, |&range| range, checkpoint) {
             return ranges;
         }
-        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
-        for (begin, end) in ranges {
+        if sorted.windows(2).all(|pair| pair[1].0 >= pair[0].1) {
+            return ranges;
+        }
+        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(sorted.len());
+        for (begin, end) in sorted {
             if stride.tick_by(1) {
                 break;
             }
             match merged.last_mut() {
-                Some(last) if begin <= last.1 => last.1 = last.1.max(end),
+                Some(last) if begin < last.1 => last.1 = last.1.max(end),
                 _ => merged.push((begin, end)),
             }
         }
