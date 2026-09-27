@@ -37,7 +37,8 @@ a publish resolved the upstream name, so the package is renamed
 
 ## What changed from 0.5.1
 
-No rendering change, and no parse change for a name within its budget.
+No rendering change, and no parse or print change for a name within its
+budgets (measured, and held by `tests/upstream_equivalence.rs`, below).
 
 - **The step budget.** `ParseContext` counts every production it enters —
   every backtracking attempt included — in `enter_recursion`, the one place
@@ -64,7 +65,12 @@ No rendering change, and no parse change for a name within its budget.
   from `tests/` and `in/`, neither of which the published crate carries).
 - The crate root allows, by name, the eleven clippy lints upstream's source
   trips under the workspace's `clippy -D warnings`, so the vendored source
-  stays upstream's line for line outside the step budget.
+  stays upstream's line for line outside the budgets.
+- **The visit budget** on printing, below.
+- `Cargo.toml` renames the package and adds the release as a
+  dev-dependency; `Cargo.toml.upstream` is the 0.5.1 manifest
+  (`Cargo.toml.orig` in the release) and `README.upstream.md` its README,
+  both unchanged.
 
 ## How the budget was measured
 
@@ -88,10 +94,75 @@ now stops after 8,384 steps. The budget grows with the name, so the work is
 linear in it: at rdex's longest Itanium name, `MAX_MANGLED_LENGTH` (65,536
 bytes), it is at most 4,198,400 steps.
 
-## Scope
+## The visit budget
 
-Printing (`Symbol::demangle`, `structured_demangle`) is unchanged: rdex
-prints through a writer that stops at `MAX_DEMANGLED_LEN`, and the printer's
-own recursion limit (128) is upstream's. `tests/step_budget.rs` pins the
-budget; rdex's `demangle` fuzz target and `tests/demangle_host_oracle.rs`
-measure the crate as rdex uses it.
+Printing (`Symbol::demangle`, `structured_demangle`) had only upstream's
+recursion limit (128), which bounds the depth and not the work: a node may be
+visited and write nothing (an empty pack, a substitution of one), so the
+64 KiB cap rdex's writer puts on the output did not bound the visits (task
+FUZZ fix round 1, review M8). `DemangleContext::enter_recursion`, which every
+`Demangle` implementation passes through (`try_begin_demangle!` and its
+`_as_inner` twin), now also counts each node visited and refuses the visit
+past `VISITS_PER_BYTE` (4) per byte written so far and per byte of the
+symbol, plus `VISITS_BASE` (4,096); the print then fails with `fmt::Error`.
+`DemangleOptions::visit_budget(per_byte, base)` sets another budget. With
+rdex's 64 KiB output cap and 64 KiB name cap a print visits at most
+4 × 131,072 + 4,096 nodes.
+
+Measured on 2026-09-27 over the same 7,063 names (by bisection, as the step
+budget): every one of the 7,051 that parse prints its whole answer at one
+visit per byte and no base, and at a base alone of at most 539 (a 207-byte
+`std::ranges` name printing 886 bytes). Four per byte and 4,096 are four and
+seven times those. `tests/visit_budget.rs` pins the count: no budget refuses
+the first node, and a name prints at exactly the budget it needs and is
+refused one below.
+
+rdex's `demangle` fuzz target and `tests/demangle_host_oracle.rs` measure
+the crate as rdex uses it; `tests/step_budget.rs` pins the step budget.
+
+## The patch, and how it is held
+
+This directory is the 0.5.1 release as crates.io ships it, with every change
+rdex made to an upstream file in `rdex.patch` — a unified diff against the
+release (`src/ast.rs`, `src/error.rs`, `src/lib.rs`), each hunk adding at
+least one line that says `rdex`. xtask's
+`every_vendored_crate_is_its_upstream_release_plus_its_rdex_patch` applies
+the patch to the registry's copy of the release (a dev-dependency, below, so
+every workspace build has fetched it) and fails when a kept upstream file is
+not exactly the release plus the patch, when a hunk carries no `rdex`
+marker, when an rdex file does not say it is one, or when a file the release
+has is dropped without being named here.
+
+`tests/upstream_equivalence.rs` demangles a real-name corpus with this crate
+and with the release (`cpp_demangle = "=0.5.1"`, a dev-dependency under its
+own name, so `cargo deny` sees the original crate and RustSec advisories
+reach us) and requires the same answer for every name: the budgets change no
+answer a real name gets. The corpus, `upstream_equivalence.names`, is 1,603
+of the 7,063 names measured above (every name of 120 bytes or more, and one
+in five of the rest), pinned by its FNV-1a digest. On 2026-09-27 the whole
+7,063 were compared too (`RDEX_VENDOR_EQUIVALENCE_NAMES`): 7,051 rendered,
+0 differ.
+
+## Dropped from the release
+
+Not vendored, because nothing builds or reads them: `.cargo_vcs_info.json`,
+`.github/dependabot.yml`, `.github/workflows/ci.yml`, `.gitignore`,
+`CHANGELOG.md`, `CONTRIBUTING.md`, `Cargo.lock`, `build.rs` (it generated
+tests from `tests/` and `in/`, which the release does not carry),
+`examples/cppfilt.rs`, `examples/simple.rs` and `src/bin/afl_runner.rs`
+(upstream's AFL harness; rdex fuzzes through its own `demangle` target).
+
+## Re-applying on an upstream update
+
+1. Unpack the new release (`cargo fetch` with the dev-dependency's version
+   raised puts it in `~/.cargo/registry/src/*/cpp_demangle-<version>`).
+2. Replace `src/` with the release's, then apply the patch:
+   `patch -p1 -d vendor/cpp_demangle < vendor/cpp_demangle/rdex.patch`.
+   Resolve each rejected hunk by hand, keeping its `rdex:` marker.
+3. Regenerate the patch, one `diff` per patched file:
+   `diff -u --label a/src/ast.rs --label b/src/ast.rs <release>/src/ast.rs vendor/cpp_demangle/src/ast.rs`
+   (and `src/error.rs`, `src/lib.rs`), concatenated into `rdex.patch`.
+4. Re-measure the budgets over the corpus (`README.md`, above), raise the
+   version in `Cargo.toml`, `Cargo.toml.upstream` and the dev-dependency and
+   in xtask's `VENDORED`, and run the xtask test and
+   `tests/upstream_equivalence.rs`.

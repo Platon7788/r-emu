@@ -1,4 +1,4 @@
-//! The serializer stops at the output cap. Inputs are built here; nothing
+//! rdex (task H1): The serializer stops at the output cap. Inputs are built here; nothing
 //! is read from disk.
 
 use msvc_demangler::{demangle, demangle_with_output_limit, DemangleFlags, MAX_OUTPUT};

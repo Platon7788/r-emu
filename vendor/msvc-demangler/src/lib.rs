@@ -186,7 +186,7 @@ impl error::Error for Error {
             ErrorRepr::Utf8(ref e) => Some(e),
             ErrorRepr::ParseError(..) => None,
             ErrorRepr::Other(_) => None,
-            ErrorRepr::DepthExceeded { .. } => None,
+            ErrorRepr::DepthExceeded { .. } => None, // rdex: task H1, README.md
             ErrorRepr::OutputExceeded { .. } => None,
         }
     }
@@ -201,7 +201,7 @@ impl fmt::Display for Error {
                 write!(f, "{} (offset: {}, remaining: {:?})", msg, offset, context)
             }
             ErrorRepr::Other(ref msg) => write!(f, "{}", msg),
-            ErrorRepr::DepthExceeded { limit, offset } => write!(
+            ErrorRepr::DepthExceeded { limit, offset } => write!( // rdex: task H1, README.md
                 f,
                 "the name nests deeper than the demangler's depth limit of {} (MAX_DEPTH) at offset {}",
                 limit, offset
@@ -342,7 +342,7 @@ pub enum Name<'a> {
     Template(Box<Name<'a>>, Params<'a>),
     Discriminator(i32),
     ParsedName(Box<ParseResult<'a>>),
-    AnonymousNamespace(Option<Rc<str>>),
+    AnonymousNamespace(Option<Rc<str>>), // rdex: task H1, README.md
 }
 
 impl fmt::Debug for Name<'_> {
@@ -459,7 +459,7 @@ pub enum Operator<'a> {
     LocalStaticThreadGuard(Option<u32>),
 }
 
-/// Scope components (`C::B::A`). The vector is an `Rc` for the same reason
+/// Scope components (`C::B::A`). The vector is an `Rc` for the same reason (rdex: task H1, README.md.)
 /// as [`Params`]: a back-reference must not copy one name per component.
 #[derive(Clone, Debug)]
 pub struct NameSequence<'a> {
@@ -689,6 +689,7 @@ impl<'a> ParserState<'a> {
                 symbol: Symbol {
                     name,
                     scope: NameSequence {
+                        // rdex: task H1, README.md
                         names: Rc::new(Vec::new()),
                     },
                 },
@@ -722,6 +723,7 @@ impl<'a> ParserState<'a> {
                 symbol: Symbol {
                     name,
                     scope: NameSequence {
+                        // rdex: task H1, README.md
                         names: Rc::new(Vec::new()),
                     },
                 },
@@ -1141,7 +1143,7 @@ impl<'a> ParserState<'a> {
                         };
                         self.expect(b"@")?;
                         let memorize = id.is_some();
-                        let name = Name::AnonymousNamespace(id.map(Rc::<str>::from));
+                        let name = Name::AnonymousNamespace(id.map(Rc::<str>::from)); // rdex: task H1, README.md
                         if memorize {
                             self.memorize_name(&name, 0);
                         }
@@ -1162,7 +1164,7 @@ impl<'a> ParserState<'a> {
             // Non-template functions or classes.
             let name = self.read_string()?;
             let name = Name::NonTemplate(name);
-            self.memorize_name(&name, 0);
+            self.memorize_name(&name, 0); // rdex: task H1, README.md
             name
         };
         Ok(name)
@@ -1190,7 +1192,7 @@ impl<'a> ParserState<'a> {
             // Non-template functions or classes.
             let name = self.read_string()?;
             let name = Name::NonTemplate(name);
-            self.memorize_name(&name, 0);
+            self.memorize_name(&name, 0); // rdex: task H1, README.md
             name
         };
         Ok(name)
@@ -1203,6 +1205,7 @@ impl<'a> ParserState<'a> {
             names.push(name);
         }
         Ok(NameSequence {
+            // rdex: task H1, README.md
             names: Rc::new(names),
         })
     }
@@ -1780,6 +1783,7 @@ impl<'a> ParserState<'a> {
             self.expect(b"@")?;
         }
         Ok(Params {
+            // rdex: task H1, README.md
             types: Rc::new(params),
         })
     }
@@ -2292,7 +2296,7 @@ impl OutputWriter {
 // function and write_post() writes an parameter list.
 struct Serializer<'a> {
     flags: DemangleFlags,
-    w: &'a mut OutputWriter,
+    w: &'a mut OutputWriter, // rdex: task H1, README.md
     visits: usize,
     visit_limit: usize,
 }
@@ -2316,6 +2320,7 @@ impl Serializer<'_> {
 
     fn write_calling_conv(&mut self, calling_conv: &CallingConv) {
         if self.w.exceeded {
+            // rdex: task H1, README.md
             return;
         }
         match self.w.last() {
@@ -2346,7 +2351,7 @@ impl Serializer<'_> {
         }
     }
 
-    /// One entry into a type. `false` once the output cap or the visit
+    /// One entry into a type. `false` once the output cap or the visit (rdex: task H1, README.md.)
     /// cap has been hit, so a node that writes no bytes cannot be walked
     /// without a ceiling.
     fn note_visit(&mut self) -> bool {
@@ -2664,6 +2669,7 @@ impl Serializer<'_> {
 
     fn write_memfn_qualifiers(&mut self, sc: StorageClass) {
         if self.w.exceeded {
+            // rdex: task H1, README.md
             return;
         }
         let with_ptr64 = self.flags.contains(DemangleFlags::WITH_PTR64);
@@ -2694,6 +2700,7 @@ impl Serializer<'_> {
     // Write the "second half" of a given type.
     fn write_post(&mut self, t: &Type) {
         if !self.note_visit() {
+            // rdex: task H1, README.md
             return;
         }
         match *t {
@@ -2708,7 +2715,7 @@ impl Serializer<'_> {
             }
             Type::MemberFunctionPointer(_, _, _, ref params, sc, ref return_type) => {
                 self.w.extend(b")(");
-                self.write_types(params.types.as_slice());
+                self.write_types(params.types.as_slice()); // rdex: task H1, README.md
                 self.w.push(b')');
 
                 self.write_post(return_type);
@@ -2770,6 +2777,7 @@ impl Serializer<'_> {
             .enumerate()
         {
             if self.w.exceeded {
+                // rdex: task H1, README.md
                 return;
             }
             if idx > 0 {
@@ -2785,6 +2793,7 @@ impl Serializer<'_> {
 
     fn write_class(&mut self, names: &Symbol, s: &str) {
         if self.w.exceeded {
+            // rdex: task H1, README.md
             return;
         }
         if !self.flags.contains(DemangleFlags::NO_CLASS_TYPE) {
@@ -2952,6 +2961,7 @@ impl Serializer<'_> {
 
     fn write_one_name(&mut self, name: &Name) {
         if self.w.exceeded {
+            // rdex: task H1, README.md
             return;
         }
         match *name {
@@ -2994,6 +3004,7 @@ impl Serializer<'_> {
 
     fn write_scope(&mut self, names: &NameSequence) {
         if self.w.exceeded {
+            // rdex: task H1, README.md
             return;
         }
         // Print out namespaces or outer class names.
@@ -3010,6 +3021,7 @@ impl Serializer<'_> {
     // Write a name read by read_name().
     fn write_name(&mut self, names: &Symbol, ty: Option<&Type<'_>>) {
         if self.w.exceeded {
+            // rdex: task H1, README.md
             return;
         }
         if !self.flags.contains(DemangleFlags::SPACE_BEFORE_POINTER) {
@@ -3106,6 +3118,7 @@ impl Serializer<'_> {
 
     fn write_tmpl_params(&mut self, params: &Params<'_>) {
         if self.w.exceeded {
+            // rdex: task H1, README.md
             return;
         }
         self.w.push(b'<');

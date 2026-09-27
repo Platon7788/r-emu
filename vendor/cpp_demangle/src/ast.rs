@@ -206,6 +206,7 @@ impl ParseContext {
     pub fn new(options: ParseOptions) -> ParseContext {
         ParseContext {
             max_recursion: options.recursion_limit.map(|v| v.get()).unwrap_or(96),
+            // rdex: the step budget (README.md).
             max_steps: options.step_limit.map_or(u32::MAX, |v| v.get()),
             state: Cell::new(ParseContextState::default()),
         }
@@ -500,6 +501,8 @@ impl<'prev, 'subs> ArgScope<'prev, 'subs> for Option<ArgScopeStack<'prev, 'subs>
 struct DemangleState {
     /// How deep in the demangling are we?
     pub recursion_level: u32,
+    /// rdex: the nodes visited so far (README.md, "The visit budget").
+    pub visits: u64,
 }
 
 /// An RAII type to automatically check the recursion level against the
@@ -549,6 +552,10 @@ where
 
     // The maximum recursion
     max_recursion: u32,
+
+    // rdex: the visit budget, `(per byte written or read, base)`
+    // (README.md, "The visit budget").
+    visit_budget: (u32, u32),
 
     // Sometimes an AST node needs to insert itself as an inner item within one
     // of its children when demangling that child. For example, the AST
@@ -650,6 +657,8 @@ where
         DemangleContext {
             subs: subs,
             max_recursion: options.recursion_limit.map(|v| v.get()).unwrap_or(128),
+            // rdex: the visit budget (README.md).
+            visit_budget: options.effective_visit_budget(),
             inner: vec![],
             input: input,
             source_name: None,
@@ -664,7 +673,11 @@ where
             show_params: !options.no_params,
             show_return_type: !options.no_return_type,
             show_expression_literal_types: !options.hide_expression_literal_types,
-            state: Cell::new(DemangleState { recursion_level: 0 }),
+            state: Cell::new(DemangleState {
+                recursion_level: 0,
+                // rdex: the visit count.
+                visits: 0,
+            }),
         }
     }
 
@@ -677,6 +690,22 @@ where
     fn enter_recursion(&self) -> fmt::Result {
         let mut state = self.state.get();
         let new_recursion_level = state.recursion_level + 1;
+
+        // rdex: every node visited is counted, and the print may visit
+        // `per_byte` nodes per byte written so far and per byte of the
+        // symbol, plus `base` (README.md, "The visit budget"). Upstream
+        // bounded only the depth; a node that writes nothing (an empty pack,
+        // a substitution of one) could be visited without bound.
+        state.visits += 1;
+        let (per_byte, base) = self.visit_budget;
+        let allowed = u64::from(per_byte)
+            .saturating_mul((self.bytes_written + self.input.len()) as u64)
+            .saturating_add(u64::from(base));
+        if state.visits > allowed {
+            log!("Hit the visit budget at {} visits", state.visits);
+            self.state.set(state);
+            return Err(Default::default());
+        }
 
         if new_recursion_level >= self.max_recursion {
             log!("Hit too much recursion at level {}", self.max_recursion);

@@ -66,3 +66,50 @@ escape, below).
   no code.
 - `Cargo.toml` renames the package and points `readme` here. `Cargo.toml.upstream`
   is the 0.11.0 manifest, unchanged.
+- `tests/depth_limit.rs`, `output_limit.rs`, `replay_kinds.rs` and
+  `replay_work.rs` are rdex's (task H1), and so is
+  `tests/upstream_equivalence.rs` (task FUZZ fix round 1, below).
+
+## The patch, and how it is held
+
+This directory is the 0.11.0 release as crates.io ships it, with every
+change rdex made to an upstream file in `rdex.patch` — a unified diff
+against the release, each hunk adding at least one line that says `rdex`.
+xtask's `every_vendored_crate_is_its_upstream_release_plus_its_rdex_patch`
+applies the patch to the registry's copy of the release (a dev-dependency,
+below, so every workspace build has fetched it) and fails when a kept
+upstream file is not exactly the release plus the patch, when a hunk carries
+no `rdex` marker, when an rdex file does not say it is one, or when a file
+the release has is dropped without being named here.
+
+`tests/upstream_equivalence.rs` demangles a real-name corpus with this crate
+and with the release (`msvc-demangler = "=0.11.0"`, a dev-dependency under
+its own name, so `cargo deny` sees the original crate and RustSec advisories
+reach us) and requires the same answer for every name: the changes above
+change no rendering a real name gets. The corpus, `upstream_equivalence.names`,
+is 1,094 names extracted from the 20,657 distinct `?` names of
+`combase.pdb` (the PDB task H1 measured on), pinned by its FNV-1a digest.
+On 2026-09-27 the whole 20,657 were compared too
+(`RDEX_VENDOR_EQUIVALENCE_NAMES`): 17,661 rendered, 0 differ.
+
+## Dropped from the release
+
+Not vendored, because nothing builds or reads them: `.cargo_vcs_info.json`,
+`.github/workflows/rust.yml`, `.gitignore`, `.travis.yml`, `Cargo.lock`,
+`Makefile`, `examples/msvc-demangle.rs` and `src/bin/undname.rs` (the
+command-line tool; `autobins = false`).
+
+## Re-applying on an upstream update
+
+1. Unpack the new release (`cargo fetch` with the dev-dependency's version
+   raised puts it in `~/.cargo/registry/src/*/msvc-demangler-<version>`).
+2. Replace this directory's upstream files with the release's, keeping the
+   rdex files named above, then apply the patch:
+   `patch -p1 -d vendor/msvc-demangler < vendor/msvc-demangler/rdex.patch`.
+   Resolve each rejected hunk by hand, keeping its `rdex:` marker.
+3. Regenerate the patch from the result, one `diff` per patched file:
+   `diff -u --label a/src/lib.rs --label b/src/lib.rs <release>/src/lib.rs vendor/msvc-demangler/src/lib.rs`
+   (and `tests/test_basics.rs`), concatenated into `rdex.patch`.
+4. Raise the version in `Cargo.toml`, `Cargo.toml.upstream` and the
+   dev-dependency, the name in xtask's `VENDORED`, and run the xtask test and
+   `tests/upstream_equivalence.rs`.

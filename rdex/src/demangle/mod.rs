@@ -410,7 +410,10 @@ const MSVC_FLAGS: msvc_demangler::DemangleFlags = msvc_demangler::DemangleFlags:
 /// also has a step budget, `STEPS_PER_BYTE` per byte of the name plus
 /// `STEPS_BASE` — the crate is vendored for it (`vendor/cpp_demangle`, task
 /// FUZZ), because the depth limit alone let a 67-byte name cost seconds and
-/// 12 MB — and a name past it is [`DemangleError::Rejected`]; the
+/// 12 MB — and a name past it is [`DemangleError::Rejected`]; the print
+/// has a visit budget, `VISITS_PER_BYTE` per byte written and read plus
+/// `VISITS_BASE` (fix round 1: a node may be visited and write nothing), and
+/// a print past it is [`DemangleError::Rejected`] too; the
 /// demangler runs on the stack rdex sizes for them in a debug build — see
 /// `demangle/own_stack.rs`; the rendering is written through a writer that stops at
 /// [`MAX_DEMANGLED_LEN`] ([`DemangleError::RenderingTooLong`]).

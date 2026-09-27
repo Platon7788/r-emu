@@ -35,7 +35,7 @@
 #![allow(clippy::redundant_field_names)]
 // rdex: the lints upstream's 0.5.1 source trips under the workspace's
 // `clippy -D warnings`, allowed by name so the vendored source stays
-// upstream's line for line outside the step budget (README.md). Code rdex
+// upstream's line for line outside the budgets (README.md). Code rdex
 // adds is held to all of them.
 #![allow(
     clippy::explicit_auto_deref,
@@ -152,6 +152,8 @@ pub struct DemangleOptions {
     no_return_type: bool,
     hide_expression_literal_types: bool,
     recursion_limit: Option<NonZeroU32>,
+    // rdex: the print's visit budget (README.md, "The visit budget").
+    visit_budget: Option<(u32, u32)>,
 }
 
 impl DemangleOptions {
@@ -189,7 +191,33 @@ impl DemangleOptions {
         self.recursion_limit = Some(NonZeroU32::new(limit).expect("Recursion limit must be > 0"));
         self
     }
+
+    /// rdex: set the print's visit budget: at most `per_byte` AST nodes
+    /// visited per byte written so far and per byte of the symbol, plus
+    /// `base`; past it the print fails with `fmt::Error`. The default is
+    /// [`VISITS_PER_BYTE`] and [`VISITS_BASE`]. The recursion limit bounds
+    /// only the depth, and a node may be visited and write nothing (an empty
+    /// pack, a substitution of one): this bounds the work by the output, so
+    /// a writer that caps its bytes caps the print's work too.
+    pub fn visit_budget(mut self, per_byte: u32, base: u32) -> Self {
+        self.visit_budget = Some((per_byte, base));
+        self
+    }
+
+    /// rdex: the visit budget a print runs under.
+    pub(crate) fn effective_visit_budget(&self) -> (u32, u32) {
+        self.visit_budget.unwrap_or((VISITS_PER_BYTE, VISITS_BASE))
+    }
 }
+
+/// rdex: the nodes a print may visit per byte written and per byte of the
+/// symbol, on top of [`VISITS_BASE`], unless
+/// [`DemangleOptions::visit_budget`] says otherwise. See README.md, "The
+/// visit budget", for how it was measured.
+pub const VISITS_PER_BYTE: u32 = 4;
+
+/// rdex: the nodes every print may visit whatever it writes.
+pub const VISITS_BASE: u32 = 4096;
 
 /// A `Symbol` which owns the underlying storage for the mangled name.
 pub type OwnedSymbol = Symbol<Vec<u8>>;
@@ -283,6 +311,7 @@ where
         let mut substitutions = subs::SubstitutionTable::new();
 
         let parsed = {
+            // rdex: the step budget, and its refusal (README.md).
             let ctx = ParseContext::new(options.with_default_step_limit(raw.as_ref().len()));
             let input = IndexStr::new(raw.as_ref());
 
@@ -484,6 +513,7 @@ where
     ) -> Result<(BorrowedSymbol<'a>, &'a [u8])> {
         let mut substitutions = subs::SubstitutionTable::new();
 
+        // rdex: the step budget, and its refusal (README.md).
         let ctx = ParseContext::new(options.with_default_step_limit(input.as_ref().len()));
         let idx_str = IndexStr::new(input.as_ref());
         let parsed = ast::MangledName::parse(&ctx, &mut substitutions, idx_str);

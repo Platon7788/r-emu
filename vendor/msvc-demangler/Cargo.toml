@@ -26,3 +26,10 @@ path = "src/lib.rs"
 [dependencies]
 bitflags = { version = "2", default-features = false }
 itoa = "1.0"
+
+# The released crate under its own name, for `tests/upstream_equivalence.rs`
+# only: the vendored crate must render every name of a real-name corpus as
+# upstream does (task FUZZ fix round 1, vendor hygiene). A dev-dependency, so
+# `cargo deny` sees the original crate and its RustSec advisories reach us.
+[dev-dependencies]
+msvc_demangler_upstream = { package = "msvc-demangler", version = "=0.11.0" }

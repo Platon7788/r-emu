@@ -1,4 +1,4 @@
-//! Every back-reference replay stays linear in the name. The recipes are
+//! rdex (task H1): Every back-reference replay stays linear in the name. The recipes are
 //! built here; nothing is read from disk.
 //!
 //! The grammar has two replay stores, names and types, and digits `0`–`9`

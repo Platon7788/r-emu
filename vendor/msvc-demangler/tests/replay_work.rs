@@ -1,4 +1,4 @@
-//! Back-reference replay builds a tree linear in the name, and the
+//! rdex (task H1): Back-reference replay builds a tree linear in the name, and the
 //! serializer's visits stay inside the visit budget. Inputs are built
 //! here; nothing is read from disk.
 

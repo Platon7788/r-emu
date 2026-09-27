@@ -1,0 +1,360 @@
+--- a/src/ast.rs
++++ b/src/ast.rs
+@@ -23,6 +23,11 @@
+             Result::Err(error::Error::TooMuchRecursion) => {
+                 return Result::Err(error::Error::TooMuchRecursion);
+             }
++            // rdex: a spent step budget ends the parse as the depth limit
++            // does, rather than sending it to the next alternative.
++            Result::Err(error::Error::TooMuchWork) => {
++                return Result::Err(error::Error::TooMuchWork);
++            }
+             val => val,
+         }
+     };
+@@ -175,6 +180,11 @@
+     recursion_level: u32,
+     // Whether or not we are currently parsing a conversion operator.
+     in_conversion: bool,
++    // rdex: productions entered so far, counted by `enter_recursion`
++    // (README.md, "The step budget").
++    steps: u32,
++    // rdex: whether a production was refused for want of steps.
++    out_of_steps: bool,
+ }
+ 
+ /// Common context needed when parsing.
+@@ -183,6 +193,10 @@
+     // Maximum amount of recursive parsing calls we will allow. If this is too
+     // large, we can blow the stack.
+     max_recursion: u32,
++    // rdex: the most productions one parse may enter, backtracking included
++    // (README.md, "The step budget"). `u32::MAX` when the options set none:
++    // `Symbol`'s constructors always set one.
++    max_steps: u32,
+     // Mutable state within the `ParseContext`.
+     state: Cell<ParseContextState>,
+ }
+@@ -192,6 +206,8 @@
+     pub fn new(options: ParseOptions) -> ParseContext {
+         ParseContext {
+             max_recursion: options.recursion_limit.map(|v| v.get()).unwrap_or(96),
++            // rdex: the step budget (README.md).
++            max_steps: options.step_limit.map_or(u32::MAX, |v| v.get()),
+             state: Cell::new(ParseContextState::default()),
+         }
+     }
+@@ -201,13 +217,40 @@
+         self.state.get().recursion_level
+     }
+ 
++    /// rdex: the productions this context has entered so far, every
++    /// backtracking attempt included.
++    pub fn steps(&self) -> u32 {
++        self.state.get().steps
++    }
++
++    /// rdex: whether a production was refused because the parse had used
++    /// its step budget ([`error::Error::TooMuchWork`]).
++    pub fn out_of_steps(&self) -> bool {
++        self.state.get().out_of_steps
++    }
++
+     #[inline]
+     fn enter_recursion(&self) -> error::Result<()> {
+         let mut state = self.state.get();
+         let new_recursion_level = state.recursion_level + 1;
+ 
++        // rdex: every production entered is a step, and a parse that has
++        // spent its budget enters none (README.md, "The step budget").
++        // Upstream bounded only the depth, so a name whose alternatives
++        // fail deep inside each other was re-parsed once per combination of
++        // them: 67 bytes of nested template arguments took seconds and
++        // 12 MB of substitutions.
++        if state.steps >= self.max_steps {
++            log!("Hit the step budget at {} steps", self.max_steps);
++            state.out_of_steps = true;
++            self.state.set(state);
++            return Err(error::Error::TooMuchWork);
++        }
++        state.steps += 1;
++
+         if new_recursion_level >= self.max_recursion {
+             log!("Hit too much recursion at level {}", self.max_recursion);
++            self.state.set(state);
+             Err(error::Error::TooMuchRecursion)
+         } else {
+             state.recursion_level = new_recursion_level;
+@@ -458,6 +501,8 @@
+ struct DemangleState {
+     /// How deep in the demangling are we?
+     pub recursion_level: u32,
++    /// rdex: the nodes visited so far (README.md, "The visit budget").
++    pub visits: u64,
+ }
+ 
+ /// An RAII type to automatically check the recursion level against the
+@@ -508,6 +553,10 @@
+     // The maximum recursion
+     max_recursion: u32,
+ 
++    // rdex: the visit budget, `(per byte written or read, base)`
++    // (README.md, "The visit budget").
++    visit_budget: (u32, u32),
++
+     // Sometimes an AST node needs to insert itself as an inner item within one
+     // of its children when demangling that child. For example, the AST
+     //
+@@ -608,6 +657,8 @@
+         DemangleContext {
+             subs: subs,
+             max_recursion: options.recursion_limit.map(|v| v.get()).unwrap_or(128),
++            // rdex: the visit budget (README.md).
++            visit_budget: options.effective_visit_budget(),
+             inner: vec![],
+             input: input,
+             source_name: None,
+@@ -622,7 +673,11 @@
+             show_params: !options.no_params,
+             show_return_type: !options.no_return_type,
+             show_expression_literal_types: !options.hide_expression_literal_types,
+-            state: Cell::new(DemangleState { recursion_level: 0 }),
++            state: Cell::new(DemangleState {
++                recursion_level: 0,
++                // rdex: the visit count.
++                visits: 0,
++            }),
+         }
+     }
+ 
+@@ -636,6 +691,22 @@
+         let mut state = self.state.get();
+         let new_recursion_level = state.recursion_level + 1;
+ 
++        // rdex: every node visited is counted, and the print may visit
++        // `per_byte` nodes per byte written so far and per byte of the
++        // symbol, plus `base` (README.md, "The visit budget"). Upstream
++        // bounded only the depth; a node that writes nothing (an empty pack,
++        // a substitution of one) could be visited without bound.
++        state.visits += 1;
++        let (per_byte, base) = self.visit_budget;
++        let allowed = u64::from(per_byte)
++            .saturating_mul((self.bytes_written + self.input.len()) as u64)
++            .saturating_add(u64::from(base));
++        if state.visits > allowed {
++            log!("Hit the visit budget at {} visits", state.visits);
++            self.state.set(state);
++            return Err(Default::default());
++        }
++
+         if new_recursion_level >= self.max_recursion {
+             log!("Hit too much recursion at level {}", self.max_recursion);
+             Err(Default::default())
+--- a/src/error.rs
++++ b/src/error.rs
+@@ -39,6 +39,13 @@
+ 
+     /// Encountered too much recursion when demangling symbol.
+     TooMuchRecursion,
++
++    /// rdex: the parse took more steps than its budget
++    /// ([`ParseOptions::step_limit`](crate::ParseOptions::step_limit); by
++    /// default [`STEPS_PER_BYTE`](crate::STEPS_PER_BYTE) per byte of the
++    /// symbol plus [`STEPS_BASE`](crate::STEPS_BASE)). See README.md, "The
++    /// step budget".
++    TooMuchWork,
+ }
+ 
+ #[test]
+@@ -85,6 +92,11 @@
+             Error::TooMuchRecursion => {
+                 write!(f, "encountered too much recursion when demangling symbol")
+             }
++            // rdex: the step budget (README.md).
++            Error::TooMuchWork => write!(
++                f,
++                "the parse took more steps than its budget (STEPS_PER_BYTE per byte of the symbol, plus STEPS_BASE)"
++            ),
+         }
+     }
+ }
+@@ -116,6 +128,10 @@
+                 "an overflow or underflow would occur when parsing an integer in a mangled symbol"
+             }
+             Error::TooMuchRecursion => "encountered too much recursion when demangling symbol",
++            // rdex: the step budget (README.md).
++            Error::TooMuchWork => {
++                "the parse took more steps than its budget (STEPS_PER_BYTE per byte of the symbol, plus STEPS_BASE)"
++            }
+         }
+     }
+ }
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -33,7 +33,27 @@
+ #![allow(unknown_lints)]
+ #![allow(clippy::inline_always)]
+ #![allow(clippy::redundant_field_names)]
++// rdex: the lints upstream's 0.5.1 source trips under the workspace's
++// `clippy -D warnings`, allowed by name so the vendored source stays
++// upstream's line for line outside the budgets (README.md). Code rdex
++// adds is held to all of them.
++#![allow(
++    clippy::explicit_auto_deref,
++    clippy::from_over_into,
++    clippy::get_first,
++    clippy::manual_range_contains,
++    clippy::match_like_matches_macro,
++    clippy::needless_borrow,
++    clippy::needless_borrowed_reference,
++    clippy::needless_lifetimes,
++    clippy::ptr_eq,
++    clippy::unnecessary_map_or,
++    clippy::write_literal
++)]
+ #![cfg_attr(not(feature = "std"), no_std)]
++// rdex: the lint rdex's own library roots carry (task DEPS); upstream's one
++// dependency, `cfg-if`, was unused and is dropped (README.md).
++#![cfg_attr(not(test), deny(unused_crate_dependencies))]
+ 
+ #[cfg(feature = "alloc")]
+ #[macro_use]
+@@ -58,11 +78,22 @@
+ use error::{Error, Result};
+ use index_str::IndexStr;
+ 
++/// rdex: the steps a parse may take per byte of the symbol, on top of
++/// [`STEPS_BASE`], when [`ParseOptions::step_limit`] is not set. A step is
++/// one production entered, a backtracking attempt included. See README.md,
++/// "The step budget", for how it was measured.
++pub const STEPS_PER_BYTE: u32 = 64;
++
++/// rdex: the steps every parse may take whatever its length, on top of
++/// [`STEPS_PER_BYTE`] per byte.
++pub const STEPS_BASE: u32 = 4096;
++
+ /// Options to control the parsing process.
+ #[derive(Clone, Copy, Debug, Default)]
+ #[repr(C)]
+ pub struct ParseOptions {
+     recursion_limit: Option<NonZeroU32>,
++    step_limit: Option<NonZeroU32>,
+ }
+ 
+ impl ParseOptions {
+@@ -75,6 +106,42 @@
+         self.recursion_limit = Some(NonZeroU32::new(limit).expect("Recursion limit must be > 0"));
+         self
+     }
++
++    /// rdex: set the most productions the parse may enter, every
++    /// backtracking attempt included; past it the parse fails with
++    /// [`Error::TooMuchWork`]. The default is [`STEPS_PER_BYTE`] per byte
++    /// of the symbol plus [`STEPS_BASE`]. The depth limit alone does not
++    /// bound the work: a parse re-tries the alternatives of each level
++    /// once per failure of the levels inside it.
++    pub fn step_limit(mut self, limit: u32) -> Self {
++        self.step_limit = Some(NonZeroU32::new(limit).expect("Step limit must be > 0"));
++        self
++    }
++
++    /// rdex: these options with the default step budget for a symbol of
++    /// `len` bytes when none was set.
++    fn with_default_step_limit(mut self, len: usize) -> Self {
++        if self.step_limit.is_none() {
++            let len = core::convert::TryFrom::try_from(len).unwrap_or(u32::MAX);
++            let budget = STEPS_PER_BYTE
++                .saturating_mul(len)
++                .saturating_add(STEPS_BASE)
++                .max(1);
++            self.step_limit = NonZeroU32::new(budget);
++        }
++        self
++    }
++}
++
++/// rdex: a parse's answer, unless it spent its step budget on the way. A
++/// production refused for want of steps inside an alternative that was then
++/// abandoned can leave the parse to succeed along a path it would not have
++/// taken with more steps, so any refusal refuses the symbol.
++fn within_step_budget<T>(ctx: &ParseContext, parsed: Result<T>) -> Result<T> {
++    if ctx.out_of_steps() {
++        return Err(Error::TooMuchWork);
++    }
++    parsed
+ }
+ 
+ /// Options to control the demangling process.
+@@ -85,6 +152,8 @@
+     no_return_type: bool,
+     hide_expression_literal_types: bool,
+     recursion_limit: Option<NonZeroU32>,
++    // rdex: the print's visit budget (README.md, "The visit budget").
++    visit_budget: Option<(u32, u32)>,
+ }
+ 
+ impl DemangleOptions {
+@@ -122,8 +191,34 @@
+         self.recursion_limit = Some(NonZeroU32::new(limit).expect("Recursion limit must be > 0"));
+         self
+     }
++
++    /// rdex: set the print's visit budget: at most `per_byte` AST nodes
++    /// visited per byte written so far and per byte of the symbol, plus
++    /// `base`; past it the print fails with `fmt::Error`. The default is
++    /// [`VISITS_PER_BYTE`] and [`VISITS_BASE`]. The recursion limit bounds
++    /// only the depth, and a node may be visited and write nothing (an empty
++    /// pack, a substitution of one): this bounds the work by the output, so
++    /// a writer that caps its bytes caps the print's work too.
++    pub fn visit_budget(mut self, per_byte: u32, base: u32) -> Self {
++        self.visit_budget = Some((per_byte, base));
++        self
++    }
++
++    /// rdex: the visit budget a print runs under.
++    pub(crate) fn effective_visit_budget(&self) -> (u32, u32) {
++        self.visit_budget.unwrap_or((VISITS_PER_BYTE, VISITS_BASE))
++    }
+ }
+ 
++/// rdex: the nodes a print may visit per byte written and per byte of the
++/// symbol, on top of [`VISITS_BASE`], unless
++/// [`DemangleOptions::visit_budget`] says otherwise. See README.md, "The
++/// visit budget", for how it was measured.
++pub const VISITS_PER_BYTE: u32 = 4;
++
++/// rdex: the nodes every print may visit whatever it writes.
++pub const VISITS_BASE: u32 = 4096;
++
+ /// A `Symbol` which owns the underlying storage for the mangled name.
+ pub type OwnedSymbol = Symbol<Vec<u8>>;
+ 
+@@ -216,10 +311,12 @@
+         let mut substitutions = subs::SubstitutionTable::new();
+ 
+         let parsed = {
+-            let ctx = ParseContext::new(*options);
++            // rdex: the step budget, and its refusal (README.md).
++            let ctx = ParseContext::new(options.with_default_step_limit(raw.as_ref().len()));
+             let input = IndexStr::new(raw.as_ref());
+ 
+-            let (parsed, tail) = ast::MangledName::parse(&ctx, &mut substitutions, input)?;
++            let parsed = ast::MangledName::parse(&ctx, &mut substitutions, input);
++            let (parsed, tail) = within_step_budget(&ctx, parsed)?;
+             debug_assert!(ctx.recursion_level() == 0);
+ 
+             if tail.is_empty() {
+@@ -416,9 +513,11 @@
+     ) -> Result<(BorrowedSymbol<'a>, &'a [u8])> {
+         let mut substitutions = subs::SubstitutionTable::new();
+ 
+-        let ctx = ParseContext::new(*options);
++        // rdex: the step budget, and its refusal (README.md).
++        let ctx = ParseContext::new(options.with_default_step_limit(input.as_ref().len()));
+         let idx_str = IndexStr::new(input.as_ref());
+-        let (parsed, tail) = ast::MangledName::parse(&ctx, &mut substitutions, idx_str)?;
++        let parsed = ast::MangledName::parse(&ctx, &mut substitutions, idx_str);
++        let (parsed, tail) = within_step_budget(&ctx, parsed)?;
+         debug_assert!(ctx.recursion_level() == 0);
+ 
+         let symbol = Symbol {

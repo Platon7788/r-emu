@@ -92,6 +92,7 @@ impl fmt::Display for Error {
             Error::TooMuchRecursion => {
                 write!(f, "encountered too much recursion when demangling symbol")
             }
+            // rdex: the step budget (README.md).
             Error::TooMuchWork => write!(
                 f,
                 "the parse took more steps than its budget (STEPS_PER_BYTE per byte of the symbol, plus STEPS_BASE)"
@@ -127,6 +128,7 @@ impl error::Error for Error {
                 "an overflow or underflow would occur when parsing an integer in a mangled symbol"
             }
             Error::TooMuchRecursion => "encountered too much recursion when demangling symbol",
+            // rdex: the step budget (README.md).
             Error::TooMuchWork => {
                 "the parse took more steps than its budget (STEPS_PER_BYTE per byte of the symbol, plus STEPS_BASE)"
             }

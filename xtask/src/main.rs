@@ -3724,6 +3724,9 @@ const DIGESTED_EXTENSIONS: &[&str] = &[
     // includes, and each vendored crate's `rdex.patch`, which xtask's
     // vendor test holds the crate's source to (task FUZZ fix round 1).
     "test", "patch",
+    // The vendored crates' real-name corpora, which
+    // `tests/upstream_equivalence.rs` includes (task FUZZ fix round 1).
+    "names",
 ];
 
 /// The inputs that decide the result and sit **outside** [`DIGESTED_ROOTS`], as
@@ -12712,5 +12715,310 @@ reason: unobservable — b is what a already is
         assert!(is_compile_time_size("64usize"));
         assert!(is_compile_time_size("MAX_X"));
         assert!(is_compile_time_size("MAX_X as usize"));
+    }
+
+    // --- The vendored crates are upstream plus their `rdex.patch` (task FUZZ
+    // fix round 1, the owner's vendor hygiene) -------------------------------
+
+    /// Each vendored crate: its directory, and the released crate it is,
+    /// as the cargo registry names its unpacked source (`name-version`).
+    /// Both are dev-dependencies of their vendored crate under their own
+    /// names (`tests/upstream_equivalence.rs`), so a workspace build has
+    /// fetched them into the registry.
+    const VENDORED: &[(&str, &str)] = &[
+        ("vendor/cpp_demangle", "cpp_demangle-0.5.1"),
+        ("vendor/msvc-demangler", "msvc-demangler-0.11.0"),
+    ];
+
+    /// Upstream files kept whole under another name: `(vendored, upstream)`.
+    const VENDOR_UPSTREAM_COPIES: &[(&str, &str)] = &[
+        ("Cargo.toml.upstream", "Cargo.toml.orig"),
+        ("README.upstream.md", "README.md"),
+    ];
+
+    /// Upstream files rdex replaced whole with its own (the renamed manifest,
+    /// the README that says what changed), and the patch itself.
+    const VENDOR_RDEX_OWN: &[&str] = &["Cargo.toml", "README.md", "rdex.patch"];
+
+    /// The unpacked source of `name_version` in the cargo registry.
+    fn registry_source(name_version: &str) -> Option<PathBuf> {
+        let home = std::env::var_os("CARGO_HOME")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("USERPROFILE")
+                    .or_else(|| std::env::var_os("HOME"))
+                    .map(|h| PathBuf::from(h).join(".cargo"))
+            })?;
+        let src = home.join("registry").join("src");
+        let mut indexes: Vec<PathBuf> = std::fs::read_dir(&src)
+            .ok()?
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .collect();
+        indexes.sort();
+        indexes
+            .into_iter()
+            .map(|index| index.join(name_version))
+            .find(|dir| dir.is_dir())
+    }
+
+    /// Every file under `dir`, as `/`-separated paths relative to it.
+    fn files_under(dir: &Path) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut pending = vec![dir.to_path_buf()];
+        while let Some(at) = pending.pop() {
+            for entry in std::fs::read_dir(&at)
+                .unwrap_or_else(|e| panic!("reading {}: {e}", at.display()))
+                .filter_map(Result::ok)
+            {
+                let path = entry.path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else {
+                    let rel = path.strip_prefix(dir).expect("under the walk's root");
+                    out.push(rel.to_string_lossy().replace('\\', "/"));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// One hunk of a unified diff: where it starts in the old file, and its
+    /// lines as `(' ' | '-' | '+', text)`.
+    #[derive(Debug)]
+    struct Hunk {
+        old_start: usize,
+        lines: Vec<(char, String)>,
+    }
+
+    /// A unified diff (`diff -u --label a/F --label b/F`) as its hunks per
+    /// file, keyed by the path after `b/`. A `\ No newline` marker is
+    /// refused: every patched file ends with a newline.
+    fn parse_unified_diff(
+        text: &str,
+    ) -> Result<std::collections::BTreeMap<String, Vec<Hunk>>, String> {
+        let mut files: std::collections::BTreeMap<String, Vec<Hunk>> =
+            std::collections::BTreeMap::new();
+        let mut current: Option<String> = None;
+        for (n, line) in text.lines().enumerate() {
+            if let Some(path) = line.strip_prefix("+++ b/") {
+                let path = path.trim_end().to_string();
+                files.entry(path.clone()).or_default();
+                current = Some(path);
+            } else if line.starts_with("--- ") {
+                continue;
+            } else if let Some(header) = line.strip_prefix("@@ -") {
+                let file = current
+                    .as_ref()
+                    .ok_or_else(|| format!("line {}: a hunk before any file", n + 1))?;
+                let old = header.split(' ').next().unwrap_or("");
+                let old_start: usize = old
+                    .split(',')
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| format!("line {}: a hunk header without a start", n + 1))?;
+                files.get_mut(file).expect("entered above").push(Hunk {
+                    old_start,
+                    lines: Vec::new(),
+                });
+            } else if line.starts_with('\\') {
+                return Err(format!("line {}: a file without a final newline", n + 1));
+            } else {
+                let file = current
+                    .as_ref()
+                    .ok_or_else(|| format!("line {}: text before any file", n + 1))?;
+                let hunk = files
+                    .get_mut(file)
+                    .and_then(|h| h.last_mut())
+                    .ok_or_else(|| format!("line {}: text before any hunk", n + 1))?;
+                let mut chars = line.chars();
+                let kind = chars.next().unwrap_or(' ');
+                if !matches!(kind, ' ' | '-' | '+') {
+                    return Err(format!("line {}: `{line}` is no diff line", n + 1));
+                }
+                hunk.lines.push((kind, chars.as_str().to_string()));
+            }
+        }
+        Ok(files)
+    }
+
+    /// `original` with `hunks` applied, every context and removed line
+    /// checked against it.
+    fn apply_hunks(original: &str, hunks: &[Hunk]) -> Result<String, String> {
+        let old: Vec<&str> = original.lines().collect();
+        let mut out: Vec<&str> = Vec::new();
+        let mut at = 0usize;
+        for hunk in hunks {
+            let start = hunk.old_start.saturating_sub(1);
+            if start < at || start > old.len() {
+                return Err(format!("a hunk at line {} out of order", hunk.old_start));
+            }
+            out.extend_from_slice(&old[at..start]);
+            at = start;
+            for (kind, text) in &hunk.lines {
+                match kind {
+                    ' ' | '-' => {
+                        if old.get(at) != Some(&text.as_str()) {
+                            return Err(format!(
+                                "line {} is `{}` upstream, and the patch says `{text}`",
+                                at + 1,
+                                old.get(at).unwrap_or(&"<end of file>")
+                            ));
+                        }
+                        if *kind == ' ' {
+                            out.push(text);
+                        }
+                        at += 1;
+                    }
+                    _ => out.push(text),
+                }
+            }
+        }
+        out.extend_from_slice(&old[at..]);
+        let mut text = out.join("\n");
+        text.push('\n');
+        Ok(text)
+    }
+
+    /// Each vendored crate is its upstream release plus `rdex.patch`, and
+    /// nothing else (the owner's rule for both demanglers, task FUZZ fix
+    /// round 1):
+    ///
+    /// * every upstream file it keeps is upstream's bytes with the patch
+    ///   applied, so a change the patch does not carry fails, and so does a
+    ///   hunk the file does not have;
+    /// * every hunk adds a line that says `rdex`, so a change without its
+    ///   marker fails — and a marker without its hunk too, since the file
+    ///   would no longer be upstream plus the patch;
+    /// * the upstream README and manifest are kept whole under their
+    ///   `.upstream` names;
+    /// * every file rdex added says `rdex` in its first ten lines;
+    /// * every upstream file it dropped is named in its README.
+    ///
+    /// The mechanism is the patch applied, not the patch diffed: applying a
+    /// unified diff is a few lines with no dependency, and it checks the
+    /// same thing, since two patches that apply to the same upstream and
+    /// give the same bytes are the same change.
+    #[test]
+    fn every_vendored_crate_is_its_upstream_release_plus_its_rdex_patch() {
+        let root = workspace_root();
+        let mut problems = Vec::new();
+        for &(dir, name_version) in VENDORED {
+            let vendored = root.join(dir);
+            let Some(upstream) = registry_source(name_version) else {
+                panic!(
+                    "{name_version} is not in the cargo registry: it is {dir}'s dev-dependency, so `cargo fetch` (or any workspace build) puts it there"
+                );
+            };
+            let (name, version) = name_version.rsplit_once('-').expect("name-version");
+            let manifest = std::fs::read_to_string(vendored.join("Cargo.toml")).expect("manifest");
+            assert!(
+                manifest.contains(&format!("package = \"{name}\", version = \"={version}\"")),
+                "{dir}/Cargo.toml does not pin {name} ={version} as its upstream dev-dependency"
+            );
+            let patch_text =
+                std::fs::read_to_string(vendored.join("rdex.patch")).expect("rdex.patch");
+            let patch =
+                parse_unified_diff(&patch_text).unwrap_or_else(|e| panic!("{dir}/rdex.patch: {e}"));
+            let theirs = files_under(&upstream);
+            let ours = files_under(&vendored);
+            for rel in &ours {
+                let text = std::fs::read(vendored.join(rel)).expect("a vendored file");
+                if let Some(&(_, from)) = VENDOR_UPSTREAM_COPIES.iter().find(|(v, _)| v == rel) {
+                    if std::fs::read(upstream.join(from)).ok().as_deref() != Some(text.as_slice()) {
+                        problems.push(format!("{dir}/{rel} is not upstream's {from}"));
+                    }
+                    continue;
+                }
+                let own = VENDOR_RDEX_OWN.contains(&rel.as_str()) || !theirs.contains(rel);
+                if own {
+                    let is_text = [".rs", ".md", ".toml"].iter().any(|e| rel.ends_with(e));
+                    let head: String = String::from_utf8_lossy(&text)
+                        .lines()
+                        .take(10)
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if is_text && !head.contains("rdex") {
+                        problems.push(format!(
+                            "{dir}/{rel} is rdex's own file and does not say so (`rdex` in its first ten lines)"
+                        ));
+                    }
+                    if patch.contains_key(rel) {
+                        problems.push(format!(
+                            "{dir}/rdex.patch patches {rel}, which is rdex's own"
+                        ));
+                    }
+                    continue;
+                }
+                let original = std::fs::read_to_string(upstream.join(rel)).expect("upstream text");
+                let expected = match patch.get(rel) {
+                    Some(hunks) => match apply_hunks(&original, hunks) {
+                        Ok(text) => text,
+                        Err(e) => {
+                            problems.push(format!("{dir}/rdex.patch does not apply to {rel}: {e}"));
+                            continue;
+                        }
+                    },
+                    None => original,
+                };
+                if expected.as_bytes() != text.as_slice() {
+                    problems.push(format!(
+                        "{dir}/{rel} is not upstream's {rel} plus rdex.patch: a change the patch does not carry, or a hunk the file does not"
+                    ));
+                }
+                for hunk in patch.get(rel).map(Vec::as_slice).unwrap_or(&[]) {
+                    let marked = hunk
+                        .lines
+                        .iter()
+                        .any(|(kind, text)| *kind == '+' && text.contains("rdex"));
+                    if !marked {
+                        problems.push(format!(
+                            "{dir}/rdex.patch: the hunk at {rel}:{} adds no line that says `rdex`",
+                            hunk.old_start
+                        ));
+                    }
+                }
+            }
+            for rel in patch.keys() {
+                if !ours.contains(rel) {
+                    problems.push(format!(
+                        "{dir}/rdex.patch patches {rel}, which the crate does not have"
+                    ));
+                }
+            }
+            let readme = std::fs::read_to_string(vendored.join("README.md")).expect("README.md");
+            for rel in &theirs {
+                let copied = VENDOR_UPSTREAM_COPIES.iter().any(|(_, from)| from == rel);
+                if rel == ".cargo-ok" || copied || ours.contains(rel) {
+                    continue;
+                }
+                if !readme.contains(rel.as_str()) {
+                    problems.push(format!(
+                        "{dir} drops upstream's {rel} and its README.md does not name it"
+                    ));
+                }
+            }
+        }
+        assert!(
+            problems.is_empty(),
+            "the vendored crates are not their upstream release plus rdex.patch. Regenerate the patch from the registry's copy (vendor/<crate>/README.md, \"Re-applying on an upstream update\"), mark each change `rdex:`, and name every dropped file:\n{}",
+            problems.join("\n")
+        );
+    }
+
+    /// The patch reader and applier on a patch built here: an applied hunk
+    /// gives the new text; a context line that does not match is refused.
+    #[test]
+    fn a_unified_diff_applies_and_a_wrong_context_is_refused() {
+        let original = "a\nb\nc\nd\n";
+        let patch = "--- a/f.rs\n+++ b/f.rs\n@@ -1,3 +1,4 @@\n a\n-b\n+B // rdex\n+b2\n c\n";
+        let hunks = parse_unified_diff(patch).expect("parses");
+        assert_eq!(
+            apply_hunks(original, &hunks["f.rs"]).expect("applies"),
+            "a\nB // rdex\nb2\nc\nd\n"
+        );
+        let wrong = apply_hunks("a\nX\nc\nd\n", &hunks["f.rs"]);
+        assert!(wrong.is_err(), "{wrong:?}");
     }
 }
