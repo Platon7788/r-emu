@@ -2973,7 +2973,10 @@ fn interop_lines(
             match import {
                 // SRM answers the row and throws naming its module (task
                 // FUZZ): the helper prints that lookup `refused`.
-                InteropEntry::Withheld(InteropDeparture::ImportScopeOutOfRange { .. }) => {
+                InteropEntry::Withheld(
+                    InteropDeparture::ImportScopeOutOfRange { .. }
+                    | InteropDeparture::ImportNameNotInHeap { .. },
+                ) => {
                     lines.push(format!("import\t{}\trefused", tok(Some(m.token))));
                 }
                 InteropEntry::Withheld(_) => {

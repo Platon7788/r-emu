@@ -53,6 +53,17 @@
 //!   ("invalid type size", "invalid field offset"), and so does this
 //!   reader, which keeps the row's four bytes as written and every other
 //!   row. The host oracle's hostile-image leg compares both with SRM.
+//! * **An import that names no DLL or no export is withheld** (task FUZZ,
+//!   found by the `clr_metadata` fuzz target's batch oracle): an
+//!   `ImportScope` past the `ModuleRef` table
+//!   ([`InteropDeparture::ImportScopeOutOfRange`]) or an `ImportName` past
+//!   the `#Strings` heap ([`InteropDeparture::ImportNameNotInHeap`]). SRM
+//!   answers the row and throws naming what it points at.
+//! * **A `Constant` value the `#Blob` heap does not hold costs that value**
+//!   ([`InteropDeparture::ConstantValueNotInHeap`], task FUZZ): the row is
+//!   read and its parent's lookup answers it, as SRM's `GetDefaultValue`
+//!   does, and its [`ConstantRow::decode`] refuses, as SRM's `ReadConstant`
+//!   throws. Both used to refuse the whole read.
 //!
 //! Each withheld entry is named: every keyed lookup answers an
 //! [`InteropEntry`] — the row, [`InteropEntry::Absent`], or
@@ -85,7 +96,8 @@
 use core::fmt;
 
 use super::{
-    Coded, ManagedParam, ManagedType, Reader, Result, Token, open_root, table, table_name,
+    ClrMetadataError, Coded, ManagedParam, ManagedType, Reader, Result, Token, open_root, table,
+    table_name,
 };
 use crate::diagnostics::{self, Diagnostics, Refusal};
 use crate::limits::MAX_CLR_TOTAL_ROWS;
@@ -325,8 +337,15 @@ pub struct ConstantRow {
     pub padding: u8,
     /// `Parent`: the `Field`, `Param` or `Property`.
     pub parent: Token,
-    /// `Value`: the blob.
+    /// `Value`: the blob; empty when the heap does not hold it.
     pub value: Vec<u8>,
+    /// `Some(offset)` when the `#Blob` heap does not hold this row's value
+    /// (the offset is past it, or the length runs past it; task FUZZ): the
+    /// row is read, its parent's lookup answers it, and its
+    /// [`decode`](Self::decode) refuses — as SRM's `GetDefaultValue` answers
+    /// the row and its `ReadConstant` throws. Recorded as
+    /// [`InteropDeparture::ConstantValueNotInHeap`].
+    pub value_not_in_heap: Option<u32>,
 }
 
 /// A place the interop tables depart from ECMA-335, read as
@@ -395,6 +414,29 @@ pub enum InteropDeparture {
         /// The `ModuleRef` rows there are.
         module_refs: u32,
     },
+    /// An `ImplMap.ImportName` past the `#Strings` heap: the import names no
+    /// export, so its entry is **withheld** from
+    /// [`InteropTables::import_of`] (its row kept, the name empty). SRM's
+    /// `GetString` of it throws (task FUZZ). Before, this refused the whole
+    /// read — one row costing the file its other rows.
+    ImportNameNotInHeap {
+        /// The `ImplMap` row.
+        row: Token,
+        /// The `#Strings` offset it names.
+        offset: u32,
+    },
+    /// A `Constant.Value` the `#Blob` heap does not hold (its offset past
+    /// the heap, or its length running past it): the row is read with
+    /// [`ConstantRow::value_not_in_heap`] set, its parent's lookup answers
+    /// it, and its decode refuses — SRM's `GetDefaultValue` answers the row
+    /// and its `ReadConstant` throws (task FUZZ). Before, this refused the
+    /// whole read.
+    ConstantValueNotInHeap {
+        /// The `Constant` row.
+        row: Token,
+        /// The `#Blob` offset it names.
+        offset: u32,
+    },
 }
 
 impl InteropDeparture {
@@ -405,6 +447,7 @@ impl InteropDeparture {
             InteropDeparture::DuplicateKey { .. }
                 | InteropDeparture::ValueOutOfRange { .. }
                 | InteropDeparture::ImportScopeOutOfRange { .. }
+                | InteropDeparture::ImportNameNotInHeap { .. }
         )
     }
 }
@@ -440,6 +483,14 @@ impl fmt::Display for InteropDeparture {
             } => write!(
                 f,
                 "ImplMap row {row}'s ImportScope is {module}, past the {module_refs} ModuleRef row(s): the import names no module, and its entry is withheld"
+            ),
+            InteropDeparture::ImportNameNotInHeap { row, offset } => write!(
+                f,
+                "ImplMap row {row}'s ImportName at #Strings offset 0x{offset:X} is past the heap: the import names no export, and its entry is withheld"
+            ),
+            InteropDeparture::ConstantValueNotInHeap { row, offset } => write!(
+                f,
+                "Constant row {row}'s value at #Blob offset 0x{offset:X} is not in the heap: the row is read and its value refused"
             ),
         }
     }
@@ -783,7 +834,7 @@ impl Reader<'_> {
             // (task FUZZ): the entry is withheld, as SRM's
             // `GetModuleReference` of it throws. 0 is the nil scope, which
             // both readers answer as no module.
-            let usable = module <= module_rows;
+            let mut usable = module <= module_rows;
             if !usable {
                 withheld.push(((t::IMPL_MAP, member), departures.len() as u32));
                 departures.push(InteropDeparture::ImportScopeOutOfRange {
@@ -792,12 +843,26 @@ impl Reader<'_> {
                     module_refs: module_rows,
                 });
             }
+            // An import name past the heap costs that import, not the read
+            // (task FUZZ): the standing rule of this module's doc.
+            let import_name = match self.string(t::IMPL_MAP, rid, 2) {
+                Ok(name) => name,
+                Err(ClrMetadataError::StringOffsetOutsideHeap { offset, .. }) => {
+                    if usable {
+                        withheld.push(((t::IMPL_MAP, member), departures.len() as u32));
+                    }
+                    usable = false;
+                    departures.push(InteropDeparture::ImportNameNotInHeap { row: token, offset });
+                    String::new()
+                }
+                Err(other) => return Err(other),
+            };
             keys.push((member, self.tables.cell(t::IMPL_MAP, rid, 1)?, usable));
             impl_maps.push(ImplMapRow {
                 token,
                 flags: self.tables.cell(t::IMPL_MAP, rid, 0)? as u16,
                 member,
-                import_name: self.string(t::IMPL_MAP, rid, 2)?,
+                import_name,
                 module: Token::new(t::MODULE_REF, module),
             });
         }
@@ -878,12 +943,27 @@ impl Reader<'_> {
             }
             let parent = self.tables.coded(t::CONSTANT, rid, 1, Coded::HasConstant)?;
             keys.push((parent, self.tables.cell(t::CONSTANT, rid, 1)?, true));
+            // A value the heap does not hold costs that value, not the read
+            // (task FUZZ): the lookup still answers the row, as SRM's does.
+            let (value, value_not_in_heap) = match self.blob(t::CONSTANT, rid, 2) {
+                Ok(value) => (value, None),
+                Err(
+                    ClrMetadataError::BlobOffsetOutsideHeap { offset, .. }
+                    | ClrMetadataError::BlobMalformed { offset },
+                ) => {
+                    departures
+                        .push(InteropDeparture::ConstantValueNotInHeap { row: token, offset });
+                    (Vec::new(), Some(offset))
+                }
+                Err(other) => return Err(other),
+            };
             constants.push(ConstantRow {
                 token,
                 type_code: type_and_pad as u8,
                 padding,
                 parent,
-                value: self.blob(t::CONSTANT, rid, 2)?,
+                value,
+                value_not_in_heap,
             });
         }
         let by_parent = index(t::CONSTANT, keys, &mut departures, &mut withheld);

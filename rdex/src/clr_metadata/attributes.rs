@@ -475,6 +475,14 @@ pub enum AttrError {
         /// The value read.
         value: u32,
     },
+    /// A `Constant` row whose value the `#Blob` heap does not hold: its
+    /// offset is past the heap, or its length runs past it
+    /// ([`super::interop::InteropDeparture::ConstantValueNotInHeap`]; task
+    /// FUZZ). SRM's `ReadConstant` of it throws.
+    ValueNotInHeap {
+        /// The `#Blob` offset the row names.
+        offset: u32,
+    },
     /// An attribute's value blob longer than [`MAX_CLR_ATTR_BLOB_BYTES`], or
     /// a constructor signature (or generic attribute `TypeSpec`) longer
     /// than [`MAX_CLR_SIG_BYTES`], refused before it is read.
@@ -524,7 +532,8 @@ impl AttrError {
             | AttrError::NamedArgumentKind { .. }
             | AttrError::BadString { .. }
             | AttrError::GenericParameter { .. }
-            | AttrError::NullReferenceNotZero { .. } => diagnostics::CLR_VALUE_MALFORMED,
+            | AttrError::NullReferenceNotZero { .. }
+            | AttrError::ValueNotInHeap { .. } => diagnostics::CLR_VALUE_MALFORMED,
         }
     }
 
@@ -611,6 +620,10 @@ impl fmt::Display for AttrError {
             AttrError::NullReferenceNotZero { value } => write!(
                 f,
                 "a null-reference constant holds 0x{value:08X}, not four zero bytes"
+            ),
+            AttrError::ValueNotInHeap { offset } => write!(
+                f,
+                "the constant's value at #Blob offset 0x{offset:X} is not in the heap (past it, or running past it)"
             ),
             AttrError::BlobCeiling { blob, len } => write!(
                 f,
@@ -1609,8 +1622,12 @@ pub fn decode_constant(type_code: u8, value: &[u8]) -> Result<DecodedValue<Const
 }
 
 impl ConstantRow {
-    /// This row's value ([`decode_constant`]).
+    /// This row's value ([`decode_constant`]); refused
+    /// ([`AttrError::ValueNotInHeap`]) when the heap does not hold it.
     pub fn decode(&self) -> Result<DecodedValue<ConstantValue>> {
+        if let Some(offset) = self.value_not_in_heap {
+            return Err(AttrError::ValueNotInHeap { offset });
+        }
         decode_constant(self.type_code, &self.value)
     }
 }

@@ -2439,3 +2439,68 @@ fn an_import_whose_scope_is_past_the_module_refs_is_withheld() {
         "{text}"
     );
 }
+
+/// Task FUZZ (the `clr_metadata` target's batch oracle): a heap reference
+/// one interop row holds past its heap costs that row, not the read — the
+/// module's standing rule, which a whole-read refusal broke. A `Constant`
+/// whose value the `#Blob` heap does not hold is read, its parent's lookup
+/// answers it, and its decode refuses (SRM's `GetDefaultValue` answers the
+/// row, its `ReadConstant` throws); an `ImplMap` whose name the `#Strings`
+/// heap does not hold is withheld (SRM's `GetString` of it throws).
+#[test]
+fn a_heap_reference_past_its_heap_costs_its_interop_row_not_the_read() {
+    // Constant: I4, parent Field 1 (HasConstant tag 0), value at #Blob 0x20
+    // (the heap is six bytes); a second, sound, for Field 2.
+    // ImplMap: Winapi, MethodDef 1, name at #Strings 0x40 (four bytes);
+    // MethodDef 2, name "T".
+    let root = interop_root(&[
+        (
+            table::CONSTANT,
+            vec![
+                vec![0x08, 0x00, 0x04, 0x00, 0x20, 0x00],
+                vec![0x08, 0x00, 0x08, 0x00, 0x01, 0x00],
+            ],
+        ),
+        (
+            table::IMPL_MAP,
+            vec![
+                vec![0x00, 0x01, 0x03, 0x00, 0x40, 0x00, 0x01, 0x00],
+                vec![0x00, 0x01, 0x05, 0x00, 0x01, 0x00, 0x01, 0x00],
+            ],
+        ),
+    ]);
+    let tables = read_clr_interop(&root, &ClrReadLimits::new()).expect("the read is not refused");
+    let field = |rid| Token::new(table::FIELD, rid);
+    let method = |rid| Token::new(table::METHOD_DEF, rid);
+    let unreadable = row(tables.constant_of(field(1)));
+    assert_eq!(unreadable.value_not_in_heap, Some(0x20));
+    assert!(unreadable.value.is_empty());
+    assert!(matches!(
+        unreadable.decode(),
+        Err(rdex::clr_metadata::attributes::AttrError::ValueNotInHeap { offset: 0x20 })
+    ));
+    assert_eq!(
+        row(tables.constant_of(field(2)))
+            .decode()
+            .expect("an I4")
+            .value,
+        rdex::clr_metadata::attributes::ConstantValue::I4(7)
+    );
+    assert!(
+        tables
+            .departures
+            .contains(&InteropDeparture::ConstantValueNotInHeap {
+                row: Token::new(table::CONSTANT, 1),
+                offset: 0x20
+            })
+    );
+    assert_eq!(
+        tables.import_of(method(1)),
+        InteropEntry::Withheld(&InteropDeparture::ImportNameNotInHeap {
+            row: Token::new(table::IMPL_MAP, 1),
+            offset: 0x40
+        })
+    );
+    assert_eq!(row(tables.import_of(method(2))).import_name, "T");
+    assert_eq!(tables.impl_maps.len(), 2, "every row stays in its table");
+}
