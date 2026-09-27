@@ -194,9 +194,14 @@ pub fn streams(input: &[u8]) -> Result<Usage, String> {
 ///   demangler is a debug build's arithmetic overflow or an index out of
 ///   bounds, which a release build answers differently or not at all.
 /// * Memory: the name, the output at its cap and the demangler's own
-///   nodes — 256 bytes per input byte and 1 MiB at the peak, and 1,024
-///   bytes per input byte and 4 MiB allocated in all, which a parser that
-///   backtracks without bound passes on its discarded attempts.
+///   nodes — 256 bytes per input byte and 1 MiB at the peak. In all, 1 KiB
+///   per step of the Itanium parse budget (`STEPS_PER_BYTE` 64 per byte
+///   plus `STEPS_BASE` 4,096, `vendor/cpp_demangle`): a backtracking parse
+///   allocates on its discarded attempts, and the budget, not the name,
+///   bounds how many there are (fix round 1: 250 bytes per step at most,
+///   measured on the `demangle` target's findings of a 216-byte name that
+///   allocated 4.4 MB and held 323 KB). A parser that backtracked without
+///   bound fails it.
 pub fn demangle(input: &[u8]) -> Result<Usage, String> {
     super::alloc::assert_installed("demangle");
     let name = String::from_utf8_lossy(input);
@@ -216,7 +221,7 @@ pub fn demangle(input: &[u8]) -> Result<Usage, String> {
             usage.peak
         ));
     }
-    if usage.total > 1024 * n + (4 << 20) {
+    if usage.total > 1024 * (64 * n + 4096) + (4 << 20) {
         return Err(format!(
             "a {n}-byte name allocated {} bytes in {} allocations",
             usage.total, usage.calls
