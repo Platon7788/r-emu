@@ -3670,6 +3670,9 @@ const DIGESTED_ROOTS: &[&str] = &[
     "remu64-protocol",
     "remu64-coverage",
     "xtask",
+    // The vendored crates, both workspace members, both carrying the bound
+    // on what a hostile name costs (task FUZZ fix round 1, review M4).
+    "vendor",
 ];
 
 /// Which extensions under [`DIGESTED_ROOTS`] decide a step's result.
@@ -3717,6 +3720,10 @@ const DIGESTED_EXTENSIONS: &[&str] = &[
     // batch leg read at run time. A regression rewritten mid-run is a gate
     // result about a different finding.
     "root", "bin",
+    // `vendor/msvc-demangler/tests/llvm-cases/*.test`, which `test_llvm.rs`
+    // includes, and each vendored crate's `rdex.patch`, which xtask's
+    // vendor test holds the crate's source to (task FUZZ fix round 1).
+    "test", "patch",
 ];
 
 /// The inputs that decide the result and sit **outside** [`DIGESTED_ROOTS`], as
@@ -9254,6 +9261,62 @@ reason: unobservable — b is what a already is
              rather than removed it"
         );
 
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// The vendored crates are part of what the gate's result is about
+    /// (task FUZZ fix round 1, review M4): `vendor/msvc-demangler`'s depth
+    /// counter and `vendor/cpp_demangle`'s step budget are the only bound on
+    /// what a hostile name costs, and each is a workspace member the suite
+    /// builds and tests. A source file, the LLVM cases `test_llvm.rs`
+    /// includes, and the committed `rdex.patch` each move the digest.
+    #[test]
+    fn the_vendored_crates_are_inside_the_digest() {
+        let tree = tree_digest(&workspace_root()).expect("digesting the real workspace");
+        for want in [
+            "vendor/cpp_demangle/src/lib.rs",
+            "vendor/cpp_demangle/src/ast.rs",
+            "vendor/cpp_demangle/Cargo.toml",
+            "vendor/msvc-demangler/src/lib.rs",
+            "vendor/msvc-demangler/tests/llvm-cases/ms-basic.test",
+            "vendor/msvc-demangler/Cargo.toml",
+        ] {
+            assert!(
+                tree.files.iter().any(|(rel, _)| rel == want),
+                "{want} is a vendored crate's input and is not in the digest"
+            );
+        }
+        let scratch = std::env::temp_dir().join(format!(
+            "xtask-vendor-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let src = scratch.join("vendor").join("some_crate").join("src");
+        std::fs::create_dir_all(&src).expect("scratch tree");
+        std::fs::write(src.join("lib.rs"), b"pub const BUDGET: u32 = 64;\n").expect("write");
+        let patch = src.parent().expect("the crate").join("rdex.patch");
+        std::fs::write(patch, b"--- a\n+++ b\n").expect("write");
+        let first = tree_digest(&scratch).expect("digest");
+        for (rel, bytes) in [
+            (
+                "vendor/some_crate/src/lib.rs",
+                &b"pub const BUDGET: u32 = 0;\n"[..],
+            ),
+            ("vendor/some_crate/rdex.patch", &b"--- a\n+++ c\n"[..]),
+        ] {
+            let path = rel
+                .split('/')
+                .fold(scratch.clone(), |path, part| path.join(part));
+            let before = tree_digest(&scratch).expect("digest");
+            std::fs::write(&path, bytes).expect("rewrite");
+            let after = tree_digest(&scratch).expect("digest");
+            assert_eq!(
+                before.what_moved(&after),
+                format!("{rel} changed"),
+                "a vendored crate rewritten mid-run must move the digest and be named"
+            );
+        }
+        assert_eq!((first.rs, first.data), (1, 1));
         let _ = std::fs::remove_dir_all(&scratch);
     }
 
