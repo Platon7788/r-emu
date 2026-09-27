@@ -863,6 +863,29 @@ impl Helper {
         (out, image)
     }
 
+    /// The helper's `--slice` mode (task FUZZ): a metadata root built by
+    /// SRM's `MetadataBuilder` from `types` `TypeDef`s of `input` from row
+    /// `first` (and `<Module>`), each with at most `members` fields and
+    /// methods — the fuzz seeds' "small slices of the pinned winmd".
+    pub fn slice(&self, input: &Path, first: u32, types: u32, members: u32) -> Vec<u8> {
+        let out = self
+            .dll
+            .with_file_name(format!("{}.md", self.stem("slice")));
+        let numbers = [first.to_string(), types.to_string(), members.to_string()];
+        self.run(&[
+            "--slice".as_ref(),
+            input.as_os_str(),
+            out.as_os_str(),
+            numbers[0].as_ref(),
+            numbers[1].as_ref(),
+            numbers[2].as_ref(),
+        ]);
+        let root = std::fs::read(&out)
+            .unwrap_or_else(|error| panic!("reading {}: {error}", out.display()));
+        let _ = std::fs::remove_file(&out);
+        root
+    }
+
     fn stem(&self, what: &str) -> String {
         format!(
             "{what}-{}-{:?}",

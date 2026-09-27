@@ -124,6 +124,12 @@ iced-x86 = { version = "1.21", features = ["code_asm"] }
 # a parser that aborts the process is the finding, not something to survive.
 # `bit-set` is left out for the reason `remu64/Cargo.toml` gives (task DEPS).
 proptest = { version = "1.11", default-features = false, features = ["std"] }
+# Task FUZZ: `tests/fuzz_regressions.rs` replays the `pointer_tables` fuzz
+# target's committed inputs, which are `arbitrary` byte strings, through the
+# same decoding the fuzz target (`rdex/fuzz/`) uses. The latest stable on
+# crates.io the day it was added (`cargo search arbitrary`, 2026-09-27:
+# 1.4.2); no `derive`, the input's impl is written by hand.
+arbitrary = "1.4.2"
 # Wave 6 (D2): `tests/cxx_fixture/` compiles checked-in C/C++ sources at test
 # time with the host's own `cl.exe` (x64 and x86) and clang, and `cc` is how a
 # Rust program finds an installed MSVC without anyone having run `vcvars` —

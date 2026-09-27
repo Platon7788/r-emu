@@ -4962,3 +4962,152 @@ fn interop_rows_ecma_forbids_are_withheld_by_name_where_srm_answers_per_lookup()
     assert_eq!(tables.diagnostics.len(), 4, "{}", tables.diagnostics);
     assert!(tables.diagnostics.iter().all(|d| d.code == "PE0133"));
 }
+
+// ===========================================================================
+// Task FUZZ: the `clr_metadata` fuzz target's seeds and its batch oracle
+// ===========================================================================
+
+mod fuzz_oracles;
+
+/// Where the `clr_metadata` target's committed seeds live.
+fn fuzz_seed_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/seeds/clr_metadata")
+}
+
+/// The seeds of the `clr_metadata` fuzz target (task FUZZ), written to
+/// `rdex/fuzz/seeds/clr_metadata/`: each a bare metadata root, the target's
+/// input.
+///
+/// * the fixture's `Small` build, the signature fixture and the interop
+///   fixture (`csc` output, so an MVID and a timestamp change per build —
+///   which is why this regenerates rather than compares);
+/// * the odd-names copy of `Small` (non-UTF-8 and control characters in
+///   names);
+/// * the two images SRM's own `MetadataBuilder` writes for the value-blob
+///   and hostile-interop legs — the value-blob image from its hand-written
+///   cases of at most 64 bytes of value, signature and generic `TypeSpec`,
+///   so the seed stays small;
+/// * three slices of the pinned winmd files (`srm_dump.cs --slice`): the
+///   Win32 `Foundation.Apis` class's first constants and P/Invokes, 24
+///   Win32 types from the first explicit-layout struct, and 24 WDK types.
+///
+/// Run by hand after a change to the recipe:
+/// `cargo test -p rdex --test clr_metadata_host_oracle bless_the_clr_metadata_fuzz_seeds -- --ignored --nocapture`.
+#[test]
+#[ignore = "writes rdex/fuzz/seeds/clr_metadata; run by hand after a change to the seed recipe"]
+fn bless_the_clr_metadata_fuzz_seeds() {
+    let helper = clr_fixture::build_helper()
+        .unwrap_or_else(|skip| panic!("the seeds need the SRM helper: {skip:?}"));
+    let dir = fuzz_seed_dir();
+    std::fs::create_dir_all(&dir)
+        .unwrap_or_else(|error| panic!("creating {}: {error}", dir.display()));
+    let root_of = |bytes: &[u8], what: &str| {
+        fuzz_oracles::clr::root_of(bytes).unwrap_or_else(|| panic!("{what} has no metadata root"))
+    };
+    let mut seeds: Vec<(String, Vec<u8>)> = Vec::new();
+    let small = clr_fixture::build(Variant::ALL[0])
+        .unwrap_or_else(|skip| panic!("building Small: {skip:?}"))
+        .bytes();
+    seeds.push(("fixture-small".into(), root_of(&small, "Small")));
+    seeds.push((
+        "fixture-odd-names".into(),
+        root_of(
+            &clr_fixture::odd_names_fixture(&small),
+            "the odd-names copy",
+        ),
+    ));
+    let signatures = clr_fixture::build_signatures()
+        .unwrap_or_else(|skip| panic!("building signatures.dll: {skip:?}"))
+        .bytes();
+    seeds.push((
+        "fixture-signatures".into(),
+        root_of(&signatures, "signatures.dll"),
+    ));
+    let interop = clr_fixture::build_interop()
+        .unwrap_or_else(|skip| panic!("building interop.dll: {skip:?}"))
+        .bytes();
+    seeds.push(("fixture-interop".into(), root_of(&interop, "interop.dll")));
+    let small_cases: Vec<clr_fixture::AttrBlobCase> = hand_attr_cases()
+        .into_iter()
+        .filter(|c| {
+            c.value.len() <= 64
+                && c.signature.len() <= 64
+                && c.spec.as_ref().is_none_or(|s| s.len() <= 64)
+        })
+        .map(|c| (c.signature, c.value, c.spec))
+        .collect();
+    let (out, image) = helper.dump_attr_blobs(&small_cases);
+    let _ = std::fs::remove_file(&out);
+    seeds.push((
+        "builder-attribute-values".into(),
+        std::fs::read(&image).expect("the --attrblobs image"),
+    ));
+    let _ = std::fs::remove_file(&image);
+    let (out, image) = helper.dump_interop_hostile();
+    let _ = std::fs::remove_file(&out);
+    seeds.push((
+        "builder-interop-hostile".into(),
+        std::fs::read(&image).expect("the --interophostile image"),
+    ));
+    let _ = std::fs::remove_file(&image);
+    let store = Path::new(env!("CARGO_TARGET_TMPDIR")).join("fuzz-seeds-winmd");
+    std::fs::create_dir_all(&store)
+        .unwrap_or_else(|error| panic!("creating {}: {error}", store.display()));
+    for (name, label) in [
+        ("Windows.Win32.winmd", "win32"),
+        ("Windows.Wdk.winmd", "wdk"),
+    ] {
+        let bytes = win32_metadata::open(name).unwrap_or_else(|missing| panic!("{missing}"));
+        let path = store.join(name);
+        std::fs::write(&path, &bytes)
+            .unwrap_or_else(|error| panic!("writing {}: {error}", path.display()));
+        let image = read_managed_image(&bytes)
+            .expect("a pinned winmd reads")
+            .expect("a pinned winmd is managed");
+        let row_of = |pick: &dyn Fn(&rdex::clr_metadata::ManagedType) -> bool| {
+            image
+                .types
+                .iter()
+                .position(pick)
+                .map(|i| i as u32 + 1)
+                .unwrap_or_else(|| panic!("{name}: no type to slice from"))
+        };
+        if label == "win32" {
+            let apis = row_of(&|t| t.namespace == "Windows.Win32.Foundation" && t.name == "Apis");
+            seeds.push((
+                "win32-foundation-apis".into(),
+                helper.slice(&path, apis, 1, 48),
+            ));
+            // `ExplicitLayout` (0x10): a union, with its field offsets.
+            let explicit = row_of(&|t| t.flags & 0x18 == 0x10);
+            seeds.push((
+                "win32-explicit-layout".into(),
+                helper.slice(&path, explicit, 24, 8),
+            ));
+        } else {
+            seeds.push(("wdk-first-types".into(), helper.slice(&path, 2, 24, 8)));
+        }
+    }
+    let mut total = 0usize;
+    for (name, root) in &seeds {
+        let check = fuzz_oracles::clr::check(root)
+            .unwrap_or_else(|finding| panic!("the seed {name} fails the oracle: {finding}"));
+        assert!(
+            !check.reading.native && check.reading.rows > 0,
+            "the seed {name} reads as no metadata: {:?}",
+            check.reading
+        );
+        let path = dir.join(format!("{name}.root"));
+        std::fs::write(&path, root)
+            .unwrap_or_else(|error| panic!("writing {}: {error}", path.display()));
+        total += root.len();
+        eprintln!(
+            "{name}: {} bytes, {} rows, {} values, refusals {:?}",
+            root.len(),
+            check.reading.rows,
+            check.reading.values,
+            check.reading.refusals
+        );
+    }
+    eprintln!("{} seeds, {total} bytes", seeds.len());
+}

@@ -1,0 +1,8 @@
+# cargo-fuzz's own directories. The growing corpus and the artifacts are
+# not committed: `cargo xtask fuzz` keeps them under the workspace's
+# `target/fuzz/`, and a finding is committed as a regression input under
+# `rdex/tests/fuzz_regressions/` instead.
+/target
+/corpus
+/artifacts
+/coverage

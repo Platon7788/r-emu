@@ -1,0 +1,50 @@
+# rdex's fuzz targets (task FUZZ): cargo-fuzz (libFuzzer) harnesses over the
+# readers of hostile input, each holding every input to the oracle in
+# `rdex/tests/fuzz_oracles/` — the same code the regression replay
+# (`rdex/tests/fuzz_regressions.rs`) runs on every committed finding.
+#
+# Its own workspace, outside the main one's members and publish set: it
+# builds on nightly with libFuzzer's instrumentation, which `cargo xtask gate`
+# never does. Run it with `cargo xtask fuzz <target> --time <seconds>`.
+[package]
+name = "rdex-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+arbitrary = "1.4.2"
+# The library's publishable shape: no PDB, no rayon — one thread, so the
+# counting allocator sees every byte the reader allocates.
+rdex = { path = "..", default-features = false }
+iced-x86 = "1.21"
+object = { version = "0.40", default-features = false, features = [
+    "read_core",
+    "pe",
+    "std",
+] }
+
+[build-dependencies]
+# `build.rs` compiles `sancov_sections.c` on Windows MSVC (see there).
+cc = "1.4.7"
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "clr_metadata"
+path = "fuzz_targets/clr_metadata.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pointer_tables"
+path = "fuzz_targets/pointer_tables.rs"
+test = false
+doc = false
+bench = false

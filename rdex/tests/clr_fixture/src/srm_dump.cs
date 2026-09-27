@@ -55,6 +55,8 @@
 //
 // Three more (task R9 slice T2, the interop tables and the values):
 // `--interop`, `--attrblobs` and `--interophostile`, described above `Main`.
+//
+// And one for the fuzz seeds (task FUZZ): `--slice`, described above `Slice`.
 
 using System;
 using System.Collections.Immutable;
@@ -962,8 +964,163 @@ static class SrmDump
         return 0;
     }
 
+    // srm_dump --slice <input assembly> <output .md> <first type> <types> <members>
+    //   A small metadata image cut from a large one (task FUZZ: the fuzz
+    //   seeds "small slices of the pinned winmd"), built with SRM's own
+    //   `MetadataBuilder` and written as a bare metadata root. It holds the
+    //   `<Module>` type and `types` `TypeDef`s from row `first`, each with at
+    //   most `members` fields and `members` methods (and every parameter of
+    //   a method kept), and, for what it holds: every `AssemblyRef`, the
+    //   `TypeRef`s and `ModuleRef`s named, the nesting, the layouts, the
+    //   constants (read with `ReadConstant` and written back), the P/Invoke
+    //   imports, and every custom attribute whose constructor is a
+    //   `MemberRef` (copied with its parent). Signature and value blobs are
+    //   copied byte for byte, so a token inside one names the row of the
+    //   original file, whatever this image holds there: for a fuzz seed that
+    //   is one more shape, not a defect.
+    static int Slice(string input, string output, int first, int count, int members)
+    {
+        using (var stream = File.OpenRead(input))
+        using (var pe = new PEReader(stream))
+        {
+            var md = pe.GetMetadataReader();
+            var mb = new MetadataBuilder();
+            Func<StringHandle, StringHandle> str = h => mb.GetOrAddString(md.GetString(h));
+            Func<BlobHandle, BlobHandle> blob = h => mb.GetOrAddBlob(md.GetBlobBytes(h));
+            var module = md.GetModuleDefinition();
+            mb.AddModule(0, str(module.Name), mb.GetOrAddGuid(md.GetGuid(module.Mvid)), default(GuidHandle), default(GuidHandle));
+            if (md.IsAssembly)
+            {
+                var a = md.GetAssemblyDefinition();
+                mb.AddAssembly(str(a.Name), a.Version, str(a.Culture), blob(a.PublicKey), a.Flags, a.HashAlgorithm);
+            }
+            foreach (var h in md.AssemblyReferences)
+            {
+                var r = md.GetAssemblyReference(h);
+                mb.AddAssemblyReference(str(r.Name), r.Version, str(r.Culture), blob(r.PublicKeyOrToken), r.Flags, blob(r.HashValue));
+            }
+            var typeRefs = new System.Collections.Generic.Dictionary<TypeReferenceHandle, EntityHandle>();
+            Func<TypeReferenceHandle, EntityHandle> typeRef = null;
+            typeRef = h =>
+            {
+                EntityHandle mapped;
+                if (typeRefs.TryGetValue(h, out mapped)) return mapped;
+                var r = md.GetTypeReference(h);
+                EntityHandle scope = r.ResolutionScope;
+                if (scope.Kind == HandleKind.TypeReference) scope = typeRef((TypeReferenceHandle)scope);
+                else if (scope.Kind != HandleKind.AssemblyReference) scope = default(EntityHandle);
+                mapped = mb.AddTypeReference(scope, str(r.Namespace), str(r.Name));
+                typeRefs[h] = mapped;
+                return mapped;
+            };
+            var moduleRefs = new System.Collections.Generic.Dictionary<ModuleReferenceHandle, ModuleReferenceHandle>();
+            // The kept rows, old handle to new.
+            var types = new System.Collections.Generic.Dictionary<TypeDefinitionHandle, TypeDefinitionHandle>();
+            var kept = new System.Collections.Generic.List<TypeDefinitionHandle>();
+            kept.Add(MetadataTokens.TypeDefinitionHandle(1));
+            int total = md.GetTableRowCount(TableIndex.TypeDef);
+            for (int i = first; i < first + count && i <= total; i++)
+            {
+                if (i != 1) kept.Add(MetadataTokens.TypeDefinitionHandle(i));
+            }
+            for (int i = 0; i < kept.Count; i++) types[kept[i]] = MetadataTokens.TypeDefinitionHandle(i + 1);
+            Func<EntityHandle, EntityHandle> anyType = h =>
+            {
+                if (h.IsNil) return h;
+                if (h.Kind == HandleKind.TypeReference) return typeRef((TypeReferenceHandle)h);
+                TypeDefinitionHandle d;
+                if (h.Kind == HandleKind.TypeDefinition && types.TryGetValue((TypeDefinitionHandle)h, out d)) return d;
+                return default(EntityHandle);
+            };
+            var attributed = new System.Collections.Generic.List<System.Collections.Generic.KeyValuePair<EntityHandle, EntityHandle>>();
+            int nextField = 1, nextMethod = 1, nextParam = 1;
+            foreach (var th in kept)
+            {
+                var t = md.GetTypeDefinition(th);
+                var newType = mb.AddTypeDefinition(t.Attributes, str(t.Namespace), str(t.Name), anyType(t.BaseType), MetadataTokens.FieldDefinitionHandle(nextField), MetadataTokens.MethodDefinitionHandle(nextMethod));
+                attributed.Add(new System.Collections.Generic.KeyValuePair<EntityHandle, EntityHandle>(th, newType));
+                var layout = t.GetLayout();
+                if (!layout.IsDefault) mb.AddTypeLayout(newType, (ushort)layout.PackingSize, (uint)layout.Size);
+                int n = 0;
+                foreach (var fh in t.GetFields())
+                {
+                    if (n++ >= members) break;
+                    var f = md.GetFieldDefinition(fh);
+                    var newField = mb.AddFieldDefinition(f.Attributes, str(f.Name), blob(f.Signature));
+                    nextField++;
+                    attributed.Add(new System.Collections.Generic.KeyValuePair<EntityHandle, EntityHandle>(fh, newField));
+                    int offset = f.GetOffset();
+                    if (offset >= 0) mb.AddFieldLayout(newField, offset);
+                    var c = f.GetDefaultValue();
+                    if (!c.IsNil)
+                    {
+                        var constant = md.GetConstant(c);
+                        mb.AddConstant(newField, md.GetBlobReader(constant.Value).ReadConstant(constant.TypeCode));
+                    }
+                }
+                n = 0;
+                foreach (var mh in t.GetMethods())
+                {
+                    if (n++ >= members) break;
+                    var m = md.GetMethodDefinition(mh);
+                    var newMethod = mb.AddMethodDefinition(m.Attributes, m.ImplAttributes, str(m.Name), blob(m.Signature), -1, MetadataTokens.ParameterHandle(nextParam));
+                    nextMethod++;
+                    attributed.Add(new System.Collections.Generic.KeyValuePair<EntityHandle, EntityHandle>(mh, newMethod));
+                    foreach (var ph in m.GetParameters())
+                    {
+                        var p = md.GetParameter(ph);
+                        var newParam = mb.AddParameter(p.Attributes, str(p.Name), p.SequenceNumber);
+                        nextParam++;
+                        attributed.Add(new System.Collections.Generic.KeyValuePair<EntityHandle, EntityHandle>(ph, newParam));
+                        var c = p.GetDefaultValue();
+                        if (!c.IsNil)
+                        {
+                            var constant = md.GetConstant(c);
+                            mb.AddConstant(newParam, md.GetBlobReader(constant.Value).ReadConstant(constant.TypeCode));
+                        }
+                    }
+                    var import = m.GetImport();
+                    if (!import.Module.IsNil)
+                    {
+                        ModuleReferenceHandle newModule;
+                        if (!moduleRefs.TryGetValue(import.Module, out newModule))
+                        {
+                            newModule = mb.AddModuleReference(str(md.GetModuleReference(import.Module).Name));
+                            moduleRefs[import.Module] = newModule;
+                        }
+                        mb.AddMethodImport(newMethod, import.Attributes, str(import.Name), newModule);
+                    }
+                }
+                var enclosing = t.GetDeclaringType();
+                TypeDefinitionHandle newEnclosing;
+                if (!enclosing.IsNil && types.TryGetValue(enclosing, out newEnclosing)) mb.AddNestedType(newType, newEnclosing);
+            }
+            foreach (var pair in attributed)
+            {
+                foreach (var ah in md.GetCustomAttributes(pair.Key))
+                {
+                    var a = md.GetCustomAttribute(ah);
+                    if (a.Constructor.Kind != HandleKind.MemberReference) continue;
+                    var ctor = md.GetMemberReference((MemberReferenceHandle)a.Constructor);
+                    var parent = anyType(ctor.Parent);
+                    if (parent.IsNil) continue;
+                    var newCtor = mb.AddMemberReference(parent, str(ctor.Name), blob(ctor.Signature));
+                    mb.AddCustomAttribute(pair.Value, newCtor, blob(a.Value));
+                }
+            }
+            var built = new BlobBuilder();
+            new MetadataRootBuilder(mb, null, true).Serialize(built, 0, 0);
+            File.WriteAllBytes(output, built.ToArray());
+        }
+        return 0;
+    }
+
     static int Main(string[] args)
     {
+        if (args.Length >= 6 && args[0] == "--slice")
+        {
+            return Slice(args[1], args[2], int.Parse(args[3]), int.Parse(args[4]), int.Parse(args[5]));
+        }
         if (args.Length >= 3 && args[0] == "--blobs")
         {
             return DumpBlobs(args[1], args[2]);
