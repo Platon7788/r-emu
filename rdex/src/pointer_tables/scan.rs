@@ -149,30 +149,30 @@ fn entry_at(module: &Module<'_>, begin: u32) -> Option<usize> {
 /// The PE format has `RUNTIME_FUNCTION`s disjoint, and the reader verifies
 /// only that `BeginAddress` ascends. The table is walked once, keeping the
 /// last entry that is decoded as its own function; an entry that begins
-/// inside it is one of two shapes, and each is named (`PE0068`):
+/// inside it is one of two shapes:
 ///
 /// * **Nested** — it also ends inside it. Its bytes are the containing
-///   entry's, decoded once as that function's and **not again** as its own:
-///   the code after the nested entry's end stays the outer function's (review
-///   M-1 of task 6b), and a caller naming the nested entry gets the containing
-///   function. (A nested entry with chained fragments is still decoded as its
-///   own function, fragments and all: skipping it would leave the fragments,
-///   which no other unit decodes, undecoded — each such range at most twice.)
+///   entry's: the code after the nested entry's end stays the outer
+///   function's (review M-1 of task 6b), and [`Fold`] decides, once the
+///   chains are known, which unit decodes it (named there, `PE0068`).
 ///   VectRE's fuzz inputs are this shape: 1,064 entries each to the end of
 ///   `.text`, 143 MB decoded for a 245 KB file before.
 /// * **Partial** — it ends past it. The earlier entry is **clipped** to this
-///   one's begin: every address from there is this entry's by
-///   `RtlLookupFunctionEntry`'s rule (the greatest `BeginAddress` at or below
-///   the address), which is also how
+///   one's begin (named here, `PE0068`): every address from there is this
+///   entry's by `RtlLookupFunctionEntry`'s rule (the greatest `BeginAddress`
+///   at or below the address), which is also how
 ///   [`crate::function_map::FunctionMap::function_containing`] answers. The
-///   bytes the two share are decoded once, as this entry's.
+///   bytes the two share are decoded once, as this entry's. The clipped
+///   extent is what a jump table of the earlier function carries
+///   ([`super::FunctionExtent::Pdata`]); `function_map` keeps the table's
+///   extent for that function, so the two differ there, while a point
+///   lookup agrees.
 ///
-/// So the entries decoded as their own functions are disjoint, and each byte
-/// they cover is decoded once. The sink keeps the first
-/// [`crate::limits::MAX_RTTI_DIAGNOSTICS_PER_CODE`] findings and counts the
-/// rest; the rest of the table is read as it is — one bad entry never refuses
-/// it. Asks `checkpoint` every [`cancel::PER_ITEM`] entries; `None` once it
-/// says the call is cancelled.
+/// So the entries kept as their own functions are disjoint. The sink keeps
+/// the first [`crate::limits::MAX_RTTI_DIAGNOSTICS_PER_CODE`] findings and
+/// counts the rest; the rest of the table is read as it is — one bad entry
+/// never refuses it. Asks `checkpoint` every [`cancel::PER_ITEM`] entries;
+/// `None` once it says the call is cancelled.
 struct PdataLayout {
     /// Each entry's `EndAddress` as decoded: the table's, or a later entry's
     /// begin when that one overlaps it partially.
@@ -207,22 +207,6 @@ impl PdataLayout {
             }
             if entry.end <= reach {
                 layout.within[index] = Some(outer as u32);
-                sink.push_with(
-                    crate::diagnostics::Severity::Degraded,
-                    diagnostics::PDATA_ENTRIES_OVERLAP,
-                    "pdata overlap",
-                    || {
-                        (
-                            format!("RUNTIME_FUNCTION at RVA {:#x}", entry.begin),
-                            format!(
-                                "the entry RVA {:#x}..{:#x} lies inside the entry RVA {outer_begin:#x}..{reach:#x}: RUNTIME_FUNCTION entries do not overlap, so its {} byte(s) are decoded once, as that function's, and not again as its own",
-                                entry.begin,
-                                entry.end,
-                                entry.end.saturating_sub(entry.begin)
-                            ),
-                        )
-                    },
-                );
                 continue;
             }
             layout.ends[outer] = entry.begin;
@@ -248,14 +232,168 @@ impl PdataLayout {
         }
         Some(layout)
     }
+}
 
-    /// The entry decoded for entry `index`: its container when it is nested
-    /// and has no fragments of its own, else itself.
-    fn decoded_as(&self, chains: &Chains, index: usize) -> usize {
-        match self.within[index] {
-            Some(outer) if !chains.has_fragments(index) => outer as usize,
-            _ => index,
+/// How many steps [`Fold`] follows from a primary through "nested in" and
+/// "chained to" before it stops and decodes the primary as its own unit: a
+/// hostile table can make the two relations a cycle. A rule constant, not
+/// an allocation cap.
+const FOLD_STEPS: usize = 64;
+
+/// Which unit decodes each `.pdata` entry, once the chains are known (task
+/// R13 fix round 1, the review's I-1). Indexed like `module.functions`.
+///
+/// An entry's unit is found from its **primary** (the entry itself, or the
+/// primary its chain names), so both doors attribute a fragment alike. A
+/// primary that is not nested is its own unit. A nested primary is folded
+/// into the unit of the entry that contains it, with its chained fragments;
+/// that entry's own chain is followed, and again if its primary is nested,
+/// up to [`FOLD_STEPS`]. A folded unit's ranges are merged, so the nested
+/// bytes are decoded once, as the container's.
+///
+/// One shape is not folded: a nested entry chained to a primary that lies
+/// **outside** its container. Folding it would move that primary's own
+/// extent into another function, so it is decoded again, with its chain —
+/// once per such entry — and the image decode budget
+/// (`MAX_DECODE_BYTES_PER_IMAGE_BYTE × SizeOfImage`, `PE0063`) is what holds
+/// the total. Every nested entry is named (`PE0068`), saying which case
+/// applies.
+struct Fold {
+    /// Each entry's unit: the entry whose ranges decode it.
+    owner: Vec<u32>,
+    /// `(unit, nested primary)` for every primary folded into another unit,
+    /// sorted.
+    folded: Vec<(u32, u32)>,
+}
+
+impl Fold {
+    fn of(
+        module: &Module<'_>,
+        layout: &PdataLayout,
+        chains: &Chains,
+        sink: &mut Sink,
+        checkpoint: &Checkpoint<'_>,
+    ) -> Option<Self> {
+        let table = &module.functions;
+        let primary = |index: usize| chains.primary_of.get(&index).copied().unwrap_or(index);
+        let unit_of = |index: usize| {
+            let start = primary(index);
+            let mut at = start;
+            for _ in 0..FOLD_STEPS {
+                let Some(outer) = layout.within[at] else {
+                    return at;
+                };
+                let next = primary(outer as usize);
+                if next == start {
+                    return start;
+                }
+                at = next;
+            }
+            start
+        };
+        let mut fold = Fold {
+            owner: Vec::with_capacity(table.len()),
+            folded: Vec::new(),
+        };
+        let mut stride = checkpoint.stride(cancel::PER_ITEM);
+        for index in 0..table.len() {
+            if stride.tick() {
+                return None;
+            }
+            let unit = unit_of(index);
+            fold.owner.push(unit as u32);
+            if primary(index) == index && unit != index {
+                fold.folded.push((unit as u32, index as u32));
+            }
         }
+        if !cancel::sort_by_key_under(&mut fold.folded, |&pair| pair, checkpoint) {
+            return None;
+        }
+        for (index, entry) in table.iter().enumerate() {
+            if stride.tick() {
+                return None;
+            }
+            let Some(outer) = layout.within[index] else {
+                continue;
+            };
+            let outer = outer as usize;
+            let (unit, outer_unit) = (fold.owner[index] as usize, fold.owner[outer] as usize);
+            sink.push_with(
+                crate::diagnostics::Severity::Degraded,
+                diagnostics::PDATA_ENTRIES_OVERLAP,
+                "pdata overlap",
+                || {
+                    let inside = format!(
+                        "the entry RVA {:#x}..{:#x} lies inside the entry RVA {:#x}..{:#x}: RUNTIME_FUNCTION entries do not overlap",
+                        entry.begin, entry.end, table[outer].begin, layout.ends[outer]
+                    );
+                    let bytes = entry.end.saturating_sub(entry.begin);
+                    let head = table[unit].begin;
+                    let message = if unit == outer_unit {
+                        let chain = if primary(index) != index {
+                            format!(
+                                ", with the chain of the entry at RVA {:#x} it is a fragment of folded in",
+                                table[primary(index)].begin
+                            )
+                        } else if chains.has_fragments(index) {
+                            ", with its chained fragments folded in".to_string()
+                        } else {
+                            String::new()
+                        };
+                        format!(
+                            "{inside}, so its {bytes} byte(s) are decoded once, in the unit of the function at RVA {head:#x}{chain}, and not again as its own"
+                        )
+                    } else {
+                        format!(
+                            "{inside}, and it is chained to the function at RVA {head:#x}, which lies outside that entry: its {bytes} byte(s) are decoded again, with that chain, and the image decode budget (MAX_DECODE_BYTES_PER_IMAGE_BYTE × SizeOfImage, PE0063) bounds such repeats"
+                        )
+                    };
+                    (format!("RUNTIME_FUNCTION at RVA {:#x}", entry.begin), message)
+                },
+            );
+        }
+        Some(fold)
+    }
+
+    /// The ranges of `unit`: its chain's ([`Chains::ranges_of`]), and, when
+    /// a nested primary is folded into it, that primary's fragments too, all
+    /// sorted and merged. A folded primary's own range lies inside its
+    /// container, whose unit decodes it (or, past a clip, the later entry's
+    /// does), so it is not added again.
+    fn ranges(
+        &self,
+        chains: &Chains,
+        table: &[PeRuntimeFunction],
+        ends: &[u32],
+        unit: usize,
+    ) -> Vec<(u32, u32)> {
+        let mut ranges = chains.ranges_of(table, ends, unit);
+        let from = self.folded.partition_point(|&(of, _)| (of as usize) < unit);
+        let mut folds = false;
+        for &(_, nested) in self.folded[from..]
+            .iter()
+            .take_while(|&&(of, _)| of as usize == unit)
+        {
+            folds = true;
+            ranges.extend(
+                chains
+                    .ranges_of(table, ends, nested as usize)
+                    .into_iter()
+                    .skip(1),
+            );
+        }
+        if !folds {
+            return ranges;
+        }
+        ranges.sort_unstable();
+        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
+        for (begin, end) in ranges {
+            match merged.last_mut() {
+                Some(last) if begin <= last.1 => last.1 = last.1.max(end),
+                _ => merged.push((begin, end)),
+            }
+        }
+        merged
     }
 }
 
@@ -279,11 +417,15 @@ pub(crate) fn jump_tables_of_image_function(
                 });
             }
             let chains = chain_map(&module, &memory, &mut sink, &Checkpoint::never());
-            let Some(layout) = PdataLayout::of(&module, &mut sink, &Checkpoint::never()) else {
+            let never = Checkpoint::never();
+            let Some(layout) = PdataLayout::of(&module, &mut sink, &never) else {
                 return Err(PointerTablesError::Cancelled);
             };
-            let primary = chains.primary_of.get(&index).copied().unwrap_or(index);
-            let ranges = chains.ranges_of(&module.functions, &layout.ends, primary);
+            let Some(fold) = Fold::of(&module, &layout, &chains, &mut sink, &never) else {
+                return Err(PointerTablesError::Cancelled);
+            };
+            let unit = fold.owner[index] as usize;
+            let ranges = fold.ranges(&chains, &module.functions, &layout.ends, unit);
             let unit = Unit::decode(&module, &ranges, &budget, &mut sink);
             analyse(
                 &module,
@@ -1011,6 +1153,9 @@ fn run(
         // thread, most of a cancel's 50–65 ms (fix round 2, measured).
         let chains = checkpoint.heavy(chain_map(module, memory, &mut sink, checkpoint));
         checkpoint.check()?;
+        let Some(fold) = Fold::of(module, &layout, &chains, &mut sink, checkpoint) else {
+            return Err(PointerTablesError::Cancelled);
+        };
         // Asked by the bytes decoded, a function counting at least 1 KiB and
         // every instruction its length inside the decode ([`Unit::decode_under`]): a
         // megabyte of decode with instruction info is about 25 ms (task R8),
@@ -1028,13 +1173,12 @@ fn run(
             if let Some(e) = va_of(module, entry.end) {
                 boundaries.push((e, ExtentEvidence::PdataEnd));
             }
-            // A fragment is decoded with its primary, and a nested entry with
-            // the entry that contains it (task R13).
-            if chains.primary_of.contains_key(&index) || layout.decoded_as(&chains, index) != index
-            {
+            // A fragment is decoded with its primary, and a nested entry in
+            // the unit its fold names (task R13).
+            if fold.owner[index] as usize != index {
                 continue;
             }
-            let ranges = chains.ranges_of(&module.functions, &layout.ends, index);
+            let ranges = fold.ranges(&chains, &module.functions, &layout.ends, index);
             let unit = Unit::decode_under(module, &ranges, decode_budget, &mut sink, &mut stride);
             if checkpoint.was_cancelled() {
                 break;
@@ -1160,6 +1304,9 @@ fn run(
         drop(boundaries);
         let chains = checkpoint.heavy(chain_map(module, memory, &mut sink, checkpoint));
         checkpoint.check()?;
+        let Some(fold) = Fold::of(module, &layout, &chains, &mut sink, checkpoint) else {
+            return Err(PointerTablesError::Cancelled);
+        };
         let mut seen: HashSet<usize> = HashSet::new();
         // The same weighing as the branch above: a function 1 KiB up front,
         // then every instruction inside the decode (fix round 2).
@@ -1173,12 +1320,13 @@ fn run(
             }
             match entry_at(module, function.begin) {
                 Some(index) => {
-                    let index = layout.decoded_as(&chains, index);
-                    let primary = chains.primary_of.get(&index).copied().unwrap_or(index);
-                    if !seen.insert(primary) {
+                    // The entry's primary first, then the fold (the review's
+                    // M-1): the unit the empty door decodes it in.
+                    let unit = fold.owner[index] as usize;
+                    if !seen.insert(unit) {
                         continue;
                     }
-                    let ranges = chains.ranges_of(&module.functions, &layout.ends, primary);
+                    let ranges = fold.ranges(&chains, &module.functions, &layout.ends, unit);
                     let unit =
                         Unit::decode_under(module, &ranges, decode_budget, &mut sink, &mut stride);
                     if checkpoint.was_cancelled() {

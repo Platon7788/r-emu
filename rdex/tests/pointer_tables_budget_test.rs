@@ -839,6 +839,18 @@ fn overlapping_pdata(is_64: bool, entries: u32) -> Vec<u8> {
 /// [`overlapping_pdata`] with entry `i` (which begins at `TEXT + i × 0xB0`)
 /// ending at `end(i)`.
 fn overlapping_pdata_ending(is_64: bool, entries: u32, end: impl Fn(u32) -> u32) -> Vec<u8> {
+    pdata_image(is_64, |_, unwind| {
+        (0..entries)
+            .map(|i| (TEXT + i * 0xB0, end(i), unwind))
+            .collect()
+    })
+}
+
+/// The `.text` of 0x30000 bytes of small functions, and the `.pdata` table
+/// `entries(pdata_rva, unwind_rva)` builds (sorted by the caller; an
+/// indirect entry names another by `pdata_rva + 12 × index | 1`). No table
+/// on an x86 image or an empty list.
+fn pdata_image(is_64: bool, entries: impl FnOnce(u32, u32) -> Vec<(u32, u32, u32)>) -> Vec<u8> {
     const TEXT_SIZE: u32 = 0x30000;
     let block: [u8; 16] = [
         0x48, 0x83, 0xEC, 0x28, 0x8B, 0xC1, 0x48, 0x83, 0xC4, 0x28, 0xC3, 0xCC, 0xCC, 0xCC, 0xCC,
@@ -853,13 +865,11 @@ fn overlapping_pdata_ending(is_64: bool, entries: u32, end: impl Fn(u32) -> u32)
     let rdata_rva = TEXT + TEXT_SIZE;
     let mut rdata = vec![0u8; 0x1000];
     rdata[0x800] = 1;
-
-    let pdata: Vec<(u32, u32, u32)> = (0..entries)
-        .map(|i| (TEXT + i * 0xB0, end(i), rdata_rva + 0x800))
-        .collect();
-    assert!(pdata.iter().all(|&(begin, end, _)| begin < end));
     let pdata_rva = rdata_rva + 0x1000;
-    let pdata_len = (entries * 12 + 0xFFF) & !0xFFF;
+    let pdata = entries(pdata_rva, rdata_rva + 0x800);
+    assert!(pdata.iter().all(|&(begin, end, _)| begin < end));
+    assert!(pdata.windows(2).all(|w| w[0].0 < w[1].0), "sorted by begin");
+    let pdata_len = (pdata.len() as u32 * 12 + 0xFFF) & !0xFFF;
     let fixture = if is_64 {
         pe_fixture::Fixture::x64()
     } else {
@@ -869,12 +879,224 @@ fn overlapping_pdata_ending(is_64: bool, entries: u32, end: impl Fn(u32) -> u32)
         .size_of_image(pdata_rva + pdata_len.max(0x1000))
         .section(Section::new(".text", TEXT, 0x6000_0020, code))
         .section(Section::new(".rdata", rdata_rva, 0x4000_0040, rdata));
-    if is_64 && entries > 0 {
+    if is_64 && !pdata.is_empty() {
         fixture
             .exception_directory(pdata_rva, &build_exception_blob(&pdata))
             .build()
     } else {
         fixture.build()
+    }
+}
+
+/// The review's shape (a) (R13 fix round 1, I-1): the fuzz shape of
+/// `nested` entries, each followed by a 16-byte `RUNTIME_FUNCTION_INDIRECT`
+/// fragment naming it — so every nested entry is a primary with a chain.
+fn nested_with_fragments(nested: u32) -> Vec<u8> {
+    let end = TEXT + 0x30000 - 0x100;
+    pdata_image(true, |pdata_rva, unwind| {
+        let mut entries = Vec::new();
+        for i in 0..nested {
+            let begin = TEXT + i * 0xB0;
+            let index = entries.len() as u32;
+            entries.push((begin, end, unwind));
+            entries.push((begin + 0x10, begin + 0x20, (pdata_rva + 12 * index) | 1));
+        }
+        entries
+    })
+}
+
+/// The review's shape (b): the fuzz shape of `nested` entries after the
+/// first, each an indirect fragment of a 16-byte primary that follows it —
+/// so every nested entry is a fragment, of a primary nested too.
+fn nested_as_fragments(nested: u32) -> Vec<u8> {
+    let end = TEXT + 0x30000 - 0x100;
+    pdata_image(true, |pdata_rva, unwind| {
+        let mut entries = vec![(TEXT, end, unwind)];
+        for i in 1..nested {
+            let begin = TEXT + i * 0xB0;
+            let primary = entries.len() as u32 + 1;
+            entries.push((begin, end, (pdata_rva + 12 * primary) | 1));
+            entries.push((begin + 0x10, begin + 0x20, unwind));
+        }
+        entries
+    })
+}
+
+/// The residual shape the fold cannot remove: `chains` primaries in the last
+/// 4 KiB of `.text`, outside the entry `O` before them, each with a fragment
+/// nested in `O` running to near `O`'s end. Deduplicating those bytes would
+/// narrow each primary's own extent, so they are decoded again with their
+/// chains, and the budget is what holds them.
+fn primaries_outside_with_nested_fragments(chains: u32) -> Vec<u8> {
+    let outer_end = TEXT + 0x2F000;
+    pdata_image(true, |pdata_rva, unwind| {
+        let mut entries = vec![(TEXT, outer_end, unwind)];
+        for j in 0..chains {
+            let primary = 1 + chains + j;
+            entries.push((
+                TEXT + 0x10 + 0x10 * j,
+                outer_end - 0x1000,
+                (pdata_rva + 12 * primary) | 1,
+            ));
+        }
+        for j in 0..chains {
+            let begin = outer_end + 0x10 * j;
+            entries.push((begin, begin + 0x10, unwind));
+        }
+        entries
+    })
+}
+
+type DoorResult = Result<
+    (
+        Vec<rdex::pointer_tables::PtrTable>,
+        rdex::diagnostics::Diagnostics,
+    ),
+    PointerTablesError,
+>;
+
+/// The four doors of R13's work test over `image`, each with its result
+/// and how long it took.
+fn four_doors(image: &PeImage) -> Vec<(&'static str, DoorResult, Duration)> {
+    let pdata = rdex::read_pe_exception_directory(image).unwrap();
+    let memory = image.as_memory();
+    let timed = |call: &dyn Fn() -> DoorResult| {
+        let started = Instant::now();
+        let found = call();
+        (found, started.elapsed())
+    };
+    let doors: [(&'static str, &dyn Fn() -> DoorResult); 4] = [
+        ("pointer_tables_with_diagnostics (no functions)", &|| {
+            pointer_tables::pointer_tables_with_diagnostics(image, None, &[])
+        }),
+        (
+            "pointer_tables_with_diagnostics (the .pdata functions)",
+            &|| pointer_tables::pointer_tables_with_diagnostics(image, None, &pdata),
+        ),
+        ("pointer_tables_from_parsed (the .pdata functions)", &|| {
+            pointer_tables::pointer_tables_from_parsed(
+                &rdex::parsed_image::ParsedImage::new(image),
+                None,
+                &pdata,
+            )
+        }),
+        (
+            "pointer_tables_from_memory_with_diagnostics (no functions)",
+            &|| {
+                pointer_tables::pointer_tables_from_memory_with_diagnostics(
+                    &memory,
+                    image.base(),
+                    None,
+                    &[],
+                )
+            },
+        ),
+    ];
+    doors
+        .into_iter()
+        .map(|(door, call)| {
+            let (found, elapsed) = timed(call);
+            (door, found, elapsed)
+        })
+        .collect()
+}
+
+/// R13 fix round 1, I-1: nested entries with chains — each nested entry a
+/// primary with a fragment (a), or a fragment of a nested primary (b) — are
+/// decoded once too: a nested primary's chain is folded into the unit of
+/// the entry that contains it. On every door `.text` is decoded at most once
+/// and the budget is never reached. Before the fold (`6c6fe58`) each nested
+/// entry was decoded again with its chain, up to the budget: 3.4 × the image.
+#[test]
+fn nested_entries_with_chains_are_decoded_once_on_every_door() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    const NESTED: u32 = 1_000;
+    let text = 0x30000u64;
+    let mut wrong: Vec<String> = Vec::new();
+    for (shape, file, case) in [
+        (
+            "(a) nested entries with fragments",
+            nested_with_fragments(NESTED),
+            "with its chained fragments folded in",
+        ),
+        (
+            "(b) nested entries that are fragments",
+            nested_as_fragments(NESTED),
+            "it is a fragment of folded in",
+        ),
+    ] {
+        let image = PeImage::load(&file).unwrap();
+        let size_of_image = image.size_of_image();
+        for (door, found, elapsed) in four_doors(&image) {
+            let (_, diagnostics) = found.unwrap();
+            let decoded = decoded_bytes(&diagnostics);
+            eprintln!(
+                "{shape}, {door}: {decoded} bytes decoded of a {size_of_image}-byte image, {elapsed:?}"
+            );
+            let ceilings: Vec<&str> = diagnostics
+                .by_code("PE0063")
+                .iter()
+                .map(|d| d.message.as_str())
+                .collect();
+            // Each nested entry says which case applies (fix round 1).
+            let named = diagnostics
+                .by_code("PE0068")
+                .iter()
+                .any(|d| d.message.contains(case));
+            if decoded > text || !ceilings.is_empty() || !named {
+                wrong.push(format!(
+                    "{shape}, {door}: {decoded} bytes decoded over a .text of {text} bytes ({size_of_image}-byte image); PE0063: {ceilings:?}; a PE0068 saying `{case}`: {named}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// R13 fix round 1, I-1's residual: a nested entry chained to a primary
+/// **outside** the entry that contains it cannot be folded without moving
+/// that primary's extent, so it is decoded again with its chain, and each
+/// such entry says so (`PE0068`). 64 of them over one 192 KiB entry ask for
+/// 12 MB of a 208,896-byte image: the image budget holds every door to
+/// `MAX_DECODE_BYTES_PER_IMAGE_BYTE × SizeOfImage` and `PE0063` names it.
+#[test]
+fn nested_fragments_of_primaries_outside_are_held_by_the_budget_on_every_door() {
+    use rdex::limits::MAX_DECODE_BYTES_PER_IMAGE_BYTE;
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    const CHAINS: u32 = 64;
+    let image = PeImage::load(&primaries_outside_with_nested_fragments(CHAINS)).unwrap();
+    let size_of_image = image.size_of_image();
+    let budget = MAX_DECODE_BYTES_PER_IMAGE_BYTE * size_of_image;
+    let multiple = format!(
+        "(MAX_DECODE_BYTES_PER_IMAGE_BYTE ({MAX_DECODE_BYTES_PER_IMAGE_BYTE}) × SizeOfImage ({size_of_image})) was spent"
+    );
+    for (door, found, elapsed) in four_doors(&image) {
+        let (_, diagnostics) = found.unwrap();
+        let decoded = decoded_bytes(&diagnostics);
+        eprintln!(
+            "{door}: {CHAINS} nested fragments of primaries outside, {decoded} bytes decoded of a {budget}-byte budget, {elapsed:?}"
+        );
+        assert!(decoded <= budget, "{door}: {decoded} > {budget}");
+        assert!(
+            decoded > 0x30000,
+            "{door}: the repeats are decoded until the budget, not folded away: {decoded}"
+        );
+        assert!(
+            diagnostics
+                .by_code("PE0063")
+                .iter()
+                .any(|d| d.message.contains(&multiple)),
+            "{door}: the budget is named:\n{diagnostics}"
+        );
+        let again = diagnostics
+            .by_code("PE0068")
+            .iter()
+            .filter(|d| {
+                d.message.contains("which lies outside that entry")
+                    && d.message.contains("are decoded again, with that chain")
+            })
+            .count();
+        assert_eq!(again, CHAINS as usize, "{door}:\n{diagnostics}");
     }
 }
 

@@ -2660,6 +2660,65 @@ mod synthetic {
         );
     }
 
+    /// R13 fix round 1, M-1: an entry nested inside another and chained to
+    /// a primary outside it belongs to that primary's chain on **both**
+    /// doors. The empty door decodes it with its primary; a caller naming
+    /// the nested entry got the containing entry's unit instead, because
+    /// the non-empty door looked at the nesting before the chain. Now the
+    /// primary comes first on both, and the switch in the nested entry is a
+    /// site of the chain `[P, N]` whichever door asked.
+    #[test]
+    fn a_nested_fragment_is_its_primarys_on_both_doors() {
+        let (code, l) = assemble(|a| {
+            for _ in 0..16 {
+                a.int3()?;
+            }
+            msvc_switch_in(a, 4)
+        });
+        let (outer, nested, primary) = (
+            (rva(BASE + u64::from(TEXT_RVA)), rva(l[2]), UNWIND),
+            (rva(l[0]), rva(l[2]), (PDATA_RVA + 2 * 12) | 1),
+            (rva(l[2]), rva(l[2]) + 1, UNWIND),
+        );
+        let mut rdata = rva_table(&l[3..7]);
+        rdata[(UNWIND - RDATA_RVA) as usize] = 1;
+        let file = pe_fixture::Fixture::x64()
+            .section(Section::text(code))
+            .section(Section::rdata(rdata))
+            .exception_directory(PDATA_RVA, &build_exception_blob(&[outer, nested, primary]))
+            .build();
+        let pe = PeImage::load(&file).unwrap();
+        let chain = FunctionExtent::Pdata {
+            ranges: vec![(l[2], l[2] + 1), (l[0], l[2])],
+        };
+        let extents = |tables: &[PtrTable]| -> Vec<FunctionExtent> {
+            tables
+                .iter()
+                .filter_map(|t| match &t.shape {
+                    TableShape::JumpTable { sites, .. } => Some(sites),
+                    _ => None,
+                })
+                .flatten()
+                .map(|s| s.function.clone())
+                .collect()
+        };
+        let pdata = rdex::read_pe_exception_directory(&pe).unwrap();
+        let (empty, diagnostics) =
+            pointer_tables::pointer_tables_with_diagnostics(&pe, None, &[]).unwrap();
+        assert!(
+            extents(&empty).contains(&chain),
+            "the empty door decodes the nested entry with its chain: {:#x?}\n{diagnostics}",
+            extents(&empty)
+        );
+        let (named, diagnostics) =
+            pointer_tables::pointer_tables_with_diagnostics(&pe, None, &pdata[1..2]).unwrap();
+        assert_eq!(
+            extents(&named),
+            vec![chain],
+            "naming the nested entry decodes its primary's chain, as the empty door does:\n{diagnostics}"
+        );
+    }
+
     /// `PE0067` (fix round 1, review M-4): a table whose bound reaches past
     /// the end of the section that holds it is not read, and says so under
     /// its own code — a truncation, not the `PE0062` ceiling.
