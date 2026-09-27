@@ -52,6 +52,9 @@
 //   `MemberReference.GetKind()` does it (a method kind to the method
 //   decoder, `FIELD` to the field decoder, anything else refused).
 //   Compiled with `-unsafe`: `BlobReader` over a byte array takes a pointer.
+//
+// Two more (task R9 slice T2, the interop tables and the values):
+// `--interop` and `--attrblobs`, described above `Main`.
 
 using System;
 using System.Collections.Immutable;
@@ -415,17 +418,501 @@ static class SrmDump
         return 0;
     }
 
+    // --- The interop modes (R9 slice T2) ------------------------------------
+    //
+    // srm_dump --interop <output file> <@resolution list> <assembly or @list>...
+    //   Per assembly, what SRM answers for the interop tables and the values:
+    //   every `ModuleRef`; `GetImport` of every method whose import is not the
+    //   default, with its `MethodImportAttributes` taken apart by SRM's own
+    //   masks; `GetLayout` of every type and its layout kind; `GetOffset` and
+    //   `GetDefaultValue` of every field; `Attributes` (taken apart) and
+    //   `GetDefaultValue` of every parameter; every `Constant` row and its
+    //   `ReadConstant` value; every `CustomAttribute` row's `DecodeValue`.
+    //   Enum arguments need their underlying types: a `TypeDef` of the module
+    //   answers from its own first instance field; a `TypeRef` or a serialized
+    //   name answers from a map of every enum `TypeDef` in the resolution list's
+    //   files, by full name (`Ns.Outer+Inner`), a name two files disagree on
+    //   answering nothing. rdex's oracle builds the same map from its own
+    //   reading of the same files. A type neither `System.Type` nor an enum in
+    //   the map is `unresolved` (rdex's `AttrError::Unresolved`); a value SRM
+    //   refuses with `BadImageFormatException` is `refused`.
+    //
+    // srm_dump --attrblobs <output file> <input file>
+    //   Each input line `<ctor signature hex>\t<value hex>\t<TypeSpec hex or ->`
+    //   becomes one `MemberRef` `.ctor` (its parent the `TypeSpec`, or the
+    //   `TypeRef` `Rdex.Attr`) and one `CustomAttribute` row whose parent is
+    //   that `MemberRef`, in a metadata image built with SRM's own
+    //   `MetadataBuilder`; the image is written to `<output file>.md` for rdex
+    //   to read, and each row's `DecodeValue` is written as `cattr` lines. The
+    //   image's `TypeRef`s are fixed (see `AttrBlobsImage`), and so are its enum
+    //   `TypeDef`s; the enum map is the image's own.
+
+    sealed class UnresolvedException : Exception
+    {
+        public UnresolvedException(string what) : base(what) { }
+    }
+
+    sealed class AttrType
+    {
+        public readonly string Text;
+        public readonly EntityHandle Handle;
+        public readonly string Name;
+        public AttrType(string text) { Text = text; }
+        public AttrType(string text, EntityHandle handle) { Text = text; Handle = handle; }
+        public AttrType(string text, string name) { Text = text; Name = name; }
+    }
+
+    static bool IsTopLevelNamed(MetadataReader md, EntityHandle h, string ns, string name)
+    {
+        if (h.IsNil) throw new BadImageFormatException("a nil type handle");
+        if (h.Kind == HandleKind.TypeReference)
+        {
+            var r = md.GetTypeReference((TypeReferenceHandle)h);
+            return r.ResolutionScope.Kind != HandleKind.TypeReference && md.GetString(r.Namespace) == ns && md.GetString(r.Name) == name;
+        }
+        if (h.Kind == HandleKind.TypeDefinition)
+        {
+            var d = md.GetTypeDefinition((TypeDefinitionHandle)h);
+            return d.GetDeclaringType().IsNil && md.GetString(d.Namespace) == ns && md.GetString(d.Name) == name;
+        }
+        return false;
+    }
+
+    // The underlying type of an enum `TypeDef`: its base is `System.Enum`,
+    // and its first instance field's signature is a primitive.
+    static PrimitiveTypeCode? LocalEnum(MetadataReader md, TypeDefinitionHandle h)
+    {
+        var d = md.GetTypeDefinition(h);
+        if (d.BaseType.IsNil || !IsTopLevelNamed(md, d.BaseType, "System", "Enum")) return null;
+        var decoder = new SignatureDecoder<string, object>(SigText.Instance, md, null);
+        foreach (var fh in d.GetFields())
+        {
+            var f = md.GetFieldDefinition(fh);
+            if ((f.Attributes & FieldAttributes.Static) != 0) continue;
+            string text;
+            try
+            {
+                var reader = md.GetBlobReader(f.Signature);
+                text = decoder.DecodeFieldSignature(ref reader);
+            }
+            catch (BadImageFormatException)
+            {
+                return null;
+            }
+            if (!Enum.IsDefined(typeof(PrimitiveTypeCode), text)) return null;
+            return (PrimitiveTypeCode)Enum.Parse(typeof(PrimitiveTypeCode), text);
+        }
+        return null;
+    }
+
+    static string FullName(MetadataReader md, TypeDefinitionHandle h)
+    {
+        var parts = new System.Collections.Generic.List<string>();
+        var at = h;
+        string ns = "";
+        for (int depth = 0; depth <= 64 && !at.IsNil; depth++)
+        {
+            var d = md.GetTypeDefinition(at);
+            parts.Add(md.GetString(d.Name));
+            ns = md.GetString(d.Namespace);
+            at = d.GetDeclaringType();
+        }
+        parts.Reverse();
+        return (ns.Length > 0 ? ns + "." : "") + string.Join("+", parts);
+    }
+
+    static string RefFullName(MetadataReader md, TypeReferenceHandle h)
+    {
+        var parts = new System.Collections.Generic.List<string>();
+        var at = h;
+        for (int depth = 0; depth <= 64; depth++)
+        {
+            var r = md.GetTypeReference(at);
+            parts.Add(md.GetString(r.Name));
+            if (r.ResolutionScope.Kind == HandleKind.TypeReference)
+            {
+                at = (TypeReferenceHandle)r.ResolutionScope;
+                continue;
+            }
+            parts.Reverse();
+            string ns = md.GetString(r.Namespace);
+            return (ns.Length > 0 ? ns + "." : "") + string.Join("+", parts);
+        }
+        return null;
+    }
+
+    // Every enum `TypeDef` of `md` into `map` by full name; a name two
+    // readings disagree on maps to null.
+    static void AddEnums(MetadataReader md, System.Collections.Generic.Dictionary<string, PrimitiveTypeCode?> map)
+    {
+        foreach (var h in md.TypeDefinitions)
+        {
+            PrimitiveTypeCode? code;
+            try { code = LocalEnum(md, h); }
+            catch (BadImageFormatException) { code = null; }
+            if (code == null) continue;
+            string name = FullName(md, h);
+            PrimitiveTypeCode? seen;
+            if (map.TryGetValue(name, out seen))
+            {
+                if (seen != code) map[name] = null;
+            }
+            else
+            {
+                map[name] = code;
+            }
+        }
+    }
+
+    sealed class AttrTypes : ICustomAttributeTypeProvider<AttrType>
+    {
+        readonly MetadataReader md;
+        readonly System.Collections.Generic.Dictionary<string, PrimitiveTypeCode?> enums;
+        public AttrTypes(MetadataReader md, System.Collections.Generic.Dictionary<string, PrimitiveTypeCode?> enums) { this.md = md; this.enums = enums; }
+
+        public AttrType GetPrimitiveType(PrimitiveTypeCode typeCode) { return new AttrType(typeCode.ToString()); }
+        public AttrType GetSystemType() { return new AttrType("type"); }
+        public AttrType GetSZArrayType(AttrType elementType) { return new AttrType("szarray(" + elementType.Text + ")"); }
+        public AttrType GetTypeFromDefinition(MetadataReader reader, TypeDefinitionHandle handle, byte rawTypeKind) { return new AttrType("def(" + Tok(handle) + ")", handle); }
+        public AttrType GetTypeFromReference(MetadataReader reader, TypeReferenceHandle handle, byte rawTypeKind) { return new AttrType("ref(" + Tok(handle) + ")", handle); }
+        public AttrType GetTypeFromSerializedName(string name) { return name == null ? null : new AttrType("name(" + Esc(name) + ")", name); }
+
+        public bool IsSystemType(AttrType type)
+        {
+            return type.Name == null && IsTopLevelNamed(md, type.Handle, "System", "Type");
+        }
+
+        public PrimitiveTypeCode GetUnderlyingEnumType(AttrType type)
+        {
+            if (type == null) throw new UnresolvedException("a null enum type name");
+            PrimitiveTypeCode? code = null;
+            string name = null;
+            if (type.Name != null)
+            {
+                int comma = type.Name.IndexOf(',');
+                name = comma < 0 ? type.Name : type.Name.Substring(0, comma);
+            }
+            else if (type.Handle.Kind == HandleKind.TypeDefinition)
+            {
+                code = LocalEnum(md, (TypeDefinitionHandle)type.Handle);
+            }
+            else if (type.Handle.Kind == HandleKind.TypeReference)
+            {
+                name = RefFullName(md, (TypeReferenceHandle)type.Handle);
+            }
+            if (name != null) enums.TryGetValue(name, out code);
+            if (code == null) throw new UnresolvedException(type.Text);
+            return code.Value;
+        }
+    }
+
+    static string Inv(object v)
+    {
+        return Convert.ToString(v, System.Globalization.CultureInfo.InvariantCulture);
+    }
+
+    static string Units(string s)
+    {
+        var b = new StringBuilder("U16:");
+        foreach (char c in s) b.Append(((int)c).ToString("X4"));
+        return b.ToString();
+    }
+
+    static string Val(object v)
+    {
+        if (v == null) return "null";
+        if (v is bool) return "Z:" + ((bool)v ? "1" : "0");
+        if (v is char) return "C:" + ((int)(char)v).ToString("X4");
+        if (v is sbyte) return "I1:" + Inv(v);
+        if (v is byte) return "U1:" + Inv(v);
+        if (v is short) return "I2:" + Inv(v);
+        if (v is ushort) return "U2:" + Inv(v);
+        if (v is int) return "I4:" + Inv(v);
+        if (v is uint) return "U4:" + Inv(v);
+        if (v is long) return "I8:" + Inv(v);
+        if (v is ulong) return "U8:" + Inv(v);
+        if (v is float) return "R4:" + BitConverter.SingleToInt32Bits((float)v).ToString("X8");
+        if (v is double) return "R8:" + BitConverter.DoubleToInt64Bits((double)v).ToString("X16");
+        if (v is string) return "S:" + Esc((string)v);
+        if (v is AttrType) return "T:" + ((AttrType)v).Text;
+        if (v is ImmutableArray<CustomAttributeTypedArgument<AttrType>>)
+        {
+            var parts = new System.Collections.Generic.List<string>();
+            foreach (var a in (ImmutableArray<CustomAttributeTypedArgument<AttrType>>)v) parts.Add(Arg(a));
+            return "[" + string.Join(",", parts) + "]";
+        }
+        return "?" + v.GetType().Name;
+    }
+
+    static string Arg(CustomAttributeTypedArgument<AttrType> a)
+    {
+        return (a.Type == null ? "?" : a.Type.Text) + "=" + Val(a.Value);
+    }
+
+    static string AttributeText(MetadataReader md, CustomAttribute a, AttrTypes types)
+    {
+        try
+        {
+            var v = a.DecodeValue(types);
+            var parts = new System.Collections.Generic.List<string>();
+            foreach (var f in v.FixedArguments) parts.Add(Arg(f));
+            var named = new System.Collections.Generic.List<string>();
+            foreach (var n in v.NamedArguments)
+            {
+                named.Add((n.Kind == CustomAttributeNamedArgumentKind.Field ? "F:" : "P:") + (n.Name == null ? "null" : Esc(n.Name)) + ":" + (n.Type == null ? "?" : n.Type.Text) + "=" + Val(n.Value));
+            }
+            return string.Join(";", parts) + "|" + string.Join(";", named);
+        }
+        catch (UnresolvedException)
+        {
+            return "unresolved";
+        }
+        catch (BadImageFormatException)
+        {
+            return "refused";
+        }
+        catch (OutOfMemoryException)
+        {
+            // SRM reserves an array's elements before it reads one: a count
+            // the blob cannot hold (2^31 - 1, say) fails the reservation
+            // rather than the read. Its refusal of that count, measured
+            // (the `--attrblobs` case "int32[] of length 0x7FFFFFFF").
+            return "refused";
+        }
+        catch (Exception e)
+        {
+            return "error\t" + e.GetType().Name;
+        }
+    }
+
+    static string ConstantText(MetadataReader md, Constant c)
+    {
+        try
+        {
+            var reader = md.GetBlobReader(c.Value);
+            object v = reader.ReadConstant(c.TypeCode);
+            if (v is string) return Units((string)v);
+            return Val(v);
+        }
+        catch (BadImageFormatException)
+        {
+            return "refused";
+        }
+        catch (ArgumentOutOfRangeException)
+        {
+            // `ReadConstant`'s answer for a type byte it has no case for.
+            return "refused";
+        }
+        catch (Exception e)
+        {
+            return "error\t" + e.GetType().Name;
+        }
+    }
+
+    static string Bit(bool b) { return b ? "1" : "0"; }
+
+    static void DumpInterop(TextWriter w, string path, System.Collections.Generic.Dictionary<string, PrimitiveTypeCode?> enums)
+    {
+        using (var stream = File.OpenRead(path))
+        using (var pe = new PEReader(stream))
+        {
+            if (!pe.HasMetadata)
+            {
+                w.WriteLine("native");
+                return;
+            }
+            DumpInteropOf(w, pe.GetMetadataReader(), enums);
+        }
+    }
+
+    static void DumpInteropOf(TextWriter w, MetadataReader md, System.Collections.Generic.Dictionary<string, PrimitiveTypeCode?> enums)
+    {
+        int modules = md.GetTableRowCount(TableIndex.ModuleRef);
+        for (int i = 1; i <= modules; i++)
+        {
+            var h = MetadataTokens.ModuleReferenceHandle(i);
+            w.WriteLine("moduleref\t" + Tok(h) + "\t" + Esc(md.GetString(md.GetModuleReference(h).Name)));
+        }
+        foreach (var th in md.TypeDefinitions)
+        {
+            var t = md.GetTypeDefinition(th);
+            string layout;
+            try
+            {
+                var l = t.GetLayout();
+                layout = l.PackingSize + "\t" + l.Size;
+            }
+            catch (BadImageFormatException)
+            {
+                layout = "refused";
+            }
+            w.WriteLine("layout\t" + Tok(th) + "\t" + layout + "\t" + (((int)(t.Attributes & TypeAttributes.LayoutMask)) >> 3));
+            foreach (var fh in t.GetFields())
+            {
+                var f = md.GetFieldDefinition(fh);
+                string offset;
+                try { offset = f.GetOffset().ToString(); }
+                catch (BadImageFormatException) { offset = "refused"; }
+                w.WriteLine("offset\t" + Tok(fh) + "\t" + offset);
+                w.WriteLine("fdefault\t" + Tok(fh) + "\t" + Tok(f.GetDefaultValue()));
+            }
+            foreach (var mh in t.GetMethods())
+            {
+                var m = md.GetMethodDefinition(mh);
+                var imp = m.GetImport();
+                var a = imp.Attributes;
+                if (a != MethodImportAttributes.None || !imp.Name.IsNil || !imp.Module.IsNil)
+                {
+                    string module = imp.Module.IsNil ? "-" : Esc(md.GetString(md.GetModuleReference(imp.Module).Name));
+                    w.WriteLine("import\t" + Tok(mh) + "\t" + ((int)a).ToString("X4") + "\t" + Esc(md.GetString(imp.Name)) + "\t" + Tok(imp.Module) + "\t" + module
+                        + "\tes=" + Bit((a & MethodImportAttributes.ExactSpelling) != 0)
+                        + ",cs=" + (((int)(a & MethodImportAttributes.CharSetMask)) >> 1)
+                        + ",bf=" + (((int)(a & MethodImportAttributes.BestFitMappingMask)) >> 4)
+                        + ",tu=" + (((int)(a & MethodImportAttributes.ThrowOnUnmappableCharMask)) >> 12)
+                        + ",sle=" + Bit((a & MethodImportAttributes.SetLastError) != 0)
+                        + ",cc=" + (((int)(a & MethodImportAttributes.CallingConventionMask)) >> 8));
+                }
+                foreach (var ph in m.GetParameters())
+                {
+                    var p = md.GetParameter(ph);
+                    var pa = p.Attributes;
+                    w.WriteLine("pflags\t" + Tok(ph) + "\t" + p.SequenceNumber
+                        + "\tin=" + Bit((pa & ParameterAttributes.In) != 0)
+                        + ",out=" + Bit((pa & ParameterAttributes.Out) != 0)
+                        + ",opt=" + Bit((pa & ParameterAttributes.Optional) != 0)
+                        + ",def=" + Bit((pa & ParameterAttributes.HasDefault) != 0)
+                        + ",fm=" + Bit((pa & ParameterAttributes.HasFieldMarshal) != 0));
+                    w.WriteLine("pdefault\t" + Tok(ph) + "\t" + Tok(p.GetDefaultValue()));
+                }
+            }
+        }
+        int constants = md.GetTableRowCount(TableIndex.Constant);
+        for (int i = 1; i <= constants; i++)
+        {
+            var h = MetadataTokens.ConstantHandle(i);
+            var c = md.GetConstant(h);
+            w.WriteLine("constant\t" + Tok(h) + "\t" + ((byte)c.TypeCode).ToString("X2") + "\t" + Tok(c.Parent) + "\t" + ConstantText(md, c));
+        }
+        var types = new AttrTypes(md, enums);
+        foreach (var h in md.CustomAttributes)
+        {
+            w.WriteLine("cattr\t" + Tok(h) + "\t" + AttributeText(md, md.GetCustomAttribute(h), types));
+        }
+    }
+
+    static System.Collections.Generic.Dictionary<string, PrimitiveTypeCode?> EnumsOf(System.Collections.Generic.IEnumerable<string> paths)
+    {
+        var map = new System.Collections.Generic.Dictionary<string, PrimitiveTypeCode?>();
+        foreach (var path in paths)
+        {
+            try
+            {
+                using (var stream = File.OpenRead(path))
+                using (var pe = new PEReader(stream))
+                {
+                    if (pe.HasMetadata) AddEnums(pe.GetMetadataReader(), map);
+                }
+            }
+            catch (BadImageFormatException)
+            {
+            }
+        }
+        return map;
+    }
+
+    // The fixed part of the `--attrblobs` image: `TypeRef` 1 `System.Type`,
+    // 2 `System.Enum`, 3 `Rdex.Attr`, 4 `Rdex.E4Ref` (an enum the image
+    // defines, so the map resolves the reference by name), 5 `Rdex.Missing`
+    // (no enum of that name); `TypeDef` 1 `<Module>`, then one enum per
+    // underlying type in `AttrBlobEnums`' order, named `Rdex.E_<code>`, and
+    // last `Rdex.E4Ref` over `Int16`.
+    static readonly byte[] AttrBlobEnums = { 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x18 };
+
+    static unsafe int DumpAttrBlobs(string output, string input)
+    {
+        var mb = new MetadataBuilder();
+        mb.AddModule(0, mb.GetOrAddString("attrblobs.dll"), mb.GetOrAddGuid(new Guid("9d1f3c4e-2b6a-4c1d-8e7f-0a1b2c3d4e5f")), default(GuidHandle), default(GuidHandle));
+        mb.AddAssembly(mb.GetOrAddString("attrblobs"), new Version(1, 0, 0, 0), default(StringHandle), default(BlobHandle), default(AssemblyFlags), AssemblyHashAlgorithm.None);
+        var runtime = mb.AddAssemblyReference(mb.GetOrAddString("System.Runtime"), new Version(4, 0, 0, 0), default(StringHandle), default(BlobHandle), default(AssemblyFlags), default(BlobHandle));
+        mb.AddTypeReference(runtime, mb.GetOrAddString("System"), mb.GetOrAddString("Type"));
+        var systemEnum = mb.AddTypeReference(runtime, mb.GetOrAddString("System"), mb.GetOrAddString("Enum"));
+        var attr = mb.AddTypeReference(runtime, mb.GetOrAddString("Rdex"), mb.GetOrAddString("Attr"));
+        mb.AddTypeReference(runtime, mb.GetOrAddString("Rdex"), mb.GetOrAddString("E4Ref"));
+        mb.AddTypeReference(runtime, mb.GetOrAddString("Rdex"), mb.GetOrAddString("Missing"));
+        mb.AddTypeDefinition(default(TypeAttributes), default(StringHandle), mb.GetOrAddString("<Module>"), default(EntityHandle), MetadataTokens.FieldDefinitionHandle(1), MetadataTokens.MethodDefinitionHandle(1));
+        int field = 1;
+        var enums = new System.Collections.Generic.List<string[]>();
+        foreach (byte code in AttrBlobEnums) enums.Add(new string[] { "E_" + code.ToString("X2"), code.ToString() });
+        enums.Add(new string[] { "E4Ref", "6" });
+        foreach (var e in enums)
+        {
+            mb.AddTypeDefinition(TypeAttributes.Public | TypeAttributes.Sealed, mb.GetOrAddString("Rdex"), mb.GetOrAddString(e[0]), systemEnum, MetadataTokens.FieldDefinitionHandle(field), MetadataTokens.MethodDefinitionHandle(1));
+            mb.AddFieldDefinition(FieldAttributes.Public | FieldAttributes.SpecialName | FieldAttributes.RTSpecialName, mb.GetOrAddString("value__"), mb.GetOrAddBlob(new byte[] { 0x06, byte.Parse(e[1]) }));
+            field++;
+        }
+        foreach (var line in File.ReadAllLines(input))
+        {
+            if (line.Length == 0) continue;
+            var parts = line.Split('\t');
+            EntityHandle parent = attr;
+            if (parts.Length > 2 && parts[2] != "-") parent = mb.AddTypeSpecification(mb.GetOrAddBlob(FromHex(parts[2])));
+            var ctor = mb.AddMemberReference(parent, mb.GetOrAddString(".ctor"), mb.GetOrAddBlob(FromHex(parts[0])));
+            mb.AddCustomAttribute(ctor, ctor, mb.GetOrAddBlob(FromHex(parts.Length > 1 ? parts[1] : "")));
+        }
+        var built = new BlobBuilder();
+        new MetadataRootBuilder(mb).Serialize(built, 0, 0);
+        byte[] image = built.ToArray();
+        File.WriteAllBytes(output + ".md", image);
+        using (var w = new StreamWriter(output, false, new UTF8Encoding(false)))
+        {
+            w.NewLine = "\n";
+            w.WriteLine("srm\t" + typeof(MetadataReader).Assembly.GetName().Version);
+            fixed (byte* p = image)
+            {
+                var md = new MetadataReader(p, image.Length);
+                var map = new System.Collections.Generic.Dictionary<string, PrimitiveTypeCode?>();
+                AddEnums(md, map);
+                var types = new AttrTypes(md, map);
+                foreach (var h in md.CustomAttributes)
+                {
+                    w.WriteLine("cattr\t" + Tok(h) + "\t" + AttributeText(md, md.GetCustomAttribute(h), types));
+                }
+            }
+        }
+        return 0;
+    }
+
     static int Main(string[] args)
     {
         if (args.Length >= 3 && args[0] == "--blobs")
         {
             return DumpBlobs(args[1], args[2]);
         }
+        if (args.Length >= 3 && args[0] == "--attrblobs")
+        {
+            return DumpAttrBlobs(args[1], args[2]);
+        }
         bool signatures = args.Length >= 1 && args[0] == "--signatures";
-        int first = signatures ? 1 : 0;
+        bool interop = args.Length >= 1 && args[0] == "--interop";
+        int first = signatures || interop ? 1 : 0;
+        System.Collections.Generic.Dictionary<string, PrimitiveTypeCode?> enums = null;
+        if (interop)
+        {
+            if (args.Length < 3 || !args[2].StartsWith("@"))
+            {
+                Console.Error.WriteLine("usage: srm_dump --interop <output file> <@resolution list> <assembly>...");
+                return 2;
+            }
+            var resolution = new System.Collections.Generic.List<string>();
+            foreach (var line in File.ReadAllLines(args[2].Substring(1)))
+            {
+                if (line.Length > 0) resolution.Add(line);
+            }
+            enums = EnumsOf(resolution);
+        }
         if (args.Length < first + 2)
         {
-            Console.Error.WriteLine("usage: srm_dump [--signatures] <output file> <assembly>... | srm_dump --blobs <output file> <input file>");
+            Console.Error.WriteLine("usage: srm_dump [--signatures] <output file> <assembly>... | srm_dump --blobs <output file> <input file> | srm_dump --interop <output file> <@resolution list> <assembly>... | srm_dump --attrblobs <output file> <input file>");
             return 2;
         }
         using (var w = new StreamWriter(args[first], false, new UTF8Encoding(false)))
@@ -433,7 +920,7 @@ static class SrmDump
             w.NewLine = "\n";
             w.WriteLine("srm\t" + typeof(MetadataReader).Assembly.GetName().Version);
             var paths = new System.Collections.Generic.List<string>();
-            for (int i = first + 1; i < args.Length; i++)
+            for (int i = first + (interop ? 2 : 1); i < args.Length; i++)
             {
                 if (args[i].StartsWith("@"))
                 {
@@ -453,6 +940,7 @@ static class SrmDump
                 try
                 {
                     if (signatures) DumpSignatures(w, path);
+                    else if (interop) DumpInterop(w, path, enums);
                     else Dump(w, path);
                 }
                 catch (Exception e)

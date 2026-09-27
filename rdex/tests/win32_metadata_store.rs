@@ -4,7 +4,8 @@
 //! `win32_metadata/mod.rs` is the module every R9 oracle opens the store
 //! through. Slice T0 had no such oracle, so this file was its first caller;
 //! since slice T1, `clr_metadata_host_oracle.rs` reads both pinned winmd
-//! files through it as well.
+//! files through it as well (their signatures since T1, their interop rows
+//! and attribute values since T2).
 //!
 //! Two kinds of test:
 //! - the store on this host, verified by `sha2` against `PINNED` and the

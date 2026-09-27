@@ -43,10 +43,15 @@
 //! blob to a tree when a caller asks (task R9 slice T1), and
 //! [`read_type_specs`] reads the `TypeSpec` rows beside the image rather
 //! than into [`ManagedImage`], whose shape the function map's fingerprint
-//! covers. **Nothing in this file recurses**: a nested type's enclosing
-//! chain is followed by a loop bounded by [`MAX_CLR_NESTING_DEPTH`]. The
-//! signature decoder recurses once per nested type, and
-//! [`crate::limits::MAX_CLR_SIG_DEPTH`] bounds it.
+//! covers. So do the interop tables (`ImplMap`, `ModuleRef`, `ClassLayout`,
+//! `FieldLayout`, `Constant`; [`interop::read_interop`]), and
+//! [`attributes`] decodes a custom attribute's or a constant's value blob
+//! when a caller asks (task R9 slice T2). **Nothing in this file
+//! recurses**: a nested type's enclosing chain is followed by a loop
+//! bounded by [`MAX_CLR_NESTING_DEPTH`]. The signature decoder recurses
+//! once per nested type, and [`crate::limits::MAX_CLR_SIG_DEPTH`] bounds
+//! it; the value decoder recurses once per boxed value, and
+//! [`crate::limits::MAX_CLR_ATTR_DEPTH`] bounds it.
 //!
 //! # Refusals and ceilings
 //!
@@ -84,6 +89,8 @@ use crate::pe_clr::{ClrHeader, read_clr_header_typed};
 use crate::pe_file::FileView;
 use crate::pe_provenance::PeProvenanceError;
 
+pub mod attributes;
+pub mod interop;
 pub mod sig;
 
 /// `BSJB`, the metadata root's signature.
@@ -990,6 +997,37 @@ pub enum ClrMetadataError {
         /// The owner.
         owner: Token,
     },
+    /// All tables together declare more rows than the caller's budget
+    /// ([`interop::ClrReadLimits::with_total_rows`]), where that budget is
+    /// not [`MAX_CLR_TOTAL_ROWS`] (task R9 slice T2).
+    RowsBudget {
+        /// The declared rows.
+        rows: u64,
+        /// The caller's budget.
+        budget: u64,
+    },
+    /// Two rows of an interop table name one key, where ECMA-335 allows one
+    /// (II.22.8 `ClassLayout.Parent`, II.22.9 `Constant.Parent`, II.22.16
+    /// `FieldLayout.Field`, II.22.22 `ImplMap.MemberForwarded`): which one
+    /// the runtime reads is not this reader's to guess (task R9 slice T2).
+    InteropKeyDuplicate {
+        /// The table.
+        table: u8,
+        /// The key both rows name.
+        key: Token,
+    },
+    /// A `ClassLayout.ClassSize` or a `FieldLayout.Offset` above
+    /// `i32::MAX`: `System.Reflection.Metadata` refuses the value ("invalid
+    /// type size", "invalid field offset"), and the runtime reads both as
+    /// signed (task R9 slice T2).
+    LayoutValueOutOfRange {
+        /// The row.
+        row: Token,
+        /// `ClassSize` or `Offset`.
+        column: &'static str,
+        /// The value.
+        value: u32,
+    },
 }
 
 impl ClrMetadataError {
@@ -1004,6 +1042,7 @@ impl ClrMetadataError {
             | E::TotalRowsCeiling { .. }
             | E::NameTooLong { .. }
             | E::HeapBytesCeiling { .. }
+            | E::RowsBudget { .. }
             | E::NestingTooDeep { .. } => diagnostics::CLR_METADATA_CEILING,
             E::JtdStream | E::UnknownTable { .. } | E::IndirectionTable { .. } => {
                 diagnostics::CLR_METADATA_UNSUPPORTED
@@ -1032,6 +1071,8 @@ impl ClrMetadataError {
             | E::NestedClassOutOfRange { .. }
             | E::NestedClassDuplicate { .. }
             | E::CodedIndexRowOutOfRange { .. }
+            | E::InteropKeyDuplicate { .. }
+            | E::LayoutValueOutOfRange { .. }
             | E::GenericParamOwnerOutOfRange { .. } => diagnostics::CLR_METADATA_MALFORMED,
         }
     }
@@ -1253,6 +1294,19 @@ impl fmt::Display for ClrMetadataError {
             E::GenericParamOwnerOutOfRange { row, owner } => {
                 write!(f, "GenericParam row {row}'s owner {owner} is not a row")
             }
+            E::RowsBudget { rows, budget } => write!(
+                f,
+                "the tables declare {rows} rows in all, above the caller's budget of {budget} rows"
+            ),
+            E::InteropKeyDuplicate { table, key } => write!(
+                f,
+                "two {} (0x{table:02X}) rows name {key}, where ECMA-335 allows one; which one the runtime reads is not this reader's to guess",
+                table_name(*table)
+            ),
+            E::LayoutValueOutOfRange { row, column, value } => write!(
+                f,
+                "row {row}'s {column} is 0x{value:X}, above i32::MAX, which the runtime and System.Reflection.Metadata refuse"
+            ),
         }
     }
 }
@@ -1940,7 +1994,7 @@ const STREAM_JTD: &str = "#JTD";
 /// read ([`ManagedMethod::il_body`] is `None` throughout) and there is no
 /// entry point. [`read_managed_image`] is the whole read.
 pub fn read_clr_metadata(root: &[u8]) -> Result<ManagedImage> {
-    let (reader, header) = open_root(root)?;
+    let (reader, header) = open_root(root, MAX_CLR_TOTAL_ROWS)?;
     reader.read(header)
 }
 
@@ -1951,7 +2005,7 @@ pub fn read_clr_metadata(root: &[u8]) -> Result<ManagedImage> {
 /// the `TypeSpec` table's rows are walked, each blob charged to the same
 /// `MAX_CLR_HEAP_BYTES_COPIED` budget.
 pub fn read_clr_type_specs(root: &[u8]) -> Result<Vec<ManagedTypeSpec>> {
-    let (mut reader, _) = open_root(root)?;
+    let (mut reader, _) = open_root(root, MAX_CLR_TOTAL_ROWS)?;
     let rows = reader.tables.rows(table::TYPE_SPEC);
     let mut specs = Vec::with_capacity(rows as usize);
     for rid in 1..=rows {
@@ -1965,10 +2019,11 @@ pub fn read_clr_type_specs(root: &[u8]) -> Result<Vec<ManagedTypeSpec>> {
 
 /// The root, its streams and the sized table stream: everything a read of
 /// rows needs, every header-level refusal made. The one place the row
-/// counts are held to `MAX_CLR_TABLE_ROWS` and `MAX_CLR_TOTAL_ROWS` — the
-/// seam where a reader with its own row budget (the R9 prototype reader,
-/// slice T4) will pass it.
-fn open_root(root: &[u8]) -> Result<(Reader<'_>, ReadHeader)> {
+/// counts are held to `MAX_CLR_TABLE_ROWS` and to a total: `budget`, which
+/// is `MAX_CLR_TOTAL_ROWS` for every reader but the interop reader, whose
+/// caller may pass its own ([`interop::ClrReadLimits`]; the R9 prototype
+/// reader, slice T4, is to pass its `MAX_PROTOTYPE_DB_ROWS` there).
+fn open_root(root: &[u8], budget: u64) -> Result<(Reader<'_>, ReadHeader)> {
     let metadata_size = root.len();
     let truncated = |field| ClrMetadataError::RootTruncated {
         field,
@@ -2103,8 +2158,15 @@ fn open_root(root: &[u8]) -> Result<(Reader<'_>, ReadHeader)> {
         total += u64::from(count);
         rows[usize::from(number)] = count;
     }
-    if total > MAX_CLR_TOTAL_ROWS {
-        return Err(ClrMetadataError::TotalRowsCeiling { rows: total });
+    if total > budget {
+        return Err(if budget == MAX_CLR_TOTAL_ROWS {
+            ClrMetadataError::TotalRowsCeiling { rows: total }
+        } else {
+            ClrMetadataError::RowsBudget {
+                rows: total,
+                budget,
+            }
+        });
     }
     if heap_sizes & HEAP_EXTRA_DATA != 0 {
         at += 4;

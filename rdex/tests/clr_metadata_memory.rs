@@ -376,3 +376,117 @@ fn the_dearest_signature_under_the_byte_ceiling_holds_a_bounded_tree() {
         "the dearest signature measures {peak} bytes and DEAREST_SIGNATURE_BYTES says {DEAREST_SIGNATURE_BYTES}: re-take it, or say why a node grew"
     );
 }
+
+// ---------------------------------------------------------------------------
+// One custom attribute's value (task R9 slice T2)
+// ---------------------------------------------------------------------------
+
+use rdex::clr_metadata::Token;
+use rdex::clr_metadata::attributes::{AttrError, AttributeTypes, Blob, decode_attribute_value};
+use rdex::clr_metadata::sig::Primitive;
+use rdex::limits::MAX_CLR_ATTR_BLOB_BYTES;
+
+/// What the dearest value at `MAX_CLR_ATTR_BLOB_BYTES` holds at the
+/// decode's peak, measured 2026-09-27 on this host. The one place this
+/// number is written; `MAX_CLR_ATTR_BLOB_BYTES`'s doc quotes this test.
+const DEAREST_VALUE_BYTES: usize = 3_145_440;
+
+/// The cap: the measurement plus about a third, as for a row above.
+const VALUE_BYTES_CAP: usize = DEAREST_VALUE_BYTES + DEAREST_VALUE_BYTES / 3;
+
+/// No type of these blobs needs resolving.
+struct NoTypes;
+
+impl AttributeTypes for NoTypes {
+    fn names_a_row(&mut self, _: Token) -> bool {
+        false
+    }
+    fn is_system_type(&mut self, _: Token) -> bool {
+        false
+    }
+    fn enum_underlying(&mut self, _: Token) -> Option<Primitive> {
+        None
+    }
+    fn enum_underlying_by_name(&mut self, _: &str) -> Option<Primitive> {
+        None
+    }
+}
+
+/// A `.ctor(T[])` value of `count` elements, each `element` bytes, in a
+/// blob of `len` bytes (the prolog, the count, the elements, a zero named
+/// count, and zero padding after it).
+fn array_value(element: &[u8], len: usize) -> Vec<u8> {
+    let count = (len - 2 - 4 - 2) / element.len();
+    let mut blob = vec![1, 0];
+    blob.extend_from_slice(&(count as u32).to_le_bytes());
+    for _ in 0..count {
+        blob.extend_from_slice(element);
+    }
+    blob.extend_from_slice(&[0, 0]);
+    blob.resize(len, 0);
+    blob
+}
+
+/// The dearest value shapes a blob at the ceiling can hold, each measured:
+/// a `bool[]` (one byte an element), an `object[]` of boxed bools (two
+/// bytes an element, each a boxed argument on the heap), and an `object[]`
+/// of boxed `bool[]`s of one element (seven bytes, a box and an array
+/// each). The dearest per blob is held under the cap; a blob one byte past
+/// the ceiling is refused before anything is allocated.
+#[test]
+fn the_dearest_attribute_value_under_the_byte_ceiling_holds_a_bounded_tree() {
+    let _serial = serial();
+    let shapes: [(&str, Vec<u8>, Vec<u8>); 3] = [
+        ("bool[]", vec![0x20, 1, 1, 0x1D, 0x02], vec![1]),
+        (
+            "object[] of boxed bools",
+            vec![0x20, 1, 1, 0x1D, 0x1C],
+            vec![0x02, 1],
+        ),
+        (
+            "object[] of boxed bool[1]s",
+            vec![0x20, 1, 1, 0x1D, 0x1C],
+            vec![0x1D, 0x02, 1, 0, 0, 0, 1],
+        ),
+    ];
+    let mut dearest = (0usize, "");
+    let mut lines = Vec::new();
+    for (name, signature, element) in &shapes {
+        let blob = array_value(element, MAX_CLR_ATTR_BLOB_BYTES);
+        let (result, peak) =
+            peak_of(|| decode_attribute_value(signature, None, &blob, &mut NoTypes).map(drop));
+        result.unwrap_or_else(|error| panic!("{name}: {error}"));
+        lines.push(format!("{name} {peak}"));
+        if peak > dearest.0 {
+            dearest = (peak, name);
+        }
+    }
+    eprintln!(
+        "a {MAX_CLR_ATTR_BLOB_BYTES}-byte attribute value holds at the decode's peak: {}; the dearest, {}, {} bytes ({} a blob byte)",
+        lines.join(", "),
+        dearest.1,
+        dearest.0,
+        dearest.0 / MAX_CLR_ATTR_BLOB_BYTES
+    );
+    assert!(
+        dearest.0 <= VALUE_BYTES_CAP,
+        "{} bytes at the decode's peak, above the cap of {VALUE_BYTES_CAP}",
+        dearest.0
+    );
+    assert!(
+        dearest.0.abs_diff(DEAREST_VALUE_BYTES) * 10 <= DEAREST_VALUE_BYTES,
+        "the dearest value measures {} bytes and DEAREST_VALUE_BYTES says {DEAREST_VALUE_BYTES}: re-take it, or say why a node grew",
+        dearest.0
+    );
+    let past = array_value(&[1], MAX_CLR_ATTR_BLOB_BYTES + 1);
+    let (result, peak) =
+        peak_of(|| decode_attribute_value(&shapes[0].1, None, &past, &mut NoTypes).map(drop));
+    assert_eq!(
+        result,
+        Err(AttrError::BlobCeiling {
+            blob: Blob::Value,
+            len: MAX_CLR_ATTR_BLOB_BYTES + 1
+        })
+    );
+    assert_eq!(peak, 0, "the refusal allocated {peak} bytes");
+}

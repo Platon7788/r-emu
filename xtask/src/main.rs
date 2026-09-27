@@ -427,7 +427,9 @@ const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // `dotnet` runs, on the fixture and on every assembly the host ships under
     // Framework64 v4.0.30319, Microsoft.NETCore.App and
     // Microsoft.WindowsDesktop.App (and, since task R9 slice T1, every
-    // signature of those assemblies against SRM's `SignatureDecoder`). Unset,
+    // signature of those assemblies against SRM's `SignatureDecoder`; since
+    // slice T2, every interop row and every custom-attribute and constant
+    // value against SRM's own answers). Unset,
     // a host without `csc.exe` or `dotnet` would skip every comparison and the
     // gate would still be green.
     ("RDEX_REQUIRE_CLR_ORACLE", "1"),
@@ -452,7 +454,8 @@ const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // module, which returns a file only when its SHA-256 is the pinned one;
     // `rdex/tests/win32_metadata_store.rs` verifies the whole store, and since
     // slice T1 `clr_metadata_host_oracle.rs` decodes every signature of both
-    // winmd files against System.Reflection.Metadata. The files
+    // winmd files against System.Reflection.Metadata, and since slice T2
+    // every interop row and attribute value of them. The files
     // are under the Windows SDK licence and are placed by hand, so a clone
     // without them is the normal case off this host, and unset there every
     // metadata leg would skip and the gate would still be green. The

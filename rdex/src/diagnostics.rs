@@ -121,6 +121,9 @@
 //! | `PE0115` | `function-discovery-ceiling` | Degraded | a function-discovery ceiling was reached: a walked range longer than `MAX_FUNCTION_DECODE_BYTES` (decoded up to the cap), the image's `MAX_DISCOVERY_DECODE_BYTES_PER_IMAGE` spent (the walks after it not made), or `MAX_FUNCTION_CANDIDATES` candidates held (wave 6 task 11b) |
 //! | `PE0116` | `pdata-begin-in-filler` | Note | a primary `RUNTIME_FUNCTION` whose `BeginAddress` is inside the `int3` filler between functions: the run of `int3` there ends on a 16-byte boundary more aligned than `BeginAddress`, so it is alignment filler: the start is the first byte after it, the extent stays the one the table holds, and the entry is named with both addresses — or, when the entry is filler (`int3`, and any `nop`s) end to end, with the fact that it holds no instruction, and so belongs to no function here although the host's `RtlLookupFunctionEntry` still answers it; or a table naming a moved entry's own `BeginAddress`, joined to that function with any name it gives, and the name the function then has (wave 6 task PAD) |
 //! | `PE0120` | `import-descriptor-unnamed` | Degraded | an import descriptor with no lookup table (`OriginalFirstThunk == 0`) in an image read back out of memory: the loader overwrote its `FirstThunk`, the only table its names were in, so its slots are not listed; the entry names the library and the slot range `rebuild_imports_from_memory` resolves by address (`pe_imports::read_pe_imports_with_diagnostics`, and the function map and type recovery, which read imports through it; task R2 fix round 1) |
+//! | `PE0130` | `clr-value-malformed` | Refused | [`crate::clr_metadata::attributes::AttrError`] — one custom-attribute value blob (ECMA-335 II.23.3, read against its constructor's signature) or one `Constant` blob (II.22.9) is not what the grammar allows: no `0x0001` prolog, a constructor that is not a non-generic method returning `void`, a parameter or serialization type code no argument has, a type token that is nil or of no `TypeDef`/`TypeRef` table, an array of arrays, a string that is neither a length nor `0xFF`, a generic parameter the attribute type does not supply, a null-reference constant that is not four zero bytes, or the blob ends early; the decoder names the blob and the byte offset, and the refusal is that value's only (task R9 slice T2; allocated at merge) |
+//! | `PE0131` | `clr-value-ceiling` | Refused | [`crate::clr_metadata::attributes::AttrError`] — one value blob is longer than `MAX_CLR_ATTR_BLOB_BYTES` (refused before it is read), nests boxed values past `MAX_CLR_ATTR_DEPTH`, or its constructor declares more than `MAX_CLR_SIG_PARAMS` parameters or a signature longer than `MAX_CLR_SIG_BYTES`; that value's only (task R9 slice T2; allocated at merge) |
+//! | `PE0132` | `clr-value-type-unresolved` | Refused | [`crate::clr_metadata::attributes::AttrError::Unresolved`] — an attribute argument's type is not `System.Type`, and the caller's [`crate::clr_metadata::attributes::AttributeTypes`] did not resolve it to an enum (a `TypeRef` into a file the caller did not supply, a serialized name no enum has): the value's width is unknown, so the value is not read; that value's only (task R9 slice T2; allocated at merge) |
 //!
 //! The table is in code order and the registry is asserted to be in the
 //! same order, so each task's range is appended rather than interleaved:
@@ -686,6 +689,15 @@ pub const PDATA_BEGIN_IN_FILLER: &str = "PE0116";
 // Task R2 fix round 1, in the block PE0120..PE0129 it takes.
 /// `PE0120`.
 pub const IMPORT_DESCRIPTOR_UNNAMED: &str = "PE0120";
+// Task R9 slice T2 (custom-attribute and constant values), in a block of its
+// own: the .NET metadata block PE0100..PE0109 is spoken for. Allocated at
+// merge, renumbered then if taken.
+/// `PE0130`.
+pub const CLR_VALUE_MALFORMED: &str = "PE0130";
+/// `PE0131`.
+pub const CLR_VALUE_CEILING: &str = "PE0131";
+/// `PE0132`.
+pub const CLR_VALUE_TYPE_UNRESOLVED: &str = "PE0132";
 
 /// The `PE0xxx` table, in code order — the module doc's table as data, so a
 /// test can hold the two to each other and a consumer can list what a code
@@ -1125,6 +1137,22 @@ pub const REGISTRY: &[CodeEntry] = &[
         name: "import-descriptor-unnamed",
         severities: &[Severity::Degraded],
     },
+    // Task R9 slice T2 (PE0130..PE0132, allocated at merge).
+    CodeEntry {
+        code: CLR_VALUE_MALFORMED,
+        name: "clr-value-malformed",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: CLR_VALUE_CEILING,
+        name: "clr-value-ceiling",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: CLR_VALUE_TYPE_UNRESOLVED,
+        name: "clr-value-type-unresolved",
+        severities: &[Severity::Refused],
+    },
 ];
 
 /// The first code of the range reserved for wave 6 task 10.
@@ -1196,6 +1224,12 @@ mod tests {
             known_code("PE0108"),
             None,
             "task 12 issued PE0100..PE0105 and R9 slice T1 PE0106..PE0107, nothing past them"
+        );
+        assert_eq!(known_code("PE0132"), Some("PE0132"));
+        assert_eq!(
+            known_code("PE0133"),
+            None,
+            "R9 slice T2 issued PE0130..PE0132, nothing past them"
         );
         assert_eq!(known_code("PE2001"), None, "reserved, not yet issued");
     }

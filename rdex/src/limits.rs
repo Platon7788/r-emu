@@ -1259,6 +1259,54 @@ pub const MAX_CLR_SIG_PARAMS: u32 = 1024;
 ///
 /// Enforced by `clr_metadata/sig.rs` (every decode, before it reads).
 pub const MAX_CLR_SIG_BYTES: usize = 65_536;
+
+/// The longest custom-attribute or constant value blob the value decoder
+/// reads: 65,536 bytes (task R9 slice T2).
+///
+/// A value blob (ECMA-335 II.23.3, II.22.9) is bounded otherwise only by
+/// [`MAX_CLR_HEAP_BYTES_COPIED`]. Its tree is one node per argument, array
+/// element and named argument, and each consumes at least one blob byte (an
+/// array's count is held to the bytes left before anything is reserved, and
+/// an array's elements are values under its one element type, never a copy
+/// of the type per element), so this ceiling bounds the tree's nodes and
+/// memory, judged on the blob's length before a byte is read. A longer blob
+/// is refused naming this constant (`PE0131`), and nothing is allocated.
+/// SRM has no such bound. A `Constant` blob has no ceiling of its own: its
+/// value is at most its bytes (`clr_metadata::attributes::decode_constant`).
+/// **Measured** (2026-09-27, `tests/clr_metadata_host_oracle.rs`'s
+/// printout):
+/// * the longest custom-attribute value of the host's 481 shipped managed
+///   assemblies is 2,282 bytes (`System.Security.Cryptography.Xml.dll`);
+///   both pinned winmd files (156,509 attributes) reach 233; the interop
+///   fixture's 16,392-byte one is written to cross the four-byte string
+///   length;
+/// * the dearest value a blob at this ceiling can hold, an `object[]` of
+///   boxed booleans (two bytes an element, each a boxed argument), holds
+///   3.0 MiB at the decode's peak (`tests/clr_metadata_memory.rs`, which
+///   holds it under a cap), 47 bytes a blob byte.
+///
+/// **Why 64 KiB and not closer to 2,282 bytes:** the margin (28 times) is
+/// for real attributes that carry data (a byte array, a long schema string),
+/// and at 64 KiB one decode holds at most about 3 MiB.
+///
+/// Enforced by `clr_metadata/attributes.rs` (every decode, before it reads).
+pub const MAX_CLR_ATTR_BLOB_BYTES: usize = 65_536;
+
+/// The most boxed values (`object` arguments, II.23.3 `0x51`) one
+/// custom-attribute value may nest: 16 (task R9 slice T2).
+///
+/// A boxed value may be an `object[]` whose elements are boxed values, and
+/// so on: the file chooses the nesting, and the decoder recurses once per
+/// box, so this bounds its stack. A box at level 17 is refused naming this
+/// constant (`PE0131`); SRM has no such bound. **Measured** (2026-09-27,
+/// the same printout): the deepest boxing in any attribute of the shipped
+/// assemblies is 1 (`DataSvcUtil.exe`), of the winmd files 0, of the
+/// interop fixture 2 (an `object[]` holding a boxed array). A level holds
+/// two frames of the decoder, so 16 is far from the stack's reach and far
+/// above any compiler's output.
+///
+/// Enforced by `clr_metadata/attributes.rs` (every boxed value).
+pub const MAX_CLR_ATTR_DEPTH: usize = 16;
 // Wave 6 task 11b (function discovery II).
 
 /// The most `SCOPE_TABLE_AMD64` records the SEH reader reads for one image,
@@ -1502,6 +1550,9 @@ mod tests {
             "MAX_CLR_SIG_DEPTH",
             "MAX_CLR_SIG_PARAMS",
             "MAX_CLR_SIG_BYTES",
+            // Task R9 slice T2 (interop tables and attribute values).
+            "MAX_CLR_ATTR_BLOB_BYTES",
+            "MAX_CLR_ATTR_DEPTH",
             // Wave 6 task 11b (function discovery II).
             "MAX_SCOPE_RECORDS_PER_IMAGE",
             "MAX_DISCOVERY_DECODE_BYTES_PER_IMAGE",

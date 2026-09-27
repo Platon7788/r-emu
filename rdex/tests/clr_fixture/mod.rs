@@ -57,6 +57,40 @@ use std::sync::Mutex;
 use rdex::clr_metadata::{ManagedImage, Token, table};
 use sha2::{Digest, Sha256};
 
+// Every child this module starts — `csc` and the `srm_dump` helper — runs
+// under the shared runner: killed when it stops making progress, named
+// with its last lines, and nothing it starts outlives it (task R9 slice
+// T2; the wave's rule since GATEFLAKE A).
+#[path = "../child_run/mod.rs"]
+mod child_run;
+
+/// The stall window of a child here: no CPU and no output for this long.
+/// The slowest child, the helper over the host's 555 assemblies, prints
+/// nothing until it ends but is never idle.
+const CHILD_STALL: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Run `command` as `name` under [`child_run`]; its stdout and stderr, and
+/// whether it exited 0. A child that stalls or cannot start is a failure
+/// naming it.
+fn run_child(command: Command, name: &str) -> (bool, String, String) {
+    match child_run::run(
+        command,
+        name,
+        CHILD_STALL,
+        std::time::Duration::from_secs(60),
+    ) {
+        child_run::Outcome::Finished(done) => {
+            if let Some(text) = &done.pipes_left_open {
+                panic!("{name}: {text}");
+            }
+            (done.status.success(), done.stdout, done.stderr)
+        }
+        child_run::Outcome::TimedOut { report, .. }
+        | child_run::Outcome::WaitFailed { report, .. } => panic!("{name}: {report}"),
+        child_run::Outcome::NotStarted(why) => panic!("{name}: {why}"),
+    }
+}
+
 /// Generated types in [`Variant::Large`].
 pub const LARGE_FILLER: usize = 2_100;
 /// Generated types in [`Variant::Huge`].
@@ -545,16 +579,11 @@ fn compile(
             .collect::<Vec<_>>()
             .join(" ")
     );
-    let result = command
-        .output()
-        .unwrap_or_else(|error| panic!("running {}: {error}", csc.display()));
-    if !result.status.success() || !staging.join(output).is_file() {
+    let (success, stdout, stderr) = run_child(command, &format!("csc building `{label}`"));
+    if !success || !staging.join(output).is_file() {
         panic!(
-            "the managed fixture `{label}` did not build — a fixture defect, not a host capability, so a failure and not a skip. {} exited {} and said:\n{}{}\ncommand: {command_line}",
+            "the managed fixture `{label}` did not build — a fixture defect, not a host capability, so a failure and not a skip. {} failed and said:\n{stdout}{stderr}\ncommand: {command_line}",
             csc.display(),
-            result.status,
-            String::from_utf8_lossy(&result.stdout),
-            String::from_utf8_lossy(&result.stderr),
         );
     }
     std::fs::write(staging.join("command.txt"), &command_line)
@@ -635,6 +664,35 @@ pub fn build_signatures() -> Result<Built, Skip> {
         command,
     })
 }
+
+/// Build `src/interop.cs` (R9 slice T2): a library with every shape of the
+/// interop tables and of custom-attribute values the C# 5 compiler writes.
+pub fn build_interop() -> Result<Built, Skip> {
+    let csc = find_csc()?;
+    let source = std::fs::read_to_string(source_path("interop.cs"))
+        .unwrap_or_else(|error| panic!("reading interop.cs: {error}"));
+    let args = vec![
+        "/platform:anycpu".to_string(),
+        "-target:library".to_string(),
+        "-optimize-".to_string(),
+        "-debug-".to_string(),
+    ];
+    let key = hash_key(&[
+        source.as_bytes(),
+        args.join(" ").as_bytes(),
+        csc.to_string_lossy().as_bytes(),
+    ]);
+    let (exe, command) = compile(&key, "interop", "interop.cs", &source, "interop.dll", &args)?;
+    Ok(Built {
+        exe,
+        source,
+        command,
+    })
+}
+
+/// One `--attrblobs` case: a constructor signature, a value blob, and the
+/// generic attribute type's `TypeSpec` when there is one.
+pub type AttrBlobCase = (Vec<u8>, Vec<u8>, Option<Vec<u8>>);
 
 /// The `srm_dump` helper, built and ready to run.
 #[derive(Debug, Clone)]
@@ -729,6 +787,69 @@ impl Helper {
         out
     }
 
+    /// The shared framework's `System.Private.CoreLib.dll`, where the
+    /// runtime's own enums (`AttributeTargets`, `CallingConvention`, …) are
+    /// defined: in every resolution list of the `--interop` mode.
+    pub fn corelib(&self) -> PathBuf {
+        self.dotnet.framework.join("System.Private.CoreLib.dll")
+    }
+
+    /// The helper's `--interop` mode over `assemblies`, its enums resolved
+    /// from `resolution` (R9 slice T2): the path of its output.
+    pub fn dump_interop(&self, resolution: &[PathBuf], assemblies: &[PathBuf]) -> PathBuf {
+        let stem = self.stem("interop");
+        let out = self.dll.with_file_name(format!("{stem}.txt"));
+        let write_list = |suffix: &str, paths: &[PathBuf]| {
+            let list = self.dll.with_file_name(format!("{stem}.{suffix}"));
+            let mut text = String::new();
+            for path in paths {
+                text.push_str(&path.to_string_lossy());
+                text.push('\n');
+            }
+            std::fs::write(&list, text)
+                .unwrap_or_else(|error| panic!("writing {}: {error}", list.display()));
+            list
+        };
+        let resolution_list = write_list("resolution", resolution);
+        let assembly_list = write_list("list", assemblies);
+        let resolution_arg = std::ffi::OsString::from(format!("@{}", resolution_list.display()));
+        let assembly_arg = std::ffi::OsString::from(format!("@{}", assembly_list.display()));
+        self.run(&[
+            "--interop".as_ref(),
+            out.as_os_str(),
+            &resolution_arg,
+            &assembly_arg,
+        ]);
+        let _ = std::fs::remove_file(&resolution_list);
+        let _ = std::fs::remove_file(&assembly_list);
+        out
+    }
+
+    /// The helper's `--attrblobs` mode over `cases` (`(constructor
+    /// signature, value, generic attribute TypeSpec)`): the path of its
+    /// output and of the metadata image it built (R9 slice T2).
+    pub fn dump_attr_blobs(&self, cases: &[AttrBlobCase]) -> (PathBuf, PathBuf) {
+        let stem = self.stem("attrblobs");
+        let out = self.dll.with_file_name(format!("{stem}.txt"));
+        let input = self.dll.with_file_name(format!("{stem}.in"));
+        let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let mut text = String::new();
+        for (signature, value, spec) in cases {
+            text.push_str(&hex(signature));
+            text.push('\t');
+            text.push_str(&hex(value));
+            text.push('\t');
+            text.push_str(&spec.as_deref().map_or("-".to_string(), hex));
+            text.push('\n');
+        }
+        std::fs::write(&input, text)
+            .unwrap_or_else(|error| panic!("writing {}: {error}", input.display()));
+        self.run(&["--attrblobs".as_ref(), out.as_os_str(), input.as_os_str()]);
+        let _ = std::fs::remove_file(&input);
+        let image = self.dll.with_file_name(format!("{stem}.txt.md"));
+        (out, image)
+    }
+
     fn stem(&self, what: &str) -> String {
         format!(
             "{what}-{}-{:?}",
@@ -762,18 +883,10 @@ impl Helper {
     }
 
     fn run(&self, args: &[&std::ffi::OsStr]) {
-        let result = Command::new(&self.dotnet.host)
-            .arg(&self.dll)
-            .args(args)
-            .output()
-            .unwrap_or_else(|error| panic!("running {}: {error}", self.dotnet.host.display()));
-        assert!(
-            result.status.success(),
-            "the srm_dump helper exited {}: {}{}",
-            result.status,
-            String::from_utf8_lossy(&result.stdout),
-            String::from_utf8_lossy(&result.stderr)
-        );
+        let mut command = Command::new(&self.dotnet.host);
+        command.arg(&self.dll).args(args);
+        let (success, stdout, stderr) = run_child(command, "the srm_dump helper");
+        assert!(success, "the srm_dump helper failed: {stdout}{stderr}");
     }
 }
 

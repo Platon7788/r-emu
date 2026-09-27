@@ -2025,3 +2025,171 @@ fn the_signature_fixture_decodes_to_what_its_source_declares() {
         );
     }
 }
+
+// ===========================================================================
+// The interop tables (task R9 slice T2): refusals and departures on roots
+// built here; the host oracle holds the rows to SRM
+// ===========================================================================
+
+use rdex::clr_metadata::interop::{
+    ClrReadLimits, InteropDeparture, PInvokeCallConv, read_clr_interop,
+};
+
+/// A root holding only `rows` of `table`, each row's bytes given.
+fn interop_root(table_rows: &[(u8, Vec<Vec<u8>>)]) -> Vec<u8> {
+    let mut data = Vec::new();
+    let mut sorted: Vec<&(u8, Vec<Vec<u8>>)> = table_rows.iter().collect();
+    sorted.sort_by_key(|(t, _)| *t);
+    for (_, rows) in &sorted {
+        for row in rows {
+            data.extend_from_slice(row);
+        }
+    }
+    Synthetic {
+        rows: table_rows
+            .iter()
+            .map(|(t, r)| (*t, r.len() as u32))
+            .collect(),
+        heap_sizes: 0,
+        extra: None,
+        table_data: data,
+        strings: b"\0T\0\0".to_vec(),
+        blob: vec![0, 4, 7, 0, 0, 0],
+    }
+    .root()
+}
+
+/// A `ClassLayout` row: packing, class size, parent `TypeDef` row.
+fn class_layout(pack: u16, size: u32, parent: u16) -> Vec<u8> {
+    [
+        &pack.to_le_bytes()[..],
+        &size.to_le_bytes(),
+        &parent.to_le_bytes(),
+    ]
+    .concat()
+}
+
+#[test]
+fn an_interop_row_is_found_by_its_key_whatever_the_order_and_departures_are_named() {
+    // Two ClassLayout rows out of order (the second names TypeDef 1), one
+    // of them with a packing ECMA-335 does not allow; a Constant whose
+    // padding byte is set; an ImplMap row for MethodDef 1.
+    let root = interop_root(&[
+        (
+            table::CLASS_LAYOUT,
+            vec![class_layout(8, 16, 2), class_layout(3, 4, 1)],
+        ),
+        // Type 0x08 (I4), padding 0x01; parent Field row 1 (HasConstant tag
+        // 0); value at #Blob offset 1: four bytes, 7.
+        (
+            table::CONSTANT,
+            vec![vec![0x08, 0x01, 0x04, 0x00, 0x01, 0x00]],
+        ),
+        // Flags 0x0146 (SupportsLastError, Unicode, Winapi); MethodDef row 1
+        // (MemberForwarded tag 1); name "T"; ModuleRef row 1.
+        (
+            table::IMPL_MAP,
+            vec![vec![0x46, 0x01, 0x03, 0x00, 0x01, 0x00, 0x01, 0x00]],
+        ),
+    ]);
+    let tables = read_clr_interop(&root, &ClrReadLimits::new()).expect("reads");
+    let layout = tables
+        .layout_of(Token::new(table::TYPE_DEF, 1))
+        .expect("TypeDef 1's layout");
+    assert_eq!((layout.packing_size, layout.class_size), (3, 4));
+    assert_eq!(
+        tables
+            .layout_of(Token::new(table::TYPE_DEF, 2))
+            .map(|l| l.class_size),
+        Some(16)
+    );
+    assert!(tables.layout_of(Token::new(table::TYPE_DEF, 3)).is_none());
+    // In the order the reader meets them: a row's own departure as it is
+    // read, a table's order once its rows are.
+    assert_eq!(
+        tables.departures,
+        vec![
+            InteropDeparture::PackingSize {
+                row: Token::new(table::CLASS_LAYOUT, 2),
+                value: 3
+            },
+            InteropDeparture::NotSorted {
+                table: table::CLASS_LAYOUT
+            },
+            InteropDeparture::ConstantPadding {
+                row: Token::new(table::CONSTANT, 1),
+                byte: 1
+            },
+        ]
+    );
+    let constant = tables
+        .constant_of(Token::new(table::FIELD, 1))
+        .expect("Field 1's constant");
+    assert_eq!(
+        constant.decode().expect("an I4").value,
+        rdex::clr_metadata::attributes::ConstantValue::I4(7)
+    );
+    let import = tables
+        .import_of(Token::new(table::METHOD_DEF, 1))
+        .expect("MethodDef 1's import");
+    assert!(import.supports_last_error());
+    assert_eq!(import.calling_convention(), PInvokeCallConv::Winapi);
+    assert_eq!(import.import_name, "T");
+    assert_eq!(import.module, Token::new(table::MODULE_REF, 1));
+    // No ModuleRef rows: the token names nothing, and the lookup says so.
+    assert!(tables.module_ref(import.module).is_none());
+}
+
+#[test]
+fn an_interop_key_named_twice_or_a_value_past_i32_is_refused_by_name() {
+    let root = interop_root(&[(
+        table::CLASS_LAYOUT,
+        vec![class_layout(0, 4, 1), class_layout(0, 8, 1)],
+    )]);
+    let error = read_clr_interop(&root, &ClrReadLimits::new()).expect_err("a duplicate");
+    assert_eq!(
+        error,
+        ClrMetadataError::InteropKeyDuplicate {
+            table: table::CLASS_LAYOUT,
+            key: Token::new(table::TYPE_DEF, 1)
+        }
+    );
+    assert_eq!(error.code(), "PE0100");
+    let root = interop_root(&[(table::CLASS_LAYOUT, vec![class_layout(0, 0x8000_0000, 1)])]);
+    assert_eq!(
+        read_clr_interop(&root, &ClrReadLimits::new()).expect_err("a size past i32"),
+        ClrMetadataError::LayoutValueOutOfRange {
+            row: Token::new(table::CLASS_LAYOUT, 1),
+            column: "ClassSize",
+            value: 0x8000_0000
+        }
+    );
+    // A size of exactly i32::MAX is read: the interop fixture's `Huge`.
+    let root = interop_root(&[(table::CLASS_LAYOUT, vec![class_layout(0, 0x7FFF_FFFF, 1)])]);
+    assert!(read_clr_interop(&root, &ClrReadLimits::new()).is_ok());
+    let field_layout = |offset: u32| [&offset.to_le_bytes()[..], &1u16.to_le_bytes()].concat();
+    let root = interop_root(&[(table::FIELD_LAYOUT, vec![field_layout(0x8000_0000)])]);
+    assert_eq!(
+        read_clr_interop(&root, &ClrReadLimits::new()).expect_err("an offset past i32"),
+        ClrMetadataError::LayoutValueOutOfRange {
+            row: Token::new(table::FIELD_LAYOUT, 1),
+            column: "Offset",
+            value: 0x8000_0000
+        }
+    );
+}
+
+/// The caller's rows budget: the rows it names are read, one row more is
+/// refused naming the budget, and the default is the image readers'.
+#[test]
+fn the_interop_readers_rows_budget_is_the_callers_and_exact() {
+    let root = interop_root(&[(
+        table::CLASS_LAYOUT,
+        vec![class_layout(0, 4, 1), class_layout(0, 8, 2)],
+    )]);
+    assert!(read_clr_interop(&root, &ClrReadLimits::new().with_total_rows(2)).is_ok());
+    let error = read_clr_interop(&root, &ClrReadLimits::new().with_total_rows(1))
+        .expect_err("past the budget");
+    assert_eq!(error, ClrMetadataError::RowsBudget { rows: 2, budget: 1 });
+    assert_eq!(error.code(), "PE0101");
+}
