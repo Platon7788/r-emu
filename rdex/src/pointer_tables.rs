@@ -174,17 +174,23 @@
 //!
 //! The PE format has `RUNTIME_FUNCTION`s disjoint; the reader verifies only
 //! that `BeginAddress` ascends. An entry that begins inside an earlier one is
-//! named (`PE0068`) and its bytes are decoded once: a **nested** entry (it
-//! ends inside the earlier one too) as the function that contains it, whose
-//! code past the nested end stays its own; on a **partial** overlap the
-//! earlier entry is decoded only up to the later begin — the address from
-//! there on is the later entry's by `RtlLookupFunctionEntry`'s rule, and by
-//! [`crate::function_map::FunctionMap::function_containing`]'s. So each byte
-//! the entries cover is decoded once on every door (twice at most, for a
-//! nested entry with chained fragments), whatever the table; a range a caller
-//! passes that is no entry is the caller's and is held by the image budget
-//! above (task R13, VectRE R13: 1,064 sorted entries each to the end of a
-//! 0x30000-byte `.text` made a 245 KB file decode 143 MB).
+//! named (`PE0068`, saying which case applies) and its bytes are decoded
+//! once: a **nested** entry (it ends inside the earlier one too) in the unit
+//! of the function that contains it, whose code past the nested end stays
+//! its own, with the nested entry's chain folded into that unit; on a
+//! **partial** overlap the earlier entry is decoded only up to the later
+//! begin — the address from there on is the later entry's by
+//! `RtlLookupFunctionEntry`'s rule, and by
+//! [`crate::function_map::FunctionMap::function_containing`]'s. That clipped
+//! range is the extent a jump table of the earlier function carries
+//! ([`FunctionExtent::Pdata`]), while `function_map` keeps the table's extent
+//! for that function: the two differ there, and a point lookup agrees. One
+//! shape repeats: a nested entry chained to a primary **outside** the entry
+//! containing it is decoded again, with that chain, once per such entry —
+//! folding it would move that primary's own extent — and the image budget
+//! above is what holds those repeats, as it holds a range a caller passes
+//! that is no entry (task R13, VectRE R13: 1,064 sorted entries each to the
+//! end of a 0x30000-byte `.text` made a 245 KB file decode 143 MB).
 
 use std::borrow::Cow;
 use std::fmt;

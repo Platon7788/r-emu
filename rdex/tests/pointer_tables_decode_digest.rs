@@ -134,6 +134,13 @@ fn x86_ranges(image: &PeImage) -> Vec<PeRuntimeFunction> {
         .collect()
 }
 
+/// Which door a line of the digest took.
+enum Door {
+    File,
+    Uncapped,
+    Memory,
+}
+
 #[test]
 #[ignore = "cross-revision evidence, run by hand: see the module doc"]
 fn digest_of_the_pointer_tables_and_their_decode_work() {
@@ -165,22 +172,34 @@ fn digest_of_the_pointer_tables_and_their_decode_work() {
         // And the empty door without the absolute ceiling, for the ratio:
         // `msedge.dll` reaches `MAX_DECODE_BYTES_PER_IMAGE` (256 MiB) under
         // it, so its capped count says what the ceiling is, not what the
-        // image needs.
+        // image needs. Then the memory door (fix round 1, review M-3).
         let doors = doors
             .into_iter()
-            .map(|(door, functions)| (door, functions, false));
-        let doors = doors.chain([("no functions, no absolute ceiling", Vec::new(), true)]);
-        for (door, functions, uncapped) in doors {
+            .map(|(door, functions)| (door, functions, Door::File));
+        let doors = doors.chain([
+            (
+                "no functions, no absolute ceiling",
+                Vec::new(),
+                Door::Uncapped,
+            ),
+            ("memory, no functions", Vec::new(), Door::Memory),
+        ]);
+        for (door, functions, kind) in doors {
             let started = Instant::now();
-            let result = if uncapped {
-                rdex::pointer_tables::pointer_tables_with_budgets(
+            let result = match kind {
+                Door::Uncapped => rdex::pointer_tables::pointer_tables_with_budgets(
                     &image,
                     &functions,
                     u64::MAX,
                     rdex::limits::MAX_POINTER_TABLE_SLOTS_PER_IMAGE,
-                )
-            } else {
-                pointer_tables_with_diagnostics(&image, None, &functions)
+                ),
+                Door::File => pointer_tables_with_diagnostics(&image, None, &functions),
+                Door::Memory => rdex::pointer_tables::pointer_tables_from_memory_with_diagnostics(
+                    &image.as_memory(),
+                    image.base(),
+                    None,
+                    &functions,
+                ),
             };
             let elapsed = started.elapsed();
             let (tables, diagnostics) = match &result {

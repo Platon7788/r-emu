@@ -923,12 +923,16 @@ pub const MAX_DECODE_BYTES_PER_IMAGE: u64 = 256 << 20;
 /// sum rather than its code's size: VectRE's fuzz inputs are 245,768-byte
 /// images whose 1,064 sorted `.pdata` entries each run to the end of
 /// `.text`, 143 MB of ranges, below 256 MiB, 2.6–3.9 s a call. Overlapping
-/// entries are now decoded once (`PE0068`: a nested entry as the entry that
-/// contains it, a partial one with the earlier entry clipped to its begin),
-/// so the `.pdata` doors decode each byte of a code section once — twice at
-/// most, for a nested entry with chained fragments — and cannot
-/// exceed 2 × `SizeOfImage`; the ranges a caller passes are the caller's,
-/// may overlap, and are what this multiple bounds.
+/// entries are now decoded once (`PE0068`): a nested entry in the unit of the
+/// entry that contains it, its chain folded in (fix round 1), and on a
+/// partial overlap the earlier entry clipped to the later begin. One shape
+/// still repeats: a nested entry chained to a primary **outside** the entry
+/// that contains it is decoded again with that chain, once per such entry,
+/// because folding it would move that primary's own extent. So on an honest
+/// table the `.pdata` doors decode each byte of a code section once (at most
+/// 1 × `SizeOfImage`), and this multiple is what bounds both the repeats a
+/// hostile table can still ask for and the ranges a caller passes, which are
+/// the caller's and may overlap.
 ///
 /// `measured:` 2026-09-27 (task R13, `tests/pointer_tables_decode_digest.rs`,
 /// release, decoded bytes / `SizeOfImage`): `msedge.dll` 153.0.4234.48

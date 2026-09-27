@@ -1290,8 +1290,9 @@ fn every_overlapping_pdata_entry_is_named() {
 }
 
 /// R13, the budget: the `.pdata` doors cannot decode more than the code
-/// sections (twice, for nested entries with chained fragments) once overlaps
-/// are decoded once, so the image whose decode is
+/// sections once overlaps are decoded once (save the repeats of
+/// `nested_fragments_of_primaries_outside_are_held_by_the_budget_on_every_door`),
+/// so the image whose decode is
 /// legitimately larger than `MAX_DECODE_BYTES_PER_IMAGE_BYTE × SizeOfImage`
 /// is one whose **caller** asks for more: an x86 image (no `.pdata`: the
 /// caller's ranges are all its decoder has) and 64 overlapping ranges over
