@@ -833,6 +833,12 @@ fn a_hold_past_the_budget_is_not_read() {
 /// ranges; this is the same recipe (1,064 entries: 109 MB of ranges over a
 /// 221,184-byte image).
 fn overlapping_pdata(is_64: bool, entries: u32) -> Vec<u8> {
+    overlapping_pdata_ending(is_64, entries, |_| TEXT + 0x30000 - 0x100)
+}
+
+/// [`overlapping_pdata`] with entry `i` (which begins at `TEXT + i × 0xB0`)
+/// ending at `end(i)`.
+fn overlapping_pdata_ending(is_64: bool, entries: u32, end: impl Fn(u32) -> u32) -> Vec<u8> {
     const TEXT_SIZE: u32 = 0x30000;
     let block: [u8; 16] = [
         0x48, 0x83, 0xEC, 0x28, 0x8B, 0xC1, 0x48, 0x83, 0xC4, 0x28, 0xC3, 0xCC, 0xCC, 0xCC, 0xCC,
@@ -847,11 +853,11 @@ fn overlapping_pdata(is_64: bool, entries: u32) -> Vec<u8> {
     let rdata_rva = TEXT + TEXT_SIZE;
     let mut rdata = vec![0u8; 0x1000];
     rdata[0x800] = 1;
-    let end = TEXT + TEXT_SIZE - 0x100;
+
     let pdata: Vec<(u32, u32, u32)> = (0..entries)
-        .map(|i| (TEXT + i * 0xB0, end, rdata_rva + 0x800))
+        .map(|i| (TEXT + i * 0xB0, end(i), rdata_rva + 0x800))
         .collect();
-    assert!(pdata.last().is_none_or(|&(begin, _, _)| begin < end));
+    assert!(pdata.iter().all(|&(begin, end, _)| begin < end));
     let pdata_rva = rdata_rva + 0x1000;
     let pdata_len = (entries * 12 + 0xFFF) & !0xFFF;
     let fixture = if is_64 {
@@ -885,7 +891,8 @@ fn decoded_bytes(diagnostics: &rdex::diagnostics::Diagnostics) -> u64 {
         .unwrap_or_else(|| panic!("no count before the bytes decoded: {summary}"))
 }
 
-/// R13, the work: on the fuzz shape every door decodes each byte of `.text`
+/// R13, the work: on the fuzz shape (every later entry nested in the first)
+/// every door decodes each byte of `.text`
 /// at most once — not each entry's whole range, 109 MB for a 221 KB image —
 /// and names the overlaps, without the image budget's `PE0063`. Before the
 /// fix (red first, on the tree with only the counter, `114d978`): 109,387,968
@@ -983,34 +990,86 @@ fn overlapping_pdata_entries_decode_each_byte_once_on_every_door() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// R13, the names: every overlap is its own `PE0068`, naming the entry that
-/// was clipped, the next entry's begin and the bytes the two share.
+/// R13, the names: every overlap is its own `PE0068`, in both shapes.
+///
+/// * **Nested** (the fuzz shape: every entry ends where the first does) —
+///   each later entry is named as lying inside the first, whose function
+///   decodes its bytes once.
+/// * **Partial** (a staircase: each entry ends `0x50` bytes past the next
+///   one's begin) — each earlier entry is named as clipped to the next one's
+///   begin, with the bytes the two share.
+///
+/// Either way each byte is decoded once: `.text` whole on the empty door.
 #[test]
 fn every_overlapping_pdata_entry_is_named() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     const ENTRIES: u32 = 8;
-    let file = overlapping_pdata(true, ENTRIES);
-    let image = PeImage::load(&file).unwrap();
-    let (_, diagnostics) =
-        pointer_tables::pointer_tables_with_diagnostics(&image, None, &[]).unwrap();
-    let overlaps = diagnostics.by_code("PE0068");
-    assert_eq!(overlaps.len(), ENTRIES as usize - 1, "{diagnostics}");
-    let end = TEXT + 0x30000 - 0x100;
-    for i in 0..ENTRIES - 1 {
-        let begin = TEXT + i * 0xB0;
-        let next = begin + 0xB0;
-        let named = overlaps.iter().any(|d| {
-            d.subject == format!("RUNTIME_FUNCTION at RVA {begin:#x}")
-                && d.message.contains(&format!("RVA {begin:#x}..{end:#x}"))
-                && d.message.contains(&format!("begins at RVA {next:#x}"))
-                && d.message.contains(&format!("{} byte(s)", end - next))
-        });
-        assert!(named, "entry {i} at RVA {begin:#x}:\n{diagnostics}");
+    let begin = |i: u32| TEXT + i * 0xB0;
+    let common_end = TEXT + 0x30000 - 0x100;
+    let nested = PeImage::load(&overlapping_pdata(true, ENTRIES)).unwrap();
+    let staircase = PeImage::load(&overlapping_pdata_ending(true, ENTRIES, |i| {
+        begin(i) + 0x100
+    }))
+    .unwrap();
+    for (shape, image, named) in [
+        (
+            "nested",
+            &nested,
+            Box::new(|i: u32, d: &rdex::diagnostics::Refusal| {
+                // Entry i + 1 inside entry 0.
+                let inner = begin(i + 1);
+                d.subject == format!("RUNTIME_FUNCTION at RVA {inner:#x}")
+                    && d.message.contains(&format!(
+                        "the entry RVA {inner:#x}..{common_end:#x} lies inside the entry RVA {:#x}..{common_end:#x}",
+                        begin(0)
+                    ))
+                    && d.message
+                        .contains(&format!("its {} byte(s) are decoded once", common_end - inner))
+            }) as Box<dyn Fn(u32, &rdex::diagnostics::Refusal) -> bool>,
+        ),
+        (
+            "partial",
+            &staircase,
+            Box::new(|i: u32, d: &rdex::diagnostics::Refusal| {
+                // Entry i clipped at entry i + 1's begin.
+                let (outer, next) = (begin(i), begin(i + 1));
+                d.subject == format!("RUNTIME_FUNCTION at RVA {outer:#x}")
+                    && d.message.contains(&format!(
+                        "the entry RVA {outer:#x}..{:#x} runs past the entry RVA {next:#x}..{:#x}",
+                        outer + 0x100,
+                        next + 0x100
+                    ))
+                    && d.message
+                        .contains(&format!("decoded as RVA {outer:#x}..{next:#x}"))
+                    && d.message.contains("the 80 byte(s) the two share")
+            }),
+        ),
+    ] {
+        let (_, diagnostics) =
+            pointer_tables::pointer_tables_with_diagnostics(image, None, &[]).unwrap();
+        let overlaps = diagnostics.by_code("PE0068");
+        assert_eq!(
+            overlaps.len(),
+            ENTRIES as usize - 1,
+            "{shape}:\n{diagnostics}"
+        );
+        for i in 0..ENTRIES - 1 {
+            assert!(
+                overlaps.iter().any(|d| named(i, d)),
+                "{shape}: overlap {i} not named:\n{diagnostics}"
+            );
+        }
+        assert_eq!(
+            decoded_bytes(&diagnostics),
+            0x30000,
+            "{shape}:\n{diagnostics}"
+        );
     }
 }
 
 /// R13, the budget: the `.pdata` doors cannot decode more than the code
-/// sections once each clipped entry is its own, so the image whose decode is
+/// sections (twice, for nested entries with chained fragments) once overlaps
+/// are decoded once, so the image whose decode is
 /// legitimately larger than `MAX_DECODE_BYTES_PER_IMAGE_BYTE × SizeOfImage`
 /// is one whose **caller** asks for more: an x86 image (no `.pdata`: the
 /// caller's ranges are all its decoder has) and 64 overlapping ranges over

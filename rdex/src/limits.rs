@@ -923,9 +923,11 @@ pub const MAX_DECODE_BYTES_PER_IMAGE: u64 = 256 << 20;
 /// sum rather than its code's size: VectRE's fuzz inputs are 245,768-byte
 /// images whose 1,064 sorted `.pdata` entries each run to the end of
 /// `.text`, 143 MB of ranges, below 256 MiB, 2.6–3.9 s a call. Overlapping
-/// entries are now clipped to the next entry's begin (`PE0068`), so the
-/// `.pdata` doors decode each byte of a code section at most once and cannot
-/// exceed 1 × `SizeOfImage`; the ranges a caller passes are the caller's,
+/// entries are now decoded once (`PE0068`: a nested entry as the entry that
+/// contains it, a partial one with the earlier entry clipped to its begin),
+/// so the `.pdata` doors decode each byte of a code section once — twice at
+/// most, for a nested entry with chained fragments — and cannot
+/// exceed 2 × `SizeOfImage`; the ranges a caller passes are the caller's,
 /// may overlap, and are what this multiple bounds.
 ///
 /// `measured:` 2026-09-27 (task R13, `tests/pointer_tables_decode_digest.rs`,

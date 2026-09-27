@@ -1,8 +1,9 @@
 //! The pointer-table scan's output and decode work on the real images the
 //! latency suite uses — task R13's cross-revision evidence, kept runnable.
 //!
-//! Task R13 (VectRE R13) clipped an overlapping `.pdata` entry to the next
-//! entry's begin and tied the scan's decode budget to `SizeOfImage`. Neither
+//! Task R13 (VectRE R13) decodes overlapping `.pdata` entries once (a nested
+//! entry as its container, a partial one clipped at the next begin)
+//! and tied the scan's decode budget to `SizeOfImage`. Neither
 //! may change what an honest image yields. This prints, per image and door,
 //! an FNV-1a digest of the tables' whole `Debug` form and one of the
 //! diagnostics (the summary's decode clause cut out, since the clause itself

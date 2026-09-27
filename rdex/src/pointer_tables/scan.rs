@@ -143,85 +143,120 @@ fn entry_at(module: &Module<'_>, begin: u32) -> Option<usize> {
         .ok()
 }
 
-/// Each `.pdata` entry's `EndAddress` as the decoder takes it: the table's,
-/// or the next entry's `BeginAddress` when the entry runs past it (task
-/// R13, VectRE R13). Indexed like `module.functions`.
+/// How the decoder takes `.pdata` when its entries overlap (task R13,
+/// VectRE R13). Indexed like `module.functions`.
 ///
 /// The PE format has `RUNTIME_FUNCTION`s disjoint, and the reader verifies
-/// only that `BeginAddress` ascends. An entry that runs into the next one
-/// is **clipped** to the next one's begin, not skipped: every address from
-/// that begin is the next entry's by `RtlLookupFunctionEntry`'s rule — the
-/// greatest `BeginAddress` at or below the address — which is also how
-/// [`crate::function_map::FunctionMap::function_containing`] answers, so an
-/// address in the overlap belongs to one function here as it does there.
-/// Skipping the entry instead would drop the bytes before the next begin,
-/// which no other entry covers. The bytes the two share are decoded once, as
-/// the next entry's; before the clip each overlapping entry decoded them
-/// again (VectRE's fuzz inputs: 1,064 entries each to the end of `.text`,
-/// 143 MB decoded for a 245 KB file). Bytes of the clipped entry past the
-/// next entry's end (a nested entry) are covered by no entry once clipped,
-/// and are leaf code to [`uncovered_code`], as `RtlLookupFunctionEntry`
-/// finds no entry for them either.
+/// only that `BeginAddress` ascends. The table is walked once, keeping the
+/// last entry that is decoded as its own function; an entry that begins
+/// inside it is one of two shapes, and each is named (`PE0068`):
 ///
-/// Each clipped entry is named (`PE0068`), the sink keeping the first
-/// [`crate::limits::MAX_RTTI_DIAGNOSTICS_PER_CODE`] and counting the rest;
-/// the rest of the table is read as it is — one bad entry never refuses it.
-/// Asks `checkpoint` every [`cancel::PER_ITEM`] entries; `None` once it
+/// * **Nested** — it also ends inside it. Its bytes are the containing
+///   entry's, decoded once as that function's and **not again** as its own:
+///   the code after the nested entry's end stays the outer function's (review
+///   M-1 of task 6b), and a caller naming the nested entry gets the containing
+///   function. (A nested entry with chained fragments is still decoded as its
+///   own function, fragments and all: skipping it would leave the fragments,
+///   which no other unit decodes, undecoded — each such range at most twice.)
+///   VectRE's fuzz inputs are this shape: 1,064 entries each to the end of
+///   `.text`, 143 MB decoded for a 245 KB file before.
+/// * **Partial** — it ends past it. The earlier entry is **clipped** to this
+///   one's begin: every address from there is this entry's by
+///   `RtlLookupFunctionEntry`'s rule (the greatest `BeginAddress` at or below
+///   the address), which is also how
+///   [`crate::function_map::FunctionMap::function_containing`] answers. The
+///   bytes the two share are decoded once, as this entry's.
+///
+/// So the entries decoded as their own functions are disjoint, and each byte
+/// they cover is decoded once. The sink keeps the first
+/// [`crate::limits::MAX_RTTI_DIAGNOSTICS_PER_CODE`] findings and counts the
+/// rest; the rest of the table is read as it is — one bad entry never refuses
+/// it. Asks `checkpoint` every [`cancel::PER_ITEM`] entries; `None` once it
 /// says the call is cancelled.
-fn clipped_ends(
-    module: &Module<'_>,
-    sink: &mut Sink,
-    checkpoint: &Checkpoint<'_>,
-) -> Option<Vec<u32>> {
-    let table = &module.functions;
-    let mut ends = Vec::with_capacity(table.len());
-    let mut stride = checkpoint.stride(cancel::PER_ITEM);
-    for (index, entry) in table.iter().enumerate() {
-        if stride.tick() {
-            return None;
-        }
-        let Some(next) = table.get(index + 1) else {
-            ends.push(entry.end);
-            break;
+struct PdataLayout {
+    /// Each entry's `EndAddress` as decoded: the table's, or a later entry's
+    /// begin when that one overlaps it partially.
+    ends: Vec<u32>,
+    /// For a nested entry, the entry that contains it.
+    within: Vec<Option<u32>>,
+}
+
+impl PdataLayout {
+    fn of(module: &Module<'_>, sink: &mut Sink, checkpoint: &Checkpoint<'_>) -> Option<Self> {
+        let table = &module.functions;
+        let mut layout = PdataLayout {
+            ends: Vec::with_capacity(table.len()),
+            within: Vec::with_capacity(table.len()),
         };
-        if entry.end <= next.begin {
-            ends.push(entry.end);
-            continue;
-        }
-        ends.push(next.begin);
-        sink.push_with(
-            crate::diagnostics::Severity::Degraded,
-            diagnostics::PDATA_ENTRIES_OVERLAP,
-            "pdata overlap",
-            || {
-                let shared_end = entry.end.min(next.end.max(next.begin));
-                let nested = if entry.end > shared_end {
-                    format!(
-                        "; RVA {shared_end:#x}..{:#x}, past the next entry's end, is covered by no entry and is decoded as leaf code",
-                        entry.end
+        let mut kept: Option<usize> = None;
+        let mut stride = checkpoint.stride(cancel::PER_ITEM);
+        for (index, entry) in table.iter().enumerate() {
+            if stride.tick() {
+                return None;
+            }
+            layout.ends.push(entry.end);
+            layout.within.push(None);
+            let Some(outer) = kept else {
+                kept = Some(index);
+                continue;
+            };
+            let (outer_begin, reach) = (table[outer].begin, layout.ends[outer]);
+            if entry.begin >= reach {
+                kept = Some(index);
+                continue;
+            }
+            if entry.end <= reach {
+                layout.within[index] = Some(outer as u32);
+                sink.push_with(
+                    crate::diagnostics::Severity::Degraded,
+                    diagnostics::PDATA_ENTRIES_OVERLAP,
+                    "pdata overlap",
+                    || {
+                        (
+                            format!("RUNTIME_FUNCTION at RVA {:#x}", entry.begin),
+                            format!(
+                                "the entry RVA {:#x}..{:#x} lies inside the entry RVA {outer_begin:#x}..{reach:#x}: RUNTIME_FUNCTION entries do not overlap, so its {} byte(s) are decoded once, as that function's, and not again as its own",
+                                entry.begin,
+                                entry.end,
+                                entry.end.saturating_sub(entry.begin)
+                            ),
+                        )
+                    },
+                );
+                continue;
+            }
+            layout.ends[outer] = entry.begin;
+            kept = Some(index);
+            sink.push_with(
+                crate::diagnostics::Severity::Degraded,
+                diagnostics::PDATA_ENTRIES_OVERLAP,
+                "pdata overlap",
+                || {
+                    (
+                        format!("RUNTIME_FUNCTION at RVA {outer_begin:#x}"),
+                        format!(
+                            "the entry RVA {outer_begin:#x}..{reach:#x} runs past the entry RVA {:#x}..{:#x}, which begins inside it and ends past it: RUNTIME_FUNCTION entries do not overlap, and RtlLookupFunctionEntry answers the later entry for every address from its begin, so this entry is decoded as RVA {outer_begin:#x}..{:#x} and the {} byte(s) the two share (RVA {:#x}..{reach:#x}) are decoded once, as the later entry's",
+                            entry.begin,
+                            entry.end,
+                            entry.begin,
+                            reach - entry.begin,
+                            entry.begin,
+                        ),
                     )
-                } else {
-                    String::new()
-                };
-                (
-                    format!("RUNTIME_FUNCTION at RVA {:#x}", entry.begin),
-                    format!(
-                        "the entry RVA {:#x}..{:#x} runs past the next entry, which begins at RVA {:#x} (RVA {:#x}..{:#x}): RUNTIME_FUNCTION entries do not overlap, and RtlLookupFunctionEntry answers the next entry for every address from its begin, so this entry is decoded as RVA {:#x}..{:#x} and the {} byte(s) the two share (RVA {:#x}..{shared_end:#x}) are decoded once, as the next entry's, not again as this one's{nested}",
-                        entry.begin,
-                        entry.end,
-                        next.begin,
-                        next.begin,
-                        next.end,
-                        entry.begin,
-                        next.begin,
-                        shared_end - next.begin,
-                        next.begin,
-                    ),
-                )
-            },
-        );
+                },
+            );
+        }
+        Some(layout)
     }
-    Some(ends)
+
+    /// The entry decoded for entry `index`: its container when it is nested
+    /// and has no fragments of its own, else itself.
+    fn decoded_as(&self, chains: &Chains, index: usize) -> usize {
+        match self.within[index] {
+            Some(outer) if !chains.has_fragments(index) => outer as usize,
+            _ => index,
+        }
+    }
 }
 
 pub(crate) fn jump_tables_of_image_function(
@@ -244,11 +279,11 @@ pub(crate) fn jump_tables_of_image_function(
                 });
             }
             let chains = chain_map(&module, &memory, &mut sink, &Checkpoint::never());
-            let Some(ends) = clipped_ends(&module, &mut sink, &Checkpoint::never()) else {
+            let Some(layout) = PdataLayout::of(&module, &mut sink, &Checkpoint::never()) else {
                 return Err(PointerTablesError::Cancelled);
             };
             let primary = chains.primary_of.get(&index).copied().unwrap_or(index);
-            let ranges = chains.ranges_of(&module.functions, &ends, primary);
+            let ranges = chains.ranges_of(&module.functions, &layout.ends, primary);
             let unit = Unit::decode(&module, &ranges, &budget, &mut sink);
             analyse(
                 &module,
@@ -328,7 +363,7 @@ struct Chains {
 
 impl Chains {
     /// The ranges of `primary` and of every fragment chained to it, each
-    /// ended where [`clipped_ends`] ends it.
+    /// ended where [`PdataLayout`] ends it.
     fn ranges_of(
         &self,
         table: &[PeRuntimeFunction],
@@ -344,6 +379,14 @@ impl Chains {
             ranges.push((table[fragment].begin, ends[fragment]));
         }
         ranges
+    }
+
+    /// Whether any fragment is chained to `primary`.
+    fn has_fragments(&self, primary: usize) -> bool {
+        let from = self.fragments.partition_point(|&(of, _)| of < primary);
+        self.fragments
+            .get(from)
+            .is_some_and(|&(of, _)| of == primary)
     }
 }
 
@@ -547,7 +590,7 @@ impl Claims {
 
 /// The code no `RUNTIME_FUNCTION` covers, as maximal `(begin, end)` RVA
 /// ranges inside each code section. The covered set is built by sorting and
-/// merging the entries' ranges, each ended where [`clipped_ends`] ends it
+/// merging the entries' ranges, each ended where [`PdataLayout`] ends it
 /// (task R13), **linearly** — `.pdata` is verified ascending
 /// by `BeginAddress`, not free of overlaps, so its `EndAddress`es are not
 /// monotone on a hostile table and cannot be binary-searched (review M-1).
@@ -940,9 +983,10 @@ fn run(
         not_tables += c.not_tables;
         refused += c.refused;
     };
-    // `.pdata`'s entries as both doors decode them: an entry that runs into
-    // the next is clipped to its begin and named (task R13).
-    let Some(ends) = clipped_ends(module, &mut sink, checkpoint) else {
+    // `.pdata`'s entries as both doors decode them: an entry nested in another
+    // is decoded as it, one that runs past a later begin is clipped to it, and
+    // each is named (task R13).
+    let Some(layout) = PdataLayout::of(module, &mut sink, checkpoint) else {
         return Err(PointerTablesError::Cancelled);
     };
     if module.is_64 && functions.is_empty() {
@@ -984,10 +1028,13 @@ fn run(
             if let Some(e) = va_of(module, entry.end) {
                 boundaries.push((e, ExtentEvidence::PdataEnd));
             }
-            if chains.primary_of.contains_key(&index) {
+            // A fragment is decoded with its primary, and a nested entry with
+            // the entry that contains it (task R13).
+            if chains.primary_of.contains_key(&index) || layout.decoded_as(&chains, index) != index
+            {
                 continue;
             }
-            let ranges = chains.ranges_of(&module.functions, &ends, index);
+            let ranges = chains.ranges_of(&module.functions, &layout.ends, index);
             let unit = Unit::decode_under(module, &ranges, decode_budget, &mut sink, &mut stride);
             if checkpoint.was_cancelled() {
                 break;
@@ -1010,7 +1057,7 @@ fn run(
         // start is known.
         checkpoint.check()?;
         let mut leaves: Vec<Unit> = Vec::new();
-        let Some(gaps) = uncovered_code(module, &ends, checkpoint) else {
+        let Some(gaps) = uncovered_code(module, &layout.ends, checkpoint) else {
             return Err(PointerTablesError::Cancelled);
         };
         for gap in gaps {
@@ -1126,11 +1173,12 @@ fn run(
             }
             match entry_at(module, function.begin) {
                 Some(index) => {
+                    let index = layout.decoded_as(&chains, index);
                     let primary = chains.primary_of.get(&index).copied().unwrap_or(index);
                     if !seen.insert(primary) {
                         continue;
                     }
-                    let ranges = chains.ranges_of(&module.functions, &ends, primary);
+                    let ranges = chains.ranges_of(&module.functions, &layout.ends, primary);
                     let unit =
                         Unit::decode_under(module, &ranges, decode_budget, &mut sink, &mut stride);
                     if checkpoint.was_cancelled() {

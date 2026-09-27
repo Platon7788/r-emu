@@ -173,15 +173,18 @@
 //! # Overlapping `.pdata` entries
 //!
 //! The PE format has `RUNTIME_FUNCTION`s disjoint; the reader verifies only
-//! that `BeginAddress` ascends. An entry that runs past the next one's begin
-//! is decoded only up to that begin — the address from there on is the next
-//! entry's by `RtlLookupFunctionEntry`'s rule, and by
-//! [`crate::function_map::FunctionMap::function_containing`]'s — and named
-//! (`PE0068`), so each byte an entry covers is decoded at most once on every
-//! door, whatever the table; a range a caller passes that is no entry is the
-//! caller's and is held by the image budget above (task R13, VectRE R13:
-//! 1,064 sorted entries each to the end of a 0x30000-byte `.text` made a
-//! 245 KB file decode 143 MB).
+//! that `BeginAddress` ascends. An entry that begins inside an earlier one is
+//! named (`PE0068`) and its bytes are decoded once: a **nested** entry (it
+//! ends inside the earlier one too) as the function that contains it, whose
+//! code past the nested end stays its own; on a **partial** overlap the
+//! earlier entry is decoded only up to the later begin — the address from
+//! there on is the later entry's by `RtlLookupFunctionEntry`'s rule, and by
+//! [`crate::function_map::FunctionMap::function_containing`]'s. So each byte
+//! the entries cover is decoded once on every door (twice at most, for a
+//! nested entry with chained fragments), whatever the table; a range a caller
+//! passes that is no entry is the caller's and is held by the image budget
+//! above (task R13, VectRE R13: 1,064 sorted entries each to the end of a
+//! 0x30000-byte `.text` made a 245 KB file decode 143 MB).
 
 use std::borrow::Cow;
 use std::fmt;
@@ -852,7 +855,7 @@ pub fn pointer_tables(
 /// indirect jump not decoded (`PE0061`), every ceiling (`PE0062`,
 /// `PE0063`), the scan summary (`PE0064`), an exception directory absent or
 /// refused (`PE0065`), a chain refused (`PE0066`), a table running past its
-/// section (`PE0067`), an entry of `.pdata` running into the next (`PE0068`).
+/// section (`PE0067`), an entry of `.pdata` beginning inside another (`PE0068`).
 pub fn pointer_tables_with_diagnostics(
     image: &PeImage,
     types: Option<&TypeInfo>,
