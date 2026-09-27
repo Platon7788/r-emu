@@ -4960,14 +4960,19 @@ fn usage() {
          \x20           and its result is a number, not a pass/fail about the tree.\n\
          \x20           For exploring a change by hand, criterion is next door:\n\
          \x20             cargo bench -p remu64 --bench engine\n\
+         \x20 fuzz      run one of rdex's fuzz targets (rdex/fuzz/, cargo-fuzz on\n\
+         \x20           nightly) for a stated time, 4 workers unless --jobs says\n\
+         \x20           otherwise:\n\
+         \x20             cargo xtask fuzz clr_metadata --time 3600\n\
+         \x20             cargo xtask fuzz pointer_tables --time 3600 --jobs 2\n\
+         \x20           The corpus and the findings stay under target/fuzz/<target>/.\n\
+         \x20           A finding is committed under rdex/tests/fuzz_regressions/.\n\
+         \x20           Deliberately NOT part of `gate`: fuzzing is open-ended. The\n\
+         \x20           gate replays the committed findings (tests/fuzz_regressions.rs).\n\
          \n\
          The pre-push hook in .githooks/ runs `cargo xtask gate`. Enable it with:\n\
          \x20 git config core.hooksPath .githooks"
     );
-    eprintln!("\noff-line, besides:");
-    for line in FUZZ_USAGE {
-        eprintln!("{line}");
-    }
 }
 
 fn fail_with(banner: &str, detail: &str, code: u8) -> ExitCode {
@@ -5357,18 +5362,6 @@ fn run_fuzz(args: &[String]) -> ExitCode {
     }
     ExitCode::from(exit_code_byte(status.code().unwrap_or(1)))
 }
-
-/// The `fuzz` task's lines of [`usage`].
-const FUZZ_USAGE: &[&str] = &[
-    "  fuzz      run one of rdex's fuzz targets (rdex/fuzz/, cargo-fuzz on nightly)",
-    "            for a stated time, 4 workers unless --jobs says otherwise:",
-    "              cargo xtask fuzz clr_metadata --time 3600",
-    "              cargo xtask fuzz pointer_tables --time 3600 --jobs 2",
-    "            The corpus and the findings stay under target/fuzz/<target>/. A",
-    "            finding is committed under rdex/tests/fuzz_regressions/<target>/.",
-    "            Deliberately NOT part of `gate`: fuzzing is open-ended. The gate",
-    "            replays the committed findings (tests/fuzz_regressions.rs).",
-];
 
 fn run_coverage(forwarded: &[String]) -> ExitCode {
     let cargo = cargo_bin();
