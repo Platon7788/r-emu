@@ -176,21 +176,24 @@
 //! that `BeginAddress` ascends. An entry that begins inside an earlier one is
 //! named (`PE0068`, saying which case applies) and its bytes are decoded
 //! once: a **nested** entry (it ends inside the earlier one too) in the unit
-//! of the function that contains it, whose code past the nested end stays
-//! its own, with the nested entry's chain folded into that unit; on a
-//! **partial** overlap the earlier entry is decoded only up to the later
-//! begin — the address from there on is the later entry's by
-//! `RtlLookupFunctionEntry`'s rule, and by
+//! its "nested in, fragment of" path resolves to — the function that
+//! contains it, whose code past the nested end stays its own, or, where
+//! that path closes on itself, one member of the cycle — with the chains on
+//! the path folded into that unit; on a **partial** overlap the earlier
+//! entry is decoded only up to the later begin — the address from there on
+//! is the later entry's by `RtlLookupFunctionEntry`'s rule, and by
 //! [`crate::function_map::FunctionMap::function_containing`]'s. That clipped
 //! range is the extent a jump table of the earlier function carries
 //! ([`FunctionExtent::Pdata`]), while `function_map` keeps the table's extent
 //! for that function: the two differ there, and a point lookup agrees. One
-//! shape repeats: a nested entry chained to a primary **outside** the entry
-//! containing it is decoded again, with that chain, once per such entry —
-//! folding it would move that primary's own extent — and the image budget
-//! above is what holds those repeats, as it holds a range a caller passes
-//! that is no entry (task R13, VectRE R13: 1,064 sorted entries each to the
-//! end of a 0x30000-byte `.text` made a 245 KB file decode 143 MB).
+//! class repeats: a nested entry that is a **fragment** whose chain resolves
+//! to a unit other than its container's (its primary lies outside that
+//! entry, or is nested in another) is decoded again, with its chain, once per
+//! such entry — folding it would move its primary's own extent — and the
+//! image budget above is what holds those repeats, as it holds a range a
+//! caller passes that is no entry (task R13, VectRE R13: 1,064 sorted entries
+//! each to the end of a 0x30000-byte `.text` made a 245 KB file decode
+//! 143 MB).
 
 use std::borrow::Cow;
 use std::fmt;

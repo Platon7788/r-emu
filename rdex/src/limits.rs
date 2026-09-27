@@ -923,16 +923,18 @@ pub const MAX_DECODE_BYTES_PER_IMAGE: u64 = 256 << 20;
 /// sum rather than its code's size: VectRE's fuzz inputs are 245,768-byte
 /// images whose 1,064 sorted `.pdata` entries each run to the end of
 /// `.text`, 143 MB of ranges, below 256 MiB, 2.6–3.9 s a call. Overlapping
-/// entries are now decoded once (`PE0068`): a nested entry in the unit of the
-/// entry that contains it, its chain folded in (fix round 1), and on a
-/// partial overlap the earlier entry clipped to the later begin. One shape
-/// still repeats: a nested entry chained to a primary **outside** the entry
-/// that contains it is decoded again with that chain, once per such entry,
-/// because folding it would move that primary's own extent. So on an honest
-/// table the `.pdata` doors decode each byte of a code section once (at most
-/// 1 × `SizeOfImage`), and this multiple is what bounds both the repeats a
-/// hostile table can still ask for and the ranges a caller passes, which are
-/// the caller's and may overlap.
+/// entries are now decoded once (`PE0068`): a nested entry in the unit its
+/// "nested in, fragment of" path resolves to — a cycle to one member — with
+/// the chains on the path folded in (fix rounds 1 and 2), and on a partial
+/// overlap the earlier entry clipped to the later begin. One class still
+/// repeats: a nested entry that is a **fragment** whose chain resolves to a
+/// unit other than the unit of the entry containing it (its primary lies
+/// outside that entry, or is nested in another) is decoded again with its
+/// chain, once per such entry, because folding it would move its primary's
+/// own extent. So on an honest table the `.pdata` doors decode each byte of a
+/// code section once (at most 1 × `SizeOfImage`), and this multiple is what
+/// bounds both the repeats a hostile table can still ask for and the ranges a
+/// caller passes, which are the caller's and may overlap.
 ///
 /// `measured:` 2026-09-27 (task R13, `tests/pointer_tables_decode_digest.rs`,
 /// release, decoded bytes / `SizeOfImage`): `msedge.dll` 153.0.4234.48
