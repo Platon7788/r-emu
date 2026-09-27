@@ -24,8 +24,9 @@
 //!
 //! Every door R13 held to its bound — `pointer_tables_with_diagnostics`
 //! with no functions and with the `.pdata` functions, the same over the
-//! caller's ranges, `pointer_tables_from_memory_with_diagnostics` — and
-//! `jump_tables_in` on the first entries, then:
+//! caller's ranges when there are any, `pointer_tables_from_memory_with_diagnostics`
+//! when the input asks for it — and `jump_tables_in` on the first entries,
+//! then:
 //!
 //! * no panic;
 //! * **decoded bytes** (the `PE0064` summary's count) at most the image's
@@ -63,8 +64,10 @@ use super::thread_clock;
 
 /// Where `.text` goes.
 pub const TEXT: u32 = 0x1000;
-/// The most 16-byte units of `.text`: 64 KiB.
-pub const MAX_TEXT_UNITS: u32 = 4096;
+/// The most 16-byte units of `.text`: 16 KiB. R13's defects were shapes, not
+/// sizes, and a 64 KiB `.text` ran the target at 14 inputs a second (release,
+/// overflow checks and coverage on); 16 KiB runs it four times as fast.
+pub const MAX_TEXT_UNITS: u32 = 1024;
 /// The most entries a seed or a mutation can place (more is ignored): the
 /// input's length bounds them long before this does.
 pub const MAX_ENTRIES: usize = 8192;
@@ -131,6 +134,10 @@ pub struct PdataInput {
     /// Write the entries in the order given (the reader refuses a table
     /// whose begins do not ascend).
     pub unsorted: bool,
+    /// Run the memory door too (`pointer_tables_from_memory_with_diagnostics`,
+    /// the module read from a mapped image rather than parsed): another
+    /// whole scan, so on half the inputs rather than all.
+    pub memory_door: bool,
     pub guard_cf: Option<GuardCf>,
     /// Function ranges for the caller door: `(begin, len)` in `.text`.
     pub caller_ranges: Vec<(u16, u16)>,
@@ -264,6 +271,7 @@ impl<'a> Arbitrary<'a> for PdataInput {
             blocks,
             entries,
             unsorted: flags & 1 != 0,
+            memory_door: flags & 4 != 0,
             guard_cf,
             caller_ranges,
             cancel_at,
@@ -281,7 +289,11 @@ impl PdataInput {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(&self.text_units.to_le_bytes());
-        out.push(u8::from(self.unsorted) | if self.guard_cf.is_some() { 2 } else { 0 });
+        out.push(
+            u8::from(self.unsorted)
+                | if self.guard_cf.is_some() { 2 } else { 0 }
+                | if self.memory_door { 4 } else { 0 },
+        );
         out.extend_from_slice(&self.cancel_at.to_le_bytes());
         if let Some(g) = &self.guard_cf {
             out.extend_from_slice(&g.table_rva.to_le_bytes());
@@ -717,6 +729,10 @@ fn run(input: &PdataInput, built: &Built) -> Result<Checked, String> {
     ];
     let mut with_pdata: Option<Door> = None;
     for (index, (door, functions, bound)) in doors.into_iter().enumerate() {
+        // No caller ranges is the first door again.
+        if index == 2 && functions.is_empty() {
+            continue;
+        }
         let found = pointer_tables::pointer_tables_with_diagnostics(&image, None, functions);
         let decoded = hold_decode(door, &found, bound, budget, built.code_len)?;
         checked.decoded.push((door, decoded));
@@ -724,16 +740,18 @@ fn run(input: &PdataInput, built: &Built) -> Result<Checked, String> {
             with_pdata = Some(found);
         }
     }
-    let memory = image.as_memory();
-    let found = pointer_tables::pointer_tables_from_memory_with_diagnostics(
-        &memory,
-        image.base(),
-        None,
-        &[],
-    );
-    let door = "pointer_tables_from_memory_with_diagnostics (no functions)";
-    let decoded = hold_decode(door, &found, bound, budget, built.code_len)?;
-    checked.decoded.push((door, decoded));
+    if input.memory_door {
+        let memory = image.as_memory();
+        let found = pointer_tables::pointer_tables_from_memory_with_diagnostics(
+            &memory,
+            image.base(),
+            None,
+            &[],
+        );
+        let door = "pointer_tables_from_memory_with_diagnostics (no functions)";
+        let decoded = hold_decode(door, &found, bound, budget, built.code_len)?;
+        checked.decoded.push((door, decoded));
+    }
     for f in pdata.iter().take(2) {
         let _ = pointer_tables::jump_tables_in_with_diagnostics(&image, f);
     }
@@ -803,7 +821,7 @@ fn run(input: &PdataInput, built: &Built) -> Result<Checked, String> {
 // The seeds: R13's shapes, written as inputs
 // ---------------------------------------------------------------------------
 
-/// `.text` of 64 KiB, the most the input describes.
+/// `.text` of 16 KiB, the most the input describes.
 const SEED_TEXT_UNITS: u16 = (MAX_TEXT_UNITS - 1) as u16;
 const SEED_TEXT: u32 = 16 * MAX_TEXT_UNITS;
 
@@ -823,6 +841,7 @@ fn seed(blocks: Vec<Block>, entries: Vec<Entry>) -> PdataInput {
         blocks,
         entries,
         unsorted: false,
+        memory_door: true,
         guard_cf: None,
         caller_ranges: Vec::new(),
         cancel_at: 3,
@@ -850,18 +869,18 @@ pub fn seeds() -> Vec<(&'static str, PdataInput)> {
     let end = SEED_TEXT - 0x100;
     let mut out = Vec::new();
     // Every 16-byte function its own entry, a switch among them.
-    let honest: Vec<Entry> = (0..512u32)
+    let honest: Vec<Entry> = (0..128u32)
         .map(|i| span(i * 64, i * 64 + 48, Unwind::Own))
         .collect();
     out.push(("honest-table-with-switches", seed(switchy(), honest)));
     // R13: every entry from its begin to 0x100 short of the end of `.text`.
-    let nested: Vec<Entry> = (0..360u32)
+    let nested: Vec<Entry> = (0..90u32)
         .map(|i| span(i * 0xB0, end, Unwind::Own))
         .collect();
     out.push(("r13-nested-to-the-end", seed(vec![Block::Leaf], nested)));
     // (a) each nested entry followed by an indirect fragment naming it.
     let mut a = Vec::new();
-    for i in 0..180u32 {
+    for i in 0..45u32 {
         let index = a.len() as u16;
         a.push(span(i * 0xB0, end, Unwind::Own));
         a.push(span(
@@ -873,14 +892,14 @@ pub fn seeds() -> Vec<(&'static str, PdataInput)> {
     out.push(("r13a-nested-with-fragments", seed(vec![Block::Leaf], a)));
     // (b) each nested entry a fragment of a 16-byte primary after it.
     let mut b = vec![span(0, end, Unwind::Own)];
-    for i in 1..180u32 {
+    for i in 1..45u32 {
         let primary = b.len() as u16 + 1;
         b.push(span(i * 0xB0, end, Unwind::IndirectTo(primary)));
         b.push(span(i * 0xB0 + 0x10, i * 0xB0 + 0x20, Unwind::Own));
     }
     out.push(("r13b-nested-as-fragments", seed(vec![Block::Leaf], b)));
     // (c) the outer entry a fragment of the first nested one: a cycle.
-    let c: Vec<Entry> = (0..360u32)
+    let c: Vec<Entry> = (0..90u32)
         .map(|i| {
             span(
                 i * 0xB0,
@@ -899,12 +918,12 @@ pub fn seeds() -> Vec<(&'static str, PdataInput)> {
         ("r13e-fragments-of-one-primary", true),
         ("r13f-fragments-of-one-primary-outer-own", false),
     ] {
-        let mut e: Vec<Entry> = (0..360u32)
+        let mut e: Vec<Entry> = (0..90u32)
             .map(|i| {
                 let unwind = if i == 0 && !outer_too {
                     Unwind::Own
                 } else {
-                    Unwind::IndirectTo(360)
+                    Unwind::IndirectTo(90)
                 };
                 span(i * 0xB0, end, unwind)
             })
@@ -958,7 +977,7 @@ pub fn seeds() -> Vec<(&'static str, PdataInput)> {
         .collect();
     out.push(("chaininfo-loop", seed(switchy(), chained)));
     // A staircase: each entry ends 0x50 past the next one's begin.
-    let stairs: Vec<Entry> = (0..300u32)
+    let stairs: Vec<Entry> = (0..90u32)
         .map(|i| span(i * 0xB0, i * 0xB0 + 0x100, Unwind::Own))
         .collect();
     out.push(("partial-overlap-staircase", seed(switchy(), stairs)));
@@ -974,7 +993,7 @@ pub fn seeds() -> Vec<(&'static str, PdataInput)> {
     out.push(("unsorted-table", unsorted));
     // Caller ranges over the whole of `.text`, overlapping.
     let mut caller = seed(switchy(), Vec::new());
-    caller.caller_ranges = (0..64u16).map(|i| (i * 0x100, 0xF000)).collect();
+    caller.caller_ranges = (0..60u16).map(|i| (i * 0x100, 0x3000)).collect();
     out.push(("caller-ranges-overlapping", caller));
     // A Guard CF table of the four entries present, over a tiny image.
     let mut guard = seed(vec![Block::Leaf], vec![span(0, 16, Unwind::Own)]);
