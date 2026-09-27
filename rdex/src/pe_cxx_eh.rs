@@ -1114,7 +1114,10 @@ pub fn read_func_info3_typed(
     };
 
     // The unwind map: `maxState` entries of `{ toState, action }`.
-    let mut unwind_map = Vec::with_capacity(max_state as usize);
+    // Grown as the entries are read, not reserved from the count the file
+    // declares (task FUZZ: at the ceiling that was 1 MiB before the first
+    // entry was known to be there); likewise every list below.
+    let mut unwind_map = Vec::new();
     if max_state > 0 {
         let mut cursor = Cursor::new(
             memory,
@@ -1141,7 +1144,7 @@ pub fn read_func_info3_typed(
     // handler array, so the per-block ceiling is not the allocation bound
     // (fix round 1, H2).
     let mut handlers_read = 0u64;
-    let mut try_blocks = Vec::with_capacity(n_try_blocks as usize);
+    let mut try_blocks = Vec::new();
     if n_try_blocks > 0 {
         let mut cursor = Cursor::new(
             memory,
@@ -1173,7 +1176,7 @@ pub fn read_func_info3_typed(
                 MAX_CXX_EH_HANDLERS_TOTAL,
             )?;
             let handler_array_rva = pointer(&mut cursor, "pHandlerArray")?;
-            let mut handlers = Vec::with_capacity(n_catches as usize);
+            let mut handlers = Vec::new();
             if n_catches > 0 {
                 let mut handler_cursor = Cursor::new(
                     memory,
@@ -1206,7 +1209,7 @@ pub fn read_func_info3_typed(
 
     // The IP-to-state map (x64; "NYI (reserved)" on x86, read only when
     // both the count and the pointer are non-zero).
-    let mut ip_to_state = Vec::with_capacity(n_ip_entries as usize);
+    let mut ip_to_state = Vec::new();
     if n_ip_entries > 0 && (layout == Layout::X64Relative || ip_to_state_rva != 0) {
         let mut cursor = Cursor::new(
             memory,
@@ -1304,8 +1307,8 @@ pub fn read_func_info4_typed(
             u64::from(MAX_CXX_EH_STATES),
         )?;
         let start = cursor.address;
-        let mut entry_starts: Vec<u64> = Vec::with_capacity(count as usize);
-        let mut raw: Vec<(u64, u32, UnwindAction)> = Vec::with_capacity(count as usize);
+        let mut entry_starts: Vec<u64> = Vec::new();
+        let mut raw: Vec<(u64, u32, UnwindAction)> = Vec::new();
         for _ in 0..count {
             let entry_start = cursor.address;
             entry_starts.push(entry_start);
@@ -1540,7 +1543,7 @@ pub fn read_func_info4_typed(
             u64::from(count),
             u64::from(MAX_CXX_EH_SEGMENTS),
         )?;
-        let mut segments = Vec::with_capacity(count as usize);
+        let mut segments = Vec::new();
         for _ in 0..count {
             let start_rva = cursor.u32()?;
             let map_rva = cursor.u32()?;

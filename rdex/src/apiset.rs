@@ -507,8 +507,9 @@ impl ApiSetMap {
     /// ([`crate::peb::api_set_map_pointer`] reads it).
     ///
     /// The header is read first, its `Version` and `Size` checked, then the
-    /// `Size` bytes are read whole (at most [`MAX_APISET_MAP_SIZE`]) and
-    /// parsed as [`from_bytes`](Self::from_bytes) would.
+    /// `Size` bytes (at most [`MAX_APISET_MAP_SIZE`]) are read a page at a
+    /// time — held only as the memory gives them — and parsed as
+    /// [`from_bytes`](Self::from_bytes) would.
     pub fn from_memory(memory: &dyn MemoryTrait, map_va: u64) -> Result<ApiSetMap> {
         Self::from_memory_typed(memory, map_va).map_err(anyhow::Error::from)
     }
@@ -545,14 +546,30 @@ impl ApiSetMap {
                 direction: "below the header's",
             });
         }
-        let mut bytes = vec![0u8; size as usize];
-        memory
-            .read(map_va, &mut bytes)
-            .map_err(|error| ApiSetError::Unreadable {
-                at: map_va,
-                len: size,
-                reason: error.to_string(),
-            })?;
+        // Read a page at a time, the buffer growing as each page arrives: the
+        // `Size` is the map's claim, and reserving it whole before a byte was
+        // read held 16 MiB for a map of one page (task FUZZ, the structural
+        // guard's review). What is held is what the memory gave.
+        const PIECE: u32 = 0x1000;
+        let unreadable = |reason: String| ApiSetError::Unreadable {
+            at: map_va,
+            len: size,
+            reason,
+        };
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut done = 0u32;
+        while done < size {
+            let len = (size - done).min(PIECE);
+            let at = map_va
+                .checked_add(u64::from(done))
+                .ok_or_else(|| unreadable("the map runs past the address space".to_string()))?;
+            let start = bytes.len();
+            bytes.resize(start + len as usize, 0);
+            memory
+                .read(at, &mut bytes[start..])
+                .map_err(|error| unreadable(error.to_string()))?;
+            done += len;
+        }
         Self::from_bytes_typed(&bytes)
     }
 

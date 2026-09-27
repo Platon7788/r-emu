@@ -738,8 +738,26 @@ fn read_iat_slots(
         });
     }
     let at = checked_va(base, u64::from(iat_rva), "the import address table")?;
-    let mut bytes = vec![0u8; iat_size as usize];
-    read_exact(memory, at, &mut bytes, "the import address table")?;
+    // Read a page at a time, the buffer growing as each page arrives: the
+    // size is the directory's (or a scan's) claim inside a `SizeOfImage` the
+    // module declares, and reserving it whole before a slot was read held
+    // 8 MiB for a module whose memory held its headers only (task FUZZ, the
+    // structural guard's review).
+    const PIECE: u32 = 0x1000;
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut done = 0u32;
+    while done < iat_size {
+        let len = (iat_size - done).min(PIECE);
+        let start = bytes.len();
+        bytes.resize(start + len as usize, 0);
+        read_exact(
+            memory,
+            checked_va(at, u64::from(done), "the import address table")?,
+            &mut bytes[start..],
+            "the import address table",
+        )?;
+        done += len;
+    }
     let mut out = Vec::new();
     for (index, chunk) in bytes.chunks_exact(width.bytes()).enumerate() {
         let mut buf = [0u8; 8];
