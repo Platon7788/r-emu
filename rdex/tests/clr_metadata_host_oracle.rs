@@ -162,7 +162,7 @@ use std::io::BufRead;
 use std::path::{Path, PathBuf};
 
 use clr_fixture::Variant;
-use rdex::clr_metadata::{ManagedImage, Token, read_managed_image};
+use rdex::clr_metadata::{IlBodyError, ManagedImage, Token, read_managed_image};
 
 fn hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -210,7 +210,11 @@ fn srm_trimmed_strings_size(file: &[u8], image: &ManagedImage) -> Option<u32> {
     use object::pe::{ImageNtHeaders32, ImageNtHeaders64};
     use object::read::pe::PeFile;
     let header = rdex::read_clr_header(file).ok()??;
-    let stream = image.streams.iter().find(|s| s.name == "#Strings")?;
+    // No `#Strings` stream: SRM's heap is empty, size 0 (task FUZZ: a fuzz
+    // input that renamed the stream, which the oracle printed "unlocated").
+    let Some(stream) = image.streams.iter().find(|s| s.name == "#Strings") else {
+        return Some(0);
+    };
     let rva = header.metadata.0.checked_add(stream.offset)?;
     let data = match object::read::pe::optional_header_magic(file).ok()? {
         object::pe::IMAGE_NT_OPTIONAL_HDR64_MAGIC => PeFile::<ImageNtHeaders64>::parse(file)
@@ -321,17 +325,27 @@ fn rdex_lines(image: &ManagedImage, strings_heap: Option<u32>) -> Vec<String> {
             ));
         }
         for m in &ty.methods {
+            // An RVA past `i32::MAX` is one SRM's `GetRva` refuses (task
+            // FUZZ): rdex keeps it as written and refuses its body, which
+            // no section holds; printed as SRM answers it, with no body.
+            let rva = m.rva.unwrap_or(0);
+            let rva_refused = rva > i32::MAX as u32;
             lines.push(format!(
-                "method\t{}\t{}\t{:08X}\t{:04X}\t{:04X}\t{}\t{}",
+                "method\t{}\t{}\t{}\t{:04X}\t{:04X}\t{}\t{}",
                 tok(Some(m.token)),
                 tok(Some(ty.token)),
-                m.rva.unwrap_or(0),
+                if rva_refused {
+                    "refused".to_string()
+                } else {
+                    format!("{rva:08X}")
+                },
                 m.impl_flags,
                 m.flags,
                 esc(&m.name),
                 hex(&m.signature)
             ));
             match &m.il_body {
+                Some(Err(IlBodyError::HeaderNotInFile)) if rva_refused => {}
                 Some(Ok(b)) => lines.push(format!(
                     "body\t{}\t{},{},{},{},{},{}",
                     tok(Some(m.token)),

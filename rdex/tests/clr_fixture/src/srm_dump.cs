@@ -189,8 +189,22 @@ static class SrmDump
                 {
                     var m = md.GetMethodDefinition(mh);
                     int impl = (int)m.ImplAttributes;
-                    w.WriteLine("method\t" + Tok(mh) + "\t" + Tok(h) + "\t" + m.RelativeVirtualAddress.ToString("X8") + "\t" + impl.ToString("X4") + "\t" + ((int)m.Attributes).ToString("X4") + "\t" + Esc(md.GetString(m.Name)) + "\t" + Hex(md.GetBlobBytes(m.Signature)));
-                    if (m.RelativeVirtualAddress != 0 && (impl & 3) == 0)
+                    // An RVA past int.MaxValue: SRM's `GetRva` throws for that
+                    // method (task FUZZ), so its RVA is `refused` and it has no
+                    // body to ask for; the rest of the file is written.
+                    int rva = 0;
+                    string rvaText;
+                    try
+                    {
+                        rva = m.RelativeVirtualAddress;
+                        rvaText = rva.ToString("X8");
+                    }
+                    catch (BadImageFormatException)
+                    {
+                        rvaText = "refused";
+                    }
+                    w.WriteLine("method\t" + Tok(mh) + "\t" + Tok(h) + "\t" + rvaText + "\t" + impl.ToString("X4") + "\t" + ((int)m.Attributes).ToString("X4") + "\t" + Esc(md.GetString(m.Name)) + "\t" + Hex(md.GetBlobBytes(m.Signature)));
+                    if (rva != 0 && (impl & 3) == 0)
                     {
                         // Code size, max stack, local signature, init-locals,
                         // exception sections, and (where there are none) the
@@ -199,7 +213,7 @@ static class SrmDump
                         string body;
                         try
                         {
-                            var b = pe.GetMethodBody(m.RelativeVirtualAddress);
+                            var b = pe.GetMethodBody(rva);
                             bool sections = b.ExceptionRegions.Length > 0;
                             body = b.GetILBytes().Length + "," + b.MaxStack + "," + Tok(b.LocalSignature) + "," + (b.LocalVariablesInitialized ? 1 : 0) + "," + (sections ? 1 : 0) + "," + (sections ? "-" : b.Size.ToString());
                         }
@@ -523,17 +537,25 @@ static class SrmDump
         return (ns.Length > 0 ? ns + "." : "") + string.Join("+", parts);
     }
 
+    // A `TypeRef`'s full name by the oracle's rule, which rdex's
+    // `type_ref_full_name` follows: a resolution scope that is a nil `TypeRef`
+    // or one past the table names no type, so the name is not known (task
+    // FUZZ: this helper threw reading the row that is not there, and printed
+    // `refused` where the rule says `unresolved`).
     static string RefFullName(MetadataReader md, TypeReferenceHandle h)
     {
         var parts = new System.Collections.Generic.List<string>();
         var at = h;
+        int rows = md.GetTableRowCount(TableIndex.TypeRef);
         for (int depth = 0; depth <= 64; depth++)
         {
             var r = md.GetTypeReference(at);
             parts.Add(md.GetString(r.Name));
             if (r.ResolutionScope.Kind == HandleKind.TypeReference)
             {
-                at = (TypeReferenceHandle)r.ResolutionScope;
+                var scope = (TypeReferenceHandle)r.ResolutionScope;
+                if (scope.IsNil || MetadataTokens.GetRowNumber(scope) > rows) return null;
+                at = scope;
                 continue;
             }
             parts.Reverse();
