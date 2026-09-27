@@ -927,10 +927,22 @@ fn guard_cf_starts(
         return Some(Vec::new());
     }
     let step = 4 + u64::from(flags >> 28);
-    // Sized once from the declared count, which MAX_GUARD_CF_ENTRIES bounds
-    // (8 MB at most): a growth would copy what is held in one piece.
     let count = count.min(MAX_GUARD_CF_ENTRIES);
-    let mut out = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+    // Sized once, since a growth would copy what is held in one piece — but
+    // by the entries the table's section holds from the table on, not by the
+    // count the file declares: sized by the count, a table declaring
+    // MAX_GUARD_CF_ENTRIES in a 16 KiB image reserved 8 MB for the four
+    // entries it held (task FUZZ, the `pointer_tables` target's first
+    // finding). The section's bytes are the module's, already held; entries
+    // that run on into the next section are read too, and grow the list.
+    let held = module
+        .rva_of(table)
+        .and_then(|rva| Some((rva, module.section_of_rva(rva)?)))
+        .map_or(0, |(rva, section)| {
+            let bytes = u64::from(section.end_rva() - rva);
+            if bytes < 4 { 0 } else { (bytes - 4) / step + 1 }
+        });
+    let mut out = Vec::with_capacity(usize::try_from(count.min(held)).unwrap_or(0));
     for i in 0..count {
         if stride.tick() {
             return None;
