@@ -197,3 +197,134 @@ fn every_secondary_target_finding_and_seed_holds_to_its_oracle() {
         eprintln!("{target}: {regressions} regression(s) and {seeds} seed(s) replayed");
     }
 }
+
+/// The bytes of the stream `want` in a metadata root, by its header.
+fn stream_of<'a>(root: &'a [u8], want: &str) -> Option<&'a [u8]> {
+    let u32_at = |at: usize| Some(u32::from_le_bytes(root.get(at..at + 4)?.try_into().ok()?));
+    let version_len = u32_at(12)? as usize;
+    let mut at = 16 + version_len + 2;
+    let count = u16::from_le_bytes(root.get(at..at + 2)?.try_into().ok()?);
+    at += 2;
+    for _ in 0..count {
+        let (offset, size) = (u32_at(at)? as usize, u32_at(at + 4)? as usize);
+        let name_end = at + 8 + root.get(at + 8..)?.iter().position(|&b| b == 0)?;
+        if root.get(at + 8..name_end)? == want.as_bytes() {
+            return root.get(offset..offset.checked_add(size)?);
+        }
+        at = (name_end + 1).next_multiple_of(4);
+    }
+    None
+}
+
+/// What findings 2–6 of the `clr_metadata` target changed in rdex's answer,
+/// asserted on their committed inputs without the host (task FUZZ fix
+/// round 1, review M1): the in-loop oracle passes those inputs before and
+/// after each fix, and the batch leg against SRM needs the .NET helper, so
+/// without this a revert was seen only by the strict host run. Each pin
+/// reads the answer the fix gave and would be red on the answer before it.
+#[test]
+fn each_clr_metadata_finding_keeps_its_fix_without_the_host() {
+    use rdex::clr_metadata::attributes::AttrError;
+    use rdex::clr_metadata::interop::{ClrReadLimits, InteropDeparture, read_interop};
+    use rdex::clr_metadata::{ClrMetadataError, read_managed_image};
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fuzz_regressions/clr_metadata");
+    let root = |name: &str| {
+        let path = dir.join(format!("{name}.root"));
+        std::fs::read(&path).unwrap_or_else(|e| panic!("reading {}: {e}", path.display()))
+    };
+    let image = |root: &[u8]| read_managed_image(&fuzz_oracles::clr::wrap(root));
+    let interop = |root: &[u8]| {
+        read_interop(&fuzz_oracles::clr::wrap(root), &ClrReadLimits::new())
+            .expect("the interop read is not refused")
+            .expect("managed")
+    };
+
+    // Finding 2: `#Strings` offset 0 is read like any offset. The heap's
+    // first byte is `Z`, so a nil namespace is the bytes up to the first
+    // terminator, as SRM reads it, not "".
+    let r = root("strings-heap-first-byte-not-zero");
+    let strings = stream_of(&r, "#Strings").expect("a #Strings stream");
+    let at_zero: Vec<u8> = strings.iter().take_while(|&&b| b != 0).copied().collect();
+    let at_zero = String::from_utf8(at_zero).expect("ASCII");
+    assert_eq!(
+        at_zero, "Z<Module>",
+        "the committed input is the one the finding was"
+    );
+    let read = image(&r).expect("read").expect("managed");
+    let module = read
+        .types
+        .iter()
+        .find(|t| t.name == "<Module>")
+        .expect("<Module>");
+    assert_eq!(module.namespace, at_zero, "finding 2: the name at offset 0");
+
+    // Finding 3: an indirection table or ENCMap in `#~` is refused by name.
+    for (name, table) in [
+        ("indirection-table-listed-in-compressed-stream", 0x13u8),
+        ("enc-map-listed-in-compressed-stream", 0x1F),
+    ] {
+        assert_eq!(
+            image(&root(name)).map(|_| ()),
+            Err(ClrMetadataError::TableNotAllowedInCompressedStream { table }),
+            "finding 3: {name}"
+        );
+    }
+
+    // Finding 4: a blob with no compressed length, or at the heap's end, is
+    // the empty blob, and the image is read.
+    for name in [
+        "blob-length-no-compressed-integer",
+        "blob-offset-at-the-heap-end",
+    ] {
+        let read = image(&root(name));
+        assert!(
+            matches!(read, Ok(Some(_))),
+            "finding 4: {name} is read, not refused: {:?}",
+            read.map(|_| ())
+        );
+    }
+
+    // Finding 5: an ImplMap scope past the ModuleRef table is withheld.
+    let tables = interop(&root("implmap-scope-past-the-module-refs"));
+    let departure = tables
+        .departures
+        .iter()
+        .find(|d| matches!(d, InteropDeparture::ImportScopeOutOfRange { .. }))
+        .expect("finding 5: ImportScopeOutOfRange is recorded");
+    let InteropDeparture::ImportScopeOutOfRange { row, .. } = *departure else {
+        unreachable!()
+    };
+    let member = tables
+        .impl_maps
+        .iter()
+        .find(|m| m.token == row)
+        .expect("the row stays in its table")
+        .member;
+    assert_eq!(
+        tables.import_of(member),
+        rdex::clr_metadata::interop::InteropEntry::Withheld(departure),
+        "finding 5: its lookup is withheld"
+    );
+
+    // Finding 6: one Constant value past `#Blob`, or one ImplMap name past
+    // `#Strings`, costs its row, not the read.
+    let tables = interop(&root("constant-value-past-the-blob-heap"));
+    let unreadable = tables
+        .constants
+        .iter()
+        .find(|c| c.value_not_in_heap.is_some())
+        .expect("finding 6: the constant is read, marked");
+    assert!(
+        matches!(unreadable.decode(), Err(AttrError::ValueNotInHeap { .. })),
+        "finding 6: its decode refuses"
+    );
+    let tables = interop(&root("implmap-name-past-the-strings-heap"));
+    assert!(
+        tables
+            .departures
+            .iter()
+            .any(|d| matches!(d, InteropDeparture::ImportNameNotInHeap { .. })),
+        "finding 6: ImportNameNotInHeap is recorded and the read answers"
+    );
+}
