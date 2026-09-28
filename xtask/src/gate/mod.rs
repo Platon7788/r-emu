@@ -3,5 +3,6 @@
 //! [`preflight`], and which tree the result is about is in [`tree`].
 
 pub(crate) mod sha256;
+pub(crate) mod symbol_store;
 pub(crate) mod test_summary;
 pub(crate) mod tree;
