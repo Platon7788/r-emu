@@ -1,7 +1,7 @@
 //! What the gate refuses to run on: the host's facts, and the one decision
 //! over them.
 
-use crate::FACTS_CLONE_REFS;
+use crate::facts::FACTS_CLONE_REFS;
 use crate::gate::metadata_store::{WIN32_METADATA_SOURCE, metadata_facts, metadata_store_root};
 use crate::gate::symbol_store::{check_gate_pdbs, symbol_store_roots};
 use crate::util::{cargo_bin, workspace_root};

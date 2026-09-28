@@ -45,7 +45,7 @@
 //!
 //! # Workspace only
 //!
-//! This test reads `xtask/src/main.rs` (`include_str!`, at compile time) and
+//! This test reads `xtask/src/facts.rs` (`include_str!`, at compile time) and
 //! `remu64/src/memory.rs` (at run time), so it builds and runs in this
 //! workspace and not from a packaged rdex. Deliberately not gated behind a
 //! "workspace present" check: a gate is a skip, and a skipped check of the
@@ -61,7 +61,7 @@ const FACADE_RECORD: &str = include_str!("../facts.recorded");
 const SEMVER_BASELINE: &str = include_str!("../semver-baseline.rev");
 const VECTRE_IMPORTS: &str = include_str!("vectre_imports.recorded");
 const THIS_TEST: &str = include_str!("facts_test.rs");
-const XTASK_SOURCE: &str = include_str!("../../xtask/src/main.rs");
+const XTASK_SOURCE: &str = include_str!("../../xtask/src/facts.rs");
 
 /// The one external module the facade may take items from: remu64's two
 /// memory types. Any wider prefix could re-export a module.
@@ -907,7 +907,7 @@ fn an_existing_block_edited_in_place_is_the_api_steps_to_refuse_and_it_does() {
     ] {
         assert!(
             XTASK_SOURCE.contains(needle),
-            "xtask/src/main.rs no longer contains `{needle}`: the api step's guard against an edited facts.recorded block is gone, and nothing else sees that edit"
+            "xtask/src/facts.rs no longer contains `{needle}`: the api step's guard against an edited facts.recorded block is gone, and nothing else sees that edit"
         );
     }
 }
