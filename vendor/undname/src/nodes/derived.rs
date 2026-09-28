@@ -814,8 +814,11 @@ impl WriteableNode for IntrinsicFunctionIdentifierNode {
                 IntrinsicFunctionKind::VectorVbaseCopyCtorIter => {
                     "`vector vbase copy constructor iterator'"
                 }
+                // rdex (phase B): `?__I` is the managed vector copy constructor
+                // iterator (dbghelp; `?__H` is the vbase one). LLVM's table and
+                // the variant's name say `vbase`; the variant keeps its name.
                 IntrinsicFunctionKind::ManVectorVbaseCopyCtorIter => {
-                    "`managed vector vbase copy constructor iterator'"
+                    "`managed vector copy constructor iterator'"
                 }
                 IntrinsicFunctionKind::CoAwait => "operator co_await",
                 IntrinsicFunctionKind::Spaceship => "operator<=>",

@@ -79,3 +79,106 @@ fn an_array_type_descriptor_takes_the_array_marker() {
         Ok("int[]".to_string())
     );
 }
+
+/// Every function class letter, each checked against dbghelp (10.0.28000,
+/// 2026-09-28, 32-bit `__thiscall` shapes). No name in DEMANGLE-EVAL's corpus
+/// and no LLVM test has the far classes (`B`, `D`, `F`, `H`, `J`, `L`, `N`,
+/// `P`, `R`, `T`, `V`, `X`, `Z`): they are 16-bit, and neither prints `__far`,
+/// but each still names its access, `static`, `virtual` and thunk parts, and
+/// a class that loses one of those is a different function (phase B,
+/// mutation sweep and coverage).
+#[test]
+fn every_function_class_renders_as_dbghelp_does() {
+    let adjustor = "`adjustor{8}'(void)";
+    let cases: &[(&str, String)] = &[
+        ("?f@S@@AAEXXZ", "private: void __thiscall S::f(void)".into()),
+        ("?f@S@@BAEXXZ", "private: void __thiscall S::f(void)".into()),
+        (
+            "?f@S@@CAXXZ",
+            "private: static void __cdecl S::f(void)".into(),
+        ),
+        (
+            "?f@S@@DAXXZ",
+            "private: static void __cdecl S::f(void)".into(),
+        ),
+        (
+            "?f@S@@EAEXXZ",
+            "private: virtual void __thiscall S::f(void)".into(),
+        ),
+        (
+            "?f@S@@FAEXXZ",
+            "private: virtual void __thiscall S::f(void)".into(),
+        ),
+        (
+            "?f@S@@G7AEXXZ",
+            format!("[thunk]: private: virtual void __thiscall S::f{adjustor}"),
+        ),
+        (
+            "?f@S@@H7AEXXZ",
+            format!("[thunk]: private: virtual void __thiscall S::f{adjustor}"),
+        ),
+        (
+            "?f@S@@IAEXXZ",
+            "protected: void __thiscall S::f(void)".into(),
+        ),
+        (
+            "?f@S@@JAEXXZ",
+            "protected: void __thiscall S::f(void)".into(),
+        ),
+        (
+            "?f@S@@KAXXZ",
+            "protected: static void __cdecl S::f(void)".into(),
+        ),
+        (
+            "?f@S@@LAXXZ",
+            "protected: static void __cdecl S::f(void)".into(),
+        ),
+        (
+            "?f@S@@MAEXXZ",
+            "protected: virtual void __thiscall S::f(void)".into(),
+        ),
+        (
+            "?f@S@@NAEXXZ",
+            "protected: virtual void __thiscall S::f(void)".into(),
+        ),
+        (
+            "?f@S@@O7AEXXZ",
+            format!("[thunk]: protected: virtual void __thiscall S::f{adjustor}"),
+        ),
+        (
+            "?f@S@@P7AEXXZ",
+            format!("[thunk]: protected: virtual void __thiscall S::f{adjustor}"),
+        ),
+        ("?f@S@@QAEXXZ", "public: void __thiscall S::f(void)".into()),
+        ("?f@S@@RAEXXZ", "public: void __thiscall S::f(void)".into()),
+        (
+            "?f@S@@SAXXZ",
+            "public: static void __cdecl S::f(void)".into(),
+        ),
+        (
+            "?f@S@@TAXXZ",
+            "public: static void __cdecl S::f(void)".into(),
+        ),
+        (
+            "?f@S@@UAEXXZ",
+            "public: virtual void __thiscall S::f(void)".into(),
+        ),
+        (
+            "?f@S@@VAEXXZ",
+            "public: virtual void __thiscall S::f(void)".into(),
+        ),
+        (
+            "?f@S@@W7AEXXZ",
+            format!("[thunk]: public: virtual void __thiscall S::f{adjustor}"),
+        ),
+        (
+            "?f@S@@X7AEXXZ",
+            format!("[thunk]: public: virtual void __thiscall S::f{adjustor}"),
+        ),
+        ("?f@@YAXXZ", "void __cdecl f(void)".into()),
+        ("?f@@ZAXXZ", "void __cdecl f(void)".into()),
+    ];
+    for (name, expected) in cases {
+        assert_eq!(&demangle(name), expected, "{name}");
+    }
+}
