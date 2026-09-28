@@ -204,7 +204,7 @@ fn every_pe_image_finding_and_seed_holds_to_its_oracle() {
                 c.present_pages,
                 c.doors
                     .iter()
-                    .map(|(door, usage)| format!("{door} {} B", usage.peak))
+                    .map(|(door, d)| format!("{door} {} B {:?}", d.usage.peak, d.cpu))
                     .collect::<Vec<_>>()
                     .join(", ")
             )
@@ -224,7 +224,10 @@ fn every_pe_image_finding_and_seed_holds_to_its_oracle() {
 #[test]
 #[ignore = "writes rdex/tests/fuzz_seeds/pe_image and rdex/tests/fuzz_regressions/pe_image; run by hand after a change to the recipe"]
 fn bless_the_pe_image_inputs() {
-    use fuzz_oracles::pe_fixture::{Fixture, Section, TEXT_RVA};
+    use fuzz_oracles::pe_fixture::{
+        DIRECTORY_BASERELOC, Fixture, IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_READ,
+        RELOC_RVA, Section, TEXT_RVA,
+    };
     let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let write = |dir: &str, name: &str, bytes: &[u8]| {
         let dir = crate_dir.join(dir);
@@ -256,6 +259,69 @@ fn bless_the_pe_image_inputs() {
         "tests/fuzz_regressions/pe_image",
         "size-of-image-1gib-section-claims-the-image",
         &Fixture::x64().size_of_image(GIB).section(data).build(),
+    );
+    // Round 1: a relocation block whose SizeOfBlock reaches 64 MiB into the
+    // zero fill of its section — the walk read 32 M entries from it.
+    let mut block = Vec::new();
+    block.extend_from_slice(&0x1000u32.to_le_bytes());
+    block.extend_from_slice(&0x0400_0000u32.to_le_bytes());
+    block.extend_from_slice(&0xA000u16.to_le_bytes());
+    let mut reloc = Section::new(
+        ".reloc",
+        RELOC_RVA,
+        IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+        block,
+    );
+    reloc.virtual_size = 0x0400_0000;
+    write(
+        "tests/fuzz_regressions/pe_image",
+        "relocation-block-reaches-into-zero-fill",
+        &Fixture::x64()
+            .size_of_image(RELOC_RVA + 0x0400_0000)
+            .section(Section::text(vec![0xC3; 16]))
+            .section(reloc)
+            .directory(DIRECTORY_BASERELOC, RELOC_RVA, 0x0400_0000)
+            .build(),
+    );
+    // Round 1: a PE32 of 1 GiB whose code is one `ret` at its entry point —
+    // the x86 call walk kept a bit for every byte of SizeOfImage.
+    let mut pe32 = Fixture::x86()
+        .size_of_image(GIB)
+        .section(Section::text(vec![0xC3; 16]));
+    pe32.entry_point = TEXT_RVA;
+    write(
+        "tests/function_map_regressions",
+        "pe32-1gib-x86-walk",
+        &pe32.build(),
+    );
+}
+
+/// The x86 call walk's coverage over a PE32 that declares 1 GiB (task FUZZ-F1
+/// round 1): `FunctionMap::of` holds what the image holds, not a bit per
+/// byte of `SizeOfImage` (128 MiB before round 1). The bound is the image
+/// oracle's, `4 × the bytes the loader copies (in pages) + 8 MiB`.
+#[test]
+fn the_x86_call_walk_holds_what_the_image_holds() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    fuzz_oracles::alloc::assert_installed("function map");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/function_map_regressions/pe32-1gib-x86-walk.bin");
+    let file = std::fs::read(&path).unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
+    let image = rdex::pe_image::PeImage::load(&file).expect("the input loads");
+    assert!(!image.is_64_bit(), "the input is a PE32");
+    let (map, usage) =
+        fuzz_oracles::alloc::measure(|| rdex::function_map::FunctionMap::of(&image, None));
+    let bound = fuzz_oracles::image::bound(&file);
+    assert!(
+        !map.functions().is_empty(),
+        "the map finds the entry point: the walk ran"
+    );
+    assert!(
+        usage.peak as u64 <= bound,
+        "FunctionMap::of over a PE32 of {} bytes declaring SizeOfImage {:#x} held {} bytes at its peak, above the bound of {bound}",
+        file.len(),
+        image.size_of_image(),
+        usage.peak
     );
 }
 

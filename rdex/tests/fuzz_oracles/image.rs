@@ -34,6 +34,8 @@
 //! the third (`benches/image_memory.recorded`).
 
 use rdex::pe_image::PeImage;
+use remu64::Permission;
+use remu64::memory::{MemoryTrait, OwnedMemory};
 
 use super::alloc::{Usage, measure};
 
@@ -47,8 +49,8 @@ pub struct Checked {
     pub present_pages: u64,
     /// `SizeOfImage` as loaded, or 0 when the load refused.
     pub size_of_image: u64,
-    /// Each door's name and its usage.
-    pub doors: Vec<(&'static str, Usage)>,
+    /// Each door's name, its allocations and its CPU.
+    pub doors: Vec<(&'static str, Door)>,
 }
 
 /// The pages the loader's copy lands in: the headers and each section's raw
@@ -102,46 +104,144 @@ pub fn bound(file: &[u8]) -> u64 {
     4 * present_pages(file) + BASE
 }
 
-/// Every door over `file`, each measured and held to [`bound`]. A panic in
-/// a reader is the caller's to catch (the replay catches it; libFuzzer
+/// This thread's CPU time per byte the loader copies (in pages), and per
+/// input, that [`check`] allows over all its doors together (task FUZZ-F1
+/// round 1): measured in the replay's debug build over the committed seeds
+/// and findings, then ten times that. Before round 1 a door read every page
+/// the header declared — 1.1 s for `from_mapped_memory` and 4.5 s for type
+/// recovery from memory, in a release build, over a 1.5 KB file declaring
+/// 1 GiB — and its CPU followed `SizeOfImage`, which no allocation shows.
+pub const WORK: super::work::Linear = super::work::Linear {
+    per_unit: std::time::Duration::from_nanos(CPU_PER_BYTE_NS),
+    base: std::time::Duration::from_millis(CPU_BASE_MS),
+};
+
+/// See [`WORK`].
+const CPU_PER_BYTE_NS: u64 = 2_000;
+/// See [`WORK`].
+const CPU_BASE_MS: u64 = 250;
+
+/// What one door did: its allocations and this thread's CPU for it.
+#[derive(Debug, Clone, Copy)]
+pub struct Door {
+    pub usage: Usage,
+    pub cpu: std::time::Duration,
+}
+
+/// `f` measured: its answer, its allocations, this thread's CPU.
+fn door<T>(f: impl FnOnce() -> T) -> (T, Door) {
+    let ((out, usage), cpu) = super::work::timed(|| measure(f));
+    (out, Door { usage, cpu })
+}
+
+/// The image's present bytes as a dump holds them: an `OwnedMemory` that
+/// maps only the pages its runs touch, at its base — what a minidump's
+/// `MemoryListStream` carries for a module (task FUZZ-F1 round 1: the doors
+/// over memory are measured over one that does not hold the zero fill, not
+/// only over [`PeImage::as_memory`], which answers every byte). `None` for a
+/// base the engine's memory cannot map (not page-aligned, or an image that
+/// reaches the top of the address space).
+fn dump_of(image: &PeImage) -> Option<OwnedMemory> {
+    let base = image.base();
+    if !base.is_multiple_of(0x1000) {
+        return None;
+    }
+    base.checked_add(image.size_of_image().next_multiple_of(0x1000))?;
+    let mut pages: Vec<(u64, u64)> = Vec::new();
+    for (rva, bytes) in image.image().extents() {
+        let start = u64::from(rva) & !0xFFF;
+        let end = (u64::from(rva) + bytes.len() as u64).next_multiple_of(0x1000);
+        match pages.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => pages.push((start, end)),
+        }
+    }
+    let mut memory = OwnedMemory::new();
+    for (start, end) in pages {
+        memory
+            .map(base + start, (end - start) as usize, Permission::READ)
+            .ok()?;
+    }
+    for (rva, bytes) in image.image().extents() {
+        memory.write_code(base + u64::from(rva), bytes).ok()?;
+    }
+    Some(memory)
+}
+
+/// Every door over `file`, each measured: each held to [`bound`] in
+/// memory, all of them together to [`WORK`] in this thread's CPU. A panic
+/// in a reader is the caller's to catch (the replay catches it; libFuzzer
 /// names it).
 pub fn check(file: &[u8]) -> Result<Checked, String> {
     super::alloc::assert_installed("pe_image");
     let present = present_pages(file);
     let limit = bound(file);
-    let mut doors: Vec<(&'static str, Usage)> = Vec::new();
-    let (strict, usage) = measure(|| PeImage::load(file));
-    drop(strict);
-    doors.push(("PeImage::load", usage));
-    let (loaded, usage) = measure(|| PeImage::load_lenient(file));
-    doors.push(("PeImage::load_lenient", usage));
+    let mut doors: Vec<(&'static str, Door)> = Vec::new();
+    let (strict, measured) = door(|| PeImage::load(file));
+    doors.push(("PeImage::load", measured));
+    let (loaded, measured) = door(|| PeImage::load_lenient(file));
+    doors.push(("PeImage::load_lenient", measured));
     let mut size_of_image = 0;
     if let Ok((image, _)) = loaded {
         size_of_image = image.size_of_image();
         let memory = image.as_memory();
-        let (read_back, usage) = measure(|| PeImage::from_mapped_memory(&memory, image.base()));
-        drop(read_back);
-        doors.push(("PeImage::from_mapped_memory", usage));
-        let (types, usage) =
-            measure(|| rdex::rtti::recover_types_from_memory(&memory, image.base(), None));
-        drop(types);
-        doors.push(("rtti::recover_types_from_memory", usage));
-        let (types, usage) = measure(|| rdex::rtti::recover_types(&image, None));
-        drop(types);
-        doors.push(("rtti::recover_types", usage));
+        let base = image.base();
+        let (out, measured) = door(|| PeImage::from_mapped_memory(&memory, base));
+        drop(out);
+        doors.push(("PeImage::from_mapped_memory", measured));
+        let (out, measured) = door(|| rdex::rtti::recover_types_from_memory(&memory, base, None));
+        drop(out);
+        doors.push(("rtti::recover_types_from_memory", measured));
+        let (out, measured) = door(|| rdex::rtti::recover_types(&image, None));
+        drop(out);
+        doors.push(("rtti::recover_types", measured));
+        let (out, measured) = door(|| rdex::relocation_blocks(&image));
+        drop(out);
+        doors.push(("pe_relocations::relocation_blocks", measured));
+        if let Some(dump) = dump_of(&image) {
+            let (out, measured) = door(|| PeImage::from_mapped_memory(&dump, base));
+            drop(out);
+            doors.push(("PeImage::from_mapped_memory (dump)", measured));
+            let (out, measured) = door(|| rdex::rtti::recover_types_from_memory(&dump, base, None));
+            drop(out);
+            doors.push(("rtti::recover_types_from_memory (dump)", measured));
+        }
     }
+    if let Ok(image) = &strict
+        && let Some(moved) = image.base().checked_add(0x1_0000)
+    {
+        let (out, measured) = door(|| PeImage::load_at(file, moved));
+        drop(out);
+        doors.push(("PeImage::load_at (moved)", measured));
+    }
+    drop(strict);
     // Every door is measured and every excess named, not only the first.
-    let over: Vec<String> = doors
+    let mut over: Vec<String> = doors
         .iter()
-        .filter(|(_, usage)| usage.peak as u64 > limit)
-        .map(|(door, usage)| {
+        .filter(|(_, d)| d.usage.peak as u64 > limit)
+        .map(|(name, d)| {
             format!(
-                "{door}: a file of {} bytes whose loader copies {present} bytes in pages held {} bytes at its peak, above the bound of {limit} (4 per byte copied, in pages, and {BASE})",
+                "{name}: a file of {} bytes whose loader copies {present} bytes in pages held {} bytes at its peak, above the bound of {limit} (4 per byte copied, in pages, and {BASE})",
                 file.len(),
-                usage.peak
+                d.usage.peak
             )
         })
         .collect();
+    let cpu: std::time::Duration = doors.iter().map(|(_, d)| d.cpu).sum();
+    if let Err(finding) = super::work::hold(
+        "pe_image",
+        "bytes the loader copies, in pages",
+        cpu,
+        present,
+        WORK,
+    ) {
+        let slowest = doors
+            .iter()
+            .max_by_key(|(_, d)| d.cpu)
+            .map(|(name, d)| format!(" (the slowest door: {name}, {:?})", d.cpu))
+            .unwrap_or_default();
+        over.push(format!("{finding}{slowest}"));
+    }
     if over.is_empty() {
         Ok(Checked {
             present_pages: present,
