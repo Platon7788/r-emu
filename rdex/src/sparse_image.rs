@@ -515,6 +515,66 @@ impl SparseImage {
         self.extents = extents;
     }
 
+    /// Stop storing every whole `page` (aligned to `page`) inside `range`
+    /// that a run of its own buffer holds and that holds only zeros: it reads
+    /// the same as the zero fill it becomes. What `from_mapped_memory` kept
+    /// of its parsed span only so that the span stayed one run (task
+    /// FUZZ-F1 fix round 1, M9). One rebuild of the run list.
+    pub(crate) fn forget_zero_pages(&mut self, range: Range<usize>, page: usize) {
+        let end = range.end.min(self.len);
+        let start = range.start.next_multiple_of(page);
+        if start >= end {
+            return;
+        }
+        let first = self.first_ending_after(start);
+        let touched = self.extents[first..]
+            .iter()
+            .take_while(|e| e.start() < end)
+            .any(|e| matches!(e.bytes, Bytes::Owned(_)));
+        if !touched {
+            return;
+        }
+        let old = std::mem::take(&mut self.extents);
+        let mut extents = Vec::with_capacity(old.len());
+        for e in old {
+            let (from, to) = (e.start(), e.end());
+            let Bytes::Owned(bytes) = &e.bytes else {
+                extents.push(e);
+                continue;
+            };
+            if to <= start || from >= end {
+                extents.push(e);
+                continue;
+            }
+            // Keep every stretch of this run that is not a whole zero page
+            // of the range.
+            let mut kept_from = from;
+            let mut at = from.max(start).next_multiple_of(page);
+            while at + page <= to.min(end) {
+                let zero = bytes[at - from..at - from + page].iter().all(|&b| b == 0);
+                if zero {
+                    if at > kept_from {
+                        extents.push(Extent {
+                            rva: kept_from as u32,
+                            bytes: Bytes::Owned(bytes[kept_from - from..at - from].to_vec()),
+                        });
+                    }
+                    kept_from = at + page;
+                }
+                at += page;
+            }
+            if kept_from == from {
+                extents.push(e);
+            } else if kept_from < to {
+                extents.push(Extent {
+                    rva: kept_from as u32,
+                    bytes: Bytes::Owned(bytes[kept_from - from..].to_vec()),
+                });
+            }
+        }
+        self.extents = extents;
+    }
+
     /// Whether `range` lies inside one run with a buffer of its own — a
     /// write of it stores in place. A read of a range inside any one run
     /// borrows; a shared run is written only after [`cover`](Self::cover).

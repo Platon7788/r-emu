@@ -1483,15 +1483,8 @@ mod oracle {
                         let stop = (page + 0x1000).min(end);
                         let held =
                             |image: &PeImage| image.image().runs(page..stop).next().is_some();
-                        let mut want = vec![0u8; stop - page];
-                        let mut got = vec![0u8; stop - page];
-                        image
-                            .image()
-                            .get(page..stop)
-                            .map(|b| want.copy_from_slice(&b));
-                        back.image()
-                            .get(page..stop)
-                            .map(|b| got.copy_from_slice(&b));
+                        let want = image.image().get(page..stop).expect("inside the image");
+                        let got = back.image().get(page..stop).expect("inside the image");
                         let nonzero = want.iter().any(|&b| b != 0);
                         // Held versus zero: a page holding something is held
                         // in both; a page the load holds nothing of is held
@@ -1510,7 +1503,11 @@ mod oracle {
                             ));
                         }
                         if want != got {
-                            let at = want.iter().zip(&got).position(|(a, b)| a != b).unwrap_or(0);
+                            let at = want
+                                .iter()
+                                .zip(got.iter())
+                                .position(|(a, b)| a != b)
+                                .unwrap_or(0);
                             failures.push(format!(
                                 "{label} via {door}: `{}` differs at RVA {:#x}: {:#04x} read back, {:#04x} loaded",
                                 section.name,

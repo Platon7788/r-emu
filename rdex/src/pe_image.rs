@@ -1293,6 +1293,16 @@ impl PeImage {
             anyhow!("the module mapped at {base:#x} has no SectionAlignment field")
         })?;
         let table = optional + usize::from(size_of_optional);
+        // The parsed span was kept whole while `SizeOfOptionalHeader` was
+        // unknown; now that the section table's end is known, the pages of
+        // zeros past it are zero fill again (task FUZZ-F1 fix round 1, M9:
+        // a section within 64 KiB of the headers was read back as held
+        // zeros where `load` maps zero fill, and a chunked reader saw `Held`
+        // where it should see `Zero`).
+        let table_end = table
+            .saturating_add(40 * usize::from(headers.section_count))
+            .next_multiple_of(page);
+        file.forget_zero_pages(table_end..parsed_span.end.next_multiple_of(page), page);
         for index in 0..usize::from(headers.section_count) {
             let at = table + 40 * index;
             if at + 40 > size {
