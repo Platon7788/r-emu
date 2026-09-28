@@ -843,6 +843,15 @@ pub struct PeImage {
     /// under `TruncatedFilePolicy::MapWhatIsThere`. See
     /// [`PeImage::truncated_ranges`].
     truncated: Vec<(u32, u32)>,
+    /// `truncated`, ascending by RVA: what [`ByteSource`] searches (fix
+    /// round 2, I2 — a walk that looked every tail up in turn cost the
+    /// square of the section count, 62.8 s for 65,535).
+    truncated_sorted: Vec<(u32, u32)>,
+    /// `(rva, length)` of every range a module read back out of a memory
+    /// did not find there, ascending and disjoint (`PE0090`): what
+    /// [`ByteSource`] answers `Absent`, never `Zero` (fix round 2, I1).
+    /// Empty for an image loaded from a file.
+    absent: Vec<(u32, u32)>,
     /// One bit per [`CODE_PAGE`]-byte page of the image, set when an
     /// executable section covers the page. Built once at load, read by
     /// [`PeImage::is_code_rva`] — wave 6, audit decision D4.
@@ -870,29 +879,25 @@ pub const CODE_PAGE: u64 = 0x1000;
 /// fresh pages on the host `msedge.dll` was measured on.
 const COPY_CHUNK: usize = 1 << 20;
 
-/// The longest run of pages [`PeImage::from_mapped_memory`] grows before it
-/// starts another (task FUZZ-F1): a run grows by reallocation, and 8 MiB is
-/// the most one reallocation copies between two asks of a cancellable
-/// read's checkpoint — about 1.5 ms on the host `msedge.dll` was measured
-/// on. The loader joins touching runs again when it copies a section.
-const PAGE_RUN: usize = 8 << 20;
-
 /// What the loader reads a file from (task FUZZ-F1): a file's bytes
 /// (`&[u8]`), or the pages [`PeImage::from_mapped_memory`] read out of guest
 /// memory ([`PageFile`]), which hold only the pages that hold something.
-/// `object` parses the headers through [`ReadRef`]; the section copy reads
-/// [`file_runs`](Self::file_runs), so a stretch of absent pages is never
-/// copied as zeros.
+/// `object` parses the headers through [`ReadRef`]; the section copy takes
+/// [`pieces`](Self::pieces), so a stretch of absent pages is never copied
+/// as zeros, and bytes already held are shared rather than copied.
 trait LoadSource<'a>: ReadRef<'a> {
     /// The file's length in bytes.
     fn file_len(self) -> usize;
-    /// The bytes of `range` the file holds, as `(offset, bytes)` in order;
-    /// every other byte of it is zero.
-    fn file_runs(self, range: Range<usize>) -> Vec<(usize, &'a [u8])>;
+    /// The bytes of `range` the file holds, as `(offset, bytes)` in order
+    /// and disjoint — every other byte of it is zero — each a range of
+    /// bytes already held where it can be: of `shared`, the file copied
+    /// once, for a file; of the pages read, for a [`PageFile`] (fix round 2,
+    /// I3).
+    fn pieces(self, range: Range<usize>, shared: Option<&Arc<Vec<u8>>>) -> Vec<(usize, Bytes)>;
     /// The file's first `end` bytes, copied once into a buffer the image's
     /// runs share (task FUZZ-F1 fix round 1, addendum 3), a [`COPY_CHUNK`]
     /// at a time with `checkpoint` asked before each; shorter when
-    /// cancelled. `None` when the runs are copied one by one instead.
+    /// cancelled. `None` when the source's own bytes are shared already.
     fn share(self, end: usize, checkpoint: &Checkpoint<'_>) -> Option<Arc<Vec<u8>>>;
 }
 
@@ -900,13 +905,21 @@ impl<'a> LoadSource<'a> for &'a [u8] {
     fn file_len(self) -> usize {
         self.len()
     }
-    fn file_runs(self, range: Range<usize>) -> Vec<(usize, &'a [u8])> {
+    fn pieces(self, range: Range<usize>, shared: Option<&Arc<Vec<u8>>>) -> Vec<(usize, Bytes)> {
         let end = range.end.min(self.len());
         let start = range.start.min(end);
-        if start < end {
-            vec![(start, &self[start..end])]
-        } else {
-            Vec::new()
+        match shared {
+            // Clipped to what the copy holds: shorter only when cancelled.
+            Some(shared) => {
+                let end = end.min(shared.len());
+                if start < end {
+                    vec![(start, Bytes::shared(shared, start..end))]
+                } else {
+                    Vec::new()
+                }
+            }
+            None if start < end => vec![(start, Bytes::Owned(self[start..end].to_vec()))],
+            None => Vec::new(),
         }
     }
     fn share(self, end: usize, checkpoint: &Checkpoint<'_>) -> Option<Arc<Vec<u8>>> {
@@ -967,26 +980,22 @@ impl<'a> LoadSource<'a> for PageFile<'a> {
     fn file_len(self) -> usize {
         self.0.len()
     }
-    fn file_runs(self, range: Range<usize>) -> Vec<(usize, &'a [u8])> {
-        self.0.runs(range).collect()
+    /// The pages' own runs, shared: a page read once is held once, by the
+    /// pages and by the image loaded from them.
+    fn pieces(self, range: Range<usize>, _shared: Option<&Arc<Vec<u8>>>) -> Vec<(usize, Bytes)> {
+        self.0.share_range(range)
     }
-    /// Pages read out of memory sit at their own RVAs, and the loader
-    /// refuses sections that overlap before it copies any, so no two
-    /// sections map one page: each run is copied once as it is.
     fn share(self, _end: usize, _checkpoint: &Checkpoint<'_>) -> Option<Arc<Vec<u8>>> {
         None
     }
 }
 
 /// Place the bytes `file` holds of `range` in `pieces`, `range.start` at
-/// `rva`. With a `shared` copy of the file, each run is a range of it, and
-/// `checkpoint` is asked once (a range of a buffer costs nothing to make; the
-/// copy was cancellable as it was made), clipped to what the copy holds.
-/// Without one: one piece per stretch of touching runs, each allocated at
-/// its exact size — the bytes the file holds there — and filled a
-/// [`COPY_CHUNK`] at a time, asking `checkpoint` before each. Once
-/// cancelled the copy stops; what it copied is pushed, and the caller's
-/// answer is not the file's.
+/// `rva`, each a range of bytes already held ([`LoadSource::pieces`]):
+/// nothing is copied but the few bytes an owned run or a written word holds,
+/// so `checkpoint` is asked once (the copy of the file was cancellable as it
+/// was made). Once cancelled nothing is pushed, and the caller's answer is
+/// not the file's.
 fn copy_runs<'a, S: LoadSource<'a>>(
     file: S,
     range: Range<usize>,
@@ -995,42 +1004,11 @@ fn copy_runs<'a, S: LoadSource<'a>>(
     checkpoint: &Checkpoint<'_>,
     pieces: &mut Vec<(u32, Bytes)>,
 ) {
-    let runs = file.file_runs(range.clone());
-    if let Some(shared) = shared {
-        if checkpoint.poll() {
-            return;
-        }
-        for (offset, run) in runs {
-            let end = (offset + run.len()).min(shared.len());
-            if offset < end {
-                let at = rva + (offset - range.start) as u32;
-                pieces.push((at, Bytes::shared(shared, offset..end)));
-            }
-        }
+    if checkpoint.poll() {
         return;
     }
-    let mut index = 0;
-    while index < runs.len() {
-        let first = index;
-        let start = runs[index].0;
-        let mut end = start + runs[index].1.len();
-        index += 1;
-        while index < runs.len() && runs[index].0 == end {
-            end += runs[index].1.len();
-            index += 1;
-        }
-        let at = rva + (start - range.start) as u32;
-        let mut piece = Vec::with_capacity(end - start);
-        for (_, run) in &runs[first..index] {
-            for chunk in run.chunks(COPY_CHUNK) {
-                if checkpoint.poll() {
-                    pieces.push((at, Bytes::Owned(piece)));
-                    return;
-                }
-                piece.extend_from_slice(chunk);
-            }
-        }
-        pieces.push((at, Bytes::Owned(piece)));
+    for (offset, bytes) in file.pieces(range.clone(), shared) {
+        pieces.push((rva + (offset - range.start) as u32, bytes));
     }
 }
 
@@ -1193,7 +1171,11 @@ impl PeImage {
                 .saturating_add(0xFFFF)
                 .saturating_add(40 * usize::from(headers.section_count))
                 .min(size);
+        // The parsed span, one owned run; every other page that holds
+        // something, held once however many times the memory holds it (fix
+        // round 2, I3: `PageRuns`).
         let mut pages: Vec<(u32, Vec<u8>)> = Vec::new();
+        let mut shared = crate::sparse_image::PageRuns::default();
         let mut absent: Vec<(u32, u32)> = Vec::new();
         let page = CODE_PAGE as usize;
         let mut buffer = [0u8; CODE_PAGE as usize];
@@ -1204,7 +1186,7 @@ impl PeImage {
         while offset < size {
             if stride.tick() {
                 // Freeing a third of a gigabyte of pages is 11 ms (task R8).
-                checkpoint.bury(pages);
+                checkpoint.bury((pages, shared));
                 bail!(cancel::Cancelled);
             }
             let len = page.min(size - offset);
@@ -1262,25 +1244,25 @@ impl PeImage {
                 }
             } else {
                 let parsed = offset < parsed_span.end && offset + len > parsed_span.start;
-                if parsed || chunk.iter().any(|&b| b != 0) {
-                    // A run grows to `PAGE_RUN` and then a new one starts,
-                    // so no reallocation copies more than that between two
-                    // asks of the checkpoint — except over the parsed span,
-                    // which stays one run.
+                if parsed {
                     match pages.last_mut() {
-                        Some((start, bytes))
-                            if *start as usize + bytes.len() == offset
-                                && (bytes.len() < PAGE_RUN || parsed) =>
-                        {
+                        Some((start, bytes)) if *start as usize + bytes.len() == offset => {
                             bytes.extend_from_slice(chunk);
                         }
                         _ => pages.push((rva, chunk.to_vec())),
                     }
+                } else if chunk.iter().any(|&b| b != 0) {
+                    shared.push(rva, chunk);
                 }
             }
             offset += len;
         }
-        let mut file = SparseImage::from_pieces(size, pages);
+        let mut pieces: Vec<(u32, Bytes)> = pages
+            .into_iter()
+            .map(|(rva, bytes)| (rva, Bytes::Owned(bytes)))
+            .collect();
+        pieces.extend(shared.into_pieces());
+        let mut file = SparseImage::from_runs(size, pieces);
 
         // Every section's raw data is its own mapped range.
         let size_of_optional = optional
@@ -1369,11 +1351,12 @@ impl PeImage {
             anyhow!("the module mapped at {base:#x} could not be loaded from its pages: {error}")
         })?;
         image.source = ImageSource::Mapped;
+        image.absent = absent.clone();
         for (rva, len) in absent {
             image.diagnostics.push(Refusal::degraded(
                 format!("RVA {rva:#x}"),
                 format!(
-                    "RVA {rva:#x}..{:#x} of the module mapped at {base:#x} is not in the memory it was read from; it is zero in this image, and a table read there read zeros, not the module",
+                    "RVA {rva:#x}..{:#x} of the module mapped at {base:#x} is not in the memory it was read from; the image's ByteSource answers it Absent, and a reader of its SparseImage — a table read there — read zeros, not the module",
                     u64::from(rva) + u64::from(len)
                 ),
                 diagnostics::MAPPED_PAGE_ABSENT,
@@ -1683,13 +1666,18 @@ impl PeImage {
                             // (fix round 1, L6).
                             let tail_rva = rva + held as u32;
                             let tail_len = (declared - held) as u32;
-                            let mut entry = fault.to_degraded();
-                            entry.message = format!(
-                                "{}; the bytes the file holds were mapped and RVA {tail_rva:#x}..{:#x} is zero — a reader over that range reads zeros, not the file",
-                                entry.message,
-                                u64::from(tail_rva) + u64::from(tail_len)
-                            );
-                            diagnostics.push(entry);
+                            // One entry a section for the first few; the
+                            // rest are counted in one (fix round 2: a
+                            // kilobyte a section, 70 MB for 65,535).
+                            if truncated.len() < MAX_TRUNCATED_ENTRIES {
+                                let mut entry = fault.to_degraded();
+                                entry.message = format!(
+                                    "{}; the bytes the file holds were mapped and RVA {tail_rva:#x}..{:#x} is zero — a reader over that range reads zeros, not the file",
+                                    entry.message,
+                                    u64::from(tail_rva) + u64::from(tail_len)
+                                );
+                                diagnostics.push(entry);
+                            }
                             truncated.push((tail_rva, tail_len));
                         }
                     }
@@ -1719,6 +1707,16 @@ impl PeImage {
             });
         }
 
+        if truncated.len() > MAX_TRUNCATED_ENTRIES {
+            diagnostics.push(Refusal::degraded(
+                "the section table",
+                format!(
+                    "{} more sections declare raw data past the end of the file, mapped short as the ones before: PeImage::truncated_ranges lists every one",
+                    truncated.len() - MAX_TRUNCATED_ENTRIES
+                ),
+                diagnostics::FILE_TRUNCATED,
+            ));
+        }
         check_no_overlap(&sections, size_of_headers)?;
         let copied_end = copies.iter().map(|(range, _)| range.end).max().unwrap_or(0);
         let shared = file.share(copied_end, checkpoint);
@@ -1760,7 +1758,13 @@ impl PeImage {
             load_notes,
             diagnostics,
             relocation_blocks_walked: 0,
+            truncated_sorted: {
+                let mut sorted = truncated.clone();
+                sorted.sort_unstable();
+                sorted
+            },
             truncated,
+            absent: Vec::new(),
             code_pages: Vec::new(),
             source: ImageSource::File,
             spans: Vec::new(),
@@ -2024,8 +2028,13 @@ impl PeImage {
         // present in one pass before the walk writes any (task FUZZ-F1). The
         // widest site is eight bytes; a site past the image is left to the
         // walk, which refuses it by name.
+        //
+        // Every site's words become patches first, in one pass (fix round 2,
+        // C1): a site in a shared run or in zero fill is stored as the word
+        // it is, twelve bytes, and no run is cut; a site a run of its own
+        // buffer holds is written in place.
         let len = self.image.len();
-        let in_zero_fill: Vec<(usize, usize)> = blocks
+        let words: Vec<u32> = blocks
             .iter()
             .flat_map(|block| {
                 block.entries.iter().filter_map(move |&(typ, offset)| {
@@ -2035,8 +2044,13 @@ impl PeImage {
                 })
             })
             .filter(|&(start, end)| end <= len && !self.image.holds(start..end))
+            .flat_map(|(start, end)| {
+                let (first, last) = (start & !7, (end - 1) & !7);
+                [Some(first as u32), (last != first).then_some(last as u32)]
+            })
+            .flatten()
             .collect();
-        self.image.cover(in_zero_fill);
+        self.image.patch_words(words);
         let (sites, notes) =
             pe_relocations::apply_relocations_walk(&mut self.image, &blocks, delta).map_err(
                 |error| PeLoadError::MalformedRelocations {
@@ -2606,7 +2620,7 @@ impl PeImage {
 
 // The most TLS callbacks `PeImage::tls_directory` will walk before calling
 // the array malformed — see the ceilings registry.
-use crate::limits::MAX_TLS_CALLBACKS;
+use crate::limits::{MAX_TLS_CALLBACKS, MAX_TRUNCATED_ENTRIES};
 
 /// An image's TLS directory, read at the image's own pointer width.
 ///
@@ -3330,23 +3344,44 @@ impl crate::byte_source::ByteSource for PeImage {
         };
         let _ = start;
         let max = max.min(u64::from(end) - at);
-        match self.image.piece(at, max) {
+        match self.image.chunk(at, max) {
             Chunk::Zero(n) => {
                 // Zero fill, unless it is raw data the file was too short
-                // to hold: that is truncated, to its end.
-                for &(tail, tail_len) in &self.truncated {
-                    let (from, to) = (u64::from(tail), u64::from(tail) + u64::from(tail_len));
-                    if from <= at && at < to {
-                        return Chunk::Truncated((to - at).min(n));
-                    }
-                    if at < from && from < at + n {
-                        return Chunk::Zero(from - at);
+                // to hold (truncated), or a range the memory an image was
+                // read back from did not hold (absent) — each to its end,
+                // found by one search.
+                let mut n = n;
+                for (ranges, inside) in [
+                    (
+                        &self.truncated_sorted,
+                        Chunk::Truncated as fn(u64) -> Chunk<'static>,
+                    ),
+                    (&self.absent, Chunk::Absent),
+                ] {
+                    let index = ranges
+                        .partition_point(|&(from, len)| u64::from(from) + u64::from(len) <= at);
+                    if let Some(&(from, len)) = ranges.get(index) {
+                        let (from, to) = (u64::from(from), u64::from(from) + u64::from(len));
+                        if from <= at {
+                            return inside((to - at).min(n));
+                        }
+                        if from < at + n {
+                            n = from - at;
+                        }
                     }
                 }
                 Chunk::Zero(n)
             }
             held => held,
         }
+    }
+
+    /// A range that holds a word written after the load — a relocation site
+    /// of a moved image — is a [`GapKind::Relocated`](crate::byte_source::GapKind::Relocated)
+    /// gap at its first byte (fix round 2, C1): those words are stored
+    /// apart, and read with `read_into` or through `chunks`.
+    fn slice(&self, at: u64, len: u64) -> Result<&[u8], crate::byte_source::SliceGap> {
+        self.image.slice_unpatched(self, at, len)
     }
 }
 

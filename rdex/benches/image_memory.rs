@@ -363,6 +363,19 @@ fn survey(dirs: &[String]) {
 // The scenarios.
 // ---------------------------------------------------------------------------
 
+/// `file` loaded at its preferred base plus 256 MiB (a PE32) or 4 GiB (a
+/// PE32+): every relocation site written.
+fn moved(file: &[u8]) -> anyhow::Result<PeImage> {
+    // The load that reads the preferred base is dropped before the moved
+    // one: the two together are not what a moved load costs.
+    let (preferred, is_64_bit) = {
+        let image = PeImage::load(file)?;
+        (image.preferred_base(), image.is_64_bit())
+    };
+    let delta = if is_64_bit { 1 << 32 } else { 0x1000_0000 };
+    PeImage::load_at(file, preferred + delta)
+}
+
 /// ASCII runs of four or more printable bytes in `bytes`.
 fn strings_in(bytes: &[u8]) -> usize {
     let mut count = 0;
@@ -482,14 +495,39 @@ fn child(args: &[String]) {
             }
         }
         "survey" => survey(&args[1..]),
-        "strings" => {
+        "moved" => {
+            // Task FUZZ-F1 fix round 2, C1: the load of an image moved away
+            // from its preferred base, and what its storage holds.
+            let path = PathBuf::from(&args[1]);
+            let file = std::fs::read(&path).expect("reading the file");
+            let (result, cost) = measure(|| moved(&file));
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let outcome = match &result {
+                Ok(image) => format!(
+                    "moved: {} runs, {} patches, {} relocation sites",
+                    image.image().run_count(),
+                    image.image().patch_count(),
+                    image.relocations().len()
+                ),
+                Err(error) => format!("refused: {error}"),
+            };
+            println!("{}", line(&format!("{name} moved"), &outcome, &cost));
+        }
+        "strings" | "strings-moved" => {
             // Task FUZZ-F1 fix round 1: a whole-image strings scan (ASCII
             // runs of four or more) through `ByteSource::chunks` against the
             // same scan over the flat buffer, `rounds` times interleaved.
+            // `strings-moved` scans the image moved away from its preferred
+            // base (fix round 2, C1): its relocation sites are patches the
+            // chunks carry.
             let rounds: usize = args[1].parse().expect("rounds");
             for path in &args[2..] {
                 let file = std::fs::read(path).expect("reading the file");
-                let image = PeImage::load(&file).expect("loads");
+                let image = if scenario == "strings-moved" {
+                    moved(&file).expect("moves")
+                } else {
+                    PeImage::load(&file).expect("loads")
+                };
                 let name = Path::new(path)
                     .file_name()
                     .unwrap()

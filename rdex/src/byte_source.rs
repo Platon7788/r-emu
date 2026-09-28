@@ -12,14 +12,29 @@
 //!   past its raw data, and the headers' page past `SizeOfHeaders`, are
 //!   [`Chunk::Zero`]; space no section or header claims is
 //!   [`Chunk::Unmapped`]; raw data a section declares past the end of a
-//!   short file (a lenient load) is [`Chunk::Truncated`]. It never answers
-//!   [`Chunk::Absent`].
+//!   short file (a lenient load) is [`Chunk::Truncated`]; a page a memory
+//!   did not hold, for an image read back out of one, is [`Chunk::Absent`].
+//!   A word written after the load (a moved image's relocation sites) is
+//!   applied by `chunks` and `read_into`, and is a
+//!   [`GapKind::Relocated`] gap to `slice`.
 //! * [`ModuleBytes`] — a module mapped at a base in any
 //!   [`MemoryTrait`](remu64::memory::MemoryTrait), RVA-indexed too, read
 //!   through [`MemoryTrait::stretch_at`](remu64::memory::MemoryTrait::stretch_at):
 //!   what the memory holds is [`Chunk::Held`], what it maps as zeros
 //!   [`Chunk::Zero`], and what it does not map — a page a dump did not
 //!   capture — [`Chunk::Absent`].
+//!
+//! # Two answers that differ between the doors
+//!
+//! * A raw page of the file that holds only zeros is [`Chunk::Held`] from a
+//!   loaded [`PeImage`](crate::pe_image::PeImage) — the loader copied it — and
+//!   [`Chunk::Zero`] from the same image read back out of memory
+//!   ([`PeImage::from_mapped_memory`](crate::pe_image::PeImage::from_mapped_memory)),
+//!   which cannot tell a page of zeros from zero fill and does not store one.
+//!   The bytes are the same.
+//! * A page a dump did not capture is [`Chunk::Absent`] through both doors
+//!   over it: `ModuleBytes`, and the image read back out of the dump, which
+//!   keeps the ranges it could not read (fix round 2, I1).
 //!
 //! # Why five states, each measured
 //!
@@ -70,7 +85,12 @@ use remu64::memory::{MemoryTrait, Stretch};
 use crate::cancel::{CancelProbe, Cancelled};
 
 /// One piece of a range: bytes the source holds, or a length it does not.
+///
+/// `#[non_exhaustive]` (fix round 2): a state a later source measures is
+/// added without a break; a scanner's match ends in an arm that treats an
+/// unknown piece as bytes it does not have.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Chunk<'a> {
     /// Bytes the source holds. Borrowed from it when it lends them.
     Held(Cow<'a, [u8]>),
@@ -133,6 +153,13 @@ pub enum GapKind {
     Unlent,
     /// The range runs past the end of the source.
     End,
+    /// The byte at the gap is a word written after the load — a relocation
+    /// site of a moved image, a header field the loader rewrote, the `/GS`
+    /// cookie — stored apart from the bytes around it (task FUZZ-F1 fix
+    /// round 2, C1): readable with `read_into` and through `chunks`, which
+    /// apply it; not lent as part of a slice. `at` is where the borrowable
+    /// bytes end.
+    Relocated,
 }
 
 /// Where a range stops being what was asked for, and why.
@@ -156,6 +183,9 @@ impl fmt::Display for SliceGap {
             GapKind::Split => "the next held piece begins there",
             GapKind::Unlent => "the source holds the bytes there but cannot lend them",
             GapKind::End => "the source ends there",
+            GapKind::Relocated => {
+                "the byte there was written after the load (a relocation site), and is read with read_into"
+            }
         };
         write!(
             f,
@@ -233,6 +263,14 @@ pub trait ByteSource {
         while done < len {
             let chunk = self.chunk_at(at + done, len - done);
             let n = chunk.len().min(len - done);
+            // A source that answers an empty piece has not answered: a gap,
+            // never a piece to ask for again (fix round 2).
+            if n == 0 {
+                return Err(SliceGap {
+                    at: at + done,
+                    kind: GapKind::Absent,
+                });
+            }
             let to = &mut into[done as usize..(done + n) as usize];
             match chunk {
                 Chunk::Held(bytes) => to.copy_from_slice(&bytes[..n as usize]),
@@ -256,45 +294,55 @@ pub trait ByteSource {
     /// `Absent`, `Split` where the next held piece begins (two sections'
     /// bytes touching), `End`. An empty range is an empty slice.
     fn slice(&self, at: u64, len: u64) -> Result<&[u8], SliceGap> {
-        if len == 0 {
-            return Ok(&[]);
-        }
-        let end = at.checked_add(len).ok_or(SliceGap {
+        slice_by_chunks(self, at, len)
+    }
+}
+
+/// [`ByteSource::slice`] from [`ByteSource::chunk_at`] alone: the default,
+/// and what a source that overrides `slice` asks after its own check.
+pub(crate) fn slice_by_chunks<S: ByteSource + ?Sized>(
+    source: &S,
+    at: u64,
+    len: u64,
+) -> Result<&[u8], SliceGap> {
+    if len == 0 {
+        return Ok(&[]);
+    }
+    let end = at.checked_add(len).ok_or(SliceGap {
+        at,
+        kind: GapKind::End,
+    })?;
+    if at >= source.byte_len() {
+        return Err(SliceGap {
             at,
             kind: GapKind::End,
-        })?;
-        if at >= self.byte_len() {
-            return Err(SliceGap {
-                at,
-                kind: GapKind::End,
-            });
+        });
+    }
+    match source.chunk_at(at, len) {
+        Chunk::Held(Cow::Borrowed(bytes)) if bytes.len() as u64 >= len => {
+            Ok(&bytes[..len as usize])
         }
-        match self.chunk_at(at, len) {
-            Chunk::Held(Cow::Borrowed(bytes)) if bytes.len() as u64 >= len => {
-                Ok(&bytes[..len as usize])
-            }
-            Chunk::Held(Cow::Owned(_)) => Err(SliceGap {
-                at,
-                kind: GapKind::Unlent,
-            }),
-            Chunk::Held(Cow::Borrowed(held)) => {
-                let stop = at + held.len() as u64;
-                let kind = if stop >= self.byte_len() {
-                    GapKind::End
-                } else {
-                    match self.chunk_at(stop, end - stop) {
-                        Chunk::Held(Cow::Borrowed(_)) => GapKind::Split,
-                        Chunk::Held(Cow::Owned(_)) => GapKind::Unlent,
-                        other => gap_kind(&other),
-                    }
-                };
-                Err(SliceGap { at: stop, kind })
-            }
-            other => Err(SliceGap {
-                at,
-                kind: gap_kind(&other),
-            }),
+        Chunk::Held(Cow::Owned(_)) => Err(SliceGap {
+            at,
+            kind: GapKind::Unlent,
+        }),
+        Chunk::Held(Cow::Borrowed(held)) => {
+            let stop = at + held.len() as u64;
+            let kind = if stop >= source.byte_len() {
+                GapKind::End
+            } else {
+                match source.chunk_at(stop, end - stop) {
+                    Chunk::Held(Cow::Borrowed(_)) => GapKind::Split,
+                    Chunk::Held(Cow::Owned(_)) => GapKind::Unlent,
+                    other => gap_kind(&other),
+                }
+            };
+            Err(SliceGap { at: stop, kind })
         }
+        other => Err(SliceGap {
+            at,
+            kind: gap_kind(&other),
+        }),
     }
 }
 
@@ -406,6 +454,13 @@ impl<'a, S: ByteSource + ?Sized> Iterator for CancellableChunks<'a, S> {
 
 /// A module mapped at `base` in a memory, read as a [`ByteSource`] in RVAs —
 /// a module of a dump, or one an engine holds.
+///
+/// **It reads a memory made of whole pages.** Where the memory lends no
+/// region and answers no stretch, it copies a page at a time, and a byte it
+/// cannot read is found by reading byte by byte from there to the page's
+/// end: exact, and at most a page of one-byte reads, for a memory that
+/// maps part of a page (fix round 2). Every backing in `remu64` and
+/// `rdex` maps whole pages, where none of that is paid.
 pub struct ModuleBytes<'m> {
     memory: &'m dyn MemoryTrait,
     base: u64,
@@ -467,8 +522,9 @@ impl ByteSource for ModuleBytes<'_> {
             return Chunk::Held(Cow::Owned(copy));
         }
         // Part of it is unreadable: what reads before the first byte that
-        // does not, or — when the first does not — the rest of its page as
-        // absent (every backing here maps whole pages).
+        // does not, or — when the first does not — the bytes up to the first
+        // that does, as absent (fix round 2: the rest of the page was called
+        // absent, which a memory mapping from the middle of a page is not).
         let mut good = 0usize;
         while good < copy.len()
             && self
@@ -479,7 +535,12 @@ impl ByteSource for ModuleBytes<'_> {
             good += 1;
         }
         if good == 0 {
-            Chunk::Absent(n)
+            let mut probe = [0u8; 1];
+            let mut bad = 1usize;
+            while bad < copy.len() && self.memory.read(address + bad as u64, &mut probe).is_err() {
+                bad += 1;
+            }
+            Chunk::Absent(bad as u64)
         } else {
             copy.truncate(good);
             Chunk::Held(Cow::Owned(copy))

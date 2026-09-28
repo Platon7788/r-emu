@@ -37,11 +37,6 @@ const SCN_READ: u32 = 0x4000_0000;
 const SCN_WRITE: u32 = 0x8000_0000;
 /// The page a dump's module is read at.
 const PAGE: u32 = 0x1000;
-/// The longest segment a view read out of guest memory grows before it
-/// starts another (task FUZZ-F1): a segment grows by reallocation, and
-/// 8 MiB is the most one reallocation copies between two asks of the
-/// checkpoint.
-const SEGMENT_RUN: usize = 8 << 20;
 
 /// A page range of a section the memory does not hold, joined to the range
 /// before it when the two touch (task FUZZ-F1 round 1: one entry per page
@@ -457,9 +452,8 @@ impl<'a> Module<'a> {
             // FUZZ-F1): its zero fill is not copied.
             let segments = image
                 .image()
-                .stretches(start..end)
-                .into_iter()
-                .map(|(rva, bytes)| (rva - start, Segment::Cow(bytes)))
+                .runs(start..end)
+                .map(|(rva, bytes)| (rva - start, Segment::Cow(Cow::Borrowed(bytes))))
                 .collect();
             let is_code = section.characteristics & SCN_EXECUTE != 0;
             sections.push(SectionView {
@@ -613,6 +607,77 @@ impl<'a> Module<'a> {
                 is_code: characteristics & SCN_EXECUTE != 0,
             });
         }
+        // The module's pages read as an image, once: for the Guard CF table
+        // and for the import reader (task R8: this was two loads of the same
+        // pages, 274 ms each for `msedge.dll`).
+        let as_image = crate::pe_image::PeImage::from_mapped_memory_under(memory, base, checkpoint);
+        // Asked after the load and after each of the table reads that
+        // follow (fix round 2: the load's tail after its last ask, the
+        // exception directory — 7 ms — and the Guard CF table — 8 ms — ran
+        // into the first scan's first ask, 47 ms in one piece on a fresh
+        // mapping of `msedge.dll`, 147 ms on a loaded host). Two thirds of a
+        // gigabyte of pages, the image and the sections, are freed off the
+        // caller's thread when it says so (task R8: 11 ms each).
+        let refuse = |as_image| {
+            checkpoint.bury(as_image);
+            Err(PeRttiError::Cancelled)
+        };
+        if checkpoint.poll() {
+            return refuse(as_image);
+        }
+        let (functions, functions_refused) = if is_64 {
+            match crate::pe_exception::read_pe_exception_directory_from_memory(memory, base) {
+                Ok(functions) => (functions, None),
+                Err(error) => (Vec::new(), Some(format!("{error:#}"))),
+            }
+        } else {
+            (Vec::new(), None)
+        };
+        if checkpoint.poll() {
+            return refuse(as_image);
+        }
+        let exports = crate::pe_exports::read_pe_exports_from_memory(memory, base)
+            .map(|exports| {
+                exports
+                    .into_iter()
+                    .filter_map(|export| {
+                        let name = export.name?;
+                        match export.target {
+                            crate::pe_exports::PeExportTarget::Address { rva } => {
+                                Some((name, base + u64::from(rva)))
+                            }
+                            _ => None,
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let guard_fids = match as_image
+            .as_ref()
+            .ok()
+            .map(|image| guard_fids(image, checkpoint))
+        {
+            Some(Err(cancel::Cancelled)) => return refuse(as_image),
+            Some(Ok(fids)) => fids,
+            None => None,
+        };
+        // The one import reader, over the module's pages read as an image;
+        // each slot's value is what the memory holds (a dump's bound
+        // address).
+        let listed = as_image
+            .as_ref()
+            .map_err(|error| format!("{error:#}"))
+            .and_then(|image| {
+                crate::pe_imports::read_pe_imports_with_notes(image)
+                    .map_err(|error| format!("{error:#}"))
+            });
+        // The pages read as an image are done with before the sections are
+        // read (fix round 2, I3: the two together held 51.6 MB for 65,535
+        // sections of a 2.6 MB file, over the bound the file gives): a third
+        // of a gigabyte for `msedge.dll`, freed off the caller's thread when
+        // the call can be cancelled (fix round 4, measured with the page
+        // copy's free: 31–52 ms).
+        checkpoint.release(as_image);
         // The ranges read: the union of the sections a scan reads, sorted,
         // touching ranges joined.
         let mut wanted: Vec<(u32, u32)> = table_entries
@@ -631,17 +696,12 @@ impl<'a> Module<'a> {
         // The pages the memory holds that hold something (task FUZZ-F1): a
         // page of zeros, or one the memory does not hold, is zero fill no
         // run stores. What this costs is the non-zero pages of the ranges,
-        // whatever the section headers claim. `held` is runs of them as
-        // `(rva, pages)`; `absent` the `(rva, length)` ranges the memory
-        // does not hold.
-        let mut held: Vec<(u32, Arc<Vec<u8>>)> = Vec::new();
+        // whatever the section headers claim — and a page the memory holds
+        // more than once (sections over one raw range of the file) is held
+        // once (fix round 2, I3: `PageRuns`). `absent` is the `(rva, length)`
+        // ranges the memory does not hold.
+        let mut pages = crate::sparse_image::PageRuns::default();
         let mut absent: Vec<(u32, u32)> = Vec::new();
-        let mut run: Option<(u32, Vec<u8>)> = None;
-        let finish = |run: &mut Option<(u32, Vec<u8>)>, held: &mut Vec<(u32, Arc<Vec<u8>>)>| {
-            if let Some((at, pages)) = run.take() {
-                held.push((at, Arc::new(pages)));
-            }
-        };
         let note_absent = |absent: &mut Vec<(u32, u32)>, at: u32, len: u32| match absent.last_mut()
         {
             Some((start, length)) if *start + *length == at => *length += len,
@@ -653,8 +713,7 @@ impl<'a> Module<'a> {
             let mut at = start;
             while at < end {
                 if stride.tick() {
-                    finish(&mut run, &mut held);
-                    checkpoint.bury(held);
+                    checkpoint.bury(pages);
                     return Err(PeRttiError::Cancelled);
                 }
                 // What the memory knows without a read (task FUZZ-F1 round
@@ -671,7 +730,6 @@ impl<'a> Module<'a> {
                 match memory.stretch_at(base + u64::from(at)) {
                     Stretch::Absent { end: gone } => {
                         if let Some(stop) = whole_pages_to(gone) {
-                            finish(&mut run, &mut held);
                             note_absent(&mut absent, at, stop - at);
                             at = stop;
                             continue;
@@ -679,7 +737,6 @@ impl<'a> Module<'a> {
                     }
                     Stretch::Zero { end: zero } => {
                         if let Some(stop) = whole_pages_to(zero) {
-                            finish(&mut run, &mut held);
                             at = stop;
                             continue;
                         }
@@ -689,28 +746,14 @@ impl<'a> Module<'a> {
                 let len = PAGE.min(end - at);
                 let into = &mut page[..len as usize];
                 if memory.read(base + u64::from(at), into).is_err() {
-                    finish(&mut run, &mut held);
                     note_absent(&mut absent, at, len);
                 } else if into.iter().any(|&b| b != 0) {
-                    match &mut run {
-                        Some((first, pages))
-                            if *first as usize + pages.len() == at as usize
-                                && pages.len() < SEGMENT_RUN =>
-                        {
-                            pages.extend_from_slice(into);
-                        }
-                        _ => {
-                            finish(&mut run, &mut held);
-                            run = Some((at, into.to_vec()));
-                        }
-                    }
-                } else {
-                    finish(&mut run, &mut held);
+                    pages.push(at, into);
                 }
                 at += len;
             }
-            finish(&mut run, &mut held);
         }
+        let held = pages.into_runs();
         // Each section: the runs and absent ranges inside its extent, the
         // runs shared rather than copied.
         let mut sections = Vec::with_capacity(table_entries.len());
@@ -727,18 +770,21 @@ impl<'a> Module<'a> {
             } = entry;
             let mut segments: Vec<(usize, Segment<'_>)> = Vec::new();
             if scanned || is_code {
-                let first =
-                    held.partition_point(|(at, pages)| *at as usize + pages.len() <= rva as usize);
-                for (at, pages) in &held[first..] {
+                let first = held
+                    .partition_point(|(at, _, range)| *at as usize + range.len() <= rva as usize);
+                for (at, pages, range) in &held[first..] {
                     if *at >= end {
                         break;
                     }
-                    let (at, run_end) = (*at as usize, *at as usize + pages.len());
+                    let (at, run_end) = (*at as usize, *at as usize + range.len());
                     let from = at.max(rva as usize);
                     let to = run_end.min(end as usize);
                     segments.push((
                         from - rva as usize,
-                        Segment::Shared(Arc::clone(pages), from - at..to - at),
+                        Segment::Shared(
+                            Arc::clone(pages),
+                            range.start + (from - at)..range.start + (to - at),
+                        ),
                     ));
                 }
                 let first = absent.partition_point(|(at, len)| at + len <= rva);
@@ -762,61 +808,6 @@ impl<'a> Module<'a> {
             });
         }
         drop(held);
-        // The module's pages read as an image, once: for the Guard CF table
-        // and for the import reader (task R8: this was two loads of the same
-        // pages, 274 ms each for `msedge.dll`).
-        let as_image = crate::pe_image::PeImage::from_mapped_memory_under(memory, base, checkpoint);
-        // Asked after the load and after each of the table reads that
-        // follow (fix round 2: the load's tail after its last ask, the
-        // exception directory — 7 ms — and the Guard CF table — 8 ms — ran
-        // into the first scan's first ask, 47 ms in one piece on a fresh
-        // mapping of `msedge.dll`, 147 ms on a loaded host). Two thirds of a
-        // gigabyte of pages, the image and the sections, are freed off the
-        // caller's thread when it says so (task R8: 11 ms each).
-        let refuse = |as_image, sections| {
-            checkpoint.bury(as_image);
-            bury_sections(checkpoint, sections);
-            Err(PeRttiError::Cancelled)
-        };
-        if checkpoint.poll() {
-            return refuse(as_image, sections);
-        }
-        let (functions, functions_refused) = if is_64 {
-            match crate::pe_exception::read_pe_exception_directory_from_memory(memory, base) {
-                Ok(functions) => (functions, None),
-                Err(error) => (Vec::new(), Some(format!("{error:#}"))),
-            }
-        } else {
-            (Vec::new(), None)
-        };
-        if checkpoint.poll() {
-            return refuse(as_image, sections);
-        }
-        let exports = crate::pe_exports::read_pe_exports_from_memory(memory, base)
-            .map(|exports| {
-                exports
-                    .into_iter()
-                    .filter_map(|export| {
-                        let name = export.name?;
-                        match export.target {
-                            crate::pe_exports::PeExportTarget::Address { rva } => {
-                                Some((name, base + u64::from(rva)))
-                            }
-                            _ => None,
-                        }
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let guard_fids = match as_image
-            .as_ref()
-            .ok()
-            .map(|image| guard_fids(image, checkpoint))
-        {
-            Some(Err(cancel::Cancelled)) => return refuse(as_image, sections),
-            Some(Ok(fids)) => fids,
-            None => None,
-        };
         let mut module = Module {
             base,
             is_64,
@@ -841,25 +832,9 @@ impl<'a> Module<'a> {
         };
         module.functions.sort_by_key(|f| f.begin);
         if checkpoint.poll() {
-            checkpoint.bury(as_image);
             module.bury(checkpoint);
             return Err(PeRttiError::Cancelled);
         }
-        // The one import reader, over the module's pages read as an image;
-        // each slot's value is what the memory holds (a dump's bound
-        // address).
-        let listed = as_image
-            .as_ref()
-            .map_err(|error| format!("{error:#}"))
-            .and_then(|image| {
-                crate::pe_imports::read_pe_imports_with_notes(image)
-                    .map_err(|error| format!("{error:#}"))
-            });
-        // The pages read as an image are done with: a third of a gigabyte
-        // for `msedge.dll`, freed off the caller's thread when the call can
-        // be cancelled, not in one piece before the scan's next ask (fix
-        // round 4, measured with the page copy's free: 31–52 ms).
-        checkpoint.release(as_image);
         let listed = listed
             .as_ref()
             .map(|(imports, notes)| (&imports[..], &notes[..]))

@@ -85,10 +85,8 @@ static ZEROS: [u8; ZERO_CHUNK] = [0; ZERO_CHUNK];
 /// per section made what the image held grow with the section count rather
 /// than with the file: 65,535 sections over 12 KiB of a 2.6 MB file held
 /// 815,583,691 bytes at the load's peak (`fuzz_regressions`). Shared, the
-/// file is held once and each section is a range into it; a write — a
-/// relocation, a header rewrite, the `/GS` cookie — first gives the eight-
-/// byte-aligned span it touches a buffer of its own, so no write reaches
-/// another section's bytes.
+/// file is held once and each section is a range into it. A shared run is
+/// never written: a write lands in the image's patches.
 #[derive(Clone)]
 pub(crate) enum Bytes {
     /// A buffer this run owns and a write changes in place.
@@ -110,6 +108,19 @@ impl Bytes {
             file: Arc::clone(file),
             start: range.start,
             len: range.len(),
+        }
+    }
+
+    /// The part of these bytes at `range` (inside them), shared where they
+    /// are shared and copied where they are owned.
+    fn clip(&self, range: Range<usize>) -> Bytes {
+        match self {
+            Bytes::Owned(bytes) => Bytes::Owned(bytes[range].to_vec()),
+            Bytes::Shared { file, start, .. } => Bytes::Shared {
+                file: Arc::clone(file),
+                start: start + range.start,
+                len: range.len(),
+            },
         }
     }
 }
@@ -140,6 +151,40 @@ impl Extent {
     }
 }
 
+/// One eight-byte word of the address space as written after the load: a
+/// relocation site, a header field the loader rewrote, the `/GS` cookie
+/// (task FUZZ-F1 fix round 2, C1). Its eight bytes are the word's, in place
+/// of whatever the runs hold there.
+///
+/// A write that fell in a shared run used to give the eight-byte span it
+/// touched a run of its own, splitting the shared run around it: a moved
+/// image carries a relocation site every few bytes of its code, and a
+/// hostile 1.5 MB file with 516,096 sites over sixteen sections that share
+/// one raw range held 92,466,726 bytes in about a million runs
+/// (`relocations-over-shared-sections.bin`); `SysWOW64\mshtml.dll` moved went
+/// from 18.7 to 54.7 MB. The runs are now never split by a write; the
+/// words written are one sorted table, twelve bytes a word, no allocation
+/// of their own — what a moved image costs follows its `.reloc`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Patch {
+    /// The word's RVA, a multiple of eight.
+    rva: u32,
+    bytes: [u8; 8],
+}
+
+impl Patch {
+    fn start(&self) -> usize {
+        self.rva as usize
+    }
+    fn end(&self) -> usize {
+        self.rva as usize + 8
+    }
+}
+
+/// The most bytes [`SparseImage::chunk`] assembles into one owned chunk
+/// where patches cut the runs: 64 KiB.
+const PATCHED_CHUNK: usize = 64 * 1024;
+
 /// An image's address space with only its present bytes stored — see the
 /// [module documentation](self). What [`PeImage::image`](crate::pe_image::PeImage::image)
 /// answers since task FUZZ-F1.
@@ -154,6 +199,10 @@ pub struct SparseImage {
     /// Ascending, disjoint, none empty, each inside `0..len`. Two runs may
     /// touch.
     extents: Vec<Extent>,
+    /// The words written since the load, ascending by RVA, one per word.
+    /// A patch wins over the runs for its eight bytes; a word past the end
+    /// of the address space is not read.
+    patches: Vec<Patch>,
 }
 
 impl SparseImage {
@@ -162,6 +211,7 @@ impl SparseImage {
         SparseImage {
             len,
             extents: Vec::new(),
+            patches: Vec::new(),
         }
     }
 
@@ -170,6 +220,7 @@ impl SparseImage {
     /// `0..len` and not overlap one another — the loader refuses an image
     /// whose sections overlap before it builds this — and an empty piece is
     /// dropped.
+    #[cfg(test)]
     pub(crate) fn from_pieces(len: usize, pieces: Vec<(u32, Vec<u8>)>) -> Self {
         Self::from_runs(
             len,
@@ -192,7 +243,11 @@ impl SparseImage {
             .collect();
         debug_assert!(extents.iter().all(|e| e.end() <= len));
         debug_assert!(extents.windows(2).all(|w| w[0].end() <= w[1].start()));
-        SparseImage { len, extents }
+        SparseImage {
+            len,
+            extents,
+            patches: Vec::new(),
+        }
     }
 
     /// The address space's size in bytes — the image's `SizeOfImage`.
@@ -209,39 +264,62 @@ impl SparseImage {
     /// zero fill — whatever its `SizeOfImage`. What they cost can be less:
     /// sections that map one range of the file share one copy of it.
     pub fn bytes_present(&self) -> usize {
-        self.extents.iter().map(|e| e.bytes.len()).sum()
+        self.runs(0..self.len).map(|(_, bytes)| bytes.len()).sum()
     }
 
-    /// Every run of present bytes as `(rva, bytes)`, ascending. Every byte of
-    /// the address space no run covers is zero. Two runs may touch; a scan
-    /// that must see a pattern across the boundary of two runs asks
-    /// [`get`](Self::get) for the bytes around it.
+    /// How many runs the image stores: at most one per section and one for
+    /// the headers from a file, whatever was written after the load (fix
+    /// round 2, C1). For a measurement; no reader needs it.
+    pub fn run_count(&self) -> usize {
+        self.extents.len()
+    }
+
+    /// How many eight-byte words were written after the load — relocation
+    /// sites, rewritten header fields, the `/GS` cookie — each stored in
+    /// twelve bytes (fix round 2, C1). For a measurement.
+    pub fn patch_count(&self) -> usize {
+        self.patches.len()
+    }
+
+    /// Every piece of present bytes as `(rva, bytes)`, ascending: the runs,
+    /// cut where a written word lies, and the written words. Every byte of
+    /// the address space no piece covers is zero. Two pieces may touch; a
+    /// scan that must see a pattern across the boundary of two asks
+    /// [`get`](Self::get) for the bytes around it, or reads
+    /// [`stretches`](Self::stretches).
     pub fn extents(&self) -> impl Iterator<Item = (u32, &[u8])> + '_ {
-        self.extents.iter().map(|e| (e.rva, &e.bytes[..]))
+        self.runs(0..self.len)
+            .map(|(rva, bytes)| (rva as u32, bytes))
     }
 
     /// The present bytes inside `range`, as `(rva, bytes)` in address
-    /// order: each run of present bytes clipped to the range. What is not in
-    /// a run is zero. A range past the end is clipped to it.
+    /// order: the pieces of [`extents`](Self::extents) clipped to the range.
+    /// What is in no piece is zero. A range past the end is clipped to it.
     pub fn runs(&self, range: Range<usize>) -> impl Iterator<Item = (usize, &[u8])> + '_ {
         let end = range.end.min(self.len);
-        let start = range.start.min(end);
-        let first = self.first_ending_after(start);
-        self.extents[first..]
-            .iter()
-            .take_while(move |e| e.start() < end)
-            .filter_map(move |e| {
-                let from = e.start().max(start);
-                let to = e.end().min(end);
-                (from < to).then(|| (from, &e.bytes[from - e.start()..to - e.start()]))
-            })
+        let mut at = range.start.min(end);
+        std::iter::from_fn(move || {
+            while at < end {
+                match self.piece(at as u64, (end - at) as u64) {
+                    Chunk::Held(Cow::Borrowed(bytes)) => {
+                        let found = (at, bytes);
+                        at += bytes.len();
+                        return Some(found);
+                    }
+                    other => at += other.len().max(1) as usize,
+                }
+            }
+            None
+        })
     }
 
     /// The present bytes inside `range` as stretches, `(rva, bytes)` in
-    /// address order: [`runs`](Self::runs) with runs that touch joined, so
+    /// address order: [`runs`](Self::runs) with pieces that touch joined, so
     /// that between two stretches there is always zero fill — a pattern with
     /// no zero byte in it lies inside one stretch or nowhere. A stretch of one
-    /// run is borrowed; joining copies, and what it copies is bytes present.
+    /// piece is borrowed; joining copies, and what it copies is bytes present
+    /// (on a moved image, the code a relocation site cuts: one section at a
+    /// time for the callers here).
     pub fn stretches(&self, range: Range<usize>) -> Vec<(usize, Cow<'_, [u8]>)> {
         let mut out: Vec<(usize, Cow<'_, [u8]>)> = Vec::new();
         for (rva, bytes) in self.runs(range) {
@@ -255,63 +333,69 @@ impl SparseImage {
         out
     }
 
-    /// The longest borrowed view that begins at `rva`: the rest of the run
-    /// of present bytes holding it, or — in zero fill — zeros up to the next
-    /// run, the end of the address space or [`ZERO_CHUNK`] bytes, whichever
-    /// is first. `None` at or past the end. Asked again at `rva + len`, it
-    /// continues, so a walk of these views reads the whole address space
-    /// without allocating.
+    /// The longest borrowed view that begins at `rva`: the rest of the piece
+    /// of present bytes holding it (a run up to the next written word, or a
+    /// written word), or — in zero fill — zeros up to the next piece, the end
+    /// of the address space or [`ZERO_CHUNK`] bytes, whichever is first.
+    /// `None` at or past the end. Asked again at `rva + len`, it continues,
+    /// so a walk of these views reads the whole address space without
+    /// allocating.
     pub fn view_at(&self, rva: usize) -> Option<&[u8]> {
         if rva >= self.len {
             return None;
         }
-        let index = self.first_ending_after(rva);
-        match self.extents.get(index) {
-            Some(e) if e.start() <= rva => Some(&e.bytes[rva - e.start()..]),
-            next => {
-                let stop = next.map_or(self.len, Extent::start);
-                Some(&ZEROS[..(stop - rva).min(ZERO_CHUNK)])
-            }
+        match self.piece(rva as u64, u64::MAX) {
+            Chunk::Held(Cow::Borrowed(bytes)) => Some(bytes),
+            other => Some(&ZEROS[..(other.len() as usize).min(ZERO_CHUNK)]),
         }
     }
 
-    /// Whether `rva` is in a run of present bytes, and where that run — or
-    /// the zero fill `rva` lies in — ends: `(true, end of the run)` or
-    /// `(false, start of the next run or the end of the address space)`.
+    /// Whether `rva` is in a piece of present bytes, and where that piece —
+    /// or the zero fill `rva` lies in — ends: `(true, end of the piece)` or
+    /// `(false, start of the next piece or the end of the address space)`.
     /// `None` at or past the end.
     pub fn stretch_at(&self, rva: usize) -> Option<(bool, usize)> {
         if rva >= self.len {
             return None;
         }
-        let index = self.first_ending_after(rva);
-        Some(match self.extents.get(index) {
-            Some(e) if e.start() <= rva => (true, e.end()),
-            next => (false, next.map_or(self.len, Extent::start)),
+        Some(match self.piece(rva as u64, u64::MAX) {
+            Chunk::Held(bytes) => (true, rva + bytes.len()),
+            other => (false, rva + other.len() as usize),
         })
     }
 
     /// Copy the `into.len()` bytes at `rva` into `into` — zero where nothing
-    /// is stored. `false`, and `into` untouched, when the range runs past
-    /// the end of the address space. [`ByteSource::read_into`] is the public
-    /// door.
+    /// is stored, the written words over the runs. `false`, and `into`
+    /// untouched, when the range runs past the end of the address space.
+    /// [`ByteSource::read_into`] is the public door. One search, then a walk
+    /// of the runs and the words in the range.
     pub(crate) fn copy_into(&self, rva: usize, into: &mut [u8]) -> bool {
         let Some(end) = rva.checked_add(into.len()).filter(|&end| end <= self.len) else {
             return false;
         };
-        let mut at = rva;
-        while at < end {
-            let chunk = self.view_at(at).expect("inside the address space");
-            let take = chunk.len().min(end - at);
-            into[at - rva..at - rva + take].copy_from_slice(&chunk[..take]);
-            at += take;
+        into.fill(0);
+        for e in self.extents[self.first_ending_after(rva)..]
+            .iter()
+            .take_while(|e| e.start() < end)
+        {
+            let (from, to) = (e.start().max(rva), e.end().min(end));
+            into[from - rva..to - rva].copy_from_slice(&e.bytes[from - e.start()..to - e.start()]);
+        }
+        for p in self.patches[self.first_patch_ending_after(rva)..]
+            .iter()
+            .take_while(|p| p.start() < end)
+        {
+            let (from, to) = (p.start().max(rva), p.end().min(end));
+            into[from - rva..to - rva].copy_from_slice(&p.bytes[from - p.start()..to - p.start()]);
         }
         true
     }
 
-    /// The bytes of `range`: borrowed when it lies inside one run of present
-    /// bytes, or wholly in zero fill and at most [`ZERO_CHUNK`] bytes long;
-    /// assembled into a buffer of `range.len()` bytes otherwise. `None` when
-    /// the range runs past the end of the address space (or is reversed).
+    /// The bytes of `range`: borrowed when it lies inside one piece of
+    /// present bytes, or wholly in zero fill and at most [`ZERO_CHUNK`] bytes
+    /// long; assembled into a buffer of `range.len()` bytes otherwise. `None`
+    /// when the range runs past the end of the address space (or is
+    /// reversed).
     ///
     /// **The caller bounds the range.** A range whose length comes from the
     /// file — a directory's declared size, a table's declared count — is
@@ -329,7 +413,7 @@ impl SparseImage {
         Some(Cow::Owned(bytes))
     }
 
-    /// The bytes of `range` borrowed, when one run of stored bytes holds
+    /// The bytes of `range` borrowed, when one piece of stored bytes holds
     /// them all, or they lie wholly in zero fill and are at most
     /// [`ZERO_CHUNK`] long (or the range is empty). [`ByteSource::slice`] is
     /// the public door, and says why when it cannot.
@@ -342,6 +426,15 @@ impl SparseImage {
         }
         let chunk = self.view_at(range.start)?;
         chunk.get(..range.len())
+    }
+
+    /// The first byte of `range` a written word holds, if any: where a
+    /// borrowed slice of the range has to stop (fix round 2, C1).
+    pub(crate) fn first_patched(&self, range: Range<usize>) -> Option<usize> {
+        let p = self
+            .patches
+            .get(self.first_patch_ending_after(range.start))?;
+        (p.start() < range.end).then(|| p.start().max(range.start))
     }
 
     /// The `N` bytes at `rva`, or `None` past the end.
@@ -373,146 +466,135 @@ impl SparseImage {
     /// has a flat buffer to fill and has decided to pay for it.
     pub fn to_flat(&self) -> Vec<u8> {
         let mut flat = vec![0u8; self.len];
-        for e in &self.extents {
-            flat[e.start()..e.end()].copy_from_slice(&e.bytes);
-        }
+        self.copy_into(0, &mut flat);
         flat
     }
 
-    /// Write `bytes` at `rva`, storing any of it that falls in zero fill as a
-    /// new run, and giving any of it that falls in a shared run a buffer of
-    /// its own first. `false`, and nothing written, when the range runs past
-    /// the end of the address space. Crate-private: the loader's
-    /// relocations, its header rewrites, and `PeProcess`'s `/GS` cookie.
+    /// Write `bytes` at `rva`. A word that is written already is written
+    /// again; a word a run of its own buffer holds whole is written in
+    /// place; any other word — in a shared run, in zero fill, across the
+    /// edge of a run — becomes a patch (fix round 2, C1), inserted in its
+    /// place: a write that makes many patches is [`patch_words`](Self::patch_words)
+    /// first. `false`, and nothing written, when the range runs past the end
+    /// of the address space. Crate-private: the loader's relocations, its
+    /// header rewrites, and `PeProcess`'s `/GS` cookie.
     pub(crate) fn write(&mut self, rva: usize, bytes: &[u8]) -> bool {
         let Some(end) = rva.checked_add(bytes.len()).filter(|&end| end <= self.len) else {
             return false;
         };
-        if bytes.is_empty() {
-            return true;
-        }
-        if !self.holds(rva..end) {
-            self.cover([(rva, end)]);
-        }
-        let mut index = self.first_ending_after(rva);
         let mut at = rva;
         while at < end {
-            let e = &mut self.extents[index];
-            debug_assert!(e.start() <= at, "cover left {at:#x} in zero fill");
-            let start = e.start();
-            let take = (e.end() - at).min(end - at);
-            let from = at - start;
-            let Bytes::Owned(owned) = &mut e.bytes else {
-                unreachable!("cover left {at:#x} in a shared run");
-            };
-            owned[from..from + take].copy_from_slice(&bytes[at - rva..at - rva + take]);
-            at += take;
-            index += 1;
+            let word = at & !7;
+            let stop = (word + 8).min(end);
+            let part = &bytes[at - rva..stop - rva];
+            match self.patches.binary_search_by_key(&(word as u32), |p| p.rva) {
+                Ok(i) => self.patches[i].bytes[at - word..stop - word].copy_from_slice(part),
+                Err(i) => {
+                    if let Some(e) = self.owned_holding(word..(word + 8).min(self.len)) {
+                        let from = at - e.start();
+                        let Bytes::Owned(owned) = &mut e.bytes else {
+                            unreachable!("owned_holding answers an owned run");
+                        };
+                        owned[from..from + part.len()].copy_from_slice(part);
+                    } else {
+                        let mut patch = Patch {
+                            rva: word as u32,
+                            bytes: self.word_at(word),
+                        };
+                        patch.bytes[at - word..stop - word].copy_from_slice(part);
+                        self.patches.insert(i, patch);
+                    }
+                }
+            }
+            at = stop;
         }
         true
     }
 
-    /// Make every byte of `spans` (`(start, end)` ranges inside the address
-    /// space) present in a buffer of its own run, in one pass: zeros where it
-    /// was zero fill, a copy of the shared bytes where a shared run held it.
-    /// The relocation walk covers every site it will write before it writes
-    /// any, so a hostile table of many sites costs one rebuild of the run
-    /// list, not one insertion per site. Each span is widened to eight-byte
-    /// alignment (clipped to its neighbours and the end), so a scan of
-    /// aligned words over it stays aligned: at most sixteen bytes a site, and
-    /// a site is two bytes of `.reloc`.
-    pub(crate) fn cover(&mut self, spans: impl IntoIterator<Item = (usize, usize)>) {
-        let mut wanted: Vec<(usize, usize)> = spans
-            .into_iter()
-            .filter(|&(start, end)| start < end && end <= self.len)
-            .map(|(start, end)| {
-                (
-                    start & !7,
-                    end.checked_next_multiple_of(8).unwrap_or(end).min(self.len),
-                )
+    /// Make patches of the words at `words` (RVAs, any order) that a run of
+    /// its own buffer does not hold whole and that are not patches yet, each
+    /// holding what the image reads there, in one pass: the relocation walk
+    /// patches every site it will write before it writes any, so a table of
+    /// many sites costs one merge of the patch table, not one insertion per
+    /// site. Twelve bytes a word, and a site is two bytes of `.reloc`.
+    pub(crate) fn patch_words(&mut self, mut words: Vec<u32>) {
+        for word in &mut words {
+            *word &= !7;
+        }
+        words.sort_unstable();
+        words.dedup();
+        words.retain(|&word| {
+            let start = word as usize;
+            start < self.len
+                && self.patches.binary_search_by_key(&word, |p| p.rva).is_err()
+                && !self.owned_holds(start..(start + 8).min(self.len))
+        });
+        if words.is_empty() {
+            return;
+        }
+        let fresh: Vec<Patch> = words
+            .iter()
+            .map(|&word| Patch {
+                rva: word,
+                bytes: self.word_at(word as usize),
             })
             .collect();
-        if wanted.is_empty() {
+        drop(words);
+        if self.patches.is_empty() {
+            self.patches = fresh;
             return;
         }
-        wanted.sort_unstable();
-        // Merge, then sort each span into zero fill (`gaps`) and the parts
-        // of shared runs it covers (`owned`, as `(run index, from, to)` in
-        // address order).
-        let mut merged: Vec<(usize, usize)> = Vec::new();
-        for (start, end) in wanted {
-            match merged.last_mut() {
-                Some(last) if start <= last.1 => last.1 = last.1.max(end),
-                _ => merged.push((start, end)),
-            }
-        }
-        let mut gaps: Vec<(usize, usize)> = Vec::new();
-        let mut owned: Vec<(usize, usize, usize)> = Vec::new();
-        for (start, end) in merged {
-            let mut at = start;
-            let mut index = self.first_ending_after(start);
-            while let Some(e) = self.extents.get(index)
-                && e.start() < end
-            {
-                if e.start() > at {
-                    gaps.push((at, e.start()));
-                }
-                if matches!(e.bytes, Bytes::Shared { .. }) {
-                    owned.push((index, e.start().max(start), e.end().min(end)));
-                }
-                at = e.end();
-                index += 1;
-            }
-            if at < end {
-                gaps.push((at, end));
-            }
-        }
-        if gaps.is_empty() && owned.is_empty() {
-            return;
-        }
-        let old = std::mem::take(&mut self.extents);
-        let mut extents = Vec::with_capacity(old.len() + gaps.len() + 2 * owned.len());
-        let mut owned = owned.into_iter().peekable();
-        for (index, e) in old.into_iter().enumerate() {
-            if owned.peek().is_none_or(|&(at, _, _)| at != index) {
-                extents.push(e);
-                continue;
-            }
-            let base = e.start();
-            let end = e.end();
-            let Bytes::Shared { file, start, .. } = e.bytes else {
-                unreachable!("only a shared run is split");
+        let old = std::mem::take(&mut self.patches);
+        let mut merged = Vec::with_capacity(old.len() + fresh.len());
+        let (mut a, mut b) = (old.into_iter().peekable(), fresh.into_iter().peekable());
+        loop {
+            let next = match (a.peek(), b.peek()) {
+                (Some(x), Some(y)) if x.rva < y.rva => a.next(),
+                (Some(_), Some(_)) => b.next(),
+                (Some(_), None) => a.next(),
+                (None, Some(_)) => b.next(),
+                (None, None) => break,
             };
-            let shared = |from: usize, to: usize| Extent {
-                rva: from as u32,
-                bytes: Bytes::Shared {
-                    file: Arc::clone(&file),
-                    start: start + (from - base),
-                    len: to - from,
-                },
-            };
-            let mut at = base;
-            while let Some(&(_, from, to)) = owned.peek().filter(|&&(at, _, _)| at == index) {
-                owned.next();
-                if from > at {
-                    extents.push(shared(at, from));
-                }
-                extents.push(Extent {
-                    rva: from as u32,
-                    bytes: Bytes::Owned(file[start + (from - base)..start + (to - base)].to_vec()),
-                });
-                at = to;
-            }
-            if at < end {
-                extents.push(shared(at, end));
-            }
+            merged.extend(next);
         }
-        extents.extend(gaps.into_iter().map(|(start, end)| Extent {
-            rva: start as u32,
-            bytes: Bytes::Owned(vec![0u8; end - start]),
-        }));
-        extents.sort_by_key(|e| e.rva);
-        self.extents = extents;
+        self.patches = merged;
+    }
+
+    /// [`patch_words`](Self::patch_words) over every word of `spans`
+    /// (`(start, end)` ranges inside the address space).
+    #[cfg(test)]
+    pub(crate) fn cover(&mut self, spans: impl IntoIterator<Item = (usize, usize)>) {
+        let len = self.len;
+        let words: Vec<u32> = spans
+            .into_iter()
+            .filter(|&(start, end)| start < end && end <= len)
+            .flat_map(|(start, end)| (start & !7..end).step_by(8).map(|word| word as u32))
+            .collect();
+        self.patch_words(words);
+    }
+
+    /// The eight bytes at `word`, zero past the end.
+    fn word_at(&self, word: usize) -> [u8; 8] {
+        let mut bytes = [0u8; 8];
+        let n = self.len.saturating_sub(word).min(8);
+        self.copy_into(word, &mut bytes[..n]);
+        bytes
+    }
+
+    /// The run of its own buffer that holds `range` whole, if one does.
+    fn owned_holding(&mut self, range: Range<usize>) -> Option<&mut Extent> {
+        let index = self.first_ending_after(range.start);
+        self.extents.get_mut(index).filter(|e| {
+            e.start() <= range.start && range.end <= e.end() && matches!(e.bytes, Bytes::Owned(_))
+        })
+    }
+
+    /// Whether a run of its own buffer holds `range` whole.
+    fn owned_holds(&self, range: Range<usize>) -> bool {
+        let index = self.first_ending_after(range.start);
+        self.extents.get(index).is_some_and(|e| {
+            e.start() <= range.start && range.end <= e.end() && matches!(e.bytes, Bytes::Owned(_))
+        })
     }
 
     /// Stop storing every whole `page` (aligned to `page`) inside `range`
@@ -576,13 +658,54 @@ impl SparseImage {
     }
 
     /// Whether `range` lies inside one run with a buffer of its own — a
-    /// write of it stores in place. A read of a range inside any one run
-    /// borrows; a shared run is written only after [`cover`](Self::cover).
+    /// write of it stores in place.
     pub(crate) fn holds(&self, range: Range<usize>) -> bool {
-        let index = self.first_ending_after(range.start);
-        self.extents.get(index).is_some_and(|e| {
-            e.start() <= range.start && range.end <= e.end() && matches!(e.bytes, Bytes::Owned(_))
-        })
+        self.owned_holds(range)
+    }
+
+    /// The runs and written words of `range` as pieces another image can be
+    /// built from (`(rva, bytes)`, disjoint, ascending): a shared run's part
+    /// is shared again, an owned run's part and a written word are copied
+    /// (fix round 2, I3 — a module read back out of memory is loaded without
+    /// a copy of the pages it shares).
+    pub(crate) fn share_range(&self, range: Range<usize>) -> Vec<(usize, Bytes)> {
+        let end = range.end.min(self.len);
+        let start = range.start.min(end);
+        let mut out = Vec::new();
+        let mut at = start;
+        let mut e = self.first_ending_after(start);
+        while at < end {
+            // The next written word at or after `at`, if inside the range.
+            let patch = self
+                .patches
+                .get(self.first_patch_ending_after(at))
+                .filter(|p| p.start() < end)
+                .copied();
+            if let Some(p) = patch
+                && p.start() <= at
+            {
+                let to = p.end().min(end);
+                out.push((
+                    at,
+                    Bytes::Owned(p.bytes[at - p.start()..to - p.start()].to_vec()),
+                ));
+                at = to;
+                continue;
+            }
+            let limit = patch.map_or(end, |p| p.start());
+            while self.extents.get(e).is_some_and(|x| x.end() <= at) {
+                e += 1;
+            }
+            match self.extents.get(e) {
+                Some(x) if x.start() <= at => {
+                    let to = x.end().min(limit);
+                    out.push((at, x.bytes.clip(at - x.start()..to - x.start())));
+                    at = to;
+                }
+                next => at = next.map_or(limit, |x| x.start().min(limit)),
+            }
+        }
+        out
     }
 
     /// The index of the first run that ends after `rva` — the run holding
@@ -590,9 +713,44 @@ impl SparseImage {
     fn first_ending_after(&self, rva: usize) -> usize {
         self.extents.partition_point(|e| e.end() <= rva)
     }
+
+    /// The index of the first written word that ends after `rva`.
+    fn first_patch_ending_after(&self, rva: usize) -> usize {
+        self.patches.partition_point(|p| p.end() <= rva)
+    }
+
+    /// Where the present bytes that begin at `rva` stop, at most `limit`:
+    /// the first byte from `rva` on that is zero fill and not written.
+    fn held_end(&self, rva: usize, limit: usize) -> usize {
+        let mut at = rva;
+        let mut e = self.first_ending_after(at);
+        let mut p = self.first_patch_ending_after(at);
+        while at < limit {
+            while self.extents.get(e).is_some_and(|x| x.end() <= at) {
+                e += 1;
+            }
+            while self.patches.get(p).is_some_and(|x| x.end() <= at) {
+                p += 1;
+            }
+            if let Some(x) = self.extents.get(e)
+                && x.start() <= at
+            {
+                at = x.end();
+                continue;
+            }
+            if let Some(x) = self.patches.get(p)
+                && x.start() <= at
+            {
+                at = x.end();
+                continue;
+            }
+            return at;
+        }
+        limit
+    }
 }
 
-/// A sparse image read as what it stores: [`SparseImage::piece`] as a
+/// A sparse image read as what it stores: [`SparseImage::chunk`] as a
 /// [`ByteSource`], for `==` and for this crate's tests. Not public: what is
 /// not stored is not always zero fill to a reader of the image — the space
 /// no section claims is unmapped — and [`PeImage`](crate::pe_image::PeImage)
@@ -605,20 +763,34 @@ impl ByteSource for Stored<'_> {
     }
 
     fn chunk_at(&self, at: u64, max: u64) -> Chunk<'_> {
-        self.0.piece(at, max)
+        self.0.chunk(at, max)
+    }
+
+    fn slice(&self, at: u64, len: u64) -> Result<&[u8], crate::byte_source::SliceGap> {
+        self.0.slice_unpatched(self, at, len)
     }
 }
 
 impl SparseImage {
-    /// The piece of storage at `at`, at most `max` bytes: a run of stored
-    /// bytes, borrowed, or what is not stored up to the next run (or the
-    /// end), as one [`Chunk::Zero`].
+    /// The piece of storage at `at`, at most `max` bytes, borrowed: a
+    /// written word (from `at` to its end), a run up to the next written
+    /// word, or what is not stored up to the next run or word (or the end),
+    /// as one [`Chunk::Zero`].
     pub(crate) fn piece(&self, at: u64, max: u64) -> Chunk<'_> {
         let len = self.len as u64;
         let max = max.min(len.saturating_sub(at)).max(1);
         let Ok(rva) = usize::try_from(at) else {
             return Chunk::Zero(max);
         };
+        let next_patch = self.patches.get(self.first_patch_ending_after(rva));
+        if let Some(p) = next_patch
+            && p.start() <= rva
+        {
+            let from = rva - p.start();
+            let n = (8 - from).min(self.len - rva).min(max as usize);
+            return Chunk::Held(Cow::Borrowed(&p.bytes[from..from + n]));
+        }
+        let max = next_patch.map_or(max, |p| max.min((p.start() - rva) as u64));
         let index = self.first_ending_after(rva);
         match self.extents.get(index) {
             Some(e) if e.start() <= rva => {
@@ -631,6 +803,62 @@ impl SparseImage {
                 Chunk::Zero(stop.saturating_sub(at).clamp(1, max))
             }
         }
+    }
+
+    /// The chunk a reader of the image gets at `at`, at most `max` bytes:
+    /// [`piece`](Self::piece), except where written words cut the runs —
+    /// there the present bytes from `at` on, up to [`PATCHED_CHUNK`], are
+    /// copied into one owned chunk with the words in place (fix round 2,
+    /// C1). A moved `.text` is cut every few bytes; one chunk per piece was
+    /// a chunk per relocation site for a scanner.
+    pub(crate) fn chunk(&self, at: u64, max: u64) -> Chunk<'_> {
+        let piece = self.piece(at, max);
+        let Chunk::Held(Cow::Borrowed(bytes)) = &piece else {
+            return piece;
+        };
+        let rva = at as usize;
+        let max = max.min((self.len - rva) as u64) as usize;
+        let stop = rva + bytes.len();
+        if bytes.len() >= max {
+            return piece;
+        }
+        let p = self.patches.get(self.first_patch_ending_after(rva));
+        let cut_by_patch = p.is_some_and(|p| p.start() <= rva || p.start() == stop);
+        if !cut_by_patch {
+            return piece;
+        }
+        let end = self.held_end(rva, rva + max.min(PATCHED_CHUNK));
+        if end <= stop {
+            return piece;
+        }
+        let mut copy = vec![0u8; end - rva];
+        self.copy_into(rva, &mut copy);
+        Chunk::Held(Cow::Owned(copy))
+    }
+
+    /// [`ByteSource::slice`] over `source`, a view of this image, with the
+    /// written words in the way: a range that holds one is a gap at its
+    /// first byte, [`GapKind::Relocated`](crate::byte_source::GapKind::Relocated),
+    /// after whatever gap the bytes before it have (fix round 2, C1).
+    pub(crate) fn slice_unpatched<'s, S: ByteSource + ?Sized>(
+        &self,
+        source: &'s S,
+        at: u64,
+        len: u64,
+    ) -> Result<&'s [u8], crate::byte_source::SliceGap> {
+        use crate::byte_source::{GapKind, SliceGap, slice_by_chunks};
+        let start = usize::try_from(at).unwrap_or(usize::MAX);
+        let end = usize::try_from(at.saturating_add(len)).unwrap_or(usize::MAX);
+        let Some(first) = self.first_patched(start..end.min(self.len)) else {
+            return slice_by_chunks(source, at, len);
+        };
+        if first > start {
+            slice_by_chunks(source, at, (first - start) as u64)?;
+        }
+        Err(SliceGap {
+            at: first as u64,
+            kind: GapKind::Relocated,
+        })
     }
 }
 
@@ -701,8 +929,129 @@ impl fmt::Debug for SparseImage {
                     .map(|(s, e)| format!("{s:#x}..{e:#x}"))
                     .collect::<Vec<_>>(),
             )
+            .field("patches", &self.patches.len())
             .finish()
     }
+}
+
+/// Pages read out of a memory, each distinct page held once (task FUZZ-F1
+/// fix round 2, I3): the reader of a module in a memory — the image read
+/// back out of it, type recovery over it — pushes the pages it reads in
+/// address order, and a page whose bytes equal a page already held is a
+/// range of that page rather than a copy.
+///
+/// A memory holding an image whose sections all map one raw range of the
+/// file holds that range once per section: 65,535 sections over 12 KiB of a
+/// 2.6 MB file are 768 MiB of pages, and the two readers held 1.63 and
+/// 2.45 GB of them. Held once, they cost the distinct pages, which are the
+/// file's. A page is recognised by a hash of its eight-byte words and then
+/// compared whole, so two pages are one only when every byte agrees.
+#[derive(Default)]
+pub(crate) struct PageRuns {
+    /// The finished buffers, each a run of pages read one after another.
+    buffers: Vec<Arc<Vec<u8>>>,
+    /// The runs, ascending by RVA and disjoint: `(rva, buffer, start, len)`.
+    runs: Vec<(u32, usize, usize, usize)>,
+    /// The run being read: its RVA and its bytes so far.
+    open: Option<(u32, Vec<u8>)>,
+    /// Every full page held, by hash: `(buffer, offset)`, where a buffer
+    /// index equal to `buffers.len()` is the open run.
+    seen: std::collections::HashMap<u64, Vec<(usize, usize)>>,
+}
+
+/// The page [`PageRuns`] recognises: 4 KiB.
+const PAGE: usize = 0x1000;
+
+/// The longest run [`PageRuns`] grows before it starts another: 8 MiB, the
+/// most one reallocation copies (task FUZZ-F1).
+const RUN_LIMIT: usize = 8 << 20;
+
+impl PageRuns {
+    /// Hold `bytes`, read at `rva` (a page, or the tail of one at the end of
+    /// a range), after everything pushed before it.
+    pub(crate) fn push(&mut self, rva: u32, bytes: &[u8]) {
+        let hash = (bytes.len() == PAGE).then(|| page_hash(bytes));
+        if let Some(hash) = hash
+            && let Some(&(buffer, offset)) = self.seen.get(&hash).and_then(|candidates| {
+                candidates.iter().find(|&&(buffer, offset)| {
+                    let held = match self.buffers.get(buffer) {
+                        Some(held) => &held[offset..offset + PAGE],
+                        None => &self.open.as_ref().expect("the open run").1[offset..offset + PAGE],
+                    };
+                    held == bytes
+                })
+            })
+        {
+            self.finish();
+            match self.runs.last_mut() {
+                Some((at, b, start, len))
+                    if *b == buffer
+                        && *at as usize + *len == rva as usize
+                        && *start + *len == offset =>
+                {
+                    *len += PAGE;
+                }
+                _ => self.runs.push((rva, buffer, offset, PAGE)),
+            }
+            return;
+        }
+        let contiguous = self.open.as_ref().is_some_and(|(at, held)| {
+            *at as usize + held.len() == rva as usize && held.len() < RUN_LIMIT
+        });
+        if !contiguous {
+            self.finish();
+            self.open = Some((rva, Vec::new()));
+        }
+        let (_, held) = self.open.as_mut().expect("an open run");
+        let offset = held.len();
+        held.extend_from_slice(bytes);
+        if let Some(hash) = hash {
+            self.seen
+                .entry(hash)
+                .or_default()
+                .push((self.buffers.len(), offset));
+        }
+    }
+
+    /// Close the open run, if any: its bytes become a buffer of their own.
+    fn finish(&mut self) {
+        if let Some((rva, held)) = self.open.take() {
+            let len = held.len();
+            self.buffers.push(Arc::new(held));
+            self.runs.push((rva, self.buffers.len() - 1, 0, len));
+        }
+    }
+
+    /// The runs, ascending: `(rva, buffer, range of the buffer)`.
+    pub(crate) fn into_runs(mut self) -> Vec<(u32, Arc<Vec<u8>>, Range<usize>)> {
+        self.finish();
+        let buffers = std::mem::take(&mut self.buffers);
+        self.runs
+            .into_iter()
+            .map(|(rva, buffer, start, len)| {
+                (rva, Arc::clone(&buffers[buffer]), start..start + len)
+            })
+            .collect()
+    }
+
+    /// The runs as pieces of a [`SparseImage`].
+    pub(crate) fn into_pieces(self) -> Vec<(u32, Bytes)> {
+        self.into_runs()
+            .into_iter()
+            .map(|(rva, buffer, range)| (rva, Bytes::shared(&buffer, range)))
+            .collect()
+    }
+}
+
+/// A hash of a page's eight-byte words: enough to find a page already held
+/// in one lookup, the comparison deciding.
+fn page_hash(page: &[u8]) -> u64 {
+    let (words, _) = page.as_chunks::<8>();
+    words.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, word| {
+        (hash ^ u64::from_le_bytes(*word))
+            .wrapping_mul(0x0000_0100_0000_01b3)
+            .rotate_left(29)
+    })
 }
 
 #[cfg(test)]
@@ -808,10 +1157,10 @@ mod tests {
         assert_ne!(SparseImage::zeroed(1), SparseImage::zeroed(2));
     }
 
-    /// Two runs over one shared buffer (addendum 3): a write into one gives
-    /// the aligned span it touches a buffer of its own, so neither the other
-    /// run nor the shared bytes change, and `cover` does the same for many
-    /// spans in one pass.
+    /// Two runs over one shared buffer (addendum 3): a write into one is a
+    /// patch of the words it touches (fix round 2, C1), so neither the other
+    /// run nor the shared bytes change and no run is split, and `cover`
+    /// patches many words in one pass.
     #[test]
     fn a_write_into_a_shared_run_reaches_no_other_run_over_the_same_bytes() {
         let file = Arc::new((0..0x100u32).map(|i| i as u8).collect::<Vec<u8>>());
@@ -831,17 +1180,21 @@ mod tests {
         want[0x100e..0x1012].fill(0xAA);
         assert_eq!(image.to_flat(), want);
         assert_eq!(file[0x0e..0x12], [0x0e, 0x0f, 0x10, 0x11]);
-        assert!(image.holds(0x1008..0x1018));
-        assert!(!image.holds(0x1018..0x1020));
+        let rvas = |image: &SparseImage| image.patches.iter().map(|p| p.rva).collect::<Vec<_>>();
+        assert_eq!(rvas(&image), [0x1008, 0x1010]);
+        assert_eq!(image.run_count(), 2);
         image.cover([(0x2004, 0x2006), (0x20e0, 0x20e8), (0x2ff0, 0x2ff8)]);
         assert_eq!(image.to_flat(), want);
-        assert!(image.holds(0x2000..0x2008));
-        assert!(image.holds(0x20e0..0x20e8));
-        assert!(!image.holds(0x2040..0x2048));
+        assert_eq!(rvas(&image), [0x1008, 0x1010, 0x2000, 0x20e0, 0x2ff0]);
         assert!(image.write(0x20e4, &[0xBB; 2]));
         want[0x20e4..0x20e6].fill(0xBB);
         assert_eq!(image.to_flat(), want);
         assert_eq!(file[0xf4..0xf6], [0xf4, 0xf5]);
+        assert_eq!(image.run_count(), 2);
+        assert_eq!(image.patch_count(), 5);
+        // A slice stops at the first written word; the chunks carry it.
+        assert_eq!(image.first_patched(0x1000..0x1100), Some(0x1008));
+        assert_eq!(image.first_patched(0x1020..0x1100), None);
     }
 
     proptest::proptest! {
@@ -906,15 +1259,18 @@ mod tests {
     }
 
     /// What an image's storage costs: its runs, and the bytes it owns (a
-    /// shared run's bytes are the file's, held once).
+    /// shared run's bytes are the file's, held once) with its patches.
     fn cost(image: &SparseImage) -> (usize, usize) {
         let owned = image
             .extents
             .iter()
             .filter(|e| matches!(e.bytes, Bytes::Owned(_)))
             .map(|e| e.bytes.len())
-            .sum();
-        (image.extents.len(), owned)
+            .sum::<usize>();
+        (
+            image.extents.len(),
+            owned + image.patches.len() * std::mem::size_of::<Patch>(),
+        )
     }
 
     #[test]

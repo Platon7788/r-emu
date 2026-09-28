@@ -143,7 +143,8 @@ pub fn held_pages(image: &PeImage) -> u64 {
 /// extent, which is the test's allocation and not the reader's.
 const MAX_DUMP: u64 = 64 << 20;
 
-/// This thread's CPU time per byte the loader copies (in pages), and per
+/// This thread's CPU time per byte of the file (fix round 2, I3: it was per byte
+/// the loader copies, in pages, which aliasing sections multiply), and per
 /// input, that [`check`] allows over all its doors together.
 ///
 /// * **The base** (task FUZZ-F1 round 1): measured in the replay's debug
@@ -242,14 +243,14 @@ pub fn check(file: &[u8]) -> Result<Checked, String> {
         size_of_image = image.size_of_image();
         // The image's bytes walked through the read API, as a scanner walks
         // them (fix round 2, I2): one chunk after another, to its end.
-        let (out, measured) = door(|| {
+        let (walked, measured) = door(|| {
             use rdex::byte_source::ByteSource as _;
             image
                 .chunks(0, image.size_of_image())
                 .map(|chunk| chunk.len())
                 .sum::<u64>()
         });
-        drop(out);
+        assert_eq!(walked, image.size_of_image(), "the chunks cover the image");
         doors.push(("ByteSource::chunks", measured));
         let memory = image.as_memory();
         let base = image.base();
@@ -286,14 +287,13 @@ pub fn check(file: &[u8]) -> Result<Checked, String> {
     let sections = section_count(file);
     let mut over: Vec<String> = doors
         .iter()
-        .filter_map(|(name, d)| {
-            (d.usage.peak as u64 > limit).then(|| {
-                format!(
-                    "{name}: a file of {} bytes and {sections} sections held {} bytes at its peak, above the bound of {limit} (8 per byte of the file, 256 per section, and 8 MiB)",
-                    file.len(),
-                    d.usage.peak
-                )
-            })
+        .filter(|(_, d)| d.usage.peak as u64 > limit)
+        .map(|(name, d)| {
+            format!(
+                "{name}: a file of {} bytes and {sections} sections held {} bytes at its peak, above the bound of {limit} (8 per byte of the file, 256 per section, and 8 MiB)",
+                file.len(),
+                d.usage.peak
+            )
         })
         .collect();
     let cpu: std::time::Duration = doors.iter().map(|(_, d)| d.cpu).sum();

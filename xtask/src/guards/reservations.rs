@@ -785,12 +785,6 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
     // buffers sized by SizeOfImage are gone, and a reintroduced one is
     // refused by `no_rdex_reader_sizes_a_buffer_by_the_declared_image` ---
     (
-        "pe_image.rs",
-        "end - start",
-        1,
-        "copy_runs: one stretch of touching runs the loader's source holds — a slice of the file, or pages read out of memory — copied at its exact size: bytes present",
-    ),
-    (
         "sparse_image.rs",
         "range.len()",
         1,
@@ -801,12 +795,6 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
         "self.len",
         1,
         "NOT bytes present, by name: SparseImage::to_flat, the flat buffer a test or a consumer asks for and pays for; no rdex reader calls it (no_rdex_reader_sizes_a_buffer_by_the_declared_image)",
-    ),
-    (
-        "sparse_image.rs",
-        "end - start",
-        1,
-        "SparseImage::cover: zero fill made present for a write — the caller's write, or a relocation site widened to eight-byte alignment (at most 16 bytes a site, a site two bytes of .reloc)",
     ),
     (
         "rtti/scan.rs",
@@ -835,9 +823,15 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "sparse_image.rs",
-        "old.len() + gaps.len() + 2 * owned.len()",
+        "old.len() + fresh.len()",
         1,
-        "SparseImage::cover's rebuilt run list: the runs already held, the gaps and the shared parts already found (a shared run split in at most three per part)",
+        "SparseImage::patch_words merging the patch table: the patches already held and the words already collected, one per relocation site (fix round 2, C1)",
+    ),
+    (
+        "sparse_image.rs",
+        "end - rva",
+        1,
+        "SparseImage::chunk assembling the bytes a patch cuts: at most PATCHED_CHUNK (64 KiB), clipped to the present bytes and the caller's max (fix round 2, C1)",
     ),
     (
         "sparse_image.rs",

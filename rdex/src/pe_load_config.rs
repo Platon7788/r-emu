@@ -550,9 +550,7 @@ fn read_rva_table(
     // held 18 MB for a file of 2 KB (the image oracle's finding). Every
     // table a linker writes lies in one run of the image's bytes, and is
     // read whole, as before.
-    if bytes.holds(start..end)
-        && let Some(table) = bytes.lend(start..end)
-    {
+    if let Some(table) = bytes.lend(start..end) {
         return Ok(table.chunks_exact(stride).map(entry).collect());
     }
     let mut out = Vec::new();

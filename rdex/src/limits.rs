@@ -135,6 +135,17 @@ pub const MAX_DEBUG_PAYLOAD_SIZE: u32 = 64 * 1024;
 /// `pe_seeds.rs` read through).
 pub const MAX_TLS_CALLBACKS: usize = 4096;
 
+/// The most truncated sections a lenient load names one entry each in its
+/// diagnostics: 16, then one entry counting the rest —
+/// [`PeImage::truncated_ranges`](crate::pe_image::PeImage::truncated_ranges)
+/// lists every one. An entry is about a kilobyte, and 65,535 sections whose
+/// raw data all lie past the end of the file held 70 MB of them (task
+/// FUZZ-F1 fix round 2).
+///
+/// Enforced by `pe_image.rs` (`PeImage::load_with` under
+/// `TruncatedFilePolicy::MapWhatIsThere`).
+pub const MAX_TRUNCATED_ENTRIES: usize = 16;
+
 /// The most entries any one of the load config's Guard tables — the CFG
 /// function table, the EH-continuation table, the address-taken IAT entry
 /// table, the long-jump target table — or the PE32 SafeSEH handler table

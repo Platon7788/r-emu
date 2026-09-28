@@ -2070,6 +2070,7 @@ mod oracle {
                     Chunk::Unmapped(_) => "unmapped",
                     Chunk::Truncated(_) => "truncated",
                     Chunk::Absent(_) => "absent",
+                    _ => "a state this oracle does not know",
                 };
                 let mut fail = |what: String| failures.push(format!("{name} ({bits}-bit): {what}"));
                 match load {
