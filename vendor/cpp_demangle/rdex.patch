@@ -81,7 +81,7 @@
 +
          if new_recursion_level >= self.max_recursion {
              log!("Hit too much recursion at level {}", self.max_recursion);
-+            self.state.set(state);
++            self.state.set(state); // rdex
              Err(error::Error::TooMuchRecursion)
          } else {
              state.recursion_level = new_recursion_level;
@@ -238,7 +238,7 @@
  #[repr(C)]
  pub struct ParseOptions {
      recursion_limit: Option<NonZeroU32>,
-+    step_limit: Option<NonZeroU32>,
++    step_limit: Option<NonZeroU32>, // rdex
  }
  
  impl ParseOptions {
@@ -339,7 +339,7 @@
              let input = IndexStr::new(raw.as_ref());
  
 -            let (parsed, tail) = ast::MangledName::parse(&ctx, &mut substitutions, input)?;
-+            let parsed = ast::MangledName::parse(&ctx, &mut substitutions, input);
++            let parsed = ast::MangledName::parse(&ctx, &mut substitutions, input); // rdex
 +            let (parsed, tail) = within_step_budget(&ctx, parsed)?;
              debug_assert!(ctx.recursion_level() == 0);
  
@@ -353,7 +353,7 @@
 +        let ctx = ParseContext::new(options.with_default_step_limit(input.as_ref().len()));
          let idx_str = IndexStr::new(input.as_ref());
 -        let (parsed, tail) = ast::MangledName::parse(&ctx, &mut substitutions, idx_str)?;
-+        let parsed = ast::MangledName::parse(&ctx, &mut substitutions, idx_str);
++        let parsed = ast::MangledName::parse(&ctx, &mut substitutions, idx_str); // rdex
 +        let (parsed, tail) = within_step_budget(&ctx, parsed)?;
          debug_assert!(ctx.recursion_level() == 0);
  

@@ -17,7 +17,7 @@
  
  use alloc::borrow::Cow;
  use alloc::boxed::Box;
-+use alloc::rc::Rc;
++use alloc::rc::Rc; // rdex
  use alloc::string::String;
  use alloc::string::{FromUtf8Error, ToString};
  use alloc::vec::Vec;
@@ -139,7 +139,7 @@
  }
  
  impl fmt::Debug for Name<'_> {
-@@ -374,14 +459,43 @@
+@@ -374,14 +459,44 @@
      LocalStaticThreadGuard(Option<u32>),
  }
  
@@ -149,11 +149,12 @@
 +#[derive(Clone, Debug)]
  pub struct NameSequence<'a> {
 -    pub names: Vec<Name<'a>>,
-+    pub names: Rc<Vec<Name<'a>>>,
++    pub names: Rc<Vec<Name<'a>>>, // rdex
  }
  
 -#[derive(Clone, Debug, PartialEq)]
 +impl PartialEq for NameSequence<'_> {
++    // rdex
 +    fn eq(&self, other: &Self) -> bool {
 +        if Rc::ptr_eq(&self.names, &other.names) {
 +            return true;
@@ -174,7 +175,7 @@
 +#[derive(Clone, Debug)]
  pub struct Params<'a> {
 -    pub types: Vec<Type<'a>>,
-+    pub types: Rc<Vec<Type<'a>>>,
++    pub types: Rc<Vec<Type<'a>>>, // rdex
 +}
 +
 +impl PartialEq for Params<'_> {
@@ -187,7 +188,7 @@
  }
  
  #[derive(Clone, Debug, PartialEq)]
-@@ -483,9 +597,70 @@
+@@ -483,9 +598,70 @@
      memorized_names: Vec<Name<'a>>,
  
      memorized_types: Vec<Type<'a>>,
@@ -258,13 +259,13 @@
      fn fail(&self, s: &'static str) -> Error {
          Error::new_parse_error(Cow::Borrowed(s), self.input, self.offset)
      }
-@@ -494,7 +669,15 @@
+@@ -494,7 +670,15 @@
          Error::new_parse_error(Cow::Owned(format!("{}", args)), self.input, self.offset)
      }
  
 +    // rdex: counted (README.md, "The depth counter").
      fn parse(&mut self) -> Result<ParseResult<'a>> {
-+        self.enter()?;
++        self.enter()?; // rdex
 +        let result = self.parse_uncounted();
 +        self.depth -= 1;
 +        result
@@ -274,7 +275,7 @@
          // MSVC-style mangled symbols must start with b'?'.
          if !self.consume(b"?") {
              return Err(self.fail("does not start with b'?'"));
-@@ -505,7 +688,10 @@
+@@ -505,7 +689,10 @@
              return Ok(ParseResult {
                  symbol: Symbol {
                      name,
@@ -286,7 +287,7 @@
                  },
                  symbol_type: Type::None,
              });
-@@ -536,7 +722,10 @@
+@@ -536,7 +723,10 @@
              return Ok(ParseResult {
                  symbol: Symbol {
                      name,
@@ -298,7 +299,7 @@
                  },
                  symbol_type: Type::None,
              });
-@@ -741,6 +930,17 @@
+@@ -741,6 +931,17 @@
          }
      }
  
@@ -316,7 +317,7 @@
      fn read_encoded_string(&mut self, char_bytes: i32) -> Result<Type<'a>> {
          let byte_length = self.read_number()?; // including null terminator
          let _crc = self.read_number()?;
-@@ -760,9 +960,14 @@
+@@ -760,9 +961,14 @@
                              let v = b",/\\:. \n\t'-";
                              v[(c - b'0') as usize]
                          }
@@ -328,12 +329,12 @@
                          b'$' => {
 -                            let high = self.get()? - b'A';
 -                            let low = self.get()? - b'A';
-+                            let high = self.hex_digit_a_to_p()?;
++                            let high = self.hex_digit_a_to_p()?; // rdex
 +                            let low = self.hex_digit_a_to_p()?;
                              (high << 4) | low
                          }
                          _ => {
-@@ -846,29 +1051,65 @@
+@@ -846,29 +1052,66 @@
  
      // First 10 strings can be referenced by special names ?0, ?1, ..., ?9.
      // Memorize it.
@@ -359,7 +360,7 @@
 +        self.compare_steps += extra;
 +        if !found {
              self.memorized_names.push(n.clone());
-+            self.memorized_name_depths.push(depth);
++            self.memorized_name_depths.push(depth); // rdex
          }
      }
 -    fn memorize_type(&mut self, t: &Type<'a>) {
@@ -367,6 +368,7 @@
 -        // might do unexpected things in subtle cases. It's not a pure string equality check.
 -        if self.memorized_types.len() < 10 && !self.memorized_types.contains(t) {
 +    fn memorize_type(&mut self, t: &Type<'a>, depth: usize) {
++        // rdex
 +        if self.memorized_types.len() >= 10 {
 +            return;
 +        }
@@ -379,13 +381,13 @@
 +        self.compare_steps += extra;
 +        if !found {
              self.memorized_types.push(t.clone());
-+            self.memorized_type_depths.push(depth);
++            self.memorized_type_depths.push(depth); // rdex
          }
      }
  
 +    // rdex: counted.
      fn read_template_name(&mut self) -> Result<Name<'a>> {
-+        self.enter()?;
++        self.enter()?; // rdex
 +        let result = self.read_template_name_uncounted();
 +        self.depth -= 1;
 +        result
@@ -402,12 +404,12 @@
          let template_params = self.read_params()?;
          let _ = mem::replace(&mut self.memorized_names, saved_memorized_names);
          let _ = mem::replace(&mut self.memorized_types, saved_memorized_types);
-+        self.memorized_name_depths = saved_name_depths;
++        self.memorized_name_depths = saved_name_depths; // rdex
 +        self.memorized_type_depths = saved_type_depths;
          Ok(Name::Template(Box::new(name), template_params))
      }
  
-@@ -878,14 +1119,17 @@
+@@ -878,14 +1121,17 @@
              if i >= self.memorized_names.len() {
                  return Err(self.fail("name reference too large"));
              }
@@ -422,12 +424,12 @@
                      if self.consume(b"$") {
 -                        let name = self.read_template_name()?;
 -                        self.memorize_name(&name);
-+                        let (name, depth) = self.measured(|s| s.read_template_name())?;
++                        let (name, depth) = self.measured(|s| s.read_template_name())?; // rdex
 +                        self.memorize_name(&name, depth);
                          name
                      } else if self.consume(b"A") {
                          let id = if self.consume(b"0x") {
-@@ -899,16 +1143,16 @@
+@@ -899,16 +1145,16 @@
                          };
                          self.expect(b"@")?;
                          let memorize = id.is_some();
@@ -435,7 +437,7 @@
 +                        let name = Name::AnonymousNamespace(id.map(Rc::<str>::from)); // rdex: task H1, README.md
                          if memorize {
 -                            self.memorize_name(&name);
-+                            self.memorize_name(&name, 0);
++                            self.memorize_name(&name, 0); // rdex
                          }
                          name
                      } else if self.consume(b"Q") {
@@ -443,11 +445,11 @@
                          self.expect(b"@")?;
                          let name = Name::AsInterface(name);
 -                        self.memorize_name(&name);
-+                        self.memorize_name(&name, 0);
++                        self.memorize_name(&name, 0); // rdex
                          name
                      } else {
                          let discriminator = self.read_number()?;
-@@ -920,7 +1164,7 @@
+@@ -920,7 +1166,7 @@
              // Non-template functions or classes.
              let name = self.read_string()?;
              let name = Name::NonTemplate(name);
@@ -456,7 +458,7 @@
              name
          };
          Ok(name)
-@@ -932,11 +1176,14 @@
+@@ -932,11 +1178,14 @@
              if i >= self.memorized_names.len() {
                  return Err(self.fail("name reference too large"));
              }
@@ -466,14 +468,14 @@
              self.memorized_names[i].clone()
          } else if self.consume(b"?$") {
 -            let name = self.read_template_name()?;
-+            let (name, depth) = self.measured(|s| s.read_template_name())?;
++            let (name, depth) = self.measured(|s| s.read_template_name())?; // rdex
              if !function {
 -                self.memorize_name(&name);
-+                self.memorize_name(&name, depth);
++                self.memorize_name(&name, depth); // rdex
              }
              name
          } else if self.consume(b"?") {
-@@ -945,7 +1192,7 @@
+@@ -945,7 +1194,7 @@
              // Non-template functions or classes.
              let name = self.read_string()?;
              let name = Name::NonTemplate(name);
@@ -482,7 +484,7 @@
              name
          };
          Ok(name)
-@@ -957,7 +1204,10 @@
+@@ -957,7 +1206,10 @@
              let name = self.read_nested_name()?;
              names.push(name);
          }
@@ -494,7 +496,7 @@
      }
  
      // Parses a name in the form of A@B@C@@ which represents C::B::A.
-@@ -1297,7 +1547,15 @@
+@@ -1297,7 +1549,15 @@
      }
  
      // Reads a variable type.
@@ -511,7 +513,7 @@
          if self.consume(b"W4") {
              let name = self.read_name(false)?;
              return Ok(Type::Enum(name, sc));
-@@ -1373,6 +1631,9 @@
+@@ -1373,6 +1633,9 @@
                  return Err(self.fail_args(format_args!("invalid backreference: {}", n)));
              }
  
@@ -521,13 +523,13 @@
              return Ok(self.memorized_types[n as usize].clone());
          }
  
-@@ -1442,7 +1703,15 @@
+@@ -1442,7 +1705,15 @@
          Ok(array)
      }
  
 +    // rdex: counted.
      fn read_nested_array(&mut self, dimension: i32) -> Result<(Type<'a>, StorageClass)> {
-+        self.enter()?;
++        self.enter()?; // rdex
 +        let result = self.read_nested_array_uncounted(dimension);
 +        self.depth -= 1;
 +        result
@@ -537,7 +539,7 @@
          if dimension > 0 {
              let len = self.read_number()?;
              let (inner_array, storage_class) = self.read_nested_array(dimension - 1)?;
-@@ -1486,18 +1755,22 @@
+@@ -1486,18 +1757,22 @@
                      return Err(self.fail_args(format_args!("invalid backreference: {}", n)));
                  }
                  // println!("reading a type from memorized_types[{}]. full list: {:#?}", n, self.memorized_types);
@@ -558,11 +560,11 @@
              // memorizing them doesn't save anything.
              if len - self.remaining.len() > 1 {
 -                self.memorize_type(&param_type);
-+                self.memorize_type(&param_type, depth);
++                self.memorize_type(&param_type, depth); // rdex
              }
              params.push(param_type);
          }
-@@ -1509,14 +1782,17 @@
+@@ -1509,14 +1784,17 @@
          } else {
              self.expect(b"@")?;
          }
@@ -578,15 +580,15 @@
          let params = if self.consume(b"X") {
              Params {
 -                types: vec![Type::Void(StorageClass::empty())],
-+                types: Rc::new(vec![Type::Void(StorageClass::empty())]),
++                types: Rc::new(vec![Type::Void(StorageClass::empty())]), // rdex
              }
          } else {
              self.read_params()?
-@@ -1528,28 +1804,477 @@
+@@ -1528,28 +1806,478 @@
      }
  }
  
-+/// How much work one demangle did. Counts, not time.
++/// How much work one demangle did. Counts, not time. (rdex)
 +///
 +/// `nodes` is the type and name nodes of the parsed tree, with a shared
 +/// parameter list counted once. `visits` is how many times the serializer
@@ -905,10 +907,9 @@
 +
  pub fn demangle(input: &str, flags: DemangleFlags) -> Result<String> {
 -    Ok(serialize(&parse(input)?, flags))
-+    demangle_with_output_limit(input, flags, MAX_OUTPUT)
- }
- 
--pub fn parse(input: &str) -> Result<ParseResult> {
++    demangle_with_output_limit(input, flags, MAX_OUTPUT) // rdex
++}
++
 +/// rdex: [`demangle`] with the caller's output cap. A rendering that would
 +/// pass `limit` bytes is [`Error::is_output_exceeded`] and nothing longer
 +/// than `limit` is allocated for it. `limit` is what rdex sets
@@ -923,8 +924,9 @@
 +
 +pub fn parse(input: &str) -> Result<ParseResult<'_>> {
 +    parse_with_limit(input, MAX_DEPTH).map(|(result, _, _)| result)
-+}
-+
+ }
+ 
+-pub fn parse(input: &str) -> Result<ParseResult> {
 +/// rdex: the effective depth `input` reaches under [`MAX_DEPTH`].
 +///
 +/// The same limit as [`parse`]: a name that would nest deeper is
@@ -941,7 +943,7 @@
          offset: 0,
          memorized_names: Vec::with_capacity(10),
          memorized_types: Vec::with_capacity(10),
-+        depth: 0,
++        depth: 0, // rdex
 +        high: 0,
 +        limit,
 +        memorized_name_depths: Vec::with_capacity(10),
@@ -949,7 +951,7 @@
 +        compare_steps: 0,
      };
 -    state.parse()
-+    let result = state.parse()?;
++    let result = state.parse()?; // rdex
 +    Ok((result, state.high, state.compare_steps))
  }
  
@@ -957,7 +959,7 @@
 -    let mut s = Vec::new();
 -    {
 -        let mut serializer = Serializer { flags, w: &mut s };
-+    // Upstream's contract: the whole rendering, and this function does not
++    // Upstream's contract: the whole rendering, and this function does not (rdex)
 +    // fail. `usize::MAX` is that budget. Invalid UTF-8 in a copied name is
 +    // replaced the way `String::from_utf8_lossy` always did, not dropped.
 +    // The bounded entry points are [`demangle`] and
@@ -976,7 +978,7 @@
 +            visit_limit: visit_budget(limit),
 +        };
          serializer.serialize(input);
-+        serializer.visits
++        serializer.visits // rdex
 +    };
 +    (w, visits)
 +}
@@ -991,7 +993,8 @@
 +                capacity: w.buf.capacity(),
 +            },
 +        });
-+    }
+     }
+-    String::from_utf8(s).unwrap_or_else(|s| String::from_utf8_lossy(s.as_bytes()).into_owned())
 +    String::from_utf8(w.buf).map_err(Into::into)
 +}
 +
@@ -1062,12 +1065,12 @@
 +            self.buf.reserve_exact(cap - self.buf.len());
 +        }
 +        true
-     }
--    String::from_utf8(s).unwrap_or_else(|s| String::from_utf8_lossy(s.as_bytes()).into_owned())
++    }
++    // rdex: upstream lines removed here (README.md)
  }
  
  // Converts an AST to a string.
-@@ -1571,11 +2296,16 @@
+@@ -1571,11 +2299,17 @@
  // function and write_post() writes an parameter list.
  struct Serializer<'a> {
      flags: DemangleFlags,
@@ -1080,12 +1083,13 @@
  impl Serializer<'_> {
      fn serialize(&mut self, parse_result: &ParseResult) {
 +        if self.w.exceeded {
++            // rdex
 +            return;
 +        }
          if !self
              .flags
              .intersects(DemangleFlags::NAME_ONLY | DemangleFlags::NO_FUNCTION_RETURNS)
-@@ -1589,6 +2319,10 @@
+@@ -1589,6 +2323,10 @@
      }
  
      fn write_calling_conv(&mut self, calling_conv: &CallingConv) {
@@ -1096,7 +1100,7 @@
          match self.w.last() {
              Some(b' ') | Some(b'(') => {}
              _ => self.w.push(b' '),
-@@ -1617,8 +2351,26 @@
+@@ -1617,8 +2355,27 @@
          }
      }
  
@@ -1118,12 +1122,13 @@
      // Write the "first half" of a given type.
      fn write_pre(&mut self, t: &Type) {
 +        if !self.note_visit() {
++            // rdex
 +            return;
 +        }
          let storage_class = match t {
              Type::None => return,
              Type::MemberFunction(func_class, calling_conv, _, _, ref inner) => {
-@@ -1916,6 +2668,10 @@
+@@ -1916,6 +2673,10 @@
      }
  
      fn write_memfn_qualifiers(&mut self, sc: StorageClass) {
@@ -1134,7 +1139,7 @@
          let with_ptr64 = self.flags.contains(DemangleFlags::WITH_PTR64);
          if self.flags.contains(DemangleFlags::NO_THISTYPE) {
              // TODO: should probably check for NO_CV_THISTYPE and NO_MS_THISTYPE
-@@ -1943,11 +2699,15 @@
+@@ -1943,11 +2704,15 @@
  
      // Write the "second half" of a given type.
      fn write_post(&mut self, t: &Type) {
@@ -1147,11 +1152,11 @@
              | Type::NonMemberFunction(_, ref params, sc, ref return_type) => {
                  self.w.push(b'(');
 -                self.write_types(&params.types);
-+                self.write_types(params.types.as_slice());
++                self.write_types(params.types.as_slice()); // rdex
                  self.w.push(b')');
  
                  self.write_memfn_qualifiers(sc);
-@@ -1955,7 +2715,7 @@
+@@ -1955,7 +2720,7 @@
              }
              Type::MemberFunctionPointer(_, _, _, ref params, sc, ref return_type) => {
                  self.w.extend(b")(");
@@ -1160,7 +1165,7 @@
                  self.w.push(b')');
  
                  self.write_post(return_type);
-@@ -2016,6 +2776,10 @@
+@@ -2016,6 +2781,10 @@
              .filter(|x| **x != Type::EmptyParameterPack)
              .enumerate()
          {
@@ -1171,7 +1176,7 @@
              if idx > 0 {
                  self.w.push(b',');
                  if self.flags.contains(DemangleFlags::SPACE_AFTER_COMMA) {
-@@ -2028,6 +2792,10 @@
+@@ -2028,6 +2797,10 @@
      }
  
      fn write_class(&mut self, names: &Symbol, s: &str) {
@@ -1182,7 +1187,7 @@
          if !self.flags.contains(DemangleFlags::NO_CLASS_TYPE) {
              self.w.extend(s.as_bytes());
              self.w.push(b' ');
-@@ -2192,6 +2960,10 @@
+@@ -2192,6 +2965,10 @@
      }
  
      fn write_one_name(&mut self, name: &Name) {
@@ -1193,7 +1198,7 @@
          match *name {
              Name::Md5(name) => {
                  self.w.extend(b"??@");
-@@ -2231,6 +3003,10 @@
+@@ -2231,6 +3008,10 @@
      }
  
      fn write_scope(&mut self, names: &NameSequence) {
@@ -1204,7 +1209,7 @@
          // Print out namespaces or outer class names.
          let mut i = names.names.iter().rev();
          if let Some(name) = i.next() {
-@@ -2244,6 +3020,10 @@
+@@ -2244,6 +3025,10 @@
  
      // Write a name read by read_name().
      fn write_name(&mut self, names: &Symbol, ty: Option<&Type<'_>>) {
@@ -1215,7 +1220,7 @@
          if !self.flags.contains(DemangleFlags::SPACE_BEFORE_POINTER) {
              self.write_space_pre();
          } else {
-@@ -2337,9 +3117,13 @@
+@@ -2337,9 +3122,13 @@
      }
  
      fn write_tmpl_params(&mut self, params: &Params<'_>) {
@@ -1226,7 +1231,7 @@
          self.w.push(b'<');
          if !params.types.is_empty() {
 -            self.write_types(&params.types);
-+            self.write_types(params.types.as_slice());
++            self.write_types(params.types.as_slice()); // rdex
              if let Some(&b'>') = self.w.last() {
                  self.w.push(b' ');
              }

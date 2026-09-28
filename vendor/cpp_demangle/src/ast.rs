@@ -250,7 +250,7 @@ impl ParseContext {
 
         if new_recursion_level >= self.max_recursion {
             log!("Hit too much recursion at level {}", self.max_recursion);
-            self.state.set(state);
+            self.state.set(state); // rdex
             Err(error::Error::TooMuchRecursion)
         } else {
             state.recursion_level = new_recursion_level;

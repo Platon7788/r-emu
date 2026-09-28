@@ -39,7 +39,7 @@ extern crate alloc;
 
 use alloc::borrow::Cow;
 use alloc::boxed::Box;
-use alloc::rc::Rc;
+use alloc::rc::Rc; // rdex
 use alloc::string::String;
 use alloc::string::{FromUtf8Error, ToString};
 use alloc::vec::Vec;
@@ -463,10 +463,11 @@ pub enum Operator<'a> {
 /// as [`Params`]: a back-reference must not copy one name per component.
 #[derive(Clone, Debug)]
 pub struct NameSequence<'a> {
-    pub names: Rc<Vec<Name<'a>>>,
+    pub names: Rc<Vec<Name<'a>>>, // rdex
 }
 
 impl PartialEq for NameSequence<'_> {
+    // rdex
     fn eq(&self, other: &Self) -> bool {
         if Rc::ptr_eq(&self.names, &other.names) {
             return true;
@@ -486,7 +487,7 @@ impl PartialEq for NameSequence<'_> {
 /// upstream would have memorised are the same ten.
 #[derive(Clone, Debug)]
 pub struct Params<'a> {
-    pub types: Rc<Vec<Type<'a>>>,
+    pub types: Rc<Vec<Type<'a>>>, // rdex
 }
 
 impl PartialEq for Params<'_> {
@@ -671,7 +672,7 @@ impl<'a> ParserState<'a> {
 
     // rdex: counted (README.md, "The depth counter").
     fn parse(&mut self) -> Result<ParseResult<'a>> {
-        self.enter()?;
+        self.enter()?; // rdex
         let result = self.parse_uncounted();
         self.depth -= 1;
         result
@@ -966,7 +967,7 @@ impl<'a> ParserState<'a> {
                         // which panics in a debug build and wraps in a
                         // release build (README.md, "The string escape").
                         b'$' => {
-                            let high = self.hex_digit_a_to_p()?;
+                            let high = self.hex_digit_a_to_p()?; // rdex
                             let low = self.hex_digit_a_to_p()?;
                             (high << 4) | low
                         }
@@ -1069,10 +1070,11 @@ impl<'a> ParserState<'a> {
         self.compare_steps += extra;
         if !found {
             self.memorized_names.push(n.clone());
-            self.memorized_name_depths.push(depth);
+            self.memorized_name_depths.push(depth); // rdex
         }
     }
     fn memorize_type(&mut self, t: &Type<'a>, depth: usize) {
+        // rdex
         if self.memorized_types.len() >= 10 {
             return;
         }
@@ -1085,13 +1087,13 @@ impl<'a> ParserState<'a> {
         self.compare_steps += extra;
         if !found {
             self.memorized_types.push(t.clone());
-            self.memorized_type_depths.push(depth);
+            self.memorized_type_depths.push(depth); // rdex
         }
     }
 
     // rdex: counted.
     fn read_template_name(&mut self) -> Result<Name<'a>> {
-        self.enter()?;
+        self.enter()?; // rdex
         let result = self.read_template_name_uncounted();
         self.depth -= 1;
         result
@@ -1108,7 +1110,7 @@ impl<'a> ParserState<'a> {
         let template_params = self.read_params()?;
         let _ = mem::replace(&mut self.memorized_names, saved_memorized_names);
         let _ = mem::replace(&mut self.memorized_types, saved_memorized_types);
-        self.memorized_name_depths = saved_name_depths;
+        self.memorized_name_depths = saved_name_depths; // rdex
         self.memorized_type_depths = saved_type_depths;
         Ok(Name::Template(Box::new(name), template_params))
     }
@@ -1128,7 +1130,7 @@ impl<'a> ParserState<'a> {
                 Some(b'?') => Name::ParsedName(Box::new(self.parse()?)),
                 _ => {
                     if self.consume(b"$") {
-                        let (name, depth) = self.measured(|s| s.read_template_name())?;
+                        let (name, depth) = self.measured(|s| s.read_template_name())?; // rdex
                         self.memorize_name(&name, depth);
                         name
                     } else if self.consume(b"A") {
@@ -1145,14 +1147,14 @@ impl<'a> ParserState<'a> {
                         let memorize = id.is_some();
                         let name = Name::AnonymousNamespace(id.map(Rc::<str>::from)); // rdex: task H1, README.md
                         if memorize {
-                            self.memorize_name(&name, 0);
+                            self.memorize_name(&name, 0); // rdex
                         }
                         name
                     } else if self.consume(b"Q") {
                         let name = self.read_string()?;
                         self.expect(b"@")?;
                         let name = Name::AsInterface(name);
-                        self.memorize_name(&name, 0);
+                        self.memorize_name(&name, 0); // rdex
                         name
                     } else {
                         let discriminator = self.read_number()?;
@@ -1181,9 +1183,9 @@ impl<'a> ParserState<'a> {
             self.reach(replayed)?;
             self.memorized_names[i].clone()
         } else if self.consume(b"?$") {
-            let (name, depth) = self.measured(|s| s.read_template_name())?;
+            let (name, depth) = self.measured(|s| s.read_template_name())?; // rdex
             if !function {
-                self.memorize_name(&name, depth);
+                self.memorize_name(&name, depth); // rdex
             }
             name
         } else if self.consume(b"?") {
@@ -1705,7 +1707,7 @@ impl<'a> ParserState<'a> {
 
     // rdex: counted.
     fn read_nested_array(&mut self, dimension: i32) -> Result<(Type<'a>, StorageClass)> {
-        self.enter()?;
+        self.enter()?; // rdex
         let result = self.read_nested_array_uncounted(dimension);
         self.depth -= 1;
         result
@@ -1770,7 +1772,7 @@ impl<'a> ParserState<'a> {
             // Single-letter types are ignored for backreferences because
             // memorizing them doesn't save anything.
             if len - self.remaining.len() > 1 {
-                self.memorize_type(&param_type, depth);
+                self.memorize_type(&param_type, depth); // rdex
             }
             params.push(param_type);
         }
@@ -1792,7 +1794,7 @@ impl<'a> ParserState<'a> {
     fn read_func_params(&mut self) -> Result<Params<'a>> {
         let params = if self.consume(b"X") {
             Params {
-                types: Rc::new(vec![Type::Void(StorageClass::empty())]),
+                types: Rc::new(vec![Type::Void(StorageClass::empty())]), // rdex
             }
         } else {
             self.read_params()?
@@ -1804,7 +1806,7 @@ impl<'a> ParserState<'a> {
     }
 }
 
-/// How much work one demangle did. Counts, not time.
+/// How much work one demangle did. Counts, not time. (rdex)
 ///
 /// `nodes` is the type and name nodes of the parsed tree, with a shared
 /// parameter list counted once. `visits` is how many times the serializer
@@ -2122,7 +2124,7 @@ fn counted_eq_type(a: &Type<'_>, b: &Type<'_>, steps: &mut usize) -> bool {
 }
 
 pub fn demangle(input: &str, flags: DemangleFlags) -> Result<String> {
-    demangle_with_output_limit(input, flags, MAX_OUTPUT)
+    demangle_with_output_limit(input, flags, MAX_OUTPUT) // rdex
 }
 
 /// rdex: [`demangle`] with the caller's output cap. A rendering that would
@@ -2157,19 +2159,19 @@ fn parse_with_limit(input: &str, limit: usize) -> Result<(ParseResult<'_>, usize
         offset: 0,
         memorized_names: Vec::with_capacity(10),
         memorized_types: Vec::with_capacity(10),
-        depth: 0,
+        depth: 0, // rdex
         high: 0,
         limit,
         memorized_name_depths: Vec::with_capacity(10),
         memorized_type_depths: Vec::with_capacity(10),
         compare_steps: 0,
     };
-    let result = state.parse()?;
+    let result = state.parse()?; // rdex
     Ok((result, state.high, state.compare_steps))
 }
 
 pub fn serialize(input: &ParseResult, flags: DemangleFlags) -> String {
-    // Upstream's contract: the whole rendering, and this function does not
+    // Upstream's contract: the whole rendering, and this function does not (rdex)
     // fail. `usize::MAX` is that budget. Invalid UTF-8 in a copied name is
     // replaced the way `String::from_utf8_lossy` always did, not dropped.
     // The bounded entry points are [`demangle`] and
@@ -2188,7 +2190,7 @@ fn render(input: &ParseResult, flags: DemangleFlags, limit: usize) -> (OutputWri
             visit_limit: visit_budget(limit),
         };
         serializer.serialize(input);
-        serializer.visits
+        serializer.visits // rdex
     };
     (w, visits)
 }
@@ -2275,6 +2277,7 @@ impl OutputWriter {
         }
         true
     }
+    // rdex: upstream lines removed here (README.md)
 }
 
 // Converts an AST to a string.
@@ -2304,6 +2307,7 @@ struct Serializer<'a> {
 impl Serializer<'_> {
     fn serialize(&mut self, parse_result: &ParseResult) {
         if self.w.exceeded {
+            // rdex
             return;
         }
         if !self
@@ -2369,6 +2373,7 @@ impl Serializer<'_> {
     // Write the "first half" of a given type.
     fn write_pre(&mut self, t: &Type) {
         if !self.note_visit() {
+            // rdex
             return;
         }
         let storage_class = match t {
@@ -2707,7 +2712,7 @@ impl Serializer<'_> {
             Type::MemberFunction(_, _, ref params, sc, ref return_type)
             | Type::NonMemberFunction(_, ref params, sc, ref return_type) => {
                 self.w.push(b'(');
-                self.write_types(params.types.as_slice());
+                self.write_types(params.types.as_slice()); // rdex
                 self.w.push(b')');
 
                 self.write_memfn_qualifiers(sc);
@@ -3123,7 +3128,7 @@ impl Serializer<'_> {
         }
         self.w.push(b'<');
         if !params.types.is_empty() {
-            self.write_types(params.types.as_slice());
+            self.write_types(params.types.as_slice()); // rdex
             if let Some(&b'>') = self.w.last() {
                 self.w.push(b' ');
             }

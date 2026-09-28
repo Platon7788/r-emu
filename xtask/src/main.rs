@@ -12873,6 +12873,39 @@ reason: unobservable — b is what a already is
         Ok(files)
     }
 
+    /// The upstream line numbers of each run of changed lines in `hunk` — a
+    /// maximal run of `-` and `+` lines between context lines — that adds
+    /// no line saying `rdex`. A marker is owed per run, not per hunk: an
+    /// unmarked edit three lines from a marked one shares its hunk and would
+    /// otherwise ride on its marker (task FUZZ fix round 2, re-review R-N2).
+    /// A run that only deletes carries its marker as an added comment line.
+    fn unmarked_runs(hunk: &Hunk) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut old = hunk.old_start;
+        let mut run: Option<(usize, bool)> = None;
+        for (kind, text) in &hunk.lines {
+            match kind {
+                ' ' => {
+                    if let Some((at, false)) = run.take() {
+                        out.push(at);
+                    }
+                    old += 1;
+                }
+                _ => {
+                    let (_, marked) = run.get_or_insert((old, false));
+                    *marked |= *kind == '+' && text.contains("rdex");
+                    if *kind == '-' {
+                        old += 1;
+                    }
+                }
+            }
+        }
+        if let Some((at, false)) = run {
+            out.push(at);
+        }
+        out
+    }
+
     /// `original` with `hunks` applied, every context and removed line
     /// checked against it.
     fn apply_hunks(original: &str, hunks: &[Hunk]) -> Result<String, String> {
@@ -12998,14 +13031,9 @@ reason: unobservable — b is what a already is
                     ));
                 }
                 for hunk in patch.get(rel).map(Vec::as_slice).unwrap_or(&[]) {
-                    let marked = hunk
-                        .lines
-                        .iter()
-                        .any(|(kind, text)| *kind == '+' && text.contains("rdex"));
-                    if !marked {
+                    for line in unmarked_runs(hunk) {
                         problems.push(format!(
-                            "{dir}/rdex.patch: the hunk at {rel}:{} adds no line that says `rdex`",
-                            hunk.old_start
+                            "{dir}/rdex.patch: the change at {rel}:{line} (upstream's line) adds no line that says `rdex`: every run of changed lines carries its own marker, not only its hunk"
                         ));
                     }
                 }
@@ -13050,5 +13078,20 @@ reason: unobservable — b is what a already is
         );
         let wrong = apply_hunks("a\nX\nc\nd\n", &hunks["f.rs"]);
         assert!(wrong.is_err(), "{wrong:?}");
+    }
+
+    /// Every run of changed lines owes its own marker (fix round 2, R-N2):
+    /// an unmarked edit two lines from a marked one, in the same hunk, is
+    /// named by its upstream line; a deletion-only run is unmarked unless it
+    /// adds a marker line; a marked run passes.
+    #[test]
+    fn each_run_of_changed_lines_carries_its_own_marker() {
+        let patch =
+            "--- a/f.rs\n+++ b/f.rs\n@@ -1,6 +1,6 @@\n a\n-b\n+B // rdex\n c\n-d\n+D\n e\n-f\n";
+        let hunks = parse_unified_diff(patch).expect("parses");
+        assert_eq!(unmarked_runs(&hunks["f.rs"][0]), vec![4, 6]);
+        let marked = "--- a/f.rs\n+++ b/f.rs\n@@ -1,4 +1,5 @@\n a\n-b\n+B // rdex\n c\n-d\n+// rdex: d removed\n";
+        let hunks = parse_unified_diff(marked).expect("parses");
+        assert_eq!(unmarked_runs(&hunks["f.rs"][0]), Vec::<usize>::new());
     }
 }

@@ -74,12 +74,15 @@ escape, below).
 
 This directory is the 0.11.0 release as crates.io ships it, with every
 change rdex made to an upstream file in `rdex.patch` — a unified diff
-against the release, each hunk adding at least one line that says `rdex`.
+against the release, every run of changed lines (maximal `-`/`+` lines between
+context lines) adding at least one line that says `rdex` — per run, not per
+hunk, so an unmarked edit next to a marked one is named (task FUZZ fix
+round 2); a run that only deletes adds a `// rdex:` comment line.
 xtask's `every_vendored_crate_is_its_upstream_release_plus_its_rdex_patch`
 applies the patch to the registry's copy of the release (a dev-dependency,
 below, so every workspace build has fetched it) and fails when a kept
-upstream file is not exactly the release plus the patch, when a hunk carries
-no `rdex` marker, when an rdex file does not say it is one, or when a file
+upstream file is not exactly the release plus the patch, when a run of changes
+carries no `rdex` marker, when an rdex file does not say it is one, or when a file
 the release has is dropped without being named here.
 
 `tests/upstream_equivalence.rs` demangles a real-name corpus with this crate

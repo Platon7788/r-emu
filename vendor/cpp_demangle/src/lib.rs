@@ -93,7 +93,7 @@ pub const STEPS_BASE: u32 = 4096;
 #[repr(C)]
 pub struct ParseOptions {
     recursion_limit: Option<NonZeroU32>,
-    step_limit: Option<NonZeroU32>,
+    step_limit: Option<NonZeroU32>, // rdex
 }
 
 impl ParseOptions {
@@ -315,7 +315,7 @@ where
             let ctx = ParseContext::new(options.with_default_step_limit(raw.as_ref().len()));
             let input = IndexStr::new(raw.as_ref());
 
-            let parsed = ast::MangledName::parse(&ctx, &mut substitutions, input);
+            let parsed = ast::MangledName::parse(&ctx, &mut substitutions, input); // rdex
             let (parsed, tail) = within_step_budget(&ctx, parsed)?;
             debug_assert!(ctx.recursion_level() == 0);
 
@@ -516,7 +516,7 @@ where
         // rdex: the step budget, and its refusal (README.md).
         let ctx = ParseContext::new(options.with_default_step_limit(input.as_ref().len()));
         let idx_str = IndexStr::new(input.as_ref());
-        let parsed = ast::MangledName::parse(&ctx, &mut substitutions, idx_str);
+        let parsed = ast::MangledName::parse(&ctx, &mut substitutions, idx_str); // rdex
         let (parsed, tail) = within_step_budget(&ctx, parsed)?;
         debug_assert!(ctx.recursion_level() == 0);
 
