@@ -1,4 +1,5 @@
-# `cargo deny check licenses advisories` — wave 6 task 0 (2026-09-19).
+# `cargo deny check licenses advisories bans` — wave 6 task 0 (2026-09-19);
+# `bans` since task DEMANGLE-UNDNAME. An off-line check, not a gate step.
 #
 # Written the day the three demangler crates joined the graph, because cargo-deny
 # 0.20 with no configuration allows *no* license and rejects the workspace's own
@@ -46,7 +47,11 @@ allow = [
 # meaning as dbghelp over 1,221,711 names against 99.958%
 # (docs/demangle-eval-2026-09.md). The owner's ruling is that it leaves
 # completely, so both its published name and the name rdex vendored it under
-# are denied: a later `cargo add` fails the gate by name.
+# are denied. `cargo deny` is not a gate step, so this list is not what
+# fails the gate: the xtask test `msvc_demangler_stays_out`
+# (xtask/src/guards/vendor.rs) is. It refuses the crate in either lock file,
+# its vendored directory, a lock it cannot read, and this list losing either
+# name; `cargo deny check bans` refuses it off-line, by name.
 deny = [
     { name = "msvc-demangler", reason = "replaced by rdex-undname (vendor/undname); see docs/demangle-eval-2026-09.md" },
     { name = "rdex-msvc-demangler", reason = "replaced by rdex-undname (vendor/undname); see docs/demangle-eval-2026-09.md" },

@@ -13,6 +13,11 @@
 //! corpus: every name on which phase A measured a difference (423), and every
 //! 100th of the rest in byte order. The full corpus runs off-line (phase A's
 //! `equiv`, `D:\wund\eval`); this file is its standing subset.
+//!
+//! `CRAFTED` is the second list (review I2, phase B fix round 1): the inputs
+//! of `dbghelp_fixes.rs` and `unreached_paths.rs`. A change no corpus name
+//! reaches, the `?__I` name and the `$$B` descriptor among them, is invisible
+//! to the first list; this one sees it, and pins it by its own counts.
 
 use std::collections::BTreeMap;
 
@@ -41,6 +46,98 @@ const EXPECTED: &[(&str, usize)] = &[
     (
         "M2: a symbol missing its `?` is InvalidEncodedSymbol, no longer an I/O error",
         1,
+    ),
+];
+
+/// The inputs of `dbghelp_fixes.rs` and `unreached_paths.rs`.
+const CRAFTED: &[&str] = &[
+    // dbghelp_fixes.rs
+    "??_EA@@G7EAAPEAXI@Z",
+    "?f@A@@H7EAAHXZ",
+    "?f@A@@O7EAAHXZ",
+    "??_7A@@6BB@@C@@@",
+    "??_7CRemoteRenderTarget@@6BIRenderTarget@@CRenderTarget@@@",
+    "?$HasTypeIdentity@VClientCall@@",
+    "?$ReverseIterator@$01",
+    "?$StronglyTypedEntryNode@$1?ComProxyStubRegistration@NodeSpec@RegistrationStore@@2U12@BUComProxyStubRegistrationEntryProperties@@W4ComProxyStubRegistrationEntryPropertyFlags@@",
+    "??_R0$$BY0A@H@8",
+    ".$$BY0A@H",
+    "?f@S@@AAEXXZ",
+    "?f@S@@BAEXXZ",
+    "?f@S@@CAXXZ",
+    "?f@S@@DAXXZ",
+    "?f@S@@EAEXXZ",
+    "?f@S@@FAEXXZ",
+    "?f@S@@G7AEXXZ",
+    "?f@S@@H7AEXXZ",
+    "?f@S@@IAEXXZ",
+    "?f@S@@JAEXXZ",
+    "?f@S@@KAXXZ",
+    "?f@S@@LAXXZ",
+    "?f@S@@MAEXXZ",
+    "?f@S@@NAEXXZ",
+    "?f@S@@O7AEXXZ",
+    "?f@S@@P7AEXXZ",
+    "?f@S@@QAEXXZ",
+    "?f@S@@RAEXXZ",
+    "?f@S@@SAXXZ",
+    "?f@S@@TAXXZ",
+    "?f@S@@UAEXXZ",
+    "?f@S@@VAEXXZ",
+    "?f@S@@W7AEXXZ",
+    "?f@S@@X7AEXXZ",
+    "?f@@YAXXZ",
+    "?f@@ZAXXZ",
+    // unreached_paths.rs
+    "?f@A@@$0PPPPPPPM@A@AEXXZ",
+    "?f@A@@$1PPPPPPPM@A@AEXXZ",
+    "?f@A@@$2PPPPPPPM@A@AEXXZ",
+    "?f@A@@$3PPPPPPPM@A@AEXXZ",
+    "?f@A@@$4PPPPPPPM@A@AEXXZ",
+    "?f@A@@$5PPPPPPPM@A@AEXXZ",
+    "?f@@YMXXZ",
+    "?f@@YNXXZ",
+    "?f@@YOXXZ",
+    "?f@@YPXXZ",
+    "?f@@YSXXZ",
+    "?f@@YWXXZ",
+    "?f@S@@QEIAAXXZ",
+    "?f@S@@QEFAAXXZ",
+    "??__AS@@QAEXXZ",
+    "??__BS@@QAEXXZ",
+    "??__DS@@QAEXXZ",
+    "??__HS@@QAEXXZ",
+    "??__IS@@QAEXXZ",
+    "??_B?1??f@@YAXXZ@4IA",
+    "??_B?1??f@@YAXXZ@51",
+    "??_C@_01CNACBAHC@?$AB?$AA@",
+    "??_C@_00CNPNBAHC@?$AA@",
+    "??_C@_02CNPNBAHC@?$AA?$AA@",
+    "??_C@_1BA@KFOBIOMM@?$AAT?$AAE?$AAS?$AAT?$AA?$AA@",
+];
+
+/// The pinned classes and their counts over `CRAFTED`.
+const EXPECTED_CRAFTED: &[(&str, usize)] = &[
+    ("A4: a private (G/H) adjustor thunk is virtual", 4),
+    (
+        "A4/A5: a vftable/vbtable keeps its whole {for A's B} path (LLVM 3641e269)",
+        2,
+    ),
+    (
+        "A4: a bare ?$Name@args template name, refused before, renders as Name<args>",
+        2,
+    ),
+    (
+        "A4: a bare ?$Name@args template name, garbled before, renders as Name<args>",
+        1,
+    ),
+    (
+        "B: ?__I is the managed vector copy constructor iterator, not vbase (dbghelp)",
+        1,
+    ),
+    (
+        "B: an array type descriptor takes the `$$B` array marker",
+        2,
     ),
 ];
 
@@ -156,6 +253,13 @@ fn classify(name: &str, p: &Result<String, String>, f: &Result<String, String>) 
         {
             "B: an array type descriptor takes the `$$B` array marker"
         }
+        (Ok(p), Ok(f))
+            if name.starts_with("??__I")
+                && p.contains("`managed vector vbase copy constructor iterator'")
+                && p.replace("managed vector vbase copy", "managed vector copy") == *f =>
+        {
+            "B: ?__I is the managed vector copy constructor iterator, not vbase (dbghelp)"
+        }
         _ => UNNAMED,
     }
 }
@@ -180,12 +284,13 @@ fn a_garbled_bare_template_rendering_is_unnamed() {
     assert_ne!(classify(name, &Ok(garbled), &Ok(good)), UNNAMED);
 }
 
-#[test]
-fn every_difference_from_the_release_is_a_named_change() {
+/// Every pair of `names` that differs, classified; red on an unnamed one
+/// and on counts other than `expected`.
+fn check(label: &str, names_in: &[&str], floor: usize, expected: &[(&str, usize)]) {
     let mut classes: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut unnamed = Vec::new();
     let mut names = 0usize;
-    for name in NAMES.lines().filter(|l| !l.is_empty()) {
+    for &name in names_in {
         names += 1;
         let (p, f) = (pristine(name), fork(name));
         if p == f {
@@ -197,17 +302,39 @@ fn every_difference_from_the_release_is_a_named_change() {
             unnamed.push(format!("  `{name}`\n    2.1.2: {p:?}\n    fork:  {f:?}"));
         }
     }
-    assert!(names > 12_000, "only {names} names");
+    assert!(names >= floor, "{label}: only {names} names");
     assert!(
         unnamed.is_empty(),
-        "{} differences from undname 2.1.2 fall in no named class:\n{}",
+        "{label}: {} differences from undname 2.1.2 fall in no named class:\n{}",
         unnamed.len(),
         unnamed.join("\n")
     );
-    let expected: BTreeMap<&str, usize> = EXPECTED.iter().copied().collect();
+    let expected: BTreeMap<&str, usize> = expected.iter().copied().collect();
     let got: BTreeMap<&str, usize> = classes.iter().map(|(k, v)| (*k, *v)).collect();
     assert_eq!(
         got, expected,
-        "the classes moved: update EXPECTED in a reviewed commit, saying why"
+        "{label}: the classes moved: update the pinned counts in a reviewed commit, saying why"
     );
+}
+
+#[test]
+fn every_difference_from_the_release_is_a_named_change() {
+    let names: Vec<&str> = NAMES.lines().filter(|l| !l.is_empty()).collect();
+    check("equivalence.names", &names, 12_000, EXPECTED);
+}
+
+/// Review I2: the departures no corpus name reaches (`?__I`, `$$B`) are seen
+/// here, and each class's count is pinned non-zero.
+#[test]
+fn every_crafted_difference_from_the_release_is_a_named_change() {
+    check("CRAFTED", CRAFTED, CRAFTED.len(), EXPECTED_CRAFTED);
+    for class in [
+        "B: ?__I is the managed vector copy constructor iterator, not vbase (dbghelp)",
+        "B: an array type descriptor takes the `$$B` array marker",
+    ] {
+        assert!(
+            EXPECTED_CRAFTED.iter().any(|&(c, n)| c == class && n > 0),
+            "{class} must be pinned at a non-zero count"
+        );
+    }
 }

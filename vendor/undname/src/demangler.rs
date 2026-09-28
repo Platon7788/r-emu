@@ -1527,7 +1527,7 @@ impl<'alloc, 'string: 'alloc> Demangler<'alloc, 'string> {
                     None,                                  // ?__F dynamic atexit destructor for `T'
                     Some(IFK::VectorCopyCtorIter),         // ?__G vector copy constructor iter
                     Some(IFK::VectorVbaseCopyCtorIter),    // ?__H vector vbase copy ctor iter
-                    Some(IFK::ManVectorVbaseCopyCtorIter), // ?__I managed vector vbase copy ctor iter
+                    Some(IFK::ManVectorVbaseCopyCtorIter), // ?__I managed vector copy ctor iter (rdex: not vbase)
                     None,                                  // ?__J local static thread guard
                     None,                                  // ?__K operator ""_name
                     Some(IFK::CoAwait),                    // ?__L operator co_await

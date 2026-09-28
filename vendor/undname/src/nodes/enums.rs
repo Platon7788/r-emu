@@ -301,7 +301,7 @@ pub(crate) enum IntrinsicFunctionKind {
     EHVectorVbaseCopyCtorIter,  // ?__D EH vector vbase copy ctor iterator
     VectorCopyCtorIter,         // ?__G vector copy constructor iterator
     VectorVbaseCopyCtorIter,    // ?__H vector vbase copy constructor iterator
-    ManVectorVbaseCopyCtorIter, // ?__I managed vector vbase copy constructor
+    ManVectorVbaseCopyCtorIter, // ?__I managed vector copy constructor iterator (rdex: not vbase, dbghelp; the name is LLVM's)
     CoAwait,                    // ?__L operator co_await
     Spaceship,                  // ?__M operator<=>
 }

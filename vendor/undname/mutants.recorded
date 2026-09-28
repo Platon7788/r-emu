@@ -330,7 +330,7 @@ survivor: vendor/undname/src/nodes/intermediate.rs:438:61: replace |= with &= in
 reason: no caller: a variable's pointee is never a thunk signature (0 executions over corpus and tests)
 
 survivor: vendor/undname/src/nodes/intermediate.rs:443:44: replace |= with &= in TypeNodeMut<'storage, 'alloc>::append_quals
-reason: equivalent on well-formed names: the trailing pointee qualifiers of a pointer variable repeat the ones after the pointer letter, so `&=` and `|=` agree; only a self-contradictory crafted name tells them apart
+reason: unobservable: this arm sets the qualifiers of a CustomTypeNode, and CustomTypeNode::output_pre prints only its identifier, never its quals (nodes/derived.rs), so what the arm stores is never written
 
 survivor: vendor/undname/src/nodes/intermediate.rs:482:9: replace <impl Downcast<&'storage mut FunctionSignatureNode> for TypeNodeMut<'storage, 'alloc>>::downcast -> Option<&'storage mut FunctionSignatureNode> with None
 reason: no caller: llvm-cov counts 0 executions of this function over the 1,220,460 real names and over the whole test suite; it is upstream's API surface (a generic downcast or a trait impl the output walk never dispatches to), kept to keep the port close to undname 2.1.2

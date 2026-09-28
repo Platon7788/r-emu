@@ -424,16 +424,21 @@ fn lock_has_package(lock: &str, name: &str) -> bool {
         .any(|l| l.trim() == format!("name = \"{name}\""))
 }
 
-/// `msvc-demangler` left completely (owner's ruling, task DEMANGLE-UNDNAME):
-/// no lock file resolves it under either name, its vendored directory is
-/// gone, and `deny.toml` bans both names so `cargo deny` refuses it by name
-/// too. A later `cargo add msvc-demangler` turns this red, naming the crate.
-#[test]
-fn msvc_demangler_stays_out() {
-    let root = workspace_root();
+/// What the lock files say about the removed crate: each lock under `root`
+/// that resolves it under either name, and each lock that cannot be read: a
+/// guard that reads nothing must not pass (review I1).
+fn lock_problems(root: &std::path::Path, locks: &[&str]) -> Vec<String> {
     let mut problems = Vec::new();
-    for lock in LOCKS {
-        let text = std::fs::read_to_string(root.join(lock)).unwrap_or_default();
+    for lock in locks {
+        let text = match std::fs::read_to_string(root.join(lock)) {
+            Ok(text) => text,
+            Err(e) => {
+                problems.push(format!(
+                    "{lock} could not be read ({e}), so whether it resolves msvc-demangler was not checked"
+                ));
+                continue;
+            }
+        };
         for name in REMOVED_DEMANGLER {
             if lock_has_package(&text, name) {
                 problems.push(format!(
@@ -442,6 +447,17 @@ fn msvc_demangler_stays_out() {
             }
         }
     }
+    problems
+}
+
+/// `msvc-demangler` left completely (owner's ruling, task DEMANGLE-UNDNAME):
+/// no lock file resolves it under either name, its vendored directory is
+/// gone, and `deny.toml` bans both names so `cargo deny` refuses it by name
+/// too. A later `cargo add msvc-demangler` turns this red, naming the crate.
+#[test]
+fn msvc_demangler_stays_out() {
+    let root = workspace_root();
+    let mut problems = lock_problems(&root, LOCKS);
     if root.join("vendor").join("msvc-demangler").exists() {
         problems.push("vendor/msvc-demangler exists again".into());
     }
@@ -467,4 +483,20 @@ fn a_lock_that_resolves_the_removed_crate_is_seen() {
         "name = \"msvc-demangler-extra\"\n",
         "msvc-demangler"
     ));
+}
+
+/// Review I1 (phase B fix round 1): a lock file the guard cannot read is a
+/// finding, not an empty lock. Before, a missing `rdex/fuzz/Cargo.lock` read
+/// as "" and the guard passed having looked at nothing.
+#[test]
+fn a_missing_lock_file_is_a_finding() {
+    let root = std::env::temp_dir().join(format!("xtask-missing-lock-{}", std::process::id()));
+    std::fs::create_dir_all(&root).expect("scratch dir");
+    std::fs::write(root.join("Cargo.lock"), "[[package]]\nname = \"rdex\"\n").expect("lock");
+    let problems = lock_problems(&root, &["Cargo.lock", "rdex/fuzz/Cargo.lock"]);
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(
+        problems.iter().any(|p| p.contains("rdex/fuzz/Cargo.lock")),
+        "a lock file that is not there must be named, got {problems:?}"
+    );
 }

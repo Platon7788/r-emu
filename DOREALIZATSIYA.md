@@ -189,7 +189,7 @@ cargo test -p remu64 --test differential census -- --nocapture
 cargo xtask coverage             # другой знаменатель; не путать с census; не обязан каждый коммит
 cargo xtask bench                # не шаг gate; idle host; при изменении remu64/src — см. perf.recorded / engine-digest
 cargo bench -p rdex --bench readers   # не шаг gate; rdex/benches/readers.recorded — датированные абсолюты (волна 6 T0, D4)
-cargo deny check licenses advisories   # лицензии и RUSTSEC по `deny.toml` (волна 6 T0); не шаг gate
+cargo deny check licenses advisories bans   # лицензии и RUSTSEC по `deny.toml` (волна 6 T0); не шаг gate
 ```
 
 Тест `the_api_step_reds_on_breaking_changes_in_a_scratch_copy` (`cargo test -p xtask`, ~80 s) — три инъекции
