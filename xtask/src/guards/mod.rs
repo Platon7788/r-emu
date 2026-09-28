@@ -5,3 +5,4 @@
 #![cfg(test)]
 
 mod strict_env_derivation;
+pub(crate) mod strict_env_prose;
