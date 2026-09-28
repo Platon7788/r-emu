@@ -3,6 +3,7 @@
 #![cfg(test)]
 
 use crate::HostFacts;
+use std::path::PathBuf;
 
 pub(crate) const CAPABLE: HostFacts = HostFacts {
     windows: true,
@@ -20,3 +21,12 @@ pub(crate) const CAPABLE: HostFacts = HostFacts {
     verified_metadata: 0,
     metadata_root: String::new(),
 };
+
+/// A scratch metadata store under TEMP, removed on drop.
+pub(crate) struct ScratchStore(pub(crate) PathBuf);
+
+impl Drop for ScratchStore {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
