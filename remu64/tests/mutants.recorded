@@ -67,7 +67,7 @@
 #
 # Task 107 measured the machine on 2026-09-13 and found that `-j 4` is the top
 # of the curve rather than a compromise -- `-j 8` is about 10% slower, and the
-# argument is in `xtask/src/main.rs` beside the flag. It also found that the
+# argument is in `xtask/src/mutants.rs` beside the flag. It also found that the
 # driver task 99 named is not the driver: a survivor costs 1.10-1.27x a
 # late-caught mutant, not the 2.67x that forecast assumed.
 #

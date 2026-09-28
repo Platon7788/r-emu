@@ -45,7 +45,7 @@
 2. Не менять смысл `Engine`, `MemoryTrait`, `HookManager`, `emu_start*` «ради удобства» без differential.
 3. Не добавлять git-зависимости в publishable shape `rdex` без default-features (см. gate step `clippy-no-pdb`).
 4. Баги **флагов / инструкций / CPUID** → только `remu64`. Баги **PE / IAT / TEB / dump / ABI** → только `rdex`. VectRE-агент не должен чинить CPU; ты не должен чинить декомп.
-5. Любой новый оракул обязан получить имя в `ORACLE_STRICT_ENV` (`xtask/src/main.rs`) и не уметь тихо skip’аться под зелёный gate.
+5. Любой новый оракул обязан получить имя в `ORACLE_STRICT_ENV` (`xtask/src/gate/strict_env.rs`) и не уметь тихо skip’аться под зелёный gate.
 6. `rdex::process_trait::VmMemory` — `Arc<dyn MemoryTrait + Send + Sync + 'static>` (решение владельца 2026-09-18, было `Rc`): ядро VectRE — salsa, его входы обязаны быть `Send + Sync`, и `Engine<CowMemory<VmMemory>>: Send` закреплён compile-time пином (`rdex/tests/vm_memory_send_test.rs`), `MinidumpMemory: Send + Sync` — const-assert рядом с типом. Обратно в `Rc` не возвращать; новый backing за `VmMemory` обязан быть `Send + Sync` (hint — `AtomicU64`, не `Cell`/`RefCell`).
 
 ---
@@ -69,7 +69,7 @@
 | ID | Состояние | Где |
 | --- | --- | --- |
 | H1 | docs: `CLAIMS.md`, ссылки из README / README.ru / production — `9f1b6d1` | `docs/CLAIMS.md`, READMEs |
-| H2 | gate печатает `test-summary: …` после шага `test` (tee + парсер) — `9f1b6d1` | `xtask/src/main.rs` + unit-тесты |
+| H2 | gate печатает `test-summary: …` после шага `test` (tee + парсер) — `9f1b6d1` | `xtask/src/gate/test_summary.rs` + unit-тесты |
 | H3 | шапка каждого rdex-оракула называет слой сравнения — `ebee23c` | `rdex/tests/*oracle*.rs` |
 | Tag | `pre-hardening-2026-09-17` | git |
 

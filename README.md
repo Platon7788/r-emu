@@ -312,7 +312,7 @@ The hook runs `cargo xtask gate` — `preflight`, then `fmt --check`, then `clip
 then `clippy-no-pdb`, then the suite with
 **every** strict-mode variable set (`REMU64_REQUIRE_*` for host capabilities and
 `RDEX_REQUIRE_*` for the `rdex` oracles and censuses; the list is `ORACLE_STRICT_ENV` in
-`xtask/src/main.rs`, a test derives it from the sources rather than from this sentence, and it is
+`xtask/src/gate/strict_env.rs`, a test derives it from the sources rather than from this sentence, and it is
 the authority — do not hand-count it here, which this sentence itself used to do: it used to
 print a total and a split here, and both were a wave out of date), then `api` —
 `cargo semver-checks check-release` on `rdex` and `remu64` against the commit in
