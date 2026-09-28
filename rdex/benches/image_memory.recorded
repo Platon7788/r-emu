@@ -1,0 +1,71 @@
+# What a PeImage costs in memory and time: task FUZZ-F1's measurements.
+#
+#   cargo bench -p rdex --bench image_memory
+#   (and `<bench exe> speed <rounds> <file>...` for the interleaved timing)
+#
+# NOT A GATE STEP, AND NOTHING COMPARES AGAINST IT AUTOMATICALLY. Dated
+# figures from one host, a person puts the next ones beside them.
+#
+# Host: Windows 11 Pro 10.0.26200, x86-64, 2026-09-28; release (bench)
+# profile. Each scenario ran in a child process of its own; `commit` is
+# PeakPagefileUsage minus PagefileUsage before the call, `ws`
+# PeakWorkingSetSize minus WorkingSetSize before it, `heap` the counting
+# allocator's peak over the call.
+#
+# BEFORE — aafd76c (PeImage held one flat buffer of SizeOfImage bytes)
+#
+# hostile-load (1536 B)      commit  1026.0 MiB  ws    0.1 MiB  heap  1024.0 MiB     0.130 ms
+# hostile-bss-load (1536 B)  commit  1026.0 MiB  ws    0.1 MiB  heap  1024.0 MiB     0.112 ms
+# hostile-mapped             commit  2052.1 MiB  ws 2048.2 MiB  heap  2048.0 MiB  1139.957 ms
+# hostile-rtti-memory        commit  3090.8 MiB  ws 3084.3 MiB  heap  3081.3 MiB  4550.492 ms
+# hostile-rtti-file          commit     1.0 MiB  ws 1024.9 MiB  heap     0.1 MiB  1698.952 ms
+# mshtml.dll                 commit    23.1 MiB  ws   23.1 MiB  heap    23.0 MiB     7.501 ms
+# msedge.dll                 commit   334.4 MiB  ws  332.3 MiB  heap   333.7 MiB   166.749 ms
+# kernelbase.dll             commit     4.0 MiB  ws    4.1 MiB  heap     3.9 MiB     1.493 ms
+#
+# The flat load is demand-zero: the working set stays at the bytes written
+# (0.1 MiB) while the commit charge is the whole gigabyte. Reading the
+# image back out of memory (from_mapped_memory) touched every page — the
+# page copy zero-filled the absent ones — and so did every scan of the
+# image (hostile-rtti-file: 1 GiB of working set from a 1.1 MiB-commit
+# load). So the flat cost is neither harmless nor demand-zero once anything
+# reads the image: design C (a budget over the flat buffer) had nothing to
+# stand on.
+#
+# AFTER — the fix (PeImage holds a SparseImage of its present bytes)
+#
+# hostile-load (1536 B)      commit     0.0 MiB  ws    0.1 MiB  heap     0.0 MiB     0.087 ms
+# hostile-bss-load (1536 B)  commit     0.0 MiB  ws    0.1 MiB  heap     0.0 MiB     0.046 ms
+# hostile-mapped             commit     0.1 MiB  ws    0.2 MiB  heap     0.0 MiB     3.439 ms
+# hostile-rtti-memory        commit    14.4 MiB  ws   13.1 MiB  heap     9.3 MiB    81.820 ms
+# hostile-rtti-file          commit     0.8 MiB  ws    0.9 MiB  heap     0.1 MiB     0.601 ms
+# mshtml.dll                 commit    23.0 MiB  ws   23.1 MiB  heap    22.9 MiB     3.817 ms
+# msedge.dll                 commit   332.8 MiB  ws  332.3 MiB  heap   332.1 MiB    58.743 ms
+# kernelbase.dll             commit     3.9 MiB  ws    4.1 MiB  heap     3.9 MiB     0.777 ms
+#
+# hostile-rtti-memory's 9.3 MiB is not the image: the module view records
+# one (section, rva, len) per absent page (262,143 of them here), a list
+# that predates FUZZ-F1 and costs ~1/100 of the section's declared extent
+# — named in the report as a follow-up.
+#
+# SizeOfImage over bytes present, legitimate images (survey scenario):
+# System32, SysWOW64, System32\drivers and EdgeCore, 6,636 PEs.
+#   / file size:      median 1.008, max 163.3 (SysWOW64\vfcuzz.dll)
+#   / bytes present:  median 1.014, max 226.9 (SysWOW64\vfcuzz.dll)
+#   histogram (/ bytes present): [1,1.01) 3006  [1.01,1.05) 1330
+#   [1.05,1.1) 524  [1.1,1.25) 694  [1.25,1.5) 377  [1.5,2) 238  [2,4) 411
+#   [4,16) 52  [16,256) 4  [256,inf) 0
+# No "declared <= k x present" rule refuses the hostile file without
+# refusing a shipped Microsoft DLL at k < 227.
+#
+# SPEED — PeImage::load, the bench built at aafd76c and at the fix, the two
+# executables alternated round by round (six rounds of five loads of each
+# file); the fastest load of each over all rounds:
+#
+#                    before       after
+# mshtml.dll         3.851 ms     3.822 ms
+# msedge.dll        56.304 ms    56.693 ms   (+0.7%)
+# kernelbase.dll     0.691 ms     0.733 ms
+#
+# Medians moved either way by up to 10% between rounds of the same build
+# (round 6: a loaded host, both sides); no slower beyond that noise.
