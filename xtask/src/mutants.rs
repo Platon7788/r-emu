@@ -1267,11 +1267,7 @@ pub(crate) fn run_mutants(args: &[String]) -> ExitCode {
                 detail.push_str(&format!("  {mutant}\n"));
             }
             detail.push_str(
-                "\nEach of these is source that can be changed with the whole suite still \
-                 green. Either write the test that notices it, or add it to \
-                 remu64/tests/mutants.recorded with the argument for why the mutation is \
-                 unobservable. Adding it with no argument is the thing this record exists \
-                 to prevent.",
+                "\nEach of these is source that can be changed with the whole suite still green. Either write the test that notices it, or add it to remu64/tests/mutants.recorded with the argument for why the mutation is unobservable. Adding it with no argument is the thing this record exists to prevent.",
             );
             failures.push(detail);
         }
