@@ -740,7 +740,15 @@
 
 host: Intel Core i7-11700, 8 cores / 16 threads, 2.50 GHz base, Windows 11 Pro 26200, quiet but not bare (see the preamble)
 measured: 2026-09-18, the commit this file is part of (wave 2 merged on top of 2318f3c), rustc 1.98.1 (48a229cea 2026-09-01)
-engine-digest: b2071526f06e58ed 40
+engine-digest: 2c9ff5e52108bf8d 40
+note: Re-digested on 2026-09-28 (rdex task FUZZ-F1 round 1) with a note,
+note: NOT a re-take. The only change under remu64/src is in memory.rs: a new
+note: public enum `Stretch` and a defaulted `MemoryTrait::stretch_at` with
+note: overrides on OwnedMemory and CowMemory and forwarding on the Box/Rc/Arc
+note: impls. Nothing in the engine calls it (rdex's page walks do), and no
+note: method the engine calls changed, so no measured path changed; a
+note: layout shift of the a924d90 kind cannot be ruled out, and the
+note: idle-host re-take the PERFREG note owes covers this tree too.
 note: Re-digested on 2026-09-26 (wave 6 task GATEFLAKE-A) with a note, NOT
 note: a re-take. The only change under remu64/src is `insn_census::record`'s
 note: write path (the file held open, a row marked seen only once written,

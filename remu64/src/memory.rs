@@ -533,6 +533,32 @@ fn protect_range<S: RegionSlot>(
     Ok(())
 }
 
+/// What a memory knows about a stretch of addresses without reading them —
+/// [`MemoryTrait::stretch_at`]'s answer. Each known kind carries the end of
+/// the stretch (exclusive, above the address asked); the next stretch
+/// begins there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Stretch {
+    /// Nothing is known: read the bytes to find out.
+    Unknown,
+    /// Not mapped up to `end`: a read of any byte there fails as unmapped.
+    Absent {
+        /// One past the last unmapped address of the stretch.
+        end: u64,
+    },
+    /// Mapped up to `end`, and every byte reads as zero.
+    Zero {
+        /// One past the last zero address of the stretch.
+        end: u64,
+    },
+    /// Mapped up to `end`: bytes the memory holds, to be read.
+    Held {
+        /// One past the last address of the stretch.
+        end: u64,
+    },
+}
+
 /// A guest address space the engine can run against.
 ///
 /// # What an implementor actually has to write
@@ -608,6 +634,27 @@ pub trait MemoryTrait<const PS: u64 = DEFAULT_PAGE_SIZE> {
     /// address that is nevertheless mapped.
     fn is_mapped(&self, addr: u64) -> bool {
         self.permissions(addr).is_ok()
+    }
+
+    /// What this memory knows about the bytes from `addr` on without
+    /// reading them: that they are not mapped, that they read as zeros, or
+    /// that they are held — each up to an end — or nothing
+    /// ([`Stretch::Unknown`], the default).
+    ///
+    /// A reader that walks a range page by page (a module read back out of
+    /// a dump, a scan of a section) asks this to step over what is not there
+    /// in one move instead of one failed read per page, so that its work
+    /// follows the bytes the memory holds, not the size of the range it was
+    /// handed (rdex task FUZZ-F1 round 1: a header declaring 1 GiB cost a
+    /// second of page reads). The answer is a promise about the whole
+    /// stretch: [`Stretch::Absent`] means a read of any byte of it fails as
+    /// unmapped, [`Stretch::Zero`] that any byte of it reads as zero, and
+    /// [`Stretch::Held`] only that it is mapped — a held byte is read.
+    /// [`Stretch::Unknown`] is always a correct answer; an override answers
+    /// more only where it is sure. Nothing in the engine asks this.
+    fn stretch_at(&self, addr: u64) -> Stretch {
+        let _ = addr;
+        Stretch::Unknown
     }
 
     /// Read `buf.len()` bytes starting at `addr`.
@@ -989,6 +1036,22 @@ impl<const PS: u64> OwnedMemory<PS> {
 }
 
 impl<const PS: u64> MemoryTrait<PS> for OwnedMemory<PS> {
+    /// A region is held to its end; between regions nothing is mapped, up
+    /// to the next region's start.
+    fn stretch_at(&self, addr: u64) -> Stretch {
+        if let Some((_, region)) = self.regions.range(..=addr).next_back()
+            && region.contains(addr)
+        {
+            return Stretch::Held { end: region.end() };
+        }
+        let end = self
+            .regions
+            .range(addr..)
+            .next()
+            .map_or(u64::MAX, |(&start, _)| start);
+        Stretch::Absent { end }
+    }
+
     fn find_region(&self, addr: u64) -> Option<MemoryRegionRef<'_>> {
         let hint = self.last_hit.load(Relaxed);
         if hint != NO_REGION
@@ -1466,6 +1529,27 @@ impl<T: MemoryTrait<PS> + Clone, const PS: u64> Clone for CowMemory<T, PS> {
 }
 
 impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
+    /// An overlay region is held to its end; elsewhere the base's answer,
+    /// cut at the next overlay region.
+    fn stretch_at(&self, addr: u64) -> Stretch {
+        if let Some((_, region)) = self.overlay.range(..=addr).next_back()
+            && region.contains(addr)
+        {
+            return Stretch::Held { end: region.end() };
+        }
+        let next = self
+            .overlay
+            .range(addr..)
+            .next()
+            .map_or(u64::MAX, |(&start, _)| start);
+        match self.base.stretch_at(addr) {
+            Stretch::Absent { end } => Stretch::Absent { end: end.min(next) },
+            Stretch::Zero { end } => Stretch::Zero { end: end.min(next) },
+            Stretch::Held { end } => Stretch::Held { end: end.min(next) },
+            _ => Stretch::Unknown,
+        }
+    }
+
     /// Find a region in the CoW overlay only (optimization method).
     ///
     /// This only searches overlay regions for performance. If no overlay
@@ -1956,6 +2040,10 @@ impl<const PS: u64> MemoryTrait<PS> for Box<dyn MemoryTrait<PS> + 'static> {
         (**self).is_mapped(addr)
     }
 
+    fn stretch_at(&self, addr: u64) -> Stretch {
+        (**self).stretch_at(addr)
+    }
+
     fn read(&self, addr: u64, buf: &mut [u8]) -> Result<()> {
         (**self).read(addr, buf)
     }
@@ -2007,6 +2095,10 @@ impl<M: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for std::rc::Rc<M> {
 
     fn is_mapped(&self, addr: u64) -> bool {
         (**self).is_mapped(addr)
+    }
+
+    fn stretch_at(&self, addr: u64) -> Stretch {
+        (**self).stretch_at(addr)
     }
 
     fn read(&self, addr: u64, buf: &mut [u8]) -> Result<()> {
@@ -2073,6 +2165,10 @@ impl<const PS: u64> MemoryTrait<PS> for std::rc::Rc<dyn MemoryTrait<PS> + 'stati
 
     fn is_mapped(&self, addr: u64) -> bool {
         (**self).is_mapped(addr)
+    }
+
+    fn stretch_at(&self, addr: u64) -> Stretch {
+        (**self).stretch_at(addr)
     }
 
     fn read(&self, addr: u64, buf: &mut [u8]) -> Result<()> {
@@ -2154,6 +2250,10 @@ impl<M: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for std::sync::Arc<M> {
         (**self).is_mapped(addr)
     }
 
+    fn stretch_at(&self, addr: u64) -> Stretch {
+        (**self).stretch_at(addr)
+    }
+
     fn read(&self, addr: u64, buf: &mut [u8]) -> Result<()> {
         (**self).read(addr, buf)
     }
@@ -2224,6 +2324,10 @@ impl<const PS: u64> MemoryTrait<PS>
 
     fn is_mapped(&self, addr: u64) -> bool {
         (**self).is_mapped(addr)
+    }
+
+    fn stretch_at(&self, addr: u64) -> Stretch {
+        (**self).stretch_at(addr)
     }
 
     fn read(&self, addr: u64, buf: &mut [u8]) -> Result<()> {
