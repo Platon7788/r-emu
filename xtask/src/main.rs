@@ -34,6 +34,7 @@
 
 mod bench;
 mod coverage;
+mod demangle_eval;
 mod facts;
 mod funcpeval;
 mod fuzz;
@@ -45,6 +46,7 @@ mod util;
 
 use crate::bench::run_bench;
 use crate::coverage::run_coverage;
+use crate::demangle_eval::run_demangle_eval;
 use crate::funcpeval::run_funcpeval;
 use crate::fuzz::run_fuzz;
 use crate::gate::run_gate;
@@ -77,6 +79,17 @@ fn usage() {
          \x20           binaries that are not in this repository, one half of it is\n\
          \x20           malware, and the record it produces is dated rather than\n\
          \x20           compared. See rdex/tests/funcpeval.recorded.\n\
+         \x20 demangle-eval\n\
+         \x20           rdex's MSVC demangler against dbghelp's UnDecorateSymbolName\n\
+         \x20           over a DEMANGLE-EVAL corpus of names (not in this\n\
+         \x20           repository); prints the verdicts and each disagreement's\n\
+         \x20           cause, and can write the gate's sample:\n\
+         \x20             cargo xtask demangle-eval --corpus D:/wdem/corpus --out D:/o\n\
+         \x20             cargo xtask demangle-eval --corpus D:/wdem/corpus\n\
+         \x20                 --write-sample rdex/tests/demangle_oracle\n\
+         \x20           Deliberately NOT part of `gate`: the gate compares the pinned\n\
+         \x20           sample (rdex/tests/demangle_host_oracle.rs); the full run is\n\
+         \x20           dated in docs/demangle-eval-2026-09.md.\n\
          \x20 mutants   run cargo-mutants over the written-down scope and check the\n\
          \x20           result against remu64/tests/mutants.recorded. A survivor the\n\
          \x20           record does not name fails the command, naming it.\n\
@@ -134,6 +147,9 @@ fn main() -> ExitCode {
         // Forwards `--corpus <dir>`, `--only <substring>` and `--quiet`; the
         // corpus is not in this repository and never will be.
         Some("funcpeval") => run_funcpeval(&args[1..]),
+        // Forwards `--corpus <dir>`, `--out <dir>`, `--write-sample <dir>` and
+        // `--sample-size <n>`; task DEMANGLE-UNDNAME.
+        Some("demangle-eval") => run_demangle_eval(&args[1..]),
         // Also forwards: `--recheck`, and any subset of the scope by slug.
         Some("mutants") => run_mutants(&args[1..]),
         // Forwards `--quick` and nothing else; the protocol is the record's.
