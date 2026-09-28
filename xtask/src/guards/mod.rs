@@ -5,6 +5,7 @@
 #![cfg(test)]
 
 mod census_quotes;
+mod eager_errors;
 mod strict_env_derivation;
 pub(crate) mod strict_env_prose;
 pub(crate) mod string_literal_indentation;
