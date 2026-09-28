@@ -186,6 +186,76 @@ fn bless_the_pointer_tables_fuzz_seeds() {
     eprintln!("{total} bytes of seeds");
 }
 
+/// The `pe_image` target (task FUZZ-F1): each finding and seed through
+/// `fuzz_oracles::image::check`, whose bound follows the bytes the loader
+/// copies. The findings are files of 1.5 KB that declare a `SizeOfImage` of
+/// 1 GiB: before FUZZ-F1 the load held 1 GiB and type recovery from memory
+/// 3 GiB.
+#[test]
+fn every_pe_image_finding_and_seed_holds_to_its_oracle() {
+    let (regressions, seeds) = replay("pe_image", |bytes| {
+        fuzz_oracles::image::check(bytes).map(|c| {
+            format!(
+                "SizeOfImage {:#x}, {} bytes copied in pages; peaks {}",
+                c.size_of_image,
+                c.present_pages,
+                c.doors
+                    .iter()
+                    .map(|(door, usage)| format!("{door} {} B", usage.peak))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        })
+    });
+    assert!(
+        regressions >= 2 && seeds > 0,
+        "the pe_image target replayed {regressions} regression(s) and {seeds} seed(s) from rdex/tests/fuzz_regressions/pe_image and rdex/tests/fuzz_seeds/pe_image: the findings of task FUZZ-F1 are two, and a replay of nothing proves nothing"
+    );
+    eprintln!("pe_image: {regressions} regression(s) and {seeds} seed(s) replayed");
+}
+
+/// The seeds of the `pe_image` fuzz target and the two findings of task
+/// FUZZ-F1, written from the fixture builder
+/// (`fuzz_oracles::image::seeds`). Run by hand after a change to either:
+/// `cargo test -p rdex --test fuzz_regressions bless_the_pe_image_inputs -- --ignored --nocapture`.
+#[test]
+#[ignore = "writes rdex/tests/fuzz_seeds/pe_image and rdex/tests/fuzz_regressions/pe_image; run by hand after a change to the recipe"]
+fn bless_the_pe_image_inputs() {
+    use fuzz_oracles::pe_fixture::{Fixture, Section, TEXT_RVA};
+    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let write = |dir: &str, name: &str, bytes: &[u8]| {
+        let dir = crate_dir.join(dir);
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("creating {}: {e}", dir.display()));
+        let path = dir.join(format!("{name}.bin"));
+        std::fs::write(&path, bytes).unwrap_or_else(|e| panic!("writing {}: {e}", path.display()));
+        eprintln!("{}: {} bytes", path.display(), bytes.len());
+    };
+    for (name, bytes) in fuzz_oracles::image::seeds() {
+        write("tests/fuzz_seeds/pe_image", name, &bytes);
+    }
+    const GIB: u32 = 1 << 30;
+    // `PeImage::load` sized its buffer by SizeOfImage; `from_mapped_memory`
+    // by the SizeOfImage in the mapped headers.
+    write(
+        "tests/fuzz_regressions/pe_image",
+        "size-of-image-1gib-one-small-section",
+        &Fixture::x64()
+            .size_of_image(GIB)
+            .section(Section::text(vec![0xC3; 16]))
+            .build(),
+    );
+    // And the module view of type recovery from memory sized each section
+    // by its mapped extent: this one's is the whole image.
+    let mut data = Section::data(vec![0x11; 16]);
+    data.rva = TEXT_RVA;
+    data.virtual_size = GIB - TEXT_RVA;
+    write(
+        "tests/fuzz_regressions/pe_image",
+        "size-of-image-1gib-section-claims-the-image",
+        &Fixture::x64().size_of_image(GIB).section(data).build(),
+    );
+}
+
 /// A secondary target's oracle (`fuzz_oracles::secondary`).
 type SecondaryOracle = fn(&[u8]) -> Result<fuzz_oracles::alloc::Usage, String>;
 

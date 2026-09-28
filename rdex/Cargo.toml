@@ -198,3 +198,12 @@ harness = false
 name = "cow_snapshot"
 path = "benches/cow_snapshot.rs"
 harness = false
+
+# Task FUZZ-F1 (2026-09-28): what a `PeImage` costs in commit charge,
+# working set, heap and time — the hostile 1 GiB `SizeOfImage` inputs and
+# real images, each scenario in a child process of its own.
+# `benches/image_memory.recorded` carries the dated figures.
+[[bench]]
+name = "image_memory"
+path = "benches/image_memory.rs"
+harness = false
