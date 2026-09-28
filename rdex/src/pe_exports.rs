@@ -952,12 +952,15 @@ pub(crate) fn walk_exports(
         }
         note_outside(ExportTable::Names, address_of_names);
         note_outside(ExportTable::NameOrdinals, address_of_name_ordinals);
-        // The names whose two slots lie in the image's zero fill are zeros,
-        // not names (task FUZZ-F1 round 1): the tables are read to where
-        // both run on into zero fill, and the rest is named (PE1014) rather
-        // than read — a declared NumberOfNames over zero fill held 18 MB
-        // for a file of 2 KB. A source that cannot tell its zero fill (a
-        // dump's captured pages are its bytes) is read whole, as before.
+        // A name whose two slots lie in the image's zero fill is pointer 0
+        // and ordinal index 0 — the name at RVA 0 (the DOS header's `MZ`),
+        // for the first slot — and every one after the first is that same
+        // name again (task FUZZ-F1 round 1): the tables are read to the
+        // first such name, and the rest is named (PE1014) rather than read,
+        // which leaves every export and name as it was — a declared
+        // NumberOfNames over zero fill held 18 MB, one note a name, for a
+        // file of 2 KB. A source that cannot tell its zero fill (a dump's
+        // captured pages are its bytes) is read whole, as before.
         let names_end = u32::try_from(u64::from(address_of_names) + 4 * u64::from(number_of_names));
         let ordinals_end =
             u32::try_from(u64::from(address_of_name_ordinals) + 2 * u64::from(number_of_names));
@@ -972,8 +975,13 @@ pub(crate) fn walk_exports(
                     (Some(names_tail), Some(ordinals_tail)) => {
                         let first =
                             |tail: u32, table: u32, width: u32| (tail - table).div_ceil(width);
+                        // The first name wholly in zero fill is read, as
+                        // the loader reads it (pointer 0, ordinal index 0);
+                        // every name after it is the same name at the same
+                        // slot, and reading it again changes no answer.
                         first(names_tail, address_of_names, 4)
                             .max(first(ordinals_tail, address_of_name_ordinals, 2))
+                            .saturating_add(1)
                             .min(number_of_names)
                     }
                     _ => number_of_names,

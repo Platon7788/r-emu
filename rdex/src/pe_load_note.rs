@@ -36,7 +36,7 @@
 //! | `PE1012` | [`LoadNote::ExportAddressTableAtRvaZero`] | `AddressOfFunctions == 0` with `NumberOfFunctions > 0`: the loader reads the address table at RVA 0 — the DOS header — and `GetProcAddress` by ordinal answers what it finds there (measured, `functions_rva_zero`) |
 //! | `PE1013` | [`LoadNote::ExportNameUnterminated`] | a name string that reaches `SizeOfImage` without a NUL loses the name; the slot keeps its ordinal (the host faults comparing it, as for `PE1007`) |
 //! | `PE1015` | [`LoadNote::RelocationEntriesInZeroFill`] | a relocation block's entries run on into the image's zero fill: those entries are `(ABSOLUTE, 0)`, the loader's no-op, and are counted rather than listed (task FUZZ-F1 round 1) |
-//! | `PE1014` | [`LoadNote::ExportNamesInZeroFill`] | the name pointer and ordinal tables end in the image's zero fill: the names whose two slots both lie there are not read — they are zeros a declared `NumberOfNames` reaches into, not names (task FUZZ-F1 round 1) |
+//! | `PE1014` | [`LoadNote::ExportNamesInZeroFill`] | the name pointer and ordinal tables end in the image's zero fill: the first name whose two slots lie there is read as the loader reads it (pointer 0, ordinal index 0), and the rest — the same name for the same slot, again and again — are counted, not read (task FUZZ-F1 round 1) |
 //!
 //! `PE1010`..`PE1013` are not in the brief's enum. The brief's rule text
 //! for the export core ("an ordinal-table index >= NumberOfFunctions drops
@@ -201,9 +201,10 @@ pub enum LoadNote {
     },
     /// `PE1014`: the name pointer table and the ordinal table both run on
     /// into the image's zero fill; the names from `read` on, whose slots
-    /// both lie there, are zeros and were not read as names (task FUZZ-F1
+    /// both lie there, are each the one read before them — pointer 0,
+    /// ordinal index 0 — and were counted, not read again (task FUZZ-F1
     /// round 1: 262,144 of them, each a note, held 18 MB for a file of
-    /// 2 KB).
+    /// 2 KB). No export and no name changes for it.
     ExportNamesInZeroFill {
         /// How many names were read: the ones whose slots the image holds.
         read: u32,
@@ -336,7 +337,8 @@ impl fmt::Display for LoadNote {
             ),
             LoadNote::ExportNamesInZeroFill { read, declared } => write!(
                 f,
-                "the export directory declares {declared} names and the name pointer and ordinal tables run on into the image's zero fill after {read} of them; the rest are zeros, not names, and were not read"
+                "the export directory declares {declared} names and the name pointer and ordinal tables run on into the image's zero fill: the last {} name(s) are each the one read before them (pointer 0, ordinal index 0) and were counted, not read again",
+                declared.saturating_sub(*read)
             ),
         }
     }

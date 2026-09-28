@@ -2397,6 +2397,90 @@ pub fn leniency_fixtures(is_64_bit: bool) -> Vec<LeniencyFixture> {
         refused: Some("above 4 GiB"),
     });
 
+    // ---- task FUZZ-F1 round 1 ----
+    // PE1014: four names; the name pointer table ends 8 bytes before the end
+    // of `.data`'s raw data and the ordinal table 4 bytes before the end of
+    // `.rdata`'s, each section's virtual size a page — so names 2 and 3 have
+    // both slots in zero fill: pointer 0 and ordinal index 0, the DOS
+    // header's `MZ` for slot 0, twice.
+    let mut rdata = vec![0u8; 0x200];
+    write32(&mut rdata, 12, RDATA_RVA + 0x100); // Name
+    write32(&mut rdata, 16, 1); // Base
+    write32(&mut rdata, 20, 3); // NumberOfFunctions
+    write32(&mut rdata, 24, 4); // NumberOfNames
+    write32(&mut rdata, 28, RDATA_RVA + 0x40); // AddressOfFunctions
+    write32(&mut rdata, 32, DATA_RVA + 0x1F8); // AddressOfNames
+    write32(&mut rdata, 36, RDATA_RVA + 0x1FC); // AddressOfNameOrdinals
+    for (index, rva) in [TEXT_RVA, TEXT_RVA + 0x10, TEXT_RVA + 0x20]
+        .iter()
+        .enumerate()
+    {
+        write32(&mut rdata, 0x40 + 4 * index, *rva);
+    }
+    rdata[0x100..0x10C].copy_from_slice(b"fixture.dll\0");
+    rdata[0x120..0x126].copy_from_slice(b"Alpha\0");
+    rdata[0x130..0x135].copy_from_slice(b"Beta\0");
+    write16(&mut rdata, 0x1FC, 0);
+    write16(&mut rdata, 0x1FE, 1);
+    let mut data = vec![0u8; 0x200];
+    write32(&mut data, 0x1F8, RDATA_RVA + 0x120);
+    write32(&mut data, 0x1FC, RDATA_RVA + 0x130);
+    let mut rdata = Section::rdata(rdata);
+    rdata.virtual_size = 0x1000;
+    let mut data = Section::data(data);
+    data.virtual_size = 0x1000;
+    let mut code = Asm::at(TEXT_RVA);
+    code.zero_eax().ret();
+    let fixture = if is_64_bit {
+        Fixture::x64()
+    } else {
+        Fixture::x86()
+    };
+    fixtures.push(LeniencyFixture {
+        name: "names_into_zero_fill",
+        codes: &["PE1004", "PE1014"],
+        file: fixture
+            .host_loadable()
+            .section(Section::text(code.finish()))
+            .section(rdata)
+            .section(data)
+            .directory(DIRECTORY_EXPORT, RDATA_RVA, 40)
+            .build(),
+        probes: vec![],
+        names: vec!["Beta", "MZ"],
+        ordinals: 1..4,
+        refused: None,
+    });
+
+    // PE1015: one block for `.data`'s page whose SizeOfBlock runs 0x600
+    // bytes past `.reloc`'s raw data into its zero fill: the pointer entry,
+    // then zeros the file holds, then zeros it does not.
+    let mut block = Vec::new();
+    block.extend_from_slice(&DATA_RVA.to_le_bytes());
+    block.extend_from_slice(&0x808u32.to_le_bytes());
+    block.extend_from_slice(&(pointer_type << 12).to_le_bytes());
+    block.resize(0x200, 0);
+    let mut reloc = Section::new(
+        ".reloc",
+        RELOC_RVA,
+        IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+        block,
+    );
+    reloc.virtual_size = 0x1000;
+    fixtures.push(LeniencyFixture {
+        name: "block_into_zero_fill",
+        codes: &["PE1015"],
+        file: leniency_base(is_64_bit, pointer.clone())
+            .size_of_image(RELOC_RVA + 0x1000)
+            .section(reloc)
+            .directory(DIRECTORY_BASERELOC, RELOC_RVA, 0x808)
+            .build(),
+        probes: vec![(DATA_RVA, pointer_width)],
+        names: vec![],
+        ordinals: 0..0,
+        refused: None,
+    });
+
     fixtures
 }
 

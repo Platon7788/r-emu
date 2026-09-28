@@ -1448,6 +1448,20 @@ mod oracle {
                 relocated: true,
             },
             "unknown_type_0xb" => Verdict::Refused { x64: 193, x86: 193 },
+            // ---- task FUZZ-F1 round 1 ----
+            // The name tables run on into zero fill: `Beta` answers, and
+            // `MZ` — the name at RVA 0 that a zero pointer names, with
+            // ordinal index 0 — answers slot 0's address, as ours does.
+            "names_into_zero_fill" => Verdict::Loads {
+                names: &[("Beta", AtRva), ("MZ", AtRva)],
+                relocated: false,
+            },
+            // A block whose entries run on into zero fill: the host walks the
+            // zero entries as no-ops and relocates the pointer, as ours does.
+            "block_into_zero_fill" => Verdict::Loads {
+                names: &[],
+                relocated: true,
+            },
             "name_index_past_table" => Verdict::Loads {
                 names: &[("Alpha", AtRva), ("Beta", Null(ERROR_PROC_NOT_FOUND))],
                 relocated: false,
