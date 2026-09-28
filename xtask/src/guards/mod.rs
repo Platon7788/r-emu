@@ -4,5 +4,6 @@
 
 #![cfg(test)]
 
+mod census_quotes;
 mod strict_env_derivation;
 pub(crate) mod strict_env_prose;
