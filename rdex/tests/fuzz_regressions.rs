@@ -619,3 +619,103 @@ fn a_dump_modules_sections_aliasing_one_region_are_read_once() {
         usage.peak
     );
 }
+
+/// The image oracle's CPU slope, measured rather than assumed (task FUZZ-F1
+/// fix round 1, M5): every door of `fuzz_oracles::image::check` over
+/// inputs from a few KiB to tens of MiB present — images of `n` sections of
+/// distinct raw data (`aliasing_image` with a step of the raw size), the
+/// two aliasing regressions, and System32 DLLs — each run three times, the
+/// fastest kept; then a least-squares line through the inputs of at least
+/// 1 MiB present, whose slope is what a byte costs once the fixed cost no
+/// longer dominates. Run by hand:
+/// `cargo test -p rdex --test fuzz_regressions calibrate_the_image_cpu_slope -- --ignored --nocapture`.
+#[test]
+#[ignore = "a measurement, several seconds of CPU; run by hand when the doors change"]
+fn calibrate_the_image_cpu_slope() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    // (name, whether it is a real DLL, the file)
+    let mut inputs: Vec<(String, bool, Vec<u8>)> = Vec::new();
+    for (sections, raw) in [
+        (4u16, 0x1000u32),
+        (4, 0x4000),
+        (16, 0x4000),
+        (16, 0x10000),
+        (64, 0x10000),
+        (64, 0x40000),
+        (256, 0x40000),
+    ] {
+        inputs.push((
+            format!("{sections} sections of {raw:#x}"),
+            false,
+            fuzz_oracles::image::aliasing_image(sections, raw, raw),
+        ));
+    }
+    inputs.push((
+        "sections-alias-one-raw-range".into(),
+        false,
+        fuzz_oracles::image::aliasing_image(4096, 0x1000, 0),
+    ));
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+    for dll in [
+        "wintrust.dll",
+        "dbghelp.dll",
+        "ntdll.dll",
+        "kernelbase.dll",
+        "combase.dll",
+        "windows.storage.dll",
+        "mshtml.dll",
+    ] {
+        if let Ok(file) = std::fs::read(format!("{root}\\System32\\{dll}")) {
+            inputs.push((dll.to_string(), true, file));
+        }
+    }
+    // (present, cpu in ns) per family: synthetic, real.
+    let mut points: [Vec<(f64, f64)>; 2] = [Vec::new(), Vec::new()];
+    let mut worst_per_byte = 0f64;
+    for (name, real, file) in &inputs {
+        let mut best: Option<(u64, std::time::Duration)> = None;
+        for _ in 0..3 {
+            let checked = fuzz_oracles::image::check(file)
+                .unwrap_or_else(|finding| panic!("{name}: {finding}"));
+            let cpu: std::time::Duration = checked.doors.iter().map(|(_, d)| d.cpu).sum();
+            if best.is_none_or(|(_, b)| cpu < b) {
+                best = Some((checked.present_pages, cpu));
+            }
+        }
+        let (present, cpu) = best.expect("three runs");
+        eprintln!(
+            "{name:<34} present {present:>10} B  cpu {:>9.3} ms  {:>8.1} ns/B",
+            cpu.as_secs_f64() * 1e3,
+            cpu.as_nanos() as f64 / present.max(1) as f64
+        );
+        if present >= 1 << 20 {
+            points[usize::from(*real)].push((present as f64, cpu.as_nanos() as f64));
+            worst_per_byte = worst_per_byte.max(cpu.as_nanos() as f64 / present as f64);
+        }
+    }
+    for (family, points) in ["synthetic", "real DLLs"].iter().zip(&points) {
+        let n = points.len() as f64;
+        assert!(
+            n >= 3.0,
+            "only {n} {family} inputs of at least 1 MiB present"
+        );
+        let (sx, sy) = points
+            .iter()
+            .fold((0.0, 0.0), |(a, b), (x, y)| (a + x, b + y));
+        let (mx, my) = (sx / n, sy / n);
+        let sxx: f64 = points.iter().map(|(x, _)| (x - mx) * (x - mx)).sum();
+        let sxy: f64 = points.iter().map(|(x, y)| (x - mx) * (y - my)).sum();
+        let syy: f64 = points.iter().map(|(_, y)| (y - my) * (y - my)).sum();
+        let slope = sxy / sxx;
+        let intercept = my - slope * mx;
+        let r2 = sxy * sxy / (sxx * syy);
+        eprintln!(
+            "{family}: fit over {n} inputs of at least 1 MiB present: {slope:.1} ns per byte present, intercept {:.2} ms, r^2 {r2:.3}",
+            intercept / 1e6
+        );
+    }
+    eprintln!(
+        "the most any input of at least 1 MiB present cost: {worst_per_byte:.1} ns per byte present; the oracle allows {} ns",
+        fuzz_oracles::image::WORK.per_unit.as_nanos()
+    );
+}

@@ -155,21 +155,36 @@ pub fn memory_bound(image: &PeImage, file: &[u8]) -> u64 {
 const MAX_DUMP: u64 = 64 << 20;
 
 /// This thread's CPU time per byte the loader copies (in pages), and per
-/// input, that [`check`] allows over all its doors together (task FUZZ-F1
-/// round 1): measured in the replay's debug build over the committed seeds
-/// and findings once round 1's walks followed the bytes present — at most
-/// 4.1 ms an input (`guard-cf-table-in-zero-fill`, 8 KiB present), at most
-/// 0.5 µs a byte — then about ten times each. Before round 1 a door read every page
-/// the header declared — 1.1 s for `from_mapped_memory` and 4.5 s for type
-/// recovery from memory, in a release build, over a 1.5 KB file declaring
-/// 1 GiB — and its CPU followed `SizeOfImage`, which no allocation shows.
+/// input, that [`check`] allows over all its doors together.
+///
+/// * **The base** (task FUZZ-F1 round 1): measured in the replay's debug
+///   build over the committed seeds and findings once round 1's walks
+///   followed the bytes present — at most 4.1 ms an input
+///   (`guard-cf-table-in-zero-fill`, 8 KiB present) — then about ten times.
+/// * **The slope** (fix round 1, M5): round 1 took it as total time over
+///   present bytes on inputs of at most 16 KiB, where the fixed cost
+///   dominates, and allowed 5 µs a byte — some thirty times what a byte
+///   costs. Measured instead by `calibrate_the_image_cpu_slope`
+///   (`fuzz_regressions.rs`, by hand) on 2026-09-28, the fastest of three
+///   runs of every door, debug build: a least-squares line through six
+///   System32 DLLs of 2.2 to 24 MB present (dbghelp, ntdll, kernelbase,
+///   combase, windows.storage, mshtml) has a slope of 140.1 ns a byte, an
+///   intercept of -14 ms and r² 0.997, and the most any input of at least
+///   1 MiB cost was 163.6 ns a byte (ntdll); images of distinct synthetic
+///   sections fit 4.8 ns a byte, and the aliasing regression 20.1. The
+///   slope is ten times the most: 1.7 µs.
+///
+/// Before round 1 a door read every page the header declared — 1.1 s for
+/// `from_mapped_memory` and 4.5 s for type recovery from memory, in a
+/// release build, over a 1.5 KB file declaring 1 GiB — and its CPU followed
+/// `SizeOfImage`, which no allocation shows.
 pub const WORK: super::work::Linear = super::work::Linear {
     per_unit: std::time::Duration::from_nanos(CPU_PER_BYTE_NS),
     base: std::time::Duration::from_millis(CPU_BASE_MS),
 };
 
 /// See [`WORK`].
-const CPU_PER_BYTE_NS: u64 = 5_000;
+const CPU_PER_BYTE_NS: u64 = 1_700;
 /// See [`WORK`].
 const CPU_BASE_MS: u64 = 50;
 
