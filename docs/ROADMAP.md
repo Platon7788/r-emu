@@ -654,8 +654,8 @@ editing, not just linear trace scrubbing.
   `remu64-protocol`; `grep -rn missing_docs --include=*.rs` names each `lib.rs`), and the
   README's readiness table counts zero undocumented public items. The workspace is seven members,
   not four — `remu64-coverage` and `xtask` are binaries with `//!` overviews of their own (the
-  method, and what the gate is for), and `vendor/msvc-demangler` is a vendored library whose
-  README says what changed from upstream. *(gate: `cargo rustc -p <crate> --lib -- -W missing_docs`
+  method, and what the gate is for), and the vendored library (`vendor/msvc-demangler` then,
+  `vendor/undname` since wave 6 task DEMANGLE-UNDNAME) has a README that says what changed from upstream. *(gate: `cargo rustc -p <crate> --lib -- -W missing_docs`
   clean.)*
 - `[~]` `rustfmt.toml` / `clippy.toml` — **decided against as P5.3**; the gate runs
   `fmt --all --check` and `clippy -D warnings` with the defaults, and the condition this item

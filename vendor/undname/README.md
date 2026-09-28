@@ -64,7 +64,11 @@ on, and carries its own test.
 Every change is its own commit in the fork's history, each with its
 measurement. Rendering differs from 2.1.2 only in the classes below; over
 DEMANGLE-EVAL's 1,221,711 real names that is 422 names, every one in a named
-class (the equivalence harness, `D:\wund\eval` in phase A).
+class (the equivalence harness, `D:\wund\eval` in phase A). The standing
+subset is `tests/upstream_equivalence.rs`: 12,638 of those names, the 422 and
+every 100th of the rest, run through this crate and through the pristine
+release (the dev-dependency `undname_upstream`, `=2.1.2`), each class's count
+pinned.
 
 ### Rendering
 
@@ -75,6 +79,7 @@ class (the equivalence harness, `D:\wund\eval` in phase A).
 | a bare `?$Name@<arguments>` type-stream name renders as `Name<arguments>` | dbghelp | 36 refused before, 3 garbled |
 | a wide string literal with an odd or overrun byte count is refused | LLVM `d4c16424cf29` | 0 (2 LLVM invalid inputs refused one step earlier) |
 | `__ptrauth(key, address, extra)` after a pointer's qualifiers | LLVM `a3283a92aea1` | 0 |
+| an array type's RTTI descriptor takes the `$$B` array marker (`??_R0$$BY0A@H@8`, `.$$BY0A@H`), which LLVM accepts only in a template argument | dbghelp; rdex's RTTI reader finds these for thrown and caught array types | 0 (refused before) |
 | a name refused by a bound (below) | rdex | 0 |
 
 Two differences from dbghelp are kept, and named:
@@ -175,6 +180,17 @@ measured no slower, and the crate is `#![forbid(unsafe_code)]`.
   ported flags, each red before its change.
 - `tests/bounds.rs`, `tests/budgets.rs`, and `tests/hostile/`: the 25 names
   DEMANGLE-EVAL's fuzz run found, as regressions.
+- `tests/upstream_equivalence.rs`: the standing equivalence test against the
+  pristine release (above).
+
+Outside the crate, in rdex: the gate's dbghelp leg
+(`rdex/tests/demangle_host_oracle.rs`, `RDEX_REQUIRE_DEMANGLE_ORACLE`) holds
+`rdex::demangle::msvc` to `UnDecorateSymbolName` over a digest-pinned
+49,992-name sample, every disagreement named in
+`rdex/tests/demangle_oracle/known.tsv`; `cargo xtask demangle-eval --corpus
+<dir>` runs the whole corpus off-line; the fuzz target `demangle` reaches this
+crate through `rdex::demangle::any`, and its findings replay in
+`rdex/tests/fuzz_regressions.rs`; `mutants.recorded` is the mutation sweep.
 
 ## LLVM since the base
 
@@ -196,3 +212,40 @@ their headers between `4985f25` and `llvmorg-23.1.2`:
 | `3641e269b0fd`, `a1f0fe140a0e` | the whole target chain of a special table | ported |
 | `04b05998b167` | unused includes | no behaviour |
 | `c0ddc3c5ce0e` | more output flags | ported (two flags; the others existed) |
+
+## Syncing with LLVM
+
+A manual procedure, run when LLVM tags a release; nothing in the gate reaches
+the network. `<synced>` is the tag in the Provenance table, `<tag>` the new
+one.
+
+1. In a clone of `https://github.com/llvm/llvm-project` with both tags
+   fetched, list what moved in the demangler and its tests:
+
+   ```sh
+   git log --oneline <synced>..<tag> -- \
+     llvm/lib/Demangle/MicrosoftDemangle.cpp \
+     llvm/lib/Demangle/MicrosoftDemangleNodes.cpp \
+     llvm/include/llvm/Demangle/MicrosoftDemangle.h \
+     llvm/include/llvm/Demangle/MicrosoftDemangleNodes.h \
+     llvm/test/Demangle/invalid-manglings.test \
+     'llvm/test/Demangle/ms-*.test'
+   ```
+
+2. Each commit gets a row in "LLVM since the base" above: ported (as its own
+   commit here, the LLVM hash in the message, with the LLVM test that came
+   with it) or not applying, with the reason.
+3. Copy `invalid-manglings.test` and every `ms-*.test` at `<tag>` over
+   `tests/llvm/`, unchanged, and run `cargo test -p rdex-undname --test llvm`.
+   A check that fails is either a change still to port or a divergence listed
+   in `tests/llvm.rs` with its reason; nothing else.
+4. Move the tag in the Provenance table and under "Version", and in the xtask
+   test that reads it (`the_hard_fork_keeps_its_provenance_and_its_equivalence_test`
+   in `xtask/src/guards/vendor.rs`).
+5. Re-measure: `cargo test -p rdex-undname` (the equivalence test names every
+   class a port moves), `RDEX_REQUIRE_DEMANGLE_ORACLE=1 cargo test -p rdex
+   --test demangle_host_oracle`, and `cargo xtask demangle-eval --corpus <dir>`
+   for the dated figures in `docs/demangle-eval-2026-09.md`.
+
+The sync to `llvmorg-23.1.2` was done this way (task DEMANGLE-UNDNAME, A5,
+2026-09-28).

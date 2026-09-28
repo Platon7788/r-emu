@@ -28,7 +28,7 @@
 
 ## Контекст экосистемы (обязательно понять)
 
-- **remu64** — чистый Rust x86-64/32 эмулятор + **rdex** — машинный слой Windows: минидампы и PE обеих разрядностей (включая .NET-метаданные, происхождение и идентичность образа), функции и типы без PDB (`function_map`, RTTI, таблицы указателей), символайзер, эмулируемый Windows API и вызов функций. Воркспейс — семь членов (`Cargo.toml`): `remu64`, `rdex`, `remu64-tui`, `remu64-protocol`, `remu64-coverage`, `xtask`, `vendor/msvc-demangler`. Remote: `Platon7788/r-emu` (на 2026-09-23 он стоит на `b83df8f`, локальный `main` впереди).
+- **remu64** — чистый Rust x86-64/32 эмулятор + **rdex** — машинный слой Windows: минидампы и PE обеих разрядностей (включая .NET-метаданные, происхождение и идентичность образа), функции и типы без PDB (`function_map`, RTTI, таблицы указателей), символайзер, эмулируемый Windows API и вызов функций. Воркспейс — семь членов (`Cargo.toml`): `remu64`, `rdex`, `remu64-tui`, `remu64-protocol`, `remu64-coverage`, `xtask`, `vendor/undname` (с волны 6, задача DEMANGLE-UNDNAME; до неё — `vendor/msvc-demangler`). Remote: `Platon7788/r-emu` (на 2026-09-23 он стоит на `b83df8f`, локальный `main` впереди).
 - Параллельно пилится **VectRE** (`D:\GitHub\Rust_Projects\VectRE`) — декомпилятор / RE-стек. Он уже зависит path-deps:
 
   ```toml

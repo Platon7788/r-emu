@@ -149,7 +149,7 @@ flowchart TB
         XC["нужны почти всем выше<br/>diagnostics · limits · api_census"]
     end
 
-    VEND["vendor/msvc-demangler<br/>пакет rdex-msvc-demangler"]
+    VEND["vendor/undname<br/>пакет rdex-undname"]
     TUI["remu64-tui<br/>отладчик трасс на ratatui + сервер протокола"]
     PROTO["remu64-protocol<br/>формат сообщений + клиент RemoteMemory"]
     COV["remu64-coverage<br/>обход реальных бинарей"]
@@ -212,7 +212,7 @@ flowchart TB
 | [`remu64-protocol`](remu64-protocol) | Небольшой бинарный протокол удалённого доступа к памяти: сообщения и клиент `RemoteMemory`, который сам является `MemoryTrait`. |
 | [`remu64-coverage`](remu64-coverage) | Дизассемблирует реальные поставляемые бинари и исполняет каждую отдельную кодировку в движке. Не публикуется; запускается через `cargo xtask coverage`. |
 | [`xtask`](xtask) | Раннер гейта (`cargo xtask gate` / `coverage` / `funcpeval` / `mutants` / `bench`). Без зависимостей, не публикуется. |
-| [`vendor/msvc-demangler`](vendor/msvc-demangler) | msvc-demangler 0.11.0, вендорённый как `rdex-msvc-demangler` со счётчиком глубины рекурсии и лимитом вывода, чтобы враждебный ввод не мог исчерпать процесс хоста. Что изменено — в его README. |
+| [`vendor/undname`](vendor/undname) | `rdex-undname` 0.1.0, MSVC-деманглер за `rdex::demangle::msvc`: жёсткий форк undname 2.1.2 (порт `MicrosoftDemangle` из LLVM), синхронизированный с LLVM `llvmorg-23.1.2`, с ограничением каждого ресурса вызова (глубина, стек, вывод, арена, работа, узлы) и исправлениями, найденными по dbghelp. Сверяется с `UnDecorateSymbolName` на выборке из 50k имён в гейте и с исходным релизом — постоянным тестом эквивалентности; что изменено и как синхронизировать LLVM — в его README. Заменил вендорённый `msvc-demangler` 0.11.0 в задаче DEMANGLE-UNDNAME волны 6. |
 
 ## Быстрый старт
 
@@ -595,7 +595,7 @@ flowchart LR
 | **Результат 2×2** | 4 клетки из 4 загружают **и** запускают функцию | `██████████` 100% клеток | `cargo test --workspace` (бинари `*_oracle`) |
 | **Структуры PE и minidump** | <!-- census:pe_classified -->12<!-- /census --> из <!-- census:pe_directories -->16<!-- /census --> директорий данных и <!-- census:stream_classified -->18<!-- /census --> из <!-- census:stream_types -->22<!-- /census --> типов потоков читаются, сверяются или отвергаются по имени | `██████████` <!-- census:pe_ignored -->0<!-- /census --> директорий и <!-- census:stream_ignored -->0<!-- /census --> потоков есть в реальном вводе и игнорируются | `RDEX_REQUIRE_STRUCTURE_CENSUS=1 cargo test -p rdex --test structure_census -- --nocapture` |
 | **Шимы Windows API в rdex** | <!-- census:api_population -->185<!-- /census --> зарегистрировано · <!-- census:api_called_unnamed -->0<!-- /census --> вызывается только бинарём, который их не называет · <!-- census:api_never_called -->18<!-- /census --> не вызывается ничем | `█████████░` <!-- census:api_called_pct -->90,3<!-- /census -->% | `RDEX_REQUIRE_API_CENSUS=1 cargo test -p rdex --test api_census` |
-| **Публичный API документирован** | 0 недокументированных публичных элементов на 2026-09-23 в четырёх собственных библиотечных крейтах проекта (`remu64`, `rdex`, `remu64-protocol`, `remu64-tui`; без вендорённого `msvc-demangler`, у которого нет линта `missing_docs`) и в `rdex` в публикуемой форме (`--no-default-features --features serde`); держится `#![warn(missing_docs)]` под шагами гейта `clippy -D warnings` и `clippy-no-pdb` | `██████████` 100% | `cargo rustc -p <crate> --lib -- -W missing_docs` |
+| **Публичный API документирован** | 0 недокументированных публичных элементов на 2026-09-23 в четырёх собственных библиотечных крейтах проекта (`remu64`, `rdex`, `remu64-protocol`, `remu64-tui`; плюс вендорённый `rdex-undname`, в котором тоже стоит `#![warn(missing_docs)]`) и в `rdex` в публикуемой форме (`--no-default-features --features serde`); держится `#![warn(missing_docs)]` под шагами гейта `clippy -D warnings` и `clippy-no-pdb` | `██████████` 100% | `cargo rustc -p <crate> --lib -- -W missing_docs` |
 | **Реальные поставляемые бинари** | 85,8% различных x64-кодировок исполняются, 85,5% x86; 99,84% всех учтённых инструкций — снято 2026-09-07, **с тех пор не перемерялось** | `████████░░` см. примечание | `cargo xtask coverage` — **другой знаменатель** |
 | **Начала функций против PDB** | FuncPEval, измерено 2026-09-23 **до правила о заполнителе из задачи PAD** и с тех пор не перемерялось: x64 (543 564 начала) — precision **0,970**, recall **0,993** · x86 (549 256): precision 0,942, recall 0,347 как начала, плюс ярус кандидатов из 232 663 предложений с precision 0,998 | `█████████░` см. примечание | `cargo xtask funcpeval --corpus <FuncPEval>` — датировано, офлайн, **не шаг гейта**; числа — в `rdex/tests/funcpeval.recorded` |
 | **Инструменты проверены** | проверялись инъекцией в задачах 64, 86 и 91 (с 2026-09-06 по 2026-09-11); **с тех пор не пересчитывались**, и каждый оракул, добавленный позже, не проверен, если его собственная задача не говорит иного | не перемерялось | `docs/plans/production.md`, раздел «The instruments, probed rather than trusted — 2026-09-11» |
