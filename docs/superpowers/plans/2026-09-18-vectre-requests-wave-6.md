@@ -691,3 +691,18 @@ read `all 6 steps passed in 1809.8s`, 225 binaries, 3,814 tests.
   one merge gate an hour. Serialise every minidump writer with a machine-wide
   named mutex that fails by name on timeout, and give the re-run a per-child
   timeout.
+
+## Addendum 2026-09-28 — the queue after task FUZZ (owner-approved 2026-09-27/28)
+
+The SDD ledger holds every ruling; this is the order it resolved to, so that `origin` carries it too.
+
+1. **XTASK-SPLIT** — `xtask/src/main.rs` (13,097 lines after task FUZZ) split into modules with no behaviour change: the same `cargo test -p xtask -- --list`, the same gate output, every guard re-anchored to `xtask/src/` and shown red once. Runs in parallel with 2.
+2. **FUZZ-F1** — the three buffers still sized by `SizeOfImage` rather than by bytes present (`PeImage::load`, `from_pages`, the RTTI scan's module view). Commit charge and working set are measured first; the preferred design is sparse image storage (the section bytes present, zeros elsewhere), which is also the foundation of R3.
+3. **FUZZ-F2** — each public `JumpSite` carries its function's whole range list (S×R ranges per function, no cap): shared ranges (a declared change) or an image-wide cap with a named diagnostic.
+4. **DEMANGLE-UNDNAME** — rdex's MSVC demangler becomes `rdex-undname`, a hard fork of `undname` 2.1.2 (LLVM's `MicrosoftDemangle` ported to Rust). The measurement behind it: over 1,221,711 names against dbghelp, `undname` agrees in meaning on 99.92% (750 wrong, 180 refused) and `msvc-demangler` on 79.96% (121,382 wrong, 122,364 refused). Upstream is dormant, so the fork is rdex's: every dependency at its latest stable release, bounded depth, output, arena and work, the evaluation's two correctness fixes, LLVM's changes since the port's base commit, `unsafe` replaced or argued. `vendor/msvc-demangler` is then removed, and the rendering change (about 70% of names change spelling) is declared to VectRE. Runs in parallel with R9-T3a (disjoint files).
+5. **UPSTREAM** — the `cpp_demangle` step and visit budget offered upstream as an opt-in `ParseOptions` limit (a pull request from the owner's account); no `msvc-demangler` request, since that crate leaves rdex in 4.
+6. **R9 T3a → T3c → T4 → T5a/T5b**, pushed as one group (VectRE's stage CS consumes these first).
+7. **FACADE4** — R19′ (`frame_facts`, chains folded), R20, R24, and the R8-repeat cancellable doors (rows 54, 55, 59 and 60 of `docs/VECTRE-REQUESTS-STATUS.md`).
+8. **R22** (CRT helpers by code shape), then **R21** (`probe_function` behind `oracle`), then **R9 T6–T8**, then **R23**; then the queue as the stop point above left it (R6/T9, R10's remainder, PDB2, H2-A/B/E/F, R3, T9-M ∥ T10, sigdb, symbols ∥ .NET, R16, TUI).
+
+Method changes adopted with this queue: `main` is pushed after each closed batch with a green gate (owner, 2026-09-27); tasks with disjoint files run in parallel worktrees, and a batch of them gets one merge gate; a measurement-only task runs outside the workspace so it can start at once.
