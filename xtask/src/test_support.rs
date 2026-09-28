@@ -2,7 +2,7 @@
 
 #![cfg(test)]
 
-use crate::HostFacts;
+use crate::gate::preflight::HostFacts;
 use std::path::PathBuf;
 
 pub(crate) const CAPABLE: HostFacts = HostFacts {

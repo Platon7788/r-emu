@@ -1,6 +1,6 @@
 //! The pre-flight's Windows metadata store, held to its pinned manifest.
 
-use crate::HostFacts;
+use crate::gate::preflight::HostFacts;
 use crate::gate::sha256::sha256_hex;
 use std::path::Path;
 
@@ -218,7 +218,7 @@ pub(crate) fn metadata_store_pass_line(facts: &HostFacts) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::preflight;
+    use crate::gate::preflight::preflight;
     use crate::test_support::{CAPABLE, ScratchStore};
 
     /// Fix round 2 (the controller's probe): a digest that differs from the

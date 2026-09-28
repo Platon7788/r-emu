@@ -1,7 +1,7 @@
 //! The pre-flight's symbol store: the PDBs the host oracles need, found by
 //! the key each image's own debug record names.
 
-use crate::HostFacts;
+use crate::gate::preflight::HostFacts;
 use std::path::Path;
 
 /// The file that says which images the strict PDB legs compare and where
@@ -211,7 +211,7 @@ pub(crate) fn check_gate_pdbs(roots: &[String]) -> StoreCheck {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::preflight;
+    use crate::gate::preflight::preflight;
     use crate::test_support::CAPABLE;
 
     /// Task HOS: the pre-flight's lists are parsed out of
