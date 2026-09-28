@@ -119,3 +119,30 @@
 # msedge.dll       5,577,755    238.706 / 247.164 ms  251.148 / 261.750 ms
 #
 # The chunks cost 4-5% over a flat scan and hold no SizeOfImage buffer.
+#
+# FIX ROUND 2 — a moved image's relocation sites are a table of written
+# words; the runs are never split (task FUZZ-F1 fix round 2, C1; 2026-09-29,
+# the same host, one run each, `--child moved <path>`: the image loaded at
+# its preferred base plus 256 MiB (PE32) or 4 GiB (PE32+)).
+#
+#                           commit      heap        runs  words (patches)  sites
+# SysWOW64/mshtml.dll        36.8 MiB    31.1 MiB     7        407,107    468,472
+# SysWOW64/edgehtml.dll      44.9 MiB    37.5 MiB     7        452,464    534,632
+# msedge.dll                396.2 MiB   378.6 MiB    16      1,332,814  1,335,996
+#
+# Unmoved, the same files hold 17.8, 19.2 and 332.1 MiB. The review measured
+# SysWOW64/mshtml.dll moved at 54.7 MB under fix round 1, which split a
+# shared run at every site; the words cost twelve bytes each, the sites list
+# eight, and the walk's blocks and the word list four each while it runs.
+#
+# The strings scan over the moved images (`--child strings-moved 9 ...`),
+# the flat buffer built outside the clock, nine rounds interleaved, fastest
+# / median; the falsifier of the ruling was chunks slower than 1.5 x flat:
+#
+#                    strings     flat                  chunks
+# SysWOW64/mshtml.dll  137,478   13.859 / 14.682 ms    18.655 / 22.296 ms   (1.35 x)
+# msedge.dll         5,577,755  245.297 / 259.482 ms  267.861 / 279.648 ms  (1.09 x)
+#
+# and unmoved, in the same build: mshtml 15.472 / 15.956 ms flat, 15.481 /
+# 15.912 ms chunks; msedge 255.320 / 264.982 ms flat, 261.838 / 268.034 ms
+# chunks.
