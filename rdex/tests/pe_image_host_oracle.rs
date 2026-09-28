@@ -1369,6 +1369,173 @@ mod oracle {
              the point of using real DLLs is that a linker supplies far more than a fixture can"
         );
     }
+
+    /// A module read back out of memory is the image `load` mapped (task
+    /// FUZZ-F1 fix round 1, M9): `from_mapped_memory` over the image mapped
+    /// into an `OwnedMemory` by `map_into`, over `as_memory`, and over a
+    /// dump holding only the pages the image holds — on the leniency
+    /// fixtures at both widths and on System32 and SysWOW64 DLLs — gives,
+    /// section by section, the same extent, the same pages holding
+    /// something and the same pages of nothing but zero, and the same bytes.
+    /// The headers are left out: `from_mapped_memory` rewrites each
+    /// section's raw pointer and size to its own RVA, and that is its
+    /// documented answer, not a difference.
+    #[test]
+    fn a_module_read_back_from_memory_is_the_image_load_mapped() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        use remu64::Permission;
+        use remu64::memory::{MemoryTrait, OwnedMemory};
+
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+        for is_64_bit in [true, false] {
+            for fixture in pe_fixture::leniency_fixtures(is_64_bit) {
+                files.push((
+                    format!("{} ({}-bit)", fixture.name, if is_64_bit { 64 } else { 32 }),
+                    fixture.file,
+                ));
+            }
+        }
+        let dlls = [
+            "System32\\kernelbase.dll",
+            "System32\\ntdll.dll",
+            "System32\\wintrust.dll",
+            "System32\\dbghelp.dll",
+            "SysWOW64\\kernelbase.dll",
+            "SysWOW64\\ntdll.dll",
+        ];
+        for dll in dlls {
+            let path = format!("{root}\\{dll}");
+            let file =
+                std::fs::read(&path).unwrap_or_else(|error| panic!("reading {path}: {error}"));
+            files.push((dll.to_string(), file));
+        }
+
+        let mut compared = 0usize;
+        let mut pages_held = 0usize;
+        let mut failures = Vec::new();
+        for (label, file) in &files {
+            let image = PeImage::load(file)
+                .unwrap_or_else(|error| panic!("{label}: the loader refuses it: {error:#}"));
+            let base = image.base();
+            let mut mapped = OwnedMemory::new();
+            image
+                .map_into(&mut mapped)
+                .unwrap_or_else(|error| panic!("{label}: map_into: {error:#}"));
+            // A dump: the pages the image holds, and nothing else.
+            let mut dump = OwnedMemory::new();
+            let mut pages: Vec<(u64, u64)> = Vec::new();
+            for (rva, bytes) in image.image().extents() {
+                let start = u64::from(rva) & !0xFFF;
+                let end = (u64::from(rva) + bytes.len() as u64).next_multiple_of(0x1000);
+                match pages.last_mut() {
+                    Some(last) if start <= last.1 => last.1 = last.1.max(end),
+                    _ => pages.push((start, end)),
+                }
+            }
+            for (start, end) in pages {
+                dump.map(base + start, (end - start) as usize, Permission::READ)
+                    .expect("maps");
+            }
+            for (rva, bytes) in image.image().extents() {
+                dump.write_code(base + u64::from(rva), bytes)
+                    .expect("writes");
+            }
+            let as_memory = image.as_memory();
+            let doors: [(&str, &dyn MemoryTrait); 3] = [
+                ("map_into", &mapped),
+                ("as_memory", &as_memory),
+                ("dump", &dump),
+            ];
+            for (door, memory) in doors {
+                let back = match PeImage::from_mapped_memory(memory, base) {
+                    Ok(back) => back,
+                    Err(error) => {
+                        failures.push(format!("{label} via {door}: refused: {error:#}"));
+                        continue;
+                    }
+                };
+                compared += 1;
+                if back.size_of_image() != image.size_of_image() {
+                    failures.push(format!(
+                        "{label} via {door}: SizeOfImage {:#x}, the load's {:#x}",
+                        back.size_of_image(),
+                        image.size_of_image()
+                    ));
+                }
+                let shape = |image: &PeImage| {
+                    image
+                        .sections()
+                        .iter()
+                        .map(|s| (s.name.clone(), s.rva, s.mapped_size, s.characteristics))
+                        .collect::<Vec<_>>()
+                };
+                if shape(&back) != shape(&image) {
+                    failures.push(format!("{label} via {door}: the section table differs"));
+                    continue;
+                }
+                for section in image.sections() {
+                    let mut page = section.rva as usize;
+                    let end = section.end_rva() as usize;
+                    while page < end {
+                        let stop = (page + 0x1000).min(end);
+                        let held =
+                            |image: &PeImage| image.image().runs(page..stop).next().is_some();
+                        let mut want = vec![0u8; stop - page];
+                        let mut got = vec![0u8; stop - page];
+                        image
+                            .image()
+                            .get(page..stop)
+                            .map(|b| want.copy_from_slice(&b));
+                        back.image()
+                            .get(page..stop)
+                            .map(|b| got.copy_from_slice(&b));
+                        let nonzero = want.iter().any(|&b| b != 0);
+                        // Held versus zero: a page holding something is held
+                        // in both; a page the load holds nothing of is held
+                        // by nothing read back. (A held page of zero bytes
+                        // reads back as zero fill, which reads the same.)
+                        if nonzero && !held(&back) {
+                            failures.push(format!(
+                                "{label} via {door}: `{}` page {page:#x} holds bytes and was read back as zero fill",
+                                section.name
+                            ));
+                        }
+                        if !held(&image) && held(&back) {
+                            failures.push(format!(
+                                "{label} via {door}: `{}` page {page:#x} is zero fill and was read back held",
+                                section.name
+                            ));
+                        }
+                        if want != got {
+                            let at = want.iter().zip(&got).position(|(a, b)| a != b).unwrap_or(0);
+                            failures.push(format!(
+                                "{label} via {door}: `{}` differs at RVA {:#x}: {:#04x} read back, {:#04x} loaded",
+                                section.name,
+                                page + at,
+                                got[at],
+                                want[at]
+                            ));
+                        }
+                        pages_held += usize::from(nonzero);
+                        page = stop;
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+        assert_eq!(
+            compared,
+            3 * files.len(),
+            "every file through every door was compared"
+        );
+        assert!(
+            pages_held > 1_000,
+            "only {pages_held} held pages were compared; the System32 DLLs alone hold thousands"
+        );
+    }
 }
 
 // The comparisons this file's gate claims are running must actually be
