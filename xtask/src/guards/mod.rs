@@ -10,3 +10,4 @@ mod reservations;
 mod strict_env_derivation;
 pub(crate) mod strict_env_prose;
 pub(crate) mod string_literal_indentation;
+mod vendor;
