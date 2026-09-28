@@ -5,6 +5,7 @@
 pub(crate) mod metadata_store;
 pub(crate) mod preflight;
 pub(crate) mod sha256;
+pub(crate) mod strict_env;
 pub(crate) mod symbol_store;
 pub(crate) mod test_summary;
 pub(crate) mod tree;
