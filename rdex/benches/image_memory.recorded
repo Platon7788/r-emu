@@ -93,3 +93,29 @@
 # mshtml.dll         3.567 ms     3.576 ms
 # msedge.dll        53.213 ms    52.977 ms
 # kernelbase.dll     0.686 ms     0.685 ms
+#
+# FIX ROUND 1 — the file held once, shared by the sections that map it
+# (task FUZZ-F1 fix round 1, addendum 3; 2026-09-29, the same host, one run)
+#
+# hostile-load (1536 B)      commit     0.0 MiB  ws    0.2 MiB  heap     0.0 MiB     0.068 ms
+# hostile-bss-load (1536 B)  commit     0.0 MiB  ws    0.2 MiB  heap     0.0 MiB     0.069 ms
+# hostile-mapped             commit     0.0 MiB  ws    0.2 MiB  heap     0.0 MiB     0.090 ms
+# hostile-rtti-memory        commit     0.9 MiB  ws    1.1 MiB  heap     0.1 MiB     0.524 ms
+# hostile-rtti-file          commit     0.8 MiB  ws    0.9 MiB  heap     0.1 MiB     0.483 ms
+# mshtml.dll                 commit    23.0 MiB  ws   23.1 MiB  heap    22.9 MiB     4.037 ms
+# msedge.dll                 commit   332.8 MiB  ws  332.3 MiB  heap   332.1 MiB    56.246 ms
+# kernelbase.dll             commit     4.0 MiB  ws    4.1 MiB  heap     3.9 MiB     0.737 ms
+#
+# A real image costs what it did: the pieces were copies of the file's
+# ranges and are now ranges of one copy of it, the same bytes once.
+#
+# The strings scan (`--child strings 9 <mshtml> <msedge>`): ASCII runs of
+# four or more over the whole image, through ByteSource::chunks against the
+# flat buffer (to_flat taken outside the clock), nine rounds interleaved,
+# fastest / median:
+#
+#                    strings     flat                  chunks
+# mshtml.dll         261,974     15.922 / 16.211 ms    16.619 / 16.849 ms
+# msedge.dll       5,577,755    238.706 / 247.164 ms  251.148 / 261.750 ms
+#
+# The chunks cost 4-5% over a flat scan and hold no SizeOfImage buffer.
