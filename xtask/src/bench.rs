@@ -12,7 +12,7 @@ use std::time::Instant;
 // ---------------------------------------------------------------------------
 
 /// Where the performance record lives, from the workspace root.
-pub(crate) const PERF_RECORD_PATH: &str = "remu64/benches/perf.recorded";
+const PERF_RECORD_PATH: &str = "remu64/benches/perf.recorded";
 
 /// The tree the performance record is a record *of*: the engine's own sources.
 ///
@@ -22,7 +22,7 @@ pub(crate) const PERF_RECORD_PATH: &str = "remu64/benches/perf.recorded";
 /// the *instrument* moving, and the record is re-taken as a set by whoever
 /// edits it, because they are already holding the file. What goes unnoticed is
 /// the engine moving, which is what this names.
-pub(crate) const ENGINE_SOURCE_ROOT: &str = "remu64/src";
+const ENGINE_SOURCE_ROOT: &str = "remu64/src";
 
 /// FNV-1a over every `.rs` file under [`ENGINE_SOURCE_ROOT`], with blank and
 /// comment-only lines dropped and each remaining line trimmed.
@@ -58,7 +58,7 @@ pub(crate) const ENGINE_SOURCE_ROOT: &str = "remu64/src";
 ///
 /// Not cryptographic, for the reason [`FNV_OFFSET`] gives: the adversary is a
 /// forgotten measurement, not a forger.
-pub(crate) fn engine_digest(workspace: &Path) -> Result<(u64, usize), String> {
+fn engine_digest(workspace: &Path) -> Result<(u64, usize), String> {
     let mut paths = Vec::new();
     collect_inputs(&workspace.join(ENGINE_SOURCE_ROOT), &mut paths)?;
     paths.retain(|path| path.extension().and_then(|e| e.to_str()) == Some("rs"));
@@ -88,7 +88,7 @@ pub(crate) fn engine_digest(workspace: &Path) -> Result<(u64, usize), String> {
 /// that names a method you cannot reach, which this project has shipped before.
 /// So the line is printed by the check that fails and by the command that
 /// re-takes the record, and both print the same function's output.
-pub(crate) fn engine_digest_line(workspace: &Path) -> Result<String, String> {
+fn engine_digest_line(workspace: &Path) -> Result<String, String> {
     let (hash, files) = engine_digest(workspace)?;
     Ok(format!("engine-digest: {hash:016x} {files}"))
 }
