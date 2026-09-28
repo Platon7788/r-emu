@@ -3,13 +3,6 @@
 
 use std::path::{Path, PathBuf};
 
-/// Squeeze a child's exit status into the byte this process can return.
-///
-/// A Windows child can exit with a value that does not fit in a byte at all
-/// (`0xC0000409` for a stack-check failure, say), and a signal-derived code is
-/// negative. Anything that does not fit — and anything that would truncate to
-/// `0` and be read as success — becomes `1`. The gate's contract is "non-zero
-/// on failure", and that must survive the narrowing.
 /// The crate directories whose files the gate's result is a claim about.
 ///
 /// Kept as data rather than discovered, so a new crate is a deliberate line in

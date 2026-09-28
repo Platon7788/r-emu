@@ -27,21 +27,10 @@ fn funcpeval_args(forwarded: &[String]) -> Vec<String> {
     args
 }
 
-/// `cargo xtask coverage [args...]` — shell out to `remu64-coverage`.
-///
-/// This task is a launcher and nothing more. The measurement itself lives in
-/// its own workspace member, where it can have `iced-x86` as a dependency and
-/// unit tests of its own; `xtask` stays dependency-free, which is the property
-/// its module documentation argues for at the top of this file.
-///
-/// The child's exit code is passed through rather than collapsed, because a
-/// non-zero coverage run means something specific — a sample path that is not
-/// on this host, or an encoding whose probe did not come back — and a caller
-/// scripting this needs to see it.
 /// `cargo xtask funcpeval [args...]` — shell out to `rdex`'s `funcpeval`
 /// example (wave 6 task T11c).
 ///
-/// A launcher like [`run_coverage`], for the same reason: the measurement
+/// A launcher like [`crate::coverage::run_coverage`], for the same reason: the measurement
 /// needs `rdex`'s function map, and `xtask` stays dependency-free. The child's
 /// exit code is passed through, because "no sample was found under that root"
 /// and "a sample could not be measured" are both non-zero and both mean

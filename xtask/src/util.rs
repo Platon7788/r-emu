@@ -44,6 +44,13 @@ pub(crate) fn os_refused_to_start_it(code: i32) -> Option<&'static str> {
     }
 }
 
+/// Squeeze a child's exit status into the byte this process can return.
+///
+/// A Windows child can exit with a value that does not fit in a byte at all
+/// (`0xC0000409` for a stack-check failure, say), and a signal-derived code is
+/// negative. Anything that does not fit — and anything that would truncate to
+/// `0` and be read as success — becomes `1`. The gate's contract is "non-zero
+/// on failure", and that must survive the narrowing.
 pub(crate) fn exit_code_byte(code: i32) -> u8 {
     match u8::try_from(code) {
         Ok(0) => 1,
