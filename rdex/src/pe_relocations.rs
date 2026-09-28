@@ -196,7 +196,10 @@ pub struct RelocationBlock {
     /// `(type, offset)` per entry, `(SizeOfBlock - 8) / 2` of them, in
     /// order — a `HIGHADJ`'s addend entry is here as its raw
     /// `(type, offset)` too, since it is [`apply_relocations`] that knows
-    /// to consume it.
+    /// to consume it. Walked over a `PeImage`, the entries that lie in the
+    /// image's zero fill — `(ABSOLUTE, 0)`, no-ops — are counted in a
+    /// `PE1015` note rather than listed (task FUZZ-F1 round 1), so a block
+    /// reaching into zero fill has that many fewer.
     pub entries: Vec<(u16, u16)>,
 }
 
@@ -240,6 +243,13 @@ pub(crate) trait DirectoryBytes {
     /// The `into.len()` bytes at `rva`, which the walk has checked lie
     /// inside the directory, and the directory inside the image.
     fn read_into(&self, rva: usize, into: &mut [u8]);
+    /// Whether the byte at `rva` is one the image holds, and where that run
+    /// — or the zero fill `rva` lies in — ends; `None` when the source
+    /// cannot say (a flat source: every byte is held).
+    fn stretch(&self, rva: usize) -> Option<(bool, usize)> {
+        let _ = rva;
+        None
+    }
 }
 
 impl DirectoryBytes for &dyn RelocationSource {
@@ -264,6 +274,9 @@ impl DirectoryBytes for PeImage {
     fn read_into(&self, rva: usize, into: &mut [u8]) {
         let read = self.image().read(rva, into);
         debug_assert!(read, "inside the image");
+    }
+    fn stretch(&self, rva: usize) -> Option<(bool, usize)> {
+        self.image().stretch_at(rva)
     }
 }
 
@@ -429,20 +442,13 @@ pub(crate) fn relocation_blocks_walk<D: DirectoryBytes + ?Sized>(
         }
         let count = (size_of_block - BLOCK_HEADER_SIZE) / 2;
         let entries_at = at + BLOCK_HEADER_SIZE as usize;
-        // Read a page of entries at a time into `page`, so the walk holds
-        // no copy of the table beside the entries it builds.
-        let mut page = [0u8; ENTRY_PAGE];
-        let entries = (0..count as usize)
-            .map(|index| {
-                let at = 2 * index % ENTRY_PAGE;
-                if at == 0 {
-                    let left = 2 * (count as usize - index);
-                    source.read_into(entries_at + 2 * index, &mut page[..left.min(ENTRY_PAGE)]);
-                }
-                let raw = u16::from_le_bytes([page[at], page[at + 1]]);
-                (raw >> 12, raw & 0xfff)
-            })
-            .collect();
+        let (entries, in_zero_fill) = block_entries(source, entries_at, count as usize);
+        if in_zero_fill > 0 {
+            notes.push(LoadNote::RelocationEntriesInZeroFill {
+                page_rva,
+                count: in_zero_fill,
+            });
+        }
         blocks.push(RelocationBlock {
             page_rva,
             size_of_block,
@@ -454,6 +460,70 @@ pub(crate) fn relocation_blocks_walk<D: DirectoryBytes + ?Sized>(
         remaining -= size_of_block;
     }
     Ok((blocks, notes))
+}
+
+/// The `count` entries of a block at `entries_at`, and how many of them were
+/// left out as the image's zero fill (task FUZZ-F1 round 1).
+///
+/// An entry wholly in zero fill is `(ABSOLUTE, 0)` — the no-op the loader
+/// walks past — so the entries read are those the image holds, a page at a
+/// time, and a stretch of zero fill is counted in one step, not listed: a
+/// block whose `SizeOfBlock` reached 64 MiB into zero fill held 134 MB of
+/// no-ops before round 1. The one zero entry that is not a no-op is the one
+/// after a `HIGHADJ`, its addend: that one is listed. A flat source holds
+/// every byte, and its every entry is listed.
+fn block_entries<D: DirectoryBytes + ?Sized>(
+    source: &D,
+    entries_at: usize,
+    count: usize,
+) -> (Vec<(u16, u16)>, u32) {
+    let mut entries: Vec<(u16, u16)> = Vec::new();
+    let mut in_zero_fill = 0u32;
+    // Whether the last entry listed is a HIGHADJ whose addend is next.
+    let mut addend_next = false;
+    fn push(entries: &mut Vec<(u16, u16)>, addend_next: &mut bool, entry: (u16, u16)) {
+        if *addend_next {
+            *addend_next = false;
+        } else if entry.0 == IMAGE_REL_BASED_HIGHADJ {
+            *addend_next = true;
+        }
+        entries.push(entry);
+    }
+    let mut page = [0u8; ENTRY_PAGE];
+    let mut index = 0usize;
+    while index < count {
+        let at = entries_at + 2 * index;
+        let stretch = source.stretch(at);
+        let mut limit = usize::MAX;
+        match stretch {
+            Some((false, zero_end)) => {
+                let whole = ((zero_end - at) / 2).min(count - index);
+                if whole > 0 {
+                    let mut skipped = whole;
+                    if addend_next {
+                        push(&mut entries, &mut addend_next, (0, 0));
+                        skipped -= 1;
+                    }
+                    in_zero_fill =
+                        in_zero_fill.saturating_add(u32::try_from(skipped).unwrap_or(u32::MAX));
+                    index += whole;
+                    continue;
+                }
+                // An entry across the edge of the zero fill: read it.
+                limit = 1;
+            }
+            Some((true, held_end)) => limit = (held_end - at).div_ceil(2),
+            None => {}
+        }
+        let n = (ENTRY_PAGE / 2).min(count - index).min(limit);
+        source.read_into(at, &mut page[..2 * n]);
+        for pair in page[..2 * n].as_chunks::<2>().0 {
+            let raw = u16::from_le_bytes(*pair);
+            push(&mut entries, &mut addend_next, (raw >> 12, raw & 0xfff));
+        }
+        index += n;
+    }
+    (entries, in_zero_fill)
 }
 
 /// Apply `blocks` to `image` for a rebase of `delta`, exactly as

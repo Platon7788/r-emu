@@ -309,7 +309,8 @@ impl From<LoadNote> for Refusal {
             LoadNote::UnalignedRelocationBlock { .. }
             | LoadNote::RelocationBlockSizeZeroEndsTheTable { .. }
             | LoadNote::RelocationsNotWalked { .. }
-            | LoadNote::HighAdjRelocation { .. } => "relocations".to_string(),
+            | LoadNote::HighAdjRelocation { .. }
+            | LoadNote::RelocationEntriesInZeroFill { .. } => "relocations".to_string(),
             LoadNote::SectionRawDataRoundedToSector { section, .. } => {
                 format!("section {section}")
             }

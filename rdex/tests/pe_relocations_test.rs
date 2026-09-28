@@ -534,3 +534,75 @@ fn a_short_size_of_raw_data_maps_its_sector_as_far_as_the_file_goes() {
         assert!(image.load_notes().iter().any(|n| n.code() == "PE1011"));
     }
 }
+
+/// A relocation block that runs on into its section's zero fill (task
+/// FUZZ-F1 round 1): the entries there are the loader's no-op and are
+/// counted in a `PE1015` note rather than listed — except the addend of a
+/// `HIGHADJ` that is the last entry the image holds, which is listed, so
+/// the image rebased is byte for byte the image the full, flat walk
+/// rebases.
+#[test]
+fn a_block_into_zero_fill_lists_what_the_image_holds_and_rebases_the_same() {
+    use rdex::pe_relocations::{RelocationSource, relocation_blocks_of};
+    let mut block = Vec::new();
+    block.extend_from_slice(&TEXT_RVA.to_le_bytes());
+    block.extend_from_slice(&0x808u32.to_le_bytes());
+    // 251 zero entries, then a HIGHADJ at `.text+0x10` as the last entry of
+    // the 0x200 bytes the file holds; its addend is the first entry of the
+    // zero fill.
+    block.resize(8 + 2 * 251, 0);
+    block.extend_from_slice(&((4u16 << 12) | 0x10).to_le_bytes());
+    assert_eq!(block.len(), 0x200);
+    let mut reloc = Section::new(
+        ".reloc",
+        RELOC_RVA,
+        IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+        block,
+    );
+    reloc.virtual_size = 0x1000;
+    let mut code = vec![0x90u8; 0x100];
+    code[0x10..0x12].copy_from_slice(&0x1234u16.to_le_bytes());
+    let file = Fixture::x64()
+        .section(Section::text(code))
+        .section(reloc)
+        .directory(DIRECTORY_BASERELOC, RELOC_RVA, 0x808)
+        .build();
+    let image = PeImage::load(&file).expect("loads");
+    let (blocks, notes) = rdex::relocation_blocks(&image).expect("walks");
+    assert_eq!(blocks.len(), 1);
+    // 252 held entries and the HIGHADJ's addend; (0x800 / 2) - 253 counted.
+    assert_eq!(blocks[0].entries.len(), 253);
+    assert_eq!(blocks[0].entries[251], (4, 0x10));
+    assert_eq!(blocks[0].entries[252], (0, 0));
+    assert!(
+        notes.contains(&LoadNote::RelocationEntriesInZeroFill {
+            page_rva: TEXT_RVA,
+            count: 0x400 - 253,
+        }),
+        "{notes:?}"
+    );
+    // The flat walk lists all 0x400, and rebases to the same bytes.
+    struct Flat(Vec<u8>);
+    impl RelocationSource for Flat {
+        fn image_bytes(&self) -> &[u8] {
+            &self.0
+        }
+        fn relocation_directory(&self) -> Option<(u32, u32)> {
+            Some((RELOC_RVA, 0x808))
+        }
+    }
+    let flat = Flat(image.image().to_flat());
+    let (all, _) = relocation_blocks_of(&flat).expect("the flat walk");
+    assert_eq!(all[0].entries.len(), 0x400);
+    let moved = image.preferred_base() + 0x1_0000_0000;
+    let rebased = PeImage::load_at(&file, moved).expect("rebases");
+    let mut by_hand = flat.0.clone();
+    rdex::apply_relocations(&mut by_hand, &all, moved - image.preferred_base(), true)
+        .expect("the flat apply");
+    let at = TEXT_RVA as usize + 0x10;
+    assert_eq!(
+        rebased.image().get(at..at + 2).unwrap()[..],
+        by_hand[at..at + 2],
+        "the HIGHADJ site"
+    );
+}
