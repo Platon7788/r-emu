@@ -1,0 +1,7 @@
+//! The guards that read this workspace's sources and prose rather than
+//! running a task: each file is one rule, with the tests that show it
+//! fails.
+
+#![cfg(test)]
+
+mod strict_env_derivation;
