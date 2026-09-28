@@ -844,6 +844,51 @@ mod tests {
         assert_eq!(file[0xf4..0xf6], [0xf4, 0xf5]);
     }
 
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig { cases: 256, ..Default::default() })]
+
+        /// Runs over one shared buffer — the same range, overlapping
+        /// ranges, owned runs between — written and covered at random:
+        /// every read is the flat model's, and the shared buffer never
+        /// changes (addendum 3).
+        #[test]
+        fn shared_runs_written_at_random_read_as_the_flat_model(
+            ranges in proptest::collection::vec((0usize..0x300, 1usize..0x180, proptest::bool::ANY), 1..6),
+            writes in proptest::collection::vec((0usize..0x2000, proptest::collection::vec(proptest::num::u8::ANY, 1..20)), 0..12),
+            covers in proptest::collection::vec((0usize..0x2000, 1usize..40), 0..6),
+        ) {
+            let file = Arc::new((0..0x480u32).map(|i| (i % 253) as u8 | 1).collect::<Vec<u8>>());
+            let original = file.as_ref().clone();
+            let len = 0x2000usize;
+            let mut pieces = Vec::new();
+            let mut model = vec![0u8; len];
+            // Each run at its own 0x400-aligned slot, so none overlap.
+            for (index, &(start, size, owned)) in ranges.iter().enumerate() {
+                let end = (start + size).min(file.len());
+                let rva = 0x400 * index as u32 + 0x10;
+                let bytes = if owned {
+                    Bytes::Owned(file[start..end].to_vec())
+                } else {
+                    Bytes::shared(&file, start..end)
+                };
+                model[rva as usize..rva as usize + (end - start)].copy_from_slice(&file[start..end]);
+                pieces.push((rva, bytes));
+            }
+            let mut image = SparseImage::from_runs(len, pieces);
+            image.cover(covers.iter().map(|&(at, n)| (at, (at + n).min(len))));
+            for (at, bytes) in &writes {
+                let fits = at + bytes.len() <= len;
+                proptest::prop_assert_eq!(image.write(*at, bytes), fits);
+                if fits {
+                    model[*at..at + bytes.len()].copy_from_slice(bytes);
+                }
+            }
+            proptest::prop_assert_eq!(image.to_flat(), model);
+            proptest::prop_assert_eq!(file.as_ref(), &original);
+            proptest::prop_assert!(image.extents.windows(2).all(|w| w[0].end() <= w[1].start()));
+        }
+    }
+
     #[test]
     fn runs_clip_to_the_range() {
         let sparse = image();
