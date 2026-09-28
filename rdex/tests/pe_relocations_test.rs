@@ -606,3 +606,67 @@ fn a_block_into_zero_fill_lists_what_the_image_holds_and_rebases_the_same() {
         "the HIGHADJ site"
     );
 }
+
+/// A relocation whose site straddles the end of a section's raw data — its
+/// low bytes held, its high bytes in the section's zero fill — is applied
+/// whole by the loader, at both widths: `DIR64` on x64, `HIGHLOW` on x86
+/// (task FUZZ-F1 fix round 1, M2). The sum carries into the high bytes, so
+/// a write that stopped at the raw data's end (the review's injection A)
+/// leaves them zero and this reads the wrong pointer.
+#[test]
+fn a_relocation_straddling_raw_data_into_zero_fill_is_applied_whole() {
+    use rdex::pe_relocations::IMAGE_REL_BASED_HIGHLOW as HIGHLOW;
+    for (fixture, width, kind, delta) in [
+        (Fixture::x64(), 8usize, DIR64, 0x1_0000_0000u64),
+        (Fixture::x86(), 4, HIGHLOW, 0x1000_0000),
+    ] {
+        // `.data`: 0x200 bytes of raw data in a page of mapped extent; the
+        // site starts half its width before the raw data's end.
+        let site = 0x200 - width / 2;
+        let mut data = vec![0x11u8; 0x200];
+        // The held half of the value; the other half is zero fill.
+        let low: u64 = if width == 8 { 0x4000_1234 } else { 0x1234 };
+        data[site..].copy_from_slice(&low.to_le_bytes()[..width / 2]);
+        let mut section = Section::data(data);
+        section.virtual_size = 0x1000;
+        let file = fixture
+            .section(Section::text(vec![0xc3]))
+            .section(section)
+            .reloc_blocks_raw(
+                &[(DATA_RVA, 12, &[(kind, site as u16), (ABSOLUTE, 0)])],
+                &[],
+            )
+            .build();
+        let image = PeImage::load(&file).expect("loads");
+        let at = DATA_RVA as usize + site;
+        assert!(
+            image
+                .image()
+                .get(at..at + width)
+                .is_some_and(|b| b[width / 2..].iter().all(|&x| x == 0)),
+            "width {width}: the site's high half is zero fill before the rebase"
+        );
+        let moved = image.preferred_base() + delta;
+        let rebased = PeImage::load_at(&file, moved).expect("rebases");
+        let mut got = [0u8; 8];
+        got[..width].copy_from_slice(&rebased.image().get(at..at + width).expect("inside"));
+        let want = low.wrapping_add(delta) & if width == 8 { u64::MAX } else { 0xffff_ffff };
+        assert_eq!(
+            u64::from_le_bytes(got),
+            want,
+            "width {width}: the relocation at RVA {at:#x}, straddling the raw data's end, was applied as {:#x} rather than {want:#x}",
+            u64::from_le_bytes(got)
+        );
+        assert!(
+            rebased.relocations().iter().any(|s| s.rva as usize == at),
+            "width {width}: the site is listed"
+        );
+        // Everything else of the raw data is as the file has it.
+        assert!(
+            rebased
+                .image()
+                .get(DATA_RVA as usize..at)
+                .is_some_and(|b| b.iter().all(|&x| x == 0x11))
+        );
+    }
+}
