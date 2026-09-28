@@ -35,8 +35,9 @@
 //!
 //! # `unsafe`
 //!
-//! Two `kernel32` calls on pseudo-handles. `tests/` is a separate crate and
-//! exempt from `rdex`'s `deny(unsafe_code)`.
+//! Three `kernel32` calls on pseudo-handles (`QueryThreadCycleTime`,
+//! `QueryProcessCycleTime`, `GetThreadTimes`) and the `RDTSC` intrinsic.
+//! `tests/` is a separate crate and exempt from `rdex`'s `deny(unsafe_code)`.
 
 #![allow(dead_code)]
 
@@ -98,60 +99,83 @@ pub fn process_cpu_exclusive() -> std::sync::MutexGuard<'static, ()> {
 }
 
 /// Ticks per second of this thread's cycle clock, calibrated once per test
-/// binary. The clock counts ticks of the invariant time-stamp counter while
-/// the thread runs, so its rate is the counter's: fixed whatever the core's
-/// frequency (2.49 GHz on the host this was measured on, its nominal clock).
-///
-/// **The rate is read from the counter itself, which never stops**
-/// (FUZZ merge gate, 2026-09-28). The calibration used to read the *thread's*
-/// clock across a spin of known wall time. That clock stops whenever the
-/// thread is descheduled, so a descheduled spin read the rate low, and every
-/// CPU figure high by the same factor. Taking the fastest of ten 5 ms spins
-/// (GATEFLAKE-A fix round 2) assumed one of them would run undisturbed. The
-/// FUZZ merge gate ran beside two other builds, no spin did, and the
-/// calibration read 750 MHz. The self-test below then read 250 ms of work as
-/// 780 ms and went red, which was the correct verdict on that calibration.
-/// `RDTSC` reads the same counter and advances whether or not this thread
-/// runs, so [`calibrate_rate`] can wait for [`CALIBRATION`] in any way,
-/// sleeping included. Its only error is how tightly the wall clock brackets
-/// each of its two readings. It takes the tightest of [`BRACKET_TRIES`]
-/// brackets (well under a microsecond unless preempted inside one), so the
-/// error is far inside [`CYCLE_RATE_TOLERANCE`]. The self-test still checks
-/// the result against `GetThreadTimes`, which is a different mechanism.
-///
-/// On a Windows host that is not x86-64 there is no `RDTSC`. The thread's
-/// clock is calibrated as before, fastest of [`CALIBRATION_SPINS`] spins,
-/// with the bias described above.
+/// binary by [`calibrate`] across a sleep. The clock counts ticks of the
+/// invariant time-stamp counter while the thread runs, so its rate is the
+/// counter's: fixed whatever the core's frequency (2.49 GHz on the host this
+/// was measured on, its nominal clock).
 pub fn cycle_rate() -> Option<f64> {
     static RATE: OnceLock<Option<f64>> = OnceLock::new();
     *RATE.get_or_init(|| {
         thread_cycles()?;
-        #[cfg(target_arch = "x86_64")]
-        {
-            calibrate_rate(tsc, std::thread::sleep)
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            fastest_spin_rate()
-        }
+        calibrate(std::thread::sleep)
     })
 }
 
-/// The time-stamp counter, read directly: the counter [`thread_cycles`]
-/// counts in, advancing whether or not this thread runs.
+/// The calibration [`cycle_rate`] runs, with the wait between its two
+/// readings supplied, so the test below exercises this exact path under a
+/// sleep and under a spin.
+///
+/// **The rate is read from the counter itself, which never stops**
+/// (FUZZ merge gate, 2026-09-28).
+/// - **The old way.** The calibration used to read the *thread's* clock
+///   across a spin of known wall time. That clock stops whenever the thread
+///   is descheduled, so a descheduled spin read the rate low, and every CPU
+///   figure high by the same factor.
+/// - **Why it broke.** Taking the fastest of ten 5 ms spins (GATEFLAKE-A fix
+///   round 2) assumed one of them would run undisturbed. The FUZZ merge gate
+///   ran beside two other builds, none did, and the calibration read
+///   750 MHz. The self-test below then read 250 ms of work as 780 ms and went
+///   red, which was the correct verdict on that calibration.
+/// - **Why this is right.** `RDTSC` reads the same counter, and on a CPU
+///   whose time-stamp counter is invariant ([`stopless_counter`]) it advances
+///   whether or not this thread runs and whether or not the core sleeps. So
+///   the wait may be a sleep. The only error is how tightly the wall clock
+///   brackets each of the two readings: the narrowest of [`BRACKET_TRIES`]
+///   brackets, about 100 ns of wall-clock resolution over [`CALIBRATION`].
+///
+/// The self-test still checks the result against `GetThreadTimes`, which is
+/// a different mechanism. Where the counter is not invariant, or there is no
+/// `RDTSC`, it falls back to [`fastest_spin_rate`], with the bias described
+/// above.
+pub fn calibrate(wait: impl FnOnce(Duration)) -> Option<f64> {
+    match stopless_counter() {
+        Some(counter) => calibrate_rate(counter, wait),
+        None => fastest_spin_rate(),
+    }
+}
+
+/// `RDTSC`, if this CPU's time-stamp counter is invariant, meaning it ticks
+/// at a constant rate through frequency changes and sleep states. That is
+/// CPUID leaf `0x8000_0007`, EDX bit 8, the bit Intel and AMD both define.
+/// On any other CPU, `None`.
+#[cfg(target_arch = "x86_64")]
+pub fn stopless_counter() -> Option<fn() -> u64> {
+    use core::arch::x86_64::__cpuid;
+    let invariant =
+        __cpuid(0x8000_0000).eax >= 0x8000_0007 && __cpuid(0x8000_0007).edx & (1 << 8) != 0;
+    invariant.then_some(tsc as fn() -> u64)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub fn stopless_counter() -> Option<fn() -> u64> {
+    None
+}
+
+/// The time-stamp counter, read directly. It is the counter
+/// [`thread_cycles`] counts in, and it advances whether or not this thread
+/// runs.
 #[cfg(target_arch = "x86_64")]
 fn tsc() -> u64 {
-    // SAFETY: `RDTSC` reads a counter; it has no memory effect and no
-    // precondition on x86-64 user mode. (The intrinsic is still `unsafe fn`
+    // SAFETY: `RDTSC` reads a counter. It has no memory effect and no
+    // precondition in x86-64 user mode. (The intrinsic is still `unsafe fn`
     // on this toolchain; `tests/` is exempt from rdex's `deny(unsafe_code)`.)
     unsafe { core::arch::x86_64::_rdtsc() }
 }
 
 /// `counter`'s ticks per second of wall time: read it, `wait` for
-/// [`CALIBRATION`], read it again. Each reading is the tightest of
+/// [`CALIBRATION`], and read it again. Each reading is the narrowest of
 /// [`BRACKET_TRIES`] wall-clock brackets, timed at the bracket's midpoint.
-/// Right for any `wait` only when `counter` never stops, which is the point
-/// of reading the time-stamp counter rather than the thread's clock.
+/// It is right for any `wait` only when `counter` never stops.
 pub fn calibrate_rate(counter: impl Fn() -> u64, wait: impl FnOnce(Duration)) -> Option<f64> {
     let tightest = || {
         let mut best: Option<(Instant, u64, Duration)> = None;
@@ -173,14 +197,13 @@ pub fn calibrate_rate(counter: impl Fn() -> u64, wait: impl FnOnce(Duration)) ->
     (ticks > 0 && seconds > 0.0).then(|| ticks as f64 / seconds)
 }
 
-/// How many wall-clock brackets [`calibrate_rate`] takes of each reading, keeping
-/// the narrowest.
+/// How many wall-clock brackets [`calibrate_rate`] takes of each reading,
+/// keeping the narrowest.
 pub const BRACKET_TRIES: u32 = 32;
 
-/// The thread clock's rate by spinning, for a host without `RDTSC`: the
-/// fastest of [`CALIBRATION_SPINS`] spins. It is biased low whenever every
+/// The thread clock's rate by spinning, where there is no stopless counter:
+/// the fastest of [`CALIBRATION_SPINS`] spins. It reads low whenever every
 /// spin is descheduled for part of its run.
-#[cfg(not(target_arch = "x86_64"))]
 fn fastest_spin_rate() -> Option<f64> {
     let mut fastest: Option<f64> = None;
     for _ in 0..CALIBRATION_SPINS {
@@ -211,9 +234,10 @@ pub const CALIBRATION_SPINS: u32 = 10;
 pub const CALIBRATION: Duration = Duration::from_millis(50);
 
 /// The tolerance printed beside every CPU figure: a conservative bound on
-/// the calibration's error, which is a spin descheduled for part of its run
-/// — 0.6 % spread over forty calibrations on a loaded host (R8 fix round 4),
-/// not frequency scaling, which the invariant counter does not see. A figure
+/// the calibration's error. On a CPU with a stopless counter that error is
+/// the wall clock's bracketing, about 1e-5 of the rate; the spin fallback
+/// can read low by the share of its spins that were descheduled. Frequency
+/// scaling does not enter it: the invariant counter does not see it. A figure
 /// is capped at the gap it describes, so a figure **equal to the gap** means
 /// the whole gap was the thread's own time — never "possibly the host".
 pub const CYCLE_RATE_TOLERANCE: &str = "±10 %";
@@ -232,7 +256,7 @@ pub struct Stopwatch {
 
 impl Stopwatch {
     /// Starts after calibrating the rate, if this binary has not yet, so the
-    /// calibration's spin is never inside a measurement.
+    /// calibration's wait is never inside a measurement.
     pub fn start() -> Self {
         let _ = cycle_rate();
         Stopwatch {
@@ -440,34 +464,61 @@ fn the_thread_clock_measures_this_threads_own_work() {
     );
 }
 
-/// **The calibration does not need this thread to run** (FUZZ merge gate,
-/// 2026-09-28). The rate read while this thread sleeps through the whole
-/// interval must equal the rate read while it spins through it, and both
-/// must equal the rate every consumer uses. The old calibration read the
-/// thread's own clock, which stops while the thread sleeps, so it fails here
-/// by reading close to zero. That is exactly the bias the loaded gate showed
-/// as a 750 MHz rate. Robust to load by construction: nothing measured here
-/// depends on being scheduled.
+/// **The calibration does not need this thread to run, and the clock never
+/// runs ahead of the counter it is calibrated on** (FUZZ merge gate,
+/// 2026-09-28, and its review).
+///
+/// - **Same path, both waits.** [`calibrate`], the path [`cycle_rate`] runs,
+///   gives the same rate whether this thread sleeps or spins through the
+///   interval, and that rate is the one every consumer uses. A calibration
+///   read from the thread's own clock fails here: across a sleep it reads
+///   close to zero, which is the bias the loaded gate showed as 750 MHz.
+/// - **The premise.** Across a spin, this thread's cycle count never exceeds
+///   the stopless counter's advance, because the thread clock counts the same
+///   ticks, only while running. A thread clock in other units, running ahead,
+///   fails here by more than a fraction of a per cent. The self-test's
+///   0.6..1.6 band against `GetThreadTimes` would miss that.
+///
+/// The test is robust to load by construction: being descheduled can only
+/// lower the thread's count, never raise it. It holds the process-CPU lock
+/// because its spins are process CPU.
 #[cfg(all(windows, target_arch = "x86_64"))]
 #[test]
 fn the_calibration_reads_the_same_rate_whether_this_thread_runs_or_not() {
-    let rate = cycle_rate().expect("QueryThreadCycleTime gave no rate on Windows");
-    let slept = calibrate_rate(tsc, std::thread::sleep).expect(
-        "the counter did not advance across a sleep: it is not a counter that runs whether or not this thread does",
+    let _alone = process_cpu_exclusive();
+    let counter = stopless_counter().expect(
+        "this x86-64 host's time-stamp counter is not invariant (CPUID 0x80000007 EDX bit 8), so the thread clock falls back to a spin calibration that reads low under load",
     );
-    let spun = calibrate_rate(tsc, |interval| {
+    let spin_for = |interval: Duration| {
         let start = Instant::now();
         let mut spin = 1u64;
         while start.elapsed() < interval {
             spin = std::hint::black_box(spin.wrapping_mul(6364136223846793005).wrapping_add(1));
         }
-    })
-    .expect("the counter did not advance across a spin");
+    };
+    let rate = cycle_rate().expect("QueryThreadCycleTime gave no rate on Windows");
+    let slept = calibrate(std::thread::sleep).expect(
+        "the calibration read no rate across a sleep: it is reading a counter that stops when this thread does",
+    );
+    let spun = calibrate(spin_for).expect("the calibration read no rate across a spin");
     for (what, other) in [("slept through", slept), ("spun through", spun)] {
         let ratio = other / rate;
         assert!(
             (0.99..=1.01).contains(&ratio),
             "the rate read while this thread {what} the interval is {other:.0} ticks/s, {ratio:.4} times the calibrated {rate:.0}: a calibration that depends on this thread being scheduled reads every CPU figure wrong on a loaded host"
+        );
+    }
+    for _ in 0..20 {
+        let thread_before = thread_cycles().expect("QueryThreadCycleTime failed on Windows");
+        let counter_before = counter();
+        spin_for(Duration::from_millis(5));
+        let thread_after = thread_cycles().expect("QueryThreadCycleTime failed on Windows");
+        let counter_after = counter();
+        let thread_moved = thread_after.saturating_sub(thread_before);
+        let counter_moved = counter_after.saturating_sub(counter_before);
+        assert!(
+            thread_moved as f64 <= counter_moved as f64 * 1.001 + 20_000.0,
+            "this thread's cycle count moved {thread_moved} while the time-stamp counter moved {counter_moved} across the same 5 ms spin: the thread clock runs ahead of the counter it is calibrated on, so it does not count that counter's ticks"
         );
     }
 }

@@ -7,8 +7,9 @@
 //! per-input time limit names it only past seconds. The CPU time of the
 //! calling thread (its cycle counter through the calibrated rate,
 //! `thread_clock`) is the measure here: noise from other processes does not
-//! enter it, only a descheduled spin can, and the bounds are ten times the
-//! most measured.
+//! enter it (the rate is read from the stopless time-stamp counter, see
+//! `thread_clock::calibrate`), and the bounds are ten times the most
+//! measured.
 
 use std::time::Duration;
 

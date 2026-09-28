@@ -425,7 +425,7 @@ fn recorded_run(door: &Door) -> (Asks, Duration) {
         last_process: None,
         largest_cpu: None,
     }));
-    // Calibrated before the run, so the spin is not inside it.
+    // Calibrated before the run, so the calibration's wait is not inside it.
     let _ = cycle_rate();
     let seen = asks.clone();
     let recording: CancelProbe = Arc::new(move || {
@@ -464,8 +464,9 @@ fn recorded_run(door: &Door) -> (Asks, Duration) {
         if own > asks.largest_on_one_thread {
             asks.largest_on_one_thread = own;
             asks.largest_on_one_thread_cpu = match (cpu, asks.threads_cpu.get(&this)) {
-                // Capped at the gap: a calibration read slightly low (its
-                // spin descheduled) converts a fully-running stretch to a
+                // Capped at the gap: a calibration read slightly low (the
+                // bracketing's error, or a descheduled spin where there is no
+                // stopless counter) converts a fully-running stretch to a
                 // little more CPU time than wall time. Equal to the gap
                 // means all of it was the thread's own time.
                 (Some(now), Some(&then)) => {
