@@ -971,9 +971,10 @@ fn no_rdex_reader_reserves_from_a_count_the_file_declares() {
 /// * the three sites' own spellings in their files — `size_of_image as
 ///   usize` and `size` in `pe_image.rs`, `(end - rva) as usize` in
 ///   `rtti/scan.rs` — in the code or in `RDEX_RESERVATIONS_REVIEWED`;
-/// * a call of `SparseImage::to_flat`, the flat buffer by name, outside
-///   its own definition: it is for a test or a consumer that pays for
-///   it, never for a reader.
+/// * any mention of `SparseImage::to_flat`, the flat buffer by name,
+///   outside its own definition — a call however spaced, the path handed
+///   on, an alias ([`flat_mentions`]): it is for a test or a consumer that
+///   pays for it, never for a reader.
 ///
 /// Being a text scan, it sees the spellings, not the values: a buffer
 /// sized by the declared image under another name is the review's to
@@ -1035,13 +1036,12 @@ fn no_rdex_reader_sizes_a_buffer_by_the_declared_image() {
             }
         }
         let code = production_code(&text).0;
-        for (at, _) in code.match_indices("to_flat(") {
-            let line = code[..at].matches('\n').count() + 1;
-            if name == "sparse_image.rs" && code[..at].ends_with("pub fn ") {
+        for (line, definition) in flat_mentions(&code) {
+            if name == "sparse_image.rs" && definition {
                 flat_definitions += 1;
             } else {
                 offences.push(format!(
-                    "rdex/src/{name}:{line}: a call of SparseImage::to_flat"
+                    "rdex/src/{name}:{line}: SparseImage::to_flat, called or named"
                 ));
             }
         }
@@ -1055,6 +1055,66 @@ fn no_rdex_reader_sizes_a_buffer_by_the_declared_image() {
         "rdex/src sizes a buffer by the image a file declares (task FUZZ-F1: a file of 1.5 KB declares 1 GiB). Read the image's present bytes — SparseImage::runs, slice, read — and leave the zero fill unstored:\n{}",
         offences.join("\n")
     );
+}
+
+/// Every mention of the identifier `to_flat` in `code` (production code,
+/// comments and strings masked), as `(line, is its definition)`: the token,
+/// not a spelling of a call (task FUZZ-F1 fix round 1, M1: the scan matched
+/// `to_flat(` and missed `x.to_flat ()`, a path `SparseImage::to_flat`
+/// handed to a `map`, and an alias made of either). A mention that is not
+/// the definition is a call or a way to make one — `use` of it under
+/// another name, a `let` bound to the path — so every one is refused. What
+/// a text scan cannot see is a call built by a macro from pieces of the
+/// name; that is the review's.
+fn flat_mentions(code: &str) -> Vec<(usize, bool)> {
+    const NAME: &str = "to_flat";
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    code.match_indices(NAME)
+        .filter(|&(at, _)| {
+            !code[..at].chars().next_back().is_some_and(ident)
+                && !code[at + NAME.len()..].chars().next().is_some_and(ident)
+        })
+        .map(|(at, _)| {
+            let before = code[..at].trim_end();
+            let definition = before.ends_with("fn")
+                && !before[..before.len() - 2]
+                    .chars()
+                    .next_back()
+                    .is_some_and(ident);
+            (code[..at].matches('\n').count() + 1, definition)
+        })
+        .collect()
+}
+
+/// The forms [`flat_mentions`] finds, each red on the scan it replaced
+/// (task FUZZ-F1 fix round 1, M1), built at run time so this file holds no
+/// example of its own.
+#[test]
+fn every_form_of_a_flat_call_is_found() {
+    let name = ["to_", "flat"].concat();
+    let source = format!(
+        "pub fn {name}(&self) -> Vec<u8> {{ todo!() }}\nlet a = image.{name}();\nlet b = image.{name} ();\nlet c = images.iter().map(SparseImage::{name});\nlet flat = SparseImage::{name}; let h = flat(&image);\nlet d = SparseImage::{name}\n    (&image);\nlet e = image.{name}_not();\nlet f = my_{name}();\n// image.{name}()\nlet g = \"{name}()\";\n"
+    );
+    let code = production_code(&source).0;
+    assert_eq!(
+        flat_mentions(&code),
+        vec![
+            (1, true),
+            (2, false),
+            (3, false),
+            (4, false),
+            (5, false),
+            (6, false),
+        ]
+    );
+    // The scan it replaced matched the spelling `to_flat(`: the definition,
+    // the call on line 2, and line 9, a function whose name only ends in it.
+    // Lines 3 to 6 it missed.
+    let old: Vec<usize> = code
+        .match_indices(&format!("{name}("))
+        .map(|(at, _)| code[..at].matches('\n').count() + 1)
+        .collect();
+    assert_eq!(old, vec![1, 2, 9]);
 }
 
 /// A test module in the middle of a file hides nothing after it (task
