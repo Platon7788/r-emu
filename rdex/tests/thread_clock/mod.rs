@@ -86,6 +86,17 @@ pub fn process_cycles() -> Option<u64> {
     None
 }
 
+/// One process-CPU measurement at a time, in a test binary: a reading of
+/// [`process_cycles`] takes in every thread's work, so a measurement that
+/// judges by it holds this, and so does this module's self-test, whose
+/// 250 ms burn would otherwise be charged to whatever it overlapped (task
+/// FUZZ fix round 2, re-review R-N1: the `demangle` fuzz oracle times the
+/// demangler's helper thread through the process clock).
+pub fn process_cpu_exclusive() -> std::sync::MutexGuard<'static, ()> {
+    static PROCESS_CPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    PROCESS_CPU.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Ticks per second of this thread's cycle clock, calibrated once per test
 /// binary by spinning for [`CALIBRATION`] of wall time in
 /// [`CALIBRATION_SPINS`] short spins and reading the clock across each. The
@@ -276,6 +287,8 @@ fn reference_cpu() -> Duration {
 #[cfg(windows)]
 #[test]
 fn the_thread_clock_measures_this_threads_own_work() {
+    // Its burn is process CPU too: no process-CPU measurement may overlap it.
+    let _alone = process_cpu_exclusive();
     let rate = cycle_rate().expect(
         "QueryThreadCycleTime gave no rate on Windows, so every CPU-time ceiling in this binary would fall back to the wall clock",
     );

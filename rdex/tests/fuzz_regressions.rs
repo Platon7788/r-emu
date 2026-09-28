@@ -20,7 +20,13 @@
 //! RTTI section sweep that `pointer_tables` uses through rayon; the
 //! counting allocator is the process's, so every worker's allocations are
 //! in the measure. Same code, the shape a consumer runs: the right one for
-//! the gate. The fuzzer's shape is replayed too, by hand:
+//! the gate. The CPU bounds are the other way round: `pointer_tables`'
+//! (`fuzz_oracles::pdata::cpu_bound`) reads the calling thread's clock, so
+//! in this build the rayon workers' share of the RTTI sweep is not in it;
+//! the fuzzer's one-thread build measures all of it (fix round 2, re-review
+//! R-N1). `demangle`'s reads the process clock, its work being on a helper
+//! thread, and holds `thread_clock::process_cpu_exclusive` so that no other
+//! process-CPU reading or burn overlaps it. The fuzzer's shape is replayed too, by hand:
 //! `cargo test -p rdex --no-default-features --test fuzz_regressions`
 //! (fix round 1: every committed input passes in both).
 

@@ -59,6 +59,9 @@ pub fn hold(
 /// the wait. Other threads of the process count too, so its bound carries
 /// a larger base.
 pub fn timed_process<T>(f: impl FnOnce() -> T) -> (T, Duration) {
+    // No other process-CPU measurement, nor the clock's self-test burn, runs
+    // while this one does (fix round 2, R-N1).
+    let _alone = super::thread_clock::process_cpu_exclusive();
     use super::thread_clock::{cycle_rate, cycles_to_cpu, process_cycles};
     let _ = cycle_rate();
     let before = process_cycles();
