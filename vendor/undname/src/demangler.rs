@@ -479,6 +479,9 @@ impl<'alloc, 'string: 'alloc> Demangler<'alloc, 'string> {
         self.mangled_name
             .try_consume_char('.')
             .ok_or(Error::InvalidTypeinfoName)?;
+        // rdex (phase B): an array type carries the `$$B` marker here, as in a
+        // template argument; dbghelp reads it, LLVM refuses it.
+        _ = self.mangled_name.try_consume_str("$$B");
         let r#type = Some(self.demangle_type(QualifierMangleMode::Result)?);
         if !self.mangled_name.is_empty() {
             return Err(Error::InvalidTypeinfoName);
@@ -1638,6 +1641,8 @@ impl<'alloc, 'string: 'alloc> Demangler<'alloc, 'string> {
                     self.demangle_local_static_guard(true)?.into()
                 }
                 SpecialIntrinsicKind::RttiTypeDescriptor => {
+                    // rdex (phase B): the `$$B` array marker, as in `.$$BY0A@H`.
+                    _ = self.mangled_name.try_consume_str("$$B");
                     let t = self.demangle_type(QualifierMangleMode::Result)?;
                     self.mangled_name
                         .try_consume_str("@8")

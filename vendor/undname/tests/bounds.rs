@@ -200,7 +200,7 @@ depth_tests! {
 fn hostile() -> Vec<(&'static str, &'static [u8])> {
     macro_rules! files {
         ($($name:literal),* $(,)?) => {
-            vec![$(($name, &include_bytes!(concat!("hostile/", $name))[..])),*]
+            vec![$(($name, &include_bytes!(concat!("hostile/", $name, ".bin"))[..])),*]
         };
     }
     files![
@@ -237,7 +237,7 @@ const MAX_OUTPUT: usize = 65_536;
 
 #[test]
 fn output_the_404x_back_reference_blow_up_is_refused_in_the_writer() {
-    let bytes = include_bytes!("hostile/crash-1254c3563826b4f10f15e5541ee8cf20cc777d88");
+    let bytes = include_bytes!("hostile/crash-1254c3563826b4f10f15e5541ee8cf20cc777d88.bin");
     assert_eq!(bytes.len(), 2_567);
     let name = rdex_shape(&String::from_utf8_lossy(bytes));
     let (result, peak) = on_thread(name, 128 * MIB);

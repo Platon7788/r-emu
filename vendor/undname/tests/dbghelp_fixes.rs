@@ -61,3 +61,21 @@ fn a_bare_template_name_renders_as_a_template() {
         "StronglyTypedEntryNode<&public: static struct NodeSpec::ComProxyStubRegistration const RegistrationStore::NodeSpec::ComProxyStubRegistration, struct ComProxyStubRegistrationEntryProperties, enum ComProxyStubRegistrationEntryPropertyFlags>"
     );
 }
+
+/// An RTTI type descriptor of an array type carries the `$$B` array marker
+/// that template arguments use: `??_R0$$BY0A@H@8`, which dbghelp renders
+/// `int [0] `RTTI Type Descriptor'`, and its name string `.$$BY0A@H` (rdex's
+/// RTTI reader finds these for thrown and caught types, wave 6 task 6).
+/// LLVM's grammar accepts `$$B` only in a template argument list and refuses
+/// both; no name in DEMANGLE-EVAL's corpus has one.
+#[test]
+fn an_array_type_descriptor_takes_the_array_marker() {
+    // The name sits in the declarator, as it does for a variable of array
+    // type (`int x[]`); dbghelp puts it after (DEMANGLE-EVAL's "`??_R0`
+    // declarator" layout class).
+    assert_eq!(demangle("??_R0$$BY0A@H@8"), "int `RTTI Type Descriptor'[]");
+    assert_eq!(
+        undname::demangle(".$$BY0A@H", Flags::NO_DECORATIVE_RTTI_TYPE_DESCRIPTOR),
+        Ok("int[]".to_string())
+    );
+}
