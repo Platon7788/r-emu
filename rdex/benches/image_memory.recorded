@@ -69,3 +69,27 @@
 #
 # Medians moved either way by up to 10% between rounds of the same build
 # (round 6: a loaded host, both sides); no slower beyond that noise.
+#
+# ROUND 1 — the walks follow the bytes present (task FUZZ-F1 round 1,
+# 2026-09-28, the same host, the same bench source)
+#
+# hostile-load (1536 B)      commit     0.0 MiB  ws    0.1 MiB  heap     0.0 MiB     0.046 ms
+# hostile-bss-load (1536 B)  commit     0.0 MiB  ws    0.1 MiB  heap     0.0 MiB     0.048 ms
+# hostile-mapped             commit     0.1 MiB  ws    0.2 MiB  heap     0.0 MiB     0.066 ms
+# hostile-rtti-memory        commit     0.9 MiB  ws    1.1 MiB  heap     0.1 MiB     0.480 ms
+# hostile-rtti-file          commit     0.8 MiB  ws    0.9 MiB  heap     0.1 MiB     0.391 ms
+# mshtml.dll                 commit    23.0 MiB  ws   23.1 MiB  heap    22.9 MiB     3.708 ms
+# msedge.dll                 commit   332.8 MiB  ws  332.3 MiB  heap   332.1 MiB    56.904 ms
+# kernelbase.dll             commit     3.9 MiB  ws    4.1 MiB  heap     3.9 MiB     0.835 ms
+#
+# from_mapped_memory over the 1 GiB header: 3.439 ms -> 0.066 ms (the page
+# walk steps over what MemoryTrait::stretch_at says is absent). Type
+# recovery from memory: 14.4 MiB commit, 9.3 MiB heap, 81.8 ms -> 0.9 MiB,
+# 0.1 MiB, 0.48 ms (the absent pages are one missing range, and are not
+# walked). Loading a real image is unchanged by round 1 (speed, ten rounds
+# each, the round-0 build then the round-1 build, fastest):
+#
+#                    round 0      round 1
+# mshtml.dll         3.567 ms     3.576 ms
+# msedge.dll        53.213 ms    52.977 ms
+# kernelbase.dll     0.686 ms     0.685 ms
