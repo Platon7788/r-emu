@@ -1,0 +1,198 @@
+# rdex-undname
+
+rdex's MSVC demangler. It is a **hard fork** of
+[`undname` 2.1.2](https://crates.io/crates/undname/2.1.2), which rdex owns and
+maintains; it is not a vendored release with a patch on top.
+
+```rust
+use undname::Flags;
+let result = undname::demangle("?world@@YA?AUhello@@XZ", Flags::default()).unwrap();
+assert_eq!(result, "struct hello __cdecl world(void)");
+```
+
+## Version
+
+`rdex-undname` is a new crate with its own version line, starting at 0.1.0.
+It began as undname 2.1.2 and is synced to LLVM `llvmorg-23.1.2` (below).
+
+## Provenance
+
+| | |
+|---|---|
+| upstream crate | `undname` 2.1.2 on crates.io, released 2024-10-07 |
+| upstream repository | <https://github.com/Ryan-rsm-McKenzie/undname-rs>, commit `71be2724c70a6eb7dd71ab1b02e9a1e8cdde8bb3` (the release's `.cargo_vcs_info.json`) |
+| upstream author | Ryan McKenzie |
+| what it ports | LLVM's `llvm/lib/Demangle/MicrosoftDemangle.cpp` and `MicrosoftDemangleNodes.cpp` (the engine behind `llvm-undname`) |
+| LLVM base commit | `4985f25ffcc4735c36967fcdbd5d46e009b25827` (2024-05-31), the commit upstream's readme links |
+| synced to | LLVM `llvmorg-23.1.2` (2026-09-22): every change to the demangler between the base and that tag is ported or recorded as not applying (below) |
+| licence | Apache-2.0 WITH LLVM-exception, the same as LLVM's; `LICENSE` is upstream's file, unchanged |
+
+The upstream readme is `README.upstream.md` and the upstream manifest is
+`Cargo.toml.upstream`, both unchanged. The first commit of this fork's history
+is the 2.1.2 release byte for byte, as the cargo registry unpacks it.
+
+## Why it was forked
+
+Task DEMANGLE-EVAL (2026-09-28) measured the two Rust MSVC demanglers on
+1,221,711 real names against dbghelp's `UnDecorateSymbolName`. `undname` 2.1.2
+had the same meaning as dbghelp on 99.92% of them; `msvc-demangler`, which rdex
+used until then, on 79.96%. The owner chose `undname`.
+
+It is forked rather than depended on because:
+
+- **Upstream is dormant.** The last release is 2024-10-07, and the two
+  port-from-LLVM issues opened in 2025-04 are unanswered.
+- **rdex demangles hostile names**, and the release has no recursion-depth
+  limit, no cap inside its output writer, an arena that grows without a
+  budget, and super-linear paths. rdex needs each of those bounded, by a named
+  rule, inside the crate.
+- **The evaluation found defects** that dbghelp and LLVM both disagree with,
+  and LLVM has fixed some of them since the port's base.
+
+## Where fixes come from now
+
+LLVM, not the crate. `MicrosoftDemangle.cpp` is maintained and tested
+upstream in LLVM; this fork follows it. A change in LLVM's demangler since the
+base commit is ported here as its own change, with the LLVM commit named and a
+test from LLVM's `llvm/test/Demangle/ms-*.test` where it has one, or recorded
+as not applying, with the reason. A fix that does not come from LLVM (a bound,
+or a correction measured against dbghelp) says so, names the evidence it rests
+on, and carries its own test.
+
+## What changed from 2.1.2
+
+Every change is its own commit in the fork's history, each with its
+measurement. Rendering differs from 2.1.2 only in the classes below; over
+DEMANGLE-EVAL's 1,221,711 real names that is 422 names, every one in a named
+class (the equivalence harness, `D:\wund\eval` in phase A).
+
+### Rendering
+
+| change | source | names in the corpus |
+|---|---|---|
+| a private adjustor thunk (function class `G`/`H`) is `virtual`, as `O`/`P`/`W`/`X` are | dbghelp; clang's `MicrosoftMangle.cpp` emits `G` only for virtual functions | 335 |
+| a vftable/vbtable keeps its whole `{for `A's `B'}` path | LLVM `3641e269b0fd`, `a1f0fe140a0e` | 46 |
+| a bare `?$Name@<arguments>` type-stream name renders as `Name<arguments>` | dbghelp | 36 refused before, 3 garbled |
+| a wide string literal with an odd or overrun byte count is refused | LLVM `d4c16424cf29` | 0 (2 LLVM invalid inputs refused one step earlier) |
+| `__ptrauth(key, address, extra)` after a pointer's qualifiers | LLVM `a3283a92aea1` | 0 |
+| a name refused by a bound (below) | rdex | 0 |
+
+Two differences from dbghelp are kept, and named:
+
+- **`extern "C"` for function class `9`** (a local static of an `extern "C"`
+  function, `?x@?1??f@@9@9`). LLVM prints `extern "C"`, and its own test
+  pins it (`ms-mangle.test:280`); dbghelp prints nothing. One corpus name.
+- **Calling convention `C`** is `__pascal`, as in LLVM (`ms-windows.test:20`)
+  and in clang's mangler, which emits `V` for `__preserve_none`. dbghelp
+  10.0.28000 reads `C` as `__preserve_none`. One corpus name (an LLVM input).
+
+And one difference from LLVM: `` `default constructor closure' ``, which
+undname 2.1.2 already printed as dbghelp does, where LLVM prints `` `default
+ctor closure' ``. `tests/llvm.rs` lists each LLVM check the fork answers
+differently, with its reason.
+
+### New API (additive)
+
+- `Flags::NO_VOID_PARAMETER`, `Flags::NO_DECORATIVE_RTTI_TYPE_DESCRIPTOR`
+  (LLVM `c0ddc3c5ce0e`). The second prints a `.?A` descriptor, or its
+  `??_R0` symbol, as its type alone.
+- `Limits` and `Usage`, `demangle_with_limits`, `demangle_into_measured`,
+  `Error::is_limit`, and the errors below. `Error` derives `Clone`, `PartialEq`
+  and `Eq`; upstream's `Error::Io` and `Error::MaliciousInput` are gone (a
+  refusal raised inside the writer is the refusal itself; the node cap is
+  `NodeLimit`). `demangle` and `demangle_into` run
+  under `Limits::DEFAULT`.
+
+### Bounds
+
+rdex demangles names it does not trust. Each bound is in the crate and is
+refused by name:
+
+| bound | default | refusal | measured over the corpus (limits lifted) |
+|---|---|---|---|
+| parse depth | 128 | `DepthLimit` | deepest 45 |
+| output-walk stack, measured from where the walk starts | 256 KiB | `OutputStackLimit` | at most 31,751 bytes in a release build |
+| bytes per rendering, checked before each write | 65,536 | `OutputLimit` | longest 15,248 |
+| arena bytes | 256 per byte of the name + 64 KiB | `MemoryLimit` | at most 161.5 per byte (p99.99 111.9); every name within 128 n + 704 |
+| work steps | 128 per byte + 16,384 | `WorkLimit` | at most 48.8 per byte (p99.99 39.9); every name within 64 n |
+| AST nodes | 2 per byte + 2,048 | `NodeLimit` | at most 1,376 (0.88 per byte for n >= 16, p99.99 0.71); at most 1.0 per byte seen, also in probes of the `?$` retry path |
+
+The node limit is not proven never to refuse what 2.1.2 allowed; that is
+measured. 2.1.2 allowed 2,048 nodes; the limit is 2 n + 2,048, and a name
+would have to need more than 2 nodes per byte to be refused by the fork
+where 2.1.2 answered. The most seen is 1.0 per byte (review R3).
+
+How the defaults were set: each per-byte slope is twice the smallest slope
+that covers every corpus name with no base (arena 128, work 64, nodes 1),
+with one exception, the arena, whose fit needs a base of 704 at slope 128.
+The bases were not fitted: they are generous floors for short names (64 KiB,
+16,384 steps, upstream's 2,048 nodes), far above what any short name uses
+(the largest name under 16 bytes needs 1,408 arena bytes, 82 steps, 13
+nodes). The depth, stack and output limits are constants, at 2.8x, 8x and
+4.3x the corpus maximum.
+
+The arena budget covers the arena, not the whole call: the node lists
+built outside the arena and the result string are on the heap. The whole
+call is bounded by `Limits::whole_call_bound(n)`, the arena budget plus
+twice `max_output` plus 16 bytes per node and per name byte: 304 n + 224 KiB
+by default. Measured over the corpus, no call held more than 277,872 bytes
+or 171.4 per byte, and none passed even the arena budget; over the 25 fuzz
+findings, 523,672 at most.
+
+No corpus name is refused by a bound. The output walk is bounded by the stack it
+uses rather than by a node count: a count needs a decrement after every node,
+which cost 6% of the corpus time, where the stack extent needs one comparison
+before it (no `unsafe`: the address of a local, as an integer). A 30 KB pointer chain runs on 384 KiB
+of stack in a debug build. The arena limit is bumpalo's allocation limit,
+checked before a new chunk is taken; every arena allocation is fallible. A
+work step is a parse production, a node created, a node the output walk
+visits, and a byte written or compared while remembering a back-reference.
+Three super-linear paths were removed rather than bounded: the writer's
+`last_char` (it re-validated the whole output per token), the local-scope
+pattern test (it scanned to the next `?` in the rest of the name per scope
+piece), and rendering a template name to remember when all ten
+back-reference slots are full.
+
+### Dependencies
+
+bitflags 2.13.2, bumpalo 3.20.3, smallvec 1.16.2 and thiserror 2 are kept,
+each for a reason recorded in its commit. arrayvec and nonmax are replaced by
+std (`fixed::FixedList`, `NonZeroUsize`), measured no slower. smallvec 2 is
+still in beta.
+
+### `unsafe`
+
+None. Upstream's eleven blocks are each replaced by the checked form,
+measured no slower, and the crate is `#![forbid(unsafe_code)]`.
+
+### Tests
+
+- `src/tests.rs`: upstream's 31 tests, one expectation changed (the `G`
+  thunk, marked `rdex`).
+- `tests/llvm.rs`: LLVM's 25 `ms-*.test`/`invalid-manglings.test` files at
+  `llvmorg-23.1.2`, unchanged, under a FileCheck subset (1,504 directives).
+- `tests/dbghelp_fixes.rs`, `tests/llvm_flags.rs`: the corrections and the
+  ported flags, each red before its change.
+- `tests/bounds.rs`, `tests/budgets.rs`, and `tests/hostile/`: the 25 names
+  DEMANGLE-EVAL's fuzz run found, as regressions.
+
+## LLVM since the base
+
+Every commit to `MicrosoftDemangle.cpp`, `MicrosoftDemangleNodes.cpp` and
+their headers between `4985f25` and `llvmorg-23.1.2`:
+
+| LLVM commit | what | here |
+|---|---|---|
+| `ef067cf4b6d4` | auto NTTP for function pointers, data pointers, integers | already in 2.1.2 (`ms-auto-templates.test` passes) |
+| `d1dc41698383` | auto NTTP for pointers to members | already in 2.1.2 (same) |
+| `3706c12c8e2d` | ArenaAllocator not copyable | no behaviour; C++ only |
+| `9ae24fca2522` | comment typos | no behaviour |
+| `8280651ad57c` | `auto`/`decltype(auto)` placeholder return types | already in 2.1.2 (`ms-placeholder-return-type.test` passes) |
+| `fa0cf3d39e03` | Arm64EC: a new entry point for the mangler to find where `$$h` goes | does not apply: no demangling change, and rdex does not mangle |
+| `d4c16424cf29` | stricter wide string literals | ported |
+| `a3283a92aea1` | `__ptrauth` | ported |
+| `2fcf1f8279b8` | LLVM-style RTTI for the AST | no behaviour; Rust enums already |
+| `04f5198e3ecb` | DLL export annotations | no behaviour |
+| `3641e269b0fd`, `a1f0fe140a0e` | the whole target chain of a special table | ported |
+| `04b05998b167` | unused includes | no behaviour |
+| `c0ddc3c5ce0e` | more output flags | ported (two flags; the others existed) |

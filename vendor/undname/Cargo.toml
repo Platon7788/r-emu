@@ -1,0 +1,52 @@
+# rdex's MSVC demangler: a hard fork of `undname` 2.1.2 — see README.md for
+# where it came from, why it was forked, and where its fixes come from now.
+#
+# The package is renamed so that it can never be mistaken for, or silently
+# replaced by, the crates.io `undname`: a path dependency is swapped for its
+# registry version on `cargo publish`, and a published rdex that resolved the
+# upstream name would lose every change this fork makes without a word. The
+# library keeps its upstream name, `undname`, so no call site changes. This is
+# the precedent `vendor/msvc-demangler/Cargo.toml` set.
+#
+# `Cargo.toml.upstream` is the 2.1.2 manifest as its author wrote it.
+[package]
+name = "rdex-undname"
+version = "0.1.0"
+authors = ["Ryan McKenzie"]
+description = "rdex's MSVC demangler: a hard fork of undname 2.1.2 (a Rust port of LLVM's MicrosoftDemangle), synced to LLVM llvmorg-23.1.2 (see README)"
+license = "Apache-2.0 WITH LLVM-exception"
+readme = "README.md"
+keywords = ["demangle", "c-plus-plus", "msvc"]
+categories = ["development-tools::debugging"]
+edition = "2024"
+rust-version = "1.98"
+autobins = false
+autoexamples = false
+
+[lib]
+name = "undname"
+path = "src/lib.rs"
+
+[[bench]]
+harness = false
+name = "comparison"
+
+[dependencies]
+bitflags = { version = "2.13.2", default-features = false }
+bumpalo = { version = "3.20.3", features = ["collections", "std"], default-features = false }
+smallvec = { version = "1.16.2", default-features = false }
+thiserror = { version = "2.0.20", default-features = false }
+
+[dev-dependencies]
+# The benchmark's harness. The workspace's own choice of features: no
+# `plotters`, no criterion `rayon` (rdex/Cargo.toml, remu64/Cargo.toml).
+criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
+# The release this fork started from, under its own package name, so the
+# equivalence test and the benchmark can hold the fork against it, and
+# `cargo deny` sees the original crate (the vendor/msvc-demangler precedent).
+undname_upstream = { package = "undname", version = "=2.1.2" }
+
+# dbghelp's `UnDecorateSymbolNameW`, the reference the benchmark times
+# against. The workspace already resolves windows-sys 0.61.
+[target."cfg(windows)".dev-dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_System_Diagnostics_Debug"] }
