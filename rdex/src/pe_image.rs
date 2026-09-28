@@ -1391,6 +1391,19 @@ impl PeImage {
                 cap: MAX_IMAGE_SIZE,
             });
         }
+        // The image's end must be an address: every reader here computes
+        // `base + rva` with plain arithmetic, and an image that runs past the
+        // top of the address space is one no loader can map (the pe_image
+        // fuzz oracle of task FUZZ-F1 found `ImageBase` 0xffff_ffff_ffff_ff7f
+        // with a SizeOfImage of 0x5000 overflowing a region's end, then the
+        // RTTI scan's addresses, under the lenient load).
+        if base.checked_add(size_of_image).is_none() {
+            return Err(PeLoadError::HeaderGeometry {
+                reason: format!(
+                    "this image is mapped at {base:#x} with a SizeOfImage of {size_of_image:#x}, which runs past the end of the address space"
+                ),
+            });
+        }
         if u64::from(size_of_headers) > size_of_image {
             return Err(PeLoadError::HeaderGeometry {
                 reason: format!(
@@ -2570,9 +2583,20 @@ impl MemoryTrait for ImageMemory<'_> {
             return None;
         }
         let rva = usize::try_from(addr - self.image.base()).ok()?;
+        let chunk = self.image.image().chunk_at(rva)?;
+        // A region ends at or below the top of the address space: an image
+        // mapped where `base + SizeOfImage` passes it (the lenient loader
+        // maps one) answers up to the last address, and not past it — a
+        // region whose end wraps is one the region arithmetic panics on
+        // (found by the pe_image fuzz oracle of task FUZZ-F1; the flat image
+        // had the same region, from the base).
+        let room = usize::try_from(u64::MAX - addr).unwrap_or(usize::MAX);
+        if room == 0 {
+            return None;
+        }
         Some(MemoryRegionRef {
             address: addr,
-            data: self.image.image().chunk_at(rva)?,
+            data: &chunk[..chunk.len().min(room)],
             permissions: Permission::READ,
         })
     }

@@ -188,9 +188,12 @@ fn bless_the_pointer_tables_fuzz_seeds() {
 
 /// The image doors (task FUZZ-F1): each finding and seed through
 /// `fuzz_oracles::image::check`, whose bound follows the bytes the loader
-/// copies. The findings are files of 1.5 KB that declare a `SizeOfImage` of
+/// copies. Two findings are files of 1.5 KB that declare a `SizeOfImage` of
 /// 1 GiB: before FUZZ-F1 the load held 1 GiB and type recovery from memory
-/// 3 GiB.
+/// 3 GiB. The third, found by the oracle under `cargo fuzz`, is mapped at
+/// `ImageBase` 0xffff_ffff_ffff_ff7f with a `SizeOfImage` of 0x5000: its end
+/// is past the address space, and the arithmetic of a region, then of the
+/// RTTI scan, overflowed; the loader refuses it now.
 #[test]
 fn every_pe_image_finding_and_seed_holds_to_its_oracle() {
     let (regressions, seeds) = replay("pe_image", |bytes| {
