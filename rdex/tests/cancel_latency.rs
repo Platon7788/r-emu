@@ -1433,6 +1433,57 @@ fn checksum() -> Vec<Door> {
     })
 }
 
+/// `ByteSource::chunks_with` over a native image, with the work a caller
+/// does per chunk (task FUZZ-F1 fix round 1, the R8 entry the controller's
+/// addendum asks for): an ASCII strings scan of the whole image, which asks
+/// the probe before every chunk. A held chunk is at most `CANCEL_CHUNK`
+/// bytes, so the scan between two asks is bounded by it and not by a
+/// section's size.
+fn chunk_walk() -> Vec<Door> {
+    over_native(|input| {
+        Door::new(
+            "ByteSource::chunks_with (a strings scan)",
+            &input.name,
+            move || strings_through_chunks(input, None),
+            move |probe| strings_through_chunks(input, probe),
+        )
+    })
+}
+
+/// The ASCII runs of four or more printable bytes in `input`'s image,
+/// walked through `chunks_with` under `probe` (never cancelled without one).
+fn strings_through_chunks(input: &'static Input, probe: Option<CancelProbe>) -> Outcome {
+    use rdex::facts::{ByteSource as _, Chunk};
+    let Some(image) = &input.image else {
+        return Outcome::Refused("the loader refuses this image".to_string());
+    };
+    let probe: CancelProbe = probe.unwrap_or_else(|| Arc::new(|| false));
+    let (mut count, mut run) = (0u64, 0u64);
+    for piece in image.chunks_with(0, image.size_of_image(), &probe) {
+        let Ok(piece) = piece else {
+            return Outcome::Cancelled;
+        };
+        match piece {
+            Chunk::Held(bytes) => {
+                for &byte in bytes.iter() {
+                    if (0x20..0x7f).contains(&byte) {
+                        run += 1;
+                    } else {
+                        count += u64::from(run >= 4);
+                        run = 0;
+                    }
+                }
+            }
+            _ => {
+                count += u64::from(run >= 4);
+                run = 0;
+            }
+        }
+    }
+    count += u64::from(run >= 4);
+    Outcome::Done(Digest::later(count, |count| *count))
+}
+
 fn anomalies() -> Vec<Door> {
     over_files(|input| {
         Door::new(
@@ -2273,6 +2324,7 @@ fn every_door() -> Vec<Door> {
         authentihash,
         checksum,
         anomalies,
+        chunk_walk,
     ]
     .into_iter()
     .flat_map(|family| family())
@@ -2289,6 +2341,7 @@ const ASKS_BLESS: &str = "RDEX_CANCEL_ASKS_BLESS";
 /// re-bless is red (fix round 1, F2 — the engine-digest pattern of
 /// `remu64/benches/perf.recorded`).
 const CHECKPOINT_SOURCES: &[&str] = &[
+    "src/byte_source.rs",
     "src/cancel.rs",
     "src/function_map.rs",
     "src/function_map/discovery.rs",

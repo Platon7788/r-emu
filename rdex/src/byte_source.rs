@@ -189,7 +189,10 @@ pub trait ByteSource {
 
     /// [`chunks`](Self::chunks), asking `probe` before every chunk: once it
     /// answers `true` the walk yields one `Err(Cancelled)` and ends (the R8
-    /// contract — nothing after the answer is handed out).
+    /// contract — nothing after the answer is handed out). A held chunk is
+    /// at most [`CANCEL_CHUNK`] bytes, so what a caller does with one chunk
+    /// — a strings scan, a hash — is bounded between two asks: a whole
+    /// section of `msedge.dll` is 250 MB in one piece.
     fn chunks_with<'a>(
         &'a self,
         at: u64,
@@ -200,7 +203,10 @@ pub trait ByteSource {
         Self: Sized,
     {
         CancellableChunks {
-            inner: Chunks::new(self, at, len),
+            inner: Chunks {
+                held_limit: CANCEL_CHUNK,
+                ..Chunks::new(self, at, len)
+            },
             probe,
             done: false,
         }
@@ -309,7 +315,19 @@ pub struct Chunks<'a, S: ByteSource + ?Sized> {
     source: &'a S,
     at: u64,
     end: u64,
+    /// The longest held chunk handed out: unlimited for [`chunks`], and
+    /// [`CANCEL_CHUNK`] for [`chunks_with`].
+    ///
+    /// [`chunks`]: ByteSource::chunks
+    /// [`chunks_with`]: ByteSource::chunks_with
+    held_limit: u64,
 }
+
+/// The longest held chunk [`ByteSource::chunks_with`] hands out between two
+/// asks of its probe: 1 MiB, the loader's own copy step between two asks of
+/// a cancellable load (task R8), about a millisecond of a byte-at-a-time
+/// scan in a release build.
+pub const CANCEL_CHUNK: u64 = 1 << 20;
 
 impl<'a, S: ByteSource + ?Sized> Chunks<'a, S> {
     /// The `len` bytes of `source` at `at`, clipped to its end.
@@ -319,6 +337,7 @@ impl<'a, S: ByteSource + ?Sized> Chunks<'a, S> {
             source,
             at: at.min(end),
             end,
+            held_limit: u64::MAX,
         }
     }
 }
@@ -331,12 +350,13 @@ impl<'a, S: ByteSource + ?Sized> Iterator for Chunks<'a, S> {
             return None;
         }
         let max = self.end - self.at;
+        let held = max.min(self.held_limit);
         let chunk = match self.source.chunk_at(self.at, max) {
-            Chunk::Held(Cow::Borrowed(b)) if b.len() as u64 > max => {
-                Chunk::Held(Cow::Borrowed(&b[..max as usize]))
+            Chunk::Held(Cow::Borrowed(b)) if b.len() as u64 > held => {
+                Chunk::Held(Cow::Borrowed(&b[..held as usize]))
             }
-            Chunk::Held(Cow::Owned(mut b)) if b.len() as u64 > max => {
-                b.truncate(max as usize);
+            Chunk::Held(Cow::Owned(mut b)) if b.len() as u64 > held => {
+                b.truncate(held as usize);
                 Chunk::Held(Cow::Owned(b))
             }
             Chunk::Zero(len) => Chunk::Zero(len.min(max)),
@@ -637,6 +657,52 @@ mod tests {
         let all: Vec<_> = image.chunks_with(0, 0x4000, &never).collect();
         assert_eq!(all.len(), image.chunks(0, 0x4000).count());
         assert!(all.iter().all(Result::is_ok));
+    }
+
+    /// A held run longer than [`CANCEL_CHUNK`] comes out of the cancellable
+    /// walk in pieces of at most that, asked before each, and the pieces
+    /// are the plain walk's bytes; the plain walk hands out the run whole.
+    #[test]
+    fn a_cancellable_walk_asks_at_least_once_a_cancel_chunk() {
+        let len = 3 * CANCEL_CHUNK as usize + 5;
+        let sparse_image = SparseImage::from_pieces(
+            len + 0x1000,
+            vec![(0x1000, (0..len).map(|i| (i % 251) as u8 | 1).collect())],
+        );
+        let image = Stored(&sparse_image);
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = asked.clone();
+        let probe: CancelProbe = Arc::new(move || {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            false
+        });
+        let total = image.byte_len();
+        let walked: Vec<Chunk<'_>> = image
+            .chunks_with(0, total, &probe)
+            .map(|piece| piece.expect("never cancelled"))
+            .collect();
+        let held: Vec<u64> = walked
+            .iter()
+            .filter(|c| matches!(c, Chunk::Held(_)))
+            .map(Chunk::len)
+            .collect();
+        assert_eq!(held, vec![CANCEL_CHUNK, CANCEL_CHUNK, CANCEL_CHUNK, 5]);
+        assert_eq!(
+            asked.load(std::sync::atomic::Ordering::Relaxed),
+            walked.len() + 1,
+            "one ask a piece, and one that finds the walk's end"
+        );
+        let plain: Vec<u64> = image.chunks(0, total).map(|c| c.len()).collect();
+        assert_eq!(plain, vec![0x1000, len as u64]);
+        let flat = sparse_image.to_flat();
+        let mut at = 0usize;
+        for piece in &walked {
+            if let Chunk::Held(bytes) = piece {
+                assert_eq!(&bytes[..], &flat[at..at + bytes.len()]);
+            }
+            at += piece.len() as usize;
+        }
+        assert_eq!(at as u64, total);
     }
 
     #[test]

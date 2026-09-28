@@ -180,7 +180,7 @@ pub use crate::pe_inspect::PeInspect;
 pub use crate::sparse_image::SparseImage;
 // How to read an image's bytes, whatever holds them (FUZZ-F1 fix round 1)
 pub use crate::byte_source::{
-    ByteSource, CancellableChunks, Chunk, Chunks, GapKind, ModuleBytes, SliceGap,
+    ByteSource, CANCEL_CHUNK, CancellableChunks, Chunk, Chunks, GapKind, ModuleBytes, SliceGap,
 };
 
 // ── Exports: of a file, of a module mapped in a dump ───────────────────────
