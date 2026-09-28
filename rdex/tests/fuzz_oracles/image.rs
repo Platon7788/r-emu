@@ -18,24 +18,33 @@
 //! copies: before round 1 the page walks followed the `SizeOfImage` the
 //! header declared.
 //!
-//! # The bound
+//! # The bounds
 //!
-//! [`present_pages`] is the bytes the loader copies out of the file — the
-//! headers and each section's raw data, as `PeImage::load` copies them
-//! (`SizeOfRawData` rounded to its sector, clipped to the section and to the
-//! file) — counted in whole 4 KiB pages at the RVAs they land at. Each door
-//! may hold at its peak
+//! Two, because two kinds of door read two kinds of input (task FUZZ-F1 fix
+//! round 1, addendum 3):
 //!
-//! > `4 × present_pages + 8 MiB`
+//! * **A door over the file** — `load`, `load_lenient`, `load_at`, the
+//!   relocation walk, type recovery over the loaded image — may hold
 //!
-//! — the image and a second copy of it (the page read of
-//! `from_mapped_memory` holds the pages it read while the loader copies them;
-//! type recovery from memory holds its view beside that load), each with
-//! room for growth; and a constant for everything no input can grow: the
-//! header span `from_mapped_memory` keeps in one run (at most 2.6 MB, the
-//! format's own limit), and the readers' fixed tables. Before task FUZZ-F1 a
-//! 1.5 KB file declaring 1 GiB held 1 GiB in the first door and 3 GiB in
-//! the third (`benches/image_memory.recorded`).
+//!   > `8 × the file's length + 256 × its section count + 8 MiB`
+//!
+//!   ([`bound`]): what the file holds, never what the loader chose to copy.
+//!   Until addendum 3 the bound was four times the bytes the loader copies,
+//!   and a file whose sections all map one raw range made that grow with
+//!   the attack: 4,096 sections over one page of a 168 KB file declared
+//!   16 MiB of copies, and the bound followed.
+//! * **A door over a memory** — `from_mapped_memory` and type recovery from
+//!   memory, over the image as memory and over a dump of it — may hold
+//!
+//!   > `4 × the bytes the memory holds, in pages + 256 × the section count + 8 MiB`
+//!
+//!   ([`memory_bound`]): a memory's pages are what it holds, each once.
+//!
+//! The constant covers what no input can grow: the header span
+//! `from_mapped_memory` keeps in one run (at most 2.6 MB, the format's own
+//! limit) and the readers' fixed tables. Before task FUZZ-F1 a 1.5 KB file
+//! declaring 1 GiB held 1 GiB in the first door and 3 GiB in type recovery
+//! from memory (`benches/image_memory.recorded`).
 
 use rdex::pe_image::PeImage;
 use remu64::Permission;
@@ -103,10 +112,47 @@ pub fn present_pages(file: &[u8]) -> u64 {
     }
 }
 
-/// The bound every door is held to for `file`.
-pub fn bound(file: &[u8]) -> u64 {
-    4 * present_pages(file) + BASE
+/// `NumberOfSections`, from the COFF header, or 0.
+pub fn section_count(file: &[u8]) -> u64 {
+    let Some(at) = file
+        .get(0x3c..0x40)
+        .map(|b| u32::from_le_bytes(b.try_into().expect("four bytes")) as usize)
+    else {
+        return 0;
+    };
+    file.get(at + 6..at + 8)
+        .map_or(0, |b| u64::from(u16::from_le_bytes([b[0], b[1]])))
 }
+
+/// The bound a door over the file is held to: see the module documentation.
+pub fn bound(file: &[u8]) -> u64 {
+    8 * file.len() as u64 + 256 * section_count(file) + BASE
+}
+
+/// The bytes `image`'s address space holds, as whole pages: what the image
+/// as memory — or a dump of it — holds.
+pub fn held_pages(image: &PeImage) -> u64 {
+    let mut pages = 0u64;
+    let mut last_page_end = 0u64;
+    for (rva, bytes) in image.image().extents() {
+        let from = (u64::from(rva) / 4096).max(last_page_end);
+        let to = (u64::from(rva) + bytes.len() as u64).div_ceil(4096);
+        pages += to.saturating_sub(from);
+        last_page_end = last_page_end.max(to);
+    }
+    pages * 4096
+}
+
+/// The bound a door over a memory holding `image` is held to: see the
+/// module documentation.
+pub fn memory_bound(image: &PeImage, file: &[u8]) -> u64 {
+    4 * held_pages(image) + 256 * section_count(file) + BASE
+}
+
+/// The most a dump built for the dump doors may hold: 64 MiB. A dump of an
+/// image whose sections alias one raw range would be the whole aliased
+/// extent, which is the test's allocation and not the reader's.
+const MAX_DUMP: u64 = 64 << 20;
 
 /// This thread's CPU time per byte the loader copies (in pages), and per
 /// input, that [`check`] allows over all its doors together (task FUZZ-F1
@@ -149,7 +195,7 @@ fn door<T>(f: impl FnOnce() -> T) -> (T, Door) {
 /// reaches the top of the address space).
 fn dump_of(image: &PeImage) -> Option<OwnedMemory> {
     let base = image.base();
-    if !base.is_multiple_of(0x1000) {
+    if !base.is_multiple_of(0x1000) || held_pages(image) > MAX_DUMP {
         return None;
     }
     base.checked_add(image.size_of_image().next_multiple_of(0x1000))?;
@@ -182,6 +228,7 @@ pub fn check(file: &[u8]) -> Result<Checked, String> {
     super::alloc::assert_installed("pe_image");
     let present = present_pages(file);
     let limit = bound(file);
+    let mut memory_limit = limit;
     let mut doors: Vec<(&'static str, Door)> = Vec::new();
     let (strict, measured) = door(|| PeImage::load(file));
     doors.push(("PeImage::load", measured));
@@ -190,6 +237,7 @@ pub fn check(file: &[u8]) -> Result<Checked, String> {
     let mut size_of_image = 0;
     if let Ok((image, _)) = loaded {
         size_of_image = image.size_of_image();
+        memory_limit = memory_bound(&image, file);
         let memory = image.as_memory();
         let base = image.base();
         let (out, measured) = door(|| PeImage::from_mapped_memory(&memory, base));
@@ -222,15 +270,24 @@ pub fn check(file: &[u8]) -> Result<Checked, String> {
     }
     drop(strict);
     // Every door is measured and every excess named, not only the first.
+    let sections = section_count(file);
     let mut over: Vec<String> = doors
         .iter()
-        .filter(|(_, d)| d.usage.peak as u64 > limit)
-        .map(|(name, d)| {
-            format!(
-                "{name}: a file of {} bytes whose loader copies {present} bytes in pages held {} bytes at its peak, above the bound of {limit} (4 per byte copied, in pages, and {BASE})",
-                file.len(),
-                d.usage.peak
-            )
+        .filter_map(|(name, d)| {
+            let over_memory = name.contains("memory");
+            let limit = if over_memory { memory_limit } else { limit };
+            (d.usage.peak as u64 > limit).then(|| {
+                let rule = if over_memory {
+                    "4 per byte the memory holds, in pages, 256 per section, and 8 MiB"
+                } else {
+                    "8 per byte of the file, 256 per section, and 8 MiB"
+                };
+                format!(
+                    "{name}: a file of {} bytes and {sections} sections held {} bytes at its peak, above the bound of {limit} ({rule})",
+                    file.len(),
+                    d.usage.peak
+                )
+            })
         })
         .collect();
     let cpu: std::time::Duration = doors.iter().map(|(_, d)| d.cpu).sum();
@@ -257,6 +314,60 @@ pub fn check(file: &[u8]) -> Result<Checked, String> {
     } else {
         Err(over.join("; "))
     }
+}
+
+/// A PE32+ whose `sections` sections all take their raw data from one blob
+/// of the file (task FUZZ-F1 fix round 1, addendum 3): section `i` reads
+/// `raw` bytes at the blob's start plus `i × step` (`step` 0: every section
+/// the same range; otherwise overlapping ranges), each mapped at its own
+/// RVA, one after another. The file is its headers and one blob of
+/// `raw + step × (sections - 1)` bytes; the image is `sections × raw`.
+pub fn aliasing_image(sections: u16, raw: u32, step: u32) -> Vec<u8> {
+    let n = u32::from(sections);
+    let table = 0x40 + 4 + 20 + 240;
+    let headers = (table + 40 * n).next_multiple_of(0x200);
+    let blob = raw + step * n.saturating_sub(1);
+    let first_rva = headers.next_multiple_of(0x1000);
+    let extent = raw.next_multiple_of(0x1000);
+    let size_of_image = first_rva + n * extent;
+    let mut file = vec![0u8; (headers + blob) as usize];
+    let put16 = |file: &mut Vec<u8>, at: u32, v: u16| {
+        file[at as usize..at as usize + 2].copy_from_slice(&v.to_le_bytes())
+    };
+    let put32 = |file: &mut Vec<u8>, at: u32, v: u32| {
+        file[at as usize..at as usize + 4].copy_from_slice(&v.to_le_bytes())
+    };
+    file[0] = b'M';
+    file[1] = b'Z';
+    put32(&mut file, 0x3c, 0x40);
+    file[0x40..0x44].copy_from_slice(b"PE\0\0");
+    let coff = 0x44;
+    put16(&mut file, coff, 0x8664);
+    put16(&mut file, coff + 2, sections);
+    put16(&mut file, coff + 16, 240);
+    put16(&mut file, coff + 18, 0x2022);
+    let optional = coff + 20;
+    put16(&mut file, optional, 0x20b);
+    file[optional as usize + 24..optional as usize + 32]
+        .copy_from_slice(&0x1_4000_0000u64.to_le_bytes());
+    put32(&mut file, optional + 32, 0x1000);
+    put32(&mut file, optional + 36, 0x200);
+    put32(&mut file, optional + 56, size_of_image);
+    put32(&mut file, optional + 60, headers);
+    put32(&mut file, optional + 108, 16);
+    for i in 0..n {
+        let at = table + 40 * i;
+        file[at as usize..at as usize + 5].copy_from_slice(b".alia");
+        put32(&mut file, at + 8, raw);
+        put32(&mut file, at + 12, first_rva + i * extent);
+        put32(&mut file, at + 16, raw);
+        put32(&mut file, at + 20, headers + i * step);
+        put32(&mut file, at + 36, 0x4000_0040);
+    }
+    for (i, byte) in file[headers as usize..].iter_mut().enumerate() {
+        *byte = (i as u8) | 0x41;
+    }
+    file
 }
 
 /// The `pe_image` seeds: fixtures a reader accepts, at both

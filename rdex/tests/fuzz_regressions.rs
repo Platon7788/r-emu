@@ -214,7 +214,7 @@ fn every_pe_image_finding_and_seed_holds_to_its_oracle() {
         })
     });
     assert!(
-        regressions >= 6 && seeds > 0,
+        regressions >= 8 && seeds > 0,
         "the pe_image target replayed {regressions} regression(s) and {seeds} seed(s) from rdex/tests/fuzz_regressions/pe_image and rdex/tests/fuzz_seeds/pe_image: the findings of task FUZZ-F1 are six, and a replay of nothing proves nothing"
     );
     eprintln!("pe_image: {regressions} regression(s) and {seeds} seed(s) replayed");
@@ -309,6 +309,18 @@ fn bless_the_pe_image_inputs() {
         "tests/fuzz_regressions/pe_image",
         "guard-cf-table-in-zero-fill",
         &guard.build(),
+    );
+    // Fix round 1, addendum 3: sections that all map one raw range of the
+    // file, and sections whose raw ranges overlap.
+    write(
+        "tests/fuzz_regressions/pe_image",
+        "sections-alias-one-raw-range",
+        &fuzz_oracles::image::aliasing_image(4096, 0x1000, 0),
+    );
+    write(
+        "tests/fuzz_regressions/pe_image",
+        "sections-overlap-raw-ranges",
+        &fuzz_oracles::image::aliasing_image(256, 0x10000, 0x200),
     );
     // Round 1: a PE32 of 1 GiB whose code is one `ret` at its entry point —
     // the x86 call walk kept a bit for every byte of SizeOfImage.
@@ -533,4 +545,77 @@ fn each_clr_metadata_finding_keeps_its_fix_without_the_host() {
         .filter(|d| matches!(d, InteropDeparture::ImportModuleNameNotInHeap { .. }))
         .count();
     assert_eq!(withheld_imports, 2, "M2: both imports from it are withheld");
+}
+
+/// Addendum 3 of task FUZZ-F1 fix round 1: 65,535 sections that all map one
+/// raw range of the file, each at its own RVA — 768 MiB of image from a
+/// 2.6 MB file. The load holds the file once, not once per section: held to
+/// the image oracle's file bound, `8 × file + 256 × sections + 8 MiB`.
+#[test]
+fn sections_aliasing_one_raw_range_hold_the_file_once() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    fuzz_oracles::alloc::assert_installed("aliasing sections");
+    let file = fuzz_oracles::image::aliasing_image(u16::MAX, 0x3000, 0);
+    let (image, usage) = fuzz_oracles::alloc::measure(|| rdex::PeImage::load(&file));
+    let image = image.expect("the aliasing image loads");
+    let bound = fuzz_oracles::image::bound(&file);
+    eprintln!(
+        "65,535 aliasing sections: a file of {} bytes, SizeOfImage {:#x}, load peak {} bytes (bound {bound})",
+        file.len(),
+        image.size_of_image(),
+        usage.peak
+    );
+    assert!(
+        usage.peak as u64 <= bound,
+        "PeImage::load of {} sections over one raw range of a {}-byte file held {} bytes at its peak, above the bound of {bound}: a copy of the range per section",
+        image.sections().len(),
+        file.len(),
+        usage.peak
+    );
+}
+
+/// The dump side of addendum 3: a module in memory whose 4,096 section
+/// headers all claim the same captured 16 KiB. Type recovery from memory
+/// reads what the memory holds once, not once per section: held to
+/// `4 × the bytes the memory holds + 256 × sections + 8 MiB`.
+#[test]
+fn a_dump_modules_sections_aliasing_one_region_are_read_once() {
+    use remu64::Permission;
+    use remu64::memory::{MemoryTrait, OwnedMemory};
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    fuzz_oracles::alloc::assert_installed("aliasing dump sections");
+    const SECTIONS: u16 = 4096;
+    let mut file = fuzz_oracles::image::aliasing_image(SECTIONS, 0x4000, 0);
+    let table = 0x40 + 4 + 20 + 240;
+    let first_rva = u32::from_le_bytes(file[table + 12..table + 16].try_into().unwrap());
+    for i in 0..usize::from(SECTIONS) {
+        let at = table + 40 * i + 12;
+        file[at..at + 4].copy_from_slice(&first_rva.to_le_bytes());
+    }
+    let headers = u32::from_le_bytes(file[0x44 + 20 + 60..0x44 + 20 + 64].try_into().unwrap());
+    let base = 0x1_4000_0000u64;
+    let mut memory = OwnedMemory::new();
+    let header_span = (headers as usize).next_multiple_of(0x1000);
+    memory.map(base, header_span, Permission::READ).unwrap();
+    memory.write_code(base, &file[..headers as usize]).unwrap();
+    memory
+        .map(base + u64::from(first_rva), 0x4000, Permission::READ)
+        .unwrap();
+    memory
+        .write_code(base + u64::from(first_rva), &file[headers as usize..])
+        .unwrap();
+    let held = (header_span + 0x4000) as u64;
+    let bound = 4 * held + 256 * u64::from(SECTIONS) + fuzz_oracles::image::BASE;
+    let (types, usage) = fuzz_oracles::alloc::measure(|| {
+        rdex::rtti::recover_types_from_memory(&memory, base, None).map(|t| t.classes.len())
+    });
+    eprintln!(
+        "4,096 dump sections over one region: recover_types_from_memory peak {} bytes (bound {bound}), {types:?}",
+        usage.peak
+    );
+    assert!(
+        usage.peak as u64 <= bound,
+        "type recovery from memory over {SECTIONS} sections aliasing one 16 KiB region held {} bytes at its peak, above the bound of {bound}: a copy of the region per section",
+        usage.peak
+    );
 }
