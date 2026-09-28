@@ -863,7 +863,7 @@ fn run() -> Result<(), String> {
         std::fs::read(&args.binary).map_err(|e| format!("{}: {e}", args.binary.display()))?;
     let image = PeImage::load(&file).map_err(|e| format!("the loader refused it: {e}"))?;
     let base = image.base();
-    let bytes = image.image();
+    let bytes = image.image().to_flat();
     let bitness = if image.is_64_bit() { 64 } else { 32 };
     let truth = read_truth(&args.truth, &image)?;
     if truth.total == 0 {
@@ -907,7 +907,7 @@ fn run() -> Result<(), String> {
             fragment.insert(entry.begin);
             continue;
         }
-        let Some(unwind) = unwind_at(bytes, entry.unwind_info) else {
+        let Some(unwind) = unwind_at(&bytes, entry.unwind_info) else {
             continue;
         };
         if unwind.flags & CHAININFO != 0 {
@@ -923,7 +923,7 @@ fn run() -> Result<(), String> {
         primary.len(),
         fragment.len()
     );
-    filler_census(bytes, bitness, base, &primary, &truth);
+    filler_census(&bytes, bitness, base, &primary, &truth);
     // Every entry, once, before the aliases below are added — what the twin
     // search walks and what the census counted.
     let primary_entries: Vec<(u32, u32)> = primary.iter().map(|(&b, &(e, _))| (b, e)).collect();
@@ -1066,7 +1066,7 @@ fn run() -> Result<(), String> {
         if entry.unwind_info & RUNTIME_FUNCTION_INDIRECT != 0 {
             continue;
         }
-        let Some(unwind) = unwind_at(bytes, entry.unwind_info) else {
+        let Some(unwind) = unwind_at(&bytes, entry.unwind_info) else {
             continue;
         };
         let (Some(handler), Some(data)) = (unwind.handler, unwind.language_data) else {
@@ -1175,7 +1175,7 @@ fn run() -> Result<(), String> {
     for rva in &false_starts {
         let rva = *rva;
         let evidence = evidence_of.get(&rva).cloned().unwrap_or_default();
-        let (shape, first, jump_target) = shape_at(bytes, rva, base, bitness, &iat);
+        let (shape, first, jump_target) = shape_at(&bytes, rva, base, bitness, &iat);
         let import_thunk = if shape == Shape::ImportJump {
             jump_target.and_then(|slot| iat_names.get(&slot).cloned())
         } else {
@@ -1465,7 +1465,7 @@ fn run() -> Result<(), String> {
         let mut shapes: BTreeMap<Shape, usize> = BTreeMap::new();
         let mut heads: BTreeMap<String, usize> = BTreeMap::new();
         for rva in &safeseh {
-            let (shape, first, _) = shape_at(bytes, *rva, base, bitness, &iat);
+            let (shape, first, _) = shape_at(&bytes, *rva, base, bitness, &iat);
             *shapes.entry(shape).or_default() += 1;
             *heads
                 .entry(first.split_whitespace().next().unwrap_or("?").to_string())
@@ -1602,7 +1602,7 @@ fn run() -> Result<(), String> {
             accepted_targets.iter().take(8).collect::<Vec<_>>()
         );
         for rva in safeseh.iter().take(args.samples) {
-            let (_, first, _) = shape_at(bytes, *rva, base, bitness, &iat);
+            let (_, first, _) = shape_at(&bytes, *rva, base, bitness, &iat);
             let window = bytes
                 .get(*rva as usize..(*rva as usize + 12).min(bytes.len()))
                 .unwrap_or(&[]);

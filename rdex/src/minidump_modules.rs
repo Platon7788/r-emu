@@ -710,9 +710,12 @@ impl<'l> DumpWithDiskImages<'l> {
         if end <= offset {
             return None;
         }
+        // The run of the disk image's bytes at `offset`, or a view of its
+        // zero fill (task FUZZ-F1): the read that asked walks on to the next.
+        let chunk = bytes.chunk_at(offset)?;
         Some(MemoryRegionRef {
             address: addr,
-            data: &bytes[offset..end],
+            data: &chunk[..chunk.len().min(end - offset)],
             permissions,
         })
     }

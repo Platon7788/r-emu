@@ -271,7 +271,8 @@ mod oracle {
                     continue;
                 }
                 let headers = image.size_of_headers() as usize;
-                std::ptr::copy_nonoverlapping(image.image().as_ptr(), header, headers);
+                let flat = image.image().to_flat();
+                std::ptr::copy_nonoverlapping(flat.as_ptr(), header, headers);
                 // SizeOfImage (optional header + 56) = two allocations' worth.
                 let lfanew = *(header.add(0x3c) as *const u32) as usize;
                 *(header.add(lfanew + 24 + 56) as *mut u32) = (2 * SPAN) as u32;
@@ -339,7 +340,8 @@ mod oracle {
                 host::PAGE_EXECUTE_READWRITE,
             ) as *mut u8;
             assert!(!mapped.is_null());
-            std::ptr::copy_nonoverlapping(image.image().as_ptr(), mapped, image.image().len());
+            let flat = image.image().to_flat();
+            std::ptr::copy_nonoverlapping(flat.as_ptr(), mapped, flat.len());
             let stray = host::VirtualAlloc(
                 std::ptr::null_mut(),
                 0x1000,

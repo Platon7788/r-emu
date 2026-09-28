@@ -115,7 +115,10 @@ fn rdex_target(image: &PeImage, table: &PtrTable, dispatch: u64, index: i64) -> 
     let entry = match kind {
         JumpTableKind::ByteIndexed { index_table_va, .. } => {
             let rva = (index_table_va - image.base()) as usize;
-            image.image()[rva + position as usize] as usize
+            image
+                .image()
+                .read_array::<1>(rva + position as usize)
+                .expect("inside the image")[0] as usize
         }
         _ => position as usize,
     };

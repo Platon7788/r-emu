@@ -112,6 +112,22 @@ impl RelocationSource for DirectoryBytes {
     }
 }
 
+/// A whole image, flat, as a relocation source: what a `PeImage` was one of
+/// until task FUZZ-F1.
+struct FlatImage {
+    bytes: Vec<u8>,
+    directory: Option<(u32, u32)>,
+}
+
+impl RelocationSource for FlatImage {
+    fn image_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+    fn relocation_directory(&self) -> Option<(u32, u32)> {
+        self.directory
+    }
+}
+
 fn block(page_rva: u32, entries: &[(u16, u16)], pad_to: Option<u32>) -> Vec<u8> {
     let natural = 8 + 2 * entries.len() as u32;
     let size = pad_to.unwrap_or(natural);
@@ -307,11 +323,23 @@ fn the_directory_bytes_alone_walk_to_the_blocks_the_whole_image_walks_to() {
     ] {
         let Some(file) = read(path) else { continue };
         let image = PeImage::load(&file).expect("a shipped image loads");
-        let whole = relocation_blocks_of(&image).expect("the image's relocations walk");
-        let (rva, size) = image
+        // The whole image's walk: `relocation_blocks` (a `PeImage` is no
+        // `RelocationSource` since task FUZZ-F1 — its bytes are not one
+        // slice), and the flat image as a source, which is.
+        let whole = rdex::relocation_blocks(&image).expect("the image's relocations walk");
+        let flat = FlatImage {
+            bytes: image.image().to_flat(),
+            directory: image.data_directory(5),
+        };
+        assert_eq!(
+            relocation_blocks_of(&flat).expect("the flat image walks"),
+            whole,
+            "{path}: the flat image's walk is the image's"
+        );
+        let (rva, size) = flat
             .relocation_directory()
             .expect("a shipped DLL has a relocation directory");
-        let copied = image.image_bytes()[rva as usize..(rva + size) as usize].to_vec();
+        let copied = flat.image_bytes()[rva as usize..(rva + size) as usize].to_vec();
         let alone = relocation_blocks_of(&DirectoryBytes(copied)).expect("the copy walks");
         assert!(!whole.0.is_empty(), "{path} has relocation blocks");
         assert_eq!(
@@ -319,7 +347,7 @@ fn the_directory_bytes_alone_walk_to_the_blocks_the_whole_image_walks_to() {
             "{path}: the directory's bytes alone give the image's blocks and notes"
         );
         assert_eq!(
-            relocation_blocks_of_typed(&image).expect("the typed door walks"),
+            relocation_blocks_of_typed(&flat).expect("the typed door walks"),
             whole,
             "{path}: the typed door's answer is the anyhow door's"
         );
@@ -501,6 +529,7 @@ fn check_entry(
 /// Every primary of `image`'s `.pdata` checked against `map`; the answers
 /// counted by kind.
 fn pin(name: &str, image: &PeImage, map: &FunctionMap) -> [usize; 3] {
+    let flat = image.image().to_flat();
     let table = read_pe_exception_directory_typed(image).expect("the exception directory reads");
     let memory = image.as_memory();
     let mut primary = vec![true; table.len()];
@@ -528,7 +557,7 @@ fn pin(name: &str, image: &PeImage, map: &FunctionMap) -> [usize; 3] {
         if !primary[index] {
             continue;
         }
-        let code = image.image().get(entry.begin as usize..).unwrap_or(&[]);
+        let code = &flat[(entry.begin as usize).min(flat.len())..];
         let answer = pdata_start(code, entry.begin, entry.end, image.is_64_bit());
         counts[match answer {
             PdataStart::AtBegin => 0,

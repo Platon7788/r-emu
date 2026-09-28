@@ -60,6 +60,7 @@ pub mod pe_seeds;
 pub mod pe_symbolizer;
 pub mod peb;
 pub mod process_trait;
+pub mod sparse_image;
 pub mod symbolizer;
 pub mod syscall;
 pub mod thread_context;

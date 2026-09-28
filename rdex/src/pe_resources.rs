@@ -77,7 +77,7 @@ use anyhow::{Result, bail};
 use object::pe;
 
 use crate::diagnostics::{self, Diagnostics, Refusal};
-use crate::pe_image::PeImage;
+use crate::pe_image::{PeImage, SparseImage};
 
 /// `RT_STRING`: string-table blocks of sixteen strings each.
 pub const RT_STRING: u16 = 6;
@@ -254,12 +254,13 @@ pub fn read_pe_resources(image: &PeImage) -> Result<Vec<PeResource>> {
             bytes.len()
         );
     }
-    let directory = &bytes[start..end];
     let resources = walk_resource_directory(directory_rva, directory_size, &mut |rva, buffer| {
         // The walker has already checked that `[rva, rva + len)` lies inside
-        // the directory, so the subtraction and the slice cannot fail.
-        let at = (rva - directory_rva) as usize;
-        buffer.copy_from_slice(&directory[at..at + buffer.len()]);
+        // the directory, which lies inside the image, so the read cannot
+        // fail; read through the image, the directory is never copied whole
+        // (task FUZZ-F1: its size is a number the file declares).
+        let read = bytes.read(rva as usize, buffer);
+        debug_assert!(read, "inside the directory");
         Ok(())
     })?;
     // A data entry's bytes are what a caller slices the image with, so an
@@ -828,14 +829,31 @@ pub fn decode_string_block(
     Ok(out)
 }
 
-/// The leaf's bytes in the mapped image. [`read_pe_resources`] has already
-/// refused a leaf that runs past the image, so the slice is there.
-fn leaf_bytes<'i>(image: &'i PeImage, leaf: &PeResource) -> &'i [u8] {
+/// A string-table leaf decoded: [`decode_string_block`] over the leaf's
+/// bytes in the mapped image, a leaf above
+/// [`MAX_STRING_TABLE_BLOCK_SIZE`](crate::limits::MAX_STRING_TABLE_BLOCK_SIZE)
+/// refused by its size before a byte of it is read (task FUZZ-F1: the size is
+/// the file's). [`read_pe_resources`] has already refused a leaf that runs
+/// past the image.
+fn decode_string_leaf(
+    image: &PeImage,
+    block: u16,
+    leaf: &PeResource,
+) -> std::result::Result<Vec<(u16, String)>, PeResourceDataError> {
+    let cap = crate::limits::MAX_STRING_TABLE_BLOCK_SIZE;
+    if leaf.size > cap {
+        return Err(PeResourceDataError::StringBlockTooLarge {
+            block,
+            size: leaf.size,
+            cap,
+        });
+    }
     let start = leaf.data_rva as usize;
-    image
+    let bytes = image
         .image()
         .get(start..start + leaf.size as usize)
-        .unwrap_or(&[])
+        .unwrap_or_default();
+    decode_string_block(block, &bytes)
 }
 
 /// The `PE0029` note for an `RT_STRING` leaf named by a string: no
@@ -888,7 +906,7 @@ pub fn string_tables_with_diagnostics(
         out.push(StringTable {
             block,
             language: leaf.language,
-            strings: decode_string_block(block, leaf_bytes(image, leaf))?,
+            strings: decode_string_leaf(image, block, leaf)?,
         });
     }
     Ok((out, diagnostics))
@@ -932,7 +950,7 @@ pub fn string_table_with_diagnostics(
             languages,
         )
         .expect("a neutral request for a block the tree has settles for some leaf");
-        out.extend(decode_string_block(block, leaf_bytes(image, leaf))?);
+        out.extend(decode_string_leaf(image, block, leaf)?);
     }
     out.sort_by_key(|(id, _)| *id);
     Ok((out, diagnostics))
@@ -1071,7 +1089,7 @@ pub fn embedded_images_in(
     // all, so the refusal below can tell "over the cap" from "at it"
     // without the scan having built the whole list first.
     let budget = Budget::new(cap + 1);
-    let scan = |leaf: &PeResource| scan_leaf(leaf, leaf_bytes(image, leaf), &budget);
+    let scan = |leaf: &PeResource| scan_leaf(leaf, image.image(), &budget);
     #[cfg(feature = "parallel")]
     let mut found: Vec<EmbeddedImage> = {
         use rayon::prelude::*;
@@ -1113,12 +1131,21 @@ impl Budget {
 /// The findings in one leaf, in offset order, stopping when `budget` is
 /// spent — the leaf is then a prefix, and the caller refuses the whole
 /// scan by name.
-fn scan_leaf(leaf: &PeResource, data: &[u8], budget: &Budget) -> Vec<EmbeddedImage> {
+fn scan_leaf(leaf: &PeResource, image: &SparseImage, budget: &Budget) -> Vec<EmbeddedImage> {
     let mut out = Vec::new();
+    let start = leaf.data_rva as usize;
+    let end = start + leaf.size as usize;
+    // The leaf's present bytes (task FUZZ-F1): no magic holds a zero byte, so
+    // none lies across the zero fill between two stretches, and a leaf's
+    // zero fill costs nothing to scan.
+    let stretches = image.stretches(start..end);
     'kinds: for kind in EmbeddedKind::ALL {
         let finder = memchr::memmem::Finder::new(kind.magic());
-        for at in finder.find_iter(data) {
-            if kind == EmbeddedKind::Pe && !pe_signature_follows(&data[at..]) {
+        let found = stretches
+            .iter()
+            .flat_map(|(rva, data)| finder.find_iter(data).map(move |at| rva + at - start));
+        for at in found {
+            if kind == EmbeddedKind::Pe && !pe_signature_follows(image, start + at, end) {
                 continue;
             }
             if !budget.take() {
@@ -1140,16 +1167,21 @@ fn scan_leaf(leaf: &PeResource, data: &[u8], budget: &Budget) -> Vec<EmbeddedIma
     out
 }
 
-/// Whether `candidate` (starting at an `MZ`) names an `e_lfanew` at `0x3c`
-/// whose four bytes, inside `candidate`, are `PE\0\0`.
-fn pe_signature_follows(candidate: &[u8]) -> bool {
-    let Some(field) = candidate.get(0x3c..0x40) else {
+/// Whether the candidate at `at` (an `MZ`), which runs to `end`, names an
+/// `e_lfanew` at `0x3c` whose four bytes, inside the candidate, are
+/// `PE\0\0`.
+fn pe_signature_follows(image: &SparseImage, at: usize, end: usize) -> bool {
+    if at.saturating_add(0x40) > end {
+        return false;
+    }
+    let Some(e_lfanew) = image.read_u32(at + 0x3c) else {
         return false;
     };
-    let e_lfanew = u32::from_le_bytes([field[0], field[1], field[2], field[3]]) as usize;
-    candidate
-        .get(e_lfanew..e_lfanew.saturating_add(4))
-        .is_some_and(|signature| signature == b"PE\0\0")
+    let signature = at.saturating_add(e_lfanew as usize);
+    signature.saturating_add(4) <= end
+        && image
+            .read_array::<4>(signature)
+            .is_some_and(|found| &found == b"PE\0\0")
 }
 
 #[cfg(test)]

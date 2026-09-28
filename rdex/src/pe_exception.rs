@@ -273,7 +273,51 @@ pub fn read_pe_exception_directory_typed(
         });
     }
 
-    decode_table(&bytes[directory_rva as usize..end as usize], directory_rva)
+    let range = directory_rva as usize..end as usize;
+    match bytes.slice(range.clone()) {
+        // A table in one run of the image's bytes — every real image's.
+        Some(table) => decode_table(table, directory_rva),
+        // A table that reaches into zero fill (task FUZZ-F1): decoded an
+        // entry at a time and refused at the first entry out of order, so
+        // what it holds is bounded by the bytes present — two entries in
+        // zero fill are never in order — and not by the size declared.
+        _ => decode_table_in_pieces(bytes, range, directory_rva),
+    }
+}
+
+/// [`decode_table`] over `range` of a sparse image, read a page of entries
+/// at a time: the same answer, the same refusal, and nothing held but the
+/// entries decoded before it.
+fn decode_table_in_pieces(
+    bytes: &crate::pe_image::SparseImage,
+    range: std::ops::Range<usize>,
+    directory_rva: u32,
+) -> std::result::Result<Vec<PeRuntimeFunction>, PeExceptionError> {
+    const PAGE: usize = RUNTIME_FUNCTION_SIZE * 340;
+    let mut page = [0u8; PAGE];
+    let mut table: Vec<PeRuntimeFunction> = Vec::new();
+    let whole = (range.end - range.start) / RUNTIME_FUNCTION_SIZE * RUNTIME_FUNCTION_SIZE;
+    let mut at = range.start;
+    while at < range.start + whole {
+        let len = PAGE.min(range.start + whole - at);
+        bytes.read(at, &mut page[..len]);
+        for entry in page[..len].as_chunks::<RUNTIME_FUNCTION_SIZE>().0 {
+            let entry = PeRuntimeFunction::from_bytes(entry);
+            if let Some(previous) = table.last()
+                && entry.begin <= previous.begin
+            {
+                return Err(PeExceptionError::NotSorted {
+                    rva: directory_rva,
+                    first_unsorted: table.len(),
+                    begin: entry.begin,
+                    previous_begin: previous.begin,
+                });
+            }
+            table.push(entry);
+        }
+        at += len;
+    }
+    Ok(table)
 }
 
 /// The `IMAGE_DIRECTORY_ENTRY_EXCEPTION` slot of a module **mapped in guest

@@ -652,7 +652,7 @@ mod oracle {
             full_memory
                 .read(module.base_address + start as u64, &mut in_dump)
                 .expect("the full dump holds ntdll's .text");
-            let on_disk = &image.image()[start..start + length];
+            let on_disk = &image.image().get(start..start + length).unwrap()[..];
             let differing = on_disk.iter().zip(&in_dump).filter(|(a, b)| a != b).count();
             assert_eq!(
                 differing, 0,

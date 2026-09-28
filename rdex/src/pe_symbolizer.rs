@@ -576,14 +576,10 @@ impl PeSymbolizer {
             let width = if image.is_64_bit() { 8 } else { 4 };
             for import in imports {
                 let at = import.iat_rva as usize;
-                let Some(bytes) = at
-                    .checked_add(width)
-                    .and_then(|end| image.image().get(at..end))
-                else {
-                    continue;
-                };
                 let mut word = [0u8; 8];
-                word[..width].copy_from_slice(bytes);
+                if !image.image().read(at, &mut word[..width]) {
+                    continue;
+                }
                 let value = u64::from_le_bytes(word);
                 if value == 0 {
                     continue;

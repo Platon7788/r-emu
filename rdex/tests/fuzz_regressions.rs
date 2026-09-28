@@ -186,7 +186,7 @@ fn bless_the_pointer_tables_fuzz_seeds() {
     eprintln!("{total} bytes of seeds");
 }
 
-/// The `pe_image` target (task FUZZ-F1): each finding and seed through
+/// The image doors (task FUZZ-F1): each finding and seed through
 /// `fuzz_oracles::image::check`, whose bound follows the bytes the loader
 /// copies. The findings are files of 1.5 KB that declare a `SizeOfImage` of
 /// 1 GiB: before FUZZ-F1 the load held 1 GiB and type recovery from memory
@@ -214,7 +214,7 @@ fn every_pe_image_finding_and_seed_holds_to_its_oracle() {
     eprintln!("pe_image: {regressions} regression(s) and {seeds} seed(s) replayed");
 }
 
-/// The seeds of the `pe_image` fuzz target and the two findings of task
+/// The `pe_image` seeds and the two findings of task
 /// FUZZ-F1, written from the fixture builder
 /// (`fuzz_oracles::image::seeds`). Run by hand after a change to either:
 /// `cargo test -p rdex --test fuzz_regressions bless_the_pe_image_inputs -- --ignored --nocapture`.

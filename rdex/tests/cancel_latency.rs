@@ -173,7 +173,10 @@ fn digest(value: &impl fmt::Debug) -> u64 {
 /// `Debug` would print a third of a gigabyte byte by byte).
 fn image_digest(image: &PeImage) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    image.image().hash(&mut hasher);
+    for (rva, bytes) in image.image().extents() {
+        (rva, bytes).hash(&mut hasher);
+    }
+    image.image().len().hash(&mut hasher);
     digest(&(image.base(), image.sections(), image.diagnostics())).hash(&mut hasher);
     hasher.finish()
 }

@@ -488,8 +488,10 @@ mod oracle {
                 host_size, ours.size,
                 "`{name}`: SizeofResource disagrees with the entry's size"
             );
-            let file_data =
-                &image.image()[ours.data_rva as usize..(ours.data_rva + ours.size) as usize];
+            let file_data = &image
+                .image()
+                .get(ours.data_rva as usize..(ours.data_rva + ours.size) as usize)
+                .unwrap()[..];
             assert_eq!(
                 host_data, file_data,
                 "`{name}`: the bytes LockResource hands out are not the file's bytes at data_rva"
@@ -976,7 +978,10 @@ mod oracle {
             let host_data = host_bytes(host_locked, host_size as usize);
             assert_eq!(
                 host_data,
-                &image.image()[ours.data_rva as usize..(ours.data_rva + ours.size) as usize],
+                &image
+                    .image()
+                    .get(ours.data_rva as usize..(ours.data_rva + ours.size) as usize)
+                    .unwrap()[..],
                 "`{name}` (SysWOW64): the host's bytes are not the file's at data_rva"
             );
 

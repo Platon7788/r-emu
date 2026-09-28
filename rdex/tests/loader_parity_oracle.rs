@@ -1353,7 +1353,11 @@ mod oracle {
                     for (rva, len) in &fixture.probes {
                         let host = module.bytes_at(index);
                         index += 1;
-                        let ours = image.image()[*rva as usize..(*rva + *len) as usize].to_vec();
+                        let ours = image
+                            .image()
+                            .get(*rva as usize..(*rva + *len) as usize)
+                            .unwrap()[..]
+                            .to_vec();
                         measured.probes.push((*rva, host, ours));
                     }
                 }
@@ -1792,7 +1796,7 @@ mod oracle {
                             for (index, (rva, len)) in fixture.probes.iter().enumerate() {
                                 let host = module.bytes_at(index);
                                 let mine =
-                                    image.image()[*rva as usize..(*rva + *len) as usize].to_vec();
+                                    image.image().get(*rva as usize..(*rva + *len) as usize).unwrap()[..].to_vec();
                                 eprintln!(
                                     "   bytes at {rva:#x}+{len:#x}: host {} ours {}",
                                     host.as_ref()

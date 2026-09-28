@@ -948,10 +948,14 @@ fn thunk_slot(image: &PeImage, rva: u32) -> Option<u32> {
     let bytes = image.image();
     let start = rva as usize;
     let mut at = start;
-    if image.is_64_bit() && bytes.get(at).is_some_and(|b| (0x48..=0x4f).contains(b)) {
+    if image.is_64_bit()
+        && bytes
+            .read_array::<1>(at)
+            .is_some_and(|[b]| (0x48..=0x4f).contains(&b))
+    {
         at += 1;
     }
-    let op = bytes.get(at..at.checked_add(6)?)?;
+    let op = bytes.read_array::<6>(at)?;
     if op[0] != 0xFF || op[1] != 0x25 {
         return None;
     }
@@ -3163,11 +3167,7 @@ fn load_config_pointer_slots(image: &PeImage) -> Vec<u32> {
     }
     let bytes = image.image();
     let at = rva as usize;
-    let Some(size) = bytes
-        .get(at..at.saturating_add(4))
-        .and_then(|b| <[u8; 4]>::try_from(b).ok())
-        .map(u32::from_le_bytes)
-    else {
+    let Some(size) = bytes.read_u32(at) else {
         return Vec::new();
     };
     // The structure's own `Size` bounds it — the data directory's size is
@@ -3178,8 +3178,7 @@ fn load_config_pointer_slots(image: &PeImage) -> Vec<u32> {
         .iter()
         .filter(|&&field| field + 8 <= limit)
         .filter_map(|&field| {
-            let word = bytes.get(at.checked_add(field)?..at.checked_add(field + 8)?)?;
-            let va = u64::from_le_bytes(word.try_into().ok()?);
+            let va = bytes.read_u64(at.checked_add(field)?)?;
             rva_of(image, va)
         })
         .collect()

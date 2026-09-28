@@ -281,12 +281,16 @@ fn a_size_that_runs_past_the_image_is_refused_naming_both_numbers() {
 
 fn cookie_bytes(process: &PeProcess, width: usize) -> Vec<u8> {
     let at = COOKIE_RVA as usize;
-    process.image().image()[at..at + width].to_vec()
+    process.image().image().get(at..at + width).unwrap()[..].to_vec()
 }
 
 fn sentinel_in(process: &PeProcess) -> u64 {
     let at = COOKIE_RVA as usize + 8;
-    u64::from_le_bytes(process.image().image()[at..at + 8].try_into().unwrap())
+    u64::from_le_bytes(
+        process.image().image().get(at..at + 8).unwrap()[..]
+            .try_into()
+            .unwrap(),
+    )
 }
 
 #[test]

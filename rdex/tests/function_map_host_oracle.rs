@@ -777,7 +777,9 @@ mod oracle {
             let from = if entry.unwind_info & 1 != 0 {
                 let target = entry.unwind_info & !1;
                 let at = target as usize;
-                let bytes: [u8; 12] = image.image()[at..at + 12].try_into().unwrap();
+                let bytes: [u8; 12] = image.image().get(at..at + 12).unwrap()[..]
+                    .try_into()
+                    .unwrap();
                 let named = PeRuntimeFunction::from_bytes(&bytes);
                 table
                     .binary_search_by_key(&named.begin, |e| e.begin)
@@ -853,7 +855,7 @@ mod oracle {
         let Ok((blocks, _)) = rdex::relocation_blocks(image) else {
             return out;
         };
-        let bytes = image.image();
+        let bytes = image.image().to_flat();
         // A site in a read-only data section, outside the slots the loader
         // writes (the IAT directory, the delay-load IATs, the Load Config's
         // function-pointer slots) — read here independently of the map.
@@ -913,7 +915,7 @@ mod oracle {
         if !image.is_64_bit() {
             return Vec::new();
         }
-        let bytes = image.image();
+        let bytes = image.image().to_flat();
         let at = rva as usize;
         let Some(size) = bytes.get(at..at + 4) else {
             return Vec::new();
@@ -946,7 +948,7 @@ mod oracle {
         let Ok((blocks, _)) = rdex::relocation_blocks(image) else {
             return out;
         };
-        let bytes = image.image();
+        let bytes = image.image().to_flat();
         let in_a_section = |rva: u32| {
             image
                 .sections()
@@ -1614,7 +1616,7 @@ mod oracle {
     /// `jmp [rip+disp32]` (x64, an optional REX prefix) or `jmp [abs32]`
     /// (x86) at `start`: the slot's RVA — decoded here, not by the map.
     fn thunk_slot_here(image: &PeImage, start: u32) -> Option<u32> {
-        let bytes = image.image();
+        let bytes = image.image().to_flat();
         let mut at = start as usize;
         if image.is_64_bit() && bytes.get(at).is_some_and(|b| (0x48..=0x4f).contains(b)) {
             at += 1;
@@ -1653,7 +1655,7 @@ mod oracle {
     /// x64's, so it resolves to nothing. What stands in for it is
     /// [`EH_THUNK_HANDLERS_CAP`]: one handler per image.
     pub(super) fn eh_handler_thunk_target(image: &PeImage, rva: u32) -> Option<u32> {
-        let bytes = image.image();
+        let bytes = image.image().to_flat();
         let at = rva as usize;
         let word = |va: u32| {
             let rva = u64::from(va).checked_sub(image.base())?;
@@ -3425,7 +3427,11 @@ fn a_non_aslr_dll_relocated_by_the_loader_is_read_as_the_process_holds_it() {
     let memory = host::copy_pages(actual, u64::from(SIZE_OF_IMAGE), actual);
     let image = rdex::PeImage::from_mapped_memory(&memory, actual).unwrap();
     let at = DATA_RVA as usize;
-    let read = u64::from_le_bytes(image.image()[at..at + 8].try_into().unwrap());
+    let read = u64::from_le_bytes(
+        image.image().get(at..at + 8).unwrap()[..]
+            .try_into()
+            .unwrap(),
+    );
     // SAFETY: the handle came from LoadLibraryExW.
     unsafe { host::FreeLibrary(module) };
     let _ = std::fs::remove_file(&path);

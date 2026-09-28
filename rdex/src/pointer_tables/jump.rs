@@ -488,7 +488,7 @@ impl Unit {
             let Some(bytes) = module.bytes_at(va, len as usize) else {
                 continue;
             };
-            codes.push(Code::decode(bytes, va, module.is_64, stride));
+            codes.push(Code::decode(&bytes, va, module.is_64, stride));
         }
         Unit {
             codes,
@@ -1284,7 +1284,7 @@ fn stub_register(module: &Module<'_>, target: u64) -> Option<(Register, u64)> {
         .bytes_at(target, 3)
         .or_else(|| module.bytes_at(target, 2))?;
     let bitness = if module.is_64 { 64 } else { 32 };
-    let mut decoder = Decoder::with_ip(bitness, bytes, target, DecoderOptions::NONE);
+    let mut decoder = Decoder::with_ip(bitness, &bytes, target, DecoderOptions::NONE);
     let stub = decoder.decode();
     (stub.flow_control() == FlowControl::IndirectBranch && stub.op0_kind() == OpKind::Register)
         .then(|| (stub.op0_register(), target))

@@ -825,7 +825,7 @@ mod placement {
     /// Reading an export table is not the thing under test; it is how the test
     /// finds what to run.
     fn exports(image: &PeImage) -> HashMap<String, u32> {
-        let bytes = image.image();
+        let bytes = image.image().to_flat();
         let read32 = |rva: u32| -> u32 {
             let at = rva as usize;
             u32::from_le_bytes(bytes[at..at + 4].try_into().expect("inside the image"))
@@ -937,7 +937,7 @@ mod placement {
 
         let image = PeImage::load_at(&file, base)
             .map_err(|error| format!("mapping the fixture at {base:#x}: {error}"))?;
-        let mapped = image.image();
+        let mapped = image.image().to_flat();
         // SAFETY: `mapped` is exactly `size_of_image()` bytes and the
         // reservation above is that long, committed and writable.
         unsafe {

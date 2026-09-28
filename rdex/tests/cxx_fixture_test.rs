@@ -142,10 +142,10 @@ fn hierarchy_builds_for_x64_and_loads() {
     );
     // Every type descriptor the class list names is in the image: the RTTI
     // reader's ground truth is true before that reader exists.
-    let bytes = image.image();
+    let bytes = image.image().to_flat();
     for (descriptor, _) in cxx_fixture::HIERARCHY_TYPE_DESCRIPTORS {
         assert!(
-            memchr::memmem::find(bytes, descriptor.as_bytes()).is_some(),
+            memchr::memmem::find(&bytes, descriptor.as_bytes()).is_some(),
             "hierarchy.dll carries no `{descriptor}` type descriptor; the class list in cxx_fixture/mod.rs and the source disagree"
         );
     }

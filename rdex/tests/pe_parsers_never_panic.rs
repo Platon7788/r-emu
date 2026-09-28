@@ -304,10 +304,10 @@ fn exercise(file: &[u8]) -> String {
         Ok(image) => {
             outcome.push_str("load:ok ");
             // The relocation walk on the mapped image.
-            match relocation_blocks_of(&image) {
+            match rdex::relocation_blocks(&image) {
                 Ok((blocks, _)) => {
                     outcome.push_str(&format!("blocks:{} ", blocks.len()));
-                    let mut copy = image.image().to_vec();
+                    let mut copy = image.image().to_flat();
                     let _ = apply_relocations(&mut copy, &blocks, 0x10_0000, image.is_64_bit());
                 }
                 Err(_) => outcome.push_str("blocks:err "),
@@ -331,7 +331,7 @@ fn exercise(file: &[u8]) -> String {
                     )
                     .is_ok()
             {
-                let _ = memory.write_code(image.base(), image.image());
+                let _ = memory.write_code(image.base(), &image.image().to_flat());
                 let _ = read_pe_exports_from_memory_with_notes(&memory, image.base());
                 // Task R2: the import and delay-load cores over guest memory.
                 if let Err(error) =

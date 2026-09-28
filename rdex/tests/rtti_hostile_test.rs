@@ -596,7 +596,7 @@ fn a_slot_pointing_into_another_module_is_foreign_in_a_dump_and_not_code_in_a_fi
     // slot, and it is `Foreign`.
     let memory = TwoModules {
         image_base: image.base(),
-        image: image.image().to_vec(),
+        image: image.image().to_flat(),
         other_base,
         other: vec![0xC3; 0x1000],
     };
@@ -654,7 +654,7 @@ fn a_run_that_ends_at_a_foreign_pointer_says_foreign_not_not_code() {
     let image = PeImage::load(&file).expect("loads");
     let memory = TwoModules {
         image_base: image.base(),
-        image: image.image().to_vec(),
+        image: image.image().to_flat(),
         other_base,
         other: vec![0xC3; 0x1000],
     };

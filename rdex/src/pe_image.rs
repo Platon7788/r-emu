@@ -9,13 +9,21 @@
 //!
 //! # What it produces
 //!
-//! One flat buffer of `SizeOfImage` bytes holding the image exactly as it would
-//! appear in a process, plus the section table reduced to `(rva, size,
-//! permission)`. [`PeImage::map_into`] then hands that to any
+//! The image exactly as it would appear in a process — `SizeOfImage` bytes of
+//! address space, held as a [`SparseImage`] that stores only the bytes present
+//! (the headers, each section's raw data, what a relocation wrote into zero
+//! fill) and reads everything else as zero — plus the section table reduced
+//! to `(rva, size, permission)`. [`PeImage::map_into`] then hands that to any
 //! [`MemoryTrait`], one mapping per section with that section's rights.
 //!
-//! Building the flat buffer first, and relocating *in it*, is deliberate. It
-//! makes "the same image at two different bases" a `Vec` comparison, which is
+//! Until task FUZZ-F1 the image was one flat buffer of `SizeOfImage` bytes: a
+//! number the file declares, up to [`MAX_IMAGE_SIZE`], so a file of 1.5 KB
+//! cost 1 GiB of commit charge (`benches/image_memory.recorded`). What an
+//! image costs now follows the bytes the loader copies.
+//!
+//! Building the image first, and relocating *in it*, is deliberate. It
+//! makes "the same image at two different bases" an image comparison
+//! (`SparseImage`'s `==` is over the address space), which is
 //! how `tests/pe_image_test.rs` checks that a rebase moves every relocated site
 //! by exactly the delta and touches nothing else — a check that needs no
 //! oracle, no host and no emulator.
@@ -84,11 +92,13 @@
 //! behave identically.
 
 use core::fmt;
+use std::ops::Range;
 
 use anyhow::{Context, Result, anyhow, bail};
 use minidump::format::MemoryProtection;
 use object::LittleEndian as LE;
 use object::pe;
+use object::read::ReadRef;
 use object::read::pe::{ImageNtHeaders, ImageOptionalHeader};
 use remu64::memory::{MemoryRegionMut, MemoryRegionRef, MemoryTrait};
 use remu64::{AccessKind, EmulatorError, Permission};
@@ -98,6 +108,7 @@ use crate::diagnostics::{self, Diagnostics, Refusal, Severity};
 use crate::minidump_memory::protection_to_permission;
 use crate::pe_load_note::LoadNote;
 use crate::pe_relocations;
+pub use crate::sparse_image::SparseImage;
 
 /// `IMAGE_FILE_MACHINE_AMD64`.
 pub const MACHINE_AMD64: u16 = 0x8664;
@@ -792,7 +803,8 @@ pub enum ImageSource {
     Mapped,
 }
 
-/// A PE file mapped into a flat image, at a chosen base.
+/// A PE file mapped as the loader maps it, at a chosen base: its address
+/// space held as a [`SparseImage`] of the bytes present.
 #[derive(Clone, Debug)]
 pub struct PeImage {
     base: u64,
@@ -811,7 +823,8 @@ pub struct PeImage {
     /// Where `OptionalHeader.ImageBase` sits in the mapped image, and how wide
     /// it is. See [`PeImage::rewrite_mapped_image_base`].
     image_base_field: (usize, usize),
-    image: Vec<u8>,
+    /// The mapped image, only its present bytes stored (task FUZZ-F1).
+    image: SparseImage,
     sections: Vec<MappedSection>,
     directories: Vec<(u32, u32)>,
     relocations: Vec<RelocationSite>,
@@ -848,6 +861,131 @@ pub const CODE_PAGE: u64 = 0x1000;
 /// cancellable load's checkpoint (task R8): a megabyte, about 0.2 ms into
 /// fresh pages on the host `msedge.dll` was measured on.
 const COPY_CHUNK: usize = 1 << 20;
+
+/// The longest run of pages [`PeImage::from_mapped_memory`] grows before it
+/// starts another (task FUZZ-F1): a run grows by reallocation, and 8 MiB is
+/// the most one reallocation copies between two asks of a cancellable
+/// read's checkpoint — about 1.5 ms on the host `msedge.dll` was measured
+/// on. The loader joins touching runs again when it copies a section.
+const PAGE_RUN: usize = 8 << 20;
+
+/// What the loader reads a file from (task FUZZ-F1): a file's bytes
+/// (`&[u8]`), or the pages [`PeImage::from_mapped_memory`] read out of guest
+/// memory ([`PageFile`]), which hold only the pages that hold something.
+/// `object` parses the headers through [`ReadRef`]; the section copy reads
+/// [`file_runs`](Self::file_runs), so a stretch of absent pages is never
+/// copied as zeros.
+trait LoadSource<'a>: ReadRef<'a> {
+    /// The file's length in bytes.
+    fn file_len(self) -> usize;
+    /// The bytes of `range` the file holds, as `(offset, bytes)` in order;
+    /// every other byte of it is zero.
+    fn file_runs(self, range: Range<usize>) -> Vec<(usize, &'a [u8])>;
+}
+
+impl<'a> LoadSource<'a> for &'a [u8] {
+    fn file_len(self) -> usize {
+        self.len()
+    }
+    fn file_runs(self, range: Range<usize>) -> Vec<(usize, &'a [u8])> {
+        let end = range.end.min(self.len());
+        let start = range.start.min(end);
+        if start < end {
+            vec![(start, &self[start..end])]
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+/// The pages of a module read out of guest memory, as the file the loader
+/// maps (every section's raw data at its own RVA). `object` borrows the
+/// headers from it: a read inside one run of pages, or wholly inside zero
+/// fill, is answered; one that straddles a run's edge is refused as a file
+/// too short would be. [`PeImage::from_pages`] keeps the span `object`
+/// parses in one run.
+#[derive(Clone, Copy)]
+struct PageFile<'a>(&'a SparseImage);
+
+impl<'a> ReadRef<'a> for PageFile<'a> {
+    fn len(self) -> std::result::Result<u64, ()> {
+        Ok(self.0.len() as u64)
+    }
+
+    fn read_bytes_at(self, offset: u64, size: u64) -> std::result::Result<&'a [u8], ()> {
+        if size == 0 {
+            return Ok(&[]);
+        }
+        let offset = usize::try_from(offset).map_err(|_| ())?;
+        let size = usize::try_from(size).map_err(|_| ())?;
+        let chunk = self.0.chunk_at(offset).ok_or(())?;
+        chunk.get(..size).ok_or(())
+    }
+
+    fn read_bytes_at_until(
+        self,
+        range: Range<u64>,
+        delimiter: u8,
+    ) -> std::result::Result<&'a [u8], ()> {
+        let start = usize::try_from(range.start).map_err(|_| ())?;
+        let end = usize::try_from(range.end).map_err(|_| ())?;
+        if start > end || end > self.0.len() {
+            return Err(());
+        }
+        let chunk = self.0.chunk_at(start).ok_or(())?;
+        let window = &chunk[..chunk.len().min(end - start)];
+        let at = memchr::memchr(delimiter, window).ok_or(())?;
+        Ok(&window[..at])
+    }
+}
+
+impl<'a> LoadSource<'a> for PageFile<'a> {
+    fn file_len(self) -> usize {
+        self.0.len()
+    }
+    fn file_runs(self, range: Range<usize>) -> Vec<(usize, &'a [u8])> {
+        self.0.runs(range).collect()
+    }
+}
+
+/// Copy the bytes `file` holds of `range` into `pieces`, `range.start`
+/// placed at `rva`: one piece per stretch of touching runs, each allocated at
+/// its exact size — the bytes the file holds there — and filled a
+/// [`COPY_CHUNK`] at a time, asking `checkpoint` before each. Once
+/// cancelled the copy stops; what it copied is pushed, and the caller's
+/// answer is not the file's.
+fn copy_runs<'a, S: LoadSource<'a>>(
+    file: S,
+    range: Range<usize>,
+    rva: u32,
+    checkpoint: &Checkpoint<'_>,
+    pieces: &mut Vec<(u32, Vec<u8>)>,
+) {
+    let runs = file.file_runs(range.clone());
+    let mut index = 0;
+    while index < runs.len() {
+        let first = index;
+        let start = runs[index].0;
+        let mut end = start + runs[index].1.len();
+        index += 1;
+        while index < runs.len() && runs[index].0 == end {
+            end += runs[index].1.len();
+            index += 1;
+        }
+        let at = rva + (start - range.start) as u32;
+        let mut piece = Vec::with_capacity(end - start);
+        for (_, run) in &runs[first..index] {
+            for chunk in run.chunks(COPY_CHUNK) {
+                if checkpoint.poll() {
+                    pieces.push((at, piece));
+                    return;
+                }
+                piece.extend_from_slice(chunk);
+            }
+        }
+        pieces.push((at, piece));
+    }
+}
 
 impl PeImage {
     /// Map `file` at the base the image asks for.
@@ -994,9 +1132,24 @@ impl PeImage {
         let headers = mapped_headers(memory, base)?;
         // `mapped_headers` holds SizeOfImage to MAX_IMAGE_SIZE.
         let size = headers.size_of_image as usize;
-        let mut file = vec![0u8; size];
+        let optional = headers.optional_header_rva as usize;
+        // The pages the memory holds, and only those that hold something
+        // (task FUZZ-F1): a page of zeros is the zero fill it reads as, so
+        // what this costs is the module's non-zero pages, whatever its
+        // header declares. The one exception is the header span `object`
+        // parses — the NT headers through the last section header — whose
+        // zero pages are kept so that the span stays one run the parser can
+        // borrow: at most `SizeOfOptionalHeader` (a u16) and 65,535 section
+        // headers of 40 bytes, 2.6 MB, whatever the file says.
+        let parsed_span = optional.saturating_sub(24)
+            ..optional
+                .saturating_add(0xFFFF)
+                .saturating_add(40 * usize::from(headers.section_count))
+                .min(size);
+        let mut pages: Vec<(u32, Vec<u8>)> = Vec::new();
         let mut absent: Vec<(u32, u32)> = Vec::new();
         let page = CODE_PAGE as usize;
+        let mut buffer = [0u8; CODE_PAGE as usize];
         let mut offset = 0usize;
         // A page read out of guest memory: about 2 µs from a dump's mapping
         // (task R8), so the checkpoint is asked every `PER_READ` pages.
@@ -1004,7 +1157,7 @@ impl PeImage {
         while offset < size {
             if stride.tick() {
                 // Freeing a third of a gigabyte of pages is 11 ms (task R8).
-                checkpoint.bury(file);
+                checkpoint.bury(pages);
                 bail!(cancel::Cancelled);
             }
             let len = page.min(size - offset);
@@ -1013,53 +1166,58 @@ impl PeImage {
                     "the module mapped at {base:#x} runs past the end of the address space at offset {offset:#x}"
                 )
             })?;
-            let chunk = &mut file[offset..offset + len];
+            let chunk = &mut buffer[..len];
+            // Both fit in u32: `size` is at most MAX_IMAGE_SIZE.
+            let rva = offset as u32;
             if memory.read(address, chunk).is_err() {
-                chunk.fill(0);
-                // Both fit in u32: `size` is at most MAX_IMAGE_SIZE.
-                let (rva, len) = (offset as u32, len as u32);
                 match absent.last_mut() {
-                    Some((start, length)) if *start + *length == rva => *length += len,
-                    _ => absent.push((rva, len)),
+                    Some((start, length)) if *start + *length == rva => *length += len as u32,
+                    _ => absent.push((rva, len as u32)),
+                }
+            } else {
+                let parsed = offset < parsed_span.end && offset + len > parsed_span.start;
+                if parsed || chunk.iter().any(|&b| b != 0) {
+                    // A run grows to `PAGE_RUN` and then a new one starts,
+                    // so no reallocation copies more than that between two
+                    // asks of the checkpoint — except over the parsed span,
+                    // which stays one run.
+                    match pages.last_mut() {
+                        Some((start, bytes))
+                            if *start as usize + bytes.len() == offset
+                                && (bytes.len() < PAGE_RUN || parsed) =>
+                        {
+                            bytes.extend_from_slice(chunk);
+                        }
+                        _ => pages.push((rva, chunk.to_vec())),
+                    }
                 }
             }
             offset += len;
         }
+        let mut file = SparseImage::from_pieces(size, pages);
 
         // Every section's raw data is its own mapped range.
-        let optional = headers.optional_header_rva as usize;
-        let read16 = |bytes: &[u8], at: usize| {
-            bytes
-                .get(at..at.checked_add(2)?)
-                .map(|b| u16::from_le_bytes([b[0], b[1]]))
-        };
-        let read32 = |bytes: &[u8], at: usize| {
-            bytes
-                .get(at..at.checked_add(4)?)
-                .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-        };
         let size_of_optional = optional
             .checked_sub(4)
-            .and_then(|at| read16(&file, at))
+            .and_then(|at| file.read_u16(at))
             .ok_or_else(|| {
                 anyhow!("the module mapped at {base:#x} has no SizeOfOptionalHeader field")
             })?;
-        let section_alignment = read32(&file, optional + 32).ok_or_else(|| {
+        let section_alignment = file.read_u32(optional + 32).ok_or_else(|| {
             anyhow!("the module mapped at {base:#x} has no SectionAlignment field")
         })?;
         let table = optional + usize::from(size_of_optional);
         for index in 0..usize::from(headers.section_count) {
             let at = table + 40 * index;
-            if file.get(at..at + 40).is_none() {
+            if at + 40 > size {
                 // A section table that does not fit: the loader names it.
                 break;
             }
             let (Some(virtual_size), Some(rva), Some(raw_size)) = (
-                read32(&file, at + 8),
-                read32(&file, at + 12),
-                read32(&file, at + 16),
+                file.read_u32(at + 8),
+                file.read_u32(at + 12),
+                file.read_u32(at + 16),
             ) else {
-                // A section table that does not fit: the loader names it.
                 break;
             };
             let declared = if virtual_size == 0 {
@@ -1072,34 +1230,33 @@ impl PeImage {
                 .unwrap_or(u32::MAX)
                 .min(headers.size_of_image.saturating_sub(rva));
             let pointer = if mapped == 0 { 0 } else { rva };
-            file[at + 16..at + 20].copy_from_slice(&mapped.to_le_bytes());
-            file[at + 20..at + 24].copy_from_slice(&pointer.to_le_bytes());
+            file.write(at + 16, &mapped.to_le_bytes());
+            file.write(at + 20, &pointer.to_le_bytes());
         }
 
         // The base the bytes are relocated for, written into the header the
         // loader reads: `base` itself (in place, nothing to walk), or the
         // caller's statement for a moved copy.
         let bytes_are_for = relocated_for.unwrap_or(base);
+        let no_image_base = || anyhow!("the module mapped at {base:#x} has no ImageBase field");
         if headers.is_64_bit {
-            let at = optional + 24;
-            file.get_mut(at..at + 8)
-                .ok_or_else(|| anyhow!("the module mapped at {base:#x} has no ImageBase field"))?
-                .copy_from_slice(&bytes_are_for.to_le_bytes());
+            if !file.write(optional + 24, &bytes_are_for.to_le_bytes()) {
+                return Err(no_image_base());
+            }
         } else {
             let narrow = u32::try_from(bytes_are_for).map_err(|_| {
                 anyhow!(
                     "the PE32 module mapped at {base:#x} cannot have been relocated for {bytes_are_for:#x}, which does not fit its 32-bit ImageBase"
                 )
             })?;
-            let at = optional + 28;
-            file.get_mut(at..at + 4)
-                .ok_or_else(|| anyhow!("the module mapped at {base:#x} has no ImageBase field"))?
-                .copy_from_slice(&narrow.to_le_bytes());
+            if !file.write(optional + 28, &narrow.to_le_bytes()) {
+                return Err(no_image_base());
+            }
         }
         let options = LoadOptions::lenient()
             .base(base)
             .relocate(bytes_are_for != base);
-        let loaded = Self::load_under(&file, options, checkpoint);
+        let loaded = Self::load_source(PageFile(&file), options, checkpoint);
         if checkpoint.was_cancelled() {
             checkpoint.bury(file);
             if let Ok(loaded) = loaded {
@@ -1151,16 +1308,27 @@ impl PeImage {
         options: LoadOptions,
         checkpoint: &Checkpoint<'_>,
     ) -> std::result::Result<(Self, Diagnostics), PeLoadError> {
+        Self::load_source(file, options, checkpoint)
+    }
+
+    /// [`load_under`](Self::load_under) over any [`LoadSource`]: a file's
+    /// bytes, or the pages [`from_mapped_memory`](Self::from_mapped_memory)
+    /// read (task FUZZ-F1).
+    fn load_source<'a, S: LoadSource<'a>>(
+        file: S,
+        options: LoadOptions,
+        checkpoint: &Checkpoint<'_>,
+    ) -> std::result::Result<(Self, Diagnostics), PeLoadError> {
         let magic =
             object::read::pe::optional_header_magic(file).map_err(|error| PeLoadError::NotPe {
                 reason: format!("this file is not a PE image: {error}"),
             })?;
         let image = match magic {
             pe::IMAGE_NT_OPTIONAL_HDR32_MAGIC => {
-                Self::load_typed::<pe::ImageNtHeaders32>(file, options, checkpoint)?
+                Self::load_typed::<pe::ImageNtHeaders32, S>(file, options, checkpoint)?
             }
             pe::IMAGE_NT_OPTIONAL_HDR64_MAGIC => {
-                Self::load_typed::<pe::ImageNtHeaders64>(file, options, checkpoint)?
+                Self::load_typed::<pe::ImageNtHeaders64, S>(file, options, checkpoint)?
             }
             other => {
                 return Err(PeLoadError::NotPe {
@@ -1176,8 +1344,8 @@ impl PeImage {
         Ok((image, diagnostics))
     }
 
-    fn load_typed<Nt: ImageNtHeaders>(
-        file: &[u8],
+    fn load_typed<'a, Nt: ImageNtHeaders, S: LoadSource<'a>>(
+        file: S,
         options: LoadOptions,
         checkpoint: &Checkpoint<'_>,
     ) -> std::result::Result<Self, PeLoadError> {
@@ -1211,6 +1379,7 @@ impl PeImage {
                 reason: "LoadOptions::relocate is false, which maps the image where it asked to be",
             });
         }
+        let file_len = file.file_len();
         let size_of_image = u64::from(optional.size_of_image());
         let size_of_headers = optional.size_of_headers();
         let section_alignment = optional.section_alignment();
@@ -1229,11 +1398,11 @@ impl PeImage {
                 ),
             });
         }
-        if size_of_headers as usize > file.len() {
+        if size_of_headers as usize > file_len {
             return Err(PeLoadError::HeaderGeometry {
                 reason: format!(
                     "this image declares SizeOfHeaders = {size_of_headers:#x} but the file is only {:#x} bytes: it is truncated",
-                    file.len()
+                    file_len
                 ),
             });
         }
@@ -1259,8 +1428,20 @@ impl PeImage {
             });
         }
 
-        let mut image = vec![0u8; size_of_image as usize];
-        image[..size_of_headers as usize].copy_from_slice(&file[..size_of_headers as usize]);
+        // The image's present bytes, `(rva, bytes)`: the headers, then each
+        // section's raw data as it is copied. Everything else is zero fill
+        // and costs nothing (task FUZZ-F1: this was one buffer of
+        // SizeOfImage bytes, which a file of 1.5 KB may declare as 1 GiB).
+        // The pieces are disjoint once `check_no_overlap` below has passed,
+        // and the image is built from them only then.
+        let mut pieces: Vec<(u32, Vec<u8>)> = Vec::new();
+        copy_runs(
+            file,
+            0..size_of_headers as usize,
+            0,
+            checkpoint,
+            &mut pieces,
+        );
         let mut load_notes = Vec::new();
         let mut diagnostics = Diagnostics::new();
         let mut truncated: Vec<(u32, u32)> = Vec::new();
@@ -1373,14 +1554,14 @@ impl PeImage {
                     ),
             }
                 })?;
-                if stop > file.len() {
-                    let held = file.len().saturating_sub(start);
+                if stop > file_len {
+                    let held = file_len.saturating_sub(start);
                     let fault = PeLoadError::TruncatedFile {
                         section: named.clone(),
                         offset: raw_ptr,
                         declared: declared as u32,
                         missing: (declared - held) as u64,
-                        file_len: file.len() as u64,
+                        file_len: file_len as u64,
                     };
                     match options.truncated_file {
                         TruncatedFilePolicy::Refuse => return Err(fault),
@@ -1404,27 +1585,16 @@ impl PeImage {
                 // The sector's tail: what the file holds of it, zeros after
                 // — and, under `MapWhatIsThere`, what the file holds of the
                 // declared bytes too.
-                let stop = (start + sector_rounded as usize).min(file.len());
+                let stop = (start + sector_rounded as usize).min(file_len);
                 if stop > start {
-                    let at = rva as usize;
-                    // In megabytes, asking the checkpoint between them: one
-                    // megabyte is about 0.2 ms of copy into fresh pages.
-                    let mut from = start;
-                    while from < stop {
-                        if checkpoint.poll() {
-                            break;
-                        }
-                        let to = stop.min(from.saturating_add(COPY_CHUNK));
-                        image[at + (from - start)..at + (to - start)]
-                            .copy_from_slice(&file[from..to]);
-                        from = to;
-                    }
+                    copy_runs(file, start..stop, rva, checkpoint, &mut pieces);
                 }
             }
-            // Everything from `copy_len` to `mapped_size` stays as the buffer
-            // was allocated, which is zero. That is the `.bss` fill, and it is
-            // by construction rather than by a second pass, so it cannot be
-            // forgotten for one section and done for another.
+            // Everything from what was copied to `mapped_size` is zero fill,
+            // which the image does not store and reads as zero. That is the
+            // `.bss` fill, and it is by construction rather than by a second
+            // pass, so it cannot be forgotten for one section and done for
+            // another.
 
             sections.push(MappedSection {
                 name,
@@ -1438,6 +1608,7 @@ impl PeImage {
         }
 
         check_no_overlap(&sections, size_of_headers)?;
+        let image = SparseImage::from_pieces(size_of_image as usize, pieces);
 
         let mut loaded = PeImage {
             base,
@@ -1508,18 +1679,13 @@ impl PeImage {
             return;
         };
         let at = rva as usize;
-        let read_u32 = |offset: usize| -> Option<u32> {
-            let bytes = self.image.get(at.checked_add(offset)?..)?.get(..4)?;
-            Some(u32::from_le_bytes(bytes.try_into().ok()?))
-        };
-        let read_u16 = |offset: usize| -> Option<u16> {
-            let bytes = self.image.get(at.checked_add(offset)?..)?.get(..2)?;
-            Some(u16::from_le_bytes(bytes.try_into().ok()?))
-        };
+        let read_u32 =
+            |offset: usize| -> Option<u32> { self.image.read_u32(at.checked_add(offset)?) };
+        let read_u16 =
+            |offset: usize| -> Option<u16> { self.image.read_u16(at.checked_add(offset)?) };
         let read_ptr = |offset: usize| -> Option<u64> {
             if self.is_64_bit() {
-                let bytes = self.image.get(at.checked_add(offset)?..)?.get(..8)?;
-                Some(u64::from_le_bytes(bytes.try_into().ok()?))
+                self.image.read_u64(at.checked_add(offset)?)
             } else {
                 read_u32(offset).map(u64::from)
             }
@@ -1620,7 +1786,9 @@ impl PeImage {
             });
         }
         match width {
-            8 => self.image[at..at + 8].copy_from_slice(&self.base.to_le_bytes()),
+            8 => {
+                self.image.write(at, &self.base.to_le_bytes());
+            }
             _ => {
                 let narrowed = u32::try_from(self.base).map_err(|_| {
                     PeLoadError::HeaderGeometry {
@@ -1630,7 +1798,7 @@ impl PeImage {
                     ),
             }
                 })?;
-                self.image[at..at + 4].copy_from_slice(&narrowed.to_le_bytes());
+                self.image.write(at, &narrowed.to_le_bytes());
             }
         }
         Ok(())
@@ -1663,7 +1831,7 @@ impl PeImage {
             }
             let field = section_table_offset + index * 40 + 20;
             if field + 4 <= self.size_of_headers as usize {
-                self.image[field..field + 4].copy_from_slice(&0u32.to_le_bytes());
+                self.image.write(field, &0u32.to_le_bytes());
             }
         }
     }
@@ -1731,6 +1899,24 @@ impl PeImage {
         for note in notes {
             self.push_note(note);
         }
+        // A site in zero fill is written like any other — the loader writes
+        // it — and stored as the few bytes it is: every such site is made
+        // present in one pass before the walk writes any (task FUZZ-F1). The
+        // widest site is eight bytes; a site past the image is left to the
+        // walk, which refuses it by name.
+        let len = self.image.len();
+        let in_zero_fill: Vec<(usize, usize)> = blocks
+            .iter()
+            .flat_map(|block| {
+                block.entries.iter().filter_map(move |&(typ, offset)| {
+                    let width = RelocationKind::from_type(typ)?.width();
+                    let rva = block.page_rva.checked_add(u32::from(offset))? as usize;
+                    (width > 0).then_some((rva, rva + width))
+                })
+            })
+            .filter(|&(start, end)| end <= len && !self.image.holds(start..end))
+            .collect();
+        self.image.cover(in_zero_fill);
         let (sites, notes) =
             pe_relocations::apply_relocations_walk(&mut self.image, &blocks, delta).map_err(
                 |error| PeLoadError::MalformedRelocations {
@@ -1810,10 +1996,15 @@ impl PeImage {
         memory
             .map(address, size, permission)
             .with_context(|| format!("mapping {label} at {address:#x} for {size:#x} bytes"))?;
-        let end = (rva as usize + size).min(self.image.len());
-        memory
-            .write_code(address, &self.image[rva as usize..end])
-            .with_context(|| format!("writing {label} at {address:#x}"))?;
+        // Only what the image holds is written: the rest of the span is the
+        // zero fill a fresh mapping already is (task FUZZ-F1).
+        let start = rva as usize;
+        for (at, bytes) in self.image.runs(start..start + size) {
+            let address = self.base + at as u64;
+            memory
+                .write_code(address, bytes)
+                .with_context(|| format!("writing {label} at {address:#x}"))?;
+        }
         Ok(())
     }
 
@@ -1893,8 +2084,15 @@ impl PeImage {
         self.dll_characteristics
     }
 
-    /// The mapped image, RVA-indexed.
-    pub fn image(&self) -> &[u8] {
+    /// The mapped image, RVA-indexed: `SizeOfImage` bytes of address space
+    /// of which only the present bytes are stored — the headers, each
+    /// section's raw data, and what relocations wrote into zero fill; every
+    /// other byte reads as zero. See [`SparseImage`] for how to read it.
+    ///
+    /// Until task FUZZ-F1 this was one flat `&[u8]` of `SizeOfImage` bytes,
+    /// which a file of 1.5 KB could declare as 1 GiB.
+    /// [`SparseImage::to_flat`] is that buffer, at that cost.
+    pub fn image(&self) -> &SparseImage {
         &self.image
     }
 
@@ -1903,8 +2101,8 @@ impl PeImage {
     /// Crate-private, and used by exactly one caller: [`crate::PeProcess`]
     /// initialising the `/GS` security cookie, which is the one thing the
     /// Windows loader writes into an image at load that is neither a base
-    /// relocation nor the `ImageBase` rewrite above. It goes into the flat
-    /// buffer rather than into a memory the process hands out for the same
+    /// relocation nor the `ImageBase` rewrite above. It goes into the image
+    /// rather than into a memory the process hands out for the same
     /// reason relocations do — see the header of [`crate::pe_process`]: the
     /// buffer is the *base* of the copy-on-write memory an executor runs
     /// against, so a value written here survives `reset_for_reuse`, and a
@@ -1921,17 +2119,15 @@ impl PeImage {
                     self.image.len()
                 )
             })?;
-        let end = start
-            .checked_add(bytes.len())
-            .filter(|&end| end <= self.image.len());
-        let Some(end) = end else {
+        // Into the sparse image (task FUZZ-F1): in place, or — for a cookie
+        // in zero fill — as the few bytes it is.
+        if !self.image.write(start, bytes) {
             bail!(
                 "{} bytes at RVA {rva:#x} run past the mapped image ({:#x} bytes)",
                 bytes.len(),
                 self.image.len()
             );
-        };
-        self.image[start..end].copy_from_slice(bytes);
+        }
         Ok(())
     }
 
@@ -2196,17 +2392,13 @@ impl PeImage {
         let field = |index: usize| -> u64 {
             let start = at + index * pointer;
             match pointer {
-                8 => u64::from_le_bytes(self.image[start..start + 8].try_into().expect("8 bytes")),
-                _ => u64::from(u32::from_le_bytes(
-                    self.image[start..start + 4].try_into().expect("4 bytes"),
-                )),
+                8 => self.image.read_u64(start).expect("inside the image"),
+                _ => u64::from(self.image.read_u32(start).expect("inside the image")),
             }
         };
         let tail = at + pointer * 4;
-        let size_of_zero_fill =
-            u32::from_le_bytes(self.image[tail..tail + 4].try_into().expect("4 bytes"));
-        let characteristics =
-            u32::from_le_bytes(self.image[tail + 4..tail + 8].try_into().expect("4 bytes"));
+        let size_of_zero_fill = self.image.read_u32(tail).expect("inside the image");
+        let characteristics = self.image.read_u32(tail + 4).expect("inside the image");
 
         let callbacks_va = field(3);
         let callbacks = self.read_tls_callbacks(callbacks_va, pointer)?;
@@ -2253,10 +2445,8 @@ impl PeImage {
             };
             let start = rva as usize;
             let entry = match pointer {
-                8 => u64::from_le_bytes(self.image[start..start + 8].try_into().expect("8 bytes")),
-                _ => u64::from(u32::from_le_bytes(
-                    self.image[start..start + 4].try_into().expect("4 bytes"),
-                )),
+                8 => self.image.read_u64(start).expect("inside the image"),
+                _ => u64::from(self.image.read_u32(start).expect("inside the image")),
             };
             if entry == 0 {
                 return Ok(callbacks);
@@ -2372,9 +2562,17 @@ impl<'a> ImageMemory<'a> {
 
 impl MemoryTrait for ImageMemory<'_> {
     fn find_region(&self, addr: u64) -> Option<MemoryRegionRef<'_>> {
-        self.contains(addr).then(|| MemoryRegionRef {
-            address: self.image.base(),
-            data: self.image.image(),
+        // The run of present bytes holding `addr`, or a view of the zero
+        // fill it lies in (task FUZZ-F1): regions from `addr` on, so a read
+        // walks the image run by run and never copies zero fill it does
+        // not return.
+        if !self.contains(addr) {
+            return None;
+        }
+        let rva = usize::try_from(addr - self.image.base()).ok()?;
+        Some(MemoryRegionRef {
+            address: addr,
+            data: self.image.image().chunk_at(rva)?,
             permissions: Permission::READ,
         })
     }

@@ -168,8 +168,8 @@
 /// what each version changed.
 ///
 /// To hear about every such change at one line of your build:
-/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 11);`.
-pub const FACTS_VERSION: u32 = 11;
+/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 12);`.
+pub const FACTS_VERSION: u32 = 12;
 
 // ── PE image: a file, its sections, as memory, a mapped one's headers ──────
 pub use crate::limits::{MAX_IMAGE_SIZE, MAX_PDATA_FILLER_RUN};
@@ -177,6 +177,7 @@ pub use crate::pe_image::{
     ImageMemory, ImageSource, MappedHeaders, MappedSection, PeImage, PeLoadError, mapped_headers,
 };
 pub use crate::pe_inspect::PeInspect;
+pub use crate::sparse_image::SparseImage;
 
 // ── Exports: of a file, of a module mapped in a dump ───────────────────────
 pub use crate::pe_exports::{
@@ -263,6 +264,7 @@ pub use crate::pe_relocations::{
     IMAGE_REL_BASED_ABSOLUTE, IMAGE_REL_BASED_DIR64, IMAGE_REL_BASED_HIGH, IMAGE_REL_BASED_HIGHADJ,
     IMAGE_REL_BASED_HIGHLOW, IMAGE_REL_BASED_LOW, RelocationBlock, RelocationRefusal,
     RelocationSource, RelocationWalkError, relocation_blocks_of, relocation_blocks_of_typed,
+    relocation_blocks_typed,
 };
 
 // ── Types without the function map (FACADE3, R17.2) ────────────────────────

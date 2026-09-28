@@ -439,7 +439,7 @@ mod compare {
             )?;
             // VS_FIXEDFILEINFO starts at its 0xFEEF04BD signature; the file
             // version follows the signature and the structure version.
-            let at = memchr::memmem::find(data, &0xFEEF_04BDu32.to_le_bytes())?;
+            let at = memchr::memmem::find(&data, &0xFEEF_04BDu32.to_le_bytes())?;
             let ms = u32::from_le_bytes(data.get(at + 8..at + 12)?.try_into().ok()?);
             let ls = u32::from_le_bytes(data.get(at + 12..at + 16)?.try_into().ok()?);
             Some(format!(

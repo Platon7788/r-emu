@@ -350,7 +350,7 @@ fn a_well_formed_image_maps_its_sections_at_their_rvas() {
     assert_eq!(text.name, ".text");
     assert_eq!(text.rva, 0x1000);
     assert_eq!(
-        &image.image()[0x1000..0x1004],
+        &image.image().get(0x1000..0x1004).unwrap()[..],
         &[0x90, 0x90, 0x90, 0x90],
         "the .text raw data must be at its RVA, not at its file offset"
     );
@@ -358,7 +358,10 @@ fn a_well_formed_image_maps_its_sections_at_their_rvas() {
     let data = &image.sections()[1];
     assert_eq!(data.name, ".data");
     assert_eq!(
-        &image.image()[data.rva as usize..data.rva as usize + 4],
+        &image
+            .image()
+            .get(data.rva as usize..data.rva as usize + 4)
+            .unwrap()[..],
         &[0x11; 4],
         ".data must be at its own RVA and hold its own bytes"
     );
@@ -366,7 +369,7 @@ fn a_well_formed_image_maps_its_sections_at_their_rvas() {
     // The headers are part of the image: `pe_symbolizer` reads the export
     // directory back out of guest memory, and a `GetModuleHandle` result is
     // expected to point at an `MZ`.
-    assert_eq!(&image.image()[0..2], b"MZ");
+    assert_eq!(&image.image().get(0..2).unwrap()[..], b"MZ");
 }
 
 #[test]
@@ -388,12 +391,12 @@ fn a_bss_section_is_zero_filled_past_its_raw_data() {
     assert_eq!(section.virtual_size, 0x3000);
     let at = section.rva as usize;
     assert_eq!(
-        &image.image()[at..at + 0x40],
+        &image.image().get(at..at + 0x40).unwrap()[..],
         &[0xAA; 0x40],
         "the initialised part of .bss is what the file holds"
     );
     assert!(
-        image.image()[at + 0x40..at + 0x3000]
+        image.image().get(at + 0x40..at + 0x3000).unwrap()[..]
             .iter()
             .all(|&byte| byte == 0),
         "everything from SizeOfRawData to VirtualSize must be zero — this is the .bss fill, and \
@@ -432,12 +435,14 @@ fn raw_data_larger_than_the_section_owns_is_clipped_rather_than_spilling() {
 
     let image = PeImage::load(&file).expect("an overlong SizeOfRawData is clipped, not refused");
     assert_eq!(
-        &image.image()[0x1000..0x1004],
+        &image.image().get(0x1000..0x1004).unwrap()[..],
         &[0xCC; 4],
         ".text keeps the raw data that fits in the address space it owns"
     );
     assert!(
-        image.image()[0x2000..0x4000].iter().all(|&byte| byte == 0),
+        image.image().get(0x2000..0x4000).unwrap()[..]
+            .iter()
+            .all(|&byte| byte == 0),
         "`.text` owns 0x1000..0x2000 and nothing owns 0x2000..0x4000; a loader that copied all \
          0x2000 bytes of its SizeOfRawData has written over address space the section does not \
          own, which for a real image is the next section"
@@ -448,7 +453,10 @@ fn raw_data_larger_than_the_section_owns_is_clipped_rather_than_spilling() {
         .find(|section| section.name == ".data")
         .expect(".data is in the table");
     assert_eq!(
-        &image.image()[data.rva as usize..data.rva as usize + 4],
+        &image
+            .image()
+            .get(data.rva as usize..data.rva as usize + 4)
+            .unwrap()[..],
         &[0x11; 4],
         ".data must hold its own bytes"
     );
@@ -668,13 +676,21 @@ fn loading_at_a_second_base_moves_every_relocated_site_and_nothing_else() {
     let mut covered = vec![false; first.image().len()];
     let (field, width) = first.image_base_field();
     assert_eq!(
-        u64::from_le_bytes(second.image()[field..field + width].try_into().unwrap()),
+        u64::from_le_bytes(
+            second.image().get(field..field + width).unwrap()[..]
+                .try_into()
+                .unwrap()
+        ),
         moved_to,
         "a relocated image's own header must say where it ended up; guest code recovers its base \
          from this field"
     );
     assert_eq!(
-        u64::from_le_bytes(first.image()[field..field + width].try_into().unwrap()),
+        u64::from_le_bytes(
+            first.image().get(field..field + width).unwrap()[..]
+                .try_into()
+                .unwrap()
+        ),
         first.preferred_base(),
         "an image at its preferred base keeps the header the file shipped"
     );
@@ -688,7 +704,8 @@ fn loading_at_a_second_base_moves_every_relocated_site_and_nothing_else() {
     }
 
     let mut changed = 0usize;
-    for (rva, (before, after)) in first.image().iter().zip(second.image()).enumerate() {
+    let (first_flat, second_flat) = (first.image().to_flat(), second.image().to_flat());
+    for (rva, (before, after)) in first_flat.iter().zip(&second_flat).enumerate() {
         if before == after {
             continue;
         }
@@ -709,15 +726,27 @@ fn loading_at_a_second_base_moves_every_relocated_site_and_nothing_else() {
         let (before, after) = match site.kind {
             RelocationKind::HighLow => (
                 u64::from(u32::from_le_bytes(
-                    first.image()[at..at + 4].try_into().unwrap(),
+                    first.image().get(at..at + 4).unwrap()[..]
+                        .try_into()
+                        .unwrap(),
                 )),
                 u64::from(u32::from_le_bytes(
-                    second.image()[at..at + 4].try_into().unwrap(),
+                    second.image().get(at..at + 4).unwrap()[..]
+                        .try_into()
+                        .unwrap(),
                 )),
             ),
             RelocationKind::Dir64 => (
-                u64::from_le_bytes(first.image()[at..at + 8].try_into().unwrap()),
-                u64::from_le_bytes(second.image()[at..at + 8].try_into().unwrap()),
+                u64::from_le_bytes(
+                    first.image().get(at..at + 8).unwrap()[..]
+                        .try_into()
+                        .unwrap(),
+                ),
+                u64::from_le_bytes(
+                    second.image().get(at..at + 8).unwrap()[..]
+                        .try_into()
+                        .unwrap(),
+                ),
             ),
             RelocationKind::Absolute => unreachable!("filtered out above"),
             other => unreachable!("the fixture carries no {other:?} site"),
@@ -746,8 +775,8 @@ fn loading_at_a_second_base_moves_every_relocated_site_and_nothing_else() {
     {
         let at = site.rva as usize;
         assert_eq!(
-            first.image()[at..at + 8],
-            second.image()[at..at + 8],
+            first.image().get(at..at + 8).unwrap()[..],
+            second.image().get(at..at + 8).unwrap()[..],
             "an ABSOLUTE relocation is padding and must change nothing"
         );
     }
@@ -778,7 +807,11 @@ fn a_pe32_image_rebases_through_highlow_relocations() {
     assert!(!first.is_64_bit());
     let second = PeImage::load_at(&file, 0x2000_0000).unwrap();
     assert_eq!(
-        u32::from_le_bytes(second.image()[0x1010..0x1014].try_into().unwrap()),
+        u32::from_le_bytes(
+            second.image().get(0x1010..0x1014).unwrap()[..]
+                .try_into()
+                .unwrap()
+        ),
         0x2000_1234,
         "a HIGHLOW site moves by the delta as a 32-bit value"
     );
@@ -874,8 +907,13 @@ fn high_low_and_highadj_are_applied_as_ntdll_applies_them() {
     // Delta 0x0001_0000: the low half is unchanged, the high halves move
     // by one, and HIGHADJ rounds through +0x8000.
     let image = PeImage::load_at(&file, 0x1_4001_0000).unwrap();
-    let at =
-        |offset: usize| u16::from_le_bytes(image.image()[offset..offset + 2].try_into().unwrap());
+    let at = |offset: usize| {
+        u16::from_le_bytes(
+            image.image().get(offset..offset + 2).unwrap()[..]
+                .try_into()
+                .unwrap(),
+        )
+    };
     assert_eq!(at(0x1010), 0x4001, "HIGH");
     assert_eq!(at(0x1014), 0x1000, "LOW");
     assert_eq!(

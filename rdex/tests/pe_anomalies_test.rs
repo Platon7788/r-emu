@@ -1642,7 +1642,10 @@ fn a_pe_and_the_three_archive_magics_inside_rcdata_are_found_by_header_bytes_and
     assert_eq!(found[0].offset_in_resource, 0x40);
     assert_eq!(found[0].resource_kind, ResourceId::Id(RT_RCDATA));
     // The inner PE is a whole PE: it parses.
-    let inner = &image.image()[found[0].rva as usize..(found[0].rva + found[0].len) as usize];
+    let inner = &image
+        .image()
+        .get(found[0].rva as usize..(found[0].rva + found[0].len) as usize)
+        .unwrap()[..];
     assert!(PeInspect::from_bytes(inner).is_ok());
     for kind in [
         EmbeddedKind::Pe,

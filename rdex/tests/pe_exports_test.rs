@@ -185,7 +185,9 @@ fn mapped_writable(image: &PeImage) -> OwnedMemory {
             Permission::READ | Permission::WRITE,
         )
         .unwrap();
-    memory.write(image.base(), image.image()).unwrap();
+    memory
+        .write(image.base(), &image.image().to_flat())
+        .unwrap();
     memory
 }
 
@@ -495,7 +497,8 @@ fn on_a_well_formed_fixture_both_readers_agree_with_object() {
         );
         let start = blob.directory_rva as usize;
         let end = start + blob.directory_size as usize;
-        let table = ExportTable::parse(&image.image()[start..end], blob.directory_rva).unwrap();
+        let directory = image.image().get(start..end).unwrap();
+        let table = ExportTable::parse(&directory, blob.directory_rva).unwrap();
         let theirs = table.exports().unwrap();
         assert_eq!(ours.len(), theirs.len());
         for (mine, its) in ours.iter().zip(&theirs) {
@@ -611,7 +614,7 @@ fn tables_below_the_directory_and_no_name_are_read_by_rva_and_named() {
     // And `object` refuses it, which is the rule this file exists to not have.
     use object::read::pe::ExportTable;
     let start = DATA_RVA as usize;
-    let error = ExportTable::parse(&image.image()[start..start + 40], DATA_RVA)
+    let error = ExportTable::parse(&image.image().get(start..start + 40).unwrap()[..], DATA_RVA)
         .err()
         .map(|e| e.to_string());
     assert_eq!(error.as_deref(), Some("Invalid PE export address table"));

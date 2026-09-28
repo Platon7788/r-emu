@@ -130,6 +130,8 @@
 //! DWORD Reserved`), which is why the 64-bit tables resume at `0xA0`
 //! (8-aligned from `0x94 + 12 = 0xA0`) and the 32-bit ones at `0x68`.
 
+use std::borrow::Cow;
+
 use anyhow::{Result, bail};
 use object::pe;
 
@@ -391,10 +393,14 @@ impl GuardTable {
     }
 }
 
+/// What [`structure_of`] answers: `Size`, the bytes read of the structure,
+/// and the layout for the image's width.
+type Structure<'a> = (u32, Cow<'a, [u8]>, &'static Layout);
+
 /// The load config structure's bytes (to its own `Size`) and the layout for
 /// this image's width, or `None` for an image that declares no directory.
 /// The two refusals are [`read_pe_load_config`]'s.
-fn structure_of(image: &PeImage) -> Result<Option<(u32, &[u8], &'static Layout)>> {
+fn structure_of(image: &PeImage) -> Result<Option<Structure<'_>>> {
     let Some((directory_rva, _directory_size)) =
         image.data_directory(pe::IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG)
     else {
@@ -408,11 +414,16 @@ fn structure_of(image: &PeImage) -> Result<Option<(u32, &[u8], &'static Layout)>
             bytes.len()
         );
     };
-    let size = u32::from_le_bytes(size_bytes.try_into().expect("four bytes"));
-    let Some(structure) = start
+    let size = u32::from_le_bytes(size_bytes[..].try_into().expect("four bytes"));
+    // The structure must lie in the image to its own `Size`; what is read of
+    // it is the fields, all below `STRUCTURE_READ` (task FUZZ-F1: `Size` is
+    // a number the file declares, and the bytes past the last field are
+    // never looked at).
+    let fits = start
         .checked_add(size as usize)
-        .and_then(|end| bytes.get(start..end))
-    else {
+        .is_some_and(|end| end <= bytes.len());
+    let read = (size as usize).min(STRUCTURE_READ);
+    let Some(structure) = fits.then(|| bytes.get(start..start + read)).flatten() else {
         bail!(
             "this image's load config structure at RVA {directory_rva:#x} says it is {size:#x} bytes, which runs past the mapped image ({:#x} bytes)",
             bytes.len()
@@ -425,6 +436,12 @@ fn structure_of(image: &PeImage) -> Result<Option<(u32, &[u8], &'static Layout)>
     };
     Ok(Some((size, structure, layout)))
 }
+
+/// How much of the structure the readers here look at: the end of the last
+/// field of either width's [`Layout`] (`GuardEHContinuationCount`, `0x118` at
+/// 64 bits), rounded up. A field past `Size` is still `None`: the bytes read
+/// are the smaller of this and `Size`.
+const STRUCTURE_READ: usize = 0x200;
 
 /// A field of the structure, `None` when `Size` stops before the end of it.
 fn field(structure: &[u8], (offset, width): (usize, usize)) -> Option<u64> {
@@ -485,11 +502,11 @@ pub fn read_guard_table(image: &PeImage, which: GuardTable) -> Result<Vec<GuardT
         return Ok(Vec::new());
     };
     let (table, count) = which.fields(layout);
-    let Some((rva, count)) = declared_table(image, structure, which.field_name(), table, count)?
+    let Some((rva, count)) = declared_table(image, &structure, which.field_name(), table, count)?
     else {
         return Ok(Vec::new());
     };
-    let Some(flags) = field(structure, layout.guard_flags) else {
+    let Some(flags) = field(&structure, layout.guard_flags) else {
         bail!(
             "this image declares a {} of {count} entries but its load config's Size ({:#x}) stops before GuardFlags, which holds the per-entry stride; the table cannot be read at a guessed stride",
             which.field_name(),
@@ -514,22 +531,29 @@ fn read_rva_table(
     let length = (count as usize).checked_mul(stride).ok_or_else(|| {
         anyhow::anyhow!("this image's {what}: {count} entries of {stride} bytes overflow")
     })?;
-    let Some(table) = start
-        .checked_add(length)
-        .and_then(|end| bytes.get(start..end))
-    else {
+    let Some(end) = start.checked_add(length).filter(|&end| end <= bytes.len()) else {
         bail!(
             "this image's {what} at RVA {rva:#x} declares {count} entries of {stride} bytes ({length:#x} bytes), which runs past the mapped image ({:#x} bytes)",
             bytes.len()
         );
     };
-    Ok(table
-        .chunks_exact(stride)
-        .map(|entry| GuardTableEntry {
-            rva: u32::from_le_bytes(entry[..4].try_into().expect("four bytes")),
-            flags: entry.get(4).copied().unwrap_or(0),
-        })
-        .collect())
+    let entry = |entry: &[u8]| GuardTableEntry {
+        rva: u32::from_le_bytes(entry[..4].try_into().expect("four bytes")),
+        flags: entry.get(4).copied().unwrap_or(0),
+    };
+    Ok(match bytes.slice(start..end) {
+        // A table in one run of the image's bytes — every real image's.
+        Some(table) => table.chunks_exact(stride).map(entry).collect(),
+        // A table that reaches into zero fill (task FUZZ-F1): an entry at a
+        // time, never a copy of `count * stride` bytes.
+        _ => (0..count as usize)
+            .map(|index| {
+                let mut raw = [0u8; 4 + 15];
+                bytes.read(start + index * stride, &mut raw[..stride]);
+                entry(&raw[..stride])
+            })
+            .collect(),
+    })
 }
 
 /// What the structure **declares** for one Guard table — `(VA, count)` as
@@ -546,7 +570,7 @@ pub fn read_guard_table_declaration(
         return Ok(None);
     };
     let (table, count) = which.fields(layout);
-    Ok(match (field(structure, table), field(structure, count)) {
+    Ok(match (field(&structure, table), field(&structure, count)) {
         (Some(va), Some(count)) => Some((va, count)),
         _ => None,
     })
@@ -588,7 +612,7 @@ pub fn read_se_handler_table(image: &PeImage) -> Result<Vec<u32>> {
     };
     let Some((rva, count)) = declared_table(
         image,
-        structure,
+        &structure,
         "SEHandlerTable",
         layout.se_handler_table,
         layout.se_handler_count,
@@ -632,7 +656,7 @@ pub fn read_pe_load_config(image: &PeImage) -> Result<Option<PeLoadConfig>> {
     // A field exists only when `Size` covers the whole of it. Reading it
     // otherwise would hand back whatever the linker put after the structure —
     // padding, or the next object in `.rdata` — as a VA.
-    let field = |at: (usize, usize)| -> Option<u64> { field(structure, at) };
+    let field = |at: (usize, usize)| -> Option<u64> { field(&structure, at) };
     let pair = |table: (usize, usize), count: (usize, usize)| -> Option<(u64, u64)> {
         Some((field(table)?, field(count)?))
     };
@@ -736,7 +760,7 @@ mod tests {
             .security_cookie_va
             .expect("a modern linker's structure covers SecurityCookie");
         let rva = (cookie_va - image.base()) as usize;
-        let held = u64::from_le_bytes(image.image()[rva..rva + 8].try_into().unwrap());
+        let held = image.image().read_u64(rva).unwrap();
         assert_eq!(
             held, DEFAULT_SECURITY_COOKIE_64,
             "the eight bytes at kernel32.dll's SecurityCookie VA {cookie_va:#x} hold {held:#x}, not the CRT placeholder"

@@ -60,7 +60,6 @@ use remu64::Permission;
 use remu64::memory::{MemoryTrait, OwnedMemory};
 
 #[path = "../tests/pe_fixture/mod.rs"]
-#[allow(dead_code)]
 mod pe_fixture;
 
 // ---------------------------------------------------------------------------

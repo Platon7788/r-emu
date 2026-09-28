@@ -194,12 +194,16 @@ pub(crate) fn scan(
             if section.writable {
                 return vec![(accepted, refused)];
             }
-            let bytes = &section.bytes;
+            // The bytes the words are read from: the section's bytes held,
+            // and a halo of zero fill around each stretch of them — not its
+            // declared extent (task FUZZ-F1). A window of three words that
+            // the scan leaves out is three zero words, which no rule takes.
+            let bytes = section.bytes.word_spans(width);
             // Sized up front: a scan that can stop early has no exact size
             // hint, and collecting by doubling would allocate a different
             // set of blocks than the word count asks for.
             let mut all: Vec<u64> = Vec::with_capacity(bytes.len() / width);
-            all.extend(words(bytes, width, checkpoint).map(|(_, v)| v));
+            all.extend(words(&section.bytes, width, checkpoint).map(|(_, v)| v));
             for (index, window) in all.windows(3).enumerate() {
                 // A code-slot classification per window: tens of
                 // nanoseconds, 162 ms over `msedge.dll`'s `.rdata` (task
@@ -217,7 +221,8 @@ pub(crate) fn scan(
                 if !drop_ok {
                     continue;
                 }
-                let va = module.base + u64::from(section.rva) + (index * width) as u64;
+                let va =
+                    module.base + u64::from(section.rva) + bytes.offset_of(index, width) as u64;
                 let size_ok = size < RUST_SIZE_BELOW;
                 let align_ok = align.is_power_of_two() && align <= RUST_ALIGN_AT_MOST;
                 // The Rust Reference, "Type layout": the size of a value is

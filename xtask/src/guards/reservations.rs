@@ -208,9 +208,12 @@ fn is_compile_time_size(size: &str) -> bool {
 /// found four sites a hostile input drove — the Guard CF list in
 /// `pointer_tables/scan.rs`, the `pe_cxx_eh` lists, the API-set map and
 /// the IAT read — and fixed them (`tests/declared_count_reservations.rs`,
-/// `tests/fuzz_regressions/pointer_tables/`). Three entries below are
-/// bounded by a ceiling and not by bytes present, and say so: the image
-/// buffers sized by `SizeOfImage` (`MAX_IMAGE_SIZE`), a follow-up.
+/// `tests/fuzz_regressions/pointer_tables/`). Three entries were bounded
+/// by a ceiling and not by bytes present — the image buffers sized by
+/// `SizeOfImage` (`MAX_IMAGE_SIZE`) — until task FUZZ-F1 made the image
+/// hold its present bytes; the one entry below not bounded by bytes
+/// present is `SparseImage::to_flat`, which says so and which no reader
+/// calls.
 const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
     // --- clr_metadata/ (task R9 slice T2) ---
     (
@@ -524,18 +527,6 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "pe_image.rs",
-        "size_of_image as usize",
-        1,
-        "NOT bytes present: the image as the loader maps it, SizeOfImage bytes, which load() holds to MAX_IMAGE_SIZE (1 GiB) before this line — a file of a few KiB may declare it. Bounded by the ceiling only; a sparse image is follow-up FUZZ-F1",
-    ),
-    (
-        "pe_image.rs",
-        "size",
-        1,
-        "NOT bytes present: from_pages's image, SizeOfImage from the mapped headers, which mapped_headers holds to MAX_IMAGE_SIZE — bounded by the ceiling only; follow-up FUZZ-F1",
-    ),
-    (
-        "pe_image.rs",
         "section_table.len()",
         1,
         "the section headers already parsed",
@@ -642,12 +633,6 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
         "entries.len()",
         1,
         "the Guard CF table already read",
-    ),
-    (
-        "rtti/scan.rs",
-        "(end - rva) as usize",
-        1,
-        "NOT bytes present: a section's mapped extent, up to SizeOfImage from the mapped headers (MAX_IMAGE_SIZE), in the module view from_memory builds — bounded by the ceiling only; follow-up FUZZ-F1",
     ),
     (
         "vm_context.rs",
@@ -796,6 +781,39 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
         1,
         "the buffer grown by one PIECE (a page) after the pieces before it were read: at most twice what the memory gave",
     ),
+    // --- task FUZZ-F1: the image holds its present bytes; its three
+    // buffers sized by SizeOfImage are gone, and a reintroduced one is
+    // refused by `no_rdex_reader_sizes_a_buffer_by_the_declared_image` ---
+    (
+        "pe_image.rs",
+        "end - start",
+        1,
+        "copy_runs: one stretch of touching runs the loader's source holds — a slice of the file, or pages read out of memory — copied at its exact size: bytes present",
+    ),
+    (
+        "sparse_image.rs",
+        "range.len()",
+        1,
+        "SparseImage::get assembling a range across a run's edge: every caller's range is a structure, an instruction window or a table under a ceiling; a declared range is read through slice() and in pieces instead",
+    ),
+    (
+        "sparse_image.rs",
+        "self.len",
+        1,
+        "NOT bytes present, by name: SparseImage::to_flat, the flat buffer a test or a consumer asks for and pays for; no rdex reader calls it (no_rdex_reader_sizes_a_buffer_by_the_declared_image)",
+    ),
+    (
+        "sparse_image.rs",
+        "end - start",
+        1,
+        "SparseImage::cover: zero fill made present for a write — the caller's write, or a relocation site widened to eight-byte alignment (at most 16 bytes a site, a site two bytes of .reloc)",
+    ),
+    (
+        "rtti/scan.rs",
+        "range.len()",
+        1,
+        "SectionBytes::get assembling a range across a segment's edge: every bytes_at caller asks for a structure, an instruction window or a table under its ceiling (QI_WINDOW_BYTES, MAX_FUNCTION_DECODE_BYTES, MAX_JUMP_TABLE_ENTRIES)",
+    ),
 ];
 
 /// **No reader in `rdex/src/` reserves memory from a count the file
@@ -936,6 +954,106 @@ fn no_rdex_reader_reserves_from_a_count_the_file_declares() {
         miscounted.is_empty(),
         "RDEX_RESERVATIONS_REVIEWED entries whose reviewed site count no longer matches the code. More sites: a new reservation reuses a reviewed spelling and has not been reviewed itself (review it, then raise the count, or grow the list as it decodes). Fewer: the code changed and the entry must follow it (lower the count, or remove the entry):\n{}",
         miscounted.join("\n")
+    );
+}
+
+/// **No reader in `rdex/src/` sizes a buffer by the image a file
+/// declares** (task FUZZ-F1). `PeImage` held one buffer of `SizeOfImage`
+/// bytes, `from_mapped_memory` another, and type recovery from memory a
+/// third per section, each sized by what the headers declare — 1 GiB,
+/// 2 GiB and 3 GiB for a file of 1.5 KB
+/// (`rdex/tests/fuzz_regressions/pe_image/`). The image now stores its
+/// present bytes (`rdex/src/sparse_image.rs`), and this refuses the
+/// three back, however they are reviewed:
+///
+/// * a reservation whose size names `size_of_image` or `SizeOfImage`,
+///   anywhere in rdex's production code;
+/// * the three sites' own spellings in their files — `size_of_image as
+///   usize` and `size` in `pe_image.rs`, `(end - rva) as usize` in
+///   `rtti/scan.rs` — in the code or in `RDEX_RESERVATIONS_REVIEWED`;
+/// * a call of `SparseImage::to_flat`, the flat buffer by name, outside
+///   its own definition: it is for a test or a consumer that pays for
+///   it, never for a reader.
+///
+/// Being a text scan, it sees the spellings, not the values: a buffer
+/// sized by the declared image under another name is the review's to
+/// find, and `no_rdex_reader_reserves_from_a_count_the_file_declares`
+/// makes every new reservation come to one.
+#[test]
+fn no_rdex_reader_sizes_a_buffer_by_the_declared_image() {
+    const GONE: [(&str, &str); 3] = [
+        ("pe_image.rs", "size_of_image as usize"),
+        ("pe_image.rs", "size"),
+        ("rtti/scan.rs", "(end - rva) as usize"),
+    ];
+    let reviewed_again: Vec<String> = RDEX_RESERVATIONS_REVIEWED
+        .iter()
+        .filter(|(file, size, _, _)| GONE.contains(&(*file, *size)))
+        .map(|(file, size, _, _)| format!("rdex/src/{file}: `{size}`"))
+        .collect();
+    assert!(
+        reviewed_again.is_empty(),
+        "RDEX_RESERVATIONS_REVIEWED reviews a buffer task FUZZ-F1 removed, sized by the image the file declares: {}",
+        reviewed_again.join(", ")
+    );
+    let dir = workspace_root().join("rdex/src");
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut pending = vec![dir.clone()];
+    while let Some(at) = pending.pop() {
+        for entry in std::fs::read_dir(&at)
+            .unwrap_or_else(|error| panic!("reading {}: {error}", at.display()))
+            .filter_map(Result::ok)
+        {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    let mut offences = Vec::new();
+    let mut flat_definitions = 0usize;
+    for path in &files {
+        let name = path
+            .strip_prefix(&dir)
+            .expect("under rdex/src")
+            .to_string_lossy()
+            .replace('\\', "/");
+        let text = std::fs::read_to_string(path).expect("reading a source file");
+        for r in reservations_in(&text) {
+            let declared = r.size.contains("size_of_image") || r.size.contains("SizeOfImage");
+            if declared || GONE.contains(&(name.as_str(), r.size.as_str())) {
+                offences.push(format!(
+                    "rdex/src/{name}:{}: {}{}{}",
+                    r.line,
+                    r.call,
+                    r.size,
+                    if r.call.starts_with("vec") { "]" } else { ")" }
+                ));
+            }
+        }
+        let code = production_code(&text).0;
+        for (at, _) in code.match_indices("to_flat(") {
+            let line = code[..at].matches('\n').count() + 1;
+            if name == "sparse_image.rs" && code[..at].ends_with("pub fn ") {
+                flat_definitions += 1;
+            } else {
+                offences.push(format!(
+                    "rdex/src/{name}:{line}: a call of SparseImage::to_flat"
+                ));
+            }
+        }
+    }
+    assert_eq!(
+        flat_definitions, 1,
+        "SparseImage::to_flat is defined {flat_definitions} time(s) in rdex/src/sparse_image.rs: the scan is not finding what it guards"
+    );
+    assert!(
+        offences.is_empty(),
+        "rdex/src sizes a buffer by the image a file declares (task FUZZ-F1: a file of 1.5 KB declares 1 GiB). Read the image's present bytes — SparseImage::runs, slice, read — and leave the zero fill unstored:\n{}",
+        offences.join("\n")
     );
 }
 

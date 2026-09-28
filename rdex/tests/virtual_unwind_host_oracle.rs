@@ -770,8 +770,9 @@ mod oracle {
             let stack = shared_stack(&mut memory, guest_base, image.image().len() as u64);
             let rsp = stack + RSP_OFFSET;
 
+            let flat = image.image().to_flat();
             for (index, entry) in table.iter().enumerate() {
-                let info = raw_info(image.image(), entry.unwind_info);
+                let info = raw_info(&flat, entry.unwind_info);
                 let has_flags = info.flags != 0;
                 // Every 32nd, plus every one with flags (a handler or a
                 // chain), plus every version-2 one — seven in the sample,
@@ -780,7 +781,7 @@ mod oracle {
                 if index % PROBE_STRIDE != 0 && !has_flags && info.version != 2 {
                     continue;
                 }
-                if reach(image.image(), &info) > REACH_ROOM {
+                if reach(&flat, &info) > REACH_ROOM {
                     too_far += 1;
                     continue;
                 }
@@ -797,7 +798,7 @@ mod oracle {
                 if info.frame_register != 0 {
                     frame_registers += 1;
                 }
-                count_ops(image.image(), &info, &mut census);
+                count_ops(&flat, &info, &mut census);
                 let entry_address = host_base + u64::from(directory_rva) + index as u64 * 12;
 
                 // The probe list: the three prologue pcs for every selected

@@ -153,7 +153,7 @@ fn check_jump_tables(
     tables: &[PtrTable],
 ) -> BTreeMap<&'static str, usize> {
     let base = image.base();
-    let bytes = image.image();
+    let bytes = image.image().to_flat();
     let pdata = if image.is_64_bit() {
         read_pe_exception_directory(image).unwrap_or_default()
     } else {
@@ -327,7 +327,7 @@ fn roots_of(pdata: &[rdex::PeRuntimeFunction], memory: &dyn MemoryTrait, base: u
 /// this file's own, independent of the reader's.
 fn instruction_starts(image: &PeImage, ranges: &[(u64, u64)]) -> std::collections::HashSet<u64> {
     let bitness = if image.is_64_bit() { 64 } else { 32 };
-    let bytes = image.image();
+    let bytes = image.image().to_flat();
     let mut out = std::collections::HashSet::new();
     for &(begin, end) in ranges {
         let from = (begin - image.base()) as usize;
@@ -731,7 +731,8 @@ fn table_target(image: &PeImage, table: &PtrTable, site: &JumpSite, index: i64) 
     }
     let entry = match kind {
         JumpTableKind::ByteIndexed { index_table_va, .. } => {
-            image.image()[(index_table_va - image.base()) as usize + position as usize] as usize
+            let at = (index_table_va - image.base()) as usize + position as usize;
+            image.image().read_array::<1>(at).expect("inside the image")[0] as usize
         }
         _ => position as usize,
     };
@@ -1299,7 +1300,11 @@ fn com_vtables_are_what_the_pdb_says_they_are() {
         }
         let word = |va: u64| {
             let at = (va - image.base()) as usize;
-            u64::from_le_bytes(image.image()[at..at + 8].try_into().unwrap())
+            u64::from_le_bytes(
+                image.image().get(at..at + 8).unwrap()[..]
+                    .try_into()
+                    .unwrap(),
+            )
         };
         let named_qi = |va: u64| names.get(&va).is_some_and(|n| is_query_interface_name(n));
         // An aggregatable object's non-delegating IUnknown (`IUnkInner`:

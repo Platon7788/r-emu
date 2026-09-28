@@ -625,7 +625,10 @@ fn a_file_that_ends_inside_a_section_is_refused_or_mapped_short_and_named() {
         .iter()
         .find(|s| s.name == ".reloc")
         .unwrap();
-    let mapped = &image.image()[reloc.rva as usize..reloc.rva as usize + 0x200];
+    let mapped = &image
+        .image()
+        .get(reloc.rva as usize..reloc.rva as usize + 0x200)
+        .unwrap()[..];
     assert_eq!(
         &mapped[..0x10],
         &file[*offset as usize..*offset as usize + 0x10]
@@ -710,7 +713,7 @@ fn the_other_two_truncation_shapes_are_named_with_their_own_numbers() {
             1,
             "{label}: {diagnostics}"
         );
-        let mapped = &image.image()[pe_fixture::RELOC_RVA as usize..][..0x400];
+        let mapped = &image.image().to_flat()[pe_fixture::RELOC_RVA as usize..][..0x400];
         assert!(mapped[held as usize..].iter().all(|&b| b == 0), "{label}");
         assert_eq!(
             &mapped[..12],

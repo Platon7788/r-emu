@@ -6,6 +6,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
 
 use remu64::memory::MemoryTrait;
 
@@ -35,6 +36,25 @@ const SCN_READ: u32 = 0x4000_0000;
 const SCN_WRITE: u32 = 0x8000_0000;
 /// The page a dump's module is read at.
 const PAGE: u32 = 0x1000;
+/// The longest segment a view read out of guest memory grows before it
+/// starts another (task FUZZ-F1): a segment grows by reallocation, and
+/// 8 MiB is the most one reallocation copies between two asks of the
+/// checkpoint.
+const SEGMENT_RUN: usize = 8 << 20;
+
+/// The bytes the Rich header is looked for in: the image from its start to
+/// `e_lfanew`, at most [`MAX_RICH_HEADER_SCAN`](crate::limits::MAX_RICH_HEADER_SCAN)
+/// — the window `pe_rich` takes of a file — borrowed from the headers (task
+/// FUZZ-F1: the image is not one slice).
+fn rich_window(image: &PeImage) -> Cow<'_, [u8]> {
+    let bytes = image.image();
+    let end = bytes
+        .read_u32(0x3c)
+        .map_or(0, |e_lfanew| e_lfanew as usize)
+        .min(bytes.len())
+        .min(crate::limits::MAX_RICH_HEADER_SCAN);
+    bytes.get(0..end).unwrap_or_default()
+}
 
 // ===========================================================================
 // Sections
@@ -45,8 +65,9 @@ const PAGE: u32 = 0x1000;
 pub(crate) struct SectionView<'a> {
     pub name: String,
     pub rva: u32,
-    /// The bytes held: the section's mapped extent.
-    pub bytes: Cow<'a, [u8]>,
+    /// The section's mapped extent, of which only the bytes present are
+    /// held (task FUZZ-F1).
+    pub bytes: SectionBytes<'a>,
     pub is_code: bool,
     /// Has bytes in the file (not `IMAGE_SCN_CNT_UNINITIALIZED_DATA`, a
     /// non-zero raw size).
@@ -62,6 +83,203 @@ pub(crate) struct SectionView<'a> {
 impl SectionView<'_> {
     pub fn end_rva(&self) -> u32 {
         self.rva.saturating_add(self.bytes.len() as u32)
+    }
+}
+
+/// A section's bytes as the scanners read them (task FUZZ-F1): `len` bytes
+/// — the section's mapped extent, which its header declares — of which only
+/// the segments are held, `(offset, bytes)` ascending and disjoint (two may
+/// touch); every other byte is zero. Until task FUZZ-F1 a view held the whole
+/// extent: over a dump module whose section header claimed a gigabyte, a
+/// gigabyte of zeros, touched page by page.
+///
+/// It reads as the flat extent did: [`len`](Self::len), indexing,
+/// [`get`](Self::get), and [`words`] and [`find_all`] give every answer the
+/// flat bytes gave, without visiting zero fill a scan cannot find anything
+/// in.
+pub(crate) struct SectionBytes<'a> {
+    len: usize,
+    segments: Vec<(usize, Cow<'a, [u8]>)>,
+}
+
+/// How many words of zero fill a scan of words reads on each side of the
+/// bytes held: the widest pattern a scanner matches over consecutive words
+/// that may begin or end in zero fill is the Rust vtable header's three
+/// words, `{ drop, size, align }`, whose `drop` and `size` may be zero.
+const HALO_WORDS: usize = 2;
+
+static ZERO_BYTE: u8 = 0;
+
+impl<'a> SectionBytes<'a> {
+    /// `len` bytes holding `segments` (each inside `0..len`, ascending,
+    /// disjoint; empty ones dropped).
+    pub fn new(len: usize, mut segments: Vec<(usize, Cow<'a, [u8]>)>) -> Self {
+        segments.retain(|(_, bytes)| !bytes.is_empty());
+        debug_assert!(segments.iter().all(|(at, b)| at + b.len() <= len));
+        debug_assert!(segments.windows(2).all(|w| w[0].0 + w[0].1.len() <= w[1].0));
+        SectionBytes { len, segments }
+    }
+
+    /// Every byte held: `bytes` as the whole extent (a test's section).
+    #[cfg(test)]
+    pub fn whole(bytes: Cow<'a, [u8]>) -> Self {
+        SectionBytes::new(bytes.len(), vec![(0, bytes)])
+    }
+
+    /// The extent's length: the section's mapped size, as the flat bytes'
+    /// length was.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// The segments held.
+    pub fn segments(&self) -> &[(usize, Cow<'a, [u8]>)] {
+        &self.segments
+    }
+
+    /// The segments' bytes, for a cancelled read to hand to its graveyard.
+    pub fn into_owned_segments(self) -> Vec<Vec<u8>> {
+        self.segments
+            .into_iter()
+            .filter_map(|(_, bytes)| match bytes {
+                Cow::Owned(bytes) => Some(bytes),
+                Cow::Borrowed(_) => None,
+            })
+            .collect()
+    }
+
+    /// The index of the first segment that ends after `at`.
+    fn first_ending_after(&self, at: usize) -> usize {
+        self.segments
+            .partition_point(|(start, b)| start + b.len() <= at)
+    }
+
+    /// The segment holding `at`, as `(start, bytes)`.
+    fn segment_at(&self, at: usize) -> Option<(usize, &[u8])> {
+        let (start, bytes) = self.segments.get(self.first_ending_after(at))?;
+        (*start <= at).then_some((*start, bytes.as_ref()))
+    }
+
+    /// Copy the bytes at `at` into `into`, zero where nothing is held;
+    /// `false`, `into` untouched, past the end.
+    pub fn read(&self, at: usize, into: &mut [u8]) -> bool {
+        let Some(end) = at.checked_add(into.len()).filter(|&end| end <= self.len) else {
+            return false;
+        };
+        into.fill(0);
+        let first = self.first_ending_after(at);
+        for (start, bytes) in &self.segments[first..] {
+            if *start >= end {
+                break;
+            }
+            let from = at.max(*start);
+            let to = end.min(start + bytes.len());
+            into[from - at..to - at].copy_from_slice(&bytes[from - start..to - start]);
+        }
+        true
+    }
+
+    /// The bytes of `range`: borrowed when a segment holds it all, and
+    /// assembled otherwise — a range of zero fill, or across a segment's
+    /// edge. `None` past the end. The caller bounds the range: every caller
+    /// here asks for a structure, an instruction window or a table under a
+    /// ceiling.
+    pub fn get(&self, range: Range<usize>) -> Option<Cow<'_, [u8]>> {
+        if range.start > range.end || range.end > self.len {
+            return None;
+        }
+        if let Some((start, bytes)) = self.segment_at(range.start)
+            && range.end <= start + bytes.len()
+        {
+            return Some(Cow::Borrowed(
+                &bytes[range.start - start..range.end - start],
+            ));
+        }
+        let mut out = vec![0u8; range.len()];
+        self.read(range.start, &mut out);
+        Some(Cow::Owned(out))
+    }
+
+    /// The byte ranges a scan of `width`-byte words reads: each segment
+    /// widened to whole words and by [`HALO_WORDS`] words each side, joined
+    /// where they meet, clipped to the extent's whole words. A word outside
+    /// them is zero and at least `HALO_WORDS` words from any byte held.
+    pub fn word_spans(&self, width: usize) -> WordSpans {
+        let words_end = self.len / width * width;
+        let halo = HALO_WORDS * width;
+        let mut spans: Vec<Range<usize>> = Vec::new();
+        for (start, bytes) in &self.segments {
+            let from = (start / width * width).saturating_sub(halo);
+            let to = (start + bytes.len())
+                .next_multiple_of(width)
+                .saturating_add(halo)
+                .min(words_end);
+            if from >= to {
+                continue;
+            }
+            match spans.last_mut() {
+                Some(last) if from <= last.end => last.end = last.end.max(to),
+                _ => spans.push(from..to),
+            }
+        }
+        WordSpans { spans }
+    }
+
+    /// The word of `width` bytes at `at`, inside the extent.
+    fn word(&self, at: usize, width: usize) -> u64 {
+        let mut raw = [0u8; 8];
+        match self.segment_at(at) {
+            Some((start, bytes)) if at + width <= start + bytes.len() => {
+                raw[..width].copy_from_slice(&bytes[at - start..at - start + width]);
+            }
+            _ => {
+                self.read(at, &mut raw[..width]);
+            }
+        }
+        u64::from_le_bytes(raw)
+    }
+}
+
+/// The byte ranges [`words`] reads of a section, ascending
+/// ([`SectionBytes::word_spans`]).
+pub(crate) struct WordSpans {
+    spans: Vec<Range<usize>>,
+}
+
+impl WordSpans {
+    /// How many bytes the words cover: the bytes held and their halo.
+    pub fn len(&self) -> usize {
+        self.spans.iter().map(Range::len).sum()
+    }
+
+    /// The offset of the `index`-th word [`words`] yields at `width`.
+    pub fn offset_of(&self, index: usize, width: usize) -> usize {
+        let mut left = index * width;
+        for span in &self.spans {
+            if left < span.len() {
+                return span.start + left;
+            }
+            left -= span.len();
+        }
+        self.spans.last().map_or(0, |span| span.end) + left
+    }
+}
+
+impl std::ops::Index<usize> for SectionBytes<'_> {
+    type Output = u8;
+
+    /// The byte at `at`, zero where nothing is held; panics past the end, as
+    /// a slice does.
+    fn index(&self, at: usize) -> &u8 {
+        assert!(
+            at < self.len,
+            "index {at} past a section of {} bytes",
+            self.len
+        );
+        match self.segment_at(at) {
+            Some((start, bytes)) => &bytes[at - start],
+            None => &ZERO_BYTE,
+        }
     }
 }
 
@@ -190,12 +408,19 @@ impl<'a> Module<'a> {
             let end = start
                 .saturating_add(section.mapped_size as usize)
                 .min(image.image().len());
-            let bytes = image.image().get(start..end).unwrap_or(&[]);
+            // The section's present bytes, borrowed from the image (task
+            // FUZZ-F1): its zero fill is not copied.
+            let segments = image
+                .image()
+                .stretches(start..end)
+                .into_iter()
+                .map(|(rva, bytes)| (rva - start, bytes))
+                .collect();
             let is_code = section.characteristics & SCN_EXECUTE != 0;
             sections.push(SectionView {
                 name: section.name.clone(),
                 rva: section.rva,
-                bytes: Cow::Borrowed(bytes),
+                bytes: SectionBytes::new(end.saturating_sub(start), segments),
                 is_code,
                 initialised: section.characteristics & SCN_UNINITIALIZED == 0
                     && section.raw_size != 0,
@@ -249,7 +474,7 @@ impl<'a> Module<'a> {
             imports_unnamed: Vec::new(),
             missing: Vec::new(),
             source: "file",
-            rich_verified: crate::pe_rich::read_rich_header(image.image())
+            rich_verified: crate::pe_rich::read_rich_header(&rich_window(image))
                 .is_some_and(|rich| rich.checksum_ok),
             guard_fids,
         };
@@ -324,20 +549,34 @@ impl<'a> Module<'a> {
             }
             let scanned = should_scan(characteristics, raw_size, options);
             let is_code = characteristics & SCN_EXECUTE != 0;
-            let mut bytes = vec![0u8; (end - rva) as usize];
+            // The pages the memory holds that hold something (task
+            // FUZZ-F1): a page of zeros, or one the memory does not hold, is
+            // zero fill the view does not store. What this costs is the
+            // section's non-zero pages, whatever its header claims.
+            let mut segments: Vec<(usize, Cow<'_, [u8]>)> = Vec::new();
             if scanned || is_code {
+                let mut page = [0u8; PAGE as usize];
                 let mut at = rva;
                 while at < end {
                     if stride.tick() {
-                        checkpoint.bury(bytes);
+                        checkpoint.bury(segments);
                         bury_sections(checkpoint, sections);
                         return Err(PeRttiError::Cancelled);
                     }
                     let len = PAGE.min(end - at);
-                    let into = &mut bytes[(at - rva) as usize..(at - rva + len) as usize];
+                    let into = &mut page[..len as usize];
                     if memory.read(base + u64::from(at), into).is_err() {
-                        into.fill(0);
                         missing.push((name.clone(), at, len));
+                    } else if into.iter().any(|&b| b != 0) {
+                        let offset = (at - rva) as usize;
+                        match segments.last_mut() {
+                            Some((start, Cow::Owned(bytes)))
+                                if *start + bytes.len() == offset && bytes.len() < SEGMENT_RUN =>
+                            {
+                                bytes.extend_from_slice(into);
+                            }
+                            _ => segments.push((offset, Cow::Owned(into.to_vec()))),
+                        }
                     }
                     at += len;
                 }
@@ -345,7 +584,7 @@ impl<'a> Module<'a> {
             sections.push(SectionView {
                 name,
                 rva,
-                bytes: Cow::Owned(bytes),
+                bytes: SectionBytes::new((end - rva) as usize, segments),
                 is_code,
                 initialised: characteristics & SCN_UNINITIALIZED == 0 && raw_size != 0,
                 scanned,
@@ -497,8 +736,11 @@ impl<'a> Module<'a> {
         self.section_of_rva(rva).is_some_and(|s| s.is_code)
     }
 
-    /// `len` bytes at `va`, inside one section.
-    pub fn bytes_at(&self, va: u64, len: usize) -> Option<&[u8]> {
+    /// `len` bytes at `va`, inside one section: borrowed from the bytes
+    /// held when one segment holds them all, assembled otherwise (task
+    /// FUZZ-F1). Every caller bounds `len`: a structure, an instruction
+    /// window, or a table under its ceiling.
+    pub fn bytes_at(&self, va: u64, len: usize) -> Option<Cow<'_, [u8]>> {
         let rva = self.rva_of(va)?;
         let section = self.section_of_rva(rva)?;
         let start = (rva - section.rva) as usize;
@@ -507,7 +749,7 @@ impl<'a> Module<'a> {
 
     pub fn read_u32(&self, va: u64) -> Option<u32> {
         self.bytes_at(va, 4)
-            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+            .map(|b| u32::from_le_bytes(b[..].try_into().unwrap()))
     }
 
     pub fn read_i32(&self, va: u64) -> Option<i32> {
@@ -516,7 +758,7 @@ impl<'a> Module<'a> {
 
     pub fn read_u64(&self, va: u64) -> Option<u64> {
         self.bytes_at(va, 8)
-            .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+            .map(|b| u64::from_le_bytes(b[..].try_into().unwrap()))
     }
 
     /// A pointer-sized word.
@@ -566,9 +808,14 @@ impl<'a> Module<'a> {
         let rva = self.rva_of(va).ok_or(NameError::OutsideImage)?;
         let section = self.section_of_rva(rva).ok_or(NameError::OutsideImage)?;
         let start = (rva - section.rva) as usize;
-        let rest = section.bytes.get(start..).ok_or(NameError::OutsideImage)?;
-        let window = &rest[..rest.len().min(MAX_RTTI_NAME_LENGTH + 1)];
-        let end = memchr::memchr(0, window).ok_or(NameError::Unterminated {
+        let stop = start
+            .saturating_add(MAX_RTTI_NAME_LENGTH + 1)
+            .min(section.bytes.len());
+        let window = section
+            .bytes
+            .get(start..stop.max(start))
+            .ok_or(NameError::OutsideImage)?;
+        let end = memchr::memchr(0, &window).ok_or(NameError::Unterminated {
             cap: MAX_RTTI_NAME_LENGTH,
         })?;
         let name = &window[..end];
@@ -808,37 +1055,97 @@ impl Module<'_> {
 fn bury_sections(checkpoint: &Checkpoint<'_>, sections: Vec<SectionView<'_>>) {
     let owned: Vec<Vec<u8>> = sections
         .into_iter()
-        .filter_map(|section| match section.bytes {
-            Cow::Owned(bytes) => Some(bytes),
-            Cow::Borrowed(_) => None,
-        })
+        .flat_map(|section| section.bytes.into_owned_segments())
         .collect();
     checkpoint.bury(owned);
 }
 
-/// Every aligned `width`-byte word of `bytes` as `(offset, value)` — until
-/// `checkpoint` says the call is cancelled: it is asked once every
-/// [`WORDS_PER_ASK`] words, and a cancelled scan ends early (the caller's
-/// phase boundary then refuses the call; task R8).
+/// Every aligned `width`-byte word of `bytes` that is not zero fill far from
+/// anything held, as `(offset, value)` in order — until `checkpoint` says
+/// the call is cancelled: it is asked once every [`WORDS_PER_ASK`] words,
+/// and a cancelled scan ends early (the caller's phase boundary then
+/// refuses the call; task R8).
+///
+/// **The same answer as every word of the flat extent** (task FUZZ-F1),
+/// for every scan here: a word it leaves out is zero and has
+/// [`HALO_WORDS`] zero words on either side of it, and every scanner looks
+/// for non-zero values, or — the Rust header, the VTT runs — for a pattern
+/// of at most three consecutive words that a run of zero words ends.
 pub(crate) fn words<'b>(
-    bytes: &'b [u8],
+    bytes: &'b SectionBytes<'_>,
     width: usize,
     checkpoint: &'b Checkpoint<'_>,
 ) -> impl Iterator<Item = (usize, u64)> + 'b {
-    bytes
-        .chunks_exact(width)
-        .enumerate()
-        .map_while(move |(index, chunk)| {
-            if index % WORDS_PER_ASK == 0 && index != 0 && checkpoint.poll() {
-                return None;
-            }
-            let value = if width == 8 {
+    Words {
+        bytes,
+        width,
+        checkpoint,
+        spans: bytes.word_spans(width).spans.into_iter(),
+        at: 0,
+        end: 0,
+        fast: &[],
+        fast_at: 0,
+        index: 0,
+        stopped: false,
+    }
+}
+
+/// The iterator behind [`words`]: a span at a time, the words inside one
+/// segment read from its slice, the few at its edges and in its halo read
+/// through [`SectionBytes::read`].
+struct Words<'b, 'c, 'p> {
+    bytes: &'b SectionBytes<'c>,
+    width: usize,
+    checkpoint: &'b Checkpoint<'p>,
+    spans: std::vec::IntoIter<Range<usize>>,
+    at: usize,
+    end: usize,
+    /// The segment the last word came from, and its offset.
+    fast: &'b [u8],
+    fast_at: usize,
+    index: usize,
+    stopped: bool,
+}
+
+impl Iterator for Words<'_, '_, '_> {
+    type Item = (usize, u64);
+
+    fn next(&mut self) -> Option<(usize, u64)> {
+        if self.stopped {
+            return None;
+        }
+        while self.at >= self.end {
+            let span = self.spans.next()?;
+            self.at = span.start;
+            self.end = span.end;
+        }
+        if self.index.is_multiple_of(WORDS_PER_ASK) && self.index != 0 && self.checkpoint.poll() {
+            self.stopped = true;
+            return None;
+        }
+        let (at, width) = (self.at, self.width);
+        let inside =
+            |fast: &[u8], fast_at: usize| at >= fast_at && at + width <= fast_at + fast.len();
+        if !inside(self.fast, self.fast_at)
+            && let Some((start, bytes)) = self.bytes.segment_at(at)
+        {
+            self.fast = bytes;
+            self.fast_at = start;
+        }
+        let value = if inside(self.fast, self.fast_at) {
+            let chunk = &self.fast[at - self.fast_at..at - self.fast_at + width];
+            if width == 8 {
                 u64::from_le_bytes(chunk.try_into().unwrap())
             } else {
                 u64::from(u32::from_le_bytes(chunk.try_into().unwrap()))
-            };
-            Some((index * width, value))
-        })
+            }
+        } else {
+            self.bytes.word(at, width)
+        };
+        self.index += 1;
+        self.at += width;
+        Some((at, value))
+    }
 }
 
 /// How many words a scan reads between two asks of its checkpoint: a word
@@ -853,8 +1160,73 @@ const BYTES_PER_SEARCH: usize = 16 << 20;
 
 /// Every offset of `finder`'s needle in `bytes` — in order, each once — the
 /// search made in [`BYTES_PER_SEARCH`] pieces with the checkpoint asked
-/// between them; a cancelled search ends early.
+/// between them (and between segments); a cancelled search ends early.
+///
+/// **The same matches as the flat extent's** (task FUZZ-F1): each segment
+/// is searched, and a match that crosses a segment's edge — into zero fill,
+/// the needle ending (or beginning) in zero bytes, or into a touching
+/// segment — is found in a window of the needle's length on either side of
+/// the edge. A needle of zero bytes only would match in zero fill, which no
+/// scanner searches for.
 pub(crate) fn find_all<'b>(
+    finder: &'b memchr::memmem::Finder<'_>,
+    bytes: &'b SectionBytes<'_>,
+    checkpoint: &'b Checkpoint<'_>,
+) -> impl Iterator<Item = usize> + 'b {
+    let needle = finder.needle();
+    debug_assert!(needle.iter().any(|&b| b != 0), "a needle of zeros");
+    let n = needle.len();
+    let leads_with_zero = needle.first() == Some(&0);
+    // The matches in `range` that `keep` keeps, from a copy of the range.
+    let window = move |range: Range<usize>, keep: &dyn Fn(usize) -> bool| -> Vec<usize> {
+        let range = range.start..range.end.min(bytes.len());
+        let Some(copy) = bytes.get(range.clone()) else {
+            return Vec::new();
+        };
+        finder
+            .find_iter(&copy)
+            .map(|at| range.start + at)
+            .filter(|&at| keep(at))
+            .collect()
+    };
+    let mut last: Option<usize> = None;
+    bytes
+        .segments()
+        .iter()
+        .enumerate()
+        .map_while(move |(index, segment)| (index == 0 || !checkpoint.poll()).then_some(segment))
+        .flat_map(move |(start, segment)| {
+            let (start, end) = (*start, start + segment.len());
+            let leading = if leads_with_zero && n > 1 {
+                window(start.saturating_sub(n - 1)..start + n - 1, &|at| {
+                    at < start && at + n > start
+                })
+            } else {
+                Vec::new()
+            };
+            let trailing = if n > 1 {
+                window(end.saturating_sub(n - 1)..end + n - 1, &|at| {
+                    at < end && at + n > end
+                })
+            } else {
+                Vec::new()
+            };
+            leading
+                .into_iter()
+                .chain(find_in(finder, segment, checkpoint).map(move |at| start + at))
+                .chain(trailing)
+        })
+        .filter(move |&at| {
+            if last.is_some_and(|last| at <= last) {
+                return false;
+            }
+            last = Some(at);
+            true
+        })
+}
+
+/// [`find_all`] over one slice.
+fn find_in<'b>(
     finder: &'b memchr::memmem::Finder<'_>,
     bytes: &'b [u8],
     checkpoint: &'b Checkpoint<'_>,
@@ -1525,7 +1897,7 @@ mod tests {
                 SectionView {
                     name: ".text".to_string(),
                     rva: 0x1000,
-                    bytes: Cow::Owned(code),
+                    bytes: SectionBytes::whole(Cow::Owned(code)),
                     is_code: true,
                     initialised: true,
                     scanned: false,
@@ -1534,7 +1906,7 @@ mod tests {
                 SectionView {
                     name: ".rdata".to_string(),
                     rva: 0x2000,
-                    bytes: Cow::Owned(data),
+                    bytes: SectionBytes::whole(Cow::Owned(data)),
                     is_code: false,
                     initialised: true,
                     scanned: true,

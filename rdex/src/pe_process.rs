@@ -8,8 +8,8 @@
 //!
 //! # Relocations are applied before the memory is handed out
 //!
-//! [`PeImage`] relocates into its own flat buffer, and [`create_memory`] copies
-//! that buffer into a fresh [`OwnedMemory`]. The engine then wraps that in a
+//! [`PeImage`] relocates into its own image (a [`SparseImage`](crate::pe_image::SparseImage) since task FUZZ-F1), and [`create_memory`] copies
+//! that image into a fresh [`OwnedMemory`]. The engine then wraps that in a
 //! [`CowMemory`](remu64::memory::CowMemory), so every guest write lands in the
 //! overlay and the relocated image is the *base*.
 //!
@@ -37,7 +37,7 @@
 //! `rdex` is `#![deny(unsafe_code)]` with exactly one `#[allow]`ed block, the
 //! mmap keepalive in [`crate::minidump_memory`]. That block exists because a
 //! dump's bytes are borrowed from a mapping the loader does not own outright.
-//! A PE image's bytes are *ours*: `PeImage` owns a `Vec<u8>`, `OwnedMemory` owns
+//! A PE image's bytes are *ours*: `PeImage` owns its present bytes, `OwnedMemory` owns
 //! its regions, and the `Arc<dyn MemoryTrait>` this hands out owns everything it
 //! can be asked about. Nothing here needs a lifetime it cannot prove, so nothing
 //! here needs an escape hatch.
@@ -512,13 +512,13 @@ impl PeProcess {
 
         let cookie = Self::security_cookie_value(image.base(), image.is_64_bit());
         let (is_placeholder, bytes): (bool, Vec<u8>) = if image.is_64_bit() {
-            let held = u64::from_le_bytes(held.try_into().expect("eight bytes"));
+            let held = u64::from_le_bytes(held[..].try_into().expect("eight bytes"));
             (
                 held == DEFAULT_SECURITY_COOKIE_64,
                 cookie.to_le_bytes().to_vec(),
             )
         } else {
-            let held = u32::from_le_bytes(held.try_into().expect("four bytes"));
+            let held = u32::from_le_bytes(held[..].try_into().expect("four bytes"));
             (
                 held == DEFAULT_SECURITY_COOKIE_32,
                 (cookie as u32).to_le_bytes().to_vec(),

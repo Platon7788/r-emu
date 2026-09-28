@@ -125,7 +125,9 @@ fn mapped_writable(image: &PeImage) -> OwnedMemory {
             Permission::READ | Permission::WRITE,
         )
         .unwrap();
-    memory.write(image.base(), image.image()).unwrap();
+    memory
+        .write(image.base(), &image.image().to_flat())
+        .unwrap();
     memory
 }
 

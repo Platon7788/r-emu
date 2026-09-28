@@ -1,10 +1,18 @@
-//! The `pe_image` target's oracle (task FUZZ-F1): a file of arbitrary bytes
+//! The image doors' oracle (task FUZZ-F1), the inputs under
+//! `tests/fuzz_regressions/pe_image/` and `tests/fuzz_seeds/pe_image/`
+//! replayed through it by `tests/fuzz_regressions.rs`: a file of arbitrary bytes
 //! through the three readers whose buffers were sized by the `SizeOfImage`
 //! an image declares — `PeImage::load` (strict and lenient), the image read
 //! back out of memory (`PeImage::from_mapped_memory`, over the loaded
 //! image's own `as_memory`), and type recovery over a module view, from the
 //! image and from memory — each held to a memory bound that follows the
 //! bytes the file holds, not the size it declares.
+//!
+//! It is written as a fuzz oracle — no panic, every door measured, any bytes
+//! — and was run as a `cargo fuzz` target for task FUZZ-F1's report; the
+//! target is not in `rdex/fuzz/Cargo.toml`, whose target list xtask pins
+//! (`every_fuzz_target_the_manifest_declares_has_committed_seeds`), until
+//! that list takes it.
 //!
 //! # The bound
 //!
@@ -102,53 +110,41 @@ pub fn check(file: &[u8]) -> Result<Checked, String> {
     let present = present_pages(file);
     let limit = bound(file);
     let mut doors: Vec<(&'static str, Usage)> = Vec::new();
+    let (strict, usage) = measure(|| PeImage::load(file));
+    drop(strict);
+    doors.push(("PeImage::load", usage));
+    let (loaded, usage) = measure(|| PeImage::load_lenient(file));
+    doors.push(("PeImage::load_lenient", usage));
+    let mut size_of_image = 0;
+    if let Ok((image, _)) = loaded {
+        size_of_image = image.size_of_image();
+        let memory = image.as_memory();
+        let (read_back, usage) = measure(|| PeImage::from_mapped_memory(&memory, image.base()));
+        drop(read_back);
+        doors.push(("PeImage::from_mapped_memory", usage));
+        let (types, usage) =
+            measure(|| rdex::rtti::recover_types_from_memory(&memory, image.base(), None));
+        drop(types);
+        doors.push(("rtti::recover_types_from_memory", usage));
+        let (types, usage) = measure(|| rdex::rtti::recover_types(&image, None));
+        drop(types);
+        doors.push(("rtti::recover_types", usage));
+    }
     // Every door is measured and every excess named, not only the first.
-    let mut over: Vec<String> = Vec::new();
-    let mut hold = |door: &'static str, usage: Usage| -> Result<(), String> {
-        doors.push((door, usage));
-        if usage.peak as u64 > limit {
-            over.push(format!(
+    let over: Vec<String> = doors
+        .iter()
+        .filter(|(_, usage)| usage.peak as u64 > limit)
+        .map(|(door, usage)| {
+            format!(
                 "{door}: a file of {} bytes whose loader copies {present} bytes in pages held {} bytes at its peak, above the bound of {limit} (4 per byte copied, in pages, and {BASE})",
                 file.len(),
                 usage.peak
-            ));
-        }
-        Ok(())
-    };
-    let (strict, usage) = measure(|| PeImage::load(file));
-    drop(strict);
-    hold("PeImage::load", usage)?;
-    let (loaded, usage) = measure(|| PeImage::load_lenient(file));
-    hold("PeImage::load_lenient", usage)?;
-    let Ok((image, _)) = loaded else {
-        drop(hold);
-        return verdict(over, present, 0, doors);
-    };
-    let memory = image.as_memory();
-    let (read_back, usage) = measure(|| PeImage::from_mapped_memory(&memory, image.base()));
-    drop(read_back);
-    hold("PeImage::from_mapped_memory", usage)?;
-    let (types, usage) =
-        measure(|| rdex::rtti::recover_types_from_memory(&memory, image.base(), None));
-    drop(types);
-    hold("rtti::recover_types_from_memory", usage)?;
-    let (types, usage) = measure(|| rdex::rtti::recover_types(&image, None));
-    drop(types);
-    hold("rtti::recover_types", usage)?;
-    drop(hold);
-    verdict(over, present, image.size_of_image(), doors)
-}
-
-/// `Err` naming every door over its bound, or the input's figures.
-fn verdict(
-    over: Vec<String>,
-    present_pages: u64,
-    size_of_image: u64,
-    doors: Vec<(&'static str, Usage)>,
-) -> Result<Checked, String> {
+            )
+        })
+        .collect();
     if over.is_empty() {
         Ok(Checked {
-            present_pages,
+            present_pages: present,
             size_of_image,
             doors,
         })
@@ -157,7 +153,7 @@ fn verdict(
     }
 }
 
-/// The seeds of the `pe_image` target: fixtures a reader accepts, at both
+/// The `pe_image` seeds: fixtures a reader accepts, at both
 /// widths, and the shapes the findings were made of at a size the loader's
 /// copy governs.
 pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {

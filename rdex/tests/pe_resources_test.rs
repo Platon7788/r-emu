@@ -110,7 +110,10 @@ fn three_id_named_resources_are_read_with_their_entries_where_the_fixture_put_th
             }
         );
         assert_eq!(
-            &image.image()[data_rva as usize..data_rva as usize + wanted.data.len()],
+            &image
+                .image()
+                .get(data_rva as usize..data_rva as usize + wanted.data.len())
+                .unwrap()[..],
             &wanted.data[..],
             "the bytes at data_rva are the resource's"
         );

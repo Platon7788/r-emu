@@ -72,7 +72,10 @@ fn unaligned_blocks_are_read_by_the_loaders_count_named_and_applied() {
         vec!["PE1001"]
     );
     let pointer = u64::from_le_bytes(
-        moved.image()[DATA_RVA as usize..DATA_RVA as usize + 8]
+        moved
+            .image()
+            .get(DATA_RVA as usize..DATA_RVA as usize + 8)
+            .unwrap()[..]
             .try_into()
             .unwrap(),
     );
@@ -496,7 +499,10 @@ fn a_short_size_of_raw_data_maps_its_sector_as_far_as_the_file_goes() {
             .find(|f| f.name == "raw_size_short_of_a_sector")
             .unwrap();
         let image = PeImage::load(&whole.file).unwrap();
-        let data = &image.image()[DATA_RVA as usize..DATA_RVA as usize + 0x200];
+        let data = &image
+            .image()
+            .get(DATA_RVA as usize..DATA_RVA as usize + 0x200)
+            .unwrap()[..];
         assert_eq!(
             &data[0x10..0x20],
             &[
@@ -516,7 +522,10 @@ fn a_short_size_of_raw_data_maps_its_sector_as_far_as_the_file_goes() {
             .find(|f| f.name == "raw_size_truncated_file")
             .unwrap();
         let image = PeImage::load(&cut.file).unwrap();
-        let data = &image.image()[DATA_RVA as usize..DATA_RVA as usize + 0x200];
+        let data = &image
+            .image()
+            .get(DATA_RVA as usize..DATA_RVA as usize + 0x200)
+            .unwrap()[..];
         assert_eq!(
             &data[0x8..0x10],
             &[0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10]

@@ -759,8 +759,9 @@ mod host {
     fn type_descriptor_name(image: &PeImage, rva: u32) -> Option<String> {
         let offset = if image.is_64_bit() { 16 } else { 8 };
         let start = rva as usize + offset;
-        let bytes = image.image().get(start..)?;
-        let len = bytes.iter().take(4096).position(|b| *b == 0)?;
+        let stop = (start + 4096).min(image.image().len());
+        let bytes = image.image().get(start..stop.max(start))?;
+        let len = bytes.iter().position(|b| *b == 0)?;
         Some(String::from_utf8_lossy(&bytes[..len]).into_owned())
     }
 
@@ -1800,6 +1801,7 @@ mod host {
         assert!(
             !image
                 .image()
+                .to_flat()
                 .windows(19)
                 .any(|w| w == b"__CxxFrameHandler4\0"),
             "{label}: an x86 image names __CxxFrameHandler4"
@@ -1808,6 +1810,7 @@ mod host {
             names.rva_of("___CxxFrameHandler3").is_some()
                 || image
                     .image()
+                    .to_flat()
                     .windows(19)
                     .any(|w| w == b"__CxxFrameHandler3\0"),
             "{label}: no __CxxFrameHandler3 in the x86 image"

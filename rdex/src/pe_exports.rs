@@ -464,18 +464,13 @@ impl RvaSource for PeImage {
         u32::try_from(self.image().len()).unwrap_or(u32::MAX)
     }
     fn read(&self, rva: u32, into: &mut [u8]) -> Result<()> {
-        let start = rva as usize;
-        let end = start
-            .checked_add(into.len())
-            .filter(|&end| end <= self.image().len());
-        let Some(end) = end else {
+        if !self.image().read(rva as usize, into) {
             anyhow::bail!(
                 "RVA {rva:#x} with {} bytes runs past the mapped image ({:#x} bytes)",
                 into.len(),
                 self.image().len()
             );
-        };
-        into.copy_from_slice(&self.image()[start..end]);
+        }
         Ok(())
     }
     fn who(&self) -> String {

@@ -34,6 +34,11 @@ use anyhow::Result;
 
 use crate::pe_image::{PeImage, RelocationKind};
 use crate::pe_load_note::LoadNote;
+use crate::sparse_image::SparseImage;
+
+/// How many bytes of a block's entries the walk reads at a time: a page,
+/// 2,048 entries.
+const ENTRY_PAGE: usize = 4096;
 
 /// Where applying the blocks stopped and why — what
 /// `PeLoadError::MalformedRelocations` is built from when the blocks walked
@@ -224,12 +229,41 @@ pub trait RelocationSource {
     fn relocation_directory(&self) -> Option<(u32, u32)>;
 }
 
-impl RelocationSource for PeImage {
-    fn image_bytes(&self) -> &[u8] {
-        self.image()
+/// Where the walk reads the directory from: a [`RelocationSource`]'s flat
+/// bytes, or a [`PeImage`]'s sparse image (task FUZZ-F1, which took
+/// `RelocationSource` off `PeImage`: its bytes are no longer one slice).
+pub(crate) trait DirectoryBytes {
+    /// `IMAGE_DIRECTORY_ENTRY_BASERELOC` as `(rva, size)`, or `None`.
+    fn directory(&self) -> Option<(u32, u32)>;
+    /// The image's size in bytes.
+    fn image_len(&self) -> usize;
+    /// The `into.len()` bytes at `rva`, which the walk has checked lie
+    /// inside the directory, and the directory inside the image.
+    fn read_into(&self, rva: usize, into: &mut [u8]);
+}
+
+impl DirectoryBytes for &dyn RelocationSource {
+    fn directory(&self) -> Option<(u32, u32)> {
+        self.relocation_directory()
     }
-    fn relocation_directory(&self) -> Option<(u32, u32)> {
+    fn image_len(&self) -> usize {
+        self.image_bytes().len()
+    }
+    fn read_into(&self, rva: usize, into: &mut [u8]) {
+        into.copy_from_slice(&self.image_bytes()[rva..rva + into.len()]);
+    }
+}
+
+impl DirectoryBytes for PeImage {
+    fn directory(&self) -> Option<(u32, u32)> {
         self.data_directory(object::pe::IMAGE_DIRECTORY_ENTRY_BASERELOC)
+    }
+    fn image_len(&self) -> usize {
+        self.image().len()
+    }
+    fn read_into(&self, rva: usize, into: &mut [u8]) {
+        let read = self.image().read(rva, into);
+        debug_assert!(read, "inside the image");
     }
 }
 
@@ -237,14 +271,25 @@ impl RelocationSource for PeImage {
 /// walks them, with the leniencies named. An image with no relocation
 /// directory has no blocks.
 pub fn relocation_blocks(image: &PeImage) -> Result<(Vec<RelocationBlock>, Vec<LoadNote>)> {
-    relocation_blocks_of(image)
+    relocation_blocks_walk(image).map_err(|error| anyhow::anyhow!("{}", error.reason))
+}
+
+/// [`relocation_blocks`] with its refusal typed: what
+/// [`relocation_blocks_of_typed`] answers for a [`RelocationSource`],
+/// answered for a [`PeImage`] — which is not one since task FUZZ-F1, its
+/// bytes being a sparse image rather than one slice. The walk reads the
+/// directory through the image, a page of entries at a time.
+pub fn relocation_blocks_typed(
+    image: &PeImage,
+) -> std::result::Result<(Vec<RelocationBlock>, Vec<LoadNote>), RelocationWalkError> {
+    relocation_blocks_walk(image)
 }
 
 /// [`relocation_blocks`] over any [`RelocationSource`].
 pub fn relocation_blocks_of(
     source: &dyn RelocationSource,
 ) -> Result<(Vec<RelocationBlock>, Vec<LoadNote>)> {
-    relocation_blocks_walk(source).map_err(|error| anyhow::anyhow!("{}", error.reason))
+    relocation_blocks_walk(&source).map_err(|error| anyhow::anyhow!("{}", error.reason))
 }
 
 /// [`relocation_blocks_of`] with its refusal typed: which block, where, why
@@ -254,18 +299,17 @@ pub fn relocation_blocks_of(
 pub fn relocation_blocks_of_typed(
     source: &dyn RelocationSource,
 ) -> std::result::Result<(Vec<RelocationBlock>, Vec<LoadNote>), RelocationWalkError> {
-    relocation_blocks_walk(source)
+    relocation_blocks_walk(&source)
 }
 
 /// [`relocation_blocks_of_typed`]: the one walk.
-pub(crate) fn relocation_blocks_walk(
-    source: &dyn RelocationSource,
+pub(crate) fn relocation_blocks_walk<D: DirectoryBytes + ?Sized>(
+    source: &D,
 ) -> std::result::Result<(Vec<RelocationBlock>, Vec<LoadNote>), RelocationWalkError> {
-    let Some((directory_rva, directory_size)) = source.relocation_directory() else {
+    let Some((directory_rva, directory_size)) = source.directory() else {
         return Ok((Vec::new(), Vec::new()));
     };
-    let bytes = source.image_bytes();
-    let image_size = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+    let image_size = u32::try_from(source.image_len()).unwrap_or(u32::MAX);
     if directory_rva
         .checked_add(directory_size)
         .is_none_or(|end| end > image_size)
@@ -323,8 +367,10 @@ pub(crate) fn relocation_blocks_walk(
             ));
         }
         let at = (directory_rva + offset) as usize;
-        let page_rva = u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"));
-        let size_of_block = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().expect("4 bytes"));
+        let mut header = [0u8; 8];
+        source.read_into(at, &mut header);
+        let page_rva = u32::from_le_bytes(header[..4].try_into().expect("4 bytes"));
+        let size_of_block = u32::from_le_bytes(header[4..].try_into().expect("4 bytes"));
         // A zero `SizeOfBlock` is not a terminator. The brief expected it to
         // be one (`PE1002`); the host refused both fixtures that carry one
         // (2026-09-18, `loader_parity_oracle.rs`) — `ntdll` subtracts the
@@ -383,13 +429,17 @@ pub(crate) fn relocation_blocks_walk(
         }
         let count = (size_of_block - BLOCK_HEADER_SIZE) / 2;
         let entries_at = at + BLOCK_HEADER_SIZE as usize;
+        // Read a page of entries at a time into `page`, so the walk holds
+        // no copy of the table beside the entries it builds.
+        let mut page = [0u8; ENTRY_PAGE];
         let entries = (0..count as usize)
             .map(|index| {
-                let raw = u16::from_le_bytes(
-                    bytes[entries_at + 2 * index..entries_at + 2 * index + 2]
-                        .try_into()
-                        .expect("2 bytes"),
-                );
+                let at = 2 * index % ENTRY_PAGE;
+                if at == 0 {
+                    let left = 2 * (count as usize - index);
+                    source.read_into(entries_at + 2 * index, &mut page[..left.min(ENTRY_PAGE)]);
+                }
+                let raw = u16::from_le_bytes([page[at], page[at + 1]]);
                 (raw >> 12, raw & 0xfff)
             })
             .collect();
@@ -440,14 +490,52 @@ pub fn apply_relocations_recording(
         .map_err(|error| anyhow::anyhow!("{}", error.reason))
 }
 
+/// What the apply writes into (task FUZZ-F1): a flat buffer — the public
+/// [`apply_relocations`] — or a [`PeImage`]'s sparse image. The walk checks
+/// every site against [`target_len`](Self::target_len) before it loads or
+/// stores there.
+pub(crate) trait RelocationTarget {
+    /// The image's size in bytes.
+    fn target_len(&self) -> u64;
+    /// The `N` bytes at `at`, inside the image.
+    fn load<const N: usize>(&self, at: usize) -> [u8; N];
+    /// Write `bytes` at `at`, inside the image.
+    fn store(&mut self, at: usize, bytes: &[u8]);
+}
+
+impl RelocationTarget for [u8] {
+    fn target_len(&self) -> u64 {
+        self.len() as u64
+    }
+    fn load<const N: usize>(&self, at: usize) -> [u8; N] {
+        self[at..at + N].try_into().expect("inside the image")
+    }
+    fn store(&mut self, at: usize, bytes: &[u8]) {
+        self[at..at + bytes.len()].copy_from_slice(bytes);
+    }
+}
+
+impl RelocationTarget for SparseImage {
+    fn target_len(&self) -> u64 {
+        self.len() as u64
+    }
+    fn load<const N: usize>(&self, at: usize) -> [u8; N] {
+        self.read_array(at).expect("inside the image")
+    }
+    fn store(&mut self, at: usize, bytes: &[u8]) {
+        let written = self.write(at, bytes);
+        debug_assert!(written, "inside the image");
+    }
+}
+
 /// [`apply_relocations_recording`], the error saying which block the walk
 /// stopped at.
-pub(crate) fn apply_relocations_walk(
-    image: &mut [u8],
+pub(crate) fn apply_relocations_walk<T: RelocationTarget + ?Sized>(
+    image: &mut T,
     blocks: &[RelocationBlock],
     delta: u64,
 ) -> std::result::Result<(Vec<AppliedSite>, Vec<LoadNote>), RelocationApplyError> {
-    let image_size = image.len() as u64;
+    let image_size = image.target_len();
     let mut sites = Vec::new();
     let mut notes = Vec::new();
     // `(ULONG)Diff` in ntdll: the 16- and 32-bit forms use the low half.
@@ -501,14 +589,14 @@ pub(crate) fn apply_relocations_walk(
             match typ {
                 IMAGE_REL_BASED_ABSOLUTE => {}
                 IMAGE_REL_BASED_HIGH => {
-                    let old = u16::from_le_bytes(image[at..at + 2].try_into().expect("2 bytes"));
+                    let old = u16::from_le_bytes(image.load::<2>(at));
                     let value = (u32::from(old) << 16).wrapping_add(diff32);
-                    image[at..at + 2].copy_from_slice(&((value >> 16) as u16).to_le_bytes());
+                    image.store(at, &((value >> 16) as u16).to_le_bytes());
                 }
                 IMAGE_REL_BASED_LOW => {
-                    let old = u16::from_le_bytes(image[at..at + 2].try_into().expect("2 bytes"));
+                    let old = u16::from_le_bytes(image.load::<2>(at));
                     let value = (old as i16 as i32 as u32).wrapping_add(diff32);
-                    image[at..at + 2].copy_from_slice(&(value as u16).to_le_bytes());
+                    image.store(at, &(value as u16).to_le_bytes());
                 }
                 IMAGE_REL_BASED_HIGHADJ => {
                     let Some(&(addend_type, addend_offset)) = entries.next() else {
@@ -521,7 +609,7 @@ pub(crate) fn apply_relocations_walk(
                         ));
                     };
                     let addend = (addend_type << 12) | addend_offset;
-                    let old = u16::from_le_bytes(image[at..at + 2].try_into().expect("2 bytes"));
+                    let old = u16::from_le_bytes(image.load::<2>(at));
                     // The addend is ZERO-extended: `Temp += (ULONG)(*++NextOffset)`
                     // in ntdll as shipped. The WRK's `ldrreloc.c` sign-extends it
                     // (`(LONG)(*(PSHORT)NextOffset)`, "careful with the sign
@@ -533,16 +621,16 @@ pub(crate) fn apply_relocations_walk(
                         .wrapping_add(u32::from(addend))
                         .wrapping_add(diff32)
                         .wrapping_add(0x8000);
-                    image[at..at + 2].copy_from_slice(&((value >> 16) as u16).to_le_bytes());
+                    image.store(at, &((value >> 16) as u16).to_le_bytes());
                     high_adj += 1;
                 }
                 IMAGE_REL_BASED_HIGHLOW => {
-                    let old = u32::from_le_bytes(image[at..at + 4].try_into().expect("4 bytes"));
-                    image[at..at + 4].copy_from_slice(&old.wrapping_add(diff32).to_le_bytes());
+                    let old = u32::from_le_bytes(image.load::<4>(at));
+                    image.store(at, &old.wrapping_add(diff32).to_le_bytes());
                 }
                 IMAGE_REL_BASED_DIR64 => {
-                    let old = u64::from_le_bytes(image[at..at + 8].try_into().expect("8 bytes"));
-                    image[at..at + 8].copy_from_slice(&old.wrapping_add(delta).to_le_bytes());
+                    let old = u64::from_le_bytes(image.load::<8>(at));
+                    image.store(at, &old.wrapping_add(delta).to_le_bytes());
                 }
                 _ => unreachable!("refused above"),
             }

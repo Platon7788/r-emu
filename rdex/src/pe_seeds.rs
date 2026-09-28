@@ -432,9 +432,7 @@ pub fn xfg_hash_of(image: &PeImage, rva: u32) -> Option<u64> {
     if !image.is_code_rva(before) || !image.is_code_rva(rva) {
         return None;
     }
-    let start = before as usize;
-    let bytes = image.image().get(start..start + 8)?;
-    Some(u64::from_le_bytes(bytes.try_into().ok()?))
+    image.image().read_u64(before as usize)
 }
 
 /// The funclets a scope table names, as seeds above `base`: every

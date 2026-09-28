@@ -384,7 +384,7 @@ pub(crate) fn thunk_body(module: &Module<'_>, slot: u64) -> Option<(u64, i64)> {
     let mut subobject_offset: i64 = 0;
     for _ in 0..QI_THUNK_HOPS {
         let bytes = module.bytes_at(at, 16).or_else(|| module.bytes_at(at, 8))?;
-        let mut decoder = Decoder::with_ip(64, bytes, at, DecoderOptions::NONE);
+        let mut decoder = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE);
         let first = decoder.decode();
         let (adjust, jump) = if matches!(first.mnemonic(), Mnemonic::Sub | Mnemonic::Add)
             && first.op0_kind() == OpKind::Register
@@ -426,7 +426,7 @@ pub(crate) fn query_interface(module: &Module<'_>, slot: u64) -> Option<QueryInt
             if section.is_code {
                 return None;
             }
-            let bytes: [u8; 16] = module.bytes_at(va, 16)?.try_into().ok()?;
+            let bytes: [u8; 16] = module.bytes_at(va, 16)?[..].try_into().ok()?;
             Some((va, bytes))
         })
         .collect();
@@ -456,7 +456,7 @@ pub(crate) fn query_interface(module: &Module<'_>, slot: u64) -> Option<QueryInt
                         if section.is_code {
                             return None;
                         }
-                        Some((va, module.bytes_at(va, 16)?.try_into().ok()?))
+                        Some((va, module.bytes_at(va, 16)?[..].try_into().ok()?))
                     })
                     .collect();
                 unknown(&callee, &callee_iids)
@@ -521,7 +521,7 @@ fn scan_body(module: &Module<'_>, va: u64) -> Option<Body> {
         .binary_search_by_key(&rva, |f| f.begin)
         .is_ok();
     let bytes = module.bytes_at(va, usize::try_from(end.checked_sub(va)?).ok()?)?;
-    let mut decoder = Decoder::with_ip(64, bytes, va, DecoderOptions::NONE);
+    let mut decoder = Decoder::with_ip(64, &bytes, va, DecoderOptions::NONE);
     // Registers holding the IID pointer (`rdx` on entry, and its copies);
     // registers holding a half loaded from it (0 or 8).
     let mut riid: Vec<Register> = vec![Register::RDX];
@@ -655,7 +655,7 @@ pub(crate) fn takes_only_this(module: &Module<'_>, slot: u64) -> bool {
         Register::R9 => Some(2),
         _ => None,
     };
-    let mut decoder = Decoder::with_ip(64, bytes, at, DecoderOptions::NONE);
+    let mut decoder = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE);
     let mut info = iced_x86::InstructionInfoFactory::new();
     let mut written = [false; 3];
     for _ in 0..THIS_ONLY_WINDOW {
@@ -734,7 +734,7 @@ pub(crate) fn forwards_to(module: &Module<'_>, slot: u64) -> Option<u64> {
     let end = module.base.saturating_add(u64::from(section.end_rva()));
     let len = end.saturating_sub(at).min(256) as usize;
     let bytes = module.bytes_at(at, len)?;
-    let mut decoder = Decoder::with_ip(64, bytes, at, DecoderOptions::NONE);
+    let mut decoder = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE);
     let mut vptrs: Vec<Register> = Vec::new();
     let mut method: Option<(Register, u64)> = None;
     for _ in 0..FORWARD_WINDOW {

@@ -457,7 +457,10 @@ mod oracle {
                 // SAFETY: the region is committed and readable and
                 // `length` stays inside it.
                 let host = unsafe { core::slice::from_raw_parts(address as *const u8, length) };
-                let mine = &ours.image()[rva as usize..rva as usize + length];
+                let mine = &ours
+                    .image()
+                    .get(rva as usize..rva as usize + length)
+                    .unwrap()[..];
                 for (offset, (host_byte, my_byte)) in host.iter().zip(mine).enumerate() {
                     if host_byte == my_byte {
                         continue;
@@ -1276,7 +1279,8 @@ mod oracle {
             }
 
             let mut changed = 0u64;
-            for (rva, (before, after)) in first.image().iter().zip(second.image()).enumerate() {
+            let (first_flat, second_flat) = (first.image().to_flat(), second.image().to_flat());
+            for (rva, (before, after)) in first_flat.iter().zip(&second_flat).enumerate() {
                 if before == after {
                     continue;
                 }
@@ -1293,23 +1297,34 @@ mod oracle {
                 let at = site.rva as usize;
                 match site.kind {
                     RelocationKind::Absolute => assert_eq!(
-                        first.image()[at],
-                        second.image()[at],
+                        first_flat[at], second_flat[at],
                         "`{path}`: an ABSOLUTE relocation at {at:#x} changed a byte"
                     ),
                     RelocationKind::HighLow => {
-                        let before =
-                            u32::from_le_bytes(first.image()[at..at + 4].try_into().unwrap());
-                        let after =
-                            u32::from_le_bytes(second.image()[at..at + 4].try_into().unwrap());
+                        let before = u32::from_le_bytes(
+                            first.image().get(at..at + 4).unwrap()[..]
+                                .try_into()
+                                .unwrap(),
+                        );
+                        let after = u32::from_le_bytes(
+                            second.image().get(at..at + 4).unwrap()[..]
+                                .try_into()
+                                .unwrap(),
+                        );
                         assert_eq!(after, before.wrapping_add(delta as u32));
                         moved += 1;
                     }
                     RelocationKind::Dir64 => {
-                        let before =
-                            u64::from_le_bytes(first.image()[at..at + 8].try_into().unwrap());
-                        let after =
-                            u64::from_le_bytes(second.image()[at..at + 8].try_into().unwrap());
+                        let before = u64::from_le_bytes(
+                            first.image().get(at..at + 8).unwrap()[..]
+                                .try_into()
+                                .unwrap(),
+                        );
+                        let after = u64::from_le_bytes(
+                            second.image().get(at..at + 8).unwrap()[..]
+                                .try_into()
+                                .unwrap(),
+                        );
                         assert_eq!(
                             after,
                             before.wrapping_add(delta),

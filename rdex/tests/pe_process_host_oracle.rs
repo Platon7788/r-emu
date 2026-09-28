@@ -730,7 +730,11 @@ mod oracle {
                 "`{path}`'s load config is {config_size:#x} bytes, too small to hold SecurityCookie"
             );
             let at = config_rva as usize + Self::SECURITY_COOKIE_OFFSET;
-            let cookie_va = u64::from_le_bytes(image.image()[at..at + 8].try_into().unwrap());
+            let cookie_va = u64::from_le_bytes(
+                image.image().get(at..at + 8).unwrap()[..]
+                    .try_into()
+                    .unwrap(),
+            );
             assert_ne!(
                 cookie_va, 0,
                 "`{path}` declares no SecurityCookie, so the byte the host randomises could not be \
@@ -749,7 +753,7 @@ mod oracle {
 
             let mut delay_load_protected = Vec::new();
             if let Some((delay_rva, delay_size)) = image.data_directory(Self::DELAY_IMPORT) {
-                let bytes = image.image();
+                let bytes = image.image().to_flat();
                 let mut offset = delay_rva as usize;
                 let end = (delay_rva as usize + delay_size as usize).min(bytes.len());
                 while offset + Self::DELAY_DESCRIPTOR <= end {
@@ -824,13 +828,19 @@ mod oracle {
         // The structure's own `Size`, not the directory's: `jscript9.dll`
         // declares a 0x40-byte directory around a 0xC4-byte structure, and
         // Windows reads the cookie out of it.
-        let size = u32::from_le_bytes(image.image()[at..at + 4].try_into().unwrap());
+        let size = u32::from_le_bytes(
+            image.image().get(at..at + 4).unwrap()[..]
+                .try_into()
+                .unwrap(),
+        );
         if u64::from(size) < LOAD_CONFIG32_SECURITY_COOKIE + 4 {
             return None;
         }
         let at = at + LOAD_CONFIG32_SECURITY_COOKIE as usize;
         let va = u64::from(u32::from_le_bytes(
-            image.image()[at..at + 4].try_into().unwrap(),
+            image.image().get(at..at + 4).unwrap()[..]
+                .try_into()
+                .unwrap(),
         ));
         if va == 0 {
             return None;
@@ -937,7 +947,7 @@ mod oracle {
             // image-resource one: position-independent code reads this field to
             // find itself.
             let (field, width) = process.image().image_base_field();
-            let ours = &process.image().image()[field..field + width];
+            let ours = &process.image().image().get(field..field + width).unwrap()[..];
             // SAFETY: `field` is inside the mapped header, which the host
             // committed.
             let theirs =
@@ -1388,7 +1398,10 @@ mod oracle {
                 .data_directory(Exclusions::LOAD_CONFIG)
                 .expect("read_pe_load_config found it");
             let file_placeholder = u64::from_le_bytes(
-                image.image()[cookie_rva as usize..cookie_rva as usize + 8]
+                image
+                    .image()
+                    .get(cookie_rva as usize..cookie_rva as usize + 8)
+                    .unwrap()[..]
                     .try_into()
                     .unwrap(),
             );
@@ -1524,12 +1537,16 @@ mod oracle {
                 .unwrap_or_else(|| panic!("`{path}` names no SecurityCookie"));
             let cookie_rva = cookie_va - image.base();
             let at = cookie_rva as usize;
-            let file_cookie = u32::from_le_bytes(image.image()[at..at + 4].try_into().unwrap());
+            let file_cookie = u32::from_le_bytes(
+                image.image().get(at..at + 4).unwrap()[..]
+                    .try_into()
+                    .unwrap(),
+            );
             assert_eq!(
                 file_cookie, DEFAULT_SECURITY_COOKIE_32,
                 "`{path}`: the four bytes at the PE32 SecurityCookie RVA {cookie_rva:#x} are {file_cookie:#x}, not the PE32 placeholder — the 32-bit offset does not name the cookie"
             );
-            let after = image.image()[at + 4..at + 8].to_vec();
+            let after = image.image().get(at + 4..at + 8).unwrap()[..].to_vec();
             let (seh_table, seh_count) = config
                 .se_handler_table
                 .unwrap_or_else(|| panic!("`{path}`'s structure stops before SEHandlerTable"));
@@ -1932,7 +1949,10 @@ mod oracle {
                     // stays inside it.
                     let theirs =
                         unsafe { core::slice::from_raw_parts(address as *const u8, length) };
-                    let mine = &ours.image()[rva as usize..rva as usize + length];
+                    let mine = &ours
+                        .image()
+                        .get(rva as usize..rva as usize + length)
+                        .unwrap()[..];
                     for (offset, (host_byte, our_byte)) in theirs.iter().zip(mine).enumerate() {
                         if host_byte == our_byte {
                             continue;
@@ -2278,7 +2298,7 @@ mod oracle {
             let (rva, _) = image
                 .data_directory(TLS_DIRECTORY)
                 .expect("tls_directory answered Some, so the directory exists");
-            let bytes = image.image();
+            let bytes = image.image().to_flat();
             let at = rva as usize;
             if at + 32 + 8 <= bytes.len() {
                 let as_64 =
@@ -2570,7 +2590,7 @@ mod oracle {
             // bytes at optional-header offset 28 rather than eight at 24.
             let (field, width) = process.image().image_base_field();
             assert_eq!(width, 4, "`{path}`: a PE32 ImageBase field is four bytes");
-            let ours = &process.image().image()[field..field + width];
+            let ours = &process.image().image().get(field..field + width).unwrap()[..];
             // SAFETY: `field` is inside the mapped header, which the host
             // committed.
             let theirs =

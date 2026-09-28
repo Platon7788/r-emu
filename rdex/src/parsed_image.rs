@@ -367,9 +367,8 @@ fn not_this_images_table(image: &PeImage, functions: &[PeRuntimeFunction]) -> Op
     let entry = |index: usize| {
         let at = rva as usize + index * RUNTIME_FUNCTION_SIZE;
         bytes
-            .get(at..at + RUNTIME_FUNCTION_SIZE)
-            .and_then(|slice| <&[u8; RUNTIME_FUNCTION_SIZE]>::try_from(slice).ok())
-            .map(PeRuntimeFunction::from_bytes)
+            .read_array::<RUNTIME_FUNCTION_SIZE>(at)
+            .map(|entry| PeRuntimeFunction::from_bytes(&entry))
     };
     if len > 0 {
         for index in [0, len - 1] {

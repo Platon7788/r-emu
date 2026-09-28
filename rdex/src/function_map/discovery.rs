@@ -98,17 +98,24 @@ impl Budget {
 /// image. `None` for an invalid instruction or one that would cross `end`.
 fn decode_at(image: &PeImage, bitness: u32, rva: u32, end: u32) -> Option<Instruction> {
     let bytes = image.image();
-    let end = (end as usize).min(bytes.len());
     let start = rva as usize;
+    // An instruction is at most 15 bytes: the decoder is handed no more,
+    // borrowed from the image's run or copied across the edge of one.
+    let end = (end as usize)
+        .min(bytes.len())
+        .min(start.saturating_add(LONGEST_INSTRUCTION));
     let slice = bytes.get(start..end)?;
     if slice.is_empty() {
         return None;
     }
     let ip = image.base().checked_add(u64::from(rva))?;
-    let mut decoder = Decoder::with_ip(bitness, slice, ip, DecoderOptions::NONE);
+    let mut decoder = Decoder::with_ip(bitness, &slice, ip, DecoderOptions::NONE);
     let instruction = decoder.decode();
     (!instruction.is_invalid()).then_some(instruction)
 }
+
+/// The longest x86 instruction, in bytes.
+const LONGEST_INSTRUCTION: usize = 15;
 
 /// The RVA of a near branch's target, when it lies inside the image.
 fn near_target(image: &PeImage, instruction: &Instruction) -> Option<u32> {
@@ -259,7 +266,35 @@ pub enum PdataStart {
 /// except an entry longer than the window that is filler end to end
 /// (`AllFiller` with the whole entry, code with the window).
 pub fn pdata_start(code: &[u8], begin: u32, end: u32, is_64_bit: bool) -> PdataStart {
-    pdata_start_in(code, begin, end, is_64_bit, 0, &mut |_| true)
+    let read = |offset: usize, into: &mut [u8]| {
+        into.copy_from_slice(&code[offset..offset + into.len()]);
+    };
+    let code = Code {
+        len: code.len(),
+        read: &read,
+    };
+    pdata_start_in(&code, begin, end, is_64_bit, 0, &mut |_| true)
+}
+
+/// The bytes [`pdata_start`]'s rule reads, from `begin` on: `len` of them,
+/// read into the caller's buffer on demand (task FUZZ-F1) — a slice, or a
+/// [`PeImage`]'s sparse image, which is not one.
+struct Code<'c> {
+    /// How many bytes there are from `begin` on.
+    len: usize,
+    /// Fill the buffer with the bytes at an offset from `begin`, inside
+    /// `len`.
+    read: &'c dyn Fn(usize, &mut [u8]),
+}
+
+impl Code<'_> {
+    fn byte(&self, offset: usize) -> Option<u8> {
+        (offset < self.len).then(|| {
+            let mut byte = [0u8];
+            (self.read)(offset, &mut byte);
+            byte[0]
+        })
+    }
 }
 
 /// [`pdata_start`] on `image`, the decode of the `nop`s after the run charged
@@ -273,9 +308,17 @@ pub(super) fn pdata_start_charged(
     end: u32,
     budget: &mut Budget,
 ) -> PdataStart {
-    let code = image.image().get(begin as usize..).unwrap_or(&[]);
+    let bytes = image.image();
+    let from = begin as usize;
+    let read = |offset: usize, into: &mut [u8]| {
+        bytes.read(from + offset, into);
+    };
+    let code = Code {
+        len: bytes.len().saturating_sub(from),
+        read: &read,
+    };
     pdata_start_in(
-        code,
+        &code,
         begin,
         end,
         image.is_64_bit(),
@@ -295,7 +338,7 @@ pub(super) fn pdata_start_charged(
 /// instruction's length and says whether it could; `base` only sets the
 /// decoder's instruction pointer.
 fn pdata_start_in(
-    code: &[u8],
+    code: &Code<'_>,
     begin: u32,
     end: u32,
     is_64_bit: bool,
@@ -304,10 +347,9 @@ fn pdata_start_in(
 ) -> PdataStart {
     let byte_at = |rva: u32| {
         rva.checked_sub(begin)
-            .and_then(|offset| code.get(offset as usize))
-            .copied()
+            .and_then(|offset| code.byte(offset as usize))
     };
-    if code.first() != Some(&INT3) {
+    if code.byte(0) != Some(INT3) {
         return PdataStart::AtBegin;
     }
     let ceiling = begin.saturating_add(MAX_PDATA_FILLER_RUN).min(end);
@@ -346,7 +388,7 @@ fn pdata_start_in(
 /// from `begin` on) does not hold, or a `charge` that cannot pay are all "not
 /// filler": the entry is taken to hold code.
 fn nops_to_end(
-    code: &[u8],
+    code: &Code<'_>,
     begin: u32,
     from: u32,
     end: u32,
@@ -358,15 +400,21 @@ fn nops_to_end(
         return false;
     }
     let (low, high) = ((from - begin) as usize, (end - begin) as usize);
-    if high > code.len() {
+    if high > code.len {
         return false;
     }
-    let slice = &code[low..high];
     let bitness = if is_64_bit { 64 } else { 32 };
-    let ip = base.wrapping_add(u64::from(from));
-    let mut decoder = Decoder::with_ip(bitness, slice, ip, DecoderOptions::NONE);
-    while decoder.can_decode() {
-        let instruction = decoder.decode();
+    // One instruction at a time, each from a window of at most 15 bytes
+    // ending no later than `end`: what one decoder over `low..high` decodes,
+    // without the range held whole (task FUZZ-F1).
+    let mut window = [0u8; LONGEST_INSTRUCTION];
+    let mut at = low;
+    while at < high {
+        let len = LONGEST_INSTRUCTION.min(high - at);
+        (code.read)(at, &mut window[..len]);
+        let ip = base.wrapping_add(u64::from(begin) + at as u64);
+        let instruction =
+            Decoder::with_ip(bitness, &window[..len], ip, DecoderOptions::NONE).decode();
         if !charge(instruction.len() as u64) {
             return false;
         }
@@ -375,6 +423,7 @@ fn nops_to_end(
         {
             return false;
         }
+        at += instruction.len();
     }
     true
 }
@@ -584,14 +633,29 @@ pub(super) fn delay_load_stubs(
         }
         let start = section.rva as usize;
         let end = (section.end_rva() as usize).min(bytes.len());
-        let Some(code) = bytes.get(start..end) else {
+        if start >= end {
             continue;
-        };
-        for at in memchr::memmem::find_iter(code, &[0x48, 0x8D, 0x05]) {
+        }
+        // The section's present bytes (task FUZZ-F1): the pattern holds no
+        // zero byte, so it lies inside one stretch or nowhere; a stub read
+        // past a stretch reads the zero fill after it, as it did in the flat
+        // image.
+        let found = bytes
+            .stretches(start..end)
+            .into_iter()
+            .flat_map(|(rva, code)| {
+                memchr::memmem::find_iter(&code, &[0x48, 0x8D, 0x05])
+                    .map(|at| rva + at - start)
+                    .collect::<Vec<usize>>()
+            });
+        for at in found {
             if stride.tick() {
                 break;
             }
-            let Some(stub) = code.get(at..at + 12) else {
+            let Some(stub) = (at + 12 <= end - start)
+                .then(|| bytes.read_array::<12>(start + at))
+                .flatten()
+            else {
                 continue;
             };
             if stub[7] != 0xE9 {
@@ -741,11 +805,7 @@ pub(super) fn relocated_code_pointers(
                 continue;
             };
             let start = site as usize;
-            let Some(raw) = start
-                .checked_add(8)
-                .and_then(|end| bytes.get(start..end))
-                .and_then(|raw| <[u8; 8]>::try_from(raw).ok())
-            else {
+            let Some(raw) = bytes.read_array::<8>(start) else {
                 continue;
             };
             let target = u64::from_le_bytes(raw)
