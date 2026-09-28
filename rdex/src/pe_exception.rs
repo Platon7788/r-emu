@@ -469,20 +469,65 @@ pub(crate) fn read_mapped_table(
                 base,
                 rva: directory_rva,
             })?;
-    // A page at a time: the size is the directory's claim inside a declared
-    // `SizeOfImage`, and reserving it whole held 16 MiB for a module whose
-    // memory held its headers only (task FUZZ fix round 1).
-    let bytes = crate::read_in_pieces::read_in_pieces(directory_size as usize, |at, into| {
-        memory.read(start.saturating_add(at as u64), into)
-    })
-    .map_err(|error| PeExceptionError::Unreadable {
-        base,
-        rva: directory_rva,
-        size: directory_size,
-        address: start,
-        reason: error.to_string(),
-    })?;
-    decode_table(&bytes, directory_rva)
+    // A page of entries at a time, each decoded as it is read (task FUZZ-F1
+    // round 1): the table is not held as bytes beside its entries, and once
+    // an entry is out of order none after it is kept — the refusal is
+    // decided — so a declared size over the zero fill of a module (every
+    // entry zero, the second already out of order) holds two entries, not
+    // 9.4 MB of bytes and as many of entries. The rest of the table is still
+    // read, a stretch of zero fill stepped over (MemoryTrait::stretch_at),
+    // so an unreadable page is refused as it was: that refusal comes first.
+    const PAGE: usize = RUNTIME_FUNCTION_SIZE * 341;
+    let mut page = [0u8; PAGE];
+    let mut table: Vec<PeRuntimeFunction> = Vec::new();
+    let mut unsorted: Option<PeExceptionError> = None;
+    let size = directory_size as usize;
+    let mut at = 0usize;
+    while at < size {
+        let address = start.saturating_add(at as u64);
+        if unsorted.is_some()
+            && let remu64::memory::Stretch::Zero { end } = memory.stretch_at(address)
+        {
+            let skip = usize::try_from(end.saturating_sub(address)).unwrap_or(usize::MAX);
+            let skip = skip.min(size - at) / RUNTIME_FUNCTION_SIZE * RUNTIME_FUNCTION_SIZE;
+            if skip > 0 {
+                at += skip;
+                continue;
+            }
+        }
+        let len = PAGE.min(size - at);
+        memory
+            .read(address, &mut page[..len])
+            .map_err(|error| PeExceptionError::Unreadable {
+                base,
+                rva: directory_rva,
+                size: directory_size,
+                address: start,
+                reason: error.to_string(),
+            })?;
+        if unsorted.is_none() {
+            for entry in page[..len].as_chunks::<RUNTIME_FUNCTION_SIZE>().0 {
+                let entry = PeRuntimeFunction::from_bytes(entry);
+                if let Some(previous) = table.last()
+                    && entry.begin <= previous.begin
+                {
+                    unsorted = Some(PeExceptionError::NotSorted {
+                        rva: directory_rva,
+                        first_unsorted: table.len(),
+                        begin: entry.begin,
+                        previous_begin: previous.begin,
+                    });
+                    break;
+                }
+                table.push(entry);
+            }
+        }
+        at += len;
+    }
+    match unsorted {
+        Some(error) => Err(error),
+        None => Ok(table),
+    }
 }
 
 /// The size rule both readers share: a directory is a whole number of entries.
