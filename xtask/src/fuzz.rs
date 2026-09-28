@@ -321,7 +321,8 @@ mod tests {
                 "pointer_tables",
                 "pe_relocations",
                 "minidump_streams",
-                "demangle"
+                "demangle",
+                "pe_image"
             ]
         );
         for target in &targets {

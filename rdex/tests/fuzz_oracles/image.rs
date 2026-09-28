@@ -8,11 +8,15 @@
 //! image and from memory — each held to a memory bound that follows the
 //! bytes the file holds, not the size it declares.
 //!
-//! It is written as a fuzz oracle — no panic, every door measured, any bytes
-//! — and was run as a `cargo fuzz` target for task FUZZ-F1's report; the
-//! target is not in `rdex/fuzz/Cargo.toml`, whose target list xtask pins
-//! (`every_fuzz_target_the_manifest_declares_has_committed_seeds`), until
-//! that list takes it.
+//! It is the `pe_image` fuzz target's oracle too
+//! (`rdex/fuzz/fuzz_targets/pe_image.rs`, `cargo xtask fuzz pe_image`, task
+//! FUZZ-F1 round 1): no panic, every door measured, any bytes.
+//!
+//! Round 1 added the doors over a dump (an `OwnedMemory` mapping only the
+//! image's present pages), the relocation walk and a moved load, and a CPU
+//! bound over all the doors, [`WORK`], linear in the bytes the loader
+//! copies: before round 1 the page walks followed the `SizeOfImage` the
+//! header declared.
 //!
 //! # The bound
 //!
@@ -107,7 +111,9 @@ pub fn bound(file: &[u8]) -> u64 {
 /// This thread's CPU time per byte the loader copies (in pages), and per
 /// input, that [`check`] allows over all its doors together (task FUZZ-F1
 /// round 1): measured in the replay's debug build over the committed seeds
-/// and findings, then ten times that. Before round 1 a door read every page
+/// and findings once round 1's walks followed the bytes present — at most
+/// 4.1 ms an input (`guard-cf-table-in-zero-fill`, 8 KiB present), at most
+/// 0.5 µs a byte — then about ten times each. Before round 1 a door read every page
 /// the header declared — 1.1 s for `from_mapped_memory` and 4.5 s for type
 /// recovery from memory, in a release build, over a 1.5 KB file declaring
 /// 1 GiB — and its CPU followed `SizeOfImage`, which no allocation shows.
@@ -117,9 +123,9 @@ pub const WORK: super::work::Linear = super::work::Linear {
 };
 
 /// See [`WORK`].
-const CPU_PER_BYTE_NS: u64 = 2_000;
+const CPU_PER_BYTE_NS: u64 = 5_000;
 /// See [`WORK`].
-const CPU_BASE_MS: u64 = 250;
+const CPU_BASE_MS: u64 = 50;
 
 /// What one door did: its allocations and this thread's CPU for it.
 #[derive(Debug, Clone, Copy)]

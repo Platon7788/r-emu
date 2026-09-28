@@ -193,7 +193,10 @@ fn bless_the_pointer_tables_fuzz_seeds() {
 /// 3 GiB. The third, found by the oracle under `cargo fuzz`, is mapped at
 /// `ImageBase` 0xffff_ffff_ffff_ff7f with a `SizeOfImage` of 0x5000: its end
 /// is past the address space, and the arithmetic of a region, then of the
-/// RTTI scan, overflowed; the loader refuses it now.
+/// RTTI scan, overflowed; the loader refuses it now. Round 1 added four:
+/// export names and a Guard CF table read from zero fill (18 MB each), a
+/// relocation block reaching 64 MiB into zero fill (134 MB, 403 MB moved),
+/// and a CPU bound under which the 1 GiB findings took seconds.
 #[test]
 fn every_pe_image_finding_and_seed_holds_to_its_oracle() {
     let (regressions, seeds) = replay("pe_image", |bytes| {
@@ -211,8 +214,8 @@ fn every_pe_image_finding_and_seed_holds_to_its_oracle() {
         })
     });
     assert!(
-        regressions >= 2 && seeds > 0,
-        "the pe_image target replayed {regressions} regression(s) and {seeds} seed(s) from rdex/tests/fuzz_regressions/pe_image and rdex/tests/fuzz_seeds/pe_image: the findings of task FUZZ-F1 are two, and a replay of nothing proves nothing"
+        regressions >= 6 && seeds > 0,
+        "the pe_image target replayed {regressions} regression(s) and {seeds} seed(s) from rdex/tests/fuzz_regressions/pe_image and rdex/tests/fuzz_seeds/pe_image: the findings of task FUZZ-F1 are six, and a replay of nothing proves nothing"
     );
     eprintln!("pe_image: {regressions} regression(s) and {seeds} seed(s) replayed");
 }
