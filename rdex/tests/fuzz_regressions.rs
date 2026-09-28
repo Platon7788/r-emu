@@ -226,7 +226,8 @@ fn every_pe_image_finding_and_seed_holds_to_its_oracle() {
 fn bless_the_pe_image_inputs() {
     use fuzz_oracles::pe_fixture::{
         DIRECTORY_BASERELOC, Fixture, IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_READ,
-        RELOC_RVA, Section, TEXT_RVA,
+        LOAD_CONFIG_64_THROUGH_GUARD_FLAGS, LoadConfig, PREFERRED_BASE_64, RELOC_RVA, Section,
+        TEXT_RVA, build_load_config_blob,
     };
     let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let write = |dir: &str, name: &str, bytes: &[u8]| {
@@ -282,6 +283,29 @@ fn bless_the_pe_image_inputs() {
             .section(reloc)
             .directory(DIRECTORY_BASERELOC, RELOC_RVA, 0x0400_0000)
             .build(),
+    );
+    // Round 1: a Guard CF function table of a million 5-byte entries,
+    // declared at an address in the zero fill of its section.
+    let config = LoadConfig {
+        size: LOAD_CONFIG_64_THROUGH_GUARD_FLAGS,
+        security_cookie: 0,
+        se_handler_table: (0, 0),
+        guard_cf_check_function_pointer: 0,
+        guard_cf_function_table: (PREFERRED_BASE_64 + 0x3000, 1_000_000),
+        guard_flags: 1 << 28,
+    };
+    let mut guard = Fixture::x64()
+        .size_of_image(0x0060_2000)
+        .load_config(&build_load_config_blob(true, &config));
+    guard
+        .sections
+        .last_mut()
+        .expect("the load config section")
+        .virtual_size = 0x0060_0000;
+    write(
+        "tests/fuzz_regressions/pe_image",
+        "guard-cf-table-in-zero-fill",
+        &guard.build(),
     );
     // Round 1: a PE32 of 1 GiB whose code is one `ret` at its entry point —
     // the x86 call walk kept a bit for every byte of SizeOfImage.
