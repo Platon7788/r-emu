@@ -80,9 +80,10 @@ pinned.
 | a wide string literal with an odd or overrun byte count is refused | LLVM `d4c16424cf29` | 0 (2 LLVM invalid inputs refused one step earlier) |
 | `__ptrauth(key, address, extra)` after a pointer's qualifiers | LLVM `a3283a92aea1` | 0 |
 | an array type's RTTI descriptor takes the `$$B` array marker (`??_R0$$BY0A@H@8`, `.$$BY0A@H`), which LLVM accepts only in a template argument | dbghelp; rdex's RTTI reader finds these for thrown and caught array types | 0 (refused before) |
+| `?__I` is the `managed vector copy constructor iterator` (LLVM's table says `vbase`, the name of `?__H`'s function) | dbghelp | 0 |
 | a name refused by a bound (below) | rdex | 0 |
 
-Two differences from dbghelp are kept, and named:
+Differences from dbghelp that are kept, and named:
 
 - **`extern "C"` for function class `9`** (a local static of an `extern "C"`
   function, `?x@?1??f@@9@9`). LLVM prints `extern "C"`, and its own test
@@ -90,6 +91,10 @@ Two differences from dbghelp are kept, and named:
 - **Calling convention `C`** is `__pascal`, as in LLVM (`ms-windows.test:20`)
   and in clang's mangler, which emits `V` for `__preserve_none`. dbghelp
   10.0.28000 reads `C` as `__preserve_none`. One corpus name (an LLVM input).
+- **A hidden local static guard has no type.** A guard that is not visible
+  (`??_B?1??f@@YAXXZ@4IA`) is printed without the `unsigned int` dbghelp
+  puts before it, as LLVM prints every guard. No corpus name; found by the
+  phase B coverage run, pinned in `tests/unreached_paths.rs`.
 
 And one difference from LLVM: `` `default constructor closure' ``, which
 undname 2.1.2 already printed as dbghelp does, where LLVM prints `` `default
@@ -182,6 +187,11 @@ measured no slower, and the crate is `#![forbid(unsafe_code)]`.
   DEMANGLE-EVAL's fuzz run found, as regressions.
 - `tests/upstream_equivalence.rs`: the standing equivalence test against the
   pristine release (above).
+- `tests/unreached_paths.rs`: the grammar paths no real name reaches and no
+  other test ran (an llvm-cov run over the corpus), each pinned by a crafted
+  name checked against dbghelp.
+- `tests/mutation_survivors.rs`: a test for each mutant that survived on a
+  path real names reach and is observable (`mutants.recorded`).
 
 Outside the crate, in rdex: the gate's dbghelp leg
 (`rdex/tests/demangle_host_oracle.rs`, `RDEX_REQUIRE_DEMANGLE_ORACLE`) holds

@@ -1,0 +1,349 @@
+# rdex-undname's mutation record (task DEMANGLE-UNDNAME, phase B, 2026-09-28/29).
+#
+# WHAT WAS MEASURED, AND WITH WHAT
+#
+#   cargo mutants -p rdex-undname --test-workspace=false -j 1 --timeout 300
+#   (cargo-mutants, the fork at fb7923cd, CARGO_PROFILE_{DEV,TEST}_DEBUG=0),
+#   3 h 01 min of wall time, output in D:\wund\mut.
+#
+#   generated 1226 = caught 688 + missed 178 + unviable 360 + timeout 0
+#
+# Stage 2, the host oracle: each of the 178 survivors applied to a copy of the
+# crate and run through the gate's dbghelp sample leg (the 49,992 names of
+# rdex/tests/demangle_oracle/sample.names judged against known.tsv by
+# spelling.rs, dbghelp's answers precomputed): 8 killed, 170 survived
+# (D:\wund\mut\stage2.sh, stage2.tsv). The oracle compares by meaning,
+# modulo spelling, so whitespace and flag-only mutants pass it by design.
+#
+# Stage 3, the tests written for them (tests/mutation_survivors.rs,
+# tests/unreached_paths.rs, dbghelp_fixes.rs's every-function-class test):
+# the survivors re-run with cargo mutants --re (D:\wund\mut2..mut4); 64 more
+# caught.
+#
+#   caught by the crate's tests or the oracle: 760 of 866 viable (87.8%)
+#   surviving, each argued below: 106
+#
+# Every survivor below is one of: equivalent (the mutated code computes the
+# same value), unobservable (the value it changes is never printed or read),
+# no caller (llvm-cov counts zero executions over the corpus and the tests),
+# or a boundary only a step order the tests cannot choose would show.
+# Re-run: the command above, then the stage-2 script over the new survivors.
+
+survivor: vendor/undname/src/cache.rs:526:9: replace <impl Downcast<ISignatureNode> for NodeHandle<INode>>::downcast -> Option<NodeHandle<ISignatureNode>> with None
+reason: no caller: llvm-cov counts 0 executions of this function over the 1,220,460 real names and over the whole test suite; it is upstream's API surface (a generic downcast or a trait impl the output walk never dispatches to), kept to keep the port close to undname 2.1.2
+
+survivor: vendor/undname/src/cache.rs:540:9: replace <impl Downcast<FunctionSignature> for NodeHandle<INode>>::downcast -> Option<NodeHandle<FunctionSignature>> with None
+reason: no caller: llvm-cov counts 0 executions of this function over the 1,220,460 real names and over the whole test suite; it is upstream's API surface (a generic downcast or a trait impl the output walk never dispatches to), kept to keep the port close to undname 2.1.2
+
+survivor: vendor/undname/src/cache.rs:556:9: replace <impl Downcast<ThunkSignature> for NodeHandle<INode>>::downcast -> Option<NodeHandle<ThunkSignature>> with None
+reason: no caller: llvm-cov counts 0 executions of this function over the 1,220,460 real names and over the whole test suite; it is upstream's API surface (a generic downcast or a trait impl the output walk never dispatches to), kept to keep the port close to undname 2.1.2
+
+survivor: vendor/undname/src/demangler.rs:79:45: replace < with <= in writing::<impl Buffer for BumpVec<'_, u8>>::append
+reason: equivalent in output: `<=` only grows the buffer one call earlier; the bytes written are the same (the arena budget is charged by chunk, not by this growth)
+
+survivor: vendor/undname/src/demangler.rs:550:50: replace | with ^ in Demangler<'alloc, 'string>::demangle_function_encoding
+reason: equivalent: the operands are distinct single-bit flags (FuncClass, Qualifiers, or bytes shifted apart), so `^` gives the same value as `|`
+
+survivor: vendor/undname/src/demangler.rs:577:70: replace | with ^ in Demangler<'alloc, 'string>::demangle_function_encoding
+reason: equivalent: the operands are distinct single-bit flags (FuncClass, Qualifiers, or bytes shifted apart), so `^` gives the same value as `|`
+
+survivor: vendor/undname/src/demangler.rs:601:19: replace |= with &= in Demangler<'alloc, 'string>::demangle_pointer_ext_qualifiers
+reason: unobservable: Q_Pointer64 is never printed (LLVM's style, no ` __ptr64`), so dropping it changes nothing written
+
+survivor: vendor/undname/src/demangler.rs:942:25: delete match arm 0 in Demangler<'alloc, 'string>::demangle_function_parameter_list
+reason: defensive: demangle_type consumes at least one character or fails, so 0 characters consumed cannot happen
+
+survivor: vendor/undname/src/demangler.rs:1043:21: delete field is_member_pointer from struct TemplateParameterReferenceNode expression in Demangler<'alloc, 'string>::demangle_template_parameter_list
+reason: unobservable: TemplateParameterReferenceNode::is_member_pointer is never read (#[allow(unused)], as in upstream)
+
+survivor: vendor/undname/src/demangler.rs:1077:21: delete field affinity from struct TemplateParameterReferenceNode expression in Demangler<'alloc, 'string>::demangle_template_parameter_list
+reason: unobservable: the output only asks whether affinity is Pointer; Reference and the default None print the same
+
+survivor: vendor/undname/src/demangler.rs:1092:21: delete field is_member_pointer from struct TemplateParameterReferenceNode expression in Demangler<'alloc, 'string>::demangle_template_parameter_list
+reason: unobservable: TemplateParameterReferenceNode::is_member_pointer is never read (#[allow(unused)], as in upstream)
+
+survivor: vendor/undname/src/demangler.rs:1987:50: replace < with <= in Demangler<'alloc, 'string>::demangle_string_literal
+reason: equivalent: the loop needs a closing `@` after the character, so at least three bytes remain whenever the check runs
+
+survivor: vendor/undname/src/demangler.rs:2102:45: replace | with ^ in Demangler<'alloc, 'string>::demangle_function_class
+reason: equivalent: the operands are distinct single-bit flags (FuncClass, Qualifiers, or bytes shifted apart), so `^` gives the same value as `|`
+
+survivor: vendor/undname/src/demangler.rs:2104:45: replace | with ^ in Demangler<'alloc, 'string>::demangle_function_class
+reason: equivalent: the operands are distinct single-bit flags (FuncClass, Qualifiers, or bytes shifted apart), so `^` gives the same value as `|`
+
+survivor: vendor/undname/src/demangler.rs:2105:45: replace | with ^ in Demangler<'alloc, 'string>::demangle_function_class
+reason: equivalent: the operands are distinct single-bit flags (FuncClass, Qualifiers, or bytes shifted apart), so `^` gives the same value as `|`
+
+survivor: vendor/undname/src/demangler.rs:2106:68: replace | with ^ in Demangler<'alloc, 'string>::demangle_function_class
+reason: equivalent: the operands are distinct single-bit flags (FuncClass, Qualifiers, or bytes shifted apart), so `^` gives the same value as `|`
+
+survivor: vendor/undname/src/demangler.rs:2106:45: replace | with ^ in Demangler<'alloc, 'string>::demangle_function_class
+reason: equivalent: the operands are distinct single-bit flags (FuncClass, Qualifiers, or bytes shifted apart), so `^` gives the same value as `|`
+
+survivor: vendor/undname/src/demangler.rs:2107:45: replace | with ^ in Demangler<'alloc, 'string>::demangle_function_class
+reason: equivalent: the operands are distinct single-bit flags (FuncClass, Qualifiers, or bytes shifted apart), so `^` gives the same value as `|`
+
+survivor: vendor/undname/src/demangler.rs:2108:69: replace | with ^ in Demangler<'alloc, 'string>::demangle_function_class
+reason: equivalent: the operands are distinct single-bit flags (FuncClass, Qualifiers, or bytes shifted apart), so `^` gives the same value as `|`
+
+survivor: vendor/undname/src/demangler.rs:2108:45: replace | with ^ in Demangler<'alloc, 'string>::demangle_function_class
+reason: equivalent: the operands are distinct single-bit flags (FuncClass, Qualifiers, or bytes shifted apart), so `^` gives the same value as `|`
+
+survivor: vendor/undname/src/demangler.rs:2113:66: replace | with ^ in Demangler<'alloc, 'string>::demangle_function_class
+reason: equivalent: the operands are distinct single-bit flags (FuncClass, Qualifiers, or bytes shifted apart), so `^` gives the same value as `|`
+
+survivor: vendor/undname/src/demangler.rs:2113:42: replace | with ^ in Demangler<'alloc, 'string>::demangle_function_class
+reason: equivalent: the operands are distinct single-bit flags (FuncClass, Qualifiers, or bytes shifted apart), so `^` gives the same value as `|`
+
+survivor: vendor/undname/src/demangler.rs:2118:17: replace | with ^ in Demangler<'alloc, 'string>::demangle_function_class
+reason: equivalent: the operands are distinct single-bit flags (FuncClass, Qualifiers, or bytes shifted apart), so `^` gives the same value as `|`
+
+survivor: vendor/undname/src/demangler.rs:2117:17: replace | with ^ in Demangler<'alloc, 'string>::demangle_function_class
+reason: equivalent: the operands are distinct single-bit flags (FuncClass, Qualifiers, or bytes shifted apart), so `^` gives the same value as `|`
+
+survivor: vendor/undname/src/demangler.rs:2116:17: replace | with ^ in Demangler<'alloc, 'string>::demangle_function_class
+reason: equivalent: the operands are distinct single-bit flags (FuncClass, Qualifiers, or bytes shifted apart), so `^` gives the same value as `|`
+
+survivor: vendor/undname/src/demangler.rs:2120:47: replace | with ^ in Demangler<'alloc, 'string>::demangle_function_class
+reason: equivalent: the operands are distinct single-bit flags (FuncClass, Qualifiers, or bytes shifted apart), so `^` gives the same value as `|`
+
+survivor: vendor/undname/src/demangler.rs:2121:47: replace | with ^ in Demangler<'alloc, 'string>::demangle_function_class
+reason: equivalent: the operands are distinct single-bit flags (FuncClass, Qualifiers, or bytes shifted apart), so `^` gives the same value as `|`
+
+survivor: vendor/undname/src/demangler.rs:2122:70: replace | with ^ in Demangler<'alloc, 'string>::demangle_function_class
+reason: equivalent: the operands are distinct single-bit flags (FuncClass, Qualifiers, or bytes shifted apart), so `^` gives the same value as `|`
+
+survivor: vendor/undname/src/demangler.rs:2122:47: replace | with ^ in Demangler<'alloc, 'string>::demangle_function_class
+reason: equivalent: the operands are distinct single-bit flags (FuncClass, Qualifiers, or bytes shifted apart), so `^` gives the same value as `|`
+
+survivor: vendor/undname/src/demangler.rs:2123:47: replace | with ^ in Demangler<'alloc, 'string>::demangle_function_class
+reason: equivalent: the operands are distinct single-bit flags (FuncClass, Qualifiers, or bytes shifted apart), so `^` gives the same value as `|`
+
+survivor: vendor/undname/src/demangler.rs:2124:71: replace | with ^ in Demangler<'alloc, 'string>::demangle_function_class
+reason: equivalent: the operands are distinct single-bit flags (FuncClass, Qualifiers, or bytes shifted apart), so `^` gives the same value as `|`
+
+survivor: vendor/undname/src/demangler.rs:2124:47: replace | with ^ in Demangler<'alloc, 'string>::demangle_function_class
+reason: equivalent: the operands are distinct single-bit flags (FuncClass, Qualifiers, or bytes shifted apart), so `^` gives the same value as `|`
+
+survivor: vendor/undname/src/demangler.rs:2127:17: replace | with ^ in Demangler<'alloc, 'string>::demangle_function_class
+reason: equivalent: the operands are distinct single-bit flags (FuncClass, Qualifiers, or bytes shifted apart), so `^` gives the same value as `|`
+
+survivor: vendor/undname/src/demangler.rs:2126:17: replace | with ^ in Demangler<'alloc, 'string>::demangle_function_class
+reason: equivalent: the operands are distinct single-bit flags (FuncClass, Qualifiers, or bytes shifted apart), so `^` gives the same value as `|`
+
+survivor: vendor/undname/src/demangler.rs:2131:17: replace | with ^ in Demangler<'alloc, 'string>::demangle_function_class
+reason: equivalent: the operands are distinct single-bit flags (FuncClass, Qualifiers, or bytes shifted apart), so `^` gives the same value as `|`
+
+survivor: vendor/undname/src/demangler.rs:2130:17: replace | with ^ in Demangler<'alloc, 'string>::demangle_function_class
+reason: equivalent: the operands are distinct single-bit flags (FuncClass, Qualifiers, or bytes shifted apart), so `^` gives the same value as `|`
+
+survivor: vendor/undname/src/demangler.rs:2129:17: replace | with ^ in Demangler<'alloc, 'string>::demangle_function_class
+reason: equivalent: the operands are distinct single-bit flags (FuncClass, Qualifiers, or bytes shifted apart), so `^` gives the same value as `|`
+
+survivor: vendor/undname/src/demangler.rs:2133:44: replace | with ^ in Demangler<'alloc, 'string>::demangle_function_class
+reason: equivalent: the operands are distinct single-bit flags (FuncClass, Qualifiers, or bytes shifted apart), so `^` gives the same value as `|`
+
+survivor: vendor/undname/src/demangler.rs:2134:44: replace | with ^ in Demangler<'alloc, 'string>::demangle_function_class
+reason: equivalent: the operands are distinct single-bit flags (FuncClass, Qualifiers, or bytes shifted apart), so `^` gives the same value as `|`
+
+survivor: vendor/undname/src/demangler.rs:2135:44: replace | with ^ in Demangler<'alloc, 'string>::demangle_function_class
+reason: equivalent: the operands are distinct single-bit flags (FuncClass, Qualifiers, or bytes shifted apart), so `^` gives the same value as `|`
+
+survivor: vendor/undname/src/demangler.rs:2137:68: replace | with ^ in Demangler<'alloc, 'string>::demangle_function_class
+reason: equivalent: the operands are distinct single-bit flags (FuncClass, Qualifiers, or bytes shifted apart), so `^` gives the same value as `|`
+
+survivor: vendor/undname/src/demangler.rs:2137:44: replace | with ^ in Demangler<'alloc, 'string>::demangle_function_class
+reason: equivalent: the operands are distinct single-bit flags (FuncClass, Qualifiers, or bytes shifted apart), so `^` gives the same value as `|`
+
+survivor: vendor/undname/src/demangler.rs:2144:17: replace | with ^ in Demangler<'alloc, 'string>::demangle_function_class
+reason: equivalent: the operands are distinct single-bit flags (FuncClass, Qualifiers, or bytes shifted apart), so `^` gives the same value as `|`
+
+survivor: vendor/undname/src/demangler.rs:2143:17: replace | with ^ in Demangler<'alloc, 'string>::demangle_function_class
+reason: equivalent: the operands are distinct single-bit flags (FuncClass, Qualifiers, or bytes shifted apart), so `^` gives the same value as `|`
+
+survivor: vendor/undname/src/demangler.rs:2142:17: replace | with ^ in Demangler<'alloc, 'string>::demangle_function_class
+reason: equivalent: the operands are distinct single-bit flags (FuncClass, Qualifiers, or bytes shifted apart), so `^` gives the same value as `|`
+
+survivor: vendor/undname/src/demangler.rs:2146:44: replace | with ^ in Demangler<'alloc, 'string>::demangle_function_class
+reason: equivalent: the operands are distinct single-bit flags (FuncClass, Qualifiers, or bytes shifted apart), so `^` gives the same value as `|`
+
+survivor: vendor/undname/src/demangler.rs:2157:53: replace | with ^ in Demangler<'alloc, 'string>::demangle_function_class
+reason: equivalent: the operands are distinct single-bit flags (FuncClass, Qualifiers, or bytes shifted apart), so `^` gives the same value as `|`
+
+survivor: vendor/undname/src/demangler.rs:2161:25: replace | with ^ in Demangler<'alloc, 'string>::demangle_function_class
+reason: equivalent: the operands are distinct single-bit flags (FuncClass, Qualifiers, or bytes shifted apart), so `^` gives the same value as `|`
+
+survivor: vendor/undname/src/demangler.rs:2160:25: replace | with ^ in Demangler<'alloc, 'string>::demangle_function_class
+reason: equivalent: the operands are distinct single-bit flags (FuncClass, Qualifiers, or bytes shifted apart), so `^` gives the same value as `|`
+
+survivor: vendor/undname/src/demangler.rs:2159:25: replace | with ^ in Demangler<'alloc, 'string>::demangle_function_class
+reason: equivalent: the operands are distinct single-bit flags (FuncClass, Qualifiers, or bytes shifted apart), so `^` gives the same value as `|`
+
+survivor: vendor/undname/src/demangler.rs:2162:79: replace | with ^ in Demangler<'alloc, 'string>::demangle_function_class
+reason: equivalent: the operands are distinct single-bit flags (FuncClass, Qualifiers, or bytes shifted apart), so `^` gives the same value as `|`
+
+survivor: vendor/undname/src/demangler.rs:2162:55: replace | with ^ in Demangler<'alloc, 'string>::demangle_function_class
+reason: equivalent: the operands are distinct single-bit flags (FuncClass, Qualifiers, or bytes shifted apart), so `^` gives the same value as `|`
+
+survivor: vendor/undname/src/demangler.rs:2166:25: replace | with ^ in Demangler<'alloc, 'string>::demangle_function_class
+reason: equivalent: the operands are distinct single-bit flags (FuncClass, Qualifiers, or bytes shifted apart), so `^` gives the same value as `|`
+
+survivor: vendor/undname/src/demangler.rs:2165:25: replace | with ^ in Demangler<'alloc, 'string>::demangle_function_class
+reason: equivalent: the operands are distinct single-bit flags (FuncClass, Qualifiers, or bytes shifted apart), so `^` gives the same value as `|`
+
+survivor: vendor/undname/src/demangler.rs:2164:25: replace | with ^ in Demangler<'alloc, 'string>::demangle_function_class
+reason: equivalent: the operands are distinct single-bit flags (FuncClass, Qualifiers, or bytes shifted apart), so `^` gives the same value as `|`
+
+survivor: vendor/undname/src/demangler.rs:2167:76: replace | with ^ in Demangler<'alloc, 'string>::demangle_function_class
+reason: equivalent: the operands are distinct single-bit flags (FuncClass, Qualifiers, or bytes shifted apart), so `^` gives the same value as `|`
+
+survivor: vendor/undname/src/demangler.rs:2167:52: replace | with ^ in Demangler<'alloc, 'string>::demangle_function_class
+reason: equivalent: the operands are distinct single-bit flags (FuncClass, Qualifiers, or bytes shifted apart), so `^` gives the same value as `|`
+
+survivor: vendor/undname/src/demangler.rs:2171:25: replace | with ^ in Demangler<'alloc, 'string>::demangle_function_class
+reason: equivalent: the operands are distinct single-bit flags (FuncClass, Qualifiers, or bytes shifted apart), so `^` gives the same value as `|`
+
+survivor: vendor/undname/src/demangler.rs:2170:25: replace | with ^ in Demangler<'alloc, 'string>::demangle_function_class
+reason: equivalent: the operands are distinct single-bit flags (FuncClass, Qualifiers, or bytes shifted apart), so `^` gives the same value as `|`
+
+survivor: vendor/undname/src/demangler.rs:2169:25: replace | with ^ in Demangler<'alloc, 'string>::demangle_function_class
+reason: equivalent: the operands are distinct single-bit flags (FuncClass, Qualifiers, or bytes shifted apart), so `^` gives the same value as `|`
+
+survivor: vendor/undname/src/demangler.rs:2228:22: replace | with ^ in Demangler<'alloc, 'string>::demangle_wchar_literal
+reason: equivalent: the operands are distinct single-bit flags (FuncClass, Qualifiers, or bytes shifted apart), so `^` gives the same value as `|`
+
+survivor: vendor/undname/src/demangler.rs:2254:38: replace | with ^ in Demangler<'alloc, 'string>::demangle_char_literal
+reason: equivalent: the operands are distinct single-bit flags (FuncClass, Qualifiers, or bytes shifted apart), so `^` gives the same value as `|`
+
+survivor: vendor/undname/src/demangler.rs:2317:44: replace | with ^ in Demangler<'alloc, 'string>::demangle_qualifiers
+reason: equivalent: the operands are distinct single-bit flags (FuncClass, Qualifiers, or bytes shifted apart), so `^` gives the same value as `|`
+
+survivor: vendor/undname/src/demangler.rs:2322:44: replace | with ^ in Demangler<'alloc, 'string>::demangle_qualifiers
+reason: equivalent: the operands are distinct single-bit flags (FuncClass, Qualifiers, or bytes shifted apart), so `^` gives the same value as `|`
+
+survivor: vendor/undname/src/demangler.rs:2341:41: replace | with ^ in Demangler<'alloc, 'string>::demangle_pointer_cv_qualifiers
+reason: equivalent: the operands are distinct single-bit flags (FuncClass, Qualifiers, or bytes shifted apart), so `^` gives the same value as `|`
+
+survivor: vendor/undname/src/demangler.rs:2467:23: replace > with == in Demangler<'alloc, 'string>::decode_multi_byte_char
+reason: equivalent: the character count comes from the bytes present, so the offset never exceeds the length, and at the length both forms answer None
+
+survivor: vendor/undname/src/demangler.rs:2467:23: replace > with >= in Demangler<'alloc, 'string>::decode_multi_byte_char
+reason: equivalent: the character count comes from the bytes present, so the offset never exceeds the length, and at the length both forms answer None
+
+survivor: vendor/undname/src/limits.rs:251:18: replace > with >= in Meter::refusal
+reason: boundary of the refusal's classification only: which of DepthLimit/WorkLimit is named when both are hit on the same step
+
+survivor: vendor/undname/src/limits.rs:272:50: replace > with == in Meter::descend
+reason: observable only when the step that reaches the exact work limit is a parse descent; the exact-limit test (tests/mutation_survivors.rs) cannot choose which step comes last, and every name tried ends on an output step
+
+survivor: vendor/undname/src/limits.rs:272:50: replace > with >= in Meter::descend
+reason: observable only when the step that reaches the exact work limit is a parse descent; the exact-limit test (tests/mutation_survivors.rs) cannot choose which step comes last, and every name tried ends on an output step
+
+survivor: vendor/undname/src/limits.rs:303:33: replace > with >= in Meter::enter
+reason: equivalent: `>=` rewrites the high-water mark with the value it already holds
+
+survivor: vendor/undname/src/limits.rs:311:17: replace > with >= in Meter::output_refusal
+reason: boundary of the refusal's classification only: which of OutputStackLimit/WorkLimit is named when both are hit on the same step
+
+survivor: vendor/undname/src/mangled_string.rs:46:24: replace -= with /= in MangledString<'string>::try_consume_char
+reason: unobservable: the character count only decides whether a parameter type of one character or of two or more is remembered, and no type is consumed through try_consume_char in a way that moves it across that line (tested: `_N`, pointers, qualified pointers)
+
+survivor: vendor/undname/src/mangled_string.rs:59:24: replace -= with /= in MangledString<'string>::try_consume_char_if
+reason: unobservable: try_consume_char_if consumes only back-reference digits and special-table codes, outside the parameter-type measurement
+
+survivor: vendor/undname/src/mangled_string.rs:80:20: replace -= with += in MangledString<'string>::try_consume_n_chars
+reason: unobservable: try_consume_n_chars reads only the two hex nibbles of a string-literal `?$` escape, outside the parameter-type measurement
+
+survivor: vendor/undname/src/nodes/derived.rs:47:9: replace <impl WriteableNode for PrimitiveTypeNode>::output -> Result<()> with Ok(())
+reason: no caller: llvm-cov counts 0 executions of this function over the 1,220,460 real names and over the whole test suite; it is upstream's API surface (a generic downcast or a trait impl the output walk never dispatches to), kept to keep the port close to undname 2.1.2
+
+survivor: vendor/undname/src/nodes/derived.rs:259:9: replace <impl WriteableNode for FunctionSignatureNode>::output -> Result<()> with Ok(())
+reason: no caller: llvm-cov counts 0 executions of this function over the 1,220,460 real names and over the whole test suite; it is upstream's API surface (a generic downcast or a trait impl the output walk never dispatches to), kept to keep the port close to undname 2.1.2
+
+survivor: vendor/undname/src/nodes/derived.rs:355:9: replace <impl WriteableNode for ThunkSignatureNode>::output -> Result<()> with Ok(())
+reason: no caller: llvm-cov counts 0 executions of this function over the 1,220,460 real names and over the whole test suite; it is upstream's API surface (a generic downcast or a trait impl the output walk never dispatches to), kept to keep the port close to undname 2.1.2
+
+survivor: vendor/undname/src/nodes/derived.rs:394:9: replace <impl WriteableNode for PointerTypeNode>::output -> Result<()> with Ok(())
+reason: no caller: llvm-cov counts 0 executions of this function over the 1,220,460 real names and over the whole test suite; it is upstream's API surface (a generic downcast or a trait impl the output walk never dispatches to), kept to keep the port close to undname 2.1.2
+
+survivor: vendor/undname/src/nodes/derived.rs:496:9: replace <impl WriteableNode for TagTypeNode>::output -> Result<()> with Ok(())
+reason: no caller: llvm-cov counts 0 executions of this function over the 1,220,460 real names and over the whole test suite; it is upstream's API surface (a generic downcast or a trait impl the output walk never dispatches to), kept to keep the port close to undname 2.1.2
+
+survivor: vendor/undname/src/nodes/derived.rs:575:9: replace <impl WriteableNode for ArrayTypeNode>::output -> Result<()> with Ok(())
+reason: no caller: llvm-cov counts 0 executions of this function over the 1,220,460 real names and over the whole test suite; it is upstream's API surface (a generic downcast or a trait impl the output walk never dispatches to), kept to keep the port close to undname 2.1.2
+
+survivor: vendor/undname/src/nodes/derived.rs:610:9: replace <impl WriteableNode for CustomTypeNode>::output -> Result<()> with Ok(())
+reason: no caller: llvm-cov counts 0 executions of this function over the 1,220,460 real names and over the whole test suite; it is upstream's API surface (a generic downcast or a trait impl the output walk never dispatches to), kept to keep the port close to undname 2.1.2
+
+survivor: vendor/undname/src/nodes/derived.rs:648:9: replace <impl DerefMut for TemplateParameters>::deref_mut -> &mut Self::Target with Box::leak(Box::new(Default::default()))
+reason: no caller: llvm-cov counts 0 executions of this function over the 1,220,460 real names and over the whole test suite; it is upstream's API surface (a generic downcast or a trait impl the output walk never dispatches to), kept to keep the port close to undname 2.1.2
+
+survivor: vendor/undname/src/nodes/enums.rs:106:41: replace > with >= in Qualifiers::output
+reason: equivalent: a non-empty qualifier set always writes something (only const/volatile/restrict reach this call with space_after), so `>=` and `>` agree
+
+survivor: vendor/undname/src/nodes/enums.rs:367:9: replace FuncClass::is_global -> bool with false
+reason: equivalent: no function class has both FC_Global and FC_Static, so `!is_global() && is_static()` does not depend on is_global
+
+survivor: vendor/undname/src/nodes/intermediate.rs:167:9: replace <impl Downcast<SignatureNodeConst<'storage, 'alloc>> for NodeConst<'storage, 'alloc>>::downcast -> Option<SignatureNodeConst<'storage, 'alloc>> with None
+reason: no caller: llvm-cov counts 0 executions of this function over the 1,220,460 real names and over the whole test suite; it is upstream's API surface (a generic downcast or a trait impl the output walk never dispatches to), kept to keep the port close to undname 2.1.2
+
+survivor: vendor/undname/src/nodes/intermediate.rs:179:9: replace <impl Downcast<&'storage FunctionSignatureNode> for NodeConst<'storage, 'alloc>>::downcast -> Option<&'storage FunctionSignatureNode> with None
+reason: no caller: llvm-cov counts 0 executions of this function over the 1,220,460 real names and over the whole test suite; it is upstream's API surface (a generic downcast or a trait impl the output walk never dispatches to), kept to keep the port close to undname 2.1.2
+
+survivor: vendor/undname/src/nodes/intermediate.rs:179:9: replace <impl Downcast<&'storage FunctionSignatureNode> for NodeConst<'storage, 'alloc>>::downcast -> Option<&'storage FunctionSignatureNode> with Some(Box::leak(Box::new(Default::default())))
+reason: no caller: llvm-cov counts 0 executions of this function over the 1,220,460 real names and over the whole test suite; it is upstream's API surface (a generic downcast or a trait impl the output walk never dispatches to), kept to keep the port close to undname 2.1.2
+
+survivor: vendor/undname/src/nodes/intermediate.rs:191:9: replace <impl Downcast<&'storage ThunkSignatureNode> for NodeConst<'storage, 'alloc>>::downcast -> Option<&'storage ThunkSignatureNode> with None
+reason: no caller: llvm-cov counts 0 executions of this function over the 1,220,460 real names and over the whole test suite; it is upstream's API surface (a generic downcast or a trait impl the output walk never dispatches to), kept to keep the port close to undname 2.1.2
+
+survivor: vendor/undname/src/nodes/intermediate.rs:191:9: replace <impl Downcast<&'storage ThunkSignatureNode> for NodeConst<'storage, 'alloc>>::downcast -> Option<&'storage ThunkSignatureNode> with Some(Box::leak(Box::new(Default::default())))
+reason: no caller: llvm-cov counts 0 executions of this function over the 1,220,460 real names and over the whole test suite; it is upstream's API surface (a generic downcast or a trait impl the output walk never dispatches to), kept to keep the port close to undname 2.1.2
+
+survivor: vendor/undname/src/nodes/intermediate.rs:271:9: replace <impl Downcast<SignatureNodeMut<'storage, 'alloc>> for NodeMut<'storage, 'alloc>>::downcast -> Option<SignatureNodeMut<'storage, 'alloc>> with None
+reason: no caller: llvm-cov counts 0 executions of this function over the 1,220,460 real names and over the whole test suite; it is upstream's API surface (a generic downcast or a trait impl the output walk never dispatches to), kept to keep the port close to undname 2.1.2
+
+survivor: vendor/undname/src/nodes/intermediate.rs:283:9: replace <impl Downcast<&'storage mut FunctionSignatureNode> for NodeMut<'storage, 'alloc>>::downcast -> Option<&'storage mut FunctionSignatureNode> with None
+reason: no caller: llvm-cov counts 0 executions of this function over the 1,220,460 real names and over the whole test suite; it is upstream's API surface (a generic downcast or a trait impl the output walk never dispatches to), kept to keep the port close to undname 2.1.2
+
+survivor: vendor/undname/src/nodes/intermediate.rs:283:9: replace <impl Downcast<&'storage mut FunctionSignatureNode> for NodeMut<'storage, 'alloc>>::downcast -> Option<&'storage mut FunctionSignatureNode> with Some(Box::leak(Box::new(Default::default())))
+reason: no caller: llvm-cov counts 0 executions of this function over the 1,220,460 real names and over the whole test suite; it is upstream's API surface (a generic downcast or a trait impl the output walk never dispatches to), kept to keep the port close to undname 2.1.2
+
+survivor: vendor/undname/src/nodes/intermediate.rs:295:9: replace <impl Downcast<&'storage mut ThunkSignatureNode> for NodeMut<'storage, 'alloc>>::downcast -> Option<&'storage mut ThunkSignatureNode> with None
+reason: no caller: llvm-cov counts 0 executions of this function over the 1,220,460 real names and over the whole test suite; it is upstream's API surface (a generic downcast or a trait impl the output walk never dispatches to), kept to keep the port close to undname 2.1.2
+
+survivor: vendor/undname/src/nodes/intermediate.rs:295:9: replace <impl Downcast<&'storage mut ThunkSignatureNode> for NodeMut<'storage, 'alloc>>::downcast -> Option<&'storage mut ThunkSignatureNode> with Some(Box::leak(Box::new(Default::default())))
+reason: no caller: llvm-cov counts 0 executions of this function over the 1,220,460 real names and over the whole test suite; it is upstream's API surface (a generic downcast or a trait impl the output walk never dispatches to), kept to keep the port close to undname 2.1.2
+
+survivor: vendor/undname/src/nodes/intermediate.rs:403:9: replace <impl Downcast<&'storage FunctionSignatureNode> for TypeNodeConst<'storage, 'alloc>>::downcast -> Option<&'storage FunctionSignatureNode> with None
+reason: no caller: llvm-cov counts 0 executions of this function over the 1,220,460 real names and over the whole test suite; it is upstream's API surface (a generic downcast or a trait impl the output walk never dispatches to), kept to keep the port close to undname 2.1.2
+
+survivor: vendor/undname/src/nodes/intermediate.rs:403:9: replace <impl Downcast<&'storage FunctionSignatureNode> for TypeNodeConst<'storage, 'alloc>>::downcast -> Option<&'storage FunctionSignatureNode> with Some(Box::leak(Box::new(Default::default())))
+reason: no caller: llvm-cov counts 0 executions of this function over the 1,220,460 real names and over the whole test suite; it is upstream's API surface (a generic downcast or a trait impl the output walk never dispatches to), kept to keep the port close to undname 2.1.2
+
+survivor: vendor/undname/src/nodes/intermediate.rs:415:9: replace <impl Downcast<&'storage ThunkSignatureNode> for TypeNodeConst<'storage, 'alloc>>::downcast -> Option<&'storage ThunkSignatureNode> with None
+reason: no caller: llvm-cov counts 0 executions of this function over the 1,220,460 real names and over the whole test suite; it is upstream's API surface (a generic downcast or a trait impl the output walk never dispatches to), kept to keep the port close to undname 2.1.2
+
+survivor: vendor/undname/src/nodes/intermediate.rs:415:9: replace <impl Downcast<&'storage ThunkSignatureNode> for TypeNodeConst<'storage, 'alloc>>::downcast -> Option<&'storage ThunkSignatureNode> with Some(Box::leak(Box::new(Default::default())))
+reason: no caller: llvm-cov counts 0 executions of this function over the 1,220,460 real names and over the whole test suite; it is upstream's API surface (a generic downcast or a trait impl the output walk never dispatches to), kept to keep the port close to undname 2.1.2
+
+survivor: vendor/undname/src/nodes/intermediate.rs:438:61: replace |= with &= in TypeNodeMut<'storage, 'alloc>::append_quals
+reason: no caller: a variable's pointee is never a thunk signature (0 executions over corpus and tests)
+
+survivor: vendor/undname/src/nodes/intermediate.rs:443:44: replace |= with &= in TypeNodeMut<'storage, 'alloc>::append_quals
+reason: equivalent on well-formed names: the trailing pointee qualifiers of a pointer variable repeat the ones after the pointer letter, so `&=` and `|=` agree; only a self-contradictory crafted name tells them apart
+
+survivor: vendor/undname/src/nodes/intermediate.rs:482:9: replace <impl Downcast<&'storage mut FunctionSignatureNode> for TypeNodeMut<'storage, 'alloc>>::downcast -> Option<&'storage mut FunctionSignatureNode> with None
+reason: no caller: llvm-cov counts 0 executions of this function over the 1,220,460 real names and over the whole test suite; it is upstream's API surface (a generic downcast or a trait impl the output walk never dispatches to), kept to keep the port close to undname 2.1.2
+
+survivor: vendor/undname/src/nodes/intermediate.rs:482:9: replace <impl Downcast<&'storage mut FunctionSignatureNode> for TypeNodeMut<'storage, 'alloc>>::downcast -> Option<&'storage mut FunctionSignatureNode> with Some(Box::leak(Box::new(Default::default())))
+reason: no caller: llvm-cov counts 0 executions of this function over the 1,220,460 real names and over the whole test suite; it is upstream's API surface (a generic downcast or a trait impl the output walk never dispatches to), kept to keep the port close to undname 2.1.2
+
+survivor: vendor/undname/src/nodes/intermediate.rs:494:9: replace <impl Downcast<&'storage mut ThunkSignatureNode> for TypeNodeMut<'storage, 'alloc>>::downcast -> Option<&'storage mut ThunkSignatureNode> with None
+reason: no caller: llvm-cov counts 0 executions of this function over the 1,220,460 real names and over the whole test suite; it is upstream's API surface (a generic downcast or a trait impl the output walk never dispatches to), kept to keep the port close to undname 2.1.2
+
+survivor: vendor/undname/src/nodes/intermediate.rs:494:9: replace <impl Downcast<&'storage mut ThunkSignatureNode> for TypeNodeMut<'storage, 'alloc>>::downcast -> Option<&'storage mut ThunkSignatureNode> with Some(Box::leak(Box::new(Default::default())))
+reason: no caller: llvm-cov counts 0 executions of this function over the 1,220,460 real names and over the whole test suite; it is upstream's API surface (a generic downcast or a trait impl the output walk never dispatches to), kept to keep the port close to undname 2.1.2
+
+survivor: vendor/undname/src/nodes/intermediate.rs:522:9: replace <impl WriteableNode for SignatureNodeConst<'storage, 'alloc>>::output -> Result<()> with Ok(())
+reason: no caller: llvm-cov counts 0 executions of this function over the 1,220,460 real names and over the whole test suite; it is upstream's API surface (a generic downcast or a trait impl the output walk never dispatches to), kept to keep the port close to undname 2.1.2
+

@@ -587,3 +587,18 @@ The harness is in the repository now: `rdex/examples/demangle_eval.rs`, behind `
 | the gate's leg | `RDEX_REQUIRE_DEMANGLE_ORACLE=1 cargo test -p rdex --test demangle_host_oracle` | `compare::msvc_eval_sample_agrees_with_undecoratesymbolname`, about 8 s: a disagreement the sample does not name, or a named one that no longer happens, is red |
 
 A different dbghelp is chosen with `RDEX_DBGHELP`, as for the oracle. The run exits non-zero without the corpus or without dbghelp.
+
+### Coverage: what real names reach (llvm-cov, 2026-09-28)
+
+`-C instrument-coverage` build of the fork (`D:\wund\cov`), driven over the corpus's 1,220,460 real names (the `pdb-`, `rtti-` and `tpi-` sources; the LLVM and upstream test inputs left out) the way `rdex::demangle::msvc` calls it, then over `cargo test -p rdex-undname`.
+
+- Real names run 2,870 of the crate's 3,406 instrumented lines (84.3%). Of the 536 they do not, the crate's tests ran 306 before phase B and 337 after it.
+- The grammar paths neither reached were given tests (`vendor/undname/tests/unreached_paths.rs`, each name checked against dbghelp): the far vtordisp thunks `$1`/`$3`/`$5`; `__clrcall` (`M`/`N`) and `__eabi` (`O`/`P`), and the Swift conventions, in both spellings; `__restrict`/`__unaligned` under `NO_LEADING_UNDERSCORES`; the `?__A`, `?__B`, `?__D`, `?__H`, `?__I` intrinsics; a hidden local static guard (`4IA`); string literals with a control byte, no bytes, two zero bytes, and a wide one. Every function class letter is pinned in `dbghelp_fixes.rs`.
+- It found one defect: `?__I` rendered `managed vector vbase copy constructor iterator` (LLVM's table), where dbghelp has `managed vector copy constructor iterator` (the vbase one is `?__H`). Fixed, red first. It found one kept difference: dbghelp prints a hidden guard's type (`unsigned int`), LLVM never does.
+- The 199 lines still unrun: 120 in functions nothing calls (generic downcasts and trait impls the output walk never dispatches to, kept from upstream), 19 refusals of malformed input and 6 allocation-failure propagations, and 54 others that are defensive branches, trait impls (`Default`, `From`), or the thunk arms of the signature output (a thunk is never a nested type). `D:\wund\cov\gaps2-classified.tsv` lists each line.
+
+### Mutation (cargo-mutants, 2026-09-28/29)
+
+`cargo mutants -p rdex-undname` with the crate's tests: 1,226 mutants in 3 h 01 min (one job): 688 caught, 178 missed, 360 unviable. Each survivor was then applied to a copy of the crate and run through the gate's dbghelp sample leg (stage 2): 8 more killed. Tests written for the survivors on reached paths (`tests/mutation_survivors.rs`: every bound admits exactly its limit and refuses one under; the reported usage; parameter back-references; string-literal counts and width guesses; the documented defaults) and the coverage tests killed 64 more.
+
+**760 of 866 viable mutants caught (87.8%).** The 106 left are each argued in `vendor/undname/mutants.recorded`: 55 are `|` → `^` on disjoint bit flags (equivalent), 31 are in code nothing calls, and the other 20 are equivalent or unobservable (a flag never printed, a field never read, a count that cannot cross the line it decides) or a boundary only a step order the tests cannot choose would show.
