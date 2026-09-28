@@ -492,6 +492,7 @@ dependencies = [
  "libfuzzer-sys",
  "object",
  "rdex",
+ "remu64",
 ]
 
 [[package]]

@@ -21,6 +21,9 @@ arbitrary = "1.4.2"
 # The library's publishable shape: no PDB, no rayon — one thread, so the
 # counting allocator sees every byte the reader allocates.
 rdex = { path = "..", default-features = false }
+# The pe_image oracle maps a dump of the image into an engine memory
+# (task FUZZ-F1 round 1).
+remu64 = { path = "../../remu64" }
 iced-x86 = "1.21"
 object = { version = "0.40", default-features = false, features = [
     "read_core",
