@@ -12,7 +12,6 @@ members = [
     "remu64-protocol",
     "remu64-coverage",
     "xtask",
-    "vendor/msvc-demangler",
     "vendor/undname",
     "vendor/cpp_demangle",
 ]

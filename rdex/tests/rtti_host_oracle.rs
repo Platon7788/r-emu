@@ -911,7 +911,8 @@ mod msvc_shipped {
             // refused — the one outcome this crate does not ship is a wrong
             // answer with no flag (review M2). `mfc140u.dll` has exactly one
             // such name at each width: the `__unaligned` pointer modifier
-            // `msvc-demangler` renders as a different type.
+            // `msvc-demangler` rendered as a different type (rdex's MSVC
+            // demangler until task DEMANGLE-UNDNAME).
             let undemangled: Vec<&str> = info
                 .type_descriptors
                 .iter()

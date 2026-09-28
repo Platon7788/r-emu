@@ -832,7 +832,7 @@ pub(crate) fn scan(
                     "demangle",
                     format!("descriptor `{}`", td.name),
                     format!(
-                        "msvc-demangler refused `{}` at {:#x}: {error}; the raw name stands",
+                        "the MSVC demangler refused `{}` at {:#x}: {error}; the raw name stands",
                         td.name, td.va
                     ),
                 );

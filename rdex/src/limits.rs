@@ -1072,13 +1072,15 @@ pub const MAX_MANGLED_LENGTH: usize = 65_536;
 ///
 /// | crate | worst shape measured | debug | release |
 /// |---|---|---:|---:|
-/// | `msvc-demangler` 0.11.0 | `P` pointer chain, 4,116 bytes | 41.0 MiB | 5.4 MiB |
+/// | `msvc-demangler` 0.11.0 (replaced) | `P` pointer chain, 4,116 bytes | 41.0 MiB | 5.4 MiB |
+/// | `rdex-undname` 0.1.0 | `P` pointer chain, 30,007 bytes, refused at depth 128 | < 384 KiB | not measured |
 /// | `cpp_demangle` 0.5.1 | `decltype` expression chain, at its counter | 3.7 MiB | 0.4 MiB |
 /// | `rustc-demangle` 0.1.28 | nested `N` paths, at its counter | 0.5 MiB | < 64 KiB |
 ///
-/// That 41 MiB figure is the unguarded crate: one pointer letter a frame,
-/// the whole 4,096-byte cap. The vendored counter refuses past 64 frames,
-/// which is what bounds the stack now; this reservation is the second line
+/// That 41 MiB figure is the unguarded msvc-demangler: one pointer letter a
+/// frame, the whole 4,096-byte cap. `rdex-undname` (task DEMANGLE-UNDNAME)
+/// refuses past 128 parse levels and bounds its output walk by the stack it
+/// uses (256 KiB), which is what bounds the stack now; this reservation is the second line
 /// under it, still sized for the unguarded measurement. What the reservation costs is
 /// address space — one helper thread per calling thread — which a 64-bit
 /// process has to spare.

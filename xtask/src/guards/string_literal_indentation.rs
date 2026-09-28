@@ -61,6 +61,10 @@ const BAKED_RUN_EXEMPT: &[(&str, &str)] = &[
          the width at which an indent is read as a block. The runs are what \
          put the second column where a reader can scan it",
     ),
+    (
+        "? @@   YC@",
+        "a mangled name the MSVC demangler must refuse, in vendor/undname's tests (from LLVM's invalid-manglings.test, kept since undname 2.1.2): the blanks are the input under test, not indentation, and closing them up would test a different name",
+    ),
 ];
 
 /// One baked run: where it is, how long, and enough of the text around it

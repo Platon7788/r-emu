@@ -3,7 +3,7 @@
 //! exactly as `SymFromAddr` names it from a PDB (wave 6 task 6).
 //!
 //! No demangling happens here: a name built by these functions is handed
-//! to [`crate::demangle::msvc`] (`msvc-demangler`) for its readable form,
+//! to [`crate::demangle::msvc`] (`rdex-undname`) for its readable form,
 //! and `tests/demangle_host_oracle.rs` holds every shape below to
 //! `UnDecorateSymbolName`. What this module knows is the *grammar of the
 //! symbol*, which the RTTI structures determine:

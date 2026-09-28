@@ -15,8 +15,12 @@
 //! * **MSVC.** Every `.?AV…@@` / `.?AU…@@` / `.?AW4…@@` type-descriptor
 //!   string in [`SAMPLE_MODULES`] (shipped System32 DLLs with real C++ in
 //!   them) and in the compiled `hierarchy.dll`, plus that DLL's `?…` exports,
-//!   through `msvc-demangler` against `UnDecorateSymbolName` on the same
-//!   name spelled as its `??_R0…@8` descriptor symbol. For `hierarchy.dll`
+//!   through `rdex::demangle::msvc` (`rdex-undname`) against
+//!   `UnDecorateSymbolName` on the same name spelled as its `??_R0…@8`
+//!   descriptor symbol, judged by DEMANGLE-EVAL's spelling rules
+//!   (`demangle_oracle/spelling.rs`). Beside them, a 49,992-name sample of
+//!   DEMANGLE-EVAL's corpus, digest-pinned (`demangle_oracle/`), with every
+//!   disagreement named in `known.tsv`. For `hierarchy.dll`
 //!   the *source* is the second reference: `cxx_fixture::HIERARCHY_TYPE_DESCRIPTORS`
 //!   says what each name means because we wrote the class.
 //! * **Rust.** Every `_ZN…E` (legacy) and `_R…` (v0) public symbol of this
@@ -77,6 +81,8 @@
 mod cxx_fixture;
 mod pe_fixture;
 mod rtti_fixture;
+#[path = "demangle_oracle/spelling.rs"]
+mod spelling;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -118,47 +124,6 @@ const SAMPLE_MODULES: &[&str] = &[
 /// disagreement is red; a named one that no longer disagrees is reported
 /// so the list can shrink.
 const KNOWN_DISAGREEMENTS: &[(&str, &str)] = &[
-    // msvc-demangler 0.11.0 resolves a parameter back-reference (`0`) inside a
-    // pointer-to-member-function type that is itself a template argument
-    // against the *template's* type table — so `0` names the first template
-    // argument, `struct std::_Unforced` — where undname (dbghelp 10.0.28000)
-    // resolves it against the function type's own parameters and prints
-    // `struct IInspectable *`. The host is right: these are `std::bind`s of
-    // XAML event handlers of the shape `HRESULT (IInspectable*, IInspectable*)`,
-    // and `_Unforced` is `std::bind`'s tag type, never a handler argument.
-    // Eight instances in `Windows.UI.Xaml.dll`, one per control.
-    (
-        ".?AV?$_Binder@U_Unforced@std@@P8AppBar@DirectUI@@EAAJPEAUIInspectable@@0@ZPEAV34@AEBU?$_Ph@$00@2@AEBU?$_Ph@$01@2@@std@@",
-        "msvc-demangler: parameter back-reference inside a member-function-pointer template argument resolved against the template's type table",
-    ),
-    (
-        ".?AV?$_Binder@U_Unforced@std@@P8AutoSuggestBox@DirectUI@@EAAJPEAUIInspectable@@0@ZPEAV34@AEBU?$_Ph@$00@2@AEBU?$_Ph@$01@2@@std@@",
-        "same back-reference defect",
-    ),
-    (
-        ".?AV?$_Binder@U_Unforced@std@@P8ComboBox@DirectUI@@EAAJPEAUIInspectable@@0@ZPEAV34@AEBU?$_Ph@$00@2@AEBU?$_Ph@$01@2@@std@@",
-        "same back-reference defect",
-    ),
-    (
-        ".?AV?$_Binder@U_Unforced@std@@P8CommandBar@DirectUI@@EAAJPEAUIInspectable@@0@ZPEAV34@AEBU?$_Ph@$00@2@AEBU?$_Ph@$01@2@@std@@",
-        "same back-reference defect",
-    ),
-    (
-        ".?AV?$_Binder@U_Unforced@std@@P8ContentDialog@DirectUI@@EAAJPEAUIInspectable@@0@ZPEAV34@AEBU?$_Ph@$00@2@AEBU?$_Ph@$01@2@@std@@",
-        "same back-reference defect",
-    ),
-    (
-        ".?AV?$_Binder@U_Unforced@std@@P8ListViewBaseItem@DirectUI@@EAAJPEAUIInspectable@@0@ZPEAV34@AEBU?$_Ph@$00@2@AEBU?$_Ph@$01@2@@std@@",
-        "same back-reference defect",
-    ),
-    (
-        ".?AV?$_Binder@U_Unforced@std@@P8MenuFlyoutPresenter@DirectUI@@EAAJPEAUIInspectable@@0@ZPEAV34@AEBU?$_Ph@$00@2@AEBU?$_Ph@$01@2@@std@@",
-        "same back-reference defect",
-    ),
-    (
-        ".?AV?$_Binder@U_Unforced@std@@P8TextControlFlyout@DirectUI@@EAAJPEAUIInspectable@@0@ZPEAV34@AEBU?$_Ph@$00@2@AEBU?$_Ph@$01@2@@std@@",
-        "same back-reference defect",
-    ),
     // cpp_demangle 0.5.1 prints a construction vtable (`_ZTC <type> <offset>
     // _ <base>`) as `<type>-in-<base>`; the Itanium ABI's reading, and what
     // libiberty and llvm-cxxfilt print, is `<base>-in-<type>` — the vtable
@@ -174,29 +139,6 @@ const KNOWN_DISAGREEMENTS: &[(&str, &str)] = &[
     (
         "_ZTCN12rdex_fixture7DiamondE8_NS_5RightE",
         "same construction-vtable defect",
-    ),
-    // Wave 6 task 6, fix round 1 (review M2): the three `mfc140u.dll`
-    // descriptors the widened population exposed. The first two are
-    // renderings of the same type — `_J`/`_K` are the `__int64` codes, and
-    // the crate prints the C99 spelling where dbghelp prints the MSVC
-    // keyword; a consumer reading either knows what it has. The third is
-    // **not** a rendering and is not published at all: rdex refuses it
-    // (`demangle::msvc`'s `unrenderable_pointer_modifier`) because
-    // msvc-demangler turns the `F` (`__unaligned`) pointer modifier into
-    // `& const`, which is a different type. The refusal is what the oracle
-    // sees here, and the type recovery reports the raw name with a `PE0040`
-    // note instead of a wrong one.
-    (
-        ".?AV?$CArray@_J_J@@",
-        "msvc-demangler: `_J` (__int64) rendered `int64_t` where dbghelp renders `__int64` — the same type, two spellings",
-    ),
-    (
-        ".?AV?$CList@_K_K@@",
-        "msvc-demangler: `_K` (unsigned __int64) rendered `uint64_t` where dbghelp renders `unsigned __int64` — the same type, two spellings",
-    ),
-    (
-        ".?AV?$CList@PEFAU_ITEMIDLIST@@PEFAU1@@@",
-        "msvc-demangler renders the `F` (__unaligned) pointer modifier as `& const`, a different type; rdex refuses the name rather than publishing it and the raw name stands (PE0040)",
     ),
 ];
 
@@ -215,7 +157,7 @@ const MSVC_DESCRIPTOR_FLOOR: usize = 1000;
 const MSVC_HIERARCHY_EXPORT_FLOOR: usize = 2;
 /// Wave 6 task 6: the RTTI symbol shapes — `??_7`, `??_R0`..`??_R4` — the
 /// blind fixtures state and the reader computes on `hierarchy.dll` (both
-/// widths), through `msvc-demangler` against `UnDecorateSymbolName`.
+/// widths), through `rdex::demangle::msvc` against `UnDecorateSymbolName`.
 /// Measured 2026-09-19: 279 distinct shapes.
 const MSVC_RTTI_SHAPE_FLOOR: usize = 250;
 const RUST_SELF_FLOOR: usize = 40;
@@ -805,9 +747,7 @@ mod compare {
     /// dropped; keyword and name are what is compared — **with the host's
     /// ` __ptr64` annotations removed**. dbghelp writes ` __ptr64` after
     /// every 64-bit pointer and reference inside a template argument;
-    /// `msvc-demangler` cannot (its `WITH_PTR64` reaches only a member
-    /// function's `this` qualifiers — measured) and LLVM's demangler does not
-    /// either. It is a systematic rendering difference, not a demangling
+    /// LLVM's demangler, which `rdex-undname` ports, never writes it. It is a systematic rendering difference, not a demangling
     /// one, and is normalised here rather than listed 23 times.
     fn host_type_name(descriptor: &str) -> Option<String> {
         let symbol = format!("??_R0{}@8", &descriptor[1..]);
@@ -819,8 +759,15 @@ mod compare {
         )
     }
 
-    fn without_blanks(s: &str) -> String {
-        s.chars().filter(|c| !c.is_whitespace()).collect()
+    /// Whether dbghelp and the crate say the same thing by DEMANGLE-EVAL's
+    /// rules: exact, exact modulo ` __ptr64`, or different only in spelling.
+    fn same_meaning(name: &str, host: &str, ours: &str) -> bool {
+        matches!(
+            spelling::verdict(name, Some(host), &Ok(ours.to_string())),
+            spelling::Verdict::Exact
+                | spelling::Verdict::ExactModPtr64
+                | spelling::Verdict::SpellingOnly
+        )
     }
 
     /// What the crate prints for the same descriptor: the keyword and the
@@ -883,14 +830,11 @@ mod compare {
                 compared += 1;
                 match crate_type_name(name) {
                     Ok(ours) if ours == host => {}
-                    // The names and the types are what is compared; where
-                    // the two renderers put a blank is not (measured: 25 of
-                    // 2,165 with `mfc140u.dll` in the population — the
-                    // three shapes are `unsigned short [0]` against
-                    // `unsigned short[0]`, `)const` against `) const`,
-                    // `__cdecl(` against `__cdecl (`). Counted and printed,
-                    // never a red.
-                    Ok(ours) if without_blanks(&ours) == without_blanks(&host) => {
+                    // The names and the types are what is compared, by
+                    // DEMANGLE-EVAL's spelling rules (`demangle_oracle/spelling.rs`):
+                    // rdex-undname writes `, ` and `>>` where dbghelp writes `,`
+                    // and `> >`, and so on. Counted and printed, never a red.
+                    Ok(ours) if same_meaning(name, &host, &ours) => {
                         whitespace_only.push(format!("`{name}`: crate `{ours}`, host `{host}`"));
                     }
                     Ok(ours) => seen.push(Disagreement {
@@ -955,7 +899,7 @@ mod compare {
                 .unwrap_or_else(|error| panic!("`{descriptor}`: {error}"));
             assert_eq!(
                 ours, *expected,
-                "`{descriptor}`: msvc-demangler says `{ours}`, the source says `{expected}`"
+                "`{descriptor}`: rdex says `{ours}`, the source says `{expected}`"
             );
             let any = rdex::demangle::any(descriptor).expect("routes to MSVC");
             assert_eq!(any.flavor, rdex::demangle::Flavor::Msvc);
@@ -1000,9 +944,8 @@ mod compare {
             let host = host_undecorate(name).unwrap_or_else(|| panic!("host refused `{name}`"));
             let ours = rdex::demangle::msvc(name).unwrap_or_else(|e| panic!("`{name}`: {e}"));
             compared += 1;
-            let (h, o) = (normalise_signature(&host), normalise_signature(&ours));
             eprintln!("  `{name}`\n    crate `{ours}`\n    host  `{host}`");
-            if h != o {
+            if !same_meaning(name, &host, &ours) {
                 seen.push(Disagreement {
                     input: name.to_string(),
                     crate_says: ours,
@@ -1024,7 +967,7 @@ mod compare {
     /// that the blind fixtures state (both widths, the diamond, the
     /// repeated base, the private base, `mdisp`/`pdisp`/`vdisp` encodings)
     /// and that the reader computes on `hierarchy.dll` (x64 and x86, with
-    /// the linker's back-references), through `msvc-demangler` against
+    /// the linker's back-references), through `rdex::demangle::msvc` against
     /// `UnDecorateSymbolName`, whitespace-normalised like the exports leg.
     /// The reader's computed names are the ones a consumer sees where no
     /// PDB exists, so they are held to the host's undecorator here and to
@@ -1087,14 +1030,7 @@ mod compare {
                 }
             };
             compared += 1;
-            // `??_R0`: the crate writes the special name as a member
-            // (`Foo::`RTTI Type Descriptor'`), dbghelp as a suffix after a
-            // blank (`Foo `RTTI Type Descriptor'`) — a renderer spelling,
-            // the same one the type-descriptor leg strips before comparing;
-            // normalised here rather than listed once per descriptor.
-            let ours_normalised =
-                ours.replace("::`RTTI Type Descriptor'", " `RTTI Type Descriptor'");
-            if normalise_signature(&host) != normalise_signature(&ours_normalised) {
+            if !same_meaning(symbol, &host, &ours) {
                 seen.push(Disagreement {
                     input: symbol.clone(),
                     crate_says: ours,
@@ -1120,26 +1056,161 @@ mod compare {
         );
     }
 
-    /// Strip the renderer-specific noise from an undecorated signature so the
-    /// two can be compared on substance: `__ptr64`, `__cdecl`, the space
-    /// before `*`/`&`, `class`/`struct`/`enum` keywords, and runs of blanks.
-    fn normalise_signature(s: &str) -> String {
-        let mut out = s
-            .replace("__ptr64", "")
-            .replace("__cdecl", "")
-            .replace("__stdcall", "")
-            .replace("class ", "")
-            .replace("struct ", "")
-            .replace("enum ", "")
-            .replace(" *", "*")
-            .replace(" &", "&")
-            .replace(" const", "const")
-            .replace(" ,", ",")
-            .replace(" )", ")");
-        while out.contains("  ") {
-            out = out.replace("  ", " ");
+    // -----------------------------------------------------------------
+    // MSVC: the eval sample (task DEMANGLE-UNDNAME, phase B)
+    // -----------------------------------------------------------------
+
+    /// `demangle_oracle/sample.names`: 49,992 names drawn from DEMANGLE-EVAL's
+    /// 1,221,711-name corpus by `examples/demangle_eval.rs --write-sample`,
+    /// stratified so that every cause class of the full run appears: every
+    /// wrong-meaning and refused row, up to 300 of each other disagreement,
+    /// and the same-meaning rows spread over the constructs they carry.
+    const EVAL_SAMPLE: &str = include_str!("demangle_oracle/sample.names");
+    /// The named entry for every sample name whose verdict is not "same
+    /// meaning": `verdict \t cause \t name`.
+    const EVAL_KNOWN: &str = include_str!("demangle_oracle/known.tsv");
+    /// FNV-1a 64 of `sample.names`, so a changed sample is a reviewed change.
+    const EVAL_SAMPLE_FNV1A: u64 = 0x5508_8bc5_30c2_7398;
+    const EVAL_SAMPLE_FLOOR: usize = 49_000;
+
+    /// `UNDNAME_COMPLETE` the way DEMANGLE-EVAL measured it: a buffer large
+    /// enough for the longest rendering, and an input handed back unchanged
+    /// read as a refusal (dbghelp's "not decorated").
+    fn host_undecorate_eval(name: &str) -> Option<String> {
+        let input = wide(name);
+        let mut out = vec![0u16; 1 << 17];
+        let lib = dbghelp::get().unwrap_or_else(|why| panic!("{why}"));
+        // SAFETY: both buffers are valid for the lengths given; the function
+        // writes at most `out_len` UTF-16 units into `out`.
+        let written = unsafe {
+            (lib.UnDecorateSymbolNameW)(
+                input.as_ptr(),
+                out.as_mut_ptr(),
+                out.len() as u32,
+                dbghelp::UNDNAME_COMPLETE,
+            )
+        };
+        if written == 0 {
+            return None;
         }
-        out.trim().to_string()
+        let s = String::from_utf16_lossy(&out[..written as usize]);
+        (s != name).then_some(s)
+    }
+
+    /// The host's answer in the shape `rdex::demangle::msvc` answers: a
+    /// `.?A…` descriptor through its `??_R0…@8` symbol, the suffix dropped.
+    fn host_eval_answer(name: &str) -> Option<String> {
+        if let Some(descriptor) = name.strip_prefix(".?A") {
+            let full = host_undecorate_eval(&format!("??_R0?A{descriptor}@8"))?;
+            return Some(
+                full.strip_suffix(" `RTTI Type Descriptor'")
+                    .map(str::to_string)
+                    .unwrap_or(full),
+            );
+        }
+        host_undecorate_eval(name)
+    }
+
+    fn fnv1a(bytes: &[u8]) -> u64 {
+        bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+        })
+    }
+
+    /// The gate's MSVC oracle: every name of the sample through
+    /// `rdex::demangle::msvc` and through dbghelp, judged by DEMANGLE-EVAL's
+    /// spelling rules (`demangle_oracle/spelling.rs`). A name whose verdict
+    /// is not "same meaning" must be in `known.tsv` with the same verdict
+    /// and cause; an entry whose name now means the same is stale. Both are
+    /// red. The full corpus is `cargo xtask demangle-eval` (off-line).
+    #[test]
+    fn msvc_eval_sample_agrees_with_undecoratesymbolname() {
+        if !host_can_run_the_oracle() {
+            return;
+        }
+        assert_eq!(
+            fnv1a(EVAL_SAMPLE.as_bytes()),
+            EVAL_SAMPLE_FNV1A,
+            "demangle_oracle/sample.names is not the pinned sample: regenerate it with `cargo xtask demangle-eval --write-sample` and update EVAL_SAMPLE_FNV1A in the same reviewed commit"
+        );
+        let known: BTreeMap<&str, (&str, &str)> = EVAL_KNOWN
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.is_empty())
+            .map(|l| {
+                let mut parts = l.splitn(3, '\t');
+                let verdict = parts.next().unwrap_or_default();
+                let cause = parts.next().unwrap_or_default();
+                let name = parts.next().unwrap_or_default();
+                (name, (verdict, cause))
+            })
+            .collect();
+        let start = std::time::Instant::now();
+        let mut compared = 0usize;
+        let mut same = 0usize;
+        let mut matched = 0usize;
+        let mut unnamed = Vec::new();
+        let mut stale = Vec::new();
+        {
+            let _guard = DBGHELP.lock().unwrap_or_else(|p| p.into_inner());
+            for name in EVAL_SAMPLE.lines().filter(|l| !l.is_empty()) {
+                compared += 1;
+                let host = host_eval_answer(name);
+                let ours = rdex::demangle::msvc(name).map_err(|e| match e {
+                    rdex::demangle::DemangleError::Rejected { reason, .. } => reason,
+                    other => other.to_string(),
+                });
+                let verdict = spelling::verdict(name, host.as_deref(), &ours);
+                if matches!(
+                    verdict,
+                    spelling::Verdict::Exact
+                        | spelling::Verdict::ExactModPtr64
+                        | spelling::Verdict::SpellingOnly
+                ) {
+                    same += 1;
+                    if known.contains_key(name) {
+                        stale.push(name.to_string());
+                    }
+                    continue;
+                }
+                let cause = match (&host, &ours) {
+                    (Some(h), Ok(o)) => spelling::wrong_meaning_cause(name, h, o).to_string(),
+                    (Some(_), Err(e)) => format!("rdex refuses: {e}"),
+                    (None, Ok(_)) => "dbghelp refuses".to_string(),
+                    (None, Err(_)) => "both refuse".to_string(),
+                };
+                match known.get(name) {
+                    Some(&(v, c)) if v == verdict.name() && c == cause => matched += 1,
+                    entry => unnamed.push(format!(
+                        "  `{name}`: {} / {cause} (known.tsv: {entry:?})\n    crate: {ours:?}\n    host:  {host:?}",
+                        verdict.name()
+                    )),
+                }
+            }
+        }
+        let took = start.elapsed();
+        eprintln!(
+            "MSVC eval sample: {compared} names in {:.1} s, {same} same meaning, {matched} named disagreements, {} unnamed, {} stale; {}",
+            took.as_secs_f64(),
+            unnamed.len(),
+            stale.len(),
+            reference_line()
+        );
+        assert!(
+            compared >= EVAL_SAMPLE_FLOOR,
+            "only {compared} sample names, below the floor of {EVAL_SAMPLE_FLOOR}"
+        );
+        assert!(
+            stale.is_empty(),
+            "{} known.tsv entries now mean the same as dbghelp; remove them (and their row in docs/VECTRE-REQUESTS-STATUS.md):\n{}",
+            stale.len(),
+            stale.join("\n")
+        );
+        assert!(
+            unnamed.is_empty(),
+            "{} sample names disagree with dbghelp without a matching known.tsv entry. Each is a finding: name it in demangle_oracle/known.tsv (verdict, cause) or fix it.\n{}",
+            unnamed.len(),
+            unnamed.join("\n")
+        );
     }
 
     // -----------------------------------------------------------------

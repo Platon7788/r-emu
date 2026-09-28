@@ -64,13 +64,18 @@ const DIGESTED_EXTENSIONS: &[&str] = &[
     // batch leg read at run time. A regression rewritten mid-run is a gate
     // result about a different finding.
     "root", "bin",
-    // `vendor/msvc-demangler/tests/llvm-cases/*.test`, which `test_llvm.rs`
-    // includes, and each vendored crate's `rdex.patch`, which xtask's
-    // vendor test holds the crate's source to (task FUZZ fix round 1).
+    // `vendor/undname/tests/llvm/*.test`, LLVM's own tests, which
+    // `tests/llvm.rs` includes (task DEMANGLE-UNDNAME), and
+    // `vendor/cpp_demangle/rdex.patch`, which xtask's vendor test holds the
+    // crate's source to (task FUZZ fix round 1).
     "test", "patch",
     // The vendored crates' real-name corpora, which
-    // `tests/upstream_equivalence.rs` includes (task FUZZ fix round 1).
+    // `tests/upstream_equivalence.rs` includes (task FUZZ fix round 1), and
+    // the dbghelp oracle's sample (`rdex/tests/demangle_oracle/sample.names`).
     "names",
+    // `rdex/tests/demangle_oracle/known.tsv`: the named entry for every
+    // sample name that disagrees with dbghelp (task DEMANGLE-UNDNAME).
+    "tsv",
 ];
 
 /// The inputs that decide the result and sit **outside** [`DIGESTED_ROOTS`], as
@@ -495,11 +500,12 @@ mod tests {
     }
 
     /// The vendored crates are part of what the gate's result is about
-    /// (task FUZZ fix round 1, review M4): `vendor/msvc-demangler`'s depth
-    /// counter and `vendor/cpp_demangle`'s step budget are the only bound on
-    /// what a hostile name costs, and each is a workspace member the suite
-    /// builds and tests. A source file, the LLVM cases `test_llvm.rs`
-    /// includes, and the committed `rdex.patch` each move the digest.
+    /// (task FUZZ fix round 1, review M4): `vendor/undname`'s limits and
+    /// `vendor/cpp_demangle`'s step budget are the only bound on what a
+    /// hostile name costs, and each is a workspace member the suite builds
+    /// and tests. A source file, the LLVM cases `tests/llvm.rs` includes, the
+    /// fuzz findings `tests/bounds.rs` includes, the equivalence names and
+    /// the committed `rdex.patch` each move the digest.
     #[test]
     fn the_vendored_crates_are_inside_the_digest() {
         let tree = tree_digest(&workspace_root()).expect("digesting the real workspace");
@@ -507,9 +513,13 @@ mod tests {
             "vendor/cpp_demangle/src/lib.rs",
             "vendor/cpp_demangle/src/ast.rs",
             "vendor/cpp_demangle/Cargo.toml",
-            "vendor/msvc-demangler/src/lib.rs",
-            "vendor/msvc-demangler/tests/llvm-cases/ms-basic.test",
-            "vendor/msvc-demangler/Cargo.toml",
+            "vendor/undname/src/demangler.rs",
+            "vendor/undname/tests/llvm/ms-basic.test",
+            "vendor/undname/tests/hostile/crash-1254c3563826b4f10f15e5541ee8cf20cc777d88.bin",
+            "vendor/undname/tests/equivalence.names",
+            "vendor/undname/Cargo.toml",
+            "rdex/tests/demangle_oracle/sample.names",
+            "rdex/tests/demangle_oracle/known.tsv",
         ] {
             assert!(
                 tree.files.iter().any(|(rel, _)| rel == want),

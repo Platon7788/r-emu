@@ -225,12 +225,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "itoa"
-version = "1.0.18"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
-
-[[package]]
 name = "jobserver"
 version = "0.1.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -477,7 +471,7 @@ dependencies = [
  "minidump",
  "object",
  "rdex-cpp-demangle",
- "rdex-msvc-demangler",
+ "rdex-undname",
  "remu64",
  "rustc-demangle",
  "sha1",
@@ -501,11 +495,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "rdex-msvc-demangler"
-version = "0.11.0"
+name = "rdex-undname"
+version = "0.1.0"
 dependencies = [
  "bitflags",
- "itoa",
+ "bumpalo",
+ "smallvec",
+ "thiserror",
 ]
 
 [[package]]
@@ -613,6 +609,12 @@ name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
+
+[[package]]
+name = "smallvec"
+version = "1.16.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f9395f0f0eee849a9b707b2f06bb92a6a422090e2123bb2ef8e87a0e61892a8e"
 
 [[package]]
 name = "smart-default"

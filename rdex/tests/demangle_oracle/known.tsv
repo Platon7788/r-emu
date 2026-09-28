@@ -1,0 +1,1111 @@
+# verdict	cause	name: every name of sample.names whose verdict is not "same meaning" (written by examples/demangle_eval.rs)
+both-refused	both refuse	.?AU<unnamed-type-_tlgEvent>@?3???$PrivateHiveSharingViolation@AEAI_N@ComTelemetry@@SAXAEAI$$QEA_N@Z@`f334f75b
+both-refused	both refuse	.?AU<unnamed-type-_tlgEvent>@?3???$_tlgWriteActivityAutoStop@$0A@$04@@YAXPEBU_tlgProvider_t@@PEBU_GUID@@@Z@`edd5b74b
+both-refused	both refuse	.?AU<unnamed-type-_tlgEvent>@?3??ClipboardProcessUninitializeEtw@OleClipboardTracing@@SAXXZ@`4c58b120
+both-refused	both refuse	.?AU<unnamed-type-_tlgEvent>@?3??ComCatalogFailure_@ComTrace@@QEAAXJW4Catalogs@ComCatalogDiagnosticData@@AEBU_GUID@@K_N@Z@`5bbfa55a
+both-refused	both refuse	.?AU<unnamed-type-_tlgEvent>@?3??DeviceCatalogDoesNotExist_@ComTrace@@QEAAXXZ@`5bbfa55a
+both-refused	both refuse	.?AU<unnamed-type-_tlgEvent>@?3??Invoked_@InkToTextDataLogger@InkingExperiences@@QEAAXAEBUSessionConfig@23@AEBV?$basic_string@GU?$char_traits@G@std@@V?$allocator@G@2@@std@@@Z@`2013b953
+both-refused	both refuse	.?AU<unnamed-type-_tlgEvent>@?3??NoisyFailure_@ComTrace@@QEAAXAEBUFailureInfo@wil@@@Z@`4b566384
+both-refused	both refuse	.?AU<unnamed-type-_tlgEvent>@?3??OleGetClipboardAggregate@OleClipboardAggregateTelemetry@@SAXJPEAPEAUIDataObject@@@Z@`4c58b120
+both-refused	both refuse	.?AU<unnamed-type-_tlgEvent>@?3??SpaceButtonClicked_@InkToTextDataLogger@InkingExperiences@@QEAAXXZ@`3089d9dc
+both-refused	both refuse	.?AU<unnamed-type-_tlgEvent>@?3??WrongPackageTypeForCoAddComDependencyOnPackage_@ComTrace@@QEAAXPEBG0@Z@`9ceb2583
+both-refused	both refuse	.?AU<unnamed-type-_tlgEvent>@?5??StartActivity@GetTypeInformation@MbmTelemetry@Marshaling@Metadata@WinRT@@QEAAXU_GUID@@@Z@`f98d1981
+both-refused	both refuse	.?AU<unnamed-type-_tlgEvent>@?8??WorkComplete@CDispatcherTimer@@QEAAJXZ@`f55db630
+both-refused	both refuse	.?AU<unnamed-type-_tlgEvent>@?BH@??CapturePOFDumpIfRequested@@YAXPEAUIRestrictedErrorInfo@@@Z@`792d4944
+both-refused	both refuse	.?AU<unnamed-type-_tlgEvent>@?BLM@??NWDrawTree@CCoreServices@@QEAAJPEAVHWWalk@@PEAVCWindowRenderTarget@@PEAVVisualTree@@IPEAUXRECT_WH@@@Z@`04f25b42
+both-refused	both refuse	.?AU<unnamed-type-_tlgEvent>@?DE@??OnSuggestionSelectionChanged@AutoSuggestBox@DirectUI@@AEAAJPEAUIInspectable@@PEAUISelectionChangedEventArgs@Controls@Xaml@UI@Windows@@@Z@`749e2a81
+both-refused	both refuse	.?AU<unnamed-type-_tlgEvent>@?DH@??FireEvent@ApiTelemetryLogger@@YAJW4EventRequestType@2@@Z@`29b5ad29
+both-refused	both refuse	.?AU<unnamed-type-_tlgEvent>@?IO@???R<lambda_5606121ef3edaafef306dff3b7d3ca75>@@QEBA@XZ@`1301d468
+both-refused	both refuse	.?AU<unnamed-type-_tlgEvent>@?KE@???R<lambda_5606121ef3edaafef306dff3b7d3ca75>@@QEBA@XZ@`1301d468
+both-refused	both refuse	.?AU<unnamed-type-_tlgEvent>@?M@??NotifyFailure@?$ActivityBase@VInkToTextTraceLogging@@$00$0EAAAAAAAAAAA@$04$0A@U_TlgReflectorTag_Param0IsProviderType@@@wil@@UEAA_NAEBUFailureInfo@3@@Z@`ccf54dae
+both-refused	both refuse	.?AU<unnamed-type-bmi>@?1??CreateDitherBitmap@AFX_GLOBAL_DATA@@IAEPAUHBITMAP__@@PAUHDC__@@@Z@`40f025ea
+both-refused	both refuse	.?AUCOLORMAP@?1??MapFromSysColor@CMFCToolBarImages@@SGKKH@Z@`17bd6548
+both-refused	both refuse	.?AUCOLORMAP@?1??MapToSysColor@CMFCToolBarImages@@SAKKH@Z@`17bd6548
+both-refused	both refuse	.?AUPolicyArguments@?1??IsDropAllowed@CDragOperation@@QEAA_NXZ@`edd5b74b
+both-refused	both refuse	.?AUSTmpCI@?1??ReleaseCatalogObjects@CClassCache@@SAXXZ@`eb83ba41
+both-refused	both refuse	.?AU_MCGEN_TRACE_BUFFER@?1??McTemplateMofU0xqqqqt@@YAKPEAU_MCGEN_TRACE_CONTEXT@@PEBU_EVENT_DESCRIPTOR@@PEBU_GUID@@_KIIIIH@Z@`1a2506c3
+both-refused	both refuse	.?AU_MCGEN_TRACE_BUFFER@?1??McTemplateMofU0zu@@YAKPEAU_MCGEN_TRACE_CONTEXT@@PEBU_EVENT_DESCRIPTOR@@PEBU_GUID@@PEBGE@Z@`a1fceaf4
+both-refused	both refuse	.?AU_MCGEN_TRACE_BUFFER@?1??McTemplateMofU0zz@@YAKPEAU_MCGEN_TRACE_CONTEXT@@PEBU_EVENT_DESCRIPTOR@@PEBU_GUID@@PEBG3@Z@`2f88b02c
+both-refused	both refuse	.?AU_PARAM_STRUCT@IAdviseSink_RemoteOnClose_Thunk::2@
+both-refused	both refuse	.?AU_PARAM_STRUCT@IEnumSTATPROPSETSTG_RemoteNext_Thunk::2@
+both-refused	both refuse	.?AU_PARAM_STRUCT@ISequentialStream_RemoteWrite_Thunk::2@
+both-refused	both refuse	.?AUtagServerRefs@?1??Deactivate@CStdMarshal@@QEAAXXZ@`541251fb
+both-refused	both refuse	.?AUtagServerRefs@?1??Reactivate@CStdWrapper@@QEAAXPEAUIUnknown@@@Z@`82eedf68
+both-refused	both refuse	.?AUtypemap@?1??VTFromRegType@CRegParser@ATL@@KAHPEBGAEAG@Z@`993c907e
+both-refused	both refuse	.?AV<lambda_00db73749b2905a20f0c1a6fad8e014e>@@`0b5e390e
+both-refused	both refuse	.?AV<lambda_010617f965ac6823149a52fe5b9ecba1>@@`048a446f
+both-refused	both refuse	.?AV<lambda_01e6a18cdd41b66062da6be5a03bfb4e>@@`357f1ad1
+both-refused	both refuse	.?AV<lambda_032eba03df2d458453326a9fef6a161c>@@`1dd152ff
+both-refused	both refuse	.?AV<lambda_0374aa0a5d1201b2358c6bce99369c58>@@`632abdb0
+both-refused	both refuse	.?AV<lambda_065922edf62b8a22e68b31df30ef3fa7>@@`a171eb5a
+both-refused	both refuse	.?AV<lambda_06a1e48ba0311c60adfc8cde3079733b>@@`4cafc108
+both-refused	both refuse	.?AV<lambda_0a233e9edca8f9500c517c983acd240c>@@`8c64e06e
+both-refused	both refuse	.?AV<lambda_0bac1a95ad896f0ac97a3c9525c4d32b>@@`d56d6618
+both-refused	both refuse	.?AV<lambda_107909b533e0cbc59c73ba28cd52e76e>@@`5f06be25
+both-refused	both refuse	.?AV<lambda_12cbb220af6d6d2aa03a5796906d2b1f>@@`3ff98bdc
+both-refused	both refuse	.?AV<lambda_187fc961a577894c5b5c9c1d89a5c5c5>@@`1c4eaec7
+both-refused	both refuse	.?AV<lambda_1>@?1??append@?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QEAAAEAV23@_KD@Z@`5eba2d27
+both-refused	both refuse	.?AV<lambda_1>@?1??append@?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QEAAAEAV23@_KD@Z@`ec571102
+both-refused	both refuse	.?AV<lambda_1>@?1??push_back@?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QEAAXD@Z@`0052e0d2
+both-refused	both refuse	.?AV<lambda_1>@?1??push_back@?$basic_string@GU?$char_traits@G@std@@V?$allocator@G@2@@std@@QEAAXG@Z@`9ec38e73
+both-refused	both refuse	.?AV<lambda_1bc41433e80412f8e2dec16b6c664268>@@`eb83ba41
+both-refused	both refuse	.?AV<lambda_1caaaa62b5ee20c5663c5239c67fea5b>@@`fe9702c8
+both-refused	both refuse	.?AV<lambda_1dcc9b5e7af9505eac2a0f5652fc35fe>@@`804c7d67
+both-refused	both refuse	.?AV<lambda_1df79cf99d62623ba51368a008e6f854>@@`a5310254
+both-refused	both refuse	.?AV<lambda_1e94093076247940a3f1ec68974b8f6c>@@`ef7fc904
+both-refused	both refuse	.?AV<lambda_1f12f68c79188c55a5e4e2c8381dcf80>@@`a462ed6c
+both-refused	both refuse	.?AV<lambda_1f58f1ca83705372bd043d768b25d1ed>@@`d480159b
+both-refused	both refuse	.?AV<lambda_249d23725042ba37a1a186149ac8f5d6>@@`0ee9a31c
+both-refused	both refuse	.?AV<lambda_2547da02c64c26d3dfaad3ff67bdfe34>@@`7344a948
+both-refused	both refuse	.?AV<lambda_25839262837d068401bf8c3397db2d8a>@@`97792f91
+both-refused	both refuse	.?AV<lambda_26616025ce404d1196658d7158372b71>@@`75676764
+both-refused	both refuse	.?AV<lambda_2c8f2a792b4da02e47c1023e6a4a2993>@@`4c58b120
+both-refused	both refuse	.?AV<lambda_2cf5f9476346184d6db0fc34c5175c9e>@@`7a4ab740
+both-refused	both refuse	.?AV<lambda_2d6c6ec5c5a0fc0e4ca8ab73bf71bad3>@@`012173f3
+both-refused	both refuse	.?AV<lambda_2df3eb766f827c6157695e0f18a79d10>@@`4ae19977
+both-refused	both refuse	.?AV<lambda_2f8a1b42ba0ab16ecd0412ee7595ccf0>@@`f780fb04
+both-refused	both refuse	.?AV<lambda_30ee4a76cfb781ac597c1273ade31d05>@@`cb5fc455
+both-refused	both refuse	.?AV<lambda_3190c866d6e3e5027a6a1555cf365df8>@@`fcd36416
+both-refused	both refuse	.?AV<lambda_324931f1d5fbb617407538fa745d075e>@@`000c1f53
+both-refused	both refuse	.?AV<lambda_341242adda23f29f00b24f55bfa8859a>@@`fb99efb9
+both-refused	both refuse	.?AV<lambda_3554313150b417f34e9680e9a7ac2531>@@`d567340f
+both-refused	both refuse	.?AV<lambda_3733c61744bc286dce61a9a531d4eba1>@@`bbd1fd5a
+both-refused	both refuse	.?AV<lambda_39bd58525536c30fcfe68ae95a5ac32b>@@`14c81a50
+both-refused	both refuse	.?AV<lambda_3b0e061e72c79d809599809533c8b4a5>@@`bb13a65d
+both-refused	both refuse	.?AV<lambda_3d06cbda3373f9f5fe476be2e8979a87>@@`804c7d67
+both-refused	both refuse	.?AV<lambda_3ee23e00cb93335592519cddf4add896>@@`d9a55d55
+both-refused	both refuse	.?AV<lambda_4057c804e931d765da3fa5b53b1d6ceb>@@`0dd5f6f2
+both-refused	both refuse	.?AV<lambda_4150fabda91523e07e89873e62fca106>@@`a0f29642
+both-refused	both refuse	.?AV<lambda_426130a149fb838e0180044b997463e8>@@`586c095b
+both-refused	both refuse	.?AV<lambda_42ef6130b9db82da9944609a4594d823>@@`4e8f089f
+both-refused	both refuse	.?AV<lambda_44013e1ba20d58e60cc63a777fc3b48c>@@`d929f8ab
+both-refused	both refuse	.?AV<lambda_44b37349630ac0ab8ae4fbbda3690766>@@`3089d9dc
+both-refused	both refuse	.?AV<lambda_4636edddae034a95904e9fa22351d51e>@@`4e2d9e67
+both-refused	both refuse	.?AV<lambda_478779bba24cd31814cf72c5b43b6486>@@`df05d3af
+both-refused	both refuse	.?AV<lambda_47a83f5434ae9fd72f769e6647172672>@@`804c7d67
+both-refused	both refuse	.?AV<lambda_4b1da06dc367ba6ae8dcf9d61be410e5>@@`804c7d67
+both-refused	both refuse	.?AV<lambda_4b81b55b8c24b62feac60decc60e94d1>@@`d63d6899
+both-refused	both refuse	.?AV<lambda_4dcbcd64eba4d547e55fba6d99041935>@@`3ab6479a
+both-refused	both refuse	.?AV<lambda_5235ceedeaf41f5407e50c2f3d7dddfe>@@`a6daaafb
+both-refused	both refuse	.?AV<lambda_5374d2825f00109c37e272ad660a0cda>@@`2a3cef0f
+both-refused	both refuse	.?AV<lambda_57c36f5205b4b1714509e0d5d55acc27>@@`336a56a8
+both-refused	both refuse	.?AV<lambda_57d82964276c123b95fae237718af09b>@@`8cd54f28
+both-refused	both refuse	.?AV<lambda_5beeab0cd48b6e624d2cd45615f1902a>@@`36168ddc
+both-refused	both refuse	.?AV<lambda_5f77267e12d0bf7b27ff16dcc9e5b9c0>@@`2b32ff92
+both-refused	both refuse	.?AV<lambda_601af1b82470840b2c3d97e7322cd823>@@`b36316e5
+both-refused	both refuse	.?AV<lambda_60636ce7254f44cb991c976bea0ddbae>@@`0dd5f6f2
+both-refused	both refuse	.?AV<lambda_63962caba6f197d2ca756df870cab602>@@`18d0bd91
+both-refused	both refuse	.?AV<lambda_64ef967288c178baf5a5da12e67ad146>@@`03ec616c
+both-refused	both refuse	.?AV<lambda_6514b1bca319632f2e45a68fed2a5f6d>@@`0d7c5970
+both-refused	both refuse	.?AV<lambda_659b6ddc6a1b60f591a89cbf84d6c6cb>@@`9242ae1c
+both-refused	both refuse	.?AV<lambda_669c4e8dfe465fa8d3fcaa4ba3c59570>@@`03ec616c
+both-refused	both refuse	.?AV<lambda_6d07b4f19f0f801bd8eecb81dca86149>@@`b36316e5
+both-refused	both refuse	.?AV<lambda_6db96d42c98f6ef118531f08f406a9d4>@@`54415abe
+both-refused	both refuse	.?AV<lambda_6f6522c49679d9fbe761af3c1bc61942>@@`aa0619d8
+both-refused	both refuse	.?AV<lambda_711cfa51c4260e843324dc221e50f29d>@@`a21210e0
+both-refused	both refuse	.?AV<lambda_71d2816303f0cb54fe7d818ae70aa268>@@`75676764
+both-refused	both refuse	.?AV<lambda_72d84040941ee42be4f477eb8bd37154>@@`017bef34
+both-refused	both refuse	.?AV<lambda_75e1e9fe9925fb3d472bc473fb81e859>@@`a43e817b
+both-refused	both refuse	.?AV<lambda_772c64e6f5ddba6f719dbbabda2a0901>@@`fe9702c8
+both-refused	both refuse	.?AV<lambda_7814ed167ee2410304830e8a55688548>@@`30f0080f
+both-refused	both refuse	.?AV<lambda_782421709b8d6444b97d8e010c2a6ac6>@@`03110886
+both-refused	both refuse	.?AV<lambda_7bec6db707ce4a192e8832804fde62bb>@@`d480159b
+both-refused	both refuse	.?AV<lambda_845233f1f48b5239862432ee0878f261>@@`ff1cbbc4
+both-refused	both refuse	.?AV<lambda_87b2512423099f74f43cd37a02c8de24>@@`1bee7958
+both-refused	both refuse	.?AV<lambda_8c2138ecc5e10bbfa47b8a02ffc708bb>@@`5f06be25
+both-refused	both refuse	.?AV<lambda_8db0ce862824541f40dfb767113f1e28>@@`11702902
+both-refused	both refuse	.?AV<lambda_8e6399b8245d50dd8788b2a270fe3e81>@@`6e51ba65
+both-refused	both refuse	.?AV<lambda_969b27bb06eb435a3fb654336214c78e>@@`d1c93756
+both-refused	both refuse	.?AV<lambda_9995cc087d7ff05818206c3091761aa9>@@`1e37ed4d
+both-refused	both refuse	.?AV<lambda_9e7b77a20034f46a576b396d72415832>@@`804c7d67
+both-refused	both refuse	.?AV<lambda_9eb1329a4ba7fb2fd52593212a484aaf>@@`9675044b
+both-refused	both refuse	.?AV<lambda_9f18cc25ac8e77b3bd77be1dca6880c1>@@`fe9702c8
+both-refused	both refuse	.?AV<lambda_a0f27f3cc2d8ceeee8bf64b76727f87b>@@`449ea6a0
+both-refused	both refuse	.?AV<lambda_a4e555621f6ed4efaaeeaa7992cb2190>@@`1b8ef88f
+both-refused	both refuse	.?AV<lambda_a6ac70379309838c734071fbc18ce650>@@`227517eb
+both-refused	both refuse	.?AV<lambda_a84013bef76d5a65650b47977d1dbb7f>@@`804c7d67
+both-refused	both refuse	.?AV<lambda_a8f99c1d45f1b1eaec9f31fdd8bc60e7>@@`a43e817b
+both-refused	both refuse	.?AV<lambda_ab5092ca7c5235aa8dcae65f7d2aad4c>@@`d493c784
+both-refused	both refuse	.?AV<lambda_abc5ad4fd539e516af6fd1c2368dec67>@@`04f25b42
+both-refused	both refuse	.?AV<lambda_ac39365968346bea08de70a73a47183a>@@`2cbd29bf
+both-refused	both refuse	.?AV<lambda_afa3a877ca178ac5c9842b076e2c8e29>@@`c738197a
+both-refused	both refuse	.?AV<lambda_afb7add9730555bf1afb46432cfb3d97>@@`30f0080f
+both-refused	both refuse	.?AV<lambda_b022062f61050775853054b18323a169>@@`c83c4def
+both-refused	both refuse	.?AV<lambda_b38ae6a3fe1c9aa1423a344ec4b321ee>@@`42a30146
+both-refused	both refuse	.?AV<lambda_b3b70e92a93a087ecca93b12e212bf4f>@@`8031e13e
+both-refused	both refuse	.?AV<lambda_b528e14136f5fbffdef7ee63fa63368b>@@`36168ddc
+both-refused	both refuse	.?AV<lambda_b84c4e6e90a37064e78c2a2ad0b46df9>@@`f334f75b
+both-refused	both refuse	.?AV<lambda_b97a09230b3d80f1ae877b1e8a52a5c0>@@`21b9e557
+both-refused	both refuse	.?AV<lambda_b9df0f2cc7f7ffc3df7963ebbd1d9e9a>@@`5fa3b8bf
+both-refused	both refuse	.?AV<lambda_bd3127949058e03c1d122131613b3db3>@@`332f61c7
+both-refused	both refuse	.?AV<lambda_be18d0e1c9460e7bb92c1a447c19d4fe>@@`1b8ef88f
+both-refused	both refuse	.?AV<lambda_c61124bf9311369ccd740ead4f8d81ee>@@`97792f91
+both-refused	both refuse	.?AV<lambda_c68611b46effc282fa9087560be8b277>@@`20a40146
+both-refused	both refuse	.?AV<lambda_c91286670ddd4767f6d1b5fe404be8ac>@@`fca56b9e
+both-refused	both refuse	.?AV<lambda_ca253d273c21016e589d1ecf0a98df21>@@`d503a60a
+both-refused	both refuse	.?AV<lambda_ccd2ab932da6b00178d64430a715d5d4>@@`03ec616c
+both-refused	both refuse	.?AV<lambda_cf826da4a214594c7b5c279f91a5399f>@@`b5a62fd6
+both-refused	both refuse	.?AV<lambda_d2bcf28e6a7d59afa0fd59a0f365b2ac>@@`eb0c2b11
+both-refused	both refuse	.?AV<lambda_d361f271148339fb3dd8432087f171f9>@@`b36316e5
+both-refused	both refuse	.?AV<lambda_d38cc70e2c5b9eeec78ab0432adf98fc>@@`e9e624d8
+both-refused	both refuse	.?AV<lambda_d3e7752dd407a6d8bdeac338c2bc7a6f>@@`f6211dcb
+both-refused	both refuse	.?AV<lambda_d51448ba32f8ef42e59400edd4566183>@@`ccf54dae
+both-refused	both refuse	.?AV<lambda_d803e54bdcb2959889c3fa64e8124a2a>@@`04f25b42
+both-refused	both refuse	.?AV<lambda_d83c1b51917f8972a8a8c1f63bfce520>@@`e9e624d8
+both-refused	both refuse	.?AV<lambda_d922739d24fa79141f22d1ed2e099b8b>@@`d2d999a3
+both-refused	both refuse	.?AV<lambda_d93655bd33d44513d4ad201382c30aa7>@@`0cf5d78f
+both-refused	both refuse	.?AV<lambda_d97fae80eebbc04c2bf6e6c66e5f9430>@@`03ec616c
+both-refused	both refuse	.?AV<lambda_da2832d14d2d00fe0e5b01fe5cb66eb3>@@`a8874812
+both-refused	both refuse	.?AV<lambda_dcd659d8d0f0c4d0a8e7734e8863d935>@@`7c1769b4
+both-refused	both refuse	.?AV<lambda_df8e55870611e92c4d8efbd1c6775aa0>@@`e63a90a2
+both-refused	both refuse	.?AV<lambda_dfdbc0489f60b0e758bbcb1545c5c02b>@@`6e790a0e
+both-refused	both refuse	.?AV<lambda_dff6c1c5afba99da966f8c75b7824568>@@`ee5f94ac
+both-refused	both refuse	.?AV<lambda_e128cf2690cab014f352e90fb047eaf1>@@`d2d999a3
+both-refused	both refuse	.?AV<lambda_e39a29fa79bbb55199737dcc681cb51c>@@`a43e817b
+both-refused	both refuse	.?AV<lambda_e5c40cffaeebcd7486ba9b9e983680d3>@@`97792f91
+both-refused	both refuse	.?AV<lambda_e78faec3bd9feb1f9b05b9f17f829d4d>@@`711018bf
+both-refused	both refuse	.?AV<lambda_e8b1a4eba07100105ac42205e6527d14>@@`a4e954af
+both-refused	both refuse	.?AV<lambda_e91e3078672baa2e82498a017e853f95>@@`547eac22
+both-refused	both refuse	.?AV<lambda_eaab915959510545008cd08ba23d8b4e>@@`332b3afd
+both-refused	both refuse	.?AV<lambda_eb1e4859e003971451fc4d27b716431a>@@`6ec93186
+both-refused	both refuse	.?AV<lambda_ef8a5b5bdab9c6b69f38e6b21c5d3987>@@`b1336030
+both-refused	both refuse	.?AV<lambda_f1b4a36bdbcf862c542ee1a4c0286fd1>@@`cf071569
+both-refused	both refuse	.?AV<lambda_f32c883ab811427227b8fb0c33736a29>@@`ef7fc904
+both-refused	both refuse	.?AV<lambda_f33b1c53d8441eb951061d80b0a40975>@@`14c81a50
+both-refused	both refuse	.?AV<lambda_f35245ce803cd00a1837c2470ccb7751>@@`88718df6
+both-refused	both refuse	.?AV<lambda_f88616a7b9d33cad35c7f9ca1c364cb6>@@`20e7278c
+both-refused	both refuse	.?AV<lambda_f8ce5f6a2138602f6341a30ff5d4a7e3>@@`aa847d9d
+both-refused	both refuse	.?AV<lambda_fd94ba77f5e08bd36c74d85158c6161c>@@`40327e8e
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	.?AV?$_gitpointer@U?$IAsyncOperation@PEAUIRandomAccessStream@Streams@Storage@Windows@@@Foundation@Windows@@$1?IID_IStreamRetrievalOperation@Storage@3@3AEBU_GUID@@EB@@
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	.?AV?$_gitpointer@U?$IAsyncOperation@PEAVStorageFile@Storage@Windows@@@Foundation@Windows@@$1?IID_IStorageFileRetrievalOperation@Storage@3@3AEBU_GUID@@EB@@
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	.?AV?$_gitpointer@UIStorageFile@Storage@Windows@@$1?IID_IStorageFile@23@3AEBU_GUID@@EB@@
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	.?AV?$_gitpointer@UIUriRuntimeClass@Foundation@Windows@@$1?IID_IUriRuntimeClass@23@3AEBU_GUID@@EB@@
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgChannelConst>@?3???$TypeCannotDiscoverInterface@PEB_WAEBU_GUID@@@MbmTelemetry@Marshaling@Metadata@WinRT@@SAX$$QEAPEB_WAEBU_GUID@@@Z@`7b544ef3
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgChannelConst>@?3???$_tlgWriteActivityAutoStop@$0A@$04@@YAXPEBU_tlgProvider_t@@PEBU_GUID@@@Z@`edd5b74b
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgChannelConst>@?3???R<lambda_c825de763f6053ce38a2530d9226e2e6>@@QEBA@XZ@`f55db630
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgChannelConst>@?3??DeleteButtonClicked_@InkToTextDataLogger@InkingExperiences@@QEAAX_NAEBV?$vector@IV?$allocator@I@std@@@std@@@Z@`95370987
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgChannelConst>@?3??FailureOfInterestActivatingBothClassExcludedFromNA_@ComTrace@@QEAAXPEBGW4BothClassInNAExclusionReason@@J@Z@`eb83ba41
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgChannelConst>@?3??LogClassNotFound_@ComTrace@@QEAAXJAEBU_GUID@@0AEBUComCatalogDiagnosticData@@@Z@`5bbfa55a
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgChannelConst>@?3??RemoteQueryInterfaceInExitProcess_@ComTrace@@QEAAXPEBGAEBU_GUID@@I1@Z@`541251fb
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgChannelConst>@?3??Warning_@ComTrace@@QEAAXJPEBGAEBUDiagnosticsInfo@wil@@@Z@`c2cd1a63
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgChannelConst>@?BH@??NotifyFailure@?$ActivityBase@VDragDropLogging@@$0A@$0A@$04$0BAAAAAA@U_TlgReflectorTag_Param0IsProviderType@@@wil@@UEAA_NAEBUFailureInfo@3@@Z@`edd5b74b
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgChannelConst>@?BO@??StopActivity@CreateStub@MbmTelemetry@Marshaling@Metadata@WinRT@@MEAAXXZ@`f98d1981
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgChannelConst>@?CA@??NotifyFailure@?$ActivityBase@VDragDropLogging@@$0A@$0A@$04$0BAAAAAA@U_TlgReflectorTag_Param0IsProviderType@@@wil@@UEAA_NAEBUFailureInfo@3@@Z@`edd5b74b
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgChannelConst>@?CA@??NotifyFailure@?$ActivityBase@VInkToTextTraceLogging@@$00$0EAAAAAAAAAAA@$04$0A@U_TlgReflectorTag_Param0IsProviderType@@@wil@@UEAA_NAEBUFailureInfo@3@@Z@`ccf54dae
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgChannelConst>@?DE@??LogTokenSecurityAttribute@ComTrace@@QEAAXPEAXPEAU_TOKEN_SECURITY_ATTRIBUTE_V1@@@Z@`1301d468
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgChannelConst>@?JD@???R<lambda_5606121ef3edaafef306dff3b7d3ca75>@@QEBA@XZ@`1301d468
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgChannelConst>@?M@??InstrumentAppWindow@@YAX_N@Z@`a1002957
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgChannelConst>@?M@??InstrumentUsage@DesktopWindowXamlSource@DirectUI@@CAX_N@Z@`4ae19977
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgChannelConst>@?M@??NotifyFailure@?$ActivityBase@VDragDropLogging@@$00$0EAAAAAAAAAAA@$04$0CAAAAAA@U_TlgReflectorTag_Param0IsProviderType@@@wil@@UEAA_NAEBUFailureInfo@3@@Z@`edd5b74b
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgChannelConst>@?M@??StopActivity@DragDropSession_Initialize@DragDropTelemetry@@MEAAXXZ@`edd5b74b
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgChannelConst>@?O@??ASTAInvokeInApartment@@YAJPEAVServerCall@@PEAUtagIPIDEntry@@@Z@`3d8eb8b1
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgChannelConst>@?OB@???R<lambda_5606121ef3edaafef306dff3b7d3ca75>@@QEBA@XZ@`1301d468
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgLevelConst>@?3???$PrivateHiveSharingViolation@AEAI_N@ComTelemetry@@SAXAEAI$$QEA_N@Z@`f334f75b
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgLevelConst>@?3???1ModernCollectionBasePanel@DirectUI@@MEAA@XZ@`60fdaf89
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgLevelConst>@?3??CClipDataObject_GetDataEtw@OleClipboardTracing@@SAXJPEAUtagFORMATETC@@PEAUtagSTGMEDIUM@@W4FormatMatchFlag@@PEAUIDataObject@@PEAVClipboardDataObjectTask@@@Z@`9a4f559c
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgLevelConst>@?3??CDragOperation_DropTargetChanged@OleDragDropTracing@@SAXI@Z@`edd5b74b
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgLevelConst>@?3??ClipboardBroker_TryFlushClipboardOnShutdown@OleClipboardTracing@@SAXPEBGK@Z@`1b8ef88f
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgLevelConst>@?3??ExceptionHandledByFilter_@ComTrace@@QEAAXKPEBGI@Z@`7b9199b2
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgLevelConst>@?3??LogInkGesture_@InkSamplesDataProvider@InkingExperiences@@QEAAXAEBUTelemetryInkGestureArgs@23@@Z@`0231f09f
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgLevelConst>@?3??OleIsCurrentClipboardEtw@OleClipboardTracing@@SAXJPEAUIDataObject@@_N@Z@`4c58b120
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgLevelConst>@?3??OleSetClipboardAggregate@OleClipboardAggregateTelemetry@@SAXJPEAUIDataObject@@@Z@`4c58b120
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgLevelConst>@?3??RemoteQueryInterfaceInExitProcess_@ComTrace@@QEAAXPEBGAEBU_GUID@@I1@Z@`541251fb
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgLevelConst>@?3??ReturnButtonClicked_@InkToTextDataLogger@InkingExperiences@@QEAAXXZ@`3089d9dc
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgLevelConst>@?3??ShowPenSettingsClicked_@InkToTextDataLogger@InkingExperiences@@QEAAXXZ@`3089d9dc
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgLevelConst>@?3??SpaceButtonClicked_@InkToTextDataLogger@InkingExperiences@@QEAAXXZ@`3089d9dc
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgLevelConst>@?3??UnmarshalInExitProcess_@ComTrace@@QEAAXPEBGAEBU_GUID@@I1@Z@`4fe2c4c4
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgLevelConst>@?6??LogSnapshotPerformanceCounters@CRestrictedError@@AEAAXXZ@`1e37ed4d
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgLevelConst>@?BH@??CapturePOFDumpIfRequested@@YAXPEAUIRestrictedErrorInfo@@@Z@`792d4944
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgLevelConst>@?BO@??StopActivity@InkOnTextInvokeActivity@InkToTextDataLogger@InkingExperiences@@MEAAXXZ@`ccf54dae
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgLevelConst>@?CP@??LogTokenSecurityAttribute@ComTrace@@QEAAXPEAXPEAU_TOKEN_SECURITY_ATTRIBUTE_V1@@@Z@`1301d468
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgLevelConst>@?DL@??RegisterAuthnServices@@YAJKPEAUtagSOLE_AUTHENTICATION_SERVICE@@@Z@`048a446f
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgLevelConst>@?IO@???R<lambda_5606121ef3edaafef306dff3b7d3ca75>@@QEBA@XZ@`1301d468
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgLevelConst>@?N@??GetCurrentTraceActivityForPropagation@@YA_NPEAU_GUID@@@Z@`d397759a
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgLevelConst>@?N@??TryStart@CConnectedAnimation@@QEAAJPEAVCUIElement@@PEAE@Z@`08daf7d2
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgOpcodeConst>@?3???$CreateConverter@PEB_W@GetTypeInformation@MbmTelemetry@Marshaling@Metadata@WinRT@@SAX$$QEAPEB_W@Z@`f98d1981
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgOpcodeConst>@?3??GesturePerformed_@InkToTextDataLogger@InkingExperiences@@QEAAXAEBUGestureArgs@23@AEBUSessionConfig@23@@Z@`2013b953
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgOpcodeConst>@?3??InputLanguageChanged_@InkToTextDataLogger@InkingExperiences@@QEAAXAEBV?$basic_string@GU?$char_traits@G@std@@V?$allocator@G@2@@std@@@Z@`2013b953
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgOpcodeConst>@?3??LogPrivateHiveStats_@ComTrace@@QEAAXPEBGKKKK@Z@`f03d5142
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgOpcodeConst>@?3??LogTelemetry@CAggMediaControlEvents@@UEAAXXZ@`9243938f
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgOpcodeConst>@?3??PackagedServiceComRegistrationInHKLM_@ComTrace@@QEAAXPEBG0AEBU_GUID@@@Z@`c1e3c719
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgOpcodeConst>@?6??FilterCompletionErrorWithDelegatePointer@WinrtAsyncChannelOperation@@AEAAJJPEAUIUnknown@@PEAX@Z@`f45bbf51
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgOpcodeConst>@?6??SendMediaEngineCorrelationTelemetry@CMediaElement@@AEAAJXZ@`336a56a8
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgOpcodeConst>@?BA@??HandleErrorEvent@CMediaElement@@AEAAJPEAVMediaErrorEventState@@@Z@`336a56a8
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgOpcodeConst>@?BD@??LogInkFromCandidates_@InkSamplesDataProvider@InkingExperiences@@QEAAXAEBUTelemetryInkArgs@23@AEBUTelemetryCandidateSelectedArgs@23@AEBUTelemetryInsertedInkArgs@23@AEBV?$vector@V?$basic_string@GU?$char_traits@G@std@@V?$allocator@G@2@@std@@V?$allocator@V?$basic_string@GU?$char_traits@G@std@@V?$allocator@G@2@@std@@@2@@std@@_N@Z@`0231f09f
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgOpcodeConst>@?CI@??InstrumentPrematureStubRundownFailure@@YAXAEBU_GUID@@K0_K_NJPEAVCStdIdentity@@PEAVCBaseCall@@PEBU2@@Z@`266a07ed
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgOpcodeConst>@?IE@???R<lambda_5606121ef3edaafef306dff3b7d3ca75>@@QEBA@XZ@`1301d468
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgOpcodeConst>@?M@??HandleQueuedCallTimeouts@ModernSTAWaitContext@@AEAAXXZ@`09270c55
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgOpcodeConst>@?M@??StopActivity@DragDropSession_Initialize@DragDropTelemetry@@MEAAXXZ@`edd5b74b
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgOpcodeConst>@?O@??ASTAInvokeInApartment@@YAJPEAVServerCall@@PEAUtagIPIDEntry@@@Z@`3d8eb8b1
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgOpcodeConst>@?OL@???R<lambda_5606121ef3edaafef306dff3b7d3ca75>@@QEBA@XZ@`1301d468
+both-refused	both refuse	.?AW4<unnamed-enum-_tlgOpcodeConst>@?P@??GetInstance@CD3D11DeviceInstance@@SAJAEAV?$shared_ptr@VCD3D11DeviceInstance@@@std@@_N@Z@`5420cdc8
+both-refused	both refuse	.?AW4FloatType@?1??AnalyzeFloatTypes@CProcGen@@AEAAXGG@Z@`9f83a3ef
+refused	rdex refuses: failed to demangle function class	? @@   YC@
+host-refused	dbghelp refuses	?$1@BuiltInPropertyRecords@Js@@2U?$BuiltInPropertyRecord@$02@2@B
+host-refused	dbghelp refuses	?$4@BuiltInPropertyRecords@Js@@2U?$BuiltInPropertyRecord@$02@2@B
+host-refused	dbghelp refuses	?$9@BuiltInPropertyRecords@Js@@2U?$BuiltInPropertyRecord@$02@2@B
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?$RT1@NeedsReferenceTemporary@@3ABHB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?$RT1@NeedsReferenceTemporary@@3AEBHEB
+refused	rdex refuses: failed to demangle function identifier code	??
+wrong-meaning	conversion operator: return type / declarator arrangement	??$?BH@CompoundTypeOps@@QAE?AU?$Bar@U?$Foo@H@@@@XZ
+wrong-meaning	conversion operator: return type / declarator arrangement	??$?BH@TemplateOps@@QAEHXZ
+wrong-meaning	conversion operator: return type / declarator arrangement	??$?BN@TemplateOps@@QAENXZ
+wrong-meaning	conversion operator: return type / declarator arrangement	??$?BPAH@TemplateOps@@QAEPAHXZ
+refused	rdex refuses: failed to demangle type	??$A@P
+both-refused	both refuse	??$A@P15@
+refused	rdex refuses: failed to demangle qualifiers	??$IsValidInSpan@$$CFAU_IMAGE_LINENUMBER@@@@YA_NAEBVDbgHelpSpan@@PEFAU_IMAGE_LINENUMBER@@@Z
+wrong-meaning	empty pack `$$V`/`$$Z`: dbghelp prints an empty argument	??$LogIfNotMainPackageFamily@$$VAEAP6AX$$QEAPEBG0@_E@@YAXAEAVManager_NoThrow@Cache@StateRepository@@PEBGAEAP6AX$$QEAPEBG2@_E@Z
+refused	rdex refuses: failed to demangle qualifiers	??$Prepend@$$CFAUOpLayoutBrProperty@Js@@@ByteCodeBufferBuilder@Js@@QEAAIAEAUBufferBuilderList@1@PEBGPEFAUOpLayoutBrProperty@1@@Z
+refused	rdex refuses: failed to demangle qualifiers	??$Prepend@$$CFAUOpLayoutElementC2@Js@@@ByteCodeBufferBuilder@Js@@QEAAIAEAUBufferBuilderList@1@PEBGPEFAUOpLayoutElementC2@1@@Z
+refused	rdex refuses: failed to demangle qualifiers	??$Prepend@$$CFAUOpLayoutElementC@Js@@@ByteCodeBufferBuilder@Js@@QEAAIAEAUBufferBuilderList@1@PEBGPEFAUOpLayoutElementC@1@@Z
+refused	rdex refuses: failed to demangle qualifiers	??$Prepend@$$CFAUOpLayoutElementC_OneByte@Js@@@ByteCodeBufferBuilder@Js@@QEAAIAEAUBufferBuilderList@1@PEBGPEFAUOpLayoutElementC_OneByte@1@@Z
+refused	rdex refuses: failed to demangle qualifiers	??$Prepend@$$CFAUOpLayoutElementRootU@Js@@@ByteCodeBufferBuilder@Js@@QEAAIAEAUBufferBuilderList@1@PEBGPEFAUOpLayoutElementRootU@1@@Z
+refused	rdex refuses: failed to demangle qualifiers	??$Prepend@$$CFAUOpLayoutElementU@Js@@@ByteCodeBufferBuilder@Js@@QEAAIAEAUBufferBuilderList@1@PEBGPEFAUOpLayoutElementU@1@@Z
+both-refused	both refuse	??$_Immortalize_impl@V?$_ExceptionPtr_static@Vbad_alloc@std@@@?A0x6e02efe5@@$initializer$@?A0x6e02efe5@@3P6AXXZEA
+refused	rdex refuses: failed to demangle template parameter list	??$foo@$1??_C@_02PCEFGMJL@hi?$AA@@
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	??0?$Class@$$BY04QAH@@QAE@XZ
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	??0?$Class@$$BY04QEAH@@QEAA@XZ
+refused	rdex refuses: failed to demangle qualifiers	??1?$CDPA@$$CFAU_ITEMID_CHILD@@V?$CTContainer_PolicyUnOwned@$$CFAU_ITEMID_CHILD@@@@@@QEAA@XZ
+refused	rdex refuses: failed to demangle qualifiers	??1?$CDPA_Base@$$CFAUVIEWSTATE_POSITION@@V?$CTContainer_PolicyUnOwned@$$CFAUVIEWSTATE_POSITION@@@@@@QEAA@XZ
+refused	rdex refuses: failed to demangle qualifiers	??1?$CDPA_Base@$$CFAU_ITEMID_CHILD@@V?$CTContainer_PolicyUnOwned@$$CFAU_ITEMID_CHILD@@@@@@QEAA@XZ
+refused	rdex refuses: failed to demangle function class	??8@8
+host-refused	dbghelp refuses	??@00b4324578565e11ca801a35e98896b9@
+host-refused	dbghelp refuses	??@012cfb680e04f2deffd17792501e1014@
+host-refused	dbghelp refuses	??@02b25fa047a8708f18329060e405d75a@
+host-refused	dbghelp refuses	??@033107eb5b8e7707122543157eae0d87@
+host-refused	dbghelp refuses	??@04fd67737dce8c3acceb0e4c22fa2098@
+host-refused	dbghelp refuses	??@060a0f9730858a1d4d0395f85abd215e@
+host-refused	dbghelp refuses	??@06269096b6a4dbc5a9eb4b82f2464798@
+host-refused	dbghelp refuses	??@06497e5295c194305f6a3ed3478b1349@
+host-refused	dbghelp refuses	??@067a454219530b34d2584d7cfccc0170@
+host-refused	dbghelp refuses	??@09a63b595075f4b87934c45e6d91157a@
+host-refused	dbghelp refuses	??@09b02db405aa919ae7d57afbcf7634c4@
+host-refused	dbghelp refuses	??@0a4687a4d31419aee0c8d597a1c5e11e@
+host-refused	dbghelp refuses	??@0c7f73aee6b1ff1d8838abb343a766d1@
+host-refused	dbghelp refuses	??@0e714aa5e0ca24e0fba3e6aab921ca5e@
+host-refused	dbghelp refuses	??@0f8066986ba7cbcc7c6306828023e831@
+host-refused	dbghelp refuses	??@103102459b593e59a1f917187d1ce218@
+host-refused	dbghelp refuses	??@10f8c0734a69f0d827025277dd6b27d1@
+host-refused	dbghelp refuses	??@110d7444a910acedfae656a376033bd1@
+host-refused	dbghelp refuses	??@11dbc0f67a419490ed55344933d491c9@
+host-refused	dbghelp refuses	??@1218f43fc10cf454c8adb8ee74e1d289@
+host-refused	dbghelp refuses	??@131ef5917dfcbe11c0c24731e5ea6a88@
+host-refused	dbghelp refuses	??@13865d13f39f6a6c38cb9e613f5fdb8b@
+host-refused	dbghelp refuses	??@13f40fd9e8b64bad894eacb3dc2c01aa@
+host-refused	dbghelp refuses	??@14a62a48253845971753ca863829a627@
+host-refused	dbghelp refuses	??@188f0e4391094e21949e5c79f24c4e29@
+host-refused	dbghelp refuses	??@19becb9b9502ee0d676c195139e0e325@
+host-refused	dbghelp refuses	??@1b8c5a5b5e6268beb33de451e4b8bfc5@
+host-refused	dbghelp refuses	??@1d6adb50329d368773cbc702fd279fe2@
+host-refused	dbghelp refuses	??@1e6d38c8b8a450e876b4d7049c292431@
+host-refused	dbghelp refuses	??@1f87a0012cb3090e6709654a1810e41e@
+host-refused	dbghelp refuses	??@1fd51dfd39b893657dbcbaffd0c70fa9@
+host-refused	dbghelp refuses	??@20ab7bd06d81bcce728b7e564ae03212@
+host-refused	dbghelp refuses	??@21c39cd00d847a8a9a9a6b51f3c72b04@
+host-refused	dbghelp refuses	??@24972243dc230e442a88f1bac72e75cd@
+host-refused	dbghelp refuses	??@25d21d97445170b21b4e276f459e3bed@
+host-refused	dbghelp refuses	??@265c5f604a0f4f7727059236e8dd4fc6@
+host-refused	dbghelp refuses	??@268da7ef8b85eb49157aa0743d275492@
+host-refused	dbghelp refuses	??@27196071deac9a62d7b8b3ee04bdd02b@
+host-refused	dbghelp refuses	??@27faead36a6e56b4bd8ca2004782d2e2@
+host-refused	dbghelp refuses	??@2814fe2d806231af81821085fa4f20f9@
+host-refused	dbghelp refuses	??@285cd0495634f00b9fdf451fefe91d87@
+host-refused	dbghelp refuses	??@2864b8f2b3cdbfef7c3e358c9cc052ef@
+host-refused	dbghelp refuses	??@2c02376deb0ad4f2b70caa139895ef03@
+host-refused	dbghelp refuses	??@2e12df190b66e27ceec65a4f1cc214a6@
+host-refused	dbghelp refuses	??@2f294eb3143ee95d6ae98454d07951a9@
+host-refused	dbghelp refuses	??@2f52cac57c511085762940fabbaeae31@
+host-refused	dbghelp refuses	??@2f7648e93e0bf2acdba0fa1c89fc3e55@
+host-refused	dbghelp refuses	??@2fd98715085f82828a6e647e6372f1b5@
+host-refused	dbghelp refuses	??@30848f16b05021ff9f2cb2db63abd0df@
+host-refused	dbghelp refuses	??@31efc1fc29af59b63b50b74342504592@
+host-refused	dbghelp refuses	??@32011f1a2fabbe360fe8f587238fff20@
+host-refused	dbghelp refuses	??@32478b672b1bde840b1c624febb879d6@
+host-refused	dbghelp refuses	??@325f053c17f0e4ce3d2140becd8dd95d@
+host-refused	dbghelp refuses	??@3356982b9be12f862a01bc7f8ca0d8c6@
+host-refused	dbghelp refuses	??@342eb45020fcf266758d2c78274ab604@
+host-refused	dbghelp refuses	??@34c91aafbf7b640d2b51d60df18ae755@
+host-refused	dbghelp refuses	??@34f0a246a9078b29d37c50c369b08899@
+host-refused	dbghelp refuses	??@34f44752b6b773ffeb6ab305a481198f@
+host-refused	dbghelp refuses	??@35f71afec3329a16131a15fa7f327750@
+host-refused	dbghelp refuses	??@37d155dec7c948b5307d3e950ef52b49@
+host-refused	dbghelp refuses	??@389fc5440525e4c674d528c4c13451a0@
+host-refused	dbghelp refuses	??@3923f88957fc39a038761e4c6de0473c@
+host-refused	dbghelp refuses	??@3ab990880e3fe1707a218f0807b67736@
+host-refused	dbghelp refuses	??@3b7a8fb431a332df2fc6a775aff08370@
+host-refused	dbghelp refuses	??@3bc66d05d0425a10d4a6424e3d79e77f@
+host-refused	dbghelp refuses	??@3bf502e92e258a78bfe603b1c62e6f2f@
+host-refused	dbghelp refuses	??@3c67da536b1bfb55eb815bc64d9356fa@
+host-refused	dbghelp refuses	??@3d461edbdea6a211fec023ba2b2b5250@
+host-refused	dbghelp refuses	??@3e6024b50f32a8f513b8d39148611cf6@
+host-refused	dbghelp refuses	??@3e843509b96a048492d85630eb637f48@
+host-refused	dbghelp refuses	??@3ebeb008a277fa71bc16a1302655d339@
+host-refused	dbghelp refuses	??@3f03df7a8e446a0f0479e9f01f936fd0@
+host-refused	dbghelp refuses	??@4063f448472ebc569ee35aaf133f72e9@
+host-refused	dbghelp refuses	??@40b1f4aea9e2b4ead064ddc78c791db4@
+host-refused	dbghelp refuses	??@419384d55eb2e67ca0d3fb93ccc3caba@
+host-refused	dbghelp refuses	??@4349d0a0d38cff6958356620f0d46d00@
+host-refused	dbghelp refuses	??@43665696abaf918f54b42bfb5376f992@
+host-refused	dbghelp refuses	??@4370fbf0319008b5bbe46ad215812cbc@
+host-refused	dbghelp refuses	??@43b3f616e7c0f7e6b30294a80846966b@
+host-refused	dbghelp refuses	??@443e5013216ff2da08171eeec91bd1b2@
+host-refused	dbghelp refuses	??@448067d6036650d8179cd97e693164a7@
+host-refused	dbghelp refuses	??@45068ec1bc91a9ab72d3efd866710fba@
+host-refused	dbghelp refuses	??@4522eec0bc8eba9db33b008648b4a41d@
+host-refused	dbghelp refuses	??@453f02cf472591bd84968ad26ebfbbb4@
+host-refused	dbghelp refuses	??@45ab736b7dcfaa9cf1e44c58d7ac7b0d@
+host-refused	dbghelp refuses	??@4621d7dd7cf6121c70feef37e97f6e5e@
+host-refused	dbghelp refuses	??@4b97b196ec6bf0bda9a4b6887792914f@
+host-refused	dbghelp refuses	??@4d52643d0cc9ccd099cf10b495a7e012@
+host-refused	dbghelp refuses	??@4d6deb6970ebfc3f73c4477f5778aadb@
+host-refused	dbghelp refuses	??@4e6345b1da75e6bb56b8c556788943c0@
+host-refused	dbghelp refuses	??@4f2a09368f1a0b18ac3fd1508341a59f@
+host-refused	dbghelp refuses	??@502be511a3d02c3f4ca2ec5b0f470516@
+host-refused	dbghelp refuses	??@510281186165461daf9c41c6e6c04347@
+host-refused	dbghelp refuses	??@530176b6029decfb2a54e0e156a81dd7@
+host-refused	dbghelp refuses	??@553450f6addc936a34550e806931b817@
+host-refused	dbghelp refuses	??@558eb359046d3e4bf6ba45384e5fd06a@
+host-refused	dbghelp refuses	??@5679e7640901d267ef1c4153bf604f69@
+host-refused	dbghelp refuses	??@57b61c4788fa9076dc86a3f001bde47e@
+host-refused	dbghelp refuses	??@58602d570eda98f9dad3e9c0b4688a38@
+host-refused	dbghelp refuses	??@595511a8e7deea447649527f29a6f7d9@
+host-refused	dbghelp refuses	??@5a29f740f395f63a51972b0022cc2061@
+host-refused	dbghelp refuses	??@5af701dcf62490c41accdb6e62139ce8@
+host-refused	dbghelp refuses	??@5be257129a383444d3eb4ab756a2e9f0@
+host-refused	dbghelp refuses	??@5bfafbd4f425278af30b6df81a7c1d0a@
+host-refused	dbghelp refuses	??@5bfc8625207cf4ab0c60b19d9ff5eda0@
+host-refused	dbghelp refuses	??@5f52b92ec466d1a764c32be2c6181dda@
+host-refused	dbghelp refuses	??@605b064d24cbf530977d7c78d31bad45@
+host-refused	dbghelp refuses	??@613d2454f68d453b8c683320cafb61fa@
+host-refused	dbghelp refuses	??@616a90fea5f4487601cc0f1486a563ab@
+host-refused	dbghelp refuses	??@622db0721e9fd902eb9c08599d6157ec@
+host-refused	dbghelp refuses	??@62f32c5bca0b93e1bfe340bcd84235a3@
+host-refused	dbghelp refuses	??@643c122293f1ca3eceaf83793016805d@
+host-refused	dbghelp refuses	??@644c34c74de9d3b8969d824bee4d43b4@
+host-refused	dbghelp refuses	??@64c4ebdf49f39e2938823a0cd03e54df@
+host-refused	dbghelp refuses	??@688320952d858fe069f0af4ddcdc5427@
+host-refused	dbghelp refuses	??@68df63b314c024c63e9b6bf14d114700@
+host-refused	dbghelp refuses	??@6bb36bd1da0d2338a2d513c8352eba0f@
+host-refused	dbghelp refuses	??@6bf51bd2705490809148e57bacef991d@
+host-refused	dbghelp refuses	??@6c3aee258abdd9d6ebedd335d0855fb9@
+host-refused	dbghelp refuses	??@6c479c23cdac4ed6e199c01846f769b9@
+host-refused	dbghelp refuses	??@6ca6028f9bb0bc3afb63a520f70a6cf8@
+host-refused	dbghelp refuses	??@6d662d4812ab5e8dde1b64f8ce796ec4@
+host-refused	dbghelp refuses	??@6e671f39050355cc8d7a9652ce6cd4e4@
+host-refused	dbghelp refuses	??@6facae9f6e05dd239870199b0a8f47c0@
+host-refused	dbghelp refuses	??@6fbce19feecedd5e5f21b24dd267415c@
+host-refused	dbghelp refuses	??@6fe75c8321f08ea1f7c259c4e9971c06@
+host-refused	dbghelp refuses	??@726d9c543be9b562d883579ae86851dc@
+host-refused	dbghelp refuses	??@73b9062d33cc11b4562cbd9e3d4a2f99@
+host-refused	dbghelp refuses	??@74516df157c84c5fd85cdcb7404136aa@
+host-refused	dbghelp refuses	??@746f1c37eb8e0a0f1c747a129363bc22@
+host-refused	dbghelp refuses	??@74ad7a3fbb79832578b38384b036356d@
+host-refused	dbghelp refuses	??@74cf65332daf99cb1e0eaf7cf3e18fbd@
+host-refused	dbghelp refuses	??@75058a2761eb7e28ed90fb988920dbe7@
+host-refused	dbghelp refuses	??@755a8690cb46910812fe8ed67df26a7b@
+host-refused	dbghelp refuses	??@759448a9e88c62be804ae0b46bf643fd@
+host-refused	dbghelp refuses	??@75bb73b59e7daf4e3cac9738a918a50f@
+host-refused	dbghelp refuses	??@77b2ec9ae9cd924e3aa6d4ce8a3d5c56@
+host-refused	dbghelp refuses	??@78acbb1b3659224629c46f78ff727483@
+host-refused	dbghelp refuses	??@78bab4a89930829b17a4daaf997fbf3c@
+host-refused	dbghelp refuses	??@7a6e92cde18759142935d53e1908f285@
+host-refused	dbghelp refuses	??@7bad43ae850100c24e7f24badfe2b8c8@
+host-refused	dbghelp refuses	??@7c7ba301220702ddd712e4db861253a2@
+host-refused	dbghelp refuses	??@7ca0d43d5ed953282e29add91c28b879@
+host-refused	dbghelp refuses	??@7d45b5181b2cad4d870d65e8a0d8c02e@
+host-refused	dbghelp refuses	??@7e7e7bb3f379d2332fc3055188093e1a@
+host-refused	dbghelp refuses	??@8144bca5e4e477b5f1c35262c66b33b4@
+host-refused	dbghelp refuses	??@81e088ba2256616dcb7a0fb0f1acde32@
+host-refused	dbghelp refuses	??@81e6bb73df28158ab84329870d7f422e@
+host-refused	dbghelp refuses	??@8492414ba0422af260b82aa653a8dbef@
+host-refused	dbghelp refuses	??@8569cf492ab3c32711bd7b73db669a01@
+host-refused	dbghelp refuses	??@86b621be75fa1f250f636fb2f2238280@
+host-refused	dbghelp refuses	??@871f188317270ee06c11cd36a72eadcf@
+host-refused	dbghelp refuses	??@87a12a65ccde0a21e4911d71948088ed@
+host-refused	dbghelp refuses	??@87b292008639b6d0e5aea82829e64348@
+host-refused	dbghelp refuses	??@8941a91dd2dd4780053c193883561a53@
+host-refused	dbghelp refuses	??@8a9e861f0ac3c38e819e44b89cfdb021@
+host-refused	dbghelp refuses	??@8b316908b34d10cd3ffbc62a36bb3d07@
+host-refused	dbghelp refuses	??@8c5076f13e9eead73711d284f3a33432@
+host-refused	dbghelp refuses	??@8c584450ed337bb361a2206b29dd0d77@
+host-refused	dbghelp refuses	??@8cc16b14ac46429d1deb93f3472c9acf@
+host-refused	dbghelp refuses	??@8d46c265c99aecbd03501d42125079bb@
+host-refused	dbghelp refuses	??@8d8190364c137b9e6e1468b28f4f9aeb@
+host-refused	dbghelp refuses	??@8e1a850dd8dbc137f8e897ad060f1feb@
+host-refused	dbghelp refuses	??@8eb3fb540180c4e9655d1154dbab2479@
+host-refused	dbghelp refuses	??@8ff5cac8ddd8332857319bb258a0c479@
+host-refused	dbghelp refuses	??@915176cd7019197ccdbaee69219ec402@
+host-refused	dbghelp refuses	??@9242a3be8bfe2f0002299bae159d4b6f@
+host-refused	dbghelp refuses	??@93a612c348ca31d0572c86386c855b5f@
+host-refused	dbghelp refuses	??@9663ee2afcd5d3380be8db214b9011cd@
+host-refused	dbghelp refuses	??@96a1968646e996f5afa808fb061075a6@
+host-refused	dbghelp refuses	??@978fd3b9e18bf3a361fe858716cd393b@
+host-refused	dbghelp refuses	??@9a1e2e61944076467f5facae421101fe@
+host-refused	dbghelp refuses	??@9aaa7ee6fa79371c84eae9d0444ec8e7@
+host-refused	dbghelp refuses	??@9aaaae2a76806c6326bfbade5791db3c@
+host-refused	dbghelp refuses	??@9b6dc0fc3a80b7cdea22db0c9218ae53@
+host-refused	dbghelp refuses	??@9b8102e0968bd437a6d3ff27469ec1e0@
+host-refused	dbghelp refuses	??@9d8ba2f0d6f8c8d8a709fcc0e445974e@
+host-refused	dbghelp refuses	??@9df4efa9b4dfcf1dbedeac0c05c79e81@
+host-refused	dbghelp refuses	??@9fab344bada867779847e681a57f4bc7@
+host-refused	dbghelp refuses	??@a185f8ef4480aa722937b215ffd3fbf6@
+host-refused	dbghelp refuses	??@a341f25cf4e0aa4d0a2b75ac70bd928f@
+host-refused	dbghelp refuses	??@a58bf880e9d008fcd098f3a0bf4a1df0@
+host-refused	dbghelp refuses	??@a5c00fb0407084e39da230bc2fb82f69@
+host-refused	dbghelp refuses	??@a5c80149715ad343fa5f76f3279388bc@
+host-refused	dbghelp refuses	??@a62060807be695e7c3766865d0e7f7dd@
+host-refused	dbghelp refuses	??@a6a285da2eea70dba6b578022be61d81@
+host-refused	dbghelp refuses	??@a6e5819813c897f84c1e3c9bb9b87cd7@
+host-refused	dbghelp refuses	??@a7ebc277f4a5409579adacaa0a60ee21@
+host-refused	dbghelp refuses	??@a85febab17b79058b450ea8c6ea070f2@
+host-refused	dbghelp refuses	??@a8f4ab54554207a1a3ff58679192bb89@
+host-refused	dbghelp refuses	??@a8ffa4f06be36ff78780c5441ef8aec8@
+host-refused	dbghelp refuses	??@a93b309be11135bf3e72961d0e44d414@
+host-refused	dbghelp refuses	??@aa8f6f972ea1de468fd006eaefd64b0f@
+host-refused	dbghelp refuses	??@ab2bc1daca0656dd4efd977a38eb48f3@
+host-refused	dbghelp refuses	??@abdcac24e05af764b8fa13030d0189ca@
+host-refused	dbghelp refuses	??@ac530c0fe6f7eafb5912c541ff791f66@
+host-refused	dbghelp refuses	??@ac867eef018f1d4bdec2c27b2b4005e1@
+host-refused	dbghelp refuses	??@acd369b5fbcff84fac31dac6d2170e54@
+host-refused	dbghelp refuses	??@ad3a22efead26a7b6f0be247c799c9fa@
+host-refused	dbghelp refuses	??@ae66b48d275ce1850960c38ef8ed39cd@
+host-refused	dbghelp refuses	??@ae7b977467f1f8c47c8e1703b4a0e5f9@
+host-refused	dbghelp refuses	??@af2ba076d2c9533900f0415e8a05d53e@
+host-refused	dbghelp refuses	??@b163ffaa23700738a42f647114e65d77@
+host-refused	dbghelp refuses	??@b1d8848e9ae11bf3e20dfa8c8abd05ed@
+host-refused	dbghelp refuses	??@b259f2f636306038f6b8f903f128eb7d@
+host-refused	dbghelp refuses	??@b46ab7d9193ce3b993056b838c93420a@
+host-refused	dbghelp refuses	??@b46e8970bd582980484f356473d0b941@
+host-refused	dbghelp refuses	??@b5daac73cef9f9810c7a7571d086f78c@
+host-refused	dbghelp refuses	??@b7512d2ee38fdc7b16bc32eb4bd82a96@
+host-refused	dbghelp refuses	??@bb01e9c83fb9c4287b6666454b77bbc7@
+host-refused	dbghelp refuses	??@bb05a49224bd66cc3c86971d7be0fa6f@
+host-refused	dbghelp refuses	??@bb2cdd5c30529684e7a7740c5e14ec09@
+host-refused	dbghelp refuses	??@bb752900ce136dafd8a378f9f9b98eed@
+host-refused	dbghelp refuses	??@bc4268f1943b6287e48e528a55244cd7@
+host-refused	dbghelp refuses	??@bc5dcef9b09168d37692be56cec2c53a@
+host-refused	dbghelp refuses	??@bc96329f5a527981d189e9311863e67e@
+host-refused	dbghelp refuses	??@c0a5129634e4cf5e9e832f078092ab4c@
+host-refused	dbghelp refuses	??@c26eca8e3dc067478053b03ee53a66b1@
+host-refused	dbghelp refuses	??@c452ef076c8e24b69cd28fb3d3fd8e54@
+host-refused	dbghelp refuses	??@c4ad047c6f77ff0aa0b5ed737f643209@
+host-refused	dbghelp refuses	??@c4af16f471af22f0bdf17ca384826849@
+host-refused	dbghelp refuses	??@c510fb4a55c7733020456be8085c0f69@
+host-refused	dbghelp refuses	??@c75cd14fe997eb24370ee037e645d813@
+host-refused	dbghelp refuses	??@c7d6612da86d8cb2a95c9e822d1faf4b@
+host-refused	dbghelp refuses	??@ca44e132ff8ac593b9177c84f0d80a8b@
+host-refused	dbghelp refuses	??@cb6aedacd742d07a829eb08eb0456629@
+host-refused	dbghelp refuses	??@ccd84d24402d23814eef79ff534314d8@
+host-refused	dbghelp refuses	??@cced435e8701a7f27059640ba6fb3222@
+host-refused	dbghelp refuses	??@ce466574a041b4bd902404345bf562ce@
+host-refused	dbghelp refuses	??@d0b71ba691ff5a1d996ffa39df331e1e@
+host-refused	dbghelp refuses	??@d15fe50488a3881f970a7f82378044b2@
+host-refused	dbghelp refuses	??@d1b00085f722f6c571439b87cfeca684@
+host-refused	dbghelp refuses	??@d1f8404bcca6a72afee5ec70c46db0ed@
+host-refused	dbghelp refuses	??@d2ac477448fcaab4cf5343ace81d896e@
+host-refused	dbghelp refuses	??@d2bd2f1d73671cb0db85700e23917427@
+host-refused	dbghelp refuses	??@d411b781d2a3e91b528034fba0f2d673@
+host-refused	dbghelp refuses	??@d465ae6d58b9396c6b440185d42b0848@
+host-refused	dbghelp refuses	??@d5018a122600ff0bed52698aa1810c32@
+host-refused	dbghelp refuses	??@d63e01b7d54cde8cdfec4fdb50cdd0fb@
+host-refused	dbghelp refuses	??@d887d4ad1b1cbcb285848f8ca9d32752@
+host-refused	dbghelp refuses	??@d9b42d9cb23265af00e1068b19a01b57@
+host-refused	dbghelp refuses	??@d9dace10e01d5cfc00552c2a58b6daf5@
+host-refused	dbghelp refuses	??@da28d4c4500a868b06673dbf3ae6cb69@
+host-refused	dbghelp refuses	??@da722fe39a10bc1093b945bc61d42ff2@
+host-refused	dbghelp refuses	??@dbb1c6d0936eea71946696397ec56cbe@
+host-refused	dbghelp refuses	??@dd8aedfd35229c1b7162167009726db3@
+host-refused	dbghelp refuses	??@df9a816780ea3d80a41d69b4ca9b7050@
+host-refused	dbghelp refuses	??@e06ecd55cf79b3c138969941746dd848@
+host-refused	dbghelp refuses	??@e16cb85d36bf57b9e1563480f458f24f@
+host-refused	dbghelp refuses	??@e23737ba2dcbbcb6c299e98a00b45fab@
+host-refused	dbghelp refuses	??@e34cfb6570a2aaa38143b68ed1244454@
+host-refused	dbghelp refuses	??@e3672027ed01b5c76f41086e917add19@
+host-refused	dbghelp refuses	??@e4d6a6f85e90b69d6f5a100ef2acff73@
+host-refused	dbghelp refuses	??@e5855d5a625c9b26f33d737613b730f3@
+host-refused	dbghelp refuses	??@e680ef419bf8374ca2b5b32095a6cea9@
+host-refused	dbghelp refuses	??@e8462a5d7bf2aeabde530e0d45ac616c@
+host-refused	dbghelp refuses	??@e863b1583480b91785d2d1c5ec7faae0@
+host-refused	dbghelp refuses	??@e8c9b8766f1c57cacad2293821634ecc@
+host-refused	dbghelp refuses	??@e9e5c7180b4b0d0e52516f4cd9a7b03d@
+host-refused	dbghelp refuses	??@eade878f1580ade7b99cc43a4678d879@
+host-refused	dbghelp refuses	??@eafc1afca77f1ede591f953c1c5559c3@
+host-refused	dbghelp refuses	??@eb1d03e884af28eb4bd1c33f1973185b@
+host-refused	dbghelp refuses	??@ede2fec2cb4c95ddda14e86c70aadead@
+host-refused	dbghelp refuses	??@ef7a184f5baad239e64e522e4974ff4d@
+host-refused	dbghelp refuses	??@efccf3d9ce02874a3fdedb548455a0e2@
+host-refused	dbghelp refuses	??@f026cca0d24210151725006c43ca9977@
+host-refused	dbghelp refuses	??@f0b517e37883ed87ce21738805533c9b@
+host-refused	dbghelp refuses	??@f184540c30db66b54d2c785f12c81842@
+host-refused	dbghelp refuses	??@f201a7b158284456055ca7332cc8d743@
+host-refused	dbghelp refuses	??@f21058dd8729053d7edef19d79998575@
+host-refused	dbghelp refuses	??@f48ddf85dba0130d77234a6cd7364914@
+host-refused	dbghelp refuses	??@f584f35172816df0314fe31c45624e07@
+host-refused	dbghelp refuses	??@f60bbdddebefd9977178d6e58293cb96@
+host-refused	dbghelp refuses	??@f894355257b35cdcf5e2abefc12b883a@
+host-refused	dbghelp refuses	??@f9db9ee8e005a73337325f89603bf650@
+host-refused	dbghelp refuses	??@fc162fc21ee64a8ba65d57c7dd6f7dc2@
+host-refused	dbghelp refuses	??@fe28e91caab9732e57442327a576cc3e@
+host-refused	dbghelp refuses	??@fe7d0c54228902676073beac938a5681@
+host-refused	dbghelp refuses	??@fe9cffbdaaf97fcfa3b2cd5f32d2d225@
+host-refused	dbghelp refuses	??@feaa331d3a32024f92692d35728779d6@
+host-refused	dbghelp refuses	??@ff2f95e1b5bf1533d9b6e9403e36bdcc@
+host-refused	dbghelp refuses	??@ff71fad09356b3d8d5752362844906b4@
+wrong-meaning	conversion operator: return type / declarator arrangement	??B<lambda_0696e97f9a4f79ace80198e24eb5f7c0>@@QEBAP6AJVWeakRefPtr@ctl@@@ZXZ
+wrong-meaning	conversion operator: return type / declarator arrangement	??B<lambda_20e83a25f2921a847c30805ff3790361>@@QEBAP6AJPEAXK0@ZXZ
+wrong-meaning	conversion operator: return type / declarator arrangement	??B<lambda_2efaf247fc7f9400b68eb07887b4c29b>@@QEBAP6AJVWeakRefPtr@ctl@@@ZXZ
+wrong-meaning	conversion operator: return type / declarator arrangement	??B<lambda_44b37349630ac0ab8ae4fbbda3690766>@@QEBAP6AJPEAVCDependencyObject@@PEAVCEventArgs@@@ZXZ
+wrong-meaning	conversion operator: return type / declarator arrangement	??B<lambda_71d9f12b8d5a541993578ecb1f4f0c8f>@@QEBAP6AJPEAVCDependencyObject@@PEAVCEventArgs@@@ZXZ
+wrong-meaning	conversion operator: return type / declarator arrangement	??B<lambda_72d84040941ee42be4f477eb8bd37154>@@QEBAP6AJVWeakRefPtr@ctl@@@ZXZ
+wrong-meaning	conversion operator: return type / declarator arrangement	??B<lambda_adcc0108e395844f3af06505b39c712d>@@QEBAP6AJVWeakRefPtr@ctl@@@ZXZ
+wrong-meaning	conversion operator: return type / declarator arrangement	??B<lambda_b13afef9abf85ca6c528ae280f5b48f2>@@QEBAP6AJPEAVCDependencyObject@@PEAVCEventArgs@@@ZXZ
+wrong-meaning	conversion operator: return type / declarator arrangement	??B<lambda_d192aa9ce8faeef1e42275aa0024c1f8>@@QEBAP6AJPEAVCDependencyObject@@PEAVCEventArgs@@@ZXZ
+wrong-meaning	conversion operator: return type / declarator arrangement	??B<lambda_dab16570a392eeb85f831e381798fdde>@@QEBAP6AJVWeakRefPtr@ctl@@@ZXZ
+refused	rdex refuses: failed to demangle function encoding	??B@$$J0
+refused	rdex refuses: failed to demangle type	??B@4
+refused	rdex refuses: failed to demangle function class	??C@$
+refused	rdex refuses: failed to demangle qualifiers	??_7?$BufferBuilderOf@$$CFAUSerializedFloatArray@Js@@@Js@@6B@
+refused	rdex refuses: failed to demangle qualifiers	??_7?$BufferBuilderOf@$$CFAUSerializedFuncInfoArray@Js@@@Js@@6B@
+refused	rdex refuses: failed to demangle qualifiers	??_7?$BufferBuilderOf@$$CFAUSerializedIntArray@Js@@@Js@@6B@
+refused	rdex refuses: failed to demangle qualifiers	??_7?$BufferBuilderOf@$$CFAUSerializedPropertyIdArray@Js@@@Js@@6B@
+refused	rdex refuses: failed to demangle qualifiers	??_7?$BufferBuilderOf@$$CFAUSerializedVarArray@Js@@@Js@@6B@
+refused	rdex refuses: failed to demangle qualifiers	??_7?$ConstantSizedBufferBuilderOf@$$CFAUSerializedFloatArray@Js@@@Js@@6B@
+refused	rdex refuses: failed to demangle qualifiers	??_7?$ConstantSizedBufferBuilderOf@$$CFAUSerializedFuncInfoArray@Js@@@Js@@6B@
+refused	rdex refuses: failed to demangle qualifiers	??_7?$ConstantSizedBufferBuilderOf@$$CFAUSerializedIntArray@Js@@@Js@@6B@
+refused	rdex refuses: failed to demangle qualifiers	??_7?$ConstantSizedBufferBuilderOf@$$CFAUSerializedPropertyIdArray@Js@@@Js@@6B@
+refused	rdex refuses: failed to demangle qualifiers	??_7?$ConstantSizedBufferBuilderOf@$$CFAUSerializedVarArray@Js@@@Js@@6B@
+refused	rdex refuses: failed to demangle special intrinsic	??_A
+wrong-meaning	quotes only (a stray ` or ' in one rendering)	??_B?1??GetCDCCacheInstance@CImage@ATL@@CAPAVCDCCache@12@XZ@51
+wrong-meaning	quotes only (a stray ` or ' in one rendering)	??_B?1??GetCDCCacheInstance@CImage@ATL@@CAPEAVCDCCache@12@XZ@51
+wrong-meaning	quotes only (a stray ` or ' in one rendering)	??_B?1??GetInitGDIPlusInstance@CImage@ATL@@CAPAVCInitGDIPlus@12@XZ@51
+wrong-meaning	quotes only (a stray ` or ' in one rendering)	??_B?1??GetInitGDIPlusInstance@CImage@ATL@@CAPEAVCInitGDIPlus@12@XZ@51
+wrong-meaning	quotes only (a stray ` or ' in one rendering)	??_B?1??getS@@YAAAUS@@XZ@51
+refused	rdex refuses: failed to demangle local static guard	??_Bfoo@@1
+refused	rdex refuses: failed to demangle string literal	??_C@_
+refused	rdex refuses: failed to demangle string literal	??_C@_01
+refused	rdex refuses: failed to demangle string literal	??_C@_0101234567@
+refused	rdex refuses: failed to demangle char literal	??_C@_0101234567@?
+refused	rdex refuses: failed to demangle char literal	??_C@_0101234567@?$
+refused	rdex refuses: failed to demangle char literal	??_C@_0101234567@?$az
+refused	rdex refuses: failed to demangle char literal	??_C@_0101234567@?$za
+refused	rdex refuses: failed to demangle string literal	??_C@_0301234567@a
+refused	rdex refuses: failed to demangle string literal	??_C@_0601234567@abcdefghijklmnopqrtsuvwxyzABCDEFGHIJKLMNOPQRTSUVWXYZabcdefghijklmnopqrtsuvwxyzABCDEFGHIJKLMNOPQRTSUVWXYZabcdefghijklmnopqrtsuvwxyz
+host-refused	dbghelp refuses	??_C@_07LJGFEJEB@D3?$CC?$BB?$AA?$AA?$AA?$AA@)
+refused	rdex refuses: failed to demangle string literal	??_C@_0A@01234567@a
+refused	rdex refuses: failed to demangle string literal	??_C@_12@?z
+refused	rdex refuses: failed to demangle string literal	??_C@_1301234567@a
+refused	rdex refuses: failed to demangle string literal	??_C@_1A@01234567@a
+refused	rdex refuses: failed to demangle string literal	??_C@_3
+refused	rdex refuses: failed to demangle special intrinsic	??_P
+refused	rdex refuses: failed to demangle type	??_R0
+refused	rdex refuses: failed to demangle special intrinsic	??_R0H
+wrong-meaning	`??_R0` of a function type: where the special name sits in the declarator	??_R0P6A?AVbad_alloc@std@@XZ@8
+wrong-meaning	`??_R0` of a function type: where the special name sits in the declarator	??_R0P6AJAEBV?$ObjectImpl@$0A@@Details@Client@DataModel@Debugger@@PEAV01234@@Z@8
+wrong-meaning	`??_R0` of a function type: where the special name sits in the declarator	??_R0P6AJIPEBX_KAEBU_GUID@@PEAPEAXPEAX@Z@8
+wrong-meaning	`??_R0` of a function type: where the special name sits in the declarator	??_R0P6AJPEAUIInspectable@@PEAPEAU0@@Z@8
+wrong-meaning	`??_R0` of a function type: where the special name sits in the declarator	??_R0P6AJPEAUIInspectable@@PEAPEAUHSTRING__@@@Z@8
+wrong-meaning	`??_R0` of a function type: where the special name sits in the declarator	??_R0P6AXAEBUtagMSG@@AEAUThreadState@WinEventsManager@@@_E@8
+wrong-meaning	`??_R0` of a function type: where the special name sits in the declarator	??_R0P6AXPEBU_CERT_CHAIN_CONTEXT@@@Z@8
+wrong-meaning	`??_R0` of a function type: where the special name sits in the declarator	??_R0P6A_NXZ@8
+refused	rdex refuses: failed to demangle untyped variable	??_R2foo@@1
+refused	rdex refuses: failed to demangle name scope chain	??_R4
+refused	rdex refuses: failed to demangle special table symbol node	??_R4foo@@
+refused	rdex refuses: failed to demangle special table symbol node	??_Sfoo@@1Abar@@
+refused	rdex refuses: failed to demangle simple string	??__E
+refused	rdex refuses: failed to demangle function encoding	??__E?Foo@@0HA@@
+refused	rdex refuses: failed to demangle init fini stub	??__E?Foo@@YAXXZ
+wrong-meaning	dynamic initializer/atexit of a local static: same parts, arranged differently	??__E?_mxsCtxCallLock@CCtxCall@@2VCOleStaticMutexSem@@A@@YAXXZ
+refused	rdex refuses: failed to demangle init fini stub	??__E?i@C@@0HA@
+wrong-meaning	dynamic initializer/atexit of a local static: same parts, arranged differently	??__E?s_allocator@CStdWrapper@@0VCPageAllocator@@A@@YAXXZ
+wrong-meaning	dynamic initializer/atexit of a local static: same parts, arranged differently	??__EComTreatAsClassIndexData@DataFactory@RegistrationStoreData@@YAXXZ
+wrong-meaning	dynamic initializer/atexit of a local static: same parts, arranged differently	??__Eg_lockKeys@FeatureDevelopmentProperties@@YAXXZ
+wrong-meaning	dynamic initializer/atexit of a local static: same parts, arranged differently	??__F?_mxs@CServerSecurity@@0VCOleStaticMutexSem@@A@@YAXXZ
+wrong-meaning	dynamic initializer/atexit of a local static: same parts, arranged differently	??__F?s_ShutdownRegLock@CComApartment@@0VCOleStaticMutexSem@@A@@YAXXZ
+wrong-meaning	dynamic initializer/atexit of a local static: same parts, arranged differently	??__FComTreatAsClassIndexData@DataFactory@RegistrationStoreData@@YAXXZ
+wrong-meaning	dynamic initializer/atexit of a local static: same parts, arranged differently	??__FMSARoamingSecurityTicketPolicy@?DK@??PopulatePropertyBag@CloudDataEncryptionKeyFactory@cdp@@AEAAXW4CDPAccountType@@PEAUIPropertyBag@@@Z@YAXXZ
+wrong-meaning	dynamic initializer/atexit of a local static: same parts, arranged differently	??__FMSARoamingSecurityTicketTarget@?DK@??PopulatePropertyBag@CloudDataEncryptionKeyFactory@cdp@@AEAAXW4CDPAccountType@@PEAUIPropertyBag@@@Z@YAXXZ
+wrong-meaning	dynamic initializer/atexit of a local static: same parts, arranged differently	??__F_value@?1??value@?$identity_element@V?$set@PEAVImageInfo@@U?$less@PEAVImageInfo@@@std@@V?$allocator@PEAVImageInfo@@@3@@std@@@icl@boost@@SA?AV?$set@PEAVImageInfo@@U?$less@PEAVImageInfo@@@std@@V?$allocator@PEAVImageInfo@@@3@@std@@XZ@YAXXZ
+wrong-meaning	dynamic initializer/atexit of a local static: same parts, arranged differently	??__FalternateId@?1???$Serialize@UJsonData@cdp@@@?$BaseCrossPlatformAppIdFormat@VCrossPlatformAppIdArrayFormat@shared@@@shared@@QEBAXAEAV?$Serializer@UJsonData@cdp@@@cdp@@@Z@YAXXZ
+wrong-meaning	dynamic initializer/atexit of a local static: same parts, arranged differently	??__FalternateId@?1???$Serialize@UJsonData@cdp@@@?$BaseCrossPlatformAppIdFormat@VCrossPlatformAppIdDictionaryFormat@shared@@@shared@@QEBAXAEAV?$Serializer@UJsonData@cdp@@@cdp@@@Z@YAXXZ
+wrong-meaning	dynamic initializer/atexit of a local static: same parts, arranged differently	??__Fcache@?1??GetCDCCacheInstance@CImage@ATL@@CAPAVCDCCache@12@XZ@YAXXZ
+wrong-meaning	dynamic initializer/atexit of a local static: same parts, arranged differently	??__Fcache@?1??GetCDCCacheInstance@CImage@ATL@@CAPEAVCDCCache@12@XZ@YAXXZ
+wrong-meaning	dynamic initializer/atexit of a local static: same parts, arranged differently	??__FdiscoveryTransports@?1???0Discovery@cdp@@QEAA@AEBV?$shared_ptr@VIDiscoveryManager@cdp@@@std@@AEBUDiscoveryParameters@1@_KV?$shared_ptr@VINetworkStateTracker@shared@@@3@@Z@YAXXZ
+wrong-meaning	dynamic initializer/atexit of a local static: same parts, arranged differently	??__Fempty@?1???AAdapter@MessageAssembler@cdp@@QEBAAEBV?$vector@EV?$allocator@E@std@@@std@@_K@Z@YAXXZ
+wrong-meaning	dynamic initializer/atexit of a local static: same parts, arranged differently	??__FemptyPartitionInfo@?4??GetRestoreProfileDeviceId@CloudStoreCoreImpl@Core@Cloud@Storage@Internal@Windows@@AEAA?BV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@AEBV78@AEBVCorrelationVector@23456@@Z@YAXXZ
+wrong-meaning	dynamic initializer/atexit of a local static: same parts, arranged differently	??__FfieldDefaultValue@?6???$Property@VCBackgroundImage@@@CBackgroundInfo@@QEBAAEBUSBackgroundImageEntry@@H@Z@YAXXZ
+wrong-meaning	dynamic initializer/atexit of a local static: same parts, arranged differently	??__FfilterToTransportsMap@?1???0Discovery@cdp@@QEAA@AEBV?$shared_ptr@VIDiscoveryManager@cdp@@@std@@AEBUDiscoveryParameters@1@_KV?$shared_ptr@VINetworkStateTracker@shared@@@3@@Z@YAXXZ
+wrong-meaning	dynamic initializer/atexit of a local static: same parts, arranged differently	??__Fg_mockCreateFactory@RegistrationStoreData@@YAXXZ
+wrong-meaning	dynamic initializer/atexit of a local static: same parts, arranged differently	??__FgdiPlus@?1??GetInitGDIPlusInstance@CImage@ATL@@CAPAVCInitGDIPlus@12@XZ@YAXXZ
+wrong-meaning	dynamic initializer/atexit of a local static: same parts, arranged differently	??__FgdiPlus@?1??GetInitGDIPlusInstance@CImage@ATL@@CAPEAVCInitGDIPlus@12@XZ@YAXXZ
+wrong-meaning	dynamic initializer/atexit of a local static: same parts, arranged differently	??__Fhost@?1??MaintainHost@CrossPlatformAppId@shared@@AEAAXAEBUAppIdElement@2@@Z@YAXXZ
+wrong-meaning	dynamic initializer/atexit of a local static: same parts, arranged differently	??__Fhost@?CM@??HasOverlappingAppIds@CrossPlatformAppId@shared@@UEBAJPEBVICDPCrossPlatformAppId@@PEA_N@Z@YAXXZ
+wrong-meaning	dynamic initializer/atexit of a local static: same parts, arranged differently	??__Finstance@?1??Get@OleClipboardAggregateTelemetry@@CAAEAPEBU_tlgProvider_t@@XZ@YAXXZ
+wrong-meaning	dynamic initializer/atexit of a local static: same parts, arranged differently	??__Finstance@?1??GetDependencyLocatorStorage@Internal@DependencyLocator@@YA?AV?$ProtectedResource@VLocalDependencyStorage@Internal@DependencyLocator@@@12@XZ@YAXXZ
+wrong-meaning	dynamic initializer/atexit of a local static: same parts, arranged differently	??__Finstance@?1??InitOnceCallback@ThreadPoolService@@CAHPEAT_RTL_RUN_ONCE@@PEAXPEAPEAX@Z@YAXXZ
+wrong-meaning	dynamic initializer/atexit of a local static: same parts, arranged differently	??__Finstance@?1??InitOnceCallback@WicService@@CAHPEAT_RTL_RUN_ONCE@@PEAXPEAPEAX@Z@YAXXZ
+wrong-meaning	dynamic initializer/atexit of a local static: same parts, arranged differently	??__Fmutex@?1??GetDependencyLocatorStorage@Internal@DependencyLocator@@YA?AV?$ProtectedResource@VLocalDependencyStorage@Internal@DependencyLocator@@@12@XZ@YAXXZ
+wrong-meaning	dynamic initializer/atexit of a local static: same parts, arranged differently	??__Fname@?1???$xaml_typename@UIInspectable@Foundation@Windows@winrt@@@winrt@@YA?AUTypeName@Interop@Xaml@UI@Windows@0@XZ@YAXXZ
+wrong-meaning	dynamic initializer/atexit of a local static: same parts, arranged differently	??__FpackageId@?1???$Serialize@UJsonData@cdp@@@?$BaseCrossPlatformAppIdFormat@VCrossPlatformAppIdArrayFormat@shared@@@shared@@QEBAXAEAV?$Serializer@UJsonData@cdp@@@cdp@@@Z@YAXXZ
+wrong-meaning	dynamic initializer/atexit of a local static: same parts, arranged differently	??__FpackageId@?1???$Serialize@UJsonData@cdp@@@?$BaseCrossPlatformAppIdFormat@VCrossPlatformAppIdDictionaryFormat@shared@@@shared@@QEBAXAEAV?$Serializer@UJsonData@cdp@@@cdp@@@Z@YAXXZ
+wrong-meaning	dynamic initializer/atexit of a local static: same parts, arranged differently	??__FproviderMap@?1??GetSettingsProviderMap@IContainerSettingsProvider@@KAAEAV?$unordered_map@V?$basic_string@GU?$char_traits@G@std@@V?$allocator@G@2@@std@@UInstantiator@IContainerSettingsProvider@@U?$hash@V?$basic_string@GU?$char_traits@G@std@@V?$allocator@G@2@@std@@@2@U?$equal_to@V?$basic_string@GU?$char_traits@G@std@@V?$allocator@G@2@@std@@@2@V?$allocator@U?$pair@$$CBV?$basic_string@GU?$char_traits@G@std@@V?$allocator@G@2@@std@@UInstantiator@IContainerSettingsProvider@@@std@@@2@@std@@XZ@YAXXZ
+wrong-meaning	dynamic initializer/atexit of a local static: same parts, arranged differently	??__FrequireNonSMode@?BD@??GetUnsupportedAppRequirements@AppApplicabilityStatics@Profile@System@Windows@@UEAAJPEAU?$IIterable@PEAUHSTRING__@@@Collections@Foundation@4@PEAPEAU?$IVectorView@PEAVUnsupportedAppRequirement@Profile@System@Windows@@@674@@Z@YAXXZ
+wrong-meaning	dynamic initializer/atexit of a local static: same parts, arranged differently	??__FruntimeEnabledFeatureDetector@?1??GetDropShadowRecipe@@YA?AUDropShadowRecipe@@MW4ElementTheme@DirectUI@@@Z@YAXXZ
+wrong-meaning	dynamic initializer/atexit of a local static: same parts, arranged differently	??__Fs_emptyPartition@?1??TryUpdatePartitionMetadataIfNeeded@CloudStoreCoreImpl@Core@Cloud@Storage@Internal@Windows@@AEAA?AUPartition@Partitioning@Platform@Data@6@AEBVCloudStoreCollectionId@23456@_NAEBVCorrelationVector@23456@@Z@YAXXZ
+wrong-meaning	dynamic initializer/atexit of a local static: same parts, arranged differently	??__Fs_holder@?1???$GetInitializer@$$V@?$InitializerHolder@VAFCInitializer@cdp@@@shared@@SA?AV?$shared_ptr@VAFCInitializer@cdp@@@std@@XZ@YAXXZ
+wrong-meaning	dynamic initializer/atexit of a local static: same parts, arranged differently	??__Fs_holder@?1???$GetInitializer@$$V@?$InitializerHolder@VRelayInitializer@cdp@@@shared@@SA?AV?$shared_ptr@VRelayInitializer@cdp@@@std@@XZ@YAXXZ
+wrong-meaning	dynamic initializer/atexit of a local static: same parts, arranged differently	??__Fs_holder@?1???$GetInitializer@AEAPEAVICDPPlatformSettings@@@?$InitializerHolder@VCoreInitializer@shared@@@shared@@SA?AV?$shared_ptr@VCoreInitializer@shared@@@std@@AEAPEAVICDPPlatformSettings@@@Z@YAXXZ
+wrong-meaning	dynamic initializer/atexit of a local static: same parts, arranged differently	??__Fs_instance@?1??InitOnceCallback@OfferableHeap@detail@@CAHPEAT_RTL_RUN_ONCE@@PEAXPEAPEAX@Z@YAXXZ
+wrong-meaning	dynamic initializer/atexit of a local static: same parts, arranged differently	??__Fs_intinsicMethodIndexes@?1???R<lambda_e8a9c7b224f705b388d3a95ba49f0463>@@QEBA@XZ@YAXXZ
+wrong-meaning	dynamic initializer/atexit of a local static: same parts, arranged differently	??__Fs_publisherProtectionData@?4??get_publisherProtectionData@details@PublisherProtection@@YA@XZ@YAXXZ
+wrong-meaning	dynamic initializer/atexit of a local static: same parts, arranged differently	??__Fs_publisherProtectionData@?6??get_publisherProtectionData@details@PublisherProtection@@YA@XZ@YAXXZ
+wrong-meaning	dynamic initializer/atexit of a local static: same parts, arranged differently	??__Fs_restoreProfileDeviceId@?1??GetRestoreProfileDeviceId@CloudStoreCoreImpl@Core@Cloud@Storage@Internal@Windows@@AEAA?BV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@AEBV78@AEBVCorrelationVector@23456@@Z@YAXXZ
+wrong-meaning	dynamic initializer/atexit of a local static: same parts, arranged differently	??__FsupportedCapabilityPrefix@?1??IfUnsupportedOnWindows10XAddToRequirements@AppApplicabilityStatics@Profile@System@Windows@@AEAAJPEAU?$IIterable@PEAUHSTRING__@@@Collections@Foundation@4@AEAV?$ComPtr@V?$AgileVector@PEAVUnsupportedAppRequirement@Profile@System@Windows@@U?$DefaultEqualityPredicate@PEAVUnsupportedAppRequirement@Profile@System@Windows@@@Internal@Collections@Foundation@4@U?$DefaultLifetimeTraits@PEAVUnsupportedAppRequirement@Profile@System@Windows@@@6784@$0A@@Internal@Collections@Foundation@Windows@@@WRL@Microsoft@@@Z@YAXXZ
+wrong-meaning	dynamic initializer/atexit of a local static: same parts, arranged differently	??__FthreadLocalCount@?1??GetTargetRefCountForCurrentThread@ComInvokerMarshalingTarget@@CA?AV?$shared_ptr@U?$atomic@I@std@@@std@@XZ@YAXXZ
+wrong-meaning	dynamic initializer/atexit of a local static: same parts, arranged differently	??__FunsupportedCapabilityString@?1??IfUnsupportedOnWindows10XAddToRequirements@AppApplicabilityStatics@Profile@System@Windows@@AEAAJPEAU?$IIterable@PEAUHSTRING__@@@Collections@Foundation@4@AEAV?$ComPtr@V?$AgileVector@PEAVUnsupportedAppRequirement@Profile@System@Windows@@U?$DefaultEqualityPredicate@PEAVUnsupportedAppRequirement@Profile@System@Windows@@@Internal@Collections@Foundation@4@U?$DefaultLifetimeTraits@PEAVUnsupportedAppRequirement@Profile@System@Windows@@@6784@$0A@@Internal@Collections@Foundation@Windows@@@WRL@Microsoft@@@Z@YAXXZ
+wrong-meaning	dynamic initializer/atexit of a local static: same parts, arranged differently	??__Fwindows10xPlatformFamily@?1??IfUnsupportedOnWindows10XAddToRequirements@AppApplicabilityStatics@Profile@System@Windows@@AEAAJPEAU?$IIterable@PEAUHSTRING__@@@Collections@Foundation@4@AEAV?$ComPtr@V?$AgileVector@PEAVUnsupportedAppRequirement@Profile@System@Windows@@U?$DefaultEqualityPredicate@PEAVUnsupportedAppRequirement@Profile@System@Windows@@@Internal@Collections@Foundation@4@U?$DefaultLifetimeTraits@PEAVUnsupportedAppRequirement@Profile@System@Windows@@@6784@$0A@@Internal@Collections@Foundation@Windows@@@WRL@Microsoft@@@Z@YAXXZ
+wrong-meaning	dynamic initializer/atexit of a local static: same parts, arranged differently	??__FwindowsUniversal@?1???$Serialize@UJsonData@cdp@@@?$BaseCrossPlatformAppIdFormat@VCrossPlatformAppIdArrayFormat@shared@@@shared@@QEBAXAEAV?$Serializer@UJsonData@cdp@@@cdp@@@Z@YAXXZ
+wrong-meaning	dynamic initializer/atexit of a local static: same parts, arranged differently	??__FwindowsUniversal@?1???$Serialize@UJsonData@cdp@@@?$BaseCrossPlatformAppIdFormat@VCrossPlatformAppIdDictionaryFormat@shared@@@shared@@QEBAXAEAV?$Serializer@UJsonData@cdp@@@cdp@@@Z@YAXXZ
+wrong-meaning	dynamic initializer/atexit of a local static: same parts, arranged differently	??__J?1??GetTargetRefCountForCurrentThread@ComInvokerMarshalingTarget@@CA?AV?$shared_ptr@U?$atomic@I@std@@@std@@XZ@51
+wrong-meaning	dynamic initializer/atexit of a local static: same parts, arranged differently	??__J?1??f@@YAAAUS@@XZ@51
+both-refused	both refuse	??_matcher$initializer$@CurrentMatcher@@0P6AXXZEA@@3P6AXXZEA
+both-refused	both refuse	??_palloc$initializer$@GIPEntry@@0P6AXXZEA@@3P6AXXZEA
+both-refused	both refuse	??c_NCName$initializer$@SchemaDatatype@@2P6AXXZEA@@3P6AXXZEA
+both-refused	both refuse	??c_NMTOKENS$initializer$@SchemaDatatype@@2P6AXXZEA@@3P6AXXZEA
+both-refused	both refuse	??c_anyURI$initializer$@SchemaDatatype@@2P6AXXZEA@@3P6AXXZEA
+both-refused	both refuse	??c_base64Binary$initializer$@SchemaDatatype@@2P6AXXZEA@@3P6AXXZEA
+both-refused	both refuse	??c_normalizedString$initializer$@SchemaDatatype@@2P6AXXZEA@@3P6AXXZEA
+both-refused	both refuse	??c_strXSDAnyAttribute$initializer$@SchemaNames@@2P6AXXZEA@@3P6AXXZEA
+both-refused	both refuse	??c_strXSDAttribute$initializer$@SchemaNames@@2P6AXXZEA@@3P6AXXZEA
+both-refused	both refuse	??c_strXSDExtension$initializer$@SchemaNames@@2P6AXXZEA@@3P6AXXZEA
+both-refused	both refuse	??c_strXSDField$initializer$@SchemaNames@@2P6AXXZEA@@3P6AXXZEA
+both-refused	both refuse	??c_strXSDMinInclusive$initializer$@SchemaNames@@2P6AXXZEA@@3P6AXXZEA
+both-refused	both refuse	??c_strXSDPublic$initializer$@SchemaNames@@2P6AXXZEA@@3P6AXXZEA
+both-refused	both refuse	??c_strXSDSubstitutionGroup$initializer$@SchemaNames@@2P6AXXZEA@@3P6AXXZEA
+both-refused	both refuse	??g_KeyframeStoryboardStart$initializer$@CAnimationController@@1P6AXXZA@@3P6AXXZA
+both-refused	both refuse	??m_ColdImages$initializer$@CMFCToolBar@@1P6AXXZEA@@3P6AXXZEA
+both-refused	both refuse	??m_CriticalSection$initializer$@CMFCRibbonStatusBarPane@@1P6AXXZA@@3P6AXXZA
+both-refused	both refuse	??m_DefaultImages$initializer$@CMFCToolBar@@1P6AXXZEA@@3P6AXXZEA
+both-refused	both refuse	??m_ImagesBlack$initializer$@CMenuImages@@1P6AXXZEA@@3P6AXXZEA
+both-refused	both refuse	??m_ImagesGray$initializer$@CMenuImages@@1P6AXXZEA@@3P6AXXZEA
+both-refused	both refuse	??m_lstUnpermittedCommands$initializer$@CMFCToolBar@@1P6AXXZA@@3P6AXXZA
+both-refused	both refuse	??s_atomNSMSXSL$initializer$@XSLTKeywords@@2P6AXXZEA@@3P6AXXZEA
+both-refused	both refuse	??s_atomNamespaceAlias$initializer$@XSLTKeywords@@2P6AXXZEA@@3P6AXXZEA
+both-refused	both refuse	??s_atomText$initializer$@XSLTKeywords@@2P6AXXZEA@@3P6AXXZEA
+both-refused	both refuse	??s_cexpSystemError$initializer$@Exception@@2P6AXXZEA@@3P6AXXZEA
+both-refused	both refuse	??s_cstrATTR$initializer$@XMLNames@@2P6AXXZEA@@3P6AXXZEA
+both-refused	both refuse	??s_cstrDEFAULT$initializer$@XMLNames@@2P6AXXZEA@@3P6AXXZEA
+both-refused	both refuse	??s_cstrDefaultLanguage$initializer$@XSLTKeywords@@2P6AXXZEA@@3P6AXXZEA
+both-refused	both refuse	??s_cstrEight$initializer$@XConvert@@1P6AXXZEA@@3P6AXXZEA
+both-refused	both refuse	??s_cstrFive$initializer$@XConvert@@1P6AXXZEA@@3P6AXXZEA
+both-refused	both refuse	??s_cstrGenerateId$initializer$@XSLTKeywords@@0P6AXXZEA@@3P6AXXZEA
+both-refused	both refuse	??s_cstrMediaType$initializer$@XSLTKeywords@@0P6AXXZEA@@3P6AXXZEA
+both-refused	both refuse	??s_cstrNaN$initializer$@XSLTKeywords@@0P6AXXZEA@@3P6AXXZEA
+both-refused	both refuse	??s_cstrNamespaceAlias$initializer$@XSLTKeywords@@0P6AXXZEA@@3P6AXXZEA
+both-refused	both refuse	??s_cstrPreserve$initializer$@XMLNames@@2P6AXXZEA@@3P6AXXZEA
+both-refused	both refuse	??s_cstrPriority$initializer$@XSLTKeywords@@0P6AXXZEA@@3P6AXXZEA
+both-refused	both refuse	??s_cstrScript$initializer$@XSLTKeywords@@0P6AXXZEA@@3P6AXXZEA
+both-refused	both refuse	??s_cstrSeparator$initializer$@XSLTKeywords@@0P6AXXZEA@@3P6AXXZEA
+both-refused	both refuse	??s_cstrTEXT$initializer$@XMLNames@@2P6AXXZEA@@3P6AXXZEA
+both-refused	both refuse	??s_cstrTEXTONLY$initializer$@XMLNames@@2P6AXXZEA@@3P6AXXZEA
+both-refused	both refuse	??s_cstrValueOf$initializer$@XSLTKeywords@@0P6AXXZEA@@3P6AXXZEA
+both-refused	both refuse	??s_cstrVendorURLValue$initializer$@XSLTKeywords@@2P6AXXZEA@@3P6AXXZEA
+both-refused	both refuse	??s_cstrVendorValue$initializer$@XSLTKeywords@@2P6AXXZEA@@3P6AXXZEA
+both-refused	both refuse	??s_cstrZeroDigit$initializer$@XSLTKeywords@@0P6AXXZEA@@3P6AXXZEA
+both-refused	both refuse	??s_nmDigit$initializer$@XSLTKeywords@@2P6AXXZEA@@3P6AXXZEA
+both-refused	both refuse	??s_nmGlobalExclPrefixes$initializer$@XSLTKeywords@@2P6AXXZEA@@3P6AXXZEA
+both-refused	both refuse	??s_nmGlobalVendor$initializer$@XSLTKeywords@@2P6AXXZEA@@3P6AXXZEA
+both-refused	both refuse	??s_nmName$initializer$@XSLTKeywords@@2P6AXXZEA@@3P6AXXZEA
+both-refused	both refuse	??s_nmSelect$initializer$@XSLTKeywords@@2P6AXXZEA@@3P6AXXZEA
+both-refused	both refuse	??s_rEmpty$initializer$@MXUnhandledAttributes@@2P6AXXZEA@@3P6AXXZEA
+both-refused	both refuse	??s_rNullElement$initializer$@NullElement@@1P6AXXZEA@@3P6AXXZEA
+both-refused	both refuse	??wndBottom$initializer$@CWnd@@2P6AXXZEA@@3P6AXXZEA
+both-refused	both refuse	??wndTop$initializer$@CWnd@@2P6AXXZEA@@3P6AXXZEA
+both-refused	both refuse	?A0xe61f8a1e::FindFileHandle
+refused	rdex refuses: failed to demangle encoded symbol	?A@@
+refused	rdex refuses: failed to demangle type	?A@@4PQA@@
+refused	rdex refuses: failed to demangle number	?A@@P
+refused	rdex refuses: failed to demangle primitive type	?AddRef@?QIDwnInfoManager@@CDwnInfoManager@@UEAAKXZ
+refused	rdex refuses: failed to demangle primitive type	?AddRef@?QIUnknown@@CImgInfo@@UEAAKXZ
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?AppModelPolicy_PolicyValue_Table@?1??AppModelPolicy_GetPolicy_Internal@@YAJPEAXW4AppModelPolicy_Type@@PEAW4AppModelPolicy_PolicyValue@@PEAU_PS_PKG_CLAIM@@PEA_K@Z@4QAY0L@$$CBW43@A
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?ArrayEpilogString@Marshaling@Metadata@WinRT@@3PEB_WEB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?ArrayPreambleString@Marshaling@Metadata@WinRT@@3PEB_WEB
+refused	rdex refuses: failed to demangle simple string	?B@?$?K$H?
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?BasicConversions@CUnitValue@@2QAY05$$CBUConvertTable@1@A
+refused	rdex refuses: failed to demangle qualifiers	?CheckForceHKLMForAppID@?QCComRegCatalog@@MachineWideRegCatalog@@EEAAJPEAUHKEY__@@PEAH@Z
+refused	rdex refuses: failed to demangle primitive type	?Close@?QIClosable@Foundation@Windows@@CInputStreamOverBuffer@@UEAAJXZ
+refused	rdex refuses: failed to demangle qualifiers	?Create@?$CDPA_Base@$$CFAU_ITEMID_CHILD@@V?$CTContainer_PolicyUnOwned@$$CFAU_ITEMID_CHILD@@@@@@QEAAHH@Z
+refused	rdex refuses: failed to demangle qualifiers	?Destroy@?$CDPA_Base@$$CFAUVIEWSTATE_POSITION@@V?$CTContainer_PolicyUnOwned@$$CFAUVIEWSTATE_POSITION@@@@@@QEAAHXZ
+refused	rdex refuses: failed to demangle qualifiers	?Destroy@?$CDPA_Base@$$CFAU_ITEMID_CHILD@@V?$CTContainer_PolicyUnOwned@$$CFAU_ITEMID_CHILD@@@@@@QEAAHXZ
+refused	rdex refuses: failed to demangle qualifiers	?DestroyCallback@?$CDPA_Base@$$CFAU_ITEMID_CHILD@@V?$CTContainer_PolicyUnOwned@$$CFAU_ITEMID_CHILD@@@@@@QEAAXP6AHPEFAU_ITEMID_CHILD@@PEAX@Z1@Z
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?DirectionsMap@SDirectionTransformer@Math@@0QAY07$$CBW4DirectionMapIndexEnum@2@A
+refused	rdex refuses: failed to demangle primitive type	?EnableModeless@?QIShellView@@CSharePointView@@UEAAJH@Z
+refused	rdex refuses: failed to demangle qualifiers	?FixOffset@?$BufferBuilderOf@$$CFAUSerializedFloatArray@Js@@$0A@@Js@@UEAAII@Z
+refused	rdex refuses: failed to demangle qualifiers	?FixOffset@?$BufferBuilderOf@$$CFAUSerializedFloatArray@Js@@@Js@@UEAAII@Z
+refused	rdex refuses: failed to demangle qualifiers	?FixOffset@?$BufferBuilderOf@$$CFAUSerializedFuncInfoArray@Js@@$0A@@Js@@UEAAII@Z
+refused	rdex refuses: failed to demangle qualifiers	?FixOffset@?$BufferBuilderOf@$$CFAUSerializedFuncInfoArray@Js@@@Js@@UEAAII@Z
+refused	rdex refuses: failed to demangle qualifiers	?FixOffset@?$BufferBuilderOf@$$CFAUSerializedIntArray@Js@@$0A@@Js@@UEAAII@Z
+refused	rdex refuses: failed to demangle qualifiers	?FixOffset@?$BufferBuilderOf@$$CFAUSerializedIntArray@Js@@@Js@@UEAAII@Z
+refused	rdex refuses: failed to demangle qualifiers	?FixOffset@?$BufferBuilderOf@$$CFAUSerializedPropertyIdArray@Js@@$0A@@Js@@UEAAII@Z
+refused	rdex refuses: failed to demangle qualifiers	?FixOffset@?$BufferBuilderOf@$$CFAUSerializedPropertyIdArray@Js@@@Js@@UEAAII@Z
+refused	rdex refuses: failed to demangle qualifiers	?FixOffset@?$BufferBuilderOf@$$CFAUSerializedVarArray@Js@@$0A@@Js@@UEAAII@Z
+refused	rdex refuses: failed to demangle qualifiers	?FixOffset@?$BufferBuilderOf@$$CFAUSerializedVarArray@Js@@@Js@@UEAAII@Z
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?GetActiveScrollerForScrollInput@XYFocus@Focus@@CAQEBVCDependencyObject@@W4FocusNavigationDirection@DirectUI@@QEAV3@@Z
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?GetCoreConstructor@CClassInfo@@QEBAQ6AJPEAPEAVCDependencyObject@@PEAVCREATEPARAMETERS@@@ZXZ
+refused	rdex refuses: failed to demangle function class	?GetDevice@?QID3D11DeviceChild@@?$CDeviceChild@UIDXGIResource1@@UIDXGISwapChainInternal@@@NDXGI@@UEAAXPEAPEAUID3D11Device@@@Z
+refused	rdex refuses: failed to demangle function class	?GetDevice@?QID3D11DeviceChild@@?$CDeviceChild@UIDXGISurface@@UIUnknown@@@NDXGI@@UEAAXPEAPEAUID3D11Device@@@Z
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?GetFamilyFromDocumentMode@CDocumentModeFamily@@SAQEBV1@W4_htmlDocumentMode@@@Z
+refused	rdex refuses: failed to demangle function parameter list	?GetFeatureLevel@?QID3D11Device5@@CID3D11Forwarder@@UEAA?AW4D3D_FEATURE_LEVEL@@XZ
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?GetFrameAtIndex@InlinedFrameWalker@Js@@AEBAQEAUInlinedFrame@12@H@Z
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?GetFrameAtIndex@InlinedFrameWalker@Js@@QEBAQEAUInlinedFrame@12@H@Z
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?GetInnerScroller@CBringIntoViewHandler@@CAQEAVCUIElement@@QEBV2@@Z
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?GetLocalDeviceAddress@WifiDirectApiWrapper@cdp@@QEAAQEAY05EXZ
+refused	rdex refuses: failed to demangle primitive type	?GetMessageW@?QIServerCall@@StandardComServerCall@@UEBAPEAUtagRPCOLEMESSAGE@@XZ
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?GetName@CssPropertyDescriptor@Tree@@QEBAQEBGXZ
+refused	rdex refuses: failed to demangle primitive type	?GetParent@?QIDXGIIndirectSwapChain@@CDXGIIndirectSwapChain@@UEAAJAEBU_GUID@@PEAPEAX@Z
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?GetPoolEntry@CRWLock@@AEAAREAVEventPoolEntry@@XZ
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?GetRangeInfoForCommand@@YAQEBUCOMMAND_RANGE_INFO@@I@Z
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?GetResolver@?$TransformFunctionDescriptor@VCMatrix3DDecomposedTransformListEntry@@UMatrixParts@MAT3D@@@@QEBAQ6AJAEBUTransitionProcessData@@PEBVCPercentResolverData@@AEAVCUnitValue@@AEA_N@ZI@Z
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?GetResolver@?$TransformFunctionDescriptor@VCMatrixDecomposedTransformListEntry@@UMatrixParts@MAT@@@@QEBAQ6AJAEBUTransitionProcessData@@PEBVCPercentResolverData@@AEAVCUnitValue@@AEA_N@ZI@Z
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?GetResolver@?$TransformFunctionDescriptor@VCRotate3DTransformListEntry@@VCAngleValue@@@@QEBAQ6AJAEBUTransitionProcessData@@PEBVCPercentResolverData@@AEAVCUnitValue@@AEA_N@ZI@Z
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?GetResolver@?$TransformFunctionDescriptor@VCRotateTransformListEntry@@VCAngleValue@@@@QEBAQ6AJAEBUTransitionProcessData@@PEBVCPercentResolverData@@AEAVCUnitValue@@AEA_N@ZI@Z
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?GetResolver@?$TransformFunctionDescriptor@VCScale3DTransformListEntry@@M@@QEBAQ6AJAEBUTransitionProcessData@@PEBVCPercentResolverData@@AEAVCUnitValue@@AEA_N@ZI@Z
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?GetResolver@?$TransformFunctionDescriptor@VCScaleTransformListEntry@@M@@QEBAQ6AJAEBUTransitionProcessData@@PEBVCPercentResolverData@@AEAVCUnitValue@@AEA_N@ZI@Z
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?GetResolver@?$TransformFunctionDescriptor@VCSkewTransformListEntry@@VCAngleValue@@@@QEBAQ6AJAEBUTransitionProcessData@@PEBVCPercentResolverData@@AEAVCUnitValue@@AEA_N@ZI@Z
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?GetResolver@?$TransformFunctionDescriptor@VCTranslate3DTransformListEntry@@VCUnitValue@@@@QEBAQ6AJAEBUTransitionProcessData@@PEBVCPercentResolverData@@AEAVCUnitValue@@AEA_N@ZI@Z
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?GetResolver@?$TransformFunctionDescriptor@VCTranslateTransformListEntry@@VCUnitValue@@@@QEBAQ6AJAEBUTransitionProcessData@@PEBVCPercentResolverData@@AEAVCUnitValue@@AEA_N@ZI@Z
+refused	rdex refuses: failed to demangle qualifiers	?GetSelection@?QILegacyIAccessibleProvider@@MsaaProxy@@UEAAJPEAPEAUtagSAFEARRAY@@@Z
+refused	rdex refuses: failed to demangle qualifiers	?GetSelection@?QISelectionProvider@@MsaaProxy@@UEAAJPEAPEAUtagSAFEARRAY@@@Z
+refused	rdex refuses: failed to demangle qualifiers	?GetSelection@?QITextEditProvider@@MsaaProxy@@UEAAJPEAPEAUtagSAFEARRAY@@@Z
+refused	rdex refuses: failed to demangle qualifiers	?GetSelection@?QITextProvider2@@MsaaProxy@@UEAAJPEAPEAUtagSAFEARRAY@@@Z
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?GetShaderName@@YAQEBDW4D3D10_SB_TOKENIZED_PROGRAM_TYPE@@II@Z
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?GetTZIForYear@CTimeZoneInformationCache_InitOnDemand@@QEAAQEAU_TIME_ZONE_INFORMATION@@GPEAU2@@Z
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?HrSetPointer@?$_gitpointer@U?$IAsyncOperation@PEAUIRandomAccessStream@Streams@Storage@Windows@@@Foundation@Windows@@$1?IID_IStreamRetrievalOperation@Storage@3@3AEBU_GUID@@EB@@QEAAJPEAU?$IAsyncOperation@PEAUIRandomAccessStream@Streams@Storage@Windows@@@Foundation@Windows@@@Z
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?HrSetPointer@?$_gitpointer@U?$IAsyncOperation@PEAVStorageFile@Storage@Windows@@@Foundation@Windows@@$1?IID_IStorageFileRetrievalOperation@Storage@3@3AEBU_GUID@@EB@@QEAAJPEAU?$IAsyncOperation@PEAVStorageFile@Storage@Windows@@@Foundation@Windows@@@Z
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?HrSetPointer@?$_gitpointer@UIStorageFile@Storage@Windows@@$1?IID_IStorageFile@23@3AEBU_GUID@@EB@@QEAAJPEAUIStorageFile@Storage@Windows@@@Z
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?HrSetPointer@?$_gitpointer@UIUriRuntimeClass@Foundation@Windows@@$1?IID_IUriRuntimeClass@23@3AEBU_GUID@@EB@@QEAAJPEAUIUriRuntimeClass@Foundation@Windows@@@Z
+refused	rdex refuses: failed to demangle qualifiers	?Invoke@?QIDeferralCompletedHandler@Foundation@Windows@@UserActivityRequestedEventArgsImpl@@UEAAJXZ
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?LineBreakBehavior@@3QAY0BH@$$CBEA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?LineBreakTable@@3QAY0CE@$$CBEA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?LineBreakTable@@3QAY0CN@$$CBEA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?LogicalFromPhysicalBlockAlignment@CssPropertyDescriptor@Tree@@2QAY07$$CBW4HtmlBlockAlignmentEnum@2@A
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?MapCanvasEnumToString@@YAQEBGHQEBUCanvasParamMapEntry@@I@Z
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?MissingItem@JavascriptArray@Js@@2QEAXEA
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?PROP_CLOSEPENDING_NAME@@3PB_WB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?PROP_CLOSEPENDING_NAME@@3PEB_WEB
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?PhysicalFromLogicalCaptionSide@CssPropertyDescriptor@Tree@@2QAY07$$CBW4CssCaptionSideEnum@2@A
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?PhysicalFromLogicalVerticalAlign@CssPropertyDescriptor@Tree@@2QAY07$$CBW4CssVerticalAlignEnum@2@A
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?PhysicalToLogicalEdgeMap@SDirectionTransformer@Math@@0QAY03$$CBW4EdgeEnum@SBoxFrame@Layout@@A
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?PointerEpilogString@Marshaling@Metadata@WinRT@@3PEB_WEB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?PointerPreambleString@Marshaling@Metadata@WinRT@@3PEB_WEB
+refused	rdex refuses: failed to demangle type	?Present1@?QIDXGISwapChain4@@CDXGISwapChain@@UEAAJIIPEBUDXGI_PRESENT_PARAMETERS@@@Z
+refused	rdex refuses: failed to demangle primitive type	?QueryAppIsDefault@?QIApplicationAssociationRegistration@@CApplicationAssociationRegistration@@UEAAJPEBGW4ASSOCIATIONTYPE@@W4ASSOCIATIONLEVEL@@0PEAH@Z
+refused	rdex refuses: failed to demangle primitive type	?QueryAppIsDefault@?QIApplicationAssociationRegistrationInternal@@CApplicationAssociationRegistration@@UEAAJPEBGW4ASSOCIATIONTYPE@@W4ASSOCIATIONLEVEL@@0PEAH@Z
+refused	rdex refuses: failed to demangle primitive type	?QueryAppIsDefaultAll@?QIApplicationAssociationRegistration@@CApplicationAssociationRegistration@@UEAAJW4ASSOCIATIONLEVEL@@PEBGPEAH@Z
+refused	rdex refuses: failed to demangle primitive type	?QueryAppIsDefaultAll@?QIApplicationAssociationRegistrationInternal@@CApplicationAssociationRegistration@@UEAAJW4ASSOCIATIONLEVEL@@PEBGPEAH@Z
+refused	rdex refuses: failed to demangle primitive type	?Release@?QIDwnInfoManager@@CDwnInfoManager@@UEAAKXZ
+refused	rdex refuses: failed to demangle primitive type	?Release@?QIUnknown@@CImgInfo@@UEAAKXZ
+refused	rdex refuses: failed to demangle primitive type	?SetAppAsDefault@?QIApplicationAssociationRegistration@@CApplicationAssociationRegistration@@UEAAJPEBG0W4ASSOCIATIONTYPE@@@Z
+refused	rdex refuses: failed to demangle primitive type	?SetAppAsDefaultAll@?QIApplicationAssociationRegistration@@CApplicationAssociationRegistration@@UEAAJPEBG@Z
+refused	rdex refuses: failed to demangle primitive type	?SetAppAsDefaultObsolete@?QIApplicationAssociationRegistrationInternal@@CApplicationAssociationRegistration@@UEAAJPEBG0W4ASSOCIATIONTYPE@@@Z
+refused	rdex refuses: failed to demangle primitive type	?SetInput@?QIDCompositionBlendEffect@@CBlendEffect@DirectComposition@@UEAAJIPEAUIUnknown@@I@Z
+refused	rdex refuses: failed to demangle primitive type	?SetInput@?QIDCompositionCompositeEffect@@CCompositeEffect@DirectComposition@@UEAAJIPEAUIUnknown@@I@Z
+refused	rdex refuses: failed to demangle primitive type	?SetInput@?QIDCompositionFilterEffect@@CAffineTransform2DEffect@DirectComposition@@UEAAJIPEAUIUnknown@@I@Z
+refused	rdex refuses: failed to demangle primitive type	?SetInput@?QIDCompositionFilterEffect@@CArithmeticCompositeEffect@DirectComposition@@UEAAJIPEAUIUnknown@@I@Z
+refused	rdex refuses: failed to demangle primitive type	?SetInput@?QIDCompositionFilterEffect@@CBrightnessEffect@DirectComposition@@UEAAJIPEAUIUnknown@@I@Z
+refused	rdex refuses: failed to demangle primitive type	?SetInput@?QIDCompositionFilterEffect@@CColorMatrixEffect@DirectComposition@@UEAAJIPEAUIUnknown@@I@Z
+refused	rdex refuses: failed to demangle primitive type	?SetInput@?QIDCompositionFilterEffect@@CGaussianBlurEffect@DirectComposition@@UEAAJIPEAUIUnknown@@I@Z
+refused	rdex refuses: failed to demangle primitive type	?SetInput@?QIDCompositionFilterEffect@@CHueRotationEffect@DirectComposition@@UEAAJIPEAUIUnknown@@I@Z
+refused	rdex refuses: failed to demangle primitive type	?SetInput@?QIDCompositionFilterEffect@@CLinearTransferEffect@DirectComposition@@UEAAJIPEAUIUnknown@@I@Z
+refused	rdex refuses: failed to demangle primitive type	?SetInput@?QIDCompositionFilterEffect@@CSaturationEffect@DirectComposition@@UEAAJIPEAUIUnknown@@I@Z
+refused	rdex refuses: failed to demangle primitive type	?SetInput@?QIDCompositionFilterEffect@@CShadowEffect@DirectComposition@@UEAAJIPEAUIUnknown@@I@Z
+refused	rdex refuses: failed to demangle primitive type	?SetInput@?QIDCompositionFilterEffect@@CTableTransferEffect@DirectComposition@@UEAAJIPEAUIUnknown@@I@Z
+refused	rdex refuses: failed to demangle primitive type	?SetInput@?QIDCompositionFloodEffect@@CFloodEffect@DirectComposition@@UEAAJIPEAUIUnknown@@I@Z
+refused	rdex refuses: failed to demangle primitive type	?SetInput@?QIDCompositionTurbulenceEffect@@CTurbulenceEffect@DirectComposition@@UEAAJIPEAUIUnknown@@I@Z
+refused	rdex refuses: failed to demangle primitive type	?SetProgIdAsDefault@?QIApplicationAssociationRegistrationInternal@@CApplicationAssociationRegistration@@UEAAJPEBG0W4ASSOCIATIONTYPE@@@Z
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?SkipIdentifierSurrogateStartEnd@CharClassifier@Js@@CAQEBEPEBE0PEBV12@@Z
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?TextContrastTablesDir@Globals@@3QAY0BAA@$$CBEA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?TextContrastTablesInv@Globals@@3QAY0BAA@$$CBEA
+refused	rdex refuses: failed to demangle qualifiers	?Write@?$BufferBuilderOf@$$CFAUSerializedFloatArray@Js@@$0A@@Js@@UEBAXPEAEI@Z
+refused	rdex refuses: failed to demangle qualifiers	?Write@?$BufferBuilderOf@$$CFAUSerializedFloatArray@Js@@@Js@@UEBAXPEAEI@Z
+refused	rdex refuses: failed to demangle qualifiers	?Write@?$BufferBuilderOf@$$CFAUSerializedFuncInfoArray@Js@@$0A@@Js@@UEBAXPEAEI@Z
+refused	rdex refuses: failed to demangle qualifiers	?Write@?$BufferBuilderOf@$$CFAUSerializedFuncInfoArray@Js@@@Js@@UEBAXPEAEI@Z
+refused	rdex refuses: failed to demangle qualifiers	?Write@?$BufferBuilderOf@$$CFAUSerializedIntArray@Js@@$0A@@Js@@UEBAXPEAEI@Z
+refused	rdex refuses: failed to demangle qualifiers	?Write@?$BufferBuilderOf@$$CFAUSerializedIntArray@Js@@@Js@@UEBAXPEAEI@Z
+refused	rdex refuses: failed to demangle qualifiers	?Write@?$BufferBuilderOf@$$CFAUSerializedPropertyIdArray@Js@@$0A@@Js@@UEBAXPEAEI@Z
+refused	rdex refuses: failed to demangle qualifiers	?Write@?$BufferBuilderOf@$$CFAUSerializedPropertyIdArray@Js@@@Js@@UEBAXPEAEI@Z
+refused	rdex refuses: failed to demangle qualifiers	?Write@?$BufferBuilderOf@$$CFAUSerializedVarArray@Js@@$0A@@Js@@UEBAXPEAEI@Z
+refused	rdex refuses: failed to demangle qualifiers	?Write@?$BufferBuilderOf@$$CFAUSerializedVarArray@Js@@@Js@@UEBAXPEAEI@Z
+refused	rdex refuses: failed to demangle qualifiers	?_EnumFolder@CNamespaceWalk@@AEAAJPEAUIShellFolder@@PEFBU_ITEMID_CHILD@@PEAV?$CDPA@$$CFAU_ITEMID_CHILD@@V?$CTContainer_PolicyUnOwned@$$CFAU_ITEMID_CHILD@@@@@@@Z
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?_Psave@?$_Facetptr@V?$codecvt@DDH@std@@@std@@2PEBVfacet@locale@2@EB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?_Psave@?$_Facetptr@V?$codecvt@DDU_Mbstatet@@@std@@@std@@2PEBVfacet@locale@2@EB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?_Psave@?$_Facetptr@V?$codecvt@GDH@std@@@std@@2PEBVfacet@locale@2@EB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?_Psave@?$_Facetptr@V?$codecvt@GDU_Mbstatet@@@std@@@std@@2PEBVfacet@locale@2@EB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?_Psave@?$_Facetptr@V?$codecvt@_WDH@std@@@std@@2PEBVfacet@locale@2@EB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?_Psave@?$_Facetptr@V?$codecvt@_WDU_Mbstatet@@@std@@@std@@2PEBVfacet@locale@2@EB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?_Psave@?$_Facetptr@V?$collate@D@std@@@std@@2PEBVfacet@locale@2@EB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?_Psave@?$_Facetptr@V?$collate@G@std@@@std@@2PEBVfacet@locale@2@EB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?_Psave@?$_Facetptr@V?$collate@_W@std@@@std@@2PEBVfacet@locale@2@EB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?_Psave@?$_Facetptr@V?$ctype@D@std@@@std@@2PEBVfacet@locale@2@EB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?_Psave@?$_Facetptr@V?$ctype@G@std@@@std@@2PEBVfacet@locale@2@EB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?_Psave@?$_Facetptr@V?$ctype@_W@std@@@std@@2PEBVfacet@locale@2@EB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?_Psave@?$_Facetptr@V?$messages@D@std@@@std@@2PEBVfacet@locale@2@EB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?_Psave@?$_Facetptr@V?$messages@G@std@@@std@@2PEBVfacet@locale@2@EB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?_Psave@?$_Facetptr@V?$messages@_W@std@@@std@@2PEBVfacet@locale@2@EB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?_Psave@?$_Facetptr@V?$money_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@@std@@2PEBVfacet@locale@2@EB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?_Psave@?$_Facetptr@V?$money_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@@std@@2PEBVfacet@locale@2@EB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?_Psave@?$_Facetptr@V?$money_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@@std@@2PEBVfacet@locale@2@EB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?_Psave@?$_Facetptr@V?$money_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@@std@@2PEBVfacet@locale@2@EB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?_Psave@?$_Facetptr@V?$money_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@@std@@2PEBVfacet@locale@2@EB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?_Psave@?$_Facetptr@V?$money_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@@std@@2PEBVfacet@locale@2@EB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?_Psave@?$_Facetptr@V?$moneypunct@D$00@std@@@std@@2PEBVfacet@locale@2@EB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?_Psave@?$_Facetptr@V?$moneypunct@D$0A@@std@@@std@@2PEBVfacet@locale@2@EB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?_Psave@?$_Facetptr@V?$moneypunct@G$00@std@@@std@@2PEBVfacet@locale@2@EB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?_Psave@?$_Facetptr@V?$moneypunct@G$0A@@std@@@std@@2PEBVfacet@locale@2@EB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?_Psave@?$_Facetptr@V?$moneypunct@_W$00@std@@@std@@2PEBVfacet@locale@2@EB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?_Psave@?$_Facetptr@V?$moneypunct@_W$0A@@std@@@std@@2PEBVfacet@locale@2@EB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?_Psave@?$_Facetptr@V?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@@std@@2PEBVfacet@locale@2@EB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?_Psave@?$_Facetptr@V?$num_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@@std@@2PEBVfacet@locale@2@EB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?_Psave@?$_Facetptr@V?$num_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@@std@@2PEBVfacet@locale@2@EB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?_Psave@?$_Facetptr@V?$num_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@@std@@2PEBVfacet@locale@2@EB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?_Psave@?$_Facetptr@V?$num_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@@std@@2PEBVfacet@locale@2@EB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?_Psave@?$_Facetptr@V?$num_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@@std@@2PEBVfacet@locale@2@EB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?_Psave@?$_Facetptr@V?$numpunct@D@std@@@std@@2PEBVfacet@locale@2@EB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?_Psave@?$_Facetptr@V?$numpunct@G@std@@@std@@2PEBVfacet@locale@2@EB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?_Psave@?$_Facetptr@V?$numpunct@_W@std@@@std@@2PEBVfacet@locale@2@EB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?_Psave@?$_Facetptr@V?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@@std@@2PEBVfacet@locale@2@EB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?_Psave@?$_Facetptr@V?$time_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@@std@@2PEBVfacet@locale@2@EB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?_Psave@?$_Facetptr@V?$time_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@@std@@2PEBVfacet@locale@2@EB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?_Psave@?$_Facetptr@V?$time_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@@std@@2PEBVfacet@locale@2@EB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?_Psave@?$_Facetptr@V?$time_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@@std@@2PEBVfacet@locale@2@EB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?_Psave@?$_Facetptr@V?$time_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@@std@@2PEBVfacet@locale@2@EB
+refused	rdex refuses: failed to demangle qualifiers	?_StandardDestroyCB@?$CDPA_Base@$$CFAUVIEWSTATE_POSITION@@V?$CTContainer_PolicyUnOwned@$$CFAUVIEWSTATE_POSITION@@@@@@CAHPEFAUVIEWSTATE_POSITION@@PEAX@Z
+refused	rdex refuses: failed to demangle qualifiers	?_StandardDestroyCB@?$CDPA_Base@$$CFAU_ITEMID_CHILD@@V?$CTContainer_PolicyUnOwned@$$CFAU_ITEMID_CHILD@@@@@@CAHPEFAU_ITEMID_CHILD@@PEAX@Z
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?_TabWindowExports@IEProcessHelper@@0PEBUIE80TabWindowExports@@EB
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?_alphaTable@CScrollbarColor@CScrollbar@@0QAY163$$CBMA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?_colorTable@CScrollbarColor@CScrollbar@@0QAY163$$CBKA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?_colorTableDark@CScrollbarColor@CScrollbar@@0QAY163$$CBKA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?_colorTableLight@CScrollbarColor@CScrollbar@@0QAY163$$CBKA
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?_pCert@CSSL@@0PEBU_CERT_CONTEXT@@EB
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?_pixelShaders@CYCbCrUpsamplerTransform@@0QAY01$$CBUSHADER_LUT_ENTRY@@A
+wrong-meaning	local-scope number `?IJ@` (encoded) misread by dbghelp as a name (dbghelp wrong)	?_tlgEvent@?IE@???R<lambda_5606121ef3edaafef306dff3b7d3ca75>@@QEBA@XZ@4U<unnamed-type-_tlgEvent>@?IE@???R1@QEBA@XZ@B
+wrong-meaning	local-scope number `?IJ@` (encoded) misread by dbghelp as a name (dbghelp wrong)	?_tlgEvent@?IJ@???R<lambda_5606121ef3edaafef306dff3b7d3ca75>@@QEBA@XZ@4U<unnamed-type-_tlgEvent>@?IJ@???R1@QEBA@XZ@B
+wrong-meaning	local-scope number `?IJ@` (encoded) misread by dbghelp as a name (dbghelp wrong)	?_tlgEvent@?IJ@??FileAction_@SessionWatcherTelemetry@@QEBAXPEAUFileActionMetadata@@_NPEAUIUnknown@@_KW4IndexTypeFlags@FileExplorerSessionWatcher@@U_GUID@@55W4LocationType@6@W4ShellitemParsingNameRootLoc@@@Z@4U<unnamed-type-_tlgEvent>@?IJ@??12@QEBAX0123455567@Z@B
+wrong-meaning	local-scope number `?IJ@` (encoded) misread by dbghelp as a name (dbghelp wrong)	?_tlgEvent@?IO@???R<lambda_5606121ef3edaafef306dff3b7d3ca75>@@QEBA@XZ@4U<unnamed-type-_tlgEvent>@?IO@???R1@QEBA@XZ@B
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?aryCornerClippingNeighborCornerIndex@TableGridBox@Layout@@2QAY131$$CBW4CornerEnum@12@A
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?aryCornerClippingNeighborIndex@TableGridBox@Layout@@2QAY131$$CBW4NeighborEnum@12@A
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?blockInfoBuffer@?$ValidPointersMap@VMediumAllocationBlockAttributes@@@HeapInfo@Memory@@0QAY07$$CBUBlockInfo@?$SmallHeapBlockT@VMediumAllocationBlockAttributes@@@3@A
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?blockInfoBuffer@?$ValidPointersMap@VSmallAllocationBlockAttributes@@@HeapInfo@Memory@@0QAY00$$CBUBlockInfo@?$SmallHeapBlockT@VSmallAllocationBlockAttributes@@@3@A
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?blockInfoBuffer@?$ValidPointersMap@VSmallAllocationBlockAttributes@@@HeapInfo@Memory@@0QAY03$$CBUBlockInfo@?$SmallHeapBlockT@VSmallAllocationBlockAttributes@@@3@A
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?c_CmdExecuteFns@@3QAY0EP@Q6AXPEBXPEAUID3D11DeviceContext5@@@ZA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?c_CopyResourceFns@@3QAY06Q6AXPEAVCContext@@PEAV?$CResource@UID3D11Resource@@@@1@ZA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?c_CopySubresourceRegionFns@@3QAY06Q6AXPEAVCContext@@PEAV?$CResource@UID3D11Resource@@@@IIII1IPEBUD3D11_BOX@@I@ZA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?c_GetDataFns@@3QAY02Q6AJPEAVCContext@@PEAV?$CAsynchronous@UID3D11Asynchronous@@@@PEAXII@_EA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?c_MapFns@@3QAY06Q6AJPEAVCContext@@PEAV?$CResource@UID3D11Resource@@@@IW4D3D11_MAP@@IPEAUD3D11_MAPPED_SUBRESOURCE@@@ZA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?c_UnmapFns@@3QAY06Q6AXPEAVCContext@@PEAV?$CResource@UID3D11Resource@@@@I@ZA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?c_aTopologyToIndexCountDivisorAndSubtractor@?BK@???$TID3D11DeviceContext_IASetPrimitiveTopology_@$00@CContext@@SAXPEAUID3D11DeviceContext5@@W4D3D_PRIMITIVE_TOPOLOGY@@@Z@4QAY01$$CBIA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?c_aTopologyToIndexCountDivisorAndSubtractor@?BK@???$TID3D11DeviceContext_IASetPrimitiveTopology_@$01@CContext@@SAXPEAUID3D11DeviceContext5@@W4D3D_PRIMITIVE_TOPOLOGY@@@Z@4QAY01$$CBIA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?c_aTopologyToIndexCountDivisorAndSubtractor@?BK@???$TID3D11DeviceContext_IASetPrimitiveTopology_@$02@CContext@@SAXPEAUID3D11DeviceContext5@@W4D3D_PRIMITIVE_TOPOLOGY@@@Z@4QAY01$$CBIA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?c_aTopologyToIndexCountDivisorAndSubtractor@?BK@???$TID3D11DeviceContext_IASetPrimitiveTopology_@$03@CContext@@SAXPEAUID3D11DeviceContext5@@W4D3D_PRIMITIVE_TOPOLOGY@@@Z@4QAY01$$CBIA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?c_aTopologyToIndexCountDivisorAndSubtractor@?BK@???$TID3D11DeviceContext_IASetPrimitiveTopology_@$04@CContext@@SAXPEAUID3D11DeviceContext5@@W4D3D_PRIMITIVE_TOPOLOGY@@@Z@4QAY01$$CBIA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?c_aTopologyToIndexCountDivisorAndSubtractor@?BK@???$TID3D11DeviceContext_IASetPrimitiveTopology_@$05@CContext@@SAXPEAUID3D11DeviceContext5@@W4D3D_PRIMITIVE_TOPOLOGY@@@Z@4QAY01$$CBIA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?c_aTopologyToIndexCountDivisorAndSubtractor@?BK@???$TID3D11DeviceContext_IASetPrimitiveTopology_@$06@CContext@@SAXPEAUID3D11DeviceContext5@@W4D3D_PRIMITIVE_TOPOLOGY@@@Z@4QAY01$$CBIA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?c_aTopologyToIndexCountDivisorAndSubtractor@?BK@???$TID3D11DeviceContext_IASetPrimitiveTopology_@$07@CContext@@SAXPEAUID3D11DeviceContext5@@W4D3D_PRIMITIVE_TOPOLOGY@@@Z@4QAY01$$CBIA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?c_aTopologyToIndexCountDivisorAndSubtractor@?BK@???$TID3D11DeviceContext_IASetPrimitiveTopology_@$08@CContext@@SAXPEAUID3D11DeviceContext5@@W4D3D_PRIMITIVE_TOPOLOGY@@@Z@4QAY01$$CBIA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?c_aTopologyToIndexCountDivisorAndSubtractor@?BK@???$TID3D11DeviceContext_IASetPrimitiveTopology_@$09@CContext@@SAXPEAUID3D11DeviceContext5@@W4D3D_PRIMITIVE_TOPOLOGY@@@Z@4QAY01$$CBIA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?c_aTopologyToIndexCountDivisorAndSubtractor@?BK@???$TID3D11DeviceContext_IASetPrimitiveTopology_@$0A@@CContext@@SAXPEAUID3D11DeviceContext5@@W4D3D_PRIMITIVE_TOPOLOGY@@@Z@4QAY01$$CBIA
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?c_pszAppStorageProviderId@@3PEBGEB
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?c_rgPacking@inverted@@3QAY0KI@$$CBEA
+host-refused	dbghelp refuses	?catch$0@?0???@67e36efab5f28ca9c0c1852c5044489f@@4HA
+host-refused	dbghelp refuses	?catch$26@?0???@901c07709dc38edbbc052cb89bffd048@@4HA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?color3@@3QAY02$$CBNA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?color4@@3QAY02$$CBNA
+host-refused	dbghelp refuses	?dtor$0@?0???@02785223353fbc0155708bd841720dd5@@4HA
+host-refused	dbghelp refuses	?dtor$0@?0???@7d2d38d4426b5c9516edb62515a4b177@@4HA
+host-refused	dbghelp refuses	?dtor$0@?0???@805c0ca417f68c501548d99ac7c85f9b@@4HA
+host-refused	dbghelp refuses	?dtor$0@?0???@ba62979574d0e1d9d9896e77e0ed662b@@4HA
+host-refused	dbghelp refuses	?dtor$0@?0???@bec2eb9b9e2865b0259973c44df4af1a@@4HA
+host-refused	dbghelp refuses	?dtor$0@?0???@c70d7314196ee6938d14ec3ab7437f06@@4HA
+host-refused	dbghelp refuses	?dtor$0@?0???@e8529503e1b3118328e38c050bbddda0@@4HA
+host-refused	dbghelp refuses	?dtor$0@?0???@ff836dc7193c13e8150772397aa1f143@@4HA
+host-refused	dbghelp refuses	?dtor$1@?0???@02785223353fbc0155708bd841720dd5@@4HA
+host-refused	dbghelp refuses	?dtor$1@?0???@4d7160430c4e7243367df3bbba43fa75@@4HA
+host-refused	dbghelp refuses	?dtor$1@?0???@ba62979574d0e1d9d9896e77e0ed662b@@4HA
+host-refused	dbghelp refuses	?dtor$1@?0???@d13a45f6752ecf89ca60585f02663bed@@4HA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?dwDockBarMap@CFrameWnd@@1QAY01$$CBKA
+refused	rdex refuses: failed to demangle type	?f0@@YAXPEU?$AS_@$00$$CAD@__clang@@@Z
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?f11@@YAQIQS@@HXZ
+wrong-meaning	calling-convention code `C`: dbghelp 10.0.28000 prints `__preserve_none`, LLVM `__pascal`	?f5@@YCXXZ
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?f7@@YAQAUS@@XZ
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?f9@@YAQQS@@HXZ
+refused	rdex refuses: failed to demangle qualifiers	?ff@@$$J0YAXAU?$AS_@$0A@PEAU?$AS_@$0A@H@__clang@@@__clang@@@Z
+refused	rdex refuses: failed to demangle simple string	?foo@?
+refused	rdex refuses: failed to demangle template instantiation name	?foo@?$?0H@
+refused	rdex refuses: failed to demangle template instantiation name	?foo@?$?BH@@QAEHXZ
+refused	rdex refuses: failed to demangle function identifier code	?foo@?$?_
+refused	rdex refuses: failed to demangle encoded symbol	?foo@?0?
+refused	rdex refuses: failed to demangle simple string	?foo@??
+refused	rdex refuses: failed to demangle anonymous namespace name	?foo@?A
+refused	rdex refuses: failed to demangle simple string	?foo@?A@?
+both-refused	both refuse	?foo@?XX?
+refused	rdex refuses: failed to demangle simple string	?foo@@3Vbar
+refused	rdex refuses: failed to demangle name scope chain	?foo@@3Vbar@
+refused	rdex refuses: failed to demangle array type	?foo@@3YA@A
+refused	rdex refuses: failed to demangle primitive type	?foo@@3_
+refused	rdex refuses: failed to demangle primitive type	?foo@@3_XA
+refused	rdex refuses: failed to demangle function parameter list	?foo@@YAHH
+wrong-meaning	cv-qualifiers in a different order (`__restrict const` / `const __restrict`)	?foo_qiad@@YAXQEIAD@Z
+wrong-meaning	cv-qualifiers in a different order (`__restrict const` / `const __restrict`)	?foo_qiad@@YAXQIAD@Z
+wrong-meaning	cv-qualifiers in a different order (`__restrict const` / `const __restrict`)	?foo_riad@@YAXREIAD@Z
+wrong-meaning	cv-qualifiers in a different order (`__restrict const` / `const __restrict`)	?foo_riad@@YAXRIAD@Z
+wrong-meaning	cv-qualifiers in a different order (`__restrict const` / `const __restrict`)	?foo_siad@@YAXSEIAD@Z
+wrong-meaning	cv-qualifiers in a different order (`__restrict const` / `const __restrict`)	?foo_siad@@YAXSIAD@Z
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?funmemptr2@@3PESB@@R6AHXZES1@
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?funmemptr3@@3REQB@@P6AHXZEQ1@
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?g2@@YAQ6AHH@ZXZ
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?gClientDependencyContext@@3REAXEA
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?gName@UnDecorator@@0PEBDEB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?gSchannelContext@@3PEBU_CERT_CONTEXT@@EB
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?g_2x2CoverageIndexToCoverage@@3QAY0ND@$$CBEA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?g_4x4CoverageIndexToCoverage@@3QAY0IF@$$CBEA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?g_8x1CoverageIndexToCoverage@@3QAY0LN@$$CBEA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?g_InternetInitializeAutoProxyDllEvent@@3REAXEA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?g_LockMTACookie@@3REAXEA
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?g_OutHistRead@@3PEFAUOutHistoryEntryHeader@@EFA
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?g_OutHistWrite@@3PEFAUOutHistoryEntryHeader@@EFA
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?g_OutputLinePrefix@@3PEBGEB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?g_ShimmedAppCompatString@@3PEBDEB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?g_ShimmedAppCompatString@DxgAppCompat@@3PEBDEB
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?g_StackProviderCallBackMiniDump@@3REAU_MINIDUMP_STATE@@EA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?g_hHeap@@3QEAXEA
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?g_pDebugInspectSurface@@3PECUIUnknown@@EC
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?g_pMgot@@3REAVCMachineGlobalObjectTable@@EA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?g_rgMouseMap@HWNDFloat@@0QAY02$$CBIA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?g_rgpszDay@Js@@3QAY03$$CBGA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?g_rgpszMonth@Js@@3QAY03$$CBGA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?g_rgpszZone@Js@@3QAY03$$CBGA
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?g_ucddata@@3PEBUUcdFileHeader@@EB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?gaOutTable@Globals@@3PEBUF_RGB@1@EB
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?h1@@3QAHA
+wrong-meaning	cv-qualifiers in a different order (`__restrict const` / `const __restrict`)	?h3@@3QEIAHEIA
+wrong-meaning	cv-qualifiers in a different order (`__restrict const` / `const __restrict`)	?h3@@3QIAHIA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?hFileNull@CFile@@2QAXA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?hFileNull@CFile@@2QEAXEA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?invalidBitsData@?$ValidPointersMap@VMediumAllocationBlockAttributes@@@HeapInfo@Memory@@0QAY0CA@$$CBV?$BVUnitT@_K@@A
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?invalidBitsData@?$ValidPointersMap@VSmallAllocationBlockAttributes@@@HeapInfo@Memory@@0QAY03$$CBV?$BVUnitT@_K@@A
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?invalidBitsData@?$ValidPointersMap@VSmallAllocationBlockAttributes@@@HeapInfo@Memory@@0QAY0BA@$$CBV?$BVUnitT@_K@@A
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?invalidBitsData@ValidPointersMap@HeapInfo@@0QAY01$$CBV?$BVUnitT@_K@@A
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?k@@3PETfoo@@DET1@
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?k@@3PTfoo@@DT1@
+both-refused	both refuse	?m@?1??CommdlgIsolationAwarePrivatetRgCebPnQQeRff_pbZQYTQP_QYY@@9@4@4UIsolationAwarePrivate_zHGnoyr_zBqHyr_vAsB@@A
+both-refused	both refuse	?m@?1??PrshtIsolationAwarePrivatetRgCebPnQQeRff_pbZPgYQP_QYY@@9@4@4UIsolationAwarePrivate_zHGnoyr_zBqHyr_vAsB@@A
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?m@@3PERfoo@@DER1@
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?m@@3PRfoo@@DR1@
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?m_kOperationTable@CMediaSession@@1QAY07$$CB_NA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?m_kStateTable@CBitPump@@0QAY04$$CB_NA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?m_kStateTable@CMediaSession@@1QAY07$$CB_NA
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?m_rgwShaderLinkingBlacklistedGpuIds@CCommonRegistryData@@0PEBUGpuId@1@EB
+wrong-meaning	cv-qualifiers in a different order (`__restrict const` / `const __restrict`)	?mangle_yes_backref4@@YAXQEIAH0@Z
+wrong-meaning	cv-qualifiers in a different order (`__restrict const` / `const __restrict`)	?mangle_yes_backref4@@YAXQIAH0@Z
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?masks@DISSHCOMPACT@@0QAY01$$CBJA
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?memptr2@@3PESB@@HES1@
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?memptr3@@3REQB@@HEQ1@
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?memptrtofun1@@3R8B@@EAAXXZEQ1@
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?memptrtofun4@@3R8B@@EAAHXZEQ1@
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?memptrtofun7@@3R8B@@EAAP6AHXZXZEQ1@
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?memptrtofun8@@3P8B@@EAAR6AHXZXZEQ1@
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?memptrtofun9@@3P8B@@EAAQ6AHXZXZEQ1@
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?ms_SemanticInterpretationTable@SigPoint@hlsl@@0QAY0BE@$$CBUVersionedSemanticInterpretation@2@A
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?name@UnDecorator@@0PEBDEB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?null@Value@Json@@2AEBV12@EB
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?nullElement@?1???$LookupWithKey@PEAV?$RecyclerWeakReference@VRecyclableObject@Js@@@Memory@@@?$BaseHashSet@PEAV?$RecyclerWeakReference@VRecyclableObject@Js@@@Memory@@VRecycler@2@U?$DictionarySizePolicy@UPowerOf2Policy@@$01$01$00$03@@PEAV12@UStringTemplateCallsiteObjectComparer@Js@@VSimpleHashedEntry@JsUtil@@VNoResizeLock@8@@JsUtil@@QEAAAEBQEAV?$RecyclerWeakReference@VRecyclableObject@Js@@@Memory@@AEBQEAV34@@Z@4QEAV34@EA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?nullElement@?1???$LookupWithKey@PEAVParseNode@@@?$BaseHashSet@PEAV?$RecyclerWeakReference@VRecyclableObject@Js@@@Memory@@VRecycler@2@U?$DictionarySizePolicy@UPowerOf2Policy@@$01$01$00$03@@PEAV12@UStringTemplateCallsiteObjectComparer@Js@@VSimpleHashedEntry@JsUtil@@VNoResizeLock@8@@JsUtil@@QEAAAEBQEAV?$RecyclerWeakReference@VRecyclableObject@Js@@@Memory@@AEBQEAVParseNode@@@Z@4QEAV34@EA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?nullElement@?1???$LookupWithKey@PEAVServerScriptContext@@@?$BaseHashSet@PEAVServerScriptContext@@UHeapAllocator@Memory@@U?$DictionarySizePolicy@UPowerOf2Policy@@$01$01$00$03@@PEAV1@UDefaultComparer@@VSimpleHashedEntry@JsUtil@@VNoResizeLock@7@@JsUtil@@QEAAAEBQEAVServerScriptContext@@AEBQEAV3@@Z@4QEAV3@EA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?nullElement@?1???$LookupWithKey@PEAVServerThreadContext@@@?$BaseHashSet@PEAVServerThreadContext@@UHeapAllocator@Memory@@U?$DictionarySizePolicy@UPowerOf2Policy@@$01$01$00$03@@PEAV1@UDefaultComparer@@VSimpleHashedEntry@JsUtil@@VNoResizeLock@7@@JsUtil@@QEAAAEBQEAVServerThreadContext@@AEBQEAV3@@Z@4QEAV3@EA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?nullElement@?1???$LookupWithKey@V?$CharacterBuffer@G@JsUtil@@@?$BaseHashSet@PEAVCaseInvariantPropertyListWithHashCode@Js@@VRecycler@@U?$DictionarySizePolicy@UPowerOf2Policy@@$01$01$00$03@@PEAV12@VNoCaseComparer@JsUtil@@VSimpleDictionaryEntry@6@@JsUtil@@QEAAAEBQEAVCaseInvariantPropertyListWithHashCode@Js@@AEBV?$CharacterBuffer@G@2@@Z@4QEAV34@EA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?nullElement@?1???$LookupWithKey@V?$CharacterBuffer@G@JsUtil@@@?$BaseHashSet@PEAVCaseInvariantPropertyListWithHashCode@Js@@VRecycler@Memory@@U?$DictionarySizePolicy@UPowerOf2Policy@@$01$01$00$03@@PEAV12@VNoCaseComparer@JsUtil@@VSimpleDictionaryEntry@7@VNoResizeLock@7@@JsUtil@@QEAAAEBQEAVCaseInvariantPropertyListWithHashCode@Js@@AEBV?$CharacterBuffer@G@2@@Z@4QEAV34@EA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?nullElement@?1??Lookup@?$BaseHashSet@PEAVSymbol@@VArenaAllocator@@U?$DictionarySizePolicy@UPrimePolicy@@$01$01$00$03@@V?$CharacterBuffer@G@JsUtil@@UDefaultComparer@@VHashedEntry@5@@JsUtil@@QEAAAEBQEAVSymbol@@AEBV?$CharacterBuffer@G@3@@Z@4QEAV4@EA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?nullElement@?1??Lookup@?$BaseHashSet@PEAVValue@@VJitArenaAllocator@Memory@@U?$DictionarySizePolicy@UPowerOf2Policy@@$01$01$00$03@@IUDefaultComparer@@VSimpleHashedEntry@JsUtil@@VNoResizeLock@7@@JsUtil@@QEAAAEBQEAVValue@@AEBI@Z@4QEAV4@EA
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?nullRef@Value@Json@@2AEBV12@EB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?pConnMap@?$IConnectionPointContainerImpl@VCShellFolderViewOC@@@ATL@@0PEBU_ATL_CONNMAP_ENTRY@2@EB
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?p_process_init@boost@@3Q6AXXZEA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?p_process_term@boost@@3Q6AXXZEA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?p_tls_callback@boost@@3Q6AXPEAUHINSTANCE__@@KPEAX@ZEA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?p_tls_prepare@boost@@3Q6AHXZEA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?pfSetDefaultDllDirectories_cache@?1??AtlLoadSystemLibraryUsingFullPath@ATL@@YAPAUHINSTANCE__@@PB_W@Z@4R6GHK@ZA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?pfSetDefaultDllDirectories_cache@?1??AtlLoadSystemLibraryUsingFullPath@ATL@@YAPEAUHINSTANCE__@@PEB_W@Z@4R6AHK@ZEA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?query@?$sparse_host@VCBrushTransition@@@SimpleProperty@@2Q8CBrushTransition@@EBA_NW4KnownPropertyIndex@@@ZEQ3@
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?query@?$sparse_host@VCLinearGradientBrush@@@SimpleProperty@@2Q8CLinearGradientBrush@@EBA_NW4KnownPropertyIndex@@@ZEQ3@
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?query@?$sparse_host@VCScalarTransition@@@SimpleProperty@@2Q8CScalarTransition@@EBA_NW4KnownPropertyIndex@@@ZEQ3@
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?query@?$sparse_host@VCUIElement@@@SimpleProperty@@2Q8CUIElement@@EBA_NW4KnownPropertyIndex@@@ZEQ3@
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?query@?$sparse_host@VCVector3Transition@@@SimpleProperty@@2Q8CVector3Transition@@EBA_NW4KnownPropertyIndex@@@ZEQ3@
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?rgszBase16@DISX86@@0QAY07$$CB_WA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?rgszFormat@DISMIPS@@0QAY03$$CB_WA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?rgszReg16@DISX86@@0QAY04$$CB_WA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?rgszReg32@DISX86@@0QAY04$$CB_WA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?rgszReg64@DISX86@@0QAY04$$CB_WA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?rgszReg8@DISX86@@0QAY03$$CB_WA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?rgszReg8_2@DISX86@@0QAY04$$CB_WA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?rgszSReg@DISX86@@0QAY03$$CB_WA
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?s6@PR13182@@3PBQBDB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?s_PS@@3PEBGEB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?s_PrependTransform@@3PEBGEB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?s_TranslationFacade@@3PEBGEB
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?s_aMsgs@CWndSelectElement@@1QAY01$$CBIA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?s_abLevelOffset@CBidiLine@@0QAY05$$CBEA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?s_adcNeutral@CBidiLine@@0QAY155$$CBEA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?s_defaultBaseUri@CDOSharedState@@2QEAUIPALUri@@EA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?s_defaultRenderChangedHandler@CDOSharedState@@2Q6AXPEAVCDependencyObject@@W4Value@DirtyFlags@@@ZEA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?s_pInstance@CPerProcessOperationStatusService@@0REAV1@EA
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?s_pLastCommandBuffer_ForFailfast@CComposition@@1PEBXEB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?s_pStreamMapManager@DemandStreamMapManager@DebugSources@TargetComposition@Debugger@@0PECV1234@EC
+both-refused	both refuse	?s_pfn@?1??IsolationAwareChooseColorW@@9@4@4P6GHPAUtagCHOOSECOLORW@@@ZA
+both-refused	both refuse	?s_pfn@?1??IsolationAwareCreateActCtxW@@9@4@4P6GPAXPBUtagACTCTXW@@@ZA
+both-refused	both refuse	?s_pfn@?1??IsolationAwareGetFileTitleW@@9@12@4P6GFPB_WPA_WG@ZA
+both-refused	both refuse	?s_pfn@?1??IsolationAwareImageList_ReplaceIcon@@9@12@4P6GHPAU_IMAGELIST@@HPAUHICON__@@@ZA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?s_rgBgUnderBrdDrawPrograms@CDispNode@@2QAY08$$CBHA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?s_rgDrawPrograms@CDispNode@@2QAY08$$CBHA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?s_rgIndexExpansion@CLsShared@@2QAY0BI@$$CBEA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?s_rgIndexExpansionNewspaperNonFE@CLsShared@@0QAY0BI@$$CBEA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?s_rgIndexExpansionNewspaperNonFE@CLsShared@@2QAY0BI@$$CBEA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?s_rgModwidthPairs@CLsShared@@0QAY0BI@$$CBEA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?s_rgModwidthPairs@CLsShared@@2QAY0BI@$$CBEA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?s_rgMouseMap@CSearchEditBoxBase@@1QAY02$$CBIA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?s_rgShaders3or4dLut@CNDLutTransform@@0QAY131$$CBUSHADER_LUT_ENTRY@@A
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?s_rgVertexFormatNormalized@CDXHelper@@0QAY03$$CBW4DXGI_FORMAT@@A
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?s_rgbrkpairsKinsoku@CLsShared@@0QAY0BH@$$CBEA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?s_rgbrkpairsKinsoku@CLsShared@@2QAY0BJ@$$CBEA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?s_shaders@CChromaKey@@0QAY01$$CBUSHADER_LUT_ENTRY@@A
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?s_shaders@CColorMatrix@@1QAY2111$$CBUSHADER_LUT_ENTRY@@A
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?s_shaders@CContrast@@0QAY01$$CBUSHADER_LUT_ENTRY@@A
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?s_shaders@CHueToRgb@@0QAY01$$CBUSHADER_LUT_ENTRY@@A
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?s_shaders@CLightingBase@@1QAY02$$CBUSHADER_LUT_ENTRY@@A
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?s_shaders@CMorphology@@1QAY01$$CBUSHADER_LUT_ENTRY@@A
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?s_shaders@CRgbToHue@@0QAY01$$CBUSHADER_LUT_ENTRY@@A
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?s_shaders@CSharpen@@0QAY01$$CBUSHADER_LUT_ENTRY@@A
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?s_simpleBreakTable@LineBreaking@RichTextServices@@0QAY01$$CBEA
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?s_strHourFormat@TimePicker@DirectUI@@0PEBGEB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?s_strMinuteFormat@TimePicker@DirectUI@@0PEBGEB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?s_strPeriodFormat@TimePicker@DirectUI@@0PEBGEB
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?s_strTwelveHourClock@TimePicker@DirectUI@@0PEBGEB
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?sc_defaultValue@?1??SetSparse_CompositionPropertySet@CompositionObject@Composition@UI@Windows@@AEAAXPEAVCompositionPropertySet@345@@Z@4QEAV6345@EA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?sc_defaultValue@?1??SetSparse_ExcludedLightsWeak@VisualCommon@Composition@UI@Windows@@AEAAXPEAV?$DynArray@PEAVCompositionLight@Composition@UI@Windows@@$0A@@@@Z@4QEAV6@EA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?sc_defaultValue@?1??SetSparse_LightsWeak@VisualCommon@Composition@UI@Windows@@AEAAXPEAV?$DynArray@PEAVCompositionLight@Composition@UI@Windows@@$0A@@@@Z@4QEAV6@EA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?sc_defaultValue@?1??SetSparse_Owner@VisualCommon@Composition@UI@Windows@@AEAAXPEAUIVisualOwnerPrivate@Private@345@@Z@4QEAU67345@EA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?setter@?$sparse_host@VCBrushTransition@@@SimpleProperty@@2Q8CBrushTransition@@EAAXW4KnownPropertyIndex@@_N@ZEQ3@
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?setter@?$sparse_host@VCLinearGradientBrush@@@SimpleProperty@@2Q8CLinearGradientBrush@@EAAXW4KnownPropertyIndex@@_N@ZEQ3@
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?setter@?$sparse_host@VCScalarTransition@@@SimpleProperty@@2Q8CScalarTransition@@EAAXW4KnownPropertyIndex@@_N@ZEQ3@
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?setter@?$sparse_host@VCUIElement@@@SimpleProperty@@2Q8CUIElement@@EAAXW4KnownPropertyIndex@@_N@ZEQ3@
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?setter@?$sparse_host@VCVector3Transition@@@SimpleProperty@@2Q8CVector3Transition@@EAAXW4KnownPropertyIndex@@_N@ZEQ3@
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?sm_aCcEqualNdc2Iso2s@CcEqNdc2Iso@SkypePNRImpl@@0QAY01$$CBDA
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?staticFontFallbackData_@FontFallback@@2PEBEEB
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?validPointersBuffer@?$ValidPointersMap@VMediumAllocationBlockAttributes@@@HeapInfo@Memory@@0QAY0BAAA@$$CBGA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?validPointersBuffer@?$ValidPointersMap@VSmallAllocationBlockAttributes@@@HeapInfo@Memory@@0QAY0CAA@$$CBGA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?validPointersBuffer@?$ValidPointersMap@VSmallAllocationBlockAttributes@@@HeapInfo@Memory@@0QAY0IAA@$$CBGA
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?validPointersBuffer@ValidPointersMap@HeapInfo@@0QAY0BAA@$$CBGA
+wrong-meaning	`extern "C"` printed for a local static of an extern "C" function	?wil_details_ntdllModuleHandle@?1??wil_details_GetNtDllModuleHandle@@9@9
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?x@@3AEBHEB
+refused	rdex refuses: failed to demangle class type	?x@@3PAW
+refused	rdex refuses: failed to demangle array type	?x@@3PEAY02$$CRHEA
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?x@@3PEBHEB
+wrong-meaning	cv-qualifier on a pointer/declarator: the demangler prints one dbghelp omits	?x@@3QEAHEA
+wrong-meaning	cv-qualifier on a pointer/declarator: dbghelp prints one the demangler omits	?yy_last_accepting_state@@3PEBUyy_trans_info@@EB

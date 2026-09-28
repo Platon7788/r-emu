@@ -6,7 +6,8 @@
 # its registry version on `cargo publish`, and a published rdex that resolved
 # the upstream name would lose the budget without a word. The library keeps
 # its upstream name, `cpp_demangle`, so no call site changes. (The same shape
-# as `vendor/msvc-demangler`.)
+# as the since-removed `vendor/msvc-demangler`; `vendor/undname` is
+# renamed `rdex-undname` for the same reason.)
 [package]
 name = "rdex-cpp-demangle"
 version = "0.5.1"

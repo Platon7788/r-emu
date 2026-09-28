@@ -5,7 +5,8 @@
 //! Wave 6, audit decision D1. Writing three demanglers by hand is the wrong
 //! place to spend correctness: [`rustc_demangle`] *is* rustc's demangler,
 //! [`cpp_demangle`] (Mozilla) is tested against libiberty's full suite, and
-//! [`msvc_demangler`] is what `symbolic` runs in production. So this module
+//! [`undname`] is LLVM's MicrosoftDemangle, ported to Rust and forked by rdex
+//! (`vendor/undname`, task DEMANGLE-UNDNAME). So this module
 //! is three thin functions and a fourth that guesses the flavour, and the
 //! contribution rdex makes is the **oracle** beside them:
 //! `rdex/tests/demangle_host_oracle.rs` holds every MSVC name it can find to
@@ -53,7 +54,7 @@ use crate::limits::{MAX_DEMANGLED_LEN, MAX_MANGLED_LENGTH, MAX_MSVC_MANGLED_LENG
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum Flavor {
-    /// MSVC (`?…@@`, `.?AV…@@`), through `msvc-demangler`.
+    /// MSVC (`?…@@`, `.?AV…@@`), through `rdex-undname` (library `undname`).
     Msvc,
     /// Itanium C++ ABI (`_Z…`), through `cpp_demangle`.
     Itanium,
@@ -260,126 +261,65 @@ impl Capped {
 }
 
 /// Demangle an MSVC name — a `?…` symbol or a `.?AV…@@`/`.?AU…@@`/`.?AW4…@@`
-/// type-descriptor string — in `msvc-demangler`'s `COMPLETE` rendering,
-/// which is `UnDecorateSymbolName`'s `UNDNAME_COMPLETE` **minus the
-/// ` __ptr64` dbghelp writes after every 64-bit pointer and reference**.
-/// The crate cannot produce that annotation on a pointer type (its
-/// `WITH_PTR64` flag covers member-function `this` qualifiers only —
-/// measured), LLVM's demangler omits it too, and a consumer printing names
-/// is better off without it; `tests/demangle_host_oracle.rs` strips it from
-/// the host's answer before comparing and says so.
+/// type-descriptor string — through `rdex-undname` (`vendor/undname`, rdex's
+/// fork of undname 2.1.2, a port of LLVM's MicrosoftDemangle), in its default
+/// rendering: `UnDecorateSymbolName`'s `UNDNAME_COMPLETE` meaning, in LLVM's
+/// spelling (`, ` between arguments, `>>`, `*x`, `dtor`, a string literal's
+/// contents), and **without the ` __ptr64`** dbghelp writes after every
+/// 64-bit pointer and reference, which LLVM's demangler never writes.
+/// `tests/demangle_host_oracle.rs` holds it to the host modulo those
+/// spellings, and names every remaining disagreement.
 ///
-/// A type-descriptor string is not a symbol and `msvc-demangler` refuses it
-/// as given (`does not start with b'?'`), so it is demangled as the symbol
-/// the linker gives its descriptor — `??_R0<string>@8`, the `RTTI Type
-/// Descriptor` — and the descriptor's own suffix is stripped from the
-/// answer. The output is then the `class `/`struct `/`enum ` keyword and the
-/// qualified name (`class ns::Foo`), which is what the RTTI reader wants; a
-/// caller that wants the bare name strips the keyword.
+/// A type-descriptor string is read as what it is, an RTTI type descriptor
+/// name, with `Flags::NO_DECORATIVE_RTTI_TYPE_DESCRIPTOR` (LLVM c0ddc3c5ce0e):
+/// the answer is the type alone — `class ns::Foo` for `.?AVFoo@ns@@`, `int`
+/// for `.H`, `class ns::Foo *` for `.PEAVFoo@ns@@` — which is what the RTTI
+/// reader wants; a caller that wants the bare name strips the keyword.
 ///
-/// **Bounded** (task H1, G6-1): a name longer than
-/// [`MAX_MSVC_MANGLED_LENGTH`] is refused ([`DemangleError::TooLong`]), and
-/// the demangler runs on the stack rdex sizes for it, not the caller's —
-/// see `demangle/own_stack.rs`. A rendering longer than [`MAX_DEMANGLED_LEN`] is
-/// refused ([`DemangleError::RenderingTooLong`]) by the crate's own
-/// serializer, not by a length check after it has returned.
+/// **Bounded** (task H1, G6-1; the crate's own bounds since task
+/// DEMANGLE-UNDNAME): a name longer than [`MAX_MSVC_MANGLED_LENGTH`] is
+/// refused ([`DemangleError::TooLong`]) and the demangler runs on the stack
+/// rdex sizes for it, not the caller's — see `demangle/own_stack.rs`. Inside
+/// the crate every call is held to `undname::Limits`: parse depth, output-walk
+/// stack, output length, arena bytes, work steps and AST nodes, each linear in
+/// the name or constant. A rendering longer than [`MAX_DEMANGLED_LEN`] is
+/// refused by the crate's writer before it is written
+/// ([`DemangleError::RenderingTooLong`]); any other bound is
+/// [`DemangleError::Rejected`] with the crate's reason, which names the bound.
 pub fn msvc(name: &str) -> Result<String, DemangleError> {
     on_own_stack(Flavor::Msvc, name, MAX_MSVC_MANGLED_LENGTH, msvc_here)
 }
 
 /// [`msvc`] on the current stack: only ever called on [`own_stack`]'s.
-/// The crate's serializer stops at [`MAX_DEMANGLED_LEN`] ([`msvc_demangler::demangle_with_output_limit`])
-/// and returns [`msvc_demangler::Error::is_output_exceeded`]; that is
-/// [`DemangleError::RenderingTooLong`]. Nothing longer than the cap is
-/// allocated for the rendering.
 fn msvc_here(name: &str) -> Result<String, DemangleError> {
-    msvc_render(name)
-}
-
-/// The rendering [`msvc_here`] checks.
-fn msvc_render(name: &str) -> Result<String, DemangleError> {
-    let rejected = |error: msvc_demangler::Error| {
-        if error.is_output_exceeded() {
-            return DemangleError::RenderingTooLong {
-                flavor: Flavor::Msvc,
-                input: name.to_string(),
-                max: MAX_DEMANGLED_LEN,
-            };
-        }
-        DemangleError::Rejected {
+    let flags = if name.starts_with('.') {
+        undname::Flags::NO_DECORATIVE_RTTI_TYPE_DESCRIPTOR
+    } else {
+        undname::Flags::empty()
+    };
+    undname::demangle_with_limits(name, flags, &msvc_limits()).map_err(|error| match error {
+        undname::Error::OutputLimit { .. } => DemangleError::RenderingTooLong {
             flavor: Flavor::Msvc,
             input: name.to_string(),
-            reason: error.to_string(),
-        }
-    };
-    if let Some(descriptor) = name.strip_prefix('.') {
-        // A pointer modifier the crate mis-renders is refused rather than
-        // published (review M2). See [`unrenderable_pointer_modifier`]:
-        // `__unaligned` comes out as `& const` and `__restrict` swallows the
-        // pointee, and a *wrong type* with no flag is the one answer this
-        // crate does not ship.
-        if let Some(why) = unrenderable_pointer_modifier(descriptor) {
-            return Err(DemangleError::Rejected {
-                flavor: Flavor::Msvc,
-                input: name.to_string(),
-                reason: why.to_string(),
-            });
-        }
-        // A class-like descriptor (`.?AVFoo@@`) is the type of its `??_R0`
-        // symbol. A non-class one — what RTTI carries for thrown and caught
-        // types: `.H`, `.PEAVFoo@@`, `.$$BY0A@H` (wave 6 task 6) — is
-        // refused by msvc-demangler 0.11.0 in that shape (`? expected`,
-        // where dbghelp prints `int `RTTI Type Descriptor'`), so it is
-        // rendered as the type of a data symbol, `?x@@3<type>A` — "a
-        // variable `x` of that type", which the crate's full type grammar
-        // handles — and the variable's name is stripped from the answer.
-        // Both are wrapper-level shape choices, not grammar.
-        if descriptor.starts_with("?A") {
-            let symbol = format!("??_R0{descriptor}@8");
-            let full = msvc_limited(&symbol).map_err(rejected)?;
-            return Ok(full
-                .strip_suffix(TYPE_DESCRIPTOR_SUFFIX)
-                .map(str::to_string)
-                .unwrap_or(full));
-        }
-        let symbol = format!("?{DESCRIPTOR_VARIABLE}@@3{descriptor}A");
-        let full = msvc_limited(&symbol).map_err(rejected)?;
-        return Ok(strip_descriptor_variable(&full));
-    }
-    msvc_limited(name).map_err(rejected)
+            max: MAX_DEMANGLED_LEN,
+        },
+        other => DemangleError::Rejected {
+            flavor: Flavor::Msvc,
+            input: name.to_string(),
+            reason: other.to_string(),
+        },
+    })
 }
 
-/// The crate's cap, set to rdex's ceiling. [`msvc_demangler::MAX_OUTPUT`] is
-/// the same number; this call is what makes rdex the one that sets it.
-fn msvc_limited(name: &str) -> Result<String, msvc_demangler::Error> {
-    msvc_demangler::demangle_with_output_limit(name, MSVC_FLAGS, MAX_DEMANGLED_LEN)
+/// The crate's default limits with the output cap set to rdex's ceiling. The
+/// default is the same number; this is what makes rdex the one that sets it.
+fn msvc_limits() -> undname::Limits {
+    let mut limits = undname::Limits::DEFAULT;
+    limits.max_output = MAX_DEMANGLED_LEN;
+    limits
 }
 
-const _: () = assert!(msvc_demangler::MAX_OUTPUT == MAX_DEMANGLED_LEN);
-
-/// The variable name a non-class descriptor is rendered through (see
-/// [`msvc`]); improbable in a real type, and stripped by
-/// [`strip_descriptor_variable`] wherever the renderer put it.
-const DESCRIPTOR_VARIABLE: &str = "rdex_rtti_type";
-
-/// `int rdex_rtti_type` → `int`; `int (* rdex_rtti_type)[0]` →
-/// `int (*)[0]`; `void (__cdecl* rdex_rtti_type)(void)` →
-/// `void (__cdecl*)(void)`: the variable's name removed with the one blank
-/// that precedes it.
-fn strip_descriptor_variable(rendered: &str) -> String {
-    let Some(at) = rendered.find(DESCRIPTOR_VARIABLE) else {
-        return rendered.to_string();
-    };
-    let before = rendered[..at].trim_end();
-    let after = &rendered[at + DESCRIPTOR_VARIABLE.len()..];
-    format!("{before}{after}")
-}
-
-/// What `msvc-demangler` appends to the type a `??_R0…@8` symbol describes.
-const TYPE_DESCRIPTOR_SUFFIX: &str = "::`RTTI Type Descriptor'";
-
-/// The rendering [`msvc`] asks for: see its doc for why not `WITH_PTR64`.
-const MSVC_FLAGS: msvc_demangler::DemangleFlags = msvc_demangler::DemangleFlags::COMPLETE;
+const _: () = assert!(undname::Limits::DEFAULT.max_output == MAX_DEMANGLED_LEN);
 
 /// Demangle an Itanium-ABI name (`_Z…`) through `cpp_demangle`, with its
 /// default options (parameters and return types shown; `typeinfo name for
@@ -592,91 +532,6 @@ fn any_here(name: &str) -> Result<Demangled, DemangleError> {
         input: name.to_string(),
     })
 }
-/// Whether a type-descriptor encoding carries a pointer modifier that
-/// `msvc-demangler` 0.11.0 renders as **a different type**, with the
-/// modifier and the reason — `None` when it does not.
-///
-/// MSVC encodes a pointer as `P`/`Q`/`R`/`S`, then zero or more modifiers
-/// from `E` (`__ptr64`), `F` (`__unaligned`) and `I` (`__restrict`), then
-/// the cv code `A`..`D`, then the pointee. Measured on this host
-/// (msvc-demangler 0.11.0, against `UnDecorateSymbolNameW`):
-///
-/// | encoding | crate | dbghelp |
-/// |---|---|---|
-/// | `.PEAU_ITEMIDLIST@@` | `struct _ITEMIDLIST *` | the same |
-/// | `.PEFAU_ITEMIDLIST@@` | `struct _ITEMIDLIST & const *` | `struct _ITEMIDLIST __unaligned *` |
-/// | `.PEIAU_ITEMIDLIST@@` | `unsigned int *` | `struct _ITEMIDLIST * __restrict` |
-///
-/// The first is right; the second is a reference where there is none (a
-/// rendering `& const` that is not a C++ type at all); the third consumed
-/// the `I` as the *type* code for `unsigned int` and dropped the pointee.
-/// `mfc140u.dll` publishes eight such names, one of them a class name a
-/// consumer would read (review §4, M2).
-///
-/// This is four characters of lexing, not a grammar: the window is
-/// `[PQRS][EFI]+[ABCD]` and it is only consulted for a `.`-prefixed
-/// descriptor encoding, which is the only shape [`msvc`] renders through
-/// the crate's type path. An encoding whose *identifier* bytes happen to
-/// spell the window at a position a type could start is refused with them —
-/// and because `@` separates scopes as well as template arguments, that
-/// includes an enclosing scope of this shape: `.?AVFoo@PFAB@@`
-/// (`class PFAB::Foo`) is refused (re-review R3(b)). Losing a name is the
-/// safe direction; publishing a wrong type is not. The names this costs on
-/// the shipped sample are counted by
-/// `rdex/tests/demangle_host_oracle.rs::msvc_type_descriptors_agree_with_undecoratesymbolname`.
-fn unrenderable_pointer_modifier(descriptor: &str) -> Option<&'static str> {
-    let bytes = descriptor.as_bytes();
-    for (index, window) in bytes.iter().enumerate() {
-        if !matches!(window, b'P' | b'Q' | b'R' | b'S') {
-            continue;
-        }
-        // The window is consulted only at the start of the encoding
-        // (`.PEFAU…`) and right after an `@`, which is where a template
-        // argument begins (`?$CList@PEFAU…`). Without this it fires in the
-        // *middle* of an identifier — measured on `mfc140u.dll`:
-        // `.?AVDISIA64@@` (`S`,`I`,`A`) and `.?AV_AFX_RICHEDIT_STATE@@`
-        // (`R`,`I`,`C`) are ordinary class names a bare window would refuse.
-        //
-        // It is not a claim that only a type follows an `@`: `@` is also the
-        // scope separator, so an enclosing-scope identifier of this shape is
-        // refused with the types — `.?AVFoo@PFAB@@`, i.e. `class PFAB::Foo`,
-        // is refused (re-review R3(b), which measured it; the boundary is
-        // pinned by `a_scope_identifier_shaped_like_a_pointer_modifier_is_the_cost_of_the_rule`
-        // below). That costs 0 of the 2,165 descriptors the shipped sample
-        // carries, and losing a name loudly is the safe direction where
-        // publishing a wrong type is not.
-        if index != 0 && bytes.get(index - 1) != Some(&b'@') {
-            continue;
-        }
-        let mut at = index + 1;
-        let mut unaligned = false;
-        let mut restrict = false;
-        while let Some(modifier) = bytes.get(at) {
-            match modifier {
-                b'E' => {}
-                b'F' => unaligned = true,
-                b'I' => restrict = true,
-                _ => break,
-            }
-            at += 1;
-        }
-        if at == index + 1 || !matches!(bytes.get(at), Some(b'A'..=b'D')) {
-            continue;
-        }
-        if unaligned {
-            return Some(
-                "msvc-demangler 0.11.0 renders the `F` (__unaligned) pointer modifier as `& const`, which is a different type; the name is refused rather than published wrong",
-            );
-        }
-        if restrict {
-            return Some(
-                "msvc-demangler 0.11.0 consumes the `I` (__restrict) pointer modifier as the type code for `unsigned int` and drops the pointee; the name is refused rather than published wrong",
-            );
-        }
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -689,10 +544,11 @@ mod tests {
         // Non-class descriptors (wave 6 task 6): thrown and caught types.
         assert_eq!(msvc(".H").unwrap(), "int");
         assert_eq!(msvc(".PEAVFoo@ns@@").unwrap(), "class ns::Foo *");
-        assert_eq!(msvc(".$$BY0A@H").unwrap(), "int[0]");
+        // A zero bound prints as `[]` in LLVM's spelling (dbghelp: `[0]`).
+        assert_eq!(msvc(".$$BY0A@H").unwrap(), "int[]");
         assert_eq!(
             msvc("??_R0?AVFoo@ns@@@8").unwrap(),
-            "class ns::Foo::`RTTI Type Descriptor'"
+            "class ns::Foo `RTTI Type Descriptor'"
         );
         assert_eq!(
             itanium("_ZTSN2ns3FooE").unwrap(),
@@ -783,45 +639,6 @@ mod tests {
         );
     }
 
-    /// The `F`/`I` pointer modifiers are refused rather than published as a
-    /// different type (review M2) — and the rule that decides *where* a
-    /// modifier can start is four characters of lexing, so its boundary is
-    /// stated here by example rather than by the paragraph above it
-    /// (re-review R3(b)). `@` separates scopes as well as template
-    /// arguments, so an enclosing scope spelled like a modifier is refused
-    /// with the real ones; an identifier that merely *contains* the shape
-    /// is not.
-    #[test]
-    fn a_scope_identifier_shaped_like_a_pointer_modifier_is_the_cost_of_the_rule() {
-        // The types the rule is for: the crate renders these wrong.
-        for (descriptor, modifier) in [
-            (".?AV?$CList@PEFAU_ITEMIDLIST@@PEFAU1@@@", "__unaligned"),
-            (".PEFAU_ITEMIDLIST@@", "__unaligned"),
-            (".PEIAU_ITEMIDLIST@@", "__restrict"),
-        ] {
-            let error = msvc(descriptor).unwrap_err();
-            assert!(
-                error.to_string().contains(modifier),
-                "`{descriptor}` must be refused naming the modifier: {error}"
-            );
-        }
-        // The cost, measured and stated: a scope of that shape.
-        let error = msvc(".?AVFoo@PFAB@@").unwrap_err();
-        assert!(
-            error.to_string().contains("__unaligned"),
-            "class PFAB::Foo is refused by the position rule: {error}"
-        );
-        // And what the position rule buys: the same bytes inside an
-        // identifier are an ordinary class name, both of these from
-        // `mfc140u.dll`.
-        assert_eq!(msvc(".?AVPFAB@@").unwrap(), "class PFAB");
-        assert_eq!(msvc(".?AVDISIA64@@").unwrap(), "class DISIA64");
-        assert_eq!(
-            msvc(".?AV_AFX_RICHEDIT_STATE@@").unwrap(),
-            "class _AFX_RICHEDIT_STATE"
-        );
-    }
-
     /// A pointer chain that fills [`MAX_MSVC_MANGLED_LENGTH`], demangled on
     /// this thread. `msvc` and `any` normally run on the helper stack; this
     /// calls the functions those two wrap, so the depth counter is the only
@@ -845,7 +662,7 @@ mod tests {
             };
             assert_eq!(flavor, Flavor::Msvc);
             assert!(
-                reason.contains("MAX_DEPTH"),
+                reason.contains("depth limit"),
                 "{which} refusal does not name the depth limit: {reason}"
             );
         }
@@ -861,12 +678,12 @@ mod tests {
         let DemangleError::Rejected { reason, .. } = error else {
             panic!("descriptor path was not a rejection: {error}");
         };
-        assert!(reason.contains("MAX_DEPTH"), "descriptor path: {reason}");
+        assert!(reason.contains("depth limit"), "descriptor path: {reason}");
     }
 
     /// Deepest type descriptor in the demangle oracle's shipped DLLs.
-    /// `max_depth` refuses past [`msvc_demangler::MAX_DEPTH`], so a name
-    /// that deep is counted in `refused` rather than walked.
+    /// The crate reports the depth each name reached (`Usage::depth`); a
+    /// name past `Limits::max_depth` is counted in `refused`.
     #[test]
     fn shipped_type_descriptors_nest_within_the_depth_limit() {
         const MODULES: &[&str] = &[
@@ -913,22 +730,23 @@ mod tests {
                 let Ok(descriptor) = std::str::from_utf8(candidate) else {
                     continue;
                 };
-                // Same spelling `msvc` parses: the dot is not part of the symbol.
-                let body = &descriptor[1..];
-                let symbol = if body.starts_with("?A") {
-                    format!("??_R0{body}@8")
-                } else {
-                    format!("?rdex_rtti_type@@3{body}A")
-                };
-                match msvc_demangler::max_depth(&symbol) {
-                    Ok(depth) => {
+                let mut out = String::new();
+                let (result, usage) = undname::demangle_into_measured(
+                    descriptor,
+                    undname::Flags::NO_DECORATIVE_RTTI_TYPE_DESCRIPTOR,
+                    &msvc_limits(),
+                    &mut out,
+                );
+                match result {
+                    Ok(()) => {
+                        let depth = usage.depth;
                         measured += 1;
                         if depth > deepest {
                             deepest = depth;
                             deepest_at = descriptor.to_string();
                         }
                     }
-                    Err(error) if error.is_depth_exceeded() => refused += 1,
+                    Err(undname::Error::DepthLimit { .. }) => refused += 1,
                     Err(_) => {}
                 }
             }
@@ -940,8 +758,11 @@ mod tests {
         eprintln!(
             "shipped descriptors present={present} measured={measured} deepest={deepest} refused={refused} at={deepest_at}"
         );
-        assert_eq!(refused, 0, "a shipped descriptor nests past MAX_DEPTH");
+        assert_eq!(
+            refused, 0,
+            "a shipped descriptor nests past the depth limit"
+        );
         assert!(measured > 100, "measured {measured} descriptors");
-        assert!((1..=msvc_demangler::MAX_DEPTH).contains(&deepest));
+        assert!((1..=undname::Limits::DEFAULT.max_depth).contains(&deepest));
     }
 }

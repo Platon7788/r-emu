@@ -4,9 +4,9 @@
 //!
 //! A stack overflow is not a panic: the process dies (`0xC00000FD` on
 //! Windows, `SIGSEGV` on the guard page elsewhere) and `catch_unwind`
-//! cannot catch it. `msvc-demangler` 0.11.0 recurses once per pointer
-//! letter and has no depth counter at all — a 774-byte pointer chain killed
-//! a release build (G6-1) — and `cpp_demangle`'s own counter (parse 96,
+//! cannot catch it. `msvc-demangler` 0.11.0 (rdex's MSVC demangler until task
+//! DEMANGLE-UNDNAME) recursed once per pointer letter with no depth counter
+//! — a 774-byte pointer chain killed a release build (G6-1) — and `cpp_demangle`'s own counter (parse 96,
 //! print 128) assumes release frame sizes: a 69-byte pointer chain killed a
 //! debug build (G6-2). Neither can be fixed from outside by a constant,
 //! because the only number rdex controls is the input's length, and what

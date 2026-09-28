@@ -1,4 +1,6 @@
-//! Every vendored crate is its upstream release plus its `rdex.patch`.
+//! Every vendored crate is its upstream release plus its `rdex.patch`; the
+//! one hard fork, `vendor/undname`, keeps its provenance and its standing
+//! equivalence test instead; and `msvc-demangler` stays out.
 
 #![cfg(test)]
 
@@ -13,10 +15,7 @@ use std::path::{Path, PathBuf};
 /// Both are dev-dependencies of their vendored crate under their own
 /// names (`tests/upstream_equivalence.rs`), so a workspace build has
 /// fetched them into the registry.
-const VENDORED: &[(&str, &str)] = &[
-    ("vendor/cpp_demangle", "cpp_demangle-0.5.1"),
-    ("vendor/msvc-demangler", "msvc-demangler-0.11.0"),
-];
+const VENDORED: &[(&str, &str)] = &[("vendor/cpp_demangle", "cpp_demangle-0.5.1")];
 
 /// Upstream files kept whole under another name: `(vendored, upstream)`.
 const VENDOR_UPSTREAM_COPIES: &[(&str, &str)] = &[
@@ -347,4 +346,125 @@ fn each_run_of_changed_lines_carries_its_own_marker() {
     let marked = "--- a/f.rs\n+++ b/f.rs\n@@ -1,4 +1,5 @@\n a\n-b\n+B // rdex\n c\n-d\n+// rdex: d removed\n";
     let hunks = parse_unified_diff(marked).expect("parses");
     assert_eq!(unmarked_runs(&hunks["f.rs"][0]), Vec::<usize>::new());
+}
+
+// --- The hard fork, and the crate it replaced (task DEMANGLE-UNDNAME,
+// phase B) ----------------------------------------------------------------
+
+/// `vendor/undname` is a hard fork, not a release plus a patch: nothing holds
+/// its source to the release. What holds is what it says about itself — the
+/// renamed package, the release's own licence, readme and manifest kept
+/// whole, the provenance its README records, and the standing equivalence
+/// test against the pristine release (a dev-dependency under the release's
+/// own name, so `cargo deny` sees it).
+#[test]
+fn the_hard_fork_keeps_its_provenance_and_its_equivalence_test() {
+    let root = workspace_root();
+    let fork = root.join("vendor").join("undname");
+    let Some(release) = registry_source("undname-2.1.2") else {
+        panic!(
+            "undname-2.1.2 is not in the cargo registry: it is vendor/undname's dev-dependency, so `cargo fetch` (or any workspace build) puts it there"
+        );
+    };
+    let read = |p: PathBuf| std::fs::read(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+    let mut problems = Vec::new();
+    for (ours, theirs) in [
+        ("LICENSE", "LICENSE"),
+        ("README.upstream.md", "README.md"),
+        ("Cargo.toml.upstream", "Cargo.toml.orig"),
+    ] {
+        // Modulo line endings: the release ships some files with CRLF, and
+        // `.gitattributes` keeps every text file in this repository LF.
+        let lf = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
+        if lf(read(fork.join(ours))) != lf(read(release.join(theirs))) {
+            problems.push(format!(
+                "vendor/undname/{ours} is not undname 2.1.2's {theirs} (line endings aside)"
+            ));
+        }
+    }
+    let manifest = String::from_utf8(read(fork.join("Cargo.toml"))).expect("UTF-8 manifest");
+    for want in [
+        "name = \"rdex-undname\"",
+        "name = \"undname\"",
+        "license = \"Apache-2.0 WITH LLVM-exception\"",
+        "undname_upstream = { package = \"undname\", version = \"=2.1.2\" }",
+    ] {
+        if !manifest.contains(want) {
+            problems.push(format!("vendor/undname/Cargo.toml lacks `{want}`"));
+        }
+    }
+    let readme = String::from_utf8(read(fork.join("README.md"))).expect("UTF-8 README");
+    for want in [
+        "71be2724c70a6eb7dd71ab1b02e9a1e8cdde8bb3",
+        "4985f25ffcc4735c36967fcdbd5d46e009b25827",
+        "llvmorg-23.1.2",
+    ] {
+        if !readme.contains(want) {
+            problems.push(format!(
+                "vendor/undname/README.md does not record `{want}` (its provenance and LLVM sync)"
+            ));
+        }
+    }
+    if !fork.join("tests").join("upstream_equivalence.rs").is_file() {
+        problems.push("vendor/undname/tests/upstream_equivalence.rs, the standing equivalence test, is missing".into());
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// The names `msvc-demangler` was published and vendored under.
+const REMOVED_DEMANGLER: &[&str] = &["msvc-demangler", "rdex-msvc-demangler"];
+
+/// The lock files the removed crate would reappear in: the workspace's and
+/// the fuzz crate's.
+const LOCKS: &[&str] = &["Cargo.lock", "rdex/fuzz/Cargo.lock"];
+
+/// Whether `lock` (a `Cargo.lock`'s text) resolves a package named `name`.
+fn lock_has_package(lock: &str, name: &str) -> bool {
+    lock.lines()
+        .any(|l| l.trim() == format!("name = \"{name}\""))
+}
+
+/// `msvc-demangler` left completely (owner's ruling, task DEMANGLE-UNDNAME):
+/// no lock file resolves it under either name, its vendored directory is
+/// gone, and `deny.toml` bans both names so `cargo deny` refuses it by name
+/// too. A later `cargo add msvc-demangler` turns this red, naming the crate.
+#[test]
+fn msvc_demangler_stays_out() {
+    let root = workspace_root();
+    let mut problems = Vec::new();
+    for lock in LOCKS {
+        let text = std::fs::read_to_string(root.join(lock)).unwrap_or_default();
+        for name in REMOVED_DEMANGLER {
+            if lock_has_package(&text, name) {
+                problems.push(format!(
+                    "{lock} resolves `{name}`, which task DEMANGLE-UNDNAME removed: rdex's MSVC demangler is vendor/undname (docs/demangle-eval-2026-09.md)"
+                ));
+            }
+        }
+    }
+    if root.join("vendor").join("msvc-demangler").exists() {
+        problems.push("vendor/msvc-demangler exists again".into());
+    }
+    let deny = std::fs::read_to_string(root.join("deny.toml")).expect("deny.toml");
+    let bans = deny
+        .split_once("[bans]")
+        .map(|(_, rest)| rest.split("\n[").next().unwrap_or(""))
+        .unwrap_or("");
+    for name in REMOVED_DEMANGLER {
+        if !bans.contains(&format!("name = \"{name}\"")) {
+            problems.push(format!("deny.toml's [bans] does not deny `{name}`"));
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn a_lock_that_resolves_the_removed_crate_is_seen() {
+    let lock = "[[package]]\nname = \"msvc-demangler\"\nversion = \"0.11.0\"\n";
+    assert!(lock_has_package(lock, "msvc-demangler"));
+    assert!(!lock_has_package(lock, "rdex-msvc-demangler"));
+    assert!(!lock_has_package(
+        "name = \"msvc-demangler-extra\"\n",
+        "msvc-demangler"
+    ));
 }

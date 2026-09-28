@@ -1677,10 +1677,10 @@ mod tests {
                 "remu64-protocol",
                 "remu64-tui",
                 "vendor/cpp_demangle",
-                "vendor/msvc-demangler",
+                "vendor/undname",
                 "xtask",
             ]),
-            "the workspace members changed. {RECORD_PATH} accounts for {ACCOUNTED_TREE} only, because a sweep passes --test-workspace=false and scores every mutant with remu64's suite. vendor/msvc-demangler and vendor/cpp_demangle are not in that sweep: their own tests, rdex's demangle oracle and the demangle fuzz target measure them. Decide what measures the next member before updating this list"
+            "the workspace members changed. {RECORD_PATH} accounts for {ACCOUNTED_TREE} only, because a sweep passes --test-workspace=false and scores every mutant with remu64's suite. vendor/undname and vendor/cpp_demangle are not in that sweep: their own tests, rdex's demangle oracle and the demangle fuzz target measure them (vendor/undname also has its own sweep, recorded in vendor/undname/mutants.recorded). Decide what measures the next member before updating this list"
         );
     }
 

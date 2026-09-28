@@ -370,7 +370,7 @@ fn nested(
 }
 
 /// The worst MSVC shape measured, a `P` pointer chain (one recursion a
-/// byte, through `msvc-demangler`'s two largest frames), as a symbol, as a
+/// byte, through the MSVC demangler's two largest frames), as a symbol, as a
 /// non-class descriptor and inside a class descriptor's template argument
 /// — each exactly [`MAX_MSVC_MANGLED_LENGTH`] bytes.
 fn msvc_worst() -> [String; 3] {
@@ -607,15 +607,19 @@ fn largest_accepted(
 /// with a fine tunable that moves the rendering one byte at a time.
 #[test]
 fn the_rendering_cap_is_exact_on_a_name_per_flavour() {
-    // MSVC: `void f(L<int×500>, <30 back-references to it>, class z…)` — the
-    // trailing class's identifier is the one-byte tunable; the whole name
-    // stays under MAX_MSVC_MANGLED_LENGTH (input ≈ 3,784).
+    // MSVC: `void f(L<class a×2000>, <31 back-references to it>, class z…)`
+    // — the trailing class's identifier is the one-byte tunable; the whole
+    // name stays under MAX_MSVC_MANGLED_LENGTH (input ≈ 3,030 at the cap).
+    // Long identifiers rather than many template arguments: `rdex-undname`
+    // counts a step per node its output walk visits (`WorkLimit`), and the
+    // `L<int×500>` shape used with msvc-demangler is refused by that budget
+    // before its rendering reaches the cap (task DEMANGLE-UNDNAME).
     let msvc = |ident: usize| {
         format!(
-            "?f@@YAXV?$L@{}@@{}V{}@@@Z",
-            "H".repeat(500),
-            "0".repeat(30),
-            "z".repeat(ident)
+            "?f@@YAXV?$L@V{}@@@@{}V{}@@@Z",
+            "a".repeat(2_000),
+            "0".repeat(31),
+            "z".repeat(ident + 1)
         )
     };
     let at = largest_accepted(8_000, msvc, rdex::demangle::msvc);

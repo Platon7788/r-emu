@@ -59,13 +59,20 @@ object = { version = "0.40", default-features = false, features = [
 # names. Every version here is the latest stable on crates.io the day it was
 # added (the owner's dependency rule; checked with `cargo search`, not guessed).
 # `rustc-demangle` 0.1.28 *is* rustc's demangler; `cpp_demangle` 0.5.1 is tested
-# against libiberty's suite; `msvc-demangler` 0.11.0 is what `symbolic` ships.
+# against libiberty's suite. MSVC names go through `rdex-undname` (below).
 rustc-demangle = "0.1.28"
 # `cpp_demangle` is vendored since task FUZZ (2026-09-27) with a parse step
 # budget: upstream bounds only the depth, and 67 bytes of nested template
 # arguments took seconds and 12 MB (vendor/cpp_demangle/README.md).
 cpp_demangle = { package = "rdex-cpp-demangle", version = "0.5.1", path = "../vendor/cpp_demangle", default-features = false, features = ["std"] }
-msvc-demangler = { package = "rdex-msvc-demangler", version = "0.11.0", path = "../vendor/msvc-demangler" }
+# MSVC names: `rdex-undname`, rdex's hard fork of `undname` 2.1.2 (a Rust port of
+# LLVM's MicrosoftDemangle), synced to LLVM llvmorg-23.1.2 (task
+# DEMANGLE-UNDNAME, 2026-09-28). It replaced the vendored `msvc-demangler`
+# 0.11.0: over 1,221,711 real names it has the same meaning as dbghelp on
+# 99.958% where msvc-demangler had 79.96% (docs/demangle-eval-2026-09.md), and
+# its depth, output, stack, arena, work and node bounds are inside the crate
+# (vendor/undname/README.md). The library keeps the name `undname`.
+undname = { package = "rdex-undname", version = "0.1.0", path = "../vendor/undname" }
 # SIMD pattern scans over sections (D4): `MZ`, `PE` followed by two NULs, `.?AV`, GUIDs. Already
 # in the lock through `object`; naming it here is what lets `rdex` call it.
 memchr = "2.8.3"
