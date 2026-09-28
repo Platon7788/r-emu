@@ -850,8 +850,8 @@ pub(crate) struct MarkerOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gate::gate_pass_line;
     use crate::gate::steps::GATE;
-    use crate::gate_pass_line;
     use crate::test_support::step;
     use crate::util::{cargo_bin, workspace_root};
     use std::path::PathBuf;
