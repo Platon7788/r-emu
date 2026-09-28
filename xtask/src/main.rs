@@ -35,6 +35,7 @@
 mod gate;
 mod util;
 
+use crate::gate::test_summary::parse_cargo_test_summary;
 use crate::gate::tree::{FNV_OFFSET, Tree, collect_inputs, fnv1a, tree_digest, workspace_relative};
 use crate::util::{
     cargo_bin, exit_code_byte, fail_with, os_refused_to_start_it, run_command_tee, workspace_root,
@@ -3338,7 +3339,7 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
 }
 
 /// [`sha256`] as lowercase hex, `sha256sum`'s spelling.
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     sha256(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -5055,59 +5056,6 @@ fn run_coverage(forwarded: &[String]) -> ExitCode {
     ExitCode::from(exit_code_byte(status.code().unwrap_or(1)))
 }
 
-/// One cargo test binary's printed totals, summed across a `--workspace` run.
-///
-/// Cargo prints `test result: ok. N passed; F failed; I ignored; ...` once per
-/// test target. The gate used to inherit stdio and throw that line away, so a
-/// green step could not say how many comparisons actually ran. Adding it up is
-/// a summary, not a new oracle: leftover `ignored` after `REQUIRE_*` is
-/// `#[ignore]` / cfg, not a host-capability skip.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-struct CargoTestSummary {
-    binaries: usize,
-    passed: usize,
-    failed: usize,
-    ignored: usize,
-}
-
-impl CargoTestSummary {
-    fn render(self) -> String {
-        format!(
-            "test-summary: {} binaries, {} passed, {} failed, {} ignored",
-            self.binaries, self.passed, self.failed, self.ignored
-        )
-    }
-}
-
-fn count_before_word(fragment: &str, word: &str) -> Option<usize> {
-    let tokens: Vec<&str> = fragment.split_whitespace().collect();
-    for i in 0..tokens.len() {
-        let token = tokens[i].trim_matches(|c: char| !c.is_ascii_alphanumeric());
-        if token == word && i > 0 {
-            let n = tokens[i - 1].trim_matches(|c: char| !c.is_ascii_digit());
-            if let Ok(v) = n.parse::<usize>() {
-                return Some(v);
-            }
-        }
-    }
-    None
-}
-
-fn parse_cargo_test_summary(text: &str) -> CargoTestSummary {
-    let mut summary = CargoTestSummary::default();
-    for line in text.lines() {
-        let line = line.trim();
-        let Some(rest) = line.strip_prefix("test result:") else {
-            continue;
-        };
-        summary.binaries += 1;
-        summary.passed += count_before_word(rest, "passed").unwrap_or(0);
-        summary.failed += count_before_word(rest, "failed").unwrap_or(0);
-        summary.ignored += count_before_word(rest, "ignored").unwrap_or(0);
-    }
-    summary
-}
-
 fn run_gate() -> ExitCode {
     let started = Instant::now();
     let total = GATE.len() + 1;
@@ -6576,42 +6524,6 @@ mod tests {
         assert!(e.contains("line 4"), "{e}");
         let e = facts_record_extends(published, "", "main").expect_err("a deleted record is red");
         assert!(e.contains("line 1"), "{e}");
-    }
-
-    #[test]
-    fn cargo_test_summary_adds_up_across_binaries() {
-        let log = concat!(
-            "test result: ok. 12 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out\n",
-            "test result: ok. 40 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
-        );
-        let s = parse_cargo_test_summary(log);
-        assert_eq!(s.binaries, 2, "{s:?}");
-        assert_eq!(s.passed, 52, "{s:?}");
-        assert_eq!(s.failed, 0, "{s:?}");
-        assert_eq!(s.ignored, 3, "{s:?}");
-        assert_eq!(
-            s.render(),
-            "test-summary: 2 binaries, 52 passed, 0 failed, 3 ignored"
-        );
-    }
-
-    #[test]
-    fn cargo_test_summary_is_empty_when_cargo_printed_no_result_lines() {
-        let s = parse_cargo_test_summary("clippy check finished\n");
-        assert_eq!(s, CargoTestSummary::default());
-    }
-
-    #[test]
-    fn the_gate_test_step_is_the_one_that_gets_a_summary() {
-        assert!(
-            GATE.iter().any(|step| step.name == "test"),
-            "the tee/summary path keys off step.name == \"test\""
-        );
-        assert_eq!(
-            GATE.iter().filter(|step| step.name == "test").count(),
-            1,
-            "exactly one test step, or the summary would double-count"
-        );
     }
 
     /// The case the whole pre-flight exists for: an x86-64 Windows box that
