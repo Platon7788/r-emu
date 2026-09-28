@@ -367,8 +367,7 @@ mod tests {
     fn only_a_green_gate_with_an_unchanged_tree_moves_the_marker() {
         let source = production_sources();
         let call = "advance_facts_marker(&workspace, head_at_start.as_deref())";
-        let non_test = source.as_str();
-        assert_eq!(non_test.matches(call).count(), 1, "one call site");
+        assert_eq!(source.matches(call).count(), 1, "one call site");
         let gate = source
             .split_once("fn run_gate() -> ExitCode {")
             .expect("run_gate exists")

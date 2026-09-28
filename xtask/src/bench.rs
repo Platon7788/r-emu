@@ -1336,10 +1336,9 @@ mod tests {
     /// comparison between the two would mean nothing.
     #[test]
     fn the_confirmation_run_is_the_same_measurement() {
-        let source = production_sources();
         // The command itself, not this test's own mention of the call:
         // `production_sources` leaves every test module out.
-        let code = source.as_str();
+        let code = production_sources();
         let calls = code
             .matches("take_one_measurement(&cargo, &cargo_args)")
             .count();
