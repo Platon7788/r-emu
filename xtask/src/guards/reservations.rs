@@ -814,6 +814,37 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
         1,
         "SectionBytes::get assembling a range across a segment's edge: every bytes_at caller asks for a structure, an instruction window or a table under its ceiling (QI_WINDOW_BYTES, MAX_FUNCTION_DECODE_BYTES, MAX_JUMP_TABLE_ENTRIES)",
     ),
+    // --- task FUZZ-F1 fix round 1: the read API, the shared file copy ---
+    (
+        "byte_source.rs",
+        "n as usize",
+        1,
+        "ModuleBytes::chunk_at copying what no region lends: at most one COPY_PAGE (4 KiB), clipped to the held stretch and the caller's max",
+    ),
+    (
+        "pe_image.rs",
+        "end",
+        1,
+        "LoadSource::share for a file: the file's own bytes up to the last one a section copies, clipped to the file's length — bytes present, copied once however many sections map them",
+    ),
+    (
+        "rtti/scan.rs",
+        "table_entries.len()",
+        1,
+        "the section views, one per section header already read from the memory (at most 65,535, a u16)",
+    ),
+    (
+        "sparse_image.rs",
+        "old.len() + gaps.len() + 2 * owned.len()",
+        1,
+        "SparseImage::cover's rebuilt run list: the runs already held, the gaps and the shared parts already found (a shared run split in at most three per part)",
+    ),
+    (
+        "sparse_image.rs",
+        "old.len()",
+        1,
+        "SparseImage::forget_zero_pages's rebuilt run list: the runs already held",
+    ),
 ];
 
 /// **No reader in `rdex/src/` reserves memory from a count the file

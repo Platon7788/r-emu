@@ -507,7 +507,8 @@ mod stretch_at {
             .collect();
         let want: Vec<Stretch> = probes.iter().map(|&at| inner.stretch_at(at)).collect();
         assert!(!want.contains(&Stretch::Unknown));
-        let forwards: [(&str, Box<dyn Fn(u64) -> Stretch>); 5] = [
+        type Answer = Box<dyn Fn(u64) -> Stretch>;
+        let forwards: [(&str, Answer); 5] = [
             ("Box<dyn MemoryTrait>", {
                 let m: Box<dyn MemoryTrait> = Box::new(owned());
                 Box::new(move |at| m.stretch_at(at))
