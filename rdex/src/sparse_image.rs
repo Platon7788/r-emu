@@ -193,6 +193,21 @@ impl SparseImage {
         }
     }
 
+    /// Whether `rva` is in a run of present bytes, and where that run — or
+    /// the zero fill `rva` lies in — ends: `(true, end of the run)` or
+    /// `(false, start of the next run or the end of the address space)`.
+    /// `None` at or past the end.
+    pub fn stretch_at(&self, rva: usize) -> Option<(bool, usize)> {
+        if rva >= self.len {
+            return None;
+        }
+        let index = self.first_ending_after(rva);
+        Some(match self.extents.get(index) {
+            Some(e) if e.start() <= rva => (true, e.end()),
+            next => (false, next.map_or(self.len, Extent::start)),
+        })
+    }
+
     /// Copy the `into.len()` bytes at `rva` into `into` — zero where nothing
     /// is present. `false`, and `into` untouched, when the range runs past
     /// the end of the address space.

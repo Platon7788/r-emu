@@ -8,7 +8,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 
-use remu64::memory::MemoryTrait;
+use remu64::memory::{MemoryTrait, Stretch};
 
 use super::{
     Abi, Class, ClassHierarchy, PeRttiError, RecoverOptions, Slot, SlotKind, SymbolLookup,
@@ -41,6 +41,19 @@ const PAGE: u32 = 0x1000;
 /// 8 MiB is the most one reallocation copies between two asks of the
 /// checkpoint.
 const SEGMENT_RUN: usize = 8 << 20;
+
+/// A page range of a section the memory does not hold, joined to the range
+/// before it when the two touch (task FUZZ-F1 round 1: one entry per page
+/// was 9.3 MiB for a section header claiming a gigabyte of a dump that held
+/// two pages).
+fn note_missing(missing: &mut Vec<(String, u32, u32)>, section: &str, at: u32, len: u32) {
+    match missing.last_mut() {
+        Some((name, start, length)) if name == section && *start + *length == at => {
+            *length += len;
+        }
+        _ => missing.push((section.to_string(), at, len)),
+    }
+}
 
 /// The bytes the Rich header is looked for in: the image from its start to
 /// `e_lfanew`, at most [`MAX_RICH_HEADER_SCAN`](crate::limits::MAX_RICH_HEADER_SCAN)
@@ -563,10 +576,38 @@ impl<'a> Module<'a> {
                         bury_sections(checkpoint, sections);
                         return Err(PeRttiError::Cancelled);
                     }
+                    // What the memory knows without a read (task FUZZ-F1
+                    // round 1): whole pages it does not map are one missing
+                    // range, and whole pages it maps as zeros are zero fill
+                    // — each stepped over in one move, so the walk's work
+                    // follows the pages the memory holds, not the extent the
+                    // section header claims.
+                    let whole_pages_to = |stretch_end: u64| {
+                        let stop = stretch_end.saturating_sub(base).min(u64::from(end));
+                        let stop = u32::try_from(stop).unwrap_or(end);
+                        let stop = rva + (stop.saturating_sub(rva) / PAGE) * PAGE;
+                        (stop > at).then_some(stop)
+                    };
+                    match memory.stretch_at(base + u64::from(at)) {
+                        Stretch::Absent { end: gone } => {
+                            if let Some(stop) = whole_pages_to(gone) {
+                                note_missing(&mut missing, &name, at, stop - at);
+                                at = stop;
+                                continue;
+                            }
+                        }
+                        Stretch::Zero { end: zero } => {
+                            if let Some(stop) = whole_pages_to(zero) {
+                                at = stop;
+                                continue;
+                            }
+                        }
+                        _ => {}
+                    }
                     let len = PAGE.min(end - at);
                     let into = &mut page[..len as usize];
                     if memory.read(base + u64::from(at), into).is_err() {
-                        missing.push((name.clone(), at, len));
+                        note_missing(&mut missing, &name, at, len);
                     } else if into.iter().any(|&b| b != 0) {
                         let offset = (at - rva) as usize;
                         match segments.last_mut() {

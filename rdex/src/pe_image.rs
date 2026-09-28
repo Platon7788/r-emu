@@ -100,7 +100,7 @@ use object::LittleEndian as LE;
 use object::pe;
 use object::read::ReadRef;
 use object::read::pe::{ImageNtHeaders, ImageOptionalHeader};
-use remu64::memory::{MemoryRegionMut, MemoryRegionRef, MemoryTrait};
+use remu64::memory::{MemoryRegionMut, MemoryRegionRef, MemoryTrait, Stretch};
 use remu64::{AccessKind, EmulatorError, Permission};
 
 use crate::cancel::{self, Checkpoint, ReadOptions};
@@ -1166,9 +1166,48 @@ impl PeImage {
                     "the module mapped at {base:#x} runs past the end of the address space at offset {offset:#x}"
                 )
             })?;
-            let chunk = &mut buffer[..len];
             // Both fit in u32: `size` is at most MAX_IMAGE_SIZE.
             let rva = offset as u32;
+            // What the memory knows without a read (task FUZZ-F1 round 1):
+            // whole pages it does not map, or maps as zeros, are stepped
+            // over in one move, so this walk's work follows the pages the
+            // memory holds and not the SizeOfImage the header declares (a
+            // second of page reads for a header declaring 1 GiB). The
+            // parsed span is read, so that it stays one run.
+            let skip = |end: u64| {
+                let stop = (end.saturating_sub(base).min(size as u64) as usize) & !(page - 1);
+                (stop > offset).then_some(stop)
+            };
+            match memory.stretch_at(address) {
+                Stretch::Absent { end } => {
+                    if let Some(stop) = skip(end) {
+                        let len = (stop - offset) as u32;
+                        match absent.last_mut() {
+                            Some((start, length)) if *start + *length == rva => *length += len,
+                            _ => absent.push((rva, len)),
+                        }
+                        offset = stop;
+                        continue;
+                    }
+                }
+                Stretch::Zero { end } => {
+                    let outside = offset >= parsed_span.end;
+                    let before = parsed_span.start.max(offset);
+                    let stop = skip(end).map(|stop| {
+                        if outside {
+                            stop
+                        } else {
+                            stop.min(before & !(page - 1))
+                        }
+                    });
+                    if let Some(stop) = stop.filter(|&stop| stop > offset) {
+                        offset = stop;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            let chunk = &mut buffer[..len];
             if memory.read(address, chunk).is_err() {
                 match absent.last_mut() {
                     Some((start, length)) if *start + *length == rva => *length += len as u32,
@@ -2603,6 +2642,32 @@ impl MemoryTrait for ImageMemory<'_> {
 
     fn find_region_mut(&mut self, _addr: u64) -> Option<MemoryRegionMut<'_>> {
         None
+    }
+
+    /// Below the image and above it nothing is mapped; inside it, a run of
+    /// the image's present bytes is held and its zero fill reads as zero
+    /// (task FUZZ-F1 round 1).
+    fn stretch_at(&self, addr: u64) -> Stretch {
+        let base = self.image.base();
+        let top = base.saturating_add(self.image.size_of_image());
+        if addr < base {
+            return Stretch::Absent { end: base };
+        }
+        if addr >= top {
+            return Stretch::Absent { end: u64::MAX };
+        }
+        let Some((held, end)) = usize::try_from(addr - base)
+            .ok()
+            .and_then(|rva| self.image.image().stretch_at(rva))
+        else {
+            return Stretch::Unknown;
+        };
+        let end = base.saturating_add(end as u64);
+        if held {
+            Stretch::Held { end }
+        } else {
+            Stretch::Zero { end }
+        }
     }
 
     fn permissions(&self, addr: u64) -> remu64::Result<Permission> {

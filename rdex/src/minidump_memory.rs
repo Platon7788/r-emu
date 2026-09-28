@@ -825,6 +825,21 @@ impl<'a> MinidumpMemory<'a> {
 }
 
 impl<'a> MemoryTrait for MinidumpMemory<'a> {
+    /// A captured range is held to its end; between ranges nothing is
+    /// mapped, up to the next one (task FUZZ-F1 round 1). One binary search.
+    fn stretch_at(&self, addr: u64) -> remu64::memory::Stretch {
+        use remu64::memory::Stretch;
+        let index = self.starts.partition_point(|&start| start <= addr);
+        if let Some(region) = index.checked_sub(1).map(|i| &self.regions[i])
+            && region.contains(addr)
+        {
+            return Stretch::Held { end: region.end() };
+        }
+        Stretch::Absent {
+            end: self.starts.get(index).copied().unwrap_or(u64::MAX),
+        }
+    }
+
     /// This thread's last hit if it still holds `addr`, else one binary search
     /// over the region starts: O(log n), no allocation, and no write to
     /// anything another thread reads (see `regions` and [`THREAD_HINT`]).
@@ -941,6 +956,9 @@ impl<'a> MemoryTrait for MinidumpMemory<'a> {
 impl<'a> MemoryTrait for &MinidumpMemory<'a> {
     fn find_region(&self, addr: u64) -> Option<MemoryRegionRef<'_>> {
         <MinidumpMemory>::find_region(self, addr)
+    }
+    fn stretch_at(&self, addr: u64) -> remu64::memory::Stretch {
+        <MinidumpMemory>::stretch_at(self, addr)
     }
     fn find_region_mut(&mut self, _addr: u64) -> Option<MemoryRegionMut<'_>> {
         None

@@ -726,6 +726,16 @@ impl MemoryTrait for DumpWithDiskImages<'_> {
         self.dump.find_region(addr).or_else(|| self.fallback(addr))
     }
 
+    /// The dump's captured ranges are held; what the dump does not hold may
+    /// be served from a disk image, which this does not describe (task
+    /// FUZZ-F1 round 1): unknown there, so a reader reads it.
+    fn stretch_at(&self, addr: u64) -> remu64::memory::Stretch {
+        match self.dump.stretch_at(addr) {
+            held @ remu64::memory::Stretch::Held { .. } => held,
+            _ => remu64::memory::Stretch::Unknown,
+        }
+    }
+
     fn find_region_mut(&mut self, _addr: u64) -> Option<MemoryRegionMut<'_>> {
         None
     }
