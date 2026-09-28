@@ -192,12 +192,23 @@ pub enum LoadNote {
     /// `PE1015`: the block for `page_rva` runs on into the image's zero
     /// fill, and `count` of its entries lie there: `(ABSOLUTE, 0)`, the
     /// loader's no-op, counted and not listed in the block (task FUZZ-F1
-    /// round 1: 64 MiB of them held 134 MB).
+    /// round 1: 64 MiB of them held 134 MB). They lie between
+    /// `first_offset` and `last_offset`, not always at the block's end (fix
+    /// round 1, M3): a block can run through zero fill into held bytes
+    /// again, and then held entries are listed after them, so the block's
+    /// `entries[i]` is not the entry at block offset `8 + 2i`. `count` less
+    /// than `(last_offset - first_offset) / 2 + 1` says some entries
+    /// between the two were held and listed.
     RelocationEntriesInZeroFill {
         /// The block's `VirtualAddress`.
         page_rva: u32,
         /// How many of its entries lie in zero fill and were not listed.
         count: u32,
+        /// The block offset (from the block's header, `8 + 2 × index`) of
+        /// the first entry not listed.
+        first_offset: u32,
+        /// The block offset of the last entry not listed.
+        last_offset: u32,
     },
     /// `PE1014`: the name pointer table and the ordinal table both run on
     /// into the image's zero fill; the names from `read` on, whose slots
@@ -331,9 +342,14 @@ impl fmt::Display for LoadNote {
                 f,
                 "the name for export ordinal {ordinal} at RVA {rva:#x} reaches SizeOfImage without a terminating NUL; the slot keeps its ordinal and loses its name"
             ),
-            LoadNote::RelocationEntriesInZeroFill { page_rva, count } => write!(
+            LoadNote::RelocationEntriesInZeroFill {
+                page_rva,
+                count,
+                first_offset,
+                last_offset,
+            } => write!(
                 f,
-                "{count} entries of the relocation block for page {page_rva:#x} lie in the image's zero fill: they are (ABSOLUTE, 0), the loader's no-op, and were counted rather than listed"
+                "{count} entries of the relocation block for page {page_rva:#x}, from block offset {first_offset:#x} to {last_offset:#x}, lie in the image's zero fill: they are (ABSOLUTE, 0), the loader's no-op, and were counted rather than listed, so the block's entries after them are not at 8 + 2 × their index"
             ),
             LoadNote::ExportNamesInZeroFill { read, declared } => write!(
                 f,
@@ -397,6 +413,8 @@ mod tests {
             LoadNote::RelocationEntriesInZeroFill {
                 page_rva: 0x1000,
                 count: 2,
+                first_offset: 8,
+                last_offset: 0xa,
             },
         ];
         let codes: Vec<&str> = notes.iter().map(LoadNote::code).collect();

@@ -200,6 +200,14 @@ pub struct RelocationBlock {
     /// image's zero fill — `(ABSOLUTE, 0)`, no-ops — are counted in a
     /// `PE1015` note rather than listed (task FUZZ-F1 round 1), so a block
     /// reaching into zero fill has that many fewer.
+    ///
+    /// **`entries[i]` is then not the entry at block offset `8 + 2i`.** The
+    /// entries left out need not be a tail: a block that runs from
+    /// `.reloc`'s raw data through zero fill into the next section's raw
+    /// data lists held entries after the ones left out. The `PE1015` note
+    /// says where they were — the block offsets of the first and the last
+    /// left out — and every entry left out is a no-op, so applying the
+    /// listed entries in order is applying the block.
     pub entries: Vec<(u16, u16)>,
 }
 
@@ -442,11 +450,13 @@ pub(crate) fn relocation_blocks_walk<D: DirectoryBytes + ?Sized>(
         }
         let count = (size_of_block - BLOCK_HEADER_SIZE) / 2;
         let entries_at = at + BLOCK_HEADER_SIZE as usize;
-        let (entries, in_zero_fill) = block_entries(source, entries_at, count as usize);
-        if in_zero_fill > 0 {
+        let (entries, skipped) = block_entries(source, entries_at, count as usize);
+        if let Some(skipped) = skipped {
             notes.push(LoadNote::RelocationEntriesInZeroFill {
                 page_rva,
-                count: in_zero_fill,
+                count: u32::try_from(skipped.count).unwrap_or(u32::MAX),
+                first_offset: entry_offset(skipped.first),
+                last_offset: entry_offset(skipped.last),
             });
         }
         blocks.push(RelocationBlock {
@@ -476,9 +486,9 @@ fn block_entries<D: DirectoryBytes + ?Sized>(
     source: &D,
     entries_at: usize,
     count: usize,
-) -> (Vec<(u16, u16)>, u32) {
+) -> (Vec<(u16, u16)>, Option<Skipped>) {
     let mut entries: Vec<(u16, u16)> = Vec::new();
-    let mut in_zero_fill = 0u32;
+    let mut skipped_entries: Option<Skipped> = None;
     // Whether the last entry listed is a HIGHADJ whose addend is next.
     let mut addend_next = false;
     fn push(entries: &mut Vec<(u16, u16)>, addend_next: &mut bool, entry: (u16, u16)) {
@@ -499,13 +509,21 @@ fn block_entries<D: DirectoryBytes + ?Sized>(
             Some((false, zero_end)) => {
                 let whole = ((zero_end - at) / 2).min(count - index);
                 if whole > 0 {
-                    let mut skipped = whole;
+                    let mut first = index;
                     if addend_next {
                         push(&mut entries, &mut addend_next, (0, 0));
-                        skipped -= 1;
+                        first += 1;
                     }
-                    in_zero_fill =
-                        in_zero_fill.saturating_add(u32::try_from(skipped).unwrap_or(u32::MAX));
+                    let last = index + whole - 1;
+                    if first <= last {
+                        let skipped = skipped_entries.get_or_insert(Skipped {
+                            count: 0,
+                            first,
+                            last,
+                        });
+                        skipped.count += last - first + 1;
+                        skipped.last = last;
+                    }
                     index += whole;
                     continue;
                 }
@@ -523,7 +541,24 @@ fn block_entries<D: DirectoryBytes + ?Sized>(
         }
         index += n;
     }
-    (entries, in_zero_fill)
+    (entries, skipped_entries)
+}
+
+/// The entries of one block [`block_entries`] left out as zero fill: how
+/// many, and the indices of the first and the last.
+struct Skipped {
+    count: usize,
+    first: usize,
+    last: usize,
+}
+
+/// The block offset of entry `index`: `8 + 2 × index`, saturated.
+fn entry_offset(index: usize) -> u32 {
+    u32::try_from(index)
+        .ok()
+        .and_then(|index| index.checked_mul(2))
+        .and_then(|offset| offset.checked_add(BLOCK_HEADER_SIZE))
+        .unwrap_or(u32::MAX)
 }
 
 /// Apply `blocks` to `image` for a rebase of `delta`, exactly as

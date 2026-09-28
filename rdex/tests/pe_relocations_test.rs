@@ -578,6 +578,8 @@ fn a_block_into_zero_fill_lists_what_the_image_holds_and_rebases_the_same() {
         notes.contains(&LoadNote::RelocationEntriesInZeroFill {
             page_rva: TEXT_RVA,
             count: 0x400 - 253,
+            first_offset: 8 + 2 * 253,
+            last_offset: 8 + 2 * 0x3ff,
         }),
         "{notes:?}"
     );
@@ -669,4 +671,66 @@ fn a_relocation_straddling_raw_data_into_zero_fill_is_applied_whole() {
                 .is_some_and(|b| b.iter().all(|&x| x == 0x11))
         );
     }
+}
+
+/// `PE1015` says where the entries it left out were, and they need not be
+/// the block's tail (task FUZZ-F1 fix round 1, M3): a block that runs from
+/// `.reloc`'s raw data through its zero fill into the next section's raw
+/// data lists the held entries on both sides, and the note names the block
+/// offsets of the first and the last entry left out — so a reader knows
+/// that `entries[i]` past them is not at `8 + 2i`.
+#[test]
+fn entries_left_out_mid_block_are_placed_by_their_note() {
+    // One block of 0x1200 bytes at RELOC_RVA: its header and 252 entries
+    // are `.reloc`'s 0x200 bytes of raw data, 0xe00 bytes of zero fill
+    // follow, and the next section's 0x200 bytes hold 256 more entries.
+    let mut block = Vec::new();
+    block.extend_from_slice(&TEXT_RVA.to_le_bytes());
+    block.extend_from_slice(&0x1200u32.to_le_bytes());
+    block.resize(0x200, 0);
+    let mut reloc = Section::new(
+        ".reloc",
+        RELOC_RVA,
+        IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+        block,
+    );
+    reloc.virtual_size = 0x1000;
+    // ABSOLUTE entries with an offset: no-ops, and not zero.
+    let after: Vec<u8> = (0..0x100u16).flat_map(|i| (i | 1).to_le_bytes()).collect();
+    let next = Section::new(
+        ".after",
+        RELOC_RVA + 0x1000,
+        IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+        after,
+    );
+    let file = Fixture::x64()
+        .section(Section::text(vec![0xc3]))
+        .section(reloc)
+        .section(next)
+        .size_of_image(RELOC_RVA + 0x2000)
+        .directory(DIRECTORY_BASERELOC, RELOC_RVA, 0x1200)
+        .build();
+    let image = PeImage::load(&file).expect("loads");
+    let (blocks, notes) = rdex::relocation_blocks(&image).expect("walks");
+    assert_eq!(blocks.len(), 1);
+    let declared = (0x1200 - 8) / 2;
+    let left_out = (0x1000 - 0x200) / 2;
+    assert_eq!(blocks[0].entries.len(), declared - left_out);
+    // The first entry after the gap is listed at index 252, and it is the
+    // entry at block offset 0x1000, not at 8 + 2 × 252.
+    assert_eq!(blocks[0].entries[252], (0, 1));
+    assert_eq!(blocks[0].entries[253], (0, 1));
+    assert_eq!(blocks[0].entries[254], (0, 3));
+    let note = LoadNote::RelocationEntriesInZeroFill {
+        page_rva: TEXT_RVA,
+        count: left_out as u32,
+        first_offset: 0x200,
+        last_offset: 0xffe,
+    };
+    assert!(notes.contains(&note), "{notes:?}");
+    let sentence = note.to_string();
+    assert!(
+        sentence.contains("from block offset 0x200 to 0xffe"),
+        "{sentence}"
+    );
 }
