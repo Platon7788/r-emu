@@ -311,7 +311,7 @@ pub(super) fn pdata_start_charged(
     let bytes = image.image();
     let from = begin as usize;
     let read = |offset: usize, into: &mut [u8]| {
-        bytes.read(from + offset, into);
+        bytes.copy_into(from + offset, into);
     };
     let code = Code {
         len: bytes.len().saturating_sub(from),

@@ -274,7 +274,7 @@ pub fn read_pe_exception_directory_typed(
     }
 
     let range = directory_rva as usize..end as usize;
-    match bytes.slice(range.clone()) {
+    match bytes.lend(range.clone()) {
         // A table in one run of the image's bytes — every real image's.
         Some(table) => decode_table(table, directory_rva),
         // A table that reaches into zero fill (task FUZZ-F1): decoded an
@@ -300,7 +300,7 @@ fn decode_table_in_pieces(
     let mut at = range.start;
     while at < range.start + whole {
         let len = PAGE.min(range.start + whole - at);
-        bytes.read(at, &mut page[..len]);
+        bytes.copy_into(at, &mut page[..len]);
         for entry in page[..len].as_chunks::<RUNTIME_FUNCTION_SIZE>().0 {
             let entry = PeRuntimeFunction::from_bytes(entry);
             if let Some(previous) = table.last()

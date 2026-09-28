@@ -551,7 +551,7 @@ fn read_rva_table(
     // table a linker writes lies in one run of the image's bytes, and is
     // read whole, as before.
     if bytes.holds(start..end)
-        && let Some(table) = bytes.slice(start..end)
+        && let Some(table) = bytes.lend(start..end)
     {
         return Ok(table.chunks_exact(stride).map(entry).collect());
     }
@@ -564,7 +564,7 @@ fn read_rva_table(
             .min(count as usize);
         for index in first..last {
             let mut raw = [0u8; 4 + 15];
-            bytes.read(start + index * stride, &mut raw[..stride]);
+            bytes.copy_into(start + index * stride, &mut raw[..stride]);
             out.push(entry(&raw[..stride]));
         }
         next = next.max(last);

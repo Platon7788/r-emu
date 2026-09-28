@@ -19,17 +19,34 @@
 //!
 //! # How a reader reads it
 //!
-//! * A few bytes at an RVA — [`read`](SparseImage::read) into a buffer, or
-//!   [`read_u16`](SparseImage::read_u16) / [`read_u32`](SparseImage::read_u32) /
-//!   [`read_u64`](SparseImage::read_u64).
-//! * A bounded range as a slice — [`get`](SparseImage::get), borrowed when the
-//!   range lies in one run of present bytes or wholly in zero fill of at most
-//!   [`ZERO_CHUNK`] bytes, and assembled otherwise. The caller bounds the
-//!   range; a range the file declares is read with one of the doors below.
-//! * Everything present in a range, for a scan — [`runs`](SparseImage::runs),
-//!   the present bytes in address order. Every byte a run does not cover is
-//!   zero, so a scan for anything that is not zero skips it whole.
-//! * The longest borrowed view at an RVA — [`chunk_at`](SparseImage::chunk_at),
+//! Almost every section of a real image ends in zero fill: its mapped extent
+//! is rounded to `SectionAlignment`, its raw data only to the 512-byte
+//! sector. So a range the size of a section is, as a rule, **not** one run
+//! of stored bytes, and a reader of a whole section reads it in pieces.
+//!
+//! * **A range of any size, for a scan** — [`chunks`](SparseImage::chunks):
+//!   the range in address order as [`Chunk::Held`] (borrowed stored bytes) and
+//!   [`Chunk::Zero`] (a length of zero fill). It allocates nothing and a
+//!   stretch of zero fill is one piece, so a scan — strings, pointer slots, a
+//!   page map — costs what the image holds, whatever the range declares.
+//! * **A few bytes at an RVA** — [`read_into`](SparseImage::read_into) a
+//!   buffer the caller holds (a pointer, a header, an instruction window),
+//!   zeros where nothing is stored; or [`read_u16`](SparseImage::read_u16) /
+//!   [`read_u32`](SparseImage::read_u32) / [`read_u64`](SparseImage::read_u64).
+//! * **A range as one borrowed slice** — [`slice`](SparseImage::slice): only
+//!   when the range lies inside one run of stored bytes, or wholly in zero
+//!   fill of at most [`ZERO_CHUNK`] bytes. It is `None` for a range that runs
+//!   from a section's raw data into its zero fill (its `.bss` tail, or the
+//!   alignment tail every section has) and for one that crosses from one run
+//!   into the next (the end of `.text` and the start of `.rdata`): a caller
+//!   that must see such a range reads it with `chunks` or `read_into`.
+//! * **A bounded range, borrowed when it can be** — [`get`](SparseImage::get),
+//!   assembled into a buffer of the range's length otherwise. The caller bounds
+//!   the range; a range the file declares is read with `chunks`.
+//! * The present bytes of a range — [`runs`](SparseImage::runs) (each run
+//!   clipped) and [`stretches`](SparseImage::stretches) (touching runs
+//!   joined).
+//! * The longest borrowed view at an RVA — [`view_at`](SparseImage::view_at),
 //!   what a [`MemoryTrait`](remu64::memory::MemoryTrait) region is built from.
 //! * The flat buffer — [`to_flat`](SparseImage::to_flat). It costs
 //!   `SizeOfImage` bytes, which is exactly what this type exists not to pay,
@@ -48,9 +65,11 @@ use std::borrow::Cow;
 use std::fmt;
 use std::ops::Range;
 
+use crate::byte_source::{ByteSource, Chunk};
+
 /// The most zero bytes one borrowed view of zero fill spans: 64 KiB of
 /// static zeros. [`SparseImage::get`] borrows a range wholly in zero fill up
-/// to this size; [`SparseImage::chunk_at`] answers a view of zero fill at
+/// to this size; [`SparseImage::view_at`] answers a view of zero fill at
 /// most this long, and the next call continues it.
 pub const ZERO_CHUNK: usize = 64 * 1024;
 
@@ -179,7 +198,7 @@ impl SparseImage {
     /// is first. `None` at or past the end. Asked again at `rva + len`, it
     /// continues, so a walk of these views reads the whole address space
     /// without allocating.
-    pub fn chunk_at(&self, rva: usize) -> Option<&[u8]> {
+    pub fn view_at(&self, rva: usize) -> Option<&[u8]> {
         if rva >= self.len {
             return None;
         }
@@ -209,15 +228,16 @@ impl SparseImage {
     }
 
     /// Copy the `into.len()` bytes at `rva` into `into` — zero where nothing
-    /// is present. `false`, and `into` untouched, when the range runs past
-    /// the end of the address space.
-    pub fn read(&self, rva: usize, into: &mut [u8]) -> bool {
+    /// is stored. `false`, and `into` untouched, when the range runs past
+    /// the end of the address space. [`ByteSource::read_into`] is the public
+    /// door.
+    pub(crate) fn copy_into(&self, rva: usize, into: &mut [u8]) -> bool {
         let Some(end) = rva.checked_add(into.len()).filter(|&end| end <= self.len) else {
             return false;
         };
         let mut at = rva;
         while at < end {
-            let chunk = self.chunk_at(at).expect("inside the address space");
+            let chunk = self.view_at(at).expect("inside the address space");
             let take = chunk.len().min(end - at);
             into[at - rva..at - rva + take].copy_from_slice(&chunk[..take]);
             at += take;
@@ -238,34 +258,33 @@ impl SparseImage {
         if range.start > range.end || range.end > self.len {
             return None;
         }
-        if let Some(slice) = self.slice(range.clone()) {
+        if let Some(slice) = self.lend(range.clone()) {
             return Some(Cow::Borrowed(slice));
         }
         let mut bytes = vec![0u8; range.len()];
-        self.read(range.start, &mut bytes);
+        self.copy_into(range.start, &mut bytes);
         Some(Cow::Owned(bytes))
     }
 
-    /// The bytes of `range` borrowed, never assembled: `Some` when the range
-    /// lies inside one run of present bytes, or wholly in zero fill and at
-    /// most [`ZERO_CHUNK`] bytes long (or is empty); `None` otherwise, and
-    /// past the end. What a reader of a declared range asks first, reading
-    /// it in pieces when this answers `None`.
-    pub fn slice(&self, range: Range<usize>) -> Option<&[u8]> {
+    /// The bytes of `range` borrowed, when one run of stored bytes holds
+    /// them all, or they lie wholly in zero fill and are at most
+    /// [`ZERO_CHUNK`] long (or the range is empty). [`ByteSource::slice`] is
+    /// the public door, and says why when it cannot.
+    pub(crate) fn lend(&self, range: Range<usize>) -> Option<&[u8]> {
         if range.start > range.end || range.end > self.len {
             return None;
         }
         if range.is_empty() {
             return Some(&[]);
         }
-        let chunk = self.chunk_at(range.start)?;
+        let chunk = self.view_at(range.start)?;
         chunk.get(..range.len())
     }
 
     /// The `N` bytes at `rva`, or `None` past the end.
     pub fn read_array<const N: usize>(&self, rva: usize) -> Option<[u8; N]> {
         let mut bytes = [0u8; N];
-        self.read(rva, &mut bytes).then_some(bytes)
+        self.copy_into(rva, &mut bytes).then_some(bytes)
     }
 
     /// The little-endian `u16` at `rva`, or `None` past the end.
@@ -403,24 +422,93 @@ impl SparseImage {
     }
 }
 
+/// A sparse image read as what it stores: [`SparseImage::piece`] as a
+/// [`ByteSource`], for `==` and for this crate's tests. Not public: what is
+/// not stored is not always zero fill to a reader of the image — the space
+/// no section claims is unmapped — and [`PeImage`](crate::pe_image::PeImage)
+/// is the source that knows which.
+pub(crate) struct Stored<'a>(pub(crate) &'a SparseImage);
+
+impl ByteSource for Stored<'_> {
+    fn byte_len(&self) -> u64 {
+        self.0.len as u64
+    }
+
+    fn chunk_at(&self, at: u64, max: u64) -> Chunk<'_> {
+        self.0.piece(at, max)
+    }
+}
+
+impl SparseImage {
+    /// The piece of storage at `at`, at most `max` bytes: a run of stored
+    /// bytes, borrowed, or what is not stored up to the next run (or the
+    /// end), as one [`Chunk::Zero`].
+    pub(crate) fn piece(&self, at: u64, max: u64) -> Chunk<'_> {
+        let len = self.len as u64;
+        let max = max.min(len.saturating_sub(at)).max(1);
+        let Ok(rva) = usize::try_from(at) else {
+            return Chunk::Zero(max);
+        };
+        let index = self.first_ending_after(rva);
+        match self.extents.get(index) {
+            Some(e) if e.start() <= rva => {
+                let from = rva - e.start();
+                let n = (e.bytes.len() - from).min(max as usize);
+                Chunk::Held(Cow::Borrowed(&e.bytes[from..from + n]))
+            }
+            next => {
+                let stop = next.map_or(len, |e| e.start() as u64);
+                Chunk::Zero(stop.saturating_sub(at).clamp(1, max))
+            }
+        }
+    }
+}
+
 impl PartialEq for SparseImage {
+    /// Over the address space, walked as [`Chunk`]s on both sides: two
+    /// stretches of zero fill are equal by their lengths, and only stored
+    /// bytes are compared — what `==` costs follows the bytes stored, not
+    /// `SizeOfImage`.
     fn eq(&self, other: &Self) -> bool {
         if self.len != other.len {
             return false;
         }
-        let mut at = 0;
-        while at < self.len {
-            let (a, b) = (
-                self.chunk_at(at).expect("inside"),
-                other.chunk_at(at).expect("inside"),
-            );
-            let take = a.len().min(b.len());
-            if a[..take] != b[..take] {
+        let (this, that) = (Stored(self), Stored(other));
+        let mut a = this.chunks(0, self.len as u64);
+        let mut b = that.chunks(0, other.len as u64);
+        let (mut x, mut y) = (a.next(), b.next());
+        loop {
+            let (Some(p), Some(q)) = (&x, &y) else {
+                return x.is_none() && y.is_none();
+            };
+            let take = p.len().min(q.len());
+            let equal = match (p, q) {
+                (Chunk::Held(p), Chunk::Held(q)) => p[..take as usize] == q[..take as usize],
+                (Chunk::Held(p), _) | (_, Chunk::Held(p)) => {
+                    p[..take as usize].iter().all(|&byte| byte == 0)
+                }
+                _ => true,
+            };
+            if !equal {
                 return false;
             }
-            at += take;
+            x = rest_of(x.take().expect("a piece"), take).or_else(|| a.next());
+            y = rest_of(y.take().expect("a piece"), take).or_else(|| b.next());
         }
-        true
+    }
+}
+
+/// What is left of `chunk` after its first `take` bytes, if anything.
+fn rest_of(chunk: Chunk<'_>, take: u64) -> Option<Chunk<'_>> {
+    match chunk {
+        Chunk::Held(Cow::Borrowed(bytes)) if bytes.len() as u64 > take => {
+            Some(Chunk::Held(Cow::Borrowed(&bytes[take as usize..])))
+        }
+        Chunk::Held(Cow::Owned(bytes)) if bytes.len() as u64 > take => {
+            Some(Chunk::Held(Cow::Owned(bytes[take as usize..].to_vec())))
+        }
+        Chunk::Zero(len) if len > take => Some(Chunk::Zero(len - take)),
+        _ => None,
     }
 }
 
@@ -478,7 +566,7 @@ mod tests {
             (0, 0x10000),
         ] {
             let mut buffer = vec![0xAAu8; len];
-            assert!(sparse.read(rva, &mut buffer));
+            assert!(sparse.copy_into(rva, &mut buffer));
             assert_eq!(buffer, flat[rva..rva + len], "read at {rva:#x}+{len:#x}");
             assert_eq!(
                 sparse.get(rva..rva + len).as_deref(),
@@ -486,7 +574,7 @@ mod tests {
             );
         }
         let mut past = [0u8; 2];
-        assert!(!sparse.read(0xffff, &mut past));
+        assert!(!sparse.copy_into(0xffff, &mut past));
         assert!(sparse.get(0xffff..0x10001).is_none());
         assert_eq!(sparse.read_u32(0x2000), Some(0x0202_0202));
         assert_eq!(sparse.read_u64(0xfff8), Some(0));
@@ -506,7 +594,7 @@ mod tests {
         let sparse = image();
         let mut at = 0;
         let mut walked = Vec::new();
-        while let Some(chunk) = sparse.chunk_at(at) {
+        while let Some(chunk) = sparse.view_at(at) {
             assert!(!chunk.is_empty());
             walked.extend_from_slice(chunk);
             at += chunk.len();

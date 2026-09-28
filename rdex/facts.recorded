@@ -244,3 +244,12 @@ baseline: 50aed91d0376cb0ec7da45c47ff3b6862ce9262d
 ~ pe_image::PeImage
 + sparse_image::SparseImage
 + pe_relocations::relocation_blocks_typed
+# How to read an image's bytes, whatever holds them (fix round 1, review I1)
++ byte_source::ByteSource
++ byte_source::Chunk
++ byte_source::Chunks
++ byte_source::CancellableChunks
++ byte_source::GapKind
++ byte_source::SliceGap
++ byte_source::ModuleBytes
++ remu64::memory::Stretch

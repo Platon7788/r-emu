@@ -88,6 +88,7 @@ pub mod pe_cxx_eh;
 // Wave 6 task 7: the API set, forwarders to the end, imports out of a dump
 // (one hunk, after task 4's, for the same reason).
 pub mod apiset;
+pub mod byte_source;
 pub mod pe_imports_rebuild;
 // Task FUZZ: a length a file declares, read a page at a time.
 mod read_in_pieces;

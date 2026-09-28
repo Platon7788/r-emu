@@ -30,6 +30,7 @@
 //! | `o <ordinal>` | `o <hex address>` or `o NULL <GetLastError>` |
 //! | `n <name>` | `n <hex address>` or `n NULL <GetLastError>` |
 //! | `b <hex rva> <len>` | `b <hex bytes>` read out of the mapping |
+//! | `v <hex rva>` | `v <hex State> <hex Protect> <hex RegionSize from the rva>` from `VirtualQuery` (task FUZZ-F1 fix round 1) |
 //! | `q` | frees the module, exits 0 |
 //!
 //! Addresses are absolute; the parent subtracts `base`. A fault inside
@@ -52,6 +53,23 @@ unsafe extern "system" {
     fn GetLastError() -> u32;
     fn SetLastError(code: u32);
     fn VirtualAlloc(address: *mut c_void, size: usize, kind: u32, protect: u32) -> *mut c_void;
+    fn VirtualQuery(address: *const c_void, info: *mut MemoryBasicInformation, size: usize) -> usize;
+}
+
+/// `MEMORY_BASIC_INFORMATION` at this process's width: the 64-bit one has a
+/// `PartitionId` after `AllocationProtect`, which `repr(C)` pads to `usize`.
+#[repr(C)]
+#[derive(Default)]
+struct MemoryBasicInformation {
+    base_address: usize,
+    allocation_base: usize,
+    allocation_protect: u32,
+    #[cfg(target_pointer_width = "64")]
+    partition_id: u16,
+    region_size: usize,
+    state: u32,
+    protect: u32,
+    kind: u32,
 }
 
 const DONT_RESOLVE_DLL_REFERENCES: u32 = 0x0000_0001;
@@ -138,6 +156,28 @@ fn main() {
                 let bytes = unsafe { core::slice::from_raw_parts((base + rva) as *const u8, len) };
                 let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
                 writeln!(out, "b {hex}").unwrap();
+                out.flush().unwrap();
+            }
+            "v" => {
+                let rva = usize::from_str_radix(rest.trim().trim_start_matches("0x"), 16)
+                    .expect("hex rva");
+                let mut info = MemoryBasicInformation::default();
+                // SAFETY: `info` is a live, writable MEMORY_BASIC_INFORMATION
+                // of the size passed; querying an address reads nothing there.
+                let got = unsafe {
+                    VirtualQuery(
+                        (base + rva) as *const c_void,
+                        &mut info,
+                        core::mem::size_of::<MemoryBasicInformation>(),
+                    )
+                };
+                if got == 0 {
+                    // SAFETY: reading this thread's last error.
+                    writeln!(out, "v NULL {}", unsafe { GetLastError() }).unwrap();
+                } else {
+                    let left = info.base_address + info.region_size - (base + rva);
+                    writeln!(out, "v {:#x} {:#x} {:#x}", info.state, info.protect, left).unwrap();
+                }
                 out.flush().unwrap();
             }
             "q" => break,

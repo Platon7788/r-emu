@@ -363,6 +363,54 @@ fn survey(dirs: &[String]) {
 // The scenarios.
 // ---------------------------------------------------------------------------
 
+/// ASCII runs of four or more printable bytes in `bytes`.
+fn strings_in(bytes: &[u8]) -> usize {
+    let mut count = 0;
+    let mut run = 0usize;
+    for &byte in bytes {
+        if (0x20..0x7f).contains(&byte) {
+            run += 1;
+        } else {
+            if run >= 4 {
+                count += 1;
+            }
+            run = 0;
+        }
+    }
+    count + usize::from(run >= 4)
+}
+
+/// The same count, walking the image as chunks: a run carries across held
+/// pieces that touch and ends at anything else.
+fn strings_by_chunks(image: &PeImage) -> usize {
+    use rdex::byte_source::{ByteSource, Chunk};
+    let mut count = 0;
+    let mut run = 0usize;
+    for chunk in image.chunks(0, image.size_of_image()) {
+        match chunk {
+            Chunk::Held(bytes) => {
+                for &byte in bytes.iter() {
+                    if (0x20..0x7f).contains(&byte) {
+                        run += 1;
+                    } else {
+                        if run >= 4 {
+                            count += 1;
+                        }
+                        run = 0;
+                    }
+                }
+            }
+            _ => {
+                if run >= 4 {
+                    count += 1;
+                }
+                run = 0;
+            }
+        }
+    }
+    count + usize::from(run >= 4)
+}
+
 fn child(args: &[String]) {
     let scenario = args.first().map(String::as_str).unwrap_or("");
     match scenario {
@@ -434,6 +482,45 @@ fn child(args: &[String]) {
             }
         }
         "survey" => survey(&args[1..]),
+        "strings" => {
+            // Task FUZZ-F1 fix round 1: a whole-image strings scan (ASCII
+            // runs of four or more) through `ByteSource::chunks` against the
+            // same scan over the flat buffer, `rounds` times interleaved.
+            let rounds: usize = args[1].parse().expect("rounds");
+            for path in &args[2..] {
+                let file = std::fs::read(path).expect("reading the file");
+                let image = PeImage::load(&file).expect("loads");
+                let name = Path::new(path)
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                let (mut flat_t, mut chunk_t) = (Vec::new(), Vec::new());
+                let (mut flat_n, mut chunk_n) = (0, 0);
+                for _ in 0..rounds {
+                    // The flat buffer is built outside the clock: the old
+                    // image was one, so the old scan paid only the scan.
+                    let flat = image.image().to_flat();
+                    let clock = Instant::now();
+                    flat_n = black_box(strings_in(&flat));
+                    flat_t.push(clock.elapsed());
+                    drop(flat);
+                    let clock = Instant::now();
+                    chunk_n = black_box(strings_by_chunks(&image));
+                    chunk_t.push(clock.elapsed());
+                }
+                assert_eq!(flat_n, chunk_n, "{name}: the two scans disagree");
+                flat_t.sort();
+                chunk_t.sort();
+                println!(
+                    "{name:<16} {flat_n} strings; flat scan fastest {:>8.3} ms median {:>8.3} ms; chunks fastest {:>8.3} ms median {:>8.3} ms",
+                    flat_t[0].as_secs_f64() * 1000.0,
+                    flat_t[rounds / 2].as_secs_f64() * 1000.0,
+                    chunk_t[0].as_secs_f64() * 1000.0,
+                    chunk_t[rounds / 2].as_secs_f64() * 1000.0,
+                );
+            }
+        }
         other => panic!("unknown scenario `{other}`"),
     }
 }

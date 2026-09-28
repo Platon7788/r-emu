@@ -259,7 +259,7 @@ pub fn read_pe_resources(image: &PeImage) -> Result<Vec<PeResource>> {
         // the directory, which lies inside the image, so the read cannot
         // fail; read through the image, the directory is never copied whole
         // (task FUZZ-F1: its size is a number the file declares).
-        let read = bytes.read(rva as usize, buffer);
+        let read = bytes.copy_into(rva as usize, buffer);
         debug_assert!(read, "inside the directory");
         Ok(())
     })?;

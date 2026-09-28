@@ -27,6 +27,9 @@
 //! `pe_image_host_oracle.rs`, where a skip is countable and
 //! `RDEX_REQUIRE_PE_LOAD_ORACLE=1` turns it into a failure.
 
+mod pe_fixture;
+
+use pe_fixture::{Fixture, Section};
 use rdex::PeImage;
 use rdex::pe_image::{MACHINE_AMD64, MACHINE_I386, RelocationKind};
 use remu64::Permission;
@@ -1245,4 +1248,445 @@ fn a_tls_callback_array_that_leaves_the_image_is_refused() {
         error.contains("TLS callback array"),
         "the refusal must name what ran off, but said: {error}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Task FUZZ-F1 fix round 1 (review I1): the reads a consumer makes of whole
+// sections, through `ByteSource::chunks`, answer what the flat image did.
+// ---------------------------------------------------------------------------
+
+/// The printable ASCII runs of at least four bytes in `rva..rva + len`,
+/// `(rva, text)`: the shape of VectRE's `strings` over one section. Walked
+/// as chunks; a run carries across two held pieces that touch, and ends at
+/// zero fill or at a byte nothing holds.
+fn strings_by_chunks(
+    source: &dyn rdex::byte_source::ByteSource,
+    rva: u64,
+    len: u64,
+) -> Vec<(u64, String)> {
+    let mut out = Vec::new();
+    let mut current: Option<(u64, String)> = None;
+    let mut at = rva;
+    let end_run = |current: &mut Option<(u64, String)>, out: &mut Vec<(u64, String)>| {
+        if let Some((start, text)) = current.take()
+            && text.len() >= 4
+        {
+            out.push((start, text));
+        }
+    };
+    for chunk in rdex::byte_source::Chunks::new(source, rva, len) {
+        match &chunk {
+            rdex::byte_source::Chunk::Held(bytes) => {
+                for (i, &byte) in bytes.iter().enumerate() {
+                    if (0x20..0x7f).contains(&byte) {
+                        current
+                            .get_or_insert_with(|| (at + i as u64, String::new()))
+                            .1
+                            .push(byte as char);
+                    } else {
+                        end_run(&mut current, &mut out);
+                    }
+                }
+            }
+            _ => end_run(&mut current, &mut out),
+        }
+        at += chunk.len();
+    }
+    end_run(&mut current, &mut out);
+    out
+}
+
+/// The same scan over a flat buffer, `base` the RVA of `bytes[0]`.
+fn strings_by_flat(bytes: &[u8], base: u64) -> Vec<(u64, String)> {
+    let mut out = Vec::new();
+    let mut start = None;
+    for (i, &byte) in bytes.iter().chain(std::iter::once(&0)).enumerate() {
+        if i < bytes.len() && (0x20..0x7f).contains(&byte) {
+            start.get_or_insert(i);
+        } else if let Some(s) = start.take()
+            && i - s >= 4
+        {
+            out.push((
+                base + s as u64,
+                String::from_utf8_lossy(&bytes[s..i]).into_owned(),
+            ));
+        }
+    }
+    out
+}
+
+/// Sections whose raw data ends short of their mapped extent (so each ends
+/// in zero fill), a string at the very end of `.rdata`'s raw data, and a
+/// string that runs from the end of `.text`'s mapped extent into `.rdata`
+/// — the two touching, so it lies across two held pieces.
+fn sections_ending_in_zero_fill() -> Vec<u8> {
+    let mut text = vec![0x90u8; 0x1000];
+    text[0xFF8..].copy_from_slice(b"ACROSS__");
+    let mut rdata = vec![0u8; 0x200];
+    rdata[..8].copy_from_slice(b"BOUNDARY");
+    rdata[0x10..0x1C].copy_from_slice(b"hello world\0");
+    rdata[0x1F8..].copy_from_slice(b"TAILWORD");
+    let mut rdata = Section::rdata(rdata);
+    rdata.virtual_size = 0x1000;
+    let mut data = Section::data(b"data-string\0".to_vec());
+    data.virtual_size = 0x1000;
+    Fixture::x64()
+        .section(Section::text(text))
+        .section(rdata)
+        .section(data)
+        .build()
+}
+
+#[test]
+fn a_strings_scan_over_whole_sections_through_chunks_finds_what_the_flat_image_holds() {
+    use rdex::byte_source::ByteSource;
+    let mut images = vec![(
+        "fixture".to_string(),
+        PeImage::load(&sections_ending_in_zero_fill()).expect("the fixture loads"),
+    )];
+    for dll in ["kernelbase.dll", "ntdll.dll"] {
+        let path = format!("C:/Windows/System32/{dll}");
+        if let Ok(file) = std::fs::read(&path) {
+            images.push((
+                dll.to_string(),
+                PeImage::load(&file).expect("a system DLL loads"),
+            ));
+        }
+    }
+    for (name, image) in &images {
+        let flat = image.image().to_flat();
+        for section in image.sections() {
+            let (rva, len) = (u64::from(section.rva), u64::from(section.mapped_size));
+            let (from, to) = (rva as usize, (rva + len) as usize);
+            assert_eq!(
+                strings_by_chunks(image, rva, len),
+                strings_by_flat(&flat[from..to], rva),
+                "{name} {}",
+                section.name
+            );
+            // The advice the review refused: a whole section is not one
+            // slice, and says why.
+            if section.raw_size < section.mapped_size {
+                let gap = image
+                    .slice(rva, len)
+                    .expect_err("a section that ends in zero fill is not one slice");
+                assert!(
+                    matches!(
+                        gap.kind,
+                        rdex::byte_source::GapKind::Zero | rdex::byte_source::GapKind::Split
+                    ),
+                    "{name} {}: {gap}",
+                    section.name
+                );
+            }
+        }
+        // And over the whole image: a string across two touching sections
+        // is one string, as in the flat image.
+        let len = image.size_of_image();
+        assert_eq!(
+            strings_by_chunks(image, 0, len),
+            strings_by_flat(&flat, 0),
+            "{name}: the whole image"
+        );
+    }
+    let fixture = &images[0].1;
+    let found = strings_by_chunks(fixture, 0, fixture.size_of_image());
+    for want in ["ACROSS__BOUNDARY", "hello world", "TAILWORD", "data-string"] {
+        assert!(
+            found.iter().any(|(_, text)| text == want),
+            "`{want}` in {found:?}"
+        );
+    }
+}
+
+/// A page map in the shape of VectRE's `PageMap::build`: every page of the
+/// image once, with its state — held (some byte stored), zero (all zero
+/// fill) or unmapped (no section or header claims it) — built from chunks,
+/// and equal to the state derived independently from the section table and
+/// the stored runs; every page that is held or zero reads, through
+/// `read_into`, as the flat image does, and an unmapped one refuses.
+#[test]
+fn a_page_map_through_chunks_covers_every_page_once_with_its_state() {
+    use rdex::byte_source::{ByteSource, Chunk, GapKind};
+    const PAGE: u64 = 0x1000;
+    let mut images = vec![PeImage::load(&sections_ending_in_zero_fill()).expect("loads")];
+    if let Ok(file) = std::fs::read("C:/Windows/System32/kernelbase.dll") {
+        images.push(PeImage::load(&file).expect("kernelbase.dll loads"));
+    }
+    for image in &images {
+        let len = image.size_of_image();
+        let pages = len.div_ceil(PAGE) as usize;
+        // 'h' held, 'u' unmapped, 'z' zero: the strongest state a page has.
+        let mut walked = vec![b'z'; pages];
+        let mut at = 0u64;
+        for chunk in image.chunks(0, len) {
+            let n = chunk.len();
+            for page in at / PAGE..(at + n).div_ceil(PAGE) {
+                let state = &mut walked[page as usize];
+                match chunk {
+                    Chunk::Held(_) => *state = b'h',
+                    Chunk::Unmapped(_) if *state != b'h' => *state = b'u',
+                    Chunk::Zero(_) | Chunk::Unmapped(_) => {}
+                    ref other => panic!("a file's image answered {other:?}"),
+                }
+            }
+            at += n;
+        }
+        assert_eq!(at, len, "the chunks cover the image exactly");
+        // The same, from the section table and the stored runs.
+        let mut expected = vec![b'u'; pages];
+        let first = image
+            .sections()
+            .iter()
+            .map(|s| s.rva)
+            .min()
+            .unwrap_or(u32::MAX);
+        let headers = u64::from(image.size_of_headers().next_multiple_of(0x1000).min(first));
+        let claimed = std::iter::once((0u64, headers)).chain(
+            image
+                .sections()
+                .iter()
+                .map(|s| (u64::from(s.rva), u64::from(s.end_rva()))),
+        );
+        for (from, to) in claimed {
+            for page in from / PAGE..to.div_ceil(PAGE) {
+                expected[page as usize] = b'z';
+            }
+        }
+        for (rva, bytes) in image.image().extents() {
+            let (from, to) = (u64::from(rva), u64::from(rva) + bytes.len() as u64);
+            for page in from / PAGE..to.div_ceil(PAGE) {
+                expected[page as usize] = b'h';
+            }
+        }
+        assert_eq!(
+            String::from_utf8_lossy(&walked),
+            String::from_utf8_lossy(&expected),
+            "the page map's states"
+        );
+        let flat = image.image().to_flat();
+        let mut buffer = vec![0u8; PAGE as usize];
+        for page in 0..pages as u64 {
+            let n = PAGE.min(len - page * PAGE) as usize;
+            let read = image.read_into(page * PAGE, &mut buffer[..n]);
+            if walked[page as usize] == b'u' {
+                let gap = read.expect_err("an unmapped page does not read");
+                assert_eq!(gap.kind, GapKind::Unmapped);
+            } else {
+                read.expect("a claimed page reads");
+                let from = (page * PAGE) as usize;
+                assert_eq!(&buffer[..n], &flat[from..from + n]);
+            }
+        }
+    }
+}
+
+/// Every state of a file's chunk view, pinned against a model of the section
+/// table (task FUZZ-F1 fix round 1): over random PE32+ files — sections with
+/// raw data shorter than their extent, pages left between sections and
+/// past the last one, files cut short and loaded leniently — every byte's
+/// state through `chunks` is the model's: `Held` the file's byte where the
+/// loader copies one, `Truncated` where a section declares raw data the
+/// file is too short to hold, `Zero` elsewhere in the headers' page and the
+/// sections' extents, `Unmapped` where neither is. `read_into` and `slice`
+/// agree with it on random ranges.
+mod chunk_states {
+    use super::pe_fixture::{
+        Fixture, IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_READ, SIZE_OF_HEADERS, Section,
+    };
+    use proptest::prelude::*;
+    use rdex::PeImage;
+    use rdex::byte_source::{ByteSource, Chunk, GapKind};
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum State {
+        Held(u8),
+        Zero,
+        Unmapped,
+        Truncated,
+    }
+
+    const PAGE: u32 = 0x1000;
+
+    /// One shape that has every state, so the property above is not only
+    /// ever run over shapes that lack one: a section cut short by the file,
+    /// a page between sections, a page past the last.
+    #[test]
+    fn one_file_has_every_state() {
+        let mut first = Section::new(
+            ".a",
+            PAGE,
+            IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+            vec![7; 0x100],
+        );
+        first.virtual_size = 0x800;
+        let mut second = Section::new(
+            ".b",
+            3 * PAGE,
+            IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+            vec![9; 0x400],
+        );
+        second.virtual_size = 0x800;
+        let mut file = Fixture::x64()
+            .size_of_image(5 * PAGE)
+            .section(first)
+            .section(second)
+            .build();
+        file.truncate(file.len() - 0x100);
+        let (image, _) = PeImage::load_lenient(&file).expect("loads leniently");
+        let mut seen = [false; 4];
+        for chunk in image.chunks(0, image.size_of_image()) {
+            seen[match chunk {
+                Chunk::Held(_) => 0,
+                Chunk::Zero(_) => 1,
+                Chunk::Unmapped(_) => 2,
+                Chunk::Truncated(_) => 3,
+                other => panic!("{other:?}"),
+            }] = true;
+        }
+        assert_eq!(seen, [true; 4], "held, zero, unmapped, truncated");
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 128, ..ProptestConfig::default() })]
+
+        #[test]
+        fn every_byte_has_the_state_the_section_table_gives_it(
+            shapes in proptest::collection::vec((0u32..2, 0usize..0x700, 0u32..0x1800, any::<u8>()), 1..4),
+            tail_pages in 0u32..3,
+            cut in 0usize..0x500,
+            queries in proptest::collection::vec((0u64..0x9000, 0u64..0x1800), 1..8),
+        ) {
+            let mut fixture = Fixture::x64();
+            let mut at = PAGE;
+            // (rva, mapped end, raw pointer, raw size, copied)
+            let mut layout = Vec::new();
+            let mut raw_ptr = SIZE_OF_HEADERS;
+            for (index, &(gap, len, extra, seed)) in shapes.iter().enumerate() {
+                let rva = at + gap * PAGE;
+                let data: Vec<u8> = (0..len).map(|i| seed.wrapping_add(i as u8) | 1).collect();
+                let raw_size = (len as u32).next_multiple_of(0x200);
+                let virtual_size = (len as u32).max(1) + extra;
+                let mapped = virtual_size.next_multiple_of(PAGE);
+                let name = [".a", ".b", ".c", ".d"][index];
+                let mut section = Section::new(
+                    name,
+                    rva,
+                    IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+                    data,
+                );
+                section.virtual_size = virtual_size;
+                fixture = fixture.section(section);
+                let copied = raw_size.min(mapped);
+                layout.push((rva, rva + mapped, raw_ptr, raw_size.min(mapped), copied));
+                raw_ptr += raw_size;
+                at = rva + mapped;
+            }
+            let size_of_image = at + tail_pages * PAGE;
+            let mut file = fixture.size_of_image(size_of_image).build();
+            let keep = file.len().saturating_sub(cut).max(SIZE_OF_HEADERS as usize);
+            file.truncate(keep);
+            let Ok((image, _)) = PeImage::load_lenient(&file) else {
+                return Err(TestCaseError::reject("the lenient loader refuses this shape"));
+            };
+            prop_assert_eq!(image.size_of_image(), u64::from(size_of_image));
+
+            // The model, byte by byte.
+            let first = layout[0].0;
+            let headers = SIZE_OF_HEADERS.next_multiple_of(PAGE).min(first);
+            let model: Vec<State> = (0..size_of_image)
+                .map(|rva| {
+                    if rva < headers {
+                        return if rva < SIZE_OF_HEADERS && (rva as usize) < file.len() {
+                            State::Held(file[rva as usize])
+                        } else {
+                            State::Zero
+                        };
+                    }
+                    for &(start, end, pointer, declared, copied) in &layout {
+                        if start <= rva && rva < end {
+                            let offset = rva - start;
+                            let in_file = (pointer + offset) as usize;
+                            let copies = copied > 0 && offset < copied;
+                            return if copies && in_file < file.len() {
+                                State::Held(file[in_file])
+                            } else if offset < declared && in_file >= file.len() {
+                                State::Truncated
+                            } else {
+                                State::Zero
+                            };
+                        }
+                    }
+                    State::Unmapped
+                })
+                .collect();
+
+            let mut walked = Vec::with_capacity(size_of_image as usize);
+            for chunk in image.chunks(0, u64::from(size_of_image)) {
+                match &chunk {
+                    Chunk::Held(bytes) => walked.extend(bytes.iter().map(|&b| State::Held(b))),
+                    Chunk::Zero(n) => walked.extend(std::iter::repeat_n(State::Zero, *n as usize)),
+                    Chunk::Unmapped(n) => walked.extend(std::iter::repeat_n(State::Unmapped, *n as usize)),
+                    Chunk::Truncated(n) => walked.extend(std::iter::repeat_n(State::Truncated, *n as usize)),
+                    other => prop_assert!(false, "a file's image answered {other:?}"),
+                }
+            }
+            // Held zeros the loader copied are held; a held byte of zero and
+            // zero fill differ only in state, and the model says which.
+            prop_assert_eq!(&walked, &model);
+
+            for (from, len) in queries {
+                let end = from.saturating_add(len).min(u64::from(size_of_image));
+                let mut buffer = vec![0xAAu8; len as usize];
+                let read = image.read_into(from, &mut buffer);
+                if from + len > u64::from(size_of_image) {
+                    prop_assert_eq!(read.map_err(|gap| gap.kind), Err(GapKind::End));
+                    continue;
+                }
+                let first_bad = (from..end).find(|&rva| {
+                    matches!(model[rva as usize], State::Unmapped | State::Truncated)
+                });
+                match (read, first_bad) {
+                    (Ok(()), None) => {
+                        for (i, rva) in (from..end).enumerate() {
+                            let want = match model[rva as usize] {
+                                State::Held(b) => b,
+                                _ => 0,
+                            };
+                            prop_assert_eq!(buffer[i], want);
+                        }
+                    }
+                    (Err(gap), Some(bad)) => {
+                        prop_assert_eq!(gap.at, bad);
+                        let want = if model[bad as usize] == State::Unmapped {
+                            GapKind::Unmapped
+                        } else {
+                            GapKind::Truncated
+                        };
+                        prop_assert_eq!(gap.kind, want);
+                    }
+                    (read, bad) => prop_assert!(false, "read {read:?}, model's first bad byte {bad:?}"),
+                }
+                match image.slice(from, len) {
+                    Ok(bytes) => {
+                        for (i, rva) in (from..end).enumerate() {
+                            prop_assert_eq!(model[rva as usize], State::Held(bytes[i]));
+                        }
+                    }
+                    Err(gap) => {
+                        prop_assert!(gap.at >= from && gap.at <= end);
+                        if len > 0 && gap.at < end {
+                            let want = match model[gap.at as usize] {
+                                State::Held(_) => GapKind::Split,
+                                State::Zero => GapKind::Zero,
+                                State::Unmapped => GapKind::Unmapped,
+                                State::Truncated => GapKind::Truncated,
+                            };
+                            prop_assert_eq!(gap.kind, want, "at {:#x}", gap.at);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

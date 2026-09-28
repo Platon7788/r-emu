@@ -272,7 +272,7 @@ impl DirectoryBytes for PeImage {
         self.image().len()
     }
     fn read_into(&self, rva: usize, into: &mut [u8]) {
-        let read = self.image().read(rva, into);
+        let read = self.image().copy_into(rva, into);
         debug_assert!(read, "inside the image");
     }
     fn stretch(&self, rva: usize) -> Option<(bool, usize)> {

@@ -158,7 +158,7 @@ pub fn read_pe_debug_directory(image: &PeImage) -> Result<Vec<DebugEntry>> {
     let bytes = image.image();
     let size_of_image = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
     let read = |rva: u32, buffer: &mut [u8]| -> Result<()> {
-        if !bytes.read(rva as usize, buffer) {
+        if !bytes.copy_into(rva as usize, buffer) {
             bail!(
                 "{} bytes at RVA {rva:#x} run past the mapped image ({:#x} bytes)",
                 buffer.len(),

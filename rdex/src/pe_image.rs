@@ -849,6 +849,12 @@ pub struct PeImage {
     /// from every loader here; `MinidumpLoader::module_image_from_disk` sets
     /// [`ImageSource::Disk`] (wave 6 task 8, item 19).
     source: ImageSource,
+    /// The address space the headers and the sections claim, `(start, end)`
+    /// ascending and disjoint: the headers' page (`SizeOfHeaders` rounded
+    /// to `SectionAlignment`) and each section's mapped extent. What no span
+    /// covers is [`Chunk::Unmapped`](crate::byte_source::Chunk::Unmapped) to
+    /// [`ByteSource`] — task FUZZ-F1 fix round 1.
+    spans: Vec<(u32, u32)>,
 }
 
 /// The page the code bitmap is kept at: 4 KiB, the x86 page. Sections are
@@ -918,7 +924,7 @@ impl<'a> ReadRef<'a> for PageFile<'a> {
         }
         let offset = usize::try_from(offset).map_err(|_| ())?;
         let size = usize::try_from(size).map_err(|_| ())?;
-        let chunk = self.0.chunk_at(offset).ok_or(())?;
+        let chunk = self.0.view_at(offset).ok_or(())?;
         chunk.get(..size).ok_or(())
     }
 
@@ -932,7 +938,7 @@ impl<'a> ReadRef<'a> for PageFile<'a> {
         if start > end || end > self.0.len() {
             return Err(());
         }
-        let chunk = self.0.chunk_at(start).ok_or(())?;
+        let chunk = self.0.view_at(start).ok_or(())?;
         let window = &chunk[..chunk.len().min(end - start)];
         let at = memchr::memchr(delimiter, window).ok_or(())?;
         Ok(&window[..at])
@@ -1697,7 +1703,9 @@ impl PeImage {
             truncated,
             code_pages: Vec::new(),
             source: ImageSource::File,
+            spans: Vec::new(),
         };
+        loaded.spans = claimed_spans(&loaded.sections, size_of_headers, section_alignment);
         loaded.code_pages = code_page_bitmap(&loaded.sections, loaded.image.len());
         let dropped =
             check_directories(&mut loaded.directories, size_of_image, options.directories)?;
@@ -2622,7 +2630,7 @@ impl MemoryTrait for ImageMemory<'_> {
             return None;
         }
         let rva = usize::try_from(addr - self.image.base()).ok()?;
-        let chunk = self.image.image().chunk_at(rva)?;
+        let chunk = self.image.image().view_at(rva)?;
         // A region ends at or below the top of the address space: an image
         // mapped where `base + SizeOfImage` passes it (the lenient loader
         // maps one) answers up to the last address, and not past it — a
@@ -3209,6 +3217,77 @@ fn code_page_bitmap(sections: &[MappedSection], image_len: usize) -> Vec<u64> {
         }
     }
     bits
+}
+
+/// The address space the headers and the sections claim, ascending: the
+/// headers' page — `SizeOfHeaders` rounded to `SectionAlignment`, cut at the
+/// first section — and each section's mapped extent (task FUZZ-F1 fix
+/// round 1). Sections do not overlap each other or the headers here: the
+/// loader refused that before.
+fn claimed_spans(
+    sections: &[MappedSection],
+    size_of_headers: u32,
+    section_alignment: u32,
+) -> Vec<(u32, u32)> {
+    let first = sections.iter().map(|s| s.rva).min().unwrap_or(u32::MAX);
+    let headers = size_of_headers
+        .checked_next_multiple_of(section_alignment.max(1))
+        .unwrap_or(u32::MAX)
+        .min(first);
+    let mut spans: Vec<(u32, u32)> = sections
+        .iter()
+        .filter(|s| s.mapped_size > 0)
+        .map(|s| (s.rva, s.end_rva()))
+        .collect();
+    if headers > 0 {
+        spans.push((0, headers));
+    }
+    spans.sort_unstable();
+    spans
+}
+
+impl crate::byte_source::ByteSource for PeImage {
+    fn byte_len(&self) -> u64 {
+        self.size_of_image()
+    }
+
+    /// Held where the image stores bytes; inside a claimed span, `Truncated`
+    /// over a section's raw data past the end of a short file, `Zero`
+    /// elsewhere; `Unmapped` where no span is. See
+    /// [`crate::byte_source`] for the host measurements behind each.
+    fn chunk_at(&self, at: u64, max: u64) -> crate::byte_source::Chunk<'_> {
+        use crate::byte_source::Chunk;
+        let len = self.size_of_image();
+        let max = max.min(len.saturating_sub(at)).max(1);
+        let Ok(rva) = u32::try_from(at) else {
+            return Chunk::Unmapped(max);
+        };
+        let index = self.spans.partition_point(|&(_, end)| end <= rva);
+        let span = self.spans.get(index).copied();
+        let Some((start, end)) = span.filter(|&(start, _)| start <= rva) else {
+            let next = span.map_or(len, |(start, _)| u64::from(start));
+            return Chunk::Unmapped(next.saturating_sub(at).clamp(1, max));
+        };
+        let _ = start;
+        let max = max.min(u64::from(end) - at);
+        match self.image.piece(at, max) {
+            Chunk::Zero(n) => {
+                // Zero fill, unless it is raw data the file was too short
+                // to hold: that is truncated, to its end.
+                for &(tail, tail_len) in &self.truncated {
+                    let (from, to) = (u64::from(tail), u64::from(tail) + u64::from(tail_len));
+                    if from <= at && at < to {
+                        return Chunk::Truncated((to - at).min(n));
+                    }
+                    if at < from && from < at + n {
+                        return Chunk::Zero(from - at);
+                    }
+                }
+                Chunk::Zero(n)
+            }
+            held => held,
+        }
+    }
 }
 
 /// Refuse an image whose sections overlap each other or the headers.

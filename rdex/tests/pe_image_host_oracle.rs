@@ -1127,15 +1127,30 @@ mod oracle {
                     Err(error) => format!("refused: {error}"),
                 }
             );
+            // Task FUZZ-F1 fix round 1: the raw data a short file does not
+            // hold is `Truncated` to the chunk view, every byte of every
+            // range the load names, and never `Zero` — the host refuses
+            // these files, so nothing reads those bytes as zero.
+            let truncated_as_truncated = lenient.as_ref().ok().map(|(image, _)| {
+                use rdex::byte_source::{ByteSource, Chunk};
+                !image.truncated_ranges().is_empty()
+                    && image.truncated_ranges().iter().all(|&(rva, len)| {
+                        image
+                            .chunks(u64::from(rva), u64::from(len))
+                            .all(|chunk| matches!(chunk, Chunk::Truncated(_) | Chunk::Held(_)))
+                            && matches!(image.chunk_at(u64::from(rva), 1), Chunk::Truncated(_))
+                    })
+            });
             measured.push((
                 format!("{} ({bits}-bit)", fixture.name),
                 fixture.name,
                 mapping,
                 lenient.is_ok(),
                 strict.is_ok(),
+                truncated_as_truncated,
             ));
         }
-        for (label, name, mapping, lenient_ok, strict_ok) in &measured {
+        for (label, name, mapping, lenient_ok, strict_ok, truncated_as_truncated) in &measured {
             let verdict = lenient_verdict(name);
             let mut fail = |what: String| failures.push(format!("{label}: {what}"));
             match verdict {
@@ -1190,6 +1205,11 @@ mod oracle {
                     }
                     if *strict_ok {
                         fail("load() accepted a file the host refuses".to_string());
+                    }
+                    if *truncated_as_truncated != Some(true) {
+                        fail(format!(
+                            "the chunk view does not answer Truncated over the raw data the file is short of: {truncated_as_truncated:?}"
+                        ));
                     }
                 }
             }

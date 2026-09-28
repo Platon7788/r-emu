@@ -577,7 +577,7 @@ impl PeSymbolizer {
             for import in imports {
                 let at = import.iat_rva as usize;
                 let mut word = [0u8; 8];
-                if !image.image().read(at, &mut word[..width]) {
+                if !image.image().copy_into(at, &mut word[..width]) {
                     continue;
                 }
                 let value = u64::from_le_bytes(word);

@@ -178,6 +178,10 @@ pub use crate::pe_image::{
 };
 pub use crate::pe_inspect::PeInspect;
 pub use crate::sparse_image::SparseImage;
+// How to read an image's bytes, whatever holds them (FUZZ-F1 fix round 1)
+pub use crate::byte_source::{
+    ByteSource, CancellableChunks, Chunk, Chunks, GapKind, ModuleBytes, SliceGap,
+};
 
 // ── Exports: of a file, of a module mapped in a dump ───────────────────────
 pub use crate::pe_exports::{
@@ -280,4 +284,4 @@ pub use crate::demangle::{DemangleError, Demangled, Flavor, any};
 pub use crate::diagnostics::{Diagnostics, Refusal, Severity};
 
 // ── Memory: remu64's three types the signatures above take and return ──────
-pub use remu64::memory::{MemoryRegionRef, MemoryTrait, Permission};
+pub use remu64::memory::{MemoryRegionRef, MemoryTrait, Permission, Stretch};

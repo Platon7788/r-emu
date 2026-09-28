@@ -1896,6 +1896,242 @@ mod oracle {
             }
         )
     }
+
+    // -----------------------------------------------------------------------
+    // Leg 5 (task FUZZ-F1 fix round 1): what the host maps where no section
+    // is — the states of the chunk view, measured
+    // -----------------------------------------------------------------------
+
+    /// The fixtures of leg 5, at one width: `(name, file, probes)` where a
+    /// probe is an RVA the host is asked about with `VirtualQuery` and then,
+    /// one child per probe, read.
+    fn unmapped_fixtures(is_64_bit: bool) -> Vec<(&'static str, Vec<u8>, Vec<u32>)> {
+        use pe_fixture::{
+            Fixture, IMAGE_SCN_CNT_CODE, IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_EXECUTE,
+            IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE, Section,
+        };
+        let fixture = || {
+            if is_64_bit {
+                Fixture::x64()
+            } else {
+                Fixture::x86()
+            }
+            .host_loadable()
+        };
+        let code = || {
+            Section::new(
+                ".text",
+                0x1000,
+                IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ,
+                vec![0xC3; 0x10],
+            )
+        };
+        let data = |rva: u32| {
+            let mut section = Section::new(
+                ".data",
+                rva,
+                IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE,
+                vec![0x5A; 0x10],
+            );
+            section.virtual_size = 0x1000;
+            section
+        };
+        vec![
+            // A gap of two pages between `.text` (0x1000..0x2000) and
+            // `.data` (0x4000..0x5000), and two pages past `.data` before
+            // SizeOfImage.
+            (
+                "gap_between_sections",
+                fixture()
+                    .size_of_image(0x7000)
+                    .section(code())
+                    .section(data(0x4000))
+                    .build(),
+                vec![0x0800, 0x1800, 0x2000, 0x3800, 0x4800, 0x5000, 0x6800],
+            ),
+            // The control: the same sections, contiguous, SizeOfImage their
+            // end.
+            (
+                "contiguous_sections",
+                fixture()
+                    .size_of_image(0x3000)
+                    .section(code())
+                    .section(data(0x2000))
+                    .build(),
+                vec![0x0800, 0x1800, 0x2800],
+            ),
+            // A page between the headers' page and the first section.
+            (
+                "gap_after_headers",
+                fixture()
+                    .size_of_image(0x4000)
+                    .section(Section::new(
+                        ".text",
+                        0x2000,
+                        IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ,
+                        vec![0xC3; 0x10],
+                    ))
+                    .section(data(0x3000))
+                    .build(),
+                vec![0x0800, 0x1000, 0x2800],
+            ),
+            // Only a tail: contiguous sections, SizeOfImage two pages past
+            // their end.
+            (
+                "tail_past_last_section",
+                fixture()
+                    .size_of_image(0x5000)
+                    .section(code())
+                    .section(data(0x2000))
+                    .build(),
+                vec![0x2800, 0x3000, 0x4800],
+            ),
+        ]
+    }
+
+    /// One probe's host answers: the RVA, the `VirtualQuery` line, the read.
+    type HostReading = (u32, String, String);
+
+    /// Leg 5's measurement of one fixture at one width: `VirtualQuery` at
+    /// each probe and a read of one byte there, each read in a child of its
+    /// own (a fault ends the child).
+    fn measure_unmapped(
+        exe: &ChildExe,
+        dir: &Path,
+        name: &str,
+        bits: u32,
+        file: &[u8],
+        probes: &[u32],
+    ) -> (Result<u64, u32>, Vec<HostReading>) {
+        let path = dir.join(format!("{name}-{bits}.dll"));
+        std::fs::write(&path, file).unwrap();
+        let queries: Vec<String> = probes.iter().map(|rva| format!("v {rva:#x}")).collect();
+        let module = match run_child(exe, &path, None, queries) {
+            ChildLoad::Loaded(module) => module,
+            ChildLoad::Refused(error, _) => return (Err(error), Vec::new()),
+            ChildLoad::Died { .. } => return (Err(u32::MAX), Vec::new()),
+        };
+        let mut answers = Vec::new();
+        for (index, &rva) in probes.iter().enumerate() {
+            let query = module.answers.get(index).cloned().unwrap_or_default();
+            let read = match run_child(exe, &path, None, vec![format!("b {rva:#x} 1")]) {
+                ChildLoad::Loaded(module) => match module.bytes_at(0) {
+                    Some(bytes) => format!("read {bytes:02x?}"),
+                    None => format!("faulted {:#x}", module.died.unwrap_or(-1) as u32),
+                },
+                ChildLoad::Refused(error, _) => format!("refused {error}"),
+                ChildLoad::Died { .. } => "died loading".to_string(),
+            };
+            answers.push((rva, query, read));
+        }
+        (Ok(module.base), answers)
+    }
+
+    /// Leg 5, pinned (task FUZZ-F1 fix round 1): the host's reading of the
+    /// space a PE's sections and headers leave, against the state
+    /// `ByteSource` gives it — measured 2026-09-28 at both widths:
+    ///
+    /// * `contiguous_sections`, `tail_past_last_section`: the headers' page
+    ///   past `SizeOfHeaders` and each section's tail are `MEM_COMMIT`,
+    ///   readable, zero — ours `Zero`; the space from the last section to
+    ///   `SizeOfImage` is `MEM_RESERVE`, no access, and a read faults
+    ///   (`0xC0000005`) — ours `Unmapped`.
+    /// * `gap_between_sections`, `gap_after_headers`: the host refuses the
+    ///   image (`ERROR_BAD_EXE_FORMAT`, 193); ours loads it and answers the
+    ///   gap `Unmapped`, never `Zero`.
+    #[test]
+    fn zero_fill_and_unmapped_space_read_as_the_host_maps_them() {
+        use rdex::byte_source::{ByteSource, Chunk};
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        const MEM_COMMIT: &str = "0x1000";
+        const MEM_RESERVE: &str = "0x2000";
+        const ERROR_BAD_EXE_FORMAT: u32 = 193;
+        let dir = scratch_directory();
+        let mut failures = Vec::new();
+        let mut measured = 0usize;
+        for is_64_bit in [true, false] {
+            let Some(exe) = child(is_64_bit) else {
+                return;
+            };
+            let bits = if is_64_bit { 64 } else { 32 };
+            for (name, file, probes) in unmapped_fixtures(is_64_bit) {
+                let (load, answers) = measure_unmapped(exe, &dir, name, bits, &file, &probes);
+                eprintln!("== {name} ({bits}-bit): {load:x?}");
+                for (rva, query, read) in &answers {
+                    eprintln!("   {rva:#06x}: {query} / {read}");
+                }
+                let (ours, _) = PeImage::load_lenient(&file)
+                    .unwrap_or_else(|error| panic!("{name}: ours refuses it: {error}"));
+                let state = |rva: u32| match ours.chunk_at(u64::from(rva), 1) {
+                    Chunk::Held(_) => "held",
+                    Chunk::Zero(_) => "zero",
+                    Chunk::Unmapped(_) => "unmapped",
+                    Chunk::Truncated(_) => "truncated",
+                    Chunk::Absent(_) => "absent",
+                };
+                let mut fail = |what: String| failures.push(format!("{name} ({bits}-bit): {what}"));
+                match load {
+                    Err(error) => {
+                        if error != ERROR_BAD_EXE_FORMAT {
+                            fail(format!("the host refused with {error}, measured 193"));
+                        }
+                        // What the refused image leaves between its spans.
+                        for &rva in &probes {
+                            let claimed = ours
+                                .sections()
+                                .iter()
+                                .any(|s| s.rva <= rva && rva < s.end_rva())
+                                || rva < 0x1000;
+                            let want = if claimed { "zero" } else { "unmapped" };
+                            if state(rva) != want && state(rva) != "held" {
+                                fail(format!(
+                                    "{rva:#x}: ours {} where {want} was expected",
+                                    state(rva)
+                                ));
+                            }
+                        }
+                        measured += 1;
+                    }
+                    Ok(_) => {
+                        for (rva, query, read) in &answers {
+                            let words: Vec<&str> = query.split_whitespace().collect();
+                            let host_state = words.get(1).copied().unwrap_or("?");
+                            let want = if read.starts_with("read") {
+                                if host_state != MEM_COMMIT {
+                                    fail(format!("{rva:#x}: read {read} from state {host_state}"));
+                                }
+                                "zero"
+                            } else {
+                                if host_state != MEM_RESERVE
+                                    || !read.starts_with("faulted 0xc0000005")
+                                {
+                                    fail(format!(
+                                        "{rva:#x}: {query} / {read}, measured reserved and faulting"
+                                    ));
+                                }
+                                "unmapped"
+                            };
+                            let got = state(*rva);
+                            if got != want && !(want == "zero" && got == "held") {
+                                fail(format!(
+                                    "{rva:#x}: ours {got}, the host's reading is {want}"
+                                ));
+                            }
+                            measured += 1;
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!("leg 5: {measured} host readings compared with the chunk view's states");
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+        assert!(
+            measured >= 16,
+            "leg 5 compared {measured} readings, fewer than the 16 of its four fixtures at both widths"
+        );
+    }
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
