@@ -56,7 +56,7 @@ pub(crate) fn parse_cargo_test_summary(text: &str) -> CargoTestSummary {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::GATE;
+    use crate::gate::steps::GATE;
 
     #[test]
     fn cargo_test_summary_adds_up_across_binaries() {
