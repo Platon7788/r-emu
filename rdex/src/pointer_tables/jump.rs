@@ -67,6 +67,7 @@
 
 use std::cell::OnceCell;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use iced_x86::{
     ConditionCode, Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory,
@@ -1296,7 +1297,7 @@ struct Plan {
     load: Load,
     index_table: Option<u64>,
     guard: Guard,
-    extent: FunctionExtent,
+    extent: Arc<FunctionExtent>,
 }
 
 /// What analysing one unit found.
@@ -1313,7 +1314,7 @@ pub(crate) struct Registry<'b> {
     by_key: HashMap<(u64, JumpTableKind), usize>,
     tables: Vec<Building>,
     /// Each table's check against each extent it was held to.
-    checked: HashMap<(u64, JumpTableKind, FunctionExtent), Checked>,
+    checked: HashMap<(u64, JumpTableKind, Arc<FunctionExtent>), Checked>,
     /// Table entries decoded — each entry checked against a function, each
     /// entry held as a target, each byte of an index table read — counted
     /// at the decode: the scan's work on tables, which the summary states
@@ -1427,12 +1428,29 @@ pub(crate) enum Extents<'x> {
 /// The extent of the site at `site` reading the table at `table`: the
 /// unit's rule, clipped to the dispatch's code section and — when the table
 /// follows the dispatch in that section — to the table.
-fn extent_of(module: &Module<'_>, extents: &Extents<'_>, site: u64, table: u64) -> FunctionExtent {
+///
+/// A `.pdata` extent is the unit's, the same for every site of it, and is
+/// built once per unit and shared (`pdata_extent`): cloned per site, a
+/// function of `R` chained fragments with `S` dispatch sites held `S × R`
+/// ranges in its plans and its check keys at once — 5.7 MB for a 90 KB
+/// image of 720 fragments and 450 dispatches (task FUZZ fix round 2, the
+/// `pointer_tables` target).
+fn extent_of(
+    module: &Module<'_>,
+    extents: &Extents<'_>,
+    pdata_extent: &OnceCell<Arc<FunctionExtent>>,
+    site: u64,
+    table: u64,
+) -> Arc<FunctionExtent> {
     let (mut range, mut begin, mut end) = match extents {
         Extents::Pdata(ranges) => {
-            return FunctionExtent::Pdata {
-                ranges: ranges.clone(),
-            };
+            return pdata_extent
+                .get_or_init(|| {
+                    Arc::new(FunctionExtent::Pdata {
+                        ranges: ranges.clone(),
+                    })
+                })
+                .clone();
         }
         Extents::Caller(range) => (*range, ExtentEvidence::Caller, ExtentEvidence::Caller),
         Extents::Between(between) => {
@@ -1459,7 +1477,7 @@ fn extent_of(module: &Module<'_>, extents: &Extents<'_>, site: u64, table: u64) 
             end = ExtentEvidence::Table;
         }
     }
-    FunctionExtent::Derived { range, begin, end }
+    Arc::new(FunctionExtent::Derived { range, begin, end })
 }
 
 /// Resolve one dispatch site.
@@ -1470,6 +1488,7 @@ fn plan_site(
     at: usize,
     stub: Option<(Register, u64)>,
     extents: &Extents<'_>,
+    pdata_extent: &OnceCell<Arc<FunctionExtent>>,
 ) -> Result<Plan, SiteError> {
     let code = &unit.codes[c];
     let site = &code.insns[at];
@@ -1497,7 +1516,7 @@ fn plan_site(
     Ok(Plan {
         site: site.ip(),
         stub,
-        extent: extent_of(module, extents, site.ip(), load.table),
+        extent: extent_of(module, extents, pdata_extent, site.ip(), load.table),
         load,
         index_table: index_table.map(|(va, _, _)| va),
         guard,
@@ -1757,7 +1776,7 @@ fn finish_site(
         index,
         through_stub: stub.map(|(_, at)| at),
         base_inferred: load.base_inferred,
-        function: extent,
+        function: Arc::unwrap_or_clone(extent),
     };
     match existing {
         Some(i) => {
@@ -1883,6 +1902,7 @@ pub(crate) fn analyse(
 ) -> Result<Counts, PointerTablesError> {
     let mut counts = Counts::default();
     let mut plans: Vec<Plan> = Vec::new();
+    let pdata_extent = OnceCell::new();
     for (c, code) in unit.codes.iter().enumerate() {
         for at in 0..code.insns.len() {
             let site = &code.insns[at];
@@ -1908,7 +1928,7 @@ pub(crate) fn analyse(
             {
                 continue;
             }
-            match plan_site(module, unit, c, at, stub, extents) {
+            match plan_site(module, unit, c, at, stub, extents, &pdata_extent) {
                 Ok(plan) => plans.push(plan),
                 Err(error) => report(error, site.ip(), &mut counts, sink)?,
             }
@@ -1917,7 +1937,7 @@ pub(crate) fn analyse(
     // The tables of this function, by address, for "stop at the next
     // table" — per extent, since a unit of leaf code holds several
     // functions.
-    let mut starts: HashMap<FunctionExtent, Vec<u64>> = HashMap::new();
+    let mut starts: HashMap<Arc<FunctionExtent>, Vec<u64>> = HashMap::new();
     for plan in &plans {
         starts
             .entry(plan.extent.clone())
