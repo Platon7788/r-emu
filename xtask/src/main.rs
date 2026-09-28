@@ -32,11 +32,13 @@
 
 #![forbid(unsafe_code)]
 
+mod coverage;
 mod facts;
 mod gate;
 mod test_support;
 mod util;
 
+use crate::coverage::run_coverage;
 use crate::gate::run_gate;
 use crate::gate::strict_env::ORACLE_STRICT_ENV;
 use crate::gate::tree::{FNV_OFFSET, collect_inputs, fnv1a, workspace_relative};
@@ -45,18 +47,6 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::Instant;
-
-/// How `coverage` invokes the measurement binary.
-///
-/// Pure data for the same reason `GATE` is: what this task actually does is
-/// decided here and asserted on below, rather than assembled inline where the
-/// only way to check it is to run a multi-minute sweep and read the banner.
-///
-/// `--release` is not an optimisation preference. The default sample decodes
-/// ~100M instructions; optimised that is seconds, unoptimised it is long enough
-/// that people stop re-taking the number — which is the scratchpad situation
-/// this command was written to end.
-const COVERAGE: &[&str] = &["run", "--release", "-p", "remu64-coverage", "--"];
 
 /// The `cargo` invocation behind `cargo xtask funcpeval` — wave 6 task T11c.
 ///
@@ -78,14 +68,6 @@ const FUNCPEVAL: &[&str] = &[
 /// forwarded verbatim after `--`.
 fn funcpeval_args(forwarded: &[String]) -> Vec<String> {
     let mut args: Vec<String> = FUNCPEVAL.iter().map(|s| s.to_string()).collect();
-    args.extend(forwarded.iter().cloned());
-    args
-}
-
-/// The full `cargo` argument list for `coverage`, with the caller's arguments
-/// forwarded verbatim after `--`.
-fn coverage_args(forwarded: &[String]) -> Vec<String> {
-    let mut args: Vec<String> = COVERAGE.iter().map(|s| s.to_string()).collect();
     args.extend(forwarded.iter().cloned());
     args
 }
@@ -2702,23 +2684,6 @@ fn run_fuzz(args: &[String]) -> ExitCode {
     ExitCode::from(exit_code_byte(status.code().unwrap_or(1)))
 }
 
-fn run_coverage(forwarded: &[String]) -> ExitCode {
-    let cargo = cargo_bin();
-    let args = coverage_args(forwarded);
-    eprintln!("$ cargo {}", args.join(" "));
-    let status = match Command::new(&cargo).args(&args).status() {
-        Ok(status) => status,
-        Err(err) => {
-            eprintln!("xtask: could not launch `{cargo}`: {err}");
-            return ExitCode::from(1);
-        }
-    };
-    if status.success() {
-        return ExitCode::SUCCESS;
-    }
-    ExitCode::from(exit_code_byte(status.code().unwrap_or(1)))
-}
-
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -2761,47 +2726,6 @@ mod tests {
     use super::*;
     use crate::gate::steps::GATE;
     use crate::gate::tree::DIGESTED_ROOTS;
-
-    /// `coverage` is a launcher, and what it launches is the requirement.
-    #[test]
-    fn coverage_runs_the_measurement_crate_in_release() {
-        let args = coverage_args(&[]);
-        assert_eq!(
-            args,
-            vec!["run", "--release", "-p", "remu64-coverage", "--"],
-            "the coverage task must run the measurement crate, optimised"
-        );
-    }
-
-    /// With no arguments the measurement crate runs the checked-in sample, so
-    /// `cargo xtask coverage` must forward *nothing* rather than inventing a
-    /// default path here — two places deciding what the default sample is would
-    /// be two places to change it.
-    #[test]
-    fn coverage_with_no_arguments_forwards_no_arguments() {
-        assert_eq!(coverage_args(&[]).len(), COVERAGE.len());
-    }
-
-    #[test]
-    fn coverage_forwards_its_arguments_after_the_separator_in_order() {
-        let forwarded = vec!["@a.list".to_string(), "C:/b.dll".to_string()];
-        let args = coverage_args(&forwarded);
-        let separator = args.iter().position(|a| a == "--").expect("`--` is needed");
-        assert_eq!(&args[separator + 1..], &["@a.list", "C:/b.dll"]);
-    }
-
-    /// The measurement reads ~100 files from outside the repository, which
-    /// exist only on a Windows host with those exact system binaries installed.
-    /// A gate step that fails on a colleague's machine for a reason that has
-    /// nothing to do with their change is the fastest way to get the hook turned
-    /// off, which costs the gate everything and buys nothing.
-    #[test]
-    fn coverage_is_not_a_gate_step() {
-        assert!(
-            !GATE.iter().any(|step| step.name == "coverage"),
-            "coverage must stay a command someone runs, not a step every push pays for"
-        );
-    }
 
     // -----------------------------------------------------------------
     // `funcpeval` (wave 6 task T11c)
