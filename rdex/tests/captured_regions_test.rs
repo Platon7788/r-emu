@@ -280,6 +280,45 @@ fn expected_protection(spec: &Spec, base: u64, size: u64) -> (u32, ProtectionSou
     (bits, ProtectionSource::Recorded)
 }
 
+/// What `memory.stretch_at` answers over `regions` (`(base, size)`,
+/// ascending, disjoint): each region held to its end from its first byte and
+/// its last; outside every region absent up to the next one's start (or the
+/// top of the address space) when `absent_outside`, and unknown otherwise.
+/// Probed at 0, at each region's edges and a byte past each, and at the top.
+fn stretches_follow_the_regions(
+    name: &str,
+    memory: &dyn MemoryTrait,
+    regions: &[(u64, u64)],
+    absent_outside: bool,
+) {
+    use remu64::memory::Stretch;
+    let mut probes = vec![0u64, u64::MAX];
+    for &(base, size) in regions {
+        probes.extend([base, base + size - 1, base + size, base.saturating_sub(1)]);
+    }
+    for at in probes {
+        let inside = regions
+            .iter()
+            .find(|&&(base, size)| base <= at && at < base + size);
+        let want = match inside {
+            Some(&(base, size)) => Stretch::Held { end: base + size },
+            None if absent_outside => Stretch::Absent {
+                end: regions
+                    .iter()
+                    .map(|&(base, _)| base)
+                    .find(|&base| base > at)
+                    .unwrap_or(u64::MAX),
+            },
+            None => Stretch::Unknown,
+        };
+        assert_eq!(
+            memory.stretch_at(at),
+            want,
+            "{name}.stretch_at({at:#x}) over {regions:x?}"
+        );
+    }
+}
+
 /// Every claim of the contract, on one synthetic dump. Returns what it saw
 /// so the named tests below can also assert which case they built.
 fn check(spec: &Spec) -> Outcome {
@@ -323,6 +362,15 @@ fn check(spec: &Spec) -> Outcome {
             .map(|&(base, size)| (base, base + size))
             .collect::<Vec<_>>()
     );
+    // `stretch_at`, through the view and through a reference to it (task
+    // FUZZ-F1 fix round 1, M7).
+    let by_ref = &view;
+    for (name, memory) in [
+        ("MinidumpMemory", &view as &dyn MemoryTrait),
+        ("&MinidumpMemory", &by_ref as &dyn MemoryTrait),
+    ] {
+        stretches_follow_the_regions(name, memory, &view_regions, true);
+    }
 
     // The loader: refuses exactly the lists with an overlap.
     let loader = match MinidumpLoader::load(&file.0) {
@@ -342,6 +390,15 @@ fn check(spec: &Spec) -> Outcome {
             return Outcome::Refused;
         }
     };
+
+    // The dump with disk images behind it: held where the dump holds, and
+    // unknown elsewhere, since a disk image may serve it (M7).
+    stretches_follow_the_regions(
+        "DumpWithDiskImages",
+        &loader.memory_with_disk_images(),
+        &view_regions,
+        false,
+    );
 
     let regions: Vec<_> = loader.captured_regions().collect();
     assert_eq!(
