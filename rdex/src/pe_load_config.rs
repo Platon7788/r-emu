@@ -493,7 +493,10 @@ fn declared_table(
 /// Refused by name when: the count is above [`MAX_GUARD_CF_ENTRIES`]; the
 /// table's VA is outside the image; `GuardFlags` is not covered by `Size`
 /// while the table is (the stride would be a guess); the table's
-/// `count * stride` bytes run past the mapped image. Every entry is
+/// `count * stride` bytes run past the mapped image. An entry wholly in
+/// the image's zero fill is not an entry and is not returned (task FUZZ-F1
+/// round 1): a count the file declares must not make zeros into up to
+/// `MAX_GUARD_CF_ENTRIES` entries. Every entry is
 /// returned **as the file stores it** — an RVA outside any section is the
 /// caller's to judge (`crate::pe_seeds::entry_points` drops it with a
 /// `PE0018` and holds the rest to a code section).
@@ -541,19 +544,32 @@ fn read_rva_table(
         rva: u32::from_le_bytes(entry[..4].try_into().expect("four bytes")),
         flags: entry.get(4).copied().unwrap_or(0),
     };
-    Ok(match bytes.slice(start..end) {
-        // A table in one run of the image's bytes — every real image's.
-        Some(table) => table.chunks_exact(stride).map(entry).collect(),
-        // A table that reaches into zero fill (task FUZZ-F1): an entry at a
-        // time, never a copy of `count * stride` bytes.
-        _ => (0..count as usize)
-            .map(|index| {
-                let mut raw = [0u8; 4 + 15];
-                bytes.read(start + index * stride, &mut raw[..stride]);
-                entry(&raw[..stride])
-            })
-            .collect(),
-    })
+    // The entries whose bytes the image holds (task FUZZ-F1 round 1): an
+    // entry wholly in zero fill is not an entry — it is the zeros a count
+    // the file declares reaches into, and up to MAX_GUARD_CF_ENTRIES of them
+    // held 18 MB for a file of 2 KB (the image oracle's finding). Every
+    // table a linker writes lies in one run of the image's bytes, and is
+    // read whole, as before.
+    if bytes.holds(start..end)
+        && let Some(table) = bytes.slice(start..end)
+    {
+        return Ok(table.chunks_exact(stride).map(entry).collect());
+    }
+    let mut out = Vec::new();
+    let mut next = 0usize;
+    for (run, held) in bytes.runs(start..end) {
+        let first = ((run - start) / stride).max(next);
+        let last = (run + held.len() - start)
+            .div_ceil(stride)
+            .min(count as usize);
+        for index in first..last {
+            let mut raw = [0u8; 4 + 15];
+            bytes.read(start + index * stride, &mut raw[..stride]);
+            out.push(entry(&raw[..stride]));
+        }
+        next = next.max(last);
+    }
+    Ok(out)
 }
 
 /// What the structure **declares** for one Guard table — `(VA, count)` as

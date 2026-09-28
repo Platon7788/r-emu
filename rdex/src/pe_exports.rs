@@ -61,7 +61,7 @@ use core::fmt;
 
 use anyhow::Result;
 use object::pe;
-use remu64::memory::MemoryTrait;
+use remu64::memory::{MemoryTrait, Stretch};
 
 use crate::diagnostics::{self, Diagnostics, Refusal};
 use crate::pe_image::{PeImage, directory_slot, mapped_headers};
@@ -439,6 +439,38 @@ pub(crate) trait RvaSource {
     fn truncated_ranges(&self) -> &[(u32, u32)] {
         &[]
     }
+    /// What the source knows about the bytes from `rva` on without reading
+    /// them ([`Stretch`], its ends as RVAs): a `PeImage` knows its zero
+    /// fill, a memory what [`MemoryTrait::stretch_at`] answers. Unknown by
+    /// default.
+    fn stretch_at(&self, rva: u32) -> Stretch {
+        let _ = rva;
+        Stretch::Unknown
+    }
+}
+
+/// Where the zero fill that runs to the end of `start..end` begins, when
+/// `source` knows it: the start of the last stretch of the range, when that
+/// stretch is zero fill reaching the end. `None` when the range ends in
+/// bytes held, or the source cannot say.
+fn zero_tail(source: &dyn RvaSource, start: u32, end: u32) -> Option<u32> {
+    let mut at = start;
+    let mut tail = None;
+    while at < end {
+        let next = match source.stretch_at(at) {
+            Stretch::Zero { end: next } => {
+                tail.get_or_insert(at);
+                next
+            }
+            Stretch::Held { end: next } => {
+                tail = None;
+                next
+            }
+            _ => return None,
+        };
+        at = u32::try_from(next).unwrap_or(u32::MAX).max(at + 1);
+    }
+    tail
 }
 
 /// A read the walk made from a zeroed tail (fix round 1, L6): which table
@@ -479,6 +511,13 @@ impl RvaSource for PeImage {
     fn truncated_ranges(&self) -> &[(u32, u32)] {
         PeImage::truncated_ranges(self)
     }
+    fn stretch_at(&self, rva: u32) -> Stretch {
+        match self.image().stretch_at(rva as usize) {
+            Some((true, end)) => Stretch::Held { end: end as u64 },
+            Some((false, end)) => Stretch::Zero { end: end as u64 },
+            None => Stretch::Unknown,
+        }
+    }
 }
 
 /// The module mapped at `base` in guest memory, as an [`RvaSource`] — the
@@ -504,6 +543,18 @@ impl RvaSource for MappedModule<'_> {
     }
     fn who(&self) -> String {
         format!("the module mapped at {:#x}", self.base)
+    }
+    fn stretch_at(&self, rva: u32) -> Stretch {
+        let Some(address) = self.base.checked_add(u64::from(rva)) else {
+            return Stretch::Unknown;
+        };
+        let rva_of = |end: u64| end.saturating_sub(self.base);
+        match self.memory.stretch_at(address) {
+            Stretch::Held { end } => Stretch::Held { end: rva_of(end) },
+            Stretch::Zero { end } => Stretch::Zero { end: rva_of(end) },
+            Stretch::Absent { end } => Stretch::Absent { end: rva_of(end) },
+            _ => Stretch::Unknown,
+        }
     }
 }
 
@@ -901,17 +952,44 @@ pub(crate) fn walk_exports(
         }
         note_outside(ExportTable::Names, address_of_names);
         note_outside(ExportTable::NameOrdinals, address_of_name_ordinals);
+        // The names whose two slots lie in the image's zero fill are zeros,
+        // not names (task FUZZ-F1 round 1): the tables are read to where
+        // both run on into zero fill, and the rest is named (PE1014) rather
+        // than read — a declared NumberOfNames over zero fill held 18 MB
+        // for a file of 2 KB. A source that cannot tell its zero fill (a
+        // dump's captured pages are its bytes) is read whole, as before.
+        let names_end = u32::try_from(u64::from(address_of_names) + 4 * u64::from(number_of_names));
+        let ordinals_end =
+            u32::try_from(u64::from(address_of_name_ordinals) + 2 * u64::from(number_of_names));
+        let read = match (names_end, ordinals_end) {
+            (Ok(names_end), Ok(ordinals_end))
+                if names_end <= size_of_image && ordinals_end <= size_of_image =>
+            {
+                match (
+                    zero_tail(source, address_of_names, names_end),
+                    zero_tail(source, address_of_name_ordinals, ordinals_end),
+                ) {
+                    (Some(names_tail), Some(ordinals_tail)) => {
+                        let first =
+                            |tail: u32, table: u32, width: u32| (tail - table).div_ceil(width);
+                        first(names_tail, address_of_names, 4)
+                            .max(first(ordinals_tail, address_of_name_ordinals, 2))
+                            .min(number_of_names)
+                    }
+                    _ => number_of_names,
+                }
+            }
+            _ => number_of_names,
+        };
+        if read < number_of_names {
+            notes.push(LoadNote::ExportNamesInZeroFill {
+                read,
+                declared: number_of_names,
+            });
+        }
         (
-            read_u32s(
-                "the export name pointer table",
-                address_of_names,
-                number_of_names,
-            )?,
-            read_u16s(
-                "the export ordinal table",
-                address_of_name_ordinals,
-                number_of_names,
-            )?,
+            read_u32s("the export name pointer table", address_of_names, read)?,
+            read_u16s("the export ordinal table", address_of_name_ordinals, read)?,
         )
     };
 

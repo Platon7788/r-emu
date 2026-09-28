@@ -35,6 +35,7 @@
 //! | `PE1011` | [`LoadNote::SectionRawDataRoundedToSector`] | a section's `SizeOfRawData` that is not a multiple of the 512-byte sector is mapped to the end of its last sector, as the memory manager maps it (`bb.dll`, measured) |
 //! | `PE1012` | [`LoadNote::ExportAddressTableAtRvaZero`] | `AddressOfFunctions == 0` with `NumberOfFunctions > 0`: the loader reads the address table at RVA 0 — the DOS header — and `GetProcAddress` by ordinal answers what it finds there (measured, `functions_rva_zero`) |
 //! | `PE1013` | [`LoadNote::ExportNameUnterminated`] | a name string that reaches `SizeOfImage` without a NUL loses the name; the slot keeps its ordinal (the host faults comparing it, as for `PE1007`) |
+//! | `PE1014` | [`LoadNote::ExportNamesInZeroFill`] | the name pointer and ordinal tables end in the image's zero fill: the names whose two slots both lie there are not read — they are zeros a declared `NumberOfNames` reaches into, not names (task FUZZ-F1 round 1) |
 //!
 //! `PE1010`..`PE1013` are not in the brief's enum. The brief's rule text
 //! for the export core ("an ordinal-table index >= NumberOfFunctions drops
@@ -187,6 +188,17 @@ pub enum LoadNote {
         /// The name pointer.
         rva: u32,
     },
+    /// `PE1014`: the name pointer table and the ordinal table both run on
+    /// into the image's zero fill; the names from `read` on, whose slots
+    /// both lie there, are zeros and were not read as names (task FUZZ-F1
+    /// round 1: 262,144 of them, each a note, held 18 MB for a file of
+    /// 2 KB).
+    ExportNamesInZeroFill {
+        /// How many names were read: the ones whose slots the image holds.
+        read: u32,
+        /// `NumberOfNames` as declared.
+        declared: u32,
+    },
 }
 
 impl LoadNote {
@@ -206,6 +218,7 @@ impl LoadNote {
             LoadNote::SectionRawDataRoundedToSector { .. } => "PE1011",
             LoadNote::ExportAddressTableAtRvaZero { .. } => "PE1012",
             LoadNote::ExportNameUnterminated { .. } => "PE1013",
+            LoadNote::ExportNamesInZeroFill { .. } => "PE1014",
         }
     }
 
@@ -213,7 +226,7 @@ impl LoadNote {
     /// leniencies nobody's file exercises by name.
     pub const CODES: &'static [&'static str] = &[
         "PE1001", "PE1002", "PE1003", "PE1004", "PE1005", "PE1006", "PE1007", "PE1008", "PE1009",
-        "PE1010", "PE1011", "PE1012", "PE1013",
+        "PE1010", "PE1011", "PE1012", "PE1013", "PE1014",
     ];
 }
 
@@ -305,6 +318,10 @@ impl fmt::Display for LoadNote {
                 f,
                 "the name for export ordinal {ordinal} at RVA {rva:#x} reaches SizeOfImage without a terminating NUL; the slot keeps its ordinal and loses its name"
             ),
+            LoadNote::ExportNamesInZeroFill { read, declared } => write!(
+                f,
+                "the export directory declares {declared} names and the name pointer and ordinal tables run on into the image's zero fill after {read} of them; the rest are zeros, not names, and were not read"
+            ),
         }
     }
 }
@@ -355,6 +372,10 @@ mod tests {
                 number_of_functions: 3,
             },
             LoadNote::ExportNameUnterminated { ordinal: 2, rva: 0 },
+            LoadNote::ExportNamesInZeroFill {
+                read: 1,
+                declared: 3,
+            },
         ];
         let codes: Vec<&str> = notes.iter().map(LoadNote::code).collect();
         assert_eq!(codes, LoadNote::CODES);

@@ -632,7 +632,7 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
         "rtti/scan.rs",
         "entries.len()",
         1,
-        "the Guard CF table already read",
+        "the Guard CF table already read: its entries whose bytes the image holds (read_guard_table leaves out an entry wholly in zero fill, task FUZZ-F1 round 1), at most MAX_GUARD_CF_ENTRIES",
     ),
     (
         "vm_context.rs",

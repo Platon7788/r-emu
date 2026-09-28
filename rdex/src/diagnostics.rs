@@ -320,7 +320,8 @@ impl From<LoadNote> for Refusal {
             | LoadNote::ExportNamesNotSorted { .. }
             | LoadNote::ExportNameIndexPastTable { .. }
             | LoadNote::ExportAddressTableAtRvaZero { .. }
-            | LoadNote::ExportNameUnterminated { .. } => "exports".to_string(),
+            | LoadNote::ExportNameUnterminated { .. }
+            | LoadNote::ExportNamesInZeroFill { .. } => "exports".to_string(),
         };
         let text = note.to_string();
         let message = text
