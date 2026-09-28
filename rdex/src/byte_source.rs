@@ -705,6 +705,113 @@ mod tests {
         assert_eq!(at as u64, total);
     }
 
+    /// A source that answers an empty chunk is a gap to `read_into`, never
+    /// a piece to loop on (fix round 2, minor): the read ends with a
+    /// `SliceGap` where the empty piece was, in bounded time.
+    #[test]
+    fn a_source_that_answers_nothing_ends_a_read_with_a_gap() {
+        struct Empty;
+        impl ByteSource for Empty {
+            fn byte_len(&self) -> u64 {
+                0x100
+            }
+            fn chunk_at(&self, at: u64, _max: u64) -> Chunk<'_> {
+                if at < 0x10 {
+                    Chunk::Held(Cow::Borrowed(&[7u8; 0x10][..(0x10 - at) as usize]))
+                } else {
+                    Chunk::Held(Cow::Borrowed(&[]))
+                }
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buffer = [0u8; 0x20];
+            let read = Empty.read_into(0, &mut buffer);
+            let _ = tx.send((read, buffer));
+        });
+        let (read, buffer) = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("read_into on a source answering an empty chunk ends");
+        assert_eq!(
+            read,
+            Err(SliceGap {
+                at: 0x10,
+                kind: GapKind::Absent
+            })
+        );
+        assert_eq!(buffer[..0x10], [7u8; 0x10]);
+    }
+
+    /// A memory that reads from the middle of a page and lends no region
+    /// (fix round 2, minor): `ModuleBytes` names exactly the bytes before
+    /// the first readable one absent, not the whole page.
+    #[test]
+    fn a_page_readable_from_its_middle_is_absent_only_before_it() {
+        struct FromTheMiddle(Vec<u8>);
+        const BASE: u64 = 0x10_0000;
+        const FIRST: u64 = BASE + 0x800;
+        impl MemoryTrait for FromTheMiddle {
+            fn find_region(&self, _addr: u64) -> Option<remu64::memory::MemoryRegionRef<'_>> {
+                None
+            }
+            fn find_region_mut(
+                &mut self,
+                _addr: u64,
+            ) -> Option<remu64::memory::MemoryRegionMut<'_>> {
+                None
+            }
+            fn permissions(&self, _addr: u64) -> remu64::Result<Permission> {
+                Ok(Permission::READ)
+            }
+            fn map(&mut self, _addr: u64, _size: usize, _perms: Permission) -> remu64::Result<()> {
+                Ok(())
+            }
+            fn unmap(&mut self, _addr: u64, _size: usize) -> remu64::Result<()> {
+                Ok(())
+            }
+            fn protect(
+                &mut self,
+                _addr: u64,
+                _size: usize,
+                _perms: Permission,
+            ) -> remu64::Result<()> {
+                Ok(())
+            }
+            fn read(&self, addr: u64, buf: &mut [u8]) -> remu64::Result<()> {
+                let end = FIRST + self.0.len() as u64;
+                if addr < FIRST || addr + buf.len() as u64 > end {
+                    return Err(remu64::EmulatorError::UnmappedMemory {
+                        address: addr.max(FIRST.min(addr)),
+                        size: buf.len(),
+                        kind: remu64::AccessKind::Read,
+                    });
+                }
+                let from = (addr - FIRST) as usize;
+                buf.copy_from_slice(&self.0[from..from + buf.len()]);
+                Ok(())
+            }
+        }
+        let memory = FromTheMiddle(vec![0x5A; 0x1800]);
+        let module = ModuleBytes::new(&memory, BASE, 0x2000);
+        let states: Vec<(char, u64)> = module
+            .chunks(0, 0x2000)
+            .map(|chunk| {
+                let state = match &chunk {
+                    Chunk::Held(_) => 'h',
+                    Chunk::Absent(_) => 'a',
+                    _ => '?',
+                };
+                (state, chunk.len())
+            })
+            .collect();
+        assert_eq!(states.first(), Some(&('a', 0x800)), "{states:?}");
+        assert!(
+            states[1..].iter().all(|&(state, _)| state == 'h'),
+            "{states:?}"
+        );
+        assert_eq!(states.iter().map(|&(_, n)| n).sum::<u64>(), 0x2000);
+    }
+
     #[test]
     fn a_slice_says_why_it_is_not_one() {
         // Two touching runs at 0x1000 and 0x1100, then zero fill.

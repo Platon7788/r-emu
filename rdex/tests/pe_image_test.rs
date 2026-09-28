@@ -1690,3 +1690,93 @@ mod chunk_states {
         }
     }
 }
+
+/// A module read back out of a dump with a hole keeps the hole absent (task
+/// FUZZ-F1 fix round 2, I1): `from_mapped_memory` over a memory holding an
+/// image's pages with one page of `.data` left out answers that page
+/// `Absent` — never `Zero` — through `chunks`, `read_into` and `slice`, as
+/// `ModuleBytes` over the same memory does. The two agree byte by byte:
+/// held bytes are equal, a byte the image calls zero fill reads zero from
+/// the memory, and every byte the memory does not hold is one the image
+/// does not either (`Absent`, or `Unmapped` where no section claims it).
+#[test]
+fn a_dumps_hole_is_absent_through_the_image_and_through_the_memory() {
+    use rdex::byte_source::{ByteSource, Chunk, GapKind, ModuleBytes};
+    let data: Vec<u8> = (0..0x3000u32).map(|i| (i % 251) as u8 | 1).collect();
+    let file = Fixture::x64()
+        .section(Section::text(vec![0xC3; 0x10]))
+        .section(Section::data(data))
+        .size_of_image(0x6000)
+        .build();
+    let image = PeImage::load(&file).expect("loads");
+    let base = image.base();
+    let mut memory = OwnedMemory::new();
+    image.map_into(&mut memory).expect("maps");
+    let data_rva = u64::from(pe_fixture::DATA_RVA);
+    let hole = data_rva + 0x1000;
+    memory.unmap(base + hole, 0x1000).expect("the hole");
+    let back = PeImage::from_mapped_memory(&memory, base).expect("reads back");
+    let module = ModuleBytes::new(&memory, base, image.size_of_image());
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum State {
+        Byte(u8),
+        Zero,
+        Absent,
+        Unmapped,
+    }
+    fn walk<'a>(chunks: impl Iterator<Item = Chunk<'a>>) -> Vec<State> {
+        let mut states = Vec::new();
+        for chunk in chunks {
+            match chunk {
+                Chunk::Held(bytes) => states.extend(bytes.iter().map(|&b| State::Byte(b))),
+                Chunk::Zero(n) => states.extend(std::iter::repeat_n(State::Zero, n as usize)),
+                Chunk::Absent(n) => states.extend(std::iter::repeat_n(State::Absent, n as usize)),
+                Chunk::Unmapped(n) => {
+                    states.extend(std::iter::repeat_n(State::Unmapped, n as usize))
+                }
+                other => panic!("a dump's module answered {other:?}"),
+            }
+        }
+        states
+    }
+    let len = image.size_of_image();
+    let from_image = walk(back.chunks(0, len));
+    let from_memory = walk(module.chunks(0, len));
+    assert_eq!(from_image.len(), from_memory.len());
+    // The headers are left out: from_mapped_memory rewrites each section's
+    // raw pointer and size to its own RVA (its documented answer).
+    let first = image
+        .sections()
+        .iter()
+        .map(|s| s.rva as usize)
+        .min()
+        .unwrap_or(0);
+    for (rva, (a, b)) in from_image.iter().zip(&from_memory).enumerate().skip(first) {
+        let agree = match (a, b) {
+            (State::Byte(x), State::Byte(y)) => x == y,
+            (State::Zero, State::Byte(0) | State::Zero) => true,
+            (State::Byte(0), State::Zero) => true,
+            (State::Absent, State::Absent) => true,
+            (State::Unmapped, State::Absent) => true,
+            _ => false,
+        };
+        assert!(
+            agree,
+            "RVA {rva:#x}: the image read back answers {a:?}, the memory {b:?}"
+        );
+    }
+    let hole_range = hole as usize..hole as usize + 0x1000;
+    assert!(
+        from_image[hole_range.clone()]
+            .iter()
+            .all(|&s| s == State::Absent)
+    );
+    let mut buffer = [0u8; 0x20];
+    let gap = back
+        .read_into(hole - 0x10, &mut buffer)
+        .expect_err("a read into the hole");
+    assert_eq!((gap.at, gap.kind), (hole, GapKind::Absent));
+    let gap = back.slice(hole, 8).expect_err("a slice of the hole");
+    assert_eq!((gap.at, gap.kind), (hole, GapKind::Absent));
+}

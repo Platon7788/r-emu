@@ -849,8 +849,11 @@ mod tests {
 
         /// Runs over one shared buffer — the same range, overlapping
         /// ranges, owned runs between — written and covered at random:
-        /// every read is the flat model's, and the shared buffer never
-        /// changes (addendum 3).
+        /// every read is the flat model's, the shared buffer never changes
+        /// (addendum 3), and what the writes cost is bounded by the words
+        /// they touch: no run is split, and at most sixteen bytes are stored
+        /// per word written (fix round 2, C1 — the assertion that would have
+        /// caught a split per relocation site).
         #[test]
         fn shared_runs_written_at_random_read_as_the_flat_model(
             ranges in proptest::collection::vec((0usize..0x300, 1usize..0x180, proptest::bool::ANY), 1..6),
@@ -875,6 +878,10 @@ mod tests {
                 pieces.push((rva, bytes));
             }
             let mut image = SparseImage::from_runs(len, pieces);
+            let (runs_before, stored_before) = cost(&image);
+            let words = |at: usize, n: usize| (at + n).div_ceil(8) - at / 8;
+            let touched: usize = covers.iter().map(|&(at, n)| words(at, n.min(len - at))).sum::<usize>()
+                + writes.iter().map(|(at, bytes)| words(*at, bytes.len())).sum::<usize>();
             image.cover(covers.iter().map(|&(at, n)| (at, (at + n).min(len))));
             for (at, bytes) in &writes {
                 let fits = at + bytes.len() <= len;
@@ -886,7 +893,28 @@ mod tests {
             proptest::prop_assert_eq!(image.to_flat(), model);
             proptest::prop_assert_eq!(file.as_ref(), &original);
             proptest::prop_assert!(image.extents.windows(2).all(|w| w[0].end() <= w[1].start()));
+            let (runs_after, stored_after) = cost(&image);
+            proptest::prop_assert!(
+                runs_after <= runs_before,
+                "the writes split the runs: {} before, {} after", runs_before, runs_after
+            );
+            proptest::prop_assert!(
+                stored_after - stored_before <= 16 * touched,
+                "the writes stored {} bytes for {} words", stored_after - stored_before, touched
+            );
         }
+    }
+
+    /// What an image's storage costs: its runs, and the bytes it owns (a
+    /// shared run's bytes are the file's, held once).
+    fn cost(image: &SparseImage) -> (usize, usize) {
+        let owned = image
+            .extents
+            .iter()
+            .filter(|e| matches!(e.bytes, Bytes::Owned(_)))
+            .map(|e| e.bytes.len())
+            .sum();
+        (image.extents.len(), owned)
     }
 
     #[test]

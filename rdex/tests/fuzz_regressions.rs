@@ -322,6 +322,14 @@ fn bless_the_pe_image_inputs() {
         "sections-overlap-raw-ranges",
         &fuzz_oracles::image::aliasing_image(256, 0x10000, 0x200),
     );
+    // Fix round 2, C1: the review's input — 16 sections over one blob of 126
+    // pages, and a DIR64 entry every 16 bytes of every page of every section
+    // (516,096): moving it split a shared run at every site.
+    write(
+        "tests/fuzz_regressions/pe_image",
+        "relocations-over-shared-sections",
+        &fuzz_oracles::image::relocated_aliasing_image(16, 126, 256),
+    );
     // Round 1: a PE32 of 1 GiB whose code is one `ret` at its entry point —
     // the x86 call walk kept a bit for every byte of SizeOfImage.
     let mut pe32 = Fixture::x86()
@@ -551,6 +559,44 @@ fn each_clr_metadata_finding_keeps_its_fix_without_the_host() {
 /// raw range of the file, each at its own RVA — 768 MiB of image from a
 /// 2.6 MB file. The load holds the file once, not once per section: held to
 /// the image oracle's file bound, `8 × file + 256 × sections + 8 MiB`.
+/// The 65,535-section inputs of fix rounds 1 and 2 through every door of the
+/// image oracle, held to its bound, which follows the file (task FUZZ-F1
+/// fix round 2, I2 and I3): sections that all map one 12 KiB raw range, and
+/// sections whose raw data is all past the end of the file.
+#[test]
+fn sixty_five_thousand_aliasing_sections_hold_to_the_oracle() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let file = fuzz_oracles::image::aliasing_image(u16::MAX, 0x3000, 0);
+    report_every_door("65,535 aliasing sections", &file);
+}
+
+/// See [`sixty_five_thousand_aliasing_sections_hold_to_the_oracle`].
+#[test]
+fn sixty_five_thousand_truncated_sections_hold_to_the_oracle() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let file = fuzz_oracles::image::truncated_sections_image(u16::MAX);
+    report_every_door("65,535 truncated sections", &file);
+}
+
+/// `check(file)`, every door's peak and CPU printed, `Ok` required.
+fn report_every_door(name: &str, file: &[u8]) {
+    let clock = std::time::Instant::now();
+    let checked = fuzz_oracles::image::check(file);
+    eprintln!(
+        "{name}: a file of {} bytes, {:?} in all",
+        file.len(),
+        clock.elapsed()
+    );
+    match checked {
+        Ok(checked) => {
+            for (door, d) in &checked.doors {
+                eprintln!("  {door}: peak {} B, {:?}", d.usage.peak, d.cpu);
+            }
+        }
+        Err(finding) => panic!("{name}: {finding}"),
+    }
+}
+
 #[test]
 fn sections_aliasing_one_raw_range_hold_the_file_once() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());

@@ -18,33 +18,28 @@
 //! copies: before round 1 the page walks followed the `SizeOfImage` the
 //! header declared.
 //!
-//! # The bounds
+//! # The bound
 //!
-//! Two, because two kinds of door read two kinds of input (task FUZZ-F1 fix
-//! round 1, addendum 3):
+//! One, over every door, and it follows the file (task FUZZ-F1 fix round 2,
+//! I3):
 //!
-//! * **A door over the file** — `load`, `load_lenient`, `load_at`, the
-//!   relocation walk, type recovery over the loaded image — may hold
+//! > `8 × the file's length + 256 × its section count + 8 MiB`
 //!
-//!   > `8 × the file's length + 256 × its section count + 8 MiB`
-//!
-//!   ([`bound`]): what the file holds, never what the loader chose to copy.
-//!   Until addendum 3 the bound was four times the bytes the loader copies,
-//!   and a file whose sections all map one raw range made that grow with
-//!   the attack: 4,096 sections over one page of a 168 KB file declared
-//!   16 MiB of copies, and the bound followed.
-//! * **A door over a memory** — `from_mapped_memory` and type recovery from
-//!   memory, over the image as memory and over a dump of it — may hold
-//!
-//!   > `4 × the bytes the memory holds, in pages + 256 × the section count + 8 MiB`
-//!
-//!   ([`memory_bound`]): a memory's pages are what it holds, each once.
+//! ([`bound`]): what the file holds, never what the loader chose to copy,
+//! nor what a memory holding the loaded image holds. Fix round 1 held the
+//! doors over a memory to four times the pages that memory holds, and a
+//! file whose 65,535 sections all map one raw range makes those pages 768
+//! MiB from 2.6 MB: `from_mapped_memory` reached 1.63 GB and type recovery
+//! from memory 2.45 GB, and passed. A reader of a memory holds each distinct
+//! page once, as the loader holds the file once.
 //!
 //! The constant covers what no input can grow: the header span
 //! `from_mapped_memory` keeps in one run (at most 2.6 MB, the format's own
 //! limit) and the readers' fixed tables. Before task FUZZ-F1 a 1.5 KB file
 //! declaring 1 GiB held 1 GiB in the first door and 3 GiB in type recovery
 //! from memory (`benches/image_memory.recorded`).
+//!
+//! The CPU bound, [`WORK`], is linear in the file's length too.
 
 use rdex::pe_image::PeImage;
 use remu64::Permission;
@@ -143,12 +138,6 @@ pub fn held_pages(image: &PeImage) -> u64 {
     pages * 4096
 }
 
-/// The bound a door over a memory holding `image` is held to: see the
-/// module documentation.
-pub fn memory_bound(image: &PeImage, file: &[u8]) -> u64 {
-    4 * held_pages(image) + 256 * section_count(file) + BASE
-}
-
 /// The most a dump built for the dump doors may hold: 64 MiB. A dump of an
 /// image whose sections alias one raw range would be the whole aliased
 /// extent, which is the test's allocation and not the reader's.
@@ -243,7 +232,6 @@ pub fn check(file: &[u8]) -> Result<Checked, String> {
     super::alloc::assert_installed("pe_image");
     let present = present_pages(file);
     let limit = bound(file);
-    let mut memory_limit = limit;
     let mut doors: Vec<(&'static str, Door)> = Vec::new();
     let (strict, measured) = door(|| PeImage::load(file));
     doors.push(("PeImage::load", measured));
@@ -252,7 +240,17 @@ pub fn check(file: &[u8]) -> Result<Checked, String> {
     let mut size_of_image = 0;
     if let Ok((image, _)) = loaded {
         size_of_image = image.size_of_image();
-        memory_limit = memory_bound(&image, file);
+        // The image's bytes walked through the read API, as a scanner walks
+        // them (fix round 2, I2): one chunk after another, to its end.
+        let (out, measured) = door(|| {
+            use rdex::byte_source::ByteSource as _;
+            image
+                .chunks(0, image.size_of_image())
+                .map(|chunk| chunk.len())
+                .sum::<u64>()
+        });
+        drop(out);
+        doors.push(("ByteSource::chunks", measured));
         let memory = image.as_memory();
         let base = image.base();
         let (out, measured) = door(|| PeImage::from_mapped_memory(&memory, base));
@@ -289,16 +287,9 @@ pub fn check(file: &[u8]) -> Result<Checked, String> {
     let mut over: Vec<String> = doors
         .iter()
         .filter_map(|(name, d)| {
-            let over_memory = name.contains("memory");
-            let limit = if over_memory { memory_limit } else { limit };
             (d.usage.peak as u64 > limit).then(|| {
-                let rule = if over_memory {
-                    "4 per byte the memory holds, in pages, 256 per section, and 8 MiB"
-                } else {
-                    "8 per byte of the file, 256 per section, and 8 MiB"
-                };
                 format!(
-                    "{name}: a file of {} bytes and {sections} sections held {} bytes at its peak, above the bound of {limit} ({rule})",
+                    "{name}: a file of {} bytes and {sections} sections held {} bytes at its peak, above the bound of {limit} (8 per byte of the file, 256 per section, and 8 MiB)",
                     file.len(),
                     d.usage.peak
                 )
@@ -308,9 +299,9 @@ pub fn check(file: &[u8]) -> Result<Checked, String> {
     let cpu: std::time::Duration = doors.iter().map(|(_, d)| d.cpu).sum();
     if let Err(finding) = super::work::hold(
         "pe_image",
-        "bytes the loader copies, in pages",
+        "bytes of the file",
         cpu,
-        present,
+        file.len() as u64,
         WORK,
     ) {
         let slowest = doors
@@ -416,4 +407,141 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
                 .build(),
         ),
     ]
+}
+
+/// A PE32+ whose `sections` sections all map one blob of `pages` pages, and
+/// whose `.reloc` gives every page of every section `per_page` `DIR64`
+/// entries, spread evenly over the page (task FUZZ-F1 fix round 2, C1): one
+/// relocation site per stretch of address space the aliasing multiplies,
+/// each written when the image is moved, none touching the next. The
+/// review's input is `relocated_aliasing_image(16, 126, 256)`: 516,096
+/// sites, one every 16 bytes.
+pub fn relocated_aliasing_image(sections: u16, pages: u32, per_page: u32) -> Vec<u8> {
+    assert!(
+        per_page > 0 && per_page <= 512 && (4096 / per_page).is_multiple_of(8),
+        "a page holds at most 512 words, evenly spread"
+    );
+    let stride = 4096 / per_page;
+    let n = u32::from(sections) + 1;
+    let table = 0x40 + 4 + 20 + 240;
+    let headers = (table + 40 * n).next_multiple_of(0x200);
+    let extent = pages * 0x1000;
+    let blob = extent;
+    let first_rva = headers.next_multiple_of(0x1000);
+    let reloc_rva = first_rva + u32::from(sections) * extent;
+    let mut reloc = Vec::new();
+    for s in 0..u32::from(sections) {
+        for p in 0..pages {
+            reloc.extend_from_slice(&(first_rva + s * extent + p * 0x1000).to_le_bytes());
+            reloc.extend_from_slice(&(8 + 2 * per_page).to_le_bytes());
+            for w in 0..per_page {
+                reloc.extend_from_slice(&((10u16 << 12) | (w * stride) as u16).to_le_bytes());
+            }
+        }
+    }
+    let reloc_raw = (reloc.len() as u32).next_multiple_of(0x200);
+    let reloc_extent = reloc_raw.next_multiple_of(0x1000);
+    let size_of_image = reloc_rva + reloc_extent;
+    let mut file = vec![0u8; (headers + blob + reloc_raw) as usize];
+    let put16 = |file: &mut Vec<u8>, at: u32, v: u16| {
+        file[at as usize..at as usize + 2].copy_from_slice(&v.to_le_bytes())
+    };
+    let put32 = |file: &mut Vec<u8>, at: u32, v: u32| {
+        file[at as usize..at as usize + 4].copy_from_slice(&v.to_le_bytes())
+    };
+    file[0] = b'M';
+    file[1] = b'Z';
+    put32(&mut file, 0x3c, 0x40);
+    file[0x40..0x44].copy_from_slice(b"PE\0\0");
+    let coff = 0x44;
+    put16(&mut file, coff, 0x8664);
+    put16(&mut file, coff + 2, n as u16);
+    put16(&mut file, coff + 16, 240);
+    put16(&mut file, coff + 18, 0x2022);
+    let optional = coff + 20;
+    put16(&mut file, optional, 0x20b);
+    file[optional as usize + 24..optional as usize + 32]
+        .copy_from_slice(&0x1_4000_0000u64.to_le_bytes());
+    put32(&mut file, optional + 32, 0x1000);
+    put32(&mut file, optional + 36, 0x200);
+    put32(&mut file, optional + 56, size_of_image);
+    put32(&mut file, optional + 60, headers);
+    put16(&mut file, optional + 70, 0x0040);
+    put32(&mut file, optional + 108, 16);
+    // IMAGE_DIRECTORY_ENTRY_BASERELOC.
+    put32(&mut file, optional + 112 + 5 * 8, reloc_rva);
+    put32(&mut file, optional + 112 + 5 * 8 + 4, reloc.len() as u32);
+    for i in 0..u32::from(sections) {
+        let at = table + 40 * i;
+        file[at as usize..at as usize + 5].copy_from_slice(b".alia");
+        put32(&mut file, at + 8, extent);
+        put32(&mut file, at + 12, first_rva + i * extent);
+        put32(&mut file, at + 16, blob);
+        put32(&mut file, at + 20, headers);
+        put32(&mut file, at + 36, 0x4000_0040);
+    }
+    let at = table + 40 * u32::from(sections);
+    file[at as usize..at as usize + 6].copy_from_slice(b".reloc");
+    put32(&mut file, at + 8, reloc.len() as u32);
+    put32(&mut file, at + 12, reloc_rva);
+    put32(&mut file, at + 16, reloc_raw);
+    put32(&mut file, at + 20, headers + blob);
+    put32(&mut file, at + 36, 0x4200_0040);
+    for (i, byte) in file[headers as usize..(headers + blob) as usize]
+        .iter_mut()
+        .enumerate()
+    {
+        *byte = (i as u8) | 0x41;
+    }
+    let start = (headers + blob) as usize;
+    file[start..start + reloc.len()].copy_from_slice(&reloc);
+    file
+}
+
+/// A PE32+ of `sections` sections, each a page at its own RVA declaring
+/// 0x200 bytes of raw data at the file's end — a file that stops at its
+/// headers (task FUZZ-F1 fix round 2, I2): loaded leniently, every section
+/// is a truncated tail, and a reader that looks every tail up in turn
+/// costs `sections²`.
+pub fn truncated_sections_image(sections: u16) -> Vec<u8> {
+    let n = u32::from(sections);
+    let table = 0x40 + 4 + 20 + 240;
+    let headers = (table + 40 * n).next_multiple_of(0x200);
+    let first_rva = headers.next_multiple_of(0x1000);
+    let size_of_image = first_rva + n * 0x1000;
+    let mut file = vec![0u8; headers as usize];
+    let put16 = |file: &mut Vec<u8>, at: u32, v: u16| {
+        file[at as usize..at as usize + 2].copy_from_slice(&v.to_le_bytes())
+    };
+    let put32 = |file: &mut Vec<u8>, at: u32, v: u32| {
+        file[at as usize..at as usize + 4].copy_from_slice(&v.to_le_bytes())
+    };
+    file[0] = b'M';
+    file[1] = b'Z';
+    put32(&mut file, 0x3c, 0x40);
+    file[0x40..0x44].copy_from_slice(b"PE\0\0");
+    let coff = 0x44;
+    put16(&mut file, coff, 0x8664);
+    put16(&mut file, coff + 2, sections);
+    put16(&mut file, coff + 16, 240);
+    put16(&mut file, coff + 18, 0x2022);
+    let optional = coff + 20;
+    put16(&mut file, optional, 0x20b);
+    file[optional as usize + 24..optional as usize + 32]
+        .copy_from_slice(&0x1_4000_0000u64.to_le_bytes());
+    put32(&mut file, optional + 32, 0x1000);
+    put32(&mut file, optional + 36, 0x200);
+    put32(&mut file, optional + 56, size_of_image);
+    put32(&mut file, optional + 60, headers);
+    put32(&mut file, optional + 108, 16);
+    for i in 0..n {
+        let at = table + 40 * i;
+        file[at as usize..at as usize + 5].copy_from_slice(b".trun");
+        put32(&mut file, at + 8, 0x1000);
+        put32(&mut file, at + 12, first_rva + i * 0x1000);
+        put32(&mut file, at + 16, 0x200);
+        put32(&mut file, at + 20, headers);
+        put32(&mut file, at + 36, 0x4000_0040);
+    }
+    file
 }
