@@ -1,7 +1,7 @@
 # How often each cancellable door asks its probe over one full run, on
 # fixed inputs (task R8 fix round 1, F2). Generated: never edit by hand.
 #   RDEX_CANCEL_ASKS_BLESS=1 cargo test -p rdex --test cancel_latency every_door_asks
-sources-digest: c5a270fcec987c2fa16a703283d6321c99af54ce4cc7b4cbe83ccf19ac40a267
+sources-digest: 4a99ed89755acf1b21f19b19c2b2337f143b46677e801692a2071a699375d0e2
 input mshtml.dll: 24055808 bytes, sha256 fb55c42faf7e8ba9
 input SysWOW64/mshtml.dll: 18688000 bytes, sha256 c5d55311b668c263
 input mscorlib.dll: 5445432 bytes, sha256 5bffb20e1217bad3
@@ -11,8 +11,8 @@ FunctionMap::of_parsed_with on mshtml.dll: 6863 asks
 FunctionMap::of_parsed_with on SysWOW64/mshtml.dll: 14655 asks
 FunctionMap::of_with_type_recovery_with on mshtml.dll: 7725 asks
 FunctionMap::of_with_type_recovery_with on SysWOW64/mshtml.dll: 15511 asks
-FunctionMap::of_file_with on mshtml.dll: 7755 asks
-FunctionMap::of_file_with on SysWOW64/mshtml.dll: 15535 asks
+FunctionMap::of_file_with on mshtml.dll: 7758 asks
+FunctionMap::of_file_with on SysWOW64/mshtml.dll: 15537 asks
 FunctionMap::of_file_with on mscorlib.dll: 54 asks
 rtti::recover_types_with on mshtml.dll: 861 asks
 rtti::recover_types_with on SysWOW64/mshtml.dll: 855 asks

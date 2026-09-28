@@ -6,7 +6,8 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ops::Range;
+use std::ops::{Deref, Range};
+use std::sync::Arc;
 
 use remu64::memory::{MemoryTrait, Stretch};
 
@@ -112,8 +113,39 @@ impl SectionView<'_> {
 /// in.
 pub(crate) struct SectionBytes<'a> {
     len: usize,
-    segments: Vec<(usize, Cow<'a, [u8]>)>,
+    segments: Vec<(usize, Segment<'a>)>,
 }
+
+/// One segment's bytes: borrowed from an image, owned, or a range of pages
+/// read out of guest memory that every section claiming them shares (task
+/// FUZZ-F1 fix round 1, addendum 3: 4,096 section headers over one 16 KiB
+/// region of a dump were 4,096 copies of it, 136 MB at the peak).
+pub(crate) enum Segment<'a> {
+    /// Borrowed from an image, or owned.
+    Cow(Cow<'a, [u8]>),
+    /// `range` of pages read once.
+    Shared(Arc<Vec<u8>>, Range<usize>),
+}
+
+impl<'a> From<Cow<'a, [u8]>> for Segment<'a> {
+    fn from(bytes: Cow<'a, [u8]>) -> Self {
+        Segment::Cow(bytes)
+    }
+}
+
+impl Deref for Segment<'_> {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Segment::Cow(bytes) => bytes,
+            Segment::Shared(pages, range) => &pages[range.clone()],
+        }
+    }
+}
+
+/// What a cancelled read hands its graveyard: the buffers its segments
+/// owned, and its shares of pages read once.
+pub(crate) type Buried = (Vec<Vec<u8>>, Vec<Arc<Vec<u8>>>);
 
 /// How many words of zero fill a scan of words reads on each side of the
 /// bytes held: the widest pattern a scanner matches over consecutive words
@@ -126,7 +158,7 @@ static ZERO_BYTE: u8 = 0;
 impl<'a> SectionBytes<'a> {
     /// `len` bytes holding `segments` (each inside `0..len`, ascending,
     /// disjoint; empty ones dropped).
-    pub fn new(len: usize, mut segments: Vec<(usize, Cow<'a, [u8]>)>) -> Self {
+    pub fn new(len: usize, mut segments: Vec<(usize, Segment<'a>)>) -> Self {
         segments.retain(|(_, bytes)| !bytes.is_empty());
         debug_assert!(segments.iter().all(|(at, b)| at + b.len() <= len));
         debug_assert!(segments.windows(2).all(|w| w[0].0 + w[0].1.len() <= w[1].0));
@@ -136,7 +168,7 @@ impl<'a> SectionBytes<'a> {
     /// Every byte held: `bytes` as the whole extent (a test's section).
     #[cfg(test)]
     pub fn whole(bytes: Cow<'a, [u8]>) -> Self {
-        SectionBytes::new(bytes.len(), vec![(0, bytes)])
+        SectionBytes::new(bytes.len(), vec![(0, Segment::Cow(bytes))])
     }
 
     /// The extent's length: the section's mapped size, as the flat bytes'
@@ -146,19 +178,19 @@ impl<'a> SectionBytes<'a> {
     }
 
     /// The segments held.
-    pub fn segments(&self) -> &[(usize, Cow<'a, [u8]>)] {
+    pub fn segments(&self) -> &[(usize, Segment<'a>)] {
         &self.segments
     }
 
     /// The segments' bytes, for a cancelled read to hand to its graveyard.
-    pub fn into_owned_segments(self) -> Vec<Vec<u8>> {
-        self.segments
-            .into_iter()
-            .filter_map(|(_, bytes)| match bytes {
-                Cow::Owned(bytes) => Some(bytes),
-                Cow::Borrowed(_) => None,
-            })
-            .collect()
+    pub fn into_owned_segments(self, buried: &mut Buried) {
+        for (_, bytes) in self.segments {
+            match bytes {
+                Segment::Cow(Cow::Owned(bytes)) => buried.0.push(bytes),
+                Segment::Cow(Cow::Borrowed(_)) => {}
+                Segment::Shared(pages, _) => buried.1.push(pages),
+            }
+        }
     }
 
     /// The index of the first segment that ends after `at`.
@@ -170,7 +202,7 @@ impl<'a> SectionBytes<'a> {
     /// The segment holding `at`, as `(start, bytes)`.
     fn segment_at(&self, at: usize) -> Option<(usize, &[u8])> {
         let (start, bytes) = self.segments.get(self.first_ending_after(at))?;
-        (*start <= at).then_some((*start, bytes.as_ref()))
+        (*start <= at).then_some((*start, &**bytes))
     }
 
     /// Copy the bytes at `at` into `into`, zero where nothing is held;
@@ -427,7 +459,7 @@ impl<'a> Module<'a> {
                 .image()
                 .stretches(start..end)
                 .into_iter()
-                .map(|(rva, bytes)| (rva - start, bytes))
+                .map(|(rva, bytes)| (rva - start, Segment::Cow(bytes)))
                 .collect();
             let is_code = section.characteristics & SCN_EXECUTE != 0;
             sections.push(SectionView {
@@ -537,9 +569,20 @@ impl<'a> Module<'a> {
         if machine != MACHINE_AMD64 && machine != MACHINE_I386 {
             return Err(PeRttiError::UnsupportedMachine { machine });
         }
-        let mut sections = Vec::new();
-        let mut missing = Vec::new();
-        let mut stride = checkpoint.stride(cancel::PER_READ);
+        // The section table first; the pages after, each read once however
+        // many sections claim it (task FUZZ-F1 fix round 1, addendum 3: a
+        // table may point any number of sections at one region, and a read
+        // per section held one copy of it per section).
+        struct Header {
+            name: String,
+            rva: u32,
+            end: u32,
+            raw_size: u32,
+            characteristics: u32,
+            scanned: bool,
+            is_code: bool,
+        }
+        let mut table_entries = Vec::new();
         for index in 0..headers.section_count {
             let header = table + u64::from(index) * 40;
             let mut raw = [0u8; 40];
@@ -560,66 +603,152 @@ impl<'a> Module<'a> {
             if end <= rva {
                 continue;
             }
-            let scanned = should_scan(characteristics, raw_size, options);
-            let is_code = characteristics & SCN_EXECUTE != 0;
-            // The pages the memory holds that hold something (task
-            // FUZZ-F1): a page of zeros, or one the memory does not hold, is
-            // zero fill the view does not store. What this costs is the
-            // section's non-zero pages, whatever its header claims.
-            let mut segments: Vec<(usize, Cow<'_, [u8]>)> = Vec::new();
+            table_entries.push(Header {
+                name,
+                rva,
+                end,
+                raw_size,
+                characteristics,
+                scanned: should_scan(characteristics, raw_size, options),
+                is_code: characteristics & SCN_EXECUTE != 0,
+            });
+        }
+        // The ranges read: the union of the sections a scan reads, sorted,
+        // touching ranges joined.
+        let mut wanted: Vec<(u32, u32)> = table_entries
+            .iter()
+            .filter(|entry| entry.scanned || entry.is_code)
+            .map(|entry| (entry.rva, entry.end))
+            .collect();
+        wanted.sort_unstable();
+        let mut ranges: Vec<(u32, u32)> = Vec::new();
+        for (start, end) in wanted {
+            match ranges.last_mut() {
+                Some(last) if start <= last.1 => last.1 = last.1.max(end),
+                _ => ranges.push((start, end)),
+            }
+        }
+        // The pages the memory holds that hold something (task FUZZ-F1): a
+        // page of zeros, or one the memory does not hold, is zero fill no
+        // run stores. What this costs is the non-zero pages of the ranges,
+        // whatever the section headers claim. `held` is runs of them as
+        // `(rva, pages)`; `absent` the `(rva, length)` ranges the memory
+        // does not hold.
+        let mut held: Vec<(u32, Arc<Vec<u8>>)> = Vec::new();
+        let mut absent: Vec<(u32, u32)> = Vec::new();
+        let mut run: Option<(u32, Vec<u8>)> = None;
+        let finish = |run: &mut Option<(u32, Vec<u8>)>, held: &mut Vec<(u32, Arc<Vec<u8>>)>| {
+            if let Some((at, pages)) = run.take() {
+                held.push((at, Arc::new(pages)));
+            }
+        };
+        let note_absent = |absent: &mut Vec<(u32, u32)>, at: u32, len: u32| match absent.last_mut()
+        {
+            Some((start, length)) if *start + *length == at => *length += len,
+            _ => absent.push((at, len)),
+        };
+        let mut stride = checkpoint.stride(cancel::PER_READ);
+        let mut page = [0u8; PAGE as usize];
+        for (start, end) in ranges {
+            let mut at = start;
+            while at < end {
+                if stride.tick() {
+                    finish(&mut run, &mut held);
+                    checkpoint.bury(held);
+                    return Err(PeRttiError::Cancelled);
+                }
+                // What the memory knows without a read (task FUZZ-F1 round
+                // 1): whole pages it does not map are one absent range, and
+                // whole pages it maps as zeros are zero fill — each stepped
+                // over in one move, so the walk's work follows the pages the
+                // memory holds, not the extent the section headers claim.
+                let whole_pages_to = |stretch_end: u64| {
+                    let stop = stretch_end.saturating_sub(base).min(u64::from(end));
+                    let stop = u32::try_from(stop).unwrap_or(end);
+                    let stop = start + (stop.saturating_sub(start) / PAGE) * PAGE;
+                    (stop > at).then_some(stop)
+                };
+                match memory.stretch_at(base + u64::from(at)) {
+                    Stretch::Absent { end: gone } => {
+                        if let Some(stop) = whole_pages_to(gone) {
+                            finish(&mut run, &mut held);
+                            note_absent(&mut absent, at, stop - at);
+                            at = stop;
+                            continue;
+                        }
+                    }
+                    Stretch::Zero { end: zero } => {
+                        if let Some(stop) = whole_pages_to(zero) {
+                            finish(&mut run, &mut held);
+                            at = stop;
+                            continue;
+                        }
+                    }
+                    _ => {}
+                }
+                let len = PAGE.min(end - at);
+                let into = &mut page[..len as usize];
+                if memory.read(base + u64::from(at), into).is_err() {
+                    finish(&mut run, &mut held);
+                    note_absent(&mut absent, at, len);
+                } else if into.iter().any(|&b| b != 0) {
+                    match &mut run {
+                        Some((first, pages))
+                            if *first as usize + pages.len() == at as usize
+                                && pages.len() < SEGMENT_RUN =>
+                        {
+                            pages.extend_from_slice(into);
+                        }
+                        _ => {
+                            finish(&mut run, &mut held);
+                            run = Some((at, into.to_vec()));
+                        }
+                    }
+                } else {
+                    finish(&mut run, &mut held);
+                }
+                at += len;
+            }
+            finish(&mut run, &mut held);
+        }
+        // Each section: the runs and absent ranges inside its extent, the
+        // runs shared rather than copied.
+        let mut sections = Vec::with_capacity(table_entries.len());
+        let mut missing = Vec::new();
+        for entry in table_entries {
+            let Header {
+                name,
+                rva,
+                end,
+                raw_size,
+                characteristics,
+                scanned,
+                is_code,
+            } = entry;
+            let mut segments: Vec<(usize, Segment<'_>)> = Vec::new();
             if scanned || is_code {
-                let mut page = [0u8; PAGE as usize];
-                let mut at = rva;
-                while at < end {
-                    if stride.tick() {
-                        checkpoint.bury(segments);
-                        bury_sections(checkpoint, sections);
-                        return Err(PeRttiError::Cancelled);
+                let first =
+                    held.partition_point(|(at, pages)| *at as usize + pages.len() <= rva as usize);
+                for (at, pages) in &held[first..] {
+                    if *at >= end {
+                        break;
                     }
-                    // What the memory knows without a read (task FUZZ-F1
-                    // round 1): whole pages it does not map are one missing
-                    // range, and whole pages it maps as zeros are zero fill
-                    // — each stepped over in one move, so the walk's work
-                    // follows the pages the memory holds, not the extent the
-                    // section header claims.
-                    let whole_pages_to = |stretch_end: u64| {
-                        let stop = stretch_end.saturating_sub(base).min(u64::from(end));
-                        let stop = u32::try_from(stop).unwrap_or(end);
-                        let stop = rva + (stop.saturating_sub(rva) / PAGE) * PAGE;
-                        (stop > at).then_some(stop)
-                    };
-                    match memory.stretch_at(base + u64::from(at)) {
-                        Stretch::Absent { end: gone } => {
-                            if let Some(stop) = whole_pages_to(gone) {
-                                note_missing(&mut missing, &name, at, stop - at);
-                                at = stop;
-                                continue;
-                            }
-                        }
-                        Stretch::Zero { end: zero } => {
-                            if let Some(stop) = whole_pages_to(zero) {
-                                at = stop;
-                                continue;
-                            }
-                        }
-                        _ => {}
+                    let (at, run_end) = (*at as usize, *at as usize + pages.len());
+                    let from = at.max(rva as usize);
+                    let to = run_end.min(end as usize);
+                    segments.push((
+                        from - rva as usize,
+                        Segment::Shared(Arc::clone(pages), from - at..to - at),
+                    ));
+                }
+                let first = absent.partition_point(|(at, len)| at + len <= rva);
+                for &(at, len) in &absent[first..] {
+                    if at >= end {
+                        break;
                     }
-                    let len = PAGE.min(end - at);
-                    let into = &mut page[..len as usize];
-                    if memory.read(base + u64::from(at), into).is_err() {
-                        note_missing(&mut missing, &name, at, len);
-                    } else if into.iter().any(|&b| b != 0) {
-                        let offset = (at - rva) as usize;
-                        match segments.last_mut() {
-                            Some((start, Cow::Owned(bytes)))
-                                if *start + bytes.len() == offset && bytes.len() < SEGMENT_RUN =>
-                            {
-                                bytes.extend_from_slice(into);
-                            }
-                            _ => segments.push((offset, Cow::Owned(into.to_vec()))),
-                        }
-                    }
-                    at += len;
+                    let from = at.max(rva);
+                    let to = (at + len).min(end);
+                    note_missing(&mut missing, &name, from, to - from);
                 }
             }
             sections.push(SectionView {
@@ -632,6 +761,7 @@ impl<'a> Module<'a> {
                 writable: characteristics & SCN_WRITE != 0,
             });
         }
+        drop(held);
         // The module's pages read as an image, once: for the Guard CF table
         // and for the import reader (task R8: this was two loads of the same
         // pages, 274 ms each for `msedge.dll`).
@@ -1094,11 +1224,11 @@ impl Module<'_> {
 /// The bytes a cancelled read of a module had copied, handed to the
 /// checkpoint's graveyard (task R8).
 fn bury_sections(checkpoint: &Checkpoint<'_>, sections: Vec<SectionView<'_>>) {
-    let owned: Vec<Vec<u8>> = sections
-        .into_iter()
-        .flat_map(|section| section.bytes.into_owned_segments())
-        .collect();
-    checkpoint.bury(owned);
+    let mut buried: Buried = (Vec::new(), Vec::new());
+    for section in sections {
+        section.bytes.into_owned_segments(&mut buried);
+    }
+    checkpoint.bury(buried);
 }
 
 /// Every aligned `width`-byte word of `bytes` that is not zero fill far from

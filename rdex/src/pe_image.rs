@@ -108,7 +108,9 @@ use crate::diagnostics::{self, Diagnostics, Refusal, Severity};
 use crate::minidump_memory::protection_to_permission;
 use crate::pe_load_note::LoadNote;
 use crate::pe_relocations;
+use crate::sparse_image::Bytes;
 pub use crate::sparse_image::SparseImage;
+use std::sync::Arc;
 
 /// `IMAGE_FILE_MACHINE_AMD64`.
 pub const MACHINE_AMD64: u16 = 0x8664;
@@ -887,6 +889,11 @@ trait LoadSource<'a>: ReadRef<'a> {
     /// The bytes of `range` the file holds, as `(offset, bytes)` in order;
     /// every other byte of it is zero.
     fn file_runs(self, range: Range<usize>) -> Vec<(usize, &'a [u8])>;
+    /// The file's first `end` bytes, copied once into a buffer the image's
+    /// runs share (task FUZZ-F1 fix round 1, addendum 3), a [`COPY_CHUNK`]
+    /// at a time with `checkpoint` asked before each; shorter when
+    /// cancelled. `None` when the runs are copied one by one instead.
+    fn share(self, end: usize, checkpoint: &Checkpoint<'_>) -> Option<Arc<Vec<u8>>>;
 }
 
 impl<'a> LoadSource<'a> for &'a [u8] {
@@ -901,6 +908,17 @@ impl<'a> LoadSource<'a> for &'a [u8] {
         } else {
             Vec::new()
         }
+    }
+    fn share(self, end: usize, checkpoint: &Checkpoint<'_>) -> Option<Arc<Vec<u8>>> {
+        let end = end.min(self.len());
+        let mut buffer = Vec::with_capacity(end);
+        for chunk in self[..end].chunks(COPY_CHUNK) {
+            if checkpoint.poll() {
+                break;
+            }
+            buffer.extend_from_slice(chunk);
+        }
+        Some(Arc::new(buffer))
     }
 }
 
@@ -952,10 +970,19 @@ impl<'a> LoadSource<'a> for PageFile<'a> {
     fn file_runs(self, range: Range<usize>) -> Vec<(usize, &'a [u8])> {
         self.0.runs(range).collect()
     }
+    /// Pages read out of memory sit at their own RVAs, and the loader
+    /// refuses sections that overlap before it copies any, so no two
+    /// sections map one page: each run is copied once as it is.
+    fn share(self, _end: usize, _checkpoint: &Checkpoint<'_>) -> Option<Arc<Vec<u8>>> {
+        None
+    }
 }
 
-/// Copy the bytes `file` holds of `range` into `pieces`, `range.start`
-/// placed at `rva`: one piece per stretch of touching runs, each allocated at
+/// Place the bytes `file` holds of `range` in `pieces`, `range.start` at
+/// `rva`. With a `shared` copy of the file, each run is a range of it, and
+/// `checkpoint` is asked once (a range of a buffer costs nothing to make; the
+/// copy was cancellable as it was made), clipped to what the copy holds.
+/// Without one: one piece per stretch of touching runs, each allocated at
 /// its exact size — the bytes the file holds there — and filled a
 /// [`COPY_CHUNK`] at a time, asking `checkpoint` before each. Once
 /// cancelled the copy stops; what it copied is pushed, and the caller's
@@ -964,10 +991,24 @@ fn copy_runs<'a, S: LoadSource<'a>>(
     file: S,
     range: Range<usize>,
     rva: u32,
+    shared: Option<&Arc<Vec<u8>>>,
     checkpoint: &Checkpoint<'_>,
-    pieces: &mut Vec<(u32, Vec<u8>)>,
+    pieces: &mut Vec<(u32, Bytes)>,
 ) {
     let runs = file.file_runs(range.clone());
+    if let Some(shared) = shared {
+        if checkpoint.poll() {
+            return;
+        }
+        for (offset, run) in runs {
+            let end = (offset + run.len()).min(shared.len());
+            if offset < end {
+                let at = rva + (offset - range.start) as u32;
+                pieces.push((at, Bytes::shared(shared, offset..end)));
+            }
+        }
+        return;
+    }
     let mut index = 0;
     while index < runs.len() {
         let first = index;
@@ -983,13 +1024,13 @@ fn copy_runs<'a, S: LoadSource<'a>>(
         for (_, run) in &runs[first..index] {
             for chunk in run.chunks(COPY_CHUNK) {
                 if checkpoint.poll() {
-                    pieces.push((at, piece));
+                    pieces.push((at, Bytes::Owned(piece)));
                     return;
                 }
                 piece.extend_from_slice(chunk);
             }
         }
-        pieces.push((at, piece));
+        pieces.push((at, Bytes::Owned(piece)));
     }
 }
 
@@ -1490,16 +1531,19 @@ impl PeImage {
         // section's raw data as it is copied. Everything else is zero fill
         // and costs nothing (task FUZZ-F1: this was one buffer of
         // SizeOfImage bytes, which a file of 1.5 KB may declare as 1 GiB).
-        // The pieces are disjoint once `check_no_overlap` below has passed,
-        // and the image is built from them only then.
-        let mut pieces: Vec<(u32, Vec<u8>)> = Vec::new();
-        copy_runs(
-            file,
-            0..size_of_headers as usize,
-            0,
-            checkpoint,
-            &mut pieces,
-        );
+        //
+        // What is copied is decided section by section below, as the file
+        // ranges `copies` holds (`(file range, rva)`), and copied only once
+        // `check_no_overlap` has passed: a table whose sections overlap is
+        // refused before anything is copied for it (fix round 1, addendum
+        // 3: 4,096 sections at one RVA of a dump's pages were 4,096 copies of
+        // them, 68 MB, before the refusal). A section table may still map one
+        // raw range of the file into any number of sections at their own
+        // RVAs: the file up to the last byte a section copies is held once,
+        // and each piece is a range of that copy — what the image holds
+        // follows the file, not the section count. The file past that end
+        // (an overlay, a signature) is not held.
+        let mut copies: Vec<(Range<usize>, u32)> = vec![(0..size_of_headers as usize, 0)];
         let mut load_notes = Vec::new();
         let mut diagnostics = Diagnostics::new();
         let mut truncated: Vec<(u32, u32)> = Vec::new();
@@ -1645,7 +1689,7 @@ impl PeImage {
                 // declared bytes too.
                 let stop = (start + sector_rounded as usize).min(file_len);
                 if stop > start {
-                    copy_runs(file, start..stop, rva, checkpoint, &mut pieces);
+                    copies.push((start..stop, rva));
                 }
             }
             // Everything from what was copied to `mapped_size` is zero fill,
@@ -1666,7 +1710,13 @@ impl PeImage {
         }
 
         check_no_overlap(&sections, size_of_headers)?;
-        let image = SparseImage::from_pieces(size_of_image as usize, pieces);
+        let copied_end = copies.iter().map(|(range, _)| range.end).max().unwrap_or(0);
+        let shared = file.share(copied_end, checkpoint);
+        let mut pieces: Vec<(u32, Bytes)> = Vec::new();
+        for (range, rva) in copies {
+            copy_runs(file, range, rva, shared.as_ref(), checkpoint, &mut pieces);
+        }
+        let image = SparseImage::from_runs(size_of_image as usize, pieces);
 
         let mut loaded = PeImage {
             base,
