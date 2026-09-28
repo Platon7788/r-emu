@@ -491,9 +491,9 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "function_map/discovery.rs",
-        "size.div_ceil(64)",
+        "len.div_ceil(64)",
         1,
-        "one bit per byte of the loaded image, which is held",
+        "Coverage::of: one bit per byte of a stretch of executable-section bytes the image holds (bytes present, an eighth of them); the walks' zero-fill ranges are a map grown as they decode (task FUZZ-F1 round 1: this was one bit per byte of SizeOfImage)",
     ),
     (
         "pe_cxx_eh.rs",
@@ -535,7 +535,7 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
         "pe_image.rs",
         "pages.div_ceil(64) as usize",
         1,
-        "one bit per page of the image, which is held",
+        "NOT bytes present, by name: code_page_bitmap, one bit per 4 KiB page of the SizeOfImage the file declares — SizeOfImage / 32,768 bytes, at most 32 KiB at MAX_IMAGE_SIZE; kept flat because is_code_rva is one bit test on every pointer-slot and table-entry sweep",
     ),
     (
         "pe_imports_rebuild.rs",

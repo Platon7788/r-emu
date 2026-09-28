@@ -900,6 +900,101 @@ pub(super) fn relocated_code_pointers(
 // x86: the straight-line descent, candidates only
 // ===========================================================================
 
+/// Which bytes the x86 walks have decoded (task FUZZ-F1 round 1): a bit
+/// per byte of every stretch of executable-section bytes the image holds,
+/// and, for a walk that runs on into zero fill, the ranges it decoded there.
+/// Until round 1 this was a bit per byte of `SizeOfImage` — 128 MiB for a
+/// PE32 of a few KB declaring 1 GiB; now it is an eighth of the code the
+/// image holds, plus one range per stretch a walk decoded in zero fill (a
+/// walk is budgeted, so there are at most as many as walks).
+struct Coverage {
+    /// `(start, end, bits)` per present stretch of executable bytes,
+    /// ascending and disjoint.
+    runs: Vec<(u32, u32, Vec<u64>)>,
+    /// Decoded ranges outside every run, `start → end`, disjoint and
+    /// merged where they touch.
+    fill: BTreeMap<u32, u32>,
+}
+
+impl Coverage {
+    fn of(image: &PeImage) -> Self {
+        let mut runs: Vec<(u32, u32, Vec<u64>)> = Vec::new();
+        for section in image.sections() {
+            if !image.is_code_rva(section.rva) {
+                continue;
+            }
+            let (start, end) = (section.rva as usize, section.end_rva() as usize);
+            for (rva, bytes) in image.image().stretches(start..end) {
+                let (from, to) = (rva as u32, (rva + bytes.len()) as u32);
+                // The bits of the bytes present, one per byte.
+                let len = (to - from) as usize;
+                runs.push((from, to, vec![0u64; len.div_ceil(64)]));
+            }
+        }
+        runs.sort_by_key(|run| run.0);
+        Coverage {
+            runs,
+            fill: BTreeMap::new(),
+        }
+    }
+
+    /// The run holding `rva`, by index.
+    fn run_of(&self, rva: u32) -> Option<usize> {
+        let index = self.runs.partition_point(|run| run.1 <= rva);
+        (self.runs.get(index)?.0 <= rva).then_some(index)
+    }
+
+    fn get(&self, rva: u32) -> bool {
+        if let Some(index) = self.run_of(rva) {
+            let (start, _, bits) = &self.runs[index];
+            let at = (rva - start) as usize;
+            return bits[at / 64] & (1 << (at % 64)) != 0;
+        }
+        self.fill
+            .range(..=rva)
+            .next_back()
+            .is_some_and(|(_, &end)| rva < end)
+    }
+
+    /// Mark `from..to` decoded.
+    fn set(&mut self, from: u32, to: u32) {
+        let mut at = from;
+        while at < to {
+            if let Some(index) = self.run_of(at) {
+                let (start, end, bits) = &mut self.runs[index];
+                let stop = to.min(*end);
+                for byte in at..stop {
+                    let i = (byte - *start) as usize;
+                    bits[i / 64] |= 1 << (i % 64);
+                }
+                at = stop;
+            } else {
+                // Zero fill (or no section) up to the next run.
+                let next = self.runs.partition_point(|run| run.0 <= at);
+                let stop = self.runs.get(next).map_or(to, |run| to.min(run.0));
+                self.fill_range(at, stop);
+                at = stop;
+            }
+        }
+    }
+
+    /// Add `from..to` to the zero-fill ranges, merged with its neighbours.
+    fn fill_range(&mut self, mut from: u32, mut to: u32) {
+        if let Some((&start, &end)) = self.fill.range(..=from).next_back()
+            && end >= from
+        {
+            from = start;
+            to = to.max(end);
+            self.fill.remove(&start);
+        }
+        while let Some((&start, &end)) = self.fill.range(from..=to).next() {
+            to = to.max(end);
+            self.fill.remove(&start);
+        }
+        self.fill.insert(from, to);
+    }
+}
+
 /// What a walk is: a known start, a candidate (a call target), or a tail
 /// (a `jmp rel32` target — walked so its bytes are owned, never offered).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -925,18 +1020,13 @@ pub(super) fn x86_candidates(
     budget: &mut Budget,
     checkpoint: &Checkpoint<'_>,
 ) -> BTreeMap<u32, u32> {
-    let size = usize::try_from(image.size_of_image()).unwrap_or(usize::MAX);
     let end = u32::try_from(image.size_of_image()).unwrap_or(u32::MAX);
-    let mut covered = vec![0u64; size.div_ceil(64)];
-    let is_covered = |covered: &[u64], rva: u32| {
-        covered
-            .get(rva as usize / 64)
-            .is_some_and(|w| w & (1 << (rva % 64)) != 0)
-    };
+    let mut covered = Coverage::of(image);
+    let is_covered = |covered: &Coverage, rva: u32| covered.get(rva);
     // One straight-line walk; pushes `(target, site, walker)` for every call
     // and `jmp rel32` it meets.
     let walk = |start: u32,
-                covered: &mut Vec<u64>,
+                covered: &mut Coverage,
                 budget: &mut Budget,
                 found: &mut Vec<(u32, u32, Walker)>| {
         let mut at = start;
@@ -958,11 +1048,7 @@ pub(super) fn x86_candidates(
                 return;
             }
             decoded_here += u64::from(len);
-            for byte in at..at.saturating_add(len) {
-                if let Some(word) = covered.get_mut(byte as usize / 64) {
-                    *word |= 1 << (byte % 64);
-                }
-            }
+            covered.set(at, at.saturating_add(len).min(end));
             let Some(next) = at.checked_add(len) else {
                 return;
             };
