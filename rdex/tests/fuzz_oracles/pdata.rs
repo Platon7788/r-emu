@@ -151,8 +151,15 @@ pub struct PdataInput {
     /// describes and no larger (task FUZZ fix round 1, review I3).
     pub text_units: u16,
     /// The whole 16 KiB-at-most `.text`, the blocks cycled: R13's shapes
-    /// (every entry to the end of a large section) need it, and they are
-    /// one flag away rather than the size of every input.
+    /// (every entry to the end of a large section) need it. Two flag bits,
+    /// as the memory door and R8's pair are (fix round 2, re-review I3): one
+    /// bit set it on half of all mutated flag bytes, and the fuzzer kept
+    /// them (42% of run6's corpus, 60 of its 76 slow units). Two bits
+    /// leave every shape one mutation away and in the seeds, at a quarter
+    /// of the rate. The alternative, capping `text_units` unless a second
+    /// bit asks for the whole 16 KiB, gives the same odds but two meanings
+    /// to one field, and a mutation of `text_units` alone would then move
+    /// an R13 shape between sizes it was not found at.
     pub full_text: bool,
     /// Laid out in order (cycled with [`Self::full_text`]); `Leaf` when
     /// empty.
@@ -301,7 +308,7 @@ impl<'a> Arbitrary<'a> for PdataInput {
         let entries = list(u, MAX_ENTRIES, Entry::arbitrary)?;
         Ok(PdataInput {
             text_units,
-            full_text: flags & 8 != 0,
+            full_text: flags & 0x88 == 0x88,
             blocks,
             entries,
             unsorted: flags & 1 != 0,
@@ -328,7 +335,7 @@ impl PdataInput {
             u8::from(self.unsorted)
                 | if self.guard_cf.is_some() { 2 } else { 0 }
                 | if self.memory_door { 0x44 } else { 0 }
-                | if self.full_text { 8 } else { 0 }
+                | if self.full_text { 0x88 } else { 0 }
                 | if self.r8 { 0x30 } else { 0 },
         );
         out.extend_from_slice(&self.cancel_at.to_le_bytes());
