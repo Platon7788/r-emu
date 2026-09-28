@@ -2,6 +2,7 @@
 
 #![cfg(test)]
 
+use crate::test_support::{cfg_test_module_spans, masked};
 use crate::util::workspace_root;
 use std::path::PathBuf;
 
@@ -44,107 +45,6 @@ fn collapsed(size: &str) -> String {
     size.trim_end_matches(',').trim().to_string()
 }
 
-/// `source` with every comment and the contents of every string and
-/// character literal replaced by spaces, newlines kept, so every byte
-/// offset and line number is the source's. A brace or a call spelled
-/// inside a literal or a comment is then neither code nor a site.
-fn masked(source: &str) -> String {
-    let chars: Vec<char> = source.chars().collect();
-    let mut out: Vec<char> = chars.clone();
-    let blank = |out: &mut Vec<char>, from: usize, to: usize| {
-        for c in &mut out[from..to] {
-            if *c != '\n' {
-                *c = ' ';
-            }
-        }
-    };
-    let ident = |c: char| c.is_alphanumeric() || c == '_';
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        let next = chars.get(i + 1).copied();
-        if c == '/' && next == Some('/') {
-            let end = (i..chars.len())
-                .find(|&j| chars[j] == '\n')
-                .unwrap_or(chars.len());
-            blank(&mut out, i, end);
-            i = end;
-        } else if c == '/' && next == Some('*') {
-            let (mut depth, mut j) = (1usize, i + 2);
-            while j < chars.len() && depth > 0 {
-                if chars[j] == '/' && chars.get(j + 1) == Some(&'*') {
-                    depth += 1;
-                    j += 2;
-                } else if chars[j] == '*' && chars.get(j + 1) == Some(&'/') {
-                    depth -= 1;
-                    j += 2;
-                } else {
-                    j += 1;
-                }
-            }
-            blank(&mut out, i, j);
-            i = j;
-        } else if c == 'r'
-            && (i == 0 || !ident(chars[i - 1]) || chars[i - 1] == 'b')
-            && matches!(next, Some('"') | Some('#'))
-            && {
-                let hashes = chars[i + 1..].iter().take_while(|&&h| h == '#').count();
-                chars.get(i + 1 + hashes) == Some(&'"')
-            }
-        {
-            let hashes = chars[i + 1..].iter().take_while(|&&h| h == '#').count();
-            let open = i + 1 + hashes;
-            let mut j = open + 1;
-            let end = loop {
-                if j >= chars.len() {
-                    break chars.len();
-                }
-                if chars[j] == '"'
-                    && chars[j + 1..]
-                        .iter()
-                        .take(hashes)
-                        .filter(|&&h| h == '#')
-                        .count()
-                        == hashes
-                {
-                    break j;
-                }
-                j += 1;
-            };
-            blank(&mut out, open + 1, end);
-            i = (end + 1 + hashes).min(chars.len());
-        } else if c == '"' {
-            let mut j = i + 1;
-            while j < chars.len() && chars[j] != '"' {
-                j += if chars[j] == '\\' { 2 } else { 1 };
-            }
-            let end = j.min(chars.len());
-            blank(&mut out, i + 1, end);
-            i = end + 1;
-        } else if c == '\'' {
-            // A character literal (`'x'`, `'\n'`, `'\u{..}'`), not a
-            // lifetime (`'a`).
-            let close = if next == Some('\\') {
-                (i + 2..(i + 12).min(chars.len())).find(|&j| chars[j] == '\'')
-            } else if chars.get(i + 2) == Some(&'\'') {
-                Some(i + 2)
-            } else {
-                None
-            };
-            match close {
-                Some(end) => {
-                    blank(&mut out, i + 1, end);
-                    i = end + 1;
-                }
-                None => i += 1,
-            }
-        } else {
-            i += 1;
-        }
-    }
-    out.into_iter().collect()
-}
-
 /// The code of `source` the scan reads: [`masked`], with the span of
 /// every `#[cfg(test)]` module blanked — `mod name { .. }` to its
 /// closing brace, or `mod name;` — and nothing else. A test module in
@@ -155,80 +55,7 @@ fn masked(source: &str) -> String {
 /// `mod name;` modules, whose files hold tests only.
 fn production_code(source: &str) -> (String, Vec<String>) {
     let mut code: Vec<char> = masked(source).chars().collect();
-    let text: String = code.iter().collect();
-    let mut external = Vec::new();
-    let mut spans = Vec::new();
-    for (at, _) in text.match_indices("#[cfg(test)]") {
-        let start = text[..at].chars().count();
-        let mut j = start + "#[cfg(test)]".len();
-        let mut pathed = false;
-        // Further attributes and whitespace, then an optional
-        // visibility, then `mod`.
-        loop {
-            while j < code.len() && code[j].is_whitespace() {
-                j += 1;
-            }
-            if code.get(j) == Some(&'#') && code.get(j + 1) == Some(&'[') {
-                pathed |= code[j..].iter().take(7).collect::<String>() == "#[path ";
-                let mut depth = 0i32;
-                while j < code.len() {
-                    match code[j] {
-                        '[' => depth += 1,
-                        ']' => {
-                            depth -= 1;
-                            if depth == 0 {
-                                j += 1;
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                    j += 1;
-                }
-                continue;
-            }
-            break;
-        }
-        let rest: String = code[j..(j + 64).min(code.len())].iter().collect();
-        let rest = rest
-            .strip_prefix("pub(crate) ")
-            .or_else(|| rest.strip_prefix("pub(super) "))
-            .or_else(|| rest.strip_prefix("pub "))
-            .unwrap_or(&rest);
-        let Some(after_mod) = rest.strip_prefix("mod ") else {
-            continue;
-        };
-        let name: String = after_mod
-            .chars()
-            .take_while(|c| c.is_alphanumeric() || *c == '_')
-            .collect();
-        let Some(stop) = (j..code.len()).find(|&k| code[k] == '{' || code[k] == ';') else {
-            continue;
-        };
-        if code[stop] == ';' {
-            // A `#[path]` module is a file outside this tree (a shared
-            // test fixture), not one to leave out of it.
-            if !pathed {
-                external.push(name);
-            }
-            spans.push((start, stop + 1));
-            continue;
-        }
-        let mut depth = 0i32;
-        let mut end = code.len();
-        for (k, &c) in code.iter().enumerate().skip(stop) {
-            if c == '{' {
-                depth += 1;
-            } else if c == '}' {
-                depth -= 1;
-                if depth == 0 {
-                    end = k + 1;
-                    break;
-                }
-            }
-        }
-        spans.push((start, end));
-    }
+    let (spans, external) = cfg_test_module_spans(&code);
     for (from, to) in spans {
         for c in &mut code[from..to] {
             if *c != '\n' {
