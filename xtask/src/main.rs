@@ -32,11 +32,14 @@
 
 #![forbid(unsafe_code)]
 
+mod util;
+
+use crate::util::{
+    cargo_bin, exit_code_byte, fail_with, os_refused_to_start_it, run_command_tee, workspace_root,
+};
 use std::collections::BTreeSet;
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
-use std::thread;
+use std::process::{Command, ExitCode};
 use std::time::Instant;
 
 /// One command in the gate, in the order it runs.
@@ -1828,14 +1831,6 @@ fn mutants_args(path: &str, out_dir: &Path) -> Vec<String> {
 /// Beside `isa_surface.expected`, following that file's precedent: a measured
 /// fact is checked in next to the thing it measures.
 const RECORD_PATH: &str = "remu64/tests/mutants.recorded";
-
-/// The workspace root, derived from this crate's manifest directory.
-fn workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("xtask/ always has a parent, which is the workspace root")
-        .to_path_buf()
-}
 
 /// [`RECORD_PATH`] resolved against the workspace root, one component at a
 /// time so the result is spelled with the platform's separator throughout
@@ -3956,43 +3951,6 @@ fn collect_inputs(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether this exit code is one *Windows* produced for the process rather than
-/// one the process chose for itself — in which case nothing ran, and the step
-/// measured nothing.
-///
-/// Exact rather than a guess: every `NTSTATUS` failure has its top two bits set,
-/// so the range `0xC000_0000..=0xFFFF_FFFF` cannot collide with a cargo or
-/// libtest exit code, which are small positive integers.
-///
-/// **This is the failure this project has actually been bitten by.** With the
-/// temp drive nearly full, Windows could not start a process at all: a mutation
-/// run scored 192 of its 197 mutants `unviable` and reported `caught=3 missed=0`,
-/// passing every check it had. Nothing was measured, and it looked nothing like
-/// a failure. A gate that prints `exited with -1073741502` invites the same
-/// reading, so it says which condition this is instead.
-fn os_refused_to_start_it(code: i32) -> Option<&'static str> {
-    match code as u32 {
-        0xC000_0142 => Some(
-            "STATUS_DLL_INIT_FAILED — Windows could not initialise the process. \
-             The usual cause here is a nearly-full drive behind TMP/TEMP",
-        ),
-        0xC000_0135 => Some("STATUS_DLL_NOT_FOUND — a DLL the process needs is missing"),
-        0xC000_0017 => Some("STATUS_NO_MEMORY — the process could not be given memory"),
-        other if other >= 0xC000_0000 => Some(
-            "an NTSTATUS failure — the OS terminated the process rather than the process exiting",
-        ),
-        _ => None,
-    }
-}
-
-fn exit_code_byte(code: i32) -> u8 {
-    match u8::try_from(code) {
-        Ok(0) => 1,
-        Ok(byte) => byte,
-        Err(_) => 1,
-    }
-}
-
 // ---------------------------------------------------------------------------
 // `cargo xtask bench` — the machine behind `remu64/benches/perf.recorded`
 // ---------------------------------------------------------------------------
@@ -4985,14 +4943,6 @@ fn usage() {
     );
 }
 
-fn fail_with(banner: &str, detail: &str, code: u8) -> ExitCode {
-    eprintln!("\n=============================================================");
-    eprintln!("{banner}");
-    eprintln!("{detail}");
-    eprintln!("=============================================================");
-    ExitCode::from(code)
-}
-
 /// Which tree a *failing* step was about.
 ///
 /// The pass line has carried a digest since the gate learned to say which tree
@@ -5057,16 +5007,6 @@ The tree could not be digested at this failure ({why}); it names none."
 
 fn fail(step: &str, detail: &str, code: u8) -> ExitCode {
     fail_with(&format!("GATE FAILED at step `{step}`"), detail, code)
-}
-
-/// The `cargo` to shell out to.
-///
-/// `CARGO` is set by cargo itself when it launches this binary through the
-/// alias, and points at the exact toolchain's cargo. Using it keeps the inner
-/// commands on the same toolchain as the outer one even if `cargo` on PATH
-/// resolves elsewhere.
-fn cargo_bin() -> String {
-    std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string())
 }
 
 /// `cargo xtask coverage [args...]` — shell out to `remu64-coverage`.
@@ -5468,42 +5408,6 @@ fn parse_cargo_test_summary(text: &str) -> CargoTestSummary {
         summary.ignored += count_before_word(rest, "ignored").unwrap_or(0);
     }
     summary
-}
-
-/// Run `command` with stdout/stderr teed to this process's stderr, collecting
-/// a UTF-8-lossy copy for parsers. Stderr is the gate's log; cargo's own
-/// stdout (test harness) is copied there so a human still sees live output.
-fn run_command_tee(command: &mut Command) -> std::io::Result<(std::process::ExitStatus, String)> {
-    command.stdout(Stdio::piped());
-    command.stderr(Stdio::piped());
-    let mut child = command.spawn()?;
-    let mut stdout = child.stdout.take().expect("piped stdout");
-    let mut stderr = child.stderr.take().expect("piped stderr");
-    let out_h = thread::spawn(move || tee_stream(&mut stdout));
-    let err_h = thread::spawn(move || tee_stream(&mut stderr));
-    let status = child.wait()?;
-    let out = out_h.join().unwrap_or_default();
-    let err = err_h.join().unwrap_or_default();
-    let mut captured = out;
-    captured.push_str(&err);
-    Ok((status, captured))
-}
-
-fn tee_stream(reader: &mut dyn Read) -> String {
-    let mut collected = Vec::new();
-    let mut buf = [0u8; 8192];
-    loop {
-        match reader.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                let chunk = &buf[..n];
-                let _ = std::io::stderr().write_all(chunk);
-                collected.extend_from_slice(chunk);
-            }
-            Err(_) => break,
-        }
-    }
-    String::from_utf8_lossy(&collected).into_owned()
 }
 
 fn run_gate() -> ExitCode {
@@ -9101,20 +9005,6 @@ reason: unobservable — b is what a already is
         assert!(verdict.passes());
     }
 
-    #[test]
-    fn a_failing_child_never_narrows_to_success() {
-        assert_eq!(exit_code_byte(1), 1);
-        assert_eq!(exit_code_byte(101), 101);
-        // 0x100 truncates to 0 in a naive `as u8`, which would report success.
-        assert_eq!(exit_code_byte(256), 1);
-        // Windows likes wide status codes; they must not become 9 either.
-        assert_eq!(exit_code_byte(0xC000_0409u32 as i32), 1);
-        assert_eq!(exit_code_byte(-1), 1);
-        // A child that says 0 is never routed here, but if it were, the gate's
-        // contract still holds.
-        assert_eq!(exit_code_byte(0), 1);
-    }
-
     /// The digest is only worth printing if it moves when the tree does — and
     /// only worth *trusting* if it moves on a content change that leaves the
     /// mtime alone, since that is the exact case cargo itself is blind to and
@@ -9398,37 +9288,6 @@ reason: unobservable — b is what a already is
             "both halves of {} must be non-empty on this tree",
             tree.counted()
         );
-    }
-
-    /// The codes a *test* produces must never be read as "the OS refused to
-    /// start it", and the code the OS produces must never be read as a test
-    /// result. Both directions, because only the second is the defect that bit
-    /// this project and only the first would break every ordinary red gate.
-    #[test]
-    fn a_process_the_os_refused_to_start_is_not_a_failing_test() {
-        // The one actually observed here: a mutation run whose 192 unstartable
-        // mutants were scored `unviable` and reported clean.
-        let dll_init = os_refused_to_start_it(0xC000_0142u32 as i32)
-            .expect("STATUS_DLL_INIT_FAILED must be recognised");
-        assert!(
-            dll_init.contains("TMP/TEMP"),
-            "the message must name the host condition to fix, got: {dll_init}"
-        );
-        assert!(os_refused_to_start_it(0xC000_0135u32 as i32).is_some());
-        assert!(os_refused_to_start_it(0xC000_0017u32 as i32).is_some());
-        // Any other NTSTATUS failure is still the OS terminating the process.
-        assert!(os_refused_to_start_it(0xC000_0409u32 as i32).is_some());
-
-        // And the ordinary exits a failing gate produces are left alone, or the
-        // gate would start calling real red runs "nothing was measured" -- the
-        // over-eager direction, which is worse than the gap it closes.
-        assert!(os_refused_to_start_it(1).is_none());
-        assert!(
-            os_refused_to_start_it(101).is_none(),
-            "libtest's failure code"
-        );
-        assert!(os_refused_to_start_it(0).is_none());
-        assert!(os_refused_to_start_it(0x3FFF_FFFF).is_none());
     }
 
     // -----------------------------------------------------------------
