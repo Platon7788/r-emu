@@ -488,4 +488,50 @@ mod stretch_at {
         let shared: Arc<OwnedMemory> = Arc::new(owned());
         assert_eq!(shared.stretch_at(0x12000), Stretch::Absent { end: 0x20000 });
     }
+
+    /// Every impl that forwards to another memory forwards `stretch_at` (rdex
+    /// task FUZZ-F1 fix round 1, M7): `Box<dyn>`, `Rc<M>`, `Rc<dyn>`,
+    /// `Arc<M>` and `Arc<dyn + Send + Sync>` answer, at every probe, what the
+    /// memory inside answers — which is never `Unknown` for an
+    /// `OwnedMemory`, so one that fell back to the default would be seen.
+    /// The copy-on-write memory is not a forward (it answers from its own
+    /// pages first) and has its own test above; rdex's `&MinidumpMemory`
+    /// and `DumpWithDiskImages` are pinned in rdex's `captured_regions_test`.
+    #[test]
+    fn every_forwarding_impl_answers_what_its_memory_answers() {
+        use std::rc::Rc;
+        let inner = owned();
+        let probes: Vec<u64> = (0..0x30000)
+            .step_by(0x400)
+            .chain([0x0fff, 0x11fff, 0x12000, 0x20fff, 0x21000, u64::MAX])
+            .collect();
+        let want: Vec<Stretch> = probes.iter().map(|&at| inner.stretch_at(at)).collect();
+        assert!(!want.contains(&Stretch::Unknown));
+        let forwards: [(&str, Box<dyn Fn(u64) -> Stretch>); 5] = [
+            ("Box<dyn MemoryTrait>", {
+                let m: Box<dyn MemoryTrait> = Box::new(owned());
+                Box::new(move |at| m.stretch_at(at))
+            }),
+            ("Rc<OwnedMemory>", {
+                let m: Rc<OwnedMemory> = Rc::new(owned());
+                Box::new(move |at| m.stretch_at(at))
+            }),
+            ("Rc<dyn MemoryTrait>", {
+                let m: Rc<dyn MemoryTrait> = Rc::new(owned());
+                Box::new(move |at| m.stretch_at(at))
+            }),
+            ("Arc<OwnedMemory>", {
+                let m: Arc<OwnedMemory> = Arc::new(owned());
+                Box::new(move |at| m.stretch_at(at))
+            }),
+            ("Arc<dyn MemoryTrait + Send + Sync>", {
+                let m: Arc<dyn MemoryTrait + Send + Sync> = Arc::new(owned());
+                Box::new(move |at| m.stretch_at(at))
+            }),
+        ];
+        for (name, forward) in &forwards {
+            let got: Vec<Stretch> = probes.iter().map(|&at| forward(at)).collect();
+            assert_eq!(got, want, "{name} does not answer what its memory answers");
+        }
+    }
 }
