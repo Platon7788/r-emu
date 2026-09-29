@@ -1707,10 +1707,16 @@ fn an_unmoved_image_with_an_empty_section_has_no_written_words() {
         Vec::new(),
     );
     bss.virtual_size = 0x1000;
-    let file = Fixture::x64()
+    let mut file = Fixture::x64()
         .section(Section::text(vec![0xC3; 0x10]))
         .section(bss)
         .build();
+    // The builder gives .bss a raw pointer; one a linker leaves at zero is
+    // the case: zeroing it again changes nothing.
+    let pe = u32::from_le_bytes(file[0x3c..0x40].try_into().unwrap()) as usize;
+    let optional_size = u16::from_le_bytes(file[pe + 20..pe + 22].try_into().unwrap()) as usize;
+    let pointer = pe + 24 + optional_size + 40 + 20;
+    file[pointer..pointer + 4].fill(0);
     let image = PeImage::load(&file).expect("loads");
     assert_eq!(image.image().patch_count(), 0);
     let headers = u64::from(image.size_of_headers());

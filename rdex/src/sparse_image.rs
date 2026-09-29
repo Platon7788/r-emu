@@ -181,6 +181,13 @@ impl Patch {
     }
 }
 
+/// Room for this many more patches every time the table is built (task
+/// FUZZ-F1 fix round 3): the loader's header fixups after the relocation
+/// walk — `ImageBase`, the `/GS` cookie — insert a word or two into a table
+/// that may hold millions, and a table built full doubled its allocation
+/// for the first of them (141 MB at the peak where 109 MB are held).
+const PATCH_SLACK: usize = 16;
+
 /// The most bytes [`SparseImage::chunk`] assembles into one owned chunk
 /// where patches cut the runs: 64 KiB.
 const PATCHED_CHUNK: usize = 64 * 1024;
@@ -501,8 +508,14 @@ impl SparseImage {
                             rva: word as u32,
                             bytes: self.word_at(word),
                         };
-                        patch.bytes[at - word..stop - word].copy_from_slice(part);
-                        self.patches.insert(i, patch);
+                        // A write that changes nothing stores nothing (fix
+                        // round 3, M2): the loader zeroes raw pointers that
+                        // are zero already, and a word stored for it made an
+                        // unmoved image's headers a relocation gap.
+                        if patch.bytes[at - word..stop - word] != *part {
+                            patch.bytes[at - word..stop - word].copy_from_slice(part);
+                            self.patches.insert(i, patch);
+                        }
                     }
                 }
             }
@@ -517,35 +530,107 @@ impl SparseImage {
     /// patches every site it will write before it writes any, so a table of
     /// many sites costs one merge of the patch table, not one insertion per
     /// site. Twelve bytes a word, and a site is two bytes of `.reloc`.
-    pub(crate) fn patch_words(&mut self, mut words: Vec<u32>) {
-        for word in &mut words {
-            *word &= !7;
-        }
-        words.sort_unstable();
-        words.dedup();
-        words.retain(|&word| {
-            let start = word as usize;
-            start < self.len
-                && self.patches.binary_search_by_key(&word, |p| p.rva).is_err()
-                && !self.owned_holds(start..(start + 8).min(self.len))
+    ///
+    /// The words are collected straight into the patches — no list of
+    /// words beside them — and the patches are filled from the runs in one
+    /// walk of both, sorted, rather than a search per word (fix round 3,
+    /// IMP-1 and IMP-4b: a site cost about 34 bytes at the moved load's
+    /// peak, and a search per word was most of its CPU).
+    #[cfg(test)]
+    pub(crate) fn patch_words(&mut self, words: impl IntoIterator<Item = u32>) {
+        self.patch_words_by(0, |push| {
+            for word in words {
+                push(word);
+            }
         });
-        if words.is_empty() {
-            return;
-        }
-        let fresh: Vec<Patch> = words
+    }
+
+    /// Write every `(rva, bytes)` of `writes` (each inside the address space)
+    /// as [`write`](Self::write) does, the words the writes that change
+    /// something touch patched first in one merge (task FUZZ-F1 fix round 3):
+    /// the loader's fixups of a section table — a raw pointer zeroed for
+    /// each of up to 65,535 empty sections — are one merge, not an insertion
+    /// into the patch table each.
+    pub(crate) fn write_all(&mut self, writes: &[(usize, Vec<u8>)]) {
+        let changing: Vec<&(usize, Vec<u8>)> = writes
             .iter()
-            .map(|&word| Patch {
-                rva: word,
-                bytes: self.word_at(word as usize),
+            .filter(|(rva, bytes)| {
+                let mut now = vec![0u8; bytes.len()];
+                self.copy_into(*rva, &mut now) && now != *bytes
             })
             .collect();
-        drop(words);
+        self.patch_words_by(changing.len() * 2, |push| {
+            for (rva, bytes) in &changing {
+                let (first, last) = (*rva & !7, (*rva + bytes.len().max(1) - 1) & !7);
+                for word in (first..=last).step_by(8) {
+                    push(word as u32);
+                }
+            }
+        });
+        for (rva, bytes) in changing {
+            self.write(*rva, bytes);
+        }
+    }
+
+    /// [`patch_words`](Self::patch_words) over the words `each` pushes, with
+    /// room for `capacity` of them made first — the relocation walk's
+    /// sites, already decoded — so the table is one allocation of its size,
+    /// filled by plain loops (fix round 3, IMP-4b: an iterator adaptor per
+    /// site was two thirds of the moved load's CPU in the replay's build).
+    pub(crate) fn patch_words_by(
+        &mut self,
+        capacity: usize,
+        each: impl FnOnce(&mut dyn FnMut(u32)),
+    ) {
+        let len = self.len;
+        let mut fresh: Vec<Patch> = Vec::with_capacity(capacity + PATCH_SLACK);
+        each(&mut |word: u32| {
+            let rva = word & !7;
+            if (rva as usize) < len {
+                fresh.push(Patch { rva, bytes: [0; 8] });
+            }
+        });
+        fresh.sort_unstable_by_key(|p| p.rva);
+        fresh.dedup_by_key(|p| p.rva);
+        // A word already a patch, or held whole by a run of its own buffer,
+        // is written where it is; each check is skipped when nothing could
+        // make it true (a file's load: no patch yet, every run shared).
+        let any_patch = !self.patches.is_empty();
+        let any_owned = self
+            .extents
+            .iter()
+            .any(|e| matches!(e.bytes, Bytes::Owned(_)));
+        if any_patch || any_owned {
+            fresh.retain(|p| {
+                !(any_patch && self.patches.binary_search_by_key(&p.rva, |q| q.rva).is_ok())
+                    && !(any_owned && self.owned_holds(p.start()..p.end().min(len)))
+            });
+        }
+        if fresh.is_empty() {
+            return;
+        }
+        // One walk of the runs and the words, both ascending: a word no
+        // existing patch holds reads what the runs hold.
+        let mut e = 0;
+        for p in &mut fresh {
+            let (start, end) = (p.start(), p.end().min(len));
+            while self.extents.get(e).is_some_and(|x| x.end() <= start) {
+                e += 1;
+            }
+            let mut k = e;
+            while let Some(x) = self.extents.get(k).filter(|x| x.start() < end) {
+                let (from, to) = (x.start().max(start), x.end().min(end));
+                p.bytes[from - start..to - start]
+                    .copy_from_slice(&x.bytes[from - x.start()..to - x.start()]);
+                k += 1;
+            }
+        }
         if self.patches.is_empty() {
             self.patches = fresh;
             return;
         }
         let old = std::mem::take(&mut self.patches);
-        let mut merged = Vec::with_capacity(old.len() + fresh.len());
+        let mut merged = Vec::with_capacity(old.len() + fresh.len() + PATCH_SLACK);
         let (mut a, mut b) = (old.into_iter().peekable(), fresh.into_iter().peekable());
         loop {
             let next = match (a.peek(), b.peek()) {
@@ -659,6 +744,7 @@ impl SparseImage {
 
     /// Whether `range` lies inside one run with a buffer of its own — a
     /// write of it stores in place.
+    #[cfg(test)]
     pub(crate) fn holds(&self, range: Range<usize>) -> bool {
         self.owned_holds(range)
     }
@@ -747,6 +833,82 @@ impl SparseImage {
             return at;
         }
         limit
+    }
+}
+
+/// The relocation walk's view of an image (task FUZZ-F1 fix round 3,
+/// IMP-4b): its reads and writes of a site find the site's patch from the
+/// last one they found — the walk goes up the image block by block — and
+/// search only when that misses.
+pub(crate) struct Writer<'a> {
+    image: &'a mut SparseImage,
+    hint: std::cell::Cell<usize>,
+}
+
+impl<'a> Writer<'a> {
+    pub(crate) fn new(image: &'a mut SparseImage) -> Self {
+        Writer {
+            image,
+            hint: std::cell::Cell::new(0),
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.image.len
+    }
+
+    /// The index of the patch of `word`, if there is one.
+    fn find(&self, word: usize) -> Option<usize> {
+        let patches = &self.image.patches;
+        let hint = self.hint.get();
+        let found = [hint, hint + 1]
+            .into_iter()
+            .find(|&i| patches.get(i).is_some_and(|p| p.start() == word))
+            .or_else(|| patches.binary_search_by_key(&(word as u32), |p| p.rva).ok());
+        if let Some(i) = found {
+            self.hint.set(i);
+        }
+        found
+    }
+
+    /// The `into.len()` bytes at `at`, inside the image.
+    pub(crate) fn read(&self, at: usize, into: &mut [u8]) {
+        let end = at + into.len();
+        let mut from = at;
+        while from < end {
+            let word = from & !7;
+            let stop = (word + 8).min(end);
+            let part = &mut into[from - at..stop - at];
+            match self.find(word) {
+                Some(i) => {
+                    part.copy_from_slice(&self.image.patches[i].bytes[from - word..stop - word])
+                }
+                None => {
+                    self.image.copy_into(from, part);
+                }
+            }
+            from = stop;
+        }
+    }
+
+    /// Write `bytes` at `at`, inside the image.
+    pub(crate) fn write(&mut self, at: usize, bytes: &[u8]) {
+        let end = at + bytes.len();
+        let mut from = at;
+        while from < end {
+            let word = from & !7;
+            let stop = (word + 8).min(end);
+            let part = &bytes[from - at..stop - at];
+            match self.find(word) {
+                Some(i) => {
+                    self.image.patches[i].bytes[from - word..stop - word].copy_from_slice(part)
+                }
+                None => {
+                    self.image.write(from, part);
+                }
+            }
+            from = stop;
+        }
     }
 }
 
@@ -934,97 +1096,207 @@ impl fmt::Debug for SparseImage {
     }
 }
 
-/// Pages read out of a memory, each distinct page held once (task FUZZ-F1
-/// fix round 2, I3): the reader of a module in a memory — the image read
-/// back out of it, type recovery over it — pushes the pages it reads in
-/// address order, and a page whose bytes equal a page already held is a
-/// range of that page rather than a copy.
-///
-/// A memory holding an image whose sections all map one raw range of the
-/// file holds that range once per section: 65,535 sections over 12 KiB of a
-/// 2.6 MB file are 768 MiB of pages, and the two readers held 1.63 and
-/// 2.45 GB of them. Held once, they cost the distinct pages, which are the
-/// file's. A page is recognised by a hash of its eight-byte words and then
-/// compared whole, so two pages are one only when every byte agrees.
-#[derive(Default)]
-pub(crate) struct PageRuns {
-    /// The finished buffers, each a run of pages read one after another.
-    buffers: Vec<Arc<Vec<u8>>>,
-    /// The runs, ascending by RVA and disjoint: `(rva, buffer, start, len)`.
-    runs: Vec<(u32, usize, usize, usize)>,
-    /// The run being read: its RVA and its bytes so far.
-    open: Option<(u32, Vec<u8>)>,
-    /// Every full page held, by hash: `(buffer, offset)`, where a buffer
-    /// index equal to `buffers.len()` is the open run.
-    seen: std::collections::HashMap<u64, Vec<(usize, usize)>>,
+/// A section's claim on the file, as the section table a memory holds says
+/// it: `raw_len` bytes at RVA `rva` are the file's bytes at `file`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Claim {
+    pub(crate) rva: u32,
+    pub(crate) raw_len: u32,
+    pub(crate) file: u32,
 }
 
-/// The page [`PageRuns`] recognises: 4 KiB.
-const PAGE: usize = 0x1000;
+/// The pages of a module read out of a memory, each byte of the file its
+/// sections claim held once (task FUZZ-F1 fix round 3, IMP-2; the
+/// controller's ruling): the reader of a module — the image read back out of
+/// a memory, type recovery over one — pushes the pages it reads in address
+/// order, and a page a section claims is the file's bytes at the section's
+/// raw pointer.
+///
+/// # Why claims, and what is verified
+///
+/// Sections may map one raw range of the file any number of times, or
+/// ranges that overlap; the memory then holds the same bytes once per
+/// section. Fix round 2 recognised a page by its bytes, one run per page
+/// recognised: 4,000 sections over one page repeated held a run per mapped
+/// page, 29.4 MB for a file of 423 KB. Here the section table the memory
+/// holds says which file bytes each page claims to be, and the reader keeps
+/// a map of the file bytes held so far (`mirror`): a claimed page whose file
+/// bytes are held already is compared with them, byte for byte — a memory
+/// can say anything, and a page is shared only when it holds exactly what
+/// its claim says — and is a range of them when it does. A page that holds
+/// other bytes (a section the process wrote to, or a table that lies) is
+/// copied, as are the bytes a claim names that nothing holds yet, which
+/// the map then holds. So:
+///
+/// * an honest image costs its distinct file bytes, in a run or two a
+///   section, whatever the aliasing;
+/// * a memory whose pages do not match their claims costs the pages it
+///   holds, copied — what that memory really holds, never more.
+#[derive(Default)]
+pub(crate) struct PageReader {
+    /// The claims, ascending by RVA.
+    claims: Vec<Claim>,
+    /// The finished buffers; the one being filled is `open`, whose index is
+    /// `buffers.len()`.
+    buffers: Vec<Arc<Vec<u8>>>,
+    open: Vec<u8>,
+    /// The runs, ascending by RVA and disjoint: `(rva, buffer, start, len)`.
+    runs: Vec<(u32, usize, usize, usize)>,
+    /// The file bytes held, by file offset: `start -> (len, buffer, at)`,
+    /// disjoint.
+    mirror: std::collections::BTreeMap<u32, (u32, usize, usize)>,
+    /// The mirror entry the last owned bytes extended, for the next.
+    last_entry: Option<u32>,
+}
 
-/// The longest run [`PageRuns`] grows before it starts another: 8 MiB, the
-/// most one reallocation copies (task FUZZ-F1).
+/// The longest buffer [`PageReader`] fills before it starts another: 8 MiB,
+/// the most one reallocation copies (task FUZZ-F1).
 const RUN_LIMIT: usize = 8 << 20;
 
-impl PageRuns {
-    /// Hold `bytes`, read at `rva` (a page, or the tail of one at the end of
-    /// a range), after everything pushed before it.
-    pub(crate) fn push(&mut self, rva: u32, bytes: &[u8]) {
-        let hash = (bytes.len() == PAGE).then(|| page_hash(bytes));
-        if let Some(hash) = hash
-            && let Some(&(buffer, offset)) = self.seen.get(&hash).and_then(|candidates| {
-                candidates.iter().find(|&&(buffer, offset)| {
-                    let held = match self.buffers.get(buffer) {
-                        Some(held) => &held[offset..offset + PAGE],
-                        None => &self.open.as_ref().expect("the open run").1[offset..offset + PAGE],
-                    };
-                    held == bytes
-                })
-            })
-        {
-            self.finish();
-            match self.runs.last_mut() {
-                Some((at, b, start, len))
-                    if *b == buffer
-                        && *at as usize + *len == rva as usize
-                        && *start + *len == offset =>
-                {
-                    *len += PAGE;
-                }
-                _ => self.runs.push((rva, buffer, offset, PAGE)),
-            }
-            return;
-        }
-        let contiguous = self.open.as_ref().is_some_and(|(at, held)| {
-            *at as usize + held.len() == rva as usize && held.len() < RUN_LIMIT
-        });
-        if !contiguous {
-            self.finish();
-            self.open = Some((rva, Vec::new()));
-        }
-        let (_, held) = self.open.as_mut().expect("an open run");
-        let offset = held.len();
-        held.extend_from_slice(bytes);
-        if let Some(hash) = hash {
-            self.seen
-                .entry(hash)
-                .or_default()
-                .push((self.buffers.len(), offset));
+impl PageReader {
+    /// A reader for a module whose sections claim `claims`.
+    pub(crate) fn new(mut claims: Vec<Claim>) -> Self {
+        claims.retain(|c| c.raw_len > 0);
+        claims.sort_unstable_by_key(|c| c.rva);
+        PageReader {
+            claims,
+            ..PageReader::default()
         }
     }
 
-    /// Close the open run, if any: its bytes become a buffer of their own.
-    fn finish(&mut self) {
-        if let Some((rva, held)) = self.open.take() {
-            let len = held.len();
-            self.buffers.push(Arc::new(held));
-            self.runs.push((rva, self.buffers.len() - 1, 0, len));
+    /// Hold `bytes`, read at `rva`, after everything pushed before it.
+    pub(crate) fn push(&mut self, rva: u32, bytes: &[u8]) {
+        let mut at = 0usize;
+        while at < bytes.len() {
+            let here = rva + at as u32;
+            let left = bytes.len() - at;
+            match self.claim_at(here) {
+                Some((file, claimed)) => {
+                    let n = left.min(claimed as usize);
+                    self.claimed(here, file, &bytes[at..at + n]);
+                    at += n;
+                }
+                None => {
+                    let next = self.next_claim_after(here).map_or(u32::MAX, |c| c.rva);
+                    let n = left.min((next - here) as usize);
+                    self.own(here, &bytes[at..at + n], None);
+                    at += n;
+                }
+            }
+        }
+    }
+
+    /// The file offset `rva` claims and how many bytes on the claim runs,
+    /// if a claim holds it. Where claims overlap (a table that lies) the
+    /// last one starting at or below `rva` is taken.
+    fn claim_at(&self, rva: u32) -> Option<(u32, u32)> {
+        let index = self
+            .claims
+            .partition_point(|c| c.rva <= rva)
+            .checked_sub(1)?;
+        let c = self.claims[index];
+        let into = rva - c.rva;
+        (into < c.raw_len).then(|| (c.file.saturating_add(into), c.raw_len - into))
+    }
+
+    fn next_claim_after(&self, rva: u32) -> Option<&Claim> {
+        self.claims
+            .get(self.claims.partition_point(|c| c.rva <= rva))
+    }
+
+    /// `seg`, read at `rva`, which claims the file bytes at `file`.
+    fn claimed(&mut self, rva: u32, file: u32, seg: &[u8]) {
+        let mut pos = 0usize;
+        while pos < seg.len() {
+            let f = file.saturating_add(pos as u32);
+            let left = seg.len() - pos;
+            let held = self
+                .mirror
+                .range(..=f)
+                .next_back()
+                .map(|(&start, &(len, buffer, at))| (start, len, buffer, at))
+                .filter(|&(start, len, _, _)| u64::from(f) < u64::from(start) + u64::from(len));
+            match held {
+                Some((start, len, buffer, at)) => {
+                    let k = left.min((u64::from(start) + u64::from(len) - u64::from(f)) as usize);
+                    let from = at + (f - start) as usize;
+                    let same = self.buffer(buffer)[from..from + k] == seg[pos..pos + k];
+                    if same {
+                        self.run(rva + pos as u32, buffer, from, k);
+                    } else {
+                        self.own(rva + pos as u32, &seg[pos..pos + k], None);
+                    }
+                    pos += k;
+                }
+                None => {
+                    let next = self
+                        .mirror
+                        .range(f.saturating_add(1)..)
+                        .next()
+                        .map_or(u64::MAX, |(&start, _)| u64::from(start));
+                    let k = (left as u64).min(next - u64::from(f)) as usize;
+                    self.own(rva + pos as u32, &seg[pos..pos + k], Some(f));
+                    pos += k;
+                }
+            }
+        }
+    }
+
+    /// Copy `bytes`, read at `rva`, into the open buffer; the file bytes at
+    /// `file` when they are the claimed bytes no one held yet.
+    fn own(&mut self, rva: u32, bytes: &[u8], file: Option<u32>) {
+        if self.open.len() + bytes.len() > RUN_LIMIT && !self.open.is_empty() {
+            let full = std::mem::take(&mut self.open);
+            self.buffers.push(Arc::new(full));
+            self.last_entry = None;
+        }
+        let buffer = self.buffers.len();
+        let at = self.open.len();
+        self.open.extend_from_slice(bytes);
+        self.run(rva, buffer, at, bytes.len());
+        if let Some(file) = file {
+            let len = bytes.len() as u32;
+            if let Some(key) = self.last_entry
+                && let Some(entry) = self.mirror.get_mut(&key)
+                && u64::from(key) + u64::from(entry.0) == u64::from(file)
+                && entry.1 == buffer
+                && entry.2 + entry.0 as usize == at
+            {
+                entry.0 += len;
+            } else {
+                self.mirror.insert(file, (len, buffer, at));
+                self.last_entry = Some(file);
+            }
+        }
+    }
+
+    /// Record `len` bytes of `buffer` from `at`, at `rva`: the last run
+    /// grown when they continue it.
+    fn run(&mut self, rva: u32, buffer: usize, at: usize, len: usize) {
+        if let Some((r, b, s, l)) = self.runs.last_mut()
+            && *r as usize + *l == rva as usize
+            && *b == buffer
+            && *s + *l == at
+        {
+            *l += len;
+            return;
+        }
+        self.runs.push((rva, buffer, at, len));
+    }
+
+    fn buffer(&self, index: usize) -> &[u8] {
+        match self.buffers.get(index) {
+            Some(held) => held,
+            None => &self.open,
         }
     }
 
     /// The runs, ascending: `(rva, buffer, range of the buffer)`.
     pub(crate) fn into_runs(mut self) -> Vec<(u32, Arc<Vec<u8>>, Range<usize>)> {
-        self.finish();
+        if !self.open.is_empty() {
+            let full = std::mem::take(&mut self.open);
+            self.buffers.push(Arc::new(full));
+        }
         let buffers = std::mem::take(&mut self.buffers);
         self.runs
             .into_iter()
@@ -1041,17 +1313,12 @@ impl PageRuns {
             .map(|(rva, buffer, range)| (rva, Bytes::shared(&buffer, range)))
             .collect()
     }
-}
 
-/// A hash of a page's eight-byte words: enough to find a page already held
-/// in one lookup, the comparison deciding.
-fn page_hash(page: &[u8]) -> u64 {
-    let (words, _) = page.as_chunks::<8>();
-    words.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, word| {
-        (hash ^ u64::from_le_bytes(*word))
-            .wrapping_mul(0x0000_0100_0000_01b3)
-            .rotate_left(29)
-    })
+    /// How many runs it holds, for a test.
+    #[cfg(test)]
+    pub(crate) fn run_count(&self) -> usize {
+        self.runs.len()
+    }
 }
 
 #[cfg(test)]
@@ -1305,6 +1572,68 @@ mod tests {
                 "the writes stored {} bytes for {} words", stored_after - stored_before, touched
             );
         }
+    }
+
+    /// 4,000 sections claiming one raw range of one page repeated (fix round
+    /// 3, IMP-2): the reader holds the range once and a run or so a section,
+    /// not a run a page; a section whose memory holds other bytes than its
+    /// claim is copied, and reads as the memory holds it.
+    #[test]
+    fn the_page_reader_holds_a_claimed_range_once_and_believes_no_claim_unverified() {
+        let page: Vec<u8> = (0..0x1000u32).map(|i| (i % 251) as u8 | 1).collect();
+        let pages = 4u32;
+        let claims: Vec<Claim> = (0..4000u32)
+            .map(|s| Claim {
+                rva: 0x1000 + s * pages * 0x1000,
+                raw_len: pages * 0x1000,
+                file: 0x400,
+            })
+            .collect();
+        let mut reader = PageReader::new(claims.clone());
+        let liar = 7u32;
+        let mut want = std::collections::BTreeMap::new();
+        for s in 0..4000u32 {
+            for p in 0..pages {
+                let mut bytes = page.clone();
+                if s == liar && p == 2 {
+                    bytes[0x10] ^= 0xFF;
+                }
+                let rva = 0x1000 + (s * pages + p) * 0x1000;
+                reader.push(rva, &bytes);
+                want.insert(rva, bytes);
+            }
+        }
+        let runs = reader.run_count();
+        assert!(runs <= 4000 + 3, "{runs} runs for 4,000 sections");
+        let runs = reader.into_runs();
+        let buffers: std::collections::HashSet<*const Vec<u8>> =
+            runs.iter().map(|(_, b, _)| Arc::as_ptr(b)).collect();
+        let owned: usize = buffers.iter().map(|&b| buffer_len(&runs, b)).sum();
+        // The claimed range — four pages of the file — once, and the lie.
+        assert_eq!(owned, 0x1000 * (pages as usize + 1), "bytes held");
+        for (rva, buffer, range) in &runs {
+            let mut at = *rva;
+            for chunk in buffer[range.clone()].chunks(0x1000) {
+                let page_rva = at & !0xFFF;
+                let off = (at - page_rva) as usize;
+                assert_eq!(
+                    chunk,
+                    &want[&page_rva][off..off + chunk.len()],
+                    "RVA {at:#x}"
+                );
+                at += chunk.len() as u32;
+            }
+        }
+    }
+
+    /// A page reader's runs: `(rva, buffer, range of it)`.
+    type ReaderRuns = [(u32, Arc<Vec<u8>>, Range<usize>)];
+
+    /// The length of the buffer at `pointer` among `runs`.
+    fn buffer_len(runs: &ReaderRuns, pointer: *const Vec<u8>) -> usize {
+        runs.iter()
+            .find(|(_, b, _)| Arc::as_ptr(b) == pointer)
+            .map_or(0, |(_, b, _)| b.len())
     }
 
     /// What an image's storage costs: its runs, and the bytes it owns (a

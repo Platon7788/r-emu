@@ -572,6 +572,7 @@ impl<'a> Module<'a> {
             rva: u32,
             end: u32,
             raw_size: u32,
+            raw_pointer: u32,
             characteristics: u32,
             scanned: bool,
             is_code: bool,
@@ -590,6 +591,7 @@ impl<'a> Module<'a> {
             let virtual_size = u32::from_le_bytes(raw[8..12].try_into().unwrap());
             let rva = u32::from_le_bytes(raw[12..16].try_into().unwrap());
             let raw_size = u32::from_le_bytes(raw[16..20].try_into().unwrap());
+            let raw_pointer = u32::from_le_bytes(raw[20..24].try_into().unwrap());
             let characteristics = u32::from_le_bytes(raw[36..40].try_into().unwrap());
             let extent = virtual_size.max(raw_size);
             let extent = extent.div_ceil(PAGE).saturating_mul(PAGE);
@@ -602,6 +604,7 @@ impl<'a> Module<'a> {
                 rva,
                 end,
                 raw_size,
+                raw_pointer,
                 characteristics,
                 scanned: should_scan(characteristics, raw_size, options),
                 is_code: characteristics & SCN_EXECUTE != 0,
@@ -698,9 +701,19 @@ impl<'a> Module<'a> {
         // run stores. What this costs is the non-zero pages of the ranges,
         // whatever the section headers claim — and a page the memory holds
         // more than once (sections over one raw range of the file) is held
-        // once (fix round 2, I3: `PageRuns`). `absent` is the `(rva, length)`
+        // once (fix round 3, IMP-2: a `PageReader` over the claims the section
+        // table makes on the file). `absent` is the `(rva, length)`
         // ranges the memory does not hold.
-        let mut pages = crate::sparse_image::PageRuns::default();
+        let mut pages = crate::sparse_image::PageReader::new(
+            table_entries
+                .iter()
+                .map(|entry| crate::sparse_image::Claim {
+                    rva: entry.rva,
+                    raw_len: entry.raw_size,
+                    file: entry.raw_pointer,
+                })
+                .collect(),
+        );
         let mut absent: Vec<(u32, u32)> = Vec::new();
         let note_absent = |absent: &mut Vec<(u32, u32)>, at: u32, len: u32| match absent.last_mut()
         {
@@ -764,6 +777,7 @@ impl<'a> Module<'a> {
                 rva,
                 end,
                 raw_size,
+                raw_pointer: _,
                 characteristics,
                 scanned,
                 is_code,

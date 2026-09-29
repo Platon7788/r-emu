@@ -620,6 +620,20 @@ impl RelocationTarget for [u8] {
     }
 }
 
+impl RelocationTarget for crate::sparse_image::Writer<'_> {
+    fn target_len(&self) -> u64 {
+        self.len() as u64
+    }
+    fn load<const N: usize>(&self, at: usize) -> [u8; N] {
+        let mut bytes = [0u8; N];
+        self.read(at, &mut bytes);
+        bytes
+    }
+    fn store(&mut self, at: usize, bytes: &[u8]) {
+        self.write(at, bytes);
+    }
+}
+
 impl RelocationTarget for SparseImage {
     fn target_len(&self) -> u64 {
         self.len() as u64
@@ -641,7 +655,9 @@ pub(crate) fn apply_relocations_walk<T: RelocationTarget + ?Sized>(
     delta: u64,
 ) -> std::result::Result<(Vec<AppliedSite>, Vec<LoadNote>), RelocationApplyError> {
     let image_size = image.target_len();
-    let mut sites = Vec::new();
+    // One record a site, the entries already decoded: sized once rather than
+    // grown by doubling (fix round 3, IMP-1).
+    let mut sites = Vec::with_capacity(blocks.iter().map(|block| block.entries.len()).sum());
     let mut notes = Vec::new();
     // `(ULONG)Diff` in ntdll: the 16- and 32-bit forms use the low half.
     let diff32 = delta as u32;

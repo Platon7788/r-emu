@@ -823,9 +823,27 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "sparse_image.rs",
-        "old.len() + fresh.len()",
+        "old.len() + fresh.len() + PATCH_SLACK",
         1,
         "SparseImage::patch_words merging the patch table: the patches already held and the words already collected, one per relocation site (fix round 2, C1)",
+    ),
+    (
+        "sparse_image.rs",
+        "capacity + PATCH_SLACK",
+        1,
+        "SparseImage::patch_words_by: the relocation walk's entries, already decoded into its blocks (two bytes of .reloc each), one patch a site at most (fix round 3, IMP-1)",
+    ),
+    (
+        "pe_relocations.rs",
+        "blocks.iter().map(|block| block.entries.len()).sum()",
+        1,
+        "apply_relocations_walk's site records: one per entry already decoded into the blocks it walks (fix round 3, IMP-1: sized once rather than grown by doubling)",
+    ),
+    (
+        "sparse_image.rs",
+        "bytes.len()",
+        1,
+        "SparseImage::write_all reading what a write replaces, to leave a write that changes nothing unmade: the caller's own bytes, a header field (fix round 3, M2)",
     ),
     (
         "sparse_image.rs",

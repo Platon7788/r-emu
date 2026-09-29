@@ -141,14 +141,25 @@ pub fn relocation_sites(file: &[u8]) -> u64 {
 }
 
 /// What a relocated load stores per relocation site beyond what the file
-/// bound covers (task FUZZ-F1 fix round 3, IMP-1): the site's written word,
-/// a `Patch` of twelve bytes (an RVA and eight bytes). The site's record
-/// (eight bytes, `RelocationSite`) and the walk's entry (four) are two bytes
-/// of `.reloc` each at most twelve bytes a site, inside the eight per byte
-/// of the file the file bound allows; the word is not, and no layout of a
-/// written eight-byte word is smaller than eight bytes and its place. Only
-/// the moved load is charged it; the constant and the per-byte factor are
-/// not raised.
+/// bound covers (task FUZZ-F1 fix round 3, IMP-1), derived from the storage
+/// layout rather than fitted:
+///
+/// * a site is two bytes of `.reloc`, so the file bound's eight bytes per
+///   byte of the file give it sixteen;
+/// * the load keeps, per site, its record (`RelocationSite`, an RVA and a
+///   kind: eight bytes, the answer `relocations()` gives) and, while the walk
+///   runs, its decoded entry (`(u16, u16)`: four) — twelve, inside the
+///   sixteen with the file's own copy of its two;
+/// * and the word the site writes, a patch of twelve bytes (an RVA and the
+///   eight bytes the word holds). No layout of an eight-byte word written
+///   in place of eight bytes the file shares is smaller than eight; the
+///   patch's RVA is its place. That word is this term.
+///
+/// Measured: `relocated_aliasing_image(64, 126, 512)`, 4,161,024 sites in a
+/// file of 8,841,216 bytes, holds 108,991,246 bytes at the moved load's
+/// peak — 26.2 a site — against a file bound of 79,134,976 and a bound with
+/// this term of 129,067,264. Only the moved load is charged it; the constant
+/// and the factor per byte of the file are not raised.
 pub const BYTES_PER_RELOCATION_SITE: u64 = 12;
 
 /// `NumberOfSections`, from the COFF header, or 0.
@@ -200,10 +211,20 @@ pub const MAPPED_CAP: u64 = 1 << 30;
 
 /// The CPU a door over the mapped address space may spend per byte of it,
 /// beyond [`WORK`] per byte of the file (task FUZZ-F1 fix round 3, IMP-4a):
-/// ten times the most measured. Round 2 charged those doors 1.7 µs per
-/// mapped byte — the file doors' slope, some four hundred times what a
-/// mapped byte costs — and an injected O(pages × runs) walk in the page
-/// reader passed under it. See [`cpu_limit`] for the measurement.
+/// ten times the most measured. Measured 2026-09-29, the replay's debug
+/// build, the doors over the mapped space of the aliasing inputs, fastest
+/// run: 65,535 sections over 12 KiB, 1.8 s over 807,919,616 mapped bytes
+/// (2.2 ns a byte); 65,535 overlapping sections, 1.8 s over 805 MB (2.2 ns);
+/// 4,000 sections over one page repeated, 1.1 s over 1,048,739,840 (1.0
+/// ns); before the page reader of fix round 3 the most was 4.95 ns a byte
+/// (4.0 s over 807.9 MB). Ten times that is 50 ns.
+///
+/// Round 2 charged those doors 1.7 µs per mapped byte — the file doors'
+/// slope, some four hundred times what a mapped byte costs. An injected
+/// O(pages × runs) walk in the page reader (a sum over every run at each
+/// run it records) took the 65,535-section input to 117.5 s in the fastest
+/// of three runs: red against this limit, 44.9 s, and green against round
+/// 2's, 1,373 s.
 pub const NS_PER_MAPPED_BYTE: u64 = 50;
 
 /// The unit each door's CPU is charged in, with the reason. Memory is held
@@ -380,7 +401,14 @@ pub fn check(file: &[u8]) -> Result<Checked, String> {
     let mut over: Vec<String> = doors
         .iter()
         .filter_map(|(name, d)| {
-            let (limit, rule) = (limit, "8 per byte of the file, 256 per section, and 8 MiB");
+            let (limit, rule) = if *name == "PeImage::load_at (moved)" {
+                (
+                    limit + BYTES_PER_RELOCATION_SITE * sites,
+                    "8 per byte of the file, 256 per section, 12 per relocation site, and 8 MiB",
+                )
+            } else {
+                (limit, "8 per byte of the file, 256 per section, and 8 MiB")
+            };
             (d.usage.peak as u64 > limit).then(|| {
                 format!(
                     "{name}: a file of {} bytes, {sections} sections and {sites} relocation sites held {} bytes at its peak, above the bound of {limit} ({rule})",

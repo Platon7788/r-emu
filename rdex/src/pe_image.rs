@@ -990,6 +990,47 @@ impl<'a> LoadSource<'a> for PageFile<'a> {
     }
 }
 
+/// The claims of a module's sections on the file (task FUZZ-F1 fix round 3,
+/// IMP-2), read from the section table in `pages` — the owned runs of its
+/// headers, `(rva, bytes)` ascending — for the page reader of
+/// [`PeImage::from_mapped_memory`]. A field the pages do not hold, or a
+/// table past `limit`, ends the list: a claim is only ever compared, so a
+/// missing one costs a copy, never a wrong byte.
+fn section_claims(
+    pages: &[(u32, Vec<u8>)],
+    optional: usize,
+    count: u16,
+    limit: usize,
+) -> Vec<crate::sparse_image::Claim> {
+    let read_u32 = |at: usize| -> Option<u32> {
+        let index = pages.partition_point(|(rva, bytes)| *rva as usize + bytes.len() <= at);
+        let (rva, bytes) = pages.get(index)?;
+        let from = at.checked_sub(*rva as usize)?;
+        Some(u32::from_le_bytes(
+            bytes.get(from..from + 4)?.try_into().ok()?,
+        ))
+    };
+    let Some(size_of_optional) = optional
+        .checked_sub(4)
+        .and_then(read_u32)
+        .map(|field| field & 0xffff)
+    else {
+        return Vec::new();
+    };
+    let table = optional + size_of_optional as usize;
+    (0..usize::from(count))
+        .map(|index| table + 40 * index)
+        .take_while(|&at| at + 40 <= limit)
+        .map_while(|at| {
+            Some(crate::sparse_image::Claim {
+                rva: read_u32(at + 12)?,
+                raw_len: read_u32(at + 16)?,
+                file: read_u32(at + 20)?,
+            })
+        })
+        .collect()
+}
+
 /// Place the bytes `file` holds of `range` in `pieces`, `range.start` at
 /// `rva`, each a range of bytes already held ([`LoadSource::pieces`]):
 /// nothing is copied but the few bytes an owned run or a written word holds,
@@ -1171,11 +1212,14 @@ impl PeImage {
                 .saturating_add(0xFFFF)
                 .saturating_add(40 * usize::from(headers.section_count))
                 .min(size);
-        // The parsed span, one owned run; every other page that holds
-        // something, held once however many times the memory holds it (fix
-        // round 2, I3: `PageRuns`).
+        // The parsed span, one owned run; every page after it that holds
+        // something through a `PageReader`, which holds the file bytes the
+        // sections claim once however many sections claim them (fix round 3,
+        // IMP-2) — built from the section table in the parsed span once the
+        // walk leaves it.
         let mut pages: Vec<(u32, Vec<u8>)> = Vec::new();
-        let mut shared = crate::sparse_image::PageRuns::default();
+        let parsed_end = parsed_span.end.next_multiple_of(CODE_PAGE as usize);
+        let mut reader: Option<crate::sparse_image::PageReader> = None;
         let mut absent: Vec<(u32, u32)> = Vec::new();
         let page = CODE_PAGE as usize;
         let mut buffer = [0u8; CODE_PAGE as usize];
@@ -1186,7 +1230,7 @@ impl PeImage {
         while offset < size {
             if stride.tick() {
                 // Freeing a third of a gigabyte of pages is 11 ms (task R8).
-                checkpoint.bury((pages, shared));
+                checkpoint.bury((pages, reader));
                 bail!(cancel::Cancelled);
             }
             let len = page.min(size - offset);
@@ -1252,7 +1296,15 @@ impl PeImage {
                         _ => pages.push((rva, chunk.to_vec())),
                     }
                 } else if chunk.iter().any(|&b| b != 0) {
-                    shared.push(rva, chunk);
+                    let reader = reader.get_or_insert_with(|| {
+                        crate::sparse_image::PageReader::new(section_claims(
+                            &pages,
+                            optional,
+                            headers.section_count,
+                            parsed_end,
+                        ))
+                    });
+                    reader.push(rva, chunk);
                 }
             }
             offset += len;
@@ -1261,7 +1313,9 @@ impl PeImage {
             .into_iter()
             .map(|(rva, bytes)| (rva, Bytes::Owned(bytes)))
             .collect();
-        pieces.extend(shared.into_pieces());
+        if let Some(reader) = reader {
+            pieces.extend(reader.into_pieces());
+        }
         let mut file = SparseImage::from_runs(size, pieces);
 
         // Every section's raw data is its own mapped range.
@@ -1949,15 +2003,25 @@ impl PeImage {
         section_table_offset: usize,
         section_table: &object::read::pe::SectionTable<'_>,
     ) {
-        for (index, header) in section_table.iter().enumerate() {
-            if header.size_of_raw_data.get(LE) != 0 {
-                continue;
-            }
-            let field = section_table_offset + index * 40 + 20;
-            if field + 4 <= self.size_of_headers as usize {
-                self.image.write(field, &0u32.to_le_bytes());
-            }
-        }
+        // A raw pointer that is zero already is left alone (fix round 3, M2):
+        // the write would store nothing, and says so by not being made. The
+        // rest are one batch (fix round 3: an insertion into the patch table
+        // each was quadratic in the section count).
+        let fields: Vec<(usize, Vec<u8>)> = section_table
+            .iter()
+            .enumerate()
+            .filter(|(_, header)| header.size_of_raw_data.get(LE) == 0)
+            .map(|(index, _)| section_table_offset + index * 40 + 20)
+            .filter(|&field| {
+                field + 4 <= self.size_of_headers as usize
+                    && self
+                        .image
+                        .read_u32(field)
+                        .is_some_and(|pointer| pointer != 0)
+            })
+            .map(|field| (field, vec![0u8; 4]))
+            .collect();
+        self.image.write_all(&fields);
     }
 
     /// Walk the base relocation directory by the loader's rule and apply
@@ -2034,30 +2098,34 @@ impl PeImage {
         // it is, twelve bytes, and no run is cut; a site a run of its own
         // buffer holds is written in place.
         let len = self.image.len();
-        let words: Vec<u32> = blocks
-            .iter()
-            .flat_map(|block| {
-                block.entries.iter().filter_map(move |&(typ, offset)| {
-                    let width = RelocationKind::from_type(typ)?.width();
-                    let rva = block.page_rva.checked_add(u32::from(offset))? as usize;
-                    (width > 0).then_some((rva, rva + width))
-                })
-            })
-            .filter(|&(start, end)| end <= len && !self.image.holds(start..end))
-            .flat_map(|(start, end)| {
-                let (first, last) = (start & !7, (end - 1) & !7);
-                [Some(first as u32), (last != first).then_some(last as u32)]
-            })
-            .flatten()
-            .collect();
-        self.image.patch_words(words);
-        let (sites, notes) =
-            pe_relocations::apply_relocations_walk(&mut self.image, &blocks, delta).map_err(
-                |error| PeLoadError::MalformedRelocations {
-                    block_index: error.block_index,
-                    reason: error.reason,
-                },
-            )?;
+        let sites: usize = blocks.iter().map(|block| block.entries.len()).sum();
+        self.image.patch_words_by(sites, |push| {
+            for block in &blocks {
+                for &(typ, offset) in &block.entries {
+                    let Some(width) = RelocationKind::from_type(typ).map(RelocationKind::width)
+                    else {
+                        continue;
+                    };
+                    let Some(rva) = block.page_rva.checked_add(u32::from(offset)) else {
+                        continue;
+                    };
+                    let (start, end) = (rva as usize, rva as usize + width);
+                    if width == 0 || end > len {
+                        continue;
+                    }
+                    push((start & !7) as u32);
+                    if (end - 1) & !7 != start & !7 {
+                        push(((end - 1) & !7) as u32);
+                    }
+                }
+            }
+        });
+        let mut writer = crate::sparse_image::Writer::new(&mut self.image);
+        let (sites, notes) = pe_relocations::apply_relocations_walk(&mut writer, &blocks, delta)
+            .map_err(|error| PeLoadError::MalformedRelocations {
+                block_index: error.block_index,
+                reason: error.reason,
+            })?;
         for note in notes {
             self.push_note(note);
         }

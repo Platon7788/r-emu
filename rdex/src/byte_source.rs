@@ -521,30 +521,52 @@ impl ByteSource for ModuleBytes<'_> {
         if self.memory.read(address, &mut copy).is_ok() {
             return Chunk::Held(Cow::Owned(copy));
         }
-        // Part of it is unreadable: what reads before the first byte that
-        // does not, or — when the first does not — the bytes up to the first
-        // that does, as absent (fix round 2: the rest of the page was called
-        // absent, which a memory mapping from the middle of a page is not).
-        let mut good = 0usize;
-        while good < copy.len()
-            && self
-                .memory
-                .read(address + good as u64, &mut copy[good..good + 1])
+        // Part of it is unreadable. A memory maps whole pages, or at least
+        // a readable part of a page that runs to its end (a region that
+        // starts inside it) or from its start (one that ends inside it), so
+        // readability is one change across the piece, and a bisection finds
+        // where (fix round 3, M1: a byte-by-byte walk made 4,095 failed
+        // reads of an absent page). The first byte unreadable: the piece is
+        // absent to the first byte that reads — the whole piece when its
+        // last byte does not. The first byte readable: it is held to the
+        // last prefix that reads.
+        let n = copy.len();
+        let reads = |from: usize, to: usize, into: &mut [u8]| {
+            self.memory
+                .read(address + from as u64, &mut into[from..to])
                 .is_ok()
-        {
-            good += 1;
-        }
-        if good == 0 {
-            let mut probe = [0u8; 1];
-            let mut bad = 1usize;
-            while bad < copy.len() && self.memory.read(address + bad as u64, &mut probe).is_err() {
-                bad += 1;
+        };
+        let mut probe = [0u8; COPY_PAGE as usize];
+        if !reads(0, 1, &mut probe) {
+            if !reads(n - 1, n, &mut probe) {
+                return Chunk::Absent(n as u64);
             }
-            Chunk::Absent(bad as u64)
-        } else {
-            copy.truncate(good);
-            Chunk::Held(Cow::Owned(copy))
+            // The first readable byte lies in (0, n - 1].
+            let (mut low, mut high) = (0usize, n - 1);
+            while high - low > 1 {
+                let middle = (low + high) / 2;
+                if reads(middle, middle + 1, &mut probe) {
+                    high = middle;
+                } else {
+                    low = middle;
+                }
+            }
+            return Chunk::Absent(high as u64);
         }
+        // The longest readable prefix, of length in [1, n).
+        let (mut low, mut high) = (1usize, n);
+        while high - low > 1 {
+            let middle = (low + high) / 2;
+            if reads(0, middle, &mut copy) {
+                low = middle;
+            } else {
+                high = middle;
+            }
+        }
+        let good = low;
+        let _ = reads(0, good, &mut copy);
+        copy.truncate(good);
+        Chunk::Held(Cow::Owned(copy))
     }
 }
 
@@ -644,6 +666,12 @@ mod tests {
                         GapKind::End => prop_assert!(at + n > len as u64),
                         GapKind::Zero => prop_assert!(matches!(image.chunk_at(gap.at, 1), Chunk::Zero(_))),
                         GapKind::Split => prop_assert!(matches!(image.chunk_at(gap.at, 1), Chunk::Held(_))),
+                        // A write lands in a patch (fix round 2, C1): the
+                        // slice stops at the first written word.
+                        GapKind::Relocated => prop_assert_eq!(
+                            sparse_image.first_patched(at as usize..(at + n) as usize),
+                            Some(gap.at as usize)
+                        ),
                         other => prop_assert!(false, "a sparse image answered {other:?}"),
                     }
                 }
