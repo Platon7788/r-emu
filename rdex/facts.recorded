@@ -254,3 +254,37 @@ baseline: 412222b87aa5258cafdd1e951d1780596f984840
 + byte_source::ModuleBytes
 + byte_source::CANCEL_CHUNK
 + remu64::memory::Stretch
+
+version 13 additive 2026-09-29 (task DEMANGLE-SIG, VectRE stage CS: the structure of a demangled MSVC name beside its text, a typed value owned by rdex)
+baseline: 412222b87aa5258cafdd1e951d1780596f984840
+# The door: the text and the structure of one MSVC name
++ demangle::msvc_structured
+# The structure's vocabulary
++ demangle::msvc_signature::MsvcStructured
++ demangle::msvc_signature::MsvcSymbol
++ demangle::msvc_signature::MsvcFunction
++ demangle::msvc_signature::MsvcVariable
++ demangle::msvc_signature::FunctionClass
++ demangle::msvc_signature::Member
++ demangle::msvc_signature::MemberKind
++ demangle::msvc_signature::Access
++ demangle::msvc_signature::Thunk
++ demangle::msvc_signature::FunctionType
++ demangle::msvc_signature::CallingConvention
++ demangle::msvc_signature::RefQualifier
++ demangle::msvc_signature::StorageClass
++ demangle::msvc_signature::MsvcType
++ demangle::msvc_signature::Builtin
++ demangle::msvc_signature::ClassKind
++ demangle::msvc_signature::Qualifiers
++ demangle::msvc_signature::PointerType
++ demangle::msvc_signature::PointerKind
++ demangle::msvc_signature::ArrayType
++ demangle::msvc_signature::MsvcName
++ demangle::msvc_signature::NameComponent
++ demangle::msvc_signature::TemplateArgument
++ demangle::msvc_signature::SymbolArgumentKind
++ demangle::msvc_signature::Operator
++ demangle::msvc_signature::StructureRefusal
++ demangle::msvc_signature::SymbolKind
++ demangle::msvc_signature::Construct
