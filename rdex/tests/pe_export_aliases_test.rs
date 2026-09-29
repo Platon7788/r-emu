@@ -224,13 +224,14 @@ fn every_note_the_export_walk_takes_is_reachable_through_the_facade_with_its_cod
             through_diagnostics.contains(code.as_str()),
             "LoadNote::{variant} ({code}) does not reach rdex::facts::read_pe_exports_with_diagnostics: {through_diagnostics:?}"
         );
+        // The memory reader too, code by code (R25 review, item 6): since
+        // R25.4 a run of held zeros gives the same PE1014 and PE1016 a
+        // source that knows its zero fill gives.
+        assert!(
+            through_memory.contains(code.as_str()),
+            "LoadNote::{variant} ({code}) does not reach rdex::facts::read_pe_exports_from_memory_with_notes_typed: {through_memory:?}"
+        );
     }
-    // The memory reader walks the same core; `PE1014` needs a source that
-    // knows its zero fill, which a mapped `OwnedMemory` does not say.
-    assert!(
-        through_memory.len() >= wanted.len() - 1,
-        "{through_memory:?}"
-    );
 }
 
 /// A process holding exactly one module: the fixture, at its own base.
@@ -337,7 +338,119 @@ fn both_export_readers_agree_on_the_interior_zero_fill_findings() {
             .unwrap();
         let from_memory = read_pe_exports_from_memory_with_notes_typed(&memory, image.base());
         assert_eq!(from_file, from_memory, "{}", path.display());
+        // R25 review item 9: what the walk gives follows the bytes the
+        // tables hold plus one a run, in both readers, however many names
+        // the directory declares.
+        let bound = held_names_bound(&image) + runs(&from_file);
+        for (door, answer) in [("file", &from_file), ("memory", &from_memory)] {
+            let (exports, notes) = answer.as_ref().expect("the exports read");
+            let names: usize = exports.iter().map(|e| e.names().count()).sum();
+            let slot0 = exports.first().map_or(0, |e| e.aliases.len());
+            assert!(
+                slot0 <= bound && names <= bound && notes.len() <= bound + 8,
+                "{}: the {door} reader gave slot 0 {slot0} aliases, {names} names and {} notes, over the bound of {bound} (runs + names the tables hold)",
+                path.display(),
+                notes.len()
+            );
+        }
         compared += 1;
     }
     assert_eq!(compared, 10, "the nine findings and the 983K-name input");
+}
+
+/// R25 review item 4: an export directory kept with a size past the image
+/// (`PE0135`) is not a data range to the end of the image. The function map
+/// takes the directory's range as data, and the relocated-pointer rule
+/// rejects a pointer into data; with the declared size every pointer target
+/// above the directory was rejected. A code pointer above it must still be
+/// offered.
+#[test]
+fn a_code_pointer_above_an_oversized_export_directory_is_still_offered() {
+    use pe_fixture::{
+        DATA_RVA, DIRECTORY_EXPORT, Fixture, IMAGE_REL_BASED_DIR64, IMAGE_SCN_CNT_CODE,
+        IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ, PREFERRED_BASE_64, RDATA_RVA, Section, write32,
+    };
+    let offered = |directory_size: u32| -> bool {
+        // `.rdata`: the export directory (one slot, `Alpha`) and, at +0x100,
+        // a relocated pointer to `.code2`, a code section above it.
+        let mut rdata = vec![0u8; 0x200];
+        write32(&mut rdata, 16, 1); // Base
+        write32(&mut rdata, 20, 1); // NumberOfFunctions
+        write32(&mut rdata, 28, RDATA_RVA + 0x40); // AddressOfFunctions
+        write32(&mut rdata, 0x40, TEXT_RVA);
+        rdata[0x100..0x108]
+            .copy_from_slice(&(PREFERRED_BASE_64 + u64::from(DATA_RVA)).to_le_bytes());
+        let mut code = pe_fixture::Asm::at(TEXT_RVA);
+        code.zero_eax().ret();
+        let mut target = pe_fixture::Asm::at(DATA_RVA);
+        target.zero_eax().ret();
+        let file = Fixture::x64()
+            .host_loadable()
+            .section(Section::text(code.finish()))
+            .section(Section::rdata(rdata))
+            .section(Section::new(
+                ".code2",
+                DATA_RVA,
+                IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ,
+                target.finish(),
+            ))
+            .directory(DIRECTORY_EXPORT, RDATA_RVA, directory_size)
+            .reloc_block_raw(RDATA_RVA, 0xc, &[(IMAGE_REL_BASED_DIR64, 0x100), (0, 0)])
+            .build();
+        let (image, diagnostics) = PeImage::load_lenient(&file).expect("a lenient load");
+        assert_eq!(
+            diagnostics.by_code("PE0135").is_empty(),
+            directory_size < 0x1000,
+            "{diagnostics:?}"
+        );
+        let map = FunctionMap::of(&image, None);
+        map.candidates().iter().any(|c| c.start == DATA_RVA)
+            || map.functions().iter().any(|f| f.start == DATA_RVA)
+    };
+    assert!(offered(0x44), "the control: a directory of its own size");
+    assert!(
+        offered(0x2800_0040),
+        "a code pointer above an export directory whose size runs past the image was rejected as data"
+    );
+}
+
+/// How many `PE1014` and `PE1016` notes — runs counted, not read — a walk
+/// gave.
+fn runs(
+    answer: &Result<(Vec<rdex::facts::PeExport>, Vec<LoadNote>), rdex::facts::PeExportsError>,
+) -> usize {
+    answer.as_ref().map_or(0, |(_, notes)| {
+        notes
+            .iter()
+            .filter(|n| matches!(n.code(), "PE1014" | "PE1016"))
+            .count()
+    })
+}
+
+/// An upper bound on the name positions whose slots `image` holds: the held
+/// bytes of the name pointer table over 4, of the ordinal table over 2, and
+/// two a held piece for the entries a piece's edges cut.
+fn held_names_bound(image: &PeImage) -> usize {
+    use rdex::facts::{ByteSource as _, Chunk};
+    let Some((directory, _)) = image.data_directory(0) else {
+        return 0;
+    };
+    let mut fields = [0u8; 40];
+    if image.read_into(u64::from(directory), &mut fields).is_err() {
+        return 0;
+    }
+    let field = |at: usize| u32::from_le_bytes(fields[at..at + 4].try_into().unwrap());
+    let (count, names, ordinals) = (field(24), field(32), field(36));
+    let held = |at: u32, width: u64| -> usize {
+        let mut bytes = 0usize;
+        let mut pieces = 0usize;
+        for chunk in image.chunks(u64::from(at), width * u64::from(count)) {
+            if let Chunk::Held(held) = chunk {
+                bytes += held.len();
+                pieces += 1;
+            }
+        }
+        bytes / width as usize + 2 * pieces
+    };
+    held(names, 4) + held(ordinals, 2) + 2
 }

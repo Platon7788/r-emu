@@ -195,7 +195,9 @@ fn beyond_the_headers(error: &PeLoadError) -> bool {
     )
 }
 
-fn check(g: &Geometry) -> Result<(), String> {
+/// `Ok` with the probe's refusal (`None` when it has none), or `Err`
+/// naming the disagreement.
+fn check(g: &Geometry) -> Result<Answer, String> {
     let file = build(g);
     match both(&file) {
         (load, Some(inspect)) => {
@@ -204,6 +206,7 @@ fn check(g: &Geometry) -> Result<(), String> {
                     "PeInspect::from_bytes refused with {inspect:?} and PeImage::load answered {load:?}, for {g:?}"
                 ));
             }
+            return Ok(Some(inspect));
         }
         (Some((load, text)), None) => {
             if !beyond_the_headers(&load) {
@@ -214,7 +217,7 @@ fn check(g: &Geometry) -> Result<(), String> {
         }
         (None, None) => {}
     }
-    Ok(())
+    Ok(None)
 }
 
 #[test]
@@ -364,12 +367,61 @@ fn perturbed() -> impl Strategy<Value = Geometry> {
     })
 }
 
-proptest! {
-    #![proptest_config(ProptestConfig { cases: 4096, ..ProptestConfig::default() })]
+/// Every refusal the shared check makes, by code, and `PE0013` by the
+/// sentence of each of its cases: what the property below must reach at
+/// least once, or it proved nothing about that case (R25 review, item 3).
+/// The raw-offset overflow case of `PE0013` is not here: `u32 + u32` cannot
+/// overflow a 64-bit `usize`, so no input reaches it on this host.
+const REACHED: &[(&str, &str)] = &[
+    ("PE0005", ""),
+    ("PE0013", "runs past the end of the address space"),
+    ("PE0013", "the headers do not fit in the image"),
+    ("PE0013", "but the file is only"),
+    ("PE0013", "FileAlignment ="),
+    ("PE0013", "not a multiple of SectionAlignment"),
+    ("PE0013", "not a multiple of FileAlignment"),
+    ("PE0015", ""),
+    ("PE0003", ""),
+    ("PE0004", ""),
+];
 
-    #[test]
-    fn the_probe_refuses_exactly_what_the_loader_refuses_from_the_headers(g in perturbed()) {
-        prop_assert_eq!(check(&g), Ok(()));
+/// The property over 4096 generated geometries, then its reach: every entry
+/// of [`REACHED`] was the refusal of at least one of them.
+#[test]
+fn the_probe_refuses_exactly_what_the_loader_refuses_from_the_headers() {
+    use proptest::test_runner::{Config, TestRunner};
+    let tally = std::cell::RefCell::new(vec![0usize; REACHED.len()]);
+    let mut runner = TestRunner::new(Config {
+        cases: 4096,
+        failure_persistence: None,
+        ..Config::default()
+    });
+    runner
+        .run(&perturbed(), |g| {
+            let refusal = check(&g).map_err(TestCaseError::fail)?;
+            if let Some((error, text)) = refusal {
+                for (count, (code, fragment)) in tally.borrow_mut().iter_mut().zip(REACHED) {
+                    if error.code() == *code && text.contains(fragment) {
+                        *count += 1;
+                    }
+                }
+            }
+            Ok(())
+        })
+        .unwrap_or_else(|failure| panic!("{failure}"));
+    let tally = tally.into_inner();
+    let report: Vec<String> = REACHED
+        .iter()
+        .zip(&tally)
+        .map(|((code, fragment), count)| format!("{code} {fragment:?}: {count}"))
+        .collect();
+    eprintln!("reach: {}", report.join(", "));
+    for ((code, fragment), count) in REACHED.iter().zip(&tally) {
+        assert!(
+            *count >= 1,
+            "no generated geometry was refused with {code} {fragment:?}: the property proved nothing about it ({})",
+            report.join(", ")
+        );
     }
 }
 

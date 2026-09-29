@@ -1660,6 +1660,9 @@ impl FunctionMap {
         if let Some((rva, size)) = image.data_directory(pe::IMAGE_DIRECTORY_ENTRY_EXPORT)
             && !exports.is_empty()
         {
+            // Its size as a range of data: `data_directory_extent`.
+            let size = data_directory_extent(image, pe::IMAGE_DIRECTORY_ENTRY_EXPORT)
+                .map_or(size, |(_, size)| size);
             b.data(
                 rva,
                 Some(size),
@@ -2944,7 +2947,7 @@ fn discover(
             if index == pe::IMAGE_DIRECTORY_ENTRY_SECURITY {
                 continue; // a file offset, not an RVA
             }
-            if let Some((rva, size)) = image.data_directory(index)
+            if let Some((rva, size)) = data_directory_extent(image, index)
                 && size > 0
             {
                 data.push((rva, rva.saturating_add(size)));
@@ -6113,4 +6116,29 @@ mod facts_tests {
             );
         }
     }
+}
+
+/// Data directory `index` of `image` as a range of data, `(rva, size)`.
+///
+/// A lenient load keeps three slots whose declared size runs past the image
+/// — the import and delay-import directories (`PE0017`) and the export
+/// directory (`PE0135`) — because the loader walks them by RVA and never
+/// takes that size as their extent. Such a size is no range: taken as one,
+/// it made everything from the directory to the end of the image data, and
+/// the relocated-pointer rule rejected every code pointer there (R25 review,
+/// item 4). For those slots the range is the one structure the RVA is known
+/// to hold: the 40-byte `IMAGE_EXPORT_DIRECTORY`, the first 20-byte import
+/// descriptor, the first 32-byte delay-load descriptor.
+fn data_directory_extent(image: &PeImage, index: usize) -> Option<(u32, u32)> {
+    let (rva, size) = image.data_directory(index)?;
+    if u64::from(rva) + u64::from(size) <= image.size_of_image() {
+        return Some((rva, size));
+    }
+    let header = match index {
+        pe::IMAGE_DIRECTORY_ENTRY_EXPORT => crate::pe_exports::EXPORT_DIRECTORY_SIZE,
+        pe::IMAGE_DIRECTORY_ENTRY_IMPORT => 20,
+        pe::IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT => 32,
+        _ => size,
+    };
+    Some((rva, header.min(size)))
 }

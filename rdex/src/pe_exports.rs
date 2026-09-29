@@ -68,7 +68,7 @@ use crate::pe_image::{PeImage, directory_slot, mapped_headers};
 use crate::pe_load_note::{ExportTable, LoadNote};
 
 /// `sizeof(IMAGE_EXPORT_DIRECTORY)`.
-const EXPORT_DIRECTORY_SIZE: u32 = 40;
+pub(crate) const EXPORT_DIRECTORY_SIZE: u32 = 40;
 
 /// Why an export directory was refused — one variant per refusal
 /// [`walk_exports`] makes (wave 6 task 1, VectRE item 4; the conversion

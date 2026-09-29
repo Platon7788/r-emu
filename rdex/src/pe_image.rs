@@ -2348,7 +2348,9 @@ impl PeImage {
     /// because the loader and `read_pe_imports` walk those by RVA to the null
     /// descriptor and never read the size — a caller that bounds a read by
     /// this size must check [`Self::diagnostics`] for `PE0017` first, or use
-    /// [`Self::data_directory_rva`] (task-1 re-review, N1).
+    /// [`Self::data_directory_rva`] (task-1 re-review, N1). Since task R25.4
+    /// the export slot is the same (`PE0135`): kept with a size past
+    /// `SizeOfImage`, which is no extent.
     pub fn data_directory(&self, index: usize) -> Option<(u32, u32)> {
         match self.directories.get(index) {
             Some(&(rva, size)) if rva != 0 && size != 0 => Some((rva, size)),
@@ -3238,7 +3240,8 @@ pub(crate) fn parse_headers<'data, Nt: ImageNtHeaders, R: object::ReadRef<'data>
 
 /// Every refusal the loader makes from the headers alone, under every
 /// policy, in the order it makes them — the one check [`PeImage::load`] and
-/// [`crate::PeInspect::from_bytes`] share (task R25.1: before it the probe
+/// [`crate::PeInspect::load_refusal`] share (`from_bytes` runs it once and
+/// keeps the answer; task R25.1: before it the probe
 /// described an image whose end runs past 2^64, and the refusal came at
 /// load; VectRE kept a copy of this rule in its probe).
 ///

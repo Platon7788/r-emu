@@ -133,7 +133,7 @@
 //! * **Since version 14 (task R25, VectRE request R25):** the export walk's
 //!   notes — [`read_pe_exports_with_notes`] and its typed door, the same two
 //!   over a module mapped in a dump, and [`read_pe_exports_with_diagnostics`]
-//!   — so every [`LoadNote`] the walk takes (`PE1004`…`PE1014`, each
+//!   — so every [`LoadNote`] the walk takes (`PE1004`…`PE1014` and, since R25.4, `PE1016`, each
 //!   [`LoadNote::code`]) and every `PE0016` read from a zeroed tail reaches a
 //!   consumer that imports from here (R25.2: `PE1014` could not). And a
 //!   declared break: [`PeExport`] carries every name of its slot — `name`

@@ -2165,26 +2165,43 @@ mod oracle {
     /// reader, which reads the header's numbers, answered them all.
     #[test]
     fn an_export_directory_size_past_the_image_is_read_as_the_host_reads_it() {
-        use crate::pe_fixture::{Exported, TEXT_RVA, aliased_exports};
+        use crate::pe_fixture::{Exported, RDATA_RVA, TEXT_RVA, aliased_exports};
         if !super::host_can_run_the_oracle() {
             return;
         }
         let dir = scratch_directory();
         for is_64_bit in [true, false] {
+            // Slot 2 points at `.rdata` + 0x800: past the directory's own
+            // tables and strings, inside the size the header declares. The
+            // loader takes an RVA inside that size as a forwarder string
+            // (R25 review, item 5), and so must we.
             let mut file = aliased_exports(
                 is_64_bit,
-                &[Exported::Rva(TEXT_RVA), Exported::Rva(TEXT_RVA + 0x10)],
-                &[(0, "Alpha"), (1, "Beta")],
+                &[
+                    Exported::Rva(TEXT_RVA),
+                    Exported::Rva(TEXT_RVA + 0x10),
+                    Exported::Rva(RDATA_RVA + 0x800),
+                ],
+                &[(0, "Alpha"), (1, "Beta"), (2, "Tick")],
             );
-            let slot = 0x58 + if is_64_bit { 112 } else { 96 } + 4;
+            let optional_size = if is_64_bit { 112 } else { 96 } + 128;
+            let slot = 0x58 + optional_size - 128 + 4;
             file[slot..slot + 4].copy_from_slice(&0x2800_0040u32.to_le_bytes());
+            let rdata_header = 0x58 + optional_size + 40;
+            let raw = u32::from_le_bytes(
+                file[rdata_header + 20..rdata_header + 24]
+                    .try_into()
+                    .unwrap(),
+            ) as usize;
+            let forward = b"KERNEL32.GetTickCount ";
+            file[raw + 0x800..raw + 0x800 + forward.len()].copy_from_slice(forward);
             let bits = if is_64_bit { 64 } else { 32 };
             let path = dir.join(format!("export_size_past_image-{bits}.dll"));
             std::fs::write(&path, &file).unwrap();
             let Some(exe) = child(is_64_bit) else {
                 return;
             };
-            let queries = ["o 1", "o 2", "n Alpha", "n Beta"]
+            let queries = ["o 1", "o 2", "n Alpha", "n Beta", "o 3", "n Tick"]
                 .map(String::from)
                 .to_vec();
             let ChildLoad::Loaded(module) = run_child(exe, &path, None, queries) else {
@@ -2217,7 +2234,26 @@ mod oracle {
                     _ => 0,
                 })
                 .collect();
-            assert_eq!(ours, expect[..2], "{bits}-bit");
+            assert_eq!(ours, [expect[0], expect[1], 0], "{bits}-bit");
+            assert_eq!(
+                exports[2].target,
+                PeExportTarget::ForwardByName {
+                    library: "KERNEL32".to_string(),
+                    name: "GetTickCount".to_string(),
+                },
+                "{bits}-bit: an RVA inside the declared size is a forwarder"
+            );
+            // The host resolved the forwarder: an address outside this
+            // module, by ordinal and by name.
+            let inside = |address: u64| {
+                address >= module.base && address < module.base + image.size_of_image()
+            };
+            for index in [4, 5] {
+                match module.answer_at(index) {
+                    HostAnswer::Address(address) if !inside(address) => {}
+                    other => panic!("{bits}-bit: query {index}: {other:?}"),
+                }
+            }
             for (index, want) in expect.iter().enumerate() {
                 assert_eq!(
                     module.answer_at(index),
