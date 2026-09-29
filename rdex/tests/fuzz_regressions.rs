@@ -331,6 +331,20 @@ fn bless_the_pe_image_inputs() {
         "relocations-over-shared-sections",
         &fuzz_oracles::image::relocated_aliasing_image(16, 126, 256),
     );
+    // Fix round 3, IMP-1: the same, a DIR64 entry every 8 bytes (1,032,192
+    // sites, 2.6 MB): about 34 bytes a site at the moved load's peak.
+    write(
+        "tests/fuzz_regressions/pe_image",
+        "relocations-dense-over-shared-sections",
+        &fuzz_oracles::image::relocated_aliasing_image(16, 126, 512),
+    );
+    // Fix round 3, IMP-2: 4,000 sections over one 256 KiB blob that is one
+    // page repeated (423 KB): the page reader kept a run per mapped page.
+    write(
+        "tests/fuzz_regressions/pe_image",
+        "sections-alias-one-page-repeated",
+        &fuzz_oracles::image::aliasing_image_of_one_page(4000, 0x40000),
+    );
     // Round 1: a PE32 of 1 GiB whose code is one `ret` at its entry point —
     // the x86 call walk kept a bit for every byte of SizeOfImage.
     let mut pe32 = Fixture::x86()
@@ -569,6 +583,26 @@ fn sixty_five_thousand_aliasing_sections_hold_to_the_oracle() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let file = fuzz_oracles::image::aliasing_image(u16::MAX, 0x3000, 0);
     report_every_door("65,535 aliasing sections", &file);
+}
+
+/// Fix round 3, IMP-2: 65,535 sections whose raw ranges overlap, each 0x200
+/// bytes on from the last (a 36 MB file): the review's near miss, 311.2 MB
+/// against a bound of 314.7 MB.
+#[test]
+fn sixty_five_thousand_overlapping_sections_hold_to_the_oracle() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let file = fuzz_oracles::image::aliasing_image(u16::MAX, 0x3000, 0x200);
+    report_every_door("65,535 overlapping sections", &file);
+}
+
+/// Fix round 3, IMP-1: 64 sections over one blob of 126 pages, a DIR64 entry
+/// every 8 bytes (4,128,768 sites, 8.9 MB): 141.5 MB at the moved load's peak
+/// against 79.1 MB.
+#[test]
+fn four_million_relocation_sites_hold_to_the_oracle() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let file = fuzz_oracles::image::relocated_aliasing_image(64, 126, 512);
+    report_every_door("4,128,768 relocation sites", &file);
 }
 
 /// See [`sixty_five_thousand_aliasing_sections_hold_to_the_oracle`].

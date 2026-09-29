@@ -63,8 +63,10 @@ pub struct Checked {
     pub present_pages: u64,
     /// `SizeOfImage` as loaded, or 0 when the load refused.
     pub size_of_image: u64,
-    /// Each door's name, its allocations and its CPU.
+    /// Each door's name, its allocations and its CPU (the first run).
     pub doors: Vec<(&'static str, Door)>,
+    /// Each group's CPU in the fastest of the runs [`check`] made.
+    pub fastest: Vec<(CpuUnit, std::time::Duration)>,
 }
 
 /// The pages the loader's copy lands in: the headers and each section's raw
@@ -113,6 +115,42 @@ pub fn present_pages(file: &[u8]) -> u64 {
     }
 }
 
+/// The relocation sites the file can declare: its base relocation
+/// directory's size, clipped to the file's length, over two bytes an entry
+/// (task FUZZ-F1 fix round 3, IMP-1). Zero for a file whose headers do not
+/// parse or that has no directory.
+pub fn relocation_sites(file: &[u8]) -> u64 {
+    use object::read::pe::ImageNtHeaders;
+    fn typed<Nt: ImageNtHeaders>(file: &[u8]) -> Option<u64> {
+        let dos = object::pe::ImageDosHeader::parse(file).ok()?;
+        let mut offset = u64::from(dos.nt_headers_offset());
+        let (_, directories) = Nt::parse(file, &mut offset).ok()?;
+        let directory = directories.get(object::pe::IMAGE_DIRECTORY_ENTRY_BASERELOC)?;
+        let size = u64::from(directory.size.get(object::LittleEndian));
+        Some(size.min(file.len() as u64) / 2)
+    }
+    match object::read::pe::optional_header_magic(file) {
+        Ok(object::pe::IMAGE_NT_OPTIONAL_HDR64_MAGIC) => {
+            typed::<object::pe::ImageNtHeaders64>(file).unwrap_or(0)
+        }
+        Ok(object::pe::IMAGE_NT_OPTIONAL_HDR32_MAGIC) => {
+            typed::<object::pe::ImageNtHeaders32>(file).unwrap_or(0)
+        }
+        _ => 0,
+    }
+}
+
+/// What a relocated load stores per relocation site beyond what the file
+/// bound covers (task FUZZ-F1 fix round 3, IMP-1): the site's written word,
+/// a `Patch` of twelve bytes (an RVA and eight bytes). The site's record
+/// (eight bytes, `RelocationSite`) and the walk's entry (four) are two bytes
+/// of `.reloc` each at most twelve bytes a site, inside the eight per byte
+/// of the file the file bound allows; the word is not, and no layout of a
+/// written eight-byte word is smaller than eight bytes and its place. Only
+/// the moved load is charged it; the constant and the per-byte factor are
+/// not raised.
+pub const BYTES_PER_RELOCATION_SITE: u64 = 12;
+
 /// `NumberOfSections`, from the COFF header, or 0.
 pub fn section_count(file: &[u8]) -> u64 {
     let Some(at) = file
@@ -160,6 +198,14 @@ pub enum CpuUnit {
 /// what bounds a door (task R8).
 pub const MAPPED_CAP: u64 = 1 << 30;
 
+/// The CPU a door over the mapped address space may spend per byte of it,
+/// beyond [`WORK`] per byte of the file (task FUZZ-F1 fix round 3, IMP-4a):
+/// ten times the most measured. Round 2 charged those doors 1.7 µs per
+/// mapped byte — the file doors' slope, some four hundred times what a
+/// mapped byte costs — and an injected O(pages × runs) walk in the page
+/// reader passed under it. See [`cpu_limit`] for the measurement.
+pub const NS_PER_MAPPED_BYTE: u64 = 50;
+
 /// The unit each door's CPU is charged in, with the reason. Memory is held
 /// to the file for every door ([`bound`]); CPU is not, for the doors whose
 /// input is the mapped address space: sections that map one raw range of
@@ -183,23 +229,48 @@ pub fn cpu_unit(door: &str) -> CpuUnit {
     }
 }
 
-/// Each group's CPU against its limit, for a report: `file 12ms of 336ms,
-/// mapped 180ms of 29s`.
+/// What one group of doors may spend: [`WORK`] per byte of the file, and —
+/// for the doors over the mapped address space — [`NS_PER_MAPPED_BYTE`] per
+/// byte of it, capped at [`MAPPED_CAP`].
+pub fn cpu_limit(unit: CpuUnit, file: &[u8], present: u64) -> std::time::Duration {
+    let file_part = WORK.at(file.len() as u64);
+    match unit {
+        CpuUnit::File => file_part,
+        CpuUnit::Mapped => {
+            file_part
+                + std::time::Duration::from_nanos(present.min(MAPPED_CAP) * NS_PER_MAPPED_BYTE)
+        }
+    }
+}
+
+/// A group's CPU in one run of the doors.
+fn group_cpu(doors: &[(&'static str, Door)], unit: CpuUnit) -> std::time::Duration {
+    doors
+        .iter()
+        .filter(|(name, _)| cpu_unit(name) == unit)
+        .map(|(_, d)| d.cpu)
+        .sum()
+}
+
+/// Each group's CPU (the fastest run [`check`] held) against its limit, for
+/// a report: `file 12ms of 336ms, mapped 180ms of 900ms`.
 pub fn cpu_margins(file: &[u8], checked: &Checked) -> String {
     [CpuUnit::File, CpuUnit::Mapped]
         .into_iter()
         .map(|unit| {
-            let cpu: std::time::Duration = checked
-                .doors
+            let cpu = checked
+                .fastest
                 .iter()
-                .filter(|(name, _)| cpu_unit(name) == unit)
-                .map(|(_, d)| d.cpu)
-                .sum();
-            let (name, units) = match unit {
-                CpuUnit::File => ("file", file.len() as u64),
-                CpuUnit::Mapped => ("mapped", checked.present_pages.min(MAPPED_CAP)),
+                .find(|(u, _)| *u == unit)
+                .map_or_else(|| group_cpu(&checked.doors, unit), |(_, cpu)| *cpu);
+            let name = match unit {
+                CpuUnit::File => "file",
+                CpuUnit::Mapped => "mapped",
             };
-            format!("{name} {cpu:.1?} of {:.1?}", WORK.at(units))
+            format!(
+                "{name} {cpu:.1?} of {:.1?}",
+                cpu_limit(unit, file, checked.present_pages)
+            )
         })
         .collect::<Vec<_>>()
         .join(", ")
@@ -300,6 +371,83 @@ pub fn check(file: &[u8]) -> Result<Checked, String> {
     super::alloc::assert_installed("pe_image");
     let present = present_pages(file);
     let limit = bound(file);
+    let (doors, size_of_image) = run_doors(file);
+    // Every door is measured and every excess named, not only the first.
+    // The moved load also stores a word per relocation site
+    // ([`BYTES_PER_RELOCATION_SITE`]).
+    let sections = section_count(file);
+    let sites = relocation_sites(file);
+    let mut over: Vec<String> = doors
+        .iter()
+        .filter_map(|(name, d)| {
+            let (limit, rule) = (limit, "8 per byte of the file, 256 per section, and 8 MiB");
+            (d.usage.peak as u64 > limit).then(|| {
+                format!(
+                    "{name}: a file of {} bytes, {sections} sections and {sites} relocation sites held {} bytes at its peak, above the bound of {limit} ({rule})",
+                    file.len(),
+                    d.usage.peak
+                )
+            })
+        })
+        .collect();
+    // CPU, per door's own input (the controller's rulings on fix rounds 2
+    // and 3): a door over the file per byte of the file; a door over the
+    // mapped address space per byte of the file and per byte the sections
+    // map (see `cpu_unit`, `cpu_limit`). Held on the fastest of up to three
+    // runs, as the slope was calibrated: a group over its limit runs the
+    // doors again.
+    let mut fastest = Vec::new();
+    for unit in [CpuUnit::File, CpuUnit::Mapped] {
+        let allowed = cpu_limit(unit, file, present);
+        let mut best = group_cpu(&doors, unit);
+        let mut best_doors = doors.clone();
+        let mut runs = 1;
+        while best > allowed && runs < 3 {
+            let (again, _) = run_doors(file);
+            let cpu = group_cpu(&again, unit);
+            if cpu < best {
+                best = cpu;
+                best_doors = again;
+            }
+            runs += 1;
+        }
+        fastest.push((unit, best));
+        if best > allowed {
+            let slowest = best_doors
+                .iter()
+                .filter(|(name, _)| cpu_unit(name) == unit)
+                .max_by_key(|(_, d)| d.cpu)
+                .map(|(name, d)| format!(" (the slowest door: {name}, {:?})", d.cpu))
+                .unwrap_or_default();
+            let what = match unit {
+                CpuUnit::File => "the doors over the file".to_string(),
+                CpuUnit::Mapped => format!(
+                    "the doors over the mapped address space ({} bytes, at most 1 GiB, at {NS_PER_MAPPED_BYTE} ns each, and the file's {} bytes at {:?} each)",
+                    present.min(MAPPED_CAP),
+                    file.len(),
+                    WORK.per_unit
+                ),
+            };
+            over.push(format!(
+                "pe_image: {what} took {best:?} of this thread's CPU in the fastest of {runs} run(s), above their limit of {allowed:?}: work that grows faster than the input, which no allocation shows{slowest}"
+            ));
+        }
+    }
+    if over.is_empty() {
+        Ok(Checked {
+            present_pages: present,
+            size_of_image,
+            doors,
+            fastest,
+        })
+    } else {
+        Err(over.join("; "))
+    }
+}
+
+/// Every door over `file`, once, each measured; and `SizeOfImage` as the
+/// lenient load mapped it (0 when it refused).
+fn run_doors(file: &[u8]) -> (Vec<(&'static str, Door)>, u64) {
     let mut doors: Vec<(&'static str, Door)> = Vec::new();
     let (strict, measured) = door(|| PeImage::load(file));
     doors.push(("PeImage::load", measured));
@@ -350,55 +498,7 @@ pub fn check(file: &[u8]) -> Result<Checked, String> {
         doors.push(("PeImage::load_at (moved)", measured));
     }
     drop(strict);
-    // Every door is measured and every excess named, not only the first.
-    let sections = section_count(file);
-    let mut over: Vec<String> = doors
-        .iter()
-        .filter(|(_, d)| d.usage.peak as u64 > limit)
-        .map(|(name, d)| {
-            format!(
-                "{name}: a file of {} bytes and {sections} sections held {} bytes at its peak, above the bound of {limit} (8 per byte of the file, 256 per section, and 8 MiB)",
-                file.len(),
-                d.usage.peak
-            )
-        })
-        .collect();
-    // CPU, per door's own input (the controller's ruling on fix round 2,
-    // I3): a door over the file is charged per byte of the file; a door
-    // over the mapped address space per byte the sections map, capped at
-    // 1 GiB — see `cpu_unit`.
-    let mapped = present.min(MAPPED_CAP);
-    for unit in [CpuUnit::File, CpuUnit::Mapped] {
-        let charged: Vec<&(&'static str, Door)> = doors
-            .iter()
-            .filter(|(name, _)| cpu_unit(name) == unit)
-            .collect();
-        let cpu: std::time::Duration = charged.iter().map(|(_, d)| d.cpu).sum();
-        let (what, units) = match unit {
-            CpuUnit::File => ("bytes of the file", file.len() as u64),
-            CpuUnit::Mapped => (
-                "bytes of address space the sections map (in pages, at most 1 GiB), for the doors over it",
-                mapped,
-            ),
-        };
-        if let Err(finding) = super::work::hold("pe_image", what, cpu, units, WORK) {
-            let slowest = charged
-                .iter()
-                .max_by_key(|(_, d)| d.cpu)
-                .map(|(name, d)| format!(" (the slowest door: {name}, {:?})", d.cpu))
-                .unwrap_or_default();
-            over.push(format!("{finding}{slowest}"));
-        }
-    }
-    if over.is_empty() {
-        Ok(Checked {
-            present_pages: present,
-            size_of_image,
-            doors,
-        })
-    } else {
-        Err(over.join("; "))
-    }
+    (doors, size_of_image)
 }
 
 /// A PE32+ whose `sections` sections all take their raw data from one blob
@@ -450,7 +550,30 @@ pub fn aliasing_image(sections: u16, raw: u32, step: u32) -> Vec<u8> {
         put32(&mut file, at + 36, 0x4000_0040);
     }
     for (i, byte) in file[headers as usize..].iter_mut().enumerate() {
-        *byte = (i as u8) | 0x41;
+        *byte = fill(i);
+    }
+    file
+}
+
+/// The blob's byte at `i`: never zero, and repeating nowhere a page could
+/// see (task FUZZ-F1 fix round 3: `(i as u8) | 0x41` repeated every 256
+/// bytes, so every page of the blob was the same page and `sections-overlap`
+/// was sections over one page).
+pub fn fill(i: usize) -> u8 {
+    let mut x = (i as u64) ^ 0x9e37_79b9_7f4a_7c15;
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    ((x ^ (x >> 31)) as u8) | 1
+}
+
+/// [`aliasing_image`] whose blob is one page repeated (fix round 3, IMP-2):
+/// every page of every section holds the same bytes, so a reader that keeps
+/// one run per page it recognises keeps one per mapped page.
+pub fn aliasing_image_of_one_page(sections: u16, raw: u32) -> Vec<u8> {
+    let mut file = aliasing_image(sections, raw, 0);
+    let blob = file.len() - raw as usize;
+    for (i, byte) in file[blob..].iter_mut().enumerate() {
+        *byte = fill(i % 4096);
     }
     file
 }

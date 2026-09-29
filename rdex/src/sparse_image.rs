@@ -1212,6 +1212,7 @@ mod tests {
             ranges in proptest::collection::vec((0usize..0x300, 1usize..0x180, proptest::bool::ANY), 1..6),
             writes in proptest::collection::vec((0usize..0x2000, proptest::collection::vec(proptest::num::u8::ANY, 1..20)), 0..12),
             covers in proptest::collection::vec((0usize..0x2000, 1usize..40), 0..6),
+            slices in proptest::collection::vec((0usize..0x2000, 0usize..0x300), 0..8),
         ) {
             let file = Arc::new((0..0x480u32).map(|i| (i % 253) as u8 | 1).collect::<Vec<u8>>());
             let original = file.as_ref().clone();
@@ -1243,7 +1244,55 @@ mod tests {
                     model[*at..at + bytes.len()].copy_from_slice(bytes);
                 }
             }
-            proptest::prop_assert_eq!(image.to_flat(), model);
+            proptest::prop_assert_eq!(&image.to_flat(), &model);
+            // The reads a reader makes (fix round 3, IMP-3): the chunks —
+            // the owned windows a patch cuts included — and the pieces each
+            // cover the address space once, with the model's bytes.
+            let walk = |pieces: &mut dyn Iterator<Item = Chunk<'_>>| {
+                let mut out = Vec::new();
+                for chunk in pieces {
+                    match chunk {
+                        Chunk::Held(bytes) => out.extend_from_slice(&bytes),
+                        other => out.resize(out.len() + other.len() as usize, 0),
+                    }
+                }
+                out
+            };
+            let stored = Stored(&image);
+            proptest::prop_assert_eq!(&walk(&mut stored.chunks(0, len as u64)), &model);
+            let mut at = 0usize;
+            let pieces = std::iter::from_fn(|| {
+                (at < len).then(|| {
+                    let piece = image.piece(at as u64, (len - at) as u64);
+                    at += piece.len() as usize;
+                    piece
+                })
+            });
+            proptest::prop_assert_eq!(&walk(&mut pieces.into_iter()), &model);
+            // A slice lends model bytes, or stops where it must: at the
+            // first written word of the range (`Relocated`), and only there
+            // for that reason.
+            for &(at, n) in &slices {
+                let n = n.min(len - at);
+                let first_word = image
+                    .patches
+                    .iter()
+                    .find(|p| p.end() > at && p.start() < at + n)
+                    .map(|p| p.start().max(at));
+                match stored.slice(at as u64, n as u64) {
+                    Ok(bytes) => {
+                        proptest::prop_assert_eq!(bytes, &model[at..at + n]);
+                        proptest::prop_assert_eq!(first_word, None, "a slice over a written word at {:#x}+{:#x}", at, n);
+                    }
+                    Err(gap) if gap.kind == crate::byte_source::GapKind::Relocated => {
+                        proptest::prop_assert_eq!(Some(gap.at as usize), first_word, "at {:#x}+{:#x}", at, n);
+                    }
+                    Err(gap) => {
+                        // Another gap comes first, before any written word.
+                        proptest::prop_assert!(first_word.is_none_or(|w| gap.at as usize <= w), "{:?} at {:#x}+{:#x}, word {:?}", gap, at, n, first_word);
+                    }
+                }
+            }
             proptest::prop_assert_eq!(file.as_ref(), &original);
             proptest::prop_assert!(image.extents.windows(2).all(|w| w[0].end() <= w[1].start()));
             let (runs_after, stored_after) = cost(&image);

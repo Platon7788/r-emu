@@ -803,6 +803,60 @@ mod tests {
         assert_eq!(buffer[..0x10], [7u8; 0x10]);
     }
 
+    /// An absent page of a memory that lends no region and answers no
+    /// stretch costs a handful of reads, not one a byte (fix round 3, M1):
+    /// 4,095 failed one-byte reads a page before.
+    #[test]
+    fn an_absent_page_costs_a_handful_of_reads() {
+        struct SecondPage(std::sync::atomic::AtomicUsize);
+        const BASE: u64 = 0x10_0000;
+        impl MemoryTrait for SecondPage {
+            fn find_region(&self, _addr: u64) -> Option<remu64::memory::MemoryRegionRef<'_>> {
+                None
+            }
+            fn find_region_mut(
+                &mut self,
+                _addr: u64,
+            ) -> Option<remu64::memory::MemoryRegionMut<'_>> {
+                None
+            }
+            fn permissions(&self, _addr: u64) -> remu64::Result<Permission> {
+                Ok(Permission::READ)
+            }
+            fn map(&mut self, _addr: u64, _size: usize, _perms: Permission) -> remu64::Result<()> {
+                Ok(())
+            }
+            fn unmap(&mut self, _addr: u64, _size: usize) -> remu64::Result<()> {
+                Ok(())
+            }
+            fn protect(
+                &mut self,
+                _addr: u64,
+                _size: usize,
+                _perms: Permission,
+            ) -> remu64::Result<()> {
+                Ok(())
+            }
+            fn read(&self, addr: u64, buf: &mut [u8]) -> remu64::Result<()> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if addr < BASE + 0x1000 {
+                    return Err(remu64::EmulatorError::UnmappedMemory {
+                        address: addr,
+                        size: buf.len(),
+                        kind: remu64::AccessKind::Read,
+                    });
+                }
+                buf.fill(0x5A);
+                Ok(())
+            }
+        }
+        let memory = SecondPage(std::sync::atomic::AtomicUsize::new(0));
+        let module = ModuleBytes::new(&memory, BASE, 0x2000);
+        assert_eq!(module.chunk_at(0, 0x2000), Chunk::Absent(0x1000));
+        let reads = memory.0.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(reads <= 16, "{reads} reads for one absent page");
+    }
+
     /// A memory that reads from the middle of a page and lends no region
     /// (fix round 2, minor): `ModuleBytes` names exactly the bytes before
     /// the first readable one absent, not the whole page.

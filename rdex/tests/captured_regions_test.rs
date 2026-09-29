@@ -1018,3 +1018,156 @@ fn a_region_the_info_list_describes_more_than_one_way_is_tagged_mixed() {
         ]
     );
 }
+
+/// A dump holding `regions` (`(base, bytes)`, ascending, disjoint) in a
+/// `Memory64ListStream`, with the `SystemInfoStream` the loader requires.
+fn dump_of_regions(regions: &[(u64, Vec<u8>)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let u16le = |out: &mut Vec<u8>, v: u16| out.extend_from_slice(&v.to_le_bytes());
+    let u32le = |out: &mut Vec<u8>, v: u32| out.extend_from_slice(&v.to_le_bytes());
+    let u64le = |out: &mut Vec<u8>, v: u64| out.extend_from_slice(&v.to_le_bytes());
+    let directory = 32u32;
+    u32le(&mut out, MINIDUMP_SIGNATURE);
+    u32le(&mut out, MINIDUMP_VERSION);
+    u32le(&mut out, 2);
+    u32le(&mut out, directory);
+    u32le(&mut out, 0);
+    u32le(&mut out, 0);
+    u64le(&mut out, 0);
+    out.resize(out.len() + 24, 0);
+    let system = out.len() as u32;
+    u16le(&mut out, ARCH_AMD64);
+    u16le(&mut out, 6);
+    u16le(&mut out, 0);
+    out.extend_from_slice(&[8, 1]);
+    u32le(&mut out, 10);
+    u32le(&mut out, 0);
+    u32le(&mut out, 22631);
+    u32le(&mut out, 2);
+    u32le(&mut out, 0);
+    u16le(&mut out, 0);
+    u16le(&mut out, 0);
+    out.extend_from_slice(&[0; 24]);
+    let system_len = out.len() as u32 - system;
+    let list = out.len() as u32;
+    let data = u64::from(list) + 16 + 16 * regions.len() as u64;
+    u64le(&mut out, regions.len() as u64);
+    u64le(&mut out, data);
+    for (base, bytes) in regions {
+        u64le(&mut out, *base);
+        u64le(&mut out, bytes.len() as u64);
+    }
+    let list_len = out.len() as u32 - list;
+    for (_, bytes) in regions {
+        out.extend_from_slice(bytes);
+    }
+    for (i, (kind, size, rva)) in [
+        (SYSTEM_INFO_STREAM, system_len, system),
+        (MEMORY64_LIST_STREAM, list_len, list),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let at = directory as usize + 12 * i;
+        out[at..at + 4].copy_from_slice(&kind.to_le_bytes());
+        out[at + 4..at + 8].copy_from_slice(&size.to_le_bytes());
+        out[at + 8..at + 12].copy_from_slice(&rva.to_le_bytes());
+    }
+    out
+}
+
+/// A module read back out of a real minidump with a hole (task FUZZ-F1 fix
+/// round 3, M3; the `OwnedMemory` case is `pe_image_test.rs`): an image's
+/// headers and sections captured as regions, one page of its data left
+/// out; `PeImage::from_mapped_memory` over `MinidumpMemory` answers that
+/// page `Absent`, as `ModuleBytes` over the same memory does, and the two
+/// agree on every other byte of the sections.
+#[test]
+fn a_real_dumps_hole_is_absent_through_the_image_and_through_the_memory() {
+    use rdex::PeImage;
+    use rdex::byte_source::{ByteSource, Chunk, GapKind, ModuleBytes};
+    let base = 0x1_8000_0000u64;
+    // A PE32+ of headers, .text and three pages of .data, built by hand: the
+    // fixture builder is not linked into this test.
+    let mut file = vec![0u8; 0x400];
+    file[0..2].copy_from_slice(b"MZ");
+    file[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+    file[0x40..0x44].copy_from_slice(b"PE\0\0");
+    let put16 =
+        |file: &mut Vec<u8>, at: usize, v: u16| file[at..at + 2].copy_from_slice(&v.to_le_bytes());
+    let put32 =
+        |file: &mut Vec<u8>, at: usize, v: u32| file[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    put16(&mut file, 0x44, 0x8664);
+    put16(&mut file, 0x46, 2);
+    put16(&mut file, 0x54, 240);
+    put16(&mut file, 0x56, 0x2022);
+    let optional = 0x58;
+    put16(&mut file, optional, 0x20b);
+    file[optional + 24..optional + 32].copy_from_slice(&base.to_le_bytes());
+    put32(&mut file, optional + 32, 0x1000);
+    put32(&mut file, optional + 36, 0x200);
+    put32(&mut file, optional + 56, 0x5000);
+    put32(&mut file, optional + 60, 0x400);
+    put32(&mut file, optional + 108, 16);
+    let table = optional + 240;
+    for (i, (name, rva, raw, pointer, flags)) in [
+        (&b".text"[..], 0x1000u32, 0x200u32, 0x400u32, 0x6000_0020u32),
+        (&b".data"[..], 0x2000, 0x3000, 0x600, 0xC000_0040),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let at = table + 40 * i;
+        file[at..at + name.len()].copy_from_slice(name);
+        put32(&mut file, at + 8, raw);
+        put32(&mut file, at + 12, rva);
+        put32(&mut file, at + 16, raw);
+        put32(&mut file, at + 20, pointer);
+        put32(&mut file, at + 36, flags);
+    }
+    file.resize(0x600, 0xC3);
+    file.extend((0..0x3000u32).map(|i| (i % 251) as u8 | 1));
+    let image = PeImage::load(&file).expect("the image loads");
+    // Its pages as a process holds them, the second page of .data left out.
+    let hole = 0x3000u64;
+    let page = |rva: u64| {
+        let mut bytes = vec![0u8; 0x1000];
+        image.read_into(rva, &mut bytes).expect("inside");
+        bytes
+    };
+    let regions = vec![
+        (base, [page(0), page(0x1000), page(0x2000)].concat()),
+        (base + 0x4000, page(0x4000)),
+    ];
+    let path = std::env::temp_dir().join(format!(
+        "rdex-captured-regions-hole-{}.dmp",
+        std::process::id()
+    ));
+    std::fs::write(&path, dump_of_regions(&regions)).expect("the dump is written");
+    let dump = minidump::Minidump::read_path(&path).expect("the dump parses");
+    let memory = MinidumpMemory::new(&dump);
+    let back = PeImage::from_mapped_memory(&memory, base).expect("reads back");
+    let module = ModuleBytes::new(&memory, base, 0x5000);
+    let state = |chunk: Chunk<'_>| match chunk {
+        Chunk::Held(bytes) => format!("held {:02x?}", &bytes[..1]),
+        Chunk::Zero(_) => "zero".to_string(),
+        Chunk::Absent(_) => "absent".to_string(),
+        other => format!("{other:?}"),
+    };
+    for rva in (0x1000..0x5000u64).step_by(0x100) {
+        let a = state(back.chunk_at(rva, 1));
+        let b = state(module.chunk_at(rva, 1));
+        let agree = a == b || (a == "zero" && b == "held [00]");
+        assert!(
+            agree,
+            "RVA {rva:#x}: the image read back answers {a}, the memory {b}"
+        );
+    }
+    assert_eq!(state(back.chunk_at(hole, 0x1000)), "absent");
+    let gap = back
+        .read_into(hole - 8, &mut [0u8; 16])
+        .expect_err("a read into the hole");
+    assert_eq!((gap.at, gap.kind), (hole, GapKind::Absent));
+    drop(dump);
+    let _ = std::fs::remove_file(&path);
+}

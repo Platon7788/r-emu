@@ -1694,6 +1694,99 @@ mod chunk_states {
     }
 }
 
+/// A write that changes nothing stores nothing (fix round 3, M2): the loader
+/// zeroes the raw pointer of a section with no raw data, and one already
+/// zero is no written word — an unmoved image's headers lend as one slice.
+#[test]
+fn an_unmoved_image_with_an_empty_section_has_no_written_words() {
+    use rdex::byte_source::ByteSource;
+    let mut bss = Section::new(
+        ".bss",
+        pe_fixture::DATA_RVA,
+        pe_fixture::IMAGE_SCN_CNT_INITIALIZED_DATA | pe_fixture::IMAGE_SCN_MEM_READ,
+        Vec::new(),
+    );
+    bss.virtual_size = 0x1000;
+    let file = Fixture::x64()
+        .section(Section::text(vec![0xC3; 0x10]))
+        .section(bss)
+        .build();
+    let image = PeImage::load(&file).expect("loads");
+    assert_eq!(image.image().patch_count(), 0);
+    let headers = u64::from(image.size_of_headers());
+    assert_eq!(
+        image.slice(0, headers).map(<[u8]>::len),
+        Ok(headers as usize)
+    );
+}
+
+/// A moved image read three ways is what `map_into` maps (fix round 3,
+/// IMP-3): the chunks, `read_into` and `slice` against the bytes a memory
+/// holds after `map_into`, over every byte of every section; a slice over a
+/// relocation site is `Relocated` at the site, and one clear of the sites is
+/// lent.
+#[test]
+fn a_moved_image_reads_as_map_into_maps_it() {
+    use rdex::byte_source::{ByteSource, Chunk, GapKind};
+    use rdex::pe_relocations::IMAGE_REL_BASED_DIR64 as DIR64;
+    let mut data = Vec::new();
+    for i in 0..64u64 {
+        data.extend_from_slice(&(pe_fixture::PREFERRED_BASE_64 + 0x1000 + i).to_le_bytes());
+    }
+    data.extend_from_slice(&[0x77; 0x200]);
+    let sites: Vec<(u16, u16)> = (0..64u16)
+        .filter(|i| i % 3 != 1)
+        .map(|i| (DIR64, i * 8))
+        .collect();
+    let file = Fixture::x64()
+        .section(Section::text(vec![0xC3; 0x10]))
+        .section(Section::data(data))
+        .reloc_blocks_raw(
+            &[(pe_fixture::DATA_RVA, 8 + 2 * sites.len() as u32, &sites)],
+            &[],
+        )
+        .build();
+    let moved = pe_fixture::PREFERRED_BASE_64 + 0x7_0000_0000;
+    let image = PeImage::load_at(&file, moved).expect("moves");
+    assert!(image.image().patch_count() > 0);
+    let mut memory: OwnedMemory = OwnedMemory::new();
+    image.map_into(&mut memory).expect("maps");
+    for section in image.sections() {
+        let (start, end) = (u64::from(section.rva), u64::from(section.end_rva()));
+        let mut want = vec![0u8; (end - start) as usize];
+        memory.read(moved + start, &mut want).expect("mapped");
+        let mut walked = Vec::new();
+        for chunk in image.chunks(start, end - start) {
+            match chunk {
+                Chunk::Held(bytes) => walked.extend_from_slice(&bytes),
+                Chunk::Zero(n) => walked.resize(walked.len() + n as usize, 0),
+                other => panic!("{}: {other:?}", section.name),
+            }
+        }
+        assert_eq!(walked, want, "{}: the chunks", section.name);
+        let mut read = vec![0u8; want.len()];
+        image.read_into(start, &mut read).expect("read_into");
+        assert_eq!(read, want, "{}: read_into", section.name);
+    }
+    let data_rva = u64::from(pe_fixture::DATA_RVA);
+    let gap = image.slice(data_rva, 0x200).expect_err("over the sites");
+    assert_eq!((gap.at, gap.kind), (data_rva, GapKind::Relocated));
+    // Word 1 is not a site: a slice of it alone is lent, and one running on
+    // into word 2 stops there.
+    let lent = image.slice(data_rva + 8, 8).expect("clear of the sites");
+    assert_eq!(
+        lent,
+        &(pe_fixture::PREFERRED_BASE_64 + 0x1001).to_le_bytes()
+    );
+    let gap = image.slice(data_rva + 8, 16).expect_err("into word 2");
+    assert_eq!((gap.at, gap.kind), (data_rva + 16, GapKind::Relocated));
+    // Past the sites the section's bytes are lent again.
+    let tail = image
+        .slice(data_rva + 0x200, 0x100)
+        .expect("past the sites");
+    assert!(tail.iter().all(|&b| b == 0x77));
+}
+
 /// A module read back out of a dump with a hole keeps the hole absent (task
 /// FUZZ-F1 fix round 2, I1): `from_mapped_memory` over a memory holding an
 /// image's pages with one page of `.data` left out answers that page
