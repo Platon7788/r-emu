@@ -585,11 +585,15 @@ fn block_entries<D: DirectoryBytes + ?Sized>(
         }
         entries.push(entry);
     }
-    /// No room for `entry` under `max_listed`, leaving a `HIGHADJ` its addend.
+    /// No room for `entry` under `max_listed`, leaving a `HIGHADJ` room for
+    /// its addend when the block has one (`addend_exists`): a `HIGHADJ` that
+    /// ends its block has none, and is listed like any other entry, for
+    /// the apply to refuse by name (R26 fix round 1, I1).
     fn full(
         entries: &[(u16, u16)],
         addend_next: bool,
         entry: (u16, u16),
+        addend_exists: bool,
         max_listed: usize,
     ) -> bool {
         if addend_next {
@@ -598,7 +602,7 @@ fn block_entries<D: DirectoryBytes + ?Sized>(
         if entries.len() >= max_listed {
             return true;
         }
-        entry.0 == IMAGE_REL_BASED_HIGHADJ && entries.len() + 1 >= max_listed
+        entry.0 == IMAGE_REL_BASED_HIGHADJ && addend_exists && entries.len() + 1 >= max_listed
     }
     let mut page = [0u8; ENTRY_PAGE];
     let mut index = 0usize;
@@ -648,7 +652,13 @@ fn block_entries<D: DirectoryBytes + ?Sized>(
         for pair in page[..2 * n].as_chunks::<2>().0 {
             let raw = u16::from_le_bytes(*pair);
             let entry = (raw >> 12, raw & 0xfff);
-            if full(&entries, addend_next, entry, max_listed) {
+            if full(
+                &entries,
+                addend_next,
+                entry,
+                index + took + 1 < count,
+                max_listed,
+            ) {
                 break;
             }
             push(&mut entries, &mut addend_next, entry);
@@ -1292,6 +1302,33 @@ mod tests {
         );
     }
 
+    /// A `HIGHADJ` that is the last entry of its block has no addend, so it
+    /// needs no room for one (R26 fix round 1, I1): four entries fit under a
+    /// ceiling of four. The walk lists all four, strict or lenient, with no
+    /// `PE0134`, and the defect is refused by name where it is, when the
+    /// block is applied: the dangling `HIGHADJ`. Before the fix the strict
+    /// walk refused `SitesPastFile` and the lenient one dropped the
+    /// `HIGHADJ` under a false `PE0134 { kept: 3, omitted: 1 }`, so a moved
+    /// lenient load that must refuse succeeded.
+    #[test]
+    fn a_highadj_ending_its_block_takes_no_room_for_an_addend_it_does_not_have() {
+        let entries = [0, 0, 0, 0x4000];
+        for cut in [false, true] {
+            let (blocks, notes) = relocation_blocks_walk(&capped(&entries, 4, cut))
+                .unwrap_or_else(|error| panic!("cut {cut}: {}", error.reason));
+            assert_eq!(listed(&blocks), 4, "cut {cut}");
+            assert!(notes.is_empty(), "cut {cut}: {notes:?}");
+            let mut image = vec![0u8; 0x2000];
+            let error = apply_relocations(&mut image, &blocks, 0x1_0000, true)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("HIGHADJ") && error.contains("last entry"),
+                "cut {cut}: {error}"
+            );
+        }
+    }
+
     /// A walk that reaches the directory's end carries no cut note, lenient
     /// or not.
     #[test]
@@ -1348,17 +1385,7 @@ mod tests {
                         RelocationRefusal::SitesPastFile { .. }
                     );
                     proptest::prop_assert!(past_file);
-                    // More entries than the ceiling, or exactly as many with
-                    // a `HIGHADJ` last: the walk keeps room for its addend
-                    // even when the block has none (found by this property
-                    // in task R26.1; it held `> limit` before, and a run
-                    // that drew `[0, 0, 0, 0x4000]` under 4 went red).
-                    let highadj_last = entries
-                        .last()
-                        .is_some_and(|&entry| entry >> 12 == IMAGE_REL_BASED_HIGHADJ);
-                    proptest::prop_assert!(
-                        entries.len() > limit || (entries.len() == limit && highadj_last)
-                    );
+                    proptest::prop_assert!(entries.len() > limit);
                     proptest::prop_assert!(listed(&error.blocks) <= limit);
                     let kept = listed(&lenient_blocks);
                     proptest::prop_assert_eq!(

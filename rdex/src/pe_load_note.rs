@@ -277,8 +277,10 @@ pub enum LoadNote {
     RelocationSitesCapped {
         /// The ceiling, in entries.
         limit: u32,
-        /// The entries the returned blocks list, at most `limit` (one fewer
-        /// when the ceiling fell between a `HIGHADJ` and its addend).
+        /// The entries the returned blocks list: `limit`, or `limit - 1` when
+        /// the entry at the ceiling was a `HIGHADJ` whose addend (the next
+        /// entry of its block) would have been past it, since a pair is never
+        /// cut.
         kept: u32,
         /// Entries of the block the walk stopped in that were not decoded.
         omitted: u64,
