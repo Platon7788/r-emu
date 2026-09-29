@@ -85,7 +85,7 @@ fn refusal_key(refusal: &StructureRefusal) -> String {
             format!("not a function or variable: {kind:?}")
         }
         StructureRefusal::Unmodelled { construct } => format!("unmodelled: {construct:?}"),
-        StructureRefusal::Limit { reason } => format!("limit: {reason}"),
+        StructureRefusal::Limit { limit, reason, .. } => format!("limit: {limit:?}: {reason}"),
         StructureRefusal::TextMismatch { .. } => "TEXT MISMATCH".into(),
         other => format!("{other:?}"),
     }
@@ -305,7 +305,7 @@ fn arguments(finder: &pdb::TypeFinder<'_>, list: pdb::TypeIndex) -> Option<usize
 /// public symbol and exactly one procedure is joined: identical-code
 /// folding puts several functions at one address, and the procedure found
 /// there is then one of them, not necessarily the public's.
-fn pdb_rows(path: &Path) -> Result<Vec<(String, Truth)>, String> {
+fn pdb_rows(path: &Path) -> Result<Vec<(String, Truth, String)>, String> {
     use pdb::FallibleIterator;
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let mut pdb = pdb::PDB::open(file).map_err(|e| e.to_string())?;
@@ -328,7 +328,9 @@ fn pdb_rows(path: &Path) -> Result<Vec<(String, Truth)>, String> {
     }
     let dbi = pdb.debug_information().map_err(|e| e.to_string())?;
     let mut modules = dbi.modules().map_err(|e| e.to_string())?;
-    let mut procedures: BTreeMap<(u16, u32), Vec<Option<Truth>>> = BTreeMap::new();
+    // Per address: each procedure's record (if its type reads) and its name.
+    type AtAddress = Vec<Option<(Truth, String)>>;
+    let mut procedures: BTreeMap<(u16, u32), AtAddress> = BTreeMap::new();
     while let Ok(Some(module)) = modules.next() {
         let Ok(Some(info)) = pdb.module_info(&module) else {
             continue;
@@ -362,7 +364,7 @@ fn pdb_rows(path: &Path) -> Result<Vec<(String, Truth)>, String> {
             procedures
                 .entry((proc_.offset.section, proc_.offset.offset))
                 .or_default()
-                .push(truth);
+                .push(truth.map(|t| (t, proc_.name.to_string().into_owned())));
         }
     }
     let mut rows = Vec::new();
@@ -376,8 +378,8 @@ fn pdb_rows(path: &Path) -> Result<Vec<(String, Truth)>, String> {
         }
         mangled_publics += 1;
         match (names.as_slice(), procs.as_slice()) {
-            ([name], [Some(truth)]) if name.starts_with('?') => {
-                rows.push((name.clone(), truth.clone()));
+            ([name], [Some((truth, proc_name))]) if name.starts_with('?') => {
+                rows.push((name.clone(), truth.clone(), proc_name.clone()));
             }
             _ => folded += 1,
         }
@@ -410,15 +412,97 @@ fn ours(mangled: &str) -> Result<Truth, String> {
 
 fn pdb_oracle(pdbs: &[PathBuf], sample: Option<&Path>, sample_size: usize) {
     let mut rows = BTreeMap::new();
+    let mut proc_names: BTreeMap<String, String> = BTreeMap::new();
+    // A name joined in two PDBs (the same function built into two images):
+    // the first PDB's row is kept; how many there were, and how many of
+    // them the second PDB's record disagreed with, are reported.
+    let (mut collisions, mut collisions_differ) = (0usize, Vec::new());
     for path in pdbs {
         match pdb_rows(path) {
             Ok(r) => {
-                for (mangled, truth) in r {
-                    rows.entry(mangled).or_insert(truth);
+                for (mangled, truth, proc_name) in r {
+                    match rows.entry(mangled.clone()) {
+                        std::collections::btree_map::Entry::Vacant(v) => {
+                            v.insert(truth);
+                            proc_names.insert(mangled, proc_name);
+                        }
+                        std::collections::btree_map::Entry::Occupied(o) => {
+                            collisions += 1;
+                            if *o.get() != truth {
+                                collisions_differ.push(format!(
+                                    "{mangled}\n      kept: {}\n      {}: {}",
+                                    o.get().line(),
+                                    path.display(),
+                                    truth.line()
+                                ));
+                            }
+                        }
+                    }
                 }
             }
             Err(e) => eprintln!("{}: {e}", path.display()),
         }
+    }
+    println!(
+        "names joined in more than one PDB: {collisions}, of which the records differ: {}",
+        collisions_differ.len()
+    );
+    for line in collisions_differ.iter().take(8) {
+        println!("    {line}");
+    }
+    // The procedure's own name in the PDB against the structure's qualified
+    // name, both with their keywords and blanks taken out (the PDB writes
+    // `std::vector<int,std::allocator<int> >`, the structure `class
+    // std::vector<int,class std::allocator<int> >`).
+    let squeeze = |s: &str| {
+        let mut s = s.to_string();
+        for keyword in ["class ", "struct ", "union ", "enum "] {
+            s = s.replace(keyword, "");
+        }
+        s.chars().filter(|c| !c.is_whitespace()).collect::<String>()
+    };
+    let (mut names_compared, mut names_agree, mut name_differ) = (0usize, 0usize, Vec::new());
+    for (mangled, proc_name) in &proc_names {
+        let Ok(Ok(MsvcSymbol::Function(f))) = msvc_structured(mangled).map(|a| a.structure) else {
+            continue;
+        };
+        names_compared += 1;
+        // A conversion operator's type is its return type, which a name
+        // printed on its own does not have.
+        let mut ours = f.name.to_string();
+        if ours.ends_with("operator ")
+            && let Some(target) = &f.signature.return_type
+        {
+            ours.push_str(&target.to_string());
+        }
+        if squeeze(&ours) == squeeze(proc_name) {
+            names_agree += 1;
+        } else {
+            name_differ.push(format!(
+                "{mangled}\n      pdb:  {proc_name}\n      rdex: {ours}"
+            ));
+        }
+    }
+    // A symbol template argument (`$1?x@@…`) is `&x` in the PDB's name and
+    // `&int x` (or the whole signature) in the text: a spelling, counted
+    // apart from the rest.
+    // A scope inside a function (`?1??f@@…`) is `` `f'::`2' `` in the
+    // PDB's name and the function's whole signature in the text: a spelling
+    // too.
+    let (symbol_args, rest): (Vec<&String>, Vec<&String>) = name_differ
+        .iter()
+        .partition(|line| line.contains("$1?") || line.contains("$E?") || line.contains("$H?"));
+    let (local_scopes, other): (Vec<&String>, Vec<&String>) = rest
+        .into_iter()
+        .partition(|line| line.contains("@?1??") || line.contains("@?2??"));
+    println!(
+        "procedure names against the structure's qualified name: {names_agree} of {names_compared} agree (keywords and blanks aside); differ in spelling only: {} where a symbol template argument is spelled (PDB `&x`, text `&int x`), {} where a local scope is (PDB `` `f'::`2' ``, text the function's signature); {} otherwise",
+        symbol_args.len(),
+        local_scopes.len(),
+        other.len()
+    );
+    for line in other.iter().take(12) {
+        println!("    {line}");
     }
     let (mut agree_cc, mut agree_n, mut agree_class, mut agree_this, mut compared) =
         (0, 0, 0, 0, 0);
