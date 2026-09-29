@@ -29,11 +29,11 @@
 //!   field or one signature away from those, which VectRE's code handles
 //!   without naming ([`ModuleInfo`] out of `list_modules`, [`ModuleHit`] and
 //!   [`WalkStop`] inside a [`Frame`], [`Refusal`] inside [`Diagnostics`],
-//!   [`PtrTable`] out of [`pointer_tables_with_diagnostics`], …). Stated
+//!   [`PtrTable`] out of [`pointer_tables_with_diagnostics`], â¦). Stated
 //!   exactly, and checked by hand on 2026-09-24: **the free functions here,
 //!   and the [`ProcessTrait`] methods VectRE calls (`list_modules`,
 //!   `create_memory`, `get_architecture`, `captured_ranges`, `handles`),
-//!   name no type outside this module** other than `std`'s and `anyhow`'s —
+//!   name no type outside this module** other than `std`'s and `anyhow`'s â
 //!   which is why [`TypeInfo`] (the optional argument of
 //!   [`pointer_tables_with_diagnostics`]) is here, and why three items are
 //!   remu64's rather than rdex's, [`MemoryTrait`], [`Permission`] and
@@ -44,7 +44,7 @@
 //!   what the facade is for. The inherent methods of the types here
 //!   (`PeImage`'s, `MinidumpLoader`'s) and the other `ProcessTrait` methods
 //!   are not covered by that sentence.
-//! * **Since version 2 (R7):** the function map as an analysis input —
+//! * **Since version 2 (R7):** the function map as an analysis input â
 //!   [`FunctionMap`] with its content [`FunctionMapFingerprint`], the answer
 //!   of its `lookup` ([`Hit`]), and the vocabulary its facts are written in:
 //!   [`Function`], [`Candidate`], [`DataSymbol`], [`DataKind`], [`Evidence`],
@@ -55,30 +55,30 @@
 //!   declared break); [`FunctionMap`] and [`FunctionMapFingerprint`] have only
 //!   private fields; [`Token`] is the exception, a `pub u32` newtype, because
 //!   an ECMA-335 token is a `u32` by definition. `FunctionMap`'s `==` means
-//!   "the same facts", diagnostics excluded — see its doc.
+//!   "the same facts", diagnostics excluded â see its doc.
 //! * **Since version 7 (task FACADE2, the owner-relayed request of
 //!   2026-09-24):** what VectRE still reached past the facade for. A
 //!   [`PeImage`]'s sections ([`MappedSection`], out of `PeImage::sections`)
 //!   and the image as read-only guest memory ([`ImageMemory`], out of
 //!   `PeImage::as_memory`); [`MemoryRegionRef`]; and the imports rebuilt out
-//!   of a dump by address — [`rebuild_imports_from_memory`] and its typed
+//!   of a dump by address â [`rebuild_imports_from_memory`] and its typed
 //!   and diagnostics doors, [`rebuild_delay_imports_from_memory`],
-//!   [`find_iat_candidates`] — with what their signatures name
+//!   [`find_iat_candidates`] â with what their signatures name
 //!   ([`ExportsOf`], [`RebuiltImports`], [`UnresolvedSlot`],
 //!   [`PeImportsRebuildError`]) and the reader of the range the rebuild takes
 //!   ([`iat_range_from_memory`]). [`MappedSection`] is `#[non_exhaustive]`
 //!   since version 8 (a declared break: only the loader builds one);
 //!   [`ImageMemory`] has a private field; [`RebuiltImports`],
 //!   [`UnresolvedSlot`] and [`PeImportsRebuildError`] were `#[non_exhaustive]`
-//!   already — which, on an error enum here, admits new variants, not new
+//!   already â which, on an error enum here, admits new variants, not new
 //!   fields in a variant, and does not stop code outside rdex building a
 //!   variant. [`MemoryRegionRef`] is built by every `MemoryTrait`
 //!   implementor, so it stays a plain struct of public fields.
-//! * **Since version 9 (R8, cancellation):** the cancellation vocabulary —
+//! * **Since version 9 (R8, cancellation):** the cancellation vocabulary â
 //!   [`CancelProbe`] (an owned `Arc<dyn Fn() -> bool + Send + Sync>`), the
 //!   one-line adapter [`probe_from_flag`] for an `Arc<AtomicBool>` token, the
 //!   typed refusal [`Cancelled`] and [`is_cancelled`] for an `anyhow` door's
-//!   error — and the options the long doors take: [`FunctionMapOptions`]
+//!   error â and the options the long doors take: [`FunctionMapOptions`]
 //!   (the `_with` builders of [`FunctionMap`]), [`PointerTableOptions`]
 //!   ([`pointer_tables_from_parsed_with`], which names [`SymbolLookup`]) and
 //!   [`ReadOptions`] ([`scope_seeds_from_parsed_with`],
@@ -131,14 +131,27 @@
 //!   Every type is `#[non_exhaustive]`; none names a type of the demangler
 //!   crate.
 //! * **Since version 14 (task R25, VectRE request R25):** the export walk's
-//!   notes — [`read_pe_exports_with_notes`] and its typed door, the same two
+//!   notes â [`read_pe_exports_with_notes`] and its typed door, the same two
 //!   over a module mapped in a dump, and [`read_pe_exports_with_diagnostics`]
-//!   — so every [`LoadNote`] the walk takes (`PE1004`…`PE1014` and, since R25.4, `PE1016`, each
+//!   â so every [`LoadNote`] the walk takes (`PE1004`â¦`PE1014` and, since R25.4, `PE1016`, each
 //!   [`LoadNote::code`]) and every `PE0016` read from a zeroed tail reaches a
 //!   consumer that imports from here (R25.2: `PE1014` could not). And a
-//!   declared break: [`PeExport`] carries every name of its slot — `name`
+//!   declared break: [`PeExport`] carries every name of its slot â `name`
 //!   is the first in name-table order (it was the last), `aliases` the rest,
-//!   `names()` all of them — and is `#[non_exhaustive]` (R25.3).
+//!   `names()` all of them â and is `#[non_exhaustive]` (R25.3).
+//! * **Since version 15 (task P4, the virtual-call query VectRE signed off
+//!   on 2026-09-29):** the query and its answer — [`VirtualCallIndex`]
+//!   with its [`VirtualCallIndexBuilder`] and [`SlotCode`], the question
+//!   ([`VirtualCallQuery`], [`Receiver`], [`SlotRef`]), the answer
+//!   ([`VirtualCallAnswer`], [`VirtualTarget`], [`VirtualSlotKind`],
+//!   [`Completeness`], [`OpenReason`], [`XfgNarrowing`]), the class key
+//!   ([`ClassKey`], [`PersistableClassKey`] and its [`ClassKeyRefusal`],
+//!   [`CLASS_KEY_VERSION`]) — the evidence vocabulary every class-recovery
+//!   phase shares ([`Tier`], [`ObservedEvidence`], [`ProofStep`]), and the
+//!   two ids an answer names, [`ClassId`] and [`VTableId`] (`pub u32`
+//!   newtypes, like [`Token`]: an index into one [`TypeInfo`]). Every enum
+//!   and every struct with public fields is `#[non_exhaustive]`; the index,
+//!   its builder and [`SlotCode`] have private fields.
 //! * **What is not in it:** the test hook `cancel::reaper_backlog`
 //!   (`#[doc(hidden)]`, task R8 fix round 3: not a supported item, no facts
 //!   version guards it), deeper payloads (the class and vtable ids inside a
@@ -165,12 +178,12 @@
 //! [`FACTS_VERSION`]. So **`FACTS_VERSION` tracks membership plus every
 //! declared break**: an item added or removed here needs a new block and a
 //! new number; and since the baseline moves only with a declared break (the
-//! gate's `api` step, `docs/VECTRE-HANDOFF.md` §5), a break to a facade
+//! gate's `api` step, `docs/VECTRE-HANDOFF.md` Â§5), a break to a facade
 //! item's signature, or anywhere else in rdex or remu64, needs one too. A
 //! new number without a change is red, and so is a removal, a `~` or a moved
 //! baseline in a block not marked `breaking:`. The parser accepts only what
-//! this file is made of — comments, `pub use` of named items, and the one
-//! constant — and is red on anything else (a glob, a name that is a
+//! this file is made of â comments, `pub use` of named items, and the one
+//! constant â and is red on anything else (a glob, a name that is a
 //! submodule, a rename, a `#[cfg]`, a `pub fn`), because each of those would
 //! make the parsed set and the compiled set two different things.
 //!
@@ -192,10 +205,10 @@
 /// what each version changed.
 ///
 /// To hear about every such change at one line of your build:
-/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 14);`.
-pub const FACTS_VERSION: u32 = 14;
+/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 15);`.
+pub const FACTS_VERSION: u32 = 15;
 
-// ── PE image: a file, its sections, as memory, a mapped one's headers ──────
+// ââ PE image: a file, its sections, as memory, a mapped one's headers ââââââ
 pub use crate::limits::{MAX_IMAGE_SIZE, MAX_PDATA_FILLER_RUN};
 pub use crate::pe_image::{
     ImageMemory, ImageSource, MappedHeaders, MappedSection, PeImage, PeLoadError, mapped_headers,
@@ -207,7 +220,7 @@ pub use crate::byte_source::{
     ByteSource, CANCEL_CHUNK, CancellableChunks, Chunk, Chunks, GapKind, ModuleBytes, SliceGap,
 };
 
-// ── Exports: of a file, of a module mapped in a dump ───────────────────────
+// ââ Exports: of a file, of a module mapped in a dump âââââââââââââââââââââââ
 pub use crate::pe_exports::{
     PeExport, PeExportTarget, PeExportsError, read_pe_exports, read_pe_exports_from_memory,
     read_pe_exports_from_memory_typed, read_pe_exports_typed,
@@ -218,7 +231,7 @@ pub use crate::pe_exports::{
     read_pe_exports_with_diagnostics, read_pe_exports_with_notes, read_pe_exports_with_notes_typed,
 };
 
-// ── Imports and delay imports: of a file, of a module mapped in a dump (R2) ─
+// ââ Imports and delay imports: of a file, of a module mapped in a dump (R2) â
 pub use crate::pe_imports::{
     ImportName, ImportNote, PeImport, PeImportsError, read_pe_delay_imports,
     read_pe_delay_imports_from_memory, read_pe_delay_imports_from_memory_typed,
@@ -229,7 +242,7 @@ pub use crate::pe_imports::{
     read_pe_imports_with_notes_typed,
 };
 
-// ── Imports rebuilt out of a dump: the IAT read back by address (FACADE2) ──
+// ââ Imports rebuilt out of a dump: the IAT read back by address (FACADE2) ââ
 pub use crate::pe_imports::iat_range_from_memory;
 pub use crate::pe_imports_rebuild::{
     ExportsOf, PeImportsRebuildError, RebuiltImports, UnresolvedSlot, find_iat_candidates,
@@ -238,14 +251,14 @@ pub use crate::pe_imports_rebuild::{
     rebuild_imports_from_memory_typed, rebuild_imports_from_memory_with_diagnostics,
 };
 
-// ── Exception directory: `.pdata`, chains, handler names ───────────────────
+// ââ Exception directory: `.pdata`, chains, handler names âââââââââââââââââââ
 pub use crate::pe_exception::{
     HandlerNames, PeExceptionError, PeRuntimeFunction, chain_parent, read_pe_exception_directory,
     read_pe_exception_directory_from_memory, read_pe_exception_directory_from_memory_typed,
     read_pe_exception_directory_typed,
 };
 
-// ── Seeds: entry points, scope and C++ EH funclets, pointer tables ─────────
+// ââ Seeds: entry points, scope and C++ EH funclets, pointer tables âââââââââ
 pub use crate::parsed_image::ParsedImage;
 pub use crate::pe_seeds::{
     CxxFuncletKind, EntryKind, Seed, cxx_seeds, cxx_seeds_from_parsed,
@@ -257,7 +270,7 @@ pub use crate::pointer_tables::{
 };
 pub use crate::rtti::TypeInfo;
 
-// ── Cancellation: the probe, the refusal, the long doors' options (R8) ─────
+// ââ Cancellation: the probe, the refusal, the long doors' options (R8) âââââ
 pub use crate::cancel::{CancelProbe, Cancelled, ReadOptions, is_cancelled, probe_from_flag};
 pub use crate::function_map::FunctionMapOptions;
 pub use crate::pe_imports_rebuild::find_iat_candidates_with;
@@ -265,7 +278,7 @@ pub use crate::pe_seeds::{cxx_seeds_from_parsed_with, scope_seeds_from_parsed_wi
 pub use crate::pointer_tables::{PointerTableOptions, pointer_tables_from_parsed_with};
 pub use crate::rtti::SymbolLookup;
 
-// ── Function map: starts, extents, evidence, names with rank (R7) ──────────
+// ââ Function map: starts, extents, evidence, names with rank (R7) ââââââââââ
 pub use crate::clr_metadata::Token;
 pub use crate::function_map::{
     Candidate, DataKind, DataSymbol, Evidence, Function, FunctionCode, FunctionMap,
@@ -274,24 +287,24 @@ pub use crate::function_map::{
 // Where a `.pdata` primary's code begins: the map's rule, pure (FACADE3, R15)
 pub use crate::function_map::{PdataStart, pdata_start};
 
-// ── Minidump: the loader, its captured memory (R4), its streams ────────────
+// ââ Minidump: the loader, its captured memory (R4), its streams ââââââââââââ
 pub use crate::minidump_loader::{ExceptionRecord, MinidumpLoader};
 pub use crate::minidump_memory::{CapturedRegion, ProtectionSource};
 pub use crate::minidump_streams::MiscInfo;
 
-// ── Minidump: call stacks, the crash, hidden modules ───────────────────────
+// ââ Minidump: call stacks, the crash, hidden modules âââââââââââââââââââââââ
 pub use crate::call_stack::{Frame, FrameKind, WalkStop};
 pub use crate::minidump_modules::{CrashSummary, HiddenEvidence, HiddenModule};
 pub use crate::peb::LdrList;
 
-// ── Process: what a dump (or any process source) answers ───────────────────
+// ââ Process: what a dump (or any process source) answers âââââââââââââââââââ
 pub use crate::process_trait::{
     DynamicFunctionTable, HandleEntry, ModuleHit, ModuleInfo, ProcessArchitecture, ProcessTrait,
     VmMemory,
 };
 pub use crate::thread_context::ThreadContext;
 
-// ── Base relocations: the loader's walk over any bytes (FACADE3, R17.1) ────
+// ââ Base relocations: the loader's walk over any bytes (FACADE3, R17.1) ââââ
 pub use crate::pe_load_note::{ExportTable, LoadNote};
 pub use crate::pe_relocations::{
     IMAGE_REL_BASED_ABSOLUTE, IMAGE_REL_BASED_DIR64, IMAGE_REL_BASED_HIGH, IMAGE_REL_BASED_HIGHADJ,
@@ -300,13 +313,13 @@ pub use crate::pe_relocations::{
     relocation_blocks_typed,
 };
 
-// ── Types without the function map (FACADE3, R17.2) ────────────────────────
+// ââ Types without the function map (FACADE3, R17.2) ââââââââââââââââââââââââ
 pub use crate::rtti::{
     PeRttiError, RecoverOptions, recover_types_from_memory_typed, recover_types_from_memory_with,
     recover_types_typed, recover_types_with,
 };
 
-// ── Names: the one demangler (FACADE3, R18) ────────────────────────────────
+// ââ Names: the one demangler (FACADE3, R18) ââââââââââââââââââââââââââââââââ
 pub use crate::demangle::{DemangleError, Demangled, Flavor, any};
 // The structure of an MSVC name beside its text (DEMANGLE-SIG, stage CS)
 pub use crate::demangle::msvc_signature::{
@@ -318,8 +331,17 @@ pub use crate::demangle::msvc_signature::{
 };
 pub use crate::demangle::msvc_structured;
 
-// ── Diagnostics: what a reader skipped, noted or refused ───────────────────
+// ââ Diagnostics: what a reader skipped, noted or refused âââââââââââââââââââ
 pub use crate::diagnostics::{Diagnostics, Refusal, Severity};
 
-// ── Memory: remu64's three types the signatures above take and return ──────
+// ââ Memory: remu64's three types the signatures above take and return ââââââ
 pub use remu64::memory::{MemoryRegionRef, MemoryTrait, Permission, Stretch};
+
+// ── Classes: the virtual-call query and the evidence vocabulary (task P4) ──
+pub use crate::evidence::{ObservedEvidence, ProofStep, Tier};
+pub use crate::rtti::{ClassId, VTableId};
+pub use crate::virtual_calls::{
+    CLASS_KEY_VERSION, ClassKey, ClassKeyRefusal, Completeness, OpenReason, PersistableClassKey,
+    Receiver, SlotCode, SlotRef, VirtualCallAnswer, VirtualCallIndex, VirtualCallIndexBuilder,
+    VirtualCallQuery, VirtualSlotKind, VirtualTarget, XfgNarrowing,
+};
