@@ -133,9 +133,12 @@ impl Qualifiers {
         mask: SingleQualifier,
         needs_space: bool,
     ) -> Result<bool> {
-        // rdex (phase C): a qualifier that prints nothing takes no blank.
+        // rdex (phase C): in the dbghelp style a qualifier that prints nothing
+        // takes no blank; the LLVM style keeps LLVM's blank (review I-B).
         if !self.contains(mask.into())
-            || (matches!(mask, SingleQualifier::Restrict) && flags.no_ms_keywords())
+            || (flags.dbghelp()
+                && matches!(mask, SingleQualifier::Restrict)
+                && flags.no_ms_keywords())
         {
             return Ok(needs_space);
         }

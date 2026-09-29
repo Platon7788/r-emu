@@ -338,3 +338,86 @@ fn every_crafted_difference_from_the_release_is_a_named_change() {
         );
     }
 }
+
+const LLVM_INPUTS: &[&str] = &[
+    include_str!("llvm/ms-arg-qualifiers.test"),
+    include_str!("llvm/ms-back-references.test"),
+    include_str!("llvm/ms-basic.test"),
+    include_str!("llvm/ms-conversion-operators.test"),
+    include_str!("llvm/ms-cxx11.test"),
+    include_str!("llvm/ms-mangle.test"),
+    include_str!("llvm/ms-nested-scopes.test"),
+    include_str!("llvm/ms-operators.test"),
+    include_str!("llvm/ms-return-qualifiers.test"),
+    include_str!("llvm/ms-templates.test"),
+    include_str!("llvm/ms-thunks.test"),
+];
+
+/// Review I-B (phase B fix round 2): `OutputStyle::Llvm` is the release's
+/// output under every flag, not only with none. For each name on which the
+/// fork and 2.1.2 agree unflagged (every named departure left out), they
+/// must agree under each of the ten output flags alone and under every pair
+/// of them. The names: `CRAFTED`, the inputs of LLVM's `ms-*.test` files, and a
+/// stride of `equivalence.names` (every
+/// 8th for single flags, every 40th for pairs), so the test stays a few
+/// seconds.
+#[test]
+fn the_llvm_style_is_the_release_under_every_flag() {
+    const BITS: u16 = 10;
+    let all: Vec<&str> = NAMES.lines().filter(|l| !l.is_empty()).collect();
+    let agreeing = |stride: usize| -> Vec<&str> {
+        all.iter()
+            .step_by(stride)
+            .copied()
+            .chain(CRAFTED.iter().copied())
+            .filter(|n| pristine(n) == fork(n))
+            .collect()
+    };
+    let singles = agreeing(8);
+    let pairs = agreeing(40);
+    // LLVM's own inputs, whose qualifier and flag forms the corpus rarely has.
+    let llvm: Vec<&str> = LLVM_INPUTS
+        .iter()
+        .flat_map(|text| text.lines())
+        .filter(|l| !l.is_empty() && !l.starts_with(';'))
+        .filter(|n| pristine(n) == fork(n))
+        .collect();
+    let singles: Vec<&str> = singles.into_iter().chain(llvm.iter().copied()).collect();
+    let pairs: Vec<&str> = pairs.into_iter().chain(llvm.iter().copied()).collect();
+    let mut matrix: Vec<(u16, &[&str])> = Vec::new();
+    for a in 0..BITS {
+        matrix.push((1 << a, &singles));
+        for b in a + 1..BITS {
+            matrix.push(((1 << a) | (1 << b), &pairs));
+        }
+    }
+    let mut differ = Vec::new();
+    let mut checks = 0usize;
+    for (bits, names) in matrix {
+        let theirs = undname_upstream::Flags::from_bits(bits).expect("an upstream flag");
+        let ours =
+            undname::Flags::from_bits(bits).expect("a fork flag") | undname::Flags::LLVM_STYLE;
+        for &name in names {
+            checks += 1;
+            let p = undname_upstream::demangle(name, theirs).map_err(|e| e.to_string());
+            let f = undname::demangle(name, ours).map_err(|e| e.to_string());
+            if p != f {
+                differ.push(format!(
+                    "  {bits:#06x} `{name}`\n    2.1.2: {p:?}\n    fork:  {f:?}"
+                ));
+            }
+        }
+    }
+    assert!(checks > 20_000, "only {checks} checks");
+    assert!(
+        differ.is_empty(),
+        "{} of {checks} flagged renderings differ from undname 2.1.2 in OutputStyle::Llvm:\n{}",
+        differ.len(),
+        differ
+            .iter()
+            .take(20)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+}
