@@ -267,3 +267,77 @@ impl rdex::ProcessTrait for OneModule {
         rdex::ProcessArchitecture::X64
     }
 }
+
+/// Task R25.4: a run of names inside the tables whose two slots lie in zero
+/// fill is read once — one alias, `MZ` — and counted in one `PE1016` note,
+/// through the file reader and through the memory reader alike.
+#[test]
+fn a_run_of_names_in_zero_fill_is_one_alias_and_one_note() {
+    for is_64_bit in [true, false] {
+        let fixture = leniency_fixtures(is_64_bit)
+            .into_iter()
+            .find(|f| f.name == "names_repeat_in_zero_fill")
+            .expect("the fixture exists");
+        let image = PeImage::load(&fixture.file).expect("the fixture loads");
+        let (exports, notes) = read_pe_exports_with_notes_typed(&image).expect("the exports read");
+        let names: Vec<&str> = exports[0].names().collect();
+        assert_eq!(names, vec!["Alpha", "Beta", "MZ", "Omega", "Zeta"]);
+        let repeated: Vec<&LoadNote> = notes.iter().filter(|n| n.code() == "PE1016").collect();
+        assert_eq!(repeated.len(), 1, "{notes:?}");
+        assert!(
+            repeated[0]
+                .to_string()
+                .contains("895 export name(s) from name index 3"),
+            "{}",
+            repeated[0]
+        );
+        let (from_memory, _) =
+            read_pe_exports_from_memory_with_notes_typed(&mapped(&image), image.base())
+                .expect("from memory");
+        assert_eq!(from_memory, exports, "is_64_bit = {is_64_bit}");
+    }
+}
+
+/// Task R25.4: on every finding of the interior-zero-fill class, the file
+/// reader over the lenient load and the memory reader over the same image's
+/// bytes answer the same exports and the same notes. Two of them
+/// (`c5e9b88c`, `e7174bbb`) declare an export directory whose size runs past
+/// `SizeOfImage`: the lenient load dropped that slot, so the file reader
+/// answered nothing while the memory reader walked the tables; the host
+/// reads such a directory (`loader_parity_oracle.rs`,
+/// `an_export_directory_size_past_the_image_is_read_as_the_host_reads_it`),
+/// and the slot is kept now (`PE0135`).
+#[test]
+fn both_export_readers_agree_on_the_interior_zero_fill_findings() {
+    use remu64::memory::{MemoryTrait as _, Permission};
+    let dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fuzz_regressions/pe_image");
+    let mut compared = 0;
+    for entry in std::fs::read_dir(dir).expect("the findings").flatten() {
+        let path = entry.path();
+        if !path
+            .to_string_lossy()
+            .contains("export-names-over-interior-zero-fill")
+        {
+            continue;
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        let (image, _) = PeImage::load_lenient(&bytes).expect("a lenient load");
+        let from_file = read_pe_exports_with_notes_typed(&image);
+        let mut memory = OwnedMemory::new();
+        memory
+            .map(
+                image.base(),
+                image.image().len(),
+                Permission::READ | Permission::WRITE,
+            )
+            .unwrap();
+        memory
+            .write(image.base(), &image.image().to_flat())
+            .unwrap();
+        let from_memory = read_pe_exports_from_memory_with_notes_typed(&memory, image.base());
+        assert_eq!(from_file, from_memory, "{}", path.display());
+        compared += 1;
+    }
+    assert_eq!(compared, 10, "the nine findings and the 983K-name input");
+}

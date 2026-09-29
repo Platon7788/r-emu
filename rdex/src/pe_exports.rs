@@ -492,28 +492,59 @@ pub(crate) trait RvaSource {
     }
 }
 
-/// Where the zero fill that runs to the end of `start..end` begins, when
-/// `source` knows it: the start of the last stretch of the range, when that
-/// stretch is zero fill reaching the end. `None` when the range ends in
-/// bytes held, or the source cannot say.
-fn zero_tail(source: &dyn RvaSource, start: u32, end: u32) -> Option<u32> {
-    let mut at = start;
-    let mut tail = None;
+/// The positions of a table of `count` entries of `width` bytes at `start`
+/// whose entry lies wholly in zero fill, as `[first, end)` runs in order —
+/// when `source` can say, stretch by stretch. Empty when it cannot say for
+/// some stretch (`Unknown`, `Absent`): the table is then read whole, as
+/// before task R25.4. The work is one `stretch_at` per stretch.
+fn zero_positions(source: &dyn RvaSource, start: u32, width: u32, count: u32) -> Vec<(u32, u32)> {
+    let end = u64::from(start) + u64::from(width) * u64::from(count);
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    let mut at = u64::from(start);
     while at < end {
-        let next = match source.stretch_at(at) {
-            Stretch::Zero { end: next } => {
-                tail.get_or_insert(at);
-                next
-            }
-            Stretch::Held { end: next } => {
-                tail = None;
-                next
-            }
-            _ => return None,
+        let Ok(rva) = u32::try_from(at) else {
+            return Vec::new();
         };
-        at = u32::try_from(next).unwrap_or(u32::MAX).max(at + 1);
+        let next = match source.stretch_at(rva) {
+            Stretch::Zero { end: next } => {
+                let next = next.min(end).max(at + 1);
+                // Entries wholly inside `[at, next)`.
+                let first = (at - u64::from(start)).div_ceil(u64::from(width));
+                let last = (next - u64::from(start)) / u64::from(width);
+                if first < last {
+                    let (first, last) = (first as u32, last as u32);
+                    match runs.last_mut() {
+                        Some(run) if run.1 == first => run.1 = last,
+                        _ => runs.push((first, last)),
+                    }
+                }
+                next
+            }
+            Stretch::Held { end: next } => next.min(end).max(at + 1),
+            _ => return Vec::new(),
+        };
+        at = next;
     }
-    tail
+    runs
+}
+
+/// The positions in both `a` and `b`, two ordered lists of disjoint runs.
+fn intersect_runs(a: &[(u32, u32)], b: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let (mut i, mut j) = (0, 0);
+    let mut out = Vec::new();
+    while i < a.len() && j < b.len() {
+        let start = a[i].0.max(b[j].0);
+        let end = a[i].1.min(b[j].1);
+        if start < end {
+            out.push((start, end));
+        }
+        if a[i].1 < b[j].1 {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    out
 }
 
 /// A read the walk made from a zeroed tail (fix round 1, L6): which table
@@ -978,8 +1009,8 @@ pub(crate) fn walk_exports(
         )?
     };
 
-    let (name_pointers, name_ordinals) = if address_of_names == 0 {
-        (Vec::new(), Vec::new())
+    let (name_positions, name_pointers, name_ordinals, collapsed) = if address_of_names == 0 {
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new())
     } else {
         if address_of_name_ordinals == 0 {
             return Err(PeExportsError::NamesWithoutOrdinals {
@@ -998,51 +1029,71 @@ pub(crate) fn walk_exports(
         note_outside(ExportTable::NameOrdinals, address_of_name_ordinals);
         // A name whose two slots lie in the image's zero fill is pointer 0
         // and ordinal index 0 — the name at RVA 0 (the DOS header's `MZ`),
-        // for the first slot — and every one after the first is that same
-        // name again (task FUZZ-F1 round 1): the tables are read to the
-        // first such name, and the rest is named (PE1014) rather than read,
-        // which leaves every export and name as it was — a declared
-        // NumberOfNames over zero fill held 18 MB, one note a name, for a
-        // file of 2 KB. A source that cannot tell its zero fill (a dump's
-        // captured pages are its bytes) is read whole, as before.
+        // for the first slot — and every one after the first of a run of
+        // such names is that same name again (task FUZZ-F1 round 1 for the
+        // run that ends the tables, PE1014; task R25.4 for every other run,
+        // PE1016): the first name of each run is read, as the loader reads
+        // it, and the rest are counted rather than read, which leaves every
+        // export and name as it was. A declared NumberOfNames over zero fill
+        // held 18 MB, one note a name, for a file of 2 KB (FUZZ-F1); runs
+        // inside the tables cost 243 ms and 39.5 MB for 983,384 names over
+        // 12 KB mapped (R25.4). What is read now follows the bytes the
+        // tables hold and the number of runs, not the declared count. A
+        // source that cannot tell its zero fill (a dump's captured pages
+        // are its bytes) is read whole, as before.
         let names_end = u32::try_from(u64::from(address_of_names) + 4 * u64::from(number_of_names));
         let ordinals_end =
             u32::try_from(u64::from(address_of_name_ordinals) + 2 * u64::from(number_of_names));
-        let read = match (names_end, ordinals_end) {
+        let runs = match (names_end, ordinals_end) {
             (Ok(names_end), Ok(ordinals_end))
                 if names_end <= size_of_image && ordinals_end <= size_of_image =>
             {
-                match (
-                    zero_tail(source, address_of_names, names_end),
-                    zero_tail(source, address_of_name_ordinals, ordinals_end),
-                ) {
-                    (Some(names_tail), Some(ordinals_tail)) => {
-                        let first =
-                            |tail: u32, table: u32, width: u32| (tail - table).div_ceil(width);
-                        // The first name wholly in zero fill is read, as
-                        // the loader reads it (pointer 0, ordinal index 0);
-                        // every name after it is the same name at the same
-                        // slot, and reading it again changes no answer.
-                        first(names_tail, address_of_names, 4)
-                            .max(first(ordinals_tail, address_of_name_ordinals, 2))
-                            .saturating_add(1)
-                            .min(number_of_names)
-                    }
-                    _ => number_of_names,
-                }
+                intersect_runs(
+                    &zero_positions(source, address_of_names, 4, number_of_names),
+                    &zero_positions(source, address_of_name_ordinals, 2, number_of_names),
+                )
             }
-            _ => number_of_names,
+            _ => Vec::new(),
         };
-        if read < number_of_names {
-            notes.push(LoadNote::ExportNamesInZeroFill {
-                read,
-                declared: number_of_names,
-            });
+        // The positions read: everything but the second and later names of
+        // each run.
+        let mut segments: Vec<(u32, u32)> = Vec::new();
+        let mut collapsed: Vec<(u32, u32)> = Vec::new();
+        let mut at = 0u32;
+        for &(start, end) in &runs {
+            segments.push((at, start + 1));
+            at = end;
+            if end > start + 1 {
+                // Counted by the name walk below, with the repeats around
+                // it, so a run is one note whether the source knew its
+                // zero fill or held the zeros.
+                collapsed.push((start + 1, end));
+            }
         }
-        (
-            read_u32s("the export name pointer table", address_of_names, read)?,
-            read_u16s("the export ordinal table", address_of_name_ordinals, read)?,
-        )
+        if at < number_of_names {
+            segments.push((at, number_of_names));
+        }
+        let mut positions = Vec::new();
+        let mut pointers = Vec::new();
+        let mut ordinals = Vec::new();
+        for (start, end) in segments {
+            if start >= end {
+                continue;
+            }
+            let count = end - start;
+            pointers.extend(read_u32s(
+                "the export name pointer table",
+                address_of_names + 4 * start,
+                count,
+            )?);
+            ordinals.extend(read_u16s(
+                "the export ordinal table",
+                address_of_name_ordinals + 2 * start,
+                count,
+            )?);
+            positions.extend(start..end);
+        }
+        (positions, pointers, ordinals, collapsed)
     };
 
     // `note_outside` borrowed `notes` mutably until its last call above.
@@ -1108,8 +1159,54 @@ pub(crate) fn walk_exports(
 
     let mut previous: Option<String> = None;
     let mut unsorted_noted = false;
-    for (position, (&pointer, &index)) in name_pointers.iter().zip(&name_ordinals).enumerate() {
-        let position = u32::try_from(position).expect("bounded by MAX_EXPORT_ENTRIES");
+    // A name that repeats the one before it — the same pointer and the
+    // same ordinal index, at the next position — changes nothing: the same
+    // name for the same slot, and no order step. It is counted into one
+    // PE1016 note a run rather than read, so a run of held zeros (a dump's
+    // pages, which cannot say what is zero fill) is one alias of slot 0,
+    // not one a position (task R25.4).
+    let mut last: Option<(u32, u32, u16)> = None;
+    let mut repeat: Option<(u32, u32)> = None;
+    let flush = |repeat: &mut Option<(u32, u32)>, notes: &mut Vec<LoadNote>| {
+        if let Some((first_index, count)) = repeat.take() {
+            notes.push(LoadNote::ExportNamesRepeated { first_index, count });
+        }
+    };
+    let mut collapsed = collapsed.into_iter().peekable();
+    for ((&position, &pointer), &index) in name_positions
+        .iter()
+        .zip(&name_pointers)
+        .zip(&name_ordinals)
+    {
+        // A run the table phase did not read: its first name was read just
+        // before it (pointer 0, ordinal index 0), and every name in it
+        // repeats that one.
+        while let Some(&(first, end)) = collapsed.peek()
+            && end <= position
+        {
+            collapsed.next();
+            match &mut repeat {
+                Some((_, count)) => *count += end - first,
+                None => repeat = Some((first, end - first)),
+            }
+            if let Some(last) = &mut last {
+                last.0 = end - 1;
+            }
+        }
+        if let Some((at, last_pointer, last_index)) = last
+            && at.checked_add(1) == Some(position)
+            && last_pointer == pointer
+            && last_index == index
+        {
+            last = Some((position, pointer, index));
+            match &mut repeat {
+                Some((_, count)) => *count += 1,
+                None => repeat = Some((position, 1)),
+            }
+            continue;
+        }
+        flush(&mut repeat, &mut notes);
+        last = Some((position, pointer, index));
         if pointer >= size_of_image {
             notes.push(LoadNote::ExportNameOutsideImage {
                 ordinal: ordinal_base.wrapping_add(index),
@@ -1156,6 +1253,28 @@ pub(crate) fn walk_exports(
             export.aliases.push(name);
         }
     }
+    for (first, end) in collapsed {
+        match &mut repeat {
+            Some((_, count)) => *count += end - first,
+            None => repeat = Some((first, end - first)),
+        }
+        if let Some(last) = &mut last {
+            last.0 = end - 1;
+        }
+    }
+    // A run of pointer 0 and ordinal index 0 that ends the tables is
+    // PE1014 (FUZZ-F1), whether the source knew its zero fill or held the
+    // zeros; any other run is PE1016.
+    if let (Some((first, count)), Some((_, 0, 0))) = (repeat, last)
+        && first + count == number_of_names
+    {
+        notes.push(LoadNote::ExportNamesInZeroFill {
+            read: first,
+            declared: number_of_names,
+        });
+        repeat = None;
+    }
+    flush(&mut repeat, &mut notes);
     Ok((out, notes, tainted.into_inner()))
 }
 

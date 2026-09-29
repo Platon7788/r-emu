@@ -126,6 +126,7 @@
 //! | `PE0132` | `clr-value-type-unresolved` | Refused | [`crate::clr_metadata::attributes::AttrError::Unresolved`] — an attribute argument's type is not `System.Type`, and the caller's [`crate::clr_metadata::attributes::AttributeTypes`] did not resolve it to an enum (a `TypeRef` into a file the caller did not supply, a serialized name no enum has): the value's width is unknown, so the value is not read; that value's only (task R9 slice T2; allocated at merge) |
 //! | `PE0133` | `clr-interop-entry-withheld` | Degraded | [`crate::clr_metadata::interop::InteropTables::diagnostics`] — an interop entry withheld from its lookup, the rest of the file read: a key two or more rows of `ImplMap`, `ClassLayout`, `FieldLayout` or `Constant` name (ECMA-335 allows one, and nothing says which row the runtime reads), or a `ClassSize` or `Offset` above `i32::MAX` (which the runtime and SRM refuse); one entry per table, with the count and the first, each named in `InteropTables::departures` (task R9 slice T2 fix round 1; allocated at merge) |
 //! | `PE0134` | `relocation-sites-capped` | Degraded | a lenient [`PeImage`](crate::pe_image::PeImage) load ([`DirectoryPolicy::Lenient`](crate::pe_image::DirectoryPolicy::Lenient)) stopped the base-relocation walk at half the file's bytes — half the bytes held, for an image read back out of memory: a `.reloc` mapped by more than one section would otherwise be listed once per section; the entries listed are applied, and the entry names the ceiling and how many of the cut block were left undecoded (task FUZZ-F1) |
+//! | `PE0135` | `export-size-past-image` | Note | the export directory declares a `Size` that would run past the image; the loader reads the export tables by their own RVAs and uses the size only to tell a forwarder string from an address (measured, both widths: `GetProcAddress` answers every name and ordinal of such a file), so under [`DirectoryPolicy::Lenient`](crate::pe_image::DirectoryPolicy::Lenient) the slot is kept as the file spells it and the size named — the file reader then reads what the memory reader and the host read (task R25.4) |
 //!
 //! The table is in code order and the registry is asserted to be in the
 //! same order, so each task's range is appended rather than interleaved:
@@ -323,7 +324,8 @@ impl From<LoadNote> for Refusal {
             | LoadNote::ExportNameIndexPastTable { .. }
             | LoadNote::ExportAddressTableAtRvaZero { .. }
             | LoadNote::ExportNameUnterminated { .. }
-            | LoadNote::ExportNamesInZeroFill { .. } => "exports".to_string(),
+            | LoadNote::ExportNamesInZeroFill { .. }
+            | LoadNote::ExportNamesRepeated { .. } => "exports".to_string(),
         };
         let text = note.to_string();
         let message = text
@@ -708,6 +710,9 @@ pub const CLR_INTEROP_ENTRY_WITHHELD: &str = "PE0133";
 /// `PE0134`. The relocation walk's own ceiling (task FUZZ-F1): not a
 /// Windows-loader leniency, so it is not a [`LoadNote`](crate::pe_load_note::LoadNote).
 pub const RELOCATION_SITES_CAPPED: &str = "PE0134";
+/// `PE0135`. The export directory's size past the image, kept under a lenient
+/// load (task R25.4).
+pub const EXPORT_SIZE_PAST_IMAGE: &str = "PE0135";
 
 /// The `PE0xxx` table, in code order — the module doc's table as data, so a
 /// test can hold the two to each other and a consumer can list what a code
@@ -1174,6 +1179,12 @@ pub const REGISTRY: &[CodeEntry] = &[
         name: "relocation-sites-capped",
         severities: &[Severity::Degraded],
     },
+    // Task R25.4: an export directory's size past the image, kept (PE0135).
+    CodeEntry {
+        code: EXPORT_SIZE_PAST_IMAGE,
+        name: "export-size-past-image",
+        severities: &[Severity::Note],
+    },
 ];
 
 /// The first code of the range reserved for wave 6 task 10.
@@ -1248,10 +1259,11 @@ mod tests {
         );
         assert_eq!(known_code("PE0133"), Some("PE0133"));
         assert_eq!(known_code("PE0134"), Some("PE0134"));
+        assert_eq!(known_code("PE0135"), Some("PE0135"));
         assert_eq!(
-            known_code("PE0135"),
+            known_code("PE0136"),
             None,
-            "FUZZ-F1 issued PE0134, nothing past it"
+            "R25.4 issued PE0135, nothing past it"
         );
         assert_eq!(known_code("PE2001"), None, "reserved, not yet issued");
     }

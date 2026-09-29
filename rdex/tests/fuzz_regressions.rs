@@ -197,6 +197,10 @@ fn bless_the_pointer_tables_fuzz_seeds() {
 /// export names and a Guard CF table read from zero fill (18 MB each), a
 /// relocation block reaching 64 MiB into zero fill (134 MB, 403 MB moved),
 /// and a CPU bound under which the 1 GiB findings took seconds.
+/// Task R25.4 (found by task RTTI-CPU) added ten,
+/// `export-names-over-interior-zero-fill-*`: name tables that run through zero fill *inside* them, each
+/// position walked (16–33 K names, 55–122 ms under this debug replay; the
+/// `983k-names` input 2 s and 39.5 MB), now one note a run.
 #[test]
 fn every_pe_image_finding_and_seed_holds_to_its_oracle() {
     let (regressions, seeds) = replay("pe_image", |bytes| {

@@ -2529,6 +2529,68 @@ pub fn leniency_fixtures(is_64_bit: bool) -> Vec<LeniencyFixture> {
         refused: None,
     });
 
+    // ---- task R25.4 ----
+    // PE1016: 0x384 names, one slot. The name pointer table starts 8 bytes
+    // before the end of `.rdata`'s raw data and runs through its zero fill
+    // into `.data`, which holds the last two pointers (`Omega`, `Zeta`); the
+    // ordinal table lies wholly in `.zero`'s zero fill (every index 0). So
+    // names 2..0x382 have both slots in zero fill — a run *inside* the
+    // tables, each pointer 0 (`MZ`) — and names 0, 1, 0x382 and 0x383 are
+    // read from the file.
+    let names = 0x384u32;
+    let mut rdata = vec![0u8; 0x200];
+    write32(&mut rdata, 12, RDATA_RVA + 0x100); // Name
+    write32(&mut rdata, 16, 1); // Base
+    write32(&mut rdata, 20, 1); // NumberOfFunctions
+    write32(&mut rdata, 24, names); // NumberOfNames
+    write32(&mut rdata, 28, RDATA_RVA + 0x40); // AddressOfFunctions
+    write32(&mut rdata, 32, RDATA_RVA + 0x1F8); // AddressOfNames
+    write32(&mut rdata, 36, RELOC_RVA); // AddressOfNameOrdinals
+    write32(&mut rdata, 0x40, TEXT_RVA);
+    rdata[0x100..0x10C].copy_from_slice(b"fixture.dll\0");
+    rdata[0x120..0x126].copy_from_slice(b"Alpha\0");
+    rdata[0x130..0x135].copy_from_slice(b"Beta\0");
+    write32(&mut rdata, 0x1F8, RDATA_RVA + 0x120);
+    write32(&mut rdata, 0x1FC, RDATA_RVA + 0x130);
+    let mut data = vec![0u8; 0x200];
+    write32(&mut data, 0, DATA_RVA + 0x100);
+    write32(&mut data, 4, DATA_RVA + 0x110);
+    data[0x100..0x106].copy_from_slice(b"Omega\0");
+    data[0x110..0x115].copy_from_slice(b"Zeta\0");
+    assert_eq!(RDATA_RVA + 0x1F8 + 4 * names, DATA_RVA + 8);
+    let mut rdata = Section::rdata(rdata);
+    rdata.virtual_size = 0x1000;
+    let mut zero = Section::new(
+        ".zero",
+        RELOC_RVA,
+        IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+        Vec::new(),
+    );
+    zero.virtual_size = 0x1000;
+    let mut code = Asm::at(TEXT_RVA);
+    code.zero_eax().ret();
+    let fixture = if is_64_bit {
+        Fixture::x64()
+    } else {
+        Fixture::x86()
+    };
+    fixtures.push(LeniencyFixture {
+        name: "names_repeat_in_zero_fill",
+        codes: &["PE1016"],
+        file: fixture
+            .host_loadable()
+            .section(Section::text(code.finish()))
+            .section(rdata)
+            .section(Section::data(data))
+            .section(zero)
+            .directory(DIRECTORY_EXPORT, RDATA_RVA, 40)
+            .build(),
+        probes: vec![],
+        names: vec!["Alpha", "Beta", "MZ", "Omega", "Zeta"],
+        ordinals: 1..2,
+        refused: None,
+    });
+
     // PE1015: one block for `.data`'s page whose SizeOfBlock runs 0x600
     // bytes past `.reloc`'s raw data into its zero fill: the pointer entry,
     // then zeros the file holds, then zeros it does not.

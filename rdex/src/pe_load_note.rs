@@ -37,6 +37,7 @@
 //! | `PE1013` | [`LoadNote::ExportNameUnterminated`] | a name string that reaches `SizeOfImage` without a NUL loses the name; the slot keeps its ordinal (the host faults comparing it, as for `PE1007`) |
 //! | `PE1015` | [`LoadNote::RelocationEntriesInZeroFill`] | a relocation block's entries run on into the image's zero fill: those entries are `(ABSOLUTE, 0)`, the loader's no-op, and are counted rather than listed (task FUZZ-F1 round 1) |
 //! | `PE1014` | [`LoadNote::ExportNamesInZeroFill`] | the name pointer and ordinal tables end in the image's zero fill: the first name whose two slots lie there is read as the loader reads it (pointer 0, ordinal index 0), and the rest — the same name for the same slot, again and again — are counted, not read (task FUZZ-F1 round 1) |
+//! | `PE1016` | [`LoadNote::ExportNamesRepeated`] | a run of names, not at the tables' end, each repeating the name pointer and ordinal index before it — both slots in the image's zero fill (pointer 0, ordinal index 0), or the same bytes again: the run's first name is read as the loader reads it and the rest are counted, not read — PE1014's rule for every run (task R25.4) |
 //!
 //! `PE1010`..`PE1013` are not in the brief's enum. The brief's rule text
 //! for the export core ("an ordinal-table index >= NumberOfFunctions drops
@@ -215,12 +216,32 @@ pub enum LoadNote {
     /// both lie there, are each the one read before them — pointer 0,
     /// ordinal index 0 — and were counted, not read again (task FUZZ-F1
     /// round 1: 262,144 of them, each a note, held 18 MB for a file of
-    /// 2 KB). No export and no name changes for it.
+    /// 2 KB). No export and no name changes for it. Since task R25.4 a
+    /// source that holds the zeros (a dump's pages) gives the same note for
+    /// a run of pointer 0 and ordinal index 0 that ends the tables, and the
+    /// run counted is the whole repeat, from its first repeated name.
     ExportNamesInZeroFill {
         /// How many names were read: the ones whose slots the image holds.
         read: u32,
         /// `NumberOfNames` as declared.
         declared: u32,
+    },
+    /// `PE1016`: a run of names, other than a zero-fill run that ends the tables (that is
+    /// `PE1014`), each of which repeats the name before it — the same name
+    /// pointer and the same ordinal index. Most often both slots lie in the
+    /// image's zero fill (pointer 0, ordinal index 0: the name at RVA 0, for
+    /// slot 0), and a source that knows its zero fill does not read them at
+    /// all; a source that holds the zeros (a dump's pages) reads them and
+    /// finds the same repeat. The first name of the run is read, as the
+    /// loader reads it; the `count` after it, from name index `first_index`,
+    /// are counted (task R25.4: 983,384 such names held 39.5 MB and took
+    /// 243 ms for a file of 2 KB). No export and no name changes for it: the
+    /// run's name is one alias of its slot, not one a position.
+    ExportNamesRepeated {
+        /// The name index of the first name counted, not read.
+        first_index: u32,
+        /// How many names were counted.
+        count: u32,
     },
 }
 
@@ -243,6 +264,7 @@ impl LoadNote {
             LoadNote::ExportNameUnterminated { .. } => "PE1013",
             LoadNote::ExportNamesInZeroFill { .. } => "PE1014",
             LoadNote::RelocationEntriesInZeroFill { .. } => "PE1015",
+            LoadNote::ExportNamesRepeated { .. } => "PE1016",
         }
     }
 
@@ -250,7 +272,7 @@ impl LoadNote {
     /// leniencies nobody's file exercises by name.
     pub const CODES: &'static [&'static str] = &[
         "PE1001", "PE1002", "PE1003", "PE1004", "PE1005", "PE1006", "PE1007", "PE1008", "PE1009",
-        "PE1010", "PE1011", "PE1012", "PE1013", "PE1014", "PE1015",
+        "PE1010", "PE1011", "PE1012", "PE1013", "PE1014", "PE1015", "PE1016",
     ];
 }
 
@@ -356,6 +378,10 @@ impl fmt::Display for LoadNote {
                 "the export directory declares {declared} names and the name pointer and ordinal tables run on into the image's zero fill: the last {} name(s) are each the one read before them (pointer 0, ordinal index 0) and were counted, not read again",
                 declared.saturating_sub(*read)
             ),
+            LoadNote::ExportNamesRepeated { first_index, count } => write!(
+                f,
+                "{count} export name(s) from name index {first_index} each repeat the name pointer and ordinal index of the name before them (both slots in the image's zero fill: pointer 0, ordinal index 0, or the same bytes again): each is the name read before them, for the same slot, and they were counted, not read again"
+            ),
         }
     }
 }
@@ -415,6 +441,10 @@ mod tests {
                 count: 2,
                 first_offset: 8,
                 last_offset: 0xa,
+            },
+            LoadNote::ExportNamesRepeated {
+                first_index: 2,
+                count: 5,
             },
         ];
         let codes: Vec<&str> = notes.iter().map(LoadNote::code).collect();

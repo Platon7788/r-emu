@@ -615,9 +615,12 @@ pub enum DirectoryPolicy {
     /// a full load reads — and so which `load` should refuse by the loader's
     /// rule — is Task 9's per-directory oracle, which owns the flip.
     ///
-    /// Two exceptions: the import and delay-import slots are judged by RVA
+    /// Three exceptions: the import and delay-import slots are judged by RVA
     /// alone and an oversize `Size` is a `Note` (`PE0017`), because Windows
-    /// and `read_pe_imports` never read that size; and the mapped header
+    /// and `read_pe_imports` never read that size; the export slot is judged
+    /// by RVA alone and an oversize `Size` kept and named (`PE0135`), because
+    /// the loader answers such a file's exports and uses the size only to
+    /// tell a forwarder (task R25.4); and the mapped header
     /// bytes keep the file's numbers, so a guest or [`mapped_data_directory`]
     /// over a memory this image was mapped into still sees the dropped slot
     /// and the memory-side readers refuse it by their own bounds —
@@ -3457,6 +3460,25 @@ fn check_directories(
                         directory_name(index)
                     ),
                     diagnostics::IMPORT_SIZE_IGNORED,
+                ));
+                None
+            } else if index == pe::IMAGE_DIRECTORY_ENTRY_EXPORT
+                && policy == DirectoryPolicy::Lenient
+            {
+                // The loader reads the export tables by their own RVAs and
+                // uses the size only to tell a forwarder string from an
+                // address: `GetProcAddress` answers every name and ordinal
+                // of such a file at both widths (task R25.4). Dropping the
+                // slot made this image's file reader answer no exports while
+                // its memory reader, which reads the header's numbers, and
+                // the host answered them all.
+                dropped.push(Refusal::note(
+                    format!("directory {index} ({})", directory_name(index)),
+                    format!(
+                        "data directory {index} ({}) at RVA {rva:#x} declares size {size:#x}, which would run past SizeOfImage {size_of_image:#x}; the loader reads the export tables by their own RVAs and uses the size only to tell a forwarder from an address — the slot is kept as the file spells it",
+                        directory_name(index)
+                    ),
+                    diagnostics::EXPORT_SIZE_PAST_IMAGE,
                 ));
                 None
             } else {

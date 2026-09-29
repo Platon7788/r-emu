@@ -1468,6 +1468,19 @@ mod oracle {
                 names: &[("Alpha", AtRva), ("Beta", AtRva), ("Gamma", AtRva)],
                 relocated: false,
             },
+            // ---- task R25.4 ----
+            // A run of names inside the tables in zero fill (pointer 0,
+            // index 0): every name answers slot 0, the run's `MZ` too.
+            "names_repeat_in_zero_fill" => Verdict::Loads {
+                names: &[
+                    ("Alpha", AtRva),
+                    ("Beta", AtRva),
+                    ("MZ", AtRva),
+                    ("Omega", AtRva),
+                    ("Zeta", AtRva),
+                ],
+                relocated: false,
+            },
             "block_into_zero_fill" => Verdict::Loads {
                 names: &[],
                 relocated: true,
@@ -2142,6 +2155,77 @@ mod oracle {
             measured >= 16,
             "leg 5 compared {measured} readings, fewer than the 16 of its four fixtures at both widths"
         );
+    }
+
+    /// Task R25.4: an export directory whose declared size runs past
+    /// `SizeOfImage`. The host loads the file and answers every name and
+    /// ordinal (measured 2026-09-29, both widths); a lenient load keeps the
+    /// slot (`PE0135`), so the file reader answers what the host answers —
+    /// before, it dropped the slot and answered no exports while the memory
+    /// reader, which reads the header's numbers, answered them all.
+    #[test]
+    fn an_export_directory_size_past_the_image_is_read_as_the_host_reads_it() {
+        use crate::pe_fixture::{Exported, TEXT_RVA, aliased_exports};
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let dir = scratch_directory();
+        for is_64_bit in [true, false] {
+            let mut file = aliased_exports(
+                is_64_bit,
+                &[Exported::Rva(TEXT_RVA), Exported::Rva(TEXT_RVA + 0x10)],
+                &[(0, "Alpha"), (1, "Beta")],
+            );
+            let slot = 0x58 + if is_64_bit { 112 } else { 96 } + 4;
+            file[slot..slot + 4].copy_from_slice(&0x2800_0040u32.to_le_bytes());
+            let bits = if is_64_bit { 64 } else { 32 };
+            let path = dir.join(format!("export_size_past_image-{bits}.dll"));
+            std::fs::write(&path, &file).unwrap();
+            let Some(exe) = child(is_64_bit) else {
+                return;
+            };
+            let queries = ["o 1", "o 2", "n Alpha", "n Beta"]
+                .map(String::from)
+                .to_vec();
+            let ChildLoad::Loaded(module) = run_child(exe, &path, None, queries) else {
+                panic!("{bits}-bit: the host did not load the file");
+            };
+            let (image, diagnostics) = PeImage::load_lenient(&file).expect("lenient");
+            assert!(
+                !diagnostics.by_code("PE0135").is_empty(),
+                "{:?}",
+                diagnostics
+            );
+            let (exports, _) = read_pe_exports_with_notes(&image).expect("the exports read");
+            let (from_memory, _) = {
+                let mut memory = remu64::memory::OwnedMemory::new();
+                image.map_into(&mut memory).unwrap();
+                read_pe_exports_from_memory_with_notes(&memory, image.base()).expect("memory")
+            };
+            assert_eq!(exports, from_memory, "{bits}-bit");
+            let base = image.base();
+            let expect = [
+                base + u64::from(TEXT_RVA),
+                base + u64::from(TEXT_RVA + 0x10),
+                base + u64::from(TEXT_RVA),
+                base + u64::from(TEXT_RVA + 0x10),
+            ];
+            let ours: Vec<u64> = exports
+                .iter()
+                .map(|e| match e.target {
+                    PeExportTarget::Address { rva } => base + u64::from(rva),
+                    _ => 0,
+                })
+                .collect();
+            assert_eq!(ours, expect[..2], "{bits}-bit");
+            for (index, want) in expect.iter().enumerate() {
+                assert_eq!(
+                    module.answer_at(index),
+                    HostAnswer::Address(module.base - base + want),
+                    "{bits}-bit: query {index}"
+                );
+            }
+        }
     }
 }
 
