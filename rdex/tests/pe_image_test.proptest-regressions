@@ -1,1 +1,2 @@
 cc 671f3d49cf5759d7779b7f308a948f5270b4aa3cf31df12c687e8021c2cfc6e1 # shrinks to shapes = [(0, 0, 0, 0)], tail_pages = 0, cut = 0, queries = [(0, 0)]
+cc 261c95559c84a7e1c0f98b0d0a6e34fba423115710d9371b43291bb7ae7fb587 # shrinks to shapes = [(0, 0, 0, 0)], tail_pages = 0, cut = 0, queries = [(0, 345)]

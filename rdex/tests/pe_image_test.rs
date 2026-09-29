@@ -1638,6 +1638,27 @@ mod chunk_states {
             // zero fill differ only in state, and the model says which.
             prop_assert_eq!(&walked, &model);
 
+            // The words the loader wrote into the headers: it zeroes the raw
+            // pointer of a section with no raw data (as the host does), and
+            // the image stores a written field as the aligned 8-byte words
+            // that hold it, which `slice` does not lend (`Relocated`). A
+            // pointer that is zero already is no write. The model knew the
+            // bytes (2f9a353) and not the words (R25 review: the seed
+            // `queries = [(0, 345)]` sliced across one).
+            let table = 0x40 + 4 + 20 + 240;
+            let written: Vec<u64> = layout
+                .iter()
+                .enumerate()
+                .filter(|(_, section)| section.3 == 0)
+                .map(|(index, _)| table + index * 40 + 20)
+                .filter(|&field| {
+                    field + 4 <= SIZE_OF_HEADERS as usize
+                        && file.get(field..field + 4).is_some_and(|b| b != [0; 4])
+                })
+                .map(|field| (field & !7) as u64)
+                .collect();
+            let in_written = |rva: u64| written.iter().any(|&word| word <= rva && rva < word + 8);
+
             for (from, len) in queries {
                 let end = from.saturating_add(len).min(u64::from(size_of_image));
                 let mut buffer = vec![0xAAu8; len as usize];
@@ -1670,20 +1691,29 @@ mod chunk_states {
                     }
                     (read, bad) => prop_assert!(false, "read {read:?}, model's first bad byte {bad:?}"),
                 }
+                let first_written = (from..end).find(|&rva| in_written(rva));
                 match image.slice(from, len) {
                     Ok(bytes) => {
+                        prop_assert_eq!(first_written, None, "a slice lent a written word");
                         for (i, rva) in (from..end).enumerate() {
                             prop_assert_eq!(model[rva as usize], State::Held(bytes[i]));
                         }
                     }
                     Err(gap) => {
                         prop_assert!(gap.at >= from && gap.at <= end);
+                        if let Some(first) = first_written {
+                            prop_assert!(gap.at <= first, "the gap at {:#x} is past the written word at {first:#x}", gap.at);
+                        }
                         if len > 0 && gap.at < end {
-                            let want = match model[gap.at as usize] {
+                            let want = if in_written(gap.at) {
+                                GapKind::Relocated
+                            } else {
+                                match model[gap.at as usize] {
                                 State::Held(_) => GapKind::Split,
                                 State::Zero => GapKind::Zero,
                                 State::Unmapped => GapKind::Unmapped,
                                 State::Truncated => GapKind::Truncated,
+                                }
                             };
                             prop_assert_eq!(gap.kind, want, "at {:#x}", gap.at);
                         }
