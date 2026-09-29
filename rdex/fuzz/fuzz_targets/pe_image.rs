@@ -1,8 +1,18 @@
 //! `pe_image` (task FUZZ-F1): a file of arbitrary bytes through
 //! `PeImage::load`, the image read back out of memory and type recovery over
 //! a module view, held to `fuzz_oracles::image::check` — a memory bound that
-//! follows the bytes the loader copies, not the `SizeOfImage` the file
-//! declares.
+//! follows the file (`8 × its length + 256 × its section count + 8 MiB`),
+//! never the `SizeOfImage` it declares, for every door.
+//!
+//! **CPU is charged per door's own input** (fix round 2, the controller's
+//! ruling; `fuzz_oracles::image::cpu_unit`): the loads, the relocation walk
+//! and the chunk walk per byte of the file; the image read back out of
+//! memory and type recovery — from memory and over the image — per byte of
+//! address space the sections map, capped at 1 GiB. For those doors CPU is
+//! linear in the mapped space, **not** in the file's size: sections that map
+//! one raw range of the file make that space up to about 6,400 times the
+//! file, and those doors read or scan all of it (memory stays bounded by the
+//! file: each distinct page is held once).
 
 #![no_main]
 

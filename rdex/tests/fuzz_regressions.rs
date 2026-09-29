@@ -202,9 +202,10 @@ fn every_pe_image_finding_and_seed_holds_to_its_oracle() {
     let (regressions, seeds) = replay("pe_image", |bytes| {
         fuzz_oracles::image::check(bytes).map(|c| {
             format!(
-                "SizeOfImage {:#x}, {} bytes copied in pages; peaks {}",
+                "SizeOfImage {:#x}, {} bytes copied in pages; CPU {}; peaks {}",
                 c.size_of_image,
                 c.present_pages,
+                fuzz_oracles::image::cpu_margins(bytes, &c),
                 c.doors
                     .iter()
                     .map(|(door, d)| format!("{door} {} B {:?}", d.usage.peak, d.cpu))
@@ -589,6 +590,10 @@ fn report_every_door(name: &str, file: &[u8]) {
     );
     match checked {
         Ok(checked) => {
+            eprintln!(
+                "  CPU: {}",
+                fuzz_oracles::image::cpu_margins(file, &checked)
+            );
             for (door, d) in &checked.doors {
                 eprintln!("  {door}: peak {} B, {:?}", d.usage.peak, d.cpu);
             }

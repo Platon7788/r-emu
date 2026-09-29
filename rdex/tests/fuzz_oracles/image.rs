@@ -39,7 +39,13 @@
 //! declaring 1 GiB held 1 GiB in the first door and 3 GiB in type recovery
 //! from memory (`benches/image_memory.recorded`).
 //!
-//! The CPU bound, [`WORK`], is linear in the file's length too.
+//! The CPU bound, [`WORK`], is linear in each door's own input
+//! ([`cpu_unit`], the controller's ruling on fix round 2): the file's
+//! length for the doors over the file, and the address space the sections
+//! map — capped at 1 GiB — for the doors whose input is that space (the
+//! image read back out of memory, type recovery). It is not linear in the
+//! file's length for those: aliasing sections make their input up to about
+//! 6,400 times the file, and they read or scan all of it.
 
 use rdex::pe_image::PeImage;
 use remu64::Permission;
@@ -138,14 +144,75 @@ pub fn held_pages(image: &PeImage) -> u64 {
     pages * 4096
 }
 
+/// What a door's CPU is charged by: its own input (the controller's ruling on
+/// fix round 2, I3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CpuUnit {
+    /// Per byte of the file.
+    File,
+    /// Per byte of the address space the sections map, as the loader copies
+    /// it ([`present_pages`]), at most [`MAPPED_CAP`].
+    Mapped,
+}
+
+/// The most mapped address space a door is charged for: 1 GiB, the most an
+/// image may declare (`MAX_IMAGE_SIZE`). Past it the cancel guarantee is
+/// what bounds a door (task R8).
+pub const MAPPED_CAP: u64 = 1 << 30;
+
+/// The unit each door's CPU is charged in, with the reason. Memory is held
+/// to the file for every door ([`bound`]); CPU is not, for the doors whose
+/// input is the mapped address space: sections that map one raw range of
+/// the file make it up to about 6,400 times the file, and those doors read
+/// or scan every byte of it.
+pub fn cpu_unit(door: &str) -> CpuUnit {
+    match door {
+        // Reads every page the memory holds, to learn what it holds: its
+        // input is the mapped address space, which is a dump's memory.
+        "PeImage::from_mapped_memory" | "PeImage::from_mapped_memory (dump)" => CpuUnit::Mapped,
+        // The same page reads, and then scans every scanned section.
+        "rtti::recover_types_from_memory" | "rtti::recover_types_from_memory (dump)" => {
+            CpuUnit::Mapped
+        }
+        // Scans every scanned section at its own RVA: a vtable's meaning
+        // depends on its address, so an aliased section is another scan.
+        "rtti::recover_types" => CpuUnit::Mapped,
+        // The loads, the relocation walk and the chunk walk follow the file:
+        // what they copy, walk or hand out is the file's bytes, shared.
+        _ => CpuUnit::File,
+    }
+}
+
+/// Each group's CPU against its limit, for a report: `file 12ms of 336ms,
+/// mapped 180ms of 29s`.
+pub fn cpu_margins(file: &[u8], checked: &Checked) -> String {
+    [CpuUnit::File, CpuUnit::Mapped]
+        .into_iter()
+        .map(|unit| {
+            let cpu: std::time::Duration = checked
+                .doors
+                .iter()
+                .filter(|(name, _)| cpu_unit(name) == unit)
+                .map(|(_, d)| d.cpu)
+                .sum();
+            let (name, units) = match unit {
+                CpuUnit::File => ("file", file.len() as u64),
+                CpuUnit::Mapped => ("mapped", checked.present_pages.min(MAPPED_CAP)),
+            };
+            format!("{name} {cpu:.1?} of {:.1?}", WORK.at(units))
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// The most a dump built for the dump doors may hold: 64 MiB. A dump of an
 /// image whose sections alias one raw range would be the whole aliased
 /// extent, which is the test's allocation and not the reader's.
 const MAX_DUMP: u64 = 64 << 20;
 
-/// This thread's CPU time per byte of the file (fix round 2, I3: it was per byte
-/// the loader copies, in pages, which aliasing sections multiply), and per
-/// input, that [`check`] allows over all its doors together.
+/// This thread's CPU time per unit of a door's input ([`cpu_unit`]: a byte of
+/// the file, or of the address space the sections map), and per input,
+/// that [`check`] allows each of the two groups of doors together.
 ///
 /// * **The base** (task FUZZ-F1 round 1): measured in the replay's debug
 ///   build over the committed seeds and findings once round 1's walks
@@ -296,20 +363,32 @@ pub fn check(file: &[u8]) -> Result<Checked, String> {
             )
         })
         .collect();
-    let cpu: std::time::Duration = doors.iter().map(|(_, d)| d.cpu).sum();
-    if let Err(finding) = super::work::hold(
-        "pe_image",
-        "bytes of the file",
-        cpu,
-        file.len() as u64,
-        WORK,
-    ) {
-        let slowest = doors
+    // CPU, per door's own input (the controller's ruling on fix round 2,
+    // I3): a door over the file is charged per byte of the file; a door
+    // over the mapped address space per byte the sections map, capped at
+    // 1 GiB — see `cpu_unit`.
+    let mapped = present.min(MAPPED_CAP);
+    for unit in [CpuUnit::File, CpuUnit::Mapped] {
+        let charged: Vec<&(&'static str, Door)> = doors
             .iter()
-            .max_by_key(|(_, d)| d.cpu)
-            .map(|(name, d)| format!(" (the slowest door: {name}, {:?})", d.cpu))
-            .unwrap_or_default();
-        over.push(format!("{finding}{slowest}"));
+            .filter(|(name, _)| cpu_unit(name) == unit)
+            .collect();
+        let cpu: std::time::Duration = charged.iter().map(|(_, d)| d.cpu).sum();
+        let (what, units) = match unit {
+            CpuUnit::File => ("bytes of the file", file.len() as u64),
+            CpuUnit::Mapped => (
+                "bytes of address space the sections map (in pages, at most 1 GiB), for the doors over it",
+                mapped,
+            ),
+        };
+        if let Err(finding) = super::work::hold("pe_image", what, cpu, units, WORK) {
+            let slowest = charged
+                .iter()
+                .max_by_key(|(_, d)| d.cpu)
+                .map(|(name, d)| format!(" (the slowest door: {name}, {:?})", d.cpu))
+                .unwrap_or_default();
+            over.push(format!("{finding}{slowest}"));
+        }
     }
     if over.is_empty() {
         Ok(Checked {
