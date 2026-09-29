@@ -1011,6 +1011,21 @@ impl<'a> LoadSource<'a> for PageFile<'a> {
     }
 }
 
+/// Record one note of a load in both views, so the two cannot disagree:
+/// `diagnostics` gets its [`Refusal`], and `load_notes` gets the note when it
+/// is one of the loader's leniencies (a `PE1xxx` code). The relocation walk's
+/// ceiling, [`LoadNote::RelocationSitesCapped`], is no leniency: its `PE0134`
+/// goes to `diagnostics` alone, once, as the `Degraded` entry a lenient load
+/// has recorded since task FUZZ-F1. The walk owns that report (task R26.1):
+/// the load writes no `PE0134` of its own.
+fn record_note(note: LoadNote, diagnostics: &mut Diagnostics, load_notes: &mut Vec<LoadNote>) {
+    let leniency = !matches!(note, LoadNote::RelocationSitesCapped { .. });
+    diagnostics.push(Refusal::from(note.clone()));
+    if leniency {
+        load_notes.push(note);
+    }
+}
+
 /// The claims of a module's sections on the file (task FUZZ-F1 fix round 3,
 /// IMP-2), read from the section table in `pages` — the owned runs of its
 /// headers, `(rva, bytes)` ascending — for the page reader of
@@ -1984,34 +1999,17 @@ impl PeImage {
             });
         }
 
-        let walked = pe_relocations::relocation_blocks_walk_in(self).map_err(|error| {
+        let (blocks, notes) = pe_relocations::relocation_blocks_walk(self).map_err(|error| {
             PeLoadError::MalformedRelocations {
                 block_index: error.block_index,
                 reason: error.reason,
             }
         })?;
-        let (blocks, notes, cut) = match walked {
-            pe_relocations::RelocationWalk::Done { blocks, notes } => (blocks, notes, None),
-            pe_relocations::RelocationWalk::Cut {
-                blocks,
-                notes,
-                limit,
-                omitted,
-            } => (blocks, notes, Some((limit, omitted))),
-        };
+        // A lenient cut is the walk's last note, `PE0134` (task R26.1): the
+        // walk owns the report, and `push_note` records it here once, as
+        // the `Degraded` entry it has been since FUZZ-F1.
         for note in notes {
             self.push_note(note);
-        }
-        if let Some((limit, omitted)) = cut {
-            let kept: usize = blocks.iter().map(|block| block.entries.len()).sum();
-            let bytes = u64::from(limit).saturating_mul(2);
-            self.diagnostics.push(Refusal::degraded(
-                "relocations",
-                format!(
-                    "the base relocation walk stopped at {limit} entries (two bytes of the file each, {bytes:#x} bytes): {kept} were kept, {omitted} entries of the block it stopped in were not decoded, and no later block was"
-                ),
-                diagnostics::RELOCATION_SITES_CAPPED,
-            ));
         }
         // A site in zero fill is written like any other — the loader writes
         // it — and stored as the few bytes it is: every such site is made
@@ -2066,11 +2064,9 @@ impl PeImage {
         Ok(())
     }
 
-    /// Record a leniency in both views: [`load_notes`](Self::load_notes) and
-    /// [`diagnostics`](Self::diagnostics), so the two cannot disagree.
+    /// Record a walk's or a reader's note: [`record_note`].
     fn push_note(&mut self, note: LoadNote) {
-        self.diagnostics.push(Refusal::from(note.clone()));
-        self.load_notes.push(note);
+        record_note(note, &mut self.diagnostics, &mut self.load_notes);
     }
 
     /// Map the image into `memory`: the headers read-only, then one mapping per
@@ -3887,6 +3883,40 @@ mod tests {
         assert!(permission.contains(Permission::READ));
         assert!(permission.contains(Permission::WRITE));
         assert!(!permission.contains(Permission::EXEC));
+    }
+
+    /// The relocation walk's notes as a moved load records them (task
+    /// R26.1): the cut, which the walk now returns as its last note, is one
+    /// `Degraded` `PE0134` in the diagnostics and nothing in `load_notes`;
+    /// a leniency beside it is in both, as before.
+    #[test]
+    fn a_walks_cut_is_recorded_once_and_is_no_load_note() {
+        let mut diagnostics = Diagnostics::new();
+        let mut load_notes = Vec::new();
+        let unaligned = LoadNote::UnalignedRelocationBlock {
+            page_rva: 0x1000,
+            size_of_block: 0xa,
+        };
+        let cut = LoadNote::RelocationSitesCapped {
+            limit: 4,
+            kept: 4,
+            omitted: 6,
+        };
+        for note in [unaligned.clone(), cut.clone()] {
+            record_note(note, &mut diagnostics, &mut load_notes);
+        }
+        assert_eq!(load_notes, [unaligned]);
+        let capped = diagnostics.by_code(diagnostics::RELOCATION_SITES_CAPPED);
+        assert_eq!(capped.len(), 1, "{diagnostics}");
+        assert_eq!(capped[0].severity, Severity::Degraded);
+        assert_eq!(capped[0].subject, "relocations");
+        assert_eq!(capped[0].to_string(), cut.to_string());
+        assert_eq!(
+            capped[0].message,
+            "the base relocation walk stopped at 4 entries (two bytes of the file each, 0x8 bytes): 4 were kept, 6 entries of the block it stopped in were not decoded, and no later block was",
+            "the sentence a lenient load recorded before task R26.1"
+        );
+        assert_eq!(diagnostics.notes().len(), 1);
     }
 
     /// Half the bytes the source holds, not the image it declares. A mapped

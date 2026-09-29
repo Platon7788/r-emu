@@ -53,6 +53,17 @@
 //! x86 one — `ntdll` subtracts the 8-byte header from the size and walks
 //! the underflow). `rdex` refuses such a block by name, and the code stays
 //! in the catalogue so it is never reused for something else.
+//!
+//! # The one note that is not a leniency
+//!
+//! [`LoadNote::RelocationSitesCapped`] carries `PE0134`, a `PE0xxx` code:
+//! the relocation walk's own ceiling, which the loader does not have. It is
+//! a `LoadNote` because the walk returns its findings as a list of these
+//! (task R26.1: the public walk used to drop the cut), and it keeps the code
+//! a lenient `PeImage` load has recorded for the same cut since task
+//! FUZZ-F1, so the cut has one code wherever it is read. It is not in
+//! [`LoadNote::CODES`] and not in `PeImage::load_notes`, and its
+//! [`Refusal`](crate::diagnostics::Refusal) is `Degraded`, not a `Note`.
 
 use core::fmt;
 
@@ -243,6 +254,35 @@ pub enum LoadNote {
         /// How many names were counted.
         count: u32,
     },
+    /// `PE0134`: **not a loader leniency**, and the one variant whose code
+    /// is outside the `PE1xxx` catalogue. It is the relocation walk's own
+    /// ceiling (task FUZZ-F1), named in the notes the walk returns (task
+    /// R26.1). A lenient [`PeImage`](crate::pe_image::PeImage) stops the
+    /// base-relocation walk after `limit` listed entries: half the bytes the
+    /// file holds, or half the bytes a memory held for an image read back
+    /// out of one, so that sections mapping one `.reloc` more than once do
+    /// not list it once per section. The blocks the walk returned list
+    /// `kept` entries; the block it stopped in lost its last `omitted`
+    /// entries, and no block after it was decoded. The Windows loader has no
+    /// such ceiling, so the answer is missing what the file declared: a
+    /// [`Refusal`] built from this note is [`Severity::Degraded`] with code
+    /// [`RELOCATION_SITES_CAPPED`], the entry a lenient load has recorded
+    /// since FUZZ-F1. It is in neither [`CODES`](LoadNote::CODES) nor
+    /// [`PeImage::load_notes`](crate::pe_image::PeImage::load_notes), which
+    /// list the loader's leniencies.
+    ///
+    /// [`Refusal`]: crate::diagnostics::Refusal
+    /// [`Severity::Degraded`]: crate::diagnostics::Severity::Degraded
+    /// [`RELOCATION_SITES_CAPPED`]: crate::diagnostics::RELOCATION_SITES_CAPPED
+    RelocationSitesCapped {
+        /// The ceiling, in entries.
+        limit: u32,
+        /// The entries the returned blocks list, at most `limit` (one fewer
+        /// when the ceiling fell between a `HIGHADJ` and its addend).
+        kept: u32,
+        /// Entries of the block the walk stopped in that were not decoded.
+        omitted: u64,
+    },
 }
 
 impl LoadNote {
@@ -265,11 +305,14 @@ impl LoadNote {
             LoadNote::ExportNamesInZeroFill { .. } => "PE1014",
             LoadNote::RelocationEntriesInZeroFill { .. } => "PE1015",
             LoadNote::ExportNamesRepeated { .. } => "PE1016",
+            LoadNote::RelocationSitesCapped { .. } => crate::diagnostics::RELOCATION_SITES_CAPPED,
         }
     }
 
     /// Every code the catalogue has, in order — for a census that lists the
-    /// leniencies nobody's file exercises by name.
+    /// leniencies nobody's file exercises by name. The loader's leniencies
+    /// only: [`LoadNote::RelocationSitesCapped`]'s `PE0134` is not one, and
+    /// its line is in the `PE0xxx` registry.
     pub const CODES: &'static [&'static str] = &[
         "PE1001", "PE1002", "PE1003", "PE1004", "PE1005", "PE1006", "PE1007", "PE1008", "PE1009",
         "PE1010", "PE1011", "PE1012", "PE1013", "PE1014", "PE1015", "PE1016",
@@ -382,6 +425,15 @@ impl fmt::Display for LoadNote {
                 f,
                 "{count} export name(s) from name index {first_index} each repeat the name pointer and ordinal index of the name before them (both slots in the image's zero fill: pointer 0, ordinal index 0, or the same bytes again): each is the name read before them, for the same slot, and they were counted, not read again"
             ),
+            LoadNote::RelocationSitesCapped {
+                limit,
+                kept,
+                omitted,
+            } => write!(
+                f,
+                "the base relocation walk stopped at {limit} entries (two bytes of the file each, {:#x} bytes): {kept} were kept, {omitted} entries of the block it stopped in were not decoded, and no later block was",
+                u64::from(*limit).saturating_mul(2)
+            ),
         }
     }
 }
@@ -452,6 +504,23 @@ mod tests {
         for (index, code) in codes.iter().enumerate() {
             assert_eq!(*code, format!("PE{}", 1001 + index));
         }
+    }
+
+    /// The relocation walk's ceiling is a note with the registry's `PE0134`,
+    /// outside the leniency catalogue (task R26.1).
+    #[test]
+    fn the_relocation_ceiling_note_carries_the_registry_code_not_a_catalogue_one() {
+        let note = LoadNote::RelocationSitesCapped {
+            limit: 4,
+            kept: 4,
+            omitted: 6,
+        };
+        assert_eq!(note.code(), crate::diagnostics::RELOCATION_SITES_CAPPED);
+        assert!(!LoadNote::CODES.contains(&note.code()));
+        assert_eq!(
+            note.to_string(),
+            "PE0134: the base relocation walk stopped at 4 entries (two bytes of the file each, 0x8 bytes): 4 were kept, 6 entries of the block it stopped in were not decoded, and no later block was"
+        );
     }
 
     /// A consumer can build a note with fields no walk would produce; its

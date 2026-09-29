@@ -328,6 +328,14 @@ pub fn relocation_blocks(image: &PeImage) -> Result<(Vec<RelocationBlock>, Vec<L
 /// answered for a [`PeImage`] — which is not one since task FUZZ-F1, its
 /// bytes being a sparse image rather than one slice. The walk reads the
 /// directory through the image, a page of entries at a time.
+///
+/// Over a lenient image ([`DirectoryPolicy::Lenient`](crate::pe_image::DirectoryPolicy::Lenient),
+/// which every `from_mapped_memory*` image is) a directory listing more
+/// entries than the image's ceiling is not refused: the walk keeps the
+/// entries up to it, and its notes end with
+/// [`LoadNote::RelocationSitesCapped`] (`PE0134`), carrying the ceiling, the
+/// entries kept and the entries of the cut block left undecoded (task
+/// R26.1). [`relocation_blocks`] returns the same notes.
 pub fn relocation_blocks_typed(
     image: &PeImage,
 ) -> std::result::Result<(Vec<RelocationBlock>, Vec<LoadNote>), RelocationWalkError> {
@@ -351,54 +359,16 @@ pub fn relocation_blocks_of_typed(
     relocation_blocks_walk(&source)
 }
 
-/// What [`relocation_blocks_walk_in`] walked.
-#[derive(Debug)]
-pub(crate) enum RelocationWalk {
-    /// The directory, to its end.
-    Done {
-        /// The blocks.
-        blocks: Vec<RelocationBlock>,
-        /// The notes on them.
-        notes: Vec<LoadNote>,
-    },
-    /// A lenient load stopped at the file's entry ceiling. `blocks` lists
-    /// at most `limit` entries in all; `omitted` is how many entries of the
-    /// block it stopped in were not decoded, and no block after that one was.
-    Cut {
-        /// The blocks walked, the last one cut.
-        blocks: Vec<RelocationBlock>,
-        /// The notes on them.
-        notes: Vec<LoadNote>,
-        /// The ceiling, in entries.
-        limit: u32,
-        /// Entries of the cut block that were not decoded.
-        omitted: u64,
-    },
-}
-
-/// [`relocation_blocks_of_typed`]: the one walk. A lenient cut is the blocks
-/// it kept — the caller that wants the cut named uses
-/// [`relocation_blocks_walk_in`].
+/// [`relocation_blocks_of_typed`]: the one walk. A lenient source
+/// ([`DirectoryBytes::cut_sites`]) stops at its entry ceiling and keeps the
+/// blocks it listed; its last note is then the
+/// [`LoadNote::RelocationSitesCapped`] that says so (task R26.1: before it
+/// the public walks answered a cut as if the directory had ended).
 pub(crate) fn relocation_blocks_walk<D: DirectoryBytes + ?Sized>(
     source: &D,
 ) -> std::result::Result<(Vec<RelocationBlock>, Vec<LoadNote>), RelocationWalkError> {
-    match relocation_blocks_walk_in(source)? {
-        RelocationWalk::Done { blocks, notes } | RelocationWalk::Cut { blocks, notes, .. } => {
-            Ok((blocks, notes))
-        }
-    }
-}
-
-/// [`relocation_blocks_walk`], also saying when a lenient load stopped at
-/// the file's entry ceiling.
-pub(crate) fn relocation_blocks_walk_in<D: DirectoryBytes + ?Sized>(
-    source: &D,
-) -> std::result::Result<RelocationWalk, RelocationWalkError> {
     let Some((directory_rva, directory_size)) = source.directory() else {
-        return Ok(RelocationWalk::Done {
-            blocks: Vec::new(),
-            notes: Vec::new(),
-        });
+        return Ok((Vec::new(), Vec::new()));
     };
     let image_size = u32::try_from(source.image_len()).unwrap_or(u32::MAX);
     if directory_rva
@@ -551,6 +521,7 @@ pub(crate) fn relocation_blocks_walk_in<D: DirectoryBytes + ?Sized>(
                     ),
                 ));
             }
+            let kept = u32::try_from(decoded + entries.len()).unwrap_or(u32::MAX);
             if !entries.is_empty() {
                 blocks.push(RelocationBlock {
                     page_rva,
@@ -558,12 +529,14 @@ pub(crate) fn relocation_blocks_walk_in<D: DirectoryBytes + ?Sized>(
                     entries,
                 });
             }
-            return Ok(RelocationWalk::Cut {
-                blocks,
-                notes,
+            // The cut is the walk's last note (task R26.1): the answer is
+            // the blocks listed, and the note says where the walk stopped.
+            notes.push(LoadNote::RelocationSitesCapped {
                 limit,
+                kept,
                 omitted: unread as u64,
             });
+            return Ok((blocks, notes));
         }
         decoded += entries.len();
         blocks.push(RelocationBlock {
@@ -576,7 +549,7 @@ pub(crate) fn relocation_blocks_walk_in<D: DirectoryBytes + ?Sized>(
         offset += BLOCK_HEADER_SIZE + 2 * count;
         remaining -= size_of_block;
     }
-    Ok(RelocationWalk::Done { blocks, notes })
+    Ok((blocks, notes))
 }
 
 /// The `count` entries of a block at `entries_at`, and how many of them were
@@ -1283,7 +1256,7 @@ mod tests {
     #[test]
     fn entries_past_the_file_are_refused_without_being_stored() {
         let source = capped(&[0x3000; 10], 4, false);
-        let error = relocation_blocks_walk_in(&source).unwrap_err();
+        let error = relocation_blocks_walk(&source).unwrap_err();
         assert!(matches!(
             error.refusal,
             RelocationRefusal::SitesPastFile { limit: 4 }
@@ -1293,22 +1266,40 @@ mod tests {
     }
 
     /// A lenient load keeps the ceiling's entries and stops. The rest are
-    /// not stored.
+    /// not stored, and the walk's answer says so: its last note is the cut,
+    /// with the ceiling, the entries kept and the entries of the cut block
+    /// left undecoded — the public walks (`relocation_blocks_typed`,
+    /// `relocation_blocks`) return these notes as they are, so the cut
+    /// reaches their callers (task R26.1: before it, only a moved
+    /// `PeImage`'s diagnostics named it).
     #[test]
     fn a_lenient_walk_stops_at_the_ceiling_and_names_the_cut() {
         let source = capped(&[0x3000; 10], 4, true);
-        match relocation_blocks_walk_in(&source).unwrap() {
-            RelocationWalk::Cut {
-                blocks,
-                limit,
-                omitted,
-                ..
-            } => {
-                assert_eq!(limit, 4);
-                assert_eq!(listed(&blocks), 4);
-                assert_eq!(omitted, 6);
-            }
-            RelocationWalk::Done { .. } => panic!("the walk stored every entry"),
+        let (blocks, notes) = relocation_blocks_walk(&source).unwrap();
+        assert_eq!(listed(&blocks), 4);
+        let cut: Vec<&LoadNote> = notes
+            .iter()
+            .filter(|note| note.code() == crate::diagnostics::RELOCATION_SITES_CAPPED)
+            .collect();
+        assert_eq!(cut.len(), 1, "{notes:?}");
+        assert_eq!(
+            notes.last(),
+            Some(&LoadNote::RelocationSitesCapped {
+                limit: 4,
+                kept: 4,
+                omitted: 6,
+            })
+        );
+    }
+
+    /// A walk that reaches the directory's end carries no cut note, lenient
+    /// or not.
+    #[test]
+    fn a_walk_under_its_ceiling_names_no_cut() {
+        for cut in [false, true] {
+            let (blocks, notes) = relocation_blocks_walk(&capped(&[0x3000; 4], 4, cut)).unwrap();
+            assert_eq!(listed(&blocks), 4);
+            assert!(notes.is_empty(), "{notes:?}");
         }
     }
 
@@ -1317,18 +1308,39 @@ mod tests {
 
         /// Whatever the directory's bytes and the ceiling, a strict walk
         /// either lists every entry or refuses, and never lists more than
-        /// the ceiling.
+        /// the ceiling. A lenient walk over the same bytes never refuses
+        /// for the ceiling: it names a cut exactly where the strict walk
+        /// refuses, and the cut's numbers are what it listed and left.
         #[test]
         fn a_walk_never_lists_more_entries_than_its_ceiling(
             entries in proptest::collection::vec(proptest::prelude::any::<u16>(), 0..64),
             limit in 0usize..24,
         ) {
-            let source = capped(&entries, limit, false);
-            match relocation_blocks_walk_in(&source) {
-                Ok(RelocationWalk::Done { blocks, .. }) => {
+            let capped_note = |notes: &[LoadNote]| {
+                notes
+                    .iter()
+                    .filter(|note| matches!(note, LoadNote::RelocationSitesCapped { .. }))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            let strict = relocation_blocks_walk(&capped(&entries, limit, false));
+            let lenient = relocation_blocks_walk(&capped(&entries, limit, true));
+            let (lenient_blocks, lenient_notes) = lenient.map_err(|error| {
+                proptest::test_runner::TestCaseError::fail(format!(
+                    "a lenient walk refused: {}",
+                    error.reason
+                ))
+            })?;
+            proptest::prop_assert!(listed(&lenient_blocks) <= limit);
+            let cut = capped_note(&lenient_notes);
+            match strict {
+                Ok((blocks, notes)) => {
                     let n = listed(&blocks);
                     proptest::prop_assert!(n <= limit);
                     proptest::prop_assert_eq!(n, entries.len());
+                    proptest::prop_assert!(capped_note(&notes).is_empty());
+                    proptest::prop_assert!(cut.is_empty(), "{:?}", cut);
+                    proptest::prop_assert_eq!(&lenient_blocks, &blocks);
                 }
                 Err(error) => {
                     let past_file = matches!(
@@ -1336,11 +1348,32 @@ mod tests {
                         RelocationRefusal::SitesPastFile { .. }
                     );
                     proptest::prop_assert!(past_file);
-                    proptest::prop_assert!(entries.len() > limit);
+                    // More entries than the ceiling, or exactly as many with
+                    // a `HIGHADJ` last: the walk keeps room for its addend
+                    // even when the block has none (found by this property
+                    // in task R26.1; it held `> limit` before, and a run
+                    // that drew `[0, 0, 0, 0x4000]` under 4 went red).
+                    let highadj_last = entries
+                        .last()
+                        .is_some_and(|&entry| entry >> 12 == IMAGE_REL_BASED_HIGHADJ);
+                    proptest::prop_assert!(
+                        entries.len() > limit || (entries.len() == limit && highadj_last)
+                    );
                     proptest::prop_assert!(listed(&error.blocks) <= limit);
-                }
-                Ok(RelocationWalk::Cut { .. }) => {
-                    proptest::prop_assert!(false, "a strict walk does not cut");
+                    let kept = listed(&lenient_blocks);
+                    proptest::prop_assert_eq!(
+                        cut,
+                        vec![LoadNote::RelocationSitesCapped {
+                            limit: limit as u32,
+                            kept: kept as u32,
+                            omitted: (entries.len() - kept) as u64,
+                        }]
+                    );
+                    let cut_is_last = matches!(
+                        lenient_notes.last(),
+                        Some(LoadNote::RelocationSitesCapped { .. })
+                    );
+                    proptest::prop_assert!(cut_is_last, "{:?}", lenient_notes);
                 }
             }
         }

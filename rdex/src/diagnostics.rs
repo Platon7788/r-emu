@@ -19,7 +19,8 @@
 //! - [`Severity::Note`] — the result is complete; the reader took a
 //!   leniency the Windows loader takes, or found something worth naming
 //!   (the load config's Dynamic Value Relocation Table). Every
-//!   [`LoadNote`] of wave 5 task 8 is a `Note` here, code unchanged.
+//!   [`LoadNote`] of wave 5 task 8 is a `Note` here, code unchanged; the one
+//!   `LoadNote` that is no leniency, `PE0134` (task R26.1), is `Degraded`.
 //!
 //! # The code table — three ranges, never renumbered
 //!
@@ -125,7 +126,7 @@
 //! | `PE0131` | `clr-value-ceiling` | Refused | [`crate::clr_metadata::attributes::AttrError`] — one value blob is longer than `MAX_CLR_ATTR_BLOB_BYTES` (refused before it is read), nests boxed values past `MAX_CLR_ATTR_DEPTH`, or its constructor declares more than `MAX_CLR_SIG_PARAMS` parameters or a signature longer than `MAX_CLR_SIG_BYTES`; that value's only (task R9 slice T2; allocated at merge) |
 //! | `PE0132` | `clr-value-type-unresolved` | Refused | [`crate::clr_metadata::attributes::AttrError::Unresolved`] — an attribute argument's type is not `System.Type`, and the caller's [`crate::clr_metadata::attributes::AttributeTypes`] did not resolve it to an enum (a `TypeRef` into a file the caller did not supply, a serialized name no enum has): the value's width is unknown, so the value is not read; that value's only (task R9 slice T2; allocated at merge) |
 //! | `PE0133` | `clr-interop-entry-withheld` | Degraded | [`crate::clr_metadata::interop::InteropTables::diagnostics`] — an interop entry withheld from its lookup, the rest of the file read: a key two or more rows of `ImplMap`, `ClassLayout`, `FieldLayout` or `Constant` name (ECMA-335 allows one, and nothing says which row the runtime reads), or a `ClassSize` or `Offset` above `i32::MAX` (which the runtime and SRM refuse); one entry per table, with the count and the first, each named in `InteropTables::departures` (task R9 slice T2 fix round 1; allocated at merge) |
-//! | `PE0134` | `relocation-sites-capped` | Degraded | a lenient [`PeImage`](crate::pe_image::PeImage) load ([`DirectoryPolicy::Lenient`](crate::pe_image::DirectoryPolicy::Lenient)) stopped the base-relocation walk at half the file's bytes — half the bytes held, for an image read back out of memory: a `.reloc` mapped by more than one section would otherwise be listed once per section; the entries listed are applied, and the entry names the ceiling and how many of the cut block were left undecoded (task FUZZ-F1) |
+//! | `PE0134` | `relocation-sites-capped` | Degraded | a lenient [`PeImage`](crate::pe_image::PeImage) load ([`DirectoryPolicy::Lenient`](crate::pe_image::DirectoryPolicy::Lenient)) stopped the base-relocation walk at half the file's bytes — half the bytes held, for an image read back out of memory: a `.reloc` mapped by more than one section would otherwise be listed once per section; the entries listed are applied, and the entry names the ceiling and how many of the cut block were left undecoded (task FUZZ-F1); since task R26.1 it is built from [`LoadNote::RelocationSitesCapped`], which the public walks (`relocation_blocks`, `relocation_blocks_typed`) return in their notes, and the load records it once |
 //! | `PE0135` | `export-size-past-image` | Note | the export directory declares a `Size` that would run past the image; the loader reads the export tables by their own RVAs and uses the size only to tell a forwarder string from an address (measured, both widths: `GetProcAddress` answers every name and ordinal of such a file), so under [`DirectoryPolicy::Lenient`](crate::pe_image::DirectoryPolicy::Lenient) the slot is kept as the file spells it and the size named — the file reader then reads what the memory reader and the host read (task R25.4) |
 //!
 //! The table is in code order and the registry is asserted to be in the
@@ -300,7 +301,8 @@ impl fmt::Display for Refusal {
 }
 
 impl From<LoadNote> for Refusal {
-    /// A wave-5 leniency as a `Note`, code unchanged, the subject read off
+    /// A wave-5 leniency as a `Note` (the walk's ceiling, `PE0134`, as
+    /// `Degraded`), code unchanged, the subject read off
     /// the variant, the message the note's own sentence without its
     /// `PE1nnn: ` prefix (which `Display` puts back).
     fn from(note: LoadNote) -> Self {
@@ -312,7 +314,8 @@ impl From<LoadNote> for Refusal {
             | LoadNote::RelocationBlockSizeZeroEndsTheTable { .. }
             | LoadNote::RelocationsNotWalked { .. }
             | LoadNote::HighAdjRelocation { .. }
-            | LoadNote::RelocationEntriesInZeroFill { .. } => "relocations".to_string(),
+            | LoadNote::RelocationEntriesInZeroFill { .. }
+            | LoadNote::RelocationSitesCapped { .. } => "relocations".to_string(),
             LoadNote::SectionRawDataRoundedToSector { section, .. } => {
                 format!("section {section}")
             }
@@ -333,7 +336,13 @@ impl From<LoadNote> for Refusal {
             .and_then(|rest| rest.strip_prefix(": "))
             .unwrap_or(&text)
             .to_string();
-        Refusal::new(Severity::Note, subject, message, code)
+        // The walk's ceiling is no leniency: the answer lacks what the file
+        // declared (task R26.1). Every other variant is a `Note`.
+        let severity = match note {
+            LoadNote::RelocationSitesCapped { .. } => Severity::Degraded,
+            _ => Severity::Note,
+        };
+        Refusal::new(severity, subject, message, code)
     }
 }
 
@@ -708,7 +717,8 @@ pub const CLR_VALUE_TYPE_UNRESOLVED: &str = "PE0132";
 /// `PE0133`.
 pub const CLR_INTEROP_ENTRY_WITHHELD: &str = "PE0133";
 /// `PE0134`. The relocation walk's own ceiling (task FUZZ-F1): not a
-/// Windows-loader leniency, so it is not a [`LoadNote`](crate::pe_load_note::LoadNote).
+/// Windows-loader leniency; since task R26.1 the relocation walk returns it as
+/// [`LoadNote::RelocationSitesCapped`](crate::pe_load_note::LoadNote::RelocationSitesCapped), the one `LoadNote` outside the leniency catalogue.
 pub const RELOCATION_SITES_CAPPED: &str = "PE0134";
 /// `PE0135`. The export directory's size past the image, kept under a lenient
 /// load (task R25.4).
