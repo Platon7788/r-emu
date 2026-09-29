@@ -885,6 +885,30 @@ impl WriteableNode for DynamicStructorIdentifierNode {
 pub(crate) struct NamedIdentifierNode<'alloc> {
     pub(crate) template_params: TemplateParameters,
     pub(crate) name: &'alloc str,
+    // rdex (task DEMANGLE-SIG): where `name` came from, for `crate::ast`;
+    // `None` is the mangled name itself, which most are. One word, so a
+    // named identifier grows by eight bytes, not by the origin's own size
+    // (the arena is budgeted per byte of the name). The output code never
+    // reads it.
+    pub(crate) origin: Option<&'alloc NameOrigin<'alloc>>,
+}
+
+/// rdex (task DEMANGLE-SIG): where a [`NamedIdentifierNode`]'s text came
+/// from, when it is not the mangled name itself. `crate::ast` shows it;
+/// nothing that renders reads it.
+#[derive(Clone, Copy)]
+pub(crate) enum NameOrigin<'alloc> {
+    /// A fixed name the parser supplies for a special symbol.
+    Intrinsic,
+    /// `` `anonymous namespace' ``.
+    AnonymousNamespace { key: &'alloc str },
+    /// `` `<scope>'::`<index>' ``, rendered from `scope`.
+    LocalScope {
+        scope: NodeHandle<ISymbolNode>,
+        index: u64,
+    },
+    /// The remembered rendering of a template name, `from`.
+    Rendered { from: NodeHandle<IIdentifierNode> },
 }
 
 impl WriteableNode for NamedIdentifierNode<'_> {
@@ -1215,6 +1239,7 @@ impl QualifiedNameNode {
     ) -> Result<Self> {
         let id = cache.intern(NamedIdentifierNode {
             name,
+            origin: Some(&NameOrigin::Intrinsic),
             ..Default::default()
         })?;
         Self::synthesize_from_id(allocator, cache, id.into())

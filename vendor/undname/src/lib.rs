@@ -40,6 +40,7 @@
 )]
 
 mod alloc;
+pub mod ast;
 mod cache;
 mod demangler;
 mod extensions;
@@ -651,6 +652,46 @@ fn run(
     let d = Demangler::new(mangled_name, flags, &alloc, &meter);
     result.clear();
     let outcome = d.parse_into(result);
+    meter.record_arena(alloc.allocated_bytes());
+    (outcome, meter.usage())
+}
+
+/// rdex (task DEMANGLE-SIG): [`demangle_with_limits`], and then `visit` with
+/// the rendering and a view of the tree it was written from
+/// ([`ast::Parse`]). The rendering, handed back beside `visit`'s answer, is
+/// byte for byte what [`demangle_with_limits`] answers, under the same
+/// limits; `visit` runs only when it succeeded, and a walk it makes over the
+/// view is held to the same limits through [`ast::Parse::enter`]. The
+/// [`Usage`] counts the walk too.
+///
+/// ```rust
+/// use undname::{Flags, Limits, ast};
+/// let (answer, _) = undname::demangle_with_ast(
+///     "?f@@YAHH@Z",
+///     Flags::default(),
+///     &Limits::DEFAULT,
+///     |_text, parse| {
+///         let ast::SymbolKind::Function(f) = parse.root().kind() else {
+///             return None;
+///         };
+///         Some(f.signature().parameters().map_or(0, |p| p.len()))
+///     },
+/// );
+/// assert_eq!(answer, Ok(("int __cdecl f(int)".to_string(), Some(1))));
+/// ```
+pub fn demangle_with_ast<R>(
+    mangled_name: &str,
+    flags: Flags,
+    limits: &Limits,
+    visit: impl FnOnce(&str, &ast::Parse<'_, '_>) -> R,
+) -> (Result<(String, R)>, Usage) {
+    let len = mangled_name.len();
+    let alloc = Bump::default();
+    alloc.set_allocation_limit(Some(limits.memory_budget(len)));
+    let meter = Meter::new(*limits, len, false);
+    let d = Demangler::new(mangled_name, flags, &alloc, &meter);
+    let mut text = String::new();
+    let outcome = d.parse_into_then(&mut text, visit).map(|r| (text, r));
     meter.record_arena(alloc.allocated_bytes());
     (outcome, meter.usage())
 }

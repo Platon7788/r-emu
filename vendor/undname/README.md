@@ -164,6 +164,22 @@ differently, with its reason.
   refusal raised inside the writer is the refusal itself; the node cap is
   `NodeLimit`). `demangle` and `demangle_into` run
   under `Limits::DEFAULT`.
+- `demangle_with_ast` and the module `ast` (task DEMANGLE-SIG): the
+  rendering, byte for byte `demangle_with_limits`'s, and then a read-only,
+  borrowed view of the tree it was rendered from, for a caller that builds
+  its own structure (rdex's `demangle::msvc_structured`). The view is the
+  parser's tree: a named identifier says where its text came from
+  (`ast::NameOrigin`: the mangled name, a special symbol's fixed name, an
+  anonymous namespace with its key, a local scope with its symbol, or the
+  remembered rendering of a back-referenced template name with the name it
+  was rendered from), and the parse says what it read and dropped
+  (`ast::Dropped`: an `auto` template argument's type). A walk over the view
+  is charged to the call's own work budget and output-stack limit
+  (`ast::Parse::enter`). The kinds it shows are public: `CallingConv`,
+  `PrimitiveKind`, `TagKind`, `IntrinsicFunctionKind`, `StorageClass`,
+  `PointerAffinity`, `FunctionRefQualifier` and `Qualifiers`, each
+  `#[non_exhaustive]`. The output code reads none of it: the rendering
+  under every flag is unchanged.
 
 ### Bounds
 
@@ -175,7 +191,7 @@ refused by name:
 | parse depth | 128 | `DepthLimit` | deepest 45 |
 | output-walk stack, measured from where the walk starts | 256 KiB | `OutputStackLimit` | at most 31,751 bytes in a release build |
 | bytes per rendering, checked before each write | 65,536 | `OutputLimit` | longest 15,248 |
-| arena bytes | 256 per byte of the name + 64 KiB | `MemoryLimit` | at most 161.5 per byte (p99.99 111.9); every name within 128 n + 704 |
+| arena bytes | 256 per byte of the name + 64 KiB | `MemoryLimit` | at most 168.7 per byte; every name within 128 n + 10,944 (161.5 and 128 n + 704 before task DEMANGLE-SIG, below) |
 | work steps | 128 per byte + 16,384 | `WorkLimit` | at most 48.8 per byte (p99.99 39.9); every name within 64 n |
 | AST nodes | 2 per byte + 2,048 | `NodeLimit` | at most 1,376 (0.88 per byte for n >= 16, p99.99 0.71); at most 1.0 per byte seen, also in probes of the `?$` retry path |
 
@@ -187,6 +203,13 @@ where 2.1.2 answered. The most seen is 1.0 per byte (review R3).
 How the defaults were set: each per-byte slope is twice the smallest slope
 that covers every corpus name with no base (arena 128, work 64, nodes 1),
 with one exception, the arena, whose fit needs a base of 704 at slope 128.
+Task DEMANGLE-SIG gave every named identifier one more word, where its text
+came from (`ast::NameOrigin`); over the corpus that moved the arena's most
+per byte from 161.5 to 168.7 and the fit's base from 704 to 10,944 bytes
+(bumpalo's chunks double, so a name that needs a few bytes more can take a
+chunk twice the size). The default, 256 per byte and 64 KiB, still covers
+every name, and no corpus name is refused (1,221,711 names through
+`demangle_into_measured`, 2026-09-29).
 The bases were not fitted: they are generous floors for short names (64 KiB,
 16,384 steps, upstream's 2,048 nodes), far above what any short name uses
 (the largest name under 16 bytes needs 1,408 arena bytes, 82 steps, 13
@@ -244,10 +267,14 @@ measured no slower, and the crate is `#![forbid(unsafe_code)]`.
   name checked against dbghelp.
 - `tests/mutation_survivors.rs`: a test for each mutant that survived on a
   path real names reach and is observable (`mutants.recorded`).
-- `tests/compiler_witness.rs`: 21 declarations compiled by cl.exe
+- `tests/compiler_witness.rs`: 31 declarations compiled by cl.exe
   (`tests/witness/declarations.cpp`, regenerated off-line by `cargo xtask
   demangle-witness` into `tests/witness/cl.tsv`); the crate must render each
-  as it was declared. Meaning is judged here, not against dbghelp.
+  as it was declared. Meaning is judged here, not against dbghelp. The last
+  ten (task DEMANGLE-SIG) are function signatures and an adjustor thunk,
+  whose structure rdex's `tests/demangle_structure.rs` also holds.
+- `tests/ast_view.rs` (task DEMANGLE-SIG): the view of a parse, its name
+  origins, what it drops, and a walk held to the call's budget.
 - `tests/dbghelp_style.rs`: every rule of the default style, with dbghelp's
   text. `src/tests.rs`, `tests/llvm.rs`, `tests/llvm_flags.rs`,
   `tests/dbghelp_fixes.rs`, `tests/unreached_paths.rs`, `tests/budgets.rs`,

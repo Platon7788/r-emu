@@ -30,7 +30,7 @@ use crate::{
         FunctionSignatureNode, FunctionSymbolNode, IIdentifierNode, INode, ISignatureNode,
         ISymbolNode, ITypeNode, IdentifierNode, IntegerLiteralNode,
         IntrinsicFunctionIdentifierNode, IntrinsicFunctionKind, LiteralOperatorIdentifierNode,
-        LocalStaticGuardIdentifierNode, LocalStaticGuardVariableNode, Md5SymbolNode,
+        LocalStaticGuardIdentifierNode, LocalStaticGuardVariableNode, Md5SymbolNode, NameOrigin,
         NamedIdentifierNode, NodeArrayNode, PointerAffinity, PointerTypeNode, PrimitiveKind,
         PrimitiveTypeNode, QualifiedNameNode, Qualifiers, RttiBaseClassDescriptorNode,
         SpecialIntrinsicKind, SpecialTableSymbolNode, StorageClass, StructorIdentifierNode,
@@ -229,6 +229,9 @@ pub(crate) struct Demangler<'alloc, 'string: 'alloc> {
     backrefs: BackrefContext,
     flags: OutputFlags,
     meter: &'alloc Meter,
+    // rdex (task DEMANGLE-SIG): what the parser read and did not keep in
+    // the tree, for `crate::ast::Parse::dropped`.
+    dropped: Option<crate::ast::Dropped>,
 }
 
 impl<'alloc, 'string: 'alloc> Demangler<'alloc, 'string> {
@@ -245,10 +248,23 @@ impl<'alloc, 'string: 'alloc> Demangler<'alloc, 'string> {
             backrefs: BackrefContext::default(),
             flags,
             meter,
+            dropped: None,
         }
     }
 
-    pub(crate) fn parse_into(mut self, result: &mut String) -> Result<()> {
+    pub(crate) fn parse_into(self, result: &mut String) -> Result<()> {
+        self.parse_into_then(result, |_, _| ())
+    }
+
+    /// rdex (task DEMANGLE-SIG): [`Self::parse_into`], and then, once the
+    /// rendering is in `result`, `then` with the rendering and a view of the
+    /// tree it was written from ([`crate::ast`]). The rendering is the same
+    /// whatever `then` does; `then` runs only when it succeeded.
+    pub(crate) fn parse_into_then<R>(
+        mut self,
+        result: &mut String,
+        then: impl FnOnce(&str, &crate::ast::Parse<'_, 'alloc>) -> R,
+    ) -> Result<R> {
         // in case of error, we should give the allocated buffer back to the user
         macro_rules! safe_restore_buffer {
             ($($buffer:tt)+) => {
@@ -275,7 +291,16 @@ impl<'alloc, 'string: 'alloc> Demangler<'alloc, 'string> {
             match String::from_utf8(ob.into_bytes()) {
                 Ok(ok) => {
                     *result = ok;
-                    Ok(())
+                    // rdex (task DEMANGLE-SIG): a walk over the view is
+                    // measured from here, as the rendering was.
+                    self.meter.start_walk();
+                    let parse = crate::ast::Parse {
+                        cache: &self.cache,
+                        root: ast,
+                        meter: self.meter,
+                        dropped: self.dropped,
+                    };
+                    Ok(then(result, &parse))
                 }
                 Err(err) => {
                     safe_restore_buffer!(err.into_bytes());
@@ -294,11 +319,11 @@ impl<'alloc, 'string: 'alloc> Demangler<'alloc, 'string> {
     // bound is not retried.
     fn parse_top(&mut self) -> Result<NodeHandle<ISymbolNode>> {
         if self.mangled_name.starts_with("?$") {
-            let saved = (self.mangled_name, self.backrefs);
+            let saved = (self.mangled_name, self.backrefs, self.dropped);
             match self.demangle_bare_template_name() {
                 Ok(Some(symbol)) => return Ok(symbol),
                 Err(err) if err.is_limit() => return Err(err),
-                _ => (self.mangled_name, self.backrefs) = saved,
+                _ => (self.mangled_name, self.backrefs, self.dropped) = saved,
             }
         }
         self.do_parse()
@@ -997,6 +1022,9 @@ impl<'alloc, 'string: 'alloc> Demangler<'alloc, 'string> {
                 // The deduced type of the auto NTTP parameter isn't printed so
                 // we want to ignore the AST created from demangling the type.
                 let _ = self.demangle_type(QualifierMangleMode::Drop)?;
+                // rdex (task DEMANGLE-SIG): said, so a structure built from
+                // the tree does not lose it without a word.
+                self.dropped = Some(crate::ast::Dropped::AutoTemplateArgumentType);
             }
 
             #[allow(clippy::redundant_closure_for_method_calls)]
@@ -1193,7 +1221,11 @@ impl<'alloc, 'string: 'alloc> Demangler<'alloc, 'string> {
 
     // First 10 strings can be referenced by special BackReferences ?0, ?1, ..., ?9.
     // Memorize it.
-    fn memorize_string(&mut self, s: &'alloc str) -> Result<()> {
+    fn memorize_string(
+        &mut self,
+        s: &'alloc str,
+        origin: Option<NameOrigin<'alloc>>,
+    ) -> Result<()> {
         // rdex (A3): comparing `s` with every name kept so far is work.
         self.meter
             .work(s.len().saturating_mul(self.backrefs.names.len()))?;
@@ -1206,6 +1238,10 @@ impl<'alloc, 'string: 'alloc> Demangler<'alloc, 'string> {
         {
             let name = self.cache.intern(NamedIdentifierNode {
                 name: s,
+                origin: match origin {
+                    Some(origin) => Some(&*alloc::allocate(self.allocator, origin)?),
+                    None => None,
+                },
                 ..Default::default()
             })?;
             // Cannot fail: the list was not full above, and nothing between
@@ -1244,7 +1280,7 @@ impl<'alloc, 'string: 'alloc> Demangler<'alloc, 'string> {
             .resolve(&self.cache)
             .output(&self.cache, &mut ob, self.flags)?;
         let name = self.finish_render(ob)?;
-        self.memorize_string(name)
+        self.memorize_string(name, Some(NameOrigin::Rendered { from: identifier }))
     }
 
     // Parses a type name in the form of A@B@C@@ which represents C::B::A.
@@ -1699,6 +1735,7 @@ impl<'alloc, 'string: 'alloc> Demangler<'alloc, 'string> {
 
         let ni = self.cache.intern(NamedIdentifierNode {
             name: intrinsic_name,
+            origin: Some(&NameOrigin::Intrinsic),
             ..Default::default()
         })?;
         let name = self.demangle_name_scope_chain(ni.into())?;
@@ -1765,6 +1802,7 @@ impl<'alloc, 'string: 'alloc> Demangler<'alloc, 'string> {
     ) -> Result<NodeHandle<VariableSymbol>> {
         let ni = self.cache.intern(NamedIdentifierNode {
             name: variable_name,
+            origin: Some(&NameOrigin::Intrinsic),
             ..Default::default()
         })?;
         let name = Some(self.demangle_name_scope_chain(ni.into())?.into());
@@ -1901,12 +1939,16 @@ impl<'alloc, 'string: 'alloc> Demangler<'alloc, 'string> {
             .mangled_name
             .try_consume_n_bytes(pos)
             .ok_or(Error::InvalidAnonymousNamespaceName)?;
-        self.memorize_string(namespace_key)?;
+        self.memorize_string(namespace_key, None)?;
         self.mangled_name
             .try_consume_char('@')
             .ok_or(Error::InvalidAnonymousNamespaceName)?;
         self.cache.intern(NamedIdentifierNode {
             name: "`anonymous namespace'",
+            origin: Some(alloc::allocate(
+                self.allocator,
+                NameOrigin::AnonymousNamespace { key: namespace_key },
+            )?),
             ..Default::default()
         })
     }
@@ -1936,6 +1978,13 @@ impl<'alloc, 'string: 'alloc> Demangler<'alloc, 'string> {
         write!(ob, "'::`{number}'")?;
 
         identifier.name = self.finish_render(ob)?;
+        identifier.origin = Some(alloc::allocate(
+            self.allocator,
+            NameOrigin::LocalScope {
+                scope,
+                index: number,
+            },
+        )?);
         self.cache.intern(identifier)
     }
 
@@ -2087,7 +2136,7 @@ impl<'alloc, 'string: 'alloc> Demangler<'alloc, 'string> {
                 .try_consume_char('@')
                 .ok_or(Error::InvalidSimpleString)?;
             if memorize {
-                self.memorize_string(string)?;
+                self.memorize_string(string, None)?;
             }
             Ok(string)
         }

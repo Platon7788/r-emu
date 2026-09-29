@@ -52,16 +52,18 @@ pub(crate) use derived::{
     ArrayTypeNode, ConversionOperatorIdentifierNode, CustomTypeNode, DynamicStructorIdentifierNode,
     EncodedStringLiteralNode, FunctionSignatureNode, FunctionSymbolNode, IntegerLiteralNode,
     IntrinsicFunctionIdentifierNode, LiteralOperatorIdentifierNode, LocalStaticGuardIdentifierNode,
-    LocalStaticGuardVariableNode, Md5SymbolNode, NamedIdentifierNode, NodeArrayNode,
+    LocalStaticGuardVariableNode, Md5SymbolNode, NameOrigin, NamedIdentifierNode, NodeArrayNode,
     PointerTypeNode, PrimitiveTypeNode, QualifiedNameNode, RttiBaseClassDescriptorNode,
     SpecialTableSymbolNode, StructorIdentifierNode, TagTypeNode, TemplateParameterReferenceNode,
     TemplateParameters, ThunkSignatureNode, VariableSymbolName, VariableSymbolNode,
     VcallThunkIdentifierNode,
 };
-pub(crate) use enums::{
-    CallingConv, CharKind, FuncClass, FunctionRefQualifier, IntrinsicFunctionKind, PointerAffinity,
-    PrimitiveKind, Qualifiers, SpecialIntrinsicKind, StorageClass, TagKind,
+// rdex (task DEMANGLE-SIG): the kinds `crate::ast` shows are public.
+pub use enums::{
+    CallingConv, FunctionRefQualifier, IntrinsicFunctionKind, PointerAffinity, PrimitiveKind,
+    Qualifiers, StorageClass, TagKind,
 };
+pub(crate) use enums::{CharKind, FuncClass, SpecialIntrinsicKind};
 pub(crate) use intermediate::{
     Downcast, IIdentifierNode, INode, ISignatureNode, ISymbolNode, ITypeNode, IdentifierNode,
     IntermediateNode, Node, SignatureNode, SymbolNode, TypeNode,
