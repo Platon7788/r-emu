@@ -83,6 +83,8 @@ pub(crate) struct CodeFacts {
     /// `Some((vouched, absolute))` when the relocations vouched for fewer
     /// than half and the scan was made again without them.
     pub relocations_disowned: Option<(u64, u64)>,
+    /// Named addresses not yet settled into `referenced`.
+    named: Vec<u64>,
 }
 
 /// How many stores the scan keeps once it has decoded `decoded` bytes:
@@ -127,7 +129,10 @@ struct State {
     sp: Option<i64>,
     /// The frame pointer relative to the stack pointer on entry, once set.
     frame: Option<i64>,
-    spills: Vec<Spill>,
+    /// The first `spilled` are live; an array, so a function start allocates
+    /// nothing.
+    spills: [Spill; SPILLS],
+    spilled: usize,
     /// The function's start, when known.
     function: Option<u64>,
 }
@@ -144,7 +149,8 @@ impl State {
             this: [None; 16],
             sp: None,
             frame: None,
-            spills: Vec::new(),
+            spills: [Spill { slot: 0, offset: 0 }; SPILLS],
+            spilled: 0,
             function: None,
         }
     }
@@ -156,7 +162,7 @@ impl State {
         state.this[1] = Some(0);
         state.sp = Some(0);
         if !is_64 {
-            state.spills.push(Spill { slot: 4, offset: 0 });
+            state.set_spill(4, Some(0));
         }
         state.function = Some(at);
         state
@@ -200,7 +206,7 @@ impl State {
     }
 
     fn spill_at(&self, slot: i64) -> Option<i64> {
-        self.spills
+        self.spills[..self.spilled]
             .iter()
             .rev()
             .find(|s| s.slot == slot)
@@ -208,11 +214,19 @@ impl State {
     }
 
     fn set_spill(&mut self, slot: i64, offset: Option<i64>) {
-        self.spills.retain(|s| s.slot != slot);
+        let mut kept = 0;
+        for i in 0..self.spilled {
+            if self.spills[i].slot != slot {
+                self.spills[kept] = self.spills[i];
+                kept += 1;
+            }
+        }
+        self.spilled = kept;
         if let Some(offset) = offset
-            && self.spills.len() < SPILLS
+            && self.spilled < SPILLS
         {
-            self.spills.push(Spill { slot, offset });
+            self.spills[self.spilled] = Spill { slot, offset };
+            self.spilled += 1;
         }
     }
 }
@@ -245,12 +259,14 @@ impl Operands {
         let is_64 = module.is_64;
         let fixed = if instruction.is_ip_rel_memory_operand() {
             Some((instruction.ip_rel_memory_address(), true))
+        } else if instruction.memory_base() == Register::None
+            && instruction.memory_displ_size() >= 4
+        {
+            // An absolute memory operand: no base, a full displacement (an
+            // instruction with no memory operand has neither).
+            Some((instruction.memory_displacement64(), false))
         } else {
-            (0..instruction.op_count()).find_map(|i| {
-                (instruction.op_kind(i) == OpKind::Memory
-                    && instruction.memory_base() == Register::None)
-                    .then(|| (instruction.memory_displacement64(), false))
-            })
+            None
         };
         let immediate = (0..instruction.op_count()).find_map(|i| match instruction.op_kind(i) {
             OpKind::Immediate64 if is_64 => Some(instruction.immediate64()),
@@ -369,12 +385,14 @@ pub(crate) fn scan_code(
     checkpoint: &Checkpoint<'_>,
 ) -> Result<CodeFacts, cancel::Cancelled> {
     let sites = module.code_relocations.as_deref();
-    let facts = scan_with(module, sites, checkpoint)?;
+    let mut facts = scan_with(module, sites, checkpoint)?;
     if sites.is_some() && facts.relocated_operands.saturating_mul(2) < facts.absolute_operands {
         let mut again = scan_with(module, None, checkpoint)?;
         again.relocations_disowned = Some((facts.relocated_operands, facts.absolute_operands));
-        return Ok(again);
+        facts = again;
     }
+    settle(module, &mut facts);
+    facts.named = Vec::new();
     Ok(facts)
 }
 
@@ -509,11 +527,31 @@ fn scan_with(
 }
 
 /// Record the data addresses `instruction` names.
+/// How many named addresses the scan holds before it settles them: each is
+/// checked once per batch rather than once per instruction that names it
+/// (a global is named from hundreds of places).
+const NAMED_BATCH: usize = 1 << 16;
+
+/// Hold the data addresses `operands` names, settling a full batch.
 fn references(module: &Module<'_>, operands: Operands, width: u64, facts: &mut CodeFacts) {
     for address in [operands.fixed, operands.immediate].into_iter().flatten() {
-        if address % width == 0
-            && module.contains_va(address)
-            && !facts.referenced.contains(&address)
+        if address % width == 0 && module.contains_va(address) {
+            facts.named.push(address);
+        }
+    }
+    if facts.named.len() >= NAMED_BATCH {
+        settle(module, facts);
+    }
+}
+
+/// Keep, of the addresses held, each one the word at which is a code
+/// address, once.
+fn settle(module: &Module<'_>, facts: &mut CodeFacts) {
+    let mut named = std::mem::take(&mut facts.named);
+    named.sort_unstable();
+    named.dedup();
+    for address in named.drain(..) {
+        if !facts.referenced.contains(&address)
             && module
                 .read_ptr(address)
                 .is_some_and(|word| module.is_code_va(word))
@@ -521,6 +559,7 @@ fn references(module: &Module<'_>, operands: Operands, width: u64, facts: &mut C
             facts.referenced.insert(address);
         }
     }
+    facts.named = named;
 }
 
 /// Apply `instruction` to `state`, recording a store of an image address.
