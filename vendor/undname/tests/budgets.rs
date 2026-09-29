@@ -271,3 +271,42 @@ fn the_node_limit_refuses_by_name_and_the_default_refuses_none() {
         assert!(usage.nodes > 0);
     }
 }
+
+/// Review round 2, minor 2: the same pins in the default style
+/// (`OutputStyle::Dbghelp`), whose output walk writes other blanks and so
+/// counts other steps: the work of a few names, and the output cap exact at
+/// the rendering's length.
+#[test]
+fn the_default_style_is_metered_too() {
+    let pinned: &[(&str, usize)] = &[
+        ("?x@@3HA", 18),
+        ("?f@@YAXPEAVA@@0@Z", 73),
+        ("??$f@V?$vector@HV?$allocator@H@std@@@std@@@@YAXXZ", 262),
+        ("?x@?1??f@@YAXXZ@4HA", 94),
+    ];
+    for &(name, want) in pinned {
+        let mut out = String::new();
+        let (result, usage) =
+            undname::demangle_into_measured(name, Flags::empty(), &Limits::DEFAULT, &mut out);
+        assert!(result.is_ok(), "{name}: {result:?}");
+        assert_eq!(usage.work, want, "{name}: steps");
+        assert_eq!(usage.output_bytes, out.len(), "{name}: output bytes");
+        let mut at_cap = Limits::DEFAULT;
+        at_cap.max_output = out.len();
+        let mut again = String::new();
+        assert_eq!(
+            undname::demangle_into_measured(name, Flags::empty(), &at_cap, &mut again).0,
+            Ok(()),
+            "{name}: at the cap"
+        );
+        let mut under = Limits::DEFAULT;
+        under.max_output = out.len() - 1;
+        assert!(
+            matches!(
+                undname::demangle_into_measured(name, Flags::empty(), &under, &mut again).0,
+                Err(Error::OutputLimit { .. })
+            ),
+            "{name}: one byte under the cap"
+        );
+    }
+}

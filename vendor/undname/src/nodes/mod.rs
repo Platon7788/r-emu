@@ -70,7 +70,9 @@ use std::mem;
 
 /// A blank before what comes next, if the text so far ends in a word or
 /// `>`; in [`OutputStyle::Dbghelp`](crate::OutputStyle::Dbghelp) also after
-/// `*` and `&` (dbghelp writes `int * x`, LLVM `int *x`).
+/// `*` and `&` (dbghelp writes `int * x`, LLVM `int *x`), and after `$` and
+/// `_`, which end an identifier (`` Holder$ `RTTI Type Descriptor' ``; LLVM
+/// writes no blank there).
 fn output_space_if_necessary(ob: &mut dyn Writer, flags: OutputFlags) -> Result<()> {
     if let Some(c) = ob.last_char()
         && (c.is_alphanumeric()

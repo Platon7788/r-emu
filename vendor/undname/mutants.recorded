@@ -359,10 +359,14 @@ reason: no caller: llvm-cov counts 0 executions of this function over the 1,220,
 # and the_style_is_a_bit_of_the_flags were written for the ten; re-run
 # (D:\wund\mutC2, mutC3): 8 caught.
 #
-#   caught: 133 of 135 viable (98.5%); surviving, argued below: 2
-
-survivor: vendor/undname/src/nodes/derived.rs:542:32: replace && with || in <impl WriteableTypeNode for PointerTypeNode>::output_pre
-reason: equivalent: the blank before a member pointer's class is written only when the text does not already end in one; in the Llvm style a function pointer's convention is followed by a blank already, and a data member pointer's pointee is followed by one in both styles, so `||` adds nothing either way
+#   caught: 133 of 135 viable (98.5%) at first.
+#
+# Review round 2, minor 1: derived.rs:542:32 (`&&` -> `||`) was recorded as
+# equivalent and is not: it moves the class of a member pointer to a function
+# pointer (`?funmemptr3@@3REQB@@P6AHXZEQ1@`) in the default style.
+# dbghelp_style.rs pins that name now and the mutant is caught (D:\wund\mutC4).
+#
+#   caught: 134 of 135 viable (99.3%); surviving, argued below: 1
 
 survivor: vendor/undname/src/nodes/enums.rs:121:60: replace > with >= in Qualifiers::output
 reason: equivalent: the trailing blank of a value's qualifiers is written when they wrote something; a value's qualifiers come from the cv letters A-D and `$$C`, so a non-empty set always writes `const` or `volatile` (`__restrict` under NO_MS_KEYWORDS aside, which only a pointer carries), and `>=` meets the same cases as `>`

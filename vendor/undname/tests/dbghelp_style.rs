@@ -349,3 +349,16 @@ fn the_style_is_a_bit_of_the_flags() {
         Flags::NO_THISTYPE
     );
 }
+
+/// Review round 2, minor 1: a member pointer whose pointee is a function
+/// pointer keeps the class against the `*` (`(__cdecl*B::*`), as dbghelp
+/// writes it. dbghelp also drops the member pointer's own `volatile` (`R`),
+/// which rdex keeps (the compiler-witnessed class, `compiler_witness.rs`),
+/// so the text pinned is rdex's: dbghelp's spelling, the mangling's meaning.
+#[test]
+fn a_member_pointer_to_a_function_pointer_keeps_its_class_against_the_star() {
+    check(&[(
+        r#"?funmemptr3@@3REQB@@P6AHXZEQ1@"#,
+        r#"int (__cdecl*B::* volatile funmemptr3)(void)"#,
+    )]);
+}
