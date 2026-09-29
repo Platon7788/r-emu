@@ -85,6 +85,11 @@ pub(crate) const GATE: &[Step] = &[
     // (its fixtures are built in the test), so it runs here whole: its other
     // legs are the default shape's, a few seconds, now pinned without rayon too.
     //
+    // Task DEMANGLE-SIG, fix round 1 (I2): and `tests/demangle_structure.rs`,
+    // whose serde round trip of the MSVC structure (`MsvcStructured`, the
+    // value VectRE caches) compiles only in this shape; its other legs are
+    // host-free (the gate sample, the recorded PDB truth, the witness).
+    //
     // Task DEPS, fix round 1: a second shape nothing else builds is `remu64`
     // alone. Its own `iced-x86` dependency asks only for `std`, `decoder`
     // and `instr_info`, but every other build in the gate turns iced's
@@ -125,6 +130,8 @@ pub(crate) const GATE: &[Step] = &[
                 "pe_anomalies_test",
                 "--test",
                 "function_map_test",
+                "--test",
+                "demangle_structure",
             ],
             &["clippy", "-p", "remu64", "--lib", "--", "-D", "warnings"],
         ],
@@ -256,9 +263,16 @@ mod tests {
                 .any(|w| w == ["--test", "function_map_test"]),
             "{then:?}"
         );
+        // Task DEMANGLE-SIG fix round 1 (I2): the MSVC structure's serde
+        // round trip runs in the publishable shape.
+        assert!(
+            then.windows(2)
+                .any(|w| w == ["--test", "demangle_structure"]),
+            "{then:?}"
+        );
         assert!(
             describe(step).contains(
-                " && cargo test -p rdex --no-default-features --features serde --test pe_anomalies_test --test function_map_test && "
+                " && cargo test -p rdex --no-default-features --features serde --test pe_anomalies_test --test function_map_test --test demangle_structure && "
             ),
             "{}",
             describe(step)
