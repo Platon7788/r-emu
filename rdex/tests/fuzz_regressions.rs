@@ -770,3 +770,68 @@ fn calibrate_the_image_cpu_slope() {
         fuzz_oracles::image::WORK.per_unit.as_nanos()
     );
 }
+
+/// The aliasing factor of real images, for task ALIAS-CAP (fix round 2, the
+/// controller's request): for every DLL under System32 and SysWOW64 that
+/// loads, the bytes of address space the loader fills from the file
+/// (`SparseImage::bytes_present`, which counts a raw range once per section
+/// that maps it) over the file's length; the maximum and the 99th
+/// percentile. A measurement only: nothing is capped by it. Run by hand:
+/// `cargo test -p rdex --test fuzz_regressions measure_the_aliasing_factor -- --ignored --nocapture`.
+#[test]
+#[ignore = "a measurement over the host's DLLs; run by hand"]
+fn measure_the_aliasing_factor() {
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+    let mut pending: Vec<std::path::PathBuf> = ["System32", "SysWOW64"]
+        .iter()
+        .map(|dir| Path::new(&root).join(dir))
+        .collect();
+    let mut factors: Vec<(f64, String)> = Vec::new();
+    let (mut read, mut refused) = (0usize, 0usize);
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            if !path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
+            {
+                continue;
+            }
+            let Ok(file) = std::fs::read(&path) else {
+                continue;
+            };
+            read += 1;
+            let Ok(image) = rdex::PeImage::load(&file) else {
+                refused += 1;
+                continue;
+            };
+            let factor = image.image().bytes_present() as f64 / file.len().max(1) as f64;
+            factors.push((factor, path.display().to_string()));
+        }
+    }
+    factors.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let n = factors.len();
+    assert!(n > 1000, "only {n} DLLs loaded");
+    let p99 = &factors[(n * 99 / 100).min(n - 1)];
+    let median = &factors[n / 2];
+    let max = &factors[n - 1];
+    eprintln!(
+        "aliasing factor over {n} DLLs ({read} read, {refused} refused): median {:.6}, p99 {:.6} ({}), max {:.6} ({}); {} above 1",
+        median.0,
+        p99.0,
+        p99.1,
+        max.0,
+        max.1,
+        factors.iter().filter(|(f, _)| *f > 1.0).count()
+    );
+    for (factor, path) in factors.iter().rev().take(8) {
+        eprintln!("  {factor:.6}  {path}");
+    }
+}
