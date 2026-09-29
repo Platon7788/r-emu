@@ -9,8 +9,8 @@
 //! read from its PDB and committed as text. The gate has no compiler and no
 //! PDB, so the pinned binaries themselves are committed (under 200 KiB in
 //! all, the brief's budget; held below) and replayed: every reader the
-//! metrics use — `recover_types`, the function map's exported names, the
-//! pointer tables' COM runs, the export table through `msvc_structured` —
+//! metrics use â `recover_types`, the function map's exported names, the
+//! pointer tables' COM runs, the export table through `msvc_structured` â
 //! runs on real compiler output in every gate run, and a change in what it
 //! recovers moves a figure. A regression goes red here; so does an
 //! improvement, which is re-recorded on purpose:
@@ -27,7 +27,7 @@
 #[allow(dead_code)]
 mod eval;
 
-use eval::{SiteTypes, Truth, answers, render, score};
+use eval::{SiteTypes, Truth, TypeMode, answers, render, score, score_resolve};
 use rdex::pe_image::PeImage;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -89,7 +89,11 @@ fn replay() -> String {
             "{config}: a reader refused the witness: {:?}",
             answers.notes
         );
-        out.push_str(&render(&config, &score(&truth, &answers, Some(&types))));
+        let mut scores = score(&truth, &answers, Some(&types));
+        // Task P4: the query itself, given the truth's own static types —
+        // the upper bound of the facade's measurement.
+        scores.extend(score_resolve(&truth, &answers, TypeMode::Truth(&types)));
+        out.push_str(&render(&config, &scores));
     }
     out
 }
@@ -180,4 +184,74 @@ fn every_truth_file_reads_and_names_its_sites() {
         read += 1;
     }
     assert_eq!(read, 16, "one truth file per configuration of the matrix");
+}
+
+/// Task P4's second input mode, VectRE's `site_types.csv`, read from a file
+/// and scored — tested on the fixture that stands in for VectRE's file until
+/// it writes one (`class_witness/site_types.vectre-fixture.csv`, whose
+/// header says what each line exercises). The figures are what the fixture's
+/// types allow on a `/GR` build: every site it leaves untyped counts,
+/// unanswered; the union (`area`) is answered exactly; the type narrower than the
+/// truth's (`perimeter`) loses a target and is not contained; the wrong type
+/// (`kind`, typed `Left`, whose own vfptr has no slot 1) gets no answer; the
+/// rest are exact.
+#[test]
+fn the_vectre_mode_reads_its_file_and_scores_what_it_types() {
+    let dir = witness_dir();
+    let fixture = SiteTypes::parse(
+        &std::fs::read_to_string(dir.join("site_types.vectre-fixture.csv")).expect("the fixture"),
+    )
+    .expect("the fixture parses");
+    let config = "witness-x64-gr-o2";
+    let bytes = std::fs::read(dir.join("bin").join(format!("{config}.bin"))).expect("bin");
+    let truth = Truth::parse(
+        &std::fs::read_to_string(dir.join("truth").join(format!("{config}.tsv"))).expect("truth"),
+    )
+    .expect("truth parses");
+    let image = PeImage::load(&bytes).expect("loads");
+    let answers = answers(&image);
+    let scores = score_resolve(&truth, &answers, TypeMode::Vectre(&fixture));
+    let get = |metric: &str| scores[&(metric.to_string(), "resolve+vectre-type".to_string())];
+    let sites = truth.sites.iter().filter(|s| s.call.is_some()).count();
+    let typed = truth
+        .sites
+        .iter()
+        .filter(|s| s.call.is_some() && !fixture.keys_of("witness", &s.id).is_empty())
+        .count();
+    assert_eq!(
+        (sites, typed),
+        (13, 9),
+        "the fixture types 9 of the 13 sites with a call"
+    );
+    let contained = get("vcall-contained");
+    assert_eq!(
+        (contained.truth, contained.claims, contained.matched),
+        (13, 8, 7),
+        "untyped sites count unanswered; kind is not answered; perimeter loses a target"
+    );
+    let exact = get("vcall-exact");
+    assert_eq!((exact.truth, exact.claims, exact.matched), (13, 8, 7));
+    // The one typed site with no answer is `kind`, typed `Left`.
+    let kind = truth.sites.iter().find(|s| s.id == "kind").expect("kind");
+    let left = answers.index.as_ref().expect("an index").resolve(
+        &rdex::virtual_calls::VirtualCallQuery::new(
+            rdex::virtual_calls::Receiver::Class(rdex::virtual_calls::ClassKey::RttiName(
+                ".?AULeft@cw@@".into(),
+            )),
+            rdex::virtual_calls::SlotRef::Primary {
+                index: kind.slot.expect("a slot"),
+            },
+        ),
+    );
+    assert!(left.targets().is_empty(), "{left:?}");
+    let closed = get("vcall-closed");
+    assert_eq!((closed.truth, closed.claims, closed.matched), (13, 9, 9));
+    // rdex's own static types: none exist, so nothing is answered, and the
+    // denominator is still every site.
+    let rdex = score_resolve(&truth, &answers, TypeMode::Rdex);
+    let c = rdex[&(
+        "vcall-contained".to_string(),
+        "resolve+rdex-type".to_string(),
+    )];
+    assert_eq!((c.truth, c.claims, c.matched), (13, 0, 0));
 }
