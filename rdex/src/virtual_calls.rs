@@ -258,7 +258,7 @@ fn class_key_bytes(name: &MsvcName) -> Vec<u8> {
     let mut key = Vec::with_capacity(64);
     key.extend_from_slice(b"RCLS");
     key.extend_from_slice(&CLASS_KEY_VERSION.to_le_bytes());
-    crate::demangle::msvc_signature::key_name_bytes(&mut key, name);
+    key.extend_from_slice(&name_production(name));
     let mut anon = Vec::new();
     anon_in_name(name, &mut anon);
     key.extend_from_slice(&u32::try_from(anon.len()).unwrap_or(u32::MAX).to_le_bytes());
@@ -267,6 +267,52 @@ fn class_key_bytes(name: &MsvcName) -> Vec<u8> {
         key.extend_from_slice(k.as_bytes());
     }
     key
+}
+
+/// DEMANGLE-SIG's `name` production for `name`, through its public
+/// encoder: the key of `name`'s constructor, `public: __thiscall
+/// name::name(void)`, is `"RSIG" version cc member 'C' name quals ref
+/// variadic return params` (the grammar on `MsvcFunction::key_bytes`), whose
+/// fixed head is 11 bytes and fixed tail 8 (`quals` `-` `0x00` `-` and a
+/// zero `u32` count), so the bytes between them are exactly the `name`
+/// production. One encoder serves both keys, and the demangler's file is
+/// not touched (its mutation record is held to that file's digest).
+fn name_production(name: &MsvcName) -> Vec<u8> {
+    use crate::demangle::msvc_signature::{
+        Access, CallingConvention, FunctionClass, FunctionType, Member, MemberKind, MsvcFunction,
+        Qualifiers,
+    };
+    const HEAD: usize = 4 + 4 + 1 + 1 + 1;
+    const TAIL: usize = 1 + 1 + 1 + 1 + 4;
+    let mut components = name.components.clone();
+    components.push(NameComponent::Constructor {
+        template_arguments: None,
+    });
+    let constructor = MsvcFunction {
+        name: MsvcName { components },
+        class: FunctionClass {
+            member: Some(Member {
+                access: Access::Public,
+                kind: MemberKind::Instance,
+            }),
+            extern_c: false,
+            far: false,
+            thunk: None,
+        },
+        signature: FunctionType {
+            calling_convention: CallingConvention::Thiscall,
+            return_type: None,
+            parameters: Vec::new(),
+            variadic: false,
+            noexcept: false,
+            this_qualifiers: Qualifiers::default(),
+            ref_qualifier: None,
+        },
+    };
+    let key = constructor.key_bytes();
+    debug_assert_eq!(&key[..4], b"RSIG");
+    debug_assert_eq!(key[HEAD - 1], b'C');
+    key[HEAD..key.len() - TAIL].to_vec()
 }
 
 /// The anonymous namespaces' keys in `name`, pre-order.
