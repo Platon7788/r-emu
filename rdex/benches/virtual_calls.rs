@@ -57,7 +57,13 @@ use remu64::memory::{MemoryTrait, OwnedMemory, Permission};
 /// Where the owner's UE2 module files are by default (the directory the
 /// class-eval record names).
 const UE2_DEFAULT: &str = "D:/Dll_DUMP/AdenLand/L2.bin_dump_09-09-2026_12_42_44";
-const UE2_PROCESS: &[&str] = &["Core.dll", "Engine.dll", "NWindow.DLL", "Window.dll", "L2.bin"];
+const UE2_PROCESS: &[&str] = &[
+    "Core.dll",
+    "Engine.dll",
+    "NWindow.DLL",
+    "Window.dll",
+    "L2.bin",
+];
 const ROUNDS: usize = 9;
 
 struct Input {

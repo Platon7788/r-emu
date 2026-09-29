@@ -119,9 +119,7 @@ fn real_submodules(module: &str) -> Result<BTreeSet<String>, String> {
                 .iter()
                 .position(|l| *l == format!("pub mod {relative};"))?;
             let attribute = lines.get(at.checked_sub(1)?)?;
-            let path = attribute
-                .strip_prefix("#[path = \"")?
-                .strip_suffix("\"]")?;
+            let path = attribute.strip_prefix("#[path = \"")?.strip_suffix("\"]")?;
             Some(root.join(path))
         });
     for candidate in declared.into_iter().chain([

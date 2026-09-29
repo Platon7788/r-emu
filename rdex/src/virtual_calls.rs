@@ -1128,23 +1128,21 @@ fn index_module(types: &TypeInfo, code: Option<&SlotCode<'_>>) -> ModuleIndex {
         });
     }
     // The inverted closure, as a compressed list: count, prefix-sum, fill.
-    let mut counts = vec![0u32; n + 1];
+    let mut counts = vec![0u32; n];
     for d in 0..n {
         for base in types
             .hierarchy
             .try_all_bases(ClassId(d as u32))
             .unwrap_or(&[])
         {
-            if let Some(c) = counts.get_mut(base.base.0 as usize)
-                && (base.base.0 as usize) < n
-            {
+            if let Some(c) = counts.get_mut(base.base.0 as usize) {
                 *c += 1;
             }
         }
     }
     let mut derived_start = Vec::with_capacity(n + 1);
     let mut total = 0u32;
-    for c in &counts[..n] {
+    for c in &counts {
         derived_start.push(total);
         total += c;
     }
@@ -1245,14 +1243,14 @@ fn decode_slot(
 ) -> (VirtualSlotKind, Option<u64>, Option<ProofStep>) {
     let function = (VirtualSlotKind::Function, Some(va), None);
     let mut bytes = [0u8; 32];
-    let mut len = bytes.len();
-    // A function near the end of a mapped range: read what there is.
-    while len > 0 && !code.memory.read(va, &mut bytes[..len]) {
-        len /= 2;
-    }
-    if len == 0 {
+    // A function near the end of a mapped range: read what there is, down
+    // to the shortest thunk (`sub ecx, 4; jmp rel32`, 8 bytes).
+    let Some(len) = [32usize, 16, 8]
+        .into_iter()
+        .find(|&len| code.memory.read(va, &mut bytes[..len]))
+    else {
         return function;
-    }
+    };
     let bitness = if is_64 { 64 } else { 32 };
     let this = if is_64 { Register::RCX } else { Register::ECX };
     let mut decoder = Decoder::with_ip(bitness, &bytes[..len], va, DecoderOptions::NONE);

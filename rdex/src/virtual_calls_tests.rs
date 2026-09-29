@@ -290,6 +290,37 @@ proptest! {
                 prop_assert_eq!(c.index, index);
                 prop_assert_eq!(c.module, 0);
                 prop_assert_eq!(c.proof.last().map(ProofStep::rule_id), Some("vtable.slot"));
+                // The tier, by the rule the facade states.
+                let unplaced = c.proof.iter().any(|p| p.rule_id() == "layout.unresolved");
+                let receiver_run = types.classes[r].vtables.iter()
+                    .map(|v| &types.vtables[v.0 as usize])
+                    .filter(|v| v.subobject_offset == i64::from(vfptr))
+                    .map(|v| v.slots.len())
+                    .max();
+                let proven = types.classes[c.class.0 as usize].hierarchy_status == HierarchyStatus::Complete
+                    && vt.kind == VTableKind::Complete
+                    && (matches!(vt.ended_by, VTableEnd::NextHeader { .. })
+                        || receiver_run.is_some_and(|len| (index as usize) < len));
+                let want = if unplaced {
+                    Tier::Candidate
+                } else if proven {
+                    Tier::Proven
+                } else {
+                    Tier::Inferred
+                };
+                prop_assert_eq!(&c.tier, &want, "{:?}", c);
+                // The proof opens with how the class was reached, and names an
+                // ambiguous vtable as such.
+                let first = c.proof.first().map(ProofStep::rule_id);
+                if c.class.0 as usize == r {
+                    prop_assert_eq!(first, Some("receiver.class"));
+                } else {
+                    prop_assert_eq!(first, Some("rtti.hierarchy"));
+                }
+                prop_assert_eq!(
+                    c.proof.iter().any(|p| p.rule_id() == "vtable.ambiguous"),
+                    !unplaced && vt.kind == VTableKind::Ambiguous
+                );
             }
             // The candidates are the oracle's, once each.
             let got: Vec<(ClassId, VTableId)> =
@@ -374,7 +405,7 @@ fn an_unknown_key_is_named() {
         [OpenReason::ReceiverUnreadable { .. }]
     ));
     let by_id = idx.resolve(&VirtualCallQuery::new(
-        Receiver::Class(ClassKey::Id(ClassId(99))),
+        Receiver::Class(ClassKey::Id(ClassId(types.classes.len() as u32))),
         SlotRef::Primary { index: 0 },
     ));
     assert!(matches!(
@@ -633,4 +664,404 @@ fn the_slot_decoder_tells_each_shape() {
         decode_slot(0x1000, true, &code),
         (VirtualSlotKind::Function, Some(0x1000), None)
     );
+}
+
+/// The anonymous namespaces anywhere in a class's name reach its key: in a
+/// template argument's class, behind a pointer, in a local class's
+/// enclosing function's parameters. Two translation units' namespaces are
+/// two classes wherever they sit.
+#[test]
+fn an_anonymous_namespace_anywhere_in_the_name_is_in_the_key() {
+    let key = |s: &str| {
+        PersistableClassKey::RttiName(s.to_string())
+            .key_bytes()
+            .unwrap_or_else(|e| panic!("{s}: {e}"))
+    };
+    for (a, b, where_) in [
+        (
+            ".?AV?$Box@VImpl@?A0x1@cw@@@cw@@",
+            ".?AV?$Box@VImpl@?A0x2@cw@@@cw@@",
+            "a template argument's class",
+        ),
+        (
+            ".?AV?$Box@PAVImpl@?A0x1@cw@@@cw@@",
+            ".?AV?$Box@PAVImpl@?A0x2@cw@@@cw@@",
+            "behind a pointer",
+        ),
+        (
+            ".?AVX@?1??f@@YAXVImpl@?A0x1@@@Z@",
+            ".?AVX@?1??f@@YAXVImpl@?A0x2@@@Z@",
+            "a local class's function's parameter",
+        ),
+        (
+            ".?AVX@?1??f@@YAPAVImpl@?A0x1@@XZ@",
+            ".?AVX@?1??f@@YAPAVImpl@?A0x2@@XZ@",
+            "a local class's function's return type",
+        ),
+        (
+            ".?AV?$Box@P6AXVImpl@?A0x1@@@Z@cw@@",
+            ".?AV?$Box@P6AXVImpl@?A0x2@@@Z@cw@@",
+            "a function pointer's parameter",
+        ),
+        (
+            ".?AV?$Box@$1?g@?A0x1@@3HA@cw@@",
+            ".?AV?$Box@$1?g@?A0x2@@3HA@cw@@",
+            "a template argument's symbol",
+        ),
+    ] {
+        assert_ne!(key(a), key(b), "{where_}: `{a}` and `{b}`");
+    }
+}
+
+/// Every refusal and every open reason says what it is, by name.
+#[test]
+fn every_refusal_and_open_reason_is_a_sentence() {
+    let refusals = [
+        (
+            PersistableClassKey::RttiName("_ZTSN2ns3FooE".into()).key_bytes(),
+            "is not an MSVC class name",
+        ),
+        (
+            PersistableClassKey::MangledClass("?f@@YAXXZ".into()).key_bytes(),
+            "names no class",
+        ),
+        (
+            PersistableClassKey::MangledClass("?x@@3HA".into()).key_bytes(),
+            "names no class",
+        ),
+    ];
+    for (refusal, says) in refusals {
+        let text = refusal.expect_err("refused").to_string();
+        assert!(text.contains(says), "{text}");
+    }
+    // A name the demangler gives no structure keeps the text it was given.
+    let broken = PersistableClassKey::RttiName(".?AV?$Box@".into())
+        .key_bytes()
+        .expect_err("refused");
+    match &broken {
+        ClassKeyRefusal::NoStructure { text, reason } => {
+            assert_eq!(text, ".?AV?$Box@");
+            assert!(!reason.is_empty());
+            assert!(
+                broken
+                    .to_string()
+                    .starts_with("`.?AV?$Box@` has no name structure: ")
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    let reasons = [
+        (
+            OpenReason::MissingModules {
+                names: vec!["a.dll".into(), "b.dll".into()],
+            },
+            "2 missing (a.dll, b.dll)",
+        ),
+        (
+            OpenReason::UnknownReceiver {
+                total: 9,
+                truncated: true,
+            },
+            "9 vtable(s) have the slot, and the list was cut",
+        ),
+        (
+            OpenReason::UnknownReceiver {
+                total: 9,
+                truncated: false,
+            },
+            "9 vtable(s) have the slot",
+        ),
+        (
+            OpenReason::ReceiverNotFound { key: "K".into() },
+            "receiver's key `K`",
+        ),
+        (
+            OpenReason::ReceiverUnreadable { reason: "R".into() },
+            "could not be read: R",
+        ),
+        (OpenReason::ClassIdAcrossModules, "more than one module"),
+        (OpenReason::NoRtti { modules: vec![1] }, "module(s) [1]"),
+        (
+            OpenReason::IncompleteHierarchy {
+                module: 2,
+                classes: 3,
+            },
+            "module 2 has 3 class(es)",
+        ),
+        (
+            OpenReason::UnplacedSubobject {
+                module: 0,
+                classes: vec![ClassId(1), ClassId(2)],
+            },
+            "in module 0, 2 class(es)",
+        ),
+    ];
+    for (reason, says) in reasons {
+        let text = reason.to_string();
+        assert!(text.contains(says), "{text}");
+    }
+    assert!(
+        !OpenReason::UnknownReceiver {
+            total: 1,
+            truncated: false
+        }
+        .to_string()
+        .contains("cut")
+    );
+}
+
+/// `SlotCode`'s `Debug` names how many import names it holds (its memory
+/// has no `Debug` of its own).
+#[test]
+fn slot_code_debug_counts_its_import_names() {
+    let memory = remu64::memory::OwnedMemory::new();
+    let code = SlotCode::of_memory(&memory, [(0x10, "a".to_string()), (0x18, "b".to_string())]);
+    assert_eq!(format!("{code:?}"), "SlotCode { imports: 2, .. }");
+}
+
+/// A class with no hierarchy descriptor opens every answer when it has a
+/// vtable (its bases are unstated, so it may derive from anything), and
+/// not when it has none (a thrown-only type, not polymorphic as far as the
+/// image says).
+#[test]
+fn a_class_without_a_hierarchy_opens_answers_only_when_it_has_vtables() {
+    let mut types = synthetic(12, 5);
+    for class in &mut types.classes {
+        class.hierarchy_status = HierarchyStatus::Complete;
+    }
+    let with = types
+        .classes
+        .iter()
+        .position(|c| !c.vtables.is_empty())
+        .expect("a class with a vtable");
+    let without = types.classes.iter().position(|c| c.vtables.is_empty());
+    let q = VirtualCallQuery::new(receiver(0), SlotRef::Primary { index: 0 });
+    let opened = |types: &TypeInfo| {
+        VirtualCallIndex::build(types)
+            .resolve(&q)
+            .completeness
+            .reasons()
+            .iter()
+            .any(|r| matches!(r, OpenReason::IncompleteHierarchy { .. }))
+    };
+    assert!(!opened(&types));
+    if let Some(without) = without {
+        let mut t = types.clone();
+        t.classes[without].hierarchy_status = HierarchyStatus::Unknown;
+        assert!(!opened(&t), "a class with no vtable and no descriptor");
+    }
+    let mut t = types.clone();
+    t.classes[with].hierarchy_status = HierarchyStatus::Unknown;
+    assert!(opened(&t), "a class with a vtable and no descriptor");
+}
+
+/// Code near the end of what the memory holds is read as far as it goes:
+/// a thunk in the last 16 bytes of a mapping is still told.
+#[test]
+fn a_thunk_at_the_end_of_a_mapping_is_decoded() {
+    let mut memory = remu64::memory::OwnedMemory::new();
+    memory
+        .map(0x1000, 0x1000, remu64::memory::Permission::ALL)
+        .expect("map");
+    // x64 `sub rcx, 8; jmp +0` at 16 bytes before the mapping's end.
+    memory
+        .write(0x1ff0, &[0x48, 0x83, 0xe9, 0x08, 0xe9, 0, 0, 0, 0])
+        .expect("write");
+    let code = SlotCode::of_memory(&memory, []);
+    let (kind, target, _) = decode_slot(0x1ff0, true, &code);
+    assert_eq!(kind, VirtualSlotKind::AdjustorThunk { this_delta: -8 });
+    assert_eq!(target, Some(0x1ff0 + 9));
+    // 8 bytes before the end: the shortest read still reaches a thunk that
+    // fits in them (x86 `sub ecx, 4; jmp +0`).
+    memory
+        .write(0x1ff8, &[0x83, 0xe9, 0x04, 0xe9, 0, 0, 0, 0])
+        .expect("write");
+    let code = SlotCode::of_memory(&memory, []);
+    assert_eq!(
+        decode_slot(0x1ff8, false, &code).0,
+        VirtualSlotKind::AdjustorThunk { this_delta: -4 }
+    );
+}
+
+/// The shapes next to each thunk that are not one: each is a function at
+/// the slot, never a guessed thunk or stub.
+#[test]
+fn near_thunks_are_functions() {
+    let cases: &[(bool, &[u8], &str)] = &[
+        (
+            true,
+            &[0x48, 0x83, 0xe9, 0x08, 0xff, 0x25, 0, 1, 0, 0],
+            "sub rcx, 8; jmp [rip+x]",
+        ),
+        (
+            true,
+            &[0x48, 0x8d, 0x41, 0xf8, 0xe9, 0, 0, 0, 0],
+            "lea rax, [rcx-8]; jmp",
+        ),
+        (
+            true,
+            &[0x48, 0x8d, 0x4a, 0xf8, 0xe9, 0, 0, 0, 0],
+            "lea rcx, [rdx-8]; jmp",
+        ),
+        (
+            true,
+            &[0x48, 0x8d, 0x4c, 0x11, 0xf8, 0xe9, 0, 0, 0, 0],
+            "lea rcx, [rcx+rdx-8]; jmp",
+        ),
+        (
+            true,
+            &[0x48, 0x63, 0x42, 0xfc, 0x48, 0x2b, 0xc8, 0xe9, 0, 0, 0, 0],
+            "movsxd rax, [rdx-4]; sub rcx, rax; jmp",
+        ),
+        (
+            true,
+            &[
+                0x48, 0x63, 0x44, 0x11, 0xfc, 0x48, 0x2b, 0xc8, 0xe9, 0, 0, 0, 0,
+            ],
+            "movsxd rax, [rcx+rdx-4]; sub rcx, rax; jmp",
+        ),
+        (
+            true,
+            &[0x48, 0x63, 0x41, 0xfc, 0x48, 0x2b, 0xca, 0xe9, 0, 0, 0, 0],
+            "movsxd rax, [rcx-4]; sub rcx, rdx; jmp",
+        ),
+        (
+            true,
+            &[0x48, 0x2b, 0xc8, 0xe9, 0, 0, 0, 0],
+            "sub rcx, rax; jmp",
+        ),
+        (
+            true,
+            &[0x48, 0x83, 0xea, 0x08, 0xe9, 0, 0, 0, 0],
+            "sub rdx, 8; jmp",
+        ),
+        (true, &[0xff, 0x21], "jmp [rcx]"),
+        (
+            true,
+            &[0x83, 0x6c, 0x24, 0x04, 0x04, 0xe9, 0, 0, 0, 0],
+            "x64: sub dword ptr [rsp+4], 4; jmp",
+        ),
+        (
+            false,
+            &[0x2b, 0x4a, 0xfc, 0xe9, 0, 0, 0, 0],
+            "sub ecx, [edx-4]; jmp",
+        ),
+        (
+            false,
+            &[0x2b, 0x4c, 0x10, 0xfc, 0xe9, 0, 0, 0, 0],
+            "sub ecx, [eax+edx-4]; jmp",
+        ),
+        (
+            false,
+            &[0x2b, 0x41, 0xfc, 0xe9, 0, 0, 0, 0],
+            "sub eax, [ecx-4]; jmp",
+        ),
+        (false, &[0x2b, 0xc8, 0xe9, 0, 0, 0, 0], "sub ecx, eax; jmp"),
+        (
+            false,
+            &[0x83, 0x6c, 0x24, 0x08, 0x04, 0xe9, 0, 0, 0, 0],
+            "sub dword ptr [esp+8], 4; jmp",
+        ),
+        (
+            false,
+            &[0x83, 0x6d, 0x04, 0x04, 0xe9, 0, 0, 0, 0],
+            "sub dword ptr [ebp+4], 4; jmp",
+        ),
+        (
+            false,
+            &[0x83, 0x6c, 0x04, 0x04, 0x04, 0xe9, 0, 0, 0, 0],
+            "sub dword ptr [esp+eax+4], 4; jmp",
+        ),
+        (
+            false,
+            &[0x66, 0x83, 0x6c, 0x24, 0x04, 0x04, 0xe9, 0, 0, 0, 0],
+            "sub word ptr [esp+4], 4; jmp",
+        ),
+        (
+            false,
+            &[0x29, 0x44, 0x24, 0x04, 0xe9, 0, 0, 0, 0],
+            "sub dword ptr [esp+4], eax; jmp",
+        ),
+        (
+            false,
+            &[0xff, 0x24, 0x85, 0, 0x30, 0, 0],
+            "jmp [eax*4+0x3000]",
+        ),
+    ];
+    for (is_64, bytes, what) in cases {
+        let mut memory = remu64::memory::OwnedMemory::new();
+        memory
+            .map(0x1000, 0x2000, remu64::memory::Permission::ALL)
+            .expect("map");
+        memory.write(0x1000, bytes).expect("write");
+        let code = SlotCode::of_memory(&memory, []);
+        assert_eq!(
+            decode_slot(0x1000, *is_64, &code),
+            (VirtualSlotKind::Function, Some(0x1000), None),
+            "{what}"
+        );
+    }
+}
+
+/// The batch door asks its probe as often as the work it did says: a
+/// stride of `PER_ITEM` weighed by each query's work (the classes, vtables
+/// and candidates it visited), asked before each query and never after the
+/// last. The simulation below is `Stride::tick_by`'s rule over the work
+/// `resolve_counted` reports; a work count that stops counting shows here
+/// as a different number of asks.
+#[test]
+fn the_batch_door_asks_as_its_work_weighs() {
+    let types = synthetic(160, 11);
+    let idx = VirtualCallIndex::build(&types);
+    let queries: Vec<VirtualCallQuery> = (0..400)
+        .map(|i| {
+            VirtualCallQuery::new(
+                match i % 3 {
+                    0 => Receiver::Unknown { limit: 64 },
+                    _ => receiver(i % 160),
+                },
+                SlotRef::Primary {
+                    index: (i % 3) as u32,
+                },
+            )
+        })
+        .collect();
+    let works: Vec<usize> = queries.iter().map(|q| idx.resolve_counted(q).1).collect();
+    assert!(works.iter().all(|&w| w >= 1));
+    // Every query's work is at least what it visibly did: its candidates
+    // (each counted once when pushed) and the entries it looked at.
+    for (q, &w) in queries.iter().zip(&works) {
+        assert!(w >= idx.resolve(q).candidates.len(), "{q:?}: work {w}");
+    }
+    let mut expected = 0usize;
+    let mut left = crate::cancel::PER_ITEM;
+    let mut previous = 1usize;
+    for &w in &works {
+        let units = u32::try_from(previous).unwrap_or(u32::MAX);
+        if left > units {
+            left -= units;
+        } else {
+            left = crate::cancel::PER_ITEM;
+            expected += 1;
+        }
+        previous = w.max(1);
+    }
+    let asked = Arc::new(AtomicUsize::new(0));
+    let seen = asked.clone();
+    let probe: crate::cancel::CancelProbe = Arc::new(move || {
+        seen.fetch_add(1, Ordering::SeqCst);
+        false
+    });
+    idx.resolve_all_with(&queries, &ReadOptions::new().with_cancel(probe))
+        .expect("never cancelled");
+    assert!(expected >= 3, "the workload asks {expected} times");
+    assert_eq!(asked.load(Ordering::SeqCst), expected);
+    // One query's work, by hand: an unknown receiver visits each vtable it
+    // returns once and pushes it once.
+    let one = VirtualCallQuery::new(
+        Receiver::Unknown { limit: 5 },
+        SlotRef::Primary { index: 0 },
+    );
+    let (answer, work) = idx.resolve_counted(&one);
+    assert_eq!(work, 2 * answer.candidates.len());
 }
