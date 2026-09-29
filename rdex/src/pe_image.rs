@@ -1470,26 +1470,14 @@ impl PeImage {
         options: LoadOptions,
         checkpoint: &Checkpoint<'_>,
     ) -> std::result::Result<(Self, Diagnostics), PeLoadError> {
-        let magic =
-            object::read::pe::optional_header_magic(file).map_err(|error| PeLoadError::NotPe {
-                reason: format!("this file is not a PE image: {error}"),
-            })?;
-        let image = match magic {
+        let image = match optional_magic(file)? {
             pe::IMAGE_NT_OPTIONAL_HDR32_MAGIC => {
                 Self::load_typed::<pe::ImageNtHeaders32, S>(file, options, checkpoint)?
             }
             pe::IMAGE_NT_OPTIONAL_HDR64_MAGIC => {
                 Self::load_typed::<pe::ImageNtHeaders64, S>(file, options, checkpoint)?
             }
-            other => {
-                return Err(PeLoadError::NotPe {
-                    reason: format!(
-                        "unsupported PE optional-header magic {other:#06x}: this loader maps PE32 ({:#06x}) and PE32+ ({:#06x}) images only, and {other:#06x} is neither — a ROM image or a corrupted header",
-                        pe::IMAGE_NT_OPTIONAL_HDR32_MAGIC,
-                        pe::IMAGE_NT_OPTIONAL_HDR64_MAGIC,
-                    ),
-                });
-            }
+            other => return Err(unsupported_magic(other)),
         };
         let diagnostics = image.diagnostics.clone();
         Ok((image, diagnostics))
@@ -1500,15 +1488,7 @@ impl PeImage {
         options: LoadOptions,
         checkpoint: &Checkpoint<'_>,
     ) -> std::result::Result<Self, PeLoadError> {
-        let not_pe = |reason: String| PeLoadError::NotPe { reason };
-        let dos = pe::ImageDosHeader::parse(file)
-            .map_err(|error| not_pe(format!("this file has no usable DOS header: {error}")))?;
-        let mut offset = u64::from(dos.nt_headers_offset());
-        let (nt, directories) = Nt::parse(file, &mut offset)
-            .map_err(|error| not_pe(format!("this file has no usable PE headers: {error}")))?;
-        let section_table = nt
-            .sections(file, offset)
-            .map_err(|error| not_pe(format!("this file has no usable section table: {error}")))?;
+        let (dos, nt, directories, section_table) = parse_headers::<Nt, S>(file)?;
 
         let optional = nt.optional_header();
         let file_header = nt.file_header();
@@ -1536,61 +1516,18 @@ impl PeImage {
         let section_alignment = optional.section_alignment();
         let file_alignment = optional.file_alignment();
 
-        if size_of_image == 0 || size_of_image > MAX_IMAGE_SIZE {
-            return Err(PeLoadError::ImageTooLarge {
-                size_of_image,
-                cap: MAX_IMAGE_SIZE,
-            });
-        }
-        // The image's end must be an address: every reader here computes
-        // `base + rva` with plain arithmetic, and an image that runs past the
-        // top of the address space is one no loader can map (the pe_image
-        // fuzz oracle of task FUZZ-F1 found `ImageBase` 0xffff_ffff_ffff_ff7f
-        // with a SizeOfImage of 0x5000 overflowing a region's end, then the
-        // RTTI scan's addresses, under the lenient load).
-        if base.checked_add(size_of_image).is_none() {
-            return Err(PeLoadError::HeaderGeometry {
-                reason: format!(
-                    "this image is mapped at {base:#x} with a SizeOfImage of {size_of_image:#x}, which runs past the end of the address space"
-                ),
-            });
-        }
-        if u64::from(size_of_headers) > size_of_image {
-            return Err(PeLoadError::HeaderGeometry {
-                reason: format!(
-                    "this image declares SizeOfHeaders = {size_of_headers:#x} inside a SizeOfImage of {size_of_image:#x}: the headers do not fit in the image they describe"
-                ),
-            });
-        }
-        if size_of_headers as usize > file_len {
-            return Err(PeLoadError::HeaderGeometry {
-                reason: format!(
-                    "this image declares SizeOfHeaders = {size_of_headers:#x} but the file is only {:#x} bytes: it is truncated",
-                    file_len
-                ),
-            });
-        }
-        // Every section gets its own mapping, and a mapping is page-granular.
-        // An image built with a sub-page SectionAlignment is mapped raw by
-        // Windows, with one protection for the whole thing, and pretending
-        // otherwise here would hand out rights no page really has.
-        let page = remu64::DEFAULT_PAGE_SIZE as u32;
-        if section_alignment < page || !section_alignment.is_power_of_two() {
-            return Err(PeLoadError::SectionAlignmentBelowPage {
-                alignment: section_alignment,
-            });
-        }
-        if file_alignment == 0
-            || !file_alignment.is_power_of_two()
-            || (file_alignment < 512 && file_alignment != section_alignment)
-            || file_alignment > section_alignment
-        {
-            return Err(PeLoadError::HeaderGeometry {
-                reason: format!(
-                    "this image declares FileAlignment = {file_alignment:#x} with SectionAlignment {section_alignment:#x}. A PE loader that scatters raw bytes by PointerToRawData needs a power-of-two FileAlignment that does not exceed SectionAlignment (and is at least 512 unless the image is raw-mapped with FileAlignment == SectionAlignment)"
-                ),
-            });
-        }
+        // Every refusal the headers alone decide, in one function the
+        // header-only probe calls too (task R25.1). The sections come back
+        // as the loader maps them.
+        let checked = check_header_geometry(
+            base,
+            size_of_image,
+            size_of_headers,
+            section_alignment,
+            file_alignment,
+            &section_table,
+            file_len,
+        )?;
 
         // The image's present bytes, `(rva, bytes)`: the headers, then each
         // section's raw data as it is copied. Everything else is zero fill
@@ -1599,10 +1536,11 @@ impl PeImage {
         //
         // What is copied is decided section by section below, as the file
         // ranges `copies` holds (`(file range, rva)`), and copied only once
-        // `check_no_overlap` has passed: a table whose sections overlap is
-        // refused before anything is copied for it (fix round 1, addendum
-        // 3: 4,096 sections at one RVA of a dump's pages were 4,096 copies of
-        // them, 68 MB, before the refusal). A section table may still map one
+        // every section has passed the checks above, the overlap check
+        // among them: a table whose sections overlap is refused before
+        // anything is copied for it (fix round 1, addendum 3: 4,096 sections
+        // at one RVA of a dump's pages were 4,096 copies of them, 68 MB,
+        // before the refusal). A section table may still map one
         // raw range of the file into any number of sections at their own
         // RVAs: the file up to the last byte a section copies is held once,
         // and each piece is a range of that copy — what the image holds
@@ -1613,65 +1551,18 @@ impl PeImage {
         let mut diagnostics = Diagnostics::new();
         let mut truncated: Vec<(u32, u32)> = Vec::new();
 
-        let mut sections = Vec::with_capacity(section_table.len());
-        for (index, header) in section_table.iter().enumerate() {
-            let name = String::from_utf8_lossy(&header.name)
-                .trim_end_matches('\0')
-                .to_string();
+        for (index, (header, section)) in section_table.iter().zip(&checked).enumerate() {
+            let name = &section.name;
             // The name a refusal carries: `section 3` for a nameless one.
             let named = if name.is_empty() {
                 format!("section {index}")
             } else {
                 name.clone()
             };
-            let label = section_label(&named);
-
-            let rva = header.virtual_address.get(LE);
-            let virtual_size = header.virtual_size.get(LE);
-            let raw_size = header.size_of_raw_data.get(LE);
+            let rva = section.rva;
+            let raw_size = section.raw_size;
             let raw_ptr = header.pointer_to_raw_data.get(LE);
-            let characteristics = header.characteristics.get(LE).0;
-
-            // A section with no VirtualSize occupies its raw data. That is what
-            // an object-file-style section table means by zero, and several
-            // linkers still emit it.
-            let declared = if virtual_size == 0 {
-                raw_size
-            } else {
-                virtual_size
-            };
-            let mapped_size = declared
-                .checked_next_multiple_of(section_alignment)
-                .ok_or_else(|| PeLoadError::SectionPastImage {
-                    name: named.clone(),
-                    rva,
-                    size: declared,
-                    size_of_image,
-                })?;
-            let end = u64::from(rva) + u64::from(mapped_size);
-            if end > size_of_image {
-                return Err(PeLoadError::SectionPastImage {
-                    name: named,
-                    rva,
-                    size: mapped_size,
-                    size_of_image,
-                });
-            }
-            if !rva.is_multiple_of(section_alignment) {
-                return Err(PeLoadError::HeaderGeometry {
-                    reason: format!(
-                        "{label} starts at RVA {rva:#x}, which is not a multiple of SectionAlignment {section_alignment:#x}. Sections that do not start on an alignment boundary cannot be given independent page rights"
-                    ),
-                });
-            }
-
-            if raw_size > 0 && raw_ptr != 0 && !raw_ptr.is_multiple_of(file_alignment) {
-                return Err(PeLoadError::HeaderGeometry {
-                    reason: format!(
-                        "{label} has PointerToRawData {raw_ptr:#x}, which is not a multiple of FileAlignment {file_alignment:#x}. Misaligned raw pointers are how a hostile table slides file bytes onto the wrong RVAs"
-                    ),
-                });
-            }
+            let mapped_size = section.mapped_size;
 
             // Copy what the file holds, clipped to the address space the
             // section owns. `SizeOfRawData` is rounded up to `FileAlignment`
@@ -1714,13 +1605,8 @@ impl PeImage {
             }
             if declared > 0 {
                 let start = raw_ptr as usize;
-                let stop = start.checked_add(declared).ok_or_else(|| {
-                    PeLoadError::HeaderGeometry {
-                reason: format!(
-                        "{label} declares raw data at file offset {raw_ptr:#x} for {declared:#x} bytes, which overflows a file offset"
-                    ),
-            }
-                })?;
+                // `check_header_geometry` refused a raw range that overflows.
+                let stop = start + declared;
                 if stop > file_len {
                     let held = file_len.saturating_sub(start);
                     let fault = PeLoadError::TruncatedFile {
@@ -1767,17 +1653,8 @@ impl PeImage {
             // `.bss` fill, and it is by construction rather than by a second
             // pass, so it cannot be forgotten for one section and done for
             // another.
-
-            sections.push(MappedSection {
-                name,
-                rva,
-                mapped_size,
-                virtual_size,
-                raw_size,
-                characteristics,
-                permission: characteristics_to_permission(characteristics),
-            });
         }
+        let sections = checked;
 
         if truncated.len() > MAX_TRUNCATED_ENTRIES {
             diagnostics.push(Refusal::degraded(
@@ -1789,7 +1666,6 @@ impl PeImage {
                 diagnostics::FILE_TRUNCATED,
             ));
         }
-        check_no_overlap(&sections, size_of_headers)?;
         let copied_end = copies.iter().map(|(range, _)| range.end).max().unwrap_or(0);
         let shared = file.share(copied_end, checkpoint);
         let mut pieces: Vec<(u32, Bytes)> = Vec::new();
@@ -3306,6 +3182,220 @@ pub(crate) fn check_not_managed(
         });
     }
     Ok(())
+}
+
+/// The optional-header magic of `file`, or `PE0007` naming why there is
+/// none — one sentence for [`PeImage::load`] and
+/// [`crate::PeInspect::from_bytes`].
+pub(crate) fn optional_magic<'data, R: object::ReadRef<'data>>(
+    file: R,
+) -> std::result::Result<u16, PeLoadError> {
+    object::read::pe::optional_header_magic(file).map_err(|error| PeLoadError::NotPe {
+        reason: format!("this file is not a PE image: {error}"),
+    })
+}
+
+/// The refusal for an optional-header magic that is neither PE32 nor PE32+
+/// — one sentence for [`PeImage::load`] and [`crate::PeInspect::from_bytes`].
+pub(crate) fn unsupported_magic(magic: u16) -> PeLoadError {
+    PeLoadError::NotPe {
+        reason: format!(
+            "unsupported PE optional-header magic {magic:#06x}: this loader maps PE32 ({:#06x}) and PE32+ ({:#06x}) images only, and {magic:#06x} is neither — a ROM image or a corrupted header",
+            pe::IMAGE_NT_OPTIONAL_HDR32_MAGIC,
+            pe::IMAGE_NT_OPTIONAL_HDR64_MAGIC,
+        ),
+    }
+}
+
+/// The DOS header, the NT headers, the data directories and the section
+/// table of `file`, each refused by the same sentence (`PE0007`) whichever
+/// of [`PeImage::load`] and [`crate::PeInspect::from_bytes`] asks.
+pub(crate) type ParsedHeaders<'data, Nt> = (
+    &'data pe::ImageDosHeader,
+    &'data Nt,
+    object::read::pe::DataDirectories<'data>,
+    object::read::pe::SectionTable<'data>,
+);
+
+/// See [`ParsedHeaders`].
+pub(crate) fn parse_headers<'data, Nt: ImageNtHeaders, R: object::ReadRef<'data>>(
+    file: R,
+) -> std::result::Result<ParsedHeaders<'data, Nt>, PeLoadError> {
+    let not_pe = |reason: String| PeLoadError::NotPe { reason };
+    let dos = pe::ImageDosHeader::parse(file)
+        .map_err(|error| not_pe(format!("this file has no usable DOS header: {error}")))?;
+    let mut offset = u64::from(dos.nt_headers_offset());
+    let (nt, directories) = Nt::parse(file, &mut offset)
+        .map_err(|error| not_pe(format!("this file has no usable PE headers: {error}")))?;
+    let section_table = nt
+        .sections(file, offset)
+        .map_err(|error| not_pe(format!("this file has no usable section table: {error}")))?;
+    Ok((dos, nt, directories, section_table))
+}
+
+/// Every refusal the loader makes from the headers alone, under every
+/// policy, in the order it makes them — the one check [`PeImage::load`] and
+/// [`crate::PeInspect::from_bytes`] share (task R25.1: before it the probe
+/// described an image whose end runs past 2^64, and the refusal came at
+/// load; VectRE kept a copy of this rule in its probe).
+///
+/// In order: `SizeOfImage` zero or over the cap (`PE0005`); the image's end
+/// at `base` past the address space, `SizeOfHeaders` past the image or past
+/// the file, a `FileAlignment` no loader scatters by (`PE0013`); a
+/// sub-page `SectionAlignment` (`PE0015`); then, section by section, an
+/// extent past `SizeOfImage` (`PE0003`), an RVA off `SectionAlignment`, a
+/// raw pointer off `FileAlignment`, a raw range that overflows a file
+/// offset (`PE0013`); then sections that overlap each other or the headers
+/// (`PE0004`). What it does **not** decide is what is not a fact of the
+/// headers: whether the file holds each section's raw bytes (`PE0008`,
+/// policy), the data directories (`PE0002`/`PE0012`, policy), relocations,
+/// and a .NET image (`PE0006`, which [`crate::PeInspect`] describes on
+/// purpose). `file_len` is the length of the bytes the headers were read
+/// from; only the `SizeOfHeaders` check reads it.
+///
+/// Answers the sections as the loader maps them.
+pub(crate) fn check_header_geometry(
+    base: u64,
+    size_of_image: u64,
+    size_of_headers: u32,
+    section_alignment: u32,
+    file_alignment: u32,
+    section_table: &object::read::pe::SectionTable<'_>,
+    file_len: usize,
+) -> std::result::Result<Vec<MappedSection>, PeLoadError> {
+    if size_of_image == 0 || size_of_image > MAX_IMAGE_SIZE {
+        return Err(PeLoadError::ImageTooLarge {
+            size_of_image,
+            cap: MAX_IMAGE_SIZE,
+        });
+    }
+    // The image's end must be an address: every reader here computes
+    // `base + rva` with plain arithmetic, and an image that runs past the
+    // top of the address space is one no loader can map (the pe_image
+    // fuzz oracle of task FUZZ-F1 found `ImageBase` 0xffff_ffff_ffff_ff7f
+    // with a SizeOfImage of 0x5000 overflowing a region's end, then the
+    // RTTI scan's addresses, under the lenient load).
+    if base.checked_add(size_of_image).is_none() {
+        return Err(PeLoadError::HeaderGeometry {
+            reason: format!(
+                "this image is mapped at {base:#x} with a SizeOfImage of {size_of_image:#x}, which runs past the end of the address space"
+            ),
+        });
+    }
+    if u64::from(size_of_headers) > size_of_image {
+        return Err(PeLoadError::HeaderGeometry {
+            reason: format!(
+                "this image declares SizeOfHeaders = {size_of_headers:#x} inside a SizeOfImage of {size_of_image:#x}: the headers do not fit in the image they describe"
+            ),
+        });
+    }
+    if size_of_headers as usize > file_len {
+        return Err(PeLoadError::HeaderGeometry {
+            reason: format!(
+                "this image declares SizeOfHeaders = {size_of_headers:#x} but the file is only {file_len:#x} bytes: it is truncated"
+            ),
+        });
+    }
+    // Every section gets its own mapping, and a mapping is page-granular.
+    // An image built with a sub-page SectionAlignment is mapped raw by
+    // Windows, with one protection for the whole thing, and pretending
+    // otherwise here would hand out rights no page really has.
+    let page = remu64::DEFAULT_PAGE_SIZE as u32;
+    if section_alignment < page || !section_alignment.is_power_of_two() {
+        return Err(PeLoadError::SectionAlignmentBelowPage {
+            alignment: section_alignment,
+        });
+    }
+    if file_alignment == 0
+        || !file_alignment.is_power_of_two()
+        || (file_alignment < 512 && file_alignment != section_alignment)
+        || file_alignment > section_alignment
+    {
+        return Err(PeLoadError::HeaderGeometry {
+            reason: format!(
+                "this image declares FileAlignment = {file_alignment:#x} with SectionAlignment {section_alignment:#x}. A PE loader that scatters raw bytes by PointerToRawData needs a power-of-two FileAlignment that does not exceed SectionAlignment (and is at least 512 unless the image is raw-mapped with FileAlignment == SectionAlignment)"
+            ),
+        });
+    }
+
+    let mut sections = Vec::with_capacity(section_table.len());
+    for (index, header) in section_table.iter().enumerate() {
+        let name = String::from_utf8_lossy(&header.name)
+            .trim_end_matches('\0')
+            .to_string();
+        // The name a refusal carries: `section 3` for a nameless one.
+        let named = if name.is_empty() {
+            format!("section {index}")
+        } else {
+            name.clone()
+        };
+        let label = section_label(&named);
+
+        let rva = header.virtual_address.get(LE);
+        let virtual_size = header.virtual_size.get(LE);
+        let raw_size = header.size_of_raw_data.get(LE);
+        let raw_ptr = header.pointer_to_raw_data.get(LE);
+        let characteristics = header.characteristics.get(LE).0;
+
+        // A section with no VirtualSize occupies its raw data. That is what
+        // an object-file-style section table means by zero, and several
+        // linkers still emit it.
+        let declared = if virtual_size == 0 {
+            raw_size
+        } else {
+            virtual_size
+        };
+        let mapped_size = declared
+            .checked_next_multiple_of(section_alignment)
+            .ok_or_else(|| PeLoadError::SectionPastImage {
+                name: named.clone(),
+                rva,
+                size: declared,
+                size_of_image,
+            })?;
+        let end = u64::from(rva) + u64::from(mapped_size);
+        if end > size_of_image {
+            return Err(PeLoadError::SectionPastImage {
+                name: named,
+                rva,
+                size: mapped_size,
+                size_of_image,
+            });
+        }
+        if !rva.is_multiple_of(section_alignment) {
+            return Err(PeLoadError::HeaderGeometry {
+                reason: format!(
+                    "{label} starts at RVA {rva:#x}, which is not a multiple of SectionAlignment {section_alignment:#x}. Sections that do not start on an alignment boundary cannot be given independent page rights"
+                ),
+            });
+        }
+        if raw_size > 0 && raw_ptr != 0 && !raw_ptr.is_multiple_of(file_alignment) {
+            return Err(PeLoadError::HeaderGeometry {
+                reason: format!(
+                    "{label} has PointerToRawData {raw_ptr:#x}, which is not a multiple of FileAlignment {file_alignment:#x}. Misaligned raw pointers are how a hostile table slides file bytes onto the wrong RVAs"
+                ),
+            });
+        }
+        let copied = raw_size.min(mapped_size) as usize;
+        if copied > 0 && (raw_ptr as usize).checked_add(copied).is_none() {
+            return Err(PeLoadError::HeaderGeometry {
+                reason: format!(
+                    "{label} declares raw data at file offset {raw_ptr:#x} for {copied:#x} bytes, which overflows a file offset"
+                ),
+            });
+        }
+        sections.push(MappedSection {
+            name,
+            rva,
+            mapped_size,
+            virtual_size,
+            raw_size,
+            characteristics,
+            permission: characteristics_to_permission(characteristics),
+        });
+    }
+    check_no_overlap(&sections, size_of_headers)?;
+    Ok(sections)
 }
 
 /// Refuse — or, under [`DirectoryPolicy::Lenient`], drop whole and name —

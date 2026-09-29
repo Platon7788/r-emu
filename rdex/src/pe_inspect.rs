@@ -3,7 +3,7 @@
 //! Used by UI/open probes that need primary facts (machine, base, entry,
 //! sections, timestamp, subsystem) before a full [`crate::PeImage`] map.
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::Result;
 use object::LittleEndian as LE;
 use object::pe;
 use object::read::pe::{ImageNtHeaders, ImageOptionalHeader};
@@ -12,7 +12,7 @@ use crate::pe_anomalies::Anomaly;
 use crate::pe_clr::ClrHeader;
 use crate::pe_dvrt::DynamicRelocationTable;
 use crate::pe_identity::DigestAlgorithm;
-use crate::pe_image::PeImage;
+use crate::pe_image::{PeImage, PeLoadError};
 use crate::pe_rich::RichHeader;
 use crate::pe_security::SecurityFeatures;
 
@@ -45,27 +45,96 @@ pub struct PeInspect {
 
 impl PeInspect {
     /// Parse PE headers without mapping the image into a flat buffer.
+    ///
+    /// Refuses what is not a PE this crate can describe — no usable DOS or
+    /// PE headers or section table, a magic that is neither PE32 nor PE32+
+    /// (`PE0007`), a machine or width the loader cannot run
+    /// (`PE0010`/`PE0011`) — with the [`PeLoadError`] and the sentence
+    /// [`PeImage::load`] refuses the same file with, under the `anyhow`
+    /// (`downcast_ref`), since task R25.1.
+    ///
+    /// It **describes** an image whose header geometry the loader refuses
+    /// (an end past the address space, sections that overlap, …), as it
+    /// describes a .NET image: what is odd about such a file is what
+    /// [`anomalies`](Self::anomalies) and the provenance readers here exist
+    /// to say. Whether the loader will refuse it, and why, is
+    /// [`load_refusal`](Self::load_refusal).
     pub fn from_bytes(file: &[u8]) -> Result<Self> {
-        let magic = object::read::pe::optional_header_magic(file)
-            .map_err(|error| anyhow!("this file is not a PE image: {error}"))?;
-        match magic {
+        Self::from_bytes_typed(file).map_err(anyhow::Error::from)
+    }
+
+    fn from_bytes_typed(file: &[u8]) -> std::result::Result<Self, PeLoadError> {
+        match crate::pe_image::optional_magic(file)? {
             pe::IMAGE_NT_OPTIONAL_HDR32_MAGIC => Self::typed::<pe::ImageNtHeaders32>(file),
             pe::IMAGE_NT_OPTIONAL_HDR64_MAGIC => Self::typed::<pe::ImageNtHeaders64>(file),
-            other => bail!(
-                "unsupported PE optional-header magic {other:#06x}: only PE32/PE32+ are supported"
-            ),
+            other => Err(crate::pe_image::unsupported_magic(other)),
         }
     }
 
-    fn typed<Nt: ImageNtHeaders>(file: &[u8]) -> Result<Self> {
-        let dos = pe::ImageDosHeader::parse(file)
-            .map_err(|error| anyhow!("this file has no usable DOS header: {error}"))?;
-        let mut offset = u64::from(dos.nt_headers_offset());
-        let (nt, _directories) = Nt::parse(file, &mut offset)
-            .map_err(|error| anyhow!("this file has no usable PE headers: {error}"))?;
-        let section_table = nt
-            .sections(file, offset)
-            .map_err(|error| anyhow!("this file has no usable section table: {error}"))?;
+    /// What [`PeImage::load`] refuses `file` for **from its headers alone**,
+    /// or `None` when the headers give it nothing to refuse — the loader's
+    /// own check, not a copy of it (task R25.1, VectRE request R25 item 1:
+    /// a probe that described an image whose `ImageBase + SizeOfImage` runs
+    /// past 2^64 let the refusal arrive only at load).
+    ///
+    /// The same [`PeLoadError`] value and the same sentence `load` gives:
+    /// `SizeOfImage` zero or over [`MAX_IMAGE_SIZE`](crate::limits::MAX_IMAGE_SIZE)
+    /// (`PE0005`); the image's end past the address space at the preferred
+    /// base, `SizeOfHeaders` past the image or past `file`, a `FileAlignment`
+    /// no loader scatters by (`PE0013`); a sub-page `SectionAlignment`
+    /// (`PE0015`); a section past the image (`PE0003`), off its alignment or
+    /// with a raw pointer off `FileAlignment` (`PE0013`); sections that
+    /// overlap each other or the headers (`PE0004`) — in the order `load`
+    /// checks them, so a file with two faults is refused for the same one.
+    /// `rdex/tests/pe_inspect_geometry_test.rs` holds the two to that over
+    /// the geometry fields at both widths.
+    ///
+    /// `None` does not promise the load succeeds: what is not a fact of the
+    /// headers is `load`'s alone — a file that ends inside a section's raw
+    /// data (`PE0008`), the data directories (`PE0002`, `PE0012`),
+    /// relocations (`PE0001`, `PE0009`) — and a .NET image (`PE0006`) is
+    /// [`clr_header`](Self::clr_header)'s to name.
+    ///
+    /// `file` is the bytes [`from_bytes`](Self::from_bytes) parsed, from the
+    /// file's first byte. A caller that hands a prefix hands at least the
+    /// first `SizeOfHeaders` bytes (or the whole file, when it is shorter):
+    /// fewer is answered as a file truncated inside its headers, which is
+    /// what the same bytes as a file would be. Bytes that are not a PE this
+    /// crate can describe answer the refusal `from_bytes` gives them.
+    pub fn load_refusal(&self, file: &[u8]) -> Option<PeLoadError> {
+        let refusal = match crate::pe_image::optional_magic(file) {
+            Ok(pe::IMAGE_NT_OPTIONAL_HDR32_MAGIC) => {
+                Self::header_refusal::<pe::ImageNtHeaders32>(file)
+            }
+            Ok(pe::IMAGE_NT_OPTIONAL_HDR64_MAGIC) => {
+                Self::header_refusal::<pe::ImageNtHeaders64>(file)
+            }
+            Ok(other) => Err(crate::pe_image::unsupported_magic(other)),
+            Err(error) => Err(error),
+        };
+        refusal.err()
+    }
+
+    fn header_refusal<Nt: ImageNtHeaders>(file: &[u8]) -> std::result::Result<(), PeLoadError> {
+        let (_dos, nt, _directories, section_table) =
+            crate::pe_image::parse_headers::<Nt, &[u8]>(file)?;
+        let optional = nt.optional_header();
+        crate::pe_image::check_machine(nt.file_header().machine.get(LE).0, nt.is_type_64())?;
+        crate::pe_image::check_header_geometry(
+            optional.image_base(),
+            u64::from(optional.size_of_image()),
+            optional.size_of_headers(),
+            optional.section_alignment(),
+            optional.file_alignment(),
+            &section_table,
+            file.len(),
+        )
+        .map(|_| ())
+    }
+
+    fn typed<Nt: ImageNtHeaders>(file: &[u8]) -> std::result::Result<Self, PeLoadError> {
+        let (_dos, nt, _directories, section_table) =
+            crate::pe_image::parse_headers::<Nt, &[u8]>(file)?;
 
         let optional = nt.optional_header();
         let file_header = nt.file_header();
@@ -77,7 +146,8 @@ impl PeInspect {
         // [`clr_header`](Self::clr_header) on this probe (wave 6 task 4,
         // item 8). Until then `from_bytes` called `check_not_managed` too,
         // which made a header-only probe refuse the one class of file a
-        // probe exists to name.
+        // probe exists to name. The header geometry is described for the
+        // same reason, and refused by name by `load_refusal` (task R25.1).
         let mut section_names = Vec::with_capacity(section_table.len());
         for header in section_table.iter() {
             let name = String::from_utf8_lossy(&header.name)
