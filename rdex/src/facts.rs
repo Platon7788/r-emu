@@ -125,8 +125,10 @@
 //!   [`ClassKind`], [`Qualifiers`], [`PointerType`], [`PointerKind`],
 //!   [`ArrayType`]), names ([`MsvcName`], [`NameComponent`],
 //!   [`TemplateArgument`], [`SymbolArgumentKind`], [`Operator`]), and the
-//!   named refusal ([`StructureRefusal`], [`SymbolKind`], [`Construct`]).
-//!   Every one is `#[non_exhaustive]`; none names a type of the demangler
+//!   named refusal ([`StructureRefusal`], [`SymbolKind`], [`Construct`],
+//!   [`LimitKind`]), and [`KEY_VERSION`], the version of the canonical key
+//!   `MsvcFunction::key_bytes` answers.
+//!   Every type is `#[non_exhaustive]`; none names a type of the demangler
 //!   crate.
 //! * **What is not in it:** the test hook `cancel::reaper_backlog`
 //!   (`#[doc(hidden)]`, task R8 fix round 3: not a supported item, no facts
@@ -295,9 +297,10 @@ pub use crate::demangle::{DemangleError, Demangled, Flavor, any};
 // The structure of an MSVC name beside its text (DEMANGLE-SIG, stage CS)
 pub use crate::demangle::msvc_signature::{
     Access, ArrayType, Builtin, CallingConvention, ClassKind, Construct, FunctionClass,
-    FunctionType, Member, MemberKind, MsvcFunction, MsvcName, MsvcStructured, MsvcSymbol, MsvcType,
-    MsvcVariable, NameComponent, Operator, PointerKind, PointerType, Qualifiers, RefQualifier,
-    StorageClass, StructureRefusal, SymbolArgumentKind, SymbolKind, TemplateArgument, Thunk,
+    FunctionType, KEY_VERSION, LimitKind, Member, MemberKind, MsvcFunction, MsvcName,
+    MsvcStructured, MsvcSymbol, MsvcType, MsvcVariable, NameComponent, Operator, PointerKind,
+    PointerType, Qualifiers, RefQualifier, StorageClass, StructureRefusal, SymbolArgumentKind,
+    SymbolKind, TemplateArgument, Thunk,
 };
 pub use crate::demangle::msvc_structured;
 

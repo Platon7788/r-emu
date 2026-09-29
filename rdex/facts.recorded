@@ -288,3 +288,6 @@ baseline: 412222b87aa5258cafdd1e951d1780596f984840
 + demangle::msvc_signature::StructureRefusal
 + demangle::msvc_signature::SymbolKind
 + demangle::msvc_signature::Construct
++ demangle::msvc_signature::LimitKind
+# The canonical key's version (MsvcFunction::key_bytes)
++ demangle::msvc_signature::KEY_VERSION
