@@ -24,7 +24,7 @@
 //! register an instruction may write that the pass does not model is
 //! cleared.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register};
 
@@ -70,6 +70,25 @@ pub(crate) struct CodeFacts {
     pub decoded: u64,
     /// The ceiling that stopped the pass, when one did.
     pub capped: Option<&'static str>,
+    /// Code segments not decoded because their bytes are bytes another code
+    /// section already maps (a crafted section table: legitimate sections
+    /// never share bytes). Decoded once, what they hold is found once, so
+    /// what the scan keeps follows the bytes the image holds, not the
+    /// address space its headers claim.
+    pub aliased: usize,
+}
+
+/// How many stores the scan keeps once it has decoded `decoded` bytes:
+/// [`MAX_CODE_SCAN_STORES_PER_IMAGE`], or one per 16 bytes decoded when that
+/// is fewer — so a crafted section of back-to-back three-byte stores holds
+/// memory in proportion to its bytes (a kept store is 48 bytes). Real code
+/// stores an image address about once per 750 bytes (`mfc140u.dll` x64:
+/// 3,896 in 2,903,040, measured 2026-09-29).
+fn store_ceiling(decoded: u64) -> usize {
+    usize::try_from(decoded / 16)
+        .unwrap_or(usize::MAX)
+        .saturating_add(64)
+        .min(MAX_CODE_SCAN_STORES_PER_IMAGE)
 }
 
 /// The 16 general-purpose registers, by their full register's index.
@@ -204,7 +223,14 @@ struct Operands {
 }
 
 impl Operands {
-    fn of(module: &Module<'_>, decoder: &Decoder<'_>, instruction: &Instruction) -> Self {
+    /// `here`: the image's code relocation sites inside the instruction's
+    /// bytes, as RVAs, or `None` when the image lists none.
+    fn of(
+        module: &Module<'_>,
+        decoder: &Decoder<'_>,
+        instruction: &Instruction,
+        here: Option<&[u32]>,
+    ) -> Self {
         let is_64 = module.is_64;
         let fixed = if instruction.is_ip_rel_memory_operand() {
             Some((instruction.ip_rel_memory_address(), true))
@@ -225,12 +251,18 @@ impl Operands {
         if !fixed.is_some_and(|(v, _)| inside(v)) && !immediate.is_some_and(inside) {
             return Operands::default();
         }
-        let Some(sites) = &module.code_relocations else {
+        let Some(sites) = here else {
             return Operands {
                 fixed: fixed.map(|(v, _)| v),
                 immediate,
             };
         };
+        if sites.is_empty() {
+            return Operands {
+                fixed: fixed.filter(|(_, rip)| *rip).map(|(v, _)| v),
+                immediate: None,
+            };
+        }
         let offsets = decoder.get_constant_offsets(instruction);
         let relocated = |offset: usize| {
             module
@@ -314,11 +346,27 @@ pub(crate) fn scan_code(
         .iter()
         .map(|f| module.base + u64::from(f.begin))
         .collect();
+    let sites: Option<&[u32]> = module.code_relocations.as_deref();
     let mut stride = checkpoint.stride(cancel::PER_DECODED_KIB);
     let mut kib = 0u64;
+    // The memory each decoded segment occupies, start -> end.
+    let mut decoded_memory: BTreeMap<usize, usize> = BTreeMap::new();
     for section in module.sections.iter().filter(|s| s.is_code) {
         for (offset, bytes) in section.bytes.segments() {
             let ip = module.base + u64::from(section.rva) + *offset as u64;
+            let (from, to) = (
+                bytes.as_ptr() as usize,
+                bytes.as_ptr() as usize + bytes.len(),
+            );
+            if decoded_memory
+                .range(..to)
+                .next_back()
+                .is_some_and(|(_, end)| *end > from)
+            {
+                facts.aliased += 1;
+                continue;
+            }
+            decoded_memory.insert(from, to);
             if facts.decoded + bytes.len() as u64 > MAX_CODE_SCAN_BYTES_PER_IMAGE {
                 facts.capped = Some("MAX_CODE_SCAN_BYTES_PER_IMAGE");
                 return Ok(facts);
@@ -327,6 +375,8 @@ pub(crate) fn scan_code(
             let mut decoder = Decoder::with_ip(bitness, &bytes[..], ip, DecoderOptions::NONE);
             let mut instruction = Instruction::default();
             let mut next_start = starts.partition_point(|s| *s < ip);
+            let first = (ip - module.base) as u32;
+            let mut cursor = sites.map_or(0, |s| s.partition_point(|r| *r < first));
             // A section's first instruction starts a function; a later
             // segment's (past a page a dump did not hold) starts nothing
             // known.
@@ -372,10 +422,24 @@ pub(crate) fn scan_code(
                     after_end = false;
                     filler = false;
                 }
-                let operands = Operands::of(module, &decoder, &instruction);
+                let here = sites.map(|sites| {
+                    let rva = (at - module.base) as u32;
+                    while cursor < sites.len() && sites[cursor] < rva {
+                        cursor += 1;
+                    }
+                    let end = rva.saturating_add(instruction.len() as u32);
+                    let mut last = cursor;
+                    while last < sites.len() && sites[last] < end {
+                        last += 1;
+                    }
+                    &sites[cursor..last]
+                });
+                let operands = Operands::of(module, &decoder, &instruction, here);
                 references(module, operands, width, &mut facts);
                 if !step(module, &instruction, operands, &mut state, &mut facts) {
-                    facts.capped = Some("MAX_CODE_SCAN_STORES_PER_IMAGE");
+                    facts.capped = Some(
+                        "MAX_CODE_SCAN_STORES_PER_IMAGE (or one store per 16 bytes decoded, when fewer)",
+                    );
                     return Ok(facts);
                 }
                 match instruction.flow_control() {
@@ -448,15 +512,17 @@ fn step(
         }
         if let (Some(address), true) = (value.0, pointer_sized)
             && module.contains_va(address)
-            && instruction.memory_index() == Register::None
             && let Some(base) = gpr(instruction.memory_base())
         {
             let displacement = instruction.memory_displacement64() as i64;
+            // With an index register the offset is not a constant: a virtual
+            // base's vptr, stored at the displacement its vbtable gives.
+            let indexed = instruction.memory_index() != Register::None;
             let base = match state.this[base] {
-                Some(k) => StoreBase::This(k.wrapping_add(displacement)),
-                None => StoreBase::Other(displacement),
+                Some(k) if !indexed => StoreBase::This(k.wrapping_add(displacement)),
+                _ => StoreBase::Other(displacement),
             };
-            if facts.stores.len() >= MAX_CODE_SCAN_STORES_PER_IMAGE {
+            if facts.stores.len() >= store_ceiling(facts.decoded) {
                 return false;
             }
             facts.stores.push(AddressStore {
@@ -668,6 +734,7 @@ mod tests {
             rich_verified: false,
             guard_fids: None,
             code_relocations: None,
+            data_pointers: Vec::new(),
         }
     }
 

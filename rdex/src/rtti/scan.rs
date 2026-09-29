@@ -377,7 +377,13 @@ pub(crate) struct Module<'a> {
     /// address out of an instruction only where the loader would fix it up,
     /// so bytes a straight decode misreads (a jump table, data the linker
     /// put in `.text`) name nothing.
-    pub code_relocations: Option<HashSet<u32>>,
+    pub code_relocations: Option<Vec<u32>>,
+    /// The value of every relocated word outside the code sections that is an
+    /// address of the image, sorted: a static object's vptr, a pointer to
+    /// the next object. A slot run ends where one points (task P2: a
+    /// constant-initialised singleton's vtable is named by no instruction,
+    /// only by its object's relocated vptr).
+    pub data_pointers: Vec<u64>,
 }
 
 /// Every RVA `image`'s `GuardCFFunctionTable` lists, or `None` when it has
@@ -416,20 +422,30 @@ pub(crate) struct Stops<'s> {
     pub referenced: &'s HashSet<u64>,
 }
 
-/// Every `HIGHLOW` and `DIR64` relocation site of `image` that lies in a
-/// code section, or `None` when the image states none (no directory, a
-/// refused or an empty one) — see [`Module::code_relocations`]. Asked every
-/// [`cancel::PER_ITEM`] entries.
-pub(crate) fn code_relocation_sites(
+/// What the base relocations say to the code scan (task P2).
+#[derive(Default)]
+pub(crate) struct RelocationFacts {
+    /// Every `HIGHLOW` and `DIR64` site in a code section, or `None` when the
+    /// image states none (no directory, a refused or an empty one) — see
+    /// [`Module::code_relocations`].
+    pub code_sites: Option<Vec<u32>>,
+    /// The value of every relocated word outside the code sections that is
+    /// an address of the image — see [`Module::data_pointers`].
+    pub data_pointers: Vec<u64>,
+}
+
+/// [`RelocationFacts`] of `image`. Asked every [`cancel::PER_ITEM`] entries.
+pub(crate) fn relocation_facts(
     image: &PeImage,
     checkpoint: &Checkpoint<'_>,
-) -> Result<Option<HashSet<u32>>, cancel::Cancelled> {
+) -> Result<RelocationFacts, cancel::Cancelled> {
     use crate::pe_relocations::{
         IMAGE_REL_BASED_DIR64, IMAGE_REL_BASED_HIGHLOW, relocation_blocks,
     };
     let Ok((blocks, _)) = relocation_blocks(image) else {
-        return Ok(None);
+        return Ok(RelocationFacts::default());
     };
+    let mut data_pointers = Vec::new();
     // The code sections as sorted, disjoint ranges, searched by halving: a
     // hostile table of many sections costs a logarithm per entry.
     let mut code: Vec<(u32, u32)> = image
@@ -446,7 +462,7 @@ pub(crate) fn code_relocation_sites(
             _ => merged.push((from, to)),
         }
     }
-    let mut sites = HashSet::new();
+    let mut sites = Vec::new();
     let mut stride = checkpoint.stride(cancel::PER_ITEM);
     for block in &blocks {
         for &(kind, offset) in &block.entries {
@@ -459,11 +475,29 @@ pub(crate) fn code_relocation_sites(
             let rva = block.page_rva.wrapping_add(u32::from(offset));
             let i = merged.partition_point(|&(from, _)| from <= rva);
             if i > 0 && rva < merged[i - 1].1 {
-                sites.insert(rva);
+                sites.push(rva);
+                continue;
+            }
+            let word = if kind == IMAGE_REL_BASED_DIR64 {
+                image.image().read_u64(rva as usize)
+            } else {
+                image.image().read_u32(rva as usize).map(u64::from)
+            };
+            if let Some(value) = word
+                && value.wrapping_sub(image.base()) < image.size_of_image()
+            {
+                data_pointers.push(value);
             }
         }
     }
-    Ok((!sites.is_empty()).then_some(sites))
+    data_pointers.sort_unstable();
+    data_pointers.dedup();
+    sites.sort_unstable();
+    sites.dedup();
+    Ok(RelocationFacts {
+        code_sites: (!sites.is_empty()).then_some(sites),
+        data_pointers,
+    })
 }
 
 impl<'a> Module<'a> {
@@ -569,12 +603,14 @@ impl<'a> Module<'a> {
             rich_verified: crate::pe_rich::read_rich_header(&rich_window(image))
                 .is_some_and(|rich| rich.checksum_ok),
             guard_fids,
-            code_relocations: if options.skip_code_scan {
-                None
-            } else {
-                code_relocation_sites(image, checkpoint)?
-            },
+            code_relocations: None,
+            data_pointers: Vec::new(),
         };
+        if !options.skip_code_scan {
+            let facts = relocation_facts(image, checkpoint)?;
+            module.code_relocations = facts.code_sites;
+            module.data_pointers = facts.data_pointers;
+        }
         module.functions.sort_by_key(|f| f.begin);
         checkpoint.check()?;
         let listed = parsed
@@ -709,15 +745,15 @@ impl<'a> Module<'a> {
             Some(Ok(fids)) => fids,
             None => None,
         };
-        let code_relocations = match as_image
+        let relocations = match as_image
             .as_ref()
             .ok()
             .filter(|_| !options.skip_code_scan)
-            .map(|image| code_relocation_sites(image, checkpoint))
+            .map(|image| relocation_facts(image, checkpoint))
         {
             Some(Err(cancel::Cancelled)) => return refuse(as_image),
-            Some(Ok(sites)) => sites,
-            None => None,
+            Some(Ok(facts)) => facts,
+            None => RelocationFacts::default(),
         };
         // The one import reader, over the module's pages read as an image;
         // each slot's value is what the memory holds (a dump's bound
@@ -898,7 +934,8 @@ impl<'a> Module<'a> {
                     && crate::pe_rich::read_rich_header(&page).is_some_and(|rich| rich.checksum_ok)
             },
             guard_fids,
-            code_relocations,
+            code_relocations: relocations.code_sites,
+            data_pointers: relocations.data_pointers,
         };
         module.functions.sort_by_key(|f| f.begin);
         if checkpoint.poll() {
@@ -1781,15 +1818,31 @@ pub(crate) fn recover(
     };
     let mut referenced = code.referenced.clone();
     referenced.extend(module.exports.values().copied());
+    // A relocated data word that points at a word holding a code address
+    // outside the code: a static object's vptr, a pointer to the next object.
+    let width = module.width() as u64;
+    let mut stride = checkpoint.stride(cancel::PER_ITEM);
+    for &value in &module.data_pointers {
+        if stride.tick() {
+            return Err(PeRttiError::Cancelled);
+        }
+        if value % width == 0
+            && !module.is_code_va(value)
+            && module.read_ptr(value).is_some_and(|w| module.is_code_va(w))
+        {
+            referenced.insert(value);
+        }
+    }
     sink.note(
         diagnostics::RTTI_SCAN_SUMMARY,
         "code scan",
         "code sections",
         format!(
-            "the code scan decoded {} bytes and found {} data addresses that hold a code address and {} stores of an image address",
+            "the code scan decoded {} bytes and found {} data addresses that hold a code address and {} stores of an image address; {} code segment(s) not decoded because another code section maps the same bytes",
             code.decoded,
             code.referenced.len(),
-            code.stores.len()
+            code.stores.len(),
+            code.aliased
         ),
     );
     if let Some(ceiling) = code.capped {
@@ -2086,6 +2139,51 @@ pub(crate) fn recover(
             budget.spent()
         ),
     );
+    // Vtables without RTTI (task P2): the `??_7` exports and the heads the
+    // code stores, walked with the same stops.
+    let rtti_heads: HashSet<u64> = vtables.iter().map(|v| v.va).collect();
+    let rttiless = super::rttiless::find(
+        &super::rttiless::Inputs {
+            module,
+            code: &code,
+            stops: Stops {
+                headers: &headers,
+                referenced: &referenced,
+            },
+            rtti_heads: &rtti_heads,
+            symbols,
+            memory,
+            budget: &budget,
+        },
+        checkpoint,
+    )?;
+    if !options.skip_code_scan {
+        sink.note(
+            diagnostics::RTTI_SCAN_SUMMARY,
+            "code scan",
+            "vtables without RTTI",
+            format!(
+                "{} vtable(s) without RTTI ({} named by a `??_7` symbol, {} installed by a store, {} bound to a class, {} shared between classes); {} stored head(s) with no slot run behind them; {} stored head(s) are RTTI vftables",
+                rttiless.vtables.len(),
+                rttiless.vtables.iter().filter(|v| v.symbol.is_some()).count(),
+                rttiless.vtables.iter().filter(|v| !v.writes.is_empty()).count(),
+                rttiless.vtables.iter().filter(|v| !v.classes.is_empty()).count(),
+                rttiless.vtables.iter().filter(|v| v.is_shared()).count(),
+                rttiless.no_run,
+                rttiless.rtti_agree,
+            ),
+        );
+    }
+    if rttiless.capped {
+        sink.degraded(
+            diagnostics::RTTI_CEILING,
+            "vtables without RTTI",
+            "type recovery",
+            format!(
+                "the vtables without RTTI reached MAX_RTTI_VTABLES ({MAX_RTTI_VTABLES}): the heads past it were not walked"
+            ),
+        );
+    }
     let info = TypeInfo {
         image_base: module.base,
         is_64_bit: module.is_64,
@@ -2096,6 +2194,7 @@ pub(crate) fn recover(
         hierarchy,
         abi_seen,
         sections_scanned: scanned,
+        rttiless: rttiless.vtables,
         diagnostics: sink.finish(),
     };
     debug_assert!(info.validate().is_ok(), "{:?}", info.validate());
@@ -2196,6 +2295,7 @@ mod tests {
             rich_verified: false,
             guard_fids: fids.map(|list| list.iter().copied().collect()),
             code_relocations: None,
+            data_pointers: Vec::new(),
         }
     }
 

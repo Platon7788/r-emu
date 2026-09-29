@@ -93,6 +93,7 @@
 pub(crate) mod code_scan;
 pub mod itanium;
 pub mod msvc;
+pub(crate) mod rttiless;
 pub mod rust;
 pub(crate) mod scan;
 
@@ -760,6 +761,87 @@ pub struct VTable {
 }
 
 // ===========================================================================
+// Vtables without RTTI (task P2)
+// ===========================================================================
+
+/// A vtable found without RTTI (task P2 of the class-recovery plan): an
+/// address the export table (or the [`SymbolLookup`]) names `??_7…`, or one
+/// a function stores into an object — `mov [this + k], vtable` — with a run
+/// of code addresses behind it. The slot run ends as an RTTI vftable's does,
+/// and also where the code or the export table names the next object
+/// ([`VTableEnd::Referenced`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub struct RttilessVTable {
+    /// The head: the first slot, what a vptr holds.
+    pub va: u64,
+    /// The classes the evidence binds it to, by display name
+    /// (`ns::Foo<int>`, as the demangler prints them), sorted: the class a
+    /// `??_7` name names, and the class of every exported or PDB-named
+    /// constructor that installs it as its own (its last store at that
+    /// `this` offset; a destructor binds nothing, see `rtti/rttiless.rs`). Empty when
+    /// nothing names one — a vtable a function stores, in an image that
+    /// names none of its functions. **More than one is a vtable shared**
+    /// between classes (identical-COMDAT folding): reported, never resolved
+    /// to one.
+    pub classes: Vec<String>,
+    /// The base a `??_7…6B<base>@` name says the vtable serves (`{for
+    /// `Base'}`), by display name.
+    pub for_base: Option<String>,
+    /// The `??_7` name, from the export table or the [`SymbolLookup`].
+    pub symbol: Option<String>,
+    /// The slots.
+    pub slots: Vec<Slot>,
+    /// Why the slot run ended.
+    pub ended_by: VTableEnd,
+    /// Every store of the head into memory the code scan found, in address
+    /// order: the vptr writes.
+    pub writes: Vec<VptrWrite>,
+    /// The section the head lies in.
+    pub section: String,
+    /// Where the evidence came from; public once task P4's evidence types
+    /// carry it.
+    pub(crate) sources: Vec<rttiless::HeadSource>,
+}
+
+impl RttilessVTable {
+    /// Bound to more than one class: a table identical-COMDAT folding
+    /// shares.
+    pub fn is_shared(&self) -> bool {
+        self.classes.len() > 1
+    }
+
+    /// The `this` offsets the vtable is stored at, ascending: `0` for a
+    /// class's primary vptr, `k` for the vptr of the subobject at `k`
+    /// (an embedded or base subobject).
+    pub fn subobject_offsets(&self) -> Vec<i64> {
+        let offsets: std::collections::BTreeSet<i64> =
+            self.writes.iter().filter_map(|w| w.this_offset).collect();
+        offsets.into_iter().collect()
+    }
+}
+
+/// One store of a vtable's head into memory (task P2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub struct VptrWrite {
+    /// The storing instruction.
+    pub at: u64,
+    /// The function it is in, when the scan knows where that starts (a
+    /// `.pdata` begin, or the instruction after a block end and its
+    /// alignment filler).
+    pub function: Option<u64>,
+    /// `Some(k)`: the store is to `this + k`, `this` being the function's
+    /// first argument (`rcx`/`ecx` on entry, or the first stack argument on
+    /// x86), followed through copies, constant offsets and stack spills.
+    /// `None`: through another pointer (an object `operator new` returned,
+    /// a local).
+    pub this_offset: Option<i64>,
+}
+
+// ===========================================================================
 // VTTs
 // ===========================================================================
 
@@ -1264,6 +1346,9 @@ pub struct TypeInfo {
     pub abi_seen: Vec<Abi>,
     /// The sections the scanners read, by name, in file order.
     pub sections_scanned: Vec<String>,
+    /// Every vtable found without RTTI (task P2), in ascending order of
+    /// head: none of them is also in [`vtables`](Self::vtables).
+    pub rttiless: Vec<RttilessVTable>,
     /// What was skipped, degraded or noted — never silent.
     pub diagnostics: Diagnostics,
 }
