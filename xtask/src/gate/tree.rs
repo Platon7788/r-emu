@@ -589,6 +589,12 @@ mod tests {
             "rust-toolchain.toml",
             ".cargo/config.toml",
             ".githooks/pre-push",
+            // Task CLASS-EVAL: what `rdex/tests/class_witness_replay.rs`
+            // reads at run time.
+            "rdex/tests/class_witness/site_types.csv",
+            "rdex/tests/class_witness/replay.expected",
+            "rdex/tests/class_witness/manifest.tsv",
+            "rdex/tests/class_witness/bin/witness-x86-nogr-o2.bin",
         ] {
             assert!(
                 tree.files.iter().any(|(rel, _)| rel == want),

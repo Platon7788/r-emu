@@ -181,11 +181,20 @@ fn main() -> ExitCode {
     let only: Vec<String> = only
         .map(|o| o.to_string_lossy().split(',').map(str::to_string).collect())
         .unwrap_or_default();
+    // Target addresses (module bases, export RVAs, the census's heads) are
+    // kept out of the report and the record, which are counts only; they go
+    // to CLASS_EVAL_LOCAL when it names a file outside the repository.
+    let mut local = String::new();
     if let Some(dir) = &modules {
-        report.push_str(&targets::modules_baseline(dir, &only));
+        report.push_str(&targets::modules_baseline(dir, &only, &mut local));
     }
     if let Some(path) = &dump {
-        report.push_str(&targets::dump_baseline(path, &only));
+        report.push_str(&targets::dump_baseline(path, &only, &mut local));
+    }
+    if let Some(file) = std::env::var_os("CLASS_EVAL_LOCAL")
+        && !local.is_empty()
+    {
+        let _ = std::fs::write(&file, &local);
     }
     if report.is_empty() && !failed {
         eprintln!(
@@ -430,6 +439,7 @@ const METRICS: &[(&str, &str)] = &[
     ("edges", "rtti"),
     ("edges", "export"),
     ("edge-offsets", "rtti"),
+    ("vbase-pmd", "rtti"),
     ("slots", "rtti"),
     ("slot-protos", "none"),
     ("fields", "none"),
@@ -530,10 +540,13 @@ fn groups(rows: &[Row]) -> Vec<(String, Vec<&Row>)> {
 }
 
 /// Ghidra's answers for the witness (`--ghidra <dir>`, files written by the
-/// headless `CeDump.java` post-script after `RecoverClassesFromRTTIScript`,
-/// PDB analyzers off): one `<config>.tsv` per image, `vtable \t rva \t class
-/// path \t slots \t label name` lines. Only `vftable` and `vftable_for_*`
-/// labels are vftables (`vftable_meta_ptr` is the locator word). Scored with
+/// headless `class_eval_parts/ghidra/CeDump.java` post-script after
+/// `RecoverClassesFromRTTIScript`, with `CeNoPdb.java` turning the PDB
+/// analyzers off; the command is in `CeDump.java`'s header): one
+/// `<config>.tsv` per image, `vtable \t rva \t class path \t slots \t label`
+/// lines. A vftable is a label Ghidra's RTTI analyzer wrote (`vftable`,
+/// `vftable_for_*`; `vftable_meta_ptr` is the locator word) or one spelled
+/// `??_7...` or `` `vftable' `` (an export Ghidra read). Scored with
 /// the same `score` as rdex, as if it were the `rtti` source; the class path
 /// is matched to the truth's class by display name. Hierarchy edges are not
 /// read back from Ghidra (its class model is not exported in a form this
@@ -575,13 +588,24 @@ fn ghidra_rows(dir: &Path, witness: &Path) -> Result<Vec<Row>, String> {
             if f.first() != Some(&"vtable") || f.len() < 5 {
                 continue;
             }
-            if !(f[4] == "vftable" || f[4].starts_with("vftable_for_")) {
+            let label = f[4];
+            let own_label = label == "vftable" || label.starts_with("vftable_for_");
+            let symbol_label = label.starts_with("??_7") || label.contains("vftable'");
+            if !(own_label || symbol_label) {
                 continue;
             }
             let Ok(rva) = u32::from_str_radix(f[1], 16) else {
                 continue;
             };
             found.insert(rva);
+            // A `??_7` label names its class in the key's own spelling.
+            if let Some(key) = class_key_of_vftable(label) {
+                if let Some((name, _)) = truth.classes.get(&key) {
+                    named.insert(eval::squeeze(name));
+                }
+                bound.insert((rva, key));
+                continue;
+            }
             let class = eval::squeeze(f[2]);
             if class != "Global" {
                 named.insert(class.clone());
@@ -692,7 +716,7 @@ fn record_header(args: &[String]) -> String {
         })
         .unwrap_or_default();
     format!(
-        "# class_eval.recorded: C++ class recovery measured against PDB truth (task CLASS-EVAL, plan P0). Dated, not compared: the gate holds tests/class_witness/replay.expected instead.\n# date: {} (UTC)\n# host: {host}, {}\n# rustc: {rustc}\n# rdex commit: {commit}\n# the witness's compilers: rdex/tests/class_witness/manifest.tsv\n# command: cargo xtask class-eval {}\n{corpus}",
+        "# class_eval.recorded: C++ class recovery measured against PDB truth (task CLASS-EVAL, plan P0). Dated, not compared: the gate holds tests/class_witness/replay.expected instead.\n# date: {} (UTC)\n# host: {host}, {}\n# rustc: {rustc}\n# rdex commit: {commit}\n# the witness's compilers: rdex/tests/class_witness/manifest.tsv\n# counts only: target addresses (module bases, export RVAs, the census's heads) go to CLASS_EVAL_LOCAL, a file outside the repository, never here\n# the real-target baselines rest on one target family (Lineage II AdenLand, UE2.5-era, x86): no other owner target was measured, and the D:\\vt census clause is withdrawn\n# call-site truth here is static (PDB line records at annotated sites); the planned next measurement, P0b, runs the witness under remu64 and logs the indirect-call targets actually taken\n# command: cargo xtask class-eval {}\n{corpus}",
         today(),
         std::env::consts::ARCH,
         args.join(" ")
@@ -724,10 +748,62 @@ struct Types<'t> {
     finder: pdb::TypeFinder<'t>,
     /// Class key -> the index of its full definition.
     full: HashMap<String, pdb::TypeIndex>,
+    /// Display name (squeezed) -> the index of its full definition.
+    by_name: HashMap<String, pdb::TypeIndex>,
     ptr: u64,
 }
 
 impl<'t> Types<'t> {
+    /// The `LF_VTSHAPE` entry count of a full class record: how many slots
+    /// the compiler says the class's own vfptr table has.
+    fn shape_of(&self, index: pdb::TypeIndex) -> Option<u32> {
+        let Some(pdb::TypeData::Class(c)) = self.data(index) else {
+            return None;
+        };
+        match self.data(c.vtable_shape?)? {
+            pdb::TypeData::VirtualTableShape(s) => u32::try_from(s.descriptors.len()).ok(),
+            _ => None,
+        }
+    }
+
+    /// The squeezed names of the bases a class reaches through offset-0
+    /// non-virtual bases: the chain its primary vfptr comes down.
+    fn primary_chain(&self, index: pdb::TypeIndex) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut at = index;
+        for _ in 0..64 {
+            let Some(pdb::TypeData::Class(c)) = self.data(at) else {
+                break;
+            };
+            let first = self.fields(c.fields).into_iter().find_map(|f| match f {
+                pdb::TypeData::BaseClass(b) if b.offset == 0 => Some(b.base_class),
+                _ => None,
+            });
+            let Some(base) = first else { break };
+            let Some(key) = self.key_of(base) else { break };
+            let Some(&full) = self.full.get(&key) else {
+                break;
+            };
+            if let Some(pdb::TypeData::Class(b)) = self.data(full) {
+                out.push(eval::squeeze(&b.name.to_string()));
+            }
+            at = full;
+        }
+        out
+    }
+
+    /// Whether a class's own field list carries an `LF_VFUNCTAB`: the class
+    /// introduces a vfptr (MSVC places it at offset 0; the record carries no
+    /// offset, `LF_VFUNCOFF` would).
+    fn has_vfunctab(&self, index: pdb::TypeIndex) -> bool {
+        let Some(pdb::TypeData::Class(c)) = self.data(index) else {
+            return false;
+        };
+        self.fields(c.fields)
+            .iter()
+            .any(|f| matches!(f, pdb::TypeData::VirtualFunctionTablePointer(_)))
+    }
+
     fn data(&self, index: pdb::TypeIndex) -> Option<pdb::TypeData<'t>> {
         self.finder.find(index).ok()?.parse().ok()
     }
@@ -1030,6 +1106,9 @@ struct Symbols {
     procedures: BTreeMap<u32, Vec<String>>,
     /// (rva, name) of each thunk.
     thunks: Vec<(u32, String)>,
+    /// rva -> data symbol names (`S_GDATA32`, `S_LDATA32`): a vftable of
+    /// internal linkage has one of these and no public.
+    data: BTreeMap<u32, Vec<String>>,
     /// line -> (rva, length) of the code the line records give it, for the
     /// source file named by `--source`.
     lines: BTreeMap<u32, Vec<(u32, u32)>>,
@@ -1058,6 +1137,10 @@ fn read_symbols(
             Ok(pdb::SymbolData::Data(d)) => {
                 if let Some(rva) = d.offset.to_rva(&map) {
                     out.starts.insert(rva.0);
+                    out.data
+                        .entry(rva.0)
+                        .or_default()
+                        .push(d.name.to_string().into_owned());
                 }
             }
             _ => {}
@@ -1090,6 +1173,10 @@ fn read_symbols(
                     Ok(pdb::SymbolData::Data(d)) => {
                         if let Some(rva) = d.offset.to_rva(&map) {
                             out.starts.insert(rva.0);
+                            out.data
+                                .entry(rva.0)
+                                .or_default()
+                                .push(d.name.to_string().into_owned());
                         }
                     }
                     _ => {}
@@ -1258,6 +1345,8 @@ fn extract_truth(
     let mut finder = tpi.finder();
     let mut iter = tpi.iter();
     let mut full: HashMap<String, pdb::TypeIndex> = HashMap::new();
+    let mut by_name: HashMap<String, pdb::TypeIndex> = HashMap::new();
+    let mut duplicate_records = 0usize;
     while let Ok(Some(t)) = iter.next() {
         finder.update(&iter);
         if let Ok(pdb::TypeData::Class(c)) = t.parse()
@@ -1267,16 +1356,28 @@ fn extract_truth(
                 Some(u) => class_key_of_unique(&u.to_string()),
                 None => c.name.to_string().into_owned(),
             };
+            if full.contains_key(&key) {
+                duplicate_records += 1;
+            }
             full.entry(key).or_insert(t.index());
+            by_name
+                .entry(eval::squeeze(&c.name.to_string()))
+                .or_insert(t.index());
         }
     }
     let types = Types {
         finder,
         full,
+        by_name,
         ptr: u64::from(ptr),
     };
     let mut notes = Vec::new();
     let mut lines: BTreeSet<String> = BTreeSet::new();
+    if duplicate_records > 0 {
+        notes.push(format!(
+            "{duplicate_records} classes have more than one full record in the type stream (the first is read; a stale `/Fd` PDB is one cause)"
+        ));
+    }
 
     // The vftables: every `??_7` public, its slots read from the image.
     let mut universe: BTreeSet<String> = BTreeSet::new();
@@ -1303,53 +1404,180 @@ fn extract_truth(
             .unwrap_or_else(|| "-".to_string())
     };
     let (mut no_class, mut no_record) = (0usize, 0usize);
+    let (mut shape_agrees, mut shape_differs, mut no_shape, mut shape_capped) =
+        (0usize, 0usize, 0usize, 0usize);
+    // Every `??_7` a public or a data symbol names (a vftable of internal
+    // linkage has only the latter), once per (address, name).
+    let mut vftables: BTreeMap<(u32, String), &'static str> = BTreeMap::new();
     for (&rva, names) in &symbols.publics {
-        for symbol in names.iter().filter(|n| n.starts_with("??_7")) {
-            let Some(class) = class_key_of_vftable(symbol) else {
-                no_class += 1;
-                continue;
-            };
-            let rtti = all_publics.contains(format!("??_R4{}", &symbol[4..]).as_str());
-            let next = symbols
-                .starts
-                .range(rva + 1..)
-                .next()
-                .copied()
-                .unwrap_or(u32::MAX);
-            let mut count = 0u32;
-            while count < MAX_TRUTH_SLOTS {
-                let at = rva + count * ptr;
-                if at >= next {
-                    break;
-                }
-                let word = if ptr == 8 {
-                    image.image().read_u64(at as usize)
-                } else {
-                    image.image().read_u32(at as usize).map(u64::from)
-                };
-                let Some(target) = word
-                    .and_then(|w| w.checked_sub(image.base()))
-                    .and_then(|r| u32::try_from(r).ok())
-                    .filter(|r| image.is_code_rva(*r))
-                else {
-                    break;
-                };
-                slot_lines.push(format!(
-                    "slot\t{rva:08x}\t{count}\t{target:08x}\ttarget={}",
-                    name_at(target)
-                ));
-                count += 1;
-            }
-            universe.insert(class.clone());
-            vt_lines.push(format!(
-                "vtable\t{rva:08x}\t{symbol}\tclass={class}\trtti={}\tslots={count}",
-                u8::from(rtti)
-            ));
+        for n in names.iter().filter(|n| n.starts_with("??_7")) {
+            vftables.insert((rva, n.clone()), "public");
         }
     }
+    for (&rva, names) in &symbols.data {
+        for n in names
+            .iter()
+            .filter(|n| n.starts_with("??_7") || n.contains("::`vftable'"))
+        {
+            vftables.entry((rva, n.clone())).or_insert("data");
+        }
+    }
+    let read = |at: u32| -> Option<u32> {
+        let word = if ptr == 8 {
+            image.image().read_u64(at as usize)
+        } else {
+            image.image().read_u32(at as usize).map(u64::from)
+        };
+        word.and_then(|w| w.checked_sub(image.base()))
+            .and_then(|r| u32::try_from(r).ok())
+            .filter(|r| u64::from(*r) < image.size_of_image())
+    };
+    for ((rva, symbol), source) in &vftables {
+        let rva = *rva;
+        // A data symbol names a vftable of internal linkage undecorated
+        // (`X::`vftable'`, `X::`vftable'{for `Y'}`): its class is the
+        // record of that display name.
+        let decorated = symbol.starts_with("??_7");
+        let class = if decorated {
+            class_key_of_vftable(symbol)
+        } else {
+            // The PDB names an anonymous-namespace class
+            // `` `anonymous namespace'::X ``, the data symbol `X`: a unique
+            // suffix match stands in, and the display name when none does.
+            symbol.split("::`vftable'").next().map(|d| {
+                let d = eval::squeeze(d);
+                let tail = format!("::{d}");
+                let index = types.by_name.get(&d).copied().or_else(|| {
+                    let mut hits = types.by_name.iter().filter(|(n, _)| n.ends_with(&tail));
+                    match (hits.next(), hits.next()) {
+                        (Some((_, i)), None) => Some(*i),
+                        _ => None,
+                    }
+                });
+                index.and_then(|i| types.key_of(i)).unwrap_or(d)
+            })
+        };
+        let Some(class) = class else {
+            no_class += 1;
+            continue;
+        };
+        let rtti = decorated && all_publics.contains(format!("??_R4{}", &symbol[4..]).as_str());
+        let text = if decorated {
+            rdex::demangle::msvc(symbol).ok()
+        } else {
+            Some(symbol.clone())
+        };
+        let primary = text.as_deref().is_some_and(|t| !t.contains("{for `"));
+        // The image's run: code pointers up to the next symbol. A heuristic,
+        // kept beside the compiler's count so every disagreement shows.
+        let next = symbols
+            .starts
+            .range(rva + 1..)
+            .next()
+            .copied()
+            .unwrap_or(u32::MAX);
+        let mut image_slots = 0u32;
+        while image_slots < MAX_TRUTH_SLOTS {
+            let at = rva + image_slots * ptr;
+            if at >= next || !read(at).is_some_and(|r| image.is_code_rva(r)) {
+                break;
+            }
+            image_slots += 1;
+        }
+        // The compiler's count: the `LF_VTSHAPE` of the class whose vfptr
+        // this vftable fills — the vftable's own class for `6B@`, the class
+        // `{for `X'}` names otherwise (its table is laid out as its own).
+        // A `{for X}` where X is the class's primary base (reached through
+        // offset-0 non-virtual bases) is the class's own primary table, which
+        // the class's new virtuals extend: its own shape then.
+        let own = types.full.get(&class).copied();
+        let owner = if primary {
+            own
+        } else {
+            let named = text
+                .as_deref()
+                .and_then(for_class)
+                .map(|n| eval::squeeze(&n));
+            match (own, named) {
+                (Some(o), Some(n)) if types.primary_chain(o).contains(&n) => Some(o),
+                (_, Some(n)) => types.by_name.get(&n).copied(),
+                _ => None,
+            }
+        };
+        let shape = owner.and_then(|i| types.shape_of(i));
+        // Two vftables cannot overlap: a shape that runs into the next
+        // vftable (and its locator word) is the shape of another of the
+        // class's vfptrs, which the `{for X}` mapping could not tell apart
+        // (a class with several interface bases). It is capped there.
+        let room = vftables
+            .range((rva + 1, String::new())..)
+            .next()
+            .map(|((next, name), _)| {
+                let col = name.starts_with("??_7")
+                    && all_publics.contains(format!("??_R4{}", &name[4..]).as_str());
+                ((next - rva) / ptr).saturating_sub(u32::from(col))
+            })
+            .unwrap_or(u32::MAX);
+        let slots = match shape {
+            Some(s) => {
+                if s == image_slots {
+                    shape_agrees += 1;
+                } else {
+                    shape_differs += 1;
+                }
+                if s > room {
+                    shape_capped += 1;
+                }
+                s.min(room).min(MAX_TRUTH_SLOTS)
+            }
+            None => {
+                no_shape += 1;
+                image_slots
+            }
+        };
+        for i in 0..slots {
+            if let Some(target) = read(rva + i * ptr) {
+                slot_lines.push(format!(
+                    "slot\t{rva:08x}\t{i}\t{target:08x}\ttarget={}",
+                    name_at(target)
+                ));
+            }
+        }
+        universe.insert(class.clone());
+        vt_lines.push(format!(
+            "vtable\t{rva:08x}\t{symbol}\tclass={class}\trtti={}\tslots={slots}\tshape={}\timage={image_slots}\tsymbol={source}",
+            u8::from(rtti),
+            shape.map_or_else(|| "-".to_string(), |s| s.to_string())
+        ));
+    }
+    let data_only = vt_lines
+        .iter()
+        .filter(|l| l.ends_with("symbol=data"))
+        .count();
+    if data_only > 0 {
+        notes.push(format!(
+            "{data_only} vftables named only by a data symbol (internal linkage, no public): in the truth, `symbol=data`"
+        ));
+    }
+    notes.push(format!(
+        "slot counts: LF_VTSHAPE agrees with the image run on {shape_agrees} vftables, disagrees on {shape_differs} (the truth takes VTSHAPE; each vtable line carries both), VTSHAPE runs into the next vftable on {shape_capped} (capped there), no shape on {no_shape} (the image run is taken)"
+    ));
     // Two `??_7` at one address (ICF): one slot list, written once.
     slot_lines.sort();
     slot_lines.dedup();
+    // Every class that introduces a vfptr (`LF_VFUNCTAB`), with its shape.
+    for key in &universe {
+        if let Some(&index) = types.full.get(key)
+            && types.has_vfunctab(index)
+        {
+            lines.insert(format!(
+                "vfptr\t{key}\toffset=0\tshape={}",
+                types
+                    .shape_of(index)
+                    .map_or_else(|| "-".to_string(), |s| s.to_string())
+            ));
+        }
+    }
 
     // The classes with a vftable, and what their records say.
     let mut vmethods_by_class: BTreeMap<String, Vec<VMethod>> = BTreeMap::new();
@@ -1402,6 +1630,26 @@ fn extract_truth(
         }
         vmethods_by_class.insert(key.clone(), vmethods_of(&types, &fields));
     }
+    // The classes with code in the image and no vftable: a procedure's scope
+    // that names a full class record outside the universe.
+    let polymorphic: BTreeSet<String> = universe
+        .iter()
+        .filter_map(|k| types.full.get(k))
+        .filter_map(|i| match types.data(*i) {
+            Some(pdb::TypeData::Class(c)) => Some(eval::squeeze(&c.name.to_string())),
+            _ => None,
+        })
+        .collect();
+    for names in symbols.procedures.values() {
+        for n in names {
+            if let Some((scope, _)) = n.rsplit_once("::") {
+                let scope = eval::squeeze(scope);
+                if types.by_name.contains_key(&scope) && !polymorphic.contains(&scope) {
+                    lines.insert(format!("npclass\t{scope}"));
+                }
+            }
+        }
+    }
     if no_class > 0 {
         notes.push(format!(
             "{no_class} `??_7` names with no class the key reads (left out)"
@@ -1416,14 +1664,18 @@ fn extract_truth(
     // override's the slot of the first base method of its name.
     for (key, methods) in &vmethods_by_class {
         for m in methods {
+            // The vfptr a slot index counts in is the one of the class that
+            // introduced the method: `vfptr=` names it.
             let slot = match m.vtable_offset {
-                Some(off) => Some(off / ptr),
+                Some(off) => Some((off / ptr, key.clone())),
                 None => inherited_slot(&types, key, &m.name, &bases_by_class, ptr),
             };
             lines.insert(format!(
-                "vmethod\t{key}\t{}\tslot={}\tintro={}\tpure={}\tproto={}",
+                "vmethod\t{key}\t{}\tslot={}\tvfptr={}\tintro={}\tpure={}\tproto={}",
                 m.name,
-                slot.map_or_else(|| "?".to_string(), |s| s.to_string()),
+                slot.as_ref()
+                    .map_or_else(|| "?".to_string(), |(s, _)| s.to_string()),
+                slot.as_ref().map_or("?", |(_, host)| host.as_str()),
                 u8::from(m.intro),
                 u8::from(m.pure),
                 m.proto
@@ -1521,7 +1773,7 @@ fn inherited_slot(
     name: &str,
     bases_by_class: &BTreeMap<String, Vec<String>>,
     ptr: u32,
-) -> Option<u32> {
+) -> Option<(u32, String)> {
     let mut queue: std::collections::VecDeque<String> =
         bases_of(types, class, bases_by_class).into();
     let mut seen = BTreeSet::new();
@@ -1540,7 +1792,7 @@ fn inherited_slot(
             // A destructor overrides its base's destructor, whose name differs.
             let same = m.name == name || (m.name.starts_with('~') && name.starts_with('~'));
             if same && let Some(off) = m.vtable_offset {
-                return Some(off / ptr);
+                return Some((off / ptr, base));
             }
         }
         queue.extend(bases_of(types, &base, bases_by_class));
@@ -1573,4 +1825,12 @@ fn bases_of(
             _ => None,
         })
         .collect()
+}
+
+/// The class a vftable's `{for `X'}` names, from its demangled text: the
+/// last name in the path (`{for `A's `B'}` -> `B`).
+fn for_class(text: &str) -> Option<String> {
+    let inner = text.split("{for `").nth(1)?;
+    let inner = inner.split("'}").next()?;
+    Some(inner.rsplit('`').next()?.to_string())
 }

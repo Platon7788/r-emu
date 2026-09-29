@@ -90,6 +90,17 @@ public:
     UObject* Default;
 };
 
+// An exported non-polymorphic class, as UE2 exports FString: its members
+// are named in the export table, and it has no vftable.
+class CORE_API FString {
+public:
+    FString();
+    ~FString();
+    int Len() const;
+    const char* Data;
+    int Num;
+};
+
 class ENGINE_API AActor : public UObject {
 public:
     AActor();
@@ -173,6 +184,10 @@ void AActor::PostBeginPlay() { Location[1] = 1.0f; }
 APawn::APawn() : Health(100) {}
 void APawn::Tick(float delta) { AActor::Tick(delta); Health -= 1; }
 void APawn::PossessedBy(AActor* controller) { Owner = controller; }
+
+FString::FString() : Data(0), Num(0) {}
+FString::~FString() { Num = -1; }
+int FString::Len() const { return Num; }
 
 UEngine::UEngine() : TickCount(0) {}
 int UEngine::Exec(const char* cmd) { return cmd[0] == 'Q'; }

@@ -146,6 +146,19 @@ pub struct Truth {
     /// (vtable rva, index, target rva).
     pub slots: BTreeSet<(u32, u32, u32)>,
     pub sites: Vec<TruthSite>,
+    /// (derived, virtual base) -> (vbptr offset, index in the vbtable), the
+    /// PDB's `LF_VBCLASS` of a direct virtual base.
+    pub vbases: BTreeMap<(String, String), (i64, i64)>,
+    /// Class -> its `LF_VTSHAPE` count, for each class whose field list
+    /// introduces a vfptr (`LF_VFUNCTAB`).
+    pub vfptrs: BTreeMap<String, Option<u32>>,
+    /// (class, the class whose vfptr the slot counts in, slot) of every
+    /// virtual method with a prototype: one entry per slot, so a slot a
+    /// destructor and its `__vecDelDtor` share counts once.
+    pub slot_protos: BTreeSet<(String, String, u32)>,
+    /// Squeezed display names of the classes with code in the image and no
+    /// vftable (`npclass`): real classes no vftable-based reader can see.
+    pub npclasses: BTreeSet<String>,
 }
 
 fn named<'a>(fields: &'a [&'a str], key: &str) -> Option<&'a str> {
@@ -192,10 +205,24 @@ impl Truth {
                     truth
                         .bases
                         .insert((at(1)?.to_string(), at(2)?.to_string(), virtual_), offset);
+                    let vbptr = named(&fields, "vbptr").and_then(|o| o.parse().ok());
+                    let vbindex = named(&fields, "vbindex").and_then(|o| o.parse().ok());
+                    if let (true, Some(p), Some(i)) = (virtual_, vbptr, vbindex) {
+                        truth
+                            .vbases
+                            .insert((at(1)?.to_string(), at(2)?.to_string()), (p, i));
+                    }
                 }
                 "vmethod" => {
                     let slot = named(&fields, "slot").and_then(|s| s.parse().ok());
                     let proto = named(&fields, "proto").unwrap_or("").to_string();
+                    if let (Some(slot), Some(host)) = (slot, named(&fields, "vfptr"))
+                        && !proto.is_empty()
+                    {
+                        truth
+                            .slot_protos
+                            .insert((at(1)?.to_string(), host.to_string(), slot));
+                    }
                     truth
                         .vmethods
                         .push((at(1)?.to_string(), at(2)?.to_string(), slot, proto));
@@ -244,6 +271,13 @@ impl Truth {
                         slot,
                         targets,
                     });
+                }
+                "vfptr" => {
+                    let shape = named(&fields, "shape").and_then(|s| s.parse().ok());
+                    truth.vfptrs.insert(at(1)?.to_string(), shape);
+                }
+                "npclass" => {
+                    truth.npclasses.insert(at(1)?.to_string());
                 }
                 other => return Err(bad(&format!("unknown record `{other}`"))),
             }
@@ -326,6 +360,9 @@ pub struct Answers {
     pub classes: BTreeMap<Source, BTreeSet<String>>,
     /// (derived, base, virtual) -> the offset when `Fixed`.
     pub edges: BTreeMap<(String, String, bool), Option<i64>>,
+    /// (derived, virtual base, vbptr offset, index in the vbtable): the
+    /// `PMD` of each virtual base RTTI states (`vdisp` / 4).
+    pub vbase_pmd: BTreeSet<(String, String, i64, i64)>,
     /// (vtable rva, index, target rva), from RTTI.
     pub slots: BTreeSet<(u32, u32, u32)>,
     /// The words of each exported vftable, read while they are code
@@ -378,6 +415,20 @@ pub fn answers(image: &PeImage) -> Answers {
                     BaseOffset::Fixed(o) if !b.is_virtual => Some(o),
                     _ => None,
                 };
+                if let BaseOffset::ThroughVbtable {
+                    vbtable_offset_in_object,
+                    index_in_vbtable,
+                    ..
+                } = b.offset
+                    && b.is_virtual
+                {
+                    out.vbase_pmd.insert((
+                        derived.clone(),
+                        class_key_of_unique(&base_class.raw_name),
+                        i64::from(vbtable_offset_in_object),
+                        i64::from(index_in_vbtable) / 4,
+                    ));
+                }
                 out.edges.insert(
                     (
                         derived.clone(),
@@ -543,8 +594,10 @@ pub fn score(truth: &Truth, answers: &Answers, types: Option<&SiteTypes>) -> Sco
     };
     let universe = truth.vtable_classes();
 
-    // classes named, by display name.
-    let truth_classes: BTreeSet<String> = universe
+    // classes named, by display name: the classes with a vftable and the
+    // classes with code in the image and none (`npclass`), so a reader
+    // that names a real non-polymorphic class is not charged for it.
+    let mut truth_classes: BTreeSet<String> = universe
         .iter()
         .map(|k| {
             truth
@@ -553,6 +606,7 @@ pub fn score(truth: &Truth, answers: &Answers, types: Option<&SiteTypes>) -> Sco
                 .map_or_else(|| (*k).to_string(), |(name, _)| squeeze(name))
         })
         .collect();
+    truth_classes.extend(truth.npclasses.iter().cloned());
     for source in [Source::Rtti, Source::Export] {
         let claims = answers.classes.get(&source).cloned().unwrap_or_default();
         put("classes", source.name(), Count::of(&truth_classes, &claims));
@@ -617,17 +671,30 @@ pub fn score(truth: &Truth, answers: &Answers, types: Option<&SiteTypes>) -> Sco
         .collect();
     put("edge-offsets", "rtti", Count::of(&truth_off, &claim_off));
 
+    // virtual-base displacements: (derived, base, vbptr, vbtable index).
+    let truth_pmd: BTreeSet<(String, String, i64, i64)> = truth
+        .vbases
+        .iter()
+        .filter(|((d, _), _)| universe.contains(d.as_str()))
+        .map(|((d, b), (p, i))| (d.clone(), b.clone(), *p, *i))
+        .collect();
+    let claim_pmd: BTreeSet<(String, String, i64, i64)> = answers
+        .vbase_pmd
+        .iter()
+        .filter(|(d, _, _, _)| universe.contains(d.as_str()))
+        .cloned()
+        .collect();
+    put("vbase-pmd", "rtti", Count::of(&truth_pmd, &claim_pmd));
+
     // slot to function.
     put("slots", "rtti", Count::of(&truth.slots, &answers.slots));
 
     // Slot prototypes and field offsets: rdex answers none of them today.
     // The truth is counted so the zero has a denominator.
     let protos = truth
-        .vmethods
+        .slot_protos
         .iter()
-        .filter(|(c, _, slot, proto)| {
-            universe.contains(c.as_str()) && slot.is_some() && !proto.is_empty()
-        })
+        .filter(|(c, _, _)| universe.contains(c.as_str()))
         .count();
     put(
         "slot-protos",

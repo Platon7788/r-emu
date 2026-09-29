@@ -41,9 +41,10 @@ const CLASS_EVAL: &[&str] = &[
 
 /// The configurations whose binaries are committed and replayed by the gate.
 /// Every x86 /GR- build of both programs first (the owner's targets are
-/// Unreal Engine 2 x86 modules built with /GR-), then the executable's two x86
-/// /GR builds and the DLL's /O2 one, and the executable's two x64 /O2 builds, so the replay
-/// holds both RTTI settings and both widths. 200 KiB in all at most
+/// Unreal Engine 2 x86 modules built with /GR-), then the x86 /GR /O2 build
+/// of each program, and the executable's x64 /GR /Od, /GR /O2 and /GR- /O2
+/// builds, so the replay holds both RTTI settings, both widths and both
+/// opt levels at each width. 200 KiB in all at most
 /// (`tests/class_witness_replay.rs` holds the sum); the rest are rebuilt
 /// by this command, and their truth is committed all the same.
 pub(crate) const PINNED: &[&str] = &[
@@ -51,9 +52,9 @@ pub(crate) const PINNED: &[&str] = &[
     "witness-x86-nogr-o2",
     "exports-x86-nogr-od",
     "exports-x86-nogr-o2",
-    "witness-x86-gr-od",
     "witness-x86-gr-o2",
     "exports-x86-gr-o2",
+    "witness-x64-gr-od",
     "witness-x64-gr-o2",
     "witness-x64-nogr-o2",
 ];
@@ -293,17 +294,17 @@ fn build_witness() -> Result<String, String> {
     let vcvarsall = vcvarsall()?;
     let scratch = root.join("target").join("class-witness");
     std::fs::create_dir_all(&scratch).map_err(|e| format!("{}: {e}", scratch.display()))?;
-    let bin_dir = witness.join("bin");
-    let truth_dir = witness.join("truth");
+    // Everything is written to a staging directory first and swapped in
+    // only once every configuration built and read back: a failed run
+    // leaves the committed witness exactly as it was.
+    let staging = scratch.join("staging");
+    if staging.exists() {
+        std::fs::remove_dir_all(&staging).map_err(|e| format!("{}: {e}", staging.display()))?;
+    }
+    let bin_dir = staging.join("bin");
+    let truth_dir = staging.join("truth");
     std::fs::create_dir_all(&bin_dir).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&truth_dir).map_err(|e| e.to_string())?;
-    // A binary no longer pinned must not linger beside the ones that are.
-    for entry in std::fs::read_dir(&bin_dir)
-        .map_err(|e| e.to_string())?
-        .flatten()
-    {
-        let _ = std::fs::remove_file(entry.path());
-    }
     let mut envs: BTreeMap<&str, BTreeMap<String, String>> = BTreeMap::new();
     let mut manifest = String::from(
         "# The class witness's manifest (task CLASS-EVAL): written by `cargo xtask class-witness`. Each binary line names a configuration, the flags it was built with, the tools that built it, its size and SHA-256, and whether it is pinned (committed as bin/<config>.bin and replayed by tests/class_witness_replay.rs, which checks the digest before it trusts truth/<config>.tsv). An unpinned binary is rebuilt by the command; its truth is committed all the same.\n",
@@ -321,6 +322,13 @@ fn build_witness() -> Result<String, String> {
             .join("src")
             .join(format!("{}.cpp", config.program.stem));
         let dir = scratch.join(&name);
+        // A fresh directory every time: cl appends a compile's types to the
+        // `/Fd` PDB already there, and the linker then carries a stale
+        // definition beside the new one (measured: a class edited between two
+        // runs had both field lists in the PDB, and the truth read the old).
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
         std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let cl_exe = tool_in(env, "cl.exe")?;
         let link_exe = tool_in(env, "link.exe")?;
@@ -386,12 +394,42 @@ fn build_witness() -> Result<String, String> {
         ));
         built += 1;
     }
-    let path = witness.join("manifest.tsv");
+    let path = staging.join("manifest.tsv");
     std::fs::write(&path, manifest).map_err(|e| format!("{}: {e}", path.display()))?;
+    swap_in(&staging, &witness, &scratch)?;
     Ok(format!(
         "{built} configurations built, {} pinned ({pinned_bytes} bytes) in {WITNESS_DIR}/bin; truth in {WITNESS_DIR}/truth, manifest {WITNESS_DIR}/manifest.tsv; PDBs and unpinned binaries under target/class-witness/",
         PINNED.len()
     ))
+}
+
+/// Replace `bin/`, `truth/` and `manifest.tsv` under `witness` with the
+/// staged ones. Each committed directory is first moved aside (never
+/// deleted before its replacement is in place) and removed only after the
+/// staged one took its name; a failed rename moves it back.
+fn swap_in(staging: &Path, witness: &Path, scratch: &Path) -> Result<(), String> {
+    for dir in ["bin", "truth"] {
+        let live = witness.join(dir);
+        let aside = scratch.join(format!("replaced-{dir}"));
+        if aside.exists() {
+            std::fs::remove_dir_all(&aside).map_err(|e| format!("{}: {e}", aside.display()))?;
+        }
+        if live.exists() {
+            std::fs::rename(&live, &aside).map_err(|e| format!("{}: {e}", live.display()))?;
+        }
+        if let Err(e) = std::fs::rename(staging.join(dir), &live) {
+            if aside.exists() {
+                let _ = std::fs::rename(&aside, &live);
+            }
+            return Err(format!("{}: {e}", live.display()));
+        }
+        if aside.exists() {
+            std::fs::remove_dir_all(&aside).map_err(|e| format!("{}: {e}", aside.display()))?;
+        }
+    }
+    std::fs::copy(staging.join("manifest.tsv"), witness.join("manifest.tsv"))
+        .map_err(|e| format!("manifest.tsv: {e}"))?;
+    Ok(())
 }
 
 /// The full `cargo` argument list for `class-eval`, with the caller's

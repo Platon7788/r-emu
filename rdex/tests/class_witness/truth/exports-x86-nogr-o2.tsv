@@ -46,146 +46,170 @@ field	UStruct@@	Children	offset=20	width=4	type=UField*
 field	UStruct@@	PropertiesSize	offset=24	width=4	type=int
 field	exception@std@@	_Data	offset=4	width=8	type=__std_exception_data
 field	type_info@@	_Data	offset=4	width=8	type=__std_type_info_data
-vmethod	?$TBox@H@@	Get	slot=1	intro=1	pure=0	proto=int __thiscall ()
-vmethod	?$TBox@H@@	__vecDelDtor	slot=0	intro=1	pure=0	proto=void* __thiscall (unsigned int)
-vmethod	?$TBox@H@@	~TBox<int>	slot=0	intro=1	pure=0	proto=void __thiscall ()
-vmethod	AActor@@	Destroy	slot=2	intro=0	pure=0	proto=void __thiscall ()
-vmethod	AActor@@	PostBeginPlay	slot=5	intro=1	pure=0	proto=void __thiscall ()
-vmethod	AActor@@	Tick	slot=4	intro=1	pure=0	proto=void __thiscall (float)
-vmethod	AActor@@	__vecDelDtor	slot=0	intro=1	pure=0	proto=void* __thiscall (unsigned int)
-vmethod	AActor@@	~AActor	slot=0	intro=0	pure=0	proto=void __thiscall ()
-vmethod	APawn@@	PossessedBy	slot=6	intro=1	pure=0	proto=void __thiscall (AActor*)
-vmethod	APawn@@	Tick	slot=4	intro=0	pure=0	proto=void __thiscall (float)
-vmethod	APawn@@	__vecDelDtor	slot=0	intro=1	pure=0	proto=void* __thiscall (unsigned int)
-vmethod	APawn@@	~APawn	slot=0	intro=0	pure=0	proto=void __thiscall ()
-vmethod	FArchive@@	Serialize	slot=1	intro=1	pure=0	proto=FArchive& __thiscall (void*,int)
-vmethod	FArchive@@	__vecDelDtor	slot=0	intro=1	pure=0	proto=void* __thiscall (unsigned int)
-vmethod	FArchive@@	operator<<	slot=2	intro=1	pure=0	proto=FArchive& __thiscall (UObject*&)
-vmethod	FArchive@@	~FArchive	slot=0	intro=1	pure=0	proto=void __thiscall ()
-vmethod	FExec@@	Exec	slot=0	intro=1	pure=1	proto=int __thiscall (const char*)
-vmethod	UClass@@	Link	slot=5	intro=0	pure=0	proto=void __thiscall (FArchive&)
-vmethod	UClass@@	__vecDelDtor	slot=0	intro=1	pure=0	proto=void* __thiscall (unsigned int)
-vmethod	UClass@@	~UClass	slot=0	intro=0	pure=0	proto=void __thiscall ()
-vmethod	UEngine@@	Exec	slot=0	intro=0	pure=0	proto=int __thiscall (const char*)
-vmethod	UEngine@@	Init	slot=4	intro=1	pure=0	proto=void __thiscall ()
-vmethod	UEngine@@	__vecDelDtor	slot=0	intro=1	pure=0	proto=void* __thiscall (unsigned int)
-vmethod	UEngine@@	~UEngine	slot=0	intro=0	pure=0	proto=void __thiscall ()
-vmethod	UField@@	Bind	slot=4	intro=1	pure=0	proto=void __thiscall ()
-vmethod	UField@@	Serialize	slot=1	intro=0	pure=0	proto=void __thiscall (FArchive&)
-vmethod	UField@@	__vecDelDtor	slot=0	intro=1	pure=0	proto=void* __thiscall (unsigned int)
-vmethod	UField@@	~UField	slot=0	intro=0	pure=0	proto=void __thiscall ()
-vmethod	UIntProperty@@	CopyValue	slot=6	intro=0	pure=0	proto=void __thiscall (void*,const void*)
-vmethod	UIntProperty@@	GetSize	slot=5	intro=0	pure=0	proto=int __thiscall ()
-vmethod	UIntProperty@@	__vecDelDtor	slot=0	intro=1	pure=0	proto=void* __thiscall (unsigned int)
-vmethod	UIntProperty@@	~UIntProperty	slot=0	intro=0	pure=0	proto=void __thiscall ()
-vmethod	UObject@@	Destroy	slot=2	intro=1	pure=0	proto=void __thiscall ()
-vmethod	UObject@@	IsA	slot=3	intro=1	pure=0	proto=int __thiscall (const char*)
-vmethod	UObject@@	Serialize	slot=1	intro=1	pure=0	proto=void __thiscall (FArchive&)
-vmethod	UObject@@	__vecDelDtor	slot=0	intro=1	pure=0	proto=void* __thiscall (unsigned int)
-vmethod	UObject@@	~UObject	slot=0	intro=1	pure=0	proto=void __thiscall ()
-vmethod	UProperty@@	CopyValue	slot=6	intro=1	pure=0	proto=void __thiscall (void*,const void*)
-vmethod	UProperty@@	GetSize	slot=5	intro=1	pure=1	proto=int __thiscall ()
-vmethod	UProperty@@	__vecDelDtor	slot=0	intro=1	pure=0	proto=void* __thiscall (unsigned int)
-vmethod	UProperty@@	~UProperty	slot=0	intro=0	pure=0	proto=void __thiscall ()
-vmethod	UStruct@@	Bind	slot=4	intro=0	pure=0	proto=void __thiscall ()
-vmethod	UStruct@@	Link	slot=5	intro=1	pure=0	proto=void __thiscall (FArchive&)
-vmethod	UStruct@@	Serialize	slot=1	intro=0	pure=0	proto=void __thiscall (FArchive&)
-vmethod	UStruct@@	__vecDelDtor	slot=0	intro=1	pure=0	proto=void* __thiscall (unsigned int)
-vmethod	UStruct@@	~UStruct	slot=0	intro=0	pure=0	proto=void __thiscall ()
-vmethod	bad_alloc@std@@	__vecDelDtor	slot=0	intro=1	pure=0	proto=void* __thiscall (unsigned int)
-vmethod	bad_alloc@std@@	~bad_alloc	slot=0	intro=0	pure=0	proto=void __thiscall ()
-vmethod	bad_array_new_length@std@@	__vecDelDtor	slot=0	intro=1	pure=0	proto=void* __thiscall (unsigned int)
-vmethod	bad_array_new_length@std@@	~bad_array_new_length	slot=0	intro=0	pure=0	proto=void __thiscall ()
-vmethod	exception@std@@	__vecDelDtor	slot=0	intro=1	pure=0	proto=void* __thiscall (unsigned int)
-vmethod	exception@std@@	what	slot=1	intro=1	pure=0	proto=const char* __thiscall ()
-vmethod	exception@std@@	~exception	slot=0	intro=1	pure=0	proto=void __thiscall ()
-vmethod	type_info@@	__vecDelDtor	slot=0	intro=1	pure=0	proto=void* __thiscall (unsigned int)
-vmethod	type_info@@	~type_info	slot=0	intro=1	pure=0	proto=void __thiscall ()
-vtable	000040a8	??_7FArchive@@6B@	class=FArchive@@	rtti=0	slots=3
-vtable	000040b4	??_7FExec@@6B@	class=FExec@@	rtti=0	slots=1
-vtable	000040b8	??_7UObject@@6B@	class=UObject@@	rtti=0	slots=4
-vtable	000040c8	??_7UField@@6B@	class=UField@@	rtti=0	slots=5
-vtable	000040dc	??_7UProperty@@6B@	class=UProperty@@	rtti=0	slots=7
-vtable	000040f8	??_7UIntProperty@@6B@	class=UIntProperty@@	rtti=0	slots=7
-vtable	00004114	??_7UStruct@@6B@	class=UStruct@@	rtti=0	slots=6
-vtable	0000412c	??_7UClass@@6B@	class=UClass@@	rtti=0	slots=6
-vtable	00004144	??_7AActor@@6B@	class=AActor@@	rtti=0	slots=6
-vtable	0000415c	??_7APawn@@6B@	class=APawn@@	rtti=0	slots=7
-vtable	00004178	??_7UEngine@@6BUObject@@@	class=UEngine@@	rtti=0	slots=5
-vtable	0000418c	??_7UEngine@@6BFExec@@@	class=UEngine@@	rtti=0	slots=1
-vtable	00004190	??_7?$TBox@H@@6B@	class=?$TBox@H@@	rtti=0	slots=2
-vtable	000041a0	??_7exception@std@@6B@	class=exception@std@@	rtti=1	slots=2
-vtable	000041c0	??_7bad_alloc@std@@6B@	class=bad_alloc@std@@	rtti=1	slots=2
-vtable	000041dc	??_7bad_array_new_length@std@@6B@	class=bad_array_new_length@std@@	rtti=1	slots=2
-vtable	00004200	??_7type_info@@6B@	class=type_info@@	rtti=1	slots=1
-slot	000040a8	0	00001970	target=FArchive::`vector deleting destructor'
-slot	000040a8	1	00001e30	target=FArchive::Serialize
-slot	000040a8	2	00001750	target=FArchive::operator<<
-slot	000040b4	0	000031ec	target=[thunk]_purecall
-slot	000040b8	0	00001c40	target=UObject::`vector deleting destructor'
-slot	000040b8	1	00001e70	target=UObject::Serialize
-slot	000040b8	2	00001d80	target=UObject::Destroy
-slot	000040b8	3	00001dd0	target=UObject::IsA
-slot	000040c8	0	00001ad0	target=UField::`vector deleting destructor'
-slot	000040c8	1	00001e40	target=UField::Serialize
-slot	000040c8	2	00001d80	target=UObject::Destroy
-slot	000040c8	3	00001dd0	target=UObject::IsA
-slot	000040c8	4	00001d00	target=UField::Bind
-slot	000040dc	0	00001b80	target=UIntProperty::`vector deleting destructor'
-slot	000040dc	1	00001e40	target=UField::Serialize
-slot	000040dc	2	00001d80	target=UObject::Destroy
-slot	000040dc	3	00001dd0	target=UObject::IsA
-slot	000040dc	4	00001d00	target=UField::Bind
-slot	000040dc	5	000031ec	target=[thunk]_purecall
-slot	000040dc	6	00001d30	target=UProperty::CopyValue
-slot	000040f8	0	00001b80	target=UIntProperty::`vector deleting destructor'
-slot	000040f8	1	00001e40	target=UField::Serialize
-slot	000040f8	2	00001d80	target=UObject::Destroy
-slot	000040f8	3	00001dd0	target=UObject::IsA
-slot	000040f8	4	00001d00	target=UField::Bind
-slot	000040f8	5	00001db0	target=UIntProperty::GetSize
-slot	000040f8	6	00001d20	target=UIntProperty::CopyValue
-slot	00004114	0	00001b80	target=UIntProperty::`vector deleting destructor'
-slot	00004114	1	00001e80	target=UStruct::Serialize
-slot	00004114	2	00001d80	target=UObject::Destroy
-slot	00004114	3	00001dd0	target=UObject::IsA
-slot	00004114	4	00001d10	target=UStruct::Bind
-slot	00004114	5	00001e00	target=UStruct::Link
-slot	0000412c	0	000018c0	target=APawn::`vector deleting destructor'
-slot	0000412c	1	00001e80	target=UStruct::Serialize
-slot	0000412c	2	00001d80	target=UObject::Destroy
-slot	0000412c	3	00001dd0	target=UObject::IsA
-slot	0000412c	4	00001d10	target=UStruct::Bind
-slot	0000412c	5	00001de0	target=UClass::Link
-slot	00004144	0	00001810	target=AActor::`vector deleting destructor'
-slot	00004144	1	00001e70	target=UObject::Serialize
-slot	00004144	2	00001d70	target=AActor::Destroy
-slot	00004144	3	00001dd0	target=UObject::IsA
-slot	00004144	4	00001ec0	target=AActor::Tick
-slot	00004144	5	00001e20	target=AActor::PostBeginPlay
-slot	0000415c	0	000018c0	target=APawn::`vector deleting destructor'
-slot	0000415c	1	00001e70	target=UObject::Serialize
-slot	0000415c	2	00001d70	target=AActor::Destroy
-slot	0000415c	3	00001dd0	target=UObject::IsA
-slot	0000415c	4	00001ee0	target=APawn::Tick
-slot	0000415c	5	00001e20	target=AActor::PostBeginPlay
-slot	0000415c	6	00001e10	target=APawn::PossessedBy
-slot	00004178	0	00001a20	target=UEngine::`vector deleting destructor'
-slot	00004178	1	00001e70	target=UObject::Serialize
-slot	00004178	2	00001d80	target=UObject::Destroy
-slot	00004178	3	00001dd0	target=UObject::IsA
-slot	00004178	4	00001dc0	target=UEngine::Init
-slot	0000418c	0	00001d90	target=UEngine::Exec
-slot	00004190	0	00001760	target=TBox<int>::`vector deleting destructor'
-slot	00004190	1	00001da0	target=TBox<int>::Get
-slot	000041a0	0	000028a0	target=std::bad_alloc::`scalar deleting destructor'
-slot	000041a0	1	00002910	target=std::exception::what
-slot	000041c0	0	000028a0	target=std::bad_alloc::`scalar deleting destructor'
-slot	000041c0	1	00002910	target=std::exception::what
-slot	000041dc	0	000028a0	target=std::bad_alloc::`scalar deleting destructor'
-slot	000041dc	1	00002910	target=std::exception::what
-slot	00004200	0	00002e70	target=type_info::`scalar deleting destructor'
-site	tick	call=00001f7c	slot=4	targets=00001ec0,00001ee0	names=AActor::Tick;APawn::Tick
-site	serialize	call=00001f34	slot=1	targets=00001e70,00001e40,00001e80	names=UObject::Serialize;UField::Serialize;UStruct::Serialize
-site	exec	call=00001f14	slot=0	targets=00001d90	names=UEngine::Exec
-site	get_size	call=00001f50	slot=5	targets=00001db0	names=UIntProperty::GetSize
+npclass	FString
+vfptr	?$TBox@H@@	offset=0	shape=2
+vfptr	FArchive@@	offset=0	shape=3
+vfptr	FExec@@	offset=0	shape=1
+vfptr	UObject@@	offset=0	shape=4
+vfptr	exception@std@@	offset=0	shape=2
+vfptr	type_info@@	offset=0	shape=1
+vmethod	?$TBox@H@@	Get	slot=1	vfptr=?$TBox@H@@	intro=1	pure=0	proto=int __thiscall ()
+vmethod	?$TBox@H@@	__vecDelDtor	slot=0	vfptr=?$TBox@H@@	intro=1	pure=0	proto=void* __thiscall (unsigned int)
+vmethod	?$TBox@H@@	~TBox<int>	slot=0	vfptr=?$TBox@H@@	intro=1	pure=0	proto=void __thiscall ()
+vmethod	AActor@@	Destroy	slot=2	vfptr=UObject@@	intro=0	pure=0	proto=void __thiscall ()
+vmethod	AActor@@	PostBeginPlay	slot=5	vfptr=AActor@@	intro=1	pure=0	proto=void __thiscall ()
+vmethod	AActor@@	Tick	slot=4	vfptr=AActor@@	intro=1	pure=0	proto=void __thiscall (float)
+vmethod	AActor@@	__vecDelDtor	slot=0	vfptr=AActor@@	intro=1	pure=0	proto=void* __thiscall (unsigned int)
+vmethod	AActor@@	~AActor	slot=0	vfptr=UObject@@	intro=0	pure=0	proto=void __thiscall ()
+vmethod	APawn@@	PossessedBy	slot=6	vfptr=APawn@@	intro=1	pure=0	proto=void __thiscall (AActor*)
+vmethod	APawn@@	Tick	slot=4	vfptr=AActor@@	intro=0	pure=0	proto=void __thiscall (float)
+vmethod	APawn@@	__vecDelDtor	slot=0	vfptr=APawn@@	intro=1	pure=0	proto=void* __thiscall (unsigned int)
+vmethod	APawn@@	~APawn	slot=0	vfptr=UObject@@	intro=0	pure=0	proto=void __thiscall ()
+vmethod	FArchive@@	Serialize	slot=1	vfptr=FArchive@@	intro=1	pure=0	proto=FArchive& __thiscall (void*,int)
+vmethod	FArchive@@	__vecDelDtor	slot=0	vfptr=FArchive@@	intro=1	pure=0	proto=void* __thiscall (unsigned int)
+vmethod	FArchive@@	operator<<	slot=2	vfptr=FArchive@@	intro=1	pure=0	proto=FArchive& __thiscall (UObject*&)
+vmethod	FArchive@@	~FArchive	slot=0	vfptr=FArchive@@	intro=1	pure=0	proto=void __thiscall ()
+vmethod	FExec@@	Exec	slot=0	vfptr=FExec@@	intro=1	pure=1	proto=int __thiscall (const char*)
+vmethod	UClass@@	Link	slot=5	vfptr=UStruct@@	intro=0	pure=0	proto=void __thiscall (FArchive&)
+vmethod	UClass@@	__vecDelDtor	slot=0	vfptr=UClass@@	intro=1	pure=0	proto=void* __thiscall (unsigned int)
+vmethod	UClass@@	~UClass	slot=0	vfptr=UObject@@	intro=0	pure=0	proto=void __thiscall ()
+vmethod	UEngine@@	Exec	slot=0	vfptr=FExec@@	intro=0	pure=0	proto=int __thiscall (const char*)
+vmethod	UEngine@@	Init	slot=4	vfptr=UEngine@@	intro=1	pure=0	proto=void __thiscall ()
+vmethod	UEngine@@	__vecDelDtor	slot=0	vfptr=UEngine@@	intro=1	pure=0	proto=void* __thiscall (unsigned int)
+vmethod	UEngine@@	~UEngine	slot=0	vfptr=UObject@@	intro=0	pure=0	proto=void __thiscall ()
+vmethod	UField@@	Bind	slot=4	vfptr=UField@@	intro=1	pure=0	proto=void __thiscall ()
+vmethod	UField@@	Serialize	slot=1	vfptr=UObject@@	intro=0	pure=0	proto=void __thiscall (FArchive&)
+vmethod	UField@@	__vecDelDtor	slot=0	vfptr=UField@@	intro=1	pure=0	proto=void* __thiscall (unsigned int)
+vmethod	UField@@	~UField	slot=0	vfptr=UObject@@	intro=0	pure=0	proto=void __thiscall ()
+vmethod	UIntProperty@@	CopyValue	slot=6	vfptr=UProperty@@	intro=0	pure=0	proto=void __thiscall (void*,const void*)
+vmethod	UIntProperty@@	GetSize	slot=5	vfptr=UProperty@@	intro=0	pure=0	proto=int __thiscall ()
+vmethod	UIntProperty@@	__vecDelDtor	slot=0	vfptr=UIntProperty@@	intro=1	pure=0	proto=void* __thiscall (unsigned int)
+vmethod	UIntProperty@@	~UIntProperty	slot=0	vfptr=UObject@@	intro=0	pure=0	proto=void __thiscall ()
+vmethod	UObject@@	Destroy	slot=2	vfptr=UObject@@	intro=1	pure=0	proto=void __thiscall ()
+vmethod	UObject@@	IsA	slot=3	vfptr=UObject@@	intro=1	pure=0	proto=int __thiscall (const char*)
+vmethod	UObject@@	Serialize	slot=1	vfptr=UObject@@	intro=1	pure=0	proto=void __thiscall (FArchive&)
+vmethod	UObject@@	__vecDelDtor	slot=0	vfptr=UObject@@	intro=1	pure=0	proto=void* __thiscall (unsigned int)
+vmethod	UObject@@	~UObject	slot=0	vfptr=UObject@@	intro=1	pure=0	proto=void __thiscall ()
+vmethod	UProperty@@	CopyValue	slot=6	vfptr=UProperty@@	intro=1	pure=0	proto=void __thiscall (void*,const void*)
+vmethod	UProperty@@	GetSize	slot=5	vfptr=UProperty@@	intro=1	pure=1	proto=int __thiscall ()
+vmethod	UProperty@@	__vecDelDtor	slot=0	vfptr=UProperty@@	intro=1	pure=0	proto=void* __thiscall (unsigned int)
+vmethod	UProperty@@	~UProperty	slot=0	vfptr=UObject@@	intro=0	pure=0	proto=void __thiscall ()
+vmethod	UStruct@@	Bind	slot=4	vfptr=UField@@	intro=0	pure=0	proto=void __thiscall ()
+vmethod	UStruct@@	Link	slot=5	vfptr=UStruct@@	intro=1	pure=0	proto=void __thiscall (FArchive&)
+vmethod	UStruct@@	Serialize	slot=1	vfptr=UObject@@	intro=0	pure=0	proto=void __thiscall (FArchive&)
+vmethod	UStruct@@	__vecDelDtor	slot=0	vfptr=UStruct@@	intro=1	pure=0	proto=void* __thiscall (unsigned int)
+vmethod	UStruct@@	~UStruct	slot=0	vfptr=UObject@@	intro=0	pure=0	proto=void __thiscall ()
+vmethod	bad_alloc@std@@	__vecDelDtor	slot=0	vfptr=bad_alloc@std@@	intro=1	pure=0	proto=void* __thiscall (unsigned int)
+vmethod	bad_alloc@std@@	~bad_alloc	slot=0	vfptr=exception@std@@	intro=0	pure=0	proto=void __thiscall ()
+vmethod	bad_array_new_length@std@@	__vecDelDtor	slot=0	vfptr=bad_array_new_length@std@@	intro=1	pure=0	proto=void* __thiscall (unsigned int)
+vmethod	bad_array_new_length@std@@	~bad_array_new_length	slot=0	vfptr=exception@std@@	intro=0	pure=0	proto=void __thiscall ()
+vmethod	exception@std@@	__vecDelDtor	slot=0	vfptr=exception@std@@	intro=1	pure=0	proto=void* __thiscall (unsigned int)
+vmethod	exception@std@@	what	slot=1	vfptr=exception@std@@	intro=1	pure=0	proto=const char* __thiscall ()
+vmethod	exception@std@@	~exception	slot=0	vfptr=exception@std@@	intro=1	pure=0	proto=void __thiscall ()
+vmethod	type_info@@	__vecDelDtor	slot=0	vfptr=type_info@@	intro=1	pure=0	proto=void* __thiscall (unsigned int)
+vmethod	type_info@@	~type_info	slot=0	vfptr=type_info@@	intro=1	pure=0	proto=void __thiscall ()
+vtable	000040a8	??_7FArchive@@6B@	class=FArchive@@	rtti=0	slots=3	shape=3	image=3	symbol=public
+vtable	000040a8	FArchive::`vftable'	class=FArchive@@	rtti=0	slots=3	shape=3	image=3	symbol=data
+vtable	000040b4	??_7FExec@@6B@	class=FExec@@	rtti=0	slots=1	shape=1	image=1	symbol=public
+vtable	000040b4	FExec::`vftable'	class=FExec@@	rtti=0	slots=1	shape=1	image=1	symbol=data
+vtable	000040b8	??_7UObject@@6B@	class=UObject@@	rtti=0	slots=4	shape=4	image=4	symbol=public
+vtable	000040b8	UObject::`vftable'	class=UObject@@	rtti=0	slots=4	shape=4	image=4	symbol=data
+vtable	000040c8	??_7UField@@6B@	class=UField@@	rtti=0	slots=5	shape=5	image=5	symbol=public
+vtable	000040c8	UField::`vftable'	class=UField@@	rtti=0	slots=5	shape=5	image=5	symbol=data
+vtable	000040dc	??_7UProperty@@6B@	class=UProperty@@	rtti=0	slots=7	shape=7	image=7	symbol=public
+vtable	000040dc	UProperty::`vftable'	class=UProperty@@	rtti=0	slots=7	shape=7	image=7	symbol=data
+vtable	000040f8	??_7UIntProperty@@6B@	class=UIntProperty@@	rtti=0	slots=7	shape=7	image=7	symbol=public
+vtable	000040f8	UIntProperty::`vftable'	class=UIntProperty@@	rtti=0	slots=7	shape=7	image=7	symbol=data
+vtable	00004114	??_7UStruct@@6B@	class=UStruct@@	rtti=0	slots=6	shape=6	image=6	symbol=public
+vtable	00004114	UStruct::`vftable'	class=UStruct@@	rtti=0	slots=6	shape=6	image=6	symbol=data
+vtable	0000412c	??_7UClass@@6B@	class=UClass@@	rtti=0	slots=6	shape=6	image=6	symbol=public
+vtable	0000412c	UClass::`vftable'	class=UClass@@	rtti=0	slots=6	shape=6	image=6	symbol=data
+vtable	00004144	??_7AActor@@6B@	class=AActor@@	rtti=0	slots=6	shape=6	image=6	symbol=public
+vtable	00004144	AActor::`vftable'	class=AActor@@	rtti=0	slots=6	shape=6	image=6	symbol=data
+vtable	0000415c	??_7APawn@@6B@	class=APawn@@	rtti=0	slots=7	shape=7	image=7	symbol=public
+vtable	0000415c	APawn::`vftable'	class=APawn@@	rtti=0	slots=7	shape=7	image=7	symbol=data
+vtable	00004178	??_7UEngine@@6BUObject@@@	class=UEngine@@	rtti=0	slots=5	shape=5	image=5	symbol=public
+vtable	00004178	UEngine::`vftable'	class=UEngine@@	rtti=0	slots=5	shape=5	image=5	symbol=data
+vtable	0000418c	??_7UEngine@@6BFExec@@@	class=UEngine@@	rtti=0	slots=1	shape=1	image=1	symbol=public
+vtable	0000418c	UEngine::`vftable'	class=UEngine@@	rtti=0	slots=1	shape=5	image=1	symbol=data
+vtable	00004190	??_7?$TBox@H@@6B@	class=?$TBox@H@@	rtti=0	slots=2	shape=2	image=2	symbol=public
+vtable	00004190	TBox<int>::`vftable'	class=?$TBox@H@@	rtti=0	slots=2	shape=2	image=2	symbol=data
+vtable	000041a0	??_7exception@std@@6B@	class=exception@std@@	rtti=1	slots=2	shape=2	image=2	symbol=public
+vtable	000041a0	std::exception::`vftable'	class=exception@std@@	rtti=0	slots=2	shape=2	image=2	symbol=data
+vtable	000041c0	??_7bad_alloc@std@@6B@	class=bad_alloc@std@@	rtti=1	slots=2	shape=2	image=2	symbol=public
+vtable	000041c0	std::bad_alloc::`vftable'	class=bad_alloc@std@@	rtti=0	slots=2	shape=2	image=2	symbol=data
+vtable	000041dc	??_7bad_array_new_length@std@@6B@	class=bad_array_new_length@std@@	rtti=1	slots=2	shape=2	image=2	symbol=public
+vtable	000041dc	std::bad_array_new_length::`vftable'	class=bad_array_new_length@std@@	rtti=0	slots=2	shape=2	image=2	symbol=data
+vtable	00004200	??_7type_info@@6B@	class=type_info@@	rtti=1	slots=1	shape=1	image=1	symbol=public
+vtable	00004200	type_info::`vftable'	class=type_info@@	rtti=0	slots=1	shape=1	image=1	symbol=data
+slot	000040a8	0	000019b0	target=FArchive::`vector deleting destructor'
+slot	000040a8	1	00001e70	target=FArchive::Serialize
+slot	000040a8	2	00001790	target=FArchive::operator<<
+slot	000040b4	0	0000323c	target=[thunk]_purecall
+slot	000040b8	0	00001c80	target=UObject::`vector deleting destructor'
+slot	000040b8	1	00001eb0	target=UObject::Serialize
+slot	000040b8	2	00001dc0	target=UObject::Destroy
+slot	000040b8	3	00001e10	target=UObject::IsA
+slot	000040c8	0	00001b10	target=UField::`vector deleting destructor'
+slot	000040c8	1	00001e80	target=UField::Serialize
+slot	000040c8	2	00001dc0	target=UObject::Destroy
+slot	000040c8	3	00001e10	target=UObject::IsA
+slot	000040c8	4	00001d40	target=UField::Bind
+slot	000040dc	0	00001bc0	target=UIntProperty::`vector deleting destructor'
+slot	000040dc	1	00001e80	target=UField::Serialize
+slot	000040dc	2	00001dc0	target=UObject::Destroy
+slot	000040dc	3	00001e10	target=UObject::IsA
+slot	000040dc	4	00001d40	target=UField::Bind
+slot	000040dc	5	0000323c	target=[thunk]_purecall
+slot	000040dc	6	00001d70	target=UProperty::CopyValue
+slot	000040f8	0	00001bc0	target=UIntProperty::`vector deleting destructor'
+slot	000040f8	1	00001e80	target=UField::Serialize
+slot	000040f8	2	00001dc0	target=UObject::Destroy
+slot	000040f8	3	00001e10	target=UObject::IsA
+slot	000040f8	4	00001d40	target=UField::Bind
+slot	000040f8	5	00001df0	target=UIntProperty::GetSize
+slot	000040f8	6	00001d60	target=UIntProperty::CopyValue
+slot	00004114	0	00001bc0	target=UIntProperty::`vector deleting destructor'
+slot	00004114	1	00001ec0	target=UStruct::Serialize
+slot	00004114	2	00001dc0	target=UObject::Destroy
+slot	00004114	3	00001e10	target=UObject::IsA
+slot	00004114	4	00001d50	target=UStruct::Bind
+slot	00004114	5	00001e40	target=UStruct::Link
+slot	0000412c	0	00001900	target=APawn::`vector deleting destructor'
+slot	0000412c	1	00001ec0	target=UStruct::Serialize
+slot	0000412c	2	00001dc0	target=UObject::Destroy
+slot	0000412c	3	00001e10	target=UObject::IsA
+slot	0000412c	4	00001d50	target=UStruct::Bind
+slot	0000412c	5	00001e20	target=UClass::Link
+slot	00004144	0	00001850	target=AActor::`vector deleting destructor'
+slot	00004144	1	00001eb0	target=UObject::Serialize
+slot	00004144	2	00001db0	target=AActor::Destroy
+slot	00004144	3	00001e10	target=UObject::IsA
+slot	00004144	4	00001f00	target=AActor::Tick
+slot	00004144	5	00001e60	target=AActor::PostBeginPlay
+slot	0000415c	0	00001900	target=APawn::`vector deleting destructor'
+slot	0000415c	1	00001eb0	target=UObject::Serialize
+slot	0000415c	2	00001db0	target=AActor::Destroy
+slot	0000415c	3	00001e10	target=UObject::IsA
+slot	0000415c	4	00001f20	target=APawn::Tick
+slot	0000415c	5	00001e60	target=AActor::PostBeginPlay
+slot	0000415c	6	00001e50	target=APawn::PossessedBy
+slot	00004178	0	00001a60	target=UEngine::`vector deleting destructor'
+slot	00004178	1	00001eb0	target=UObject::Serialize
+slot	00004178	2	00001dc0	target=UObject::Destroy
+slot	00004178	3	00001e10	target=UObject::IsA
+slot	00004178	4	00001e00	target=UEngine::Init
+slot	0000418c	0	00001dd0	target=UEngine::Exec
+slot	00004190	0	000017a0	target=TBox<int>::`vector deleting destructor'
+slot	00004190	1	00001de0	target=TBox<int>::Get
+slot	000041a0	0	000028e0	target=std::bad_alloc::`scalar deleting destructor'
+slot	000041a0	1	00002950	target=std::exception::what
+slot	000041c0	0	000028e0	target=std::bad_alloc::`scalar deleting destructor'
+slot	000041c0	1	00002950	target=std::exception::what
+slot	000041dc	0	000028e0	target=std::bad_alloc::`scalar deleting destructor'
+slot	000041dc	1	00002950	target=std::exception::what
+slot	00004200	0	00002eb0	target=type_info::`scalar deleting destructor'
+site	tick	call=00001fbc	slot=4	targets=00001f00,00001f20	names=AActor::Tick;APawn::Tick
+site	serialize	call=00001f74	slot=1	targets=00001eb0,00001e80,00001ec0	names=UObject::Serialize;UField::Serialize;UStruct::Serialize
+site	exec	call=00001f54	slot=0	targets=00001dd0	names=UEngine::Exec
+site	get_size	call=00001f90	slot=5	targets=00001df0	names=UIntProperty::GetSize

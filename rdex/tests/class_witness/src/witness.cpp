@@ -50,7 +50,15 @@ struct Square final : Rect {
     const char* label() const override { return "square"; }
 };
 
-struct Circle : Shape {
+// A non-polymorphic base: RTTI lists it among Circle's bases, and no
+// vftable-based reader can see it on its own.
+struct Counted {
+    int count;
+    Counted() : count(0) {}
+    __declspec(noinline) int bump() { return ++count; }
+};
+
+struct Circle : Shape, Counted {
     int r;
     double scale;
     Circle(int i, int r_) : Shape(i), r(r_), scale(1.5) {}
@@ -308,6 +316,7 @@ int main(int argc, char** argv) {
     Square* sq = static_cast<Square*>(shapes[1]);
     total += site_final(sq);
     total += static_cast<Circle*>(shapes[2])->radius();
+    total += static_cast<Circle*>(shapes[2])->bump();
 
     Stream* st = new Stream;
     char c = 'x';

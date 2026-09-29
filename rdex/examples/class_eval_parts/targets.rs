@@ -70,6 +70,12 @@ struct ModuleCounts {
     member_classes: BTreeSet<String>,
     /// Of `member_classes`, how many RTTI names (display names squeezed).
     member_classes_in_rtti: usize,
+    /// Of `member_classes`, those with at least one exported virtual
+    /// member: polymorphic by the export table's own word.
+    virtual_classes: BTreeSet<String>,
+    /// Of `virtual_classes`, how many RTTI does not name: the polymorphic
+    /// classes RTTI misses, on a denominator RTTI does not choose.
+    virtual_classes_outside_rtti: usize,
     vftable_exports: usize,
     /// Of the `??_7` exports, how many are vftables RTTI found.
     vftable_exports_in_rtti: usize,
@@ -211,6 +217,9 @@ fn counts_of(
                             .map(|(scope, _)| scope.to_string())
                     });
                     if let Some(class) = class {
+                        if member.kind == MemberKind::Virtual {
+                            c.virtual_classes.insert(class.clone());
+                        }
                         c.member_classes.insert(class);
                     }
                 }
@@ -231,6 +240,11 @@ fn counts_of(
             .member_classes
             .iter()
             .filter(|m| names.contains(&crate::eval::squeeze(m)))
+            .count();
+        c.virtual_classes_outside_rtti = c
+            .virtual_classes
+            .iter()
+            .filter(|m| !names.contains(&crate::eval::squeeze(m)))
             .count();
         let found: HashSet<u64> = t.vtables.iter().map(|v| v.va).collect();
         c.vftable_exports_in_rtti = vftable_rvas
@@ -360,12 +374,12 @@ fn counts_table(rows: &[(String, ModuleCounts)]) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "| module | load | sections (exec) | relocs | CFG | RTTI classes / vftables | same, code sections scanned | type descriptors | EH CatchableType / CTArray / ThrowInfo | exports (mangled) | C++ members (virtual, static) | classes named by exports (RTTI names them) | `??_7` exports (RTTI found them) | fn map: functions / candidates / vtables | pointer tables: COM / fn slices / unknown runs | s | notes |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"
+        "| module | load | sections (exec) | relocs | CFG | RTTI classes / vftables | same, code sections scanned | type descriptors | EH CatchableType / CTArray / ThrowInfo | exports (mangled) | C++ members (virtual, static) | classes named by exports (RTTI names them); with a virtual member export (RTTI does not name them) | `??_7` exports (RTTI found them) | fn map: functions / candidates / vtables | pointer tables: COM / fn slices / unknown runs | s | notes |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"
     );
     for (name, c) in rows {
         let _ = writeln!(
             out,
-            "| {name} | {} | {} ({}) | {} (dir {}) | {} | {} / {} | {} | {} | {} / {} / {} | {} ({}) | {} ({}, {}) | {} ({}) | {} ({}) | {} / {} / {} | {} / {} / {} | {:.1} | {} |",
+            "| {name} | {} | {} ({}) | {} (dir {}) | {} | {} / {} | {} | {} | {} / {} / {} | {} ({}) | {} ({}, {}) | {} ({}); {} ({}) | {} ({}) | {} / {} / {} | {} / {} / {} | {:.1} | {} |",
             c.load,
             c.sections,
             c.exec_sections.join(" "),
@@ -390,6 +404,8 @@ fn counts_table(rows: &[(String, ModuleCounts)]) -> String {
             c.static_members,
             c.member_classes.len(),
             c.member_classes_in_rtti,
+            c.virtual_classes.len(),
+            c.virtual_classes_outside_rtti,
             c.vftable_exports,
             c.vftable_exports_in_rtti,
             c.functions,
@@ -431,7 +447,7 @@ fn mapped_module(bytes: &[u8]) -> Result<(PeImage, OwnedMemory, u64), String> {
 }
 
 /// `--modules <dir>`: the per-module baseline of a process dumper's output.
-pub fn modules_baseline(dir: &Path, only: &[String]) -> String {
+pub fn modules_baseline(dir: &Path, only: &[String], local: &mut String) -> String {
     // Only the modules named: a dumper's directory also holds other tools'
     // files (an analyser's database beside a module), which this harness
     // must not open.
@@ -469,7 +485,8 @@ not measured: name the modules with --only
         let counts = match mapped_module(&bytes) {
             Ok((image, memory, base)) => {
                 let mut c = counts_of(&image, Some((&memory, base)), &mut types);
-                c.load = format!("mapped at {base:#x}");
+                c.load = "mapped at its ImageBase".to_string();
+                let _ = writeln!(local, "- {name}: mapped at {base:#x}");
                 c
             }
             Err(e) => ModuleCounts {
@@ -488,7 +505,7 @@ not measured: name the modules with --only
 }
 
 /// `--dump <file>`: the dump baseline.
-pub fn dump_baseline(path: &Path, only: &[String]) -> String {
+pub fn dump_baseline(path: &Path, only: &[String], local: &mut String) -> String {
     let started = Instant::now();
     let dump = match minidump::Minidump::read_path(path) {
         Ok(d) => d,
@@ -549,7 +566,7 @@ pub fn dump_baseline(path: &Path, only: &[String]) -> String {
 
     // The focus modules, read out of the dump's memory.
     let mut rows = Vec::new();
-    let mut heads: HashMap<u64, (String, bool)> = HashMap::new();
+    let mut heads: HashMap<u64, (String, u8)> = HashMap::new();
     let mut rdata: Vec<(u64, u64, String)> = Vec::new();
     for (name, base, size) in &modules {
         let focus = only.iter().any(|o| o.eq_ignore_ascii_case(name));
@@ -569,7 +586,8 @@ pub fn dump_baseline(path: &Path, only: &[String]) -> String {
         let counts = match &image {
             Ok(image) => {
                 let mut c = counts_of(image, Some((&memory, *base)), &mut types);
-                c.load = format!("from dump memory at {base:#x} (size {size:#x})");
+                c.load = "from dump memory".to_string();
+                let _ = writeln!(local, "- {name}: in the dump at {base:#x}, size {size:#x}");
                 c
             }
             Err(e) => ModuleCounts {
@@ -581,7 +599,7 @@ pub fn dump_baseline(path: &Path, only: &[String]) -> String {
         // the pointer tables' runs of code pointers.
         if let Some(t) = &types {
             for v in &t.vtables {
-                heads.insert(v.va, (name.clone(), true));
+                heads.insert(v.va, (name.clone(), KNOWN));
             }
         }
         if let Ok(image) = &image {
@@ -590,7 +608,7 @@ pub fn dump_baseline(path: &Path, only: &[String]) -> String {
                     if e.names().any(|n| n.starts_with("??_7"))
                         && let rdex::pe_exports::PeExportTarget::Address { rva } = e.target
                     {
-                        heads.insert(base + u64::from(rva), (name.clone(), true));
+                        heads.insert(base + u64::from(rva), (name.clone(), KNOWN));
                     }
                 }
             }
@@ -602,9 +620,12 @@ pub fn dump_baseline(path: &Path, only: &[String]) -> String {
                             | TableShape::FnSlice { .. }
                             | TableShape::ComVTable { .. }
                     ) {
-                        heads.entry(t.va).or_insert((name.clone(), false));
+                        heads.entry(t.va).or_insert((name.clone(), TABLE));
                     }
                 }
+            }
+            for head in code_runs(image) {
+                heads.entry(head).or_insert((name.clone(), RUN));
             }
         }
         eprintln!("{name}: {:.1} s", counts.seconds);
@@ -615,27 +636,34 @@ pub fn dump_baseline(path: &Path, only: &[String]) -> String {
         "\n### The focus modules, from the dump's memory (`MinidumpMemory`, no disk image)\n\n{}",
         counts_table(&rows)
     );
+    // Counts only in the record; the addresses go to the caller's local
+    // file (CLASS_EVAL_LOCAL), never into the repository.
     for (name, c) in &rows {
         let exported: Vec<String> = UE_GLOBALS
             .iter()
             .map(|g| match c.ue_exports.get(g) {
-                Some(rvas) => format!(
-                    "{g}: yes ({})",
-                    rvas.iter()
-                        .map(|r| format!("{r:#x}"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
+                Some(rvas) => format!("{g}: yes ({} export(s))", rvas.len()),
                 None => format!("{g}: no"),
             })
             .collect();
         let _ = writeln!(out, "- {name} exports: {}", exported.join("; "));
+        for (g, rvas) in &c.ue_exports {
+            let _ = writeln!(
+                local,
+                "- {name} exports {g} at {}",
+                rvas.iter()
+                    .map(|r| format!("{r:#x}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
     }
 
     // The vptr census over committed private memory.
     rdata.sort();
     let census = Instant::now();
-    let (mut scanned, mut into_rdata, mut known, mut candidate) = (0u64, 0u64, 0u64, 0u64);
+    let (mut scanned, mut into_rdata, mut known, mut candidate, mut run) =
+        (0u64, 0u64, 0u64, 0u64, 0u64);
     let mut per_head: HashMap<u64, u64> = HashMap::new();
     let lo = rdata.first().map_or(u64::MAX, |r| r.0);
     let hi = rdata.iter().map(|r| r.1).max().unwrap_or(0);
@@ -694,11 +722,11 @@ pub fn dump_baseline(path: &Path, only: &[String]) -> String {
                 if i > 0 && v < rdata[i - 1].1 {
                     into_rdata += 1;
                 }
-                if let Some((_, is_known)) = heads.get(&v) {
-                    if *is_known {
-                        known += 1;
-                    } else {
-                        candidate += 1;
+                if let Some((_, kind)) = heads.get(&v) {
+                    match *kind {
+                        KNOWN => known += 1,
+                        TABLE => candidate += 1,
+                        _ => run += 1,
                     }
                     *per_head.entry(v).or_default() += 1;
                 }
@@ -706,9 +734,10 @@ pub fn dump_baseline(path: &Path, only: &[String]) -> String {
         }
     }
     let seconds = census.elapsed().as_secs_f64();
+    let runs = heads.values().filter(|(_, k)| *k == RUN).count();
     let _ = writeln!(
         out,
-        "\n### vptr census over committed private memory\n\n- scanned: {scope}; ranges: {}; words scanned: {scanned} ({} MiB) in {seconds:.2} s (one pass, a binary search per word that lands in a module's range)\n- words pointing into a module's non-executable sections: {into_rdata}\n- of those, at a known vftable head (RTTI or a `??_7` export of a focus module): {known}; at a candidate head (a pointer-table run of a focus module): {candidate}\n- distinct heads hit: {}",
+        "\n### vptr census\n\n- scanned: {scope}; ranges: {}; words scanned: {scanned} ({} MiB) in {seconds:.2} s (one pass, a binary search per word that lands in a module's range)\n- words pointing into a module's non-executable sections: {into_rdata}\n- words at a known vftable head (RTTI or a `??_7` export of a focus module): {known}\n- words at a candidate head that is not a known one: a pointer-table run of a focus module {candidate}; a code-pointer run (3 or more consecutive words that are code addresses of the same module, in any section, no CFG filter; {runs} such run heads in the focus modules) {run}\n- distinct heads hit: {}",
         private.len(),
         scanned * 4 / (1024 * 1024),
         per_head.len()
@@ -717,19 +746,26 @@ pub fn dump_baseline(path: &Path, only: &[String]) -> String {
     top.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     let _ = writeln!(
         out,
-        "\n| head (module+rva) | kind | objects |\n|---|---|---|"
+        "\nThe 20 heads with the most objects, by module and kind (the addresses are in the local file, not here):\n\n| rank | module | kind | objects |\n|---|---|---|---|"
     );
-    for (va, n) in top.iter().take(20) {
-        let (module, is_known) = &heads[va];
+    let kind = |k: u8| match k {
+        KNOWN => "known",
+        TABLE => "pointer-table run",
+        _ => "code-pointer run",
+    };
+    for (rank, (va, n)) in top.iter().take(20).enumerate() {
+        let (module, k) = &heads[va];
         let base = modules
             .iter()
             .find(|(m, _, _)| m == module)
             .map_or(0, |m| m.1);
+        let _ = writeln!(out, "| {} | {module} | {} | {n} |", rank + 1, kind(*k));
         let _ = writeln!(
-            out,
-            "| {module}+{:#x} | {} | {n} |",
+            local,
+            "- head {}: {module}+{:#x} ({}), {n} objects",
+            rank + 1,
             va - base,
-            if *is_known { "known" } else { "candidate" }
+            kind(*k)
         );
     }
     drop(memory);
@@ -739,5 +775,53 @@ pub fn dump_baseline(path: &Path, only: &[String]) -> String {
         "\nThe dump was mapped for {:.1} s in all and dropped.",
         started.elapsed().as_secs_f64()
     );
+    out
+}
+
+/// A head of the census: a vftable RTTI or an export names, a pointer-table
+/// run, or a run of code pointers.
+const KNOWN: u8 = 0;
+const TABLE: u8 = 1;
+const RUN: u8 = 2;
+
+/// The first word of every run of three or more consecutive pointer-sized
+/// words, in any section of `image`, that are code addresses of `image`: a
+/// vftable candidate no header, export or CFG table vouches for.
+fn code_runs(image: &PeImage) -> Vec<u64> {
+    let base = image.base();
+    let ptr = if image.is_64_bit() { 8usize } else { 4 };
+    let mut out = Vec::new();
+    for s in image.sections() {
+        let Some(bytes) = image
+            .image()
+            .get(s.rva as usize..(s.rva as usize + s.virtual_size as usize))
+        else {
+            continue;
+        };
+        let is_code = |i: usize| -> bool {
+            let w = &bytes[i * ptr..(i + 1) * ptr];
+            let v = if ptr == 8 {
+                u64::from_le_bytes(w.try_into().unwrap_or([0; 8]))
+            } else {
+                u64::from(u32::from_le_bytes(w.try_into().unwrap_or([0; 4])))
+            };
+            v >= base && u32::try_from(v - base).is_ok_and(|r| image.is_code_rva(r))
+        };
+        let words = bytes.len() / ptr;
+        let mut i = 0;
+        while i < words {
+            if !is_code(i) {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < words && is_code(i) {
+                i += 1;
+            }
+            if i - start >= 3 {
+                out.push(base + u64::from(s.rva) + (start * ptr) as u64);
+            }
+        }
+    }
     out
 }

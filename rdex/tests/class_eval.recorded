@@ -2,8 +2,11 @@
 # date: 2026-09-29 (UTC)
 # host: DESKTOP-43TC5A4, x86_64
 # rustc: rustc 1.98.1 (48a229cea 2026-09-01)
-# rdex commit: 139f3a462b1a
+# rdex commit: 00645e9ba588
 # the witness's compilers: rdex/tests/class_witness/manifest.tsv
+# counts only: target addresses (module bases, export RVAs, the census's heads) go to CLASS_EVAL_LOCAL, a file outside the repository, never here
+# the real-target baselines rest on one target family (Lineage II AdenLand, UE2.5-era, x86): no other owner target was measured, and the D:\vt census clause is withdrawn
+# call-site truth here is static (PDB line records at annotated sites); the planned next measurement, P0b, runs the witness under remu64 and logs the indirect-call targets actually taken
 # command: cargo xtask class-eval --witness rdex/tests/class_witness --ghidra D:/wclstmp/ghidra/out --corpus D:/wclstmp/corpus.tsv --modules D:/Dll_DUMP/AdenLand/L2.bin_dump_09-09-2026_12_42_44 --dump F:/Games/AdenLand/system-aden.land/LOG/child_overlay.dmp --only Core.dll,Engine.dll,NWindow.DLL,Window.dll,L2.bin --record rdex/tests/class_eval.recorded
 # corpus: mfc140u-x64 | C:/Windows/System32/mfc140u.dll | D:/wdem/symbols/mfc140u.amd64.pdb/1286688EA44B50FE69C49AE3B26E00C31/mfc140u.amd64.pdb
 # corpus: mfc140u-x86 | C:/Windows/SysWOW64/mfc140u.dll | D:/wdem/symbols/mfc140u.i386.pdb/EFF7CAA947C80323FE52080DF890330C1/mfc140u.i386.pdb
@@ -15,43 +18,43 @@
 
 | image | corpus | arch | GR | opt | pinned | guard | RTTI vftables | RTTI classes | rdex s | notes |
 |---|---|---|---|---|---|---|---|---|---|---|
-| witness-x64-gr-od | witness | x64 | /GR | /Od | - | cfg=0 xfg=0 | 27/27 | 21/21 | 0.01 | - |
-| witness-x64-gr-o2 | witness | x64 | /GR | /O2 | yes | cfg=0 xfg=0 | 27/27 | 21/21 | 0.00 | - |
-| witness-x64-nogr-od | witness | x64 | /GR- | /Od | - | cfg=0 xfg=0 | 4/27 | 4/21 | 0.00 | - |
-| witness-x64-nogr-o2 | witness | x64 | /GR- | /O2 | yes | cfg=0 xfg=0 | 4/27 | 4/21 | 0.00 | - |
-| witness-x86-gr-od | witness | x86 | /GR | /Od | yes | cfg=0 xfg=0 | 27/27 | 21/21 | 0.00 | - |
-| witness-x86-gr-o2 | witness | x86 | /GR | /O2 | yes | cfg=0 xfg=0 | 27/27 | 21/21 | 0.00 | - |
-| witness-x86-nogr-od | witness | x86 | /GR- | /Od | yes | cfg=0 xfg=0 | 4/27 | 4/21 | 0.00 | - |
-| witness-x86-nogr-o2 | witness | x86 | /GR- | /O2 | yes | cfg=0 xfg=0 | 4/27 | 4/21 | 0.00 | - |
-| exports-x64-gr-od | witness | x64 | /GR | /Od | - | cfg=0 xfg=0 | 17/17 | 16/16 | 0.00 | - |
-| exports-x64-gr-o2 | witness | x64 | /GR | /O2 | - | cfg=0 xfg=0 | 17/17 | 16/16 | 0.00 | - |
-| exports-x64-nogr-od | witness | x64 | /GR- | /Od | - | cfg=0 xfg=0 | 4/17 | 4/16 | 0.00 | - |
-| exports-x64-nogr-o2 | witness | x64 | /GR- | /O2 | - | cfg=0 xfg=0 | 4/17 | 4/16 | 0.00 | - |
-| exports-x86-gr-od | witness | x86 | /GR | /Od | - | cfg=0 xfg=0 | 17/17 | 16/16 | 0.00 | - |
-| exports-x86-gr-o2 | witness | x86 | /GR | /O2 | yes | cfg=0 xfg=0 | 17/17 | 16/16 | 0.00 | - |
-| exports-x86-nogr-od | witness | x86 | /GR- | /Od | yes | cfg=0 xfg=0 | 4/17 | 4/16 | 0.00 | - |
-| exports-x86-nogr-o2 | witness | x86 | /GR- | /O2 | yes | cfg=0 xfg=0 | 4/17 | 4/16 | 0.00 | - |
-| witness-x64-gr-od | ghidra | x64 | /GR | /Od | - | - | 27/27 | 21/21 | 0.00 | - |
-| witness-x64-gr-o2 | ghidra | x64 | /GR | /O2 | - | - | 27/27 | 21/21 | 0.00 | - |
-| witness-x64-nogr-od | ghidra | x64 | /GR- | /Od | - | - | 4/27 | 4/21 | 0.00 | - |
-| witness-x64-nogr-o2 | ghidra | x64 | /GR- | /O2 | - | - | 4/27 | 4/21 | 0.00 | - |
-| witness-x86-gr-od | ghidra | x86 | /GR | /Od | - | - | 27/27 | 21/21 | 0.00 | - |
-| witness-x86-gr-o2 | ghidra | x86 | /GR | /O2 | - | - | 27/27 | 21/21 | 0.00 | - |
-| witness-x86-nogr-od | ghidra | x86 | /GR- | /Od | - | - | 4/27 | 4/21 | 0.00 | - |
-| witness-x86-nogr-o2 | ghidra | x86 | /GR- | /O2 | - | - | 4/27 | 4/21 | 0.00 | - |
-| exports-x64-gr-od | ghidra | x64 | /GR | /Od | - | - | 17/17 | 16/16 | 0.00 | - |
-| exports-x64-gr-o2 | ghidra | x64 | /GR | /O2 | - | - | 17/17 | 16/16 | 0.00 | - |
-| exports-x64-nogr-od | ghidra | x64 | /GR- | /Od | - | - | 4/17 | 4/16 | 0.00 | - |
-| exports-x64-nogr-o2 | ghidra | x64 | /GR- | /O2 | - | - | 4/17 | 4/16 | 0.00 | - |
-| exports-x86-gr-od | ghidra | x86 | /GR | /Od | - | - | 17/17 | 16/16 | 0.00 | - |
-| exports-x86-gr-o2 | ghidra | x86 | /GR | /O2 | - | - | 17/17 | 16/16 | 0.00 | - |
-| exports-x86-nogr-od | ghidra | x86 | /GR- | /Od | - | - | 4/17 | 4/16 | 0.00 | - |
-| exports-x86-nogr-o2 | ghidra | x86 | /GR- | /O2 | - | - | 4/17 | 4/16 | 0.00 | - |
-| mfc140u-x64 | real | x64 | - | - | - | cfg=13928 xfg=0 | 762/762 | 755/755 | 0.41 | - |
-| mfc140u-x86 | real | x86 | - | - | - | cfg=14360 xfg=0 | 776/776 | 769/769 | 0.18 | - |
-| msvcp140-x64 | real | x64 | - | - | - | cfg=1209 xfg=0 | 90/90 | 90/90 | 0.09 | - |
-| msxml6-x64 | real | x64 | - | - | - | cfg=5825 xfg=0 | 0/1062 | 0/552 | 0.16 | 2 vftable classes with no full class record in the type stream |
-| windows.ui.xaml-x64 | real | x64 | - | - | - | cfg=37996 xfg=0 | 1/16924 | 1/8595 | 1.56 | 7 vftable classes with no full class record in the type stream |
+| witness-x64-gr-od | witness | x64 | /GR | /Od | yes | cfg=0 xfg=0 | 27/54 | 21/21 | 0.01 | - |
+| witness-x64-gr-o2 | witness | x64 | /GR | /O2 | yes | cfg=0 xfg=0 | 27/54 | 21/21 | 0.00 | - |
+| witness-x64-nogr-od | witness | x64 | /GR- | /Od | - | cfg=0 xfg=0 | 4/54 | 4/21 | 0.00 | - |
+| witness-x64-nogr-o2 | witness | x64 | /GR- | /O2 | yes | cfg=0 xfg=0 | 4/54 | 4/21 | 0.00 | - |
+| witness-x86-gr-od | witness | x86 | /GR | /Od | - | cfg=0 xfg=0 | 27/54 | 21/21 | 0.00 | - |
+| witness-x86-gr-o2 | witness | x86 | /GR | /O2 | yes | cfg=0 xfg=0 | 27/54 | 21/21 | 0.00 | - |
+| witness-x86-nogr-od | witness | x86 | /GR- | /Od | yes | cfg=0 xfg=0 | 4/54 | 4/21 | 0.00 | - |
+| witness-x86-nogr-o2 | witness | x86 | /GR- | /O2 | yes | cfg=0 xfg=0 | 4/54 | 4/21 | 0.00 | - |
+| exports-x64-gr-od | witness | x64 | /GR | /Od | - | cfg=0 xfg=0 | 17/34 | 16/16 | 0.00 | - |
+| exports-x64-gr-o2 | witness | x64 | /GR | /O2 | - | cfg=0 xfg=0 | 17/34 | 16/16 | 0.00 | - |
+| exports-x64-nogr-od | witness | x64 | /GR- | /Od | - | cfg=0 xfg=0 | 4/34 | 4/16 | 0.00 | - |
+| exports-x64-nogr-o2 | witness | x64 | /GR- | /O2 | - | cfg=0 xfg=0 | 4/34 | 4/16 | 0.00 | - |
+| exports-x86-gr-od | witness | x86 | /GR | /Od | - | cfg=0 xfg=0 | 17/34 | 16/16 | 0.00 | - |
+| exports-x86-gr-o2 | witness | x86 | /GR | /O2 | yes | cfg=0 xfg=0 | 17/34 | 16/16 | 0.00 | - |
+| exports-x86-nogr-od | witness | x86 | /GR- | /Od | yes | cfg=0 xfg=0 | 4/34 | 4/16 | 0.00 | - |
+| exports-x86-nogr-o2 | witness | x86 | /GR- | /O2 | yes | cfg=0 xfg=0 | 4/34 | 4/16 | 0.00 | - |
+| witness-x64-gr-od | ghidra | x64 | /GR | /Od | - | - | 27/54 | 21/21 | 0.00 | - |
+| witness-x64-gr-o2 | ghidra | x64 | /GR | /O2 | - | - | 27/54 | 21/21 | 0.00 | - |
+| witness-x64-nogr-od | ghidra | x64 | /GR- | /Od | - | - | 4/54 | 4/21 | 0.00 | - |
+| witness-x64-nogr-o2 | ghidra | x64 | /GR- | /O2 | - | - | 4/54 | 4/21 | 0.00 | - |
+| witness-x86-gr-od | ghidra | x86 | /GR | /Od | - | - | 27/54 | 21/21 | 0.00 | - |
+| witness-x86-gr-o2 | ghidra | x86 | /GR | /O2 | - | - | 27/54 | 21/21 | 0.00 | - |
+| witness-x86-nogr-od | ghidra | x86 | /GR- | /Od | - | - | 4/54 | 4/21 | 0.00 | - |
+| witness-x86-nogr-o2 | ghidra | x86 | /GR- | /O2 | - | - | 4/54 | 4/21 | 0.00 | - |
+| exports-x64-gr-od | ghidra | x64 | /GR | /Od | - | - | 17/34 | 16/16 | 0.00 | - |
+| exports-x64-gr-o2 | ghidra | x64 | /GR | /O2 | - | - | 17/34 | 16/16 | 0.00 | - |
+| exports-x64-nogr-od | ghidra | x64 | /GR- | /Od | - | - | 4/34 | 4/16 | 0.00 | - |
+| exports-x64-nogr-o2 | ghidra | x64 | /GR- | /O2 | - | - | 4/34 | 4/16 | 0.00 | - |
+| exports-x86-gr-od | ghidra | x86 | /GR | /Od | - | - | 17/34 | 16/16 | 0.00 | - |
+| exports-x86-gr-o2 | ghidra | x86 | /GR | /O2 | - | - | 17/34 | 16/16 | 0.00 | - |
+| exports-x86-nogr-od | ghidra | x86 | /GR- | /Od | - | - | 4/34 | 4/16 | 0.00 | - |
+| exports-x86-nogr-o2 | ghidra | x86 | /GR- | /O2 | - | - | 4/34 | 4/16 | 0.00 | - |
+| mfc140u-x64 | real | x64 | - | - | - | cfg=13928 xfg=0 | 762/1524 | 755/755 | 0.27 | 13 classes have more than one full record in the type stream (the first is read; a stale `/Fd` PDB is one cause); 762 vftables named only by a data symbol (internal linkage, no public): in the truth, `symbol=data`; slot counts: LF_VTSHAPE agrees with the image run on 1516 vftables, disagrees on 8 (the truth takes VTSHAPE; each vtable line carries both), VTSHAPE runs into the next vftable on 8 (capped there), no shape on 0 (the image run is taken) |
+| mfc140u-x86 | real | x86 | - | - | - | cfg=14360 xfg=0 | 776/1552 | 769/769 | 0.12 | 27 classes have more than one full record in the type stream (the first is read; a stale `/Fd` PDB is one cause); 776 vftables named only by a data symbol (internal linkage, no public): in the truth, `symbol=data`; slot counts: LF_VTSHAPE agrees with the image run on 686 vftables, disagrees on 866 (the truth takes VTSHAPE; each vtable line carries both), VTSHAPE runs into the next vftable on 8 (capped there), no shape on 0 (the image run is taken) |
+| msvcp140-x64 | real | x64 | - | - | - | cfg=1209 xfg=0 | 90/183 | 90/93 | 0.05 | 22 classes have more than one full record in the type stream (the first is read; a stale `/Fd` PDB is one cause); 93 vftables named only by a data symbol (internal linkage, no public): in the truth, `symbol=data`; slot counts: LF_VTSHAPE agrees with the image run on 165 vftables, disagrees on 0 (the truth takes VTSHAPE; each vtable line carries both), VTSHAPE runs into the next vftable on 0 (capped there), no shape on 18 (the image run is taken) |
+| msxml6-x64 | real | x64 | - | - | - | cfg=5825 xfg=0 | 0/2124 | 0/554 | 0.11 | 28 classes have more than one full record in the type stream (the first is read; a stale `/Fd` PDB is one cause); 1062 vftables named only by a data symbol (internal linkage, no public): in the truth, `symbol=data`; slot counts: LF_VTSHAPE agrees with the image run on 1519 vftables, disagrees on 538 (the truth takes VTSHAPE; each vtable line carries both), VTSHAPE runs into the next vftable on 454 (capped there), no shape on 67 (the image run is taken); 4 vftable classes with no full class record in the type stream |
+| windows.ui.xaml-x64 | real | x64 | - | - | - | cfg=37996 xfg=0 | 1/34442 | 1/9090 | 1.02 | 46 classes have more than one full record in the type stream (the first is read; a stale `/Fd` PDB is one cause); 17518 vftables named only by a data symbol (internal linkage, no public): in the truth, `symbol=data`; slot counts: LF_VTSHAPE agrees with the image run on 25825 vftables, disagrees on 8538 (the truth takes VTSHAPE; each vtable line carries both), VTSHAPE runs into the next vftable on 1656 (capped there), no shape on 79 (the image run is taken); 14 vftable classes with no full class record in the type stream |
 
 Each cell: matched/claims/truth, then precision (P) and recall (R) in percent; `n/a` where nothing was claimed or nothing is true. Sources: `rtti` is `recover_types` with no symbols; `export` is the export table's names (the `??_7` data for vftables, every exported member's class through `msvc_structured` for classes); `com` is `pointer_tables`' COM runs; `none` is a metric no reader answers today; `<source>+type` answers each call site's slot query from that source's facts, given the site's static type from `site_types.csv` (the witness only).
 
@@ -59,134 +62,134 @@ Each cell: matched/claims/truth, then precision (P) and recall (R) in percent; `
 
 | group | classes |
 |---|---|
-| **witness x86 /GR- (the target shape)** | 16/16/74 P 100.00 R 21.62 |
-| **ghidra x86 /GR- (the target shape)** | 16/16/74 P 100.00 R 21.62 |
-| witness witness-x64-gr-od | 21/21/21 P 100.00 R 100.00 |
-| witness witness-x64-gr-o2 | 21/21/21 P 100.00 R 100.00 |
-| witness witness-x64-nogr-od | 4/4/21 P 100.00 R 19.05 |
-| witness witness-x64-nogr-o2 | 4/4/21 P 100.00 R 19.05 |
-| witness witness-x86-gr-od | 21/21/21 P 100.00 R 100.00 |
-| witness witness-x86-gr-o2 | 21/21/21 P 100.00 R 100.00 |
-| witness witness-x86-nogr-od | 4/4/21 P 100.00 R 19.05 |
-| witness witness-x86-nogr-o2 | 4/4/21 P 100.00 R 19.05 |
-| witness exports-x64-gr-od | 16/16/16 P 100.00 R 100.00 |
-| witness exports-x64-gr-o2 | 16/16/16 P 100.00 R 100.00 |
-| witness exports-x64-nogr-od | 4/4/16 P 100.00 R 25.00 |
-| witness exports-x64-nogr-o2 | 4/4/16 P 100.00 R 25.00 |
-| witness exports-x86-gr-od | 16/16/16 P 100.00 R 100.00 |
-| witness exports-x86-gr-o2 | 16/16/16 P 100.00 R 100.00 |
-| witness exports-x86-nogr-od | 4/4/16 P 100.00 R 25.00 |
-| witness exports-x86-nogr-o2 | 4/4/16 P 100.00 R 25.00 |
-| ghidra witness-x64-gr-od | 21/21/21 P 100.00 R 100.00 |
-| ghidra witness-x64-gr-o2 | 21/21/21 P 100.00 R 100.00 |
-| ghidra witness-x64-nogr-od | 4/4/21 P 100.00 R 19.05 |
-| ghidra witness-x64-nogr-o2 | 4/4/21 P 100.00 R 19.05 |
-| ghidra witness-x86-gr-od | 21/21/21 P 100.00 R 100.00 |
-| ghidra witness-x86-gr-o2 | 21/21/21 P 100.00 R 100.00 |
-| ghidra witness-x86-nogr-od | 4/4/21 P 100.00 R 19.05 |
-| ghidra witness-x86-nogr-o2 | 4/4/21 P 100.00 R 19.05 |
-| ghidra exports-x64-gr-od | 16/16/16 P 100.00 R 100.00 |
-| ghidra exports-x64-gr-o2 | 15/15/16 P 100.00 R 93.75 |
-| ghidra exports-x64-nogr-od | 4/4/16 P 100.00 R 25.00 |
-| ghidra exports-x64-nogr-o2 | 4/4/16 P 100.00 R 25.00 |
-| ghidra exports-x86-gr-od | 16/16/16 P 100.00 R 100.00 |
-| ghidra exports-x86-gr-o2 | 15/15/16 P 100.00 R 93.75 |
-| ghidra exports-x86-nogr-od | 4/4/16 P 100.00 R 25.00 |
-| ghidra exports-x86-nogr-o2 | 4/4/16 P 100.00 R 25.00 |
-| real mfc140u-x64 | 755/755/755 P 100.00 R 100.00 |
-| real mfc140u-x86 | 769/769/769 P 100.00 R 100.00 |
-| real msvcp140-x64 | 90/93/90 P 96.77 R 100.00 |
-| real msxml6-x64 | 0/0/552 P n/a R 0.00 |
-| real windows.ui.xaml-x64 | 1/1/8595 P 100.00 R 0.01 |
-| witness /GR | 148/148/148 P 100.00 R 100.00 |
-| witness /GR- | 32/32/148 P 100.00 R 21.62 |
-| witness /O2 | 90/90/148 P 100.00 R 60.81 |
-| witness /Od | 90/90/148 P 100.00 R 60.81 |
-| witness arch=x64 | 90/90/148 P 100.00 R 60.81 |
-| witness arch=x86 | 90/90/148 P 100.00 R 60.81 |
-| witness program=exports | 80/80/128 P 100.00 R 62.50 |
-| witness program=witness | 100/100/168 P 100.00 R 59.52 |
-| witness, all | 180/180/296 P 100.00 R 60.81 |
-| ghidra /GR | 146/146/148 P 100.00 R 98.65 |
-| ghidra /GR- | 32/32/148 P 100.00 R 21.62 |
-| ghidra /O2 | 88/88/148 P 100.00 R 59.46 |
-| ghidra /Od | 90/90/148 P 100.00 R 60.81 |
-| ghidra arch=x64 | 89/89/148 P 100.00 R 60.14 |
-| ghidra arch=x86 | 89/89/148 P 100.00 R 60.14 |
-| ghidra program=exports | 78/78/128 P 100.00 R 60.94 |
-| ghidra program=witness | 100/100/168 P 100.00 R 59.52 |
-| ghidra, all | 178/178/296 P 100.00 R 60.14 |
-| real, all | 1615/1618/10761 P 99.81 R 15.01 |
+| **witness x86 /GR- (the target shape)** | 16/16/87 P 100.00 R 18.39 |
+| **ghidra x86 /GR- (the target shape)** | 40/40/87 P 100.00 R 45.98 |
+| witness witness-x64-gr-od | 21/21/29 P 100.00 R 72.41 |
+| witness witness-x64-gr-o2 | 21/21/22 P 100.00 R 95.45 |
+| witness witness-x64-nogr-od | 4/4/29 P 100.00 R 13.79 |
+| witness witness-x64-nogr-o2 | 4/4/22 P 100.00 R 18.18 |
+| witness witness-x86-gr-od | 21/21/29 P 100.00 R 72.41 |
+| witness witness-x86-gr-o2 | 21/21/22 P 100.00 R 95.45 |
+| witness witness-x86-nogr-od | 4/4/29 P 100.00 R 13.79 |
+| witness witness-x86-nogr-o2 | 4/4/22 P 100.00 R 18.18 |
+| witness exports-x64-gr-od | 16/16/19 P 100.00 R 84.21 |
+| witness exports-x64-gr-o2 | 16/16/17 P 100.00 R 94.12 |
+| witness exports-x64-nogr-od | 4/4/19 P 100.00 R 21.05 |
+| witness exports-x64-nogr-o2 | 4/4/17 P 100.00 R 23.53 |
+| witness exports-x86-gr-od | 16/16/19 P 100.00 R 84.21 |
+| witness exports-x86-gr-o2 | 16/16/17 P 100.00 R 94.12 |
+| witness exports-x86-nogr-od | 4/4/19 P 100.00 R 21.05 |
+| witness exports-x86-nogr-o2 | 4/4/17 P 100.00 R 23.53 |
+| ghidra witness-x64-gr-od | 21/21/29 P 100.00 R 72.41 |
+| ghidra witness-x64-gr-o2 | 21/21/22 P 100.00 R 95.45 |
+| ghidra witness-x64-nogr-od | 4/4/29 P 100.00 R 13.79 |
+| ghidra witness-x64-nogr-o2 | 4/4/22 P 100.00 R 18.18 |
+| ghidra witness-x86-gr-od | 21/21/29 P 100.00 R 72.41 |
+| ghidra witness-x86-gr-o2 | 21/21/22 P 100.00 R 95.45 |
+| ghidra witness-x86-nogr-od | 4/4/29 P 100.00 R 13.79 |
+| ghidra witness-x86-nogr-o2 | 4/4/22 P 100.00 R 18.18 |
+| ghidra exports-x64-gr-od | 16/16/19 P 100.00 R 84.21 |
+| ghidra exports-x64-gr-o2 | 16/16/17 P 100.00 R 94.12 |
+| ghidra exports-x64-nogr-od | 16/16/19 P 100.00 R 84.21 |
+| ghidra exports-x64-nogr-o2 | 16/16/17 P 100.00 R 94.12 |
+| ghidra exports-x86-gr-od | 16/16/19 P 100.00 R 84.21 |
+| ghidra exports-x86-gr-o2 | 16/16/17 P 100.00 R 94.12 |
+| ghidra exports-x86-nogr-od | 16/16/19 P 100.00 R 84.21 |
+| ghidra exports-x86-nogr-o2 | 16/16/17 P 100.00 R 94.12 |
+| real mfc140u-x64 | 755/755/997 P 100.00 R 75.73 |
+| real mfc140u-x86 | 769/769/1093 P 100.00 R 70.36 |
+| real msvcp140-x64 | 90/93/147 P 96.77 R 61.22 |
+| real msxml6-x64 | 0/0/1013 P n/a R 0.00 |
+| real windows.ui.xaml-x64 | 1/1/18709 P 100.00 R 0.01 |
+| witness /GR | 148/148/174 P 100.00 R 85.06 |
+| witness /GR- | 32/32/174 P 100.00 R 18.39 |
+| witness /O2 | 90/90/156 P 100.00 R 57.69 |
+| witness /Od | 90/90/192 P 100.00 R 46.88 |
+| witness arch=x64 | 90/90/174 P 100.00 R 51.72 |
+| witness arch=x86 | 90/90/174 P 100.00 R 51.72 |
+| witness program=exports | 80/80/144 P 100.00 R 55.56 |
+| witness program=witness | 100/100/204 P 100.00 R 49.02 |
+| witness, all | 180/180/348 P 100.00 R 51.72 |
+| ghidra /GR | 148/148/174 P 100.00 R 85.06 |
+| ghidra /GR- | 80/80/174 P 100.00 R 45.98 |
+| ghidra /O2 | 114/114/156 P 100.00 R 73.08 |
+| ghidra /Od | 114/114/192 P 100.00 R 59.38 |
+| ghidra arch=x64 | 114/114/174 P 100.00 R 65.52 |
+| ghidra arch=x86 | 114/114/174 P 100.00 R 65.52 |
+| ghidra program=exports | 128/128/144 P 100.00 R 88.89 |
+| ghidra program=witness | 100/100/204 P 100.00 R 49.02 |
+| ghidra, all | 228/228/348 P 100.00 R 65.52 |
+| real, all | 1615/1618/21959 P 99.81 R 7.35 |
 
 ### classes (export)
 
 | group | classes |
 |---|---|
-| **witness x86 /GR- (the target shape)** | 24/24/74 P 100.00 R 32.43 |
-| **ghidra x86 /GR- (the target shape)** | 0/0/74 P n/a R 0.00 |
-| witness witness-x64-gr-od | 0/0/21 P n/a R 0.00 |
-| witness witness-x64-gr-o2 | 0/0/21 P n/a R 0.00 |
-| witness witness-x64-nogr-od | 0/0/21 P n/a R 0.00 |
-| witness witness-x64-nogr-o2 | 0/0/21 P n/a R 0.00 |
-| witness witness-x86-gr-od | 0/0/21 P n/a R 0.00 |
-| witness witness-x86-gr-o2 | 0/0/21 P n/a R 0.00 |
-| witness witness-x86-nogr-od | 0/0/21 P n/a R 0.00 |
-| witness witness-x86-nogr-o2 | 0/0/21 P n/a R 0.00 |
-| witness exports-x64-gr-od | 12/12/16 P 100.00 R 75.00 |
-| witness exports-x64-gr-o2 | 12/12/16 P 100.00 R 75.00 |
-| witness exports-x64-nogr-od | 12/12/16 P 100.00 R 75.00 |
-| witness exports-x64-nogr-o2 | 12/12/16 P 100.00 R 75.00 |
-| witness exports-x86-gr-od | 12/12/16 P 100.00 R 75.00 |
-| witness exports-x86-gr-o2 | 12/12/16 P 100.00 R 75.00 |
-| witness exports-x86-nogr-od | 12/12/16 P 100.00 R 75.00 |
-| witness exports-x86-nogr-o2 | 12/12/16 P 100.00 R 75.00 |
-| ghidra witness-x64-gr-od | 0/0/21 P n/a R 0.00 |
-| ghidra witness-x64-gr-o2 | 0/0/21 P n/a R 0.00 |
-| ghidra witness-x64-nogr-od | 0/0/21 P n/a R 0.00 |
-| ghidra witness-x64-nogr-o2 | 0/0/21 P n/a R 0.00 |
-| ghidra witness-x86-gr-od | 0/0/21 P n/a R 0.00 |
-| ghidra witness-x86-gr-o2 | 0/0/21 P n/a R 0.00 |
-| ghidra witness-x86-nogr-od | 0/0/21 P n/a R 0.00 |
-| ghidra witness-x86-nogr-o2 | 0/0/21 P n/a R 0.00 |
-| ghidra exports-x64-gr-od | 0/0/16 P n/a R 0.00 |
-| ghidra exports-x64-gr-o2 | 0/0/16 P n/a R 0.00 |
-| ghidra exports-x64-nogr-od | 0/0/16 P n/a R 0.00 |
-| ghidra exports-x64-nogr-o2 | 0/0/16 P n/a R 0.00 |
-| ghidra exports-x86-gr-od | 0/0/16 P n/a R 0.00 |
-| ghidra exports-x86-gr-o2 | 0/0/16 P n/a R 0.00 |
-| ghidra exports-x86-nogr-od | 0/0/16 P n/a R 0.00 |
-| ghidra exports-x86-nogr-o2 | 0/0/16 P n/a R 0.00 |
-| real mfc140u-x64 | 0/0/755 P n/a R 0.00 |
-| real mfc140u-x86 | 0/0/769 P n/a R 0.00 |
-| real msvcp140-x64 | 42/61/90 P 68.85 R 46.67 |
-| real msxml6-x64 | 0/0/552 P n/a R 0.00 |
-| real windows.ui.xaml-x64 | 0/0/8595 P n/a R 0.00 |
-| witness /GR | 48/48/148 P 100.00 R 32.43 |
-| witness /GR- | 48/48/148 P 100.00 R 32.43 |
-| witness /O2 | 48/48/148 P 100.00 R 32.43 |
-| witness /Od | 48/48/148 P 100.00 R 32.43 |
-| witness arch=x64 | 48/48/148 P 100.00 R 32.43 |
-| witness arch=x86 | 48/48/148 P 100.00 R 32.43 |
-| witness program=exports | 96/96/128 P 100.00 R 75.00 |
-| witness program=witness | 0/0/168 P n/a R 0.00 |
-| witness, all | 96/96/296 P 100.00 R 32.43 |
-| ghidra /GR | 0/0/148 P n/a R 0.00 |
-| ghidra /GR- | 0/0/148 P n/a R 0.00 |
-| ghidra /O2 | 0/0/148 P n/a R 0.00 |
-| ghidra /Od | 0/0/148 P n/a R 0.00 |
-| ghidra arch=x64 | 0/0/148 P n/a R 0.00 |
-| ghidra arch=x86 | 0/0/148 P n/a R 0.00 |
-| ghidra program=exports | 0/0/128 P n/a R 0.00 |
-| ghidra program=witness | 0/0/168 P n/a R 0.00 |
-| ghidra, all | 0/0/296 P n/a R 0.00 |
-| real, all | 42/61/10761 P 68.85 R 0.39 |
+| **witness x86 /GR- (the target shape)** | 26/26/87 P 100.00 R 29.89 |
+| **ghidra x86 /GR- (the target shape)** | 0/0/87 P n/a R 0.00 |
+| witness witness-x64-gr-od | 0/0/29 P n/a R 0.00 |
+| witness witness-x64-gr-o2 | 0/0/22 P n/a R 0.00 |
+| witness witness-x64-nogr-od | 0/0/29 P n/a R 0.00 |
+| witness witness-x64-nogr-o2 | 0/0/22 P n/a R 0.00 |
+| witness witness-x86-gr-od | 0/0/29 P n/a R 0.00 |
+| witness witness-x86-gr-o2 | 0/0/22 P n/a R 0.00 |
+| witness witness-x86-nogr-od | 0/0/29 P n/a R 0.00 |
+| witness witness-x86-nogr-o2 | 0/0/22 P n/a R 0.00 |
+| witness exports-x64-gr-od | 13/13/19 P 100.00 R 68.42 |
+| witness exports-x64-gr-o2 | 13/13/17 P 100.00 R 76.47 |
+| witness exports-x64-nogr-od | 13/13/19 P 100.00 R 68.42 |
+| witness exports-x64-nogr-o2 | 13/13/17 P 100.00 R 76.47 |
+| witness exports-x86-gr-od | 13/13/19 P 100.00 R 68.42 |
+| witness exports-x86-gr-o2 | 13/13/17 P 100.00 R 76.47 |
+| witness exports-x86-nogr-od | 13/13/19 P 100.00 R 68.42 |
+| witness exports-x86-nogr-o2 | 13/13/17 P 100.00 R 76.47 |
+| ghidra witness-x64-gr-od | 0/0/29 P n/a R 0.00 |
+| ghidra witness-x64-gr-o2 | 0/0/22 P n/a R 0.00 |
+| ghidra witness-x64-nogr-od | 0/0/29 P n/a R 0.00 |
+| ghidra witness-x64-nogr-o2 | 0/0/22 P n/a R 0.00 |
+| ghidra witness-x86-gr-od | 0/0/29 P n/a R 0.00 |
+| ghidra witness-x86-gr-o2 | 0/0/22 P n/a R 0.00 |
+| ghidra witness-x86-nogr-od | 0/0/29 P n/a R 0.00 |
+| ghidra witness-x86-nogr-o2 | 0/0/22 P n/a R 0.00 |
+| ghidra exports-x64-gr-od | 0/0/19 P n/a R 0.00 |
+| ghidra exports-x64-gr-o2 | 0/0/17 P n/a R 0.00 |
+| ghidra exports-x64-nogr-od | 0/0/19 P n/a R 0.00 |
+| ghidra exports-x64-nogr-o2 | 0/0/17 P n/a R 0.00 |
+| ghidra exports-x86-gr-od | 0/0/19 P n/a R 0.00 |
+| ghidra exports-x86-gr-o2 | 0/0/17 P n/a R 0.00 |
+| ghidra exports-x86-nogr-od | 0/0/19 P n/a R 0.00 |
+| ghidra exports-x86-nogr-o2 | 0/0/17 P n/a R 0.00 |
+| real mfc140u-x64 | 0/0/997 P n/a R 0.00 |
+| real mfc140u-x86 | 0/0/1093 P n/a R 0.00 |
+| real msvcp140-x64 | 61/61/147 P 100.00 R 41.50 |
+| real msxml6-x64 | 0/0/1013 P n/a R 0.00 |
+| real windows.ui.xaml-x64 | 0/0/18709 P n/a R 0.00 |
+| witness /GR | 52/52/174 P 100.00 R 29.89 |
+| witness /GR- | 52/52/174 P 100.00 R 29.89 |
+| witness /O2 | 52/52/156 P 100.00 R 33.33 |
+| witness /Od | 52/52/192 P 100.00 R 27.08 |
+| witness arch=x64 | 52/52/174 P 100.00 R 29.89 |
+| witness arch=x86 | 52/52/174 P 100.00 R 29.89 |
+| witness program=exports | 104/104/144 P 100.00 R 72.22 |
+| witness program=witness | 0/0/204 P n/a R 0.00 |
+| witness, all | 104/104/348 P 100.00 R 29.89 |
+| ghidra /GR | 0/0/174 P n/a R 0.00 |
+| ghidra /GR- | 0/0/174 P n/a R 0.00 |
+| ghidra /O2 | 0/0/156 P n/a R 0.00 |
+| ghidra /Od | 0/0/192 P n/a R 0.00 |
+| ghidra arch=x64 | 0/0/174 P n/a R 0.00 |
+| ghidra arch=x86 | 0/0/174 P n/a R 0.00 |
+| ghidra program=exports | 0/0/144 P n/a R 0.00 |
+| ghidra program=witness | 0/0/204 P n/a R 0.00 |
+| ghidra, all | 0/0/348 P n/a R 0.00 |
+| real, all | 61/61/21959 P 100.00 R 0.28 |
 
 ### vtables (rtti)
 
 | group | vtables |
 |---|---|
 | **witness x86 /GR- (the target shape)** | 16/16/85 P 100.00 R 18.82 |
-| **ghidra x86 /GR- (the target shape)** | 16/16/85 P 100.00 R 18.82 |
+| **ghidra x86 /GR- (the target shape)** | 42/42/85 P 100.00 R 49.41 |
 | witness witness-x64-gr-od | 27/27/27 P 100.00 R 100.00 |
 | witness witness-x64-gr-o2 | 27/27/27 P 100.00 R 100.00 |
 | witness witness-x64-nogr-od | 4/4/27 P 100.00 R 14.81 |
@@ -212,18 +215,18 @@ Each cell: matched/claims/truth, then precision (P) and recall (R) in percent; `
 | ghidra witness-x86-nogr-od | 4/4/27 P 100.00 R 14.81 |
 | ghidra witness-x86-nogr-o2 | 4/4/24 P 100.00 R 16.67 |
 | ghidra exports-x64-gr-od | 17/17/17 P 100.00 R 100.00 |
-| ghidra exports-x64-gr-o2 | 15/15/17 P 100.00 R 88.24 |
-| ghidra exports-x64-nogr-od | 4/4/17 P 100.00 R 23.53 |
-| ghidra exports-x64-nogr-o2 | 4/4/17 P 100.00 R 23.53 |
+| ghidra exports-x64-gr-o2 | 17/17/17 P 100.00 R 100.00 |
+| ghidra exports-x64-nogr-od | 17/17/17 P 100.00 R 100.00 |
+| ghidra exports-x64-nogr-o2 | 17/17/17 P 100.00 R 100.00 |
 | ghidra exports-x86-gr-od | 17/17/17 P 100.00 R 100.00 |
-| ghidra exports-x86-gr-o2 | 15/15/17 P 100.00 R 88.24 |
-| ghidra exports-x86-nogr-od | 4/4/17 P 100.00 R 23.53 |
-| ghidra exports-x86-nogr-o2 | 4/4/17 P 100.00 R 23.53 |
+| ghidra exports-x86-gr-o2 | 17/17/17 P 100.00 R 100.00 |
+| ghidra exports-x86-nogr-od | 17/17/17 P 100.00 R 100.00 |
+| ghidra exports-x86-nogr-o2 | 17/17/17 P 100.00 R 100.00 |
 | real mfc140u-x64 | 762/762/762 P 100.00 R 100.00 |
 | real mfc140u-x86 | 776/776/776 P 100.00 R 100.00 |
-| real msvcp140-x64 | 90/93/90 P 96.77 R 100.00 |
+| real msvcp140-x64 | 93/93/93 P 100.00 R 100.00 |
 | real msxml6-x64 | 0/0/914 P n/a R 0.00 |
-| real windows.ui.xaml-x64 | 1/1/12019 P 100.00 R 0.01 |
+| real windows.ui.xaml-x64 | 1/1/12503 P 100.00 R 0.01 |
 | witness /GR | 176/176/176 P 100.00 R 100.00 |
 | witness /GR- | 32/32/170 P 100.00 R 18.82 |
 | witness /O2 | 104/104/170 P 100.00 R 61.18 |
@@ -233,16 +236,16 @@ Each cell: matched/claims/truth, then precision (P) and recall (R) in percent; `
 | witness program=exports | 84/84/136 P 100.00 R 61.76 |
 | witness program=witness | 124/124/210 P 100.00 R 59.05 |
 | witness, all | 208/208/346 P 100.00 R 60.12 |
-| ghidra /GR | 172/172/176 P 100.00 R 97.73 |
-| ghidra /GR- | 32/32/170 P 100.00 R 18.82 |
-| ghidra /O2 | 100/100/170 P 100.00 R 58.82 |
-| ghidra /Od | 104/104/176 P 100.00 R 59.09 |
-| ghidra arch=x64 | 102/102/173 P 100.00 R 58.96 |
-| ghidra arch=x86 | 102/102/173 P 100.00 R 58.96 |
-| ghidra program=exports | 80/80/136 P 100.00 R 58.82 |
+| ghidra /GR | 176/176/176 P 100.00 R 100.00 |
+| ghidra /GR- | 84/84/170 P 100.00 R 49.41 |
+| ghidra /O2 | 130/130/170 P 100.00 R 76.47 |
+| ghidra /Od | 130/130/176 P 100.00 R 73.86 |
+| ghidra arch=x64 | 130/130/173 P 100.00 R 75.14 |
+| ghidra arch=x86 | 130/130/173 P 100.00 R 75.14 |
+| ghidra program=exports | 136/136/136 P 100.00 R 100.00 |
 | ghidra program=witness | 124/124/210 P 100.00 R 59.05 |
-| ghidra, all | 204/204/346 P 100.00 R 58.96 |
-| real, all | 1629/1632/14561 P 99.82 R 11.19 |
+| ghidra, all | 260/260/346 P 100.00 R 75.14 |
+| real, all | 1632/1632/15048 P 100.00 R 10.85 |
 
 ### vtables (export)
 
@@ -284,9 +287,9 @@ Each cell: matched/claims/truth, then precision (P) and recall (R) in percent; `
 | ghidra exports-x86-nogr-o2 | 0/0/17 P n/a R 0.00 |
 | real mfc140u-x64 | 0/0/762 P n/a R 0.00 |
 | real mfc140u-x86 | 0/0/776 P n/a R 0.00 |
-| real msvcp140-x64 | 42/42/90 P 100.00 R 46.67 |
+| real msvcp140-x64 | 42/42/93 P 100.00 R 45.16 |
 | real msxml6-x64 | 0/0/914 P n/a R 0.00 |
-| real windows.ui.xaml-x64 | 0/0/12019 P n/a R 0.00 |
+| real windows.ui.xaml-x64 | 0/0/12503 P n/a R 0.00 |
 | witness /GR | 52/52/176 P 100.00 R 29.55 |
 | witness /GR- | 52/52/170 P 100.00 R 30.59 |
 | witness /O2 | 52/52/170 P 100.00 R 30.59 |
@@ -305,7 +308,7 @@ Each cell: matched/claims/truth, then precision (P) and recall (R) in percent; `
 | ghidra program=exports | 0/0/136 P n/a R 0.00 |
 | ghidra program=witness | 0/0/210 P n/a R 0.00 |
 | ghidra, all | 0/0/346 P n/a R 0.00 |
-| real, all | 42/42/14561 P 100.00 R 0.29 |
+| real, all | 42/42/15048 P 100.00 R 0.28 |
 
 ### vtables (com)
 
@@ -347,9 +350,9 @@ Each cell: matched/claims/truth, then precision (P) and recall (R) in percent; `
 | ghidra exports-x86-nogr-o2 | 0/0/17 P n/a R 0.00 |
 | real mfc140u-x64 | 0/0/762 P n/a R 0.00 |
 | real mfc140u-x86 | 0/0/776 P n/a R 0.00 |
-| real msvcp140-x64 | 0/0/90 P n/a R 0.00 |
+| real msvcp140-x64 | 0/0/93 P n/a R 0.00 |
 | real msxml6-x64 | 73/73/914 P 100.00 R 7.99 |
-| real windows.ui.xaml-x64 | 79/79/12019 P 100.00 R 0.66 |
+| real windows.ui.xaml-x64 | 79/79/12503 P 100.00 R 0.63 |
 | witness /GR | 0/0/176 P n/a R 0.00 |
 | witness /GR- | 0/0/170 P n/a R 0.00 |
 | witness /O2 | 0/0/170 P n/a R 0.00 |
@@ -368,14 +371,14 @@ Each cell: matched/claims/truth, then precision (P) and recall (R) in percent; `
 | ghidra program=exports | 0/0/136 P n/a R 0.00 |
 | ghidra program=witness | 0/0/210 P n/a R 0.00 |
 | ghidra, all | 0/0/346 P n/a R 0.00 |
-| real, all | 152/152/14561 P 100.00 R 1.04 |
+| real, all | 152/152/15048 P 100.00 R 1.01 |
 
 ### vtables (any)
 
 | group | vtables |
 |---|---|
 | **witness x86 /GR- (the target shape)** | 42/42/85 P 100.00 R 49.41 |
-| **ghidra x86 /GR- (the target shape)** | 16/16/85 P 100.00 R 18.82 |
+| **ghidra x86 /GR- (the target shape)** | 42/42/85 P 100.00 R 49.41 |
 | witness witness-x64-gr-od | 27/27/27 P 100.00 R 100.00 |
 | witness witness-x64-gr-o2 | 27/27/27 P 100.00 R 100.00 |
 | witness witness-x64-nogr-od | 4/4/27 P 100.00 R 14.81 |
@@ -401,18 +404,18 @@ Each cell: matched/claims/truth, then precision (P) and recall (R) in percent; `
 | ghidra witness-x86-nogr-od | 4/4/27 P 100.00 R 14.81 |
 | ghidra witness-x86-nogr-o2 | 4/4/24 P 100.00 R 16.67 |
 | ghidra exports-x64-gr-od | 17/17/17 P 100.00 R 100.00 |
-| ghidra exports-x64-gr-o2 | 15/15/17 P 100.00 R 88.24 |
-| ghidra exports-x64-nogr-od | 4/4/17 P 100.00 R 23.53 |
-| ghidra exports-x64-nogr-o2 | 4/4/17 P 100.00 R 23.53 |
+| ghidra exports-x64-gr-o2 | 17/17/17 P 100.00 R 100.00 |
+| ghidra exports-x64-nogr-od | 17/17/17 P 100.00 R 100.00 |
+| ghidra exports-x64-nogr-o2 | 17/17/17 P 100.00 R 100.00 |
 | ghidra exports-x86-gr-od | 17/17/17 P 100.00 R 100.00 |
-| ghidra exports-x86-gr-o2 | 15/15/17 P 100.00 R 88.24 |
-| ghidra exports-x86-nogr-od | 4/4/17 P 100.00 R 23.53 |
-| ghidra exports-x86-nogr-o2 | 4/4/17 P 100.00 R 23.53 |
+| ghidra exports-x86-gr-o2 | 17/17/17 P 100.00 R 100.00 |
+| ghidra exports-x86-nogr-od | 17/17/17 P 100.00 R 100.00 |
+| ghidra exports-x86-nogr-o2 | 17/17/17 P 100.00 R 100.00 |
 | real mfc140u-x64 | 762/762/762 P 100.00 R 100.00 |
 | real mfc140u-x86 | 776/776/776 P 100.00 R 100.00 |
-| real msvcp140-x64 | 90/93/90 P 96.77 R 100.00 |
+| real msvcp140-x64 | 93/93/93 P 100.00 R 100.00 |
 | real msxml6-x64 | 73/73/914 P 100.00 R 7.99 |
-| real windows.ui.xaml-x64 | 80/80/12019 P 100.00 R 0.67 |
+| real windows.ui.xaml-x64 | 80/80/12503 P 100.00 R 0.64 |
 | witness /GR | 176/176/176 P 100.00 R 100.00 |
 | witness /GR- | 84/84/170 P 100.00 R 49.41 |
 | witness /O2 | 130/130/170 P 100.00 R 76.47 |
@@ -422,23 +425,23 @@ Each cell: matched/claims/truth, then precision (P) and recall (R) in percent; `
 | witness program=exports | 136/136/136 P 100.00 R 100.00 |
 | witness program=witness | 124/124/210 P 100.00 R 59.05 |
 | witness, all | 260/260/346 P 100.00 R 75.14 |
-| ghidra /GR | 172/172/176 P 100.00 R 97.73 |
-| ghidra /GR- | 32/32/170 P 100.00 R 18.82 |
-| ghidra /O2 | 100/100/170 P 100.00 R 58.82 |
-| ghidra /Od | 104/104/176 P 100.00 R 59.09 |
-| ghidra arch=x64 | 102/102/173 P 100.00 R 58.96 |
-| ghidra arch=x86 | 102/102/173 P 100.00 R 58.96 |
-| ghidra program=exports | 80/80/136 P 100.00 R 58.82 |
+| ghidra /GR | 176/176/176 P 100.00 R 100.00 |
+| ghidra /GR- | 84/84/170 P 100.00 R 49.41 |
+| ghidra /O2 | 130/130/170 P 100.00 R 76.47 |
+| ghidra /Od | 130/130/176 P 100.00 R 73.86 |
+| ghidra arch=x64 | 130/130/173 P 100.00 R 75.14 |
+| ghidra arch=x86 | 130/130/173 P 100.00 R 75.14 |
+| ghidra program=exports | 136/136/136 P 100.00 R 100.00 |
 | ghidra program=witness | 124/124/210 P 100.00 R 59.05 |
-| ghidra, all | 204/204/346 P 100.00 R 58.96 |
-| real, all | 1781/1784/14561 P 99.83 R 12.23 |
+| ghidra, all | 260/260/346 P 100.00 R 75.14 |
+| real, all | 1784/1784/15048 P 100.00 R 11.86 |
 
 ### binding (rtti)
 
 | group | binding |
 |---|---|
 | **witness x86 /GR- (the target shape)** | 16/16/88 P 100.00 R 18.18 |
-| **ghidra x86 /GR- (the target shape)** | 16/16/88 P 100.00 R 18.18 |
+| **ghidra x86 /GR- (the target shape)** | 42/42/88 P 100.00 R 47.73 |
 | witness witness-x64-gr-od | 27/27/27 P 100.00 R 100.00 |
 | witness witness-x64-gr-o2 | 27/27/27 P 100.00 R 100.00 |
 | witness witness-x64-nogr-od | 4/4/27 P 100.00 R 14.81 |
@@ -464,18 +467,18 @@ Each cell: matched/claims/truth, then precision (P) and recall (R) in percent; `
 | ghidra witness-x86-nogr-od | 4/4/27 P 100.00 R 14.81 |
 | ghidra witness-x86-nogr-o2 | 4/4/27 P 100.00 R 14.81 |
 | ghidra exports-x64-gr-od | 17/17/17 P 100.00 R 100.00 |
-| ghidra exports-x64-gr-o2 | 15/15/17 P 100.00 R 88.24 |
-| ghidra exports-x64-nogr-od | 4/4/17 P 100.00 R 23.53 |
-| ghidra exports-x64-nogr-o2 | 4/4/17 P 100.00 R 23.53 |
+| ghidra exports-x64-gr-o2 | 17/17/17 P 100.00 R 100.00 |
+| ghidra exports-x64-nogr-od | 17/17/17 P 100.00 R 100.00 |
+| ghidra exports-x64-nogr-o2 | 17/17/17 P 100.00 R 100.00 |
 | ghidra exports-x86-gr-od | 17/17/17 P 100.00 R 100.00 |
-| ghidra exports-x86-gr-o2 | 15/15/17 P 100.00 R 88.24 |
-| ghidra exports-x86-nogr-od | 4/4/17 P 100.00 R 23.53 |
-| ghidra exports-x86-nogr-o2 | 4/4/17 P 100.00 R 23.53 |
+| ghidra exports-x86-gr-o2 | 17/17/17 P 100.00 R 100.00 |
+| ghidra exports-x86-nogr-od | 17/17/17 P 100.00 R 100.00 |
+| ghidra exports-x86-nogr-o2 | 17/17/17 P 100.00 R 100.00 |
 | real mfc140u-x64 | 762/762/762 P 100.00 R 100.00 |
 | real mfc140u-x86 | 776/776/776 P 100.00 R 100.00 |
-| real msvcp140-x64 | 90/93/90 P 96.77 R 100.00 |
-| real msxml6-x64 | 0/0/1062 P n/a R 0.00 |
-| real windows.ui.xaml-x64 | 1/1/16921 P 100.00 R 0.01 |
+| real msvcp140-x64 | 93/93/93 P 100.00 R 100.00 |
+| real msxml6-x64 | 0/0/1066 P n/a R 0.00 |
+| real windows.ui.xaml-x64 | 1/1/17532 P 100.00 R 0.01 |
 | witness /GR | 176/176/176 P 100.00 R 100.00 |
 | witness /GR- | 32/32/176 P 100.00 R 18.18 |
 | witness /O2 | 104/104/176 P 100.00 R 59.09 |
@@ -485,16 +488,16 @@ Each cell: matched/claims/truth, then precision (P) and recall (R) in percent; `
 | witness program=exports | 84/84/136 P 100.00 R 61.76 |
 | witness program=witness | 124/124/216 P 100.00 R 57.41 |
 | witness, all | 208/208/352 P 100.00 R 59.09 |
-| ghidra /GR | 172/172/176 P 100.00 R 97.73 |
-| ghidra /GR- | 32/32/176 P 100.00 R 18.18 |
-| ghidra /O2 | 100/100/176 P 100.00 R 56.82 |
-| ghidra /Od | 104/104/176 P 100.00 R 59.09 |
-| ghidra arch=x64 | 102/102/176 P 100.00 R 57.95 |
-| ghidra arch=x86 | 102/102/176 P 100.00 R 57.95 |
-| ghidra program=exports | 80/80/136 P 100.00 R 58.82 |
+| ghidra /GR | 176/176/176 P 100.00 R 100.00 |
+| ghidra /GR- | 84/84/176 P 100.00 R 47.73 |
+| ghidra /O2 | 130/130/176 P 100.00 R 73.86 |
+| ghidra /Od | 130/130/176 P 100.00 R 73.86 |
+| ghidra arch=x64 | 130/130/176 P 100.00 R 73.86 |
+| ghidra arch=x86 | 130/130/176 P 100.00 R 73.86 |
+| ghidra program=exports | 136/136/136 P 100.00 R 100.00 |
 | ghidra program=witness | 124/124/216 P 100.00 R 57.41 |
-| ghidra, all | 204/204/352 P 100.00 R 57.95 |
-| real, all | 1629/1632/19611 P 99.82 R 8.31 |
+| ghidra, all | 260/260/352 P 100.00 R 73.86 |
+| real, all | 1632/1632/20229 P 100.00 R 8.07 |
 
 ### binding (export)
 
@@ -536,9 +539,9 @@ Each cell: matched/claims/truth, then precision (P) and recall (R) in percent; `
 | ghidra exports-x86-nogr-o2 | 0/0/17 P n/a R 0.00 |
 | real mfc140u-x64 | 0/0/762 P n/a R 0.00 |
 | real mfc140u-x86 | 0/0/776 P n/a R 0.00 |
-| real msvcp140-x64 | 42/42/90 P 100.00 R 46.67 |
-| real msxml6-x64 | 0/0/1062 P n/a R 0.00 |
-| real windows.ui.xaml-x64 | 0/0/16921 P n/a R 0.00 |
+| real msvcp140-x64 | 42/42/93 P 100.00 R 45.16 |
+| real msxml6-x64 | 0/0/1066 P n/a R 0.00 |
+| real windows.ui.xaml-x64 | 0/0/17532 P n/a R 0.00 |
 | witness /GR | 52/52/176 P 100.00 R 29.55 |
 | witness /GR- | 52/52/176 P 100.00 R 29.55 |
 | witness /O2 | 52/52/176 P 100.00 R 29.55 |
@@ -557,14 +560,14 @@ Each cell: matched/claims/truth, then precision (P) and recall (R) in percent; `
 | ghidra program=exports | 0/0/136 P n/a R 0.00 |
 | ghidra program=witness | 0/0/216 P n/a R 0.00 |
 | ghidra, all | 0/0/352 P n/a R 0.00 |
-| real, all | 42/42/19611 P 100.00 R 0.21 |
+| real, all | 42/42/20229 P 100.00 R 0.21 |
 
 ### binding (any)
 
 | group | binding |
 |---|---|
 | **witness x86 /GR- (the target shape)** | 42/42/88 P 100.00 R 47.73 |
-| **ghidra x86 /GR- (the target shape)** | 16/16/88 P 100.00 R 18.18 |
+| **ghidra x86 /GR- (the target shape)** | 42/42/88 P 100.00 R 47.73 |
 | witness witness-x64-gr-od | 27/27/27 P 100.00 R 100.00 |
 | witness witness-x64-gr-o2 | 27/27/27 P 100.00 R 100.00 |
 | witness witness-x64-nogr-od | 4/4/27 P 100.00 R 14.81 |
@@ -590,18 +593,18 @@ Each cell: matched/claims/truth, then precision (P) and recall (R) in percent; `
 | ghidra witness-x86-nogr-od | 4/4/27 P 100.00 R 14.81 |
 | ghidra witness-x86-nogr-o2 | 4/4/27 P 100.00 R 14.81 |
 | ghidra exports-x64-gr-od | 17/17/17 P 100.00 R 100.00 |
-| ghidra exports-x64-gr-o2 | 15/15/17 P 100.00 R 88.24 |
-| ghidra exports-x64-nogr-od | 4/4/17 P 100.00 R 23.53 |
-| ghidra exports-x64-nogr-o2 | 4/4/17 P 100.00 R 23.53 |
+| ghidra exports-x64-gr-o2 | 17/17/17 P 100.00 R 100.00 |
+| ghidra exports-x64-nogr-od | 17/17/17 P 100.00 R 100.00 |
+| ghidra exports-x64-nogr-o2 | 17/17/17 P 100.00 R 100.00 |
 | ghidra exports-x86-gr-od | 17/17/17 P 100.00 R 100.00 |
-| ghidra exports-x86-gr-o2 | 15/15/17 P 100.00 R 88.24 |
-| ghidra exports-x86-nogr-od | 4/4/17 P 100.00 R 23.53 |
-| ghidra exports-x86-nogr-o2 | 4/4/17 P 100.00 R 23.53 |
+| ghidra exports-x86-gr-o2 | 17/17/17 P 100.00 R 100.00 |
+| ghidra exports-x86-nogr-od | 17/17/17 P 100.00 R 100.00 |
+| ghidra exports-x86-nogr-o2 | 17/17/17 P 100.00 R 100.00 |
 | real mfc140u-x64 | 762/762/762 P 100.00 R 100.00 |
 | real mfc140u-x86 | 776/776/776 P 100.00 R 100.00 |
-| real msvcp140-x64 | 90/93/90 P 96.77 R 100.00 |
-| real msxml6-x64 | 0/0/1062 P n/a R 0.00 |
-| real windows.ui.xaml-x64 | 1/1/16921 P 100.00 R 0.01 |
+| real msvcp140-x64 | 93/93/93 P 100.00 R 100.00 |
+| real msxml6-x64 | 0/0/1066 P n/a R 0.00 |
+| real windows.ui.xaml-x64 | 1/1/17532 P 100.00 R 0.01 |
 | witness /GR | 176/176/176 P 100.00 R 100.00 |
 | witness /GR- | 84/84/176 P 100.00 R 47.73 |
 | witness /O2 | 130/130/176 P 100.00 R 73.86 |
@@ -611,31 +614,31 @@ Each cell: matched/claims/truth, then precision (P) and recall (R) in percent; `
 | witness program=exports | 136/136/136 P 100.00 R 100.00 |
 | witness program=witness | 124/124/216 P 100.00 R 57.41 |
 | witness, all | 260/260/352 P 100.00 R 73.86 |
-| ghidra /GR | 172/172/176 P 100.00 R 97.73 |
-| ghidra /GR- | 32/32/176 P 100.00 R 18.18 |
-| ghidra /O2 | 100/100/176 P 100.00 R 56.82 |
-| ghidra /Od | 104/104/176 P 100.00 R 59.09 |
-| ghidra arch=x64 | 102/102/176 P 100.00 R 57.95 |
-| ghidra arch=x86 | 102/102/176 P 100.00 R 57.95 |
-| ghidra program=exports | 80/80/136 P 100.00 R 58.82 |
+| ghidra /GR | 176/176/176 P 100.00 R 100.00 |
+| ghidra /GR- | 84/84/176 P 100.00 R 47.73 |
+| ghidra /O2 | 130/130/176 P 100.00 R 73.86 |
+| ghidra /Od | 130/130/176 P 100.00 R 73.86 |
+| ghidra arch=x64 | 130/130/176 P 100.00 R 73.86 |
+| ghidra arch=x86 | 130/130/176 P 100.00 R 73.86 |
+| ghidra program=exports | 136/136/136 P 100.00 R 100.00 |
 | ghidra program=witness | 124/124/216 P 100.00 R 57.41 |
-| ghidra, all | 204/204/352 P 100.00 R 57.95 |
-| real, all | 1629/1632/19611 P 99.82 R 8.31 |
+| ghidra, all | 260/260/352 P 100.00 R 73.86 |
+| real, all | 1632/1632/20229 P 100.00 R 8.07 |
 
 ### edges (rtti)
 
 | group | edges |
 |---|---|
-| **witness x86 /GR- (the target shape)** | 8/8/50 P 100.00 R 16.00 |
-| **ghidra x86 /GR- (the target shape)** | 0/0/50 P n/a R 0.00 |
-| witness witness-x64-gr-od | 14/14/14 P 100.00 R 100.00 |
-| witness witness-x64-gr-o2 | 14/14/14 P 100.00 R 100.00 |
-| witness witness-x64-nogr-od | 2/2/14 P 100.00 R 14.29 |
-| witness witness-x64-nogr-o2 | 2/2/14 P 100.00 R 14.29 |
-| witness witness-x86-gr-od | 14/14/14 P 100.00 R 100.00 |
-| witness witness-x86-gr-o2 | 14/14/14 P 100.00 R 100.00 |
-| witness witness-x86-nogr-od | 2/2/14 P 100.00 R 14.29 |
-| witness witness-x86-nogr-o2 | 2/2/14 P 100.00 R 14.29 |
+| **witness x86 /GR- (the target shape)** | 8/8/52 P 100.00 R 15.38 |
+| **ghidra x86 /GR- (the target shape)** | 0/0/52 P n/a R 0.00 |
+| witness witness-x64-gr-od | 15/15/15 P 100.00 R 100.00 |
+| witness witness-x64-gr-o2 | 15/15/15 P 100.00 R 100.00 |
+| witness witness-x64-nogr-od | 2/2/15 P 100.00 R 13.33 |
+| witness witness-x64-nogr-o2 | 2/2/15 P 100.00 R 13.33 |
+| witness witness-x86-gr-od | 15/15/15 P 100.00 R 100.00 |
+| witness witness-x86-gr-o2 | 15/15/15 P 100.00 R 100.00 |
+| witness witness-x86-nogr-od | 2/2/15 P 100.00 R 13.33 |
+| witness witness-x86-nogr-o2 | 2/2/15 P 100.00 R 13.33 |
 | witness exports-x64-gr-od | 11/11/11 P 100.00 R 100.00 |
 | witness exports-x64-gr-o2 | 11/11/11 P 100.00 R 100.00 |
 | witness exports-x64-nogr-od | 2/2/11 P 100.00 R 18.18 |
@@ -644,14 +647,14 @@ Each cell: matched/claims/truth, then precision (P) and recall (R) in percent; `
 | witness exports-x86-gr-o2 | 11/11/11 P 100.00 R 100.00 |
 | witness exports-x86-nogr-od | 2/2/11 P 100.00 R 18.18 |
 | witness exports-x86-nogr-o2 | 2/2/11 P 100.00 R 18.18 |
-| ghidra witness-x64-gr-od | 0/0/14 P n/a R 0.00 |
-| ghidra witness-x64-gr-o2 | 0/0/14 P n/a R 0.00 |
-| ghidra witness-x64-nogr-od | 0/0/14 P n/a R 0.00 |
-| ghidra witness-x64-nogr-o2 | 0/0/14 P n/a R 0.00 |
-| ghidra witness-x86-gr-od | 0/0/14 P n/a R 0.00 |
-| ghidra witness-x86-gr-o2 | 0/0/14 P n/a R 0.00 |
-| ghidra witness-x86-nogr-od | 0/0/14 P n/a R 0.00 |
-| ghidra witness-x86-nogr-o2 | 0/0/14 P n/a R 0.00 |
+| ghidra witness-x64-gr-od | 0/0/15 P n/a R 0.00 |
+| ghidra witness-x64-gr-o2 | 0/0/15 P n/a R 0.00 |
+| ghidra witness-x64-nogr-od | 0/0/15 P n/a R 0.00 |
+| ghidra witness-x64-nogr-o2 | 0/0/15 P n/a R 0.00 |
+| ghidra witness-x86-gr-od | 0/0/15 P n/a R 0.00 |
+| ghidra witness-x86-gr-o2 | 0/0/15 P n/a R 0.00 |
+| ghidra witness-x86-nogr-od | 0/0/15 P n/a R 0.00 |
+| ghidra witness-x86-nogr-o2 | 0/0/15 P n/a R 0.00 |
 | ghidra exports-x64-gr-od | 0/0/11 P n/a R 0.00 |
 | ghidra exports-x64-gr-o2 | 0/0/11 P n/a R 0.00 |
 | ghidra exports-x64-nogr-od | 0/0/11 P n/a R 0.00 |
@@ -662,43 +665,43 @@ Each cell: matched/claims/truth, then precision (P) and recall (R) in percent; `
 | ghidra exports-x86-nogr-o2 | 0/0/11 P n/a R 0.00 |
 | real mfc140u-x64 | 721/721/721 P 100.00 R 100.00 |
 | real mfc140u-x86 | 729/729/729 P 100.00 R 100.00 |
-| real msvcp140-x64 | 89/89/89 P 100.00 R 100.00 |
+| real msvcp140-x64 | 92/92/92 P 100.00 R 100.00 |
 | real msxml6-x64 | 0/0/674 P n/a R 0.00 |
-| real windows.ui.xaml-x64 | 0/0/11031 P n/a R 0.00 |
-| witness /GR | 100/100/100 P 100.00 R 100.00 |
-| witness /GR- | 16/16/100 P 100.00 R 16.00 |
-| witness /O2 | 58/58/100 P 100.00 R 58.00 |
-| witness /Od | 58/58/100 P 100.00 R 58.00 |
-| witness arch=x64 | 58/58/100 P 100.00 R 58.00 |
-| witness arch=x86 | 58/58/100 P 100.00 R 58.00 |
+| real windows.ui.xaml-x64 | 0/0/11679 P n/a R 0.00 |
+| witness /GR | 104/104/104 P 100.00 R 100.00 |
+| witness /GR- | 16/16/104 P 100.00 R 15.38 |
+| witness /O2 | 60/60/104 P 100.00 R 57.69 |
+| witness /Od | 60/60/104 P 100.00 R 57.69 |
+| witness arch=x64 | 60/60/104 P 100.00 R 57.69 |
+| witness arch=x86 | 60/60/104 P 100.00 R 57.69 |
 | witness program=exports | 52/52/88 P 100.00 R 59.09 |
-| witness program=witness | 64/64/112 P 100.00 R 57.14 |
-| witness, all | 116/116/200 P 100.00 R 58.00 |
-| ghidra /GR | 0/0/100 P n/a R 0.00 |
-| ghidra /GR- | 0/0/100 P n/a R 0.00 |
-| ghidra /O2 | 0/0/100 P n/a R 0.00 |
-| ghidra /Od | 0/0/100 P n/a R 0.00 |
-| ghidra arch=x64 | 0/0/100 P n/a R 0.00 |
-| ghidra arch=x86 | 0/0/100 P n/a R 0.00 |
+| witness program=witness | 68/68/120 P 100.00 R 56.67 |
+| witness, all | 120/120/208 P 100.00 R 57.69 |
+| ghidra /GR | 0/0/104 P n/a R 0.00 |
+| ghidra /GR- | 0/0/104 P n/a R 0.00 |
+| ghidra /O2 | 0/0/104 P n/a R 0.00 |
+| ghidra /Od | 0/0/104 P n/a R 0.00 |
+| ghidra arch=x64 | 0/0/104 P n/a R 0.00 |
+| ghidra arch=x86 | 0/0/104 P n/a R 0.00 |
 | ghidra program=exports | 0/0/88 P n/a R 0.00 |
-| ghidra program=witness | 0/0/112 P n/a R 0.00 |
-| ghidra, all | 0/0/200 P n/a R 0.00 |
-| real, all | 1539/1539/13244 P 100.00 R 11.62 |
+| ghidra program=witness | 0/0/120 P n/a R 0.00 |
+| ghidra, all | 0/0/208 P n/a R 0.00 |
+| real, all | 1542/1542/13895 P 100.00 R 11.10 |
 
 ### edges (export)
 
 | group | edges |
 |---|---|
-| **witness x86 /GR- (the target shape)** | 0/0/50 P n/a R 0.00 |
-| **ghidra x86 /GR- (the target shape)** | 0/0/50 P n/a R 0.00 |
-| witness witness-x64-gr-od | 0/0/14 P n/a R 0.00 |
-| witness witness-x64-gr-o2 | 0/0/14 P n/a R 0.00 |
-| witness witness-x64-nogr-od | 0/0/14 P n/a R 0.00 |
-| witness witness-x64-nogr-o2 | 0/0/14 P n/a R 0.00 |
-| witness witness-x86-gr-od | 0/0/14 P n/a R 0.00 |
-| witness witness-x86-gr-o2 | 0/0/14 P n/a R 0.00 |
-| witness witness-x86-nogr-od | 0/0/14 P n/a R 0.00 |
-| witness witness-x86-nogr-o2 | 0/0/14 P n/a R 0.00 |
+| **witness x86 /GR- (the target shape)** | 0/0/52 P n/a R 0.00 |
+| **ghidra x86 /GR- (the target shape)** | 0/0/52 P n/a R 0.00 |
+| witness witness-x64-gr-od | 0/0/15 P n/a R 0.00 |
+| witness witness-x64-gr-o2 | 0/0/15 P n/a R 0.00 |
+| witness witness-x64-nogr-od | 0/0/15 P n/a R 0.00 |
+| witness witness-x64-nogr-o2 | 0/0/15 P n/a R 0.00 |
+| witness witness-x86-gr-od | 0/0/15 P n/a R 0.00 |
+| witness witness-x86-gr-o2 | 0/0/15 P n/a R 0.00 |
+| witness witness-x86-nogr-od | 0/0/15 P n/a R 0.00 |
+| witness witness-x86-nogr-o2 | 0/0/15 P n/a R 0.00 |
 | witness exports-x64-gr-od | 0/0/11 P n/a R 0.00 |
 | witness exports-x64-gr-o2 | 0/0/11 P n/a R 0.00 |
 | witness exports-x64-nogr-od | 0/0/11 P n/a R 0.00 |
@@ -707,14 +710,14 @@ Each cell: matched/claims/truth, then precision (P) and recall (R) in percent; `
 | witness exports-x86-gr-o2 | 0/0/11 P n/a R 0.00 |
 | witness exports-x86-nogr-od | 0/0/11 P n/a R 0.00 |
 | witness exports-x86-nogr-o2 | 0/0/11 P n/a R 0.00 |
-| ghidra witness-x64-gr-od | 0/0/14 P n/a R 0.00 |
-| ghidra witness-x64-gr-o2 | 0/0/14 P n/a R 0.00 |
-| ghidra witness-x64-nogr-od | 0/0/14 P n/a R 0.00 |
-| ghidra witness-x64-nogr-o2 | 0/0/14 P n/a R 0.00 |
-| ghidra witness-x86-gr-od | 0/0/14 P n/a R 0.00 |
-| ghidra witness-x86-gr-o2 | 0/0/14 P n/a R 0.00 |
-| ghidra witness-x86-nogr-od | 0/0/14 P n/a R 0.00 |
-| ghidra witness-x86-nogr-o2 | 0/0/14 P n/a R 0.00 |
+| ghidra witness-x64-gr-od | 0/0/15 P n/a R 0.00 |
+| ghidra witness-x64-gr-o2 | 0/0/15 P n/a R 0.00 |
+| ghidra witness-x64-nogr-od | 0/0/15 P n/a R 0.00 |
+| ghidra witness-x64-nogr-o2 | 0/0/15 P n/a R 0.00 |
+| ghidra witness-x86-gr-od | 0/0/15 P n/a R 0.00 |
+| ghidra witness-x86-gr-o2 | 0/0/15 P n/a R 0.00 |
+| ghidra witness-x86-nogr-od | 0/0/15 P n/a R 0.00 |
+| ghidra witness-x86-nogr-o2 | 0/0/15 P n/a R 0.00 |
 | ghidra exports-x64-gr-od | 0/0/11 P n/a R 0.00 |
 | ghidra exports-x64-gr-o2 | 0/0/11 P n/a R 0.00 |
 | ghidra exports-x64-nogr-od | 0/0/11 P n/a R 0.00 |
@@ -725,43 +728,43 @@ Each cell: matched/claims/truth, then precision (P) and recall (R) in percent; `
 | ghidra exports-x86-nogr-o2 | 0/0/11 P n/a R 0.00 |
 | real mfc140u-x64 | 0/0/721 P n/a R 0.00 |
 | real mfc140u-x86 | 0/0/729 P n/a R 0.00 |
-| real msvcp140-x64 | 0/0/89 P n/a R 0.00 |
+| real msvcp140-x64 | 0/0/92 P n/a R 0.00 |
 | real msxml6-x64 | 0/0/674 P n/a R 0.00 |
-| real windows.ui.xaml-x64 | 0/0/11031 P n/a R 0.00 |
-| witness /GR | 0/0/100 P n/a R 0.00 |
-| witness /GR- | 0/0/100 P n/a R 0.00 |
-| witness /O2 | 0/0/100 P n/a R 0.00 |
-| witness /Od | 0/0/100 P n/a R 0.00 |
-| witness arch=x64 | 0/0/100 P n/a R 0.00 |
-| witness arch=x86 | 0/0/100 P n/a R 0.00 |
+| real windows.ui.xaml-x64 | 0/0/11679 P n/a R 0.00 |
+| witness /GR | 0/0/104 P n/a R 0.00 |
+| witness /GR- | 0/0/104 P n/a R 0.00 |
+| witness /O2 | 0/0/104 P n/a R 0.00 |
+| witness /Od | 0/0/104 P n/a R 0.00 |
+| witness arch=x64 | 0/0/104 P n/a R 0.00 |
+| witness arch=x86 | 0/0/104 P n/a R 0.00 |
 | witness program=exports | 0/0/88 P n/a R 0.00 |
-| witness program=witness | 0/0/112 P n/a R 0.00 |
-| witness, all | 0/0/200 P n/a R 0.00 |
-| ghidra /GR | 0/0/100 P n/a R 0.00 |
-| ghidra /GR- | 0/0/100 P n/a R 0.00 |
-| ghidra /O2 | 0/0/100 P n/a R 0.00 |
-| ghidra /Od | 0/0/100 P n/a R 0.00 |
-| ghidra arch=x64 | 0/0/100 P n/a R 0.00 |
-| ghidra arch=x86 | 0/0/100 P n/a R 0.00 |
+| witness program=witness | 0/0/120 P n/a R 0.00 |
+| witness, all | 0/0/208 P n/a R 0.00 |
+| ghidra /GR | 0/0/104 P n/a R 0.00 |
+| ghidra /GR- | 0/0/104 P n/a R 0.00 |
+| ghidra /O2 | 0/0/104 P n/a R 0.00 |
+| ghidra /Od | 0/0/104 P n/a R 0.00 |
+| ghidra arch=x64 | 0/0/104 P n/a R 0.00 |
+| ghidra arch=x86 | 0/0/104 P n/a R 0.00 |
 | ghidra program=exports | 0/0/88 P n/a R 0.00 |
-| ghidra program=witness | 0/0/112 P n/a R 0.00 |
-| ghidra, all | 0/0/200 P n/a R 0.00 |
-| real, all | 0/0/13244 P n/a R 0.00 |
+| ghidra program=witness | 0/0/120 P n/a R 0.00 |
+| ghidra, all | 0/0/208 P n/a R 0.00 |
+| real, all | 0/0/13895 P n/a R 0.00 |
 
 ### edge-offsets (rtti)
 
 | group | edge-offsets |
 |---|---|
-| **witness x86 /GR- (the target shape)** | 8/8/46 P 100.00 R 17.39 |
-| **ghidra x86 /GR- (the target shape)** | 0/0/46 P n/a R 0.00 |
-| witness witness-x64-gr-od | 12/12/12 P 100.00 R 100.00 |
-| witness witness-x64-gr-o2 | 12/12/12 P 100.00 R 100.00 |
-| witness witness-x64-nogr-od | 2/2/12 P 100.00 R 16.67 |
-| witness witness-x64-nogr-o2 | 2/2/12 P 100.00 R 16.67 |
-| witness witness-x86-gr-od | 12/12/12 P 100.00 R 100.00 |
-| witness witness-x86-gr-o2 | 12/12/12 P 100.00 R 100.00 |
-| witness witness-x86-nogr-od | 2/2/12 P 100.00 R 16.67 |
-| witness witness-x86-nogr-o2 | 2/2/12 P 100.00 R 16.67 |
+| **witness x86 /GR- (the target shape)** | 8/8/48 P 100.00 R 16.67 |
+| **ghidra x86 /GR- (the target shape)** | 0/0/48 P n/a R 0.00 |
+| witness witness-x64-gr-od | 13/13/13 P 100.00 R 100.00 |
+| witness witness-x64-gr-o2 | 13/13/13 P 100.00 R 100.00 |
+| witness witness-x64-nogr-od | 2/2/13 P 100.00 R 15.38 |
+| witness witness-x64-nogr-o2 | 2/2/13 P 100.00 R 15.38 |
+| witness witness-x86-gr-od | 13/13/13 P 100.00 R 100.00 |
+| witness witness-x86-gr-o2 | 13/13/13 P 100.00 R 100.00 |
+| witness witness-x86-nogr-od | 2/2/13 P 100.00 R 15.38 |
+| witness witness-x86-nogr-o2 | 2/2/13 P 100.00 R 15.38 |
 | witness exports-x64-gr-od | 11/11/11 P 100.00 R 100.00 |
 | witness exports-x64-gr-o2 | 11/11/11 P 100.00 R 100.00 |
 | witness exports-x64-nogr-od | 2/2/11 P 100.00 R 18.18 |
@@ -770,14 +773,14 @@ Each cell: matched/claims/truth, then precision (P) and recall (R) in percent; `
 | witness exports-x86-gr-o2 | 11/11/11 P 100.00 R 100.00 |
 | witness exports-x86-nogr-od | 2/2/11 P 100.00 R 18.18 |
 | witness exports-x86-nogr-o2 | 2/2/11 P 100.00 R 18.18 |
-| ghidra witness-x64-gr-od | 0/0/12 P n/a R 0.00 |
-| ghidra witness-x64-gr-o2 | 0/0/12 P n/a R 0.00 |
-| ghidra witness-x64-nogr-od | 0/0/12 P n/a R 0.00 |
-| ghidra witness-x64-nogr-o2 | 0/0/12 P n/a R 0.00 |
-| ghidra witness-x86-gr-od | 0/0/12 P n/a R 0.00 |
-| ghidra witness-x86-gr-o2 | 0/0/12 P n/a R 0.00 |
-| ghidra witness-x86-nogr-od | 0/0/12 P n/a R 0.00 |
-| ghidra witness-x86-nogr-o2 | 0/0/12 P n/a R 0.00 |
+| ghidra witness-x64-gr-od | 0/0/13 P n/a R 0.00 |
+| ghidra witness-x64-gr-o2 | 0/0/13 P n/a R 0.00 |
+| ghidra witness-x64-nogr-od | 0/0/13 P n/a R 0.00 |
+| ghidra witness-x64-nogr-o2 | 0/0/13 P n/a R 0.00 |
+| ghidra witness-x86-gr-od | 0/0/13 P n/a R 0.00 |
+| ghidra witness-x86-gr-o2 | 0/0/13 P n/a R 0.00 |
+| ghidra witness-x86-nogr-od | 0/0/13 P n/a R 0.00 |
+| ghidra witness-x86-nogr-o2 | 0/0/13 P n/a R 0.00 |
 | ghidra exports-x64-gr-od | 0/0/11 P n/a R 0.00 |
 | ghidra exports-x64-gr-o2 | 0/0/11 P n/a R 0.00 |
 | ghidra exports-x64-nogr-od | 0/0/11 P n/a R 0.00 |
@@ -788,35 +791,98 @@ Each cell: matched/claims/truth, then precision (P) and recall (R) in percent; `
 | ghidra exports-x86-nogr-o2 | 0/0/11 P n/a R 0.00 |
 | real mfc140u-x64 | 721/721/721 P 100.00 R 100.00 |
 | real mfc140u-x86 | 729/729/729 P 100.00 R 100.00 |
-| real msvcp140-x64 | 83/83/83 P 100.00 R 100.00 |
+| real msvcp140-x64 | 86/86/86 P 100.00 R 100.00 |
 | real msxml6-x64 | 0/0/674 P n/a R 0.00 |
-| real windows.ui.xaml-x64 | 0/0/11031 P n/a R 0.00 |
-| witness /GR | 92/92/92 P 100.00 R 100.00 |
-| witness /GR- | 16/16/92 P 100.00 R 17.39 |
-| witness /O2 | 54/54/92 P 100.00 R 58.70 |
-| witness /Od | 54/54/92 P 100.00 R 58.70 |
-| witness arch=x64 | 54/54/92 P 100.00 R 58.70 |
-| witness arch=x86 | 54/54/92 P 100.00 R 58.70 |
+| real windows.ui.xaml-x64 | 0/0/11679 P n/a R 0.00 |
+| witness /GR | 96/96/96 P 100.00 R 100.00 |
+| witness /GR- | 16/16/96 P 100.00 R 16.67 |
+| witness /O2 | 56/56/96 P 100.00 R 58.33 |
+| witness /Od | 56/56/96 P 100.00 R 58.33 |
+| witness arch=x64 | 56/56/96 P 100.00 R 58.33 |
+| witness arch=x86 | 56/56/96 P 100.00 R 58.33 |
 | witness program=exports | 52/52/88 P 100.00 R 59.09 |
-| witness program=witness | 56/56/96 P 100.00 R 58.33 |
-| witness, all | 108/108/184 P 100.00 R 58.70 |
-| ghidra /GR | 0/0/92 P n/a R 0.00 |
-| ghidra /GR- | 0/0/92 P n/a R 0.00 |
-| ghidra /O2 | 0/0/92 P n/a R 0.00 |
-| ghidra /Od | 0/0/92 P n/a R 0.00 |
-| ghidra arch=x64 | 0/0/92 P n/a R 0.00 |
-| ghidra arch=x86 | 0/0/92 P n/a R 0.00 |
+| witness program=witness | 60/60/104 P 100.00 R 57.69 |
+| witness, all | 112/112/192 P 100.00 R 58.33 |
+| ghidra /GR | 0/0/96 P n/a R 0.00 |
+| ghidra /GR- | 0/0/96 P n/a R 0.00 |
+| ghidra /O2 | 0/0/96 P n/a R 0.00 |
+| ghidra /Od | 0/0/96 P n/a R 0.00 |
+| ghidra arch=x64 | 0/0/96 P n/a R 0.00 |
+| ghidra arch=x86 | 0/0/96 P n/a R 0.00 |
 | ghidra program=exports | 0/0/88 P n/a R 0.00 |
-| ghidra program=witness | 0/0/96 P n/a R 0.00 |
-| ghidra, all | 0/0/184 P n/a R 0.00 |
-| real, all | 1533/1533/13238 P 100.00 R 11.58 |
+| ghidra program=witness | 0/0/104 P n/a R 0.00 |
+| ghidra, all | 0/0/192 P n/a R 0.00 |
+| real, all | 1536/1536/13889 P 100.00 R 11.06 |
+
+### vbase-pmd (rtti)
+
+| group | vbase-pmd |
+|---|---|
+| **witness x86 /GR- (the target shape)** | 0/0/4 P n/a R 0.00 |
+| **ghidra x86 /GR- (the target shape)** | 0/0/4 P n/a R 0.00 |
+| witness witness-x64-gr-od | 2/2/2 P 100.00 R 100.00 |
+| witness witness-x64-gr-o2 | 2/2/2 P 100.00 R 100.00 |
+| witness witness-x64-nogr-od | 0/0/2 P n/a R 0.00 |
+| witness witness-x64-nogr-o2 | 0/0/2 P n/a R 0.00 |
+| witness witness-x86-gr-od | 2/2/2 P 100.00 R 100.00 |
+| witness witness-x86-gr-o2 | 2/2/2 P 100.00 R 100.00 |
+| witness witness-x86-nogr-od | 0/0/2 P n/a R 0.00 |
+| witness witness-x86-nogr-o2 | 0/0/2 P n/a R 0.00 |
+| witness exports-x64-gr-od | 0/0/0 P n/a R n/a |
+| witness exports-x64-gr-o2 | 0/0/0 P n/a R n/a |
+| witness exports-x64-nogr-od | 0/0/0 P n/a R n/a |
+| witness exports-x64-nogr-o2 | 0/0/0 P n/a R n/a |
+| witness exports-x86-gr-od | 0/0/0 P n/a R n/a |
+| witness exports-x86-gr-o2 | 0/0/0 P n/a R n/a |
+| witness exports-x86-nogr-od | 0/0/0 P n/a R n/a |
+| witness exports-x86-nogr-o2 | 0/0/0 P n/a R n/a |
+| ghidra witness-x64-gr-od | 0/0/2 P n/a R 0.00 |
+| ghidra witness-x64-gr-o2 | 0/0/2 P n/a R 0.00 |
+| ghidra witness-x64-nogr-od | 0/0/2 P n/a R 0.00 |
+| ghidra witness-x64-nogr-o2 | 0/0/2 P n/a R 0.00 |
+| ghidra witness-x86-gr-od | 0/0/2 P n/a R 0.00 |
+| ghidra witness-x86-gr-o2 | 0/0/2 P n/a R 0.00 |
+| ghidra witness-x86-nogr-od | 0/0/2 P n/a R 0.00 |
+| ghidra witness-x86-nogr-o2 | 0/0/2 P n/a R 0.00 |
+| ghidra exports-x64-gr-od | 0/0/0 P n/a R n/a |
+| ghidra exports-x64-gr-o2 | 0/0/0 P n/a R n/a |
+| ghidra exports-x64-nogr-od | 0/0/0 P n/a R n/a |
+| ghidra exports-x64-nogr-o2 | 0/0/0 P n/a R n/a |
+| ghidra exports-x86-gr-od | 0/0/0 P n/a R n/a |
+| ghidra exports-x86-gr-o2 | 0/0/0 P n/a R n/a |
+| ghidra exports-x86-nogr-od | 0/0/0 P n/a R n/a |
+| ghidra exports-x86-nogr-o2 | 0/0/0 P n/a R n/a |
+| real mfc140u-x64 | 0/0/0 P n/a R n/a |
+| real mfc140u-x86 | 0/0/0 P n/a R n/a |
+| real msvcp140-x64 | 6/6/6 P 100.00 R 100.00 |
+| real msxml6-x64 | 0/0/0 P n/a R n/a |
+| real windows.ui.xaml-x64 | 0/0/0 P n/a R n/a |
+| witness /GR | 8/8/8 P 100.00 R 100.00 |
+| witness /GR- | 0/0/8 P n/a R 0.00 |
+| witness /O2 | 4/4/8 P 100.00 R 50.00 |
+| witness /Od | 4/4/8 P 100.00 R 50.00 |
+| witness arch=x64 | 4/4/8 P 100.00 R 50.00 |
+| witness arch=x86 | 4/4/8 P 100.00 R 50.00 |
+| witness program=exports | 0/0/0 P n/a R n/a |
+| witness program=witness | 8/8/16 P 100.00 R 50.00 |
+| witness, all | 8/8/16 P 100.00 R 50.00 |
+| ghidra /GR | 0/0/8 P n/a R 0.00 |
+| ghidra /GR- | 0/0/8 P n/a R 0.00 |
+| ghidra /O2 | 0/0/8 P n/a R 0.00 |
+| ghidra /Od | 0/0/8 P n/a R 0.00 |
+| ghidra arch=x64 | 0/0/8 P n/a R 0.00 |
+| ghidra arch=x86 | 0/0/8 P n/a R 0.00 |
+| ghidra program=exports | 0/0/0 P n/a R n/a |
+| ghidra program=witness | 0/0/16 P n/a R 0.00 |
+| ghidra, all | 0/0/16 P n/a R 0.00 |
+| real, all | 6/6/6 P 100.00 R 100.00 |
 
 ### slots (rtti)
 
 | group | slots |
 |---|---|
 | **witness x86 /GR- (the target shape)** | 28/28/271 P 100.00 R 10.33 |
-| **ghidra x86 /GR- (the target shape)** | 28/28/271 P 100.00 R 10.33 |
+| **ghidra x86 /GR- (the target shape)** | 54/54/271 P 100.00 R 19.93 |
 | witness witness-x64-gr-od | 71/71/71 P 100.00 R 100.00 |
 | witness witness-x64-gr-o2 | 71/71/71 P 100.00 R 100.00 |
 | witness witness-x64-nogr-od | 7/7/71 P 100.00 R 9.86 |
@@ -843,17 +909,17 @@ Each cell: matched/claims/truth, then precision (P) and recall (R) in percent; `
 | ghidra witness-x86-nogr-o2 | 7/7/66 P 100.00 R 10.61 |
 | ghidra exports-x64-gr-od | 67/67/67 P 100.00 R 100.00 |
 | ghidra exports-x64-gr-o2 | 61/61/67 P 100.00 R 91.04 |
-| ghidra exports-x64-nogr-od | 7/7/67 P 100.00 R 10.45 |
-| ghidra exports-x64-nogr-o2 | 7/7/67 P 100.00 R 10.45 |
+| ghidra exports-x64-nogr-od | 20/20/67 P 100.00 R 29.85 |
+| ghidra exports-x64-nogr-o2 | 20/20/67 P 100.00 R 29.85 |
 | ghidra exports-x86-gr-od | 67/67/67 P 100.00 R 100.00 |
 | ghidra exports-x86-gr-o2 | 61/61/67 P 100.00 R 91.04 |
-| ghidra exports-x86-nogr-od | 7/7/67 P 100.00 R 10.45 |
-| ghidra exports-x86-nogr-o2 | 7/7/67 P 100.00 R 10.45 |
+| ghidra exports-x86-nogr-od | 20/20/67 P 100.00 R 29.85 |
+| ghidra exports-x86-nogr-o2 | 20/20/67 P 100.00 R 29.85 |
 | real mfc140u-x64 | 40657/40779/40657 P 99.70 R 100.00 |
-| real mfc140u-x86 | 40847/40990/41280 P 99.65 R 98.95 |
-| real msvcp140-x64 | 583/595/583 P 97.98 R 100.00 |
-| real msxml6-x64 | 0/0/10587 P n/a R 0.00 |
-| real windows.ui.xaml-x64 | 1/1/243651 P 100.00 R 0.00 |
+| real mfc140u-x86 | 40846/40990/40846 P 99.65 R 100.00 |
+| real msvcp140-x64 | 595/595/595 P 100.00 R 100.00 |
+| real msxml6-x64 | 0/0/10662 P n/a R 0.00 |
+| real windows.ui.xaml-x64 | 1/1/227422 P 100.00 R 0.00 |
 | witness /GR | 552/552/552 P 100.00 R 100.00 |
 | witness /GR- | 56/56/542 P 100.00 R 10.33 |
 | witness /O2 | 304/304/542 P 100.00 R 56.09 |
@@ -864,78 +930,78 @@ Each cell: matched/claims/truth, then precision (P) and recall (R) in percent; `
 | witness program=witness | 312/312/558 P 100.00 R 55.91 |
 | witness, all | 608/608/1094 P 100.00 R 55.58 |
 | ghidra /GR | 540/540/552 P 100.00 R 97.83 |
-| ghidra /GR- | 56/56/542 P 100.00 R 10.33 |
-| ghidra /O2 | 292/292/542 P 100.00 R 53.87 |
-| ghidra /Od | 304/304/552 P 100.00 R 55.07 |
-| ghidra arch=x64 | 298/298/547 P 100.00 R 54.48 |
-| ghidra arch=x86 | 298/298/547 P 100.00 R 54.48 |
-| ghidra program=exports | 284/284/536 P 100.00 R 52.99 |
+| ghidra /GR- | 108/108/542 P 100.00 R 19.93 |
+| ghidra /O2 | 318/318/542 P 100.00 R 58.67 |
+| ghidra /Od | 330/330/552 P 100.00 R 59.78 |
+| ghidra arch=x64 | 324/324/547 P 100.00 R 59.23 |
+| ghidra arch=x86 | 324/324/547 P 100.00 R 59.23 |
+| ghidra program=exports | 336/336/536 P 100.00 R 62.69 |
 | ghidra program=witness | 312/312/558 P 100.00 R 55.91 |
-| ghidra, all | 596/596/1094 P 100.00 R 54.48 |
-| real, all | 82088/82365/336758 P 99.66 R 24.38 |
+| ghidra, all | 648/648/1094 P 100.00 R 59.23 |
+| real, all | 82099/82365/320182 P 99.68 R 25.64 |
 
 ### slot-protos (none)
 
 | group | slot-protos |
 |---|---|
-| **witness x86 /GR- (the target shape)** | 0/0/268 P n/a R 0.00 |
-| **ghidra x86 /GR- (the target shape)** | 0/0/268 P n/a R 0.00 |
-| witness witness-x64-gr-od | 0/0/79 P n/a R 0.00 |
-| witness witness-x64-gr-o2 | 0/0/79 P n/a R 0.00 |
-| witness witness-x64-nogr-od | 0/0/79 P n/a R 0.00 |
-| witness witness-x64-nogr-o2 | 0/0/79 P n/a R 0.00 |
-| witness witness-x86-gr-od | 0/0/79 P n/a R 0.00 |
-| witness witness-x86-gr-o2 | 0/0/79 P n/a R 0.00 |
-| witness witness-x86-nogr-od | 0/0/79 P n/a R 0.00 |
-| witness witness-x86-nogr-o2 | 0/0/79 P n/a R 0.00 |
-| witness exports-x64-gr-od | 0/0/55 P n/a R 0.00 |
-| witness exports-x64-gr-o2 | 0/0/55 P n/a R 0.00 |
-| witness exports-x64-nogr-od | 0/0/55 P n/a R 0.00 |
-| witness exports-x64-nogr-o2 | 0/0/55 P n/a R 0.00 |
-| witness exports-x86-gr-od | 0/0/55 P n/a R 0.00 |
-| witness exports-x86-gr-o2 | 0/0/55 P n/a R 0.00 |
-| witness exports-x86-nogr-od | 0/0/55 P n/a R 0.00 |
-| witness exports-x86-nogr-o2 | 0/0/55 P n/a R 0.00 |
-| ghidra witness-x64-gr-od | 0/0/79 P n/a R 0.00 |
-| ghidra witness-x64-gr-o2 | 0/0/79 P n/a R 0.00 |
-| ghidra witness-x64-nogr-od | 0/0/79 P n/a R 0.00 |
-| ghidra witness-x64-nogr-o2 | 0/0/79 P n/a R 0.00 |
-| ghidra witness-x86-gr-od | 0/0/79 P n/a R 0.00 |
-| ghidra witness-x86-gr-o2 | 0/0/79 P n/a R 0.00 |
-| ghidra witness-x86-nogr-od | 0/0/79 P n/a R 0.00 |
-| ghidra witness-x86-nogr-o2 | 0/0/79 P n/a R 0.00 |
-| ghidra exports-x64-gr-od | 0/0/55 P n/a R 0.00 |
-| ghidra exports-x64-gr-o2 | 0/0/55 P n/a R 0.00 |
-| ghidra exports-x64-nogr-od | 0/0/55 P n/a R 0.00 |
-| ghidra exports-x64-nogr-o2 | 0/0/55 P n/a R 0.00 |
-| ghidra exports-x86-gr-od | 0/0/55 P n/a R 0.00 |
-| ghidra exports-x86-gr-o2 | 0/0/55 P n/a R 0.00 |
-| ghidra exports-x86-nogr-od | 0/0/55 P n/a R 0.00 |
-| ghidra exports-x86-nogr-o2 | 0/0/55 P n/a R 0.00 |
-| real mfc140u-x64 | 0/0/7563 P n/a R 0.00 |
-| real mfc140u-x86 | 0/0/7667 P n/a R 0.00 |
-| real msvcp140-x64 | 0/0/496 P n/a R 0.00 |
-| real msxml6-x64 | 0/0/4171 P n/a R 0.00 |
-| real windows.ui.xaml-x64 | 0/0/63174 P n/a R 0.00 |
-| witness /GR | 0/0/536 P n/a R 0.00 |
-| witness /GR- | 0/0/536 P n/a R 0.00 |
-| witness /O2 | 0/0/536 P n/a R 0.00 |
-| witness /Od | 0/0/536 P n/a R 0.00 |
-| witness arch=x64 | 0/0/536 P n/a R 0.00 |
-| witness arch=x86 | 0/0/536 P n/a R 0.00 |
-| witness program=exports | 0/0/440 P n/a R 0.00 |
-| witness program=witness | 0/0/632 P n/a R 0.00 |
-| witness, all | 0/0/1072 P n/a R 0.00 |
-| ghidra /GR | 0/0/536 P n/a R 0.00 |
-| ghidra /GR- | 0/0/536 P n/a R 0.00 |
-| ghidra /O2 | 0/0/536 P n/a R 0.00 |
-| ghidra /Od | 0/0/536 P n/a R 0.00 |
-| ghidra arch=x64 | 0/0/536 P n/a R 0.00 |
-| ghidra arch=x86 | 0/0/536 P n/a R 0.00 |
-| ghidra program=exports | 0/0/440 P n/a R 0.00 |
-| ghidra program=witness | 0/0/632 P n/a R 0.00 |
-| ghidra, all | 0/0/1072 P n/a R 0.00 |
-| real, all | 0/0/83071 P n/a R 0.00 |
+| **witness x86 /GR- (the target shape)** | 0/0/232 P n/a R 0.00 |
+| **ghidra x86 /GR- (the target shape)** | 0/0/232 P n/a R 0.00 |
+| witness witness-x64-gr-od | 0/0/66 P n/a R 0.00 |
+| witness witness-x64-gr-o2 | 0/0/66 P n/a R 0.00 |
+| witness witness-x64-nogr-od | 0/0/66 P n/a R 0.00 |
+| witness witness-x64-nogr-o2 | 0/0/66 P n/a R 0.00 |
+| witness witness-x86-gr-od | 0/0/66 P n/a R 0.00 |
+| witness witness-x86-gr-o2 | 0/0/66 P n/a R 0.00 |
+| witness witness-x86-nogr-od | 0/0/66 P n/a R 0.00 |
+| witness witness-x86-nogr-o2 | 0/0/66 P n/a R 0.00 |
+| witness exports-x64-gr-od | 0/0/50 P n/a R 0.00 |
+| witness exports-x64-gr-o2 | 0/0/50 P n/a R 0.00 |
+| witness exports-x64-nogr-od | 0/0/50 P n/a R 0.00 |
+| witness exports-x64-nogr-o2 | 0/0/50 P n/a R 0.00 |
+| witness exports-x86-gr-od | 0/0/50 P n/a R 0.00 |
+| witness exports-x86-gr-o2 | 0/0/50 P n/a R 0.00 |
+| witness exports-x86-nogr-od | 0/0/50 P n/a R 0.00 |
+| witness exports-x86-nogr-o2 | 0/0/50 P n/a R 0.00 |
+| ghidra witness-x64-gr-od | 0/0/66 P n/a R 0.00 |
+| ghidra witness-x64-gr-o2 | 0/0/66 P n/a R 0.00 |
+| ghidra witness-x64-nogr-od | 0/0/66 P n/a R 0.00 |
+| ghidra witness-x64-nogr-o2 | 0/0/66 P n/a R 0.00 |
+| ghidra witness-x86-gr-od | 0/0/66 P n/a R 0.00 |
+| ghidra witness-x86-gr-o2 | 0/0/66 P n/a R 0.00 |
+| ghidra witness-x86-nogr-od | 0/0/66 P n/a R 0.00 |
+| ghidra witness-x86-nogr-o2 | 0/0/66 P n/a R 0.00 |
+| ghidra exports-x64-gr-od | 0/0/50 P n/a R 0.00 |
+| ghidra exports-x64-gr-o2 | 0/0/50 P n/a R 0.00 |
+| ghidra exports-x64-nogr-od | 0/0/50 P n/a R 0.00 |
+| ghidra exports-x64-nogr-o2 | 0/0/50 P n/a R 0.00 |
+| ghidra exports-x86-gr-od | 0/0/50 P n/a R 0.00 |
+| ghidra exports-x86-gr-o2 | 0/0/50 P n/a R 0.00 |
+| ghidra exports-x86-nogr-od | 0/0/50 P n/a R 0.00 |
+| ghidra exports-x86-nogr-o2 | 0/0/50 P n/a R 0.00 |
+| real mfc140u-x64 | 0/0/7507 P n/a R 0.00 |
+| real mfc140u-x86 | 0/0/7605 P n/a R 0.00 |
+| real msvcp140-x64 | 0/0/501 P n/a R 0.00 |
+| real msxml6-x64 | 0/0/4133 P n/a R 0.00 |
+| real windows.ui.xaml-x64 | 0/0/65399 P n/a R 0.00 |
+| witness /GR | 0/0/464 P n/a R 0.00 |
+| witness /GR- | 0/0/464 P n/a R 0.00 |
+| witness /O2 | 0/0/464 P n/a R 0.00 |
+| witness /Od | 0/0/464 P n/a R 0.00 |
+| witness arch=x64 | 0/0/464 P n/a R 0.00 |
+| witness arch=x86 | 0/0/464 P n/a R 0.00 |
+| witness program=exports | 0/0/400 P n/a R 0.00 |
+| witness program=witness | 0/0/528 P n/a R 0.00 |
+| witness, all | 0/0/928 P n/a R 0.00 |
+| ghidra /GR | 0/0/464 P n/a R 0.00 |
+| ghidra /GR- | 0/0/464 P n/a R 0.00 |
+| ghidra /O2 | 0/0/464 P n/a R 0.00 |
+| ghidra /Od | 0/0/464 P n/a R 0.00 |
+| ghidra arch=x64 | 0/0/464 P n/a R 0.00 |
+| ghidra arch=x86 | 0/0/464 P n/a R 0.00 |
+| ghidra program=exports | 0/0/400 P n/a R 0.00 |
+| ghidra program=witness | 0/0/528 P n/a R 0.00 |
+| ghidra, all | 0/0/928 P n/a R 0.00 |
+| real, all | 0/0/85145 P n/a R 0.00 |
 
 ### fields (none)
 
@@ -977,9 +1043,9 @@ Each cell: matched/claims/truth, then precision (P) and recall (R) in percent; `
 | ghidra exports-x86-nogr-o2 | 0/0/19 P n/a R 0.00 |
 | real mfc140u-x64 | 0/0/4415 P n/a R 0.00 |
 | real mfc140u-x86 | 0/0/4523 P n/a R 0.00 |
-| real msvcp140-x64 | 0/0/175 P n/a R 0.00 |
+| real msvcp140-x64 | 0/0/181 P n/a R 0.00 |
 | real msxml6-x64 | 0/0/1915 P n/a R 0.00 |
-| real windows.ui.xaml-x64 | 0/0/6855 P n/a R 0.00 |
+| real windows.ui.xaml-x64 | 0/0/7197 P n/a R 0.00 |
 | witness /GR | 0/0/164 P n/a R 0.00 |
 | witness /GR- | 0/0/164 P n/a R 0.00 |
 | witness /O2 | 0/0/164 P n/a R 0.00 |
@@ -998,7 +1064,7 @@ Each cell: matched/claims/truth, then precision (P) and recall (R) in percent; `
 | ghidra program=exports | 0/0/152 P n/a R 0.00 |
 | ghidra program=witness | 0/0/176 P n/a R 0.00 |
 | ghidra, all | 0/0/328 P n/a R 0.00 |
-| real, all | 0/0/17883 P n/a R 0.00 |
+| real, all | 0/0/18231 P n/a R 0.00 |
 
 ### vcall-exact (none)
 
@@ -1131,7 +1197,7 @@ Each cell: matched/claims/truth, then precision (P) and recall (R) in percent; `
 | group | vcall-exact |
 |---|---|
 | **witness x86 /GR- (the target shape)** | 0/0/34 P n/a R 0.00 |
-| **ghidra x86 /GR- (the target shape)** | 0/0/34 P n/a R 0.00 |
+| **ghidra x86 /GR- (the target shape)** | 0/2/34 P 0.00 R 0.00 |
 | witness witness-x64-gr-od | 7/13/13 P 53.85 R 53.85 |
 | witness witness-x64-gr-o2 | 7/13/13 P 53.85 R 53.85 |
 | witness witness-x64-nogr-od | 0/0/13 P n/a R 0.00 |
@@ -1158,12 +1224,12 @@ Each cell: matched/claims/truth, then precision (P) and recall (R) in percent; `
 | ghidra witness-x86-nogr-o2 | 0/0/13 P n/a R 0.00 |
 | ghidra exports-x64-gr-od | 0/4/4 P 0.00 R 0.00 |
 | ghidra exports-x64-gr-o2 | 0/4/4 P 0.00 R 0.00 |
-| ghidra exports-x64-nogr-od | 0/0/4 P n/a R 0.00 |
-| ghidra exports-x64-nogr-o2 | 0/0/4 P n/a R 0.00 |
+| ghidra exports-x64-nogr-od | 0/1/4 P 0.00 R 0.00 |
+| ghidra exports-x64-nogr-o2 | 0/1/4 P 0.00 R 0.00 |
 | ghidra exports-x86-gr-od | 0/4/4 P 0.00 R 0.00 |
 | ghidra exports-x86-gr-o2 | 0/4/4 P 0.00 R 0.00 |
-| ghidra exports-x86-nogr-od | 0/0/4 P n/a R 0.00 |
-| ghidra exports-x86-nogr-o2 | 0/0/4 P n/a R 0.00 |
+| ghidra exports-x86-nogr-od | 0/1/4 P 0.00 R 0.00 |
+| ghidra exports-x86-nogr-o2 | 0/1/4 P 0.00 R 0.00 |
 | real mfc140u-x64 | 0/0/0 P n/a R n/a |
 | real mfc140u-x86 | 0/0/0 P n/a R n/a |
 | real msvcp140-x64 | 0/0/0 P n/a R n/a |
@@ -1179,14 +1245,14 @@ Each cell: matched/claims/truth, then precision (P) and recall (R) in percent; `
 | witness program=witness | 28/52/104 P 53.85 R 26.92 |
 | witness, all | 36/68/136 P 52.94 R 26.47 |
 | ghidra /GR | 8/60/68 P 13.33 R 11.76 |
-| ghidra /GR- | 0/0/68 P n/a R 0.00 |
-| ghidra /O2 | 4/30/68 P 13.33 R 5.88 |
-| ghidra /Od | 4/30/68 P 13.33 R 5.88 |
-| ghidra arch=x64 | 4/30/68 P 13.33 R 5.88 |
-| ghidra arch=x86 | 4/30/68 P 13.33 R 5.88 |
-| ghidra program=exports | 0/16/32 P 0.00 R 0.00 |
+| ghidra /GR- | 0/4/68 P 0.00 R 0.00 |
+| ghidra /O2 | 4/32/68 P 12.50 R 5.88 |
+| ghidra /Od | 4/32/68 P 12.50 R 5.88 |
+| ghidra arch=x64 | 4/32/68 P 12.50 R 5.88 |
+| ghidra arch=x86 | 4/32/68 P 12.50 R 5.88 |
+| ghidra program=exports | 0/20/32 P 0.00 R 0.00 |
 | ghidra program=witness | 8/44/104 P 18.18 R 7.69 |
-| ghidra, all | 8/60/136 P 13.33 R 5.88 |
+| ghidra, all | 8/64/136 P 12.50 R 5.88 |
 | real, all | 0/0/0 P n/a R n/a |
 
 ### vcall-contained (rtti+type)
@@ -1194,7 +1260,7 @@ Each cell: matched/claims/truth, then precision (P) and recall (R) in percent; `
 | group | vcall-contained |
 |---|---|
 | **witness x86 /GR- (the target shape)** | 0/0/34 P n/a R 0.00 |
-| **ghidra x86 /GR- (the target shape)** | 0/0/34 P n/a R 0.00 |
+| **ghidra x86 /GR- (the target shape)** | 0/2/34 P 0.00 R 0.00 |
 | witness witness-x64-gr-od | 13/13/13 P 100.00 R 100.00 |
 | witness witness-x64-gr-o2 | 13/13/13 P 100.00 R 100.00 |
 | witness witness-x64-nogr-od | 0/0/13 P n/a R 0.00 |
@@ -1221,12 +1287,12 @@ Each cell: matched/claims/truth, then precision (P) and recall (R) in percent; `
 | ghidra witness-x86-nogr-o2 | 0/0/13 P n/a R 0.00 |
 | ghidra exports-x64-gr-od | 0/4/4 P 0.00 R 0.00 |
 | ghidra exports-x64-gr-o2 | 0/4/4 P 0.00 R 0.00 |
-| ghidra exports-x64-nogr-od | 0/0/4 P n/a R 0.00 |
-| ghidra exports-x64-nogr-o2 | 0/0/4 P n/a R 0.00 |
+| ghidra exports-x64-nogr-od | 0/1/4 P 0.00 R 0.00 |
+| ghidra exports-x64-nogr-o2 | 0/1/4 P 0.00 R 0.00 |
 | ghidra exports-x86-gr-od | 0/4/4 P 0.00 R 0.00 |
 | ghidra exports-x86-gr-o2 | 0/4/4 P 0.00 R 0.00 |
-| ghidra exports-x86-nogr-od | 0/0/4 P n/a R 0.00 |
-| ghidra exports-x86-nogr-o2 | 0/0/4 P n/a R 0.00 |
+| ghidra exports-x86-nogr-od | 0/1/4 P 0.00 R 0.00 |
+| ghidra exports-x86-nogr-o2 | 0/1/4 P 0.00 R 0.00 |
 | real mfc140u-x64 | 0/0/0 P n/a R n/a |
 | real mfc140u-x86 | 0/0/0 P n/a R n/a |
 | real msvcp140-x64 | 0/0/0 P n/a R n/a |
@@ -1242,14 +1308,14 @@ Each cell: matched/claims/truth, then precision (P) and recall (R) in percent; `
 | witness program=witness | 52/52/104 P 100.00 R 50.00 |
 | witness, all | 68/68/136 P 100.00 R 50.00 |
 | ghidra /GR | 8/60/68 P 13.33 R 11.76 |
-| ghidra /GR- | 0/0/68 P n/a R 0.00 |
-| ghidra /O2 | 4/30/68 P 13.33 R 5.88 |
-| ghidra /Od | 4/30/68 P 13.33 R 5.88 |
-| ghidra arch=x64 | 4/30/68 P 13.33 R 5.88 |
-| ghidra arch=x86 | 4/30/68 P 13.33 R 5.88 |
-| ghidra program=exports | 0/16/32 P 0.00 R 0.00 |
+| ghidra /GR- | 0/4/68 P 0.00 R 0.00 |
+| ghidra /O2 | 4/32/68 P 12.50 R 5.88 |
+| ghidra /Od | 4/32/68 P 12.50 R 5.88 |
+| ghidra arch=x64 | 4/32/68 P 12.50 R 5.88 |
+| ghidra arch=x86 | 4/32/68 P 12.50 R 5.88 |
+| ghidra program=exports | 0/20/32 P 0.00 R 0.00 |
 | ghidra program=witness | 8/44/104 P 18.18 R 7.69 |
-| ghidra, all | 8/60/136 P 13.33 R 5.88 |
+| ghidra, all | 8/64/136 P 12.50 R 5.88 |
 | real, all | 0/0/0 P n/a R n/a |
 
 ### vcall-setsize (rtti+type)
@@ -1257,7 +1323,7 @@ Each cell: matched/claims/truth, then precision (P) and recall (R) in percent; `
 | group | vcall-setsize |
 |---|---|
 | **witness x86 /GR- (the target shape)** | no set produced |
-| **ghidra x86 /GR- (the target shape)** | no set produced |
+| **ghidra x86 /GR- (the target shape)** | 2 sets, mean size 1.00 |
 | witness witness-x64-gr-od | 13 sets, mean size 2.62 |
 | witness witness-x64-gr-o2 | 13 sets, mean size 2.46 |
 | witness witness-x64-nogr-od | no set produced |
@@ -1284,12 +1350,12 @@ Each cell: matched/claims/truth, then precision (P) and recall (R) in percent; `
 | ghidra witness-x86-nogr-o2 | no set produced |
 | ghidra exports-x64-gr-od | 4 sets, mean size 1.00 |
 | ghidra exports-x64-gr-o2 | 4 sets, mean size 1.00 |
-| ghidra exports-x64-nogr-od | no set produced |
-| ghidra exports-x64-nogr-o2 | no set produced |
+| ghidra exports-x64-nogr-od | 1 sets, mean size 1.00 |
+| ghidra exports-x64-nogr-o2 | 1 sets, mean size 1.00 |
 | ghidra exports-x86-gr-od | 4 sets, mean size 1.00 |
 | ghidra exports-x86-gr-o2 | 4 sets, mean size 1.00 |
-| ghidra exports-x86-nogr-od | no set produced |
-| ghidra exports-x86-nogr-o2 | no set produced |
+| ghidra exports-x86-nogr-od | 1 sets, mean size 1.00 |
+| ghidra exports-x86-nogr-o2 | 1 sets, mean size 1.00 |
 | real mfc140u-x64 | no set produced |
 | real mfc140u-x86 | no set produced |
 | real msvcp140-x64 | no set produced |
@@ -1305,14 +1371,14 @@ Each cell: matched/claims/truth, then precision (P) and recall (R) in percent; `
 | witness program=witness | 52 sets, mean size 2.54 |
 | witness, all | 68 sets, mean size 2.53 |
 | ghidra /GR | 60 sets, mean size 1.07 |
-| ghidra /GR- | no set produced |
-| ghidra /O2 | 30 sets, mean size 1.07 |
-| ghidra /Od | 30 sets, mean size 1.07 |
-| ghidra arch=x64 | 30 sets, mean size 1.07 |
-| ghidra arch=x86 | 30 sets, mean size 1.07 |
-| ghidra program=exports | 16 sets, mean size 1.00 |
+| ghidra /GR- | 4 sets, mean size 1.00 |
+| ghidra /O2 | 32 sets, mean size 1.06 |
+| ghidra /Od | 32 sets, mean size 1.06 |
+| ghidra arch=x64 | 32 sets, mean size 1.06 |
+| ghidra arch=x86 | 32 sets, mean size 1.06 |
+| ghidra program=exports | 20 sets, mean size 1.00 |
 | ghidra program=witness | 44 sets, mean size 1.09 |
-| ghidra, all | 60 sets, mean size 1.07 |
+| ghidra, all | 64 sets, mean size 1.06 |
 | real, all | no set produced |
 
 ### vcall-exact (export+type)
@@ -1508,13 +1574,13 @@ Each cell: matched/claims/truth, then precision (P) and recall (R) in percent; `
 
 Each module file has every section at its RVA and no relocation directory; it is mapped at its header's ImageBase and read with `PeImage::from_mapped_memory` (the loader's page-file path, no relocation applied). No PDB: the exported names are the only truth, and only for class names and member counts.
 
-| module | load | sections (exec) | relocs | CFG | RTTI classes / vftables | same, code sections scanned | type descriptors | EH CatchableType / CTArray / ThrowInfo | exports (mangled) | C++ members (virtual, static) | classes named by exports (RTTI names them) | `??_7` exports (RTTI found them) | fn map: functions / candidates / vtables | pointer tables: COM / fn slices / unknown runs | s | notes |
+| module | load | sections (exec) | relocs | CFG | RTTI classes / vftables | same, code sections scanned | type descriptors | EH CatchableType / CTArray / ThrowInfo | exports (mangled) | C++ members (virtual, static) | classes named by exports (RTTI names them); with a virtual member export (RTTI does not name them) | `??_7` exports (RTTI found them) | fn map: functions / candidates / vtables | pointer tables: COM / fn slices / unknown runs | s | notes |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| Core.dll | mapped at 0x66190000 | 8 (.ncg0) | 0 (dir no) | no | 109 / 114 | 109 / 114 | 120 | 14 / 11 / 12 | 3315 (2836) | 1905 (386, 272) | 97 (62) | 56 (56) | 3576 / 520 / 114 | 0 / 0 / 3 | 0.2 | - |
-| Engine.dll | mapped at 0x63220000 | 8 (.ncg0) | 0 (dir no) | no | 1530 / 1564 | 1530 / 1564 | 1578 | 21 / 17 / 17 | 13780 (13044) | 11742 (2504, 1564) | 630 (470) | 486 (486) | 18863 / 7147 / 1564 | 0 / 0 / 2713 | 1.6 | - |
-| L2.bin | mapped at 0x30000 | 8 (.text) | 0 (dir no) | no | 32 / 33 | 32 / 33 | 52 | 8 / 6 / 6 | 1 (0) | 0 (0, 0) | 0 (0) | 0 (0) | 273 / 67 / 33 | 0 / 0 / 47 | 0.0 | - |
-| NWindow.DLL | mapped at 0x5c530000 | 8 (.ncg0) | 0 (dir no) | no | 1113 / 1158 | 1113 / 1158 | 1373 | 20 / 15 / 15 | 8198 (5315) | 4954 (146, 566) | 387 (144) | 142 (142) | 15412 / 6785 / 1158 | 0 / 0 / 0 | 0.9 | - |
-| Window.dll | mapped at 0x11000000 | 8 (.text) | 0 (dir no) | no | 78 / 100 | 78 / 100 | 88 | 4 / 2 / 2 | 1207 (1204) | 1049 (500, 7) | 72 (67) | 88 (88) | 1180 / 153 / 12 | 0 / 0 / 19 | 0.1 | - |
+| Core.dll | mapped at its ImageBase | 8 (.ncg0) | 0 (dir no) | no | 109 / 114 | 109 / 114 | 120 | 14 / 11 / 12 | 3315 (2836) | 1905 (386, 272) | 97 (62); 55 (1) | 56 (56) | 3576 / 520 / 114 | 0 / 0 / 3 | 0.2 | - |
+| Engine.dll | mapped at its ImageBase | 8 (.ncg0) | 0 (dir no) | no | 1530 / 1564 | 1530 / 1564 | 1578 | 21 / 17 / 17 | 13780 (13044) | 11742 (2504, 1564) | 630 (470); 465 (0) | 486 (486) | 18863 / 7147 / 1564 | 0 / 0 / 2713 | 1.2 | - |
+| L2.bin | mapped at its ImageBase | 8 (.text) | 0 (dir no) | no | 32 / 33 | 32 / 33 | 52 | 8 / 6 / 6 | 1 (0) | 0 (0, 0) | 0 (0); 0 (0) | 0 (0) | 273 / 67 / 33 | 0 / 0 / 47 | 0.0 | - |
+| NWindow.DLL | mapped at its ImageBase | 8 (.ncg0) | 0 (dir no) | no | 1113 / 1158 | 1113 / 1158 | 1373 | 20 / 15 / 15 | 8198 (5315) | 4954 (146, 566) | 387 (144); 144 (0) | 142 (142) | 15412 / 6785 / 1158 | 0 / 0 / 0 | 0.8 | - |
+| Window.dll | mapped at its ImageBase | 8 (.text) | 0 (dir no) | no | 78 / 100 | 78 / 100 | 88 | 4 / 2 / 2 | 1207 (1204) | 1049 (500, 7) | 72 (67); 66 (0) | 88 (88) | 1180 / 153 / 12 | 0 / 0 / 19 | 0.0 | - |
 
 ## Dump baseline: F:/Games/AdenLand/system-aden.land/LOG/child_overlay.dmp (counts only)
 
@@ -1525,56 +1591,59 @@ Each module file has every section at its RVA and no relocation directory; it is
 
 ### The focus modules, from the dump's memory (`MinidumpMemory`, no disk image)
 
-| module | load | sections (exec) | relocs | CFG | RTTI classes / vftables | same, code sections scanned | type descriptors | EH CatchableType / CTArray / ThrowInfo | exports (mangled) | C++ members (virtual, static) | classes named by exports (RTTI names them) | `??_7` exports (RTTI found them) | fn map: functions / candidates / vtables | pointer tables: COM / fn slices / unknown runs | s | notes |
+| module | load | sections (exec) | relocs | CFG | RTTI classes / vftables | same, code sections scanned | type descriptors | EH CatchableType / CTArray / ThrowInfo | exports (mangled) | C++ members (virtual, static) | classes named by exports (RTTI names them); with a virtual member export (RTTI does not name them) | `??_7` exports (RTTI found them) | fn map: functions / candidates / vtables | pointer tables: COM / fn slices / unknown runs | s | notes |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| L2.bin | from dump memory at 0xe20000 (size 0x1a7000) | 7 (.text) | 0 (dir yes) | yes (0 entries, 0 XFG) | 32 / 33 | 32 / 33 | 52 | 8 / 6 / 6 | 1 (0) | 0 (0, 0) | 0 (0) | 0 (0) | 273 / 67 / 33 | 0 / 0 / 17 | 0.0 | - |
-| Core.dll | from dump memory at 0x6eb40000 (size 0x5ff000) | 7 (.ncg0) | 0 (dir yes) | no | 109 / 114 | 109 / 114 | 120 | 14 / 11 / 12 | 3315 (2836) | 1905 (386, 272) | 97 (62) | 56 (56) | 3576 / 520 / 114 | 0 / 0 / 4 | 0.2 | - |
-| Window.dll | from dump memory at 0x11000000 (size 0x1c5000) | 7 (.text) | 0 (dir yes) | yes (0 entries, 0 XFG) | 78 / 100 | 78 / 100 | 88 | 4 / 2 / 2 | 1207 (1204) | 1049 (500, 7) | 72 (67) | 88 (88) | 1180 / 153 / 12 | 0 / 0 / 19 | 0.1 | - |
-| Engine.dll | from dump memory at 0x62d90000 (size 0x2f63000) | 7 (.ncg0) | 0 (dir yes) | no | 1530 / 1563 | 1530 / 1563 | 1578 | 21 / 17 / 17 | 13780 (13044) | 11742 (2504, 1564) | 630 (470) | 486 (486) | 18864 / 7129 / 1563 | 0 / 0 / 2712 | 1.7 | - |
-| NWindow.dll | from dump memory at 0x678c0000 (size 0x2139000) | 7 (.ncg0) | 0 (dir yes) | no | 1113 / 1157 | 1113 / 1157 | 1373 | 20 / 15 / 15 | 8198 (5315) | 4954 (146, 566) | 387 (144) | 142 (142) | 15416 / 6786 / 1157 | 0 / 0 / 495 | 1.1 | - |
+| L2.bin | from dump memory | 7 (.text) | 0 (dir yes) | yes (0 entries, 0 XFG) | 32 / 33 | 32 / 33 | 52 | 8 / 6 / 6 | 1 (0) | 0 (0, 0) | 0 (0); 0 (0) | 0 (0) | 273 / 67 / 33 | 0 / 0 / 17 | 0.0 | - |
+| Core.dll | from dump memory | 7 (.ncg0) | 0 (dir yes) | no | 109 / 114 | 109 / 114 | 120 | 14 / 11 / 12 | 3315 (2836) | 1905 (386, 272) | 97 (62); 55 (1) | 56 (56) | 3576 / 520 / 114 | 0 / 0 / 4 | 0.2 | - |
+| Window.dll | from dump memory | 7 (.text) | 0 (dir yes) | yes (0 entries, 0 XFG) | 78 / 100 | 78 / 100 | 88 | 4 / 2 / 2 | 1207 (1204) | 1049 (500, 7) | 72 (67); 66 (0) | 88 (88) | 1180 / 153 / 12 | 0 / 0 / 19 | 0.0 | - |
+| Engine.dll | from dump memory | 7 (.ncg0) | 0 (dir yes) | no | 1530 / 1563 | 1530 / 1563 | 1578 | 21 / 17 / 17 | 13780 (13044) | 11742 (2504, 1564) | 630 (470); 465 (0) | 486 (486) | 18864 / 7129 / 1563 | 0 / 0 / 2712 | 1.4 | - |
+| NWindow.dll | from dump memory | 7 (.ncg0) | 0 (dir yes) | no | 1113 / 1157 | 1113 / 1157 | 1373 | 20 / 15 / 15 | 8198 (5315) | 4954 (146, 566) | 387 (144); 144 (0) | 142 (142) | 15416 / 6786 / 1157 | 0 / 0 / 495 | 0.9 | - |
 
 - L2.bin exports: GNames: no; GObjObjects: no; GNatives: no; ?Names@FName@@: no
-- Core.dll exports: GNames: no; GObjObjects: yes (0x1fa114, 0x1fa178, 0x120a0); GNatives: yes (0x1e3b70); ?Names@FName@@: yes (0x1fa0f0)
+- Core.dll exports: GNames: no; GObjObjects: yes (3 export(s)); GNatives: yes (1 export(s)); ?Names@FName@@: yes (1 export(s))
 - Window.dll exports: GNames: no; GObjObjects: no; GNatives: no; ?Names@FName@@: no
 - Engine.dll exports: GNames: no; GObjObjects: no; GNatives: no; ?Names@FName@@: no
 - NWindow.dll exports: GNames: no; GObjObjects: no; GNatives: no; ?Names@FName@@: no
 
-### vptr census over committed private memory
+### vptr census
 
-- scanned: no memory-info list: every captured range outside every module image; ranges: 4204; words scanned: 194444288 (741 MiB) in 2.27 s (one pass, a binary search per word that lands in a module's range)
+- scanned: no memory-info list: every captured range outside every module image; ranges: 4204; words scanned: 194444288 (741 MiB) in 1.67 s (one pass, a binary search per word that lands in a module's range)
 - words pointing into a module's non-executable sections: 1187501
-- of those, at a known vftable head (RTTI or a `??_7` export of a focus module): 309416; at a candidate head (a pointer-table run of a focus module): 9
-- distinct heads hit: 801
+- words at a known vftable head (RTTI or a `??_7` export of a focus module): 309416
+- words at a candidate head that is not a known one: a pointer-table run of a focus module 9; a code-pointer run (3 or more consecutive words that are code addresses of the same module, in any section, no CFG filter; 8532 such run heads in the focus modules) 120574
+- distinct heads hit: 1693
 
-| head (module+rva) | kind | objects |
-|---|---|---|
-| Core.dll+0x134048 | known | 29218 |
-| Core.dll+0x13536c | known | 28077 |
-| NWindow.dll+0xdad2f0 | known | 23338 |
-| Engine.dll+0xcde0b0 | known | 20430 |
-| Core.dll+0x134fa4 | known | 15264 |
-| Core.dll+0x13572c | known | 14811 |
-| NWindow.dll+0xe43270 | known | 12955 |
-| Core.dll+0x135878 | known | 12493 |
-| Engine.dll+0xced35c | known | 10640 |
-| Engine.dll+0xcedde4 | known | 8765 |
-| NWindow.dll+0xdc5974 | known | 8450 |
-| Core.dll+0x134124 | known | 7631 |
-| Core.dll+0x134270 | known | 6215 |
-| NWindow.dll+0xdc4bcc | known | 5439 |
-| Engine.dll+0xe4cab0 | known | 5076 |
-| Engine.dll+0xcf45b0 | known | 4776 |
-| NWindow.dll+0xdc909c | known | 4612 |
-| Core.dll+0x134ee0 | known | 4450 |
-| NWindow.dll+0xd955a4 | known | 4316 |
-| NWindow.dll+0xe07f3c | known | 3981 |
+The 20 heads with the most objects, by module and kind (the addresses are in the local file, not here):
 
-The dump was mapped for 6.2 s in all and dropped.
+| rank | module | kind | objects |
+|---|---|---|---|
+| 1 | Core.dll | known | 29218 |
+| 2 | Core.dll | known | 28077 |
+| 3 | NWindow.dll | known | 23338 |
+| 4 | NWindow.dll | code-pointer run | 23291 |
+| 5 | Engine.dll | known | 20430 |
+| 6 | Core.dll | known | 15264 |
+| 7 | Core.dll | known | 14811 |
+| 8 | NWindow.dll | known | 12955 |
+| 9 | Core.dll | known | 12493 |
+| 10 | Engine.dll | known | 10640 |
+| 11 | Engine.dll | known | 8765 |
+| 12 | NWindow.dll | known | 8450 |
+| 13 | Core.dll | known | 7631 |
+| 14 | Core.dll | known | 6215 |
+| 15 | NWindow.dll | known | 5439 |
+| 16 | Engine.dll | known | 5076 |
+| 17 | Engine.dll | known | 4776 |
+| 18 | NWindow.dll | known | 4612 |
+| 19 | Core.dll | known | 4450 |
+| 20 | NWindow.dll | known | 4316 |
+
+The dump was mapped for 5.0 s in all and dropped.
 
 ## Real-target baseline: D:/Dll_DUMP/AdenLand/L2.exe_dump_09-09-2026_08_45_46 (module files, counts only)
 
 Each module file has every section at its RVA and no relocation directory; it is mapped at its header's ImageBase and read with `PeImage::from_mapped_memory` (the loader's page-file path, no relocation applied). No PDB: the exported names are the only truth, and only for class names and member counts.
 
-| module | load | sections (exec) | relocs | CFG | RTTI classes / vftables | same, code sections scanned | type descriptors | EH CatchableType / CTArray / ThrowInfo | exports (mangled) | C++ members (virtual, static) | classes named by exports (RTTI names them) | `??_7` exports (RTTI found them) | fn map: functions / candidates / vtables | pointer tables: COM / fn slices / unknown runs | s | notes |
+| module | load | sections (exec) | relocs | CFG | RTTI classes / vftables | same, code sections scanned | type descriptors | EH CatchableType / CTArray / ThrowInfo | exports (mangled) | C++ members (virtual, static) | classes named by exports (RTTI names them); with a virtual member export (RTTI does not name them) | `??_7` exports (RTTI found them) | fn map: functions / candidates / vtables | pointer tables: COM / fn slices / unknown runs | s | notes |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| L2.exe | mapped at 0x400000 | 9 (.text .aaz0 .aaz2) | 0 (dir no) | no | 9 / 9 | 9 / 9 | 11 | 7 / 5 / 5 | 0 (0) | 0 (0, 0) | 0 (0) | 0 (0) | 7 / 2750 / 9 | 0 / 0 / 2062 | 0.5 | - |
+| L2.exe | mapped at its ImageBase | 9 (.text .aaz0 .aaz2) | 0 (dir no) | no | 9 / 9 | 9 / 9 | 11 | 7 / 5 / 5 | 0 (0) | 0 (0, 0) | 0 (0); 0 (0) | 0 (0) | 7 / 2750 / 9 | 0 / 0 / 2062 | 0.4 | - |
