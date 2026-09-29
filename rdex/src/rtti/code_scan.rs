@@ -1,0 +1,753 @@
+//! One linear decode of a module's code for the two facts type recovery
+//! takes from instructions (task P2 of the class-recovery plan):
+//!
+//! * **the addresses code names as data** — a RIP-relative operand, an
+//!   absolute displacement, an immediate that is an address of the image —
+//!   kept when the word there is a code address, because only such a word
+//!   can sit inside a slot run: a slot run is cut where code names the word
+//!   (`VTableEnd::Referenced`). A vftable's interior is reached through a
+//!   vptr, never named by an instruction; the next object is (measured on
+//!   `mfc140u.dll`: every overrun was a `messageMap` that its
+//!   `GetMessageMap` names with a `lea`);
+//! * **the stores of an address into memory** at `[reg + k]`, with a light,
+//!   local dataflow that follows the `this` pointer a function receives
+//!   (`rcx`/`ecx` on entry; on x86 also the first stack argument) through
+//!   register copies, `lea`/`add`/`sub` by a constant, and spills to the
+//!   stack. A store of a vftable head to `[this + k]` is a constructor's (or
+//!   destructor's) vptr write: the class-to-vtable binding without RTTI, and
+//!   the subobject offset `k`.
+//!
+//! The dataflow is deliberately local — one straight pass over the bytes,
+//! state reset at every function start and dropped after every block end —
+//! because VectRE owns the general one (the plan, "One dataflow engine").
+//! It never follows a branch, and it forgets what it cannot model: every
+//! register an instruction may write that the pass does not model is
+//! cleared.
+
+use std::collections::HashSet;
+
+use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register};
+
+use super::scan::Module;
+use crate::cancel::{self, Checkpoint};
+use crate::limits::{MAX_CODE_SCAN_BYTES_PER_IMAGE, MAX_CODE_SCAN_STORES_PER_IMAGE};
+
+/// How the pointer a store writes through relates to the function's `this`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum StoreBase {
+    /// `this + offset`: the function's first argument (`rcx`/`ecx` on entry,
+    /// or the first stack argument on x86) plus a constant.
+    This(i64),
+    /// Any other register (an object `operator new` returned, a local on the
+    /// stack, a pointer loaded from memory): the store's displacement.
+    Other(i64),
+}
+
+/// One store of an image address into memory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AddressStore {
+    /// The storing instruction.
+    pub at: u64,
+    /// The function the store is in, when the pass knows where it starts: a
+    /// `.pdata` begin, or the first instruction after a block end and its
+    /// alignment filler.
+    pub function: Option<u64>,
+    /// The address stored.
+    pub value: u64,
+    /// Through what.
+    pub base: StoreBase,
+}
+
+/// What the decode found.
+#[derive(Debug, Default)]
+pub(crate) struct CodeFacts {
+    /// Addresses code names as data, each holding a code address.
+    pub referenced: HashSet<u64>,
+    /// Pointer-sized stores of an image address into `[reg + k]`, in address
+    /// order.
+    pub stores: Vec<AddressStore>,
+    /// Bytes handed to the decoder.
+    pub decoded: u64,
+    /// The ceiling that stopped the pass, when one did.
+    pub capped: Option<&'static str>,
+}
+
+/// The 16 general-purpose registers, by their full register's index.
+fn gpr(register: Register) -> Option<usize> {
+    let full = register.full_register();
+    let index = (full as u32).checked_sub(Register::RAX as u32)? as usize;
+    (index < 16).then_some(index)
+}
+
+const RSP: usize = 4;
+const RBP: usize = 5;
+
+/// A stack slot holding `this + offset`: its address relative to the stack
+/// pointer on entry.
+#[derive(Debug, Clone, Copy)]
+struct Spill {
+    slot: i64,
+    offset: i64,
+}
+
+/// The pass's knowledge at one instruction.
+#[derive(Debug, Clone)]
+struct State {
+    /// A register holding a known image address.
+    constant: [Option<u64>; 16],
+    /// A register holding `this + k`.
+    this: [Option<i64>; 16],
+    /// The stack pointer relative to its value on entry, while known.
+    sp: Option<i64>,
+    /// The frame pointer relative to the stack pointer on entry, once set.
+    frame: Option<i64>,
+    spills: Vec<Spill>,
+    /// The function's start, when known.
+    function: Option<u64>,
+}
+
+/// The most spills followed in one function: a constructor spills `this`
+/// once or twice (`/Od`); a longer list is not a constructor's.
+const SPILLS: usize = 8;
+
+impl State {
+    /// Nothing known: the continuation of a block the pass did not enter.
+    fn unknown() -> Self {
+        State {
+            constant: [None; 16],
+            this: [None; 16],
+            sp: None,
+            frame: None,
+            spills: Vec::new(),
+            function: None,
+        }
+    }
+
+    /// A function's first instruction: `this` in `rcx`/`ecx`, and on x86
+    /// also the first stack argument (`[esp + 4]`).
+    fn entry(at: u64, is_64: bool) -> Self {
+        let mut state = State::unknown();
+        state.this[1] = Some(0);
+        state.sp = Some(0);
+        if !is_64 {
+            state.spills.push(Spill { slot: 4, offset: 0 });
+        }
+        state.function = Some(at);
+        state
+    }
+
+    fn clear(&mut self, r: usize) {
+        self.constant[r] = None;
+        self.this[r] = None;
+        if r == RSP {
+            self.sp = None;
+        }
+        if r == RBP {
+            self.frame = None;
+        }
+    }
+
+    fn clear_volatile(&mut self, is_64: bool) {
+        // rax, rcx, rdx; r8–r11 on x64.
+        for r in [0usize, 1, 2] {
+            self.clear(r);
+        }
+        if is_64 {
+            for r in 8..12 {
+                self.clear(r);
+            }
+        }
+    }
+
+    /// The entry-relative stack slot a memory operand names, when its base
+    /// is the stack or frame pointer and that pointer is known.
+    fn slot_of(&self, instruction: &Instruction) -> Option<i64> {
+        if instruction.memory_index() != Register::None {
+            return None;
+        }
+        let displacement = instruction.memory_displacement64() as i64;
+        match gpr(instruction.memory_base())? {
+            RSP => self.sp.map(|sp| sp.wrapping_add(displacement)),
+            RBP => self.frame.map(|fp| fp.wrapping_add(displacement)),
+            _ => None,
+        }
+    }
+
+    fn spill_at(&self, slot: i64) -> Option<i64> {
+        self.spills
+            .iter()
+            .rev()
+            .find(|s| s.slot == slot)
+            .map(|s| s.offset)
+    }
+
+    fn set_spill(&mut self, slot: i64, offset: Option<i64>) {
+        self.spills.retain(|s| s.slot != slot);
+        if let Some(offset) = offset
+            && self.spills.len() < SPILLS
+        {
+            self.spills.push(Spill { slot, offset });
+        }
+    }
+}
+
+/// The addresses one instruction names: its memory operand's, when that is
+/// a fixed address (RIP-relative, or absolute with no base register), and
+/// its immediate's, when that is wide enough to be an address. Each is
+/// kept only where the image would relocate it, when the image lists its
+/// code's relocations ([`Module::code_relocations`]): a RIP-relative
+/// operand needs none and is always kept.
+#[derive(Debug, Clone, Copy, Default)]
+struct Operands {
+    fixed: Option<u64>,
+    immediate: Option<u64>,
+}
+
+impl Operands {
+    fn of(module: &Module<'_>, decoder: &Decoder<'_>, instruction: &Instruction) -> Self {
+        let is_64 = module.is_64;
+        let fixed = if instruction.is_ip_rel_memory_operand() {
+            Some((instruction.ip_rel_memory_address(), true))
+        } else {
+            (0..instruction.op_count()).find_map(|i| {
+                (instruction.op_kind(i) == OpKind::Memory
+                    && instruction.memory_base() == Register::None)
+                    .then(|| (instruction.memory_displacement64(), false))
+            })
+        };
+        let immediate = (0..instruction.op_count()).find_map(|i| match instruction.op_kind(i) {
+            OpKind::Immediate64 if is_64 => Some(instruction.immediate64()),
+            OpKind::Immediate32to64 if is_64 => Some(instruction.immediate32to64() as u64),
+            OpKind::Immediate32 if !is_64 => Some(u64::from(instruction.immediate32())),
+            _ => None,
+        });
+        let inside = |value: u64| module.contains_va(value);
+        if !fixed.is_some_and(|(v, _)| inside(v)) && !immediate.is_some_and(inside) {
+            return Operands::default();
+        }
+        let Some(sites) = &module.code_relocations else {
+            return Operands {
+                fixed: fixed.map(|(v, _)| v),
+                immediate,
+            };
+        };
+        let offsets = decoder.get_constant_offsets(instruction);
+        let relocated = |offset: usize| {
+            module
+                .rva_of(instruction.ip() + offset as u64)
+                .is_some_and(|rva| sites.contains(&rva))
+        };
+        Operands {
+            fixed: fixed.and_then(|(value, rip)| {
+                (rip || (offsets.has_displacement() && relocated(offsets.displacement_offset())))
+                    .then_some(value)
+            }),
+            immediate: immediate
+                .filter(|_| offsets.has_immediate() && relocated(offsets.immediate_offset())),
+        }
+    }
+}
+
+/// Mnemonics that write registers other than their first operand; the pass
+/// forgets every register when it meets one.
+fn writes_implicitly(mnemonic: Mnemonic) -> bool {
+    matches!(
+        mnemonic,
+        Mnemonic::Mul
+            | Mnemonic::Div
+            | Mnemonic::Idiv
+            | Mnemonic::Cdq
+            | Mnemonic::Cqo
+            | Mnemonic::Cwd
+            | Mnemonic::Xchg
+            | Mnemonic::Cmpxchg
+            | Mnemonic::Cmpxchg8b
+            | Mnemonic::Cmpxchg16b
+            | Mnemonic::Xadd
+            | Mnemonic::Cpuid
+            | Mnemonic::Rdtsc
+            | Mnemonic::Rdtscp
+            | Mnemonic::Pushad
+            | Mnemonic::Popad
+            | Mnemonic::Pusha
+            | Mnemonic::Popa
+            | Mnemonic::Leave
+            | Mnemonic::Enter
+            | Mnemonic::Syscall
+            | Mnemonic::Sysenter
+            | Mnemonic::Lahf
+            | Mnemonic::Rdmsr
+            | Mnemonic::Xgetbv
+            | Mnemonic::Rdrand
+            | Mnemonic::Rdseed
+            | Mnemonic::Mulx
+    )
+}
+
+/// Instructions that read their first register operand without writing it.
+fn reads_only(mnemonic: Mnemonic) -> bool {
+    matches!(
+        mnemonic,
+        Mnemonic::Cmp
+            | Mnemonic::Test
+            | Mnemonic::Bt
+            | Mnemonic::Push
+            | Mnemonic::Call
+            | Mnemonic::Jmp
+            | Mnemonic::Nop
+    )
+}
+
+/// Decode every code section of `module` once. `Err` once `checkpoint` says
+/// the call is cancelled.
+pub(crate) fn scan_code(
+    module: &Module<'_>,
+    checkpoint: &Checkpoint<'_>,
+) -> Result<CodeFacts, cancel::Cancelled> {
+    let mut facts = CodeFacts::default();
+    let bitness = if module.is_64 { 64 } else { 32 };
+    let width = module.width() as u64;
+    // `.pdata` begins, ascending: a function starts there whatever the
+    // bytes before it hold.
+    let starts: Vec<u64> = module
+        .functions
+        .iter()
+        .map(|f| module.base + u64::from(f.begin))
+        .collect();
+    let mut stride = checkpoint.stride(cancel::PER_DECODED_KIB);
+    let mut kib = 0u64;
+    for section in module.sections.iter().filter(|s| s.is_code) {
+        for (offset, bytes) in section.bytes.segments() {
+            let ip = module.base + u64::from(section.rva) + *offset as u64;
+            if facts.decoded + bytes.len() as u64 > MAX_CODE_SCAN_BYTES_PER_IMAGE {
+                facts.capped = Some("MAX_CODE_SCAN_BYTES_PER_IMAGE");
+                return Ok(facts);
+            }
+            facts.decoded += bytes.len() as u64;
+            let mut decoder = Decoder::with_ip(bitness, &bytes[..], ip, DecoderOptions::NONE);
+            let mut instruction = Instruction::default();
+            let mut next_start = starts.partition_point(|s| *s < ip);
+            // A section's first instruction starts a function; a later
+            // segment's (past a page a dump did not hold) starts nothing
+            // known.
+            let mut state = State::unknown();
+            let mut after_end = true;
+            let mut filler = *offset == 0;
+            while decoder.can_decode() {
+                decoder.decode_out(&mut instruction);
+                let at = instruction.ip();
+                if (at - ip) / 1024 > kib {
+                    kib = (at - ip) / 1024;
+                    if stride.tick() {
+                        return Err(cancel::Cancelled);
+                    }
+                }
+                while next_start < starts.len() && starts[next_start] < at {
+                    next_start += 1;
+                }
+                if starts.get(next_start) == Some(&at) {
+                    state = State::entry(at, module.is_64);
+                    after_end = false;
+                    filler = false;
+                }
+                if instruction.is_invalid() {
+                    state = State::unknown();
+                    after_end = true;
+                    continue;
+                }
+                let mnemonic = instruction.mnemonic();
+                if after_end {
+                    if matches!(mnemonic, Mnemonic::Int3 | Mnemonic::Nop) {
+                        filler = true;
+                        continue;
+                    }
+                    // A new function when filler or an alignment boundary
+                    // separates it from the block end; the rest of the same
+                    // function otherwise, of which nothing is known.
+                    state = if filler || at % 16 == 0 {
+                        State::entry(at, module.is_64)
+                    } else {
+                        State::unknown()
+                    };
+                    after_end = false;
+                    filler = false;
+                }
+                let operands = Operands::of(module, &decoder, &instruction);
+                references(module, operands, width, &mut facts);
+                if !step(module, &instruction, operands, &mut state, &mut facts) {
+                    facts.capped = Some("MAX_CODE_SCAN_STORES_PER_IMAGE");
+                    return Ok(facts);
+                }
+                match instruction.flow_control() {
+                    FlowControl::Return
+                    | FlowControl::UnconditionalBranch
+                    | FlowControl::IndirectBranch
+                    | FlowControl::Interrupt
+                    | FlowControl::Exception => {
+                        after_end = true;
+                        filler = false;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(facts)
+}
+
+/// Record the data addresses `instruction` names.
+fn references(module: &Module<'_>, operands: Operands, width: u64, facts: &mut CodeFacts) {
+    for address in [operands.fixed, operands.immediate].into_iter().flatten() {
+        if address % width == 0
+            && module.contains_va(address)
+            && !facts.referenced.contains(&address)
+            && module
+                .read_ptr(address)
+                .is_some_and(|word| module.is_code_va(word))
+        {
+            facts.referenced.insert(address);
+        }
+    }
+}
+
+/// Apply `instruction` to `state`, recording a store of an image address.
+/// `false` once the store ceiling is reached.
+fn step(
+    module: &Module<'_>,
+    instruction: &Instruction,
+    operands: Operands,
+    state: &mut State,
+    facts: &mut CodeFacts,
+) -> bool {
+    let mnemonic = instruction.mnemonic();
+    let is_64 = module.is_64;
+    let width = module.width() as i64;
+    let op0 = instruction.op0_kind();
+    let op1 = if instruction.op_count() > 1 {
+        Some(instruction.op1_kind())
+    } else {
+        None
+    };
+    // Stores.
+    if mnemonic == Mnemonic::Mov && op0 == OpKind::Memory {
+        let value = match op1 {
+            Some(OpKind::Register) => {
+                let r = gpr(instruction.op1_register());
+                (
+                    r.and_then(|r| state.constant[r]),
+                    r.and_then(|r| state.this[r]),
+                )
+            }
+            Some(OpKind::Immediate32 | OpKind::Immediate32to64) => (operands.immediate, None),
+            _ => (None, None),
+        };
+        let pointer_sized = instruction.memory_size().size() as i64 == width;
+        if let Some(slot) = state.slot_of(instruction) {
+            // A spill: `this` (or not) into a stack slot.
+            state.set_spill(slot, value.1.filter(|_| pointer_sized));
+        }
+        if let (Some(address), true) = (value.0, pointer_sized)
+            && module.contains_va(address)
+            && instruction.memory_index() == Register::None
+            && let Some(base) = gpr(instruction.memory_base())
+        {
+            let displacement = instruction.memory_displacement64() as i64;
+            let base = match state.this[base] {
+                Some(k) => StoreBase::This(k.wrapping_add(displacement)),
+                None => StoreBase::Other(displacement),
+            };
+            if facts.stores.len() >= MAX_CODE_SCAN_STORES_PER_IMAGE {
+                return false;
+            }
+            facts.stores.push(AddressStore {
+                at: instruction.ip(),
+                function: state.function,
+                value: address,
+                base,
+            });
+        }
+        return true;
+    }
+    if writes_implicitly(mnemonic) || instruction.is_string_instruction() {
+        let function = state.function;
+        *state = State::unknown();
+        state.function = function;
+        return true;
+    }
+    match instruction.flow_control() {
+        FlowControl::Call | FlowControl::IndirectCall => {
+            state.clear_volatile(is_64);
+            if !is_64 {
+                // The callee may pop its arguments (stdcall, thiscall).
+                state.sp = None;
+            }
+            return true;
+        }
+        FlowControl::Next | FlowControl::ConditionalBranch => {}
+        _ => return true,
+    }
+    match mnemonic {
+        Mnemonic::Push => {
+            let pushed = match op0 {
+                OpKind::Register => gpr(instruction.op0_register()).and_then(|r| state.this[r]),
+                _ => None,
+            };
+            if let Some(sp) = state.sp {
+                let sp = sp - width;
+                state.sp = Some(sp);
+                state.set_spill(sp, pushed);
+            }
+            return true;
+        }
+        Mnemonic::Pop => {
+            let popped = state.sp.and_then(|sp| state.spill_at(sp));
+            state.sp = state.sp.map(|sp| sp + width);
+            if op0 == OpKind::Register
+                && let Some(r) = gpr(instruction.op0_register())
+            {
+                state.clear(r);
+                if r != RSP {
+                    state.this[r] = popped;
+                }
+            }
+            return true;
+        }
+        _ => {}
+    }
+    if op0 != OpKind::Register || reads_only(mnemonic) {
+        return true;
+    }
+    let Some(dst) = gpr(instruction.op0_register()) else {
+        return true;
+    };
+    let full = instruction.op0_register().size() as i64 == width;
+    let source = |state: &State| match op1 {
+        Some(OpKind::Register) => {
+            gpr(instruction.op1_register()).map(|r| (state.constant[r], state.this[r]))
+        }
+        _ => None,
+    };
+    let imm = || match op1 {
+        Some(OpKind::Immediate8to32 | OpKind::Immediate8to64 | OpKind::Immediate8) => {
+            Some(instruction.immediate(1) as i64)
+        }
+        Some(OpKind::Immediate32) => Some(i64::from(instruction.immediate32() as i32)),
+        Some(OpKind::Immediate32to64) => Some(instruction.immediate32to64()),
+        _ => None,
+    };
+    match mnemonic {
+        Mnemonic::Mov if full => {
+            let (constant, this) = match op1 {
+                Some(OpKind::Register) => source(state).unwrap_or((None, None)),
+                Some(OpKind::Memory) => {
+                    let spilled = state.slot_of(instruction).and_then(|s| state.spill_at(s));
+                    (None, spilled)
+                }
+                _ => (operands.immediate, None),
+            };
+            let register = gpr(instruction.op1_register());
+            if dst == RBP && register == Some(RSP) {
+                state.clear(RBP);
+                state.frame = state.sp;
+                return true;
+            }
+            if dst == RSP {
+                let sp = (register == Some(RBP)).then_some(state.frame).flatten();
+                state.clear(RSP);
+                state.sp = sp;
+                return true;
+            }
+            state.clear(dst);
+            state.constant[dst] = constant;
+            state.this[dst] = this;
+        }
+        Mnemonic::Lea if full => {
+            let base = gpr(instruction.memory_base());
+            let displacement = instruction.memory_displacement64() as i64;
+            let no_index = instruction.memory_index() == Register::None;
+            let constant = instruction
+                .is_ip_rel_memory_operand()
+                .then(|| instruction.ip_rel_memory_address())
+                .or_else(|| {
+                    (base.is_none() && no_index).then(|| instruction.memory_displacement64())
+                });
+            let this = base
+                .filter(|_| no_index)
+                .and_then(|b| state.this[b])
+                .map(|k| k.wrapping_add(displacement));
+            if dst == RBP && base == Some(RSP) && no_index {
+                state.clear(RBP);
+                state.frame = state.sp.map(|sp| sp.wrapping_add(displacement));
+                return true;
+            }
+            if dst == RSP {
+                let sp = match base {
+                    Some(RSP) if no_index => state.sp.map(|sp| sp.wrapping_add(displacement)),
+                    Some(RBP) if no_index => state.frame.map(|fp| fp.wrapping_add(displacement)),
+                    _ => None,
+                };
+                state.clear(RSP);
+                state.sp = sp;
+                return true;
+            }
+            state.clear(dst);
+            state.constant[dst] = constant;
+            state.this[dst] = this;
+        }
+        Mnemonic::Add | Mnemonic::Sub if full && imm().is_some() => {
+            let delta = imm().unwrap_or(0);
+            let delta = if mnemonic == Mnemonic::Sub {
+                delta.wrapping_neg()
+            } else {
+                delta
+            };
+            if dst == RSP {
+                state.sp = state.sp.map(|sp| sp.wrapping_add(delta));
+                return true;
+            }
+            let this = state.this[dst].map(|k| k.wrapping_add(delta));
+            state.clear(dst);
+            state.this[dst] = this;
+        }
+        _ => state.clear(dst),
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rtti::scan::{SectionBytes, SectionView};
+    use std::borrow::Cow;
+    use std::collections::HashMap;
+
+    /// A module of `.text` (the code) at 0x1000 and `.rdata` at 0x2000 whose
+    /// first words point into `.text`.
+    fn module(is_64: bool, code: Vec<u8>) -> Module<'static> {
+        let base: u64 = if is_64 { 0x1_4000_0000 } else { 0x40_0000 };
+        let mut text = code;
+        text.resize(0x1000, 0xCC);
+        let w = if is_64 { 8 } else { 4 };
+        let mut rdata = vec![0u8; 0x1000];
+        for i in 0..16 {
+            let value = base + 0x1800 + i as u64 * 16;
+            rdata[i * w..i * w + w].copy_from_slice(&value.to_le_bytes()[..w]);
+        }
+        Module {
+            base,
+            is_64,
+            size_of_image: 0x3000,
+            sections: vec![
+                SectionView {
+                    name: ".text".to_string(),
+                    rva: 0x1000,
+                    bytes: SectionBytes::whole(Cow::Owned(text)),
+                    is_code: true,
+                    initialised: true,
+                    scanned: false,
+                    writable: false,
+                },
+                SectionView {
+                    name: ".rdata".to_string(),
+                    rva: 0x2000,
+                    bytes: SectionBytes::whole(Cow::Owned(rdata)),
+                    is_code: false,
+                    initialised: true,
+                    scanned: true,
+                    writable: false,
+                },
+            ],
+            functions: Vec::new(),
+            functions_refused: None,
+            exports: HashMap::new(),
+            imports: Vec::new(),
+            imports_refused: None,
+            imports_unnamed: Vec::new(),
+            missing: Vec::new(),
+            source: "test",
+            rich_verified: false,
+            guard_fids: None,
+            code_relocations: None,
+        }
+    }
+
+    fn scan(module: &Module<'_>) -> CodeFacts {
+        scan_code(module, &Checkpoint::never()).expect("not cancelled")
+    }
+
+    /// x86 `/O2` thiscall constructor: `push esi; mov esi, ecx; mov dword
+    /// ptr [esi], vt; mov dword ptr [esi+8], vt2; mov eax, esi; pop esi; ret`.
+    #[test]
+    fn an_x86_thiscall_constructor_writes_through_this() {
+        let mut code = vec![0x56, 0x8B, 0xF1, 0xC7, 0x06];
+        code.extend_from_slice(&0x40_2000u32.to_le_bytes());
+        code.extend_from_slice(&[0xC7, 0x46, 0x08]);
+        code.extend_from_slice(&0x40_2008u32.to_le_bytes());
+        code.extend_from_slice(&[0x8B, 0xC6, 0x5E, 0xC3]);
+        let facts = scan(&module(false, code));
+        let stores: Vec<(u64, StoreBase)> =
+            facts.stores.iter().map(|s| (s.value, s.base)).collect();
+        assert_eq!(
+            stores,
+            [
+                (0x40_2000, StoreBase::This(0)),
+                (0x40_2008, StoreBase::This(8))
+            ]
+        );
+        assert!(facts.stores.iter().all(|s| s.function == Some(0x40_1000)));
+        assert!(facts.referenced.contains(&0x40_2000));
+        assert!(facts.referenced.contains(&0x40_2008));
+    }
+
+    /// x86 `/Od`: `this` spilled to `[ebp-4]` and reloaded into `eax`.
+    #[test]
+    fn an_x86_od_constructor_is_followed_through_its_spill() {
+        // push ebp; mov ebp, esp; push ecx; mov [ebp-4], ecx;
+        // mov eax, [ebp-4]; mov dword ptr [eax], vt; mov esp, ebp; pop ebp; ret
+        let mut code = vec![
+            0x55, 0x8B, 0xEC, 0x51, 0x89, 0x4D, 0xFC, 0x8B, 0x45, 0xFC, 0xC7, 0x00,
+        ];
+        code.extend_from_slice(&0x40_2004u32.to_le_bytes());
+        code.extend_from_slice(&[0x8B, 0xE5, 0x5D, 0xC3]);
+        let facts = scan(&module(false, code));
+        assert_eq!(facts.stores.len(), 1);
+        assert_eq!(facts.stores[0].base, StoreBase::This(0));
+    }
+
+    /// x64: `lea rax, [rip+vt]; mov [rcx+16], rax; ret`, and the same with
+    /// `this` moved to `rbx` across a call first.
+    #[test]
+    fn an_x64_constructor_writes_a_lea_constant_through_this() {
+        // lea rax, [rip + disp]: 48 8D 05 disp32 (7 bytes), at 0x1000.
+        let disp = (0x2000i64 - (0x1000 + 7)) as i32;
+        let mut code = vec![0x48, 0x8D, 0x05];
+        code.extend_from_slice(&disp.to_le_bytes());
+        // mov [rcx+16], rax: 48 89 41 10
+        code.extend_from_slice(&[0x48, 0x89, 0x41, 0x10, 0xC3]);
+        let facts = scan(&module(true, code));
+        assert_eq!(facts.stores.len(), 1);
+        assert_eq!(facts.stores[0].value, 0x1_4000_2000);
+        assert_eq!(facts.stores[0].base, StoreBase::This(16));
+        assert!(facts.referenced.contains(&0x1_4000_2000));
+    }
+
+    /// A call clears the volatile registers: `this` in `rcx` is gone after
+    /// it, so the store through `rcx` is `Other`.
+    #[test]
+    fn a_call_forgets_the_volatile_registers() {
+        let disp = (0x2000i64 - (0x1000 + 7)) as i32;
+        let mut code = vec![0x48, 0x8D, 0x05];
+        code.extend_from_slice(&disp.to_le_bytes());
+        // call rel32 to 0x1800: E8 rel32 at 0x1007 (next 0x100C)
+        code.push(0xE8);
+        code.extend_from_slice(&((0x1800i64 - 0x100C) as i32).to_le_bytes());
+        // lea rax again (rax was cleared): at 0x100C
+        let disp2 = (0x2000i64 - (0x100C + 7)) as i32;
+        code.extend_from_slice(&[0x48, 0x8D, 0x05]);
+        code.extend_from_slice(&disp2.to_le_bytes());
+        code.extend_from_slice(&[0x48, 0x89, 0x01, 0xC3]);
+        let facts = scan(&module(true, code));
+        assert_eq!(facts.stores.len(), 1);
+        assert_eq!(facts.stores[0].base, StoreBase::Other(0));
+    }
+}

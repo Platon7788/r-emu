@@ -741,6 +741,25 @@ pub const MAX_HIERARCHY_PATH_STEPS: usize = 1_000_000;
 /// Enforced by `rtti/scan.rs` (`walk_slots`, through `SlotBudget`).
 pub const MAX_RTTI_SLOTS_PER_IMAGE: usize = 4_000_000;
 
+/// The most bytes type recovery's code scan decodes for one image (task P2,
+/// `rtti/code_scan.rs`): 256 MiB, the figure of every other whole-image
+/// decode here ([`MAX_DISCOVERY_DECODE_BYTES_PER_IMAGE`]). The scan decodes
+/// each code section's bytes once, straight through, so the work is the
+/// image's code size; the ceiling bounds a hostile section header that
+/// claims more. Once reached the scan stops, what it found stands, and
+/// `PE0046` names the constant.
+///
+/// Enforced by `rtti/code_scan.rs`.
+pub const MAX_CODE_SCAN_BYTES_PER_IMAGE: u64 = 256 << 20;
+
+/// The most stores of an image address the code scan records for one image:
+/// 1,048,576. `measured:` 2026-09-29 — `mfc140u.dll` x64 records a few tens
+/// of thousands. Once reached the scan stops, and `PE0046` names the
+/// constant.
+///
+/// Enforced by `rtti/code_scan.rs`.
+pub const MAX_CODE_SCAN_STORES_PER_IMAGE: usize = 1 << 20;
+
 /// The longest demangled name type recovery will publish, in bytes:
 /// 65,536 — and, since task H1, the longest any of the three demangling
 /// wrappers returns.
@@ -1533,6 +1552,8 @@ mod tests {
             "MAX_HIERARCHY_PATHS",
             "MAX_HIERARCHY_PATH_STEPS",
             "MAX_RTTI_SLOTS_PER_IMAGE",
+            "MAX_CODE_SCAN_BYTES_PER_IMAGE",
+            "MAX_CODE_SCAN_STORES_PER_IMAGE",
             "MAX_DEMANGLED_LEN",
             // Wave 6 task 8 (dumps).
             "MAX_CALL_STACK_FRAMES",

@@ -90,6 +90,7 @@
 //! it for a caller who read a PDB some other way (the x86 fixture PDB in
 //! the tests, through the `pdb` crate).
 
+pub(crate) mod code_scan;
 pub mod itanium;
 pub mod msvc;
 pub mod rust;
@@ -525,6 +526,19 @@ pub enum VTableEnd {
     /// The next word begins another recognised vtable: an MSVC COL pointer,
     /// an Itanium header, a Rust header.
     NextHeader {
+        /// Where.
+        at: u64,
+    },
+    /// A word the image's code names as data: an instruction's RIP-relative
+    /// or absolute operand, or an address immediate, names it (task P2 of
+    /// the class-recovery plan). A vtable's interior is reached through a
+    /// vptr and never named; the next object is. Measured on `mfc140u.dll`
+    /// against its PDB's `LF_VTSHAPE` (`cargo xtask class-eval`,
+    /// 2026-09-29): the walk ran 266 slots past a vftable's end, x64 and x86
+    /// together, and this rule cuts every one of them and no true slot (the
+    /// one read by hand, after `CMFCAcceleratorKey`'s vftable, is the
+    /// `messageMap` its `GetMessageMap` names).
+    Referenced {
         /// Where.
         at: u64,
     },
@@ -1489,6 +1503,11 @@ pub struct RecoverOptions {
     /// linked `/MERGE:.rdata=.text`. Off by default: a hash before an XFG
     /// function, an immediate, is never a slot unless asked.
     pub scan_code_sections: bool,
+    /// Leave out the code scan (task P2): no slot run is cut where code
+    /// names a word, and no vtable is found without RTTI. The RTTI-only
+    /// answer at its old cost, for a caller that wants it and for the bench
+    /// that measures what the scan costs.
+    pub skip_code_scan: bool,
     /// Asked between pieces of the scan (task R8); private, set by
     /// [`with_cancel`](Self::with_cancel).
     cancel: Option<crate::cancel::HeldProbe>,
@@ -1523,6 +1542,7 @@ impl fmt::Debug for RecoverOptions {
         f.debug_struct("RecoverOptions")
             .field("known_cxxabi_vtables", &self.known_cxxabi_vtables)
             .field("scan_code_sections", &self.scan_code_sections)
+            .field("skip_code_scan", &self.skip_code_scan)
             .field(
                 "cancel",
                 &crate::cancel::probe_label(
@@ -1537,6 +1557,7 @@ impl PartialEq for RecoverOptions {
     fn eq(&self, other: &Self) -> bool {
         self.known_cxxabi_vtables == other.known_cxxabi_vtables
             && self.scan_code_sections == other.scan_code_sections
+            && self.skip_code_scan == other.skip_code_scan
             && match (&self.cancel, &other.cancel) {
                 (None, None) => true,
                 (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a.get(), b.get()),

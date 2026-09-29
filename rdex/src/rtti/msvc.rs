@@ -70,7 +70,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use remu64::memory::MemoryTrait;
 
 use super::scan::{
-    Found, Module, NameError, Scope, Sink, SlotBudget, find_all, over_sections, words,
+    Found, Module, NameError, Scope, Sink, SlotBudget, Stops, find_all, over_sections, words,
 };
 use super::{
     Abi, BaseOffset, BaseRef, Class, ClassId, HierarchyStatus, MsvcHeader, RttiKind, RttiObject,
@@ -1061,7 +1061,7 @@ pub(crate) fn scan(
 pub(crate) fn walk(
     module: &Module<'_>,
     found: &mut Found,
-    headers: &HashSet<u64>,
+    stops: Stops<'_>,
     symbols: Option<&dyn SymbolLookup>,
     memory: Option<&dyn MemoryTrait>,
     budget: &SlotBudget,
@@ -1075,7 +1075,7 @@ pub(crate) fn walk(
             return;
         }
         let (slots, ended_by) =
-            module.walk_slots(vtable.va, headers, &accept, symbols, memory, budget);
+            module.walk_slots(vtable.va, stops, &accept, symbols, memory, budget);
         vtable.slots = slots;
         vtable.ended_by = ended_by;
     }
