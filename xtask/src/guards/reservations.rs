@@ -831,13 +831,13 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
         "sparse_image.rs",
         "capacity + PATCH_SLACK",
         1,
-        "SparseImage::patch_words_by: the relocation walk's entries, already decoded into its blocks (two bytes of .reloc each), one patch a site at most (fix round 3, IMP-1)",
+        "SparseImage::patch_words_by: the relocation walk's entries, already decoded into its blocks and capped at half the file (half the bytes present, for a mapped image), one patch a site at most (task FUZZ-F1)",
     ),
     (
         "pe_relocations.rs",
         "blocks.iter().map(|block| block.entries.len()).sum()",
         1,
-        "apply_relocations_walk's site records: one per entry already decoded into the blocks it walks (fix round 3, IMP-1: sized once rather than grown by doubling)",
+        "apply_relocations_walk's site records: one per entry already decoded into the blocks it walks, and that walk lists at most half the file (task FUZZ-F1: sized once rather than grown by doubling)",
     ),
     (
         "sparse_image.rs",

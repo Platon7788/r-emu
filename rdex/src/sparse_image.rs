@@ -591,7 +591,7 @@ impl SparseImage {
 
     /// [`patch_words`](Self::patch_words) over the words `each` pushes, with
     /// room for `capacity` of them made first — the relocation walk's
-    /// sites, already decoded — so the table is one allocation of its size,
+    /// sites, already decoded and capped at half the file — so the table is one allocation of its size,
     /// filled by plain loops (fix round 3, IMP-4b: an iterator adaptor per
     /// site was two thirds of the moved load's CPU in the replay's build).
     pub(crate) fn patch_words_by(
@@ -1149,6 +1149,14 @@ pub(crate) struct Claim {
 ///   section, whatever the aliasing;
 /// * a memory whose pages do not match their claims costs the pages it
 ///   holds, copied — what that memory really holds, never more.
+///
+/// A claimed page whose file range already lies in the mirror as more than
+/// two pieces — the gaps between small claims, then a claim that spans them
+/// — is coalesced into one piece before it is shared. Without that, each
+/// later claim of the same range is a run per piece, and the run count grows
+/// as twice the pieces times the claims (task FUZZ-F1, the mirror follow-up).
+/// A page that does not match what the mirror holds is copied whole, one run,
+/// and is not written into the mirror.
 #[derive(Default)]
 pub(crate) struct PageReader {
     /// The claims, ascending by RVA.
@@ -1221,8 +1229,134 @@ impl PageReader {
             .get(self.claims.partition_point(|c| c.rva <= rva))
     }
 
+    /// Mirror entries from the one holding `file`, or the next, in order.
+    fn mirror_from(&self, file: u32) -> impl Iterator<Item = (u32, u32, usize, usize)> + '_ {
+        let start_key = self
+            .mirror
+            .range(..=file)
+            .next_back()
+            .filter(|&(&start, &(len, _, _))| u64::from(start) + u64::from(len) > u64::from(file))
+            .map(|(&start, _)| start);
+        let range = match start_key {
+            Some(key) => self.mirror.range(key..),
+            None => self.mirror.range(file..),
+        };
+        range.map(|(&start, &(len, buffer, at))| (start, len, buffer, at))
+    }
+
+    /// How many mirror pieces and gaps `[file, file + len)` spans.
+    fn span_pieces(&self, file: u32, len: usize) -> usize {
+        if len == 0 {
+            return 0;
+        }
+        let end = u64::from(file) + len as u64;
+        let mut pieces = 0usize;
+        let mut cursor = u64::from(file);
+        for (start, elen, _, _) in self.mirror_from(file) {
+            let s = u64::from(start);
+            let e = s + u64::from(elen);
+            if e <= cursor {
+                continue;
+            }
+            if s > cursor {
+                pieces += 1;
+                cursor = s.min(end);
+                if cursor >= end {
+                    return pieces;
+                }
+            }
+            pieces += 1;
+            cursor = e.min(end);
+            if cursor >= end {
+                return pieces;
+            }
+        }
+        if cursor < end {
+            pieces += 1;
+        }
+        pieces
+    }
+
+    /// Whether every byte of `seg` the mirror already holds equals `seg`.
+    /// A gap the mirror does not hold agrees: this claim's bytes fill it.
+    fn agrees(&self, file: u32, seg: &[u8]) -> bool {
+        let base = u64::from(file);
+        let end = base + seg.len() as u64;
+        for (start, len, buffer, at) in self.mirror_from(file) {
+            let s = u64::from(start);
+            let e = s + u64::from(len);
+            if e <= base {
+                continue;
+            }
+            if s >= end {
+                break;
+            }
+            let from = s.max(base);
+            let to = e.min(end);
+            let seg_off = (from - base) as usize;
+            let buf_off = at + (from - s) as usize;
+            let n = (to - from) as usize;
+            if self.buffer(buffer)[buf_off..buf_off + n] != seg[seg_off..seg_off + n] {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Drop the mirror's cover of `[file, file + len)`, splitting an entry
+    /// that runs past either end so the bytes outside the range stay.
+    fn forget_mirror(&mut self, file: u32, len: usize) {
+        let start = u64::from(file);
+        let end = start + len as u64;
+        // Only the entries that overlap [start, end) are visited, so a
+        // coalescing call costs the pieces it merges, not the whole mirror.
+        let keys: Vec<u32> = self
+            .mirror_from(file)
+            .take_while(|&(key, _, _, _)| u64::from(key) < end)
+            .map(|(key, _, _, _)| key)
+            .collect();
+        let mut suffix = Vec::new();
+        for key in keys {
+            let Some(&(elen, buffer, at)) = self.mirror.get(&key) else {
+                continue;
+            };
+            let ks = u64::from(key);
+            let ke = ks + u64::from(elen);
+            if ke <= start || ks >= end {
+                continue;
+            }
+            self.mirror.remove(&key);
+            if ks < start {
+                self.mirror.insert(key, ((start - ks) as u32, buffer, at));
+            }
+            if ke > end
+                && let Ok(skey) = u32::try_from(end)
+            {
+                let off = (end - ks) as usize;
+                suffix.push((skey, (ke - end) as u32, buffer, at + off));
+            }
+        }
+        for (key, len, buffer, at) in suffix {
+            self.mirror.insert(key, (len, buffer, at));
+        }
+        self.last_entry = None;
+    }
+
     /// `seg`, read at `rva`, which claims the file bytes at `file`.
     fn claimed(&mut self, rva: u32, file: u32, seg: &[u8]) {
+        // More than two pieces is the fragmented mirror: small claims left
+        // gaps, and this claim spans them. One piece afterwards, shared when
+        // the bytes agree and copied whole when they do not — either way one
+        // run, not one run a piece (task FUZZ-F1).
+        if self.span_pieces(file, seg.len()) > 2 {
+            if self.agrees(file, seg) {
+                self.forget_mirror(file, seg.len());
+                self.own(rva, seg, Some(file));
+            } else {
+                self.own(rva, seg, None);
+            }
+            return;
+        }
         let mut pos = 0usize;
         while pos < seg.len() {
             let f = file.saturating_add(pos as u32);
@@ -1651,6 +1785,139 @@ mod tests {
         runs.iter()
             .find(|(_, b, _)| Arc::as_ptr(b) == pointer)
             .map_or(0, |(_, b, _)| b.len())
+    }
+
+    /// The `len` bytes at `rva` across `runs`, zero where no run holds them.
+    fn read_runs(runs: &ReaderRuns, rva: u32, len: usize) -> Vec<u8> {
+        let mut out = vec![0u8; len];
+        let end = rva as usize + len;
+        for (start, buffer, range) in runs {
+            let s = *start as usize;
+            let e = s + range.len();
+            let from = s.max(rva as usize);
+            let to = e.min(end);
+            if from < to {
+                let at = range.start + (from - s);
+                out[from - rva as usize..to - rva as usize]
+                    .copy_from_slice(&buffer[at..at + (to - from)]);
+            }
+        }
+        out
+    }
+
+    /// Small claims leave gaps in the mirror; claims that span those gaps
+    /// are one run each, and they read back as the bytes pushed (task
+    /// FUZZ-F1, the mirror follow-up). A page that disagrees is one run of
+    /// its own bytes, and it does not change the others.
+    #[test]
+    fn gapped_claims_coalesce_to_one_run_and_a_liar_is_copied_whole() {
+        const SLICES: u32 = 8;
+        const SLICE: u32 = 32;
+        const STRIDE: u32 = 64;
+        let span = (SLICES - 1) * STRIDE + SLICE;
+        let mut file = vec![0x5Au8; span as usize];
+        for i in 0..SLICES {
+            let at = (i * STRIDE) as usize;
+            file[at..at + SLICE as usize].fill((i as u8).wrapping_add(1));
+        }
+        let mut claims = Vec::new();
+        let mut pushed = Vec::new();
+        for i in 0..SLICES {
+            let rva = 0x1000 * i;
+            let bytes = file[(i * STRIDE) as usize..(i * STRIDE + SLICE) as usize].to_vec();
+            claims.push(Claim {
+                rva,
+                raw_len: SLICE,
+                file: i * STRIDE,
+            });
+            pushed.push((rva, bytes));
+        }
+        let aliases = 16u32;
+        for m in 0..aliases {
+            let rva = 0x100000 + m * 0x1000;
+            claims.push(Claim {
+                rva,
+                raw_len: span,
+                file: 0,
+            });
+            pushed.push((rva, file.clone()));
+        }
+        let liar_rva = 0x200000;
+        let mut liar = file.clone();
+        liar[10] ^= 0xff;
+        claims.push(Claim {
+            rva: liar_rva,
+            raw_len: span,
+            file: 0,
+        });
+        pushed.push((liar_rva, liar));
+
+        let mut reader = PageReader::new(claims);
+        for (rva, bytes) in &pushed {
+            reader.push(*rva, bytes);
+        }
+        // One run a claim. Without the coalesce each alias is a run per
+        // piece: 8 slices and 7 gaps, fifteen runs, sixteen times.
+        let runs_n = reader.run_count();
+        assert!(
+            runs_n <= 2 * pushed.len(),
+            "{runs_n} runs for {} claims",
+            pushed.len()
+        );
+        let runs = reader.into_runs();
+        for (rva, bytes) in &pushed {
+            assert_eq!(read_runs(&runs, *rva, bytes.len()), *bytes, "RVA {rva:#x}");
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig { cases: 64, ..Default::default() })]
+
+        /// Random claims over one byte string: every claim reads back as the
+        /// bytes pushed, and the runs stay within two a claim — a claim that
+        /// spans a fragmented mirror is one run, not one run a piece.
+        #[test]
+        fn a_page_reader_reads_back_every_claim_in_two_runs_a_claim(
+            file in proptest::collection::vec(proptest::prelude::any::<u8>(), 32..256),
+            spec in proptest::collection::vec(
+                (proptest::prelude::any::<u16>(), proptest::prelude::any::<u8>(), proptest::prelude::any::<bool>()),
+                1..12,
+            ),
+        ) {
+            let mut claims = Vec::new();
+            let mut pushed = Vec::new();
+            for (i, &(off, len, lie)) in spec.iter().enumerate() {
+                let file_off = (off as usize) % file.len();
+                let raw = ((len as usize) % 48).max(1).min(file.len() - file_off);
+                let rva = (i as u32) * 0x1000;
+                let mut bytes = file[file_off..file_off + raw].to_vec();
+                if lie {
+                    bytes[0] ^= 0xff;
+                }
+                claims.push(Claim {
+                    rva,
+                    raw_len: raw as u32,
+                    file: file_off as u32,
+                });
+                pushed.push((rva, bytes));
+            }
+            let mut reader = PageReader::new(claims);
+            for (rva, bytes) in &pushed {
+                reader.push(*rva, bytes);
+            }
+            let runs_n = reader.run_count();
+            proptest::prop_assert!(
+                runs_n <= 2 * pushed.len(),
+                "{} runs for {} claims",
+                runs_n,
+                pushed.len()
+            );
+            let runs = reader.into_runs();
+            for (rva, bytes) in &pushed {
+                let read = read_runs(&runs, *rva, bytes.len());
+                proptest::prop_assert!(read == *bytes);
+            }
+        }
     }
 
     /// What an image's storage costs: its runs, and the bytes it owns (a

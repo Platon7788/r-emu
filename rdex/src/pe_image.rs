@@ -839,6 +839,13 @@ pub struct PeImage {
     /// How many relocation blocks the walk read — zero at the preferred
     /// base, where it reads none.
     relocation_blocks_walked: usize,
+    /// How many relocation entries the walk may list: half the file, or
+    /// half the bytes a mapped image holds (task FUZZ-F1).
+    relocation_site_limit: usize,
+    /// [`DirectoryPolicy::Lenient`] stops the walk at
+    /// [`Self::relocation_site_limit`] and records `PE0134`. A strict load
+    /// refuses [`crate::pe_relocations::RelocationRefusal::SitesPastFile`].
+    relocation_sites_cut: bool,
     /// `(rva, length)` of every zeroed tail a section was mapped short by
     /// under `TruncatedFilePolicy::MapWhatIsThere`. See
     /// [`PeImage::truncated_ranges`].
@@ -888,6 +895,11 @@ const COPY_CHUNK: usize = 1 << 20;
 trait LoadSource<'a>: ReadRef<'a> {
     /// The file's length in bytes.
     fn file_len(self) -> usize;
+    /// How many relocation entries this source can list. One entry is two
+    /// bytes, so a file lists at most half its length. A [`PageFile`] lists
+    /// half the bytes it holds, not half of `SizeOfImage`: [`file_len`](Self::file_len)
+    /// there is the declared image (task FUZZ-F1).
+    fn relocation_site_limit(self) -> usize;
     /// The bytes of `range` the file holds, as `(offset, bytes)` in order
     /// and disjoint — every other byte of it is zero — each a range of
     /// bytes already held where it can be: of `shared`, the file copied
@@ -904,6 +916,9 @@ trait LoadSource<'a>: ReadRef<'a> {
 impl<'a> LoadSource<'a> for &'a [u8] {
     fn file_len(self) -> usize {
         self.len()
+    }
+    fn relocation_site_limit(self) -> usize {
+        self.len() / 2
     }
     fn pieces(self, range: Range<usize>, shared: Option<&Arc<Vec<u8>>>) -> Vec<(usize, Bytes)> {
         let end = range.end.min(self.len());
@@ -979,6 +994,9 @@ impl<'a> ReadRef<'a> for PageFile<'a> {
 impl<'a> LoadSource<'a> for PageFile<'a> {
     fn file_len(self) -> usize {
         self.0.len()
+    }
+    fn relocation_site_limit(self) -> usize {
+        self.0.bytes_present() / 2
     }
     /// The pages' own runs, shared: a page read once is held once, by the
     /// pages and by the image loaded from them.
@@ -1812,6 +1830,8 @@ impl PeImage {
             load_notes,
             diagnostics,
             relocation_blocks_walked: 0,
+            relocation_site_limit: file.relocation_site_limit(),
+            relocation_sites_cut: options.directories == DirectoryPolicy::Lenient,
             truncated_sorted: {
                 let mut sorted = truncated.clone();
                 sorted.sort_unstable();
@@ -2050,6 +2070,13 @@ impl PeImage {
     /// (measured: `ERROR_BAD_EXE_FORMAT` on a type-`0xb` fixture); this
     /// refuses the same set by name. `HIGH`, `LOW` and `HIGHADJ` are applied
     /// with the loader's arithmetic, measured against its bytes.
+    ///
+    /// # A directory longer than the file
+    ///
+    /// One entry is two bytes of the file. The walk lists at most half the
+    /// file — half the bytes a mapped image holds. Past that a strict load
+    /// refuses [`RelocationRefusal::SitesPastFile`](crate::pe_relocations::RelocationRefusal::SitesPastFile);
+    /// a lenient load applies what it listed and records `PE0134`.
     fn relocate(&mut self) -> std::result::Result<(), PeLoadError> {
         let delta = self.base.wrapping_sub(self.preferred_base);
         let has_directory = self
@@ -2078,14 +2105,34 @@ impl PeImage {
             });
         }
 
-        let (blocks, notes) = pe_relocations::relocation_blocks_walk(self).map_err(|error| {
+        let walked = pe_relocations::relocation_blocks_walk_in(self).map_err(|error| {
             PeLoadError::MalformedRelocations {
                 block_index: error.block_index,
                 reason: error.reason,
             }
         })?;
+        let (blocks, notes, cut) = match walked {
+            pe_relocations::RelocationWalk::Done { blocks, notes } => (blocks, notes, None),
+            pe_relocations::RelocationWalk::Cut {
+                blocks,
+                notes,
+                limit,
+                omitted,
+            } => (blocks, notes, Some((limit, omitted))),
+        };
         for note in notes {
             self.push_note(note);
+        }
+        if let Some((limit, omitted)) = cut {
+            let kept: usize = blocks.iter().map(|block| block.entries.len()).sum();
+            let bytes = u64::from(limit).saturating_mul(2);
+            self.diagnostics.push(Refusal::degraded(
+                "relocations",
+                format!(
+                    "the base relocation walk stopped at {limit} entries (two bytes of the file each, {bytes:#x} bytes): {kept} were kept, {omitted} entries of the block it stopped in were not decoded, and no later block was"
+                ),
+                diagnostics::RELOCATION_SITES_CAPPED,
+            ));
         }
         // A site in zero fill is written like any other — the loader writes
         // it — and stored as the few bytes it is: every such site is made
@@ -2485,6 +2532,16 @@ impl PeImage {
     /// [`crate::pe_relocations::MAX_RELOCATION_BLOCKS`].
     pub fn relocation_blocks_walked(&self) -> usize {
         self.relocation_blocks_walked
+    }
+
+    /// [`crate::pe_relocations::DirectoryBytes::site_limit`] for this image.
+    pub(crate) fn relocation_site_limit(&self) -> usize {
+        self.relocation_site_limit
+    }
+
+    /// [`crate::pe_relocations::DirectoryBytes::cut_sites`] for this image.
+    pub(crate) fn relocation_sites_cut(&self) -> bool {
+        self.relocation_sites_cut
     }
 
     /// `(rva, length)` of every range of the image that is zero because the
@@ -3715,6 +3772,21 @@ mod tests {
         assert!(permission.contains(Permission::READ));
         assert!(permission.contains(Permission::WRITE));
         assert!(!permission.contains(Permission::EXEC));
+    }
+
+    /// Half the bytes the source holds, not the image it declares. A mapped
+    /// image's `file_len` is `SizeOfImage`; the ceiling is the pages it holds.
+    #[test]
+    fn the_relocation_ceiling_is_half_the_bytes_the_source_holds() {
+        let file = [0u8; 100];
+        assert_eq!(file.as_slice().relocation_site_limit(), 50);
+        let image = crate::sparse_image::SparseImage::from_runs(
+            10_000,
+            vec![(0, crate::sparse_image::Bytes::Owned(vec![0u8; 40]))],
+        );
+        assert_eq!(image.bytes_present(), 40);
+        assert_eq!(image.len(), 10_000);
+        assert_eq!(PageFile(&image).relocation_site_limit(), 20);
     }
 
     /// The ordinary three, so the table is pinned at the values every real

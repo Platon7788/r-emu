@@ -117,6 +117,17 @@ pub enum RelocationRefusal {
         /// The ceiling.
         max: u32,
     },
+    /// More decoded entries than the file's bytes can hold. One entry is
+    /// two bytes, so a file holds at most half as many entries as it has
+    /// bytes; sections that map one `.reloc` more than once decode those
+    /// bytes more than once (task FUZZ-F1). The walk stops before it stores
+    /// the entries past the ceiling.
+    #[non_exhaustive]
+    SitesPastFile {
+        /// The most entries the source may list (`file_len / 2`, or half
+        /// the bytes a memory held, for an image read back out of one).
+        limit: u32,
+    },
 }
 
 /// The walk's refusal, with **what it walked before it** (task FACADE3 fix
@@ -258,6 +269,17 @@ pub(crate) trait DirectoryBytes {
         let _ = rva;
         None
     }
+    /// The most relocation entries the walk lists. One entry is two bytes
+    /// of the file, so the default is half the image. A [`PeImage`] says
+    /// half the file it was loaded from.
+    fn site_limit(&self) -> usize {
+        self.image_len() / 2
+    }
+    /// A lenient load stops at [`site_limit`](Self::site_limit) and keeps
+    /// what it listed. Anything else refuses ([`RelocationRefusal::SitesPastFile`]).
+    fn cut_sites(&self) -> bool {
+        false
+    }
 }
 
 impl DirectoryBytes for &dyn RelocationSource {
@@ -285,6 +307,12 @@ impl DirectoryBytes for PeImage {
     }
     fn stretch(&self, rva: usize) -> Option<(bool, usize)> {
         self.image().stretch_at(rva)
+    }
+    fn site_limit(&self) -> usize {
+        self.relocation_site_limit()
+    }
+    fn cut_sites(&self) -> bool {
+        self.relocation_sites_cut()
     }
 }
 
@@ -323,12 +351,54 @@ pub fn relocation_blocks_of_typed(
     relocation_blocks_walk(&source)
 }
 
-/// [`relocation_blocks_of_typed`]: the one walk.
+/// What [`relocation_blocks_walk_in`] walked.
+#[derive(Debug)]
+pub(crate) enum RelocationWalk {
+    /// The directory, to its end.
+    Done {
+        /// The blocks.
+        blocks: Vec<RelocationBlock>,
+        /// The notes on them.
+        notes: Vec<LoadNote>,
+    },
+    /// A lenient load stopped at the file's entry ceiling. `blocks` lists
+    /// at most `limit` entries in all; `omitted` is how many entries of the
+    /// block it stopped in were not decoded, and no block after that one was.
+    Cut {
+        /// The blocks walked, the last one cut.
+        blocks: Vec<RelocationBlock>,
+        /// The notes on them.
+        notes: Vec<LoadNote>,
+        /// The ceiling, in entries.
+        limit: u32,
+        /// Entries of the cut block that were not decoded.
+        omitted: u64,
+    },
+}
+
+/// [`relocation_blocks_of_typed`]: the one walk. A lenient cut is the blocks
+/// it kept — the caller that wants the cut named uses
+/// [`relocation_blocks_walk_in`].
 pub(crate) fn relocation_blocks_walk<D: DirectoryBytes + ?Sized>(
     source: &D,
 ) -> std::result::Result<(Vec<RelocationBlock>, Vec<LoadNote>), RelocationWalkError> {
+    match relocation_blocks_walk_in(source)? {
+        RelocationWalk::Done { blocks, notes } | RelocationWalk::Cut { blocks, notes, .. } => {
+            Ok((blocks, notes))
+        }
+    }
+}
+
+/// [`relocation_blocks_walk`], also saying when a lenient load stopped at
+/// the file's entry ceiling.
+pub(crate) fn relocation_blocks_walk_in<D: DirectoryBytes + ?Sized>(
+    source: &D,
+) -> std::result::Result<RelocationWalk, RelocationWalkError> {
     let Some((directory_rva, directory_size)) = source.directory() else {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok(RelocationWalk::Done {
+            blocks: Vec::new(),
+            notes: Vec::new(),
+        });
     };
     let image_size = u32::try_from(source.image_len()).unwrap_or(u32::MAX);
     if directory_rva
@@ -375,6 +445,8 @@ pub(crate) fn relocation_blocks_walk<D: DirectoryBytes + ?Sized>(
     // `trailing_four_bytes` (`loader_parity_oracle.rs`).
     let mut offset = 0u32;
     let mut remaining = directory_size;
+    // Entries listed so far, against [`DirectoryBytes::site_limit`].
+    let mut decoded = 0usize;
     while remaining != 0 {
         if remaining < BLOCK_HEADER_SIZE {
             return Err(refuse(
@@ -450,7 +522,13 @@ pub(crate) fn relocation_blocks_walk<D: DirectoryBytes + ?Sized>(
         }
         let count = (size_of_block - BLOCK_HEADER_SIZE) / 2;
         let entries_at = at + BLOCK_HEADER_SIZE as usize;
-        let (entries, skipped) = block_entries(source, entries_at, count as usize);
+        // Listed entries, not declared ones: a block that runs into zero
+        // fill counts those and stores nothing (round 1). The ceiling is
+        // half the file, one entry per two bytes, so a `.reloc` mapped by
+        // several sections cannot list the same bytes once per section
+        // (task FUZZ-F1).
+        let room = source.site_limit().saturating_sub(decoded);
+        let (entries, skipped, unread) = block_entries(source, entries_at, count as usize, room);
         if let Some(skipped) = skipped {
             notes.push(LoadNote::RelocationEntriesInZeroFill {
                 page_rva,
@@ -459,6 +537,35 @@ pub(crate) fn relocation_blocks_walk<D: DirectoryBytes + ?Sized>(
                 last_offset: entry_offset(skipped.last),
             });
         }
+        if unread > 0 {
+            let limit = u32::try_from(source.site_limit()).unwrap_or(u32::MAX);
+            if !source.cut_sites() {
+                return Err(refuse(
+                    blocks,
+                    notes,
+                    offset,
+                    RelocationRefusal::SitesPastFile { limit },
+                    format!(
+                        "the base relocation directory decodes more entries than the file's {:#x} bytes can hold ({limit} entries, two bytes each); sections that map one .reloc more than once would list it once per section, and the walk stops before it stores them",
+                        u64::from(limit).saturating_mul(2)
+                    ),
+                ));
+            }
+            if !entries.is_empty() {
+                blocks.push(RelocationBlock {
+                    page_rva,
+                    size_of_block,
+                    entries,
+                });
+            }
+            return Ok(RelocationWalk::Cut {
+                blocks,
+                notes,
+                limit,
+                omitted: unread as u64,
+            });
+        }
+        decoded += entries.len();
         blocks.push(RelocationBlock {
             page_rva,
             size_of_block,
@@ -469,7 +576,7 @@ pub(crate) fn relocation_blocks_walk<D: DirectoryBytes + ?Sized>(
         offset += BLOCK_HEADER_SIZE + 2 * count;
         remaining -= size_of_block;
     }
-    Ok((blocks, notes))
+    Ok(RelocationWalk::Done { blocks, notes })
 }
 
 /// The `count` entries of a block at `entries_at`, and how many of them were
@@ -482,11 +589,17 @@ pub(crate) fn relocation_blocks_walk<D: DirectoryBytes + ?Sized>(
 /// no-ops before round 1. The one zero entry that is not a no-op is the one
 /// after a `HIGHADJ`, its addend: that one is listed. A flat source holds
 /// every byte, and its every entry is listed.
+/// `max_listed` is how many more entries the walk may store. The third
+/// value is how many of `count` were not consumed because that ceiling was
+/// reached — zero when the block was read to its end. A `HIGHADJ` is not
+/// listed unless its addend is listed with it, so the cut is never in the
+/// middle of a pair.
 fn block_entries<D: DirectoryBytes + ?Sized>(
     source: &D,
     entries_at: usize,
     count: usize,
-) -> (Vec<(u16, u16)>, Option<Skipped>) {
+    max_listed: usize,
+) -> (Vec<(u16, u16)>, Option<Skipped>, usize) {
     let mut entries: Vec<(u16, u16)> = Vec::new();
     let mut skipped_entries: Option<Skipped> = None;
     // Whether the last entry listed is a HIGHADJ whose addend is next.
@@ -499,6 +612,21 @@ fn block_entries<D: DirectoryBytes + ?Sized>(
         }
         entries.push(entry);
     }
+    /// No room for `entry` under `max_listed`, leaving a `HIGHADJ` its addend.
+    fn full(
+        entries: &[(u16, u16)],
+        addend_next: bool,
+        entry: (u16, u16),
+        max_listed: usize,
+    ) -> bool {
+        if addend_next {
+            return false;
+        }
+        if entries.len() >= max_listed {
+            return true;
+        }
+        entry.0 == IMAGE_REL_BASED_HIGHADJ && entries.len() + 1 >= max_listed
+    }
     let mut page = [0u8; ENTRY_PAGE];
     let mut index = 0usize;
     while index < count {
@@ -509,8 +637,13 @@ fn block_entries<D: DirectoryBytes + ?Sized>(
             Some((false, zero_end)) => {
                 let whole = ((zero_end - at) / 2).min(count - index);
                 if whole > 0 {
+                    // Zero fill is counted, not listed, so it does not spend
+                    // the ceiling. The one listed byte is a HIGHADJ's addend.
                     let mut first = index;
                     if addend_next {
+                        if entries.len() >= max_listed {
+                            break;
+                        }
                         push(&mut entries, &mut addend_next, (0, 0));
                         first += 1;
                     }
@@ -533,15 +666,27 @@ fn block_entries<D: DirectoryBytes + ?Sized>(
             Some((true, held_end)) => limit = (held_end - at).div_ceil(2),
             None => {}
         }
+        if entries.len() >= max_listed && !addend_next {
+            break;
+        }
         let n = (ENTRY_PAGE / 2).min(count - index).min(limit);
         source.read_into(at, &mut page[..2 * n]);
+        let mut took = 0usize;
         for pair in page[..2 * n].as_chunks::<2>().0 {
             let raw = u16::from_le_bytes(*pair);
-            push(&mut entries, &mut addend_next, (raw >> 12, raw & 0xfff));
+            let entry = (raw >> 12, raw & 0xfff);
+            if full(&entries, addend_next, entry, max_listed) {
+                break;
+            }
+            push(&mut entries, &mut addend_next, entry);
+            took += 1;
         }
-        index += n;
+        index += took;
+        if took < n {
+            break;
+        }
     }
-    (entries, skipped_entries)
+    (entries, skipped_entries, count - index)
 }
 
 /// The entries of one block [`block_entries`] left out as zero fill: how
@@ -655,8 +800,8 @@ pub(crate) fn apply_relocations_walk<T: RelocationTarget + ?Sized>(
     delta: u64,
 ) -> std::result::Result<(Vec<AppliedSite>, Vec<LoadNote>), RelocationApplyError> {
     let image_size = image.target_len();
-    // One record a site, the entries already decoded: sized once rather than
-    // grown by doubling (fix round 3, IMP-1).
+    // One record a site, the entries already decoded and capped at half the
+    // file: sized once rather than grown by doubling (fix round 3, IMP-1).
     let mut sites = Vec::with_capacity(blocks.iter().map(|block| block.entries.len()).sum());
     let mut notes = Vec::new();
     // `(ULONG)Diff` in ntdll: the 16- and 32-bit forms use the low half.
@@ -1082,5 +1227,122 @@ mod tests {
         assert_eq!(image, vec![0xaau8; 0x10]);
         assert_eq!(sites.len(), 2);
         assert!(notes.is_empty());
+    }
+
+    /// A directory as bytes, with an entry ceiling that is not half the
+    /// buffer: the walk's bound, proved without a PE.
+    struct Capped {
+        bytes: Vec<u8>,
+        directory: (u32, u32),
+        limit: usize,
+        cut: bool,
+    }
+
+    impl DirectoryBytes for Capped {
+        fn directory(&self) -> Option<(u32, u32)> {
+            Some(self.directory)
+        }
+        fn image_len(&self) -> usize {
+            self.bytes.len()
+        }
+        fn read_into(&self, rva: usize, into: &mut [u8]) {
+            into.copy_from_slice(&self.bytes[rva..rva + into.len()]);
+        }
+        fn site_limit(&self) -> usize {
+            self.limit
+        }
+        fn cut_sites(&self) -> bool {
+            self.cut
+        }
+    }
+
+    /// One block of `entries` at RVA 0x20, in a buffer long enough to hold it.
+    fn capped(entries: &[u16], limit: usize, cut: bool) -> Capped {
+        let mut bytes = vec![0u8; 0x20];
+        let size = 8 + 2 * entries.len() as u32;
+        bytes.extend_from_slice(&0x1000u32.to_le_bytes());
+        bytes.extend_from_slice(&size.to_le_bytes());
+        for entry in entries {
+            bytes.extend_from_slice(&entry.to_le_bytes());
+        }
+        let directory = (0x20, size);
+        Capped {
+            bytes,
+            directory,
+            limit,
+            cut,
+        }
+    }
+
+    fn listed(blocks: &[RelocationBlock]) -> usize {
+        blocks.iter().map(|block| block.entries.len()).sum()
+    }
+
+    /// Past the ceiling the walk refuses and keeps only the blocks it
+    /// finished, which list at most the ceiling.
+    #[test]
+    fn entries_past_the_file_are_refused_without_being_stored() {
+        let source = capped(&[0x3000; 10], 4, false);
+        let error = relocation_blocks_walk_in(&source).unwrap_err();
+        assert!(matches!(
+            error.refusal,
+            RelocationRefusal::SitesPastFile { limit: 4 }
+        ));
+        assert!(listed(&error.blocks) <= 4, "{}", listed(&error.blocks));
+        assert!(error.reason.contains("two bytes"));
+    }
+
+    /// A lenient load keeps the ceiling's entries and stops. The rest are
+    /// not stored.
+    #[test]
+    fn a_lenient_walk_stops_at_the_ceiling_and_names_the_cut() {
+        let source = capped(&[0x3000; 10], 4, true);
+        match relocation_blocks_walk_in(&source).unwrap() {
+            RelocationWalk::Cut {
+                blocks,
+                limit,
+                omitted,
+                ..
+            } => {
+                assert_eq!(limit, 4);
+                assert_eq!(listed(&blocks), 4);
+                assert_eq!(omitted, 6);
+            }
+            RelocationWalk::Done { .. } => panic!("the walk stored every entry"),
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig { cases: 64, ..Default::default() })]
+
+        /// Whatever the directory's bytes and the ceiling, a strict walk
+        /// either lists every entry or refuses, and never lists more than
+        /// the ceiling.
+        #[test]
+        fn a_walk_never_lists_more_entries_than_its_ceiling(
+            entries in proptest::collection::vec(proptest::prelude::any::<u16>(), 0..64),
+            limit in 0usize..24,
+        ) {
+            let source = capped(&entries, limit, false);
+            match relocation_blocks_walk_in(&source) {
+                Ok(RelocationWalk::Done { blocks, .. }) => {
+                    let n = listed(&blocks);
+                    proptest::prop_assert!(n <= limit);
+                    proptest::prop_assert_eq!(n, entries.len());
+                }
+                Err(error) => {
+                    let past_file = matches!(
+                        error.refusal,
+                        RelocationRefusal::SitesPastFile { .. }
+                    );
+                    proptest::prop_assert!(past_file);
+                    proptest::prop_assert!(entries.len() > limit);
+                    proptest::prop_assert!(listed(&error.blocks) <= limit);
+                }
+                Ok(RelocationWalk::Cut { .. }) => {
+                    proptest::prop_assert!(false, "a strict walk does not cut");
+                }
+            }
+        }
     }
 }
