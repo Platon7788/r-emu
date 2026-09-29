@@ -3040,6 +3040,11 @@ fn discover(
         ) {
             Ok(_) if checkpoint.was_cancelled() => return candidates,
             Ok(found) => {
+                // What the walk left out, the map is missing too: carried
+                // over, as type recovery's are (R26 fix round 1, M3).
+                for entry in &found.degraded {
+                    b.diagnostics.push(entry.clone());
+                }
                 // A set lookup per pointer and per proven one (task R8: with
                 // the starts below, 62 ms between two asks on Chromium x64).
                 let mut stride = checkpoint.stride(cancel::PER_ITEM);

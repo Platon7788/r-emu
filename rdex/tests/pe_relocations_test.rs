@@ -734,3 +734,137 @@ fn entries_left_out_mid_block_are_placed_by_their_note() {
         "{sentence}"
     );
 }
+
+/// A PE32+ whose `.reloc` raw data is mapped by two sections, `.reloc` and
+/// `.rel2`, so the directory, which spans both, decodes each file byte of it
+/// twice: 4,092 entries in one block over a file of 0x1600 bytes, whose
+/// ceiling is 0xb00 (2,816) entries. Built by hand, as the loader reads it:
+/// the one shape a lenient `PeImage` cuts. A `from_mapped_memory*` image
+/// cannot: it holds each RVA once, and the ceiling is half the bytes it
+/// holds, the directory's own among them (R26 fix round 1, M1).
+fn aliased_reloc_image() -> Vec<u8> {
+    let base = 0x1_8000_0000u64;
+    let mut file = vec![0u8; 0x1600];
+    let put16 =
+        |file: &mut Vec<u8>, at: usize, v: u16| file[at..at + 2].copy_from_slice(&v.to_le_bytes());
+    let put32 =
+        |file: &mut Vec<u8>, at: usize, v: u32| file[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    file[0..2].copy_from_slice(b"MZ");
+    put32(&mut file, 0x3c, 0x40);
+    file[0x40..0x44].copy_from_slice(b"PE\0\0");
+    put16(&mut file, 0x44, 0x8664);
+    put16(&mut file, 0x46, 3);
+    put16(&mut file, 0x54, 240);
+    put16(&mut file, 0x56, 0x2022);
+    let optional = 0x58;
+    put16(&mut file, optional, 0x20b);
+    file[optional + 24..optional + 32].copy_from_slice(&base.to_le_bytes());
+    put32(&mut file, optional + 32, 0x1000);
+    put32(&mut file, optional + 36, 0x200);
+    put32(&mut file, optional + 56, 0x4000);
+    put32(&mut file, optional + 60, 0x400);
+    put16(&mut file, optional + 70, 0x40);
+    put32(&mut file, optional + 108, 16);
+    // IMAGE_DIRECTORY_ENTRY_BASERELOC over both mappings of the raw data.
+    put32(&mut file, optional + 112 + 5 * 8, 0x2000);
+    put32(&mut file, optional + 112 + 5 * 8 + 4, 0x2000);
+    let table = optional + 240;
+    for (i, (name, rva, raw_size, pointer, flags)) in [
+        (&b".text"[..], 0x1000u32, 0x200u32, 0x400u32, 0x6000_0020u32),
+        (&b".reloc"[..], 0x2000, 0x1000, 0x600, 0x4200_0040),
+        (&b".rel2"[..], 0x3000, 0x1000, 0x600, 0x4200_0040),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let at = table + 40 * i;
+        file[at..at + name.len()].copy_from_slice(name);
+        put32(&mut file, at + 8, 0x1000);
+        put32(&mut file, at + 12, rva);
+        put32(&mut file, at + 16, raw_size);
+        put32(&mut file, at + 20, pointer);
+        put32(&mut file, at + 36, flags);
+    }
+    file[0x400] = 0xc3;
+    // One block for page 0x1000 of SizeOfBlock 0x2000, its entries DIR64
+    // sites across .text. The second mapping repeats the header, which
+    // reads there as HIGH 0, ABSOLUTE, LOW 0, ABSOLUTE.
+    put32(&mut file, 0x600, 0x1000);
+    put32(&mut file, 0x604, 0x2000);
+    for (i, at) in (0x608..0x1600).step_by(2).enumerate() {
+        put16(&mut file, at, 0xa000 | ((i as u16 * 8) & 0xff8));
+    }
+    file
+}
+
+/// The door-level exactly-once check (R26 fix round 1, M1): a lenient
+/// `PeImage` that cuts names the cut once in its public walk's notes, as
+/// the last note; a moved lenient load of the same file records it once in
+/// `diagnostics()` and not in `load_notes()`; and a function map over the
+/// cut image carries the walk's `PE0134` (M3).
+#[test]
+fn a_lenient_images_cut_is_named_once_by_each_door() {
+    use rdex::diagnostics::RELOCATION_SITES_CAPPED;
+    use rdex::pe_image::LoadOptions;
+    let file = aliased_reloc_image();
+    let (image, _) = PeImage::load_with(&file, LoadOptions::lenient()).expect("loads leniently");
+    let (blocks, notes) = rdex::pe_relocations::relocation_blocks_typed(&image).expect("walks");
+    let listed: usize = blocks.iter().map(|block| block.entries.len()).sum();
+    assert_eq!(listed, 0xb00);
+    let cuts: Vec<&LoadNote> = notes
+        .iter()
+        .filter(|note| note.code() == RELOCATION_SITES_CAPPED)
+        .collect();
+    assert_eq!(
+        cuts,
+        [&LoadNote::RelocationSitesCapped {
+            limit: 0xb00,
+            kept: 0xb00,
+            omitted: 4092 - 0xb00,
+        }]
+    );
+    assert!(matches!(
+        notes.last(),
+        Some(LoadNote::RelocationSitesCapped { .. })
+    ));
+    // A strict load of the same file refuses, and so does its walk.
+    assert!(
+        PeImage::load(&file)
+            .is_ok_and(|strict| rdex::pe_relocations::relocation_blocks_typed(&strict).is_err())
+    );
+
+    let (moved, diagnostics) = PeImage::load_with(
+        &file,
+        LoadOptions::lenient().base(0x2_0000_0000).relocate(true),
+    )
+    .expect("a moved lenient load applies what it listed");
+    assert_eq!(
+        diagnostics.by_code(RELOCATION_SITES_CAPPED).len(),
+        1,
+        "{diagnostics}"
+    );
+    assert_eq!(
+        moved.diagnostics().by_code(RELOCATION_SITES_CAPPED).len(),
+        1
+    );
+    assert!(
+        moved
+            .load_notes()
+            .iter()
+            .all(|note| note.code() != RELOCATION_SITES_CAPPED),
+        "{:?}",
+        moved.load_notes()
+    );
+    assert!(
+        !moved.relocations().is_empty(),
+        "the listed entries are applied"
+    );
+
+    let map = rdex::function_map::FunctionMap::of(&image, None);
+    assert_eq!(
+        map.diagnostics().by_code(RELOCATION_SITES_CAPPED).len(),
+        1,
+        "{}",
+        map.diagnostics()
+    );
+}

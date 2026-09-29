@@ -314,7 +314,9 @@ impl LoadNote {
     /// Every code the catalogue has, in order — for a census that lists the
     /// leniencies nobody's file exercises by name. The loader's leniencies
     /// only: [`LoadNote::RelocationSitesCapped`]'s `PE0134` is not one, and
-    /// its line is in the `PE0xxx` registry.
+    /// its line is in the `PE0xxx` registry. So `CODES.contains(&note.code())`
+    /// asks "is this a loader leniency", not "is this a `LoadNote`": it is
+    /// `false` for that variant.
     pub const CODES: &'static [&'static str] = &[
         "PE1001", "PE1002", "PE1003", "PE1004", "PE1005", "PE1006", "PE1007", "PE1008", "PE1009",
         "PE1010", "PE1011", "PE1012", "PE1013", "PE1014", "PE1015", "PE1016",
@@ -500,8 +502,26 @@ mod tests {
                 first_index: 2,
                 count: 5,
             },
+            // The one variant outside the catalogue (task R26.1; R26 fix
+            // round 1, M2): listed here so that a new variant cannot be
+            // added without this test naming where its code belongs.
+            LoadNote::RelocationSitesCapped {
+                limit: 4,
+                kept: 4,
+                omitted: 6,
+            },
         ];
-        let codes: Vec<&str> = notes.iter().map(LoadNote::code).collect();
+        let (outside, catalogue): (Vec<&LoadNote>, Vec<&LoadNote>) = notes
+            .iter()
+            .partition(|note| matches!(note, LoadNote::RelocationSitesCapped { .. }));
+        assert_eq!(outside.len(), 1);
+        assert_eq!(
+            outside[0].code(),
+            crate::diagnostics::RELOCATION_SITES_CAPPED
+        );
+        assert!(!LoadNote::CODES.contains(&outside[0].code()));
+        assert!(crate::diagnostics::known_code(outside[0].code()).is_some());
+        let codes: Vec<&str> = catalogue.iter().map(|note| note.code()).collect();
         assert_eq!(codes, LoadNote::CODES);
         for (index, code) in codes.iter().enumerate() {
             assert_eq!(*code, format!("PE{}", 1001 + index));

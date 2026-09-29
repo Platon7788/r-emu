@@ -702,6 +702,10 @@ pub(super) struct RelocatedPointers {
     pub rejected: BTreeMap<&'static str, usize>,
     /// `DIR64` sites outside every executable section whose target is code.
     pub into_code: usize,
+    /// What the relocation walk left out (`Degraded` and worse; today its
+    /// cut, `PE0134`): the map built from these pointers is missing the same
+    /// (R26 fix round 1, M3).
+    pub degraded: Vec<crate::diagnostics::Refusal>,
 }
 
 /// Disjoint, sorted intervals covering `ranges`.
@@ -768,11 +772,17 @@ pub(super) fn relocated_code_pointers(
         found: BTreeMap::new(),
         rejected: BTreeMap::new(),
         into_code: 0,
+        degraded: Vec::new(),
     };
     if !image.is_64_bit() {
         return Ok(out);
     }
-    let (blocks, _) = relocation_blocks(image)?;
+    let (blocks, notes) = relocation_blocks(image)?;
+    out.degraded = notes
+        .into_iter()
+        .map(crate::diagnostics::Refusal::from)
+        .filter(|entry| entry.severity >= crate::diagnostics::Severity::Degraded)
+        .collect();
     let bytes = image.image();
     let base = image.base();
     // Every DIR64 site's pointer, as an RVA of this image when it is one.

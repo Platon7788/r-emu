@@ -698,12 +698,16 @@ mod oracle {
     /// `DumpWithDiskImages::stretch_at` over every module of the normal dump
     /// (task R26.3, your R26.3). A `MiniDumpNormal` dump captures almost no
     /// module page, the header page included, so a stretch walk over a
-    /// module used to stop at its first byte on `Unknown`. The oracle is
-    /// per-byte truth: from each module's base to its end, `stretch_at`
+    /// module used to stop at its first byte on `Unknown`. The oracle is the
+    /// view's reads: from each module's base to its end, `stretch_at`
     /// answers `Held` or `Absent` and never `Unknown`; each stretch ends
     /// above where it began and the next begins there, so they tile the
-    /// module exactly; every byte of a `Held` stretch reads through the view
-    /// and no byte of an `Absent` one does. The writable sections and the
+    /// module exactly; every `Held` stretch reads whole in one read, and both
+    /// edge bytes of every `Absent` one fail to read, so the truth is per
+    /// byte at every boundary. An `Absent` stretch's interior is held to
+    /// per-byte truth by the synthetic proptest in `minidump_modules.rs`
+    /// (R26 fix round 1, M7: reading 17.5 MB a byte at a time cost 13 s of
+    /// the gate). The writable sections and the
     /// IAT are the holes (`the_disk_view_serves_code_and_never_a_writable_global`),
     /// so every module with a writable section has an `Absent` stretch; the
     /// test asserts that some module does, so the walk crosses real holes.
@@ -732,15 +736,29 @@ mod oracle {
                     "{}: an empty stretch at {at:#x}",
                     module.code_file()
                 );
-                let mut byte = [0u8; 1];
-                for address in at..stop.min(end) {
-                    assert_eq!(
-                        view.read(address, &mut byte).is_ok(),
-                        held,
-                        "{}: byte {address:#x} of the {} stretch {at:#x}..{stop:#x}",
-                        module.code_file(),
-                        if held { "held" } else { "absent" }
+                // A held stretch is read whole, in one read: every byte of it
+                // reads. An absent one is read at both edge bytes: the first
+                // byte after a held stretch and the last before the next one
+                // fail. Between them the tiling puts every byte in one stretch
+                // or the next, and each boundary is checked from both sides
+                // (R26 fix round 1, M7: a byte-by-byte read of 17.5 MB was
+                // 13 s of the gate).
+                let stretch_end = stop.min(end);
+                if held {
+                    let mut bytes = vec![0u8; (stretch_end - at) as usize];
+                    assert!(
+                        view.read(at, &mut bytes).is_ok(),
+                        "{}: the held stretch {at:#x}..{stop:#x} does not read whole",
+                        module.code_file()
                     );
+                } else {
+                    for address in [at, stretch_end - 1] {
+                        assert!(
+                            view.read(address, &mut [0u8; 1]).is_err(),
+                            "{}: byte {address:#x} of the absent stretch {at:#x}..{stop:#x} reads",
+                            module.code_file()
+                        );
+                    }
                 }
                 let bytes = stop.min(end) - at;
                 if held {
@@ -753,7 +771,7 @@ mod oracle {
             }
         }
         eprintln!(
-            "{} modules: {held_bytes:#x} held and {absent_bytes:#x} absent bytes in {stretches} stretches, every byte read",
+            "{} modules: {held_bytes:#x} held and {absent_bytes:#x} absent bytes in {stretches} stretches; each held stretch read whole, each absent one at both edges",
             loader.get_modules().len()
         );
         assert!(

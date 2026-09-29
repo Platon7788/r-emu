@@ -660,6 +660,16 @@ impl<'l> DumpWithDiskImages<'l> {
 
     /// The disk image behind the module at `base`, loading it if no read has
     /// yet — `None` when the module has none this machine can supply.
+    ///
+    /// `None` covers both answers of
+    /// [`MinidumpLoader::module_image_from_disk`]: `Ok(None)` (no file
+    /// matched) and `Err` (a matching file the loader refused to map). The
+    /// view keeps the first answer for the view's life, an `Err` as `None`,
+    /// and never retries; it reads nothing from such a module but what the
+    /// dump captured, and [`stretch_at`](MemoryTrait::stretch_at) answers
+    /// `Absent` there. Why a module has no image — where the search looked,
+    /// each file passed over, a refusal — is
+    /// [`MinidumpLoader::module_image_from_disk_with`]'s to say.
     pub fn disk_image(&self, base: u64) -> Option<&PeImage> {
         let slot = self.modules.iter().find(|s| s.info.base_address == base)?;
         self.image_of(slot).map(|disk| &disk.image)
@@ -815,6 +825,13 @@ impl MemoryTrait for DumpWithDiskImages<'_> {
     /// range or module boundary, whichever comes first
     /// (`uncaptured_stretch`). A module's disk image is loaded to answer,
     /// as the read of that address would load it.
+    ///
+    /// `Absent` means **unreadable through this view**: a read there fails
+    /// as unmapped. It does not mean the process had nothing mapped there; a
+    /// `.data` page the dump did not capture was mapped in the process and
+    /// is `Absent` here. For a module whose image could not be had,
+    /// [`module_image_from_disk_with`](MinidumpLoader::module_image_from_disk_with)
+    /// says why (see [`disk_image`](Self::disk_image)).
     ///
     /// **`Absent` against `Unknown`:** an answer is `Absent` when the lists
     /// settle it, and `Unknown` only where the dump's own view answers
