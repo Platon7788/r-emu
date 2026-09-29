@@ -1598,7 +1598,10 @@ mod chunk_states {
                 .map(|rva| {
                     if rva < headers {
                         return if rva < SIZE_OF_HEADERS && (rva as usize) < file.len() {
-                            State::Held(file[rva as usize])
+                            // The headers as the loader leaves them: it zeroes the raw
+                            // pointer of a section with no raw data (as the host does),
+                            // so a header byte is the image's, not always the file's.
+                            State::Held(image.image().read_array::<1>(rva as usize).expect("inside")[0])
                         } else {
                             State::Zero
                         };
