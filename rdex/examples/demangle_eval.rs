@@ -8,26 +8,33 @@
 //! * `--corpus` is a DEMANGLE-EVAL corpus directory: `manifest.tsv` and one
 //!   `<source>.names` per source (`D:\wdem\corpus` on the host that built it,
 //!   1,221,711 distinct names). It is not in the repository.
-//! * The run prints, and with `--out` writes to `summary.md`: the verdicts
-//!   (exact, exact modulo ` __ptr64`, spelling-only, wrong meaning, refused),
-//!   overall and for the `?` symbols and the `.?A` descriptors; each
-//!   wrong-meaning cause; the refusals by reason. `wrong-meaning.tsv` and
-//!   `refusals.tsv` beside it hold every row.
+//! * The run prints, and with `--out` writes to `summary.md`: exact agreement
+//!   with dbghelp's text (the default style, `OutputStyle::Dbghelp`, against
+//!   dbghelp with its ` __ptr64` tokens dropped; task DEMANGLE-UNDNAME phase
+//!   C), then DEMANGLE-EVAL's meaning verdicts (exact, spelling-only, wrong
+//!   meaning, refused), overall and for the `?` symbols and the `.?A`
+//!   descriptors; every row that is not exact, by who-is-right label.
+//!   `residual.tsv`, `wrong-meaning.tsv` and `refusals.tsv` beside it hold
+//!   every row.
 //! * `--write-sample <dir>` writes the gate's sample: `sample.names`, a
 //!   stratified, deterministic selection of about `--sample-size` names
-//!   (default 50,000) in which every wrong-meaning and refusal row of the run
-//!   appears, and `known.tsv`, the named entry for every name of the sample
-//!   whose verdict is not "same meaning". It prints the sample's FNV-1a digest,
-//!   which the gate leg pins.
+//!   (default 50,000) in which every row that differs from dbghelp or that
+//!   rdex refuses appears, and `known.tsv`, `kind \t label \t digest \t name`
+//!   for every name of the sample that is not exact: the label says who is
+//!   right, the digest is FNV-1a of rdex's answer. It prints the sample's
+//!   FNV-1a digest, which the gate leg pins.
 //!
-//! The pair is judged by `tests/demangle_oracle/spelling.rs`, the rules the
-//! gate uses. The figures are dated in `docs/demangle-eval-2026-09.md`; this
+//! Exactness and the labels are `tests/demangle_oracle/spelling.rs`'s
+//! (`is_exact`, `residual_label`), the code the gate leg uses. The figures are dated in `docs/demangle-eval-2026-09.md`; this
 //! is not a gate step, and it needs a Windows host with dbghelp.
 
 #[path = "../tests/demangle_oracle/spelling.rs"]
 mod spelling;
 
-use spelling::{Verdict, constructs, verdict, wrong_meaning_cause};
+use spelling::{
+    Verdict, constructs, is_exact, rendering_digest, residual_kind, residual_label, verdict,
+    wrong_meaning_cause,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -173,6 +180,8 @@ struct Row {
     host: Option<String>,
     ours: Result<String, String>,
     verdict: Verdict,
+    /// dbghelp's text exactly, modulo ` __ptr64` (phase C).
+    exact: bool,
 }
 
 impl Row {
@@ -185,13 +194,6 @@ impl Row {
             (None, Err(_)) => "both refuse".to_string(),
         }
     }
-}
-
-fn same_meaning(v: Verdict) -> bool {
-    matches!(
-        v,
-        Verdict::Exact | Verdict::ExactModPtr64 | Verdict::SpellingOnly
-    )
 }
 
 fn load_corpus(dir: &Path) -> Result<Vec<String>, String> {
@@ -220,11 +222,12 @@ fn table(out: &mut String, label: &str, rows: &[&Row]) {
     let answered = rows.iter().filter(|r| r.host.is_some()).count();
     let count = |v: Verdict| rows.iter().filter(|r| r.verdict == v).count();
     let same = count(Verdict::Exact) + count(Verdict::ExactModPtr64) + count(Verdict::SpellingOnly);
+    let exact = rows.iter().filter(|r| r.exact).count();
     let _ = writeln!(
         out,
-        "| {label} | {} | {answered} | {} | {} | {} | {} ({}) | {} | {} | {} |",
+        "| {label} | {} | {answered} | {exact} ({}) | {} | {} | {} ({}) | {} | {} | {} |",
         rows.len(),
-        count(Verdict::Exact),
+        pct(exact, answered),
         count(Verdict::Exact) + count(Verdict::ExactModPtr64),
         count(Verdict::SpellingOnly),
         same,
@@ -235,19 +238,23 @@ fn table(out: &mut String, label: &str, rows: &[&Row]) {
     );
 }
 
-/// The gate's sample: every row that is not "same meaning" among those
-/// dbghelp answers, up to 300 of each other kind (dbghelp refuses, both
-/// refuse) per cause, and the rest of `size` spread over the primary
-/// constructs of the same-meaning rows — at least 300 each where there are
+/// The gate's sample: every row that differs from dbghelp's text or that
+/// rdex refuses, up to 300 of each other kind (dbghelp refuses, both refuse)
+/// per label, and the rest of `size` spread over the primary constructs of
+/// the exact rows — at least 300 each where there are
 /// that many, then in proportion. Deterministic: within a stratum, names are
 /// taken in FNV-1a order.
 fn sample(rows: &[Row], size: usize) -> Vec<&Row> {
     let mut strata: BTreeMap<String, Vec<&Row>> = BTreeMap::new();
     for r in rows {
-        let key = if same_meaning(r.verdict) {
-            format!("same/{}", constructs(&r.name, r.host.as_deref())[0])
+        let key = if r.exact {
+            format!("exact/{}", constructs(&r.name, r.host.as_deref())[0])
         } else {
-            format!("{}/{}", r.verdict.name(), r.cause())
+            format!(
+                "{}/{}",
+                residual_kind(r.host.as_deref(), &r.ours),
+                residual_label(&r.name, r.host.as_deref(), &r.ours)
+            )
         };
         strata.entry(key).or_default().push(r);
     }
@@ -256,15 +263,15 @@ fn sample(rows: &[Row], size: usize) -> Vec<&Row> {
     }
     let mut chosen: Vec<&Row> = Vec::new();
     for (key, list) in &strata {
-        if key.starts_with("wrong-meaning/") || key.starts_with("refused/") {
+        if key.starts_with("differs/") || key.starts_with("rdex-refuses/") {
             chosen.extend(list.iter().copied());
-        } else if !key.starts_with("same/") {
+        } else if !key.starts_with("exact/") {
             chosen.extend(list.iter().take(300).copied());
         }
     }
     let same: Vec<(&String, &Vec<&Row>)> = strata
         .iter()
-        .filter(|(k, _)| k.starts_with("same/"))
+        .filter(|(k, _)| k.starts_with("exact/"))
         .collect();
     let mut taken: BTreeMap<&String, usize> = BTreeMap::new();
     for (key, list) in &same {
@@ -345,11 +352,13 @@ fn main() -> ExitCode {
                 other => other.to_string(),
             });
             let verdict = verdict(&name, host.as_deref(), &ours);
+            let exact = is_exact(host.as_deref(), &ours);
             Row {
                 name,
                 host,
                 ours,
                 verdict,
+                exact,
             }
         })
         .collect();
@@ -365,7 +374,7 @@ fn main() -> ExitCode {
     );
     let _ = writeln!(
         s,
-        "| population | names | dbghelp answers | exact | exact mod ptr64 | spelling-only | same meaning | wrong | refused | dbghelp refuses, rdex answers |"
+        "| population | names | dbghelp answers | **exact text (default style)** | exact mod ptr64 | spelling-only | same meaning | wrong | refused | dbghelp refuses, rdex answers |"
     );
     let _ = writeln!(s, "|---|---|---|---|---|---|---|---|---|---|");
     let all: Vec<&Row> = rows.iter().collect();
@@ -406,6 +415,40 @@ fn main() -> ExitCode {
             _ => {}
         }
     }
+    let mut labels: BTreeMap<String, (usize, &Row)> = BTreeMap::new();
+    let mut residual_tsv = String::new();
+    for r in rows.iter().filter(|r| !r.exact) {
+        let kind = residual_kind(r.host.as_deref(), &r.ours);
+        let label = residual_label(&r.name, r.host.as_deref(), &r.ours);
+        let e = labels.entry(format!("{kind}: {label}")).or_insert((0, r));
+        e.0 += 1;
+        let _ = writeln!(
+            residual_tsv,
+            "{kind}\t{label}\t{}\t{}\t{}",
+            r.name,
+            r.host.as_deref().unwrap_or(""),
+            r.ours.as_deref().unwrap_or_else(|e| e)
+        );
+    }
+    let _ = writeln!(
+        s,
+        "\n| not exact: kind and who is right | names | example |"
+    );
+    let _ = writeln!(s, "|---|---|---|");
+    let mut sorted_labels: Vec<_> = labels.iter().collect();
+    sorted_labels.sort_by_key(|a| std::cmp::Reverse(a.1.0));
+    for (label, (n, r)) in sorted_labels {
+        let _ = writeln!(
+            s,
+            "| {} | {n} | `{}` |",
+            label.replace('|', "\\|"),
+            r.name
+                .chars()
+                .take(120)
+                .collect::<String>()
+                .replace('`', "'")
+        );
+    }
     let _ = writeln!(s, "\n| wrong meaning or refused: cause | names | example |");
     let _ = writeln!(s, "|---|---|---|");
     let mut sorted: Vec<_> = causes.iter().collect();
@@ -428,7 +471,8 @@ fn main() -> ExitCode {
         let written = std::fs::create_dir_all(&out)
             .and_then(|()| std::fs::write(out.join("summary.md"), &s))
             .and_then(|()| std::fs::write(out.join("wrong-meaning.tsv"), &wrong_tsv))
-            .and_then(|()| std::fs::write(out.join("refusals.tsv"), &refusal_tsv));
+            .and_then(|()| std::fs::write(out.join("refusals.tsv"), &refusal_tsv))
+            .and_then(|()| std::fs::write(out.join("residual.tsv"), &residual_tsv));
         if let Err(e) = written {
             eprintln!("{}: {e}", out.display());
             return ExitCode::from(1);
@@ -438,13 +482,20 @@ fn main() -> ExitCode {
         let chosen = sample(&rows, size);
         let mut names_text = String::new();
         let mut known = String::from(
-            "# verdict\tcause\tname: every name of sample.names whose verdict is not \"same meaning\" (written by examples/demangle_eval.rs)\n",
+            "# kind\tlabel\tdigest\tname: every name of sample.names whose rendering is not dbghelp's text exactly; the label says who is right, the digest is FNV-1a 64 of rdex's answer (written by examples/demangle_eval.rs)\n",
         );
         for r in &chosen {
             names_text.push_str(&r.name);
             names_text.push('\n');
-            if !same_meaning(r.verdict) {
-                let _ = writeln!(known, "{}\t{}\t{}", r.verdict.name(), r.cause(), r.name);
+            if !r.exact {
+                let _ = writeln!(
+                    known,
+                    "{}\t{}\t{}\t{}",
+                    residual_kind(r.host.as_deref(), &r.ours),
+                    residual_label(&r.name, r.host.as_deref(), &r.ours),
+                    rendering_digest(&r.ours),
+                    r.name
+                );
             }
         }
         let dir = PathBuf::from(dir);

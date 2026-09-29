@@ -557,6 +557,7 @@
 .?AU?$ITypedEventHandler@PEAVPackageCatalog@ApplicationModel@Windows@@PEAVPackageUninstallingEventArgs@23@@Foundation@Windows@@
 .?AU?$ITypedEventHandler@PEAVPlayToManager@PlayTo@Media@Windows@@PEAVPlayToSourceRequestedEventArgs@234@@Foundation@Windows@@
 .?AU?$ITypedEventHandler@PEAVPlayToManager@PlayTo@Media@Windows@@PEAVPlayToSourceSelectedEventArgs@234@@Foundation@Windows@@
+.?AU?$ITypedEventHandler@PEAVPointerInputObserver@Input@Internal@UI@Windows@@PEAVPointerEventArgs@Core@45@@Foundation@Windows@@
 .?AU?$ITypedEventHandler@PEAVRichEditBox@Controls@Xaml@UI@Windows@@PEAVTextCompositionEndedEventArgs@2345@@Foundation@Windows@@
 .?AU?$ITypedEventHandler@PEAVTextBox@Controls@Xaml@UI@Windows@@PEAVTextCompositionChangedEventArgs@2345@@Foundation@Windows@@
 .?AU?$ITypedEventHandler@PEAVUISettings@ViewManagement@UI@Windows@@PEAVUISettingsAnimationsEnabledChangedEventArgs@234@@Foundation@Windows@@
@@ -4460,6 +4461,7 @@
 .?AV?$xarray@UEntry@NamespaceMgr@@U12@@@
 .?AV?$xarray_allocator@PEAVMinMaxNode@@@@
 .?AV?$xchainedmap@PEAVCDependencyObject@@PEAV?$xvector@PEAUREQUEST@@@@@@
+.?AV?$xchainedmap@UXamlAssemblyToken@@I@@
 .?AV?$xpairlist@PEAVCDependencyObject@@PEAV?$xvector@PEAUREQUEST@@@@@@
 .?AV?$xref_ptr@UIDCompositionVisualPartnerWinRTInterop@@@@
 .?AV?$xref_ptr@UIDirectManipulationContainerHandler@@@@
@@ -5548,10 +5550,6 @@
 ??$?4VVisualRelativeCoordinateConverter@@U?$default_delete@VVisualRelativeCoordinateConverter@@@std@@$0A@@?$unique_ptr@UICoordinateConverter@@U?$default_delete@UICoordinateConverter@@@std@@@std@@QEAAAEAV01@$$QEAV?$unique_ptr@VVisualRelativeCoordinateConverter@@U?$default_delete@VVisualRelativeCoordinateConverter@@@std@@@1@@Z
 ??$?9UStickyHeaderInfo@ModernCollectionBasePanel@DirectUI@@V?$allocator@UStickyHeaderInfo@ModernCollectionBasePanel@DirectUI@@@std@@@std@@YA_NAEBV?$vector@UStickyHeaderInfo@ModernCollectionBasePanel@DirectUI@@V?$allocator@UStickyHeaderInfo@ModernCollectionBasePanel@DirectUI@@@std@@@0@0@Z
 ??$?9VCMILCOMWeakRef@@Uerr_returncode_policy@wil@@@wil@@YA_NAEBV?$com_ptr_t@VCMILCOMWeakRef@@Uerr_returncode_policy@wil@@@0@$$T@Z
-??$?BH@CompoundTypeOps@@QAE?AU?$Bar@U?$Foo@H@@@@XZ
-??$?BH@TemplateOps@@QAEHXZ
-??$?BN@TemplateOps@@QAENXZ
-??$?BPAH@TemplateOps@@QAEPAHXZ
 ??$?CVILogger@Downloader@Cloud@Storage@Internal@Windows@winrt@@$0A@@?$shared_ptr@VILogger@Downloader@Cloud@Storage@Internal@Windows@winrt@@@std@@QEBAPEAVILogger@Downloader@Cloud@Storage@Internal@Windows@winrt@@XZ
 ??$?CVITransport@cdp@@$0A@@?$shared_ptr@VITransport@cdp@@@std@@QEBAPEAVITransport@cdp@@XZ
 ??$?HG@?$SafeInt@_KV?$FailAsExceptionPolicy@VFileFormatException@@@@@@QEBA?AV0@G@Z
@@ -9585,6 +9583,7 @@
 ??0BoolOperandMsg@UIAutomationCoreProto@@IEAA@PEAVArena@protobuf@google@@_N@Z
 ??0BufferPolicyEntry@Buffering@CoreUI@Microsoft@@QEAA@AEBU0123@@Z
 ??0ByteCodeBufferBuilder@Js@@QEAA@IPEBEPEAVScriptContext@1@PEAVArenaAllocator@@KH@Z
+??0ByteCodeGenerator@@QEAA@PEAVScriptContext@Js@@@Z
 ??0CAgileReferenceMarshaled@@QEAA@PEAUIUnknown@@PEAUtagOBJREF@@1PEAVCComApartment@@@Z
 ??0CAnalysisSinkImpl@dxc@@QEAA@PEAURenderState@1@W4Enum@SinkType@1@@Z
 ??0CAnimationRect@@QEAA@HHHHII_K@Z
@@ -12560,16 +12559,7 @@
 ??ACMapPtrToWord@@QAEAAGPAX@Z
 ??ACPtrArrayBase@@IEBA_K_K@Z
 ??AINumberList@SkypePNR@@UEAAPEAVINumber@1@_K@Z
-??B<lambda_0696e97f9a4f79ace80198e24eb5f7c0>@@QEBAP6AJVWeakRefPtr@ctl@@@ZXZ
-??B<lambda_20e83a25f2921a847c30805ff3790361>@@QEBAP6AJPEAXK0@ZXZ
-??B<lambda_2efaf247fc7f9400b68eb07887b4c29b>@@QEBAP6AJVWeakRefPtr@ctl@@@ZXZ
-??B<lambda_44b37349630ac0ab8ae4fbbda3690766>@@QEBAP6AJPEAVCDependencyObject@@PEAVCEventArgs@@@ZXZ
 ??B<lambda_71d9f12b8d5a541993578ecb1f4f0c8f>@@QEBAP6AJPEAVCDependencyObject@@PEAVCEventArgs@@@ZXZ
-??B<lambda_72d84040941ee42be4f477eb8bd37154>@@QEBAP6AJVWeakRefPtr@ctl@@@ZXZ
-??B<lambda_adcc0108e395844f3af06505b39c712d>@@QEBAP6AJVWeakRefPtr@ctl@@@ZXZ
-??B<lambda_b13afef9abf85ca6c528ae280f5b48f2>@@QEBAP6AJPEAVCDependencyObject@@PEAVCEventArgs@@@ZXZ
-??B<lambda_d192aa9ce8faeef1e42275aa0024c1f8>@@QEBAP6AJPEAVCDependencyObject@@PEAVCEventArgs@@@ZXZ
-??B<lambda_dab16570a392eeb85f831e381798fdde>@@QEBAP6AJVWeakRefPtr@ctl@@@ZXZ
 ??B?$DXGIContractHr@V?$DXGIContract@V?$Valid@$0A@@@V?$Valid@$0IAAHAAFH@@@V?$Valid@$0IAAHAAAO@@@V?$Valid@$0IIHKAAAB@@@V?$Valid@$0IIHKAAAF@@@V?$Valid@$0IIHGABHM@@@V?$Valid@$0IIHLAAAC@@@V?$Valid@$0IIHKAACC@@@V?$Valid@$0IIHGAIGK@@@V?$Valid@$0IIHGAIHK@@@V?$Valid@$0IIHKAACF@@@VNoOp@@VNoOp@@VNoOp@@VNoOp@@VNoOp@@VNoOp@@VNoOp@@VNoOp@@VNoOp@@@@VDXGIContractHrBase@@@@QEAAJXZ
 ??B?$DXGIContractHr@V?$DXGIContract@V?$Valid@$0A@@@V?$Valid@$0IAAHAAFH@@@V?$Valid@$0IIHKAACG@@@V?$Valid@$0IIHKAAAD@@@V?$Valid@$0IIHKAAAB@@@VNoOp@@V6@V6@V6@V6@V6@V6@V6@V6@V6@V6@V6@V6@V6@V6@@@VDXGIContractHrBase@@@@QEAAJXZ
 ??B?$base_one@VItemsRepeater@@UDependencyObject@Xaml@UI@Windows@winrt@@@impl@winrt@@QEBA?AUDependencyObject@Xaml@UI@Windows@2@XZ
@@ -12943,6 +12933,7 @@
 ??_7?$CComAggObject@V?$CSchemePluginWrap@$1?CLSID_FileSchemePlugin@@3U_GUID@@B$1?MFCreateFileSchemePlugin@@YAJAEBU2@PEAPEAX@Z@@@ATL@@6B@
 ??_7?$CComObject@VCAudioCaptureMFT@@@ATL@@6BIMFRealTimeClientEx@@@
 ??_7?$CComObject@VCCacheRequest@@@ATL@@6BIUIAutomationCacheRequest@@@
+??_7?$CComObject@VCGSMCodecWrapper@@@ATL@@6B@
 ??_7?$CComObject@VCHTMLEditorProxy@@@ATL@@6BIHTMLEditor@@@
 ??_7?$CComObject@VCStartMenuPin@@@ATL@@6BIExplorerCommand@@@
 ??_7?$CComObject@VCStructuredMarkupPattern@@@ATL@@6BIUIAutomationStructuredMarkupPattern@@@
@@ -16345,6 +16336,7 @@
 ??_C@_0BE@NENFEAFP@PushAxisAlignedClip@
 ??_C@_0BE@NFDIBOA@CSeqStartOp?3?3IsSeek@
 ??_C@_0BE@NGJBMNEJ@pFutureSubresources@
+??_C@_0BE@NKCOGOCI@IWICBitmapCodecInfo@
 ??_C@_0BE@OLHHGCCE@LPSAFEARRAY_Marshal@
 ??_C@_0BF@BIJNOPGK@Failed?5to?5import?5key@
 ??_C@_0BF@BOBEPMHK@CAnimationController@
@@ -17762,6 +17754,7 @@
 ??_C@_1BC@LPHCLMOC@?$AAo?$AAl?$AAd?$AAV?$AAa?$AAl?$AAu?$AAe@
 ??_C@_1BC@MBDDHCA@?$AAS?$AAo?$AAr?$AAt?$AAF?$AAl?$AAa?$AAg@
 ??_C@_1BC@MDCAINM@?$AAA?$AAb?$AAs?$AAo?$AAl?$AAu?$AAt?$AAe@
+??_C@_1BC@MEJKFPJE@?$AAn?$AAm?$AAs?$AAu?$AAb?$AA?4?$AAv?$AAu@
 ??_C@_1BC@MFFPCMNE@?$AAm?$AAe?$AAt?$AAa?$AAl?$AAl?$AAi?$AAc@
 ??_C@_1BC@MHADMBD@?$AAc?$AAm?$AAp?$AAo?$AAr?$AAd?$AAp?$AAd@
 ??_C@_1BC@MLJCOODJ@?$AAL?$AAa?$AAu?$AAn?$AAc?$AAh?$AAT?$AAo@
@@ -22332,14 +22325,6 @@
 ??_R0?AVclone_base@exception_detail@boost@@@8
 ??_R0?AVillegal_operation@ClientEx@DataModel@Debugger@@@8
 ??_R0H
-??_R0P6A?AVbad_alloc@std@@XZ@8
-??_R0P6AJAEBV?$ObjectImpl@$0A@@Details@Client@DataModel@Debugger@@PEAV01234@@Z@8
-??_R0P6AJIPEBX_KAEBU_GUID@@PEAPEAXPEAX@Z@8
-??_R0P6AJPEAUIInspectable@@PEAPEAU0@@Z@8
-??_R0P6AJPEAUIInspectable@@PEAPEAUHSTRING__@@@Z@8
-??_R0P6AXAEBUtagMSG@@AEAUThreadState@WinEventsManager@@@_E@8
-??_R0P6AXPEBU_CERT_CHAIN_CONTEXT@@@Z@8
-??_R0P6A_NXZ@8
 ??_R17?0A@EA@ICDPActivityAssetBase@cdp@@8
 ??_R17?0A@EA@ICDPActivityFeedServiceRegistration@@8
 ??_R17?0A@EA@ICDPActivityInternal@@8
@@ -22373,6 +22358,7 @@
 ??_R1A@?0A@EA@?$ImplementsHelper@U?$RuntimeClassFlags@$01@WRL@Microsoft@@$00UIUnknown@@@Details@WRL@Microsoft@@8
 ??_R1A@?0A@EA@?$Observable@VIClientBroker@cdp@@VIClientBrokerObserver@2@@shared@@8
 ??_R1A@?0A@EA@?$Observable@VISharedGlobalSettings@shared@@VISharedGlobalSettingsObserver@2@@shared@@8
+??_R1A@?0A@EA@?$RuntimeClass@U?$RuntimeClassFlags@$01@WRL@Microsoft@@U?$IAsyncOperationCompletedHandler@PEAUIInspectable@@@Foundation@Windows@@VFtmBase@23@@WRL@Microsoft@@8
 ??_R1A@?0A@EA@?$RuntimeClass@U?$RuntimeClassFlags@$01@WRL@Microsoft@@U?$ITypedEventHandler@PEAVBluetoothLEAdvertisementWatcher@Advertisement@Bluetooth@Devices@Windows@@PEAVBluetoothLEAdvertisementReceivedEventArgs@2345@@Foundation@Windows@@@WRL@Microsoft@@8
 ??_R1A@?0A@EA@?$RuntimeClass@U?$RuntimeClassFlags@$01@WRL@Microsoft@@U?$Implements@U?$RuntimeClassFlags@$01@WRL@Microsoft@@U?$IAsyncOperationCompletedHandler@PEAVWebAccountProvider@Credentials@Security@Windows@@@Foundation@Windows@@UIUnknown@@@23@@WRL@Microsoft@@8
 ??_R1A@?0A@EA@?$RuntimeClass@U?$RuntimeClassFlags@$01@WRL@Microsoft@@UICDPLoggedOnUserChangedCallback@@VFtmBase@23@@WRL@Microsoft@@8
@@ -24306,6 +24292,7 @@
 ?AddRef@?$produce_base@UWindowTabGroup@factory_implementation@Shell@UI@Windows@winrt@@UIActivationFactory@Foundation@56@X@impl@winrt@@UEAAIXZ
 ?AddRef@?$produce_base@Uiterator@?$iterable_base@U?$scoped_input_iterable@U?$IKeyValuePair@Uhstring@winrt@@U12@@Collections@Foundation@Windows@winrt@@V?$_Tree_const_iterator@V?$_Tree_val@U?$_Tree_simple_types@U?$pair@$$CBUhstring@winrt@@U12@@std@@@std@@@std@@@std@@@impl@winrt@@U?$IKeyValuePair@Uhstring@winrt@@U12@@Collections@Foundation@Windows@3@Uno_collection_version@23@@winrt@@U?$IIterator@U?$IKeyValuePair@Uhstring@winrt@@U12@@Collections@Foundation@Windows@winrt@@@Collections@Foundation@Windows@3@X@impl@winrt@@UEAAIXZ
 ?AddRef@?$produce_base@Upromise_type@?$coroutine_traits@U?$IAsyncOperation@U?$IVectorView@UWindowId@UI@Windows@winrt@@@Collections@Foundation@Windows@winrt@@@Foundation@Windows@winrt@@PEAU?$AsyncBamoTaskSource@U?$IVectorView@UWindowId@UI@Windows@winrt@@@Collections@Foundation@Windows@winrt@@@Bamo@ShareWindow@Shell@Internal@3@@experimental@std@@U?$IAsyncOperation@U?$IVectorView@UWindowId@UI@Windows@winrt@@@Collections@Foundation@Windows@winrt@@@Foundation@Windows@winrt@@X@impl@winrt@@UEAAIXZ
+?AddRef@?$produce_base@Upromise_type@?$coroutine_traits@U?$IAsyncOperation@UDownloadErrorDetails@Downloader@Cloud@Storage@Internal@Windows@winrt@@@Foundation@Windows@winrt@@PEAVDownloaderCoreImpl@Core@Downloader@Cloud@Storage@Internal@3@UDownloadUnitId@789Internal@34@V?$shared_ptr@V?$DownloadRequestHandler@UDownloadUnitId@Downloader@Cloud@Storage@Internal@Windows@winrt@@@Core@Downloader@Cloud@Storage@Internal@Windows@@@std@@V?$shared_ptr@V?$DownloadResponseHandler@UDownloadUnitId@Downloader@Cloud@Storage@Internal@Windows@winrt@@@Core@Downloader@Cloud@Storage@Internal@Windows@@@std@@VCorrelationVector@689Internal@3@@experimental@std@@U?$IAsyncOperation@UDownloadErrorDetails@Downloader@Cloud@Storage@Internal@Windows@winrt@@@Foundation@Windows@winrt@@X@impl@winrt@@UEAAIXZ
 ?AddRef@?$produce_base@Upromise_type@?$coroutine_traits@U?$IAsyncOperationWithProgress@UHttpResponseMessage@Http@Web@Windows@winrt@@UHttpProgress@2345@@Foundation@Windows@winrt@@PEBV<lambda_820d97f4e06897046909a86041e9c80e>@@V?$duration@_JU?$ratio@$00$0JIJGIA@@std@@@chrono@std@@UHttpResponseMessage@Http@Web@34@@experimental@std@@UIAsyncInfo@Foundation@Windows@winrt@@X@impl@winrt@@UEAAIXZ
 ?AddRef@?$produce_base@Upromise_type@?$coroutine_traits@UIAsyncAction@Foundation@Windows@winrt@@PEAVAssetOverActivityResponseHandler@Core@Downloader@Cloud@Storage@Internal@3@UDownloadUnitId@789Internal@34@UHttpResponseMessage@Http@Web@34@V?$shared_ptr@VDownloaderCore@Core@Downloader@Cloud@Storage@Internal@Windows@@@std@@Uhstring@4@VCorrelationVector@689Internal@3@V?$shared_ptr@VILogger@Downloader@Cloud@Storage@Internal@Windows@winrt@@@std@@@experimental@std@@UIAsyncAction@Foundation@Windows@winrt@@X@impl@winrt@@UEAAIXZ
 ?AddRef@?$produce_base@V?$HashMap@Uhstring@winrt@@UDataTemplate@Xaml@UI@Windows@2@@@UINonDelegatingInspectable@impl@winrt@@X@impl@winrt@@UEAAIXZ
@@ -29390,6 +29377,7 @@
 ?GetEnumerator@?$CrossSiteObject@VJavascriptStringObject@Js@@@Js@@UEAAHHPEAPEAXPEAVScriptContext@2@_N@Z
 ?GetEnumerator@CMirrorTypeOperations@MirrorDom@@UEAAJPEAUIActiveScriptDirect@@PEAXHHPEAPEAUIVarEnumerator@@@Z
 ?GetEnumerator@Dispatcher@_System_Collections_Generic_IEnumerable$T@InterfaceImplementation$@?$Array@USTextBoxAddedOrRemovedCharacter@Layout@@$00@CFlat@Microsoft@@UEBA?AU?$FastInterfacePtr@V?$IEnumerator@USTextBoxAddedOrRemovedCharacter@Layout@@@Generic@Collections@System@@@56@PEAVObject@System@@@Z
+?GetEnumerator@Dispatcher@_System_Collections_Generic_IEnumerable$T@InterfaceImplementation$@?$Array@USTextBoxTextRange@Layout@@$00@CFlat@Microsoft@@UEBA?AU?$FastInterfacePtr@V?$IEnumerator@USTextBoxTextRange@Layout@@@Generic@Collections@System@@@56@PEAVObject@System@@@Z
 ?GetEnumerator@Dispatcher@_System_Collections_Generic_IEnumerable$T@InterfaceImplementation$@?$Array@V?$TSmartPointer@VAScriptableUndoUnit@Undo@@VCStrongReferenceTraits@@PEAV12@@@$00@CFlat@Microsoft@@UEBA?AU?$FastInterfacePtr@V?$IEnumerator@V?$TSmartPointer@VAScriptableUndoUnit@Undo@@VCStrongReferenceTraits@@PEAV12@@@@Generic@Collections@System@@@56@PEAVObject@System@@@Z
 ?GetEnumerator@Dispatcher@_System_Collections_Generic_IEnumerable$T@InterfaceImplementation$@?$Array@V?$TSmartPointer@VGridTrackRepeater@Tree@@VCStrongReferenceTraits@@PEAV12@@@$00@CFlat@Microsoft@@UEBA?AU?$FastInterfacePtr@V?$IEnumerator@V?$TSmartPointer@VGridTrackRepeater@Tree@@VCStrongReferenceTraits@@PEAV12@@@@Generic@Collections@System@@@56@PEAVObject@System@@@Z
 ?GetEnumerator@Dispatcher@_System_Collections_IEnumerable@InterfaceImplementation$@?$Array@UOverflowWrapBrokenWord$SBreakOpportunity@Layout@@$00@CFlat@Microsoft@@UEBA?AU?$FastInterfacePtr@VIEnumerator@Collections@System@@@56@PEAVObject@System@@@Z
@@ -30870,6 +30858,7 @@
 ?GetObjectPointer@OnDynamicFormatChangeEventAsyncCallback@CKsBasePin@@UEAAPEAXXZ
 ?GetObjectPointer@OnSourceEventAsyncCallback@CMediaSession@@UEAAPEAXXZ
 ?GetObjectSize@SmallHeapBlock@@UEAA_KPEAX@Z
+?GetObjectTag@OnExecuteOpAsyncCallback@CSeqProcessor@@UEAAKXZ
 ?GetObjectTag@OnKillWQAsyncCallback@CMFRTManager@@UEAAKXZ
 ?GetObjectTag@OnPinBufferCompletionAsyncCallback@CKsBasePin@@UEAAKXZ
 ?GetObjectTag@OnProcessOutputAsyncCallback@CKsOutPluginPin@@UEAAKXZ
@@ -30946,6 +30935,7 @@
 ?GetOwnerDocumentHelper@CDOMTextNode@@UEAAJPEAPEAVCDocument@@@Z
 ?GetOwningStyle@ResourceGraph@Diagnostics@@QEAAPEAVCStyle@@PEAVCSetterBaseCollection@@@Z
 ?GetPC@Amd64MachineInfo@@UEAAJPEAU_ADDR@@@Z
+?GetPC@ArmCeMachineInfo@@UEAAJQEAU_CROSS_PLATFORM_CONTEXT@@PEAU_ADDR@@@Z
 ?GetPCSettingsResultsShape@@YAJPEAPEAUIResultShape@@@Z
 ?GetPackageFamilyName@NewApiPlmHelper@@UEBAPEBGXZ
 ?GetPackageFullNameFromToken@PackageNameUtils@@YAJPEAXPEAPEAUHSTRING__@@@Z
@@ -32353,6 +32343,8 @@
 ?GetSubgraphInputCount@CRadialGradientEffect@@UEBAII@Z
 ?GetSubmissionInfoFromDobj@CLsAnmObject@Ptls6@@UEAAJAEAH0000@Z
 ?GetSuggestPopupSetting@MSGraphHomeFolder@@UEAAJPEAW4SEARCH_BOX_SUGGEST_POPUP_SETTING@@@Z
+?GetSuperWndProcAddr@CWnd@@MAEPAP6GJPAUHWND__@@IIJ@ZXZ
+?GetSuperWndProcAddr@CWnd@@MEAAPEAP6A_JPEAUHWND__@@I_K_J@ZXZ
 ?GetSupportedFeedback@BamoSimpleHapticsControllerFeedbackList@@QEAAJPEAPEAU?$IVectorView@PEAVSimpleHapticsControllerFeedback@Haptics@Devices@Windows@@@Collections@Foundation@Windows@@@Z
 ?GetSupportedProtocols@CAppPathReader@@QEAAJPEAGK@Z
 ?GetSupportsROTAndMGOTFlags@MachineWideRegCatalog@@MEBAJPEAUIUserToken@@PEA_N@Z
@@ -32892,6 +32884,7 @@
 ?GetTrustLevel@?$NestedWinRtImplements@VSpringVector2NaturalMotionAnimation@Composition@UI@Windows@@UISpringVector2NaturalMotionAnimation@234@@WRL2@Microsoft@@UEAAJPEAW4TrustLevel@@@Z
 ?GetTrustLevel@?$NestedWinRtImplements@VVisualCollection@Composition@UI@Windows@@U?$IIterable@PEAVVisual@Composition@UI@Windows@@@Collections@Foundation@4@UIVisualCollection@234@@WRL2@Microsoft@@W7EAAJPEAW4TrustLevel@@@Z
 ?GetTrustLevel@?$NestedWinRtImplements@VVisualReferenceController@Private@Composition@UI@Windows@@UIVisualReferenceController@2345@@WRL2@Microsoft@@UEAAJPEAW4TrustLevel@@@Z
+?GetTrustLevel@?$NestedWinRtImplements@VVisualTreeIsland@Composition@UI@Windows@@UICompositionAnchorListenerPrivate@Private@234@@WRL2@Microsoft@@UEAAJPEAW4TrustLevel@@@Z
 ?GetTrustLevel@?$RuntimeClassImpl@U?$RuntimeClassFlags@$00@WRL@Microsoft@@$00$00$0A@U?$IAsyncOperation@PEAU?$IMap@PEAUHSTRING__@@PEAUIInspectable@@@Collections@Foundation@Windows@@@Foundation@Windows@@@Details@WRL@Microsoft@@UEAAJPEAW4TrustLevel@@@Z
 ?GetTrustLevel@?$RuntimeClassImpl@U?$RuntimeClassFlags@$00@WRL@Microsoft@@$00$00$0A@U?$IIterator@PEAU?$IKeyValuePair@PEAUHSTRING__@@PEAUIInspectable@@@Collections@Foundation@Windows@@@Collections@Foundation@Windows@@VFtmBase@23@@Details@WRL@Microsoft@@UEAAJPEAW4TrustLevel@@@Z
 ?GetTrustLevel@?$RuntimeClassImpl@U?$RuntimeClassFlags@$00@WRL@Microsoft@@$00$00$0A@U?$IIterator@PEAVRadialControllerMenuItem@Input@UI@Windows@@@Collections@Foundation@Windows@@@Details@WRL@Microsoft@@UEAAJPEAW4TrustLevel@@@Z
@@ -34211,6 +34204,7 @@
 ?Init@CImgElement@@UEAAJPEAVCMarkup@@@Z
 ?Init@CMVPEditControl@@QEAAJXZ
 ?Init@COleLayout@@UEAAJXZ
+?Init@CPooledSpatialAudioBuffer@@$4PPPPPPPM@CI@EAAJPEAUIMFMediaBuffer@@I@Z
 ?Init@CPropertyButton@@QEAAJPEAUIPropertyStoreCache@@PEAUIPropertyDescription@@@Z
 ?Init@CScriptlet@@UEAAJXZ
 ?Init@CSeqSourceStreamDescriptor@@IEAAJXZ
@@ -36026,6 +36020,7 @@
 ?Mark@RegexPattern@UnifiedRegex@@UEAAXPEAVRecycler@Memory@@@Z
 ?Mark@RootedObjectBase@GarbageCollection@@UEAAXPEAX@Z
 ?MarkAsmJsLabel@EmptyWasmByteCodeWriter@Js@@UEAAXH@Z
+?MarkInheritedPropertyDirty@CPopup@@MEAAJPEBVCDependencyProperty@@PEBVCValue@@@Z
 ?MarkInvalid@CSurfacePresenterFlipControlBase@@UEAAJXZ
 ?MarkSiblingsForInvalidation@ElementNode@Tree@@SAXPEAV12@PEAVCStyleSelector@@1@Z
 ?MarkSocketForPush@CSecureSocket@@UEAAKPEAU_REAL_TIME_NOTIFICATION_SETTING_INPUT@@PEAU_REAL_TIME_NOTIFICATION_SETTING_OUTPUT@@@Z
@@ -36200,6 +36195,7 @@
 ?Ndr64ExtInterfacePointerBufferSize@@YAXPEAU_MIDL_STUB_MESSAGE@@PEAEPEBX@Z
 ?Ndr64pDcomAsyncClientCall@@YA?AT_CLIENT_CALL_RETURN@@PEAU_MIDL_STUBLESS_PROXY_INFO@@KPEAXPEAE@Z
 ?Ndr64pDcomClientExceptionHandling@@YAXPEAU_MIDL_STUB_MESSAGE@@KJPEAT_CLIENT_CALL_RETURN@@@Z
+?NdrExtGetCallMethod@@YAXPEAXPEAPEAU_MIDL_SERVER_INFO_@@PEAPEBQ6AJXZ@Z
 ?NdrExtGetUDTFormat@@YAXPEAU_MIDL_STUB_MESSAGE@@PEBEPEAX@Z
 ?NdrExtpProxyGetBuffer@@YAXPEAXPEAU_MIDL_STUB_MESSAGE@@@Z
 ?NearestSym@GSI1@@UEAAPEAEGJPEAJ@Z
@@ -38655,6 +38651,7 @@
 ?QueryInterface@?$ComObject@VEasingDoubleKeyFrameFactory@DirectUI@@@ctl@@WCI@EAAJAEBU_GUID@@PEAPEAX@Z
 ?QueryInterface@?$ComObject@VEasingPointKeyFrame@DirectUI@@@ctl@@UEAAJAEBU_GUID@@PEAPEAX@Z
 ?QueryInterface@?$ComObject@VElementFactoryRecycleArgsFactory@DirectUI@@@ctl@@UEAAJAEBU_GUID@@PEAPEAX@Z
+?QueryInterface@?$ComObject@VEllipseGeometry@DirectUI@@@ctl@@WMA@EAAJAEBU_GUID@@PEAPEAX@Z
 ?QueryInterface@?$ComObject@VEllipseGeometryFactory@DirectUI@@@ctl@@UEAAJAEBU_GUID@@PEAPEAX@Z
 ?QueryInterface@?$ComObject@VEntranceThemeTransitionFactory@DirectUI@@@ctl@@WCI@EAAJAEBU_GUID@@PEAPEAX@Z
 ?QueryInterface@?$ComObject@VFlipViewAutomationPeer@DirectUI@@@ctl@@W7EAAJAEBU_GUID@@PEAPEAX@Z
@@ -40990,7 +40987,6 @@
 ?Release@?$implements_delegate@U?$TypedEventHandler@UUIElement@Xaml@UI@Windows@winrt@@UAccessKeyInvokedEventArgs@Input@2345@@Foundation@Windows@winrt@@V<lambda_ead4a9163c9e337f0c54214a2a7a6208>@@@impl@winrt@@UEAAIXZ
 ?Release@?$implements_delegate@U?$TypedEventHandler@UUIElement@Xaml@UI@Windows@winrt@@UBringIntoViewRequestedEventArgs@2345@@Foundation@Windows@winrt@@V<lambda_cc6c0d2f178ddec00f83869a86a28db8>@@@impl@winrt@@UEAAIXZ
 ?Release@?$implements_delegate@U?$VectorChangedEventHandler@UIInspectable@Foundation@Windows@winrt@@@Collections@Foundation@Windows@winrt@@V<lambda_4cffbd0186911556a6eedd59e6d400a0>@@@impl@winrt@@UEAAIXZ
-?Release@?$implements_delegate@U?$VectorChangedEventHandler@UMenuBarItem@Controls@Xaml@UI@Windows@winrt@@@Collections@Foundation@Windows@winrt@@V<lambda_6e508608e83610772cac7efd61e8c49e>@@@impl@winrt@@UEAAIXZ
 ?Release@?$implements_delegate@UDispatcherQueueHandler@System@Windows@winrt@@V<lambda_6acd5c7353c0dbd4793ac1a7e624d800>@@@impl@winrt@@UEAAIXZ
 ?Release@?$implements_delegate@UKeyEventHandler@Input@Xaml@UI@Windows@winrt@@V<lambda_24ffe12000d1e1ba5c887324783d4d55>@@@impl@winrt@@UEAAIXZ
 ?Release@?$implements_delegate@UPointerEventHandler@Input@Xaml@UI@Windows@winrt@@V<lambda_1f4a0d3d836d71dedf700919960e0f8f>@@@impl@winrt@@UEAAIXZ
@@ -45701,6 +45697,7 @@
 ?_Forced_rehash@?$_Hash@V?$_Uset_traits@VCloudStoreCollectionId@Core@Cloud@Storage@Internal@Windows@@V?$_Uhash_compare@VCloudStoreCollectionId@Core@Cloud@Storage@Internal@Windows@@UHash@123456@UEqual@123456@@std@@V?$allocator@VCloudStoreCollectionId@Core@Cloud@Storage@Internal@Windows@@@8@$0A@@std@@@std@@IEAAX_K@Z
 ?_ForwardViewMsg@CShellBrowser@@AEAA_JI_K_J@Z
 ?_Free@?$HashMap@PEAUHSTRING__@@W4SceneAttributeSemantic@Scenes@Composition@UI@Windows@@U?$DefaultHash@PEAUHSTRING__@@@Internal@Collections@Foundation@6@U?$DefaultEqualityPredicate@PEAUHSTRING__@@@89Foundation@6@U?$DefaultLifetimeTraits@PEAUHSTRING__@@@89Foundation@6@U?$DefaultLifetimeTraits@W4SceneAttributeSemantic@Scenes@Composition@UI@Windows@@@89Foundation@6@U?$HashMapOptions@PEAUHSTRING__@@W4SceneAttributeSemantic@Scenes@Composition@UI@Windows@@U?$DefaultLifetimeTraits@PEAUHSTRING__@@@Internal@Collections@Foundation@6@$0A@$00$0A@@89Foundation@6@@Internal@Collections@Foundation@Windows@@CAXPEAV?$XHashMap@PEAUHSTRING__@@W4SceneAttributeSemantic@Scenes@Composition@UI@Windows@@UKeyTraits@?$HashMap@PEAUHSTRING__@@W4SceneAttributeSemantic@Scenes@Composition@UI@Windows@@U?$DefaultHash@PEAUHSTRING__@@@Internal@Collections@Foundation@6@U?$DefaultEqualityPredicate@PEAUHSTRING__@@@89Foundation@6@U?$DefaultLifetimeTraits@PEAUHSTRING__@@@89Foundation@6@U?$DefaultLifetimeTraits@W4SceneAttributeSemantic@Scenes@Composition@UI@Windows@@@89Foundation@6@U?$HashMapOptions@PEAUHSTRING__@@W4SceneAttributeSemantic@Scenes@Composition@UI@Windows@@U?$DefaultLifetimeTraits@PEAUHSTRING__@@@Internal@Collections@Foundation@6@$0A@$00$0A@@89Foundation@6@@Internal@Collections@Foundation@6@V?$CElementTraits@W4SceneAttributeSemantic@Scenes@Composition@UI@Windows@@@XWinRT@@@XWinRT@@@Z
+?_Free@?$Vector@PEAUHSTRING__@@VCCaseInsensitiveStringEqualityPredicate@@U?$DefaultLifetimeTraits@PEAUHSTRING__@@@Internal@Collections@Foundation@Windows@@U?$VectorOptions@PEAUHSTRING__@@$0A@$00$0A@@4567@@Internal@Collections@Foundation@Windows@@CAXPEAPEAUHSTRING__@@I@Z
 ?_FreePropertyList@CProperty@@AEAAXPEAUtag_PROPERTYLIST@@@Z
 ?_FreeRoutine@?$CWxRefMap@VCClientProcessMap@@VCClientProcess@@@@CAXPEAU_WX_AVL_TABLE@@PEAX@Z
 ?_FreeSourceDragImage@CDragDropHelper@@AEAAXXZ
@@ -45902,6 +45899,7 @@
 ?_Get_deleter@?$_Ref_count_resource@PEAVUserNotificationClient@cdp@@U?$iunknown_deleter@VUserNotificationClient@cdp@@@detail@2@@std@@UEBAPEAXAEBVtype_info@@@Z
 ?_Getal@?$_Tree@V?$_Tmap_traits@IU?$pair@U?$TypedEventHandler@UShareWindowServerManager@ShareWindow@Shell@Internal@Windows@winrt@@USourceAvailabilityChangedEventArgsV2@23456@@Foundation@Windows@winrt@@W4ShareWindowCommandProviderKind@ShareWindow@Shell@Internal@34@@std@@U?$less@I@2@V?$allocator@U?$pair@$$CBIU?$pair@U?$TypedEventHandler@UShareWindowServerManager@ShareWindow@Shell@Internal@Windows@winrt@@USourceAvailabilityChangedEventArgsV2@23456@@Foundation@Windows@winrt@@W4ShareWindowCommandProviderKind@ShareWindow@Shell@Internal@34@@std@@@std@@@2@$0A@@std@@@std@@IEAAAEAV?$allocator@U?$_Tree_node@U?$pair@$$CBIU?$pair@U?$TypedEventHandler@UShareWindowServerManager@ShareWindow@Shell@Internal@Windows@winrt@@USourceAvailabilityChangedEventArgsV2@23456@@Foundation@Windows@winrt@@W4ShareWindowCommandProviderKind@ShareWindow@Shell@Internal@34@@std@@@std@@PEAX@std@@@2@XZ
 ?_Getcat@?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z
+?_Getcat@?$time_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z
 ?_Getfacet@locale@std@@QEBAPEBVfacet@12@_K@Z
 ?_Getfmt@?$time_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@IEBA?AV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@0AEAVios_base@2@AEAHPEAUtm@@PEBD@Z
 ?_Getmfld@?$money_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@AEBA?AV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@2@AEAV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@2@0_NAEAVios_base@2@AEAY0M@_W@Z
@@ -47365,6 +47363,8 @@
 ?funmemptr2@@3PESB@@R6AHXZES1@
 ?funmemptr3@@3REQB@@P6AHXZEQ1@
 ?g2@@YAQ6AHH@ZXZ
+?g3@@YAPAP6AHH@ZXZ
+?g4@@YAPBQ6AHH@ZXZ
 ?gApiListLock@ApiTelemetryLogger@@3VSRWLock@Wrappers@WRL@Microsoft@@A
 ?gClientDependencyContext@@3REAXEA
 ?gComServerCtxActivator@@3VCServerContextActivator@@A
@@ -47759,6 +47759,7 @@
 ?get_CorrelationId@LosingFocusEventArgs@DirectUI@@UEAAJPEAU_GUID@@@Z
 ?get_Count@DIAFunctionArgumentEnumerator@@UEAAJPEAJ@Z
 ?get_CreationFlags@CStorageItem@@UEAAJPEAW4STORAGEITEM_CREATION_FLAGS@@@Z
+?get_CreatorPackageFamilyName@CPropertyOnlyStorageItem@@UEAAJPEAPEAG@Z
 ?get_Current@?$IteratorBase@PEAVDependencyObject@Xaml@UI@Windows@@@DirectUI@@UEAAJPEAPEAUIDependencyObject@Xaml@UI@Windows@@@Z
 ?get_Current@?$IteratorBase@PEAVGradientStop@Media@Xaml@UI@Windows@@@DirectUI@@UEAAJPEAPEAUIGradientStop@Media@Xaml@UI@Windows@@@Z
 ?get_Current@?$IteratorBase@PEAVTriggerBase@Xaml@UI@Windows@@@DirectUI@@UEAAJPEAPEAUITriggerBase@Xaml@UI@Windows@@@Z
@@ -49948,7 +49949,6 @@
 ?whitespace@SAXCheckedBuilder@@UEAAJPEBGH@Z
 ?wideCharToMultiByteWin32@CharEncoder@@SAJPEAKIPEBGPEAIPEAE2@Z
 ?wil_details_kernelbaseModuleHandle@?1??wil_details_GetKernelBaseProcAddress@@YAP6A_JXZPEBD@Z@4PEAUHINSTANCE__@@EA
-?wil_details_ntdllModuleHandle@?1??wil_details_GetNtDllModuleHandle@@9@9
 ?winrt_activation_handler@@3P6AHPEAXAEBUguid@winrt@@PEAPEAX@_EEA
 ?winrt_throw_hresult_handler@@3P6AXIPEBD0PEAXUhresult@winrt@@@_EEA
 ?winrt_to_hresult_handler@@3P6AHPEAX@_EEA

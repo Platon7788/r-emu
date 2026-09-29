@@ -17,10 +17,12 @@
 //!   them) and in the compiled `hierarchy.dll`, plus that DLL's `?…` exports,
 //!   through `rdex::demangle::msvc` (`rdex-undname`) against
 //!   `UnDecorateSymbolName` on the same name spelled as its `??_R0…@8`
-//!   descriptor symbol, judged by DEMANGLE-EVAL's spelling rules
-//!   (`demangle_oracle/spelling.rs`). Beside them, a 49,992-name sample of
+//!   descriptor symbol, compared exactly: rdex's default style writes
+//!   dbghelp's text, so only the host's ` __ptr64` tokens are dropped
+//!   (task DEMANGLE-UNDNAME, phase C). Beside them, a 49,992-name sample of
 //!   DEMANGLE-EVAL's corpus, digest-pinned (`demangle_oracle/`), with every
-//!   disagreement named in `known.tsv`. For `hierarchy.dll`
+//!   name that is not exact named in `known.tsv`, with who is right and the
+//!   digest of rdex's answer. For `hierarchy.dll`
 //!   the *source* is the second reference: `cxx_fixture::HIERARCHY_TYPE_DESCRIPTORS`
 //!   says what each name means because we wrote the class.
 //! * **Rust.** Every `_ZN…E` (legacy) and `_R…` (v0) public symbol of this
@@ -759,15 +761,11 @@ mod compare {
         )
     }
 
-    /// Whether dbghelp and the crate say the same thing by DEMANGLE-EVAL's
-    /// rules: exact, exact modulo ` __ptr64`, or different only in spelling.
-    fn same_meaning(name: &str, host: &str, ours: &str) -> bool {
-        matches!(
-            spelling::verdict(name, Some(host), &Ok(ours.to_string())),
-            spelling::Verdict::Exact
-                | spelling::Verdict::ExactModPtr64
-                | spelling::Verdict::SpellingOnly
-        )
+    /// Whether the crate wrote dbghelp's text exactly: its default style
+    /// (`undname::OutputStyle::Dbghelp`, task DEMANGLE-UNDNAME phase C) is
+    /// dbghelp's spelling, so only the host's ` __ptr64` tokens are dropped.
+    fn same_text(host: &str, ours: &str) -> bool {
+        spelling::exact_reference(host) == ours
     }
 
     /// What the crate prints for the same descriptor: the keyword and the
@@ -819,7 +817,6 @@ mod compare {
         let mut compared = 0usize;
         let mut host_refused = Vec::new();
         let mut seen = Vec::new();
-        let mut whitespace_only = Vec::new();
         {
             let _guard = DBGHELP.lock().unwrap_or_else(|p| p.into_inner());
             for (name, from) in &population {
@@ -829,14 +826,8 @@ mod compare {
                 };
                 compared += 1;
                 match crate_type_name(name) {
-                    Ok(ours) if ours == host => {}
-                    // The names and the types are what is compared, by
-                    // DEMANGLE-EVAL's spelling rules (`demangle_oracle/spelling.rs`):
-                    // rdex-undname writes `, ` and `>>` where dbghelp writes `,`
-                    // and `> >`, and so on. Counted and printed, never a red.
-                    Ok(ours) if same_meaning(name, &host, &ours) => {
-                        whitespace_only.push(format!("`{name}`: crate `{ours}`, host `{host}`"));
-                    }
+                    // Phase C: exactly the host's text.
+                    Ok(ours) if same_text(&host, &ours) => {}
                     Ok(ours) => seen.push(Disagreement {
                         input: name.clone(),
                         crate_says: ours,
@@ -858,13 +849,6 @@ mod compare {
         );
         for refused in host_refused.iter().take(10) {
             eprintln!("  host refused: {refused}");
-        }
-        eprintln!(
-            "MSVC type descriptors: {} agree only modulo whitespace",
-            whitespace_only.len()
-        );
-        for line in &whitespace_only {
-            eprintln!("  {line}");
         }
         judge(
             "MSVC type descriptors",
@@ -911,10 +895,8 @@ mod compare {
     }
 
     /// The `?…` exports of `hierarchy.dll`, full signatures, crate against
-    /// host. A full signature is where the two renderers differ in spacing
-    /// and keywords, so the comparison is on a whitespace-normalised form
-    /// with the host's `__ptr64` and `__cdecl` noise removed — the
-    /// *names and types* are what is compared, not the layout.
+    /// host, exactly: the default style writes dbghelp's text, so only the
+    /// host's ` __ptr64` tokens are dropped (task DEMANGLE-UNDNAME, phase C).
     #[test]
     fn hierarchy_mangled_exports_agree_with_undecoratesymbolname() {
         if !host_can_run_the_oracle() {
@@ -945,7 +927,7 @@ mod compare {
             let ours = rdex::demangle::msvc(name).unwrap_or_else(|e| panic!("`{name}`: {e}"));
             compared += 1;
             eprintln!("  `{name}`\n    crate `{ours}`\n    host  `{host}`");
-            if !same_meaning(name, &host, &ours) {
+            if !same_text(&host, &ours) {
                 seen.push(Disagreement {
                     input: name.to_string(),
                     crate_says: ours,
@@ -968,7 +950,7 @@ mod compare {
     /// repeated base, the private base, `mdisp`/`pdisp`/`vdisp` encodings)
     /// and that the reader computes on `hierarchy.dll` (x64 and x86, with
     /// the linker's back-references), through `rdex::demangle::msvc` against
-    /// `UnDecorateSymbolName`, whitespace-normalised like the exports leg.
+    /// `UnDecorateSymbolName`, exactly, like the exports leg.
     /// The reader's computed names are the ones a consumer sees where no
     /// PDB exists, so they are held to the host's undecorator here and to
     /// the PDB's spelling in `rtti_host_oracle.rs`.
@@ -1030,7 +1012,7 @@ mod compare {
                 }
             };
             compared += 1;
-            if !same_meaning(symbol, &host, &ours) {
+            if !same_text(&host, &ours) {
                 seen.push(Disagreement {
                     input: symbol.clone(),
                     crate_says: ours,
@@ -1057,20 +1039,21 @@ mod compare {
     }
 
     // -----------------------------------------------------------------
-    // MSVC: the eval sample (task DEMANGLE-UNDNAME, phase B)
+    // MSVC: the eval sample (task DEMANGLE-UNDNAME, phases B and C)
     // -----------------------------------------------------------------
 
     /// `demangle_oracle/sample.names`: 49,992 names drawn from DEMANGLE-EVAL's
     /// 1,221,711-name corpus by `examples/demangle_eval.rs --write-sample`,
-    /// stratified so that every cause class of the full run appears: every
-    /// wrong-meaning and refused row, up to 300 of each other disagreement,
-    /// and the same-meaning rows spread over the constructs they carry.
+    /// stratified: every row of the full run that differs from dbghelp's text
+    /// or that rdex refuses, up to 300 of each other kind (dbghelp refuses,
+    /// both refuse) per label, and the exact rows spread over the constructs
+    /// they carry.
     const EVAL_SAMPLE: &str = include_str!("demangle_oracle/sample.names");
-    /// The named entry for every sample name whose verdict is not "same
-    /// meaning": `verdict \t cause \t name`.
+    /// The named entry for every sample name that is not dbghelp's text
+    /// exactly: `kind \t label \t digest \t name`.
     const EVAL_KNOWN: &str = include_str!("demangle_oracle/known.tsv");
     /// FNV-1a 64 of `sample.names`, so a changed sample is a reviewed change.
-    const EVAL_SAMPLE_FNV1A: u64 = 0x5508_8bc5_30c2_7398;
+    const EVAL_SAMPLE_FNV1A: u64 = 0xdafe_53c3_c1fa_8ae5;
     const EVAL_SAMPLE_FLOOR: usize = 49_000;
 
     /// `UNDNAME_COMPLETE` the way DEMANGLE-EVAL measured it: a buffer large
@@ -1117,12 +1100,75 @@ mod compare {
         })
     }
 
-    /// The gate's MSVC oracle: every name of the sample through
-    /// `rdex::demangle::msvc` and through dbghelp, judged by DEMANGLE-EVAL's
-    /// spelling rules (`demangle_oracle/spelling.rs`). A name whose verdict
-    /// is not "same meaning" must be in `known.tsv` with the same verdict
-    /// and cause; an entry whose name now means the same is stale. Both are
-    /// red. The full corpus is `cargo xtask demangle-eval` (off-line).
+    /// One line of `known.tsv`: a sample name that is not dbghelp's text
+    /// exactly, what kind of row it is, who is right, and the digest of what
+    /// rdex answers.
+    #[derive(Debug, PartialEq, Eq)]
+    struct KnownEntry<'a> {
+        kind: &'a str,
+        label: &'a str,
+        digest: &'a str,
+    }
+
+    /// `known.tsv` read strictly (review M2): four tab-separated fields, a
+    /// label that says who is right (review M3), no name twice, no name the
+    /// sample does not hold. Every problem is returned by line.
+    fn parse_known<'a>(
+        text: &'a str,
+        sample: &BTreeSet<&str>,
+    ) -> (BTreeMap<&'a str, KnownEntry<'a>>, Vec<String>) {
+        let mut known = BTreeMap::new();
+        let mut problems = Vec::new();
+        for (i, line) in text.lines().enumerate() {
+            if line.starts_with('#') || line.is_empty() {
+                continue;
+            }
+            let fields: Vec<&str> = line.splitn(4, '\t').collect();
+            let [kind, label, digest, name] = fields[..] else {
+                problems.push(format!(
+                    "known.tsv:{}: not `kind \\t label \\t digest \\t name`",
+                    i + 1
+                ));
+                continue;
+            };
+            if !spelling::LABEL_VERDICTS
+                .iter()
+                .any(|v| label.starts_with(v))
+            {
+                problems.push(format!(
+                    "known.tsv:{}: the label of `{name}` does not say who is right ({:?}): `{label}`",
+                    i + 1,
+                    spelling::LABEL_VERDICTS
+                ));
+            }
+            if !sample.contains(name) {
+                problems.push(format!(
+                    "known.tsv:{}: `{name}` is not in sample.names, so nothing checks it",
+                    i + 1
+                ));
+            }
+            let entry = KnownEntry {
+                kind,
+                label,
+                digest,
+            };
+            if known.insert(name, entry).is_some() {
+                problems.push(format!("known.tsv:{}: `{name}` is named twice", i + 1));
+            }
+        }
+        (known, problems)
+    }
+
+    /// The gate's MSVC oracle (task DEMANGLE-UNDNAME, phase C): every name of
+    /// the sample through `rdex::demangle::msvc` and through dbghelp, compared
+    /// **exactly**: rdex's default style writes dbghelp's text, so the only
+    /// thing taken out of the host's answer is its ` __ptr64` tokens, which
+    /// rdex does not write. A name that is not exact must be in `known.tsv`
+    /// with its kind, a label saying who is right, and the FNV-1a digest of
+    /// what rdex answers, so a changed rendering of a known name is red too
+    /// (review M1); an entry whose name is now exact is stale; an entry
+    /// twice, or for a name the sample does not hold, is red (review M2).
+    /// The full corpus is `cargo xtask demangle-eval` (off-line).
     #[test]
     fn msvc_eval_sample_agrees_with_undecoratesymbolname() {
         if !host_can_run_the_oracle() {
@@ -1133,65 +1179,47 @@ mod compare {
             EVAL_SAMPLE_FNV1A,
             "demangle_oracle/sample.names is not the pinned sample: regenerate it with `cargo xtask demangle-eval --write-sample` and update EVAL_SAMPLE_FNV1A in the same reviewed commit"
         );
-        let known: BTreeMap<&str, (&str, &str)> = EVAL_KNOWN
-            .lines()
-            .filter(|l| !l.starts_with('#') && !l.is_empty())
-            .map(|l| {
-                let mut parts = l.splitn(3, '\t');
-                let verdict = parts.next().unwrap_or_default();
-                let cause = parts.next().unwrap_or_default();
-                let name = parts.next().unwrap_or_default();
-                (name, (verdict, cause))
-            })
-            .collect();
+        let sample: BTreeSet<&str> = EVAL_SAMPLE.lines().filter(|l| !l.is_empty()).collect();
+        let (known, mut problems) = parse_known(EVAL_KNOWN, &sample);
         let start = std::time::Instant::now();
         let mut compared = 0usize;
-        let mut same = 0usize;
+        let mut exact = 0usize;
         let mut matched = 0usize;
-        let mut unnamed = Vec::new();
         let mut stale = Vec::new();
         {
             let _guard = DBGHELP.lock().unwrap_or_else(|p| p.into_inner());
-            for name in EVAL_SAMPLE.lines().filter(|l| !l.is_empty()) {
+            for &name in &sample {
                 compared += 1;
                 let host = host_eval_answer(name);
                 let ours = rdex::demangle::msvc(name).map_err(|e| match e {
                     rdex::demangle::DemangleError::Rejected { reason, .. } => reason,
                     other => other.to_string(),
                 });
-                let verdict = spelling::verdict(name, host.as_deref(), &ours);
-                if matches!(
-                    verdict,
-                    spelling::Verdict::Exact
-                        | spelling::Verdict::ExactModPtr64
-                        | spelling::Verdict::SpellingOnly
-                ) {
-                    same += 1;
+                if spelling::is_exact(host.as_deref(), &ours) {
+                    exact += 1;
                     if known.contains_key(name) {
                         stale.push(name.to_string());
                     }
                     continue;
                 }
-                let cause = match (&host, &ours) {
-                    (Some(h), Ok(o)) => spelling::wrong_meaning_cause(name, h, o).to_string(),
-                    (Some(_), Err(e)) => format!("rdex refuses: {e}"),
-                    (None, Ok(_)) => "dbghelp refuses".to_string(),
-                    (None, Err(_)) => "both refuse".to_string(),
-                };
+                let kind = spelling::residual_kind(host.as_deref(), &ours);
+                let digest = spelling::rendering_digest(&ours);
                 match known.get(name) {
-                    Some(&(v, c)) if v == verdict.name() && c == cause => matched += 1,
-                    entry => unnamed.push(format!(
-                        "  `{name}`: {} / {cause} (known.tsv: {entry:?})\n    crate: {ours:?}\n    host:  {host:?}",
-                        verdict.name()
+                    Some(entry) if entry.kind == kind && entry.digest == digest => matched += 1,
+                    entry => problems.push(format!(
+                        "  `{name}`: {kind}, digest {digest} (known.tsv: {entry:?})\n    rdex:  {ours:?}\n    host:  {:?}\n    label it: {}",
+                        host.as_deref().map(spelling::exact_reference),
+                        spelling::residual_label(name, host.as_deref(), &ours)
                     )),
                 }
             }
         }
         let took = start.elapsed();
         eprintln!(
-            "MSVC eval sample: {compared} names in {:.1} s, {same} same meaning, {matched} named disagreements, {} unnamed, {} stale; {}",
+            "MSVC eval sample: {compared} names in {:.1} s, {exact} exact ({:.3}%), {matched} named, {} problems, {} stale; {}",
             took.as_secs_f64(),
-            unnamed.len(),
+            100.0 * exact as f64 / compared.max(1) as f64,
+            problems.len(),
             stale.len(),
             reference_line()
         );
@@ -1201,15 +1229,52 @@ mod compare {
         );
         assert!(
             stale.is_empty(),
-            "{} known.tsv entries now mean the same as dbghelp; remove them (and their row in docs/VECTRE-REQUESTS-STATUS.md):\n{}",
+            "{} known.tsv entries are now dbghelp's text exactly; remove them (and their row in docs/VECTRE-REQUESTS-STATUS.md):\n{}",
             stale.len(),
             stale.join("\n")
         );
         assert!(
-            unnamed.is_empty(),
-            "{} sample names disagree with dbghelp without a matching known.tsv entry. Each is a finding: name it in demangle_oracle/known.tsv (verdict, cause) or fix it.\n{}",
-            unnamed.len(),
-            unnamed.join("\n")
+            problems.is_empty(),
+            "{} problems: a sample name that is not dbghelp's text without a matching known.tsv entry (kind and rendering digest), or a malformed, duplicate or orphan entry. Each is a finding: fix it, or name it in demangle_oracle/known.tsv with who is right, in a reviewed diff.\n{}",
+            problems.len(),
+            problems.join("\n")
+        );
+    }
+
+    /// Reviews M1, M2 and M3 as unit tests of `known.tsv`'s reader and the
+    /// digest, so a lax reader is red without a host.
+    #[test]
+    fn a_known_entry_is_read_strictly() {
+        let sample: BTreeSet<&str> = ["?a@@3HA", "?b@@3HA"].into_iter().collect();
+        let good = "# header\ndiffers\trdex right: x\t0123456789abcdef\t?a@@3HA\n";
+        let (known, problems) = parse_known(good, &sample);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(known.len(), 1);
+        let twice = format!("{good}differs\trdex right: x\t0123456789abcdef\t?a@@3HA\n");
+        assert!(
+            parse_known(&twice, &sample)
+                .1
+                .iter()
+                .any(|p| p.contains("named twice"))
+        );
+        let orphan = "differs\trdex right: x\t0123456789abcdef\t?c@@3HA\n";
+        assert!(
+            parse_known(orphan, &sample)
+                .1
+                .iter()
+                .any(|p| p.contains("not in sample.names"))
+        );
+        let unlabelled = "differs\tcv on a pointer\t0123456789abcdef\t?b@@3HA\n";
+        assert!(
+            parse_known(unlabelled, &sample)
+                .1
+                .iter()
+                .any(|p| p.contains("who is right"))
+        );
+        assert_ne!(
+            spelling::rendering_digest(&Ok("int * x".into())),
+            spelling::rendering_digest(&Ok("int *x".into())),
+            "a one-blank change of a rendering changes its digest"
         );
     }
 

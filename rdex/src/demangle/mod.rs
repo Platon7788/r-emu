@@ -263,12 +263,13 @@ impl Capped {
 /// Demangle an MSVC name — a `?…` symbol or a `.?AV…@@`/`.?AU…@@`/`.?AW4…@@`
 /// type-descriptor string — through `rdex-undname` (`vendor/undname`, rdex's
 /// fork of undname 2.1.2, a port of LLVM's MicrosoftDemangle), in its default
-/// rendering: `UnDecorateSymbolName`'s `UNDNAME_COMPLETE` meaning, in LLVM's
-/// spelling (`, ` between arguments, `>>`, `*x`, `dtor`, a string literal's
-/// contents), and **without the ` __ptr64`** dbghelp writes after every
-/// 64-bit pointer and reference, which LLVM's demangler never writes.
-/// `tests/demangle_host_oracle.rs` holds it to the host modulo those
-/// spellings, and names every remaining disagreement.
+/// style, `undname::OutputStyle::Dbghelp`: `UnDecorateSymbolName`'s
+/// `UNDNAME_COMPLETE` text (`,` between arguments, `> >`, `int * x`,
+/// `` `scalar deleting destructor' ``, `` `string' ``), **without the
+/// ` __ptr64`** dbghelp writes after every 64-bit pointer and reference.
+/// `tests/demangle_host_oracle.rs` holds it to the host exactly, token for
+/// token once that ` __ptr64` is dropped, and names every remaining
+/// disagreement with who is right (task DEMANGLE-UNDNAME, phase C).
 ///
 /// A type-descriptor string is read as what it is, an RTTI type descriptor
 /// name, with `Flags::NO_DECORATIVE_RTTI_TYPE_DESCRIPTOR` (LLVM c0ddc3c5ce0e):
@@ -544,8 +545,8 @@ mod tests {
         // Non-class descriptors (wave 6 task 6): thrown and caught types.
         assert_eq!(msvc(".H").unwrap(), "int");
         assert_eq!(msvc(".PEAVFoo@ns@@").unwrap(), "class ns::Foo *");
-        // A zero bound prints as `[]` in LLVM's spelling (dbghelp: `[0]`).
-        assert_eq!(msvc(".$$BY0A@H").unwrap(), "int[]");
+        // A zero bound prints as dbghelp prints it (LLVM's spelling: `[]`).
+        assert_eq!(msvc(".$$BY0A@H").unwrap(), "int [0]");
         assert_eq!(
             msvc("??_R0?AVFoo@ns@@@8").unwrap(),
             "class ns::Foo `RTTI Type Descriptor'"

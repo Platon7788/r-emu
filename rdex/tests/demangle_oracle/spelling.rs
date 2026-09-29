@@ -94,14 +94,18 @@ fn level_key(s: &str, level: usize) -> (String, Vec<&'static str>) {
     }
     let mut convs = Vec::new();
     if level >= 2 {
+        // Review M4: the conventions in the order they appear, not as a
+        // multiset, so two renderings that give the same conventions to
+        // different functions do not agree here.
+        let mut found: Vec<(usize, &'static str)> = Vec::new();
         for c in CALLING_CONVENTIONS {
-            let n = t.matches(c).count();
-            for _ in 0..n {
-                convs.push(*c);
-            }
+            found.extend(t.match_indices(c).map(|(at, _)| (at, *c)));
+        }
+        found.sort_unstable();
+        convs.extend(found.iter().map(|&(_, c)| c));
+        for c in CALLING_CONVENTIONS {
             t = t.replace(c, " ");
         }
-        convs.sort_unstable();
     }
     if level >= 3 {
         t = t
@@ -179,25 +183,37 @@ pub fn spelling_level(name: &str, host: &str, ours: &str) -> Option<usize> {
             // A conversion operator: LLVM writes its return type, dbghelp does
             // not. Remove the operator's type from before `::operator` on the
             // side that has it, and compare.
-            for (with, without) in [(&o.0, &h.0), (&h.0, &o.0)] {
-                if let Some(at) = with.rfind("::operator") {
-                    let after = &with[at + "::operator".len()..];
-                    let ty_end = after.rfind('(').unwrap_or(after.len());
-                    let ty = &after[..ty_end];
-                    if !ty.is_empty()
-                        && let Some(pos) = with[..at].find(ty)
-                    {
-                        let mut stripped = with.clone();
-                        stripped.replace_range(pos..pos + ty.len(), "");
-                        if stripped == *without {
-                            return Some(level);
-                        }
-                    }
+            for (with, without) in [(ours, host), (host, ours)] {
+                if let Some(stripped) = without_conversion_return_type(with)
+                    && level_key(&stripped, level) == level_key(without, level)
+                {
+                    return Some(level);
                 }
             }
         }
     }
     None
+}
+
+/// `with` less a conversion operator's return type, where LLVM writes it:
+/// the operator's own type, a blank and a calling convention, before the
+/// name (`public: int __cdecl S::operator int(void)`). Review M4: anchored
+/// to that position; the type's first occurrence anywhere before
+/// `::operator` (inside a template argument, say) is not removed.
+fn without_conversion_return_type(with: &str) -> Option<String> {
+    let at = with.rfind("::operator ")?;
+    let after = &with[at + "::operator ".len()..];
+    let ty = &after[..after.rfind('(')?];
+    if ty.is_empty() {
+        return None;
+    }
+    CALLING_CONVENTIONS.iter().find_map(|cc| {
+        let pattern = format!("{ty} {cc} ");
+        let pos = with[..at].find(&pattern)?;
+        let mut stripped = with.to_string();
+        stripped.replace_range(pos..pos + ty.len() + 1, "");
+        Some(stripped)
+    })
 }
 
 /// Why a wrong-meaning pair differs: an ordered list of recognisers over the
@@ -529,4 +545,164 @@ pub fn diff_signature(host: &str, ours: &str, width: usize) -> (String, String) 
         }
     };
     (cut(&a[p..a.len() - s]), cut(&b[p..b.len() - s]))
+}
+
+// ---------------------------------------------------------------------------
+// Phase C: exact agreement in the default style (`OutputStyle::Dbghelp`)
+// ---------------------------------------------------------------------------
+
+/// dbghelp's text in the shape the default style promises to match: its
+/// ` __ptr64` tokens dropped, nothing else touched.
+pub fn exact_reference(host: &str) -> String {
+    host.replace(" __ptr64", "")
+}
+
+/// Whether rdex's answer is dbghelp's text exactly (modulo ` __ptr64`).
+pub fn is_exact(host: Option<&str>, ours: &Result<String, String>) -> bool {
+    matches!((host, ours), (Some(h), Ok(o)) if exact_reference(h) == *o)
+}
+
+/// The kind of a row that is not exact.
+pub fn residual_kind(host: Option<&str>, ours: &Result<String, String>) -> &'static str {
+    match (host, ours) {
+        (Some(_), Ok(_)) => "differs",
+        (Some(_), Err(_)) => "rdex-refuses",
+        (None, Ok(_)) => "dbghelp-refuses",
+        (None, Err(_)) => "both-refuse",
+    }
+}
+
+/// FNV-1a 64 of rdex's answer, as `known.tsv` pins it: the rendering, or
+/// `error: ` and the refusal's reason. Any change to what rdex says about a
+/// named name changes this (review M1).
+pub fn rendering_digest(ours: &Result<String, String>) -> String {
+    let text = match ours {
+        Ok(s) => s.clone(),
+        Err(e) => format!("error: {e}"),
+    };
+    let h = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
+    format!("{h:016x}")
+}
+
+/// Every label of a residual row starts with one of these: which side is
+/// right, or that the pair has no verdict (review M3).
+pub const LABEL_VERDICTS: &[&str] = &["rdex right: ", "dbghelp right: ", "no verdict: "];
+
+/// Whether `name` is a variable: after a name, a storage-class digit `0`-`4`
+/// followed by the variable's type (`@@3PEBGEB`, `@4QAY0L@`, `@3AEBU`), not
+/// a back-reference digit (`@2@`).
+fn is_variable(name: &str) -> bool {
+    let b = name.as_bytes();
+    b.windows(3).any(|w| {
+        w[0] == b'@'
+            && (b'0'..=b'4').contains(&w[1])
+            && (w[2].is_ascii_uppercase() || w[2] == b'?' || w[2] == b'$')
+    })
+}
+
+/// LLVM's own list of invalid manglings, the inputs of
+/// `vendor/undname/tests/llvm/invalid-manglings.test`.
+const LLVM_INVALID: &str =
+    include_str!("../../../vendor/undname/tests/llvm/invalid-manglings.test");
+
+fn llvm_holds_invalid(name: &str) -> bool {
+    LLVM_INVALID
+        .lines()
+        .any(|l| !l.is_empty() && !l.starts_with(';') && l == name)
+}
+
+/// The named, who-is-right label of a row that is not exact (review M3).
+pub fn residual_label(name: &str, host: Option<&str>, ours: &Result<String, String>) -> String {
+    let host = host.map(exact_reference);
+    match (host.as_deref(), ours) {
+        (None, Err(_)) => "no verdict: both refuse".into(),
+        (None, Ok(_)) => {
+            "no verdict: dbghelp refuses; rdex's rendering is pinned by its digest".into()
+        }
+        (Some(h), Err(e)) => {
+            if llvm_holds_invalid(name) {
+                format!(
+                    "rdex right: LLVM's invalid-manglings.test holds it invalid; rdex refuses: {e}"
+                )
+            } else if h.contains("??") {
+                format!("rdex right: dbghelp guesses (its text has `??` holes); rdex refuses: {e}")
+            } else {
+                format!("dbghelp right: dbghelp renders it; rdex refuses: {e}")
+            }
+        }
+        (Some(h), Ok(o)) => differs_label(name, h, o),
+    }
+}
+
+fn differs_label(name: &str, h: &str, o: &str) -> String {
+    let blanks = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+    if blanks(h) == blanks(o) {
+        return "no verdict: blank placement only, where dbghelp's spacing follows a rule the style does not model".into();
+    }
+    let cv = ["const", "volatile", "__restrict", "__unaligned"];
+    let strip = |s: &str| {
+        let mut t = blanks(s);
+        for w in cv {
+            t = t.replace(w, "");
+        }
+        t
+    };
+    if strip(h) == strip(o) {
+        let count = |s: &str| cv.iter().map(|w| s.matches(w).count()).sum::<usize>();
+        if is_variable(name) {
+            return "dbghelp right: a variable's top-level cv is its storage class, as MSVC mangles it; rdex (LLVM) takes the pointer letter's (Q/R/S) instead".into();
+        }
+        if count(o) > count(h) {
+            return "rdex right: a pointer's cv is its letter (Q/R/S) as mangled, on a return value, an array element or a template argument; dbghelp drops it".into();
+        }
+        return "dbghelp right: a cv-qualifier the mangling carries, which rdex drops".into();
+    }
+    if h.contains("'[::") {
+        return "rdex right: dbghelp misreads an encoded local-scope number (`?IJ@`) as a name"
+            .into();
+    }
+    if h.contains("<,") || h.contains(",>") || h.contains("<>") {
+        return "rdex right: an empty pack (`$$V`, `$$Z`) has no argument; dbghelp prints an empty one".into();
+    }
+    if h.contains("__preserve_none") && o.contains("__pascal") {
+        return "rdex right: code `C` is `__pascal` in LLVM and clang's mangler; dbghelp 10.0.28000 reads it as `__preserve_none`".into();
+    }
+    if name.starts_with('.') && h.contains("()") {
+        return "rdex right: the reference is built through a variable (`?rdex_rtti_type@@3...A`), whose name dbghelp puts in parentheses".into();
+    }
+    format!("UNLABELLED ({})", wrong_meaning_cause(name, h, o))
+}
+
+#[cfg(test)]
+mod judge_tests {
+    use super::*;
+
+    /// Review M4: the same conventions on different functions are not a
+    /// spelling difference.
+    #[test]
+    fn calling_conventions_are_compared_in_order() {
+        let host = "void __cdecl f(void (__stdcall*)(int))";
+        let ours = "void __stdcall f(void (__cdecl*)(int))";
+        assert_eq!(spelling_level("?f@@YAXP6GXH@Z@Z", host, ours), None);
+        let moved = "void __cdecl f(void (__stdcall *)(int))";
+        assert_eq!(spelling_level("?f@@YAXP6GXH@Z@Z", host, moved), Some(0));
+    }
+
+    /// Review M4: a conversion operator's return type is removed only where
+    /// LLVM writes it, before the calling convention, not wherever the type
+    /// first occurs (here, inside a template argument).
+    #[test]
+    fn the_conversion_operator_strip_is_anchored() {
+        let name = "??B?$S@H@@QEAAHXZ";
+        let host = "public: __cdecl S<int>::operator int(void)";
+        assert!(
+            spelling_level(name, host, "public: int __cdecl S<int>::operator int(void)").is_some()
+        );
+        assert_eq!(
+            spelling_level(name, host, "public: __cdecl S<>::operator int(void)"),
+            None
+        );
+    }
 }
