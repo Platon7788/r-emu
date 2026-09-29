@@ -116,11 +116,11 @@ entry in the oracle's `KNOWN_DISAGREEMENTS` or a post-fix in
 
 **The four `msvc-demangler` rows are closed** (wave 6 task DEMANGLE-UNDNAME,
 2026-09-28): the crate is gone, and `rdex-undname` agrees with the host on
-meaning on all four. The `_Binder` back-reference resolves against the
-function type's own parameters (the 8 named disagreements are deleted from
-`KNOWN_DISAGREEMENTS`, and the oracle still passes); ` __ptr64` and the
-blanks are compared by DEMANGLE-EVAL's spelling rules
-(`rdex/tests/demangle_oracle/spelling.rs`) rather than by stripping; a
+meaning on all four, and since phase C (2026-09-29) on the text itself. The
+`_Binder` back-reference resolves against the function type's own
+parameters (the 8 named disagreements are deleted from
+`KNOWN_DISAGREEMENTS`, and the oracle still passes); the blanks are
+dbghelp's, compared exactly, and only dbghelp's ` __ptr64` is dropped; a
 `.?A…` string is read by the fork itself under
 `Flags::NO_DECORATIVE_RTTI_TYPE_DESCRIPTOR`, with no post-fix. The rows stay
 as the record of what the old crate did.
@@ -335,13 +335,14 @@ Not a VectRE item: part of H2, guest resource budgets (`task-h2-design.md` §3 a
 | ETW pool (H2-D) | `etw::ETW_REGISTRATIONS_PER_PROCESS = 2047`, counted with `ETW_REGISTRATIONS_HELD_AT_START = 18` the process is taken to hold (a declared divergence: a dump does not record the number); past it `EventRegister` returns 14, sets last error 14, writes 0 to the out-parameter. The numbering is checked (`RegisterRefusal::HandlesExhausted`), no longer `wrapping_add` |
 | O-E, measured 2026-09-24 | Three children: one GUID 18 + 2,029, a new GUID each call 18 + 2,029, 100 pre-registrations then another GUID 118 + 1,929; the host's own count (`EnumerateTraceGuidsEx`) reads 2,047 at every failure. Per process, not per GUID. The out-parameter is zeroed on this failure (the design expected it untouched). The emulator's three lines equal the host's |
 
-## Rendering change: the MSVC demangler (wave 6 task DEMANGLE-UNDNAME, 2026-09-28)
+## Rendering change: the MSVC demangler (wave 6 task DEMANGLE-UNDNAME, phase B 2026-09-28, phase C 2026-09-29)
 
 Not a VectRE item: a replacement VectRE must know about, because it changes answers under the same signatures (`docs/VECTRE-HANDOFF.md` §0, the `rdex::demangle::msvc` row). The evaluation behind it is `docs/demangle-eval-2026-09.md`.
 
 | row | decision |
 |---|---|
 | What changed | `rdex::demangle::msvc` is `rdex-undname` 0.1.0 (`vendor/undname`), a hard fork of undname 2.1.2 synced to LLVM `llvmorg-23.1.2`; `msvc-demangler` is removed from the workspace, denied in `deny.toml` `[bans]`, and refused by the xtask test `msvc_demangler_stays_out`. |
-| What VectRE sees | About 70% of MSVC names change spelling (`, `, `>>`, `*x`, `dtor`); the RTTI class-name strings change; sigdb keys and anything else derived from demangled MSVC text regenerate once; stores keyed on the mangled name do not. Meaning agrees with `UnDecorateSymbolName` on 99.958% of 1,216,027 names (from 79.96%). |
+| What VectRE sees | The text is dbghelp's (`UnDecorateSymbolName(UNDNAME_COMPLETE)`) without its ` __ptr64` tokens: the default style `undname::OutputStyle::Dbghelp` (phase C). 1,215,600 of the 1,216,027 names dbghelp answers are its text exactly (99.965%). Against msvc-demangler's output, 33.0% of MSVC names change (402,885 of 1,221,711), 9.7% of the `.?A` class-name strings (13,184 of 136,327): sigdb keys and anything else derived from demangled MSVC text regenerate once; stores keyed on the mangled name do not. |
+| Where rdex and dbghelp still differ | 283 names differ and 144 rdex refuses, each in `rdex/tests/demangle_oracle/known.tsv` (the gate's sample holds all of them) with who is right: dbghelp takes a variable's top-level cv from its storage class (243, dbghelp right); rdex keeps a pointer letter's cv on a return value, array element or template argument (29, rdex right); calling convention `C`, `?IJ@` scope numbers, empty packs (rdex right); `$$CF` qualifiers and `?Q` interface names rdex refuses (dbghelp right); LLVM's own invalid inputs (rdex right). |
 | Versions | No facade type changed: `FACTS_VERSION` stays 11, `rdex/semver-baseline.rev` does not move. `rdex-undname` joins the `api` step's `API_PACKAGES` after its first publish. |
-| How it is held | The gate's `RDEX_REQUIRE_DEMANGLE_ORACLE` leg compares a digest-pinned 49,992-name stratified sample with dbghelp, every disagreement named in `rdex/tests/demangle_oracle/known.tsv`; `vendor/undname/tests/upstream_equivalence.rs` holds the fork to the pristine release modulo named classes; the full corpus runs off-line with `cargo xtask demangle-eval`. |
+| How it is held | The gate's `RDEX_REQUIRE_DEMANGLE_ORACLE` leg compares a digest-pinned 49,992-name stratified sample with dbghelp's text exactly, every name that is not exact named in `rdex/tests/demangle_oracle/known.tsv` with who is right and the digest of rdex's answer; `vendor/undname/tests/dbghelp_style.rs` pins each rule of the style; `vendor/undname/tests/upstream_equivalence.rs` holds the fork to the pristine release modulo named classes; the full corpus runs off-line with `cargo xtask demangle-eval`. |

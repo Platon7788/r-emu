@@ -582,8 +582,8 @@ The harness is in the repository now: `rdex/examples/demangle_eval.rs`, behind `
 
 | step | command | output |
 |---|---|---|
-| full run | `cargo xtask demangle-eval --corpus D:\wdem\corpus --out <dir>` | the table above, printed and in `<dir>\summary.md`; `wrong-meaning.tsv` and `refusals.tsv` with every row and its cause |
-| the gate's sample | `cargo xtask demangle-eval --corpus D:\wdem\corpus --write-sample rdex\tests\demangle_oracle` | `sample.names` (49,992 names, stratified by source, every wrong-meaning and refused name included) and `known.tsv` (the named entry for each disagreement); prints the FNV-1a digest the gate leg pins |
+| full run | `cargo xtask demangle-eval --corpus D:\wdem\corpus --out <dir>` | the table above (with the phase C exact-text column), printed and in `<dir>\summary.md`; `residual.tsv` with every row that is not exact, its kind and who is right; `wrong-meaning.tsv` and `refusals.tsv` by meaning |
+| the gate's sample | `cargo xtask demangle-eval --corpus D:\wdem\corpus --write-sample rdex\tests\demangle_oracle` | `sample.names` (49,992 names, stratified: every row that differs from dbghelp's text or that rdex refuses, up to 300 per label of the others, the exact rows spread over their constructs) and `known.tsv` (`kind \t label \t digest \t name` for each name that is not exact; the label says who is right); prints the FNV-1a digest the gate leg pins |
 | the gate's leg | `RDEX_REQUIRE_DEMANGLE_ORACLE=1 cargo test -p rdex --test demangle_host_oracle` | `compare::msvc_eval_sample_agrees_with_undecoratesymbolname`, about 8 s: a disagreement the sample does not name, or a named one that no longer happens, is red |
 
 A different dbghelp is chosen with `RDEX_DBGHELP`, as for the oracle. The run exits non-zero without the corpus or without dbghelp.
@@ -602,3 +602,43 @@ A different dbghelp is chosen with `RDEX_DBGHELP`, as for the oracle. The run ex
 `cargo mutants -p rdex-undname` with the crate's tests: 1,226 mutants in 3 h 01 min (one job): 688 caught, 178 missed, 360 unviable. Each survivor was then applied to a copy of the crate and run through the gate's dbghelp sample leg (stage 2): 8 more killed. Tests written for the survivors on reached paths (`tests/mutation_survivors.rs`: every bound admits exactly its limit and refuses one under; the reported usage; parameter back-references; string-literal counts and width guesses; the documented defaults) and the coverage tests killed 64 more.
 
 **760 of 866 viable mutants caught (87.8%).** The 106 left are each argued in `vendor/undname/mutants.recorded`: 55 are `|` → `^` on disjoint bit flags (equivalent), 31 are in code nothing calls, and the other 20 are equivalent or unobservable (a flag never printed, a field never read, a count that cannot cross the line it decides) or a boundary only a step order the tests cannot choose would show.
+
+The coverage and mutation figures above are of the fork at phase B (`fb7923cd`); the phase C output style below was not in them.
+
+## Addendum: phase C, dbghelp's spelling (task DEMANGLE-UNDNAME, 2026-09-29)
+
+The controller's ruling (via the reframing skill): the fork gets an output style, `undname::OutputStyle::{Dbghelp, Llvm}`, a bit of the output flags; `Dbghelp` is the default and is what rdex uses, `Llvm` is phase B's output byte for byte. The parse, the limits and the budgets are the same in both; each difference is a named rule in the output code, pinned by `vendor/undname/tests/dbghelp_style.rs` with dbghelp's text. The fork README's "Output style" table lists the rules.
+
+**Exact agreement with dbghelp.** "Exact" is `UnDecorateSymbolNameW(UNDNAME_COMPLETE)`'s text with its ` __ptr64` tokens dropped (dbghelp 10.0.28000.2526 has no flag that drops them), byte for byte.
+
+| rdex's MSVC rendering | full corpus: exact / dbghelp answers | the gate's sample |
+|---|---|---|
+| phase B (`OutputStyle::Llvm`) | 354,396 / 1,216,027 (29.14%) | — (judged by the spelling rules) |
+| phase C (`OutputStyle::Dbghelp`) | **1,215,600 / 1,216,027 (99.965%)** | **48,965 / 49,992 (97.95%; the sample holds every residual name on purpose)** |
+
+The falsifier (below 95% without per-name special-casing) did not fire. The steps on the way, over the corpus: separators and `> >` 61.8%; pointer blanks, value and pointer cv, `this` qualifiers, thunks, RTTI, string literals 98.1%; function pointers, arrays, extern "C", conversion operators, the guard's quote 99.25%; stacked operators on a function pointer, dynamic initializers 99.95%; calling-convention blanks, `operator ""`, `__restrict` order, function-pointer returns, Swift names, hidden guards, descriptors after the whole type 99.965%.
+
+What is left, 427 names, each in the gate's `known.tsv` with who is right (`residual.tsv` of a full run):
+
+| kind | who is right | names |
+|---|---|---|
+| differs | dbghelp: a variable's top-level cv is its storage class, as MSVC mangles it; rdex (LLVM) takes the pointer letter's | 243 |
+| differs | rdex: a pointer's cv is its letter (Q/R/S) on a return value, array element or template argument; dbghelp drops it | 29 |
+| differs | no verdict: blank placement dbghelp gives `(__stdcall** __thiscall` and nothing else | 5 |
+| differs | rdex: `?IJ@` local-scope numbers (4), an empty pack (1), calling convention `C` (1) | 6 |
+| rdex refuses | dbghelp: `$$CF` qualifiers, `?Q` COM interface names and the like | 87 |
+| rdex refuses | rdex: LLVM's own invalid-manglings.test inputs | 57 |
+
+**How much changes for a consumer**, against the msvc-demangler era's rendering (main `66b6f2f`'s vendored crate through the rdex wrapper of that time, mirrored from DEMANGLE-EVAL's harness; `D:\wund\churn`):
+
+| population | Dbghelp style (phase C) | Llvm style (phase B) |
+|---|---|---|
+| all names | 402,885 of 1,221,711 (32.98%) | 832,713 (68.16%) |
+| `?` symbols | 389,701 of 1,085,384 (35.90%) | 769,511 (70.90%) |
+| `.?A` descriptors (the RTTI class-name strings) | 13,184 of 136,327 (9.67%) | 63,202 (46.36%) |
+
+The Dbghelp-style changes are mostly the names msvc-demangler rendered wrong or refused (20% of the corpus, above) and its `uint64_t` and `destructor` spellings of a few constructs; a class name changes where msvc-demangler was wrong or wrote a different blank.
+
+**The cost of the style**, one release build, the corpus's 1,221,711 names, the fork before phase C (`base`), and after it in each style, interleaved in rotating order, 15 rounds (`D:\wund\style\speed-phaseC.txt`): median per-round ratio to `base`, **Dbghelp +2.4%, Llvm +0.4%** (medians 3.022 s base, 3.126 s Dbghelp, 3.040 s Llvm). The host was not idle; single rounds moved by up to 40%. The existing criterion bench (`vendor/undname/benches/comparison.rs`, now with an Llvm-style group) is not interleaved and on this host put the two styles within its own noise (`D:\wund\style\bench-phaseC.txt`).
+
+`OutputStyle::Llvm` against phase B's output, over the whole corpus: 1,221,711 of 1,221,711 identical (`D:\wund\style`, `llvmdiff`).
