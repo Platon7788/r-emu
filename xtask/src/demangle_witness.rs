@@ -54,19 +54,27 @@ fn declarations(text: &str) -> Result<Vec<Declaration>, String> {
             .next()
             .filter(|n| !n.is_empty())
             .ok_or_else(|| format!("declarations.cpp:{}: no declared name", i + 1))?;
-        out.push(Declaration {
-            name: name.to_string(),
-            source: source.to_string(),
-            meaning: meaning.trim().to_string(),
-        });
+        // Task DEMANGLE-SIG: one definition can emit two symbols of one
+        // name, a virtual function and its adjustor thunk; a second meaning
+        // after ` // ` is the thunk's (it begins `[thunk]:`).
+        for meaning in meaning.split(" // ") {
+            out.push(Declaration {
+                name: name.to_string(),
+                source: source.to_string(),
+                meaning: meaning.trim().to_string(),
+            });
+        }
     }
     Ok(out)
 }
 
-/// The external symbols of `dumpbin /symbols` output that are MSVC names.
+/// The external symbols defined in `dumpbin /symbols` output that are MSVC
+/// names.
 fn mangled_symbols(dump: &str) -> Vec<String> {
     dump.lines()
-        .filter(|l| l.contains("External"))
+        // Defined here: a referenced one (`UNDEF`) may share a defined one's
+        // leading name (`B29::h29` beside `D29::h29`).
+        .filter(|l| l.contains("External") && !l.contains("UNDEF"))
         .filter_map(|l| l.split('|').nth(1))
         .filter_map(|rest| rest.split_whitespace().next())
         .filter(|s| s.starts_with('?'))
@@ -79,6 +87,16 @@ fn mangled_name_of(mangled: &str) -> Option<&str> {
     mangled.strip_prefix('?')?.split('@').next()
 }
 
+/// Whether a function's mangling is a thunk's: its function class, after
+/// the name's `@@`, is an adjustor's (`G`, `H`, `O`, `P`, `W`, `X`) or a
+/// vtordisp's (`$`).
+fn is_thunk(mangled: &str) -> bool {
+    mangled
+        .split_once("@@")
+        .and_then(|(_, rest)| rest.bytes().next())
+        .is_some_and(|c| b"GHOPWX$".contains(&c))
+}
+
 /// `cl.tsv`'s text: the witness, one declaration per line, in the order of
 /// `declarations.cpp`; an error names a declaration the object file lacks.
 fn witness(decls: &[Declaration], symbols: &[String], compiler: &str) -> Result<String, String> {
@@ -86,9 +104,10 @@ fn witness(decls: &[Declaration], symbols: &[String], compiler: &str) -> Result<
         "# mangled\tmeaning\tdeclaration: written by `cargo xtask demangle-witness` from declarations.cpp, compiled by {compiler}\n"
     );
     for d in decls {
+        let thunk = d.meaning.starts_with("[thunk]:");
         let mangled = symbols
             .iter()
-            .find(|s| mangled_name_of(s) == Some(d.name.as_str()))
+            .find(|s| mangled_name_of(s) == Some(d.name.as_str()) && is_thunk(s) == thunk)
             .ok_or_else(|| format!("the object file has no symbol for `{}`", d.source))?;
         out.push_str(&format!("{mangled}\t{}\t{}\n", d.meaning, d.source));
     }
@@ -220,6 +239,25 @@ mod tests {
         );
         let missing = declarations("extern int* p9 = 0; // int * p9\n").unwrap();
         assert!(witness(&missing, &symbols, "x").is_err());
+    }
+
+    /// Task DEMANGLE-SIG: a virtual function and its adjustor thunk, one
+    /// definition, two meanings, matched each to its own symbol.
+    #[test]
+    fn a_second_meaning_is_the_thunks() {
+        let decls = declarations(
+            "void D::h() {} // public: virtual void __cdecl D::h(void) // [thunk]:public: virtual void __cdecl D::h`adjustor{8}' (void)\n",
+        )
+        .unwrap();
+        assert_eq!(decls.len(), 2);
+        assert!(decls.iter().all(|d| d.name == "h"));
+        let symbols = vec!["?h@D@@W7EAAXXZ".to_string(), "?h@D@@UEAAXXZ".to_string()];
+        let out = witness(&decls, &symbols, "x").unwrap();
+        let lines: Vec<&str> = out.lines().skip(1).collect();
+        assert!(lines[0].starts_with("?h@D@@UEAAXXZ\tpublic:"), "{out}");
+        assert!(lines[1].starts_with("?h@D@@W7EAAXXZ\t[thunk]:"), "{out}");
+        assert!(is_thunk("?f@D@@$4PPPPPPPM@A@EAAXXZ"));
+        assert!(!is_thunk("?p1@@3PEBHEB") && !is_thunk("?f@@YAXXZ"));
     }
 
     #[test]

@@ -7,7 +7,7 @@
 //! read the manglings back with dumpbin into `witness/cl.tsv`. No compiler
 //! is needed here.
 //!
-//! dbghelp 10.0.28000 disagrees with the compiler on 15 of these 21: it reads
+//! dbghelp 10.0.28000 disagrees with the compiler on 15 of the first 21: it reads
 //! a pointer variable's trailing pointee qualifier (`?p1@@3PEBHEB`, `EB`) as
 //! the variable's own (`int const * const p1` for `const int* p1`) and drops
 //! the pointer's own (`?p2@@3QEAHEA`, `int * p2` for `int* const p2`), and it

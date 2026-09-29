@@ -20,3 +20,13 @@
 ?f19@@YAREAHXZ	int * volatile __cdecl f19(void)	extern int* volatile f19() { return 0; }
 ?f20@@YAQEAHXZ	int * const __cdecl f20(void)	extern int* const f20() { return 0; }
 ?v21@?$T21@$$BY04QEAH@@2HA	public: static int T21<int * const [5]>::v21	template <> int T21<int* const[5]>::v21 = 0;
+?m23@S23@@QEBAHHPEAD@Z	public: int __cdecl S23::m23(int,char *)const	int S23::m23(int, char*) const { return 0; }
+?s23@S23@@SAXXZ	public: static void __cdecl S23::s23(void)	void S23::s23() {}
+?v23@S23@@UEAAJFZZ	public: virtual long __cdecl S23::v23(short,...)	long S23::v23(short, ...) { return 0; }
+?f24@@YAXZZ	void __cdecl f24(...)	extern void f24(...) {}
+?f25@@YAP6AHH@ZP6AHH@Z@Z	int (__cdecl*__cdecl f25(int (__cdecl*)(int)))(int)	extern fp25 f25(fp25 p) { return p; }
+?f26@@YAXPEQS23@@HP81@EBAHHPEAD@Z@Z	void __cdecl f26(int S23::*,int (__cdecl S23::*)(int,char *)const)	extern void f26(int S23::*, int (S23::*)(int, char*) const) {}
+?f27@@YAXH@Z	void __cdecl f27(int)	extern void __stdcall f27(int) {}
+?f28@@YQXN@Z	void __vectorcall f28(double)	extern void __vectorcall f28(double) {}
+?h29@D29@@UEAAXXZ	public: virtual void __cdecl D29::h29(void)	void D29::h29() {}
+?h29@D29@@W7EAAXXZ	[thunk]:public: virtual void __cdecl D29::h29`adjustor{8}' (void)	void D29::h29() {}

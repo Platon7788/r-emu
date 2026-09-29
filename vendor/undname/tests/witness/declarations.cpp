@@ -28,3 +28,25 @@ extern int* volatile f19() { return 0; } // int * volatile __cdecl f19(void)
 extern int* const f20() { return 0; } // int * const __cdecl f20(void)
 template <class T> struct T21 { static int v21; };
 template <> int T21<int* const[5]>::v21 = 0; // public: static int T21<int * const [5]>::v21
+// Task DEMANGLE-SIG: function signatures. Each is also held, by structure,
+// in rdex's tests/demangle_structure.rs (calling convention, parameters,
+// class, member kind, thunk): the compiler says what the mangling means.
+struct S23 {
+  int m23(int, char*) const;
+  static void s23();
+  virtual long v23(short, ...);
+};
+int S23::m23(int, char*) const { return 0; } // public: int __cdecl S23::m23(int,char *)const
+void S23::s23() {} // public: static void __cdecl S23::s23(void)
+long S23::v23(short, ...) { return 0; } // public: virtual long __cdecl S23::v23(short,...)
+extern void f24(...) {} // void __cdecl f24(...)
+typedef int (*fp25)(int);
+extern fp25 f25(fp25 p) { return p; } // int (__cdecl*__cdecl f25(int (__cdecl*)(int)))(int)
+extern void f26(int S23::*, int (S23::*)(int, char*) const) {} // void __cdecl f26(int S23::*,int (__cdecl S23::*)(int,char *)const)
+extern void __stdcall f27(int) {} // void __cdecl f27(int)
+extern void __vectorcall f28(double) {} // void __vectorcall f28(double)
+struct B29 { virtual void h29(); };
+struct C29 { virtual void h29(); };
+struct D29 : B29, C29 { void h29() override; };
+void D29::h29() {} // public: virtual void __cdecl D29::h29(void) // [thunk]:public: virtual void __cdecl D29::h29`adjustor{8}' (void)
+D29* make29() { return new D29; }
