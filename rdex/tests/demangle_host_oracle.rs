@@ -1835,4 +1835,398 @@ mod compare {
             "only {others} other _Z exports, below the floor of {ITANIUM_OTHER_FLOOR}"
         );
     }
+
+    // ── Task DEMANGLE-SIG: the structure against dbghelp ────────────────────
+
+    /// `UNDNAME_NAME_ONLY`: the qualified name alone.
+    const UNDNAME_NAME_ONLY: u32 = 0x1000;
+
+    /// `UnDecorateSymbolNameW(name, flags)`, `None` when it refuses.
+    fn host_undecorate_with(name: &str, flags: u32) -> Option<String> {
+        let input = wide(name);
+        let mut out = vec![0u16; 1 << 17];
+        let lib = dbghelp::get().unwrap_or_else(|why| panic!("{why}"));
+        // SAFETY: both buffers are valid for the lengths given; the function
+        // writes at most `out_len` UTF-16 units into `out`.
+        let written = unsafe {
+            (lib.UnDecorateSymbolNameW)(input.as_ptr(), out.as_mut_ptr(), out.len() as u32, flags)
+        };
+        if written == 0 {
+            return None;
+        }
+        let s = String::from_utf16_lossy(&out[..written as usize]);
+        (s != name).then_some(s)
+    }
+
+    /// What dbghelp's text says of a function, read without rdex: the
+    /// calling convention before the name, the parameter count of the list
+    /// after it, and the scope of the name (`UNDNAME_NAME_ONLY`'s answer
+    /// without its last `::` component) when the text says it is a member.
+    #[derive(Debug, PartialEq, Eq)]
+    struct HostSignature {
+        convention: String,
+        parameters: usize,
+        class: Option<String>,
+    }
+
+    const CONVENTIONS: &[&str] = &[
+        "__cdecl",
+        "__stdcall",
+        "__thiscall",
+        "__fastcall",
+        "__vectorcall",
+        "__clrcall",
+        "__pascal",
+        "__eabi",
+        "__swift_1",
+        "__swift_3",
+        // dbghelp's reading of convention `C` (rdex: `__pascal`; known.tsv).
+        "__preserve_none",
+    ];
+
+    /// Whether the end of `prefix` is outside every `<>` and every
+    /// `` ` `` … `'` quote: a calling convention there is a symbol's or a
+    /// function pointer's, not one inside a template argument or a local
+    /// scope's name.
+    fn top_level(prefix: &str) -> bool {
+        let (mut angle, mut quote) = (0i32, 0i32);
+        for b in prefix.bytes() {
+            match b {
+                b'<' => angle += 1,
+                b'>' => angle -= 1,
+                b'`' => quote += 1,
+                b'\'' if quote > 0 => quote -= 1,
+                _ => {}
+            }
+        }
+        angle == 0 && quote == 0
+    }
+
+    /// The top-level `::` pieces of a name (outside `<>`, `()` and the
+    /// `` ` `` … `'` quotes dbghelp writes).
+    fn split_scope(name: &str) -> Vec<&str> {
+        let (mut angle, mut paren, mut quote) = (0i32, 0i32, 0i32);
+        let (mut pieces, mut start) = (Vec::new(), 0);
+        let bytes = name.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            // An operator's symbols and a conversion's type are the rest
+            // of the last piece (`operator-><T>`, `operator struct A::B`).
+            if i == start && name[i..].starts_with("operator") {
+                break;
+            }
+            match bytes[i] {
+                b'<' => angle += 1,
+                b'>' => angle -= 1,
+                b'(' => paren += 1,
+                b')' => paren -= 1,
+                b'`' => quote += 1,
+                b'\'' if quote > 0 => quote -= 1,
+                b':' if angle == 0
+                    && paren == 0
+                    && quote == 0
+                    && bytes.get(i + 1) == Some(&b':') =>
+                {
+                    pieces.push(&name[start..i]);
+                    start = i + 2;
+                    i += 1;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        pieces.push(&name[start..]);
+        pieces
+    }
+
+    /// The parameter count of the list that opens at `text[at]` (`(`):
+    /// top-level commas plus one, `(void)` none, `...` one.
+    fn count_parameters(text: &str, at: usize) -> Option<usize> {
+        let bytes = text.as_bytes();
+        if bytes.get(at) != Some(&b'(') {
+            return None;
+        }
+        let (mut angle, mut paren, mut quote, mut commas) = (0i32, 0i32, 0i32, 0usize);
+        for (i, &b) in bytes.iter().enumerate().skip(at) {
+            match b {
+                b'<' => angle += 1,
+                b'>' => angle -= 1,
+                b'(' => paren += 1,
+                b')' => {
+                    paren -= 1;
+                    if paren == 0 {
+                        let inside = &text[at + 1..i];
+                        return Some(if inside == "void" || inside.is_empty() {
+                            0
+                        } else {
+                            commas + 1
+                        });
+                    }
+                }
+                b'`' => quote += 1,
+                b'\'' if quote > 0 => quote -= 1,
+                b',' if paren == 1 && angle == 0 && quote == 0 => commas += 1,
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// The name that follows a calling convention at `text[at..]`, up to
+    /// its parameter list's `(` (or a thunk's adjustment): the byte where it
+    /// ends. An operator's own symbols (`operator()`, `operator<<`) are part
+    /// of the name, not brackets.
+    fn name_end(text: &str, at: usize) -> Option<usize> {
+        const OPERATORS: &[&str] = &[
+            "->*", "<=>", "<<=", ">>=", "()", "[]", "->", "++", "--", "<<", ">>", "<=", ">=", "==",
+            "!=", "&&", "||", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "+", "-", "*", "/",
+            "%", "^", "&", "|", "~", "!", "=", "<", ">", ",",
+        ];
+        let bytes = text.as_bytes();
+        let (mut angle, mut paren, mut quote) = (0i32, 0i32, 0i32);
+        let mut i = at;
+        while i < bytes.len() {
+            if text[at..i].ends_with("operator")
+                && let Some(op) = OPERATORS.iter().find(|op| text[i..].starts_with(**op))
+            {
+                i += op.len();
+                continue;
+            }
+            match bytes[i] {
+                b'<' => angle += 1,
+                b'>' => angle -= 1,
+                b'`' if angle == 0
+                    && paren == 0
+                    && quote == 0
+                    && i > at
+                    && (text[i..].starts_with("`adjustor{")
+                        || text[i..].starts_with("`vtordisp")) =>
+                {
+                    return Some(i);
+                }
+                b'`' => quote += 1,
+                b'\'' if quote > 0 => quote -= 1,
+                // A name has no blank outside its brackets, but for a
+                // conversion operator's `operator <type>`, `operator new`
+                // and `operator delete`.
+                b' ' if angle == 0
+                    && paren == 0
+                    && quote == 0
+                    && !split_scope(&text[at..i])
+                        .last()
+                        .is_some_and(|p| p.starts_with("operator")) =>
+                {
+                    return None;
+                }
+                b'(' if angle == 0 && quote == 0 && paren == 0 => return (i > at).then_some(i),
+                b'(' => paren += 1,
+                b')' if paren == 0 && quote == 0 => return None,
+                b')' => paren -= 1,
+                _ => {}
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn host_signature(name: &str) -> Option<HostSignature> {
+        let full = spelling::exact_reference(&host_undecorate_eval(name)?);
+        // The symbol's own convention: the first, in the text's order, that
+        // is outside every template argument and quote and is followed by a
+        // blank and a name (a function pointer's is followed by `*` or by a
+        // class and `::*`).
+        let mut conventions: Vec<(usize, &str)> = CONVENTIONS
+            .iter()
+            .flat_map(|cc| full.match_indices(cc))
+            .collect();
+        conventions.sort_unstable();
+        let (convention, name_at, end) = conventions.into_iter().find_map(|(at, cc)| {
+            let after = at + cc.len();
+            if full.as_bytes().get(after) != Some(&b' ') || !top_level(&full[..at]) {
+                return None;
+            }
+            let end = name_end(&full, after + 1)?;
+            Some((cc.to_string(), after + 1, end))
+        })?;
+        let qualified = &full[name_at..end];
+        let rest = &full[end..];
+        let list = if rest.starts_with('`') {
+            end + rest.find("' (")? + 2
+        } else {
+            end
+        };
+        let parameters = count_parameters(&full, list)?;
+        let member = full.starts_with("public: ")
+            || full.starts_with("protected: ")
+            || full.starts_with("private: ")
+            || full.starts_with("[thunk]:public: ")
+            || full.starts_with("[thunk]:protected: ")
+            || full.starts_with("[thunk]:private: ");
+        let pieces = split_scope(qualified);
+        let class = (member && pieces.len() > 1).then(|| pieces[..pieces.len() - 1].join("::"));
+        Some(HostSignature {
+            convention,
+            parameters,
+            class,
+        })
+    }
+
+    fn rdex_signature(name: &str) -> Result<HostSignature, String> {
+        use rdex::demangle::msvc_signature::{CallingConvention as C, MsvcSymbol};
+        let answer = rdex::demangle::msvc_structured(name).map_err(|e| e.to_string())?;
+        let f = match answer.structure {
+            Ok(MsvcSymbol::Function(f)) => f,
+            Ok(_) => return Err("a variable".into()),
+            Err(e) => return Err(e.to_string()),
+        };
+        let convention = match f.signature.calling_convention {
+            C::Cdecl => "__cdecl",
+            C::Stdcall => "__stdcall",
+            C::Thiscall => "__thiscall",
+            C::Fastcall => "__fastcall",
+            C::Vectorcall => "__vectorcall",
+            C::Clrcall => "__clrcall",
+            C::Pascal => "__pascal",
+            C::Eabi => "__eabi",
+            C::Swift => "__swift_1",
+            C::SwiftAsync => "__swift_3",
+            _ => "?",
+        };
+        Ok(HostSignature {
+            convention: convention.to_string(),
+            parameters: f.signature.parameters.len() + usize::from(f.signature.variadic),
+            class: f.this_class().map(|c| c.to_string()),
+        })
+    }
+
+    /// `structure_known.tsv`: `kind \t label \t name` for every function of
+    /// the sample where dbghelp's text, read as above, and rdex's structure
+    /// disagree on the convention, the parameter count or the class, or
+    /// where the text cannot be read; the label says who is right.
+    const STRUCTURE_KNOWN: &str = include_str!("demangle_oracle/structure_known.tsv");
+    /// The functions compared, so a leg that compared nothing is red.
+    const STRUCTURE_FLOOR: usize = 20_000;
+
+    /// Task DEMANGLE-SIG's host leg: the second-choice oracle for every
+    /// function of the sample (the first choice, the PDB's type records, is
+    /// `tests/demangle_structure.rs`'s recorded leg; the sample's names come
+    /// mostly from PDBs that carry no types). dbghelp's own text, read with
+    /// `UNDNAME_NAME_ONLY` for the name, gives the calling convention, the
+    /// parameter count and the class; rdex's structure must agree, or the
+    /// name is in `structure_known.tsv` with who is right.
+    #[test]
+    fn msvc_structure_agrees_with_undecoratesymbolname() {
+        if !host_can_run_the_oracle() {
+            return;
+        }
+        let sample: BTreeSet<&str> = EVAL_SAMPLE.lines().filter(|l| !l.is_empty()).collect();
+        let mut known = BTreeMap::new();
+        let mut problems = Vec::new();
+        for (i, line) in STRUCTURE_KNOWN.lines().enumerate() {
+            if line.starts_with('#') || line.is_empty() {
+                continue;
+            }
+            let fields: Vec<&str> = line.splitn(3, '\t').collect();
+            let [kind, label, name] = fields[..] else {
+                problems.push(format!(
+                    "structure_known.tsv:{}: not `kind \\t label \\t name`",
+                    i + 1
+                ));
+                continue;
+            };
+            if !spelling::LABEL_VERDICTS
+                .iter()
+                .any(|v| label.starts_with(v))
+            {
+                problems.push(format!(
+                    "structure_known.tsv:{}: the label does not say who is right: `{label}`",
+                    i + 1
+                ));
+            }
+            if !sample.contains(name) {
+                problems.push(format!(
+                    "structure_known.tsv:{}: `{name}` is not in sample.names",
+                    i + 1
+                ));
+            }
+            if known.insert(name, (kind, label)).is_some() {
+                problems.push(format!(
+                    "structure_known.tsv:{}: `{name}` is named twice",
+                    i + 1
+                ));
+            }
+        }
+        let (mut compared, mut agree, mut matched) = (0usize, 0usize, 0usize);
+        let mut stale = Vec::new();
+        {
+            let _guard = DBGHELP.lock().unwrap_or_else(|p| p.into_inner());
+            for &name in &sample {
+                if !name.starts_with('?') {
+                    continue;
+                }
+                let Ok(ours) = rdex_signature(name) else {
+                    continue;
+                };
+                compared += 1;
+                let kind = match host_signature(name) {
+                    None => "unread".to_string(),
+                    Some(host) if host == ours => {
+                        agree += 1;
+                        if known.contains_key(name) {
+                            stale.push(name.to_string());
+                        }
+                        continue;
+                    }
+                    Some(host) => {
+                        let mut differ = Vec::new();
+                        if host.convention != ours.convention {
+                            differ.push("convention");
+                        }
+                        if host.parameters != ours.parameters {
+                            differ.push("parameters");
+                        }
+                        if host.class != ours.class {
+                            differ.push("class");
+                        }
+                        differ.join("+")
+                    }
+                };
+                match known.get(name) {
+                    Some((k, _)) if *k == kind => matched += 1,
+                    entry => problems.push(format!(
+                        "  `{name}`: {kind} (structure_known.tsv: {entry:?})\n    rdex: {ours:?}\n    host: {:?}\n    text: {:?}\n    name: {:?}",
+                        host_signature(name),
+                        host_eval_answer(name),
+                        host_undecorate_with(name, UNDNAME_NAME_ONLY)
+                    )),
+                }
+            }
+        }
+        eprintln!(
+            "MSVC structure against dbghelp's text: {compared} functions, {agree} agree on convention, parameter count and class, {matched} named, {} problems, {} stale; {}",
+            problems.len(),
+            stale.len(),
+            reference_line()
+        );
+        assert!(
+            compared >= STRUCTURE_FLOOR,
+            "only {compared} functions compared, below {STRUCTURE_FLOOR}"
+        );
+        assert!(
+            stale.is_empty(),
+            "structure_known.tsv entries that now agree:\n{}",
+            stale.join("\n")
+        );
+        assert!(
+            problems.is_empty(),
+            "{} problems: a function whose structure disagrees with dbghelp's text without a matching structure_known.tsv entry, or a malformed entry. Each is a finding: fix it, or name it with who is right.\n{}",
+            problems.len(),
+            problems
+                .iter()
+                .take(60)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+    }
 }
