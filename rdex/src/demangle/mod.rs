@@ -35,6 +35,7 @@
 //! `impl$<T, Trait>::vtable$` PDB name to `<T as Trait>`).
 
 pub mod itanium_symbols;
+pub mod msvc_signature;
 pub mod msvc_symbols;
 pub mod rust_symbols;
 
@@ -298,7 +299,13 @@ fn msvc_here(name: &str) -> Result<String, DemangleError> {
     } else {
         undname::Flags::empty()
     };
-    undname::demangle_with_limits(name, flags, &msvc_limits()).map_err(|error| match error {
+    undname::demangle_with_limits(name, flags, &msvc_limits())
+        .map_err(|error| msvc_refusal(name, error))
+}
+
+/// The crate's refusal of `name` as rdex answers it.
+fn msvc_refusal(name: &str, error: undname::Error) -> DemangleError {
+    match error {
         undname::Error::OutputLimit { .. } => DemangleError::RenderingTooLong {
             flavor: Flavor::Msvc,
             input: name.to_string(),
@@ -309,7 +316,7 @@ fn msvc_here(name: &str) -> Result<String, DemangleError> {
             input: name.to_string(),
             reason: other.to_string(),
         },
-    })
+    }
 }
 
 /// The crate's default limits with the output cap set to rdex's ceiling. The
@@ -321,6 +328,72 @@ fn msvc_limits() -> undname::Limits {
 }
 
 const _: () = assert!(undname::Limits::DEFAULT.max_output == MAX_DEMANGLED_LEN);
+
+/// Demangle an MSVC name as [`msvc`] does, and give its structure beside
+/// the text (task DEMANGLE-SIG): for a function, its calling convention,
+/// parameter and return types, the class it is a member of, and its
+/// function class; for a variable, its type and storage class. See
+/// [`msvc_signature`] for the types.
+///
+/// The text is byte for byte what [`msvc`] answers, and the errors are
+/// [`msvc`]'s. The structure comes from the same parse, under the same
+/// bounds: every node of it is a step of the demangler's own work budget
+/// and output-stack limit. A name that demangles but whose structure the
+/// tree does not model answers its text with a
+/// [`StructureRefusal`](msvc_signature::StructureRefusal) naming why, never
+/// a partial structure; and a structure is returned only when it renders to
+/// exactly the text (checked on every call).
+///
+/// ```
+/// use rdex::demangle::{msvc_structured, msvc_signature::MsvcSymbol};
+/// let answer = msvc_structured("?f@S@@QEBAHH@Z").unwrap();
+/// assert_eq!(answer.name, "public: int __cdecl S::f(int)const");
+/// let Ok(MsvcSymbol::Function(f)) = &answer.structure else { panic!() };
+/// assert_eq!(f.signature.parameters.len(), 1);
+/// assert!(f.signature.this_qualifiers.is_const);
+/// assert_eq!(f.this_class().unwrap().to_string(), "S");
+/// ```
+pub fn msvc_structured(name: &str) -> Result<msvc_signature::MsvcStructured, DemangleError> {
+    on_own_stack(
+        Flavor::Msvc,
+        name,
+        MAX_MSVC_MANGLED_LENGTH,
+        msvc_structured_here,
+    )
+}
+
+/// [`msvc_structured`] on the current stack: only ever called on
+/// [`own_stack`]'s.
+fn msvc_structured_here(name: &str) -> Result<msvc_signature::MsvcStructured, DemangleError> {
+    use msvc_signature::{MsvcStructured, StructureRefusal, SymbolKind};
+    if name.starts_with('.') {
+        // A type descriptor names a type, not a symbol; its text is read
+        // with the descriptor flag, as `msvc` reads it.
+        return msvc_here(name).map(|text| MsvcStructured {
+            name: text,
+            structure: Err(StructureRefusal::NotAFunctionOrVariable {
+                kind: SymbolKind::TypeDescriptor,
+            }),
+        });
+    }
+    let (answer, _) =
+        undname::demangle_with_ast(name, undname::Flags::empty(), &msvc_limits(), |_, parse| {
+            msvc_signature::build(parse)
+        });
+    let (text, structure) = answer.map_err(|error| msvc_refusal(name, error))?;
+    let structure = structure.and_then(|symbol| {
+        if msvc_signature::renders_to(&symbol, &text) {
+            Ok(symbol)
+        } else {
+            let (rendered, _) = msvc_signature::render(&symbol);
+            Err(StructureRefusal::TextMismatch { rendered })
+        }
+    });
+    Ok(MsvcStructured {
+        name: text,
+        structure,
+    })
+}
 
 /// Demangle an Itanium-ABI name (`_Z…`) through `cpp_demangle`, with its
 /// default options (parameters and return types shown; `typeinfo name for

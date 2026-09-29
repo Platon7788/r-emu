@@ -173,6 +173,12 @@ name = "handler_trace"
 path = "examples/handler_trace/main.rs"
 required-features = ["cli"]
 
+# Task DEMANGLE-SIG: the off-line PDB oracle of the MSVC structure reads PDBs.
+[[example]]
+name = "demangle_sig_eval"
+path = "examples/demangle_sig_eval.rs"
+required-features = ["pdb-symbols"]
+
 # Wave 6 (D4): the reader benchmarks. Criterion needs `harness = false`;
 # `benches/readers.recorded` beside it carries the dated absolutes and says in
 # its header that it is not a gate step.

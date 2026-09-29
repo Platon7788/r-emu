@@ -429,7 +429,8 @@ fn symbolizer_demangled(name: &str) -> Option<String> {
     .demangled()
 }
 
-/// G6-1: every MSVC entry point — `demangle::msvc`, `demangle::any` and
+/// G6-1: every MSVC entry point — `demangle::msvc`, `demangle::any`,
+/// `demangle::msvc_structured` (task DEMANGLE-SIG) and
 /// the symbolizer's `ResolvedSymbol::demangled` — answers the worst shape
 /// at the ceiling from a 256 KiB caller stack. Before task H1, 774 bytes of
 /// this shape killed a release build and 118 a debug one.
@@ -439,11 +440,23 @@ fn every_msvc_entry_point_answers_the_worst_name_at_its_ceiling() {
         for name in msvc_worst() {
             assert_eq!(name.len(), MAX_MSVC_MANGLED_LENGTH, "{}", &name[..16]);
             answered(&name, &rdex::demangle::msvc(&name));
+            // Task DEMANGLE-SIG: the structured door too, and a structure it
+            // gives renders and drops on this stack.
+            let structured = rdex::demangle::msvc_structured(&name);
+            answered(&name, &structured);
+            if let Ok(Ok(symbol)) = structured.map(|s| s.structure) {
+                let _ = symbol.to_string();
+            }
             if name.starts_with('?') || name.starts_with(".?A") {
                 answered(&name, &rdex::demangle::any(&name));
                 let _ = symbolizer_demangled(&name);
             }
         }
+        let refused = rdex::demangle::msvc_structured(&format!("{}P", msvc_worst()[0]));
+        assert!(
+            matches!(refused, Err(DemangleError::TooLong { max, .. }) if max == MAX_MSVC_MANGLED_LENGTH),
+            "{refused:?}"
+        );
         // One byte past the ceiling is refused by length, by name.
         let past = format!("{}P", msvc_worst()[0]);
         let refused = rdex::demangle::msvc(&past).expect_err("past the ceiling");
