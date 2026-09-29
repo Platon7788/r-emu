@@ -180,8 +180,13 @@ pub fn streams(input: &[u8]) -> Result<Usage, String> {
     Ok(usage)
 }
 
-/// `demangle`: the input as a name (lossily UTF-8), through `demangle::any`.
+/// `demangle`: the input as a name (lossily UTF-8), through `demangle::any`,
+/// and an MSVC name also through `demangle::msvc_structured` (task
+/// DEMANGLE-SIG), in the same measurement.
 ///
+/// * The structure: the same text and the same refusal as `any`'s, never
+///   a `TextMismatch`, at most one node per byte of its text, and the
+///   memory and CPU below are for both calls together.
 /// * The demanglers run on their own thread with their own stack
 ///   (`DEMANGLER_STACK_SIZE`), refuse a name past `MAX_MANGLED_LENGTH`
 ///   (`MAX_MSVC_MANGLED_LENGTH` for MSVC) and cut the output at
@@ -203,16 +208,61 @@ pub fn streams(input: &[u8]) -> Result<Usage, String> {
 ///   allocated 4.4 MB and held 323 KB). A parser that backtracked without
 ///   bound fails it.
 pub fn demangle(input: &[u8]) -> Result<Usage, String> {
+    use rdex::demangle::msvc_signature::StructureRefusal;
     super::alloc::assert_installed("demangle");
     let name = String::from_utf8_lossy(input);
-    let ((answer, usage), cpu) =
-        super::work::timed_process(|| measure(|| rdex::demangle::any(&name)));
-    if let Err(rdex::demangle::DemangleError::Rejected { flavor, reason, .. }) = &answer
-        && reason.starts_with("the demangler panicked")
+    // Task DEMANGLE-SIG: an MSVC name is also built into its structure
+    // (`msvc_structured`), inside the same measurement, so the structure is
+    // held to the same memory and CPU bounds as the text.
+    let msvc = name.starts_with('?') || name.starts_with(".?A");
+    let (((answer, structured), usage), cpu) = super::work::timed_process(|| {
+        measure(|| {
+            let answer = rdex::demangle::any(&name);
+            let structured = msvc.then(|| rdex::demangle::msvc_structured(&name));
+            (answer, structured)
+        })
+    });
+    for refusal in [
+        answer.as_ref().err(),
+        structured.as_ref().and_then(|s| s.as_ref().err()),
+    ]
+    .into_iter()
+    .flatten()
     {
-        return Err(format!(
-            "the {flavor} demangler's answer is a caught panic: {reason}"
-        ));
+        if let rdex::demangle::DemangleError::Rejected { flavor, reason, .. } = refusal
+            && reason.starts_with("the demangler panicked")
+        {
+            return Err(format!(
+                "the {flavor} demangler's answer is a caught panic: {reason}"
+            ));
+        }
+    }
+    if let Some(structured) = &structured {
+        // The structure's text is `any`'s, its refusal is `any`'s, and a
+        // structure that does not render to its text is a finding.
+        match (&answer, structured) {
+            (Ok(text), Ok(s)) if text.name == s.name => {}
+            (Err(a), Err(b)) if a == b => {}
+            (a, b) => return Err(format!("`any` answered {a:?}, `msvc_structured` {b:?}")),
+        }
+        if let Ok(s) = structured {
+            match &s.structure {
+                Err(StructureRefusal::TextMismatch { rendered }) => {
+                    return Err(format!(
+                        "the structure renders to `{rendered}`, not to `{}`",
+                        s.name
+                    ));
+                }
+                Ok(symbol) if symbol.node_count() > s.name.len() => {
+                    return Err(format!(
+                        "a structure of {} nodes for a text of {} bytes",
+                        symbol.node_count(),
+                        s.name.len()
+                    ));
+                }
+                _ => {}
+            }
+        }
     }
     let n = input.len();
     if usage.peak > 256 * n + (1 << 20) {

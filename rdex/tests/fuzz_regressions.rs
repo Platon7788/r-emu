@@ -418,6 +418,37 @@ fn every_secondary_target_finding_and_seed_holds_to_its_oracle() {
     }
 }
 
+/// Task DEMANGLE-SIG, off-line: every input of a saved `demangle` fuzz
+/// corpus (`RDEX_FUZZ_CORPUS=<dir>`, one input per file; the undname fork's
+/// run of task DEMANGLE-UNDNAME kept its corpus in `D:\wund\fuzz\corpus`)
+/// through the `demangle` oracle, which now builds the MSVC structure too.
+#[test]
+#[ignore = "off-line: RDEX_FUZZ_CORPUS=<dir> names a saved demangle corpus"]
+fn every_saved_demangle_corpus_input_holds_to_its_oracle() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::var_os("RDEX_FUZZ_CORPUS").expect("RDEX_FUZZ_CORPUS names the corpus");
+    let mut inputs = 0usize;
+    let mut findings = Vec::new();
+    for entry in std::fs::read_dir(&dir)
+        .expect("the corpus directory")
+        .flatten()
+    {
+        let Ok(bytes) = std::fs::read(entry.path()) else {
+            continue;
+        };
+        inputs += 1;
+        if let Err(finding) = fuzz_oracles::secondary::demangle(&bytes) {
+            findings.push(format!("{}: {finding}", entry.path().display()));
+        }
+    }
+    eprintln!(
+        "demangle corpus: {inputs} inputs, {} findings",
+        findings.len()
+    );
+    assert!(inputs > 0, "the corpus is empty");
+    assert!(findings.is_empty(), "{}", findings.join("\n"));
+}
+
 /// The bytes of the stream `want` in a metadata root, by its header.
 fn stream_of<'a>(root: &'a [u8], want: &str) -> Option<&'a [u8]> {
     let u32_at = |at: usize| Some(u32::from_le_bytes(root.get(at..at + 4)?.try_into().ok()?));
