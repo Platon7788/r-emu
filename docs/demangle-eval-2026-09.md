@@ -642,3 +642,5 @@ The Dbghelp-style changes are mostly the names msvc-demangler rendered wrong or 
 **The cost of the style**, one release build, the corpus's 1,221,711 names, the fork before phase C (`base`), and after it in each style, interleaved in rotating order, 15 rounds (`D:\wund\style\speed-phaseC.txt`): median per-round ratio to `base`, **Dbghelp +2.4%, Llvm +0.4%** (medians 3.022 s base, 3.126 s Dbghelp, 3.040 s Llvm). The host was not idle; single rounds moved by up to 40%. The existing criterion bench (`vendor/undname/benches/comparison.rs`, now with an Llvm-style group) is not interleaved and on this host put the two styles within its own noise (`D:\wund\style\bench-phaseC.txt`).
 
 `OutputStyle::Llvm` against phase B's output, over the whole corpus: 1,221,711 of 1,221,711 identical (`D:\wund\style`, `llvmdiff`).
+
+**Mutation of the style.** `cargo mutants --in-diff` over the phase C change of `vendor/undname/src`: 143 mutants, 125 caught, 8 unviable, 10 missed; tests written for the ten (`tests/dbghelp_style.rs`) caught 8 more: **133 of 135 viable (98.5%)**, the two left argued as equivalent in `vendor/undname/mutants.recorded`.

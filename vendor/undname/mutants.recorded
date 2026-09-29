@@ -347,3 +347,23 @@ reason: no caller: llvm-cov counts 0 executions of this function over the 1,220,
 survivor: vendor/undname/src/nodes/intermediate.rs:522:9: replace <impl WriteableNode for SignatureNodeConst<'storage, 'alloc>>::output -> Result<()> with Ok(())
 reason: no caller: llvm-cov counts 0 executions of this function over the 1,220,460 real names and over the whole test suite; it is upstream's API surface (a generic downcast or a trait impl the output walk never dispatches to), kept to keep the port close to undname 2.1.2
 
+# PHASE C: THE OUTPUT STYLE (2026-09-29)
+#
+#   cargo mutants -p rdex-undname --test-workspace=false -j 1 --timeout 300
+#     --in-diff <the diff of d9725333..da2907b0 under vendor/undname/src>
+#   20 min, output in D:\wund\mutC:
+#
+#   generated 143 = caught 125 + missed 10 + unviable 8 + timeout 0
+#
+# tests/dbghelp_style.rs's corners_of_the_rules, flags_combine_with_the_style
+# and the_style_is_a_bit_of_the_flags were written for the ten; re-run
+# (D:\wund\mutC2, mutC3): 8 caught.
+#
+#   caught: 133 of 135 viable (98.5%); surviving, argued below: 2
+
+survivor: vendor/undname/src/nodes/derived.rs:542:32: replace && with || in <impl WriteableTypeNode for PointerTypeNode>::output_pre
+reason: equivalent: the blank before a member pointer's class is written only when the text does not already end in one; in the Llvm style a function pointer's convention is followed by a blank already, and a data member pointer's pointee is followed by one in both styles, so `||` adds nothing either way
+
+survivor: vendor/undname/src/nodes/enums.rs:121:60: replace > with >= in Qualifiers::output
+reason: equivalent: the trailing blank of a value's qualifiers is written when they wrote something; a value's qualifiers come from the cv letters A-D and `$$C`, so a non-empty set always writes `const` or `volatile` (`__restrict` under NO_MS_KEYWORDS aside, which only a pointer carries), and `>=` meets the same cases as `>`
+

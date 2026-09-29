@@ -282,3 +282,70 @@ fn operator_names() {
         (r#"?f@@YSXXZ"#, r#"void __swift_1 f(void)"#),
     ]);
 }
+
+/// The corners the phase C mutation sweep found untested, each with
+/// dbghelp's text: an rvalue-reference `this`, an array of function
+/// pointers, a value's `__unaligned` alone, and Swift's async convention.
+#[test]
+fn corners_of_the_rules() {
+    check(&[
+        (
+            r#"?f@S@@QEHBAXXZ"#,
+            r#"public: void __cdecl S::f(void)const&& "#,
+        ),
+        (
+            r#"?FunArr@@3PAY0BE@P6AHHH@ZA"#,
+            r#"int (__cdecl*(* FunArr)[20])(int,int)"#,
+        ),
+        (r#"?f@@YAXPFAH@Z"#, r#"void __cdecl f(int __unaligned *)"#),
+        (r#"?f@@YWXXZ"#, r#"void __swift_3 f(void)"#),
+    ]);
+}
+
+/// Flags that change what dbghelp prints change it the same way here:
+/// `UNDNAME_NO_LEADING_UNDERSCORES` (`swift_1`, `swift_3`) and
+/// `UNDNAME_NO_FUNCTION_RETURNS` on a conversion operator (dbghelp 10.0.28000,
+/// flags 0x1 and 0x4).
+#[test]
+fn flags_combine_with_the_style() {
+    for (name, flags, dbghelp) in [
+        (
+            "?f@@YSXXZ",
+            Flags::NO_LEADING_UNDERSCORES,
+            "void swift_1 f(void)",
+        ),
+        (
+            "?f@@YWXXZ",
+            Flags::NO_LEADING_UNDERSCORES,
+            "void swift_3 f(void)",
+        ),
+        (
+            "??BS@@QAEHXZ",
+            Flags::NO_RETURN_TYPE,
+            "public: __thiscall S::operator int(void)",
+        ),
+    ] {
+        assert_eq!(
+            undname::demangle(name, flags).as_deref(),
+            Ok(dbghelp),
+            "{name}"
+        );
+    }
+}
+
+/// The style is a bit of the flags, set and read through its own methods.
+#[test]
+fn the_style_is_a_bit_of_the_flags() {
+    use undname::OutputStyle;
+    assert_eq!(Flags::empty().style(), OutputStyle::Dbghelp);
+    assert_eq!(OutputStyle::default(), OutputStyle::Dbghelp);
+    assert_eq!(Flags::LLVM_STYLE.style(), OutputStyle::Llvm);
+    let llvm = Flags::NO_THISTYPE.with_style(OutputStyle::Llvm);
+    assert_eq!(llvm, Flags::NO_THISTYPE | Flags::LLVM_STYLE);
+    assert_eq!(llvm.with_style(OutputStyle::Llvm), llvm);
+    assert_eq!(llvm.with_style(OutputStyle::Dbghelp), Flags::NO_THISTYPE);
+    assert_eq!(
+        Flags::NO_THISTYPE.with_style(OutputStyle::Dbghelp),
+        Flags::NO_THISTYPE
+    );
+}
