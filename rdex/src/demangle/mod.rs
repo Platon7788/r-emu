@@ -344,6 +344,20 @@ const _: () = assert!(undname::Limits::DEFAULT.max_output == MAX_DEMANGLED_LEN);
 /// a partial structure; and a structure is returned only when it renders to
 /// exactly the text (checked on every call).
 ///
+/// **What that check cannot see.** Three fields are not in the text, so the
+/// check does not hold them: an anonymous namespace's key
+/// (`NameComponent::AnonymousNamespace::key`: the text prints
+/// `` `anonymous namespace' `` for every one), [`FunctionClass::far`]
+/// (never printed), and [`Qualifiers::is_pointer64`] (dbghelp's ` __ptr64`,
+/// which rdex's text drops). They come from the same parse, and
+/// `tests/demangle_structure.rs` holds `is_pointer64` over the gate's
+/// sample on its own (a member's `this` and its data pointers agree on
+/// width, and a `__thiscall` member is never 64-bit), but none of the three
+/// is in [`MsvcFunction::key_bytes`](msvc_signature::MsvcFunction::key_bytes).
+///
+/// [`FunctionClass::far`]: msvc_signature::FunctionClass::far
+/// [`Qualifiers::is_pointer64`]: msvc_signature::Qualifiers::is_pointer64
+///
 /// ```
 /// use rdex::demangle::{msvc_structured, msvc_signature::MsvcSymbol};
 /// let answer = msvc_structured("?f@S@@QEBAHH@Z").unwrap();

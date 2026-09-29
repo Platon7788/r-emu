@@ -152,11 +152,13 @@ pub enum MemberKind {
 #[non_exhaustive]
 pub enum Thunk {
     /// `` `adjustor{this_offset}' ``: `this` moves by a constant.
+    #[non_exhaustive]
     Adjustor {
         /// The constant, 32 bits as the rendering prints it.
         this_offset: u32,
     },
     /// `` `vtordisp{vtordisp_offset,this_offset}' ``.
+    #[non_exhaustive]
     Vtordisp {
         /// Where the `vtordisp` field is.
         vtordisp_offset: i32,
@@ -164,6 +166,7 @@ pub enum Thunk {
         this_offset: u32,
     },
     /// `` `vtordispex{vbptr_offset,vbase_offset,vtordisp_offset,this_offset}' ``.
+    #[non_exhaustive]
     VtordispEx {
         /// Where the virtual base pointer is.
         vbptr_offset: i32,
@@ -272,6 +275,7 @@ pub enum StorageClass {
 #[non_exhaustive]
 pub enum MsvcType {
     /// A builtin type.
+    #[non_exhaustive]
     Builtin {
         /// Which.
         kind: Builtin,
@@ -280,6 +284,7 @@ pub enum MsvcType {
     },
     /// A class, struct or union, by name (a template's arguments are in
     /// the name's last component).
+    #[non_exhaustive]
     Class {
         /// `class`, `struct` or `union`.
         kind: ClassKind,
@@ -289,6 +294,7 @@ pub enum MsvcType {
         qualifiers: Qualifiers,
     },
     /// An enum, by name.
+    #[non_exhaustive]
     Enum {
         /// The name.
         name: MsvcName,
@@ -446,6 +452,7 @@ pub struct MsvcName {
 #[non_exhaustive]
 pub enum NameComponent {
     /// A name as the mangling spells it, a template's with its arguments.
+    #[non_exhaustive]
     Identifier {
         /// The name.
         name: String,
@@ -455,11 +462,13 @@ pub enum NameComponent {
     },
     /// `` `anonymous namespace' ``, with the key the mangling carries
     /// (`?A0x1234abcd@`: `0x1234abcd`), which the text does not show.
+    #[non_exhaustive]
     AnonymousNamespace {
         /// The namespace's key, unique per translation unit.
         key: String,
     },
     /// A scope inside a function: `` `<scope>'::`<index>' ``.
+    #[non_exhaustive]
     LocalScope {
         /// The function (or other symbol) the scope is in.
         scope: Box<MsvcSymbol>,
@@ -467,6 +476,7 @@ pub enum NameComponent {
         index: u64,
     },
     /// An operator or a compiler-generated special member.
+    #[non_exhaustive]
     Operator {
         /// Which.
         operator: Operator,
@@ -474,6 +484,7 @@ pub enum NameComponent {
         template_arguments: Option<Vec<TemplateArgument>>,
     },
     /// `operator "" <suffix>`.
+    #[non_exhaustive]
     LiteralOperator {
         /// The suffix.
         suffix: String,
@@ -481,16 +492,21 @@ pub enum NameComponent {
         template_arguments: Option<Vec<TemplateArgument>>,
     },
     /// A constructor of the class the component before it names.
+    #[non_exhaustive]
     Constructor {
         /// `Some` for a constructor template's instantiation.
         template_arguments: Option<Vec<TemplateArgument>>,
     },
     /// A destructor of the class the component before it names.
+    #[non_exhaustive]
     Destructor {
         /// `Some` for a template instantiation.
         template_arguments: Option<Vec<TemplateArgument>>,
     },
-    /// `operator <type>`: the type is the function's return type.
+    /// `operator <type>`: the type is the function's return type, so a name
+    /// printed on its own ([`MsvcName`]'s `Display`) shows `operator ` with no
+    /// type after it; the whole symbol prints it.
+    #[non_exhaustive]
     Conversion {
         /// `Some` for a conversion template's instantiation.
         template_arguments: Option<Vec<TemplateArgument>>,
@@ -505,6 +521,7 @@ pub enum TemplateArgument {
     /// A type.
     Type(MsvcType),
     /// An integral value.
+    #[non_exhaustive]
     Integer {
         /// Its magnitude.
         value: u64,
@@ -515,6 +532,7 @@ pub enum TemplateArgument {
     Alias(MsvcName),
     /// A symbol's address or the symbol itself (`&x`, `x`), or a pointer to
     /// member (`{&S::f,8}`, `{0,4}`).
+    #[non_exhaustive]
     Symbol {
         /// How the symbol is taken.
         kind: SymbolArgumentKind,
@@ -785,7 +803,9 @@ pub enum StructureRefusal {
     /// Building the structure passed one of the demangler's limits (the
     /// work budget or the output-walk stack), which the text did not.
     Limit {
-        /// The demangler's reason, which names the limit.
+        /// Which limit.
+        limit: LimitKind,
+        /// The demangler's reason, which names the limit and its value.
         reason: String,
     },
     /// The structure did not render to the text: a defect of this module,
@@ -795,6 +815,20 @@ pub enum StructureRefusal {
         /// [`MAX_DEMANGLED_LEN`](crate::limits::MAX_DEMANGLED_LEN) bytes).
         rendered: String,
     },
+}
+
+/// Which of the demangler's limits a [`StructureRefusal::Limit`] passed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum LimitKind {
+    /// The work budget (`undname::Limits::work_per_byte`).
+    Work,
+    /// The output-walk stack (`undname::Limits::max_output_stack`), which
+    /// the structure's walk is held to as the rendering is.
+    OutputStack,
+    /// A limit the demangler added since this module was written.
+    Other,
 }
 
 impl fmt::Display for StructureRefusal {
@@ -807,7 +841,7 @@ impl fmt::Display for StructureRefusal {
                 f,
                 "the name carries a construct the structure does not model: {construct:?}"
             ),
-            StructureRefusal::Limit { reason } => {
+            StructureRefusal::Limit { reason, .. } => {
                 write!(f, "building the structure passed a limit: {reason}")
             }
             StructureRefusal::TextMismatch { rendered } => write!(
@@ -902,6 +936,11 @@ struct Mapper<'p, 'v, 'a> {
 impl<'v, 'a> Mapper<'_, 'v, 'a> {
     fn enter(&self) -> Built<()> {
         self.parse.enter().map_err(|error| StructureRefusal::Limit {
+            limit: match error {
+                undname::Error::WorkLimit { .. } => LimitKind::Work,
+                undname::Error::OutputStackLimit { .. } => LimitKind::OutputStack,
+                _ => LimitKind::Other,
+            },
             reason: error.to_string(),
         })
     }
@@ -2068,6 +2107,531 @@ display_through!(
     }
 );
 
+// ── The canonical key ─────────────────────────────────────────────────────────
+
+/// The version of [`MsvcFunction::key_bytes`]'s encoding. It moves when the
+/// bytes of any key would change: a field joining the key, a code changing.
+/// A stored key is comparable only with keys of the same version.
+/// `tests/demangle_structure.rs` pins the bytes of fixed names at this
+/// version (`GOLDEN_KEYS`), and pins the shape of every type here next to
+/// it (`KEY_SHAPE`), so a field added to the value is decided for the key
+/// before the tests are green again.
+pub const KEY_VERSION: u32 = 1;
+
+impl MsvcFunction {
+    /// The function's signature as canonical bytes, for keying: equal bytes
+    /// are the same signature, whatever the spelling of the text, and the
+    /// bytes change only with [`KEY_VERSION`].
+    ///
+    /// # What is in the key
+    ///
+    /// The calling convention, the parameter and return types, whether the
+    /// function is variadic, the class of a member function
+    /// ([`MsvcFunction::this_class`]), its member kind (free, instance,
+    /// static, virtual), and the cv-qualifiers and ref-qualifier of `this`.
+    ///
+    /// # Left out
+    ///
+    /// The function's own name (key on it beside these bytes if you want
+    /// it), access, `extern "C"`, a thunk's adjustment (a thunk has its
+    /// target's key), `noexcept`, and the three fields the run-time text
+    /// check cannot see, so no key rests on a value nothing checked:
+    /// [`Qualifiers::is_pointer64`] (a 32-bit and a 64-bit build of one
+    /// signature have one key), [`FunctionClass::far`], and an anonymous
+    /// namespace's key (every anonymous namespace is one component, `n`).
+    ///
+    /// # The encoding, byte for byte (version 1)
+    ///
+    /// Integers are little-endian. A one-byte code is its ASCII character;
+    /// where the mangling has a letter for the thing, the code is that
+    /// letter.
+    ///
+    /// ```text
+    /// key        = "RSIG" version:u32 function
+    /// function   = cc member this-class this-quals ref variadic return params
+    /// cc         = A cdecl | C pascal | E thiscall | G stdcall | I fastcall
+    ///            | M clrcall | O eabi | Q vectorcall | S swift | W swiftasync
+    /// member     = F free | I instance | S static | V virtual
+    /// this-class = '-' | 'C' name
+    /// this-quals = quals
+    /// quals      = one byte of bits: 1 const, 2 volatile, 4 __restrict,
+    ///              8 __unaligned
+    /// ref        = '-' none | 'G' & | 'H' &&
+    /// variadic   = 0x00 | 0x01
+    /// return     = '-' (a constructor or destructor) | type
+    /// params     = count:u32 type*               ((void) is count 0)
+    /// type       = 'b' str(builtin code) quals
+    ///            | 'c' tag name quals             (tag: T union, U struct, V class)
+    ///            | 'e' name quals
+    ///            | 'p' kind quals member-of type  (kind: P *, A &, Q &&)
+    ///            | 'a' count:u32 dimension:u64* quals type
+    ///            | 'f' cc this-quals ref variadic return params
+    /// member-of  = '-' | 'M' name
+    /// name       = count:u32 component*           (outermost first)
+    /// component  = 'i' str targs                  (an identifier)
+    ///            | 'n'                            (an anonymous namespace)
+    ///            | 'l' index:u64 symbol           (a scope inside a function)
+    ///            | 'o' str(operator code) targs   (e.g. "?H" operator+, "?_E")
+    ///            | 'q' str(suffix) targs          (operator "")
+    ///            | '0' targs | '1' targs | 'B' targs
+    ///                                (constructor, destructor, conversion)
+    /// targs      = '-' | '<' count:u32 arg*
+    /// arg        = 't' type
+    ///            | 'z' negative:u8 value:u64
+    ///            | 'y' name                       (a template alias)
+    ///            | 's' how ('-' | symbol) count:u32 offset:i64*
+    ///                                (how: 1 address, E reference, F data member)
+    /// symbol     = 'F' name function | 'D' name storage type
+    /// storage    = 3 global | 4 local static | 0 private | 1 protected
+    ///            | 2 public static member
+    /// str        = length:u32 UTF-8 bytes
+    /// ```
+    ///
+    /// Builtin codes are the mangling's: `X` void, `_N` bool, `D` char, `C`
+    /// signed char, `E` unsigned char, `_Q` char8_t, `_S` char16_t, `_U`
+    /// char32_t, `F` short, `G` unsigned short, `H` int, `I` unsigned int,
+    /// `J` long, `K` unsigned long, `_J` __int64, `_K` unsigned __int64, `_W`
+    /// wchar_t, `M` float, `N` double, `O` long double, `$$T`
+    /// std::nullptr_t, `_P` auto, `_T` decltype(auto). Operator codes are
+    /// the mangling's too ([`Operator::code`]).
+    ///
+    /// The key is linear in the structure: one pass, a few bytes per node.
+    #[must_use]
+    pub fn key_bytes(&self) -> Vec<u8> {
+        let mut key = Vec::new();
+        key.extend_from_slice(b"RSIG");
+        key.extend_from_slice(&KEY_VERSION.to_le_bytes());
+        key_function(&mut key, self);
+        key
+    }
+}
+
+impl Operator {
+    /// The operator's code in the mangling (`?H` for `operator+`, `?_E` for
+    /// the vector deleting destructor): what [`MsvcFunction::key_bytes`]
+    /// encodes it as.
+    #[must_use]
+    pub fn code(self) -> &'static str {
+        match self {
+            Operator::New => "?2",
+            Operator::Delete => "?3",
+            Operator::Assign => "?4",
+            Operator::RightShift => "?5",
+            Operator::LeftShift => "?6",
+            Operator::LogicalNot => "?7",
+            Operator::Equals => "?8",
+            Operator::NotEquals => "?9",
+            Operator::ArraySubscript => "?A",
+            Operator::Arrow => "?C",
+            Operator::Dereference => "?D",
+            Operator::Increment => "?E",
+            Operator::Decrement => "?F",
+            Operator::Minus => "?G",
+            Operator::Plus => "?H",
+            Operator::BitwiseAnd => "?I",
+            Operator::ArrowStar => "?J",
+            Operator::Divide => "?K",
+            Operator::Modulus => "?L",
+            Operator::LessThan => "?M",
+            Operator::LessThanEqual => "?N",
+            Operator::GreaterThan => "?O",
+            Operator::GreaterThanEqual => "?P",
+            Operator::Comma => "?Q",
+            Operator::Call => "?R",
+            Operator::BitwiseNot => "?S",
+            Operator::BitwiseXor => "?T",
+            Operator::BitwiseOr => "?U",
+            Operator::LogicalAnd => "?V",
+            Operator::LogicalOr => "?W",
+            Operator::TimesEqual => "?X",
+            Operator::PlusEqual => "?Y",
+            Operator::MinusEqual => "?Z",
+            Operator::DivideEqual => "?_0",
+            Operator::ModulusEqual => "?_1",
+            Operator::RightShiftEqual => "?_2",
+            Operator::LeftShiftEqual => "?_3",
+            Operator::BitwiseAndEqual => "?_4",
+            Operator::BitwiseOrEqual => "?_5",
+            Operator::BitwiseXorEqual => "?_6",
+            Operator::VbaseDestructor => "?_D",
+            Operator::VectorDeletingDestructor => "?_E",
+            Operator::DefaultConstructorClosure => "?_F",
+            Operator::ScalarDeletingDestructor => "?_G",
+            Operator::VectorConstructorIterator => "?_H",
+            Operator::VectorDestructorIterator => "?_I",
+            Operator::VectorVbaseConstructorIterator => "?_J",
+            Operator::VirtualDisplacementMap => "?_K",
+            Operator::EhVectorConstructorIterator => "?_L",
+            Operator::EhVectorDestructorIterator => "?_M",
+            Operator::EhVectorVbaseConstructorIterator => "?_N",
+            Operator::CopyConstructorClosure => "?_O",
+            Operator::LocalVftableConstructorClosure => "?_T",
+            Operator::ArrayNew => "?_U",
+            Operator::ArrayDelete => "?_V",
+            Operator::ManagedVectorConstructorIterator => "?__A",
+            Operator::ManagedVectorDestructorIterator => "?__B",
+            Operator::EhVectorCopyConstructorIterator => "?__C",
+            Operator::EhVectorVbaseCopyConstructorIterator => "?__D",
+            Operator::VectorCopyConstructorIterator => "?__G",
+            Operator::VectorVbaseCopyConstructorIterator => "?__H",
+            Operator::ManagedVectorCopyConstructorIterator => "?__I",
+            Operator::CoAwait => "?__L",
+            Operator::Spaceship => "?__M",
+        }
+    }
+}
+
+// Every encoder below destructures its type with every field named, so a
+// field added to one of them does not compile here until it is placed in
+// the key or named as left out (`field: _`).
+
+fn key_u32(key: &mut Vec<u8>, n: usize) {
+    key.extend_from_slice(&u32::try_from(n).unwrap_or(u32::MAX).to_le_bytes());
+}
+
+fn key_str(key: &mut Vec<u8>, s: &str) {
+    key_u32(key, s.len());
+    key.extend_from_slice(s.as_bytes());
+}
+
+fn key_function(key: &mut Vec<u8>, f: &MsvcFunction) {
+    let MsvcFunction {
+        name: _,
+        class:
+            FunctionClass {
+                member,
+                extern_c: _,
+                far: _,
+                thunk: _,
+            },
+        signature,
+    } = f;
+    let FunctionType {
+        calling_convention,
+        return_type,
+        parameters,
+        variadic,
+        noexcept: _,
+        this_qualifiers,
+        ref_qualifier,
+    } = signature;
+    key.push(key_cc(*calling_convention));
+    key.push(match member {
+        None => b'F',
+        Some(Member { access: _, kind }) => match kind {
+            MemberKind::Instance => b'I',
+            MemberKind::Static => b'S',
+            MemberKind::Virtual => b'V',
+        },
+    });
+    match f.this_class() {
+        None => key.push(b'-'),
+        Some(class) => {
+            key.push(b'C');
+            key_name(key, &class);
+        }
+    }
+    key_rest_of_function(
+        key,
+        *this_qualifiers,
+        *ref_qualifier,
+        *variadic,
+        return_type.as_ref(),
+        parameters,
+    );
+}
+
+fn key_rest_of_function(
+    key: &mut Vec<u8>,
+    this_qualifiers: Qualifiers,
+    ref_qualifier: Option<RefQualifier>,
+    variadic: bool,
+    return_type: Option<&MsvcType>,
+    parameters: &[MsvcType],
+) {
+    key_quals(key, this_qualifiers);
+    key.push(match ref_qualifier {
+        None => b'-',
+        Some(RefQualifier::Lvalue) => b'G',
+        Some(RefQualifier::Rvalue) => b'H',
+    });
+    key.push(u8::from(variadic));
+    match return_type {
+        None => key.push(b'-'),
+        Some(t) => key_type(key, t),
+    }
+    key_u32(key, parameters.len());
+    for p in parameters {
+        key_type(key, p);
+    }
+}
+
+fn key_cc(cc: CallingConvention) -> u8 {
+    match cc {
+        CallingConvention::Cdecl => b'A',
+        CallingConvention::Pascal => b'C',
+        CallingConvention::Thiscall => b'E',
+        CallingConvention::Stdcall => b'G',
+        CallingConvention::Fastcall => b'I',
+        CallingConvention::Clrcall => b'M',
+        CallingConvention::Eabi => b'O',
+        CallingConvention::Vectorcall => b'Q',
+        CallingConvention::Swift => b'S',
+        CallingConvention::SwiftAsync => b'W',
+    }
+}
+
+fn key_quals(key: &mut Vec<u8>, q: Qualifiers) {
+    let Qualifiers {
+        is_const,
+        is_volatile,
+        is_restrict,
+        is_unaligned,
+        is_pointer64: _,
+    } = q;
+    key.push(
+        u8::from(is_const)
+            | u8::from(is_volatile) << 1
+            | u8::from(is_restrict) << 2
+            | u8::from(is_unaligned) << 3,
+    );
+}
+
+fn builtin_code(kind: Builtin) -> &'static str {
+    match kind {
+        Builtin::Void => "X",
+        Builtin::Bool => "_N",
+        Builtin::Char => "D",
+        Builtin::SignedChar => "C",
+        Builtin::UnsignedChar => "E",
+        Builtin::Char8 => "_Q",
+        Builtin::Char16 => "_S",
+        Builtin::Char32 => "_U",
+        Builtin::Short => "F",
+        Builtin::UnsignedShort => "G",
+        Builtin::Int => "H",
+        Builtin::UnsignedInt => "I",
+        Builtin::Long => "J",
+        Builtin::UnsignedLong => "K",
+        Builtin::Int64 => "_J",
+        Builtin::UnsignedInt64 => "_K",
+        Builtin::WcharT => "_W",
+        Builtin::Float => "M",
+        Builtin::Double => "N",
+        Builtin::LongDouble => "O",
+        Builtin::Nullptr => "$$T",
+        Builtin::Auto => "_P",
+        Builtin::DecltypeAuto => "_T",
+    }
+}
+
+fn key_type(key: &mut Vec<u8>, t: &MsvcType) {
+    match t {
+        MsvcType::Builtin { kind, qualifiers } => {
+            key.push(b'b');
+            key_str(key, builtin_code(*kind));
+            key_quals(key, *qualifiers);
+        }
+        MsvcType::Class {
+            kind,
+            name,
+            qualifiers,
+        } => {
+            key.push(b'c');
+            key.push(match kind {
+                ClassKind::Union => b'T',
+                ClassKind::Struct => b'U',
+                ClassKind::Class => b'V',
+            });
+            key_name(key, name);
+            key_quals(key, *qualifiers);
+        }
+        MsvcType::Enum { name, qualifiers } => {
+            key.push(b'e');
+            key_name(key, name);
+            key_quals(key, *qualifiers);
+        }
+        MsvcType::Pointer(p) => {
+            let PointerType {
+                kind,
+                qualifiers,
+                member_of,
+                pointee,
+            } = &**p;
+            key.push(b'p');
+            key.push(match kind {
+                PointerKind::Pointer => b'P',
+                PointerKind::LvalueReference => b'A',
+                PointerKind::RvalueReference => b'Q',
+            });
+            key_quals(key, *qualifiers);
+            match member_of {
+                None => key.push(b'-'),
+                Some(class) => {
+                    key.push(b'M');
+                    key_name(key, class);
+                }
+            }
+            key_type(key, pointee);
+        }
+        MsvcType::Array(a) => {
+            let ArrayType {
+                dimensions,
+                qualifiers,
+                element,
+            } = &**a;
+            key.push(b'a');
+            key_u32(key, dimensions.len());
+            for d in dimensions {
+                key.extend_from_slice(&d.to_le_bytes());
+            }
+            key_quals(key, *qualifiers);
+            key_type(key, element);
+        }
+        MsvcType::Function(f) => {
+            let FunctionType {
+                calling_convention,
+                return_type,
+                parameters,
+                variadic,
+                noexcept: _,
+                this_qualifiers,
+                ref_qualifier,
+            } = &**f;
+            key.push(b'f');
+            key.push(key_cc(*calling_convention));
+            key_rest_of_function(
+                key,
+                *this_qualifiers,
+                *ref_qualifier,
+                *variadic,
+                return_type.as_ref(),
+                parameters,
+            );
+        }
+    }
+}
+
+fn key_name(key: &mut Vec<u8>, name: &MsvcName) {
+    let MsvcName { components } = name;
+    key_u32(key, components.len());
+    for c in components {
+        match c {
+            NameComponent::Identifier {
+                name,
+                template_arguments,
+            } => {
+                key.push(b'i');
+                key_str(key, name);
+                key_targs(key, template_arguments.as_deref());
+            }
+            NameComponent::AnonymousNamespace { key: _ } => key.push(b'n'),
+            NameComponent::LocalScope { scope, index } => {
+                key.push(b'l');
+                key.extend_from_slice(&index.to_le_bytes());
+                key_symbol(key, scope);
+            }
+            NameComponent::Operator {
+                operator,
+                template_arguments,
+            } => {
+                key.push(b'o');
+                key_str(key, operator.code());
+                key_targs(key, template_arguments.as_deref());
+            }
+            NameComponent::LiteralOperator {
+                suffix,
+                template_arguments,
+            } => {
+                key.push(b'q');
+                key_str(key, suffix);
+                key_targs(key, template_arguments.as_deref());
+            }
+            NameComponent::Constructor { template_arguments } => {
+                key.push(b'0');
+                key_targs(key, template_arguments.as_deref());
+            }
+            NameComponent::Destructor { template_arguments } => {
+                key.push(b'1');
+                key_targs(key, template_arguments.as_deref());
+            }
+            NameComponent::Conversion { template_arguments } => {
+                key.push(b'B');
+                key_targs(key, template_arguments.as_deref());
+            }
+        }
+    }
+}
+
+fn key_targs(key: &mut Vec<u8>, args: Option<&[TemplateArgument]>) {
+    let Some(args) = args else {
+        key.push(b'-');
+        return;
+    };
+    key.push(b'<');
+    key_u32(key, args.len());
+    for arg in args {
+        match arg {
+            TemplateArgument::Type(t) => {
+                key.push(b't');
+                key_type(key, t);
+            }
+            TemplateArgument::Integer { value, negative } => {
+                key.push(b'z');
+                key.push(u8::from(*negative));
+                key.extend_from_slice(&value.to_le_bytes());
+            }
+            TemplateArgument::Alias(name) => {
+                key.push(b'y');
+                key_name(key, name);
+            }
+            TemplateArgument::Symbol {
+                kind,
+                symbol,
+                offsets,
+            } => {
+                key.push(b's');
+                key.push(match kind {
+                    SymbolArgumentKind::Address => b'1',
+                    SymbolArgumentKind::Reference => b'E',
+                    SymbolArgumentKind::DataMember => b'F',
+                });
+                match symbol {
+                    None => key.push(b'-'),
+                    Some(s) => key_symbol(key, s),
+                }
+                key_u32(key, offsets.len());
+                for o in offsets {
+                    key.extend_from_slice(&o.to_le_bytes());
+                }
+            }
+        }
+    }
+}
+
+fn key_symbol(key: &mut Vec<u8>, symbol: &MsvcSymbol) {
+    match symbol {
+        MsvcSymbol::Function(f) => {
+            key.push(b'F');
+            key_name(key, &f.name);
+            key_function(key, f);
+        }
+        MsvcSymbol::Variable(v) => {
+            let MsvcVariable { name, storage, ty } = v;
+            key.push(b'D');
+            key_name(key, name);
+            key.push(match storage {
+                StorageClass::Global => b'3',
+                StorageClass::FunctionLocalStatic => b'4',
+                StorageClass::StaticMember(Access::Private) => b'0',
+                StorageClass::StaticMember(Access::Protected) => b'1',
+                StorageClass::StaticMember(Access::Public) => b'2',
+            });
+            key_type(key, ty);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2124,7 +2688,8 @@ mod tests {
             let (_, answer) = both(name, &limits);
             let (_, structure) = answer.unwrap_or_else(|e| panic!("`{name}`: the text: {e}"));
             match structure {
-                Err(StructureRefusal::Limit { reason }) => {
+                Err(StructureRefusal::Limit { limit, reason }) => {
+                    assert_eq!(limit, LimitKind::Work, "`{name}`: {reason}");
                     assert!(reason.contains("work"), "`{name}`: {reason}");
                 }
                 other => panic!("`{name}`: {other:?}"),

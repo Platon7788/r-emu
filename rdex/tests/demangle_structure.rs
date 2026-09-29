@@ -29,7 +29,7 @@ fn refusal_key(refusal: &StructureRefusal) -> String {
             format!("not a function or variable: {kind:?}")
         }
         StructureRefusal::Unmodelled { construct } => format!("unmodelled: {construct:?}"),
-        StructureRefusal::Limit { reason } => format!("limit: {reason}"),
+        StructureRefusal::Limit { limit, reason, .. } => format!("limit: {limit:?}: {reason}"),
         StructureRefusal::TextMismatch { .. } => "TEXT MISMATCH".to_string(),
         other => format!("{other:?}"),
     }
@@ -252,26 +252,28 @@ fn void_variadic_and_noexcept_are_told_apart() {
 
 #[test]
 fn thunks_carry_their_adjustment() {
-    assert_eq!(
+    assert!(matches!(
         function("?f@D@@W7EAAXXZ").class.thunk,
-        Some(Thunk::Adjustor { this_offset: 8 })
-    );
-    assert_eq!(
+        Some(Thunk::Adjustor { this_offset: 8, .. })
+    ));
+    assert!(matches!(
         function("?f@D@@$4PPPPPPPM@A@EAAXXZ").class.thunk,
         Some(Thunk::Vtordisp {
             vtordisp_offset: -4,
-            this_offset: 0
+            this_offset: 0,
+            ..
         })
-    );
-    assert_eq!(
+    ));
+    assert!(matches!(
         function("?f@D@@$R4A@B@PPPPPPPM@7EAAXXZ").class.thunk,
         Some(Thunk::VtordispEx {
             vbptr_offset: 0,
             vbase_offset: 1,
             vtordisp_offset: -4,
-            this_offset: 8
+            this_offset: 8,
+            ..
         })
-    );
+    ));
 }
 
 #[test]
@@ -372,15 +374,13 @@ fn special_members_and_scopes_are_named_by_kind() {
         })
     ));
     let anonymous = function("?f@?A0x1234abcd@@YAXXZ");
-    assert_eq!(
-        anonymous.name.components[0],
-        NameComponent::AnonymousNamespace {
-            key: "0x1234abcd".into()
-        }
-    );
+    assert!(matches!(
+        &anonymous.name.components[0],
+        NameComponent::AnonymousNamespace { key, .. } if key == "0x1234abcd"
+    ));
     let local = variable("?x@?1??f@@YAXXZ@4HA");
     assert_eq!(local.storage, StorageClass::FunctionLocalStatic);
-    let NameComponent::LocalScope { scope, index } = &local.name.components[0] else {
+    let NameComponent::LocalScope { scope, index, .. } = &local.name.components[0] else {
         panic!("{local:?}")
     };
     assert_eq!(*index, 2);
@@ -397,6 +397,7 @@ fn special_members_and_scopes_are_named_by_kind() {
         kind,
         symbol,
         offsets,
+        ..
     } = &args[0]
     else {
         panic!("{args:?}")
@@ -726,7 +727,7 @@ fn every_witnessed_declaration_has_the_structure_it_was_declared_with() {
         );
         assert_eq!(f.class.member.map(|m| m.kind), kind, "`{mangled}`");
         let offset = match f.class.thunk {
-            Some(Thunk::Adjustor { this_offset }) => Some(this_offset),
+            Some(Thunk::Adjustor { this_offset, .. }) => Some(this_offset),
             None => None,
             other => panic!("`{mangled}`: {other:?}"),
         };
@@ -913,13 +914,18 @@ fn every_operator_code_is_its_own_operator() {
     ];
     for (code, operator) in codes {
         let name = format!("?{code}S@@QEAAXXZ");
+        // The key encodes the operator by its mangling code.
+        assert_eq!(operator.code(), code, "`{name}`");
         let f = function(&name);
-        assert_eq!(
-            f.name.components.last(),
-            Some(&NameComponent::Operator {
-                operator,
-                template_arguments: None
-            }),
+        assert!(
+            matches!(
+                f.name.components.last(),
+                Some(NameComponent::Operator {
+                    operator: o,
+                    template_arguments: None,
+                    ..
+                }) if *o == operator
+            ),
             "`{name}`"
         );
         assert!(
@@ -943,12 +949,283 @@ fn every_operator_code_is_its_own_operator() {
     else {
         panic!("{pair:?}")
     };
+    assert!(
+        matches!(
+            &args[0],
+            TemplateArgument::Symbol {
+                kind: SymbolArgumentKind::DataMember,
+                symbol: None,
+                offsets,
+                ..
+            } if *offsets == [1, 2]
+        ),
+        "{args:?}"
+    );
+}
+
+// ── The canonical key (fix round 1, I1) ────────────────────────────────────
+
+use rdex::demangle::msvc_signature::KEY_VERSION;
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Each name's key, byte for byte, as `msvc_signature.rs`'s "The canonical
+/// key" section documents it; written by hand from that grammar, not taken
+/// from the code. A change to any of these is a change to every key VectRE
+/// has stored: it needs a `KEY_VERSION` bump, and a new row set here.
+const GOLDEN_KEYS: &[(u32, &str, &str)] = &[
+    // public: int __cdecl S::f(int)const
+    (
+        1,
+        "?f@S@@QEBAHH@Z",
+        "52534947 01000000 41 49 43 01000000 69 01000000 53 2d 01 2d 00 62 01000000 48 00 01000000 62 01000000 48 00",
+    ),
+    // void __cdecl fp(int (__cdecl*)(int))
+    (
+        1,
+        "?fp@@YAXP6AHH@Z@Z",
+        "52534947 01000000 41 46 2d 00 2d 00 62 01000000 58 00 01000000 70 50 00 2d 66 41 00 2d 00 62 01000000 48 00 01000000 62 01000000 48 00",
+    ),
+    // void __cdecl t(class std::vector<int>)
+    (
+        1,
+        "?t@@YAXV?$vector@H@std@@@Z",
+        "52534947 01000000 41 46 2d 00 2d 00 62 01000000 58 00 01000000 63 56 02000000 69 03000000 737464 2d 69 06000000 766563746f72 3c 01000000 74 62 01000000 48 00 00",
+    ),
+    // public: void __cdecl S::r(int,...)&&
+    (
+        1,
+        "?r@S@@QEHAAXHZZ",
+        "52534947 01000000 41 49 43 01000000 69 01000000 53 2d 00 48 01 62 01000000 58 00 01000000 62 01000000 48 00",
+    ),
+    // public: void __cdecl S::f(void)const volatile __unaligned __restrict:
+    // every bit of `this`'s qualifiers (the mutation sweep, fix round 1)
+    (
+        1,
+        "?f@S@@QEIFDAXXZ",
+        "52534947 01000000 41 49 43 01000000 69 01000000 53 2d 0f 2d 00 62 01000000 58 00 00000000",
+    ),
+    // void __cdecl f(class A<&int x>): a symbol template argument, its
+    // variable's name, storage and type
+    (
+        1,
+        "?f@@YAXV?$A@$1?x@@3HA@@@Z",
+        "52534947 01000000 41 46 2d 00 2d 00 62 01000000 58 00 01000000 63 56 01000000 69 01000000 41 3c 01000000 73 31 44 01000000 69 01000000 78 2d 33 62 01000000 48 00 00000000 00",
+    ),
+];
+
+#[test]
+fn the_key_is_its_documented_bytes() {
     assert_eq!(
-        args[0],
-        TemplateArgument::Symbol {
-            kind: SymbolArgumentKind::DataMember,
-            symbol: None,
-            offsets: vec![1, 2]
+        KEY_VERSION, 1,
+        "KEY_VERSION moved: every stored key moves with it; GOLDEN_KEYS must hold the new version's bytes"
+    );
+    for &(version, name, golden) in GOLDEN_KEYS {
+        assert_eq!(
+            version, KEY_VERSION,
+            "`{name}`: a golden row of another version"
+        );
+        let golden: String = golden.chars().filter(|c| !c.is_whitespace()).collect();
+        assert_eq!(hex(&function(name).key_bytes()), golden, "`{name}`");
+    }
+}
+
+#[test]
+fn the_key_holds_identity_and_nothing_else() {
+    let key = |name: &str| function(name).key_bytes();
+    // Not in the key: the function's own name, the pointer width, an
+    // anonymous namespace's key, far, access, a thunk's adjustment and
+    // noexcept.
+    for (a, b, why) in [
+        ("?f@@YAXH@Z", "?g@ns@@YAXH@Z", "the name"),
+        ("?f@@YAXPEAH@Z", "?f@@YAXPAH@Z", "is_pointer64"),
+        (
+            "?f@@YAXVC@?A0x1@@@Z",
+            "?f@@YAXVC@?A0x2@@@Z",
+            "an anonymous namespace's key",
+        ),
+        ("?f@@YAXXZ", "?f@@ZAXXZ", "far"),
+        ("?f@S@@QEAAXXZ", "?f@S@@AEAAXXZ", "access"),
+        ("?f@D@@UEAAXXZ", "?f@D@@W7EAAXXZ", "a thunk's adjustment"),
+        ("?f@@YAXXZ", "?f@@YAXX_E", "noexcept"),
+    ] {
+        assert_eq!(key(a), key(b), "{why}: `{a}` and `{b}`");
+    }
+    // In the key: each field the encoding lists.
+    for (a, b, why) in [
+        ("?f@@YAXXZ", "?f@@YGXXZ", "the calling convention"),
+        ("?f@@YAXH@Z", "?f@@YAXI@Z", "a parameter type"),
+        ("?f@@YAXH@Z", "?f@@YAXHH@Z", "the parameter count"),
+        ("?f@@YAHXZ", "?f@@YAIXZ", "the return type"),
+        ("?f@@YAXH@Z", "?f@@YAXHZZ", "variadic"),
+        ("?f@S@@QEAAXXZ", "?f@T@@QEAAXXZ", "the class"),
+        ("?f@S@@QEAAXXZ", "?f@S@@UEAAXXZ", "the member kind"),
+        ("?f@S@@QEAAXXZ", "?f@S@@SAXXZ", "static"),
+        ("?f@@YAXXZ", "?f@S@@SAXXZ", "free or member"),
+        ("?f@S@@QEAAXXZ", "?f@S@@QEBAXXZ", "const this"),
+        ("?f@S@@QEAAXXZ", "?f@S@@QEGAAXXZ", "the ref-qualifier"),
+        ("?f@@YAXPEAH@Z", "?f@@YAXPEBH@Z", "a pointee's cv"),
+        ("?f@@YAXPEAH@Z", "?f@@YAXAEAH@Z", "pointer or reference"),
+        (
+            "?f@@YAXVC@?A0x1@@@Z",
+            "?f@@YAXVC@@@Z",
+            "an anonymous namespace itself",
+        ),
+    ] {
+        assert_ne!(key(a), key(b), "{why}: `{a}` and `{b}`");
+    }
+}
+
+/// The shape of the value the key reads: every field and variant line of
+/// `msvc_signature.rs`'s types. A field or a variant added changes it; the
+/// test then asks whether it joins the key. If it does, it is encoded and
+/// `KEY_VERSION` goes up (with `GOLDEN_KEYS`); if it does not, it is named
+/// in the key's "Left out" list; either way the new shape is pinned here,
+/// next to the version it was decided under.
+const KEY_SHAPE: (u32, u64) = (1, 0x85b1_c580_7f99_51d1);
+
+#[test]
+fn a_new_field_is_decided_for_the_key() {
+    let source = include_str!("../src/demangle/msvc_signature.rs").replace("\r\n", "\n");
+    let types = &source[..source
+        .find("// ── Building the structure")
+        .expect("the section marker")];
+    // Every line inside a `pub struct` or `pub enum` block, doc comments
+    // and attributes aside: the fields and variants, and nothing of the
+    // `impl` blocks between them (so a changed function body is not a
+    // changed shape).
+    let mut inside = false;
+    let mut kept = Vec::new();
+    for line in types.lines().map(str::trim_end) {
+        if line.starts_with("pub struct ") || line.starts_with("pub enum ") {
+            inside = line.ends_with('{');
+            kept.push(line);
+            continue;
         }
+        if line == "}" {
+            inside = false;
+            continue;
+        }
+        let t = line.trim_start();
+        if inside && !t.is_empty() && !t.starts_with("//") && !t.starts_with("#[") {
+            kept.push(line);
+        }
+    }
+    let shape = kept.join("\n");
+    let digest = shape.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
+    assert_eq!(
+        KEY_SHAPE,
+        (KEY_VERSION, digest),
+        "the structure's shape moved (a field or variant was added, removed or renamed). Decide whether it joins the key: if it does, encode it in `key_bytes`, bump KEY_VERSION and write the new GOLDEN_KEYS; if not, name it under the key's \"Left out\" list. Then pin the new shape here as (KEY_VERSION, {digest:#x}). The shape read:\n{shape}"
+    );
+}
+
+// ── Fields the text check cannot see (fix round 1, M1) ─────────────────────
+
+/// `is_pointer64` is not in the text (dbghelp's ` __ptr64` is dropped), so
+/// the run-time text check cannot see it. Held here instead: over the
+/// sample, a member function's `this` and every data pointer in its signature
+/// agree on it (one binary's manglings are all 32-bit or all 64-bit), a
+/// `__thiscall` member (x86 only) is never 64-bit, and both kinds occur.
+#[test]
+fn pointer_width_is_consistent_over_the_sample() {
+    fn pointers(t: &MsvcType, out: &mut Vec<bool>) {
+        match t {
+            // A function pointer's mangling (`P6`, `P8`) carries no width
+            // marker, so only data pointers are compared.
+            MsvcType::Pointer(p) if matches!(p.pointee, MsvcType::Function(_)) => {}
+            MsvcType::Pointer(p) => {
+                out.push(p.qualifiers.is_pointer64);
+                pointers(&p.pointee, out);
+            }
+            MsvcType::Array(a) => pointers(&a.element, out),
+            _ => {}
+        }
+    }
+    let (mut wide, mut narrow, mut mixed) = (0usize, 0usize, Vec::new());
+    for name in SAMPLE.lines().filter(|l| l.starts_with('?')) {
+        let Ok(answer) = msvc_structured(name) else {
+            continue;
+        };
+        let Ok(MsvcSymbol::Function(f)) = answer.structure else {
+            continue;
+        };
+        let Some(member) = f.class.member else {
+            continue;
+        };
+        if member.kind == MemberKind::Static {
+            continue;
+        }
+        let this64 = f.signature.this_qualifiers.is_pointer64;
+        if f.signature.calling_convention == CallingConvention::Thiscall {
+            assert!(
+                !this64,
+                "`{name}`: a __thiscall member with a 64-bit `this`"
+            );
+        }
+        let mut widths = Vec::new();
+        for t in f
+            .signature
+            .parameters
+            .iter()
+            .chain(&f.signature.return_type)
+        {
+            pointers(t, &mut widths);
+        }
+        if widths.iter().any(|&w| w != this64) {
+            mixed.push(name.to_string());
+        }
+        if this64 {
+            wide += 1;
+        } else {
+            narrow += 1;
+        }
+    }
+    eprintln!(
+        "members: {wide} with a 64-bit this, {narrow} 32-bit, {} mixed",
+        mixed.len()
+    );
+    assert!(
+        wide > 10_000 && narrow > 100,
+        "{wide} 64-bit, {narrow} 32-bit"
+    );
+    assert!(
+        mixed.is_empty(),
+        "{} members whose pointers disagree with `this` on width:\n{}",
+        mixed.len(),
+        mixed
+            .iter()
+            .take(20)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+}
+
+// ── The mutation lab's input is the file in the tree (fix round 1, M3) ─────
+
+/// `vendor/undname/mutants.recorded` records the digest of the
+/// `msvc_signature.rs` its rdex survivors were measured on; a changed file
+/// is an unmeasured one until the sweep is re-run
+/// (`rdex/tests/demangle_oracle/mutation_lab.sh`) and the digest moved.
+#[test]
+fn the_mutation_record_measured_this_file() {
+    let record = include_str!("../../vendor/undname/mutants.recorded");
+    let source = include_str!("../src/demangle/msvc_signature.rs").replace("\r\n", "\n");
+    let digest = source.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
+    let recorded = record
+        .lines()
+        .find_map(|l| l.strip_prefix("measured: rdex/src/demangle/msvc_signature.rs fnv1a64 "))
+        .expect("mutants.recorded names the msvc_signature.rs it measured");
+    assert_eq!(
+        recorded.trim(),
+        format!("{digest:016x}"),
+        "rdex/src/demangle/msvc_signature.rs is not the file the mutation sweep measured: re-run rdex/tests/demangle_oracle/mutation_lab.sh, record the survivors and this digest"
     );
 }

@@ -219,6 +219,15 @@ pub fn demangle(input: &[u8]) -> Result<Usage, String> {
         measure(|| {
             let answer = rdex::demangle::any(&name);
             let structured = msvc.then(|| rdex::demangle::msvc_structured(&name));
+            // Fix round 1 (I1): the canonical key is built in the same
+            // measurement, so its bytes are held to the same bounds.
+            if let Some(Ok(Ok(rdex::demangle::msvc_signature::MsvcSymbol::Function(f)))) =
+                structured
+                    .as_ref()
+                    .map(|s| s.as_ref().map(|s| &s.structure))
+            {
+                std::hint::black_box(f.key_bytes());
+            }
             (answer, structured)
         })
     });
