@@ -28,7 +28,7 @@ const FILES: &[&str] = &[
 
 fn run(name: &str, limits: &Limits) -> (undname::Result<()>, Usage) {
     let mut out = String::new();
-    undname::demangle_into_measured(name, Flags::empty(), limits, &mut out)
+    undname::demangle_into_measured(name, Flags::LLVM_STYLE, limits, &mut out)
 }
 
 /// The LLVM inputs that demangle under the defaults.

@@ -348,8 +348,8 @@ bitflags::bitflags! {
         /// let input = "?func@MyClass@@UEAAHHH@Z";
         /// let without_flag = undname::demangle(input, Flags::default()).unwrap();
         /// let with_flag = undname::demangle(input, Flags::NO_CALLING_CONVENTION).unwrap();
-        /// assert_eq!(without_flag, "public: virtual int __cdecl MyClass::func(int, int)");
-        /// assert_eq!(with_flag,    "public: virtual int MyClass::func(int, int)");
+        /// assert_eq!(without_flag, "public: virtual int __cdecl MyClass::func(int,int)");
+        /// assert_eq!(with_flag,    "public: virtual int MyClass::func(int,int)");
         /// ```
         const NO_CALLING_CONVENTION = 1 << 0;
 
@@ -362,8 +362,8 @@ bitflags::bitflags! {
         /// let input = "?x@@3PEAVty@@EA";
         /// let without_flag = undname::demangle(input, Flags::default()).unwrap();
         /// let with_flag = undname::demangle(input, Flags::NO_TAG_SPECIFIER).unwrap();
-        /// assert_eq!(without_flag, "class ty *x");
-        /// assert_eq!(with_flag,    "ty *x");
+        /// assert_eq!(without_flag, "class ty * x");
+        /// assert_eq!(with_flag,    "ty * x");
         /// ```
         const NO_TAG_SPECIFIER = 1 << 1;
 
@@ -376,8 +376,8 @@ bitflags::bitflags! {
         /// let input = "?func@MyClass@@UEAAHHH@Z";
         /// let without_flag = undname::demangle(input, Flags::default()).unwrap();
         /// let with_flag = undname::demangle(input, Flags::NO_ACCESS_SPECIFIER).unwrap();
-        /// assert_eq!(without_flag, "public: virtual int __cdecl MyClass::func(int, int)");
-        /// assert_eq!(with_flag,    "virtual int __cdecl MyClass::func(int, int)");
+        /// assert_eq!(without_flag, "public: virtual int __cdecl MyClass::func(int,int)");
+        /// assert_eq!(with_flag,    "virtual int __cdecl MyClass::func(int,int)");
         /// ```
         const NO_ACCESS_SPECIFIER = 1 << 2;
 
@@ -390,8 +390,8 @@ bitflags::bitflags! {
         /// let input = "?func@MyClass@@UEAAHHH@Z";
         /// let without_flag = undname::demangle(input, Flags::default()).unwrap();
         /// let with_flag = undname::demangle(input, Flags::NO_MEMBER_TYPE).unwrap();
-        /// assert_eq!(without_flag, "public: virtual int __cdecl MyClass::func(int, int)");
-        /// assert_eq!(with_flag,    "public: int __cdecl MyClass::func(int, int)");
+        /// assert_eq!(without_flag, "public: virtual int __cdecl MyClass::func(int,int)");
+        /// assert_eq!(with_flag,    "public: int __cdecl MyClass::func(int,int)");
         /// ```
         const NO_MEMBER_TYPE = 1 << 3;
 
@@ -401,8 +401,8 @@ bitflags::bitflags! {
         /// let input = "?func@MyClass@@UEAAHHH@Z";
         /// let without_flag = undname::demangle(input, Flags::default()).unwrap();
         /// let with_flag = undname::demangle(input, Flags::NO_RETURN_TYPE).unwrap();
-        /// assert_eq!(without_flag, "public: virtual int __cdecl MyClass::func(int, int)");
-        /// assert_eq!(with_flag,    "public: virtual __cdecl MyClass::func(int, int)");
+        /// assert_eq!(without_flag, "public: virtual int __cdecl MyClass::func(int,int)");
+        /// assert_eq!(with_flag,    "public: virtual __cdecl MyClass::func(int,int)");
         /// ```
         const NO_RETURN_TYPE = 1 << 4;
 
@@ -415,7 +415,7 @@ bitflags::bitflags! {
         /// let input = "?x@@3PEAEEA";
         /// let without_flag = undname::demangle(input, Flags::default()).unwrap();
         /// let with_flag = undname::demangle(input, Flags::NO_VARIABLE_TYPE).unwrap();
-        /// assert_eq!(without_flag, "unsigned char *x");
+        /// assert_eq!(without_flag, "unsigned char * x");
         /// assert_eq!(with_flag,    "x");
         /// ```
         const NO_VARIABLE_TYPE = 1 << 5;
@@ -426,7 +426,7 @@ bitflags::bitflags! {
         /// let input = "?world@hello@@QEDAXXZ";
         /// let without_flag = undname::demangle(input, Flags::default()).unwrap();
         /// let with_flag = undname::demangle(input, Flags::NO_THISTYPE).unwrap();
-        /// assert_eq!(without_flag, "public: void __cdecl hello::world(void) const volatile");
+        /// assert_eq!(without_flag, "public: void __cdecl hello::world(void)const volatile");
         /// assert_eq!(with_flag,    "public: void __cdecl hello::world(void)");
         /// ```
         const NO_THISTYPE = 1 << 6;
@@ -437,8 +437,8 @@ bitflags::bitflags! {
         /// let input = "?foo_piad@@YAXPIAD@Z";
         /// let without_flag = undname::demangle(input, Flags::default()).unwrap();
         /// let with_flag = undname::demangle(input, Flags::NO_LEADING_UNDERSCORES).unwrap();
-        /// assert_eq!(without_flag, "void __cdecl foo_piad(char *__restrict)");
-        /// assert_eq!(with_flag,    "void cdecl foo_piad(char *restrict)");
+        /// assert_eq!(without_flag, "void __cdecl foo_piad(char * __restrict)");
+        /// assert_eq!(with_flag,    "void cdecl foo_piad(char * restrict)");
         /// ```
         const NO_LEADING_UNDERSCORES = 1 << 7;
 
@@ -448,7 +448,7 @@ bitflags::bitflags! {
         /// let input = "?f@@YAXPEIFAH@Z";
         /// let without_flag = undname::demangle(input, Flags::default()).unwrap();
         /// let with_flag = undname::demangle(input, Flags::NO_MS_KEYWORDS).unwrap();
-        /// assert_eq!(without_flag, "void __cdecl f(int __unaligned *__restrict)");
+        /// assert_eq!(without_flag, "void __cdecl f(int __unaligned * __restrict)");
         /// assert_eq!(with_flag,    "void f(int *)");
         /// ```
         const NO_MS_KEYWORDS = 1 << 8;
@@ -459,7 +459,7 @@ bitflags::bitflags! {
         /// let input = "?world@hello@@QEDAXXZ";
         /// let without_flag = undname::demangle(input, Flags::default()).unwrap();
         /// let with_flag = undname::demangle(input, Flags::NAME_ONLY).unwrap();
-        /// assert_eq!(without_flag, "public: void __cdecl hello::world(void) const volatile");
+        /// assert_eq!(without_flag, "public: void __cdecl hello::world(void)const volatile");
         /// assert_eq!(with_flag,    "hello::world");
         /// ```
         const NAME_ONLY = 1 << 9;
@@ -482,10 +482,64 @@ bitflags::bitflags! {
         /// assert_eq!(undname::demangle(".?AUStruct@@", flags).unwrap(), "struct Struct");
         /// ```
         const NO_DECORATIVE_RTTI_TYPE_DESCRIPTOR = 1 << 11;
+
+        /// rdex (phase C): render in LLVM's spelling ([`OutputStyle::Llvm`]),
+        /// `llvm-undname`'s text byte for byte, instead of the default
+        /// [`OutputStyle::Dbghelp`]. The parse is the same; only the output
+        /// code reads this. Set it with [`Flags::with_style`].
+        /// ```rust
+        /// use undname::{Flags, OutputStyle};
+        /// let name = "?f@@YAXPEAHH@Z";
+        /// assert_eq!(undname::demangle(name, Flags::empty()).unwrap(), "void __cdecl f(int *,int)");
+        /// let llvm = Flags::empty().with_style(OutputStyle::Llvm);
+        /// assert_eq!(undname::demangle(name, llvm).unwrap(), "void __cdecl f(int *, int)");
+        /// ```
+        const LLVM_STYLE = 1 << 12;
     }
 }
 
+/// rdex (phase C): the spelling a rendering uses. The parse, the limits and
+/// the meaning are the same in both; the style changes only how the output
+/// code spells what it writes.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum OutputStyle {
+    /// `UnDecorateSymbolName(UNDNAME_COMPLETE)`'s spelling (dbghelp, `WinDbg`,
+    /// dumpbin), without the ` __ptr64` it writes after each 64-bit pointer:
+    /// `,` between arguments, `> >`, `int * x`, `` `scalar deleting
+    /// destructor' ``, `` `string' `` for a string literal. The default.
+    #[default]
+    Dbghelp,
+    /// `llvm-undname`'s spelling, as undname 2.1.2 and LLVM's own tests
+    /// write it: `, `, `>>`, `int *x`, `` `scalar deleting dtor' ``, a string
+    /// literal's contents.
+    Llvm,
+}
+
 impl Flags {
+    /// The [`OutputStyle`] these flags render in.
+    #[must_use]
+    pub fn style(self) -> OutputStyle {
+        if self.contains(Self::LLVM_STYLE) {
+            OutputStyle::Llvm
+        } else {
+            OutputStyle::Dbghelp
+        }
+    }
+
+    /// These flags, rendering in `style`.
+    #[must_use]
+    pub fn with_style(self, style: OutputStyle) -> Self {
+        match style {
+            OutputStyle::Dbghelp => self - Self::LLVM_STYLE,
+            OutputStyle::Llvm => self | Self::LLVM_STYLE,
+        }
+    }
+
+    /// Whether the output is in [`OutputStyle::Dbghelp`].
+    #[must_use]
+    pub(crate) fn dbghelp(self) -> bool {
+        !self.contains(Self::LLVM_STYLE)
+    }
     #[must_use]
     fn no_calling_convention(self) -> bool {
         self.contains(Self::NO_CALLING_CONVENTION)

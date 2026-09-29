@@ -59,10 +59,57 @@ as not applying, with the reason. A fix that does not come from LLVM (a bound,
 or a correction measured against dbghelp) says so, names the evidence it rests
 on, and carries its own test.
 
+## Output style
+
+The parse is one; the spelling of what it renders is a choice, `OutputStyle`,
+a bit of the flags (`Flags::LLVM_STYLE`, set with `Flags::with_style`). The
+output code alone reads it: no parser change, no global state, the limits and
+budgets the same in both.
+
+- **`OutputStyle::Dbghelp`, the default, and what rdex uses.**
+  `UnDecorateSymbolName(UNDNAME_COMPLETE)`'s text, the text WinDbg and dumpbin
+  show, without the ` __ptr64` dbghelp writes after each 64-bit pointer. Over
+  DEMANGLE-EVAL's 1,221,711 names, 1,215,600 of the 1,216,027 dbghelp answers
+  are its text exactly (99.965%); the rest are named, with who is right, in
+  `docs/demangle-eval-2026-09.md` and in rdex's gate sample.
+- **`OutputStyle::Llvm`.** Today's LLVM spelling, byte for byte the output
+  before the style existed (checked over the whole corpus: 1,221,711 names
+  identical). LLVM's own tests (`tests/llvm.rs`), upstream's (`src/tests.rs`)
+  and the equivalence test against 2.1.2 run in it.
+
+Each difference is a named rule in the output code, pinned by
+`tests/dbghelp_style.rs` with dbghelp's text (10.0.28000.2526):
+
+| rule | Llvm | Dbghelp |
+|---|---|---|
+| arguments and template arguments | `f(int, int)` | `f(int,int)` |
+| nested template closers | `A<B<int>>` | `A<B<int> >` |
+| pointer and reference operators | `int **`, `int *x` | `int * *`, `int * x` |
+| a value's cv, a pointer's cv | `<int const>`, `int const *`, `int *const`, `char *const __restrict` | `<int const >`, `int const *`, `int * const`, `char * __restrict const` |
+| inside a function pointer | `(__cdecl *)`, `(__cdecl *const)` | `(__cdecl*)`, `(__cdecl*const)`, `(__cdecl**)`, `(__thiscall S::*)`, `(__cdecl*__cdecl f(void))` |
+| `this` qualifiers | `(void) const`, `(void) &` | `(void)const` (64-bit), `(void)const ` (32-bit), `(void)& ` |
+| special member names | `` `scalar deleting dtor' `` | `` `scalar deleting destructor' ``, `` `eh vector ...' `` |
+| thunks | `[thunk]: public: ... `adjustor{8}'(void)` | `[thunk]:public: ... `adjustor{8}' (void)`, `vtordisp{4294967292,0}`, `` `vcall'{8,{flat}}' }' `` |
+| RTTI | `(0, -1, 0, 64)`, `int `RTTI Type Descriptor'[]` | `(0,-1,0,64)`, `int [0] `RTTI Type Descriptor'` |
+| string literals | their contents | `` `string' `` |
+| array bounds | `unsigned char[]` | `unsigned char [0]` |
+| local names | `` `extern "C" f' ``, `local static guard'{2}` | `` `f' ``, `local static guard'{2}'`, `unsigned int` before a hidden guard |
+| dynamic initializers | ``dynamic atexit destructor for '`f'::`2'::x'' `` | `` `f'::`2'::`dynamic atexit destructor for 'x'' `` |
+| conversion operators | `public: int __cdecl S::operator int(void)` | `public: __cdecl S::operator int(void)` |
+| operator names, conventions | `operator ""_deg`, `__attribute__((__swiftcall__))` | `operator "" _deg`, `__swift_1` |
+
+The differences dbghelp keeps and this style does not follow are meaning,
+not spelling: dbghelp takes a variable's top-level cv from its storage class
+and drops a pointer letter's own (Q/R/S), and drops a return value's; it reads
+calling convention `C` as `__preserve_none` and misreads `?IJ@` local-scope
+numbers. `rdex/tests/demangle_oracle/known.tsv` names each, with who is
+right.
+
 ## What changed from 2.1.2
 
 Every change is its own commit in the fork's history, each with its
-measurement. Rendering differs from 2.1.2 only in the classes below; over
+measurement. Rendering differs from 2.1.2 only in the classes below (in
+`OutputStyle::Llvm`; the default style is above); over
 DEMANGLE-EVAL's 1,221,711 real names that is 422 names, every one in a named
 class (the equivalence harness, `D:\wund\eval` in phase A). The standing
 subset is `tests/upstream_equivalence.rs`: 12,638 of those names, the 422 and
@@ -192,12 +239,18 @@ measured no slower, and the crate is `#![forbid(unsafe_code)]`.
   name checked against dbghelp.
 - `tests/mutation_survivors.rs`: a test for each mutant that survived on a
   path real names reach and is observable (`mutants.recorded`).
+- `tests/dbghelp_style.rs`: every rule of the default style, with dbghelp's
+  text. `src/tests.rs`, `tests/llvm.rs`, `tests/llvm_flags.rs`,
+  `tests/dbghelp_fixes.rs`, `tests/unreached_paths.rs`, `tests/budgets.rs`,
+  `tests/mutation_survivors.rs` and the equivalence test run in
+  `OutputStyle::Llvm`, the spelling their expectations were written in.
 
 Outside the crate, in rdex: the gate's dbghelp leg
 (`rdex/tests/demangle_host_oracle.rs`, `RDEX_REQUIRE_DEMANGLE_ORACLE`) holds
-`rdex::demangle::msvc` to `UnDecorateSymbolName` over a digest-pinned
-49,992-name sample, every disagreement named in
-`rdex/tests/demangle_oracle/known.tsv`; `cargo xtask demangle-eval --corpus
+`rdex::demangle::msvc` to `UnDecorateSymbolName`'s text exactly over a
+digest-pinned 49,992-name sample, every name that is not exact named in
+`rdex/tests/demangle_oracle/known.tsv` with who is right and the digest of
+rdex's answer; `cargo xtask demangle-eval --corpus
 <dir>` runs the whole corpus off-line; the fuzz target `demangle` reaches this
 crate through `rdex::demangle::any`, and its findings replay in
 `rdex/tests/fuzz_regressions.rs`; `mutants.recorded` is the mutation sweep.
@@ -247,6 +300,9 @@ one.
    with it) or not applying, with the reason.
 3. Copy `invalid-manglings.test` and every `ms-*.test` at `<tag>` over
    `tests/llvm/`, unchanged, and run `cargo test -p rdex-undname --test llvm`.
+   The test runs in `OutputStyle::Llvm`, LLVM's spelling, so a CHECK line
+   compares byte for byte; a port that changes what the output code writes
+   must keep the default style's `tests/dbghelp_style.rs` green too.
    A check that fails is either a change still to port or a divergence listed
    in `tests/llvm.rs` with its reason; nothing else.
 4. Move the tag in the Provenance table and under "Version", and in the xtask

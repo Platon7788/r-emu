@@ -96,14 +96,29 @@ impl Qualifiers {
         space_after: bool,
     ) -> Result<()> {
         if self != Self::Q_None {
+            // rdex (phase C): dbghelp writes a pointer's own qualifiers with a
+            // blank before (`int * const`), and a value's with a blank after
+            // as well (`int const *`, `<int const >`, `f(int const )`).
+            let dbghelp_value = flags.dbghelp() && space_before && !space_after;
+            let space_before = space_before || (flags.dbghelp() && !space_after);
             let len_before = ob.len_bytes();
+            // rdex (phase C): on a pointer, dbghelp writes `__restrict` first
+            // (`char * __restrict const`).
+            let dbghelp_pointer = flags.dbghelp() && !dbghelp_value && !space_after;
+            let space_before = if dbghelp_pointer {
+                self.output_if_present(ob, flags, SingleQualifier::Restrict, space_before)?
+            } else {
+                space_before
+            };
             let space_before =
                 self.output_if_present(ob, flags, SingleQualifier::Const, space_before)?;
             let space_before =
                 self.output_if_present(ob, flags, SingleQualifier::Volatile, space_before)?;
-            self.output_if_present(ob, flags, SingleQualifier::Restrict, space_before)?;
+            if !dbghelp_pointer {
+                self.output_if_present(ob, flags, SingleQualifier::Restrict, space_before)?;
+            }
             let len_after = ob.len_bytes();
-            if space_after && len_after > len_before {
+            if (space_after || dbghelp_value) && len_after > len_before {
                 write!(ob, " ")?;
             }
         }
@@ -118,7 +133,10 @@ impl Qualifiers {
         mask: SingleQualifier,
         needs_space: bool,
     ) -> Result<bool> {
-        if !self.contains(mask.into()) {
+        // rdex (phase C): a qualifier that prints nothing takes no blank.
+        if !self.contains(mask.into())
+            || (matches!(mask, SingleQualifier::Restrict) && flags.no_ms_keywords())
+        {
             return Ok(needs_space);
         }
 
@@ -170,7 +188,15 @@ pub(crate) enum CallingConv {
 
 impl CallingConv {
     pub(super) fn output(self, ob: &mut dyn Writer, flags: OutputFlags) -> Result<()> {
-        super::output_space_if_necessary(ob)?;
+        if flags.dbghelp() {
+            // rdex (phase C): `[thunk]: __cdecl`, a blank after anything but
+            // a blank or `(`.
+            if !matches!(ob.last_char(), Some(' ' | '(' | '*' | '`') | None) {
+                write!(ob, " ")?;
+            }
+        } else {
+            super::output_space_if_necessary(ob, flags)?;
+        }
         let cc = if flags.no_leading_underscores() {
             match self {
                 CallingConv::Cdecl => "cdecl",
@@ -181,6 +207,8 @@ impl CallingConv {
                 CallingConv::Eabi => "eabi",
                 CallingConv::Vectorcall => "vectorcall",
                 CallingConv::Clrcall => "clrcall",
+                CallingConv::Swift if flags.dbghelp() => "swift_1",
+                CallingConv::SwiftAsync if flags.dbghelp() => "swift_3",
                 CallingConv::Swift => "__attribute__((__swiftcall__)) ",
                 CallingConv::SwiftAsync => "__attribute__((__swiftasynccall__)) ",
             }
@@ -194,6 +222,9 @@ impl CallingConv {
                 CallingConv::Eabi => "__eabi",
                 CallingConv::Vectorcall => "__vectorcall",
                 CallingConv::Clrcall => "__clrcall",
+                // rdex (phase C): dbghelp's names for Swift's conventions.
+                CallingConv::Swift if flags.dbghelp() => "__swift_1",
+                CallingConv::SwiftAsync if flags.dbghelp() => "__swift_3",
                 CallingConv::Swift => "__attribute__((__swiftcall__)) ",
                 CallingConv::SwiftAsync => "__attribute__((__swiftasynccall__)) ",
             }

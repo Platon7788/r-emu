@@ -1,14 +1,16 @@
 //! rdex: the corrections measured against dbghelp (task DEMANGLE-UNDNAME, A4).
 //!
 //! Each expected string is dbghelp's (`UnDecorateSymbolNameW`, 10.0.28000,
-//! `UNDNAME_COMPLETE`) meaning, in this crate's spelling (`, ` between
-//! arguments, `>>`, `*x`, `dtor`, no `__ptr64`). DEMANGLE-EVAL found each
+//! `UNDNAME_COMPLETE`) meaning, in LLVM's spelling (`OutputStyle::Llvm`: `, `
+//! between arguments, `>>`, `*x`, `dtor`, no `__ptr64`); `dbghelp_style.rs`
+//! holds the same names to dbghelp's text exactly, in the default style.
+//! DEMANGLE-EVAL found each
 //! class on real names; the counts are over its 1,221,711-name corpus.
 
 use undname::Flags;
 
 fn demangle(name: &str) -> String {
-    undname::demangle(name, Flags::empty()).unwrap_or_else(|e| panic!("{name}: {e}"))
+    undname::demangle(name, Flags::LLVM_STYLE).unwrap_or_else(|e| panic!("{name}: {e}"))
 }
 
 /// 335 names. Function classes `G` and `H` are private adjustor thunks, which
@@ -75,7 +77,10 @@ fn an_array_type_descriptor_takes_the_array_marker() {
     // declarator" layout class).
     assert_eq!(demangle("??_R0$$BY0A@H@8"), "int `RTTI Type Descriptor'[]");
     assert_eq!(
-        undname::demangle(".$$BY0A@H", Flags::NO_DECORATIVE_RTTI_TYPE_DESCRIPTOR),
+        undname::demangle(
+            ".$$BY0A@H",
+            Flags::NO_DECORATIVE_RTTI_TYPE_DESCRIPTOR | Flags::LLVM_STYLE
+        ),
         Ok("int[]".to_string())
     );
 }

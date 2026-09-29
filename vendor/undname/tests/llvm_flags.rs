@@ -7,7 +7,7 @@
 use undname::Flags;
 
 fn demangle(name: &str, flags: Flags) -> String {
-    undname::demangle(name, flags).unwrap_or_else(|e| panic!("{name}: {e}"))
+    undname::demangle(name, flags | Flags::LLVM_STYLE).unwrap_or_else(|e| panic!("{name}: {e}"))
 }
 
 #[test]

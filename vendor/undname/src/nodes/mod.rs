@@ -68,10 +68,25 @@ pub(crate) use intermediate::{
 };
 use std::mem;
 
-fn output_space_if_necessary(ob: &mut dyn Writer) -> Result<()> {
+/// A blank before what comes next, if the text so far ends in a word or
+/// `>`; in [`OutputStyle::Dbghelp`](crate::OutputStyle::Dbghelp) also after
+/// `*` and `&` (dbghelp writes `int * x`, LLVM `int *x`).
+fn output_space_if_necessary(ob: &mut dyn Writer, flags: OutputFlags) -> Result<()> {
     if let Some(c) = ob.last_char()
-        && (c.is_alphanumeric() || c == '>')
+        && (c.is_alphanumeric()
+            || c == '>'
+            || (flags.dbghelp() && matches!(c, '*' | '&' | '$' | '_')))
     {
+        write!(ob, " ")?;
+    }
+    Ok(())
+}
+
+/// rdex (phase C): a blank, unless the text so far is empty or already ends
+/// in one. Dbghelp style writes a value's `const` as `const ` (with its
+/// blank after), so what follows must not add a second.
+fn output_blank_unless_blank(ob: &mut dyn Writer) -> Result<()> {
+    if ob.last_char().is_some_and(|c| c != ' ') {
         write!(ob, " ")?;
     }
     Ok(())

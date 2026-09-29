@@ -15,7 +15,8 @@
 use crate::Flags;
 
 fn do_test(mangled_name: &str, demangled_name: &str, partial_match: bool, flags: Flags) {
-    let result = crate::demangle(mangled_name, flags);
+    // rdex (phase C): these are LLVM's expectations, in its spelling.
+    let result = crate::demangle(mangled_name, flags | Flags::LLVM_STYLE);
     match result {
         Ok(haystack) => {
             let matched = if partial_match {
@@ -40,7 +41,7 @@ fn test(mangled_name: &str, demangled_name: &str) {
 #[test]
 fn test_invalid_manglings() {
     let test_invalid = |mangled_name: &str| {
-        let result = crate::demangle(mangled_name, Flags::default());
+        let result = crate::demangle(mangled_name, Flags::LLVM_STYLE);
         match result {
             Err(_) => (),
             Ok(demangled_name) => {

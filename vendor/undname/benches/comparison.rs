@@ -1222,6 +1222,18 @@ fn bench_many(c: &mut Criterion) {
         });
     });
 
+    // rdex (phase C): the same inputs in LLVM's spelling, beside the default
+    // dbghelp style above, so the cost of the style is measured in one build.
+    group.bench_with_input("rdex-undname, Llvm style", &INPUTS, |b, inputs| {
+        b.iter(|| {
+            let mut output = String::default();
+            for &input in inputs {
+                _ = undname::demangle_into(input, Flags::LLVM_STYLE, &mut output);
+                hint::black_box(&output);
+            }
+        });
+    });
+
     group.bench_with_input("undname 2.1.2", &INPUTS, |b, inputs| {
         b.iter(|| {
             let mut output = String::default();

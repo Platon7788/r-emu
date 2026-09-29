@@ -142,7 +142,7 @@ const EXPECTED_CRAFTED: &[(&str, usize)] = &[
 ];
 
 fn fork(name: &str) -> Result<String, String> {
-    undname::demangle(name, undname::Flags::empty()).map_err(|e| e.to_string())
+    undname::demangle(name, undname::Flags::LLVM_STYLE).map_err(|e| e.to_string())
 }
 
 fn pristine(name: &str) -> Result<String, String> {

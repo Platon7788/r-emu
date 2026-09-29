@@ -118,7 +118,8 @@ fn runs(text: &str) -> Vec<Run> {
             continue;
         };
         assert!(run.contains("llvm-undname"), "unexpected RUN line: {line}");
-        let mut flags = Flags::empty();
+        // rdex (phase C): LLVM's CHECK lines are in LLVM's spelling.
+        let mut flags = Flags::LLVM_STYLE;
         for (option, flag) in [
             ("--no-calling-convention", Flags::NO_CALLING_CONVENTION),
             ("--no-return-type", Flags::NO_RETURN_TYPE),

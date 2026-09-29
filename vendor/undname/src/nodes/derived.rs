@@ -141,7 +141,11 @@ impl FunctionSignatureNode {
             if self.function_class.is_virtual() {
                 write!(ob, "virtual ")?;
             }
-            if self.function_class.is_extern_c() {
+            // rdex (phase C): dbghelp prints `extern "C"` for `$$J0`, but not
+            // for function class `9` (a local static's function).
+            if self.function_class.is_extern_c()
+                && !(flags.dbghelp() && self.function_class.no_parameter_list())
+            {
                 write!(ob, "extern \"C\" ")?;
             }
         }
@@ -151,7 +155,17 @@ impl FunctionSignatureNode {
             && let Some(return_type) = self.return_type.map(|x| x.resolve(cache))
         {
             return_type.output_pre(cache, ob, flags)?;
-            write!(ob, " ")?;
+            if flags.dbghelp() {
+                // rdex (phase C): a function returning a function pointer is
+                // `long (__cdecl*__cdecl f(void))(int)` in dbghelp.
+                if !(matches!(ob.last_char(), Some('*' | '&'))
+                    && points_to_a_function(return_type, cache))
+                {
+                    super::output_blank_unless_blank(ob)?;
+                }
+            } else {
+                write!(ob, " ")?;
+            }
         }
 
         if !is_function_ptr
@@ -183,14 +197,21 @@ impl FunctionSignatureNode {
 
             if self.is_variadic {
                 if ob.last_char().is_some_and(|x| x != '(') {
-                    write!(ob, ", ")?;
+                    write!(ob, "{}", dh(flags, ", ", ","))?;
                 }
                 write!(ob, "...")?;
             }
             write!(ob, ")")?;
         }
 
-        if !flags.no_this_type() && !flags.name_only() {
+        if flags.dbghelp() {
+            if !flags.no_this_type() && !flags.name_only() {
+                self.output_this_quals_dbghelp(ob, flags)?;
+            }
+            if self.is_noexcept {
+                write!(ob, " noexcept")?;
+            }
+        } else if !flags.no_this_type() && !flags.name_only() {
             if self.quals.is_const() {
                 write!(ob, " const")?;
             }
@@ -215,11 +236,11 @@ impl FunctionSignatureNode {
             }
         }
 
-        if self.is_noexcept {
+        if !flags.dbghelp() && self.is_noexcept {
             write!(ob, " noexcept")?;
         }
 
-        if !flags.no_this_type() && !flags.name_only() {
+        if !flags.dbghelp() && !flags.no_this_type() && !flags.name_only() {
             match self.ref_qualifier {
                 Some(FunctionRefQualifier::Reference) => write!(ob, " &")?,
                 Some(FunctionRefQualifier::RValueReference) => write!(ob, " &&")?,
@@ -234,6 +255,50 @@ impl FunctionSignatureNode {
             return_type.output_post(cache, ob, flags)?;
         }
 
+        Ok(())
+    }
+}
+
+impl FunctionSignatureNode {
+    /// rdex (phase C): the `this` qualifiers as dbghelp writes them, with its
+    /// ` __ptr64` left out. dbghelp writes them against the `)`: the cv words,
+    /// `__unaligned`, then a slot holding ` __ptr64` on a 64-bit `this` and
+    /// a bare blank on a 32-bit one after cv or `__unaligned`, then
+    /// `__restrict`, then `& `/`&& `: `(void)const ` (32-bit),
+    /// `(void)const` (64-bit), `(void)const __restrict`, `(void)& `.
+    fn output_this_quals_dbghelp(&self, ob: &mut dyn Writer, flags: OutputFlags) -> Result<()> {
+        let quals = self.quals;
+        let cv = match (quals.is_const(), quals.is_volatile()) {
+            (true, true) => "const volatile",
+            (true, false) => "const",
+            (false, true) => "volatile",
+            (false, false) => "",
+        };
+        write!(ob, "{cv}")?;
+        let keywords = !flags.no_ms_keywords();
+        let underscores = if flags.no_leading_underscores() {
+            ""
+        } else {
+            "__"
+        };
+        let unaligned = keywords && quals.is_unaligned();
+        if unaligned {
+            let blank = if cv.is_empty() { "" } else { " " };
+            write!(ob, "{blank}{underscores}unaligned")?;
+        }
+        let pointer64 = quals.contains(Qualifiers::Q_Pointer64);
+        if (!cv.is_empty() || unaligned) && !pointer64 {
+            write!(ob, " ")?;
+        }
+        if keywords && quals.is_restrict() {
+            let blank = if ob.last_char() == Some(' ') { "" } else { " " };
+            write!(ob, "{blank}{underscores}restrict")?;
+        }
+        match self.ref_qualifier {
+            Some(FunctionRefQualifier::Reference) => write!(ob, "& ")?,
+            Some(FunctionRefQualifier::RValueReference) => write!(ob, "&& ")?,
+            _ => (),
+        }
         Ok(())
     }
 }
@@ -298,7 +363,7 @@ impl ThunkSignatureNode {
         is_function_ptr: bool,
     ) -> Result<()> {
         if !flags.name_only() {
-            write!(ob, "[thunk]: ")?;
+            write!(ob, "{}", dh(flags, "[thunk]: ", "[thunk]:"))?;
         }
         self.function_node
             .do_output_pre(cache, ob, flags, is_function_ptr)
@@ -318,7 +383,28 @@ impl ThunkSignatureNode {
             vtor_disp_offset,
         } = self.this_adjust;
 
-        if self.function_class.has_static_this_adjust() {
+        if flags.dbghelp() {
+            // rdex (phase C): dbghelp prints the offsets unsigned, 32 bits,
+            // with no blank after the commas, and a blank before `(`.
+            #[allow(clippy::cast_sign_loss)]
+            let (vbptr, vboffset, vtor_disp) = (
+                vbptr_offset as u32,
+                vboffset_offset as u32,
+                vtor_disp_offset as u32,
+            );
+            if self.function_class.has_static_this_adjust() {
+                write!(ob, "`adjustor{{{static_offset}}}' ")?;
+            } else if self.function_class.has_virtual_this_adjust() {
+                if self.function_class.has_virtual_this_adjust_ex() {
+                    write!(
+                        ob,
+                        "`vtordispex{{{vbptr},{vboffset},{vtor_disp},{static_offset}}}' "
+                    )?;
+                } else {
+                    write!(ob, "`vtordisp{{{vtor_disp},{static_offset}}}' ")?;
+                }
+            }
+        } else if self.function_class.has_static_this_adjust() {
             write!(ob, "`adjustor{{{static_offset}}}'")?;
         } else if self.function_class.has_virtual_this_adjust() {
             if self.function_class.has_virtual_this_adjust_ex() {
@@ -413,7 +499,19 @@ impl WriteableTypeNode for PointerTypeNode {
             pointee.output_pre(cache, ob, flags)?;
         }
 
-        super::output_space_if_necessary(ob)?;
+        if flags.dbghelp() {
+            // rdex (phase C): dbghelp puts a blank before every pointer
+            // operator (`int * *`, `int * &`), but not inside the parentheses
+            // of a function or array pointer (`(__cdecl*)`, `(*)[2]`), and not
+            // between the operators stacked on a function pointer
+            // (`(__cdecl**)`, `(__cdecl*&)`).
+            if !(matches!(ob.last_char(), Some('*' | '&')) && points_to_a_function(pointee, cache))
+            {
+                super::output_blank_unless_blank(ob)?;
+            }
+        } else {
+            super::output_space_if_necessary(ob, flags)?;
+        }
 
         if !flags.no_ms_keywords() && self.quals.is_unaligned() {
             if flags.no_leading_underscores() {
@@ -432,13 +530,20 @@ impl WriteableTypeNode for PointerTypeNode {
                     && let Some(call_convention) = sig.as_node().call_convention
                 {
                     call_convention.output(ob, flags)?;
-                    write!(ob, " ")?;
+                    if !flags.dbghelp() {
+                        write!(ob, " ")?;
+                    }
                 }
             }
             _ => (),
         }
 
         if let Some(class_parent) = self.class_parent.map(|x| x.resolve(cache)) {
+            if flags.dbghelp() && matches!(pointee, TypeNode::Signature(_)) {
+                // rdex (phase C): `(__thiscall S::*)`, the blank dbghelp keeps
+                // between the convention and the class.
+                super::output_blank_unless_blank(ob)?;
+            }
             class_parent.output(cache, ob, flags)?;
             write!(ob, "::")?;
         }
@@ -452,7 +557,14 @@ impl WriteableTypeNode for PointerTypeNode {
             PointerAffinity::RValueReference => write!(ob, "&&")?,
         }
 
-        self.quals.output(ob, flags, false, false)?;
+        if flags.dbghelp() && matches!(pointee, TypeNode::Signature(_)) {
+            // rdex (phase C): a function pointer's own qualifiers go against
+            // the `*` (`(__cdecl*const)`), unlike every other pointer's.
+            self.quals
+                .output(ob, flags.with_style(crate::OutputStyle::Llvm), false, false)?;
+        } else {
+            self.quals.output(ob, flags, false, false)?;
+        }
         if let Some([key, address, extra]) = self.ptrauth {
             write!(ob, "__ptrauth({key}, {address}, {extra})")?;
         }
@@ -544,7 +656,7 @@ impl ArrayTypeNode {
             "the dimensions of an ArrayTypeNode should always be instances of IntegerLiteralNode",
         );
 
-        if iln.value != 0 {
+        if iln.value != 0 || flags.dbghelp() {
             iln.output(cache, ob, flags)
         } else {
             Ok(())
@@ -590,6 +702,10 @@ impl WriteableTypeNode for ArrayTypeNode {
         ob: &mut dyn Writer,
         flags: OutputFlags,
     ) -> Result<()> {
+        if flags.dbghelp() && !matches!(ob.last_char(), Some(')' | ' ') | None) {
+            // rdex (phase C): `unsigned char [0]`, but `int (*)[2]`.
+            write!(ob, " ")?;
+        }
         write!(ob, "[")?;
         self.output_dimensions_impl(cache, ob, flags)?;
         write!(ob, "]")?;
@@ -629,6 +745,10 @@ impl TemplateParameters {
         if let Some(this) = self.map(|x| x.resolve(cache)) {
             write!(ob, "<")?;
             this.output(cache, ob, flags)?;
+            // rdex (phase C): dbghelp keeps `> >` apart, as C++03 had to.
+            if flags.dbghelp() && ob.last_char() == Some('>') {
+                write!(ob, " ")?;
+            }
             write!(ob, ">")?;
         }
         Ok(())
@@ -659,6 +779,9 @@ impl WriteableNode for VcallThunkIdentifierNode {
     fn output(&self, _: &NodeCache, ob: &mut dyn Writer, flags: OutputFlags) -> Result<()> {
         if flags.name_only() {
             write!(ob, "`vcall'{{{}}}", self.offset_in_vtable)?;
+        } else if flags.dbghelp() {
+            // rdex (phase C): dbghelp's `' }'` tail, as it prints it.
+            write!(ob, "`vcall'{{{},{{flat}}}}' }}'", self.offset_in_vtable)?;
         } else {
             write!(ob, "`vcall'{{{}, {{flat}}}}", self.offset_in_vtable)?;
         }
@@ -691,8 +814,50 @@ pub(crate) struct DynamicStructorIdentifierNode {
     pub(crate) is_destructor: bool,
 }
 
+impl DynamicStructorIdentifierNode {
+    /// rdex (phase C): dbghelp quotes a variable with `'`, not `` ` ``, and
+    /// keeps a local static's scope outside the quotes:
+    /// `` `f'::`2'::`dynamic atexit destructor for 'x'' ``.
+    fn output_dbghelp(
+        &self,
+        cache: &NodeCache,
+        ob: &mut dyn Writer,
+        flags: OutputFlags,
+    ) -> Result<()> {
+        let what = if self.is_destructor {
+            "`dynamic atexit destructor for '"
+        } else {
+            "`dynamic initializer for '"
+        };
+        match self.identifier {
+            DynamicStructorIdentifier::Variable(variable) => {
+                write!(ob, "{what}")?;
+                variable.resolve(cache).output(cache, ob, flags)?;
+            }
+            DynamicStructorIdentifier::Name(name) => {
+                let components = name.resolve(cache).components.resolve(cache);
+                if let Some((&last, scope)) = components.nodes.split_last() {
+                    for &piece in scope {
+                        piece.resolve(cache).output(cache, ob, flags)?;
+                        write!(ob, "::")?;
+                    }
+                    write!(ob, "{what}")?;
+                    last.resolve(cache).output(cache, ob, flags)?;
+                } else {
+                    write!(ob, "{what}")?;
+                }
+            }
+        }
+        write!(ob, "''")?;
+        Ok(())
+    }
+}
+
 impl WriteableNode for DynamicStructorIdentifierNode {
     fn output(&self, cache: &NodeCache, ob: &mut dyn Writer, flags: OutputFlags) -> Result<()> {
+        if flags.dbghelp() {
+            return self.output_dbghelp(cache, ob, flags);
+        }
         if self.is_destructor {
             write!(ob, "`dynamic atexit destructor for ")?;
         } else {
@@ -789,28 +954,84 @@ impl WriteableNode for IntrinsicFunctionIdentifierNode {
                 IntrinsicFunctionKind::BitwiseAndEqual => "operator&=",
                 IntrinsicFunctionKind::BitwiseOrEqual => "operator|=",
                 IntrinsicFunctionKind::BitwiseXorEqual => "operator^=",
-                IntrinsicFunctionKind::VbaseDtor => "`vbase dtor'",
-                IntrinsicFunctionKind::VecDelDtor => "`vector deleting dtor'",
+                IntrinsicFunctionKind::VbaseDtor => dh(flags, "`vbase dtor'", "`vbase destructor'"),
+                IntrinsicFunctionKind::VecDelDtor => dh(
+                    flags,
+                    "`vector deleting dtor'",
+                    "`vector deleting destructor'",
+                ),
                 IntrinsicFunctionKind::DefaultCtorClosure => "`default constructor closure'",
-                IntrinsicFunctionKind::ScalarDelDtor => "`scalar deleting dtor'",
-                IntrinsicFunctionKind::VecCtorIter => "`vector ctor iterator'",
-                IntrinsicFunctionKind::VecDtorIter => "`vector dtor iterator'",
-                IntrinsicFunctionKind::VecVbaseCtorIter => "`vector vbase ctor iterator'",
+                IntrinsicFunctionKind::ScalarDelDtor => dh(
+                    flags,
+                    "`scalar deleting dtor'",
+                    "`scalar deleting destructor'",
+                ),
+                IntrinsicFunctionKind::VecCtorIter => dh(
+                    flags,
+                    "`vector ctor iterator'",
+                    "`vector constructor iterator'",
+                ),
+                IntrinsicFunctionKind::VecDtorIter => dh(
+                    flags,
+                    "`vector dtor iterator'",
+                    "`vector destructor iterator'",
+                ),
+                IntrinsicFunctionKind::VecVbaseCtorIter => dh(
+                    flags,
+                    "`vector vbase ctor iterator'",
+                    "`vector vbase constructor iterator'",
+                ),
                 IntrinsicFunctionKind::VdispMap => "`virtual displacement map'",
-                IntrinsicFunctionKind::EHVecCtorIter => "`eh vector ctor iterator'",
-                IntrinsicFunctionKind::EHVecDtorIter => "`eh vector dtor iterator'",
-                IntrinsicFunctionKind::EHVecVbaseCtorIter => "`eh vector vbase ctor iterator'",
-                IntrinsicFunctionKind::CopyCtorClosure => "`copy ctor closure'",
-                IntrinsicFunctionKind::LocalVftableCtorClosure => "`local vftable ctor closure'",
+                IntrinsicFunctionKind::EHVecCtorIter => dh(
+                    flags,
+                    "`eh vector ctor iterator'",
+                    "`eh vector constructor iterator'",
+                ),
+                IntrinsicFunctionKind::EHVecDtorIter => dh(
+                    flags,
+                    "`eh vector dtor iterator'",
+                    "`eh vector destructor iterator'",
+                ),
+                IntrinsicFunctionKind::EHVecVbaseCtorIter => dh(
+                    flags,
+                    "`eh vector vbase ctor iterator'",
+                    "`eh vector vbase constructor iterator'",
+                ),
+                IntrinsicFunctionKind::CopyCtorClosure => {
+                    dh(flags, "`copy ctor closure'", "`copy constructor closure'")
+                }
+                IntrinsicFunctionKind::LocalVftableCtorClosure => dh(
+                    flags,
+                    "`local vftable ctor closure'",
+                    "`local vftable constructor closure'",
+                ),
                 IntrinsicFunctionKind::ArrayNew => "operator new[]",
                 IntrinsicFunctionKind::ArrayDelete => "operator delete[]",
-                IntrinsicFunctionKind::ManVectorCtorIter => "`managed vector ctor iterator'",
-                IntrinsicFunctionKind::ManVectorDtorIter => "`managed vector dtor iterator'",
-                IntrinsicFunctionKind::EHVectorCopyCtorIter => "`EH vector copy ctor iterator'",
-                IntrinsicFunctionKind::EHVectorVbaseCopyCtorIter => {
-                    "`EH vector vbase copy ctor iterator'"
-                }
-                IntrinsicFunctionKind::VectorCopyCtorIter => "`vector copy ctor iterator'",
+                IntrinsicFunctionKind::ManVectorCtorIter => dh(
+                    flags,
+                    "`managed vector ctor iterator'",
+                    "`managed vector constructor iterator'",
+                ),
+                IntrinsicFunctionKind::ManVectorDtorIter => dh(
+                    flags,
+                    "`managed vector dtor iterator'",
+                    "`managed vector destructor iterator'",
+                ),
+                IntrinsicFunctionKind::EHVectorCopyCtorIter => dh(
+                    flags,
+                    "`EH vector copy ctor iterator'",
+                    "`eh vector copy constructor iterator'",
+                ),
+                IntrinsicFunctionKind::EHVectorVbaseCopyCtorIter => dh(
+                    flags,
+                    "`EH vector vbase copy ctor iterator'",
+                    "`eh vector vbase copy constructor iterator'",
+                ),
+                IntrinsicFunctionKind::VectorCopyCtorIter => dh(
+                    flags,
+                    "`vector copy ctor iterator'",
+                    "`vector copy constructor iterator'",
+                ),
                 IntrinsicFunctionKind::VectorVbaseCopyCtorIter => {
                     "`vector vbase copy constructor iterator'"
                 }
@@ -837,7 +1058,7 @@ pub(crate) struct LiteralOperatorIdentifierNode<'alloc> {
 
 impl WriteableNode for LiteralOperatorIdentifierNode<'_> {
     fn output(&self, cache: &NodeCache, ob: &mut dyn Writer, flags: OutputFlags) -> Result<()> {
-        write!(ob, "operator \"\"{}", self.name)?;
+        write!(ob, "operator \"\"{}{}", dh(flags, "", " "), self.name)?;
         self.template_params.output(cache, ob, flags)
     }
 }
@@ -850,7 +1071,7 @@ pub(crate) struct LocalStaticGuardIdentifierNode {
 }
 
 impl WriteableNode for LocalStaticGuardIdentifierNode {
-    fn output(&self, _: &NodeCache, ob: &mut dyn Writer, _: OutputFlags) -> Result<()> {
+    fn output(&self, _: &NodeCache, ob: &mut dyn Writer, flags: OutputFlags) -> Result<()> {
         if self.is_thread {
             write!(ob, "`local static thread guard'")?;
         } else {
@@ -858,7 +1079,8 @@ impl WriteableNode for LocalStaticGuardIdentifierNode {
         }
 
         if self.scope_index > 0 {
-            write!(ob, "{{{}}}", self.scope_index)?;
+            // rdex (phase C): dbghelp closes the index with a quote.
+            write!(ob, "{{{}}}{}", self.scope_index, dh(flags, "", "'"))?;
         }
 
         Ok(())
@@ -914,10 +1136,11 @@ pub(crate) struct RttiBaseClassDescriptorNode {
 }
 
 impl WriteableNode for RttiBaseClassDescriptorNode {
-    fn output(&self, _: &NodeCache, ob: &mut dyn Writer, _: OutputFlags) -> Result<()> {
+    fn output(&self, _: &NodeCache, ob: &mut dyn Writer, flags: OutputFlags) -> Result<()> {
+        let sep = dh(flags, ", ", ",");
         write!(
             ob,
-            "`RTTI Base Class Descriptor at ({}, {}, {}, {})'",
+            "`RTTI Base Class Descriptor at ({}{sep}{}{sep}{}{sep}{})'",
             self.nv_offset, self.vbptr_offset, self.vbtable_offset, self.flags
         )?;
         Ok(())
@@ -950,7 +1173,8 @@ impl NodeArrayNode<'_> {
 
 impl WriteableNode for NodeArrayNode<'_> {
     fn output(&self, cache: &NodeCache, ob: &mut dyn Writer, flags: OutputFlags) -> Result<()> {
-        self.do_output(cache, ob, flags, ", ")
+        // rdex (phase C): dbghelp writes no blank after the comma.
+        self.do_output(cache, ob, flags, dh(flags, ", ", ","))
     }
 }
 
@@ -1025,13 +1249,13 @@ impl WriteableNode for TemplateParameterReferenceNode {
         if let Some(symbol) = self.symbol.map(|x| x.resolve(cache)) {
             symbol.output(cache, ob, flags)?;
             if !self.thunk_offsets.is_empty() {
-                write!(ob, ", ")?;
+                write!(ob, "{}", dh(flags, ", ", ","))?;
             }
         }
 
         if !self.thunk_offsets.is_empty() {
             for (i, offset) in self.thunk_offsets.iter().enumerate() {
-                let separator = if i == 0 { "" } else { ", " };
+                let separator = if i == 0 { "" } else { dh(flags, ", ", ",") };
                 write!(ob, "{separator}{offset}")?;
             }
             write!(ob, "}}")?;
@@ -1091,12 +1315,15 @@ impl WriteableNode for SpecialTableSymbolNode {
 #[derive(Clone, Copy)]
 pub(crate) struct LocalStaticGuardVariableNode {
     pub(crate) name: NodeHandle<QualifiedName>,
-    #[allow(unused)]
     pub(crate) is_visible: bool,
 }
 
 impl WriteableNode for LocalStaticGuardVariableNode {
     fn output(&self, cache: &NodeCache, ob: &mut dyn Writer, flags: OutputFlags) -> Result<()> {
+        // rdex (phase C): dbghelp prints a hidden guard's type (`4IA`).
+        if flags.dbghelp() && !self.is_visible && !flags.name_only() && !flags.no_variable_type() {
+            write!(ob, "unsigned int ")?;
+        }
         self.name.resolve(cache).output(cache, ob, flags)
     }
 }
@@ -1110,7 +1337,12 @@ pub(crate) struct EncodedStringLiteralNode<'alloc> {
 }
 
 impl WriteableNode for EncodedStringLiteralNode<'_> {
-    fn output(&self, _: &NodeCache, ob: &mut dyn Writer, _: OutputFlags) -> Result<()> {
+    fn output(&self, _: &NodeCache, ob: &mut dyn Writer, flags: OutputFlags) -> Result<()> {
+        if flags.dbghelp() {
+            // rdex (phase C): dbghelp does not decode a string literal.
+            write!(ob, "`string'")?;
+            return Ok(());
+        }
         let prefix = match self.char {
             CharKind::Wchar => "L\"",
             CharKind::Char => "\"",
@@ -1196,10 +1428,20 @@ impl WriteableNode for VariableSymbolNode {
                     .flatten();
                 let described =
                     self.is_type_description && flags.no_decorative_rtti_type_descriptor();
+                if flags.dbghelp() && self.is_type_description && !described {
+                    // rdex (phase C): dbghelp writes the descriptor after the
+                    // whole type (`int [0] `RTTI Type Descriptor'`,
+                    // `void (__cdecl*)(void) `RTTI Type Descriptor'`).
+                    if let Some(r#type) = r#type {
+                        r#type.output(cache, ob, flags)?;
+                        super::output_blank_unless_blank(ob)?;
+                    }
+                    return name.resolve(cache).output(cache, ob, flags);
+                }
                 if let Some(r#type) = r#type {
                     r#type.output_pre(cache, ob, flags)?;
                     if !described {
-                        super::output_space_if_necessary(ob)?;
+                        super::output_space_if_necessary(ob, flags)?;
                     }
                 }
                 if !described {
@@ -1214,7 +1456,7 @@ impl WriteableNode for VariableSymbolNode {
                     r#type.resolve(cache).output(cache, ob, flags)?;
                 }
                 if !flags.name_only() && !flags.no_decorative_rtti_type_descriptor() {
-                    super::output_space_if_necessary(ob)?;
+                    super::output_space_if_necessary(ob, flags)?;
                     write!(ob, "`RTTI Type Descriptor Name'")?;
                 }
             }
@@ -1230,13 +1472,61 @@ pub(crate) struct FunctionSymbolNode {
     pub(crate) signature: NodeHandle<ISignatureNode>,
 }
 
+impl FunctionSymbolNode {
+    fn is_conversion_operator(&self, cache: &NodeCache) -> bool {
+        self.name
+            .and_then(|name| name.resolve(cache).get_unqualified_identifier(cache))
+            .is_some_and(|id| {
+                matches!(
+                    id.resolve(cache),
+                    crate::nodes::IdentifierNode::ConversionOperatorIdentifier(_)
+                )
+            })
+    }
+}
+
 impl WriteableNode for FunctionSymbolNode {
     fn output(&self, cache: &NodeCache, ob: &mut dyn Writer, flags: OutputFlags) -> Result<()> {
-        self.signature.resolve(cache).output_pre(cache, ob, flags)?;
-        super::output_space_if_necessary(ob)?;
+        // rdex (phase C): dbghelp writes no return type before a conversion
+        // operator (`public: __cdecl S::operator bool(void)`): the name says it.
+        let pre_flags = if flags.dbghelp() && self.is_conversion_operator(cache) {
+            flags | OutputFlags::NO_RETURN_TYPE
+        } else {
+            flags
+        };
+        self.signature
+            .resolve(cache)
+            .output_pre(cache, ob, pre_flags)?;
+        super::output_space_if_necessary(ob, flags)?;
         if let Some(name) = self.name {
             name.resolve(cache).output(cache, ob, flags)?;
         }
-        self.signature.resolve(cache).output_post(cache, ob, flags)
+        self.signature
+            .resolve(cache)
+            .output_post(cache, ob, pre_flags)
     }
+}
+
+/// rdex (phase C): `llvm` in [`OutputStyle::Llvm`](crate::OutputStyle::Llvm),
+/// `dbghelp` in the default style.
+pub(super) fn dh(flags: OutputFlags, llvm: &'static str, dbghelp: &'static str) -> &'static str {
+    if flags.dbghelp() { dbghelp } else { llvm }
+}
+
+/// rdex (phase C): whether `pointee`, through any pointers and array
+/// elements, is a function.
+fn points_to_a_function<'s, 'a: 's>(
+    pointee: super::intermediate::TypeNodeConst<'s, 'a>,
+    cache: &'s NodeCache<'a>,
+) -> bool {
+    let mut node = pointee;
+    for _ in 0..64 {
+        match node {
+            TypeNode::Signature(_) => return true,
+            TypeNode::PointerType(p) => node = p.pointee.resolve(cache),
+            TypeNode::ArrayType(a) => node = a.element_type.resolve(cache),
+            _ => return false,
+        }
+    }
+    false
 }

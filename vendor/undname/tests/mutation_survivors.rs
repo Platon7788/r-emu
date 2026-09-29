@@ -7,7 +7,8 @@ use undname::{Error, Flags, Limits, Usage};
 
 fn measured(name: &str, limits: &Limits) -> (undname::Result<String>, Usage) {
     let mut out = String::new();
-    let (result, usage) = undname::demangle_into_measured(name, Flags::empty(), limits, &mut out);
+    let (result, usage) =
+        undname::demangle_into_measured(name, Flags::LLVM_STYLE, limits, &mut out);
     (result.map(|()| out), usage)
 }
 
@@ -126,11 +127,11 @@ fn every_bound_admits_exactly_its_limit_and_refuses_one_under() {
 #[test]
 fn a_two_letter_parameter_type_is_a_back_reference() {
     assert_eq!(
-        undname::demangle("?f@@YAX_NPAH0@Z", Flags::empty()),
+        undname::demangle("?f@@YAX_NPAH0@Z", Flags::LLVM_STYLE),
         Ok("void __cdecl f(bool, int *, bool)".to_string())
     );
     assert_eq!(
-        undname::demangle("?f@@YAX_NH_N0@Z", Flags::empty()),
+        undname::demangle("?f@@YAX_NH_N0@Z", Flags::LLVM_STYLE),
         Ok("void __cdecl f(bool, int, bool, bool)".to_string())
     );
 }
@@ -143,7 +144,7 @@ fn a_two_letter_parameter_type_is_a_back_reference() {
 #[test]
 fn a_string_literal_byte_count_is_checked() {
     assert_eq!(
-        undname::demangle("??_C@_00CNPNBAHC@?$AA@", Flags::empty()),
+        undname::demangle("??_C@_00CNPNBAHC@?$AA@", Flags::LLVM_STYLE),
         Ok("\"\"".to_string())
     );
     for refused in [
@@ -152,7 +153,7 @@ fn a_string_literal_byte_count_is_checked() {
         "??_C@_0?0CNPNBAHC@?$AA@",
     ] {
         assert_eq!(
-            undname::demangle(refused, Flags::empty()),
+            undname::demangle(refused, Flags::LLVM_STYLE),
             Err(Error::InvalidStringLiteral),
             "{refused}"
         );
@@ -165,7 +166,7 @@ fn a_string_literal_byte_count_is_checked() {
 #[test]
 fn an_unknown_char_literal_escape_is_refused() {
     assert_eq!(
-        undname::demangle("??_C@_01CNPNBAHC@?!@", Flags::empty()),
+        undname::demangle("??_C@_01CNPNBAHC@?!@", Flags::LLVM_STYLE),
         Err(Error::InvalidCharLiteral)
     );
 }
@@ -178,19 +179,19 @@ fn a_string_literal_character_width_is_guessed_as_llvm_guesses_it() {
     // embedded-null rule decides, not the trailing-null one: two nulls of 32
     // is a narrow string (the trailing-null rule would say char16_t).
     let thirty_two = format!("??_C@_0CA@CNPNBAHC@{}?$AA?$AA@", "a".repeat(30));
-    let rendered = undname::demangle(&thirty_two, Flags::empty()).unwrap();
+    let rendered = undname::demangle(&thirty_two, Flags::LLVM_STYLE).unwrap();
     assert!(
         !rendered.starts_with('u') && !rendered.starts_with('U') && !rendered.starts_with('L'),
         "{rendered}"
     );
     // 33 bytes (odd): a narrow string whatever its nulls.
     let odd = format!("??_C@_0CB@CNPNBAHC@{}@", "a?$AA".repeat(16));
-    let rendered = undname::demangle(&odd, Flags::empty()).unwrap();
+    let rendered = undname::demangle(&odd, Flags::LLVM_STYLE).unwrap();
     assert!(rendered.starts_with('"'), "{rendered}");
     // 36 bytes, one null in the 32 encoded: narrow (one null is under a
     // third, let alone two thirds).
     let one_null = format!("??_C@_0CE@CNPNBAHC@{}?$AA@", "a".repeat(31));
-    let rendered = undname::demangle(&one_null, Flags::empty()).unwrap();
+    let rendered = undname::demangle(&one_null, Flags::LLVM_STYLE).unwrap();
     assert!(rendered.starts_with('"'), "{rendered}");
 }
 
@@ -200,7 +201,7 @@ fn a_string_literal_character_width_is_guessed_as_llvm_guesses_it() {
 #[test]
 fn a_local_static_guard_without_an_index_prints_none() {
     assert_eq!(
-        undname::demangle("??_B?1??f@@YAXXZ@5", Flags::empty()),
+        undname::demangle("??_B?1??f@@YAXXZ@5", Flags::LLVM_STYLE),
         Ok("`void __cdecl f(void)'::`2'::`local static guard'".to_string())
     );
 }

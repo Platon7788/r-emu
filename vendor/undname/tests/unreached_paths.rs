@@ -7,14 +7,16 @@
 //! crate's other tests run most of them. These are the grammar paths neither
 //! reached, each pinned by a crafted name whose rendering was checked against
 //! dbghelp's `UnDecorateSymbolNameW` (10.0.28000.2526, 2026-09-28): the
-//! expected string is dbghelp's meaning in this crate's spelling, and where
+//! expected string is dbghelp's meaning in LLVM's spelling
+//! (`OutputStyle::Llvm`; `dbghelp_style.rs` pins the default style's exact
+//! text for the same names), and where
 //! the two differ in more than spelling the test says which is kept and why.
 //! The run and its line list are in `D:\wund\cov` (`gaps.tsv`).
 
 use undname::Flags;
 
 fn demangle(name: &str) -> String {
-    undname::demangle(name, Flags::empty()).unwrap_or_else(|e| panic!("{name}: {e}"))
+    undname::demangle(name, Flags::LLVM_STYLE).unwrap_or_else(|e| panic!("{name}: {e}"))
 }
 
 /// Function classes `$1`, `$3` and `$5`: the far vtordisp thunks. dbghelp
@@ -53,7 +55,7 @@ fn the_clrcall_and_eabi_conventions_render() {
     ] {
         assert_eq!(demangle(name), format!("void __{cc} f(void)"), "{name}");
         assert_eq!(
-            undname::demangle(name, Flags::NO_LEADING_UNDERSCORES),
+            undname::demangle(name, Flags::NO_LEADING_UNDERSCORES | Flags::LLVM_STYLE),
             Ok(format!("void {cc} f(void)")),
             "{name}"
         );
@@ -72,7 +74,7 @@ fn the_swift_conventions_keep_their_spelling_under_the_flag() {
         ("?f@@YWXXZ", "__attribute__((__swiftasynccall__))"),
     ] {
         assert_eq!(
-            undname::demangle(name, Flags::NO_LEADING_UNDERSCORES),
+            undname::demangle(name, Flags::NO_LEADING_UNDERSCORES | Flags::LLVM_STYLE),
             Ok(format!("void {cc} f(void)")),
             "{name}"
         );
@@ -85,11 +87,17 @@ fn the_swift_conventions_keep_their_spelling_under_the_flag() {
 #[test]
 fn this_qualifiers_lose_their_underscores_under_the_flag() {
     assert_eq!(
-        undname::demangle("?f@S@@QEIAAXXZ", Flags::NO_LEADING_UNDERSCORES),
+        undname::demangle(
+            "?f@S@@QEIAAXXZ",
+            Flags::NO_LEADING_UNDERSCORES | Flags::LLVM_STYLE
+        ),
         Ok("public: void cdecl S::f(void) restrict".to_string())
     );
     assert_eq!(
-        undname::demangle("?f@S@@QEFAAXXZ", Flags::NO_LEADING_UNDERSCORES),
+        undname::demangle(
+            "?f@S@@QEFAAXXZ",
+            Flags::NO_LEADING_UNDERSCORES | Flags::LLVM_STYLE
+        ),
         Ok("public: void cdecl S::f(void) unaligned".to_string())
     );
 }
@@ -119,8 +127,9 @@ fn the_managed_and_vbase_iterators_are_named_as_dbghelp_names_them() {
 
 /// A local static guard that is not visible (`4IA`). dbghelp also prints the
 /// guard's type, `unsigned int`, before it; LLVM never prints a guard's type
-/// (`ms-mangle.test` pins the visible form, `5`), and the fork keeps LLVM's
-/// form: the type is not part of the name. A visible guard with an index
+/// (`ms-mangle.test` pins the visible form, `5`), and `OutputStyle::Llvm`
+/// keeps LLVM's form; the default `OutputStyle::Dbghelp` prints the type, as
+/// dbghelp does (`dbghelp_style.rs`). A visible guard with an index
 /// agrees with dbghelp up to its closing quote.
 #[test]
 fn a_hidden_local_static_guard_renders_without_its_type() {
