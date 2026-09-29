@@ -2512,6 +2512,14 @@ fn key_type(key: &mut Vec<u8>, t: &MsvcType) {
     }
 }
 
+/// The key grammar's `name` production on its own (see
+/// [`MsvcFunction::key_bytes`]): the class key
+/// (`virtual_calls::PersistableClassKey::key_bytes`) embeds it, so one
+/// encoder serves both keys.
+pub(crate) fn key_name_bytes(key: &mut Vec<u8>, name: &MsvcName) {
+    key_name(key, name);
+}
+
 fn key_name(key: &mut Vec<u8>, name: &MsvcName) {
     let MsvcName { components } = name;
     key_u32(key, components.len());
