@@ -1757,8 +1757,16 @@ fn a_moved_image_reads_as_map_into_maps_it() {
     assert!(image.image().patch_count() > 0);
     let mut memory: OwnedMemory = OwnedMemory::new();
     image.map_into(&mut memory).expect("maps");
-    for section in image.sections() {
-        let (start, end) = (u64::from(section.rva), u64::from(section.end_rva()));
+    // The header span too (fix round 4): `ImageBase` there is a written
+    // word of a moved image.
+    let headers = u64::from(image.size_of_headers());
+    let spans = std::iter::once(("the headers".to_string(), 0, headers)).chain(
+        image
+            .sections()
+            .iter()
+            .map(|s| (s.name.clone(), u64::from(s.rva), u64::from(s.end_rva()))),
+    );
+    for (name, start, end) in spans {
         let mut want = vec![0u8; (end - start) as usize];
         memory.read(moved + start, &mut want).expect("mapped");
         let mut walked = Vec::new();
@@ -1766,13 +1774,13 @@ fn a_moved_image_reads_as_map_into_maps_it() {
             match chunk {
                 Chunk::Held(bytes) => walked.extend_from_slice(&bytes),
                 Chunk::Zero(n) => walked.resize(walked.len() + n as usize, 0),
-                other => panic!("{}: {other:?}", section.name),
+                other => panic!("{}: {other:?}", name),
             }
         }
-        assert_eq!(walked, want, "{}: the chunks", section.name);
+        assert_eq!(walked, want, "{}: the chunks", name);
         let mut read = vec![0u8; want.len()];
         image.read_into(start, &mut read).expect("read_into");
-        assert_eq!(read, want, "{}: read_into", section.name);
+        assert_eq!(read, want, "{}: read_into", name);
     }
     let data_rva = u64::from(pe_fixture::DATA_RVA);
     let gap = image.slice(data_rva, 0x200).expect_err("over the sites");
@@ -1786,6 +1794,11 @@ fn a_moved_image_reads_as_map_into_maps_it() {
     );
     let gap = image.slice(data_rva + 8, 16).expect_err("into word 2");
     assert_eq!((gap.at, gap.kind), (data_rva + 16, GapKind::Relocated));
+    // The moved header's ImageBase is a written word: a slice of the header
+    // span stops at it.
+    let gap = image.slice(0, headers).expect_err("the moved ImageBase");
+    assert_eq!(gap.kind, GapKind::Relocated);
+    assert!(gap.at < headers);
     // Past the sites the section's bytes are lent again.
     let tail = image
         .slice(data_rva + 0x200, 0x100)

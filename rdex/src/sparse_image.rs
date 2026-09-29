@@ -551,7 +551,24 @@ impl SparseImage {
     /// the loader's fixups of a section table — a raw pointer zeroed for
     /// each of up to 65,535 empty sections — are one merge, not an insertion
     /// into the patch table each.
+    ///
+    /// **The writes must not overlap** (fix round 4): which of them change
+    /// something is decided against the image before any is made, so of two
+    /// writes over one byte, a second that restores what the first replaced
+    /// would be judged a no-op and dropped. Every caller writes distinct
+    /// fields; a debug build checks it.
     pub(crate) fn write_all(&mut self, writes: &[(usize, Vec<u8>)]) {
+        debug_assert!(
+            {
+                let mut spans: Vec<(usize, usize)> = writes
+                    .iter()
+                    .map(|(rva, bytes)| (*rva, rva + bytes.len()))
+                    .collect();
+                spans.sort_unstable();
+                spans.windows(2).all(|pair| pair[0].1 <= pair[1].0)
+            },
+            "SparseImage::write_all: two writes overlap"
+        );
         let changing: Vec<&(usize, Vec<u8>)> = writes
             .iter()
             .filter(|(rva, bytes)| {
