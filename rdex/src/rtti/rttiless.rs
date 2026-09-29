@@ -336,4 +336,186 @@ mod tests {
         );
         assert_eq!(special("?Serialize@UObject@@UAEXAAVFArchive@@@Z"), None);
     }
+
+    /// The layouts the property draws from: vtables laid back to back with
+    /// no locator between them (a `/GR-` image), each installed by a
+    /// constructor that stores it to `this + k`, some followed by a
+    /// `messageMap`-like object (a code address, then data) that a getter
+    /// names — all built as plain data, a module of two sections, not a PE.
+    mod layouts {
+        use super::super::super::RecoverOptions;
+        use super::super::super::scan::{Module, SectionBytes, SectionView, recover};
+        use crate::cancel::Checkpoint;
+        use proptest::prelude::*;
+        use std::borrow::Cow;
+        use std::collections::HashMap;
+
+        /// One vtable of the layout.
+        #[derive(Debug, Clone)]
+        pub struct Table {
+            pub slots: usize,
+            /// Where its constructor stores it.
+            pub offset: u8,
+            /// A named object after it.
+            pub object_after: bool,
+        }
+
+        pub fn tables() -> impl Strategy<Value = Vec<Table>> {
+            prop::collection::vec(
+                (
+                    1usize..7,
+                    prop::sample::select(vec![0u8, 8, 16, 32, 64]),
+                    any::<bool>(),
+                )
+                    .prop_map(|(slots, offset, object_after)| Table {
+                        slots,
+                        offset,
+                        object_after,
+                    }),
+                1..9,
+            )
+        }
+
+        const TEXT: u32 = 0x1000;
+        const RDATA: u32 = 0x4000;
+        /// Where the methods are: `ret` fill past the functions.
+        const METHODS: u32 = 0x3000;
+
+        /// The module, and each table's head.
+        pub fn build(is_64: bool, tables: &[Table]) -> (Module<'static>, Vec<u64>) {
+            let base: u64 = if is_64 { 0x1_4000_0000 } else { 0x40_0000 };
+            let w = if is_64 { 8 } else { 4 };
+            let mut rdata = vec![0u8; 0x1000];
+            let mut code = Vec::new();
+            let mut heads = Vec::new();
+            let mut at = 0usize;
+            let mut method = 0u64;
+            let put = |rdata: &mut Vec<u8>, at: usize, value: u64| {
+                rdata[at..at + w].copy_from_slice(&value.to_le_bytes()[..w]);
+            };
+            for table in tables {
+                let head = base + u64::from(RDATA) + at as u64;
+                heads.push(head);
+                for _ in 0..table.slots {
+                    put(&mut rdata, at, base + u64::from(METHODS) + method * 16);
+                    method = (method + 1) % 200;
+                    at += w;
+                }
+                // The constructor.
+                let ip = base + u64::from(TEXT) + code.len() as u64;
+                if is_64 {
+                    // lea rax, [rip + head]; mov [rcx + k], rax; mov rax, rcx; ret
+                    let disp = (head as i64 - (ip as i64 + 7)) as i32;
+                    code.extend_from_slice(&[0x48, 0x8D, 0x05]);
+                    code.extend_from_slice(&disp.to_le_bytes());
+                    code.extend_from_slice(&[0x48, 0x89, 0x41, table.offset]);
+                    code.extend_from_slice(&[0x48, 0x8B, 0xC1, 0xC3]);
+                } else {
+                    // push esi; mov esi, ecx; mov dword ptr [esi + k], head;
+                    // mov eax, esi; pop esi; ret
+                    code.extend_from_slice(&[0x56, 0x8B, 0xF1, 0xC7, 0x46, table.offset]);
+                    code.extend_from_slice(&(head as u32).to_le_bytes());
+                    code.extend_from_slice(&[0x8B, 0xC6, 0x5E, 0xC3]);
+                }
+                while code.len() % 16 != 0 {
+                    code.push(0xCC);
+                }
+                if table.object_after {
+                    // The object: a code address, then a pointer to data.
+                    let object = base + u64::from(RDATA) + at as u64;
+                    put(&mut rdata, at, base + u64::from(METHODS));
+                    put(&mut rdata, at + w, base + u64::from(RDATA) + 0xF00);
+                    at += 2 * w;
+                    // Its getter names it.
+                    let ip = base + u64::from(TEXT) + code.len() as u64;
+                    if is_64 {
+                        let disp = (object as i64 - (ip as i64 + 7)) as i32;
+                        code.extend_from_slice(&[0x48, 0x8D, 0x05]);
+                        code.extend_from_slice(&disp.to_le_bytes());
+                    } else {
+                        code.push(0xB8);
+                        code.extend_from_slice(&(object as u32).to_le_bytes());
+                    }
+                    code.push(0xC3);
+                    while code.len() % 16 != 0 {
+                        code.push(0xCC);
+                    }
+                }
+            }
+            let mut text = code;
+            text.resize((METHODS - TEXT) as usize, 0xCC);
+            text.resize(0x3000, 0xC3);
+            let module = Module {
+                base,
+                is_64,
+                size_of_image: 0x5000,
+                sections: vec![
+                    SectionView {
+                        name: ".text".to_string(),
+                        rva: TEXT,
+                        bytes: SectionBytes::whole(Cow::Owned(text)),
+                        is_code: true,
+                        initialised: true,
+                        scanned: false,
+                        writable: false,
+                    },
+                    SectionView {
+                        name: ".rdata".to_string(),
+                        rva: RDATA,
+                        bytes: SectionBytes::whole(Cow::Owned(rdata)),
+                        is_code: false,
+                        initialised: true,
+                        scanned: true,
+                        writable: false,
+                    },
+                ],
+                functions: Vec::new(),
+                functions_refused: None,
+                exports: HashMap::new(),
+                imports: Vec::new(),
+                imports_refused: None,
+                imports_unnamed: Vec::new(),
+                missing: Vec::new(),
+                source: "test",
+                rich_verified: false,
+                guard_fids: None,
+                code_relocations: None,
+                data_pointers: Vec::new(),
+            };
+            (module, heads)
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig { cases: 256, ..ProptestConfig::default() })]
+
+            /// Every table is found at its head with exactly its slots — the
+            /// run cut at the next head or the named object, never past it —
+            /// and with the one store its constructor makes, to `this + k`.
+            #[test]
+            fn every_vtable_is_found_with_its_slots_and_its_store(
+                is_64 in any::<bool>(),
+                tables in tables(),
+            ) {
+                let (module, heads) = build(is_64, &tables);
+                let info = recover(&module, None, &RecoverOptions::default(), None, &Checkpoint::never())
+                    .expect("recovers");
+                prop_assert!(info.vtables.is_empty(), "no RTTI here");
+                let found: Vec<u64> = info.rttiless.iter().map(|v| v.va).collect();
+                prop_assert_eq!(&found, &heads);
+                for (vtable, table) in info.rttiless.iter().zip(&tables) {
+                    prop_assert_eq!(vtable.slots.len(), table.slots, "{:#x}: {:?}", vtable.va, vtable.ended_by);
+                    prop_assert_eq!(vtable.writes.len(), 1);
+                    prop_assert_eq!(vtable.writes[0].this_offset, Some(i64::from(table.offset)));
+                    prop_assert!(vtable.classes.is_empty(), "nothing names a class");
+                }
+                // Without the scan nothing is found.
+                let options = RecoverOptions {
+                    skip_code_scan: true,
+                    ..RecoverOptions::default()
+                };
+                let without = recover(&module, None, &options, None, &Checkpoint::never()).expect("recovers");
+                prop_assert!(without.rttiless.is_empty());
+            }
+        }
+    }
 }

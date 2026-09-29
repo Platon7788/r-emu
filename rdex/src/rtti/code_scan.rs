@@ -76,6 +76,13 @@ pub(crate) struct CodeFacts {
     /// what the scan keeps follows the bytes the image holds, not the
     /// address space its headers claim.
     pub aliased: usize,
+    /// Absolute operands that are addresses of the image, and how many of
+    /// them the image's code relocations vouch for.
+    pub absolute_operands: u64,
+    pub relocated_operands: u64,
+    /// `Some((vouched, absolute))` when the relocations vouched for fewer
+    /// than half and the scan was made again without them.
+    pub relocations_disowned: Option<(u64, u64)>,
 }
 
 /// How many stores the scan keeps once it has decoded `decoded` bytes:
@@ -220,6 +227,10 @@ impl State {
 struct Operands {
     fixed: Option<u64>,
     immediate: Option<u64>,
+    /// Absolute operands (not RIP-relative) that are addresses of the
+    /// image, and how many of them the relocations vouch for.
+    absolute: u8,
+    relocated: u8,
 }
 
 impl Operands {
@@ -251,16 +262,22 @@ impl Operands {
         if !fixed.is_some_and(|(v, _)| inside(v)) && !immediate.is_some_and(inside) {
             return Operands::default();
         }
+        let absolute = u8::from(fixed.is_some_and(|(v, rip)| !rip && inside(v)))
+            + u8::from(immediate.is_some_and(inside));
         let Some(sites) = here else {
             return Operands {
                 fixed: fixed.map(|(v, _)| v),
                 immediate,
+                absolute,
+                relocated: absolute,
             };
         };
         if sites.is_empty() {
             return Operands {
                 fixed: fixed.filter(|(_, rip)| *rip).map(|(v, _)| v),
                 immediate: None,
+                absolute,
+                relocated: 0,
             };
         }
         let offsets = decoder.get_constant_offsets(instruction);
@@ -269,13 +286,18 @@ impl Operands {
                 .rva_of(instruction.ip() + offset as u64)
                 .is_some_and(|rva| sites.contains(&rva))
         };
+        let fixed_kept = fixed.and_then(|(value, rip)| {
+            (rip || (offsets.has_displacement() && relocated(offsets.displacement_offset())))
+                .then_some((value, rip))
+        });
+        let immediate =
+            immediate.filter(|_| offsets.has_immediate() && relocated(offsets.immediate_offset()));
         Operands {
-            fixed: fixed.and_then(|(value, rip)| {
-                (rip || (offsets.has_displacement() && relocated(offsets.displacement_offset())))
-                    .then_some(value)
-            }),
-            immediate: immediate
-                .filter(|_| offsets.has_immediate() && relocated(offsets.immediate_offset())),
+            fixed: fixed_kept.map(|(v, _)| v),
+            immediate,
+            absolute,
+            relocated: u8::from(fixed_kept.is_some_and(|(v, rip)| !rip && inside(v)))
+                + u8::from(immediate.is_some_and(inside)),
         }
     }
 }
@@ -330,10 +352,36 @@ fn reads_only(mnemonic: Mnemonic) -> bool {
     )
 }
 
-/// Decode every code section of `module` once. `Err` once `checkpoint` says
-/// the call is cancelled.
+/// Decode every code section of `module` once — twice when the image's
+/// relocations turn out not to describe its code (below). `Err` once
+/// `checkpoint` says the call is cancelled.
+///
+/// Where the image lists its code's relocations, an absolute operand counts
+/// only at a relocated site. A table that vouches for fewer than half of the
+/// absolute operands that are addresses of the image is not this code's (a
+/// protected module in a dump: `NWindow.dll` of the P0 target keeps a
+/// relocation directory that names none of its 20 MB of code), and the
+/// scan is made again without it, which [`CodeFacts::relocations_disowned`]
+/// records. Measured 2026-09-29: `mfc140u.dll` x86 vouches for the great
+/// majority; see the report of task P2 for the figures.
 pub(crate) fn scan_code(
     module: &Module<'_>,
+    checkpoint: &Checkpoint<'_>,
+) -> Result<CodeFacts, cancel::Cancelled> {
+    let sites = module.code_relocations.as_deref();
+    let facts = scan_with(module, sites, checkpoint)?;
+    if sites.is_some() && facts.relocated_operands.saturating_mul(2) < facts.absolute_operands {
+        let mut again = scan_with(module, None, checkpoint)?;
+        again.relocations_disowned = Some((facts.relocated_operands, facts.absolute_operands));
+        return Ok(again);
+    }
+    Ok(facts)
+}
+
+/// [`scan_code`] with `sites` as the code's relocation sites, or none.
+fn scan_with(
+    module: &Module<'_>,
+    sites: Option<&[u32]>,
     checkpoint: &Checkpoint<'_>,
 ) -> Result<CodeFacts, cancel::Cancelled> {
     let mut facts = CodeFacts::default();
@@ -346,7 +394,6 @@ pub(crate) fn scan_code(
         .iter()
         .map(|f| module.base + u64::from(f.begin))
         .collect();
-    let sites: Option<&[u32]> = module.code_relocations.as_deref();
     let mut stride = checkpoint.stride(cancel::PER_DECODED_KIB);
     let mut kib = 0u64;
     // The memory each decoded segment occupies, start -> end.
@@ -435,6 +482,8 @@ pub(crate) fn scan_code(
                     &sites[cursor..last]
                 });
                 let operands = Operands::of(module, &decoder, &instruction, here);
+                facts.absolute_operands += u64::from(operands.absolute);
+                facts.relocated_operands += u64::from(operands.relocated);
                 references(module, operands, width, &mut facts);
                 if !step(module, &instruction, operands, &mut state, &mut facts) {
                     facts.capped = Some(
@@ -816,5 +865,82 @@ mod tests {
         let facts = scan(&module(true, code));
         assert_eq!(facts.stores.len(), 1);
         assert_eq!(facts.stores[0].base, StoreBase::Other(0));
+    }
+
+    /// x86 `mov dword ptr [esi], vt` at 0x1000, then `ret`: one absolute
+    /// operand, its immediate at RVA 0x1002.
+    fn one_store() -> Vec<u8> {
+        let mut code = vec![0xC7, 0x06];
+        code.extend_from_slice(&0x40_2000u32.to_le_bytes());
+        code.push(0xC3);
+        code
+    }
+
+    /// Where the relocations vouch for the operand it counts; where they
+    /// name other sites only, the decode's absolute operand is not the
+    /// image's (a straight decode through data) and does not.
+    #[test]
+    fn an_absolute_operand_counts_only_at_a_relocated_site() {
+        let mut module = module(false, one_store());
+        module.code_relocations = Some(vec![0x1002]);
+        let facts = scan(&module);
+        assert_eq!(facts.stores.len(), 1);
+        assert_eq!((facts.relocated_operands, facts.absolute_operands), (1, 1));
+        assert_eq!(facts.relocations_disowned, None);
+        // A table that names other sites, and another operand it vouches
+        // for: one of two, not fewer than half, so the table is kept and
+        // the unrelocated store is not.
+        let mut code = one_store();
+        code.pop();
+        code.extend_from_slice(&[0xC7, 0x06]);
+        code.extend_from_slice(&0x40_2004u32.to_le_bytes());
+        code.push(0xC3);
+        let mut module = super::tests::module(false, code);
+        module.code_relocations = Some(vec![0x1008]);
+        let facts = scan(&module);
+        assert_eq!((facts.relocated_operands, facts.absolute_operands), (1, 2));
+        assert_eq!(facts.stores.len(), 1, "{:?}", facts.stores);
+        assert_eq!(facts.stores[0].value, 0x40_2004);
+    }
+
+    /// A table that vouches for fewer than half of the absolute operands is
+    /// not this code's: the scan is made again without it, and says so.
+    #[test]
+    fn relocations_that_do_not_describe_the_code_are_disowned() {
+        let mut module = module(false, one_store());
+        module.code_relocations = Some(vec![0x1800]);
+        let facts = scan(&module);
+        assert_eq!(facts.relocations_disowned, Some((0, 1)));
+        assert_eq!(facts.stores.len(), 1);
+    }
+
+    /// Two code sections over one buffer: its bytes are decoded once, and
+    /// what they hold is found once.
+    #[test]
+    fn bytes_two_code_sections_share_are_decoded_once() {
+        use crate::rtti::scan::Segment;
+        use std::sync::Arc;
+        let mut module = module(false, one_store());
+        let mut page = one_store();
+        page.resize(0x1000, 0xCC);
+        let shared = Arc::new(page);
+        let view = |rva: u32| SectionView {
+            name: format!(".t{rva:x}"),
+            rva,
+            bytes: SectionBytes::new(
+                0x1000,
+                vec![(0, Segment::Shared(Arc::clone(&shared), 0..0x1000))],
+            ),
+            is_code: true,
+            initialised: true,
+            scanned: false,
+            writable: false,
+        };
+        module.sections = vec![view(0x1000), view(0x3000), module.sections.remove(1)];
+        module.size_of_image = 0x4000;
+        let facts = scan(&module);
+        assert_eq!(facts.aliased, 1);
+        assert_eq!(facts.stores.len(), 1);
+        assert_eq!(facts.decoded, 0x1000);
     }
 }

@@ -37,6 +37,8 @@ use std::time::Instant;
 
 /// `IMAGE_SCN_MEM_EXECUTE`.
 const SCN_EXECUTE: u32 = 0x2000_0000;
+/// `IMAGE_SCN_MEM_WRITE`.
+const SCN_WRITE: u32 = 0x8000_0000;
 /// `IMAGE_GUARD_CF_INSTRUMENTED`.
 const GUARD_CF_INSTRUMENTED: u32 = 0x100;
 /// `MEM_COMMIT`, `MEM_PRIVATE`.
@@ -56,6 +58,11 @@ struct ModuleCounts {
     cfg: String,
     rtti_classes: usize,
     rtti_vtables: usize,
+    /// Task P2: vtables `recover_types` finds without RTTI; of them, installed
+    /// by a store, and bound to a class.
+    rttiless: usize,
+    rttiless_stored: usize,
+    rttiless_bound: usize,
     rtti_code_classes: usize,
     rtti_code_vtables: usize,
     type_descriptors: usize,
@@ -145,6 +152,9 @@ fn counts_of(
     if let Some(t) = &types {
         c.rtti_classes = t.classes.iter().filter(|k| !k.vtables.is_empty()).count();
         c.rtti_vtables = t.vtables.len();
+        c.rttiless = t.rttiless.len();
+        c.rttiless_stored = t.rttiless.iter().filter(|v| !v.writes.is_empty()).count();
+        c.rttiless_bound = t.rttiless.iter().filter(|v| !v.classes.is_empty()).count();
         c.type_descriptors = t.type_descriptors.len();
         let (cts, ctas, tis) = eh_counts(image, t);
         c.catchable_types = cts;
@@ -374,12 +384,12 @@ fn counts_table(rows: &[(String, ModuleCounts)]) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "| module | load | sections (exec) | relocs | CFG | RTTI classes / vftables | same, code sections scanned | type descriptors | EH CatchableType / CTArray / ThrowInfo | exports (mangled) | C++ members (virtual, static) | classes named by exports (RTTI names them); with a virtual member export (RTTI does not name them) | `??_7` exports (RTTI found them) | fn map: functions / candidates / vtables | pointer tables: COM / fn slices / unknown runs | s | notes |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"
+        "| module | load | sections (exec) | relocs | CFG | RTTI classes / vftables | vtables without RTTI (stored, bound) | same, code sections scanned | type descriptors | EH CatchableType / CTArray / ThrowInfo | exports (mangled) | C++ members (virtual, static) | classes named by exports (RTTI names them); with a virtual member export (RTTI does not name them) | `??_7` exports (RTTI found them) | fn map: functions / candidates / vtables | pointer tables: COM / fn slices / unknown runs | s | notes |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"
     );
     for (name, c) in rows {
         let _ = writeln!(
             out,
-            "| {name} | {} | {} ({}) | {} (dir {}) | {} | {} / {} | {} | {} | {} / {} / {} | {} ({}) | {} ({}, {}) | {} ({}); {} ({}) | {} ({}) | {} / {} / {} | {} / {} / {} | {:.1} | {} |",
+            "| {name} | {} | {} ({}) | {} (dir {}) | {} | {} / {} | {} ({}, {}) | {} | {} | {} / {} / {} | {} ({}) | {} ({}, {}) | {} ({}); {} ({}) | {} ({}) | {} / {} / {} | {} / {} / {} | {:.1} | {} |",
             c.load,
             c.sections,
             c.exec_sections.join(" "),
@@ -388,6 +398,9 @@ fn counts_table(rows: &[(String, ModuleCounts)]) -> String {
             c.cfg,
             c.rtti_classes,
             c.rtti_vtables,
+            c.rttiless,
+            c.rttiless_stored,
+            c.rttiless_bound,
             if c.exec_sections.is_empty() {
                 "-".to_string()
             } else {
@@ -568,11 +581,31 @@ pub fn dump_baseline(path: &Path, only: &[String], local: &mut String) -> String
     let mut rows = Vec::new();
     let mut heads: HashMap<u64, (String, u8)> = HashMap::new();
     let mut rdata: Vec<(u64, u64, String)> = Vec::new();
+    // Task P2: what type recovery says about each head, to classify the
+    // census's runs no RTTI or export vouches for.
+    let mut run_len: HashMap<u64, usize> = HashMap::new();
+    let mut section_spans: Vec<(u64, u64, String)> = Vec::new();
+    let mut stored: HashMap<u64, Stored> = HashMap::new();
+    let mut rtti_runs: Vec<(u64, u64)> = Vec::new();
     for (name, base, size) in &modules {
         let focus = only.iter().any(|o| o.eq_ignore_ascii_case(name));
         let image = PeImage::from_mapped_memory(&memory, *base);
         if let Ok(image) = &image {
             for s in image.sections() {
+                let start = base + u64::from(s.rva);
+                section_spans.push((
+                    start,
+                    start + u64::from(s.mapped_size),
+                    format!(
+                        "{}{}",
+                        s.name,
+                        if s.characteristics & SCN_WRITE != 0 {
+                            " (writable)"
+                        } else {
+                            ""
+                        }
+                    ),
+                ));
                 if s.characteristics & SCN_EXECUTE == 0 {
                     let start = base + u64::from(s.rva);
                     rdata.push((start, start + u64::from(s.mapped_size), name.clone()));
@@ -601,6 +634,24 @@ pub fn dump_baseline(path: &Path, only: &[String], local: &mut String) -> String
             for v in &t.vtables {
                 heads.insert(v.va, (name.clone(), KNOWN));
             }
+            let w = if t.is_64_bit { 8 } else { 4 };
+            for v in &t.vtables {
+                rtti_runs.push((v.va, v.va + v.slots.len() as u64 * w));
+            }
+            for v in &t.rttiless {
+                stored.insert(
+                    v.va,
+                    Stored {
+                        writes: v.writes.len(),
+                        functions: v.writes.iter().filter_map(|w| w.function).collect(),
+                        this_relative: v.writes.iter().filter(|w| w.this_offset.is_some()).count(),
+                        offsets: v.subobject_offsets(),
+                        slots: v.slots.len(),
+                        classes: v.classes.clone(),
+                        base: *base,
+                    },
+                );
+            }
         }
         if let Ok(image) = &image {
             if let Ok(exports) = read_pe_exports(image) {
@@ -624,8 +675,9 @@ pub fn dump_baseline(path: &Path, only: &[String], local: &mut String) -> String
                     }
                 }
             }
-            for head in code_runs(image) {
+            for (head, len) in code_runs(image) {
                 heads.entry(head).or_insert((name.clone(), RUN));
+                run_len.insert(head, len);
             }
         }
         eprintln!("{name}: {:.1} s", counts.seconds);
@@ -664,6 +716,8 @@ pub fn dump_baseline(path: &Path, only: &[String], local: &mut String) -> String
     let census = Instant::now();
     let (mut scanned, mut into_rdata, mut known, mut candidate, mut run) =
         (0u64, 0u64, 0u64, 0u64, 0u64);
+    // Task P2: words at a head type recovery found without RTTI.
+    let (mut at_stored, mut at_stored_run) = (0u64, 0u64);
     let mut per_head: HashMap<u64, u64> = HashMap::new();
     let lo = rdata.first().map_or(u64::MAX, |r| r.0);
     let hi = rdata.iter().map(|r| r.1).max().unwrap_or(0);
@@ -722,6 +776,12 @@ pub fn dump_baseline(path: &Path, only: &[String], local: &mut String) -> String
                 if i > 0 && v < rdata[i - 1].1 {
                     into_rdata += 1;
                 }
+                if stored.get(&v).is_some_and(|s| s.writes > 0) {
+                    at_stored += 1;
+                    if heads.get(&v).is_some_and(|(_, k)| *k == RUN) {
+                        at_stored_run += 1;
+                    }
+                }
                 if let Some((_, kind)) = heads.get(&v) {
                     match *kind {
                         KNOWN => known += 1,
@@ -741,6 +801,11 @@ pub fn dump_baseline(path: &Path, only: &[String], local: &mut String) -> String
         private.len(),
         scanned * 4 / (1024 * 1024),
         per_head.len()
+    );
+    let _ = writeln!(
+        out,
+        "- words at a vtable head type recovery finds without RTTI, by a store (task P2): {at_stored}, of them at a code-pointer run head above: {at_stored_run}; such heads in the focus modules: {}",
+        stored.values().filter(|s| s.writes > 0).count()
     );
     let mut top: Vec<(u64, u64)> = per_head.into_iter().collect();
     top.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
@@ -768,6 +833,87 @@ pub fn dump_baseline(path: &Path, only: &[String], local: &mut String) -> String
             kind(*k)
         );
     }
+    // Task P2: the ten code-pointer runs with the most objects, classified
+    // by what `recover_types` now says about their heads.
+    rtti_runs.sort_unstable();
+    let _ = writeln!(
+        out,
+        "\nThe 10 code-pointer runs (no RTTI, no `??_7` export) with the most objects, classified by type recovery's constructor-write evidence (task P2):\n\n| rank | module | section | objects | run (words) | rdex slots | stores (functions; to `this + k`) | classification |\n|---|---|---|---|---|---|---|---|"
+    );
+    let runs: Vec<&(u64, u64)> = top
+        .iter()
+        .filter(|(va, _)| heads[va].1 == RUN)
+        .take(10)
+        .collect();
+    for (rank, (va, n)) in runs.iter().enumerate() {
+        let (module, _) = &heads[va];
+        let len = run_len.get(va).copied().unwrap_or(0);
+        let section = section_spans
+            .iter()
+            .find(|(from, to, _)| (*from..*to).contains(va))
+            .map_or("-", |(_, _, s)| s.as_str());
+        let inside = {
+            let i = rtti_runs.partition_point(|r| r.0 <= *va);
+            (i > 0 && *va < rtti_runs[i - 1].1).then(|| rtti_runs[i - 1].0)
+        };
+        let (slots, stores, class) = match stored.get(va) {
+            Some(s) if s.writes > 0 => (
+                s.slots.to_string(),
+                format!(
+                    "{} ({}; {} to this + k, k in {:?})",
+                    s.writes,
+                    s.functions.len(),
+                    s.this_relative,
+                    s.offsets
+                ),
+                if s.classes.is_empty() {
+                    "a vtable: code stores it into objects (no function names its class)"
+                        .to_string()
+                } else {
+                    format!(
+                        "a vtable: code stores it into objects, bound to {} class(es) by a named constructor",
+                        s.classes.len()
+                    )
+                },
+            ),
+            Some(s) => (
+                s.slots.to_string(),
+                "0".to_string(),
+                "a vtable by name only".to_string(),
+            ),
+            None => (
+                "-".to_string(),
+                "0".to_string(),
+                match inside {
+                    Some(_) => "inside an RTTI vftable's slot run: not a head".to_string(),
+                    None => "no store names it: not a vtable by this evidence".to_string(),
+                },
+            ),
+        };
+        let _ = writeln!(
+            out,
+            "| {} | {module} | {section} | {n} | {len} | {slots} | {stores} | {class} |",
+            rank + 1
+        );
+        let base = stored
+            .get(va)
+            .map(|s| s.base)
+            .or_else(|| modules.iter().find(|(m, _, _)| m == module).map(|m| m.1))
+            .unwrap_or(0);
+        let _ = writeln!(
+            local,
+            "- run {}: {module}+{:#x}, {n} objects; stored by functions {:?}; classes {:?}; inside RTTI run at {:?}",
+            rank + 1,
+            va - base,
+            stored.get(va).map(|s| s
+                .functions
+                .iter()
+                .map(|f| format!("{:#x}", f - base))
+                .collect::<Vec<_>>()),
+            stored.get(va).map(|s| &s.classes),
+            inside.map(|at| format!("{module}+{:#x}", at - base)),
+        );
+    }
     drop(memory);
     drop(dump);
     let _ = writeln!(
@@ -776,6 +922,17 @@ pub fn dump_baseline(path: &Path, only: &[String], local: &mut String) -> String
         started.elapsed().as_secs_f64()
     );
     out
+}
+
+/// What type recovery says about a head it found without RTTI (task P2).
+struct Stored {
+    writes: usize,
+    functions: BTreeSet<u64>,
+    this_relative: usize,
+    offsets: Vec<i64>,
+    slots: usize,
+    classes: Vec<String>,
+    base: u64,
 }
 
 /// A head of the census: a vftable RTTI or an export names, a pointer-table
@@ -787,7 +944,7 @@ const RUN: u8 = 2;
 /// The first word of every run of three or more consecutive pointer-sized
 /// words, in any section of `image`, that are code addresses of `image`: a
 /// vftable candidate no header, export or CFG table vouches for.
-fn code_runs(image: &PeImage) -> Vec<u64> {
+fn code_runs(image: &PeImage) -> Vec<(u64, usize)> {
     let base = image.base();
     let ptr = if image.is_64_bit() { 8usize } else { 4 };
     let mut out = Vec::new();
@@ -819,7 +976,7 @@ fn code_runs(image: &PeImage) -> Vec<u64> {
                 i += 1;
             }
             if i - start >= 3 {
-                out.push(base + u64::from(s.rva) + (start * ptr) as u64);
+                out.push((base + u64::from(s.rva) + (start * ptr) as u64, i - start));
             }
         }
     }

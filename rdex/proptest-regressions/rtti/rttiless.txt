@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 94ce8efa039875d55c2c87f8d69d0b12fb4fb7245273433df7807a82c957dcac # shrinks to is_64 = false, tables = [Table { slots: 1, offset: 0, object_after: true }]
+cc 117bdcb40b80fb1bc263206a4b2adcca067fe37eece3c1a86387969b6dd4ef5a # shrinks to is_64 = false, tables = [Table { slots: 1, offset: 8, object_after: false }]

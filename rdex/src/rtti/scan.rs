@@ -1838,11 +1838,19 @@ pub(crate) fn recover(
         "code scan",
         "code sections",
         format!(
-            "the code scan decoded {} bytes and found {} data addresses that hold a code address and {} stores of an image address; {} code segment(s) not decoded because another code section maps the same bytes",
+            "the code scan decoded {} bytes and found {} data addresses that hold a code address and {} stores of an image address; {} code segment(s) not decoded because another code section maps the same bytes; {} absolute operand(s) name an address of the image, {} of them at a relocated site{}",
             code.decoded,
             code.referenced.len(),
             code.stores.len(),
-            code.aliased
+            code.aliased,
+            code.absolute_operands,
+            code.relocated_operands,
+            match code.relocations_disowned {
+                Some((vouched, absolute)) => format!(
+                    " (the image's code relocations vouched for {vouched} of {absolute}, fewer than half: they are not this code's, and the scan was made again without them)"
+                ),
+                None => String::new(),
+            }
         ),
     );
     if let Some(ceiling) = code.capped {
