@@ -1204,12 +1204,18 @@ mod compare {
                 }
                 let kind = spelling::residual_kind(host.as_deref(), &ours);
                 let digest = spelling::rendering_digest(&ours);
+                // Review round 2, minor 4: the label is the one the
+                // recognisers give now, not only one with a verdict prefix.
+                let label = spelling::residual_label(name, host.as_deref(), &ours);
                 match known.get(name) {
-                    Some(entry) if entry.kind == kind && entry.digest == digest => matched += 1,
+                    Some(entry)
+                        if entry.kind == kind && entry.digest == digest && entry.label == label =>
+                    {
+                        matched += 1
+                    }
                     entry => problems.push(format!(
-                        "  `{name}`: {kind}, digest {digest} (known.tsv: {entry:?})\n    rdex:  {ours:?}\n    host:  {:?}\n    label it: {}",
+                        "  `{name}`: {kind}, digest {digest} (known.tsv: {entry:?})\n    rdex:  {ours:?}\n    host:  {:?}\n    label: {label}",
                         host.as_deref().map(spelling::exact_reference),
-                        spelling::residual_label(name, host.as_deref(), &ours)
                     )),
                 }
             }
@@ -1235,7 +1241,7 @@ mod compare {
         );
         assert!(
             problems.is_empty(),
-            "{} problems: a sample name that is not dbghelp's text without a matching known.tsv entry (kind and rendering digest), or a malformed, duplicate or orphan entry. Each is a finding: fix it, or name it in demangle_oracle/known.tsv with who is right, in a reviewed diff.\n{}",
+            "{} problems: a sample name that is not dbghelp's text without a matching known.tsv entry (kind, label and rendering digest), or a malformed, duplicate or orphan entry. Each is a finding: fix it, or name it in demangle_oracle/known.tsv with who is right, in a reviewed diff.\n{}",
             problems.len(),
             problems.join("\n")
         );

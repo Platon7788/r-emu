@@ -1,0 +1,22 @@
+# mangled	meaning	declaration: written by `cargo xtask demangle-witness` from declarations.cpp, compiled by cl.exe 14.52.36520
+?p1@@3PEBHEB	int const * p1	extern const int* p1 = 0;
+?p2@@3QEAHEA	int * const p2	extern int* const p2 = 0;
+?p3@@3QEBHEB	int const * const p3	extern const int* const p3 = 0;
+?p4@@3PECHEC	int volatile * p4	extern volatile int* p4 = 0;
+?p5@@3REAHEA	int * volatile p5	extern int* volatile p5 = 0;
+?p6@@3PEDHED	int const volatile * p6	extern const volatile int* p6 = 0;
+?p7@@3PEAPEAHEA	int * * p7	extern int** p7 = 0;
+?p8@@3PEAPEBHEA	int const * * p8	extern const int** p8 = 0;
+?p9@@3PEBQEAHEB	int * const * p9	extern int* const* p9 = 0;
+?p10@@3QEAPEAHEA	int * * const p10	extern int** const p10 = 0;
+?p11@@3QEBQEBHEB	int const * const * const p11	extern const int* const* const p11 = 0;
+?p12@@3PECREAHEC	int * volatile * p12	extern int* volatile* p12 = 0;
+?p13@@3PEIAHEIA	int * __restrict p13	extern int* __restrict p13 = 0;
+?p14@@3PEFAHEFA	int __unaligned * p14	extern int __unaligned* p14 = 0;
+?p15@@3HB	int const p15	extern const int p15 = 0;
+?p16@@3HC	int volatile p16	extern volatile int p16 = 0;
+?r17@@3AEBHEB	int const & r17	extern const int& r17 = p15;
+?r18@@3AEBQEAHEB	int * const & r18	extern int* const& r18 = p2;
+?f19@@YAREAHXZ	int * volatile __cdecl f19(void)	extern int* volatile f19() { return 0; }
+?f20@@YAQEAHXZ	int * const __cdecl f20(void)	extern int* const f20() { return 0; }
+?v21@?$T21@$$BY04QEAH@@2HA	public: static int T21<int * const [5]>::v21	template <> int T21<int* const[5]>::v21 = 0;

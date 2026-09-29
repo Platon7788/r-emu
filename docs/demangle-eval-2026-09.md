@@ -622,7 +622,7 @@ What is left, 427 names, each in the gate's `known.tsv` with who is right (`resi
 
 | kind | who is right | names |
 |---|---|---|
-| differs | dbghelp: a variable's top-level cv is its storage class, as MSVC mangles it; rdex (LLVM) takes the pointer letter's | 243 |
+| differs | rdex: dbghelp reads the trailing pointee cv as the variable's own (`const int* p1`, `?p1@@3PEBHEB`, is `int const * const p1` in dbghelp) and drops the pointer's own; cl.exe witnesses it (`vendor/undname/tests/compiler_witness.rs`), as LLVM's `ms-basic.test` and the table at the top of this document do | 243 |
 | differs | rdex: a pointer's cv is its letter (Q/R/S) on a return value, array element or template argument; dbghelp drops it | 29 |
 | differs | no verdict: blank placement dbghelp gives `(__stdcall** __thiscall` and nothing else | 5 |
 | differs | rdex: `?IJ@` local-scope numbers (4), an empty pack (1), calling convention `C` (1) | 6 |
@@ -641,6 +641,10 @@ The Dbghelp-style changes are mostly the names msvc-demangler rendered wrong or 
 
 **The cost of the style**, one release build, the corpus's 1,221,711 names, the fork before phase C (`base`), and after it in each style, interleaved in rotating order, 15 rounds (`D:\wund\style\speed-phaseC.txt`): median per-round ratio to `base`, **Dbghelp +2.4%, Llvm +0.4%** (medians 3.022 s base, 3.126 s Dbghelp, 3.040 s Llvm). The host was not idle; single rounds moved by up to 40%. The existing criterion bench (`vendor/undname/benches/comparison.rs`, now with an Llvm-style group) is not interleaved and on this host put the two styles within its own noise (`D:\wund\style\bench-phaseC.txt`).
 
-`OutputStyle::Llvm` against phase B's output, over the whole corpus: 1,221,711 of 1,221,711 identical (`D:\wund\style`, `llvmdiff`).
+`OutputStyle::Llvm` against phase B's output, over the whole corpus with no flag and with each of the ten output flags alone: 13,438,821 of 13,438,821 renderings identical (`D:\wund\style`, `llvmdiff`, after review round 2's fix; `llvmdiff-flags.txt`). The first claim here, "1,221,711 of 1,221,711", came from the same harness with no flag only, and missed a difference under `NO_MS_KEYWORDS` (98 of 1,199,120 of the reviewer's checks) that the fix removes. The equivalence test now holds the Llvm style to undname 2.1.2 under every flag and every pair of flags (`the_llvm_style_is_the_release_under_every_flag`, 70,545 checks).
 
-**Mutation of the style.** `cargo mutants --in-diff` over the phase C change of `vendor/undname/src`: 143 mutants, 125 caught, 8 unviable, 10 missed; tests written for the ten (`tests/dbghelp_style.rs`) caught 8 more: **133 of 135 viable (98.5%)**, the two left argued as equivalent in `vendor/undname/mutants.recorded`.
+**What judges what (controller ruling, review round 2).** A meaning verdict comes from a compiler witness: cl.exe's mangling of a declaration whose meaning is known (`cargo xtask demangle-witness`, `vendor/undname/tests/witness/`). dbghelp judges spelling only. The 243-name class above was labelled "dbghelp right" in phase C on dbghelp's word; cl.exe says the opposite, and the label is now "rdex right". So rdex agrees with dbghelp on meaning except where dbghelp is wrong (272 names, compiler-witnessed where tested: `compiler_witness.rs` holds 21 cl.exe manglings, covering the 243-name class and the return-value and template-argument shapes of the 29).
+
+**What the digests cover.** `known.tsv`'s digests (review M1) pin the default style's renderings only, which is what rdex ships; `OutputStyle::Llvm` is covered by the equivalence test against undname 2.1.2 (every flag and pair), not by a digest.
+
+**Mutation of the style.** `cargo mutants --in-diff` over the phase C change of `vendor/undname/src`: 143 mutants, 125 caught, 8 unviable, 10 missed; tests written for the ten (`tests/dbghelp_style.rs`) caught 8 more. One of the two recorded as equivalent was not (review round 2: `derived.rs:542`, `&&` to `||`, moves the class of a member pointer to a function pointer); `dbghelp_style.rs` pins that name and the mutant is caught: **134 of 135 viable (99.3%)**, the one left argued as equivalent in `vendor/undname/mutants.recorded`.

@@ -73,8 +73,10 @@ budgets the same in both.
   are its text exactly (99.965%); the rest are named, with who is right, in
   `docs/demangle-eval-2026-09.md` and in rdex's gate sample.
 - **`OutputStyle::Llvm`.** Today's LLVM spelling, byte for byte the output
-  before the style existed (checked over the whole corpus: 1,221,711 names
-  identical). LLVM's own tests (`tests/llvm.rs`), upstream's (`src/tests.rs`)
+  before the style existed: over the whole corpus with no flag and with each
+  of the ten output flags alone, 13,438,821 renderings identical; the
+  equivalence test holds it to 2.1.2 under every flag and every pair of
+  flags (70,545 checks). LLVM's own tests (`tests/llvm.rs`), upstream's (`src/tests.rs`)
   and the equivalence test against 2.1.2 run in it.
 
 Each difference is a named rule in the output code, pinned by
@@ -99,10 +101,13 @@ Each difference is a named rule in the output code, pinned by
 | operator names, conventions | `operator ""_deg`, `__attribute__((__swiftcall__))` | `operator "" _deg`, `__swift_1` |
 
 The differences dbghelp keeps and this style does not follow are meaning,
-not spelling: dbghelp takes a variable's top-level cv from its storage class
-and drops a pointer letter's own (Q/R/S), and drops a return value's; it reads
-calling convention `C` as `__preserve_none` and misreads `?IJ@` local-scope
-numbers. `rdex/tests/demangle_oracle/known.tsv` names each, with who is
+not spelling, and dbghelp is wrong in them: it reads a pointer variable's
+trailing pointee cv as the variable's own and drops the pointer letter's own
+(Q/R/S) — `int const * const p1` for `const int* p1` (`?p1@@3PEBHEB`), `int *
+p2` for `int* const p2` (`?p2@@3QEAHEA`), which `tests/compiler_witness.rs`
+holds to cl.exe's manglings — and it drops a return value's; it reads calling
+convention `C` as `__preserve_none` and misreads `?IJ@` local-scope numbers.
+A meaning verdict comes from a compiler witness; dbghelp judges spelling only. `rdex/tests/demangle_oracle/known.tsv` names each, with who is
 right.
 
 ## What changed from 2.1.2
@@ -239,6 +244,10 @@ measured no slower, and the crate is `#![forbid(unsafe_code)]`.
   name checked against dbghelp.
 - `tests/mutation_survivors.rs`: a test for each mutant that survived on a
   path real names reach and is observable (`mutants.recorded`).
+- `tests/compiler_witness.rs`: 21 declarations compiled by cl.exe
+  (`tests/witness/declarations.cpp`, regenerated off-line by `cargo xtask
+  demangle-witness` into `tests/witness/cl.tsv`); the crate must render each
+  as it was declared. Meaning is judged here, not against dbghelp.
 - `tests/dbghelp_style.rs`: every rule of the default style, with dbghelp's
   text. `src/tests.rs`, `tests/llvm.rs`, `tests/llvm_flags.rs`,
   `tests/dbghelp_fixes.rs`, `tests/unreached_paths.rs`, `tests/budgets.rs`,

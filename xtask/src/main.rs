@@ -35,6 +35,7 @@
 mod bench;
 mod coverage;
 mod demangle_eval;
+mod demangle_witness;
 mod facts;
 mod funcpeval;
 mod fuzz;
@@ -47,6 +48,7 @@ mod util;
 use crate::bench::run_bench;
 use crate::coverage::run_coverage;
 use crate::demangle_eval::run_demangle_eval;
+use crate::demangle_witness::run_demangle_witness;
 use crate::funcpeval::run_funcpeval;
 use crate::fuzz::run_fuzz;
 use crate::gate::run_gate;
@@ -90,6 +92,13 @@ fn usage() {
          \x20           Deliberately NOT part of `gate`: the gate compares the pinned\n\
          \x20           sample (rdex/tests/demangle_host_oracle.rs); the full run is\n\
          \x20           dated in docs/demangle-eval-2026-09.md.\n\
+         \x20 demangle-witness\n\
+         \x20           compile vendor/undname/tests/witness/declarations.cpp with\n\
+         \x20           cl.exe (CL_EXE, or the newest vswhere finds), read the\n\
+         \x20           manglings back with dumpbin, and write witness/cl.tsv,\n\
+         \x20           the compiler witness tests/compiler_witness.rs reads.\n\
+         \x20           Deliberately NOT part of `gate`: it needs Visual Studio;\n\
+         \x20           the gate reads the committed cl.tsv.\n\
          \x20 mutants   run cargo-mutants over the written-down scope and check the\n\
          \x20           result against remu64/tests/mutants.recorded. A survivor the\n\
          \x20           record does not name fails the command, naming it.\n\
@@ -150,6 +159,8 @@ fn main() -> ExitCode {
         // Forwards `--corpus <dir>`, `--out <dir>`, `--write-sample <dir>` and
         // `--sample-size <n>`; task DEMANGLE-UNDNAME.
         Some("demangle-eval") => run_demangle_eval(&args[1..]),
+        // No arguments; cl.exe from CL_EXE or vswhere. Task DEMANGLE-UNDNAME.
+        Some("demangle-witness") => run_demangle_witness(&args[1..]),
         // Also forwards: `--recheck`, and any subset of the scope by slug.
         Some("mutants") => run_mutants(&args[1..]),
         // Forwards `--quick` and nothing else; the protocol is the record's.

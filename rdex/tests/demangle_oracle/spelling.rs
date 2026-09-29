@@ -652,7 +652,11 @@ fn differs_label(name: &str, h: &str, o: &str) -> String {
     if strip(h) == strip(o) {
         let count = |s: &str| cv.iter().map(|w| s.matches(w).count()).sum::<usize>();
         if is_variable(name) {
-            return "dbghelp right: a variable's top-level cv is its storage class, as MSVC mangles it; rdex (LLVM) takes the pointer letter's (Q/R/S) instead".into();
+            // Review round 2, I-A: cl.exe witnesses it (vendor/undname/tests/
+            // compiler_witness.rs): `const int* p1` is `?p1@@3PEBHEB`,
+            // `int* const p2` is `?p2@@3QEAHEA`.
+            return "rdex right: dbghelp reads the trailing pointee cv as the variable's own"
+                .into();
         }
         if count(o) > count(h) {
             return "rdex right: a pointer's cv is its letter (Q/R/S) as mangled, on a return value, an array element or a template argument; dbghelp drops it".into();
