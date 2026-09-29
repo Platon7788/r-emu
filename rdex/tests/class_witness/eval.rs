@@ -1,0 +1,800 @@
+//! The class-recovery truth format and its metrics (task CLASS-EVAL, plan
+//! P0), shared by `examples/class_eval.rs` (which writes truth from PDBs and
+//! measures the corpora) and `tests/class_witness_replay.rs` (which replays
+//! the committed witness in the gate). Nothing here reads a PDB: the truth is
+//! text, so the gate needs neither a compiler nor a PDB.
+//!
+//! # The truth file
+//!
+//! One record per line, fields separated by tabs, `key=value` after the
+//! positional ones; `#` starts a comment. Addresses are RVAs in hex. The
+//! lines are sorted, so a truth file diffs line by line.
+//!
+//! | record | positional | named |
+//! |---|---|---|
+//! | `binary` | name | `machine`, `ptr` |
+//! | `class` | key | `name`, `size` |
+//! | `base` | derived key, base key | `virtual`, `offset` (non-virtual) or `vbptr`, `vbindex` (virtual) |
+//! | `vmethod` | class key, method | `slot` (`?` unresolved), `intro`, `pure`, `proto` |
+//! | `field` | class key, member | `offset`, `width`, `type` |
+//! | `vtable` | rva, `??_7` symbol | `class`, `rtti`, `slots` |
+//! | `slot` | vtable rva, index, target rva | `target` (its PDB name) |
+//! | `site` | id | `call` (rva, `-` when devirtualised), `slot` (the vftable index the call reads, `-` unknown), `targets`, `names` |
+//!
+//! A site's `targets` are groups separated by `,`, one per target function,
+//! each the function's RVA and its thunks' separated by `/`: a slot may hold
+//! any of them. The site is contained when every group has a member in the
+//! candidate set, exact when it is contained and every candidate is in a
+//! group.
+//!
+//! A class key is the class's mangled qualified name as RTTI and the `??_7`
+//! symbols spell it (`Rect@cw@@`, `?$Box@H@cw@@`): the PDB's unique name
+//! without `.?AV`/`.?AU`, the `??_7` name between `??_7` and `6B`, and RTTI's
+//! raw name without `.?AV`/`.?AU`. One spelling for all three, so no
+//! demangler sits between the truth and the answer. The `classes` metric is
+//! the exception: an exported member names its class only through the
+//! demangler, so that metric compares display names (`name=`), keywords and
+//! blanks squeezed out.
+//!
+//! # Static types from outside (the P4 boundary)
+//!
+//! VectRE owns the dataflow that finds a call site's static type; rdex
+//! answers the slot query (plan, "Targets and the boundary with VectRE").
+//! [`SiteTypes`] is that input as a file — `program,site,class key` per line
+//! — and [`score`] answers each typed site from today's facts: the slot of
+//! every vftable bound to the static class or to a class RTTI says derives
+//! from it. `tests/class_witness/site_types.csv` is the witness's own, read
+//! off the source (the parameter type of each site function): the static
+//! types a perfect dataflow would hand over.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+
+use rdex::demangle::msvc_signature::MsvcSymbol;
+use rdex::function_map::{FunctionMap, NameSource};
+use rdex::pe_exports::read_pe_exports;
+use rdex::pe_image::PeImage;
+use rdex::pointer_tables::{TableShape, pointer_tables};
+use rdex::rtti::{self, BaseOffset, TypeInfo};
+
+/// The longest run of code pointers read at an exported vftable.
+const MAX_EXPORT_SLOTS: u32 = 512;
+
+/// The class key of an RTTI or PDB unique name (`.?AVRect@cw@@` ->
+/// `Rect@cw@@`); a name without the prefix is its own key.
+pub fn class_key_of_unique(unique: &str) -> String {
+    for prefix in [".?AV", ".?AU", ".?AT", ".?AW4"] {
+        if let Some(rest) = unique.strip_prefix(prefix) {
+            return rest.to_string();
+        }
+    }
+    unique.to_string()
+}
+
+/// The class key of a `??_7` symbol (`??_7Rect@cw@@6B@` -> `Rect@cw@@`,
+/// `??_7Stream@cw@@6BWritable@1@@` -> `Stream@cw@@`).
+pub fn class_key_of_vftable(symbol: &str) -> Option<String> {
+    let rest = symbol.strip_prefix("??_7")?;
+    if let Some(end) = rest.find("@@6B") {
+        return Some(rest[..end + 2].to_string());
+    }
+    // A class local to a function: its qualified name ends in the
+    // function's encoding and one `@` (`X@?1??f@@YAXXZ@6B@`).
+    let end = rest.find("@6B")?;
+    Some(rest[..end + 1].to_string())
+}
+
+/// A class's display name with the keywords and blanks taken out, so the
+/// PDB's `cw::Box<int>`, RTTI's and the demangler's spellings compare.
+pub fn squeeze(name: &str) -> String {
+    let mut s = name.to_string();
+    for keyword in ["class ", "struct ", "union ", "enum "] {
+        s = s.replace(keyword, "");
+    }
+    s.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// One `vtable` record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TruthVTable {
+    pub rva: u32,
+    pub symbol: String,
+    pub class: String,
+    pub rtti: bool,
+    pub slots: u32,
+}
+
+/// One `site` record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TruthSite {
+    pub id: String,
+    pub call: Option<u32>,
+    pub slot: Option<u32>,
+    /// One set per target function: its RVA and its thunks'.
+    pub targets: Vec<BTreeSet<u32>>,
+}
+
+impl TruthSite {
+    /// Every group has a member in `set`.
+    pub fn contained_in(&self, set: &BTreeSet<u32>) -> bool {
+        self.targets.iter().all(|g| !g.is_disjoint(set))
+    }
+
+    /// Contained, and every candidate is in some group.
+    pub fn exactly(&self, set: &BTreeSet<u32>) -> bool {
+        self.contained_in(set)
+            && set
+                .iter()
+                .all(|c| self.targets.iter().any(|g| g.contains(c)))
+    }
+}
+
+/// A truth file, read back.
+#[derive(Debug, Default, Clone)]
+pub struct Truth {
+    pub binary: String,
+    pub machine: String,
+    /// Class key -> (display name, size).
+    pub classes: BTreeMap<String, (String, u64)>,
+    /// (derived, base, virtual) -> the non-virtual offset.
+    pub bases: BTreeMap<(String, String, bool), Option<i64>>,
+    /// (class, method, slot, proto).
+    pub vmethods: Vec<(String, String, Option<u32>, String)>,
+    /// (class, offset, width).
+    pub fields: BTreeSet<(String, u64, u64)>,
+    pub vtables: Vec<TruthVTable>,
+    /// (vtable rva, index, target rva).
+    pub slots: BTreeSet<(u32, u32, u32)>,
+    pub sites: Vec<TruthSite>,
+}
+
+fn named<'a>(fields: &'a [&'a str], key: &str) -> Option<&'a str> {
+    fields
+        .iter()
+        .find_map(|f| f.strip_prefix(key).and_then(|rest| rest.strip_prefix('=')))
+}
+
+fn hex(text: &str) -> Result<u32, String> {
+    u32::from_str_radix(text.trim_start_matches("0x"), 16).map_err(|e| format!("{text}: {e}"))
+}
+
+impl Truth {
+    /// Read a truth file.
+    pub fn parse(text: &str) -> Result<Truth, String> {
+        let mut truth = Truth::default();
+        for (n, line) in text.lines().enumerate() {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let fields: Vec<&str> = line.split('\t').collect();
+            let at = |i: usize| {
+                fields
+                    .get(i)
+                    .copied()
+                    .ok_or_else(|| format!("line {}: field {i} missing: {line}", n + 1))
+            };
+            let bad = |what: &str| format!("line {}: {what}: {line}", n + 1);
+            match fields[0] {
+                "binary" => {
+                    truth.binary = at(1)?.to_string();
+                    truth.machine = named(&fields, "machine").unwrap_or("").to_string();
+                }
+                "class" => {
+                    let size = named(&fields, "size")
+                        .and_then(|s| s.parse().ok())
+                        .ok_or_else(|| bad("class without size"))?;
+                    let name = named(&fields, "name").unwrap_or("").to_string();
+                    truth.classes.insert(at(1)?.to_string(), (name, size));
+                }
+                "base" => {
+                    let virtual_ = named(&fields, "virtual") == Some("1");
+                    let offset = named(&fields, "offset").and_then(|o| o.parse().ok());
+                    truth
+                        .bases
+                        .insert((at(1)?.to_string(), at(2)?.to_string(), virtual_), offset);
+                }
+                "vmethod" => {
+                    let slot = named(&fields, "slot").and_then(|s| s.parse().ok());
+                    let proto = named(&fields, "proto").unwrap_or("").to_string();
+                    truth
+                        .vmethods
+                        .push((at(1)?.to_string(), at(2)?.to_string(), slot, proto));
+                }
+                "field" => {
+                    let offset = named(&fields, "offset").and_then(|s| s.parse().ok());
+                    let width = named(&fields, "width").and_then(|s| s.parse().ok());
+                    let (Some(offset), Some(width)) = (offset, width) else {
+                        return Err(bad("field without offset or width"));
+                    };
+                    truth.fields.insert((at(1)?.to_string(), offset, width));
+                }
+                "vtable" => truth.vtables.push(TruthVTable {
+                    rva: hex(at(1)?)?,
+                    symbol: at(2)?.to_string(),
+                    class: named(&fields, "class")
+                        .ok_or_else(|| bad("vtable without class"))?
+                        .to_string(),
+                    rtti: named(&fields, "rtti") == Some("1"),
+                    slots: named(&fields, "slots")
+                        .and_then(|s| s.parse().ok())
+                        .ok_or_else(|| bad("vtable without slots"))?,
+                }),
+                "slot" => {
+                    truth.slots.insert((
+                        hex(at(1)?)?,
+                        at(2)?.parse().map_err(|_| bad("index"))?,
+                        hex(at(3)?)?,
+                    ));
+                }
+                "site" => {
+                    let call = match named(&fields, "call") {
+                        Some("-") | None => None,
+                        Some(rva) => Some(hex(rva)?),
+                    };
+                    let slot = named(&fields, "slot").and_then(|s| s.parse().ok());
+                    let targets = named(&fields, "targets")
+                        .unwrap_or("")
+                        .split(',')
+                        .filter(|g| !g.is_empty())
+                        .map(|g| g.split('/').map(hex).collect::<Result<BTreeSet<u32>, _>>())
+                        .collect::<Result<_, _>>()?;
+                    truth.sites.push(TruthSite {
+                        id: at(1)?.to_string(),
+                        call,
+                        slot,
+                        targets,
+                    });
+                }
+                other => return Err(bad(&format!("unknown record `{other}`"))),
+            }
+        }
+        Ok(truth)
+    }
+
+    /// The classes with at least one `??_7` vftable in the image: the
+    /// universe the per-class metrics are over (a class with no vftable
+    /// emitted is invisible to every vtable-based method, RTTI included).
+    pub fn vtable_classes(&self) -> BTreeSet<&str> {
+        self.vtables.iter().map(|v| v.class.as_str()).collect()
+    }
+
+    /// The program a witness truth belongs to: its label up to the first
+    /// `-` (`witness-x86-nogr-o2` -> `witness`).
+    pub fn program(&self) -> &str {
+        self.binary.split('-').next().unwrap_or("")
+    }
+}
+
+/// The static type of each call site, supplied from outside:
+/// `program,site,class key` per line, `#` a comment.
+#[derive(Debug, Default, Clone)]
+pub struct SiteTypes(pub BTreeMap<(String, String), String>);
+
+impl SiteTypes {
+    pub fn parse(text: &str) -> Result<SiteTypes, String> {
+        let mut out = BTreeMap::new();
+        for line in text.lines().map(str::trim) {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let fields: Vec<&str> = line.split(',').map(str::trim).collect();
+            let [program, site, class] = fields[..] else {
+                return Err(format!("not `program,site,class key`: {line}"));
+            };
+            out.insert((program.to_string(), site.to_string()), class.to_string());
+        }
+        Ok(SiteTypes(out))
+    }
+
+    fn of(&self, program: &str, site: &str) -> Option<&str> {
+        self.0
+            .get(&(program.to_string(), site.to_string()))
+            .map(String::as_str)
+    }
+}
+
+/// Which of rdex's readers made a claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Source {
+    /// `rtti::recover_types` with no symbols.
+    Rtti,
+    /// The export table's names: `??_7…` data for the vftables (the
+    /// function map's exported data), every exported member's class through
+    /// `demangle::msvc_structured` for the classes.
+    Export,
+    /// `pointer_tables`' `ComVTable` runs.
+    Com,
+}
+
+impl Source {
+    pub fn name(self) -> &'static str {
+        match self {
+            Source::Rtti => "rtti",
+            Source::Export => "export",
+            Source::Com => "com",
+        }
+    }
+}
+
+/// What today's rdex says about one image, in the truth's terms. Built from
+/// the image alone: no PDB, no symbols.
+#[derive(Debug, Default, Clone)]
+pub struct Answers {
+    pub vtables: BTreeMap<Source, BTreeSet<u32>>,
+    pub bindings: BTreeMap<Source, BTreeSet<(u32, String)>>,
+    /// Squeezed display names of the classes each source names.
+    pub classes: BTreeMap<Source, BTreeSet<String>>,
+    /// (derived, base, virtual) -> the offset when `Fixed`.
+    pub edges: BTreeMap<(String, String, bool), Option<i64>>,
+    /// (vtable rva, index, target rva), from RTTI.
+    pub slots: BTreeSet<(u32, u32, u32)>,
+    /// The words of each exported vftable, read while they are code
+    /// addresses of the image: what a slot query on an exported vftable
+    /// reads today.
+    pub export_slots: BTreeMap<u32, Vec<u32>>,
+    /// Refusals and errors, by reader, so a zero is never silent.
+    pub notes: Vec<String>,
+}
+
+/// Run today's readers over `image`.
+pub fn answers(image: &PeImage) -> Answers {
+    let mut out = Answers::default();
+    let base = image.base();
+    let rva = |va: u64| u32::try_from(va.wrapping_sub(base)).ok();
+    let types: Option<TypeInfo> = match rtti::recover_types(image, None) {
+        Ok(t) => Some(t),
+        Err(e) => {
+            out.notes.push(format!("recover_types: {e}"));
+            None
+        }
+    };
+    if let Some(types) = &types {
+        let found = out.vtables.entry(Source::Rtti).or_default();
+        let mut bound = BTreeSet::new();
+        let mut named = BTreeSet::new();
+        for vtable in &types.vtables {
+            let Some(at) = rva(vtable.va) else { continue };
+            found.insert(at);
+            if let Some(class) = vtable.class.and_then(|c| types.try_class(c)) {
+                bound.insert((at, class_key_of_unique(&class.raw_name)));
+                named.insert(squeeze(&class.name));
+            }
+            for (i, slot) in vtable.slots.iter().enumerate() {
+                if let Some(target) = rva(slot.va) {
+                    out.slots
+                        .insert((at, u32::try_from(i).unwrap_or(u32::MAX), target));
+                }
+            }
+        }
+        out.bindings.insert(Source::Rtti, bound);
+        out.classes.insert(Source::Rtti, named);
+        for class in &types.classes {
+            let derived = class_key_of_unique(&class.raw_name);
+            for b in &class.bases {
+                let Some(base_class) = types.try_class(b.base) else {
+                    continue;
+                };
+                let offset = match b.offset {
+                    BaseOffset::Fixed(o) if !b.is_virtual => Some(o),
+                    _ => None,
+                };
+                out.edges.insert(
+                    (
+                        derived.clone(),
+                        class_key_of_unique(&base_class.raw_name),
+                        b.is_virtual,
+                    ),
+                    offset,
+                );
+            }
+        }
+    }
+    let map = FunctionMap::of(image, types.as_ref());
+    let found = out.vtables.entry(Source::Export).or_default();
+    let mut bound = BTreeSet::new();
+    let ptr: u32 = if image.is_64_bit() { 8 } else { 4 };
+    for data in map.data() {
+        if data.source == NameSource::ExportTable
+            && let Some(class) = class_key_of_vftable(&data.name)
+        {
+            found.insert(data.start);
+            bound.insert((data.start, class));
+            let mut words = Vec::new();
+            for i in 0..MAX_EXPORT_SLOTS {
+                let at = data.start as usize + (i * ptr) as usize;
+                let word = if ptr == 8 {
+                    image.image().read_u64(at)
+                } else {
+                    image.image().read_u32(at).map(u64::from)
+                };
+                match word.and_then(rva).filter(|r| image.is_code_rva(*r)) {
+                    Some(target) => words.push(target),
+                    None => break,
+                }
+            }
+            out.export_slots.insert(data.start, words);
+        }
+    }
+    out.bindings.insert(Source::Export, bound);
+    // The classes the exported names name: each exported member's class,
+    // through the demangler.
+    let mut named = BTreeSet::new();
+    match read_pe_exports(image) {
+        Ok(exports) => {
+            for export in exports {
+                for name in export.names() {
+                    if !name.starts_with('?') {
+                        continue;
+                    }
+                    let Ok(answer) = rdex::demangle::msvc_structured(name) else {
+                        continue;
+                    };
+                    if let Ok(MsvcSymbol::Function(f)) = &answer.structure
+                        && let Some(class) = f.this_class()
+                    {
+                        named.insert(squeeze(&class.to_string()));
+                    } else if let Some(class) = class_key_of_vftable(name) {
+                        // A `??_7` names its class in the key's spelling;
+                        // its text (`const X::`vftable'`) carries the
+                        // display name.
+                        if let Ok(text) = rdex::demangle::msvc(name)
+                            && let Some(display) = text
+                                .strip_prefix("const ")
+                                .and_then(|t| t.split("::`vftable'").next())
+                        {
+                            named.insert(squeeze(display));
+                        } else {
+                            named.insert(class);
+                        }
+                    }
+                }
+            }
+        }
+        Err(e) => out.notes.push(format!("exports: {e}")),
+    }
+    out.classes.insert(Source::Export, named);
+    match pointer_tables(image, types.as_ref(), &[]) {
+        Ok(tables) => {
+            let found = out.vtables.entry(Source::Com).or_default();
+            for table in tables {
+                if matches!(table.shape, TableShape::ComVTable { .. })
+                    && let Some(at) = rva(table.va)
+                {
+                    found.insert(at);
+                }
+            }
+        }
+        Err(e) => out.notes.push(format!("pointer_tables: {e}")),
+    }
+    out
+}
+
+/// One metric row: how many the truth holds, how many rdex claimed, how many
+/// of the claims are in the truth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Count {
+    pub truth: usize,
+    pub claims: usize,
+    pub matched: usize,
+}
+
+impl Count {
+    fn of<T: Ord>(truth: &BTreeSet<T>, claims: &BTreeSet<T>) -> Count {
+        Count {
+            truth: truth.len(),
+            claims: claims.len(),
+            matched: truth.intersection(claims).count(),
+        }
+    }
+
+    pub fn add(&mut self, other: Count) {
+        self.truth += other.truth;
+        self.claims += other.claims;
+        self.matched += other.matched;
+    }
+
+    /// Precision as a percentage, or `n/a` with no claims.
+    pub fn precision(&self) -> String {
+        if self.claims == 0 {
+            "n/a".into()
+        } else {
+            format!("{:.2}", 100.0 * self.matched as f64 / self.claims as f64)
+        }
+    }
+
+    /// Recall as a percentage, or `n/a` with no truth.
+    pub fn recall(&self) -> String {
+        if self.truth == 0 {
+            "n/a".into()
+        } else {
+            format!("{:.2}", 100.0 * self.matched as f64 / self.truth as f64)
+        }
+    }
+}
+
+/// The metrics of one image, by (metric, source), in a fixed order.
+pub type Scores = BTreeMap<(String, String), Count>;
+
+/// The classes that derive from `class`, itself included, by `edges`.
+fn derived_closure(
+    edges: &BTreeMap<(String, String, bool), Option<i64>>,
+    class: &str,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::from([class.to_string()]);
+    loop {
+        let before = out.len();
+        for (derived, base, _) in edges.keys() {
+            if out.contains(base) {
+                out.insert(derived.clone());
+            }
+        }
+        if out.len() == before {
+            return out;
+        }
+    }
+}
+
+/// Score `answers` against `truth`; `types` are the call sites' static
+/// types from outside, if any.
+pub fn score(truth: &Truth, answers: &Answers, types: Option<&SiteTypes>) -> Scores {
+    let mut s = Scores::new();
+    let mut put = |metric: &str, source: &str, count: Count| {
+        s.insert((metric.to_string(), source.to_string()), count);
+    };
+    let universe = truth.vtable_classes();
+
+    // classes named, by display name.
+    let truth_classes: BTreeSet<String> = universe
+        .iter()
+        .map(|k| {
+            truth
+                .classes
+                .get(*k)
+                .map_or_else(|| (*k).to_string(), |(name, _)| squeeze(name))
+        })
+        .collect();
+    for source in [Source::Rtti, Source::Export] {
+        let claims = answers.classes.get(&source).cloned().unwrap_or_default();
+        put("classes", source.name(), Count::of(&truth_classes, &claims));
+    }
+
+    // vtables found, per source and over their union.
+    let truth_vt: BTreeSet<u32> = truth.vtables.iter().map(|v| v.rva).collect();
+    let mut any = BTreeSet::new();
+    for source in [Source::Rtti, Source::Export, Source::Com] {
+        let claims = answers.vtables.get(&source).cloned().unwrap_or_default();
+        any.extend(claims.iter().copied());
+        put("vtables", source.name(), Count::of(&truth_vt, &claims));
+    }
+    put("vtables", "any", Count::of(&truth_vt, &any));
+
+    // class-to-vtable binding: (vtable rva, class key). A vftable ICF shared
+    // between classes is one truth pair per class: a reader that names one of
+    // them has found one pair, not the vtable's whole truth.
+    let truth_bind: BTreeSet<(u32, String)> = truth
+        .vtables
+        .iter()
+        .map(|v| (v.rva, v.class.clone()))
+        .collect();
+    let mut any = BTreeSet::new();
+    for source in [Source::Rtti, Source::Export] {
+        let claims = answers.bindings.get(&source).cloned().unwrap_or_default();
+        any.extend(claims.iter().cloned());
+        put("binding", source.name(), Count::of(&truth_bind, &claims));
+    }
+    put("binding", "any", Count::of(&truth_bind, &any));
+
+    // hierarchy edges among the classes with a vftable. Today only RTTI
+    // states an edge; the export table's names state none that rdex reads.
+    let truth_edges: BTreeSet<(String, String, bool)> = truth
+        .bases
+        .keys()
+        .filter(|(d, _, _)| universe.contains(d.as_str()))
+        .cloned()
+        .collect();
+    // Claims over the same universe: RTTI also states the bases of a class
+    // with no vftable of its own (a base-class descriptor's hierarchy),
+    // which the truth does not cover, true or not.
+    let claim_edges: BTreeSet<(String, String, bool)> = answers
+        .edges
+        .keys()
+        .filter(|(d, _, _)| universe.contains(d.as_str()))
+        .cloned()
+        .collect();
+    put("edges", "rtti", Count::of(&truth_edges, &claim_edges));
+    put("edges", "export", Count::of(&truth_edges, &BTreeSet::new()));
+    let truth_off: BTreeSet<(String, String, i64)> = truth
+        .bases
+        .iter()
+        .filter(|((d, _, v), _)| !v && universe.contains(d.as_str()))
+        .filter_map(|((d, b, _), o)| o.map(|o| (d.clone(), b.clone(), o)))
+        .collect();
+    let claim_off: BTreeSet<(String, String, i64)> = answers
+        .edges
+        .iter()
+        .filter(|((d, _, _), _)| universe.contains(d.as_str()))
+        .filter_map(|((d, b, _), o)| o.map(|o| (d.clone(), b.clone(), o)))
+        .collect();
+    put("edge-offsets", "rtti", Count::of(&truth_off, &claim_off));
+
+    // slot to function.
+    put("slots", "rtti", Count::of(&truth.slots, &answers.slots));
+
+    // Slot prototypes and field offsets: rdex answers none of them today.
+    // The truth is counted so the zero has a denominator.
+    let protos = truth
+        .vmethods
+        .iter()
+        .filter(|(c, _, slot, proto)| {
+            universe.contains(c.as_str()) && slot.is_some() && !proto.is_empty()
+        })
+        .count();
+    put(
+        "slot-protos",
+        "none",
+        Count {
+            truth: protos,
+            ..Count::default()
+        },
+    );
+    let fields = truth
+        .fields
+        .iter()
+        .filter(|(c, _, _)| universe.contains(c.as_str()))
+        .count();
+    put(
+        "fields",
+        "none",
+        Count {
+            truth: fields,
+            ..Count::default()
+        },
+    );
+
+    // Virtual call sites. Without a static type rdex resolves none (it has
+    // no call-site dataflow of its own yet: `none`). With one from outside,
+    // each source answers the slot query from what it recovered.
+    let sites: Vec<&TruthSite> = truth.sites.iter().filter(|s| s.call.is_some()).collect();
+    let none = Count {
+        truth: sites.len(),
+        ..Count::default()
+    };
+    put("vcall-exact", "none", none);
+    put("vcall-contained", "none", none);
+    put("vcall-setsize", "none", Count::default());
+    if let Some(types) = types {
+        for source in [Source::Rtti, Source::Export] {
+            let (mut exact, mut contained, mut size) =
+                (Count::default(), Count::default(), Count::default());
+            for site in &sites {
+                let (Some(class), Some(slot)) = (types.of(truth.program(), &site.id), site.slot)
+                else {
+                    continue;
+                };
+                exact.truth += 1;
+                contained.truth += 1;
+                let set = slot_query(answers, source, class, slot);
+                if set.is_empty() {
+                    continue;
+                }
+                exact.claims += 1;
+                contained.claims += 1;
+                size.claims += 1;
+                size.matched += set.len();
+                exact.matched += usize::from(site.exactly(&set));
+                contained.matched += usize::from(site.contained_in(&set));
+            }
+            let name = format!("{}+type", source.name());
+            put("vcall-exact", &name, exact);
+            put("vcall-contained", &name, contained);
+            put("vcall-setsize", &name, size);
+        }
+    }
+    s
+}
+
+/// Today's answer to "which functions can slot `slot` of an object of static
+/// class `class` hold": that slot of every vftable `source` binds to the
+/// class or to a class RTTI says derives from it. Over-approximate by
+/// construction — it takes every vftable of each class, not only the one
+/// for the static class's subobject.
+fn slot_query(answers: &Answers, source: Source, class: &str, slot: u32) -> BTreeSet<u32> {
+    let classes = derived_closure(&answers.edges, class);
+    let mut set = BTreeSet::new();
+    let Some(bindings) = answers.bindings.get(&source) else {
+        return set;
+    };
+    for (vt, bound) in bindings {
+        if !classes.contains(bound) {
+            continue;
+        }
+        match source {
+            Source::Rtti => set.extend(
+                answers
+                    .slots
+                    .range((*vt, slot, 0)..=(*vt, slot, u32::MAX))
+                    .map(|(_, _, target)| *target),
+            ),
+            Source::Export => {
+                if let Some(target) = answers
+                    .export_slots
+                    .get(vt)
+                    .and_then(|w| w.get(slot as usize))
+                {
+                    set.insert(*target);
+                }
+            }
+            Source::Com => {}
+        }
+    }
+    set
+}
+
+/// Up to `n` claims outside the truth and truths outside the claims, per
+/// metric with a claim, for reading a precision or recall below 100% back
+/// to its cause.
+pub fn differences(truth: &Truth, answers: &Answers, n: usize) -> Vec<String> {
+    fn diff<T: Ord + std::fmt::Debug>(
+        out: &mut Vec<String>,
+        what: &str,
+        truth: &BTreeSet<T>,
+        claims: &BTreeSet<T>,
+        n: usize,
+    ) {
+        for c in claims.difference(truth).take(n) {
+            out.push(format!("{what}: claimed, not true: {c:?}"));
+        }
+        for t in truth.difference(claims).take(n) {
+            out.push(format!("{what}: true, not claimed: {t:?}"));
+        }
+    }
+    let mut out = Vec::new();
+    let universe = truth.vtable_classes();
+    let truth_vt: BTreeSet<u32> = truth.vtables.iter().map(|v| v.rva).collect();
+    if let Some(claims) = answers.vtables.get(&Source::Rtti) {
+        diff(&mut out, "vtables/rtti", &truth_vt, claims, n);
+    }
+    let truth_edges: BTreeSet<(String, String, bool)> = truth
+        .bases
+        .keys()
+        .filter(|(d, _, _)| universe.contains(d.as_str()))
+        .cloned()
+        .collect();
+    let claims: BTreeSet<(String, String, bool)> = answers
+        .edges
+        .keys()
+        .filter(|(d, _, _)| universe.contains(d.as_str()))
+        .cloned()
+        .collect();
+    diff(&mut out, "edges/rtti", &truth_edges, &claims, n);
+    diff(&mut out, "slots/rtti", &truth.slots, &answers.slots, n);
+    out
+}
+
+/// The RTTI coverage of the truth: vftables with a `??_R4` locator, and
+/// classes with at least one such vftable, over all of each.
+pub fn rtti_coverage(truth: &Truth) -> ((usize, usize), (usize, usize)) {
+    let vt = (
+        truth.vtables.iter().filter(|v| v.rtti).count(),
+        truth.vtables.len(),
+    );
+    let mut classes: BTreeMap<&str, bool> = BTreeMap::new();
+    for v in &truth.vtables {
+        *classes.entry(v.class.as_str()).or_default() |= v.rtti;
+    }
+    let cl = (classes.values().filter(|r| **r).count(), classes.len());
+    (vt, cl)
+}
+
+/// `scores` as the replay's text: one line per metric, sorted.
+pub fn render(label: &str, scores: &Scores) -> String {
+    let mut out = String::new();
+    for ((metric, source), c) in scores {
+        let _ = writeln!(
+            out,
+            "{label}\t{metric}\t{source}\ttruth={}\tclaims={}\tmatched={}",
+            c.truth, c.claims, c.matched
+        );
+    }
+    out
+}

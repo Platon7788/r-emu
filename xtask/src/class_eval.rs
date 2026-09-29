@@ -1,0 +1,509 @@
+//! `cargo xtask class-witness` and `cargo xtask class-eval` (task CLASS-EVAL,
+//! plan P0 of `docs/superpowers/plans/2026-09-29-class-recovery.md`).
+//!
+//! * `class-witness` compiles the two witness programs under
+//!   `rdex/tests/class_witness/src/` — `witness.cpp` (an executable) and
+//!   `exports.cpp` (a DLL that exports whole classes by name, as Unreal
+//!   Engine 2 modules do) — with cl.exe for each of {x86, x64} x {/GR, /GR-}
+//!   x {/Od, /O2}, with /Zi and /DEBUG:FULL, into
+//!   `target/class-witness/<config>/`. It has `rdex`'s `class_eval` example
+//!   read each PDB into `rdex/tests/class_witness/truth/<config>.tsv`, copies
+//!   the [`PINNED`] binaries to `rdex/tests/class_witness/bin/<config>.bin`,
+//!   and writes `rdex/tests/class_witness/manifest.tsv` (the compiler and
+//!   linker versions, the flags, each binary's size and SHA-256, which are
+//!   pinned). The PDBs and the unpinned binaries stay under `target/`, which
+//!   git ignores. Off-line and Windows-only: it needs Visual Studio. The gate
+//!   replays the pinned binaries against their committed truth
+//!   (`rdex/tests/class_witness_replay.rs`) and needs no compiler.
+//! * `class-eval` is a launcher for the `class_eval` example, like
+//!   `funcpeval`: the measurement needs `rdex` and its PDB reader, and
+//!   `xtask` stays dependency-free.
+
+use crate::gate::sha256::sha256_hex;
+use crate::util::{cargo_bin, exit_code_byte, workspace_root};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+const WITNESS_DIR: &str = "rdex/tests/class_witness";
+
+/// The `cargo` invocation behind both commands' use of the example.
+/// `--release`: the real corpus's PDBs are hundreds of megabytes.
+const CLASS_EVAL: &[&str] = &[
+    "run",
+    "--release",
+    "-p",
+    "rdex",
+    "--example",
+    "class_eval",
+    "--",
+];
+
+/// The configurations whose binaries are committed and replayed by the gate.
+/// Every x86 /GR- build of both programs first (the owner's targets are
+/// Unreal Engine 2 x86 modules built with /GR-), then the executable's two x86
+/// /GR builds and the DLL's /O2 one, and the executable's two x64 /O2 builds, so the replay
+/// holds both RTTI settings and both widths. 200 KiB in all at most
+/// (`tests/class_witness_replay.rs` holds the sum); the rest are rebuilt
+/// by this command, and their truth is committed all the same.
+pub(crate) const PINNED: &[&str] = &[
+    "witness-x86-nogr-od",
+    "witness-x86-nogr-o2",
+    "exports-x86-nogr-od",
+    "exports-x86-nogr-o2",
+    "witness-x86-gr-od",
+    "witness-x86-gr-o2",
+    "exports-x86-gr-o2",
+    "witness-x64-gr-o2",
+    "witness-x64-nogr-o2",
+];
+
+/// One of the two witness programs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Program {
+    /// `witness` or `exports`: the source's stem and the output's.
+    stem: &'static str,
+    /// Built with `/LD`.
+    dll: bool,
+}
+
+const PROGRAMS: &[Program] = &[
+    Program {
+        stem: "witness",
+        dll: false,
+    },
+    Program {
+        stem: "exports",
+        dll: true,
+    },
+];
+
+/// One configuration of the witness matrix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Config {
+    program: Program,
+    /// `x64` or `x86`.
+    arch: &'static str,
+    /// `/GR` or `/GR-`.
+    gr: &'static str,
+    /// `/Od` or `/O2`.
+    opt: &'static str,
+}
+
+impl Config {
+    /// `witness-x64-gr-o2`, `exports-x86-nogr-od`: the file names under
+    /// `bin/` and `truth/`.
+    fn name(&self) -> String {
+        let gr = if self.gr == "/GR" { "gr" } else { "nogr" };
+        let opt = if self.opt == "/O2" { "o2" } else { "od" };
+        format!("{}-{}-{gr}-{opt}", self.program.stem, self.arch)
+    }
+
+    /// The output's file name.
+    fn output(&self) -> String {
+        format!(
+            "{}.{}",
+            self.program.stem,
+            if self.program.dll { "dll" } else { "exe" }
+        )
+    }
+
+    /// The `vcvarsall.bat` argument: an x64 host, this target.
+    fn vcvars_arg(&self) -> &'static str {
+        if self.arch == "x64" { "x64" } else { "x64_x86" }
+    }
+
+    /// cl.exe's flags. `/MD` keeps the CRT's own classes out of the image
+    /// (the static CRT would add dozens). `/Brepro` is asked for but does not
+    /// make the image a function of the input (measured 2026-09-29, cl
+    /// 19.51): two builds differ in 69 bytes, the `TimeDateStamp`s and the
+    /// `RSDS` GUID, and in nothing the truth reads. So a rebuild changes the
+    /// committed digests; the truth it re-extracts is the same, which
+    /// `git diff` over `truth/` shows.
+    fn cl_flags(&self) -> Vec<&'static str> {
+        let mut flags = vec![
+            "/nologo", "/EHsc", "/MD", "/Zi", "/Brepro", self.gr, self.opt,
+        ];
+        if self.program.dll {
+            flags.push("/LD");
+        }
+        flags
+    }
+
+    /// link.exe's flags: full PDB, no incremental padding, `/OPT:REF,ICF` at
+    /// `/O2` (identical-COMDAT folding, which can merge the twin classes'
+    /// vftables) and `/OPT:NOICF` at `/Od`; the PDB's path in the image is
+    /// its bare name, so the image does not depend on the checkout's path.
+    fn link_flags(&self) -> Vec<String> {
+        let opt = if self.opt == "/O2" {
+            "/OPT:REF,ICF"
+        } else {
+            "/OPT:NOICF"
+        };
+        vec![
+            "/DEBUG:FULL".to_string(),
+            "/INCREMENTAL:NO".to_string(),
+            "/Brepro".to_string(),
+            opt.to_string(),
+            format!("/PDB:{}.pdb", self.program.stem),
+            format!("/PDBALTPATH:{}.pdb", self.program.stem),
+        ]
+    }
+}
+
+/// The sixteen configurations, in the order the manifest lists them.
+fn matrix() -> Vec<Config> {
+    let mut out = Vec::new();
+    for &program in PROGRAMS {
+        for arch in ["x64", "x86"] {
+            for gr in ["/GR", "/GR-"] {
+                for opt in ["/Od", "/O2"] {
+                    out.push(Config {
+                        program,
+                        arch,
+                        gr,
+                        opt,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The environment `vcvarsall.bat <arg>` sets, read back through `set`. The
+/// call goes through a one-line batch file in `scratch`: `cmd /c` with a
+/// quoted path inside a quoted command line is not something Rust's argument
+/// quoting and cmd's parser agree on.
+fn vcvars_env(
+    vcvarsall: &Path,
+    arg: &str,
+    scratch: &Path,
+) -> Result<BTreeMap<String, String>, String> {
+    let bat = scratch.join(format!("vcvars-{arg}.bat"));
+    std::fs::write(
+        &bat,
+        format!(
+            "@call \"{}\" {arg} >nul 2>&1 && set
+",
+            vcvarsall.display()
+        ),
+    )
+    .map_err(|e| format!("{}: {e}", bat.display()))?;
+    let out = Command::new("cmd")
+        .args(["/d", "/c"])
+        .arg(&bat)
+        .output()
+        .map_err(|e| format!("cmd: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("vcvarsall.bat {arg} failed"));
+    }
+    let env: BTreeMap<String, String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    if !env.keys().any(|k| k.eq_ignore_ascii_case("VCToolsVersion")) {
+        return Err(format!(
+            "vcvarsall.bat {arg} set no VCToolsVersion: no MSVC toolset for this target"
+        ));
+    }
+    Ok(env)
+}
+
+fn vcvarsall() -> Result<PathBuf, String> {
+    if let Some(explicit) = std::env::var_os("VCVARSALL") {
+        return Ok(PathBuf::from(explicit));
+    }
+    let vswhere =
+        Path::new(r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe");
+    let out = Command::new(vswhere)
+        .args([
+            "-latest",
+            "-products",
+            "*",
+            "-requires",
+            "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+            "-property",
+            "installationPath",
+        ])
+        .output()
+        .map_err(|e| format!("{}: {e}; set VCVARSALL", vswhere.display()))?;
+    let root = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if root.is_empty() {
+        return Err("vswhere found no Visual Studio with the C++ tools; set VCVARSALL".into());
+    }
+    Ok(Path::new(&root).join(r"VC\Auxiliary\Build\vcvarsall.bat"))
+}
+
+/// `tool` on the `Path` of `env`: the one vcvarsall put first.
+fn tool_in(env: &BTreeMap<String, String>, tool: &str) -> Result<PathBuf, String> {
+    let path = env
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+        .map(|(_, v)| v.as_str())
+        .unwrap_or("");
+    std::env::split_paths(path)
+        .map(|dir| dir.join(tool))
+        .find(|candidate| candidate.is_file())
+        .ok_or_else(|| format!("{tool} is on no directory of the toolset's PATH"))
+}
+
+/// The first line of a tool's banner that carries its version.
+fn banner(tool: &Path, env: &BTreeMap<String, String>) -> String {
+    Command::new(tool)
+        .env_clear()
+        .envs(env)
+        .env("VSLANG", "1033")
+        .output()
+        .ok()
+        .and_then(|o| {
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stderr),
+                String::from_utf8_lossy(&o.stdout)
+            );
+            text.lines()
+                .find(|l| l.contains("Version"))
+                .map(|l| l.trim().to_string())
+        })
+        .unwrap_or_else(|| format!("{}: no version banner", tool.display()))
+}
+
+pub(crate) fn run_class_witness(args: &[String]) -> ExitCode {
+    if !args.is_empty() {
+        eprintln!("xtask: `class-witness` takes no arguments, got {args:?}");
+        return ExitCode::from(2);
+    }
+    match build_witness() {
+        Ok(summary) => {
+            println!("{summary}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("xtask class-witness: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn build_witness() -> Result<String, String> {
+    let root = workspace_root();
+    let witness = root.join(WITNESS_DIR);
+    let vcvarsall = vcvarsall()?;
+    let scratch = root.join("target").join("class-witness");
+    std::fs::create_dir_all(&scratch).map_err(|e| format!("{}: {e}", scratch.display()))?;
+    let bin_dir = witness.join("bin");
+    let truth_dir = witness.join("truth");
+    std::fs::create_dir_all(&bin_dir).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&truth_dir).map_err(|e| e.to_string())?;
+    // A binary no longer pinned must not linger beside the ones that are.
+    for entry in std::fs::read_dir(&bin_dir)
+        .map_err(|e| e.to_string())?
+        .flatten()
+    {
+        let _ = std::fs::remove_file(entry.path());
+    }
+    let mut envs: BTreeMap<&str, BTreeMap<String, String>> = BTreeMap::new();
+    let mut manifest = String::from(
+        "# The class witness's manifest (task CLASS-EVAL): written by `cargo xtask class-witness`. Each binary line names a configuration, the flags it was built with, the tools that built it, its size and SHA-256, and whether it is pinned (committed as bin/<config>.bin and replayed by tests/class_witness_replay.rs, which checks the digest before it trusts truth/<config>.tsv). An unpinned binary is rebuilt by the command; its truth is committed all the same.\n",
+    );
+    let mut built = 0usize;
+    let mut pinned_bytes = 0usize;
+    for config in matrix() {
+        let arg = config.vcvars_arg();
+        if !envs.contains_key(arg) {
+            envs.insert(arg, vcvars_env(&vcvarsall, arg, &scratch)?);
+        }
+        let env = &envs[arg];
+        let name = config.name();
+        let source = witness
+            .join("src")
+            .join(format!("{}.cpp", config.program.stem));
+        let dir = scratch.join(&name);
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let cl_exe = tool_in(env, "cl.exe")?;
+        let link_exe = tool_in(env, "link.exe")?;
+        let output = config.output();
+        let out = Command::new(&cl_exe)
+            .args(config.cl_flags())
+            .arg(format!("/Fe{output}"))
+            .arg(format!("/Fd{}.cl.pdb", config.program.stem))
+            .arg(&source)
+            .arg("/link")
+            .args(config.link_flags())
+            .current_dir(&dir)
+            .env_clear()
+            .envs(env)
+            .env("VSLANG", "1033")
+            .output()
+            .map_err(|e| format!("cl: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "{name}: cl failed:\n{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        let image = dir.join(&output);
+        let bytes = std::fs::read(&image).map_err(|e| format!("{}: {e}", image.display()))?;
+        let pinned = PINNED.contains(&name.as_str());
+        if pinned {
+            let bin = bin_dir.join(format!("{name}.bin"));
+            std::fs::write(&bin, &bytes).map_err(|e| format!("{}: {e}", bin.display()))?;
+            pinned_bytes += bytes.len();
+        }
+        let truth = truth_dir.join(format!("{name}.tsv"));
+        let status = Command::new(cargo_bin())
+            .args(CLASS_EVAL)
+            .arg("--extract")
+            .arg(&image)
+            .arg("--pdb")
+            .arg(dir.join(format!("{}.pdb", config.program.stem)))
+            .arg("--source")
+            .arg(&source)
+            .args(["--label", &name, "--out"])
+            .arg(&truth)
+            .current_dir(&root)
+            .status()
+            .map_err(|e| format!("cargo: {e}"))?;
+        if !status.success() {
+            return Err(format!("{name}: the truth extraction failed"));
+        }
+        manifest.push_str(&format!(
+            "binary\t{name}\tprogram={}\tarch={}\tgr={}\topt={}\tpinned={}\tsize={}\tsha256={}\tcl={}\tlink={}\tcflags={}\tlflags={}\n",
+            config.program.stem,
+            config.arch,
+            config.gr,
+            config.opt,
+            u8::from(pinned),
+            bytes.len(),
+            sha256_hex(&bytes),
+            banner(&cl_exe, env),
+            banner(&link_exe, env),
+            config.cl_flags().join(" "),
+            config.link_flags().join(" "),
+        ));
+        built += 1;
+    }
+    let path = witness.join("manifest.tsv");
+    std::fs::write(&path, manifest).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(format!(
+        "{built} configurations built, {} pinned ({pinned_bytes} bytes) in {WITNESS_DIR}/bin; truth in {WITNESS_DIR}/truth, manifest {WITNESS_DIR}/manifest.tsv; PDBs and unpinned binaries under target/class-witness/",
+        PINNED.len()
+    ))
+}
+
+/// The full `cargo` argument list for `class-eval`, with the caller's
+/// arguments forwarded verbatim after `--`.
+fn class_eval_args(forwarded: &[String]) -> Vec<String> {
+    let mut args: Vec<String> = CLASS_EVAL.iter().map(|s| s.to_string()).collect();
+    args.extend(forwarded.iter().cloned());
+    args
+}
+
+/// `cargo xtask class-eval [args...]` — shell out to `rdex`'s `class_eval`
+/// example. The child's exit code is passed through: a run that measured
+/// nothing is non-zero, never a green result.
+pub(crate) fn run_class_eval(forwarded: &[String]) -> ExitCode {
+    let cargo = cargo_bin();
+    let args = class_eval_args(forwarded);
+    eprintln!("$ cargo {}", args.join(" "));
+    let status = match Command::new(&cargo).args(&args).status() {
+        Ok(status) => status,
+        Err(err) => {
+            eprintln!("xtask: could not launch `{cargo}`: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    if status.success() {
+        return ExitCode::SUCCESS;
+    }
+    ExitCode::from(exit_code_byte(status.code().unwrap_or(1)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gate::steps::GATE;
+
+    #[test]
+    fn the_matrix_is_both_programs_arches_rtti_settings_and_opt_levels() {
+        let names: Vec<String> = matrix().iter().map(Config::name).collect();
+        assert_eq!(names.len(), 16);
+        assert_eq!(names[0], "witness-x64-gr-od");
+        assert_eq!(names[15], "exports-x86-nogr-o2");
+        for c in matrix() {
+            assert!(c.cl_flags().contains(&"/Zi"));
+            assert!(c.link_flags().iter().any(|f| f == "/DEBUG:FULL"));
+            assert!(c.cl_flags().contains(&c.gr) && c.cl_flags().contains(&c.opt));
+            let icf = c.link_flags().iter().any(|f| f == "/OPT:REF,ICF");
+            assert_eq!(icf, c.opt == "/O2", "{}: ICF at /O2 only", c.name());
+            assert_eq!(c.cl_flags().contains(&"/LD"), c.program.dll);
+        }
+        for pinned in PINNED {
+            assert!(names.iter().any(|n| n == pinned), "{pinned} is not built");
+        }
+    }
+
+    /// Every configuration the matrix builds is one the manifest lists, with
+    /// its truth; exactly the pinned ones have a committed binary. A
+    /// configuration dropped from one of them would leave a binary nobody
+    /// measures, or a replay of a binary nobody rebuilds.
+    #[test]
+    fn the_committed_manifest_lists_the_matrix_and_pins_the_pinned() {
+        let root = workspace_root().join(WITNESS_DIR);
+        let manifest =
+            std::fs::read_to_string(root.join("manifest.tsv")).expect("the committed manifest");
+        let lines: Vec<&str> = manifest
+            .lines()
+            .filter(|l| l.starts_with("binary\t"))
+            .collect();
+        let listed: Vec<&str> = lines.iter().filter_map(|l| l.split('\t').nth(1)).collect();
+        let names: Vec<String> = matrix().iter().map(Config::name).collect();
+        assert_eq!(listed, names);
+        for (line, name) in lines.iter().zip(&names) {
+            let pinned = PINNED.contains(&name.as_str());
+            assert!(
+                line.contains(&format!("\tpinned={}\t", u8::from(pinned))),
+                "{line}"
+            );
+            assert_eq!(
+                root.join("bin").join(format!("{name}.bin")).is_file(),
+                pinned,
+                "{name}"
+            );
+            assert!(
+                root.join("truth").join(format!("{name}.tsv")).is_file(),
+                "{name}"
+            );
+        }
+        let committed = std::fs::read_dir(root.join("bin")).expect("bin/").count();
+        assert_eq!(
+            committed,
+            PINNED.len(),
+            "bin/ holds exactly the pinned binaries"
+        );
+    }
+
+    #[test]
+    fn class_eval_forwards_its_arguments_after_the_separator() {
+        let forwarded = vec!["--witness".to_string(), WITNESS_DIR.to_string()];
+        let args = class_eval_args(&forwarded);
+        let separator = args.iter().position(|a| a == "--").expect("`--` is needed");
+        assert_eq!(&args[separator + 1..], &["--witness", WITNESS_DIR]);
+        assert!(args.contains(&"--release".to_string()));
+        assert_eq!(class_eval_args(&[]), CLASS_EVAL);
+    }
+
+    /// Both need what the gate must not: Visual Studio, and PDBs that are
+    /// not in the repository. The gate replays the committed witness.
+    #[test]
+    fn class_witness_and_class_eval_are_not_gate_steps() {
+        assert!(!GATE.iter().any(|step| {
+            step.name == "class-witness"
+                || step.name == "class-eval"
+                || step.args.contains(&"class_eval")
+        }));
+    }
+}

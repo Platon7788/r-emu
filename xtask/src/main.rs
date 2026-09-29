@@ -33,6 +33,7 @@
 #![forbid(unsafe_code)]
 
 mod bench;
+mod class_eval;
 mod coverage;
 mod demangle_eval;
 mod demangle_witness;
@@ -46,6 +47,7 @@ mod test_support;
 mod util;
 
 use crate::bench::run_bench;
+use crate::class_eval::{run_class_eval, run_class_witness};
 use crate::coverage::run_coverage;
 use crate::demangle_eval::run_demangle_eval;
 use crate::demangle_witness::run_demangle_witness;
@@ -92,6 +94,22 @@ fn usage() {
          \x20           Deliberately NOT part of `gate`: the gate compares the pinned\n\
          \x20           sample (rdex/tests/demangle_host_oracle.rs); the full run is\n\
          \x20           dated in docs/demangle-eval-2026-09.md.\n\
+         \x20 class-witness\n\
+         \x20           compile rdex/tests/class_witness/src/witness.cpp with cl.exe\n\
+         \x20           for {{x86, x64}} x {{/GR, /GR-}} x {{/Od, /O2}}, full PDBs under\n\
+         \x20           target/class-witness/, and write the committed binaries, the\n\
+         \x20           truth read from each PDB, and manifest.tsv.\n\
+         \x20           Deliberately NOT part of `gate`: it needs Visual Studio; the\n\
+         \x20           gate replays the committed witness\n\
+         \x20           (rdex/tests/class_witness_replay.rs).\n\
+         \x20 class-eval\n\
+         \x20           C++ class recovery against PDB truth: precision and recall\n\
+         \x20           per metric and source. Arguments are forwarded:\n\
+         \x20             cargo xtask class-eval --witness rdex/tests/class_witness\n\
+         \x20             cargo xtask class-eval --corpus <label-image-pdb.tsv>\n\
+         \x20                 --record rdex/tests/class_eval.recorded\n\
+         \x20           Deliberately NOT part of `gate`: the real corpus is not in\n\
+         \x20           this repository and the record is dated, not compared.\n\
          \x20 demangle-witness\n\
          \x20           compile vendor/undname/tests/witness/declarations.cpp with\n\
          \x20           cl.exe (CL_EXE, or the newest vswhere finds), read the\n\
@@ -161,6 +179,11 @@ fn main() -> ExitCode {
         Some("demangle-eval") => run_demangle_eval(&args[1..]),
         // No arguments; cl.exe from CL_EXE or vswhere. Task DEMANGLE-UNDNAME.
         Some("demangle-witness") => run_demangle_witness(&args[1..]),
+        // No arguments; cl.exe through vcvarsall. Task CLASS-EVAL.
+        Some("class-witness") => run_class_witness(&args[1..]),
+        // Forwards `--witness`, `--corpus`, `--census`, `--record`,
+        // `--write-replay`, `--extract`; task CLASS-EVAL.
+        Some("class-eval") => run_class_eval(&args[1..]),
         // Also forwards: `--recheck`, and any subset of the scope by slug.
         Some("mutants") => run_mutants(&args[1..]),
         // Forwards `--quick` and nothing else; the protocol is the record's.

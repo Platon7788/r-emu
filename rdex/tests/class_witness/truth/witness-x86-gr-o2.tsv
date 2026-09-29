@@ -1,0 +1,250 @@
+# The class-recovery truth of witness-x86-gr-o2 (task CLASS-EVAL), read from witness.pdb by examples/class_eval.rs --extract; format in tests/class_witness/eval.rs.
+binary	witness-x86-gr-o2	machine=x86	ptr=4
+base	?$CountedBox@H@cw@@	?$Box@H@cw@@	virtual=0	offset=0
+base	Circle@cw@@	Shape@cw@@	virtual=0	offset=0
+base	Diamond@cw@@	Left@cw@@	virtual=0	offset=0
+base	Diamond@cw@@	Right@cw@@	virtual=0	offset=12
+base	Left@cw@@	Node@cw@@	virtual=1	vbptr=4	vbindex=1
+base	Rect@cw@@	Shape@cw@@	virtual=0	offset=0
+base	Right@cw@@	Node@cw@@	virtual=1	vbptr=4	vbindex=1
+base	Square@cw@@	Rect@cw@@	virtual=0	offset=0
+base	Stream@cw@@	Readable@cw@@	virtual=0	offset=0
+base	Stream@cw@@	Writable@cw@@	virtual=0	offset=8
+base	Widget@cw@@	IGadget@cw@@	virtual=0	offset=4
+base	Widget@cw@@	IWidget@cw@@	virtual=0	offset=0
+base	bad_alloc@std@@	exception@std@@	virtual=0	offset=0
+base	bad_array_new_length@std@@	bad_alloc@std@@	virtual=0	offset=0
+class	?$Box@H@cw@@	name=cw::Box<int>	size=8
+class	?$Box@N@cw@@	name=cw::Box<double>	size=16
+class	?$CountedBox@H@cw@@	name=cw::CountedBox<int>	size=12
+class	Circle@cw@@	name=cw::Circle	size=24
+class	Diamond@cw@@	name=cw::Diamond	size=40
+class	Left@cw@@	name=cw::Left	size=24
+class	Node@cw@@	name=cw::Node	size=8
+class	Readable@cw@@	name=cw::Readable	size=8
+class	Rect@cw@@	name=cw::Rect	size=16
+class	Right@cw@@	name=cw::Right	size=20
+class	Shape@cw@@	name=cw::Shape	size=8
+class	Square@cw@@	name=cw::Square	size=16
+class	Stream@cw@@	name=cw::Stream	size=40
+class	TwinA@cw@@	name=cw::TwinA	size=8
+class	TwinB@cw@@	name=cw::TwinB	size=8
+class	Widget@cw@@	name=cw::Widget	size=16
+class	Writable@cw@@	name=cw::Writable	size=8
+class	bad_alloc@std@@	name=std::bad_alloc	size=12
+class	bad_array_new_length@std@@	name=std::bad_array_new_length	size=12
+class	exception@std@@	name=std::exception	size=12
+class	type_info@@	name=type_info	size=12
+field	?$Box@H@cw@@	value	offset=4	width=4	type=int
+field	?$Box@N@cw@@	value	offset=8	width=8	type=double
+field	?$CountedBox@H@cw@@	hits	offset=8	width=4	type=int
+field	Circle@cw@@	r	offset=8	width=4	type=int
+field	Circle@cw@@	scale	offset=16	width=8	type=double
+field	Diamond@cw@@	d	offset=24	width=4	type=int
+field	Left@cw@@	l	offset=8	width=4	type=int
+field	Node@cw@@	nid	offset=4	width=4	type=int
+field	Readable@cw@@	rpos	offset=4	width=4	type=int
+field	Rect@cw@@	h	offset=12	width=4	type=int
+field	Rect@cw@@	w	offset=8	width=4	type=int
+field	Right@cw@@	r	offset=8	width=4	type=int
+field	Shape@cw@@	id	offset=4	width=4	type=int
+field	Stream@cw@@	buf	offset=16	width=16	type=char[16]
+field	Stream@cw@@	length	offset=32	width=8	type=__int64
+field	TwinA@cw@@	x	offset=4	width=4	type=int
+field	TwinB@cw@@	x	offset=4	width=4	type=int
+field	Widget@cw@@	drawn	offset=12	width=4	type=int
+field	Widget@cw@@	refs	offset=8	width=4	type=unsigned long
+field	Writable@cw@@	wpos	offset=4	width=4	type=int
+field	exception@std@@	_Data	offset=4	width=8	type=__std_exception_data
+field	type_info@@	_Data	offset=4	width=8	type=__std_type_info_data
+vmethod	?$Box@H@cw@@	__vecDelDtor	slot=0	intro=1	pure=0	proto=void* __thiscall (unsigned int)
+vmethod	?$Box@H@cw@@	get	slot=1	intro=1	pure=0	proto=int __thiscall ()
+vmethod	?$Box@H@cw@@	set	slot=2	intro=1	pure=0	proto=void __thiscall (int)
+vmethod	?$Box@H@cw@@	~Box<int>	slot=0	intro=1	pure=0	proto=void __thiscall ()
+vmethod	?$Box@N@cw@@	__vecDelDtor	slot=0	intro=1	pure=0	proto=void* __thiscall (unsigned int)
+vmethod	?$Box@N@cw@@	get	slot=1	intro=1	pure=0	proto=double __thiscall ()
+vmethod	?$Box@N@cw@@	set	slot=2	intro=1	pure=0	proto=void __thiscall (double)
+vmethod	?$Box@N@cw@@	~Box<double>	slot=0	intro=1	pure=0	proto=void __thiscall ()
+vmethod	?$CountedBox@H@cw@@	__vecDelDtor	slot=0	intro=1	pure=0	proto=void* __thiscall (unsigned int)
+vmethod	?$CountedBox@H@cw@@	get	slot=1	intro=0	pure=0	proto=int __thiscall ()
+vmethod	?$CountedBox@H@cw@@	~CountedBox<int>	slot=0	intro=0	pure=0	proto=void __thiscall ()
+vmethod	Circle@cw@@	__vecDelDtor	slot=0	intro=1	pure=0	proto=void* __thiscall (unsigned int)
+vmethod	Circle@cw@@	area	slot=1	intro=0	pure=0	proto=int __thiscall ()
+vmethod	Circle@cw@@	radius	slot=4	intro=1	pure=0	proto=int __thiscall ()
+vmethod	Circle@cw@@	~Circle	slot=0	intro=0	pure=0	proto=void __thiscall ()
+vmethod	Diamond@cw@@	__vecDelDtor	slot=0	intro=1	pure=0	proto=void* __thiscall (unsigned int)
+vmethod	Diamond@cw@@	kind	slot=1	intro=0	pure=0	proto=int __thiscall ()
+vmethod	Diamond@cw@@	right	slot=0	intro=0	pure=0	proto=int __thiscall ()
+vmethod	Diamond@cw@@	~Diamond	slot=0	intro=0	pure=0	proto=void __thiscall ()
+vmethod	Left@cw@@	__vecDelDtor	slot=0	intro=1	pure=0	proto=void* __thiscall (unsigned int)
+vmethod	Left@cw@@	kind	slot=1	intro=0	pure=0	proto=int __thiscall ()
+vmethod	Left@cw@@	left	slot=0	intro=1	pure=0	proto=int __thiscall ()
+vmethod	Left@cw@@	~Left	slot=0	intro=0	pure=0	proto=void __thiscall ()
+vmethod	Node@cw@@	__vecDelDtor	slot=0	intro=1	pure=0	proto=void* __thiscall (unsigned int)
+vmethod	Node@cw@@	kind	slot=1	intro=1	pure=0	proto=int __thiscall ()
+vmethod	Node@cw@@	~Node	slot=0	intro=1	pure=0	proto=void __thiscall ()
+vmethod	Readable@cw@@	__vecDelDtor	slot=0	intro=1	pure=0	proto=void* __thiscall (unsigned int)
+vmethod	Readable@cw@@	read	slot=1	intro=1	pure=1	proto=int __thiscall (char*,int)
+vmethod	Readable@cw@@	~Readable	slot=0	intro=1	pure=0	proto=void __thiscall ()
+vmethod	Rect@cw@@	__vecDelDtor	slot=0	intro=1	pure=0	proto=void* __thiscall (unsigned int)
+vmethod	Rect@cw@@	area	slot=1	intro=0	pure=0	proto=int __thiscall ()
+vmethod	Rect@cw@@	label	slot=3	intro=0	pure=0	proto=const char* __thiscall ()
+vmethod	Rect@cw@@	perimeter	slot=2	intro=0	pure=0	proto=int __thiscall ()
+vmethod	Rect@cw@@	~Rect	slot=0	intro=0	pure=0	proto=void __thiscall ()
+vmethod	Right@cw@@	__vecDelDtor	slot=0	intro=1	pure=0	proto=void* __thiscall (unsigned int)
+vmethod	Right@cw@@	right	slot=0	intro=1	pure=0	proto=int __thiscall ()
+vmethod	Right@cw@@	~Right	slot=0	intro=0	pure=0	proto=void __thiscall ()
+vmethod	Shape@cw@@	__vecDelDtor	slot=0	intro=1	pure=0	proto=void* __thiscall (unsigned int)
+vmethod	Shape@cw@@	area	slot=1	intro=1	pure=1	proto=int __thiscall ()
+vmethod	Shape@cw@@	label	slot=3	intro=1	pure=0	proto=const char* __thiscall ()
+vmethod	Shape@cw@@	perimeter	slot=2	intro=1	pure=0	proto=int __thiscall ()
+vmethod	Shape@cw@@	~Shape	slot=0	intro=1	pure=0	proto=void __thiscall ()
+vmethod	Square@cw@@	__vecDelDtor	slot=0	intro=1	pure=0	proto=void* __thiscall (unsigned int)
+vmethod	Square@cw@@	label	slot=3	intro=0	pure=0	proto=const char* __thiscall ()
+vmethod	Square@cw@@	~Square	slot=0	intro=0	pure=0	proto=void __thiscall ()
+vmethod	Stream@cw@@	__vecDelDtor	slot=0	intro=1	pure=0	proto=void* __thiscall (unsigned int)
+vmethod	Stream@cw@@	flush	slot=2	intro=0	pure=0	proto=void __thiscall ()
+vmethod	Stream@cw@@	read	slot=1	intro=0	pure=0	proto=int __thiscall (char*,int)
+vmethod	Stream@cw@@	seek	slot=2	intro=1	pure=0	proto=int __thiscall (int)
+vmethod	Stream@cw@@	write	slot=1	intro=0	pure=0	proto=int __thiscall (const char*,int)
+vmethod	Stream@cw@@	~Stream	slot=0	intro=0	pure=0	proto=void __thiscall ()
+vmethod	TwinA@cw@@	__vecDelDtor	slot=0	intro=1	pure=0	proto=void* __thiscall (unsigned int)
+vmethod	TwinA@cw@@	f	slot=1	intro=1	pure=0	proto=int __thiscall ()
+vmethod	TwinA@cw@@	g	slot=2	intro=1	pure=0	proto=int __thiscall ()
+vmethod	TwinA@cw@@	~TwinA	slot=0	intro=1	pure=0	proto=void __thiscall ()
+vmethod	TwinB@cw@@	__vecDelDtor	slot=0	intro=1	pure=0	proto=void* __thiscall (unsigned int)
+vmethod	TwinB@cw@@	f	slot=1	intro=1	pure=0	proto=int __thiscall ()
+vmethod	TwinB@cw@@	g	slot=2	intro=1	pure=0	proto=int __thiscall ()
+vmethod	TwinB@cw@@	~TwinB	slot=0	intro=1	pure=0	proto=void __thiscall ()
+vmethod	Widget@cw@@	AddRef	slot=1	intro=0	pure=0	proto=unsigned long __stdcall ()
+vmethod	Widget@cw@@	Draw	slot=3	intro=0	pure=0	proto=long __stdcall (int)
+vmethod	Widget@cw@@	Poke	slot=3	intro=0	pure=0	proto=long __stdcall ()
+vmethod	Widget@cw@@	QueryInterface	slot=0	intro=0	pure=0	proto=long __stdcall (const cw::Guid&,void**)
+vmethod	Widget@cw@@	Release	slot=2	intro=0	pure=0	proto=unsigned long __stdcall ()
+vmethod	Widget@cw@@	__vecDelDtor	slot=4	intro=1	pure=0	proto=void* __thiscall (unsigned int)
+vmethod	Widget@cw@@	~Widget	slot=4	intro=1	pure=0	proto=void __thiscall ()
+vmethod	Writable@cw@@	__vecDelDtor	slot=0	intro=1	pure=0	proto=void* __thiscall (unsigned int)
+vmethod	Writable@cw@@	flush	slot=2	intro=1	pure=0	proto=void __thiscall ()
+vmethod	Writable@cw@@	write	slot=1	intro=1	pure=1	proto=int __thiscall (const char*,int)
+vmethod	Writable@cw@@	~Writable	slot=0	intro=1	pure=0	proto=void __thiscall ()
+vmethod	bad_alloc@std@@	__vecDelDtor	slot=0	intro=1	pure=0	proto=void* __thiscall (unsigned int)
+vmethod	bad_alloc@std@@	~bad_alloc	slot=0	intro=0	pure=0	proto=void __thiscall ()
+vmethod	bad_array_new_length@std@@	__vecDelDtor	slot=0	intro=1	pure=0	proto=void* __thiscall (unsigned int)
+vmethod	bad_array_new_length@std@@	~bad_array_new_length	slot=0	intro=0	pure=0	proto=void __thiscall ()
+vmethod	exception@std@@	__vecDelDtor	slot=0	intro=1	pure=0	proto=void* __thiscall (unsigned int)
+vmethod	exception@std@@	what	slot=1	intro=1	pure=0	proto=const char* __thiscall ()
+vmethod	exception@std@@	~exception	slot=0	intro=1	pure=0	proto=void __thiscall ()
+vmethod	type_info@@	__vecDelDtor	slot=0	intro=1	pure=0	proto=void* __thiscall (unsigned int)
+vmethod	type_info@@	~type_info	slot=0	intro=1	pure=0	proto=void __thiscall ()
+vtable	0000312c	??_7Shape@cw@@6B@	class=Shape@cw@@	rtti=1	slots=4
+vtable	00003148	??_7Rect@cw@@6B@	class=Rect@cw@@	rtti=1	slots=4
+vtable	00003164	??_7Square@cw@@6B@	class=Square@cw@@	rtti=1	slots=4
+vtable	00003180	??_7Circle@cw@@6B@	class=Circle@cw@@	rtti=1	slots=5
+vtable	00003198	??_7Readable@cw@@6B@	class=Readable@cw@@	rtti=1	slots=2
+vtable	000031a4	??_7Writable@cw@@6B@	class=Writable@cw@@	rtti=1	slots=3
+vtable	000031b4	??_7Stream@cw@@6BReadable@1@@	class=Stream@cw@@	rtti=1	slots=3
+vtable	000031c4	??_7Stream@cw@@6BWritable@1@@	class=Stream@cw@@	rtti=1	slots=3
+vtable	000031d4	??_7Node@cw@@6B@	class=Node@cw@@	rtti=1	slots=2
+vtable	000031e0	??_7Left@cw@@6B01@@	class=Left@cw@@	rtti=1	slots=1
+vtable	000031e8	??_7Left@cw@@6BNode@1@@	class=Left@cw@@	rtti=1	slots=2
+vtable	000031fc	??_7Right@cw@@6B01@@	class=Right@cw@@	rtti=1	slots=1
+vtable	00003204	??_7Right@cw@@6BNode@1@@	class=Right@cw@@	rtti=1	slots=2
+vtable	00003218	??_7Diamond@cw@@6BLeft@1@@	class=Diamond@cw@@	rtti=1	slots=1
+vtable	00003220	??_7Diamond@cw@@6BRight@1@@	class=Diamond@cw@@	rtti=1	slots=1
+vtable	00003228	??_7Diamond@cw@@6BNode@1@@	class=Diamond@cw@@	rtti=1	slots=2
+vtable	00003244	??_7TwinA@cw@@6B@	class=TwinA@cw@@	rtti=1	slots=3
+vtable	00003254	??_7TwinB@cw@@6B@	class=TwinB@cw@@	rtti=1	slots=3
+vtable	00003264	??_7Widget@cw@@6BIWidget@1@@	class=Widget@cw@@	rtti=1	slots=5
+vtable	0000327c	??_7Widget@cw@@6BIGadget@1@@	class=Widget@cw@@	rtti=1	slots=4
+vtable	00003290	??_7?$Box@H@cw@@6B@	class=?$Box@H@cw@@	rtti=1	slots=3
+vtable	000032a0	??_7?$Box@N@cw@@6B@	class=?$Box@N@cw@@	rtti=1	slots=3
+vtable	000032b0	??_7?$CountedBox@H@cw@@6B@	class=?$CountedBox@H@cw@@	rtti=1	slots=3
+vtable	000032cc	??_7type_info@@6B@	class=type_info@@	rtti=1	slots=1
+vtable	000032d4	??_7exception@std@@6B@	class=exception@std@@	rtti=1	slots=2
+vtable	000032f4	??_7bad_alloc@std@@6B@	class=bad_alloc@std@@	rtti=1	slots=2
+vtable	00003310	??_7bad_array_new_length@std@@6B@	class=bad_array_new_length@std@@	rtti=1	slots=2
+slot	0000312c	0	000012a0	target=cw::Shape::`scalar deleting destructor'
+slot	0000312c	1	00002c08	target=[thunk]_purecall
+slot	0000312c	2	000015b0	target=cw::Node::kind
+slot	0000312c	3	000015d0	target=cw::Shape::label
+slot	00003148	0	00001240	target=cw::Rect::`scalar deleting destructor'
+slot	00003148	1	00001510	target=cw::Rect::area
+slot	00003148	2	00001600	target=cw::Rect::perimeter
+slot	00003148	3	000015c0	target=cw::Rect::label
+slot	00003164	0	00001240	target=cw::Rect::`scalar deleting destructor'
+slot	00003164	1	00001510	target=cw::Rect::area
+slot	00003164	2	00001600	target=cw::Rect::perimeter
+slot	00003164	3	000015e0	target=cw::Square::label
+slot	00003180	0	00001150	target=cw::Circle::`scalar deleting destructor'
+slot	00003180	1	00001500	target=cw::Circle::area
+slot	00003180	2	000015b0	target=cw::Node::kind
+slot	00003180	3	000015d0	target=cw::Shape::label
+slot	00003180	4	000015f0	target=cw::Left::left
+slot	00003198	0	00001210	target=cw::Readable::`scalar deleting destructor'
+slot	00003198	1	00002c08	target=[thunk]_purecall
+slot	000031a4	0	00001390	target=cw::Writable::`scalar deleting destructor'
+slot	000031a4	1	00002c08	target=[thunk]_purecall
+slot	000031a4	2	00001540	target=cw::Writable::flush
+slot	000031b4	0	000012d0	target=cw::Stream::`scalar deleting destructor'
+slot	000031b4	1	00001610	target=cw::Stream::read
+slot	000031b4	2	00001640	target=cw::Stream::seek
+slot	000031c4	0	000010b0	target=[thunk][thunk]:cw::Stream::`vector deleting destructor'
+slot	000031c4	1	00001820	target=cw::Stream::write
+slot	000031c4	2	00001530	target=cw::Stream::flush
+slot	000031d4	0	000011e0	target=cw::Node::`scalar deleting destructor'
+slot	000031d4	1	000015b0	target=cw::Node::kind
+slot	000031e0	0	000015f0	target=cw::Left::left
+slot	000031e8	0	000010a8	target=[thunk]cw::Left::`vector deleting destructor'
+slot	000031e8	1	00001596	target=[thunk]cw::Left::kind
+slot	000031fc	0	000015f0	target=cw::Left::left
+slot	00003204	0	00001270	target=cw::Right::`scalar deleting destructor'
+slot	00003204	1	000015b0	target=cw::Node::kind
+slot	00003218	0	000015f0	target=cw::Left::left
+slot	00003220	0	00001630	target=cw::Diamond::right
+slot	00003228	0	000010a0	target=[thunk]cw::Diamond::`vector deleting destructor'
+slot	00003228	1	00001587	target=[thunk]cw::Diamond::kind
+slot	00003244	0	00001300	target=cw::TwinA::`scalar deleting destructor'
+slot	00003244	1	00001520	target=cw::TwinA::f
+slot	00003244	2	00001550	target=cw::TwinA::g
+slot	00003254	0	00001330	target=cw::TwinB::`scalar deleting destructor'
+slot	00003254	1	00001520	target=cw::TwinA::f
+slot	00003254	2	00001550	target=cw::TwinA::g
+slot	00003264	0	00001410	target=cw::Widget::QueryInterface
+slot	00003264	1	000013c0	target=cw::Widget::AddRef
+slot	00003264	2	000014d0	target=cw::Widget::Release
+slot	00003264	3	000013e0	target=cw::Widget::Draw
+slot	00003264	4	00001360	target=cw::Widget::`scalar deleting destructor'
+slot	0000327c	0	000014c1	target=[thunk][thunk]:cw::Widget::QueryInterface`adjustor{4}'
+slot	0000327c	1	000013ce	target=[thunk][thunk]:cw::Widget::AddRef`adjustor{4}'
+slot	0000327c	2	000014ed	target=[thunk][thunk]:cw::Widget::Release`adjustor{4}'
+slot	0000327c	3	00001400	target=cw::Widget::Poke
+slot	00003290	0	000010c0	target=cw::Box<int>::`scalar deleting destructor'
+slot	00003290	1	00001560	target=cw::Box<int>::get
+slot	00003290	2	00001640	target=cw::Stream::seek
+slot	000032a0	0	000010f0	target=cw::Box<double>::`scalar deleting destructor'
+slot	000032a0	1	00001570	target=cw::Box<double>::get
+slot	000032a0	2	00001650	target=cw::Box<double>::set
+slot	000032b0	0	00001120	target=cw::CountedBox<int>::`scalar deleting destructor'
+slot	000032b0	1	00001580	target=cw::CountedBox<int>::get
+slot	000032b0	2	00001640	target=cw::Stream::seek
+slot	000032cc	0	00001e10	target=type_info::`scalar deleting destructor'
+slot	000032d4	0	00002230	target=std::bad_alloc::`scalar deleting destructor'
+slot	000032d4	1	000022a0	target=std::exception::what
+slot	000032f4	0	00002230	target=std::bad_alloc::`scalar deleting destructor'
+slot	000032f4	1	000022a0	target=std::exception::what
+slot	00003310	0	00002230	target=std::bad_alloc::`scalar deleting destructor'
+slot	00003310	1	000022a0	target=std::exception::what
+site	area	call=00001670	slot=1	targets=00001510,00001500	names=cw::Rect::area;cw::Circle::area
+site	label	call=00001750	slot=3	targets=000015c0,000015e0,000015d0	names=cw::Rect::label;cw::Square::label;cw::Shape::label
+site	perimeter	call=00001770	slot=2	targets=00001600,000015b0	names=cw::Rect::perimeter;cw::Shape::perimeter
+site	final_area	call=-	slot=-	targets=00001510	names=cw::Rect::area
+site	write	call=00001816	slot=1	targets=00001820	names=cw::Stream::write
+site	read	call=00001796	slot=1	targets=00001610	names=cw::Stream::read
+site	kind	call=00001730	slot=1	targets=000015b0,00001596/000015a0,00001587/00001590	names=cw::Node::kind;cw::Left::kind;cw::Diamond::kind
+site	right	call=000017d0	slot=0	targets=000015f0,00001630	names=cw::Right::right;cw::Diamond::right
+site	box_get	call=00001690	slot=1	targets=00001560,00001580	names=cw::Box<int>::get;cw::CountedBox<int>::get
+site	box_double_get	call=000016b3	slot=1	targets=00001570	names=cw::Box<double>::get
+site	twin_f	call=000017f0	slot=1	targets=00001520	names=cw::TwinA::f
+site	draw	call=000016f5	slot=3	targets=000013e0	names=cw::Widget::Draw
+site	release	call=000017b1	slot=2	targets=000014d0/000014ed	names=cw::Widget::Release
+site	delete_shape	call=000016d6	slot=0	targets=00001240,00001240,00001150	names=cw::Rect::`scalar deleting destructor';cw::Square::`scalar deleting destructor';cw::Circle::`scalar deleting destructor'

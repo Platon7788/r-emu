@@ -11,3 +11,6 @@
 # Binary fixtures must never be normalized.
 *.dmp binary
 *.pdb binary
+
+# The class witness binaries (task CLASS-EVAL) are compiler output, never text.
+rdex/tests/class_witness/bin/*.bin binary

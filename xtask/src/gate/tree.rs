@@ -76,6 +76,11 @@ const DIGESTED_EXTENSIONS: &[&str] = &[
     // `rdex/tests/demangle_oracle/known.tsv`: the named entry for every
     // sample name that disagrees with dbghelp (task DEMANGLE-UNDNAME).
     "tsv",
+    // `rdex/tests/class_witness/site_types.csv`: the call sites' static
+    // types, which `tests/class_witness_replay.rs` reads at run time (task
+    // CLASS-EVAL). The witness binaries are `bin`, their truth and the
+    // manifest `tsv`, the pinned figures `expected`, all above.
+    "csv",
 ];
 
 /// The inputs that decide the result and sit **outside** [`DIGESTED_ROOTS`], as

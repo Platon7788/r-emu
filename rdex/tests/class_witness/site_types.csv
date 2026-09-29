@@ -1,0 +1,22 @@
+# The static type of each `// @site` of the witness sources (task CLASS-EVAL):
+# program,site,class key. Read off the source, the pointer type each site
+# function receives: the static type a perfect dataflow (VectRE's, by the plan's
+# boundary) would hand rdex's slot query. `eval.rs` documents the format.
+witness,area,Shape@cw@@
+witness,label,Shape@cw@@
+witness,perimeter,Shape@cw@@
+witness,final_area,Square@cw@@
+witness,write,Writable@cw@@
+witness,read,Readable@cw@@
+witness,kind,Node@cw@@
+witness,right,Right@cw@@
+witness,box_get,?$Box@H@cw@@
+witness,box_double_get,?$Box@N@cw@@
+witness,twin_f,TwinA@cw@@
+witness,draw,IWidget@cw@@
+witness,release,IUnknownLike@cw@@
+witness,delete_shape,Shape@cw@@
+exports,tick,AActor@@
+exports,serialize,UObject@@
+exports,exec,FExec@@
+exports,get_size,UProperty@@

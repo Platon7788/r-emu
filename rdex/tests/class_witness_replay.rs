@@ -1,0 +1,183 @@
+//! The class-recovery replay (task CLASS-EVAL, plan P0): today's rdex on
+//! the pinned witness binaries, scored against their committed truth, held
+//! to the figures in `class_witness/replay.expected`.
+//!
+//! # What this holds, and why this way
+//!
+//! The witness (`class_witness/src/*.cpp`) is compiled by `cargo xtask
+//! class-witness` with cl.exe in sixteen configurations; the truth of each is
+//! read from its PDB and committed as text. The gate has no compiler and no
+//! PDB, so the pinned binaries themselves are committed (under 200 KiB in
+//! all, the brief's budget; held below) and replayed: every reader the
+//! metrics use — `recover_types`, the function map's exported names, the
+//! pointer tables' COM runs, the export table through `msvc_structured` —
+//! runs on real compiler output in every gate run, and a change in what it
+//! recovers moves a figure. A regression goes red here; so does an
+//! improvement, which is re-recorded on purpose:
+//!
+//! ```text
+//! cargo xtask class-eval --witness rdex/tests/class_witness --write-replay rdex/tests/class_witness/replay.expected
+//! ```
+//!
+//! Each binary's SHA-256 is checked against `manifest.tsv` before its truth
+//! is trusted: a binary replaced without its truth would be scored against
+//! another build's facts. The witness needs no host: nothing here skips.
+
+#[path = "class_witness/eval.rs"]
+#[allow(dead_code)]
+mod eval;
+
+use eval::{SiteTypes, Truth, answers, render, score};
+use rdex::pe_image::PeImage;
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+
+/// The brief's budget for committed witness binaries.
+const PINNED_BYTES_MAX: usize = 200 * 1024;
+
+fn witness_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("class_witness")
+}
+
+/// The manifest's pinned lines: (config, sha256).
+fn pinned() -> Vec<(String, String)> {
+    let manifest = std::fs::read_to_string(witness_dir().join("manifest.tsv"))
+        .expect("class_witness/manifest.tsv");
+    manifest
+        .lines()
+        .filter(|l| l.starts_with("binary\t") && l.contains("\tpinned=1\t"))
+        .map(|l| {
+            let fields: Vec<&str> = l.split('\t').collect();
+            let sha = fields
+                .iter()
+                .find_map(|f| f.strip_prefix("sha256="))
+                .expect("a sha256 field");
+            (fields[1].to_string(), sha.to_string())
+        })
+        .collect()
+}
+
+fn replay() -> String {
+    let dir = witness_dir();
+    let types = SiteTypes::parse(
+        &std::fs::read_to_string(dir.join("site_types.csv")).expect("site_types.csv"),
+    )
+    .expect("site_types.csv parses");
+    let mut out = String::new();
+    for (config, sha) in pinned() {
+        let bytes = std::fs::read(dir.join("bin").join(format!("{config}.bin")))
+            .unwrap_or_else(|e| panic!("bin/{config}.bin: {e}"));
+        let digest: String = Sha256::digest(&bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(
+            digest, sha,
+            "bin/{config}.bin is not the binary manifest.tsv names; its truth is about another build. Rebuild with `cargo xtask class-witness`"
+        );
+        let truth = Truth::parse(
+            &std::fs::read_to_string(dir.join("truth").join(format!("{config}.tsv")))
+                .unwrap_or_else(|e| panic!("truth/{config}.tsv: {e}")),
+        )
+        .unwrap_or_else(|e| panic!("truth/{config}.tsv: {e}"));
+        let image = PeImage::load(&bytes).unwrap_or_else(|e| panic!("{config}: {e}"));
+        let answers = answers(&image);
+        assert!(
+            answers.notes.is_empty(),
+            "{config}: a reader refused the witness: {:?}",
+            answers.notes
+        );
+        out.push_str(&render(&config, &score(&truth, &answers, Some(&types))));
+    }
+    out
+}
+
+#[test]
+fn the_pinned_witness_is_within_its_budget_and_holds_every_x86_nogr_build() {
+    let pinned = pinned();
+    let total: usize = pinned
+        .iter()
+        .map(|(config, _)| {
+            std::fs::metadata(witness_dir().join("bin").join(format!("{config}.bin")))
+                .map(|m| m.len() as usize)
+                .unwrap_or_else(|e| panic!("bin/{config}.bin: {e}"))
+        })
+        .sum();
+    assert!(
+        total <= PINNED_BYTES_MAX,
+        "the pinned witness binaries are {total} bytes, over the {PINNED_BYTES_MAX}-byte budget"
+    );
+    // The owner's targets are UE2 x86 modules built /GR-: every such build
+    // of both programs is replayed.
+    for program in ["witness", "exports"] {
+        for opt in ["od", "o2"] {
+            let config = format!("{program}-x86-nogr-{opt}");
+            assert!(
+                pinned.iter().any(|(c, _)| *c == config),
+                "{config} is not pinned"
+            );
+        }
+    }
+}
+
+#[test]
+fn todays_class_recovery_on_the_pinned_witness_is_the_recorded_one() {
+    let expected_path = witness_dir().join("replay.expected");
+    let expected = std::fs::read_to_string(&expected_path).expect("class_witness/replay.expected");
+    let expected: Vec<&str> = expected.lines().filter(|l| !l.starts_with('#')).collect();
+    let actual = replay();
+    let actual: Vec<&str> = actual.lines().collect();
+    if actual != expected {
+        let gone: Vec<&&str> = expected.iter().filter(|l| !actual.contains(l)).collect();
+        let new: Vec<&&str> = actual.iter().filter(|l| !expected.contains(l)).collect();
+        panic!(
+            "class recovery on the pinned witness moved.\nrecorded, no longer measured ({}):\n  {}\nmeasured now, not recorded ({}):\n  {}\nA regression is fixed in rdex; an improvement is re-recorded with `cargo xtask class-eval --witness rdex/tests/class_witness --write-replay rdex/tests/class_witness/replay.expected`.",
+            gone.len(),
+            gone.iter()
+                .map(|l| l.to_string())
+                .collect::<Vec<_>>()
+                .join("\n  "),
+            new.len(),
+            new.iter()
+                .map(|l| l.to_string())
+                .collect::<Vec<_>>()
+                .join("\n  ")
+        );
+    }
+}
+
+/// The truth is the committed record of what the compiler did; it must
+/// read back whole, and each pinned site found an indirect call except the
+/// one the source says the compiler devirtualises (`final_area`, through a
+/// `final` class).
+#[test]
+fn every_truth_file_reads_and_names_its_sites() {
+    let dir = witness_dir();
+    let mut read = 0;
+    for entry in std::fs::read_dir(dir.join("truth")).expect("truth/") {
+        let path = entry.expect("an entry").path();
+        let text = std::fs::read_to_string(&path).expect("readable");
+        let truth = Truth::parse(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        assert!(!truth.vtables.is_empty(), "{}: no vftable", path.display());
+        assert!(!truth.sites.is_empty(), "{}: no site", path.display());
+        for site in &truth.sites {
+            assert_eq!(
+                site.call.is_none(),
+                site.id == "final_area",
+                "{}: site {}",
+                path.display(),
+                site.id
+            );
+            assert!(
+                !site.targets.is_empty(),
+                "{}: site {}",
+                path.display(),
+                site.id
+            );
+        }
+        read += 1;
+    }
+    assert_eq!(read, 16, "one truth file per configuration of the matrix");
+}
