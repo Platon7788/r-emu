@@ -553,8 +553,9 @@ mod oracle {
         for export in exports {
             queries.push(format!("o {}", export.ordinal));
         }
+        // Every name, the aliases too (task R25.3).
         for export in exports {
-            if let Some(name) = &export.name {
+            for name in export.names() {
                 queries.push(format!("n {name}"));
             }
         }
@@ -636,10 +637,10 @@ mod oracle {
                 }
             }
         }
-        for export in exports {
-            let Some(name) = &export.name else {
-                continue;
-            };
+        for (export, name) in exports
+            .iter()
+            .flat_map(|export| export.names().map(move |name| (export, name)))
+        {
             let got = host(index);
             index += 1;
             report.names_compared += 1;
@@ -1449,15 +1450,24 @@ mod oracle {
             },
             "unknown_type_0xb" => Verdict::Refused { x64: 193, x86: 193 },
             // ---- task FUZZ-F1 round 1 ----
-            // The name tables run on into zero fill: `Beta` answers, and
-            // `MZ` — the name at RVA 0 that a zero pointer names, with
-            // ordinal index 0 — answers slot 0's address, as ours does.
+            // The name tables run on into zero fill: `Alpha` and `Beta`
+            // answer, and `MZ` — the name at RVA 0 that a zero pointer
+            // names, with ordinal index 0 — answers slot 0's address, as
+            // ours does: `Alpha` and `MZ` are two names of slot 0 (task
+            // R25.3 asks for `Alpha`, which the reader used to drop).
             "names_into_zero_fill" => Verdict::Loads {
-                names: &[("Beta", AtRva), ("MZ", AtRva)],
+                names: &[("Alpha", AtRva), ("Beta", AtRva), ("MZ", AtRva)],
                 relocated: false,
             },
             // A block whose entries run on into zero fill: the host walks the
             // zero entries as no-ops and relocates the pointer, as ours does.
+            // ---- task R25.3 ----
+            // Two names on slot 0: `GetProcAddress` answers slot 0 for each of
+            // them, and slot 1 for `Beta`.
+            "names_share_a_slot" => Verdict::Loads {
+                names: &[("Alpha", AtRva), ("Beta", AtRva), ("Gamma", AtRva)],
+                relocated: false,
+            },
             "block_into_zero_fill" => Verdict::Loads {
                 names: &[],
                 relocated: true,
@@ -1634,7 +1644,7 @@ mod oracle {
                             let ok = match expect {
                                 Expect::AtRva => {
                                     let ours =
-                                        m.exports.iter().find(|e| e.name.as_deref() == Some(name));
+                                        m.exports.iter().find(|e| e.names().any(|n| n == name));
                                     match ours.map(|e| &e.target) {
                                         Some(PeExportTarget::Address { rva }) => {
                                             *got == HostAnswer::Address(base + u64::from(*rva))

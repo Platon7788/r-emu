@@ -356,14 +356,22 @@ impl AddressIndex {
             if let PeExportTarget::Address { rva } = export.target
                 && rva != 0
             {
-                by_rva
-                    .entry(rva)
-                    .or_default()
-                    .push((export.ordinal, export.name));
+                let entries = by_rva.entry(rva).or_default();
+                // The slot's primary name, then its aliases in table order
+                // (task R25.3): every one is a name at this RVA.
+                entries.push((export.ordinal, export.name));
+                entries.extend(
+                    export
+                        .aliases
+                        .into_iter()
+                        .map(|alias| (export.ordinal, Some(alias))),
+                );
             }
         }
         for names in by_rva.values_mut() {
-            names.sort();
+            // By ordinal; stable, so a slot keeps its primary before its
+            // aliases.
+            names.sort_by_key(|(ordinal, _)| *ordinal);
         }
         AddressIndex { by_rva }
     }
@@ -1531,26 +1539,31 @@ mod tests {
             PeExport {
                 ordinal: 9,
                 name: Some("Late".into()),
+                aliases: Vec::new(),
                 target: PeExportTarget::Address { rva: 0x10 },
             },
             PeExport {
                 ordinal: 3,
                 name: None,
+                aliases: Vec::new(),
                 target: PeExportTarget::Address { rva: 0x10 },
             },
             PeExport {
                 ordinal: 5,
                 name: Some("Early".into()),
+                aliases: Vec::new(),
                 target: PeExportTarget::Address { rva: 0x10 },
             },
             PeExport {
                 ordinal: 6,
                 name: None,
+                aliases: Vec::new(),
                 target: PeExportTarget::Address { rva: 0x20 },
             },
             PeExport {
                 ordinal: 7,
                 name: Some("Fwd".into()),
+                aliases: Vec::new(),
                 target: PeExportTarget::ForwardByName {
                     library: "x".into(),
                     name: "y".into(),

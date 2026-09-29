@@ -608,38 +608,48 @@ impl PeSymbolizer {
         as_points: bool,
     ) {
         for export in exports {
-            let key = export
-                .name
-                .clone()
-                .unwrap_or_else(|| format!("#{}", export.ordinal));
-            match &export.target {
+            // Every name of the slot is a key, the aliases too (task R25.3):
+            // a forwarder looked up by any of them answers its target.
+            let keys: Vec<String> = if export.name.is_some() {
+                export.names().map(str::to_string).collect()
+            } else {
+                vec![format!("#{}", export.ordinal)]
+            };
+            let forward = match &export.target {
                 PeExportTarget::ForwardByName { library, name } => {
-                    self.forwarders
-                        .entry((base, key))
-                        .or_insert_with(|| format!("{library}.{name}"));
+                    Some(format!("{library}.{name}"))
                 }
                 PeExportTarget::ForwardByOrdinal { library, ordinal } => {
+                    Some(format!("{library}.#{ordinal}"))
+                }
+                PeExportTarget::Address { .. } => None,
+            };
+            if let Some(forward) = forward {
+                for key in keys {
                     self.forwarders
                         .entry((base, key))
-                        .or_insert_with(|| format!("{library}.#{ordinal}"));
+                        .or_insert_with(|| forward.clone());
                 }
-                PeExportTarget::Address { rva } => {
-                    if as_points && *rva != 0 {
-                        let name = export
-                            .name
-                            .clone()
-                            .unwrap_or_else(|| format!("#{}", export.ordinal));
-                        self.points
-                            .entry(base.saturating_add(u64::from(*rva)))
-                            .or_insert_with(|| {
-                                SymbolInfo::new(
-                                    Some(name),
-                                    module_name.to_string(),
-                                    SymbolSource::Image(NameSource::ExportTable),
-                                )
-                            });
-                    }
-                }
+            }
+            // A point is named by the primary name: an address has one name
+            // here, and the aliases stay reachable by name above.
+            if let PeExportTarget::Address { rva } = &export.target
+                && as_points
+                && *rva != 0
+            {
+                let name = export
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| format!("#{}", export.ordinal));
+                self.points
+                    .entry(base.saturating_add(u64::from(*rva)))
+                    .or_insert_with(|| {
+                        SymbolInfo::new(
+                            Some(name),
+                            module_name.to_string(),
+                            SymbolSource::Image(NameSource::ExportTable),
+                        )
+                    });
             }
         }
     }

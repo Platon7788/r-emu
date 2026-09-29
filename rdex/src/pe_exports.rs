@@ -403,13 +403,35 @@ pub enum PeExportTarget {
     },
 }
 
-/// One entry from the export address table (named or ordinal-only).
+/// One entry from the export address table (named or ordinal-only), with
+/// every name the name pointer table gives it.
+///
+/// **Names (task R25.3).** A slot can be named by any number of name-table
+/// entries: the loader's binary search answers the slot for each of them
+/// (`GetProcAddress` measured on `names_share_a_slot` at both widths,
+/// `loader_parity_oracle.rs`), and `dumpbin /exports` lists each. Until
+/// R25.3 this kept one, the **last** in table order, so a lookup by any
+/// other name found nothing. Now [`name`](Self::name) is the **first** in
+/// name-table order — for a sorted table, the one a lookup meets first —
+/// and [`aliases`](Self::aliases) the rest, in table order, duplicates
+/// included, never repeating `name`'s entry. [`names`](Self::names) is all
+/// of them, the primary first: key a by-name lookup on that, never on
+/// `name` alone. The count is bounded by `MAX_EXPORT_ENTRIES`, as the name
+/// table the walk already read is; the bytes held are the names the walk
+/// already read.
+///
+/// `#[non_exhaustive]` since R25.3: only the export readers build one.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PeExport {
     /// Export ordinal (`OrdinalBase + address-table index`).
     pub ordinal: u16,
-    /// Name from the name pointer table, when present.
+    /// The first name the name pointer table gives this slot, in table
+    /// order, when any does.
     pub name: Option<String>,
+    /// Every later name the table gives this slot, in table order. Empty
+    /// when `name` is `None`.
+    pub aliases: Vec<String>,
     /// Local address or forwarder.
     pub target: PeExportTarget,
 }
@@ -418,6 +440,27 @@ impl PeExport {
     /// True when this entry is a forwarder, not a local RVA.
     pub fn is_forward(&self) -> bool {
         !matches!(self.target, PeExportTarget::Address { .. })
+    }
+
+    /// Every name of this slot, [`name`](Self::name) first, then the
+    /// [`aliases`](Self::aliases) in table order.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.name.iter().chain(&self.aliases).map(String::as_str)
+    }
+
+    /// Whether `name` is one of [`names`](Self::names).
+    pub fn is_named(&self, name: &str) -> bool {
+        self.names().any(|n| n == name)
+    }
+
+    /// A slot with no name, as the walk first builds it.
+    pub(crate) fn unnamed(ordinal: u16, target: PeExportTarget) -> Self {
+        PeExport {
+            ordinal,
+            name: None,
+            aliases: Vec::new(),
+            target,
+        }
     }
 }
 
@@ -699,7 +742,8 @@ pub fn read_pe_exports_from_memory_with_notes_typed(
 /// **The core.** The export directory at `directory` of `source`, one
 /// [`PeExport`] per address-table slot in slot order (a zero slot is
 /// `Address { rva: 0 }`), ordinal `Base + index`, the name from the name
-/// pointer table when one names the slot (the last one, when several do).
+/// pointer table when one names the slot — the first in table order, and
+/// every later one as an alias (task R25.3).
 pub(crate) fn walk_exports(
     source: &dyn RvaSource,
     directory: (u32, u32),
@@ -1059,11 +1103,7 @@ pub(crate) fn walk_exports(
             }
             PeExportTarget::Address { rva: address }
         };
-        out.push(PeExport {
-            ordinal,
-            name: None,
-            target,
-        });
+        out.push(PeExport::unnamed(ordinal, target));
     }
 
     let mut previous: Option<String> = None;
@@ -1108,9 +1148,32 @@ pub(crate) fn walk_exports(
             });
             continue;
         };
-        export.name = Some(name);
+        // The first name in table order is the primary; every later one is
+        // an alias (task R25.3: this kept the last and dropped the rest).
+        if export.name.is_none() {
+            export.name = Some(name);
+        } else {
+            export.aliases.push(name);
+        }
     }
     Ok((out, notes, tainted.into_inner()))
+}
+
+/// Every name of every export that names an address in the image, to its VA
+/// at `base` — the aliases too (task R25.3): the by-name map the type
+/// recovery keys `__cxxabiv1` vtables on. Forwarders are left out.
+pub(crate) fn named_addresses(
+    exports: &[PeExport],
+    base: u64,
+) -> std::collections::HashMap<String, u64> {
+    exports
+        .iter()
+        .filter_map(|export| match export.target {
+            PeExportTarget::Address { rva } => Some((export, base + u64::from(rva))),
+            _ => None,
+        })
+        .flat_map(|(export, va)| export.names().map(move |name| (name.to_string(), va)))
+        .collect()
 }
 
 // ===========================================================================
@@ -1421,9 +1484,9 @@ pub fn resolve_forwarder_from_typed(
             });
         };
         let found = match &current {
-            PeExportTarget::ForwardByName { name, .. } => exports
-                .into_iter()
-                .find(|export| export.name.as_deref() == Some(name.as_str())),
+            PeExportTarget::ForwardByName { name, .. } => {
+                exports.into_iter().find(|export| export.is_named(name))
+            }
             PeExportTarget::ForwardByOrdinal { ordinal, .. } => exports
                 .into_iter()
                 .find(|export| export.ordinal == *ordinal),
@@ -1606,8 +1669,25 @@ mod tests {
         PeExport {
             ordinal,
             name: name.map(str::to_string),
+            aliases: Vec::new(),
             target,
         }
+    }
+
+    /// Type recovery's by-name map holds every alias (task R25.3).
+    #[test]
+    fn the_by_name_map_holds_every_alias_and_no_forwarder() {
+        let mut aliased = export(1, Some("Alpha"), PeExportTarget::Address { rva: 0x10 });
+        aliased.aliases.push("Gamma".to_string());
+        let mut forwarded = export(2, Some("Fwd"), by_name("other", "Target"));
+        forwarded.aliases.push("FwdAlias".to_string());
+        let map = named_addresses(&[aliased, forwarded], 0x1000);
+        let mut entries: Vec<_> = map.into_iter().collect();
+        entries.sort();
+        assert_eq!(
+            entries,
+            vec![("Alpha".to_string(), 0x1010), ("Gamma".to_string(), 0x1010)]
+        );
     }
 
     fn by_name(library: &str, name: &str) -> PeExportTarget {

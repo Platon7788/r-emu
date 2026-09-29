@@ -483,20 +483,7 @@ impl<'a> Module<'a> {
         checkpoint.check()?;
         let exports = parsed
             .exports()
-            .map(|exports| {
-                exports
-                    .iter()
-                    .filter_map(|export| {
-                        let name = export.name.clone()?;
-                        match export.target {
-                            crate::pe_exports::PeExportTarget::Address { rva } => {
-                                Some((name, image.base() + u64::from(rva)))
-                            }
-                            _ => None,
-                        }
-                    })
-                    .collect()
-            })
+            .map(|exports| crate::pe_exports::named_addresses(exports, image.base()))
             .unwrap_or_default();
         checkpoint.check()?;
         let guard_fids = guard_fids(image, checkpoint)?;
@@ -640,20 +627,7 @@ impl<'a> Module<'a> {
             return refuse(as_image);
         }
         let exports = crate::pe_exports::read_pe_exports_from_memory(memory, base)
-            .map(|exports| {
-                exports
-                    .into_iter()
-                    .filter_map(|export| {
-                        let name = export.name?;
-                        match export.target {
-                            crate::pe_exports::PeExportTarget::Address { rva } => {
-                                Some((name, base + u64::from(rva)))
-                            }
-                            _ => None,
-                        }
-                    })
-                    .collect()
-            })
+            .map(|exports| crate::pe_exports::named_addresses(&exports, base))
             .unwrap_or_default();
         let guard_fids = match as_image
             .as_ref()

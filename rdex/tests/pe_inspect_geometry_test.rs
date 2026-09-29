@@ -174,7 +174,7 @@ fn both(file: &[u8]) -> (Answer, Answer) {
         PeImage::load(file).err().map(|e| typed(e, "PeImage::load")),
         match PeInspect::from_bytes(file) {
             Err(e) => Some(typed(e, "PeInspect::from_bytes")),
-            Ok(inspect) => inspect.load_refusal(file).map(|e| {
+            Ok(inspect) => inspect.load_refusal().cloned().map(|e| {
                 let text = e.to_string();
                 (e, text)
             }),
@@ -371,4 +371,27 @@ proptest! {
     fn the_probe_refuses_exactly_what_the_loader_refuses_from_the_headers(g in perturbed()) {
         prop_assert_eq!(check(&g), Ok(()));
     }
+}
+
+/// The refusal is the one `from_bytes` found in the bytes it described, and
+/// no other bytes can be asked about (R25 review, item 1: the first cut took
+/// a `file` again and answered for whatever bytes it was handed).
+#[test]
+fn the_refusal_belongs_to_the_bytes_the_probe_described() {
+    let good = build(&well_formed(true));
+    let mut g = well_formed(true);
+    g.image_base = 0xffff_ffff_ffff_0000;
+    g.size_of_image = 0x1_0000 + 0x1000;
+    let bad = build(&g);
+    let described_good = PeInspect::from_bytes(&good).expect("a PE");
+    let described_bad = PeInspect::from_bytes(&bad).expect("described, not refused");
+    assert_eq!(described_good.load_refusal(), None);
+    assert!(
+        matches!(
+            described_bad.load_refusal(),
+            Some(PeLoadError::HeaderGeometry { .. })
+        ),
+        "{:?}",
+        described_bad.load_refusal()
+    );
 }

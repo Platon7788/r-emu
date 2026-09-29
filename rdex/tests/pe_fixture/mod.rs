@@ -1872,6 +1872,64 @@ fn export_fixture(is_64_bit: bool, pieces: &ExportPieces) -> Vec<u8> {
         .build()
 }
 
+/// An export directory in which several names name one slot (task R25.3):
+/// `(address-table slot, name)` pairs in name-table order, which is the
+/// order given — sorted, as a linker writes it, unless the caller lists
+/// them otherwise. `slots` are the address-table entries; a
+/// [`Exported::Forward`] is laid out as its string inside the directory.
+/// One `.rdata` page holds the directory, the tables and the strings.
+pub fn aliased_exports(
+    is_64_bit: bool,
+    slots: &[Exported],
+    names: &[(u16, &'static str)],
+) -> Vec<u8> {
+    let mut rdata = vec![0u8; 0x1000];
+    let functions_at = 40usize;
+    let names_at = functions_at + 4 * slots.len();
+    let ordinals_at = names_at + 4 * names.len();
+    let mut strings_at = (ordinals_at + 2 * names.len()).next_multiple_of(16);
+    let mut string = |rdata: &mut Vec<u8>, text: &str| -> u32 {
+        let at = strings_at;
+        rdata[at..at + text.len()].copy_from_slice(text.as_bytes());
+        strings_at += text.len() + 1;
+        RDATA_RVA + at as u32
+    };
+    let module_name = string(&mut rdata, "aliases.dll");
+    write32(&mut rdata, 12, module_name);
+    write32(&mut rdata, 16, 1); // Base
+    write32(&mut rdata, 20, slots.len() as u32);
+    write32(&mut rdata, 24, names.len() as u32);
+    write32(&mut rdata, 28, RDATA_RVA + functions_at as u32);
+    write32(&mut rdata, 32, RDATA_RVA + names_at as u32);
+    write32(&mut rdata, 36, RDATA_RVA + ordinals_at as u32);
+    for (index, slot) in slots.iter().enumerate() {
+        let value = match slot {
+            Exported::Rva(rva) => *rva,
+            Exported::Forward(text) => string(&mut rdata, text),
+        };
+        write32(&mut rdata, functions_at + 4 * index, value);
+    }
+    for (position, (slot, name)) in names.iter().enumerate() {
+        let at = string(&mut rdata, name);
+        write32(&mut rdata, names_at + 4 * position, at);
+        write16(&mut rdata, ordinals_at + 2 * position, *slot);
+    }
+    let directory_size = strings_at as u32;
+    let mut code = Asm::at(TEXT_RVA);
+    code.zero_eax().ret();
+    let fixture = if is_64_bit {
+        Fixture::x64()
+    } else {
+        Fixture::x86()
+    };
+    fixture
+        .host_loadable()
+        .section(Section::text(code.finish()))
+        .section(Section::rdata(rdata))
+        .directory(DIRECTORY_EXPORT, RDATA_RVA, directory_size)
+        .build()
+}
+
 /// Every leniency fixture at one width, in the brief's order.
 pub fn leniency_fixtures(is_64_bit: bool) -> Vec<LeniencyFixture> {
     let base = if is_64_bit {
@@ -2447,8 +2505,27 @@ pub fn leniency_fixtures(is_64_bit: bool) -> Vec<LeniencyFixture> {
             .directory(DIRECTORY_EXPORT, RDATA_RVA, 40)
             .build(),
         probes: vec![],
-        names: vec!["Beta", "MZ"],
+        names: vec!["Alpha", "Beta", "MZ"],
         ordinals: 1..4,
+        refused: None,
+    });
+
+    // ---- task R25.3 ----
+    // Two names for slot 0 and one for slot 1, the name table sorted:
+    // `Alpha` (slot 0), `Beta` (slot 1), `Gamma` (slot 0). No shipped image on
+    // this host has two names on one slot (dumpbin over System32 and
+    // SysWOW64, 2026-09-29), so this file is the measurement.
+    fixtures.push(LeniencyFixture {
+        name: "names_share_a_slot",
+        codes: &[],
+        file: aliased_exports(
+            is_64_bit,
+            &[Exported::Rva(TEXT_RVA), Exported::Rva(TEXT_RVA + 0x10)],
+            &[(0, "Alpha"), (1, "Beta"), (0, "Gamma")],
+        ),
+        probes: vec![],
+        names: vec!["Alpha", "Beta", "Gamma"],
+        ordinals: 1..3,
         refused: None,
     });
 

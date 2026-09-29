@@ -1605,8 +1605,11 @@ impl FunctionMap {
                 &[]
             }
         };
-        let mut export_names: BTreeMap<u32, BTreeSet<(std::cmp::Reverse<u16>, String)>> =
-            BTreeMap::new();
+        // `(Reverse(ordinal), position among the slot's names, name)`: the
+        // highest ordinal first, and within a slot its primary name, then its
+        // aliases in table order (task R25.3).
+        type ExportNameKey = (std::cmp::Reverse<u16>, usize, String);
+        let mut export_names: BTreeMap<u32, BTreeSet<ExportNameKey>> = BTreeMap::new();
         let mut export_ordinals: BTreeMap<u32, u16> = BTreeMap::new();
         let mut stride = checkpoint.stride(cancel::PER_ITEM);
         for export in exports {
@@ -1627,11 +1630,15 @@ impl FunctionMap {
                         ordinal: u32::from(export.ordinal),
                     }));
                 match &export.name {
-                    Some(name) => {
-                        export_names
-                            .entry(rva)
-                            .or_default()
-                            .insert((std::cmp::Reverse(export.ordinal), name.clone()));
+                    Some(_) => {
+                        let set = export_names.entry(rva).or_default();
+                        for (position, name) in export.names().enumerate() {
+                            set.insert((
+                                std::cmp::Reverse(export.ordinal),
+                                position,
+                                name.to_string(),
+                            ));
+                        }
                     }
                     None => {
                         let lowest = export_ordinals.entry(rva).or_insert(export.ordinal);
@@ -2011,13 +2018,18 @@ impl FunctionMap {
             let exported: Vec<&String> = keys
                 .iter()
                 .filter_map(|key| export_names.get(key))
-                .flat_map(|set| set.iter().map(|(_, name)| name))
+                .flat_map(|set| set.iter().map(|(_, _, name)| name))
                 .collect();
             if !exported.is_empty() {
                 // Highest ordinal first at each address (the set is ordered
                 // by `Reverse(ordinal)`), the start's before the old begin's.
+                // A name twice (a hostile table naming one slot twice by one
+                // string) is one name: `aliases` never repeats.
+                let mut seen = std::collections::HashSet::new();
                 for name in exported {
-                    names.push((Name::Exported(name.clone()), NameSource::ExportTable));
+                    if seen.insert(name) {
+                        names.push((Name::Exported(name.clone()), NameSource::ExportTable));
+                    }
                 }
             } else if let Some(&ordinal) = keys.iter().find_map(|key| export_ordinals.get(key)) {
                 names.push((Name::ExportedOrdinal(ordinal), NameSource::ExportTable));

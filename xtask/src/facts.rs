@@ -1797,6 +1797,8 @@ mod tests {
             // joined it, and this test went red at the next HEAD).
             &[("read_pe_exports_with_notes,", "")],
         );
+        // And from the facade, which re-exports it since task R25.2.
+        scratch.inject("rdex/src/facts.rs", &[("read_pe_exports_with_notes,", "")]);
         scratch.inject(
             "rdex/src/pe_load_config.rs",
             &[

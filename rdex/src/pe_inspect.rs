@@ -41,6 +41,10 @@ pub struct PeInspect {
     pub file_characteristics: u16,
     /// Section names in table order (empty names omitted).
     pub section_names: Vec<String>,
+    /// What `PeImage::load` refuses these bytes for from their headers
+    /// alone — [`load_refusal`](Self::load_refusal). Private since task R25
+    /// (review item 1): the answer is the probe's, not a caller's to set.
+    load_refusal: Option<PeLoadError>,
 }
 
 impl PeInspect {
@@ -71,21 +75,26 @@ impl PeInspect {
         }
     }
 
-    /// What [`PeImage::load`] refuses `file` for **from its headers alone**,
-    /// or `None` when the headers give it nothing to refuse — the loader's
-    /// own check, not a copy of it (task R25.1, VectRE request R25 item 1:
-    /// a probe that described an image whose `ImageBase + SizeOfImage` runs
-    /// past 2^64 let the refusal arrive only at load).
+    /// What [`PeImage::load`] refuses the file for **from its headers
+    /// alone**, or `None` when the headers give it nothing to refuse — the
+    /// loader's own check, not a copy of it, run once by
+    /// [`from_bytes`](Self::from_bytes) over the bytes it described (task
+    /// R25.1, VectRE request R25 item 1: a probe that described an image
+    /// whose `ImageBase + SizeOfImage` runs past 2^64 let the refusal arrive
+    /// only at load). The answer is about those bytes and no others: the
+    /// first cut took the file again and answered for whatever bytes it was
+    /// handed (R25 review, item 1), so it takes none now.
     ///
     /// The same [`PeLoadError`] value and the same sentence `load` gives:
     /// `SizeOfImage` zero or over [`MAX_IMAGE_SIZE`](crate::limits::MAX_IMAGE_SIZE)
     /// (`PE0005`); the image's end past the address space at the preferred
-    /// base, `SizeOfHeaders` past the image or past `file`, a `FileAlignment`
-    /// no loader scatters by (`PE0013`); a sub-page `SectionAlignment`
-    /// (`PE0015`); a section past the image (`PE0003`), off its alignment or
-    /// with a raw pointer off `FileAlignment` (`PE0013`); sections that
-    /// overlap each other or the headers (`PE0004`) — in the order `load`
-    /// checks them, so a file with two faults is refused for the same one.
+    /// base, `SizeOfHeaders` past the image or past the bytes described, a
+    /// `FileAlignment` no loader scatters by (`PE0013`); a sub-page
+    /// `SectionAlignment` (`PE0015`); a section past the image (`PE0003`),
+    /// off its alignment or with a raw pointer off `FileAlignment`
+    /// (`PE0013`); sections that overlap each other or the headers
+    /// (`PE0004`) — in the order `load` checks them, so a file with two
+    /// faults is refused for the same one.
     /// `rdex/tests/pe_inspect_geometry_test.rs` holds the two to that over
     /// the geometry fields at both widths.
     ///
@@ -95,41 +104,12 @@ impl PeInspect {
     /// relocations (`PE0001`, `PE0009`) — and a .NET image (`PE0006`) is
     /// [`clr_header`](Self::clr_header)'s to name.
     ///
-    /// `file` is the bytes [`from_bytes`](Self::from_bytes) parsed, from the
-    /// file's first byte. A caller that hands a prefix hands at least the
-    /// first `SizeOfHeaders` bytes (or the whole file, when it is shorter):
-    /// fewer is answered as a file truncated inside its headers, which is
-    /// what the same bytes as a file would be. Bytes that are not a PE this
-    /// crate can describe answer the refusal `from_bytes` gives them.
-    pub fn load_refusal(&self, file: &[u8]) -> Option<PeLoadError> {
-        let refusal = match crate::pe_image::optional_magic(file) {
-            Ok(pe::IMAGE_NT_OPTIONAL_HDR32_MAGIC) => {
-                Self::header_refusal::<pe::ImageNtHeaders32>(file)
-            }
-            Ok(pe::IMAGE_NT_OPTIONAL_HDR64_MAGIC) => {
-                Self::header_refusal::<pe::ImageNtHeaders64>(file)
-            }
-            Ok(other) => Err(crate::pe_image::unsupported_magic(other)),
-            Err(error) => Err(error),
-        };
-        refusal.err()
-    }
-
-    fn header_refusal<Nt: ImageNtHeaders>(file: &[u8]) -> std::result::Result<(), PeLoadError> {
-        let (_dos, nt, _directories, section_table) =
-            crate::pe_image::parse_headers::<Nt, &[u8]>(file)?;
-        let optional = nt.optional_header();
-        crate::pe_image::check_machine(nt.file_header().machine.get(LE).0, nt.is_type_64())?;
-        crate::pe_image::check_header_geometry(
-            optional.image_base(),
-            u64::from(optional.size_of_image()),
-            optional.size_of_headers(),
-            optional.section_alignment(),
-            optional.file_alignment(),
-            &section_table,
-            file.len(),
-        )
-        .map(|_| ())
+    /// A caller that hands [`from_bytes`](Self::from_bytes) a prefix of the
+    /// file hands at least the first `SizeOfHeaders` bytes (or the whole
+    /// file, when it is shorter): fewer is answered as a file truncated
+    /// inside its headers, which is what the same bytes as a file would be.
+    pub fn load_refusal(&self) -> Option<&PeLoadError> {
+        self.load_refusal.as_ref()
     }
 
     fn typed<Nt: ImageNtHeaders>(file: &[u8]) -> std::result::Result<Self, PeLoadError> {
@@ -148,6 +128,16 @@ impl PeInspect {
         // which made a header-only probe refuse the one class of file a
         // probe exists to name. The header geometry is described for the
         // same reason, and refused by name by `load_refusal` (task R25.1).
+        let load_refusal = crate::pe_image::check_header_geometry(
+            optional.image_base(),
+            u64::from(optional.size_of_image()),
+            optional.size_of_headers(),
+            optional.section_alignment(),
+            optional.file_alignment(),
+            &section_table,
+            file.len(),
+        )
+        .err();
         let mut section_names = Vec::with_capacity(section_table.len());
         for header in section_table.iter() {
             let name = String::from_utf8_lossy(&header.name)
@@ -171,6 +161,7 @@ impl PeInspect {
             dll_characteristics: optional.dll_characteristics().0,
             file_characteristics: file_header.characteristics.get(LE).0,
             section_names,
+            load_refusal,
         })
     }
 

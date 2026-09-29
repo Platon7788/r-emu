@@ -1,0 +1,269 @@
+//! Several names on one export slot, and the export walk's notes through the
+//! facade — task R25 (VectRE request R25, items 2 and 3).
+//!
+//! **Item 3.** An address-table slot that the name pointer table names more
+//! than once kept one name, the last in table order, and every other name was
+//! lost: a lookup by it found nothing. `PeExport` now carries all of them.
+//! `name` is the first in table order and `aliases` holds the rest, and every
+//! by-name lookup in rdex keys on `names()`. What the host does with such a
+//! file is measured in `loader_parity_oracle.rs` (fixture `names_share_a_slot`:
+//! `GetProcAddress` answers the slot for each name, at both widths). No shipped
+//! image on this host has two names on one slot (`dumpbin /exports` over
+//! System32 and SysWOW64, 2026-09-29), so the fixtures here use benign names.
+//!
+//! **Item 2.** `PE1014` could not be seen through `rdex::facts`: the doors that
+//! report the walk's notes were not in it. They are now, and the test below
+//! holds every note the walk can take to reaching a facade consumer with its
+//! code. The list of notes is read from the walk's source, not written here.
+
+mod pe_fixture;
+
+use pe_fixture::{Exported, TEXT_RVA, aliased_exports, leniency_fixtures};
+use rdex::facts::{
+    FunctionMap, LoadNote, PeExportTarget, PeImage, read_pe_exports_from_memory_typed,
+    read_pe_exports_from_memory_with_notes_typed, read_pe_exports_typed,
+    read_pe_exports_with_diagnostics, read_pe_exports_with_notes_typed,
+};
+use remu64::memory::OwnedMemory;
+
+/// `Alpha` and `Gamma` name slot 0 and `Beta` names slot 1, in a sorted table.
+/// `Fwd` and `FwdAlias` name slot 2, a forwarder.
+fn three_slots(is_64_bit: bool) -> Vec<u8> {
+    aliased_exports(
+        is_64_bit,
+        &[
+            Exported::Rva(TEXT_RVA),
+            Exported::Rva(TEXT_RVA + 0x10),
+            Exported::Forward("OTHER.Target"),
+        ],
+        &[
+            (0, "Alpha"),
+            (1, "Beta"),
+            (2, "Fwd"),
+            (2, "FwdAlias"),
+            (0, "Gamma"),
+        ],
+    )
+}
+
+fn mapped(image: &PeImage) -> OwnedMemory {
+    let mut memory = OwnedMemory::new();
+    image.map_into(&mut memory).expect("the fixture maps");
+    memory
+}
+
+#[test]
+fn every_name_of_a_slot_is_kept_the_first_in_table_order_as_the_primary() {
+    for is_64_bit in [true, false] {
+        let image = PeImage::load(&three_slots(is_64_bit)).expect("the fixture loads");
+        let from_file = read_pe_exports_typed(&image).expect("the exports read");
+        let from_memory =
+            read_pe_exports_from_memory_typed(&mapped(&image), image.base()).expect("from memory");
+        for exports in [&from_file, &from_memory] {
+            let names: Vec<(u16, Vec<&str>)> = exports
+                .iter()
+                .map(|e| (e.ordinal, e.names().collect()))
+                .collect();
+            assert_eq!(
+                names,
+                vec![
+                    (1, vec!["Alpha", "Gamma"]),
+                    (2, vec!["Beta"]),
+                    (3, vec!["Fwd", "FwdAlias"]),
+                ],
+                "is_64_bit = {is_64_bit}"
+            );
+            assert_eq!(exports[0].name.as_deref(), Some("Alpha"));
+            assert_eq!(exports[0].aliases, vec!["Gamma".to_string()]);
+            assert!(exports[0].is_named("Gamma") && !exports[0].is_named("Beta"));
+            assert!(exports[1].aliases.is_empty());
+        }
+    }
+}
+
+/// VectRE's hostile fixture, in its shape: the name tables run on into zero
+/// fill, so slot 0 is named `Alpha` by the file and `MZ` by the zero pointers
+/// after it. `Alpha` used to be lost.
+#[test]
+fn a_name_the_zero_fill_repeats_is_an_alias_and_the_files_name_stays_primary() {
+    for is_64_bit in [true, false] {
+        let fixture = leniency_fixtures(is_64_bit)
+            .into_iter()
+            .find(|f| f.name == "names_into_zero_fill")
+            .expect("the fixture exists");
+        let image = PeImage::load(&fixture.file).expect("the fixture loads");
+        let (exports, notes) = read_pe_exports_with_notes_typed(&image).expect("the exports read");
+        assert_eq!(exports[0].name.as_deref(), Some("Alpha"));
+        assert_eq!(exports[0].aliases, vec!["MZ".to_string()]);
+        assert!(notes.iter().any(|n| n.code() == "PE1014"), "{notes:?}");
+    }
+}
+
+/// The function map names the function by the primary and lists the alias.
+#[test]
+fn the_function_map_lists_every_name_of_the_slot() {
+    let image = PeImage::load(&three_slots(true)).expect("the fixture loads");
+    let map = FunctionMap::of(&image, None);
+    let Some(rdex::facts::Hit::Function(function)) = map.lookup(TEXT_RVA) else {
+        panic!("slot 0's code is not a function");
+    };
+    let names = function.names_at(image.base());
+    assert_eq!(names[0], "Alpha", "{names:?}");
+    assert!(names.iter().any(|n| n == "Gamma"), "{names:?}");
+}
+
+/// A forwarder resolves by any of its names through the symbolizer, and a
+/// chain whose target names an alias resolves to the aliased slot.
+#[test]
+fn a_lookup_by_an_alias_finds_the_slot() {
+    use rdex::pe_exports::{ForwarderResolution, resolve_forwarder_typed};
+    use rdex::pe_symbolizer::PeSymbolizer;
+    use rdex::symbolizer::Symbolizer as _;
+
+    let image = PeImage::load(&three_slots(true)).expect("the fixture loads");
+    let memory = mapped(&image);
+    let mut symbolizer = PeSymbolizer::new(OneModule {
+        base: image.base(),
+        size: image.size_of_image(),
+    });
+    let _ = symbolizer.resolve_address(&memory, image.base() + u64::from(TEXT_RVA));
+    for name in ["Fwd", "FwdAlias"] {
+        assert_eq!(
+            symbolizer.forwarder(image.base(), name),
+            Some("OTHER.Target"),
+            "{name}"
+        );
+    }
+
+    let exports = read_pe_exports_typed(&image).expect("the exports read");
+    let modules = |module: &str| (module == "aliases.dll").then(|| exports.clone());
+    let target = PeExportTarget::ForwardByName {
+        library: "aliases".to_string(),
+        name: "Gamma".to_string(),
+    };
+    match resolve_forwarder_typed(&target, &modules, None).expect("the chain resolves") {
+        ForwarderResolution::Resolved(resolved) => {
+            assert_eq!(resolved.export.ordinal, 1);
+            assert_eq!(
+                resolved.export.target,
+                PeExportTarget::Address { rva: TEXT_RVA }
+            );
+        }
+        other => panic!("`Gamma` did not resolve: {other:?}"),
+    }
+}
+
+/// The export walk's notes, read from its source: every `LoadNote::Variant`
+/// the walk constructs, with the code `LoadNote::code` gives that variant.
+fn notes_the_walk_takes() -> Vec<(String, String)> {
+    let root = env!("CARGO_MANIFEST_DIR");
+    let exports = std::fs::read_to_string(format!("{root}/src/pe_exports.rs")).unwrap();
+    let walk = exports
+        .split("pub(crate) fn walk_exports(")
+        .nth(1)
+        .expect("the walk")
+        .split("\n}\n")
+        .next()
+        .unwrap();
+    let notes = std::fs::read_to_string(format!("{root}/src/pe_load_note.rs")).unwrap();
+    let mut found: Vec<(String, String)> = Vec::new();
+    for piece in walk.split("LoadNote::").skip(1) {
+        let variant: String = piece
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .collect();
+        if found.iter().any(|(v, _)| *v == variant) {
+            continue;
+        }
+        let arm = notes
+            .split(&format!("LoadNote::{variant} "))
+            .find_map(|rest| {
+                let line = rest.lines().next()?;
+                let code = line.split("=> \"").nth(1)?.split('"').next()?;
+                Some(code.to_string())
+            })
+            .unwrap_or_else(|| panic!("LoadNote::{variant} has no code arm in pe_load_note.rs"));
+        found.push((variant, arm));
+    }
+    assert!(found.len() >= 9, "the walk's notes: {found:?}");
+    found
+}
+
+/// Every note the walk can take reaches a facade consumer with its code,
+/// through the notes door (file and memory) and through the diagnostics door.
+#[test]
+fn every_note_the_export_walk_takes_is_reachable_through_the_facade_with_its_code() {
+    let wanted = notes_the_walk_takes();
+    let mut through_notes = std::collections::BTreeSet::new();
+    let mut through_memory = std::collections::BTreeSet::new();
+    let mut through_diagnostics = std::collections::BTreeSet::new();
+    for is_64_bit in [true, false] {
+        for fixture in leniency_fixtures(is_64_bit) {
+            let Ok(image) = PeImage::load(&fixture.file) else {
+                continue;
+            };
+            let Ok((_, notes)) = read_pe_exports_with_notes_typed(&image) else {
+                continue;
+            };
+            through_notes.extend(notes.iter().map(LoadNote::code));
+            if let Ok((_, notes)) =
+                read_pe_exports_from_memory_with_notes_typed(&mapped(&image), image.base())
+            {
+                through_memory.extend(notes.iter().map(LoadNote::code));
+            }
+            let (_, diagnostics) = read_pe_exports_with_diagnostics(&image).expect("as above");
+            through_diagnostics.extend(diagnostics.entries.iter().map(|e| e.code));
+        }
+    }
+    for (variant, code) in &wanted {
+        assert!(
+            through_notes.contains(code.as_str()),
+            "LoadNote::{variant} ({code}) is taken by the export walk and no leniency fixture reaches it through rdex::facts::read_pe_exports_with_notes_typed: {through_notes:?}"
+        );
+        assert!(
+            through_diagnostics.contains(code.as_str()),
+            "LoadNote::{variant} ({code}) does not reach rdex::facts::read_pe_exports_with_diagnostics: {through_diagnostics:?}"
+        );
+    }
+    // The memory reader walks the same core; `PE1014` needs a source that
+    // knows its zero fill, which a mapped `OwnedMemory` does not say.
+    assert!(
+        through_memory.len() >= wanted.len() - 1,
+        "{through_memory:?}"
+    );
+}
+
+/// A process holding exactly one module: the fixture, at its own base.
+struct OneModule {
+    base: u64,
+    size: u64,
+}
+
+impl rdex::ProcessTrait for OneModule {
+    fn get_module_by_name(&self, _name: &str) -> Option<rdex::ModuleInfo> {
+        None
+    }
+    fn get_module_base_address(&self, _name: &str) -> Option<u64> {
+        None
+    }
+    fn list_modules(&self) -> Vec<rdex::ModuleInfo> {
+        vec![rdex::ModuleInfo {
+            name: "aliases.dll".into(),
+            base_address: self.base,
+            size: self.size,
+            path: None,
+        }]
+    }
+    fn find_module_for_address(&self, _address: u64) -> Option<rdex::ModuleHit> {
+        None
+    }
+    fn create_memory(&self) -> anyhow::Result<rdex::process_trait::VmMemory> {
+        Ok(std::sync::Arc::new(OwnedMemory::new()))
+    }
+    fn get_teb_address(&self) -> anyhow::Result<u64> {
+        Ok(0)
+    }
+    fn get_architecture(&self) -> rdex::ProcessArchitecture {
+        rdex::ProcessArchitecture::X64
+    }
+}

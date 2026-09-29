@@ -130,6 +130,15 @@
 //!   `MsvcFunction::key_bytes` answers.
 //!   Every type is `#[non_exhaustive]`; none names a type of the demangler
 //!   crate.
+//! * **Since version 14 (task R25, VectRE request R25):** the export walk's
+//!   notes — [`read_pe_exports_with_notes`] and its typed door, the same two
+//!   over a module mapped in a dump, and [`read_pe_exports_with_diagnostics`]
+//!   — so every [`LoadNote`] the walk takes (`PE1004`…`PE1014`, each
+//!   [`LoadNote::code`]) and every `PE0016` read from a zeroed tail reaches a
+//!   consumer that imports from here (R25.2: `PE1014` could not). And a
+//!   declared break: [`PeExport`] carries every name of its slot — `name`
+//!   is the first in name-table order (it was the last), `aliases` the rest,
+//!   `names()` all of them — and is `#[non_exhaustive]` (R25.3).
 //! * **What is not in it:** the test hook `cancel::reaper_backlog`
 //!   (`#[doc(hidden)]`, task R8 fix round 3: not a supported item, no facts
 //!   version guards it), deeper payloads (the class and vtable ids inside a
@@ -183,8 +192,8 @@
 /// what each version changed.
 ///
 /// To hear about every such change at one line of your build:
-/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 13);`.
-pub const FACTS_VERSION: u32 = 13;
+/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 14);`.
+pub const FACTS_VERSION: u32 = 14;
 
 // ── PE image: a file, its sections, as memory, a mapped one's headers ──────
 pub use crate::limits::{MAX_IMAGE_SIZE, MAX_PDATA_FILLER_RUN};
@@ -202,6 +211,11 @@ pub use crate::byte_source::{
 pub use crate::pe_exports::{
     PeExport, PeExportTarget, PeExportsError, read_pe_exports, read_pe_exports_from_memory,
     read_pe_exports_from_memory_typed, read_pe_exports_typed,
+};
+// The export walk's notes, each with its PE code (R25.2)
+pub use crate::pe_exports::{
+    read_pe_exports_from_memory_with_notes, read_pe_exports_from_memory_with_notes_typed,
+    read_pe_exports_with_diagnostics, read_pe_exports_with_notes, read_pe_exports_with_notes_typed,
 };
 
 // ── Imports and delay imports: of a file, of a module mapped in a dump (R2) ─
