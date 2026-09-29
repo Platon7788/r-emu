@@ -371,3 +371,60 @@ reason: no caller: llvm-cov counts 0 executions of this function over the 1,220,
 survivor: vendor/undname/src/nodes/enums.rs:121:60: replace > with >= in Qualifiers::output
 reason: equivalent: the trailing blank of a value's qualifiers is written when they wrote something; a value's qualifiers come from the cv letters A-D and `$$C`, so a non-empty set always writes `const` or `volatile` (`__restrict` under NO_MS_KEYWORDS aside, which only a pointer carries), and `>=` meets the same cases as `>`
 
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# Task DEMANGLE-SIG (2026-09-29): the view of the parse (`src/ast.rs`, the
+# name origins, `demangle_with_ast`) and rdex's structure built from it
+# (`rdex/src/demangle/msvc_signature.rs`, recorded here beside the view it
+# reads, since rdex's own record holds the loader parsers to its format).
+#
+# WHAT WAS MEASURED, AND WITH WHAT
+#
+#   A lab crate (D:\wsigtmp\mutlab): this crate, copied, as a workspace
+#   member, and rdex's msvc_signature.rs, copied byte for byte, with
+#   `msvc`/`msvc_structured` as rdex's demangle/mod.rs writes them and rdex's
+#   tests/demangle_structure.rs (the gate sample, the PDB record, the
+#   witness, the unit cases) as its test. A mutant of rdex costs a rebuild of
+#   all of rdex, three to five minutes here; in the lab it is seconds, and the
+#   mutated source and the tests are the same. First run in the real tree
+#   (15 mutants) gave the same outcomes for the mutants both ran.
+#
+#   cargo mutants -p rdex-undname --in-diff <f345d170..HEAD of src/>
+#                 --test-package rdex-undname --test-package mutlab -j 6
+#   cargo mutants -p mutlab -f src/demangle/msvc_signature.rs -f src/lib.rs -j 6
+#   (cargo-mutants 27.1.0, CARGO_PROFILE_{DEV,TEST}_DEBUG=0,
+#    RUST_MIN_STACK=64 MiB; survivors re-run with --iterate after the tests
+#    written for them: tests/ast_view.rs, rdex's tests/demangle_structure.rs
+#    and msvc_signature.rs's own unit tests)
+#
+#   this crate's new code: generated 144 = caught 84 + unviable 57 + missed 3
+#     (first run with this crate's tests alone: 39 caught, 51 missed: the
+#      view's accessors are read by rdex, whose tests then caught 45 of them)
+#   rdex's msvc_signature.rs and mod.rs's MSVC functions: generated 379 =
+#     caught 279 + unviable 93 + missed 7, of which 4 are in the lab's own
+#     shims (argued below where they stand for rdex code)
+#
+#   caught: 84 of 87 viable here, 279 of 282 viable in rdex's code outside
+#   the lab's shims; surviving, argued below: 3 here, 3 in rdex (+1 shim)
+
+survivor: vendor/undname/src/demangler.rs:1738:13: delete field origin from struct NamedIdentifierNode expression in Demangler<'alloc, 'string>::demangle_special_table_symbol_node
+reason: unobservable: a special table (`??_7`, `??_8`, `??_S`, `??_R4`) is `ast::SymbolKind::Other(SpecialTable)`, which the view gives no name for, so no caller reaches this identifier's origin; the same field on the other special names (`??_R2`, `??_R0`) is caught by ast_view.rs
+
+survivor: vendor/undname/src/ast.rs:613:9: replace QualifiedName<'v, 'a>::is_empty -> bool with false
+reason: equivalent: the parser never makes a qualified name without a component (every name scope chain starts from the identifier it was handed), so `is_empty` is false for every name the view shows
+
+survivor: vendor/undname/src/ast.rs:577:44: replace match guard !x.is_negative with true in Array<'v, 'a>::dimensions
+reason: equivalent: `demangle_array_type` refuses a negative dimension (`InvalidArrayType`) before it makes the node, so no dimension the view reads is negative
+
+survivor: rdex/src/demangle/msvc_signature.rs:1279:44: replace | with ^ in qualifiers
+reason: equivalent: the parser never sets `Q_Far` or `Q_Huge` (no production writes them), so `q.intersects(Q_Far ^ Q_Huge)` and `q.intersects(Q_Far | Q_Huge)` are both false for every qualifier set the view shows
+
+survivor: rdex/src/demangle/msvc_signature.rs:1279:44: replace | with & in qualifiers
+reason: equivalent, as above: `Q_Far & Q_Huge` is empty and so is `q`'s intersection with either
+
+survivor: rdex/src/demangle/msvc_signature.rs:2023:29: replace * with + in RENDER_CAP
+reason: unobservable: the cap (2 x 65,536, mutated to 65,538) binds only on a rendering longer than its text's ceiling; every structure rdex returns renders to its text (checked on every call), at most 65,536 bytes, and a refused one's `TextMismatch` payload is the only other rendering, which no name has produced (0 over the corpus)
+
+survivor (lab shim, standing for rdex): src/lib.rs:75:5: replace demangle::msvc_limits -> undname::Limits with Default::default()
+reason: equivalent in rdex: `msvc_limits` is `Limits::DEFAULT` with `max_output` set to `MAX_DEMANGLED_LEN`, which a `const` assertion in demangle/mod.rs holds equal to `Limits::DEFAULT.max_output`; the other three lab survivors (`big_stack`'s length test, `DemangleError`'s `Display`) are the lab's own stand-ins for `on_own_stack`, which rdex's hostile_input_test holds

@@ -2163,6 +2163,35 @@ mod tests {
         assert_eq!(small, text);
     }
 
+    /// Mutation survivors (task DEMANGLE-SIG's sweep): the run-time check
+    /// refuses a text the structure does not render to, whole or in part,
+    /// and the writing renderer and its cap answer what they are asked.
+    #[test]
+    fn the_text_check_refuses_what_the_structure_does_not_render() {
+        let (answer, _) = undname::demangle_with_ast(
+            "?f@S@@QEBAHH@Z",
+            undname::Flags::empty(),
+            &super::super::msvc_limits(),
+            |_, parse| build(parse),
+        );
+        let (text, symbol) = answer.unwrap();
+        let symbol = symbol.unwrap();
+        assert!(renders_to(&symbol, &text));
+        assert!(!renders_to(&symbol, &format!("{text}x")), "a longer text");
+        assert!(!renders_to(&symbol, &text[..text.len() - 1]), "a prefix");
+        assert!(
+            !renders_to(&symbol, &text.replace("int", "INT")),
+            "a different text"
+        );
+        assert_eq!(render(&symbol), (text.clone(), false));
+
+        let mut out = Out::new(3);
+        out.push("abc");
+        assert_eq!((out.text.as_str(), out.over), ("abc", false));
+        out.push("d");
+        assert_eq!((out.text.as_str(), out.over), ("abc", true));
+    }
+
     /// The `?` names the measurements below run over: the gate's sample,
     /// or, with `RDEX_SIG_BENCH_CORPUS=<dir>`, DEMANGLE-EVAL's corpus.
     fn measured_names() -> Vec<String> {

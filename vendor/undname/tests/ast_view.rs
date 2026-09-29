@@ -235,3 +235,67 @@ fn a_walk_is_held_to_the_calls_budget() {
     assert!(answer.unwrap().1.is_ok());
     assert_eq!(usage_with_walk.work, usage.work + 10);
 }
+
+/// Mutation survivors (task DEMANGLE-SIG's sweep): the counts a consumer may
+/// size by, and the fixed names the parser supplies for special symbols.
+#[test]
+fn counts_and_intrinsic_names_are_shown() {
+    let (_, (len, empty, args_len, args_empty)) = with("?f@?$A@H@ns@@QEAAXXZ", |p| {
+        let SymbolKind::Function(f) = p.root().kind() else {
+            panic!()
+        };
+        let name = f.name().unwrap();
+        let args = name
+            .components()
+            .nth(1)
+            .unwrap()
+            .unwrap()
+            .template_arguments()
+            .unwrap();
+        (name.len(), name.is_empty(), args.len(), args.is_empty())
+    });
+    assert_eq!((len, empty, args_len, args_empty), (3, false, 1, false));
+    let (_, empty_args) = with("?f@?$A@$$V@@QEAAXXZ", |p| {
+        let SymbolKind::Function(f) = p.root().kind() else {
+            panic!()
+        };
+        let first = f.name().unwrap().components().next().unwrap().unwrap();
+        first.template_arguments().unwrap().is_empty()
+    });
+    assert!(empty_args);
+    for name in ["??_R2S@@8", "??_R0?AVS@@@8"] {
+        let (_, intrinsic) = with(name, |p| {
+            let SymbolKind::Variable(v) = p.root().kind() else {
+                panic!()
+            };
+            let last = v.name().unwrap().components().last().unwrap().unwrap();
+            matches!(
+                last.kind(),
+                IdentifierKind::Named {
+                    origin: NameOrigin::Intrinsic,
+                    ..
+                }
+            )
+        });
+        assert!(intrinsic, "`{name}`");
+    }
+}
+
+/// Mutation survivor (task DEMANGLE-SIG's sweep): function class `Y` is a
+/// global function, a member's letter is not.
+#[test]
+fn a_free_function_is_global_and_a_member_is_not() {
+    for (name, global) in [
+        ("?f@@YAXXZ", true),
+        ("?f@S@@QEAAXXZ", false),
+        ("?f@S@@SAXXZ", false),
+    ] {
+        let (_, is_global) = with(name, |p| {
+            let SymbolKind::Function(f) = p.root().kind() else {
+                panic!()
+            };
+            f.signature().is_global()
+        });
+        assert_eq!(is_global, global, "`{name}`");
+    }
+}

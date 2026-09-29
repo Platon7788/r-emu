@@ -758,3 +758,197 @@ fn a_structure_round_trips_through_serde() {
         assert_eq!(back, answer, "`{name}`");
     }
 }
+
+/// Mutation survivors (task DEMANGLE-SIG's sweep): the node count of two
+/// small structures, and a member with no class before its name.
+#[test]
+fn small_structures_have_the_node_counts_they_are_made_of() {
+    let count = |name: &str| {
+        msvc_structured(name)
+            .unwrap()
+            .structure
+            .unwrap()
+            .node_count()
+    };
+    // symbol, name, one component, `int`
+    assert_eq!(count("?x@@3HA"), 4);
+    // symbol, name, two components, the function type, `int` twice
+    assert_eq!(count("?f@S@@QEBAHH@Z"), 7);
+    // a pointer to a class: symbol, name, component, pointer, class, its
+    // name and component
+    assert_eq!(count("?p@@3PEAVC@@EA"), 7);
+    assert_eq!(function("?f@@QEAAXXZ").this_class(), None);
+}
+
+/// Mutation survivors of the fork's view (task DEMANGLE-SIG's sweep): the
+/// flags and fields only a consumer reads.
+#[test]
+fn every_flag_of_the_view_reaches_the_structure() {
+    let far = function("?f@@ZAXXZ");
+    assert!(far.class.far && !far.class.extern_c);
+    assert!(!function("?f@@YAXXZ").class.far);
+    let extern_c = function("?f@@$$J0YAXXZ");
+    assert!(extern_c.class.extern_c);
+    let rvalue = function("?r@S@@QEHAAXXZ");
+    assert_eq!(
+        rvalue.signature.ref_qualifier,
+        Some(rdex::demangle::msvc_signature::RefQualifier::Rvalue)
+    );
+    let lvalue = function("?r@S@@QEGAAXXZ");
+    assert_eq!(
+        lvalue.signature.ref_qualifier,
+        Some(rdex::demangle::msvc_signature::RefQualifier::Lvalue)
+    );
+    assert_eq!(function("?r@S@@QEAAXXZ").signature.ref_qualifier, None);
+    assert_eq!(
+        refusal("?foo@@YAXPEAPE__ptrauth20OK@AH@Z"),
+        StructureRefusal::Unmodelled {
+            construct: Construct::PointerAuthentication
+        }
+    );
+}
+
+/// Mutation survivors (task DEMANGLE-SIG's sweep): template arguments'
+/// nodes are counted, and an unnamed operator code and a literal operator
+/// are told apart from a special name.
+#[test]
+fn template_arguments_count_and_operators_are_named() {
+    let count = |name: &str| {
+        msvc_structured(name)
+            .unwrap()
+            .structure
+            .unwrap()
+            .node_count()
+    };
+    // symbol; name and `t`; the function, `void`; the class, its name, `std`,
+    // `vector` and its arguments: `int`, and the class `allocator<int>`
+    // (the class, its name, `std`, `allocator`, `int`)
+    assert_eq!(count("?t@@YAXV?$vector@HV?$allocator@H@std@@@std@@@Z"), 15);
+    // `A<&int x>`: the argument, and the variable (symbol, name, `x`, `int`)
+    assert_eq!(count("?f@?$A@$1?x@@3HA@@QEAAXXZ"), 11);
+    assert_eq!(count("?f@?$A@$0CA@@@QEAAXXZ"), 7);
+    assert_eq!(
+        refusal("??_WS@@QEAAXXZ"),
+        StructureRefusal::Unmodelled {
+            construct: Construct::UnnamedOperator
+        }
+    );
+    let literal = function("??__K_deg@@YAHO@Z");
+    assert!(matches!(
+        literal.name.components.last(),
+        Some(NameComponent::LiteralOperator { suffix, .. }) if suffix == "_deg"
+    ));
+}
+
+/// Mutation survivors (task DEMANGLE-SIG's sweep): every operator code the
+/// grammar names maps to its own `Operator`, whose spelling is the text's.
+#[test]
+fn every_operator_code_is_its_own_operator() {
+    use Operator as O;
+    let codes = [
+        ("?2", O::New),
+        ("?3", O::Delete),
+        ("?4", O::Assign),
+        ("?5", O::RightShift),
+        ("?6", O::LeftShift),
+        ("?7", O::LogicalNot),
+        ("?8", O::Equals),
+        ("?9", O::NotEquals),
+        ("?A", O::ArraySubscript),
+        ("?C", O::Arrow),
+        ("?D", O::Dereference),
+        ("?E", O::Increment),
+        ("?F", O::Decrement),
+        ("?G", O::Minus),
+        ("?H", O::Plus),
+        ("?I", O::BitwiseAnd),
+        ("?J", O::ArrowStar),
+        ("?K", O::Divide),
+        ("?L", O::Modulus),
+        ("?M", O::LessThan),
+        ("?N", O::LessThanEqual),
+        ("?O", O::GreaterThan),
+        ("?P", O::GreaterThanEqual),
+        ("?Q", O::Comma),
+        ("?R", O::Call),
+        ("?S", O::BitwiseNot),
+        ("?T", O::BitwiseXor),
+        ("?U", O::BitwiseOr),
+        ("?V", O::LogicalAnd),
+        ("?W", O::LogicalOr),
+        ("?X", O::TimesEqual),
+        ("?Y", O::PlusEqual),
+        ("?Z", O::MinusEqual),
+        ("?_0", O::DivideEqual),
+        ("?_1", O::ModulusEqual),
+        ("?_2", O::RightShiftEqual),
+        ("?_3", O::LeftShiftEqual),
+        ("?_4", O::BitwiseAndEqual),
+        ("?_5", O::BitwiseOrEqual),
+        ("?_6", O::BitwiseXorEqual),
+        ("?_D", O::VbaseDestructor),
+        ("?_E", O::VectorDeletingDestructor),
+        ("?_F", O::DefaultConstructorClosure),
+        ("?_G", O::ScalarDeletingDestructor),
+        ("?_H", O::VectorConstructorIterator),
+        ("?_I", O::VectorDestructorIterator),
+        ("?_J", O::VectorVbaseConstructorIterator),
+        ("?_K", O::VirtualDisplacementMap),
+        ("?_L", O::EhVectorConstructorIterator),
+        ("?_M", O::EhVectorDestructorIterator),
+        ("?_N", O::EhVectorVbaseConstructorIterator),
+        ("?_O", O::CopyConstructorClosure),
+        ("?_T", O::LocalVftableConstructorClosure),
+        ("?_U", O::ArrayNew),
+        ("?_V", O::ArrayDelete),
+        ("?__A", O::ManagedVectorConstructorIterator),
+        ("?__B", O::ManagedVectorDestructorIterator),
+        ("?__C", O::EhVectorCopyConstructorIterator),
+        ("?__D", O::EhVectorVbaseCopyConstructorIterator),
+        ("?__G", O::VectorCopyConstructorIterator),
+        ("?__H", O::VectorVbaseCopyConstructorIterator),
+        ("?__I", O::ManagedVectorCopyConstructorIterator),
+        ("?__L", O::CoAwait),
+        ("?__M", O::Spaceship),
+    ];
+    for (code, operator) in codes {
+        let name = format!("?{code}S@@QEAAXXZ");
+        let f = function(&name);
+        assert_eq!(
+            f.name.components.last(),
+            Some(&NameComponent::Operator {
+                operator,
+                template_arguments: None
+            }),
+            "`{name}`"
+        );
+        assert!(
+            msvc(&name).unwrap().contains(operator.spelling()),
+            "`{name}`"
+        );
+    }
+    // `char8_t`, and a data member pointer's two offsets.
+    assert!(matches!(
+        function("?f@@YAX_Q@Z").signature.parameters[0],
+        MsvcType::Builtin {
+            kind: Builtin::Char8,
+            ..
+        }
+    ));
+    let pair = function("?f@?$A@$F01@@QEAAXXZ");
+    let Some(NameComponent::Identifier {
+        template_arguments: Some(args),
+        ..
+    }) = pair.name.components.first()
+    else {
+        panic!("{pair:?}")
+    };
+    assert_eq!(
+        args[0],
+        TemplateArgument::Symbol {
+            kind: SymbolArgumentKind::DataMember,
+            symbol: None,
+            offsets: vec![1, 2]
+        }
+    );
+}
