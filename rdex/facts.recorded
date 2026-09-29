@@ -240,7 +240,7 @@ baseline: 9766d309e91d2512eebb4b32dbd6fbd6fd6444dc
 ~ demangle::Demangled
 
 version 12 breaking: 2026-09-28 (task FUZZ-F1) PeImage::image answers &SparseImage, the image's address space with only its present bytes stored, not a flat &[u8] of SizeOfImage bytes (a number the file declares: a file of 1.5 KB declaring 1 GiB cost 1 GiB to load, 2 GiB to read back out of memory, 3 GiB to recover types from memory); PeImage is no longer a RelocationSource, and relocation_blocks_typed walks one. SparseImage::to_flat is the old buffer at its old cost. VectRE's vect-image/src/pe.rs reads pe.image() (len, a slice in bytes_at) and walks a PeImage's relocations through RelocationSource (grep of VectRE 9e00c95, 2026-09-28): docs/VECTRE-HANDOFF.md section 0 says what each becomes.
-baseline: 50aed91d0376cb0ec7da45c47ff3b6862ce9262d
+baseline: 412222b87aa5258cafdd1e951d1780596f984840
 ~ pe_image::PeImage
 + sparse_image::SparseImage
 + pe_relocations::relocation_blocks_typed
