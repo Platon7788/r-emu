@@ -133,3 +133,16 @@ Reported per mode: containment, exact-match rate, mean set size, and the share a
 6. **Proof steps.** Each `ProofStep` has a stable `rule_id()` (a `&'static str`, never renamed) and a human-readable sentence (`Display`).
 7. **Sharing.** `VirtualCallIndex: Send + Sync`, so it can be shared cheaply through an `Arc`. A compile test pins this, like `vm_memory_send_test`.
 8. **Prerequisite.** Fix the vtable-end overrun first: mfc140u slot precision is 99.7% today. The P0 class-eval gate replay pins the fix.
+
+## Shipped (task P4, branch `wp4`, 2026-09-29)
+
+The shape above, with the agreed additions, is in `rdex::virtual_calls` and `rdex::evidence` (facts version 15). Where the code differs from the sketch, and why:
+- `resolve_all_with` takes `&ReadOptions`, the R8 options type every other cancellable door takes, rather than a bare probe.
+- `Completeness::Open` carries `reasons: Vec<OpenReason>`: several reasons can hold at once (a missing module and a module without RTTI), and one field would have had to drop all but one.
+- The slot's kind is `VirtualSlotKind`, because `rtti::SlotKind` already names what a vtable word is. It adds two states the sketch did not name: `Undecoded` (the index was built without the module's code, so a thunk is not told from a function) and `Foreign` (a dump slot that points outside the module).
+- `VirtualTarget` adds `slot_value`, `module` (which `TypeInfo` of a `build_many`), `index`, and `abstract_vtable`. The last is true when the vtable holds `_purecall`: its class is abstract, and a call reaches it only during construction or destruction. `VirtualCallAnswer::targets()` leaves such candidates out.
+- `VirtualCallAnswer` adds `xfg: XfgNarrowing`. There is no XFG reader yet (P1), so a hash passed in is reported as `Unavailable`, never silently ignored.
+- `ClassKey::MangledClass` holds a mangled member symbol (its class is `this_class()`), not rendered text, because rendered text cannot be read back into the structure.
+- The class key's bytes live on `PersistableClassKey`, which has no `Id` variant. The key also carries the anonymous namespaces' keys, which DEMANGLE-SIG's signature key leaves out.
+- The evidence types are declared at `rdex::evidence`, from the file `rdex/src/rtti/evidence.rs`. The declaration is at the crate root because `rtti/mod.rs` belongs to task P2 while both tasks run.
+- Not built: rdex's own call-site dataflow (the fallback static types), XFG and CFG narrowing, and the observed tier's producers (dump census, emulation). The types for them exist, and each is reported as absent rather than as a silent zero.

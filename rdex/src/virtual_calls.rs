@@ -929,7 +929,14 @@ struct ModuleIndex {
 pub struct VirtualCallIndex {
     modules: Vec<ModuleIndex>,
     missing: Vec<String>,
-    by_key: HashMap<LookupKey, Vec<(u32, ClassId)>>,
+    /// Each distinct class key, as a position in `roots`.
+    by_key: HashMap<LookupKey, usize>,
+    /// Each class's RTTI name as the image spells it, as a position in
+    /// `roots`: the same text is the same structure and so the same key, so a
+    /// receiver spelled as some module spells it is found without demangling.
+    by_text: HashMap<String, usize>,
+    /// The classes of each key, `(module, class)`.
+    roots: Vec<Vec<(u32, ClassId)>>,
 }
 
 /// The code of a module, for telling a slot's thunks and import stubs from
@@ -1036,15 +1043,28 @@ impl<'a> VirtualCallIndexBuilder<'a> {
     /// Build.
     #[must_use]
     pub fn build(self) -> VirtualCallIndex {
-        let mut by_key: HashMap<LookupKey, Vec<(u32, ClassId)>> = HashMap::new();
+        let mut by_key: HashMap<LookupKey, usize> = HashMap::new();
+        let mut by_text: HashMap<String, usize> = HashMap::new();
+        let mut roots: Vec<Vec<(u32, ClassId)>> = Vec::new();
         let mut modules = Vec::with_capacity(self.modules.len());
         for (m, (types, code)) in self.modules.iter().enumerate() {
             let m = u32::try_from(m).unwrap_or(u32::MAX);
             for class in &types.classes {
-                by_key
-                    .entry(lookup_key_of_rtti(&class.raw_name))
-                    .or_default()
-                    .push((m, class.id));
+                let at = match by_text.get(&class.raw_name) {
+                    Some(&at) => at,
+                    None => {
+                        let next = roots.len();
+                        let at = *by_key
+                            .entry(lookup_key_of_rtti(&class.raw_name))
+                            .or_insert(next);
+                        if at == next {
+                            roots.push(Vec::new());
+                        }
+                        by_text.insert(class.raw_name.clone(), at);
+                        at
+                    }
+                };
+                roots[at].push((m, class.id));
             }
             modules.push(index_module(types, code.as_ref()));
         }
@@ -1052,6 +1072,8 @@ impl<'a> VirtualCallIndexBuilder<'a> {
             modules,
             missing: self.missing,
             by_key,
+            by_text,
+            roots,
         }
     }
 }
@@ -1516,7 +1538,12 @@ impl VirtualCallIndex {
                     })
                 };
             }
-            ClassKey::RttiName(text) => lookup_key_of_rtti(text),
+            ClassKey::RttiName(text) => {
+                if let Some(&at) = self.by_text.get(text) {
+                    return Ok(self.roots[at].clone());
+                }
+                lookup_key_of_rtti(text)
+            }
             ClassKey::MangledClass(symbol) => match class_name_of_member(symbol) {
                 Ok(name) => LookupKey::Bytes(class_key_bytes(&name)),
                 Err(refusal) => {
@@ -1527,7 +1554,7 @@ impl VirtualCallIndex {
             },
         };
         match self.by_key.get(&lookup) {
-            Some(found) => Ok(found.clone()),
+            Some(&at) => Ok(self.roots[at].clone()),
             None => Err(OpenReason::ReceiverNotFound {
                 key: match key {
                     ClassKey::RttiName(t) | ClassKey::MangledClass(t) => t.clone(),

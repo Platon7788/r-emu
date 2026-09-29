@@ -18,19 +18,19 @@ iced-x86 = "1.21"
 # fifteen crates for a binary it never builds (task DEPS, 2026-09-23).
 clap = { version = "4.6", features = ["derive"], optional = true }
 colored = "3.1"
-# PDB symbolication, and both halves of this line are deliberate — see P5.6.
+# PDB symbolication, and both halves of this line are deliberate â see P5.6.
 #
 # **`rev` is pinned.** A bare `git =` resolves to whatever the branch tip is on
 # the day someone runs `cargo update`, and this crate parses **PDB files**, which
 # are attacker-influenced input. `Cargo.lock` pinned the commit and a lock file
-# is the right place for that in a workspace with binaries — but it does not stop
+# is the right place for that in a workspace with binaries â but it does not stop
 # `cargo update` from moving it, and a silent move in a parser of hostile input is
 # not a risk worth carrying for one line of manifest. The commit is the one the
 # lock already held.
 #
 # **`optional`.** It is used in exactly one file, `pe_symbolizer.rs`, in seven
 # places: two functions, one struct and one `use`. Everything else that file does
-# — export tables, import tables, module analysis — needs no PDB at all, and every
+# â export tables, import tables, module analysis â needs no PDB at all, and every
 # consumer reaches it through the `Symbolizer` trait. So the dependency is a
 # capability rather than a foundation, and `--no-default-features` gives a `rdex`
 # with no git dependency in its graph.
@@ -43,7 +43,7 @@ colored = "3.1"
 pdb = { git = "https://github.com/trumank/pdb", rev = "7053e702967a70f87c7a1d6598ad9a1edf6f62d1", version = "0.8.0", optional = true }
 # The PE *loader* (`pe_image.rs`) parses hostile files off disk, which is a
 # different job from `remu64-coverage/src/pe.rs`'s deliberately lenient sweep of
-# a trusted corpus — see that module's "Why `object` and not the reader this
+# a trusted corpus â see that module's "Why `object` and not the reader this
 # workspace already has" section. Measured cost: one crate. `--no-default-features`
 # with these three features resolves to `object -> memchr 2.8.3`, and `memchr
 # 2.8.3` is already in the workspace lock.
@@ -54,7 +54,7 @@ object = { version = "0.40", default-features = false, features = [
 ] }
 # Wave 6 (2026-09-19, audit decision D1): the three canonical demanglers,
 # wrapped by `rdex::demangle` and held to the host by
-# `tests/demangle_host_oracle.rs` — `UnDecorateSymbolName` for MSVC names,
+# `tests/demangle_host_oracle.rs` â `UnDecorateSymbolName` for MSVC names,
 # dbghelp's own Rust support for Rust names, the fixture's source for Itanium
 # names. Every version here is the latest stable on crates.io the day it was
 # added (the owner's dependency rule; checked with `cargo search`, not guessed).
@@ -142,13 +142,13 @@ proptest = { version = "1.11", default-features = false, features = ["std"] }
 arbitrary = "1.4.2"
 # Wave 6 (D2): `tests/cxx_fixture/` compiles checked-in C/C++ sources at test
 # time with the host's own `cl.exe` (x64 and x86) and clang, and `cc` is how a
-# Rust program finds an installed MSVC without anyone having run `vcvars` —
+# Rust program finds an installed MSVC without anyone having run `vcvars` â
 # `cc::windows_registry::find_tool` reads the registry and the VS installer's
 # own records and hands back the compiler with `INCLUDE`/`LIB`/`PATH` set. Used
 # only for that discovery; the compile itself is our own `Command`.
 cc = "1.4.7"
 # Wave 6 (D4): `benches/readers.rs`. Same crate and the same feature choice as
-# `remu64`'s benches — `plotters` and criterion's own `rayon` dropped, because
+# `remu64`'s benches â `plotters` and criterion's own `rayon` dropped, because
 # both are build cost on every `cargo clippy --workspace --all-targets`.
 criterion = { version = "0.8.2", default-features = false, features = [
     "cargo_bench_support",
@@ -212,10 +212,19 @@ path = "benches/cow_snapshot.rs"
 harness = false
 
 # Task FUZZ-F1 (2026-09-28): what a `PeImage` costs in commit charge,
-# working set, heap and time — the hostile 1 GiB `SizeOfImage` inputs and
+# working set, heap and time â the hostile 1 GiB `SizeOfImage` inputs and
 # real images, each scenario in a child process of its own.
 # `benches/image_memory.recorded` carries the dated figures.
 [[bench]]
 name = "image_memory"
 path = "benches/image_memory.rs"
+harness = false
+
+# Task P4 (2026-09-29): the virtual-call index — build and resolve_all on
+# Engine-sized type information, build's cost per input element across images,
+# and the reframing's runner-up (a derived walk per query). Its own harness;
+# `benches/virtual_calls.recorded` carries the dated figures.
+[[bench]]
+name = "virtual_calls"
+path = "benches/virtual_calls.rs"
 harness = false
