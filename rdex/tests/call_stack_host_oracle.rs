@@ -695,6 +695,73 @@ mod oracle {
         );
     }
 
+    /// `DumpWithDiskImages::stretch_at` over every module of the normal dump
+    /// (task R26.3, your R26.3). A `MiniDumpNormal` dump captures almost no
+    /// module page, the header page included, so a stretch walk over a
+    /// module used to stop at its first byte on `Unknown`. The oracle is
+    /// per-byte truth: from each module's base to its end, `stretch_at`
+    /// answers `Held` or `Absent` and never `Unknown`; each stretch ends
+    /// above where it began and the next begins there, so they tile the
+    /// module exactly; every byte of a `Held` stretch reads through the view
+    /// and no byte of an `Absent` one does. The writable sections and the
+    /// IAT are the holes (`the_disk_view_serves_code_and_never_a_writable_global`),
+    /// so every module with a writable section has an `Absent` stretch; the
+    /// test asserts that some module does, so the walk crosses real holes.
+    #[test]
+    fn every_byte_of_every_module_agrees_with_the_disk_views_stretches() {
+        use remu64::memory::Stretch;
+        let captured = fixture();
+        let loader = load(&captured.normal);
+        let view = loader.memory_with_disk_images();
+        let (mut held_bytes, mut absent_bytes, mut stretches) = (0u64, 0u64, 0usize);
+        for module in loader.get_modules() {
+            use minidump::Module as _;
+            let (base, end) = (module.base_address(), module.base_address() + module.size());
+            let mut at = base;
+            while at < end {
+                let (stop, held) = match view.stretch_at(at) {
+                    Stretch::Held { end } => (end, true),
+                    Stretch::Absent { end } => (end, false),
+                    other => panic!(
+                        "{}: {other:?} at {at:#x}; the view knows what it holds",
+                        module.code_file()
+                    ),
+                };
+                assert!(
+                    stop > at,
+                    "{}: an empty stretch at {at:#x}",
+                    module.code_file()
+                );
+                let mut byte = [0u8; 1];
+                for address in at..stop.min(end) {
+                    assert_eq!(
+                        view.read(address, &mut byte).is_ok(),
+                        held,
+                        "{}: byte {address:#x} of the {} stretch {at:#x}..{stop:#x}",
+                        module.code_file(),
+                        if held { "held" } else { "absent" }
+                    );
+                }
+                let bytes = stop.min(end) - at;
+                if held {
+                    held_bytes += bytes;
+                } else {
+                    absent_bytes += bytes;
+                }
+                stretches += 1;
+                at = stop;
+            }
+        }
+        eprintln!(
+            "{} modules: {held_bytes:#x} held and {absent_bytes:#x} absent bytes in {stretches} stretches, every byte read",
+            loader.get_modules().len()
+        );
+        assert!(
+            held_bytes > 0x10_0000 && absent_bytes > 0,
+            "the walk crossed {held_bytes:#x} held and {absent_bytes:#x} absent bytes in {stretches} stretches"
+        );
+    }
+
     // =======================================================================
     // Item 21: call stacks.
     // =======================================================================

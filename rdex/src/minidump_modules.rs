@@ -42,7 +42,7 @@ use std::sync::{Arc, OnceLock};
 
 use anyhow::{Result, anyhow, bail};
 use minidump::{CodeView, MinidumpMemoryInfoList, MinidumpModule, MinidumpThreadList, Module};
-use remu64::memory::{MemoryRegionMut, MemoryRegionRef, MemoryTrait};
+use remu64::memory::{MemoryRegionMut, MemoryRegionRef, MemoryTrait, Stretch};
 use remu64::{AccessKind, EmulatorError, Permission};
 
 use crate::call_stack::{CallStackOptions, Frame, UnwindTables, call_stack_with};
@@ -606,6 +606,12 @@ impl DiskImage {
 /// address is unmapped too. Read-only: `map`, `unmap` and `protect` are
 /// refused, `find_region_mut` answers `None`.
 ///
+/// [`stretch_at`](MemoryTrait::stretch_at) says the same without reading:
+/// `Held` where the dump or a disk image answers a read, `Absent` up to the
+/// next captured range or served range where neither does (task R26.3), so
+/// a walk over a module of a `MiniDumpNormal` dump steps over its holes
+/// instead of stopping at the first one.
+///
 /// `Sync`, so a call-stack walk of every thread can share one.
 pub struct DumpWithDiskImages<'l> {
     loader: &'l MinidumpLoader<'l>,
@@ -721,18 +727,123 @@ impl<'l> DumpWithDiskImages<'l> {
     }
 }
 
+/// A module's disk image as the stretch rule reads it: where the image
+/// starts, how many bytes it has, and the ranges of it the view serves.
+struct ServedView<'a> {
+    /// The image's base, where its RVA 0 is.
+    base: u64,
+    /// `SizeOfImage`, the image's length in bytes.
+    len: u64,
+    /// [`DiskImage::served`].
+    served: &'a [(u64, u64, Permission)],
+}
+
+/// What [`DumpWithDiskImages::stretch_at`] answers at an `addr` the dump
+/// did not capture, `next_captured` being where the dump's next captured
+/// range starts (task R26.3). The rule is the read's
+/// ([`DumpWithDiskImages::fallback`]) turned into ranges: `addr` is served
+/// only by the module slot whose base is the highest at or below it, when
+/// `addr` is below that slot's end, the slot has a disk image, `addr` lies
+/// inside the image, and the served range starting highest at or below
+/// `addr` still holds it. That is `Held` up to the first place any of those
+/// can change, and `Absent` up to the same place otherwise. The places are
+/// the next captured range, the next slot's base, the slot's end, the
+/// image's start or end, and the next served range's start or the served
+/// range's end. Three binary searches: over the slots, over the served
+/// ranges, and the dump's own over its captured ranges.
+fn uncaptured_stretch<'a, T>(
+    addr: u64,
+    next_captured: u64,
+    slots: &'a [T],
+    span: impl Fn(&T) -> (u64, Option<u64>),
+    image: impl FnOnce(&'a T) -> Option<ServedView<'a>>,
+) -> Stretch {
+    let index = slots.partition_point(|slot| span(slot).0 <= addr);
+    let mut end = next_captured;
+    if let Some(next) = slots.get(index) {
+        end = end.min(span(next).0);
+    }
+    let Some(slot) = index.checked_sub(1).map(|i| &slots[i]) else {
+        return Stretch::Absent { end };
+    };
+    // A slot whose end overflows serves nothing (`slot_of`).
+    let Some(slot_end) = span(slot).1.filter(|&slot_end| addr < slot_end) else {
+        return Stretch::Absent { end };
+    };
+    end = end.min(slot_end);
+    let Some(view) = image(slot) else {
+        return Stretch::Absent { end };
+    };
+    if addr < view.base {
+        return Stretch::Absent {
+            end: end.min(view.base),
+        };
+    }
+    // An image end past the top of the address space holds every address
+    // above its base.
+    if let Some(image_end) = view.base.checked_add(view.len) {
+        if addr >= image_end {
+            return Stretch::Absent { end };
+        }
+        end = end.min(image_end);
+    }
+    let at = view.served.partition_point(|&(start, _, _)| start <= addr);
+    if let Some(&(next_start, _, _)) = view.served.get(at) {
+        end = end.min(next_start);
+    }
+    match at.checked_sub(1).map(|i| view.served[i]) {
+        Some((_, range_end, _)) if addr < range_end => Stretch::Held {
+            end: end.min(range_end),
+        },
+        _ => Stretch::Absent { end },
+    }
+}
+
 impl MemoryTrait for DumpWithDiskImages<'_> {
     fn find_region(&self, addr: u64) -> Option<MemoryRegionRef<'_>> {
         self.dump.find_region(addr).or_else(|| self.fallback(addr))
     }
 
-    /// The dump's captured ranges are held; what the dump does not hold may
-    /// be served from a disk image, which this does not describe (task
-    /// FUZZ-F1 round 1): unknown there, so a reader reads it.
-    fn stretch_at(&self, addr: u64) -> remu64::memory::Stretch {
+    /// What the view holds, from its three sorted lists (task R26.3): the
+    /// dump's captured ranges are `Held` to their ends. An address the dump
+    /// did not capture is `Held` where a disk image serves it — inside a
+    /// listed module, in its headers or a section the process cannot have
+    /// written, outside its IAT — and `Absent` everywhere else: outside every
+    /// module, in a module with no disk image this machine can supply, and
+    /// in a writable section or the IAT. Either answer runs to the next
+    /// place that can change it, the next captured range or the next served
+    /// range or module boundary, whichever comes first
+    /// (`uncaptured_stretch`). A module's disk image is loaded to answer,
+    /// as the read of that address would load it.
+    ///
+    /// **`Absent` against `Unknown`:** an answer is `Absent` when the lists
+    /// settle it, and `Unknown` only where the dump's own view answers
+    /// neither `Held` nor `Absent` (it answers one of the two for every
+    /// address today). Loading a module's image settles whether it serves,
+    /// so no address inside a module is left unknown. Each call is three
+    /// binary searches, over the captured ranges, the modules and one image's
+    /// served ranges, plus that image's first load; walking a module takes
+    /// one call per stretch.
+    fn stretch_at(&self, addr: u64) -> Stretch {
         match self.dump.stretch_at(addr) {
-            held @ remu64::memory::Stretch::Held { .. } => held,
-            _ => remu64::memory::Stretch::Unknown,
+            held @ Stretch::Held { .. } => held,
+            Stretch::Absent { end: next_captured } => uncaptured_stretch(
+                addr,
+                next_captured,
+                &self.modules,
+                |slot| {
+                    let base = slot.info.base_address;
+                    (base, base.checked_add(slot.info.size))
+                },
+                |slot| {
+                    self.image_of(slot).map(|disk| ServedView {
+                        base: disk.image.base(),
+                        len: disk.image.image().len() as u64,
+                        served: &disk.served,
+                    })
+                },
+            ),
+            _ => Stretch::Unknown,
         }
     }
 
@@ -2390,5 +2501,211 @@ mod tests {
                 },
             }]
         );
+    }
+
+    /// A module slot of a [`Layout`]: `(base, size, image)`.
+    type SlotSpec = (u64, u64, Option<(u64, u64, Vec<(u64, u64)>)>);
+
+    /// A synthetic dump layout for [`uncaptured_stretch`]: captured ranges,
+    /// module slots and their disk images, all plain integer ranges above
+    /// `top` (task R26.3).
+    #[derive(Debug, Clone)]
+    struct Layout {
+        captured: Vec<(u64, u64)>,
+        /// `(base, size, image)`, sorted by base; the image is
+        /// `(base offset, len, served ranges as offsets)`.
+        slots: Vec<SlotSpec>,
+        /// The served ranges as absolute addresses, one list per slot.
+        served: Vec<Vec<(u64, u64, Permission)>>,
+    }
+
+    impl Layout {
+        fn span(slot: &SlotSpec) -> (u64, Option<u64>) {
+            (slot.0, slot.0.checked_add(slot.1))
+        }
+
+        /// The dump's own answer, then the rule, as `stretch_at` combines them.
+        fn stretch_at(&self, addr: u64) -> Stretch {
+            if let Some(&(_, end)) = self
+                .captured
+                .iter()
+                .find(|&&(start, end)| start <= addr && addr < end)
+            {
+                return Stretch::Held { end };
+            }
+            let next_captured = self
+                .captured
+                .iter()
+                .map(|&(start, _)| start)
+                .find(|&start| start > addr)
+                .unwrap_or(u64::MAX);
+            uncaptured_stretch(addr, next_captured, &self.slots, Self::span, |slot| {
+                let index = self
+                    .slots
+                    .iter()
+                    .position(|candidate| std::ptr::eq(candidate, slot))
+                    .expect("a slot of this layout");
+                slot.2.as_ref().map(|&(offset, len, _)| ServedView {
+                    base: slot.0.saturating_add(offset),
+                    len,
+                    served: &self.served[index],
+                })
+            })
+        }
+
+        /// The per-byte truth, written as the read path decides it
+        /// (`find_region`: the dump, then `fallback`), one linear scan per
+        /// question and no search.
+        fn held(&self, addr: u64) -> bool {
+            if self
+                .captured
+                .iter()
+                .any(|&(start, end)| start <= addr && addr < end)
+            {
+                return true;
+            }
+            let Some(index) = self.slots.iter().rposition(|slot| slot.0 <= addr) else {
+                return false;
+            };
+            let slot = &self.slots[index];
+            let Some(end) = slot.0.checked_add(slot.1) else {
+                return false;
+            };
+            if addr >= end {
+                return false;
+            }
+            let Some((offset, len, _)) = slot.2 else {
+                return false;
+            };
+            let base = slot.0.saturating_add(offset);
+            if addr < base || addr - base >= len {
+                return false;
+            }
+            let served = &self.served[index];
+            served
+                .iter()
+                .rposition(|&(start, _, _)| start <= addr)
+                .is_some_and(|at| addr < served[at].1)
+        }
+
+        /// Every address where the answer may change: the most stretches a
+        /// walk may take, plus one.
+        fn boundaries(&self) -> usize {
+            self.captured.len() * 2
+                + self.slots.len() * 2
+                + self.served.iter().map(|s| s.len() * 2 + 2).sum::<usize>()
+        }
+    }
+
+    /// `(start, len)` offsets in a window of 1 KiB, made `[start, end)`,
+    /// sorted by start.
+    fn ranges(count: usize) -> impl proptest::strategy::Strategy<Value = Vec<(u64, u64)>> {
+        use proptest::strategy::Strategy as _;
+        proptest::collection::vec((0u64..1024, 1u64..160), 0..count).prop_map(|mut ranges| {
+            ranges.sort_unstable();
+            ranges
+                .into_iter()
+                .map(|(start, len)| (start, start + len))
+                .collect()
+        })
+    }
+
+    fn layout() -> impl proptest::strategy::Strategy<Value = (u64, Layout)> {
+        use proptest::strategy::{Just, Strategy as _};
+        let image = proptest::option::of((0u64..64, 1u64..400, ranges(5)));
+        let slot = (0u64..1024, 1u64..600, image);
+        (
+            proptest::prop_oneof![Just(0u64), Just(u64::MAX - 2049)],
+            ranges(6),
+            proptest::collection::vec(slot, 0..5),
+        )
+            .prop_map(|(top, captured, mut slots)| {
+                // Captured ranges are disjoint (the dump view keeps them so).
+                let mut disjoint: Vec<(u64, u64)> = Vec::new();
+                for (start, end) in captured {
+                    if disjoint.last().is_none_or(|&(_, last)| last <= start) {
+                        disjoint.push((top + start, top + end));
+                    }
+                }
+                slots.sort_by_key(|slot| slot.0);
+                let slots: Vec<_> = slots
+                    .into_iter()
+                    .map(|(base, size, image)| (top + base, size, image))
+                    .collect();
+                let served = slots
+                    .iter()
+                    .map(|slot| match &slot.2 {
+                        Some((offset, _, ranges)) => ranges
+                            .iter()
+                            .map(|&(start, end)| {
+                                let base = slot.0.saturating_add(*offset);
+                                (
+                                    base.saturating_add(start),
+                                    base.saturating_add(end),
+                                    Permission::READ,
+                                )
+                            })
+                            .collect(),
+                        None => Vec::new(),
+                    })
+                    .collect();
+                (
+                    top,
+                    Layout {
+                        captured: disjoint,
+                        slots,
+                        served,
+                    },
+                )
+            })
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig { cases: 512, ..Default::default() })]
+
+        /// The oracle is per-byte truth (task R26.3): walking the window from
+        /// its first address by `stretch_at`, every stretch is `Held` or
+        /// `Absent`, never `Unknown`; every byte of a `Held` stretch is one a
+        /// read is answered at and every byte of an `Absent` one is not; the
+        /// stretches tile the window exactly (each ends above where it
+        /// began, the next begins at its end); and there are no more of them
+        /// than places the answer can change.
+        #[test]
+        fn stretches_tile_a_layout_and_agree_with_every_byte((top, layout) in layout()) {
+            let (low, high) = (top, top + 2048);
+            let mut at = low;
+            let mut stretches = 0usize;
+            while at < high {
+                let (end, held) = match layout.stretch_at(at) {
+                    Stretch::Held { end } => (end, true),
+                    Stretch::Absent { end } => (end, false),
+                    other => {
+                        return Err(proptest::test_runner::TestCaseError::fail(format!(
+                            "{other:?} at {at:#x} over {layout:x?}"
+                        )));
+                    }
+                };
+                proptest::prop_assert!(end > at, "an empty stretch at {:#x}", at);
+                for byte in at..end.min(high) {
+                    proptest::prop_assert_eq!(
+                        layout.held(byte),
+                        held,
+                        "byte {:#x} of the stretch from {:#x} to {:#x} over {:x?}",
+                        byte,
+                        at,
+                        end,
+                        layout
+                    );
+                }
+                stretches += 1;
+                at = end;
+            }
+            proptest::prop_assert!(
+                stretches <= layout.boundaries() + 1,
+                "{} stretches for {} boundaries",
+                stretches,
+                layout.boundaries()
+            );
+        }
     }
 }

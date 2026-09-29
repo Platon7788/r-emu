@@ -283,14 +283,9 @@ fn expected_protection(spec: &Spec, base: u64, size: u64) -> (u32, ProtectionSou
 /// What `memory.stretch_at` answers over `regions` (`(base, size)`,
 /// ascending, disjoint): each region held to its end from its first byte and
 /// its last; outside every region absent up to the next one's start (or the
-/// top of the address space) when `absent_outside`, and unknown otherwise.
+/// top of the address space).
 /// Probed at 0, at each region's edges and a byte past each, and at the top.
-fn stretches_follow_the_regions(
-    name: &str,
-    memory: &dyn MemoryTrait,
-    regions: &[(u64, u64)],
-    absent_outside: bool,
-) {
+fn stretches_follow_the_regions(name: &str, memory: &dyn MemoryTrait, regions: &[(u64, u64)]) {
     use remu64::memory::Stretch;
     let mut probes = vec![0u64, u64::MAX];
     for &(base, size) in regions {
@@ -302,14 +297,13 @@ fn stretches_follow_the_regions(
             .find(|&&(base, size)| base <= at && at < base + size);
         let want = match inside {
             Some(&(base, size)) => Stretch::Held { end: base + size },
-            None if absent_outside => Stretch::Absent {
+            None => Stretch::Absent {
                 end: regions
                     .iter()
                     .map(|&(base, _)| base)
                     .find(|&base| base > at)
                     .unwrap_or(u64::MAX),
             },
-            None => Stretch::Unknown,
         };
         assert_eq!(
             memory.stretch_at(at),
@@ -369,7 +363,7 @@ fn check(spec: &Spec) -> Outcome {
         ("MinidumpMemory", &view as &dyn MemoryTrait),
         ("&MinidumpMemory", &by_ref as &dyn MemoryTrait),
     ] {
-        stretches_follow_the_regions(name, memory, &view_regions, true);
+        stretches_follow_the_regions(name, memory, &view_regions);
     }
 
     // The loader: refuses exactly the lists with an overlap.
@@ -392,12 +386,13 @@ fn check(spec: &Spec) -> Outcome {
     };
 
     // The dump with disk images behind it: held where the dump holds, and
-    // unknown elsewhere, since a disk image may serve it (M7).
+    // absent up to the next captured range elsewhere, since a dump with no
+    // module list has no disk image to serve anything (task R26.3; it was
+    // `Unknown` there, task FUZZ-F1 fix round 1, M7).
     stretches_follow_the_regions(
         "DumpWithDiskImages",
         &loader.memory_with_disk_images(),
         &view_regions,
-        false,
     );
 
     let regions: Vec<_> = loader.captured_regions().collect();
