@@ -112,12 +112,12 @@ impl DiskImageOptions {
 
     /// Open the path the dump recorded **whatever its shape**. Off by
     /// default: the path comes from the dump, which may come from an
-    /// adversary, and a UNC path (`\host\share\x.dll`) makes the first
+    /// adversary, and a UNC path (`\\host\share\x.dll`) makes the first
     /// `metadata` call open an SMB session — leaking the analyst's NTLM
     /// credentials and announcing the analysis — while a device path
-    /// (`\.\…`, `\?\GLOBALROOT\…`) or a relative one names something
+    /// (`\\.\…`, `\\?\GLOBALROOT\…`) or a relative one names something
     /// other than a file the dump's machine had. By default only a
-    /// drive-absolute path (`C:\…`, or `\?\C:\…`) is opened; every other
+    /// drive-absolute path (`C:\…`, or `\\?\C:\…`) is opened; every other
     /// shape is refused by name (`PE0077`). The caller's own stores are
     /// the caller's configuration and are not subject to this.
     ///
@@ -126,7 +126,7 @@ impl DiskImageOptions {
     /// a junction or symbolic link to a UNC target, or naming a legacy DOS
     /// device under a drive path (`C:\x\COM1.dll` on older Windows) is still
     /// opened. None of those reaches a host the dump's author chooses the
-    /// way `\attacker\share` does, but a caller who needs the guarantee
+    /// way `\\attacker\share` does, but a caller who needs the guarantee
     /// that nothing off this machine is touched must resolve the path
     /// (`GetFinalPathNameByHandleW`, the drive type) before handing the
     /// module in, or copy the images it trusts into a local store.
