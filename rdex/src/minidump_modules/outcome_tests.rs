@@ -20,6 +20,24 @@ thread_local! {
     pub(super) static PROBES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+thread_local! {
+    /// Probes the test makes fail: `probe_metadata` answers the error kind
+    /// for the path instead of asking the filesystem.
+    static INJECTED: std::cell::RefCell<Vec<(PathBuf, std::io::ErrorKind)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The error `probe_metadata` is to answer for `path` on this thread.
+pub(super) fn injected_probe_error(path: &Path) -> Option<std::io::ErrorKind> {
+    INJECTED.with(|injected| {
+        injected
+            .borrow()
+            .iter()
+            .find(|(at, _)| at == path)
+            .map(|&(_, kind)| kind)
+    })
+}
+
 fn probes() -> u64 {
     PROBES.with(|probes| probes.get())
 }
@@ -30,6 +48,39 @@ fn probes() -> u64 {
 fn the_default_options_are_the_views_search() {
     assert_eq!(DiskImageOptions::default(), DiskImageOptions::new());
     assert!(DiskImageOptions::default().use_nt_symbol_path);
+}
+
+/// I3 (fix round 1): only "nothing is there" is no file. A probe that
+/// failed for any other reason is a refusal the search records, by name.
+#[test]
+fn only_a_missing_path_is_no_file_and_any_other_probe_failure_is_named() {
+    use std::io::{Error, ErrorKind};
+    let path = Path::new(r"C:\x\y.dll");
+    for kind in [
+        ErrorKind::NotFound,
+        ErrorKind::NotADirectory,
+        ErrorKind::InvalidFilename,
+    ] {
+        assert_eq!(
+            no_file_or_unprobeable(path, Error::new(kind, "x")),
+            Ok(None),
+            "{kind:?}"
+        );
+    }
+    for kind in [
+        ErrorKind::PermissionDenied,
+        ErrorKind::InvalidInput,
+        ErrorKind::ResourceBusy,
+        ErrorKind::Other,
+    ] {
+        assert!(
+            matches!(
+                no_file_or_unprobeable(path, Error::new(kind, "x")),
+                Err(DiskImageRefusal::Unprobeable { path: at, .. }) if at == path
+            ),
+            "{kind:?}"
+        );
+    }
 }
 
 #[cfg(windows)]
@@ -148,6 +199,77 @@ mod host {
         }
     }
 
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let scratch = Scratch(
+                std::env::temp_dir().join(format!("rdex-disk-image-{tag}-{}", std::process::id())),
+            );
+            std::fs::create_dir_all(&scratch.0).expect("scratch directory");
+            scratch
+        }
+
+        /// A dump of `modules` written here, loaded.
+        fn load(&self, modules: &[Module]) -> MinidumpLoader<'static> {
+            let path = self.0.join("modules.dmp");
+            std::fs::write(&path, dump_of(modules)).expect("the synthetic dump is written");
+            let loader = MinidumpLoader::load(&path).expect("the synthetic dump loads");
+            assert_eq!(loader.get_modules().len(), modules.len());
+            loader
+        }
+    }
+
+    /// This test binary's image: its path and the identity a module list
+    /// records for it.
+    struct Exe {
+        path: PathBuf,
+        stamp: u32,
+        size: u32,
+        rsds: ([u8; 16], u32),
+    }
+
+    fn this_exe() -> Exe {
+        let path = std::env::current_exe().expect("the test binary's path");
+        let file = std::fs::read(&path).expect("the test binary is readable");
+        let image = PeImage::load(&file).expect("the test binary is a PE this loader maps");
+        let rsds = read_pe_debug_directory(&image)
+            .expect("the test binary's debug directory")
+            .into_iter()
+            .find_map(|entry| match entry.payload {
+                DebugPayload::CodeView(info) => Some((info.guid, info.age)),
+                _ => None,
+            })
+            .expect("rustc links an RSDS record into the test binary");
+        Exe {
+            stamp: image.time_date_stamp(),
+            size: image.size_of_image() as u32,
+            path,
+            rsds,
+        }
+    }
+
+    /// A module at `base` whose recorded path holds nothing a search could
+    /// find: stamp 1, one page.
+    fn absent(path: &Path, base: u64) -> Module {
+        Module {
+            path: path.to_string_lossy().into_owned(),
+            base,
+            size_of_image: 0x1000,
+            time_date_stamp: 1,
+            rsds: None,
+        }
+    }
+
+    /// The searches `view` has made.
+    fn searches(view: &DumpWithDiskImages<'_>) -> u64 {
+        view.searches.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// No stores: the recorded path only, whatever this host's
+    /// `_NT_SYMBOL_PATH` says.
+    fn recorded_path_only() -> SearchPlan {
+        SearchPlan::resolve(&DiskImageOptions::default(), None)
+    }
+
     const FOUND: u64 = 0x1_0000_0000;
     const FOUND_NO_RSDS: u64 = 0x2_0000_0000;
     const MISSING: u64 = 0x3_0000_0000;
@@ -254,7 +376,11 @@ mod host {
 
         // Where the view's search looks past the recorded path: the stores
         // `_NT_SYMBOL_PATH` names on this host, if any.
-        let (stores, stores_past_cap) = store_directories(&DiskImageOptions::new());
+        let SearchPlan {
+            stores,
+            skipped: stores_past_cap,
+            ..
+        } = SearchPlan::of(&DiskImageOptions::new());
         let store_candidates = |name: &str| -> Vec<PathBuf> {
             ModuleIdentity {
                 path: String::new(),
@@ -298,6 +424,9 @@ mod host {
             first.push(probes() - before);
         }
         let searched_once = probes();
+        // I1 (fix round 1): a search that probes nothing (a refused recorded
+        // path with no stores) is still counted.
+        assert_eq!(searches(&view), BASES.len() as u64, "one search a module");
 
         let exe_found = |check| DiskImageOutcome::Found {
             path: exe.clone(),
@@ -389,6 +518,11 @@ mod host {
             searched_once,
             "a module was searched a second time"
         );
+        assert_eq!(
+            searches(&view),
+            BASES.len() as u64,
+            "a module was searched a second time"
+        );
 
         // Search parity: the view's search is the loader's door with the
         // default options, probe for probe, and the door answers alike.
@@ -429,5 +563,253 @@ mod host {
         );
         drop(view);
         drop(loader);
+    }
+
+    /// I2 (fix round 1): the view searches `_NT_SYMBOL_PATH`'s stores — the
+    /// bug R27 fixed was a default that left them out — and finds an image
+    /// filed there under the image key; a module filed nowhere lists every
+    /// store candidate it probed. `_NT_SYMBOL_PATH` is handed in through
+    /// the plan, not set in this process's environment.
+    #[test]
+    fn the_views_default_search_reads_nt_symbol_path_and_finds_a_store_image() {
+        let exe = this_exe();
+        let scratch = Scratch::new("store");
+        let store = scratch.0.join("store");
+        let key = format!("{:08X}{:x}", exe.stamp, exe.size);
+        let filed = store.join("filed.exe").join(&key);
+        std::fs::create_dir_all(&filed).expect("store directory");
+        let in_store = filed.join("filed.exe");
+        if std::fs::hard_link(&exe.path, &in_store).is_err() {
+            std::fs::copy(&exe.path, &in_store).expect("the image is filed in the store");
+        }
+        let nowhere = scratch.0.join("nowhere");
+        let (filed_base, absent_base) = (0x1_0000_0000, 0x2_0000_0000);
+        let loader = scratch.load(&[
+            Module {
+                path: nowhere.join("filed.exe").to_string_lossy().into_owned(),
+                base: filed_base,
+                size_of_image: exe.size,
+                time_date_stamp: exe.stamp,
+                rsds: Some(exe.rsds),
+            },
+            absent(&nowhere.join("absent.dll"), absent_base),
+        ]);
+
+        let nt_symbol_path = format!(
+            "srv*{}*https://msdl.microsoft.com/download/symbols",
+            store.display()
+        );
+        let plan = SearchPlan::resolve(&DiskImageOptions::default(), Some(&nt_symbol_path));
+        assert_eq!(
+            plan.stores,
+            std::slice::from_ref(&store),
+            "the default options read _NT_SYMBOL_PATH"
+        );
+        let view = DumpWithDiskImages::with_plan(&loader, plan);
+        assert_eq!(
+            view.disk_image_outcome(filed_base),
+            Some(&DiskImageOutcome::Found {
+                path: in_store.clone(),
+                identity_checked: IdentityCheck::RsdsMatched,
+            })
+        );
+        assert_eq!(view.read_u16(filed_base).expect("the header"), 0x5a4d);
+        let absent_key = "000000011000";
+        assert_eq!(
+            view.disk_image_outcome(absent_base),
+            Some(&DiskImageOutcome::NoFileMatches {
+                searched: vec![
+                    nowhere.join("absent.dll"),
+                    store.join("absent.dll").join(absent_key).join("absent.dll"),
+                    store
+                        .join("ab")
+                        .join("absent.dll")
+                        .join(absent_key)
+                        .join("absent.dll"),
+                ],
+                stores_not_searched: 0,
+            })
+        );
+        assert_eq!(searches(&view), 2);
+
+        // The loader's door with the same store as an option answers alike.
+        let options = DiskImageOptions::new().nt_symbol_path(false).store(&store);
+        for slot in &view.modules {
+            let (image, _) = loader
+                .module_image_from_disk_with(&slot.info, &options)
+                .expect("no refusal ends either search");
+            let found = matches!(
+                view.disk_image_outcome(slot.info.base_address),
+                Some(DiskImageOutcome::Found { .. })
+            );
+            assert_eq!(image.is_some(), found, "{:#x}", slot.info.base_address);
+        }
+
+        // Options that turn _NT_SYMBOL_PATH off do not search its stores.
+        let without = DumpWithDiskImages::with_plan(
+            &loader,
+            SearchPlan::resolve(
+                &DiskImageOptions::default().nt_symbol_path(false),
+                Some(&nt_symbol_path),
+            ),
+        );
+        assert!(matches!(
+            without.disk_image_outcome(filed_base),
+            Some(DiskImageOutcome::NoFileMatches { .. })
+        ));
+    }
+
+    /// I3 (fix round 1): a probe that fails with anything but "not there"
+    /// (here access denied, injected) is a refusal named in the outcome,
+    /// not "no file"; the search goes on past it, and finds a store image
+    /// behind it; the loader's door still answers `Ok`.
+    #[test]
+    fn a_probe_that_fails_for_another_reason_is_named_and_the_search_goes_on() {
+        let exe = this_exe();
+        let scratch = Scratch::new("unprobeable");
+        let store = scratch.0.join("store");
+        let key = format!("{:08X}{:x}", exe.stamp, exe.size);
+        let filed = store.join("behind.exe").join(&key);
+        std::fs::create_dir_all(&filed).expect("store directory");
+        if std::fs::hard_link(&exe.path, filed.join("behind.exe")).is_err() {
+            std::fs::copy(&exe.path, filed.join("behind.exe")).expect("filed");
+        }
+        let denied = scratch.0.join("denied");
+        let (alone, behind) = (0x1_0000_0000, 0x2_0000_0000);
+        let loader = scratch.load(&[
+            absent(&denied.join("alone.dll"), alone),
+            Module {
+                path: denied.join("behind.exe").to_string_lossy().into_owned(),
+                base: behind,
+                size_of_image: exe.size,
+                time_date_stamp: exe.stamp,
+                rsds: None,
+            },
+        ]);
+        INJECTED.with(|injected| {
+            *injected.borrow_mut() = vec![
+                (
+                    denied.join("alone.dll"),
+                    std::io::ErrorKind::PermissionDenied,
+                ),
+                (
+                    denied.join("behind.exe"),
+                    std::io::ErrorKind::PermissionDenied,
+                ),
+            ]
+        });
+
+        let view = DumpWithDiskImages::with_plan(
+            &loader,
+            SearchPlan::resolve(&DiskImageOptions::default().store(&store), None),
+        );
+        match view.disk_image_outcome(alone) {
+            Some(DiskImageOutcome::Refused(DiskImageRefusal::Unprobeable { path, error })) => {
+                assert_eq!(path, &denied.join("alone.dll"));
+                assert!(error.contains("injected"), "{error}");
+            }
+            other => panic!("access denied was read as {other:?}"),
+        }
+        assert_eq!(
+            view.disk_image_outcome(behind),
+            Some(&DiskImageOutcome::Found {
+                path: filed.join("behind.exe"),
+                identity_checked: IdentityCheck::NoRsdsInDump,
+            })
+        );
+        let info = &view.slot_at(alone).expect("listed").info;
+        let (image, diagnostics) = loader
+            .module_image_from_disk_with(info, &DiskImageOptions::new().nt_symbol_path(false))
+            .expect("an unprobeable path does not end the search");
+        assert!(image.is_none());
+        assert!(
+            diagnostics.to_string().contains("could not be probed"),
+            "{diagnostics}"
+        );
+        INJECTED.with(|injected| injected.borrow_mut().clear());
+    }
+
+    /// M1/M4 (fix round 1): a hostile module list with two modules at one
+    /// base. The view keeps the first in the list's order, the module
+    /// `module_image_from_disk_with` checks a file against, and every
+    /// question about that base — the outcome, a read, a stretch — is
+    /// about that one module and its one search.
+    #[test]
+    fn two_modules_at_one_base_are_one_slot_the_first_and_one_search() {
+        let exe = this_exe();
+        let scratch = Scratch::new("duplicate");
+        let base = 0x1_0000_0000;
+        let first = scratch.0.join("first.dll");
+        let loader = scratch.load(&[
+            Module {
+                path: first.to_string_lossy().into_owned(),
+                base,
+                size_of_image: 0x2000,
+                time_date_stamp: 1,
+                rsds: None,
+            },
+            Module {
+                path: exe.path.to_string_lossy().into_owned(),
+                base,
+                size_of_image: exe.size,
+                time_date_stamp: exe.stamp,
+                rsds: None,
+            },
+        ]);
+        let view = DumpWithDiskImages::with_plan(&loader, recorded_path_only());
+        assert_eq!(
+            view.disk_image_outcome(base),
+            Some(&DiskImageOutcome::NoFileMatches {
+                searched: vec![first.clone()],
+                stores_not_searched: 0,
+            })
+        );
+        assert!(
+            view.read_u8(base + 0x10).is_err(),
+            "nothing serves the first module"
+        );
+        assert!(matches!(view.stretch_at(base), Stretch::Absent { .. }));
+        assert!(view.disk_image(base).is_none());
+        assert_eq!(searches(&view), 1, "one base, one search");
+    }
+
+    /// M5 (fix round 1): two threads asking first about the same modules at
+    /// once still make one search a module, and see the same answers.
+    #[test]
+    fn concurrent_first_questions_search_each_module_once() {
+        let scratch = Scratch::new("concurrent");
+        let modules: Vec<Module> = (1..=16u64)
+            .map(|index| absent(&scratch.0.join(format!("m{index}.dll")), index << 32))
+            .collect();
+        let bases: Vec<u64> = modules.iter().map(|module| module.base).collect();
+        let loader = scratch.load(&modules);
+        let view = DumpWithDiskImages::with_plan(&loader, recorded_path_only());
+        let barrier = std::sync::Barrier::new(2);
+        let ask = |reads: bool| {
+            barrier.wait();
+            bases
+                .iter()
+                .map(|&base| {
+                    if reads {
+                        let _ = view.read_u8(base);
+                    }
+                    view.disk_image_outcome(base).cloned()
+                })
+                .collect::<Vec<_>>()
+        };
+        let (one, two) = std::thread::scope(|scope| {
+            let one = scope.spawn(|| ask(true));
+            let two = scope.spawn(|| ask(false));
+            (
+                one.join().expect("thread one"),
+                two.join().expect("thread two"),
+            )
+        });
+        assert_eq!(one, two);
+        assert_eq!(
+            searches(&view),
+            bases.len() as u64,
+            "a module searched twice"
+        );
     }
 }

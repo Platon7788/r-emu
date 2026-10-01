@@ -147,9 +147,12 @@
 //!   answer names ([`DiskImageRefusal`], [`IdentityCheck`],
 //!   [`RecordedPathShape`]), and [`DiskImageOptions`], the options of
 //!   `MinidumpLoader::module_image_from_disk_with`, whose `Default` is the
-//!   view's search. The three enums and the refusal are `#[non_exhaustive]`;
-//!   [`DumpWithDiskImages`] has private fields and [`DiskImageOptions`] is
-//!   `#[non_exhaustive]` with builder methods.
+//!   view's search; and [`MinidumpMemory`], the dump's own view that
+//!   `DumpWithDiskImages::dump` answers. The three enums and the refusal
+//!   are `#[non_exhaustive]`; [`DumpWithDiskImages`] and [`MinidumpMemory`]
+//!   have private fields; [`DiskImageOptions`] has private fields and
+//!   builder methods only — a declared break (its fields were `pub` before
+//!   it entered the facade), which is why version 15 is `breaking:`.
 //! * **What is not in it:** the test hook `cancel::reaper_backlog`
 //!   (`#[doc(hidden)]`, task R8 fix round 3: not a supported item, no facts
 //!   version guards it), deeper payloads (the class and vtable ids inside a
@@ -287,7 +290,7 @@ pub use crate::function_map::{PdataStart, pdata_start};
 
 // ── Minidump: the loader, its captured memory (R4), its streams ────────────
 pub use crate::minidump_loader::{ExceptionRecord, MinidumpLoader};
-pub use crate::minidump_memory::{CapturedRegion, ProtectionSource};
+pub use crate::minidump_memory::{CapturedRegion, MinidumpMemory, ProtectionSource};
 pub use crate::minidump_streams::MiscInfo;
 
 // ── Minidump: call stacks, the crash, hidden modules ───────────────────────
