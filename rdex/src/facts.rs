@@ -139,6 +139,17 @@
 //!   declared break: [`PeExport`] carries every name of its slot — `name`
 //!   is the first in name-table order (it was the last), `aliases` the rest,
 //!   `names()` all of them — and is `#[non_exhaustive]` (R25.3).
+//! * **Since version 15 (task R27, VectRE requests R27 and, in part, R24):**
+//!   a dump module's image from disk and the answer of the search for it —
+//!   [`DumpWithDiskImages`] (what `MinidumpLoader::memory_with_disk_images`
+//!   answers), which searches each module once and keeps a typed
+//!   [`DiskImageOutcome`] per module (`disk_image_outcome`), with what that
+//!   answer names ([`DiskImageRefusal`], [`IdentityCheck`],
+//!   [`RecordedPathShape`]), and [`DiskImageOptions`], the options of
+//!   `MinidumpLoader::module_image_from_disk_with`, whose `Default` is the
+//!   view's search. The three enums and the refusal are `#[non_exhaustive]`;
+//!   [`DumpWithDiskImages`] has private fields and [`DiskImageOptions`] is
+//!   `#[non_exhaustive]` with builder methods.
 //! * **What is not in it:** the test hook `cancel::reaper_backlog`
 //!   (`#[doc(hidden)]`, task R8 fix round 3: not a supported item, no facts
 //!   version guards it), deeper payloads (the class and vtable ids inside a
@@ -192,8 +203,8 @@
 /// what each version changed.
 ///
 /// To hear about every such change at one line of your build:
-/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 14);`.
-pub const FACTS_VERSION: u32 = 14;
+/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 15);`.
+pub const FACTS_VERSION: u32 = 15;
 
 // ── PE image: a file, its sections, as memory, a mapped one's headers ──────
 pub use crate::limits::{MAX_IMAGE_SIZE, MAX_PDATA_FILLER_RUN};
@@ -283,6 +294,12 @@ pub use crate::minidump_streams::MiscInfo;
 pub use crate::call_stack::{Frame, FrameKind, WalkStop};
 pub use crate::minidump_modules::{CrashSummary, HiddenEvidence, HiddenModule};
 pub use crate::peb::LdrList;
+
+// ── Minidump: modules' images from disk, each search's answer (R27) ──────
+pub use crate::minidump_modules::{
+    DiskImageOptions, DiskImageOutcome, DiskImageRefusal, DumpWithDiskImages, IdentityCheck,
+    RecordedPathShape,
+};
 
 // ── Process: what a dump (or any process source) answers ───────────────────
 pub use crate::process_trait::{

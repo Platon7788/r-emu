@@ -277,7 +277,8 @@ pub use call_stack::{
     check_table,
 };
 pub use minidump_modules::{
-    CrashSummary, DiskImageOptions, DumpWithDiskImages, HiddenEvidence, HiddenModule,
+    CrashSummary, DiskImageOptions, DiskImageOutcome, DiskImageRefusal, DumpWithDiskImages,
+    HiddenEvidence, HiddenModule, IdentityCheck, RecordedPathShape,
 };
 pub use minidump_streams::{
     MiscInfo, parse_comment_stream_a, parse_comment_stream_w, parse_misc_info,
