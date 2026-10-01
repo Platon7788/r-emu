@@ -434,8 +434,26 @@ fn class_name_of_rtti(text: &str) -> Result<MsvcName, ClassKeyRefusal> {
     })
 }
 
-/// The class of a mangled member symbol.
+/// The class of a mangled member symbol, the symbol read whole.
 fn class_name_of_member(symbol: &str) -> Result<MsvcName, ClassKeyRefusal> {
+    class_name_of_member_read(symbol, Whole::Required)
+}
+
+/// Whether [`class_name_of_member_read`] checks that the demangler read the
+/// whole symbol.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Whole {
+    /// A key: the bytes must be the whole name's.
+    Required,
+    /// An export name, only asked whether it makes a class subclassable: a
+    /// prefix's class is still a class the module exports something of, and
+    /// a false match only opens an answer. Skips the second demangle, which
+    /// on 13,780 exports (UE2 `Engine.dll`) is most of the cost.
+    NotChecked,
+}
+
+/// The class of a mangled member symbol.
+fn class_name_of_member_read(symbol: &str, whole: Whole) -> Result<MsvcName, ClassKeyRefusal> {
     if !symbol.starts_with('?') {
         return Err(ClassKeyRefusal::NotMsvc {
             text: symbol.to_string(),
@@ -446,35 +464,44 @@ fn class_name_of_member(symbol: &str) -> Result<MsvcName, ClassKeyRefusal> {
             text: symbol.to_string(),
             reason: e.to_string(),
         })?;
+    let class = match structured.structure {
+        Ok(MsvcSymbol::Function(f)) => f.this_class().ok_or(ClassKeyRefusal::NoClass {
+            symbol: symbol.to_string(),
+        })?,
+        Ok(_) => {
+            return Err(ClassKeyRefusal::NoClass {
+                symbol: symbol.to_string(),
+            });
+        }
+        Err(refusal) => {
+            return Err(ClassKeyRefusal::NoStructure {
+                text: symbol.to_string(),
+                reason: refusal.to_string(),
+            });
+        }
+    };
     // The whole symbol, not a prefix of it (fix round 1). The demangler
     // stops at the end of the first complete name and says nothing about
     // bytes after it. A complete MSVC symbol needs its last byte (a
     // function's throw specification `Z`, a variable's storage letter), so
     // the symbol without its last byte answers another text or none. A
     // symbol with trailing bytes answers the same text without its last
-    // byte, because the parse never reached it.
-    let shorter = symbol
-        .char_indices()
-        .next_back()
-        .map_or("", |(at, _)| &symbol[..at]);
-    if crate::demangle::msvc(shorter).is_ok_and(|text| text == structured.name) {
-        return Err(ClassKeyRefusal::NoStructure {
-            text: symbol.to_string(),
-            reason: "bytes follow the complete name: the demangler read a prefix of it".to_string(),
-        });
+    // byte, because the parse never reached it. Asked only once there is a
+    // class to key, so a refused name costs one demangle.
+    if whole == Whole::Required {
+        let shorter = symbol
+            .char_indices()
+            .next_back()
+            .map_or("", |(at, _)| &symbol[..at]);
+        if crate::demangle::msvc(shorter).is_ok_and(|text| text == structured.name) {
+            return Err(ClassKeyRefusal::NoStructure {
+                text: symbol.to_string(),
+                reason: "bytes follow the complete name: the demangler read a prefix of it"
+                    .to_string(),
+            });
+        }
     }
-    match structured.structure {
-        Ok(MsvcSymbol::Function(f)) => f.this_class().ok_or(ClassKeyRefusal::NoClass {
-            symbol: symbol.to_string(),
-        }),
-        Ok(_) => Err(ClassKeyRefusal::NoClass {
-            symbol: symbol.to_string(),
-        }),
-        Err(refusal) => Err(ClassKeyRefusal::NoStructure {
-            text: symbol.to_string(),
-            reason: refusal.to_string(),
-        }),
-    }
+    Ok(class)
 }
 
 /// How the index finds a class: by key bytes where the name has an MSVC
@@ -1158,7 +1185,7 @@ fn exported_class_key(name: &str) -> Option<LookupKey> {
     if !name.starts_with('?') {
         return None;
     }
-    class_name_of_member(name)
+    class_name_of_member_read(name, Whole::NotChecked)
         .ok()
         .map(|class| LookupKey::Bytes(class_key_bytes(&class)))
 }

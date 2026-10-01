@@ -60,3 +60,37 @@ UE2 process (Core, Engine, NWindow, Window, L2.bin): build_many 21.718 ms; Engin
 | uiautomationcore.dll (x64) | 448 | 0.025 ms | 0.001 ms | 847 / 847 |
 
 UE2 process (Core, Engine, NWindow, Window, L2.bin): build_many 19.123 ms; Engine's 57682 queries 41.309 ms, mean candidates 2.75, closed 100.0% (the five taken as the whole process)
+
+## fix round 1 (2026-10-01), one run, CPU load 8% at its start
+#
+# What moved, and why:
+# - build, no code: +40% (9.6 -> 13.4 ms on Engine.dll). Each class key
+#   now checks that the demangler read the whole name, which costs one
+#   more demangle per class.
+# - build, with code: 10.3 -> 101 ms on Engine.dll. `SlotCode::of_image`
+#   now reads the export table, and each of Engine.dll's 13,780 exported
+#   names is demangled once, to learn the classes it makes subclassable
+#   (`OpenReason::ExportedClass`). Exports are not checked for trailing bytes,
+#   because a false match there only opens an answer; checking them was 198 ms.
+# - a query: 0.69 -> 0.94 us on Engine.dll. The runner-up's column, whose
+#   code did not change, moved 0.132 -> 0.137 ms, so most of this is the
+#   query's own: every answer now carries its open reasons (`OpenWorld` at
+#   least, since none of these indexes is declared the whole program).
+# - closed: 0.0% everywhere. None of these indexes is declared
+#   `whole_program`, which is the point of C1.
+
+| image | classes | base entries | vtables | slots | build, no code | ns per element | build, with code | queries | resolve_all | ns per query | mean candidates | closed |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| Engine.dll (UE2, x86) | 1574 | 3019 | 1564 | 57787 | 13.387 ms | 209.4 | 101.131 ms | 57682 | 53.928 ms | 935 | 2.61 | 0.0% |
+| mfc140u.dll (x64) | 892 | 2292 | 762 | 40779 | 8.450 ms | 188.9 | 9.792 ms | 40721 | 39.483 ms | 970 | 2.96 | 0.0% |
+| mfc140u.dll (x86) | 904 | 2299 | 776 | 40990 | 8.043 ms | 178.9 | 9.726 ms | 40932 | 36.552 ms | 893 | 2.96 | 0.0% |
+| uiautomationcore.dll (x64) | 448 | 399 | 398 | 6024 | 3.384 ms | 465.5 | 3.880 ms | 6024 | 3.861 ms | 641 | 1.79 | 0.0% |
+
+| image | receivers | derived walk per query (runner-up) | inverted list read (shipped) | classes reached |
+|---|---|---|---|---|
+| Engine.dll (UE2, x86) | 1574 | 0.137 ms | 0.018 ms | 4593 / 4593 |
+| mfc140u.dll (x64) | 892 | 0.082 ms | 0.016 ms | 3178 / 3178 |
+| mfc140u.dll (x86) | 904 | 0.078 ms | 0.015 ms | 3197 / 3197 |
+| uiautomationcore.dll (x64) | 448 | 0.024 ms | 0.001 ms | 847 / 847 |
+
+UE2 process (Core, Engine, NWindow, Window, L2.bin): build_many 28.294 ms; Engine's 57682 queries 56.040 ms, mean candidates 2.75, closed 0.0% (the five taken as the whole process)

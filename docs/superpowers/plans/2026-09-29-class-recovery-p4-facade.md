@@ -140,9 +140,28 @@ The shape above, with the agreed additions, is in `rdex::virtual_calls` and `rde
 - `resolve_all_with` takes `&ReadOptions`, the R8 options type every other cancellable door takes, rather than a bare probe.
 - `Completeness::Open` carries `reasons: Vec<OpenReason>`: several reasons can hold at once (a missing module and a module without RTTI), and one field would have had to drop all but one.
 - The slot's kind is `VirtualSlotKind`, because `rtti::SlotKind` already names what a vtable word is. It adds two states the sketch did not name: `Undecoded` (the index was built without the module's code, so a thunk is not told from a function) and `Foreign` (a dump slot that points outside the module).
-- `VirtualTarget` adds `slot_value`, `module` (which `TypeInfo` of a `build_many`), `index`, and `abstract_vtable`. The last is true when the vtable holds `_purecall`: its class is abstract, and a call reaches it only during construction or destruction. `VirtualCallAnswer::targets()` leaves such candidates out.
+- `VirtualTarget` adds `slot_value`, `module` (which `TypeInfo` of a `build_many`), `index`, and `abstract_vtable`. The last is true when the vtable holds `_purecall`: its class is abstract, and a call reaches it only during construction or destruction. `VirtualCallAnswer::targets()` keeps them (the sound set); `targets_after_construction()` leaves them out and is documented as unsound inside a constructor or destructor (fix round 1).
 - `VirtualCallAnswer` adds `xfg: XfgNarrowing`. There is no XFG reader yet (P1), so a hash passed in is reported as `Unavailable`, never silently ignored.
 - `ClassKey::MangledClass` holds a mangled member symbol (its class is `this_class()`), not rendered text, because rendered text cannot be read back into the structure.
 - The class key's bytes live on `PersistableClassKey`, which has no `Id` variant. The key also carries the anonymous namespaces' keys, which DEMANGLE-SIG's signature key leaves out.
-- The evidence types are declared at `rdex::evidence`, from the file `rdex/src/rtti/evidence.rs`. The declaration is at the crate root because `rtti/mod.rs` belongs to task P2 while both tasks run.
+- The evidence types are `rdex::evidence`, the file `rdex/src/evidence.rs` (fix round 1 moved it from `rtti/evidence.rs` behind a `#[path]`): top level, because it will hold evidence for objects, globals and prototypes too. P2 uses `crate::evidence`.
 - Not built: rdex's own call-site dataflow (the fallback static types), XFG and CFG narrowing, and the observed tier's producers (dump census, emulation). The types for them exist, and each is reported as absent rather than as a silent zero.
+
+### Fix round 1 (2026-10-01): what VectRE must know
+
+The review found that an index of one image answered as if it were the whole program. The changes below alter answers but leave the 21 facade items as they are. They are in the HANDOFF §0 row.
+
+- **The closed world is opt-in.** `VirtualCallIndexBuilder::whole_program()` declares that the modules handed in, plus those named `missing_module`, are every module the process loads. Without it every answer is `Open` with `OpenReason::OpenWorld`. Before the fix, `build(&Engine.dll)` answered `Closed` on 100% of its queries.
+- **`OpenReason::ExportedClass { module, classes }`.** A class in the answer whose `??_7` vftable or member is exported is subclassable by whoever imports it. This holds even in whole-program mode. The exports are read by `SlotCode::of_image` or given with `SlotCode::with_exports`.
+- **`OpenReason::SlotRunCut`.** A derived class's vtable for the receiver's subobject is shorter than the slot, and its end is not a stated header: the scan cut it.
+- **`OpenReason::SlotBeyondStaticType { run_len }`.** The slot is past the static type's own vtable. Every candidate is then at most `Inferred`.
+- **`OpenReason::EmptyReceiverSet`** answers `OneOf(vec![])`.
+- **Smaller changes:**
+  - `MissingModules.names` is an `Arc<[String]>`.
+  - Echoed keys are cut at 160 characters.
+  - `RttiHierarchy.offset` is an `Option<i64>`.
+  - `ProofStep::JumpStubFollowed` (rule `stub.followed`) records an incremental-link stub that was followed.
+  - An adjustor in front of `jmp [iat]` is an `Import`.
+- **`targets()` is the sound set**, including abstract classes' own vtables. Those are reached by a call inside a constructor or destructor. `targets_after_construction()` is the old, narrower set.
+- **A class key is the whole name's.** Trailing bytes after the complete name are refused, not ignored.
+- **The `/GR-` detection** takes `stdext::` and ConcRT's `Concurrency::` as the runtime's own RTTI, as well as `std::` and `type_info`. This was measured: a `/GR- /MT` program using `parallel_for` states 61 `Concurrency::` classes.
