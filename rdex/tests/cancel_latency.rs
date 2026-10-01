@@ -2443,6 +2443,7 @@ const CHECKPOINT_SOURCES: &[&str] = &[
     "src/rtti/msvc.rs",
     "src/rtti/rust.rs",
     "src/rtti/scan.rs",
+    "src/virtual_calls.rs",
 ];
 
 /// SHA-256 over [`CHECKPOINT_SOURCES`], comments and blank lines stripped
