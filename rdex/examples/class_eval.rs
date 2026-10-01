@@ -218,7 +218,7 @@ fn main() -> ExitCode {
     }
     if report.is_empty() && !failed {
         eprintln!(
-            "class_eval: nothing to do â name --witness, --corpus, --modules, --dump or --extract; a run that measured nothing is not a result"
+            "class_eval: nothing to do — name --witness, --corpus, --modules, --dump or --extract; a run that measured nothing is not a result"
         );
         return ExitCode::from(2);
     }
@@ -239,7 +239,7 @@ fn main() -> ExitCode {
     }
 }
 
-// ââ Measuring ââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
+// ── Measuring ──────────────────────────────────────────────────────────────
 
 /// One measured image.
 struct Row {
@@ -469,7 +469,7 @@ fn corpus_rows(list: &Path) -> Result<Vec<Row>, String> {
     Ok(rows)
 }
 
-// ââ Reporting ââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
+// ── Reporting ──────────────────────────────────────────────────────────────
 
 const METRICS: &[(&str, &str)] = &[
     ("classes", "rtti"),
@@ -825,7 +825,7 @@ fn today() -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-// ââ Truth from a PDB âââââââââââââââââââââââââââââââââââââââââââââââââââââââ
+// ── Truth from a PDB ───────────────────────────────────────────────────────
 
 /// The type stream, read once.
 struct Types<'t> {
@@ -909,7 +909,7 @@ impl<'t> Types<'t> {
 
     fn name(&self, index: pdb::TypeIndex, depth: u32) -> String {
         if depth > MAX_TYPE_DEPTH {
-            return "â¦".into();
+            return "…".into();
         }
         match self.data(index) {
             Some(pdb::TypeData::Primitive(p)) => {
@@ -1569,7 +1569,7 @@ fn extract_truth(
             image_slots += 1;
         }
         // The compiler's count: the `LF_VTSHAPE` of the class whose vfptr
-        // this vftable fills â the vftable's own class for `6B@`, the class
+        // this vftable fills — the vftable's own class for `6B@`, the class
         // `{for `X'}` names otherwise (its table is laid out as its own).
         // A `{for X}` where X is the class's primary base (reached through
         // offset-0 non-virtual bases) is the class's own primary table, which

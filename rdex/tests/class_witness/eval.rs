@@ -40,8 +40,8 @@
 //!
 //! VectRE owns the dataflow that finds a call site's static type; rdex
 //! answers the slot query (plan, "Targets and the boundary with VectRE").
-//! [`SiteTypes`] is that input as a file â `program,site,class key` per line
-//! â and [`score`] answers each typed site from today's facts: the slot of
+//! [`SiteTypes`] is that input as a file — `program,site,class key` per line
+//! — and [`score`] answers each typed site from today's facts: the slot of
 //! every vftable bound to the static class or to a class RTTI says derives
 //! from it. `tests/class_witness/site_types.csv` is the witness's own, read
 //! off the source (the parameter type of each site function): the static
@@ -359,7 +359,7 @@ impl SiteTypes {
 pub enum Source {
     /// `rtti::recover_types` with no symbols.
     Rtti,
-    /// The export table's names: `??_7â¦` data for the vftables (the
+    /// The export table's names: `??_7…` data for the vftables (the
     /// function map's exported data), every exported member's class through
     /// `demangle::msvc_structured` for the classes.
     Export,
@@ -801,7 +801,7 @@ pub fn score(truth: &Truth, answers: &Answers, types: Option<&SiteTypes>) -> Sco
 /// Today's answer to "which functions can slot `slot` of an object of static
 /// class `class` hold": that slot of every vftable `source` binds to the
 /// class or to a class RTTI says derives from it. Over-approximate by
-/// construction â it takes every vftable of each class, not only the one
+/// construction — it takes every vftable of each class, not only the one
 /// for the static class's subobject.
 fn slot_query(answers: &Answers, source: Source, class: &str, slot: u32) -> BTreeSet<u32> {
     let classes = derived_closure(&answers.edges, class);
@@ -843,7 +843,7 @@ pub enum TypeMode<'a> {
     /// rdex's own call-site dataflow: none exists yet, so nothing is
     /// answered and the row says so (`resolve+rdex-type`).
     Rdex,
-    /// A `site_types.csv` handed in from outside â VectRE's, from its
+    /// A `site_types.csv` handed in from outside — VectRE's, from its
     /// dataflow (`resolve+vectre-type`).
     Vectre(&'a SiteTypes),
     /// The truth's own static types, read off the witness source: the upper
@@ -879,7 +879,7 @@ impl TypeMode<'_> {
 ///   matched those answered `Closed`.
 ///
 /// The target set is [`VirtualCallAnswer::targets`]: the targets a call on
-/// a constructed object reaches â `_purecall`, imports and abstract
+/// a constructed object reaches — `_purecall`, imports and abstract
 /// classes' own vtables left out. A site's static type is its class key
 /// (`Shape@cw@@`) handed in as the RTTI name `.?AV<key>`; the class
 /// keyword does not enter the key, so `V` serves for a `struct` too.

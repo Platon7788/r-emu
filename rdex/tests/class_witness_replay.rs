@@ -9,8 +9,8 @@
 //! read from its PDB and committed as text. The gate has no compiler and no
 //! PDB, so the pinned binaries themselves are committed (under 200 KiB in
 //! all, the brief's budget; held below) and replayed: every reader the
-//! metrics use â `recover_types`, the function map's exported names, the
-//! pointer tables' COM runs, the export table through `msvc_structured` â
+//! metrics use — `recover_types`, the function map's exported names, the
+//! pointer tables' COM runs, the export table through `msvc_structured` —
 //! runs on real compiler output in every gate run, and a change in what it
 //! recovers moves a figure. A regression goes red here; so does an
 //! improvement, which is re-recorded on purpose:
