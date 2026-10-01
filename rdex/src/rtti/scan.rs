@@ -455,7 +455,7 @@ pub(crate) fn relocation_facts(
         .map(|s| (s.rva, s.rva.saturating_add(s.mapped_size)))
         .collect();
     code.sort_unstable();
-    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(code.len());
+    let mut merged: Vec<(u32, u32)> = Vec::new();
     for (from, to) in code {
         match merged.last_mut() {
             Some(last) if from <= last.1 => last.1 = last.1.max(to),

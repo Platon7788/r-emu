@@ -1043,4 +1043,249 @@ mod tests {
         let facts = scan(&module(true, code));
         assert!(facts.stores.is_empty(), "{:?}", facts.stores);
     }
+
+    /// The x86 vptr value used by the tests below.
+    const VT: u32 = 0x40_2000;
+
+    /// `mov dword ptr [reg], VT` for `eax` (C7 00) and friends.
+    fn store_through(modrm: u8) -> Vec<u8> {
+        let mut code = vec![0xC7, modrm];
+        code.extend_from_slice(&VT.to_le_bytes());
+        code
+    }
+
+    fn bases(facts: &CodeFacts) -> Vec<StoreBase> {
+        facts.stores.iter().map(|s| s.base).collect()
+    }
+
+    /// x64 `/Od`: `this` spilled to the caller's home slot `[rsp+8]`, the
+    /// frame moved by a push and a `sub`, and reloaded through `[rsp+30h]`
+    /// (mutation sweep: the slot's `RSP` arm, `spill_at`'s match, the push's
+    /// and the `sub`'s stack arithmetic survived).
+    #[test]
+    fn an_x64_od_constructor_is_followed_through_its_home_slot() {
+        // mov [rsp+8], rcx; push rdi; sub rsp, 20h; mov rax, [rsp+30h]
+        let mut code = vec![
+            0x48, 0x89, 0x4C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0x44, 0x24,
+            0x30,
+        ];
+        // lea rcx, [rip + vt]; mov [rax], rcx
+        let at = 0x1000 + code.len() as i64;
+        code.extend_from_slice(&[0x48, 0x8D, 0x0D]);
+        code.extend_from_slice(&((0x2000 - (at + 7)) as i32).to_le_bytes());
+        code.extend_from_slice(&[0x48, 0x89, 0x08]);
+        // and a load from a slot nothing spilled: mov rax, [rsp+38h]; mov [rax], rcx
+        code.extend_from_slice(&[0x48, 0x8B, 0x44, 0x24, 0x38, 0x48, 0x89, 0x08]);
+        // add rsp, 20h; pop rdi; ret
+        code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x20, 0x5F, 0xC3]);
+        let facts = scan(&module(true, code));
+        assert_eq!(bases(&facts), [StoreBase::This(0), StoreBase::Other(0)]);
+    }
+
+    /// x86: `this` pushed, the stack moved, then read back through `esp`
+    /// (the push's slot arithmetic), and after a call the stack pointer is
+    /// unknown, since the callee may pop its arguments (the `!is_64` of the
+    /// call arm survived the sweep).
+    #[test]
+    fn an_x86_push_spills_this_and_a_call_forgets_the_stack() {
+        // push ecx; mov eax, [esp]; mov dword ptr [eax], VT
+        let mut code = vec![0x51, 0x8B, 0x04, 0x24];
+        code.extend(store_through(0x00));
+        // call +0; mov eax, [esp]; mov dword ptr [eax], VT; pop ecx; ret
+        code.extend_from_slice(&[0xE8, 0, 0, 0, 0, 0x8B, 0x04, 0x24]);
+        code.extend(store_through(0x00));
+        code.extend_from_slice(&[0x59, 0xC3]);
+        let facts = scan(&module(false, code));
+        assert_eq!(bases(&facts), [StoreBase::This(0), StoreBase::Other(0)]);
+    }
+
+    /// An instruction that writes registers it does not name forgets them
+    /// (`cdq` writes `edx`), and one that only reads its first operand
+    /// (`cmp`) keeps it (mutation sweep: both predicates answered `false`).
+    #[test]
+    fn implicit_writes_forget_and_reads_keep() {
+        // cmp ecx, 0; mov dword ptr [ecx], VT
+        let mut code = vec![0x83, 0xF9, 0x00];
+        code.extend(store_through(0x01));
+        // mov edx, ecx; cdq; mov dword ptr [edx], VT; ret
+        code.extend_from_slice(&[0x8B, 0xD1, 0x99]);
+        code.extend(store_through(0x02));
+        code.push(0xC3);
+        let facts = scan(&module(false, code));
+        assert_eq!(bases(&facts), [StoreBase::This(0), StoreBase::Other(0)]);
+    }
+
+    /// After a block end, the next instruction starts a function only past
+    /// alignment filler or on a 16-byte boundary; otherwise it is the rest
+    /// of a function, and nothing is known (the boundary test survived).
+    #[test]
+    fn a_function_starts_past_filler_or_on_a_boundary_only() {
+        // ret; mov dword ptr [ecx], VT  (unaligned, no filler: unknown)
+        let mut code = vec![0xC3];
+        code.extend(store_through(0x01));
+        code.push(0xC3);
+        // filler to 0x1010, then mov dword ptr [ecx], VT (a function)
+        code.resize(0x10, 0xCC);
+        code.extend(store_through(0x01));
+        code.push(0xC3);
+        // no filler, but on 0x1020: a function (mov eax, eax up to 0x101f,
+        // then ret, then the store at 0x1020)
+        while code.len() < 0x1F {
+            code.extend_from_slice(&[0x8B, 0xC0]);
+        }
+        code.truncate(0x1F);
+        code.push(0xC3);
+        code.extend(store_through(0x01));
+        code.push(0xC3);
+        let facts = scan(&module(false, code));
+        assert_eq!(
+            bases(&facts),
+            [StoreBase::Other(0), StoreBase::This(0), StoreBase::This(0)]
+        );
+        // A `.pdata` begin starts a function wherever it is, every one of
+        // them (the cursor over the begins survived the sweep).
+        let mut code = vec![0x8B, 0xC8]; // mov ecx, eax (this lost)
+        code.extend(store_through(0x01));
+        code.extend_from_slice(&[0x8B, 0xC8]);
+        code.extend(store_through(0x01));
+        let mut m = module(false, code);
+        m.functions = [0x1002, 0x100A]
+            .into_iter()
+            .map(|begin| crate::pe_exception::PeRuntimeFunction {
+                begin,
+                end: begin + 6,
+                unwind_info: 0,
+            })
+            .collect();
+        let facts = scan(&m);
+        assert_eq!(bases(&facts), [StoreBase::This(0), StoreBase::This(0)]);
+        assert_eq!(facts.stores[0].function, Some(0x40_1002));
+        assert_eq!(facts.stores[1].function, Some(0x40_100A));
+    }
+
+    /// x64 `mov rax, imm64` is an address the code names and a constant a
+    /// store writes (the `Immediate64` arm's `is_64` guard survived).
+    #[test]
+    fn an_x64_imm64_is_named_and_stored() {
+        // mov rax, 0x1_4000_2000; mov [rcx], rax; ret
+        let mut code = vec![0x48, 0xB8];
+        code.extend_from_slice(&0x1_4000_2000u64.to_le_bytes());
+        code.extend_from_slice(&[0x48, 0x89, 0x01, 0xC3]);
+        let facts = scan(&module(true, code));
+        assert_eq!(bases(&facts), [StoreBase::This(0)]);
+        assert!(facts.referenced.contains(&0x1_4000_2000));
+        assert_eq!(facts.absolute_operands, 1);
+    }
+
+    /// x86 `mov eax, [abs]` names its address as data, and `mov eax,
+    /// [ecx+abs]` does not (the absolute-operand test survived).
+    #[test]
+    fn only_a_base_free_operand_names_an_address() {
+        // mov eax, [0x402008]; mov eax, [ecx + 0x402010]; ret
+        let mut code = vec![0xA1];
+        code.extend_from_slice(&0x40_2008u32.to_le_bytes());
+        code.extend_from_slice(&[0x8B, 0x81]);
+        code.extend_from_slice(&0x40_2010u32.to_le_bytes());
+        code.push(0xC3);
+        let facts = scan(&module(false, code));
+        assert!(facts.referenced.contains(&0x40_2008));
+        assert!(!facts.referenced.contains(&0x40_2010));
+        assert_eq!(facts.absolute_operands, 1);
+    }
+
+    /// More spills than the state holds: the ninth is dropped, never written
+    /// past the array (the bound's `<` for `<=` survived).
+    #[test]
+    fn spills_past_the_bound_are_dropped() {
+        // push ecx nine times (each a spill of `this`), then ret.
+        let mut code = vec![0x51; 9];
+        code.push(0xC3);
+        let facts = scan(&module(false, code));
+        assert!(facts.stores.is_empty());
+    }
+
+    /// `pop` restores what `push` spilled: `this` comes back in another
+    /// register (the pop's register arm survived the sweep).
+    #[test]
+    fn a_pop_restores_a_pushed_this() {
+        // push ecx; mov ecx, eax; pop esi; mov dword ptr [esi], VT; ret
+        let mut code = vec![0x51, 0x8B, 0xC8, 0x5E];
+        code.extend(store_through(0x06));
+        code.push(0xC3);
+        let facts = scan(&module(false, code));
+        assert_eq!(bases(&facts), [StoreBase::This(0)]);
+    }
+
+    /// x64 frame function: `lea rbp, [rsp+20h]` sets the frame, `this` is
+    /// spilled and reloaded through it, and the epilogue's `lea rsp,
+    /// [rbp+10h]` gives the stack pointer back (the `lea`-frame arm
+    /// survived the sweep).
+    #[test]
+    fn an_x64_frame_pointer_is_followed() {
+        // push rbp; sub rsp, 30h; lea rbp, [rsp+20h]; mov [rbp+20h], rcx;
+        // mov rax, [rbp+20h]
+        let mut code = vec![
+            0x55, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8D, 0x6C, 0x24, 0x20, 0x48, 0x89, 0x4D, 0x20,
+            0x48, 0x8B, 0x45, 0x20,
+        ];
+        // lea rcx, [rip + vt]; mov [rax], rcx
+        let at = 0x1000 + code.len() as i64;
+        code.extend_from_slice(&[0x48, 0x8D, 0x0D]);
+        code.extend_from_slice(&((0x2000 - (at + 7)) as i32).to_le_bytes());
+        code.extend_from_slice(&[0x48, 0x89, 0x08]);
+        // lea rsp, [rbp+10h]; mov rax, [rsp+10h]; mov [rax], rcx; pop rbp; ret
+        code.extend_from_slice(&[0x48, 0x8D, 0x65, 0x10, 0x48, 0x8B, 0x44, 0x24, 0x10]);
+        code.extend_from_slice(&[0x48, 0x89, 0x08, 0x5D, 0xC3]);
+        let facts = scan(&module(true, code));
+        assert_eq!(bases(&facts), [StoreBase::This(0), StoreBase::This(0)]);
+        // A RIP-relative operand is never an absolute one.
+        assert_eq!(facts.absolute_operands, 0);
+    }
+
+    /// Each operand counts at its own relocated site: the displacement's or
+    /// the immediate's, not the other's (the filter's `&&`s survived).
+    #[test]
+    fn each_operand_needs_its_own_relocation() {
+        // mov dword ptr [0x402010], 0x402000: disp at +2, imm at +6
+        let mut code = vec![0xC7, 0x05];
+        code.extend_from_slice(&0x40_2010u32.to_le_bytes());
+        code.extend_from_slice(&VT.to_le_bytes());
+        code.push(0xC3);
+        let mut m = module(false, code.clone());
+        m.code_relocations = Some(vec![0x1002]);
+        let facts = scan(&m);
+        assert!(facts.referenced.contains(&0x40_2010));
+        assert!(!facts.referenced.contains(&0x40_2000));
+        assert_eq!((facts.relocated_operands, facts.absolute_operands), (1, 2));
+        let mut m = module(false, code);
+        m.code_relocations = Some(vec![0x1006]);
+        let facts = scan(&m);
+        assert!(!facts.referenced.contains(&0x40_2010));
+        assert!(facts.referenced.contains(&0x40_2000));
+        assert_eq!((facts.relocated_operands, facts.absolute_operands), (1, 2));
+    }
+
+    /// Two code sections over distinct bytes are both decoded (the aliasing
+    /// test's range arithmetic survived the sweep).
+    #[test]
+    fn distinct_code_sections_are_each_decoded() {
+        let mut m = module(false, store_through(0x01));
+        let mut second = store_through(0x01);
+        second.push(0xC3);
+        second.resize(0x1000, 0xCC);
+        m.sections.push(SectionView {
+            name: ".text2".to_string(),
+            rva: 0x3000,
+            bytes: SectionBytes::whole(Cow::Owned(second)),
+            is_code: true,
+            initialised: true,
+            scanned: false,
+            writable: false,
+        });
+        m.size_of_image = 0x4000;
+        let facts = scan(&m);
+        assert_eq!(facts.aliased, 0);
+        assert_eq!(facts.stores.len(), 2);
+        assert_eq!(facts.decoded, 0x2000);
+    }
 }
