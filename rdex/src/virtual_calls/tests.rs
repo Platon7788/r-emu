@@ -1065,3 +1065,40 @@ fn the_batch_door_asks_as_its_work_weighs() {
     let (answer, work) = idx.resolve_counted(&one);
     assert_eq!(work, 2 * answer.candidates.len());
 }
+
+/// Fix round 1 (minor): a key is the structure of the **whole** name.
+/// Text after a complete name is not ignored: `.?AVFoo@@QAE@XZ` and a
+/// member symbol with trailing bytes are refused, never keyed as `Foo`.
+#[test]
+fn a_name_with_trailing_bytes_has_no_key() {
+    let foo = PersistableClassKey::RttiName(".?AVFoo@@".into())
+        .key_bytes()
+        .expect("a plain class");
+    for (key, what) in [
+        (
+            PersistableClassKey::RttiName(".?AVFoo@@QAE@XZ".into()),
+            "an RTTI name with a constructor's tail",
+        ),
+        (
+            PersistableClassKey::RttiName(".?AVFoo@@x".into()),
+            "an RTTI name with one byte more",
+        ),
+        (
+            PersistableClassKey::MangledClass("?f@Foo@@QAEXXZgarbage".into()),
+            "a member symbol with trailing bytes",
+        ),
+    ] {
+        match key.key_bytes() {
+            Ok(bytes) => assert_ne!(bytes, foo, "{what} keyed as Foo"),
+            Err(ClassKeyRefusal::NoStructure { .. }) => {}
+            Err(other) => panic!("{what}: {other:?}"),
+        }
+    }
+    // The clean spellings still key.
+    assert_eq!(
+        PersistableClassKey::MangledClass("?f@Foo@@QAEXXZ".into())
+            .key_bytes()
+            .expect("a member"),
+        foo
+    );
+}

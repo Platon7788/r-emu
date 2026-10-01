@@ -11,18 +11,19 @@
 //!
 //! # Where the module lives
 //!
-//! The file is under `rtti/`, as the plan asks; the module is declared at
-//! the crate root (`rdex::evidence`, from `lib.rs` through `#[path]`),
-//! because the evidence it names reaches beyond RTTI — exception-handling
-//! data, the CFG and XFG tables, exported names, a dump's live objects —
-//! and because `rtti/mod.rs` belongs to task P2 while both run.
+//! At the crate root (`rdex::evidence`), not under `rtti`: the evidence it
+//! names reaches beyond RTTI — exception-handling data, the CFG and XFG
+//! tables, exported names, a dump's live objects — and later phases add
+//! evidence for objects, globals and prototypes. Every phase imports it as
+//! `crate::evidence`.
 //!
 //! # Stability
 //!
 //! [`ProofStep::rule_id`] is a `&'static str` that is **never renamed**: a
 //! consumer may store it, count by it and show it (VectRE's "why?" view).
 //! A step whose meaning changes gets a new variant with a new id; the old
-//! id is then never reused. `tests/virtual_calls_test.rs` pins every id.
+//! id is then never reused. This module's own unit test
+//! (`every_rule_id_is_pinned_and_distinct`, below) pins every id.
 //! The [`Display`](fmt::Display) sentence is for people and may be
 //! reworded.
 

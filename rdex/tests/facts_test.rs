@@ -97,8 +97,7 @@ fn pub_mods_in(source: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// The real resolver: `a::b::` is `rdex/src/a/b.rs` or `rdex/src/a/b/mod.rs`
-/// (or, for a crate-root module, the file a `#[path]` in `lib.rs` names),
+/// The real resolver: `a::b::` is `rdex/src/a/b.rs` or `rdex/src/a/b/mod.rs`,
 /// and `remu64::memory::` is `remu64/src/memory.rs`.
 fn real_submodules(module: &str) -> Result<BTreeSet<String>, String> {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -107,25 +106,10 @@ fn real_submodules(module: &str) -> Result<BTreeSet<String>, String> {
         None => (manifest.join("src"), module),
     };
     let relative = relative.trim_end_matches("::").replace("::", "/");
-    // A crate-root module declared with `#[path = "..."]` in `lib.rs` is the
-    // file the attribute names (task P4: `evidence`, whose file is
-    // `rtti/evidence.rs`). Only the line right before the declaration counts.
-    let declared = (!module.starts_with("remu64::") && !relative.contains('/'))
-        .then(|| std::fs::read_to_string(root.join("lib.rs")).ok())
-        .flatten()
-        .and_then(|lib| {
-            let lines: Vec<&str> = lib.lines().map(str::trim).collect();
-            let at = lines
-                .iter()
-                .position(|l| *l == format!("pub mod {relative};"))?;
-            let attribute = lines.get(at.checked_sub(1)?)?;
-            let path = attribute.strip_prefix("#[path = \"")?.strip_suffix("\"]")?;
-            Some(root.join(path))
-        });
-    for candidate in declared.into_iter().chain([
+    for candidate in [
         root.join(format!("{relative}.rs")),
         root.join(relative).join("mod.rs"),
-    ]) {
+    ] {
         if let Ok(source) = std::fs::read_to_string(&candidate) {
             return Ok(pub_mods_in(&source));
         }

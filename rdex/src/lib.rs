@@ -95,10 +95,9 @@ mod read_in_pieces;
 // Wave 6 task 6: type recovery (RTTI and class hierarchies for MSVC, Itanium
 // and Rust).
 pub mod rtti;
-// Class recovery P4: the evidence vocabulary every phase shares (the file is
-// under `rtti/`, as the plan asks; `rtti/mod.rs` belongs to task P2 while
-// both run, and the evidence reaches beyond RTTI), and the virtual-call query.
-#[path = "rtti/evidence.rs"]
+// Class recovery P4: the evidence vocabulary every phase shares (at the top
+// level: it names evidence for classes, objects, globals and prototypes, not
+// only RTTI), and the virtual-call query.
 pub mod evidence;
 pub mod virtual_calls;
 // Wave 6 task 8: dumps — call stacks, hidden modules, module images from disk,
