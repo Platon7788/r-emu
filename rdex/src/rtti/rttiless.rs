@@ -769,5 +769,56 @@ mod tests {
                 prop_assert!(without.rttiless.is_empty());
             }
         }
+
+        /// Review I5c: the crate's own callers that read `vtables` only
+        /// leave out the vtables without RTTI and keep the scan's cuts;
+        /// without the scan neither is there. The options say so in `==`
+        /// and `Debug`.
+        #[test]
+        fn the_crate_s_options_leave_out_what_their_callers_do_not_read() {
+            let tables = vec![
+                Table {
+                    slots: 2,
+                    offset: 0,
+                    object_after: true,
+                },
+                Table {
+                    slots: 3,
+                    offset: 8,
+                    object_after: false,
+                },
+            ];
+            let (module, _) = build(false, &tables);
+            let note = |info: &crate::rtti::TypeInfo, text: &str| {
+                info.diagnostics
+                    .entries
+                    .iter()
+                    .any(|e| e.message.contains(text))
+            };
+            let full = recover(
+                &module,
+                None,
+                &RecoverOptions::default(),
+                None,
+                &Checkpoint::never(),
+            )
+            .expect("recovers");
+            assert_eq!(full.rttiless.len(), 2);
+            assert!(note(&full, "vtable(s) without RTTI"));
+            let lean = RecoverOptions::default().without_rttiless();
+            let info = recover(&module, None, &lean, None, &Checkpoint::never()).expect("recovers");
+            assert!(info.rttiless.is_empty());
+            assert!(!note(&info, "vtable(s) without RTTI"));
+            assert!(note(&info, "the code scan decoded"), "the cuts are kept");
+            let bare = RecoverOptions::default().without_code_scan();
+            let info = recover(&module, None, &bare, None, &Checkpoint::never()).expect("recovers");
+            assert!(info.rttiless.is_empty());
+            assert!(!note(&info, "the code scan decoded"));
+            assert_ne!(lean, RecoverOptions::default());
+            assert_ne!(bare, RecoverOptions::default());
+            assert_ne!(lean, bare);
+            assert_eq!(lean, RecoverOptions::default().without_rttiless());
+            assert!(format!("{lean:?}").contains("skip_rttiless: true"));
+        }
     }
 }

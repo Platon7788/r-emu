@@ -1833,26 +1833,33 @@ pub(crate) fn recover(
             referenced.insert(value);
         }
     }
-    sink.note(
-        diagnostics::RTTI_SCAN_SUMMARY,
-        "code scan",
-        "code sections",
-        format!(
-            "the code scan decoded {} bytes and found {} data addresses that hold a code address and {} stores of an image address; {} code segment(s) not decoded because another code section maps the same bytes; {} absolute operand(s) name an address of the image, {} of them at a relocated site{}",
-            code.decoded,
-            code.referenced.len(),
-            code.stores.len(),
-            code.aliased,
-            code.absolute_operands,
-            code.relocated_operands,
-            match code.relocations_disowned {
-                Some((vouched, absolute)) => format!(
-                    " (the image's code relocations vouched for {vouched} of {absolute}, fewer than half: they are not this code's, and the scan was made again without them)"
-                ),
-                None => String::new(),
-            }
-        ),
-    );
+    if !options.skip_code_scan {
+        sink.note(
+            diagnostics::RTTI_SCAN_SUMMARY,
+            "code scan",
+            "code sections",
+            format!(
+                "the code scan decoded {} bytes and found {} data addresses that hold a code address and {} stores of an image address; {} code segment(s) not decoded because another code section maps the same bytes; {} absolute operand(s) name an address of the image, {} of them at a relocated site{}{}",
+                code.decoded,
+                code.referenced.len(),
+                code.stores.len(),
+                code.aliased,
+                code.absolute_operands,
+                code.relocated_operands,
+                match code.relocations_disowned {
+                    Some((vouched, absolute)) => format!(
+                        " (the image's code relocations vouched for {vouched} of {absolute}, fewer than half: they are not this code's, so every absolute operand counted)"
+                    ),
+                    None => String::new(),
+                },
+                if code.capped.is_some() {
+                    "; every count is of the bytes decoded before the ceiling below"
+                } else {
+                    ""
+                }
+            ),
+        );
+    }
     if let Some(ceiling) = code.capped {
         sink.degraded(
             diagnostics::RTTI_SCAN_SUMMARY,

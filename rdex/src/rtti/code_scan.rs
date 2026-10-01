@@ -1478,12 +1478,10 @@ mod tests {
         let checkpoint = Checkpoint::new(Some(&probe));
         let facts = scan_code(&sparse(600, 0x200), true, &checkpoint).expect("not cancelled");
         assert_eq!(facts.decoded, 600 * 0x200);
-        // One ask per segment, and the stride's over the 300 KiB.
-        assert!(
-            asked.load(Ordering::Relaxed) > 600,
-            "{} asks",
-            asked.load(Ordering::Relaxed)
-        );
+        // One ask per segment, and the stride's: one per 256 KiB of the
+        // 300 decoded (the stride's arithmetic survived the sweep while
+        // this said only "more than 600").
+        assert_eq!(asked.load(Ordering::Relaxed), 601);
         let yes: crate::cancel::CancelProbe = Arc::new(|| true);
         assert!(scan_code(&sparse(600, 0x200), true, &Checkpoint::new(Some(&yes))).is_err());
     }
@@ -1630,5 +1628,90 @@ mod tests {
         };
         let facts = scan(&m);
         assert_eq!(bases(&facts), [StoreBase::Other(0)]);
+    }
+
+    /// Review I5a: each operand's own site decides its vote, the
+    /// displacement's and the immediate's apart (the `&&`s survived).
+    #[test]
+    fn each_operand_votes_with_its_own_site() {
+        // mov dword ptr [0x402010], 0x402000: disp at 0x1002, imm at 0x1006
+        let mut code = vec![0xC7, 0x05];
+        code.extend_from_slice(&0x40_2010u32.to_le_bytes());
+        code.extend_from_slice(&VT.to_le_bytes());
+        code.push(0xC3);
+        for site in [0x1002, 0x1006] {
+            let mut m = module(false, code.clone());
+            m.code_relocations = Some(vec![site]);
+            let facts = scan(&m);
+            assert_eq!(
+                (facts.relocated_operands, facts.absolute_operands),
+                (1, 2),
+                "site {site:#x}"
+            );
+        }
+    }
+
+    /// Review I5b: an address whose word is not a code address, or points
+    /// past every section, is not referenced (the settled bits and the
+    /// section ranges survived the sweep).
+    #[test]
+    fn an_address_whose_word_is_not_code_is_not_named() {
+        let mut m = module(false, Vec::new());
+        // Word 40 holds zero; word 41 an address of the image past both
+        // sections (0x403800, inside SizeOfImage 0x4000).
+        let mut rdata = vec![0u8; 0x1000];
+        rdata[41 * 4..41 * 4 + 4].copy_from_slice(&0x40_3800u32.to_le_bytes());
+        rdata[42 * 4..42 * 4 + 4].copy_from_slice(&0x40_1800u32.to_le_bytes());
+        m.sections[1].bytes = SectionBytes::whole(Cow::Owned(rdata));
+        m.size_of_image = 0x4000;
+        // lea eax, [w40]; lea eax, [w41]; lea eax, [w42]; ret
+        let mut code = Vec::new();
+        for word in [40u32, 41, 42] {
+            code.extend_from_slice(&[0x8D, 0x05]);
+            code.extend_from_slice(&(0x40_2000 + word * 4).to_le_bytes());
+        }
+        code.push(0xC3);
+        let mut text = code;
+        text.resize(0x1000, 0xC3);
+        m.sections[0].bytes = SectionBytes::whole(Cow::Owned(text));
+        let facts = scan(&m);
+        let named: Vec<u64> = facts.referenced.iter().copied().collect();
+        assert_eq!(named, [0x40_2000 + 42 * 4]);
+    }
+
+    /// Review I5b: a word that points past a code section's end, or exactly
+    /// at it, is not a code address (the section ranges' end arithmetic
+    /// survived the sweep).
+    #[test]
+    fn a_word_past_a_code_section_is_not_code() {
+        let mut m = module(false, Vec::new());
+        // A second code section at 0x3000..0x3800, and words pointing at
+        // 0x403400 (inside it), 0x403800 (its end) and 0x403C00 (past it).
+        m.sections.push(SectionView {
+            name: ".text2".to_string(),
+            rva: 0x3000,
+            bytes: SectionBytes::whole(Cow::Owned(vec![0xC3; 0x800])),
+            is_code: true,
+            initialised: true,
+            scanned: false,
+            writable: false,
+        });
+        m.size_of_image = 0x4000;
+        let mut rdata = vec![0u8; 0x1000];
+        for (word, value) in [(50usize, 0x40_3400u32), (51, 0x40_3800), (52, 0x40_3C00)] {
+            rdata[word * 4..word * 4 + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        m.sections[1].bytes = SectionBytes::whole(Cow::Owned(rdata));
+        let mut code = Vec::new();
+        for word in [50u32, 51, 52] {
+            code.extend_from_slice(&[0x8D, 0x05]);
+            code.extend_from_slice(&(0x40_2000 + word * 4).to_le_bytes());
+        }
+        code.push(0xC3);
+        code.resize(0x1000, 0xC3);
+        m.sections[0].bytes = SectionBytes::whole(Cow::Owned(code));
+        let facts = scan(&m);
+        let named: Vec<u64> = facts.referenced.iter().copied().collect();
+        assert_eq!(named, [0x40_2000 + 50 * 4]);
     }
 }
