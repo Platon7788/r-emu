@@ -867,8 +867,8 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
     (
         "virtual_calls.rs",
         "n",
-        2,
-        "one entry per class of a TypeInfo already built (n = types.classes.len()): vtables_of and the inverted closure's counts",
+        3,
+        "one entry per class of a TypeInfo already built (n = types.classes.len()): vtables_of, the inverted closure's counts and the exported-class flags",
     ),
     (
         "virtual_calls.rs",
@@ -881,6 +881,12 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
         "total as usize",
         1,
         "the inverted closure itself: total is the sum of the transitive base lists the TypeInfo already holds (ClassHierarchy::all_bases), counted entry by entry",
+    ),
+    (
+        "virtual_calls.rs",
+        "types.classes.len()",
+        1,
+        "each class's key position, one per class of a TypeInfo already built (fix round 1: the exported-class flags)",
     ),
     (
         "virtual_calls.rs",

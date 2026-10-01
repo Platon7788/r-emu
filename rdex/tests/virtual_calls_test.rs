@@ -101,7 +101,7 @@ fn answered(
 fn rvas(w: &Witness, answer: &rdex::virtual_calls::VirtualCallAnswer) -> BTreeSet<u32> {
     let base = w.image.base();
     answer
-        .targets()
+        .targets_after_construction()
         .into_iter()
         .filter_map(|t| u32::try_from(t.wrapping_sub(base)).ok())
         .collect()
@@ -109,8 +109,11 @@ fn rvas(w: &Witness, answer: &rdex::virtual_calls::VirtualCallAnswer) -> BTreeSe
 
 /// Every call site of every pinned `/GR` witness binary, given its static
 /// type, is answered with every target the PDB names (containment), each
-/// candidate a target the PDB names (exactness), `Closed`, and every
-/// candidate `Proven`: RTTI states the whole hierarchy of these programs.
+/// candidate a target the PDB names (exactness), and every candidate
+/// `Proven`: RTTI states the whole hierarchy of these programs. Declared
+/// the whole program, the executable's answers are `Closed`; the exporting
+/// DLL's are open by `ExportedClass` (fix round 1, C1): a module importing
+/// its classes may subclass them.
 #[test]
 fn every_site_of_the_gr_witness_is_answered_exactly_and_closed() {
     for config in [
@@ -122,9 +125,11 @@ fn every_site_of_the_gr_witness_is_answered_exactly_and_closed() {
         let w = witness(config);
         let index = VirtualCallIndex::builder()
             .module_with_code(&w.types, SlotCode::of_image(&w.image))
+            .whole_program()
             .build();
         let sites = answered(&w, &index);
         assert!(!sites.is_empty(), "{config}: no typed site");
+        let exports = config.starts_with("exports");
         for (key, site, answer) in &sites {
             let set = rvas(&w, answer);
             assert!(
@@ -139,12 +144,26 @@ fn every_site_of_the_gr_witness_is_answered_exactly_and_closed() {
                 site.id,
                 site.targets
             );
-            assert_eq!(
-                answer.completeness,
-                Completeness::Closed,
-                "{config} site `{}`",
-                site.id
-            );
+            if exports {
+                assert!(
+                    answer
+                        .completeness
+                        .reasons()
+                        .iter()
+                        .all(|r| matches!(r, OpenReason::ExportedClass { .. })),
+                    "{config} site `{}`: {:?}",
+                    site.id,
+                    answer.completeness
+                );
+                assert!(!answer.completeness.is_closed());
+            } else {
+                assert_eq!(
+                    answer.completeness,
+                    Completeness::Closed,
+                    "{config} site `{}`",
+                    site.id
+                );
+            }
             for c in &answer.candidates {
                 assert_eq!(c.tier, Tier::Proven, "{config} site `{}`: {c:?}", site.id);
             }
@@ -310,7 +329,7 @@ fn a_missing_module_opens_every_answer_by_name() {
     for (_, _, answer) in answered(&w, &index) {
         let reasons = answer.completeness.reasons();
         assert!(
-            reasons.iter().any(|r| matches!(r, OpenReason::MissingModules { names, .. } if names == &["Engine.dll"])),
+            reasons.iter().any(|r| matches!(r, OpenReason::MissingModules { names, .. } if names[..] == ["Engine.dll".to_string()])),
             "{answer:?}"
         );
     }
@@ -338,7 +357,7 @@ fn build_many_answers_from_every_module() {
     assert!(by_id.candidates.is_empty());
     assert_eq!(
         by_id.completeness.reasons(),
-        &[OpenReason::ClassIdAcrossModules]
+        &[OpenReason::ClassIdAcrossModules, OpenReason::OpenWorld]
     );
 }
 
@@ -362,7 +381,7 @@ fn an_unknown_receiver_is_bounded_and_open() {
     assert!(
         matches!(
             cut.completeness.reasons(),
-            [OpenReason::UnknownReceiver { total: t, truncated: true, .. }] if *t == total
+            [OpenReason::UnknownReceiver { total: t, truncated: true, .. }, OpenReason::OpenWorld] if *t == total
         ),
         "{:?}",
         cut.completeness
@@ -372,44 +391,100 @@ fn an_unknown_receiver_is_bounded_and_open() {
     }
 }
 
-/// The key of every class of the exporting witness that is reached both
-/// ways — by its RTTI name and through an exported member's class — is
-/// the same bytes (VectRE sign-off, addition 1).
-#[test]
-fn rtti_name_and_mangled_member_give_one_key_on_every_witness_class_with_both() {
-    let mut compared = 0usize;
-    for config in ["exports-x86-gr-o2"] {
-        let w = witness(config);
-        let exports = rdex::pe_exports::read_pe_exports(&w.image).expect("exports");
-        for class in &w.types.classes {
-            let rtti = PersistableClassKey::RttiName(class.raw_name.clone())
-                .key_bytes()
-                .unwrap_or_else(|e| panic!("{}: {e}", class.raw_name));
-            let wanted = eval::squeeze(&class.name);
-            for export in &exports {
-                for name in export.names() {
-                    let key = PersistableClassKey::MangledClass(name.to_string());
-                    let Ok(member_class) = key.class_name() else {
-                        continue;
-                    };
-                    if eval::squeeze(&member_class.to_string()) != wanted {
-                        continue;
-                    }
-                    assert_eq!(
-                        key.key_bytes().expect("the member's class has a key"),
-                        rtti,
-                        "{config}: `{name}` and `{}` name one class and must have one key",
-                        class.raw_name
-                    );
-                    compared += 1;
-                }
-            }
+/// The key of every class that is reached both ways — by its RTTI name and
+/// through an exported member's class — is the same bytes (VectRE sign-off,
+/// addition 1). Each export is demangled once and joined to the classes by
+/// display name, so a real image's tens of thousands of exports cost one
+/// pass. Returns how many (member, class) pairs it compared.
+fn keys_agree(label: &str, image: &PeImage, types: &rdex::rtti::TypeInfo) -> usize {
+    let exports = rdex::pe_exports::read_pe_exports(image).expect("exports");
+    let mut by_class: std::collections::HashMap<String, Vec<(String, Vec<u8>)>> =
+        std::collections::HashMap::new();
+    for export in &exports {
+        for name in export.names() {
+            let key = PersistableClassKey::MangledClass(name.to_string());
+            let Ok(member_class) = key.class_name() else {
+                continue;
+            };
+            let bytes = key.key_bytes().expect("the member's class has a key");
+            by_class
+                .entry(eval::squeeze(&member_class.to_string()))
+                .or_default()
+                .push((name.to_string(), bytes));
         }
     }
+    let mut compared = 0usize;
+    for class in &types.classes {
+        let Ok(rtti) = PersistableClassKey::RttiName(class.raw_name.clone()).key_bytes() else {
+            continue;
+        };
+        for (name, bytes) in by_class
+            .get(&eval::squeeze(&class.name))
+            .into_iter()
+            .flatten()
+        {
+            assert_eq!(
+                bytes, &rtti,
+                "{label}: `{name}` and `{}` name one class and must have one key",
+                class.raw_name
+            );
+            compared += 1;
+        }
+    }
+    compared
+}
+
+#[test]
+fn rtti_name_and_mangled_member_give_one_key_on_every_witness_class_with_both() {
+    let w = witness("exports-x86-gr-o2");
+    let compared = keys_agree("exports-x86-gr-o2", &w.image, &w.types);
     assert!(
         compared >= 13,
         "only {compared} (member, class) pairs compared: the exporting witness exports members of 13 classes"
     );
+}
+
+/// The same on an x64 build of the exporting witness (unpinned: built by
+/// `cargo xtask class-witness` under `target/class-witness/`) and on the
+/// host's real `msvcp140.dll` at both widths, a shipped image that both
+/// states RTTI and exports its classes' members by name (`mfc140u.dll`
+/// exports by ordinal only). A host without them skips by name.
+#[test]
+fn rtti_name_and_mangled_member_give_one_key_on_x64_and_a_real_image() {
+    let built = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("target")
+        .join("class-witness")
+        .join("exports-x64-gr-o2")
+        .join("exports.dll");
+    let mut inputs: Vec<(String, PathBuf, usize)> = vec![
+        ("exports-x64-gr-o2".into(), built, 13),
+        (
+            "System32 msvcp140.dll".into(),
+            PathBuf::from("C:/Windows/System32/msvcp140.dll"),
+            100,
+        ),
+        (
+            "SysWOW64 msvcp140.dll".into(),
+            PathBuf::from("C:/Windows/SysWOW64/msvcp140.dll"),
+            100,
+        ),
+    ];
+    inputs.retain(|(label, path, _)| {
+        let there = path.is_file();
+        if !there {
+            eprintln!("{label}: not on this host ({}), skipped", path.display());
+        }
+        there
+    });
+    for (label, path, floor) in inputs {
+        let bytes = std::fs::read(&path).expect("read");
+        let image = PeImage::load(&bytes).expect("loads");
+        let types = rdex::rtti::recover_types(&image, None).expect("types");
+        let compared = keys_agree(&label, &image, &types);
+        eprintln!("{label}: {compared} (member, class) pairs agree");
+        assert!(compared >= floor, "{label}: only {compared} pairs compared");
+    }
 }
 
 /// The class key's bytes at [`CLASS_KEY_VERSION`] 1, written by hand from
@@ -568,4 +643,113 @@ fn a_new_field_is_decided_for_the_class_key() {
         (CLASS_KEY_VERSION, digest),
         "the class key's structure moved (a field or variant was added, removed or renamed). Decide whether it joins the class key: if it does, encode it in `PersistableClassKey::key_bytes`, bump CLASS_KEY_VERSION and write the new GOLDEN_CLASS_KEYS; if not, name it under the key's \"Left out\" list. Then pin the new shape here as (CLASS_KEY_VERSION, {digest:#x})."
     );
+}
+
+/// Fix round 1, C1: an index is never the whole program unless the caller
+/// says so. One image built alone answers every query `Open` with
+/// `OpenWorld`, the same candidates as when declared whole; a module added
+/// without code exports nothing as far as the index knows.
+#[test]
+fn one_image_is_an_open_world_until_declared_whole() {
+    let w = witness("witness-x64-gr-o2");
+    let open = VirtualCallIndex::build(&w.types);
+    let whole = VirtualCallIndex::builder()
+        .module(&w.types)
+        .whole_program()
+        .build();
+    let types = site_types();
+    let mut asked = 0;
+    for site in w.truth.sites.iter().filter(|s| s.call.is_some()) {
+        let (Some(slot), Some(key)) = (
+            site.slot,
+            types.0.get(&("witness".to_string(), site.id.clone())),
+        ) else {
+            continue;
+        };
+        let q = VirtualCallQuery::new(receiver_of(key), SlotRef::Primary { index: slot });
+        let (a, b) = (open.resolve(&q), whole.resolve(&q));
+        assert_eq!(a.candidates, b.candidates, "site `{}`", site.id);
+        assert_eq!(
+            a.completeness.reasons(),
+            &[OpenReason::OpenWorld],
+            "site `{}`",
+            site.id
+        );
+        assert!(
+            b.completeness.is_closed(),
+            "site `{}`: {:?}",
+            site.id,
+            b.completeness
+        );
+        asked += 1;
+    }
+    assert_eq!(asked, 13);
+}
+
+/// Fix round 1 (minor): a call through a **secondary** vfptr, asked as
+/// `SlotRef::AtVfptr`, scored against the PDB truth. For every class of the
+/// pinned `/GR` builds that RTTI says nothing derives from and that has a
+/// vtable at a non-zero subobject offset, every slot of that vtable asked
+/// at that offset answers exactly the slot the truth records there (the
+/// slot's own value, a thunk before it is followed).
+#[test]
+fn a_call_through_a_secondary_vfptr_answers_the_truths_slot() {
+    let mut asked = 0usize;
+    for config in [
+        "witness-x64-gr-od",
+        "witness-x64-gr-o2",
+        "witness-x86-gr-o2",
+    ] {
+        let w = witness(config);
+        let base = w.image.base();
+        let index = VirtualCallIndex::builder()
+            .module_with_code(&w.types, SlotCode::of_image(&w.image))
+            .whole_program()
+            .build();
+        for class in &w.types.classes {
+            if !w.types.hierarchy.derived_of(class.id).is_empty() {
+                continue;
+            }
+            for vt in class.vtables.iter().map(|v| w.types.vtable(*v)) {
+                if vt.subobject_offset <= 0 {
+                    continue;
+                }
+                let rva = u32::try_from(vt.va - base).expect("an rva");
+                for i in 0..vt.slots.len() as u32 {
+                    let truth: BTreeSet<u32> = w
+                        .truth
+                        .slots
+                        .range((rva, i, 0)..=(rva, i, u32::MAX))
+                        .map(|&(_, _, t)| t)
+                        .collect();
+                    if truth.is_empty() {
+                        continue;
+                    }
+                    let answer = index.resolve(&VirtualCallQuery::new(
+                        Receiver::Class(ClassKey::RttiName(class.raw_name.clone())),
+                        SlotRef::AtVfptr {
+                            vfptr_offset: u32::try_from(vt.subobject_offset).expect("offset"),
+                            index: i,
+                        },
+                    ));
+                    let got: BTreeSet<u32> = answer
+                        .candidates
+                        .iter()
+                        .map(|c| u32::try_from(c.slot_value - base).expect("an rva"))
+                        .collect();
+                    assert_eq!(
+                        got, truth,
+                        "{config}: {} at vfptr {:#x}, slot {i}",
+                        class.name, vt.subobject_offset
+                    );
+                    assert!(answer.completeness.is_closed(), "{answer:?}");
+                    asked += 1;
+                }
+            }
+        }
+    }
+    // Stream's Writable vftable and Widget's IGadget vftable, at least, at
+    // three builds.
+    assert!(asked >= 3 * 4, "only {asked} secondary-vfptr slots asked");
+    eprintln!("{asked} secondary-vfptr slots answered as the truth records");
 }

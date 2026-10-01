@@ -12,6 +12,7 @@ witness-x64-gr-od	slot-protos	none	truth=66	claims=0	matched=0
 witness-x64-gr-od	slots	rtti	truth=71	claims=71	matched=71
 witness-x64-gr-od	vbase-pmd	rtti	truth=2	claims=2	matched=2
 witness-x64-gr-od	vcall-closed	resolve+truth-type	truth=13	claims=13	matched=13
+witness-x64-gr-od	vcall-closed-wrong	resolve+truth-type	truth=13	claims=13	matched=0
 witness-x64-gr-od	vcall-contained	export+type	truth=13	claims=0	matched=0
 witness-x64-gr-od	vcall-contained	none	truth=13	claims=0	matched=0
 witness-x64-gr-od	vcall-contained	resolve+truth-type	truth=13	claims=13	matched=13
@@ -41,6 +42,7 @@ witness-x64-gr-o2	slot-protos	none	truth=66	claims=0	matched=0
 witness-x64-gr-o2	slots	rtti	truth=71	claims=71	matched=71
 witness-x64-gr-o2	vbase-pmd	rtti	truth=2	claims=2	matched=2
 witness-x64-gr-o2	vcall-closed	resolve+truth-type	truth=13	claims=13	matched=13
+witness-x64-gr-o2	vcall-closed-wrong	resolve+truth-type	truth=13	claims=13	matched=0
 witness-x64-gr-o2	vcall-contained	export+type	truth=13	claims=0	matched=0
 witness-x64-gr-o2	vcall-contained	none	truth=13	claims=0	matched=0
 witness-x64-gr-o2	vcall-contained	resolve+truth-type	truth=13	claims=13	matched=13
@@ -70,6 +72,7 @@ witness-x64-nogr-o2	slot-protos	none	truth=66	claims=0	matched=0
 witness-x64-nogr-o2	slots	rtti	truth=66	claims=7	matched=7
 witness-x64-nogr-o2	vbase-pmd	rtti	truth=2	claims=0	matched=0
 witness-x64-nogr-o2	vcall-closed	resolve+truth-type	truth=13	claims=13	matched=0
+witness-x64-nogr-o2	vcall-closed-wrong	resolve+truth-type	truth=13	claims=0	matched=0
 witness-x64-nogr-o2	vcall-contained	export+type	truth=13	claims=0	matched=0
 witness-x64-nogr-o2	vcall-contained	none	truth=13	claims=0	matched=0
 witness-x64-nogr-o2	vcall-contained	resolve+truth-type	truth=13	claims=0	matched=0
@@ -99,6 +102,7 @@ witness-x86-gr-o2	slot-protos	none	truth=66	claims=0	matched=0
 witness-x86-gr-o2	slots	rtti	truth=71	claims=71	matched=71
 witness-x86-gr-o2	vbase-pmd	rtti	truth=2	claims=2	matched=2
 witness-x86-gr-o2	vcall-closed	resolve+truth-type	truth=13	claims=13	matched=13
+witness-x86-gr-o2	vcall-closed-wrong	resolve+truth-type	truth=13	claims=13	matched=0
 witness-x86-gr-o2	vcall-contained	export+type	truth=13	claims=0	matched=0
 witness-x86-gr-o2	vcall-contained	none	truth=13	claims=0	matched=0
 witness-x86-gr-o2	vcall-contained	resolve+truth-type	truth=13	claims=13	matched=13
@@ -128,6 +132,7 @@ witness-x86-nogr-od	slot-protos	none	truth=66	claims=0	matched=0
 witness-x86-nogr-od	slots	rtti	truth=71	claims=7	matched=7
 witness-x86-nogr-od	vbase-pmd	rtti	truth=2	claims=0	matched=0
 witness-x86-nogr-od	vcall-closed	resolve+truth-type	truth=13	claims=13	matched=0
+witness-x86-nogr-od	vcall-closed-wrong	resolve+truth-type	truth=13	claims=0	matched=0
 witness-x86-nogr-od	vcall-contained	export+type	truth=13	claims=0	matched=0
 witness-x86-nogr-od	vcall-contained	none	truth=13	claims=0	matched=0
 witness-x86-nogr-od	vcall-contained	resolve+truth-type	truth=13	claims=0	matched=0
@@ -157,6 +162,7 @@ witness-x86-nogr-o2	slot-protos	none	truth=66	claims=0	matched=0
 witness-x86-nogr-o2	slots	rtti	truth=66	claims=7	matched=7
 witness-x86-nogr-o2	vbase-pmd	rtti	truth=2	claims=0	matched=0
 witness-x86-nogr-o2	vcall-closed	resolve+truth-type	truth=13	claims=13	matched=0
+witness-x86-nogr-o2	vcall-closed-wrong	resolve+truth-type	truth=13	claims=0	matched=0
 witness-x86-nogr-o2	vcall-contained	export+type	truth=13	claims=0	matched=0
 witness-x86-nogr-o2	vcall-contained	none	truth=13	claims=0	matched=0
 witness-x86-nogr-o2	vcall-contained	resolve+truth-type	truth=13	claims=0	matched=0
@@ -185,7 +191,8 @@ exports-x86-gr-o2	fields	none	truth=19	claims=0	matched=0
 exports-x86-gr-o2	slot-protos	none	truth=50	claims=0	matched=0
 exports-x86-gr-o2	slots	rtti	truth=67	claims=67	matched=67
 exports-x86-gr-o2	vbase-pmd	rtti	truth=0	claims=0	matched=0
-exports-x86-gr-o2	vcall-closed	resolve+truth-type	truth=4	claims=4	matched=4
+exports-x86-gr-o2	vcall-closed	resolve+truth-type	truth=4	claims=4	matched=0
+exports-x86-gr-o2	vcall-closed-wrong	resolve+truth-type	truth=4	claims=0	matched=0
 exports-x86-gr-o2	vcall-contained	export+type	truth=4	claims=4	matched=4
 exports-x86-gr-o2	vcall-contained	none	truth=4	claims=0	matched=0
 exports-x86-gr-o2	vcall-contained	resolve+truth-type	truth=4	claims=4	matched=4
@@ -215,6 +222,7 @@ exports-x86-nogr-od	slot-protos	none	truth=50	claims=0	matched=0
 exports-x86-nogr-od	slots	rtti	truth=67	claims=7	matched=7
 exports-x86-nogr-od	vbase-pmd	rtti	truth=0	claims=0	matched=0
 exports-x86-nogr-od	vcall-closed	resolve+truth-type	truth=4	claims=4	matched=0
+exports-x86-nogr-od	vcall-closed-wrong	resolve+truth-type	truth=4	claims=0	matched=0
 exports-x86-nogr-od	vcall-contained	export+type	truth=4	claims=4	matched=0
 exports-x86-nogr-od	vcall-contained	none	truth=4	claims=0	matched=0
 exports-x86-nogr-od	vcall-contained	resolve+truth-type	truth=4	claims=0	matched=0
@@ -244,6 +252,7 @@ exports-x86-nogr-o2	slot-protos	none	truth=50	claims=0	matched=0
 exports-x86-nogr-o2	slots	rtti	truth=67	claims=7	matched=7
 exports-x86-nogr-o2	vbase-pmd	rtti	truth=0	claims=0	matched=0
 exports-x86-nogr-o2	vcall-closed	resolve+truth-type	truth=4	claims=4	matched=0
+exports-x86-nogr-o2	vcall-closed-wrong	resolve+truth-type	truth=4	claims=0	matched=0
 exports-x86-nogr-o2	vcall-contained	export+type	truth=4	claims=4	matched=0
 exports-x86-nogr-o2	vcall-contained	none	truth=4	claims=0	matched=0
 exports-x86-nogr-o2	vcall-contained	resolve+truth-type	truth=4	claims=0	matched=0

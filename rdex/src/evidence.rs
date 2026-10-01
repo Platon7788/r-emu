@@ -178,8 +178,10 @@ pub enum ProofStep {
         derived: ClassId,
         /// The base class.
         base: ClassId,
-        /// The base subobject's offset in a complete object of `derived`.
-        offset: i64,
+        /// The base subobject's offset in a complete object of `derived`;
+        /// `None` when the image does not settle it (an MSVC virtual base
+        /// with no vftable to pair it with).
+        offset: Option<i64>,
     },
     /// The vtable serves the subobject at `subobject_offset` of its class
     /// (MSVC `COL.offset`; Itanium `-offset_to_top`).
@@ -212,6 +214,15 @@ pub enum ProofStep {
         /// For a vtordisp thunk, the offset below `this` of the 32-bit
         /// displacement it also subtracts; `None` for an adjustor thunk.
         vtordisp_offset: Option<i32>,
+        /// Where it jumps.
+        to: u64,
+    },
+    /// The slot's code is a plain jump (an incremental-link stub): the
+    /// function a call reaches is where it jumps.
+    #[non_exhaustive]
+    JumpStubFollowed {
+        /// The stub's address (the slot's value).
+        from: u64,
         /// Where it jumps.
         to: u64,
     },
@@ -282,6 +293,7 @@ impl ProofStep {
             ProofStep::VtableSubobject { .. } => "vtable.subobject",
             ProofStep::VtableSlot { .. } => "vtable.slot",
             ProofStep::ThunkFollowed { .. } => "thunk.followed",
+            ProofStep::JumpStubFollowed { .. } => "stub.followed",
             ProofStep::ImportStub { .. } => "import.stub",
             ProofStep::SubobjectUnresolved { .. } => "layout.unresolved",
             ProofStep::AmbiguousVtable { .. } => "vtable.ambiguous",
@@ -304,11 +316,18 @@ impl fmt::Display for ProofStep {
                 derived,
                 base,
                 offset,
-            } => write!(
-                f,
-                "RTTI states that class {} has class {} as a base subobject at offset {offset:#x}",
-                derived.0, base.0
-            ),
+            } => match offset {
+                Some(offset) => write!(
+                    f,
+                    "RTTI states that class {} has class {} as a base subobject at offset {offset:#x}",
+                    derived.0, base.0
+                ),
+                None => write!(
+                    f,
+                    "RTTI states that class {} has class {} as a base subobject, at an offset the image does not settle",
+                    derived.0, base.0
+                ),
+            },
             ProofStep::VtableSubobject {
                 vtable,
                 subobject_offset,
@@ -337,6 +356,10 @@ impl fmt::Display for ProofStep {
                     "the code at {from:#x} subtracts the vtordisp at `this - {at}`, adjusts `this` by {delta} and jumps to {to:#x}"
                 ),
             },
+            ProofStep::JumpStubFollowed { from, to } => write!(
+                f,
+                "the code at {from:#x} is a jump to {to:#x}, the function a call reaches"
+            ),
             ProofStep::ImportStub { stub, iat } => write!(
                 f,
                 "the code at {stub:#x} jumps through the import address table slot at {iat:#x}"
@@ -385,7 +408,7 @@ mod tests {
                 ProofStep::RttiHierarchy {
                     derived: c,
                     base: ClassId(0),
-                    offset: 8,
+                    offset: Some(8),
                 },
                 "rtti.hierarchy",
             ),
@@ -421,6 +444,13 @@ mod tests {
                 "import.stub",
             ),
             (
+                ProofStep::JumpStubFollowed {
+                    from: 0x10,
+                    to: 0x40,
+                },
+                "stub.followed",
+            ),
+            (
                 ProofStep::SubobjectUnresolved { class: c },
                 "layout.unresolved",
             ),
@@ -446,7 +476,7 @@ mod tests {
                 "{sentence:?}"
             );
         }
-        assert_eq!(pinned.len(), 13, "a new step is pinned here with its id");
+        assert_eq!(pinned.len(), 14, "a new step is pinned here with its id");
     }
 
     #[test]

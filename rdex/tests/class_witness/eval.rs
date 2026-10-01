@@ -550,9 +550,15 @@ pub fn answers(image: &PeImage) -> Answers {
         Err(e) => out.notes.push(format!("pointer_tables: {e}")),
     }
     out.image_base = base;
+    // A witness program is the whole program: one image, its classes
+    // subclassed by nothing outside it, except where it exports them (the
+    // exporting DLL), which the index reads from the image's export table
+    // and answers `ExportedClass`. Declared, since the index never assumes
+    // it (task P4 fix round 1, C1).
     out.index = types.as_ref().map(|types| {
         VirtualCallIndex::builder()
             .module_with_code(types, SlotCode::of_image(image))
+            .whole_program()
             .build()
     });
     out
@@ -877,18 +883,25 @@ impl TypeMode<'_> {
 ///   summed (the mean set size is matched / claims).
 /// * `vcall-closed`: truth is the same sites, claims the answered ones,
 ///   matched those answered `Closed`.
+/// * `vcall-closed-wrong` (fix round 1, I4): truth is the same sites,
+///   claims those answered `Closed`, matched those answered `Closed` whose
+///   target set does **not** contain every true target. Every match is a
+///   wrong fact; the figure must be 0.
 ///
-/// The target set is [`VirtualCallAnswer::targets`]: the targets a call on
-/// a constructed object reaches — `_purecall`, imports and abstract
+/// The target set is
+/// [`VirtualCallAnswer::targets_after_construction`]: the targets a call on
+/// a constructed object reaches (the witness's sites run outside
+/// constructors and destructors), `_purecall`, imports and abstract
 /// classes' own vtables left out. A site's static type is its class key
 /// (`Shape@cw@@`) handed in as the RTTI name `.?AV<key>`; the class
 /// keyword does not enter the key, so `V` serves for a `struct` too.
 ///
-/// [`VirtualCallAnswer::targets`]: rdex::virtual_calls::VirtualCallAnswer::targets
+/// [`VirtualCallAnswer::targets_after_construction`]: rdex::virtual_calls::VirtualCallAnswer::targets_after_construction
 pub fn score_resolve(truth: &Truth, answers: &Answers, mode: TypeMode<'_>) -> Scores {
     let mut s = Scores::new();
     let source = mode.source();
-    let (mut exact, mut contained, mut size, mut closed) = (
+    let (mut exact, mut contained, mut size, mut closed, mut closed_wrong) = (
+        Count::default(),
         Count::default(),
         Count::default(),
         Count::default(),
@@ -921,6 +934,7 @@ pub fn score_resolve(truth: &Truth, answers: &Answers, mode: TypeMode<'_>) -> Sc
         exact.truth += 1;
         contained.truth += 1;
         closed.truth += 1;
+        closed_wrong.truth += 1;
         let (Some(receiver), Some(index)) = (receiver, answers.index.as_ref()) else {
             continue;
         };
@@ -929,12 +943,16 @@ pub fn score_resolve(truth: &Truth, answers: &Answers, mode: TypeMode<'_>) -> Sc
             SlotRef::Primary { index: slot },
         ));
         let set: BTreeSet<u32> = answer
-            .targets()
+            .targets_after_construction()
             .into_iter()
             .filter_map(|t| u32::try_from(t.wrapping_sub(answers.image_base)).ok())
             .collect();
         closed.claims += 1;
         closed.matched += usize::from(answer.completeness.is_closed());
+        if answer.completeness.is_closed() {
+            closed_wrong.claims += 1;
+            closed_wrong.matched += usize::from(!site.contained_in(&set));
+        }
         if set.is_empty() {
             continue;
         }
@@ -950,6 +968,7 @@ pub fn score_resolve(truth: &Truth, answers: &Answers, mode: TypeMode<'_>) -> Sc
         ("vcall-contained", contained),
         ("vcall-setsize", size),
         ("vcall-closed", closed),
+        ("vcall-closed-wrong", closed_wrong),
     ] {
         s.insert((metric.to_string(), source.to_string()), count);
     }

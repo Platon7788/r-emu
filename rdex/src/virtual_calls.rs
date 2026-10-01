@@ -59,8 +59,9 @@
 //! [`CLASS_KEY_VERSION`]; [`ClassKey::Id`] is an index into one
 //! [`TypeInfo`] and has no bytes, by type.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::Arc;
 
 use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind, Register};
 use remu64::memory::MemoryTrait;
@@ -70,6 +71,7 @@ use crate::demangle::msvc_signature::{
     KEY_VERSION, MsvcName, MsvcSymbol, MsvcType, NameComponent, PointerType, TemplateArgument,
 };
 use crate::evidence::{ProofStep, Tier};
+use crate::limits::{MAX_ECHO, MAX_KEY_TEXT, MAX_STUB_HOPS};
 use crate::pe_image::PeImage;
 use crate::rtti::{BaseOffset, ClassId, HierarchyStatus, SlotKind, TypeInfo, VTableId, VTableKind};
 
@@ -458,8 +460,7 @@ fn class_name_of_member(symbol: &str) -> Result<MsvcName, ClassKeyRefusal> {
     if crate::demangle::msvc(shorter).is_ok_and(|text| text == structured.name) {
         return Err(ClassKeyRefusal::NoStructure {
             text: symbol.to_string(),
-            reason: "bytes follow the complete name: the demangler read a prefix of it"
-                .to_string(),
+            reason: "bytes follow the complete name: the demangler read a prefix of it".to_string(),
         });
     }
     match structured.structure {
@@ -681,14 +682,28 @@ pub struct VirtualTarget {
 #[non_exhaustive]
 pub enum Completeness {
     /// Every class that derives from the receiver is known to the index,
-    /// every module of the process is in it, and each such class's vtable
-    /// for the receiver's subobject was found.
+    /// and each such class's vtable for the receiver's subobject was found
+    /// with the slot in it. Reachable only for an index the caller declared
+    /// to be the whole program
+    /// ([`VirtualCallIndexBuilder::whole_program`]), where no module of
+    /// the process is missing and no class in the answer is exported for
+    /// subclassing.
     ///
-    /// Relative to what RTTI states: a module that mixes `/GR` and `/GR-`
-    /// translation units, with a class of its own among the `/GR` ones,
-    /// hides the `/GR-` classes' vtables, and nothing in RTTI says so. The
-    /// RTTI-less vtables of plan P2 are what closes that; until then it is
-    /// the one way `Closed` can be wrong on a well-formed image.
+    /// **Relative to what RTTI states.** A module that mixes `/GR` and
+    /// `/GR-` code can hide its `/GR-` classes' vtables, and nothing in RTTI
+    /// says so. The index sees only one shape of this: a module whose RTTI
+    /// is only the C++ runtime's (`type_info` and `std::`), which it answers
+    /// [`OpenReason::NoRtti`]. Two shapes it does not see:
+    /// - a `/GR-` program linked against a static library built `/GR`, or
+    ///   one that drags in RTTI'd runtime code outside `std::` (ConcRT's
+    ///   `Concurrency::` classes behind `std::mutex` under `/MT`, a
+    ///   third-party library);
+    /// - a `/GR` module with a few `/GR-` translation units.
+    ///
+    /// In both, the module states RTTI for some classes, and its `/GR-`
+    /// subclasses are invisible. The RTTI-less vtables of plan P2 are what
+    /// closes this; until then it is the way `Closed` can be wrong on a
+    /// well-formed image.
     Closed,
     /// The candidate list is a lower bound: derived classes may exist that
     /// the index cannot see. Every reason that applies is named.
@@ -721,14 +736,55 @@ impl Completeness {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum OpenReason {
+    /// The index was not declared to be the whole program
+    /// ([`VirtualCallIndexBuilder::whole_program`]): its modules are what
+    /// the caller handed in, and a module outside them may subclass the
+    /// receiver. Every answer of such an index carries it.
+    OpenWorld,
     /// The process loaded modules the index was not built from
     /// ([`VirtualCallIndexBuilder::missing_module`]): a class there may
     /// derive from the receiver.
     #[non_exhaustive]
     MissingModules {
-        /// Their names, as the builder was told them.
-        names: Vec<String>,
+        /// Their names, as the builder was told them (shared, not copied
+        /// per answer).
+        names: Arc<[String]>,
     },
+    /// Classes in the answer (the receiver or a class derived from it) are
+    /// exported for subclassing (a `??_7` vftable or a member function in
+    /// a module's export table): a module that imports them may derive
+    /// from them, even when the index is the whole program.
+    #[non_exhaustive]
+    ExportedClass {
+        /// The module, by build index.
+        module: usize,
+        /// The exported classes.
+        classes: Vec<ClassId>,
+    },
+    /// A class in the answer has a vtable for the receiver's subobject
+    /// whose slot run is shorter than the slot asked, and the run's end is
+    /// not the next recognised vtable header: the scan cut it (a ceiling,
+    /// the image's slot budget, a word that is not code, a word outside
+    /// the module, a word the CFG table does not list). Its target is not
+    /// in the list.
+    #[non_exhaustive]
+    SlotRunCut {
+        /// The module, by build index.
+        module: usize,
+        /// The classes.
+        classes: Vec<ClassId>,
+    },
+    /// The slot is past the end of the static type's own vtable at the
+    /// vfptr asked: either the static type is not what the dataflow says,
+    /// or the scan cut that vtable short. Every candidate is at most
+    /// [`Tier::Inferred`].
+    #[non_exhaustive]
+    SlotBeyondStaticType {
+        /// How many slots the static type's own vtable has.
+        run_len: usize,
+    },
+    /// [`Receiver::OneOf`] with no class: nothing to answer for.
+    EmptyReceiverSet,
     /// No static type: the candidates are every vtable with the slot.
     #[non_exhaustive]
     UnknownReceiver {
@@ -787,12 +843,32 @@ pub enum OpenReason {
 impl fmt::Display for OpenReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            OpenReason::OpenWorld => f.write_str(
+                "the index was not declared to be the whole program: a module outside it may subclass the receiver",
+            ),
             OpenReason::MissingModules { names } => write!(
                 f,
                 "the index was not built from every module of the process: {} missing ({})",
                 names.len(),
                 names.join(", ")
             ),
+            OpenReason::ExportedClass { module, classes } => write!(
+                f,
+                "in module {module}, {} class(es) in the answer are exported, and a module importing them may subclass them",
+                classes.len()
+            ),
+            OpenReason::SlotRunCut { module, classes } => write!(
+                f,
+                "in module {module}, {} class(es) have a vtable for the receiver's subobject that the scan cut before the slot",
+                classes.len()
+            ),
+            OpenReason::SlotBeyondStaticType { run_len } => write!(
+                f,
+                "the slot is past the static type's own vtable, which has {run_len} slot(s)"
+            ),
+            OpenReason::EmptyReceiverSet => {
+                f.write_str("the receiver is a union of no class")
+            }
             OpenReason::UnknownReceiver { total, truncated } => write!(
                 f,
                 "no static type: {total} vtable(s) have the slot{}",
@@ -856,18 +932,30 @@ pub struct VirtualCallAnswer {
 }
 
 impl VirtualCallAnswer {
-    /// The distinct targets a call on a constructed object can reach,
-    /// ascending: the targets of the candidates that have one, those of
-    /// abstract classes' vtables ([`VirtualTarget::abstract_vtable`]) left
-    /// out. The set a call graph draws edges to.
+    /// The distinct targets of every candidate that has one, ascending:
+    /// what a call through the slot can reach at any time, including while
+    /// an object is being constructed or destroyed, when its vptr points
+    /// at an abstract base's own vtable. The sound set for a call graph.
     #[must_use]
     pub fn targets(&self) -> Vec<u64> {
-        let mut out: Vec<u64> = self
-            .candidates
-            .iter()
-            .filter(|c| !c.abstract_vtable)
-            .filter_map(|c| c.target)
-            .collect();
+        Self::distinct(self.candidates.iter())
+    }
+
+    /// The distinct targets a call on a **fully constructed** object can
+    /// reach, ascending: [`targets`](Self::targets) without the candidates
+    /// of abstract classes' own vtables ([`VirtualTarget::abstract_vtable`]).
+    ///
+    /// **Not sound for a call inside a constructor or a destructor** (of the
+    /// abstract class or one of its bases): there the vptr does point at
+    /// that vtable. Ask for this set only where the call site is known to
+    /// run outside those.
+    #[must_use]
+    pub fn targets_after_construction(&self) -> Vec<u64> {
+        Self::distinct(self.candidates.iter().filter(|c| !c.abstract_vtable))
+    }
+
+    fn distinct<'a>(candidates: impl Iterator<Item = &'a VirtualTarget>) -> Vec<u64> {
+        let mut out: Vec<u64> = candidates.filter_map(|c| c.target).collect();
         out.sort_unstable();
         out.dedup();
         out
@@ -884,9 +972,9 @@ struct SlotEntry {
     value: u64,
     kind: VirtualSlotKind,
     target: Option<u64>,
-    /// The step that says how the target was reached from the value (a
-    /// thunk followed, an import stub).
-    how: Option<ProofStep>,
+    /// The steps that say how the target was reached from the value (a
+    /// jump stub followed, a thunk followed, an import stub), in order.
+    how: Vec<ProofStep>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -931,6 +1019,9 @@ struct ModuleIndex {
     no_rtti: bool,
     /// Classes whose bases RTTI does not state completely.
     incomplete: usize,
+    /// `exported[class]`: the module exports the class's vftable or a
+    /// member of it (known only when its [`SlotCode`] named its exports).
+    exported: Vec<bool>,
 }
 
 /// The virtual-call index over one image or one process's modules. Built
@@ -946,7 +1037,9 @@ struct ModuleIndex {
 #[derive(Debug, Clone)]
 pub struct VirtualCallIndex {
     modules: Vec<ModuleIndex>,
-    missing: Vec<String>,
+    missing: Arc<[String]>,
+    /// The caller declared the modules to be the whole program.
+    whole_program: bool,
     /// Each distinct class key, as a position in `roots`.
     by_key: HashMap<LookupKey, usize>,
     /// Each class's RTTI name as the image spells it, as a position in
@@ -958,11 +1051,13 @@ pub struct VirtualCallIndex {
 }
 
 /// The code of a module, for telling a slot's thunks and import stubs from
-/// its functions: the module's memory, and the names of its import address
-/// table slots.
+/// its functions: the module's memory, the names of its import address
+/// table slots, and its exported names (which classes a module importing
+/// them may subclass: [`OpenReason::ExportedClass`]).
 pub struct SlotCode<'a> {
     memory: CodeMemory<'a>,
     imports: HashMap<u64, String>,
+    exports: Vec<String>,
 }
 
 /// The memory a [`SlotCode`] reads: an image's own view, or the caller's.
@@ -984,14 +1079,16 @@ impl fmt::Debug for SlotCode<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SlotCode")
             .field("imports", &self.imports.len())
+            .field("exports", &self.exports.len())
             .finish_non_exhaustive()
     }
 }
 
 impl<'a> SlotCode<'a> {
-    /// A file image's code and its import table's names. An image whose
-    /// import table cannot be read gives no names (its stubs are still
-    /// told, as [`VirtualSlotKind::Import`] with no name).
+    /// A file image's code, its import table's names and its export table's
+    /// names. An image whose import table cannot be read gives no import
+    /// names (its stubs are still told, as [`VirtualSlotKind::Import`] with
+    /// no name); one whose export table cannot be read gives no exports.
     #[must_use]
     pub fn of_image(image: &'a PeImage) -> SlotCode<'a> {
         let base = image.base();
@@ -1003,15 +1100,25 @@ impl<'a> SlotCode<'a> {
                     .collect()
             })
             .unwrap_or_default();
+        let exports = crate::pe_exports::read_pe_exports(image)
+            .map(|exports| {
+                exports
+                    .iter()
+                    .flat_map(|e| e.names().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
         SlotCode {
             memory: CodeMemory::Image(image.as_memory()),
             imports,
+            exports,
         }
     }
 
     /// Any memory the module is mapped in (a dump), with the names of its
     /// import address table slots as the caller read them (`(slot VA,
-    /// name)`).
+    /// name)`). Its exports are named with
+    /// [`with_exports`](Self::with_exports).
     pub fn of_memory(
         memory: &'a dyn MemoryTrait,
         imports: impl IntoIterator<Item = (u64, String)>,
@@ -1019,8 +1126,39 @@ impl<'a> SlotCode<'a> {
         SlotCode {
             memory: CodeMemory::Borrowed(memory),
             imports: imports.into_iter().collect(),
+            exports: Vec::new(),
         }
     }
+
+    /// The module's exported names, as the caller read them: each `??_7`
+    /// vftable and each member function names a class a module importing it
+    /// may subclass ([`OpenReason::ExportedClass`]).
+    #[must_use]
+    pub fn with_exports(mut self, names: impl IntoIterator<Item = String>) -> Self {
+        self.exports.extend(names);
+        self
+    }
+}
+
+/// The class an exported name makes subclassable from outside: a `??_7`
+/// vftable's class, or a member function's class. `None` for anything
+/// else (a free function, a variable, a name with no MSVC structure).
+fn exported_class_key(name: &str) -> Option<LookupKey> {
+    if let Some(rest) = name.strip_prefix("??_7") {
+        // `??_7Foo@ns@@6B@`, `??_7Stream@cw@@6BWritable@1@@`: the qualified
+        // name ends at its `@` terminator, before the `6B` storage code.
+        let end = rest
+            .find("@@6B")
+            .map(|e| e + 2)
+            .or_else(|| rest.find("@6B").map(|e| e + 1))?;
+        return Some(lookup_key_of_rtti(&format!(".?AV{}", &rest[..end])));
+    }
+    if !name.starts_with('?') {
+        return None;
+    }
+    class_name_of_member(name)
+        .ok()
+        .map(|class| LookupKey::Bytes(class_key_bytes(&class)))
 }
 
 /// How a [`VirtualCallIndex`] is built: the modules, each with or without
@@ -1029,6 +1167,7 @@ impl<'a> SlotCode<'a> {
 pub struct VirtualCallIndexBuilder<'a> {
     modules: Vec<(&'a TypeInfo, Option<SlotCode<'a>>)>,
     missing: Vec<String>,
+    whole_program: bool,
 }
 
 impl<'a> VirtualCallIndexBuilder<'a> {
@@ -1058,6 +1197,26 @@ impl<'a> VirtualCallIndexBuilder<'a> {
         self
     }
 
+    /// Declare the modules handed in to be the whole program: every module
+    /// the process loads is among them or named
+    /// [`missing`](Self::missing_module), and no module outside them derives
+    /// from their classes. Only then can an answer be
+    /// [`Completeness::Closed`]. Without it every answer is open with
+    /// [`OpenReason::OpenWorld`] (fix round 1: an index of one image must
+    /// not answer as if the image were the program).
+    ///
+    /// Even here, a class whose vftable or member a module exports is
+    /// subclassable by whoever imports it
+    /// ([`OpenReason::ExportedClass`]). The exports are known for a module
+    /// added with its [`SlotCode`] ([`SlotCode::of_image`], or
+    /// [`SlotCode::with_exports`]); a module added without code is taken to
+    /// export nothing, which is the caller's to know.
+    #[must_use]
+    pub fn whole_program(mut self) -> Self {
+        self.whole_program = true;
+        self
+    }
+
     /// Build.
     #[must_use]
     pub fn build(self) -> VirtualCallIndex {
@@ -1067,6 +1226,7 @@ impl<'a> VirtualCallIndexBuilder<'a> {
         let mut modules = Vec::with_capacity(self.modules.len());
         for (m, (types, code)) in self.modules.iter().enumerate() {
             let m = u32::try_from(m).unwrap_or(u32::MAX);
+            let mut position_of = Vec::with_capacity(types.classes.len());
             for class in &types.classes {
                 let at = match by_text.get(&class.raw_name) {
                     Some(&at) => at,
@@ -1083,12 +1243,24 @@ impl<'a> VirtualCallIndexBuilder<'a> {
                     }
                 };
                 roots[at].push((m, class.id));
+                position_of.push(at);
             }
-            modules.push(index_module(types, code.as_ref()));
+            let mut module = index_module(types, code.as_ref());
+            // The classes the module's exports make subclassable: each
+            // exported name's class, by the same key the classes have.
+            let exported: HashSet<usize> = code
+                .iter()
+                .flat_map(|code| code.exports.iter())
+                .filter_map(|name| exported_class_key(name))
+                .filter_map(|key| by_key.get(&key).copied())
+                .collect();
+            module.exported = position_of.iter().map(|p| exported.contains(p)).collect();
+            modules.push(module);
         }
         VirtualCallIndex {
             modules,
-            missing: self.missing,
+            missing: self.missing.into(),
+            whole_program: self.whole_program,
             by_key,
             by_text,
             roots,
@@ -1098,8 +1270,7 @@ impl<'a> VirtualCallIndexBuilder<'a> {
 
 fn index_module(types: &TypeInfo, code: Option<&SlotCode<'_>>) -> ModuleIndex {
     let n = types.classes.len();
-    let mut decoded: HashMap<u64, (VirtualSlotKind, Option<u64>, Option<ProofStep>)> =
-        HashMap::new();
+    let mut decoded: HashMap<u64, Decoded> = HashMap::new();
     let mut vtables = Vec::new();
     let mut vtables_of = vec![Vec::new(); n];
     let mut bound = false;
@@ -1209,6 +1380,7 @@ fn index_module(types: &TypeInfo, code: Option<&SlotCode<'_>>) -> ModuleIndex {
         by_length,
         no_rtti: !bound,
         incomplete,
+        exported: vec![false; n],
     }
 }
 
@@ -1228,20 +1400,20 @@ fn offset_in_complete(offset: &BaseOffset) -> Option<i64> {
     }
 }
 
+/// What a slot holds, as a call through it sees it: its kind, the target,
+/// and the steps from the slot's value to the target.
+type Decoded = (VirtualSlotKind, Option<u64>, Vec<ProofStep>);
+
 /// What a slot's value is, as a call through it sees it.
-fn classify_slot(
-    is_64: bool,
-    slot: &crate::rtti::Slot,
-    code: Option<&SlotCode<'_>>,
-) -> (VirtualSlotKind, Option<u64>, Option<ProofStep>) {
+fn classify_slot(is_64: bool, slot: &crate::rtti::Slot, code: Option<&SlotCode<'_>>) -> Decoded {
     if slot.symbol.as_deref() == Some("_purecall") {
-        return (VirtualSlotKind::PureCall, None, None);
+        return (VirtualSlotKind::PureCall, None, Vec::new());
     }
     if slot.kind == SlotKind::Foreign {
-        return (VirtualSlotKind::Foreign, Some(slot.va), None);
+        return (VirtualSlotKind::Foreign, Some(slot.va), Vec::new());
     }
     let Some(code) = code else {
-        return (VirtualSlotKind::Undecoded, Some(slot.va), None);
+        return (VirtualSlotKind::Undecoded, Some(slot.va), Vec::new());
     };
     decode_slot(slot.va, is_64, code)
 }
@@ -1250,16 +1422,54 @@ fn classify_slot(
 /// `jmp` is the longest shape MSVC emits.
 const THUNK_INSTRUCTIONS: usize = 4;
 
+/// Decode the code at `va`, following incremental-link jump stubs (at most
+/// [`MAX_STUB_HOPS`]): see [`decode_once`] for the shapes told.
+fn decode_slot(va: u64, is_64: bool, code: &SlotCode<'_>) -> Decoded {
+    let mut at = va;
+    let mut how = Vec::new();
+    for _ in 0..=MAX_STUB_HOPS {
+        match decode_once(at, is_64, code) {
+            Once::Stub(to) if how.len() < MAX_STUB_HOPS => {
+                how.push(ProofStep::JumpStubFollowed { from: at, to });
+                at = to;
+            }
+            Once::Stub(_) => break,
+            Once::Done(kind, target, step) => {
+                how.extend(step);
+                return (kind, target, how);
+            }
+        }
+    }
+    (VirtualSlotKind::Function, Some(at), how)
+}
+
+/// One decode: a stub to follow, or what the code is.
+enum Once {
+    /// An incremental-link jump stub to this address.
+    Stub(u64),
+    /// The kind, target and the one step that says how.
+    Done(VirtualSlotKind, Option<u64>, Option<ProofStep>),
+}
+
+/// Whether the plain `jmp rel32` at `va` sits in a table of them: an
+/// incremental-link thunk table, five-byte `E9` entries back to back. A
+/// lone `jmp` is a function whose body is a tail call, and its own address
+/// is the function a call reaches.
+fn in_jump_table(va: u64, code: &SlotCode<'_>) -> bool {
+    let mut b = [0u8; 1];
+    let e9_at = |at: u64, b: &mut [u8; 1]| code.memory.read(at, b) && b[0] == 0xE9;
+    e9_at(va.wrapping_add(5), &mut b) || (va >= 5 && e9_at(va - 5, &mut b))
+}
+
 /// Decode the code at `va`: an import stub (`jmp [iat]`), an adjustor
 /// thunk (`sub this, k; jmp f`, also `add`, `lea`, and x86 `__stdcall`'s
 /// `sub dword ptr [esp+4], k`), a vtordisp thunk (`sub this, [this-k]`,
-/// x64 through `movsxd rax, [rcx-k]; sub rcx, rax`), or a function.
-fn decode_slot(
-    va: u64,
-    is_64: bool,
-    code: &SlotCode<'_>,
-) -> (VirtualSlotKind, Option<u64>, Option<ProofStep>) {
-    let function = (VirtualSlotKind::Function, Some(va), None);
+/// x64 through `movsxd rax, [rcx-k]; sub rcx, rax`), an adjustor in front
+/// of an import stub (an import: the function is in another module, and
+/// the adjustment is the import's to make), an incremental-link stub, or a
+/// function.
+fn decode_once(va: u64, is_64: bool, code: &SlotCode<'_>) -> Once {
+    let function = Once::Done(VirtualSlotKind::Function, Some(va), None);
     let mut bytes = [0u8; 32];
     // A function near the end of a mapped range: read what there is, down
     // to the shortest thunk (`sub ecx, 4; jmp rel32`, 8 bytes).
@@ -1289,9 +1499,14 @@ fn decode_slot(
                 if matches!(i.op0_kind(), OpKind::NearBranch64 | OpKind::NearBranch32) =>
             {
                 if !touched {
-                    // A plain jump (an incremental-link stub, a tail call):
-                    // the slot's own value is the function a call reaches.
-                    return function;
+                    // A plain jump: an incremental-link stub when it sits in
+                    // a table of them (followed), else a function whose body
+                    // is a tail call (its own address is the function).
+                    return if in_jump_table(va, code) {
+                        Once::Stub(i.near_branch_target())
+                    } else {
+                        function
+                    };
                 }
                 let to = i.near_branch_target();
                 let kind = match vtordisp {
@@ -1307,9 +1522,9 @@ fn decode_slot(
                     vtordisp_offset: vtordisp,
                     to,
                 };
-                return (kind, Some(to), Some(how));
+                return Once::Done(kind, Some(to), Some(how));
             }
-            Mnemonic::Jmp if i.op0_kind() == OpKind::Memory && !touched => {
+            Mnemonic::Jmp if i.op0_kind() == OpKind::Memory => {
                 let iat = if i.is_ip_rel_memory_operand() {
                     i.ip_rel_memory_address()
                 } else if i.memory_base() == Register::None && i.memory_index() == Register::None {
@@ -1320,9 +1535,9 @@ fn decode_slot(
                 let name = code.imports.get(&iat).cloned();
                 let how = Some(ProofStep::ImportStub { stub: va, iat });
                 if name.as_deref() == Some("_purecall") {
-                    return (VirtualSlotKind::PureCall, None, how);
+                    return Once::Done(VirtualSlotKind::PureCall, None, how);
                 }
-                return (VirtualSlotKind::Import { iat, name }, None, how);
+                return Once::Done(VirtualSlotKind::Import { iat, name }, None, how);
             }
             Mnemonic::Sub | Mnemonic::Add
                 if i.op0_kind() == OpKind::Register
@@ -1502,15 +1717,21 @@ impl VirtualCallIndex {
         match &query.receiver {
             Receiver::Class(key) => self.resolve_class(key, query.slot, &mut acc),
             Receiver::OneOf(keys) => {
+                if keys.is_empty() {
+                    acc.open(OpenReason::EmptyReceiverSet);
+                }
                 for key in keys {
                     self.resolve_class(key, query.slot, &mut acc);
                 }
             }
             Receiver::Unknown { limit } => self.resolve_unknown(*limit, query.slot, &mut acc),
         }
+        if !self.whole_program {
+            acc.open(OpenReason::OpenWorld);
+        }
         if !self.missing.is_empty() {
             acc.open(OpenReason::MissingModules {
-                names: self.missing.clone(),
+                names: Arc::clone(&self.missing),
             });
         }
         let work = acc.work;
@@ -1554,6 +1775,19 @@ impl VirtualCallIndex {
                     })
                 };
             }
+            ClassKey::RttiName(text) | ClassKey::MangledClass(text)
+                if text.len() > MAX_KEY_TEXT =>
+            {
+                // A name longer than any name a class key reads: refused
+                // before the demangler sees it, and echoed cut.
+                return Err(OpenReason::ReceiverUnreadable {
+                    reason: format!(
+                        "the key is {} bytes, longer than MAX_KEY_TEXT ({MAX_KEY_TEXT}): `{}`",
+                        text.len(),
+                        echo(text)
+                    ),
+                });
+            }
             ClassKey::RttiName(text) => {
                 if let Some(&at) = self.by_text.get(text) {
                     return Ok(self.roots[at].clone());
@@ -1564,7 +1798,7 @@ impl VirtualCallIndex {
                 Ok(name) => LookupKey::Bytes(class_key_bytes(&name)),
                 Err(refusal) => {
                     return Err(OpenReason::ReceiverUnreadable {
-                        reason: refusal.to_string(),
+                        reason: echo(&refusal.to_string()),
                     });
                 }
             },
@@ -1573,7 +1807,7 @@ impl VirtualCallIndex {
             Some(&at) => Ok(self.roots[at].clone()),
             None => Err(OpenReason::ReceiverNotFound {
                 key: match key {
-                    ClassKey::RttiName(t) | ClassKey::MangledClass(t) => t.clone(),
+                    ClassKey::RttiName(t) | ClassKey::MangledClass(t) => echo(t),
                     ClassKey::Id(id) => format!("ClassId({})", id.0),
                 },
             }),
@@ -1602,12 +1836,24 @@ impl VirtualCallIndex {
                 .map(|v| v.slots.len())
                 .max();
             let slot_of_static_type = receiver_run.is_some_and(|len| (index as usize) < len);
+            // Fix round 1, I2: a slot past the static type's own run is not
+            // a slot of the static type. Either the dataflow's type is wrong
+            // or the scan cut that run: open, and nothing proven.
+            let beyond_static_type = receiver_run.filter(|&len| (index as usize) >= len);
+            if let Some(run_len) = beyond_static_type {
+                acc.open(OpenReason::SlotBeyondStaticType { run_len });
+            }
             let start = module.derived_start[receiver.0 as usize] as usize;
             let end = module.derived_start[receiver.0 as usize + 1] as usize;
             let own = std::iter::once((receiver, Some(0i64)));
             let mut unplaced = Vec::new();
+            let mut cut = Vec::new();
+            let mut exported = Vec::new();
             for (class, offset) in own.chain(module.derived[start..end].iter().copied()) {
                 acc.work += 1;
+                if module.exported[class.0 as usize] {
+                    exported.push(class);
+                }
                 let vts = &module.vtables_of[class.0 as usize];
                 if vts.is_empty() {
                     // No vtable: no object has this dynamic type (an
@@ -1620,7 +1866,7 @@ impl VirtualCallIndex {
                     ProofStep::RttiHierarchy {
                         derived: class,
                         base: receiver,
-                        offset: offset.unwrap_or(0),
+                        offset,
                     }
                 };
                 let complete = module.hierarchy_complete[class.0 as usize];
@@ -1636,10 +1882,17 @@ impl VirtualCallIndex {
                             }
                             placed = true;
                             let Some(entry) = vt.slots.get(index as usize) else {
+                                // Fix round 1, I1: a run shorter than the slot
+                                // whose end the image does not state was cut by
+                                // the scan, and the class's target is missing.
+                                if !vt.end_stated {
+                                    cut.push(class);
+                                }
                                 continue;
                             };
                             let proven = complete
                                 && vt.role == VtRole::Own
+                                && beyond_static_type.is_none()
                                 && (vt.end_stated || slot_of_static_type);
                             let tier = if proven { Tier::Proven } else { Tier::Inferred };
                             let mut proof = vec![
@@ -1677,13 +1930,27 @@ impl VirtualCallIndex {
                     }
                 }
             }
-            if !unplaced.is_empty() {
-                unplaced.sort_unstable();
-                unplaced.dedup();
-                acc.open(OpenReason::UnplacedSubobject {
-                    module: m as usize,
-                    classes: unplaced,
-                });
+            for (classes, reason) in [
+                (
+                    unplaced,
+                    (|module, classes| OpenReason::UnplacedSubobject { module, classes })
+                        as fn(usize, Vec<ClassId>) -> OpenReason,
+                ),
+                (cut, |module, classes| OpenReason::SlotRunCut {
+                    module,
+                    classes,
+                }),
+                (exported, |module, classes| OpenReason::ExportedClass {
+                    module,
+                    classes,
+                }),
+            ] {
+                let mut classes = classes;
+                if !classes.is_empty() {
+                    classes.sort_unstable();
+                    classes.dedup();
+                    acc.open(reason(m as usize, classes));
+                }
             }
         }
     }
@@ -1777,9 +2044,7 @@ impl Accumulator {
             index,
             value: entry.value,
         });
-        if let Some(how) = &entry.how {
-            proof.push(how.clone());
-        }
+        proof.extend(entry.how.iter().cloned());
         self.candidates.push(VirtualTarget {
             target: entry.target,
             slot_value: entry.value,
@@ -1792,6 +2057,15 @@ impl Accumulator {
             tier,
             proof,
         });
+    }
+}
+
+/// `text`, cut to [`MAX_ECHO`] characters with `…` and the count of what
+/// was cut.
+fn echo(text: &str) -> String {
+    match text.char_indices().nth(MAX_ECHO) {
+        None => text.to_string(),
+        Some((at, _)) => format!("{}… ({} more bytes)", &text[..at], text.len() - at),
     }
 }
 

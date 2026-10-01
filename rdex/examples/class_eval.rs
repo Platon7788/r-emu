@@ -501,14 +501,17 @@ const METRICS: &[(&str, &str)] = &[
     ("vcall-contained", "resolve+vectre-type"),
     ("vcall-setsize", "resolve+vectre-type"),
     ("vcall-closed", "resolve+vectre-type"),
+    ("vcall-closed-wrong", "resolve+vectre-type"),
     ("vcall-exact", "resolve+truth-type"),
     ("vcall-contained", "resolve+truth-type"),
     ("vcall-setsize", "resolve+truth-type"),
     ("vcall-closed", "resolve+truth-type"),
+    ("vcall-closed-wrong", "resolve+truth-type"),
     ("vcall-exact", "resolve+untyped"),
     ("vcall-contained", "resolve+untyped"),
     ("vcall-setsize", "resolve+untyped"),
     ("vcall-closed", "resolve+untyped"),
+    ("vcall-closed-wrong", "resolve+untyped"),
 ];
 
 fn count(scores: &Scores, metric: &str, source: &str) -> Count {
@@ -519,6 +522,14 @@ fn count(scores: &Scores, metric: &str, source: &str) -> Count {
 }
 
 fn cell(metric: &str, c: Count) -> String {
+    if metric == "vcall-closed-wrong" {
+        // claims: the sites answered `Closed`; matched: those whose set
+        // misses a true target. Every match is a wrong fact.
+        return format!(
+            "{} of {} closed answers miss a true target",
+            c.matched, c.claims
+        );
+    }
     if metric == "vcall-closed" {
         // truth: the sites; claims: those answered; matched: `Closed`.
         return if c.truth == 0 {

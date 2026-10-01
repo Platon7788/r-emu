@@ -1366,6 +1366,32 @@ pub const MAX_DISCOVERY_DECODE_BYTES_PER_IMAGE: u64 = 256 << 20;
 /// Enforced by `function_map/discovery.rs`.
 pub const MAX_FUNCTION_CANDIDATES: usize = 1 << 20;
 
+// -- The virtual-call query (task P4) ----------------------------------------
+
+/// The most incremental-link jump stubs followed from one vtable slot: 2.
+/// An ILT entry points at the function or at a thunk the table also routes,
+/// so two hops reach any shape the linker emits; a ring of stubs (a hostile
+/// image) stops here, and the slot is answered as a function at the last
+/// stub reached.
+///
+/// Enforced by `virtual_calls.rs` (`decode_slot`).
+pub const MAX_STUB_HOPS: usize = 2;
+
+/// The longest receiver key the virtual-call query reads: RTTI's own
+/// ceiling on a name, [`MAX_RTTI_NAME_LENGTH`] (4,096). No class of an index
+/// has a longer name, so a longer key is refused as
+/// `OpenReason::ReceiverUnreadable` before the demangler sees it.
+///
+/// Enforced by `virtual_calls.rs` (`VirtualCallIndex::roots`).
+pub const MAX_KEY_TEXT: usize = MAX_RTTI_NAME_LENGTH;
+
+/// The most characters of caller-supplied text an `OpenReason` echoes:
+/// 160. An answer names the key it could not find; it does not carry a copy
+/// of an arbitrarily long input (task P4 fix round 1).
+///
+/// Enforced by `virtual_calls.rs` (`echo`).
+pub const MAX_ECHO: usize = 160;
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
@@ -1578,6 +1604,10 @@ mod tests {
             "MAX_SCOPE_RECORDS_PER_IMAGE",
             "MAX_DISCOVERY_DECODE_BYTES_PER_IMAGE",
             "MAX_FUNCTION_CANDIDATES",
+            // Task P4 (the virtual-call query).
+            "MAX_STUB_HOPS",
+            "MAX_KEY_TEXT",
+            "MAX_ECHO",
         ] {
             assert!(
                 text.lines().any(|l| declared_max_constant(l) == Some(name)),

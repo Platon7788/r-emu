@@ -244,8 +244,23 @@ fn the_vectre_mode_reads_its_file_and_scores_what_it_types() {
         ),
     );
     assert!(left.targets().is_empty(), "{left:?}");
+    // Fix round 1, I2: the slot is past `Left`'s own run, so that answer is
+    // open (it was `Closed` with no target), and the eight others closed.
+    assert!(
+        left.completeness.reasons().iter().any(|r| matches!(
+            r,
+            rdex::virtual_calls::OpenReason::SlotBeyondStaticType { .. }
+        )),
+        "{left:?}"
+    );
     let closed = get("vcall-closed");
-    assert_eq!((closed.truth, closed.claims, closed.matched), (13, 9, 9));
+    assert_eq!((closed.truth, closed.claims, closed.matched), (13, 9, 8));
+    // Fix round 1, I4: of those eight, `perimeter` (typed `Rect`, narrower
+    // than the truth's `Shape`) misses Circle's inherited `Shape::perimeter`
+    // and is closed: closed **relative to the type it was given**. The
+    // metric is what shows a dataflow's too-narrow type.
+    let wrong = get("vcall-closed-wrong");
+    assert_eq!((wrong.truth, wrong.claims, wrong.matched), (13, 8, 1));
     // rdex's own static types: none exist, so nothing is answered, and the
     // denominator is still every site.
     let rdex = score_resolve(&truth, &answers, TypeMode::Rdex);

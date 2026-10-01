@@ -113,9 +113,31 @@ fn synthetic(n: usize, seed: u64) -> TypeInfo {
                     continue;
                 }
                 let copies = if rng.chance(8) { 2 } else { 1 };
+                // A derived vtable extends its bases' at the same subobject
+                // (fix round 1, I1): the run is at least as long as each
+                // base's run there, unless the scan cut it, and a cut run's
+                // end is never the next header.
+                let required = closure
+                    .iter()
+                    .filter_map(|b| Some((b.base.0 as usize, offset_in_complete(&b.offset)?)))
+                    .flat_map(|(b, bo)| {
+                        vtables
+                            .iter()
+                            .filter(move |v: &&VTable| {
+                                v.class == Some(ClassId(b as u32)) && v.subobject_offset == o - bo
+                            })
+                            .map(|v| v.slots.len())
+                    })
+                    .max()
+                    .unwrap_or(0);
                 for _ in 0..copies {
                     let id = VTableId(vtables.len() as u32);
-                    let len = rng.below(6) as usize;
+                    let cut = rng.chance(10);
+                    let len = if cut {
+                        rng.below(required as u64 + 1) as usize
+                    } else {
+                        required + rng.below(3) as usize
+                    };
                     let va = 0x1_0000 + 0x100 * u64::from(id.0);
                     vtables.push(VTable {
                         id,
@@ -137,7 +159,17 @@ fn synthetic(n: usize, seed: u64) -> TypeInfo {
                                 symbol: None,
                             })
                             .collect(),
-                        ended_by: if rng.chance(50) {
+                        ended_by: if cut {
+                            [
+                                VTableEnd::Ceiling { slots: len },
+                                VTableEnd::NotCode {
+                                    at: va + 0x80,
+                                    value: 0,
+                                },
+                                VTableEnd::ImageBudget { slots: len },
+                            ][rng.below(3) as usize]
+                                .clone()
+                        } else if rng.chance(80) {
                             VTableEnd::NextHeader { at: va + 0x80 }
                         } else {
                             VTableEnd::SectionEnd
@@ -274,13 +306,30 @@ proptest! {
         } else {
             SlotRef::AtVfptr { vfptr_offset: vfptr, index }
         };
-        let idx = VirtualCallIndex::build(&types);
+        // The closed world is the caller's to declare (fix round 1, C1):
+        // the same image without it answers alike, every answer open.
+        let idx = VirtualCallIndex::builder().module(&types).whole_program().build();
+        let open = VirtualCallIndex::build(&types);
         let degraded = types
             .classes
             .iter()
             .any(|c| c.hierarchy_status != HierarchyStatus::Complete);
         for r in 0..n {
             let answer = idx.resolve(&VirtualCallQuery::new(receiver(r), slot));
+            let open_answer = open.resolve(&VirtualCallQuery::new(receiver(r), slot));
+            prop_assert_eq!(&open_answer.candidates, &answer.candidates);
+            prop_assert!(open_answer.completeness.reasons().contains(&OpenReason::OpenWorld));
+            prop_assert!(!answer.completeness.reasons().contains(&OpenReason::OpenWorld));
+            let receiver_run = types.classes[r].vtables.iter()
+                .map(|v| &types.vtables[v.0 as usize])
+                .filter(|v| v.subobject_offset == i64::from(vfptr))
+                .map(|v| v.slots.len())
+                .max();
+            let beyond = receiver_run.is_some_and(|len| (index as usize) >= len);
+            prop_assert_eq!(
+                answer.completeness.reasons().iter().any(|r| matches!(r, OpenReason::SlotBeyondStaticType { .. })),
+                beyond
+            );
             // Every candidate really has the slot, and its fields agree.
             for c in &answer.candidates {
                 let vt = &types.vtables[c.vtable.0 as usize];
@@ -292,13 +341,9 @@ proptest! {
                 prop_assert_eq!(c.proof.last().map(ProofStep::rule_id), Some("vtable.slot"));
                 // The tier, by the rule the facade states.
                 let unplaced = c.proof.iter().any(|p| p.rule_id() == "layout.unresolved");
-                let receiver_run = types.classes[r].vtables.iter()
-                    .map(|v| &types.vtables[v.0 as usize])
-                    .filter(|v| v.subobject_offset == i64::from(vfptr))
-                    .map(|v| v.slots.len())
-                    .max();
                 let proven = types.classes[c.class.0 as usize].hierarchy_status == HierarchyStatus::Complete
                     && vt.kind == VTableKind::Complete
+                    && !beyond
                     && (matches!(vt.ended_by, VTableEnd::NextHeader { .. })
                         || receiver_run.is_some_and(|len| (index as usize) < len));
                 let want = if unplaced {
@@ -329,9 +374,12 @@ proptest! {
             prop_assert_eq!(got.len(), got_set.len(), "a candidate listed twice");
             let want = oracle_candidates(&types, ClassId(r as u32), i64::from(vfptr), index as usize);
             prop_assert_eq!(&got_set, &want, "receiver C{}", r);
-            // `Closed` only when every subclass is known and placed.
+            // `Closed` only when every subclass is known and placed, every
+            // placed run reaches the slot or ends at a stated header, and the
+            // slot is inside the static type's own run.
             if answer.completeness.is_closed() {
                 prop_assert!(!degraded, "closed over a degraded hierarchy");
+                prop_assert!(!beyond, "closed past the static type's run");
                 for (class, offset) in oracle_offsets(&types, ClassId(r as u32)) {
                     let vts = &types.classes[class.0 as usize].vtables;
                     if vts.is_empty() {
@@ -343,6 +391,15 @@ proptest! {
                                 == o + i64::from(vfptr)),
                             "closed, but C{} has no vtable at {}", class.0, o
                         );
+                        for v in vts.iter().map(|v| &types.vtables[v.0 as usize]) {
+                            if v.subobject_offset == o + i64::from(vfptr) {
+                                prop_assert!(
+                                    v.slots.len() > index as usize
+                                        || matches!(v.ended_by, VTableEnd::NextHeader { .. }),
+                                    "closed, but C{}'s run was cut before the slot", class.0
+                                );
+                            }
+                        }
                     }
                 }
             } else {
@@ -384,7 +441,10 @@ proptest! {
 #[test]
 fn an_unknown_key_is_named() {
     let types = synthetic(6, 7);
-    let idx = VirtualCallIndex::build(&types);
+    let idx = VirtualCallIndex::builder()
+        .module(&types)
+        .whole_program()
+        .build();
     let missing = idx.resolve(&VirtualCallQuery::new(
         Receiver::Class(ClassKey::RttiName(".?AVNope@@".into())),
         SlotRef::Primary { index: 0 },
@@ -424,6 +484,27 @@ fn an_unknown_key_is_named() {
         XfgNarrowing::Unavailable
     );
     assert_eq!(idx.resolve(&q(receiver(3))).xfg, XfgNarrowing::NotAsked);
+    // A union of no class is refused by name, never answered `Closed`.
+    let none = idx.resolve(&q(Receiver::OneOf(Vec::new())));
+    assert!(none.candidates.is_empty());
+    assert_eq!(none.completeness.reasons(), &[OpenReason::EmptyReceiverSet]);
+    // A key longer than any class name is refused before the demangler,
+    // and echoed cut.
+    let long = format!(".?AV{}@@", "A".repeat(10_000));
+    let refused = idx.resolve(&q(Receiver::Class(ClassKey::RttiName(long))));
+    let [OpenReason::ReceiverUnreadable { reason }] = refused.completeness.reasons() else {
+        panic!("{refused:?}");
+    };
+    assert!(reason.len() < 400, "{} bytes echoed", reason.len());
+    assert!(reason.contains("more bytes"), "{reason}");
+    let not_found = idx.resolve(&q(Receiver::Class(ClassKey::RttiName(format!(
+        ".?AV{}@@",
+        "B".repeat(1_000)
+    )))));
+    let [OpenReason::ReceiverNotFound { key }] = not_found.completeness.reasons() else {
+        panic!("{not_found:?}");
+    };
+    assert!(key.len() < 400 && key.contains("more bytes"), "{key}");
 }
 
 /// `PersistableClassKey` has no index-local variant: this match is
@@ -595,7 +676,8 @@ fn the_slot_decoder_tells_each_shape() {
             VirtualSlotKind::Function,
             Some(0x1000),
         ),
-        // A plain jump (an incremental-link stub): the slot is the function.
+        // A lone plain jump (a function whose body is a tail call): the slot
+        // is the function.
         (
             true,
             &[0xe9, 0x10, 0, 0, 0],
@@ -637,7 +719,7 @@ fn the_slot_decoder_tells_each_shape() {
         assert_eq!(&kind, want, "{bytes:02x?}");
         assert_eq!(&got_target, target, "{bytes:02x?}");
         assert_eq!(
-            how.is_some(),
+            !how.is_empty(),
             !matches!(kind, VirtualSlotKind::Function),
             "{bytes:02x?}"
         );
@@ -662,7 +744,7 @@ fn the_slot_decoder_tells_each_shape() {
     let code = SlotCode::of_memory(&empty, []);
     assert_eq!(
         decode_slot(0x1000, true, &code),
-        (VirtualSlotKind::Function, Some(0x1000), None)
+        (VirtualSlotKind::Function, Some(0x1000), Vec::new())
     );
 }
 
@@ -753,7 +835,7 @@ fn every_refusal_and_open_reason_is_a_sentence() {
     let reasons = [
         (
             OpenReason::MissingModules {
-                names: vec!["a.dll".into(), "b.dll".into()],
+                names: vec!["a.dll".to_string(), "b.dll".to_string()].into(),
             },
             "2 missing (a.dll, b.dll)",
         ),
@@ -816,7 +898,15 @@ fn every_refusal_and_open_reason_is_a_sentence() {
 fn slot_code_debug_counts_its_import_names() {
     let memory = remu64::memory::OwnedMemory::new();
     let code = SlotCode::of_memory(&memory, [(0x10, "a".to_string()), (0x18, "b".to_string())]);
-    assert_eq!(format!("{code:?}"), "SlotCode { imports: 2, .. }");
+    assert_eq!(
+        format!("{code:?}"),
+        "SlotCode { imports: 2, exports: 0, .. }"
+    );
+    let code = code.with_exports(["??_7A@@6B@".to_string()]);
+    assert_eq!(
+        format!("{code:?}"),
+        "SlotCode { imports: 2, exports: 1, .. }"
+    );
 }
 
 /// A class with no hierarchy descriptor opens every answer when it has a
@@ -888,11 +978,6 @@ fn a_thunk_at_the_end_of_a_mapping_is_decoded() {
 #[test]
 fn near_thunks_are_functions() {
     let cases: &[(bool, &[u8], &str)] = &[
-        (
-            true,
-            &[0x48, 0x83, 0xe9, 0x08, 0xff, 0x25, 0, 1, 0, 0],
-            "sub rcx, 8; jmp [rip+x]",
-        ),
         (
             true,
             &[0x48, 0x8d, 0x41, 0xf8, 0xe9, 0, 0, 0, 0],
@@ -997,7 +1082,7 @@ fn near_thunks_are_functions() {
         let code = SlotCode::of_memory(&memory, []);
         assert_eq!(
             decode_slot(0x1000, *is_64, &code),
-            (VirtualSlotKind::Function, Some(0x1000), None),
+            (VirtualSlotKind::Function, Some(0x1000), Vec::new()),
             "{what}"
         );
     }
@@ -1101,4 +1186,88 @@ fn a_name_with_trailing_bytes_has_no_key() {
             .expect("a member"),
         foo
     );
+}
+
+/// Fix round 1 (minor): an incremental-link jump stub (a `jmp rel32` in a
+/// table of them) is followed to what it reaches, and an adjustor in front
+/// of an import stub is an import.
+#[test]
+fn stubs_are_followed_and_an_adjustor_before_an_import_is_an_import() {
+    let mut memory = remu64::memory::OwnedMemory::new();
+    memory
+        .map(0x1000, 0x2000, remu64::memory::Permission::ALL)
+        .expect("map");
+    // An ILT at 0x1000: three `jmp rel32` back to back.
+    //   0x1000 -> 0x1100 (a function), 0x1005 -> 0x1200 (an adjustor),
+    //   0x100a -> 0x1000 (a stub of the table: two hops, then the limit).
+    let rel = |from: u64, to: u64| ((to as i64 - (from as i64 + 5)) as i32).to_le_bytes();
+    let mut table = Vec::new();
+    for (from, to) in [(0x1000u64, 0x1100u64), (0x1005, 0x1200), (0x100a, 0x1005)] {
+        table.push(0xe9);
+        table.extend_from_slice(&rel(from, to));
+    }
+    memory.write(0x1000, &table).expect("table");
+    memory.write(0x1100, &[0x33, 0xc0, 0xc3]).expect("function");
+    // x64 `sub rcx, 8; jmp +0` at 0x1200: an adjustor to 0x1209.
+    memory
+        .write(0x1200, &[0x48, 0x83, 0xe9, 0x08, 0xe9, 0, 0, 0, 0])
+        .expect("adjustor");
+    // x64 `sub rcx, 8; jmp [rip+0x100]` at 0x1300: an adjustor before an
+    // import stub.
+    memory
+        .write(0x1300, &[0x48, 0x83, 0xe9, 0x08, 0xff, 0x25, 0, 1, 0, 0])
+        .expect("adjustor to an import");
+    let code = SlotCode::of_memory(&memory, [(0x130a + 0x100, "Ext".to_string())]);
+
+    let (kind, target, how) = decode_slot(0x1000, true, &code);
+    assert_eq!((kind, target), (VirtualSlotKind::Function, Some(0x1100)));
+    assert_eq!(
+        how,
+        vec![ProofStep::JumpStubFollowed {
+            from: 0x1000,
+            to: 0x1100
+        }]
+    );
+    let (kind, target, how) = decode_slot(0x1005, true, &code);
+    assert_eq!(kind, VirtualSlotKind::AdjustorThunk { this_delta: -8 });
+    assert_eq!(target, Some(0x1209));
+    assert_eq!(
+        how.iter().map(ProofStep::rule_id).collect::<Vec<_>>(),
+        ["stub.followed", "thunk.followed"]
+    );
+    // Two stubs, then the adjustor: still within the limit.
+    let (kind, _, how) = decode_slot(0x100a, true, &code);
+    assert_eq!(kind, VirtualSlotKind::AdjustorThunk { this_delta: -8 });
+    assert_eq!(how.len(), 3);
+    let (kind, target, how) = decode_slot(0x1300, true, &code);
+    assert_eq!(
+        kind,
+        VirtualSlotKind::Import {
+            iat: 0x130a + 0x100,
+            name: Some("Ext".into())
+        }
+    );
+    assert_eq!(target, None);
+    assert_eq!(
+        how.iter().map(ProofStep::rule_id).collect::<Vec<_>>(),
+        ["import.stub"]
+    );
+}
+
+/// The hop limit: a ring of stubs ends at the last one reached, a function
+/// there, never a loop.
+#[test]
+fn a_ring_of_stubs_stops_at_the_hop_limit() {
+    let mut memory = remu64::memory::OwnedMemory::new();
+    memory
+        .map(0x1000, 0x1000, remu64::memory::Permission::ALL)
+        .expect("map");
+    // 0x1000 -> 0x1005 -> 0x1000 ...
+    memory
+        .write(0x1000, &[0xe9, 0, 0, 0, 0, 0xe9, 0xf6, 0xff, 0xff, 0xff])
+        .expect("ring");
+    let code = SlotCode::of_memory(&memory, []);
+    let (kind, _, how) = decode_slot(0x1000, true, &code);
+    assert_eq!(kind, VirtualSlotKind::Function);
+    assert_eq!(how.len(), MAX_STUB_HOPS);
 }
