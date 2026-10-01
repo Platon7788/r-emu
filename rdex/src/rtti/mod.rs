@@ -530,10 +530,13 @@ pub enum VTableEnd {
         /// Where.
         at: u64,
     },
-    /// A word the image's code names as data: an instruction's RIP-relative
-    /// or absolute operand, or an address immediate, names it (task P2 of
-    /// the class-recovery plan). A vtable's interior is reached through a
-    /// vptr and never named; the next object is. Measured on `mfc140u.dll`
+    /// A word whose address the image's code takes — a `lea` of it
+    /// (RIP-relative or absolute), an address immediate — or a relocated
+    /// data word or the export table names (task P2 of the class-recovery
+    /// plan). A vtable's interior is reached through a vptr and never named;
+    /// the next object is. A memory operand that only reads through the
+    /// address does not count: code with Control Flow Guard reads a known
+    /// vtable's slot directly (fix round 1, `Windows.UI.Xaml.dll`). Measured on `mfc140u.dll`
     /// against its PDB's `LF_VTSHAPE` (`cargo xtask class-eval`,
     /// 2026-09-29): the walk ran 266 slots past a vftable's end, x64 and x86
     /// together, and this rule cuts every one of them and no true slot (the
