@@ -517,7 +517,7 @@ fn scan_with(
     // segments, so a dump of many sparse pages ran to its end unasked), and
     // the probe is asked between segments too.
     let mut stride = checkpoint.stride(cancel::PER_DECODED_KIB);
-    let mut asked_kib = 0u64;
+    let mut next_kib = 1024u64;
     // The memory each decoded segment occupies, start -> end.
     let mut decoded_memory: BTreeMap<usize, usize> = BTreeMap::new();
     for section in module.sections.iter().filter(|s| s.is_code) {
@@ -559,9 +559,10 @@ fn scan_with(
             while decoder.can_decode() {
                 decoder.decode_out(&mut instruction);
                 let at = instruction.ip();
-                let kib = (before + (at - ip)) / 1024;
-                while asked_kib < kib {
-                    asked_kib += 1;
+                // A tick per KiB passed, with no division on the common path.
+                let position = before + (at - ip);
+                while position >= next_kib {
+                    next_kib += 1024;
                     if stride.tick() {
                         return Err(cancel::Cancelled);
                     }
@@ -613,13 +614,14 @@ fn scan_with(
                 facts.relocated_operands += u64::from(operands.relocated);
                 let taken = mnemonic == Mnemonic::Lea;
                 references(module, sections, operands, taken, width, &mut facts);
-                if stores && !step(module, &instruction, operands, &mut state, &mut facts) {
+                let flow = instruction.flow_control();
+                if stores && !step(module, &instruction, flow, operands, &mut state, &mut facts) {
                     facts.capped = Some(
                         "MAX_CODE_SCAN_STORES_PER_IMAGE (or one store per 16 bytes decoded, when fewer)",
                     );
                     return Ok(facts);
                 }
-                match instruction.flow_control() {
+                match flow {
                     FlowControl::Return
                     | FlowControl::UnconditionalBranch
                     | FlowControl::IndirectBranch
@@ -700,6 +702,7 @@ fn settle(module: &Module<'_>, sections: &Sections, facts: &mut CodeFacts) {
 fn step(
     module: &Module<'_>,
     instruction: &Instruction,
+    flow: FlowControl,
     operands: Operands,
     state: &mut State,
     facts: &mut CodeFacts,
@@ -767,7 +770,7 @@ fn step(
         state.function_guessed = guessed;
         return true;
     }
-    match instruction.flow_control() {
+    match flow {
         FlowControl::Call | FlowControl::IndirectCall => {
             state.clear_volatile(is_64);
             if !is_64 {
