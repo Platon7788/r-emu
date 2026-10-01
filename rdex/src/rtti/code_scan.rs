@@ -982,4 +982,65 @@ mod tests {
         assert_eq!(facts.stores.len(), 1);
         assert_eq!(facts.decoded, 0x1000);
     }
+
+    /// The store ceiling: 64 at the start, one per 16 bytes decoded, the
+    /// registry's constant at most (mutation sweep: `/` for `%` and the
+    /// bound's `min` survived the layouts, which store a handful).
+    #[test]
+    fn the_store_ceiling_grows_with_the_bytes_decoded() {
+        assert_eq!(store_ceiling(0), 64);
+        assert_eq!(store_ceiling(16_000), 1_064);
+        assert_eq!(store_ceiling(15), 64);
+        assert_eq!(store_ceiling(u64::MAX), MAX_CODE_SCAN_STORES_PER_IMAGE);
+    }
+
+    /// x86 `__stdcall`/`__cdecl` method: `this` is the first stack argument,
+    /// `[esp + 4]` on entry — and only on x86 (mutation sweep: the entry
+    /// state's `!is_64` survived).
+    #[test]
+    fn this_is_the_first_stack_argument_on_x86_only() {
+        // mov eax, [esp+4]; mov dword ptr [eax], vt; ret
+        let mut code = vec![0x8B, 0x44, 0x24, 0x04, 0xC7, 0x00];
+        code.extend_from_slice(&0x40_2000u32.to_le_bytes());
+        code.push(0xC3);
+        let facts = scan(&module(false, code));
+        assert_eq!(facts.stores.len(), 1);
+        assert_eq!(facts.stores[0].base, StoreBase::This(0));
+        // x64: `[rsp + 8]` on entry is the return address's neighbour, not
+        // `this`: mov rax, [rsp+8]; lea rcx, [rip+vt]; mov [rax], rcx; ret
+        let mut code = vec![0x48, 0x8B, 0x44, 0x24, 0x08];
+        let disp = (0x2000i64 - (0x1005 + 7)) as i32;
+        code.extend_from_slice(&[0x48, 0x8D, 0x0D]);
+        code.extend_from_slice(&disp.to_le_bytes());
+        code.extend_from_slice(&[0x48, 0x89, 0x08, 0xC3]);
+        let facts = scan(&module(true, code));
+        assert_eq!(facts.stores.len(), 1);
+        assert_eq!(facts.stores[0].base, StoreBase::Other(0));
+        // Nor `[rsp + 4]`, the slot the x86 rule names.
+        let mut code = vec![0x48, 0x8B, 0x44, 0x24, 0x04];
+        code.extend_from_slice(&[0x48, 0x8D, 0x0D]);
+        code.extend_from_slice(&disp.to_le_bytes());
+        code.extend_from_slice(&[0x48, 0x89, 0x08, 0xC3]);
+        let facts = scan(&module(true, code));
+        assert_eq!(facts.stores[0].base, StoreBase::Other(0));
+    }
+
+    /// A store through `rip` is to a global, not through a register: it is
+    /// not a vptr write and must not index the register file (mutation
+    /// sweep: `gpr`'s bound `<` for `<=` survived; `rip` follows `r15`).
+    #[test]
+    fn a_rip_relative_store_is_no_object_store() {
+        assert_eq!(gpr(Register::R15), Some(15));
+        assert_eq!(gpr(Register::RIP), None);
+        assert_eq!(gpr(Register::EIP), None);
+        // lea rax, [rip+vt]; mov [rip+0x100], rax; ret
+        let disp = (0x2000i64 - (0x1000 + 7)) as i32;
+        let mut code = vec![0x48, 0x8D, 0x05];
+        code.extend_from_slice(&disp.to_le_bytes());
+        code.extend_from_slice(&[0x48, 0x89, 0x05]);
+        code.extend_from_slice(&0x100i32.to_le_bytes());
+        code.push(0xC3);
+        let facts = scan(&module(true, code));
+        assert!(facts.stores.is_empty(), "{:?}", facts.stores);
+    }
 }
