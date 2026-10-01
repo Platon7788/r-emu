@@ -857,6 +857,37 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
         1,
         "SparseImage::forget_zero_pages's rebuilt run list: the runs already held",
     ),
+    // --- virtual_calls.rs (task P4): every size is a list already in memory ---
+    (
+        "virtual_calls.rs",
+        "self.modules.len()",
+        1,
+        "the index's per-module list: one per TypeInfo the caller handed the builder",
+    ),
+    (
+        "virtual_calls.rs",
+        "n",
+        2,
+        "one entry per class of a TypeInfo already built (n = types.classes.len()): vtables_of and the inverted closure's counts",
+    ),
+    (
+        "virtual_calls.rs",
+        "n + 1",
+        1,
+        "the inverted closure's prefix sums: one per class of a TypeInfo already built, and one more",
+    ),
+    (
+        "virtual_calls.rs",
+        "total as usize",
+        1,
+        "the inverted closure itself: total is the sum of the transitive base lists the TypeInfo already holds (ClassHierarchy::all_bases), counted entry by entry",
+    ),
+    (
+        "virtual_calls.rs",
+        "queries.len()",
+        1,
+        "resolve_all_with's answers: one per query in the caller's slice",
+    ),
 ];
 
 /// **No reader in `rdex/src/` reserves memory from a count the file

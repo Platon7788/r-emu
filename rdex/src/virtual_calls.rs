@@ -1788,5 +1788,4 @@ fn is_runtime_class(raw_name: &str) -> bool {
 }
 
 #[cfg(test)]
-#[path = "virtual_calls_tests.rs"]
 mod tests;
