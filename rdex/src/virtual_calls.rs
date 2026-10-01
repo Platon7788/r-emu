@@ -691,13 +691,14 @@ pub enum Completeness {
     ///
     /// **Relative to what RTTI states.** A module that mixes `/GR` and
     /// `/GR-` code can hide its `/GR-` classes' vtables, and nothing in RTTI
-    /// says so. The index sees only one shape of this: a module whose RTTI
-    /// is only the C++ runtime's (`type_info` and `std::`), which it answers
-    /// [`OpenReason::NoRtti`]. Two shapes it does not see:
-    /// - a `/GR-` program linked against a static library built `/GR`, or
-    ///   one that drags in RTTI'd runtime code outside `std::` (ConcRT's
-    ///   `Concurrency::` classes behind `std::mutex` under `/MT`, a
-    ///   third-party library);
+    /// says so. The index sees one shape of this: a module whose RTTI is only
+    /// the C++ runtime's (`type_info`, and classes in `std::`, `stdext::` or
+    /// `Concurrency::`, which the runtime is compiled `/GR` to state, so even a
+    /// `/GR- /MT` program with ConcRT carries 61 of them, measured). It
+    /// answers that [`OpenReason::NoRtti`]. Two shapes it does not see:
+    /// - a `/GR-` program linked against a static library built `/GR` that is
+    ///   not the runtime (a third-party library, an engine's own `/GR` core
+    ///   module linked statically);
     /// - a `/GR` module with a few `/GR-` translation units.
     ///
     /// In both, the module states RTTI for some classes, and its `/GR-`
@@ -809,8 +810,9 @@ pub enum OpenReason {
     /// means something only within one [`TypeInfo`].
     ClassIdAcrossModules,
     /// A module states no RTTI vtable for a class of its own: none at all,
-    /// or only the C++ runtime's (`type_info`, `std::`), which carry RTTI
-    /// even in an image built `/GR-`. Its polymorphic classes, if any, are
+    /// or only the C++ runtime's (`type_info`, and classes in `std::`,
+    /// `stdext::` or `Concurrency::`), which carry RTTI even in an image
+    /// built `/GR-`. Its polymorphic classes, if any, are
     /// invisible to the index, and one of them may derive from the
     /// receiver.
     #[non_exhaustive]
@@ -2069,14 +2071,28 @@ fn echo(text: &str) -> String {
     }
 }
 
-/// Whether an RTTI name is the C++ runtime's own (`type_info`, anything in
-/// `std::`): those classes carry RTTI even in an image built `/GR-` (the
-/// class witness's `/GR-` builds state exactly `std::exception`,
-/// `std::bad_alloc`, `std::bad_array_new_length` and `type_info`, and
-/// nothing of the program's), so their presence says nothing about whether
-/// the module's own classes are visible.
+/// Whether an RTTI name is the C++ runtime's own: `type_info`, or a class
+/// whose outermost namespace is `std`, `stdext` or `Concurrency` (ConcRT).
+/// Those classes carry RTTI even in an image built `/GR-`, because the
+/// runtime is compiled `/GR`, so their presence says nothing about whether
+/// the module's own classes are visible. Measured (task P4 fix round 1,
+/// I3, cl 19.51):
+/// - the class witness's `/GR-` builds (`/MD`) state exactly
+///   `std::exception`, `std::bad_alloc`, `std::bad_array_new_length` and
+///   `type_info`;
+/// - a `/GR- /MT` program with `std::mutex` and `std::thread` states 11,
+///   all `std::` and `type_info`;
+/// - the same with ConcRT's `parallel_for` states 76, 61 of them
+///   `Concurrency::` (`improper_lock`, `details::_Interruption_exception`,
+///   …), none of the program's.
+///
+/// A static library from elsewhere, built `/GR`, is not recognisable this
+/// way: see [`Completeness::Closed`].
 fn is_runtime_class(raw_name: &str) -> bool {
-    raw_name == ".?AVtype_info@@" || raw_name.ends_with("@std@@")
+    raw_name == ".?AVtype_info@@"
+        || ["@std@@", "@stdext@@", "@Concurrency@@"]
+            .iter()
+            .any(|ns| raw_name.ends_with(ns))
 }
 
 #[cfg(test)]

@@ -1271,3 +1271,29 @@ fn a_ring_of_stubs_stops_at_the_hop_limit() {
     assert_eq!(kind, VirtualSlotKind::Function);
     assert_eq!(how.len(), MAX_STUB_HOPS);
 }
+
+/// Fix round 1, I3: the runtime's own classes, which carry RTTI in a
+/// `/GR-` program, are told from the program's: `type_info`, `std::`,
+/// `stdext::`, and ConcRT's `Concurrency::` (61 of them in a `/GR- /MT`
+/// program with `parallel_for`, measured).
+#[test]
+fn the_runtimes_own_classes_are_told_from_the_programs() {
+    for runtime in [
+        ".?AVtype_info@@",
+        ".?AVexception@std@@",
+        ".?AV_Generic_error_category@std@@",
+        ".?AVchecked_array_iterator@stdext@@",
+        ".?AVimproper_lock@Concurrency@@",
+        ".?AV_Interruption_exception@details@Concurrency@@",
+    ] {
+        assert!(is_runtime_class(runtime), "{runtime}");
+    }
+    for program in [
+        ".?AVShape@cw@@",
+        ".?AVAActor@@",
+        ".?AVstd@cw@@",
+        ".?AVmy_exception@std_like@@",
+    ] {
+        assert!(!is_runtime_class(program), "{program}");
+    }
+}
