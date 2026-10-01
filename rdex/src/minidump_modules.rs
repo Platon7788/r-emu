@@ -71,17 +71,45 @@ use crate::process_trait::{ModuleHit, ModuleInfo};
 // ===========================================================================
 
 /// Where [`MinidumpLoader::module_image_from_disk_with`] looks beyond the
-/// path the dump recorded.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// path the dump recorded. Built with [`new`](Self::new) (or `default()`)
+/// and the builder methods; its fields are private (task R27 fix round 1:
+/// an options type in the facade is built, not spelled out).
+///
+/// `DiskImageOptions::default()` is [`DiskImageOptions::new()`]: the
+/// search [`DumpWithDiskImages`] makes, `_NT_SYMBOL_PATH` included. (Until
+/// task R27 a derived `Default` left `_NT_SYMBOL_PATH` out, so the default
+/// options searched less than the view did.)
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DiskImageOptions {
     /// Local symbol-store directories, searched in order after the recorded
     /// path, by the image key (see the module docs).
-    pub symbol_stores: Vec<PathBuf>,
+    symbol_stores: Vec<PathBuf>,
     /// Also search the local directories `_NT_SYMBOL_PATH` names, after
-    /// `symbol_stores`. On by default in
-    /// [`MinidumpLoader::module_image_from_disk`].
-    pub use_nt_symbol_path: bool,
+    /// `symbol_stores`.
+    use_nt_symbol_path: bool,
+    /// Open the path the dump recorded whatever its shape — see
+    /// [`any_recorded_path`](Self::any_recorded_path).
+    allow_any_recorded_path: bool,
+}
+
+impl Default for DiskImageOptions {
+    /// [`DiskImageOptions::new`].
+    fn default() -> Self {
+        DiskImageOptions::new()
+    }
+}
+
+impl DiskImageOptions {
+    /// The recorded path, then `_NT_SYMBOL_PATH`.
+    pub fn new() -> Self {
+        DiskImageOptions {
+            symbol_stores: Vec::new(),
+            use_nt_symbol_path: true,
+            allow_any_recorded_path: false,
+        }
+    }
+
     /// Open the path the dump recorded **whatever its shape**. Off by
     /// default: the path comes from the dump, which may come from an
     /// adversary, and a UNC path (`\\host\share\x.dll`) makes the first
@@ -102,38 +130,272 @@ pub struct DiskImageOptions {
     /// that nothing off this machine is touched must resolve the path
     /// (`GetFinalPathNameByHandleW`, the drive type) before handing the
     /// module in, or copy the images it trusts into a local store.
-    pub allow_any_recorded_path: bool,
-}
-
-impl DiskImageOptions {
-    /// The recorded path, then `_NT_SYMBOL_PATH`.
-    pub fn new() -> Self {
-        DiskImageOptions {
-            symbol_stores: Vec::new(),
-            use_nt_symbol_path: true,
-            allow_any_recorded_path: false,
-        }
-    }
-
-    /// Open the recorded path whatever its shape — see
-    /// [`allow_any_recorded_path`](Self::allow_any_recorded_path).
     pub fn any_recorded_path(mut self, allow: bool) -> Self {
         self.allow_any_recorded_path = allow;
         self
     }
 
-    /// Add a local store, searched before `_NT_SYMBOL_PATH`.
+    /// Add a local store, searched in the order added, after the recorded
+    /// path and before `_NT_SYMBOL_PATH`, by the image key (see the module
+    /// docs).
     pub fn store(mut self, directory: impl Into<PathBuf>) -> Self {
         self.symbol_stores.push(directory.into());
         self
     }
 
-    /// Whether `_NT_SYMBOL_PATH` is consulted.
+    /// Whether the local directories `_NT_SYMBOL_PATH` names are searched,
+    /// after the stores added with [`store`](Self::store). On in
+    /// [`new`](Self::new).
     pub fn nt_symbol_path(mut self, use_it: bool) -> Self {
         self.use_nt_symbol_path = use_it;
         self
     }
 }
+
+/// How a file found for a module was held to the dump's record of it. Every
+/// variant means `TimeDateStamp` and `SizeOfImage` matched; they differ in
+/// whether the `RSDS` record (the PDB's GUID and age) was compared too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum IdentityCheck {
+    /// The `RSDS` GUID and age matched as well.
+    RsdsMatched,
+    /// The dump carries no `RSDS` (PDB 7.0) CodeView record for the
+    /// module, so there was nothing to compare.
+    NoRsdsInDump,
+    /// The dump carries an `RSDS` record and the file none, so there was
+    /// nothing to compare it with.
+    NoRsdsInFile,
+}
+
+/// The shape of a recorded path that is not opened by default (`PE0077`) —
+/// see [`DiskImageOptions::any_recorded_path`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum RecordedPathShape {
+    /// `\\host\share\…`, `//host/share/…` or `\\?\UNC\…`: opening it opens a
+    /// network share.
+    Unc,
+    /// `\\.\…`: a device.
+    Device,
+    /// `\\?\` followed by anything but a drive-absolute path
+    /// (`\\?\GLOBALROOT\…`): a device path in the Win32 file namespace.
+    Win32Device,
+    /// `\??\…`: an NT object-manager path.
+    NtObjectManager,
+    /// A relative or drive-relative path (`x.dll`, `C:x.dll`, `\x.dll`),
+    /// which names a file relative to this process, not the dump's machine.
+    Relative,
+}
+
+impl RecordedPathShape {
+    /// The phrase the `PE0077` note uses for this shape.
+    pub fn why(self) -> &'static str {
+        match self {
+            RecordedPathShape::Unc => "a UNC path, which would open a network share",
+            RecordedPathShape::Device => "a device path",
+            RecordedPathShape::Win32Device => "a device path in the Win32 file namespace",
+            RecordedPathShape::NtObjectManager => "an NT object-manager path",
+            RecordedPathShape::Relative => {
+                "a relative or drive-relative path, which names a file relative to this process, not the dump's machine"
+            }
+        }
+    }
+}
+
+/// Why a module's disk-image search ended without an image: one typed
+/// reason, the refusal that decided it (see [`DiskImageOutcome::Refused`]).
+///
+/// `Display` is the sentence the search's `Err` or diagnostic carried
+/// before this type existed; [`MinidumpLoader::module_image_from_disk_with`]
+/// returns the ones that end a search as its `Err`, so
+/// `error.downcast_ref::<DiskImageRefusal>()` reads them back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum DiskImageRefusal {
+    /// The module handed in is not one the dump lists, so there is no
+    /// identity to check a file against. Ends the search (`Err`).
+    NotListed {
+        /// The name handed in.
+        name: String,
+        /// The base handed in.
+        base: u64,
+    },
+    /// The path the dump recorded was not opened, by its shape (`PE0077`).
+    RecordedPathRefused {
+        /// The recorded path.
+        path: String,
+        /// Its shape.
+        shape: RecordedPathShape,
+    },
+    /// The file name the dump recorded cannot be a path component under a
+    /// store (empty, `.`, `..`, or carrying a colon), so no store was
+    /// searched.
+    FileNameUnusable {
+        /// The recorded file name.
+        name: String,
+    },
+    /// A file at `path` is not the image the dump recorded (`PE0071`).
+    IdentityMismatch {
+        /// The file.
+        path: PathBuf,
+        /// What differs: `TimeDateStamp`, `SizeOfImage` or `RSDS`, with
+        /// both values.
+        why: String,
+    },
+    /// A file at `path` is not a PE image this loader maps — a corrupt or
+    /// foreign file.
+    NotAnImage {
+        /// The file.
+        path: PathBuf,
+        /// The loader's refusal.
+        error: String,
+    },
+    /// A file at `path` is larger than the ceiling
+    /// ([`MAX_DISK_IMAGE_FILE_SIZE`]) by its metadata. Ends the search
+    /// (`Err`).
+    TooLarge {
+        /// The file.
+        path: PathBuf,
+        /// Its length by its metadata.
+        len: u64,
+        /// The ceiling.
+        limit: u64,
+    },
+    /// A file at `path` read past the ceiling though its metadata said it
+    /// was within it: it changed while it was being read. Ends the search
+    /// (`Err`).
+    ChangedWhileRead {
+        /// The file.
+        path: PathBuf,
+        /// The ceiling.
+        limit: u64,
+    },
+    /// A file at `path` exists and could not be read. Ends the search
+    /// (`Err`).
+    Unreadable {
+        /// The file.
+        path: PathBuf,
+        /// The I/O error.
+        error: String,
+    },
+    /// Whether anything is at `path` could not be asked: the probe failed
+    /// with an error that is not "no such file" — access denied, a sharing
+    /// violation, a network failure (task R27 fix round 1). The search goes
+    /// on past it.
+    Unprobeable {
+        /// The path probed.
+        path: PathBuf,
+        /// The I/O error.
+        error: String,
+    },
+    /// The file at `path` is the image the dump recorded but cannot be
+    /// mapped at the module's base. Ends the search (`Err`).
+    NotMappableAtBase {
+        /// The file.
+        path: PathBuf,
+        /// The recorded file name.
+        name: String,
+        /// The module's base.
+        base: u64,
+        /// The loader's refusal.
+        error: String,
+    },
+}
+
+impl std::fmt::Display for DiskImageRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DiskImageRefusal::NotListed { name, base } => write!(
+                f,
+                "{name} at {base:#x} is not a module this dump lists, so there is no identity to check a file against"
+            ),
+            DiskImageRefusal::RecordedPathRefused { path, shape } => write!(
+                f,
+                "the path the dump recorded, {path:?}, is {}; it is not opened unless DiskImageOptions::any_recorded_path asks",
+                shape.why()
+            ),
+            DiskImageRefusal::FileNameUnusable { name } => write!(
+                f,
+                "the stores: the recorded file name {name:?} cannot be a path component"
+            ),
+            DiskImageRefusal::IdentityMismatch { path, why } => write!(f, "{path:?}: {why}"),
+            DiskImageRefusal::NotAnImage { path, error } => {
+                write!(f, "{path:?}: not a PE image this loader maps ({error})")
+            }
+            DiskImageRefusal::TooLarge { path, len, limit } => write!(
+                f,
+                "{path:?} is {len} bytes, above MAX_DISK_IMAGE_FILE_SIZE ({limit})"
+            ),
+            DiskImageRefusal::ChangedWhileRead { path, limit } => write!(
+                f,
+                "{path:?} reads past {limit} bytes, the ceiling (MAX_DISK_IMAGE_FILE_SIZE), though its metadata said it was within it: the file changed while it was being read, and is refused"
+            ),
+            DiskImageRefusal::Unreadable { path, error } => write!(f, "reading {path:?}: {error}"),
+            DiskImageRefusal::Unprobeable { path, error } => {
+                write!(f, "{path:?}: could not be probed ({error})")
+            }
+            DiskImageRefusal::NotMappableAtBase {
+                path,
+                name,
+                base,
+                error,
+            } => write!(
+                f,
+                "{path:?} is the image the dump recorded for {name} but cannot be mapped at its base {base:#x}: {error}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for DiskImageRefusal {}
+
+/// What one module's disk-image search answered — what
+/// [`DumpWithDiskImages::disk_image_outcome`] keeps per module (task R27,
+/// VectRE request R27), so a consumer learns why a module has no image
+/// without a second search.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum DiskImageOutcome {
+    /// The file at `path` is the module's image; the view serves from it.
+    Found {
+        /// The file, as the search named it: the recorded path, or a
+        /// candidate under a symbol store.
+        path: PathBuf,
+        /// How it was held to the dump's record.
+        identity_checked: IdentityCheck,
+    },
+    /// No file was at any place the search looked, and nothing was refused
+    /// on the way (`PE0070`).
+    NoFileMatches {
+        /// Every path probed, in search order: the recorded path, then per
+        /// store its flat and two-tier candidates. Bounded by the search:
+        /// at most `1 + 2 × MAX_SYMBOL_STORES` paths.
+        searched: Vec<PathBuf>,
+        /// Store directories past [`MAX_SYMBOL_STORES`] (the caller's and
+        /// `_NT_SYMBOL_PATH`'s), which were not searched.
+        stores_not_searched: usize,
+    },
+    /// The search ended without an image because of this refusal: one that
+    /// ended the search (an unreadable or oversized file, an image that
+    /// cannot be mapped at the module's base), or else the **first**
+    /// refusal in search order among the places it looked (the recorded
+    /// path's shape, the file name, a path that could not be probed, a file
+    /// that is not the module or not an image). Every place looked and why
+    /// each was passed over is in the `PE0070` of
+    /// [`MinidumpLoader::module_image_from_disk_with`].
+    Refused(DiskImageRefusal),
+    /// No read, stretch or query of the view has searched for this module
+    /// yet ([`DumpWithDiskImages::disk_image_outcome_if_searched`]).
+    NotSearchedYet,
+}
+
+/// [`DiskImageOutcome::NotSearchedYet`], lent by the view.
+static NOT_SEARCHED_YET: DiskImageOutcome = DiskImageOutcome::NotSearchedYet;
 
 /// What the dump recorded about a module, which a file must match to stand
 /// in for it.
@@ -212,44 +474,58 @@ impl ModuleIdentity {
     }
 
     /// Why `image` is not this module, or `None` when it is.
+    #[cfg(test)]
     fn mismatch(&self, image: &PeImage) -> Option<String> {
+        self.check(image).err()
+    }
+
+    /// How `image` was held to this module when it is the module, or why it
+    /// is not.
+    fn check(&self, image: &PeImage) -> std::result::Result<IdentityCheck, String> {
         if image.time_date_stamp() != self.time_date_stamp {
-            return Some(format!(
+            return Err(format!(
                 "TimeDateStamp {:#010x}, the dump recorded {:#010x}",
                 image.time_date_stamp(),
                 self.time_date_stamp
             ));
         }
         if image.size_of_image() != u64::from(self.size_of_image) {
-            return Some(format!(
+            return Err(format!(
                 "SizeOfImage {:#x}, the dump recorded {:#x}",
                 image.size_of_image(),
                 self.size_of_image
             ));
         }
-        if let Some((guid, age)) = self.pdb {
-            let file_pdb = read_pe_debug_directory(image).ok().and_then(|entries| {
-                entries.into_iter().find_map(|entry| match entry.payload {
-                    DebugPayload::CodeView(info) => Some((info.guid, info.age)),
-                    _ => None,
-                })
-            });
-            if let Some((file_guid, file_age)) = file_pdb
-                && (file_guid != guid || file_age != age)
-            {
-                return Some(format!(
-                    "RSDS {file_guid:02x?} age {file_age}, the dump recorded {guid:02x?} age {age}"
-                ));
-            }
+        let Some((guid, age)) = self.pdb else {
+            return Ok(IdentityCheck::NoRsdsInDump);
+        };
+        let file_pdb = read_pe_debug_directory(image).ok().and_then(|entries| {
+            entries.into_iter().find_map(|entry| match entry.payload {
+                DebugPayload::CodeView(info) => Some((info.guid, info.age)),
+                _ => None,
+            })
+        });
+        match file_pdb {
+            None => Ok(IdentityCheck::NoRsdsInFile),
+            Some((file_guid, file_age)) if file_guid != guid || file_age != age => Err(format!(
+                "RSDS {file_guid:02x?} age {file_age}, the dump recorded {guid:02x?} age {age}"
+            )),
+            Some(_) => Ok(IdentityCheck::RsdsMatched),
         }
-        None
     }
 }
 
 /// Why the path a dump recorded is not opened by default, or `None` for a
 /// drive-absolute path (`C:\…`, `C:/…`, `\\?\C:\…`) — see
-/// [`DiskImageOptions::allow_any_recorded_path`].
+/// [`DiskImageOptions::any_recorded_path`].
+#[cfg(test)]
 fn recorded_path_refusal(path: &str) -> Option<&'static str> {
+    recorded_path_shape(path).map(RecordedPathShape::why)
+}
+
+/// The shape of a recorded path that is not opened by default, or `None`
+/// for a drive-absolute one — [`recorded_path_refusal`]'s rule, typed.
+fn recorded_path_shape(path: &str) -> Option<RecordedPathShape> {
     fn drive_absolute(path: &str) -> bool {
         let bytes = path.as_bytes();
         bytes.len() >= 3
@@ -263,28 +539,26 @@ fn recorded_path_refusal(path: &str) -> Option<&'static str> {
             .get(..4)
             .is_some_and(|head| head.eq_ignore_ascii_case(r"UNC\"))
         {
-            return Some("a UNC path, which would open a network share");
+            return Some(RecordedPathShape::Unc);
         }
         if drive_absolute(rest) {
             return None;
         }
-        return Some("a device path in the Win32 file namespace");
+        return Some(RecordedPathShape::Win32Device);
     }
     if normalised.starts_with(r"\\.\") {
-        return Some("a device path");
+        return Some(RecordedPathShape::Device);
     }
     if normalised.starts_with(r"\\") {
-        return Some("a UNC path, which would open a network share");
+        return Some(RecordedPathShape::Unc);
     }
     if normalised.starts_with(r"\??\") {
-        return Some("an NT object-manager path");
+        return Some(RecordedPathShape::NtObjectManager);
     }
     if drive_absolute(&normalised) {
         return None;
     }
-    Some(
-        "a relative or drive-relative path, which names a file relative to this process, not the dump's machine",
-    )
+    Some(RecordedPathShape::Relative)
 }
 
 /// Whether a file name recorded in the dump can be used as a path component
@@ -317,21 +591,59 @@ fn nt_symbol_path_directories(value: &str) -> Vec<PathBuf> {
 }
 
 /// Read a candidate file, bounded by [`MAX_DISK_IMAGE_FILE_SIZE`]. `None`
-/// for a file that is not there.
-fn read_candidate(path: &Path) -> Result<Option<Vec<u8>>> {
-    let Ok(metadata) = std::fs::metadata(path) else {
-        return Ok(None);
+/// for a file that is not there. Every filesystem probe of the disk-image
+/// search is a call of this function.
+///
+/// "Not there" is what the filesystem says, not any failure to ask it
+/// (task R27 fix round 1, I3): `NotFound`, `NotADirectory` (a component of
+/// the path is a file, so nothing can be under it) and `InvalidFilename`
+/// (the path cannot name a file on this machine) are no file; every other
+/// error of the probe — access denied, a sharing violation, a network
+/// failure — is [`DiskImageRefusal::Unprobeable`], which the search records
+/// and goes on past.
+fn read_candidate(path: &Path) -> std::result::Result<Option<Vec<u8>>, DiskImageRefusal> {
+    #[cfg(test)]
+    outcome_tests::PROBES.with(|probes| probes.set(probes.get() + 1));
+    let metadata = match probe_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) => return no_file_or_unprobeable(path, error),
     };
     if !metadata.is_file() {
         return Ok(None);
     }
     if metadata.len() > MAX_DISK_IMAGE_FILE_SIZE {
-        bail!(
-            "{path:?} is {} bytes, above MAX_DISK_IMAGE_FILE_SIZE ({MAX_DISK_IMAGE_FILE_SIZE})",
-            metadata.len()
-        );
+        return Err(DiskImageRefusal::TooLarge {
+            path: path.to_path_buf(),
+            len: metadata.len(),
+            limit: MAX_DISK_IMAGE_FILE_SIZE,
+        });
     }
     read_at_most(path, MAX_DISK_IMAGE_FILE_SIZE).map(Some)
+}
+
+/// `std::fs::metadata`, with a test's injected failure in front of it.
+fn probe_metadata(path: &Path) -> std::io::Result<std::fs::Metadata> {
+    #[cfg(test)]
+    if let Some(kind) = outcome_tests::injected_probe_error(path) {
+        return Err(std::io::Error::new(kind, "injected by the test"));
+    }
+    std::fs::metadata(path)
+}
+
+/// A failed probe of `path`: no file there (`Ok(None)`), or
+/// [`DiskImageRefusal::Unprobeable`] — see [`read_candidate`].
+fn no_file_or_unprobeable(
+    path: &Path,
+    error: std::io::Error,
+) -> std::result::Result<Option<Vec<u8>>, DiskImageRefusal> {
+    use std::io::ErrorKind;
+    match error.kind() {
+        ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::InvalidFilename => Ok(None),
+        _ => Err(DiskImageRefusal::Unprobeable {
+            path: path.to_path_buf(),
+            error: error.to_string(),
+        }),
+    }
 }
 
 /// Read `path` whole, refusing it by name once it proves longer than `max`
@@ -340,32 +652,66 @@ fn read_candidate(path: &Path) -> Result<Option<Vec<u8>>> {
 /// through `take(max + 1)`, the one byte past the cap being the proof — and
 /// a file that grew between the two calls is refused, not read to its new
 /// end (G8-3).
-fn read_at_most(path: &Path, max: u64) -> Result<Vec<u8>> {
+fn read_at_most(path: &Path, max: u64) -> std::result::Result<Vec<u8>, DiskImageRefusal> {
     use std::io::Read;
-    let file = std::fs::File::open(path).map_err(|error| anyhow!("reading {path:?}: {error}"))?;
+    let unreadable = |error: std::io::Error| DiskImageRefusal::Unreadable {
+        path: path.to_path_buf(),
+        error: error.to_string(),
+    };
+    let file = std::fs::File::open(path).map_err(unreadable)?;
     let mut bytes = Vec::new();
     file.take(max.saturating_add(1))
         .read_to_end(&mut bytes)
-        .map_err(|error| anyhow!("reading {path:?}: {error}"))?;
+        .map_err(unreadable)?;
     if bytes.len() as u64 > max {
-        bail!(
-            "{path:?} reads past {max} bytes, the ceiling (MAX_DISK_IMAGE_FILE_SIZE), though its metadata said it was within it: the file changed while it was being read, and is refused"
-        );
+        return Err(DiskImageRefusal::ChangedWhileRead {
+            path: path.to_path_buf(),
+            limit: max,
+        });
     }
     Ok(bytes)
 }
 
-/// The store directories to search, capped at [`MAX_SYMBOL_STORES`]; the
-/// ones past the cap are returned too, so the miss can name them.
-fn store_directories(options: &DiskImageOptions) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    let mut all = options.symbol_stores.clone();
-    if options.use_nt_symbol_path
-        && let Ok(value) = std::env::var("_NT_SYMBOL_PATH")
-    {
-        all.extend(nt_symbol_path_directories(&value));
+/// A disk-image search with its options resolved: the store directories,
+/// `_NT_SYMBOL_PATH`'s read once, capped at [`MAX_SYMBOL_STORES`] (the ones
+/// past the cap kept, so a miss can name them), and whether the recorded
+/// path is opened whatever its shape. [`DumpWithDiskImages`] resolves one
+/// when it is made and searches every module with it (task R27 fix round 1,
+/// M2: the environment is read once per view, not once per module).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SearchPlan {
+    stores: Vec<PathBuf>,
+    skipped: Vec<PathBuf>,
+    allow_any_recorded_path: bool,
+}
+
+impl SearchPlan {
+    /// `options` with `_NT_SYMBOL_PATH` read from this process's
+    /// environment when they ask for it.
+    fn of(options: &DiskImageOptions) -> Self {
+        let value = options
+            .use_nt_symbol_path
+            .then(|| std::env::var("_NT_SYMBOL_PATH").ok())
+            .flatten();
+        SearchPlan::resolve(options, value.as_deref())
     }
-    let skipped = all.split_off(all.len().min(MAX_SYMBOL_STORES));
-    (all, skipped)
+
+    /// `options` with `nt_symbol_path` as `_NT_SYMBOL_PATH`'s value — used
+    /// only when the options ask for it.
+    fn resolve(options: &DiskImageOptions, nt_symbol_path: Option<&str>) -> Self {
+        let mut stores = options.symbol_stores.clone();
+        if options.use_nt_symbol_path
+            && let Some(value) = nt_symbol_path
+        {
+            stores.extend(nt_symbol_path_directories(value));
+        }
+        let skipped = stores.split_off(stores.len().min(MAX_SYMBOL_STORES));
+        SearchPlan {
+            stores,
+            skipped,
+            allow_any_recorded_path: options.allow_any_recorded_path,
+        }
+    }
 }
 
 impl MinidumpLoader<'_> {
@@ -392,54 +738,90 @@ impl MinidumpLoader<'_> {
     /// [`module_image_from_disk`](Self::module_image_from_disk) with the
     /// search spelled out and its findings returned: a `PE0071` note per
     /// file passed over for its identity, a `PE0070` when nothing matched.
+    /// An `Err` is a [`DiskImageRefusal`] (`error.downcast_ref`) — one of
+    /// those that end a search. [`DumpWithDiskImages`] makes this search
+    /// with the default options and keeps its answer per module
+    /// ([`DumpWithDiskImages::disk_image_outcome`]).
     pub fn module_image_from_disk_with(
         &self,
         module: &ModuleInfo,
         options: &DiskImageOptions,
     ) -> Result<(Option<PeImage>, Diagnostics)> {
-        let record = self
+        let search = self.search_disk_image(module, &SearchPlan::of(options));
+        match search.image {
+            Ok(image) => Ok((image, search.diagnostics)),
+            Err(refusal) => Err(anyhow::Error::new(refusal)),
+        }
+    }
+
+    /// The one disk-image search, with every answer kept: the image, the
+    /// typed outcome, the diagnostics.
+    fn search_disk_image(&self, module: &ModuleInfo, plan: &SearchPlan) -> DiskSearch {
+        let mut diagnostics = Diagnostics::new();
+        let ended = |refusal: DiskImageRefusal, diagnostics: Diagnostics| DiskSearch {
+            outcome: DiskImageOutcome::Refused(refusal.clone()),
+            image: Err(refusal),
+            diagnostics,
+        };
+        let Some(record) = self
             .get_modules()
             .iter()
             .find(|candidate| candidate.base_address() == module.base_address)
-            .ok_or_else(|| {
-                anyhow!(
-                    "{} at {:#x} is not a module this dump lists, so there is no identity to check a file against",
-                    module.name,
-                    module.base_address
-                )
-            })?;
+        else {
+            return ended(
+                DiskImageRefusal::NotListed {
+                    name: module.name.clone(),
+                    base: module.base_address,
+                },
+                diagnostics,
+            );
+        };
         let identity = ModuleIdentity::of(record);
-        let mut diagnostics = Diagnostics::new();
         let mut looked = Vec::new();
+        let mut searched = Vec::new();
+        let mut first_refusal: Option<DiskImageRefusal> = None;
 
-        let (stores, skipped) = store_directories(options);
+        let (stores, skipped) = (&plan.stores, &plan.skipped);
         let mut candidates = Vec::new();
-        match recorded_path_refusal(&identity.path) {
-            Some(why) if !options.allow_any_recorded_path => {
+        match recorded_path_shape(&identity.path) {
+            Some(shape) if !plan.allow_any_recorded_path => {
+                let refusal = DiskImageRefusal::RecordedPathRefused {
+                    path: identity.path.clone(),
+                    shape,
+                };
                 diagnostics.push(Refusal::note(
                     identity.file_name.clone(),
-                    format!(
-                        "the path the dump recorded, {:?}, is {why}; it is not opened unless DiskImageOptions::any_recorded_path asks",
-                        identity.path
-                    ),
+                    refusal.to_string(),
                     RECORDED_PATH_REFUSED,
                 ));
-                looked.push(format!("{:?}: refused, {why}", identity.path));
+                looked.push(format!("{:?}: refused, {}", identity.path, shape.why()));
+                first_refusal.get_or_insert(refusal);
             }
             _ => candidates.push(PathBuf::from(&identity.path)),
         }
         if usable_file_name(&identity.file_name) {
-            candidates.extend(identity.candidates(&stores));
+            candidates.extend(identity.candidates(stores));
         } else if !stores.is_empty() {
-            looked.push(format!(
-                "the stores: the recorded file name {:?} cannot be a path component",
-                identity.file_name
-            ));
+            let refusal = DiskImageRefusal::FileNameUnusable {
+                name: identity.file_name.clone(),
+            };
+            looked.push(refusal.to_string());
+            first_refusal.get_or_insert(refusal);
         }
         for path in candidates {
-            let Some(file) = read_candidate(&path)? else {
-                looked.push(format!("{path:?}: no file"));
-                continue;
+            let file = match read_candidate(&path) {
+                Ok(Some(file)) => file,
+                Ok(None) => {
+                    looked.push(format!("{path:?}: no file"));
+                    searched.push(path);
+                    continue;
+                }
+                Err(refusal @ DiskImageRefusal::Unprobeable { .. }) => {
+                    looked.push(refusal.to_string());
+                    first_refusal.get_or_insert(refusal);
+                    continue;
+                }
+                Err(refusal) => return ended(refusal, diagnostics),
             };
             // Identity first, at the preferred base: a file that is not the
             // module must not be relocated, and one that cannot be mapped at
@@ -447,34 +829,54 @@ impl MinidumpLoader<'_> {
             let probe = match PeImage::load(&file) {
                 Ok(image) => image,
                 Err(error) => {
-                    looked.push(format!(
-                        "{path:?}: not a PE image this loader maps ({error})"
-                    ));
+                    let refusal = DiskImageRefusal::NotAnImage {
+                        path,
+                        error: error.to_string(),
+                    };
+                    looked.push(refusal.to_string());
+                    first_refusal.get_or_insert(refusal);
                     continue;
                 }
             };
-            if let Some(why) = identity.mismatch(&probe) {
-                diagnostics.push(Refusal::note(
-                    identity.file_name.clone(),
-                    format!(
-                        "{path:?} is not the image the dump recorded at {:#x}: {why}",
-                        identity.base
-                    ),
-                    DISK_IMAGE_IDENTITY_MISMATCH,
-                ));
-                looked.push(format!("{path:?}: {why}"));
-                continue;
-            }
-            let image = PeImage::load_at(&file, identity.base).map_err(|error| {
-                anyhow!(
-                    "{path:?} is the image the dump recorded for {} but cannot be mapped at its base {:#x}: {error:#}",
-                    identity.file_name,
-                    identity.base
-                )
-            })?;
-            return Ok((Some(image.with_source(ImageSource::Disk)), diagnostics));
+            let identity_checked = match identity.check(&probe) {
+                Ok(checked) => checked,
+                Err(why) => {
+                    diagnostics.push(Refusal::note(
+                        identity.file_name.clone(),
+                        format!(
+                            "{path:?} is not the image the dump recorded at {:#x}: {why}",
+                            identity.base
+                        ),
+                        DISK_IMAGE_IDENTITY_MISMATCH,
+                    ));
+                    let refusal = DiskImageRefusal::IdentityMismatch { path, why };
+                    looked.push(refusal.to_string());
+                    first_refusal.get_or_insert(refusal);
+                    continue;
+                }
+            };
+            drop(probe);
+            return match PeImage::load_at(&file, identity.base) {
+                Ok(image) => DiskSearch {
+                    image: Ok(Some(image.with_source(ImageSource::Disk))),
+                    outcome: DiskImageOutcome::Found {
+                        path,
+                        identity_checked,
+                    },
+                    diagnostics,
+                },
+                Err(error) => ended(
+                    DiskImageRefusal::NotMappableAtBase {
+                        path,
+                        name: identity.file_name.clone(),
+                        base: identity.base,
+                        error: format!("{error:#}"),
+                    },
+                    diagnostics,
+                ),
+            };
         }
-        let skipped = if skipped.is_empty() {
+        let skipped_note = if skipped.is_empty() {
             String::new()
         } else {
             format!(
@@ -485,7 +887,7 @@ impl MinidumpLoader<'_> {
         diagnostics.push(Refusal::degraded(
             identity.file_name.clone(),
             format!(
-                "no file on this machine is the image the dump recorded for {} at {:#x} (TimeDateStamp {:#010x}, SizeOfImage {:#x}): {}{skipped}",
+                "no file on this machine is the image the dump recorded for {} at {:#x} (TimeDateStamp {:#010x}, SizeOfImage {:#x}): {}{skipped_note}",
                 identity.path,
                 identity.base,
                 identity.time_date_stamp,
@@ -494,7 +896,18 @@ impl MinidumpLoader<'_> {
             ),
             DISK_IMAGE_NOT_FOUND,
         ));
-        Ok((None, diagnostics))
+        let outcome = match first_refusal {
+            Some(refusal) => DiskImageOutcome::Refused(refusal),
+            None => DiskImageOutcome::NoFileMatches {
+                searched,
+                stores_not_searched: skipped.len(),
+            },
+        };
+        DiskSearch {
+            image: Ok(None),
+            outcome,
+            diagnostics,
+        }
     }
 
     /// A memory view of this dump that answers every page the dump did not
@@ -506,10 +919,26 @@ impl MinidumpLoader<'_> {
 }
 
 /// One module's slot in [`DumpWithDiskImages`]: its range and, once asked
-/// for, its image off disk (or the knowledge that there is none).
+/// for, the answer of its one disk-image search.
 struct DiskSlot {
     info: ModuleInfo,
-    image: OnceLock<Option<Arc<DiskImage>>>,
+    searched: OnceLock<SlotSearch>,
+}
+
+/// What a slot keeps of its search: the image the view serves from, if
+/// any, and the typed outcome.
+struct SlotSearch {
+    image: Option<Arc<DiskImage>>,
+    outcome: DiskImageOutcome,
+}
+
+/// One disk-image search's answers:
+/// [`MinidumpLoader::module_image_from_disk_with`]'s result (a refusal that
+/// ended the search is its `Err`), the typed outcome, and the diagnostics.
+struct DiskSearch {
+    image: std::result::Result<Option<PeImage>, DiskImageRefusal>,
+    outcome: DiskImageOutcome,
+    diagnostics: Diagnostics,
 }
 
 /// A module's disk image and the ranges of it [`DumpWithDiskImages`] may
@@ -606,6 +1035,11 @@ impl DiskImage {
 /// address is unmapped too. Read-only: `map`, `unmap` and `protect` are
 /// refused, `find_region_mut` answers `None`.
 ///
+/// Each module is searched for at most once, by whatever asks first, and
+/// the answer is kept: the image, and the typed
+/// [`disk_image_outcome`](Self::disk_image_outcome) — which file, how it was
+/// checked, or why there is none (task R27).
+///
 /// [`stretch_at`](MemoryTrait::stretch_at) says the same without reading:
 /// `Held` where the dump or a disk image answers a read, `Absent` up to the
 /// next captured range or served range where neither does (task R26.3), so
@@ -618,12 +1052,24 @@ pub struct DumpWithDiskImages<'l> {
     dump: MinidumpMemory<'l>,
     /// Captured ranges, sorted, `[start, end)`.
     captured: Vec<(u64, u64)>,
-    /// Modules, sorted by base.
+    /// Modules, sorted by base, one a base (the first the list gives).
     modules: Vec<DiskSlot>,
+    /// The search every module is searched with: the default options,
+    /// resolved once.
+    plan: SearchPlan,
+    /// How many searches this view has made (task R27 fix round 1, I1): a
+    /// search that probes nothing (a refused recorded path, no stores) is
+    /// still a search.
+    #[cfg(test)]
+    searches: std::sync::atomic::AtomicU64,
 }
 
 impl<'l> DumpWithDiskImages<'l> {
     fn new(loader: &'l MinidumpLoader<'_>) -> Self {
+        Self::with_plan(loader, SearchPlan::of(&DiskImageOptions::default()))
+    }
+
+    fn with_plan(loader: &'l MinidumpLoader<'_>, plan: SearchPlan) -> Self {
         // Lifetime shortening, no unsafe: `&'l MinidumpLoader<'a>` with
         // `'a: 'l` coerces to `&'l MinidumpLoader<'l>` because the loader is
         // covariant in its lifetime.
@@ -641,15 +1087,24 @@ impl<'l> DumpWithDiskImages<'l> {
                     size: module.size(),
                     path: Some(module.code_file().to_string()),
                 },
-                image: OnceLock::new(),
+                searched: OnceLock::new(),
             })
             .collect();
+        // A stable sort, then one slot a base: of modules a hostile list
+        // places at one base, the first in the list's order is kept — the
+        // one `module_image_from_disk_with` checks a file against — so
+        // `slot_at` and `slot_of` cannot pick two different slots, and two
+        // searches, for one base (task R27 fix round 1, M1).
         modules.sort_by_key(|slot| slot.info.base_address);
+        modules.dedup_by_key(|slot| slot.info.base_address);
         DumpWithDiskImages {
             loader,
             dump,
             captured,
             modules,
+            plan,
+            #[cfg(test)]
+            searches: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -663,28 +1118,79 @@ impl<'l> DumpWithDiskImages<'l> {
     ///
     /// `None` covers both answers of
     /// [`MinidumpLoader::module_image_from_disk`]: `Ok(None)` (no file
-    /// matched) and `Err` (a matching file the loader refused to map). The
-    /// view keeps the first answer for the view's life, an `Err` as `None`,
-    /// and never retries; it reads nothing from such a module but what the
-    /// dump captured, and [`stretch_at`](MemoryTrait::stretch_at) answers
-    /// `Absent` there. Why a module has no image — where the search looked,
-    /// each file passed over, a refusal — is
-    /// [`MinidumpLoader::module_image_from_disk_with`]'s to say.
+    /// matched) and `Err` (a refusal that ended the search, such as a
+    /// matching file the loader refused to map). The view keeps its one
+    /// search's answer for the view's life and never retries; it reads
+    /// nothing from such a module but what the dump captured, and
+    /// [`stretch_at`](MemoryTrait::stretch_at) answers `Absent` there. Why a
+    /// module has no image is [`disk_image_outcome`](Self::disk_image_outcome),
+    /// from the same search.
     pub fn disk_image(&self, base: u64) -> Option<&PeImage> {
-        let slot = self.modules.iter().find(|s| s.info.base_address == base)?;
+        let slot = self.slot_at(base)?;
         self.image_of(slot).map(|disk| &disk.image)
     }
 
-    fn image_of<'s>(&'s self, slot: &'s DiskSlot) -> Option<&'s DiskImage> {
-        slot.image
-            .get_or_init(|| {
-                self.loader
-                    .module_image_from_disk(&slot.info)
+    /// What the disk-image search for the module at `module_base` answered
+    /// (task R27) — the file that became its image and how it was checked,
+    /// the paths probed when no file was there, or the refusal that left it
+    /// without one. `None` when no listed module has that base.
+    ///
+    /// Asking may search, exactly as the first read inside the module
+    /// would: the view searches each module **at most once** for its life,
+    /// whichever of a read, [`stretch_at`](MemoryTrait::stretch_at),
+    /// [`disk_image`](Self::disk_image) or this asks first, and every later
+    /// question answers from what that search kept. The search is
+    /// [`MinidumpLoader::module_image_from_disk_with`] with
+    /// [`DiskImageOptions::default()`] — the recorded path, then
+    /// `_NT_SYMBOL_PATH`'s local stores. So this never answers
+    /// [`DiskImageOutcome::NotSearchedYet`];
+    /// [`disk_image_outcome_if_searched`](Self::disk_image_outcome_if_searched)
+    /// is the question that does not search.
+    pub fn disk_image_outcome(&self, module_base: u64) -> Option<&DiskImageOutcome> {
+        let slot = self.slot_at(module_base)?;
+        Some(&self.searched(slot).outcome)
+    }
+
+    /// [`disk_image_outcome`](Self::disk_image_outcome) without searching:
+    /// [`DiskImageOutcome::NotSearchedYet`] for a listed module nothing has
+    /// asked about yet, `None` when no listed module has that base.
+    pub fn disk_image_outcome_if_searched(&self, module_base: u64) -> Option<&DiskImageOutcome> {
+        let slot = self.slot_at(module_base)?;
+        Some(
+            slot.searched
+                .get()
+                .map_or(&NOT_SEARCHED_YET, |searched| &searched.outcome),
+        )
+    }
+
+    /// The slot of the module whose base is `base`.
+    fn slot_at(&self, base: u64) -> Option<&DiskSlot> {
+        self.modules
+            .binary_search_by_key(&base, |slot| slot.info.base_address)
+            .ok()
+            .map(|index| &self.modules[index])
+    }
+
+    /// The slot's one search, made on first need and kept.
+    fn searched<'s>(&'s self, slot: &'s DiskSlot) -> &'s SlotSearch {
+        slot.searched.get_or_init(|| {
+            #[cfg(test)]
+            self.searches
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let search = self.loader.search_disk_image(&slot.info, &self.plan);
+            SlotSearch {
+                image: search
+                    .image
                     .ok()
                     .flatten()
-                    .map(|image| Arc::new(DiskImage::new(image)))
-            })
-            .as_deref()
+                    .map(|image| Arc::new(DiskImage::new(image))),
+                outcome: search.outcome,
+            }
+        })
+    }
+
+    fn image_of<'s>(&'s self, slot: &'s DiskSlot) -> Option<&'s DiskImage> {
+        self.searched(slot).image.as_deref()
     }
 
     /// The module slot containing `addr`.
@@ -830,8 +1336,8 @@ impl MemoryTrait for DumpWithDiskImages<'_> {
     /// as unmapped. It does not mean the process had nothing mapped there; a
     /// `.data` page the dump did not capture was mapped in the process and
     /// is `Absent` here. For a module whose image could not be had,
-    /// [`module_image_from_disk_with`](MinidumpLoader::module_image_from_disk_with)
-    /// says why (see [`disk_image`](Self::disk_image)).
+    /// [`DumpWithDiskImages::disk_image_outcome`] says why, from the same
+    /// search.
     ///
     /// **`Absent` against `Unknown`:** an answer is `Absent` when the lists
     /// settle it, and `Unknown` only where the dump's own view answers
@@ -1793,6 +2299,9 @@ fn header_sweep(
     found.sort_unstable();
     Ok(found)
 }
+
+#[cfg(test)]
+mod outcome_tests;
 
 #[cfg(test)]
 mod tests {
