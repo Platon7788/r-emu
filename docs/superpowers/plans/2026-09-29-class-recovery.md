@@ -49,7 +49,7 @@ The ranking below puts first the sources where the binary already states the ans
 
 ## Targets and the boundary with VectRE (agreed with VectRE on 2026-09-29)
 
-**Targets.** The owner's main targets are **Unreal Engine 2.x** (UE2/UE2.5 era), **x86 dumps built with `/GR-`**. `D:\vt` is not a target location: it holds VectRE's sigcorpus data and must not be censused. RTTI is absent there; for example, Engine.dll carries a `.ncg0` section. So the RTTI-less path (EH `ThrowInfo`, constructor vptr writes, the dump heap, engine reflection) carries the most weight. Both MiniDumpNormal and full-memory dumps occur, and P0 counts how many of each.
+**Targets.** The owner's main targets are **Unreal Engine 2.x** (UE2/UE2.5 era), **x86 dumps built with `/GR-`**. `D:\vt` is not a target location: it holds VectRE's sigcorpus data and must not be censused. RTTI is absent there; for example, Engine.dll carries a `.ncg0` section. So the RTTI-less path (EH `ThrowInfo`, constructor vptr writes, the dump heap, engine reflection) carries the most weight. **Corrected by P0's own measurement:** AdenLand's Core, Engine, NWindow and Window carry RTTI on every vftable (772/772). P2 then found 2,600 vtables in NWindow.dll that carry no RTTI, beside 1,157 that do. So both paths carry weight on the owner's targets. Images that are fully RTTI-less (msxml6, Xaml) are the other targets. Both MiniDumpNormal and full-memory dumps occur, and P0 counts how many of each.
 
 **Second instance (owner, 2026-10-01): L2Reborn.**
 - **Files:**
