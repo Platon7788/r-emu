@@ -1,0 +1,62 @@
+# Plan: the full program-model kit (rdex), beyond class recovery
+
+Status: **proposed 2026-10-01** (owner asked for "the full combat kit": objects, classes, vtables, functions and whatever else is missing). It extends `2026-09-29-class-recovery.md` (P0–P7 and the class catalogue). Derived with the `reframing-hard-problems` skill, Full tier; the ranking below is **provisional** until the pilot named under "Falsifier" runs.
+
+## Verdict
+**Build one program model, fed by artifact readers first and inference second, with the dump as the second truth.** Every fact (function, prototype, type, vtable, global, object, string, edge) is content-keyed, tiered (Proven / Inferred / Candidate / Observed) and carries its proof, as `rtti::evidence` already does for P4. The missing pieces, in order of value per cost for the owner's targets (UE2 x86 `/GR-` modules and full-memory dumps) and for VectRE:
+
+| # | Piece | Why it is missing today | Side |
+|---|---|---|---|
+| K1 | **Dump heap walker**: NT heap (front-end LFH, back-end), segment heap, CRT debug-heap headers; x86, x64, WOW64 in one dump; block start, size, allocated or free | P7 needs block state to keep a live object apart from a stale vptr in a freed block; `winapi/heap.rs` is the emulated heap, not a reader of a captured one | rdex |
+| K2 | **P7 objects** with stacks and globals folded in: heap words, thread-stack words, `.data` words that equal a vtable head | Owner request 2026-10-01; the dump is our specialty and no public tool joins a dump census to static class recovery with proofs | rdex |
+| K3 | **Global objects and the data map**: CRT dynamic-initializer tables (`__xc_a..__xc_z`, `__xi_a..__xi_z`), `atexit` registrations, TLS callbacks, and a per-item map of `.data`/`.rdata` (vtable, pointer table, string, import pointer, typed global, unknown with its width) | The function map has no data sibling; every initializer constructs a global, so its vptr store names the global's class for free | rdex |
+| K4 | **More class-truth artifacts, by sample availability**: MFC `CRuntimeClass` (name, size, base chain) and message maps; COM type libraries in resources (interfaces and method prototypes) and IID/CLSID tables (extending `pointer_tables/com.rs`); Delphi VMT (name, size, parent, virtual and published methods, published fields); Qt meta-objects; the UE2 pack (P1b) | Each states the class, its size or its prototypes outright, which inference can only approach | rdex |
+| K5 | **Layout packs and a typed dump reader**: MSVC STL (`std::string`, `vector`, `map`, `list`, `unordered_map`, `shared_ptr`, per toolset version), UE2 (`TArray`, `FString`, `FName`, `UObject` header) | Objects found by K2 get their containers walked and typed, the way natvis does for WinDbg, but checked against the bytes | rdex reads; VectRE recognises the library code (sigdb) |
+| K6 | **Prototypes for every function, from artifacts**: mangled names (DEMANGLE-SIG), the API database for imports, x86 `ret imm16` stack-argument size, unwind data, .NET signatures, COM typelibs | P6 covers virtual slots only; dataflow inference stays VectRE's | rdex artifacts; VectRE dataflow |
+| K7 | **Cross-version identity**: content keys for functions (`function_map/fingerprint.rs`), classes (`ClassKey::key_bytes`) and globals, so names and types carry over to the next client patch | Game targets are patched often; re-reversing each build is the cost this removes | rdex keys and matching; VectRE carries annotations |
+| K8 | **Code outside modules in dumps**: executable private memory (unpacked code, JIT, trampolines) mapped as functions with a "no module" provenance | Protected or unpacked code lives there; today the function map is per module | rdex |
+| K9 | **Symbol-server PDB as a fact source** for modules whose PDB is public (system DLLs in the dump), never for the target itself | Truth for free where it exists; verify what the `pdb` feature already fetches before building anything | rdex |
+| K10 | **Export**: C++ headers of recovered classes, a PDB or a script for other debuggers | Lets the owner use the model in WinDbg or x64dbg; lowest value per cost now | VectRE first |
+
+**Quality infrastructure, for every piece:** the class-eval harness grows one truth per fact kind: a dumped run of the class witness with a known object set for K1–K2, the witness's PDB for K3 and K6, two builds of the witness for K7. Analysis results get a content-keyed cache, because the AdenLand dump is 1.33 GB and is reopened often. Each piece also meets the class-recovery engineering bar.
+
+**Order (provisional):** finish P2 and P4 and merge them, then K1 → K2 (with K3's global objects), then K3's data map, then K5, then K4 (as samples arrive), then K6, then K7. K8 goes up the list if the AdenLand census shows significant executable private memory, and K9 goes up if its check finds the feature already fetches. P3, P5 and P6 from the class plan interleave as their inputs land: K2 feeds P5, and K6 feeds P6.
+
+## Reference fixed before ranking
+- **Oracle:** PDB truth (the witness, Microsoft DLLs), the engine's own reflection (UE2 `GObjObjects`, `FName::Names`), and, for objects, a witness process dumped at a known point.
+- **Inputs:**
+  - Real: AdenLand `Engine.dll`/`Core.dll`/`NWindow.dll`, `child_overlay.dmp`, mfc140u, msxml6.
+  - Edge: MiniDumpNormal (no heap), WOW64 dumps, empty and partial heaps.
+  - Hostile: corrupt heap metadata, cyclic free lists, vptr-like data words, packed images.
+- **Gates:**
+  - No fabricated fact: anything without an artifact or proof stays at most Candidate.
+  - Every state is distinct (see below).
+  - Hostile input costs time linear in its size, cancellably.
+- **Ranking:** value to the owner's targets, then to VectRE, then cost.
+
+## States kept distinct
+- **Memory:** present, absent from the dump, unreadable.
+- **Objects:** an allocated block, a freed block with a stale vptr, a vptr word stored as data.
+- **Heap metadata:** proven by the heap's own metadata, or inferred from alignment.
+- **Modules:** module code, or code outside any module.
+- **PDBs:** one whose GUID and age match the image, or a stale one.
+- **Identity:** the same class across builds (by key), or the same address.
+- **Facts:** proven, inferred, candidate, observed.
+- **Dump shape:** a full-memory dump, or MiniDumpNormal.
+
+## Losers and why
+- **"Port OOAnalyzer/Ghidra scripts":** it fails the no-fabrication gate. Their outputs carry no per-fact proof, and Prolog/Java runtimes are out of scope.
+- **"Do it all in VectRE":** it fails the boundary agreed on 2026-09-29. Artifact and dump readers belong to rdex, and VectRE would have to duplicate rdex's hostile-input hardening.
+- **"A .NET heap walk (SOS-like)":** deferred. It needs the CLR's private data-access layer, and no current target is .NET. It returns when a .NET dump target exists.
+
+## Falsifier
+A pilot of K1 on `child_overlay.dmp`, counts only, would overturn the order: if most vptr words found by the P0 census sit in freed blocks, or if the dump's heaps are not walkable from their metadata, then K2's value drops, and K3 (data map) and K6 (prototypes) move ahead.
+
+## Unchecked
+- The heap front ends in use in the AdenLand process (NT heap with LFH is expected for an x86 game of that era; the segment heap is not).
+- Whether rdex's `pdb` feature already downloads from a symbol server.
+- Delphi, Qt and MFC samples the owner may supply.
+- Whether `GObjObjects` is readable in this dump.
+- Which STL toolset version each module was built with. It is read from the Rich header (`pe_rich.rs`), and not yet checked on these modules.
+
+`Also:` sources image artifacts (served, K3/K4/K6), dump heaps, stacks and globals (served, K1/K2), private executable memory (served, K8), symbol-server PDBs (served for system modules, K9), sigdb (VectRE's, consumed), emulation (served, P0b/P4 Observed); consumers VectRE (served through the facade), function map and call graph (served), emulator (served by K6 prototypes), next-patch analysis (served, K7), other debuggers (deferred, K10); states as listed above, all distinct; .NET heap (refused for now, named) | Frame change: "move truth to the artifact or the running process": kept, as the ordering principle; inference fills only what neither states.

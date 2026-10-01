@@ -51,6 +51,14 @@ The ranking below puts first the sources where the binary already states the ans
 
 **Targets.** The owner's main targets are **Unreal Engine 2.x** (UE2/UE2.5 era), **x86 dumps built with `/GR-`**. `D:\vt` is not a target location: it holds VectRE's sigcorpus data and must not be censused. RTTI is absent there; for example, Engine.dll carries a `.ncg0` section. So the RTTI-less path (EH `ThrowInfo`, constructor vptr writes, the dump heap, engine reflection) carries the most weight. Both MiniDumpNormal and full-memory dumps occur, and P0 counts how many of each.
 
+**Second instance (owner, 2026-10-01): L2Reborn.**
+- **Files:**
+  - `D:\Dll_DUMP\L2Reborn\L2.bin_2268_state.dmp`: a full-memory WOW64 x86 dump, 166 modules, 124 threads, 99.8% of committed memory captured.
+  - The module dumps `L2.bin_dump_30-09-2026_*` in the same folder.
+- **Rules:** the same as AdenLand. Read-only, counts only, no data or addresses committed, the file held open only briefly.
+- **Use:** a second UE2.5 build to check that results hold across builds, and a cross-version identity test (kit K7).
+- **The dumper's defects** are in that folder's `rdex-dump-quality-report.md`. Two matter here: the module dumps zero `BASERELOC`, which takes away relocations that P2 relies on, and their heap cap drops regions. So P2 and P7 measure on the `.dmp`, not on the module dumps.
+
 **One dataflow engine.** VectRE owns SSA, frames, High IR and the function summaries of its CS stage, including the `this` parameter. rdex does not build a second, competing engine.
 - **P2 (vptr-write detection):** light dataflow on `this` stays inside rdex. It is local and pattern-shaped.
 - **P4 is a query rdex answers:**
@@ -126,6 +134,30 @@ Each phase is its own task: brief, reviews, gate, push, VectRE row. Each phase m
 - Take prototypes from known mangled names (exports, publics, DEMANGLE-SIG). Propagate them down the overrides of a slot, checked for `key_bytes` equality and XFG-hash consistency.
 - Conflicts are reported.
 
+### P7 OBJECTS: the live-object census of a dump (owner, 2026-10-01)
+- **What.** Every heap or stack word in a dump that equals a known vtable head (RTTI, P2 RTTI-less, exports) is an object of that class. Its address is the word minus the vfptr offset `k`. One pass over the dump's memory with a hash lookup; no per-object search.
+- **Output, per class:**
+  - the instances (address, heap block, block size) and their count;
+  - the object graph: a field that points at another found object is a typed pointer field, which feeds P5;
+  - `Tier::Observed` evidence for P4: the classes actually alive behind a slot in this process.
+- **States kept distinct:**
+  - an object in an allocated heap block;
+  - a stale vptr in a freed block;
+  - a vtable pointer stored as data, not as an object header (it is not at a block start or at a legal base offset);
+  - a word in memory the dump does not carry (MiniDumpNormal).
+  Heap-block state comes from the heap's own metadata (NT heap / segment heap / LFH), read through rdex, never guessed.
+- **General, not game-specific.** MSVC and Itanium C++ (vptr at 0 and at base offsets), Delphi (the VMT at offset 0), .NET (the MethodTable at offset 0). The UE2 pack (P1b, `GObjObjects`) is the cross-check: the engine's own object list is truth for its classes.
+- **Measure:** against PDB truth on witness processes (a dumped run of the class witness with a known object set), then on the AdenLand dump as counts only.
+- **After** P2 and P4 land; it needs P2's vtable heads.
+
+### Class catalogue (cross-cutting, the "collect and sort classes" view)
+Every phase above feeds one per-module catalogue of classes, each keyed by content (`ClassKey::key_bytes`, never an address):
+- **Identity:** an RTTI name, or a name from `??_7` exports and mangled constructors, or a synthetic name for a vtable with no name (`vtable_<content hash>`).
+- **Hierarchy:** RTTI base arrays, or P3's solver; each edge carries its tier and proof.
+- **Grouping:** by namespace and by template (from the structured demangled name), by hierarchy tree, by module, by ICF-shared group.
+- **Ranking:** by live-instance count (P7), by size (P5), by number of virtual slots, by number of callers.
+- **Non-polymorphic classes** (no vtable) appear only through their mangled member functions and P5 layouts; they are listed with that weaker evidence, never invented.
+
 ## Engineering bar for every phase
 - **Tests:** red-first tests; a proptest over synthetic evidence graphs (plain data, no crafted hostile binaries); mutation sweep; fuzz-target coverage of new readers, with the oracle held to linear bounds; cancel probes in long passes.
 - **Performance:** a bench against today's `recover_types` on large real DLLs, in one build with interleaved runs. Budget: evidence graph plus solver at most 2× current type recovery. If it goes over, that is a finding.
@@ -133,7 +165,7 @@ Each phase is its own task: brief, reviews, gate, push, VectRE row. Each phase m
 - **Reframing:** every phase brief carries a REQUIRED reframing section.
 
 ## Order and falsifier
-**Order:** P0, then P1, then (P2 ∥ P6), then P3, then P4, then P5.
+**Order:** P0, then P1, then (P2 ∥ P6), then P3, then P4, then P5. P7 (objects) follows P2 and P4 and feeds P5.
 
 **Reorder rule.** If P0 shows that RTTI covers more than 95% of the classes in VectRE's real targets (D:\vt), and RTTI-less binaries are rare there, move P4 (devirtualization) ahead of P2/P3. Its value does not depend on RTTI.
 
