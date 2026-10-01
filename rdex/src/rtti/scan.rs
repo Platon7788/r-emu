@@ -1814,7 +1814,7 @@ pub(crate) fn recover(
     let code = if options.skip_code_scan {
         super::code_scan::CodeFacts::default()
     } else {
-        super::code_scan::scan_code(module, checkpoint)?
+        super::code_scan::scan_code(module, !options.skip_rttiless, checkpoint)?
     };
     let mut referenced = code.referenced.clone();
     referenced.extend(module.exports.values().copied());
@@ -2150,22 +2150,26 @@ pub(crate) fn recover(
     // Vtables without RTTI (task P2): the `??_7` exports and the heads the
     // code stores, walked with the same stops.
     let rtti_heads: HashSet<u64> = vtables.iter().map(|v| v.va).collect();
-    let rttiless = super::rttiless::find(
-        &super::rttiless::Inputs {
-            module,
-            code: &code,
-            stops: Stops {
-                headers: &headers,
-                referenced: &referenced,
+    let rttiless = if options.skip_rttiless || options.skip_code_scan {
+        super::rttiless::Found::default()
+    } else {
+        super::rttiless::find(
+            &super::rttiless::Inputs {
+                module,
+                code: &code,
+                stops: Stops {
+                    headers: &headers,
+                    referenced: &referenced,
+                },
+                rtti_heads: &rtti_heads,
+                symbols,
+                memory,
+                budget: &budget,
             },
-            rtti_heads: &rtti_heads,
-            symbols,
-            memory,
-            budget: &budget,
-        },
-        checkpoint,
-    )?;
-    if !options.skip_code_scan {
+            checkpoint,
+        )?
+    };
+    if !options.skip_code_scan && !options.skip_rttiless {
         sink.note(
             diagnostics::RTTI_SCAN_SUMMARY,
             "code scan",
@@ -2173,7 +2177,7 @@ pub(crate) fn recover(
             format!(
                 "{} vtable(s) without RTTI ({} named by a `??_7` symbol, {} installed by a store, {} bound to a class, {} shared between classes); {} stored head(s) with no slot run behind them; {} stored head(s) are RTTI vftables",
                 rttiless.vtables.len(),
-                rttiless.vtables.iter().filter(|v| v.symbol.is_some()).count(),
+                rttiless.vtables.iter().filter(|v| !v.symbols.is_empty()).count(),
                 rttiless.vtables.iter().filter(|v| !v.writes.is_empty()).count(),
                 rttiless.vtables.iter().filter(|v| !v.classes.is_empty()).count(),
                 rttiless.vtables.iter().filter(|v| v.is_shared()).count(),

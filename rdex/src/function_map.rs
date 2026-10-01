@@ -2289,10 +2289,12 @@ impl FunctionMap {
         image: &PeImage,
         checkpoint: &Checkpoint<'_>,
     ) -> std::result::Result<FunctionMap, Cancelled> {
+        // The map reads `vtables` only: the vtables without RTTI are left
+        // out, the scan's cuts kept (task P2 fix round 1, review I5c).
         let types = crate::rtti::recover_types_under(
             image,
             None,
-            &crate::rtti::RecoverOptions::default(),
+            &crate::rtti::RecoverOptions::default().without_rttiless(),
             checkpoint,
         );
         if checkpoint.was_cancelled() {

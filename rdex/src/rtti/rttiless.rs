@@ -43,14 +43,31 @@ enum Special {
 }
 
 /// The class a `??_7` name names, and the base of its `{for `…'}`, from the
-/// demangled text (`const ns::Foo::`vftable'{for `Bar'}`).
+/// demangled text (`const ns::Foo::`vftable'{for `Bar'}`). The split is at
+/// the `` ::`vftable' `` outside every template argument list: a template
+/// argument may itself name a vftable (`Box<&Foo::`vftable'>`).
 fn vftable_classes(symbol: &str) -> Option<(String, Option<String>)> {
+    const MARK: &str = "::`vftable'";
     if !symbol.starts_with("??_7") {
         return None;
     }
     let text = crate::demangle::msvc(symbol).ok()?;
     let text = text.strip_prefix("const ").unwrap_or(&text);
-    let (class, rest) = text.split_once("::`vftable'")?;
+    let mut depth = 0usize;
+    let mut split = None;
+    for (i, c) in text.char_indices() {
+        match c {
+            '<' => depth += 1,
+            '>' => depth = depth.saturating_sub(1),
+            ':' if depth == 0 && text[i..].starts_with(MARK) => {
+                split = Some(i);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let at = split?;
+    let (class, rest) = (&text[..at], &text[at + MARK.len()..]);
     let for_base = rest
         .strip_prefix("{for `")
         .and_then(|r| r.strip_suffix("'}"))
@@ -117,7 +134,8 @@ pub(crate) fn find(
     let module = inputs.module;
     let width = module.width() as u64;
     let mut heads: BTreeMap<u64, BTreeSet<HeadSource>> = BTreeMap::new();
-    let mut symbols_at: HashMap<u64, String> = HashMap::new();
+    // Every `??_7` name of each head: folded tables have one per class.
+    let mut symbols_at: HashMap<u64, BTreeSet<String>> = HashMap::new();
     // The export table's `??_7` names.
     let mut exported: Vec<(&String, &u64)> = module
         .exports
@@ -130,7 +148,7 @@ pub(crate) fn find(
             continue;
         }
         heads.entry(va).or_default().insert(HeadSource::Export);
-        symbols_at.entry(va).or_insert_with(|| name.clone());
+        symbols_at.entry(va).or_default().insert(name.clone());
     }
     // The stores, grouped by the address stored.
     let mut stores: BTreeMap<u64, Vec<&AddressStore>> = BTreeMap::new();
@@ -191,20 +209,20 @@ pub(crate) fn find(
             continue;
         }
         let mut sources = sources.clone();
-        let symbol = symbols_at.get(&va).cloned().or_else(|| {
-            inputs
-                .symbols
-                .and_then(|s| s.symbol_at(va))
-                .filter(|s| s.starts_with("??_7"))
-                .inspect(|_| {
-                    sources.insert(HeadSource::Symbol);
-                })
-        });
+        let mut symbols = symbols_at.get(&va).cloned().unwrap_or_default();
+        if let Some(name) = inputs
+            .symbols
+            .and_then(|s| s.symbol_at(va))
+            .filter(|s| s.starts_with("??_7"))
+            && symbols.insert(name)
+        {
+            sources.insert(HeadSource::Symbol);
+        }
         let mut classes = BTreeSet::new();
-        let mut for_base = None;
-        if let Some((class, base)) = symbol.as_deref().and_then(vftable_classes) {
+        let mut for_bases = BTreeSet::new();
+        for (class, base) in symbols.iter().filter_map(|s| vftable_classes(s)) {
             classes.insert(class);
-            for_base = base;
+            for_bases.extend(base);
         }
         let writes: Vec<VptrWrite> = stores
             .get(&va)
@@ -213,6 +231,7 @@ pub(crate) fn find(
                     .map(|s| VptrWrite {
                         at: s.at,
                         function: s.function,
+                        function_guessed: s.function_guessed,
                         this_offset: match s.base {
                             StoreBase::This(k) => Some(k),
                             StoreBase::Other(_) => None,
@@ -224,8 +243,8 @@ pub(crate) fn find(
         found.vtables.push(RttilessVTable {
             va,
             classes: classes.into_iter().collect(),
-            for_base,
-            symbol,
+            for_bases: for_bases.into_iter().collect(),
+            symbols: symbols.into_iter().collect(),
             slots,
             ended_by,
             writes,
@@ -240,9 +259,20 @@ pub(crate) fn find(
     Ok(found)
 }
 
-/// Bind each vtable to the class of every named constructor that installs it
-/// as its own: per function and per `this` offset, the **last** store (a
-/// base's constructor, inlined, stores the base's vtable first).
+/// Bind each vtable that has no `??_7` name to the class of every named
+/// constructor that installs it as its own. MSVC's constructor runs the
+/// bases' constructors (each storing its own vptr, inlined or not), then
+/// stores the class's own vptrs, then constructs the members (each storing
+/// the member's vptr at its offset). So, per constructor: the **last** store
+/// at `this + 0` is the class's primary vptr, and the last store at `this +
+/// k` *before* it is the vptr of the class's subobject at `k`; a store at
+/// `k` after it is a member's, and binds nothing (task P2 fix round 1,
+/// review I1: binding the last store at every `k` gave an inlined member's
+/// vtable to its owner, and a false `is_shared`). A constructor with no
+/// store at `this + 0` binds nothing.
+///
+/// A head with a `??_7` name keeps the classes its names give: the
+/// constructors confirm them and add nothing.
 ///
 /// A destructor binds nothing. Its own vptr store is dead whenever the base
 /// destructor it inlines stores the base's right after, and `/O2` drops it:
@@ -254,47 +284,77 @@ fn bind_by_writers(
     names: &HashMap<u64, Vec<&str>>,
     vtables: &mut [RttilessVTable],
 ) {
-    // (function, this offset) -> every (store address, head) in it.
-    let mut by_function: BTreeMap<(u64, i64), Vec<(u64, u64)>> = BTreeMap::new();
+    // function -> every (store address, this offset, head) in it.
+    let mut by_function: BTreeMap<u64, Vec<(u64, i64, u64)>> = BTreeMap::new();
     for vtable in vtables.iter() {
         for write in &vtable.writes {
             if let (Some(function), Some(offset)) = (write.function, write.this_offset) {
                 by_function
-                    .entry((function, offset))
+                    .entry(function)
                     .or_default()
-                    .push((write.at, vtable.va));
+                    .push((write.at, offset, vtable.va));
             }
         }
     }
-    let mut specials: HashMap<u64, Vec<Special>> = HashMap::new();
+    // The classes whose vftable the export table names. A class exported
+    // whole (`class __declspec(dllexport) C`, as Unreal Engine 2 exports
+    // its classes) has its vftable exported with it; so where the module
+    // exports `??_7` names at all, an exported constructor of a class with
+    // none is a non-polymorphic class's, and what it stores at `this + 0`
+    // is a member's vtable, not its own (task P2 fix round 1, review I1:
+    // the witness's `FLevelHandle`, whose first member is polymorphic).
+    let exported_vftables: BTreeSet<String> = inputs
+        .module
+        .exports
+        .keys()
+        .filter_map(|name| vftable_classes(name).map(|(class, _)| class))
+        .collect();
     let mut bound: BTreeMap<u64, BTreeSet<String>> = BTreeMap::new();
-    for ((function, _), writes) in &mut by_function {
-        let list = specials.entry(*function).or_insert_with(|| {
-            let mut out: Vec<Special> = names
-                .get(function)
-                .into_iter()
-                .flatten()
-                .filter_map(|n| special(n))
-                .collect();
-            if out.is_empty()
-                && let Some(name) = inputs.symbols.and_then(|s| s.symbol_at(*function))
-                && let Some(s) = special(&name)
-            {
-                out.push(s);
-            }
-            out
-        });
+    for (function, writes) in &mut by_function {
+        let mut classes: Vec<String> = names
+            .get(function)
+            .into_iter()
+            .flatten()
+            .filter_map(|n| special(n))
+            .filter_map(|s| match s {
+                Special::Constructor(class) => Some(class),
+                Special::Destructor(_) => None,
+            })
+            .collect();
+        if classes.is_empty()
+            && let Some(name) = inputs.symbols.and_then(|s| s.symbol_at(*function))
+            && let Some(Special::Constructor(class)) = special(&name)
+        {
+            classes.push(class);
+        }
+        if !exported_vftables.is_empty() && names.contains_key(function) {
+            classes.retain(|class| exported_vftables.contains(class));
+        }
+        if classes.is_empty() {
+            continue;
+        }
         writes.sort_unstable();
-        for s in list.iter() {
-            let Special::Constructor(class) = s else {
-                continue;
-            };
-            if let Some(&(_, head)) = writes.last() {
-                bound.entry(head).or_default().insert(class.clone());
+        let Some(&(primary_at, _, primary)) = writes.iter().rev().find(|(_, k, _)| *k == 0) else {
+            continue;
+        };
+        let mut own: BTreeMap<i64, u64> = BTreeMap::new();
+        for &(at, k, head) in writes.iter() {
+            if at <= primary_at {
+                own.insert(k, head);
             }
+        }
+        own.insert(0, primary);
+        for head in own.into_values() {
+            bound
+                .entry(head)
+                .or_default()
+                .extend(classes.iter().cloned());
         }
     }
     for vtable in vtables.iter_mut() {
+        if !vtable.symbols.is_empty() {
+            continue;
+        }
         if let Some(classes) = bound.remove(&vtable.va) {
             let mut all: BTreeSet<String> = vtable.classes.drain(..).collect();
             all.extend(classes);
@@ -335,6 +395,198 @@ mod tests {
             Some(Special::Destructor("UObject".to_string()))
         );
         assert_eq!(special("?Serialize@UObject@@UAEXAAVFArchive@@@Z"), None);
+    }
+
+    /// Task P2 fix round 1: hand-built x86 modules, `.text` at 0x1000 holding
+    /// `code` and `.rdata` at 0x2000 holding eight two-slot tables
+    /// (`table(i)`), with `exports` named.
+    mod named {
+        use super::super::super::RecoverOptions;
+        use super::super::super::scan::{Module, SectionBytes, SectionView, recover};
+        use crate::cancel::Checkpoint;
+        use std::borrow::Cow;
+        use std::collections::HashMap;
+
+        pub const BASE: u64 = 0x40_0000;
+
+        pub fn table(i: u32) -> u32 {
+            0x40_2000 + i * 8
+        }
+
+        /// `mov dword ptr [esi + k], table(i)`.
+        pub fn store(k: u8, i: u32) -> Vec<u8> {
+            let mut out = if k == 0 {
+                vec![0xC7, 0x06]
+            } else {
+                vec![0xC7, 0x46, k]
+            };
+            out.extend_from_slice(&table(i).to_le_bytes());
+            out
+        }
+
+        /// A thiscall constructor at 0x1000: `push esi; mov esi, ecx`, the
+        /// stores, `mov eax, esi; pop esi; ret`.
+        pub fn constructor(stores: &[(u8, u32)]) -> Vec<u8> {
+            let mut code = vec![0x56, 0x8B, 0xF1];
+            for &(k, i) in stores {
+                code.extend(store(k, i));
+            }
+            code.extend_from_slice(&[0x8B, 0xC6, 0x5E, 0xC3]);
+            code
+        }
+
+        pub fn recovered(code: Vec<u8>, exports: &[(&str, u64)]) -> crate::rtti::TypeInfo {
+            let mut text = code;
+            text.resize(0x800, 0xCC);
+            text.resize(0x1000, 0xC3);
+            let mut rdata = vec![0u8; 0x1000];
+            for i in 0..16usize {
+                let method = (BASE + 0x1800 + i as u64 * 16) as u32;
+                rdata[i * 4..i * 4 + 4].copy_from_slice(&method.to_le_bytes());
+            }
+            // Each table is two slots; a zero word after the eighth.
+            let module = Module {
+                base: BASE,
+                is_64: false,
+                size_of_image: 0x3000,
+                sections: vec![
+                    SectionView {
+                        name: ".text".to_string(),
+                        rva: 0x1000,
+                        bytes: SectionBytes::whole(Cow::Owned(text)),
+                        is_code: true,
+                        initialised: true,
+                        scanned: false,
+                        writable: false,
+                    },
+                    SectionView {
+                        name: ".rdata".to_string(),
+                        rva: 0x2000,
+                        bytes: SectionBytes::whole(Cow::Owned(rdata)),
+                        is_code: false,
+                        initialised: true,
+                        scanned: true,
+                        writable: false,
+                    },
+                ],
+                functions: Vec::new(),
+                functions_refused: None,
+                exports: exports
+                    .iter()
+                    .map(|(n, va)| (n.to_string(), *va))
+                    .collect::<HashMap<_, _>>(),
+                imports: Vec::new(),
+                imports_refused: None,
+                imports_unnamed: Vec::new(),
+                missing: Vec::new(),
+                source: "test",
+                rich_verified: false,
+                guard_fids: None,
+                code_relocations: None,
+                data_pointers: Vec::new(),
+            };
+            recover(
+                &module,
+                None,
+                &RecoverOptions::default(),
+                None,
+                &Checkpoint::never(),
+            )
+            .expect("recovers")
+        }
+
+        pub fn classes_of(info: &crate::rtti::TypeInfo, i: u32) -> Vec<String> {
+            info.rttiless
+                .iter()
+                .find(|v| v.va == u64::from(table(i)))
+                .map(|v| v.classes.clone())
+                .unwrap_or_else(|| panic!("table {i} not found"))
+        }
+    }
+
+    /// Review I1: a named constructor binds its primary vptr (the last store
+    /// at `this + 0`) and a subobject's (a store at `k` before it); a base's
+    /// vptr stored first at `this + 0`, and a member's stored after the
+    /// class's own, bind nothing — the old rule (the last store at every
+    /// `k`) gave the member's table to `D` and so a false `is_shared` once
+    /// the member's own constructor bound it too.
+    #[test]
+    fn a_constructor_binds_its_own_vptrs_and_not_a_members() {
+        // base at 0, secondary at 8, own at 0, member at 16; then the
+        // member class's own constructor at 0x1100 storing it at 0.
+        let mut code = named::constructor(&[(0, 0), (8, 1), (0, 2), (16, 3)]);
+        code.resize(0x100, 0xCC);
+        code.extend(named::constructor(&[(0, 3)]));
+        let info = named::recovered(
+            code,
+            &[
+                ("??0D@@QAE@XZ", named::BASE + 0x1000),
+                ("??0M@@QAE@XZ", named::BASE + 0x1100),
+            ],
+        );
+        assert_eq!(named::classes_of(&info, 2), ["D"]);
+        assert_eq!(named::classes_of(&info, 1), ["D"]);
+        assert!(named::classes_of(&info, 0).is_empty(), "a base's table");
+        assert_eq!(named::classes_of(&info, 3), ["M"], "the member's own");
+        assert!(info.rttiless.iter().all(|v| !v.is_shared()));
+    }
+
+    /// Review I2: every `??_7` name of a folded table is kept, the classes
+    /// are their union, and bases that differ are all reported; a
+    /// constructor adds nothing to a named head.
+    #[test]
+    fn every_name_of_a_folded_table_is_kept() {
+        let code = named::constructor(&[(0, 0), (0, 2)]);
+        let at = |i: u32| u64::from(named::table(i));
+        let info = named::recovered(
+            code,
+            &[
+                ("??_7A@@6B@", at(0)),
+                ("??_7B@@6B@", at(0)),
+                ("??_7C@@6BX@@@", at(2)),
+                ("??_7D@@6BY@@@", at(2)),
+                ("??0Z@@QAE@XZ", named::BASE + 0x1000),
+            ],
+        );
+        let folded = info.rttiless.iter().find(|v| v.va == at(0)).unwrap();
+        assert_eq!(folded.classes, ["A", "B"]);
+        assert!(folded.is_shared());
+        assert_eq!(folded.symbols, ["??_7A@@6B@", "??_7B@@6B@"]);
+        assert!(folded.for_bases.is_empty());
+        let mixed = info.rttiless.iter().find(|v| v.va == at(2)).unwrap();
+        assert_eq!(mixed.classes, ["C", "D"], "Z's constructor adds nothing");
+        assert_eq!(mixed.for_bases, ["X", "Y"]);
+    }
+
+    /// Review I1: in a module that exports vftables, an exported constructor
+    /// of a class whose vftable it does not export is a non-polymorphic
+    /// class's; what it stores at `this + 0` is a member's table and binds
+    /// nothing. Without that evidence (no `??_7` export at all) the store
+    /// reads like a primary vptr, and binds.
+    #[test]
+    fn a_non_polymorphic_owner_of_a_polymorphic_member_binds_nothing() {
+        let code = named::constructor(&[(0, 3)]);
+        let at5 = u64::from(named::table(5));
+        let info = named::recovered(
+            code.clone(),
+            &[("??_7A@@6B@", at5), ("??0H@@QAE@XZ", named::BASE + 0x1000)],
+        );
+        assert!(named::classes_of(&info, 3).is_empty());
+        let info = named::recovered(code, &[("??0H@@QAE@XZ", named::BASE + 0x1000)]);
+        assert_eq!(named::classes_of(&info, 3), ["H"]);
+    }
+    /// Review M2: a template argument that names a vftable does not split
+    /// the class's name.
+    #[test]
+    fn a_vftable_inside_a_template_argument_does_not_split_the_name() {
+        let name = "??_7?$Box@$1??_7Foo@@6B@@@6B@";
+        let text = crate::demangle::msvc(name).expect("demangles");
+        let (class, base) = vftable_classes(name).expect("a vftable");
+        assert!(
+            class.starts_with("Box<") && class.ends_with('>'),
+            "{text} -> {class}"
+        );
+        assert_eq!(base, None);
     }
 
     /// The layouts the property draws from: vtables laid back to back with

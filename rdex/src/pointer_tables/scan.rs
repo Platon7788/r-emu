@@ -78,6 +78,19 @@ fn module_error(error: PeRttiError) -> PointerTablesError {
     }
 }
 
+/// The options the module is read with: with the caller's types nothing is
+/// recovered here, so the code scan's relocation facts are not read; without
+/// them the recovery here keeps the scan's cuts (the vtables' ends) and
+/// leaves out the vtables without RTTI, which no pointer table reads (task
+/// P2 fix round 1, review I5c).
+fn module_options(types: Option<&TypeInfo>) -> RecoverOptions {
+    if types.is_some() {
+        RecoverOptions::new().without_code_scan()
+    } else {
+        RecoverOptions::new().without_rttiless()
+    }
+}
+
 pub(crate) fn from_parsed(
     parsed: &ParsedImage<'_>,
     types: Option<&TypeInfo>,
@@ -87,7 +100,7 @@ pub(crate) fn from_parsed(
     table_budget: &TableBudget,
     checkpoint: &Checkpoint<'_>,
 ) -> Found {
-    let module = Module::from_parsed_under(parsed, &RecoverOptions::new(), checkpoint)
+    let module = Module::from_parsed_under(parsed, &module_options(types), checkpoint)
         .map_err(module_error)?;
     let memory = parsed.image().as_memory();
     run(
@@ -110,7 +123,7 @@ pub(crate) fn from_memory(
     symbols: Option<&dyn SymbolLookup>,
     checkpoint: &Checkpoint<'_>,
 ) -> Found {
-    let module = Module::from_memory(memory, base, &RecoverOptions::new(), checkpoint)
+    let module = Module::from_memory(memory, base, &module_options(types), checkpoint)
         .map_err(module_error)?;
     let found = run(
         &module,
@@ -473,7 +486,8 @@ pub(crate) fn jump_tables_of_image_function(
     image: &PeImage,
     function: &PeRuntimeFunction,
 ) -> Found {
-    let module = Module::from_image(image, &RecoverOptions::new()).map_err(module_error)?;
+    let module = Module::from_image(image, &RecoverOptions::new().without_code_scan())
+        .map_err(module_error)?;
     let memory = image.as_memory();
     let mut sink = Sink::new();
     let budget = DecodeBudget::new().fitted_to(u64::from(module.size_of_image));
@@ -1019,7 +1033,7 @@ fn run(
             *private = Some(crate::rtti::scan::recover(
                 module,
                 symbols,
-                &RecoverOptions::new(),
+                &RecoverOptions::new().without_rttiless(),
                 foreign,
                 checkpoint,
             )?);

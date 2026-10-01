@@ -777,20 +777,34 @@ pub struct RttilessVTable {
     /// The head: the first slot, what a vptr holds.
     pub va: u64,
     /// The classes the evidence binds it to, by display name
-    /// (`ns::Foo<int>`, as the demangler prints them), sorted: the class a
-    /// `??_7` name names, and the class of every exported or PDB-named
-    /// constructor that installs it as its own (its last store at that
-    /// `this` offset; a destructor binds nothing, see `rtti/rttiless.rs`). Empty when
-    /// nothing names one — a vtable a function stores, in an image that
-    /// names none of its functions. **More than one is a vtable shared**
-    /// between classes (identical-COMDAT folding): reported, never resolved
-    /// to one.
+    /// (`ns::Foo<int>`, as the demangler prints them), sorted and distinct.
+    /// Where the head has `??_7` names, the classes they name, and nothing
+    /// else. Where it has none, the class of every exported or PDB-named
+    /// constructor that installs it as its own: the constructor's last store
+    /// at `this + 0`, or a store at `this + k` before that one (a base
+    /// subobject's vptr; MSVC stores bases' vptrs, then its own, then
+    /// constructs members, whose stores bind nothing). A destructor binds
+    /// nothing (see `rtti/rttiless.rs`). Empty when nothing names one.
+    /// **More than one is a vtable shared** between classes
+    /// (identical-COMDAT folding): reported, never resolved to one.
+    ///
+    /// A constructor of a class with no vftable whose first member is
+    /// polymorphic stores the member's vtable at `this + 0`, which reads like
+    /// a primary vptr. Where the module exports `??_7` names, an exported
+    /// constructor of a class whose vftable is not among them binds
+    /// nothing (an exported polymorphic class exports its vftable); where
+    /// it exports none, such a store binds, and the binding is wrong (task
+    /// P2 fix round 1, the witness's `FLevelHandle`).
     pub classes: Vec<String>,
-    /// The base a `??_7…6B<base>@` name says the vtable serves (`{for
-    /// `Base'}`), by display name.
-    pub for_base: Option<String>,
-    /// The `??_7` name, from the export table or the [`SymbolLookup`].
-    pub symbol: Option<String>,
+    /// The bases the `??_7…6B<base>@` names say the vtable serves (`{for
+    /// `Base'}`), by display name, sorted and distinct; empty when every
+    /// name is a primary table's. More than one: folded tables whose names
+    /// disagree, reported rather than picked.
+    pub for_bases: Vec<String>,
+    /// Every `??_7` name of the head, sorted: the export table's and the
+    /// [`SymbolLookup`]'s. More than one where identical-COMDAT folding
+    /// shares the table.
+    pub symbols: Vec<String>,
     /// The slots.
     pub slots: Vec<Slot>,
     /// Why the slot run ended.
@@ -833,6 +847,12 @@ pub struct VptrWrite {
     /// `.pdata` begin, or the instruction after a block end and its
     /// alignment filler).
     pub function: Option<u64>,
+    /// `function` is the scan's guess — a block end followed by alignment
+    /// filler or a 16-byte boundary, or a code section's first byte — and
+    /// not a `.pdata` begin (always so on x86, which has no `.pdata`). A
+    /// guessed start is where the scan assumed `this` arrived; it is not a
+    /// fact about the image's functions (review M4).
+    pub function_guessed: bool,
     /// `Some(k)`: the store is to `this + k`, `this` being the function's
     /// first argument (`rcx`/`ecx` on entry, or the first stack argument on
     /// x86), followed through copies, constant offsets and stack spills.
@@ -1347,7 +1367,10 @@ pub struct TypeInfo {
     /// The sections the scanners read, by name, in file order.
     pub sections_scanned: Vec<String>,
     /// Every vtable found without RTTI (task P2), in ascending order of
-    /// head: none of them is also in [`vtables`](Self::vtables).
+    /// head: none of them is also in [`vtables`](Self::vtables). Absent
+    /// from a serialised `TypeInfo` written before it existed (FACTS 14),
+    /// which then reads back with none (review M9).
+    #[cfg_attr(feature = "serde", serde(default))]
     pub rttiless: Vec<RttilessVTable>,
     /// What was skipped, degraded or noted — never silent.
     pub diagnostics: Diagnostics,
@@ -1593,6 +1616,11 @@ pub struct RecoverOptions {
     /// answer at its old cost, for a caller that wants it and for the bench
     /// that measures what the scan costs.
     pub skip_code_scan: bool,
+    /// Leave out the vtables without RTTI (`TypeInfo::rttiless` stays empty)
+    /// but keep the code scan's cuts: for the crate's own callers that read
+    /// only `vtables` (the function map's type-recovering door, the pointer
+    /// tables' own recovery; task P2 fix round 1, review I5c).
+    skip_rttiless: bool,
     /// Asked between pieces of the scan (task R8); private, set by
     /// [`with_cancel`](Self::with_cancel).
     cancel: Option<crate::cancel::HeldProbe>,
@@ -1617,6 +1645,19 @@ impl RecoverOptions {
         self.cancel.as_ref().map(crate::cancel::HeldProbe::get)
     }
 
+    /// These options without the vtables found without RTTI (see the
+    /// private field `skip_rttiless`).
+    pub(crate) fn without_rttiless(mut self) -> Self {
+        self.skip_rttiless = true;
+        self
+    }
+
+    /// These options without the code scan.
+    pub(crate) fn without_code_scan(mut self) -> Self {
+        self.skip_code_scan = true;
+        self
+    }
+
     pub(crate) fn checkpoint(&self) -> crate::cancel::Checkpoint<'_> {
         crate::cancel::Checkpoint::new(self.cancel.as_ref().map(crate::cancel::HeldProbe::get))
     }
@@ -1628,6 +1669,7 @@ impl fmt::Debug for RecoverOptions {
             .field("known_cxxabi_vtables", &self.known_cxxabi_vtables)
             .field("scan_code_sections", &self.scan_code_sections)
             .field("skip_code_scan", &self.skip_code_scan)
+            .field("skip_rttiless", &self.skip_rttiless)
             .field(
                 "cancel",
                 &crate::cancel::probe_label(
@@ -1643,6 +1685,7 @@ impl PartialEq for RecoverOptions {
         self.known_cxxabi_vtables == other.known_cxxabi_vtables
             && self.scan_code_sections == other.scan_code_sections
             && self.skip_code_scan == other.skip_code_scan
+            && self.skip_rttiless == other.skip_rttiless
             && match (&self.cancel, &other.cancel) {
                 (None, None) => true,
                 (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a.get(), b.get()),
