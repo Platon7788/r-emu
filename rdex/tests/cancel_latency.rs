@@ -1666,6 +1666,82 @@ fn iat_candidates() -> Vec<Door> {
     })
 }
 
+/// Task P4: the virtual-call query's batch door. `mshtml.dll` states no RTTI
+/// vtable (5 classes, none with a vtable: measured 2026-09-29), so the door
+/// runs over the images with the most RTTI this host ships, `mfc140u.dll`
+/// from System32 and SysWOW64 (892 classes, 762 vtables, 40,779 slots in
+/// the x64 build). They are found, not pinned: the door is not in
+/// `cancel_asks.expected`. The index of each image's RTTI with its code is
+/// built once, outside the door (the door is the queries): every slot of
+/// every class's primary vtable, and an unknown receiver (`limit` 256) at
+/// each of the first 32 slots — the widest answers the index gives.
+fn virtual_calls_resolve_all() -> Vec<Door> {
+    use rdex::virtual_calls::{
+        ClassKey, Receiver, SlotCode, SlotRef, VirtualCallIndex, VirtualCallQuery,
+    };
+    if dump_fixture::skip_unless_windows_x64(STRICT) {
+        return Vec::new();
+    }
+    let mut doors = Vec::new();
+    for (path, name) in [
+        ("C:/Windows/System32/mfc140u.dll", "mfc140u.dll"),
+        ("C:/Windows/SysWOW64/mfc140u.dll", "SysWOW64/mfc140u.dll"),
+    ] {
+        let Ok(file) = std::fs::read(path) else {
+            missing(&format!("this host has no {path}"));
+            continue;
+        };
+        let image = PeImage::load(&file).unwrap_or_else(|e| panic!("{path}: {e:#}"));
+        let types = rdex::rtti::recover_types(&image, None).expect("the input's types");
+        let index = Arc::new(
+            VirtualCallIndex::builder()
+                .module_with_code(&types, SlotCode::of_image(&image))
+                .build(),
+        );
+        let mut queries = Vec::new();
+        for class in &types.classes {
+            let primary = class
+                .vtables
+                .iter()
+                .map(|v| types.vtable(*v))
+                .find(|v| v.subobject_offset == 0);
+            let Some(primary) = primary else { continue };
+            for slot in 0..primary.slots.len() as u32 {
+                queries.push(VirtualCallQuery::new(
+                    Receiver::Class(ClassKey::RttiName(class.raw_name.clone())),
+                    SlotRef::Primary { index: slot },
+                ));
+            }
+        }
+        for slot in 0..32 {
+            queries.push(VirtualCallQuery::new(
+                Receiver::Unknown { limit: 256 },
+                SlotRef::Primary { index: slot },
+            ));
+        }
+        let queries = Arc::new(queries);
+        let (plain_index, plain_queries) = (index.clone(), queries.clone());
+        doors.push(Door::new(
+            "VirtualCallIndex::resolve_all_with",
+            name,
+            move || {
+                Outcome::Done(Digest::later(
+                    plain_index.resolve_all(&plain_queries),
+                    digest,
+                ))
+            },
+            move |probe| {
+                from_typed(
+                    index.resolve_all_with(&queries, &read_options(probe)),
+                    |_: &rdex::cancel::Cancelled| true,
+                    digest,
+                )
+            },
+        ));
+    }
+    doors
+}
+
 fn hidden_modules() -> Vec<Door> {
     let Some(dumped) = dumped() else {
         return Vec::new();
@@ -1809,6 +1885,11 @@ door_tests!(
     hidden_modules,
     hidden_modules_is_unchanged_and_never_partial,
     hidden_modules_stops_within_100_ms
+);
+door_tests!(
+    virtual_calls_resolve_all,
+    virtual_calls_resolve_all_is_unchanged_and_never_partial,
+    virtual_calls_resolve_all_stops_within_100_ms
 );
 
 // ===========================================================================
@@ -2362,6 +2443,7 @@ const CHECKPOINT_SOURCES: &[&str] = &[
     "src/rtti/msvc.rs",
     "src/rtti/rust.rs",
     "src/rtti/scan.rs",
+    "src/virtual_calls.rs",
 ];
 
 /// SHA-256 over [`CHECKPOINT_SOURCES`], comments and blank lines stripped

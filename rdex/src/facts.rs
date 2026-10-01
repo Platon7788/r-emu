@@ -153,6 +153,19 @@
 //!   have private fields; [`DiskImageOptions`] has private fields and
 //!   builder methods only — a declared break (its fields were `pub` before
 //!   it entered the facade), which is why version 15 is `breaking:`.
+//! * **Since version 16 (task P4, the virtual-call query VectRE signed off
+//!   on 2026-09-29):** the query and its answer — [`VirtualCallIndex`]
+//!   with its [`VirtualCallIndexBuilder`] and [`SlotCode`], the question
+//!   ([`VirtualCallQuery`], [`Receiver`], [`SlotRef`]), the answer
+//!   ([`VirtualCallAnswer`], [`VirtualTarget`], [`VirtualSlotKind`],
+//!   [`Completeness`], [`OpenReason`], [`XfgNarrowing`]), the class key
+//!   ([`ClassKey`], [`PersistableClassKey`] and its [`ClassKeyRefusal`],
+//!   [`CLASS_KEY_VERSION`]) — the evidence vocabulary every class-recovery
+//!   phase shares ([`Tier`], [`ObservedEvidence`], [`ProofStep`]), and the
+//!   two ids an answer names, [`ClassId`] and [`VTableId`] (`pub u32`
+//!   newtypes, like [`Token`]: an index into one [`TypeInfo`]). Every enum
+//!   and every struct with public fields is `#[non_exhaustive]`; the index,
+//!   its builder and [`SlotCode`] have private fields.
 //! * **What is not in it:** the test hook `cancel::reaper_backlog`
 //!   (`#[doc(hidden)]`, task R8 fix round 3: not a supported item, no facts
 //!   version guards it), deeper payloads (the class and vtable ids inside a
@@ -206,8 +219,8 @@
 /// what each version changed.
 ///
 /// To hear about every such change at one line of your build:
-/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 15);`.
-pub const FACTS_VERSION: u32 = 15;
+/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 16);`.
+pub const FACTS_VERSION: u32 = 16;
 
 // ── PE image: a file, its sections, as memory, a mapped one's headers ──────
 pub use crate::limits::{MAX_IMAGE_SIZE, MAX_PDATA_FILLER_RUN};
@@ -343,3 +356,12 @@ pub use crate::diagnostics::{Diagnostics, Refusal, Severity};
 
 // ── Memory: remu64's three types the signatures above take and return ──────
 pub use remu64::memory::{MemoryRegionRef, MemoryTrait, Permission, Stretch};
+
+// ── Classes: the virtual-call query and the evidence vocabulary (task P4) ──
+pub use crate::evidence::{ObservedEvidence, ProofStep, Tier};
+pub use crate::rtti::{ClassId, VTableId};
+pub use crate::virtual_calls::{
+    CLASS_KEY_VERSION, ClassKey, ClassKeyRefusal, Completeness, OpenReason, PersistableClassKey,
+    Receiver, SlotCode, SlotRef, VirtualCallAnswer, VirtualCallIndex, VirtualCallIndexBuilder,
+    VirtualCallQuery, VirtualSlotKind, VirtualTarget, XfgNarrowing,
+};

@@ -1,0 +1,498 @@
+//! The evidence vocabulary of C++ class recovery: how sure a fact is
+//! ([`Tier`]) and why it holds ([`ProofStep`]). Plan
+//! `docs/superpowers/plans/2026-09-29-class-recovery.md`, "Goal and
+//! invariant": **no silent wrong fact** — every fact carries its tier and
+//! its evidence, and each tier is measured on its own.
+//!
+//! Defined once, here, for every phase: P4's virtual-call query
+//! ([`crate::virtual_calls`]) is the first to use it; P2 (vptr writes), P3
+//! (the hierarchy solver) and P1 (the evidence graph) add their steps as
+//! new [`ProofStep`] variants rather than new vocabularies.
+//!
+//! # Where the module lives
+//!
+//! At the crate root (`rdex::evidence`), not under `rtti`: the evidence it
+//! names reaches beyond RTTI — exception-handling data, the CFG and XFG
+//! tables, exported names, a dump's live objects — and later phases add
+//! evidence for objects, globals and prototypes. Every phase imports it as
+//! `crate::evidence`.
+//!
+//! # Stability
+//!
+//! [`ProofStep::rule_id`] is a `&'static str` that is **never renamed**: a
+//! consumer may store it, count by it and show it (VectRE's "why?" view).
+//! A step whose meaning changes gets a new variant with a new id; the old
+//! id is then never reused. This module's own unit test
+//! (`every_rule_id_is_pinned_and_distinct`, below) pins every id.
+//! The [`Display`](fmt::Display) sentence is for people and may be
+//! reworded.
+
+use std::fmt;
+
+use crate::rtti::{ClassId, VTableId};
+
+/// How sure a fact is. Each tier is measured on its own against ground
+/// truth (`cargo xtask class-eval`); a consumer that wants only what the
+/// binary states keeps [`Proven`](Self::Proven).
+///
+/// The order of the variants is the order of confidence, most first; it is
+/// not an `Ord`, because [`Observed`](Self::Observed) is true of one run of
+/// one process and not comparable to the static tiers.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum Tier {
+    /// The binary states it: an RTTI structure, an exception-handling
+    /// table, an exported mangled name, read as the ABI defines it.
+    Proven,
+    /// Derived from stated facts by a rule that can be wrong on a
+    /// well-formed binary only in a case the rule names (a vtable whose end
+    /// the image does not state, a subobject whose place the image does not
+    /// settle).
+    Inferred,
+    /// A candidate with no evidence that it applies beyond its shape: every
+    /// vtable with the slot, for a receiver of unknown type.
+    Candidate,
+    /// Seen in one process run: true of that run, not proven for every run.
+    #[non_exhaustive]
+    Observed {
+        /// Where it was seen.
+        evidence: ObservedEvidence,
+    },
+}
+
+impl Tier {
+    /// A stable one-word name: `proven`, `inferred`, `candidate`,
+    /// `observed`.
+    #[must_use]
+    pub fn name(&self) -> &'static str {
+        match self {
+            Tier::Proven => "proven",
+            Tier::Inferred => "inferred",
+            Tier::Candidate => "candidate",
+            Tier::Observed { .. } => "observed",
+        }
+    }
+
+    /// An observed tier with its evidence (the variant is
+    /// `#[non_exhaustive]`, so this is how code outside rdex builds one).
+    #[must_use]
+    pub fn observed(evidence: ObservedEvidence) -> Tier {
+        Tier::Observed { evidence }
+    }
+}
+
+impl fmt::Display for Tier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Tier::Observed { evidence } => write!(f, "observed ({evidence})"),
+            other => f.write_str(other.name()),
+        }
+    }
+}
+
+/// Where an [`Tier::Observed`] fact was seen (VectRE sign-off, addition 5).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum ObservedEvidence {
+    /// A dump's live objects: which dump, and how many live objects showed
+    /// it.
+    #[non_exhaustive]
+    Dump {
+        /// The dump's name as the caller knows it (a file name).
+        name: String,
+        /// The dump's content digest, lower-case hex, as the caller computed
+        /// it (SHA-256 of the file is the convention).
+        digest: String,
+        /// How many live objects carried it.
+        live_objects: u64,
+    },
+    /// An emulation run.
+    #[non_exhaustive]
+    Emulation {
+        /// The run's identity as the caller assigned it.
+        run_id: String,
+    },
+}
+
+impl ObservedEvidence {
+    /// A dump's live objects.
+    #[must_use]
+    pub fn dump(name: impl Into<String>, digest: impl Into<String>, live_objects: u64) -> Self {
+        ObservedEvidence::Dump {
+            name: name.into(),
+            digest: digest.into(),
+            live_objects,
+        }
+    }
+
+    /// An emulation run.
+    #[must_use]
+    pub fn emulation(run_id: impl Into<String>) -> Self {
+        ObservedEvidence::Emulation {
+            run_id: run_id.into(),
+        }
+    }
+}
+
+impl fmt::Display for ObservedEvidence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ObservedEvidence::Dump {
+                name,
+                digest,
+                live_objects,
+            } => write!(
+                f,
+                "{live_objects} live object(s) in dump `{name}` (digest {digest})"
+            ),
+            ObservedEvidence::Emulation { run_id } => write!(f, "emulation run `{run_id}`"),
+        }
+    }
+}
+
+/// One step of the reason a fact holds. A fact's proof is a list of these,
+/// in the order they were applied; each step names the structure it read,
+/// so a consumer can show it without re-deriving anything.
+///
+/// Addresses are virtual addresses in the module the fact is about; class
+/// and vtable ids are that module's ([`crate::rtti::TypeInfo`]'s).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum ProofStep {
+    /// The receiver's class itself: the static type names it.
+    #[non_exhaustive]
+    ReceiverClass {
+        /// The class.
+        class: ClassId,
+    },
+    /// RTTI's hierarchy states that `derived` has `base` as a base
+    /// subobject at `offset` in a complete `derived` object (MSVC: the
+    /// base-class array's `PMD`; Itanium: the composed `__base_info`
+    /// offsets).
+    #[non_exhaustive]
+    RttiHierarchy {
+        /// The derived class.
+        derived: ClassId,
+        /// The base class.
+        base: ClassId,
+        /// The base subobject's offset in a complete object of `derived`;
+        /// `None` when the image does not settle it (an MSVC virtual base
+        /// with no vftable to pair it with).
+        offset: Option<i64>,
+    },
+    /// The vtable serves the subobject at `subobject_offset` of its class
+    /// (MSVC `COL.offset`; Itanium `-offset_to_top`).
+    #[non_exhaustive]
+    VtableSubobject {
+        /// The vtable.
+        vtable: VTableId,
+        /// The subobject offset its header states.
+        subobject_offset: i64,
+    },
+    /// The vtable's slot `index` holds `value`.
+    #[non_exhaustive]
+    VtableSlot {
+        /// The vtable.
+        vtable: VTableId,
+        /// The slot index.
+        index: u32,
+        /// The word in the slot.
+        value: u64,
+    },
+    /// The slot's code is a thunk: it adjusts `this` by `delta` (and, for a
+    /// vtordisp thunk, by the displacement stored at `this -
+    /// vtordisp_offset`) and jumps to `to`.
+    #[non_exhaustive]
+    ThunkFollowed {
+        /// The thunk's address (the slot's value).
+        from: u64,
+        /// The constant `this` adjustment.
+        delta: i64,
+        /// For a vtordisp thunk, the offset below `this` of the 32-bit
+        /// displacement it also subtracts; `None` for an adjustor thunk.
+        vtordisp_offset: Option<i32>,
+        /// Where it jumps.
+        to: u64,
+    },
+    /// The slot's code is a plain jump (an incremental-link stub): the
+    /// function a call reaches is where it jumps.
+    #[non_exhaustive]
+    JumpStubFollowed {
+        /// The stub's address (the slot's value).
+        from: u64,
+        /// Where it jumps.
+        to: u64,
+    },
+    /// The slot's code is a jump through an import address table slot.
+    #[non_exhaustive]
+    ImportStub {
+        /// The stub's address (the slot's value).
+        stub: u64,
+        /// The import address table slot it jumps through.
+        iat: u64,
+    },
+    /// The class's place in the object is not settled by the image (an
+    /// MSVC virtual base with no vftable to pair it with): every vtable of
+    /// the class with the slot is taken, an over-approximation.
+    #[non_exhaustive]
+    SubobjectUnresolved {
+        /// The class whose subobject could not be placed.
+        class: ClassId,
+    },
+    /// The image holds two vtables for one role of the class and nothing in
+    /// it says which is the class's own (RTTI's `VTableKind::Ambiguous`):
+    /// both are taken.
+    #[non_exhaustive]
+    AmbiguousVtable {
+        /// The vtable.
+        vtable: VTableId,
+    },
+    /// No static type: the vtable has the slot, and that is all.
+    #[non_exhaustive]
+    SlotShapeOnly {
+        /// The vtable.
+        vtable: VTableId,
+    },
+    /// The call site's XFG hash matches the target's (reserved: no reader
+    /// produces it yet — plan P1).
+    #[non_exhaustive]
+    XfgMatch {
+        /// The hash.
+        hash: u64,
+    },
+    /// The target is in the image's Guard CF function table (reserved:
+    /// plan P1).
+    CfgValid,
+    /// The target was seen in a dump's live objects (reserved: plan P4's
+    /// runtime evidence).
+    #[non_exhaustive]
+    ObservedInDump {
+        /// How many live objects showed it.
+        count: u64,
+    },
+    /// An exported or public mangled name states the fact (reserved: plan
+    /// P1).
+    #[non_exhaustive]
+    ExportName {
+        /// The mangled name.
+        name: String,
+    },
+}
+
+impl ProofStep {
+    /// The step's rule, a stable identifier: **never renamed**, never
+    /// reused for another meaning (see the module doc).
+    #[must_use]
+    pub fn rule_id(&self) -> &'static str {
+        match self {
+            ProofStep::ReceiverClass { .. } => "receiver.class",
+            ProofStep::RttiHierarchy { .. } => "rtti.hierarchy",
+            ProofStep::VtableSubobject { .. } => "vtable.subobject",
+            ProofStep::VtableSlot { .. } => "vtable.slot",
+            ProofStep::ThunkFollowed { .. } => "thunk.followed",
+            ProofStep::JumpStubFollowed { .. } => "stub.followed",
+            ProofStep::ImportStub { .. } => "import.stub",
+            ProofStep::SubobjectUnresolved { .. } => "layout.unresolved",
+            ProofStep::AmbiguousVtable { .. } => "vtable.ambiguous",
+            ProofStep::SlotShapeOnly { .. } => "slot.shape_only",
+            ProofStep::XfgMatch { .. } => "xfg.match",
+            ProofStep::CfgValid => "cfg.valid",
+            ProofStep::ObservedInDump { .. } => "observed.dump",
+            ProofStep::ExportName { .. } => "export.name",
+        }
+    }
+}
+
+impl fmt::Display for ProofStep {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ProofStep::ReceiverClass { class } => {
+                write!(f, "the static type is class {}", class.0)
+            }
+            ProofStep::RttiHierarchy {
+                derived,
+                base,
+                offset,
+            } => match offset {
+                Some(offset) => write!(
+                    f,
+                    "RTTI states that class {} has class {} as a base subobject at offset {offset:#x}",
+                    derived.0, base.0
+                ),
+                None => write!(
+                    f,
+                    "RTTI states that class {} has class {} as a base subobject, at an offset the image does not settle",
+                    derived.0, base.0
+                ),
+            },
+            ProofStep::VtableSubobject {
+                vtable,
+                subobject_offset,
+            } => write!(
+                f,
+                "vtable {} serves the subobject at offset {subobject_offset:#x}",
+                vtable.0
+            ),
+            ProofStep::VtableSlot {
+                vtable,
+                index,
+                value,
+            } => write!(f, "slot {index} of vtable {} holds {value:#x}", vtable.0),
+            ProofStep::ThunkFollowed {
+                from,
+                delta,
+                vtordisp_offset,
+                to,
+            } => match vtordisp_offset {
+                None => write!(
+                    f,
+                    "the code at {from:#x} adjusts `this` by {delta} and jumps to {to:#x}"
+                ),
+                Some(at) => write!(
+                    f,
+                    "the code at {from:#x} subtracts the vtordisp at `this - {at}`, adjusts `this` by {delta} and jumps to {to:#x}"
+                ),
+            },
+            ProofStep::JumpStubFollowed { from, to } => write!(
+                f,
+                "the code at {from:#x} is a jump to {to:#x}, the function a call reaches"
+            ),
+            ProofStep::ImportStub { stub, iat } => write!(
+                f,
+                "the code at {stub:#x} jumps through the import address table slot at {iat:#x}"
+            ),
+            ProofStep::SubobjectUnresolved { class } => write!(
+                f,
+                "the image does not settle where the receiver's subobject is in class {}: every vtable of the class with the slot is taken",
+                class.0
+            ),
+            ProofStep::AmbiguousVtable { vtable } => write!(
+                f,
+                "vtable {} is one of two the image holds for one role of its class, and nothing says which is the class's own",
+                vtable.0
+            ),
+            ProofStep::SlotShapeOnly { vtable } => write!(
+                f,
+                "no static type: vtable {} has the slot, and that is the only evidence",
+                vtable.0
+            ),
+            ProofStep::XfgMatch { hash } => {
+                write!(f, "the call site's XFG hash {hash:#x} matches the target's")
+            }
+            ProofStep::CfgValid => {
+                f.write_str("the target is in the image's Guard CF function table")
+            }
+            ProofStep::ObservedInDump { count } => {
+                write!(f, "{count} live object(s) in the dump showed it")
+            }
+            ProofStep::ExportName { name } => write!(f, "the exported name `{name}` states it"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every rule id, pinned: consumers store and count by them, so an id is
+    /// never renamed, and no two steps share one.
+    #[test]
+    fn every_rule_id_is_pinned_and_distinct() {
+        let (c, v) = (ClassId(1), VTableId(2));
+        let pinned = [
+            (ProofStep::ReceiverClass { class: c }, "receiver.class"),
+            (
+                ProofStep::RttiHierarchy {
+                    derived: c,
+                    base: ClassId(0),
+                    offset: Some(8),
+                },
+                "rtti.hierarchy",
+            ),
+            (
+                ProofStep::VtableSubobject {
+                    vtable: v,
+                    subobject_offset: 0,
+                },
+                "vtable.subobject",
+            ),
+            (
+                ProofStep::VtableSlot {
+                    vtable: v,
+                    index: 1,
+                    value: 0x1000,
+                },
+                "vtable.slot",
+            ),
+            (
+                ProofStep::ThunkFollowed {
+                    from: 0x10,
+                    delta: -8,
+                    vtordisp_offset: Some(4),
+                    to: 0x20,
+                },
+                "thunk.followed",
+            ),
+            (
+                ProofStep::ImportStub {
+                    stub: 0x10,
+                    iat: 0x30,
+                },
+                "import.stub",
+            ),
+            (
+                ProofStep::JumpStubFollowed {
+                    from: 0x10,
+                    to: 0x40,
+                },
+                "stub.followed",
+            ),
+            (
+                ProofStep::SubobjectUnresolved { class: c },
+                "layout.unresolved",
+            ),
+            (ProofStep::AmbiguousVtable { vtable: v }, "vtable.ambiguous"),
+            (ProofStep::SlotShapeOnly { vtable: v }, "slot.shape_only"),
+            (ProofStep::XfgMatch { hash: 7 }, "xfg.match"),
+            (ProofStep::CfgValid, "cfg.valid"),
+            (ProofStep::ObservedInDump { count: 3 }, "observed.dump"),
+            (
+                ProofStep::ExportName {
+                    name: "??_7A@@6B@".into(),
+                },
+                "export.name",
+            ),
+        ];
+        let mut seen = std::collections::BTreeSet::new();
+        for (step, id) in &pinned {
+            assert_eq!(step.rule_id(), *id, "{step:?}");
+            assert!(seen.insert(*id), "`{id}` is used twice");
+            let sentence = step.to_string();
+            assert!(
+                !sentence.is_empty() && !sentence.contains("  "),
+                "{sentence:?}"
+            );
+        }
+        assert_eq!(pinned.len(), 14, "a new step is pinned here with its id");
+    }
+
+    #[test]
+    fn tiers_name_themselves_and_observed_carries_its_evidence() {
+        assert_eq!(Tier::Proven.to_string(), "proven");
+        assert_eq!(Tier::Inferred.name(), "inferred");
+        assert_eq!(Tier::Candidate.name(), "candidate");
+        let dump = Tier::observed(ObservedEvidence::dump("a.dmp", "ab12", 5));
+        assert_eq!(dump.name(), "observed");
+        assert_eq!(
+            dump.to_string(),
+            "observed (5 live object(s) in dump `a.dmp` (digest ab12))"
+        );
+        assert_eq!(
+            Tier::observed(ObservedEvidence::emulation("run-1")).to_string(),
+            "observed (emulation run `run-1`)"
+        );
+    }
+}

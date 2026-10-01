@@ -46,6 +46,17 @@
 //! from it. `tests/class_witness/site_types.csv` is the witness's own, read
 //! off the source (the parameter type of each site function): the static
 //! types a perfect dataflow would hand over.
+//!
+//! # The query itself (task P4)
+//!
+//! [`score_resolve`] scores rdex's `VirtualCallIndex::resolve` — the query the
+//! P4 facade signed off — rather than [`slot_query`]'s set arithmetic, in
+//! the facade's input modes ([`TypeMode`]): rdex's own static types (none
+//! exist yet: the row says so), VectRE's `site_types.csv` (a file handed
+//! in; `site_types.vectre-fixture.csv` is the fixture that exercises the
+//! mode until VectRE writes one — it may name a union, `A|B`), the truth's
+//! own types (this directory's `site_types.csv`, the upper bound, pinned by
+//! the replay), and no type at all (the floor).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -56,6 +67,9 @@ use rdex::pe_exports::read_pe_exports;
 use rdex::pe_image::PeImage;
 use rdex::pointer_tables::{TableShape, pointer_tables};
 use rdex::rtti::{self, BaseOffset, TypeInfo};
+use rdex::virtual_calls::{
+    ClassKey, Receiver, SlotCode, SlotRef, VirtualCallIndex, VirtualCallQuery,
+};
 
 /// The longest run of code pointers read at an exported vftable.
 const MAX_EXPORT_SLOTS: u32 = 512;
@@ -325,6 +339,19 @@ impl SiteTypes {
             .get(&(program.to_string(), site.to_string()))
             .map(String::as_str)
     }
+
+    /// The site's static types: one class key, or several separated by
+    /// `|` (a union from dataflow, `Receiver::OneOf`).
+    pub fn keys_of(&self, program: &str, site: &str) -> Vec<&str> {
+        self.of(program, site)
+            .map(|k| {
+                k.split('|')
+                    .map(str::trim)
+                    .filter(|k| !k.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
 }
 
 /// Which of rdex's readers made a claim.
@@ -371,6 +398,11 @@ pub struct Answers {
     pub export_slots: BTreeMap<u32, Vec<u32>>,
     /// Refusals and errors, by reader, so a zero is never silent.
     pub notes: Vec<String>,
+    /// The virtual-call index over the image's RTTI with its code (task
+    /// P4): what [`score_resolve`] asks.
+    pub index: Option<VirtualCallIndex>,
+    /// The image base the index's addresses are relative to.
+    pub image_base: u64,
 }
 
 /// Run today's readers over `image`.
@@ -517,6 +549,18 @@ pub fn answers(image: &PeImage) -> Answers {
         }
         Err(e) => out.notes.push(format!("pointer_tables: {e}")),
     }
+    out.image_base = base;
+    // A witness program is the whole program: one image, its classes
+    // subclassed by nothing outside it, except where it exports them (the
+    // exporting DLL), which the index reads from the image's export table
+    // and answers `ExportedClass`. Declared, since the index never assumes
+    // it (task P4 fix round 1, C1).
+    out.index = types.as_ref().map(|types| {
+        VirtualCallIndex::builder()
+            .module_with_code(types, SlotCode::of_image(image))
+            .whole_program()
+            .build()
+    });
     out
 }
 
@@ -795,6 +839,140 @@ fn slot_query(answers: &Answers, source: Source, class: &str, slot: u32) -> BTre
         }
     }
     set
+}
+
+/// Where a call site's static type comes from, for [`score_resolve`] (task
+/// P4, the three input modes of the facade's measurement, and the untyped
+/// reference).
+#[derive(Debug, Clone, Copy)]
+pub enum TypeMode<'a> {
+    /// rdex's own call-site dataflow: none exists yet, so nothing is
+    /// answered and the row says so (`resolve+rdex-type`).
+    Rdex,
+    /// A `site_types.csv` handed in from outside — VectRE's, from its
+    /// dataflow (`resolve+vectre-type`).
+    Vectre(&'a SiteTypes),
+    /// The truth's own static types, read off the witness source: the upper
+    /// bound a perfect dataflow reaches (`resolve+truth-type`).
+    Truth(&'a SiteTypes),
+    /// No static type: `Receiver::Unknown` with this limit
+    /// (`resolve+untyped`), the floor.
+    Untyped(usize),
+}
+
+impl TypeMode<'_> {
+    /// The source column of the metrics.
+    pub fn source(&self) -> &'static str {
+        match self {
+            TypeMode::Rdex => "resolve+rdex-type",
+            TypeMode::Vectre(_) => "resolve+vectre-type",
+            TypeMode::Truth(_) => "resolve+truth-type",
+            TypeMode::Untyped(_) => "resolve+untyped",
+        }
+    }
+}
+
+/// The virtual-call query (`VirtualCallIndex::resolve`) scored against the
+/// truth's call sites, given each site's static type from `mode`:
+///
+/// * `vcall-contained` and `vcall-exact`: truth is the sites with an
+///   indirect call and a slot, typed by the mode or not (a site the mode
+///   leaves untyped is one it did not answer); a claim is a site answered
+///   with a non-empty target set; matched as in [`TruthSite`].
+/// * `vcall-setsize`: claims are the sites answered, matched the targets
+///   summed (the mean set size is matched / claims).
+/// * `vcall-closed`: truth is the same sites, claims the answered ones,
+///   matched those answered `Closed`.
+/// * `vcall-closed-wrong` (fix round 1, I4): truth is the same sites,
+///   claims those answered `Closed`, matched those answered `Closed` whose
+///   target set does **not** contain every true target. Every match is a
+///   wrong fact; the figure must be 0.
+///
+/// The target set is
+/// [`VirtualCallAnswer::targets_after_construction`]: the targets a call on
+/// a constructed object reaches (the witness's sites run outside
+/// constructors and destructors), `_purecall`, imports and abstract
+/// classes' own vtables left out. A site's static type is its class key
+/// (`Shape@cw@@`) handed in as the RTTI name `.?AV<key>`; the class
+/// keyword does not enter the key, so `V` serves for a `struct` too.
+///
+/// [`VirtualCallAnswer::targets_after_construction`]: rdex::virtual_calls::VirtualCallAnswer::targets_after_construction
+pub fn score_resolve(truth: &Truth, answers: &Answers, mode: TypeMode<'_>) -> Scores {
+    let mut s = Scores::new();
+    let source = mode.source();
+    let (mut exact, mut contained, mut size, mut closed, mut closed_wrong) = (
+        Count::default(),
+        Count::default(),
+        Count::default(),
+        Count::default(),
+        Count::default(),
+    );
+    let program = truth.program();
+    for site in truth.sites.iter().filter(|s| s.call.is_some()) {
+        let Some(slot) = site.slot else { continue };
+        let receiver = match mode {
+            TypeMode::Rdex => None,
+            TypeMode::Vectre(types) | TypeMode::Truth(types) => {
+                let keys = types.keys_of(program, &site.id);
+                match keys.len() {
+                    0 => None,
+                    1 => Some(Receiver::Class(ClassKey::RttiName(format!(
+                        ".?AV{}",
+                        keys[0]
+                    )))),
+                    _ => Some(Receiver::OneOf(
+                        keys.iter()
+                            .map(|k| ClassKey::RttiName(format!(".?AV{k}")))
+                            .collect(),
+                    )),
+                }
+            }
+            TypeMode::Untyped(limit) => Some(Receiver::Unknown { limit }),
+        };
+        // The site counts in the denominator whatever the mode: a mode that
+        // cannot type it has not answered it.
+        exact.truth += 1;
+        contained.truth += 1;
+        closed.truth += 1;
+        closed_wrong.truth += 1;
+        let (Some(receiver), Some(index)) = (receiver, answers.index.as_ref()) else {
+            continue;
+        };
+        let answer = index.resolve(&VirtualCallQuery::new(
+            receiver,
+            SlotRef::Primary { index: slot },
+        ));
+        let set: BTreeSet<u32> = answer
+            .targets_after_construction()
+            .into_iter()
+            .filter_map(|t| u32::try_from(t.wrapping_sub(answers.image_base)).ok())
+            .collect();
+        closed.claims += 1;
+        closed.matched += usize::from(answer.completeness.is_closed());
+        if answer.completeness.is_closed() {
+            closed_wrong.claims += 1;
+            closed_wrong.matched += usize::from(!site.contained_in(&set));
+        }
+        if set.is_empty() {
+            continue;
+        }
+        exact.claims += 1;
+        contained.claims += 1;
+        size.claims += 1;
+        size.matched += set.len();
+        exact.matched += usize::from(site.exactly(&set));
+        contained.matched += usize::from(site.contained_in(&set));
+    }
+    for (metric, count) in [
+        ("vcall-exact", exact),
+        ("vcall-contained", contained),
+        ("vcall-setsize", size),
+        ("vcall-closed", closed),
+        ("vcall-closed-wrong", closed_wrong),
+    ] {
+        s.insert((metric.to_string(), source.to_string()), count);
+    }
+    s
 }
 
 /// Up to `n` claims outside the truth and truths outside the claims, per

@@ -314,3 +314,30 @@ baseline: 22516bdf70147b664149036092bf545eca5d102b
 + minidump_modules::DiskImageOptions
 # What DumpWithDiskImages::dump answers
 + minidump_memory::MinidumpMemory
+
+version 16 additive 2026-10-02 (task P4 and its fix round 1, the virtual-call query of the C++ class-recovery plan, signed off by VectRE on 2026-09-29: docs/superpowers/plans/2026-09-29-class-recovery-p4-facade.md)
+baseline: 22516bdf70147b664149036092bf545eca5d102b
+# The query, its answer and the class key
++ virtual_calls::VirtualCallIndex
++ virtual_calls::VirtualCallIndexBuilder
++ virtual_calls::SlotCode
++ virtual_calls::VirtualCallQuery
++ virtual_calls::Receiver
++ virtual_calls::SlotRef
++ virtual_calls::VirtualCallAnswer
++ virtual_calls::VirtualTarget
++ virtual_calls::VirtualSlotKind
++ virtual_calls::Completeness
++ virtual_calls::OpenReason
++ virtual_calls::XfgNarrowing
++ virtual_calls::ClassKey
++ virtual_calls::PersistableClassKey
++ virtual_calls::ClassKeyRefusal
++ virtual_calls::CLASS_KEY_VERSION
+# The evidence vocabulary every class-recovery phase shares
++ evidence::Tier
++ evidence::ObservedEvidence
++ evidence::ProofStep
+# The ids an answer names
++ rtti::ClassId
++ rtti::VTableId
