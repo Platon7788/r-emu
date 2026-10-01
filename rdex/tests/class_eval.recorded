@@ -1647,3 +1647,187 @@ Each module file has every section at its RVA and no relocation directory; it is
 | module | load | sections (exec) | relocs | CFG | RTTI classes / vftables | same, code sections scanned | type descriptors | EH CatchableType / CTArray / ThrowInfo | exports (mangled) | C++ members (virtual, static) | classes named by exports (RTTI names them); with a virtual member export (RTTI does not name them) | `??_7` exports (RTTI found them) | fn map: functions / candidates / vtables | pointer tables: COM / fn slices / unknown runs | s | notes |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | L2.exe | mapped at its ImageBase | 9 (.text .aaz0 .aaz2) | 0 (dir no) | no | 9 / 9 | 9 / 9 | 11 | 7 / 5 / 5 | 0 (0) | 0 (0, 0) | 0 (0); 0 (0) | 0 (0) | 7 / 2750 / 9 | 0 / 0 / 2062 | 0.4 | - |
+
+## P4: the virtual-call query (task P4), 2026-09-29
+
+Written by hand from `cargo xtask class-eval --witness rdex/tests/class_witness --site-types rdex/tests/class_witness/site_types.vectre-fixture.csv` over rdex at the P4 branch (`wp4`), the 16 witness builds (the 7 unpinned ones taken from another worktree's `cargo xtask class-witness` output and each checked against `manifest.tsv`'s SHA-256 before it was measured). Only the witness has call-site truth; the real corpus has none. `resolve+<mode>` is `VirtualCallIndex::resolve` given each site's static type from rdex's own dataflow (`rdex-type`: none exists, so nothing is answered), from VectRE's file (`vectre-type`: the fixture `site_types.vectre-fixture.csv` stands in until VectRE writes one), from the witness source (`truth-type`: the upper bound, pinned by the gate's replay) and none (`untyped`: `Receiver::Unknown` with a limit of 1,024, the floor). `rtti+type` is P0's slot query over the same static types, for comparison. The target set leaves out `_purecall`, imports and abstract classes' own vtables (`VirtualCallAnswer::targets`); `vcall-closed` counts the sites answered `Closed` over all sites.
+
+### vcall-exact (rtti+type)
+
+| group | vcall-exact |
+|---|---|
+| witness /GR | 36/68/68 P 52.94 R 52.94 |
+| witness /GR arch=x64 | 18/34/34 P 52.94 R 52.94 |
+| witness /GR arch=x86 | 18/34/34 P 52.94 R 52.94 |
+| witness /GR- | 0/0/68 P n/a R 0.00 |
+| witness /GR- arch=x64 | 0/0/34 P n/a R 0.00 |
+| witness /GR- arch=x86 | 0/0/34 P n/a R 0.00 |
+| witness, all | 36/68/136 P 52.94 R 26.47 |
+
+### vcall-setsize (rtti+type)
+
+| group | vcall-setsize |
+|---|---|
+| witness /GR | 68 sets, mean size 2.53 |
+| witness /GR arch=x64 | 34 sets, mean size 2.53 |
+| witness /GR arch=x86 | 34 sets, mean size 2.53 |
+| witness /GR- | no set produced |
+| witness /GR- arch=x64 | no set produced |
+| witness /GR- arch=x86 | no set produced |
+| witness, all | 68 sets, mean size 2.53 |
+
+### vcall-exact (resolve+truth-type)
+
+| group | vcall-exact |
+|---|---|
+| witness /GR | 68/68/68 P 100.00 R 100.00 |
+| witness /GR arch=x64 | 34/34/34 P 100.00 R 100.00 |
+| witness /GR arch=x86 | 34/34/34 P 100.00 R 100.00 |
+| witness /GR- | 0/0/68 P n/a R 0.00 |
+| witness /GR- arch=x64 | 0/0/34 P n/a R 0.00 |
+| witness /GR- arch=x86 | 0/0/34 P n/a R 0.00 |
+| witness, all | 68/68/136 P 100.00 R 50.00 |
+
+### vcall-contained (resolve+truth-type)
+
+| group | vcall-contained |
+|---|---|
+| witness /GR | 68/68/68 P 100.00 R 100.00 |
+| witness /GR arch=x64 | 34/34/34 P 100.00 R 100.00 |
+| witness /GR arch=x86 | 34/34/34 P 100.00 R 100.00 |
+| witness /GR- | 0/0/68 P n/a R 0.00 |
+| witness /GR- arch=x64 | 0/0/34 P n/a R 0.00 |
+| witness /GR- arch=x86 | 0/0/34 P n/a R 0.00 |
+| witness, all | 68/68/136 P 100.00 R 50.00 |
+
+### vcall-setsize (resolve+truth-type)
+
+| group | vcall-setsize |
+|---|---|
+| witness /GR | 68 sets, mean size 1.74 |
+| witness /GR arch=x64 | 34 sets, mean size 1.74 |
+| witness /GR arch=x86 | 34 sets, mean size 1.74 |
+| witness /GR- | no set produced |
+| witness /GR- arch=x64 | no set produced |
+| witness /GR- arch=x86 | no set produced |
+| witness, all | 68 sets, mean size 1.74 |
+
+### vcall-closed (resolve+truth-type)
+
+| group | vcall-closed |
+|---|---|
+| witness /GR | 68/68 closed (100.00%), 68 answered |
+| witness /GR arch=x64 | 34/34 closed (100.00%), 34 answered |
+| witness /GR arch=x86 | 34/34 closed (100.00%), 34 answered |
+| witness /GR- | 0/68 closed (0.00%), 68 answered |
+| witness /GR- arch=x64 | 0/34 closed (0.00%), 34 answered |
+| witness /GR- arch=x86 | 0/34 closed (0.00%), 34 answered |
+| witness, all | 68/136 closed (50.00%), 136 answered |
+
+### vcall-exact (resolve+vectre-type)
+
+| group | vcall-exact |
+|---|---|
+| witness /GR | 36/40/68 P 90.00 R 52.94 |
+| witness /GR arch=x64 | 18/20/34 P 90.00 R 52.94 |
+| witness /GR arch=x86 | 18/20/34 P 90.00 R 52.94 |
+| witness /GR- | 0/0/68 P n/a R 0.00 |
+| witness /GR- arch=x64 | 0/0/34 P n/a R 0.00 |
+| witness /GR- arch=x86 | 0/0/34 P n/a R 0.00 |
+| witness, all | 36/40/136 P 90.00 R 26.47 |
+
+### vcall-contained (resolve+vectre-type)
+
+| group | vcall-contained |
+|---|---|
+| witness /GR | 36/40/68 P 90.00 R 52.94 |
+| witness /GR arch=x64 | 18/20/34 P 90.00 R 52.94 |
+| witness /GR arch=x86 | 18/20/34 P 90.00 R 52.94 |
+| witness /GR- | 0/0/68 P n/a R 0.00 |
+| witness /GR- arch=x64 | 0/0/34 P n/a R 0.00 |
+| witness /GR- arch=x86 | 0/0/34 P n/a R 0.00 |
+| witness, all | 36/40/136 P 90.00 R 26.47 |
+
+### vcall-setsize (resolve+vectre-type)
+
+| group | vcall-setsize |
+|---|---|
+| witness /GR | 40 sets, mean size 1.70 |
+| witness /GR arch=x64 | 20 sets, mean size 1.70 |
+| witness /GR arch=x86 | 20 sets, mean size 1.70 |
+| witness /GR- | no set produced |
+| witness /GR- arch=x64 | no set produced |
+| witness /GR- arch=x86 | no set produced |
+| witness, all | 40 sets, mean size 1.70 |
+
+### vcall-closed (resolve+vectre-type)
+
+| group | vcall-closed |
+|---|---|
+| witness /GR | 44/68 closed (64.71%), 44 answered |
+| witness /GR arch=x64 | 22/34 closed (64.71%), 22 answered |
+| witness /GR arch=x86 | 22/34 closed (64.71%), 22 answered |
+| witness /GR- | 0/68 closed (0.00%), 44 answered |
+| witness /GR- arch=x64 | 0/34 closed (0.00%), 22 answered |
+| witness /GR- arch=x86 | 0/34 closed (0.00%), 22 answered |
+| witness, all | 44/136 closed (32.35%), 88 answered |
+
+### vcall-exact (resolve+untyped)
+
+| group | vcall-exact |
+|---|---|
+| witness /GR | 0/68/68 P 0.00 R 0.00 |
+| witness /GR arch=x64 | 0/34/34 P 0.00 R 0.00 |
+| witness /GR arch=x86 | 0/34/34 P 0.00 R 0.00 |
+| witness /GR- | 0/44/68 P 0.00 R 0.00 |
+| witness /GR- arch=x64 | 0/22/34 P 0.00 R 0.00 |
+| witness /GR- arch=x86 | 0/22/34 P 0.00 R 0.00 |
+| witness, all | 0/112/136 P 0.00 R 0.00 |
+
+### vcall-contained (resolve+untyped)
+
+| group | vcall-contained |
+|---|---|
+| witness /GR | 68/68/68 P 100.00 R 100.00 |
+| witness /GR arch=x64 | 34/34/34 P 100.00 R 100.00 |
+| witness /GR arch=x86 | 34/34/34 P 100.00 R 100.00 |
+| witness /GR- | 0/44/68 P 0.00 R 0.00 |
+| witness /GR- arch=x64 | 0/22/34 P 0.00 R 0.00 |
+| witness /GR- arch=x86 | 0/22/34 P 0.00 R 0.00 |
+| witness, all | 68/112/136 P 60.71 R 50.00 |
+
+### vcall-setsize (resolve+untyped)
+
+| group | vcall-setsize |
+|---|---|
+| witness /GR | 68 sets, mean size 11.00 |
+| witness /GR arch=x64 | 34 sets, mean size 11.03 |
+| witness /GR arch=x86 | 34 sets, mean size 10.97 |
+| witness /GR- | 44 sets, mean size 1.55 |
+| witness /GR- arch=x64 | 22 sets, mean size 1.55 |
+| witness /GR- arch=x86 | 22 sets, mean size 1.55 |
+| witness, all | 112 sets, mean size 7.29 |
+
+### vcall-closed (resolve+untyped)
+
+| group | vcall-closed |
+|---|---|
+| witness /GR | 0/68 closed (0.00%), 68 answered |
+| witness /GR arch=x64 | 0/34 closed (0.00%), 34 answered |
+| witness /GR arch=x86 | 0/34 closed (0.00%), 34 answered |
+| witness /GR- | 0/68 closed (0.00%), 68 answered |
+| witness /GR- arch=x64 | 0/34 closed (0.00%), 34 answered |
+| witness /GR- arch=x86 | 0/34 closed (0.00%), 34 answered |
+| witness, all | 0/136 closed (0.00%), 136 answered |
+
+### vcall-contained (resolve+rdex-type)
+
+| group | vcall-contained |
+|---|---|
+| witness /GR | not available: rdex has no call-site dataflow of its own yet (68 sites unanswered) |
+| witness /GR arch=x64 | not available: rdex has no call-site dataflow of its own yet (34 sites unanswered) |
+| witness /GR arch=x86 | not available: rdex has no call-site dataflow of its own yet (34 sites unanswered) |
+| witness /GR- | not available: rdex has no call-site dataflow of its own yet (68 sites unanswered) |
+| witness /GR- arch=x64 | not available: rdex has no call-site dataflow of its own yet (34 sites unanswered) |
+| witness /GR- arch=x86 | not available: rdex has no call-site dataflow of its own yet (34 sites unanswered) |
+| witness, all | not available: rdex has no call-site dataflow of its own yet (136 sites unanswered) |
