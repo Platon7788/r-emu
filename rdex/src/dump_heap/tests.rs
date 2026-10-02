@@ -1750,3 +1750,34 @@ mod nt_lfh_multi {
         }
     }
 }
+
+/// `MAX_HEAPS` heaps are walked whole; one more is a `LimitReached`, and
+/// the walk keeps `MAX_HEAPS` of them.
+#[test]
+fn the_heap_ceiling_is_inclusive() {
+    use crate::limits::MAX_HEAPS;
+    let region = |i: u64| nt_heap_region(HeapWidth::Bits64, 0x0000_0600_0000_0000 + i * 0x10_0000);
+    let mut memory = Synthetic::default();
+    for i in 0..MAX_HEAPS as u64 {
+        let (base, bytes) = region(i);
+        memory.map(base, bytes);
+    }
+    let heaps = walk_bytes(&memory, None, &[]);
+    assert_eq!(heaps.heaps.len(), MAX_HEAPS);
+    assert!(
+        !heaps
+            .refusals
+            .iter()
+            .any(|(_, r)| r.reason == HeapRefusalReason::LimitReached)
+    );
+    let (base, bytes) = region(MAX_HEAPS as u64);
+    memory.map(base, bytes);
+    let heaps = walk_bytes(&memory, None, &[]);
+    assert_eq!(heaps.heaps.len(), MAX_HEAPS);
+    assert!(
+        heaps
+            .refusals
+            .iter()
+            .any(|(_, r)| r.reason == HeapRefusalReason::LimitReached)
+    );
+}

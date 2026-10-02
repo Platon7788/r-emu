@@ -90,10 +90,9 @@ impl HeapBytes for Regions<'_> {
             let take = (bytes.len() - offset).min(out.len() - done);
             out[done..done + take].copy_from_slice(&bytes[offset..offset + take]);
             done += take;
-            let Some(next) = at.checked_add(take as u64) else {
-                return done == out.len();
-            };
-            at = next;
+            // No region ends past the address space (`new` leaves one out),
+            // so this cannot wrap.
+            at = at.saturating_add(take as u64);
         }
         true
     }
