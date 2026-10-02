@@ -1,0 +1,276 @@
+//! The heap walker against the host OS (task K1): `rdex::dump_heap` over a
+//! full-memory dump of a witness process must equal the witness's own
+//! `HeapWalk` at the same point, block for block — address, size, busy or
+//! free.
+//!
+//! The witness (`tests/heap_witness/heap_witness.c`) is compiled at test
+//! time by the host's `cl.exe`, once for x64 and once for x86 (a WOW64
+//! process, dumped by a 32-bit writer: the view rdex presents). It builds
+//! private heaps with and without the LFH, a fixed-size heap, an executable
+//! heap and an empty one, allocates many sizes (LFH-eligible ones among
+//! them), frees every third block, makes a block above the virtual
+//! threshold, walks every heap with `HeapWalk` into static storage, and has
+//! a second copy of itself write the dump before it formats a byte of the
+//! walk.
+//!
+//! Skipped on a host that is not Windows x64 or has no MSVC; with
+//! `RDEX_REQUIRE_HEAP_ORACLE=1` the skip is a failure.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use rdex::MinidumpLoader;
+use rdex::cancel::ReadOptions;
+use rdex::dump_heap::{BlockState, HeapWidth, walk_dump_heaps};
+use sha2::{Digest, Sha256};
+
+const STRICT: &str = "RDEX_REQUIRE_HEAP_ORACLE";
+
+fn skip(reason: &str) {
+    if std::env::var(STRICT).as_deref() == Ok("1") {
+        panic!("{STRICT}=1 but the heap oracle cannot run on this host: {reason}");
+    }
+    eprintln!("skipping the heap oracle: {reason}");
+}
+
+/// HeapWalk's flags.
+const PROCESS_HEAP_REGION: u64 = 0x1;
+const PROCESS_HEAP_UNCOMMITTED_RANGE: u64 = 0x2;
+const PROCESS_HEAP_ENTRY_BUSY: u64 = 0x4;
+
+/// One `HeapWalk` entry.
+#[derive(Debug, Clone, Copy)]
+struct WalkEntry {
+    heap: u64,
+    data: u64,
+    size: u64,
+    overhead: u64,
+    flags: u64,
+}
+
+struct Witness {
+    heaps: Vec<u64>,
+    entries: Vec<WalkEntry>,
+}
+
+fn parse(tsv: &str) -> Witness {
+    let mut heaps = Vec::new();
+    let mut entries = Vec::new();
+    let mut done = false;
+    let hex = |s: &str| u64::from_str_radix(s, 16).unwrap_or_else(|_| panic!("hex field {s:?}"));
+    for line in tsv.lines() {
+        let fields: Vec<&str> = line.split('\t').collect();
+        match fields[0] {
+            "heap" => heaps.push(hex(fields[1])),
+            "entry" => entries.push(WalkEntry {
+                heap: hex(fields[1]),
+                data: hex(fields[2]),
+                size: hex(fields[3]),
+                overhead: hex(fields[4]),
+                flags: hex(fields[6]),
+            }),
+            "done" => done = true,
+            _ => {}
+        }
+    }
+    assert!(
+        done,
+        "the witness's walk file has no `done` line: it was cut short"
+    );
+    Witness { heaps, entries }
+}
+
+/// Build the witness for `target` with the host's `cl.exe`, cached by the
+/// source's hash.
+fn build(target: &str, label: &str) -> Result<PathBuf, String> {
+    let tool = cc::windows_registry::find_tool(target, "cl.exe")
+        .ok_or_else(|| format!("no cl.exe for {target}"))?;
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/heap_witness/heap_witness.c");
+    let bytes = std::fs::read(&source).map_err(|e| format!("reading {}: {e}", source.display()))?;
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    hasher.update(tool.path().to_string_lossy().as_bytes());
+    let digest = hasher.finalize();
+    let key: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+    let directory = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("heap-witness")
+        .join(format!("{label}-{key}"));
+    let exe = directory.join("heap_witness.exe");
+    if exe.is_file() {
+        return Ok(exe);
+    }
+    std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
+    let mut command = Command::new(tool.path());
+    for (k, v) in tool.env() {
+        command.env(k, v);
+    }
+    command.current_dir(&directory);
+    command.args(["/nologo", "/W3", "/MD", "/O1"]);
+    command.arg(format!("/Fo{}\\", directory.display()));
+    command.arg(format!("/Fe{}", exe.display()));
+    command.arg(&source);
+    let output = command
+        .output()
+        .map_err(|e| format!("running cl.exe: {e}"))?;
+    if !output.status.success() || !exe.is_file() {
+        panic!(
+            "the heap witness did not build for {target}: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    Ok(exe)
+}
+
+/// Run the witness: its walk and its dump.
+fn run(exe: &Path, label: &str) -> (Witness, PathBuf) {
+    let directory = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("heap-oracle")
+        .join(label);
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).expect("creating the run directory");
+    let tsv = directory.join("walk.tsv");
+    let dmp = directory.join("witness.dmp");
+    let status = Command::new(exe)
+        .arg(&tsv)
+        .arg(&dmp)
+        .status()
+        .expect("running the heap witness");
+    assert!(status.success(), "the heap witness exited {status}");
+    let witness = parse(&std::fs::read_to_string(&tsv).expect("reading the walk"));
+    (witness, dmp)
+}
+
+/// Compare rdex's walk of the dump with the witness's `HeapWalk`, and
+/// return the number of differences (printing up to a few of each kind).
+fn compare(label: &str, width: HeapWidth, witness: &Witness, dump: &Path) -> usize {
+    let loader = MinidumpLoader::load(dump).expect("loading the witness dump");
+    let started = std::time::Instant::now();
+    let heaps = walk_dump_heaps(&loader, &ReadOptions::new()).expect("no probe, no cancel");
+    let elapsed = started.elapsed();
+    let mut differences = 0usize;
+    let mut report = |what: &str, detail: String| {
+        differences += 1;
+        if differences <= 40 || std::env::var_os("K1_ALL").is_some() {
+            eprintln!("{label}: {what}: {detail}");
+        }
+    };
+    let ours: BTreeMap<u64, &rdex::dump_heap::Heap> = heaps
+        .heaps
+        .iter()
+        .filter(|heap| heap.width == width)
+        .map(|heap| (heap.base, heap))
+        .collect();
+    let mut compared_blocks = 0usize;
+    let mut busy = 0usize;
+    let mut free = 0usize;
+    for &handle in &witness.heaps {
+        let Some(heap) = ours.get(&handle) else {
+            report("heap missing", format!("{handle:#x}"));
+            continue;
+        };
+        for refusal in &heap.refusals {
+            report("refusal", format!("heap {handle:#x}: {refusal}"));
+        }
+        let theirs: BTreeMap<u64, &WalkEntry> = witness
+            .entries
+            .iter()
+            .filter(|e| {
+                e.heap == handle
+                    && e.flags & (PROCESS_HEAP_REGION | PROCESS_HEAP_UNCOMMITTED_RANGE) == 0
+            })
+            .map(|e| (e.data, e))
+            .collect();
+        let mine: BTreeMap<u64, &rdex::dump_heap::HeapBlock> = heap
+            .blocks
+            .iter()
+            .filter(|b| matches!(b.state, BlockState::Busy | BlockState::Free))
+            .map(|b| (b.user_address, b))
+            .collect();
+        for (&data, entry) in &theirs {
+            let is_busy = entry.flags & PROCESS_HEAP_ENTRY_BUSY != 0;
+            match mine.get(&data) {
+                None => report(
+                    "block missing",
+                    format!(
+                        "heap {handle:#x} data {data:#x} size {:#x} overhead {:#x} flags {:#x}",
+                        entry.size, entry.overhead, entry.flags
+                    ),
+                ),
+                Some(block) => {
+                    compared_blocks += 1;
+                    let state_ok = (block.state == BlockState::Busy) == is_busy;
+                    if !state_ok || block.user_size != entry.size {
+                        report(
+                            "block differs",
+                            format!(
+                                "heap {handle:#x} data {data:#x}: HeapWalk size {:#x} overhead {:#x} flags {:#x}; rdex {block:?}",
+                                entry.size, entry.overhead, entry.flags
+                            ),
+                        );
+                    } else if is_busy {
+                        busy += 1;
+                    } else {
+                        free += 1;
+                    }
+                }
+            }
+        }
+        for (&data, block) in &mine {
+            if !theirs.contains_key(&data) {
+                report("block extra", format!("heap {handle:#x}: {block:?}"));
+            }
+        }
+    }
+    let listed: BTreeSet<u64> = witness.heaps.iter().copied().collect();
+    for heap in heaps.heaps.iter().filter(|h| h.width == width) {
+        if !listed.contains(&heap.base) {
+            eprintln!(
+                "{label}: rdex heap {:#x} not in GetProcessHeaps ({:?}, {} blocks)",
+                heap.base,
+                heap.discovery,
+                heap.blocks.len()
+            );
+        }
+    }
+    for (w, refusal) in &heaps.refusals {
+        eprintln!("{label}: dump-level refusal ({w:?}): {refusal}");
+    }
+    eprintln!(
+        "{label}: {} heaps listed by HeapWalk, {} blocks compared ({busy} busy, {free} free), {differences} differences; walk took {elapsed:?}",
+        witness.heaps.len(),
+        compared_blocks
+    );
+    differences
+}
+
+fn leg(target: &str, label: &str, width: HeapWidth) {
+    if !cfg!(all(windows, target_arch = "x86_64")) {
+        skip("not a Windows x86-64 host");
+        return;
+    }
+    let exe = match build(target, label) {
+        Ok(exe) => exe,
+        Err(reason) => {
+            skip(&reason);
+            return;
+        }
+    };
+    let (witness, dump) = run(&exe, label);
+    let differences = compare(label, width, &witness, &dump);
+    assert_eq!(
+        differences, 0,
+        "{label}: rdex's heap walk differs from HeapWalk (see above)"
+    );
+}
+
+#[test]
+fn the_x64_witness_heaps_equal_heapwalk_block_for_block() {
+    leg("x86_64-pc-windows-msvc", "x64", HeapWidth::Bits64);
+}
+
+#[test]
+fn the_wow64_x86_witness_heaps_equal_heapwalk_block_for_block() {
+    leg("i686-pc-windows-msvc", "x86", HeapWidth::Bits32);
+}

@@ -37,6 +37,7 @@ pub mod address_space;
 pub mod api_census;
 pub mod demangle;
 pub mod diagnostics;
+pub mod dump_heap;
 pub mod execution_controller;
 pub mod executor;
 pub mod fastcall;

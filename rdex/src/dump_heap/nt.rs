@@ -1,0 +1,515 @@
+//! The NT heap's back end: the `_HEAP`, its segments, their block headers
+//! and uncommitted ranges, and the virtual (large) blocks.
+//!
+//! One walker for both widths; the width is the layout's.
+
+use std::collections::HashSet;
+
+use super::layout::{ENCODE_HEADERS, HEAP_SIGNATURE, NtLayout, SEGMENT_SIGNATURE};
+use super::mem::Reader;
+use super::{
+    BlockOrigin, BlockProof, BlockState, GapKind, HeapBlock, HeapGap, HeapRefusal,
+    HeapRefusalReason, HeapSegment, InternalKind,
+};
+use crate::cancel::{Cancelled, Checkpoint, PER_READ};
+use crate::limits::{MAX_HEAP_BLOCKS, MAX_HEAP_LIST_NODES, MAX_HEAP_SEGMENTS};
+
+/// `_HEAP_ENTRY.Flags`: the block is allocated.
+pub(crate) const FLAG_BUSY: u8 = 0x01;
+/// `_HEAP_ENTRY.Flags` bit 0x08 on a back-end block: allocated by the heap
+/// manager for itself (measured: HeapWalk lists none of these blocks).
+pub(crate) const FLAG_INTERNAL: u8 = 0x08;
+
+/// One decoded `_HEAP_ENTRY` (its eight encoded bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Entry {
+    pub size: u16,
+    pub flags: u8,
+    pub small_tag: u8,
+    pub previous_size: u16,
+    pub segment_offset: u8,
+    pub unused: u8,
+}
+
+/// Decode the eight bytes of a `_HEAP_ENTRY` with the heap's key (when it
+/// has one) and check the checksum the encoding carries: `SmallTagIndex` is
+/// the XOR of the first three bytes. `None` when the checksum fails.
+pub(crate) fn decode(raw: [u8; 8], key: Option<[u8; 8]>) -> Option<Entry> {
+    let mut b = raw;
+    if let Some(key) = key {
+        for (byte, k) in b.iter_mut().zip(key) {
+            *byte ^= k;
+        }
+        if b[0] ^ b[1] ^ b[2] != b[3] {
+            return None;
+        }
+    }
+    Some(Entry {
+        size: u16::from_le_bytes([b[0], b[1]]),
+        flags: b[2],
+        small_tag: b[3],
+        previous_size: u16::from_le_bytes([b[4], b[5]]),
+        segment_offset: b[6],
+        unused: b[7],
+    })
+}
+
+/// The inverse of [`decode`], for the synthetic layouts of the tests.
+#[cfg(test)]
+pub(crate) fn encode(entry: Entry, key: Option<[u8; 8]>) -> [u8; 8] {
+    let size = entry.size.to_le_bytes();
+    let previous = entry.previous_size.to_le_bytes();
+    let mut b = [
+        size[0],
+        size[1],
+        entry.flags,
+        size[0] ^ size[1] ^ entry.flags,
+        previous[0],
+        previous[1],
+        entry.segment_offset,
+        entry.unused,
+    ];
+    if let Some(key) = key {
+        for (byte, k) in b.iter_mut().zip(key) {
+            *byte ^= k;
+        }
+    }
+    b
+}
+
+/// What validating a heap's head found.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HeapHead {
+    /// The header key, when `EncodeFlagMask` says headers are encoded.
+    pub key: Option<[u8; 8]>,
+    pub front_end_type: u8,
+}
+
+/// Whether `layout` describes the heap at `base`: its signature, the
+/// segment signature and both self-pointers of its first segment, and the
+/// first block header's checksum. The refusal says which.
+pub(crate) fn validate_heap(
+    r: &Reader<'_>,
+    layout: &NtLayout,
+    base: u64,
+) -> Result<HeapHead, HeapRefusalReason> {
+    if !r.captured(base, layout.heap_size) {
+        return Err(HeapRefusalReason::NotCaptured);
+    }
+    let field = |offset: u64| base.checked_add(offset);
+    let read32 = |offset: u64| field(offset).and_then(|at| r.u32(at));
+    let read_ptr = |offset: u64| field(offset).and_then(|at| r.ptr(at));
+    if read32(layout.signature) != Some(HEAP_SIGNATURE)
+        || read32(layout.segment_signature) != Some(SEGMENT_SIGNATURE)
+        || read_ptr(layout.segment_heap) != Some(base)
+        || read_ptr(layout.segment_base) != Some(base)
+    {
+        return Err(HeapRefusalReason::UnknownLayout);
+    }
+    let mask = read32(layout.encode_flag_mask).ok_or(HeapRefusalReason::NotCaptured)?;
+    let key = if mask & ENCODE_HEADERS != 0 {
+        let at =
+            field(layout.encoding + layout.entry_code).ok_or(HeapRefusalReason::UnknownLayout)?;
+        Some(r.read::<8>(at).ok_or(HeapRefusalReason::NotCaptured)?)
+    } else {
+        None
+    };
+    let first = read_ptr(layout.segment_first_entry).ok_or(HeapRefusalReason::NotCaptured)?;
+    let last = read_ptr(layout.segment_last_valid_entry).ok_or(HeapRefusalReason::NotCaptured)?;
+    if first <= base || first >= last {
+        return Err(HeapRefusalReason::UnknownLayout);
+    }
+    let raw = first
+        .checked_add(layout.entry_code)
+        .and_then(|at| r.read::<8>(at))
+        .ok_or(HeapRefusalReason::NotCaptured)?;
+    match decode(raw, key) {
+        Some(entry) if entry.size != 0 => {}
+        _ => return Err(HeapRefusalReason::UnknownLayout),
+    }
+    let front_end_type = field(layout.front_end_heap_type)
+        .and_then(|at| r.u8(at))
+        .ok_or(HeapRefusalReason::NotCaptured)?;
+    Ok(HeapHead {
+        key,
+        front_end_type,
+    })
+}
+
+/// The nodes of a `LIST_ENTRY` list headed at `head`, in `Flink` order,
+/// each node's `Blink` checked against its predecessor; at most `limit`.
+/// A revisited node, a broken back-link or an uncaptured node is a refusal
+/// after the nodes before it.
+pub(crate) fn walk_list(
+    r: &Reader<'_>,
+    head: u64,
+    limit: usize,
+) -> (Vec<u64>, Option<HeapRefusal>) {
+    let mut nodes = Vec::new();
+    let mut seen = HashSet::new();
+    let mut previous = head;
+    let Some(mut link) = r.ptr(head) else {
+        return (
+            nodes,
+            Some(HeapRefusal {
+                at: Some(head),
+                reason: HeapRefusalReason::NotCaptured,
+            }),
+        );
+    };
+    loop {
+        if link == head {
+            return (nodes, None);
+        }
+        let refuse = |at: u64, reason| {
+            Some(HeapRefusal {
+                at: Some(at),
+                reason,
+            })
+        };
+        if nodes.len() >= limit.min(MAX_HEAP_LIST_NODES) {
+            return (nodes, refuse(link, HeapRefusalReason::LimitReached));
+        }
+        if !seen.insert(link) {
+            return (nodes, refuse(link, HeapRefusalReason::ListBroken));
+        }
+        let (Some(next), Some(back)) = (
+            r.ptr(link),
+            link.checked_add(r.ptr).and_then(|at| r.ptr(at)),
+        ) else {
+            return (nodes, refuse(link, HeapRefusalReason::NotCaptured));
+        };
+        if back != previous {
+            return (nodes, refuse(link, HeapRefusalReason::ListBroken));
+        }
+        nodes.push(link);
+        previous = link;
+        link = next;
+    }
+}
+
+/// What the back-end walk of one heap produced.
+#[derive(Default)]
+pub(crate) struct Backend {
+    pub segments: Vec<HeapSegment>,
+    pub blocks: Vec<HeapBlock>,
+    pub gaps: Vec<HeapGap>,
+    pub refusals: Vec<HeapRefusal>,
+}
+
+/// Walk every segment of the heap at `base` and its virtual blocks.
+/// `budget` is the blocks the dump may still report
+/// ([`MAX_HEAP_BLOCKS`] over the whole walk).
+pub(crate) fn walk_backend(
+    r: &Reader<'_>,
+    layout: &NtLayout,
+    base: u64,
+    head: &HeapHead,
+    budget: &mut usize,
+    checkpoint: &Checkpoint<'_>,
+) -> Result<Backend, Cancelled> {
+    let mut out = Backend::default();
+    let (nodes, refusal) = walk_list(r, base + layout.segment_list, MAX_HEAP_SEGMENTS);
+    out.refusals.extend(refusal);
+    let mut stride = checkpoint.stride(PER_READ);
+    for node in nodes {
+        checkpoint.check()?;
+        let Some(segment) = node.checked_sub(layout.segment_list_entry) else {
+            continue;
+        };
+        let read_ptr = |offset: u64| segment.checked_add(offset).and_then(|at| r.ptr(at));
+        let signature = segment
+            .checked_add(layout.segment_signature)
+            .and_then(|at| r.u32(at));
+        if signature != Some(SEGMENT_SIGNATURE) || read_ptr(layout.segment_heap) != Some(base) {
+            out.refusals.push(HeapRefusal {
+                at: Some(segment),
+                reason: if signature.is_none() {
+                    HeapRefusalReason::NotCaptured
+                } else {
+                    HeapRefusalReason::SegmentInvalid
+                },
+            });
+            continue;
+        }
+        let (Some(first), Some(last)) = (
+            read_ptr(layout.segment_first_entry),
+            read_ptr(layout.segment_last_valid_entry),
+        ) else {
+            out.refusals.push(HeapRefusal {
+                at: Some(segment),
+                reason: HeapRefusalReason::NotCaptured,
+            });
+            continue;
+        };
+        if first < segment || first >= last {
+            out.refusals.push(HeapRefusal {
+                at: Some(segment),
+                reason: HeapRefusalReason::SegmentInvalid,
+            });
+            continue;
+        }
+        let index = out.segments.len() as u32;
+        out.segments.push(HeapSegment {
+            base: segment,
+            first_block: first,
+            end: last,
+        });
+        // The segment's uncommitted ranges, by address.
+        let (ucr_nodes, ucr_refusal) =
+            walk_list(r, segment + layout.segment_ucr_list, MAX_HEAP_LIST_NODES);
+        let mut ucrs: Vec<(u64, u64)> = Vec::new();
+        let mut ucrs_whole = ucr_refusal.is_none();
+        out.refusals.extend(ucr_refusal);
+        for node in ucr_nodes {
+            let descriptor = node.wrapping_sub(layout.ucr_segment_entry);
+            let address = descriptor
+                .checked_add(layout.ucr_address)
+                .and_then(|at| r.ptr(at));
+            let size = descriptor
+                .checked_add(layout.ucr_size)
+                .and_then(|at| r.ptr(at));
+            match (address, size) {
+                (Some(address), Some(size)) if size > 0 && address >= first => {
+                    if let Some(end) = address.checked_add(size) {
+                        ucrs.push((address, end.min(last.max(address))));
+                    }
+                }
+                (Some(_), Some(_)) => {}
+                _ => ucrs_whole = false,
+            }
+        }
+        ucrs.sort_unstable();
+        walk_segment(
+            r,
+            layout,
+            head,
+            index,
+            first,
+            last,
+            &ucrs,
+            ucrs_whole,
+            budget,
+            &mut stride,
+            &mut out,
+        );
+        if stride.tick() {
+            checkpoint.check()?;
+        }
+    }
+    walk_virtual_blocks(r, layout, base, head, budget, &mut out);
+    Ok(out)
+}
+
+/// Walk one segment's blocks from `first` to `last`, stepping over the
+/// uncommitted ranges `ucrs` (ascending). A block that cannot be proven
+/// ends the walk up to the next point where a block is known to start (the
+/// end of the next uncommitted range), and that span is a gap with the
+/// reason.
+#[allow(clippy::too_many_arguments)]
+fn walk_segment(
+    r: &Reader<'_>,
+    layout: &NtLayout,
+    head: &HeapHead,
+    segment: u32,
+    first: u64,
+    last: u64,
+    ucrs: &[(u64, u64)],
+    ucrs_whole: bool,
+    budget: &mut usize,
+    stride: &mut crate::cancel::Stride<'_, '_>,
+    out: &mut Backend,
+) {
+    let granularity = layout.granularity;
+    let mut at = first;
+    let mut previous: Option<u16> = None;
+    let mut next_ucr = ucrs.partition_point(|&(start, _)| start < first);
+    while at < last {
+        if stride.tick() {
+            return;
+        }
+        // An uncommitted range starting here: the heap names it.
+        if let Some(&(start, end)) = ucrs.get(next_ucr)
+            && start <= at
+        {
+            if start == at {
+                out.gaps.push(HeapGap {
+                    start,
+                    end,
+                    kind: GapKind::Uncommitted,
+                });
+                at = end.max(at + 1);
+                previous = None;
+            }
+            next_ucr += 1;
+            continue;
+        }
+        // Where the next block is known to start whatever happens here.
+        let resync = ucrs
+            .get(next_ucr)
+            .map_or(last, |&(start, _)| start.min(last));
+        let stop = |reason: HeapRefusalReason, at: u64, out: &mut Backend| {
+            out.refusals.push(HeapRefusal {
+                at: Some(at),
+                reason,
+            });
+            out.gaps.push(HeapGap {
+                start: at,
+                end: resync,
+                kind: if reason == HeapRefusalReason::NotCaptured {
+                    GapKind::NotCaptured
+                } else {
+                    GapKind::Unwalkable(reason)
+                },
+            });
+        };
+        if *budget == 0 {
+            stop(HeapRefusalReason::LimitReached, at, out);
+            return;
+        }
+        let Some(raw) = at
+            .checked_add(layout.entry_code)
+            .and_then(|code| r.read::<8>(code))
+        else {
+            stop(HeapRefusalReason::NotCaptured, at, out);
+            at = resync;
+            previous = None;
+            continue;
+        };
+        let Some(entry) = decode(raw, head.key) else {
+            stop(HeapRefusalReason::HeaderChecksum, at, out);
+            at = resync;
+            previous = None;
+            continue;
+        };
+        if entry.size == 0 {
+            stop(HeapRefusalReason::BlockSizeZero, at, out);
+            at = resync;
+            previous = None;
+            continue;
+        }
+        let size = u64::from(entry.size) * granularity;
+        let end = at.saturating_add(size);
+        if end > resync || (!ucrs_whole && end > last) {
+            stop(HeapRefusalReason::BlockPastSegmentEnd, at, out);
+            at = resync;
+            previous = None;
+            continue;
+        }
+        if let Some(previous) = previous
+            && entry.previous_size != previous
+        {
+            stop(HeapRefusalReason::PreviousSizeMismatch, at, out);
+            at = resync;
+            continue;
+        }
+        let header = layout.granularity;
+        let (state, user_size) = if entry.flags & FLAG_BUSY != 0 {
+            let unused = u64::from(entry.unused);
+            if entry.flags & FLAG_INTERNAL != 0 {
+                // The heap manager's own allocation (LFH metadata, the
+                // lookup lists): HeapWalk does not list it.
+                (BlockState::Internal(InternalKind::Allocator), size - header)
+            } else if unused < header - layout.entry_code {
+                // No allocation can leave fewer unused bytes than the part
+                // of the header it cannot use: the heap's own marker
+                // (measured: the last block before an uncommitted range).
+                (BlockState::Internal(InternalKind::Marker), size - header)
+            } else if unused > size {
+                stop(HeapRefusalReason::UnusedBytesInvalid, at, out);
+                at = resync;
+                previous = None;
+                continue;
+            } else {
+                (BlockState::Busy, size - unused)
+            }
+        } else {
+            // What HeapWalk reports for a free block: the bytes past the
+            // free-list links (`_HEAP_FREE_ENTRY`, two units).
+            (BlockState::Free, size.saturating_sub(2 * header))
+        };
+        let user_address = if state != BlockState::Free {
+            at + header
+        } else {
+            at + 2 * header
+        };
+        out.blocks.push(HeapBlock {
+            address: at,
+            user_address,
+            user_size,
+            block_size: size,
+            state,
+            origin: BlockOrigin::Backend { segment },
+            proof: BlockProof::HeaderChecksum,
+        });
+        *budget -= 1;
+        previous = Some(entry.size);
+        at = end;
+    }
+}
+
+/// The heap's `VirtualAllocdBlocks`: each a `_HEAP_VIRTUAL_ALLOC_ENTRY`
+/// whose `BusyBlock` header decodes and whose sizes agree.
+fn walk_virtual_blocks(
+    r: &Reader<'_>,
+    layout: &NtLayout,
+    base: u64,
+    head: &HeapHead,
+    budget: &mut usize,
+    out: &mut Backend,
+) {
+    let (nodes, refusal) = walk_list(r, base + layout.virtual_allocd_blocks, MAX_HEAP_LIST_NODES);
+    out.refusals.extend(refusal);
+    for entry_at in nodes {
+        if *budget == 0 {
+            out.refusals.push(HeapRefusal {
+                at: Some(entry_at),
+                reason: HeapRefusalReason::LimitReached,
+            });
+            return;
+        }
+        let commit = entry_at
+            .checked_add(layout.vae_commit_size)
+            .and_then(|at| r.ptr(at));
+        let raw = entry_at
+            .checked_add(layout.vae_busy_block + layout.entry_code)
+            .and_then(|at| r.read::<8>(at));
+        let (Some(commit), Some(raw)) = (commit, raw) else {
+            out.refusals.push(HeapRefusal {
+                at: Some(entry_at),
+                reason: HeapRefusalReason::NotCaptured,
+            });
+            continue;
+        };
+        let decoded = decode(raw, head.key);
+        // The busy block's `Size` holds the committed bytes the program
+        // does not use, the entry's own header included, not a size in units.
+        let user = decoded.and_then(|entry| {
+            commit.checked_sub(u64::from(entry.size)).filter(|_| {
+                entry.flags & FLAG_BUSY != 0 && u64::from(entry.size) >= layout.vae_size
+            })
+        });
+        let Some(user_size) = user else {
+            out.refusals.push(HeapRefusal {
+                at: Some(entry_at),
+                reason: HeapRefusalReason::VirtualBlockInvalid,
+            });
+            continue;
+        };
+        out.blocks.push(HeapBlock {
+            address: entry_at,
+            user_address: entry_at + layout.vae_size,
+            user_size,
+            block_size: commit,
+            state: BlockState::Busy,
+            origin: BlockOrigin::VirtualAlloc,
+            proof: BlockProof::VirtualAllocList,
+        });
+        *budget -= 1;
+    }
+}
+
+/// The `MAX_HEAP_BLOCKS` budget a walk starts with.
+pub(crate) fn initial_budget() -> usize {
+    MAX_HEAP_BLOCKS
+}

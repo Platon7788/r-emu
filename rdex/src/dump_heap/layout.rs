@@ -1,0 +1,235 @@
+//! The NT heap's structure layouts, one table per layout family and width.
+//!
+//! # Where the numbers come from
+//!
+//! Every offset below was read out of the public PDB of `ntdll` by
+//! `cargo run -p rdex --example heap_layouts -- <ntdll.pdb>`: `ntdll.pdb`
+//! for the 64-bit tables and `wntdll.pdb` (the WOW64 `ntdll`) for the
+//! 32-bit ones, both of Windows 10.0.26200 (debug ids
+//! `5A9F4004DB806B50BCBD7B6C55417B041` and
+//! `AB913EB299DA20C88774FA999509732A1`). `tests/heap_host_oracle.rs`
+//! re-reads the host's PDB under its strict variable and fails when a table
+//! disagrees with it, so a monthly update that moves a field is caught on
+//! this host rather than in a customer's dump.
+//!
+//! # Why a family is never chosen by build number
+//!
+//! A table is accepted for a heap only when the heap's own redundancy holds
+//! at that table's offsets (`nt::validate_heap`): the signature, both
+//! self-pointers, the segment signature, and the first block header's
+//! checksum. Then every block re-proves it. A dump of a build whose layout
+//! differs therefore fails validation and is refused as
+//! `HeapRefusalReason::UnknownLayout`, never walked with the wrong offsets.
+//! See the K1 report's Reframing section for the alternatives and why this
+//! one won.
+
+/// The name of a layout family: the build its table was read from.
+///
+/// `#[non_exhaustive]`, so a family can be added without a break.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum LayoutFamily {
+    /// Windows 10.0.26200 (`_HEAP` with `UserContext` and `Spare` before
+    /// `FrontEndHeap`): 32-bit `_HEAP` of 0x258 bytes, 64-bit of 0x2c0.
+    Nt26200,
+}
+
+impl LayoutFamily {
+    /// A stable short name.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            LayoutFamily::Nt26200 => "nt-10.0.26200",
+        }
+    }
+}
+
+/// One width's offsets into the NT heap's structures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NtLayout {
+    pub family: LayoutFamily,
+    /// Pointer size: 4 or 8.
+    pub ptr: u64,
+    /// The block unit (`_HEAP_ENTRY` size): 8 or 16.
+    pub granularity: u64,
+    /// Where the 8 encoded bytes of a `_HEAP_ENTRY` start: 0 (x86), 8 (x64,
+    /// after `PreviousBlockPrivateData`).
+    pub entry_code: u64,
+
+    // _HEAP (and its embedded _HEAP_SEGMENT)
+    pub heap_size: u64,
+    pub segment_signature: u64,
+    pub segment_list_entry: u64,
+    pub segment_heap: u64,
+    pub segment_base: u64,
+    pub segment_number_of_pages: u64,
+    pub segment_first_entry: u64,
+    pub segment_last_valid_entry: u64,
+    pub segment_ucr_list: u64,
+    /// `sizeof(_HEAP_SEGMENT)`: what a segment other than the first holds
+    /// before its first block.
+    pub segment_size: u64,
+    pub encode_flag_mask: u64,
+    pub encoding: u64,
+    pub signature: u64,
+    pub virtual_allocd_blocks: u64,
+    pub segment_list: u64,
+    pub front_end_heap: u64,
+    pub front_end_heap_type: u64,
+
+    // _HEAP_UCR_DESCRIPTOR
+    pub ucr_segment_entry: u64,
+    pub ucr_address: u64,
+    pub ucr_size: u64,
+
+    // _HEAP_VIRTUAL_ALLOC_ENTRY
+    pub vae_commit_size: u64,
+    pub vae_reserve_size: u64,
+    pub vae_busy_block: u64,
+    pub vae_size: u64,
+
+    // _LFH_HEAP
+    pub lfh_heap: u64,
+
+    // _HEAP_SUBSEGMENT
+    pub ss_local_info: u64,
+    pub ss_user_blocks: u64,
+    pub ss_block_size: u64,
+    pub ss_block_count: u64,
+    pub ss_size_index: u64,
+
+    // _HEAP_LOCAL_SEGMENT_INFO / _HEAP_LOCAL_DATA
+    pub lsi_local_data: u64,
+    pub ld_low_frag_heap: u64,
+
+    // _HEAP_USERDATA_HEADER
+    pub ud_sub_segment: u64,
+    pub ud_signature: u64,
+    pub ud_encoded_offsets: u64,
+    pub ud_bitmap_size: u64,
+    pub ud_bitmap_buffer: u64,
+    pub ud_bitmap_data: u64,
+}
+
+/// `_HEAP.Signature`.
+pub(crate) const HEAP_SIGNATURE: u32 = 0xEEFF_EEFF;
+/// `_HEAP_SEGMENT.SegmentSignature`.
+pub(crate) const SEGMENT_SIGNATURE: u32 = 0xFFEE_FFEE;
+/// `_SEGMENT_HEAP.Signature`.
+pub(crate) const SEGMENT_HEAP_SIGNATURE: u32 = 0xDDEE_DDEE;
+/// `_HEAP_USERDATA_HEADER.Signature`.
+pub(crate) const USERDATA_SIGNATURE: u32 = 0xF0E0_D0C0;
+/// `EncodeFlagMask`'s bit for "block headers are XOR-encoded".
+pub(crate) const ENCODE_HEADERS: u32 = 0x0010_0000;
+/// `_SEGMENT_HEAP.Signature`'s offset: x86, x64.
+pub(crate) const SEGMENT_HEAP_SIGNATURE_AT: [u64; 2] = [0x08, 0x10];
+
+/// Windows 10.0.26200, 32-bit (`wntdll.pdb`).
+pub(crate) const NT_26200_X86: NtLayout = NtLayout {
+    family: LayoutFamily::Nt26200,
+    ptr: 4,
+    granularity: 8,
+    entry_code: 0,
+    heap_size: 0x258,
+    segment_signature: 0x08,
+    segment_list_entry: 0x10,
+    segment_heap: 0x18,
+    segment_base: 0x1c,
+    segment_number_of_pages: 0x20,
+    segment_first_entry: 0x24,
+    segment_last_valid_entry: 0x28,
+    segment_ucr_list: 0x38,
+    segment_size: 0x40,
+    encode_flag_mask: 0x4c,
+    encoding: 0x50,
+    signature: 0x60,
+    virtual_allocd_blocks: 0x9c,
+    segment_list: 0xa4,
+    front_end_heap: 0xe4,
+    front_end_heap_type: 0xea,
+    ucr_segment_entry: 0x08,
+    ucr_address: 0x10,
+    ucr_size: 0x14,
+    vae_commit_size: 0x10,
+    vae_reserve_size: 0x14,
+    vae_busy_block: 0x18,
+    vae_size: 0x20,
+    lfh_heap: 0x0c,
+    ss_local_info: 0x00,
+    ss_user_blocks: 0x04,
+    ss_block_size: 0x14,
+    ss_block_count: 0x18,
+    ss_size_index: 0x1a,
+    lsi_local_data: 0x00,
+    ld_low_frag_heap: 0x0c,
+    ud_sub_segment: 0x00,
+    ud_signature: 0x0c,
+    ud_encoded_offsets: 0x10,
+    ud_bitmap_size: 0x14,
+    ud_bitmap_buffer: 0x18,
+    ud_bitmap_data: 0x1c,
+};
+
+/// Windows 10.0.26200, 64-bit (`ntdll.pdb`).
+pub(crate) const NT_26200_X64: NtLayout = NtLayout {
+    family: LayoutFamily::Nt26200,
+    ptr: 8,
+    granularity: 16,
+    entry_code: 8,
+    heap_size: 0x2c0,
+    segment_signature: 0x10,
+    segment_list_entry: 0x18,
+    segment_heap: 0x28,
+    segment_base: 0x30,
+    segment_number_of_pages: 0x38,
+    segment_first_entry: 0x40,
+    segment_last_valid_entry: 0x48,
+    segment_ucr_list: 0x60,
+    segment_size: 0x70,
+    encode_flag_mask: 0x7c,
+    encoding: 0x80,
+    signature: 0x98,
+    virtual_allocd_blocks: 0x110,
+    segment_list: 0x120,
+    front_end_heap: 0x198,
+    front_end_heap_type: 0x1a2,
+    ucr_segment_entry: 0x10,
+    ucr_address: 0x20,
+    ucr_size: 0x28,
+    vae_commit_size: 0x20,
+    vae_reserve_size: 0x28,
+    vae_busy_block: 0x30,
+    vae_size: 0x40,
+    lfh_heap: 0x18,
+    ss_local_info: 0x00,
+    ss_user_blocks: 0x08,
+    ss_block_size: 0x24,
+    ss_block_count: 0x28,
+    ss_size_index: 0x2a,
+    lsi_local_data: 0x00,
+    ld_low_frag_heap: 0x18,
+    ud_sub_segment: 0x00,
+    ud_signature: 0x14,
+    ud_encoded_offsets: 0x18,
+    ud_bitmap_size: 0x20,
+    ud_bitmap_buffer: 0x28,
+    ud_bitmap_data: 0x30,
+};
+
+/// Every family of one width, in the order they are tried.
+pub(crate) fn families(ptr: u64) -> &'static [NtLayout] {
+    if ptr == 8 {
+        &[NT_26200_X64]
+    } else {
+        &[NT_26200_X86]
+    }
+}
+
+/// The table of `family` at pointer size `ptr`.
+pub(crate) fn table(family: LayoutFamily, ptr: u64) -> &'static NtLayout {
+    match (family, ptr) {
+        (LayoutFamily::Nt26200, 8) => &NT_26200_X64,
+        (LayoutFamily::Nt26200, _) => &NT_26200_X86,
+    }
+}

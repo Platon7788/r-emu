@@ -1,0 +1,172 @@
+//! The heap walker's view of captured memory: whole reads or nothing.
+//!
+//! A read answers `None` when any byte of the range is not captured; the
+//! walker turns that into a `NotCaptured` gap or refusal, never into zeros.
+//! The trait exists so the walker can run over a dump
+//! ([`MinidumpMemory`](crate::minidump_memory::MinidumpMemory)) and over the
+//! synthetic plain-data layouts of the unit tests and proptests alike.
+
+use remu64::memory::MemoryTrait;
+
+/// Captured bytes, by address.
+pub(crate) trait HeapBytes {
+    /// Fill `out` from `address`, or `false` when any byte is not captured.
+    fn read_into(&self, address: u64, out: &mut [u8]) -> bool;
+    /// The start and length of every captured region, ascending.
+    fn region_spans(&self) -> Vec<(u64, u64)>;
+    /// The bytes of the captured region holding `address`, from `address`
+    /// to the region's end, when one does: the scan reads through this so it
+    /// costs no copy.
+    fn bytes_from(&self, address: u64) -> Option<&[u8]>;
+}
+
+impl HeapBytes for crate::minidump_memory::MinidumpMemory<'_> {
+    fn read_into(&self, address: u64, out: &mut [u8]) -> bool {
+        if address.checked_add(out.len() as u64).is_none() {
+            return false;
+        }
+        self.read(address, out).is_ok()
+    }
+
+    fn region_spans(&self) -> Vec<(u64, u64)> {
+        self.regions()
+            .map(|region| (region.address, region.data.len() as u64))
+            .collect()
+    }
+
+    fn bytes_from(&self, address: u64) -> Option<&[u8]> {
+        let region = self.find_region(address)?;
+        let offset = usize::try_from(address.checked_sub(region.address)?).ok()?;
+        region.data.get(offset..)
+    }
+}
+
+/// A width-aware reader over [`HeapBytes`].
+#[derive(Clone, Copy)]
+pub(crate) struct Reader<'m> {
+    pub bytes: &'m dyn HeapBytes,
+    /// 4 or 8.
+    pub ptr: u64,
+}
+
+impl<'m> Reader<'m> {
+    pub fn new(bytes: &'m dyn HeapBytes, ptr: u64) -> Self {
+        Reader { bytes, ptr }
+    }
+
+    pub fn read<const N: usize>(&self, address: u64) -> Option<[u8; N]> {
+        let mut out = [0u8; N];
+        self.bytes.read_into(address, &mut out).then_some(out)
+    }
+
+    pub fn u8(&self, address: u64) -> Option<u8> {
+        self.read::<1>(address).map(|b| b[0])
+    }
+
+    pub fn u16(&self, address: u64) -> Option<u16> {
+        self.read::<2>(address).map(u16::from_le_bytes)
+    }
+
+    pub fn u32(&self, address: u64) -> Option<u32> {
+        self.read::<4>(address).map(u32::from_le_bytes)
+    }
+
+    pub fn u64(&self, address: u64) -> Option<u64> {
+        self.read::<8>(address).map(u64::from_le_bytes)
+    }
+
+    /// A pointer of this reader's width.
+    pub fn ptr(&self, address: u64) -> Option<u64> {
+        if self.ptr == 8 {
+            self.u64(address)
+        } else {
+            self.u32(address).map(u64::from)
+        }
+    }
+
+    /// Whether every byte of `[address, address + len)` is captured, region
+    /// by region, so no buffer is sized by `len`.
+    pub fn captured(&self, address: u64, len: u64) -> bool {
+        let Some(end) = address.checked_add(len) else {
+            return false;
+        };
+        let mut at = address;
+        while at < end {
+            match self.bytes.bytes_from(at) {
+                Some(rest) if !rest.is_empty() => at = at.saturating_add(rest.len() as u64),
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    /// The captured bytes `[address, address + len)` as one slice, when one
+    /// region holds all of them.
+    pub fn slice(&self, address: u64, len: u64) -> Option<&'m [u8]> {
+        let len = usize::try_from(len).ok()?;
+        self.bytes.bytes_from(address)?.get(..len)
+    }
+}
+
+/// Plain-data captured memory for the unit tests and proptests: regions as
+/// owned byte vectors, keyed by start.
+#[cfg(test)]
+#[derive(Default, Clone, Debug)]
+pub(crate) struct Synthetic {
+    pub regions: std::collections::BTreeMap<u64, Vec<u8>>,
+}
+
+#[cfg(test)]
+impl Synthetic {
+    /// Map `bytes` at `address` (regions must not overlap).
+    pub fn map(&mut self, address: u64, bytes: Vec<u8>) {
+        self.regions.insert(address, bytes);
+    }
+
+    /// Write `bytes` at `address`, inside a mapped region.
+    pub fn write(&mut self, address: u64, bytes: &[u8]) {
+        let (&start, region) = self
+            .regions
+            .range_mut(..=address)
+            .next_back()
+            .expect("write inside a mapped region");
+        let offset = (address - start) as usize;
+        region[offset..offset + bytes.len()].copy_from_slice(bytes);
+    }
+
+    fn region_of(&self, address: u64) -> Option<(u64, &Vec<u8>)> {
+        let (&start, region) = self.regions.range(..=address).next_back()?;
+        (address < start + region.len() as u64).then_some((start, region))
+    }
+}
+
+#[cfg(test)]
+impl HeapBytes for Synthetic {
+    fn read_into(&self, address: u64, out: &mut [u8]) -> bool {
+        let mut at = address;
+        let mut done = 0usize;
+        while done < out.len() {
+            let Some((start, region)) = self.region_of(at) else {
+                return false;
+            };
+            let offset = (at - start) as usize;
+            let take = (region.len() - offset).min(out.len() - done);
+            out[done..done + take].copy_from_slice(&region[offset..offset + take]);
+            done += take;
+            at += take as u64;
+        }
+        true
+    }
+
+    fn region_spans(&self) -> Vec<(u64, u64)> {
+        self.regions
+            .iter()
+            .map(|(&start, bytes)| (start, bytes.len() as u64))
+            .collect()
+    }
+
+    fn bytes_from(&self, address: u64) -> Option<&[u8]> {
+        let (start, region) = self.region_of(address)?;
+        region.get((address - start) as usize..)
+    }
+}
