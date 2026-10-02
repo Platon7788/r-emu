@@ -41,6 +41,76 @@ impl HeapBytes for crate::minidump_memory::MinidumpMemory<'_> {
     }
 }
 
+/// Captured bytes as borrowed regions `(start, bytes)`, for the fuzz
+/// target's door (`walk_regions`). Sorted by start on construction;
+/// a region overlapping the one before it is left out, as
+/// `MinidumpMemory` leaves out a range it cannot place.
+pub(crate) struct Regions<'a> {
+    regions: Vec<(u64, &'a [u8])>,
+}
+
+impl<'a> Regions<'a> {
+    pub(crate) fn new(regions: &[(u64, &'a [u8])]) -> Self {
+        let mut sorted: Vec<(u64, &'a [u8])> = regions
+            .iter()
+            .copied()
+            .filter(|(start, bytes)| {
+                !bytes.is_empty() && start.checked_add(bytes.len() as u64).is_some()
+            })
+            .collect();
+        sorted.sort_by_key(|&(start, _)| start);
+        let mut kept: Vec<(u64, &'a [u8])> = Vec::new();
+        for (start, bytes) in sorted {
+            if let Some(&(previous, previous_bytes)) = kept.last()
+                && start < previous + previous_bytes.len() as u64
+            {
+                continue;
+            }
+            kept.push((start, bytes));
+        }
+        Regions { regions: kept }
+    }
+
+    fn region_of(&self, address: u64) -> Option<(u64, &'a [u8])> {
+        let index = self.regions.partition_point(|&(start, _)| start <= address);
+        let &(start, bytes) = self.regions.get(index.checked_sub(1)?)?;
+        (address - start < bytes.len() as u64).then_some((start, bytes))
+    }
+}
+
+impl HeapBytes for Regions<'_> {
+    fn read_into(&self, address: u64, out: &mut [u8]) -> bool {
+        let mut at = address;
+        let mut done = 0usize;
+        while done < out.len() {
+            let Some((start, bytes)) = self.region_of(at) else {
+                return false;
+            };
+            let offset = (at - start) as usize;
+            let take = (bytes.len() - offset).min(out.len() - done);
+            out[done..done + take].copy_from_slice(&bytes[offset..offset + take]);
+            done += take;
+            let Some(next) = at.checked_add(take as u64) else {
+                return done == out.len();
+            };
+            at = next;
+        }
+        true
+    }
+
+    fn region_spans(&self) -> Vec<(u64, u64)> {
+        self.regions
+            .iter()
+            .map(|&(start, bytes)| (start, bytes.len() as u64))
+            .collect()
+    }
+
+    fn bytes_from(&self, address: u64) -> Option<&[u8]> {
+        let (start, bytes) = self.region_of(address)?;
+        bytes.get((address - start) as usize..)
+    }
+}
+
 /// A width-aware reader over [`HeapBytes`].
 #[derive(Clone, Copy)]
 pub(crate) struct Reader<'m> {
@@ -73,6 +143,28 @@ impl<'m> Reader<'m> {
 
     pub fn u64(&self, address: u64) -> Option<u64> {
         self.read::<8>(address).map(u64::from_le_bytes)
+    }
+
+    /// `base + offset`, `None` past the end of the address space: every
+    /// address the walker forms from a value the dump holds goes through
+    /// this, so a hostile pointer is an unreadable field, never an overflow.
+    pub fn at(base: u64, offset: u64) -> Option<u64> {
+        base.checked_add(offset)
+    }
+
+    /// The `u16` at `base + offset`.
+    pub fn u16_at(&self, base: u64, offset: u64) -> Option<u16> {
+        self.u16(Self::at(base, offset)?)
+    }
+
+    /// The `u32` at `base + offset`.
+    pub fn u32_at(&self, base: u64, offset: u64) -> Option<u32> {
+        self.u32(Self::at(base, offset)?)
+    }
+
+    /// The pointer at `base + offset`.
+    pub fn ptr_at(&self, base: u64, offset: u64) -> Option<u64> {
+        self.ptr(Self::at(base, offset)?)
     }
 
     /// A pointer of this reader's width.

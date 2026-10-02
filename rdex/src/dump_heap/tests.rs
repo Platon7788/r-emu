@@ -1,0 +1,686 @@
+//! The heap walker over synthetic heaps built as plain data (task K1).
+//!
+//! A [`Model`] is a heap described as data: its width, its key, its blocks
+//! (size, state, unused bytes) and where an uncommitted range sits. It is
+//! laid out into [`Synthetic`] memory exactly as the NT heap lays one out
+//! (the offsets are the layout table's), with a TEB, a PEB and an `ntdll`
+//! whose data holds the heap list. The walk must give back the model; a
+//! structured fault (a checksum, a size, a back-link, a cycle) must be a
+//! refusal that names it, with every block before it still reported and
+//! nothing after it guessed.
+
+use proptest::prelude::*;
+
+use super::layout::{NT_26200_X64, NT_26200_X86, NtLayout, USERDATA_SIGNATURE};
+use super::mem::Synthetic;
+use super::nt::{Entry, encode};
+use super::{
+    BlockState, Discovery, DumpHeaps, GapKind, HeapRefusalReason, HeapWidth, InternalKind,
+    walk_bytes,
+};
+
+/// What a block of the model is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// Busy, with this many unused bytes past the user's.
+    Busy(u8),
+    Free,
+    /// The heap's own block (flag 0x08).
+    Allocator,
+}
+
+#[derive(Debug, Clone)]
+struct ModelBlock {
+    units: u16,
+    kind: Kind,
+}
+
+/// A structured fault, applied to block `at` (modulo the block count).
+#[derive(Debug, Clone, Copy)]
+enum Fault {
+    /// Its checksum byte is off by one.
+    Checksum(usize),
+    /// Its `PreviousSize` is off by one.
+    PreviousSize(usize),
+    /// Its size runs past the segment.
+    Oversize(usize),
+    /// Its header is captured as zeros.
+    Zeroed(usize),
+}
+
+#[derive(Debug, Clone)]
+struct Model {
+    width: HeapWidth,
+    key: [u8; 8],
+    blocks: Vec<ModelBlock>,
+    /// An uncommitted range of this many pages after block `.0`.
+    ucr: Option<(usize, u64)>,
+    fault: Option<Fault>,
+    /// Make the segment list a cycle that never returns to its head.
+    cyclic_segments: bool,
+}
+
+const HEAP32: u64 = 0x0100_0000;
+const HEAP64: u64 = 0x0000_0200_0000_0000;
+const NTDLL32: u64 = 0x7700_0000;
+const NTDLL64: u64 = 0x0000_7ffe_0000_0000;
+const TEB32: u64 = 0x0030_0000;
+const TEB64: u64 = 0x0000_00e0_0000_0000;
+const UCR_PAGE32: u64 = 0x0200_0000;
+const UCR_PAGE64: u64 = 0x0000_0300_0000_0000;
+
+fn layout_of(width: HeapWidth) -> &'static NtLayout {
+    match width {
+        HeapWidth::Bits32 => &NT_26200_X86,
+        HeapWidth::Bits64 => &NT_26200_X64,
+    }
+}
+
+fn put_ptr(memory: &mut Synthetic, layout: &NtLayout, at: u64, value: u64) {
+    if layout.ptr == 8 {
+        memory.write(at, &value.to_le_bytes());
+    } else {
+        memory.write(at, &(value as u32).to_le_bytes());
+    }
+}
+
+/// What laying a model out produced: the memory, the TEB, the modules,
+/// and the expected blocks `(address, user_address, user_size, state)`.
+struct Laid {
+    memory: Synthetic,
+    teb: u64,
+    modules: Vec<(String, u64, u64)>,
+    expected: Vec<(u64, u64, u64, BlockState)>,
+    base: u64,
+    /// Whether an uncommitted range was laid out.
+    has_ucr: bool,
+}
+
+/// Where a model's structures go: the heap, `ntdll`, the TEB, the PEB and
+/// the page holding the uncommitted-range descriptor.
+#[derive(Debug, Clone, Copy)]
+struct Addresses {
+    heap: u64,
+    ntdll: u64,
+    teb: u64,
+    peb: u64,
+    ucr_page: u64,
+}
+
+fn addresses(width: HeapWidth) -> Addresses {
+    match width {
+        HeapWidth::Bits32 => Addresses {
+            heap: HEAP32,
+            ntdll: NTDLL32,
+            teb: TEB32,
+            peb: TEB32 + 0x10000,
+            ucr_page: UCR_PAGE32,
+        },
+        HeapWidth::Bits64 => Addresses {
+            heap: HEAP64,
+            ntdll: NTDLL64,
+            teb: TEB64,
+            peb: TEB64 + 0x10000,
+            ucr_page: UCR_PAGE64,
+        },
+    }
+}
+
+fn lay_out(model: &Model) -> Laid {
+    lay_out_at(model, addresses(model.width))
+}
+
+fn lay_out_at(model: &Model, place: Addresses) -> Laid {
+    let layout = layout_of(model.width);
+    let g = layout.granularity;
+    let (base, ntdll, teb, ucr_page) = (place.heap, place.ntdll, place.teb, place.ucr_page);
+    let mut memory = Synthetic::default();
+    let first = base + layout.heap_size.div_ceil(g) * g;
+    // Where every block starts, and the uncommitted range.
+    let mut starts = Vec::new();
+    let mut at = first;
+    let mut ucr: Option<(u64, u64)> = None;
+    for (i, block) in model.blocks.iter().enumerate() {
+        starts.push(at);
+        at += u64::from(block.units) * g;
+        if let Some((after, pages)) = model.ucr
+            && after % model.blocks.len() == i
+            && i + 1 < model.blocks.len()
+        {
+            let start = at;
+            let end = start + pages * 0x1000;
+            ucr = Some((start, end));
+            at = end;
+        }
+    }
+    let last = at;
+    // The heap's memory, minus the uncommitted range.
+    match ucr {
+        Some((start, end)) => {
+            memory.map(base, vec![0; (start - base) as usize]);
+            memory.map(end, vec![0; (last - end) as usize]);
+        }
+        None => memory.map(base, vec![0; (last - base) as usize]),
+    }
+    // The _HEAP.
+    memory.write(
+        base + layout.signature,
+        &super::layout::HEAP_SIGNATURE.to_le_bytes(),
+    );
+    memory.write(
+        base + layout.segment_signature,
+        &super::layout::SEGMENT_SIGNATURE.to_le_bytes(),
+    );
+    put_ptr(&mut memory, layout, base + layout.segment_heap, base);
+    put_ptr(&mut memory, layout, base + layout.segment_base, base);
+    put_ptr(
+        &mut memory,
+        layout,
+        base + layout.segment_first_entry,
+        first,
+    );
+    put_ptr(
+        &mut memory,
+        layout,
+        base + layout.segment_last_valid_entry,
+        last,
+    );
+    memory.write(
+        base + layout.encode_flag_mask,
+        &super::layout::ENCODE_HEADERS.to_le_bytes(),
+    );
+    memory.write(base + layout.encoding + layout.entry_code, &model.key);
+    // The segment list: the heap is its own first segment.
+    let head = base + layout.segment_list;
+    let node = base + layout.segment_list_entry;
+    if model.cyclic_segments {
+        // head -> node -> node -> ...: never back to the head.
+        put_ptr(&mut memory, layout, head, node);
+        put_ptr(&mut memory, layout, head + layout.ptr, node);
+        put_ptr(&mut memory, layout, node, node);
+        put_ptr(&mut memory, layout, node + layout.ptr, head);
+    } else {
+        put_ptr(&mut memory, layout, head, node);
+        put_ptr(&mut memory, layout, head + layout.ptr, node);
+        put_ptr(&mut memory, layout, node, head);
+        put_ptr(&mut memory, layout, node + layout.ptr, head);
+    }
+    // The segment's uncommitted ranges: an empty list, or one descriptor.
+    let ucr_head = base + layout.segment_ucr_list;
+    match ucr {
+        Some((start, end)) => {
+            memory.map(ucr_page, vec![0; 0x1000]);
+            let link = ucr_page + layout.ucr_segment_entry;
+            put_ptr(&mut memory, layout, ucr_head, link);
+            put_ptr(&mut memory, layout, ucr_head + layout.ptr, link);
+            put_ptr(&mut memory, layout, link, ucr_head);
+            put_ptr(&mut memory, layout, link + layout.ptr, ucr_head);
+            put_ptr(&mut memory, layout, ucr_page + layout.ucr_address, start);
+            put_ptr(&mut memory, layout, ucr_page + layout.ucr_size, end - start);
+        }
+        None => {
+            put_ptr(&mut memory, layout, ucr_head, ucr_head);
+            put_ptr(&mut memory, layout, ucr_head + layout.ptr, ucr_head);
+        }
+    }
+    // An empty virtual-block list.
+    let virtual_head = base + layout.virtual_allocd_blocks;
+    put_ptr(&mut memory, layout, virtual_head, virtual_head);
+    put_ptr(&mut memory, layout, virtual_head + layout.ptr, virtual_head);
+    // The blocks.
+    let mut expected = Vec::new();
+    let mut previous: Option<u16> = None;
+    for (i, (block, &start)) in model.blocks.iter().zip(&starts).enumerate() {
+        let (flags, unused) = match block.kind {
+            Kind::Busy(unused) => (1, unused),
+            Kind::Free => (0, 0),
+            Kind::Allocator => (9, 1),
+        };
+        let mut entry = Entry {
+            size: block.units,
+            flags,
+            small_tag: 0,
+            previous_size: previous.unwrap_or(0),
+            segment_offset: 0,
+            unused,
+        };
+        let after_ucr = ucr.is_some_and(|(_, end)| end == start);
+        if after_ucr {
+            entry.previous_size = 0x77;
+        }
+        let size = u64::from(block.units) * g;
+        let mut raw = encode(entry, Some(model.key));
+        let fault_here = |k: usize| k % model.blocks.len() == i;
+        match model.fault {
+            Some(Fault::Checksum(k)) if fault_here(k) => raw[3] ^= 1,
+            Some(Fault::PreviousSize(k)) if fault_here(k) && i > 0 && !after_ucr => {
+                entry.previous_size = entry.previous_size.wrapping_add(1);
+                raw = encode(entry, Some(model.key));
+            }
+            Some(Fault::Oversize(k)) if fault_here(k) => {
+                entry.size = entry.size.saturating_add(0x7000);
+                raw = encode(entry, Some(model.key));
+            }
+            Some(Fault::Zeroed(k)) if fault_here(k) => raw = [0; 8],
+            _ => {}
+        }
+        memory.write(start + layout.entry_code, &raw);
+        let (user_address, user_size, state) = match block.kind {
+            Kind::Busy(unused) => (start + g, size - u64::from(unused), BlockState::Busy),
+            Kind::Free => (start + 2 * g, size - 2 * g, BlockState::Free),
+            Kind::Allocator => (
+                start + g,
+                size - g,
+                BlockState::Internal(InternalKind::Allocator),
+            ),
+        };
+        expected.push((start, user_address, user_size, state));
+        previous = Some(block.units);
+    }
+    // TEB, PEB, ntdll with the heap list in its writable section.
+    let peb = place.peb;
+    memory.map(teb, vec![0; 0x1000]);
+    memory.map(peb, vec![0; 0x1000]);
+    let (self_at, peb_at, heap_at) = if layout.ptr == 8 {
+        (0x30, 0x60, 0x30)
+    } else {
+        (0x18, 0x30, 0x18)
+    };
+    put_ptr(&mut memory, layout, teb + self_at, teb);
+    put_ptr(&mut memory, layout, teb + peb_at, peb);
+    put_ptr(&mut memory, layout, peb + heap_at, base);
+    memory.map(ntdll, vec![0; 0x3000]);
+    memory.write(ntdll, b"MZ");
+    memory.write(ntdll + 0x3c, &0x80u32.to_le_bytes());
+    memory.write(ntdll + 0x80, b"PE\0\0");
+    let machine: u16 = if layout.ptr == 8 { 0x8664 } else { 0x014c };
+    memory.write(ntdll + 0x84, &machine.to_le_bytes());
+    memory.write(ntdll + 0x86, &1u16.to_le_bytes());
+    let optional: u16 = if layout.ptr == 8 { 0xf0 } else { 0xe0 };
+    memory.write(ntdll + 0x94, &optional.to_le_bytes());
+    let section = ntdll + 0x98 + u64::from(optional);
+    memory.write(section, b".data\0\0\0");
+    memory.write(section + 8, &0x1000u32.to_le_bytes());
+    memory.write(section + 12, &0x2000u32.to_le_bytes());
+    memory.write(section + 36, &0xC000_0040u32.to_le_bytes());
+    let list_head = ntdll + 0x2100;
+    let descriptor = ntdll + 0x2200;
+    put_ptr(&mut memory, layout, list_head, descriptor);
+    put_ptr(&mut memory, layout, list_head + layout.ptr, descriptor);
+    put_ptr(&mut memory, layout, descriptor, list_head);
+    put_ptr(&mut memory, layout, descriptor + layout.ptr, list_head);
+    put_ptr(&mut memory, layout, descriptor + 2 * layout.ptr, base);
+    Laid {
+        memory,
+        teb,
+        modules: vec![(
+            "C:\\Windows\\System32\\ntdll.dll".to_string(),
+            ntdll,
+            0x3000,
+        )],
+        expected,
+        base,
+        has_ucr: ucr.is_some(),
+    }
+}
+
+fn walk(laid: &Laid) -> DumpHeaps {
+    walk_bytes(&laid.memory, Some(laid.teb), &laid.modules)
+}
+
+fn reported(heaps: &DumpHeaps, base: u64) -> Vec<(u64, u64, u64, BlockState)> {
+    let heap = heaps
+        .heaps
+        .iter()
+        .find(|h| h.base == base)
+        .expect("the model's heap is found");
+    heap.blocks
+        .iter()
+        .map(|b| (b.address, b.user_address, b.user_size, b.state))
+        .collect()
+}
+
+fn model_block(g_units_max: u16) -> impl Strategy<Value = ModelBlock> {
+    (2u16..g_units_max, 0u8..3, 0u8..=255).prop_map(|(units, kind, unused)| {
+        let kind = match kind {
+            0 => Kind::Busy(8 + unused % 8),
+            1 => Kind::Free,
+            _ => Kind::Allocator,
+        };
+        ModelBlock { units, kind }
+    })
+}
+
+fn model(fault: bool) -> impl Strategy<Value = Model> {
+    (
+        prop_oneof![Just(HeapWidth::Bits32), Just(HeapWidth::Bits64)],
+        any::<[u8; 8]>(),
+        prop::collection::vec(model_block(64), 1..40),
+        prop::option::of((0usize..40, 1u64..4)),
+        0usize..40,
+        0u8..4,
+    )
+        .prop_map(move |(width, key, blocks, ucr, at, which)| Model {
+            width,
+            key,
+            blocks,
+            ucr,
+            fault: fault.then_some(match which {
+                0 => Fault::Checksum(at),
+                1 => Fault::PreviousSize(at),
+                2 => Fault::Oversize(at),
+                _ => Fault::Zeroed(at),
+            }),
+            cyclic_segments: false,
+        })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    /// A well-formed heap walks back to exactly its model.
+    #[test]
+    fn a_synthetic_heap_walks_back_to_its_model(model in model(false)) {
+        let laid = lay_out(&model);
+        let heaps = walk(&laid);
+        let heap = heaps.heaps.iter().find(|h| h.base == laid.base).expect("found");
+        prop_assert_eq!(heap.discovery, Discovery::HeapList);
+        prop_assert!(heap.refusals.is_empty(), "refusals: {:?}", heap.refusals);
+        prop_assert_eq!(reported(&heaps, laid.base), laid.expected.clone());
+        let uncommitted = heap.gaps.iter().filter(|g| g.kind == GapKind::Uncommitted).count();
+        prop_assert_eq!(uncommitted, usize::from(laid.has_ucr));
+    }
+
+    /// A structured fault is a refusal that names it; every block before it
+    /// is reported as modelled, and no block the model does not have is
+    /// reported busy or free.
+    #[test]
+    fn a_fault_is_refused_by_name_and_nothing_after_it_is_guessed(model in model(true)) {
+        let laid = lay_out(&model);
+        let heaps = walk(&laid);
+        let heap = heaps.heaps.iter().find(|h| h.base == laid.base).expect("found");
+        let got = reported(&heaps, laid.base);
+        for block in &got {
+            prop_assert!(laid.expected.contains(block), "a block the model does not have: {:?}", block);
+        }
+        // The blocks before the faulty one are all there.
+        let faulty = match model.fault.expect("a fault") {
+            Fault::Checksum(k) | Fault::PreviousSize(k) | Fault::Oversize(k) | Fault::Zeroed(k) => k % model.blocks.len(),
+        };
+        for expected in &laid.expected[..faulty] {
+            prop_assert!(got.contains(expected), "a block before the fault is missing: {:?}", expected);
+        }
+        // A fault that changed the bytes is named (a previous-size fault on
+        // the first block, or right after the uncommitted range, changes
+        // nothing the walk checks).
+        if got.len() < laid.expected.len() {
+            prop_assert!(!heap.refusals.is_empty());
+        }
+        for refusal in &heap.refusals {
+            prop_assert!(matches!(
+                refusal.reason,
+                HeapRefusalReason::HeaderChecksum
+                    | HeapRefusalReason::PreviousSizeMismatch
+                    | HeapRefusalReason::BlockPastSegmentEnd
+                    | HeapRefusalReason::ZeroFilled
+            ) || (faulty == 0 && refusal.reason == HeapRefusalReason::UnknownLayout), "an unexpected refusal: {:?}", refusal);
+        }
+    }
+}
+
+fn plain(width: HeapWidth) -> Model {
+    Model {
+        width,
+        key: [0x5a, 0xa5, 0x3c, 0xc3, 0x11, 0x22, 0x33, 0x44],
+        blocks: vec![
+            ModelBlock {
+                units: 4,
+                kind: Kind::Busy(8),
+            },
+            ModelBlock {
+                units: 6,
+                kind: Kind::Free,
+            },
+            ModelBlock {
+                units: 3,
+                kind: Kind::Busy(12),
+            },
+        ],
+        ucr: None,
+        fault: None,
+        cyclic_segments: false,
+    }
+}
+
+#[test]
+fn a_segment_list_that_never_returns_is_refused_and_bounded() {
+    for width in [HeapWidth::Bits32, HeapWidth::Bits64] {
+        let mut model = plain(width);
+        model.cyclic_segments = true;
+        let laid = lay_out(&model);
+        let heaps = walk(&laid);
+        let heap = heaps
+            .heaps
+            .iter()
+            .find(|h| h.base == laid.base)
+            .expect("found");
+        assert!(
+            heap.refusals
+                .iter()
+                .any(|r| r.reason == HeapRefusalReason::ListBroken),
+            "{:?}",
+            heap.refusals
+        );
+    }
+}
+
+#[test]
+fn a_heap_whose_signature_is_elsewhere_is_an_unknown_layout_not_a_walk() {
+    for width in [HeapWidth::Bits32, HeapWidth::Bits64] {
+        let mut laid = lay_out(&plain(width));
+        let layout = layout_of(width);
+        // Another build's layout: the signature moved by one pointer.
+        laid.memory.write(laid.base + layout.signature, &[0; 4]);
+        laid.memory.write(
+            laid.base + layout.signature + layout.ptr,
+            &super::layout::HEAP_SIGNATURE.to_le_bytes(),
+        );
+        let heaps = walk(&laid);
+        let heap = heaps.heaps.iter().find(|h| h.base == laid.base);
+        // The list no longer validates, so the heap comes from the PEB.
+        let heap = heap.expect("the process heap is still named by the PEB");
+        assert!(heap.blocks.is_empty());
+        assert_eq!(heap.layout, None);
+        assert!(
+            heap.refusals
+                .iter()
+                .any(|r| r.reason == HeapRefusalReason::UnknownLayout)
+        );
+    }
+}
+
+#[test]
+fn a_heap_captured_as_zeros_is_zero_filled_not_unknown() {
+    let mut laid = lay_out(&plain(HeapWidth::Bits32));
+    let size = NT_26200_X86.heap_size as usize;
+    laid.memory.write(laid.base, &vec![0; size]);
+    let heaps = walk(&laid);
+    let heap = heaps
+        .heaps
+        .iter()
+        .find(|h| h.base == laid.base)
+        .expect("named by the PEB");
+    assert!(
+        heap.refusals
+            .iter()
+            .any(|r| r.reason == HeapRefusalReason::ZeroFilled)
+    );
+    assert!(heap.blocks.is_empty());
+}
+
+#[test]
+fn block_at_finds_the_block_and_its_heap() {
+    let laid = lay_out(&plain(HeapWidth::Bits64));
+    let heaps = walk(&laid);
+    for &(address, user, _, state) in &laid.expected {
+        let (heap, block) = heaps.block_at(user).expect("a block");
+        assert_eq!(heap.base, laid.base);
+        assert_eq!((block.address, block.state), (address, state));
+    }
+    assert!(heaps.block_at(laid.base - 1).is_none());
+}
+
+#[test]
+fn the_world_of_a_teb_is_read_from_its_self_pointer() {
+    // A WOW64 pair: TEB64, and the TEB32 0x2000 above it.
+    let mut memory = Synthetic::default();
+    let teb64 = 0x0050_0000u64;
+    let teb32 = teb64 + 0x2000;
+    memory.map(teb64, vec![0; 0x3000]);
+    memory.write(teb64 + 0x30, &teb64.to_le_bytes());
+    memory.write(teb64 + 0x60, &0x0060_0000u64.to_le_bytes());
+    memory.write(teb32 + 0x18, &(teb32 as u32).to_le_bytes());
+    memory.write(teb32 + 0x30, &0x0061_0000u32.to_le_bytes());
+    for given in [teb64, teb32] {
+        let worlds = super::discover::worlds(&memory, given);
+        assert_eq!(worlds.len(), 2, "from {given:#x}");
+        assert_eq!(
+            (worlds[0].width, worlds[0].peb),
+            (HeapWidth::Bits32, 0x0061_0000)
+        );
+        assert_eq!(
+            (worlds[1].width, worlds[1].peb),
+            (HeapWidth::Bits64, 0x0060_0000)
+        );
+    }
+}
+
+/// The LFH key: the one most subsegments yield.
+mod lfh_key {
+    use super::super::lfh::{Sub, derive_key};
+    use super::*;
+
+    fn sub(layout: &'static NtLayout, user_blocks: u64, count: u16, units: u16, key: u32) -> Sub {
+        let lfh = 0x0123_0000u64;
+        let mut s = Sub {
+            heap: 0,
+            block: 0,
+            layout,
+            user_blocks,
+            container_end: u64::MAX,
+            subsegment: 0,
+            lfh,
+            block_units: units,
+            block_count: count,
+            encoded: 0,
+        };
+        let offsets =
+            (s.first_offset() as u32) | (((u64::from(units) * layout.granularity) as u32) << 16);
+        s.encoded = offsets ^ key ^ (user_blocks as u32) ^ (lfh as u32);
+        s
+    }
+
+    #[test]
+    fn the_key_most_subsegments_yield_is_found_and_a_dissenter_does_not_block_it() {
+        let key = 0xdead_beef;
+        let mut subs: Vec<Sub> = (0..6)
+            .map(|i| {
+                sub(
+                    &NT_26200_X86,
+                    0x0200_0000 + i * 0x1_0000,
+                    20 + i as u16,
+                    3 + i as u16,
+                    key,
+                )
+            })
+            .collect();
+        assert_eq!(derive_key(&subs), Some((key, 6)));
+        subs[2].encoded ^= 0x10; // one subsegment's first offset is not the rule's
+        assert_eq!(derive_key(&subs), Some((key, 5)));
+    }
+
+    #[test]
+    fn a_tie_is_not_a_key() {
+        let a = sub(&NT_26200_X64, 0x0200_0000, 30, 4, 0x1111_1111);
+        let b = sub(&NT_26200_X64, 0x0300_0000, 30, 4, 0x2222_2222);
+        assert_eq!(derive_key(&[a, b]), None);
+        assert_eq!(derive_key(&[]), None);
+    }
+
+    #[test]
+    fn the_user_data_signature_is_the_one_the_heap_writes() {
+        assert_eq!(USERDATA_SIGNATURE, 0xF0E0_D0C0);
+    }
+}
+
+/// The fuzz target's seeds for the heap branch of `minidump_streams`
+/// (selector 6): a synthetic heap of each width laid out in one region at
+/// the oracle's base, preceded by the TEB's and `ntdll`'s offsets. Written
+/// by `RDEX_WRITE_HEAP_SEEDS=1`; otherwise the test checks that the committed
+/// seeds are what it would write and that each walks to its model.
+#[test]
+fn the_heap_seeds_of_the_streams_fuzz_target_walk_to_their_models() {
+    const BASE: u64 = 0x1000_0000; // fuzz_oracles::secondary::HEAP_REGION_BASE
+    let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fuzz_seeds")
+        .join("minidump_streams");
+    for width in [HeapWidth::Bits32, HeapWidth::Bits64] {
+        let mut model = plain(width);
+        model.ucr = Some((1, 1));
+        let place = Addresses {
+            teb: BASE,
+            peb: BASE + 0x1000,
+            ntdll: BASE + 0x2000,
+            ucr_page: BASE + 0x5000,
+            heap: BASE + 0x8000,
+        };
+        let laid = lay_out_at(&model, place);
+        // One region: every synthetic region copied in at its offset.
+        let (last_start, last_bytes) = laid.memory.regions.iter().next_back().expect("regions");
+        let size = (last_start + last_bytes.len() as u64 - BASE) as usize;
+        let mut region = vec![0u8; size];
+        let mut uncommitted = Vec::new();
+        let mut previous_end = BASE;
+        for (&start, bytes) in &laid.memory.regions {
+            let offset = (start - BASE) as usize;
+            region[offset..offset + bytes.len()].copy_from_slice(bytes);
+            if start > previous_end && previous_end >= place.heap {
+                uncommitted.push((previous_end, start));
+            }
+            previous_end = start + bytes.len() as u64;
+        }
+        let mut seed = Vec::new();
+        seed.push(6u8);
+        seed.extend_from_slice(&((place.teb - BASE) as u16).to_le_bytes());
+        seed.extend_from_slice(&((place.ntdll - BASE) as u16).to_le_bytes());
+        seed.extend_from_slice(&region);
+        let name = match width {
+            HeapWidth::Bits32 => "heap-x86.bin",
+            HeapWidth::Bits64 => "heap-x64.bin",
+        };
+        let path = directory.join(name);
+        if std::env::var("RDEX_WRITE_HEAP_SEEDS").as_deref() == Ok("1") {
+            std::fs::write(&path, &seed).expect("writing the seed");
+        }
+        let committed = std::fs::read(&path).unwrap_or_else(|e| {
+            panic!(
+                "{}: {e}; write it with RDEX_WRITE_HEAP_SEEDS=1",
+                path.display()
+            )
+        });
+        assert_eq!(committed, seed, "{name} is not what the generator writes");
+        // The one region, as the oracle maps it, walks to the model: the
+        // uncommitted range is captured (as zeros) in one region, which the
+        // heap's own descriptor still names.
+        let regions = [(BASE, &region[..])];
+        let modules = [(
+            "C:\\Windows\\System32\\ntdll.dll".to_string(),
+            place.ntdll,
+            0x3000,
+        )];
+        let heaps = super::walk_regions(&regions, Some(place.teb), &modules);
+        assert_eq!(reported(&heaps, laid.base), laid.expected, "{name}");
+        let _ = uncommitted;
+    }
+}

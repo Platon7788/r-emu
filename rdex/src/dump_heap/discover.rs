@@ -58,7 +58,7 @@ pub(crate) fn worlds(bytes: &dyn HeapBytes, teb: u64) -> Vec<World> {
     };
     let mut out = Vec::new();
     if let Some(teb) = teb32
-        && let Some(peb) = r32.ptr(teb + TEB32_PEB).filter(|&p| p != 0)
+        && let Some(peb) = r32.ptr_at(teb, TEB32_PEB).filter(|&p| p != 0)
     {
         out.push(World {
             width: HeapWidth::Bits32,
@@ -67,7 +67,7 @@ pub(crate) fn worlds(bytes: &dyn HeapBytes, teb: u64) -> Vec<World> {
         });
     }
     if let Some(teb) = teb64
-        && let Some(peb) = r64.ptr(teb + TEB64_PEB).filter(|&p| p != 0)
+        && let Some(peb) = r64.ptr_at(teb, TEB64_PEB).filter(|&p| p != 0)
     {
         out.push(World {
             width: HeapWidth::Bits64,
@@ -156,7 +156,9 @@ fn heap_list(
                 }
             };
             let flink = word(offset);
-            let head = start + offset as u64;
+            let Some(head) = Reader::at(start, offset as u64) else {
+                continue;
+            };
             if flink == 0 || flink == head {
                 continue;
             }
@@ -165,7 +167,7 @@ fn heap_list(
             if flink.checked_add(2 * ptr).and_then(|at| r.ptr(at)) != Some(process_heap) {
                 continue;
             }
-            let (nodes, refusal) = nt::walk_list(&r, head, MAX_HEAPS);
+            let (nodes, refusal) = nt::walk_list(&r, head, MAX_HEAPS, &mut nt::Claims::default());
             if refusal.is_some() || nodes.is_empty() {
                 continue;
             }
@@ -203,42 +205,66 @@ fn heap_page_is_zero(r: &Reader<'_>, heap: u64) -> bool {
 }
 
 /// The writable sections of the PE image at `base`, read from its headers
-/// in memory: `(start, size)`.
+/// in memory: `(start, size)`, ascending and merged where they overlap, so
+/// a header that names one range many times costs one search of it.
 fn writable_sections(r: &Reader<'_>, base: u64) -> Vec<(u64, u64)> {
     const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
-    let mut out = Vec::new();
+    let mut out: Vec<(u64, u64)> = Vec::new();
     if r.u16(base) != Some(0x5a4d) {
         return out;
     }
-    let Some(lfanew) = r.u32(base + 0x3c).map(u64::from) else {
+    let Some(nt) = r
+        .u32_at(base, 0x3c)
+        .and_then(|lfanew| Reader::at(base, u64::from(lfanew)))
+    else {
         return out;
     };
-    let nt = base + lfanew;
     if r.u32(nt) != Some(0x0000_4550) {
         return out;
     }
-    let (Some(count), Some(optional)) = (r.u16(nt + 6), r.u16(nt + 20)) else {
+    let (Some(count), Some(optional)) = (r.u16_at(nt, 6), r.u16_at(nt, 20)) else {
         return out;
     };
-    let table = nt + 24 + u64::from(optional);
+    let Some(table) = Reader::at(nt, 24 + u64::from(optional)) else {
+        return out;
+    };
     for i in 0..u64::from(count.min(96)) {
-        let header = table + i * 40;
-        let (Some(virtual_size), Some(rva), Some(characteristics)) =
-            (r.u32(header + 8), r.u32(header + 12), r.u32(header + 36))
-        else {
+        let Some(header) = Reader::at(table, i * 40) else {
+            break;
+        };
+        let (Some(virtual_size), Some(rva), Some(characteristics)) = (
+            r.u32_at(header, 8),
+            r.u32_at(header, 12),
+            r.u32_at(header, 36),
+        ) else {
             continue;
         };
-        if characteristics & IMAGE_SCN_MEM_WRITE != 0 && virtual_size > 0 {
-            out.push((base + u64::from(rva), u64::from(virtual_size)));
+        if characteristics & IMAGE_SCN_MEM_WRITE != 0
+            && virtual_size > 0
+            && let Some(start) = Reader::at(base, u64::from(rva))
+        {
+            let size = u64::from(virtual_size).min(MAX_HEAP_LIST_SEARCH_BYTES);
+            out.push((start, start.saturating_add(size)));
         }
     }
-    out
+    out.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::new();
+    for (start, end) in out {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    merged
+        .into_iter()
+        .map(|(start, end)| (start, end - start))
+        .collect()
 }
 
 /// The machine of the PE image at `base`, from its file header.
 fn machine(r: &Reader<'_>, base: u64) -> Option<u16> {
-    let lfanew = u64::from(r.u32(base + 0x3c)?);
-    r.u16(base + lfanew + 4)
+    let lfanew = u64::from(r.u32_at(base, 0x3c)?);
+    r.u16_at(Reader::at(base, lfanew)?, 4)
 }
 
 /// Walk every heap of the dump (see the module doc of `dump_heap`).
@@ -262,17 +288,17 @@ pub(crate) fn walk_all(
         }
     }
     let mut budget = nt::initial_budget();
+    let mut claims = nt::Claims::default();
     let mut seen: BTreeSet<(HeapWidth, u64)> = BTreeSet::new();
     let mut found: Vec<(HeapWidth, u64, Discovery)> = Vec::new();
     for world in &worlds {
         let ptr = world.width.pointer_bytes();
         let r = Reader::new(bytes, ptr);
-        let process_heap_at = world.peb
-            + if ptr == 8 {
-                PEB64_PROCESS_HEAP
-            } else {
-                PEB32_PROCESS_HEAP
-            };
+        let process_heap_at = world.peb.saturating_add(if ptr == 8 {
+            PEB64_PROCESS_HEAP
+        } else {
+            PEB32_PROCESS_HEAP
+        });
         let Some(process_heap) = r.ptr(process_heap_at).filter(|&h| h != 0) else {
             out.refusals.push((
                 world.width,
@@ -347,7 +373,15 @@ pub(crate) fn walk_all(
     found.sort_by_key(|&(width, _, _)| width);
     for (width, base, discovery) in found {
         checkpoint.check()?;
-        let heap = walk_heap(bytes, width, base, discovery, &mut budget, checkpoint)?;
+        let heap = walk_heap(
+            bytes,
+            width,
+            base,
+            discovery,
+            &mut budget,
+            &mut claims,
+            checkpoint,
+        )?;
         out.heaps.push(heap);
     }
     super::lfh::walk_front_ends(bytes, &mut out.heaps, &mut budget, checkpoint)?;
@@ -365,6 +399,7 @@ fn walk_heap(
     base: u64,
     discovery: Discovery,
     budget: &mut usize,
+    claims: &mut nt::Claims,
     checkpoint: &Checkpoint<'_>,
 ) -> Result<Heap, Cancelled> {
     let ptr = width.pointer_bytes();
@@ -400,7 +435,7 @@ fn walk_heap(
                 other => FrontEnd::Other(other),
             };
             let r = Reader::new(bytes, ptr);
-            let backend = nt::walk_backend(&r, layout, base, &head, budget, checkpoint)?;
+            let backend = nt::walk_backend(&r, layout, base, &head, budget, claims, checkpoint)?;
             heap.segments = backend.segments;
             heap.blocks = backend.blocks;
             heap.gaps = backend.gaps;

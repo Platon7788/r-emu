@@ -1763,6 +1763,35 @@ fn hidden_modules() -> Vec<Door> {
     }]
 }
 
+/// Task K1: every heap of the dump, walked from its own metadata.
+fn dump_heaps() -> Vec<Door> {
+    let Some(dumped) = dumped() else {
+        return Vec::new();
+    };
+    let plain = dumped.clone();
+    vec![Door {
+        dump: true,
+        ..Door::new(
+            "dump_heap::walk_dump_heaps",
+            "a full dump",
+            move || {
+                from_typed(
+                    rdex::dump_heap::walk_dump_heaps(&plain.loader, &ReadOptions::new()),
+                    |_| true,
+                    digest,
+                )
+            },
+            move |probe| {
+                from_typed(
+                    rdex::dump_heap::walk_dump_heaps(&dumped.loader, &read_options(probe)),
+                    |_| true,
+                    digest,
+                )
+            },
+        )
+    }]
+}
+
 // ===========================================================================
 // The tests: two per door
 // ===========================================================================
@@ -1885,6 +1914,11 @@ door_tests!(
     hidden_modules,
     hidden_modules_is_unchanged_and_never_partial,
     hidden_modules_stops_within_100_ms
+);
+door_tests!(
+    dump_heaps,
+    dump_heaps_is_unchanged_and_never_partial,
+    dump_heaps_stops_within_100_ms
 );
 door_tests!(
     virtual_calls_resolve_all,

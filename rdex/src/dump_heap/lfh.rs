@@ -73,7 +73,7 @@ impl Sub {
     /// rounded up to the block unit (measured on this host's x86 and x64
     /// heaps against the PDB's `RtlpLFHKey`: 0x20 and 0x28 for x86 counts up
     /// to 32 and up to 64, 0x40 for x64 counts up to 64).
-    fn first_offset(&self) -> u64 {
+    pub(crate) fn first_offset(&self) -> u64 {
         let word = self.layout.ptr;
         let bitmap = u64::from(self.block_count).div_ceil(8).div_ceil(word) * word;
         let unit = self.layout.granularity;
@@ -101,10 +101,10 @@ fn find_subs(
     refusals: &mut Vec<HeapRefusal>,
 ) -> Vec<Sub> {
     let mut out = Vec::new();
-    let Some(lfh) = r.ptr(heap.base + layout.front_end_heap) else {
+    let Some(lfh) = r.ptr_at(heap.base, layout.front_end_heap) else {
         return out;
     };
-    if lfh == 0 || r.ptr(lfh + layout.lfh_heap) != Some(heap.base) {
+    if lfh == 0 || r.ptr_at(lfh, layout.lfh_heap) != Some(heap.base) {
         refusals.push(HeapRefusal {
             at: Some(lfh),
             reason: HeapRefusalReason::SubsegmentInvalid,
@@ -120,7 +120,7 @@ fn find_subs(
             continue;
         }
         let ud = block.user_address;
-        if r.u32(ud + layout.ud_signature) != Some(USERDATA_SIGNATURE) {
+        if r.u32_at(ud, layout.ud_signature) != Some(USERDATA_SIGNATURE) {
             continue;
         }
         let refuse = |refusals: &mut Vec<HeapRefusal>, at: u64| {
@@ -129,32 +129,32 @@ fn find_subs(
                 reason: HeapRefusalReason::SubsegmentInvalid,
             });
         };
-        let Some(ss) = r.ptr(ud + layout.ud_sub_segment) else {
+        let Some(ss) = r.ptr_at(ud, layout.ud_sub_segment) else {
             refuse(refusals, ud);
             continue;
         };
-        let back = r.ptr(ss + layout.ss_user_blocks);
+        let back = r.ptr_at(ss, layout.ss_user_blocks);
         let low = r
-            .ptr(ss + layout.ss_local_info)
-            .and_then(|li| r.ptr(li + layout.lsi_local_data))
-            .and_then(|ld| r.ptr(ld + layout.ld_low_frag_heap));
-        let buffer = r.ptr(ud + layout.ud_bitmap_buffer);
+            .ptr_at(ss, layout.ss_local_info)
+            .and_then(|li| r.ptr_at(li, layout.lsi_local_data))
+            .and_then(|ld| r.ptr_at(ld, layout.ld_low_frag_heap));
+        let buffer = r.ptr_at(ud, layout.ud_bitmap_buffer);
         let bits = if layout.ptr == 8 {
-            r.u64(ud + layout.ud_bitmap_size)
+            Reader::at(ud, layout.ud_bitmap_size).and_then(|at| r.u64(at))
         } else {
-            r.u32(ud + layout.ud_bitmap_size).map(u64::from)
+            r.u32_at(ud, layout.ud_bitmap_size).map(u64::from)
         };
         let (Some(units), Some(count), Some(encoded)) = (
-            r.u16(ss + layout.ss_block_size),
-            r.u16(ss + layout.ss_block_count),
-            r.u32(ud + layout.ud_encoded_offsets),
+            r.u16_at(ss, layout.ss_block_size),
+            r.u16_at(ss, layout.ss_block_count),
+            r.u32_at(ud, layout.ud_encoded_offsets),
         ) else {
             refuse(refusals, ss);
             continue;
         };
         if back != Some(ud)
             || low != Some(lfh)
-            || buffer != Some(ud + layout.ud_bitmap_data)
+            || buffer != Reader::at(ud, layout.ud_bitmap_data)
             || bits != Some(u64::from(count))
             || units == 0
             || count == 0
@@ -242,7 +242,13 @@ pub(crate) fn walk_front_ends(
             let first = u64::from(offsets & 0xffff);
             let stride = u64::from(offsets >> 16);
             let count = u64::from(sub.block_count);
-            let end = sub.user_blocks + first + count * stride;
+            let Some(end) = sub.user_blocks.checked_add(first + count * stride) else {
+                heaps[sub.heap].refusals.push(HeapRefusal {
+                    at: Some(sub.subsegment),
+                    reason: HeapRefusalReason::SubsegmentInvalid,
+                });
+                continue;
+            };
             let heap = &mut heaps[sub.heap];
             let header_and_bitmap = sub.layout.ud_bitmap_data + count.div_ceil(8);
             if stride != sub.stride() || first < header_and_bitmap || end > sub.container_end {

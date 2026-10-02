@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc c37437768e03cd2ff2215d64cec703247662dda0897ae389acadadf80ced12de # shrinks to model = Model { width: Bits32, key: [0, 0, 0, 0, 0, 0, 0, 0], blocks: [ModelBlock { units: 2, kind: Busy(8) }], ucr: None, fault: Some(Zeroed(0)), cyclic_segments: false }
+cc 98e3badb4956add706c25b79c08966c16f52778be03ee3514599ec32eb8433e2 # shrinks to model = Model { width: Bits32, key: [0, 0, 0, 0, 0, 0, 0, 0], blocks: [ModelBlock { units: 2, kind: Busy(8) }, ModelBlock { units: 2, kind: Busy(8) }, ModelBlock { units: 2, kind: Busy(8) }, ModelBlock { units: 2, kind: Busy(8) }, ModelBlock { units: 2, kind: Busy(8) }, ModelBlock { units: 2, kind: Busy(8) }, ModelBlock { units: 2, kind: Busy(8) }], ucr: Some((6, 1)), fault: None, cyclic_segments: false }

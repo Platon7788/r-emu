@@ -56,6 +56,8 @@ pub(crate) mod layout;
 mod lfh;
 pub(crate) mod mem;
 mod nt;
+#[cfg(test)]
+mod tests;
 
 use std::fmt;
 
@@ -468,6 +470,28 @@ pub fn walk_dump_heaps(
     let mut result = discover::walk_all(&memory, teb, &modules, &checkpoint)?;
     result.build_index();
     Ok(result)
+}
+
+/// The same walk over captured regions given as `(start, bytes)`, a TEB
+/// and a module list `(path, base, size)`. **A test hook** for the
+/// `minidump_streams` fuzz target's heap branch (task K1), `#[doc(hidden)]`,
+/// not in `rdex::facts`: a later version may rename or remove it. Overlapping
+/// regions after the first are left out.
+#[doc(hidden)]
+pub fn walk_regions(
+    regions: &[(u64, &[u8])],
+    teb: Option<u64>,
+    modules: &[(String, u64, u64)],
+) -> DumpHeaps {
+    let regions = mem::Regions::new(regions);
+    let checkpoint = crate::cancel::Checkpoint::never();
+    match discover::walk_all(&regions, teb, modules, &checkpoint) {
+        Ok(mut result) => {
+            result.build_index();
+            result
+        }
+        Err(Cancelled) => DumpHeaps::default(),
+    }
 }
 
 /// The same walk over any [`mem::HeapBytes`], for the unit tests.

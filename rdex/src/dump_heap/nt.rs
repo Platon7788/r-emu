@@ -3,7 +3,7 @@
 //!
 //! One walker for both widths; the width is the layout's.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use super::layout::{ENCODE_HEADERS, HEAP_SIGNATURE, NtLayout, SEGMENT_SIGNATURE};
 use super::mem::Reader;
@@ -143,17 +143,46 @@ pub(crate) fn validate_heap(
     })
 }
 
+/// What one walk of a dump has already visited, so that no byte is walked
+/// twice however the metadata points: every list node any list has
+/// visited, and every segment range whose blocks were walked. A real heap
+/// never shares a list node between two lists or a block range between two
+/// segments; a dump that does is refused there (`ListBroken`,
+/// `SegmentInvalid`) rather than walked again, which keeps the walk linear
+/// in the captured bytes.
+#[derive(Default)]
+pub(crate) struct Claims {
+    nodes: HashSet<u64>,
+    ranges: BTreeMap<u64, u64>,
+}
+
+impl Claims {
+    /// Claim `[start, end)`, or `false` when it overlaps a range claimed
+    /// before.
+    pub(crate) fn claim_range(&mut self, start: u64, end: u64) -> bool {
+        if let Some((_, &previous_end)) = self.ranges.range(..end).next_back()
+            && previous_end > start
+        {
+            return false;
+        }
+        self.ranges.insert(start, end);
+        true
+    }
+}
+
 /// The nodes of a `LIST_ENTRY` list headed at `head`, in `Flink` order,
 /// each node's `Blink` checked against its predecessor; at most `limit`.
-/// A revisited node, a broken back-link or an uncaptured node is a refusal
-/// after the nodes before it.
+/// A node visited before (by this list or any other of the walk, see
+/// [`Claims`]), a broken back-link or an uncaptured node is a refusal after
+/// the nodes before it.
 pub(crate) fn walk_list(
     r: &Reader<'_>,
     head: u64,
     limit: usize,
+    claims: &mut Claims,
 ) -> (Vec<u64>, Option<HeapRefusal>) {
     let mut nodes = Vec::new();
-    let mut seen = HashSet::new();
+    let seen = &mut claims.nodes;
     let mut previous = head;
     let Some(mut link) = r.ptr(head) else {
         return (
@@ -216,10 +245,14 @@ pub(crate) fn walk_backend(
     base: u64,
     head: &HeapHead,
     budget: &mut usize,
+    claims: &mut Claims,
     checkpoint: &Checkpoint<'_>,
 ) -> Result<Backend, Cancelled> {
     let mut out = Backend::default();
-    let (nodes, refusal) = walk_list(r, base + layout.segment_list, MAX_HEAP_SEGMENTS);
+    let Some(list_head) = Reader::at(base, layout.segment_list) else {
+        return Ok(out);
+    };
+    let (nodes, refusal) = walk_list(r, list_head, MAX_HEAP_SEGMENTS, claims);
     out.refusals.extend(refusal);
     let mut stride = checkpoint.stride(PER_READ);
     for node in nodes {
@@ -252,7 +285,7 @@ pub(crate) fn walk_backend(
             });
             continue;
         };
-        if first < segment || first >= last {
+        if first < segment || first >= last || !claims.claim_range(first, last) {
             out.refusals.push(HeapRefusal {
                 at: Some(segment),
                 reason: HeapRefusalReason::SegmentInvalid,
@@ -266,8 +299,10 @@ pub(crate) fn walk_backend(
             end: last,
         });
         // The segment's uncommitted ranges, by address.
-        let (ucr_nodes, ucr_refusal) =
-            walk_list(r, segment + layout.segment_ucr_list, MAX_HEAP_LIST_NODES);
+        let (ucr_nodes, ucr_refusal) = match Reader::at(segment, layout.segment_ucr_list) {
+            Some(head) => walk_list(r, head, MAX_HEAP_LIST_NODES, claims),
+            None => (Vec::new(), None),
+        };
         let mut ucrs: Vec<(u64, u64)> = Vec::new();
         let mut ucrs_whole = ucr_refusal.is_none();
         out.refusals.extend(ucr_refusal);
@@ -307,7 +342,7 @@ pub(crate) fn walk_backend(
             checkpoint.check()?;
         }
     }
-    walk_virtual_blocks(r, layout, base, head, budget, &mut out);
+    walk_virtual_blocks(r, layout, base, head, budget, claims, &mut stride, &mut out);
     Ok(out)
 }
 
@@ -444,9 +479,9 @@ fn walk_segment(
             (BlockState::Free, size.saturating_sub(2 * header))
         };
         let user_address = if state != BlockState::Free {
-            at + header
+            at.saturating_add(header)
         } else {
-            at + 2 * header
+            at.saturating_add(2 * header)
         };
         out.blocks.push(HeapBlock {
             address: at,
@@ -465,17 +500,26 @@ fn walk_segment(
 
 /// The heap's `VirtualAllocdBlocks`: each a `_HEAP_VIRTUAL_ALLOC_ENTRY`
 /// whose `BusyBlock` header decodes and whose sizes agree.
+#[allow(clippy::too_many_arguments)]
 fn walk_virtual_blocks(
     r: &Reader<'_>,
     layout: &NtLayout,
     base: u64,
     head: &HeapHead,
     budget: &mut usize,
+    claims: &mut Claims,
+    stride: &mut crate::cancel::Stride<'_, '_>,
     out: &mut Backend,
 ) {
-    let (nodes, refusal) = walk_list(r, base + layout.virtual_allocd_blocks, MAX_HEAP_LIST_NODES);
+    let Some(list_head) = Reader::at(base, layout.virtual_allocd_blocks) else {
+        return;
+    };
+    let (nodes, refusal) = walk_list(r, list_head, MAX_HEAP_LIST_NODES, claims);
     out.refusals.extend(refusal);
     for entry_at in nodes {
+        if stride.tick() {
+            return;
+        }
         if *budget == 0 {
             out.refusals.push(HeapRefusal {
                 at: Some(entry_at),
@@ -513,7 +557,7 @@ fn walk_virtual_blocks(
         };
         out.blocks.push(HeapBlock {
             address: entry_at,
-            user_address: entry_at + layout.vae_size,
+            user_address: entry_at.saturating_add(layout.vae_size),
             user_size,
             block_size: commit,
             state: BlockState::Busy,
