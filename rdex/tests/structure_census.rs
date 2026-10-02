@@ -612,6 +612,7 @@ const STREAM_TABLE: [Row; 22] = [
             reader("src/minidump_loader.rs", "from_handle"),
             reader("src/minidump_loader.rs", "get_thread_context"),
             reader("src/minidump_loader.rs", "get_teb_address"),
+            reader("src/minidump_loader.rs", "process_environment_blocks"),
         ],
         compared_by: &[
             oracle(
@@ -621,6 +622,10 @@ const STREAM_TABLE: [Row; 22] = [
             oracle(
                 "tests/minidump_host_oracle.rs",
                 "the_teb_is_the_one_the_host_reports_for_that_thread",
+            ),
+            oracle(
+                "tests/peb_teb_host_oracle.rs",
+                "both_worlds_are_the_oses_for_every_writer_shape",
             ),
         ],
         refusal: None,

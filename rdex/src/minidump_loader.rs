@@ -25,6 +25,7 @@ use crate::process_trait::{
     DynamicFunctionTable, HandleEntry, ModuleHit, ModuleInfo, ProcessArchitecture, ProcessTrait,
     VmMemory,
 };
+use crate::teb_worlds::{self, ProcessEnvironmentBlocks, TebRefusal, TebWidth};
 use crate::thread_context::ThreadContext;
 use anyhow::{Context, Result, anyhow, bail};
 use minidump::format::MINIDUMP_STREAM_TYPE;
@@ -1099,6 +1100,22 @@ impl<'a> MinidumpLoader<'a> {
     ///
     /// Errors rather than answering zero for a dump with no thread list or no
     /// threads: a null TEB is a value a guest will happily dereference.
+    ///
+    /// **The TEB of the world this loader presents** (task PEB-TEB64): the
+    /// 32-bit TEB for an x86 dump, the 64-bit one for an x86-64 dump. A
+    /// writer lists the TEB of its own world, which is not always that one —
+    /// an owner's dump of a WOW64 process reports x86 and lists TEB64s — so
+    /// the listed TEB's width is proven by its own `NtTib.Self`, and the
+    /// other world's TEB of the same thread, [`WOW64_TEB_DISTANCE`] away, is
+    /// taken when that one proves (see [`crate::teb_worlds`]). A listed TEB
+    /// whose pages the dump does not carry cannot be checked and is answered
+    /// as the writer recorded it, as before; every other TEB that does not
+    /// prove is the [`TebRefusal`] (downcast the error to it), never a
+    /// pointer. An ARM64 dump's TEB is answered as recorded: there is no x86
+    /// TEB to check it against.
+    ///
+    /// [`WOW64_TEB_DISTANCE`]: crate::teb_worlds::WOW64_TEB_DISTANCE
+    /// [`TebRefusal`]: crate::teb_worlds::TebRefusal
     pub fn get_teb_address(&self) -> Result<u64> {
         let thread_list = self
             .dump
@@ -1106,13 +1123,63 @@ impl<'a> MinidumpLoader<'a> {
             .get_stream::<MinidumpThreadList>()
             .with_context(|| "Failed to get thread list from minidump")?;
 
-        if thread_list.threads.is_empty() {
+        let Some(first) = thread_list.threads.first() else {
             anyhow::bail!("No threads found in minidump");
+        };
+
+        self.presented_teb(first.raw.thread_id, first.raw.teb)
+    }
+
+    /// The TEB of the presented world for a thread whose listed TEB is
+    /// `listed` — [`get_teb_address`](Self::get_teb_address)'s rule, for any
+    /// thread.
+    fn presented_teb(&self, thread_id: u32, listed: u64) -> Result<u64> {
+        let Some(width) = TebWidth::of(self.architecture) else {
+            return Ok(listed);
+        };
+        let memory = MinidumpMemory::new(self.dump.get());
+        teb_worlds::presented_teb(&memory, thread_id, listed, width).map_err(|refusal| {
+            anyhow::Error::new(refusal).context(format!(
+                "the {}-bit TEB of thread {thread_id} (the world this {:?} dump presents)",
+                width.bits(),
+                self.architecture
+            ))
+        })
+    }
+
+    /// The PEB of each world of the process — the 32-bit and the 64-bit one,
+    /// each proven by a TEB's self-pointer or refused by name (task
+    /// PEB-TEB64; see [`crate::teb_worlds`] for the rule). A native process
+    /// has one world, and the other is
+    /// [`NoSuchWorld`](crate::teb_worlds::TebRefusal::NoSuchWorld) when the
+    /// module list names no WOW64 support module; a WOW64 process has both,
+    /// whichever world's TEB its writer listed. Each answer is the first
+    /// thread's, in the thread list's order, whose TEB proves it.
+    ///
+    /// [`peb_address`](Self::peb_address) is the presented world's answer of
+    /// this.
+    pub fn process_environment_blocks(&self) -> ProcessEnvironmentBlocks {
+        if TebWidth::of(self.architecture).is_none() {
+            return ProcessEnvironmentBlocks {
+                bits32: Err(TebRefusal::UnsupportedArchitecture),
+                bits64: Err(TebRefusal::UnsupportedArchitecture),
+            };
         }
-
-        let teb_address = thread_list.threads[0].raw.teb;
-
-        Ok(teb_address)
+        let threads: Vec<(u32, u64)> = match self.dump.get().get_stream::<MinidumpThreadList>() {
+            Ok(list) => list
+                .threads
+                .iter()
+                .map(|thread| (thread.raw.thread_id, thread.raw.teb))
+                .collect(),
+            // Unreachable for a corrupt stream: the constructor rejected that.
+            Err(_) => Vec::new(),
+        };
+        let absent = match self.wow64_view {
+            Wow64View::Native => TebWidth::of(self.architecture).map(TebWidth::other),
+            Wow64View::Emulated32 | Wow64View::NativeOfWow64 => None,
+        };
+        let memory = MinidumpMemory::new(self.dump.get());
+        teb_worlds::environment_blocks(&memory, &threads, absent)
     }
 
     /// The identifiers of every thread in the dump, in the order the dump
@@ -1257,7 +1324,11 @@ impl<'a> MinidumpLoader<'a> {
                 .ok_or_else(|| anyhow!("minidump thread {thread_id} has no usable CPU context"))?,
         };
 
-        ThreadContext::from_minidump_context(thread_id, thread.raw.teb, &context)
+        // The presented world's TEB, as `get_teb_address` gives it: the
+        // context is applied to a guest of this dump's architecture, which
+        // reaches its TEB through FS (x86) or GS (x86-64).
+        let teb = self.presented_teb(thread_id, thread.raw.teb)?;
+        ThreadContext::from_minidump_context(thread_id, teb, &context)
     }
 
     /// Recover the CPU state of the dump's first thread — the same thread

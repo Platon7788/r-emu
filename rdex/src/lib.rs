@@ -64,6 +64,7 @@ pub mod process_trait;
 pub mod sparse_image;
 pub mod symbolizer;
 pub mod syscall;
+pub mod teb_worlds;
 pub mod thread_context;
 pub mod tracer;
 pub mod unwind;

@@ -150,13 +150,20 @@ fn run(witness: &Path, writer: &Path, query: &Path, label: &str, kind: &str) -> 
     let mut query_path = tsv.clone().into_os_string();
     query_path.push(".query");
     let outside = parse(&std::fs::read_to_string(&query_path).expect("reading the query"));
-    assert_eq!(own.get("done"), Some(&1), "{label}: the report was cut short");
+    assert_eq!(
+        own.get("done"),
+        Some(&1),
+        "{label}: the report was cut short"
+    );
     assert_eq!(
         outside.get("query_done"),
         Some(&1),
         "{label}: the query was cut short"
     );
-    assert_eq!(outside["query_width"], 64, "{label}: the query is the 64-bit build");
+    assert_eq!(
+        outside["query_width"], 64,
+        "{label}: the query is the 64-bit build"
+    );
     let width = own["self_width"];
     let wow64_peb = outside["query_wow64_peb"];
     let truth = if width == 32 {
@@ -175,8 +182,14 @@ fn run(witness: &Path, writer: &Path, query: &Path, label: &str, kind: &str) -> 
         }
     } else {
         assert_eq!(wow64_peb, 0, "{label}: a 64-bit process is not WOW64");
-        assert_eq!(outside["query_peb"], own["self_peb"], "{label}: two answers for the PEB");
-        assert_eq!(outside["query_teb"], own["self_teb"], "{label}: two answers for the TEB");
+        assert_eq!(
+            outside["query_peb"], own["self_peb"],
+            "{label}: two answers for the PEB"
+        );
+        assert_eq!(
+            outside["query_teb"], own["self_teb"],
+            "{label}: two answers for the TEB"
+        );
         Truth {
             width,
             tid: own["self_tid"] as u32,
@@ -305,10 +318,14 @@ fn peb_address_is_the_presented_worlds_peb_for_every_writer_shape() {
         let got_teb = loader.get_teb_address().ok();
         let got_context_teb = loader.main_thread_context().ok().map(|c| c.teb);
         if got_peb != Some(peb) {
-            wrong.push(format!("{label}: peb_address {got_peb:x?}, the OS says {peb:#x}"));
+            wrong.push(format!(
+                "{label}: peb_address {got_peb:x?}, the OS says {peb:#x}"
+            ));
         }
         if got_teb != Some(teb) {
-            wrong.push(format!("{label}: get_teb_address {got_teb:x?}, the OS says {teb:#x}"));
+            wrong.push(format!(
+                "{label}: get_teb_address {got_teb:x?}, the OS says {teb:#x}"
+            ));
         }
         // The patched leg's thread contexts are the 64-bit writer's
         // CONTEXT_AMD64 under an x86 system-info stream, which no reader can
@@ -321,4 +338,362 @@ fn peb_address_is_the_presented_worlds_peb_for_every_writer_shape() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Which TEB the thread list holds in a leg, and so how each world is proven.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Listed {
+    Teb64,
+    Teb32,
+}
+
+/// Every world of every full-memory leg is the OS's: the PEB the OS names,
+/// read out of the main thread's TEB the OS names, with the proof the thread
+/// list's TEB implies; a native x64 process has no 32-bit world, by name.
+#[test]
+fn both_worlds_are_the_oses_for_every_writer_shape() {
+    use rdex::teb_worlds::{TebProof, TebRefusal, TebWidth, WOW64_TEB_DISTANCE};
+    let Some(legs) = legs() else { return };
+    let cases: [(&(Truth, PathBuf), &str, bool, Listed); 4] = [
+        (&legs.x64, "x64", false, Listed::Teb64),
+        (&legs.wow64_writer64, "wow64-writer64", true, Listed::Teb64),
+        (&legs.wow64_writer32, "wow64-writer32", false, Listed::Teb32),
+        (
+            &legs.wow64_x86_sysinfo,
+            "wow64-x86-sysinfo",
+            false,
+            Listed::Teb64,
+        ),
+    ];
+    for ((truth, dump), label, native_view, listed) in cases {
+        let loader = if native_view {
+            MinidumpLoader::load_native_view_of_wow64(dump)
+        } else {
+            MinidumpLoader::load(dump)
+        }
+        .unwrap_or_else(|e| panic!("{label}: loading: {e:#}"));
+        first_thread_is_main(&loader, truth, label);
+        let blocks = loader.process_environment_blocks();
+
+        let wide = blocks
+            .bits64
+            .as_ref()
+            .unwrap_or_else(|refusal| panic!("{label}: the 64-bit world is refused: {refusal}"));
+        assert_eq!(wide.address, truth.peb64, "{label}: the 64-bit PEB");
+        assert_eq!(wide.teb.address, truth.teb64, "{label}: the 64-bit TEB");
+        assert_eq!(
+            wide.teb.thread_id, truth.tid,
+            "{label}: the 64-bit TEB's thread"
+        );
+        assert_eq!(wide.teb.width, TebWidth::Bits64);
+
+        match (truth.peb32, truth.teb32) {
+            (Some(peb32), Some(teb32)) => {
+                // The distance the sibling rule uses, measured.
+                assert_eq!(
+                    teb32 - truth.teb64,
+                    WOW64_TEB_DISTANCE,
+                    "{label}: the OS puts the TEB32 somewhere else relative to the TEB64"
+                );
+                let narrow = blocks.bits32.as_ref().unwrap_or_else(|refusal| {
+                    panic!("{label}: the 32-bit world is refused: {refusal}")
+                });
+                assert_eq!(narrow.address, peb32, "{label}: the 32-bit PEB");
+                assert_eq!(narrow.teb.address, teb32, "{label}: the 32-bit TEB");
+                assert_eq!(narrow.teb.thread_id, truth.tid);
+                assert_eq!(narrow.teb.width, TebWidth::Bits32);
+                let (proof32, proof64) = match listed {
+                    Listed::Teb64 => (
+                        TebProof::Wow64Sibling {
+                            listed: truth.teb64,
+                        },
+                        TebProof::Listed,
+                    ),
+                    Listed::Teb32 => (TebProof::Listed, TebProof::Wow64Sibling { listed: teb32 }),
+                };
+                assert_eq!(narrow.teb.proof, proof32, "{label}: the 32-bit TEB's proof");
+                assert_eq!(wide.teb.proof, proof64, "{label}: the 64-bit TEB's proof");
+                assert_eq!(blocks.peb32(), Some(peb32));
+            }
+            _ => {
+                assert_eq!(truth.width, 64);
+                assert_eq!(wide.teb.proof, TebProof::Listed);
+                assert_eq!(
+                    blocks.bits32,
+                    Err(TebRefusal::NoSuchWorld {
+                        width: TebWidth::Bits32
+                    }),
+                    "{label}: a native x64 process has no 32-bit world"
+                );
+            }
+        }
+        assert_eq!(blocks.peb64(), Some(truth.peb64));
+        eprintln!(
+            "{label}: 32-bit world {}, 64-bit world {}",
+            if blocks.bits32.is_ok() {
+                "proven"
+            } else {
+                "refused"
+            },
+            if blocks.bits64.is_ok() {
+                "proven"
+            } else {
+                "refused"
+            },
+        );
+    }
+}
+
+/// A `MiniDumpNormal` dump does not promise the TEB pages. Whatever this
+/// host's writers capture, every world is the OS's PEB or a typed refusal,
+/// never another pointer, and the presented TEB is the OS's.
+#[test]
+fn a_dump_that_may_not_carry_the_tebs_answers_the_os_or_refuses() {
+    use rdex::teb_worlds::TebRefusal;
+    let Some(legs) = legs() else { return };
+    for ((truth, dump), label) in [
+        (&legs.wow64_writer32_normal, "wow64-writer32-normal"),
+        (&legs.x64_normal, "x64-normal"),
+    ] {
+        let loader =
+            MinidumpLoader::load(dump).unwrap_or_else(|e| panic!("{label}: loading: {e:#}"));
+        first_thread_is_main(&loader, truth, label);
+        let blocks = loader.process_environment_blocks();
+        let mut seen = Vec::new();
+        for (world, answer, expected) in [
+            ("32-bit", &blocks.bits32, truth.peb32),
+            ("64-bit", &blocks.bits64, Some(truth.peb64)),
+        ] {
+            match answer {
+                Ok(peb) => {
+                    assert_eq!(Some(peb.address), expected, "{label}: the {world} PEB");
+                    seen.push(format!("{world} proven"));
+                }
+                Err(refusal) => seen.push(format!("{world} refused ({refusal})")),
+            }
+        }
+        let (presented_peb, presented_teb) = if truth.width == 32 {
+            (truth.peb32.unwrap(), truth.teb32.unwrap())
+        } else {
+            (truth.peb64, truth.teb64)
+        };
+        match loader.peb_address() {
+            Ok(peb) => assert_eq!(peb, presented_peb, "{label}: peb_address"),
+            Err(error) => assert!(
+                error.downcast_ref::<TebRefusal>().is_some(),
+                "{label}: peb_address refused without a TebRefusal: {error:#}"
+            ),
+        }
+        assert_eq!(
+            loader.get_teb_address().ok(),
+            Some(presented_teb),
+            "{label}: get_teb_address"
+        );
+        eprintln!("{label}: {}", seen.join(", "));
+    }
+}
+
+/// Dumps assembled byte by byte: the native 32-bit shape this host cannot
+/// write, and the owner's dump's shape with the `CONTEXT_X86` it carries.
+mod host_free {
+    use rdex::MinidumpLoader;
+    use rdex::teb_worlds::{TebProof, TebRefusal, TebWidth};
+    use std::path::PathBuf;
+
+    const SYSTEM_INFO_STREAM: u32 = 7;
+    const THREAD_LIST_STREAM: u32 = 3;
+    const MEMORY_LIST_STREAM: u32 = 5;
+    const SYSTEM_INFO_SIZE: usize = 56;
+    const CONTEXT_X86_SIZE: usize = 716;
+    /// `CONTEXT_i386 | CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_SEGMENTS`.
+    const CONTEXT_X86_FLAGS: u32 = 0x0001_0007;
+    const PROCESSOR_ARCHITECTURE_INTEL: u16 = 0;
+
+    const TID: u32 = 0x1234;
+    const TEB64: u64 = 0x0037_4000;
+    const TEB32: u64 = TEB64 + 0x2000;
+    const PEB64: u64 = 0x0037_1000;
+    const PEB32: u64 = 0x0037_0000;
+
+    /// A page holding a TEB that names itself at `width` and its PEB.
+    fn teb_page(teb: u64, width: TebWidth, peb: u64) -> (u64, Vec<u8>) {
+        let mut page = vec![0u8; 0x1000];
+        match width {
+            TebWidth::Bits32 => {
+                page[0x18..0x1c].copy_from_slice(&(teb as u32).to_le_bytes());
+                page[0x30..0x34].copy_from_slice(&(peb as u32).to_le_bytes());
+            }
+            TebWidth::Bits64 => {
+                page[0x30..0x38].copy_from_slice(&teb.to_le_bytes());
+                page[0x60..0x68].copy_from_slice(&peb.to_le_bytes());
+            }
+        }
+        (teb, page)
+    }
+
+    /// An x86 dump: system info `INTEL`, one thread listing `listed` with a
+    /// `CONTEXT_X86`, the captured `ranges`, no module list.
+    fn build(listed: u64, ranges: &[(u64, Vec<u8>)]) -> Vec<u8> {
+        let stream_count = 3u32;
+        let header = 32usize;
+        let mut file = vec![0u8; header + 12 * stream_count as usize];
+        let mut directory: Vec<(u32, u32, u32)> = Vec::new();
+        let rva = |file: &Vec<u8>| u32::try_from(file.len()).unwrap();
+
+        let at = rva(&file);
+        let mut system_info = vec![0u8; SYSTEM_INFO_SIZE];
+        system_info[..2].copy_from_slice(&PROCESSOR_ARCHITECTURE_INTEL.to_le_bytes());
+        file.extend_from_slice(&system_info);
+        directory.push((SYSTEM_INFO_STREAM, SYSTEM_INFO_SIZE as u32, at));
+
+        let context_at = rva(&file);
+        let mut context = vec![0u8; CONTEXT_X86_SIZE];
+        context[..4].copy_from_slice(&CONTEXT_X86_FLAGS.to_le_bytes());
+        file.extend_from_slice(&context);
+
+        let at = rva(&file);
+        file.extend_from_slice(&1u32.to_le_bytes());
+        for word in [TID, 0, 0, 0] {
+            file.extend_from_slice(&word.to_le_bytes());
+        }
+        file.extend_from_slice(&listed.to_le_bytes());
+        file.extend_from_slice(&0u64.to_le_bytes()); // stack start
+        file.extend_from_slice(&0u32.to_le_bytes()); // stack size
+        file.extend_from_slice(&0u32.to_le_bytes()); // stack rva
+        file.extend_from_slice(&(CONTEXT_X86_SIZE as u32).to_le_bytes());
+        file.extend_from_slice(&context_at.to_le_bytes());
+        directory.push((THREAD_LIST_STREAM, rva(&file) - at, at));
+
+        let mut descriptors = Vec::new();
+        for (start, bytes) in ranges {
+            let data_at = rva(&file);
+            file.extend_from_slice(bytes);
+            descriptors.push((*start, bytes.len() as u32, data_at));
+        }
+        let at = rva(&file);
+        file.extend_from_slice(&(descriptors.len() as u32).to_le_bytes());
+        for (start, size, data_at) in &descriptors {
+            file.extend_from_slice(&start.to_le_bytes());
+            file.extend_from_slice(&size.to_le_bytes());
+            file.extend_from_slice(&data_at.to_le_bytes());
+        }
+        directory.push((MEMORY_LIST_STREAM, rva(&file) - at, at));
+
+        let mut head = Vec::new();
+        for word in [0x504d_444du32, 0xa793, stream_count, header as u32, 0, 0] {
+            head.extend_from_slice(&word.to_le_bytes());
+        }
+        head.extend_from_slice(&0u64.to_le_bytes());
+        for (stream_type, size, at) in directory {
+            for word in [stream_type, size, at] {
+                head.extend_from_slice(&word.to_le_bytes());
+            }
+        }
+        file[..head.len()].copy_from_slice(&head);
+        file
+    }
+
+    /// The dump on disk under `CARGO_TARGET_TMPDIR`, loaded.
+    fn load(name: &str, bytes: &[u8]) -> MinidumpLoader<'static> {
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("peb-teb-host-free");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{name}-{}.dmp", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        MinidumpLoader::load(&path).expect("the assembled dump loads")
+    }
+
+    /// The native 32-bit shape (a 32-bit writer on a 32-bit Windows, which
+    /// this host cannot run): a TEB32 listed, no TEB64 below it, no WOW64
+    /// module. One world, the other named absent.
+    #[test]
+    fn a_native_32_bit_dump_has_the_32_bit_world_only() {
+        let dump = build(TEB32, &[teb_page(TEB32, TebWidth::Bits32, PEB32)]);
+        let loader = load("native32", &dump);
+        let blocks = loader.process_environment_blocks();
+        assert_eq!(blocks.peb32(), Some(PEB32));
+        assert_eq!(blocks.bits32.unwrap().teb.proof, TebProof::Listed);
+        assert_eq!(
+            blocks.bits64,
+            Err(TebRefusal::NoSuchWorld {
+                width: TebWidth::Bits64
+            })
+        );
+        assert_eq!(loader.peb_address().unwrap(), PEB32);
+        assert_eq!(loader.get_teb_address().unwrap(), TEB32);
+        assert_eq!(loader.get_thread_context(TID).unwrap().teb, TEB32);
+    }
+
+    /// The owner's dump's shape: an x86 system-info stream, `CONTEXT_X86`
+    /// per thread, and the thread list's TEB the TEB64. The x86 guest gets
+    /// the TEB32 and the PEB32, never the TEB64 or the TEB64's own address
+    /// read as a PEB.
+    #[test]
+    fn an_x86_dump_listing_teb64s_presents_the_32_bit_teb_and_peb() {
+        let dump = build(
+            TEB64,
+            &[
+                teb_page(TEB64, TebWidth::Bits64, PEB64),
+                teb_page(TEB32, TebWidth::Bits32, PEB32),
+            ],
+        );
+        let loader = load("x86-teb64", &dump);
+        assert_eq!(loader.peb_address().unwrap(), PEB32);
+        assert_eq!(loader.get_teb_address().unwrap(), TEB32);
+        assert_eq!(loader.get_thread_context(TID).unwrap().teb, TEB32);
+        assert_eq!(loader.main_thread_context().unwrap().teb, TEB32);
+        let blocks = loader.process_environment_blocks();
+        assert_eq!(blocks.peb64(), Some(PEB64));
+        assert_eq!(
+            blocks.bits32.unwrap().teb.proof,
+            TebProof::Wow64Sibling { listed: TEB64 }
+        );
+    }
+
+    /// The same shape with the TEB32 not captured: every door that would
+    /// hand the x86 guest a TEB or a PEB refuses by name.
+    #[test]
+    fn an_x86_dump_listing_a_teb64_without_its_teb32_refuses() {
+        let dump = build(TEB64, &[teb_page(TEB64, TebWidth::Bits64, PEB64)]);
+        let loader = load("x86-teb64-alone", &dump);
+        let expected = TebRefusal::SiblingNotProven {
+            thread_id: TID,
+            listed: TEB64,
+            listed_width: TebWidth::Bits64,
+            sibling: Some(TEB32),
+        };
+        for (door, error) in [
+            ("peb_address", loader.peb_address().unwrap_err()),
+            ("get_teb_address", loader.get_teb_address().unwrap_err()),
+            (
+                "get_thread_context",
+                loader.get_thread_context(TID).unwrap_err(),
+            ),
+        ] {
+            assert_eq!(
+                error.downcast_ref::<TebRefusal>(),
+                Some(&expected),
+                "{door}: {error:#}"
+            );
+        }
+        // The 64-bit world is still the dump's.
+        assert_eq!(loader.process_environment_blocks().peb64(), Some(PEB64));
+    }
+
+    /// A TEB the dump does not carry cannot be checked: the TEB is the one
+    /// the writer recorded, as before, and the PEB is refused by name.
+    #[test]
+    fn an_uncaptured_teb_is_presented_as_recorded_and_its_peb_refused() {
+        let dump = build(TEB32, &[]);
+        let loader = load("uncaptured", &dump);
+        assert_eq!(loader.get_teb_address().unwrap(), TEB32);
+        let error = loader.peb_address().unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<TebRefusal>(),
+            Some(&TebRefusal::NotCaptured {
+                thread_id: TID,
+                teb: TEB32
+            }),
+            "{error:#}"
+        );
+    }
 }

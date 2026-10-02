@@ -40,7 +40,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, bail};
 use minidump::{CodeView, MinidumpMemoryInfoList, MinidumpModule, MinidumpThreadList, Module};
 use remu64::memory::{MemoryRegionMut, MemoryRegionRef, MemoryTrait, Stretch};
 use remu64::{AccessKind, EmulatorError, Permission};
@@ -1655,24 +1655,33 @@ fn pe_header_at(page: &[u8]) -> Option<(u16, u32)> {
 }
 
 impl MinidumpLoader<'_> {
-    /// The PEB, out of the first thread's TEB (`TEB.ProcessEnvironmentBlock`
-    /// at the architecture's offset) in the dump's memory. `Err` when the TEB
-    /// page was not captured (`MiniDumpWithProcessThreadData` brings it).
+    /// The PEB of the world this loader presents — the 32-bit PEB of an x86
+    /// dump, the 64-bit PEB of an x86-64 dump — out of a TEB proven to be of
+    /// that world's width by its own `NtTib.Self`
+    /// ([`process_environment_blocks`](Self::process_environment_blocks)`.of_width(..)`).
+    ///
+    /// It used to read `TEB.ProcessEnvironmentBlock` at the architecture's
+    /// offset out of whatever TEB the thread list named, and a writer lists
+    /// its own world's TEB: on an x86 dump listing TEB64s (an owner's dump of
+    /// a WOW64 process) `+0x30` is the TEB64's `NtTib.Self`, and the answer
+    /// was the TEB itself (task PEB-TEB64). `Err` carries the
+    /// [`TebRefusal`](crate::teb_worlds::TebRefusal) (downcast to it) when no
+    /// thread proves the world's TEB or its PEB word is not captured
+    /// (`MiniDumpWithProcessThreadData` brings TEBs), and for ARM64.
     pub fn peb_address(&self) -> Result<u64> {
         let architecture = self.architecture();
-        let layout = crate::winapi::TebLayout::for_architecture(architecture)?;
-        let teb = self.get_teb_address()?;
-        let memory = MinidumpMemory::new(self.get_dump());
-        let at = layout.peb(teb);
-        let peb = match layout.pointer_bytes() {
-            8 => memory.read_u64(at),
-            _ => memory.read_u32(at).map(u64::from),
+        let Some(width) = crate::teb_worlds::TebWidth::of(architecture) else {
+            return Err(anyhow::Error::new(
+                crate::teb_worlds::TebRefusal::UnsupportedArchitecture,
+            ));
+        };
+        match self.process_environment_blocks().of_width(width) {
+            Ok(peb) => Ok(peb.address),
+            Err(refusal) => Err(anyhow::Error::new(*refusal).context(format!(
+                "the {}-bit PEB (the world this {architecture:?} dump presents)",
+                width.bits()
+            ))),
         }
-        .map_err(|error| anyhow!("reading TEB.ProcessEnvironmentBlock at {at:#x}: {error}"))?;
-        if peb == 0 {
-            bail!("TEB.ProcessEnvironmentBlock at {at:#x} is zero");
-        }
-        Ok(peb)
     }
 
     /// Images in the process that some list does not show — VectRE item 20.
