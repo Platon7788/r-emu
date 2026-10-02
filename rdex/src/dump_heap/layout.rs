@@ -29,7 +29,12 @@
 //!    (measured: three dumps of this host's writers say 6.2.26100.7920, one
 //!    10.0.26100.7920). A world whose `ntdll` the dump does not list (the
 //!    64-bit world of a dump written by a 32-bit writer) takes the other
-//!    world's: one system ships both from one build.
+//!    world's: one system ships both from one build. Failing both, a record
+//!    named `ntdll.dll` whose header the dump does not carry is taken; one
+//!    whose header names another machine (an ARM64 `ntdll`) never is (K1
+//!    fix round 2). A revision of an accepted build the tables were not
+//!    measured on is walked and named in a note, `PE0167`
+//!    (`DumpHeaps::notes`).
 //! 2. **The heap's own redundancy** at the table's offsets
 //!    (`nt::validate_heap`): the signature, both self-pointers, the segment
 //!    signature, and the first block header's checksum; then every block
@@ -77,6 +82,9 @@ impl LayoutFamily {
 pub(crate) struct Accepted {
     /// The version resource's build number.
     pub build: u16,
+    /// The revisions the tables were measured on: another revision of
+    /// `build` is walked too, and named in a note (`PE0167`).
+    pub revisions_measured: &'static [u16],
     /// The `TimeDateStamp`s of the measured `ntdll`s (x64, x86): accepted
     /// when the dump recorded no version.
     pub timestamps: &'static [u32],
@@ -87,6 +95,7 @@ pub(crate) struct Accepted {
 /// `0x5FFC11EB`, x86 `0x01973EBF`.
 pub(crate) const ACCEPTED: &[Accepted] = &[Accepted {
     build: 26100,
+    revisions_measured: &[7920],
     timestamps: &[0x5FFC_11EB, 0x0197_3EBF],
 }];
 
@@ -106,6 +115,14 @@ impl NtdllIdentity {
             Some(version) => version[2] == a.build,
             None => self.timestamp.is_some_and(|t| a.timestamps.contains(&t)),
         })
+    }
+
+    /// The version, when the build is accepted but its revision is not one
+    /// the tables were measured on (a `PE0167` note).
+    pub(crate) fn unmeasured_revision(&self) -> Option<[u16; 4]> {
+        let version = self.version?;
+        let accepted = ACCEPTED.iter().find(|a| a.build == version[2])?;
+        (!accepted.revisions_measured.contains(&version[3])).then_some(version)
     }
 
     /// The refusal for a build no family is accepted for.

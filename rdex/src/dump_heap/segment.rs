@@ -545,7 +545,7 @@ fn walk_descriptors(
         return;
     };
     if !walk.claims.claim_range(segment.base, end) {
-        refuse(heap, Some(segment.base), HeapRefusalReason::SegmentInvalid);
+        refuse(heap, Some(segment.base), HeapRefusalReason::RangeOverlap);
         return;
     }
     let index = heap.segments.len() as u32;

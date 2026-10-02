@@ -1253,12 +1253,17 @@ mod nt_lfh {
         }
     }
 
-    /// One subsegment is one vote: its key stands only with a free slot
-    /// whose unused field is the bare mark (review I2).
+    /// One subsegment is one vote, and its second proof is its own blocks:
+    /// every block's `SubSegmentCode` decodes under the key (K1 fix round
+    /// 2). A subsegment none of whose free slots carries the bare mark walks;
+    /// one whose codes do not hold leaves the key unproven.
     #[test]
-    fn a_one_vote_lfh_key_needs_a_bare_marked_free_slot() {
+    fn a_one_vote_lfh_key_stands_on_its_blocks_codes() {
         for width in [HeapWidth::Bits32, HeapWidth::Bits64] {
-            let (laid, _, _) = laid(width, Break::NoBareMark);
+            let (busy, expected, _) = laid(width, Break::NoBareMark);
+            let heaps = walk(&busy);
+            assert_eq!(lfh_blocks(&heaps, busy.base), expected, "{width:?}");
+            let (laid, _, ss) = laid(width, Break::Code);
             let heaps = walk(&laid);
             assert!(lfh_blocks(&heaps, laid.base).is_empty(), "{width:?}");
             let heap = heaps
@@ -1266,13 +1271,18 @@ mod nt_lfh {
                 .iter()
                 .find(|h| h.base == laid.base)
                 .expect("found");
-            assert!(
-                heap.refusals
-                    .iter()
-                    .any(|r| r.reason == HeapRefusalReason::LfhKeyNotProven),
-                "{width:?}: {:?}",
-                heap.refusals
-            );
+            for (reason, at) in [
+                (HeapRefusalReason::LfhKeyNotProven, None),
+                (HeapRefusalReason::SubsegmentInvalid, Some(ss)),
+            ] {
+                assert!(
+                    heap.refusals
+                        .iter()
+                        .any(|r| r.reason == reason && r.at == at),
+                    "{width:?}: {:?}",
+                    heap.refusals
+                );
+            }
             // The budget the staged blocks took is given back: the walk
             // reports exactly the back end's blocks.
             assert_eq!(heaps.blocks().count(), heap.blocks.len());
@@ -1562,7 +1572,7 @@ mod nt_edges {
                 assert_eq!(heap.segments.len(), 1, "{width:?} case {n}");
             }
             // A valid second segment is walked; a third whose blocks are the
-            // second's range is refused (no byte walked twice).
+            // second's range is refused as an overlap (no byte walked twice).
             let layout = layout_of(width);
             let (mut laid, seg) = with_second_segment(width, sig, true, own);
             let seg3 = seg + 0x80;
@@ -1593,7 +1603,7 @@ mod nt_edges {
             assert!(
                 heap.refusals
                     .iter()
-                    .any(|r| r.reason == HeapRefusalReason::SegmentInvalid && r.at == Some(seg3)),
+                    .any(|r| r.reason == HeapRefusalReason::RangeOverlap && r.at == Some(seg3)),
                 "{width:?}: {:?}",
                 heap.refusals
             );
@@ -2969,6 +2979,142 @@ mod facade {
         assert!(matches!(heaps.place_at(0x5fff), HeapPlace::Gap(..)));
         assert_eq!(heaps.place_at(0x6000), HeapPlace::Outside);
         assert_eq!(heaps.place_at(0x1000), HeapPlace::Outside);
+    }
+
+    /// The last fallback for a world's `ntdll` is a record whose machine the
+    /// dump does not carry, never one whose header names another machine:
+    /// an ARM64 `ntdll` of build 26100 is not read as the x64 tables'
+    /// (K1 fix round 2).
+    #[test]
+    fn an_ntdll_of_another_machine_is_never_the_fallback() {
+        use super::super::ModuleRecord;
+        let laid = lay_out(&plain(HeapWidth::Bits32));
+        let mut memory = laid.memory.clone();
+        let arm64 = 0x7800_0000u64;
+        memory.map(arm64, vec![0; 0x200]);
+        memory.write(arm64, b"MZ");
+        memory.write(arm64 + 0x3c, &0x80u32.to_le_bytes());
+        memory.write(arm64 + 0x80, b"PE\0\0");
+        memory.write(arm64 + 0x84, &0xAA64u16.to_le_bytes());
+        let record = |base: u64| ModuleRecord {
+            path: "C:\\Windows\\System32\\ntdll.dll".to_string(),
+            base,
+            size: 0x3000,
+            version: Some([10, 0, 26100, 7920]),
+            timestamp: None,
+        };
+        let never = Checkpoint::never();
+        let walk = |modules: &[ModuleRecord]| {
+            super::super::discover::walk_all(&memory, &[], modules, &HeapWalkLimits::new(), &never)
+                .expect("no probe")
+        };
+        let found = |heaps: &DumpHeaps| heaps.heaps.iter().any(|h| h.base == laid.base);
+        // Only an ARM64 ntdll: no build for either world, nothing scanned.
+        assert!(!found(&walk(&[record(arm64)])));
+        // A record the dump does not carry (no machine to read) is the
+        // fallback.
+        assert!(found(&walk(&[record(arm64), record(0x6600_0000)])));
+    }
+
+    /// A revision of build 26100 other than the measured one is walked with
+    /// the tables and named in a note (`PE0167`); the measured one is not.
+    #[test]
+    fn an_unmeasured_revision_is_noted() {
+        for width in [HeapWidth::Bits32, HeapWidth::Bits64] {
+            let laid = lay_out(&plain(width));
+            let later = walk_as(&laid, Some([10, 0, 26100, 8037]), Some(0x1111_2222));
+            assert_eq!(reported(&later, laid.base), laid.expected);
+            let notes = later.notes.by_code("PE0167");
+            assert_eq!(notes.len(), 1, "{width:?}: {:?}", later.notes);
+            assert_eq!(notes[0].severity, crate::diagnostics::Severity::Note);
+            assert!(
+                notes[0].message.contains("26100.8037"),
+                "{}",
+                notes[0].message
+            );
+            let measured = walk_as(&laid, Some([10, 0, 26100, 7920]), None);
+            assert!(measured.notes.is_empty(), "{:?}", measured.notes);
+            // Judged by timestamp alone: a measured file, no note.
+            assert!(walk_as(&laid, None, Some(0x5FFC_11EB)).notes.is_empty());
+        }
+    }
+
+    /// The heap ceiling in a WOW64 dump: the heaps are ordered by world
+    /// before the ceiling cuts, and each world that lost heaps says so
+    /// (K1 fix round 2).
+    #[test]
+    fn the_heap_ceiling_cuts_after_the_worlds_are_ordered_and_names_each_world() {
+        use super::super::{HeapLimit, walk_bytes_with_limits};
+        let ntdll = [("ntdll.dll".to_string(), 0x0000_7ff0_0000_0000u64, 0x1000u64)];
+        let mut memory = Synthetic::default();
+        // 64-bit heaps at lower addresses than the 32-bit ones, so the scan
+        // meets them first.
+        for i in 0..3u64 {
+            let (base, bytes) = nt_heap_region(HeapWidth::Bits64, 0x0100_0000 + i * 0x10_0000);
+            memory.map(base, bytes);
+            let (base, bytes) = nt_heap_region(HeapWidth::Bits32, 0x4000_0000 + i * 0x10_0000);
+            memory.map(base, bytes);
+        }
+        let count = |heaps: &DumpHeaps, width: HeapWidth| {
+            heaps.heaps.iter().filter(|h| h.width == width).count()
+        };
+        let limits = HeapWalkLimits::new().with_max_heaps(4);
+        let heaps = walk_bytes_with_limits(&memory, None, &ntdll, &limits);
+        assert_eq!(count(&heaps, HeapWidth::Bits32), 3);
+        assert_eq!(count(&heaps, HeapWidth::Bits64), 1);
+        let reached = |w: HeapWidth| {
+            heaps.refusals.iter().any(|(width, r)| {
+                *width == w
+                    && r.reason
+                        == HeapRefusalReason::LimitReached {
+                            limit: HeapLimit::Heaps,
+                            reached: 4,
+                        }
+            })
+        };
+        assert!(reached(HeapWidth::Bits64), "{:?}", heaps.refusals);
+        assert!(!reached(HeapWidth::Bits32), "{:?}", heaps.refusals);
+        // A ceiling that cuts into the 32-bit world: both worlds lost heaps.
+        let limits = HeapWalkLimits::new().with_max_heaps(2);
+        let heaps = walk_bytes_with_limits(&memory, None, &ntdll, &limits);
+        assert_eq!(count(&heaps, HeapWidth::Bits32), 2);
+        assert_eq!(count(&heaps, HeapWidth::Bits64), 0);
+        let worlds: Vec<HeapWidth> = heaps
+            .refusals
+            .iter()
+            .filter(|(_, r)| matches!(r.reason, HeapRefusalReason::LimitReached { .. }))
+            .map(|(w, _)| *w)
+            .collect();
+        assert_eq!(worlds, vec![HeapWidth::Bits32, HeapWidth::Bits64]);
+    }
+
+    /// `UnknownLayout`'s sentence says whether the dump recorded a version,
+    /// whatever the timestamp (K1 fix round 2).
+    #[test]
+    fn the_unknown_layout_sentence_follows_the_recorded_version() {
+        let unknown = |major, build, ntdll_timestamp| HeapRefusalReason::UnknownLayout {
+            major,
+            minor: 0,
+            build,
+            ntdll_timestamp,
+        };
+        let versioned = unknown(10, 22621, None).to_string();
+        assert!(versioned.contains("10.0.22621"), "{versioned}");
+        assert!(!versioned.contains("no version"), "{versioned}");
+        let stamped = unknown(0, 0, Some(0x0BAD_0BAD)).to_string();
+        assert!(stamped.contains("no version"), "{stamped}");
+        assert!(stamped.contains("0x0bad0bad"), "{stamped}");
+        assert!(!stamped.contains("0.0.0"), "{stamped}");
+        let both = unknown(10, 22621, Some(0x1234_5678)).to_string();
+        assert!(
+            both.contains("10.0.22621") && both.contains("0x12345678"),
+            "{both}"
+        );
+        let neither = unknown(0, 0, None).to_string();
+        assert!(
+            neither.contains("no version") && neither.contains("no ntdll"),
+            "{neither}"
+        );
     }
 
     /// Each world is judged by its own `ntdll` (by the machine its header

@@ -359,12 +359,20 @@ fn ntdll_of<'m>(
 }
 
 /// The identity of the world's `ntdll`: its own, else the other world's
-/// (one system ships both from one build), else none.
+/// (one system ships both from one build), else a record whose machine the
+/// dump does not carry (its header not captured), else none. A record whose
+/// header names another machine (an ARM64 `ntdll`) is never taken: its
+/// build number says nothing about these tables (K1 fix round 2).
 fn identity_of(bytes: &dyn HeapBytes, modules: &[ModuleRecord], ptr: u64) -> NtdllIdentity {
     let other = if ptr == 8 { 4 } else { 8 };
     ntdll_of(bytes, modules, ptr)
         .or_else(|| ntdll_of(bytes, modules, other))
-        .or_else(|| modules.iter().find(|m| is_ntdll(&m.path)))
+        .or_else(|| {
+            let r = Reader::new(bytes, ptr);
+            modules
+                .iter()
+                .find(|m| is_ntdll(&m.path) && machine(&r, m.base).is_none())
+        })
         .map(|m| NtdllIdentity {
             version: m.version,
             timestamp: m.timestamp,
@@ -425,6 +433,25 @@ pub(crate) fn walk_all(
     // list, so a dump without a usable TEB is still scanned when its
     // `ntdll` is known.
     let accepted = [4u64, 8].map(|ptr| identity_of(bytes, modules, ptr).accepted());
+    // An accepted build at a revision the tables were not measured on is
+    // walked, and named once per ntdll.
+    let mut notes = crate::diagnostics::Diagnostics::new();
+    let mut noted: Vec<[u16; 4]> = Vec::new();
+    for ptr in [4u64, 8] {
+        if let Some(v) = identity_of(bytes, modules, ptr).unmeasured_revision()
+            && !noted.contains(&v)
+        {
+            noted.push(v);
+            notes.push(crate::diagnostics::Refusal::note(
+                "ntdll",
+                format!(
+                    "ntdll {}.{}.{}.{} is build {} at a revision the heap layout tables were not measured on; its heaps are walked with them, each head and block still proving itself",
+                    v[0], v[1], v[2], v[3], v[2]
+                ),
+                crate::diagnostics::HEAP_NTDLL_REVISION_UNMEASURED,
+            ));
+        }
+    }
     for world in &worlds {
         let ptr = world.width.pointer_bytes();
         let r = Reader::new(bytes, ptr);
@@ -505,20 +532,30 @@ pub(crate) fn walk_all(
             }
         }
     }
-    if found.len() > limits.max_heaps() {
-        found.truncate(limits.max_heaps());
-        refusals.push((
-            HeapWidth::Bits32,
-            HeapRefusal {
-                at: None,
-                reason: HeapRefusalReason::LimitReached {
-                    limit: HeapLimit::Heaps,
-                    reached: limits.max_heaps() as u64,
-                },
-            },
-        ));
-    }
+    // The worlds in order (32-bit first, each in discovery order) before the
+    // ceiling cuts, and one refusal for each world that lost heaps (K1 fix
+    // round 2: the cut used to fall before the sort, and was always filed
+    // under the 32-bit world).
     found.sort_by_key(|&(width, _, _, _)| width);
+    if found.len() > limits.max_heaps() {
+        let lost: BTreeSet<HeapWidth> = found[limits.max_heaps()..]
+            .iter()
+            .map(|&(width, _, _, _)| width)
+            .collect();
+        found.truncate(limits.max_heaps());
+        for width in lost {
+            refusals.push((
+                width,
+                HeapRefusal {
+                    at: None,
+                    reason: HeapRefusalReason::LimitReached {
+                        limit: HeapLimit::Heaps,
+                        reached: limits.max_heaps() as u64,
+                    },
+                },
+            ));
+        }
+    }
     let mut heaps = Vec::new();
     for (width, base, discovery, refused) in found {
         checkpoint.check()?;
@@ -535,7 +572,9 @@ pub(crate) fn walk_all(
         heap.gaps.sort_by_key(|gap| gap.start);
         super::crt::refine(&Reader::new(bytes, heap.width.pointer_bytes()), heap);
     }
-    checkpoint.finish(DumpHeaps::from_parts(heaps, refusals))
+    let mut out = DumpHeaps::from_parts(heaps, refusals);
+    out.notes = notes;
+    checkpoint.finish(out)
 }
 
 /// Every gap that says what the dump carries (`NotCaptured`, and the

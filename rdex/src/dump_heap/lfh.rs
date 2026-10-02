@@ -28,9 +28,12 @@
 //! owner's dump) then still decodes with the key the others proved.
 //!
 //! A key with **one vote** (a world with one subsegment) is accepted only
-//! with a second, independent proof (review I2): a free slot whose header's
-//! unused-byte field is exactly `0x80`, the LFH mark with no count, in a
-//! subsegment the key decoded. Otherwise it is
+//! with a second, independent proof (review I2): a subsegment whose every
+//! block's `SubSegmentCode` decodes under it (below), an equation the
+//! `EncodedOffsets` vote does not share (it holds the heap's base, not the
+//! LFH's, and each block's own address). Until K1 fix round 2 the second
+//! proof was a free slot carrying the bare mark `0x80`, which refused a
+//! fully busy subsegment for nothing. Otherwise it is
 //! [`HeapRefusalReason::LfhKeyNotProven`], and the subsegments' blocks are
 //! not reported.
 //!
@@ -236,8 +239,6 @@ pub(crate) fn derive_key(subs: &[Sub]) -> Option<(u32, usize)> {
 /// What walking one subsegment under a key gave.
 struct Walked {
     blocks: Vec<HeapBlock>,
-    /// A free slot whose unused-byte field is exactly the mark.
-    free_marked: bool,
 }
 
 /// Why a subsegment's walk stopped: a reason, or the block budget.
@@ -274,7 +275,7 @@ fn walk_sub(r: &Reader<'_>, sub: &Sub, key: u32, budget: usize) -> Result<Walked
     let header = layout.granularity;
     let min_unused = header - layout.entry_code;
     let mut blocks = Vec::new();
-    let mut free_marked = false;
+
     for i in 0..count {
         if blocks.len() == budget {
             return Err(Stopped::Budget);
@@ -312,7 +313,6 @@ fn walk_sub(r: &Reader<'_>, sub: &Sub, key: u32, budget: usize) -> Result<Walked
             }
             stride - unused
         } else {
-            free_marked |= unused == LFH_HEADER_MARK;
             stride - header
         };
         blocks.push(HeapBlock {
@@ -331,10 +331,7 @@ fn walk_sub(r: &Reader<'_>, sub: &Sub, key: u32, budget: usize) -> Result<Walked
             proof: BlockProof::LfhBitmap,
         });
     }
-    Ok(Walked {
-        blocks,
-        free_marked,
-    })
+    Ok(Walked { blocks })
 }
 
 /// A subsegment's blocks into its heap, or its refusal.
@@ -392,11 +389,11 @@ pub(crate) fn walk_front_ends(
             continue;
         };
         // Every subsegment under the key. A one-vote key is kept only if a
-        // free slot carries the bare mark, so its subsegments are staged
-        // until that is known; a key two or more agree on is committed as
-        // each subsegment walks (the blocks still in cache).
+        // subsegment walked whole under it (every block's code held), so its
+        // subsegments are staged until that is known; a key two or more agree
+        // on is committed as each subsegment walks (the blocks still in cache).
         let mut staged: Vec<(usize, Result<Walked, HeapRefusalReason>)> = Vec::new();
-        let mut free_marked = false;
+        let mut proven = false;
         for (s, sub) in subs.iter().enumerate() {
             if stride_check.tick() {
                 checkpoint.check()?;
@@ -408,7 +405,7 @@ pub(crate) fn walk_front_ends(
             };
             if let Ok(walked) = &result {
                 walk.budget -= walked.blocks.len();
-                free_marked |= walked.free_marked;
+                proven = true;
             }
             if votes < 2 {
                 staged.push((s, result));
@@ -416,7 +413,7 @@ pub(crate) fn walk_front_ends(
                 commit(&mut heaps[sub.heap], sub, result);
             }
         }
-        if votes < 2 && !free_marked {
+        if votes < 2 && !proven {
             // The key stands unproven; what each subsegment's own walk
             // found wrong is still said.
             for (s, result) in staged {

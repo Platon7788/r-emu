@@ -306,6 +306,7 @@ fn compare(label: &str, width: HeapWidth, witness: &Witness, dump: &Path, writer
     let mut busy = 0usize;
     let mut free = 0usize;
     let mut overheads = 0usize;
+    let mut spacings = 0usize;
     let mut uncommitted = 0usize;
     let mut unstable = 0usize;
     for &handle in &witness.heaps {
@@ -434,6 +435,49 @@ fn compare(label: &str, width: HeapWidth, witness: &Witness, dump: &Path, writer
                 report("block extra", format!("heap {handle:#x}: {block:?}"));
             }
         }
+        // The block size against HeapWalk's own positions (K1 fix round 2;
+        // `cbOverhead` is a byte, so the comparison above is modulo 256):
+        // for two back-end blocks HeapWalk lists one after the other, the
+        // block after the first in rdex's walk (its address the first's
+        // address plus its `block_size`) is the one HeapWalk lists next,
+        // unless it is a block HeapWalk does not list (internal). A walk
+        // whose `block_size` were off would put its next block elsewhere.
+        let backend: Vec<&HeapBlock> = heap
+            .blocks
+            .iter()
+            .filter(|b| matches!(b.origin, BlockOrigin::Backend { .. }))
+            .collect();
+        let position: BTreeMap<u64, usize> = backend
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| b.user_address.map(|user| (user, i)))
+            .collect();
+        let mut previous: Option<usize> = None;
+        for entry in witness.entries.iter().filter(|e| e.heap == handle) {
+            let listed = entry.flags & (PROCESS_HEAP_REGION | PROCESS_HEAP_UNCOMMITTED_RANGE) == 0
+                && !moved.contains(&entry.data);
+            let here = position.get(&entry.data).copied().filter(|_| listed);
+            if let (Some(i), Some(_)) = (previous, here) {
+                let (first, next) = (backend[i], backend.get(i + 1));
+                match next {
+                    Some(next) if matches!(next.state, BlockState::Internal(_)) => {}
+                    Some(next)
+                        if next.user_address == Some(entry.data)
+                            && first.address + first.block_size == next.address =>
+                    {
+                        spacings += 1;
+                    }
+                    other => report(
+                        "block size differs from HeapWalk's spacing",
+                        format!(
+                            "heap {handle:#x}: rdex {first:?} is followed by {other:?}; HeapWalk's next entry is at {:#x}",
+                            entry.data
+                        ),
+                    ),
+                }
+            }
+            previous = here;
+        }
         // Every uncommitted range HeapWalk names is a gap the heap names.
         for entry in witness.entries.iter().filter(|e| {
             e.heap == handle && e.flags & PROCESS_HEAP_UNCOMMITTED_RANGE != 0 && e.size != 0
@@ -556,7 +600,7 @@ fn compare(label: &str, width: HeapWidth, witness: &Witness, dump: &Path, writer
         eprintln!("{label}: {unstable} blocks changed between the walk and the dump, more than 16");
     }
     eprintln!(
-        "{label}: {} heaps listed by HeapWalk, {} blocks compared ({busy} busy, {free} free; {overheads} with HeapWalk's overhead), {uncommitted} uncommitted ranges, {unstable} unstable left out, {checked_fields} blocks' fields held to their proof, {differences} differences; walk took {elapsed:?}",
+        "{label}: {} heaps listed by HeapWalk, {} blocks compared ({busy} busy, {free} free; {overheads} with HeapWalk's overhead, {spacings} back-end sizes with its spacing), {uncommitted} uncommitted ranges, {unstable} unstable left out, {checked_fields} blocks' fields held to their proof, {differences} differences; walk took {elapsed:?}",
         witness.heaps.len(),
         compared_blocks
     );
