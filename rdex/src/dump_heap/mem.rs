@@ -262,3 +262,60 @@ impl HeapBytes for Synthetic {
         region.get((address - start) as usize..)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{HeapBytes, Reader, Regions};
+
+    #[test]
+    fn regions_read_across_a_seam_never_across_a_hole_and_drop_an_overlap() {
+        let a = [1u8; 0x10];
+        let b = [2u8; 0x10];
+        let c = [3u8; 0x10];
+        let overlap = [9u8; 0x10];
+        // `a` and `b` touch; `c` is after a hole; `overlap` overlaps `b`.
+        let regions = Regions::new(&[(0x1010, &b), (0x1000, &a), (0x1040, &c), (0x1018, &overlap)]);
+        assert_eq!(
+            regions.region_spans(),
+            vec![(0x1000, 0x10), (0x1010, 0x10), (0x1040, 0x10)]
+        );
+        let mut out = [0u8; 4];
+        assert!(regions.read_into(0x100e, &mut out));
+        assert_eq!(out, [1, 1, 2, 2]);
+        assert!(!regions.read_into(0x101e, &mut out), "into the hole");
+        assert!(!regions.read_into(0x0fff, &mut out), "before the first");
+        assert!(regions.read_into(0x104c, &mut out));
+        assert_eq!(out, [3; 4]);
+        assert!(!regions.read_into(0x104d, &mut out), "past the last");
+        assert_eq!(regions.bytes_from(0x1013), Some(&b[3..]));
+        assert_eq!(regions.bytes_from(0x1020), None);
+        assert_eq!(regions.bytes_from(0x104f), Some(&c[0xf..]));
+        assert_eq!(regions.bytes_from(0x1050), None);
+        // A region reaching the end of the address space is left out.
+        let edge = [0u8; 0x10];
+        assert!(
+            Regions::new(&[(u64::MAX - 4, &edge)])
+                .region_spans()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn captured_is_every_byte_and_nothing_else() {
+        let a = [0u8; 0x10];
+        let b = [0u8; 0x10];
+        let c = [0u8; 0x10];
+        let regions = Regions::new(&[(0x1000, &a), (0x1010, &b), (0x1040, &c)]);
+        let r = Reader::new(&regions, 8);
+        assert!(r.captured(0x1000, 0x20), "across the seam");
+        assert!(r.captured(0x1008, 0x18), "to the end of the second");
+        assert!(!r.captured(0x1008, 0x19), "one byte into the hole");
+        assert!(!r.captured(0x1020, 1), "in the hole");
+        assert!(r.captured(0x1040, 0x10));
+        assert!(!r.captured(0x1040, 0x11));
+        assert!(r.captured(0x1020, 0), "nothing asked, nothing missing");
+        assert!(!r.captured(u64::MAX, 2), "past the address space");
+        assert_eq!(r.slice(0x1004, 8), Some(&a[4..12]));
+        assert_eq!(r.slice(0x100c, 8), None, "one slice is one region");
+    }
+}

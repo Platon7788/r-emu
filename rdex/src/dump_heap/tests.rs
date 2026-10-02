@@ -1108,3 +1108,264 @@ mod nt_lfh {
         assert_eq!(LayoutFamily::Segment26200.name(), "segment-10.0.26200");
     }
 }
+
+/// The NT walker's edges (closing the mutation sweep's survivors in
+/// `nt.rs`): each field the layout validation reads, an unencoded heap,
+/// a second segment that is not one, and every way a list node ends.
+mod nt_edges {
+    use super::*;
+
+    const META32: u64 = 0x0300_0000;
+    const META64: u64 = 0x0000_0400_0000_0000;
+
+    fn meta(width: HeapWidth) -> u64 {
+        if width == HeapWidth::Bits64 {
+            META64
+        } else {
+            META32
+        }
+    }
+
+    fn heap_of(heaps: &DumpHeaps, base: u64) -> &super::super::Heap {
+        heaps.heaps.iter().find(|h| h.base == base).expect("found")
+    }
+
+    #[test]
+    fn each_field_the_layout_check_reads_is_needed() {
+        for width in [HeapWidth::Bits32, HeapWidth::Bits64] {
+            let layout = layout_of(width);
+            let base = lay_out(&plain(width)).base;
+            let first = base + layout.heap_size.div_ceil(layout.granularity) * layout.granularity;
+            let breaks: [(u64, u64); 6] = [
+                (layout.signature, 0x1234),
+                (layout.segment_signature, 0x1234),
+                (layout.segment_heap, base + 0x10),
+                (layout.segment_base, base + 0x10),
+                // FirstEntry at or below the heap, or at LastValidEntry.
+                (layout.segment_first_entry, base),
+                (layout.segment_first_entry, base + 0x1000_0000),
+            ];
+            for (offset, value) in breaks {
+                let mut laid = lay_out(&plain(width));
+                if offset == layout.signature || offset == layout.segment_signature {
+                    laid.memory
+                        .write(base + offset, &(value as u32).to_le_bytes());
+                } else {
+                    put_ptr(&mut laid.memory, layout, base + offset, value);
+                }
+                let heaps = walk(&laid);
+                let heap = heap_of(&heaps, base);
+                assert!(heap.blocks.is_empty(), "{width:?} {offset:#x}");
+                assert!(
+                    heap.refusals
+                        .iter()
+                        .any(|r| r.reason == HeapRefusalReason::UnknownLayout),
+                    "{width:?} {offset:#x}: {:?}",
+                    heap.refusals
+                );
+            }
+            // A first header of size zero, its checksum good: not a layout.
+            let mut laid = lay_out(&plain(width));
+            let zero = Entry {
+                size: 0,
+                flags: 1,
+                small_tag: 0,
+                previous_size: 0,
+                segment_offset: 0,
+                unused: 8,
+            };
+            let key = plain(width).key;
+            laid.memory
+                .write(first + layout.entry_code, &encode(zero, Some(key)));
+            let heaps = walk(&laid);
+            let heap = heap_of(&heaps, base);
+            assert!(
+                heap.refusals
+                    .iter()
+                    .any(|r| r.reason == HeapRefusalReason::UnknownLayout)
+            );
+        }
+    }
+
+    #[test]
+    fn an_unencoded_heap_walks_with_its_headers_as_they_are() {
+        for width in [HeapWidth::Bits32, HeapWidth::Bits64] {
+            let layout = layout_of(width);
+            let model = plain(width);
+            let mut laid = lay_out(&model);
+            laid.memory
+                .write(laid.base + layout.encode_flag_mask, &0u32.to_le_bytes());
+            for &(address, ..) in &laid.expected.clone() {
+                let at = address + layout.entry_code;
+                let mut raw = [0u8; 8];
+                assert!(super::super::mem::HeapBytes::read_into(
+                    &laid.memory,
+                    at,
+                    &mut raw
+                ));
+                for (b, k) in raw.iter_mut().zip(model.key) {
+                    *b ^= k;
+                }
+                raw[3] = 0x77; // a tag index, not a checksum, when unencoded
+                laid.memory.write(at, &raw);
+            }
+            let heaps = walk(&laid);
+            assert_eq!(reported(&heaps, laid.base), laid.expected, "{width:?}");
+        }
+    }
+
+    /// A second segment on the heap's list, at the meta page, with the
+    /// fields given; its first block range is `[first, last)`.
+    fn with_second_segment(
+        width: HeapWidth,
+        signature: u32,
+        owner_is_heap: bool,
+        first: impl Fn(u64, u64) -> (u64, u64),
+    ) -> (Laid, u64) {
+        let layout = layout_of(width);
+        let mut laid = lay_out(&plain(width));
+        let base = laid.base;
+        let seg = meta(width);
+        laid.memory.map(seg, vec![0; 0x1000]);
+        let m = &mut laid.memory;
+        m.write(seg + layout.segment_signature, &signature.to_le_bytes());
+        put_ptr(
+            m,
+            layout,
+            seg + layout.segment_heap,
+            if owner_is_heap { base } else { seg },
+        );
+        let (f, l) = first(seg, base);
+        put_ptr(m, layout, seg + layout.segment_first_entry, f);
+        put_ptr(m, layout, seg + layout.segment_last_valid_entry, l);
+        let ucr = seg + layout.segment_ucr_list;
+        put_ptr(m, layout, ucr, ucr);
+        put_ptr(m, layout, ucr + layout.ptr, ucr);
+        let head = base + layout.segment_list;
+        let node1 = base + layout.segment_list_entry;
+        let node2 = seg + layout.segment_list_entry;
+        put_ptr(m, layout, node1, node2);
+        put_ptr(m, layout, node2, head);
+        put_ptr(m, layout, node2 + layout.ptr, node1);
+        put_ptr(m, layout, head + layout.ptr, node2);
+        // Two busy blocks filling 0x40 bytes from `f`, when it is the
+        // segment's own range.
+        let g = layout.granularity;
+        let units = (0x20 / g) as u16;
+        let key = plain(width).key;
+        if f >= seg && f + 0x40 <= seg + 0x1000 {
+            for (k, at) in [f, f + 0x20].into_iter().enumerate() {
+                let entry = Entry {
+                    size: units,
+                    flags: 1,
+                    small_tag: 0,
+                    previous_size: if k == 0 { 0 } else { units },
+                    segment_offset: 1,
+                    unused: 8,
+                };
+                m.write(at + layout.entry_code, &encode(entry, Some(key)));
+            }
+        }
+        (laid, seg)
+    }
+
+    #[test]
+    fn a_second_segment_that_is_not_the_heap_s_is_refused_by_name() {
+        for width in [HeapWidth::Bits32, HeapWidth::Bits64] {
+            let sig = super::super::layout::SEGMENT_SIGNATURE;
+            let own = |seg: u64, _| (seg + 0x100, seg + 0x140);
+            let cases: Vec<(Laid, u64)> = vec![
+                with_second_segment(width, sig, false, own),
+                with_second_segment(width, 0x1234, true, own),
+                with_second_segment(width, sig, true, |seg, _| (seg - 0x10, seg + 0x100)),
+                with_second_segment(width, sig, true, |seg, _| (seg + 0x100, seg + 0x100)),
+            ];
+            for (n, (laid, seg)) in cases.into_iter().enumerate() {
+                let heaps = walk(&laid);
+                let heap = heap_of(&heaps, laid.base);
+                assert!(
+                    heap.refusals
+                        .iter()
+                        .any(|r| r.reason == HeapRefusalReason::SegmentInvalid && r.at == Some(seg)),
+                    "{width:?} case {n}: {:?}",
+                    heap.refusals
+                );
+                assert_eq!(heap.segments.len(), 1, "{width:?} case {n}");
+            }
+            // A valid second segment is walked; a third whose blocks are the
+            // second's range is refused (no byte walked twice).
+            let layout = layout_of(width);
+            let (mut laid, seg) = with_second_segment(width, sig, true, own);
+            let seg3 = seg + 0x80;
+            let m = &mut laid.memory;
+            m.write(seg3 + layout.segment_signature, &sig.to_le_bytes());
+            put_ptr(m, layout, seg3 + layout.segment_heap, laid.base);
+            put_ptr(m, layout, seg3 + layout.segment_first_entry, seg + 0x100);
+            put_ptr(
+                m,
+                layout,
+                seg3 + layout.segment_last_valid_entry,
+                seg + 0x140,
+            );
+            let ucr = seg3 + layout.segment_ucr_list;
+            put_ptr(m, layout, ucr, ucr);
+            put_ptr(m, layout, ucr + layout.ptr, ucr);
+            let head = laid.base + layout.segment_list;
+            let node2 = seg + layout.segment_list_entry;
+            let node3 = seg3 + layout.segment_list_entry;
+            put_ptr(m, layout, node2, node3);
+            put_ptr(m, layout, node3, head);
+            put_ptr(m, layout, node3 + layout.ptr, node2);
+            put_ptr(m, layout, head + layout.ptr, node3);
+            let heaps = walk(&laid);
+            let heap = heap_of(&heaps, laid.base);
+            assert_eq!(heap.segments.len(), 2, "{width:?}: {:?}", heap.refusals);
+            assert!(heap.blocks.iter().any(|b| b.address == seg + 0x100));
+            assert!(
+                heap.refusals
+                    .iter()
+                    .any(|r| r.reason == HeapRefusalReason::SegmentInvalid && r.at == Some(seg3)),
+                "{width:?}: {:?}",
+                heap.refusals
+            );
+        }
+    }
+
+    #[test]
+    fn a_list_node_ends_as_zero_filled_not_captured_or_broken() {
+        for width in [HeapWidth::Bits32, HeapWidth::Bits64] {
+            let layout = layout_of(width);
+            for (next, back_is_previous, expected) in [
+                (0u64, false, HeapRefusalReason::ZeroFilled),
+                (0, true, HeapRefusalReason::NotCaptured),
+                (1, false, HeapRefusalReason::ListBroken),
+            ] {
+                let mut laid = lay_out(&plain(width));
+                let base = laid.base;
+                let node = meta(width) + 0x500;
+                laid.memory.map(meta(width), vec![0; 0x1000]);
+                let node1 = base + layout.segment_list_entry;
+                let next = if next == 1 {
+                    base + layout.segment_list
+                } else {
+                    0
+                };
+                put_ptr(&mut laid.memory, layout, node1, node);
+                put_ptr(&mut laid.memory, layout, node, next);
+                put_ptr(
+                    &mut laid.memory,
+                    layout,
+                    node + layout.ptr,
+                    if back_is_previous { node1 } else { 0 },
+                );
+                let heaps = walk(&laid);
+                let heap = heap_of(&heaps, base);
+                assert!(
+                    heap.refusals.iter().any(|r| r.reason == expected),
+                    "{width:?} {expected:?}: {:?}",
+                    heap.refusals
+                );
+            }
+        }
+    }
+}
