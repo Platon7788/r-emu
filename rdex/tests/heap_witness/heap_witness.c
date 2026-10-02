@@ -20,6 +20,10 @@
 #include <dbghelp.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
+#ifdef _DEBUG
+#include <crtdbg.h>
+#endif
 
 #pragma comment(lib, "dbghelp.lib")
 
@@ -42,6 +46,15 @@ typedef struct {
 static Entry entries[MAX_ENTRIES];
 static HANDLE heaps[MAX_HEAPS];
 static char line[512];
+
+/* The debug CRT's blocks this witness made, and what each was asked for. */
+typedef struct {
+    void *p;
+    size_t size;
+    int use;
+} CrtBlock;
+static CrtBlock crt_blocks[16];
+static int crt_count;
 
 static int dump_mode(int argc, char **argv) {
     if (argc < 5) return 2;
@@ -132,6 +145,25 @@ int main(int argc, char **argv) {
 
     HeapSetInformation(NULL, HeapEnableTerminationOnCorruption, NULL, 0);
 
+#ifdef _DEBUG
+    /* The debug CRT (built with /MDd): malloc goes through _malloc_dbg, so
+     * each block carries a _CrtMemBlockHeader inside a process-heap block.
+     * Recorded here, with what was asked for, for the CRT leg. */
+    {
+        static const size_t sizes[] = {1, 13, 100, 1000, 5000, 70000};
+        for (int i = 0; i < 6; i++) {
+            void *p = malloc(sizes[i]);
+            crt_blocks[crt_count++] = (CrtBlock){p, sizes[i], 1};
+        }
+        void *gone = malloc(64);
+        free(gone);
+        void *client = _malloc_dbg(48, _CLIENT_BLOCK | (7 << 16), __FILE__, __LINE__);
+        crt_blocks[crt_count++] = (CrtBlock){client, 48, _CLIENT_BLOCK | (7 << 16)};
+        void *zeroed = calloc(10, 12);
+        crt_blocks[crt_count++] = (CrtBlock){zeroed, 120, 1};
+    }
+#endif
+
     /* The writer is started before the walk: creating a process allocates. */
     char event_name[64];
     sprintf_s(event_name, sizeof event_name, "Local\\rdex_k1_heap_witness_%lu", GetCurrentProcessId());
@@ -189,6 +221,12 @@ int main(int argc, char **argv) {
                             (unsigned long long)x->flags, (unsigned long long)x->committed,
                             (unsigned long long)x->uncommitted, (unsigned long long)x->first,
                             (unsigned long long)x->last);
+        WriteFile(out, line, len, &written, NULL);
+    }
+    for (int i = 0; i < crt_count; i++) {
+        int len = sprintf_s(line, sizeof line, "crt\t%llx\t%llx\t%x\n",
+                            (unsigned long long)(ULONG_PTR)crt_blocks[i].p,
+                            (unsigned long long)crt_blocks[i].size, crt_blocks[i].use);
         WriteFile(out, line, len, &written, NULL);
     }
     int len = sprintf_s(line, sizeof line, "done\t%d\n", n);

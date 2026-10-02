@@ -51,6 +51,7 @@
 //! count the dump declares. The walk is cancellable through
 //! [`ReadOptions`].
 
+mod crt;
 mod discover;
 pub(crate) mod layout;
 mod lfh;
@@ -401,6 +402,46 @@ impl fmt::Display for HeapRefusal {
     }
 }
 
+/// A debug CRT allocation's `_block_use` (its low half).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum CrtBlockUse {
+    /// `_FREE_BLOCK`: freed, kept by `_CRTDBG_DELAY_FREE_MEM_DF`.
+    Free,
+    /// `_NORMAL_BLOCK`: `malloc`.
+    Normal,
+    /// `_CRT_BLOCK`: the CRT's own.
+    Crt,
+    /// `_IGNORE_BLOCK`.
+    Ignore,
+    /// `_CLIENT_BLOCK`, with a subtype.
+    Client,
+}
+
+/// A busy heap block holding a debug CRT allocation (`_CrtMemBlockHeader`),
+/// recognised by its no-man's-land fill on both sides and a data size that
+/// fills the block exactly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub struct CrtDebugBlock {
+    /// The heap block's address ([`HeapBlock::address`]).
+    pub block: u64,
+    /// What `malloc` returned.
+    pub user_address: u64,
+    /// What `malloc` was asked for.
+    pub user_size: u64,
+    /// The block's use.
+    pub block_use: CrtBlockUse,
+    /// `_block_use`'s high half (a client block's subtype).
+    pub subtype: u16,
+    /// `_request_number`.
+    pub request: u32,
+    /// `_line_number`.
+    pub line: u32,
+}
+
 /// One heap of the process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -426,6 +467,9 @@ pub struct Heap {
     pub gaps: Vec<HeapGap>,
     /// What could not be walked.
     pub refusals: Vec<HeapRefusal>,
+    /// The busy blocks that hold a debug CRT allocation, ascending by
+    /// block: the program's own range inside each.
+    pub crt_debug_blocks: Vec<CrtDebugBlock>,
 }
 
 /// Every heap of a dump.

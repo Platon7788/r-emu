@@ -55,11 +55,15 @@ struct WalkEntry {
 struct Witness {
     heaps: Vec<u64>,
     entries: Vec<WalkEntry>,
+    /// `(pointer, size, _block_use)` of every debug CRT block the witness
+    /// made (a `/MDd` build).
+    crt: Vec<(u64, u64, u32)>,
 }
 
 fn parse(tsv: &str) -> Witness {
     let mut heaps = Vec::new();
     let mut entries = Vec::new();
+    let mut crt = Vec::new();
     let mut done = false;
     let hex = |s: &str| u64::from_str_radix(s, 16).unwrap_or_else(|_| panic!("hex field {s:?}"));
     for line in tsv.lines() {
@@ -73,6 +77,7 @@ fn parse(tsv: &str) -> Witness {
                 overhead: hex(fields[4]),
                 flags: hex(fields[6]),
             }),
+            "crt" => crt.push((hex(fields[1]), hex(fields[2]), hex(fields[3]) as u32)),
             "done" => done = true,
             _ => {}
         }
@@ -81,12 +86,21 @@ fn parse(tsv: &str) -> Witness {
         done,
         "the witness's walk file has no `done` line: it was cut short"
     );
-    Witness { heaps, entries }
+    Witness {
+        heaps,
+        entries,
+        crt,
+    }
 }
 
 /// Build the witness for `target` with the host's `cl.exe`, cached by the
 /// source's hash.
-fn build(target: &str, label: &str, segment_heap: bool) -> Result<PathBuf, String> {
+fn build(
+    target: &str,
+    label: &str,
+    segment_heap: bool,
+    debug_crt: bool,
+) -> Result<PathBuf, String> {
     let tool = cc::windows_registry::find_tool(target, "cl.exe")
         .ok_or_else(|| format!("no cl.exe for {target}"))?;
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/heap_witness/heap_witness.c");
@@ -94,6 +108,7 @@ fn build(target: &str, label: &str, segment_heap: bool) -> Result<PathBuf, Strin
     let mut hasher = Sha256::new();
     hasher.update(&bytes);
     hasher.update(tool.path().to_string_lossy().as_bytes());
+    hasher.update([u8::from(segment_heap), u8::from(debug_crt)]);
     let manifest =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/heap_witness/segment_heap.manifest");
     if segment_heap {
@@ -116,7 +131,12 @@ fn build(target: &str, label: &str, segment_heap: bool) -> Result<PathBuf, Strin
         command.env(k, v);
     }
     command.current_dir(&directory);
-    command.args(["/nologo", "/W3", "/MD", "/O1"]);
+    command.args([
+        "/nologo",
+        "/W3",
+        if debug_crt { "/MDd" } else { "/MD" },
+        "/O1",
+    ]);
     command.arg(format!("/Fo{}\\", directory.display()));
     command.arg(format!("/Fe{}", exe.display()));
     command.arg(&source);
@@ -284,6 +304,44 @@ fn compare(label: &str, width: HeapWidth, witness: &Witness, dump: &Path) -> usi
             }
         }
     }
+    // The debug CRT blocks the witness made.
+    let crt: BTreeMap<u64, &rdex::dump_heap::CrtDebugBlock> = heaps
+        .heaps
+        .iter()
+        .filter(|h| h.width == width)
+        .flat_map(|h| h.crt_debug_blocks.iter())
+        .map(|c| (c.user_address, c))
+        .collect();
+    let mut crt_matched = 0usize;
+    for &(pointer, size, block_use) in &witness.crt {
+        let expected_use = match block_use & 0xffff {
+            1 => rdex::dump_heap::CrtBlockUse::Normal,
+            4 => rdex::dump_heap::CrtBlockUse::Client,
+            other => panic!("the witness records no block use {other}"),
+        };
+        match crt.get(&pointer) {
+            Some(c)
+                if c.user_size == size
+                    && c.block_use == expected_use
+                    && u32::from(c.subtype) == block_use >> 16 =>
+            {
+                crt_matched += 1;
+            }
+            other => {
+                differences += 1;
+                eprintln!(
+                    "{label}: CRT block {pointer:#x} of {size:#x} (use {block_use:#x}): rdex {other:?}"
+                );
+            }
+        }
+    }
+    if !witness.crt.is_empty() {
+        eprintln!(
+            "{label}: {crt_matched} of {} debug CRT blocks refined to what malloc returned ({} recognised in all)",
+            witness.crt.len(),
+            crt.len()
+        );
+    }
     let listed: BTreeSet<u64> = witness.heaps.iter().copied().collect();
     for heap in heaps.heaps.iter().filter(|h| h.width == width) {
         if !listed.contains(&heap.base) {
@@ -309,12 +367,12 @@ fn compare(label: &str, width: HeapWidth, witness: &Witness, dump: &Path) -> usi
     differences
 }
 
-fn leg(target: &str, label: &str, width: HeapWidth, segment_heap: bool) {
+fn leg(target: &str, label: &str, width: HeapWidth, segment_heap: bool, debug_crt: bool) {
     if !cfg!(all(windows, target_arch = "x86_64")) {
         skip("not a Windows x86-64 host");
         return;
     }
-    let exe = match build(target, label, segment_heap) {
+    let exe = match build(target, label, segment_heap, debug_crt) {
         Ok(exe) => exe,
         Err(reason) => {
             skip(&reason);
@@ -424,12 +482,24 @@ fn the_layout_tables_are_this_hosts_ntdll_pdbs() {
 
 #[test]
 fn the_x64_witness_heaps_equal_heapwalk_block_for_block() {
-    leg("x86_64-pc-windows-msvc", "x64", HeapWidth::Bits64, false);
+    leg(
+        "x86_64-pc-windows-msvc",
+        "x64",
+        HeapWidth::Bits64,
+        false,
+        false,
+    );
 }
 
 #[test]
 fn the_wow64_x86_witness_heaps_equal_heapwalk_block_for_block() {
-    leg("i686-pc-windows-msvc", "x86", HeapWidth::Bits32, false);
+    leg(
+        "i686-pc-windows-msvc",
+        "x86",
+        HeapWidth::Bits32,
+        false,
+        false,
+    );
 }
 
 /// The same witness built with the segment-heap manifest: its process heap
@@ -442,6 +512,29 @@ fn the_x64_segment_heap_witness_heaps_equal_heapwalk_block_for_block() {
         "x86_64-pc-windows-msvc",
         "x64-segment",
         HeapWidth::Bits64,
+        true,
+        false,
+    );
+}
+
+/// The witness built with the debug CRT (`/MDd`), x64 and WOW64 x86: every
+/// `malloc`, `calloc` and `_malloc_dbg` block it recorded is a CRT debug
+/// block of rdex's walk with the same user pointer, size and use, besides
+/// the heap blocks equalling HeapWalk's as in the other legs.
+#[test]
+fn the_debug_crt_witness_blocks_are_refined_to_what_malloc_returned() {
+    leg(
+        "x86_64-pc-windows-msvc",
+        "x64-debug-crt",
+        HeapWidth::Bits64,
+        false,
+        true,
+    );
+    leg(
+        "i686-pc-windows-msvc",
+        "x86-debug-crt",
+        HeapWidth::Bits32,
+        false,
         true,
     );
 }

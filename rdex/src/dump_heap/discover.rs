@@ -395,6 +395,8 @@ pub(crate) fn walk_all(
     for heap in &mut out.heaps {
         heap.blocks.sort_by_key(|block| block.address);
         heap.gaps.sort_by_key(|gap| gap.start);
+        super::crt::refine(&Reader::new(bytes, heap.width.pointer_bytes()), heap);
+        checkpoint.check()?;
     }
     checkpoint.finish(out)
 }
@@ -421,6 +423,7 @@ fn walk_heap(
         blocks: Vec::new(),
         gaps: Vec::new(),
         refusals: Vec::new(),
+        crt_debug_blocks: Vec::new(),
     };
     match classify(bytes, ptr, base) {
         // Walked after every heap is classified: its keys are the world's.
