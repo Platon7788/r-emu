@@ -534,6 +534,12 @@ mod host_free {
     /// An x86 dump: system info `INTEL`, one thread listing `listed` with a
     /// `CONTEXT_X86`, the captured `ranges`, no module list.
     fn build(listed: u64, ranges: &[(u64, Vec<u8>)]) -> Vec<u8> {
+        build_threads(&[(TID, listed)], ranges)
+    }
+
+    /// [`build`] with one thread per `(id, listed TEB)`, each with a
+    /// `CONTEXT_X86`.
+    fn build_threads(threads: &[(u32, u64)], ranges: &[(u64, Vec<u8>)]) -> Vec<u8> {
         let stream_count = 3u32;
         let header = 32usize;
         let mut file = vec![0u8; header + 12 * stream_count as usize];
@@ -552,16 +558,18 @@ mod host_free {
         file.extend_from_slice(&context);
 
         let at = rva(&file);
-        file.extend_from_slice(&1u32.to_le_bytes());
-        for word in [TID, 0, 0, 0] {
-            file.extend_from_slice(&word.to_le_bytes());
+        file.extend_from_slice(&(threads.len() as u32).to_le_bytes());
+        for &(thread_id, listed) in threads {
+            for word in [thread_id, 0, 0, 0] {
+                file.extend_from_slice(&word.to_le_bytes());
+            }
+            file.extend_from_slice(&listed.to_le_bytes());
+            file.extend_from_slice(&0u64.to_le_bytes()); // stack start
+            file.extend_from_slice(&0u32.to_le_bytes()); // stack size
+            file.extend_from_slice(&0u32.to_le_bytes()); // stack rva
+            file.extend_from_slice(&(CONTEXT_X86_SIZE as u32).to_le_bytes());
+            file.extend_from_slice(&context_at.to_le_bytes());
         }
-        file.extend_from_slice(&listed.to_le_bytes());
-        file.extend_from_slice(&0u64.to_le_bytes()); // stack start
-        file.extend_from_slice(&0u32.to_le_bytes()); // stack size
-        file.extend_from_slice(&0u32.to_le_bytes()); // stack rva
-        file.extend_from_slice(&(CONTEXT_X86_SIZE as u32).to_le_bytes());
-        file.extend_from_slice(&context_at.to_le_bytes());
         directory.push((THREAD_LIST_STREAM, rva(&file) - at, at));
 
         let mut descriptors = Vec::new();
@@ -603,11 +611,18 @@ mod host_free {
     }
 
     /// The native 32-bit shape (a 32-bit writer on a 32-bit Windows, which
-    /// this host cannot run): a TEB32 listed, no TEB64 below it, no WOW64
-    /// module. One world, the other named absent.
+    /// this host cannot run): a TEB32 listed, the page where a TEB64 would
+    /// sit below it captured and holding none, no WOW64 module. One world,
+    /// the other named absent on that evidence.
     #[test]
     fn a_native_32_bit_dump_has_the_32_bit_world_only() {
-        let dump = build(TEB32, &[teb_page(TEB32, TebWidth::Bits32, PEB32)]);
+        let dump = build(
+            TEB32,
+            &[
+                (TEB64, vec![0u8; 0x1000]),
+                teb_page(TEB32, TebWidth::Bits32, PEB32),
+            ],
+        );
         let loader = load("native32", &dump);
         let blocks = loader.process_environment_blocks();
         assert_eq!(blocks.peb32(), Some(PEB32));
@@ -695,5 +710,114 @@ mod host_free {
             }),
             "{error:#}"
         );
+    }
+
+    /// Fix round 1, I1. L2's shape with a thread whose TEB is not captured:
+    /// the other threads prove the list holds TEB64s, so that thread's
+    /// listed address is a TEB64, and an x86 guest must not get it.
+    #[test]
+    fn an_uncaptured_teb_in_a_list_proven_to_hold_the_other_world_is_refused() {
+        const OTHER: u32 = 0x5678;
+        const OTHER_TEB64: u64 = 0x0040_0000;
+        let dump = build_threads(
+            &[(OTHER, TEB64), (TID, OTHER_TEB64)],
+            &[
+                teb_page(TEB64, TebWidth::Bits64, PEB64),
+                teb_page(TEB32, TebWidth::Bits32, PEB32),
+            ],
+        );
+        let loader = load("listed-other-world-uncaptured", &dump);
+        let error = loader.get_thread_context(TID).unwrap_err();
+        assert!(
+            matches!(
+                error.downcast_ref::<TebRefusal>(),
+                Some(TebRefusal::SiblingNotProven {
+                    listed: OTHER_TEB64,
+                    listed_width: TebWidth::Bits64,
+                    ..
+                })
+            ),
+            "{error:#}"
+        );
+        // The proven thread still answers.
+        assert_eq!(loader.get_thread_context(OTHER).unwrap().teb, TEB32);
+    }
+
+    /// Fix round 1, I2. A thread whose TEB is refused keeps its registers
+    /// and its call stack: the unwinder never reads the TEB.
+    #[test]
+    fn a_thread_with_a_refused_teb_still_has_its_call_stack() {
+        let dump = build(TEB64, &[teb_page(TEB64, TebWidth::Bits64, PEB64)]);
+        let loader = load("refused-teb-call-stack", &dump);
+        assert!(loader.get_teb_address().is_err(), "the TEB is refused");
+        let frames = loader.call_stack_of(TID, 8);
+        assert!(frames.is_ok(), "{:#}", frames.unwrap_err());
+        assert!(
+            loader
+                .thread_stacks_all(8)
+                .iter()
+                .any(|(thread, _)| *thread == TID),
+            "thread_stacks_all left the thread out"
+        );
+    }
+
+    /// Fix round 1, M1. `child_overlay.dmp`'s shape written as
+    /// `MiniDumpNormal`: a TEB32 listed and not captured. Nothing proves
+    /// there is no 64-bit world, so it is not `NoSuchWorld`.
+    #[test]
+    fn an_uncaptured_teb_is_not_evidence_that_a_world_is_absent() {
+        let dump = build(TEB32, &[]);
+        let loader = load("absent-without-evidence", &dump);
+        let blocks = loader.process_environment_blocks();
+        for answer in [&blocks.bits32, &blocks.bits64] {
+            assert_eq!(
+                answer,
+                &Err(TebRefusal::NotCaptured {
+                    thread_id: TID,
+                    teb: TEB32
+                })
+            );
+        }
+    }
+
+    /// Fix round 1, M3. A dump with an empty thread list: the refusal is
+    /// `NoThreads`, through the downcast every door promises.
+    #[test]
+    fn no_threads_is_the_typed_refusal_of_get_teb_address() {
+        let dump = build_threads(&[], &[]);
+        let loader = load("no-threads", &dump);
+        let error = loader.get_teb_address().unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<TebRefusal>(),
+            Some(&TebRefusal::NoThreads),
+            "{error:#}"
+        );
+    }
+
+    /// Fix round 1, WOW64 classification. `child_overlay.dmp`'s shape: an
+    /// x86 dump listing TEB32s whose TEB64 siblings prove, with no WOW64
+    /// support module in the list (here, no module list): WOW64 by its
+    /// TEBs.
+    #[test]
+    fn a_proven_sibling_teb_makes_the_dump_wow64() {
+        let dump = build(
+            TEB32,
+            &[
+                teb_page(TEB64, TebWidth::Bits64, PEB64),
+                teb_page(TEB32, TebWidth::Bits32, PEB32),
+            ],
+        );
+        let loader = load("wow64-by-teb", &dump);
+        assert_eq!(loader.wow64_view(), rdex::Wow64View::Emulated32);
+        // And a native one stays native.
+        let dump = build(
+            TEB32,
+            &[
+                (TEB64, vec![0u8; 0x1000]),
+                teb_page(TEB32, TebWidth::Bits32, PEB32),
+            ],
+        );
+        let loader = load("native-by-teb", &dump);
+        assert_eq!(loader.wow64_view(), rdex::Wow64View::Native);
     }
 }
