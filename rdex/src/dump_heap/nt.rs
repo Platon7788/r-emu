@@ -5,14 +5,14 @@
 
 use std::collections::{BTreeMap, HashSet};
 
+use super::discover::Walk;
 use super::layout::{ENCODE_HEADERS, HEAP_SIGNATURE, NtLayout, SEGMENT_SIGNATURE};
 use super::mem::Reader;
 use super::{
-    BlockOrigin, BlockProof, BlockState, HeapBlock, HeapGap, HeapGapKind, HeapRefusal,
+    BlockOrigin, BlockProof, BlockState, HeapBlock, HeapGap, HeapGapKind, HeapLimit, HeapRefusal,
     HeapRefusalReason, HeapSegment, InternalKind,
 };
-use crate::cancel::{Cancelled, Checkpoint, PER_READ};
-use crate::limits::{MAX_HEAP_BLOCKS, MAX_HEAP_LIST_NODES, MAX_HEAP_SEGMENTS};
+use crate::cancel::{Cancelled, PER_READ};
 
 /// `_HEAP_ENTRY.Flags`: the block is allocated.
 pub(crate) const FLAG_BUSY: u8 = 0x01;
@@ -31,18 +31,16 @@ pub(crate) struct Entry {
     pub unused: u8,
 }
 
-/// Decode the eight bytes of a `_HEAP_ENTRY` with the heap's key (when it
-/// has one) and check the checksum the encoding carries: `SmallTagIndex` is
-/// the XOR of the first three bytes. `None` when the checksum fails.
-pub(crate) fn decode(raw: [u8; 8], key: Option<[u8; 8]>) -> Option<Entry> {
+/// Decode the eight bytes of a `_HEAP_ENTRY` with the heap's key and check
+/// the checksum the encoding carries: `SmallTagIndex` is the XOR of the
+/// first three bytes. `None` when the checksum fails.
+pub(crate) fn decode(raw: [u8; 8], key: [u8; 8]) -> Option<Entry> {
     let mut b = raw;
-    if let Some(key) = key {
-        for (byte, k) in b.iter_mut().zip(key) {
-            *byte ^= k;
-        }
-        if b[0] ^ b[1] ^ b[2] != b[3] {
-            return None;
-        }
+    for (byte, k) in b.iter_mut().zip(key) {
+        *byte ^= k;
+    }
+    if b[0] ^ b[1] ^ b[2] != b[3] {
+        return None;
     }
     Some(Entry {
         size: u16::from_le_bytes([b[0], b[1]]),
@@ -80,14 +78,17 @@ pub(crate) fn encode(entry: Entry, key: Option<[u8; 8]>) -> [u8; 8] {
 /// What validating a heap's head found.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct HeapHead {
-    /// The header key, when `EncodeFlagMask` says headers are encoded.
-    pub key: Option<[u8; 8]>,
+    /// The header key (`_HEAP.Encoding`).
+    pub key: [u8; 8],
     pub front_end_type: u8,
 }
 
 /// Whether `layout` describes the heap at `base`: its signature, the
 /// segment signature and both self-pointers of its first segment, and the
-/// first block header's checksum. The refusal says which.
+/// first block header's checksum. The refusal says which: `HeadInvalid`
+/// for a head that does not hold, `UnencodedHeap` for a head that holds
+/// with headers no checksum proves (review I1: not walked until a witness
+/// covers it).
 pub(crate) fn validate_heap(
     r: &Reader<'_>,
     layout: &NtLayout,
@@ -110,29 +111,27 @@ pub(crate) fn validate_heap(
         return Err(if zeroed {
             HeapRefusalReason::ZeroFilled
         } else {
-            HeapRefusalReason::UnknownLayout
+            HeapRefusalReason::HeadInvalid
         });
     }
     let mask = read32(layout.encode_flag_mask).ok_or(HeapRefusalReason::NotCaptured)?;
-    let key = if mask & ENCODE_HEADERS != 0 {
-        let at =
-            field(layout.encoding + layout.entry_code).ok_or(HeapRefusalReason::UnknownLayout)?;
-        Some(r.read::<8>(at).ok_or(HeapRefusalReason::NotCaptured)?)
-    } else {
-        None
-    };
+    if mask & ENCODE_HEADERS == 0 {
+        return Err(HeapRefusalReason::UnencodedHeap);
+    }
+    let at = field(layout.encoding + layout.entry_code).ok_or(HeapRefusalReason::HeadInvalid)?;
+    let key = r.read::<8>(at).ok_or(HeapRefusalReason::NotCaptured)?;
     let first = read_ptr(layout.segment_first_entry).ok_or(HeapRefusalReason::NotCaptured)?;
     let last = read_ptr(layout.segment_last_valid_entry).ok_or(HeapRefusalReason::NotCaptured)?;
     if first <= base || first >= last {
-        return Err(HeapRefusalReason::UnknownLayout);
+        return Err(HeapRefusalReason::HeadInvalid);
     }
     let raw = first
         .checked_add(layout.entry_code)
         .and_then(|at| r.read::<8>(at))
         .ok_or(HeapRefusalReason::NotCaptured)?;
     match decode(raw, key) {
-        Some(entry) if entry.size != 0 => {}
-        _ => return Err(HeapRefusalReason::UnknownLayout),
+        Some(entry) if entry.size != 0 && raw != [0; 8] => {}
+        _ => return Err(HeapRefusalReason::HeadInvalid),
     }
     let front_end_type = field(layout.front_end_heap_type)
         .and_then(|at| r.u8(at))
@@ -145,11 +144,12 @@ pub(crate) fn validate_heap(
 
 /// What one walk of a dump has already visited, so that no byte is walked
 /// twice however the metadata points: every list node any list has
-/// visited, and every segment range whose blocks were walked. A real heap
-/// never shares a list node between two lists or a block range between two
-/// segments; a dump that does is refused there (`ListBroken`,
-/// `SegmentInvalid`) rather than walked again, which keeps the walk linear
-/// in the captured bytes.
+/// visited, and every range (a segment, a virtual or large block) whose
+/// bytes the walk reported. A real heap never shares a list node between
+/// two lists or a range between two owners; a dump that does is refused
+/// there (`ListBroken`, `SegmentInvalid`, `RangeOverlap`) rather than walked
+/// again, which keeps the walk linear in the captured bytes and the
+/// result's ranges disjoint.
 #[derive(Default)]
 pub(crate) struct Claims {
     nodes: HashSet<u64>,
@@ -163,8 +163,11 @@ impl Claims {
     }
 
     /// Claim `[start, end)`, or `false` when it overlaps a range claimed
-    /// before.
+    /// before (an empty range claims nothing and overlaps nothing).
     pub(crate) fn claim_range(&mut self, start: u64, end: u64) -> bool {
+        if start >= end {
+            return true;
+        }
         if let Some((_, &previous_end)) = self.ranges.range(..end).next_back()
             && previous_end > start
         {
@@ -176,14 +179,14 @@ impl Claims {
 }
 
 /// The nodes of a `LIST_ENTRY` list headed at `head`, in `Flink` order,
-/// each node's `Blink` checked against its predecessor; at most `limit`.
-/// A node visited before (by this list or any other of the walk, see
-/// [`Claims`]), a broken back-link or an uncaptured node is a refusal after
-/// the nodes before it.
+/// each node's `Blink` checked against its predecessor; at most `cap.1`,
+/// past which the refusal names `cap.0`. A node visited before (by this
+/// list or any other of the walk, see [`Claims`]), a broken back-link or an
+/// uncaptured node is a refusal after the nodes before it.
 pub(crate) fn walk_list(
     r: &Reader<'_>,
     head: u64,
-    limit: usize,
+    cap: (HeapLimit, usize),
     claims: &mut Claims,
 ) -> (Vec<u64>, Option<HeapRefusal>) {
     let mut nodes = Vec::new();
@@ -208,8 +211,12 @@ pub(crate) fn walk_list(
                 reason,
             })
         };
-        if nodes.len() >= limit.min(MAX_HEAP_LIST_NODES) {
-            return (nodes, refuse(link, HeapRefusalReason::LimitReached));
+        if nodes.len() >= cap.1 {
+            let reason = HeapRefusalReason::LimitReached {
+                limit: cap.0,
+                reached: nodes.len() as u64,
+            };
+            return (nodes, refuse(link, reason));
         }
         if !seen.insert(link) {
             return (nodes, refuse(link, HeapRefusalReason::ListBroken));
@@ -242,22 +249,24 @@ pub(crate) struct Backend {
 }
 
 /// Walk every segment of the heap at `base` and its virtual blocks.
-/// `budget` is the blocks the dump may still report
-/// ([`MAX_HEAP_BLOCKS`] over the whole walk).
 pub(crate) fn walk_backend(
     r: &Reader<'_>,
     layout: &NtLayout,
     base: u64,
     head: &HeapHead,
-    budget: &mut usize,
-    claims: &mut Claims,
-    checkpoint: &Checkpoint<'_>,
+    walk: &mut Walk<'_, '_>,
 ) -> Result<Backend, Cancelled> {
     let mut out = Backend::default();
+    let checkpoint = walk.checkpoint;
     let Some(list_head) = Reader::at(base, layout.segment_list) else {
         return Ok(out);
     };
-    let (nodes, refusal) = walk_list(r, list_head, MAX_HEAP_SEGMENTS, claims);
+    let (nodes, refusal) = walk_list(
+        r,
+        list_head,
+        walk.limits.list_cap(HeapLimit::Segments),
+        &mut walk.claims,
+    );
     out.refusals.extend(refusal);
     let mut stride = checkpoint.stride(PER_READ);
     for node in nodes {
@@ -290,7 +299,7 @@ pub(crate) fn walk_backend(
             });
             continue;
         };
-        if first < segment || first >= last || !claims.claim_range(first, last) {
+        if first < segment || first >= last || !walk.claims.claim_range(segment, last) {
             out.refusals.push(HeapRefusal {
                 at: Some(segment),
                 reason: HeapRefusalReason::SegmentInvalid,
@@ -303,9 +312,21 @@ pub(crate) fn walk_backend(
             first_block: first,
             end: last,
         });
+        if first > segment {
+            out.gaps.push(HeapGap {
+                start: segment,
+                end: first,
+                kind: HeapGapKind::SegmentHeader,
+            });
+        }
         // The segment's uncommitted ranges, by address.
         let (ucr_nodes, ucr_refusal) = match Reader::at(segment, layout.segment_ucr_list) {
-            Some(head) => walk_list(r, head, MAX_HEAP_LIST_NODES, claims),
+            Some(head) => walk_list(
+                r,
+                head,
+                walk.limits.list_cap(HeapLimit::ListNodes),
+                &mut walk.claims,
+            ),
             None => (Vec::new(), None),
         };
         let mut ucrs: Vec<(u64, u64)> = Vec::new();
@@ -340,7 +361,7 @@ pub(crate) fn walk_backend(
             first,
             last,
             &ucrs,
-            budget,
+            walk,
             &mut stride,
             &mut out,
         );
@@ -348,7 +369,7 @@ pub(crate) fn walk_backend(
             checkpoint.check()?;
         }
     }
-    walk_virtual_blocks(r, layout, base, head, budget, claims, &mut stride, &mut out);
+    walk_virtual_blocks(r, layout, base, head, walk, &mut stride, &mut out);
     Ok(out)
 }
 
@@ -366,7 +387,7 @@ fn walk_segment(
     first: u64,
     last: u64,
     ucrs: &[(u64, u64)],
-    budget: &mut usize,
+    walk: &mut Walk<'_, '_>,
     stride: &mut crate::cancel::Stride<'_, '_>,
     out: &mut Backend,
 ) {
@@ -413,8 +434,8 @@ fn walk_segment(
                 },
             });
         };
-        if *budget == 0 {
-            stop(HeapRefusalReason::LimitReached, at, out);
+        if walk.budget == 0 {
+            stop(walk.blocks_reached(), at, out);
             return;
         }
         let Some(raw) = at
@@ -464,76 +485,88 @@ fn walk_segment(
             continue;
         }
         let header = layout.granularity;
-        let (state, user_size) = if entry.flags & FLAG_BUSY != 0 {
+        let (state, user) = if entry.flags & FLAG_BUSY != 0 {
             let unused = u64::from(entry.unused);
             if entry.flags & FLAG_INTERNAL != 0 {
                 // The heap manager's own allocation (LFH metadata, the
                 // lookup lists): HeapWalk does not list it.
-                (BlockState::Internal(InternalKind::Allocator), size - header)
+                (BlockState::Internal(InternalKind::Allocator), None)
             } else if unused < header - layout.entry_code {
                 // No allocation can leave fewer unused bytes than the part
-                // of the header it cannot use: the heap's own marker
-                // (measured: the last block before an uncommitted range).
-                (BlockState::Internal(InternalKind::Marker), size - header)
+                // of the header it cannot use: the heap's own marker, which
+                // is measured directly before an uncommitted range or the
+                // segment's end and nowhere else (review minor).
+                if end != resync {
+                    stop(HeapRefusalReason::UnusedBytesInvalid, at, out);
+                    at = resync;
+                    previous = None;
+                    continue;
+                }
+                (BlockState::Internal(InternalKind::Marker), None)
             } else if unused > size {
                 stop(HeapRefusalReason::UnusedBytesInvalid, at, out);
                 at = resync;
                 previous = None;
                 continue;
             } else {
-                (BlockState::Busy, size - unused)
+                (BlockState::Busy, Some((at + header, size - unused)))
             }
         } else {
             // What HeapWalk reports for a free block: the bytes past the
             // free-list links (`_HEAP_FREE_ENTRY`, two units).
-            (BlockState::Free, size.saturating_sub(2 * header))
-        };
-        let user_address = if state != BlockState::Free {
-            at.saturating_add(header)
-        } else {
-            at.saturating_add(2 * header)
+            (
+                BlockState::Free,
+                Some((
+                    at.saturating_add(2 * header),
+                    size.saturating_sub(2 * header),
+                )),
+            )
         };
         out.blocks.push(HeapBlock {
             address: at,
-            user_address,
-            user_size,
+            user_address: user.map(|(address, _)| address),
+            user_size: user.map(|(_, size)| size),
             block_size: size,
             state,
             origin: BlockOrigin::Backend { segment },
             proof: BlockProof::HeaderChecksum,
         });
-        *budget -= 1;
+        walk.budget -= 1;
         previous = Some(entry.size);
         at = end;
     }
 }
 
 /// The heap's `VirtualAllocdBlocks`: each a `_HEAP_VIRTUAL_ALLOC_ENTRY`
-/// whose `BusyBlock` header decodes and whose sizes agree.
-#[allow(clippy::too_many_arguments)]
+/// whose `BusyBlock` header decodes and whose sizes agree, and whose range
+/// no other part of the walk holds.
 fn walk_virtual_blocks(
     r: &Reader<'_>,
     layout: &NtLayout,
     base: u64,
     head: &HeapHead,
-    budget: &mut usize,
-    claims: &mut Claims,
+    walk: &mut Walk<'_, '_>,
     stride: &mut crate::cancel::Stride<'_, '_>,
     out: &mut Backend,
 ) {
     let Some(list_head) = Reader::at(base, layout.virtual_allocd_blocks) else {
         return;
     };
-    let (nodes, refusal) = walk_list(r, list_head, MAX_HEAP_LIST_NODES, claims);
+    let (nodes, refusal) = walk_list(
+        r,
+        list_head,
+        walk.limits.list_cap(HeapLimit::ListNodes),
+        &mut walk.claims,
+    );
     out.refusals.extend(refusal);
     for entry_at in nodes {
         if stride.tick() {
             return;
         }
-        if *budget == 0 {
+        if walk.budget == 0 {
             out.refusals.push(HeapRefusal {
                 at: Some(entry_at),
-                reason: HeapRefusalReason::LimitReached,
+                reason: walk.blocks_reached(),
             });
             return;
         }
@@ -565,20 +598,29 @@ fn walk_virtual_blocks(
             });
             continue;
         };
+        let Some(end) = entry_at.checked_add(commit) else {
+            out.refusals.push(HeapRefusal {
+                at: Some(entry_at),
+                reason: HeapRefusalReason::VirtualBlockInvalid,
+            });
+            continue;
+        };
+        if !walk.claims.claim_range(entry_at, end) {
+            out.refusals.push(HeapRefusal {
+                at: Some(entry_at),
+                reason: HeapRefusalReason::RangeOverlap,
+            });
+            continue;
+        }
         out.blocks.push(HeapBlock {
             address: entry_at,
-            user_address: entry_at.saturating_add(layout.vae_size),
-            user_size,
+            user_address: Some(entry_at.saturating_add(layout.vae_size)),
+            user_size: Some(user_size),
             block_size: commit,
             state: BlockState::Busy,
             origin: BlockOrigin::VirtualAlloc,
             proof: BlockProof::VirtualAllocList,
         });
-        *budget -= 1;
+        walk.budget -= 1;
     }
-}
-
-/// The `MAX_HEAP_BLOCKS` budget a walk starts with.
-pub(crate) fn initial_budget() -> usize {
-    MAX_HEAP_BLOCKS
 }

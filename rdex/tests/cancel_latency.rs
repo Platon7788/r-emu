@@ -1776,14 +1776,20 @@ fn dump_heaps() -> Vec<Door> {
             "a full dump",
             move || {
                 from_typed(
-                    rdex::dump_heap::walk_dump_heaps(&plain.loader, &ReadOptions::new()),
+                    rdex::dump_heap::walk_dump_heaps(
+                        &plain.loader,
+                        &rdex::dump_heap::HeapWalkOptions::new(),
+                    ),
                     |_| true,
                     digest,
                 )
             },
             move |probe| {
                 from_typed(
-                    rdex::dump_heap::walk_dump_heaps(&dumped.loader, &read_options(probe)),
+                    rdex::dump_heap::walk_dump_heaps(
+                        &dumped.loader,
+                        &rdex::dump_heap::HeapWalkOptions::from(&read_options(probe)),
+                    ),
                     |_| true,
                     digest,
                 )
@@ -1995,9 +2001,16 @@ fn every_options_type_is_an_owned_shareable_value() {
     pinned::<PointerTableOptions>();
     pinned::<ReadOptions>();
     pinned::<RecoverOptions>();
+    pinned::<rdex::dump_heap::HeapWalkOptions>();
+    pinned::<rdex::dump_heap::HeapWalkLimits>();
     fn shareable<T: 'static + Send + Sync>() {}
     shareable::<CancelProbe>();
     shareable::<rdex::cancel::Cancelled>();
+    // The answer a walk keeps, shared between a tab's threads (K1 fix
+    // round 1, VectRE's condition), and what a lookup lends.
+    shareable::<rdex::dump_heap::DumpHeaps>();
+    fn lent<T: Send + Sync>() {}
+    lent::<rdex::dump_heap::HeapPlace<'static>>();
 }
 
 /// The one-line adapter: an `Arc<AtomicBool>` token is a probe.

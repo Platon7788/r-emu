@@ -11,7 +11,7 @@
 
 use proptest::prelude::*;
 
-use super::layout::{NT_26200_X64, NT_26200_X86, NtLayout, USERDATA_SIGNATURE};
+use super::layout::{NT_26100_X64, NT_26100_X86, NtLayout, USERDATA_SIGNATURE};
 use super::mem::Synthetic;
 use super::nt::{Entry, encode};
 use super::{
@@ -71,8 +71,8 @@ const UCR_PAGE64: u64 = 0x0000_0300_0000_0000;
 
 fn layout_of(width: HeapWidth) -> &'static NtLayout {
     match width {
-        HeapWidth::Bits32 => &NT_26200_X86,
-        HeapWidth::Bits64 => &NT_26200_X64,
+        HeapWidth::Bits32 => &NT_26100_X86,
+        HeapWidth::Bits64 => &NT_26100_X64,
     }
 }
 
@@ -90,7 +90,7 @@ struct Laid {
     memory: Synthetic,
     teb: u64,
     modules: Vec<(String, u64, u64)>,
-    expected: Vec<(u64, u64, u64, BlockState)>,
+    expected: Vec<(u64, Option<u64>, Option<u64>, BlockState)>,
     base: u64,
     /// Whether an uncommitted range was laid out.
     has_ucr: bool,
@@ -266,13 +266,13 @@ fn lay_out_at(model: &Model, place: Addresses) -> Laid {
         }
         memory.write(start + layout.entry_code, &raw);
         let (user_address, user_size, state) = match block.kind {
-            Kind::Busy(unused) => (start + g, size - u64::from(unused), BlockState::Busy),
-            Kind::Free => (start + 2 * g, size - 2 * g, BlockState::Free),
-            Kind::Allocator => (
-                start + g,
-                size - g,
-                BlockState::Internal(InternalKind::Allocator),
+            Kind::Busy(unused) => (
+                Some(start + g),
+                Some(size - u64::from(unused)),
+                BlockState::Busy,
             ),
+            Kind::Free => (Some(start + 2 * g), Some(size - 2 * g), BlockState::Free),
+            Kind::Allocator => (None, None, BlockState::Internal(InternalKind::Allocator)),
         };
         expected.push((start, user_address, user_size, state));
         previous = Some(block.units);
@@ -328,7 +328,7 @@ fn walk(laid: &Laid) -> DumpHeaps {
     walk_bytes(&laid.memory, Some(laid.teb), &laid.modules)
 }
 
-fn reported(heaps: &DumpHeaps, base: u64) -> Vec<(u64, u64, u64, BlockState)> {
+fn reported(heaps: &DumpHeaps, base: u64) -> Vec<(u64, Option<u64>, Option<u64>, BlockState)> {
     let heap = heaps
         .heaps
         .iter()
@@ -424,7 +424,7 @@ proptest! {
                     | HeapRefusalReason::PreviousSizeMismatch
                     | HeapRefusalReason::BlockPastSegmentEnd
                     | HeapRefusalReason::ZeroFilled
-            ) || (faulty == 0 && refusal.reason == HeapRefusalReason::UnknownLayout), "an unexpected refusal: {:?}", refusal);
+            ) || (faulty == 0 && refusal.reason == HeapRefusalReason::HeadInvalid), "an unexpected refusal: {:?}", refusal);
         }
     }
 }
@@ -495,7 +495,7 @@ fn a_heap_whose_signature_is_elsewhere_is_an_unknown_layout_not_a_walk() {
         assert!(
             heap.refusals
                 .iter()
-                .any(|r| r.reason == HeapRefusalReason::UnknownLayout)
+                .any(|r| r.reason == HeapRefusalReason::HeadInvalid)
         );
     }
 }
@@ -503,7 +503,7 @@ fn a_heap_whose_signature_is_elsewhere_is_an_unknown_layout_not_a_walk() {
 #[test]
 fn a_heap_captured_as_zeros_is_zero_filled_not_unknown() {
     let mut laid = lay_out(&plain(HeapWidth::Bits32));
-    let size = NT_26200_X86.heap_size as usize;
+    let size = NT_26100_X86.heap_size as usize;
     laid.memory.write(laid.base, &vec![0; size]);
     let heaps = walk(&laid);
     let heap = heaps
@@ -524,7 +524,7 @@ fn block_at_finds_the_block_and_its_heap() {
     let laid = lay_out(&plain(HeapWidth::Bits64));
     let heaps = walk(&laid);
     for &(address, user, _, state) in &laid.expected {
-        let (heap, block) = heaps.block_at(user).expect("a block");
+        let (heap, block) = heaps.block_at(user.unwrap_or(address)).expect("a block");
         assert_eq!(heap.base, laid.base);
         assert_eq!((block.address, block.state), (address, state));
     }
@@ -565,7 +565,7 @@ mod lfh_key {
         let lfh = 0x0123_0000u64;
         let mut s = Sub {
             heap: 0,
-            block: 0,
+            heap_base: 0,
             layout,
             user_blocks,
             container_end: u64::MAX,
@@ -587,7 +587,7 @@ mod lfh_key {
         let mut subs: Vec<Sub> = (0..6)
             .map(|i| {
                 sub(
-                    &NT_26200_X86,
+                    &NT_26100_X86,
                     0x0200_0000 + i * 0x1_0000,
                     20 + i as u16,
                     3 + i as u16,
@@ -602,7 +602,7 @@ mod lfh_key {
 
     #[test]
     fn a_tie_of_two_and_two_is_not_a_key_and_one_subsegment_is_its_own_key() {
-        let at = |i: u64, key| sub(&NT_26200_X64, 0x0200_0000 + i * 0x1_0000, 30, 4, key);
+        let at = |i: u64, key| sub(&NT_26100_X64, 0x0200_0000 + i * 0x1_0000, 30, 4, key);
         let tie = [at(0, 1), at(1, 1), at(2, 2), at(3, 2)];
         assert_eq!(derive_key(&tie), None);
         assert_eq!(derive_key(&[at(0, 7)]), Some((7, 1)));
@@ -615,8 +615,8 @@ mod lfh_key {
 
     #[test]
     fn a_tie_is_not_a_key() {
-        let a = sub(&NT_26200_X64, 0x0200_0000, 30, 4, 0x1111_1111);
-        let b = sub(&NT_26200_X64, 0x0300_0000, 30, 4, 0x2222_2222);
+        let a = sub(&NT_26100_X64, 0x0200_0000, 30, 4, 0x1111_1111);
+        let b = sub(&NT_26100_X64, 0x0300_0000, 30, 4, 0x2222_2222);
         assert_eq!(derive_key(&[a, b]), None);
         assert_eq!(derive_key(&[]), None);
     }
@@ -693,7 +693,7 @@ fn the_heap_seeds_of_the_streams_fuzz_target_walk_to_their_models() {
             place.ntdll,
             0x3000,
         )];
-        let heaps = super::walk_regions(&regions, Some(place.teb), &modules);
+        let heaps = super::walk_regions(&regions, Some(place.teb), &modules, super::HOST_NTDLL);
         assert_eq!(reported(&heaps, laid.base), laid.expected, "{name}");
         let _ = uncommitted;
     }
@@ -896,13 +896,20 @@ mod heap_list {
     }
 }
 
-/// Every refusal has its own sentence, and `blocks()` is every block.
-#[test]
-fn every_refusal_reason_says_what_it_is_and_blocks_lists_every_block() {
+/// Every refusal reason, one of each (the match below fails to compile when
+/// a reason is added and not listed).
+pub(super) fn every_reason() -> Vec<HeapRefusalReason> {
     use HeapRefusalReason::*;
-    let reasons = [
-        UnknownLayout,
+    let all = vec![
+        UnknownLayout {
+            major: 10,
+            minor: 0,
+            build: 22621,
+            ntdll_timestamp: Some(0x1234_5678),
+        },
         AmbiguousLayout,
+        HeadInvalid,
+        UnencodedHeap,
         NotCaptured,
         ZeroFilled,
         HeaderChecksum,
@@ -911,7 +918,10 @@ fn every_refusal_reason_says_what_it_is_and_blocks_lists_every_block() {
         BlockPastSegmentEnd,
         PreviousSizeMismatch,
         ListBroken,
-        LimitReached,
+        LimitReached {
+            limit: super::HeapLimit::Blocks,
+            reached: 7,
+        },
         SegmentInvalid,
         VirtualBlockInvalid,
         SubsegmentInvalid,
@@ -925,16 +935,82 @@ fn every_refusal_reason_says_what_it_is_and_blocks_lists_every_block() {
         VsChunkInvalid,
         RangeInvalid,
         LargeTreeEncoded,
+        RangeOverlap,
     ];
+    for reason in &all {
+        match reason {
+            UnknownLayout { .. }
+            | AmbiguousLayout
+            | HeadInvalid
+            | UnencodedHeap
+            | NotCaptured
+            | ZeroFilled
+            | HeaderChecksum
+            | BlockSizeZero
+            | UnusedBytesInvalid
+            | BlockPastSegmentEnd
+            | PreviousSizeMismatch
+            | ListBroken
+            | LimitReached { .. }
+            | SegmentInvalid
+            | VirtualBlockInvalid
+            | SubsegmentInvalid
+            | LfhKeyNotProven
+            | UnsupportedHeapKind
+            | NoProcessEnvironment
+            | HeapListAmbiguous
+            | HeapListNotFound
+            | UnknownFrontEnd
+            | HeapKeyNotProven
+            | VsChunkInvalid
+            | RangeInvalid
+            | LargeTreeEncoded
+            | RangeOverlap => {}
+        }
+    }
+    all
+}
+
+/// Every refusal has its own sentence and its own registered code, in code
+/// order (`PE0140`..`PE0166`), and `blocks()` is every block.
+#[test]
+fn every_refusal_reason_says_what_it_is_has_a_registered_code_and_blocks_lists_every_block() {
+    use HeapRefusalReason::*;
+    let reasons = every_reason();
     let sentences: std::collections::BTreeSet<String> =
         reasons.iter().map(|r| r.to_string()).collect();
     assert_eq!(sentences.len(), reasons.len());
     assert!(sentences.iter().all(|s| s.len() > 20));
+    // One code each, ascending from PE0140 with no gap, each in the
+    // registry under a `heap-` name.
+    for (i, reason) in reasons.iter().enumerate() {
+        let code = reason.code();
+        assert_eq!(code, format!("PE{:04}", 140 + i), "{reason:?}");
+        let entry = crate::diagnostics::REGISTRY
+            .iter()
+            .find(|e| e.code == code)
+            .unwrap_or_else(|| panic!("{code} is not in the registry"));
+        assert!(entry.name.starts_with("heap-"), "{}", entry.name);
+    }
+    // The build and the ceiling are in the sentence.
+    assert!(reasons[0].to_string().contains("10.0.22621"));
+    assert!(reasons[0].to_string().contains("0x12345678"));
+    let limit = LimitReached {
+        limit: super::HeapLimit::ListNodes,
+        reached: 9,
+    };
+    assert!(limit.to_string().contains("MAX_HEAP_LIST_NODES"));
+    assert!(limit.to_string().contains('9'));
     let refusal = super::HeapRefusal {
         at: Some(0x10),
         reason: ZeroFilled,
     };
-    assert_eq!(refusal.to_string(), format!("at 0x10: {ZeroFilled}"));
+    assert_eq!(refusal.to_string(), format!("PE0145 at 0x10: {ZeroFilled}"));
+    assert_eq!(
+        super::HeapGapKind::Unwalkable(HeaderChecksum).code(),
+        Some("PE0146")
+    );
+    assert_eq!(super::HeapGapKind::Uncommitted.code(), None);
     let laid = lay_out(&plain(HeapWidth::Bits64));
     let heaps = walk(&laid);
     let total: usize = heaps.heaps.iter().map(|h| h.blocks.len()).sum();
@@ -964,11 +1040,33 @@ mod nt_lfh {
         BackPointer,
         Buffer,
         Header,
+        /// Block 5's `SubSegmentCode` is off by one bit.
+        Code,
+        /// No free slot carries the bare mark: every free slot's unused
+        /// field says 0x88, so a one-vote key lacks its second proof.
+        NoBareMark,
+    }
+
+    /// The `SubSegmentCode` of the block at `block` in user blocks `ud` of
+    /// heap `base` (see `lfh.rs`).
+    pub(super) fn subsegment_code(
+        layout: &NtLayout,
+        base: u64,
+        ud: u64,
+        block: u64,
+        key: u32,
+    ) -> u32 {
+        let shift = layout.granularity.trailing_zeros();
+        ((((block - ud) >> shift) as u32) << 16) ^ ((block >> shift) as u32) ^ (base as u32) ^ key
     }
 
     /// The laid heap and the LFH blocks it should report:
     /// `(user_address, user_size, state)`.
-    fn laid(width: HeapWidth, fault: Break) -> (Laid, Vec<(u64, u64, BlockState)>, u64) {
+    #[allow(clippy::type_complexity)]
+    fn laid(
+        width: HeapWidth,
+        fault: Break,
+    ) -> (Laid, Vec<(Option<u64>, Option<u64>, BlockState)>, u64) {
         let layout = layout_of(width);
         let g = layout.granularity;
         let stride = u64::from(UNITS) * g;
@@ -995,7 +1093,7 @@ mod nt_lfh {
         };
         let mut laid = lay_out(&model);
         let base = laid.base;
-        let ud = laid.expected[0].1;
+        let ud = laid.expected[0].0 + layout.granularity;
         let meta = if layout.ptr == 8 { META64 } else { META32 };
         laid.memory.map(meta, vec![0; 0x1000]);
         let (lfh, ss, li, ld) = (meta, meta + 0x100, meta + 0x200, meta + 0x300);
@@ -1054,18 +1152,29 @@ mod nt_lfh {
             } else {
                 0x80
             };
-            m.write(block + layout.entry_code + 7, &[mark | unused as u8]);
+            // A free slot's unused field is the bare mark (measured).
+            let field = if is_busy || fault == Break::NoBareMark {
+                mark | unused as u8
+            } else {
+                mark
+            };
+            m.write(block + layout.entry_code + 7, &[field]);
+            let mut code = subsegment_code(layout, base, ud, block, KEY);
+            if fault == Break::Code && i == 5 {
+                code ^= 1;
+            }
+            m.write(block + layout.entry_code, &code.to_le_bytes());
             let (user, state) = if is_busy {
                 (stride - unused, BlockState::Busy)
             } else {
                 (stride - header, BlockState::Free)
             };
-            expected.push((block + header, user, state));
+            expected.push((Some(block + header), Some(user), state));
         }
         (laid, expected, ss)
     }
 
-    fn lfh_blocks(heaps: &DumpHeaps, base: u64) -> Vec<(u64, u64, BlockState)> {
+    fn lfh_blocks(heaps: &DumpHeaps, base: u64) -> Vec<(Option<u64>, Option<u64>, BlockState)> {
         let heap = heaps.heaps.iter().find(|h| h.base == base).expect("found");
         heap.blocks
             .iter()
@@ -1102,6 +1211,7 @@ mod nt_lfh {
                 Break::BackPointer,
                 Break::Buffer,
                 Break::Header,
+                Break::Code,
             ] {
                 let (laid, _, ss) = laid(width, fault);
                 let heaps = walk(&laid);
@@ -1119,11 +1229,53 @@ mod nt_lfh {
                     "{width:?}: {:?}",
                     heap.refusals
                 );
-                assert_eq!(
-                    heap.blocks[0].state,
-                    BlockState::Internal(InternalKind::Allocator)
+                // A container whose back-pointers hold is the subsegment's,
+                // whatever else fails (review minor); one whose back-pointers
+                // fail stays the heap's own block.
+                let back_pointers_hold = !matches!(
+                    fault,
+                    Break::LowFragHeap | Break::BackPointer | Break::Buffer
                 );
+                let container = &heap.blocks[0];
+                if back_pointers_hold {
+                    assert_eq!(
+                        container.state,
+                        BlockState::Internal(InternalKind::LfhSubsegment)
+                    );
+                } else {
+                    assert_eq!(
+                        container.state,
+                        BlockState::Internal(InternalKind::Allocator)
+                    );
+                }
+                assert_eq!((container.user_address, container.user_size), (None, None));
             }
+        }
+    }
+
+    /// One subsegment is one vote: its key stands only with a free slot
+    /// whose unused field is the bare mark (review I2).
+    #[test]
+    fn a_one_vote_lfh_key_needs_a_bare_marked_free_slot() {
+        for width in [HeapWidth::Bits32, HeapWidth::Bits64] {
+            let (laid, _, _) = laid(width, Break::NoBareMark);
+            let heaps = walk(&laid);
+            assert!(lfh_blocks(&heaps, laid.base).is_empty(), "{width:?}");
+            let heap = heaps
+                .heaps
+                .iter()
+                .find(|h| h.base == laid.base)
+                .expect("found");
+            assert!(
+                heap.refusals
+                    .iter()
+                    .any(|r| r.reason == HeapRefusalReason::LfhKeyNotProven),
+                "{width:?}: {:?}",
+                heap.refusals
+            );
+            // The budget the staged blocks took is given back: the walk
+            // reports exactly the back end's blocks.
+            assert_eq!(heaps.blocks().count(), heap.blocks.len());
         }
     }
 
@@ -1180,8 +1332,8 @@ mod nt_lfh {
     #[test]
     fn layout_family_names_are_stable() {
         use super::super::LayoutFamily;
-        assert_eq!(LayoutFamily::Nt26200.name(), "nt-10.0.26200");
-        assert_eq!(LayoutFamily::Segment26200.name(), "segment-10.0.26200");
+        assert_eq!(LayoutFamily::Nt26100.name(), "nt-10.0.26100");
+        assert_eq!(LayoutFamily::Segment26100.name(), "segment-10.0.26100");
     }
 }
 
@@ -1235,7 +1387,7 @@ mod nt_edges {
                 assert!(
                     heap.refusals
                         .iter()
-                        .any(|r| r.reason == HeapRefusalReason::UnknownLayout),
+                        .any(|r| r.reason == HeapRefusalReason::HeadInvalid),
                     "{width:?} {offset:#x}: {:?}",
                     heap.refusals
                 );
@@ -1258,13 +1410,16 @@ mod nt_edges {
             assert!(
                 heap.refusals
                     .iter()
-                    .any(|r| r.reason == HeapRefusalReason::UnknownLayout)
+                    .any(|r| r.reason == HeapRefusalReason::HeadInvalid)
             );
         }
     }
 
+    /// An NT heap whose headers are not encoded is refused by name, not
+    /// walked: no checksum proves its headers and no witness covers one
+    /// (review I1). It is still a heap: on the heap list, of kind `Nt`.
     #[test]
-    fn an_unencoded_heap_walks_with_its_headers_as_they_are() {
+    fn an_unencoded_heap_is_refused_by_name_and_keeps_the_heap_list() {
         for width in [HeapWidth::Bits32, HeapWidth::Bits64] {
             let layout = layout_of(width);
             let model = plain(width);
@@ -1286,7 +1441,14 @@ mod nt_edges {
                 laid.memory.write(at, &raw);
             }
             let heaps = walk(&laid);
-            assert_eq!(reported(&heaps, laid.base), laid.expected, "{width:?}");
+            let heap = heap_of(&heaps, laid.base);
+            assert!(heap.blocks.is_empty(), "{width:?}");
+            assert_eq!(heap.kind, super::super::HeapKind::Nt);
+            assert_eq!(heap.discovery, Discovery::HeapList);
+            assert_eq!(
+                heap.refusals.iter().map(|r| r.reason).collect::<Vec<_>>(),
+                vec![HeapRefusalReason::UnencodedHeap]
+            );
         }
     }
 
@@ -1533,7 +1695,7 @@ mod nt_lfh_multi {
         put_ptr(m, layout, lfh + layout.lfh_heap, base);
         let mut out = Vec::new();
         for (j, s) in subs.iter().enumerate() {
-            let ud = laid.expected[j].1;
+            let ud = laid.expected[j].0 + g;
             let (ss, li, ld) = (
                 meta + 0x100 + 0x100 * j as u64,
                 meta + 0x1000 + 0x80 * j as u64,
@@ -1573,6 +1735,8 @@ mod nt_lfh_multi {
                     block + layout.entry_code + 7,
                     &[mark | (g - layout.entry_code) as u8],
                 );
+                let code = super::nt_lfh::subsegment_code(layout, base, ud, block, KEY);
+                m.write(block + layout.entry_code, &code.to_le_bytes());
             }
             // Where the encoded offsets would put the blocks carries the
             // LFH mark too, so only the offsets' own checks can refuse them.
@@ -1582,6 +1746,9 @@ mod nt_lfh_multi {
                     let mut probe = [0u8];
                     if es > 0 && super::super::mem::HeapBytes::read_into(m, at, &mut probe) {
                         m.write(at, &[0x80 | (g - layout.entry_code) as u8]);
+                        let block = ud + ef + b * es;
+                        let code = super::nt_lfh::subsegment_code(layout, base, ud, block, KEY);
+                        m.write(block + layout.entry_code, &code.to_le_bytes());
                     }
                 }
             }
@@ -1728,7 +1895,7 @@ mod nt_lfh_multi {
                     assert!(
                         heap.blocks
                             .iter()
-                            .any(|b| b.address == block && b.user_size == 0),
+                            .any(|b| b.address == block && b.user_size == Some(0)),
                         "{width:?}"
                     );
                 } else {
@@ -1777,35 +1944,41 @@ mod nt_lfh_multi {
     }
 }
 
-/// `MAX_HEAPS` heaps are walked whole; one more is a `LimitReached`, and
-/// the walk keeps `MAX_HEAPS` of them.
+/// The heap ceiling is inclusive: as many heaps as it allows are walked
+/// whole; one more is `LimitReached` naming the ceiling and the count, and
+/// the walk keeps that many. Through the options' own limit (a small one),
+/// whose default is `MAX_HEAPS`.
 #[test]
-fn the_heap_ceiling_is_inclusive() {
+fn the_heap_ceiling_is_inclusive_and_set_by_the_options() {
+    use super::{HeapLimit, HeapWalkLimits, walk_bytes_with_limits};
     use crate::limits::MAX_HEAPS;
+    assert_eq!(HeapWalkLimits::new().max_heaps(), MAX_HEAPS);
+    let cap = 8usize;
+    let limits = HeapWalkLimits::new().with_max_heaps(cap);
     let region = |i: u64| nt_heap_region(HeapWidth::Bits64, 0x0000_0600_0000_0000 + i * 0x10_0000);
+    let ntdll = [("ntdll.dll".to_string(), 0x0000_7ff0_0000_0000u64, 0x1000u64)];
     let mut memory = Synthetic::default();
-    for i in 0..MAX_HEAPS as u64 {
+    for i in 0..cap as u64 {
         let (base, bytes) = region(i);
         memory.map(base, bytes);
     }
-    let heaps = walk_bytes(&memory, None, &[]);
-    assert_eq!(heaps.heaps.len(), MAX_HEAPS);
+    let heaps = walk_bytes_with_limits(&memory, None, &ntdll, &limits);
+    assert_eq!(heaps.heaps.len(), cap);
     assert!(
         !heaps
             .refusals
             .iter()
-            .any(|(_, r)| r.reason == HeapRefusalReason::LimitReached)
+            .any(|(_, r)| matches!(r.reason, HeapRefusalReason::LimitReached { .. }))
     );
-    let (base, bytes) = region(MAX_HEAPS as u64);
+    let (base, bytes) = region(cap as u64);
     memory.map(base, bytes);
-    let heaps = walk_bytes(&memory, None, &[]);
-    assert_eq!(heaps.heaps.len(), MAX_HEAPS);
-    assert!(
-        heaps
-            .refusals
-            .iter()
-            .any(|(_, r)| r.reason == HeapRefusalReason::LimitReached)
-    );
+    let heaps = walk_bytes_with_limits(&memory, None, &ntdll, &limits);
+    assert_eq!(heaps.heaps.len(), cap);
+    assert!(heaps.refusals.iter().any(|(_, r)| r.reason
+        == HeapRefusalReason::LimitReached {
+            limit: HeapLimit::Heaps,
+            reached: cap as u64,
+        }));
 }
 
 /// Virtual blocks, markers, the unused-bytes edge, an empty uncommitted
@@ -1893,8 +2066,8 @@ mod nt_more {
                     block.state
                 ),
                 (
-                    vae + layout.vae_size,
-                    0x10_1000 - u64::from(vae_size) - 0x123,
+                    Some(vae + layout.vae_size),
+                    Some(0x10_1000 - u64::from(vae_size) - 0x123),
                     0x10_1000,
                     BlockState::Busy
                 )
@@ -1949,16 +2122,39 @@ mod nt_more {
                 segment_offset: 0,
                 unused,
             };
+            // Not before an uncommitted range or the segment's end: no
+            // marker, an impossible count (review minor).
             rewrite(&mut laid, width, 0, entry(3));
+            let heaps = walk(&laid);
+            let heap = heap_of(&heaps, laid.base);
+            assert!(
+                !heap.blocks.iter().any(|b| b.address == laid.expected[0].0),
+                "block 0"
+            );
+            assert!(
+                heap.refusals
+                    .iter()
+                    .any(|r| r.reason == HeapRefusalReason::UnusedBytesInvalid
+                        && r.at == Some(laid.expected[0].0))
+            );
+            // The last block of the segment (3 units after block 1's 6): a
+            // marker, with no program range.
+            let mut laid = lay_out(&plain(width));
+            let last = Entry {
+                size: 3,
+                previous_size: 6,
+                ..entry(3)
+            };
+            rewrite(&mut laid, width, 2, last);
             let heaps = walk(&laid);
             let block = heap_of(&heaps, laid.base)
                 .blocks
                 .iter()
-                .find(|b| b.address == laid.expected[0].0)
-                .expect("block 0");
+                .find(|b| b.address == laid.expected[2].0)
+                .expect("block 2");
             assert_eq!(
-                (block.state, block.user_size),
-                (BlockState::Internal(InternalKind::Marker), 4 * g - g)
+                (block.state, block.user_address, block.user_size),
+                (BlockState::Internal(InternalKind::Marker), None, None)
             );
             for (unused, ok) in [(4 * g, true), (4 * g + 1, false)] {
                 let mut laid = lay_out(&plain(width));
@@ -1967,7 +2163,7 @@ mod nt_more {
                 let heap = heap_of(&heaps, laid.base);
                 if ok {
                     assert!(heap.blocks.iter().any(|b| b.address == laid.expected[0].0
-                        && b.user_size == 0
+                        && b.user_size == Some(0)
                         && b.state == BlockState::Busy));
                 } else {
                     assert!(
@@ -1999,7 +2195,12 @@ mod nt_more {
             put_ptr(m, layout, ucr + layout.ucr_size, 0);
             let heaps = walk(&laid);
             assert_eq!(reported(&heaps, laid.base), laid.expected, "{width:?}");
-            assert!(heap_of(&heaps, laid.base).gaps.is_empty());
+            assert!(
+                heap_of(&heaps, laid.base)
+                    .gaps
+                    .iter()
+                    .all(|g| g.kind == HeapGapKind::SegmentHeader)
+            );
         }
     }
 
@@ -2061,6 +2262,492 @@ mod nt_more {
                 "{width:?}: {:?}",
                 heap.gaps
             );
+        }
+    }
+}
+
+/// The facade of K1 fix round 1: what a byte is (`place_at`), the order of
+/// `blocks()` and the rule under an overlap, the dump's memory list as the
+/// truth for `NotCaptured`, the build gate, every thread's TEB, the limits
+/// in the options, and the probe inside the heap-list search.
+mod facade {
+    use super::super::mem::HeapBytes;
+    use super::super::{
+        BlockOrigin, BlockProof, Discovery, FrontEnd, Heap, HeapBlock, HeapGap, HeapKind,
+        HeapLimit, HeapPlace, HeapRefusal, HeapSegment, HeapWalkLimits, LayoutFamily,
+        walk_bytes_as,
+    };
+    use super::*;
+    use crate::cancel::{CancelProbe, Checkpoint};
+
+    fn heap_of(heaps: &DumpHeaps, base: u64) -> &super::super::Heap {
+        heaps.heaps.iter().find(|h| h.base == base).expect("found")
+    }
+
+    /// A heap as data, for the lookups' own tests.
+    fn heap(base: u64, blocks: Vec<HeapBlock>) -> Heap {
+        Heap {
+            base,
+            width: HeapWidth::Bits64,
+            kind: HeapKind::Nt,
+            front_end: FrontEnd::None,
+            discovery: Discovery::HeapList,
+            layout: Some(LayoutFamily::Nt26100),
+            segments: Vec::new(),
+            blocks,
+            gaps: Vec::new(),
+            refusals: Vec::new(),
+            crt_debug_blocks: Vec::new(),
+        }
+    }
+
+    fn busy(address: u64, size: u64) -> HeapBlock {
+        HeapBlock {
+            address,
+            user_address: Some(address + 16),
+            user_size: Some(size - 16),
+            block_size: size,
+            state: BlockState::Busy,
+            origin: BlockOrigin::Backend { segment: 0 },
+            proof: BlockProof::HeaderChecksum,
+        }
+    }
+
+    #[test]
+    fn place_at_answers_a_block_a_gap_a_refused_heap_or_outside() {
+        for width in [HeapWidth::Bits32, HeapWidth::Bits64] {
+            let mut model = plain(width);
+            model.ucr = Some((0, 1));
+            let laid = lay_out(&model);
+            let heaps = walk(&laid);
+            let heap = heap_of(&heaps, laid.base);
+            // The heap's own header up to its first block.
+            match heaps.place_at(laid.base) {
+                HeapPlace::Gap(h, gap) => {
+                    assert_eq!(h.base, laid.base);
+                    assert_eq!(gap.kind, HeapGapKind::SegmentHeader);
+                    assert_eq!(gap.end, heap.segments[0].first_block);
+                }
+                other => panic!("{width:?}: {other:?}"),
+            }
+            // Every block, at its first and last byte.
+            for block in &heap.blocks {
+                for at in [block.address, block.end() - 1] {
+                    match heaps.place_at(at) {
+                        HeapPlace::Block(_, found) => assert_eq!(found, block),
+                        other => panic!("{width:?} {at:#x}: {other:?}"),
+                    }
+                }
+            }
+            // The uncommitted range after block 0.
+            let ucr_start = heap.blocks[0].end();
+            assert!(matches!(
+                heaps.place_at(ucr_start),
+                HeapPlace::Gap(
+                    _,
+                    HeapGap {
+                        kind: HeapGapKind::Uncommitted,
+                        ..
+                    }
+                )
+            ));
+            assert_eq!(heaps.place_at(laid.base - 1), HeapPlace::Outside);
+            assert_eq!(heaps.place_at(heap.segments[0].end), HeapPlace::Outside);
+            // Every byte of the segment is a block or a gap.
+            let segment = heap.segments[0];
+            for at in (segment.base..segment.end).step_by(4) {
+                assert!(
+                    matches!(
+                        heaps.place_at(at),
+                        HeapPlace::Block(..) | HeapPlace::Gap(..)
+                    ),
+                    "{width:?} {at:#x}"
+                );
+            }
+        }
+    }
+
+    /// A heap refused before any segment is proven is its base address and
+    /// nothing more; inside a segment with no block or gap, the refusal is
+    /// the heap's last one at or below the address, else its first.
+    #[test]
+    fn place_at_names_the_refusal_of_a_heap_it_could_not_finish() {
+        let mut laid = lay_out(&plain(HeapWidth::Bits64));
+        let layout = layout_of(HeapWidth::Bits64);
+        laid.memory.write(laid.base + layout.signature, &[0; 4]);
+        let heaps = walk(&laid);
+        match heaps.place_at(laid.base) {
+            HeapPlace::RefusedHeap(h, refusal) => {
+                assert_eq!(h.base, laid.base);
+                assert_eq!(refusal.reason, HeapRefusalReason::HeadInvalid);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(heaps.place_at(laid.base + 1), HeapPlace::Outside);
+        // By hand: a segment with refusals and nothing walked in it.
+        let mut h = heap(0x1000, Vec::new());
+        h.segments.push(HeapSegment {
+            base: 0x1000,
+            first_block: 0x1000,
+            end: 0x2000,
+        });
+        h.refusals = vec![
+            HeapRefusal {
+                at: Some(0x1800),
+                reason: HeapRefusalReason::ListBroken,
+            },
+            HeapRefusal {
+                at: Some(0x1100),
+                reason: HeapRefusalReason::NotCaptured,
+            },
+        ];
+        let heaps = DumpHeaps::from_parts(vec![h], Vec::new());
+        let reason = |at: u64| match heaps.place_at(at) {
+            HeapPlace::RefusedHeap(_, refusal) => Some(refusal.reason),
+            _ => None,
+        };
+        assert_eq!(reason(0x1900), Some(HeapRefusalReason::ListBroken));
+        assert_eq!(reason(0x1200), Some(HeapRefusalReason::NotCaptured));
+        assert_eq!(reason(0x1050), Some(HeapRefusalReason::ListBroken));
+        assert_eq!(reason(0x2000), None);
+    }
+
+    /// `blocks()` is ascending by address across every heap, a container
+    /// before the blocks inside it; and under an overlap (which a walk never
+    /// gives, but an edited value could) the entry starting last at or
+    /// before the address answers, the later heap on a tie.
+    #[test]
+    fn blocks_ascend_across_heaps_and_an_overlap_has_one_deterministic_answer() {
+        let mut container = busy(0x1000, 0x400);
+        container.state = BlockState::Internal(InternalKind::LfhSubsegment);
+        container.user_address = None;
+        container.user_size = None;
+        let mut inside = busy(0x1100, 0x40);
+        inside.origin = BlockOrigin::Lfh { subsegment: 0x9000 };
+        let a = heap(0x8000, vec![container, inside, busy(0x5000, 0x100)]);
+        let b = heap(0x9000, vec![busy(0x3000, 0x100)]);
+        let heaps = DumpHeaps::from_parts(vec![a, b], Vec::new());
+        let order: Vec<u64> = heaps.blocks().map(|(_, b)| b.address).collect();
+        assert_eq!(order, vec![0x1000, 0x1100, 0x3000, 0x5000]);
+        // Inside the LFH block: it; in the container's tail: the container.
+        assert!(matches!(heaps.place_at(0x1120), HeapPlace::Block(_, b) if b.address == 0x1100));
+        assert!(matches!(heaps.place_at(0x1300), HeapPlace::Block(_, b) if b.address == 0x1000));
+        assert_eq!(heaps.block_at(0x1300).map(|(_, b)| b.address), Some(0x1000));
+        // An overlap: 0x2000..0x3000 in heap 0, 0x2800..0x2900 in heap 1.
+        let a = heap(0x8000, vec![busy(0x2000, 0x1000)]);
+        let b = heap(0x9000, vec![busy(0x2800, 0x100)]);
+        let heaps = DumpHeaps::from_parts(vec![a, b], Vec::new());
+        assert!(matches!(heaps.place_at(0x2850), HeapPlace::Block(h, _) if h.base == 0x9000));
+        assert!(matches!(heaps.place_at(0x2100), HeapPlace::Block(h, _) if h.base == 0x8000));
+        // Past the later block, the earlier one is hidden: the rule says so.
+        assert_eq!(heaps.place_at(0x2a00), HeapPlace::Outside);
+        // A tie: the later heap.
+        let a = heap(0x8000, vec![busy(0x2000, 0x100)]);
+        let b = heap(0x9000, vec![busy(0x2000, 0x100)]);
+        let heaps = DumpHeaps::from_parts(vec![a, b], Vec::new());
+        assert!(matches!(heaps.place_at(0x2010), HeapPlace::Block(h, _) if h.base == 0x9000));
+    }
+
+    /// The memory list is the truth for "is this byte in the dump": a
+    /// `NotCaptured` gap is exactly a range it does not carry, and the
+    /// captured rest of what the walk lost its place in is
+    /// `Unwalkable(NotCaptured)` (VectRE condition f).
+    #[test]
+    fn not_captured_is_exactly_what_the_dump_lacks() {
+        for width in [HeapWidth::Bits32, HeapWidth::Bits64] {
+            let mut laid = lay_out(&plain(width));
+            let g = layout_of(width).granularity;
+            let hole = laid.expected[1].0;
+            let (start, bytes) = laid
+                .memory
+                .regions
+                .iter()
+                .find(|(s, _)| **s == laid.base)
+                .map(|(s, b)| (*s, b.clone()))
+                .expect("region");
+            let cut = (hole - start) as usize;
+            laid.memory.regions.insert(start, bytes[..cut].to_vec());
+            laid.memory
+                .map(hole + 2 * g, bytes[cut + 2 * g as usize..].to_vec());
+            let heaps = walk(&laid);
+            let heap = heap_of(&heaps, laid.base);
+            let end = heap.segments[0].end;
+            let kinds: Vec<(u64, u64, HeapGapKind)> = heap
+                .gaps
+                .iter()
+                .filter(|g| g.kind != HeapGapKind::SegmentHeader)
+                .map(|g| (g.start, g.end, g.kind))
+                .collect();
+            assert_eq!(
+                kinds,
+                vec![
+                    (hole, hole + 2 * g, HeapGapKind::NotCaptured),
+                    (
+                        hole + 2 * g,
+                        end,
+                        HeapGapKind::Unwalkable(HeapRefusalReason::NotCaptured)
+                    ),
+                ],
+                "{width:?}"
+            );
+            // And the other way: every byte the memory list lacks inside the
+            // segment is in that gap.
+            for at in heap.segments[0].base..end {
+                let carried = laid.memory.bytes_from(at).is_some();
+                let named = heap
+                    .gaps
+                    .iter()
+                    .any(|g| g.kind == HeapGapKind::NotCaptured && g.start <= at && at < g.end);
+                assert_eq!(carried, !named, "{width:?} {at:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_gap_is_split_on_the_captured_ranges() {
+        use super::super::discover::split_on_capture;
+        let spans = [(0x100, 0x100), (0x300, 0x100)];
+        let gap = |start, end, kind| HeapGap { start, end, kind };
+        let lost = HeapGapKind::Unwalkable(HeapRefusalReason::NotCaptured);
+        let checksum = HeapGapKind::Unwalkable(HeapRefusalReason::HeaderChecksum);
+        let out = split_on_capture(
+            vec![
+                gap(0x80, 0x480, HeapGapKind::NotCaptured),
+                gap(0x150, 0x350, checksum),
+                gap(0x10, 0x20, HeapGapKind::Uncommitted),
+            ],
+            &spans,
+        );
+        assert_eq!(
+            out,
+            vec![
+                gap(0x80, 0x100, HeapGapKind::NotCaptured),
+                gap(0x100, 0x200, lost),
+                gap(0x200, 0x300, HeapGapKind::NotCaptured),
+                gap(0x300, 0x400, lost),
+                gap(0x400, 0x480, HeapGapKind::NotCaptured),
+                gap(0x150, 0x200, checksum),
+                gap(0x200, 0x300, HeapGapKind::NotCaptured),
+                gap(0x300, 0x350, checksum),
+                gap(0x10, 0x20, HeapGapKind::Uncommitted),
+            ]
+        );
+        // Two touching spans are one captured stretch.
+        let out = split_on_capture(
+            vec![gap(0x100, 0x300, HeapGapKind::NotCaptured)],
+            &[(0x100, 0x100), (0x200, 0x100)],
+        );
+        assert_eq!(out, vec![gap(0x100, 0x300, lost)]);
+    }
+
+    fn walk_as(laid: &Laid, version: Option<[u16; 4]>, timestamp: Option<u32>) -> DumpHeaps {
+        let never = Checkpoint::never();
+        walk_bytes_as(
+            &laid.memory,
+            &[laid.teb],
+            &laid.modules,
+            version,
+            timestamp,
+            &HeapWalkLimits::new(),
+            &never,
+        )
+        .expect("no probe")
+    }
+
+    /// The build gate (review I4, VectRE condition c): another build of
+    /// `ntdll` is refused by name before a byte of its heaps is read, and
+    /// the refusal names it; a dump that records no version is judged by
+    /// its timestamp.
+    #[test]
+    fn a_build_no_table_is_accepted_for_is_refused_by_name() {
+        for width in [HeapWidth::Bits32, HeapWidth::Bits64] {
+            let laid = lay_out(&plain(width));
+            let other = walk_as(&laid, Some([10, 0, 22621, 4317]), Some(0x1234_5678));
+            let unknown = HeapRefusalReason::UnknownLayout {
+                major: 10,
+                minor: 0,
+                build: 22621,
+                ntdll_timestamp: Some(0x1234_5678),
+            };
+            let heap = heap_of(&other, laid.base);
+            assert_eq!(heap.kind, HeapKind::Unknown);
+            assert_eq!(heap.layout, None);
+            assert!(heap.blocks.is_empty() && heap.gaps.is_empty());
+            assert_eq!(
+                heap.refusals.iter().map(|r| r.reason).collect::<Vec<_>>(),
+                vec![unknown]
+            );
+            assert!(
+                other
+                    .refusals
+                    .iter()
+                    .any(|(w, r)| *w == width && r.reason == unknown)
+            );
+            assert_eq!(other.heaps.len(), 1, "no scan of an unknown build");
+            // The writer's major and minor are not compared: dbghelp says
+            // 6.2 for the same file.
+            let six_two = walk_as(&laid, Some([6, 2, 26100, 7920]), None);
+            assert_eq!(reported(&six_two, laid.base), laid.expected);
+            // No version: the measured timestamps, and no other.
+            let by_stamp = walk_as(&laid, None, Some(0x5FFC_11EB));
+            assert_eq!(reported(&by_stamp, laid.base), laid.expected);
+            let unknown_stamp = walk_as(&laid, None, Some(0x0BAD_0BAD));
+            assert_eq!(
+                heap_of(&unknown_stamp, laid.base).refusals[0].reason,
+                HeapRefusalReason::UnknownLayout {
+                    major: 0,
+                    minor: 0,
+                    build: 0,
+                    ntdll_timestamp: Some(0x0BAD_0BAD),
+                }
+            );
+        }
+        // Every accepted build has its measured timestamps.
+        for accepted in super::super::layout::ACCEPTED {
+            assert!(!accepted.timestamps.is_empty());
+        }
+    }
+
+    /// The first thread's TEB need not be the one that validates: every
+    /// thread is tried in order.
+    #[test]
+    fn every_thread_s_teb_is_tried() {
+        for width in [HeapWidth::Bits32, HeapWidth::Bits64] {
+            let laid = lay_out(&plain(width));
+            let never = Checkpoint::never();
+            let tebs = [0x0000_0000_0dea_d000u64, laid.teb + 0x10, laid.teb];
+            let heaps = walk_bytes_as(
+                &laid.memory,
+                &tebs,
+                &laid.modules,
+                Some(super::super::HOST_NTDLL),
+                None,
+                &HeapWalkLimits::new(),
+                &never,
+            )
+            .expect("no probe");
+            assert_eq!(heap_of(&heaps, laid.base).discovery, Discovery::HeapList);
+            assert!(heaps.refusals.is_empty(), "{:?}", heaps.refusals);
+        }
+    }
+
+    /// The image-section and list-search ceilings are refusals that name
+    /// themselves and the count, never a search in part.
+    #[test]
+    fn the_list_search_ceilings_name_themselves() {
+        for width in [HeapWidth::Bits32, HeapWidth::Bits64] {
+            let ntdll = match width {
+                HeapWidth::Bits32 => NTDLL32,
+                HeapWidth::Bits64 => NTDLL64,
+            };
+            let mut laid = lay_out(&plain(width));
+            laid.memory.write(ntdll + 0x86, &97u16.to_le_bytes());
+            let heaps = walk(&laid);
+            let reached = HeapRefusalReason::LimitReached {
+                limit: HeapLimit::ImageSections,
+                reached: 97,
+            };
+            assert!(
+                heaps.refusals.iter().any(|(_, r)| r.reason == reached),
+                "{:?}",
+                heaps.refusals
+            );
+            assert_eq!(heap_of(&heaps, laid.base).discovery, Discovery::ProcessHeap);
+            // The list head is 0x100 into a 0x1000-byte section.
+            let laid = lay_out(&plain(width));
+            let limits = HeapWalkLimits::new().with_max_list_search_bytes(0x40);
+            let heaps = super::super::walk_bytes_with_limits(
+                &laid.memory,
+                Some(laid.teb),
+                &laid.modules,
+                &limits,
+            );
+            let reached = HeapRefusalReason::LimitReached {
+                limit: HeapLimit::ListSearchBytes,
+                reached: 0x1000,
+            };
+            assert!(
+                heaps.refusals.iter().any(|(_, r)| r.reason == reached),
+                "{:?}",
+                heaps.refusals
+            );
+        }
+    }
+
+    /// The heap-list search asks the probe as it goes (review minor): a
+    /// larger writable section means more polls, and a probe answering
+    /// `true` at any of them is a cancel, never a part of a walk.
+    #[test]
+    fn the_heap_list_search_asks_the_probe_and_a_cancel_is_never_partial() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let polls = |laid: &Laid, stop_at: usize| -> (usize, bool) {
+            let count = Arc::new(AtomicUsize::new(0));
+            let seen = count.clone();
+            let probe: CancelProbe =
+                Arc::new(move || seen.fetch_add(1, Ordering::SeqCst) + 1 >= stop_at);
+            let checkpoint = Checkpoint::new(Some(&probe));
+            let result = walk_bytes_as(
+                &laid.memory,
+                &[laid.teb],
+                &laid.modules,
+                Some(super::super::HOST_NTDLL),
+                None,
+                &HeapWalkLimits::new(),
+                &checkpoint,
+            );
+            (count.load(Ordering::SeqCst), result.is_err())
+        };
+        let width = HeapWidth::Bits32;
+        let small = lay_out(&plain(width));
+        let (few, cancelled) = polls(&small, usize::MAX);
+        assert!(!cancelled);
+        // The same heap with a 1 MiB `.data`: the search alone polls more.
+        let mut large = lay_out(&plain(width));
+        let mut image = large.memory.regions[&NTDLL32].clone();
+        image.resize(0x10_3000, 0);
+        large.memory.regions.insert(NTDLL32, image);
+        let optional = 0xe0u64;
+        let section = NTDLL32 + 0x98 + optional;
+        large.memory.write(section + 8, &0x10_1000u32.to_le_bytes());
+        large.modules[0].2 = 0x10_3000;
+        let (many, cancelled) = polls(&large, usize::MAX);
+        assert!(!cancelled);
+        assert!(many > few + 50, "{few} polls, then {many}");
+        for stop_at in 1..=many {
+            let (_, cancelled) = polls(&large, stop_at);
+            assert!(
+                cancelled,
+                "a probe answering true at poll {stop_at} of {many}"
+            );
+        }
+    }
+
+    /// `DumpHeaps` is shared between threads (VectRE condition): pinned
+    /// here as well as in `cancel_latency.rs`.
+    #[test]
+    fn dump_heaps_is_send_and_sync() {
+        fn shared<T: Send + Sync + 'static>() {}
+        shared::<DumpHeaps>();
+        shared::<super::super::HeapWalkOptions>();
+    }
+
+    /// The serialised form is the two public fields; the lookups come back
+    /// on the way in.
+    #[cfg(feature = "serde")]
+    #[test]
+    fn a_deserialised_walk_answers_its_lookups() {
+        let laid = lay_out(&plain(HeapWidth::Bits64));
+        let heaps = walk(&laid);
+        let text = serde_json::to_string(&heaps).expect("serialise");
+        assert!(
+            !text.contains("leaves") && !text.contains("refusal_index"),
+            "{text}"
+        );
+        let back: DumpHeaps = serde_json::from_str(&text).expect("deserialise");
+        assert_eq!(back, heaps);
+        for (_, block) in heaps.blocks() {
+            assert!(matches!(back.place_at(block.address), HeapPlace::Block(_, b) if b == block));
         }
     }
 }

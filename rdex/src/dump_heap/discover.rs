@@ -4,14 +4,17 @@
 
 use std::collections::BTreeSet;
 
-use super::layout::{self, NtLayout, SEGMENT_HEAP_SIGNATURE, SEGMENT_HEAP_SIGNATURE_AT};
+use super::layout::{
+    self, NtLayout, NtdllIdentity, SEGMENT_HEAP_SIGNATURE, SEGMENT_HEAP_SIGNATURE_AT,
+};
 use super::mem::{HeapBytes, Reader};
 use super::nt::{self, HeapHead};
 use super::{
-    Discovery, DumpHeaps, FrontEnd, Heap, HeapKind, HeapRefusal, HeapRefusalReason, HeapWidth,
+    Discovery, DumpHeaps, FrontEnd, Heap, HeapGap, HeapGapKind, HeapKind, HeapLimit, HeapRefusal,
+    HeapRefusalReason, HeapWalkLimits, HeapWidth, ModuleRecord,
 };
 use crate::cancel::{Cancelled, Checkpoint, PER_ITEM};
-use crate::limits::{MAX_HEAP_LIST_SEARCH_BYTES, MAX_HEAPS, MAX_USER_ADDRESS_32};
+use crate::limits::{MAX_HEAP_IMAGE_SECTIONS, MAX_USER_ADDRESS_32};
 
 /// A world's TEB and PEB, each validated by its self-pointer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,8 +36,8 @@ const PEB64_PROCESS_HEAP: u64 = 0x30;
 /// In a WOW64 thread the TEB32 sits this far above the TEB64.
 const WOW64_TEB_DISTANCE: u64 = 0x2000;
 
-/// The worlds of the process, from the thread list's TEB: which kind it is
-/// is read from its self-pointer, never assumed from the writer (a 32-bit
+/// The worlds of the process from one thread's TEB: which kind it is is
+/// read from its self-pointer, never assumed from the writer (a 32-bit
 /// writer's thread list has carried the TEB64, measured on an owner's dump).
 pub(crate) fn worlds(bytes: &dyn HeapBytes, teb: u64) -> Vec<World> {
     let r32 = Reader::new(bytes, 4);
@@ -78,6 +81,34 @@ pub(crate) fn worlds(bytes: &dyn HeapBytes, teb: u64) -> Vec<World> {
     out
 }
 
+/// The worlds of the process from every thread's TEB, in thread order: the
+/// first thread whose TEB yields a world of a width gives that world (a
+/// thread whose TEB the dump does not carry, or carries as zeros, does not
+/// hide the others).
+pub(crate) fn worlds_of_threads(
+    bytes: &dyn HeapBytes,
+    tebs: &[u64],
+    checkpoint: &Checkpoint<'_>,
+) -> Result<Vec<World>, Cancelled> {
+    let mut out: Vec<World> = Vec::new();
+    let mut stride = checkpoint.stride(PER_ITEM);
+    for &teb in tebs {
+        if stride.tick() {
+            checkpoint.check()?;
+        }
+        for world in worlds(bytes, teb) {
+            if !out.iter().any(|w| w.width == world.width) {
+                out.push(world);
+            }
+        }
+        if out.len() == 2 {
+            break;
+        }
+    }
+    out.sort_by_key(|w| w.width);
+    Ok(out)
+}
+
 /// How a candidate heap base answers.
 enum Candidate {
     Nt(&'static NtLayout, HeapHead),
@@ -85,8 +116,9 @@ enum Candidate {
     Refused(HeapRefusalReason),
 }
 
-/// Which heap is at `base` in a world of pointer size `ptr`: a segment heap
-/// by its signature, an NT heap by the one layout family that validates.
+/// Which heap is at `base` in a world of pointer size `ptr` (whose `ntdll`
+/// is a build a family is accepted for): a segment heap by its signature,
+/// an NT heap by the one layout family that validates.
 fn classify(bytes: &dyn HeapBytes, ptr: u64, base: u64) -> Candidate {
     let r = Reader::new(bytes, ptr);
     let segment_at = SEGMENT_HEAP_SIGNATURE_AT[usize::from(ptr == 8)];
@@ -94,8 +126,7 @@ fn classify(bytes: &dyn HeapBytes, ptr: u64, base: u64) -> Candidate {
         return Candidate::Segment;
     }
     let mut found: Option<(&'static NtLayout, HeapHead)> = None;
-    let mut not_captured = false;
-    let mut zero_filled = false;
+    let mut refused: Option<HeapRefusalReason> = None;
     for family in layout::families(ptr) {
         match nt::validate_heap(&r, family, base) {
             Ok(head) => {
@@ -104,24 +135,35 @@ fn classify(bytes: &dyn HeapBytes, ptr: u64, base: u64) -> Candidate {
                 }
                 found = Some((family, head));
             }
-            Err(HeapRefusalReason::NotCaptured) => not_captured = true,
-            Err(HeapRefusalReason::ZeroFilled) => zero_filled = true,
-            Err(_) => {}
+            // The most specific refusal any family gave.
+            Err(reason) => {
+                let rank = |r: &HeapRefusalReason| match r {
+                    HeapRefusalReason::UnencodedHeap => 3,
+                    HeapRefusalReason::NotCaptured => 2,
+                    HeapRefusalReason::ZeroFilled => 1,
+                    _ => 0,
+                };
+                if refused.as_ref().is_none_or(|r| rank(&reason) > rank(r)) {
+                    refused = Some(reason);
+                }
+            }
         }
     }
     match found {
         Some((family, head)) => Candidate::Nt(family, head),
-        None if not_captured => Candidate::Refused(HeapRefusalReason::NotCaptured),
-        None if zero_filled => Candidate::Refused(HeapRefusalReason::ZeroFilled),
-        None => Candidate::Refused(HeapRefusalReason::UnknownLayout),
+        None => Candidate::Refused(refused.unwrap_or(HeapRefusalReason::HeadInvalid)),
     }
 }
 
-/// Whether `base` holds a heap that validates (either kind).
+/// Whether `base` holds a heap that validates (either kind), or an NT heap
+/// whose head validates with headers that are not encoded (a heap, refused
+/// when walked).
 fn is_heap(bytes: &dyn HeapBytes, ptr: u64, base: u64) -> bool {
     matches!(
         classify(bytes, ptr, base),
-        Candidate::Nt(..) | Candidate::Segment
+        Candidate::Nt(..)
+            | Candidate::Segment
+            | Candidate::Refused(HeapRefusalReason::UnencodedHeap)
     )
 }
 
@@ -135,17 +177,33 @@ fn heap_list(
     ptr: u64,
     process_heap: u64,
     ntdll: Option<u64>,
-) -> Result<Vec<u64>, HeapRefusalReason> {
+    limits: &HeapWalkLimits,
+    checkpoint: &Checkpoint<'_>,
+) -> Result<Result<Vec<u64>, HeapRefusalReason>, Cancelled> {
     let r = Reader::new(bytes, ptr);
-    let ntdll = ntdll.ok_or(HeapRefusalReason::HeapListNotFound)?;
+    let Some(ntdll) = ntdll else {
+        return Ok(Err(HeapRefusalReason::HeapListNotFound));
+    };
+    let sections = match writable_sections(&r, ntdll) {
+        Ok(sections) => sections,
+        Err(reason) => return Ok(Err(reason)),
+    };
     let mut found: Vec<Vec<u64>> = Vec::new();
-    for (start, size) in writable_sections(&r, ntdll) {
-        let size = size.min(MAX_HEAP_LIST_SEARCH_BYTES);
+    let mut cut: Option<u64> = None;
+    let mut stride = checkpoint.stride(PER_ITEM);
+    for (start, declared) in sections {
+        let size = declared.min(limits.max_list_search_bytes());
+        if size < declared {
+            cut = Some(cut.unwrap_or(0).max(declared));
+        }
         let Some(data) = r.slice(start, size) else {
             continue;
         };
         let step = ptr as usize;
         for offset in (0..data.len().saturating_sub(2 * step - 1)).step_by(step) {
+            if stride.tick() {
+                checkpoint.check()?;
+            }
             let word = |o: usize| -> u64 {
                 if step == 8 {
                     u64::from_le_bytes(data[o..o + 8].try_into().unwrap_or([0; 8]))
@@ -164,7 +222,12 @@ fn heap_list(
             if flink.checked_add(2 * ptr).and_then(|at| r.ptr(at)) != Some(process_heap) {
                 continue;
             }
-            let (nodes, refusal) = nt::walk_list(&r, head, MAX_HEAPS, &mut nt::Claims::default());
+            let (nodes, refusal) = nt::walk_list(
+                &r,
+                head,
+                limits.list_cap(HeapLimit::Heaps),
+                &mut nt::Claims::default(),
+            );
             if refusal.is_some() || nodes.is_empty() {
                 continue;
             }
@@ -186,11 +249,19 @@ fn heap_list(
             }
         }
     }
-    match found.len() {
-        0 => Err(HeapRefusalReason::HeapListNotFound),
+    Ok(match found.len() {
+        0 => Err(match cut {
+            // Not found in what was searched, and a section was searched in
+            // part: the ceiling is the reason, not the absence.
+            Some(declared) => HeapRefusalReason::LimitReached {
+                limit: HeapLimit::ListSearchBytes,
+                reached: declared,
+            },
+            None => HeapRefusalReason::HeapListNotFound,
+        }),
         1 => Ok(found.pop().unwrap_or_default()),
         _ => Err(HeapRefusalReason::HeapListAmbiguous),
-    }
+    })
 }
 
 /// A listed heap whose first bytes are captured as zeros (a writer that
@@ -203,29 +274,37 @@ fn heap_page_is_zero(r: &Reader<'_>, heap: u64) -> bool {
 
 /// The writable sections of the PE image at `base`, read from its headers
 /// in memory: `(start, size)`, ascending and merged where they overlap, so
-/// a header that names one range many times costs one search of it.
-fn writable_sections(r: &Reader<'_>, base: u64) -> Vec<(u64, u64)> {
+/// a header that names one range many times costs one search of it. A
+/// header declaring more than [`MAX_HEAP_IMAGE_SECTIONS`] sections is
+/// refused by name.
+fn writable_sections(r: &Reader<'_>, base: u64) -> Result<Vec<(u64, u64)>, HeapRefusalReason> {
     const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
     let mut out: Vec<(u64, u64)> = Vec::new();
     if r.u16(base) != Some(0x5a4d) {
-        return out;
+        return Ok(out);
     }
     let Some(nt) = r
         .u32_at(base, 0x3c)
         .and_then(|lfanew| Reader::at(base, u64::from(lfanew)))
     else {
-        return out;
+        return Ok(out);
     };
     if r.u32(nt) != Some(0x0000_4550) {
-        return out;
+        return Ok(out);
     }
     let (Some(count), Some(optional)) = (r.u16_at(nt, 6), r.u16_at(nt, 20)) else {
-        return out;
+        return Ok(out);
     };
+    if u64::from(count) > MAX_HEAP_IMAGE_SECTIONS {
+        return Err(HeapRefusalReason::LimitReached {
+            limit: HeapLimit::ImageSections,
+            reached: u64::from(count),
+        });
+    }
     let Some(table) = Reader::at(nt, 24 + u64::from(optional)) else {
-        return out;
+        return Ok(out);
     };
-    for i in 0..u64::from(count.min(96)) {
+    for i in 0..u64::from(count) {
         let Some(header) = Reader::at(table, i * 40) else {
             break;
         };
@@ -240,8 +319,7 @@ fn writable_sections(r: &Reader<'_>, base: u64) -> Vec<(u64, u64)> {
             && virtual_size > 0
             && let Some(start) = Reader::at(base, u64::from(rva))
         {
-            let size = u64::from(virtual_size).min(MAX_HEAP_LIST_SEARCH_BYTES);
-            out.push((start, start.saturating_add(size)));
+            out.push((start, start.saturating_add(u64::from(virtual_size))));
         }
     }
     out.sort_unstable();
@@ -252,10 +330,10 @@ fn writable_sections(r: &Reader<'_>, base: u64) -> Vec<(u64, u64)> {
             _ => merged.push((start, end)),
         }
     }
-    merged
+    Ok(merged
         .into_iter()
         .map(|(start, end)| (start, end - start))
-        .collect()
+        .collect())
 }
 
 /// The machine of the PE image at `base`, from its file header.
@@ -264,41 +342,107 @@ fn machine(r: &Reader<'_>, base: u64) -> Option<u16> {
     r.u16_at(Reader::at(base, lfanew)?, 4)
 }
 
+/// Whether `path` names `ntdll.dll`.
+fn is_ntdll(path: &str) -> bool {
+    path.rsplit(['\\', '/'])
+        .next()
+        .is_some_and(|file| file.eq_ignore_ascii_case("ntdll.dll"))
+}
+
+/// The `ntdll` of the world of pointer size `ptr`: the module named
+/// `ntdll.dll` whose in-memory header says the world's machine.
+fn ntdll_of<'m>(
+    bytes: &dyn HeapBytes,
+    modules: &'m [ModuleRecord],
+    ptr: u64,
+) -> Option<&'m ModuleRecord> {
+    let r = Reader::new(bytes, ptr);
+    let wanted = if ptr == 8 { 0x8664 } else { 0x014c };
+    modules
+        .iter()
+        .filter(|m| is_ntdll(&m.path))
+        .find(|m| machine(&r, m.base) == Some(wanted))
+}
+
+/// The identity of the world's `ntdll`: its own, else the other world's
+/// (one system ships both from one build), else none.
+fn identity_of(bytes: &dyn HeapBytes, modules: &[ModuleRecord], ptr: u64) -> NtdllIdentity {
+    let other = if ptr == 8 { 4 } else { 8 };
+    ntdll_of(bytes, modules, ptr)
+        .or_else(|| ntdll_of(bytes, modules, other))
+        .or_else(|| modules.iter().find(|m| is_ntdll(&m.path)))
+        .map(|m| NtdllIdentity {
+            version: m.version,
+            timestamp: m.timestamp,
+        })
+        .unwrap_or_default()
+}
+
+/// What the walk of every heap shares.
+pub(crate) struct Walk<'a, 'p> {
+    pub limits: &'a HeapWalkLimits,
+    pub checkpoint: &'a Checkpoint<'p>,
+    /// The blocks the walk may still report.
+    pub budget: usize,
+    pub claims: nt::Claims,
+}
+
+impl Walk<'_, '_> {
+    /// The refusal for a spent block budget.
+    pub(crate) fn blocks_reached(&self) -> HeapRefusalReason {
+        HeapRefusalReason::LimitReached {
+            limit: HeapLimit::Blocks,
+            reached: self.limits.max_blocks() as u64,
+        }
+    }
+}
+
 /// Walk every heap of the dump (see the module doc of `dump_heap`).
 pub(crate) fn walk_all(
     bytes: &dyn HeapBytes,
-    teb: Option<u64>,
-    modules: &[(String, u64, u64)],
-    budget: usize,
+    tebs: &[u64],
+    modules: &[ModuleRecord],
+    limits: &HeapWalkLimits,
     checkpoint: &Checkpoint<'_>,
 ) -> Result<DumpHeaps, Cancelled> {
-    let mut out = DumpHeaps::default();
-    let worlds = teb.map(|teb| worlds(bytes, teb)).unwrap_or_default();
-    if worlds.is_empty() {
-        for width in [HeapWidth::Bits32, HeapWidth::Bits64] {
-            out.refusals.push((
+    let mut refusals: Vec<(HeapWidth, HeapRefusal)> = Vec::new();
+    let worlds = worlds_of_threads(bytes, tebs, checkpoint)?;
+    for width in [HeapWidth::Bits32, HeapWidth::Bits64] {
+        if worlds.is_empty() {
+            refusals.push((
                 width,
                 HeapRefusal {
-                    at: teb,
+                    at: tebs.first().copied(),
                     reason: HeapRefusalReason::NoProcessEnvironment,
                 },
             ));
         }
     }
-    let mut budget = budget;
-    let mut claims = nt::Claims::default();
+    let mut walk = Walk {
+        limits,
+        checkpoint,
+        budget: limits.max_blocks(),
+        claims: nt::Claims::default(),
+    };
     let mut seen: BTreeSet<(HeapWidth, u64)> = BTreeSet::new();
-    let mut found: Vec<(HeapWidth, u64, Discovery)> = Vec::new();
+    // `(width, base, discovery, refused before any read)`.
+    let mut found: Vec<(HeapWidth, u64, Discovery, Option<HeapRefusalReason>)> = Vec::new();
+    // Which widths' builds a family is accepted for: read from the module
+    // list, so a dump without a usable TEB is still scanned when its
+    // `ntdll` is known.
+    let accepted = [4u64, 8].map(|ptr| identity_of(bytes, modules, ptr).accepted());
     for world in &worlds {
         let ptr = world.width.pointer_bytes();
         let r = Reader::new(bytes, ptr);
+        let identity = identity_of(bytes, modules, ptr);
+        let ntdll = ntdll_of(bytes, modules, ptr).map(|m| m.base);
         let process_heap_at = world.peb.saturating_add(if ptr == 8 {
             PEB64_PROCESS_HEAP
         } else {
             PEB32_PROCESS_HEAP
         });
         let Some(process_heap) = r.ptr(process_heap_at).filter(|&h| h != 0) else {
-            out.refusals.push((
+            refusals.push((
                 world.width,
                 HeapRefusal {
                     at: Some(process_heap_at),
@@ -307,36 +451,41 @@ pub(crate) fn walk_all(
             ));
             continue;
         };
-        let machine_wanted = if ptr == 8 { 0x8664 } else { 0x014c };
-        let ntdll = modules
-            .iter()
-            .filter(|(name, _, _)| {
-                name.rsplit(['\\', '/'])
-                    .next()
-                    .is_some_and(|file| file.eq_ignore_ascii_case("ntdll.dll"))
-            })
-            .map(|&(_, base, _)| base)
-            .find(|&base| machine(&r, base) == Some(machine_wanted));
-        match heap_list(bytes, ptr, process_heap, ntdll) {
+        if !identity.accepted() {
+            // Not a byte of this world's heaps is read as structure: the
+            // build is refused by name, once for the world and on the heap
+            // its PEB names.
+            let reason = identity.unknown();
+            refusals.push((world.width, HeapRefusal { at: ntdll, reason }));
+            if seen.insert((world.width, process_heap)) {
+                found.push((
+                    world.width,
+                    process_heap,
+                    Discovery::ProcessHeap,
+                    Some(reason),
+                ));
+            }
+            continue;
+        }
+        match heap_list(bytes, ptr, process_heap, ntdll, limits, checkpoint)? {
             Ok(heaps) => {
                 for heap in heaps {
                     if seen.insert((world.width, heap)) {
-                        found.push((world.width, heap, Discovery::HeapList));
+                        found.push((world.width, heap, Discovery::HeapList, None));
                     }
                 }
             }
             Err(reason) => {
-                out.refusals
-                    .push((world.width, HeapRefusal { at: ntdll, reason }));
+                refusals.push((world.width, HeapRefusal { at: ntdll, reason }));
                 if seen.insert((world.width, process_heap)) {
-                    found.push((world.width, process_heap, Discovery::ProcessHeap));
+                    found.push((world.width, process_heap, Discovery::ProcessHeap, None));
                 }
             }
         }
         checkpoint.check()?;
     }
     // The scan: every captured region start that validates as a heap and is
-    // on no list.
+    // on no list, in a world whose build is accepted.
     let mut stride = checkpoint.stride(PER_ITEM);
     for (start, _) in bytes.region_spans() {
         if stride.tick() {
@@ -346,57 +495,107 @@ pub(crate) fn walk_all(
             continue;
         }
         for width in [HeapWidth::Bits32, HeapWidth::Bits64] {
+            let ptr = width.pointer_bytes();
+            if !accepted[usize::from(ptr == 8)] {
+                continue;
+            }
             if width == HeapWidth::Bits32 && start > MAX_USER_ADDRESS_32 {
                 continue;
             }
             if seen.contains(&(width, start)) {
                 continue;
             }
-            if is_heap(bytes, width.pointer_bytes(), start) {
+            if is_heap(bytes, ptr, start) {
                 seen.insert((width, start));
-                found.push((width, start, Discovery::SignatureScan));
+                found.push((width, start, Discovery::SignatureScan, None));
             }
         }
     }
-    if found.len() > MAX_HEAPS {
-        found.truncate(MAX_HEAPS);
-        out.refusals.push((
+    if found.len() > limits.max_heaps() {
+        found.truncate(limits.max_heaps());
+        refusals.push((
             HeapWidth::Bits32,
             HeapRefusal {
                 at: None,
-                reason: HeapRefusalReason::LimitReached,
+                reason: HeapRefusalReason::LimitReached {
+                    limit: HeapLimit::Heaps,
+                    reached: limits.max_heaps() as u64,
+                },
             },
         ));
     }
-    found.sort_by_key(|&(width, _, _)| width);
-    for (width, base, discovery) in found {
+    found.sort_by_key(|&(width, _, _, _)| width);
+    let mut heaps = Vec::new();
+    for (width, base, discovery, refused) in found {
         checkpoint.check()?;
-        let heap = walk_heap(
-            bytes,
-            width,
-            base,
-            discovery,
-            &mut budget,
-            &mut claims,
-            checkpoint,
-        )?;
-        out.heaps.push(heap);
+        let heap = walk_heap(bytes, width, base, discovery, refused, &mut walk)?;
+        heaps.push(heap);
     }
-    super::segment::walk_segment_heaps(
-        bytes,
-        &mut out.heaps,
-        &mut budget,
-        &mut claims,
-        checkpoint,
-    )?;
-    super::lfh::walk_front_ends(bytes, &mut out.heaps, &mut budget, checkpoint)?;
-    for heap in &mut out.heaps {
+    super::segment::walk_segment_heaps(bytes, &mut heaps, &mut walk)?;
+    super::lfh::walk_front_ends(bytes, &mut heaps, &mut walk)?;
+    let spans = bytes.region_spans();
+    for heap in &mut heaps {
+        checkpoint.check()?;
         heap.blocks.sort_by_key(|block| block.address);
+        heap.gaps = split_on_capture(std::mem::take(&mut heap.gaps), &spans);
         heap.gaps.sort_by_key(|gap| gap.start);
         super::crt::refine(&Reader::new(bytes, heap.width.pointer_bytes()), heap);
-        checkpoint.check()?;
     }
-    checkpoint.finish(out)
+    checkpoint.finish(DumpHeaps::from_parts(heaps, refusals))
+}
+
+/// Every gap that says what the dump carries (`NotCaptured`, and the
+/// `Unwalkable` stretches a walk could not prove) split on the dump's
+/// captured ranges `spans` (ascending, `(start, length)`), so a
+/// `NotCaptured` gap is exactly bytes the dump does not carry: the captured
+/// part of a `NotCaptured` gap is `Unwalkable(NotCaptured)` (the walk lost
+/// its place at bytes before it), and the uncaptured part of an
+/// `Unwalkable` gap is `NotCaptured`. Linear in the gaps and the spans each
+/// one crosses.
+pub(crate) fn split_on_capture(gaps: Vec<HeapGap>, spans: &[(u64, u64)]) -> Vec<HeapGap> {
+    let mut out = Vec::new();
+    for gap in gaps {
+        let captured_kind = match gap.kind {
+            HeapGapKind::NotCaptured => HeapGapKind::Unwalkable(HeapRefusalReason::NotCaptured),
+            HeapGapKind::Unwalkable(_) => gap.kind,
+            _ => {
+                out.push(gap);
+                continue;
+            }
+        };
+        let mut at = gap.start;
+        // The first span that ends after `at`.
+        let mut i = spans.partition_point(|&(start, len)| start.saturating_add(len) <= at);
+        let push = |start: u64, end: u64, kind: HeapGapKind, out: &mut Vec<HeapGap>| {
+            if start >= end {
+                return;
+            }
+            match out.last_mut() {
+                Some(last) if last.end == start && last.kind == kind => last.end = end,
+                _ => out.push(HeapGap { start, end, kind }),
+            }
+        };
+        while at < gap.end {
+            match spans.get(i) {
+                Some(&(start, len)) if start <= at => {
+                    let end = start.saturating_add(len).min(gap.end);
+                    push(at, end, captured_kind, &mut out);
+                    at = end;
+                    i += 1;
+                }
+                Some(&(start, _)) => {
+                    let end = start.min(gap.end);
+                    push(at, end, HeapGapKind::NotCaptured, &mut out);
+                    at = end;
+                }
+                None => {
+                    push(at, gap.end, HeapGapKind::NotCaptured, &mut out);
+                    at = gap.end;
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Walk one heap: classify it, then its back end.
@@ -405,15 +604,14 @@ fn walk_heap(
     width: HeapWidth,
     base: u64,
     discovery: Discovery,
-    budget: &mut usize,
-    claims: &mut nt::Claims,
-    checkpoint: &Checkpoint<'_>,
+    refused: Option<HeapRefusalReason>,
+    walk: &mut Walk<'_, '_>,
 ) -> Result<Heap, Cancelled> {
     let ptr = width.pointer_bytes();
     let mut heap = Heap {
         base,
         width,
-        kind: HeapKind::Nt,
+        kind: HeapKind::Unknown,
         front_end: FrontEnd::NotApplicable,
         discovery,
         layout: None,
@@ -423,22 +621,42 @@ fn walk_heap(
         refusals: Vec::new(),
         crt_debug_blocks: Vec::new(),
     };
+    if let Some(reason) = refused {
+        heap.refusals.push(HeapRefusal {
+            at: Some(base),
+            reason,
+        });
+        return Ok(heap);
+    }
     match classify(bytes, ptr, base) {
         // Walked after every heap is classified: its keys are the world's.
         Candidate::Segment => heap.kind = HeapKind::Segment,
-        Candidate::Refused(reason) => heap.refusals.push(HeapRefusal {
-            at: Some(base),
-            reason,
-        }),
+        Candidate::Refused(reason) => {
+            // An unencoded heap's head held: it is an NT heap.
+            if reason == HeapRefusalReason::UnencodedHeap {
+                heap.kind = HeapKind::Nt;
+            }
+            heap.refusals.push(HeapRefusal {
+                at: Some(base),
+                reason,
+            });
+        }
         Candidate::Nt(layout, head) => {
+            heap.kind = HeapKind::Nt;
             heap.layout = Some(layout.family);
             heap.front_end = match head.front_end_type {
                 0 => FrontEnd::None,
                 2 => FrontEnd::Lfh,
-                other => FrontEnd::Other(other),
+                other => {
+                    heap.refusals.push(HeapRefusal {
+                        at: Some(base),
+                        reason: HeapRefusalReason::UnknownFrontEnd,
+                    });
+                    FrontEnd::Other(other)
+                }
             };
             let r = Reader::new(bytes, ptr);
-            let backend = nt::walk_backend(&r, layout, base, &head, budget, claims, checkpoint)?;
+            let backend = nt::walk_backend(&r, layout, base, &head, walk)?;
             heap.segments = backend.segments;
             heap.blocks = backend.blocks;
             heap.gaps = backend.gaps;

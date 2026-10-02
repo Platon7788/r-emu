@@ -1,6 +1,6 @@
 /* Task K1: the heap witness.
  *
- *   heap_witness <out.tsv> <out.dmp>
+ *   heap_witness <out.tsv> <out.dmp> [writer.exe]
  *   heap_witness --dump <pid> <out.dmp> <event name>      (the writer)
  *
  * Builds a known heap state (private heaps with and without the LFH, a
@@ -11,10 +11,13 @@
  * same point. Only after the dump is written does it format the walk into the
  * TSV, so nothing between the walk and the dump touches a heap.
  *
- * The writer is a second process of the same width: a 32-bit witness is
- * dumped by a 32-bit writer (the view rdex presents for WOW64), a 64-bit one
- * by a 64-bit writer. A process cannot safely dump itself (the writer loads
- * DLLs while the other threads are suspended).
+ * The writer is a second process, by default a copy of this one (a 32-bit
+ * witness dumped by a 32-bit writer: the view rdex presents for WOW64; a
+ * 64-bit one by a 64-bit writer); a third argument names another build of
+ * this program to be the writer instead (the 64-bit witness writing a
+ * 32-bit one: the native view of a WOW64 process, task K1 fix round 1). A
+ * process cannot safely dump itself (the writer loads DLLs while the other
+ * threads are suspended).
  */
 #include <windows.h>
 #include <dbghelp.h>
@@ -194,8 +197,9 @@ int main(int argc, char **argv) {
     HANDLE go = CreateEventA(NULL, TRUE, FALSE, event_name);
     char self[MAX_PATH];
     GetModuleFileNameA(NULL, self, MAX_PATH);
+    const char *writer = argc >= 4 ? argv[3] : self;
     static char command[2048];
-    sprintf_s(command, sizeof command, "\"%s\" --dump %lu \"%s\" %s", self, GetCurrentProcessId(), argv[2], event_name);
+    sprintf_s(command, sizeof command, "\"%s\" --dump %lu \"%s\" %s", writer, GetCurrentProcessId(), argv[2], event_name);
     STARTUPINFOA si = {sizeof si};
     PROCESS_INFORMATION pi;
     if (!CreateProcessA(NULL, command, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) return 10;

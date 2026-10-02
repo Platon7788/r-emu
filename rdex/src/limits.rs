@@ -1448,7 +1448,9 @@ pub const MAX_HEAP_BLOCKS: usize = 1 << 24;
 
 /// The most bytes of one writable section of `ntdll` searched for the heap
 /// list's head: 16 MiB. `ntdll`'s `.data` is tens of kilobytes; the cap
-/// stops a hostile section header from naming a gigabyte.
+/// stops a hostile section header from naming a gigabyte. A section past it
+/// is searched up to it, and when no list is found the world's refusal is
+/// `LimitReached` with this limit, not `HeapListNotFound`.
 ///
 /// Enforced by `dump_heap/discover.rs`.
 pub const MAX_HEAP_LIST_SEARCH_BYTES: u64 = 16 << 20;
@@ -1457,10 +1459,20 @@ pub const MAX_HEAP_LIST_SEARCH_BYTES: u64 = 16 << 20;
 /// from its most constrained subsegment: 65,536. `measured:` 2026-10-02 — a
 /// one-page subsegment of the witness admits a few dozen; the cap stops a
 /// world whose every subsegment is a large, sparse one, and the walk then
-/// says `LfhKeyNotProven`.
+/// says `LimitReached` with this limit and the candidates it would have
+/// tried (`LfhKeyNotProven` until task K1 fix round 1).
 ///
 /// Enforced by `dump_heap/segment.rs`.
 pub const MAX_LFH_KEY_CANDIDATES: u64 = 1 << 16;
+
+/// The most section headers of `ntdll`'s in-memory image read when the heap
+/// list is searched for: 96. `ntdll` has about ten; the PE format allows
+/// 65,535, and a header naming more than this is refused by name
+/// (`LimitReached` with this limit and the count the header declares)
+/// rather than searched in part (task K1 fix round 1).
+///
+/// Enforced by `dump_heap/discover.rs`.
+pub const MAX_HEAP_IMAGE_SECTIONS: u64 = 96;
 
 #[cfg(test)]
 mod tests {

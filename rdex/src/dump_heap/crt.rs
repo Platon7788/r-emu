@@ -52,10 +52,14 @@ pub(crate) fn refine(r: &Reader<'_>, heap: &mut Heap) {
     };
     let mut found = Vec::new();
     for block in &heap.blocks {
-        if block.state != BlockState::Busy || block.user_size < header.size + GAP {
+        let (BlockState::Busy, Some(at), Some(user_size)) =
+            (block.state, block.user_address, block.user_size)
+        else {
+            continue;
+        };
+        if user_size < header.size + GAP {
             continue;
         }
-        let at = block.user_address;
         let Some(bytes) = r.slice(at, header.size) else {
             continue;
         };
@@ -72,8 +76,11 @@ pub(crate) fn refine(r: &Reader<'_>, heap: &mut Heap) {
         };
         // `_data_size` is the dump's word: one near `u64::MAX` must not wrap
         // into a match (fuzz finding `heap-crt-data-size-overflows`).
-        if header.size.checked_add(data_size).and_then(|n| n.checked_add(GAP))
-            != Some(block.user_size)
+        if header
+            .size
+            .checked_add(data_size)
+            .and_then(|n| n.checked_add(GAP))
+            != Some(user_size)
         {
             continue;
         }

@@ -167,15 +167,18 @@
 //!   and every struct with public fields is `#[non_exhaustive]`; the index,
 //!   its builder and [`SlotCode`] have private fields.
 //! * **Since version 17 (task K1, the heaps of a dump, the program-model
-//!   kit's first piece):** [`walk_dump_heaps`] and its answer — every heap
+//!   kit's first piece):** [`walk_dump_heaps`], its options
+//!   ([`HeapWalkOptions`], [`HeapWalkLimits`]) and its answer — every heap
 //!   ([`Heap`], [`HeapKind`], [`HeapWidth`], [`FrontEnd`], [`Discovery`],
 //!   [`LayoutFamily`], [`HeapSegment`]), every block ([`HeapBlock`],
 //!   [`BlockState`], [`InternalKind`], [`BlockOrigin`], [`BlockProof`]), the
 //!   debug CRT's refinement ([`CrtDebugBlock`], [`CrtBlockUse`]), what is not
 //!   a block and why ([`HeapGap`], [`HeapGapKind`]), and what could not be
-//!   walked ([`HeapRefusal`], [`HeapRefusalReason`]), all in [`DumpHeaps`]
-//!   with its block index. Every enum and every struct with public fields is
-//!   `#[non_exhaustive]`; [`DumpHeaps`] keeps its index private.
+//!   walked ([`HeapRefusal`], [`HeapRefusalReason`] with its registry code,
+//!   [`HeapLimit`]), all in [`DumpHeaps`] with its lookups ([`HeapPlace`]).
+//!   Every enum and every struct with public fields is `#[non_exhaustive]`;
+//!   [`DumpHeaps`] keeps its indexes private, and the options and limits
+//!   their fields.
 //! * **What is not in it:** the test hook `cancel::reaper_backlog`
 //!   (`#[doc(hidden)]`, task R8 fix round 3: not a supported item, no facts
 //!   version guards it), deeper payloads (the class and vtable ids inside a
@@ -379,6 +382,7 @@ pub use crate::virtual_calls::{
 // ── Dump heaps: every block of the captured process, from its metadata (K1) ─
 pub use crate::dump_heap::{
     BlockOrigin, BlockProof, BlockState, CrtBlockUse, CrtDebugBlock, Discovery, DumpHeaps,
-    FrontEnd, Heap, HeapBlock, HeapGap, HeapGapKind, HeapKind, HeapRefusal, HeapRefusalReason,
-    HeapSegment, HeapWidth, InternalKind, LayoutFamily, walk_dump_heaps,
+    FrontEnd, Heap, HeapBlock, HeapGap, HeapGapKind, HeapKind, HeapLimit, HeapPlace, HeapRefusal,
+    HeapRefusalReason, HeapSegment, HeapWalkLimits, HeapWalkOptions, HeapWidth, InternalKind,
+    LayoutFamily, walk_dump_heaps,
 };

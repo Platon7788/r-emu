@@ -1,5 +1,5 @@
 //! The segment heap (`_SEGMENT_HEAP`, signature `0xDDEEDDEE`), 64-bit,
-//! Windows 10.0.26200 (task K1, step 4).
+//! `ntdll` 10.0.26100 (task K1, step 4).
 //!
 //! # What is walked
 //!
@@ -12,6 +12,12 @@
 //! VS chunks' headers, the LFH subsegments' bitmaps and delay-free lists,
 //! and the tree.
 //!
+//! A descriptor's `RangeFlags` is read only as one of the values measured
+//! on this host (`0x00` and `0x01` free pages, `0x02` uncommitted, `0x03` a
+//! block of its own, `0x0b` an LFH subsegment, `0x0f` a VS subsegment);
+//! any other value is an `Unwalkable(RangeInvalid)` gap over its range
+//! (review I3).
+//!
 //! # The two keys, without a PDB
 //!
 //! Both secrets live in `ntdll!RtlpHpHeapGlobals`, which is not exported.
@@ -20,17 +26,21 @@
 //!   `segment ^ context ^ HeapKey` (`context` the
 //!   `_HEAP_SEG_CONTEXT` holding its list; measured on this host's x64
 //!   `ntdll` against the PDB's `RtlpHpHeapGlobals.HeapKey`), so each segment
-//!   yields the key; the one most segments of the world yield (at least two
-//!   agreeing when there are two or more) is accepted, and every VS chunk
-//!   header is then decoded with it (`HeaderBits ^ chunk ^ HeapKey`) and
-//!   must chain.
+//!   yields the key (one vote). The key accepted is the one most segments of
+//!   the world yield, when no other key has as many and it has at least two;
+//!   a key with one vote (a world with one page segment) is kept only when
+//!   a VS subsegment of that segment chains under it from its first chunk
+//!   to its end, which the signature alone cannot fake (review I2).
+//!   Every VS chunk header is decoded with it (`HeaderBits ^ chunk ^
+//!   HeapKey`) and must chain.
 //! * **`LfhKey`** (its low 32 bits): an LFH subsegment's `BlockOffsets` is
 //!   `(BlockSize | FirstBlockOffset << 16) ^ LfhKey ^ (subsegment >> 12)`.
 //!   Each subsegment admits the keys that decode to offsets it can hold
 //!   (a multiple of 16 for both, the first block after the header and its
 //!   bitmap, every block inside the range); the key is the one candidate of
 //!   the most constrained subsegment that every other subsegment admits,
-//!   and it must be unique.
+//!   and it must be unique. **At least two subsegments** must admit it: one
+//!   subsegment's candidates are all its own, so it proves nothing alone.
 //!
 //! A 32-bit segment heap is refused by name: none was found in either
 //! owner dump or in a WOW64 witness built with the segment-heap manifest
@@ -38,16 +48,16 @@
 
 use std::collections::HashMap;
 
+use super::discover::Walk;
 use super::mem::{HeapBytes, Reader};
-use super::nt::{self, Claims};
+use super::nt;
 use super::{
     BlockOrigin, BlockProof, BlockState, Heap, HeapBlock, HeapGap, HeapGapKind, HeapKind,
-    HeapRefusal, HeapRefusalReason, HeapSegment, HeapWidth, InternalKind, LayoutFamily,
+    HeapLimit, HeapRefusal, HeapRefusalReason, HeapSegment, HeapWidth, InternalKind, LayoutFamily,
 };
 use crate::cancel::{Cancelled, Checkpoint, PER_READ};
-use crate::limits::{MAX_HEAP_LIST_NODES, MAX_HEAP_SEGMENTS, MAX_LFH_KEY_CANDIDATES};
 
-/// `_SEGMENT_HEAP` and its parts, x64, 10.0.26200 (`ntdll.pdb`; held to the
+/// `_SEGMENT_HEAP` and its parts, x64, `ntdll` 10.0.26100 (`ntdll.pdb`; held to the
 /// host's PDB by `tests/heap_host_oracle.rs`).
 pub(crate) mod x64 {
     pub const SIGNATURE: u64 = 0x10;
@@ -140,12 +150,14 @@ pub(crate) fn fields() -> Vec<(&'static str, &'static str, u64)> {
 /// Descriptors per page segment.
 const DESCRIPTORS: u64 = 256;
 
-/// `RangeFlags`: measured on this host (committed 0x01, allocated 0x02,
-/// VS 0x04, subsegment 0x08).
+/// `RangeFlags`, the values measured on this host (committed 0x01,
+/// allocated 0x02, VS 0x04, subsegment 0x08): every other value is refused.
+const RANGE_FREE: u8 = 0x00;
+const RANGE_FREE_COMMITTED: u8 = 0x01;
+const RANGE_UNCOMMITTED: u8 = 0x02;
 const RANGE_BLOCK: u8 = 0x03;
 const RANGE_LFH: u8 = 0x0b;
 const RANGE_VS: u8 = 0x0f;
-const RANGE_ALLOCATED: u8 = 0x02;
 
 /// One page segment to walk.
 #[derive(Debug, Clone, Copy)]
@@ -161,7 +173,6 @@ struct PageSegment {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct LfhRange {
     heap: usize,
-    segment: u32,
     address: u64,
     bytes: u64,
     count: u64,
@@ -175,7 +186,6 @@ impl LfhRange {
     pub(crate) fn for_test(address: u64, bytes: u64, count: u64, masked: u32) -> Self {
         LfhRange {
             heap: 0,
-            segment: 0,
             address,
             bytes,
             count,
@@ -232,30 +242,58 @@ impl LfhRange {
     }
 }
 
+/// What the LFH key search found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LfhKey {
+    /// The one key every subsegment, at least two of them, admits.
+    Proven(u32),
+    /// None, more than one, or a single subsegment.
+    NotProven,
+    /// The most constrained subsegment admits more candidates than the cap:
+    /// this many.
+    Capped(u64),
+}
+
 /// The LFH key every subsegment admits, from the most constrained one's
-/// candidates; `None` when there is none, or more than one.
-pub(crate) fn derive_lfh_key(ranges: &[LfhRange]) -> Option<u32> {
-    derive_lfh_key_capped(ranges, MAX_LFH_KEY_CANDIDATES)
-}
-
-/// [`derive_lfh_key`] with the candidate cap as an argument (the tests
-/// reach it without 65,536 candidates).
-pub(crate) fn derive_lfh_key_capped(ranges: &[LfhRange], cap: u64) -> Option<u32> {
-    let seed = ranges.iter().min_by_key(|r| r.candidate_count())?;
-    if seed.candidate_count() > cap {
-        return None;
+/// candidates, with at most `cap` candidates tried and the probe asked
+/// between them.
+pub(crate) fn derive_lfh_key_capped(
+    ranges: &[LfhRange],
+    cap: u64,
+    checkpoint: &Checkpoint<'_>,
+) -> Result<LfhKey, Cancelled> {
+    if ranges.len() < 2 {
+        return Ok(LfhKey::NotProven);
     }
-    let mut survivors = seed
-        .candidates()
-        .into_iter()
-        .filter(|&key| ranges.iter().all(|r| r.admits(key)));
-    let key = survivors.next()?;
-    survivors.all(|other| other == key).then_some(key)
+    let Some(seed) = ranges.iter().min_by_key(|r| r.candidate_count()) else {
+        return Ok(LfhKey::NotProven);
+    };
+    let count = seed.candidate_count();
+    if count > cap {
+        return Ok(LfhKey::Capped(count));
+    }
+    let mut stride = checkpoint.stride(PER_READ);
+    let mut found: Option<u32> = None;
+    for key in seed.candidates() {
+        if stride.tick() {
+            checkpoint.check()?;
+        }
+        if !ranges.iter().all(|r| r.admits(key)) {
+            continue;
+        }
+        match found {
+            None => found = Some(key),
+            Some(other) if other != key => return Ok(LfhKey::NotProven),
+            Some(_) => {}
+        }
+    }
+    Ok(found.map_or(LfhKey::NotProven, LfhKey::Proven))
 }
 
-/// The heap key most page segments yield: unique, and agreed by two when
-/// there are two or more.
-pub(crate) fn derive_heap_key(votes: &[u64]) -> Option<u64> {
+/// The heap key most page segments yield, with its votes: unique, and
+/// agreed by two when there are two or more. A key with one vote needs the
+/// second proof of the module doc before it is used.
+pub(crate) fn derive_heap_key(votes: &[u64]) -> Option<(u64, usize)> {
     let mut count: HashMap<u64, usize> = HashMap::new();
     for &key in votes {
         *count.entry(key).or_default() += 1;
@@ -264,22 +302,47 @@ pub(crate) fn derive_heap_key(votes: &[u64]) -> Option<u64> {
     ranked.sort_unstable_by(|a, b| b.cmp(a));
     let &(best, key) = ranked.first()?;
     let unique = ranked.get(1).is_none_or(|&(second, _)| second < best);
-    (unique && (best >= 2 || votes.len() == 1)).then_some(key)
+    (unique && (best >= 2 || votes.len() == 1)).then_some((key, best))
 }
 
 fn refuse(heap: &mut Heap, at: Option<u64>, reason: HeapRefusalReason) {
     heap.refusals.push(HeapRefusal { at, reason });
 }
 
+/// A range the walk could not read as what its descriptor says: a refusal
+/// and a gap over the range.
+fn refuse_range(heap: &mut Heap, at: u64, start: u64, end: u64, reason: HeapRefusalReason) {
+    refuse(heap, Some(at), reason);
+    heap.gaps.push(HeapGap {
+        start,
+        end,
+        kind: if reason == HeapRefusalReason::NotCaptured {
+            HeapGapKind::NotCaptured
+        } else {
+            HeapGapKind::Unwalkable(reason)
+        },
+    });
+}
+
+/// How long each segment heap's lists were before the walk added to them,
+/// so that a key the second proof does not hold for can take back what it
+/// decoded.
+struct Mark {
+    heap: usize,
+    segments: usize,
+    blocks: usize,
+    gaps: usize,
+    refusals: usize,
+}
+
 /// Walk every segment heap among `heaps`.
 pub(crate) fn walk_segment_heaps(
     bytes: &dyn HeapBytes,
     heaps: &mut [Heap],
-    budget: &mut usize,
-    claims: &mut Claims,
-    checkpoint: &Checkpoint<'_>,
+    walk: &mut Walk<'_, '_>,
 ) -> Result<(), Cancelled> {
     let r = Reader::new(bytes, 8);
+    let checkpoint = walk.checkpoint;
     let mut segments: Vec<PageSegment> = Vec::new();
     for (index, heap) in heaps.iter_mut().enumerate() {
         if heap.kind != HeapKind::Segment {
@@ -317,8 +380,12 @@ pub(crate) fn walk_segment_heaps(
                 valid = false;
                 break;
             };
-            let (nodes, refusal) =
-                nt::walk_list(&r, head, MAX_HEAP_SEGMENTS.min(MAX_HEAP_LIST_NODES), claims);
+            let (nodes, refusal) = nt::walk_list(
+                &r,
+                head,
+                walk.limits.list_cap(HeapLimit::Segments),
+                &mut walk.claims,
+            );
             heap.refusals.extend(refusal);
             for node in nodes {
                 mine.push(PageSegment {
@@ -331,10 +398,10 @@ pub(crate) fn walk_segment_heaps(
             }
         }
         if !valid {
-            refuse(heap, Some(base), HeapRefusalReason::UnknownLayout);
+            refuse(heap, Some(base), HeapRefusalReason::HeadInvalid);
             continue;
         }
-        heap.layout = Some(LayoutFamily::Segment26200);
+        heap.layout = Some(LayoutFamily::Segment26100);
         segments.extend(mine);
     }
     if segments.is_empty() {
@@ -349,246 +416,310 @@ pub(crate) fn walk_segment_heaps(
                 .map(|signature| signature ^ s.base ^ s.context)
         })
         .collect();
-    let Some(heap_key) = derive_heap_key(&votes) else {
+    let refuse_key = |heaps: &mut [Heap]| {
         for heap in heaps
             .iter_mut()
-            .filter(|h| h.layout == Some(LayoutFamily::Segment26200))
+            .filter(|h| h.layout == Some(LayoutFamily::Segment26100))
         {
             refuse(heap, None, HeapRefusalReason::HeapKeyNotProven);
         }
+    };
+    let Some((heap_key, key_votes)) = derive_heap_key(&votes) else {
+        refuse_key(heaps);
         return Ok(());
     };
+    let marks: Vec<Mark> = heaps
+        .iter()
+        .enumerate()
+        .filter(|(_, h)| h.layout == Some(LayoutFamily::Segment26100))
+        .map(|(heap, h)| Mark {
+            heap,
+            segments: h.segments.len(),
+            blocks: h.blocks.len(),
+            gaps: h.gaps.len(),
+            refusals: h.refusals.len(),
+        })
+        .collect();
+    let budget_before = walk.budget;
     // Each segment's ranges, by its descriptors' tiling.
     let mut stride = checkpoint.stride(PER_READ);
     let mut lfh_ranges: Vec<LfhRange> = Vec::new();
-    let mut vs_ranges: Vec<(usize, u32, u64, u64)> = Vec::new();
+    let mut vs_ranges: Vec<(usize, u64, u64)> = Vec::new();
     for segment in &segments {
         if stride.tick() {
             checkpoint.check()?;
         }
-        let heap = &mut heaps[segment.heap];
-        let signature = r.u64(segment.base.saturating_add(x64::PAGE_SEGMENT_SIGNATURE));
-        if signature != Some(segment.base ^ segment.context ^ heap_key) {
-            refuse(heap, Some(segment.base), HeapRefusalReason::SegmentInvalid);
-            continue;
-        }
-        let unit = 1u64 << segment.unit_shift;
-        let Some(end) = segment.base.checked_add(DESCRIPTORS * unit) else {
-            refuse(heap, Some(segment.base), HeapRefusalReason::SegmentInvalid);
-            continue;
-        };
-        if !claims.claim_range(segment.base, end) {
-            refuse(heap, Some(segment.base), HeapRefusalReason::SegmentInvalid);
-            continue;
-        }
-        let index = heap.segments.len() as u32;
-        heap.segments.push(HeapSegment {
-            base: segment.base,
-            first_block: segment.base + segment.first_descriptor * unit,
-            end,
-        });
-        let mut i = segment.first_descriptor;
-        while i < DESCRIPTORS {
-            let descriptor = segment.base + i * x64::DESCRIPTOR_SIZE;
-            let range = segment.base + i * unit;
-            let (Some(flags), Some(units), Some(offset)) = (
-                r.u8(descriptor + x64::DESCRIPTOR_RANGE_FLAGS),
-                r.u8(descriptor + x64::DESCRIPTOR_UNIT_SIZE),
-                r.u8(descriptor + x64::DESCRIPTOR_UNIT_OFFSET),
-            ) else {
-                refuse(heap, Some(descriptor), HeapRefusalReason::NotCaptured);
-                heap.gaps.push(HeapGap {
-                    start: range,
-                    end,
-                    kind: HeapGapKind::NotCaptured,
-                });
-                break;
-            };
-            let units = u64::from(units);
-            if units == 0 || offset != 0 || i + units > DESCRIPTORS {
-                refuse(heap, Some(descriptor), HeapRefusalReason::RangeInvalid);
-                heap.gaps.push(HeapGap {
-                    start: range,
-                    end,
-                    kind: HeapGapKind::Unwalkable(HeapRefusalReason::RangeInvalid),
-                });
-                break;
-            }
-            let size = units * unit;
-            let push = |heap: &mut Heap, block: HeapBlock, budget: &mut usize| {
-                if *budget > 0 {
-                    heap.blocks.push(block);
-                    *budget -= 1;
-                    true
-                } else {
-                    false
-                }
-            };
-            match flags {
-                RANGE_BLOCK => {
-                    let unused = r
-                        .u32(descriptor + x64::DESCRIPTOR_UNUSED_BYTES)
-                        .map(u64::from)
-                        .filter(|&u| u <= size);
-                    match unused {
-                        Some(unused) => {
-                            let block = HeapBlock {
-                                address: range,
-                                user_address: range,
-                                user_size: size - unused,
-                                block_size: size,
-                                state: BlockState::Busy,
-                                origin: BlockOrigin::PageRange { segment: index },
-                                proof: BlockProof::PageRangeDescriptor,
-                            };
-                            if !push(heap, block, budget) {
-                                refuse(heap, Some(range), HeapRefusalReason::LimitReached);
-                            }
-                        }
-                        None => refuse(heap, Some(descriptor), HeapRefusalReason::RangeInvalid),
-                    }
-                }
-                RANGE_LFH | RANGE_VS => {
-                    let kind = if flags == RANGE_LFH {
-                        InternalKind::LfhSubsegment
-                    } else {
-                        InternalKind::VsSubsegment
-                    };
-                    let block = HeapBlock {
-                        address: range,
-                        user_address: range,
-                        user_size: size,
-                        block_size: size,
-                        state: BlockState::Internal(kind),
-                        origin: BlockOrigin::PageRange { segment: index },
-                        proof: BlockProof::PageRangeDescriptor,
-                    };
-                    if !push(heap, block, budget) {
-                        refuse(heap, Some(range), HeapRefusalReason::LimitReached);
-                    } else if flags == RANGE_VS {
-                        vs_ranges.push((segment.heap, index, range, size));
-                    } else {
-                        let count = r.u16(range + x64::LFH_BLOCK_COUNT).map(u64::from);
-                        let encoded = r.u32(range + x64::LFH_BLOCK_OFFSETS);
-                        match (count, encoded) {
-                            (Some(count), Some(encoded)) if count > 0 => {
-                                lfh_ranges.push(LfhRange {
-                                    heap: segment.heap,
-                                    segment: index,
-                                    address: range,
-                                    bytes: size,
-                                    count,
-                                    masked: encoded ^ ((range >> 12) as u32),
-                                })
-                            }
-                            _ => refuse(heap, Some(range), HeapRefusalReason::SubsegmentInvalid),
-                        }
-                    }
-                }
-                _ if flags & RANGE_ALLOCATED == 0 => heap.gaps.push(HeapGap {
-                    start: range,
-                    end: range + size,
-                    kind: HeapGapKind::FreePages,
-                }),
-                _ => heap.gaps.push(HeapGap {
-                    start: range,
-                    end: range + size,
-                    kind: HeapGapKind::Uncommitted,
-                }),
-            }
-            i += units;
-        }
+        walk_descriptors(
+            &r,
+            &mut heaps[segment.heap],
+            segment,
+            heap_key,
+            walk,
+            &mut lfh_ranges,
+            &mut vs_ranges,
+        );
     }
-    for &(heap_index, segment, range, size) in &vs_ranges {
+    let mut chained = false;
+    for &(heap_index, range, size) in &vs_ranges {
         checkpoint.check()?;
-        walk_vs(
+        chained |= walk_vs(
             &r,
             &mut heaps[heap_index],
-            segment,
             range,
             size,
             heap_key,
-            budget,
+            walk,
             &mut stride,
         );
     }
+    if key_votes < 2 && !chained {
+        // One segment's key, and no VS subsegment chains under it: take
+        // back everything it decoded.
+        for mark in &marks {
+            let heap = &mut heaps[mark.heap];
+            heap.segments.truncate(mark.segments);
+            heap.blocks.truncate(mark.blocks);
+            heap.gaps.truncate(mark.gaps);
+            heap.refusals.truncate(mark.refusals);
+        }
+        walk.budget = budget_before;
+        refuse_key(heaps);
+        return Ok(());
+    }
     // The LFH key, from every LFH subsegment of the world.
     if !lfh_ranges.is_empty() {
-        match derive_lfh_key(&lfh_ranges) {
-            Some(key) => {
+        let cap = walk.limits.max_lfh_key_candidates();
+        match derive_lfh_key_capped(&lfh_ranges, cap, checkpoint)? {
+            LfhKey::Proven(key) => {
                 for range in &lfh_ranges {
                     if stride.tick() {
                         checkpoint.check()?;
                     }
-                    walk_lfh(&r, &mut heaps[range.heap], range, key, budget);
+                    walk_lfh(&r, &mut heaps[range.heap], range, key, walk);
                 }
             }
-            None => {
+            other => {
+                let reason = match other {
+                    LfhKey::Capped(count) => HeapRefusalReason::LimitReached {
+                        limit: HeapLimit::LfhKeyCandidates,
+                        reached: count,
+                    },
+                    _ => HeapRefusalReason::LfhKeyNotProven,
+                };
                 for range in &lfh_ranges {
-                    refuse(
-                        &mut heaps[range.heap],
-                        Some(range.address),
-                        HeapRefusalReason::LfhKeyNotProven,
-                    );
+                    refuse(&mut heaps[range.heap], Some(range.address), reason);
                 }
             }
         }
     }
     for heap in heaps
         .iter_mut()
-        .filter(|h| h.layout == Some(LayoutFamily::Segment26200))
+        .filter(|h| h.layout == Some(LayoutFamily::Segment26100))
     {
-        walk_large(&r, heap, budget, claims);
+        checkpoint.check()?;
+        walk_large(&r, heap, walk);
     }
     Ok(())
 }
 
-/// A VS subsegment's chunks: each header decoded with the heap key and
-/// chained by its previous size.
+/// One page segment's descriptors: its ranges as blocks, containers and
+/// gaps; its LFH and VS subsegments for the passes after.
 #[allow(clippy::too_many_arguments)]
+fn walk_descriptors(
+    r: &Reader<'_>,
+    heap: &mut Heap,
+    segment: &PageSegment,
+    heap_key: u64,
+    walk: &mut Walk<'_, '_>,
+    lfh_ranges: &mut Vec<LfhRange>,
+    vs_ranges: &mut Vec<(usize, u64, u64)>,
+) {
+    let signature = r.u64(segment.base.saturating_add(x64::PAGE_SEGMENT_SIGNATURE));
+    if signature != Some(segment.base ^ segment.context ^ heap_key) {
+        refuse(heap, Some(segment.base), HeapRefusalReason::SegmentInvalid);
+        return;
+    }
+    let unit = 1u64 << segment.unit_shift;
+    let Some(end) = segment.base.checked_add(DESCRIPTORS * unit) else {
+        refuse(heap, Some(segment.base), HeapRefusalReason::SegmentInvalid);
+        return;
+    };
+    if !walk.claims.claim_range(segment.base, end) {
+        refuse(heap, Some(segment.base), HeapRefusalReason::SegmentInvalid);
+        return;
+    }
+    let index = heap.segments.len() as u32;
+    let first_block = segment.base + segment.first_descriptor * unit;
+    heap.segments.push(HeapSegment {
+        base: segment.base,
+        first_block,
+        end,
+    });
+    if first_block > segment.base {
+        heap.gaps.push(HeapGap {
+            start: segment.base,
+            end: first_block,
+            kind: HeapGapKind::SegmentHeader,
+        });
+    }
+    let mut i = segment.first_descriptor;
+    while i < DESCRIPTORS {
+        let descriptor = segment.base + i * x64::DESCRIPTOR_SIZE;
+        let range = segment.base + i * unit;
+        let (Some(flags), Some(units), Some(offset)) = (
+            r.u8(descriptor + x64::DESCRIPTOR_RANGE_FLAGS),
+            r.u8(descriptor + x64::DESCRIPTOR_UNIT_SIZE),
+            r.u8(descriptor + x64::DESCRIPTOR_UNIT_OFFSET),
+        ) else {
+            refuse_range(heap, descriptor, range, end, HeapRefusalReason::NotCaptured);
+            return;
+        };
+        let units = u64::from(units);
+        if units == 0 || offset != 0 || i + units > DESCRIPTORS {
+            refuse_range(
+                heap,
+                descriptor,
+                range,
+                end,
+                HeapRefusalReason::RangeInvalid,
+            );
+            return;
+        }
+        let size = units * unit;
+        let range_end = range + size;
+        let mut push = |heap: &mut Heap, block: HeapBlock| {
+            if walk.budget > 0 {
+                heap.blocks.push(block);
+                walk.budget -= 1;
+                true
+            } else {
+                refuse_range(heap, range, range, range_end, walk.blocks_reached());
+                false
+            }
+        };
+        match flags {
+            RANGE_BLOCK => {
+                let unused = r
+                    .u32(descriptor + x64::DESCRIPTOR_UNUSED_BYTES)
+                    .map(u64::from)
+                    .filter(|&u| u <= size);
+                match unused {
+                    Some(unused) => {
+                        push(
+                            heap,
+                            HeapBlock {
+                                address: range,
+                                user_address: Some(range),
+                                user_size: Some(size - unused),
+                                block_size: size,
+                                state: BlockState::Busy,
+                                origin: BlockOrigin::PageRange { segment: index },
+                                proof: BlockProof::PageRangeDescriptor,
+                            },
+                        );
+                    }
+                    None => refuse_range(
+                        heap,
+                        descriptor,
+                        range,
+                        range_end,
+                        HeapRefusalReason::RangeInvalid,
+                    ),
+                }
+            }
+            RANGE_LFH | RANGE_VS => {
+                let kind = if flags == RANGE_LFH {
+                    InternalKind::LfhSubsegment
+                } else {
+                    InternalKind::VsSubsegment
+                };
+                let block = HeapBlock {
+                    address: range,
+                    user_address: None,
+                    user_size: None,
+                    block_size: size,
+                    state: BlockState::Internal(kind),
+                    origin: BlockOrigin::PageRange { segment: index },
+                    proof: BlockProof::PageRangeDescriptor,
+                };
+                if !push(heap, block) {
+                } else if flags == RANGE_VS {
+                    vs_ranges.push((segment.heap, range, size));
+                } else {
+                    let count = r.u16(range + x64::LFH_BLOCK_COUNT).map(u64::from);
+                    let encoded = r.u32(range + x64::LFH_BLOCK_OFFSETS);
+                    match (count, encoded) {
+                        (Some(count), Some(encoded)) if count > 0 => lfh_ranges.push(LfhRange {
+                            heap: segment.heap,
+                            address: range,
+                            bytes: size,
+                            count,
+                            masked: encoded ^ ((range >> 12) as u32),
+                        }),
+                        _ => refuse(heap, Some(range), HeapRefusalReason::SubsegmentInvalid),
+                    }
+                }
+            }
+            RANGE_FREE | RANGE_FREE_COMMITTED => heap.gaps.push(HeapGap {
+                start: range,
+                end: range_end,
+                kind: HeapGapKind::FreePages,
+            }),
+            RANGE_UNCOMMITTED => heap.gaps.push(HeapGap {
+                start: range,
+                end: range_end,
+                kind: HeapGapKind::Uncommitted,
+            }),
+            // A value never measured: its units still tile, so the walk
+            // goes on past it, but what the range is stays unsaid.
+            _ => refuse_range(
+                heap,
+                descriptor,
+                range,
+                range_end,
+                HeapRefusalReason::RangeInvalid,
+            ),
+        }
+        i += units;
+    }
+}
+
+/// A VS subsegment's chunks: each header decoded with the heap key and
+/// chained by its previous size. `true` when every chunk chained to the
+/// subsegment's end (the second proof of a one-vote heap key).
 fn walk_vs(
     r: &Reader<'_>,
     heap: &mut Heap,
-    segment: u32,
     range: u64,
     size: u64,
     heap_key: u64,
-    budget: &mut usize,
+    walk: &mut Walk<'_, '_>,
     stride: &mut crate::cancel::Stride<'_, '_>,
-) {
+) -> bool {
     // The chunks start after the subsegment header and run for its `Size`
     // (16-byte units, counted from there): measured, a 17-page range whose
     // chunks end at its sixteenth page.
     let mut chunk = range + x64::VS_SUBSEGMENT_SIZE.div_ceil(16) * 16;
     let Some(units) = r.u16(range + x64::VS_SUBSEGMENT_SIZE_FIELD) else {
         refuse(heap, Some(range), HeapRefusalReason::NotCaptured);
-        return;
+        return false;
     };
     let end = chunk + u64::from(units) * 16;
     if end > range + size {
         refuse(heap, Some(range), HeapRefusalReason::SubsegmentInvalid);
-        return;
+        return false;
     }
     let mut previous: Option<u64> = None;
     let fail = |heap: &mut Heap, at: u64, reason: HeapRefusalReason| {
-        refuse(heap, Some(at), reason);
-        heap.gaps.push(HeapGap {
-            start: at,
-            end,
-            kind: if reason == HeapRefusalReason::NotCaptured {
-                HeapGapKind::NotCaptured
-            } else {
-                HeapGapKind::Unwalkable(reason)
-            },
-        });
+        refuse_range(heap, at, at, end, reason);
+        false
     };
     while chunk < end {
         if stride.tick() {
-            return;
+            return false;
         }
         let Some(bits) = r.u64(chunk) else {
-            fail(heap, chunk, HeapRefusalReason::NotCaptured);
-            return;
+            return fail(heap, chunk, HeapRefusalReason::NotCaptured);
         };
         let decoded = bits ^ chunk ^ heap_key;
         let units = (decoded >> 16) & 0xffff;
@@ -601,66 +732,58 @@ fn walk_vs(
             || chunk + chunk_size > end
             || previous.is_some_and(|p| p != previous_units)
         {
-            fail(heap, chunk, HeapRefusalReason::VsChunkInvalid);
-            return;
+            return fail(heap, chunk, HeapRefusalReason::VsChunkInvalid);
         }
-        if *budget == 0 {
-            fail(heap, chunk, HeapRefusalReason::LimitReached);
-            return;
+        if walk.budget == 0 {
+            return fail(heap, chunk, walk.blocks_reached());
         }
         let header = x64::VS_CHUNK_HEADER;
         let (state, user_size) = if allocated == 1 {
             let Some(chunk_bits) = r.u32(chunk + x64::VS_ALLOCATED_BITS) else {
-                fail(heap, chunk, HeapRefusalReason::NotCaptured);
-                return;
+                return fail(heap, chunk, HeapRefusalReason::NotCaptured);
             };
             if chunk_bits & (1 << 9) != 0 {
                 // SkipDuringWalk: the heap's own chunk.
-                (
-                    BlockState::Internal(InternalKind::Allocator),
-                    chunk_size.saturating_sub(header),
-                )
+                (BlockState::Internal(InternalKind::Allocator), None)
             } else {
                 let unused = if chunk_bits & (1 << 8) != 0 {
                     match r.u16(chunk + chunk_size - 2) {
                         Some(info) if info & 0x8000 != 0 => 1,
                         Some(info) => u64::from(info & 0x1fff),
-                        None => {
-                            fail(heap, chunk, HeapRefusalReason::NotCaptured);
-                            return;
-                        }
+                        None => return fail(heap, chunk, HeapRefusalReason::NotCaptured),
                     }
                 } else {
                     0
                 };
                 if unused + header > chunk_size {
-                    fail(heap, chunk, HeapRefusalReason::UnusedBytesInvalid);
-                    return;
+                    return fail(heap, chunk, HeapRefusalReason::UnusedBytesInvalid);
                 }
-                (BlockState::Busy, chunk_size - header - unused)
+                (BlockState::Busy, Some(chunk_size - header - unused))
             }
         } else {
-            (BlockState::Free, chunk_size.saturating_sub(header))
+            // HeapWalk lists no free block of a segment heap: the chunk's
+            // extent is proven, the program's range in it is not measured.
+            (BlockState::Free, None)
         };
         heap.blocks.push(HeapBlock {
             address: chunk,
-            user_address: chunk + header,
+            user_address: user_size.map(|_| chunk + header),
             user_size,
             block_size: chunk_size,
             state,
             origin: BlockOrigin::Vs { subsegment: range },
             proof: BlockProof::VsChunkHeader,
         });
-        *budget -= 1;
-        let _ = segment;
+        walk.budget -= 1;
         previous = Some(units);
         chunk += chunk_size;
     }
+    true
 }
 
 /// An LFH subsegment's blocks: busy by its bitmap, unless on its
 /// delay-free list (freed by the program, not yet returned to the bitmap).
-fn walk_lfh(r: &Reader<'_>, heap: &mut Heap, range: &LfhRange, key: u32, budget: &mut usize) {
+fn walk_lfh(r: &Reader<'_>, heap: &mut Heap, range: &LfhRange, key: u32, walk: &mut Walk<'_, '_>) {
     let decoded = range.masked ^ key;
     let block_size = u64::from(decoded & 0xffff);
     let first = u64::from(decoded >> 16);
@@ -719,8 +842,8 @@ fn walk_lfh(r: &Reader<'_>, heap: &mut Heap, range: &LfhRange, key: u32, budget:
     }
     let mut blocks = Vec::new();
     for i in 0..range.count {
-        if *budget == blocks.len() {
-            refuse(heap, Some(range.address), HeapRefusalReason::LimitReached);
+        if walk.budget == blocks.len() {
+            refuse(heap, Some(range.address), walk.blocks_reached());
             return;
         }
         let address = range.address + first + i * block_size;
@@ -741,31 +864,30 @@ fn walk_lfh(r: &Reader<'_>, heap: &mut Heap, range: &LfhRange, key: u32, budget:
                 refuse(heap, Some(address), HeapRefusalReason::UnusedBytesInvalid);
                 return;
             }
-            (BlockState::Busy, block_size - unused)
+            (BlockState::Busy, Some(block_size - unused))
         } else {
-            (BlockState::Free, block_size)
+            (BlockState::Free, None)
         };
         blocks.push(HeapBlock {
             address,
-            user_address: address,
+            user_address: user_size.map(|_| address),
             user_size,
             block_size,
             state,
             origin: BlockOrigin::Lfh {
                 subsegment: range.address,
             },
-            proof: BlockProof::LfhBitmap,
+            proof: BlockProof::SegmentLfhBitmap,
         });
     }
-    *budget -= blocks.len();
-    let _ = range.segment;
+    walk.budget -= blocks.len();
     heap.blocks.extend(blocks);
 }
 
 /// The large-block tree (`LargeAllocMetadata`, an `_RTL_RB_TREE` of
 /// `_HEAP_LARGE_ALLOC_DATA`). An encoded tree is refused by name: none was
 /// seen on this host, so its encoding has no ground truth here.
-fn walk_large(r: &Reader<'_>, heap: &mut Heap, budget: &mut usize, claims: &mut Claims) {
+fn walk_large(r: &Reader<'_>, heap: &mut Heap, walk: &mut Walk<'_, '_>) {
     let base = heap.base;
     let (Some(root), Some(encoded)) = (
         r.ptr_at(base, x64::LARGE_ROOT),
@@ -778,6 +900,7 @@ fn walk_large(r: &Reader<'_>, heap: &mut Heap, budget: &mut usize, claims: &mut 
         refuse(heap, Some(base), HeapRefusalReason::LargeTreeEncoded);
         return;
     }
+    let cap = walk.limits.max_list_nodes();
     let mut stack = vec![root];
     let mut visited = 0usize;
     while let Some(node) = stack.pop() {
@@ -786,8 +909,16 @@ fn walk_large(r: &Reader<'_>, heap: &mut Heap, budget: &mut usize, claims: &mut 
         }
         // A node met twice, here or on another list of the walk, is claimed
         // already.
+        if visited >= cap {
+            let reason = HeapRefusalReason::LimitReached {
+                limit: HeapLimit::ListNodes,
+                reached: visited as u64,
+            };
+            refuse(heap, Some(node), reason);
+            return;
+        }
         visited += 1;
-        if visited > MAX_HEAP_LIST_NODES || !claims.claim_node(node) {
+        if !walk.claims.claim_node(node) {
             refuse(heap, Some(node), HeapRefusalReason::ListBroken);
             return;
         }
@@ -803,24 +934,29 @@ fn walk_large(r: &Reader<'_>, heap: &mut Heap, budget: &mut usize, claims: &mut 
         let address = va & !0xffff;
         let unused = va & 0xffff;
         let size = (pages >> 12).saturating_mul(0x1000);
-        if size == 0 || unused > size || address == 0 {
+        let end = address.checked_add(size);
+        if size == 0 || unused > size || address == 0 || end.is_none() {
             refuse(heap, Some(node), HeapRefusalReason::VirtualBlockInvalid);
             continue;
         }
-        if *budget == 0 {
-            refuse(heap, Some(node), HeapRefusalReason::LimitReached);
+        if walk.budget == 0 {
+            refuse(heap, Some(node), walk.blocks_reached());
             return;
         }
-        heap.blocks.push(HeapBlock {
-            address,
-            user_address: address,
-            user_size: size - unused,
-            block_size: size,
-            state: BlockState::Busy,
-            origin: BlockOrigin::Large,
-            proof: BlockProof::LargeAllocTree,
-        });
-        *budget -= 1;
+        if !walk.claims.claim_range(address, end.unwrap_or(address)) {
+            refuse(heap, Some(node), HeapRefusalReason::RangeOverlap);
+        } else {
+            heap.blocks.push(HeapBlock {
+                address,
+                user_address: Some(address),
+                user_size: Some(size - unused),
+                block_size: size,
+                state: BlockState::Busy,
+                origin: BlockOrigin::Large,
+                proof: BlockProof::LargeAllocTree,
+            });
+            walk.budget -= 1;
+        }
         stack.push(left);
         stack.push(right);
     }

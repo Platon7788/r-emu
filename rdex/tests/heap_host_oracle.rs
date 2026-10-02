@@ -1,17 +1,25 @@
+//!
 //! The heap walker against the host OS (task K1): `rdex::dump_heap` over a
 //! full-memory dump of a witness process must equal the witness's own
-//! `HeapWalk` at the same point, block for block — address, size, busy or
-//! free.
+//! `HeapWalk` at the same point, block for block — address, the program's
+//! size, the block's size (HeapWalk's `cbOverhead`, a byte), busy or free —
+//! and every heap `GetProcessHeaps` names must be on the heap list rdex
+//! found, with no dump-level refusal for the leg's world.
 //!
 //! The witness (`tests/heap_witness/heap_witness.c`) is compiled at test
 //! time by the host's `cl.exe`, once for x64 and once for x86 (a WOW64
-//! process, dumped by a 32-bit writer: the view rdex presents). It builds
+//! process, dumped by a 32-bit writer: the view rdex presents; and dumped
+//! by the 64-bit witness: the native view). It builds
 //! private heaps with and without the LFH, a fixed-size heap, an executable
 //! heap and an empty one, allocates many sizes (LFH-eligible ones among
 //! them), frees every third block, makes a block above the virtual
 //! threshold, walks every heap with `HeapWalk` into static storage, and has
-//! a second copy of itself write the dump before it formats a byte of the
-//! walk.
+//! a writer process write the dump before it formats a byte of the walk.
+//!
+//! A segment heap's free blocks are not compared: `HeapWalk` lists a
+//! segment heap's busy blocks only, and `HeapSummary` gives totals, not
+//! blocks, so there is nothing on this host to hold them to; they carry no
+//! program range (`HeapBlock`'s table) for that reason.
 //!
 //! Skipped on a host that is not Windows x64 or has no MSVC; with
 //! `RDEX_REQUIRE_HEAP_ORACLE=1` the skip is a failure.
@@ -24,8 +32,10 @@ use std::process::Command;
 mod symbol_store;
 
 use rdex::MinidumpLoader;
-use rdex::cancel::ReadOptions;
-use rdex::dump_heap::{BlockState, HeapWidth, walk_dump_heaps};
+use rdex::dump_heap::{
+    BlockOrigin, BlockProof, BlockState, Discovery, HeapBlock, HeapWalkOptions, HeapWidth,
+    walk_dump_heaps,
+};
 use sha2::{Digest, Sha256};
 
 const STRICT: &str = "RDEX_REQUIRE_HEAP_ORACLE";
@@ -190,8 +200,9 @@ fn build(
     Ok(exe)
 }
 
-/// Run the witness: its walk and its dump.
-fn run(exe: &Path, label: &str) -> (Witness, PathBuf) {
+/// Run the witness: its walk and its dump, written by `writer` when given
+/// (another build of the witness), else by a copy of the witness itself.
+fn run(exe: &Path, label: &str, writer: Option<&Path>) -> (Witness, PathBuf) {
     let directory = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("heap-oracle")
         .join(label);
@@ -199,22 +210,55 @@ fn run(exe: &Path, label: &str) -> (Witness, PathBuf) {
     std::fs::create_dir_all(&directory).expect("creating the run directory");
     let tsv = directory.join("walk.tsv");
     let dmp = directory.join("witness.dmp");
-    let status = Command::new(exe)
-        .arg(&tsv)
-        .arg(&dmp)
-        .status()
-        .expect("running the heap witness");
+    let mut command = Command::new(exe);
+    command.arg(&tsv).arg(&dmp);
+    if let Some(writer) = writer {
+        command.arg(writer);
+    }
+    let status = command.status().expect("running the heap witness");
     assert!(status.success(), "the heap witness exited {status}");
     let witness = parse(&std::fs::read_to_string(&tsv).expect("reading the walk"));
     (witness, dmp)
 }
 
+/// Which fields `block`'s proof establishes, as `HeapBlock`'s doc table
+/// says: `(user_address and user_size are Some)`, or `None` for a
+/// combination the table has no row for.
+fn established(block: &HeapBlock) -> Option<bool> {
+    let internal = matches!(block.state, BlockState::Internal(_));
+    let free = block.state == BlockState::Free;
+    Some(match block.proof {
+        BlockProof::HeaderChecksum => !internal,
+        BlockProof::LfhBitmap => !internal,
+        BlockProof::VirtualAllocList | BlockProof::LargeAllocTree => {
+            block.state == BlockState::Busy
+        }
+        BlockProof::VsChunkHeader | BlockProof::SegmentLfhBitmap => !internal && !free,
+        BlockProof::PageRangeDescriptor => !internal,
+        _ => return None,
+    })
+}
+
+/// How the dump was written, so the comparison knows what it may expect of
+/// the other world.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Writer {
+    /// The witness's own width.
+    Same,
+    /// A 64-bit writer of a 32-bit witness: the native view of WOW64.
+    Native64,
+}
+
 /// Compare rdex's walk of the dump with the witness's `HeapWalk`, and
 /// return the number of differences (printing up to a few of each kind).
-fn compare(label: &str, width: HeapWidth, witness: &Witness, dump: &Path) -> usize {
-    let loader = MinidumpLoader::load(dump).expect("loading the witness dump");
+fn compare(label: &str, width: HeapWidth, witness: &Witness, dump: &Path, writer: Writer) -> usize {
+    let loader = match writer {
+        Writer::Same => MinidumpLoader::load(dump),
+        Writer::Native64 => MinidumpLoader::load_native_view_of_wow64(dump),
+    }
+    .expect("loading the witness dump");
     let started = std::time::Instant::now();
-    let heaps = walk_dump_heaps(&loader, &ReadOptions::new()).expect("no probe, no cancel");
+    let heaps = walk_dump_heaps(&loader, &HeapWalkOptions::new()).expect("no probe, no cancel");
     let elapsed = started.elapsed();
     let mut differences = 0usize;
     let mut report = |what: &str, detail: String| {
@@ -223,6 +267,21 @@ fn compare(label: &str, width: HeapWidth, witness: &Witness, dump: &Path) -> usi
             eprintln!("{label}: {what}: {detail}");
         }
     };
+    // Every block of every heap (both worlds): the fields its proof
+    // establishes, and only those, are there.
+    let mut checked_fields = 0usize;
+    for (heap, block) in heaps.blocks() {
+        let has = block.user_address.is_some() && block.user_size.is_some();
+        let none = block.user_address.is_none() && block.user_size.is_none();
+        match established(block) {
+            Some(true) if has => checked_fields += 1,
+            Some(false) if none => checked_fields += 1,
+            other => report(
+                "fields not what the proof establishes",
+                format!("heap {:#x}: {block:?} (expected {other:?})", heap.base),
+            ),
+        }
+    }
     let ours: BTreeMap<u64, &rdex::dump_heap::Heap> = heaps
         .heaps
         .iter()
@@ -232,6 +291,7 @@ fn compare(label: &str, width: HeapWidth, witness: &Witness, dump: &Path) -> usi
     let mut compared_blocks = 0usize;
     let mut busy = 0usize;
     let mut free = 0usize;
+    let mut overheads = 0usize;
     let mut uncommitted = 0usize;
     let mut unstable = 0usize;
     for &handle in &witness.heaps {
@@ -239,6 +299,13 @@ fn compare(label: &str, width: HeapWidth, witness: &Witness, dump: &Path) -> usi
             report("heap missing", format!("{handle:#x}"));
             continue;
         };
+        // Every heap GetProcessHeaps names is on the heap list rdex found.
+        if heap.discovery != Discovery::HeapList {
+            report(
+                "heap not found on the heap list",
+                format!("{handle:#x} ({:?})", heap.discovery),
+            );
+        }
         for refusal in &heap.refusals {
             report("refusal", format!("heap {handle:#x}: {refusal}"));
         }
@@ -282,15 +349,18 @@ fn compare(label: &str, width: HeapWidth, witness: &Witness, dump: &Path) -> usi
             .filter(|e| !moved.contains(&e.data))
             .map(|e| (e.data, e))
             .collect();
-        let mine: BTreeMap<u64, &rdex::dump_heap::HeapBlock> = heap
+        // HeapWalk lists an NT heap's busy and free blocks, and a segment
+        // heap's busy blocks only: neither it nor HeapSummary (totals, no
+        // blocks) names a segment heap's free block, so those are proven by
+        // the heap's own records alone and carry no program range.
+        let mine: BTreeMap<u64, &HeapBlock> = heap
             .blocks
             .iter()
             .filter(|b| match heap.kind {
-                // HeapWalk lists only the busy blocks of a segment heap.
                 rdex::dump_heap::HeapKind::Segment => b.state == BlockState::Busy,
                 _ => matches!(b.state, BlockState::Busy | BlockState::Free),
             })
-            .map(|b| (b.user_address, b))
+            .filter_map(|b| b.user_address.map(|user| (user, b)))
             .collect();
         for (&data, entry) in &theirs {
             let is_busy = entry.flags & PROCESS_HEAP_ENTRY_BUSY != 0;
@@ -305,7 +375,20 @@ fn compare(label: &str, width: HeapWidth, witness: &Witness, dump: &Path) -> usi
                 Some(block) => {
                     compared_blocks += 1;
                     let state_ok = (block.state == BlockState::Busy) == is_busy;
-                    if !state_ok || block.user_size != entry.size {
+                    // `cbOverhead` is a byte: the block's size less the
+                    // program's, less (for a VS chunk) the chunk header
+                    // HeapWalk does not count, modulo 256 (measured).
+                    let header = if matches!(block.origin, BlockOrigin::Vs { .. }) {
+                        16
+                    } else {
+                        0
+                    };
+                    let overhead = block
+                        .block_size
+                        .wrapping_sub(block.user_size.unwrap_or(0))
+                        .wrapping_sub(header)
+                        & 0xff;
+                    if !state_ok || block.user_size != Some(entry.size) {
                         report(
                             "block differs",
                             format!(
@@ -313,10 +396,21 @@ fn compare(label: &str, width: HeapWidth, witness: &Witness, dump: &Path) -> usi
                                 entry.size, entry.overhead, entry.flags
                             ),
                         );
-                    } else if is_busy {
-                        busy += 1;
+                    } else if overhead != entry.overhead {
+                        report(
+                            "block size differs",
+                            format!(
+                                "heap {handle:#x} data {data:#x}: HeapWalk overhead {:#x}; rdex {block:?}",
+                                entry.overhead
+                            ),
+                        );
                     } else {
-                        free += 1;
+                        overheads += 1;
+                        if is_busy {
+                            busy += 1;
+                        } else {
+                            free += 1;
+                        }
                     }
                 }
             }
@@ -349,12 +443,12 @@ fn compare(label: &str, width: HeapWidth, witness: &Witness, dump: &Path) -> usi
         }
     }
     // The debug CRT blocks the witness made.
-    let crt: BTreeMap<u64, &rdex::dump_heap::CrtDebugBlock> = heaps
+    let crt: BTreeMap<u64, (&rdex::dump_heap::Heap, &rdex::dump_heap::CrtDebugBlock)> = heaps
         .heaps
         .iter()
         .filter(|h| h.width == width)
-        .flat_map(|h| h.crt_debug_blocks.iter())
-        .map(|c| (c.user_address, c))
+        .flat_map(|h| h.crt_debug_blocks.iter().map(move |c| (h, c)))
+        .map(|(h, c)| (c.user_address, (h, c)))
         .collect();
     let mut crt_matched = 0usize;
     for &(pointer, size, block_use) in &witness.crt {
@@ -364,17 +458,22 @@ fn compare(label: &str, width: HeapWidth, witness: &Witness, dump: &Path) -> usi
             other => panic!("the witness records no block use {other}"),
         };
         match crt.get(&pointer) {
-            Some(c)
+            Some((h, c))
                 if c.user_size == size
                     && c.block_use == expected_use
-                    && u32::from(c.subtype) == block_use >> 16 =>
+                    && u32::from(c.subtype) == block_use >> 16
+                    // One allocation, one heap block: the link both ways.
+                    && heaps.block_of(c).is_some_and(|(_, b)| {
+                        b.address == c.block && h.crt_debug_block(b) == Some(*c)
+                    }) =>
             {
                 crt_matched += 1;
             }
             other => {
                 differences += 1;
                 eprintln!(
-                    "{label}: CRT block {pointer:#x} of {size:#x} (use {block_use:#x}): rdex {other:?}"
+                    "{label}: CRT block {pointer:#x} of {size:#x} (use {block_use:#x}): rdex {:?}",
+                    other.map(|(_, c)| c)
                 );
             }
         }
@@ -389,7 +488,7 @@ fn compare(label: &str, width: HeapWidth, witness: &Witness, dump: &Path) -> usi
     let listed: BTreeSet<u64> = witness.heaps.iter().copied().collect();
     for heap in heaps.heaps.iter().filter(|h| h.width == width) {
         if !listed.contains(&heap.base) {
-            if heap.discovery == rdex::dump_heap::Discovery::HeapList {
+            if heap.discovery == Discovery::HeapList {
                 differences += 1;
             }
             eprintln!(
@@ -402,33 +501,39 @@ fn compare(label: &str, width: HeapWidth, witness: &Witness, dump: &Path) -> usi
     }
     // A WOW64 dump written by a 32-bit writer carries no 64-bit heap list:
     // its 64-bit heaps come from PEB64.ProcessHeap and from the scan of
-    // region starts (measured: one of each on this host).
+    // region starts (measured: one of each on this host). Written by a
+    // 64-bit writer, it carries both lists.
     if width == HeapWidth::Bits32 {
-        let scanned = heaps
-            .heaps
-            .iter()
-            .filter(|h| {
-                h.width == HeapWidth::Bits64
-                    && h.discovery == rdex::dump_heap::Discovery::SignatureScan
-            })
-            .count();
-        let from_peb = heaps
-            .heaps
-            .iter()
-            .filter(|h| {
-                h.width == HeapWidth::Bits64
-                    && h.discovery == rdex::dump_heap::Discovery::ProcessHeap
-            })
-            .count();
-        if scanned == 0 || from_peb != 1 {
+        let of64 = |d: Discovery| {
+            heaps
+                .heaps
+                .iter()
+                .filter(|h| h.width == HeapWidth::Bits64 && h.discovery == d)
+                .count()
+        };
+        let (listed64, scanned, from_peb) = (
+            of64(Discovery::HeapList),
+            of64(Discovery::SignatureScan),
+            of64(Discovery::ProcessHeap),
+        );
+        let expected = match writer {
+            Writer::Same => scanned > 0 && from_peb == 1 && listed64 == 0,
+            Writer::Native64 => listed64 > 0 && from_peb == 0,
+        };
+        if !expected {
             differences += 1;
             eprintln!(
-                "{label}: 64-bit heaps: {from_peb} from PEB64, {scanned} by scan (expected 1 and at least 1)"
+                "{label}: 64-bit heaps: {listed64} listed, {from_peb} from PEB64, {scanned} by scan"
             );
         }
     }
     for (w, refusal) in &heaps.refusals {
         eprintln!("{label}: dump-level refusal ({w:?}): {refusal}");
+        // A refusal about the leg's own world is a difference: its heap
+        // list must be found.
+        if *w == width {
+            differences += 1;
+        }
     }
     // A handful may move while the dump is written; more would make the
     // comparison a sample rather than the walk.
@@ -437,14 +542,21 @@ fn compare(label: &str, width: HeapWidth, witness: &Witness, dump: &Path) -> usi
         eprintln!("{label}: {unstable} blocks changed between the walk and the dump, more than 16");
     }
     eprintln!(
-        "{label}: {} heaps listed by HeapWalk, {} blocks compared ({busy} busy, {free} free), {uncommitted} uncommitted ranges, {unstable} unstable left out, {differences} differences; walk took {elapsed:?}",
+        "{label}: {} heaps listed by HeapWalk, {} blocks compared ({busy} busy, {free} free; {overheads} with HeapWalk's overhead), {uncommitted} uncommitted ranges, {unstable} unstable left out, {checked_fields} blocks' fields held to their proof, {differences} differences; walk took {elapsed:?}",
         witness.heaps.len(),
         compared_blocks
     );
     differences
 }
 
-fn leg(target: &str, label: &str, width: HeapWidth, segment_heap: bool, debug_crt: bool) {
+fn leg(
+    target: &str,
+    label: &str,
+    width: HeapWidth,
+    segment_heap: bool,
+    debug_crt: bool,
+    writer: Writer,
+) {
     if !cfg!(all(windows, target_arch = "x86_64")) {
         skip("not a Windows x86-64 host");
         return;
@@ -456,8 +568,18 @@ fn leg(target: &str, label: &str, width: HeapWidth, segment_heap: bool, debug_cr
             return;
         }
     };
-    let (witness, dump) = run(&exe, label);
-    let differences = compare(label, width, &witness, &dump);
+    let writer_exe = match writer {
+        Writer::Same => None,
+        Writer::Native64 => match build("x86_64-pc-windows-msvc", "x64", false, false) {
+            Ok(exe) => Some(exe),
+            Err(reason) => {
+                skip(&reason);
+                return;
+            }
+        },
+    };
+    let (witness, dump) = run(&exe, label, writer_exe.as_deref());
+    let differences = compare(label, width, &witness, &dump, writer);
     assert_eq!(
         differences, 0,
         "{label}: rdex's heap walk differs from HeapWalk (see above)"
@@ -571,6 +693,7 @@ fn the_x64_witness_heaps_equal_heapwalk_block_for_block() {
         HeapWidth::Bits64,
         false,
         false,
+        Writer::Same,
     );
 }
 
@@ -582,6 +705,24 @@ fn the_wow64_x86_witness_heaps_equal_heapwalk_block_for_block() {
         HeapWidth::Bits32,
         false,
         false,
+        Writer::Same,
+    );
+}
+
+/// The x86 witness dumped by the 64-bit witness: the native view of a
+/// WOW64 process, as a 64-bit writer takes it (an owner's dump's shape: its
+/// thread list carries TEB64s, its module list both `ntdll`s), loaded with
+/// `MinidumpLoader::load_native_view_of_wow64`. Both worlds' heap lists are
+/// captured, so every heap of both is `HeapList` (task K1 fix round 1, I5).
+#[test]
+fn the_wow64_x86_witness_dumped_by_a_64_bit_writer_equals_heapwalk() {
+    leg(
+        "i686-pc-windows-msvc",
+        "x86-native",
+        HeapWidth::Bits32,
+        false,
+        false,
+        Writer::Native64,
     );
 }
 
@@ -597,6 +738,7 @@ fn the_x64_segment_heap_witness_heaps_equal_heapwalk_block_for_block() {
         HeapWidth::Bits64,
         true,
         false,
+        Writer::Same,
     );
 }
 
@@ -612,6 +754,7 @@ fn the_debug_crt_heap_blocks_are_refined_to_what_malloc_returned() {
         HeapWidth::Bits64,
         false,
         true,
+        Writer::Same,
     );
     leg(
         "i686-pc-windows-msvc",
@@ -619,5 +762,6 @@ fn the_debug_crt_heap_blocks_are_refined_to_what_malloc_returned() {
         HeapWidth::Bits32,
         false,
         true,
+        Writer::Same,
     );
 }

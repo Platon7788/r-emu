@@ -344,9 +344,13 @@ baseline: 22516bdf70147b664149036092bf545eca5d102b
 
 version 17 additive 2026-10-02 (task K1, the heaps of a dump: rdex::dump_heap; the facade drafted in the task K1 report for VectRE's sign-off)
 baseline: 22516bdf70147b664149036092bf545eca5d102b
-# The door and its answer
+# The door, its options and its answer (the options and the place lookup
+# since K1 fix round 1, still before the version is published)
 + dump_heap::walk_dump_heaps
++ dump_heap::HeapWalkOptions
++ dump_heap::HeapWalkLimits
 + dump_heap::DumpHeaps
++ dump_heap::HeapPlace
 # A heap
 + dump_heap::Heap
 + dump_heap::HeapKind
@@ -368,3 +372,4 @@ baseline: 22516bdf70147b664149036092bf545eca5d102b
 + dump_heap::HeapGapKind
 + dump_heap::HeapRefusal
 + dump_heap::HeapRefusalReason
++ dump_heap::HeapLimit

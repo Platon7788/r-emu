@@ -1,40 +1,64 @@
-//! The NT heap's structure layouts, one table per layout family and width.
+//! The heap structure layouts, one table per layout family and width, and
+//! the `ntdll` builds each family is accepted for.
 //!
 //! # Where the numbers come from
 //!
 //! Every offset below was read out of the public PDB of `ntdll` by
 //! `cargo run -p rdex --example heap_layouts -- <ntdll.pdb>`: `ntdll.pdb`
 //! for the 64-bit tables and `wntdll.pdb` (the WOW64 `ntdll`) for the
-//! 32-bit ones, both of Windows 10.0.26200 (debug ids
+//! 32-bit ones, both of `ntdll` 10.0.26100.7920 as Windows 11 25H2 (OS
+//! build 10.0.26200) ships it (debug ids
 //! `5A9F4004DB806B50BCBD7B6C55417B041` and
 //! `AB913EB299DA20C88774FA999509732A1`). `tests/heap_host_oracle.rs`
 //! re-reads the host's PDB under its strict variable and fails when a table
 //! disagrees with it, so a monthly update that moves a field is caught on
 //! this host rather than in a customer's dump.
 //!
-//! # Why a family is never chosen by build number
+//! # Which dump a family is accepted for: two checks, both required
 //!
-//! A table is accepted for a heap only when the heap's own redundancy holds
-//! at that table's offsets (`nt::validate_heap`): the signature, both
-//! self-pointers, the segment signature, and the first block header's
-//! checksum. Then every block re-proves it. A dump of a build whose layout
-//! differs therefore fails validation and is refused as
-//! `HeapRefusalReason::UnknownLayout`, never walked with the wrong offsets.
-//! See the K1 report's Reframing section for the alternatives and why this
-//! one won.
+//! 1. **The build** (task K1 fix round 1, review I4). A family is tried on a
+//!    world's heaps only when the `ntdll` the dump lists for that world is a
+//!    build the family is accepted for ([`ACCEPTED`]): its version
+//!    resource's build number, as the dump recorded it, is one the family's
+//!    tables were read from; or, when the dump recorded no version, its
+//!    `TimeDateStamp` is one measured for such a build. Any other build is
+//!    refused before a byte of the heap is read as structure:
+//!    `HeapRefusalReason::UnknownLayout`, naming the build and the
+//!    timestamp. The version's major and minor numbers are not compared:
+//!    `dbghelp` records `6.2` for the very file whose resource says `10.0`
+//!    (measured: three dumps of this host's writers say 6.2.26100.7920, one
+//!    10.0.26100.7920). A world whose `ntdll` the dump does not list (the
+//!    64-bit world of a dump written by a 32-bit writer) takes the other
+//!    world's: one system ships both from one build.
+//! 2. **The heap's own redundancy** at the table's offsets
+//!    (`nt::validate_heap`): the signature, both self-pointers, the segment
+//!    signature, and the first block header's checksum; then every block
+//!    re-proves it. A heap that fails is `HeapRefusalReason::HeadInvalid`.
+//!
+//! What this validates, exactly: that the dump says its `ntdll` is a build
+//! whose layout these tables are, and that the heap's head agrees. It does
+//! not validate that every revision of build 26100 keeps every field where
+//! revision 7920 has it: the head check catches a moved signature,
+//! self-pointer, `Encoding` or segment field, and every block's checksum
+//! catches a moved header, but a moved field the head check does not read
+//! (an LFH or segment-heap field) would show as that part's refusal, not as
+//! `UnknownLayout`. The host oracle's PDB check is what holds the tables to
+//! the host's revision each run.
 
-/// The name of a layout family: the build its table was read from.
+/// The name of a layout family: the `ntdll` build its tables were read
+/// from.
 ///
 /// `#[non_exhaustive]`, so a family can be added without a break.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum LayoutFamily {
-    /// Windows 10.0.26200 (`_HEAP` with `UserContext` and `Spare` before
-    /// `FrontEndHeap`): 32-bit `_HEAP` of 0x258 bytes, 64-bit of 0x2c0.
-    Nt26200,
-    /// Windows 10.0.26200's segment heap, 64-bit.
-    Segment26200,
+    /// The NT heap of `ntdll` 10.0.26100 (Windows 11 24H2 and 25H2;
+    /// `_HEAP` with `UserContext` and `Spare` before `FrontEndHeap`):
+    /// 32-bit `_HEAP` of 0x258 bytes, 64-bit of 0x2c0.
+    Nt26100,
+    /// The segment heap of `ntdll` 10.0.26100, 64-bit.
+    Segment26100,
 }
 
 impl LayoutFamily {
@@ -42,8 +66,56 @@ impl LayoutFamily {
     #[must_use]
     pub fn name(self) -> &'static str {
         match self {
-            LayoutFamily::Nt26200 => "nt-10.0.26200",
-            LayoutFamily::Segment26200 => "segment-10.0.26200",
+            LayoutFamily::Nt26100 => "nt-10.0.26100",
+            LayoutFamily::Segment26100 => "segment-10.0.26100",
+        }
+    }
+}
+
+/// The `ntdll` builds a family's tables are accepted for.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Accepted {
+    /// The version resource's build number.
+    pub build: u16,
+    /// The `TimeDateStamp`s of the measured `ntdll`s (x64, x86): accepted
+    /// when the dump recorded no version.
+    pub timestamps: &'static [u32],
+}
+
+/// The builds both families are accepted for: `ntdll` 10.0.26100, measured
+/// at revision 7920 (this host; the two owner dumps), x64 `TimeDateStamp`
+/// `0x5FFC11EB`, x86 `0x01973EBF`.
+pub(crate) const ACCEPTED: &[Accepted] = &[Accepted {
+    build: 26100,
+    timestamps: &[0x5FFC_11EB, 0x0197_3EBF],
+}];
+
+/// What the dump recorded about a world's `ntdll`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct NtdllIdentity {
+    /// The version resource, `major.minor.build.revision`.
+    pub version: Option<[u16; 4]>,
+    /// `TimeDateStamp`.
+    pub timestamp: Option<u32>,
+}
+
+impl NtdllIdentity {
+    /// Whether the families of this build of rdex are accepted for it.
+    pub(crate) fn accepted(&self) -> bool {
+        ACCEPTED.iter().any(|a| match self.version {
+            Some(version) => version[2] == a.build,
+            None => self.timestamp.is_some_and(|t| a.timestamps.contains(&t)),
+        })
+    }
+
+    /// The refusal for a build no family is accepted for.
+    pub(crate) fn unknown(&self) -> super::HeapRefusalReason {
+        let [major, minor, build, _] = self.version.unwrap_or_default();
+        super::HeapRefusalReason::UnknownLayout {
+            major,
+            minor,
+            build,
+            ntdll_timestamp: self.timestamp,
         }
     }
 }
@@ -128,9 +200,9 @@ pub(crate) const ENCODE_HEADERS: u32 = 0x0010_0000;
 /// `_SEGMENT_HEAP.Signature`'s offset: x86, x64.
 pub(crate) const SEGMENT_HEAP_SIGNATURE_AT: [u64; 2] = [0x08, 0x10];
 
-/// Windows 10.0.26200, 32-bit (`wntdll.pdb`).
-pub(crate) const NT_26200_X86: NtLayout = NtLayout {
-    family: LayoutFamily::Nt26200,
+/// `ntdll` 10.0.26100, 32-bit (`wntdll.pdb`).
+pub(crate) const NT_26100_X86: NtLayout = NtLayout {
+    family: LayoutFamily::Nt26100,
     ptr: 4,
     granularity: 8,
     entry_code: 0,
@@ -174,9 +246,9 @@ pub(crate) const NT_26200_X86: NtLayout = NtLayout {
     ud_bitmap_data: 0x1c,
 };
 
-/// Windows 10.0.26200, 64-bit (`ntdll.pdb`).
-pub(crate) const NT_26200_X64: NtLayout = NtLayout {
-    family: LayoutFamily::Nt26200,
+/// `ntdll` 10.0.26100, 64-bit (`ntdll.pdb`).
+pub(crate) const NT_26100_X64: NtLayout = NtLayout {
+    family: LayoutFamily::Nt26100,
     ptr: 8,
     granularity: 16,
     entry_code: 8,
@@ -223,18 +295,18 @@ pub(crate) const NT_26200_X64: NtLayout = NtLayout {
 /// Every family of one width, in the order they are tried.
 pub(crate) fn families(ptr: u64) -> &'static [NtLayout] {
     if ptr == 8 {
-        &[NT_26200_X64]
+        &[NT_26100_X64]
     } else {
-        &[NT_26200_X86]
+        &[NT_26100_X86]
     }
 }
 
 /// The table of `family` at pointer size `ptr`.
 pub(crate) fn table(family: LayoutFamily, ptr: u64) -> Option<&'static NtLayout> {
     match (family, ptr) {
-        (LayoutFamily::Nt26200, 8) => Some(&NT_26200_X64),
-        (LayoutFamily::Nt26200, _) => Some(&NT_26200_X86),
-        (LayoutFamily::Segment26200, _) => None,
+        (LayoutFamily::Nt26100, 8) => Some(&NT_26100_X64),
+        (LayoutFamily::Nt26100, _) => Some(&NT_26100_X86),
+        (LayoutFamily::Segment26100, _) => None,
     }
 }
 

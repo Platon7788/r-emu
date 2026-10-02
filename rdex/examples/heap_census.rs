@@ -11,8 +11,7 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use rdex::MinidumpLoader;
-use rdex::cancel::ReadOptions;
-use rdex::dump_heap::{DumpHeaps, HeapGapKind, HeapWidth, walk_dump_heaps};
+use rdex::dump_heap::{DumpHeaps, HeapGapKind, HeapWalkOptions, HeapWidth, walk_dump_heaps};
 
 fn main() {
     let mut rounds = 5usize;
@@ -37,7 +36,7 @@ fn main() {
                 continue;
             }
         };
-        let walk = || walk_dump_heaps(&loader, &ReadOptions::new()).expect("no probe");
+        let walk = || walk_dump_heaps(&loader, &HeapWalkOptions::new()).expect("no probe");
         let heaps = walk();
         let mut times: Vec<Duration> = (0..rounds)
             .map(|_| {
@@ -84,9 +83,13 @@ fn report(heaps: &DumpHeaps, median: Duration) {
                         block.proof
                     ))
                     .or_default() += 1;
-                // Back-end and virtual blocks tile the heap; LFH blocks sit
-                // inside a back-end block already counted.
-                if !matches!(block.origin, rdex::dump_heap::BlockOrigin::Lfh { .. }) {
+                // Back-end and virtual blocks tile the heap; LFH and VS blocks sit
+                // inside a container already counted.
+                if !matches!(
+                    block.origin,
+                    rdex::dump_heap::BlockOrigin::Lfh { .. }
+                        | rdex::dump_heap::BlockOrigin::Vs { .. }
+                ) {
                     heap_bytes += block.block_size;
                 }
             }
