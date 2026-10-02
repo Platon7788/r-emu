@@ -845,6 +845,32 @@ mod heap_list {
         }
     }
 
+    /// Two section headers naming one range are one search of it: the list
+    /// is found once, not twice (which would be `HeapListAmbiguous`).
+    #[test]
+    fn two_headers_naming_one_section_search_it_once() {
+        for width in [HeapWidth::Bits32, HeapWidth::Bits64] {
+            let mut laid = lay_out(&plain(width));
+            let first = section_header(width);
+            let mut header = [0u8; 40];
+            assert!(super::super::mem::HeapBytes::read_into(
+                &laid.memory,
+                first,
+                &mut header
+            ));
+            laid.memory.write(first + 40, &header);
+            laid.memory
+                .write(ntdll_of(width) + 0x86, &2u16.to_le_bytes());
+            let heaps = walk(&laid);
+            assert_eq!(
+                found(&heaps, laid.base).map(|h| h.discovery),
+                Some(Discovery::HeapList),
+                "{width:?}: {:?}",
+                heaps.refusals
+            );
+        }
+    }
+
     #[test]
     fn a_process_heap_the_dump_does_not_carry_is_refused_not_captured() {
         for width in [HeapWidth::Bits32, HeapWidth::Bits64] {
