@@ -233,3 +233,63 @@ pub(crate) fn table(family: LayoutFamily, ptr: u64) -> &'static NtLayout {
         (LayoutFamily::Nt26200, _) => &NT_26200_X86,
     }
 }
+
+/// `(structure, field, offset)` for every offset of `layout` that names a
+/// PDB field, and `(structure, "sizeof", size)` for the sizes it uses: what
+/// the host oracle compares with the host's own PDB.
+pub(crate) fn fields(layout: &NtLayout) -> Vec<(&'static str, &'static str, u64)> {
+    let l = layout;
+    vec![
+        ("_HEAP", "sizeof", l.heap_size),
+        ("_HEAP_SEGMENT", "SegmentSignature", l.segment_signature),
+        ("_HEAP_SEGMENT", "SegmentListEntry", l.segment_list_entry),
+        ("_HEAP_SEGMENT", "Heap", l.segment_heap),
+        ("_HEAP_SEGMENT", "BaseAddress", l.segment_base),
+        ("_HEAP_SEGMENT", "NumberOfPages", l.segment_number_of_pages),
+        ("_HEAP_SEGMENT", "FirstEntry", l.segment_first_entry),
+        (
+            "_HEAP_SEGMENT",
+            "LastValidEntry",
+            l.segment_last_valid_entry,
+        ),
+        ("_HEAP_SEGMENT", "UCRSegmentList", l.segment_ucr_list),
+        ("_HEAP_SEGMENT", "sizeof", l.segment_size),
+        ("_HEAP", "EncodeFlagMask", l.encode_flag_mask),
+        ("_HEAP", "Encoding", l.encoding),
+        ("_HEAP", "Signature", l.signature),
+        ("_HEAP", "VirtualAllocdBlocks", l.virtual_allocd_blocks),
+        ("_HEAP", "SegmentList", l.segment_list),
+        ("_HEAP", "FrontEndHeap", l.front_end_heap),
+        ("_HEAP", "FrontEndHeapType", l.front_end_heap_type),
+        ("_HEAP_ENTRY", "sizeof", l.granularity),
+        ("_HEAP_ENTRY", "Size", l.entry_code),
+        ("_HEAP_UCR_DESCRIPTOR", "SegmentEntry", l.ucr_segment_entry),
+        ("_HEAP_UCR_DESCRIPTOR", "Address", l.ucr_address),
+        ("_HEAP_UCR_DESCRIPTOR", "Size", l.ucr_size),
+        ("_HEAP_VIRTUAL_ALLOC_ENTRY", "CommitSize", l.vae_commit_size),
+        (
+            "_HEAP_VIRTUAL_ALLOC_ENTRY",
+            "ReserveSize",
+            l.vae_reserve_size,
+        ),
+        ("_HEAP_VIRTUAL_ALLOC_ENTRY", "BusyBlock", l.vae_busy_block),
+        ("_HEAP_VIRTUAL_ALLOC_ENTRY", "sizeof", l.vae_size),
+        ("_LFH_HEAP", "Heap", l.lfh_heap),
+        ("_HEAP_SUBSEGMENT", "LocalInfo", l.ss_local_info),
+        ("_HEAP_SUBSEGMENT", "UserBlocks", l.ss_user_blocks),
+        ("_HEAP_SUBSEGMENT", "BlockSize", l.ss_block_size),
+        ("_HEAP_SUBSEGMENT", "BlockCount", l.ss_block_count),
+        ("_HEAP_SUBSEGMENT", "SizeIndex", l.ss_size_index),
+        ("_HEAP_LOCAL_SEGMENT_INFO", "LocalData", l.lsi_local_data),
+        ("_HEAP_LOCAL_DATA", "LowFragHeap", l.ld_low_frag_heap),
+        ("_HEAP_USERDATA_HEADER", "SubSegment", l.ud_sub_segment),
+        ("_HEAP_USERDATA_HEADER", "Signature", l.ud_signature),
+        (
+            "_HEAP_USERDATA_HEADER",
+            "EncodedOffsets",
+            l.ud_encoded_offsets,
+        ),
+        ("_HEAP_USERDATA_HEADER", "BusyBitmap", l.ud_bitmap_size),
+        ("_HEAP_USERDATA_HEADER", "BitmapData", l.ud_bitmap_data),
+    ]
+}

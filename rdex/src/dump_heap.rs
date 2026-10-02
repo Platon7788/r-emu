@@ -507,3 +507,12 @@ pub(crate) fn walk_bytes(
     result.build_index();
     result
 }
+
+/// `(structure, field, offset)` for every offset the walker reads at
+/// `width`, from its layout table. **A test hook** for the host oracle's
+/// check against the host's own `ntdll` PDB, `#[doc(hidden)]`, not in
+/// `rdex::facts`.
+#[doc(hidden)]
+pub fn layout_fields(width: HeapWidth) -> Vec<(&'static str, &'static str, u64)> {
+    layout::fields(layout::table(LayoutFamily::Nt26200, width.pointer_bytes()))
+}

@@ -20,6 +20,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[cfg(feature = "pdb-symbols")]
+mod symbol_store;
+
 use rdex::MinidumpLoader;
 use rdex::cancel::ReadOptions;
 use rdex::dump_heap::{BlockState, HeapWidth, walk_dump_heaps};
@@ -165,6 +168,7 @@ fn compare(label: &str, width: HeapWidth, witness: &Witness, dump: &Path) -> usi
     let mut compared_blocks = 0usize;
     let mut busy = 0usize;
     let mut free = 0usize;
+    let mut uncommitted = 0usize;
     for &handle in &witness.heaps {
         let Some(heap) = ours.get(&handle) else {
             report("heap missing", format!("{handle:#x}"));
@@ -222,10 +226,34 @@ fn compare(label: &str, width: HeapWidth, witness: &Witness, dump: &Path) -> usi
                 report("block extra", format!("heap {handle:#x}: {block:?}"));
             }
         }
+        // Every uncommitted range HeapWalk names is a gap the heap names.
+        for entry in witness.entries.iter().filter(|e| {
+            e.heap == handle && e.flags & PROCESS_HEAP_UNCOMMITTED_RANGE != 0 && e.size != 0
+        }) {
+            let named = heap.gaps.iter().any(|gap| {
+                gap.kind == rdex::dump_heap::GapKind::Uncommitted
+                    && gap.start == entry.data
+                    && gap.end - gap.start == entry.size
+            });
+            if named {
+                uncommitted += 1;
+            } else {
+                report(
+                    "uncommitted range missing",
+                    format!(
+                        "heap {handle:#x} at {:#x} size {:#x}",
+                        entry.data, entry.size
+                    ),
+                );
+            }
+        }
     }
     let listed: BTreeSet<u64> = witness.heaps.iter().copied().collect();
     for heap in heaps.heaps.iter().filter(|h| h.width == width) {
         if !listed.contains(&heap.base) {
+            if heap.discovery == rdex::dump_heap::Discovery::HeapList {
+                differences += 1;
+            }
             eprintln!(
                 "{label}: rdex heap {:#x} not in GetProcessHeaps ({:?}, {} blocks)",
                 heap.base,
@@ -238,7 +266,7 @@ fn compare(label: &str, width: HeapWidth, witness: &Witness, dump: &Path) -> usi
         eprintln!("{label}: dump-level refusal ({w:?}): {refusal}");
     }
     eprintln!(
-        "{label}: {} heaps listed by HeapWalk, {} blocks compared ({busy} busy, {free} free), {differences} differences; walk took {elapsed:?}",
+        "{label}: {} heaps listed by HeapWalk, {} blocks compared ({busy} busy, {free} free), {uncommitted} uncommitted ranges, {differences} differences; walk took {elapsed:?}",
         witness.heaps.len(),
         compared_blocks
     );
@@ -263,6 +291,93 @@ fn leg(target: &str, label: &str, width: HeapWidth) {
         differences, 0,
         "{label}: rdex's heap walk differs from HeapWalk (see above)"
     );
+}
+
+/// The walker's layout tables against this host's own `ntdll` PDBs (x64
+/// `System32`, x86 `SysWOW64`), field by field: a monthly update that moves
+/// a field the walker reads is caught here, by name, before a dump of that
+/// build is walked (the walker itself refuses it as `UnknownLayout`).
+#[test]
+#[cfg(feature = "pdb-symbols")]
+fn the_layout_tables_are_this_hosts_ntdll_pdbs() {
+    use pdb::FallibleIterator;
+    use std::collections::HashMap;
+    if !cfg!(all(windows, target_arch = "x86_64")) {
+        skip("not a Windows x86-64 host");
+        return;
+    }
+    for (path, width) in [
+        ("C:\\Windows\\System32\\ntdll.dll", HeapWidth::Bits64),
+        ("C:\\Windows\\SysWOW64\\ntdll.dll", HeapWidth::Bits32),
+    ] {
+        let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("reading {path}: {e}"));
+        let image = rdex::PeImage::load(&bytes).expect("ntdll parses");
+        let pdb_path = match symbol_store::store_pdb(&image) {
+            Ok(p) => p,
+            Err(reason) => {
+                skip(&reason);
+                continue;
+            }
+        };
+        let mut pdb =
+            pdb::PDB::open(std::fs::File::open(&pdb_path).expect("open pdb")).expect("pdb");
+        let tpi = pdb.type_information().expect("types");
+        let mut finder = tpi.finder();
+        let mut iter = tpi.iter();
+        let mut full: HashMap<String, pdb::TypeIndex> = HashMap::new();
+        while let Ok(Some(t)) = iter.next() {
+            finder.update(&iter);
+            if let Ok(pdb::TypeData::Class(c)) = t.parse()
+                && !c.properties.forward_reference()
+            {
+                full.insert(c.name.to_string().into_owned(), t.index());
+            }
+        }
+        let mut checked = 0;
+        for (structure, field, offset) in rdex::dump_heap::layout_fields(width) {
+            let index = *full
+                .get(structure)
+                .unwrap_or_else(|| panic!("{path}: the PDB has no {structure}"));
+            let Ok(pdb::TypeData::Class(class)) = finder.find(index).and_then(|t| t.parse()) else {
+                panic!("{structure} is not a class");
+            };
+            let found = if field == "sizeof" {
+                Some(class.size)
+            } else {
+                let mut list = class.fields;
+                let mut found = None;
+                while let Some(at) = list {
+                    let Ok(pdb::TypeData::FieldList(f)) = finder.find(at).and_then(|t| t.parse())
+                    else {
+                        break;
+                    };
+                    for member in &f.fields {
+                        if let pdb::TypeData::Member(m) = member
+                            && m.name.to_string() == field
+                        {
+                            found = Some(m.offset);
+                            break;
+                        }
+                    }
+                    if found.is_some() {
+                        break;
+                    }
+                    list = f.continuation;
+                }
+                found
+            };
+            assert_eq!(
+                found,
+                Some(offset),
+                "{path}: {structure}.{field} is at {found:x?} in the host's PDB, the walker's table says {offset:#x}"
+            );
+            checked += 1;
+        }
+        eprintln!(
+            "{path}: {checked} layout fields equal the host's PDB ({})",
+            pdb_path.display()
+        );
+    }
 }
 
 #[test]
