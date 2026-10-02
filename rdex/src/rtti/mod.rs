@@ -817,9 +817,19 @@ pub struct RttilessVTable {
     pub writes: Vec<VptrWrite>,
     /// The section the head lies in.
     pub section: String,
-    /// Where the evidence came from; public once task P4's evidence types
-    /// carry it.
-    pub(crate) sources: Vec<rttiless::HeadSource>,
+    /// How sure the record is: [`Tier::Proven`](crate::evidence::Tier::Proven)
+    /// where a `??_7` name (exported, or the caller's symbols') states the
+    /// head and its classes; [`Tier::Inferred`](crate::evidence::Tier::Inferred)
+    /// where only stores into objects found it, and only named constructors
+    /// bind its classes.
+    pub tier: crate::evidence::Tier,
+    /// Why: every `??_7` name ([`ProofStep::ExportName`](crate::evidence::ProofStep::ExportName),
+    /// [`ProofStep::SymbolName`](crate::evidence::ProofStep::SymbolName)),
+    /// sorted; every store ([`ProofStep::VptrStore`](crate::evidence::ProofStep::VptrStore)),
+    /// in address order; and every constructor that binds a class
+    /// ([`ProofStep::ConstructorStore`](crate::evidence::ProofStep::ConstructorStore)),
+    /// by address (task P2, on `rdex::evidence` since its merge).
+    pub proof: Vec<crate::evidence::ProofStep>,
 }
 
 impl RttilessVTable {

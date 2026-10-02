@@ -20,20 +20,8 @@ use super::scan::{Module, SlotBudget, Stops};
 use super::{RttilessVTable, SymbolLookup, VptrWrite};
 use crate::cancel::{self, Checkpoint};
 use crate::demangle::msvc_signature::{MsvcSymbol, NameComponent, Operator};
+use crate::evidence::{ProofStep, Tier};
 use crate::limits::MAX_RTTI_VTABLES;
-
-/// Where the evidence for one head came from (crate-private until task P4's
-/// evidence types land; then these become its proof steps).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub(crate) enum HeadSource {
-    /// A `??_7` export at the head.
-    Export,
-    /// A `??_7` name the [`SymbolLookup`] gives the head.
-    Symbol,
-    /// A store of the head into memory.
-    Store,
-}
 
 /// What a constructor or destructor name says about its function.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,7 +121,9 @@ pub(crate) fn find(
 ) -> Result<Found, cancel::Cancelled> {
     let module = inputs.module;
     let width = module.width() as u64;
-    let mut heads: BTreeMap<u64, BTreeSet<HeadSource>> = BTreeMap::new();
+    // Every head, with whether a store names it (the export table's names are
+    // in `symbols_at`).
+    let mut heads: BTreeMap<u64, bool> = BTreeMap::new();
     // Every `??_7` name of each head: folded tables have one per class.
     let mut symbols_at: HashMap<u64, BTreeSet<String>> = HashMap::new();
     // The export table's `??_7` names.
@@ -147,7 +137,7 @@ pub(crate) fn find(
         if inputs.rtti_heads.contains(&va) {
             continue;
         }
-        heads.entry(va).or_default().insert(HeadSource::Export);
+        heads.entry(va).or_default();
         symbols_at.entry(va).or_default().insert(name.clone());
     }
     // The stores, grouped by the address stored.
@@ -173,7 +163,7 @@ pub(crate) fn find(
             continue;
         }
         stores.entry(value).or_default().push(store);
-        heads.entry(value).or_default().insert(HeadSource::Store);
+        *heads.entry(value).or_default() = true;
     }
     // The names of the functions that store: exported, or the PDB's.
     let mut names: HashMap<u64, Vec<&str>> = HashMap::new();
@@ -188,7 +178,7 @@ pub(crate) fn find(
     };
     let accept = |_: u64, _: u64| None;
     let mut stride = checkpoint.stride(cancel::PER_READ);
-    for (&va, sources) in &heads {
+    for &va in heads.keys() {
         if stride.tick() {
             return Err(cancel::Cancelled);
         }
@@ -208,15 +198,19 @@ pub(crate) fn find(
             found.no_run += 1;
             continue;
         }
-        let mut sources = sources.clone();
-        let mut symbols = symbols_at.get(&va).cloned().unwrap_or_default();
+        let exported = symbols_at.get(&va).cloned().unwrap_or_default();
+        let mut symbols = exported.clone();
+        let mut proof: Vec<ProofStep> = exported
+            .iter()
+            .map(|name| ProofStep::ExportName { name: name.clone() })
+            .collect();
         if let Some(name) = inputs
             .symbols
             .and_then(|s| s.symbol_at(va))
             .filter(|s| s.starts_with("??_7"))
-            && symbols.insert(name)
+            && symbols.insert(name.clone())
         {
-            sources.insert(HeadSource::Symbol);
+            proof.push(ProofStep::SymbolName { name });
         }
         let mut classes = BTreeSet::new();
         let mut for_bases = BTreeSet::new();
@@ -240,6 +234,16 @@ pub(crate) fn find(
                     .collect()
             })
             .unwrap_or_default();
+        proof.extend(writes.iter().map(|w| ProofStep::VptrStore {
+            at: w.at,
+            function: w.function,
+            this_offset: w.this_offset,
+        }));
+        let tier = if symbols.is_empty() {
+            Tier::Inferred
+        } else {
+            Tier::Proven
+        };
         found.vtables.push(RttilessVTable {
             va,
             classes: classes.into_iter().collect(),
@@ -252,7 +256,8 @@ pub(crate) fn find(
                 .section_of(va)
                 .map(|s| s.name.clone())
                 .unwrap_or_default(),
-            sources: sources.into_iter().collect(),
+            tier,
+            proof,
         });
     }
     bind_by_writers(inputs, &names, &mut found.vtables);
@@ -309,26 +314,26 @@ fn bind_by_writers(
         .keys()
         .filter_map(|name| vftable_classes(name).map(|(class, _)| class))
         .collect();
-    let mut bound: BTreeMap<u64, BTreeSet<String>> = BTreeMap::new();
+    // head -> (class, constructor, its mangled name) of every binding.
+    let mut bound: BTreeMap<u64, BTreeSet<(String, u64, String)>> = BTreeMap::new();
     for (function, writes) in &mut by_function {
-        let mut classes: Vec<String> = names
+        let mut classes: Vec<(String, String)> = names
             .get(function)
             .into_iter()
             .flatten()
-            .filter_map(|n| special(n))
-            .filter_map(|s| match s {
-                Special::Constructor(class) => Some(class),
-                Special::Destructor(_) => None,
+            .filter_map(|n| match special(n) {
+                Some(Special::Constructor(class)) => Some((class, n.to_string())),
+                _ => None,
             })
             .collect();
         if classes.is_empty()
             && let Some(name) = inputs.symbols.and_then(|s| s.symbol_at(*function))
             && let Some(Special::Constructor(class)) = special(&name)
         {
-            classes.push(class);
+            classes.push((class, name));
         }
         if !exported_vftables.is_empty() && names.contains_key(function) {
-            classes.retain(|class| exported_vftables.contains(class));
+            classes.retain(|(class, _)| exported_vftables.contains(class));
         }
         if classes.is_empty() {
             continue;
@@ -345,20 +350,29 @@ fn bind_by_writers(
         }
         own.insert(0, primary);
         for head in own.into_values() {
-            bound
-                .entry(head)
-                .or_default()
-                .extend(classes.iter().cloned());
+            bound.entry(head).or_default().extend(
+                classes
+                    .iter()
+                    .map(|(class, name)| (class.clone(), *function, name.clone())),
+            );
         }
     }
     for vtable in vtables.iter_mut() {
         if !vtable.symbols.is_empty() {
             continue;
         }
-        if let Some(classes) = bound.remove(&vtable.va) {
+        if let Some(bindings) = bound.remove(&vtable.va) {
             let mut all: BTreeSet<String> = vtable.classes.drain(..).collect();
-            all.extend(classes);
+            let mut by: BTreeSet<(u64, String)> = BTreeSet::new();
+            for (class, function, name) in bindings {
+                all.insert(class);
+                by.insert((function, name));
+            }
             vtable.classes = all.into_iter().collect();
+            vtable.proof.extend(
+                by.into_iter()
+                    .map(|(function, name)| ProofStep::ConstructorStore { function, name }),
+            );
         }
     }
 }
@@ -574,6 +588,57 @@ mod tests {
         assert!(named::classes_of(&info, 3).is_empty());
         let info = named::recovered(code, &[("??0H@@QAE@XZ", named::BASE + 0x1000)]);
         assert_eq!(named::classes_of(&info, 3), ["H"]);
+    }
+
+    /// Merge with task P4: each record says how sure it is and why, in
+    /// `rdex::evidence` terms — names first (sorted), then the stores in
+    /// address order, then the constructors that bind a class.
+    #[test]
+    fn each_record_carries_its_tier_and_proof() {
+        use crate::evidence::{ProofStep, Tier};
+        let code = named::constructor(&[(0, 0), (0, 2)]);
+        let at = |i: u32| u64::from(named::table(i));
+        let info = named::recovered(
+            code,
+            &[
+                ("??_7B@@6B@", at(0)),
+                ("??_7A@@6B@", at(0)),
+                ("??0D@@QAE@XZ", named::BASE + 0x1000),
+            ],
+        );
+        let rules = |i: u32| -> Vec<&'static str> {
+            info.rttiless
+                .iter()
+                .find(|v| v.va == at(i))
+                .unwrap()
+                .proof
+                .iter()
+                .map(ProofStep::rule_id)
+                .collect()
+        };
+        let named_head = info.rttiless.iter().find(|v| v.va == at(0)).unwrap();
+        assert_eq!(named_head.tier, Tier::Proven);
+        assert_eq!(rules(0), ["export.name", "export.name", "vptr.store"]);
+        assert!(matches!(
+            &named_head.proof[0],
+            ProofStep::ExportName { name } if name == "??_7A@@6B@"
+        ));
+        // Without `??_7` exports (whose presence would demand `??_7D`), the
+        // constructor binds the head it stores.
+        let info = named::recovered(
+            named::constructor(&[(0, 0), (0, 2)]),
+            &[("??0D@@QAE@XZ", named::BASE + 0x1000)],
+        );
+        let stored = info.rttiless.iter().find(|v| v.va == at(2)).unwrap();
+        assert_eq!(stored.tier, Tier::Inferred);
+        assert_eq!(stored.classes, ["D"]);
+        let rules: Vec<&str> = stored.proof.iter().map(ProofStep::rule_id).collect();
+        assert_eq!(rules, ["vptr.store", "ctor.store"]);
+        assert!(matches!(
+            &stored.proof[1],
+            ProofStep::ConstructorStore { function, name }
+                if *function == named::BASE + 0x1000 && name == "??0D@@QAE@XZ"
+        ));
     }
     /// Review M2: a template argument that names a vftable does not split
     /// the class's name.
