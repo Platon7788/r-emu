@@ -807,15 +807,21 @@ mod tests {
     fn every_heap_at_once_walks_one_heap_into_another_as_captured() {
         let text = include_str!("fixtures/cdb_heap_all_failure.txt");
         assert!(text.starts_with("# cdb 10.0.28000.2526"));
-        let marked =
-            text.replace(
-                "  3:   1c782c60000",
-                &format!("{MARKER} 1c782c60000\n  3:   1c782c60000"),
-            )
-            .replace(
-                "  4:   1c785130000",
-                &format!("{MARKER} 1c785130000\n  4:   1c785130000"),
-            ) + &format!("{MARKER} end\n");
+        // A marker before each heap's index line (`  3:   <heap>`), as the
+        // per-heap script would echo it.
+        let mut marked = String::new();
+        for line in text.lines() {
+            let t: Vec<&str> = line.split_whitespace().collect();
+            if let [index, heap] = t.as_slice()
+                && index.ends_with(':')
+                && index[..index.len() - 1].chars().all(|c| c.is_ascii_digit())
+            {
+                marked.push_str(&format!("{MARKER} {heap}\n"));
+            }
+            marked.push_str(line);
+            marked.push('\n');
+        }
+        marked.push_str(&format!("{MARKER} end\n"));
         let walk = parse_walk(&marked);
         let own = [
             (0x1c782c60000u64, 0x1c782c6f000u64),
