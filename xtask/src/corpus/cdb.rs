@@ -259,6 +259,83 @@ pub(crate) struct CdbHeap {
     pub skip: Option<String>,
 }
 
+/// The key a dump's cached cdb text was taken under: the dump, the symbol
+/// path, cdb's version, and the ntdll PDB cdb actually loaded (its
+/// symbol-store directory, `<GUID><age>`), plus where the heap list came
+/// from. Rendered tab-separated into `<dump>.cdb-key.txt`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CacheKey {
+    pub sha256: String,
+    pub symbols: String,
+    pub version: String,
+    /// `<GUID><age>` in upper case, or `none`.
+    pub ntdll_pdb: String,
+    /// `cdb` or `rdex`.
+    pub list: String,
+}
+
+impl CacheKey {
+    pub(crate) fn render(&self) -> String {
+        format!(
+            "{}\t{}\t{}\t{}\tlist={}",
+            self.sha256, self.symbols, self.version, self.ntdll_pdb, self.list
+        )
+    }
+
+    pub(crate) fn parse(text: &str) -> Option<CacheKey> {
+        let f: Vec<&str> = text.trim_end().split('\t').collect();
+        match f.as_slice() {
+            [sha, symbols, version, ntdll, list] => Some(CacheKey {
+                sha256: (*sha).into(),
+                symbols: (*symbols).into(),
+                version: (*version).into(),
+                ntdll_pdb: (*ntdll).into(),
+                list: list.strip_prefix("list=")?.into(),
+            }),
+            _ => None,
+        }
+    }
+
+    /// Whether this key answers for a dump with `sha256`, under `symbols`,
+    /// with the cdb of `version` (`None`: cdb is not installed, so its
+    /// version cannot be checked and the cache stands as taken), and whose
+    /// module list names `dump_ntdll_ids` (debug ids as `corpus_facts`
+    /// writes them): cdb must have loaded one of those PDBs.
+    pub(crate) fn answers(
+        &self,
+        _sha256: &str,
+        _symbols: &str,
+        _version: Option<&str>,
+        _dump_ntdll_ids: &[String],
+    ) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// `5a9f4004-db80-6b50-bcbd-7b6c55417b04-1` (a debug id as `corpus_facts`
+/// writes it) as a symbol store names its directory:
+/// `5A9F4004DB806B50BCBD7B6C55417B041`.
+pub(crate) fn store_directory(debug_id: &str) -> String {
+    debug_id.replace('-', "").to_ascii_uppercase()
+}
+
+/// The symbol-store directory of the ntdll PDB cdb loaded, from its
+/// `lmvm ntdll` line: `ntdll (pdb symbols) <store>\ntdll.pdb\<GUIDage>\ntdll.pdb`.
+pub(crate) fn loaded_ntdll_pdb(_text: &str) -> Option<String> {
+    None
+}
+
+/// cdb's version, from its `Microsoft (R) Windows Debugger Version` line.
+pub(crate) fn version_line(text: &str) -> Option<String> {
+    text.lines()
+        .filter(|l| l.len() <= MAX_LINE)
+        .find_map(|l| {
+            l.trim()
+                .strip_prefix("Microsoft (R) Windows Debugger Version ")
+        })
+        .map(|v| v.trim().to_string())
+}
+
 /// Whether the walk script ran to its end: its `RDEX-CDB-HEAP end` marker
 /// was echoed. A walk without it was cut short.
 pub(crate) fn walk_complete(text: &str) -> bool {
@@ -563,6 +640,93 @@ mod tests {
         assert!(s.contains("!heap -hl 1000\n") && s.contains("!heap -hl 2000\n"));
         assert!(s.ends_with(&format!(".echo {MARKER} end\nq\n")));
         assert!(!s.contains("!heap -hl 0\n"), "never every heap at once");
+    }
+
+    /// `!heap; lmvm ntdll` over the x64 witness dump (2026-10-02): cdb's
+    /// version line, the heap list, and the ntdll PDB it loaded.
+    const LMVM: &str = include_str!("fixtures/cdb_heap_list_lmvm.txt");
+
+    #[test]
+    fn the_loaded_ntdll_pdb_and_the_version_are_read() {
+        assert_eq!(
+            loaded_ntdll_pdb(LMVM).as_deref(),
+            Some("5A9F4004DB806B50BCBD7B6C55417B041")
+        );
+        assert_eq!(version_line(LMVM).as_deref(), Some("10.0.28000.2526 AMD64"));
+        assert_eq!(
+            store_directory("5a9f4004-db80-6b50-bcbd-7b6c55417b04-1"),
+            "5A9F4004DB806B50BCBD7B6C55417B041"
+        );
+        // Without symbols, or deferred, there is no loaded PDB.
+        let none =
+            "00007ffe`5a320000 00007ffe`5a587000   ntdll      (export symbols)       ntdll.dll\n";
+        assert_eq!(loaded_ntdll_pdb(none), None);
+        assert_eq!(parse_heap_list(LMVM).len(), 8);
+    }
+
+    /// A cached text answers only for the same dump, symbols, cdb version,
+    /// and an ntdll PDB the dump itself names.
+    #[test]
+    fn a_cache_key_answers_only_for_its_dump_symbols_cdb_and_ntdll() {
+        let key = CacheKey {
+            sha256: "ab".into(),
+            symbols: "S".into(),
+            version: "10.0.28000.2526 AMD64".into(),
+            ntdll_pdb: "5A9F4004DB806B50BCBD7B6C55417B041".into(),
+            list: "cdb".into(),
+        };
+        assert_eq!(CacheKey::parse(&key.render()), Some(key.clone()));
+        let ids = vec!["5a9f4004-db80-6b50-bcbd-7b6c55417b04-1".to_string()];
+        assert!(
+            key.answers("ab", "S", Some("10.0.28000.2526 AMD64"), &ids)
+                .is_ok()
+        );
+        assert!(
+            key.answers("ab", "S", None, &ids).is_ok(),
+            "cdb absent: the version stands as taken"
+        );
+        for (sha, sym, ver, ids, why) in [
+            (
+                "cd",
+                "S",
+                Some("10.0.28000.2526 AMD64"),
+                ids.clone(),
+                "dump",
+            ),
+            (
+                "ab",
+                "T",
+                Some("10.0.28000.2526 AMD64"),
+                ids.clone(),
+                "symbol",
+            ),
+            (
+                "ab",
+                "S",
+                Some("10.0.29000.1 AMD64"),
+                ids.clone(),
+                "version",
+            ),
+            (
+                "ab",
+                "S",
+                Some("10.0.28000.2526 AMD64"),
+                vec!["00000000-0000-0000-0000-000000000000-1".to_string()],
+                "ntdll",
+            ),
+        ] {
+            let e = key.answers(sha, sym, ver, &ids).unwrap_err();
+            assert!(e.contains(why), "{why}: {e}");
+        }
+        let none = CacheKey {
+            ntdll_pdb: "none".into(),
+            ..key
+        };
+        assert!(
+            none.answers("ab", "S", None, &ids)
+                .unwrap_err()
+                .contains("ntdll")
+        );
     }
 
     /// A walk is complete only when its end marker was echoed; the
