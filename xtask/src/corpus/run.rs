@@ -118,7 +118,19 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
                         .map_err(|_| format!("--real takes a PID, got {v}"))?,
                 );
             }
-            "--real-start" => o.real_start = Some(PathBuf::from(value()?)),
+            "--real-start" => {
+                let exe = PathBuf::from(value()?);
+                // A game is the owner's to start; attach with `--real <pid>`.
+                if exe
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("ut2004.exe"))
+                {
+                    return Err(
+                        "refusing to start UT2004: run it yourself and pass `--real <pid>`".into(),
+                    );
+                }
+                o.real_start = Some(exe);
+            }
             "--image" => o.real_image = Some(value()?),
             "--label" => o.real_label = Some(value()?),
             "--arg" => o.real_args.push(value()?),
@@ -1026,22 +1038,63 @@ fn pids_of(image: &str) -> Vec<u32> {
         .collect()
 }
 
-/// Which of the new processes of an image are this command's.
+/// When `pid` started, as a Windows FILETIME (100 ns since 1601, UTC), from
+/// PowerShell's `Get-Process`; `None` when it cannot be read.
+fn start_filetime(pid: u32) -> Option<u64> {
+    let out = Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &format!("(Get-Process -Id {pid}).StartTime.ToFileTimeUtc()"),
+        ])
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
+/// Now as a Windows FILETIME.
+fn now_filetime() -> u64 {
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    since.as_secs() * 10_000_000 + u64::from(since.subsec_nanos() / 100) + 116_444_736_000_000_000
+}
+
+/// Close a process this command started, by its PID: a polite close, then
+/// a forced one if it is still there three seconds later.
+fn close_pid(pid: u32) {
+    let _ = Command::new("taskkill")
+        .args(["/PID", &pid.to_string()])
+        .status();
+    std::thread::sleep(Duration::from_secs(3));
+    if pids_of_alive(pid) {
+        let _ = Command::new("taskkill")
+            .args(["/F", "/PID", &pid.to_string()])
+            .status();
+    }
+}
+
+/// Which of the new processes of an image are this command's: started at or
+/// after the launch (FILETIMEs, one second of slack for the clocks' grain),
+/// and not the launcher itself. A process whose start cannot be read is not
+/// claimed: a user-started one must never be closed.
 fn ours(
     new_pids: &[u32],
     launcher: u32,
-    _launched: u64,
-    _started: impl Fn(u32) -> Option<u64>,
+    launched: u64,
+    started: impl Fn(u32) -> Option<u64>,
 ) -> Vec<u32> {
     new_pids
         .iter()
         .copied()
-        .filter(|&p| p != launcher)
+        .filter(|&p| p != launcher && started(p).is_some_and(|t| t + 10_000_000 >= launched))
         .collect()
 }
 
 fn real_process(o: &Options, builds: &WitnessBuilds, facts_exe: &Path) -> Result<Vec<Row>, String> {
     let mut started: Option<Child> = None;
+    let mut also_ours: Vec<u32> = Vec::new();
     let pid = match (o.real_pid, &o.real_start) {
         (Some(pid), _) => pid,
         (None, Some(exe)) => {
@@ -1050,7 +1103,18 @@ fn real_process(o: &Options, builds: &WitnessBuilds, facts_exe: &Path) -> Result
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default()
             });
+            // A game is the owner's to start: this command attaches to it
+            // (`--real <pid>`) and never starts it.
+            let file = exe
+                .file_name()
+                .map(|n| n.to_string_lossy().to_ascii_lowercase());
+            if file.as_deref() == Some("ut2004.exe") || image.eq_ignore_ascii_case("ut2004.exe") {
+                return Err(
+                    "refusing to start UT2004: run it yourself and pass `--real <pid>`".into(),
+                );
+            }
             let before = pids_of(&image);
+            let launched = now_filetime();
             let child = Command::new(exe)
                 .args(&o.real_args)
                 .spawn()
@@ -1058,27 +1122,28 @@ fn real_process(o: &Options, builds: &WitnessBuilds, facts_exe: &Path) -> Result
             let own = child.id();
             started = Some(child);
             // A packaged app's launcher exits and the app is a new process
-            // of `image`: the one PID that was not there before.
-            // The launcher can share the app's image name (Windows 11's
-            // System32\notepad.exe starts the packaged Notepad.exe), so it
-            // is never a candidate while another new PID exists.
+            // of `image`, started after the launch. The launcher can share
+            // the app's image name (Windows 11's System32\notepad.exe starts
+            // the packaged Notepad.exe), so it is never a candidate while
+            // another new PID exists; a process started before the launch
+            // (the user's) is never one.
             let deadline = Instant::now() + Duration::from_secs(20);
-            let mut found = None;
+            let mut candidates = Vec::new();
             while Instant::now() < deadline {
-                let now: Vec<u32> = pids_of(&image)
+                let new: Vec<u32> = pids_of(&image)
                     .into_iter()
-                    .filter(|p| !before.contains(p) && *p != own)
+                    .filter(|p| !before.contains(p))
                     .collect();
-                if now.len() == 1 {
-                    found = Some(now[0]);
+                candidates = ours(&new, own, launched, start_filetime);
+                if candidates.len() == 1 {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(500));
             }
-            let pid = match found {
-                Some(pid) => pid,
-                None if pids_of_alive(own) => own,
-                None => {
+            let pid = match candidates.as_slice() {
+                [pid] => *pid,
+                [] if pids_of_alive(own) => own,
+                [] => {
                     if let Some(mut child) = started.take() {
                         let _ = child.kill();
                         let _ = child.wait();
@@ -1087,7 +1152,23 @@ fn real_process(o: &Options, builds: &WitnessBuilds, facts_exe: &Path) -> Result
                         "no new process of {image} appeared, and the launcher exited"
                     ));
                 }
+                many => {
+                    // Several of ours persist: which one to dump is not
+                    // known. Close every one of them, by PID, and say so.
+                    for &p in many {
+                        close_pid(p);
+                    }
+                    if let Some(mut child) = started.take() {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
+                    return Err(format!(
+                        "{} new processes of {image} started after the launch and stayed; all closed by PID",
+                        many.len()
+                    ));
+                }
             };
+            also_ours = candidates.into_iter().filter(|&p| p != pid).collect();
             std::thread::sleep(Duration::from_secs(3));
             eprintln!("started {} as PID {pid} (launcher {own})", exe.display());
             pid
@@ -1097,14 +1178,9 @@ fn real_process(o: &Options, builds: &WitnessBuilds, facts_exe: &Path) -> Result
     let result = dump_real(o, builds, facts_exe, pid);
     if let Some(mut child) = started {
         // Close what this command started, by PID only, on every path.
-        let _ = Command::new("taskkill")
-            .args(["/PID", &pid.to_string()])
-            .status();
-        std::thread::sleep(Duration::from_secs(3));
-        if pids_of_alive(pid) {
-            let _ = Command::new("taskkill")
-                .args(["/F", "/PID", &pid.to_string()])
-                .status();
+        close_pid(pid);
+        for p in also_ours {
+            close_pid(p);
         }
         if child.id() != pid {
             let _ = child.kill();
