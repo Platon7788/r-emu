@@ -88,6 +88,49 @@ pub(crate) fn run_corpus_check(args: &[String]) -> ExitCode {
     }
 }
 
+/// What one injection did to one comparator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum InjectOutcome {
+    Reported,
+    NotReported,
+    /// The injection could not be made or measured, and why.
+    Skipped(String),
+}
+
+/// Every comparator's units compared, skips by reason and injections:
+/// what the command's exit is decided from.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Totals {
+    /// Comparator to units compared.
+    pub compared: BTreeMap<&'static str, usize>,
+    /// Comparator to skip reason to count.
+    pub skipped: BTreeMap<&'static str, BTreeMap<String, usize>>,
+    /// `(process, comparator, injection, outcome)`.
+    pub injections: Vec<(String, &'static str, &'static str, InjectOutcome)>,
+    /// Named conditions that fail the run by themselves.
+    pub flags: Vec<String>,
+}
+
+impl Totals {
+    /// Why the run fails: empty when it passes.
+    pub(crate) fn verdict(&self, _injecting: bool) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+/// The report and the reasons the run fails.
+fn run_check(o: &Options) -> Result<(String, Vec<String>), String> {
+    let (report, failed) = check(o)?;
+    Ok((
+        report,
+        if failed {
+            vec!["an injection was not reported".into()]
+        } else {
+            Vec::new()
+        },
+    ))
+}
+
 /// One dump with everything read for it.
 struct Dump {
     row: Row,
@@ -682,4 +725,81 @@ fn injection_report(
         }
     }
     ok
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_corpus(name: &str, manifest: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("xtask-corpus-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("manifest.tsv"), manifest).unwrap();
+        dir
+    }
+
+    /// An empty manifest compares nothing: the run fails, with or without
+    /// injections, and says why.
+    #[test]
+    fn a_run_that_compared_nothing_fails() {
+        let header = manifest::render(&[]);
+        for inject in [Vec::new(), Injection::ALL.to_vec()] {
+            let dir = temp_corpus("empty", &header);
+            let o = Options {
+                corpus: dir.clone(),
+                inject,
+                refresh_cdb: false,
+            };
+            let (_, failures) = run_check(&o).expect("an empty manifest reads");
+            assert!(
+                failures.iter().any(|f| f.contains("nothing was compared")),
+                "{failures:?}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Under `--inject`, a skipped injection fails the run by name, and so
+    /// does a comparator with no reported injection at all.
+    #[test]
+    fn under_inject_a_skipped_or_missing_injection_fails_by_name() {
+        let mut t = Totals::default();
+        t.compared.insert("rdex vs cdb", 10);
+        t.injections.push((
+            "witness:x64".into(),
+            "rdex vs cdb",
+            "drop-block",
+            InjectOutcome::Skipped("no cdb view: cdb absent".into()),
+        ));
+        let v = t.verdict(true);
+        assert!(
+            v.iter().any(|f| f.contains("rdex vs cdb") && f.contains("no cdb view")),
+            "{v:?}"
+        );
+        // Reported for one comparator, never tried for another that ran.
+        let mut t = Totals::default();
+        t.compared.insert("rdex vs cdb", 10);
+        t.compared.insert("stability pair", 10);
+        t.injections.push(("p".into(), "rdex vs cdb", "drop-block", InjectOutcome::Reported));
+        let v = t.verdict(true);
+        assert!(v.iter().any(|f| f.contains("stability pair")), "{v:?}");
+        // A comparator that did not report its injection.
+        let mut t = Totals::default();
+        t.compared.insert("rdex vs cdb", 10);
+        t.injections.push(("p".into(), "rdex vs cdb", "drop-block", InjectOutcome::NotReported));
+        assert!(!t.verdict(true).is_empty());
+    }
+
+    /// Without `--inject`, compared units pass, nothing compared fails, and
+    /// a flag fails by itself.
+    #[test]
+    fn without_inject_the_run_fails_only_on_nothing_compared_or_a_flag() {
+        let mut t = Totals::default();
+        assert!(t.verdict(false).iter().any(|f| f.contains("nothing was compared")));
+        t.compared.insert("rdex vs HeapWalk", 1);
+        assert!(t.verdict(false).is_empty());
+        t.flags.push("unstable pages over the bound".into());
+        assert_eq!(t.verdict(false).len(), 1);
+    }
 }
