@@ -1419,3 +1419,19 @@ mod nt_edges {
         }
     }
 }
+
+/// A plain NT heap of `width` laid out at `base`: its one region, to map
+/// beside another synthetic heap (the scan finds it).
+pub(crate) fn nt_heap_region(width: HeapWidth, base: u64) -> (u64, Vec<u8>) {
+    let laid = lay_out_at(
+        &plain(width),
+        Addresses {
+            heap: base,
+            ntdll: base + 0x10_0000,
+            teb: base + 0x20_0000,
+            peb: base + 0x30_0000,
+            ucr_page: base + 0x40_0000,
+        },
+    );
+    (base, laid.memory.regions[&base].clone())
+}

@@ -269,6 +269,7 @@ pub(crate) fn walk_all(
     bytes: &dyn HeapBytes,
     teb: Option<u64>,
     modules: &[(String, u64, u64)],
+    budget: usize,
     checkpoint: &Checkpoint<'_>,
 ) -> Result<DumpHeaps, Cancelled> {
     let mut out = DumpHeaps::default();
@@ -284,7 +285,7 @@ pub(crate) fn walk_all(
             ));
         }
     }
-    let mut budget = nt::initial_budget();
+    let mut budget = budget;
     let mut claims = nt::Claims::default();
     let mut seen: BTreeSet<(HeapWidth, u64)> = BTreeSet::new();
     let mut found: Vec<(HeapWidth, u64, Discovery)> = Vec::new();

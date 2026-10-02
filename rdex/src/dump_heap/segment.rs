@@ -170,6 +170,19 @@ pub(crate) struct LfhRange {
 }
 
 impl LfhRange {
+    /// A subsegment as data, for the tests.
+    #[cfg(test)]
+    pub(crate) fn for_test(address: u64, bytes: u64, count: u64, masked: u32) -> Self {
+        LfhRange {
+            heap: 0,
+            segment: 0,
+            address,
+            bytes,
+            count,
+            masked,
+        }
+    }
+
     /// The first block can start no earlier than this: the header and its
     /// bitmap (one `u64` per 32 blocks).
     fn min_first(&self) -> u64 {
@@ -190,7 +203,7 @@ impl LfhRange {
 
     /// How many offsets this subsegment admits, before any key: the cost
     /// of enumerating its candidates.
-    fn candidate_count(&self) -> u64 {
+    pub(crate) fn candidate_count(&self) -> u64 {
         if self.count == 0 {
             return u64::MAX;
         }
@@ -204,7 +217,7 @@ impl LfhRange {
     }
 
     /// Every key this subsegment admits.
-    fn candidates(&self) -> Vec<u32> {
+    pub(crate) fn candidates(&self) -> Vec<u32> {
         let mut out = Vec::new();
         let mut size = 16u64;
         while self.min_first() + self.count * size <= self.bytes && size <= 0xffff {
@@ -222,8 +235,14 @@ impl LfhRange {
 /// The LFH key every subsegment admits, from the most constrained one's
 /// candidates; `None` when there is none, or more than one.
 pub(crate) fn derive_lfh_key(ranges: &[LfhRange]) -> Option<u32> {
+    derive_lfh_key_capped(ranges, MAX_LFH_KEY_CANDIDATES)
+}
+
+/// [`derive_lfh_key`] with the candidate cap as an argument (the tests
+/// reach it without 65,536 candidates).
+pub(crate) fn derive_lfh_key_capped(ranges: &[LfhRange], cap: u64) -> Option<u32> {
     let seed = ranges.iter().min_by_key(|r| r.candidate_count())?;
-    if seed.candidate_count() > MAX_LFH_KEY_CANDIDATES {
+    if seed.candidate_count() > cap {
         return None;
     }
     let mut survivors = seed
@@ -236,7 +255,7 @@ pub(crate) fn derive_lfh_key(ranges: &[LfhRange]) -> Option<u32> {
 
 /// The heap key most page segments yield: unique, and agreed by two when
 /// there are two or more.
-fn derive_heap_key(votes: &[u64]) -> Option<u64> {
+pub(crate) fn derive_heap_key(votes: &[u64]) -> Option<u64> {
     let mut count: HashMap<u64, usize> = HashMap::new();
     for &key in votes {
         *count.entry(key).or_default() += 1;

@@ -583,3 +583,417 @@ fn a_free_chunk_holding_crt_bytes_is_not_refined() {
     );
     assert!(heap.crt_debug_blocks.is_empty());
 }
+
+/// The segment heap walker's edges (closing the mutation sweep's survivors
+/// in `segment.rs`): every check of a context, a range, a VS chunk, an LFH
+/// delay-free list and a large block, the keys' derivations, and the block
+/// budget.
+mod edges {
+    use super::*;
+    use crate::dump_heap::segment::{LfhRange, derive_heap_key, derive_lfh_key_capped};
+
+    const HEAP_KEY: u64 = 0x0123_4567_89ab_cdef;
+    const LFH_KEY: u32 = 0x2468_ace0;
+    const VS: u64 = SEGMENT + 2 * PAGE;
+    const FIRST_CHUNK: u64 = VS + 0x30;
+    const LFH0: u64 = SEGMENT + 6 * PAGE;
+    const FREE: u64 = SEGMENT + 13 * PAGE;
+
+    fn descriptor(i: u64) -> u64 {
+        SEGMENT + i * x64::DESCRIPTOR_SIZE
+    }
+
+    fn base_model() -> SegModel {
+        model(
+            vec![
+                Chunk {
+                    units: 4,
+                    allocated: true,
+                    skip: false,
+                    unused: 0,
+                },
+                Chunk {
+                    units: 6,
+                    allocated: true,
+                    skip: false,
+                    unused: 2,
+                },
+            ],
+            HEAP_KEY,
+            LFH_KEY,
+            0x1234_5678_9abc_def0,
+        )
+    }
+
+    fn heap(heaps: &DumpHeaps) -> &crate::dump_heap::Heap {
+        heaps.heaps.iter().find(|h| h.base == BASE).expect("found")
+    }
+
+    fn refused(heaps: &DumpHeaps, reason: HeapRefusalReason, at: Option<u64>) -> bool {
+        heap(heaps)
+            .refusals
+            .iter()
+            .any(|r| r.reason == reason && (at.is_none() || r.at == at))
+    }
+
+    fn chunk_header(
+        m: &mut Synthetic,
+        at: u64,
+        units: u64,
+        previous: u64,
+        allocated: u64,
+        top: u64,
+    ) {
+        let bits = (units << 16) | (previous << 32) | (allocated << 48) | (top << 56);
+        put64(m, at, bits ^ at ^ HEAP_KEY);
+    }
+
+    #[test]
+    fn the_segments_ranges_and_gaps_are_where_the_descriptors_put_them() {
+        let (memory, _) = lay_out(&base_model());
+        let heaps = walked(&memory);
+        let h = heap(&heaps);
+        assert_eq!(h.segments.len(), 1);
+        let s = h.segments[0];
+        assert_eq!(
+            (s.base, s.first_block, s.end),
+            (SEGMENT, SEGMENT + 2 * PAGE, SEGMENT + 256 * PAGE)
+        );
+        let at = |a: u64| h.blocks.iter().find(|b| b.address == a).expect("a block");
+        assert_eq!(
+            at(VS).state,
+            BlockState::Internal(InternalKind::VsSubsegment)
+        );
+        assert_eq!(at(VS).block_size, 4 * PAGE);
+        assert_eq!(
+            at(LFH0).state,
+            BlockState::Internal(InternalKind::LfhSubsegment)
+        );
+        assert!(
+            h.gaps.iter().any(|g| (g.start, g.end, g.kind)
+                == (FREE, SEGMENT + 256 * PAGE, HeapGapKind::FreePages))
+        );
+        // The same range allocated but not committed is uncommitted, not free.
+        let (mut memory, _) = lay_out(&base_model());
+        memory.write(descriptor(13) + x64::DESCRIPTOR_RANGE_FLAGS, &[0x02]);
+        let heaps = walked(&memory);
+        assert!(
+            heap(&heaps).gaps.iter().any(|g| (g.start, g.end, g.kind)
+                == (FREE, SEGMENT + 256 * PAGE, HeapGapKind::Uncommitted))
+        );
+    }
+
+    #[test]
+    fn a_context_not_this_heap_s_or_with_an_impossible_unit_is_an_unknown_layout() {
+        for (offset, bytes) in [
+            (x64::CTX_HEAP, (BASE + 8).to_le_bytes().to_vec()),
+            (x64::CTX_UNIT_SHIFT, vec![25]),
+            (x64::CTX_UNIT_SHIFT, vec![11]),
+        ] {
+            let (mut memory, _) = lay_out(&base_model());
+            memory.write(BASE + x64::SEG_CONTEXTS + offset, &bytes);
+            let heaps = walked(&memory);
+            assert!(
+                refused(&heaps, HeapRefusalReason::UnknownLayout, Some(BASE)),
+                "{offset:#x}"
+            );
+            assert!(heap(&heaps).blocks.is_empty());
+        }
+    }
+
+    #[test]
+    fn two_segments_that_disagree_on_the_key_refuse_it_on_this_heap_only() {
+        let (mut memory, _) = lay_out(&base_model());
+        let second = SEGMENT + 0x10_0000;
+        memory.map(second, vec![0; 0x1000]);
+        let ctx0 = BASE + x64::SEG_CONTEXTS;
+        let head = ctx0 + x64::CTX_SEGMENT_LIST;
+        put64(&mut memory, SEGMENT, second);
+        put64(&mut memory, second, head);
+        put64(&mut memory, second + 8, SEGMENT);
+        put64(&mut memory, head + 8, second);
+        put64(
+            &mut memory,
+            second + x64::PAGE_SEGMENT_SIGNATURE,
+            second ^ ctx0 ^ (HEAP_KEY + 1),
+        );
+        // An NT heap of the same world, found by the scan, stays clean.
+        let nt = crate::dump_heap::tests::nt_heap_region(
+            crate::dump_heap::HeapWidth::Bits64,
+            0x0000_0200_0000_0000,
+        );
+        memory.map(nt.0, nt.1);
+        let heaps = walked(&memory);
+        assert!(refused(&heaps, HeapRefusalReason::HeapKeyNotProven, None));
+        let other = heaps
+            .heaps
+            .iter()
+            .find(|h| h.base == 0x0000_0200_0000_0000)
+            .expect("the NT heap");
+        assert!(other.refusals.is_empty(), "{:?}", other.refusals);
+    }
+
+    #[test]
+    fn a_range_that_does_not_start_or_does_not_fit_is_invalid() {
+        for (offset, value) in [
+            (x64::DESCRIPTOR_UNIT_OFFSET, 1u8),
+            (x64::DESCRIPTOR_UNIT_SIZE, 0),
+            (x64::DESCRIPTOR_UNIT_SIZE, 250),
+        ] {
+            let (mut memory, _) = lay_out(&base_model());
+            memory.write(descriptor(13) + offset, &[value]);
+            let heaps = walked(&memory);
+            assert!(
+                refused(
+                    &heaps,
+                    HeapRefusalReason::RangeInvalid,
+                    Some(descriptor(13))
+                ),
+                "{offset:#x} {value}"
+            );
+            assert!(heap(&heaps).gaps.iter().any(|g| g.start == FREE
+                && g.kind == HeapGapKind::Unwalkable(HeapRefusalReason::RangeInvalid)));
+        }
+    }
+
+    #[test]
+    fn an_lfh_subsegment_of_no_blocks_is_invalid() {
+        let (mut memory, _) = lay_out(&base_model());
+        memory.write(LFH0 + x64::LFH_BLOCK_COUNT, &0u16.to_le_bytes());
+        let heaps = walked(&memory);
+        assert!(refused(
+            &heaps,
+            HeapRefusalReason::SubsegmentInvalid,
+            Some(LFH0)
+        ));
+    }
+
+    #[test]
+    fn every_vs_chunk_check_refuses_by_name() {
+        // The VS subsegment's Size past its range.
+        let (mut memory, _) = lay_out(&base_model());
+        memory.write(
+            VS + x64::VS_SUBSEGMENT_SIZE_FIELD,
+            &((4 * PAGE / 16) as u16).to_le_bytes(),
+        );
+        let heaps = walked(&memory);
+        assert!(refused(
+            &heaps,
+            HeapRefusalReason::SubsegmentInvalid,
+            Some(VS)
+        ));
+        // The first chunk: allocated 2, a top byte set, size 0, past the end.
+        for (units, allocated, top) in [(4u64, 2u64, 0u64), (4, 1, 1), (0, 1, 0), (0x500, 1, 0)] {
+            let (mut memory, _) = lay_out(&base_model());
+            chunk_header(&mut memory, FIRST_CHUNK, units, 0, allocated, top);
+            let heaps = walked(&memory);
+            assert!(
+                refused(&heaps, HeapRefusalReason::VsChunkInvalid, Some(FIRST_CHUNK)),
+                "{units} {allocated} {top}"
+            );
+            assert!(
+                !heap(&heaps)
+                    .blocks
+                    .iter()
+                    .any(|b| matches!(b.origin, BlockOrigin::Vs { .. }))
+            );
+        }
+        // Unused bytes: all of the chunk past its header is allowed, one more is not.
+        for (unused, ok) in [(0x30u16, true), (0x31, false)] {
+            let (mut memory, _) = lay_out(&base_model());
+            memory.write(FIRST_CHUNK + 0x40 - 2, &unused.to_le_bytes());
+            memory.write(
+                FIRST_CHUNK + x64::VS_ALLOCATED_BITS,
+                &(1u32 << 8).to_le_bytes(),
+            );
+            let heaps = walked(&memory);
+            let h = heap(&heaps);
+            if ok {
+                assert!(
+                    h.blocks
+                        .iter()
+                        .any(|b| b.user_address == FIRST_CHUNK + 16 && b.user_size == 0)
+                );
+            } else {
+                assert!(refused(
+                    &heaps,
+                    HeapRefusalReason::UnusedBytesInvalid,
+                    Some(FIRST_CHUNK)
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn every_delay_free_list_check_refuses_by_name() {
+        // Index past the count; a delayed block not busy; a block twice.
+        let first = (x64::LFH_BLOCK_BITMAP + 8 * 8).div_ceil(16) * 16; // 248 blocks: 8 words
+        for (head, next_of_zero) in [(250u16, 0u16), (1, 1)] {
+            let (mut memory, _) = lay_out(&base_model());
+            memory.write(LFH0 + x64::LFH_STATE, &head.to_le_bytes());
+            memory.write(LFH0 + first, &next_of_zero.to_le_bytes());
+            let heaps = walked(&memory);
+            assert!(
+                refused(&heaps, HeapRefusalReason::ListBroken, Some(LFH0)),
+                "{head} {next_of_zero}"
+            );
+        }
+        let (mut memory, _) = lay_out(&base_model());
+        // Clear block 0's busy bit: it is still on the list.
+        let mut word = [0u8; 8];
+        assert!(crate::dump_heap::mem::HeapBytes::read_into(
+            &memory,
+            LFH0 + x64::LFH_BLOCK_BITMAP,
+            &mut word
+        ));
+        word[0] &= !1;
+        memory.write(LFH0 + x64::LFH_BLOCK_BITMAP, &word);
+        let heaps = walked(&memory);
+        assert!(refused(&heaps, HeapRefusalReason::ListBroken, Some(LFH0)));
+        // Unused bytes: a whole block is allowed, one more is not.
+        for (unused, ok) in [(0x10u16, true), (0x11, false)] {
+            let (mut memory, _) = lay_out(&base_model());
+            // Block 1 (busy in this seed? make it so), with its unused bit.
+            let mut word = [0u8; 8];
+            assert!(crate::dump_heap::mem::HeapBytes::read_into(
+                &memory,
+                LFH0 + x64::LFH_BLOCK_BITMAP,
+                &mut word
+            ));
+            let mut w = u64::from_le_bytes(word);
+            w |= 1 << 1;
+            w |= 1 << 33;
+            put64(&mut memory, LFH0 + x64::LFH_BLOCK_BITMAP, w);
+            let block = LFH0 + first + 0x10;
+            memory.write(block + 0x10 - 2, &unused.to_le_bytes());
+            let heaps = walked(&memory);
+            if ok {
+                assert!(heap(&heaps).blocks.iter().any(|b| b.user_address == block
+                    && b.user_size == 0
+                    && b.state == BlockState::Busy));
+            } else {
+                assert!(refused(
+                    &heaps,
+                    HeapRefusalReason::UnusedBytesInvalid,
+                    Some(block)
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn every_large_block_check_refuses_by_name() {
+        let address = 0x0000_0200_0000_0000u64;
+        for (va, pages, ok) in [
+            (address | 0x123, 0u64, false),
+            (address | 0x123, 0x40 << 12, true),
+            (0x123, 0x40 << 12, false),
+            (address | 0xffff, 0x1 << 12, false),
+            (address | 0x1000, 0x1 << 12, true),
+        ] {
+            let (mut memory, _) = lay_out(&base_model());
+            put64(&mut memory, LARGE_NODE + x64::LARGE_VIRTUAL_ADDRESS, va);
+            put64(&mut memory, LARGE_NODE + x64::LARGE_PAGES, pages);
+            let heaps = walked(&memory);
+            let has = heap(&heaps)
+                .blocks
+                .iter()
+                .any(|b| b.origin == BlockOrigin::Large);
+            assert_eq!(has, ok, "{va:#x} {pages:#x}");
+            if !ok {
+                assert!(refused(
+                    &heaps,
+                    HeapRefusalReason::VirtualBlockInvalid,
+                    Some(LARGE_NODE)
+                ));
+            }
+        }
+        // A node that is its own child, and a node another structure owns.
+        for node_left in [LARGE_NODE, 0] {
+            let (mut memory, _) = lay_out(&base_model());
+            if node_left == 0 {
+                put64(&mut memory, BASE + x64::LARGE_ROOT, SEGMENT);
+            } else {
+                put64(&mut memory, LARGE_NODE, node_left);
+            }
+            let heaps = walked(&memory);
+            assert!(
+                refused(&heaps, HeapRefusalReason::ListBroken, None),
+                "{node_left:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_keys_derivations_hold_their_edges() {
+        assert_eq!(derive_heap_key(&[5]), Some(5));
+        assert_eq!(derive_heap_key(&[5, 6]), None);
+        assert_eq!(derive_heap_key(&[5, 5, 6]), Some(5));
+        assert_eq!(derive_heap_key(&[5, 5, 6, 6]), None);
+        assert_eq!(derive_heap_key(&[]), None);
+        // A tight subsegment: 248 blocks of 16 bytes in a page.
+        let tight = LfhRange::for_test(0x1000_0000, PAGE, 248, 0);
+        let count = tight.candidate_count();
+        assert!(count >= 1);
+        let key = (0x80u32 << 16) | 0x10;
+        assert_eq!(derive_lfh_key_capped(&[tight], count), Some(key));
+        assert_eq!(derive_lfh_key_capped(&[tight], count - 1), None);
+    }
+
+    /// `candidate_count` is the number of `candidates`, and the candidates
+    /// are exactly the keys the subsegment admits.
+    #[test]
+    fn the_candidates_are_exactly_what_a_subsegment_admits() {
+        for (bytes, count) in [
+            (PAGE, 1u64),
+            (PAGE, 7),
+            (PAGE, 50),
+            (PAGE, 248),
+            (2 * PAGE, 3),
+        ] {
+            let range = LfhRange::for_test(0x1000_0000, bytes, count, 0x55aa_33cc);
+            let candidates = range.candidates();
+            assert_eq!(
+                range.candidate_count(),
+                candidates.len() as u64,
+                "{bytes:#x} {count}"
+            );
+            let set: std::collections::BTreeSet<u32> = candidates.iter().copied().collect();
+            assert_eq!(set.len(), candidates.len());
+            let mut admitted = 0u64;
+            for size in (16..=bytes).step_by(16) {
+                for first in (0..=bytes).step_by(16) {
+                    let key = 0x55aa_33cc ^ ((first as u32) << 16 | size as u32);
+                    if range.admits(key) {
+                        admitted += 1;
+                        assert!(
+                            set.contains(&key),
+                            "{bytes:#x} {count}: {first:#x} {size:#x}"
+                        );
+                    }
+                }
+            }
+            assert_eq!(admitted, candidates.len() as u64);
+        }
+    }
+
+    /// The block budget: however small, the walk never reports more blocks
+    /// than it, and says `LimitReached` when it stopped short.
+    #[test]
+    fn the_block_budget_is_never_exceeded_and_reaching_it_is_said() {
+        let (memory, _) = lay_out(&base_model());
+        let full = walked(&memory).blocks().count();
+        assert!(full > 300);
+        for budget in [0usize, 1, 2, 3, 5, 9, 40, 300, full - 1, full] {
+            let heaps = crate::dump_heap::walk_bytes_with_budget(&memory, None, &[], budget);
+            let n = heaps.blocks().count();
+            assert!(n <= budget, "{budget}: {n}");
+            let limited = heaps
+                .heaps
+                .iter()
+                .flat_map(|h| &h.refusals)
+                .any(|r| r.reason == HeapRefusalReason::LimitReached);
+            assert_eq!(limited, budget < full, "{budget}");
+        }
+    }
+}

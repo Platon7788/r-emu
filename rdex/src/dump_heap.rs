@@ -553,7 +553,7 @@ pub fn walk_dump_heaps(
     let teb = loader.get_teb_address().ok();
     let modules: Vec<(String, u64, u64)> = loader.list_modules();
     let checkpoint = options.checkpoint();
-    let mut result = discover::walk_all(&memory, teb, &modules, &checkpoint)?;
+    let mut result = discover::walk_all(&memory, teb, &modules, nt::initial_budget(), &checkpoint)?;
     result.build_index();
     Ok(result)
 }
@@ -571,13 +571,30 @@ pub fn walk_regions(
 ) -> DumpHeaps {
     let regions = mem::Regions::new(regions);
     let checkpoint = crate::cancel::Checkpoint::never();
-    match discover::walk_all(&regions, teb, modules, &checkpoint) {
+    match discover::walk_all(&regions, teb, modules, nt::initial_budget(), &checkpoint) {
         Ok(mut result) => {
             result.build_index();
             result
         }
         Err(Cancelled) => DumpHeaps::default(),
     }
+}
+
+/// The same walk with a block budget of `budget` instead of
+/// [`crate::limits::MAX_HEAP_BLOCKS`], for the tests of what reaching it
+/// does.
+#[cfg(test)]
+pub(crate) fn walk_bytes_with_budget(
+    bytes: &dyn mem::HeapBytes,
+    teb: Option<u64>,
+    modules: &[(String, u64, u64)],
+    budget: usize,
+) -> DumpHeaps {
+    let checkpoint = crate::cancel::Checkpoint::never();
+    let mut result =
+        discover::walk_all(bytes, teb, modules, budget, &checkpoint).expect("no probe");
+    result.build_index();
+    result
 }
 
 /// The same walk over any [`mem::HeapBytes`], for the unit tests.
@@ -589,7 +606,8 @@ pub(crate) fn walk_bytes(
 ) -> DumpHeaps {
     let options = ReadOptions::new();
     let checkpoint = options.checkpoint();
-    let mut result = discover::walk_all(bytes, teb, modules, &checkpoint).expect("no probe");
+    let mut result = discover::walk_all(bytes, teb, modules, nt::initial_budget(), &checkpoint)
+        .expect("no probe");
     result.build_index();
     result
 }
