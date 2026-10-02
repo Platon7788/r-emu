@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashSet};
 use super::layout::{ENCODE_HEADERS, HEAP_SIGNATURE, NtLayout, SEGMENT_SIGNATURE};
 use super::mem::Reader;
 use super::{
-    BlockOrigin, BlockProof, BlockState, HeapGapKind, HeapBlock, HeapGap, HeapRefusal,
+    BlockOrigin, BlockProof, BlockState, HeapBlock, HeapGap, HeapGapKind, HeapRefusal,
     HeapRefusalReason, HeapSegment, InternalKind,
 };
 use crate::cancel::{Cancelled, Checkpoint, PER_READ};

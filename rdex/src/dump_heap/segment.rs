@@ -41,8 +41,8 @@ use std::collections::HashMap;
 use super::mem::{HeapBytes, Reader};
 use super::nt::{self, Claims};
 use super::{
-    BlockOrigin, BlockProof, BlockState, HeapGapKind, Heap, HeapBlock, HeapGap, HeapKind, HeapRefusal,
-    HeapRefusalReason, HeapSegment, HeapWidth, InternalKind, LayoutFamily,
+    BlockOrigin, BlockProof, BlockState, Heap, HeapBlock, HeapGap, HeapGapKind, HeapKind,
+    HeapRefusal, HeapRefusalReason, HeapSegment, HeapWidth, InternalKind, LayoutFamily,
 };
 use crate::cancel::{Cancelled, Checkpoint, PER_READ};
 use crate::limits::{MAX_HEAP_LIST_NODES, MAX_HEAP_SEGMENTS, MAX_LFH_KEY_CANDIDATES};

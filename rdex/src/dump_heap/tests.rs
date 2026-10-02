@@ -385,6 +385,7 @@ proptest! {
         let heaps = walk(&laid);
         let heap = heaps.heaps.iter().find(|h| h.base == laid.base).expect("found");
         prop_assert_eq!(heap.discovery, Discovery::HeapList);
+        prop_assert_eq!(heaps.heaps.len(), 1, "only the modelled heap");
         prop_assert!(heap.refusals.is_empty(), "refusals: {:?}", heap.refusals);
         prop_assert_eq!(reported(&heaps, laid.base), laid.expected.clone());
         let uncommitted = heap.gaps.iter().filter(|g| g.kind == HeapGapKind::Uncommitted).count();
@@ -683,4 +684,221 @@ fn the_heap_seeds_of_the_streams_fuzz_target_walk_to_their_models() {
         assert_eq!(reported(&heaps, laid.base), laid.expected, "{name}");
         let _ = uncommitted;
     }
+}
+
+/// The heap-list search, piece by piece (closing the mutation sweep's
+/// survivors in `discover.rs`).
+mod heap_list {
+    use super::*;
+
+    fn ntdll_of(width: HeapWidth) -> u64 {
+        match width {
+            HeapWidth::Bits32 => NTDLL32,
+            HeapWidth::Bits64 => NTDLL64,
+        }
+    }
+
+    /// The `.data` section header `lay_out` writes.
+    fn section_header(width: HeapWidth) -> u64 {
+        let optional = if width == HeapWidth::Bits64 {
+            0xf0
+        } else {
+            0xe0
+        };
+        ntdll_of(width) + 0x98 + optional
+    }
+
+    /// Append a second descriptor naming `heap` after the first.
+    fn second_descriptor(laid: &mut Laid, width: HeapWidth, heap: u64) {
+        let layout = layout_of(width);
+        let ntdll = ntdll_of(width);
+        let (head, first, second) = (ntdll + 0x2100, ntdll + 0x2200, ntdll + 0x2300);
+        put_ptr(&mut laid.memory, layout, head + layout.ptr, second);
+        put_ptr(&mut laid.memory, layout, first, second);
+        put_ptr(&mut laid.memory, layout, second, head);
+        put_ptr(&mut laid.memory, layout, second + layout.ptr, first);
+        put_ptr(&mut laid.memory, layout, second + 2 * layout.ptr, heap);
+    }
+
+    fn found(heaps: &DumpHeaps, base: u64) -> Option<&super::super::Heap> {
+        heaps.heaps.iter().find(|h| h.base == base)
+    }
+
+    #[test]
+    fn a_list_naming_one_thing_that_is_no_heap_is_not_the_heap_list() {
+        for width in [HeapWidth::Bits32, HeapWidth::Bits64] {
+            let mut laid = lay_out(&plain(width));
+            let junk = ntdll_of(width) + 0x2800;
+            laid.memory.write(junk, &[0xab; 0x40]);
+            second_descriptor(&mut laid, width, junk);
+            let heaps = walk(&laid);
+            assert!(
+                heaps
+                    .refusals
+                    .iter()
+                    .any(|(w, r)| *w == width && r.reason == HeapRefusalReason::HeapListNotFound),
+                "{:?}",
+                heaps.refusals
+            );
+            assert_eq!(
+                found(&heaps, laid.base).map(|h| h.discovery),
+                Some(Discovery::ProcessHeap)
+            );
+            assert!(found(&heaps, junk).is_none());
+            assert_eq!(heaps.heaps.len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_listed_heap_captured_as_zeros_keeps_the_list_and_is_refused_zero_filled() {
+        for width in [HeapWidth::Bits32, HeapWidth::Bits64] {
+            let mut laid = lay_out(&plain(width));
+            let zeroed = ntdll_of(width) + 0x2800;
+            second_descriptor(&mut laid, width, zeroed);
+            let heaps = walk(&laid);
+            assert_eq!(
+                found(&heaps, laid.base).map(|h| h.discovery),
+                Some(Discovery::HeapList)
+            );
+            let heap = found(&heaps, zeroed).expect("the zeroed heap is on the list");
+            assert_eq!(heap.discovery, Discovery::HeapList);
+            assert!(
+                heap.refusals
+                    .iter()
+                    .any(|r| r.reason == HeapRefusalReason::ZeroFilled)
+            );
+        }
+    }
+
+    #[test]
+    fn a_list_head_in_the_last_two_words_of_the_section_is_found() {
+        for width in [HeapWidth::Bits32, HeapWidth::Bits64] {
+            let mut laid = lay_out(&plain(width));
+            let layout = layout_of(width);
+            let ntdll = ntdll_of(width);
+            let (old, descriptor) = (ntdll + 0x2100, ntdll + 0x2200);
+            let head = ntdll + 0x3000 - 2 * layout.ptr;
+            put_ptr(&mut laid.memory, layout, old, 0);
+            put_ptr(&mut laid.memory, layout, old + layout.ptr, 0);
+            put_ptr(&mut laid.memory, layout, head, descriptor);
+            put_ptr(&mut laid.memory, layout, head + layout.ptr, descriptor);
+            put_ptr(&mut laid.memory, layout, descriptor, head);
+            put_ptr(&mut laid.memory, layout, descriptor + layout.ptr, head);
+            let heaps = walk(&laid);
+            assert_eq!(
+                found(&heaps, laid.base).map(|h| h.discovery),
+                Some(Discovery::HeapList)
+            );
+        }
+    }
+
+    #[test]
+    fn a_list_in_a_section_that_is_not_writable_is_not_searched() {
+        for width in [HeapWidth::Bits32, HeapWidth::Bits64] {
+            let mut laid = lay_out(&plain(width));
+            laid.memory
+                .write(section_header(width) + 36, &0x4000_0040u32.to_le_bytes());
+            let heaps = walk(&laid);
+            assert_eq!(
+                found(&heaps, laid.base).map(|h| h.discovery),
+                Some(Discovery::ProcessHeap)
+            );
+        }
+    }
+
+    #[test]
+    fn the_list_in_the_second_section_is_found() {
+        for width in [HeapWidth::Bits32, HeapWidth::Bits64] {
+            let mut laid = lay_out(&plain(width));
+            let first = section_header(width);
+            let mut header = [0u8; 40];
+            assert!(super::super::mem::HeapBytes::read_into(
+                &laid.memory,
+                first,
+                &mut header
+            ));
+            // The writable section moves to the second header; the first
+            // names the headers' page, read-only.
+            laid.memory.write(first + 40, &header);
+            laid.memory.write(first + 12, &0u32.to_le_bytes());
+            laid.memory.write(first + 36, &0x4000_0040u32.to_le_bytes());
+            laid.memory
+                .write(ntdll_of(width) + 0x86, &2u16.to_le_bytes());
+            let heaps = walk(&laid);
+            assert_eq!(
+                found(&heaps, laid.base).map(|h| h.discovery),
+                Some(Discovery::HeapList)
+            );
+        }
+    }
+
+    #[test]
+    fn a_process_heap_the_dump_does_not_carry_is_refused_not_captured() {
+        for width in [HeapWidth::Bits32, HeapWidth::Bits64] {
+            let mut laid = lay_out(&plain(width));
+            let layout = layout_of(width);
+            let (teb, heap_at) = if layout.ptr == 8 {
+                (TEB64, 0x30)
+            } else {
+                (TEB32, 0x18)
+            };
+            let missing = 0x5000_0000u64;
+            put_ptr(&mut laid.memory, layout, teb + 0x10000 + heap_at, missing);
+            let heaps = walk(&laid);
+            let heap = found(&heaps, missing).expect("named by the PEB");
+            assert!(
+                heap.refusals
+                    .iter()
+                    .any(|r| r.reason == HeapRefusalReason::NotCaptured),
+                "{:?}",
+                heap.refusals
+            );
+        }
+    }
+}
+
+/// Every refusal has its own sentence, and `blocks()` is every block.
+#[test]
+fn every_refusal_reason_says_what_it_is_and_blocks_lists_every_block() {
+    use HeapRefusalReason::*;
+    let reasons = [
+        UnknownLayout,
+        AmbiguousLayout,
+        NotCaptured,
+        ZeroFilled,
+        HeaderChecksum,
+        BlockSizeZero,
+        UnusedBytesInvalid,
+        BlockPastSegmentEnd,
+        PreviousSizeMismatch,
+        ListBroken,
+        LimitReached,
+        SegmentInvalid,
+        VirtualBlockInvalid,
+        SubsegmentInvalid,
+        LfhKeyNotProven,
+        UnsupportedHeapKind,
+        NoProcessEnvironment,
+        HeapListAmbiguous,
+        HeapListNotFound,
+        UnknownFrontEnd,
+        HeapKeyNotProven,
+        VsChunkInvalid,
+        RangeInvalid,
+        LargeTreeEncoded,
+    ];
+    let sentences: std::collections::BTreeSet<String> =
+        reasons.iter().map(|r| r.to_string()).collect();
+    assert_eq!(sentences.len(), reasons.len());
+    assert!(sentences.iter().all(|s| s.len() > 20));
+    let refusal = super::HeapRefusal {
+        at: Some(0x10),
+        reason: ZeroFilled,
+    };
+    assert_eq!(refusal.to_string(), format!("at 0x10: {ZeroFilled}"));
+    let laid = lay_out(&plain(HeapWidth::Bits64));
+    let heaps = walk(&laid);
+    let total: usize = heaps.heaps.iter().map(|h| h.blocks.len()).sum();
+    assert_eq!(heaps.blocks().count(), total);
+    assert!(total >= 3);
 }

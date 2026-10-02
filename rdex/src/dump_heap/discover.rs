@@ -159,9 +159,6 @@ fn heap_list(
             let Some(head) = Reader::at(start, offset as u64) else {
                 continue;
             };
-            if flink == 0 || flink == head {
-                continue;
-            }
             // The first descriptor names the process heap (it is created
             // first): the filter that makes the search cheap.
             if flink.checked_add(2 * ptr).and_then(|at| r.ptr(at)) != Some(process_heap) {

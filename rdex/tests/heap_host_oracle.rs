@@ -473,6 +473,12 @@ fn the_heap_layout_tables_are_this_hosts_ntdll_pdbs() {
             );
             checked += 1;
         }
+        // Not vacuous: every field the walker reads at this width.
+        let floor = if width == HeapWidth::Bits64 { 63 } else { 39 };
+        assert!(
+            checked >= floor,
+            "{path}: only {checked} layout fields were compared, fewer than the {floor} the walker reads"
+        );
         eprintln!(
             "{path}: {checked} layout fields equal the host's PDB ({})",
             pdb_path.display()

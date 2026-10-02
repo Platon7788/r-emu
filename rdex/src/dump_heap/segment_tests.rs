@@ -499,3 +499,87 @@ fn an_lfh_key_that_several_values_satisfy_is_refused() {
             .any(|b| matches!(b.origin, BlockOrigin::Lfh { .. }))
     );
 }
+
+/// Every block use the CRT writes, an empty allocation (`malloc(0)`: the
+/// header and the two gaps fill the block exactly), and a free block that
+/// carries the same bytes: only a busy block is refined.
+#[test]
+fn every_crt_block_use_an_empty_allocation_and_only_busy_blocks() {
+    let block = SEGMENT + 10 * PAGE;
+    let write_header = |memory: &mut Synthetic, user_size: u64, block_use: u32| -> u64 {
+        let data = user_size - 0x30 - 4;
+        memory.write(block + 0x1c, &block_use.to_le_bytes());
+        put64(memory, block + 0x20, data);
+        memory.write(block + 0x2c, &[0xfd; 4]);
+        memory.write(block + 0x30 + data, &[0xfd; 4]);
+        data
+    };
+    for (raw, expected) in [
+        (0u32, CrtBlockUse::Free),
+        (1, CrtBlockUse::Normal),
+        (2, CrtBlockUse::Crt),
+        (3, CrtBlockUse::Ignore),
+        (4, CrtBlockUse::Client),
+    ] {
+        let model = model(vec![], 41, 43, 7);
+        let (mut memory, _) = lay_out(&model);
+        let data = write_header(&mut memory, 3 * PAGE - 0x123, raw);
+        let heaps = walked(&memory);
+        let heap = heaps.heaps.iter().find(|h| h.base == BASE).expect("found");
+        assert_eq!(heap.crt_debug_blocks.len(), 1);
+        assert_eq!(heap.crt_debug_blocks[0].block_use, expected);
+        assert_eq!(heap.crt_debug_blocks[0].user_size, data);
+    }
+    // An unknown use is not a CRT block.
+    let model_ = model(vec![], 41, 43, 7);
+    let (mut memory, _) = lay_out(&model_);
+    write_header(&mut memory, 3 * PAGE - 0x123, 5);
+    let heaps = walked(&memory);
+    let heap = heaps.heaps.iter().find(|h| h.base == BASE).expect("found");
+    assert!(heap.crt_debug_blocks.is_empty());
+    // malloc(0): the block's user size is exactly header plus both gaps.
+    let mut empty = model(vec![], 41, 43, 7);
+    empty.block_unused = (3 * PAGE - 0x34) as u32;
+    let (mut memory, _) = lay_out(&empty);
+    let data = write_header(&mut memory, 0x34, 1);
+    assert_eq!(data, 0);
+    let heaps = walked(&memory);
+    let heap = heaps.heaps.iter().find(|h| h.base == BASE).expect("found");
+    assert_eq!(heap.crt_debug_blocks.len(), 1, "malloc(0) is a CRT block");
+    assert_eq!(heap.crt_debug_blocks[0].user_size, 0);
+    // Smaller than a header and its gaps: not one.
+    let mut tiny = model(vec![], 41, 43, 7);
+    tiny.block_unused = (3 * PAGE - 0x20) as u32;
+    let (memory, _) = lay_out(&tiny);
+    let heaps = walked(&memory);
+    let heap = heaps.heaps.iter().find(|h| h.base == BASE).expect("found");
+    assert!(heap.crt_debug_blocks.is_empty());
+}
+
+/// The same bytes in a free VS chunk are not a CRT block.
+#[test]
+fn a_free_chunk_holding_crt_bytes_is_not_refined() {
+    let chunks = vec![Chunk {
+        units: 8,
+        allocated: false,
+        skip: false,
+        unused: 0,
+    }];
+    let model = model(chunks, 51, 53, 9);
+    let (mut memory, _) = lay_out(&model);
+    let user = SEGMENT + 2 * PAGE + 0x30 + 16;
+    let size = 8 * 16 - 16;
+    let data = size - 0x30 - 4;
+    memory.write(user + 0x1c, &1u32.to_le_bytes());
+    put64(&mut memory, user + 0x20, data);
+    memory.write(user + 0x2c, &[0xfd; 4]);
+    memory.write(user + 0x30 + data, &[0xfd; 4]);
+    let heaps = walked(&memory);
+    let heap = heaps.heaps.iter().find(|h| h.base == BASE).expect("found");
+    assert!(
+        heap.blocks
+            .iter()
+            .any(|b| b.user_address == user && b.state == BlockState::Free)
+    );
+    assert!(heap.crt_debug_blocks.is_empty());
+}
