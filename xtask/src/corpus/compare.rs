@@ -818,6 +818,11 @@ impl ProcessReport {
     pub(crate) fn units(&self) -> usize {
         self.modules + self.threads
     }
+
+    /// The truth's modules and threads the dump does not list.
+    pub(crate) fn missing(&self) -> usize {
+        (self.modules - self.modules_found) + (self.threads - self.threads_found)
+    }
 }
 
 pub(crate) fn process(f: &Facts, t: &Truth) -> ProcessReport {
@@ -856,6 +861,14 @@ pub(crate) fn process(f: &Facts, t: &Truth) -> ProcessReport {
     r
 }
 
+/// The injections that need the truth to choose their fact: a live
+/// object's vptr word (`ChangeWord`), one of the truth's modules
+/// (`DropModule`) or threads (`DropThread`). `None` when nothing was
+/// eligible, or for another injection.
+pub(crate) fn inject_truth(_what: Injection, _facts: &mut Facts, _truth: &Truth) -> Option<String> {
+    None
+}
+
 /// A known difference to inject into live facts, to show each comparator
 /// reports it (`corpus-check --inject <kind>`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -865,15 +878,33 @@ pub(crate) enum Injection {
     ZeroPage,
     DropStream,
     ChangeCv,
+    /// One captured range's pages dropped from a writer.
+    DropRange,
+    /// A live object's probed vptr word changed.
+    ChangeWord,
+    /// One of the truth's modules dropped from a dump's module list.
+    DropModule,
+    /// One of the truth's threads dropped from a dump's thread list.
+    DropThread,
+    /// One heap rdex walked dropped from its facts, with its blocks.
+    DropHeap,
+    /// One stack word the full-memory writers agree on zeroed in another.
+    ZeroStackWord,
 }
 
 impl Injection {
-    pub(crate) const ALL: [Injection; 5] = [
+    pub(crate) const ALL: [Injection; 11] = [
         Injection::DropBlock,
         Injection::FlipState,
         Injection::ZeroPage,
         Injection::DropStream,
         Injection::ChangeCv,
+        Injection::DropRange,
+        Injection::ChangeWord,
+        Injection::DropModule,
+        Injection::DropThread,
+        Injection::DropHeap,
+        Injection::ZeroStackWord,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -883,6 +914,12 @@ impl Injection {
             Injection::ZeroPage => "zero-page",
             Injection::DropStream => "drop-stream",
             Injection::ChangeCv => "change-cv",
+            Injection::DropRange => "drop-range",
+            Injection::ChangeWord => "change-word",
+            Injection::DropModule => "drop-module",
+            Injection::DropThread => "drop-thread",
+            Injection::DropHeap => "drop-heap",
+            Injection::ZeroStackWord => "zero-stack-word",
         }
     }
 
@@ -962,6 +999,13 @@ pub(crate) fn inject_where(
             m.debug_id.push('X');
             Some("changed one module's CodeView identity".to_string())
         }
+        // Not yet: the injections the comparators without one need.
+        Injection::DropRange
+        | Injection::ChangeWord
+        | Injection::DropModule
+        | Injection::DropThread
+        | Injection::DropHeap
+        | Injection::ZeroStackWord => None,
     }
 }
 
@@ -1379,6 +1423,77 @@ mod tests {
         let cdb = walk.get_mut(&HEAP).unwrap();
         cdb.blocks.last_mut().unwrap().state = CdbState::Free;
         assert_eq!(rdex_vs_cdb(&f, &listed, &walk).state_differs, 1);
+    }
+
+    /// Every injection the comparators without one needed (DUMP-CORPUS fix
+    /// round 1, I4) is made, and reported by its comparator.
+    #[test]
+    fn every_comparator_reports_its_own_injection() {
+        use crate::corpus::truth::{LiveObject, Module, Vfptr};
+        let (mut f, mut truth, listed, walk) = world();
+        truth.objects.push(LiveObject {
+            address: HEAP + 0x1010,
+            class: "Circle".into(),
+            storage: "heap".into(),
+            size: 0x18,
+            vfptrs: vec![Vfptr {
+                offset: 0,
+                value: 0x40_1000,
+                rva: 0x1000,
+            }],
+        });
+        truth.modules.push(Module {
+            path: "w.exe".into(),
+            base: 0x40_0000,
+            size: 0x1000,
+        });
+        f.words.insert(HEAP + 0x1010, Some(0x40_1000));
+        f.threads.insert(1);
+        f.ranges.push((0x7000_0000, 0x7000_2000));
+        f.swords.insert(0x9000, 5);
+        // change-word: objects.
+        let mut g = f.clone();
+        assert!(inject_truth(Injection::ChangeWord, &mut g, &truth).is_some());
+        assert_eq!(
+            (objects(&f, &truth).changed, objects(&g, &truth).changed),
+            (0, 1)
+        );
+        // drop-module, drop-thread: modules and threads.
+        for what in [Injection::DropModule, Injection::DropThread] {
+            let mut g = f.clone();
+            assert!(
+                inject_truth(what, &mut g, &truth).is_some(),
+                "{}",
+                what.name()
+            );
+            assert_eq!(
+                (process(&f, &truth).missing(), process(&g, &truth).missing()),
+                (0, 1)
+            );
+        }
+        // drop-range: pages lacking.
+        let mut g = f.clone();
+        assert!(inject(Injection::DropRange, &mut g, None).is_some());
+        let w = writers(&[input("a", &f, true), input("b", &g, false)], &f);
+        assert_eq!(w[1].pages_lacking, 2, "{:?}", w[1]);
+        assert_eq!(w[0].pages_only_here, 2, "{:?}", w[0]);
+        // drop-heap: a heap HeapWalk and cdb list, gone from rdex.
+        let mut g = f.clone();
+        assert!(inject(Injection::DropHeap, &mut g, None).is_some());
+        assert_eq!(rdex_vs_truth(&g, &truth).heaps_missing, 1);
+        assert_eq!(rdex_vs_cdb(&g, &listed, &walk).heaps_only_cdb, 1);
+        // zero-stack-word: stack words.
+        let mut g = f.clone();
+        assert!(inject(Injection::ZeroStackWord, &mut g, Some(&f)).is_some());
+        let w = writers(&[input("a", &f, true), input("b", &g, false)], &f);
+        assert_eq!(w[1].stack_scrubbed, 1, "{:?}", w[1]);
+        // A heap cdb lists and rdex lacks is only cdb's; one rdex walked
+        // that cdb does not list is only rdex's.
+        assert_eq!(
+            rdex_vs_cdb(&f, &[], &BTreeMap::new()).heaps_only_rdex,
+            0,
+            "no world compared"
+        );
     }
 
     /// HeapWalk arbitrates: a block cdb lost is rdex's, a block rdex lost

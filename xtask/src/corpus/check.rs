@@ -946,6 +946,27 @@ fn injection_report(
             let (o, d) = moved(score(&dumps[i].facts), score(&f));
             record(out, comparator, o, d);
         }
+        // Not yet made on live facts: each fails the run, named.
+        Injection::DropRange
+        | Injection::ChangeWord
+        | Injection::DropModule
+        | Injection::DropThread
+        | Injection::DropHeap
+        | Injection::ZeroStackWord => {
+            let comparator = match what {
+                Injection::DropRange => C_PAGES,
+                Injection::ChangeWord => C_OBJECTS,
+                Injection::DropModule | Injection::DropThread => C_PROCESS,
+                Injection::DropHeap => C_CDB,
+                _ => C_STACK,
+            };
+            record(
+                out,
+                comparator,
+                InjectOutcome::Skipped("not made on live facts yet".into()),
+                String::new(),
+            );
+        }
     }
 }
 
