@@ -1101,6 +1101,56 @@ mod nt_lfh {
         }
     }
 
+    /// An LFH key that cannot be proven refuses the LFH heap of that
+    /// world, and only it: a second heap without a front end (found by
+    /// the scan) carries no refusal.
+    #[test]
+    fn an_unproven_lfh_key_refuses_the_lfh_heap_and_no_other() {
+        for width in [HeapWidth::Bits32, HeapWidth::Bits64] {
+            let layout = layout_of(width);
+            let (mut laid, _, ss) = laid(width, Break::Nothing);
+            // A block size no u16 stride holds: no subsegment yields a key.
+            laid.memory
+                .write(ss + layout.ss_block_size, &0x2000u16.to_le_bytes());
+            let other = match width {
+                HeapWidth::Bits32 => 0x0600_0000u64,
+                HeapWidth::Bits64 => 0x0000_0500_0000_0000,
+            };
+            let second = lay_out_at(
+                &plain(width),
+                Addresses {
+                    heap: other,
+                    ntdll: other + 0x10_0000,
+                    teb: other + 0x20_0000,
+                    peb: other + 0x30_0000,
+                    ucr_page: other + 0x40_0000,
+                },
+            );
+            let region = second.memory.regions[&other].clone();
+            laid.memory.map(other, region);
+            let heaps = walk(&laid);
+            let lfh = heaps
+                .heaps
+                .iter()
+                .find(|h| h.base == laid.base)
+                .expect("found");
+            assert!(
+                lfh.refusals
+                    .iter()
+                    .any(|r| r.reason == HeapRefusalReason::LfhKeyNotProven),
+                "{width:?}: {:?}",
+                lfh.refusals
+            );
+            let plain_heap = heaps
+                .heaps
+                .iter()
+                .find(|h| h.base == other)
+                .expect("scanned");
+            assert_eq!(plain_heap.discovery, Discovery::SignatureScan);
+            assert!(plain_heap.refusals.is_empty(), "{:?}", plain_heap.refusals);
+        }
+    }
+
     #[test]
     fn layout_family_names_are_stable() {
         use super::super::LayoutFamily;
