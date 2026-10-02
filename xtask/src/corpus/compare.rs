@@ -416,6 +416,7 @@ pub(crate) struct WriterReport {
 }
 
 impl WriterReport {
+    #[cfg(test)]
     pub(crate) fn differences(&self) -> usize {
         self.suspected_fabricated_zero
             + self.module_fields_differ.values().sum::<usize>()

@@ -65,20 +65,20 @@ pub(crate) fn run_corpus_check(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match check(&o) {
-        Ok((report, failed)) => {
+    match run_check(&o) {
+        Ok((report, failures)) => {
             print!("{report}");
             let path = o.corpus.join("check-report.txt");
             if let Err(e) = std::fs::write(&path, &report) {
                 eprintln!("xtask corpus-check: {}: {e}", path.display());
             }
-            if failed {
-                eprintln!(
-                    "xtask corpus-check: an injected difference was not reported (see above)"
-                );
-                ExitCode::from(1)
-            } else {
+            if failures.is_empty() {
                 ExitCode::SUCCESS
+            } else {
+                for f in &failures {
+                    eprintln!("xtask corpus-check: FAILED: {f}");
+                }
+                ExitCode::from(1)
             }
         }
         Err(e) => {
@@ -112,24 +112,114 @@ pub(crate) struct Totals {
 }
 
 impl Totals {
+    fn compared(&mut self, comparator: &'static str, units: usize) {
+        *self.compared.entry(comparator).or_default() += units;
+    }
+
+    fn skip(&mut self, comparator: &'static str, reason: impl Into<String>) {
+        *self
+            .skipped
+            .entry(comparator)
+            .or_default()
+            .entry(reason.into())
+            .or_default() += 1;
+    }
+
     /// Why the run fails: empty when it passes.
-    pub(crate) fn verdict(&self, _injecting: bool) -> Vec<String> {
-        Vec::new()
+    ///
+    /// - Nothing compared, by any comparator: a run that measured nothing
+    ///   is never a pass.
+    /// - Any flag (a bound the run exceeded).
+    /// - Under `--inject`: every injection that was skipped or not
+    ///   reported, by name, and every comparator that compared units but
+    ///   has no reported injection: a comparator not shown able to fail.
+    pub(crate) fn verdict(&self, injecting: bool) -> Vec<String> {
+        let mut v = Vec::new();
+        if self.compared.values().sum::<usize>() == 0 {
+            v.push("nothing was compared: no comparator compared a single unit".into());
+        }
+        v.extend(self.flags.iter().cloned());
+        if injecting {
+            for (process, comparator, injection, outcome) in &self.injections {
+                match outcome {
+                    InjectOutcome::Reported => {}
+                    InjectOutcome::NotReported => v.push(format!(
+                        "{process}: inject {injection}: {comparator} did not report it"
+                    )),
+                    InjectOutcome::Skipped(reason) => v.push(format!(
+                        "{process}: inject {injection}: {comparator}: SKIPPED: {reason}"
+                    )),
+                }
+            }
+            for (comparator, &units) in &self.compared {
+                let shown = self
+                    .injections
+                    .iter()
+                    .any(|(_, c, _, o)| c == comparator && *o == InjectOutcome::Reported);
+                if units > 0 && !shown {
+                    v.push(format!(
+                        "{comparator}: compared {units} units, but no injection was reported by it"
+                    ));
+                }
+            }
+        }
+        v
+    }
+
+    /// One line per comparator: units compared, skips by reason, and the
+    /// injections reported, not reported and skipped.
+    fn render(&self) -> String {
+        let mut names: std::collections::BTreeSet<&'static str> =
+            self.compared.keys().copied().collect();
+        names.extend(self.skipped.keys().copied());
+        names.extend(self.injections.iter().map(|(_, c, _, _)| *c));
+        let mut s = String::from("\n== totals\n");
+        for name in names {
+            let count = |want: fn(&InjectOutcome) -> bool| {
+                self.injections
+                    .iter()
+                    .filter(|(_, c, _, o)| *c == name && want(o))
+                    .count()
+            };
+            let _ = writeln!(
+                s,
+                "  {name}: {} units compared; skipped {:?}; injections {} reported, {} not reported, {} skipped",
+                self.compared.get(name).copied().unwrap_or(0),
+                self.skipped.get(name).cloned().unwrap_or_default(),
+                count(|o| *o == InjectOutcome::Reported),
+                count(|o| *o == InjectOutcome::NotReported),
+                count(|o| matches!(o, InjectOutcome::Skipped(_))),
+            );
+        }
+        for f in &self.flags {
+            let _ = writeln!(s, "  FLAG: {f}");
+        }
+        s
     }
 }
 
 /// The report and the reasons the run fails.
 fn run_check(o: &Options) -> Result<(String, Vec<String>), String> {
-    let (report, failed) = check(o)?;
-    Ok((
-        report,
-        if failed {
-            vec!["an injection was not reported".into()]
-        } else {
-            Vec::new()
-        },
-    ))
+    let (mut report, totals) = check(o)?;
+    report.push_str(&totals.render());
+    let failures = totals.verdict(!o.inject.is_empty());
+    for f in &failures {
+        let _ = writeln!(report, "  FAILED: {f}");
+    }
+    Ok((report, failures))
 }
+
+// The comparators, by the names the totals and the verdict use.
+const C_TRUTH: &str = "rdex vs HeapWalk";
+const C_OBJECTS: &str = "objects vs truth";
+const C_PROCESS: &str = "modules and threads vs truth";
+const C_CDB: &str = "rdex vs cdb";
+const C_ARBITRATION: &str = "HeapWalk arbitration";
+const C_PAGES: &str = "writer pages";
+const C_ZERO: &str = "fabricated zeros";
+const C_STREAMS: &str = "writer streams";
+const C_MODULES: &str = "writer module identity";
+const C_STABILITY: &str = "stability pair";
 
 /// One dump with everything read for it.
 struct Dump {
@@ -219,14 +309,14 @@ fn cached_cdb(corpus: &Path, dump: &Path, facts: &Facts, refresh: bool) -> Resul
     })
 }
 
-fn check(o: &Options) -> Result<(String, bool), String> {
+fn check(o: &Options) -> Result<(String, Totals), String> {
     let rows = manifest::read(&o.corpus.join("manifest.tsv"))?;
     let mut by_process: BTreeMap<String, Vec<Row>> = BTreeMap::new();
     for r in rows {
         by_process.entry(r.process.clone()).or_default().push(r);
     }
     let mut out = String::new();
-    let mut failed = false;
+    let mut totals = Totals::default();
     let _ = writeln!(
         out,
         "corpus-check: {} processes, {} dumps (counts only)",
@@ -264,17 +354,21 @@ fn check(o: &Options) -> Result<(String, bool), String> {
                 Some(truth::read(&text).map_err(|e| format!("{t}: {e}"))?)
             }
         };
-        process_report(&mut out, process, &dumps, truth.as_ref());
+        process_report(&mut out, &mut totals, process, &dumps, truth.as_ref());
         for &what in &o.inject {
-            if !injection_report(&mut out, &dumps, truth.as_ref(), what) {
-                failed = true;
-            }
+            injection_report(&mut out, &mut totals, process, &dumps, truth.as_ref(), what);
         }
     }
-    Ok((out, failed))
+    Ok((out, totals))
 }
 
-fn process_report(out: &mut String, process: &str, dumps: &[Dump], truth: Option<&Truth>) {
+fn process_report(
+    out: &mut String,
+    totals: &mut Totals,
+    process: &str,
+    dumps: &[Dump],
+    truth: Option<&Truth>,
+) {
     let _ = writeln!(out, "\n== {process}: {} dumps", dumps.len());
     if let Some(t) = truth {
         let mut storage: BTreeMap<&str, usize> = BTreeMap::new();
@@ -325,6 +419,10 @@ fn process_report(out: &mut String, process: &str, dumps: &[Dump], truth: Option
         }
         if let Some(t) = truth {
             let r = compare::rdex_vs_truth(f, t);
+            totals.compared(C_TRUTH, r.blocks_compared);
+            if r.blocks_compared == 0 {
+                totals.skip(C_TRUTH, "the dump holds none of the truth's heaps");
+            }
             let _ = writeln!(
                 out,
                 "     rdex vs HeapWalk: {}/{} heaps found, {} blocks compared, {} matched, {} state, {} size, {} missing in rdex, {} extra in rdex, {} unstable left out => {} differences",
@@ -339,11 +437,16 @@ fn process_report(out: &mut String, process: &str, dumps: &[Dump], truth: Option
                 r.unstable,
                 r.differences()
             );
-            let _ = writeln!(out, "     objects: {}", objects_line(f, t));
-            let _ = writeln!(out, "     modules and threads: {}", process_line(f, t));
+            let (line, units) = objects_line(f, t);
+            totals.compared(C_OBJECTS, units);
+            let _ = writeln!(out, "     objects: {line}");
+            let (line, units) = process_line(f, t);
+            totals.compared(C_PROCESS, units);
+            let _ = writeln!(out, "     modules and threads: {line}");
         }
         match &d.cdb {
             Err(reason) => {
+                totals.skip(C_CDB, reason.clone());
                 let _ = writeln!(out, "     rdex vs cdb: SKIPPED: {reason}");
             }
             Ok(CdbView {
@@ -352,6 +455,15 @@ fn process_report(out: &mut String, process: &str, dumps: &[Dump], truth: Option
                 listed_by_rdex,
             }) => {
                 let r = compare::rdex_vs_cdb(f, listed, walk);
+                totals.compared(
+                    C_CDB,
+                    r.blocks_matched + r.state_differs + r.size_differs + r.only_rdex + r.only_cdb,
+                );
+                for (reason, n) in &r.skipped {
+                    for _ in 0..*n {
+                        totals.skip(C_CDB, format!("heap: {reason}"));
+                    }
+                }
                 let _ = writeln!(
                     out,
                     "     rdex vs cdb: {} heaps {}, {} compared, {} only cdb, {} only rdex; {} blocks matched, {} state {:?}, {} size, {} only rdex {:?}, {} only cdb {:?}; explained: {} segment headers only cdb, states {:?}; cdb read errors {}, unparsed {}; skipped {:?} => {} differences",
@@ -386,15 +498,16 @@ fn process_report(out: &mut String, process: &str, dumps: &[Dump], truth: Option
                         r.heaps_only_rdex_unlisted
                     );
                 }
-                if let Some(t) = truth
-                    && r.state_differs + r.only_rdex + r.only_cdb > 0
-                {
+                if let Some(t) = truth {
                     let a = compare::arbitrate(f, walk, t);
-                    let _ = writeln!(
-                        out,
-                        "     HeapWalk arbitrates rdex vs cdb: rdex right {}, cdb right {}, neither {}, unjudged {}",
-                        a.rdex_right, a.cdb_right, a.neither, a.unjudged
-                    );
+                    totals.compared(C_ARBITRATION, a.rdex_right + a.cdb_right + a.neither);
+                    if r.state_differs + r.only_rdex + r.only_cdb > 0 {
+                        let _ = writeln!(
+                            out,
+                            "     HeapWalk arbitrates rdex vs cdb: rdex right {}, cdb right {}, neither {}, unjudged {}",
+                            a.rdex_right, a.cdb_right, a.neither, a.unjudged
+                        );
+                    }
                 }
             }
         }
@@ -410,6 +523,10 @@ fn process_report(out: &mut String, process: &str, dumps: &[Dump], truth: Option
                 t0.label, t2.label, t0.label
             );
             for r in compare::writers(&all, (&t0.facts, &t2.facts), &t0.facts) {
+                totals.compared(C_PAGES, r.pages);
+                totals.compared(C_ZERO, r.suspected_fabricated_zero + r.zero_unstable);
+                totals.compared(C_STREAMS, all.len());
+                totals.compared(C_MODULES, t0.facts.modules.len());
                 let _ = writeln!(
                     out,
                     "     {}: {} pages, {} only here, {} lacking of the union; streams lacking {:?}, only here {:?}; suspected fabricated zero pages {} ({} unstable left out); modules lacking {}, identity fields differing {:?}",
@@ -427,12 +544,16 @@ fn process_report(out: &mut String, process: &str, dumps: &[Dump], truth: Option
             }
         }
         _ => {
+            for c in [C_PAGES, C_ZERO, C_STREAMS, C_MODULES] {
+                totals.skip(c, "no t0 and t2 brackets");
+            }
             let _ = writeln!(out, "  writers: SKIPPED: no t0 and t2 brackets");
         }
     }
     match (at("t0"), at("t1")) {
         (Some(a), Some(b)) => {
             let s = compare::stability(&a.facts, &b.facts);
+            totals.compared(C_STABILITY, s.blocks_compared);
             let _ = writeln!(
                 out,
                 "  stability pair {} / {}: {} heaps differ, {} blocks compared, {} blocks differ, {} whole pages differ",
@@ -445,6 +566,7 @@ fn process_report(out: &mut String, process: &str, dumps: &[Dump], truth: Option
             );
         }
         _ => {
+            totals.skip(C_STABILITY, "no t0 and t1");
             let _ = writeln!(out, "  stability pair: SKIPPED: no t0 and t1");
         }
     }
@@ -459,7 +581,7 @@ fn one_side(m: &BTreeMap<(String, &'static str), usize>, side: &str) -> BTreeMap
 
 /// The truth's modules (by base and size) and threads against one dump's,
 /// and the heaps rdex found beyond `GetProcessHeaps`'s list.
-fn process_line(f: &Facts, t: &Truth) -> String {
+fn process_line(f: &Facts, t: &Truth) -> (String, usize) {
     let modules = t
         .modules
         .iter()
@@ -488,15 +610,25 @@ fn process_line(f: &Facts, t: &Truth) -> String {
         }
     }
     let other_world = f.heaps.iter().filter(|h| h.width != width).count();
-    format!(
+    let units = if f.modules.is_empty() {
+        0
+    } else {
+        t.modules.len()
+    } + if f.threads.is_empty() {
+        0
+    } else {
+        t.threads.len()
+    };
+    let line = format!(
         "{modules}/{} of the truth's modules, {extra_modules} more in the dump; {threads}/{} of its threads, {extra_threads} more; heaps of its world beyond GetProcessHeaps {beyond:?}; {other_world} heaps of the other world",
         t.modules.len(),
         t.threads.len()
-    )
+    );
+    (line, units)
 }
 
 /// The object set against one dump, counts only: what K2 will start from.
-fn objects_line(f: &Facts, t: &Truth) -> String {
+fn objects_line(f: &Facts, t: &Truth) -> (String, usize) {
     let width = compare::truth_width(t);
     let block_with = |address: u64, state: &str| {
         f.blocks.iter().any(|b| {
@@ -584,95 +716,151 @@ fn objects_line(f: &Facts, t: &Truth) -> String {
         .iter()
         .filter(|d| f.words.get(&d.address) == Some(&Some(d.value)))
         .count();
-    format!(
+    let units = intact + changed + (t.freed.len() - freed_absent);
+    let line = format!(
         "{} live ({intact} with every vptr as recorded, {changed} changed, {absent} not captured; {in_busy}/{heap_objects} heap objects inside a busy rdex block), {} freed ({stale} with a stale vptr surviving, {stale_own} of them the class's own; {freed_absent} not captured; {in_free} inside a free rdex block, {reused} inside a busy one), {decoys}/{} decoys captured as written",
         t.objects.len(),
         t.freed.len(),
         t.decoys.len()
-    )
+    );
+    (line, units)
 }
 
-/// One injection against the live facts of one process: true when every
-/// comparator it targets reported it.
+/// One injection against the live facts of one process, every comparator
+/// it targets recorded in `totals`: reported, not reported, or skipped with
+/// its reason (which fails the run under `--inject`, by name).
 fn injection_report(
     out: &mut String,
+    totals: &mut Totals,
+    process: &str,
     dumps: &[Dump],
     truth: Option<&Truth>,
     what: Injection,
-) -> bool {
+) {
     let at = |m: &str| dumps.iter().position(|d| d.row.moment == m);
-    let mut ok = true;
-    let mut line = |out: &mut String, comparator: &str, before: usize, after: usize| {
-        let caught = after > before;
-        ok &= caught;
-        let _ = writeln!(
-            out,
-            "  inject {}: {comparator}: {before} -> {after} differences: {}",
-            what.name(),
-            if caught { "REPORTED" } else { "NOT REPORTED" }
-        );
+    let mut record =
+        |out: &mut String, comparator: &'static str, outcome: InjectOutcome, detail: String| {
+            let _ = writeln!(
+                out,
+                "  inject {}: {comparator}: {detail}{}",
+                what.name(),
+                match &outcome {
+                    InjectOutcome::Reported => "REPORTED".to_string(),
+                    InjectOutcome::NotReported => "NOT REPORTED".to_string(),
+                    InjectOutcome::Skipped(r) => format!("SKIPPED: {r}"),
+                }
+            );
+            totals
+                .injections
+                .push((process.to_string(), comparator, what.name(), outcome));
+        };
+    let moved = |before: usize, after: usize| {
+        (
+            if after > before {
+                InjectOutcome::Reported
+            } else {
+                InjectOutcome::NotReported
+            },
+            format!("{before} -> {after}: "),
+        )
     };
     match what {
         Injection::DropBlock | Injection::FlipState => {
             let Some(i) = at("t0") else {
-                let _ = writeln!(out, "  inject {}: SKIPPED: no t0 dump", what.name());
-                return true;
+                for c in [C_TRUTH, C_CDB, C_STABILITY] {
+                    record(
+                        out,
+                        c,
+                        InjectOutcome::Skipped("no t0 dump".into()),
+                        String::new(),
+                    );
+                }
+                return;
             };
             let base = &dumps[i];
             let mut f = base.facts.clone();
             let Some(done) = compare::inject(what, &mut f, None) else {
-                let _ = writeln!(out, "  inject {}: SKIPPED: no eligible block", what.name());
-                return true;
+                for c in [C_TRUTH, C_STABILITY] {
+                    record(
+                        out,
+                        c,
+                        InjectOutcome::Skipped("no eligible block".into()),
+                        String::new(),
+                    );
+                }
+                return;
             };
             let _ = writeln!(out, "  inject {} into {}: {done}", what.name(), base.label);
             if let Some(t) = truth {
-                line(
-                    out,
-                    "rdex vs HeapWalk",
+                let (o, d) = moved(
                     compare::rdex_vs_truth(&base.facts, t).differences(),
                     compare::rdex_vs_truth(&f, t).differences(),
                 );
+                record(out, C_TRUTH, o, d);
             }
-            if let Ok(CdbView { listed, walk, .. }) = &base.cdb {
-                // A block of a heap cdb walked: the comparator is shown a
-                // difference it can see, not one in a heap it skips.
-                let walked = |b: &BlockFact| {
-                    walk.get(&b.heap)
-                        .is_some_and(|h| h.skip.is_none() && !h.blocks.is_empty())
-                };
-                let mut g = base.facts.clone();
-                match compare::inject_where(what, &mut g, None, &walked) {
-                    Some(done) => {
-                        let _ = writeln!(out, "  inject {} for cdb: {done}", what.name());
-                        line(
+            match &base.cdb {
+                Ok(CdbView { listed, walk, .. }) => {
+                    // A block of a heap cdb walked: the comparator is shown a
+                    // difference it can see, not one in a heap it skips.
+                    let walked = |b: &BlockFact| {
+                        walk.get(&b.heap)
+                            .is_some_and(|h| h.skip.is_none() && !h.blocks.is_empty())
+                    };
+                    let mut g = base.facts.clone();
+                    match compare::inject_where(what, &mut g, None, &walked) {
+                        Some(done) => {
+                            let _ = writeln!(out, "  inject {} for cdb: {done}", what.name());
+                            let (o, d) = moved(
+                                compare::rdex_vs_cdb(&base.facts, listed, walk).differences(),
+                                compare::rdex_vs_cdb(&g, listed, walk).differences(),
+                            );
+                            record(out, C_CDB, o, d);
+                        }
+                        None => record(
                             out,
-                            "rdex vs cdb",
-                            compare::rdex_vs_cdb(&base.facts, listed, walk).differences(),
-                            compare::rdex_vs_cdb(&g, listed, walk).differences(),
-                        );
-                    }
-                    None => {
-                        let _ = writeln!(
-                            out,
-                            "  inject {}: rdex vs cdb: SKIPPED: no block in a heap cdb walked",
-                            what.name()
-                        );
+                            C_CDB,
+                            InjectOutcome::Skipped("no block in a heap cdb walked".into()),
+                            String::new(),
+                        ),
                     }
                 }
-            }
-            if let Some(j) = at("t1") {
-                line(
+                Err(reason) => record(
                     out,
-                    "stability pair",
-                    compare::stability(&base.facts, &dumps[j].facts).blocks_differ,
-                    compare::stability(&f, &dumps[j].facts).blocks_differ,
-                );
+                    C_CDB,
+                    InjectOutcome::Skipped(format!("no cdb view of {}: {reason}", base.label)),
+                    String::new(),
+                ),
+            }
+            match at("t1") {
+                Some(j) => {
+                    let (o, d) = moved(
+                        compare::stability(&base.facts, &dumps[j].facts).blocks_differ,
+                        compare::stability(&f, &dumps[j].facts).blocks_differ,
+                    );
+                    record(out, C_STABILITY, o, d);
+                }
+                None => record(
+                    out,
+                    C_STABILITY,
+                    InjectOutcome::Skipped("no t1 dump".into()),
+                    String::new(),
+                ),
             }
         }
         Injection::ZeroPage | Injection::DropStream | Injection::ChangeCv => {
+            let comparator = match what {
+                Injection::ZeroPage => C_ZERO,
+                Injection::DropStream => C_STREAMS,
+                _ => C_MODULES,
+            };
             let (Some(t0), Some(t2)) = (at("t0"), at("t2")) else {
-                let _ = writeln!(out, "  inject {}: SKIPPED: no brackets", what.name());
-                return true;
+                record(
+                    out,
+                    comparator,
+                    InjectOutcome::Skipped("no t0 and t2 brackets".into()),
+                    String::new(),
+                );
+                return;
             };
             // The first writer between the brackets that has something
             // eligible.
@@ -688,12 +876,15 @@ fn injection_report(
                 }
             }
             let Some((i, f, done)) = chosen else {
-                let _ = writeln!(
+                record(
                     out,
-                    "  inject {}: SKIPPED: no writer between the brackets has an eligible fact",
-                    what.name()
+                    comparator,
+                    InjectOutcome::Skipped(
+                        "no writer between the brackets has an eligible fact".into(),
+                    ),
+                    String::new(),
                 );
-                return true;
+                return;
             };
             let _ = writeln!(
                 out,
@@ -718,13 +909,13 @@ fn injection_report(
                 match what {
                     Injection::ZeroPage => mine.suspected_fabricated_zero,
                     Injection::DropStream => mine.streams_lacking.len(),
-                    _ => mine.differences(),
+                    _ => mine.module_fields_differ.values().sum::<usize>() + mine.modules_lacking,
                 }
             };
-            line(out, "writer vs writer", score(&dumps[i].facts), score(&f));
+            let (o, d) = moved(score(&dumps[i].facts), score(&f));
+            record(out, comparator, o, d);
         }
     }
-    ok
 }
 
 #[cfg(test)]
@@ -774,20 +965,31 @@ mod tests {
         ));
         let v = t.verdict(true);
         assert!(
-            v.iter().any(|f| f.contains("rdex vs cdb") && f.contains("no cdb view")),
+            v.iter()
+                .any(|f| f.contains("rdex vs cdb") && f.contains("no cdb view")),
             "{v:?}"
         );
         // Reported for one comparator, never tried for another that ran.
         let mut t = Totals::default();
         t.compared.insert("rdex vs cdb", 10);
         t.compared.insert("stability pair", 10);
-        t.injections.push(("p".into(), "rdex vs cdb", "drop-block", InjectOutcome::Reported));
+        t.injections.push((
+            "p".into(),
+            "rdex vs cdb",
+            "drop-block",
+            InjectOutcome::Reported,
+        ));
         let v = t.verdict(true);
         assert!(v.iter().any(|f| f.contains("stability pair")), "{v:?}");
         // A comparator that did not report its injection.
         let mut t = Totals::default();
         t.compared.insert("rdex vs cdb", 10);
-        t.injections.push(("p".into(), "rdex vs cdb", "drop-block", InjectOutcome::NotReported));
+        t.injections.push((
+            "p".into(),
+            "rdex vs cdb",
+            "drop-block",
+            InjectOutcome::NotReported,
+        ));
         assert!(!t.verdict(true).is_empty());
     }
 
@@ -796,7 +998,11 @@ mod tests {
     #[test]
     fn without_inject_the_run_fails_only_on_nothing_compared_or_a_flag() {
         let mut t = Totals::default();
-        assert!(t.verdict(false).iter().any(|f| f.contains("nothing was compared")));
+        assert!(
+            t.verdict(false)
+                .iter()
+                .any(|f| f.contains("nothing was compared"))
+        );
         t.compared.insert("rdex vs HeapWalk", 1);
         assert!(t.verdict(false).is_empty());
         t.flags.push("unstable pages over the bound".into());
