@@ -107,7 +107,13 @@ pub(crate) fn run(cdb: &Path, args: &[String], out: &Path, timeout: Duration) ->
     let started = Instant::now();
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => return RunOutcome::Finished,
+            Ok(Some(status)) => {
+                return match status.code() {
+                    Some(0) => RunOutcome::Finished,
+                    Some(code) => RunOutcome::Failed(code),
+                    None => RunOutcome::Failed(-1),
+                };
+            }
             Ok(None) => {}
             Err(e) => {
                 let _ = child.kill();
@@ -255,8 +261,11 @@ pub(crate) struct CdbHeap {
 
 /// Whether the walk script ran to its end: its `RDEX-CDB-HEAP end` marker
 /// was echoed. A walk without it was cut short.
-pub(crate) fn walk_complete(_text: &str) -> bool {
-    true
+pub(crate) fn walk_complete(text: &str) -> bool {
+    let end = format!("{MARKER} end");
+    text.lines()
+        .filter(|l| l.len() <= MAX_LINE)
+        .any(|l| l.trim() == end)
 }
 
 /// The walk of every heap between the script's markers, by heap address.

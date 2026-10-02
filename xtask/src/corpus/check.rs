@@ -284,6 +284,9 @@ fn cached_cdb(corpus: &Path, dump: &Path, facts: &Facts, refresh: bool) -> Resul
     let listed_by_rdex = found.is_some_and(|k| k.ends_with("list=rdex"));
     let list = cdb::read_bounded(&with_ext(dump, ".cdb-list.txt"))?;
     let walk_text = cdb::read_bounded(&with_ext(dump, ".cdb-walk.txt"))?;
+    if !cdb::walk_complete(&walk_text) {
+        return Err("cdb's walk was cut short: no end marker".into());
+    }
     if cdb::lacks_ntdll_symbols(&list) {
         return Err("cdb found no symbols for ntdll".into());
     }

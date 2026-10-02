@@ -815,6 +815,9 @@ pub(crate) fn cdb_heaps_with(
         with(".cdb-key.txt"),
         with(".cdb-skip.txt"),
     );
+    // The key goes first and is written last: a refresh that fails
+    // part-way leaves no key, so the old text is never read as its answer.
+    let _ = std::fs::remove_file(&key);
     let _ = std::fs::remove_file(&skip);
     let symbols = cdb::symbol_path(corpus);
 
@@ -861,6 +864,11 @@ pub(crate) fn cdb_heaps_with(
     args.extend(["-cf".into(), script.display().to_string()]);
     if let Some(reason) = cdb::run(exe, &args, &walk, CDB_TIMEOUT).skip_reason() {
         return note(reason);
+    }
+    match cdb::read_bounded(&walk) {
+        Ok(text) if cdb::walk_complete(&text) => {}
+        Ok(_) => return note("the walk was cut short: no end marker".into()),
+        Err(e) => return note(e),
     }
     let _ = std::fs::write(&key, format!("{sha256}\t{symbols}\tlist={source}"));
 }
@@ -1083,7 +1091,7 @@ mod tests {
         let dump = dir.join("x.dmp");
         std::fs::write(&dump, b"MDMP").unwrap();
         let key = dir.join("x.dmp.cdb-key.txt");
-        std::fs::write(&key, "stale	key").unwrap();
+        std::fs::write(&key, "stale key").unwrap();
         cdb_heaps_with(&dir.join("no-cdb.exe"), &dir, &dump, "ab", &[]);
         assert!(!key.exists(), "the stale key survived a failed refresh");
         assert!(
