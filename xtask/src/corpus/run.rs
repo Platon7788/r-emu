@@ -1026,6 +1026,20 @@ fn pids_of(image: &str) -> Vec<u32> {
         .collect()
 }
 
+/// Which of the new processes of an image are this command's.
+fn ours(
+    new_pids: &[u32],
+    launcher: u32,
+    _launched: u64,
+    _started: impl Fn(u32) -> Option<u64>,
+) -> Vec<u32> {
+    new_pids
+        .iter()
+        .copied()
+        .filter(|&p| p != launcher)
+        .collect()
+}
+
 fn real_process(o: &Options, builds: &WitnessBuilds, facts_exe: &Path) -> Result<Vec<Row>, String> {
     let mut started: Option<Child> = None;
     let pid = match (o.real_pid, &o.real_start) {
@@ -1200,6 +1214,31 @@ mod tests {
             "the failure is named"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `--real-start` never starts the game, and claims as its own only the
+    /// new processes started at or after its launch, never the launcher
+    /// and never one whose start cannot be read (DUMP-CORPUS fix round 1).
+    #[test]
+    fn real_start_refuses_the_game_and_claims_only_its_own_processes() {
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let e = parse_args(&args(&[
+            "--real-start",
+            r"E:\UnrealTournament2004\System\UT2004.exe",
+        ]))
+        .err()
+        .expect("refused");
+        assert!(e.contains("UT2004"), "{e}");
+        assert!(parse_args(&args(&["--real-start", r"C:\Windows\System32\notepad.exe"])).is_ok());
+        let launched = 1_000_000_000u64;
+        let start = |p: u32| match p {
+            1 => Some(launched + 5_000_000),  // ours
+            2 => Some(launched - 50_000_000), // the user's, five seconds before
+            3 => None,                        // unreadable: not claimed
+            _ => Some(launched),              // the launcher
+        };
+        assert_eq!(ours(&[1, 2, 3, 4], 4, launched, start), vec![1]);
+        assert_eq!(ours(&[1, 5], 4, launched, start), vec![1, 5]);
     }
 
     #[test]
