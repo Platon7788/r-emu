@@ -723,6 +723,17 @@ mod edges {
             (second.base, second.first_block, second.end),
             (SEGMENT2, SEGMENT2 + 0x1_0000, SEGMENT2 + 256 * 0x1_0000)
         );
+        // Each page segment's descriptors are its header.
+        for (base, first) in [
+            (SEGMENT, SEGMENT + 2 * PAGE),
+            (SEGMENT2, SEGMENT2 + 0x1_0000),
+        ] {
+            assert!(
+                h.gaps
+                    .iter()
+                    .any(|g| (g.start, g.end, g.kind) == (base, first, HeapGapKind::SegmentHeader))
+            );
+        }
         let s = h.segments[0];
         assert_eq!(
             (s.base, s.first_block, s.end),
@@ -1211,6 +1222,32 @@ mod edges {
         );
     }
 
+    /// The options' LFH-candidate ceiling, reached, is said with the
+    /// candidates the most constrained subsegment admits.
+    #[test]
+    fn the_lfh_candidate_ceiling_is_said_by_name() {
+        let (memory, _) = lay_out(&base_model());
+        let limits = crate::dump_heap::HeapWalkLimits::new().with_max_lfh_key_candidates(0);
+        let heaps = crate::dump_heap::walk_bytes_with_limits(&memory, None, &ntdll(), &limits);
+        let reached = heap(&heaps).refusals.iter().find_map(|r| match r.reason {
+            HeapRefusalReason::LimitReached {
+                limit: crate::dump_heap::HeapLimit::LfhKeyCandidates,
+                reached,
+            } => Some((r.at, reached)),
+            _ => None,
+        });
+        assert!(
+            matches!(reached, Some((Some(LFH0), n)) if n >= 1),
+            "{reached:?}"
+        );
+        assert!(
+            !heap(&heaps)
+                .blocks
+                .iter()
+                .any(|b| b.proof == crate::dump_heap::BlockProof::SegmentLfhBitmap)
+        );
+    }
+
     /// The LFH key search asks the probe between candidates (review
     /// minor).
     #[test]
@@ -1349,5 +1386,16 @@ mod more {
                 .iter()
                 .any(|r| matches!(r.reason, HeapRefusalReason::LimitReached { .. }))
         );
+        // The tree's node ceiling: one node is walked, the second is the
+        // ceiling, named with the count.
+        let limits = crate::dump_heap::HeapWalkLimits::new().with_max_list_nodes(1);
+        let heaps = crate::dump_heap::walk_bytes_with_limits(&memory, None, &ntdll(), &limits);
+        assert_eq!(large(&heaps), 1);
+        assert!(heap(&heaps).refusals.iter().any(|r| r.reason
+            == HeapRefusalReason::LimitReached {
+                limit: crate::dump_heap::HeapLimit::ListNodes,
+                reached: 1,
+            }
+            && r.at == Some(second)));
     }
 }

@@ -281,10 +281,10 @@ pub(crate) fn derive_lfh_key_capped(
         if !ranges.iter().all(|r| r.admits(key)) {
             continue;
         }
-        match found {
-            None => found = Some(key),
-            Some(other) if other != key => return Ok(LfhKey::NotProven),
-            Some(_) => {}
+        // A seed's candidates are distinct keys, so a second one admitted
+        // is a second key.
+        if found.replace(key).is_some() {
+            return Ok(LfhKey::NotProven);
         }
     }
     Ok(found.map_or(LfhKey::NotProven, LfhKey::Proven))

@@ -1259,16 +1259,23 @@ pub fn walk_dump_heaps(
     loader: &MinidumpLoader<'_>,
     options: &HeapWalkOptions,
 ) -> Result<DumpHeaps, Cancelled> {
-    use minidump::{MinidumpModuleList, MinidumpThreadList};
+    use minidump::MinidumpThreadList;
     let memory = MinidumpMemory::new(loader.get_dump());
-    let dump = loader.get_dump();
-    let tebs: Vec<u64> = match dump.get_stream::<MinidumpThreadList>() {
+    let tebs: Vec<u64> = match loader.get_dump().get_stream::<MinidumpThreadList>() {
         Ok(list) => list.threads.iter().map(|t| t.raw.teb).collect(),
         Err(_) => Vec::new(),
     };
-    // The version and timestamp the dump recorded, by base.
+    let modules = module_records(loader);
+    let checkpoint = options.checkpoint();
+    discover::walk_all(&memory, &tebs, &modules, &options.limits, &checkpoint)
+}
+
+/// The loader's modules with the version and timestamp the dump recorded
+/// for each (matched by base).
+fn module_records(loader: &MinidumpLoader<'_>) -> Vec<ModuleRecord> {
+    use minidump::MinidumpModuleList;
     let recorded: std::collections::HashMap<u64, (Option<[u16; 4]>, u32)> =
-        match dump.get_stream::<MinidumpModuleList>() {
+        match loader.get_dump().get_stream::<MinidumpModuleList>() {
             Ok(list) => list
                 .iter()
                 .map(|m| {
@@ -1284,7 +1291,7 @@ pub fn walk_dump_heaps(
                 .collect(),
             Err(_) => std::collections::HashMap::new(),
         };
-    let modules: Vec<ModuleRecord> = loader
+    loader
         .list_modules()
         .into_iter()
         .map(|(path, base, size)| {
@@ -1299,9 +1306,20 @@ pub fn walk_dump_heaps(
                 timestamp,
             }
         })
-        .collect();
-    let checkpoint = options.checkpoint();
-    discover::walk_all(&memory, &tebs, &modules, &options.limits, &checkpoint)
+        .collect()
+}
+
+/// `(path, version, timestamp)` of every module the dump lists, as the walk
+/// reads them for its build gate. **A test hook** for the host oracle,
+/// `#[doc(hidden)]`, not in `rdex::facts`.
+#[doc(hidden)]
+pub fn module_identities(
+    loader: &MinidumpLoader<'_>,
+) -> Vec<(String, Option<[u16; 4]>, Option<u32>)> {
+    module_records(loader)
+        .into_iter()
+        .map(|m| (m.path, m.version, m.timestamp))
+        .collect()
 }
 
 /// The same walk over captured regions given as `(start, bytes)`, a TEB

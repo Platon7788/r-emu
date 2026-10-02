@@ -260,6 +260,20 @@ fn compare(label: &str, width: HeapWidth, witness: &Witness, dump: &Path, writer
     let started = std::time::Instant::now();
     let heaps = walk_dump_heaps(&loader, &HeapWalkOptions::new()).expect("no probe, no cancel");
     let elapsed = started.elapsed();
+    // The build gate's input: the dump records this host's ntdll as build
+    // 26100 with a timestamp (dbghelp writes 6.2 for its major and minor,
+    // other writers 10.0).
+    let ntdlls: Vec<_> = rdex::dump_heap::module_identities(&loader)
+        .into_iter()
+        .filter(|(path, ..)| path.to_ascii_lowercase().ends_with("ntdll.dll"))
+        .collect();
+    assert!(!ntdlls.is_empty(), "{label}: the dump lists no ntdll");
+    for (path, version, timestamp) in &ntdlls {
+        assert!(
+            matches!(version, Some([6 | 10, 0 | 2, 26100, _])) && timestamp.is_some(),
+            "{label}: {path}: version {version:?}, timestamp {timestamp:?}"
+        );
+    }
     let mut differences = 0usize;
     let mut report = |what: &str, detail: String| {
         differences += 1;

@@ -1329,6 +1329,37 @@ mod nt_lfh {
         }
     }
 
+    /// An `_LFH_HEAP` that does not name its heap back is refused at its
+    /// own address, before any subsegment is looked at.
+    #[test]
+    fn a_front_end_that_does_not_name_its_heap_is_refused_at_itself() {
+        for width in [HeapWidth::Bits32, HeapWidth::Bits64] {
+            let layout = layout_of(width);
+            let (mut laid, _, _) = laid(width, Break::Nothing);
+            let lfh = if layout.ptr == 8 { META64 } else { META32 };
+            put_ptr(
+                &mut laid.memory,
+                layout,
+                lfh + layout.lfh_heap,
+                laid.base + 0x10,
+            );
+            let heaps = walk(&laid);
+            let heap = heaps
+                .heaps
+                .iter()
+                .find(|h| h.base == laid.base)
+                .expect("found");
+            assert!(
+                heap.refusals
+                    .iter()
+                    .any(|r| r.reason == HeapRefusalReason::SubsegmentInvalid && r.at == Some(lfh)),
+                "{width:?}: {:?}",
+                heap.refusals
+            );
+            assert!(lfh_blocks(&heaps, laid.base).is_empty());
+        }
+    }
+
     #[test]
     fn layout_family_names_are_stable() {
         use super::super::LayoutFamily;
@@ -1780,6 +1811,52 @@ mod nt_lfh_multi {
             .any(|r| r.reason == reason && r.at == Some(at))
     }
 
+    /// Two subsegments agreeing are a key without a second proof: every
+    /// block of both is busy (no free slot carries the bare mark) and both
+    /// walk. A units count of zero is no subsegment.
+    #[test]
+    fn two_votes_are_a_key_and_a_zero_block_size_is_no_subsegment() {
+        for width in [HeapWidth::Bits32, HeapWidth::Bits64] {
+            let layout = layout_of(width);
+            let (two, subs) = laid(width, &[spec(12), spec(20)]);
+            let heaps = walk(&two);
+            assert_eq!(lfh_count(&heaps, two.base, subs[0].0), 12, "{width:?}");
+            assert_eq!(lfh_count(&heaps, two.base, subs[1].0), 20, "{width:?}");
+            let heap = heaps
+                .heaps
+                .iter()
+                .find(|h| h.base == two.base)
+                .expect("found");
+            assert!(heap.refusals.is_empty(), "{width:?}: {:?}", heap.refusals);
+            for (units, count) in [(0u16, 12u16), (4, 0)] {
+                let (mut laid, subs) = laid(width, &[spec(12), spec(20), spec(9)]);
+                let ss = subs[2].0;
+                laid.memory
+                    .write(ss + layout.ss_block_size, &units.to_le_bytes());
+                laid.memory
+                    .write(ss + layout.ss_block_count, &count.to_le_bytes());
+                put_ptr(
+                    &mut laid.memory,
+                    layout,
+                    subs[2].1 + layout.ud_bitmap_size,
+                    u64::from(count),
+                );
+                let heaps = walk(&laid);
+                assert_eq!(
+                    lfh_count(&heaps, laid.base, ss),
+                    0,
+                    "{width:?} {units} {count}"
+                );
+                assert!(refused_at(
+                    &heaps,
+                    laid.base,
+                    HeapRefusalReason::SubsegmentInvalid,
+                    ss
+                ));
+            }
+        }
+    }
+
     #[test]
     fn a_subsegment_whose_offsets_the_key_does_not_place_is_refused() {
         for width in [HeapWidth::Bits32, HeapWidth::Bits64] {
@@ -2020,8 +2097,10 @@ mod nt_more {
         let head = laid.base + layout.virtual_allocd_blocks;
         let m = &mut laid.memory;
         // Two alike, so a budget of one fewer than the walk needs can show
-        // whether each one is counted.
-        let second = vae + 0x100;
+        // whether each one is counted; the second far enough away that the
+        // two ranges do not overlap (each is claimed).
+        let second = meta(width) + 0x20_0000 + 0x100;
+        m.map(meta(width) + 0x20_0000, vec![0; 0x1000]);
         put_ptr(m, layout, head, vae);
         put_ptr(m, layout, head + layout.ptr, second);
         put_ptr(m, layout, vae, second);
@@ -2082,6 +2161,19 @@ mod nt_more {
                     == HeapRefusalReason::VirtualBlockInvalid
                     && r.at == Some(vae)));
             }
+            // A virtual block inside another's committed range is refused,
+            // not reported over the same bytes.
+            let (laid, vae) = with_virtual(width, 0x40_0000, vae_size, 0x09);
+            let heaps = walk(&laid);
+            let heap = heap_of(&heaps, laid.base);
+            let second = vae + 0x20_0000;
+            assert!(heap.blocks.iter().any(|b| b.address == vae));
+            assert!(!heap.blocks.iter().any(|b| b.address == second));
+            assert!(
+                heap.refusals
+                    .iter()
+                    .any(|r| r.reason == HeapRefusalReason::RangeOverlap && r.at == Some(second))
+            );
             // The budget counts a virtual block.
             let (laid, vae) = with_virtual(width, 0x10_1000, vae_size, 0x09);
             let full = walk(&laid).blocks().count();
@@ -2091,7 +2183,7 @@ mod nt_more {
                 &laid.modules,
                 full - 1,
             );
-            assert!(heaps.blocks().count() < full);
+            assert_eq!(heaps.blocks().count(), full - 1);
             let heaps = crate::dump_heap::walk_bytes_with_budget(
                 &laid.memory,
                 Some(laid.teb),
@@ -2653,6 +2745,11 @@ mod facade {
                 heaps.refusals
             );
             assert_eq!(heap_of(&heaps, laid.base).discovery, Discovery::ProcessHeap);
+            // Exactly the ceiling: searched (the other headers are zeros).
+            let mut laid = lay_out(&plain(width));
+            laid.memory.write(ntdll + 0x86, &96u16.to_le_bytes());
+            let heaps = walk(&laid);
+            assert_eq!(heap_of(&heaps, laid.base).discovery, Discovery::HeapList);
             // The list head is 0x100 into a 0x1000-byte section.
             let laid = lay_out(&plain(width));
             let limits = HeapWalkLimits::new().with_max_list_search_bytes(0x40);
@@ -2721,6 +2818,198 @@ mod facade {
                 "a probe answering true at poll {stop_at} of {many}"
             );
         }
+    }
+
+    /// Each ceiling of `HeapWalkLimits` is its own, read back as set, with
+    /// the `rdex::limits` defaults; a list's cap is the smaller of its own
+    /// ceiling and the list-node one, named for the one that binds.
+    #[test]
+    fn the_limits_read_back_and_a_list_cap_names_the_binding_ceiling() {
+        use crate::limits::*;
+        let d = HeapWalkLimits::new();
+        assert_eq!(
+            (
+                d.max_heaps(),
+                d.max_segments(),
+                d.max_list_nodes(),
+                d.max_blocks(),
+                d.max_list_search_bytes(),
+                d.max_lfh_key_candidates(),
+            ),
+            (
+                MAX_HEAPS,
+                MAX_HEAP_SEGMENTS,
+                MAX_HEAP_LIST_NODES,
+                MAX_HEAP_BLOCKS,
+                MAX_HEAP_LIST_SEARCH_BYTES,
+                MAX_LFH_KEY_CANDIDATES,
+            )
+        );
+        assert_eq!(HeapWalkLimits::default(), d);
+        let l = HeapWalkLimits::new()
+            .with_max_heaps(3)
+            .with_max_segments(5)
+            .with_max_list_nodes(7)
+            .with_max_blocks(11)
+            .with_max_list_search_bytes(13)
+            .with_max_lfh_key_candidates(17);
+        assert_eq!(
+            (
+                l.max_heaps(),
+                l.max_segments(),
+                l.max_list_nodes(),
+                l.max_blocks(),
+                l.max_list_search_bytes(),
+                l.max_lfh_key_candidates(),
+            ),
+            (3, 5, 7, 11, 13, 17)
+        );
+        assert_eq!(l.list_cap(HeapLimit::Heaps), (HeapLimit::Heaps, 3));
+        assert_eq!(l.list_cap(HeapLimit::Segments), (HeapLimit::Segments, 5));
+        assert_eq!(l.list_cap(HeapLimit::ListNodes), (HeapLimit::ListNodes, 7));
+        let tight = l.with_max_list_nodes(4);
+        assert_eq!(
+            tight.list_cap(HeapLimit::Segments),
+            (HeapLimit::ListNodes, 4)
+        );
+        assert_eq!(tight.list_cap(HeapLimit::Heaps), (HeapLimit::Heaps, 3));
+        // Through a walk: a segment ceiling of one stops a heap's second
+        // segment by name.
+        for name in [
+            (HeapLimit::Heaps, "MAX_HEAPS"),
+            (HeapLimit::Segments, "MAX_HEAP_SEGMENTS"),
+            (HeapLimit::ListNodes, "MAX_HEAP_LIST_NODES"),
+            (HeapLimit::Blocks, "MAX_HEAP_BLOCKS"),
+            (HeapLimit::ListSearchBytes, "MAX_HEAP_LIST_SEARCH_BYTES"),
+            (HeapLimit::LfhKeyCandidates, "MAX_LFH_KEY_CANDIDATES"),
+            (HeapLimit::ImageSections, "MAX_HEAP_IMAGE_SECTIONS"),
+        ] {
+            assert_eq!(name.0.name(), name.1);
+        }
+    }
+
+    /// A segment list longer than the options' segment ceiling stops there,
+    /// naming it.
+    #[test]
+    fn the_segment_ceiling_of_the_options_stops_the_segment_list() {
+        for width in [HeapWidth::Bits32, HeapWidth::Bits64] {
+            let laid = lay_out(&plain(width));
+            let limits = HeapWalkLimits::new().with_max_segments(0);
+            let heaps = super::super::walk_bytes_with_limits(
+                &laid.memory,
+                Some(laid.teb),
+                &laid.modules,
+                &limits,
+            );
+            let heap = heap_of(&heaps, laid.base);
+            assert!(heap.blocks.is_empty());
+            assert!(
+                heap.refusals.iter().any(|r| r.reason
+                    == HeapRefusalReason::LimitReached {
+                        limit: HeapLimit::Segments,
+                        reached: 0,
+                    }),
+                "{width:?}: {:?}",
+                heap.refusals
+            );
+        }
+    }
+
+    /// The options hold what they were given: the probe (which their
+    /// checkpoint asks), the limits, and a `ReadOptions`' probe.
+    #[test]
+    fn the_options_hold_their_probe_and_limits() {
+        use super::super::HeapWalkOptions;
+        use crate::cancel::ReadOptions;
+        use std::sync::Arc;
+        let none = HeapWalkOptions::new();
+        assert!(none.cancel().is_none());
+        assert_eq!(*none.limits(), HeapWalkLimits::new());
+        assert!(none.checkpoint().check().is_ok());
+        let probe: CancelProbe = Arc::new(|| true);
+        let limits = HeapWalkLimits::new().with_max_blocks(9);
+        let both = HeapWalkOptions::new()
+            .with_cancel(probe.clone())
+            .with_limits(limits);
+        assert!(both.cancel().is_some_and(|p| p()));
+        assert_eq!(*both.limits(), limits);
+        assert!(both.checkpoint().check().is_err());
+        let from = HeapWalkOptions::from(&ReadOptions::new().with_cancel(probe));
+        assert!(from.cancel().is_some_and(|p| p()));
+        assert!(
+            HeapWalkOptions::from(&ReadOptions::new())
+                .cancel()
+                .is_none()
+        );
+        assert!(format!("{both:?}").contains("HeapWalkOptions"));
+    }
+
+    /// A gap's end is not the gap's, and a heap whose segments lie away from
+    /// its base (a segment heap's) answers nothing at its base: only a heap
+    /// with no proven segment is its base address.
+    #[test]
+    fn a_gap_ends_where_it_says_and_a_walked_heap_has_no_base_extent() {
+        let mut h = heap(0x1000, Vec::new());
+        h.kind = HeapKind::Segment;
+        h.segments.push(HeapSegment {
+            base: 0x5000,
+            first_block: 0x5000,
+            end: 0x6000,
+        });
+        h.gaps.push(HeapGap {
+            start: 0x5000,
+            end: 0x6000,
+            kind: HeapGapKind::FreePages,
+        });
+        h.refusals.push(HeapRefusal {
+            at: Some(0x5800),
+            reason: HeapRefusalReason::ListBroken,
+        });
+        let heaps = DumpHeaps::from_parts(vec![h], Vec::new());
+        assert!(matches!(heaps.place_at(0x5fff), HeapPlace::Gap(..)));
+        assert_eq!(heaps.place_at(0x6000), HeapPlace::Outside);
+        assert_eq!(heaps.place_at(0x1000), HeapPlace::Outside);
+    }
+
+    /// Each world is judged by its own `ntdll` (by the machine its header
+    /// says), and a world whose `ntdll` the dump does not list takes the
+    /// other world's — not just any module named `ntdll.dll`. The scan of a
+    /// width runs only when that width's build is accepted.
+    #[test]
+    fn each_world_is_judged_by_its_own_ntdll_or_the_other_world_s() {
+        use super::super::ModuleRecord;
+        let laid = lay_out(&plain(HeapWidth::Bits32));
+        let mut memory = laid.memory.clone();
+        // A 64-bit ntdll's header, mapped.
+        let x64 = 0x7800_0000u64;
+        memory.map(x64, vec![0; 0x200]);
+        memory.write(x64, b"MZ");
+        memory.write(x64 + 0x3c, &0x80u32.to_le_bytes());
+        memory.write(x64 + 0x80, b"PE\0\0");
+        memory.write(x64 + 0x84, &0x8664u16.to_le_bytes());
+        let record = |base: u64, build: u16| ModuleRecord {
+            path: "C:\\Windows\\System32\\ntdll.dll".to_string(),
+            base,
+            size: 0x3000,
+            version: Some([10, 0, build, 1]),
+            timestamp: None,
+        };
+        let walk = |modules: &[ModuleRecord]| {
+            let never = Checkpoint::never();
+            super::super::discover::walk_all(&memory, &[], modules, &HeapWalkLimits::new(), &never)
+                .expect("no probe")
+        };
+        let found = |heaps: &DumpHeaps| heaps.heaps.iter().any(|h| h.base == laid.base);
+        // The x86 ntdll accepted, the x64 one not: the 32-bit scan runs.
+        let own = walk(&[record(x64, 22621), record(NTDLL32, 26100)]);
+        assert!(found(&own), "{:?}", own.refusals);
+        // The x86 ntdll of another build: no 32-bit scan.
+        let other_build = walk(&[record(x64, 26100), record(NTDLL32, 22621)]);
+        assert!(!found(&other_build));
+        // No x86 ntdll listed (one unmapped, so no machine; one x64): the
+        // 32-bit world takes the x64 one's build, not the first listed.
+        let fallback = walk(&[record(0x6600_0000, 22621), record(x64, 26100)]);
+        assert!(found(&fallback), "{:?}", fallback.refusals);
     }
 
     /// `DumpHeaps` is shared between threads (VectRE condition): pinned

@@ -55,6 +55,11 @@ fn main() {
 }
 
 fn report(heaps: &DumpHeaps, median: Duration) {
+    println!(
+        "  {} heaps, {} blocks",
+        heaps.heaps.len(),
+        heaps.blocks().count()
+    );
     let mut heap_bytes = 0u64;
     for width in [HeapWidth::Bits32, HeapWidth::Bits64] {
         let mine: Vec<_> = heaps.heaps.iter().filter(|h| h.width == width).collect();

@@ -135,17 +135,11 @@ fn classify(bytes: &dyn HeapBytes, ptr: u64, base: u64) -> Candidate {
                 }
                 found = Some((family, head));
             }
-            // The most specific refusal any family gave.
+            // One family per width today: its own refusal. (When a width has
+            // several, the first family's refusal is kept; a heap no family
+            // validates on is that.)
             Err(reason) => {
-                let rank = |r: &HeapRefusalReason| match r {
-                    HeapRefusalReason::UnencodedHeap => 3,
-                    HeapRefusalReason::NotCaptured => 2,
-                    HeapRefusalReason::ZeroFilled => 1,
-                    _ => 0,
-                };
-                if refused.as_ref().is_none_or(|r| rank(&reason) > rank(r)) {
-                    refused = Some(reason);
-                }
+                refused.get_or_insert(reason);
             }
         }
     }
