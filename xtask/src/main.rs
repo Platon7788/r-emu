@@ -118,6 +118,21 @@ fn usage() {
          \x20           the compiler witness tests/compiler_witness.rs reads.\n\
          \x20           Deliberately NOT part of `gate`: it needs Visual Studio;\n\
          \x20           the gate reads the committed cl.tsv.\n\
+         \x20 dump-corpus\n\
+         \x20           park the heap witnesses (x64, WOW64 x86, x64 segment heap)\n\
+         \x20           with their known object set, dump each with every writer\n\
+         \x20           (MiniDumpWriteDump Normal/Full/PrivateReadWrite/Filter, 32-\n\
+         \x20           and 64-bit; cdb .dump /ma and /mf), run cdb !heap on each\n\
+         \x20           dump, and write D:/rdex-corpus/manifest.tsv:\n\
+         \x20             cargo xtask dump-corpus [--only x86] [--manual-slot]\n\
+         \x20             cargo xtask dump-corpus --real <pid> --label np\n\
+         \x20             cargo xtask dump-corpus --real-start <exe> [--image n]\n\
+         \x20           Deliberately NOT part of `gate`: it needs MSVC, cdb and\n\
+         \x20           gigabytes of disk outside the repository.\n\
+         \x20 corpus-check\n\
+         \x20           every dump of the manifest against the witness's truth,\n\
+         \x20           cdb's !heap and the other writers; counts only:\n\
+         \x20             cargo xtask corpus-check [--inject all] [--refresh-cdb]\n\
          \x20 mutants   run cargo-mutants over the written-down scope and check the\n\
          \x20           result against remu64/tests/mutants.recorded. A survivor the\n\
          \x20           record does not name fails the command, naming it.\n\
@@ -191,6 +206,11 @@ fn main() -> ExitCode {
         Some("bench") => run_bench(&args[1..]),
         // `<target> --time <seconds>`, and `--jobs` and `--corpus`; task FUZZ.
         Some("fuzz") => run_fuzz(&args[1..]),
+        // `--out`, `--only`, `--manual-slot`, `--no-cdb`, `--real <pid>`,
+        // `--real-start <exe> [--image <name>] [--label <l>]`; task DUMP-CORPUS.
+        Some("dump-corpus") => crate::corpus::run::run_dump_corpus(&args[1..]),
+        // `--corpus`, `--inject <kind|all>`, `--refresh-cdb`; task DUMP-CORPUS.
+        Some("corpus-check") => crate::corpus::check::run_corpus_check(&args[1..]),
         Some("help" | "-h" | "--help") => {
             usage();
             ExitCode::SUCCESS

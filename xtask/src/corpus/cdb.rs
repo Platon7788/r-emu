@@ -292,7 +292,8 @@ pub(crate) fn parse_walk(text: &str) -> BTreeMap<u64, CdbHeap> {
             continue;
         }
         if line.starts_with("HEAPEXT:") || line.contains("invalid option") {
-            heap.skip.get_or_insert_with(|| format!("cdb refused: {line}"));
+            heap.skip
+                .get_or_insert_with(|| format!("cdb refused: {line}"));
             continue;
         }
         if line.starts_with("Virtual Alloc List:") {
@@ -358,15 +359,21 @@ fn parse_entry(address: u64, rest: &[&str], in_virtual: bool) -> Option<Entry> {
         [size, paren, "bytes)"] if paren.starts_with('(') && hex(size).is_some() => {
             Some(Entry::Listing)
         }
-        // A virtual block: `<address>: 00300000 [commited 301000, unused 1000] - busy (b)`.
-        [size, commit, ..] if in_virtual || commit.starts_with("[commit") => {
-            let busy = rest.iter().position(|t| *t == "busy")?;
+        // A virtual block: `<address>: 0140007b [commited 1401000, unused f85] - busy (b), tail fill`.
+        // The first number is the program's size (measured: the witness's
+        // 20 MiB + 123 block prints 0140007b), the `commited` one the
+        // block's extent; the `(b)` after `busy` is not a size.
+        [user, commit, committed, ..] if in_virtual || commit.starts_with("[commit") => {
+            if *commit != "[commited" && *commit != "[committed" {
+                return None;
+            }
+            rest.iter().position(|t| *t == "busy")?;
             Some(Entry::Block(CdbBlock {
                 address,
-                size: hex(size)?,
+                size: hex(committed.trim_end_matches(','))?,
                 state: CdbState::Busy,
                 origin: CdbOrigin::Virtual,
-                requested: requested(&rest[busy..]),
+                requested: Some(hex(user)?),
             }))
         }
         // A back-end block: `<address>: <psize> . <size> [<flags>] - busy (<n>)[, user flags (n)][ Internal]`
@@ -438,12 +445,20 @@ mod tests {
         let heaps = parse_heap_list(LIST);
         assert_eq!(heaps.len(), 8, "{heaps:x?}");
         assert!(
-            heaps.iter().all(|&(h, k)| h & 0xffff == 0 && k == CdbHeapKind::Nt),
+            heaps
+                .iter()
+                .all(|&(h, k)| h & 0xffff == 0 && k == CdbHeapKind::Nt),
             "NT heaps, 64 KiB aligned: {heaps:x?}"
         );
         let segment = "        Heap Address      NT/Segment Heap\n\n    000001c782c70000         Segment Heap\n    garbage\n";
-        assert_eq!(parse_heap_list(segment), vec![(0x1c782c70000, CdbHeapKind::Segment)]);
-        assert!(parse_heap_list("    0000027625df0000              NT Heap\n").is_empty(), "no header, no list");
+        assert_eq!(
+            parse_heap_list(segment),
+            vec![(0x1c782c70000, CdbHeapKind::Segment)]
+        );
+        assert!(
+            parse_heap_list("    0000027625df0000              NT Heap\n").is_empty(),
+            "no header, no list"
+        );
     }
 
     #[test]
@@ -470,6 +485,14 @@ mod tests {
             origins.into_iter().collect::<Vec<_>>(),
             vec![CdbOrigin::Backend, CdbOrigin::Lfh, CdbOrigin::Virtual]
         );
+        // The 20 MiB + 123 block: the extent is the commit, the program's
+        // size the first number.
+        let big = walk
+            .values()
+            .flat_map(|h| &h.blocks)
+            .find(|b| b.address == 0x276265e3000)
+            .expect("the large virtual block");
+        assert_eq!((big.size, big.requested), (0x1401000, Some(0x140007b)));
         assert_eq!(
             states.into_iter().collect::<Vec<_>>(),
             vec![CdbState::Busy, CdbState::Free, CdbState::Internal]
@@ -490,8 +513,20 @@ mod tests {
         assert_eq!(a.unparsed, 2, "the garbage line and the long one");
         assert_eq!(a.read_errors, 1);
         assert!(walk[&0x20000].skip.as_deref().unwrap().contains("refused"));
-        assert!(walk[&0x30000].skip.as_deref().unwrap().contains("segment heap"));
-        assert!(walk[&0x40000].skip.as_deref().unwrap().contains("no `Heap entries`"));
+        assert!(
+            walk[&0x30000]
+                .skip
+                .as_deref()
+                .unwrap()
+                .contains("segment heap")
+        );
+        assert!(
+            walk[&0x40000]
+                .skip
+                .as_deref()
+                .unwrap()
+                .contains("no `Heap entries`")
+        );
     }
 
     #[test]

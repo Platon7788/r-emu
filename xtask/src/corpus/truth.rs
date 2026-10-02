@@ -75,6 +75,13 @@ pub(crate) struct Decoy {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Vftable {
+    pub class: String,
+    pub offset: u64,
+    pub value: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Module {
     pub path: String,
     pub base: u64,
@@ -94,14 +101,15 @@ pub(crate) struct Truth {
     pub freed: Vec<FreedObject>,
     pub globals: Vec<Global>,
     pub decoys: Vec<Decoy>,
+    /// Every class's vftables, the bases' too.
+    pub vftables: Vec<Vftable>,
     pub modules: Vec<Module>,
     pub threads: Vec<u64>,
     pub threads_after: Vec<u64>,
 }
 
 fn field<'a>(v: &'a Json, key: &str, what: &str) -> Result<&'a Json, String> {
-    v.get(key)
-        .ok_or_else(|| format!("{what}: no `{key}`"))
+    v.get(key).ok_or_else(|| format!("{what}: no `{key}`"))
 }
 
 fn hex(v: &Json, key: &str, what: &str) -> Result<u64, String> {
@@ -233,6 +241,16 @@ pub(crate) fn read(text_in: &str) -> Result<Truth, String> {
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
+    let vftables = array(&v, "vftables")?
+        .iter()
+        .map(|t| {
+            Ok(Vftable {
+                class: text(t, "class", "vftable")?,
+                offset: hex(t, "offset", "vftable")?,
+                value: hex(t, "value", "vftable")?,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
     let modules = array(&v, "modules")?
         .iter()
         .map(|m| {
@@ -246,7 +264,10 @@ pub(crate) fn read(text_in: &str) -> Result<Truth, String> {
     let ids = |key: &str| -> Result<Vec<u64>, String> {
         array(&v, key)?
             .iter()
-            .map(|t| t.as_u64().ok_or_else(|| format!("truth: `{key}` holds a non-number")))
+            .map(|t| {
+                t.as_u64()
+                    .ok_or_else(|| format!("truth: `{key}` holds a non-number"))
+            })
             .collect()
     };
     let heaps = ids("heaps")?;
@@ -268,6 +289,7 @@ pub(crate) fn read(text_in: &str) -> Result<Truth, String> {
         freed,
         globals,
         decoys,
+        vftables,
         modules,
         threads: ids("threads")?,
         threads_after: ids("threads_after")?,
@@ -287,7 +309,10 @@ mod tests {
         let t = read(EXCERPT).expect("the excerpt is a valid truth file");
         assert_eq!(t.arch, "x64");
         assert!(!t.walk.is_empty() && !t.walk_after.is_empty());
-        assert!(t.objects.iter().any(|o| o.vfptrs.len() > 1), "a multiple-inheritance object");
+        assert!(
+            t.objects.iter().any(|o| o.vfptrs.len() > 1),
+            "a multiple-inheritance object"
+        );
         assert!(t.objects.iter().any(|o| o.storage == "stack"));
         assert!(t.objects.iter().any(|o| o.storage == "global"));
         assert!(!t.freed.is_empty() && !t.decoys.is_empty() && !t.globals.is_empty());
@@ -300,7 +325,10 @@ mod tests {
         let wrong_done = EXCERPT.replace("\"done\":", "\"done\":1000000+");
         assert!(read(&wrong_done).is_err());
         let fewer = EXCERPT.replacen("\"done\":", "\"done\":9", 1);
-        assert!(read(&fewer).unwrap_err().contains("done"), "a `done` that disagrees");
+        assert!(
+            read(&fewer).unwrap_err().contains("done"),
+            "a `done` that disagrees"
+        );
         let schema = EXCERPT.replace(SCHEMA, "rdex-dump-corpus-truth/0");
         assert!(read(&schema).unwrap_err().contains("schema"));
         let arch = EXCERPT.replace("\"pointer_bytes\":8", "\"pointer_bytes\":4");

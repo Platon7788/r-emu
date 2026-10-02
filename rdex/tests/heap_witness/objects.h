@@ -51,6 +51,18 @@ typedef struct {
     const char *cls; /* whose vftable the word names */
 } WitnessDecoy;
 
+/* One vftable of one class: what a complete object of `cls` holds at
+ * `offset`. Every class is recorded, the bases too, because a destructor
+ * leaves its base's vftable in the object it destroys: a freed object's
+ * stale vptr is usually a base's. */
+typedef struct {
+    const char *cls;
+    ULONG_PTR offset;
+    ULONG_PTR value;
+} WitnessVftable;
+
+extern WitnessVftable witness_vftables[WITNESS_MAX_OBJECTS];
+extern int witness_vftables_count;
 extern WitnessObject witness_live[WITNESS_MAX_OBJECTS];
 extern int witness_live_count;
 extern WitnessFreed witness_freed[WITNESS_MAX_OBJECTS];

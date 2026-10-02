@@ -484,6 +484,21 @@ static int write_truth(const char *path) {
         puts_raw("}");
     }
 #endif
+    puts_raw("],\n\"vftables\":[");
+#ifdef RDEX_WITNESS_OBJECTS
+    for (int i = 0; i < witness_vftables_count; i++) {
+        const WitnessVftable *v = &witness_vftables[i];
+        puts_raw(i ? ",\n{\"class\":" : "\n{\"class\":");
+        put_string(v->cls);
+        puts_raw(",\"offset\":");
+        put_hex(v->offset);
+        puts_raw(",\"value\":");
+        put_hex(v->value);
+        puts_raw(",\"rva\":");
+        put_hex(v->value - (ULONG_PTR)GetModuleHandleA(NULL));
+        puts_raw("}");
+    }
+#endif
     puts_raw("],\n\"modules\":[");
     for (int i = 0; i < n_modules; i++) {
         puts_raw(i ? ",\n{\"path\":" : "\n{\"path\":");

@@ -1,0 +1,1084 @@
+//! `cargo xtask dump-corpus` (task DUMP-CORPUS): the witnesses parked and
+//! dumped by every writer, cdb's heap walk of each dump, rdex's facts of
+//! each dump, and the manifest.
+//!
+//! Every child this command starts is waited for under a timeout and, past
+//! it, killed by its own handle: the PID it started. Nothing is stopped by
+//! image name. A process started for `--real-start` is closed by its PID.
+
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitCode, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use super::cdb;
+use super::manifest::{self, Row};
+use crate::class_eval::{tool_in, vcvars_env, vcvarsall};
+use crate::util::{cargo_bin, workspace_root};
+
+/// The corpus directory when `--out` is not given.
+pub(crate) const DEFAULT_CORPUS: &str = r"D:\rdex-corpus";
+
+/// MiniDumpWriteDump's flags, by the name the manifest gives them.
+pub(crate) const FLAGS: &[(&str, u32)] = &[
+    ("normal", 0x0),
+    ("full", 0x2),
+    ("filter", 0x8),
+    ("privrw", 0x200),
+];
+
+fn flag(name: &str) -> u32 {
+    FLAGS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|&(_, f)| f)
+        .expect("a flag the table names")
+}
+
+/// One witness of the matrix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WitnessKind {
+    pub label: &'static str,
+    /// `x64` or `x86`.
+    pub arch: &'static str,
+    pub segment_heap: bool,
+}
+
+pub(crate) const WITNESSES: &[WitnessKind] = &[
+    WitnessKind {
+        label: "x64",
+        arch: "x64",
+        segment_heap: false,
+    },
+    WitnessKind {
+        label: "x86",
+        arch: "x86",
+        segment_heap: false,
+    },
+    WitnessKind {
+        label: "x64-segment",
+        arch: "x64",
+        segment_heap: true,
+    },
+];
+
+const PARK_TIMEOUT: Duration = Duration::from_secs(120);
+const WRITER_TIMEOUT: Duration = Duration::from_secs(300);
+const CDB_TIMEOUT: Duration = Duration::from_secs(600);
+
+struct Options {
+    out: PathBuf,
+    only: Option<String>,
+    manual_slot: bool,
+    cdb: bool,
+    real_pid: Option<u32>,
+    real_start: Option<PathBuf>,
+    real_image: Option<String>,
+    real_label: Option<String>,
+}
+
+fn parse_args(args: &[String]) -> Result<Options, String> {
+    let mut o = Options {
+        out: PathBuf::from(DEFAULT_CORPUS),
+        only: None,
+        manual_slot: false,
+        cdb: true,
+        real_pid: None,
+        real_start: None,
+        real_image: None,
+        real_label: None,
+    };
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut value = || it.next().cloned().ok_or(format!("{a} needs a value"));
+        match a.as_str() {
+            "--out" => o.out = PathBuf::from(value()?),
+            "--only" => o.only = Some(value()?),
+            "--manual-slot" => o.manual_slot = true,
+            "--no-cdb" => o.cdb = false,
+            "--real" => {
+                let v = value()?;
+                o.real_pid = Some(
+                    v.parse()
+                        .map_err(|_| format!("--real takes a PID, got {v}"))?,
+                );
+            }
+            "--real-start" => o.real_start = Some(PathBuf::from(value()?)),
+            "--image" => o.real_image = Some(value()?),
+            "--label" => o.real_label = Some(value()?),
+            other => return Err(format!("unknown argument {other}")),
+        }
+    }
+    if let Some(only) = &o.only
+        && !WITNESSES.iter().any(|w| w.label == only)
+    {
+        return Err(format!("--only {only}: not a witness of the matrix"));
+    }
+    Ok(o)
+}
+
+pub(crate) fn run_dump_corpus(args: &[String]) -> ExitCode {
+    let options = match parse_args(args) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("xtask dump-corpus: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    match dump_corpus(&options) {
+        Ok(summary) => {
+            println!("{summary}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("xtask dump-corpus: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn dump_corpus(o: &Options) -> Result<String, String> {
+    std::fs::create_dir_all(&o.out).map_err(|e| format!("{}: {e}", o.out.display()))?;
+    let facts_exe = build_facts_extractor()?;
+    let builds = WitnessBuilds::new()?;
+    let mut rows = Vec::new();
+    if o.real_pid.is_some() || o.real_start.is_some() {
+        rows.extend(real_process(o, &builds, &facts_exe)?);
+    } else {
+        for w in WITNESSES {
+            if o.only.as_deref().is_some_and(|only| only != w.label) {
+                continue;
+            }
+            rows.extend(witness_run(o, &builds, *w, &facts_exe)?);
+        }
+    }
+    let path = o.out.join("manifest.tsv");
+    let mut all = manifest::read(&path).unwrap_or_default();
+    let processes: std::collections::BTreeSet<String> =
+        rows.iter().map(|r| r.process.clone()).collect();
+    all.retain(|r| !processes.contains(&r.process));
+    all.extend(rows.iter().cloned());
+    manifest::write(&path, &all)?;
+    // The committed copy: witness rows only, never a real process's.
+    let committed = workspace_root().join(manifest::COMMITTED);
+    let witness_rows: Vec<Row> = all
+        .iter()
+        .filter(|r| r.process.starts_with("witness:"))
+        .cloned()
+        .collect();
+    if !witness_rows.is_empty() {
+        manifest::write(&committed, &witness_rows)?;
+    }
+    let bytes: u64 = all.iter().map(|r| r.size).sum();
+    Ok(format!(
+        "{} dumps written this run; the corpus holds {} dumps, {} bytes ({:.1} GiB), manifest {}",
+        rows.len(),
+        all.len(),
+        bytes,
+        bytes as f64 / f64::from(1u32 << 30),
+        path.display()
+    ))
+}
+
+/// `rdex`'s facts extractor, built once in release.
+fn build_facts_extractor() -> Result<PathBuf, String> {
+    let root = workspace_root();
+    let status = Command::new(cargo_bin())
+        .args([
+            "build",
+            "--release",
+            "-p",
+            "rdex",
+            "--example",
+            "corpus_facts",
+        ])
+        .current_dir(&root)
+        .status()
+        .map_err(|e| format!("cargo: {e}"))?;
+    if !status.success() {
+        return Err("building rdex's corpus_facts example failed".into());
+    }
+    let target = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("target"));
+    let exe = target
+        .join("release")
+        .join("examples")
+        .join("corpus_facts.exe");
+    if !exe.is_file() {
+        return Err(format!("{} was not built", exe.display()));
+    }
+    Ok(exe)
+}
+
+/// The witness builds, compiled on demand with the host's MSVC.
+struct WitnessBuilds {
+    vcvarsall: PathBuf,
+    scratch: PathBuf,
+    built: std::cell::RefCell<BTreeMap<(String, bool), PathBuf>>,
+}
+
+impl WitnessBuilds {
+    fn new() -> Result<Self, String> {
+        let scratch = workspace_root().join("target").join("dump-corpus");
+        std::fs::create_dir_all(&scratch).map_err(|e| format!("{}: {e}", scratch.display()))?;
+        Ok(WitnessBuilds {
+            vcvarsall: vcvarsall()?,
+            scratch,
+            built: std::cell::RefCell::new(BTreeMap::new()),
+        })
+    }
+
+    /// The witness with the object set for `arch`, with or without the
+    /// segment-heap manifest. `/Zi` and a full PDB beside it.
+    fn get(&self, arch: &str, segment_heap: bool) -> Result<PathBuf, String> {
+        let key = (arch.to_string(), segment_heap);
+        if let Some(p) = self.built.borrow().get(&key) {
+            return Ok(p.clone());
+        }
+        let vc_arg = if arch == "x64" { "x64" } else { "x64_x86" };
+        let env = vcvars_env(&self.vcvarsall, vc_arg, &self.scratch)?;
+        let name = format!("{arch}{}", if segment_heap { "-segment" } else { "" });
+        let dir = self.scratch.join("build").join(&name);
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let src = workspace_root().join("rdex/tests/heap_witness");
+        let cl = tool_in(&env, "cl.exe")?;
+        let mut command = Command::new(&cl);
+        command
+            .args([
+                "/nologo",
+                "/W3",
+                "/MD",
+                "/O1",
+                "/EHsc",
+                "/Zi",
+                "/DRDEX_WITNESS_OBJECTS",
+                "/Fdheap_witness.cl.pdb",
+                "/Feheap_witness.exe",
+            ])
+            .arg(src.join("heap_witness.c"))
+            .arg(src.join("objects.cpp"));
+        if segment_heap {
+            // As heap_host_oracle.rs: the manifest as resource 1 of type 24.
+            let rc_file = dir.join("segment_heap.rc");
+            let manifest = src.join("segment_heap.manifest");
+            let quoted = manifest.display().to_string().replace('\\', "\\\\");
+            std::fs::write(&rc_file, format!("1 24 \"{quoted}\"\n")).map_err(|e| e.to_string())?;
+            let rc = tool_in(&env, "rc.exe")?;
+            let status = Command::new(rc)
+                .env_clear()
+                .envs(&env)
+                .current_dir(&dir)
+                .args(["/nologo", "/fosegment_heap.res"])
+                .arg(&rc_file)
+                .status()
+                .map_err(|e| format!("rc.exe: {e}"))?;
+            if !status.success() {
+                return Err(format!("rc.exe exited {status}"));
+            }
+            command.arg(dir.join("segment_heap.res"));
+        }
+        command.args([
+            "/link",
+            "/DEBUG:FULL",
+            "/INCREMENTAL:NO",
+            "/PDB:heap_witness.pdb",
+        ]);
+        if segment_heap {
+            command.arg("/MANIFEST:NO");
+        }
+        let out = command
+            .current_dir(&dir)
+            .env_clear()
+            .envs(&env)
+            .env("VSLANG", "1033")
+            .output()
+            .map_err(|e| format!("cl: {e}"))?;
+        let exe = dir.join("heap_witness.exe");
+        if !out.status.success() || !exe.is_file() {
+            return Err(format!(
+                "the witness did not build for {name}:\n{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        self.built.borrow_mut().insert(key, exe.clone());
+        Ok(exe)
+    }
+}
+
+/// Wait for `child` under `timeout`; past it, kill it (its own handle).
+fn wait_or_kill(child: &mut Child, timeout: Duration, what: &str) -> Result<i32, String> {
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status.code().unwrap_or(-1)),
+            Ok(None) if started.elapsed() > timeout => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "{what}: timed out after {}s, killed",
+                    timeout.as_secs()
+                ));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+            Err(e) => return Err(format!("{what}: {e}")),
+        }
+    }
+}
+
+/// A process parked by the witness: its PID and the pipes that release it.
+struct Parked {
+    child: Child,
+    pid: u32,
+    started: Instant,
+}
+
+fn park(exe: &Path, truth: &Path) -> Result<Parked, String> {
+    let mut child = Command::new(exe)
+        .arg("--park")
+        .arg(truth)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .map_err(|e| format!("{}: {e}", exe.display()))?;
+    let stdout = child.stdout.take().expect("piped");
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let _ = BufReader::new(stdout).read_line(&mut line);
+        let _ = tx.send(line);
+    });
+    let line = match rx.recv_timeout(PARK_TIMEOUT) {
+        Ok(line) => line,
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("the witness did not park in time; killed".into());
+        }
+    };
+    let fields: Vec<&str> = line.trim_end().split('\t').collect();
+    let pid = match fields.as_slice() {
+        ["parked", pid, _arch] => pid.parse::<u32>().ok(),
+        _ => None,
+    };
+    let Some(pid) = pid.filter(|&p| p == child.id()) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("the witness said {line:?}, not `parked <its pid>`"));
+    };
+    Ok(Parked {
+        child,
+        pid,
+        started: Instant::now(),
+    })
+}
+
+fn release(mut p: Parked) -> Result<(), String> {
+    if let Some(mut stdin) = p.child.stdin.take() {
+        let _ = stdin.write_all(b"\n");
+    }
+    let code = wait_or_kill(&mut p.child, PARK_TIMEOUT, "the witness after release")?;
+    if code != 0 {
+        return Err(format!("the witness exited {code} after release"));
+    }
+    Ok(())
+}
+
+/// One dump to take.
+#[derive(Debug, Clone)]
+enum Writer {
+    /// A witness build's `--write`, `bits` its width.
+    Dbghelp {
+        exe: PathBuf,
+        bits: u32,
+        flags: &'static str,
+    },
+    /// cdb `-pv`, one session writing `/ma` and `/mf`.
+    Cdb { arch: &'static str },
+    /// The owner's tool, run by hand.
+    Manual,
+}
+
+struct Taken {
+    path: PathBuf,
+    writer: String,
+    flags: String,
+    moment: String,
+}
+
+fn take(
+    writer: &Writer,
+    pid: u32,
+    dir: &Path,
+    moment: &str,
+    seq: usize,
+) -> Result<Vec<Taken>, String> {
+    match writer {
+        Writer::Dbghelp { exe, bits, flags } => {
+            let name = format!("{seq:02}-dbghelp{bits}-{flags}-{moment}.dmp");
+            let path = dir.join(&name);
+            let mut child = Command::new(exe)
+                .arg("--write")
+                .arg(pid.to_string())
+                .arg(&path)
+                .arg(format!("{:x}", flag(flags)))
+                .spawn()
+                .map_err(|e| format!("{}: {e}", exe.display()))?;
+            let code = wait_or_kill(&mut child, WRITER_TIMEOUT, &name)?;
+            if code != 0 || !path.is_file() {
+                return Err(format!("{name}: the writer exited {code}"));
+            }
+            Ok(vec![Taken {
+                path,
+                writer: format!("dbghelp{bits}"),
+                flags: format!("{flags}=0x{:x}", flag(flags)),
+                moment: moment.to_string(),
+            }])
+        }
+        Writer::Cdb { arch } => {
+            let exe = cdb::cdb_path(arch);
+            if !exe.is_file() {
+                eprintln!("SKIPPED: cdb-{arch}: {} is absent", exe.display());
+                return Ok(Vec::new());
+            }
+            let ma = dir.join(format!("{seq:02}-cdb{arch}-ma-{moment}.dmp"));
+            let mf = dir.join(format!("{:02}-cdb{arch}-mf-{moment}.dmp", seq + 1));
+            let script = dir.join(format!("cdb-{arch}-dump.txt"));
+            std::fs::write(
+                &script,
+                format!(
+                    ".dump /ma \"{}\"\n.dump /mf \"{}\"\nqd\n",
+                    ma.display(),
+                    mf.display()
+                ),
+            )
+            .map_err(|e| e.to_string())?;
+            let log = dir.join(format!("cdb-{arch}-dump.log"));
+            let outcome = cdb::run(
+                &exe,
+                &[
+                    "-pv".into(),
+                    "-p".into(),
+                    pid.to_string(),
+                    "-cf".into(),
+                    script.display().to_string(),
+                ],
+                &log,
+                CDB_TIMEOUT,
+            );
+            if let Some(reason) = outcome.skip_reason() {
+                eprintln!("SKIPPED: cdb-{arch} live dump: {reason}");
+                return Ok(Vec::new());
+            }
+            let mut out = Vec::new();
+            for (path, flags) in [(ma, "/ma"), (mf, "/mf")] {
+                if path.is_file() {
+                    out.push(Taken {
+                        path,
+                        writer: format!("cdb-{arch}"),
+                        flags: flags.to_string(),
+                        moment: moment.to_string(),
+                    });
+                } else {
+                    eprintln!(
+                        "SKIPPED: cdb-{arch} {flags}: no dump written (see {})",
+                        log.display()
+                    );
+                }
+            }
+            Ok(out)
+        }
+        Writer::Manual => {
+            let slot = dir.join("manual");
+            std::fs::create_dir_all(&slot).map_err(|e| e.to_string())?;
+            println!(
+                "\nMANUAL SLOT: the process is parked.\n  PID: {pid}\n  folder: {}\nWrite a .dmp of PID {pid} into that folder with your tool, then press Enter (or wait: the first .dmp that appears and stops growing is taken).",
+                slot.display()
+            );
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let mut s = String::new();
+                let _ = std::io::stdin().read_line(&mut s);
+                let _ = tx.send(());
+            });
+            let mut last: Option<(PathBuf, u64)> = None;
+            loop {
+                if rx.try_recv().is_ok() {
+                    break;
+                }
+                let found = std::fs::read_dir(&slot)
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| e.path())
+                    .find(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("dmp")));
+                if let Some(p) = found {
+                    let len = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                    if last
+                        .as_ref()
+                        .is_some_and(|(q, l)| *q == p && *l == len && len > 0)
+                    {
+                        break;
+                    }
+                    last = Some((p, len));
+                }
+                std::thread::sleep(Duration::from_secs(2));
+            }
+            let dumps: Vec<Taken> = std::fs::read_dir(&slot)
+                .map_err(|e| e.to_string())?
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("dmp")))
+                .map(|path| Taken {
+                    path,
+                    writer: "manual".into(),
+                    flags: "-".into(),
+                    moment: moment.to_string(),
+                })
+                .collect();
+            if dumps.is_empty() {
+                eprintln!("SKIPPED: the manual slot: no .dmp was written");
+            }
+            Ok(dumps)
+        }
+    }
+}
+
+/// The writers of one park, in order: the first full-memory dump (the
+/// opening bracket and the first of the stability pair), the second a
+/// second later, every other writer, then the closing bracket.
+fn schedule(
+    own: &Path,
+    own_bits: u32,
+    other64: Option<&Path>,
+    cdb_arches: &[&'static str],
+    manual: bool,
+) -> Vec<(Writer, &'static str)> {
+    let w = |exe: &Path, bits: u32, flags: &'static str| Writer::Dbghelp {
+        exe: exe.to_path_buf(),
+        bits,
+        flags,
+    };
+    let mut s = vec![
+        (w(own, own_bits, "full"), "t0"),
+        (w(own, own_bits, "full"), "t1"),
+    ];
+    for f in ["normal", "privrw", "filter"] {
+        s.push((w(own, own_bits, f), "mid"));
+    }
+    if let Some(x64) = other64 {
+        for f in ["full", "normal", "privrw", "filter"] {
+            s.push((w(x64, 64, f), "mid"));
+        }
+    }
+    for &arch in cdb_arches {
+        s.push((Writer::Cdb { arch }, "mid"));
+    }
+    if manual {
+        s.push((Writer::Manual, "mid"));
+    }
+    s.push((w(own, own_bits, "full"), "t2"));
+    s
+}
+
+fn witness_run(
+    o: &Options,
+    builds: &WitnessBuilds,
+    w: WitnessKind,
+    facts_exe: &Path,
+) -> Result<Vec<Row>, String> {
+    let exe = builds.get(w.arch, w.segment_heap)?;
+    let x64 = if w.arch == "x86" {
+        Some(builds.get("x64", false)?)
+    } else {
+        None
+    };
+    let dir = o.out.join("witness").join(w.label);
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let truth = dir.join("truth.json");
+    let bits = if w.arch == "x64" { 64 } else { 32 };
+    let cdb_arches: &[&'static str] = if w.arch == "x86" {
+        &["x86", "x64"]
+    } else {
+        &["x64"]
+    };
+    let plan = schedule(&exe, bits, x64.as_deref(), cdb_arches, o.manual_slot);
+    let parked = park(&exe, &truth)?;
+    eprintln!("{}: parked as PID {}", w.label, parked.pid);
+    let mut taken = Vec::new();
+    let mut result = Ok(());
+    for (seq, (writer, moment)) in plan.iter().enumerate() {
+        if *moment == "t1" {
+            // The stability pair: one second after the first.
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        match take(writer, parked.pid, &dir, moment, seq * 2) {
+            Ok(t) => taken.extend(t),
+            Err(e) => {
+                result = Err(e);
+                break;
+            }
+        }
+    }
+    let elapsed = parked.started.elapsed();
+    let released = release(parked);
+    result?;
+    released?;
+    if !truth.is_file() {
+        return Err("the witness wrote no truth.json".into());
+    }
+    eprintln!(
+        "{}: {} dumps in {:.1}s of park",
+        w.label,
+        taken.len(),
+        elapsed.as_secs_f64()
+    );
+    let t = super::truth::read(&std::fs::read_to_string(&truth).map_err(|e| e.to_string())?)?;
+    let probe = dir.join("probe.txt");
+    std::fs::write(&probe, probe_addresses(&t)).map_err(|e| e.to_string())?;
+    let process = format!("witness:{}", w.label);
+    finish(
+        o,
+        &dir,
+        &taken,
+        facts_exe,
+        Some(&probe),
+        t.pointer_bytes,
+        &process,
+        w.arch,
+        Some("truth.json"),
+    )
+}
+
+/// Each class's vfptr offsets, from the truth's vftable table (and its live
+/// objects, for a truth that has no table).
+pub(crate) fn class_offsets(t: &super::truth::Truth) -> BTreeMap<&str, Vec<u64>> {
+    let mut offsets: BTreeMap<&str, Vec<u64>> = BTreeMap::new();
+    for v in &t.vftables {
+        let e = offsets.entry(v.class.as_str()).or_default();
+        if !e.contains(&v.offset) {
+            e.push(v.offset);
+        }
+    }
+    for o in &t.objects {
+        offsets
+            .entry(o.class.as_str())
+            .or_insert_with(|| o.vfptrs.iter().map(|v| v.offset).collect());
+    }
+    offsets
+}
+
+/// Every address whose word the object census will want: each live
+/// object's vfptrs, each freed object's former address and the offsets its
+/// class's vfptrs had, each decoy.
+pub(crate) fn probe_addresses(t: &super::truth::Truth) -> String {
+    let offsets = class_offsets(t);
+    let mut s = String::new();
+    for o in &t.objects {
+        for v in &o.vfptrs {
+            s.push_str(&format!("{:x}\n", o.address + v.offset));
+        }
+    }
+    for f in &t.freed {
+        for off in offsets
+            .get(f.class.as_str())
+            .map_or(&[0][..], |v| v.as_slice())
+        {
+            s.push_str(&format!("{:x}\n", f.address + off));
+        }
+    }
+    for d in &t.decoys {
+        s.push_str(&format!("{:x}\n", d.address));
+    }
+    s
+}
+
+/// Facts and cdb for every dump taken, and the manifest rows.
+#[allow(clippy::too_many_arguments)]
+fn finish(
+    o: &Options,
+    dir: &Path,
+    taken: &[Taken],
+    facts_exe: &Path,
+    probe: Option<&Path>,
+    word_bytes: u64,
+    process: &str,
+    arch: &str,
+    truth: Option<&str>,
+) -> Result<Vec<Row>, String> {
+    let mut rows = Vec::new();
+    for t in taken {
+        let facts = facts_path(&t.path);
+        extract_facts(facts_exe, &t.path, &facts, probe, word_bytes)?;
+        let f =
+            super::dumpfacts::parse(&std::fs::read_to_string(&facts).map_err(|e| e.to_string())?)?;
+        if o.cdb {
+            let fallback: Vec<u64> = f.heaps.iter().map(|h| h.base).collect();
+            cdb_heaps(&o.out, &t.path, &f.sha256, &fallback);
+        }
+        let relative = t
+            .path
+            .strip_prefix(&o.out)
+            .unwrap_or(&t.path)
+            .display()
+            .to_string()
+            .replace('\\', "/");
+        let truth_rel = truth.map(|name| {
+            dir.join(name)
+                .strip_prefix(&o.out)
+                .map(|p| p.display().to_string().replace('\\', "/"))
+                .unwrap_or_default()
+        });
+        rows.push(Row {
+            path: relative,
+            sha256: f.sha256.clone(),
+            size: f.size,
+            writer: t.writer.clone(),
+            flags: t.flags.clone(),
+            process: process.to_string(),
+            arch: format!("{arch}/{}", f.view),
+            moment: t.moment.clone(),
+            truth: truth_rel.unwrap_or_else(|| "-".into()),
+        });
+    }
+    Ok(rows)
+}
+
+pub(crate) fn facts_path(dump: &Path) -> PathBuf {
+    let mut s = dump.as_os_str().to_owned();
+    s.push(".facts.tsv");
+    PathBuf::from(s)
+}
+
+pub(crate) fn extract_facts(
+    exe: &Path,
+    dump: &Path,
+    out: &Path,
+    probe: Option<&Path>,
+    word_bytes: u64,
+) -> Result<(), String> {
+    let mut c = Command::new(exe);
+    c.arg(dump).arg("--out").arg(out);
+    if let Some(p) = probe {
+        c.arg("--probe")
+            .arg(p)
+            .arg("--word-bytes")
+            .arg(word_bytes.to_string());
+    }
+    let mut child = c.spawn().map_err(|e| format!("{}: {e}", exe.display()))?;
+    let code = wait_or_kill(&mut child, WRITER_TIMEOUT, "corpus_facts")?;
+    if code != 0 {
+        return Err(format!("corpus_facts exited {code} on {}", dump.display()));
+    }
+    Ok(())
+}
+
+/// cdb's two runs over one dump, kept beside it with the key they were
+/// taken under (`<sha256>\t<symbol path>\tlist=<cdb|rdex>`). A run that is
+/// a named skip leaves its reason in `<dump>.cdb-skip.txt` instead.
+/// `fallback` is rdex's heap list, walked when cdb cannot list the heaps.
+pub(crate) fn cdb_heaps(corpus: &Path, dump: &Path, sha256: &str, fallback: &[u64]) {
+    let with = |ext: &str| {
+        let mut s = dump.as_os_str().to_owned();
+        s.push(ext);
+        PathBuf::from(s)
+    };
+    let (list, walk, key, skip) = (
+        with(".cdb-list.txt"),
+        with(".cdb-walk.txt"),
+        with(".cdb-key.txt"),
+        with(".cdb-skip.txt"),
+    );
+    let _ = std::fs::remove_file(&skip);
+    let symbols = cdb::symbol_path(corpus);
+    let exe = cdb::cdb_path("x64");
+    let base = vec![
+        "-z".to_string(),
+        dump.display().to_string(),
+        "-y".into(),
+        symbols.clone(),
+    ];
+    let mut args = base.clone();
+    args.extend(["-c".into(), "!heap; q".into()]);
+    let note = |reason: String| {
+        eprintln!("SKIPPED: cdb on {}: {reason}", dump.display());
+        let _ = std::fs::write(&skip, reason);
+    };
+    if let Some(reason) = cdb::run(&exe, &args, &list, CDB_TIMEOUT).skip_reason() {
+        return note(reason);
+    }
+    let text = match cdb::read_bounded(&list) {
+        Ok(t) => t,
+        Err(e) => return note(e),
+    };
+    let mut heaps: Vec<u64> = cdb::parse_heap_list(&text)
+        .into_iter()
+        .map(|(h, _)| h)
+        .collect();
+    // cdb lists no heap when the dump lacks ntdll's data ("the array of
+    // process heaps is inaccessible": Normal, PrivateReadWrite); it then
+    // walks the heaps it is given. The addresses are rdex's, the walk
+    // cdb's own, and the key says so (`list=rdex`).
+    let mut source = "cdb";
+    if heaps.is_empty()
+        && text.contains("array of process heaps is inaccessible")
+        && !fallback.is_empty()
+    {
+        heaps = fallback.to_vec();
+        source = "rdex";
+    }
+    let script = with(".cdb-walk-script.txt");
+    if std::fs::write(&script, cdb::walk_script(&heaps)).is_err() {
+        return note("could not write the walk script".into());
+    }
+    let mut args = base;
+    args.extend(["-cf".into(), script.display().to_string()]);
+    if let Some(reason) = cdb::run(&exe, &args, &walk, CDB_TIMEOUT).skip_reason() {
+        return note(reason);
+    }
+    let _ = std::fs::write(&key, format!("{sha256}\t{symbols}\tlist={source}"));
+}
+
+/// The PIDs of `image` running now, from `tasklist` (its CSV rows).
+fn pids_of(image: &str) -> Vec<u32> {
+    let out = Command::new("tasklist")
+        .args(["/FI", &format!("IMAGENAME eq {image}"), "/FO", "CSV", "/NH"])
+        .output();
+    let Ok(out) = out else { return Vec::new() };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| l.starts_with('"'))
+        .filter_map(|l| l.split("\",\"").nth(1).and_then(|p| p.parse().ok()))
+        .collect()
+}
+
+fn real_process(o: &Options, builds: &WitnessBuilds, facts_exe: &Path) -> Result<Vec<Row>, String> {
+    let mut started: Option<Child> = None;
+    let pid = match (o.real_pid, &o.real_start) {
+        (Some(pid), _) => pid,
+        (None, Some(exe)) => {
+            let image = o.real_image.clone().unwrap_or_else(|| {
+                exe.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            });
+            let before = pids_of(&image);
+            let child = Command::new(exe)
+                .spawn()
+                .map_err(|e| format!("{}: {e}", exe.display()))?;
+            let own = child.id();
+            started = Some(child);
+            // A packaged app's launcher exits and the app is a new process
+            // of `image`: the one PID that was not there before.
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut found = None;
+            while Instant::now() < deadline {
+                let now: Vec<u32> = pids_of(&image)
+                    .into_iter()
+                    .filter(|p| !before.contains(p))
+                    .collect();
+                if now.len() == 1 {
+                    found = Some(now[0]);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            let pid = found.unwrap_or(own);
+            std::thread::sleep(Duration::from_secs(3));
+            eprintln!("started {} as PID {pid} (launcher {own})", exe.display());
+            pid
+        }
+        _ => unreachable!(),
+    };
+    let label = o.real_label.clone().unwrap_or_else(|| format!("pid{pid}"));
+    let dir = o.out.join("real").join(&label);
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let x64 = builds.get("x64", false)?;
+    // The first dump says whether the process is WOW64.
+    let first = take(
+        &Writer::Dbghelp {
+            exe: x64.clone(),
+            bits: 64,
+            flags: "full",
+        },
+        pid,
+        &dir,
+        "t0",
+        0,
+    )?;
+    let facts = facts_path(&first[0].path);
+    extract_facts(facts_exe, &first[0].path, &facts, None, 8)?;
+    let view =
+        super::dumpfacts::parse(&std::fs::read_to_string(&facts).map_err(|e| e.to_string())?)?.view;
+    let wow64 = view == "native-of-wow64";
+    let mut taken = first;
+    std::thread::sleep(Duration::from_secs(1));
+    let x86 = if wow64 {
+        Some(builds.get("x86", false)?)
+    } else {
+        None
+    };
+    let mut plan: Vec<(Writer, &'static str)> = vec![(
+        Writer::Dbghelp {
+            exe: x64.clone(),
+            bits: 64,
+            flags: "full",
+        },
+        "t1",
+    )];
+    for f in ["normal", "privrw", "filter"] {
+        plan.push((
+            Writer::Dbghelp {
+                exe: x64.clone(),
+                bits: 64,
+                flags: f,
+            },
+            "mid",
+        ));
+    }
+    if let Some(x86) = &x86 {
+        for f in ["full", "normal", "privrw", "filter"] {
+            plan.push((
+                Writer::Dbghelp {
+                    exe: x86.clone(),
+                    bits: 32,
+                    flags: f,
+                },
+                "mid",
+            ));
+        }
+    }
+    plan.push((
+        Writer::Cdb {
+            arch: if wow64 { "x86" } else { "x64" },
+        },
+        "mid",
+    ));
+    plan.push((
+        Writer::Dbghelp {
+            exe: x64.clone(),
+            bits: 64,
+            flags: "full",
+        },
+        "t2",
+    ));
+    let mut result = Ok(());
+    for (i, (w, moment)) in plan.iter().enumerate() {
+        match take(w, pid, &dir, moment, (i + 1) * 2) {
+            Ok(t) => taken.extend(t),
+            Err(e) => {
+                result = Err(e);
+                break;
+            }
+        }
+    }
+    if let Some(mut child) = started {
+        // Close what this command started, by PID only.
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string()])
+            .status();
+        std::thread::sleep(Duration::from_secs(3));
+        if pids_of_alive(pid) {
+            let _ = Command::new("taskkill")
+                .args(["/F", "/PID", &pid.to_string()])
+                .status();
+        }
+        if child.id() != pid {
+            let _ = child.kill();
+        }
+        let _ = child.wait();
+    }
+    result?;
+    let arch = if wow64 { "x86" } else { "x64" };
+    finish(
+        o,
+        &dir,
+        &taken,
+        facts_exe,
+        None,
+        8,
+        &format!("real:{label}"),
+        arch,
+        None,
+    )
+}
+
+fn pids_of_alive(pid: u32) -> bool {
+    let out = Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        .output();
+    out.is_ok_and(|o| {
+        String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .any(|l| l.starts_with('"'))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_park_opens_and_closes_with_a_full_memory_bracket_and_has_its_pair() {
+        let own = Path::new("w.exe");
+        for (other, cdb_arches, manual) in [
+            (None, &["x64"][..], false),
+            (Some(Path::new("w64.exe")), &["x86", "x64"][..], true),
+        ] {
+            let s = schedule(own, 32, other, cdb_arches, manual);
+            let moments: Vec<&str> = s.iter().map(|(_, m)| *m).collect();
+            assert_eq!(&moments[..2], &["t0", "t1"]);
+            assert_eq!(moments.last(), Some(&"t2"));
+            for (w, m) in &s {
+                if *m != "mid" {
+                    assert!(
+                        matches!(w, Writer::Dbghelp { flags: "full", .. }),
+                        "{m}: {w:?}"
+                    );
+                }
+            }
+            for f in ["normal", "privrw", "filter"] {
+                assert!(
+                    s.iter()
+                        .any(|(w, _)| matches!(w, Writer::Dbghelp { flags, .. } if *flags == f))
+                );
+            }
+            assert_eq!(
+                s.iter()
+                    .filter(|(w, _)| matches!(w, Writer::Cdb { .. }))
+                    .count(),
+                cdb_arches.len()
+            );
+            assert_eq!(s.iter().any(|(w, _)| matches!(w, Writer::Manual)), manual);
+            if other.is_some() {
+                assert!(
+                    s.iter()
+                        .any(|(w, _)| matches!(w, Writer::Dbghelp { bits: 64, .. })),
+                    "a 64-bit writer of the x86 witness"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_flag_table_is_minidump_write_dumps() {
+        assert_eq!(flag("normal"), 0);
+        assert_eq!(flag("full"), 2);
+        assert_eq!(flag("filter"), 8);
+        assert_eq!(flag("privrw"), 0x200);
+    }
+}

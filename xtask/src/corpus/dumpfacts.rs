@@ -49,6 +49,16 @@ pub(crate) struct HeapFact {
     pub discovery: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SegmentFact {
+    pub width: u8,
+    pub heap: u64,
+    pub base: u64,
+    /// `[base, first_block)` is the segment's own header.
+    pub first_block: u64,
+    pub end: u64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Facts {
     pub sha256: String,
@@ -62,6 +72,7 @@ pub(crate) struct Facts {
     pub modules: Vec<ModuleFact>,
     pub threads: BTreeSet<u64>,
     pub heaps: Vec<HeapFact>,
+    pub segments: Vec<SegmentFact>,
     pub blocks: Vec<BlockFact>,
     /// `(width, heap or None for the world, code)`.
     pub refusals: Vec<(u8, Option<u64>, String)>,
@@ -74,7 +85,11 @@ fn hex(s: &str, line: usize) -> Result<u64, String> {
 }
 
 fn opt(s: &str, line: usize) -> Result<Option<u64>, String> {
-    if s == "-" { Ok(None) } else { hex(s, line).map(Some) }
+    if s == "-" {
+        Ok(None)
+    } else {
+        hex(s, line).map(Some)
+    }
 }
 
 pub(crate) fn parse(text: &str) -> Result<Facts, String> {
@@ -88,7 +103,11 @@ pub(crate) fn parse(text: &str) -> Result<Facts, String> {
             if c.len() == k {
                 Ok(())
             } else {
-                Err(format!("facts line {n}: `{}` has {} fields, not {k}", c[0], c.len()))
+                Err(format!(
+                    "facts line {n}: `{}` has {} fields, not {k}",
+                    c[0],
+                    c.len()
+                ))
             }
         };
         if end.is_some() {
@@ -159,6 +178,16 @@ pub(crate) fn parse(text: &str) -> Result<Facts, String> {
                     discovery: c[5].to_string(),
                 });
             }
+            "segment" => {
+                want(6)?;
+                f.segments.push(SegmentFact {
+                    width: c[1].parse().map_err(|_| format!("facts line {n}: width"))?,
+                    heap: hex(c[2], n)?,
+                    base: hex(c[3], n)?,
+                    first_block: hex(c[4], n)?,
+                    end: hex(c[5], n)?,
+                });
+            }
             "block" => {
                 want(9)?;
                 f.blocks.push(BlockFact {
@@ -225,7 +254,11 @@ mod tests {
 
     #[test]
     fn a_cut_or_padded_facts_file_is_refused() {
-        assert!(parse(&SAMPLE.replace("end\t1\n", "")).unwrap_err().contains("cut short"));
+        assert!(
+            parse(&SAMPLE.replace("end\t1\n", ""))
+                .unwrap_err()
+                .contains("cut short")
+        );
         assert!(parse(&SAMPLE.replace("end\t1", "end\t2")).is_err());
         assert!(parse(&format!("{SAMPLE}thread\t1\n")).is_err());
         assert!(parse(&SAMPLE.replace("facts\t1\tab\t10\tnative\n", "")).is_err());

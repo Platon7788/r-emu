@@ -44,6 +44,7 @@ impl Json {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn as_int(&self) -> Option<i128> {
         match self {
             Json::Int(n) => Some(*n),
@@ -258,7 +259,10 @@ mod tests {
     fn reads_what_the_witness_writes() {
         let v = parse(r#"{"a":[1,"0x1f",null,true,false],"p":"C:\\x\"y","n":-3}"#).unwrap();
         assert_eq!(v.get("a").unwrap().as_array().unwrap().len(), 5);
-        assert_eq!(v.get("a").unwrap().as_array().unwrap()[1].as_u64(), Some(0x1f));
+        assert_eq!(
+            v.get("a").unwrap().as_array().unwrap()[1].as_u64(),
+            Some(0x1f)
+        );
         assert_eq!(v.get("p").unwrap().as_str(), Some("C:\\x\"y"));
         assert_eq!(v.get("n").unwrap().as_int(), Some(-3));
     }

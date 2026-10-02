@@ -1,0 +1,685 @@
+//! `cargo xtask corpus-check` (task DUMP-CORPUS): every dump of the
+//! manifest against its truths, counts only. No address, path inside a
+//! process or byte of a dump is printed, so the report of a real process
+//! can be pasted anywhere.
+//!
+//! With `--inject <kind>` (or `all`), each comparator is run a second time
+//! over the same live facts with one known difference injected (a dropped
+//! block, a flipped state, a zeroed page, a dropped stream, a changed CV
+//! record), and the command fails if the comparator's count did not move:
+//! the comparator that cannot fail, caught on real data.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use super::cdb::{self, CdbHeap, CdbHeapKind};
+use super::compare::{self, Injection};
+use super::dumpfacts::{self, BlockFact, Facts};
+use super::manifest::{self, Row};
+use super::run::{DEFAULT_CORPUS, cdb_heaps, facts_path};
+use super::truth::{self, Truth};
+
+struct Options {
+    corpus: PathBuf,
+    inject: Vec<Injection>,
+    refresh_cdb: bool,
+}
+
+fn parse_args(args: &[String]) -> Result<Options, String> {
+    let mut o = Options {
+        corpus: PathBuf::from(DEFAULT_CORPUS),
+        inject: Vec::new(),
+        refresh_cdb: false,
+    };
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--corpus" => o.corpus = PathBuf::from(it.next().ok_or("--corpus needs a value")?),
+            "--refresh-cdb" => o.refresh_cdb = true,
+            "--inject" => {
+                let v = it.next().ok_or("--inject needs a kind")?;
+                if v == "all" {
+                    o.inject = Injection::ALL.to_vec();
+                } else {
+                    o.inject.push(Injection::parse(v).ok_or_else(|| {
+                        format!(
+                            "--inject {v}: one of all, {}",
+                            Injection::ALL.map(Injection::name).join(", ")
+                        )
+                    })?);
+                }
+            }
+            other => return Err(format!("unknown argument {other}")),
+        }
+    }
+    Ok(o)
+}
+
+pub(crate) fn run_corpus_check(args: &[String]) -> ExitCode {
+    let o = match parse_args(args) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("xtask corpus-check: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    match check(&o) {
+        Ok((report, failed)) => {
+            print!("{report}");
+            let path = o.corpus.join("check-report.txt");
+            if let Err(e) = std::fs::write(&path, &report) {
+                eprintln!("xtask corpus-check: {}: {e}", path.display());
+            }
+            if failed {
+                eprintln!(
+                    "xtask corpus-check: an injected difference was not reported (see above)"
+                );
+                ExitCode::from(1)
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        Err(e) => {
+            eprintln!("xtask corpus-check: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// One dump with everything read for it.
+struct Dump {
+    row: Row,
+    label: String,
+    facts: Facts,
+    /// cdb's heap list and walk, or the named reason there is none.
+    cdb: Result<CdbView, String>,
+}
+
+fn read_bounded(path: &Path, max: u64) -> Result<String, String> {
+    let len = std::fs::metadata(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .len();
+    if len > max {
+        return Err(format!(
+            "{}: {len} bytes, over the bound {max}",
+            path.display()
+        ));
+    }
+    std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn with_ext(dump: &Path, ext: &str) -> PathBuf {
+    let mut s = dump.as_os_str().to_owned();
+    s.push(ext);
+    PathBuf::from(s)
+}
+
+/// cdb's cached walk of `dump`, valid only under the key it was taken with.
+/// cdb's view of one dump.
+struct CdbView {
+    listed: Vec<(u64, CdbHeapKind)>,
+    walk: BTreeMap<u64, CdbHeap>,
+    /// cdb could not list the heaps (no ntdll data in the dump) and walked
+    /// the addresses rdex found.
+    listed_by_rdex: bool,
+}
+
+fn cached_cdb(corpus: &Path, dump: &Path, facts: &Facts, refresh: bool) -> Result<CdbView, String> {
+    let key = format!("{}\t{}\t", facts.sha256, cdb::symbol_path(corpus));
+    let stored = || std::fs::read_to_string(with_ext(dump, ".cdb-key.txt")).ok();
+    let valid = |s: Option<String>| s.filter(|s| s.starts_with(&key));
+    let mut found = valid(stored());
+    if refresh || found.is_none() {
+        if !refresh {
+            if let Ok(reason) = std::fs::read_to_string(with_ext(dump, ".cdb-skip.txt")) {
+                return Err(reason);
+            }
+            return Err(
+                "no cdb walk cached under this dump's hash (run with --refresh-cdb)".into(),
+            );
+        }
+        let fallback: Vec<u64> = facts.heaps.iter().map(|h| h.base).collect();
+        cdb_heaps(corpus, dump, &facts.sha256, &fallback);
+        found = valid(stored());
+        if found.is_none() {
+            return Err(std::fs::read_to_string(with_ext(dump, ".cdb-skip.txt"))
+                .unwrap_or_else(|_| "cdb did not finish".into()));
+        }
+    }
+    let listed_by_rdex = found.is_some_and(|k| k.ends_with("list=rdex"));
+    let list = cdb::read_bounded(&with_ext(dump, ".cdb-list.txt"))?;
+    let walk_text = cdb::read_bounded(&with_ext(dump, ".cdb-walk.txt"))?;
+    if cdb::lacks_ntdll_symbols(&list) {
+        return Err("cdb found no symbols for ntdll".into());
+    }
+    let walk = cdb::parse_walk(&walk_text);
+    let listed = if listed_by_rdex {
+        walk.keys().map(|&h| (h, CdbHeapKind::Nt)).collect()
+    } else {
+        cdb::parse_heap_list(&list)
+    };
+    if listed.is_empty() {
+        let said = list
+            .lines()
+            .find(|l| l.contains("HEAPEXT") || l.contains("No heaps"))
+            .unwrap_or("nothing")
+            .trim()
+            .to_string();
+        return Err(format!("cdb listed no heap (it said: {said})"));
+    }
+    Ok(CdbView {
+        listed,
+        walk,
+        listed_by_rdex,
+    })
+}
+
+fn check(o: &Options) -> Result<(String, bool), String> {
+    let rows = manifest::read(&o.corpus.join("manifest.tsv"))?;
+    let mut by_process: BTreeMap<String, Vec<Row>> = BTreeMap::new();
+    for r in rows {
+        by_process.entry(r.process.clone()).or_default().push(r);
+    }
+    let mut out = String::new();
+    let mut failed = false;
+    let _ = writeln!(
+        out,
+        "corpus-check: {} processes, {} dumps (counts only)",
+        by_process.len(),
+        by_process.values().map(Vec::len).sum::<usize>()
+    );
+    for (process, rows) in &by_process {
+        let mut dumps = Vec::new();
+        for row in rows {
+            let path = o.corpus.join(&row.path);
+            let text = read_bounded(&facts_path(&path), dumpfacts::MAX_FACTS_BYTES)?;
+            let facts = dumpfacts::parse(&text).map_err(|e| format!("{}: {e}", row.path))?;
+            if facts.sha256 != row.sha256 {
+                return Err(format!(
+                    "{}: the facts are of another dump (sha256 differs)",
+                    row.path
+                ));
+            }
+            let cdb = cached_cdb(&o.corpus, &path, &facts, o.refresh_cdb);
+            let label = Path::new(&row.path)
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            dumps.push(Dump {
+                row: row.clone(),
+                label,
+                facts,
+                cdb,
+            });
+        }
+        let truth = match rows.first().map(|r| r.truth.as_str()) {
+            Some("-") | None => None,
+            Some(t) => {
+                let text = read_bounded(&o.corpus.join(t), truth::MAX_TRUTH_BYTES)?;
+                Some(truth::read(&text).map_err(|e| format!("{t}: {e}"))?)
+            }
+        };
+        process_report(&mut out, process, &dumps, truth.as_ref());
+        for &what in &o.inject {
+            if !injection_report(&mut out, &dumps, truth.as_ref(), what) {
+                failed = true;
+            }
+        }
+    }
+    Ok((out, failed))
+}
+
+fn process_report(out: &mut String, process: &str, dumps: &[Dump], truth: Option<&Truth>) {
+    let _ = writeln!(out, "\n== {process}: {} dumps", dumps.len());
+    if let Some(t) = truth {
+        let mut storage: BTreeMap<&str, usize> = BTreeMap::new();
+        for o in &t.objects {
+            *storage.entry(o.storage.as_str()).or_default() += 1;
+        }
+        let _ = writeln!(
+            out,
+            "  truth: {} heaps, {} HeapWalk entries ({} after release), {} live objects {storage:?}, {} freed, {} globals, {} decoys, {} modules, {} threads ({} after)",
+            t.heaps.len(),
+            t.walk.len(),
+            t.walk_after.len(),
+            t.objects.len(),
+            t.freed.len(),
+            t.globals.len(),
+            t.decoys.len(),
+            t.modules.len(),
+            t.threads.len(),
+            t.threads_after.len()
+        );
+    }
+    for d in dumps {
+        let f = &d.facts;
+        let _ = writeln!(
+            out,
+            "  -- {} [{} {} {} {}]: {} bytes, {} ranges, {} pages, {} streams, {} modules, {} threads, {} heaps, {} blocks, {} refusals",
+            d.label,
+            d.row.writer,
+            d.row.flags,
+            d.row.arch,
+            d.row.moment,
+            f.size,
+            f.ranges.len(),
+            f.pages.len(),
+            f.streams.len(),
+            f.modules.len(),
+            f.threads.len(),
+            f.heaps.len(),
+            f.blocks.len(),
+            f.refusals.len()
+        );
+        if !f.refusals.is_empty() {
+            let mut codes: BTreeMap<String, usize> = BTreeMap::new();
+            for (w, _, c) in &f.refusals {
+                *codes.entry(format!("{c}@{w}")).or_default() += 1;
+            }
+            let _ = writeln!(out, "     rdex refusals: {codes:?}");
+        }
+        if let Some(t) = truth {
+            let r = compare::rdex_vs_truth(f, t);
+            let _ = writeln!(
+                out,
+                "     rdex vs HeapWalk: {}/{} heaps found, {} blocks compared, {} matched, {} state, {} size, {} missing in rdex, {} extra in rdex, {} unstable left out => {} differences",
+                r.heaps_listed - r.heaps_missing,
+                r.heaps_listed,
+                r.blocks_compared,
+                r.blocks_matched,
+                r.state_differs,
+                r.size_differs,
+                r.missing_in_rdex,
+                r.extra_in_rdex,
+                r.unstable,
+                r.differences()
+            );
+            let _ = writeln!(out, "     objects: {}", objects_line(f, t));
+            let _ = writeln!(out, "     modules and threads: {}", process_line(f, t));
+        }
+        match &d.cdb {
+            Err(reason) => {
+                let _ = writeln!(out, "     rdex vs cdb: SKIPPED: {reason}");
+            }
+            Ok(CdbView {
+                listed,
+                walk,
+                listed_by_rdex,
+            }) => {
+                let r = compare::rdex_vs_cdb(f, listed, walk);
+                let _ = writeln!(
+                    out,
+                    "     rdex vs cdb: {} heaps {}, {} compared, {} only cdb, {} only rdex; {} blocks matched, {} state {:?}, {} size, {} only rdex {:?}, {} only cdb {:?}; explained: {} segment headers only cdb, states {:?}; cdb read errors {}, unparsed {}; skipped {:?} => {} differences",
+                    listed.len(),
+                    if *listed_by_rdex {
+                        "walked at rdex's addresses (cdb could not list them: no ntdll data in the dump)"
+                    } else {
+                        "listed by cdb"
+                    },
+                    r.heaps_compared,
+                    r.heaps_only_cdb,
+                    r.heaps_only_rdex,
+                    r.blocks_matched,
+                    r.state_differs,
+                    r.state_pairs,
+                    r.size_differs,
+                    r.only_rdex,
+                    one_side(&r.one_sided, "rdex"),
+                    r.only_cdb,
+                    one_side(&r.one_sided, "cdb"),
+                    r.headers_only_cdb,
+                    r.explained_states,
+                    r.cdb_read_errors,
+                    r.cdb_unparsed,
+                    r.skipped,
+                    r.differences()
+                );
+                if !r.heaps_only_rdex_unlisted.is_empty() {
+                    let _ = writeln!(
+                        out,
+                        "     rdex vs cdb: heaps only rdex found, by its weaker tiers (not differences): {:?}",
+                        r.heaps_only_rdex_unlisted
+                    );
+                }
+                if let Some(t) = truth
+                    && r.state_differs + r.only_rdex + r.only_cdb > 0
+                {
+                    let a = compare::arbitrate(f, walk, t);
+                    let _ = writeln!(
+                        out,
+                        "     HeapWalk arbitrates rdex vs cdb: rdex right {}, cdb right {}, neither {}, unjudged {}",
+                        a.rdex_right, a.cdb_right, a.neither, a.unjudged
+                    );
+                }
+            }
+        }
+    }
+    let at = |m: &str| dumps.iter().find(|d| d.row.moment == m);
+    match (at("t0"), at("t2")) {
+        (Some(t0), Some(t2)) => {
+            let all: Vec<(String, &Facts)> =
+                dumps.iter().map(|d| (d.label.clone(), &d.facts)).collect();
+            let _ = writeln!(
+                out,
+                "  writers against each other (brackets {} .. {}, reference {}):",
+                t0.label, t2.label, t0.label
+            );
+            for r in compare::writers(&all, (&t0.facts, &t2.facts), &t0.facts) {
+                let _ = writeln!(
+                    out,
+                    "     {}: {} pages, {} only here, {} lacking of the union; streams lacking {:?}, only here {:?}; suspected fabricated zero pages {} ({} unstable left out); modules lacking {}, identity fields differing {:?}",
+                    r.label,
+                    r.pages,
+                    r.pages_only_here,
+                    r.pages_lacking,
+                    r.streams_lacking,
+                    r.streams_only_here,
+                    r.suspected_fabricated_zero,
+                    r.zero_unstable,
+                    r.modules_lacking,
+                    r.module_fields_differ
+                );
+            }
+        }
+        _ => {
+            let _ = writeln!(out, "  writers: SKIPPED: no t0 and t2 brackets");
+        }
+    }
+    match (at("t0"), at("t1")) {
+        (Some(a), Some(b)) => {
+            let s = compare::stability(&a.facts, &b.facts);
+            let _ = writeln!(
+                out,
+                "  stability pair {} / {}: {} heaps differ, {} blocks compared, {} blocks differ, {} whole pages differ",
+                a.label,
+                b.label,
+                s.heaps_differ,
+                s.blocks_compared,
+                s.blocks_differ,
+                s.pages_differ
+            );
+        }
+        _ => {
+            let _ = writeln!(out, "  stability pair: SKIPPED: no t0 and t1");
+        }
+    }
+}
+
+fn one_side(m: &BTreeMap<(String, &'static str), usize>, side: &str) -> BTreeMap<String, usize> {
+    m.iter()
+        .filter(|((_, s), _)| *s == side)
+        .map(|((o, _), n)| (o.clone(), *n))
+        .collect()
+}
+
+/// The truth's modules (by base and size) and threads against one dump's,
+/// and the heaps rdex found beyond `GetProcessHeaps`'s list.
+fn process_line(f: &Facts, t: &Truth) -> String {
+    let modules = t
+        .modules
+        .iter()
+        .filter(|m| {
+            f.modules
+                .iter()
+                .any(|x| x.base == m.base && x.size == m.size)
+        })
+        .count();
+    let extra_modules = f
+        .modules
+        .iter()
+        .filter(|x| !t.modules.iter().any(|m| m.base == x.base))
+        .count();
+    let threads = t.threads.iter().filter(|id| f.threads.contains(id)).count();
+    let extra_threads = f
+        .threads
+        .iter()
+        .filter(|id| !t.threads.contains(id))
+        .count();
+    let width = compare::truth_width(t);
+    let mut beyond: BTreeMap<String, usize> = BTreeMap::new();
+    for h in &f.heaps {
+        if h.width == width && !t.heaps.contains(&h.base) {
+            *beyond.entry(h.discovery.clone()).or_default() += 1;
+        }
+    }
+    let other_world = f.heaps.iter().filter(|h| h.width != width).count();
+    format!(
+        "{modules}/{} of the truth's modules, {extra_modules} more in the dump; {threads}/{} of its threads, {extra_threads} more; heaps of its world beyond GetProcessHeaps {beyond:?}; {other_world} heaps of the other world",
+        t.modules.len(),
+        t.threads.len()
+    )
+}
+
+/// The object set against one dump, counts only: what K2 will start from.
+fn objects_line(f: &Facts, t: &Truth) -> String {
+    let width = compare::truth_width(t);
+    let block_with = |address: u64, state: &str| {
+        f.blocks.iter().any(|b| {
+            b.width == width
+                && b.state == state
+                && b.user
+                    .zip(b.user_size)
+                    .is_some_and(|(u, s)| u <= address && address < u + s.max(1))
+        })
+    };
+    let (mut intact, mut absent, mut changed) = (0, 0, 0);
+    let (mut heap_objects, mut in_busy) = (0, 0);
+    let mut vf_of: BTreeMap<&str, Vec<(u64, u64)>> = BTreeMap::new();
+    for o in &t.objects {
+        let words: Vec<Option<Option<u64>>> = o
+            .vfptrs
+            .iter()
+            .map(|v| f.words.get(&(o.address + v.offset)).copied())
+            .collect();
+        if words.iter().any(|w| matches!(w, None | Some(None))) {
+            absent += 1;
+        } else if o
+            .vfptrs
+            .iter()
+            .zip(&words)
+            .all(|(v, w)| *w == Some(Some(v.value)))
+        {
+            intact += 1;
+        } else {
+            changed += 1;
+        }
+        if o.storage == "heap" || o.storage == "private_heap" {
+            heap_objects += 1;
+            if block_with(o.address, "busy") {
+                in_busy += 1;
+            }
+        }
+        vf_of
+            .entry(o.class.as_str())
+            .or_insert_with(|| o.vfptrs.iter().map(|v| (v.offset, v.value)).collect());
+    }
+    // A stale vptr is any class's vftable, its own or a base's: the
+    // destructors leave each base's in turn.
+    let any_vftable: std::collections::BTreeSet<u64> = t
+        .vftables
+        .iter()
+        .map(|v| v.value)
+        .chain(
+            t.objects
+                .iter()
+                .flat_map(|o| o.vfptrs.iter().map(|v| v.value)),
+        )
+        .collect();
+    let offsets = super::run::class_offsets(t);
+    let (mut stale, mut stale_own, mut freed_absent, mut in_free, mut reused) = (0, 0, 0, 0, 0);
+    for fr in &t.freed {
+        let own: Vec<(u64, u64)> = vf_of.get(fr.class.as_str()).cloned().unwrap_or_default();
+        let offs = offsets
+            .get(fr.class.as_str())
+            .cloned()
+            .unwrap_or_else(|| vec![0]);
+        let words: Vec<Option<u64>> = offs
+            .iter()
+            .map(|off| f.words.get(&(fr.address + off)).copied().flatten())
+            .collect();
+        if words.iter().all(Option::is_none) {
+            freed_absent += 1;
+        } else if words.iter().flatten().any(|w| any_vftable.contains(w)) {
+            stale += 1;
+            if own
+                .iter()
+                .any(|(off, value)| f.words.get(&(fr.address + off)) == Some(&Some(*value)))
+            {
+                stale_own += 1;
+            }
+        }
+        if block_with(fr.address, "free") {
+            in_free += 1;
+        } else if block_with(fr.address, "busy") {
+            reused += 1;
+        }
+    }
+    let decoys = t
+        .decoys
+        .iter()
+        .filter(|d| f.words.get(&d.address) == Some(&Some(d.value)))
+        .count();
+    format!(
+        "{} live ({intact} with every vptr as recorded, {changed} changed, {absent} not captured; {in_busy}/{heap_objects} heap objects inside a busy rdex block), {} freed ({stale} with a stale vptr surviving, {stale_own} of them the class's own; {freed_absent} not captured; {in_free} inside a free rdex block, {reused} inside a busy one), {decoys}/{} decoys captured as written",
+        t.objects.len(),
+        t.freed.len(),
+        t.decoys.len()
+    )
+}
+
+/// One injection against the live facts of one process: true when every
+/// comparator it targets reported it.
+fn injection_report(
+    out: &mut String,
+    dumps: &[Dump],
+    truth: Option<&Truth>,
+    what: Injection,
+) -> bool {
+    let at = |m: &str| dumps.iter().position(|d| d.row.moment == m);
+    let mut ok = true;
+    let mut line = |out: &mut String, comparator: &str, before: usize, after: usize| {
+        let caught = after > before;
+        ok &= caught;
+        let _ = writeln!(
+            out,
+            "  inject {}: {comparator}: {before} -> {after} differences: {}",
+            what.name(),
+            if caught { "REPORTED" } else { "NOT REPORTED" }
+        );
+    };
+    match what {
+        Injection::DropBlock | Injection::FlipState => {
+            let Some(i) = at("t0") else {
+                let _ = writeln!(out, "  inject {}: SKIPPED: no t0 dump", what.name());
+                return true;
+            };
+            let base = &dumps[i];
+            let mut f = base.facts.clone();
+            let Some(done) = compare::inject(what, &mut f, None) else {
+                let _ = writeln!(out, "  inject {}: SKIPPED: no eligible block", what.name());
+                return true;
+            };
+            let _ = writeln!(out, "  inject {} into {}: {done}", what.name(), base.label);
+            if let Some(t) = truth {
+                line(
+                    out,
+                    "rdex vs HeapWalk",
+                    compare::rdex_vs_truth(&base.facts, t).differences(),
+                    compare::rdex_vs_truth(&f, t).differences(),
+                );
+            }
+            if let Ok(CdbView { listed, walk, .. }) = &base.cdb {
+                // A block of a heap cdb walked: the comparator is shown a
+                // difference it can see, not one in a heap it skips.
+                let walked = |b: &BlockFact| {
+                    walk.get(&b.heap)
+                        .is_some_and(|h| h.skip.is_none() && !h.blocks.is_empty())
+                };
+                let mut g = base.facts.clone();
+                match compare::inject_where(what, &mut g, None, &walked) {
+                    Some(done) => {
+                        let _ = writeln!(out, "  inject {} for cdb: {done}", what.name());
+                        line(
+                            out,
+                            "rdex vs cdb",
+                            compare::rdex_vs_cdb(&base.facts, listed, walk).differences(),
+                            compare::rdex_vs_cdb(&g, listed, walk).differences(),
+                        );
+                    }
+                    None => {
+                        let _ = writeln!(
+                            out,
+                            "  inject {}: rdex vs cdb: SKIPPED: no block in a heap cdb walked",
+                            what.name()
+                        );
+                    }
+                }
+            }
+            if let Some(j) = at("t1") {
+                line(
+                    out,
+                    "stability pair",
+                    compare::stability(&base.facts, &dumps[j].facts).blocks_differ,
+                    compare::stability(&f, &dumps[j].facts).blocks_differ,
+                );
+            }
+        }
+        Injection::ZeroPage | Injection::DropStream | Injection::ChangeCv => {
+            let (Some(t0), Some(t2)) = (at("t0"), at("t2")) else {
+                let _ = writeln!(out, "  inject {}: SKIPPED: no brackets", what.name());
+                return true;
+            };
+            // The first writer between the brackets that has something
+            // eligible.
+            let mut chosen = None;
+            for (i, d) in dumps.iter().enumerate() {
+                if d.row.moment != "mid" {
+                    continue;
+                }
+                let mut f = d.facts.clone();
+                if let Some(done) = compare::inject(what, &mut f, Some(&dumps[t0].facts)) {
+                    chosen = Some((i, f, done));
+                    break;
+                }
+            }
+            let Some((i, f, done)) = chosen else {
+                let _ = writeln!(
+                    out,
+                    "  inject {}: SKIPPED: no writer between the brackets has an eligible fact",
+                    what.name()
+                );
+                return true;
+            };
+            let _ = writeln!(
+                out,
+                "  inject {} into {}: {done}",
+                what.name(),
+                dumps[i].label
+            );
+            let label = dumps[i].label.clone();
+            let score = |facts: &Facts| {
+                let all: Vec<(String, &Facts)> = dumps
+                    .iter()
+                    .enumerate()
+                    .map(|(j, d)| (d.label.clone(), if j == i { facts } else { &d.facts }))
+                    .collect();
+                let r =
+                    compare::writers(&all, (&dumps[t0].facts, &dumps[t2].facts), &dumps[t0].facts);
+                let mine = r
+                    .iter()
+                    .find(|x| x.label == label)
+                    .cloned()
+                    .unwrap_or_default();
+                match what {
+                    Injection::ZeroPage => mine.suspected_fabricated_zero,
+                    Injection::DropStream => mine.streams_lacking.len(),
+                    _ => mine.differences(),
+                }
+            };
+            line(out, "writer vs writer", score(&dumps[i].facts), score(&f));
+        }
+    }
+    ok
+}

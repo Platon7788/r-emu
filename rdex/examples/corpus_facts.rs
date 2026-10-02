@@ -17,6 +17,9 @@
 //! - `module\t<base>\t<size>\t<timestamp>\t<checksum>\t<debug id|->\t<debug file|->\t<file name>`;
 //! - `thread\t<id>`;
 //! - `heap\t<32|64>\t<base>\t<kind>\t<front end>\t<discovery>`;
+//! - `segment\t<32|64>\t<heap>\t<base>\t<first block>\t<end>`: `[base, first
+//!   block)` is the segment's own header, which rdex reports as a gap and
+//!   cdb lists as a busy block;
 //! - `block\t<32|64>\t<heap>\t<address>\t<user|->\t<user size|->\t<block size>\t<state>\t<origin>`;
 //! - `refusal\t<32|64>\t<heap|->\t<code>`;
 //! - `word\t<address>\t<value|absent>`: the pointer-sized word at each
@@ -91,7 +94,13 @@ fn opt(v: Option<u64>) -> String {
 /// A field with its tabs and line breaks replaced, so one fact is one line.
 fn field(s: &str) -> String {
     s.chars()
-        .map(|c| if c == '\t' || c == '\n' || c == '\r' { ' ' } else { c })
+        .map(|c| {
+            if c == '\t' || c == '\n' || c == '\r' {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect()
 }
 
@@ -207,7 +216,8 @@ fn facts(path: &str, probe: Option<&str>, word_bytes: usize) -> Result<String, S
             m.raw.checksum,
             m.debug_identifier()
                 .map_or_else(|| "-".to_string(), |d| field(&d.to_string())),
-            m.debug_file().map_or_else(|| "-".to_string(), |d| field(&d)),
+            m.debug_file()
+                .map_or_else(|| "-".to_string(), |d| field(&d)),
             field(name)
         );
     }
@@ -223,6 +233,13 @@ fn facts(path: &str, probe: Option<&str>, word_bytes: usize) -> Result<String, S
             "heap\t{w}\t{:x}\t{:?}\t{:?}\t{:?}",
             heap.base, heap.kind, heap.front_end, heap.discovery
         );
+        for s in &heap.segments {
+            let _ = writeln!(
+                t,
+                "segment\t{w}\t{:x}\t{:x}\t{:x}\t{:x}",
+                heap.base, s.base, s.first_block, s.end
+            );
+        }
         for b in &heap.blocks {
             blocks += 1;
             let _ = writeln!(

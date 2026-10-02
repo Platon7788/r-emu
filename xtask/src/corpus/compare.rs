@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::cdb::{CdbHeap, CdbHeapKind, CdbState};
+use super::cdb::{CdbHeap, CdbHeapKind, CdbOrigin, CdbState};
 use super::dumpfacts::{BlockFact, Facts};
 use super::truth::{Truth, WalkEntry};
 
@@ -127,8 +127,11 @@ pub(crate) struct CdbReport {
     pub heaps_compared: usize,
     /// Heaps cdb listed that rdex did not walk.
     pub heaps_only_cdb: usize,
-    /// Heaps rdex walked that cdb did not list.
+    /// Heaps rdex found on the heap list that cdb did not list.
     pub heaps_only_rdex: usize,
+    /// Heaps rdex found by a weaker tier (by discovery) that cdb did not
+    /// list: reported, not a difference.
+    pub heaps_only_rdex_unlisted: BTreeMap<String, usize>,
     /// Named skips: `(reason, heaps)`.
     pub skipped: BTreeMap<String, usize>,
     pub blocks_matched: usize,
@@ -143,7 +146,27 @@ pub(crate) struct CdbReport {
     pub state_pairs: BTreeMap<(String, String), usize>,
     /// `(rdex origin, side) -> count` for blocks only one side has.
     pub one_sided: BTreeMap<(String, &'static str), usize>,
+    /// cdb's busy block at a segment's base: the segment's own header,
+    /// which rdex reports as a gap ([`EXPLAINED`]); not a difference.
+    pub headers_only_cdb: usize,
+    /// State pairs [`EXPLAINED`] names, with their counts; not differences.
+    pub explained_states: BTreeMap<(String, String), usize>,
 }
+
+/// The differences between rdex and cdb that are a difference of
+/// vocabulary, each with the evidence that says so. Everything else is
+/// counted as a difference.
+///
+/// - **A segment's header.** cdb lists `[segment base, first block)` (the
+///   `_HEAP` or `_HEAP_SEGMENT` structure) as a busy back-end block; rdex
+///   reports it as the segment's header gap. HeapWalk lists it as the
+///   region entry, not a block (the witness's rdex-against-HeapWalk leg has
+///   no extra or missing block for it).
+/// - **`(internal:Marker, Busy)`.** The busy block before an uncommitted
+///   range or a segment's end, with an unused-byte count below any
+///   allocation's: rdex calls it the heap's own marker, cdb busy. HeapWalk
+///   does not list it as a block (same leg, same evidence).
+pub(crate) const EXPLAINED: &[(&str, &str)] = &[("internal:Marker", "Busy")];
 
 impl CdbReport {
     pub(crate) fn differences(&self) -> usize {
@@ -220,10 +243,13 @@ pub(crate) fn rdex_vs_cdb(
                 }
                 Some(c) => {
                     if as_cdb_state(&b.state) != c.state {
-                        r.state_differs += 1;
-                        *r.state_pairs
-                            .entry((b.state.clone(), format!("{:?}", c.state)))
-                            .or_default() += 1;
+                        let pair = (b.state.clone(), format!("{:?}", c.state));
+                        if EXPLAINED.contains(&(pair.0.as_str(), pair.1.as_str())) {
+                            *r.explained_states.entry(pair).or_default() += 1;
+                        } else {
+                            r.state_differs += 1;
+                            *r.state_pairs.entry(pair).or_default() += 1;
+                        }
                     } else if b.size != c.size {
                         r.size_differs += 1;
                     } else {
@@ -232,8 +258,21 @@ pub(crate) fn rdex_vs_cdb(
                 }
             }
         }
+        let segment_bases: BTreeSet<u64> = facts
+            .segments
+            .iter()
+            .filter(|s| s.width == heap.width && s.heap == base)
+            .map(|s| s.base)
+            .collect();
         for (address, c) in &cdb_blocks {
             if !mine.contains_key(address) {
+                if c.state == CdbState::Busy
+                    && c.origin == CdbOrigin::Backend
+                    && segment_bases.contains(address)
+                {
+                    r.headers_only_cdb += 1;
+                    continue;
+                }
                 r.only_cdb += 1;
                 *r.one_sided
                     .entry((format!("{:?}", c.origin).to_ascii_lowercase(), "cdb"))
@@ -243,12 +282,112 @@ pub(crate) fn rdex_vs_cdb(
     }
     // rdex's heaps of the world cdb walked that cdb did not list.
     let bases: BTreeSet<u64> = listed.iter().map(|&(b, _)| b).collect();
-    r.heaps_only_rdex = facts
+    for h in facts
         .heaps
         .iter()
         .filter(|h| worlds.contains(&h.width) && !bases.contains(&h.base))
-        .count();
+    {
+        // A heap rdex found on the heap manager's own list is a
+        // difference; one found by its weaker tiers (a signature scan, a
+        // PEB field) is what rdex itself calls "found, not listed".
+        if h.discovery == "HeapList" {
+            r.heaps_only_rdex += 1;
+        } else {
+            *r.heaps_only_rdex_unlisted
+                .entry(h.discovery.clone())
+                .or_default() += 1;
+        }
+    }
     r
+}
+
+/// Who HeapWalk sides with, for each block rdex and cdb disagree on.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Arbitration {
+    /// HeapWalk lists the block as rdex has it (and cdb does not).
+    pub rdex_right: usize,
+    /// HeapWalk lists the block as cdb has it (and rdex does not).
+    pub cdb_right: usize,
+    /// HeapWalk lists it as neither has it.
+    pub neither: usize,
+    /// Blocks HeapWalk cannot judge: allocator-internal on the side that
+    /// has them, or a virtual block (no header size to step over).
+    pub unjudged: usize,
+}
+
+/// For every block only one of rdex and cdb has, and every block whose
+/// state they disagree on, ask the witness's `HeapWalk`. A block's program
+/// address is cdb's header address plus the header (16 bytes on x64, 8 on
+/// x86) for back-end and LFH blocks: HeapWalk's `lpData`.
+pub(crate) fn arbitrate(
+    facts: &Facts,
+    walk: &BTreeMap<u64, CdbHeap>,
+    truth: &Truth,
+) -> Arbitration {
+    let width = truth_width(truth);
+    let header = u64::from(width / 4);
+    let listed: BTreeMap<u64, bool> = truth
+        .walk
+        .iter()
+        .filter(|e| e.is_block())
+        .map(|e| (e.data, e.is_busy()))
+        .collect();
+    let mut a = Arbitration::default();
+    for (&base, theirs) in walk {
+        if theirs.skip.is_some() {
+            continue;
+        }
+        let mine: BTreeMap<u64, &BlockFact> = facts
+            .blocks
+            .iter()
+            .filter(|b| b.width == width && b.heap == base)
+            .map(|b| (b.address, b))
+            .collect();
+        if mine.is_empty() {
+            continue;
+        }
+        let cdb_blocks: BTreeMap<u64, _> = theirs.blocks.iter().map(|b| (b.address, b)).collect();
+        for (address, b) in &mine {
+            let c = cdb_blocks.get(address);
+            let disagree = match c {
+                None => true,
+                Some(c) => as_cdb_state(&b.state) != c.state,
+            };
+            if !disagree {
+                continue;
+            }
+            let Some(user) = b.user.filter(|_| b.state == "busy" || b.state == "free") else {
+                a.unjudged += 1;
+                continue;
+            };
+            match (listed.get(&user), c) {
+                (Some(&busy), None) if busy == (b.state == "busy") => a.rdex_right += 1,
+                (Some(&busy), Some(c)) if busy == (c.state == CdbState::Busy) => a.cdb_right += 1,
+                (Some(&busy), Some(_)) if busy == (b.state == "busy") => a.rdex_right += 1,
+                _ => a.neither += 1,
+            }
+        }
+        let segment_bases: BTreeSet<u64> = facts
+            .segments
+            .iter()
+            .filter(|s| s.width == width && s.heap == base)
+            .map(|s| s.base)
+            .collect();
+        for (address, c) in &cdb_blocks {
+            if mine.contains_key(address) || segment_bases.contains(address) {
+                continue;
+            }
+            if c.origin == CdbOrigin::Virtual || c.state == CdbState::Internal {
+                a.unjudged += 1;
+                continue;
+            }
+            match listed.get(&(address + header)) {
+                Some(&busy) if busy == (c.state == CdbState::Busy) => a.cdb_right += 1,
+                _ => a.neither += 1,
+            }
+        }
+    }
+    a
 }
 
 /// One writer against the others of the same park.
@@ -480,20 +619,30 @@ pub(crate) fn inject(
     facts: &mut Facts,
     bracket: Option<&Facts>,
 ) -> Option<String> {
+    inject_where(what, facts, bracket, &|_| true)
+}
+
+/// [`inject`], choosing only among the blocks `eligible` accepts (a
+/// comparator that sees only some heaps is shown a block it can see).
+pub(crate) fn inject_where(
+    what: Injection,
+    facts: &mut Facts,
+    bracket: Option<&Facts>,
+    eligible: &dyn Fn(&BlockFact) -> bool,
+) -> Option<String> {
     match what {
         Injection::DropBlock => {
             let i = facts
                 .blocks
                 .iter()
-                .position(|b| b.state == "busy" && b.user.is_some())?;
+                .position(|b| b.state == "busy" && b.user.is_some() && eligible(b))?;
             let b = facts.blocks.remove(i);
             Some(format!("dropped a busy {} block", b.origin))
         }
         Injection::FlipState => {
-            let b = facts
-                .blocks
-                .iter_mut()
-                .find(|b| (b.state == "busy" || b.state == "free") && b.user.is_some())?;
+            let b = facts.blocks.iter_mut().find(|b| {
+                (b.state == "busy" || b.state == "free") && b.user.is_some() && eligible(b)
+            })?;
             b.state = if b.state == "busy" { "free" } else { "busy" }.into();
             Some(format!("flipped a {} block to {}", b.origin, b.state))
         }
@@ -505,9 +654,9 @@ pub(crate) fn inject(
                     p.captured == PAGE
                         && !p.zero
                         && bracket.is_none_or(|br| {
-                            br.pages.get(addr).is_some_and(|q| {
-                                q.captured == PAGE && !q.zero && q.hash == p.hash
-                            })
+                            br.pages
+                                .get(addr)
+                                .is_some_and(|q| q.captured == PAGE && !q.zero && q.hash == p.hash)
                         })
                 })
                 .map(|(&addr, _)| addr)?;
@@ -517,7 +666,13 @@ pub(crate) fn inject(
             Some("zeroed a whole non-zero page".to_string())
         }
         Injection::DropStream => {
-            let t = *facts.streams.keys().next()?;
+            // A real stream, not a directory slot left unused (type 0).
+            let t = facts
+                .streams
+                .keys()
+                .copied()
+                .find(|&t| t != 0)
+                .or_else(|| facts.streams.keys().next().copied())?;
             facts.streams.remove(&t);
             Some(format!("dropped stream type {t}"))
         }
@@ -532,15 +687,22 @@ pub(crate) fn inject(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::corpus::cdb::{CdbBlock, CdbOrigin};
+    use crate::corpus::cdb::CdbBlock;
     use crate::corpus::dumpfacts::{HeapFact, ModuleFact, Page};
     use crate::corpus::truth::PROCESS_HEAP_ENTRY_BUSY;
 
     const HEAP: u64 = 0x50_0000;
 
+    type World = (
+        Facts,
+        Truth,
+        Vec<(u64, CdbHeapKind)>,
+        BTreeMap<u64, CdbHeap>,
+    );
+
     /// A heap of three back-end blocks (busy, free, busy) as rdex, cdb and
     /// HeapWalk each see it; two writers and two brackets with equal pages.
-    fn world() -> (Facts, Truth, Vec<(u64, CdbHeapKind)>, BTreeMap<u64, CdbHeap>) {
+    fn world() -> World {
         let mut f = Facts {
             sha256: "00".into(),
             view: "native".into(),
@@ -553,7 +715,11 @@ mod tests {
             front_end: "None".into(),
             discovery: "HeapList".into(),
         });
-        let blocks = [(0x1000u64, 0x40u64, "busy", 0x30u64), (0x1040, 0x80, "free", 0x60), (0x10c0, 0x20, "busy", 0x8)];
+        let blocks = [
+            (0x1000u64, 0x40u64, "busy", 0x30u64),
+            (0x1040, 0x80, "free", 0x60),
+            (0x10c0, 0x20, "busy", 0x8),
+        ];
         for (off, size, state, user_size) in blocks {
             f.blocks.push(BlockFact {
                 width: 64,
@@ -594,7 +760,11 @@ mod tests {
                 data: HEAP + off + 0x10,
                 size: user_size,
                 overhead: 0,
-                flags: if state == "busy" { PROCESS_HEAP_ENTRY_BUSY } else { 0 },
+                flags: if state == "busy" {
+                    PROCESS_HEAP_ENTRY_BUSY
+                } else {
+                    0
+                },
             })
             .collect();
         let truth = Truth {
@@ -609,6 +779,7 @@ mod tests {
             freed: vec![],
             globals: vec![],
             decoys: vec![],
+            vftables: vec![],
             modules: vec![],
             threads: vec![1],
             threads_after: vec![1],
@@ -619,7 +790,11 @@ mod tests {
                 .map(|&(off, size, state, user_size)| CdbBlock {
                     address: HEAP + off,
                     size,
-                    state: if state == "busy" { CdbState::Busy } else { CdbState::Free },
+                    state: if state == "busy" {
+                        CdbState::Busy
+                    } else {
+                        CdbState::Free
+                    },
                     origin: CdbOrigin::Backend,
                     requested: (state == "busy").then_some(user_size),
                 })
@@ -642,9 +817,16 @@ mod tests {
         assert_eq!(c.blocks_matched, 3, "{c:?}");
         let w = writers(&[("a".into(), &f), ("b".into(), &f)], (&f, &f), &f);
         assert_eq!(w.len(), 2);
-        assert!(w.iter().all(|r| r.differences() == 0 && r.pages == 4), "{w:?}");
+        assert!(
+            w.iter().all(|r| r.differences() == 0 && r.pages == 4),
+            "{w:?}"
+        );
         let s = stability(&f, &f);
-        assert_eq!((s.blocks_differ, s.heaps_differ, s.blocks_compared), (0, 0, 3), "{s:?}");
+        assert_eq!(
+            (s.blocks_differ, s.heaps_differ, s.blocks_compared),
+            (0, 0, 3),
+            "{s:?}"
+        );
     }
 
     #[test]
@@ -674,7 +856,11 @@ mod tests {
         let (f, ..) = world();
         let mut zeroed = f.clone();
         assert!(inject(Injection::ZeroPage, &mut zeroed, Some(&f)).is_some());
-        let w = writers(&[("full".into(), &f), ("zeroed".into(), &zeroed)], (&f, &f), &f);
+        let w = writers(
+            &[("full".into(), &f), ("zeroed".into(), &zeroed)],
+            (&f, &f),
+            &f,
+        );
         let r = w.iter().find(|r| r.label == "zeroed").unwrap();
         assert_eq!(r.suspected_fabricated_zero, 1, "{r:?}");
         assert_eq!(r.zero_unstable, 0);
@@ -683,9 +869,17 @@ mod tests {
         let mut moved = f.clone();
         let page = *zeroed.pages.iter().find(|(_, p)| p.zero).unwrap().0;
         moved.pages.get_mut(&page).unwrap().hash ^= 1;
-        let w = writers(&[("full".into(), &f), ("zeroed".into(), &zeroed)], (&f, &moved), &f);
+        let w = writers(
+            &[("full".into(), &f), ("zeroed".into(), &zeroed)],
+            (&f, &moved),
+            &f,
+        );
         let r = w.iter().find(|r| r.label == "zeroed").unwrap();
-        assert_eq!((r.suspected_fabricated_zero, r.zero_unstable), (0, 1), "{r:?}");
+        assert_eq!(
+            (r.suspected_fabricated_zero, r.zero_unstable),
+            (0, 1),
+            "{r:?}"
+        );
     }
 
     #[test]
@@ -710,7 +904,10 @@ mod tests {
         g.pages.remove(&first);
         let w = writers(&[("a".into(), &f), ("b".into(), &g)], (&f, &f), &f);
         assert_eq!(w.iter().find(|r| r.label == "b").unwrap().pages_lacking, 1);
-        assert_eq!(w.iter().find(|r| r.label == "a").unwrap().pages_only_here, 1);
+        assert_eq!(
+            w.iter().find(|r| r.label == "a").unwrap().pages_only_here,
+            1
+        );
         let mut h = f.clone();
         h.heaps.clear();
         h.blocks.clear();
@@ -727,7 +924,93 @@ mod tests {
         assert_eq!(c.heaps_compared, 0);
         assert_eq!(c.blocks_matched, 0);
         let listed_segment = rdex_vs_cdb(&f, &[(HEAP, CdbHeapKind::Segment)], &BTreeMap::new());
-        assert_eq!(listed_segment.skipped.values().sum::<usize>(), 1, "{listed_segment:?}");
+        assert_eq!(
+            listed_segment.skipped.values().sum::<usize>(),
+            1,
+            "{listed_segment:?}"
+        );
+    }
+
+    /// The two vocabulary differences are counted apart, and only those:
+    /// the same header block at an address that is no segment's base, or a
+    /// marker cdb calls free, are differences.
+    #[test]
+    fn the_explained_vocabulary_differences_are_counted_apart_and_only_they() {
+        use crate::corpus::dumpfacts::SegmentFact;
+        let (mut f, _, listed, mut walk) = world();
+        f.segments.push(SegmentFact {
+            width: 64,
+            heap: HEAP,
+            base: HEAP,
+            first_block: HEAP + 0x1000,
+            end: HEAP + 0x10000,
+        });
+        let cdb = walk.get_mut(&HEAP).unwrap();
+        cdb.blocks.push(CdbBlock {
+            address: HEAP,
+            size: 0x740,
+            state: CdbState::Busy,
+            origin: CdbOrigin::Backend,
+            requested: Some(0x73f),
+        });
+        f.blocks.push(BlockFact {
+            width: 64,
+            heap: HEAP,
+            address: HEAP + 0x2000,
+            user: None,
+            user_size: None,
+            size: 0x40,
+            state: "internal:Marker".into(),
+            origin: "backend".into(),
+        });
+        cdb.blocks.push(CdbBlock {
+            address: HEAP + 0x2000,
+            size: 0x40,
+            state: CdbState::Busy,
+            origin: CdbOrigin::Backend,
+            requested: Some(0x3d),
+        });
+        let r = rdex_vs_cdb(&f, &listed, &walk);
+        assert_eq!(
+            (
+                r.headers_only_cdb,
+                r.explained_states.values().sum::<usize>(),
+                r.differences()
+            ),
+            (1, 1, 0),
+            "{r:?}"
+        );
+        // Not at a segment base: a difference.
+        f.segments[0].base = HEAP + 0x8000;
+        assert_eq!(rdex_vs_cdb(&f, &listed, &walk).only_cdb, 1);
+        // A marker cdb calls free: a difference.
+        let cdb = walk.get_mut(&HEAP).unwrap();
+        cdb.blocks.last_mut().unwrap().state = CdbState::Free;
+        assert_eq!(rdex_vs_cdb(&f, &listed, &walk).state_differs, 1);
+    }
+
+    /// HeapWalk arbitrates: a block cdb lost is rdex's, a block rdex lost
+    /// is cdb's, a state flipped on one side is the other's.
+    #[test]
+    fn heapwalk_arbitrates_between_rdex_and_cdb() {
+        let (f, truth, _, walk) = world();
+        assert_eq!(
+            arbitrate(&f, &walk, &truth),
+            Arbitration::default(),
+            "agreement needs no judge"
+        );
+        let mut cdb_lost = walk.clone();
+        cdb_lost.get_mut(&HEAP).unwrap().blocks.remove(0);
+        assert_eq!(arbitrate(&f, &cdb_lost, &truth).rdex_right, 1);
+        let mut rdex_lost = f.clone();
+        rdex_lost.blocks.remove(0);
+        assert_eq!(arbitrate(&rdex_lost, &walk, &truth).cdb_right, 1);
+        let mut flipped = f.clone();
+        flipped.blocks[0].state = "free".into();
+        assert_eq!(arbitrate(&flipped, &walk, &truth).cdb_right, 1);
+        let mut cdb_flipped = walk.clone();
+        cdb_flipped.get_mut(&HEAP).unwrap().blocks[0].state = CdbState::Free;
+        assert_eq!(arbitrate(&f, &cdb_flipped, &truth).rdex_right, 1);
     }
 
     #[test]

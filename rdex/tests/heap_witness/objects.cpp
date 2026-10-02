@@ -16,6 +16,8 @@
 #include <string.h>
 #include "objects.h"
 
+WitnessVftable witness_vftables[WITNESS_MAX_OBJECTS];
+int witness_vftables_count;
 WitnessObject witness_live[WITNESS_MAX_OBJECTS];
 int witness_live_count;
 WitnessFreed witness_freed[WITNESS_MAX_OBJECTS];
@@ -115,6 +117,16 @@ int vfptrs_of(const Shape *p, ULONG_PTR *out) {
     (void)p;
     return 1;
 }
+int vfptrs_of(const Named *p, ULONG_PTR *out) {
+    out[0] = 0;
+    (void)p;
+    return 1;
+}
+int vfptrs_of(const Counted *p, ULONG_PTR *out) {
+    out[0] = 0;
+    (void)p;
+    return 1;
+}
 int vfptrs_of(const Widget *p, ULONG_PTR *out) {
     out[0] = offset_of(p, static_cast<const Shape *>(p));
     out[1] = offset_of(p, static_cast<const Named *>(p));
@@ -136,6 +148,19 @@ template <class T> void live(const T *p, const char *storage) {
     o->size = sizeof(T);
     o->vfptrs = vfptrs_of(p, o->vf_offset);
     for (int i = 0; i < o->vfptrs; i++) o->vf_value[i] = word_at(p, o->vf_offset[i]);
+}
+
+/* The vftables of a complete T, read from a temporary on the stack. */
+template <class T> __declspec(noinline) void vftables_of() {
+    T t;
+    ULONG_PTR offsets[WITNESS_MAX_VFPTRS];
+    int n = vfptrs_of(&t, offsets);
+    for (int i = 0; i < n && witness_vftables_count < WITNESS_MAX_OBJECTS; i++) {
+        WitnessVftable *v = &witness_vftables[witness_vftables_count++];
+        v->cls = T::kName;
+        v->offset = offsets[i];
+        v->value = word_at(&t, offsets[i]);
+    }
 }
 
 template <class T> void freed(const T *p, const char *storage) {
@@ -212,6 +237,14 @@ __declspec(noinline) int park_in_this_frame(int (*park)(void)) {
 } // namespace
 
 extern "C" int witness_objects_park(int (*park)(void)) {
+    vftables_of<Shape>();
+    vftables_of<Circle>();
+    vftables_of<Rect>();
+    vftables_of<Named>();
+    vftables_of<Widget>();
+    vftables_of<Counted>();
+    vftables_of<Gadget>();
+    vftables_of<BigShape>();
     global("g_circle", &g_circle);
     global("g_widget", &g_widget);
     global("g_gadget", &g_gadget);
