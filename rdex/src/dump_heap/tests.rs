@@ -1435,3 +1435,318 @@ pub(crate) fn nt_heap_region(width: HeapWidth, base: u64) -> (u64, Vec<u8>) {
     );
     (base, laid.memory.regions[&base].clone())
 }
+
+/// Several NT LFH subsegments in one heap, each in its own container block,
+/// with what each one encodes chosen by the test (closing the sweep's
+/// survivors in `lfh.rs`: the decoded offsets' checks, the budget and its
+/// refund, the unused-bytes edge).
+mod nt_lfh_multi {
+    use super::*;
+
+    const META32: u64 = 0x0300_0000;
+    const META64: u64 = 0x0000_0400_0000_0000;
+    const KEY: u32 = 0x0bad_cafe;
+    const UNITS: u16 = 4;
+
+    /// One subsegment: its block count, and the offsets it encodes when
+    /// not the true ones (`(first, stride)`), and whether block 1's header
+    /// lacks the LFH mark.
+    #[derive(Clone, Copy)]
+    struct SubSpec {
+        count: u64,
+        encodes: Option<(u64, u64)>,
+        unmarked: bool,
+    }
+
+    fn spec(count: u64) -> SubSpec {
+        SubSpec {
+            count,
+            encodes: None,
+            unmarked: false,
+        }
+    }
+
+    /// The laid heap and each subsegment's `(subsegment, user blocks,
+    /// first, stride)`.
+    fn laid(width: HeapWidth, subs: &[SubSpec]) -> (Laid, Vec<(u64, u64, u64, u64)>) {
+        let layout = layout_of(width);
+        let g = layout.granularity;
+        let stride = u64::from(UNITS) * g;
+        let first_of = |count: u64| {
+            let word = layout.ptr;
+            let bitmap = count.div_ceil(8).div_ceil(word) * word;
+            (layout.ud_bitmap_data + bitmap).div_ceil(g) * g
+        };
+        let mut blocks: Vec<ModelBlock> = subs
+            .iter()
+            .map(|s| ModelBlock {
+                units: ((first_of(s.count) + s.count * stride) / g + 2) as u16,
+                kind: Kind::Allocator,
+            })
+            .collect();
+        blocks.push(ModelBlock {
+            units: 4,
+            kind: Kind::Busy(8),
+        });
+        let model = Model {
+            width,
+            key: [0x5a, 0xa5, 0x3c, 0xc3, 0x11, 0x22, 0x33, 0x44],
+            blocks,
+            ucr: None,
+            fault: None,
+            cyclic_segments: false,
+        };
+        let mut laid = lay_out(&model);
+        let base = laid.base;
+        let meta = if layout.ptr == 8 { META64 } else { META32 };
+        laid.memory.map(meta, vec![0; 0x2000]);
+        let lfh = meta;
+        let m = &mut laid.memory;
+        put_ptr(m, layout, base + layout.front_end_heap, lfh);
+        m.write(base + layout.front_end_heap_type, &[2]);
+        put_ptr(m, layout, lfh + layout.lfh_heap, base);
+        let mut out = Vec::new();
+        for (j, s) in subs.iter().enumerate() {
+            let ud = laid.expected[j].1;
+            let (ss, li, ld) = (
+                meta + 0x100 + 0x100 * j as u64,
+                meta + 0x1000 + 0x80 * j as u64,
+                meta + 0x1800 + 0x80 * j as u64,
+            );
+            let first = first_of(s.count);
+            put_ptr(m, layout, ud + layout.ud_sub_segment, ss);
+            m.write(ud + layout.ud_signature, &USERDATA_SIGNATURE.to_le_bytes());
+            put_ptr(m, layout, ud + layout.ud_bitmap_size, s.count);
+            put_ptr(
+                m,
+                layout,
+                ud + layout.ud_bitmap_buffer,
+                ud + layout.ud_bitmap_data,
+            );
+            let (ef, es) = s.encodes.unwrap_or((first, stride));
+            let offsets = (ef as u32) | ((es as u32) << 16);
+            m.write(
+                ud + layout.ud_encoded_offsets,
+                &(offsets ^ (ud as u32) ^ (lfh as u32) ^ KEY).to_le_bytes(),
+            );
+            put_ptr(m, layout, ss + layout.ss_user_blocks, ud);
+            put_ptr(m, layout, ss + layout.ss_local_info, li);
+            put_ptr(m, layout, li + layout.lsi_local_data, ld);
+            put_ptr(m, layout, ld + layout.ld_low_frag_heap, lfh);
+            m.write(ss + layout.ss_block_size, &UNITS.to_le_bytes());
+            m.write(ss + layout.ss_block_count, &(s.count as u16).to_le_bytes());
+            // Every block busy, header - entry_code unused (the minimum).
+            for b in 0..s.count {
+                let byte = ud + layout.ud_bitmap_data + b / 8;
+                let mut cur = [0u8];
+                assert!(super::super::mem::HeapBytes::read_into(m, byte, &mut cur));
+                m.write(byte, &[cur[0] | 1 << (b % 8)]);
+                let block = ud + first + b * stride;
+                let mark = if s.unmarked && b == 1 { 0 } else { 0x80 };
+                m.write(
+                    block + layout.entry_code + 7,
+                    &[mark | (g - layout.entry_code) as u8],
+                );
+            }
+            // Where the encoded offsets would put the blocks carries the
+            // LFH mark too, so only the offsets' own checks can refuse them.
+            if let Some((ef, es)) = s.encodes {
+                for b in 0..s.count {
+                    let at = ud + ef + b * es + layout.entry_code + 7;
+                    let mut probe = [0u8];
+                    if es > 0 && super::super::mem::HeapBytes::read_into(m, at, &mut probe) {
+                        m.write(at, &[0x80 | (g - layout.entry_code) as u8]);
+                    }
+                }
+            }
+            out.push((ss, ud, first, stride));
+        }
+        (laid, out)
+    }
+
+    fn lfh_count(heaps: &DumpHeaps, base: u64, subsegment: u64) -> usize {
+        heaps
+            .heaps
+            .iter()
+            .find(|h| h.base == base)
+            .expect("found")
+            .blocks
+            .iter()
+            .filter(|b| b.origin == super::super::BlockOrigin::Lfh { subsegment })
+            .count()
+    }
+
+    fn refused_at(heaps: &DumpHeaps, base: u64, reason: HeapRefusalReason, at: u64) -> bool {
+        heaps
+            .heaps
+            .iter()
+            .find(|h| h.base == base)
+            .expect("found")
+            .refusals
+            .iter()
+            .any(|r| r.reason == reason && r.at == Some(at))
+    }
+
+    #[test]
+    fn a_subsegment_whose_offsets_the_key_does_not_place_is_refused() {
+        for width in [HeapWidth::Bits32, HeapWidth::Bits64] {
+            let layout = layout_of(width);
+            let stride = u64::from(UNITS) * layout.granularity;
+            // Two agree on the key; the third encodes another stride, a
+            // first offset inside the header and bitmap, or more blocks
+            // than its container holds.
+            for third in [
+                // A smaller stride: only the stride check refuses it.
+                SubSpec {
+                    count: 9,
+                    encodes: Some((0x40, stride - layout.granularity)),
+                    unmarked: false,
+                },
+                SubSpec {
+                    count: 9,
+                    encodes: Some((layout.ud_bitmap_data, stride)),
+                    unmarked: false,
+                },
+                SubSpec {
+                    count: 9,
+                    encodes: Some((0x40, stride * 64)),
+                    unmarked: false,
+                },
+            ] {
+                let (laid, subs) = laid(width, &[spec(12), spec(20), third]);
+                let heaps = walk(&laid);
+                assert_eq!(lfh_count(&heaps, laid.base, subs[0].0), 12, "{width:?}");
+                assert_eq!(lfh_count(&heaps, laid.base, subs[1].0), 20);
+                assert_eq!(lfh_count(&heaps, laid.base, subs[2].0), 0);
+                assert!(
+                    refused_at(
+                        &heaps,
+                        laid.base,
+                        HeapRefusalReason::SubsegmentInvalid,
+                        subs[2].0
+                    ),
+                    "{width:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_subsegment_running_past_its_container_is_refused() {
+        for width in [HeapWidth::Bits32, HeapWidth::Bits64] {
+            // Its count says more blocks than the container holds; the
+            // bytes past the container carry the LFH mark, so only the
+            // end check can refuse it.
+            let (mut laid, subs) = laid(width, &[spec(12), spec(20)]);
+            let layout = layout_of(width);
+            let (ss, ud, first, stride) = subs[1];
+            let count = 60u64;
+            laid.memory
+                .write(ss + layout.ss_block_count, &(count as u16).to_le_bytes());
+            put_ptr(&mut laid.memory, layout, ud + layout.ud_bitmap_size, count);
+            let first_now = {
+                let word = layout.ptr;
+                let bitmap = count.div_ceil(8).div_ceil(word) * word;
+                (layout.ud_bitmap_data + bitmap).div_ceil(layout.granularity) * layout.granularity
+            };
+            let _ = first;
+            // The key must still be the others': re-encode with the true
+            // offsets of a 60-block subsegment.
+            let offsets = (first_now as u32) | ((stride as u32) << 16);
+            let lfh = if layout.ptr == 8 { META64 } else { META32 };
+            laid.memory.write(
+                ud + layout.ud_encoded_offsets,
+                &(offsets ^ (ud as u32) ^ (lfh as u32) ^ KEY).to_le_bytes(),
+            );
+            for b in 0..count {
+                let block = ud + first_now + b * stride;
+                let mut probe = [0u8];
+                if super::super::mem::HeapBytes::read_into(
+                    &laid.memory,
+                    block + layout.entry_code + 7,
+                    &mut probe,
+                ) {
+                    laid.memory.write(
+                        block + layout.entry_code + 7,
+                        &[0x80 | (layout.granularity - layout.entry_code) as u8],
+                    );
+                }
+            }
+            let heaps = walk(&laid);
+            assert_eq!(lfh_count(&heaps, laid.base, ss), 0, "{width:?}");
+            assert!(
+                refused_at(&heaps, laid.base, HeapRefusalReason::SubsegmentInvalid, ss),
+                "{width:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_whole_block_of_unused_bytes_is_an_empty_allocation_and_one_more_is_not() {
+        for width in [HeapWidth::Bits32, HeapWidth::Bits64] {
+            let layout = layout_of(width);
+            for (extra, ok) in [(0u64, true), (1, false)] {
+                let (mut laid, subs) = laid(width, &[spec(12), spec(20)]);
+                let (ss, ud, first, stride) = subs[0];
+                let block = ud + first;
+                let unused = stride + extra;
+                laid.memory
+                    .write(block + layout.entry_code + 7, &[0x80 | unused as u8]);
+                let heaps = walk(&laid);
+                let heap = heaps
+                    .heaps
+                    .iter()
+                    .find(|h| h.base == laid.base)
+                    .expect("found");
+                if ok {
+                    assert!(
+                        heap.blocks
+                            .iter()
+                            .any(|b| b.address == block && b.user_size == 0),
+                        "{width:?}"
+                    );
+                } else {
+                    assert_eq!(lfh_count(&heaps, laid.base, ss), 0);
+                    assert!(
+                        refused_at(&heaps, laid.base, HeapRefusalReason::UnusedBytesInvalid, ss),
+                        "{width:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The budget: never exceeded with LFH blocks in the walk, and what a
+    /// refused subsegment took is given back for the next one.
+    #[test]
+    fn the_budget_holds_with_lfh_blocks_and_a_refused_subsegment_gives_its_share_back() {
+        for width in [HeapWidth::Bits32, HeapWidth::Bits64] {
+            let (first_laid, subs) = laid(width, &[spec(12), spec(20), spec(9)]);
+            let full = walk(&first_laid).blocks().count();
+            for budget in [0usize, 2, 4, 10, 20, full - 1, full] {
+                let heaps = crate::dump_heap::walk_bytes_with_budget(
+                    &first_laid.memory,
+                    Some(first_laid.teb),
+                    &first_laid.modules,
+                    budget,
+                );
+                assert!(heaps.blocks().count() <= budget, "{width:?} {budget}");
+            }
+            // The first subsegment fails at its second block; the budget is
+            // exactly what the rest needs.
+            let mut specs = [spec(12), spec(20), spec(9)];
+            specs[0].unmarked = true;
+            let (laid, subs2) = laid(width, &specs);
+            let needed = walk(&laid).blocks().count();
+            let heaps = crate::dump_heap::walk_bytes_with_budget(
+                &laid.memory,
+                Some(laid.teb),
+                &laid.modules,
+                needed,
+            );
+            assert_eq!(lfh_count(&heaps, laid.base, subs2[1].0), 20, "{width:?}");
+            assert_eq!(lfh_count(&heaps, laid.base, subs2[2].0), 9, "{width:?}");
+            let _ = subs;
+        }
+    }
+}
