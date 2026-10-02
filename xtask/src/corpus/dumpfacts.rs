@@ -252,6 +252,14 @@ mod tests {
         assert_eq!(f.refusals, vec![(32, None, "PE0001".to_string())]);
     }
 
+    /// One fact per page: the extractor merges a page's captured parts
+    /// itself, so a second line for a page is a defect, never merged here.
+    #[test]
+    fn a_page_listed_twice_is_refused() {
+        let twice = SAMPLE.replace("page\t2000", "page\t1000");
+        assert!(parse(&twice).unwrap_err().contains("twice"));
+    }
+
     #[test]
     fn a_cut_or_padded_facts_file_is_refused() {
         assert!(

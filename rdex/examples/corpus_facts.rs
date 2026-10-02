@@ -185,25 +185,16 @@ fn facts(path: &str, probe: Option<&str>, word_bytes: usize) -> Result<String, S
     for r in &regions {
         let _ = writeln!(t, "range\t{:x}\t{:x}", r.start(), r.end());
     }
-    for r in &regions {
-        let bytes = r.bytes();
-        let mut at = r.start();
-        while at < r.end() {
-            let page = at & !(PAGE - 1);
-            let stop = (page + PAGE).min(r.end());
-            let lo = (at - r.start()) as usize;
-            let hi = (stop - r.start()) as usize;
-            let chunk = &bytes[lo..hi];
-            let zero = chunk.iter().all(|&b| b == 0);
-            let _ = writeln!(
-                t,
-                "page\t{page:x}\t{:x}\t{}\t{:016x}",
-                chunk.len(),
-                u8::from(zero),
-                fnv(chunk)
-            );
-            at = stop;
-        }
+    let spans: Vec<(u64, &[u8])> = regions.iter().map(|r| (r.start(), r.bytes())).collect();
+    for p in page_facts(&spans) {
+        let _ = writeln!(
+            t,
+            "page	{:x}	{:x}	{}	{:016x}",
+            p.page,
+            p.captured,
+            u8::from(p.zero),
+            p.hash
+        );
     }
     for m in loader.get_modules() {
         let name = m.name.rsplit(['\\', '/']).next().unwrap_or(&m.name);
@@ -290,4 +281,79 @@ fn facts(path: &str, probe: Option<&str>, word_bytes: usize) -> Result<String, S
     }
     let _ = writeln!(t, "end\t{blocks:x}");
     Ok(t)
+}
+
+/// One page's captured part.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PageFact {
+    page: u64,
+    captured: u64,
+    zero: bool,
+    hash: u64,
+}
+
+/// Every page the regions touch, with its captured part.
+fn page_facts(regions: &[(u64, &[u8])]) -> Vec<PageFact> {
+    page_facts_counting(regions).0
+}
+
+/// [`page_facts`] and the bytes captured more than once.
+fn page_facts_counting(regions: &[(u64, &[u8])]) -> (Vec<PageFact>, u64) {
+    let mut out = Vec::new();
+    for &(start, bytes) in regions {
+        let end = start + bytes.len() as u64;
+        let mut at = start;
+        while at < end {
+            let page = at & !(PAGE - 1);
+            let stop = (page + PAGE).min(end);
+            let chunk = &bytes[(at - start) as usize..(stop - start) as usize];
+            out.push(PageFact {
+                page,
+                captured: chunk.len() as u64,
+                zero: chunk.iter().all(|&b| b == 0),
+                hash: fnv(chunk),
+            });
+            at = stop;
+        }
+    }
+    (out, 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A writer that splits one captured stretch into two ranges, or lists
+    /// its ranges in another order, describes the same pages: one fact per
+    /// page, the same hash (DUMP-CORPUS fix round 1).
+    #[test]
+    fn page_facts_do_not_depend_on_how_a_writer_splits_its_ranges() {
+        let bytes: Vec<u8> = (0..3 * PAGE as usize).map(|i| (i % 251) as u8).collect();
+        let whole = page_facts(&[(0x10000, &bytes)]);
+        assert_eq!(whole.len(), 3);
+        for cut in [1usize, 0x800, 0x1000, 0x1801, 0x2fff] {
+            let split = page_facts(&[
+                (0x10000 + cut as u64, &bytes[cut..]),
+                (0x10000, &bytes[..cut]),
+            ]);
+            assert_eq!(split, whole, "cut at {cut:#x}");
+        }
+        // A partial page: the same captured bytes, however split.
+        let tail = &bytes[..0x900];
+        let one = page_facts(&[(0x20100, tail)]);
+        let two = page_facts(&[(0x20100, &tail[..0x300]), (0x20400, &tail[0x300..])]);
+        assert_eq!(one, two);
+        assert_eq!(one[0].captured, 0x900);
+    }
+
+    /// Overlapping ranges are counted, and their bytes are not counted twice.
+    #[test]
+    fn overlapping_ranges_are_counted_and_read_once() {
+        let bytes = vec![7u8; PAGE as usize];
+        let (pages, overlap) =
+            page_facts_counting(&[(0x10000, &bytes), (0x10800, &bytes[..0x400])]);
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].captured, PAGE);
+        assert_eq!(overlap, 0x400);
+    }
 }
