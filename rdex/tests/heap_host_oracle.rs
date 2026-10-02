@@ -823,3 +823,113 @@ fn the_debug_crt_heap_blocks_are_refined_to_what_malloc_returned() {
         Writer::Same,
     );
 }
+
+/// The witness with its object set (`objects.cpp`, `/DRDEX_WITNESS_OBJECTS`)
+/// as `cargo xtask dump-corpus` builds it, so the gate compiles the C++ the
+/// corpus's truth comes from (task DUMP-CORPUS fix round 1). Cached by the
+/// three sources' hash.
+fn build_objects(target: &str, label: &str) -> Result<PathBuf, String> {
+    let tool = cc::windows_registry::find_tool(target, "cl.exe")
+        .ok_or_else(|| format!("no cl.exe for {target}"))?;
+    let dir_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/heap_witness");
+    let sources = ["heap_witness.c", "objects.cpp", "objects.h"];
+    let mut hasher = Sha256::new();
+    for s in sources {
+        let p = dir_src.join(s);
+        hasher.update(std::fs::read(&p).map_err(|e| format!("reading {}: {e}", p.display()))?);
+    }
+    hasher.update(tool.path().to_string_lossy().as_bytes());
+    let digest = hasher.finalize();
+    let key: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+    let directory = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("heap-witness")
+        .join(format!("{label}-objects-{key}"));
+    let exe = directory.join("heap_witness.exe");
+    if exe.is_file() {
+        return Ok(exe);
+    }
+    std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
+    let mut command = Command::new(tool.path());
+    for (k, v) in tool.env() {
+        command.env(k, v);
+    }
+    let output = command
+        .current_dir(&directory)
+        .args([
+            "/nologo",
+            "/W3",
+            "/MD",
+            "/O1",
+            "/EHsc",
+            "/DRDEX_WITNESS_OBJECTS",
+        ])
+        .arg(format!("/Fo{}\\", directory.display()))
+        .arg(format!("/Fe{}", exe.display()))
+        .arg(dir_src.join("heap_witness.c"))
+        .arg(dir_src.join("objects.cpp"))
+        .output()
+        .map_err(|e| format!("running cl.exe: {e}"))?;
+    if !output.status.success() || !exe.is_file() {
+        panic!(
+            "the object witness did not build for {target}: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    Ok(exe)
+}
+
+/// The object witness builds for x64 and x86, parks, and on release writes
+/// a truth that names its objects, freed objects, vftables with their
+/// destructor chains, and ends with `done`.
+#[test]
+fn the_object_witness_builds_parks_and_writes_its_truth() {
+    use std::io::{BufRead, Write};
+    if !cfg!(all(windows, target_arch = "x86_64")) {
+        skip("not a Windows x86-64 host");
+        return;
+    }
+    for (target, label) in [
+        ("x86_64-pc-windows-msvc", "x64"),
+        ("i686-pc-windows-msvc", "x86"),
+    ] {
+        let exe = match build_objects(target, label) {
+            Ok(exe) => exe,
+            Err(reason) => {
+                skip(&reason);
+                return;
+            }
+        };
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join("heap-oracle")
+            .join(format!("{label}-objects"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let truth = dir.join("truth.json");
+        let mut child = Command::new(&exe)
+            .arg("--park")
+            .arg(&truth)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("starting the object witness");
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert!(line.starts_with("parked\t"), "{label}: {line:?}");
+        child.stdin.take().unwrap().write_all(b"\n").unwrap();
+        let status = child.wait().unwrap();
+        assert!(status.success(), "{label}: the witness exited {status}");
+        let text = std::fs::read_to_string(&truth).expect("the truth");
+        for want in [
+            "\"objects\":[",
+            "\"freed\":[",
+            "\"chain\":[",
+            "\"class\":\"Shape\"",
+            "\"done\":",
+        ] {
+            assert!(text.contains(want), "{label}: the truth has no {want}");
+        }
+    }
+}

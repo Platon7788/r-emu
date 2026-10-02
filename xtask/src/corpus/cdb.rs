@@ -6,7 +6,9 @@
 //! `!heap -hl 0` (every heap at once) is **wrong** on this host's build
 //! (cdb 10.0.28000.2526, ntdll 10.0.26100, measured 2026-10-02 on a K1
 //! witness dump): it walks one heap's segment into another heap's memory
-//! and prints "unable to read heap entry" for two heaps. `!heap -hl <heap>`,
+//! and prints "unable to read heap entry" for two heaps (the text as
+//! printed is kept in `fixtures/cdb_heap_all_failure.txt`, and a test reads
+//! the symptom out of it). `!heap -hl <heap>`,
 //! one heap at a time, walks each correctly, and `-hl` (unlike `-a`) lists
 //! the LFH's blocks. So a dump costs two runs: `!heap` lists the heaps, and
 //! a script then walks each by address between `.echo` markers.
@@ -795,6 +797,44 @@ mod tests {
                 .unwrap_err()
                 .contains("ntdll")
         );
+    }
+
+    /// Why the walk goes one heap at a time: `!heap -hl 0` as this host's
+    /// cdb printed it (fixture header: version and symptom). Read as the
+    /// per-heap walk would read it, heap 3's back-end entries lie in none of
+    /// heap 3's own segments, and heap 4's walk stops on a read error.
+    #[test]
+    fn every_heap_at_once_walks_one_heap_into_another_as_captured() {
+        let text = include_str!("fixtures/cdb_heap_all_failure.txt");
+        assert!(text.starts_with("# cdb 10.0.28000.2526"));
+        let marked =
+            text.replace(
+                "  3:   1c782c60000",
+                &format!("{MARKER} 1c782c60000\n  3:   1c782c60000"),
+            )
+            .replace(
+                "  4:   1c785130000",
+                &format!("{MARKER} 1c785130000\n  4:   1c785130000"),
+            ) + &format!("{MARKER} end\n");
+        let walk = parse_walk(&marked);
+        let own = [
+            (0x1c782c60000u64, 0x1c782c6f000u64),
+            (0x1c784970000, 0x1c784a6f000),
+            (0x1c784a70000, 0x1c784c6f000),
+        ];
+        let backend: Vec<&CdbBlock> = walk[&0x1c782c60000]
+            .blocks
+            .iter()
+            .filter(|b| b.origin == CdbOrigin::Backend)
+            .collect();
+        assert!(!backend.is_empty());
+        assert!(
+            backend
+                .iter()
+                .all(|b| !own.iter().any(|&(s, e)| b.address >= s && b.address < e)),
+            "heap 3's entries are another heap's: {backend:x?}"
+        );
+        assert_eq!(walk[&0x1c785130000].read_errors, 1);
     }
 
     /// A walk is complete only when its end marker was echoed; the
