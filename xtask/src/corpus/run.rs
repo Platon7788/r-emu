@@ -793,6 +793,17 @@ pub(crate) fn extract_facts(
 /// a named skip leaves its reason in `<dump>.cdb-skip.txt` instead.
 /// `fallback` is rdex's heap list, walked when cdb cannot list the heaps.
 pub(crate) fn cdb_heaps(corpus: &Path, dump: &Path, sha256: &str, fallback: &[u64]) {
+    cdb_heaps_with(&cdb::cdb_path("x64"), corpus, dump, sha256, fallback);
+}
+
+/// [`cdb_heaps`] with the debugger given.
+pub(crate) fn cdb_heaps_with(
+    exe: &Path,
+    corpus: &Path,
+    dump: &Path,
+    sha256: &str,
+    fallback: &[u64],
+) {
     let with = |ext: &str| {
         let mut s = dump.as_os_str().to_owned();
         s.push(ext);
@@ -806,7 +817,7 @@ pub(crate) fn cdb_heaps(corpus: &Path, dump: &Path, sha256: &str, fallback: &[u6
     );
     let _ = std::fs::remove_file(&skip);
     let symbols = cdb::symbol_path(corpus);
-    let exe = cdb::cdb_path("x64");
+
     let base = vec![
         "-z".to_string(),
         dump.display().to_string(),
@@ -819,7 +830,7 @@ pub(crate) fn cdb_heaps(corpus: &Path, dump: &Path, sha256: &str, fallback: &[u6
         eprintln!("SKIPPED: cdb on {}: {reason}", dump.display());
         let _ = std::fs::write(&skip, reason);
     };
-    if let Some(reason) = cdb::run(&exe, &args, &list, CDB_TIMEOUT).skip_reason() {
+    if let Some(reason) = cdb::run(exe, &args, &list, CDB_TIMEOUT).skip_reason() {
         return note(reason);
     }
     let text = match cdb::read_bounded(&list) {
@@ -848,7 +859,7 @@ pub(crate) fn cdb_heaps(corpus: &Path, dump: &Path, sha256: &str, fallback: &[u6
     }
     let mut args = base;
     args.extend(["-cf".into(), script.display().to_string()]);
-    if let Some(reason) = cdb::run(&exe, &args, &walk, CDB_TIMEOUT).skip_reason() {
+    if let Some(reason) = cdb::run(exe, &args, &walk, CDB_TIMEOUT).skip_reason() {
         return note(reason);
     }
     let _ = std::fs::write(&key, format!("{sha256}\t{symbols}\tlist={source}"));
@@ -1061,6 +1072,26 @@ fn pids_of_alive(pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A refresh that fails leaves no key behind: the old cache is never
+    /// read as the answer of a run that did not finish (DUMP-CORPUS fix
+    /// round 1, I1). The debugger here is absent, so the run fails at once.
+    #[test]
+    fn a_failed_cdb_refresh_removes_the_old_key() {
+        let dir = std::env::temp_dir().join(format!("xtask-cdb-key-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dump = dir.join("x.dmp");
+        std::fs::write(&dump, b"MDMP").unwrap();
+        let key = dir.join("x.dmp.cdb-key.txt");
+        std::fs::write(&key, "stale	key").unwrap();
+        cdb_heaps_with(&dir.join("no-cdb.exe"), &dir, &dump, "ab", &[]);
+        assert!(!key.exists(), "the stale key survived a failed refresh");
+        assert!(
+            dir.join("x.dmp.cdb-skip.txt").is_file(),
+            "the failure is named"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn every_park_opens_and_closes_with_a_full_memory_bracket_and_has_its_pair() {

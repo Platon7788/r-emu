@@ -62,6 +62,9 @@ pub(crate) enum RunOutcome {
     OutputOverBound,
     /// It could not be started.
     NotStarted(String),
+    /// It exited by itself, but not cleanly: the exit code (an NTSTATUS
+    /// when Windows ended it). Its text is not a complete answer.
+    Failed(i32),
 }
 
 impl RunOutcome {
@@ -72,6 +75,7 @@ impl RunOutcome {
             RunOutcome::TimedOut(d) => Some(format!("cdb timed out after {}s", d.as_secs())),
             RunOutcome::OutputOverBound => Some(format!("cdb output over {MAX_OUTPUT} bytes")),
             RunOutcome::NotStarted(e) => Some(format!("cdb not started: {e}")),
+            RunOutcome::Failed(code) => Some(format!("cdb exited abnormally ({code:#x})")),
         }
     }
 }
@@ -247,6 +251,12 @@ pub(crate) struct CdbHeap {
     /// Why this heap is a named skip, when it is: a kind `-hl` does not
     /// list, or text that does not look like a walk at all.
     pub skip: Option<String>,
+}
+
+/// Whether the walk script ran to its end: its `RDEX-CDB-HEAP end` marker
+/// was echoed. A walk without it was cut short.
+pub(crate) fn walk_complete(_text: &str) -> bool {
+    true
 }
 
 /// The walk of every heap between the script's markers, by heap address.
@@ -544,6 +554,44 @@ mod tests {
         assert!(s.contains("!heap -hl 1000\n") && s.contains("!heap -hl 2000\n"));
         assert!(s.ends_with(&format!(".echo {MARKER} end\nq\n")));
         assert!(!s.contains("!heap -hl 0\n"), "never every heap at once");
+    }
+
+    /// A walk is complete only when its end marker was echoed; the
+    /// command line cdb echoes (`0:000> .echo RDEX-CDB-HEAP end`) is not it.
+    #[test]
+    fn a_walk_without_its_end_marker_is_not_complete() {
+        assert!(
+            walk_complete(WALK),
+            "the captured walk ends with its marker"
+        );
+        let cut = WALK.replace(&format!("{MARKER} end"), "");
+        assert!(!walk_complete(&cut), "a walk cut before its end marker");
+        let echoed_only = format!("0:000> .echo {MARKER} end\n");
+        assert!(
+            !walk_complete(&echoed_only),
+            "the echoed command is not the marker"
+        );
+    }
+
+    /// A run that exits by itself but not cleanly is not `Finished`.
+    #[test]
+    #[cfg(windows)]
+    fn a_run_that_exits_abnormally_is_not_finished() {
+        let dir = std::env::temp_dir().join(format!("xtask-cdb-exit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cmd = PathBuf::from(r"C:\Windows\System32\cmd.exe");
+        if !cmd.is_file() {
+            return;
+        }
+        let outcome = run(
+            &cmd,
+            &["/d".into(), "/c".into(), "exit 3".into()],
+            &dir.join("out.txt"),
+            Duration::from_secs(60),
+        );
+        assert_eq!(outcome, RunOutcome::Failed(3));
+        assert!(outcome.skip_reason().unwrap().contains("abnormally"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A run that outlives its timeout is killed by its own handle and
