@@ -267,7 +267,7 @@ pub struct HeapSegment {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
-pub enum GapKind {
+pub enum HeapGapKind {
     /// The heap names it uncommitted (`_HEAP_UCR_DESCRIPTOR`).
     Uncommitted,
     /// The dump does not carry these bytes.
@@ -288,7 +288,7 @@ pub struct HeapGap {
     /// One past the last byte.
     pub end: u64,
     /// Why it is not a block.
-    pub kind: GapKind,
+    pub kind: HeapGapKind,
 }
 
 /// Why something could not be walked.

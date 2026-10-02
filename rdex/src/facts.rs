@@ -166,6 +166,16 @@
 //!   newtypes, like [`Token`]: an index into one [`TypeInfo`]). Every enum
 //!   and every struct with public fields is `#[non_exhaustive]`; the index,
 //!   its builder and [`SlotCode`] have private fields.
+//! * **Since version 17 (task K1, the heaps of a dump, the program-model
+//!   kit's first piece):** [`walk_dump_heaps`] and its answer — every heap
+//!   ([`Heap`], [`HeapKind`], [`HeapWidth`], [`FrontEnd`], [`Discovery`],
+//!   [`LayoutFamily`], [`HeapSegment`]), every block ([`HeapBlock`],
+//!   [`BlockState`], [`InternalKind`], [`BlockOrigin`], [`BlockProof`]), the
+//!   debug CRT's refinement ([`CrtDebugBlock`], [`CrtBlockUse`]), what is not
+//!   a block and why ([`HeapGap`], [`HeapGapKind`]), and what could not be
+//!   walked ([`HeapRefusal`], [`HeapRefusalReason`]), all in [`DumpHeaps`]
+//!   with its block index. Every enum and every struct with public fields is
+//!   `#[non_exhaustive]`; [`DumpHeaps`] keeps its index private.
 //! * **What is not in it:** the test hook `cancel::reaper_backlog`
 //!   (`#[doc(hidden)]`, task R8 fix round 3: not a supported item, no facts
 //!   version guards it), deeper payloads (the class and vtable ids inside a
@@ -219,8 +229,8 @@
 /// what each version changed.
 ///
 /// To hear about every such change at one line of your build:
-/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 16);`.
-pub const FACTS_VERSION: u32 = 16;
+/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 17);`.
+pub const FACTS_VERSION: u32 = 17;
 
 // ── PE image: a file, its sections, as memory, a mapped one's headers ──────
 pub use crate::limits::{MAX_IMAGE_SIZE, MAX_PDATA_FILLER_RUN};
@@ -364,4 +374,11 @@ pub use crate::virtual_calls::{
     CLASS_KEY_VERSION, ClassKey, ClassKeyRefusal, Completeness, OpenReason, PersistableClassKey,
     Receiver, SlotCode, SlotRef, VirtualCallAnswer, VirtualCallIndex, VirtualCallIndexBuilder,
     VirtualCallQuery, VirtualSlotKind, VirtualTarget, XfgNarrowing,
+};
+
+// ── Dump heaps: every block of the captured process, from its metadata (K1) ─
+pub use crate::dump_heap::{
+    BlockOrigin, BlockProof, BlockState, CrtBlockUse, CrtDebugBlock, Discovery, DumpHeaps,
+    FrontEnd, Heap, HeapBlock, HeapGap, HeapGapKind, HeapKind, HeapRefusal, HeapRefusalReason,
+    HeapSegment, HeapWidth, InternalKind, LayoutFamily, walk_dump_heaps,
 };

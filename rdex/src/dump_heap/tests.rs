@@ -15,7 +15,7 @@ use super::layout::{NT_26200_X64, NT_26200_X86, NtLayout, USERDATA_SIGNATURE};
 use super::mem::Synthetic;
 use super::nt::{Entry, encode};
 use super::{
-    BlockState, Discovery, DumpHeaps, GapKind, HeapRefusalReason, HeapWidth, InternalKind,
+    BlockState, Discovery, DumpHeaps, HeapGapKind, HeapRefusalReason, HeapWidth, InternalKind,
     walk_bytes,
 };
 
@@ -387,7 +387,7 @@ proptest! {
         prop_assert_eq!(heap.discovery, Discovery::HeapList);
         prop_assert!(heap.refusals.is_empty(), "refusals: {:?}", heap.refusals);
         prop_assert_eq!(reported(&heaps, laid.base), laid.expected.clone());
-        let uncommitted = heap.gaps.iter().filter(|g| g.kind == GapKind::Uncommitted).count();
+        let uncommitted = heap.gaps.iter().filter(|g| g.kind == HeapGapKind::Uncommitted).count();
         prop_assert_eq!(uncommitted, usize::from(laid.has_ucr));
     }
 

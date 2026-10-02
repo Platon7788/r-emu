@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashSet};
 use super::layout::{ENCODE_HEADERS, HEAP_SIGNATURE, NtLayout, SEGMENT_SIGNATURE};
 use super::mem::Reader;
 use super::{
-    BlockOrigin, BlockProof, BlockState, GapKind, HeapBlock, HeapGap, HeapRefusal,
+    BlockOrigin, BlockProof, BlockState, HeapGapKind, HeapBlock, HeapGap, HeapRefusal,
     HeapRefusalReason, HeapSegment, InternalKind,
 };
 use crate::cancel::{Cancelled, Checkpoint, PER_READ};
@@ -386,7 +386,7 @@ fn walk_segment(
                 out.gaps.push(HeapGap {
                     start,
                     end,
-                    kind: GapKind::Uncommitted,
+                    kind: HeapGapKind::Uncommitted,
                 });
                 at = end.max(at + 1);
                 previous = None;
@@ -407,9 +407,9 @@ fn walk_segment(
                 start: at,
                 end: resync,
                 kind: if reason == HeapRefusalReason::NotCaptured {
-                    GapKind::NotCaptured
+                    HeapGapKind::NotCaptured
                 } else {
-                    GapKind::Unwalkable(reason)
+                    HeapGapKind::Unwalkable(reason)
                 },
             });
         };

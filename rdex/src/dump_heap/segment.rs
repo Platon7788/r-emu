@@ -41,7 +41,7 @@ use std::collections::HashMap;
 use super::mem::{HeapBytes, Reader};
 use super::nt::{self, Claims};
 use super::{
-    BlockOrigin, BlockProof, BlockState, GapKind, Heap, HeapBlock, HeapGap, HeapKind, HeapRefusal,
+    BlockOrigin, BlockProof, BlockState, HeapGapKind, Heap, HeapBlock, HeapGap, HeapKind, HeapRefusal,
     HeapRefusalReason, HeapSegment, HeapWidth, InternalKind, LayoutFamily,
 };
 use crate::cancel::{Cancelled, Checkpoint, PER_READ};
@@ -381,7 +381,7 @@ pub(crate) fn walk_segment_heaps(
                 heap.gaps.push(HeapGap {
                     start: range,
                     end,
-                    kind: GapKind::NotCaptured,
+                    kind: HeapGapKind::NotCaptured,
                 });
                 break;
             };
@@ -391,7 +391,7 @@ pub(crate) fn walk_segment_heaps(
                 heap.gaps.push(HeapGap {
                     start: range,
                     end,
-                    kind: GapKind::Unwalkable(HeapRefusalReason::RangeInvalid),
+                    kind: HeapGapKind::Unwalkable(HeapRefusalReason::RangeInvalid),
                 });
                 break;
             }
@@ -469,12 +469,12 @@ pub(crate) fn walk_segment_heaps(
                 _ if flags & RANGE_ALLOCATED == 0 => heap.gaps.push(HeapGap {
                     start: range,
                     end: range + size,
-                    kind: GapKind::FreePages,
+                    kind: HeapGapKind::FreePages,
                 }),
                 _ => heap.gaps.push(HeapGap {
                     start: range,
                     end: range + size,
-                    kind: GapKind::Uncommitted,
+                    kind: HeapGapKind::Uncommitted,
                 }),
             }
             i += units;
@@ -557,9 +557,9 @@ fn walk_vs(
             start: at,
             end,
             kind: if reason == HeapRefusalReason::NotCaptured {
-                GapKind::NotCaptured
+                HeapGapKind::NotCaptured
             } else {
-                GapKind::Unwalkable(reason)
+                HeapGapKind::Unwalkable(reason)
             },
         });
     };

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use rdex::MinidumpLoader;
 use rdex::cancel::ReadOptions;
-use rdex::dump_heap::{DumpHeaps, GapKind, HeapWidth, walk_dump_heaps};
+use rdex::dump_heap::{DumpHeaps, HeapGapKind, HeapWidth, walk_dump_heaps};
 
 fn main() {
     let mut rounds = 5usize;
@@ -92,9 +92,9 @@ fn report(heaps: &DumpHeaps, median: Duration) {
             }
             for gap in &heap.gaps {
                 let key = match gap.kind {
-                    GapKind::Uncommitted => "uncommitted".to_string(),
-                    GapKind::NotCaptured => "not captured".to_string(),
-                    GapKind::Unwalkable(reason) => format!("unwalkable: {reason:?}"),
+                    HeapGapKind::Uncommitted => "uncommitted".to_string(),
+                    HeapGapKind::NotCaptured => "not captured".to_string(),
+                    HeapGapKind::Unwalkable(reason) => format!("unwalkable: {reason:?}"),
                     other => format!("{other:?}"),
                 };
                 let entry = gaps.entry(key).or_default();

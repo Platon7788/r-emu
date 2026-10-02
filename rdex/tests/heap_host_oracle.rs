@@ -287,7 +287,7 @@ fn compare(label: &str, width: HeapWidth, witness: &Witness, dump: &Path) -> usi
             e.heap == handle && e.flags & PROCESS_HEAP_UNCOMMITTED_RANGE != 0 && e.size != 0
         }) {
             let named = heap.gaps.iter().any(|gap| {
-                gap.kind == rdex::dump_heap::GapKind::Uncommitted
+                gap.kind == rdex::dump_heap::HeapGapKind::Uncommitted
                     && gap.start == entry.data
                     && gap.end - gap.start == entry.size
             });

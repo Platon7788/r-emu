@@ -13,7 +13,7 @@ use proptest::prelude::*;
 use super::mem::Synthetic;
 use super::segment::x64;
 use super::{
-    BlockOrigin, BlockState, CrtBlockUse, DumpHeaps, GapKind, HeapKind, HeapRefusalReason,
+    BlockOrigin, BlockState, CrtBlockUse, DumpHeaps, HeapGapKind, HeapKind, HeapRefusalReason,
     InternalKind, walk_bytes,
 };
 
@@ -317,7 +317,7 @@ proptest! {
         prop_assert_eq!(heap.kind, HeapKind::Segment);
         prop_assert!(heap.refusals.is_empty(), "refusals: {:?}", heap.refusals);
         prop_assert_eq!(reported(&heaps), expected);
-        prop_assert!(heap.gaps.iter().any(|g| g.kind == GapKind::FreePages));
+        prop_assert!(heap.gaps.iter().any(|g| g.kind == HeapGapKind::FreePages));
     }
 }
 
