@@ -81,6 +81,11 @@ pub(crate) struct Facts {
     /// `(ranges the memory view dropped as overlapping, bytes two kept
     /// ranges both carry)`.
     pub overlap: (u64, u64),
+    /// Each thread's stack as the thread list records it: `(thread,
+    /// start, end, words the extractor read)`.
+    pub stacks: Vec<(u64, u64, u64, u64)>,
+    /// The 32-bit words of those stacks the dump holds, by address.
+    pub swords: BTreeMap<u64, u32>,
 }
 
 fn hex(s: &str, line: usize) -> Result<u64, String> {
@@ -149,6 +154,17 @@ pub(crate) fn parse(text: &str) -> Result<Facts, String> {
                 if f.pages.insert(at, page).is_some() {
                     return Err(format!("facts line {n}: page {at:x} listed twice"));
                 }
+            }
+            "stack" => {
+                want(5)?;
+                f.stacks
+                    .push((hex(c[1], n)?, hex(c[2], n)?, hex(c[3], n)?, hex(c[4], n)?));
+            }
+            "sword" => {
+                want(3)?;
+                let v = u32::try_from(hex(c[2], n)?)
+                    .map_err(|_| format!("facts line {n}: a stack word wider than 32 bits"))?;
+                f.swords.insert(hex(c[1], n)?, v);
             }
             "overlap" => {
                 want(3)?;

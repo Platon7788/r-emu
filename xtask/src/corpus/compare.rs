@@ -413,6 +413,45 @@ pub(crate) struct WriterReport {
     pub module_fields_differ: BTreeMap<&'static str, usize>,
     /// Modules the reference lists and this writer does not.
     pub modules_lacking: usize,
+    /// Zero pages this writer holds, whole or partial.
+    pub zero_pages: usize,
+    /// Zero pages judged against every other full-memory writer.
+    pub zero_judged: usize,
+    /// Zero pages not judged, by reason.
+    pub zero_not_judged: BTreeMap<&'static str, usize>,
+    /// Stack words (32-bit) compared with every other full-memory writer.
+    pub stack_words: usize,
+    /// Stack words this writer holds as zero where every full-memory
+    /// writer that holds them agrees on one non-zero value: scrubbed.
+    pub stack_scrubbed: usize,
+    /// Stack words that differ, non-zero, from what the full-memory
+    /// writers agree on.
+    pub stack_changed: usize,
+    /// Stack words the full-memory writers disagree on: left out, counted.
+    pub stack_unstable: usize,
+    /// Stack words no other full-memory writer holds.
+    pub stack_not_judged: usize,
+}
+
+/// One writer of a park, as the writer comparison sees it.
+pub(crate) struct WriterInput<'a> {
+    pub label: String,
+    pub facts: &'a Facts,
+    /// It captured all the process's memory (MiniDumpWithFullMemory, cdb
+    /// `/ma` or `/mf`): a judge of the others' pages and stack words.
+    pub full: bool,
+}
+
+/// Every writer against every other: see [`writers`]; fabricated zeros and
+/// stack words are judged against **every other full-memory writer**.
+pub(crate) fn writers_full(all: &[WriterInput<'_>], reference: &Facts) -> Vec<WriterReport> {
+    let fulls: Vec<&Facts> = all.iter().filter(|w| w.full).map(|w| w.facts).collect();
+    let pairs: Vec<(String, &Facts)> = all.iter().map(|w| (w.label.clone(), w.facts)).collect();
+    let (a, b) = (
+        fulls.first().copied().unwrap_or(reference),
+        fulls.last().copied().unwrap_or(reference),
+    );
+    writers(&pairs, (a, b), reference)
 }
 
 impl WriterReport {
@@ -850,6 +889,115 @@ mod tests {
         assert_eq!(c.state_differs, 1, "{c:?}");
         assert_eq!(c.state_pairs.values().sum::<usize>(), 1);
         assert_eq!(stability(&base, &f).blocks_differ, 1);
+    }
+
+    fn input<'a>(label: &str, facts: &'a Facts, full: bool) -> WriterInput<'a> {
+        WriterInput {
+            label: label.into(),
+            facts,
+            full,
+        }
+    }
+
+    /// A zero page is judged by every other full-memory writer, not only
+    /// the brackets: one judge that saw the page non-zero while another saw
+    /// it otherwise makes it unstable, and a page no full writer captured
+    /// whole, or one this writer holds in part, is counted as not judged,
+    /// with its reason (DUMP-CORPUS fix round 1, I3).
+    #[test]
+    fn every_full_memory_writer_judges_a_zero_page() {
+        let (f, ..) = world();
+        let page = *f.pages.keys().next().unwrap();
+        let mut zeroed = f.clone();
+        zeroed.pages.get_mut(&page).unwrap().zero = true;
+        zeroed.pages.get_mut(&page).unwrap().hash = zero_page_hash();
+        // Two full writers agree: suspected.
+        let all = [
+            input("a", &f, true),
+            input("cdb-ma", &f, true),
+            input("w", &zeroed, false),
+        ];
+        let r = writers_full(&all, &f);
+        let w = r.iter().find(|x| x.label == "w").unwrap();
+        assert_eq!(
+            (w.suspected_fabricated_zero, w.zero_judged),
+            (1, 1),
+            "{w:?}"
+        );
+        // The third writer (cdb /ma), not a bracket, saw it otherwise.
+        let mut moved = f.clone();
+        moved.pages.get_mut(&page).unwrap().hash ^= 1;
+        let all = [
+            input("a", &f, true),
+            input("b", &f, true),
+            input("cdb-ma", &moved, true),
+            input("w", &zeroed, false),
+        ];
+        let w = writers_full(&all, &f)
+            .into_iter()
+            .find(|x| x.label == "w")
+            .unwrap();
+        assert_eq!(
+            (w.suspected_fabricated_zero, w.zero_unstable),
+            (0, 1),
+            "{w:?}"
+        );
+        // Held in part here, or by no full writer whole: not judged, named.
+        let mut partial = zeroed.clone();
+        partial.pages.get_mut(&page).unwrap().captured = 0x800;
+        let all = [input("a", &f, true), input("w", &partial, false)];
+        let w = writers_full(&all, &f)
+            .into_iter()
+            .find(|x| x.label == "w")
+            .unwrap();
+        assert_eq!(w.zero_not_judged.get("partial page"), Some(&1), "{w:?}");
+        let mut half = f.clone();
+        half.pages.get_mut(&page).unwrap().captured = 0x800;
+        let all = [input("a", &half, true), input("w", &zeroed, false)];
+        let w = writers_full(&all, &f)
+            .into_iter()
+            .find(|x| x.label == "w")
+            .unwrap();
+        assert_eq!(
+            w.zero_not_judged.get("no full-memory writer has it whole"),
+            Some(&1),
+            "{w:?}"
+        );
+    }
+
+    /// Stack words: a word scrubbed to zero where every full writer agrees
+    /// on a non-zero value is counted, a changed one too, and one the full
+    /// writers disagree on is unstable.
+    #[test]
+    fn stack_words_are_compared_with_every_full_memory_writer() {
+        let (mut f, ..) = world();
+        for (i, a) in (0x9000u64..0x9010).step_by(4).enumerate() {
+            f.swords.insert(a, 0x1000 + i as u32);
+        }
+        let mut w = f.clone();
+        *w.swords.get_mut(&0x9000).unwrap() = 0;
+        *w.swords.get_mut(&0x9004).unwrap() = 7;
+        let mut other = f.clone();
+        *other.swords.get_mut(&0x9008).unwrap() = 1;
+        let all = [
+            input("a", &f, true),
+            input("b", &other, true),
+            input("w", &w, false),
+        ];
+        let r = writers_full(&all, &f)
+            .into_iter()
+            .find(|x| x.label == "w")
+            .unwrap();
+        assert_eq!(
+            (
+                r.stack_words,
+                r.stack_scrubbed,
+                r.stack_changed,
+                r.stack_unstable
+            ),
+            (4, 1, 1, 1),
+            "{r:?}"
+        );
     }
 
     #[test]
