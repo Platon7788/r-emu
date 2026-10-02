@@ -40,9 +40,14 @@ pub(crate) fn cdb_path(arch: &str) -> PathBuf {
     root.join(arch).join("cdb.exe")
 }
 
-/// The symbol path: the project's store, the host's older store, then a
-/// symbol-server cache under the corpus.
+/// The symbol path: `RDEX_CDB_SYMBOL_PATH` when it is set; else the
+/// project's store, the host's older store, then a symbol-server cache
+/// under the corpus. It is part of the cache key, so a changed path makes
+/// the cached texts stale.
 pub(crate) fn symbol_path(corpus: &Path) -> String {
+    if let Some(p) = std::env::var_os("RDEX_CDB_SYMBOL_PATH") {
+        return p.to_string_lossy().into_owned();
+    }
     format!(
         r"D:\remu64-symbols;C:\Symbols;srv*{}*https://msdl.microsoft.com/download/symbols",
         corpus.join("sym").display()
@@ -303,11 +308,34 @@ impl CacheKey {
     /// writes them): cdb must have loaded one of those PDBs.
     pub(crate) fn answers(
         &self,
-        _sha256: &str,
-        _symbols: &str,
-        _version: Option<&str>,
-        _dump_ntdll_ids: &[String],
+        sha256: &str,
+        symbols: &str,
+        version: Option<&str>,
+        dump_ntdll_ids: &[String],
     ) -> Result<(), String> {
+        if self.sha256 != sha256 {
+            return Err("the cached cdb text is of another dump".into());
+        }
+        if self.symbols != symbols {
+            return Err("the cached cdb text was taken under another symbol path".into());
+        }
+        if let Some(v) = version
+            && v != self.version
+        {
+            return Err(format!(
+                "the cached cdb text is of cdb version {}, this host's is {v}",
+                self.version
+            ));
+        }
+        if !dump_ntdll_ids
+            .iter()
+            .any(|id| store_directory(id) == self.ntdll_pdb)
+        {
+            return Err(format!(
+                "cdb loaded ntdll PDB {}, which is none of the dump's ntdll modules",
+                self.ntdll_pdb
+            ));
+        }
         Ok(())
     }
 }
@@ -321,8 +349,49 @@ pub(crate) fn store_directory(debug_id: &str) -> String {
 
 /// The symbol-store directory of the ntdll PDB cdb loaded, from its
 /// `lmvm ntdll` line: `ntdll (pdb symbols) <store>\ntdll.pdb\<GUIDage>\ntdll.pdb`.
-pub(crate) fn loaded_ntdll_pdb(_text: &str) -> Option<String> {
-    None
+pub(crate) fn loaded_ntdll_pdb(text: &str) -> Option<String> {
+    text.lines().filter(|l| l.len() <= MAX_LINE).find_map(|l| {
+        let t: Vec<&str> = l.split_whitespace().collect();
+        let i = t.iter().position(|w| *w == "ntdll")?;
+        if t.get(i + 1..i + 3)? != ["(pdb", "symbols)"] {
+            return None;
+        }
+        // `...\ntdll.pdb\<GUIDage>\ntdll.pdb` (or `wntdll.pdb`).
+        let path = t.get(i + 3)?;
+        let mut parts = path.rsplit(['\\', '/']);
+        let file = parts.next()?;
+        let dir = parts.next()?;
+        (file.to_ascii_lowercase().ends_with("ntdll.pdb")
+            && dir.len() > 32
+            && dir.chars().all(|c| c.is_ascii_hexdigit()))
+        .then(|| dir.to_ascii_uppercase())
+    })
+}
+
+/// This host's cdb version as `cdb -version` prints it, in the form of its
+/// banner line (`10.0.28000.2526 AMD64`), or `None` when cdb is absent.
+pub(crate) fn installed_version(exe: &Path) -> Option<String> {
+    let out = std::env::temp_dir().join(format!("xtask-cdb-version-{}.txt", std::process::id()));
+    let outcome = run(exe, &["-version".into()], &out, Duration::from_secs(60));
+    let text = std::fs::read_to_string(&out).ok();
+    let _ = std::fs::remove_file(&out);
+    if outcome != RunOutcome::Finished {
+        return None;
+    }
+    // `cdb version 10.0.28000.2526`; the banner adds the machine.
+    let v = text?
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("cdb version ").map(str::to_string))?;
+    let machine = if exe
+        .parent()
+        .and_then(Path::file_name)
+        .is_some_and(|n| n == "x86")
+    {
+        "X86"
+    } else {
+        "AMD64"
+    };
+    Some(format!("{v} {machine}"))
 }
 
 /// cdb's version, from its `Microsoft (R) Windows Debugger Version` line.

@@ -259,14 +259,41 @@ struct CdbView {
     listed_by_rdex: bool,
 }
 
-fn cached_cdb(corpus: &Path, dump: &Path, facts: &Facts, refresh: bool) -> Result<CdbView, String> {
-    let key = format!("{}\t{}\t", facts.sha256, cdb::symbol_path(corpus));
-    let stored = || std::fs::read_to_string(with_ext(dump, ".cdb-key.txt")).ok();
-    let valid = |s: Option<String>| s.filter(|s| s.starts_with(&key));
-    let mut found = valid(stored());
+/// cdb's cached text for `dump`, read only when its key answers for this
+/// dump, symbol path, installed cdb (`version`: `None` when cdb is absent)
+/// and one of the dump's own ntdll PDBs; a skip, only when its key is this
+/// dump's, symbols' and cdb's.
+fn cached_cdb(
+    corpus: &Path,
+    dump: &Path,
+    facts: &Facts,
+    version: Option<&str>,
+    refresh: bool,
+) -> Result<CdbView, String> {
+    let symbols = cdb::symbol_path(corpus);
+    let ntdlls: Vec<String> = facts
+        .modules
+        .iter()
+        .filter(|m| m.name.eq_ignore_ascii_case("ntdll.dll") && m.debug_id != "-")
+        .map(|m| m.debug_id.clone())
+        .collect();
+    let stored = || {
+        std::fs::read_to_string(with_ext(dump, ".cdb-key.txt"))
+            .ok()
+            .and_then(|k| cdb::CacheKey::parse(&k))
+    };
+    let skipped = || -> Option<String> {
+        let text = std::fs::read_to_string(with_ext(dump, ".cdb-skip.txt")).ok()?;
+        let (key, reason) = text.split_once('\n')?;
+        let fresh = key == super::run::skip_key(&facts.sha256, &symbols, version)
+            || (version.is_none() && key.starts_with(&format!("{}\t{symbols}\t", facts.sha256)));
+        fresh.then(|| reason.to_string())
+    };
+    let check_key = |k: &cdb::CacheKey| k.answers(&facts.sha256, &symbols, version, &ntdlls);
+    let mut found = stored();
     if refresh || found.is_none() {
         if !refresh {
-            if let Ok(reason) = std::fs::read_to_string(with_ext(dump, ".cdb-skip.txt")) {
+            if let Some(reason) = skipped() {
                 return Err(reason);
             }
             return Err(
@@ -275,13 +302,20 @@ fn cached_cdb(corpus: &Path, dump: &Path, facts: &Facts, refresh: bool) -> Resul
         }
         let fallback: Vec<u64> = facts.heaps.iter().map(|h| h.base).collect();
         cdb_heaps(corpus, dump, &facts.sha256, &fallback);
-        found = valid(stored());
+        found = stored();
         if found.is_none() {
-            return Err(std::fs::read_to_string(with_ext(dump, ".cdb-skip.txt"))
-                .unwrap_or_else(|_| "cdb did not finish".into()));
+            return Err(skipped().unwrap_or_else(|| "cdb did not finish".into()));
         }
     }
-    let listed_by_rdex = found.is_some_and(|k| k.ends_with("list=rdex"));
+    let key = found.expect("found above");
+    if let Err(why) = check_key(&key) {
+        return Err(if refresh {
+            why
+        } else {
+            format!("{why} (run with --refresh-cdb)")
+        });
+    }
+    let listed_by_rdex = key.list == "rdex";
     let list = cdb::read_bounded(&with_ext(dump, ".cdb-list.txt"))?;
     let walk_text = cdb::read_bounded(&with_ext(dump, ".cdb-walk.txt"))?;
     if !cdb::walk_complete(&walk_text) {
@@ -320,6 +354,8 @@ fn check(o: &Options) -> Result<(String, Totals), String> {
     }
     let mut out = String::new();
     let mut totals = Totals::default();
+    // This host's cdb, once: a cached text of another cdb is stale.
+    let version = cdb::installed_version(&cdb::cdb_path("x64"));
     let _ = writeln!(
         out,
         "corpus-check: {} processes, {} dumps (counts only)",
@@ -338,7 +374,7 @@ fn check(o: &Options) -> Result<(String, Totals), String> {
                     row.path
                 ));
             }
-            let cdb = cached_cdb(&o.corpus, &path, &facts, o.refresh_cdb);
+            let cdb = cached_cdb(&o.corpus, &path, &facts, version.as_deref(), o.refresh_cdb);
             let label = Path::new(&row.path)
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())

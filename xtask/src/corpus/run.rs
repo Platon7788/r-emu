@@ -796,6 +796,12 @@ pub(crate) fn cdb_heaps(corpus: &Path, dump: &Path, sha256: &str, fallback: &[u6
     cdb_heaps_with(&cdb::cdb_path("x64"), corpus, dump, sha256, fallback);
 }
 
+/// The first line of `<dump>.cdb-skip.txt`: the skip answers only for the
+/// same dump, symbol path and cdb (`absent` when cdb was not installed).
+pub(crate) fn skip_key(sha256: &str, symbols: &str, version: Option<&str>) -> String {
+    format!("{sha256}\t{symbols}\t{}", version.unwrap_or("absent"))
+}
+
 /// [`cdb_heaps`] with the debugger given.
 pub(crate) fn cdb_heaps_with(
     exe: &Path,
@@ -828,10 +834,13 @@ pub(crate) fn cdb_heaps_with(
         symbols.clone(),
     ];
     let mut args = base.clone();
-    args.extend(["-c".into(), "!heap; q".into()]);
+    // `lmvm ntdll` names the ntdll PDB cdb loaded, for the cache key.
+    args.extend(["-c".into(), "!heap; lmvm ntdll; q".into()]);
+    // The skip is keyed like the cache: the dump, the symbols, the cdb.
+    let skip_key = skip_key(sha256, &symbols, cdb::installed_version(exe).as_deref());
     let note = |reason: String| {
         eprintln!("SKIPPED: cdb on {}: {reason}", dump.display());
-        let _ = std::fs::write(&skip, reason);
+        let _ = std::fs::write(&skip, format!("{skip_key}\n{reason}"));
     };
     if let Some(reason) = cdb::run(exe, &args, &list, CDB_TIMEOUT).skip_reason() {
         return note(reason);
@@ -870,7 +879,15 @@ pub(crate) fn cdb_heaps_with(
         Ok(_) => return note("the walk was cut short: no end marker".into()),
         Err(e) => return note(e),
     }
-    let _ = std::fs::write(&key, format!("{sha256}\t{symbols}\tlist={source}"));
+    let key_text = cdb::CacheKey {
+        sha256: sha256.to_string(),
+        symbols,
+        version: cdb::version_line(&text).unwrap_or_else(|| "unknown".into()),
+        ntdll_pdb: cdb::loaded_ntdll_pdb(&text).unwrap_or_else(|| "none".into()),
+        list: source.to_string(),
+    }
+    .render();
+    let _ = std::fs::write(&key, key_text);
 }
 
 /// The PIDs of `image` running now, from `tasklist` (its CSV rows).
