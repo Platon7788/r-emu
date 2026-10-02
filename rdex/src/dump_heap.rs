@@ -271,6 +271,10 @@ pub enum HeapRefusalReason {
     AmbiguousLayout,
     /// Bytes the walk needs are not in the dump.
     NotCaptured,
+    /// The bytes are in the dump but all zero where the structure cannot
+    /// be (a writer that zero-filled what it could not read: measured, one
+    /// heap and one segment in an owner's dump).
+    ZeroFilled,
     /// A block header's checksum fails after decoding.
     HeaderChecksum,
     /// A block header says size zero.
@@ -314,6 +318,7 @@ impl fmt::Display for HeapRefusalReason {
             HeapRefusalReason::UnknownLayout => "no heap layout this build of rdex knows validates on this heap (signature, self-pointers, first block checksum)",
             HeapRefusalReason::AmbiguousLayout => "more than one heap layout validates on this heap",
             HeapRefusalReason::NotCaptured => "the dump does not carry the bytes this step needs",
+            HeapRefusalReason::ZeroFilled => "the dump carries these bytes as zeros where the structure cannot be zero (a writer that zero-filled what it could not read)",
             HeapRefusalReason::HeaderChecksum => "a block header's checksum fails after decoding with the heap's key",
             HeapRefusalReason::BlockSizeZero => "a block header says size zero",
             HeapRefusalReason::UnusedBytesInvalid => "a busy block's unused-byte count is below its header or above its size",

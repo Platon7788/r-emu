@@ -39,6 +39,9 @@ use super::{
 };
 use crate::cancel::{Cancelled, Checkpoint, PER_READ};
 
+/// The bit every LFH block header sets in its unused-byte field.
+const LFH_HEADER_MARK: u8 = 0x80;
+
 /// One LFH subsegment found in a back-end block.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Sub {
@@ -175,12 +178,23 @@ fn find_subs(
     out
 }
 
-/// The one key every subsegment yields, or `None` when two disagree (or
-/// there are none).
-pub(crate) fn derive_key(subs: &[Sub]) -> Option<u32> {
-    let mut keys = subs.iter().map(Sub::key);
-    let first = keys.next()??;
-    keys.all(|key| key == Some(first)).then_some(first)
+/// The key most subsegments yield, with its votes: accepted when no other
+/// key has as many and, with more than one subsegment, at least two agree.
+/// Each subsegment is then decoded with it and checked on its own
+/// (`walk_front_ends`): one whose first offset does not follow the rule
+/// (measured: a 352-block x86 subsegment in an owner's dump) still decodes
+/// with the key the others proved.
+pub(crate) fn derive_key(subs: &[Sub]) -> Option<(u32, usize)> {
+    let mut votes: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+    for key in subs.iter().filter_map(Sub::key) {
+        *votes.entry(key).or_default() += 1;
+    }
+    let mut ranked: Vec<(usize, u32)> = votes.into_iter().map(|(key, n)| (n, key)).collect();
+    ranked.sort_unstable_by(|a, b| b.cmp(a));
+    let &(best, key) = ranked.first()?;
+    let unique = ranked.get(1).is_none_or(|&(second, _)| second < best);
+    let agreed = best >= 2 || subs.len() == 1;
+    (unique && agreed).then_some((key, best))
 }
 
 /// Walk the LFH subsegments of every heap with an LFH front end.
@@ -209,7 +223,7 @@ pub(crate) fn walk_front_ends(
         if subs.is_empty() {
             continue;
         }
-        let Some(key) = derive_key(&subs) else {
+        let Some((key, _votes)) = derive_key(&subs) else {
             for heap in heaps.iter_mut() {
                 if heap.width == width && heap.front_end == FrontEnd::Lfh {
                     heap.refusals.push(HeapRefusal {
@@ -230,7 +244,8 @@ pub(crate) fn walk_front_ends(
             let count = u64::from(sub.block_count);
             let end = sub.user_blocks + first + count * stride;
             let heap = &mut heaps[sub.heap];
-            if stride != sub.stride() || first != sub.first_offset() || end > sub.container_end {
+            let header_and_bitmap = sub.layout.ud_bitmap_data + count.div_ceil(8);
+            if stride != sub.stride() || first < header_and_bitmap || end > sub.container_end {
                 heap.refusals.push(HeapRefusal {
                     at: Some(sub.subsegment),
                     reason: HeapRefusalReason::SubsegmentInvalid,
@@ -257,11 +272,19 @@ pub(crate) fn walk_front_ends(
                 }
                 let address = sub.user_blocks + first + i * stride;
                 let busy = bitmap[(i / 8) as usize] & (1 << (i % 8)) != 0;
+                let Some(unused) = r.u8(address + layout.entry_code + 7) else {
+                    failed = Some(HeapRefusalReason::NotCaptured);
+                    break;
+                };
+                // Every LFH block's header carries 0x80 in its unused-byte
+                // field, busy or free (measured: every block of both owner
+                // dumps and both witnesses). A block without it means the
+                // offsets the key decoded do not land on headers.
+                if unused & LFH_HEADER_MARK == 0 {
+                    failed = Some(HeapRefusalReason::SubsegmentInvalid);
+                    break;
+                }
                 let user_size = if busy {
-                    let Some(unused) = r.u8(address + layout.entry_code + 7) else {
-                        failed = Some(HeapRefusalReason::NotCaptured);
-                        break;
-                    };
                     let unused = if unused & 0x3f == 0x3f {
                         // Too many unused bytes for the header's six bits: the
                         // count is the last pointer-sized word of what the block

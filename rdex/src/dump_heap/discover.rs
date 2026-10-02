@@ -95,6 +95,7 @@ fn classify(bytes: &dyn HeapBytes, ptr: u64, base: u64) -> Candidate {
     }
     let mut found: Option<(&'static NtLayout, HeapHead)> = None;
     let mut not_captured = false;
+    let mut zero_filled = false;
     for family in layout::families(ptr) {
         match nt::validate_heap(&r, family, base) {
             Ok(head) => {
@@ -104,12 +105,14 @@ fn classify(bytes: &dyn HeapBytes, ptr: u64, base: u64) -> Candidate {
                 found = Some((family, head));
             }
             Err(HeapRefusalReason::NotCaptured) => not_captured = true,
+            Err(HeapRefusalReason::ZeroFilled) => zero_filled = true,
             Err(_) => {}
         }
     }
     match found {
         Some((family, head)) => Candidate::Nt(family, head),
         None if not_captured => Candidate::Refused(HeapRefusalReason::NotCaptured),
+        None if zero_filled => Candidate::Refused(HeapRefusalReason::ZeroFilled),
         None => Candidate::Refused(HeapRefusalReason::UnknownLayout),
     }
 }

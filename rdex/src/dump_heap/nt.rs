@@ -104,7 +104,14 @@ pub(crate) fn validate_heap(
         || read_ptr(layout.segment_heap) != Some(base)
         || read_ptr(layout.segment_base) != Some(base)
     {
-        return Err(HeapRefusalReason::UnknownLayout);
+        let zeroed = r
+            .slice(base, 0x40)
+            .is_some_and(|bytes| bytes.iter().all(|&b| b == 0));
+        return Err(if zeroed {
+            HeapRefusalReason::ZeroFilled
+        } else {
+            HeapRefusalReason::UnknownLayout
+        });
     }
     let mask = read32(layout.encode_flag_mask).ok_or(HeapRefusalReason::NotCaptured)?;
     let key = if mask & ENCODE_HEADERS != 0 {
@@ -179,6 +186,9 @@ pub(crate) fn walk_list(
         ) else {
             return (nodes, refuse(link, HeapRefusalReason::NotCaptured));
         };
+        if next == 0 && back == 0 {
+            return (nodes, refuse(link, HeapRefusalReason::ZeroFilled));
+        }
         if back != previous {
             return (nodes, refuse(link, HeapRefusalReason::ListBroken));
         }
@@ -377,7 +387,12 @@ fn walk_segment(
             continue;
         };
         let Some(entry) = decode(raw, head.key) else {
-            stop(HeapRefusalReason::HeaderChecksum, at, out);
+            let reason = if raw == [0; 8] {
+                HeapRefusalReason::ZeroFilled
+            } else {
+                HeapRefusalReason::HeaderChecksum
+            };
+            stop(reason, at, out);
             at = resync;
             previous = None;
             continue;
