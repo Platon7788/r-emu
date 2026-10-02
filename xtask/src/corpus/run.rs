@@ -77,6 +77,8 @@ struct Options {
     real_start: Option<PathBuf>,
     real_image: Option<String>,
     real_label: Option<String>,
+    /// Arguments for `--real-start`'s program (`--arg`, repeated).
+    real_args: Vec<String>,
 }
 
 fn parse_args(args: &[String]) -> Result<Options, String> {
@@ -89,6 +91,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         real_start: None,
         real_image: None,
         real_label: None,
+        real_args: Vec::new(),
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -108,6 +111,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
             "--real-start" => o.real_start = Some(PathBuf::from(value()?)),
             "--image" => o.real_image = Some(value()?),
             "--label" => o.real_label = Some(value()?),
+            "--arg" => o.real_args.push(value()?),
             other => return Err(format!("unknown argument {other}")),
         }
     }
@@ -875,18 +879,22 @@ fn real_process(o: &Options, builds: &WitnessBuilds, facts_exe: &Path) -> Result
             });
             let before = pids_of(&image);
             let child = Command::new(exe)
+                .args(&o.real_args)
                 .spawn()
                 .map_err(|e| format!("{}: {e}", exe.display()))?;
             let own = child.id();
             started = Some(child);
             // A packaged app's launcher exits and the app is a new process
             // of `image`: the one PID that was not there before.
+            // The launcher can share the app's image name (Windows 11's
+            // System32\notepad.exe starts the packaged Notepad.exe), so it
+            // is never a candidate while another new PID exists.
             let deadline = Instant::now() + Duration::from_secs(20);
             let mut found = None;
             while Instant::now() < deadline {
                 let now: Vec<u32> = pids_of(&image)
                     .into_iter()
-                    .filter(|p| !before.contains(p))
+                    .filter(|p| !before.contains(p) && *p != own)
                     .collect();
                 if now.len() == 1 {
                     found = Some(now[0]);
@@ -894,13 +902,51 @@ fn real_process(o: &Options, builds: &WitnessBuilds, facts_exe: &Path) -> Result
                 }
                 std::thread::sleep(Duration::from_millis(500));
             }
-            let pid = found.unwrap_or(own);
+            let pid = match found {
+                Some(pid) => pid,
+                None if pids_of_alive(own) => own,
+                None => {
+                    if let Some(mut child) = started.take() {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
+                    return Err(format!(
+                        "no new process of {image} appeared, and the launcher exited"
+                    ));
+                }
+            };
             std::thread::sleep(Duration::from_secs(3));
             eprintln!("started {} as PID {pid} (launcher {own})", exe.display());
             pid
         }
         _ => unreachable!(),
     };
+    let result = dump_real(o, builds, facts_exe, pid);
+    if let Some(mut child) = started {
+        // Close what this command started, by PID only, on every path.
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string()])
+            .status();
+        std::thread::sleep(Duration::from_secs(3));
+        if pids_of_alive(pid) {
+            let _ = Command::new("taskkill")
+                .args(["/F", "/PID", &pid.to_string()])
+                .status();
+        }
+        if child.id() != pid {
+            let _ = child.kill();
+        }
+        let _ = child.wait();
+    }
+    result
+}
+
+fn dump_real(
+    o: &Options,
+    builds: &WitnessBuilds,
+    facts_exe: &Path,
+    pid: u32,
+) -> Result<Vec<Row>, String> {
     let label = o.real_label.clone().unwrap_or_else(|| format!("pid{pid}"));
     let dir = o.out.join("real").join(&label);
     if dir.exists() {
@@ -985,22 +1031,6 @@ fn real_process(o: &Options, builds: &WitnessBuilds, facts_exe: &Path) -> Result
                 break;
             }
         }
-    }
-    if let Some(mut child) = started {
-        // Close what this command started, by PID only.
-        let _ = Command::new("taskkill")
-            .args(["/PID", &pid.to_string()])
-            .status();
-        std::thread::sleep(Duration::from_secs(3));
-        if pids_of_alive(pid) {
-            let _ = Command::new("taskkill")
-                .args(["/F", "/PID", &pid.to_string()])
-                .status();
-        }
-        if child.id() != pid {
-            let _ = child.kill();
-        }
-        let _ = child.wait();
     }
     result?;
     let arch = if wow64 { "x86" } else { "x64" };

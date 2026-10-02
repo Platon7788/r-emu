@@ -207,7 +207,7 @@ fn main() -> ExitCode {
         // `<target> --time <seconds>`, and `--jobs` and `--corpus`; task FUZZ.
         Some("fuzz") => run_fuzz(&args[1..]),
         // `--out`, `--only`, `--manual-slot`, `--no-cdb`, `--real <pid>`,
-        // `--real-start <exe> [--image <name>] [--label <l>]`; task DUMP-CORPUS.
+        // `--real-start <exe> [--arg a]... [--image <name>] [--label <l>]`; task DUMP-CORPUS.
         Some("dump-corpus") => crate::corpus::run::run_dump_corpus(&args[1..]),
         // `--corpus`, `--inject <kind|all>`, `--refresh-cdb`; task DUMP-CORPUS.
         Some("corpus-check") => crate::corpus::check::run_corpus_check(&args[1..]),
