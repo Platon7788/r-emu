@@ -309,7 +309,6 @@ pub(crate) fn walk_backend(
             None => (Vec::new(), None),
         };
         let mut ucrs: Vec<(u64, u64)> = Vec::new();
-        let mut ucrs_whole = ucr_refusal.is_none();
         out.refusals.extend(ucr_refusal);
         for node in ucr_nodes {
             let descriptor = node.wrapping_sub(layout.ucr_segment_entry);
@@ -326,7 +325,10 @@ pub(crate) fn walk_backend(
                     }
                 }
                 (Some(_), Some(_)) => {}
-                _ => ucrs_whole = false,
+                _ => out.refusals.push(HeapRefusal {
+                    at: Some(descriptor),
+                    reason: HeapRefusalReason::NotCaptured,
+                }),
             }
         }
         ucrs.sort_unstable();
@@ -338,7 +340,6 @@ pub(crate) fn walk_backend(
             first,
             last,
             &ucrs,
-            ucrs_whole,
             budget,
             &mut stride,
             &mut out,
@@ -365,7 +366,6 @@ fn walk_segment(
     first: u64,
     last: u64,
     ucrs: &[(u64, u64)],
-    ucrs_whole: bool,
     budget: &mut usize,
     stride: &mut crate::cancel::Stride<'_, '_>,
     out: &mut Backend,
@@ -388,7 +388,7 @@ fn walk_segment(
                     end,
                     kind: HeapGapKind::Uncommitted,
                 });
-                at = end.max(at + 1);
+                at = end;
                 previous = None;
             }
             next_ucr += 1;
@@ -426,13 +426,18 @@ fn walk_segment(
             previous = None;
             continue;
         };
+        // Eight zero bytes are a page the writer zero-filled, whatever they
+        // would decode to: the heap key itself can pass the checksum
+        // (measured on a synthetic heap whose key does), so they are named
+        // before decoding.
+        if raw == [0; 8] {
+            stop(HeapRefusalReason::ZeroFilled, at, out);
+            at = resync;
+            previous = None;
+            continue;
+        }
         let Some(entry) = decode(raw, head.key) else {
-            let reason = if raw == [0; 8] {
-                HeapRefusalReason::ZeroFilled
-            } else {
-                HeapRefusalReason::HeaderChecksum
-            };
-            stop(reason, at, out);
+            stop(HeapRefusalReason::HeaderChecksum, at, out);
             at = resync;
             previous = None;
             continue;
@@ -445,7 +450,7 @@ fn walk_segment(
         }
         let size = u64::from(entry.size) * granularity;
         let end = at.saturating_add(size);
-        if end > resync || (!ucrs_whole && end > last) {
+        if end > resync {
             stop(HeapRefusalReason::BlockPastSegmentEnd, at, out);
             at = resync;
             previous = None;

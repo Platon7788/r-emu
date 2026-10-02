@@ -1807,3 +1807,260 @@ fn the_heap_ceiling_is_inclusive() {
             .any(|(_, r)| r.reason == HeapRefusalReason::LimitReached)
     );
 }
+
+/// Virtual blocks, markers, the unused-bytes edge, an empty uncommitted
+/// range, a hole and a zeroed header (closing the sweep's survivors in
+/// `nt.rs`).
+mod nt_more {
+    use super::*;
+
+    const META32: u64 = 0x0300_0000;
+    const META64: u64 = 0x0000_0400_0000_0000;
+
+    fn meta(width: HeapWidth) -> u64 {
+        if width == HeapWidth::Bits64 {
+            META64
+        } else {
+            META32
+        }
+    }
+
+    fn heap_of(heaps: &DumpHeaps, base: u64) -> &super::super::Heap {
+        heaps.heaps.iter().find(|h| h.base == base).expect("found")
+    }
+
+    /// Re-encode block `index` of `laid` with `entry`.
+    fn rewrite(laid: &mut Laid, width: HeapWidth, index: usize, entry: Entry) {
+        let layout = layout_of(width);
+        let at = laid.expected[index].0 + layout.entry_code;
+        laid.memory
+            .write(at, &encode(entry, Some(plain(width).key)));
+    }
+
+    /// One virtual block on the heap's list: its `CommitSize`, and its busy
+    /// header's size field (the unused bytes) and flags.
+    fn with_virtual(width: HeapWidth, commit: u64, unused: u16, flags: u8) -> (Laid, u64) {
+        let layout = layout_of(width);
+        let mut laid = lay_out(&plain(width));
+        let vae = meta(width) + 0x100;
+        laid.memory.map(meta(width), vec![0; 0x1000]);
+        let head = laid.base + layout.virtual_allocd_blocks;
+        let m = &mut laid.memory;
+        // Two alike, so a budget of one fewer than the walk needs can show
+        // whether each one is counted.
+        let second = vae + 0x100;
+        put_ptr(m, layout, head, vae);
+        put_ptr(m, layout, head + layout.ptr, second);
+        put_ptr(m, layout, vae, second);
+        put_ptr(m, layout, vae + layout.ptr, head);
+        put_ptr(m, layout, second, head);
+        put_ptr(m, layout, second + layout.ptr, vae);
+        let entry = Entry {
+            size: unused,
+            flags,
+            small_tag: 0,
+            previous_size: 0,
+            segment_offset: 0,
+            unused: 0,
+        };
+        for at in [vae, second] {
+            put_ptr(m, layout, at + layout.vae_commit_size, commit);
+            m.write(
+                at + layout.vae_busy_block + layout.entry_code,
+                &encode(entry, Some(plain(width).key)),
+            );
+        }
+        (laid, vae)
+    }
+
+    #[test]
+    fn a_virtual_block_is_its_commit_less_its_unused_bytes_and_nothing_else_is_one() {
+        for width in [HeapWidth::Bits32, HeapWidth::Bits64] {
+            let layout = layout_of(width);
+            let vae_size = layout.vae_size as u16;
+            let (laid, vae) = with_virtual(width, 0x10_1000, vae_size + 0x123, 0x09);
+            let heaps = walk(&laid);
+            let block = heap_of(&heaps, laid.base)
+                .blocks
+                .iter()
+                .find(|b| b.address == vae)
+                .expect("the virtual block");
+            assert_eq!(
+                (
+                    block.user_address,
+                    block.user_size,
+                    block.block_size,
+                    block.state
+                ),
+                (
+                    vae + layout.vae_size,
+                    0x10_1000 - u64::from(vae_size) - 0x123,
+                    0x10_1000,
+                    BlockState::Busy
+                )
+            );
+            // Not busy, or an unused count below its own header: refused.
+            for (unused, flags) in [(vae_size + 0x123, 0x08u8), (vae_size - 1, 0x09)] {
+                let (laid, vae) = with_virtual(width, 0x10_1000, unused, flags);
+                let heaps = walk(&laid);
+                let heap = heap_of(&heaps, laid.base);
+                assert!(!heap.blocks.iter().any(|b| b.address == vae));
+                assert!(heap.refusals.iter().any(|r| r.reason
+                    == HeapRefusalReason::VirtualBlockInvalid
+                    && r.at == Some(vae)));
+            }
+            // The budget counts a virtual block.
+            let (laid, vae) = with_virtual(width, 0x10_1000, vae_size, 0x09);
+            let full = walk(&laid).blocks().count();
+            let heaps = crate::dump_heap::walk_bytes_with_budget(
+                &laid.memory,
+                Some(laid.teb),
+                &laid.modules,
+                full - 1,
+            );
+            assert!(heaps.blocks().count() < full);
+            let heaps = crate::dump_heap::walk_bytes_with_budget(
+                &laid.memory,
+                Some(laid.teb),
+                &laid.modules,
+                full,
+            );
+            assert!(
+                heap_of(&heaps, laid.base)
+                    .blocks
+                    .iter()
+                    .any(|b| b.address == vae)
+            );
+        }
+    }
+
+    #[test]
+    fn a_marker_s_size_and_a_block_of_only_unused_bytes() {
+        for width in [HeapWidth::Bits32, HeapWidth::Bits64] {
+            let layout = layout_of(width);
+            let g = layout.granularity;
+            // Block 0 (4 units, busy): a marker (unused 3), then all unused.
+            let mut laid = lay_out(&plain(width));
+            let entry = |unused: u8| Entry {
+                size: 4,
+                flags: 1,
+                small_tag: 0,
+                previous_size: 0,
+                segment_offset: 0,
+                unused,
+            };
+            rewrite(&mut laid, width, 0, entry(3));
+            let heaps = walk(&laid);
+            let block = heap_of(&heaps, laid.base)
+                .blocks
+                .iter()
+                .find(|b| b.address == laid.expected[0].0)
+                .expect("block 0");
+            assert_eq!(
+                (block.state, block.user_size),
+                (BlockState::Internal(InternalKind::Marker), 4 * g - g)
+            );
+            for (unused, ok) in [(4 * g, true), (4 * g + 1, false)] {
+                let mut laid = lay_out(&plain(width));
+                rewrite(&mut laid, width, 0, entry(unused as u8));
+                let heaps = walk(&laid);
+                let heap = heap_of(&heaps, laid.base);
+                if ok {
+                    assert!(heap.blocks.iter().any(|b| b.address == laid.expected[0].0
+                        && b.user_size == 0
+                        && b.state == BlockState::Busy));
+                } else {
+                    assert!(
+                        heap.refusals
+                            .iter()
+                            .any(|r| r.reason == HeapRefusalReason::UnusedBytesInvalid)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_empty_uncommitted_range_is_no_range() {
+        for width in [HeapWidth::Bits32, HeapWidth::Bits64] {
+            let layout = layout_of(width);
+            let mut laid = lay_out(&plain(width));
+            // A descriptor of size 0 at the second block's start.
+            let ucr = meta(width) + 0x200;
+            laid.memory.map(meta(width), vec![0; 0x1000]);
+            let head = laid.base + layout.segment_ucr_list;
+            let link = ucr + layout.ucr_segment_entry;
+            let m = &mut laid.memory;
+            put_ptr(m, layout, head, link);
+            put_ptr(m, layout, head + layout.ptr, link);
+            put_ptr(m, layout, link, head);
+            put_ptr(m, layout, link + layout.ptr, head);
+            put_ptr(m, layout, ucr + layout.ucr_address, laid.expected[1].0);
+            put_ptr(m, layout, ucr + layout.ucr_size, 0);
+            let heaps = walk(&laid);
+            assert_eq!(reported(&heaps, laid.base), laid.expected, "{width:?}");
+            assert!(heap_of(&heaps, laid.base).gaps.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_hole_is_not_captured_and_a_zeroed_header_is_zero_filled() {
+        for width in [HeapWidth::Bits32, HeapWidth::Bits64] {
+            let layout = layout_of(width);
+            // Zeros where block 1's header is.
+            let mut laid = lay_out(&plain(width));
+            let at = laid.expected[1].0 + layout.entry_code;
+            laid.memory.write(at, &[0; 8]);
+            let heaps = walk(&laid);
+            let heap = heap_of(&heaps, laid.base);
+            assert!(
+                heap.refusals
+                    .iter()
+                    .any(|r| r.reason == HeapRefusalReason::ZeroFilled
+                        && r.at == Some(laid.expected[1].0))
+            );
+            assert!(
+                heap.gaps
+                    .iter()
+                    .any(|g| g.kind == HeapGapKind::Unwalkable(HeapRefusalReason::ZeroFilled))
+            );
+            // A wrong checksum there instead.
+            let mut laid = lay_out(&plain(width));
+            let mut raw = [0u8; 8];
+            assert!(super::super::mem::HeapBytes::read_into(
+                &laid.memory,
+                at,
+                &mut raw
+            ));
+            raw[3] ^= 1;
+            laid.memory.write(at, &raw);
+            let heaps = walk(&laid);
+            assert!(
+                heap_of(&heaps, laid.base)
+                    .refusals
+                    .iter()
+                    .any(|r| r.reason == HeapRefusalReason::HeaderChecksum)
+            );
+            // The heap's bytes end before block 1: a hole, not captured.
+            let mut laid = lay_out(&plain(width));
+            let (start, bytes) = laid
+                .memory
+                .regions
+                .iter()
+                .find(|(s, _)| **s == laid.base)
+                .map(|(s, b)| (*s, b.clone()))
+                .expect("region");
+            let keep = (laid.expected[1].0 - start) as usize;
+            laid.memory.regions.insert(start, bytes[..keep].to_vec());
+            let heaps = walk(&laid);
+            let heap = heap_of(&heaps, laid.base);
+            assert!(
+                heap.gaps
+                    .iter()
+                    .any(|g| g.start == laid.expected[1].0 && g.kind == HeapGapKind::NotCaptured),
+                "{width:?}: {:?}",
+                heap.gaps
+            );
+        }
+    }
+}
