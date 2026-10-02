@@ -299,10 +299,19 @@ pub(crate) fn walk_backend(
             });
             continue;
         };
-        if first < segment || first >= last || !walk.claims.claim_range(segment, last) {
+        let reason = if first < segment || first >= last {
+            Some(HeapRefusalReason::SegmentInvalid)
+        } else if !walk.claims.claim_range(segment, last) {
+            // Another segment, heap or block of the walk holds part of it
+            // (K1 fix round 2: this was `SegmentInvalid`).
+            Some(HeapRefusalReason::RangeOverlap)
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
             out.refusals.push(HeapRefusal {
                 at: Some(segment),
-                reason: HeapRefusalReason::SegmentInvalid,
+                reason,
             });
             continue;
         }

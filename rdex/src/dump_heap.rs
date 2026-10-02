@@ -525,8 +525,10 @@ pub enum HeapRefusalReason {
     RangeInvalid,
     /// The segment heap's large-block tree is encoded; not read.
     LargeTreeEncoded,
-    /// A range overlaps one another part of the walk already holds (a
-    /// segment, a virtual or large block): a real dump has none.
+    /// A range overlaps one another part of the walk already holds: an NT
+    /// segment, a segment heap's page segment, a virtual block or a large
+    /// block whose range another of these (of any heap of the dump) already
+    /// claimed. A real dump has none; the second claim is refused whole.
     RangeOverlap,
 }
 
@@ -578,14 +580,23 @@ impl fmt::Display for HeapRefusalReason {
                 build,
                 ntdll_timestamp,
             } => {
-                return match ntdll_timestamp {
-                    Some(stamp) => write!(
+                // Whether the dump recorded a version decides the wording
+                // (`0.0.0` stands for none), not whether it has a timestamp.
+                let recorded = (*major, *minor, *build) != (0, 0, 0);
+                let tail = "is a build no heap layout table of this build of rdex is accepted for";
+                return match (recorded, ntdll_timestamp) {
+                    (true, Some(stamp)) => write!(
                         f,
-                        "ntdll {major}.{minor}.{build} (TimeDateStamp {stamp:#010x}) is a build no heap layout table of this build of rdex is accepted for"
+                        "ntdll {major}.{minor}.{build} (TimeDateStamp {stamp:#010x}) {tail}"
                     ),
-                    None => write!(
+                    (true, None) => write!(f, "ntdll {major}.{minor}.{build} {tail}"),
+                    (false, Some(stamp)) => write!(
                         f,
-                        "ntdll {major}.{minor}.{build} (the dump lists no ntdll for this world) is a build no heap layout table of this build of rdex is accepted for"
+                        "the dump recorded no version for ntdll, and its TimeDateStamp {stamp:#010x} is not one measured: it {tail}"
+                    ),
+                    (false, None) => write!(
+                        f,
+                        "the dump recorded no version and lists no ntdll for this world: no heap layout table of this build of rdex is accepted for it"
                     ),
                 };
             }
@@ -650,7 +661,9 @@ impl fmt::Display for HeapRefusalReason {
             R::LargeTreeEncoded => {
                 "the large-block tree is encoded, which this build of rdex does not read"
             }
-            R::RangeOverlap => "a range overlaps one another part of the walk already holds",
+            R::RangeOverlap => {
+                "a segment, page segment, virtual or large block overlaps a range another part of the walk already holds"
+            }
         };
         f.write_str(sentence)
     }
@@ -1020,7 +1033,7 @@ type Entry = (u64, u32, u32);
 /// equal addresses by heap, then block, index). Two heaps' extents **cannot
 /// overlap in a walk's result**: every segment, virtual block and large
 /// block is claimed once across the whole walk, and a second claim is
-/// refused ([`HeapRefusalReason::RangeOverlap`], [`HeapRefusalReason::SegmentInvalid`]).
+/// refused ([`HeapRefusalReason::RangeOverlap`]).
 /// Nor can two leaf blocks, or two gaps. A value built otherwise (a
 /// deserialised one that was edited) is still answered deterministically:
 /// [`place_at`](Self::place_at) and [`block_at`](Self::block_at) look at
@@ -1028,7 +1041,7 @@ type Entry = (u64, u32, u32);
 /// heap, then the later block) in each index, so a block hidden under an
 /// overlap is not found there.
 ///
-/// The serialised form is `heaps` and `refusals` only; the lookup indexes
+/// The serialised form is `heaps`, `refusals` and `notes`; the lookup indexes
 /// are rebuilt when it is deserialised.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -1040,6 +1053,10 @@ pub struct DumpHeaps {
     /// Dump-level refusals (no TEB, no heap list found), with the world they
     /// are about.
     pub refusals: Vec<(HeapWidth, HeapRefusal)>,
+    /// What the walk found worth naming that is no refusal: an `ntdll`
+    /// revision of an accepted build that the tables were not measured on
+    /// (`PE0167`, a note; the walk went ahead). Added in K1 fix round 2.
+    pub notes: crate::diagnostics::Diagnostics,
     /// Every leaf block (not a container), ascending.
     #[cfg_attr(feature = "serde", serde(skip))]
     leaves: Vec<Entry>,
@@ -1059,18 +1076,22 @@ pub struct DumpHeaps {
     refusal_index: Vec<(u32, u64, u32)>,
 }
 
-/// What [`DumpHeaps`] serialises: the two public fields.
+/// What [`DumpHeaps`] serialises: the public fields.
 #[cfg(feature = "serde")]
 #[derive(serde::Deserialize)]
 struct DumpHeapsWire {
     heaps: Vec<Heap>,
     refusals: Vec<(HeapWidth, HeapRefusal)>,
+    #[serde(default)]
+    notes: crate::diagnostics::Diagnostics,
 }
 
 #[cfg(feature = "serde")]
 impl From<DumpHeapsWire> for DumpHeaps {
     fn from(wire: DumpHeapsWire) -> Self {
-        DumpHeaps::from_parts(wire.heaps, wire.refusals)
+        let mut out = DumpHeaps::from_parts(wire.heaps, wire.refusals);
+        out.notes = wire.notes;
+        out
     }
 }
 

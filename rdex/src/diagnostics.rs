@@ -141,7 +141,7 @@
 //! | `PE0150` | `heap-previous-size-mismatch` | Degraded | [`HeapRefusalReason::PreviousSizeMismatch`](crate::dump_heap::HeapRefusalReason) — a block's `PreviousSize` is not the size of the block before it (task K1 fix round 1) |
 //! | `PE0151` | `heap-list-broken` | Degraded | [`HeapRefusalReason::ListBroken`](crate::dump_heap::HeapRefusalReason) — a heap list or tree revisits a node, or a back-link does not match (task K1 fix round 1) |
 //! | `PE0152` | `heap-limit-reached` | Degraded | [`HeapRefusalReason::LimitReached`](crate::dump_heap::HeapRefusalReason) — a ceiling of the walk (`HeapLimit`, `HeapWalkLimits`) was reached; the refusal names it and the count (task K1 fix round 1) |
-//! | `PE0153` | `heap-segment-invalid` | Degraded | [`HeapRefusalReason::SegmentInvalid`](crate::dump_heap::HeapRefusalReason) — a segment's signature or pointer to its heap fails, or its range is another's (task K1 fix round 1) |
+//! | `PE0153` | `heap-segment-invalid` | Degraded | [`HeapRefusalReason::SegmentInvalid`](crate::dump_heap::HeapRefusalReason) — a segment's signature or pointer to its heap fails; an overlapping range is `PE0166` (task K1 fix round 1) |
 //! | `PE0154` | `heap-virtual-block-invalid` | Degraded | [`HeapRefusalReason::VirtualBlockInvalid`](crate::dump_heap::HeapRefusalReason) — a virtual or large block's header or sizes do not hold (task K1 fix round 1) |
 //! | `PE0155` | `heap-subsegment-invalid` | Degraded | [`HeapRefusalReason::SubsegmentInvalid`](crate::dump_heap::HeapRefusalReason) — an LFH subsegment fails validation (back-pointers, counts, offsets, a block's mark or `SubSegmentCode`); its container stays internal (task K1 fix round 1) |
 //! | `PE0156` | `heap-lfh-key-not-proven` | Degraded | [`HeapRefusalReason::LfhKeyNotProven`](crate::dump_heap::HeapRefusalReason) — the LFH key is not proven (no plurality of two, or one vote without its second proof) (task K1 fix round 1) |
@@ -154,7 +154,8 @@
 //! | `PE0163` | `heap-vs-chunk-invalid` | Degraded | [`HeapRefusalReason::VsChunkInvalid`](crate::dump_heap::HeapRefusalReason) — a VS chunk header does not decode to a chunk that fits and chains (task K1 fix round 1) |
 //! | `PE0164` | `heap-range-invalid` | Degraded | [`HeapRefusalReason::RangeInvalid`](crate::dump_heap::HeapRefusalReason) — a page segment's range descriptors do not tile it, or one carries a `RangeFlags` value not measured (task K1 fix round 1) |
 //! | `PE0165` | `heap-large-tree-encoded` | Degraded | [`HeapRefusalReason::LargeTreeEncoded`](crate::dump_heap::HeapRefusalReason) — a segment heap's large-block tree is encoded, which is not read (task K1 fix round 1) |
-//! | `PE0166` | `heap-range-overlap` | Degraded | [`HeapRefusalReason::RangeOverlap`](crate::dump_heap::HeapRefusalReason) — a virtual or large block's range overlaps one the walk already holds (task K1 fix round 1) |
+//! | `PE0166` | `heap-range-overlap` | Degraded | [`HeapRefusalReason::RangeOverlap`](crate::dump_heap::HeapRefusalReason) — an NT segment, a page segment, a virtual or a large block whose range overlaps one another part of the walk (any heap of the dump) already holds; refused whole (task K1 fix round 1; segments since its fix round 2, which were `PE0153`) |
+//! | `PE0167` | `heap-ntdll-revision-unmeasured` | Note | in [`DumpHeaps::notes`](crate::dump_heap::DumpHeaps): a world's `ntdll` is a build a heap layout table is accepted for, at a revision the tables were not measured on; the heaps are walked (the head check and every block's own proof still apply) and the revision is named (task K1 fix round 2) |
 //!
 //! The table is in code order and the registry is asserted to be in the
 //! same order, so each task's range is appended rather than interleaved:
@@ -806,6 +807,8 @@ pub const HEAP_RANGE_INVALID: &str = "PE0164";
 pub const HEAP_LARGE_TREE_ENCODED: &str = "PE0165";
 /// `PE0166`.
 pub const HEAP_RANGE_OVERLAP: &str = "PE0166";
+/// `PE0167`.
+pub const HEAP_NTDLL_REVISION_UNMEASURED: &str = "PE0167";
 
 /// The `PE0xxx` table, in code order — the module doc's table as data, so a
 /// test can hold the two to each other and a consumer can list what a code
@@ -1413,6 +1416,11 @@ pub const REGISTRY: &[CodeEntry] = &[
         name: "heap-range-overlap",
         severities: &[Severity::Degraded],
     },
+    CodeEntry {
+        code: HEAP_NTDLL_REVISION_UNMEASURED,
+        name: "heap-ntdll-revision-unmeasured",
+        severities: &[Severity::Note],
+    },
 ];
 
 /// The first code of the range reserved for wave 6 task 10.
@@ -1495,10 +1503,11 @@ mod tests {
         );
         assert_eq!(known_code("PE0140"), Some("PE0140"));
         assert_eq!(known_code("PE0166"), Some("PE0166"));
+        assert_eq!(known_code("PE0167"), Some("PE0167"));
         assert_eq!(
-            known_code("PE0167"),
+            known_code("PE0168"),
             None,
-            "K1 fix round 1 issued PE0140..PE0166, nothing past it"
+            "K1 issued PE0140..PE0167 (PE0167 in its fix round 2), nothing past it"
         );
         assert_eq!(known_code("PE2001"), None, "reserved, not yet issued");
     }

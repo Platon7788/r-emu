@@ -781,6 +781,34 @@ mod edges {
         }
     }
 
+    /// A page segment whose range another already holds is a range overlap
+    /// (K1 fix round 2: it was `SegmentInvalid`), refused whole.
+    #[test]
+    fn a_page_segment_inside_another_is_a_range_overlap() {
+        let (mut memory, _) = lay_out(&base_model());
+        // ctx1's segment moved inside ctx0's (its free pages), its
+        // signature right for ctx1.
+        let ctx1 = BASE + x64::SEG_CONTEXTS + x64::SEG_CONTEXT_SIZE;
+        let head1 = ctx1 + x64::CTX_SEGMENT_LIST;
+        let inner = SEGMENT + 0x8_0000;
+        put64(&mut memory, head1, inner);
+        put64(&mut memory, head1 + 8, inner);
+        put64(&mut memory, inner, head1);
+        put64(&mut memory, inner + 8, head1);
+        put64(
+            &mut memory,
+            inner + x64::PAGE_SEGMENT_SIGNATURE,
+            inner ^ ctx1 ^ HEAP_KEY,
+        );
+        let heaps = walked(&memory);
+        assert!(
+            refused(&heaps, HeapRefusalReason::RangeOverlap, Some(inner)),
+            "{:?}",
+            heap(&heaps).refusals
+        );
+        assert_eq!(heap(&heaps).segments.len(), 1);
+    }
+
     #[test]
     fn two_segments_that_disagree_on_the_key_refuse_it_on_this_heap_only() {
         let (mut memory, _) = lay_out(&base_model());
