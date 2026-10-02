@@ -124,6 +124,25 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
 }
 
 pub(crate) fn run_dump_corpus(args: &[String]) -> ExitCode {
+    // `--write-spec` alone: the committed matrix spec, from the matrix this
+    // command takes, and nothing else.
+    if args == ["--write-spec"] {
+        let path = workspace_root().join(manifest::SPEC);
+        return match std::fs::write(&path, manifest::render_spec(&matrix_cells())) {
+            Ok(()) => {
+                println!(
+                    "{} cells written to {}",
+                    matrix_cells().len(),
+                    path.display()
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("xtask dump-corpus: {}: {e}", path.display());
+                ExitCode::from(1)
+            }
+        };
+    }
     let options = match parse_args(args) {
         Ok(o) => o,
         Err(e) => {
@@ -165,16 +184,6 @@ fn dump_corpus(o: &Options) -> Result<String, String> {
     all.retain(|r| !processes.contains(&r.process));
     all.extend(rows.iter().cloned());
     manifest::write(&path, &all)?;
-    // The committed copy: witness rows only, never a real process's.
-    let committed = workspace_root().join(manifest::COMMITTED);
-    let witness_rows: Vec<Row> = all
-        .iter()
-        .filter(|r| r.process.starts_with("witness:"))
-        .cloned()
-        .collect();
-    if !witness_rows.is_empty() {
-        manifest::write(&committed, &witness_rows)?;
-    }
     let bytes: u64 = all.iter().map(|r| r.size).sum();
     Ok(format!(
         "{} dumps written this run; the corpus holds {} dumps, {} bytes ({:.1} GiB), manifest {}",
@@ -556,10 +565,104 @@ fn take(
     }
 }
 
+/// A real process's writers, in order: the 64-bit writer's full dump (t0,
+/// whose view says whether the process is WOW64), its pair a second later,
+/// normal, privrw and filter, the 32-bit writer's four for a WOW64
+/// process, cdb `/ma` and `/mf` of the process's own width, and the closing
+/// full dump.
+fn real_plan(x64: &Path, x86: Option<&Path>) -> Vec<(Writer, &'static str)> {
+    let w = |exe: &Path, bits: u32, flags: &'static str| Writer::Dbghelp {
+        exe: exe.to_path_buf(),
+        bits,
+        flags,
+    };
+    let mut plan = vec![(w(x64, 64, "full"), "t0"), (w(x64, 64, "full"), "t1")];
+    for f in ["normal", "privrw", "filter"] {
+        plan.push((w(x64, 64, f), "mid"));
+    }
+    if let Some(x86) = x86 {
+        for f in ["full", "normal", "privrw", "filter"] {
+            plan.push((w(x86, 32, f), "mid"));
+        }
+    }
+    plan.push((
+        Writer::Cdb {
+            arch: if x86.is_some() { "x86" } else { "x64" },
+        },
+        "mid",
+    ));
+    plan.push((w(x64, 64, "full"), "t2"));
+    plan
+}
+
+/// The real targets the matrix names, all x64 on this host: Notepad++,
+/// 7-Zip File Manager, Windows 11 Notepad and Calculator (started by the
+/// command), and UT2004 (attached to by `--real <pid>` only, when the owner
+/// runs it).
+pub(crate) const REAL_TARGETS: &[&str] = &["notepadpp", "7zfm", "notepad", "calculator", "ut2004"];
+
+/// The cells of `plan` for `process`, whose dumps read as `arch` (`x64`
+/// or `x86`): a 64-bit writer's dump of an x86 process is its native view.
+fn plan_cells(process: &str, arch: &str, plan: &[(Writer, &'static str)]) -> Vec<manifest::Cell> {
+    let view = |bits: u32| {
+        if arch == "x86" && bits == 64 {
+            format!("{arch}/native-of-wow64")
+        } else {
+            format!("{arch}/native")
+        }
+    };
+    let mut cells = Vec::new();
+    for (w, moment) in plan {
+        match w {
+            Writer::Dbghelp { bits, flags, .. } => cells.push((
+                process.to_string(),
+                format!("dbghelp{bits}"),
+                format!("{flags}=0x{:x}", flag(flags)),
+                moment.to_string(),
+                view(*bits),
+            )),
+            Writer::Cdb { arch: cdb } => {
+                let bits = if *cdb == "x64" { 64 } else { 32 };
+                for f in ["/ma", "/mf"] {
+                    cells.push((
+                        process.to_string(),
+                        format!("cdb-{cdb}"),
+                        f.to_string(),
+                        moment.to_string(),
+                        view(bits),
+                    ));
+                }
+            }
+            Writer::Manual => {}
+        }
+    }
+    cells
+}
+
 /// Every cell of the matrix `dump-corpus` takes: the witnesses' and the
 /// real targets'. The committed spec (`manifest::SPEC`) is this list.
 pub(crate) fn matrix_cells() -> Vec<manifest::Cell> {
-    Vec::new()
+    let (own, x64) = (Path::new("witness.exe"), Path::new("witness64.exe"));
+    let mut cells = Vec::new();
+    for w in WITNESSES {
+        let bits = if w.arch == "x64" { 64 } else { 32 };
+        let other = (w.arch == "x86").then_some(x64);
+        let cdb_arches: &[&'static str] = if w.arch == "x86" {
+            &["x86", "x64"]
+        } else {
+            &["x64"]
+        };
+        let plan = schedule(own, bits, other, cdb_arches, false);
+        cells.extend(plan_cells(&format!("witness:{}", w.label), w.arch, &plan));
+    }
+    for target in REAL_TARGETS {
+        cells.extend(plan_cells(
+            &format!("real:{target}"),
+            "x64",
+            &real_plan(x64, None),
+        ));
+    }
+    cells
 }
 
 /// The writers of one park, in order: the first full-memory dump (the
@@ -1020,50 +1123,11 @@ fn dump_real(
     } else {
         None
     };
-    let mut plan: Vec<(Writer, &'static str)> = vec![(
-        Writer::Dbghelp {
-            exe: x64.clone(),
-            bits: 64,
-            flags: "full",
-        },
-        "t1",
-    )];
-    for f in ["normal", "privrw", "filter"] {
-        plan.push((
-            Writer::Dbghelp {
-                exe: x64.clone(),
-                bits: 64,
-                flags: f,
-            },
-            "mid",
-        ));
-    }
-    if let Some(x86) = &x86 {
-        for f in ["full", "normal", "privrw", "filter"] {
-            plan.push((
-                Writer::Dbghelp {
-                    exe: x86.clone(),
-                    bits: 32,
-                    flags: f,
-                },
-                "mid",
-            ));
-        }
-    }
-    plan.push((
-        Writer::Cdb {
-            arch: if wow64 { "x86" } else { "x64" },
-        },
-        "mid",
-    ));
-    plan.push((
-        Writer::Dbghelp {
-            exe: x64.clone(),
-            bits: 64,
-            flags: "full",
-        },
-        "t2",
-    ));
+    // t0 is taken above; the rest of the real plan follows it.
+    let plan: Vec<(Writer, &'static str)> = real_plan(&x64, x86.as_deref())
+        .into_iter()
+        .skip(1)
+        .collect();
     let mut result = Ok(());
     for (i, (w, moment)) in plan.iter().enumerate() {
         match take(w, pid, &dir, moment, (i + 1) * 2) {

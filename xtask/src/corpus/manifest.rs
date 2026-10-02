@@ -1,12 +1,10 @@
 //! The corpus manifest (task DUMP-CORPUS): one row per dump, tab-separated,
-//! under a header naming the columns. `D:\rdex-corpus\manifest.tsv` lists
-//! every dump; [`COMMITTED`] is its copy with the witness rows only (a real
-//! process's dumps are never listed in the repository).
+//! under a header naming the columns. It lives only in the corpus
+//! (`<corpus>/manifest.tsv`), never in the repository: its hashes change on
+//! every run. What is committed is the matrix spec, [`SPEC`]: the cells
+//! `dump-corpus` takes, with nothing a run changes.
 
 use std::path::Path;
-
-/// The committed copy, relative to the workspace root.
-pub(crate) const COMMITTED: &str = "rdex/tests/dump_corpus/manifest.tsv";
 
 pub(crate) const COLUMNS: [&str; 9] = [
     "path", "sha256", "size", "writer", "flags", "process", "arch", "moment", "truth",
@@ -94,7 +92,7 @@ fn check(row: &Row) -> Result<(), String> {
 
 pub(crate) fn render(rows: &[Row]) -> String {
     let mut s = String::from(
-        "# The dump corpus (task DUMP-CORPUS), written by `cargo xtask dump-corpus`. The dumps live outside the repository (D:\\rdex-corpus); this lists each one's hash and how it was taken. `cargo xtask corpus-check` reads it.\n",
+        "# The dump corpus (task DUMP-CORPUS), written by `cargo xtask dump-corpus` beside the dumps it lists: each one's hash and how it was taken. `cargo xtask corpus-check` reads it.\n",
     );
     s.push_str(&COLUMNS.join("\t"));
     s.push('\n');
@@ -141,18 +139,52 @@ pub(crate) fn cell_of(row: &Row) -> Cell {
     )
 }
 
-pub(crate) fn parse_spec(_text: &str) -> Result<Vec<Cell>, String> {
-    Err("not yet".into())
+pub(crate) fn parse_spec(text: &str) -> Result<Vec<Cell>, String> {
+    let mut lines = text.lines().filter(|l| !l.starts_with('#'));
+    let header = lines.next().ok_or("matrix spec: empty")?;
+    if header.split('\t').collect::<Vec<_>>() != SPEC_COLUMNS {
+        return Err(format!(
+            "matrix spec: header {header:?}, expected {SPEC_COLUMNS:?}"
+        ));
+    }
+    lines
+        .enumerate()
+        .map(
+            |(i, line)| match line.split('\t').collect::<Vec<_>>().as_slice() {
+                [p, w, f, m, a] if MOMENTS.contains(m) => Ok((
+                    (*p).into(),
+                    (*w).into(),
+                    (*f).into(),
+                    (*m).into(),
+                    (*a).into(),
+                )),
+                _ => Err(format!("matrix spec row {}: {line:?}", i + 1)),
+            },
+        )
+        .collect()
 }
 
-pub(crate) fn render_spec(_cells: &[Cell]) -> String {
-    String::new()
+pub(crate) fn render_spec(cells: &[Cell]) -> String {
+    let mut s = String::from(
+        "# The dump matrix (task DUMP-CORPUS): every cell `cargo xtask dump-corpus` takes, witness and real, and nothing a run changes. The manifest with each dump's hash lives only in the corpus; `cargo xtask corpus-check` names the cells it lacks. Regenerate with `cargo xtask dump-corpus --write-spec`.\n",
+    );
+    s.push_str(&SPEC_COLUMNS.join("\t"));
+    s.push('\n');
+    for (p, w, f, m, a) in cells {
+        s.push_str(&format!("{p}\t{w}\t{f}\t{m}\t{a}\n"));
+    }
+    s
 }
 
 /// The spec's cells the manifest's rows do not take.
-pub(crate) fn missing_cells(_spec: &[Cell], _rows: &[Row]) -> Vec<Cell> {
-    Vec::new()
+pub(crate) fn missing_cells(spec: &[Cell], rows: &[Row]) -> Vec<Cell> {
+    let have: std::collections::BTreeSet<Cell> = rows.iter().map(cell_of).collect();
+    spec.iter()
+        .filter(|c| !have.contains(*c))
+        .cloned()
+        .collect()
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;

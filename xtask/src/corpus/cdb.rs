@@ -727,8 +727,7 @@ mod tests {
             "5A9F4004DB806B50BCBD7B6C55417B041"
         );
         // Without symbols, or deferred, there is no loaded PDB.
-        let none =
-            "00007ffe`5a320000 00007ffe`5a587000   ntdll      (export symbols)       ntdll.dll\n";
+        let none = "00007ffe`5a320000 00007ffe`5a587000 ntdll (export symbols) ntdll.dll\n";
         assert_eq!(loaded_ntdll_pdb(none), None);
         assert_eq!(parse_heap_list(LMVM).len(), 8);
     }

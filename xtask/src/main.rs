@@ -125,6 +125,7 @@ fn usage() {
          \x20           and 64-bit; cdb .dump /ma and /mf), run cdb !heap on each\n\
          \x20           dump, and write D:/rdex-corpus/manifest.tsv:\n\
          \x20             cargo xtask dump-corpus [--only x86] [--manual-slot]\n\
+         \x20             cargo xtask dump-corpus --write-spec\n\
          \x20             cargo xtask dump-corpus --real <pid> --label np\n\
          \x20             cargo xtask dump-corpus --real-start <exe> [--image n]\n\
          \x20           Deliberately NOT part of `gate`: it needs MSVC, cdb and\n\
@@ -206,7 +207,7 @@ fn main() -> ExitCode {
         Some("bench") => run_bench(&args[1..]),
         // `<target> --time <seconds>`, and `--jobs` and `--corpus`; task FUZZ.
         Some("fuzz") => run_fuzz(&args[1..]),
-        // `--out`, `--only`, `--manual-slot`, `--no-cdb`, `--real <pid>`,
+        // `--out`, `--only`, `--manual-slot`, `--no-cdb`, `--real <pid>`, `--write-spec`,
         // `--real-start <exe> [--arg a]... [--image <name>] [--label <l>]`; task DUMP-CORPUS.
         Some("dump-corpus") => crate::corpus::run::run_dump_corpus(&args[1..]),
         // `--corpus`, `--inject <kind|all>`, `--refresh-cdb`; task DUMP-CORPUS.

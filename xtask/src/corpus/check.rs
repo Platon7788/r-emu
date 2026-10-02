@@ -225,6 +225,7 @@ const C_STREAMS: &str = "writer streams";
 const C_MODULES: &str = "writer module identity";
 const C_STABILITY: &str = "stability pair";
 const C_STACK: &str = "stack words";
+const C_SPEC: &str = "matrix spec";
 
 /// The most zero pages, per writer of a parked witness, the full-memory
 /// writers may disagree on before the run is flagged. The witness parks
@@ -404,6 +405,7 @@ fn cached_cdb(
 fn check(o: &Options) -> Result<(String, Totals), String> {
     let rows = manifest::read(&o.corpus.join("manifest.tsv"))?;
     let mut by_process: BTreeMap<String, Vec<Row>> = BTreeMap::new();
+    let all_rows = rows.clone();
     for r in rows {
         by_process.entry(r.process.clone()).or_default().push(r);
     }
@@ -481,7 +483,54 @@ fn check(o: &Options) -> Result<(String, Totals), String> {
             injection_report(&mut out, &mut totals, process, &dumps, truth.as_ref(), what);
         }
     }
+    spec_report(&mut out, &mut totals, &all_rows, !o.inject.is_empty())?;
     Ok((out, totals))
+}
+
+/// The committed matrix spec against the local manifest: the cells it
+/// lacks, by process. Under `--inject`, one present cell is dropped and
+/// must be named.
+fn spec_report(
+    out: &mut String,
+    totals: &mut Totals,
+    rows: &[Row],
+    injecting: bool,
+) -> Result<(), String> {
+    let path = crate::util::workspace_root().join(manifest::SPEC);
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let spec = manifest::parse_spec(&text)?;
+    let missing = manifest::missing_cells(&spec, rows);
+    totals.compared(C_SPEC, spec.len() - missing.len());
+    let mut by_process: BTreeMap<&str, usize> = BTreeMap::new();
+    for c in &missing {
+        *by_process.entry(c.0.as_str()).or_default() += 1;
+    }
+    let _ = writeln!(
+        out,
+        "\n== matrix spec: {} cells, {} taken, {} lacking {by_process:?}",
+        spec.len(),
+        spec.len() - missing.len(),
+        missing.len()
+    );
+    if injecting {
+        let present = rows.iter().find(|r| spec.contains(&manifest::cell_of(r)));
+        let outcome = match present {
+            None => InjectOutcome::Skipped("no row of the manifest is a spec cell".into()),
+            Some(dropped) => {
+                let fewer: Vec<Row> = rows.iter().filter(|r| *r != dropped).cloned().collect();
+                if manifest::missing_cells(&spec, &fewer).len() > missing.len() {
+                    InjectOutcome::Reported
+                } else {
+                    InjectOutcome::NotReported
+                }
+            }
+        };
+        let _ = writeln!(out, "  inject drop-row: {C_SPEC}: {outcome:?}");
+        totals
+            .injections
+            .push(("corpus".into(), C_SPEC, "drop-row", outcome));
+    }
+    Ok(())
 }
 
 fn process_report(
