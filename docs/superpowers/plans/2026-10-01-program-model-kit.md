@@ -20,6 +20,30 @@ Status: **proposed 2026-10-01** (owner asked for "the full combat kit": objects,
 
 **Quality infrastructure, for every piece:** the class-eval harness grows one truth per fact kind: a dumped run of the class witness with a known object set for K1–K2, the witness's PDB for K3 and K6, two builds of the witness for K7. rdex's own facts (the dump census, the heap walk) get a content-keyed cache, because the AdenLand dump is 1.33 GB and is reopened often. **The cache stays internal and is invisible in the facade** (agreed with VectRE): VectRE caches its own analysis, so the two caches never have to agree on invalidation. **Facade shapes go to VectRE for sign-off before implementation**, as with P4: K3's data map (VectRE's listing batch LST shows typed globals instead of `dword_X`) and K8's no-module functions (a pseudo-module in VectRE's Functions view and in discovery). Each piece also meets the class-recovery engineering bar.
 
+**DUMP-CORPUS (owner, 2026-10-02): a dump matrix with known truth, after K1, before K2.**
+
+**Axes.**
+- **Process:**
+  - our witnesses, x64 and WOW64 x86, with full PDBs;
+  - real installs on this host, counts only:
+    - Notepad++ x64;
+    - 7-Zip x64;
+    - Windows 11 Notepad and Calculator (the segment heap);
+    - UT2004 at `E:\UnrealTournament2004`. Its `System` is the OldUnreal 64-bit build: Core, Engine, UT2004 and 23 more modules are x64, plus 10 legacy x86 modules. That gives the same UE2.5 generation as L2 at the other width. Its 35 `.u` packages state the engine's classes, which is the truth for the UE2 pack (P1b).
+- **Writer:**
+  - `MiniDumpWriteDump` with the flag variants Normal, WithFullMemory, PrivateReadWrite and FilterMemory;
+  - cdb `.dump /ma` and `/mf`, installed at `C:\Program Files (x86)\Windows Kits\10\Debuggers\{x64,x86}`;
+  - the owner's Vex0r, if it can be driven;
+  - 32-bit and 64-bit writers for WOW64.
+- **Moment:** two dumps a second apart, as a stability check.
+
+**Truth, three tiers.**
+1. The witness's own `HeapWalk` and object list, taken at the dump point. This is exact.
+2. cdb `!heap` with Microsoft symbols, run on **any** dump, including the real installs and the owner's L2 dumps. This is an independent implementation, used as a differential.
+3. Writer-against-writer diffs of the same process at the same moment. They show what each writer drops, which is the dumper oracle for Vex0r.
+
+**Storage.** The dumps live outside the repository. Only a manifest is committed: each dump's hash, writer, flags and process, and a sidecar truth file.
+
 **Order (provisional):** finish P2 and P4 and merge them, then K1 → K2 (with K3's global objects), then K3's data map, then K5, then K4 (as samples arrive), then K6, then K7. K8 goes up the list if the AdenLand census shows significant executable private memory, and K9 goes up if its check finds the feature already fetches. P3, P5 and P6 from the class plan interleave as their inputs land: K2 feeds P5, and K6 feeds P6.
 
 ## Reference fixed before ranking
