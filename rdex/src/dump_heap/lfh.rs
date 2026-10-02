@@ -261,6 +261,7 @@ pub(crate) fn walk_front_ends(
                 continue;
             }
             let layout = sub.layout;
+            // Below `end`: `first` is at least the header and its bitmap.
             let Some(bitmap) = r.slice(sub.user_blocks + layout.ud_bitmap_data, count.div_ceil(8))
             else {
                 heap.refusals.push(HeapRefusal {
@@ -298,7 +299,7 @@ pub(crate) fn walk_front_ends(
                         // count is the last pointer-sized word of what the block
                         // can use (its stride, plus on x64 the next header's
                         // first eight bytes). Measured, task K1.
-                        match r.u16(address + stride + layout.entry_code - layout.ptr) {
+                        match r.u16_at(address + stride - layout.ptr, layout.entry_code) {
                             Some(extended) => u64::from(extended),
                             None => {
                                 failed = Some(HeapRefusalReason::NotCaptured);

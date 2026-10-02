@@ -70,10 +70,18 @@ pub(crate) fn refine(r: &Reader<'_>, heap: &mut Heap) {
                 field(header.data_size, 4).try_into().unwrap_or([0; 4]),
             ))
         };
-        if header.size + data_size + GAP != block.user_size {
+        // `_data_size` is the dump's word: one near `u64::MAX` must not wrap
+        // into a match (fuzz finding `heap-crt-data-size-overflows`).
+        if header.size.checked_add(data_size).and_then(|n| n.checked_add(GAP))
+            != Some(block.user_size)
+        {
             continue;
         }
-        let Some(trailer) = r.read::<4>(at + header.size + data_size) else {
+        // In range now: `header.size + data_size` is below the block's size.
+        let Some(trailer) = at
+            .checked_add(header.size + data_size)
+            .and_then(|end| r.read::<4>(end))
+        else {
             continue;
         };
         if trailer != GAP_FILL {
