@@ -463,10 +463,15 @@ pub const STREAMS_WORK: super::work::Linear = super::work::Linear {
 /// the replay's debug build over the 3 committed heap inputs and the 480
 /// heap inputs of the 617-input corpus of K1's 900-second run, 2026-10-02:
 /// at most 5 ns per region byte (inputs of 4 KiB or more) and 15.6 us for
-/// any smaller input, the least of three runs; about ten times each.
+/// any smaller input, the least of three runs. The per-byte bound is about
+/// ten times that; the base is the other secondary targets' 1 ms, not ten
+/// times the 15.6 us: a 200 us base was exceeded by six inputs of 143 to 724
+/// bytes in a 660-second run with four workers, each a timing outlier (all
+/// six pass the debug replay, and the first ran 20,000 times in the fuzz
+/// build alone without failing).
 pub const HEAP_WORK: super::work::Linear = super::work::Linear {
     per_unit: std::time::Duration::from_nanos(50),
-    base: std::time::Duration::from_micros(200),
+    base: std::time::Duration::from_millis(1),
 };
 pub const DEMANGLE_WORK: super::work::Linear = super::work::Linear {
     per_unit: std::time::Duration::from_micros(700),
