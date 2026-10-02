@@ -25,6 +25,8 @@ struct Options {
     corpus: PathBuf,
     inject: Vec<Injection>,
     refresh_cdb: bool,
+    /// Re-read every dump with rdex's extractor first (`--refresh-facts`).
+    refresh_facts: bool,
 }
 
 fn parse_args(args: &[String]) -> Result<Options, String> {
@@ -32,12 +34,14 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         corpus: PathBuf::from(DEFAULT_CORPUS),
         inject: Vec::new(),
         refresh_cdb: false,
+        refresh_facts: false,
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--corpus" => o.corpus = PathBuf::from(it.next().ok_or("--corpus needs a value")?),
             "--refresh-cdb" => o.refresh_cdb = true,
+            "--refresh-facts" => o.refresh_facts = true,
             "--inject" => {
                 let v = it.next().ok_or("--inject needs a kind")?;
                 if v == "all" {
@@ -220,6 +224,57 @@ const C_ZERO: &str = "fabricated zeros";
 const C_STREAMS: &str = "writer streams";
 const C_MODULES: &str = "writer module identity";
 const C_STABILITY: &str = "stability pair";
+const C_STACK: &str = "stack words";
+
+/// The most zero pages, per writer of a parked witness, the full-memory
+/// writers may disagree on before the run is flagged. The witness parks
+/// with every heap locked; what still moves is a page or a stack word of
+/// its own (a thread-pool stack): measured 2026-10-02, with every
+/// full-memory writer judging, 0 zero pages and 0 to 11 stack words per
+/// writer.
+const ZERO_UNSTABLE_BOUND: usize = 16;
+/// The same bound for 32-bit stack words.
+const STACK_UNSTABLE_BOUND: usize = 256;
+
+/// Whether a row's writer captured all the process's memory.
+fn is_full(row: &Row) -> bool {
+    row.flags.starts_with("full=") || row.flags == "/ma" || row.flags == "/mf"
+}
+
+/// A parked witness does not move: more pages or stack words the
+/// full-memory writers disagree on than the bound is a run whose judges
+/// disagree, and it fails. A real process is not parked, so its counts are
+/// reported and not bounded.
+fn unstable_flags(process: &str, r: &compare::WriterReport) -> Vec<String> {
+    let mut flags = Vec::new();
+    if !process.starts_with("witness:") {
+        return flags;
+    }
+    if r.zero_unstable > ZERO_UNSTABLE_BOUND {
+        flags.push(format!(
+            "{process}: {}: {} zero pages unstable among the full-memory writers, over the bound {ZERO_UNSTABLE_BOUND}",
+            r.label, r.zero_unstable
+        ));
+    }
+    if r.stack_unstable > STACK_UNSTABLE_BOUND {
+        flags.push(format!(
+            "{process}: {}: {} stack words unstable among the full-memory writers, over the bound {STACK_UNSTABLE_BOUND}",
+            r.label, r.stack_unstable
+        ));
+    }
+    flags
+}
+
+fn writer_inputs(dumps: &[Dump]) -> Vec<compare::WriterInput<'_>> {
+    dumps
+        .iter()
+        .map(|d| compare::WriterInput {
+            label: d.label.clone(),
+            facts: &d.facts,
+            full: is_full(&d.row),
+        })
+        .collect()
+}
 
 /// One dump with everything read for it.
 struct Dump {
@@ -362,10 +417,38 @@ fn check(o: &Options) -> Result<(String, Totals), String> {
         by_process.len(),
         by_process.values().map(Vec::len).sum::<usize>()
     );
+    let extractor = if o.refresh_facts && !by_process.is_empty() {
+        Some(super::run::build_facts_extractor()?)
+    } else {
+        None
+    };
     for (process, rows) in &by_process {
         let mut dumps = Vec::new();
         for row in rows {
             let path = o.corpus.join(&row.path);
+            if let Some(exe) = &extractor {
+                // The witness's probe (its objects' addresses) and word
+                // size come from its truth; a real process has neither.
+                let (probe, word_bytes) = match row.truth.as_str() {
+                    "-" => (None, 8),
+                    t => {
+                        let truth_path = o.corpus.join(t);
+                        let text = read_bounded(&truth_path, truth::MAX_TRUTH_BYTES)?;
+                        let parsed = truth::read(&text).map_err(|e| format!("{t}: {e}"))?;
+                        let probe = truth_path.with_file_name("probe.txt");
+                        std::fs::write(&probe, super::run::probe_addresses(&parsed))
+                            .map_err(|e| format!("{}: {e}", probe.display()))?;
+                        (Some(probe), parsed.pointer_bytes)
+                    }
+                };
+                super::run::extract_facts(
+                    exe,
+                    &path,
+                    &facts_path(&path),
+                    probe.as_deref(),
+                    word_bytes,
+                )?;
+            }
             let text = read_bounded(&facts_path(&path), dumpfacts::MAX_FACTS_BYTES)?;
             let facts = dumpfacts::parse(&text).map_err(|e| format!("{}: {e}", row.path))?;
             if facts.sha256 != row.sha256 {
@@ -476,12 +559,12 @@ fn process_report(
                 r.unstable,
                 r.differences()
             );
-            let (line, units) = objects_line(f, t);
-            totals.compared(C_OBJECTS, units);
-            let _ = writeln!(out, "     objects: {line}");
-            let (line, units) = process_line(f, t);
-            totals.compared(C_PROCESS, units);
-            let _ = writeln!(out, "     modules and threads: {line}");
+            let objects = compare::objects(f, t);
+            totals.compared(C_OBJECTS, objects.units());
+            let _ = writeln!(out, "     objects: {}", objects_line(&objects));
+            let p = compare::process(f, t);
+            totals.compared(C_PROCESS, p.units());
+            let _ = writeln!(out, "     modules and threads: {}", process_line(&p));
         }
         match &d.cdb {
             Err(reason) => {
@@ -552,41 +635,67 @@ fn process_report(
         }
     }
     let at = |m: &str| dumps.iter().find(|d| d.row.moment == m);
-    match (at("t0"), at("t2")) {
-        (Some(t0), Some(t2)) => {
-            let all: Vec<(String, &Facts)> =
-                dumps.iter().map(|d| (d.label.clone(), &d.facts)).collect();
+    let full_writers = dumps.iter().filter(|d| is_full(&d.row)).count();
+    match at("t0") {
+        Some(t0) if dumps.len() > 1 && full_writers > 0 => {
+            let all = writer_inputs(dumps);
             let _ = writeln!(
                 out,
-                "  writers against each other (brackets {} .. {}, reference {}):",
-                t0.label, t2.label, t0.label
+                "  writers against each other ({full_writers} full-memory writers judge zero pages and stack words; module identities against {}):",
+                t0.label
             );
-            for r in compare::writers(&all, (&t0.facts, &t2.facts), &t0.facts) {
+            for r in compare::writers(&all, &t0.facts) {
                 totals.compared(C_PAGES, r.pages);
-                totals.compared(C_ZERO, r.suspected_fabricated_zero + r.zero_unstable);
+                totals.compared(C_ZERO, r.zero_judged);
+                totals.compared(C_STACK, r.stack_words);
                 totals.compared(C_STREAMS, all.len());
                 totals.compared(C_MODULES, t0.facts.modules.len());
+                for (reason, n) in &r.zero_not_judged {
+                    for _ in 0..*n {
+                        totals.skip(C_ZERO, *reason);
+                    }
+                }
+                if r.stack_not_judged > 0 {
+                    *totals
+                        .skipped
+                        .entry(C_STACK)
+                        .or_default()
+                        .entry("words no other full-memory writer holds".into())
+                        .or_default() += r.stack_not_judged;
+                }
+                totals.flags.extend(unstable_flags(process, &r));
                 let _ = writeln!(
                     out,
-                    "     {}: {} pages, {} only here, {} lacking of the union; streams lacking {:?}, only here {:?}; suspected fabricated zero pages {} ({} unstable left out); modules lacking {}, identity fields differing {:?}",
+                    "     {}: {} pages, {} only here, {} lacking of the union; streams lacking {:?}, only here {:?}; zero pages {}: {} judged ({} suspected fabricated, {} unstable), not judged {:?}; stack words {} compared: {} scrubbed to zero, {} changed, {} unstable, {} not judged; modules lacking {}, identity fields differing {:?}",
                     r.label,
                     r.pages,
                     r.pages_only_here,
                     r.pages_lacking,
                     r.streams_lacking,
                     r.streams_only_here,
+                    r.zero_pages,
+                    r.zero_judged,
                     r.suspected_fabricated_zero,
                     r.zero_unstable,
+                    r.zero_not_judged,
+                    r.stack_words,
+                    r.stack_scrubbed,
+                    r.stack_changed,
+                    r.stack_unstable,
+                    r.stack_not_judged,
                     r.modules_lacking,
                     r.module_fields_differ
                 );
             }
         }
         _ => {
-            for c in [C_PAGES, C_ZERO, C_STREAMS, C_MODULES] {
-                totals.skip(c, "no t0 and t2 brackets");
+            for c in [C_PAGES, C_ZERO, C_STACK, C_STREAMS, C_MODULES] {
+                totals.skip(c, "no t0 dump, a single dump, or no full-memory writer");
             }
-            let _ = writeln!(out, "  writers: SKIPPED: no t0 and t2 brackets");
+            let _ = writeln!(
+                out,
+                "  writers: SKIPPED: no t0 dump, a single dump, or no full-memory writer"
+            );
         }
     }
     match (at("t0"), at("t1")) {
@@ -618,151 +727,38 @@ fn one_side(m: &BTreeMap<(String, &'static str), usize>, side: &str) -> BTreeMap
         .collect()
 }
 
-/// The truth's modules (by base and size) and threads against one dump's,
-/// and the heaps rdex found beyond `GetProcessHeaps`'s list.
-fn process_line(f: &Facts, t: &Truth) -> (String, usize) {
-    let modules = t
-        .modules
-        .iter()
-        .filter(|m| {
-            f.modules
-                .iter()
-                .any(|x| x.base == m.base && x.size == m.size)
-        })
-        .count();
-    let extra_modules = f
-        .modules
-        .iter()
-        .filter(|x| !t.modules.iter().any(|m| m.base == x.base))
-        .count();
-    let threads = t.threads.iter().filter(|id| f.threads.contains(id)).count();
-    let extra_threads = f
-        .threads
-        .iter()
-        .filter(|id| !t.threads.contains(id))
-        .count();
-    let width = compare::truth_width(t);
-    let mut beyond: BTreeMap<String, usize> = BTreeMap::new();
-    for h in &f.heaps {
-        if h.width == width && !t.heaps.contains(&h.base) {
-            *beyond.entry(h.discovery.clone()).or_default() += 1;
-        }
-    }
-    let other_world = f.heaps.iter().filter(|h| h.width != width).count();
-    let units = if f.modules.is_empty() {
-        0
-    } else {
-        t.modules.len()
-    } + if f.threads.is_empty() {
-        0
-    } else {
-        t.threads.len()
-    };
-    let line = format!(
-        "{modules}/{} of the truth's modules, {extra_modules} more in the dump; {threads}/{} of its threads, {extra_threads} more; heaps of its world beyond GetProcessHeaps {beyond:?}; {other_world} heaps of the other world",
-        t.modules.len(),
-        t.threads.len()
-    );
-    (line, units)
+fn process_line(r: &compare::ProcessReport) -> String {
+    format!(
+        "{}/{} of the truth's modules, {} more in the dump; {}/{} of its threads, {} more; heaps of its world beyond GetProcessHeaps {:?}; {} heaps of the other world",
+        r.modules_found,
+        r.modules,
+        r.extra_modules,
+        r.threads_found,
+        r.threads,
+        r.extra_threads,
+        r.beyond,
+        r.other_world
+    )
 }
 
-/// The object set against one dump, counts only: what K2 will start from.
-fn objects_line(f: &Facts, t: &Truth) -> (String, usize) {
-    let width = compare::truth_width(t);
-    let block_with = |address: u64, state: &str| {
-        f.blocks.iter().any(|b| {
-            b.width == width
-                && b.state == state
-                && b.user
-                    .zip(b.user_size)
-                    .is_some_and(|(u, s)| u <= address && address < u + s.max(1))
-        })
-    };
-    let (mut intact, mut absent, mut changed) = (0, 0, 0);
-    let (mut heap_objects, mut in_busy) = (0, 0);
-    let mut vf_of: BTreeMap<&str, Vec<(u64, u64)>> = BTreeMap::new();
-    for o in &t.objects {
-        let words: Vec<Option<Option<u64>>> = o
-            .vfptrs
-            .iter()
-            .map(|v| f.words.get(&(o.address + v.offset)).copied())
-            .collect();
-        if words.iter().any(|w| matches!(w, None | Some(None))) {
-            absent += 1;
-        } else if o
-            .vfptrs
-            .iter()
-            .zip(&words)
-            .all(|(v, w)| *w == Some(Some(v.value)))
-        {
-            intact += 1;
-        } else {
-            changed += 1;
-        }
-        if o.storage == "heap" || o.storage == "private_heap" {
-            heap_objects += 1;
-            if block_with(o.address, "busy") {
-                in_busy += 1;
-            }
-        }
-        vf_of
-            .entry(o.class.as_str())
-            .or_insert_with(|| o.vfptrs.iter().map(|v| (v.offset, v.value)).collect());
-    }
-    // A stale vptr is any class's vftable, its own or a base's: the
-    // destructors leave each base's in turn.
-    let any_vftable: std::collections::BTreeSet<u64> = t
-        .vftables
-        .iter()
-        .map(|v| v.value)
-        .chain(
-            t.objects
-                .iter()
-                .flat_map(|o| o.vfptrs.iter().map(|v| v.value)),
-        )
-        .collect();
-    let offsets = super::run::class_offsets(t);
-    let (mut stale, mut stale_own, mut freed_absent, mut in_free, mut reused) = (0, 0, 0, 0, 0);
-    for fr in &t.freed {
-        let own: Vec<(u64, u64)> = vf_of.get(fr.class.as_str()).cloned().unwrap_or_default();
-        let offs = offsets
-            .get(fr.class.as_str())
-            .cloned()
-            .unwrap_or_else(|| vec![0]);
-        let words: Vec<Option<u64>> = offs
-            .iter()
-            .map(|off| f.words.get(&(fr.address + off)).copied().flatten())
-            .collect();
-        if words.iter().all(Option::is_none) {
-            freed_absent += 1;
-        } else if words.iter().flatten().any(|w| any_vftable.contains(w)) {
-            stale += 1;
-            if own
-                .iter()
-                .any(|(off, value)| f.words.get(&(fr.address + off)) == Some(&Some(*value)))
-            {
-                stale_own += 1;
-            }
-        }
-        if block_with(fr.address, "free") {
-            in_free += 1;
-        } else if block_with(fr.address, "busy") {
-            reused += 1;
-        }
-    }
-    let decoys = t
-        .decoys
-        .iter()
-        .filter(|d| f.words.get(&d.address) == Some(&Some(d.value)))
-        .count();
-    let units = intact + changed + (t.freed.len() - freed_absent);
-    let line = format!(
-        "{} live ({intact} with every vptr as recorded, {changed} changed, {absent} not captured; {in_busy}/{heap_objects} heap objects inside a busy rdex block), {} freed ({stale} with a stale vptr surviving, {stale_own} of them the class's own; {freed_absent} not captured; {in_free} inside a free rdex block, {reused} inside a busy one), {decoys}/{} decoys captured as written",
-        t.objects.len(),
-        t.freed.len(),
-        t.decoys.len()
-    );
-    (line, units)
+fn objects_line(r: &compare::ObjectsReport) -> String {
+    format!(
+        "{} live ({} with every vptr as recorded, {} changed, {} not captured; {}/{} heap objects inside a busy rdex block), {} freed ({} with a stale vptr surviving, {} of them the class's own; {} not captured; {} inside a free rdex block, {} inside a busy one), {}/{} decoys captured as written",
+        r.live,
+        r.intact,
+        r.changed,
+        r.absent,
+        r.in_busy,
+        r.heap_objects,
+        r.freed,
+        r.stale,
+        r.stale_own,
+        r.freed_absent,
+        r.in_free,
+        r.reused,
+        r.decoys_captured,
+        r.decoys
+    )
 }
 
 /// One injection against the live facts of one process, every comparator
@@ -892,11 +888,11 @@ fn injection_report(
                 Injection::DropStream => C_STREAMS,
                 _ => C_MODULES,
             };
-            let (Some(t0), Some(t2)) = (at("t0"), at("t2")) else {
+            let Some(t0) = at("t0") else {
                 record(
                     out,
                     comparator,
-                    InjectOutcome::Skipped("no t0 and t2 brackets".into()),
+                    InjectOutcome::Skipped("no t0 dump".into()),
                     String::new(),
                 );
                 return;
@@ -933,13 +929,9 @@ fn injection_report(
             );
             let label = dumps[i].label.clone();
             let score = |facts: &Facts| {
-                let all: Vec<(String, &Facts)> = dumps
-                    .iter()
-                    .enumerate()
-                    .map(|(j, d)| (d.label.clone(), if j == i { facts } else { &d.facts }))
-                    .collect();
-                let r =
-                    compare::writers(&all, (&dumps[t0].facts, &dumps[t2].facts), &dumps[t0].facts);
+                let mut all = writer_inputs(dumps);
+                all[i].facts = facts;
+                let r = compare::writers(&all, &dumps[t0].facts);
                 let mine = r
                     .iter()
                     .find(|x| x.label == label)
@@ -980,6 +972,7 @@ mod tests {
                 corpus: dir.clone(),
                 inject,
                 refresh_cdb: false,
+                refresh_facts: false,
             };
             let (_, failures) = run_check(&o).expect("an empty manifest reads");
             assert!(
@@ -1030,6 +1023,25 @@ mod tests {
             InjectOutcome::NotReported,
         ));
         assert!(!t.verdict(true).is_empty());
+    }
+
+    /// A witness whose full-memory writers disagree on more pages or stack
+    /// words than the bound is flagged; a real process is not bounded.
+    #[test]
+    fn unstable_counts_over_the_bound_flag_a_witness_only() {
+        let r = compare::WriterReport {
+            label: "w".into(),
+            zero_unstable: ZERO_UNSTABLE_BOUND + 1,
+            stack_unstable: STACK_UNSTABLE_BOUND,
+            ..Default::default()
+        };
+        assert_eq!(unstable_flags("witness:x64", &r).len(), 1);
+        assert!(unstable_flags("real:notepad", &r).is_empty());
+        let words = compare::WriterReport {
+            stack_unstable: STACK_UNSTABLE_BOUND + 1,
+            ..Default::default()
+        };
+        assert_eq!(unstable_flags("witness:x86", &words).len(), 1);
     }
 
     /// Without `--inject`, compared units pass, nothing compared fails, and

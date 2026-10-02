@@ -433,6 +433,18 @@ pub(crate) struct WriterReport {
     pub stack_not_judged: usize,
 }
 
+impl WriterReport {
+    /// Suspected fabrications and identity differences: what injecting a
+    /// zero, a scrub or a changed CV record must move.
+    #[cfg(test)]
+    pub(crate) fn differences(&self) -> usize {
+        self.suspected_fabricated_zero
+            + self.stack_scrubbed
+            + self.module_fields_differ.values().sum::<usize>()
+            + self.modules_lacking
+    }
+}
+
 /// One writer of a park, as the writer comparison sees it.
 pub(crate) struct WriterInput<'a> {
     pub label: String,
@@ -442,54 +454,65 @@ pub(crate) struct WriterInput<'a> {
     pub full: bool,
 }
 
-/// Every writer against every other: see [`writers`]; fabricated zeros and
-/// stack words are judged against **every other full-memory writer**.
-pub(crate) fn writers_full(all: &[WriterInput<'_>], reference: &Facts) -> Vec<WriterReport> {
-    let fulls: Vec<&Facts> = all.iter().filter(|w| w.full).map(|w| w.facts).collect();
-    let pairs: Vec<(String, &Facts)> = all.iter().map(|w| (w.label.clone(), w.facts)).collect();
-    let (a, b) = (
-        fulls.first().copied().unwrap_or(reference),
-        fulls.last().copied().unwrap_or(reference),
-    );
-    writers(&pairs, (a, b), reference)
+/// What every full-memory writer other than the one judged says of one
+/// unit (a page's hash, a stack word).
+enum Judges<T> {
+    /// No other full-memory writer holds it (whole).
+    None,
+    /// They all hold the same value.
+    Agree(T),
+    /// They hold different values.
+    Disagree,
 }
 
-impl WriterReport {
-    #[cfg(test)]
-    pub(crate) fn differences(&self) -> usize {
-        self.suspected_fabricated_zero
-            + self.module_fields_differ.values().sum::<usize>()
-            + self.modules_lacking
+fn judge<T: PartialEq + Copy>(values: impl Iterator<Item = T>) -> Judges<T> {
+    let mut seen: Option<T> = None;
+    for v in values {
+        match seen {
+            None => seen = Some(v),
+            Some(s) if s != v => return Judges::Disagree,
+            Some(_) => {}
+        }
     }
+    seen.map_or(Judges::None, Judges::Agree)
 }
 
-/// Each writer of one park against the others: the pages and streams it
-/// alone has and the ones it lacks; its zero pages that both brackets
-/// (full-memory dumps before and after it) captured whole, equal and
-/// non-zero (a page that moved between the brackets is counted apart, never
-/// as fabricated); and its module identities against `reference`'s.
-pub(crate) fn writers(
-    all: &[(String, &Facts)],
-    bracket: (&Facts, &Facts),
-    reference: &Facts,
-) -> Vec<WriterReport> {
+/// Each writer of one park against the others:
+/// - the pages and streams it alone has and the ones it lacks;
+/// - each zero page it holds, judged by **every other full-memory writer**
+///   that holds the page whole: all of them non-zero and equal is a
+///   suspected fabricated zero, all zero is agreement, any disagreement is
+///   unstable (the page moved: counted, never as fabricated); a page held
+///   here in part, or by no full writer whole, is not judged, by reason;
+/// - each 32-bit stack word it holds, judged the same way: zero where the
+///   full writers agree on a non-zero value is scrubbed, another non-zero
+///   value is changed;
+/// - its module identities against `reference`'s.
+pub(crate) fn writers(all: &[WriterInput<'_>], reference: &Facts) -> Vec<WriterReport> {
     let mut page_holders: BTreeMap<u64, usize> = BTreeMap::new();
     let mut stream_holders: BTreeMap<u32, usize> = BTreeMap::new();
-    for (_, f) in all {
-        for (&page, p) in &f.pages {
+    for w in all {
+        for (&page, p) in &w.facts.pages {
             if p.captured > 0 {
                 *page_holders.entry(page).or_default() += 1;
             }
         }
-        for &t in f.streams.keys() {
+        for &t in w.facts.streams.keys() {
             *stream_holders.entry(t).or_default() += 1;
         }
     }
-    let (before, after) = bracket;
     all.iter()
-        .map(|(label, f)| {
+        .enumerate()
+        .map(|(me, w)| {
+            let f = w.facts;
+            let judges: Vec<&Facts> = all
+                .iter()
+                .enumerate()
+                .filter(|&(i, x)| i != me && x.full)
+                .map(|(_, x)| x.facts)
+                .collect();
             let mut r = WriterReport {
-                label: label.clone(),
+                label: w.label.clone(),
                 pages: f.pages.values().filter(|p| p.captured > 0).count(),
                 ..WriterReport::default()
             };
@@ -508,19 +531,52 @@ pub(crate) fn writers(
                 }
             }
             for (page, p) in &f.pages {
-                if p.captured != PAGE || !p.zero {
+                if !p.zero || p.captured == 0 {
                     continue;
                 }
-                let (Some(a), Some(b)) = (before.pages.get(page), after.pages.get(page)) else {
-                    continue;
-                };
-                if a.captured != PAGE || b.captured != PAGE {
+                r.zero_pages += 1;
+                if p.captured != PAGE {
+                    *r.zero_not_judged.entry("partial page").or_default() += 1;
                     continue;
                 }
-                if a.hash != b.hash || a.zero != b.zero {
-                    r.zero_unstable += 1;
-                } else if !a.zero {
-                    r.suspected_fabricated_zero += 1;
+                let held = judges
+                    .iter()
+                    .filter_map(|j| j.pages.get(page))
+                    .filter(|q| q.captured == PAGE)
+                    .map(|q| (q.hash, q.zero));
+                match judge(held) {
+                    Judges::None => {
+                        *r.zero_not_judged
+                            .entry("no full-memory writer has it whole")
+                            .or_default() += 1;
+                    }
+                    Judges::Disagree => {
+                        r.zero_judged += 1;
+                        r.zero_unstable += 1;
+                    }
+                    Judges::Agree((_, zero)) => {
+                        r.zero_judged += 1;
+                        if !zero {
+                            r.suspected_fabricated_zero += 1;
+                        }
+                    }
+                }
+            }
+            for (address, &v) in &f.swords {
+                match judge(judges.iter().filter_map(|j| j.swords.get(address).copied())) {
+                    Judges::None => r.stack_not_judged += 1,
+                    Judges::Disagree => {
+                        r.stack_words += 1;
+                        r.stack_unstable += 1;
+                    }
+                    Judges::Agree(agreed) => {
+                        r.stack_words += 1;
+                        if v != agreed && v == 0 {
+                            r.stack_scrubbed += 1;
+                        } else if v != agreed {
+                            r.stack_changed += 1;
+                        }
+                    }
                 }
             }
             for m in &reference.modules {
@@ -613,6 +669,191 @@ pub(crate) fn zero_page_hash() -> u64 {
         h = h.wrapping_mul(0x0100_0000_01b3);
     }
     h
+}
+
+/// The witness's object set against one dump: counts only, what K2 will
+/// start from.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ObjectsReport {
+    pub live: usize,
+    /// Every vptr word the dump holds equals the one the witness recorded.
+    pub intact: usize,
+    /// Some vptr word the dump holds differs from the recorded one.
+    pub changed: usize,
+    /// Some vptr word is not in the dump.
+    pub absent: usize,
+    pub heap_objects: usize,
+    /// Heap objects inside a busy rdex block.
+    pub in_busy: usize,
+    pub freed: usize,
+    /// Freed objects with a stale vptr surviving (see [`objects`]).
+    pub stale: usize,
+    /// Of those, the class's own vftable.
+    pub stale_own: usize,
+    pub freed_absent: usize,
+    pub in_free: usize,
+    pub reused: usize,
+    pub decoys: usize,
+    pub decoys_captured: usize,
+}
+
+impl ObjectsReport {
+    /// The objects whose words the dump held: what was compared.
+    pub(crate) fn units(&self) -> usize {
+        self.intact + self.changed + (self.freed - self.freed_absent)
+    }
+}
+
+/// The object set of `t` against the words and blocks of `f`.
+pub(crate) fn objects(f: &Facts, t: &Truth) -> ObjectsReport {
+    let width = truth_width(t);
+    let block_with = |address: u64, state: &str| {
+        f.blocks.iter().any(|b| {
+            b.width == width
+                && b.state == state
+                && b.user
+                    .zip(b.user_size)
+                    .is_some_and(|(u, s)| u <= address && address < u + s.max(1))
+        })
+    };
+    let mut r = ObjectsReport {
+        live: t.objects.len(),
+        freed: t.freed.len(),
+        decoys: t.decoys.len(),
+        ..ObjectsReport::default()
+    };
+    let mut vf_of: BTreeMap<&str, Vec<(u64, u64)>> = BTreeMap::new();
+    for o in &t.objects {
+        let words: Vec<Option<Option<u64>>> = o
+            .vfptrs
+            .iter()
+            .map(|v| f.words.get(&(o.address + v.offset)).copied())
+            .collect();
+        if words.iter().any(|w| matches!(w, None | Some(None))) {
+            r.absent += 1;
+        } else if o
+            .vfptrs
+            .iter()
+            .zip(&words)
+            .all(|(v, w)| *w == Some(Some(v.value)))
+        {
+            r.intact += 1;
+        } else {
+            r.changed += 1;
+        }
+        if o.storage == "heap" || o.storage == "private_heap" {
+            r.heap_objects += 1;
+            if block_with(o.address, "busy") {
+                r.in_busy += 1;
+            }
+        }
+        vf_of
+            .entry(o.class.as_str())
+            .or_insert_with(|| o.vfptrs.iter().map(|v| (v.offset, v.value)).collect());
+    }
+    // A stale vptr is any class's vftable, its own or a base's: the
+    // destructors leave each base's in turn.
+    let any_vftable: BTreeSet<u64> = t
+        .vftables
+        .iter()
+        .map(|v| v.value)
+        .chain(
+            t.objects
+                .iter()
+                .flat_map(|o| o.vfptrs.iter().map(|v| v.value)),
+        )
+        .collect();
+    let offsets = super::run::class_offsets(t);
+    for fr in &t.freed {
+        let own: Vec<(u64, u64)> = vf_of.get(fr.class.as_str()).cloned().unwrap_or_default();
+        let offs = offsets
+            .get(fr.class.as_str())
+            .cloned()
+            .unwrap_or_else(|| vec![0]);
+        let words: Vec<Option<u64>> = offs
+            .iter()
+            .map(|off| f.words.get(&(fr.address + off)).copied().flatten())
+            .collect();
+        if words.iter().all(Option::is_none) {
+            r.freed_absent += 1;
+        } else if words.iter().flatten().any(|w| any_vftable.contains(w)) {
+            r.stale += 1;
+            if own
+                .iter()
+                .any(|(off, value)| f.words.get(&(fr.address + off)) == Some(&Some(*value)))
+            {
+                r.stale_own += 1;
+            }
+        }
+        if block_with(fr.address, "free") {
+            r.in_free += 1;
+        } else if block_with(fr.address, "busy") {
+            r.reused += 1;
+        }
+    }
+    r.decoys_captured = t
+        .decoys
+        .iter()
+        .filter(|d| f.words.get(&d.address) == Some(&Some(d.value)))
+        .count();
+    r
+}
+
+/// The truth's modules (by base and size) and threads against one dump's,
+/// and the heaps rdex found beyond `GetProcessHeaps`'s list.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ProcessReport {
+    pub modules: usize,
+    pub modules_found: usize,
+    pub extra_modules: usize,
+    pub threads: usize,
+    pub threads_found: usize,
+    pub extra_threads: usize,
+    /// rdex's heaps of the truth's world beyond its list, by discovery.
+    pub beyond: BTreeMap<String, usize>,
+    pub other_world: usize,
+}
+
+impl ProcessReport {
+    pub(crate) fn units(&self) -> usize {
+        self.modules + self.threads
+    }
+}
+
+pub(crate) fn process(f: &Facts, t: &Truth) -> ProcessReport {
+    let width = truth_width(t);
+    let mut r = ProcessReport {
+        modules: t.modules.len(),
+        threads: t.threads.len(),
+        ..ProcessReport::default()
+    };
+    r.modules_found = t
+        .modules
+        .iter()
+        .filter(|m| {
+            f.modules
+                .iter()
+                .any(|x| x.base == m.base && x.size == m.size)
+        })
+        .count();
+    r.extra_modules = f
+        .modules
+        .iter()
+        .filter(|x| !t.modules.iter().any(|m| m.base == x.base))
+        .count();
+    r.threads_found = t.threads.iter().filter(|id| f.threads.contains(id)).count();
+    r.extra_threads = f
+        .threads
+        .iter()
+        .filter(|id| !t.threads.contains(id))
+        .count();
+    for h in &f.heaps {
+        if h.width == width && !t.heaps.contains(&h.base) {
+            *r.beyond.entry(h.discovery.clone()).or_default() += 1;
+        }
+    }
+    r.other_world = f.heaps.iter().filter(|h| h.width != width).count();
+    r
 }
 
 /// A known difference to inject into live facts, to show each comparator
@@ -855,7 +1096,7 @@ mod tests {
         let c = rdex_vs_cdb(&f, &listed, &walk);
         assert_eq!(c.differences(), 0, "{c:?}");
         assert_eq!(c.blocks_matched, 3, "{c:?}");
-        let w = writers(&[("a".into(), &f), ("b".into(), &f)], (&f, &f), &f);
+        let w = writers(&[input("a", &f, true), input("b", &f, true)], &f);
         assert_eq!(w.len(), 2);
         assert!(
             w.iter().all(|r| r.differences() == 0 && r.pages == 4),
@@ -917,7 +1158,7 @@ mod tests {
             input("cdb-ma", &f, true),
             input("w", &zeroed, false),
         ];
-        let r = writers_full(&all, &f);
+        let r = writers(&all, &f);
         let w = r.iter().find(|x| x.label == "w").unwrap();
         assert_eq!(
             (w.suspected_fabricated_zero, w.zero_judged),
@@ -933,7 +1174,7 @@ mod tests {
             input("cdb-ma", &moved, true),
             input("w", &zeroed, false),
         ];
-        let w = writers_full(&all, &f)
+        let w = writers(&all, &f)
             .into_iter()
             .find(|x| x.label == "w")
             .unwrap();
@@ -946,7 +1187,7 @@ mod tests {
         let mut partial = zeroed.clone();
         partial.pages.get_mut(&page).unwrap().captured = 0x800;
         let all = [input("a", &f, true), input("w", &partial, false)];
-        let w = writers_full(&all, &f)
+        let w = writers(&all, &f)
             .into_iter()
             .find(|x| x.label == "w")
             .unwrap();
@@ -954,7 +1195,7 @@ mod tests {
         let mut half = f.clone();
         half.pages.get_mut(&page).unwrap().captured = 0x800;
         let all = [input("a", &half, true), input("w", &zeroed, false)];
-        let w = writers_full(&all, &f)
+        let w = writers(&all, &f)
             .into_iter()
             .find(|x| x.label == "w")
             .unwrap();
@@ -984,7 +1225,7 @@ mod tests {
             input("b", &other, true),
             input("w", &w, false),
         ];
-        let r = writers_full(&all, &f)
+        let r = writers(&all, &f)
             .into_iter()
             .find(|x| x.label == "w")
             .unwrap();
@@ -1006,21 +1247,23 @@ mod tests {
         let mut zeroed = f.clone();
         assert!(inject(Injection::ZeroPage, &mut zeroed, Some(&f)).is_some());
         let w = writers(
-            &[("full".into(), &f), ("zeroed".into(), &zeroed)],
-            (&f, &f),
+            &[input("full", &f, true), input("zeroed", &zeroed, false)],
             &f,
         );
         let r = w.iter().find(|r| r.label == "zeroed").unwrap();
         assert_eq!(r.suspected_fabricated_zero, 1, "{r:?}");
         assert_eq!(r.zero_unstable, 0);
-        // The same zero page with brackets that disagree: unstable, not
-        // fabricated.
+        // The same zero page with full writers that disagree: unstable,
+        // not fabricated.
         let mut moved = f.clone();
         let page = *zeroed.pages.iter().find(|(_, p)| p.zero).unwrap().0;
         moved.pages.get_mut(&page).unwrap().hash ^= 1;
         let w = writers(
-            &[("full".into(), &f), ("zeroed".into(), &zeroed)],
-            (&f, &moved),
+            &[
+                input("full", &f, true),
+                input("moved", &moved, true),
+                input("zeroed", &zeroed, false),
+            ],
             &f,
         );
         let r = w.iter().find(|r| r.label == "zeroed").unwrap();
@@ -1037,7 +1280,7 @@ mod tests {
         let mut g = f.clone();
         assert!(inject(Injection::DropStream, &mut g, None).is_some());
         assert!(inject(Injection::ChangeCv, &mut g, None).is_some());
-        let w = writers(&[("a".into(), &f), ("b".into(), &g)], (&f, &f), &f);
+        let w = writers(&[input("a", &f, true), input("b", &g, false)], &f);
         let b = w.iter().find(|r| r.label == "b").unwrap();
         assert_eq!(b.streams_lacking.len(), 1, "{b:?}");
         assert_eq!(b.module_fields_differ.get("debug_id"), Some(&1), "{b:?}");
@@ -1051,7 +1294,7 @@ mod tests {
         let mut g = f.clone();
         let first = *g.pages.keys().next().unwrap();
         g.pages.remove(&first);
-        let w = writers(&[("a".into(), &f), ("b".into(), &g)], (&f, &f), &f);
+        let w = writers(&[input("a", &f, true), input("b", &g, false)], &f);
         assert_eq!(w.iter().find(|r| r.label == "b").unwrap().pages_lacking, 1);
         assert_eq!(
             w.iter().find(|r| r.label == "a").unwrap().pages_only_here,

@@ -187,7 +187,7 @@ fn dump_corpus(o: &Options) -> Result<String, String> {
 }
 
 /// `rdex`'s facts extractor, built once in release.
-fn build_facts_extractor() -> Result<PathBuf, String> {
+pub(crate) fn build_facts_extractor() -> Result<PathBuf, String> {
     let root = workspace_root();
     let status = Command::new(cargo_bin())
         .args([

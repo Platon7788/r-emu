@@ -22,6 +22,10 @@
 //!   two kept ranges both carry (read once);
 //! - `module\t<base>\t<size>\t<timestamp>\t<checksum>\t<debug id|->\t<debug file|->\t<file name>`;
 //! - `thread\t<id>`;
+//! - `stack\t<thread>\t<start>\t<end>\t<words read>` and
+//!   `sword\t<address>\t<32-bit word>`: each thread's stack as the thread
+//!   list records it, and those of its words the dump holds (at most
+//!   65 536 per thread);
 //! - `heap\t<32|64>\t<base>\t<kind>\t<front end>\t<discovery>`;
 //! - `segment\t<32|64>\t<heap>\t<base>\t<first block>\t<end>`: `[base, first
 //!   block)` is the segment's own header, which rdex reports as a gap and
@@ -48,6 +52,8 @@ use sha2::{Digest, Sha256};
 const PAGE: u64 = 0x1000;
 /// The most addresses a probe file may name.
 const MAX_PROBES: usize = 100_000;
+/// The most 32-bit words read from one thread's stack (256 KiB).
+const MAX_STACK_WORDS: usize = 65_536;
 
 fn usage() -> ! {
     eprintln!(
@@ -227,6 +233,42 @@ fn facts(path: &str, probe: Option<&str>, word_bytes: usize) -> Result<String, S
     }
     for tid in loader.thread_ids() {
         let _ = writeln!(t, "thread\t{tid:x}");
+    }
+    // Each thread's stack as the thread list records it, and its 32-bit
+    // words as the dump holds them (wherever in the dump they are: a full
+    // dump keeps them in its Memory64 list), at most MAX_STACK_WORDS each.
+    let mut sorted: Vec<&rdex::CapturedRegion<'_>> = regions.iter().collect();
+    sorted.sort_by_key(|r| r.start());
+    let word_at = |address: u64| -> Option<u32> {
+        let i = sorted.partition_point(|r| r.start() <= address);
+        let b = sorted[i.checked_sub(1)?].bytes_at(address, 4)?;
+        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    if let Ok(list) = loader
+        .get_dump()
+        .get_stream::<minidump::MinidumpThreadList>()
+    {
+        for th in &list.threads {
+            let start = th.raw.stack.start_of_memory_range;
+            let end = start.saturating_add(u64::from(th.raw.stack.memory.data_size));
+            let mut words = Vec::new();
+            let mut at = start.next_multiple_of(4);
+            while at + 4 <= end && words.len() < MAX_STACK_WORDS {
+                if let Some(v) = word_at(at) {
+                    words.push((at, v));
+                }
+                at += 4;
+            }
+            let _ = writeln!(
+                t,
+                "stack\t{:x}\t{start:x}\t{end:x}\t{:x}",
+                th.raw.thread_id,
+                words.len()
+            );
+            for (a, v) in words {
+                let _ = writeln!(t, "sword\t{a:x}\t{v:x}");
+            }
+        }
     }
     let heaps = walk_dump_heaps(&loader, &HeapWalkOptions::new()).map_err(|e| format!("{e:?}"))?;
     let mut blocks = 0usize;
