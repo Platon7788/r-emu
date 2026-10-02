@@ -690,6 +690,15 @@ pub(crate) struct ObjectsReport {
     pub stale: usize,
     /// Of those, the class's own vftable.
     pub stale_own: usize,
+    /// Of those, the root's vftable (the last destructor's).
+    pub stale_root: usize,
+    /// A vftable word at a freed object's vfptr offset that is on no class
+    /// of its destructor chain: not a stale vptr of this object.
+    pub foreign_vftable: usize,
+    /// Per freed object, `class@storage: offset=what` for each vfptr
+    /// offset: `own`, `base:<class>`, `root:<class>`, `foreign`, `data`, or
+    /// `absent` (the witness's own classes and storage only: no address).
+    pub freed_words: Vec<String>,
     pub freed_absent: usize,
     pub in_free: usize,
     pub reused: usize,
@@ -1161,6 +1170,7 @@ mod tests {
             globals: vec![],
             decoys: vec![],
             vftables: vec![],
+            chains: BTreeMap::new(),
             modules: vec![],
             threads: vec![1],
             threads_after: vec![1],
@@ -1482,6 +1492,45 @@ mod tests {
     }
 
     /// Every injection the comparators without one needed (DUMP-CORPUS fix
+    /// A freed object's stale vptr is a vftable of its own destructor chain,
+    /// the root included; another class's vftable there is not one
+    /// (DUMP-CORPUS fix round 1, I8).
+    #[test]
+    fn a_stale_vptr_is_on_the_freed_classs_destructor_chain() {
+        use crate::corpus::truth::{FreedObject, Vftable};
+        let (mut f, mut truth, ..) = world();
+        let vt = |class: &str, value: u64| Vftable {
+            class: class.into(),
+            offset: 0,
+            value,
+        };
+        truth.vftables = vec![vt("Shape", 0x100), vt("Circle", 0x200), vt("Named", 0x300)];
+        truth
+            .chains
+            .insert("Circle".into(), vec!["Circle".into(), "Shape".into()]);
+        truth.freed.push(FreedObject {
+            address: HEAP + 0x1050,
+            class: "Circle".into(),
+            storage: "heap".into(),
+            size: 0x18,
+        });
+        for (word, stale, root, foreign, what) in [
+            (0x100, 1, 1, 0, "root:Shape"),
+            (0x200, 1, 0, 0, "own"),
+            (0x300, 0, 0, 1, "foreign"),
+            (0x1234, 0, 0, 0, "data"),
+        ] {
+            f.words.insert(HEAP + 0x1050, Some(word));
+            let r = objects(&f, &truth);
+            assert_eq!(
+                (r.stale, r.stale_root, r.foreign_vftable),
+                (stale, root, foreign),
+                "{word:#x}: {r:?}"
+            );
+            assert_eq!(r.freed_words, vec![format!("Circle@heap: 0={what}")]);
+        }
+    }
+
     /// round 1, I4) is made, and reported by its comparator.
     #[test]
     fn every_comparator_reports_its_own_injection() {
