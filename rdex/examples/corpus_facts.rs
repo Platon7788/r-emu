@@ -12,8 +12,14 @@
 //!   process and `load_native_view_of_wow64` read it);
 //! - `stream\t<type>\t<size>`: every directory entry;
 //! - `range\t<start>\t<end>`: every captured range;
-//! - `page\t<page>\t<captured bytes>\t<zero 0|1>\t<fnv-1a 64>`: every 4 KiB
-//!   page any range touches, its captured part only;
+//! - `page\t<page>\t<captured bytes>\t<zero 0|1>\t<fnv-1a 64>`: one line
+//!   per 4 KiB page any range touches, its captured part only, merged
+//!   across ranges so the line does not depend on how the writer split
+//!   them (a whole page hashes as its bytes, a partial one as its runs with
+//!   their offsets);
+//! - `overlap\t<ranges dropped>\t<bytes captured twice>`: ranges the memory
+//!   view left out because they began inside one already kept, and bytes
+//!   two kept ranges both carry (read once);
 //! - `module\t<base>\t<size>\t<timestamp>\t<checksum>\t<debug id|->\t<debug file|->\t<file name>`;
 //! - `thread\t<id>`;
 //! - `heap\t<32|64>\t<base>\t<kind>\t<front end>\t<discovery>`;
@@ -186,16 +192,23 @@ fn facts(path: &str, probe: Option<&str>, word_bytes: usize) -> Result<String, S
         let _ = writeln!(t, "range\t{:x}\t{:x}", r.start(), r.end());
     }
     let spans: Vec<(u64, &[u8])> = regions.iter().map(|r| (r.start(), r.bytes())).collect();
-    for p in page_facts(&spans) {
+    let (pages, overlap_bytes) = page_facts_counting(&spans);
+    for p in pages {
         let _ = writeln!(
             t,
-            "page	{:x}	{:x}	{}	{:016x}",
+            "page\t{:x}\t{:x}\t{}\t{:016x}",
             p.page,
             p.captured,
             u8::from(p.zero),
             p.hash
         );
     }
+    // Ranges the memory view left out because they began inside a range
+    // already kept, and bytes two kept ranges both carry.
+    let dropped = rdex::MinidumpMemory::new(loader.get_dump())
+        .overlapping_regions()
+        .len();
+    let _ = writeln!(t, "overlap\t{dropped:x}\t{overlap_bytes:x}");
     for m in loader.get_modules() {
         let name = m.name.rsplit(['\\', '/']).next().unwrap_or(&m.name);
         let _ = writeln!(
@@ -293,13 +306,15 @@ struct PageFact {
 }
 
 /// Every page the regions touch, with its captured part.
+#[cfg(test)]
 fn page_facts(regions: &[(u64, &[u8])]) -> Vec<PageFact> {
     page_facts_counting(regions).0
 }
 
 /// [`page_facts`] and the bytes captured more than once.
 fn page_facts_counting(regions: &[(u64, &[u8])]) -> (Vec<PageFact>, u64) {
-    let mut out = Vec::new();
+    // Every (page, offset in the page, bytes) piece, in address order.
+    let mut pieces: Vec<(u64, usize, &[u8])> = Vec::new();
     for &(start, bytes) in regions {
         let end = start + bytes.len() as u64;
         let mut at = start;
@@ -307,16 +322,57 @@ fn page_facts_counting(regions: &[(u64, &[u8])]) -> (Vec<PageFact>, u64) {
             let page = at & !(PAGE - 1);
             let stop = (page + PAGE).min(end);
             let chunk = &bytes[(at - start) as usize..(stop - start) as usize];
-            out.push(PageFact {
-                page,
-                captured: chunk.len() as u64,
-                zero: chunk.iter().all(|&b| b == 0),
-                hash: fnv(chunk),
-            });
+            pieces.push((page, (at - page) as usize, chunk));
             at = stop;
         }
     }
-    (out, 0)
+    pieces.sort_by_key(|&(page, offset, chunk)| (page, offset, std::cmp::Reverse(chunk.len())));
+    let mut out = Vec::new();
+    let mut overlap = 0u64;
+    let mut i = 0;
+    while i < pieces.len() {
+        let page = pieces[i].0;
+        // The page's captured bytes as maximal runs `(offset, bytes)`; a
+        // byte a later piece repeats is counted as overlap and read once.
+        let mut runs: Vec<(usize, Vec<u8>)> = Vec::new();
+        let mut covered = 0usize; // one past the last byte placed
+        while i < pieces.len() && pieces[i].0 == page {
+            let (_, offset, chunk) = pieces[i];
+            let skip = covered.saturating_sub(offset).min(chunk.len());
+            overlap += skip as u64;
+            let rest = &chunk[skip..];
+            if !rest.is_empty() {
+                let at = offset + skip;
+                match runs.last_mut() {
+                    Some((o, b)) if *o + b.len() == at => b.extend_from_slice(rest),
+                    _ => runs.push((at, rest.to_vec())),
+                }
+                covered = at + rest.len();
+            }
+            i += 1;
+        }
+        let captured: usize = runs.iter().map(|(_, b)| b.len()).sum();
+        let zero = runs.iter().all(|(_, b)| b.iter().all(|&x| x == 0));
+        // A whole page hashes as its bytes; a partial one as its runs,
+        // each with its offset, so the hash names which bytes it saw.
+        let hash = if runs.len() == 1 && captured == PAGE as usize {
+            fnv(&runs[0].1)
+        } else {
+            let mut h = Vec::with_capacity(captured + 4 * runs.len());
+            for (o, b) in &runs {
+                h.extend_from_slice(&(*o as u32).to_le_bytes());
+                h.extend_from_slice(b);
+            }
+            fnv(&h)
+        };
+        out.push(PageFact {
+            page,
+            captured: captured as u64,
+            zero,
+            hash,
+        });
+    }
+    (out, overlap)
 }
 
 #[cfg(test)]

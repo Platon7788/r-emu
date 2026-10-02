@@ -78,6 +78,9 @@ pub(crate) struct Facts {
     pub refusals: Vec<(u8, Option<u64>, String)>,
     /// The probed words: `None` when the dump does not hold the address.
     pub words: BTreeMap<u64, Option<u64>>,
+    /// `(ranges the memory view dropped as overlapping, bytes two kept
+    /// ranges both carry)`.
+    pub overlap: (u64, u64),
 }
 
 fn hex(s: &str, line: usize) -> Result<u64, String> {
@@ -141,16 +144,15 @@ pub(crate) fn parse(text: &str) -> Result<Facts, String> {
                     hash: hex(c[4], n)?,
                 };
                 let at = hex(c[1], n)?;
-                // Two ranges touching one page (unaligned stacks): the
-                // captured parts add; a page is zero only if both are.
-                f.pages
-                    .entry(at)
-                    .and_modify(|p| {
-                        p.captured += page.captured;
-                        p.zero &= page.zero;
-                        p.hash ^= page.hash.rotate_left(1);
-                    })
-                    .or_insert(page);
+                // The extractor writes one line per page, its captured
+                // parts merged: a second line is a defect, not merged here.
+                if f.pages.insert(at, page).is_some() {
+                    return Err(format!("facts line {n}: page {at:x} listed twice"));
+                }
+            }
+            "overlap" => {
+                want(3)?;
+                f.overlap = (hex(c[1], n)?, hex(c[2], n)?);
             }
             "module" => {
                 want(8)?;
