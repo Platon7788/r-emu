@@ -453,6 +453,54 @@ fn every_saved_demangle_corpus_input_holds_to_its_oracle() {
     assert!(findings.is_empty(), "{}", findings.join("\n"));
 }
 
+/// Task K1 fix round 1, off-line: the heap branch of `minidump_streams`
+/// measured as the other secondary targets' `*_WORK` were (task FUZZ fix
+/// round 1): the debug build's CPU over the committed inputs and a saved
+/// corpus's heap inputs (`RDEX_FUZZ_CORPUS=<dir>`, selector 6), the most
+/// per byte and the most any input under 4 KiB took, three runs each, the
+/// least of the three kept. `HEAP_WORK` is about ten times each.
+#[test]
+#[ignore = "off-line: RDEX_FUZZ_CORPUS=<dir> names a saved minidump_streams corpus"]
+fn measure_the_heap_work() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = inputs_in(&crate_dir.join("tests/fuzz_regressions/minidump_streams"));
+    files.extend(inputs_in(
+        &crate_dir.join("tests/fuzz_seeds/minidump_streams"),
+    ));
+    if let Some(dir) = std::env::var_os("RDEX_FUZZ_CORPUS") {
+        files.extend(inputs_in(Path::new(&dir)));
+    }
+    let mut inputs = 0usize;
+    let mut per_byte_ns = 0f64;
+    let mut small_max = std::time::Duration::ZERO;
+    for path in files {
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let Some((&which, stream)) = bytes.split_first() else {
+            continue;
+        };
+        if which % 7 != 6 {
+            continue;
+        }
+        inputs += 1;
+        let (n, cpu) = (0..3)
+            .map(|_| fuzz_oracles::secondary::heap_cpu(stream))
+            .min_by_key(|&(_, cpu)| cpu)
+            .expect("three runs");
+        if n >= 4096 {
+            per_byte_ns = per_byte_ns.max(cpu.as_nanos() as f64 / n as f64);
+        } else {
+            small_max = small_max.max(cpu);
+        }
+    }
+    eprintln!(
+        "heap inputs: {inputs}; most per byte (inputs of 4 KiB or more): {per_byte_ns:.0} ns; most for an input under 4 KiB: {small_max:?}"
+    );
+    assert!(inputs > 0, "no heap input was found");
+}
+
 /// The bytes of the stream `want` in a metadata root, by its header.
 fn stream_of<'a>(root: &'a [u8], want: &str) -> Option<&'a [u8]> {
     let u32_at = |at: usize| Some(u32::from_le_bytes(root.get(at..at + 4)?.try_into().ok()?));

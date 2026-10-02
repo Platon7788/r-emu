@@ -1411,6 +1411,69 @@ pub const MAX_KEY_TEXT: usize = MAX_RTTI_NAME_LENGTH;
 /// Enforced by `virtual_calls.rs` (`echo`).
 pub const MAX_ECHO: usize = 160;
 
+// -- The heaps of a dump (task K1) -------------------------------------------
+
+/// The most heaps one dump walk reports, both worlds together: 4,096.
+/// `measured:` 2026-10-02 — the owner's two game dumps list 15 and 16
+/// 32-bit heaps; this host's processes list a few dozen at most. A heap list
+/// or scan past it stops, and the walk says `LimitReached`.
+///
+/// Enforced by `dump_heap/discover.rs`.
+pub const MAX_HEAPS: usize = 4096;
+
+/// The most segments one NT heap's `SegmentList` is followed for: 4,096.
+/// A heap's segments grow by doubling reservations, so a real heap has
+/// tens (41 across the 16 heaps of the larger owner dump).
+///
+/// Enforced by `dump_heap/nt.rs`.
+pub const MAX_HEAP_SEGMENTS: usize = 4096;
+
+/// The most nodes any one heap list (`SegmentList`, a segment's
+/// uncommitted ranges, `VirtualAllocdBlocks`, the heap list) is followed
+/// for: 1,048,576. Each node is distinct captured memory (a revisit is
+/// refused as a broken list), so the walk is linear in captured bytes; the
+/// ceiling bounds it on a dump whose list is long but acyclic.
+///
+/// Enforced by `dump_heap/nt.rs` (`walk_list`).
+pub const MAX_HEAP_LIST_NODES: usize = 1 << 20;
+
+/// The most heap blocks one dump walk reports: 16,777,216. Each block
+/// occupies at least one 8-byte unit of captured heap, so a walk is linear
+/// in the captured bytes anyway; this bounds the result's memory (about a
+/// gigabyte at the ceiling). Reached, the walk stops reporting blocks, and
+/// what is left is a gap with `LimitReached`.
+///
+/// Enforced by `dump_heap/nt.rs` and `dump_heap/lfh.rs`.
+pub const MAX_HEAP_BLOCKS: usize = 1 << 24;
+
+/// The most bytes of one writable section of `ntdll` searched for the heap
+/// list's head: 16 MiB. `ntdll`'s `.data` is tens of kilobytes; the cap
+/// stops a hostile section header from naming a gigabyte. A section past it
+/// is searched up to it, and when no list is found the world's refusal is
+/// `LimitReached` with this limit, not `HeapListNotFound`.
+///
+/// Enforced by `dump_heap/discover.rs`.
+pub const MAX_HEAP_LIST_SEARCH_BYTES: u64 = 16 << 20;
+
+/// The most candidate LFH keys a segment heap's key derivation enumerates
+/// from its most constrained subsegment: 65,536. `measured:` 2026-10-02 — a
+/// one-page subsegment of the witness admits a few dozen; the cap stops a
+/// world whose every subsegment is a large, sparse one, and the walk then
+/// says `LimitReached` with this limit and the candidates it would have
+/// tried (`LfhKeyNotProven` until task K1 fix round 1).
+///
+/// Enforced by `dump_heap/segment.rs`.
+pub const MAX_LFH_KEY_CANDIDATES: u64 = 1 << 16;
+
+/// The most section headers of `ntdll`'s in-memory image read when the heap
+/// list is searched for: 96. `ntdll` has about ten; the PE format allows
+/// 65,535, and a header naming more than this is refused by name
+/// (`LimitReached` with this limit and the count the header declares)
+/// rather than searched in part (task K1 fix round 1).
+///
+/// Enforced by `dump_heap/discover.rs`.
+pub const MAX_HEAP_IMAGE_SECTIONS: u64 = 96;
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};

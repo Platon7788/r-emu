@@ -1763,6 +1763,41 @@ fn hidden_modules() -> Vec<Door> {
     }]
 }
 
+/// Task K1: every heap of the dump, walked from its own metadata.
+fn dump_heaps() -> Vec<Door> {
+    let Some(dumped) = dumped() else {
+        return Vec::new();
+    };
+    let plain = dumped.clone();
+    vec![Door {
+        dump: true,
+        ..Door::new(
+            "dump_heap::walk_dump_heaps",
+            "a full dump",
+            move || {
+                from_typed(
+                    rdex::dump_heap::walk_dump_heaps(
+                        &plain.loader,
+                        &rdex::dump_heap::HeapWalkOptions::new(),
+                    ),
+                    |_| true,
+                    digest,
+                )
+            },
+            move |probe| {
+                from_typed(
+                    rdex::dump_heap::walk_dump_heaps(
+                        &dumped.loader,
+                        &rdex::dump_heap::HeapWalkOptions::from(&read_options(probe)),
+                    ),
+                    |_| true,
+                    digest,
+                )
+            },
+        )
+    }]
+}
+
 // ===========================================================================
 // The tests: two per door
 // ===========================================================================
@@ -1887,6 +1922,11 @@ door_tests!(
     hidden_modules_stops_within_100_ms
 );
 door_tests!(
+    dump_heaps,
+    dump_heaps_is_unchanged_and_never_partial,
+    dump_heaps_stops_within_100_ms
+);
+door_tests!(
     virtual_calls_resolve_all,
     virtual_calls_resolve_all_is_unchanged_and_never_partial,
     virtual_calls_resolve_all_stops_within_100_ms
@@ -1961,9 +2001,16 @@ fn every_options_type_is_an_owned_shareable_value() {
     pinned::<PointerTableOptions>();
     pinned::<ReadOptions>();
     pinned::<RecoverOptions>();
+    pinned::<rdex::dump_heap::HeapWalkOptions>();
+    pinned::<rdex::dump_heap::HeapWalkLimits>();
     fn shareable<T: 'static + Send + Sync>() {}
     shareable::<CancelProbe>();
     shareable::<rdex::cancel::Cancelled>();
+    // The answer a walk keeps, shared between a tab's threads (K1 fix
+    // round 1, VectRE's condition), and what a lookup lends.
+    shareable::<rdex::dump_heap::DumpHeaps>();
+    fn lent<T: Send + Sync>() {}
+    lent::<rdex::dump_heap::HeapPlace<'static>>();
 }
 
 /// The one-line adapter: an `Arc<AtomicBool>` token is a probe.

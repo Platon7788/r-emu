@@ -390,6 +390,12 @@ pub(crate) const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // child process of the test binary. Windows x86-64 only; unset elsewhere
     // every host probe would skip and the gate would still be green.
     ("RDEX_REQUIRE_GUEST_LIMITS_ORACLE", "1"),
+    // `rdex/tests/heap_host_oracle.rs`'s gate — task K1 (the heaps of a
+    // dump). Its reference is a witness process's own `HeapWalk`, x64 and
+    // WOW64 x86, compiled at test time by the host's `cl.exe` and dumped by
+    // a second process of its width. Windows x86-64 with MSVC only; unset
+    // elsewhere both legs would skip and the gate would still be green.
+    ("RDEX_REQUIRE_HEAP_ORACLE", "1"),
     // `rdex/tests/win32_metadata/mod.rs`'s gate — task R9, slice T0. Every R9
     // leg that reads Microsoft's Win32 and WDK metadata opens it through that
     // module, which returns a file only when its SHA-256 is the pinned one;

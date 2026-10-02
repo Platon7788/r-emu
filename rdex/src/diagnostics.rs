@@ -128,6 +128,33 @@
 //! | `PE0133` | `clr-interop-entry-withheld` | Degraded | [`crate::clr_metadata::interop::InteropTables::diagnostics`] — an interop entry withheld from its lookup, the rest of the file read: a key two or more rows of `ImplMap`, `ClassLayout`, `FieldLayout` or `Constant` name (ECMA-335 allows one, and nothing says which row the runtime reads), or a `ClassSize` or `Offset` above `i32::MAX` (which the runtime and SRM refuse); one entry per table, with the count and the first, each named in `InteropTables::departures` (task R9 slice T2 fix round 1; allocated at merge) |
 //! | `PE0134` | `relocation-sites-capped` | Degraded | a lenient [`PeImage`](crate::pe_image::PeImage) load ([`DirectoryPolicy::Lenient`](crate::pe_image::DirectoryPolicy::Lenient)) stopped the base-relocation walk at half the file's bytes — half the bytes held, for an image read back out of memory: a `.reloc` mapped by more than one section would otherwise be listed once per section; the entries listed are applied, and the entry names the ceiling and how many of the cut block were left undecoded (task FUZZ-F1); since task R26.1 it is built from [`LoadNote::RelocationSitesCapped`], which the public walks (`relocation_blocks`, `relocation_blocks_typed`) return in their notes, and the load records it once; a `FunctionMap` built over such an image carries it in its own diagnostics (R26 fix round 1, M3) |
 //! | `PE0135` | `export-size-past-image` | Note | the export directory declares a `Size` that would run past the image; the loader reads the export tables by their own RVAs and uses the size only to tell a forwarder string from an address (measured, both widths: `GetProcAddress` answers every name and ordinal of such a file), so under [`DirectoryPolicy::Lenient`](crate::pe_image::DirectoryPolicy::Lenient) the slot is kept as the file spells it and the size named — the file reader then reads what the memory reader and the host read (task R25.4) |
+//! | `PE0140` | `heap-unknown-layout` | Degraded | [`HeapRefusalReason::UnknownLayout`](crate::dump_heap::HeapRefusalReason) — the world's `ntdll` is a build no heap layout table is accepted for (the version the dump recorded, the timestamp); not a byte of its heaps is read as structure (task K1 fix round 1) |
+//! | `PE0141` | `heap-ambiguous-layout` | Degraded | [`HeapRefusalReason::AmbiguousLayout`](crate::dump_heap::HeapRefusalReason) — more than one layout family validates on one heap (task K1 fix round 1) |
+//! | `PE0142` | `heap-head-invalid` | Degraded | [`HeapRefusalReason::HeadInvalid`](crate::dump_heap::HeapRefusalReason) — the build is accepted but the heap's head does not hold at its offsets (signature, self-pointers, segment signature, first checksum; a segment heap's contexts) (task K1 fix round 1) |
+//! | `PE0143` | `heap-unencoded` | Degraded | [`HeapRefusalReason::UnencodedHeap`](crate::dump_heap::HeapRefusalReason) — an NT heap whose block headers are not encoded: no checksum proves them and no witness covers them, so it is not walked (task K1 fix round 1) |
+//! | `PE0144` | `heap-not-captured` | Degraded | [`HeapRefusalReason::NotCaptured`](crate::dump_heap::HeapRefusalReason) — bytes the heap walk needs are not in the dump's memory list (task K1 fix round 1) |
+//! | `PE0145` | `heap-zero-filled` | Degraded | [`HeapRefusalReason::ZeroFilled`](crate::dump_heap::HeapRefusalReason) — the dump carries heap structure as zeros where it cannot be zero (a writer that zero-filled what it could not read) (task K1 fix round 1) |
+//! | `PE0146` | `heap-header-checksum` | Degraded | [`HeapRefusalReason::HeaderChecksum`](crate::dump_heap::HeapRefusalReason) — a back-end block header's checksum fails under the heap's key (task K1 fix round 1) |
+//! | `PE0147` | `heap-block-size-zero` | Degraded | [`HeapRefusalReason::BlockSizeZero`](crate::dump_heap::HeapRefusalReason) — a back-end block header says size zero (task K1 fix round 1) |
+//! | `PE0148` | `heap-unused-bytes-invalid` | Degraded | [`HeapRefusalReason::UnusedBytesInvalid`](crate::dump_heap::HeapRefusalReason) — a busy block's unused-byte count is impossible (below its header, above its size, or a marker's away from an uncommitted range or the segment end) (task K1 fix round 1) |
+//! | `PE0149` | `heap-block-past-segment-end` | Degraded | [`HeapRefusalReason::BlockPastSegmentEnd`](crate::dump_heap::HeapRefusalReason) — a block runs past its segment's end or into an uncommitted range (task K1 fix round 1) |
+//! | `PE0150` | `heap-previous-size-mismatch` | Degraded | [`HeapRefusalReason::PreviousSizeMismatch`](crate::dump_heap::HeapRefusalReason) — a block's `PreviousSize` is not the size of the block before it (task K1 fix round 1) |
+//! | `PE0151` | `heap-list-broken` | Degraded | [`HeapRefusalReason::ListBroken`](crate::dump_heap::HeapRefusalReason) — a heap list or tree revisits a node, or a back-link does not match (task K1 fix round 1) |
+//! | `PE0152` | `heap-limit-reached` | Degraded | [`HeapRefusalReason::LimitReached`](crate::dump_heap::HeapRefusalReason) — a ceiling of the walk (`HeapLimit`, `HeapWalkLimits`) was reached; the refusal names it and the count (task K1 fix round 1) |
+//! | `PE0153` | `heap-segment-invalid` | Degraded | [`HeapRefusalReason::SegmentInvalid`](crate::dump_heap::HeapRefusalReason) — a segment's signature or pointer to its heap fails, or its range is another's (task K1 fix round 1) |
+//! | `PE0154` | `heap-virtual-block-invalid` | Degraded | [`HeapRefusalReason::VirtualBlockInvalid`](crate::dump_heap::HeapRefusalReason) — a virtual or large block's header or sizes do not hold (task K1 fix round 1) |
+//! | `PE0155` | `heap-subsegment-invalid` | Degraded | [`HeapRefusalReason::SubsegmentInvalid`](crate::dump_heap::HeapRefusalReason) — an LFH subsegment fails validation (back-pointers, counts, offsets, a block's mark or `SubSegmentCode`); its container stays internal (task K1 fix round 1) |
+//! | `PE0156` | `heap-lfh-key-not-proven` | Degraded | [`HeapRefusalReason::LfhKeyNotProven`](crate::dump_heap::HeapRefusalReason) — the LFH key is not proven (no plurality of two, or one vote without its second proof) (task K1 fix round 1) |
+//! | `PE0157` | `heap-kind-unsupported` | Degraded | [`HeapRefusalReason::UnsupportedHeapKind`](crate::dump_heap::HeapRefusalReason) — a heap kind this build does not walk (a 32-bit segment heap) (task K1 fix round 1) |
+//! | `PE0158` | `heap-no-process-environment` | Degraded | [`HeapRefusalReason::NoProcessEnvironment`](crate::dump_heap::HeapRefusalReason) — no thread's TEB, or the PEB, validates in the dump (task K1 fix round 1) |
+//! | `PE0159` | `heap-list-ambiguous` | Degraded | [`HeapRefusalReason::HeapListAmbiguous`](crate::dump_heap::HeapRefusalReason) — more than one list in `ntdll`'s data validates as the heap list (task K1 fix round 1) |
+//! | `PE0160` | `heap-list-not-found` | Degraded | [`HeapRefusalReason::HeapListNotFound`](crate::dump_heap::HeapRefusalReason) — no list in `ntdll`'s data validates as the heap list (task K1 fix round 1) |
+//! | `PE0161` | `heap-front-end-unknown` | Degraded | [`HeapRefusalReason::UnknownFrontEnd`](crate::dump_heap::HeapRefusalReason) — an NT heap's front end is a type this reader does not know; it is not walked (task K1 fix round 1) |
+//! | `PE0162` | `heap-key-not-proven` | Degraded | [`HeapRefusalReason::HeapKeyNotProven`](crate::dump_heap::HeapRefusalReason) — the segment heap key is not proven (no plurality of two page segments, or one without a VS subsegment that chains) (task K1 fix round 1) |
+//! | `PE0163` | `heap-vs-chunk-invalid` | Degraded | [`HeapRefusalReason::VsChunkInvalid`](crate::dump_heap::HeapRefusalReason) — a VS chunk header does not decode to a chunk that fits and chains (task K1 fix round 1) |
+//! | `PE0164` | `heap-range-invalid` | Degraded | [`HeapRefusalReason::RangeInvalid`](crate::dump_heap::HeapRefusalReason) — a page segment's range descriptors do not tile it, or one carries a `RangeFlags` value not measured (task K1 fix round 1) |
+//! | `PE0165` | `heap-large-tree-encoded` | Degraded | [`HeapRefusalReason::LargeTreeEncoded`](crate::dump_heap::HeapRefusalReason) — a segment heap's large-block tree is encoded, which is not read (task K1 fix round 1) |
+//! | `PE0166` | `heap-range-overlap` | Degraded | [`HeapRefusalReason::RangeOverlap`](crate::dump_heap::HeapRefusalReason) — a virtual or large block's range overlaps one the walk already holds (task K1 fix round 1) |
 //!
 //! The table is in code order and the registry is asserted to be in the
 //! same order, so each task's range is appended rather than interleaved:
@@ -723,6 +750,62 @@ pub const RELOCATION_SITES_CAPPED: &str = "PE0134";
 /// `PE0135`. The export directory's size past the image, kept under a lenient
 /// load (task R25.4).
 pub const EXPORT_SIZE_PAST_IMAGE: &str = "PE0135";
+// Task K1 fix round 1: the dump heap walk's refusals, one code per
+// `dump_heap::HeapRefusalReason`, in the block PE0140..PE0169 it takes.
+/// `PE0140`.
+pub const HEAP_UNKNOWN_LAYOUT: &str = "PE0140";
+/// `PE0141`.
+pub const HEAP_AMBIGUOUS_LAYOUT: &str = "PE0141";
+/// `PE0142`.
+pub const HEAP_HEAD_INVALID: &str = "PE0142";
+/// `PE0143`.
+pub const HEAP_UNENCODED: &str = "PE0143";
+/// `PE0144`.
+pub const HEAP_NOT_CAPTURED: &str = "PE0144";
+/// `PE0145`.
+pub const HEAP_ZERO_FILLED: &str = "PE0145";
+/// `PE0146`.
+pub const HEAP_HEADER_CHECKSUM: &str = "PE0146";
+/// `PE0147`.
+pub const HEAP_BLOCK_SIZE_ZERO: &str = "PE0147";
+/// `PE0148`.
+pub const HEAP_UNUSED_BYTES_INVALID: &str = "PE0148";
+/// `PE0149`.
+pub const HEAP_BLOCK_PAST_SEGMENT_END: &str = "PE0149";
+/// `PE0150`.
+pub const HEAP_PREVIOUS_SIZE_MISMATCH: &str = "PE0150";
+/// `PE0151`.
+pub const HEAP_LIST_BROKEN: &str = "PE0151";
+/// `PE0152`.
+pub const HEAP_LIMIT_REACHED: &str = "PE0152";
+/// `PE0153`.
+pub const HEAP_SEGMENT_INVALID: &str = "PE0153";
+/// `PE0154`.
+pub const HEAP_VIRTUAL_BLOCK_INVALID: &str = "PE0154";
+/// `PE0155`.
+pub const HEAP_SUBSEGMENT_INVALID: &str = "PE0155";
+/// `PE0156`.
+pub const HEAP_LFH_KEY_NOT_PROVEN: &str = "PE0156";
+/// `PE0157`.
+pub const HEAP_KIND_UNSUPPORTED: &str = "PE0157";
+/// `PE0158`.
+pub const HEAP_NO_PROCESS_ENVIRONMENT: &str = "PE0158";
+/// `PE0159`.
+pub const HEAP_LIST_AMBIGUOUS: &str = "PE0159";
+/// `PE0160`.
+pub const HEAP_LIST_NOT_FOUND: &str = "PE0160";
+/// `PE0161`.
+pub const HEAP_FRONT_END_UNKNOWN: &str = "PE0161";
+/// `PE0162`.
+pub const HEAP_KEY_NOT_PROVEN: &str = "PE0162";
+/// `PE0163`.
+pub const HEAP_VS_CHUNK_INVALID: &str = "PE0163";
+/// `PE0164`.
+pub const HEAP_RANGE_INVALID: &str = "PE0164";
+/// `PE0165`.
+pub const HEAP_LARGE_TREE_ENCODED: &str = "PE0165";
+/// `PE0166`.
+pub const HEAP_RANGE_OVERLAP: &str = "PE0166";
 
 /// The `PE0xxx` table, in code order — the module doc's table as data, so a
 /// test can hold the two to each other and a consumer can list what a code
@@ -1195,6 +1278,141 @@ pub const REGISTRY: &[CodeEntry] = &[
         name: "export-size-past-image",
         severities: &[Severity::Note],
     },
+    CodeEntry {
+        code: HEAP_UNKNOWN_LAYOUT,
+        name: "heap-unknown-layout",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: HEAP_AMBIGUOUS_LAYOUT,
+        name: "heap-ambiguous-layout",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: HEAP_HEAD_INVALID,
+        name: "heap-head-invalid",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: HEAP_UNENCODED,
+        name: "heap-unencoded",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: HEAP_NOT_CAPTURED,
+        name: "heap-not-captured",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: HEAP_ZERO_FILLED,
+        name: "heap-zero-filled",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: HEAP_HEADER_CHECKSUM,
+        name: "heap-header-checksum",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: HEAP_BLOCK_SIZE_ZERO,
+        name: "heap-block-size-zero",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: HEAP_UNUSED_BYTES_INVALID,
+        name: "heap-unused-bytes-invalid",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: HEAP_BLOCK_PAST_SEGMENT_END,
+        name: "heap-block-past-segment-end",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: HEAP_PREVIOUS_SIZE_MISMATCH,
+        name: "heap-previous-size-mismatch",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: HEAP_LIST_BROKEN,
+        name: "heap-list-broken",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: HEAP_LIMIT_REACHED,
+        name: "heap-limit-reached",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: HEAP_SEGMENT_INVALID,
+        name: "heap-segment-invalid",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: HEAP_VIRTUAL_BLOCK_INVALID,
+        name: "heap-virtual-block-invalid",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: HEAP_SUBSEGMENT_INVALID,
+        name: "heap-subsegment-invalid",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: HEAP_LFH_KEY_NOT_PROVEN,
+        name: "heap-lfh-key-not-proven",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: HEAP_KIND_UNSUPPORTED,
+        name: "heap-kind-unsupported",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: HEAP_NO_PROCESS_ENVIRONMENT,
+        name: "heap-no-process-environment",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: HEAP_LIST_AMBIGUOUS,
+        name: "heap-list-ambiguous",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: HEAP_LIST_NOT_FOUND,
+        name: "heap-list-not-found",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: HEAP_FRONT_END_UNKNOWN,
+        name: "heap-front-end-unknown",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: HEAP_KEY_NOT_PROVEN,
+        name: "heap-key-not-proven",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: HEAP_VS_CHUNK_INVALID,
+        name: "heap-vs-chunk-invalid",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: HEAP_RANGE_INVALID,
+        name: "heap-range-invalid",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: HEAP_LARGE_TREE_ENCODED,
+        name: "heap-large-tree-encoded",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: HEAP_RANGE_OVERLAP,
+        name: "heap-range-overlap",
+        severities: &[Severity::Degraded],
+    },
 ];
 
 /// The first code of the range reserved for wave 6 task 10.
@@ -1274,6 +1492,13 @@ mod tests {
             known_code("PE0136"),
             None,
             "R25.4 issued PE0135, nothing past it"
+        );
+        assert_eq!(known_code("PE0140"), Some("PE0140"));
+        assert_eq!(known_code("PE0166"), Some("PE0166"));
+        assert_eq!(
+            known_code("PE0167"),
+            None,
+            "K1 fix round 1 issued PE0140..PE0166, nothing past it"
         );
         assert_eq!(known_code("PE2001"), None, "reserved, not yet issued");
     }

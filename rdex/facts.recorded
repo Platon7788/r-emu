@@ -341,3 +341,35 @@ baseline: 22516bdf70147b664149036092bf545eca5d102b
 # The ids an answer names
 + rtti::ClassId
 + rtti::VTableId
+
+version 17 additive 2026-10-02 (task K1, the heaps of a dump: rdex::dump_heap; the facade drafted in the task K1 report for VectRE's sign-off)
+baseline: 22516bdf70147b664149036092bf545eca5d102b
+# The door, its options and its answer (the options and the place lookup
+# since K1 fix round 1, still before the version is published)
++ dump_heap::walk_dump_heaps
++ dump_heap::HeapWalkOptions
++ dump_heap::HeapWalkLimits
++ dump_heap::DumpHeaps
++ dump_heap::HeapPlace
+# A heap
++ dump_heap::Heap
++ dump_heap::HeapKind
++ dump_heap::HeapWidth
++ dump_heap::FrontEnd
++ dump_heap::Discovery
++ dump_heap::LayoutFamily
++ dump_heap::HeapSegment
+# A block, and the debug CRT's refinement of one
++ dump_heap::HeapBlock
++ dump_heap::BlockState
++ dump_heap::InternalKind
++ dump_heap::BlockOrigin
++ dump_heap::BlockProof
++ dump_heap::CrtDebugBlock
++ dump_heap::CrtBlockUse
+# What is not a block, and what could not be walked
++ dump_heap::HeapGap
++ dump_heap::HeapGapKind
++ dump_heap::HeapRefusal
++ dump_heap::HeapRefusalReason
++ dump_heap::HeapLimit

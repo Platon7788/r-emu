@@ -131,7 +131,8 @@ pub fn relocations(input: &[u8]) -> Result<Usage, String> {
 }
 
 /// `minidump_streams`: the input's first byte picks one of the stream
-/// parsers, the rest is the stream.
+/// parsers (modulo 7; 6 is the dump heap walk, [`heaps`]), the rest is the
+/// stream.
 ///
 /// * Memory and work: a stream parser holds at most what the stream names
 ///   and the stream bounds it (`could_hold`); 16 bytes per stream byte and
@@ -145,8 +146,11 @@ pub fn streams(input: &[u8]) -> Result<Usage, String> {
     let Some((&which, stream)) = input.split_first() else {
         return Ok(Usage::default());
     };
+    if which % 7 == 6 {
+        return heaps(stream);
+    }
     let (((), usage), cpu) = super::work::timed(|| {
-        measure(|| match which % 6 {
+        measure(|| match which % 7 {
             0 => drop(parse_function_table_stream(stream)),
             1 => drop(parse_system_memory_info(stream)),
             2 => drop(parse_process_vm_counters(stream)),
@@ -176,6 +180,152 @@ pub fn streams(input: &[u8]) -> Result<Usage, String> {
         cpu,
         n as u64,
         STREAMS_WORK,
+    )?;
+    Ok(usage)
+}
+
+/// Where the heap branch maps its region: below 4 GiB, so both worlds can
+/// live in it.
+pub const HEAP_REGION_BASE: u64 = 0x1000_0000;
+
+/// The `ntdll` version the heap branch gives its module: this host's, so the
+/// walk's layout tables are accepted and every structure is read.
+pub const HEAP_NTDLL_VERSION: [u16; 4] = [10, 0, 26100, 7920];
+
+/// The heap branch's walk of `input` (the stream after the selector) and
+/// the region's end.
+fn walk_heap_input(input: &[u8]) -> (rdex::dump_heap::DumpHeaps, u64) {
+    let offset = |at: usize| {
+        input
+            .get(at..at + 2)
+            .map_or(0, |b| u64::from(u16::from_le_bytes([b[0], b[1]])))
+    };
+    let (teb, ntdll) = (HEAP_REGION_BASE + offset(0), HEAP_REGION_BASE + offset(2));
+    let stream = input.get(4..).unwrap_or_default();
+    let modules = vec![(
+        "C:\\Windows\\System32\\ntdll.dll".to_string(),
+        ntdll,
+        stream.len() as u64,
+    )];
+    let walked = rdex::dump_heap::walk_regions(
+        &[(HEAP_REGION_BASE, stream)],
+        Some(teb),
+        &modules,
+        HEAP_NTDLL_VERSION,
+    );
+    (walked, HEAP_REGION_BASE + stream.len() as u64)
+}
+
+/// The CPU of the heap branch's walk of `input` and the bytes it counts
+/// (for the off-line measure of [`HEAP_WORK`]).
+pub fn heap_cpu(input: &[u8]) -> (u64, std::time::Duration) {
+    let (_, cpu) = super::work::timed(|| measure(|| walk_heap_input(input)));
+    (input.len().saturating_sub(4) as u64, cpu)
+}
+
+/// `minidump_streams`, selector 6 (task K1): the dump heap walker over one
+/// captured region at [`HEAP_REGION_BASE`]. The stream is two `u16`s, the
+/// TEB's and `ntdll.dll`'s offsets in the region, then the region's
+/// bytes, so the input can build every structure the walk reads (the
+/// seeds do, from `dump_heap`'s synthetic heaps).
+///
+/// * Every reported block starts inside the region (its header is what
+///   proved it; a block's body may run past what is captured), but a
+///   virtual or large block, which the heap only names.
+/// * No two leaf blocks overlap, across all heaps (the walk claims every
+///   range once), and `place_at` answers each leaf's first byte with it.
+/// * Every block carries the fields its proof establishes, and only those
+///   (`HeapBlock`'s table).
+/// * A `NotCaptured` gap is outside the region (the memory list is the
+///   truth for what is captured).
+/// * Memory: a block is at least 8 input bytes and costs 72 bytes and four
+///   index entries; list nodes are at least 8 bytes apart; with growth
+///   slack, 64 bytes per input byte and 256 KiB at the peak, 160 and 1 MiB
+///   in all.
+/// * Work: [`HEAP_WORK`], linear in the region's bytes.
+pub fn heaps(input: &[u8]) -> Result<Usage, String> {
+    use rdex::dump_heap::{BlockOrigin, BlockProof, BlockState, HeapGapKind, HeapPlace};
+    let ((walked_end, usage), cpu) = super::work::timed(|| measure(|| walk_heap_input(input)));
+    let (walked, end) = walked_end;
+    let mut leaves: Vec<(u64, u64)> = Vec::new();
+    for (_, block) in walked.blocks() {
+        let named_only = matches!(block.origin, BlockOrigin::VirtualAlloc | BlockOrigin::Large);
+        if (block.address < HEAP_REGION_BASE || block.address >= end) && !named_only {
+            return Err(format!(
+                "a block {:#x}..{:#x} outside the region {HEAP_REGION_BASE:#x}..{end:#x}",
+                block.address,
+                block.end()
+            ));
+        }
+        let internal = matches!(block.state, BlockState::Internal(_));
+        let free = block.state == BlockState::Free;
+        let established = match block.proof {
+            BlockProof::HeaderChecksum | BlockProof::LfhBitmap => !internal,
+            BlockProof::VirtualAllocList | BlockProof::LargeAllocTree => {
+                block.state == BlockState::Busy
+            }
+            BlockProof::VsChunkHeader | BlockProof::SegmentLfhBitmap => !internal && !free,
+            BlockProof::PageRangeDescriptor => !internal,
+            _ => return Err(format!("a proof the oracle does not know: {block:?}")),
+        };
+        let has = (block.user_address.is_some(), block.user_size.is_some());
+        if has != (established, established) {
+            return Err(format!(
+                "a block whose fields are not what its proof establishes: {block:?}"
+            ));
+        }
+        if !block.is_container() {
+            leaves.push((block.address, block.end()));
+            match walked.place_at(block.address) {
+                HeapPlace::Block(_, found) if found == block => {}
+                other => {
+                    return Err(format!(
+                        "place_at({:#x}) answers {other:?}, not its block",
+                        block.address
+                    ));
+                }
+            }
+        }
+    }
+    leaves.sort_unstable();
+    for pair in leaves.windows(2) {
+        if pair[1].0 < pair[0].1 {
+            return Err(format!(
+                "two leaf blocks overlap: {:#x}..{:#x} and {:#x}..{:#x}",
+                pair[0].0, pair[0].1, pair[1].0, pair[1].1
+            ));
+        }
+    }
+    for heap in &walked.heaps {
+        for gap in &heap.gaps {
+            if gap.kind == HeapGapKind::NotCaptured && gap.start < end && gap.end > HEAP_REGION_BASE
+            {
+                return Err(format!(
+                    "a NotCaptured gap {:#x}..{:#x} over the captured region",
+                    gap.start, gap.end
+                ));
+            }
+        }
+    }
+    let n = input.len().saturating_sub(4);
+    if usage.peak > 64 * n + (256 << 10) {
+        return Err(format!(
+            "the heap walk held {} bytes at its peak over a {n}-byte region",
+            usage.peak
+        ));
+    }
+    if usage.total > 160 * n + (1 << 20) {
+        return Err(format!(
+            "the heap walk allocated {} bytes over a {n}-byte region",
+            usage.total
+        ));
+    }
+    super::work::hold(
+        "minidump_streams",
+        "heap region bytes",
+        cpu,
+        n as u64,
+        HEAP_WORK,
     )?;
     Ok(usage)
 }
@@ -306,6 +456,21 @@ pub const RELOCATIONS_WORK: super::work::Linear = super::work::Linear {
 };
 pub const STREAMS_WORK: super::work::Linear = super::work::Linear {
     per_unit: std::time::Duration::from_micros(2),
+    base: std::time::Duration::from_millis(1),
+};
+/// The heap branch of `minidump_streams` (task K1): measured as the others
+/// were (K1 fix round 1, `measure_the_heap_work` in `fuzz_regressions.rs`):
+/// the replay's debug build over the 3 committed heap inputs and the 480
+/// heap inputs of the 617-input corpus of K1's 900-second run, 2026-10-02:
+/// at most 5 ns per region byte (inputs of 4 KiB or more) and 15.6 us for
+/// any smaller input, the least of three runs. The per-byte bound is about
+/// ten times that; the base is the other secondary targets' 1 ms, not ten
+/// times the 15.6 us: a 200 us base was exceeded by six inputs of 143 to 724
+/// bytes in a 660-second run with four workers, each a timing outlier (all
+/// six pass the debug replay, and the first ran 20,000 times in the fuzz
+/// build alone without failing).
+pub const HEAP_WORK: super::work::Linear = super::work::Linear {
+    per_unit: std::time::Duration::from_nanos(50),
     base: std::time::Duration::from_millis(1),
 };
 pub const DEMANGLE_WORK: super::work::Linear = super::work::Linear {

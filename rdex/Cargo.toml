@@ -187,6 +187,12 @@ name = "class_eval"
 path = "examples/class_eval.rs"
 required-features = ["pdb-symbols"]
 
+# Task K1: the heap manager's structure layouts, out of an ntdll PDB.
+[[example]]
+name = "heap_layouts"
+path = "examples/heap_layouts.rs"
+required-features = ["pdb-symbols"]
+
 # Wave 6 (D4): the reader benchmarks. Criterion needs `harness = false`;
 # `benches/readers.recorded` beside it carries the dated absolutes and says in
 # its header that it is not a gate step.
