@@ -393,7 +393,7 @@ fn leg(target: &str, label: &str, width: HeapWidth, segment_heap: bool, debug_cr
 /// build is walked (the walker itself refuses it as `UnknownLayout`).
 #[test]
 #[cfg(feature = "pdb-symbols")]
-fn the_layout_tables_are_this_hosts_ntdll_pdbs() {
+fn the_heap_layout_tables_are_this_hosts_ntdll_pdbs() {
     use pdb::FallibleIterator;
     use std::collections::HashMap;
     if !cfg!(all(windows, target_arch = "x86_64")) {
@@ -522,7 +522,7 @@ fn the_x64_segment_heap_witness_heaps_equal_heapwalk_block_for_block() {
 /// block of rdex's walk with the same user pointer, size and use, besides
 /// the heap blocks equalling HeapWalk's as in the other legs.
 #[test]
-fn the_debug_crt_witness_blocks_are_refined_to_what_malloc_returned() {
+fn the_debug_crt_heap_blocks_are_refined_to_what_malloc_returned() {
     leg(
         "x86_64-pc-windows-msvc",
         "x64-debug-crt",
