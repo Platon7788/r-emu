@@ -33,7 +33,7 @@ Status: **proposed 2026-10-01** (owner asked for "the full combat kit": objects,
 - **Writer:**
   - `MiniDumpWriteDump` with the flag variants Normal, WithFullMemory, PrivateReadWrite and FilterMemory;
   - cdb `.dump /ma` and `/mf`, installed at `C:\Program Files (x86)\Windows Kits\10\Debuggers\{x64,x86}`;
-  - the owner's Vex0r, if it can be driven;
+  - the owner's Vex0r. **It is run by hand, by the owner, only when asked.** The harness parks a witness at its dump point and prints its PID and a target folder, then waits. The owner takes a Vex0r state dump of that PID into the folder. The harness then dumps the same frozen process with the standard writers and diffs all of them;
   - 32-bit and 64-bit writers for WOW64.
 - **Moment:** two dumps a second apart, as a stability check.
 
