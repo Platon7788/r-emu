@@ -14,6 +14,7 @@ extern "C" {
 
 #define WITNESS_MAX_VFPTRS 4
 #define WITNESS_MAX_OBJECTS 64
+#define WITNESS_MAX_CHAIN 4
 
 /* A live object: the complete object's address, its class, where it lives,
  * and each vfptr's offset in the object with the word read there. */
@@ -59,6 +60,10 @@ typedef struct {
     const char *cls;
     ULONG_PTR offset;
     ULONG_PTR value;
+    /* The destructor chain of this vfptr: the class, then each base whose
+     * destructor runs on the subobject, the root last; NULL-terminated or
+     * WITNESS_MAX_CHAIN long. */
+    const char *const *chain;
 } WitnessVftable;
 
 extern WitnessVftable witness_vftables[WITNESS_MAX_OBJECTS];

@@ -104,8 +104,9 @@ pub(crate) struct Truth {
     /// Every class's vftables, the bases' too.
     pub vftables: Vec<Vftable>,
     /// Each class's destructor chain: the class, then every base whose
-    /// destructor runs on it, the root included.
-    pub chains: std::collections::BTreeMap<String, Vec<String>>,
+    /// destructor runs on the subobject at that vfptr offset, the root
+    /// last; keyed by class and vfptr offset.
+    pub chains: std::collections::BTreeMap<(String, u64), Vec<String>>,
     pub modules: Vec<Module>,
     pub threads: Vec<u64>,
     pub threads_after: Vec<u64>,
@@ -244,24 +245,28 @@ pub(crate) fn read(text_in: &str) -> Result<Truth, String> {
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
-    // Each class's destructor chain, the class first, its bases after:
-    // optional, a truth written before the chains were recorded has none.
+    // Each vfptr's destructor chain, from its vftable record: the class
+    // first, the root last. Optional: a truth written before the chains
+    // were recorded has none.
     let mut chains = std::collections::BTreeMap::new();
-    if let Some(list) = v.get("chains") {
-        for c in list.as_array().ok_or("truth: `chains` is not an array")? {
-            let class = text(c, "class", "chain")?;
-            let names = field(c, "chain", "chain")?
-                .as_array()
-                .ok_or("chain: `chain` is not an array")?
-                .iter()
-                .map(|n| {
-                    n.as_str()
-                        .map(str::to_string)
-                        .ok_or("chain: a non-string class")
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            chains.insert(class, names);
-        }
+    for t in array(&v, "vftables")? {
+        let Some(chain) = t.get("chain") else {
+            continue;
+        };
+        let names = chain
+            .as_array()
+            .ok_or("vftable: `chain` is not an array")?
+            .iter()
+            .map(|n| {
+                n.as_str()
+                    .map(str::to_string)
+                    .ok_or("vftable: a non-string class in `chain`")
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        chains.insert(
+            (text(t, "class", "vftable")?, hex(t, "offset", "vftable")?),
+            names,
+        );
     }
     let vftables = array(&v, "vftables")?
         .iter()

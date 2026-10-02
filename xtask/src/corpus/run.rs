@@ -44,26 +44,36 @@ pub(crate) struct WitnessKind {
     /// `x64` or `x86`.
     pub arch: &'static str,
     pub segment_heap: bool,
+    /// cl.exe's optimisation flag: the object set's code (inlined
+    /// destructors, vftable stores the optimiser may drop) differs by it.
+    pub opt: &'static str,
 }
 
-pub(crate) const WITNESSES: &[WitnessKind] = &[
+const fn witness(
+    label: &'static str,
+    arch: &'static str,
+    segment_heap: bool,
+    opt: &'static str,
+) -> WitnessKind {
     WitnessKind {
-        label: "x64",
-        arch: "x64",
-        segment_heap: false,
-    },
-    WitnessKind {
-        label: "x86",
-        arch: "x86",
-        segment_heap: false,
-    },
-    WitnessKind {
-        label: "x64-segment",
-        arch: "x64",
-        segment_heap: true,
-    },
-];
+        label,
+        arch,
+        segment_heap,
+        opt,
+    }
+}
 
+/// The witnesses: x64 and WOW64 x86 at `/O1` (the K1 witness's level), at
+/// `/Od` and at `/O2`, and x64 with the segment heap.
+pub(crate) const WITNESSES: &[WitnessKind] = &[
+    witness("x64", "x64", false, "/O1"),
+    witness("x86", "x86", false, "/O1"),
+    witness("x64-segment", "x64", true, "/O1"),
+    witness("x64-od", "x64", false, "/Od"),
+    witness("x64-o2", "x64", false, "/O2"),
+    witness("x86-od", "x86", false, "/Od"),
+    witness("x86-o2", "x86", false, "/O2"),
+];
 const PARK_TIMEOUT: Duration = Duration::from_secs(120);
 const WRITER_TIMEOUT: Duration = Duration::from_secs(300);
 const CDB_TIMEOUT: Duration = Duration::from_secs(600);
@@ -230,7 +240,7 @@ pub(crate) fn build_facts_extractor() -> Result<PathBuf, String> {
 struct WitnessBuilds {
     vcvarsall: PathBuf,
     scratch: PathBuf,
-    built: std::cell::RefCell<BTreeMap<(String, bool), PathBuf>>,
+    built: std::cell::RefCell<BTreeMap<(String, bool, String), PathBuf>>,
 }
 
 impl WitnessBuilds {
@@ -246,14 +256,18 @@ impl WitnessBuilds {
 
     /// The witness with the object set for `arch`, with or without the
     /// segment-heap manifest. `/Zi` and a full PDB beside it.
-    fn get(&self, arch: &str, segment_heap: bool) -> Result<PathBuf, String> {
-        let key = (arch.to_string(), segment_heap);
+    fn get(&self, arch: &str, segment_heap: bool, opt: &str) -> Result<PathBuf, String> {
+        let key = (arch.to_string(), segment_heap, opt.to_string());
         if let Some(p) = self.built.borrow().get(&key) {
             return Ok(p.clone());
         }
         let vc_arg = if arch == "x64" { "x64" } else { "x64_x86" };
         let env = vcvars_env(&self.vcvarsall, vc_arg, &self.scratch)?;
-        let name = format!("{arch}{}", if segment_heap { "-segment" } else { "" });
+        let name = format!(
+            "{arch}{}-{}",
+            if segment_heap { "-segment" } else { "" },
+            opt.trim_start_matches('/').to_ascii_lowercase()
+        );
         let dir = self.scratch.join("build").join(&name);
         if dir.exists() {
             std::fs::remove_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -267,7 +281,7 @@ impl WitnessBuilds {
                 "/nologo",
                 "/W3",
                 "/MD",
-                "/O1",
+                opt,
                 "/EHsc",
                 "/Zi",
                 "/DRDEX_WITNESS_OBJECTS",
@@ -708,9 +722,9 @@ fn witness_run(
     w: WitnessKind,
     facts_exe: &Path,
 ) -> Result<Vec<Row>, String> {
-    let exe = builds.get(w.arch, w.segment_heap)?;
+    let exe = builds.get(w.arch, w.segment_heap, w.opt)?;
     let x64 = if w.arch == "x86" {
-        Some(builds.get("x64", false)?)
+        Some(builds.get("x64", false, "/O1")?)
     } else {
         None
     };
@@ -1098,7 +1112,7 @@ fn dump_real(
         std::fs::remove_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let x64 = builds.get("x64", false)?;
+    let x64 = builds.get("x64", false, "/O1")?;
     // The first dump says whether the process is WOW64.
     let first = take(
         &Writer::Dbghelp {
@@ -1119,7 +1133,7 @@ fn dump_real(
     let mut taken = first;
     std::thread::sleep(Duration::from_secs(1));
     let x86 = if wow64 {
-        Some(builds.get("x86", false)?)
+        Some(builds.get("x86", false, "/O1")?)
     } else {
         None
     };

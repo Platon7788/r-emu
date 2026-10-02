@@ -760,40 +760,73 @@ pub(crate) fn objects(f: &Facts, t: &Truth) -> ObjectsReport {
             .entry(o.class.as_str())
             .or_insert_with(|| o.vfptrs.iter().map(|v| (v.offset, v.value)).collect());
     }
-    // A stale vptr is any class's vftable, its own or a base's: the
-    // destructors leave each base's in turn.
-    let any_vftable: BTreeSet<u64> = t
-        .vftables
-        .iter()
-        .map(|v| v.value)
-        .chain(
-            t.objects
-                .iter()
-                .flat_map(|o| o.vfptrs.iter().map(|v| v.value)),
-        )
-        .collect();
+    // A stale vptr is a vftable of the freed class's destructor chain: its
+    // own, a base's, or the root's (each destructor leaves its own class's
+    // vftable before the next runs). Another class's vftable at that offset
+    // is foreign: not this object's.
+    let mut class_of: BTreeMap<u64, &str> = BTreeMap::new();
+    for v in &t.vftables {
+        class_of.entry(v.value).or_insert(v.class.as_str());
+    }
+    for o in &t.objects {
+        for v in &o.vfptrs {
+            class_of.entry(v.value).or_insert(o.class.as_str());
+        }
+    }
     let offsets = super::run::class_offsets(t);
     for fr in &t.freed {
-        let own: Vec<(u64, u64)> = vf_of.get(fr.class.as_str()).cloned().unwrap_or_default();
+        let own_chain = vec![fr.class.clone()];
         let offs = offsets
             .get(fr.class.as_str())
             .cloned()
             .unwrap_or_else(|| vec![0]);
-        let words: Vec<Option<u64>> = offs
-            .iter()
-            .map(|off| f.words.get(&(fr.address + off)).copied().flatten())
-            .collect();
-        if words.iter().all(Option::is_none) {
-            r.freed_absent += 1;
-        } else if words.iter().flatten().any(|w| any_vftable.contains(w)) {
-            r.stale += 1;
-            if own
-                .iter()
-                .any(|(off, value)| f.words.get(&(fr.address + off)) == Some(&Some(*value)))
-            {
-                r.stale_own += 1;
-            }
+        let (mut any, mut own, mut at_root, mut foreign, mut absent) =
+            (false, false, false, false, 0);
+        let mut words = Vec::new();
+        for off in &offs {
+            let chain = t
+                .chains
+                .get(&(fr.class.clone(), *off))
+                .unwrap_or(&own_chain);
+            let root = chain.last().map(String::as_str);
+            let what = match f.words.get(&(fr.address + off)).copied().flatten() {
+                None => {
+                    absent += 1;
+                    "absent".to_string()
+                }
+                Some(w) => match class_of.get(&w) {
+                    Some(c) if *c == fr.class => {
+                        any = true;
+                        own = true;
+                        "own".to_string()
+                    }
+                    Some(c) if chain.iter().any(|x| x == c) => {
+                        any = true;
+                        if Some(*c) == root {
+                            at_root = true;
+                            format!("root:{c}")
+                        } else {
+                            format!("base:{c}")
+                        }
+                    }
+                    Some(_) => {
+                        foreign = true;
+                        "foreign".to_string()
+                    }
+                    None => "data".to_string(),
+                },
+            };
+            words.push(format!("{off:x}={what}"));
         }
+        r.freed_words
+            .push(format!("{}@{}: {}", fr.class, fr.storage, words.join(", ")));
+        if absent == offs.len() {
+            r.freed_absent += 1;
+        }
+        r.stale += usize::from(any);
+        r.stale_own += usize::from(own);
+        r.stale_root += usize::from(at_root);
+        r.foreign_vftable += usize::from(foreign);
         if block_with(fr.address, "free") {
             r.in_free += 1;
         } else if block_with(fr.address, "busy") {
@@ -1507,7 +1540,7 @@ mod tests {
         truth.vftables = vec![vt("Shape", 0x100), vt("Circle", 0x200), vt("Named", 0x300)];
         truth
             .chains
-            .insert("Circle".into(), vec!["Circle".into(), "Shape".into()]);
+            .insert(("Circle".into(), 0), vec!["Circle".into(), "Shape".into()]);
         truth.freed.push(FreedObject {
             address: HEAP + 0x1050,
             class: "Circle".into(),

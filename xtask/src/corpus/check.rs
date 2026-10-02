@@ -792,7 +792,7 @@ fn process_line(r: &compare::ProcessReport) -> String {
 
 fn objects_line(r: &compare::ObjectsReport) -> String {
     format!(
-        "{} live ({} with every vptr as recorded, {} changed, {} not captured; {}/{} heap objects inside a busy rdex block), {} freed ({} with a stale vptr surviving, {} of them the class's own; {} not captured; {} inside a free rdex block, {} inside a busy one), {}/{} decoys captured as written",
+        "{} live ({} with every vptr as recorded, {} changed, {} not captured; {}/{} heap objects inside a busy rdex block), {} freed ({} with a stale vptr of their destructor chain surviving: {} the class's own, {} the root's; {} with another class's vftable; {} not captured; {} inside a free rdex block, {} inside a busy one), {}/{} decoys captured as written\n       freed, word at each vfptr offset: {}",
         r.live,
         r.intact,
         r.changed,
@@ -802,11 +802,14 @@ fn objects_line(r: &compare::ObjectsReport) -> String {
         r.freed,
         r.stale,
         r.stale_own,
+        r.stale_root,
+        r.foreign_vftable,
         r.freed_absent,
         r.in_free,
         r.reused,
         r.decoys_captured,
-        r.decoys
+        r.decoys,
+        r.freed_words.join("; ")
     )
 }
 

@@ -496,7 +496,12 @@ static int write_truth(const char *path) {
         put_hex(v->value);
         puts_raw(",\"rva\":");
         put_hex(v->value - (ULONG_PTR)GetModuleHandleA(NULL));
-        puts_raw("}");
+        puts_raw(",\"chain\":[");
+        for (int c = 0; v->chain && c < WITNESS_MAX_CHAIN && v->chain[c]; c++) {
+            if (c) puts_raw(",");
+            put_string(v->chain[c]);
+        }
+        puts_raw("]}");
     }
 #endif
     puts_raw("],\n\"modules\":[");

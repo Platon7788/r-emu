@@ -150,8 +150,23 @@ template <class T> void live(const T *p, const char *storage) {
     for (int i = 0; i < o->vfptrs; i++) o->vf_value[i] = word_at(p, o->vf_offset[i]);
 }
 
-/* The vftables of a complete T, read from a temporary on the stack. */
-template <class T> __declspec(noinline) void vftables_of() {
+/* Each class's destructor chain, per vfptr (in vfptrs_of's order): the
+ * class, then every base whose destructor runs on that subobject, the
+ * root last. Each destructor leaves its own class's vftable in the object
+ * before the next runs, so a freed object's stale vptr is one of these. */
+typedef const char *const Chain[WITNESS_MAX_CHAIN];
+static Chain shape_chain[] = {{"Shape"}};
+static Chain circle_chain[] = {{"Circle", "Shape"}};
+static Chain rect_chain[] = {{"Rect", "Shape"}};
+static Chain named_chain[] = {{"Named"}};
+static Chain widget_chain[] = {{"Widget", "Shape"}, {"Widget", "Named"}};
+static Chain counted_chain[] = {{"Counted"}};
+static Chain gadget_chain[] = {{"Gadget", "Widget", "Shape"}, {"Gadget", "Widget", "Named"}, {"Gadget", "Counted"}};
+static Chain bigshape_chain[] = {{"BigShape", "Shape"}};
+
+/* The vftables of a complete T, read from a temporary on the stack, and
+ * the destructor chain of each of its vfptrs. */
+template <class T> __declspec(noinline) void vftables_of(const Chain *chains) {
     T t;
     ULONG_PTR offsets[WITNESS_MAX_VFPTRS];
     int n = vfptrs_of(&t, offsets);
@@ -160,6 +175,7 @@ template <class T> __declspec(noinline) void vftables_of() {
         v->cls = T::kName;
         v->offset = offsets[i];
         v->value = word_at(&t, offsets[i]);
+        v->chain = chains[i];
     }
 }
 
@@ -237,14 +253,14 @@ __declspec(noinline) int park_in_this_frame(int (*park)(void)) {
 } // namespace
 
 extern "C" int witness_objects_park(int (*park)(void)) {
-    vftables_of<Shape>();
-    vftables_of<Circle>();
-    vftables_of<Rect>();
-    vftables_of<Named>();
-    vftables_of<Widget>();
-    vftables_of<Counted>();
-    vftables_of<Gadget>();
-    vftables_of<BigShape>();
+    vftables_of<Shape>(shape_chain);
+    vftables_of<Circle>(circle_chain);
+    vftables_of<Rect>(rect_chain);
+    vftables_of<Named>(named_chain);
+    vftables_of<Widget>(widget_chain);
+    vftables_of<Counted>(counted_chain);
+    vftables_of<Gadget>(gadget_chain);
+    vftables_of<BigShape>(bigshape_chain);
     global("g_circle", &g_circle);
     global("g_widget", &g_widget);
     global("g_gadget", &g_gadget);
@@ -261,6 +277,9 @@ extern "C" int witness_objects_park(int (*park)(void)) {
     /* Interleaved with frees, so the freed blocks lie among live ones. */
     on_heap<Circle>();
     delete_from_heap<Circle>();
+    /* The root class itself, freed: its stale vptr can only be its own. */
+    on_heap<Rect>();
+    delete_from_heap<Shape>();
     on_heap<Rect>();
     on_heap<Widget>();
     delete_from_heap<Widget>();
