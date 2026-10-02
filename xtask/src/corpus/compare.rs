@@ -1,0 +1,742 @@
+//! The comparators of `cargo xtask corpus-check` (task DUMP-CORPUS). Each
+//! takes facts and a truth and returns counts; none of them prints an
+//! address. Every one is held, in the tests below, to report a difference
+//! injected into otherwise equal inputs: a comparator that cannot fail is
+//! the defect this project ranks worst.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::cdb::{CdbHeap, CdbHeapKind, CdbState};
+use super::dumpfacts::{BlockFact, Facts};
+use super::truth::{Truth, WalkEntry};
+
+pub(crate) const PAGE: u64 = 0x1000;
+
+/// rdex's heap walk of a dump against the witness's own `HeapWalk`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct TruthReport {
+    pub heaps_listed: usize,
+    pub heaps_missing: usize,
+    pub blocks_compared: usize,
+    pub blocks_matched: usize,
+    pub state_differs: usize,
+    pub size_differs: usize,
+    pub missing_in_rdex: usize,
+    pub extra_in_rdex: usize,
+    /// Blocks that changed between the walk and the walk after release:
+    /// left out, counted.
+    pub unstable: usize,
+}
+
+impl TruthReport {
+    pub(crate) fn differences(&self) -> usize {
+        self.heaps_missing
+            + self.state_differs
+            + self.size_differs
+            + self.missing_in_rdex
+            + self.extra_in_rdex
+    }
+}
+
+/// The width of the world a truth describes.
+pub(crate) fn truth_width(truth: &Truth) -> u8 {
+    if truth.pointer_bytes == 8 { 64 } else { 32 }
+}
+
+/// Every block HeapWalk listed is a block of rdex's walk with the same
+/// program address, state and size; every block rdex proved a program
+/// range for is one HeapWalk listed. Blocks that changed between the walk
+/// and the walk after release are left out and counted. A segment heap's
+/// free blocks are not compared (HeapWalk lists its busy blocks only), as
+/// in `rdex/tests/heap_host_oracle.rs`.
+pub(crate) fn rdex_vs_truth(facts: &Facts, truth: &Truth) -> TruthReport {
+    let width = truth_width(truth);
+    let mut r = TruthReport::default();
+    let key = |e: &WalkEntry| (e.heap, e.data, e.size, e.flags);
+    let after: BTreeSet<_> = truth.walk_after.iter().map(key).collect();
+    for &handle in &truth.heaps {
+        r.heaps_listed += 1;
+        let Some(heap) = facts
+            .heaps
+            .iter()
+            .find(|h| h.width == width && h.base == handle)
+        else {
+            r.heaps_missing += 1;
+            continue;
+        };
+        let blocks_of = |entries: &[WalkEntry]| -> BTreeSet<u64> {
+            entries
+                .iter()
+                .filter(|e| e.heap == handle && e.is_block())
+                .map(|e| e.data)
+                .collect()
+        };
+        let before = blocks_of(&truth.walk);
+        let mut moved: BTreeSet<u64> = truth
+            .walk
+            .iter()
+            .filter(|e| e.heap == handle && e.is_block() && !after.contains(&key(e)))
+            .map(|e| e.data)
+            .collect();
+        moved.extend(
+            blocks_of(&truth.walk_after)
+                .into_iter()
+                .filter(|d| !before.contains(d)),
+        );
+        r.unstable += moved.len();
+        let theirs: BTreeMap<u64, &WalkEntry> = truth
+            .walk
+            .iter()
+            .filter(|e| e.heap == handle && e.is_block() && !moved.contains(&e.data))
+            .map(|e| (e.data, e))
+            .collect();
+        let segment = heap.kind == "Segment";
+        let mine: BTreeMap<u64, &BlockFact> = facts
+            .blocks
+            .iter()
+            .filter(|b| b.width == width && b.heap == handle)
+            .filter(|b| b.state == "busy" || (!segment && b.state == "free"))
+            .filter_map(|b| b.user.map(|u| (u, b)))
+            .collect();
+        for (data, entry) in &theirs {
+            match mine.get(data) {
+                None => r.missing_in_rdex += 1,
+                Some(b) => {
+                    r.blocks_compared += 1;
+                    if (b.state == "busy") != entry.is_busy() {
+                        r.state_differs += 1;
+                    } else if b.user_size != Some(entry.size) {
+                        r.size_differs += 1;
+                    } else {
+                        r.blocks_matched += 1;
+                    }
+                }
+            }
+        }
+        r.extra_in_rdex += mine
+            .keys()
+            .filter(|u| !theirs.contains_key(u) && !moved.contains(u))
+            .count();
+    }
+    r
+}
+
+/// rdex's heap walk against cdb's `!heap -hl` of the same dump.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct CdbReport {
+    pub heaps_compared: usize,
+    /// Heaps cdb listed that rdex did not walk.
+    pub heaps_only_cdb: usize,
+    /// Heaps rdex walked that cdb did not list.
+    pub heaps_only_rdex: usize,
+    /// Named skips: `(reason, heaps)`.
+    pub skipped: BTreeMap<String, usize>,
+    pub blocks_matched: usize,
+    pub state_differs: usize,
+    pub size_differs: usize,
+    pub only_rdex: usize,
+    pub only_cdb: usize,
+    /// cdb's own "unable to read" lines and unknown lines.
+    pub cdb_read_errors: usize,
+    pub cdb_unparsed: usize,
+    /// `(rdex state, cdb state) -> count` for every state difference.
+    pub state_pairs: BTreeMap<(String, String), usize>,
+    /// `(rdex origin, side) -> count` for blocks only one side has.
+    pub one_sided: BTreeMap<(String, &'static str), usize>,
+}
+
+impl CdbReport {
+    pub(crate) fn differences(&self) -> usize {
+        self.heaps_only_cdb
+            + self.heaps_only_rdex
+            + self.state_differs
+            + self.size_differs
+            + self.only_rdex
+            + self.only_cdb
+    }
+}
+
+/// cdb's name for a block's state, from rdex's.
+fn as_cdb_state(state: &str) -> CdbState {
+    match state {
+        "busy" => CdbState::Busy,
+        "free" => CdbState::Free,
+        _ => CdbState::Internal,
+    }
+}
+
+/// Every heap cdb listed and walked is compared block by block, keyed by
+/// the block's first byte (both print the header's address): the state
+/// (rdex's internal kinds are cdb's `Internal`) and the allocator's size.
+/// A heap cdb listed as a segment heap, or whose walk is a named skip, is
+/// counted under its reason and compared not at all.
+pub(crate) fn rdex_vs_cdb(
+    facts: &Facts,
+    listed: &[(u64, CdbHeapKind)],
+    walk: &BTreeMap<u64, CdbHeap>,
+) -> CdbReport {
+    let mut r = CdbReport::default();
+    let mut worlds = BTreeSet::new();
+    for &(base, kind) in listed {
+        let rdex_heap = facts.heaps.iter().find(|h| h.base == base);
+        if let Some(h) = rdex_heap {
+            worlds.insert(h.width);
+        }
+        if kind == CdbHeapKind::Segment {
+            *r.skipped
+                .entry("a segment heap: `!heap -hl` lists the NT heap only".into())
+                .or_default() += 1;
+            continue;
+        }
+        let Some(theirs) = walk.get(&base) else {
+            *r.skipped
+                .entry("listed by `!heap`, not walked".into())
+                .or_default() += 1;
+            continue;
+        };
+        if let Some(reason) = &theirs.skip {
+            *r.skipped.entry(reason.clone()).or_default() += 1;
+            continue;
+        }
+        let Some(heap) = rdex_heap else {
+            r.heaps_only_cdb += 1;
+            continue;
+        };
+        r.heaps_compared += 1;
+        r.cdb_read_errors += theirs.read_errors;
+        r.cdb_unparsed += theirs.unparsed;
+        let mine: BTreeMap<u64, &BlockFact> = facts
+            .blocks
+            .iter()
+            .filter(|b| b.width == heap.width && b.heap == base)
+            .map(|b| (b.address, b))
+            .collect();
+        let cdb_blocks: BTreeMap<u64, _> = theirs.blocks.iter().map(|b| (b.address, b)).collect();
+        for (address, b) in &mine {
+            match cdb_blocks.get(address) {
+                None => {
+                    r.only_rdex += 1;
+                    *r.one_sided.entry((b.origin.clone(), "rdex")).or_default() += 1;
+                }
+                Some(c) => {
+                    if as_cdb_state(&b.state) != c.state {
+                        r.state_differs += 1;
+                        *r.state_pairs
+                            .entry((b.state.clone(), format!("{:?}", c.state)))
+                            .or_default() += 1;
+                    } else if b.size != c.size {
+                        r.size_differs += 1;
+                    } else {
+                        r.blocks_matched += 1;
+                    }
+                }
+            }
+        }
+        for (address, c) in &cdb_blocks {
+            if !mine.contains_key(address) {
+                r.only_cdb += 1;
+                *r.one_sided
+                    .entry((format!("{:?}", c.origin).to_ascii_lowercase(), "cdb"))
+                    .or_default() += 1;
+            }
+        }
+    }
+    // rdex's heaps of the world cdb walked that cdb did not list.
+    let bases: BTreeSet<u64> = listed.iter().map(|&(b, _)| b).collect();
+    r.heaps_only_rdex = facts
+        .heaps
+        .iter()
+        .filter(|h| worlds.contains(&h.width) && !bases.contains(&h.base))
+        .count();
+    r
+}
+
+/// One writer against the others of the same park.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct WriterReport {
+    pub label: String,
+    pub pages: usize,
+    /// Pages this writer has that no other writer of the park has.
+    pub pages_only_here: usize,
+    /// Pages of the union of all writers this one lacks.
+    pub pages_lacking: usize,
+    /// Streams (by type) other writers have and this one lacks.
+    pub streams_lacking: BTreeSet<u32>,
+    /// Streams this one has and no other has.
+    pub streams_only_here: BTreeSet<u32>,
+    /// Whole pages this writer wrote as zero that both brackets captured
+    /// whole, equal and non-zero.
+    pub suspected_fabricated_zero: usize,
+    /// Zero pages here whose brackets differ: left out, counted.
+    pub zero_unstable: usize,
+    /// Module identity fields that differ from the reference writer:
+    /// `field -> modules`.
+    pub module_fields_differ: BTreeMap<&'static str, usize>,
+    /// Modules the reference lists and this writer does not.
+    pub modules_lacking: usize,
+}
+
+impl WriterReport {
+    pub(crate) fn differences(&self) -> usize {
+        self.suspected_fabricated_zero
+            + self.module_fields_differ.values().sum::<usize>()
+            + self.modules_lacking
+    }
+}
+
+/// Each writer of one park against the others: the pages and streams it
+/// alone has and the ones it lacks; its zero pages that both brackets
+/// (full-memory dumps before and after it) captured whole, equal and
+/// non-zero (a page that moved between the brackets is counted apart, never
+/// as fabricated); and its module identities against `reference`'s.
+pub(crate) fn writers(
+    all: &[(String, &Facts)],
+    bracket: (&Facts, &Facts),
+    reference: &Facts,
+) -> Vec<WriterReport> {
+    let mut page_holders: BTreeMap<u64, usize> = BTreeMap::new();
+    let mut stream_holders: BTreeMap<u32, usize> = BTreeMap::new();
+    for (_, f) in all {
+        for (&page, p) in &f.pages {
+            if p.captured > 0 {
+                *page_holders.entry(page).or_default() += 1;
+            }
+        }
+        for &t in f.streams.keys() {
+            *stream_holders.entry(t).or_default() += 1;
+        }
+    }
+    let (before, after) = bracket;
+    all.iter()
+        .map(|(label, f)| {
+            let mut r = WriterReport {
+                label: label.clone(),
+                pages: f.pages.values().filter(|p| p.captured > 0).count(),
+                ..WriterReport::default()
+            };
+            r.pages_only_here = f
+                .pages
+                .iter()
+                .filter(|(page, p)| p.captured > 0 && page_holders.get(page) == Some(&1))
+                .count();
+            r.pages_lacking = page_holders.len() - r.pages;
+            for (&t, &holders) in &stream_holders {
+                let here = f.streams.contains_key(&t);
+                if !here {
+                    r.streams_lacking.insert(t);
+                } else if holders == 1 && all.len() > 1 {
+                    r.streams_only_here.insert(t);
+                }
+            }
+            for (page, p) in &f.pages {
+                if p.captured != PAGE || !p.zero {
+                    continue;
+                }
+                let (Some(a), Some(b)) = (before.pages.get(page), after.pages.get(page)) else {
+                    continue;
+                };
+                if a.captured != PAGE || b.captured != PAGE {
+                    continue;
+                }
+                if a.hash != b.hash || a.zero != b.zero {
+                    r.zero_unstable += 1;
+                } else if !a.zero {
+                    r.suspected_fabricated_zero += 1;
+                }
+            }
+            for m in &reference.modules {
+                let Some(here) = f.modules.iter().find(|x| x.base == m.base) else {
+                    r.modules_lacking += 1;
+                    continue;
+                };
+                let fields: [(&'static str, bool); 5] = [
+                    ("size", here.size != m.size),
+                    ("timestamp", here.timestamp != m.timestamp),
+                    ("checksum", here.checksum != m.checksum),
+                    ("debug_id", here.debug_id != m.debug_id),
+                    ("debug_file", here.debug_file != m.debug_file),
+                ];
+                for (name, differs) in fields {
+                    if differs {
+                        *r.module_fields_differ.entry(name).or_default() += 1;
+                    }
+                }
+            }
+            r
+        })
+        .collect()
+}
+
+/// The stability pair: two dumps a second apart by one writer.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct StabilityReport {
+    pub heaps_differ: usize,
+    pub blocks_compared: usize,
+    pub blocks_differ: usize,
+    /// Whole pages captured by both whose bytes differ (information: the
+    /// clock page and the writer's own effects move).
+    pub pages_differ: usize,
+}
+
+pub(crate) fn stability(a: &Facts, b: &Facts) -> StabilityReport {
+    let heaps = |f: &Facts| -> BTreeSet<(u8, u64, String)> {
+        f.heaps
+            .iter()
+            .map(|h| (h.width, h.base, h.kind.clone()))
+            .collect()
+    };
+    type BlockValue = (u64, String, Option<u64>, Option<u64>);
+    let blocks = |f: &Facts| -> BTreeMap<(u8, u64, u64), BlockValue> {
+        f.blocks
+            .iter()
+            .map(|x| {
+                (
+                    (x.width, x.heap, x.address),
+                    (x.size, x.state.clone(), x.user, x.user_size),
+                )
+            })
+            .collect()
+    };
+    let (ha, hb) = (heaps(a), heaps(b));
+    let (ba, bb) = (blocks(a), blocks(b));
+    let mut r = StabilityReport {
+        heaps_differ: ha.symmetric_difference(&hb).count(),
+        ..StabilityReport::default()
+    };
+    for (k, v) in &ba {
+        match bb.get(k) {
+            Some(w) => {
+                r.blocks_compared += 1;
+                if v != w {
+                    r.blocks_differ += 1;
+                }
+            }
+            None => r.blocks_differ += 1,
+        }
+    }
+    r.blocks_differ += bb.keys().filter(|k| !ba.contains_key(k)).count();
+    r.pages_differ = a
+        .pages
+        .iter()
+        .filter(|(page, p)| {
+            b.pages.get(page).is_some_and(|q| {
+                p.captured == PAGE && q.captured == PAGE && (p.hash != q.hash || p.zero != q.zero)
+            })
+        })
+        .count();
+    r
+}
+
+/// FNV-1a 64 of a page of zeros: what `corpus_facts` writes for one.
+pub(crate) fn zero_page_hash() -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for _ in 0..PAGE {
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+/// A known difference to inject into live facts, to show each comparator
+/// reports it (`corpus-check --inject <kind>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Injection {
+    DropBlock,
+    FlipState,
+    ZeroPage,
+    DropStream,
+    ChangeCv,
+}
+
+impl Injection {
+    pub(crate) const ALL: [Injection; 5] = [
+        Injection::DropBlock,
+        Injection::FlipState,
+        Injection::ZeroPage,
+        Injection::DropStream,
+        Injection::ChangeCv,
+    ];
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Injection::DropBlock => "drop-block",
+            Injection::FlipState => "flip-state",
+            Injection::ZeroPage => "zero-page",
+            Injection::DropStream => "drop-stream",
+            Injection::ChangeCv => "change-cv",
+        }
+    }
+
+    pub(crate) fn parse(s: &str) -> Option<Injection> {
+        Injection::ALL.into_iter().find(|i| i.name() == s)
+    }
+}
+
+/// Apply `what` to `facts`, choosing the first eligible fact; `bracket` is
+/// the reference a zeroed page must be non-zero in. Returns what was
+/// changed, or `None` when nothing was eligible (a named outcome, not a
+/// silent pass).
+pub(crate) fn inject(
+    what: Injection,
+    facts: &mut Facts,
+    bracket: Option<&Facts>,
+) -> Option<String> {
+    match what {
+        Injection::DropBlock => {
+            let i = facts
+                .blocks
+                .iter()
+                .position(|b| b.state == "busy" && b.user.is_some())?;
+            let b = facts.blocks.remove(i);
+            Some(format!("dropped a busy {} block", b.origin))
+        }
+        Injection::FlipState => {
+            let b = facts
+                .blocks
+                .iter_mut()
+                .find(|b| (b.state == "busy" || b.state == "free") && b.user.is_some())?;
+            b.state = if b.state == "busy" { "free" } else { "busy" }.into();
+            Some(format!("flipped a {} block to {}", b.origin, b.state))
+        }
+        Injection::ZeroPage => {
+            let page = facts
+                .pages
+                .iter()
+                .find(|(addr, p)| {
+                    p.captured == PAGE
+                        && !p.zero
+                        && bracket.is_none_or(|br| {
+                            br.pages.get(addr).is_some_and(|q| {
+                                q.captured == PAGE && !q.zero && q.hash == p.hash
+                            })
+                        })
+                })
+                .map(|(&addr, _)| addr)?;
+            let p = facts.pages.get_mut(&page)?;
+            p.zero = true;
+            p.hash = zero_page_hash();
+            Some("zeroed a whole non-zero page".to_string())
+        }
+        Injection::DropStream => {
+            let t = *facts.streams.keys().next()?;
+            facts.streams.remove(&t);
+            Some(format!("dropped stream type {t}"))
+        }
+        Injection::ChangeCv => {
+            let m = facts.modules.iter_mut().find(|m| m.debug_id != "-")?;
+            m.debug_id.push('X');
+            Some("changed one module's CodeView identity".to_string())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::corpus::cdb::{CdbBlock, CdbOrigin};
+    use crate::corpus::dumpfacts::{HeapFact, ModuleFact, Page};
+    use crate::corpus::truth::PROCESS_HEAP_ENTRY_BUSY;
+
+    const HEAP: u64 = 0x50_0000;
+
+    /// A heap of three back-end blocks (busy, free, busy) as rdex, cdb and
+    /// HeapWalk each see it; two writers and two brackets with equal pages.
+    fn world() -> (Facts, Truth, Vec<(u64, CdbHeapKind)>, BTreeMap<u64, CdbHeap>) {
+        let mut f = Facts {
+            sha256: "00".into(),
+            view: "native".into(),
+            ..Facts::default()
+        };
+        f.heaps.push(HeapFact {
+            width: 64,
+            base: HEAP,
+            kind: "Nt".into(),
+            front_end: "None".into(),
+            discovery: "HeapList".into(),
+        });
+        let blocks = [(0x1000u64, 0x40u64, "busy", 0x30u64), (0x1040, 0x80, "free", 0x60), (0x10c0, 0x20, "busy", 0x8)];
+        for (off, size, state, user_size) in blocks {
+            f.blocks.push(BlockFact {
+                width: 64,
+                heap: HEAP,
+                address: HEAP + off,
+                user: Some(HEAP + off + 0x10),
+                user_size: Some(user_size),
+                size,
+                state: state.into(),
+                origin: "backend".into(),
+            });
+        }
+        for p in 0..4u64 {
+            f.pages.insert(
+                0x7000_0000 + p * PAGE,
+                Page {
+                    captured: PAGE,
+                    zero: false,
+                    hash: 0x1111 * (p + 1),
+                },
+            );
+        }
+        f.streams.insert(3, 0x100);
+        f.streams.insert(4, 0x200);
+        f.modules.push(ModuleFact {
+            base: 0x40_0000,
+            size: 0x1000,
+            timestamp: 5,
+            checksum: 0,
+            debug_id: "ID1".into(),
+            debug_file: "w.pdb".into(),
+            name: "w.exe".into(),
+        });
+        let walk: Vec<WalkEntry> = blocks
+            .iter()
+            .map(|&(off, _, state, user_size)| WalkEntry {
+                heap: HEAP,
+                data: HEAP + off + 0x10,
+                size: user_size,
+                overhead: 0,
+                flags: if state == "busy" { PROCESS_HEAP_ENTRY_BUSY } else { 0 },
+            })
+            .collect();
+        let truth = Truth {
+            arch: "x64".into(),
+            pointer_bytes: 8,
+            pid: 1,
+            image_base: 0x40_0000,
+            heaps: vec![HEAP],
+            walk: walk.clone(),
+            walk_after: walk,
+            objects: vec![],
+            freed: vec![],
+            globals: vec![],
+            decoys: vec![],
+            modules: vec![],
+            threads: vec![1],
+            threads_after: vec![1],
+        };
+        let cdb_heap = CdbHeap {
+            blocks: blocks
+                .iter()
+                .map(|&(off, size, state, user_size)| CdbBlock {
+                    address: HEAP + off,
+                    size,
+                    state: if state == "busy" { CdbState::Busy } else { CdbState::Free },
+                    origin: CdbOrigin::Backend,
+                    requested: (state == "busy").then_some(user_size),
+                })
+                .collect(),
+            ..CdbHeap::default()
+        };
+        let mut walk_map = BTreeMap::new();
+        walk_map.insert(HEAP, cdb_heap);
+        (f, truth, vec![(HEAP, CdbHeapKind::Nt)], walk_map)
+    }
+
+    #[test]
+    fn equal_inputs_compare_clean_and_are_not_vacuous() {
+        let (f, truth, listed, walk) = world();
+        let t = rdex_vs_truth(&f, &truth);
+        assert_eq!(t.differences(), 0, "{t:?}");
+        assert_eq!(t.blocks_matched, 3, "the comparison compared: {t:?}");
+        let c = rdex_vs_cdb(&f, &listed, &walk);
+        assert_eq!(c.differences(), 0, "{c:?}");
+        assert_eq!(c.blocks_matched, 3, "{c:?}");
+        let w = writers(&[("a".into(), &f), ("b".into(), &f)], (&f, &f), &f);
+        assert_eq!(w.len(), 2);
+        assert!(w.iter().all(|r| r.differences() == 0 && r.pages == 4), "{w:?}");
+        let s = stability(&f, &f);
+        assert_eq!((s.blocks_differ, s.heaps_differ, s.blocks_compared), (0, 0, 3), "{s:?}");
+    }
+
+    #[test]
+    fn a_dropped_block_is_reported_by_every_heap_comparator() {
+        let (mut f, truth, listed, walk) = world();
+        let base = f.clone();
+        assert!(inject(Injection::DropBlock, &mut f, None).is_some());
+        assert_eq!(rdex_vs_truth(&f, &truth).missing_in_rdex, 1);
+        assert_eq!(rdex_vs_cdb(&f, &listed, &walk).only_cdb, 1);
+        assert_eq!(stability(&base, &f).blocks_differ, 1);
+    }
+
+    #[test]
+    fn a_flipped_state_is_reported_by_every_heap_comparator() {
+        let (mut f, truth, listed, walk) = world();
+        let base = f.clone();
+        assert!(inject(Injection::FlipState, &mut f, None).is_some());
+        assert_eq!(rdex_vs_truth(&f, &truth).state_differs, 1);
+        let c = rdex_vs_cdb(&f, &listed, &walk);
+        assert_eq!(c.state_differs, 1, "{c:?}");
+        assert_eq!(c.state_pairs.values().sum::<usize>(), 1);
+        assert_eq!(stability(&base, &f).blocks_differ, 1);
+    }
+
+    #[test]
+    fn a_zeroed_page_is_a_suspected_fabrication_only_when_its_brackets_agree() {
+        let (f, ..) = world();
+        let mut zeroed = f.clone();
+        assert!(inject(Injection::ZeroPage, &mut zeroed, Some(&f)).is_some());
+        let w = writers(&[("full".into(), &f), ("zeroed".into(), &zeroed)], (&f, &f), &f);
+        let r = w.iter().find(|r| r.label == "zeroed").unwrap();
+        assert_eq!(r.suspected_fabricated_zero, 1, "{r:?}");
+        assert_eq!(r.zero_unstable, 0);
+        // The same zero page with brackets that disagree: unstable, not
+        // fabricated.
+        let mut moved = f.clone();
+        let page = *zeroed.pages.iter().find(|(_, p)| p.zero).unwrap().0;
+        moved.pages.get_mut(&page).unwrap().hash ^= 1;
+        let w = writers(&[("full".into(), &f), ("zeroed".into(), &zeroed)], (&f, &moved), &f);
+        let r = w.iter().find(|r| r.label == "zeroed").unwrap();
+        assert_eq!((r.suspected_fabricated_zero, r.zero_unstable), (0, 1), "{r:?}");
+    }
+
+    #[test]
+    fn a_dropped_stream_and_a_changed_cv_record_are_reported() {
+        let (f, ..) = world();
+        let mut g = f.clone();
+        assert!(inject(Injection::DropStream, &mut g, None).is_some());
+        assert!(inject(Injection::ChangeCv, &mut g, None).is_some());
+        let w = writers(&[("a".into(), &f), ("b".into(), &g)], (&f, &f), &f);
+        let b = w.iter().find(|r| r.label == "b").unwrap();
+        assert_eq!(b.streams_lacking.len(), 1, "{b:?}");
+        assert_eq!(b.module_fields_differ.get("debug_id"), Some(&1), "{b:?}");
+        let a = w.iter().find(|r| r.label == "a").unwrap();
+        assert_eq!(a.streams_only_here.len(), 1, "{a:?}");
+    }
+
+    #[test]
+    fn missing_pages_and_heaps_are_counted() {
+        let (f, truth, listed, walk) = world();
+        let mut g = f.clone();
+        let first = *g.pages.keys().next().unwrap();
+        g.pages.remove(&first);
+        let w = writers(&[("a".into(), &f), ("b".into(), &g)], (&f, &f), &f);
+        assert_eq!(w.iter().find(|r| r.label == "b").unwrap().pages_lacking, 1);
+        assert_eq!(w.iter().find(|r| r.label == "a").unwrap().pages_only_here, 1);
+        let mut h = f.clone();
+        h.heaps.clear();
+        h.blocks.clear();
+        assert_eq!(rdex_vs_truth(&h, &truth).heaps_missing, 1);
+        assert_eq!(rdex_vs_cdb(&h, &listed, &walk).heaps_only_cdb, 1);
+    }
+
+    #[test]
+    fn a_heap_cdb_cannot_walk_is_a_named_skip_not_a_pass() {
+        let (f, _, _, mut walk) = world();
+        walk.get_mut(&HEAP).unwrap().skip = Some("a segment heap".into());
+        let c = rdex_vs_cdb(&f, &[(HEAP, CdbHeapKind::Nt)], &walk);
+        assert_eq!(c.skipped.get("a segment heap"), Some(&1), "{c:?}");
+        assert_eq!(c.heaps_compared, 0);
+        assert_eq!(c.blocks_matched, 0);
+        let listed_segment = rdex_vs_cdb(&f, &[(HEAP, CdbHeapKind::Segment)], &BTreeMap::new());
+        assert_eq!(listed_segment.skipped.values().sum::<usize>(), 1, "{listed_segment:?}");
+    }
+
+    #[test]
+    fn an_unstable_block_is_left_out_and_counted() {
+        let (f, mut truth, ..) = world();
+        truth.walk_after[0].size += 1;
+        let t = rdex_vs_truth(&f, &truth);
+        assert_eq!(t.unstable, 1);
+        assert_eq!(t.blocks_matched, 2);
+        assert_eq!(t.differences(), 0, "{t:?}");
+    }
+}

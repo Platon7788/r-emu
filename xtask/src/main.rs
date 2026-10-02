@@ -34,6 +34,7 @@
 
 mod bench;
 mod class_eval;
+mod corpus;
 mod coverage;
 mod demangle_eval;
 mod demangle_witness;
