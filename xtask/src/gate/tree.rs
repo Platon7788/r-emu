@@ -595,6 +595,13 @@ mod tests {
             "rdex/tests/class_witness/replay.expected",
             "rdex/tests/class_witness/manifest.tsv",
             "rdex/tests/class_witness/bin/witness-x86-nogr-o2.bin",
+            // Task DUMP-CORPUS: the cdb text and the truth excerpt the
+            // corpus tests include, and the committed matrix spec.
+            "xtask/src/corpus/fixtures/cdb_heap_list.txt",
+            "xtask/src/corpus/fixtures/cdb_heap_list_lmvm.txt",
+            "xtask/src/corpus/fixtures/cdb_heap_walk.txt",
+            "xtask/src/corpus/fixtures/truth_excerpt.json",
+            "rdex/tests/dump_corpus/matrix.tsv",
         ] {
             assert!(
                 tree.files.iter().any(|(rel, _)| rel == want),
