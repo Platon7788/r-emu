@@ -630,6 +630,57 @@ mod tests {
         );
     }
 
+    /// A captured page above 4 GiB (where no TEB32 can be, so only the TEB64
+    /// word is read) that does not name itself is not a TEB, and is not
+    /// "not captured": the presented-TEB door must refuse it rather than
+    /// hand it on as recorded.
+    #[test]
+    fn a_captured_page_above_4_gib_that_names_nothing_is_not_a_teb() {
+        let mut memory = OwnedMemory::new();
+        let teb = 0x1_0000_0000u64;
+        memory
+            .map(teb, 0x1000, Permission::READ | Permission::WRITE)
+            .unwrap();
+        let refused = TebRefusal::NotATeb { thread_id: 1, teb };
+        assert_eq!(classify(&memory, 1, teb), Err(refused));
+        assert_eq!(
+            presented_teb(&memory, 1, teb, TebWidth::Bits64),
+            Err(refused)
+        );
+    }
+
+    /// A refusal's sentence names the width it is about and what was
+    /// found, so a consumer that shows it says which world and why.
+    #[test]
+    fn every_refusal_says_which_width_and_why() {
+        assert_eq!((TebWidth::Bits32.bits(), TebWidth::Bits64.bits()), (32, 64));
+        let sibling = TebRefusal::SiblingNotProven {
+            thread_id: 7,
+            listed: TEB64,
+            listed_width: TebWidth::Bits64,
+            sibling: Some(TEB32),
+        }
+        .to_string();
+        assert!(
+            sibling.contains("is a 64-bit TEB") && sibling.contains("the 32-bit TEB"),
+            "{sibling}"
+        );
+        let absent = TebRefusal::NoSuchWorld {
+            width: TebWidth::Bits64,
+        }
+        .to_string();
+        assert!(absent.contains("no 64-bit world"), "{absent}");
+        let uncaptured = TebRefusal::NotCaptured {
+            thread_id: 7,
+            teb: TEB32,
+        }
+        .to_string();
+        assert!(
+            uncaptured.contains("thread 7") && uncaptured.contains("not captured"),
+            "{uncaptured}"
+        );
+    }
+
     #[test]
     fn no_threads_is_its_own_refusal() {
         let blocks = environment_blocks(&wow64(), &[], Some(TebWidth::Bits32));
