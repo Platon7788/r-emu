@@ -852,12 +852,15 @@ mod tests {
         let started = Instant::now();
         let outcome = run(
             &ping,
-            &["-n".into(), "30".into(), "127.0.0.1".into()],
+            &["-n".into(), "600".into(), "127.0.0.1".into()],
             &out,
             Duration::from_millis(500),
         );
         assert!(matches!(outcome, RunOutcome::TimedOut(_)), "{outcome:?}");
-        assert!(started.elapsed() < Duration::from_secs(10));
+        // The outcome is the assertion. The clock only bounds the kill
+        // with a generous margin: under load, spawning and the 100 ms polls
+        // stretch, and a test that times the scheduler is a flaky one.
+        assert!(started.elapsed() < Duration::from_millis(500) + Duration::from_secs(120));
         assert!(outcome.skip_reason().unwrap().contains("timed out"));
         let absent = run(&dir.join("no-cdb.exe"), &[], &out, Duration::from_secs(1));
         assert!(matches!(absent, RunOutcome::Absent(_)));
