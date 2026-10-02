@@ -70,7 +70,7 @@ The strongest case for B: on ordinary NT-heap programs it is nearly as precise a
 ## Measurement plan (what "stronger results" means)
 1. **Extend the witness first, red before green.** Add arrays from `new[]`, a pool allocator (UE-style), embedded polymorphic members, multiple and virtual inheritance, a thread parked inside a constructor and one inside a destructor, objects referenced only from registers, and orphaned (leaked) objects.
 2. **Report per state and per location**, from `corpus-check`: precision, recall and stale accuracy, plus the class exactness rate (exact versus at-least-X).
-3. **Real targets.** Compare the `UObject` census against `GObjObjects` on L2Reborn, AdenLand and a UT2004 dump the owner takes on request. Counts only.
+3. **Real targets.** Compare the `UObject` census against `GObjObjects` on L2Reborn and AdenLand, counts only. These dumps are already here, and both carry the `Core.dll` export. A UT2004 dump is **optional** (owner, 2026-10-02). It would add the x64 width, a third truth from `obj list`, and a Vex0r-versus-standard comparison on a UE process. K2 does not wait for it.
 4. **Writer sensitivity.** Rerun the corpus matrix to show how each writer's losses (PrivateReadWrite, the 32-bit WOW64 writer) move the numbers. That shows the owner what Vex0r must capture.
 5. **Cost.** One scan of AdenLand (1.3 GB) and L2Reborn (1.6 GB) at release speed, with cancel latency.
 
