@@ -779,12 +779,15 @@ fn walk_large(r: &Reader<'_>, heap: &mut Heap, budget: &mut usize, claims: &mut 
         return;
     }
     let mut stack = vec![root];
-    let mut seen = std::collections::HashSet::new();
+    let mut visited = 0usize;
     while let Some(node) = stack.pop() {
         if node == 0 {
             continue;
         }
-        if seen.len() >= MAX_HEAP_LIST_NODES || !seen.insert(node) || !claims.claim_node(node) {
+        // A node met twice, here or on another list of the walk, is claimed
+        // already.
+        visited += 1;
+        if visited > MAX_HEAP_LIST_NODES || !claims.claim_node(node) {
             refuse(heap, Some(node), HeapRefusalReason::ListBroken);
             return;
         }

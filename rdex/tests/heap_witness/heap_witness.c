@@ -44,6 +44,7 @@ typedef struct {
 } Entry;
 
 static Entry entries[MAX_ENTRIES];
+static Entry after[MAX_ENTRIES];
 static HANDLE heaps[MAX_HEAPS];
 static char line[512];
 
@@ -91,6 +92,29 @@ static void fill(HANDLE heap, const SIZE_T *sizes, int count, int rounds, void *
 }
 
 static void *kept_blocks[100000];
+
+/* Every heap's HeapWalk into `out`, at most MAX_ENTRIES: its count. */
+static int walk(Entry *out, DWORD heap_count) {
+    int n = 0;
+    for (DWORD h = 0; h < heap_count; h++) {
+        PROCESS_HEAP_ENTRY e;
+        e.lpData = NULL;
+        while (n < MAX_ENTRIES && HeapWalk(heaps[h], &e)) {
+            Entry *x = &out[n++];
+            x->heap = (ULONG_PTR)heaps[h];
+            x->data = (ULONG_PTR)e.lpData;
+            x->size = e.cbData;
+            x->overhead = e.cbOverhead;
+            x->region_index = e.iRegionIndex;
+            x->flags = e.wFlags;
+            x->committed = (e.wFlags & PROCESS_HEAP_REGION) ? e.Region.dwCommittedSize : 0;
+            x->uncommitted = (e.wFlags & PROCESS_HEAP_REGION) ? e.Region.dwUnCommittedSize : 0;
+            x->first = (e.wFlags & PROCESS_HEAP_REGION) ? (ULONG_PTR)e.Region.lpFirstBlock : 0;
+            x->last = (e.wFlags & PROCESS_HEAP_REGION) ? (ULONG_PTR)e.Region.lpLastBlock : 0;
+        }
+    }
+    return n;
+}
 
 int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "--dump") == 0) return dump_mode(argc, argv);
@@ -185,30 +209,17 @@ int main(int argc, char **argv) {
      * (measured: one x86 run in four). The writer is another process and
      * reads without the locks. */
     for (DWORD h = 0; h < heap_count; h++) HeapLock(heaps[h]);
-    int n = 0;
-    for (DWORD h = 0; h < heap_count; h++) {
-        PROCESS_HEAP_ENTRY e;
-        e.lpData = NULL;
-        while (n < MAX_ENTRIES && HeapWalk(heaps[h], &e)) {
-            Entry *x = &entries[n++];
-            x->heap = (ULONG_PTR)heaps[h];
-            x->data = (ULONG_PTR)e.lpData;
-            x->size = e.cbData;
-            x->overhead = e.cbOverhead;
-            x->region_index = e.iRegionIndex;
-            x->flags = e.wFlags;
-            x->committed = (e.wFlags & PROCESS_HEAP_REGION) ? e.Region.dwCommittedSize : 0;
-            x->uncommitted = (e.wFlags & PROCESS_HEAP_REGION) ? e.Region.dwUnCommittedSize : 0;
-            x->first = (e.wFlags & PROCESS_HEAP_REGION) ? (ULONG_PTR)e.Region.lpFirstBlock : 0;
-            x->last = (e.wFlags & PROCESS_HEAP_REGION) ? (ULONG_PTR)e.Region.lpLastBlock : 0;
-        }
-    }
+    int n = walk(entries, heap_count);
 
     /* The dump, at this same point. */
     SetEvent(go);
     WaitForSingleObject(pi.hProcess, 120000);
     DWORD code = 1;
     GetExitCodeProcess(pi.hProcess, &code);
+    /* The walk again, after the dump: a block another thread changed in
+     * between (the LFH takes no heap lock) differs between the two walks,
+     * and the test leaves it out as unstable. */
+    int n_after = walk(after, heap_count);
     for (DWORD h = 0; h < heap_count; h++) HeapUnlock(heaps[h]);
     if (code != 0) return 20 + (int)code;
 
@@ -228,6 +239,12 @@ int main(int argc, char **argv) {
                             (unsigned long long)x->flags, (unsigned long long)x->committed,
                             (unsigned long long)x->uncommitted, (unsigned long long)x->first,
                             (unsigned long long)x->last);
+        WriteFile(out, line, len, &written, NULL);
+    }
+    for (int i = 0; i < n_after; i++) {
+        Entry *x = &after[i];
+        int len = sprintf_s(line, sizeof line, "after\t%llx\t%llx\t%llx\t%llx\n", (unsigned long long)x->heap,
+                            (unsigned long long)x->data, (unsigned long long)x->size, (unsigned long long)x->flags);
         WriteFile(out, line, len, &written, NULL);
     }
     for (int i = 0; i < crt_count; i++) {

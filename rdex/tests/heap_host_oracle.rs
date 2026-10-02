@@ -58,12 +58,15 @@ struct Witness {
     /// `(pointer, size, _block_use)` of every debug CRT block the witness
     /// made (a `/MDd` build).
     crt: Vec<(u64, u64, u32)>,
+    /// `(heap, data, size, flags)` of the walk taken again after the dump.
+    after: BTreeSet<(u64, u64, u64, u64)>,
 }
 
 fn parse(tsv: &str) -> Witness {
     let mut heaps = Vec::new();
     let mut entries = Vec::new();
     let mut crt = Vec::new();
+    let mut after = BTreeSet::new();
     let mut done = false;
     let hex = |s: &str| u64::from_str_radix(s, 16).unwrap_or_else(|_| panic!("hex field {s:?}"));
     for line in tsv.lines() {
@@ -78,6 +81,14 @@ fn parse(tsv: &str) -> Witness {
                 flags: hex(fields[6]),
             }),
             "crt" => crt.push((hex(fields[1]), hex(fields[2]), hex(fields[3]) as u32)),
+            "after" => {
+                after.insert((
+                    hex(fields[1]),
+                    hex(fields[2]),
+                    hex(fields[3]),
+                    hex(fields[4]),
+                ));
+            }
             "done" => done = true,
             _ => {}
         }
@@ -90,6 +101,7 @@ fn parse(tsv: &str) -> Witness {
         heaps,
         entries,
         crt,
+        after,
     }
 }
 
@@ -221,6 +233,7 @@ fn compare(label: &str, width: HeapWidth, witness: &Witness, dump: &Path) -> usi
     let mut busy = 0usize;
     let mut free = 0usize;
     let mut uncommitted = 0usize;
+    let mut unstable = 0usize;
     for &handle in &witness.heaps {
         let Some(heap) = ours.get(&handle) else {
             report("heap missing", format!("{handle:#x}"));
@@ -229,13 +242,44 @@ fn compare(label: &str, width: HeapWidth, witness: &Witness, dump: &Path) -> usi
         for refusal in &heap.refusals {
             report("refusal", format!("heap {handle:#x}: {refusal}"));
         }
+        // A block whose entry is not the same in the walk taken after the
+        // dump changed while the dump was written (another thread; the LFH
+        // takes no heap lock): unstable, left out of the comparison and
+        // counted.
+        let is_block = |e: &&WalkEntry| {
+            e.heap == handle
+                && e.flags & (PROCESS_HEAP_REGION | PROCESS_HEAP_UNCOMMITTED_RANGE) == 0
+        };
+        let before: BTreeSet<u64> = witness
+            .entries
+            .iter()
+            .filter(is_block)
+            .map(|e| e.data)
+            .collect();
+        let mut moved: BTreeSet<u64> = witness
+            .entries
+            .iter()
+            .filter(is_block)
+            .filter(|e| !witness.after.contains(&(e.heap, e.data, e.size, e.flags)))
+            .map(|e| e.data)
+            .collect();
+        moved.extend(
+            witness
+                .after
+                .iter()
+                .filter(|&&(h, data, _, flags)| {
+                    h == handle
+                        && flags & (PROCESS_HEAP_REGION | PROCESS_HEAP_UNCOMMITTED_RANGE) == 0
+                        && !before.contains(&data)
+                })
+                .map(|&(_, data, _, _)| data),
+        );
+        unstable += moved.len();
         let theirs: BTreeMap<u64, &WalkEntry> = witness
             .entries
             .iter()
-            .filter(|e| {
-                e.heap == handle
-                    && e.flags & (PROCESS_HEAP_REGION | PROCESS_HEAP_UNCOMMITTED_RANGE) == 0
-            })
+            .filter(is_block)
+            .filter(|e| !moved.contains(&e.data))
             .map(|e| (e.data, e))
             .collect();
         let mine: BTreeMap<u64, &rdex::dump_heap::HeapBlock> = heap
@@ -278,7 +322,7 @@ fn compare(label: &str, width: HeapWidth, witness: &Witness, dump: &Path) -> usi
             }
         }
         for (&data, block) in &mine {
-            if !theirs.contains_key(&data) {
+            if !theirs.contains_key(&data) && !moved.contains(&data) {
                 report("block extra", format!("heap {handle:#x}: {block:?}"));
             }
         }
@@ -386,8 +430,14 @@ fn compare(label: &str, width: HeapWidth, witness: &Witness, dump: &Path) -> usi
     for (w, refusal) in &heaps.refusals {
         eprintln!("{label}: dump-level refusal ({w:?}): {refusal}");
     }
+    // A handful may move while the dump is written; more would make the
+    // comparison a sample rather than the walk.
+    if unstable > 16 {
+        differences += 1;
+        eprintln!("{label}: {unstable} blocks changed between the walk and the dump, more than 16");
+    }
     eprintln!(
-        "{label}: {} heaps listed by HeapWalk, {} blocks compared ({busy} busy, {free} free), {uncommitted} uncommitted ranges, {differences} differences; walk took {elapsed:?}",
+        "{label}: {} heaps listed by HeapWalk, {} blocks compared ({busy} busy, {free} free), {uncommitted} uncommitted ranges, {unstable} unstable left out, {differences} differences; walk took {elapsed:?}",
         witness.heaps.len(),
         compared_blocks
     );

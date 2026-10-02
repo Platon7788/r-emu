@@ -1059,6 +1059,32 @@ mod more {
         );
     }
 
+    /// A delay-free list naming a block past the subsegment's count is
+    /// broken even when the bitmap's spare bits there are set.
+    #[test]
+    fn a_delayed_index_past_the_blocks_is_refused_whatever_the_spare_bits_say() {
+        let (mut memory, _) = lay_out(&base_model());
+        // The last subsegment: 15 blocks of 0x100; index 16 is bit 16 of its
+        // one bitmap word, and its block would lie in the zeroed page after
+        // the subsegment, so the list would end there.
+        let lfh0 = SEGMENT + 9 * PAGE;
+        let word = lfh0 + x64::LFH_BLOCK_BITMAP;
+        let mut bytes = [0u8; 8];
+        assert!(crate::dump_heap::mem::HeapBytes::read_into(
+            &memory, word, &mut bytes
+        ));
+        let value = u64::from_le_bytes(bytes) | (1 << 16);
+        put64(&mut memory, word, value);
+        memory.write(lfh0 + x64::LFH_STATE, &17u16.to_le_bytes());
+        let heaps = walked(&memory);
+        assert!(
+            heap(&heaps)
+                .refusals
+                .iter()
+                .any(|r| r.reason == HeapRefusalReason::ListBroken && r.at == Some(lfh0))
+        );
+    }
+
     #[test]
     fn each_large_block_is_counted_in_the_budget() {
         let (mut memory, _) = lay_out(&base_model());
