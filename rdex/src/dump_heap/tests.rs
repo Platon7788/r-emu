@@ -601,6 +601,19 @@ mod lfh_key {
     }
 
     #[test]
+    fn a_tie_of_two_and_two_is_not_a_key_and_one_subsegment_is_its_own_key() {
+        let at = |i: u64, key| sub(&NT_26200_X64, 0x0200_0000 + i * 0x1_0000, 30, 4, key);
+        let tie = [at(0, 1), at(1, 1), at(2, 2), at(3, 2)];
+        assert_eq!(derive_key(&tie), None);
+        assert_eq!(derive_key(&[at(0, 7)]), Some((7, 1)));
+        // One subsegment yields a key, the other none (a stride no u16
+        // holds): one vote of two is not agreement.
+        let mut wide = at(1, 7);
+        wide.block_units = 0x2000;
+        assert_eq!(derive_key(&[at(0, 7), wide]), None);
+    }
+
+    #[test]
     fn a_tie_is_not_a_key() {
         let a = sub(&NT_26200_X64, 0x0200_0000, 30, 4, 0x1111_1111);
         let b = sub(&NT_26200_X64, 0x0300_0000, 30, 4, 0x2222_2222);
@@ -901,4 +914,197 @@ fn every_refusal_reason_says_what_it_is_and_blocks_lists_every_block() {
     let total: usize = heaps.heaps.iter().map(|h| h.blocks.len()).sum();
     assert_eq!(heaps.blocks().count(), total);
     assert!(total >= 3);
+}
+
+/// An NT heap with one LFH subsegment laid out as plain data in its first
+/// block (the heap's own, flag 0x08): its user blocks, `_HEAP_SUBSEGMENT`,
+/// local segment info, local data and `_LFH_HEAP` (closing the mutation
+/// sweep's survivors in `lfh.rs`).
+mod nt_lfh {
+    use super::*;
+
+    const META32: u64 = 0x0300_0000;
+    const META64: u64 = 0x0000_0400_0000_0000;
+    const KEY: u32 = 0x5eed_1234;
+    const COUNT: u64 = 12;
+    const UNITS: u16 = 4;
+
+    /// What to break.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Break {
+        Nothing,
+        LowFragHeap,
+        BitmapSize,
+        BackPointer,
+        Buffer,
+        Header,
+    }
+
+    /// The laid heap and the LFH blocks it should report:
+    /// `(user_address, user_size, state)`.
+    fn laid(width: HeapWidth, fault: Break) -> (Laid, Vec<(u64, u64, BlockState)>, u64) {
+        let layout = layout_of(width);
+        let g = layout.granularity;
+        let stride = u64::from(UNITS) * g;
+        let word = layout.ptr;
+        let bitmap = COUNT.div_ceil(8).div_ceil(word) * word;
+        let first = (layout.ud_bitmap_data + bitmap).div_ceil(g) * g;
+        let container_units = ((first + COUNT * stride) / g + 2) as u16;
+        let model = Model {
+            width,
+            key: [0x5a, 0xa5, 0x3c, 0xc3, 0x11, 0x22, 0x33, 0x44],
+            blocks: vec![
+                ModelBlock {
+                    units: container_units,
+                    kind: Kind::Allocator,
+                },
+                ModelBlock {
+                    units: 4,
+                    kind: Kind::Busy(8),
+                },
+            ],
+            ucr: None,
+            fault: None,
+            cyclic_segments: false,
+        };
+        let mut laid = lay_out(&model);
+        let base = laid.base;
+        let ud = laid.expected[0].1;
+        let meta = if layout.ptr == 8 { META64 } else { META32 };
+        laid.memory.map(meta, vec![0; 0x1000]);
+        let (lfh, ss, li, ld) = (meta, meta + 0x100, meta + 0x200, meta + 0x300);
+        let m = &mut laid.memory;
+        put_ptr(m, layout, base + layout.front_end_heap, lfh);
+        m.write(base + layout.front_end_heap_type, &[2]);
+        put_ptr(m, layout, lfh + layout.lfh_heap, base);
+        put_ptr(m, layout, ud + layout.ud_sub_segment, ss);
+        m.write(ud + layout.ud_signature, &USERDATA_SIGNATURE.to_le_bytes());
+        let size = if fault == Break::BitmapSize {
+            COUNT + 1
+        } else {
+            COUNT
+        };
+        put_ptr(m, layout, ud + layout.ud_bitmap_size, size);
+        let buffer = ud + layout.ud_bitmap_data + if fault == Break::Buffer { 8 } else { 0 };
+        put_ptr(m, layout, ud + layout.ud_bitmap_buffer, buffer);
+        let offsets = (first as u32) | ((stride as u32) << 16);
+        let encoded = offsets ^ (ud as u32) ^ (lfh as u32) ^ KEY;
+        m.write(ud + layout.ud_encoded_offsets, &encoded.to_le_bytes());
+        let back = if fault == Break::BackPointer {
+            ud + 8
+        } else {
+            ud
+        };
+        put_ptr(m, layout, ss + layout.ss_user_blocks, back);
+        put_ptr(m, layout, ss + layout.ss_local_info, li);
+        put_ptr(m, layout, li + layout.lsi_local_data, ld);
+        let low = if fault == Break::LowFragHeap {
+            lfh + 0x10
+        } else {
+            lfh
+        };
+        put_ptr(m, layout, ld + layout.ld_low_frag_heap, low);
+        m.write(ss + layout.ss_block_size, &UNITS.to_le_bytes());
+        m.write(ss + layout.ss_block_count, &(COUNT as u16).to_le_bytes());
+        // Blocks 0, 2, 3, 7 busy; 3 with 5 bytes past the header unused.
+        let busy = [0u64, 2, 3, 7];
+        let mut bits = 0u16;
+        for &b in &busy {
+            bits |= 1 << b;
+        }
+        m.write(ud + layout.ud_bitmap_data, &bits.to_le_bytes());
+        let header = g;
+        let mut expected = Vec::new();
+        for i in 0..COUNT {
+            let block = ud + first + i * stride;
+            let is_busy = busy.contains(&i);
+            let unused = if i == 3 {
+                header - layout.entry_code + 5
+            } else {
+                header - layout.entry_code
+            };
+            let mark = if fault == Break::Header && i == 7 {
+                0
+            } else {
+                0x80
+            };
+            m.write(block + layout.entry_code + 7, &[mark | unused as u8]);
+            let (user, state) = if is_busy {
+                (stride - unused, BlockState::Busy)
+            } else {
+                (stride - header, BlockState::Free)
+            };
+            expected.push((block + header, user, state));
+        }
+        (laid, expected, ss)
+    }
+
+    fn lfh_blocks(heaps: &DumpHeaps, base: u64) -> Vec<(u64, u64, BlockState)> {
+        let heap = heaps.heaps.iter().find(|h| h.base == base).expect("found");
+        heap.blocks
+            .iter()
+            .filter(|b| matches!(b.origin, super::super::BlockOrigin::Lfh { .. }))
+            .map(|b| (b.user_address, b.user_size, b.state))
+            .collect()
+    }
+
+    #[test]
+    fn an_lfh_subsegment_walks_back_to_its_model_with_one_subsegment_s_key() {
+        for width in [HeapWidth::Bits32, HeapWidth::Bits64] {
+            let (laid, expected, _) = laid(width, Break::Nothing);
+            let heaps = walk(&laid);
+            assert_eq!(lfh_blocks(&heaps, laid.base), expected, "{width:?}");
+            let heap = heaps
+                .heaps
+                .iter()
+                .find(|h| h.base == laid.base)
+                .expect("found");
+            assert!(heap.refusals.is_empty(), "{:?}", heap.refusals);
+            assert_eq!(
+                heap.blocks[0].state,
+                BlockState::Internal(InternalKind::LfhSubsegment)
+            );
+        }
+    }
+
+    #[test]
+    fn a_subsegment_failing_any_back_pointer_or_count_is_refused_and_not_walked() {
+        for width in [HeapWidth::Bits32, HeapWidth::Bits64] {
+            for fault in [
+                Break::LowFragHeap,
+                Break::BitmapSize,
+                Break::BackPointer,
+                Break::Buffer,
+                Break::Header,
+            ] {
+                let (laid, _, ss) = laid(width, fault);
+                let heaps = walk(&laid);
+                assert!(lfh_blocks(&heaps, laid.base).is_empty(), "{width:?}");
+                let heap = heaps
+                    .heaps
+                    .iter()
+                    .find(|h| h.base == laid.base)
+                    .expect("found");
+                assert!(
+                    heap.refusals
+                        .iter()
+                        .any(|r| r.reason == HeapRefusalReason::SubsegmentInvalid
+                            && r.at == Some(ss)),
+                    "{width:?}: {:?}",
+                    heap.refusals
+                );
+                assert_eq!(
+                    heap.blocks[0].state,
+                    BlockState::Internal(InternalKind::Allocator)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn layout_family_names_are_stable() {
+        use super::super::LayoutFamily;
+        assert_eq!(LayoutFamily::Nt26200.name(), "nt-10.0.26200");
+        assert_eq!(LayoutFamily::Segment26200.name(), "segment-10.0.26200");
+    }
 }
