@@ -179,6 +179,12 @@ int main(int argc, char **argv) {
     /* The walk, into static storage. */
     DWORD heap_count = GetProcessHeaps(MAX_HEAPS, heaps);
     if (heap_count > MAX_HEAPS) return 11;
+    /* Every heap locked from the walk until the dump is written: another
+     * thread of this process (a thread-pool worker, the WOW64 layer) that
+     * allocates in between would make the walk and the dump two states
+     * (measured: one x86 run in four). The writer is another process and
+     * reads without the locks. */
+    for (DWORD h = 0; h < heap_count; h++) HeapLock(heaps[h]);
     int n = 0;
     for (DWORD h = 0; h < heap_count; h++) {
         PROCESS_HEAP_ENTRY e;
@@ -203,6 +209,7 @@ int main(int argc, char **argv) {
     WaitForSingleObject(pi.hProcess, 120000);
     DWORD code = 1;
     GetExitCodeProcess(pi.hProcess, &code);
+    for (DWORD h = 0; h < heap_count; h++) HeapUnlock(heaps[h]);
     if (code != 0) return 20 + (int)code;
 
     /* Only now, the TSV. */
