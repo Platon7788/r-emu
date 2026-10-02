@@ -997,3 +997,96 @@ mod edges {
         }
     }
 }
+
+/// A hole in a VS subsegment, and the large-block tree under a budget
+/// (closing the sweep's last survivors in `segment.rs`).
+mod more {
+    use super::*;
+
+    const HEAP_KEY: u64 = 0x0fed_cba9_8765_4321;
+    const VS: u64 = SEGMENT + 2 * PAGE;
+
+    fn base_model() -> SegModel {
+        model(
+            vec![
+                Chunk {
+                    units: 4,
+                    allocated: true,
+                    skip: false,
+                    unused: 0,
+                },
+                Chunk {
+                    units: 6,
+                    allocated: true,
+                    skip: false,
+                    unused: 2,
+                },
+            ],
+            HEAP_KEY,
+            0x1357_2468,
+            0x0f0f_0f0f_0f0f_0f0f,
+        )
+    }
+
+    fn heap(heaps: &DumpHeaps) -> &crate::dump_heap::Heap {
+        heaps.heaps.iter().find(|h| h.base == BASE).expect("found")
+    }
+
+    #[test]
+    fn a_vs_chunk_the_dump_does_not_carry_is_a_hole_not_an_unwalkable_range() {
+        let (mut memory, _) = lay_out(&base_model());
+        // Cut the segment's region where the second chunk's header is.
+        let second = VS + 0x30 + 4 * 16;
+        let whole = memory.regions.remove(&SEGMENT).expect("the segment");
+        let cut = (second - SEGMENT) as usize;
+        memory.map(SEGMENT, whole[..cut].to_vec());
+        memory.map(second + 16, whole[cut + 16..].to_vec());
+        let heaps = walked(&memory);
+        let h = heap(&heaps);
+        assert!(
+            h.refusals
+                .iter()
+                .any(|r| r.reason == HeapRefusalReason::NotCaptured && r.at == Some(second)),
+            "{:?}",
+            h.refusals
+        );
+        assert!(
+            h.gaps
+                .iter()
+                .any(|g| g.start == second && g.kind == HeapGapKind::NotCaptured),
+            "{:?}",
+            h.gaps
+        );
+    }
+
+    #[test]
+    fn each_large_block_is_counted_in_the_budget() {
+        let (mut memory, _) = lay_out(&base_model());
+        // A second node, the first's left child.
+        let second = LARGE_NODE + 0x100;
+        put64(&mut memory, LARGE_NODE, second);
+        put64(
+            &mut memory,
+            second + x64::LARGE_VIRTUAL_ADDRESS,
+            0x0000_0300_0000_0000 | 0x10,
+        );
+        put64(&mut memory, second + x64::LARGE_PAGES, 0x10 << 12);
+        let full = walked(&memory).blocks().count();
+        let large = |heaps: &DumpHeaps| {
+            heap(heaps)
+                .blocks
+                .iter()
+                .filter(|b| b.origin == BlockOrigin::Large)
+                .count()
+        };
+        assert_eq!(large(&walked(&memory)), 2);
+        let heaps = crate::dump_heap::walk_bytes_with_budget(&memory, None, &[], full - 1);
+        assert_eq!(large(&heaps), 1);
+        assert!(
+            heap(&heaps)
+                .refusals
+                .iter()
+                .any(|r| r.reason == HeapRefusalReason::LimitReached)
+        );
+    }
+}

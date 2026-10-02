@@ -693,12 +693,16 @@ fn walk_lfh(r: &Reader<'_>, heap: &mut Heap, range: &LfhRange, key: u32, budget:
         return;
     };
     let mut delayed = std::collections::HashSet::new();
+    let mut hops = 0usize;
     while link != 0 {
+        hops += 1;
         let index = u64::from(link) - 1;
-        if index >= range.count
+        // Longer than its count, past the blocks, a block not busy, or one
+        // already on the list: the hop count also bounds the loop on its own.
+        if hops > usize::from(delayed_count)
+            || index >= range.count
             || !busy(index)
             || !delayed.insert(index)
-            || delayed.len() > usize::from(delayed_count)
         {
             refuse(heap, Some(range.address), HeapRefusalReason::ListBroken);
             return;

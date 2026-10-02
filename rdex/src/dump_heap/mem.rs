@@ -88,6 +88,12 @@ impl HeapBytes for Regions<'_> {
             };
             let offset = (at - start) as usize;
             let take = (bytes.len() - offset).min(out.len() - done);
+            if take == 0 {
+                // Only a region that ends where `at` is could give nothing;
+                // `region_of` never answers one, and a loop that cannot
+                // advance must not spin.
+                return false;
+            }
             out[done..done + take].copy_from_slice(&bytes[offset..offset + take]);
             done += take;
             // No region ends past the address space (`new` leaves one out),
