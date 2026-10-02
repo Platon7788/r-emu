@@ -193,6 +193,14 @@ name = "heap_layouts"
 path = "examples/heap_layouts.rs"
 required-features = ["pdb-symbols"]
 
+# Task DUMP-CORPUS fix round 1: the facts extractor of `cargo xtask
+# corpus-check` has unit tests of its own (pages read the same however a
+# writer splits its ranges), run with the suite.
+[[example]]
+name = "corpus_facts"
+path = "examples/corpus_facts.rs"
+test = true
+
 # Wave 6 (D4): the reader benchmarks. Criterion needs `harness = false`;
 # `benches/readers.recorded` beside it carries the dated absolutes and says in
 # its header that it is not a gate step.

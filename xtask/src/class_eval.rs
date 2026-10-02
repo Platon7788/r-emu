@@ -176,7 +176,7 @@ fn matrix() -> Vec<Config> {
 /// call goes through a one-line batch file in `scratch`: `cmd /c` with a
 /// quoted path inside a quoted command line is not something Rust's argument
 /// quoting and cmd's parser agree on.
-fn vcvars_env(
+pub(crate) fn vcvars_env(
     vcvarsall: &Path,
     arg: &str,
     scratch: &Path,
@@ -212,7 +212,7 @@ fn vcvars_env(
     Ok(env)
 }
 
-fn vcvarsall() -> Result<PathBuf, String> {
+pub(crate) fn vcvarsall() -> Result<PathBuf, String> {
     if let Some(explicit) = std::env::var_os("VCVARSALL") {
         return Ok(PathBuf::from(explicit));
     }
@@ -238,7 +238,7 @@ fn vcvarsall() -> Result<PathBuf, String> {
 }
 
 /// `tool` on the `Path` of `env`: the one vcvarsall put first.
-fn tool_in(env: &BTreeMap<String, String>, tool: &str) -> Result<PathBuf, String> {
+pub(crate) fn tool_in(env: &BTreeMap<String, String>, tool: &str) -> Result<PathBuf, String> {
     let path = env
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))

@@ -2,6 +2,8 @@
  *
  *   heap_witness <out.tsv> <out.dmp> [writer.exe]
  *   heap_witness --dump <pid> <out.dmp> <event name>      (the writer)
+ *   heap_witness --write <pid> <out.dmp> <type hex>       (task DUMP-CORPUS)
+ *   heap_witness --park <truth.json>                      (task DUMP-CORPUS)
  *
  * Builds a known heap state (private heaps with and without the LFH, a
  * fixed-size heap, an executable heap, many sizes including LFH-eligible
@@ -21,11 +23,15 @@
  */
 #include <windows.h>
 #include <dbghelp.h>
+#include <tlhelp32.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
 #ifdef _DEBUG
 #include <crtdbg.h>
+#endif
+#ifdef RDEX_WITNESS_OBJECTS
+#include "objects.h"
 #endif
 
 #pragma comment(lib, "dbghelp.lib")
@@ -119,9 +125,8 @@ static int walk(Entry *out, DWORD heap_count) {
     return n;
 }
 
-int main(int argc, char **argv) {
-    if (argc >= 2 && strcmp(argv[1], "--dump") == 0) return dump_mode(argc, argv);
-    if (argc < 3) return 2;
+/* The known heap state, the same in every mode. */
+static void build_heaps(void) {
     int kept = 0;
 
     static const SIZE_T small_sizes[] = {1, 8, 16, 24, 40, 64, 100, 128, 200, 256, 500, 1000, 1024, 3000, 4000, 8000, 16000};
@@ -190,6 +195,356 @@ int main(int argc, char **argv) {
         crt_blocks[crt_count++] = (CrtBlock){zeroed, 120, 1};
     }
 #endif
+}
+
+/* ---- Task DUMP-CORPUS: the writer and the park ---------------------------
+ *
+ *   heap_witness --write <pid> <out.dmp> <minidump type, hex>
+ *   heap_witness --park <truth.json>
+ *
+ * `--write` is MiniDumpWriteDump of another process with the flags given:
+ * the x86 build is the 32-bit writer, the x64 build the 64-bit one.
+ *
+ * `--park` builds the same heaps (and, built with RDEX_WITNESS_OBJECTS and
+ * objects.cpp, the known object set), locks every heap, walks them, prints
+ * `parked\t<pid>\t<arch>` on stdout, and waits for a line (or the end) on
+ * stdin. While it waits, any number of writers dump it; the heaps cannot
+ * change, because its own thread holds every lock. On release it walks
+ * again (the drift check), unlocks, and only then formats truth.json.
+ */
+static int write_mode(int argc, char **argv) {
+    if (argc < 5) return 2;
+    DWORD pid = (DWORD)strtoul(argv[2], NULL, 10);
+    MINIDUMP_TYPE type = (MINIDUMP_TYPE)strtoul(argv[4], NULL, 16);
+    HANDLE process = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_DUP_HANDLE, FALSE, pid);
+    if (!process) return 4;
+    HANDLE file = CreateFileA(argv[3], GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) return 6;
+    BOOL ok = MiniDumpWriteDump(process, pid, file, type, NULL, NULL, NULL);
+    CloseHandle(file);
+    CloseHandle(process);
+    return ok ? 0 : 7;
+}
+
+#define MAX_THREADS 256
+#define MAX_MODULES 256
+static DWORD threads_before[MAX_THREADS], threads_after[MAX_THREADS];
+static int n_threads_before, n_threads_after;
+typedef struct {
+    ULONG_PTR base;
+    ULONG_PTR size;
+    char path[MAX_PATH];
+} ModuleTruth;
+static ModuleTruth modules[MAX_MODULES];
+static int n_modules;
+static int n_park_entries, n_park_after;
+static DWORD n_park_heaps;
+
+static int snapshot_threads(DWORD *out) {
+    int n = 0;
+    DWORD pid = GetCurrentProcessId();
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+    THREADENTRY32 t;
+    t.dwSize = sizeof t;
+    if (Thread32First(snap, &t)) {
+        do {
+            if (t.th32OwnerProcessID == pid && n < MAX_THREADS) out[n++] = t.th32ThreadID;
+            t.dwSize = sizeof t;
+        } while (Thread32Next(snap, &t));
+    }
+    CloseHandle(snap);
+    return n;
+}
+
+static void snapshot_modules(void) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
+    if (snap == INVALID_HANDLE_VALUE) return;
+    MODULEENTRY32 m;
+    m.dwSize = sizeof m;
+    if (Module32First(snap, &m)) {
+        do {
+            if (n_modules < MAX_MODULES) {
+                ModuleTruth *x = &modules[n_modules++];
+                x->base = (ULONG_PTR)m.modBaseAddr;
+                x->size = m.modBaseSize;
+                strncpy_s(x->path, sizeof x->path, m.szExePath, _TRUNCATE);
+            }
+            m.dwSize = sizeof m;
+        } while (Module32Next(snap, &m));
+    }
+    CloseHandle(snap);
+}
+
+static int park_body(void) {
+    n_threads_before = snapshot_threads(threads_before);
+    n_park_heaps = GetProcessHeaps(MAX_HEAPS, heaps);
+    if (n_park_heaps > MAX_HEAPS) return 11;
+    for (DWORD h = 0; h < n_park_heaps; h++) HeapLock(heaps[h]);
+    n_park_entries = walk(entries, n_park_heaps);
+    /* Announce, then wait: no heap call until the release. */
+    HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD written;
+#ifdef _WIN64
+    int len = sprintf_s(line, sizeof line, "parked\t%lu\tx64\n", GetCurrentProcessId());
+#else
+    int len = sprintf_s(line, sizeof line, "parked\t%lu\tx86\n", GetCurrentProcessId());
+#endif
+    WriteFile(out, line, len, &written, NULL);
+    FlushFileBuffers(out);
+    HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+    char c;
+    DWORD got;
+    while (ReadFile(in, &c, 1, &got, NULL) && got == 1 && c != '\n') {
+    }
+    n_park_after = walk(after, n_park_heaps);
+    for (DWORD h = 0; h < n_park_heaps; h++) HeapUnlock(heaps[h]);
+    n_threads_after = snapshot_threads(threads_after);
+    return 0;
+}
+
+static HANDLE truth_file;
+static char out_buf[1 << 16];
+static int out_len;
+
+static void put(const char *s, int len) {
+    if (out_len + len > (int)sizeof out_buf) {
+        DWORD written;
+        WriteFile(truth_file, out_buf, out_len, &written, NULL);
+        out_len = 0;
+    }
+    if (len > (int)sizeof out_buf) {
+        DWORD written;
+        WriteFile(truth_file, s, len, &written, NULL);
+        return;
+    }
+    memcpy(out_buf + out_len, s, len);
+    out_len += len;
+}
+
+static void puts_raw(const char *s) { put(s, (int)strlen(s)); }
+
+/* A JSON string: quotes, backslashes and control bytes escaped. */
+static void put_string(const char *s) {
+    put("\"", 1);
+    for (; s && *s; s++) {
+        unsigned char ch = (unsigned char)*s;
+        if (ch == '"' || ch == '\\') {
+            char e[2] = {'\\', (char)ch};
+            put(e, 2);
+        } else if (ch < 0x20) {
+            char e[8];
+            int n = sprintf_s(e, sizeof e, "\\u%04x", ch);
+            put(e, n);
+        } else {
+            put((const char *)&ch, 1);
+        }
+    }
+    put("\"", 1);
+}
+
+static void put_hex(ULONG_PTR v) {
+    char e[32];
+    int n = sprintf_s(e, sizeof e, "\"0x%llx\"", (unsigned long long)v);
+    put(e, n);
+}
+
+static void put_walk(const char *name, const Entry *xs, int n, int full) {
+    put_string(name);
+    puts_raw(":[");
+    for (int i = 0; i < n; i++) {
+        const Entry *x = &xs[i];
+        puts_raw(i ? ",\n[" : "\n[");
+        put_hex(x->heap);
+        puts_raw(",");
+        put_hex(x->data);
+        puts_raw(",");
+        put_hex(x->size);
+        puts_raw(",");
+        put_hex(x->overhead);
+        puts_raw(",");
+        put_hex(x->flags);
+        if (full) {
+            puts_raw(",");
+            put_hex(x->region_index);
+            puts_raw(",");
+            put_hex(x->committed);
+            puts_raw(",");
+            put_hex(x->uncommitted);
+        }
+        puts_raw("]");
+    }
+    puts_raw("]");
+}
+
+static void put_threads(const char *name, const DWORD *xs, int n) {
+    put_string(name);
+    puts_raw(":[");
+    for (int i = 0; i < n; i++) {
+        char e[32];
+        int len = sprintf_s(e, sizeof e, "%s%lu", i ? "," : "", xs[i]);
+        put(e, len);
+    }
+    puts_raw("]");
+}
+
+static int write_truth(const char *path) {
+    truth_file = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (truth_file == INVALID_HANDLE_VALUE) return 12;
+    snapshot_modules();
+    char e[160];
+    int n;
+    puts_raw("{\"schema\":\"rdex-dump-corpus-truth/1\",\n");
+#ifdef _WIN64
+    puts_raw("\"arch\":\"x64\",\"pointer_bytes\":8,\n");
+#else
+    puts_raw("\"arch\":\"x86\",\"pointer_bytes\":4,\n");
+#endif
+    n = sprintf_s(e, sizeof e, "\"pid\":%lu,\n\"image_base\":", GetCurrentProcessId());
+    put(e, n);
+    put_hex((ULONG_PTR)GetModuleHandleA(NULL));
+    puts_raw(",\n\"heaps\":[");
+    for (DWORD h = 0; h < n_park_heaps; h++) {
+        if (h) puts_raw(",");
+        put_hex((ULONG_PTR)heaps[h]);
+    }
+    puts_raw("],\n\"heapwalk_columns\":[\"heap\",\"data\",\"size\",\"overhead\",\"flags\",\"region_index\",\"committed\",\"uncommitted\"],\n");
+    put_walk("heapwalk", entries, n_park_entries, 1);
+    puts_raw(",\n");
+    put_walk("heapwalk_after", after, n_park_after, 0);
+    puts_raw(",\n\"objects\":[");
+#ifdef RDEX_WITNESS_OBJECTS
+    for (int i = 0; i < witness_live_count; i++) {
+        const WitnessObject *o = &witness_live[i];
+        puts_raw(i ? ",\n{\"address\":" : "\n{\"address\":");
+        put_hex(o->address);
+        puts_raw(",\"class\":");
+        put_string(o->cls);
+        puts_raw(",\"storage\":");
+        put_string(o->storage);
+        puts_raw(",\"size\":");
+        put_hex(o->size);
+        puts_raw(",\"vfptrs\":[");
+        for (int v = 0; v < o->vfptrs; v++) {
+            puts_raw(v ? ",{\"offset\":" : "{\"offset\":");
+            put_hex(o->vf_offset[v]);
+            puts_raw(",\"value\":");
+            put_hex(o->vf_value[v]);
+            puts_raw(",\"rva\":");
+            put_hex(o->vf_value[v] - (ULONG_PTR)GetModuleHandleA(NULL));
+            puts_raw("}");
+        }
+        puts_raw("]}");
+    }
+#endif
+    puts_raw("],\n\"freed\":[");
+#ifdef RDEX_WITNESS_OBJECTS
+    for (int i = 0; i < witness_freed_count; i++) {
+        const WitnessFreed *f = &witness_freed[i];
+        puts_raw(i ? ",\n{\"address\":" : "\n{\"address\":");
+        put_hex(f->address);
+        puts_raw(",\"class\":");
+        put_string(f->cls);
+        puts_raw(",\"storage\":");
+        put_string(f->storage);
+        puts_raw(",\"size\":");
+        put_hex(f->size);
+        puts_raw("}");
+    }
+#endif
+    puts_raw("],\n\"globals\":[");
+#ifdef RDEX_WITNESS_OBJECTS
+    for (int i = 0; i < witness_globals_count; i++) {
+        const WitnessGlobal *g = &witness_globals[i];
+        puts_raw(i ? ",\n{\"name\":" : "\n{\"name\":");
+        put_string(g->name);
+        puts_raw(",\"address\":");
+        put_hex(g->address);
+        puts_raw(",\"size\":");
+        put_hex(g->size);
+        puts_raw(",\"class\":");
+        if (g->cls) {
+            put_string(g->cls);
+        } else {
+            puts_raw("null");
+        }
+        puts_raw("}");
+    }
+#endif
+    puts_raw("],\n\"decoys\":[");
+#ifdef RDEX_WITNESS_OBJECTS
+    for (int i = 0; i < witness_decoys_count; i++) {
+        const WitnessDecoy *d = &witness_decoys[i];
+        puts_raw(i ? ",\n{\"address\":" : "\n{\"address\":");
+        put_hex(d->address);
+        puts_raw(",\"value\":");
+        put_hex(d->value);
+        puts_raw(",\"class\":");
+        put_string(d->cls);
+        puts_raw("}");
+    }
+#endif
+    puts_raw("],\n\"vftables\":[");
+#ifdef RDEX_WITNESS_OBJECTS
+    for (int i = 0; i < witness_vftables_count; i++) {
+        const WitnessVftable *v = &witness_vftables[i];
+        puts_raw(i ? ",\n{\"class\":" : "\n{\"class\":");
+        put_string(v->cls);
+        puts_raw(",\"offset\":");
+        put_hex(v->offset);
+        puts_raw(",\"value\":");
+        put_hex(v->value);
+        puts_raw(",\"rva\":");
+        put_hex(v->value - (ULONG_PTR)GetModuleHandleA(NULL));
+        puts_raw(",\"chain\":[");
+        for (int c = 0; v->chain && c < WITNESS_MAX_CHAIN && v->chain[c]; c++) {
+            if (c) puts_raw(",");
+            put_string(v->chain[c]);
+        }
+        puts_raw("]}");
+    }
+#endif
+    puts_raw("],\n\"modules\":[");
+    for (int i = 0; i < n_modules; i++) {
+        puts_raw(i ? ",\n{\"path\":" : "\n{\"path\":");
+        put_string(modules[i].path);
+        puts_raw(",\"base\":");
+        put_hex(modules[i].base);
+        puts_raw(",\"size\":");
+        put_hex(modules[i].size);
+        puts_raw("}");
+    }
+    puts_raw("],\n");
+    put_threads("threads", threads_before, n_threads_before);
+    puts_raw(",\n");
+    put_threads("threads_after", threads_after, n_threads_after);
+    n = sprintf_s(e, sizeof e, ",\n\"done\":%d}\n", n_park_entries);
+    put(e, n);
+    DWORD written;
+    WriteFile(truth_file, out_buf, out_len, &written, NULL);
+    out_len = 0;
+    CloseHandle(truth_file);
+    return 0;
+}
+
+static int park_mode(int argc, char **argv) {
+    if (argc < 3) return 2;
+    build_heaps();
+#ifdef RDEX_WITNESS_OBJECTS
+    int result = witness_objects_park(park_body);
+#else
+    int result = park_body();
+#endif
+    if (result) return result;
+    return write_truth(argv[2]);
+}
+
+int main(int argc, char **argv) {
+    if (argc >= 2 && strcmp(argv[1], "--dump") == 0) return dump_mode(argc, argv);
+    if (argc >= 2 && strcmp(argv[1], "--write") == 0) return write_mode(argc, argv);
+    if (argc >= 2 && strcmp(argv[1], "--park") == 0) return park_mode(argc, argv);
+    if (argc < 3) return 2;
+    build_heaps();
 
     /* The writer is started before the walk: creating a process allocates. */
     char event_name[64];

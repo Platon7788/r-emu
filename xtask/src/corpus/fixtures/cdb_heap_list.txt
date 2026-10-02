@@ -1,0 +1,11 @@
+0:000> cdb: Reading initial command '!heap; q'
+        Heap Address      NT/Segment Heap
+
+    0000027625df0000              NT Heap
+    0000027625bf0000              NT Heap
+    0000027627b00000              NT Heap
+    0000027627ae0000              NT Heap
+    0000027628480000              NT Heap
+    00000276285f0000              NT Heap
+    0000027628860000              NT Heap
+    0000027628850000              NT Heap

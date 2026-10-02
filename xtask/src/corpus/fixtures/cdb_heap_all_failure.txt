@@ -1,0 +1,52 @@
+# cdb 10.0.28000.2526 AMD64, ntdll 10.0.26100.7920: '!heap -hl 0' (every heap at once) over a K1 x64 heap witness dump, 2026-10-02, heaps 3 and 4 as printed. Heap 3's Segment00 is listed from 000001c782fe0000, heap 1's third segment; heap 4's walk starts there too and stops on 'unable to read'.
+  3:   1c782c60000
+    Segment at 000001c782c60000 to 000001c782c6f000 (0000f000 bytes committed)
+    Segment at 000001c784970000 to 000001c784a6f000 (000ff000 bytes committed)
+    Segment at 000001c784a70000 to 000001c784c6f000 (000b8000 bytes committed)
+    Flags:                00001002
+    ForceFlags:           00000000
+    Granularity:          16 bytes
+    Segment Reserve:      00400000
+    Segment Commit:       00002000
+    DeCommit Block Thres: 00000400
+    DeCommit Total Thres: 00001000
+    Total Free Size:      00000d1e
+    Max. Allocation Size: 00007ffffffdefff
+    Lock Variable at:     000001c782c602c0
+    Next TagIndex:        0000
+    Maximum TagIndex:     0000
+    Tag Entries:          00000000
+    PsuedoTag Entries:    00000000
+    Virtual Alloc List:   1c782c60110
+        000001c784c79000: 00300000 [commited 301000, unused 1000] - busy (b)
+    Uncommitted ranges:   1c782c600f0
+    FreeList[ 00 ] at 000001c782c60150: 000001c784a65440 . 000001c782c6ed20   (3 blocks)
+    Heap entries for Segment00 in Heap 000001c782c60000
+                 address: psize . size  flags   state (requested size)
+        000001c782fe0000: 61d40 . 464d0 [163] - busy (464cf), user flags (3)
+        000001c7830264d0: 0daf0 . 00000 [00]
+  4:   1c785130000
+    Segment at 000001c785130000 to 000001c78513f000 (0000f000 bytes committed)
+    Segment at 000001c784f80000 to 000001c78507f000 (000eb000 bytes committed)
+    Segment at 000001c785140000 to 000001c78533f000 (00032000 bytes committed)
+    Flags:                00001003
+    ForceFlags:           00000001
+    Granularity:          16 bytes
+    Segment Reserve:      00400000
+    Segment Commit:       00002000
+    DeCommit Block Thres: 00000100
+    DeCommit Total Thres: 00001000
+    Total Free Size:      00004e6a
+    Max. Allocation Size: 00007ffffffdefff
+    Lock Variable at:     0000000000000000
+    Next TagIndex:        0000
+    Maximum TagIndex:     0000
+    Tag Entries:          00000000
+    PsuedoTag Entries:    00000000
+    Virtual Alloc List:   1c785130110
+    Uncommitted ranges:   1c7851300f0
+    FreeList[ 00 ] at 000001c785130150: 000001c785140080 . 000001c78513eef0   (3 blocks)
+    Heap entries for Segment00 in Heap 000001c785130000
+                 address: psize . size  flags   state (requested size)
+        000001c782fe0000: b8840 . e84a0 [145] - busy (e849f), tail fill Internal , user flags (2)
+            unable to read heap entry at 1c7830c84a0

@@ -1,0 +1,15 @@
+Microsoft (R) Windows Debugger Version 10.0.28000.2526 AMD64
+0:000> cdb: Reading initial command '!heap; lmvm ntdll; q'
+        Heap Address      NT/Segment Heap
+
+    0000018c56850000              NT Heap
+    0000018c56740000              NT Heap
+    0000018c585d0000              NT Heap
+    0000018c585a0000              NT Heap
+    0000018c58ef0000              NT Heap
+    0000018c59090000              NT Heap
+    0000018c590f0000              NT Heap
+    0000018c58590000              NT Heap
+start             end                 module name
+00007ffe`5a320000 00007ffe`5a587000   ntdll      (pdb symbols)          d:\remu64-symbols\ntdll.pdb\5A9F4004DB806B50BCBD7B6C55417B041\ntdll.pdb
+    Loaded symbol image file: ntdll.dll
