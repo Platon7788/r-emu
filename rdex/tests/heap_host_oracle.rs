@@ -356,6 +356,33 @@ fn compare(label: &str, width: HeapWidth, witness: &Witness, dump: &Path) -> usi
             );
         }
     }
+    // A WOW64 dump written by a 32-bit writer carries no 64-bit heap list:
+    // its 64-bit heaps come from PEB64.ProcessHeap and from the scan of
+    // region starts (measured: one of each on this host).
+    if width == HeapWidth::Bits32 {
+        let scanned = heaps
+            .heaps
+            .iter()
+            .filter(|h| {
+                h.width == HeapWidth::Bits64
+                    && h.discovery == rdex::dump_heap::Discovery::SignatureScan
+            })
+            .count();
+        let from_peb = heaps
+            .heaps
+            .iter()
+            .filter(|h| {
+                h.width == HeapWidth::Bits64
+                    && h.discovery == rdex::dump_heap::Discovery::ProcessHeap
+            })
+            .count();
+        if scanned == 0 || from_peb != 1 {
+            differences += 1;
+            eprintln!(
+                "{label}: 64-bit heaps: {from_peb} from PEB64, {scanned} by scan (expected 1 and at least 1)"
+            );
+        }
+    }
     for (w, refusal) in &heaps.refusals {
         eprintln!("{label}: dump-level refusal ({w:?}): {refusal}");
     }
