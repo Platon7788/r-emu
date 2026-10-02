@@ -109,6 +109,15 @@ const DIGESTED_FILES: &[&str] = &[
     ".githooks/pre-push",
 ];
 
+/// Directories whose **every** file decides a result, by exact
+/// workspace-relative path: a directory rule, so a fixture of a kind no
+/// extension above names is digested without widening the extension list
+/// for the whole tree.
+///
+/// * `xtask/src/corpus/fixtures` — the cdb text and the witness truth
+///   excerpt the corpus tests include (task DUMP-CORPUS fix round 1, I7).
+const DIGESTED_DIRS: &[&str] = &["xtask/src/corpus/fixtures"];
+
 /// FNV-1a's offset basis. Not cryptographic and not trying to be — the
 /// adversary here is a concurrent edit, not a forger, and `xtask` is
 /// dependency-free by design.
@@ -214,7 +223,8 @@ impl Tree {
 }
 
 /// A content digest of every input under [`DIGESTED_ROOTS`] whose extension is
-/// in [`DIGESTED_EXTENSIONS`], plus [`DIGESTED_FILES`].
+/// in [`DIGESTED_EXTENSIONS`], plus [`DIGESTED_FILES`] and every file of
+/// [`DIGESTED_DIRS`].
 ///
 /// Paths are fed to the hash in their **workspace-relative** spelling, so two
 /// worktrees of the same commit digest the same and a digest quoted in one
@@ -223,6 +233,21 @@ pub(crate) fn tree_digest(workspace: &Path) -> Result<Tree, String> {
     let mut paths = Vec::new();
     for root in DIGESTED_ROOTS {
         collect_inputs(&workspace.join(root), &mut paths)?;
+    }
+    for rel in DIGESTED_DIRS {
+        let dir = rel
+            .split('/')
+            .fold(workspace.to_path_buf(), |path, part| path.join(part));
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries {
+                let path = entry
+                    .map_err(|e| format!("could not walk {}: {e}", dir.display()))?
+                    .path();
+                if path.is_file() {
+                    paths.push(path);
+                }
+            }
+        }
     }
     for rel in DIGESTED_FILES {
         let path = rel
