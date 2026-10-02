@@ -121,6 +121,38 @@ pub(crate) fn write(path: &Path, rows: &[Row]) -> Result<(), String> {
     std::fs::write(path, render(rows)).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// The committed matrix spec (DUMP-CORPUS fix round 1): the cells
+/// `dump-corpus` takes, with nothing a run changes. The manifest with the
+/// hashes lives only in the corpus.
+pub(crate) const SPEC: &str = "rdex/tests/dump_corpus/matrix.tsv";
+
+pub(crate) const SPEC_COLUMNS: [&str; 5] = ["process", "writer", "flags", "moment", "arch"];
+
+/// `(process, writer, flags, moment, arch)`.
+pub(crate) type Cell = (String, String, String, String, String);
+
+pub(crate) fn cell_of(row: &Row) -> Cell {
+    (
+        row.process.clone(),
+        row.writer.clone(),
+        row.flags.clone(),
+        row.moment.clone(),
+        row.arch.clone(),
+    )
+}
+
+pub(crate) fn parse_spec(_text: &str) -> Result<Vec<Cell>, String> {
+    Err("not yet".into())
+}
+
+pub(crate) fn render_spec(_cells: &[Cell]) -> String {
+    String::new()
+}
+
+/// The spec's cells the manifest's rows do not take.
+pub(crate) fn missing_cells(_spec: &[Cell], _rows: &[Row]) -> Vec<Cell> {
+    Vec::new()
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,24 +210,52 @@ mod tests {
         assert!(parse("path\tsha256\n").is_err());
     }
 
-    /// The committed manifest is a witness-only, well-formed copy: every
-    /// row parses, names a truth file, and is a witness's.
+    /// The committed matrix spec is the cells `dump-corpus` takes, witness
+    /// and real, and nothing a run changes: no hash, size or path
+    /// (DUMP-CORPUS fix round 1, I6).
     #[test]
-    fn the_committed_manifest_is_well_formed_and_lists_witnesses_only() {
-        let path = workspace_root().join(COMMITTED);
-        let rows = read(&path).expect("the committed manifest");
-        assert!(!rows.is_empty());
-        assert!(rows.iter().all(|r| r.process.starts_with("witness:")));
-        for label in ["witness:x64", "witness:x86"] {
-            let of: Vec<&Row> = rows.iter().filter(|r| r.process == label).collect();
-            for m in ["t0", "t1", "t2"] {
-                assert!(of.iter().any(|r| r.moment == m), "{label} has no {m}");
-            }
-        }
+    fn the_committed_matrix_spec_is_the_matrix_dump_corpus_takes() {
+        let text = std::fs::read_to_string(workspace_root().join(SPEC))
+            .expect("the committed matrix spec");
+        let cells = parse_spec(&text).expect("the spec parses");
+        assert_eq!(cells, crate::corpus::run::matrix_cells());
         assert!(
-            rows.iter()
-                .any(|r| r.process == "witness:x86" && r.writer == "dbghelp64"),
-            "the x86 witness dumped by a 64-bit writer"
+            !text.contains("sha256") && !text.contains(".dmp"),
+            "nothing a run changes"
         );
+        assert!(
+            !workspace_root()
+                .join("rdex/tests/dump_corpus/manifest.tsv")
+                .exists(),
+            "no churning manifest is committed"
+        );
+    }
+
+    /// The cells the local manifest lacks are reported: here, one witness
+    /// row dropped.
+    #[test]
+    fn the_cells_a_manifest_lacks_are_named() {
+        let spec = vec![
+            cell_of(&row()),
+            cell_of(&Row {
+                moment: "t1".into(),
+                ..row()
+            }),
+        ];
+        assert!(
+            missing_cells(
+                &spec,
+                &[
+                    row(),
+                    Row {
+                        moment: "t1".into(),
+                        ..row()
+                    }
+                ]
+            )
+            .is_empty()
+        );
+        assert_eq!(missing_cells(&spec, &[row()]), vec![spec[1].clone()]);
+        assert!(parse_spec("process\twriter\n").is_err());
     }
 }

@@ -556,6 +556,12 @@ fn take(
     }
 }
 
+/// Every cell of the matrix `dump-corpus` takes: the witnesses' and the
+/// real targets'. The committed spec (`manifest::SPEC`) is this list.
+pub(crate) fn matrix_cells() -> Vec<manifest::Cell> {
+    Vec::new()
+}
+
 /// The writers of one park, in order: the first full-memory dump (the
 /// opening bracket and the first of the stability pair), the second a
 /// second later, every other writer, then the closing bracket.
