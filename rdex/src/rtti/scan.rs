@@ -371,6 +371,19 @@ pub(crate) struct Module<'a> {
     /// table does not list, because a virtual function is always
     /// address-taken).
     pub guard_fids: Option<HashSet<u32>>,
+    /// Every base-relocation site (`HIGHLOW`, `DIR64`) inside a code
+    /// section, or `None` when the image states none (no directory, an
+    /// empty or refused one): the code scan (task P2) takes an absolute
+    /// address out of an instruction only where the loader would fix it up,
+    /// so bytes a straight decode misreads (a jump table, data the linker
+    /// put in `.text`) name nothing.
+    pub code_relocations: Option<Vec<u32>>,
+    /// The value of every relocated word outside the code sections that is an
+    /// address of the image, sorted: a static object's vptr, a pointer to
+    /// the next object. A slot run ends where one points (task P2: a
+    /// constant-initialised singleton's vtable is named by no instruction,
+    /// only by its object's relocated vptr).
+    pub data_pointers: Vec<u64>,
 }
 
 /// Every RVA `image`'s `GuardCFFunctionTable` lists, or `None` when it has
@@ -398,6 +411,93 @@ pub(crate) fn guard_fids(
         fids.insert(entry.rva);
     }
     Ok(Some(fids))
+}
+
+/// Where a slot run ends before its words say so: at another ABI's header
+/// ([`VTableEnd::NextHeader`]), or at a word the code names as data or the
+/// export table names ([`VTableEnd::Referenced`], task P2).
+#[derive(Clone, Copy)]
+pub(crate) struct Stops<'s> {
+    pub headers: &'s HashSet<u64>,
+    pub referenced: &'s HashSet<u64>,
+}
+
+/// What the base relocations say to the code scan (task P2).
+#[derive(Default)]
+pub(crate) struct RelocationFacts {
+    /// Every `HIGHLOW` and `DIR64` site in a code section, or `None` when the
+    /// image states none (no directory, a refused or an empty one) — see
+    /// [`Module::code_relocations`].
+    pub code_sites: Option<Vec<u32>>,
+    /// The value of every relocated word outside the code sections that is
+    /// an address of the image — see [`Module::data_pointers`].
+    pub data_pointers: Vec<u64>,
+}
+
+/// [`RelocationFacts`] of `image`. Asked every [`cancel::PER_ITEM`] entries.
+pub(crate) fn relocation_facts(
+    image: &PeImage,
+    checkpoint: &Checkpoint<'_>,
+) -> Result<RelocationFacts, cancel::Cancelled> {
+    use crate::pe_relocations::{
+        IMAGE_REL_BASED_DIR64, IMAGE_REL_BASED_HIGHLOW, relocation_blocks,
+    };
+    let Ok((blocks, _)) = relocation_blocks(image) else {
+        return Ok(RelocationFacts::default());
+    };
+    let mut data_pointers = Vec::new();
+    // The code sections as sorted, disjoint ranges, searched by halving: a
+    // hostile table of many sections costs a logarithm per entry.
+    let mut code: Vec<(u32, u32)> = image
+        .sections()
+        .iter()
+        .filter(|s| s.characteristics & SCN_EXECUTE != 0)
+        .map(|s| (s.rva, s.rva.saturating_add(s.mapped_size)))
+        .collect();
+    code.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::new();
+    for (from, to) in code {
+        match merged.last_mut() {
+            Some(last) if from <= last.1 => last.1 = last.1.max(to),
+            _ => merged.push((from, to)),
+        }
+    }
+    let mut sites = Vec::new();
+    let mut stride = checkpoint.stride(cancel::PER_ITEM);
+    for block in &blocks {
+        for &(kind, offset) in &block.entries {
+            if stride.tick() {
+                return Err(cancel::Cancelled);
+            }
+            if kind != IMAGE_REL_BASED_HIGHLOW && kind != IMAGE_REL_BASED_DIR64 {
+                continue;
+            }
+            let rva = block.page_rva.wrapping_add(u32::from(offset));
+            let i = merged.partition_point(|&(from, _)| from <= rva);
+            if i > 0 && rva < merged[i - 1].1 {
+                sites.push(rva);
+                continue;
+            }
+            let word = if kind == IMAGE_REL_BASED_DIR64 {
+                image.image().read_u64(rva as usize)
+            } else {
+                image.image().read_u32(rva as usize).map(u64::from)
+            };
+            if let Some(value) = word
+                && value.wrapping_sub(image.base()) < image.size_of_image()
+            {
+                data_pointers.push(value);
+            }
+        }
+    }
+    data_pointers.sort_unstable();
+    data_pointers.dedup();
+    sites.sort_unstable();
+    sites.dedup();
+    Ok(RelocationFacts {
+        code_sites: (!sites.is_empty()).then_some(sites),
+        data_pointers,
+    })
 }
 
 impl<'a> Module<'a> {
@@ -503,7 +603,14 @@ impl<'a> Module<'a> {
             rich_verified: crate::pe_rich::read_rich_header(&rich_window(image))
                 .is_some_and(|rich| rich.checksum_ok),
             guard_fids,
+            code_relocations: None,
+            data_pointers: Vec::new(),
         };
+        if !options.skip_code_scan {
+            let facts = relocation_facts(image, checkpoint)?;
+            module.code_relocations = facts.code_sites;
+            module.data_pointers = facts.data_pointers;
+        }
         module.functions.sort_by_key(|f| f.begin);
         checkpoint.check()?;
         let listed = parsed
@@ -637,6 +744,16 @@ impl<'a> Module<'a> {
             Some(Err(cancel::Cancelled)) => return refuse(as_image),
             Some(Ok(fids)) => fids,
             None => None,
+        };
+        let relocations = match as_image
+            .as_ref()
+            .ok()
+            .filter(|_| !options.skip_code_scan)
+            .map(|image| relocation_facts(image, checkpoint))
+        {
+            Some(Err(cancel::Cancelled)) => return refuse(as_image),
+            Some(Ok(facts)) => facts,
+            None => RelocationFacts::default(),
         };
         // The one import reader, over the module's pages read as an image;
         // each slot's value is what the memory holds (a dump's bound
@@ -817,6 +934,8 @@ impl<'a> Module<'a> {
                     && crate::pe_rich::read_rich_header(&page).is_some_and(|rich| rich.checksum_ok)
             },
             guard_fids,
+            code_relocations: relocations.code_sites,
+            data_pointers: relocations.data_pointers,
         };
         module.functions.sort_by_key(|f| f.begin);
         if checkpoint.poll() {
@@ -994,12 +1113,13 @@ impl<'a> Module<'a> {
 
     /// The slot walk every ABI shares: from `start` (the address point)
     /// while each word is code (or `accept` says the word is a slot of
-    /// another kind), stopping at a recognised header, a non-code word, a
+    /// another kind), stopping at a recognised header, a word code names
+    /// as data (`referenced`: the next object, task P2), a non-code word, a
     /// foreign pointer, the section end or the ceiling.
     pub fn walk_slots(
         &self,
         start: u64,
-        headers: &HashSet<u64>,
+        stops: Stops<'_>,
         accept: &dyn Fn(u64, u64) -> Option<SlotKind>,
         symbols: Option<&dyn SymbolLookup>,
         memory: Option<&dyn MemoryTrait>,
@@ -1016,8 +1136,11 @@ impl<'a> Module<'a> {
             if at + width > end {
                 return (slots, VTableEnd::SectionEnd);
             }
-            if at != start && headers.contains(&at) {
+            if at != start && stops.headers.contains(&at) {
                 return (slots, VTableEnd::NextHeader { at });
+            }
+            if at != start && stops.referenced.contains(&at) {
+                return (slots, VTableEnd::Referenced { at });
             }
             let Some(value) = self.read_ptr(at) else {
                 return (slots, VTableEnd::SectionEnd);
@@ -1685,18 +1808,92 @@ pub(crate) fn recover(
     for found in [&msvc, &itanium, &rust] {
         headers.extend(found.headers.iter().copied());
     }
+    // The code's own word on where objects begin (task P2): every address an
+    // instruction names as data, and every exported address — a slot run
+    // ends at either.
+    let code = if options.skip_code_scan {
+        super::code_scan::CodeFacts::default()
+    } else {
+        super::code_scan::scan_code(module, !options.skip_rttiless, checkpoint)?
+    };
+    let mut referenced = code.referenced.clone();
+    referenced.extend(module.exports.values().copied());
+    // A relocated data word that points at a word holding a code address
+    // outside the code: a static object's vptr, a pointer to the next object.
+    let width = module.width() as u64;
+    let mut stride = checkpoint.stride(cancel::PER_ITEM);
+    for &value in &module.data_pointers {
+        if stride.tick() {
+            return Err(PeRttiError::Cancelled);
+        }
+        if value % width == 0
+            && !module.is_code_va(value)
+            && module.read_ptr(value).is_some_and(|w| module.is_code_va(w))
+        {
+            referenced.insert(value);
+        }
+    }
+    if !options.skip_code_scan {
+        sink.note(
+            diagnostics::RTTI_SCAN_SUMMARY,
+            "code scan",
+            "code sections",
+            format!(
+                "the code scan decoded {} bytes and found {} data addresses that hold a code address and {} stores of an image address; {} code segment(s) not decoded because another code section maps the same bytes; {} absolute operand(s) name an address of the image, {} of them at a relocated site{}{}",
+                code.decoded,
+                code.referenced.len(),
+                code.stores.len(),
+                code.aliased,
+                code.absolute_operands,
+                code.relocated_operands,
+                match code.relocations_disowned {
+                    Some((vouched, absolute)) => format!(
+                        " (the image's code relocations vouched for {vouched} of {absolute}, fewer than half: they are not this code's, so every absolute operand counted)"
+                    ),
+                    None => String::new(),
+                },
+                if code.capped.is_some() {
+                    "; every count is of the bytes decoded before the ceiling below"
+                } else {
+                    ""
+                }
+            ),
+        );
+    }
+    if let Some(ceiling) = code.capped {
+        sink.degraded(
+            diagnostics::RTTI_SCAN_SUMMARY,
+            "code scan",
+            "code sections",
+            format!(
+                "the code scan stopped at {ceiling}: code past it names no object, so a slot run there ends only where the words say"
+            ),
+        );
+    }
     // Phase 2: slot walks with the union of headers.
     let mut msvc = msvc;
     let mut itanium = itanium;
     let mut rust = rust;
     super::msvc::walk(
-        module, &mut msvc, &headers, symbols, memory, &budget, checkpoint,
+        module,
+        &mut msvc,
+        Stops {
+            headers: &headers,
+            referenced: &referenced,
+        },
+        symbols,
+        memory,
+        &budget,
+        checkpoint,
     );
     checkpoint.check()?;
     super::itanium::walk(
         module,
         &mut itanium,
-        &headers,
+        Stops {
+            headers: &headers,
+            referenced: &referenced,
+        },
         symbols,
         memory,
         &budget,
@@ -1704,7 +1901,16 @@ pub(crate) fn recover(
     );
     checkpoint.check()?;
     super::rust::walk(
-        module, &mut rust, &headers, symbols, memory, &budget, checkpoint,
+        module,
+        &mut rust,
+        Stops {
+            headers: &headers,
+            referenced: &referenced,
+        },
+        symbols,
+        memory,
+        &budget,
+        checkpoint,
     );
     checkpoint.check()?;
     let summaries = [
@@ -1948,6 +2154,55 @@ pub(crate) fn recover(
             budget.spent()
         ),
     );
+    // Vtables without RTTI (task P2): the `??_7` exports and the heads the
+    // code stores, walked with the same stops.
+    let rtti_heads: HashSet<u64> = vtables.iter().map(|v| v.va).collect();
+    let rttiless = if options.skip_rttiless || options.skip_code_scan {
+        super::rttiless::Found::default()
+    } else {
+        super::rttiless::find(
+            &super::rttiless::Inputs {
+                module,
+                code: &code,
+                stops: Stops {
+                    headers: &headers,
+                    referenced: &referenced,
+                },
+                rtti_heads: &rtti_heads,
+                symbols,
+                memory,
+                budget: &budget,
+            },
+            checkpoint,
+        )?
+    };
+    if !options.skip_code_scan && !options.skip_rttiless {
+        sink.note(
+            diagnostics::RTTI_SCAN_SUMMARY,
+            "code scan",
+            "vtables without RTTI",
+            format!(
+                "{} vtable(s) without RTTI ({} named by a `??_7` symbol, {} installed by a store, {} bound to a class, {} shared between classes); {} stored head(s) with no slot run behind them; {} stored head(s) are RTTI vftables",
+                rttiless.vtables.len(),
+                rttiless.vtables.iter().filter(|v| !v.symbols.is_empty()).count(),
+                rttiless.vtables.iter().filter(|v| !v.writes.is_empty()).count(),
+                rttiless.vtables.iter().filter(|v| !v.classes.is_empty()).count(),
+                rttiless.vtables.iter().filter(|v| v.is_shared()).count(),
+                rttiless.no_run,
+                rttiless.rtti_agree,
+            ),
+        );
+    }
+    if rttiless.capped {
+        sink.degraded(
+            diagnostics::RTTI_CEILING,
+            "vtables without RTTI",
+            "type recovery",
+            format!(
+                "the vtables without RTTI reached MAX_RTTI_VTABLES ({MAX_RTTI_VTABLES}): the heads past it were not walked"
+            ),
+        );
+    }
     let info = TypeInfo {
         image_base: module.base,
         is_64_bit: module.is_64,
@@ -1958,6 +2213,7 @@ pub(crate) fn recover(
         hierarchy,
         abi_seen,
         sections_scanned: scanned,
+        rttiless: rttiless.vtables,
         diagnostics: sink.finish(),
     };
     debug_assert!(info.validate().is_ok(), "{:?}", info.validate());
@@ -2057,6 +2313,8 @@ mod tests {
             source: "test",
             rich_verified: false,
             guard_fids: fids.map(|list| list.iter().copied().collect()),
+            code_relocations: None,
+            data_pointers: Vec::new(),
         }
     }
 
@@ -2074,7 +2332,17 @@ mod tests {
         let start = 0x1_4000_2000u64;
 
         let listed = module_with_a_run(Some(&[0x1000, 0x1010]));
-        let (slots, end) = listed.walk_slots(start, &headers, &accept, None, None, &budget);
+        let (slots, end) = listed.walk_slots(
+            start,
+            Stops {
+                headers: &headers,
+                referenced: &HashSet::new(),
+            },
+            &accept,
+            None,
+            None,
+            &budget,
+        );
         assert_eq!(
             slots.iter().map(|s| s.va).collect::<Vec<_>>(),
             vec![0x1_4000_1000, 0x1_4000_1010],
@@ -2089,7 +2357,17 @@ mod tests {
         );
 
         let unlisted = module_with_a_run(None);
-        let (slots, end) = unlisted.walk_slots(start, &headers, &accept, None, None, &budget);
+        let (slots, end) = unlisted.walk_slots(
+            start,
+            Stops {
+                headers: &headers,
+                referenced: &HashSet::new(),
+            },
+            &accept,
+            None,
+            None,
+            &budget,
+        );
         assert_eq!(
             slots.len(),
             3,
@@ -2099,5 +2377,46 @@ mod tests {
             matches!(end, VTableEnd::NotCode { .. }),
             "and ends where it always did: {end:?}"
         );
+    }
+
+    /// Task P2: the slot walk stops at a word the code names as data — the
+    /// next object (`mfc140u.dll`'s `messageMap` after a vftable) — and not
+    /// at the start, which code names as the vtable itself.
+    #[test]
+    fn the_slot_walk_stops_at_a_word_the_code_names() {
+        let headers = HashSet::new();
+        let accept = |_: u64, _: u64| None;
+        let budget = SlotBudget::new();
+        let start = 0x1_4000_2000u64;
+        let module = module_with_a_run(None);
+        let referenced: HashSet<u64> = [start, start + 16].into_iter().collect();
+        let (slots, end) = module.walk_slots(
+            start,
+            Stops {
+                headers: &headers,
+                referenced: &referenced,
+            },
+            &accept,
+            None,
+            None,
+            &budget,
+        );
+        assert_eq!(slots.len(), 2, "cut before the named word: {end:?}");
+        assert_eq!(end, VTableEnd::Referenced { at: start + 16 });
+        // A named word past the run's own end changes nothing.
+        let referenced: HashSet<u64> = [start + 32].into_iter().collect();
+        let (slots, end) = module.walk_slots(
+            start,
+            Stops {
+                headers: &headers,
+                referenced: &referenced,
+            },
+            &accept,
+            None,
+            None,
+            &budget,
+        );
+        assert_eq!(slots.len(), 3);
+        assert!(matches!(end, VTableEnd::NotCode { .. }), "{end:?}");
     }
 }

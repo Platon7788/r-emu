@@ -227,6 +227,7 @@ fn synthetic(n: usize, seed: u64) -> TypeInfo {
         hierarchy,
         abi_seen: vec![Abi::Msvc],
         sections_scanned: Vec::new(),
+        rttiless: Vec::new(),
         diagnostics: Diagnostics::new(),
     }
 }

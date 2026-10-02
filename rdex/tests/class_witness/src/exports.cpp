@@ -127,6 +127,36 @@ public:
     int TickCount;
 };
 
+// Polymorphic members (task P2 fix round 1). A member's constructor runs in
+// its owner's, after the owner's own vptr: it stores the member's vtable at
+// this + k, and that vtable is not the owner's. The member class is not
+// exported, so no `??_7` name settles whose table it is.
+struct FMemberArchive {
+    FMemberArchive() : Pos(0) {}
+    virtual ~FMemberArchive() {}
+    virtual int Read() { return ++Pos; }
+    int Pos;
+};
+
+// A polymorphic class with a polymorphic member at a non-zero offset.
+class ENGINE_API ULevel : public UObject {
+public:
+    ULevel();
+    void Destroy() override;
+    FMemberArchive Saver;
+    int Actors;
+};
+
+// A non-polymorphic class whose first member is polymorphic: its constructor
+// stores the member's vtable at this + 0, and the class has no vftable.
+class ENGINE_API FLevelHandle {
+public:
+    FLevelHandle();
+    int Count() const;
+    FMemberArchive Ar;
+    int Num;
+};
+
 template <class T>
 class TBox {
 public:
@@ -190,6 +220,12 @@ FString::~FString() { Num = -1; }
 int FString::Len() const { return Num; }
 
 UEngine::UEngine() : TickCount(0) {}
+
+ULevel::ULevel() : Actors(0) {}
+void ULevel::Destroy() { UObject::Destroy(); Actors = Saver.Read(); }
+
+FLevelHandle::FLevelHandle() : Num(0) {}
+int FLevelHandle::Count() const { return Num; }
 int UEngine::Exec(const char* cmd) { return cmd[0] == 'Q'; }
 void UEngine::Init() { TickCount = 1; }
 
@@ -226,6 +262,8 @@ extern "C" CORE_API void* Spawn(int which) {
     case 3: return new UIntProperty;
     case 4: return new UClass;
     case 5: return new FArchive;
+    case 7: return new ULevel;
+    case 8: return new FLevelHandle;
     default: return new TBox<int>(which);
     }
 }

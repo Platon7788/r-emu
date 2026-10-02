@@ -57,7 +57,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use remu64::memory::MemoryTrait;
 
-use super::scan::{Found, Module, Scope, Sink, SlotBudget, find_all, over_sections, words};
+use super::scan::{Found, Module, Scope, Sink, SlotBudget, Stops, find_all, over_sections, words};
 use super::{
     Abi, BaseOffset, BaseRef, Class, ClassId, HierarchyStatus, ItaniumHeader, RecoverOptions,
     RttiKind, RttiObject, SlotKind, SymbolLookup, SymbolSource, TypeDescriptor, TypeDescriptorId,
@@ -466,7 +466,17 @@ pub(crate) fn scan(
     let own_headers: HashSet<u64> = vts.iter().map(|v| v.ap - 2 * w).collect();
     let accept = |at: u64, value: u64| vacant_slot(module, &own_headers, at, value);
     for vt in &mut vts {
-        let (slots, _) = module.walk_slots(vt.ap, &own_headers, &accept, None, memory, budget);
+        let (slots, _) = module.walk_slots(
+            vt.ap,
+            Stops {
+                headers: &own_headers,
+                referenced: &HashSet::new(),
+            },
+            &accept,
+            None,
+            memory,
+            budget,
+        );
         vt.slots = slots.len();
     }
     // Groups: per class, sorted address points; contiguity decides.
@@ -1105,13 +1115,13 @@ pub(crate) fn scan(
 pub(crate) fn walk(
     module: &Module<'_>,
     found: &mut Found,
-    headers: &HashSet<u64>,
+    stops: Stops<'_>,
     symbols: Option<&dyn SymbolLookup>,
     memory: Option<&dyn MemoryTrait>,
     budget: &SlotBudget,
     checkpoint: &Checkpoint<'_>,
 ) {
-    let accept = |at: u64, value: u64| vacant_slot(module, headers, at, value);
+    let accept = |at: u64, value: u64| vacant_slot(module, stops.headers, at, value);
     // One vtable's slot walk per iteration (task R8).
     let mut stride = checkpoint.stride(cancel::PER_READ);
     for vtable in &mut found.vtables {
@@ -1119,7 +1129,7 @@ pub(crate) fn walk(
             return;
         }
         let (slots, ended_by) =
-            module.walk_slots(vtable.va, headers, &accept, symbols, memory, budget);
+            module.walk_slots(vtable.va, stops, &accept, symbols, memory, budget);
         vtable.slots = slots;
         vtable.ended_by = ended_by;
     }

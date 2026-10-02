@@ -90,8 +90,10 @@
 //! it for a caller who read a PDB some other way (the x86 fixture PDB in
 //! the tests, through the `pdb` crate).
 
+pub(crate) mod code_scan;
 pub mod itanium;
 pub mod msvc;
+pub(crate) mod rttiless;
 pub mod rust;
 pub(crate) mod scan;
 
@@ -528,6 +530,22 @@ pub enum VTableEnd {
         /// Where.
         at: u64,
     },
+    /// A word whose address the image's code takes — a `lea` of it
+    /// (RIP-relative or absolute), an address immediate — or a relocated
+    /// data word or the export table names (task P2 of the class-recovery
+    /// plan). A vtable's interior is reached through a vptr and never named;
+    /// the next object is. A memory operand that only reads through the
+    /// address does not count: code with Control Flow Guard reads a known
+    /// vtable's slot directly (fix round 1, `Windows.UI.Xaml.dll`). Measured on `mfc140u.dll`
+    /// against its PDB's `LF_VTSHAPE` (`cargo xtask class-eval`,
+    /// 2026-09-29): the walk ran 266 slots past a vftable's end, x64 and x86
+    /// together, and this rule cuts every one of them and no true slot (the
+    /// one read by hand, after `CMFCAcceleratorKey`'s vftable, is the
+    /// `messageMap` its `GetMessageMap` names).
+    Referenced {
+        /// Where.
+        at: u64,
+    },
     /// A word that is neither code nor a recognised slot.
     NotCode {
         /// Where.
@@ -743,6 +761,117 @@ pub struct VTable {
     pub demangled: Option<String>,
     /// The section the address point lies in.
     pub section: String,
+}
+
+// ===========================================================================
+// Vtables without RTTI (task P2)
+// ===========================================================================
+
+/// A vtable found without RTTI (task P2 of the class-recovery plan): an
+/// address the export table (or the [`SymbolLookup`]) names `??_7…`, or one
+/// a function stores into an object — `mov [this + k], vtable` — with a run
+/// of code addresses behind it. The slot run ends as an RTTI vftable's does,
+/// and also where the code or the export table names the next object
+/// ([`VTableEnd::Referenced`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub struct RttilessVTable {
+    /// The head: the first slot, what a vptr holds.
+    pub va: u64,
+    /// The classes the evidence binds it to, by display name
+    /// (`ns::Foo<int>`, as the demangler prints them), sorted and distinct.
+    /// Where the head has `??_7` names, the classes they name, and nothing
+    /// else. Where it has none, the class of every exported or PDB-named
+    /// constructor that installs it as its own: the constructor's last store
+    /// at `this + 0`, or a store at `this + k` before that one (a base
+    /// subobject's vptr; MSVC stores bases' vptrs, then its own, then
+    /// constructs members, whose stores bind nothing). A destructor binds
+    /// nothing (see `rtti/rttiless.rs`). Empty when nothing names one.
+    /// **More than one is a vtable shared** between classes
+    /// (identical-COMDAT folding): reported, never resolved to one.
+    ///
+    /// A constructor of a class with no vftable whose first member is
+    /// polymorphic stores the member's vtable at `this + 0`, which reads like
+    /// a primary vptr. Where the module exports `??_7` names, an exported
+    /// constructor of a class whose vftable is not among them binds
+    /// nothing (an exported polymorphic class exports its vftable); where
+    /// it exports none, such a store binds, and the binding is wrong (task
+    /// P2 fix round 1, the witness's `FLevelHandle`).
+    pub classes: Vec<String>,
+    /// The bases the `??_7…6B<base>@` names say the vtable serves (`{for
+    /// `Base'}`), by display name, sorted and distinct; empty when every
+    /// name is a primary table's. More than one: folded tables whose names
+    /// disagree, reported rather than picked.
+    pub for_bases: Vec<String>,
+    /// Every `??_7` name of the head, sorted: the export table's and the
+    /// [`SymbolLookup`]'s. More than one where identical-COMDAT folding
+    /// shares the table.
+    pub symbols: Vec<String>,
+    /// The slots.
+    pub slots: Vec<Slot>,
+    /// Why the slot run ended.
+    pub ended_by: VTableEnd,
+    /// Every store of the head into memory the code scan found, in address
+    /// order: the vptr writes.
+    pub writes: Vec<VptrWrite>,
+    /// The section the head lies in.
+    pub section: String,
+    /// How sure the record is: [`Tier::Proven`](crate::evidence::Tier::Proven)
+    /// where a `??_7` name (exported, or the caller's symbols') states the
+    /// head and its classes; [`Tier::Inferred`](crate::evidence::Tier::Inferred)
+    /// where only stores into objects found it, and only named constructors
+    /// bind its classes.
+    pub tier: crate::evidence::Tier,
+    /// Why: every `??_7` name ([`ProofStep::ExportName`](crate::evidence::ProofStep::ExportName),
+    /// [`ProofStep::SymbolName`](crate::evidence::ProofStep::SymbolName)),
+    /// sorted; every store ([`ProofStep::VptrStore`](crate::evidence::ProofStep::VptrStore)),
+    /// in address order; and every constructor that binds a class
+    /// ([`ProofStep::ConstructorStore`](crate::evidence::ProofStep::ConstructorStore)),
+    /// by address (task P2, on `rdex::evidence` since its merge).
+    pub proof: Vec<crate::evidence::ProofStep>,
+}
+
+impl RttilessVTable {
+    /// Bound to more than one class: a table identical-COMDAT folding
+    /// shares.
+    pub fn is_shared(&self) -> bool {
+        self.classes.len() > 1
+    }
+
+    /// The `this` offsets the vtable is stored at, ascending: `0` for a
+    /// class's primary vptr, `k` for the vptr of the subobject at `k`
+    /// (an embedded or base subobject).
+    pub fn subobject_offsets(&self) -> Vec<i64> {
+        let offsets: std::collections::BTreeSet<i64> =
+            self.writes.iter().filter_map(|w| w.this_offset).collect();
+        offsets.into_iter().collect()
+    }
+}
+
+/// One store of a vtable's head into memory (task P2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub struct VptrWrite {
+    /// The storing instruction.
+    pub at: u64,
+    /// The function it is in, when the scan knows where that starts (a
+    /// `.pdata` begin, or the instruction after a block end and its
+    /// alignment filler).
+    pub function: Option<u64>,
+    /// `function` is the scan's guess — a block end followed by alignment
+    /// filler or a 16-byte boundary, or a code section's first byte — and
+    /// not a `.pdata` begin (always so on x86, which has no `.pdata`). A
+    /// guessed start is where the scan assumed `this` arrived; it is not a
+    /// fact about the image's functions (review M4).
+    pub function_guessed: bool,
+    /// `Some(k)`: the store is to `this + k`, `this` being the function's
+    /// first argument (`rcx`/`ecx` on entry, or the first stack argument on
+    /// x86), followed through copies, constant offsets and stack spills.
+    /// `None`: through another pointer (an object `operator new` returned,
+    /// a local).
+    pub this_offset: Option<i64>,
 }
 
 // ===========================================================================
@@ -1250,6 +1379,12 @@ pub struct TypeInfo {
     pub abi_seen: Vec<Abi>,
     /// The sections the scanners read, by name, in file order.
     pub sections_scanned: Vec<String>,
+    /// Every vtable found without RTTI (task P2), in ascending order of
+    /// head: none of them is also in [`vtables`](Self::vtables). Absent
+    /// from a serialised `TypeInfo` written before it existed (FACTS 14),
+    /// which then reads back with none (review M9).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub rttiless: Vec<RttilessVTable>,
     /// What was skipped, degraded or noted — never silent.
     pub diagnostics: Diagnostics,
 }
@@ -1489,6 +1624,16 @@ pub struct RecoverOptions {
     /// linked `/MERGE:.rdata=.text`. Off by default: a hash before an XFG
     /// function, an immediate, is never a slot unless asked.
     pub scan_code_sections: bool,
+    /// Leave out the code scan (task P2): no slot run is cut where code
+    /// names a word, and no vtable is found without RTTI. The RTTI-only
+    /// answer at its old cost, for a caller that wants it and for the bench
+    /// that measures what the scan costs.
+    pub skip_code_scan: bool,
+    /// Leave out the vtables without RTTI (`TypeInfo::rttiless` stays empty)
+    /// but keep the code scan's cuts: for the crate's own callers that read
+    /// only `vtables` (the function map's type-recovering door, the pointer
+    /// tables' own recovery; task P2 fix round 1, review I5c).
+    skip_rttiless: bool,
     /// Asked between pieces of the scan (task R8); private, set by
     /// [`with_cancel`](Self::with_cancel).
     cancel: Option<crate::cancel::HeldProbe>,
@@ -1513,6 +1658,19 @@ impl RecoverOptions {
         self.cancel.as_ref().map(crate::cancel::HeldProbe::get)
     }
 
+    /// These options without the vtables found without RTTI (see the
+    /// private field `skip_rttiless`).
+    pub(crate) fn without_rttiless(mut self) -> Self {
+        self.skip_rttiless = true;
+        self
+    }
+
+    /// These options without the code scan.
+    pub(crate) fn without_code_scan(mut self) -> Self {
+        self.skip_code_scan = true;
+        self
+    }
+
     pub(crate) fn checkpoint(&self) -> crate::cancel::Checkpoint<'_> {
         crate::cancel::Checkpoint::new(self.cancel.as_ref().map(crate::cancel::HeldProbe::get))
     }
@@ -1523,6 +1681,8 @@ impl fmt::Debug for RecoverOptions {
         f.debug_struct("RecoverOptions")
             .field("known_cxxabi_vtables", &self.known_cxxabi_vtables)
             .field("scan_code_sections", &self.scan_code_sections)
+            .field("skip_code_scan", &self.skip_code_scan)
+            .field("skip_rttiless", &self.skip_rttiless)
             .field(
                 "cancel",
                 &crate::cancel::probe_label(
@@ -1537,6 +1697,8 @@ impl PartialEq for RecoverOptions {
     fn eq(&self, other: &Self) -> bool {
         self.known_cxxabi_vtables == other.known_cxxabi_vtables
             && self.scan_code_sections == other.scan_code_sections
+            && self.skip_code_scan == other.skip_code_scan
+            && self.skip_rttiless == other.skip_rttiless
             && match (&self.cancel, &other.cancel) {
                 (None, None) => true,
                 (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a.get(), b.get()),

@@ -365,6 +365,9 @@ pub enum Source {
     Export,
     /// `pointer_tables`' `ComVTable` runs.
     Com,
+    /// `TypeInfo::rttiless` (task P2): the vtables `recover_types` finds
+    /// without RTTI, from `??_7` exports and the heads the code stores.
+    Rttiless,
 }
 
 impl Source {
@@ -373,6 +376,7 @@ impl Source {
             Source::Rtti => "rtti",
             Source::Export => "export",
             Source::Com => "com",
+            Source::Rttiless => "rttiless",
         }
     }
 }
@@ -396,6 +400,14 @@ pub struct Answers {
     /// addresses of the image: what a slot query on an exported vftable
     /// reads today.
     pub export_slots: BTreeMap<u32, Vec<u32>>,
+    /// (vtable rva, index, target rva), from `TypeInfo::rttiless`.
+    pub rttiless_slots: BTreeSet<(u32, u32, u32)>,
+    /// (vtable rva, squeezed display name) of every class `TypeInfo::rttiless`
+    /// binds a vtable to; `score` spells it as the truth's key.
+    pub rttiless_named: BTreeSet<(u32, String)>,
+    /// (vtable rva, `this` offset): per storing function and offset, the
+    /// last vptr write — the offset a constructor leaves the vtable at.
+    pub subobject_offsets: BTreeSet<(u32, i64)>,
     /// Refusals and errors, by reader, so a zero is never silent.
     pub notes: Vec<String>,
     /// The virtual-call index over the image's RTTI with its code (task
@@ -437,6 +449,33 @@ pub fn answers(image: &PeImage) -> Answers {
         }
         out.bindings.insert(Source::Rtti, bound);
         out.classes.insert(Source::Rtti, named);
+        // Vtables without RTTI (task P2).
+        let found = out.vtables.entry(Source::Rttiless).or_default();
+        let mut last: BTreeMap<(u64, i64), (u64, u32)> = BTreeMap::new();
+        for vtable in &types.rttiless {
+            let Some(at) = rva(vtable.va) else { continue };
+            found.insert(at);
+            for class in &vtable.classes {
+                out.rttiless_named.insert((at, squeeze(class)));
+            }
+            for (i, slot) in vtable.slots.iter().enumerate() {
+                if let Some(target) = rva(slot.va) {
+                    out.rttiless_slots
+                        .insert((at, u32::try_from(i).unwrap_or(u32::MAX), target));
+                }
+            }
+            for write in &vtable.writes {
+                if let (Some(function), Some(offset)) = (write.function, write.this_offset) {
+                    let entry = last.entry((function, offset)).or_insert((write.at, at));
+                    if write.at >= entry.0 {
+                        *entry = (write.at, at);
+                    }
+                }
+            }
+        }
+        for ((_, offset), (_, at)) in last {
+            out.subobject_offsets.insert((at, offset));
+        }
         for class in &types.classes {
             let derived = class_key_of_unique(&class.raw_name);
             for b in &class.bases {
@@ -659,7 +698,7 @@ pub fn score(truth: &Truth, answers: &Answers, types: Option<&SiteTypes>) -> Sco
     // vtables found, per source and over their union.
     let truth_vt: BTreeSet<u32> = truth.vtables.iter().map(|v| v.rva).collect();
     let mut any = BTreeSet::new();
-    for source in [Source::Rtti, Source::Export, Source::Com] {
+    for source in [Source::Rtti, Source::Export, Source::Com, Source::Rttiless] {
         let claims = answers.vtables.get(&source).cloned().unwrap_or_default();
         any.extend(claims.iter().copied());
         put("vtables", source.name(), Count::of(&truth_vt, &claims));
@@ -680,6 +719,13 @@ pub fn score(truth: &Truth, answers: &Answers, types: Option<&SiteTypes>) -> Sco
         any.extend(claims.iter().cloned());
         put("binding", source.name(), Count::of(&truth_bind, &claims));
     }
+    let rttiless_bind = rttiless_bindings(truth, answers);
+    any.extend(rttiless_bind.iter().cloned());
+    put(
+        "binding",
+        "rttiless",
+        Count::of(&truth_bind, &rttiless_bind),
+    );
     put("binding", "any", Count::of(&truth_bind, &any));
 
     // hierarchy edges among the classes with a vftable. Today only RTTI
@@ -730,8 +776,36 @@ pub fn score(truth: &Truth, answers: &Answers, types: Option<&SiteTypes>) -> Sco
         .collect();
     put("vbase-pmd", "rtti", Count::of(&truth_pmd, &claim_pmd));
 
-    // slot to function.
+    // slot to function: RTTI's, the vtables found without it, and both.
     put("slots", "rtti", Count::of(&truth.slots, &answers.slots));
+    put(
+        "slots",
+        "rttiless",
+        Count::of(&truth.slots, &answers.rttiless_slots),
+    );
+    let all_slots: BTreeSet<(u32, u32, u32)> = answers
+        .slots
+        .union(&answers.rttiless_slots)
+        .copied()
+        .collect();
+    put("slots", "any", Count::of(&truth.slots, &all_slots));
+
+    // The `this` offset a constructor leaves each vtable at, over the
+    // vtables whose offset the truth states: 0 for a `??_7X@B@`, the
+    // direct base's offset for a `??_7X@B<base>@`.
+    let truth_offsets = truth_subobject_offsets(truth);
+    let known: BTreeSet<u32> = truth_offsets.iter().map(|(rva, _)| *rva).collect();
+    let claim_offsets: BTreeSet<(u32, i64)> = answers
+        .subobject_offsets
+        .iter()
+        .filter(|(rva, _)| known.contains(rva))
+        .copied()
+        .collect();
+    put(
+        "subobject-offsets",
+        "rttiless",
+        Count::of(&truth_offsets, &claim_offsets),
+    );
 
     // Slot prototypes and field offsets: rdex answers none of them today.
     // The truth is counted so the zero has a denominator.
@@ -835,7 +909,7 @@ fn slot_query(answers: &Answers, source: Source, class: &str, slot: u32) -> BTre
                     set.insert(*target);
                 }
             }
-            Source::Com => {}
+            Source::Com | Source::Rttiless => {}
         }
     }
     set
@@ -1013,6 +1087,40 @@ pub fn differences(truth: &Truth, answers: &Answers, n: usize) -> Vec<String> {
         .collect();
     diff(&mut out, "edges/rtti", &truth_edges, &claims, n);
     diff(&mut out, "slots/rtti", &truth.slots, &answers.slots, n);
+    diff(
+        &mut out,
+        "slots/rttiless",
+        &truth.slots,
+        &answers.rttiless_slots,
+        n,
+    );
+    let truth_bind: BTreeSet<(u32, String)> = truth
+        .vtables
+        .iter()
+        .map(|v| (v.rva, v.class.clone()))
+        .collect();
+    diff(
+        &mut out,
+        "binding/rttiless",
+        &truth_bind,
+        &rttiless_bindings(truth, answers),
+        n,
+    );
+    let truth_offsets = truth_subobject_offsets(truth);
+    let known: BTreeSet<u32> = truth_offsets.iter().map(|(rva, _)| *rva).collect();
+    let claims: BTreeSet<(u32, i64)> = answers
+        .subobject_offsets
+        .iter()
+        .filter(|(rva, _)| known.contains(rva))
+        .copied()
+        .collect();
+    diff(
+        &mut out,
+        "subobject-offsets/rttiless",
+        &truth_offsets,
+        &claims,
+        n,
+    );
     out
 }
 
@@ -1042,4 +1150,58 @@ pub fn render(label: &str, scores: &Scores) -> String {
         );
     }
     out
+}
+
+/// (vtable rva, subobject offset) for each `??_7` vftable of the truth whose
+/// offset the truth states: `??_7X@@6B@` is X's primary table, at 0;
+/// `??_7X@@6B<base>@` serves X's direct non-virtual base `<base>`, at the
+/// offset the `base` record gives. A base spelled with a back-reference, an
+/// indirect base or a virtual one is left out: nothing here resolves it.
+pub fn truth_subobject_offsets(truth: &Truth) -> BTreeSet<(u32, i64)> {
+    let mut out = BTreeSet::new();
+    for v in &truth.vtables {
+        let Some(rest) = v.symbol.strip_prefix("??_7") else {
+            continue;
+        };
+        let Some(at) = rest.find("@@6B") else {
+            continue;
+        };
+        let base = &rest[at + 4..];
+        if base == "@" {
+            out.insert((v.rva, 0));
+            continue;
+        }
+        let Some(base) = base.strip_suffix('@') else {
+            continue;
+        };
+        if base.chars().any(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        if let Some(Some(offset)) = truth.bases.get(&(v.class.clone(), base.to_string(), false)) {
+            out.insert((v.rva, *offset));
+        }
+    }
+    out
+}
+
+/// `Answers::rttiless_named` in the truth's terms: a class named by its
+/// display name, spelled as the truth's key where the truth knows the name.
+pub fn rttiless_bindings(truth: &Truth, answers: &Answers) -> BTreeSet<(u32, String)> {
+    let by_name: BTreeMap<String, &String> = truth
+        .classes
+        .iter()
+        .map(|(key, (name, _))| (squeeze(name), key))
+        .collect();
+    answers
+        .rttiless_named
+        .iter()
+        .map(|(rva, name)| {
+            (
+                *rva,
+                by_name
+                    .get(name)
+                    .map_or_else(|| name.clone(), |k| (*k).clone()),
+            )
+        })
+        .collect()
 }

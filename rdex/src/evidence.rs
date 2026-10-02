@@ -280,6 +280,39 @@ pub enum ProofStep {
         /// The mangled name.
         name: String,
     },
+    /// The caller's symbols (a PDB, through
+    /// [`SymbolLookup`](crate::rtti::SymbolLookup)) name the address with a
+    /// mangled name that states the fact: a `??_7` vftable name (task P2).
+    #[non_exhaustive]
+    SymbolName {
+        /// The mangled name.
+        name: String,
+    },
+    /// The code stores the address into an object (task P2): the store at
+    /// `at`, in the function starting at `function` when the scan knows it,
+    /// to `this + this_offset` when `this_offset` is `Some` and through
+    /// another pointer otherwise. The address is then a vptr's value, and
+    /// with a run of code addresses behind it, a vtable's head.
+    #[non_exhaustive]
+    VptrStore {
+        /// The storing instruction.
+        at: u64,
+        /// Its function's start, when known.
+        function: Option<u64>,
+        /// The offset from the function's `this`, when the store is
+        /// through it.
+        this_offset: Option<i64>,
+    },
+    /// A named constructor installs the vtable as its class's own (task
+    /// P2): its last store at `this + 0`, or a subobject's store before it.
+    /// The name is the constructor's mangled name, which names the class.
+    #[non_exhaustive]
+    ConstructorStore {
+        /// The constructor's start.
+        function: u64,
+        /// Its mangled name (exported, or the caller's symbols').
+        name: String,
+    },
 }
 
 impl ProofStep {
@@ -302,6 +335,9 @@ impl ProofStep {
             ProofStep::CfgValid => "cfg.valid",
             ProofStep::ObservedInDump { .. } => "observed.dump",
             ProofStep::ExportName { .. } => "export.name",
+            ProofStep::SymbolName { .. } => "symbol.name",
+            ProofStep::VptrStore { .. } => "vptr.store",
+            ProofStep::ConstructorStore { .. } => "ctor.store",
         }
     }
 }
@@ -389,6 +425,27 @@ impl fmt::Display for ProofStep {
                 write!(f, "{count} live object(s) in the dump showed it")
             }
             ProofStep::ExportName { name } => write!(f, "the exported name `{name}` states it"),
+            ProofStep::SymbolName { name } => {
+                write!(f, "the caller's symbols name it `{name}`")
+            }
+            ProofStep::VptrStore {
+                at,
+                function,
+                this_offset,
+            } => {
+                write!(f, "the store at {at:#x}")?;
+                if let Some(function) = function {
+                    write!(f, " (in the function at {function:#x})")?;
+                }
+                match this_offset {
+                    Some(k) => write!(f, " writes it to `this + {k:#x}`"),
+                    None => f.write_str(" writes it into an object through another pointer"),
+                }
+            }
+            ProofStep::ConstructorStore { function, name } => write!(
+                f,
+                "the constructor `{name}` at {function:#x} installs it as its class's own vptr"
+            ),
         }
     }
 }
@@ -465,18 +522,53 @@ mod tests {
                 },
                 "export.name",
             ),
+            (
+                ProofStep::SymbolName {
+                    name: "??_7A@@6B@".into(),
+                },
+                "symbol.name",
+            ),
+            (
+                ProofStep::VptrStore {
+                    at: 0x1000,
+                    function: Some(0x1000),
+                    this_offset: Some(8),
+                },
+                "vptr.store",
+            ),
+            (
+                ProofStep::VptrStore {
+                    at: 0x1000,
+                    function: None,
+                    this_offset: None,
+                },
+                "vptr.store",
+            ),
+            (
+                ProofStep::ConstructorStore {
+                    function: 0x1000,
+                    name: "??0A@@QAE@XZ".into(),
+                },
+                "ctor.store",
+            ),
         ];
         let mut seen = std::collections::BTreeSet::new();
         for (step, id) in &pinned {
             assert_eq!(step.rule_id(), *id, "{step:?}");
-            assert!(seen.insert(*id), "`{id}` is used twice");
+            // `vptr.store` is pinned in both of its shapes; every other id
+            // once.
+            assert!(
+                seen.insert(*id) || *id == "vptr.store",
+                "`{id}` is used twice"
+            );
             let sentence = step.to_string();
             assert!(
                 !sentence.is_empty() && !sentence.contains("  "),
                 "{sentence:?}"
             );
         }
-        assert_eq!(pinned.len(), 14, "a new step is pinned here with its id");
+        assert_eq!(pinned.len(), 18, "a new step is pinned here with its id");
+        assert_eq!(seen.len(), 17, "17 distinct ids");
     }
 
     #[test]

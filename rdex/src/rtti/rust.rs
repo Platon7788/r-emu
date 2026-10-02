@@ -76,7 +76,7 @@ use std::collections::HashSet;
 use remu64::memory::MemoryTrait;
 
 use super::scan::{
-    Found, Module, Scope, Sink, SlotBudget, WORDS_PER_ASK, find_all, over_sections, words,
+    Found, Module, Scope, Sink, SlotBudget, Stops, WORDS_PER_ASK, find_all, over_sections, words,
 };
 use super::{
     Abi, RustHeader, SlotKind, SymbolLookup, SymbolSource, VTable, VTableEnd, VTableHeader,
@@ -324,8 +324,17 @@ pub(crate) fn scan(
             unevidenced += 1;
             continue;
         }
-        let (slots, _) =
-            module.walk_slots(candidate.va + 3 * w, &starts, &accept, None, memory, budget);
+        let (slots, _) = module.walk_slots(
+            candidate.va + 3 * w,
+            Stops {
+                headers: &starts,
+                referenced: &HashSet::new(),
+            },
+            &accept,
+            None,
+            memory,
+            budget,
+        );
         if slots.is_empty() {
             no_method += 1;
             continue;
@@ -404,7 +413,7 @@ pub(crate) fn scan(
 pub(crate) fn walk(
     module: &Module<'_>,
     found: &mut Found,
-    headers: &HashSet<u64>,
+    stops: Stops<'_>,
     symbols: Option<&dyn SymbolLookup>,
     memory: Option<&dyn MemoryTrait>,
     budget: &SlotBudget,
@@ -420,7 +429,7 @@ pub(crate) fn walk(
             return;
         }
         let (slots, ended_by) =
-            module.walk_slots(vtable.va + 3 * w, headers, &accept, symbols, memory, budget);
+            module.walk_slots(vtable.va + 3 * w, stops, &accept, symbols, memory, budget);
         vtable.slots = slots;
         vtable.ended_by = ended_by;
         if let Some(symbol) = symbols.and_then(|s| s.symbol_at(vtable.va)) {

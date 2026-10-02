@@ -222,6 +222,13 @@ name = "image_memory"
 path = "benches/image_memory.rs"
 harness = false
 
+# Task P2 (2026-09-29): what the code scan costs `recover_types`, with and
+# without it, from one build with interleaved runs (the plan's 2x budget).
+[[bench]]
+name = "type_recovery"
+path = "benches/type_recovery.rs"
+harness = false
+
 # Task P4 (2026-09-29): the virtual-call index — build and resolve_all on
 # Engine-sized type information, build's cost per input element across images,
 # and the reframing's runner-up (a derived walk per query). Its own harness;
