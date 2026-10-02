@@ -850,6 +850,16 @@ fn injection_report(
                                 compare::rdex_vs_cdb(&g, listed, walk).differences(),
                             );
                             record(out, C_CDB, o, d);
+                            // HeapWalk arbitrates the block rdex lost or
+                            // flipped: cdb, which still has it as it was,
+                            // is the one HeapWalk sides with.
+                            if let Some(t) = truth {
+                                let (o, d) = moved(
+                                    compare::arbitrate(&base.facts, walk, t).cdb_right,
+                                    compare::arbitrate(&g, walk, t).cdb_right,
+                                );
+                                record(out, C_ARBITRATION, o, d);
+                            }
                         }
                         None => record(
                             out,
@@ -946,26 +956,248 @@ fn injection_report(
             let (o, d) = moved(score(&dumps[i].facts), score(&f));
             record(out, comparator, o, d);
         }
-        // Not yet made on live facts: each fails the run, named.
-        Injection::DropRange
-        | Injection::ChangeWord
-        | Injection::DropModule
-        | Injection::DropThread
-        | Injection::DropHeap
-        | Injection::ZeroStackWord => {
-            let comparator = match what {
-                Injection::DropRange => C_PAGES,
-                Injection::ChangeWord => C_OBJECTS,
-                Injection::DropModule | Injection::DropThread => C_PROCESS,
-                Injection::DropHeap => C_CDB,
-                _ => C_STACK,
+        Injection::ChangeWord | Injection::DropModule | Injection::DropThread => {
+            // The truth's comparators run on a witness only; a real
+            // process has neither the comparator nor the injection.
+            let Some(t) = truth else { return };
+            let comparator = if what == Injection::ChangeWord {
+                C_OBJECTS
+            } else {
+                C_PROCESS
             };
-            record(
-                out,
-                comparator,
-                InjectOutcome::Skipped("not made on live facts yet".into()),
-                String::new(),
+            let Some(i) = at("t0") else {
+                record(
+                    out,
+                    comparator,
+                    InjectOutcome::Skipped("no t0 dump".into()),
+                    String::new(),
+                );
+                return;
+            };
+            let base = &dumps[i];
+            let mut f = base.facts.clone();
+            let Some(done) = compare::inject_truth(what, &mut f, t) else {
+                record(
+                    out,
+                    comparator,
+                    InjectOutcome::Skipped("no eligible fact".into()),
+                    String::new(),
+                );
+                return;
+            };
+            let _ = writeln!(out, "  inject {} into {}: {done}", what.name(), base.label);
+            let (o, d) = if what == Injection::ChangeWord {
+                moved(
+                    compare::objects(&base.facts, t).changed,
+                    compare::objects(&f, t).changed,
+                )
+            } else {
+                moved(
+                    compare::process(&base.facts, t).missing(),
+                    compare::process(&f, t).missing(),
+                )
+            };
+            record(out, comparator, o, d);
+        }
+        Injection::DropHeap => {
+            let Some(i) = at("t0") else {
+                record(
+                    out,
+                    C_CDB,
+                    InjectOutcome::Skipped("no t0 dump".into()),
+                    String::new(),
+                );
+                return;
+            };
+            let base = &dumps[i];
+            let Ok(CdbView { listed, walk, .. }) = &base.cdb else {
+                let reason = base.cdb.as_ref().err().cloned().unwrap_or_default();
+                record(
+                    out,
+                    C_CDB,
+                    InjectOutcome::Skipped(format!("no cdb view of {}: {reason}", base.label)),
+                    String::new(),
+                );
+                return;
+            };
+            // A heap both rdex and cdb walked: dropped from rdex, cdb alone
+            // has it (and HeapWalk misses it); dropped from cdb, rdex alone.
+            let walked = |b: &BlockFact| {
+                walk.get(&b.heap)
+                    .is_some_and(|h| h.skip.is_none() && !h.blocks.is_empty())
+                    && listed.iter().any(|&(h, _)| h == b.heap)
+            };
+            let mut f = base.facts.clone();
+            let Some(done) = compare::inject_where(what, &mut f, None, &walked) else {
+                record(
+                    out,
+                    C_CDB,
+                    InjectOutcome::Skipped("no heap both rdex and cdb walked".into()),
+                    String::new(),
+                );
+                return;
+            };
+            let _ = writeln!(out, "  inject {} into {}: {done}", what.name(), base.label);
+            let dropped: Vec<u64> = base
+                .facts
+                .heaps
+                .iter()
+                .map(|h| h.base)
+                .filter(|b| !f.heaps.iter().any(|h| h.base == *b))
+                .collect();
+            let (o, d) = moved(
+                compare::rdex_vs_cdb(&base.facts, listed, walk).heaps_only_cdb,
+                compare::rdex_vs_cdb(&f, listed, walk).heaps_only_cdb,
             );
+            record(out, C_CDB, o, format!("heaps only cdb {d}"));
+            let mut fewer = listed.clone();
+            fewer.retain(|(h, _)| !dropped.contains(h));
+            let mut walk_fewer = walk.clone();
+            walk_fewer.retain(|h, _| !dropped.contains(h));
+            let (o, d) = moved(
+                compare::rdex_vs_cdb(&base.facts, listed, walk).heaps_only_rdex,
+                compare::rdex_vs_cdb(&base.facts, &fewer, &walk_fewer).heaps_only_rdex,
+            );
+            record(out, C_CDB, o, format!("heaps only rdex {d}"));
+            if let Some(t) = truth {
+                let (o, d) = moved(
+                    compare::rdex_vs_truth(&base.facts, t).heaps_missing,
+                    compare::rdex_vs_truth(&f, t).heaps_missing,
+                );
+                record(out, C_TRUTH, o, format!("heaps missing {d}"));
+            }
+        }
+        Injection::DropRange | Injection::ZeroStackWord => {
+            let comparator = if what == Injection::DropRange {
+                C_PAGES
+            } else {
+                C_STACK
+            };
+            let Some(t0) = at("t0") else {
+                record(
+                    out,
+                    comparator,
+                    InjectOutcome::Skipped("no t0 dump".into()),
+                    String::new(),
+                );
+                return;
+            };
+            // The stack words every full-memory writer agrees on: a word
+            // zeroed among them is one the comparator must call scrubbed.
+            let mut consensus = Facts::default();
+            if what == Injection::ZeroStackWord {
+                let fulls: Vec<&Facts> = dumps
+                    .iter()
+                    .filter(|d| is_full(&d.row))
+                    .map(|d| &d.facts)
+                    .collect();
+                // Every full writer that holds the word agrees (a 64-bit
+                // writer of a WOW64 process holds other stacks than a
+                // 32-bit one: holding is not required of all).
+                let mut seen: BTreeMap<u64, Option<u32>> = BTreeMap::new();
+                for f in &fulls {
+                    for (a, v) in &f.swords {
+                        seen.entry(*a)
+                            .and_modify(|s| {
+                                if *s != Some(*v) {
+                                    *s = None;
+                                }
+                            })
+                            .or_insert(Some(*v));
+                    }
+                }
+                for (a, v) in seen {
+                    if let Some(v) = v.filter(|v| *v != 0) {
+                        consensus.swords.insert(a, v);
+                    }
+                }
+            }
+            let bracket = (what == Injection::ZeroStackWord).then_some(&consensus);
+            let mut chosen = None;
+            for (i, d) in dumps.iter().enumerate() {
+                if d.row.moment != "mid" {
+                    continue;
+                }
+                let mut f = d.facts.clone();
+                if let Some(done) = compare::inject(what, &mut f, bracket) {
+                    chosen = Some((i, f, done));
+                    break;
+                }
+            }
+            let Some((i, f, done)) = chosen else {
+                record(
+                    out,
+                    comparator,
+                    InjectOutcome::Skipped(
+                        "no writer between the brackets has an eligible fact".into(),
+                    ),
+                    String::new(),
+                );
+                return;
+            };
+            let _ = writeln!(
+                out,
+                "  inject {} into {}: {done}",
+                what.name(),
+                dumps[i].label
+            );
+            let score = |facts: &Facts| {
+                let mut all = writer_inputs(dumps);
+                all[i].facts = facts;
+                let r = compare::writers(&all, &dumps[t0].facts);
+                if what == Injection::DropRange {
+                    r[i].pages_lacking
+                } else {
+                    r[i].stack_scrubbed
+                }
+            };
+            let (o, d) = moved(score(&dumps[i].facts), score(&f));
+            record(out, comparator, o, d);
+            if what == Injection::DropRange {
+                // The pages of one of t0's ranges dropped from every other
+                // writer: then t0 alone has them.
+                let held_elsewhere = |&&(s, e): &&(u64, u64)| {
+                    dumps.iter().enumerate().any(|(j, d)| {
+                        j != t0
+                            && d.facts
+                                .pages
+                                .range(s & !(compare::PAGE - 1)..e)
+                                .next()
+                                .is_some()
+                    })
+                };
+                let Some(&(start, end)) = dumps[t0].facts.ranges.iter().find(held_elsewhere) else {
+                    record(
+                        out,
+                        comparator,
+                        InjectOutcome::Skipped("no range of t0 another writer holds".into()),
+                        String::new(),
+                    );
+                    return;
+                };
+                let stripped: Vec<Facts> = dumps
+                    .iter()
+                    .map(|d| {
+                        let mut f = d.facts.clone();
+                        f.pages
+                            .retain(|&p, _| !(p >= start & !(compare::PAGE - 1) && p < end));
+                        f
+                    })
+                    .collect();
+                let only = |strip: bool| {
+                    let mut all = writer_inputs(dumps);
+                    if strip {
+                        for (j, w) in all.iter_mut().enumerate() {
+                            if j != t0 {
+                                w.facts = &stripped[j];
+                            }
+                        }
+                    }
+                    compare::writers(&all, &dumps[t0].facts)[t0].pages_only_here
+                };
+                let (o, d) = moved(only(false), only(true));
+                record(out, comparator, o, format!("pages only here {d}"));
+            }
         }
     }
 }

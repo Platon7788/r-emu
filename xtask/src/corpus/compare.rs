@@ -865,8 +865,36 @@ pub(crate) fn process(f: &Facts, t: &Truth) -> ProcessReport {
 /// object's vptr word (`ChangeWord`), one of the truth's modules
 /// (`DropModule`) or threads (`DropThread`). `None` when nothing was
 /// eligible, or for another injection.
-pub(crate) fn inject_truth(_what: Injection, _facts: &mut Facts, _truth: &Truth) -> Option<String> {
-    None
+pub(crate) fn inject_truth(what: Injection, facts: &mut Facts, truth: &Truth) -> Option<String> {
+    match what {
+        Injection::ChangeWord => {
+            let address = truth.objects.iter().find_map(|o| {
+                o.vfptrs
+                    .iter()
+                    .map(|v| o.address + v.offset)
+                    .find(|a| matches!(facts.words.get(a), Some(Some(_))))
+            })?;
+            if let Some(Some(word)) = facts.words.get_mut(&address) {
+                *word ^= 0x8;
+            }
+            Some("changed one live object's vptr word".to_string())
+        }
+        Injection::DropModule => {
+            let base = truth
+                .modules
+                .iter()
+                .map(|m| m.base)
+                .find(|b| facts.modules.iter().any(|x| x.base == *b))?;
+            facts.modules.retain(|m| m.base != base);
+            Some("dropped one of the truth's modules".to_string())
+        }
+        Injection::DropThread => {
+            let id = *truth.threads.iter().find(|t| facts.threads.contains(t))?;
+            facts.threads.remove(&id);
+            Some("dropped one of the truth's threads".to_string())
+        }
+        _ => None,
+    }
 }
 
 /// A known difference to inject into live facts, to show each comparator
@@ -999,13 +1027,41 @@ pub(crate) fn inject_where(
             m.debug_id.push('X');
             Some("changed one module's CodeView identity".to_string())
         }
-        // Not yet: the injections the comparators without one need.
-        Injection::DropRange
-        | Injection::ChangeWord
-        | Injection::DropModule
-        | Injection::DropThread
-        | Injection::DropHeap
-        | Injection::ZeroStackWord => None,
+        Injection::DropRange => {
+            // The first range whose pages the facts hold: the range and
+            // every page that starts inside it go.
+            let (start, end) = facts
+                .ranges
+                .iter()
+                .copied()
+                .find(|&(s, e)| facts.pages.range(s & !(PAGE - 1)..e).next().is_some())?;
+            facts.ranges.retain(|&r| r != (start, end));
+            let before = facts.pages.len();
+            facts
+                .pages
+                .retain(|&p, _| !(p >= start & !(PAGE - 1) && p < end));
+            Some(format!(
+                "dropped one range ({} pages)",
+                before - facts.pages.len()
+            ))
+        }
+        Injection::DropHeap => {
+            let heap = facts.blocks.iter().find(|b| eligible(b))?.heap;
+            facts.heaps.retain(|h| h.base != heap);
+            facts.blocks.retain(|b| b.heap != heap);
+            facts.segments.retain(|s| s.heap != heap);
+            Some("dropped one heap rdex walked, with its blocks".to_string())
+        }
+        Injection::ZeroStackWord => {
+            let address = facts
+                .swords
+                .iter()
+                .find(|&(a, &v)| v != 0 && bracket.is_none_or(|b| b.swords.get(a) == Some(&v)))
+                .map(|(&a, _)| a)?;
+            facts.swords.insert(address, 0);
+            Some("zeroed one stack word".to_string())
+        }
+        Injection::ChangeWord | Injection::DropModule | Injection::DropThread => None,
     }
 }
 
