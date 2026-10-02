@@ -1,0 +1,23 @@
+# A stand-in for VectRE's site_types.csv (task P4): the file VectRE's
+# dataflow will write, in this directory's format (program,site,class key),
+# a union of static types written `A|B`. Until VectRE writes one, this
+# fixture exercises the `resolve+vectre-type` mode with the cases a real
+# dataflow produces: a union (area), a type wider than the truth's (none
+# here: label is exact), a type narrower than the truth's that loses targets
+# (perimeter typed Rect: Circle's inherited Shape::perimeter is missed), a
+# wrong type whose vtable has no such slot (kind typed Left: Left's own
+# vfptr holds one slot, left(), so slot 1 answers nothing), and sites it did not type at all
+# (read, right, box_double_get, delete_shape and two of the exports'),
+# which count in the denominator unanswered.
+witness,area,Rect@cw@@|Circle@cw@@
+witness,label,Shape@cw@@
+witness,perimeter,Rect@cw@@
+witness,final_area,Square@cw@@
+witness,write,Writable@cw@@
+witness,kind,Left@cw@@
+witness,box_get,?$Box@H@cw@@
+witness,twin_f,TwinA@cw@@
+witness,draw,IWidget@cw@@
+witness,release,IUnknownLike@cw@@
+exports,tick,AActor@@
+exports,serialize,UObject@@

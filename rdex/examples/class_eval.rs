@@ -23,6 +23,10 @@
 //!   real-target baselines, counts only (`class_eval_parts/targets.rs`).
 //! * `--ghidra <dir>` (with `--witness`): score headless Ghidra's output for
 //!   the witness the same way (see `ghidra_rows`).
+//! * `--site-types <file>` (with `--witness`): VectRE's static types of the
+//!   witness's call sites (`program,site,class key[|class key...]`), scored
+//!   as the `resolve+vectre-type` mode of the virtual-call query (task P4);
+//!   `tests/class_witness/site_types.vectre-fixture.csv` stands in for it.
 //! * `--write-replay <file>` (with `--witness`): the gate's pinned figures.
 //! * `--record <file>`: write the dated record of what was measured.
 
@@ -33,7 +37,8 @@ mod eval;
 mod targets;
 
 use eval::{
-    Count, Scores, SiteTypes, Truth, answers, class_key_of_unique, class_key_of_vftable, score,
+    Count, Scores, SiteTypes, Truth, TypeMode, answers, class_key_of_unique, class_key_of_vftable,
+    score, score_resolve,
 };
 use pdb::FallibleIterator;
 use rdex::pe_image::PeImage;
@@ -54,6 +59,9 @@ const GUARD_CF_INSTRUMENTED: u32 = 0x100;
 const MAX_TRUTH_SLOTS: u32 = 4096;
 /// How deep a type's name or size is followed.
 const MAX_TYPE_DEPTH: u32 = 12;
+/// The most candidates the untyped mode (`Receiver::Unknown`) asks for:
+/// more than any witness slot has, so the floor is not cut by it.
+const UNTYPED_LIMIT: usize = 1024;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -70,6 +78,7 @@ fn main() -> ExitCode {
     let mut record = None;
     let mut label = None;
     let mut ghidra = None;
+    let mut site_types = None;
     let mut i = 0;
     while i < args.len() {
         let value = args.get(i + 1).map(PathBuf::from);
@@ -87,6 +96,7 @@ fn main() -> ExitCode {
             "--record" => &mut record,
             "--label" => &mut label,
             "--ghidra" => &mut ghidra,
+            "--site-types" => &mut site_types,
             other => {
                 eprintln!("class_eval: unknown argument `{other}`");
                 return ExitCode::from(2);
@@ -135,7 +145,7 @@ fn main() -> ExitCode {
     let mut rows: Vec<Row> = Vec::new();
     let mut failed = false;
     if let Some(dir) = &witness {
-        match witness_rows(dir) {
+        match witness_rows(dir, site_types.as_deref()) {
             Ok(r) => rows.extend(r),
             Err(e) => {
                 eprintln!("witness: {e}");
@@ -156,7 +166,17 @@ fn main() -> ExitCode {
                 "# The class-recovery replay (task CLASS-EVAL): today's rdex on the committed witness binaries, scored against their committed truth. Written by `cargo xtask class-eval --witness rdex/tests/class_witness --write-replay <this file>`; held by tests/class_witness_replay.rs.\n",
             );
             for row in rows.iter().filter(|r| r.corpus == "witness" && r.pinned) {
-                text.push_str(&eval::render(&row.label, &row.scores));
+                // The replay pins the query in its upper-bound mode only (task
+                // P4): the other modes depend on a file or say nothing yet.
+                let pinned: Scores = row
+                    .scores
+                    .iter()
+                    .filter(|((_, source), _)| {
+                        !source.starts_with("resolve+") || source == "resolve+truth-type"
+                    })
+                    .map(|(k, v)| (k.clone(), *v))
+                    .collect();
+                text.push_str(&eval::render(&row.label, &pinned));
             }
             if let Err(e) = std::fs::write(path, text) {
                 eprintln!("{}: {e}", path.display());
@@ -311,12 +331,21 @@ fn measure(labels: &Labels<'_>, image: &PeImage, truth: &Truth, types: Option<&S
 /// class-witness` built it (`target/class-witness/<config>/`), and is
 /// skipped, by name, when it is not there. The static types of the sites
 /// are `site_types.csv`.
-fn witness_rows(dir: &Path) -> Result<Vec<Row>, String> {
+fn witness_rows(dir: &Path, vectre: Option<&Path>) -> Result<Vec<Row>, String> {
     let manifest = std::fs::read_to_string(dir.join("manifest.tsv"))
         .map_err(|e| format!("{}: {e}", dir.join("manifest.tsv").display()))?;
     let types = std::fs::read_to_string(dir.join("site_types.csv"))
         .map_err(|e| format!("{}: {e}", dir.join("site_types.csv").display()))
         .and_then(|t| SiteTypes::parse(&t))?;
+    // Task P4: VectRE's static types, when a file of them is named.
+    let vectre = match vectre {
+        Some(path) => Some(
+            std::fs::read_to_string(path)
+                .map_err(|e| format!("{}: {e}", path.display()))
+                .and_then(|t| SiteTypes::parse(&t))?,
+        ),
+        None => None,
+    };
     let built = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("target")
@@ -366,7 +395,23 @@ fn witness_rows(dir: &Path) -> Result<Vec<Row>, String> {
             opt: &get("opt"),
             pinned,
         };
-        rows.push(measure(&labels, &image, &truth, Some(&types)));
+        let mut row = measure(&labels, &image, &truth, Some(&types));
+        // Task P4: the query in the facade's modes — rdex's own static
+        // types (none yet), VectRE's (with `--site-types`), the truth's (the
+        // upper bound), and none (the floor).
+        let answers = answers(&image);
+        let mut modes = vec![
+            TypeMode::Rdex,
+            TypeMode::Truth(&types),
+            TypeMode::Untyped(UNTYPED_LIMIT),
+        ];
+        if let Some(v) = &vectre {
+            modes.push(TypeMode::Vectre(v));
+        }
+        for mode in modes {
+            row.scores.extend(score_resolve(&truth, &answers, mode));
+        }
+        rows.push(row);
     }
     if rows.is_empty() {
         return Err(format!("{}: no binary line", dir.display()));
@@ -456,6 +501,22 @@ const METRICS: &[(&str, &str)] = &[
     ("vcall-exact", "export+type"),
     ("vcall-contained", "export+type"),
     ("vcall-setsize", "export+type"),
+    ("vcall-contained", "resolve+rdex-type"),
+    ("vcall-exact", "resolve+vectre-type"),
+    ("vcall-contained", "resolve+vectre-type"),
+    ("vcall-setsize", "resolve+vectre-type"),
+    ("vcall-closed", "resolve+vectre-type"),
+    ("vcall-closed-wrong", "resolve+vectre-type"),
+    ("vcall-exact", "resolve+truth-type"),
+    ("vcall-contained", "resolve+truth-type"),
+    ("vcall-setsize", "resolve+truth-type"),
+    ("vcall-closed", "resolve+truth-type"),
+    ("vcall-closed-wrong", "resolve+truth-type"),
+    ("vcall-exact", "resolve+untyped"),
+    ("vcall-contained", "resolve+untyped"),
+    ("vcall-setsize", "resolve+untyped"),
+    ("vcall-closed", "resolve+untyped"),
+    ("vcall-closed-wrong", "resolve+untyped"),
 ];
 
 fn count(scores: &Scores, metric: &str, source: &str) -> Count {
@@ -466,6 +527,28 @@ fn count(scores: &Scores, metric: &str, source: &str) -> Count {
 }
 
 fn cell(metric: &str, c: Count) -> String {
+    if metric == "vcall-closed-wrong" {
+        // claims: the sites answered `Closed`; matched: those whose set
+        // misses a true target. Every match is a wrong fact.
+        return format!(
+            "{} of {} closed answers miss a true target",
+            c.matched, c.claims
+        );
+    }
+    if metric == "vcall-closed" {
+        // truth: the sites; claims: those answered; matched: `Closed`.
+        return if c.truth == 0 {
+            "no site".to_string()
+        } else {
+            format!(
+                "{}/{} closed ({:.2}%), {} answered",
+                c.matched,
+                c.truth,
+                100.0 * c.matched as f64 / c.truth as f64,
+                c.claims
+            )
+        };
+    }
     if metric == "vcall-setsize" {
         // claims: the sites that got a set; matched: the candidates summed.
         return if c.claims == 0 {
@@ -527,6 +610,10 @@ fn groups(rows: &[Row]) -> Vec<(String, Vec<&Row>)> {
                 .push(r);
             keyed
                 .entry(format!("{corpus} {}", r.gr))
+                .or_default()
+                .push(r);
+            keyed
+                .entry(format!("{corpus} {} arch={}", r.gr, r.arch))
                 .or_default()
                 .push(r);
             keyed
@@ -678,7 +765,7 @@ fn tables(rows: &[Row]) -> String {
     }
     let _ = writeln!(
         out,
-        "\nEach cell: matched/claims/truth, then precision (P) and recall (R) in percent; `n/a` where nothing was claimed or nothing is true. Sources: `rtti` is `recover_types` with no symbols; `export` is the export table's names (the `??_7` data for vftables, every exported member's class through `msvc_structured` for classes); `com` is `pointer_tables`' COM runs; `none` is a metric no reader answers today; `<source>+type` answers each call site's slot query from that source's facts, given the site's static type from `site_types.csv` (the witness only)."
+        "\nEach cell: matched/claims/truth, then precision (P) and recall (R) in percent; `n/a` where nothing was claimed or nothing is true. Sources: `rtti` is `recover_types` with no symbols; `export` is the export table's names (the `??_7` data for vftables, every exported member's class through `msvc_structured` for classes); `com` is `pointer_tables`' COM runs; `none` is a metric no reader answers today; `<source>+type` answers each call site's slot query from that source's facts, given the site's static type from `site_types.csv` (the witness only); `resolve+<mode>` is rdex's virtual-call query (`VirtualCallIndex::resolve`, task P4) given each site's static type from rdex's own dataflow (`rdex-type`: none exists yet), VectRE's file (`vectre-type`, with `--site-types`), the witness source (`truth-type`, the upper bound) or none (`untyped`, `Receiver::Unknown`, the floor); its target set leaves out `_purecall`, imports and abstract classes' own vtables, and `vcall-closed` counts the sites answered `Closed` over all sites."
     );
     for (metric, source) in METRICS {
         let _ = writeln!(
@@ -690,7 +777,15 @@ fn tables(rows: &[Row]) -> String {
             for r in members {
                 total.add(count(&r.scores, metric, source));
             }
-            let _ = writeln!(out, "| {name} | {} |", cell(metric, total));
+            let shown = if *source == "resolve+rdex-type" {
+                format!(
+                    "not available: rdex has no call-site dataflow of its own yet ({} sites unanswered)",
+                    total.truth
+                )
+            } else {
+                cell(metric, total)
+            };
+            let _ = writeln!(out, "| {name} | {shown} |");
         }
     }
     out

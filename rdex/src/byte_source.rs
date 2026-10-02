@@ -292,7 +292,9 @@ pub trait ByteSource {
     /// and why: `Zero` where zero fill begins (the common answer for a
     /// whole section, whose raw data ends before its mapped extent),
     /// `Absent`, `Split` where the next held piece begins (two sections'
-    /// bytes touching), `End`. An empty range is an empty slice.
+    /// bytes touching), `End`. An empty range is an empty slice when it
+    /// starts at or before the end, and `End` past it, as
+    /// [`read_into`](Self::read_into) answers.
     fn slice(&self, at: u64, len: u64) -> Result<&[u8], SliceGap> {
         slice_by_chunks(self, at, len)
     }
@@ -305,8 +307,17 @@ pub(crate) fn slice_by_chunks<S: ByteSource + ?Sized>(
     at: u64,
     len: u64,
 ) -> Result<&[u8], SliceGap> {
+    // An empty range is an empty slice at or before the end and `End` past
+    // it, as `read_into` and `<[u8]>::get(at..at)` answer.
     if len == 0 {
-        return Ok(&[]);
+        return if at <= source.byte_len() {
+            Ok(&[])
+        } else {
+            Err(SliceGap {
+                at,
+                kind: GapKind::End,
+            })
+        };
     }
     let end = at.checked_add(len).ok_or(SliceGap {
         at,
@@ -986,6 +997,30 @@ mod tests {
             image.slice(0x3000, 1),
             Err(SliceGap {
                 at: 0x3000,
+                kind: GapKind::End
+            })
+        );
+    }
+
+    /// An empty range is an empty slice up to and at the end, and `End`
+    /// past it — as `read_into` of an empty buffer answers, and as
+    /// `<[u8]>::get(at..at)` does (proptest, `len=1, at=2, n=0`).
+    #[test]
+    fn an_empty_range_past_the_end_is_the_end_in_both_doors() {
+        let sparse_image = sparse(1, &[(0, 1, 7)], &[]);
+        let image = Stored(&sparse_image);
+        let past = SliceGap {
+            at: 2,
+            kind: GapKind::End,
+        };
+        assert_eq!(image.slice(1, 0), Ok(&[][..]));
+        assert_eq!(image.read_into(1, &mut []), Ok(()));
+        assert_eq!(image.slice(2, 0), Err(past));
+        assert_eq!(image.read_into(2, &mut []), Err(past));
+        assert_eq!(
+            slice_by_chunks(&image, u64::MAX, 0),
+            Err(SliceGap {
+                at: u64::MAX,
                 kind: GapKind::End
             })
         );

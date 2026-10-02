@@ -301,3 +301,43 @@ baseline: a68388057eb5fc6e1f1a54e1d33a7589d5902d31
 + pe_exports::read_pe_exports_from_memory_with_notes
 + pe_exports::read_pe_exports_from_memory_with_notes_typed
 + pe_exports::read_pe_exports_with_diagnostics
+
+version 15 breaking: 2026-10-01 (task R27 and its fix round 1, VectRE requests R27 and, in part, R24) rdex::minidump_modules::DiskImageOptions's three pub fields (symbol_stores, use_nt_symbol_path, allow_any_recorded_path) are private: an options type in the facade is built with new()/default() and its builders (store, nt_symbol_path, any_recorded_path), which already existed. VectRE neither builds nor reads a DiskImageOptions (grep of VectRE crates/ at f9c63cc, 2026-10-01: only doc comments in vect-image/src/minidump.rs name it, as not reachable). Also, same signatures: DiskImageOptions::default() is DiskImageOptions::new() (it left _NT_SYMBOL_PATH out). Added: a dump module's image from disk and the typed answer of the view's one search for it, and the dump's own view DumpWithDiskImages::dump answers.
+baseline: 22516bdf70147b664149036092bf545eca5d102b
+# The view that searches each module once and keeps the answer
++ minidump_modules::DumpWithDiskImages
++ minidump_modules::DiskImageOutcome
++ minidump_modules::DiskImageRefusal
++ minidump_modules::IdentityCheck
++ minidump_modules::RecordedPathShape
+# The search's options (Default is the view's search; fields private)
++ minidump_modules::DiskImageOptions
+# What DumpWithDiskImages::dump answers
++ minidump_memory::MinidumpMemory
+
+version 16 additive 2026-10-02 (task P4 and its fix round 1, the virtual-call query of the C++ class-recovery plan, signed off by VectRE on 2026-09-29: docs/superpowers/plans/2026-09-29-class-recovery-p4-facade.md)
+baseline: 22516bdf70147b664149036092bf545eca5d102b
+# The query, its answer and the class key
++ virtual_calls::VirtualCallIndex
++ virtual_calls::VirtualCallIndexBuilder
++ virtual_calls::SlotCode
++ virtual_calls::VirtualCallQuery
++ virtual_calls::Receiver
++ virtual_calls::SlotRef
++ virtual_calls::VirtualCallAnswer
++ virtual_calls::VirtualTarget
++ virtual_calls::VirtualSlotKind
++ virtual_calls::Completeness
++ virtual_calls::OpenReason
++ virtual_calls::XfgNarrowing
++ virtual_calls::ClassKey
++ virtual_calls::PersistableClassKey
++ virtual_calls::ClassKeyRefusal
++ virtual_calls::CLASS_KEY_VERSION
+# The evidence vocabulary every class-recovery phase shares
++ evidence::Tier
++ evidence::ObservedEvidence
++ evidence::ProofStep
+# The ids an answer names
++ rtti::ClassId
++ rtti::VTableId

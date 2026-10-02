@@ -95,6 +95,11 @@ mod read_in_pieces;
 // Wave 6 task 6: type recovery (RTTI and class hierarchies for MSVC, Itanium
 // and Rust).
 pub mod rtti;
+// Class recovery P4: the evidence vocabulary every phase shares (at the top
+// level: it names evidence for classes, objects, globals and prototypes, not
+// only RTTI), and the virtual-call query.
+pub mod evidence;
+pub mod virtual_calls;
 // Wave 6 task 8: dumps — call stacks, hidden modules, module images from disk,
 // comment and misc-info streams (one hunk, after task 6's).
 pub mod call_stack;
@@ -277,7 +282,8 @@ pub use call_stack::{
     check_table,
 };
 pub use minidump_modules::{
-    CrashSummary, DiskImageOptions, DumpWithDiskImages, HiddenEvidence, HiddenModule,
+    CrashSummary, DiskImageOptions, DiskImageOutcome, DiskImageRefusal, DumpWithDiskImages,
+    HiddenEvidence, HiddenModule, IdentityCheck, RecordedPathShape,
 };
 pub use minidump_streams::{
     MiscInfo, parse_comment_stream_a, parse_comment_stream_w, parse_misc_info,
