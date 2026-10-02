@@ -384,6 +384,13 @@ pub(crate) fn walk_all(
         )?;
         out.heaps.push(heap);
     }
+    super::segment::walk_segment_heaps(
+        bytes,
+        &mut out.heaps,
+        &mut budget,
+        &mut claims,
+        checkpoint,
+    )?;
     super::lfh::walk_front_ends(bytes, &mut out.heaps, &mut budget, checkpoint)?;
     for heap in &mut out.heaps {
         heap.blocks.sort_by_key(|block| block.address);
@@ -416,13 +423,8 @@ fn walk_heap(
         refusals: Vec::new(),
     };
     match classify(bytes, ptr, base) {
-        Candidate::Segment => {
-            heap.kind = HeapKind::Segment;
-            heap.refusals.push(HeapRefusal {
-                at: Some(base),
-                reason: HeapRefusalReason::UnsupportedHeapKind,
-            });
-        }
+        // Walked after every heap is classified: its keys are the world's.
+        Candidate::Segment => heap.kind = HeapKind::Segment,
         Candidate::Refused(reason) => heap.refusals.push(HeapRefusal {
             at: Some(base),
             reason,

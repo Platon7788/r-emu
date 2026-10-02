@@ -33,6 +33,8 @@ pub enum LayoutFamily {
     /// Windows 10.0.26200 (`_HEAP` with `UserContext` and `Spare` before
     /// `FrontEndHeap`): 32-bit `_HEAP` of 0x258 bytes, 64-bit of 0x2c0.
     Nt26200,
+    /// Windows 10.0.26200's segment heap, 64-bit.
+    Segment26200,
 }
 
 impl LayoutFamily {
@@ -41,6 +43,7 @@ impl LayoutFamily {
     pub fn name(self) -> &'static str {
         match self {
             LayoutFamily::Nt26200 => "nt-10.0.26200",
+            LayoutFamily::Segment26200 => "segment-10.0.26200",
         }
     }
 }
@@ -227,10 +230,11 @@ pub(crate) fn families(ptr: u64) -> &'static [NtLayout] {
 }
 
 /// The table of `family` at pointer size `ptr`.
-pub(crate) fn table(family: LayoutFamily, ptr: u64) -> &'static NtLayout {
+pub(crate) fn table(family: LayoutFamily, ptr: u64) -> Option<&'static NtLayout> {
     match (family, ptr) {
-        (LayoutFamily::Nt26200, 8) => &NT_26200_X64,
-        (LayoutFamily::Nt26200, _) => &NT_26200_X86,
+        (LayoutFamily::Nt26200, 8) => Some(&NT_26200_X64),
+        (LayoutFamily::Nt26200, _) => Some(&NT_26200_X86),
+        (LayoutFamily::Segment26200, _) => None,
     }
 }
 

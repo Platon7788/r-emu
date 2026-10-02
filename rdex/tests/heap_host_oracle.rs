@@ -86,7 +86,7 @@ fn parse(tsv: &str) -> Witness {
 
 /// Build the witness for `target` with the host's `cl.exe`, cached by the
 /// source's hash.
-fn build(target: &str, label: &str) -> Result<PathBuf, String> {
+fn build(target: &str, label: &str, segment_heap: bool) -> Result<PathBuf, String> {
     let tool = cc::windows_registry::find_tool(target, "cl.exe")
         .ok_or_else(|| format!("no cl.exe for {target}"))?;
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/heap_witness/heap_witness.c");
@@ -94,6 +94,13 @@ fn build(target: &str, label: &str) -> Result<PathBuf, String> {
     let mut hasher = Sha256::new();
     hasher.update(&bytes);
     hasher.update(tool.path().to_string_lossy().as_bytes());
+    let manifest =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/heap_witness/segment_heap.manifest");
+    if segment_heap {
+        hasher.update(
+            std::fs::read(&manifest).map_err(|e| format!("reading {}: {e}", manifest.display()))?,
+        );
+    }
     let digest = hasher.finalize();
     let key: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
     let directory = Path::new(env!("CARGO_TARGET_TMPDIR"))
@@ -113,6 +120,31 @@ fn build(target: &str, label: &str) -> Result<PathBuf, String> {
     command.arg(format!("/Fo{}\\", directory.display()));
     command.arg(format!("/Fe{}", exe.display()));
     command.arg(&source);
+    if segment_heap {
+        // The segment heap, opted into by the application manifest
+        // (`heapType` `SegmentHeap`), embedded as resource 1 of type 24
+        // through `rc.exe` (the linker's `/MANIFESTINPUT` goes through
+        // `mt.exe`, which fails silently on this host).
+        let rc_file = directory.join("segment_heap.rc");
+        let quoted = manifest.display().to_string().replace('\\', "\\\\");
+        std::fs::write(&rc_file, format!("1 24 \"{quoted}\"\n")).map_err(|e| e.to_string())?;
+        let res = directory.join("segment_heap.res");
+        let mut rc = Command::new("rc.exe");
+        for (k, v) in tool.env() {
+            rc.env(k, v);
+        }
+        let status = rc
+            .arg("/nologo")
+            .arg(format!("/fo{}", res.display()))
+            .arg(&rc_file)
+            .status()
+            .map_err(|e| format!("running rc.exe: {e}"))?;
+        if !status.success() {
+            return Err(format!("rc.exe exited {status}"));
+        }
+        command.arg(&res);
+        command.args(["/link", "/MANIFEST:NO"]);
+    }
     let output = command
         .output()
         .map_err(|e| format!("running cl.exe: {e}"))?;
@@ -189,7 +221,11 @@ fn compare(label: &str, width: HeapWidth, witness: &Witness, dump: &Path) -> usi
         let mine: BTreeMap<u64, &rdex::dump_heap::HeapBlock> = heap
             .blocks
             .iter()
-            .filter(|b| matches!(b.state, BlockState::Busy | BlockState::Free))
+            .filter(|b| match heap.kind {
+                // HeapWalk lists only the busy blocks of a segment heap.
+                rdex::dump_heap::HeapKind::Segment => b.state == BlockState::Busy,
+                _ => matches!(b.state, BlockState::Busy | BlockState::Free),
+            })
             .map(|b| (b.user_address, b))
             .collect();
         for (&data, entry) in &theirs {
@@ -273,12 +309,12 @@ fn compare(label: &str, width: HeapWidth, witness: &Witness, dump: &Path) -> usi
     differences
 }
 
-fn leg(target: &str, label: &str, width: HeapWidth) {
+fn leg(target: &str, label: &str, width: HeapWidth, segment_heap: bool) {
     if !cfg!(all(windows, target_arch = "x86_64")) {
         skip("not a Windows x86-64 host");
         return;
     }
-    let exe = match build(target, label) {
+    let exe = match build(target, label, segment_heap) {
         Ok(exe) => exe,
         Err(reason) => {
             skip(&reason);
@@ -327,10 +363,14 @@ fn the_layout_tables_are_this_hosts_ntdll_pdbs() {
         let mut full: HashMap<String, pdb::TypeIndex> = HashMap::new();
         while let Ok(Some(t)) = iter.next() {
             finder.update(&iter);
-            if let Ok(pdb::TypeData::Class(c)) = t.parse()
-                && !c.properties.forward_reference()
-            {
-                full.insert(c.name.to_string().into_owned(), t.index());
+            match t.parse() {
+                Ok(pdb::TypeData::Class(c)) if !c.properties.forward_reference() => {
+                    full.insert(c.name.to_string().into_owned(), t.index());
+                }
+                Ok(pdb::TypeData::Union(u)) if !u.properties.forward_reference() => {
+                    full.insert(u.name.to_string().into_owned(), t.index());
+                }
+                _ => {}
             }
         }
         let mut checked = 0;
@@ -338,13 +378,15 @@ fn the_layout_tables_are_this_hosts_ntdll_pdbs() {
             let index = *full
                 .get(structure)
                 .unwrap_or_else(|| panic!("{path}: the PDB has no {structure}"));
-            let Ok(pdb::TypeData::Class(class)) = finder.find(index).and_then(|t| t.parse()) else {
-                panic!("{structure} is not a class");
+            let (size, fields) = match finder.find(index).and_then(|t| t.parse()) {
+                Ok(pdb::TypeData::Class(c)) => (c.size, c.fields),
+                Ok(pdb::TypeData::Union(u)) => (u.size, Some(u.fields)),
+                _ => panic!("{structure} is not a class or a union"),
             };
             let found = if field == "sizeof" {
-                Some(class.size)
+                Some(size)
             } else {
-                let mut list = class.fields;
+                let mut list = fields;
                 let mut found = None;
                 while let Some(at) = list {
                     let Ok(pdb::TypeData::FieldList(f)) = finder.find(at).and_then(|t| t.parse())
@@ -382,10 +424,24 @@ fn the_layout_tables_are_this_hosts_ntdll_pdbs() {
 
 #[test]
 fn the_x64_witness_heaps_equal_heapwalk_block_for_block() {
-    leg("x86_64-pc-windows-msvc", "x64", HeapWidth::Bits64);
+    leg("x86_64-pc-windows-msvc", "x64", HeapWidth::Bits64, false);
 }
 
 #[test]
 fn the_wow64_x86_witness_heaps_equal_heapwalk_block_for_block() {
-    leg("i686-pc-windows-msvc", "x86", HeapWidth::Bits32);
+    leg("i686-pc-windows-msvc", "x86", HeapWidth::Bits32, false);
+}
+
+/// The same witness built with the segment-heap manifest: its process heap
+/// and its growable private heaps are segment heaps (its no-serialize and
+/// fixed-size heaps stay NT heaps). HeapWalk lists a segment heap's busy
+/// blocks only, so that is what is compared for one.
+#[test]
+fn the_x64_segment_heap_witness_heaps_equal_heapwalk_block_for_block() {
+    leg(
+        "x86_64-pc-windows-msvc",
+        "x64-segment",
+        HeapWidth::Bits64,
+        true,
+    );
 }

@@ -99,6 +99,9 @@ int main(int argc, char **argv) {
     fill(process_heap, small_sizes, n_small, 40, kept_blocks, &kept);
     fill(process_heap, large_sizes, n_large, 4, kept_blocks, &kept);
     kept_blocks[kept++] = HeapAlloc(process_heap, 0, huge);
+    /* Larger still: a segment heap's large-block tree (an NT heap's virtual
+     * blocks again). */
+    kept_blocks[kept++] = HeapAlloc(process_heap, 0, 20 * 1024 * 1024 + 123);
 
     /* A growable private heap with the LFH asked for explicitly. */
     HANDLE lfh = HeapCreate(0, 0, 0);

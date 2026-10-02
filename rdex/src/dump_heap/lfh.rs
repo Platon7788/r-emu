@@ -214,7 +214,9 @@ pub(crate) fn walk_front_ends(
                 continue;
             }
             let Some(family) = heap.layout else { continue };
-            let layout = layout::table(family, ptr);
+            let Some(layout) = layout::table(family, ptr) else {
+                continue;
+            };
             let mut refusals = Vec::new();
             subs.extend(find_subs(&r, layout, i, heap, &mut refusals));
             heap.refusals.extend(refusals);

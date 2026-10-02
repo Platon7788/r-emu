@@ -56,6 +56,7 @@ pub(crate) mod layout;
 mod lfh;
 pub(crate) mod mem;
 mod nt;
+mod segment;
 #[cfg(test)]
 mod tests;
 
@@ -150,6 +151,9 @@ pub enum InternalKind {
     /// A back-end block holding an LFH subsegment's user blocks; its own
     /// blocks are reported one by one with [`BlockOrigin::Lfh`].
     LfhSubsegment,
+    /// A segment heap's VS subsegment; its chunks are reported one by one
+    /// with [`BlockOrigin::Vs`].
+    VsSubsegment,
     /// A back-end block the heap manager allocated for its own metadata
     /// (its header's flag 0x08; LFH subsegment zones, lookup lists).
     Allocator,
@@ -177,6 +181,19 @@ pub enum BlockOrigin {
     },
     /// A virtual (large) allocation of its own.
     VirtualAlloc,
+    /// A segment heap's VS chunk in the subsegment at `subsegment`.
+    Vs {
+        /// The VS subsegment's address.
+        subsegment: u64,
+    },
+    /// A segment heap's page range of segment `segment` (an index into
+    /// [`Heap::segments`]).
+    PageRange {
+        /// The segment's index.
+        segment: u32,
+    },
+    /// A segment heap's large block (its own virtual allocation).
+    Large,
 }
 
 /// What proved a block's state.
@@ -192,6 +209,13 @@ pub enum BlockProof {
     LfhBitmap,
     /// On the heap's `VirtualAllocdBlocks` list, its header decoded.
     VirtualAllocList,
+    /// A segment heap's VS chunk: its header decoded with the heap key and
+    /// chained to the chunk before it.
+    VsChunkHeader,
+    /// A segment heap's page-range descriptor, in a tiling of its segment.
+    PageRangeDescriptor,
+    /// On a segment heap's large-block tree.
+    LargeAllocTree,
 }
 
 /// One heap block.
@@ -245,6 +269,8 @@ pub enum GapKind {
     Uncommitted,
     /// The dump does not carry these bytes.
     NotCaptured,
+    /// Pages a segment heap's range descriptor says are not allocated.
+    FreePages,
     /// The walker could not prove what is there.
     Unwalkable(HeapRefusalReason),
 }
@@ -312,6 +338,16 @@ pub enum HeapRefusalReason {
     HeapListNotFound,
     /// The front end has a type this reader does not know.
     UnknownFrontEnd,
+    /// The segment heap's key is not the one value its page segments agree
+    /// on.
+    HeapKeyNotProven,
+    /// A VS chunk header does not decode to a chunk that fits its
+    /// subsegment and chains to the one before it.
+    VsChunkInvalid,
+    /// A page segment's range descriptors do not tile it.
+    RangeInvalid,
+    /// The segment heap's large-block tree is encoded; not read.
+    LargeTreeEncoded,
 }
 
 impl fmt::Display for HeapRefusalReason {
@@ -337,6 +373,10 @@ impl fmt::Display for HeapRefusalReason {
             HeapRefusalReason::HeapListAmbiguous => "more than one list in ntdll's data validates as the heap list",
             HeapRefusalReason::HeapListNotFound => "no list in ntdll's data validates as the heap list",
             HeapRefusalReason::UnknownFrontEnd => "the heap's front end has a type this reader does not know",
+            HeapRefusalReason::HeapKeyNotProven => "the segment heap key is not the one value the page segments' signatures agree on",
+            HeapRefusalReason::VsChunkInvalid => "a VS chunk header does not decode to a chunk that fits and chains",
+            HeapRefusalReason::RangeInvalid => "a page segment's range descriptors do not tile it",
+            HeapRefusalReason::LargeTreeEncoded => "the large-block tree is encoded, which this build of rdex does not read",
         })
     }
 }
@@ -514,5 +554,11 @@ pub(crate) fn walk_bytes(
 /// `rdex::facts`.
 #[doc(hidden)]
 pub fn layout_fields(width: HeapWidth) -> Vec<(&'static str, &'static str, u64)> {
-    layout::fields(layout::table(LayoutFamily::Nt26200, width.pointer_bytes()))
+    let mut fields = layout::table(LayoutFamily::Nt26200, width.pointer_bytes())
+        .map(layout::fields)
+        .unwrap_or_default();
+    if width == HeapWidth::Bits64 {
+        fields.extend(segment::fields());
+    }
+    fields
 }

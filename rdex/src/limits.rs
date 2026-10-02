@@ -1453,6 +1453,15 @@ pub const MAX_HEAP_BLOCKS: usize = 1 << 24;
 /// Enforced by `dump_heap/discover.rs`.
 pub const MAX_HEAP_LIST_SEARCH_BYTES: u64 = 16 << 20;
 
+/// The most candidate LFH keys a segment heap's key derivation enumerates
+/// from its most constrained subsegment: 65,536. `measured:` 2026-10-02 — a
+/// one-page subsegment of the witness admits a few dozen; the cap stops a
+/// world whose every subsegment is a large, sparse one, and the walk then
+/// says `LfhKeyNotProven`.
+///
+/// Enforced by `dump_heap/segment.rs`.
+pub const MAX_LFH_KEY_CANDIDATES: u64 = 1 << 16;
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};

@@ -157,6 +157,11 @@ pub(crate) struct Claims {
 }
 
 impl Claims {
+    /// Claim one list or tree node, or `false` when it was claimed before.
+    pub(crate) fn claim_node(&mut self, node: u64) -> bool {
+        self.nodes.insert(node)
+    }
+
     /// Claim `[start, end)`, or `false` when it overlaps a range claimed
     /// before.
     pub(crate) fn claim_range(&mut self, start: u64, end: u64) -> bool {
