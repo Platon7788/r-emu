@@ -59,6 +59,8 @@ pub(crate) mod mem;
 mod nt;
 mod segment;
 #[cfg(test)]
+mod segment_tests;
+#[cfg(test)]
 mod tests;
 
 use std::fmt;
