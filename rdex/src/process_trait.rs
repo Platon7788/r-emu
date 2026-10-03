@@ -91,6 +91,25 @@ pub trait ProcessTrait {
     /// Thread context (for TEB and other thread-specific data)
     fn get_teb_address(&self) -> Result<u64>;
 
+    /// The TEB [`get_teb_address`](Self::get_teb_address) answers, with how
+    /// it was proven (task PEB-TEB64 fix round 1): the tier a caller that
+    /// hangs FS or GS off it can see — the TEB's own self-pointer, its WOW64
+    /// sibling's, or (weakest) an uncaptured listed TEB whose width the other
+    /// threads prove, or (lowest) `Unverified`: a dump carrying no TEB page,
+    /// where the thread list's address is taken by the standard writers'
+    /// convention. **A caller that uses `get_teb_address` must check this**
+    /// and record `ProvenTeb::unverified_note` (`PE0180`) for an
+    /// `Unverified` TEB: `get_teb_address` has no diagnostics sink.
+    ///
+    /// Defaults to `Ok(None)`: a source whose TEB is not read out of a
+    /// capture has no proof to give (a [`PeProcess`](crate::PeProcess)
+    /// builds its own TEB). **Who answers:**
+    /// [`MinidumpLoader`](crate::MinidumpLoader), through
+    /// `main_thread_teb`; `None` for an ARM64 dump.
+    fn teb_proof(&self) -> Result<Option<crate::teb_worlds::ProvenTeb>> {
+        Ok(None)
+    }
+
     /// The captured CPU state of the process's main thread, if this process
     /// source has one.
     ///

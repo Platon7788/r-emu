@@ -849,6 +849,16 @@ pub struct WindowsEnvironment {
     /// heap it really installed. `None` for a dump (its PEB is real) and for
     /// an environment built by hand.
     synthetic_peb: Option<crate::peb::SyntheticPeb>,
+    /// How the TEB this environment reads `GetLastError` and TLS through was
+    /// proven, when its process source proves one
+    /// ([`ProcessTrait::teb_proof`]); `None` for a TEB the process built or an
+    /// environment built by hand (task PEB-TEB64 fix round 1).
+    teb_proof: Option<crate::teb_worlds::ProvenTeb>,
+    /// `PE0180` when [`teb_proof`](Self::teb_proof) is the
+    /// [`Unverified`](crate::teb_worlds::TebProof::Unverified) tier: this
+    /// environment's TEB is the one `GetLastError`, TLS, FLS and the SEH
+    /// dispatcher's stack bounds read, so it is recorded once, here.
+    teb_notes: crate::diagnostics::Diagnostics,
     installed: bool,
 }
 
@@ -878,6 +888,8 @@ impl WindowsEnvironment {
             handlers: HashMap::new(),
             syscalls: HashMap::new(),
             synthetic_peb: None,
+            teb_proof: None,
+            teb_notes: crate::diagnostics::Diagnostics::new(),
             installed: false,
         }
     }
@@ -964,14 +976,41 @@ impl WindowsEnvironment {
         process: &dyn ProcessTrait,
         layout: &AddressSpaceLayout,
     ) -> anyhow::Result<Self> {
-        let teb = process
-            .get_teb_address()
+        let teb_proof = process
+            .teb_proof()
             .context("the Windows API layer needs a TEB for GetLastError and TLS")?;
+        let teb = match teb_proof {
+            Some(proven) => proven.address,
+            None => process
+                .get_teb_address()
+                .context("the Windows API layer needs a TEB for GetLastError and TLS")?,
+        };
         let mut environment = Self::for_layout(teb, layout);
+        environment.teb_proof = teb_proof;
+        if let Some(note) = teb_proof.and_then(|proven| proven.unverified_note()) {
+            environment.teb_notes.push(note);
+        }
         environment.state.modules = process.list_modules();
         environment.state.dynamic_function_tables = process.dynamic_function_tables();
         environment.synthetic_peb = process.synthetic_peb();
         Ok(environment)
+    }
+
+    /// How this environment's TEB was proven, when its process source proved
+    /// one (a dump's TEB: its own self-pointer, its WOW64 sibling's, or an
+    /// uncaptured listed TEB whose width the other threads prove); `None`
+    /// for a TEB the process built.
+    pub fn teb_proof(&self) -> Option<crate::teb_worlds::ProvenTeb> {
+        self.teb_proof
+    }
+
+    /// What this environment noted about its TEB: `PE0180` (`teb-unverified`,
+    /// a note) when the TEB that `GetLastError`, TLS, FLS and the SEH stack
+    /// bounds read is the thread list's address by convention, nothing in
+    /// the dump checked ([`TebProof::Unverified`](crate::teb_worlds::TebProof::Unverified));
+    /// empty otherwise.
+    pub fn teb_notes(&self) -> &crate::diagnostics::Diagnostics {
+        &self.teb_notes
     }
 
     /// The address-space bands this environment lays its regions out in.

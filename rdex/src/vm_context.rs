@@ -140,7 +140,15 @@ impl VMContext {
         engine.set_code_segment_width(WOW64_CS32, EngineMode::Mode32);
         engine.set_code_segment_width(WOW64_CS64, EngineMode::Mode64);
 
-        let teb_address = process.get_teb_address()?;
+        // The proven TEB when the source proves one (a dump: never the other
+        // world's TEB, task PEB-TEB64), else the one it built. VMContext has
+        // no diagnostics sink: an `Unverified` TEB's `PE0180` is what
+        // `FunctionExecutor::teb_notes` reports, and a caller building a
+        // VMContext by hand reads `process.teb_proof()` itself.
+        let teb_address = match process.teb_proof()? {
+            Some(proven) => proven.address,
+            None => process.get_teb_address()?,
+        };
         match architecture {
             ProcessArchitecture::X86 => {
                 engine.set_fs_base(teb_address);

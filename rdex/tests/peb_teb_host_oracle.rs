@@ -418,12 +418,16 @@ fn both_worlds_are_the_oses_for_every_writer_shape() {
             _ => {
                 assert_eq!(truth.width, 64);
                 assert_eq!(wide.teb.proof, TebProof::Listed);
-                assert_eq!(
-                    blocks.bits32,
-                    Err(TebRefusal::NoSuchWorld {
-                        width: TebWidth::Bits32
-                    }),
-                    "{label}: a native x64 process has no 32-bit world"
+                assert!(
+                    matches!(
+                        blocks.bits32,
+                        Err(TebRefusal::NoSuchWorld {
+                            width: TebWidth::Bits32,
+                            ..
+                        })
+                    ),
+                    "{label}: a native x64 process has no 32-bit world: {:?}",
+                    blocks.bits32
                 );
             }
         }
@@ -484,11 +488,31 @@ fn a_dump_that_may_not_carry_the_tebs_answers_the_os_or_refuses() {
                 "{label}: peb_address refused without a TebRefusal: {error:#}"
             ),
         }
+        // The presented TEB is the OS's; when no TEB page is captured it is
+        // the `Unverified` tier, with its note (fix round 1, ruling B).
         assert_eq!(
             loader.get_teb_address().ok(),
             Some(presented_teb),
             "{label}: get_teb_address"
         );
+        let proven = loader.main_thread_teb().expect("the presented TEB");
+        assert_eq!(proven.address, presented_teb, "{label}: main_thread_teb");
+        if proven.proof == rdex::teb_worlds::TebProof::Unverified {
+            assert!(proven.unverified_note().is_some());
+            seen.push("TEB unverified (PE0180)".to_string());
+        } else {
+            seen.push(format!("TEB {:?}", proven.proof));
+        }
+        // The call stack stays, whatever the TEB's answer (an x86 context
+        // has no call stack to walk: `call_stack` refuses it on its own).
+        if truth.width == 64 {
+            let frames = loader.call_stack_of(truth.tid, 8);
+            assert!(
+                frames.is_ok(),
+                "{label}: the main thread's call stack: {:#}",
+                frames.unwrap_err()
+            );
+        }
         eprintln!("{label}: {}", seen.join(", "));
     }
 }
@@ -508,6 +532,10 @@ mod host_free {
     /// `CONTEXT_i386 | CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_SEGMENTS`.
     const CONTEXT_X86_FLAGS: u32 = 0x0001_0007;
     const PROCESSOR_ARCHITECTURE_INTEL: u16 = 0;
+    const PROCESSOR_ARCHITECTURE_AMD64: u16 = 9;
+    const CONTEXT_AMD64_SIZE: usize = 0x4d0;
+    /// `CONTEXT_AMD64 | CONTEXT_CONTROL | CONTEXT_INTEGER`, at `+0x30`.
+    const CONTEXT_AMD64_FLAGS: u32 = 0x0010_0003;
 
     const TID: u32 = 0x1234;
     const TEB64: u64 = 0x0037_4000;
@@ -540,6 +568,12 @@ mod host_free {
     /// [`build`] with one thread per `(id, listed TEB)`, each with a
     /// `CONTEXT_X86`.
     fn build_threads(threads: &[(u32, u64)], ranges: &[(u64, Vec<u8>)]) -> Vec<u8> {
+        build_as(false, threads, ranges)
+    }
+
+    /// [`build_threads`] as an x86 (`x64` false) or an x86-64 dump, with a
+    /// `CONTEXT_AMD64` per thread for the second.
+    fn build_as(x64: bool, threads: &[(u32, u64)], ranges: &[(u64, Vec<u8>)]) -> Vec<u8> {
         let stream_count = 3u32;
         let header = 32usize;
         let mut file = vec![0u8; header + 12 * stream_count as usize];
@@ -548,13 +582,23 @@ mod host_free {
 
         let at = rva(&file);
         let mut system_info = vec![0u8; SYSTEM_INFO_SIZE];
-        system_info[..2].copy_from_slice(&PROCESSOR_ARCHITECTURE_INTEL.to_le_bytes());
+        let architecture = if x64 {
+            PROCESSOR_ARCHITECTURE_AMD64
+        } else {
+            PROCESSOR_ARCHITECTURE_INTEL
+        };
+        system_info[..2].copy_from_slice(&architecture.to_le_bytes());
         file.extend_from_slice(&system_info);
         directory.push((SYSTEM_INFO_STREAM, SYSTEM_INFO_SIZE as u32, at));
 
         let context_at = rva(&file);
-        let mut context = vec![0u8; CONTEXT_X86_SIZE];
-        context[..4].copy_from_slice(&CONTEXT_X86_FLAGS.to_le_bytes());
+        let (context_size, flags_at, flags) = if x64 {
+            (CONTEXT_AMD64_SIZE, 0x30, CONTEXT_AMD64_FLAGS)
+        } else {
+            (CONTEXT_X86_SIZE, 0, CONTEXT_X86_FLAGS)
+        };
+        let mut context = vec![0u8; context_size];
+        context[flags_at..flags_at + 4].copy_from_slice(&flags.to_le_bytes());
         file.extend_from_slice(&context);
 
         let at = rva(&file);
@@ -567,7 +611,7 @@ mod host_free {
             file.extend_from_slice(&0u64.to_le_bytes()); // stack start
             file.extend_from_slice(&0u32.to_le_bytes()); // stack size
             file.extend_from_slice(&0u32.to_le_bytes()); // stack rva
-            file.extend_from_slice(&(CONTEXT_X86_SIZE as u32).to_le_bytes());
+            file.extend_from_slice(&(context_size as u32).to_le_bytes());
             file.extend_from_slice(&context_at.to_le_bytes());
         }
         directory.push((THREAD_LIST_STREAM, rva(&file) - at, at));
@@ -630,7 +674,9 @@ mod host_free {
         assert_eq!(
             blocks.bits64,
             Err(TebRefusal::NoSuchWorld {
-                width: TebWidth::Bits64
+                width: TebWidth::Bits64,
+                thread_id: TID,
+                listed: TEB32
             })
         );
         assert_eq!(loader.peb_address().unwrap(), PEB32);
@@ -694,13 +740,27 @@ mod host_free {
         assert_eq!(loader.process_environment_blocks().peb64(), Some(PEB64));
     }
 
-    /// A TEB the dump does not carry cannot be checked: the TEB is the one
-    /// the writer recorded, as before, and the PEB is refused by name.
+    /// Fix round 1 (ruling B): a dump that carries no TEB page and in which
+    /// no thread proves anything either way (a `MiniDumpNormal` dump) yields
+    /// the thread list's address at the lowest tier, `Unverified`, by the
+    /// standard writers' convention, with its `PE0180` note; the PEB, which
+    /// needs the TEB's bytes, is refused by name.
     #[test]
-    fn an_uncaptured_teb_is_presented_as_recorded_and_its_peb_refused() {
+    fn a_dump_carrying_no_teb_page_yields_the_unverified_tier_and_its_note() {
+        use rdex::process_trait::ProcessTrait;
         let dump = build(TEB32, &[]);
         let loader = load("uncaptured", &dump);
+        let proven = loader.main_thread_teb().unwrap();
+        assert_eq!(proven.address, TEB32);
+        assert_eq!(proven.proof, TebProof::Unverified);
+        assert_eq!(ProcessTrait::teb_proof(&loader).unwrap(), Some(proven));
+        let note = proven
+            .unverified_note()
+            .expect("the unverified tier's note");
+        assert_eq!(note.code, "PE0180");
+        assert_eq!(note.severity, rdex::diagnostics::Severity::Note);
         assert_eq!(loader.get_teb_address().unwrap(), TEB32);
+        assert_eq!(loader.get_thread_context(TID).unwrap().teb, TEB32);
         let error = loader.peb_address().unwrap_err();
         assert_eq!(
             error.downcast_ref::<TebRefusal>(),
@@ -710,6 +770,39 @@ mod host_free {
             }),
             "{error:#}"
         );
+        // The executor that hangs FS off it says so.
+        let mut executor = rdex::FunctionExecutor::new(&loader).expect("an executor");
+        assert_eq!(
+            executor.teb_notes().by_code("PE0180").len(),
+            1,
+            "{}",
+            executor.teb_notes()
+        );
+        // And so does the Windows environment that reads last-error, TLS,
+        // FLS and the SEH stack bounds through it.
+        let environment = executor
+            .install_windows_environment()
+            .expect("the environment installs");
+        assert_eq!(environment.teb_proof(), Some(proven));
+        assert_eq!(environment.teb_notes().by_code("PE0180").len(), 1);
+    }
+
+    /// The residual risk of the `Unverified` tier, stated as a test: L2's
+    /// shape (an x86 system-info stream over a list of TEB64s) with **no**
+    /// TEB page captured and so no thread proving anything. Nothing in the
+    /// dump can tell it from a standard 32-bit writer's `MiniDumpNormal`
+    /// dump, so the listed TEB64 is handed out as the x86 world's TEB — at
+    /// the `Unverified` tier, with its note, never as a proven one.
+    #[test]
+    fn l2s_shape_without_any_teb_page_is_unverified_and_says_so() {
+        let dump = build(TEB64, &[]);
+        let loader = load("l2-shape-no-teb-page", &dump);
+        let proven = loader.main_thread_teb().unwrap();
+        assert_eq!(
+            (proven.address, proven.width, proven.proof),
+            (TEB64, TebWidth::Bits32, TebProof::Unverified)
+        );
+        assert!(proven.unverified_note().is_some());
     }
 
     /// Fix round 1, I1. L2's shape with a thread whose TEB is not captured:
@@ -743,13 +836,52 @@ mod host_free {
         assert_eq!(loader.get_thread_context(OTHER).unwrap().teb, TEB32);
     }
 
+    /// Fix round 1, I1: the other side. The other threads prove the list
+    /// holds TEB32s, so an uncaptured listed TEB32 is accepted, and the door
+    /// that returns it says on what (the weakest tier), as does
+    /// `ProcessTrait::teb_proof`, which `VMContext` and the Windows
+    /// environment read.
+    #[test]
+    fn an_uncaptured_teb_in_a_list_proven_to_hold_the_presented_world_is_named_so() {
+        use rdex::process_trait::ProcessTrait;
+        const OTHER: u32 = 0x5678;
+        const UNCAPTURED: u64 = 0x0040_0000;
+        let dump = build_threads(
+            &[(TID, UNCAPTURED), (OTHER, TEB32)],
+            &[teb_page(TEB32, TebWidth::Bits32, PEB32)],
+        );
+        let loader = load("listed-presented-world-uncaptured", &dump);
+        let proven = loader.main_thread_teb().unwrap();
+        assert_eq!(proven.address, UNCAPTURED);
+        assert_eq!(
+            proven.proof,
+            TebProof::ListedWidthProvenByOtherThreads { by: OTHER }
+        );
+        assert_eq!(loader.thread_teb(TID), Ok(proven));
+        assert_eq!(loader.get_teb_address().unwrap(), UNCAPTURED);
+        assert_eq!(loader.get_thread_context(TID).unwrap().teb, UNCAPTURED);
+        assert_eq!(ProcessTrait::teb_proof(&loader).unwrap(), Some(proven));
+        assert_eq!(loader.thread_teb(OTHER).unwrap().proof, TebProof::Listed);
+    }
+
     /// Fix round 1, I2. A thread whose TEB is refused keeps its registers
     /// and its call stack: the unwinder never reads the TEB.
     #[test]
     fn a_thread_with_a_refused_teb_still_has_its_call_stack() {
-        let dump = build(TEB64, &[teb_page(TEB64, TebWidth::Bits64, PEB64)]);
+        // x86-64: `call_stack` refuses every x86 context (no `.pdata`), so the
+        // TEB is the only thing that can drop this one. Its page is captured
+        // and names no TEB: refused as `NotATeb`.
+        let dump = build_as(true, &[(TID, TEB64)], &[(TEB64, vec![0u8; 0x1000])]);
         let loader = load("refused-teb-call-stack", &dump);
-        assert!(loader.get_teb_address().is_err(), "the TEB is refused");
+        let refused = loader.get_teb_address().unwrap_err();
+        assert!(
+            matches!(
+                refused.downcast_ref::<TebRefusal>(),
+                Some(TebRefusal::NotATeb { .. })
+            ),
+            "{refused:#}"
+        );
+        assert!(loader.get_thread_context(TID).is_err());
         let frames = loader.call_stack_of(TID, 8);
         assert!(frames.is_ok(), "{:#}", frames.unwrap_err());
         assert!(

@@ -1540,7 +1540,9 @@ impl MinidumpLoader<'_> {
         thread_id: u32,
         options: &CallStackOptions,
     ) -> Result<Vec<Frame>> {
-        let context = self.get_thread_context(thread_id)?;
+        // The registers only: the unwinder never reads the TEB, so a thread
+        // whose TEB is refused keeps its call stack (PEB-TEB64 fix round 1).
+        let context = self.thread_registers(thread_id)?;
         let dynamic = self.dynamic_function_tables();
         let stack = options.stack.or_else(|| self.thread_stack_range(thread_id));
         let options = options.clone().stack(stack);

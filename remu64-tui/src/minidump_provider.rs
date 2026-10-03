@@ -305,6 +305,20 @@ impl MinidumpSetupProvider {
     }
 }
 
+/// Hang the TEB off the segment `architecture`'s code reaches it through:
+/// `FS` for an x86 dump (its TEB is the TEB32 rdex presents), `GS` for an
+/// x86-64 one (task PEB-TEB64 fix round 1, M6: this was always `GS`).
+pub(crate) fn set_teb_base<M: remu64::memory::MemoryTrait>(
+    engine: &mut Engine<M>,
+    architecture: rdex::ProcessArchitecture,
+    teb: u64,
+) {
+    match architecture {
+        rdex::ProcessArchitecture::X86 => engine.set_fs_base(teb),
+        _ => engine.set_gs_base(teb),
+    }
+}
+
 /// Everything in a [`VmConfig`] that comes out of the TOML file rather than
 /// out of the engine.
 ///
@@ -378,8 +392,13 @@ impl VmSetupProvider for MinidumpSetupProvider {
             engine.reg_write(reg, value);
         }
 
-        // Set GS base to TEB (Thread Environment Block) from minidump
-        engine.set_gs_base(self.minidump_loader.get_teb_address()?);
+        // The TEB (Thread Environment Block) of the world the dump presents,
+        // on the segment that world reaches it through.
+        set_teb_base(
+            engine,
+            self.minidump_loader.get_architecture(),
+            self.minidump_loader.get_teb_address()?,
+        );
 
         // Set initial RIP to function address
         engine.reg_write(Register::RIP, config.function_address);
@@ -466,6 +485,26 @@ mod tests {
     /// while each looked right on its own. The two agreed when task 88 checked;
     /// the red was produced by injection, changing `RETURN_SENTINEL_64` to
     /// `0xFFFF_8000_0000_1000` and watching the TUI's literal not follow.
+    /// An x86 dump's TEB goes in FS, an x86-64 dump's in GS, and the other
+    /// segment is left alone (task PEB-TEB64 fix round 1, M6).
+    #[test]
+    fn the_teb_goes_on_the_segment_of_the_dumps_world() {
+        let new = || {
+            Engine::new_memory(
+                remu64::EngineMode::Mode64,
+                CowMemory::new(remu64::OwnedMemory::new()),
+            )
+        };
+        let mut engine = new();
+        set_teb_base(&mut engine, rdex::ProcessArchitecture::X86, 0x0037_6000);
+        assert_eq!(engine.cpu.segments.fs.base, 0x0037_6000);
+        assert_eq!(engine.cpu.segments.gs.base, 0);
+        let mut engine = new();
+        set_teb_base(&mut engine, rdex::ProcessArchitecture::X64, 0x7ff7_0000);
+        assert_eq!(engine.cpu.segments.gs.base, 0x7ff7_0000);
+        assert_eq!(engine.cpu.segments.fs.base, 0);
+    }
+
     #[test]
     fn the_tui_stops_on_rdexs_return_sentinel() {
         let config = crate::Config::create_sample();

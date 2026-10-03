@@ -188,7 +188,13 @@
 //!   on its WOW64 sibling), [`TebWidth`], and [`WOW64_TEB_DISTANCE`].
 //!   `MinidumpLoader::peb_address` and `get_teb_address` keep their
 //!   signatures and answer the presented world's proven PEB and TEB; their
-//!   errors downcast to [`TebRefusal`]. [`TebProof`], [`ProvenTeb`],
+//!   errors downcast to [`TebRefusal`], whose `code()` is one of
+//!   `PE0170`..`PE0179`. `MinidumpLoader::thread_teb` / `main_thread_teb`
+//!   and `ProcessTrait::teb_proof` answer a [`ProvenTeb`] with its tier; the
+//!   lowest, `TebProof::Unverified` (no TEB page captured, the thread
+//!   list's address by convention), is noted `PE0180` at every use (task
+//!   PEB-TEB64 fix round 1, still before version 18 is published).
+//!   [`TebProof`], [`ProvenTeb`],
 //!   [`ProvenPeb`], [`TebRefusal`] and [`ProcessEnvironmentBlocks`] are
 //!   `#[non_exhaustive]`; [`TebWidth`] stays exhaustive, because Windows has
 //!   exactly two x86 worlds.

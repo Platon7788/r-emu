@@ -93,23 +93,52 @@ impl TebWidth {
     }
 }
 
-/// How a TEB was proven to be a TEB of its width. Both are a self-pointer
-/// check: the word at the width's `NtTib.Self` offset is the TEB's own
-/// address.
+/// How a TEB was proven to be a TEB of its width.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum TebProof {
     /// The thread list names this TEB, and its own `NtTib.Self` names it.
     Listed,
-    /// The thread list names `listed`, the other width's TEB of the same
-    /// thread (proven by its own self-pointer), and this TEB sits
-    /// [`WOW64_TEB_DISTANCE`] from it — above a TEB64, below a TEB32 — with
-    /// its own `NtTib.Self` naming it.
+    /// This TEB's own `NtTib.Self` names it, and it sits
+    /// [`WOW64_TEB_DISTANCE`] from `listed` — above a TEB64, below a TEB32 —
+    /// the other width's TEB of the same thread, which the thread list
+    /// names. `listed`'s width is proven by its own self-pointer, or, when
+    /// its page is not captured, by the other threads' listed TEBs
+    /// ([`ListedWidthProvenByOtherThreads`](Self::ListedWidthProvenByOtherThreads)'s
+    /// rule).
     Wow64Sibling {
         /// The TEB the thread list names.
         listed: u64,
     },
+    /// The thread list names this TEB and its page is **not captured**, so
+    /// its own self-pointer cannot be read; the width of the dump's listed
+    /// TEBs is proven by the other threads (every listed TEB the dump carries
+    /// that proves is of this width, and `by` is the first), and this is the
+    /// width asked for. The address is the writer's, of a TEB this dump does
+    /// not hold: the weakest tier, and the one a caller that needs the TEB's
+    /// bytes should treat as "where it was", not "what it holds".
+    ListedWidthProvenByOtherThreads {
+        /// The first thread whose listed TEB proves the list's width.
+        by: u32,
+    },
+    /// **Nothing proves anything either way** — no listed TEB of any thread
+    /// is captured (a `MiniDumpNormal` dump carries none) — and the thread
+    /// list's address is taken by **convention**: a standard writer
+    /// (`dbghelp`'s `MiniDumpWriteDump`) lists the TEBs of the world its
+    /// system-info stream names — a 64-bit writer reports AMD64 and lists
+    /// TEB64s, a 32-bit writer reports x86 and lists TEB32s (measured by
+    /// `rdex/tests/peb_teb_host_oracle.rs` and `wow64_host_oracle.rs`) — and
+    /// the world rdex presents is the system-info stream's, so the listed
+    /// TEB is taken as the presented world's. A list whose TEBs disagree with
+    /// the system-info stream has been seen only from a non-standard writer
+    /// (the owner's L2Reborn dump, Vex0r); such a dump with no TEB page
+    /// captured at all is the **residual risk** this tier carries, which is
+    /// why it is a tier: the lowest, never used silently. Every use records
+    /// the note [`PE0180`](crate::diagnostics::TEB_UNVERIFIED)
+    /// ([`ProvenTeb::unverified_note`]), and any thread that proves the list
+    /// holds the other world refuses instead.
+    Unverified,
 }
 
 /// A TEB proven to be of its width.
@@ -127,6 +156,31 @@ pub struct ProvenTeb {
     pub proof: TebProof,
 }
 
+impl ProvenTeb {
+    /// Whether this TEB is the [`TebProof::Unverified`] tier: an address by
+    /// convention, nothing in the dump checked.
+    pub fn is_unverified(&self) -> bool {
+        self.proof == TebProof::Unverified
+    }
+
+    /// The `PE0180` note ([`TEB_UNVERIFIED`](crate::diagnostics::TEB_UNVERIFIED),
+    /// severity `Note`) every use of an [`Unverified`](TebProof::Unverified)
+    /// TEB records; `None` for every other tier.
+    pub fn unverified_note(&self) -> Option<crate::diagnostics::Refusal> {
+        self.is_unverified().then(|| {
+            crate::diagnostics::Refusal::note(
+                format!("TEB of thread {}", self.thread_id),
+                format!(
+                    "the {}-bit TEB at {:#x} is the thread list's address, unverified: no listed TEB of any thread is captured in the dump, so it is taken by the standard writers' convention (the thread list holds the TEBs of the world the system-info stream names); a non-standard writer can list the other world's TEB",
+                    self.width.bits(),
+                    self.address
+                ),
+                crate::diagnostics::TEB_UNVERIFIED,
+            )
+        })
+    }
+}
+
 /// A world's PEB: `TEB.ProcessEnvironmentBlock` of a TEB proven to be of the
 /// world's width, read at that width's offset and width.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,18 +194,22 @@ pub struct ProvenPeb {
 }
 
 /// Why a world's TEB, or its PEB, could not be proven. Each names the thread
-/// and the address it is about, so the caller can say which.
+/// and the address it is about, so the caller can say which; each has a
+/// stable registry code ([`code`](Self::code), `PE0170`..`PE0179`, in
+/// [`crate::diagnostics::REGISTRY`]), which its `Display` leads with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum TebRefusal {
-    /// The dump lists no thread, so it names no TEB.
+    /// The dump has no thread list, or lists no thread, so it names no TEB.
     NoThreads,
     /// The dump is of an architecture with no x86 TEB (ARM64).
     UnsupportedArchitecture,
     /// The listed TEB's self-pointer words are not in the dump (a
-    /// `MiniDumpNormal` dump does not capture TEBs): neither width can be
-    /// checked.
+    /// `MiniDumpNormal` dump does not capture TEBs): its width cannot be
+    /// checked and its PEB cannot be read. (`MinidumpLoader::thread_teb`
+    /// answers such a TEB as [`TebProof::Unverified`] when no other thread
+    /// proves the list's width either.)
     NotCaptured {
         /// The thread.
         thread_id: u32,
@@ -174,18 +232,19 @@ pub enum TebRefusal {
         /// The TEB the thread list names.
         teb: u64,
     },
-    /// The listed TEB is the other width's, and this width's TEB of the same
-    /// thread, [`WOW64_TEB_DISTANCE`] from it, is not captured or its
-    /// `NtTib.Self` does not name it.
+    /// The listed TEB is the other width's — by its own self-pointer, or,
+    /// when its page is not captured, by the other threads' — and this
+    /// width's TEB of the same thread, [`WOW64_TEB_DISTANCE`] from it, is not
+    /// captured or its `NtTib.Self` does not name it.
     SiblingNotProven {
         /// The thread.
         thread_id: u32,
         /// The TEB the thread list names.
         listed: u64,
-        /// Its width, as its own self-pointer proves.
+        /// Its width.
         listed_width: TebWidth,
-        /// Where this width's TEB would be (`None`: past the address space,
-        /// or a TEB32 above 4 GiB).
+        /// Where this width's TEB would be; `None` when that address would
+        /// be past either end of the 64-bit address space.
         sibling: Option<u64>,
     },
     /// The TEB is proven and its `ProcessEnvironmentBlock` word is not in the
@@ -201,26 +260,65 @@ pub enum TebRefusal {
         /// The proven TEB.
         teb: ProvenTeb,
     },
-    /// No thread proves a TEB of this width, and the dump's module list names
-    /// no WOW64 support module: the process is not WOW64, so it has no world
-    /// of this width.
+    /// No thread proves a TEB of `width`, and the dump shows there is none:
+    /// thread `thread_id`'s listed TEB is proven to be of the other width,
+    /// and the place its `width` sibling would be is captured and holds no
+    /// TEB, or is an address no TEB of `width` can have (a TEB32 above
+    /// 4 GiB). The process has no world of that width.
     NoSuchWorld {
         /// The width.
         width: TebWidth,
+        /// The thread whose TEBs show it.
+        thread_id: u32,
+        /// That thread's listed TEB.
+        listed: u64,
     },
+    /// The dump's listed TEBs prove both widths: thread `bits32` lists a
+    /// TEB32 and thread `bits64` a TEB64. A writer lists one world's TEBs,
+    /// so which world an uncaptured listed TEB belongs to is not decided.
+    ListedWidthsDisagree {
+        /// The first thread listing a proven TEB32.
+        bits32: u32,
+        /// The first thread listing a proven TEB64.
+        bits64: u32,
+    },
+}
+
+impl TebRefusal {
+    /// The refusal's registry code, one per variant, never renumbered.
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        use crate::diagnostics as d;
+        match self {
+            TebRefusal::NoThreads => d::TEB_NO_THREADS,
+            TebRefusal::UnsupportedArchitecture => d::TEB_UNSUPPORTED_ARCHITECTURE,
+            TebRefusal::NotCaptured { .. } => d::TEB_NOT_CAPTURED,
+            TebRefusal::NotATeb { .. } => d::TEB_NOT_A_TEB,
+            TebRefusal::Ambiguous { .. } => d::TEB_AMBIGUOUS,
+            TebRefusal::SiblingNotProven { .. } => d::TEB_SIBLING_NOT_PROVEN,
+            TebRefusal::PebNotCaptured { .. } => d::TEB_PEB_NOT_CAPTURED,
+            TebRefusal::PebZero { .. } => d::TEB_PEB_ZERO,
+            TebRefusal::NoSuchWorld { .. } => d::TEB_NO_SUCH_WORLD,
+            TebRefusal::ListedWidthsDisagree { .. } => d::TEB_LISTED_WIDTHS_DISAGREE,
+        }
+    }
 }
 
 impl fmt::Display for TebRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: ", self.code())?;
         match self {
-            TebRefusal::NoThreads => write!(f, "the dump lists no thread, so it names no TEB"),
+            TebRefusal::NoThreads => write!(
+                f,
+                "the dump has no thread list or lists no thread, so it names no TEB"
+            ),
             TebRefusal::UnsupportedArchitecture => write!(
                 f,
                 "the dump is of an ARM64 process, which has neither an x86 TEB32 nor an x86-64 TEB64"
             ),
             TebRefusal::NotCaptured { thread_id, teb } => write!(
                 f,
-                "thread {thread_id}'s TEB at {teb:#x} is not captured in the dump (its NtTib.Self words are absent), so neither its width nor its PEB can be proven"
+                "thread {thread_id}'s TEB at {teb:#x} is not captured in the dump (its NtTib.Self words are absent), so its width cannot be checked and its PEB cannot be read"
             ),
             TebRefusal::NotATeb { thread_id, teb } => write!(
                 f,
@@ -245,7 +343,7 @@ impl fmt::Display for TebRefusal {
                     ),
                     None => write!(
                         f,
-                        "thread {thread_id}'s listed TEB at {listed:#x} is a {}-bit TEB, and no {width}-bit TEB can sit {WOW64_TEB_DISTANCE:#x} from it",
+                        "thread {thread_id}'s listed TEB at {listed:#x} is a {}-bit TEB, and no {width}-bit TEB can sit {WOW64_TEB_DISTANCE:#x} from it inside the address space",
                         listed_width.bits()
                     ),
                 }
@@ -264,11 +362,19 @@ impl fmt::Display for TebRefusal {
                 teb.address,
                 teb.thread_id
             ),
-            TebRefusal::NoSuchWorld { width } => write!(
+            TebRefusal::NoSuchWorld {
+                width,
+                thread_id,
+                listed,
+            } => write!(
                 f,
-                "no thread proves a {}-bit TEB, and the dump's module list names no WOW64 support module: the process is not WOW64, so it has no {}-bit world",
-                width.bits(),
-                width.bits()
+                "no thread proves a {w}-bit TEB, and thread {thread_id}'s listed TEB at {listed:#x} is a {o}-bit TEB whose {w}-bit sibling's place is captured and holds no TEB (or is an address no {w}-bit TEB can have): the process has no {w}-bit world",
+                w = width.bits(),
+                o = width.other().bits()
+            ),
+            TebRefusal::ListedWidthsDisagree { bits32, bits64 } => write!(
+                f,
+                "the dump's thread list holds a proven TEB32 (thread {bits32}) and a proven TEB64 (thread {bits64}), so the width of a listed TEB whose page is not captured is not decided"
             ),
         }
     }
@@ -278,12 +384,12 @@ impl std::error::Error for TebRefusal {}
 
 /// The PEB of each world of a dumped process, each proven or refused.
 ///
-/// A native process has one world; the other is refused
-/// ([`TebRefusal::NoSuchWorld`] when the module list says the process is not
-/// WOW64). A WOW64 process has both, whichever width its writer listed.
-/// Each world's answer comes from the first thread, in the thread list's
-/// order, whose TEB proves it; a world no thread proves carries the first
-/// thread's refusal.
+/// A native process has one world, and the other is
+/// [`TebRefusal::NoSuchWorld`] when the dump shows it (see the variant) and
+/// otherwise the refusal that was met. A WOW64 process has both, whichever
+/// width its writer listed. Each world's answer comes from the first thread,
+/// in the thread list's order, whose TEB proves it; a world no thread proves
+/// carries the first thread's refusal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
@@ -314,32 +420,63 @@ impl ProcessEnvironmentBlocks {
     }
 }
 
+/// The words the rule reads: a 32-bit and a 64-bit little-endian word at an
+/// address, or `None` when any byte of it is not captured. One trait so the
+/// loader's memory and the heap walk's bytes share the one rule (task
+/// PEB-TEB64 fix round 1, M5).
+pub(crate) trait TebWords {
+    /// The `u32` at `address`.
+    fn u32_at(&self, address: u64) -> Option<u32>;
+    /// The `u64` at `address`.
+    fn u64_at(&self, address: u64) -> Option<u64>;
+}
+
+/// A [`MemoryTrait`] as [`TebWords`].
+pub(crate) struct MemoryWords<'a, M: ?Sized>(pub &'a M);
+
+impl<M: MemoryTrait + ?Sized> TebWords for MemoryWords<'_, M> {
+    fn u32_at(&self, address: u64) -> Option<u32> {
+        self.0.read_u32(address).ok()
+    }
+    fn u64_at(&self, address: u64) -> Option<u64> {
+        self.0.read_u64(address).ok()
+    }
+}
+
 /// The word at `teb`'s `NtTib.Self` for `width`, or `None` when it is not
 /// readable (or, for a TEB32, when the TEB is above 4 GiB, where no TEB32
 /// can be).
-fn self_pointer<M: MemoryTrait + ?Sized>(memory: &M, teb: u64, width: TebWidth) -> Option<u64> {
+fn self_pointer<W: TebWords + ?Sized>(words: &W, teb: u64, width: TebWidth) -> Option<u64> {
     let at = teb.checked_add(width.layout().self_pointer(0))?;
     match width {
         TebWidth::Bits32 => (teb <= u64::from(u32::MAX))
-            .then(|| memory.read_u32(at).ok().map(u64::from))
+            .then(|| words.u32_at(at).map(u64::from))
             .flatten(),
-        TebWidth::Bits64 => memory.read_u64(at).ok(),
+        TebWidth::Bits64 => words.u64_at(at),
     }
 }
 
 /// Whether `teb` is a TEB of `width` by its own self-pointer.
-fn is_teb<M: MemoryTrait + ?Sized>(memory: &M, teb: u64, width: TebWidth) -> bool {
-    self_pointer(memory, teb, width) == Some(teb)
+fn is_teb<W: TebWords + ?Sized>(words: &W, teb: u64, width: TebWidth) -> bool {
+    self_pointer(words, teb, width) == Some(teb)
+}
+
+/// Where `listed`'s sibling of `width` would be.
+fn sibling_of(listed: u64, width: TebWidth) -> Option<u64> {
+    match width {
+        TebWidth::Bits32 => listed.checked_add(WOW64_TEB_DISTANCE),
+        TebWidth::Bits64 => listed.checked_sub(WOW64_TEB_DISTANCE),
+    }
 }
 
 /// The width of the TEB a thread list names, by its self-pointer.
-pub(crate) fn classify<M: MemoryTrait + ?Sized>(
-    memory: &M,
+pub(crate) fn classify<W: TebWords + ?Sized>(
+    words: &W,
     thread_id: u32,
     teb: u64,
 ) -> Result<TebWidth, TebRefusal> {
-    let narrow = self_pointer(memory, teb, TebWidth::Bits32);
-    let wide = self_pointer(memory, teb, TebWidth::Bits64);
+    let narrow = self_pointer(words, teb, TebWidth::Bits32);
+    let wide = self_pointer(words, teb, TebWidth::Bits64);
     match (narrow == Some(teb), wide == Some(teb)) {
         (true, true) => Err(TebRefusal::Ambiguous { thread_id, teb }),
         (true, false) => Ok(TebWidth::Bits32),
@@ -351,16 +488,16 @@ pub(crate) fn classify<M: MemoryTrait + ?Sized>(
     }
 }
 
-/// `width`'s TEB of the thread whose listed TEB is `listed`: the listed TEB
-/// itself when it proves to be of `width`, else its WOW64 sibling when that
-/// proves.
-pub(crate) fn teb_of_width<M: MemoryTrait + ?Sized>(
-    memory: &M,
+/// `width`'s TEB of the thread whose listed TEB is `listed`, from that TEB
+/// alone: the listed TEB itself when it proves to be of `width`, else its
+/// WOW64 sibling when that proves.
+pub(crate) fn teb_of_width<W: TebWords + ?Sized>(
+    words: &W,
     thread_id: u32,
     listed: u64,
     width: TebWidth,
 ) -> Result<ProvenTeb, TebRefusal> {
-    let listed_width = classify(memory, thread_id, listed)?;
+    let listed_width = classify(words, thread_id, listed)?;
     if listed_width == width {
         return Ok(ProvenTeb {
             thread_id,
@@ -369,12 +506,21 @@ pub(crate) fn teb_of_width<M: MemoryTrait + ?Sized>(
             proof: TebProof::Listed,
         });
     }
-    let sibling = match width {
-        TebWidth::Bits32 => listed.checked_add(WOW64_TEB_DISTANCE),
-        TebWidth::Bits64 => listed.checked_sub(WOW64_TEB_DISTANCE),
-    };
+    sibling_teb(words, thread_id, listed, listed_width)
+}
+
+/// The sibling of `listed` (whose width is `listed_width`), when its own
+/// self-pointer proves it.
+fn sibling_teb<W: TebWords + ?Sized>(
+    words: &W,
+    thread_id: u32,
+    listed: u64,
+    listed_width: TebWidth,
+) -> Result<ProvenTeb, TebRefusal> {
+    let width = listed_width.other();
+    let sibling = sibling_of(listed, width);
     match sibling {
-        Some(address) if is_teb(memory, address, width) => Ok(ProvenTeb {
+        Some(address) if is_teb(words, address, width) => Ok(ProvenTeb {
             thread_id,
             width,
             address,
@@ -389,9 +535,75 @@ pub(crate) fn teb_of_width<M: MemoryTrait + ?Sized>(
     }
 }
 
+/// The width of the dump's listed TEBs, decided once from every thread whose
+/// listed TEB proves: `Ok(Some((width, first thread)))` when they all agree,
+/// `Ok(None)` when none proves, [`TebRefusal::ListedWidthsDisagree`] when
+/// both widths are listed.
+pub(crate) fn listed_width<W: TebWords + ?Sized>(
+    words: &W,
+    threads: &[(u32, u64)],
+) -> Result<Option<(TebWidth, u32)>, TebRefusal> {
+    let mut first32: Option<u32> = None;
+    let mut first64: Option<u32> = None;
+    for &(thread_id, listed) in threads {
+        match classify(words, thread_id, listed) {
+            Ok(TebWidth::Bits32) => {
+                first32.get_or_insert(thread_id);
+            }
+            Ok(TebWidth::Bits64) => {
+                first64.get_or_insert(thread_id);
+            }
+            Err(_) => {}
+        }
+    }
+    match (first32, first64) {
+        (Some(bits32), Some(bits64)) => Err(TebRefusal::ListedWidthsDisagree { bits32, bits64 }),
+        (Some(by), None) => Ok(Some((TebWidth::Bits32, by))),
+        (None, Some(by)) => Ok(Some((TebWidth::Bits64, by))),
+        (None, None) => Ok(None),
+    }
+}
+
+/// `width`'s TEB of thread `thread_id` (listed TEB `listed`) in a dump whose
+/// threads are `threads`: [`teb_of_width`] when the listed TEB is captured;
+/// when it is not, the list's width decides — the listed address when the
+/// list is proven to hold `width` (by the other threads), its sibling when
+/// the list is proven to hold the other width and the sibling proves, the
+/// listed address as [`TebProof::Unverified`] when no thread proves anything
+/// either way, and a refusal otherwise. Never a TEB the dump proves is of the
+/// other width.
+pub(crate) fn thread_teb<W: TebWords + ?Sized>(
+    words: &W,
+    threads: &[(u32, u64)],
+    thread_id: u32,
+    listed: u64,
+    width: TebWidth,
+) -> Result<ProvenTeb, TebRefusal> {
+    match teb_of_width(words, thread_id, listed, width) {
+        Err(TebRefusal::NotCaptured { .. }) => match listed_width(words, threads)? {
+            // Nothing proves anything either way: the standard writers'
+            // convention, as the lowest tier (see `TebProof::Unverified`).
+            None => Ok(ProvenTeb {
+                thread_id,
+                width,
+                address: listed,
+                proof: TebProof::Unverified,
+            }),
+            Some((proven, by)) if proven == width => Ok(ProvenTeb {
+                thread_id,
+                width,
+                address: listed,
+                proof: TebProof::ListedWidthProvenByOtherThreads { by },
+            }),
+            Some((proven, _)) => sibling_teb(words, thread_id, listed, proven),
+        },
+        answer => answer,
+    }
+}
+
 /// The PEB a proven TEB names.
-pub(crate) fn peb_of<M: MemoryTrait + ?Sized>(
-    memory: &M,
+pub(crate) fn peb_of<W: TebWords + ?Sized>(
+    words: &W,
     teb: ProvenTeb,
 ) -> Result<ProvenPeb, TebRefusal> {
     let layout = teb.width.layout();
@@ -402,38 +614,73 @@ pub(crate) fn peb_of<M: MemoryTrait + ?Sized>(
         });
     };
     let address = match teb.width {
-        TebWidth::Bits32 => memory.read_u32(at).map(u64::from),
-        TebWidth::Bits64 => memory.read_u64(at),
+        TebWidth::Bits32 => words.u32_at(at).map(u64::from),
+        TebWidth::Bits64 => words.u64_at(at),
     }
-    .map_err(|_| TebRefusal::PebNotCaptured { teb, at })?;
+    .ok_or(TebRefusal::PebNotCaptured { teb, at })?;
     if address == 0 {
         return Err(TebRefusal::PebZero { teb });
     }
     Ok(ProvenPeb { address, teb })
 }
 
+/// Whether thread `thread_id`'s listed TEB shows that the process has no
+/// world of `width`: the listed TEB is proven to be of the other width, and
+/// the place its `width` sibling would be is captured and holds no TEB, or
+/// is an address no TEB of `width` can have.
+fn shows_no_world<W: TebWords + ?Sized>(
+    words: &W,
+    thread_id: u32,
+    listed: u64,
+    width: TebWidth,
+) -> bool {
+    if classify(words, thread_id, listed) != Ok(width.other()) {
+        return false;
+    }
+    let Some(sibling) = sibling_of(listed, width) else {
+        return true;
+    };
+    if width == TebWidth::Bits32 && sibling > u64::from(u32::MAX) {
+        return true;
+    }
+    matches!(self_pointer(words, sibling, width), Some(word) if word != sibling)
+}
+
 /// Both worlds' PEBs from `threads` (`(thread id, listed TEB)`, in the thread
-/// list's order). `absent` is the width the process has no world of when the
-/// dump says it is not WOW64; it is reported only when no thread proves that
-/// width (a proof wins over the module list).
-pub(crate) fn environment_blocks<M: MemoryTrait + ?Sized>(
-    memory: &M,
+/// list's order).
+pub(crate) fn environment_blocks<W: TebWords + ?Sized>(
+    words: &W,
     threads: &[(u32, u64)],
-    absent: Option<TebWidth>,
 ) -> ProcessEnvironmentBlocks {
     let world = |width: TebWidth| -> Result<ProvenPeb, TebRefusal> {
         let mut first: Option<TebRefusal> = None;
+        let mut a_teb_proved = false;
         for &(thread_id, listed) in threads {
-            match teb_of_width(memory, thread_id, listed, width).and_then(|teb| peb_of(memory, teb))
-            {
-                Ok(peb) => return Ok(peb),
+            match teb_of_width(words, thread_id, listed, width) {
+                Ok(teb) => {
+                    a_teb_proved = true;
+                    match peb_of(words, teb) {
+                        Ok(peb) => return Ok(peb),
+                        Err(refusal) => {
+                            first.get_or_insert(refusal);
+                        }
+                    }
+                }
                 Err(refusal) => {
                     first.get_or_insert(refusal);
                 }
             }
         }
-        if absent == Some(width) && !threads.is_empty() {
-            return Err(TebRefusal::NoSuchWorld { width });
+        if !a_teb_proved
+            && let Some(&(thread_id, listed)) = threads
+                .iter()
+                .find(|&&(thread_id, listed)| shows_no_world(words, thread_id, listed, width))
+        {
+            return Err(TebRefusal::NoSuchWorld {
+                width,
+                thread_id,
+                listed,
+            });
         }
         Err(first.unwrap_or(TebRefusal::NoThreads))
     };
@@ -443,22 +690,13 @@ pub(crate) fn environment_blocks<M: MemoryTrait + ?Sized>(
     }
 }
 
-/// The TEB a guest of `width` uses for the thread whose listed TEB is
-/// `listed`: the proven one, or — when the listed TEB is not captured at all,
-/// so nothing can be checked — the listed address as the writer recorded it
-/// (what every caller had before this module, for a dump that does not carry
-/// TEBs). Every other unproven case is the refusal.
-pub(crate) fn presented_teb<M: MemoryTrait + ?Sized>(
-    memory: &M,
-    thread_id: u32,
-    listed: u64,
-    width: TebWidth,
-) -> Result<u64, TebRefusal> {
-    match teb_of_width(memory, thread_id, listed, width) {
-        Ok(teb) => Ok(teb.address),
-        Err(TebRefusal::NotCaptured { .. }) => Ok(listed),
-        Err(refusal) => Err(refusal),
-    }
+/// Whether the dump's TEBs show a WOW64 process: some thread's listed TEB
+/// proves, and so does its sibling of the other width.
+pub(crate) fn wow64_by_tebs<W: TebWords + ?Sized>(words: &W, threads: &[(u32, u64)]) -> bool {
+    threads.iter().any(|&(thread_id, listed)| {
+        classify(words, thread_id, listed)
+            .is_ok_and(|width| sibling_teb(words, thread_id, listed, width).is_ok())
+    })
 }
 
 #[cfg(test)]
@@ -485,20 +723,27 @@ mod tests {
         memory
     }
 
+    fn w(memory: &OwnedMemory) -> MemoryWords<'_, OwnedMemory> {
+        MemoryWords(memory)
+    }
+
     #[test]
     fn a_listed_teb64_gives_both_worlds_and_never_its_own_address_as_a_peb() {
-        let blocks = environment_blocks(&wow64(), &[(7, TEB64)], None);
+        let memory = wow64();
+        let blocks = environment_blocks(&w(&memory), &[(7, TEB64)]);
         assert_eq!(blocks.peb32(), Some(PEB32));
         assert_eq!(blocks.peb64(), Some(PEB64));
         let narrow = blocks.bits32.unwrap();
         assert_eq!(narrow.teb.address, TEB32);
         assert_eq!(narrow.teb.proof, TebProof::Wow64Sibling { listed: TEB64 });
         assert_eq!(blocks.bits64.unwrap().teb.proof, TebProof::Listed);
+        assert!(wow64_by_tebs(&w(&memory), &[(7, TEB64)]));
     }
 
     #[test]
     fn a_listed_teb32_gives_both_worlds() {
-        let blocks = environment_blocks(&wow64(), &[(7, TEB32)], None);
+        let memory = wow64();
+        let blocks = environment_blocks(&w(&memory), &[(7, TEB32)]);
         assert_eq!(blocks.peb32(), Some(PEB32));
         assert_eq!(blocks.peb64(), Some(PEB64));
         assert_eq!(blocks.bits32.unwrap().teb.proof, TebProof::Listed);
@@ -506,23 +751,36 @@ mod tests {
             blocks.bits64.unwrap().teb.proof,
             TebProof::Wow64Sibling { listed: TEB32 }
         );
+        assert!(wow64_by_tebs(&w(&memory), &[(7, TEB32)]));
     }
 
     #[test]
-    fn a_native_process_has_one_world_and_the_other_is_named_absent() {
+    fn a_native_process_has_one_world_and_the_other_is_named_absent_on_evidence() {
         let mut memory = wow64();
-        // No TEB32 above the TEB64.
+        // The TEB32's place above the TEB64 is captured and holds no TEB.
         memory.write_u32(TEB32 + 0x18, 0).unwrap();
-        let blocks = environment_blocks(&memory, &[(7, TEB64)], Some(TebWidth::Bits32));
+        let blocks = environment_blocks(&w(&memory), &[(7, TEB64)]);
         assert_eq!(blocks.peb64(), Some(PEB64));
         assert_eq!(
             blocks.bits32,
             Err(TebRefusal::NoSuchWorld {
-                width: TebWidth::Bits32
+                width: TebWidth::Bits32,
+                thread_id: 7,
+                listed: TEB64
             })
         );
-        // Without the module list's word, the refusal is what was found.
-        let blocks = environment_blocks(&memory, &[(7, TEB64)], None);
+        assert!(!wow64_by_tebs(&w(&memory), &[(7, TEB64)]));
+    }
+
+    #[test]
+    fn a_sibling_slot_that_is_not_captured_is_no_evidence_of_absence() {
+        let mut memory = OwnedMemory::new();
+        memory
+            .map(TEB64, 0x1000, Permission::READ | Permission::WRITE)
+            .unwrap();
+        memory.write_u64(TEB64 + 0x30, TEB64).unwrap();
+        memory.write_u64(TEB64 + 0x60, PEB64).unwrap();
+        let blocks = environment_blocks(&w(&memory), &[(7, TEB64)]);
         assert_eq!(
             blocks.bits32,
             Err(TebRefusal::SiblingNotProven {
@@ -535,17 +793,32 @@ mod tests {
     }
 
     #[test]
-    fn a_proof_wins_over_the_module_list() {
-        let blocks = environment_blocks(&wow64(), &[(7, TEB64)], Some(TebWidth::Bits32));
-        assert_eq!(blocks.peb32(), Some(PEB32));
+    fn a_teb64_above_4_gib_shows_there_is_no_32_bit_world() {
+        let mut memory = OwnedMemory::new();
+        let teb = 0x1_0000_0000u64;
+        memory
+            .map(teb, 0x1000, Permission::READ | Permission::WRITE)
+            .unwrap();
+        memory.write_u64(teb + 0x30, teb).unwrap();
+        memory.write_u64(teb + 0x60, PEB64).unwrap();
+        let blocks = environment_blocks(&w(&memory), &[(3, teb)]);
+        assert_eq!(
+            blocks.bits32,
+            Err(TebRefusal::NoSuchWorld {
+                width: TebWidth::Bits32,
+                thread_id: 3,
+                listed: teb
+            })
+        );
     }
 
     #[test]
     fn an_uncaptured_teb_is_refused_and_the_next_thread_answers() {
-        let blocks = environment_blocks(&wow64(), &[(1, 0x9000_0000), (7, TEB64)], None);
+        let memory = wow64();
+        let blocks = environment_blocks(&w(&memory), &[(1, 0x9000_0000), (7, TEB64)]);
         assert_eq!(blocks.peb32(), Some(PEB32));
         assert_eq!(blocks.bits32.unwrap().teb.thread_id, 7);
-        let blocks = environment_blocks(&wow64(), &[(1, 0x9000_0000)], None);
+        let blocks = environment_blocks(&w(&memory), &[(1, 0x9000_0000)]);
         assert_eq!(
             blocks.bits32,
             Err(TebRefusal::NotCaptured {
@@ -559,19 +832,14 @@ mod tests {
     fn a_captured_page_that_names_no_teb_is_refused() {
         let mut memory = wow64();
         memory.write_u64(TEB64 + 0x30, 0x1234).unwrap();
+        let refused = TebRefusal::NotATeb {
+            thread_id: 7,
+            teb: TEB64,
+        };
+        assert_eq!(classify(&w(&memory), 7, TEB64), Err(refused));
         assert_eq!(
-            classify(&memory, 7, TEB64),
-            Err(TebRefusal::NotATeb {
-                thread_id: 7,
-                teb: TEB64
-            })
-        );
-        assert_eq!(
-            presented_teb(&memory, 7, TEB64, TebWidth::Bits64),
-            Err(TebRefusal::NotATeb {
-                thread_id: 7,
-                teb: TEB64
-            })
+            thread_teb(&w(&memory), &[(7, TEB64)], 7, TEB64, TebWidth::Bits64),
+            Err(refused)
         );
     }
 
@@ -580,7 +848,7 @@ mod tests {
         let mut memory = wow64();
         memory.write_u32(TEB64 + 0x18, TEB64 as u32).unwrap();
         assert_eq!(
-            classify(&memory, 7, TEB64),
+            classify(&w(&memory), 7, TEB64),
             Err(TebRefusal::Ambiguous {
                 thread_id: 7,
                 teb: TEB64
@@ -597,16 +865,16 @@ mod tests {
             .unwrap();
         memory.write_u32(teb + 0x18, 0).unwrap();
         memory.write_u64(teb + 0x30, teb).unwrap();
-        assert_eq!(classify(&memory, 1, teb), Ok(TebWidth::Bits64));
+        assert_eq!(classify(&w(&memory), 1, teb), Ok(TebWidth::Bits64));
         // The +0x18 word of a TEB64 above 4 GiB is never read as a TEB32's.
-        assert_eq!(self_pointer(&memory, teb, TebWidth::Bits32), None);
+        assert_eq!(self_pointer(&w(&memory), teb, TebWidth::Bits32), None);
     }
 
     #[test]
     fn a_zero_or_uncaptured_peb_is_refused() {
         let mut memory = wow64();
         memory.write_u64(TEB64 + 0x60, 0).unwrap();
-        let blocks = environment_blocks(&memory, &[(7, TEB64)], None);
+        let blocks = environment_blocks(&w(&memory), &[(7, TEB64)]);
         assert!(matches!(blocks.bits64, Err(TebRefusal::PebZero { .. })));
         let mut memory = OwnedMemory::new();
         memory
@@ -622,7 +890,7 @@ mod tests {
             proof: TebProof::Listed,
         };
         assert_eq!(
-            peb_of(&memory, teb),
+            peb_of(&w(&memory), teb),
             Err(TebRefusal::PebNotCaptured {
                 teb,
                 at: TEB64 + 0xFFC + 0x60
@@ -633,7 +901,7 @@ mod tests {
     /// A captured page above 4 GiB (where no TEB32 can be, so only the TEB64
     /// word is read) that does not name itself is not a TEB, and is not
     /// "not captured": the presented-TEB door must refuse it rather than
-    /// hand it on as recorded.
+    /// hand it on.
     #[test]
     fn a_captured_page_above_4_gib_that_names_nothing_is_not_a_teb() {
         let mut memory = OwnedMemory::new();
@@ -642,17 +910,17 @@ mod tests {
             .map(teb, 0x1000, Permission::READ | Permission::WRITE)
             .unwrap();
         let refused = TebRefusal::NotATeb { thread_id: 1, teb };
-        assert_eq!(classify(&memory, 1, teb), Err(refused));
+        assert_eq!(classify(&w(&memory), 1, teb), Err(refused));
         assert_eq!(
-            presented_teb(&memory, 1, teb, TebWidth::Bits64),
+            thread_teb(&w(&memory), &[(1, teb)], 1, teb, TebWidth::Bits64),
             Err(refused)
         );
     }
 
-    /// A refusal's sentence names the width it is about and what was
-    /// found, so a consumer that shows it says which world and why.
+    /// A refusal's sentence leads with its code and names the width it is
+    /// about and what was found.
     #[test]
-    fn every_refusal_says_which_width_and_why() {
+    fn every_refusal_says_its_code_which_width_and_why() {
         assert_eq!((TebWidth::Bits32.bits(), TebWidth::Bits64.bits()), (32, 64));
         let sibling = TebRefusal::SiblingNotProven {
             thread_id: 7,
@@ -662,14 +930,21 @@ mod tests {
         }
         .to_string();
         assert!(
-            sibling.contains("is a 64-bit TEB") && sibling.contains("the 32-bit TEB"),
+            sibling.starts_with("PE0175: ")
+                && sibling.contains("is a 64-bit TEB")
+                && sibling.contains("the 32-bit TEB"),
             "{sibling}"
         );
         let absent = TebRefusal::NoSuchWorld {
             width: TebWidth::Bits64,
+            thread_id: 7,
+            listed: TEB32,
         }
         .to_string();
-        assert!(absent.contains("no 64-bit world"), "{absent}");
+        assert!(
+            absent.contains("no 64-bit world") && absent.contains("is a 32-bit TEB"),
+            "{absent}"
+        );
         let uncaptured = TebRefusal::NotCaptured {
             thread_id: 7,
             teb: TEB32,
@@ -681,22 +956,129 @@ mod tests {
         );
     }
 
+    /// Every variant has its own registered code.
+    #[test]
+    fn every_refusal_has_its_own_registered_code() {
+        let teb = ProvenTeb {
+            thread_id: 1,
+            width: TebWidth::Bits32,
+            address: TEB32,
+            proof: TebProof::Listed,
+        };
+        let all = [
+            TebRefusal::NoThreads,
+            TebRefusal::UnsupportedArchitecture,
+            TebRefusal::NotCaptured {
+                thread_id: 1,
+                teb: 0,
+            },
+            TebRefusal::NotATeb {
+                thread_id: 1,
+                teb: 0,
+            },
+            TebRefusal::Ambiguous {
+                thread_id: 1,
+                teb: 0,
+            },
+            TebRefusal::SiblingNotProven {
+                thread_id: 1,
+                listed: 0,
+                listed_width: TebWidth::Bits32,
+                sibling: None,
+            },
+            TebRefusal::PebNotCaptured { teb, at: 0 },
+            TebRefusal::PebZero { teb },
+            TebRefusal::NoSuchWorld {
+                width: TebWidth::Bits32,
+                thread_id: 1,
+                listed: 0,
+            },
+            TebRefusal::ListedWidthsDisagree {
+                bits32: 1,
+                bits64: 2,
+            },
+        ];
+        let codes: Vec<&str> = all.iter().map(TebRefusal::code).collect();
+        let expected: Vec<String> = (170..180).map(|n| format!("PE{n:04}")).collect();
+        assert_eq!(codes, expected);
+        for code in codes {
+            assert_eq!(crate::diagnostics::known_code(code), Some(code));
+        }
+    }
+
     #[test]
     fn no_threads_is_its_own_refusal() {
-        let blocks = environment_blocks(&wow64(), &[], Some(TebWidth::Bits32));
+        let memory = wow64();
+        let blocks = environment_blocks(&w(&memory), &[]);
         assert_eq!(blocks.bits32, Err(TebRefusal::NoThreads));
         assert_eq!(blocks.bits64, Err(TebRefusal::NoThreads));
     }
 
+    /// Fix round 1, I1: an uncaptured listed TEB is accepted only on the
+    /// other threads' proof that the list holds the width asked for.
     #[test]
-    fn an_uncaptured_listed_teb_is_presented_as_the_writer_recorded_it() {
+    fn an_uncaptured_listed_teb_takes_its_width_from_the_other_threads() {
+        let memory = wow64();
+        let uncaptured = 0x9000_0000u64;
+        // Nothing proves anything either way: the convention's lowest tier,
+        // with its note.
+        let unverified = thread_teb(
+            &w(&memory),
+            &[(1, uncaptured)],
+            1,
+            uncaptured,
+            TebWidth::Bits32,
+        )
+        .unwrap();
         assert_eq!(
-            presented_teb(&wow64(), 1, 0x9000_0000, TebWidth::Bits32),
-            Ok(0x9000_0000)
+            unverified,
+            ProvenTeb {
+                thread_id: 1,
+                width: TebWidth::Bits32,
+                address: uncaptured,
+                proof: TebProof::Unverified,
+            }
         );
+        assert!(unverified.is_unverified());
+        let note = unverified
+            .unverified_note()
+            .expect("an unverified TEB has its note");
+        assert_eq!(note.code, crate::diagnostics::TEB_UNVERIFIED);
+        assert_eq!(note.severity, crate::diagnostics::Severity::Note);
+        // Every other tier has none.
+        let listed = thread_teb(&w(&memory), &[(7, TEB32)], 7, TEB32, TebWidth::Bits32).unwrap();
+        assert!(!listed.is_unverified());
+        assert!(listed.unverified_note().is_none());
+        // The list is proven to hold TEB32s: the listed address, named so.
+        let threads = [(7, TEB32), (1, uncaptured)];
         assert_eq!(
-            presented_teb(&wow64(), 1, TEB64, TebWidth::Bits32),
-            Ok(TEB32)
+            thread_teb(&w(&memory), &threads, 1, uncaptured, TebWidth::Bits32),
+            Ok(ProvenTeb {
+                thread_id: 1,
+                width: TebWidth::Bits32,
+                address: uncaptured,
+                proof: TebProof::ListedWidthProvenByOtherThreads { by: 7 },
+            })
+        );
+        // The list is proven to hold TEB64s: an x86 guest does not get it.
+        let threads = [(7, TEB64), (1, uncaptured)];
+        assert_eq!(
+            thread_teb(&w(&memory), &threads, 1, uncaptured, TebWidth::Bits32),
+            Err(TebRefusal::SiblingNotProven {
+                thread_id: 1,
+                listed: uncaptured,
+                listed_width: TebWidth::Bits64,
+                sibling: Some(uncaptured + WOW64_TEB_DISTANCE),
+            })
+        );
+        // Both widths listed: not decided.
+        let threads = [(7, TEB64), (8, TEB32), (1, uncaptured)];
+        assert_eq!(
+            thread_teb(&w(&memory), &threads, 1, uncaptured, TebWidth::Bits32),
+            Err(TebRefusal::ListedWidthsDisagree {
+                bits32: 8,
+                bits64: 7
+            })
         );
     }
 }
