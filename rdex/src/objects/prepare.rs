@@ -32,6 +32,12 @@ const MAX_DESTRUCTOR_FUNCTIONS: usize = 1 << 16;
 const THUNK_HOPS: usize = 2;
 /// The bytes read at a time from a section.
 const PAGE: u64 = 0x1000;
+/// The farthest an instruction may lie past the entry a function's flow is
+/// followed from ([`flow_from`]), and so the farthest below a return
+/// address an entry is looked for.
+pub(super) const FLOW_WINDOW: u64 = 0x4000;
+/// The most instructions one [`flow_from`] decodes.
+const FLOW_INSTRUCTIONS: usize = 4096;
 
 /// The heads, the sections, the functions, the stores and the destructors
 /// of `images`, reading their code through `code`.
@@ -118,18 +124,72 @@ impl Prepared {
     /// section, and whose extent, when the map measured one, holds it.
     /// `None` for an address in no executable section or past a measured
     /// extent.
+    ///
+    /// On a map that holds starts alone (x86) this is the nearest start,
+    /// which is not a proof: a start discovery missed puts the address in
+    /// the function before it. The census asks
+    /// [`flow_from`] before it believes an unmeasured answer.
     #[must_use]
     pub fn function_of(&self, address: u64) -> Option<u64> {
-        let span = self
-            .spans
-            .iter()
-            .find(|s| s.executable && s.start <= address && address < s.end)?;
-        let i = self.functions.partition_point(|f| f.start <= address);
-        let f = self.functions.get(i.checked_sub(1)?)?;
-        if f.start < span.start || f.end.is_some_and(|end| address >= end) {
+        let f = self.span_of(address)?;
+        if f.end.is_some_and(|end| address >= end) {
             return None;
         }
         Some(f.owner)
+    }
+
+    /// The function span with the nearest start at or below `address` in
+    /// the same executable section, whatever its extent.
+    pub(super) fn span_of(&self, address: u64) -> Option<&FunctionSpan> {
+        let span = self.code_span(address)?;
+        let i = self.functions.partition_point(|f| f.start <= address);
+        let f = self.functions.get(i.checked_sub(1)?)?;
+        (f.start >= span.start).then_some(f)
+    }
+
+    /// The executable section holding `address`.
+    pub(super) fn code_span(&self, address: u64) -> Option<&ImageSpan> {
+        self.spans
+            .iter()
+            .find(|s| s.executable && s.start <= address && address < s.end)
+    }
+
+    /// Whether `address` is a function's entry: a start the map holds (not
+    /// a chained fragment's) or a destructor's.
+    pub(super) fn is_entry(&self, address: u64) -> bool {
+        self.functions
+            .binary_search_by_key(&address, |f| f.start)
+            .is_ok_and(|i| self.functions[i].owner == address)
+            || self.destructors.binary_search(&address).is_ok()
+    }
+
+    /// Whether the store at `at` is in a destructor: by the measured
+    /// extent that holds it, or, where the map has no extent, by a
+    /// destructor's own flow reaching it.
+    fn store_in_destructor(
+        &self,
+        at: u64,
+        width: u8,
+        code: &dyn MemoryTrait,
+        flows: &mut BTreeMap<u64, Vec<u64>>,
+    ) -> bool {
+        if let Some(f) = self.span_of(at)
+            && f.end.is_some()
+        {
+            return self.function_of(at).is_some_and(|f| self.is_destructor(f));
+        }
+        let low = at.saturating_sub(FLOW_WINDOW);
+        let from = self.destructors.partition_point(|&d| d < low);
+        self.destructors[from..]
+            .iter()
+            .take_while(|&&d| d <= at)
+            .any(|&d| {
+                flows
+                    .entry(d)
+                    .or_insert_with(|| flow_from(d, width, code, self))
+                    .binary_search(&at)
+                    .is_ok()
+            })
     }
 
     /// Whether `function` (a start [`function_of`](Self::function_of)
@@ -244,25 +304,114 @@ fn direct_calls(entry: u64, width: u8, code: &dyn MemoryTrait) -> Vec<u64> {
 /// return address passes and a code pointer kept for another reason does
 /// not.
 pub(super) fn follows_call(address: u64, width: u8, code: &dyn MemoryTrait) -> bool {
+    !call_sites(address, width, code).is_empty()
+}
+
+/// The starts of every call instruction that ends at `address`, by each
+/// length that decodes as one, shortest first, with the direct target of
+/// each that has one (0 for an indirect call).
+pub(super) fn call_sites(address: u64, width: u8, code: &dyn MemoryTrait) -> Vec<(u64, u64)> {
     // Each length reads its own window: a call at a section's first byte
     // has no readable byte before it.
-    (2..=7usize).any(|len| {
-        let Some(from) = address.checked_sub(len as u64) else {
-            return false;
-        };
-        let bytes = read_up_to(code, from, len);
-        if bytes.len() < len {
-            return false;
+    (2..=7usize)
+        .filter_map(|len| {
+            let from = address.checked_sub(len as u64)?;
+            let bytes = read_up_to(code, from, len);
+            if bytes.len() < len {
+                return None;
+            }
+            let mut decoder = Decoder::with_ip(bitness(width), &bytes, from, DecoderOptions::NONE);
+            let insn = decoder.decode();
+            let call = !insn.is_invalid()
+                && insn.len() == len
+                && matches!(
+                    insn.flow_control(),
+                    FlowControl::Call | FlowControl::IndirectCall
+                );
+            call.then(|| {
+                let target = if insn.is_call_near() {
+                    insn.near_branch_target()
+                } else {
+                    0
+                };
+                (from, target)
+            })
+        })
+        .collect()
+}
+
+/// `at` past the jump thunks in front of a function, as the destructor walk
+/// steps over them: the entry a direct call to `at` runs.
+pub(super) fn entry_behind(at: u64, width: u8, code: &dyn MemoryTrait) -> u64 {
+    through_thunks(at, width, code)
+}
+
+/// The instruction starts the code at `from` reaches by its own flow, in
+/// ascending order: straight on past calls (a call returns), both ways at a
+/// conditional jump, and to a direct jump's target, within
+/// [`FLOW_WINDOW`] bytes from `from`. A path ends at a `ret`, an `int3`, an
+/// indirect jump, an undecodable byte, and at another function's entry
+/// ([`Prepared::is_entry`]), reached by falling or jumping into it.
+///
+/// An instruction in the answer is one the function that runs `from` is
+/// proven to hold: what the map's nearest start below an address cannot
+/// say on its own when the map has starts alone. The answer may miss code
+/// (a jump table's targets, past [`FLOW_INSTRUCTIONS`]); what it holds was
+/// reached.
+pub(super) fn flow_from(
+    from: u64,
+    width: u8,
+    code: &dyn MemoryTrait,
+    prepared: &Prepared,
+) -> Vec<u64> {
+    let bytes = read_up_to(code, from, FLOW_WINDOW as usize);
+    let end = from.saturating_add(bytes.len() as u64);
+    let mut seen = vec![false; bytes.len()];
+    let mut out = Vec::new();
+    let mut work = vec![from];
+    let mut left = FLOW_INSTRUCTIONS;
+    'paths: while let Some(mut at) = work.pop() {
+        loop {
+            if at < from || at >= end {
+                continue 'paths;
+            }
+            let offset = (at - from) as usize;
+            if seen[offset] || (at != from && prepared.is_entry(at)) {
+                continue 'paths;
+            }
+            if left == 0 {
+                break 'paths;
+            }
+            left -= 1;
+            let mut decoder =
+                Decoder::with_ip(bitness(width), &bytes[offset..], at, DecoderOptions::NONE);
+            let insn = decoder.decode();
+            if insn.is_invalid() {
+                continue 'paths;
+            }
+            seen[offset] = true;
+            out.push(at);
+            let next = insn.next_ip();
+            match insn.flow_control() {
+                FlowControl::Next
+                | FlowControl::Call
+                | FlowControl::IndirectCall
+                | FlowControl::XbeginXabortXend => at = next,
+                FlowControl::ConditionalBranch => {
+                    // Every conditional branch is near; a target the
+                    // decoder does not give reads as 0, outside the window.
+                    work.push(insn.near_branch_target());
+                    at = next;
+                }
+                FlowControl::UnconditionalBranch if insn.is_jmp_short_or_near() => {
+                    at = insn.near_branch_target();
+                }
+                _ => continue 'paths,
+            }
         }
-        let mut decoder = Decoder::with_ip(bitness(width), &bytes, from, DecoderOptions::NONE);
-        let insn = decoder.decode();
-        !insn.is_invalid()
-            && insn.len() == len
-            && matches!(
-                insn.flow_control(),
-                FlowControl::Call | FlowControl::IndirectCall
-            )
-    })
+    }
+    out.sort_unstable();
+    out
 }
 
 /// Up to `len` bytes from `address`, a page at a time, stopping at the
@@ -310,7 +459,8 @@ fn sections(base: u64, size: u64, code: &dyn MemoryTrait) -> Vec<ImageSpan> {
     };
     let rows = read_up_to(code, table, nsections as usize * 40);
     let mut out = Vec::new();
-    for row in rows.chunks_exact(40) {
+    let (rows, _) = rows.as_chunks::<40>();
+    for row in rows {
         let virtual_size = u64::from(u32::from_le_bytes([row[8], row[9], row[10], row[11]]));
         let virtual_addr = u64::from(u32::from_le_bytes([row[12], row[13], row[14], row[15]]));
         let chars = u32::from_le_bytes([row[36], row[37], row[38], row[39]]);
@@ -345,11 +495,10 @@ fn find_stores(
     let heads32 = by_width.get(&4);
     let mut stores = Vec::new();
     let mut push = |at: u64, index: usize| {
-        let function = prepared.function_of(at);
         stores.push(VptrStore {
             at,
             head: prepared.heads[index].head,
-            destructor: function.is_some_and(|f| prepared.is_destructor(f)),
+            destructor: false,
         });
     };
     for span in prepared.spans.iter().filter(|s| s.executable) {
@@ -409,6 +558,16 @@ fn find_stores(
     }
     stores.sort_by_key(|s| (s.at, s.head));
     stores.dedup_by_key(|s| (s.at, s.head));
+    let width_of: BTreeMap<u64, u8> = prepared.heads.iter().map(|h| (h.head, h.width)).collect();
+    let mut flows = BTreeMap::new();
+    let mut stride = checkpoint.stride(256);
+    for store in &mut stores {
+        if stride.tick() {
+            return Err(Cancelled);
+        }
+        let width = width_of.get(&store.head).copied().unwrap_or(8);
+        store.destructor = prepared.store_in_destructor(store.at, width, code, &mut flows);
+    }
     Ok(stores)
 }
 
@@ -524,6 +683,33 @@ mod tests {
         assert!(follows_call(TEXT + 13, 8, &memory));
         assert!(!follows_call(TEXT + 14, 8, &memory));
         assert!(!follows_call(TEXT + 3, 8, &memory));
+    }
+
+    /// Flow goes both ways at a conditional jump, past a call, to a jump's
+    /// target, and stops at `ret`, at code nothing reaches, and at another
+    /// function's entry.
+    #[test]
+    fn flow_follows_the_function_and_stops_at_its_ends() {
+        let b = [
+            0x74, 0x03, // +0 je +5
+            0x90, // +2 nop
+            0xc3, // +3 ret
+            0xcc, // +4 int3: not reached
+            0xe8, 0, 0, 0, 0, // +5 call +0xa
+            0xeb, 0x04, // +0xa jmp +0x10
+            0x90, 0x90, 0x90, 0x90, // +0xc not reached
+            0x90, // +0x10
+            0x90, // +0x11: another function's entry
+            0xc3,
+        ];
+        let memory = text(&b);
+        let prepared = Prepared {
+            functions: vec![FunctionSpan::new(TEXT + 0x11, None)],
+            ..Prepared::default()
+        };
+        let flow = flow_from(TEXT, 8, &memory, &prepared);
+        let offsets: Vec<u64> = flow.iter().map(|a| a - TEXT).collect();
+        assert_eq!(offsets, vec![0, 2, 3, 5, 0xa, 0x10]);
     }
 
     #[test]

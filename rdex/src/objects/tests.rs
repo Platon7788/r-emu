@@ -470,3 +470,191 @@ fn ranges_and_stacks_at_the_top_of_the_address_space_do_not_overflow() {
     );
     assert_eq!(census.status, "ok");
 }
+
+/// An x86-shaped map (starts alone) that missed the constructor's start:
+/// the nearest start below the constructor's return address is a
+/// destructor that ends with `ret` before the constructor begins.
+struct MissedStart {
+    vt: u64,
+    /// The constructor's return address (after its call to the parked
+    /// function).
+    ctor_ret: u64,
+    /// The return address in the caller, after `call ctor`.
+    caller_ret: u64,
+    prepared: Prepared,
+    code: OwnedMemory,
+}
+
+fn missed_start() -> MissedStart {
+    let vt = 0x10_0000u64;
+    let text = 0x20_0000u64;
+    let dtor = text;
+    let ctor = text + 0x10;
+    let caller = text + 0x40;
+    let parked = text + 0x80;
+    let mut b = vec![0xccu8; 0x100];
+    let rel = |from_end: u64, to: u64| (to.wrapping_sub(from_end) as u32).to_le_bytes();
+    // dtor: mov dword [ecx], vt; ret
+    b[0..2].copy_from_slice(&[0xc7, 0x01]);
+    b[2..6].copy_from_slice(&(vt as u32).to_le_bytes());
+    b[6] = 0xc3;
+    // ctor: mov dword [ecx], vt; call parked; ret
+    let o = (ctor - text) as usize;
+    b[o..o + 2].copy_from_slice(&[0xc7, 0x01]);
+    b[o + 2..o + 6].copy_from_slice(&(vt as u32).to_le_bytes());
+    b[o + 6] = 0xe8;
+    b[o + 7..o + 11].copy_from_slice(&rel(ctor + 11, parked));
+    b[o + 11] = 0xc3;
+    // caller: call ctor; ret
+    let o = (caller - text) as usize;
+    b[o] = 0xe8;
+    b[o + 1..o + 5].copy_from_slice(&rel(caller + 5, ctor));
+    b[o + 5] = 0xc3;
+    b[(parked - text) as usize] = 0xc3;
+    let code = code_at(text, &b);
+    let prepared = Prepared {
+        heads: vec![VftableHead::primary(vt, 4)],
+        stores: vec![
+            VptrStore {
+                at: dtor,
+                head: vt,
+                destructor: true,
+            },
+            VptrStore {
+                at: ctor,
+                head: vt,
+                destructor: false,
+            },
+        ],
+        spans: vec![ImageSpan {
+            start: text,
+            end: text + 0x100,
+            executable: true,
+            writable: false,
+        }],
+        // The constructor's start is not in the map.
+        functions: vec![
+            FunctionSpan::new(dtor, None),
+            FunctionSpan::new(caller, None),
+            FunctionSpan::new(parked, None),
+        ],
+        destructors: vec![dtor],
+    };
+    MissedStart {
+        vt,
+        ctor_ret: ctor + 11,
+        caller_ret: caller + 5,
+        prepared,
+        code,
+    }
+}
+
+fn stack32(words: &[u64]) -> Vec<u8> {
+    words
+        .iter()
+        .flat_map(|&w| (w as u32).to_le_bytes())
+        .collect()
+}
+
+/// The nearest start below a return address is not its function when the
+/// map holds starts alone: the destructor before the constructor does not
+/// reach the constructor's call. The caller's `call ctor` names the
+/// constructor, whose flow does, and the object is under construction.
+#[test]
+fn a_start_alone_map_does_not_put_a_constructor_in_the_destructor_before_it() {
+    let m = missed_start();
+    let a = 0x40_0000u64;
+    let oa = object(m.vt);
+    let s = 0x30_0000u64;
+    let bytes = stack32(&[m.ctor_ret, a, m.caller_ret]);
+    let regions = [(a, oa.as_slice()), (s, bytes.as_slice())];
+    let walked = heaps(vec![block(a, 0x20, BlockState::Busy)]);
+    let threads = [ThreadRoots::new(1, 4, (s, s + 0xc)).with_context(s, vec![])];
+    assert_eq!(
+        m.prepared.function_of(m.ctor_ret),
+        Some(0x20_0000),
+        "the nearest start is the destructor"
+    );
+    let census = run(&regions, &walked, &m.prepared, &threads, &m.code);
+    assert_eq!(state_at(&census, a), Some("in_construction"));
+}
+
+/// With nothing on the stack naming the constructor, the return address is
+/// in a function that stores the vptr and cannot be named: unknown, never
+/// the destructor the nearest start would say.
+#[test]
+fn an_unnamed_function_that_stores_the_vptr_leaves_the_lifecycle_unknown() {
+    let m = missed_start();
+    let a = 0x40_0000u64;
+    let oa = object(m.vt);
+    let s = 0x30_0000u64;
+    let bytes = stack32(&[m.ctor_ret, a]);
+    let regions = [(a, oa.as_slice()), (s, bytes.as_slice())];
+    let walked = heaps(vec![block(a, 0x20, BlockState::Busy)]);
+    let threads = [ThreadRoots::new(1, 4, (s, s + 8)).with_context(s, vec![])];
+    let census = run(&regions, &walked, &m.prepared, &threads, &m.code);
+    let o = census.objects.iter().find(|o| o.start == a).unwrap();
+    assert_eq!(o.state, "live");
+    assert!(o.proofs.contains(&"object.lifecycle.unknown"), "{o:?}");
+}
+
+/// An object in the deciding function's own frame was built there in
+/// place: that function does not judge it. One past the next return
+/// address above is in an outer frame, and is judged.
+#[test]
+fn a_function_does_not_judge_an_object_in_its_own_frame() {
+    let l = lifecycle();
+    let s = 0x30_0000u64;
+    // [s] ctor return; [s+8] the object (vptr, tail); [s+0x18] a pointer
+    // to it.
+    let own = stack(&[l.ctor_ret, l.vt, 1, s + 8]);
+    let regions = [(s, own.as_slice())];
+    let threads = [ThreadRoots::new(1, 8, (s, s + 0x20)).with_context(s, vec![])];
+    let census = run(&regions, &heaps(vec![]), &l.prepared, &threads, &l.code);
+    let o = census.objects.iter().find(|o| o.start == s + 8).unwrap();
+    assert_eq!((o.state, o.location), ("live", "stack"), "{o:?}");
+    assert!(
+        !o.proofs.iter().any(|p| p.starts_with("object.lifecycle")),
+        "{o:?}"
+    );
+    // [s] ctor return; [s+8] another return address: the frame boundary;
+    // [s+0x10] the object, in the outer frame.
+    let outer = stack(&[l.ctor_ret, l.dtor_ret, l.vt, 1, s + 0x10]);
+    let regions = [(s, outer.as_slice())];
+    let threads = [ThreadRoots::new(1, 8, (s, s + 0x28)).with_context(s, vec![])];
+    let census = run(&regions, &heaps(vec![]), &l.prepared, &threads, &l.code);
+    assert_eq!(state_at(&census, s + 0x10), Some("in_construction"));
+}
+
+/// A module whose scanned sections the memory does not hold is named; one
+/// whose sections all read is not.
+#[test]
+fn a_scanned_section_the_memory_lacks_is_named() {
+    let base = 0x50_0000u64;
+    let mut headers = vec![0u8; 0x1000];
+    headers[0] = b'M';
+    headers[1] = b'Z';
+    headers[0x3c] = 0x40;
+    headers[0x40..0x44].copy_from_slice(b"PE\0\0");
+    headers[0x46] = 2;
+    headers[0x54] = 0xe0;
+    let table = 0x40 + 0x18 + 0xe0;
+    let rows: [(&[u8], u32, u32); 2] = [(b".rdata", 0x1000, 0x1000), (b".data", 0x2000, 0x2000)];
+    for (i, (name, rva, size)) in rows.into_iter().enumerate() {
+        let row = table + i * 40;
+        headers[row..row + name.len()].copy_from_slice(name);
+        headers[row + 8..row + 12].copy_from_slice(&size.to_le_bytes());
+        headers[row + 12..row + 16].copy_from_slice(&rva.to_le_bytes());
+    }
+    let scanned = vec![".rdata".to_string(), ".data".to_string()];
+    let mut memory = OwnedMemory::new();
+    memory.map(base, 0x2000, Permission::ALL).unwrap();
+    memory.write(base, &headers).unwrap();
+    memory.map(base + 0x3000, 0x1000, Permission::ALL).unwrap();
+    assert_eq!(
+        super::dump::unread_scanned(&memory, base, &scanned),
+        vec!["`.data` (0x1000 of 0x2000 bytes)".to_string()]
+    );
+    memory.map(base + 0x2000, 0x1000, Permission::ALL).unwrap();
+    assert!(super::dump::unread_scanned(&memory, base, &scanned).is_empty());
+}

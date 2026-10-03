@@ -28,6 +28,22 @@
 //! innermost such frame decides. A return address is a code word the
 //! instruction before which is a call.
 //!
+//! The function a return address is in is named by the map's measured
+//! extent when it has one (x64 `.pdata`). A map of starts alone (x86) is
+//! not believed by its nearest start: a start discovery missed would put
+//! the return address, and every vptr store after it, into the function
+//! before. There the function is the nearest entry (a map start, a
+//! destructor, or the target of a direct call before another return
+//! address on the stack) whose own flow reaches the call, and its stores
+//! are those its flow reaches. A return address no entry reaches, whose
+//! call a store of the object's vptr does reach by flow, is in a function
+//! that stores the vptr and cannot be named: `object.lifecycle.unknown`.
+//!
+//! A function does not judge an object in its own frame: when the object
+//! lies above the deciding return address's slot and below the next
+//! return address above it, the function built the object in place, and
+//! the object stays `live`.
+//!
 //! [`census_of_dump`] is the door for a dump; [`census`] is the same rule
 //! over inputs a caller gathered.
 
@@ -36,7 +52,9 @@ mod prepare;
 #[cfg(test)]
 mod tests;
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::Rc;
 
 use remu64::memory::MemoryTrait;
 
@@ -469,6 +487,8 @@ pub(crate) fn census_under(
         stacks: &stacks,
         stored_by: &stored_by,
         code: input.code,
+        flows: RefCell::default(),
+        targets: RefCell::default(),
     };
 
     let mut objects = Vec::new();
@@ -639,12 +659,37 @@ enum Judged {
     Destruction,
 }
 
+/// What one return address says about an object.
+enum Frame {
+    /// Its function stores none of the object's vptrs, or it is not a
+    /// return address: the walk goes on outward.
+    Passes,
+    /// Its function stores one of them: a destructor (`true`) or not.
+    Decides(bool),
+    /// A store of one of them reaches its call by flow, but no entry the
+    /// census knows does: it is in a function that stores the vptr, and
+    /// which function that is cannot be said.
+    Unidentified,
+}
+
+/// The most entries tried for one return address, nearest first.
+const MAX_ENTRY_TRIES: usize = 32;
+
+/// One [`prepare::flow_from`] answer, shared by every frame that asks.
+type Flow = Rc<[u64]>;
+
 struct Lifecycle<'a> {
     prepared: &'a Prepared,
     stacks: &'a [StackWords],
-    /// Function start → the heads it stores.
+    /// Function start → the heads it stores, for the functions whose
+    /// extent the map measured.
     stored_by: &'a HashMap<u64, BTreeSet<u64>>,
     code: &'a dyn MemoryTrait,
+    /// [`prepare::flow_from`] by `(from, width)`, each decoded once.
+    flows: RefCell<HashMap<(u64, u8), Flow>>,
+    /// Per stack (by index): the entries its return addresses' direct calls
+    /// name, ascending.
+    targets: RefCell<HashMap<usize, Rc<[u64]>>>,
 }
 
 impl Lifecycle<'_> {
@@ -654,28 +699,63 @@ impl Lifecycle<'_> {
         let mut held: BTreeSet<u64> = d.vptr_at.iter().copied().collect();
         held.insert(d.start);
         let heads: BTreeSet<u64> = d.head_vas.iter().copied().collect();
+        // The sections that hold a store of one of the object's vptrs: a
+        // return address anywhere else passes without a decode.
+        let store_spans: Vec<(u64, u64)> =
+            self.prepared
+                .spans
+                .iter()
+                .filter(|span| span.executable)
+                .filter(|span| {
+                    self.prepared.stores.iter().any(|st| {
+                        heads.contains(&st.head) && span.start <= st.at && st.at < span.end
+                    })
+                })
+                .map(|span| (span.start, span.end))
+                .collect();
+        if store_spans.is_empty() {
+            return Judged::None;
+        }
         let mut roles = BTreeSet::new();
         let mut unknown = false;
-        for s in self.stacks.iter().filter(|s| s.width == d.width) {
+        for (index, s) in self.stacks.iter().enumerate() {
+            if s.width != d.width {
+                continue;
+            }
             let holds = s.registers.iter().any(|r| held.contains(r))
                 || s.words.iter().any(|(_, v)| held.contains(v));
             if !holds {
                 continue;
             }
-            let innermost = s.words.iter().find_map(|&(_, v)| {
-                let f = self.prepared.function_of(v)?;
-                let stores = self.stored_by.get(&f)?;
-                if stores.is_disjoint(&heads) || !prepare::follows_call(v, d.width, self.code) {
-                    return None;
+            let mut innermost = None;
+            for &(slot, v) in &s.words {
+                if !store_spans.iter().any(|&(a, b)| a <= v && v < b) {
+                    continue;
                 }
-                Some(self.prepared.is_destructor(f))
-            });
-            match innermost {
-                Some(_) if !s.bounded => unknown = true,
-                Some(destructor) => {
+                match self.frame(v, d.width, &heads, index) {
+                    Frame::Passes => {}
+                    frame => {
+                        innermost = Some((slot, frame));
+                        break;
+                    }
+                }
+            }
+            let Some((slot, frame)) = innermost else {
+                continue;
+            };
+            if s.bounded && self.owns_frame(s, slot, d.start) {
+                // The object lives in the deciding function's own frame:
+                // that function built it in place, and does not say whether
+                // it is under construction.
+                continue;
+            }
+            match frame {
+                _ if !s.bounded => unknown = true,
+                Frame::Decides(destructor) => {
                     roles.insert(destructor);
                 }
-                None => {}
+                Frame::Unidentified => unknown = true,
+                Frame::Passes => {}
             }
         }
         match (roles.len(), unknown) {
@@ -684,6 +764,145 @@ impl Lifecycle<'_> {
             (1, false) => Judged::Construction,
             _ => Judged::Unknown,
         }
+    }
+
+    /// What the return address `v` on stack `index` says about an object
+    /// whose vptrs are `heads`.
+    fn frame(&self, v: u64, width: u8, heads: &BTreeSet<u64>, index: usize) -> Frame {
+        let sites: Vec<u64> = prepare::call_sites(v, width, self.code)
+            .into_iter()
+            .map(|(site, _)| site)
+            .collect();
+        if sites.is_empty() {
+            return Frame::Passes;
+        }
+        // A measured extent (x64 `.pdata`) names the function.
+        if self.prepared.span_of(v).is_some_and(|f| f.end.is_some()) {
+            return match self.prepared.function_of(v) {
+                Some(f)
+                    if self
+                        .stored_by
+                        .get(&f)
+                        .is_some_and(|stores| !stores.is_disjoint(heads)) =>
+                {
+                    Frame::Decides(self.prepared.is_destructor(f))
+                }
+                _ => Frame::Passes,
+            };
+        }
+        // Otherwise a function is the entry whose own flow reaches the call.
+        if let Some(entry) = self.identify(v, width, &sites, index) {
+            let flow = self.flow(entry, width);
+            let stores = self
+                .prepared
+                .stores
+                .iter()
+                .any(|st| heads.contains(&st.head) && flow.binary_search(&st.at).is_ok());
+            return if stores {
+                Frame::Decides(self.prepared.is_destructor(entry))
+            } else {
+                Frame::Passes
+            };
+        }
+        let (Some(&low), Some(&high)) = (sites.iter().min(), sites.iter().max()) else {
+            return Frame::Passes;
+        };
+        let low = low.saturating_sub(prepare::FLOW_WINDOW);
+        let stores = &self.prepared.stores;
+        let first = stores.partition_point(|st| st.at < low);
+        for st in stores[first..].iter().take_while(|st| st.at <= high) {
+            if heads.contains(&st.head) {
+                let flow = self.flow(st.at, width);
+                if sites.iter().any(|site| flow.binary_search(site).is_ok()) {
+                    return Frame::Unidentified;
+                }
+            }
+        }
+        Frame::Passes
+    }
+
+    /// The nearest entry at or below `v` whose own flow reaches one of
+    /// `sites`, among the map's entries, the destructors and the targets of
+    /// the direct calls this stack's return addresses follow.
+    fn identify(&self, v: u64, width: u8, sites: &[u64], index: usize) -> Option<u64> {
+        let span = self.prepared.code_span(v)?;
+        let low = v.saturating_sub(prepare::FLOW_WINDOW).max(span.start);
+        let in_reach = |a: u64| low <= a && a <= v;
+        let functions = &self.prepared.functions;
+        let first = functions.partition_point(|f| f.start < low);
+        let mut candidates: Vec<u64> = functions[first..]
+            .iter()
+            .take_while(|f| f.start <= v)
+            .filter(|f| f.owner == f.start)
+            .map(|f| f.start)
+            .collect();
+        candidates.extend(
+            self.prepared
+                .destructors
+                .iter()
+                .copied()
+                .filter(|&a| in_reach(a)),
+        );
+        candidates.extend(self.targets(index).iter().copied().filter(|&a| in_reach(a)));
+        candidates.sort_unstable_by(|a, b| b.cmp(a));
+        candidates.dedup();
+        candidates.into_iter().take(MAX_ENTRY_TRIES).find(|&entry| {
+            let flow = self.flow(entry, width);
+            sites.iter().any(|site| flow.binary_search(site).is_ok())
+        })
+    }
+
+    fn flow(&self, from: u64, width: u8) -> Rc<[u64]> {
+        if let Some(flow) = self.flows.borrow().get(&(from, width)) {
+            return Rc::clone(flow);
+        }
+        let flow: Rc<[u64]> = prepare::flow_from(from, width, self.code, self.prepared).into();
+        self.flows
+            .borrow_mut()
+            .insert((from, width), Rc::clone(&flow));
+        flow
+    }
+
+    /// The entries the direct calls before stack `index`'s return addresses
+    /// name, and the entries behind their thunks.
+    fn targets(&self, index: usize) -> Rc<[u64]> {
+        if let Some(targets) = self.targets.borrow().get(&index) {
+            return Rc::clone(targets);
+        }
+        let s = &self.stacks[index];
+        let mut out = Vec::new();
+        for &(_, v) in &s.words {
+            if self.prepared.code_span(v).is_none() {
+                continue;
+            }
+            for (_, target) in prepare::call_sites(v, s.width, self.code) {
+                if target != 0 {
+                    out.push(target);
+                    out.push(prepare::entry_behind(target, s.width, self.code));
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        let targets: Rc<[u64]> = out.into();
+        self.targets.borrow_mut().insert(index, Rc::clone(&targets));
+        targets
+    }
+
+    /// Whether `start` lies in the frame the return address at `slot`
+    /// belongs to: above the slot, and below the next return address above
+    /// it (or the stack's base).
+    fn owns_frame(&self, s: &StackWords, slot: u64, start: u64) -> bool {
+        if !(slot < start && start < s.range.1) {
+            return false;
+        }
+        let first = s.words.partition_point(|&(at, _)| at <= slot);
+        !s.words[first..]
+            .iter()
+            .take_while(|&&(at, _)| at < start)
+            .any(|&(_, v)| {
+                self.prepared.code_span(v).is_some() && prepare::follows_call(v, s.width, self.code)
+            })
     }
 }
 
@@ -808,19 +1027,16 @@ fn locate(
     prepared: &Prepared,
     stacks: &[StackWords],
 ) -> Option<(Place, Option<u64>, bool)> {
-    match heaps.place_at(start) {
-        HeapPlace::Block(_, block) => {
-            return match block.state {
-                BlockState::Free => Some((Place::Free, block.user_address, false)),
-                BlockState::Busy => Some((
-                    Place::Busy,
-                    block.user_address.or(Some(block.address)),
-                    false,
-                )),
-                BlockState::Internal(_) => Some((Place::None, None, false)),
-            };
-        }
-        _ => {}
+    if let HeapPlace::Block(_, block) = heaps.place_at(start) {
+        return match block.state {
+            BlockState::Free => Some((Place::Free, block.user_address, false)),
+            BlockState::Busy => Some((
+                Place::Busy,
+                block.user_address.or(Some(block.address)),
+                false,
+            )),
+            BlockState::Internal(_) => Some((Place::None, None, false)),
+        };
     }
     let on = stacks
         .iter()
