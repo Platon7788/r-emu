@@ -167,6 +167,19 @@
 //! | `PE0178` | `teb-no-such-world` | Refused | [`TebRefusal::NoSuchWorld`](crate::teb_worlds::TebRefusal) — the dump's TEBs show the process has no world of that width (task PEB-TEB64 fix round 1) |
 //! | `PE0179` | `teb-listed-widths-disagree` | Refused | [`TebRefusal::ListedWidthsDisagree`](crate::teb_worlds::TebRefusal) — the thread list holds proven TEBs of both widths, so an uncaptured one's width is not decided (task PEB-TEB64 fix round 1) |
 //! | `PE0180` | `teb-unverified` | Note | a TEB used at [`TebProof::Unverified`](crate::teb_worlds::TebProof) — the thread list's address taken by the standard writers' convention because no listed TEB of any thread is captured — recorded at every use ([`ProvenTeb::unverified_note`](crate::teb_worlds::ProvenTeb::unverified_note)) (task PEB-TEB64 fix round 1) |
+//! | `PE0200` | `context-recorded-unreadable` | Refused | [`Wow64ContextRefusal::RecordedUnreadable`](crate::wow64_context::Wow64ContextRefusal) — the dump's own record of a thread's context at the presented width could not be read (task WOW64-CTX) |
+//! | `PE0201` | `context-no-such-thread` | Refused | [`Wow64ContextRefusal::NoSuchThread`](crate::wow64_context::Wow64ContextRefusal) — the thread list has no thread of that id (task WOW64-CTX) |
+//! | `PE0202` | `context-unsupported-architecture` | Refused | [`Wow64ContextRefusal::UnsupportedArchitecture`](crate::wow64_context::Wow64ContextRefusal) — an ARM64 dump has no x86 register file (task WOW64-CTX) |
+//! | `PE0203` | `context-not-recorded` | Refused | [`Wow64ContextRefusal::NotRecorded`](crate::wow64_context::Wow64ContextRefusal) — the dump presents the 32-bit world and the 64-bit context was asked for: no writer of that width records one (task WOW64-CTX) |
+//! | `PE0204` | `context-teb64-not-proven` | Refused | [`Wow64ContextRefusal::Teb64NotProven`](crate::wow64_context::Wow64ContextRefusal) — the thread's TEB64 is not proven by its self-pointer, so its WOW64 CPU area slot is not read (task WOW64-CTX) |
+//! | `PE0205` | `context-not-shown-wow64` | Refused | [`Wow64ContextRefusal::NotShownWow64`](crate::wow64_context::Wow64ContextRefusal) — the thread's TEB32 sibling is not proven, so `TlsSlots[1]` is not shown to name a CPU area (task WOW64-CTX) |
+//! | `PE0206` | `context-unknown-code-segment` | Refused | [`Wow64ContextRefusal::UnknownCodeSegment`](crate::wow64_context::Wow64ContextRefusal) — the recorded 64-bit context's CS is neither `0x33` (state in the CPU area) nor `0x23` (the frame is the 32-bit state) (task WOW64-CTX) |
+//! | `PE0207` | `context-cpu-slot-not-captured` | Refused | [`Wow64ContextRefusal::SlotNotCaptured`](crate::wow64_context::Wow64ContextRefusal) — the TEB64's `TlsSlots[1]` (`WOW64_TLS_CPURESERVED`) is not in the dump (task WOW64-CTX) |
+//! | `PE0208` | `context-cpu-slot-zero` | Refused | [`Wow64ContextRefusal::SlotZero`](crate::wow64_context::Wow64ContextRefusal) — the TEB64's `TlsSlots[1]` is zero: no CPU area (task WOW64-CTX) |
+//! | `PE0209` | `context-cpu-area-not-captured` | Refused | [`Wow64ContextRefusal::AreaNotCaptured`](crate::wow64_context::Wow64ContextRefusal) — some byte of the CPU area's header or x86 `CONTEXT` is not in the dump (task WOW64-CTX) |
+//! | `PE0210` | `context-cpu-area-not-i386` | Refused | [`Wow64ContextRefusal::AreaNotI386`](crate::wow64_context::Wow64ContextRefusal) — the CPU area's `Machine` is not `IMAGE_FILE_MACHINE_I386` (task WOW64-CTX) |
+//! | `PE0211` | `context-cpu-area-flags-unknown` | Refused | [`Wow64ContextRefusal::AreaFlagsUnknown`](crate::wow64_context::Wow64ContextRefusal) — the CPU area's `Flags` carry a bit outside the measured `0x3` (task WOW64-CTX) |
+//! | `PE0212` | `context-cpu-area-context-incomplete` | Refused | [`Wow64ContextRefusal::AreaContextFlagsIncomplete`](crate::wow64_context::Wow64ContextRefusal) — the CPU area's context lacks one of `CONTEXT_i386`, `CONTROL`, `INTEGER`, `EXTENDED_REGISTERS` (task WOW64-CTX) |
 //!
 //! The table is in code order and the registry is asserted to be in the
 //! same order, so each task's range is appended rather than interleaved:
@@ -845,6 +858,35 @@ pub const TEB_LISTED_WIDTHS_DISAGREE: &str = "PE0179";
 /// `PE0180`. A note, not a refusal: a TEB used at its lowest tier.
 pub const TEB_UNVERIFIED: &str = "PE0180";
 
+// Task WOW64-CTX: the refusals of a thread's context of a width, one code
+// per `wow64_context::Wow64ContextRefusal` variant, in the block from PE0200.
+/// `PE0200`.
+pub const CONTEXT_RECORDED_UNREADABLE: &str = "PE0200";
+/// `PE0201`.
+pub const CONTEXT_NO_SUCH_THREAD: &str = "PE0201";
+/// `PE0202`.
+pub const CONTEXT_UNSUPPORTED_ARCHITECTURE: &str = "PE0202";
+/// `PE0203`.
+pub const CONTEXT_NOT_RECORDED: &str = "PE0203";
+/// `PE0204`.
+pub const CONTEXT_TEB64_NOT_PROVEN: &str = "PE0204";
+/// `PE0205`.
+pub const CONTEXT_NOT_SHOWN_WOW64: &str = "PE0205";
+/// `PE0206`.
+pub const CONTEXT_UNKNOWN_CODE_SEGMENT: &str = "PE0206";
+/// `PE0207`.
+pub const CONTEXT_CPU_SLOT_NOT_CAPTURED: &str = "PE0207";
+/// `PE0208`.
+pub const CONTEXT_CPU_SLOT_ZERO: &str = "PE0208";
+/// `PE0209`.
+pub const CONTEXT_CPU_AREA_NOT_CAPTURED: &str = "PE0209";
+/// `PE0210`.
+pub const CONTEXT_CPU_AREA_NOT_I386: &str = "PE0210";
+/// `PE0211`.
+pub const CONTEXT_CPU_AREA_FLAGS_UNKNOWN: &str = "PE0211";
+/// `PE0212`.
+pub const CONTEXT_CPU_AREA_CONTEXT_INCOMPLETE: &str = "PE0212";
+
 /// The `PE0xxx` table, in code order — the module doc's table as data, so a
 /// test can hold the two to each other and a consumer can list what a code
 /// means. `PE1xxx` is [`LoadNote::CODES`]; `PE2xxx` is reserved.
@@ -1511,6 +1553,71 @@ pub const REGISTRY: &[CodeEntry] = &[
         name: "teb-unverified",
         severities: &[Severity::Note],
     },
+    CodeEntry {
+        code: CONTEXT_RECORDED_UNREADABLE,
+        name: "context-recorded-unreadable",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: CONTEXT_NO_SUCH_THREAD,
+        name: "context-no-such-thread",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: CONTEXT_UNSUPPORTED_ARCHITECTURE,
+        name: "context-unsupported-architecture",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: CONTEXT_NOT_RECORDED,
+        name: "context-not-recorded",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: CONTEXT_TEB64_NOT_PROVEN,
+        name: "context-teb64-not-proven",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: CONTEXT_NOT_SHOWN_WOW64,
+        name: "context-not-shown-wow64",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: CONTEXT_UNKNOWN_CODE_SEGMENT,
+        name: "context-unknown-code-segment",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: CONTEXT_CPU_SLOT_NOT_CAPTURED,
+        name: "context-cpu-slot-not-captured",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: CONTEXT_CPU_SLOT_ZERO,
+        name: "context-cpu-slot-zero",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: CONTEXT_CPU_AREA_NOT_CAPTURED,
+        name: "context-cpu-area-not-captured",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: CONTEXT_CPU_AREA_NOT_I386,
+        name: "context-cpu-area-not-i386",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: CONTEXT_CPU_AREA_FLAGS_UNKNOWN,
+        name: "context-cpu-area-flags-unknown",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: CONTEXT_CPU_AREA_CONTEXT_INCOMPLETE,
+        name: "context-cpu-area-context-incomplete",
+        severities: &[Severity::Refused],
+    },
 ];
 
 /// The first code of the range reserved for wave 6 task 10.
@@ -1606,6 +1713,13 @@ mod tests {
             known_code("PE0181"),
             None,
             "PEB-TEB64 issued PE0170..PE0180 (PE0180 in its fix round 1), nothing past it"
+        );
+        assert_eq!(known_code("PE0200"), Some("PE0200"));
+        assert_eq!(known_code("PE0212"), Some("PE0212"));
+        assert_eq!(
+            known_code("PE0213"),
+            None,
+            "WOW64-CTX issued PE0200..PE0212, nothing past it"
         );
         assert_eq!(known_code("PE2001"), None, "reserved, not yet issued");
     }

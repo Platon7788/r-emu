@@ -71,6 +71,7 @@ pub mod unwind;
 pub mod vm_context;
 pub mod win32_call;
 pub mod winapi;
+pub mod wow64_context;
 pub mod zero_fill;
 // Wave 6 task 4: provenance and identity (kept together, after the
 // alphabetical list, so the hunk is one).

@@ -259,48 +259,68 @@ impl ThreadContext {
                     teb,
                 })
             }
-            MinidumpRawContext::X86(raw) => {
-                let mut gpr = [0u64; 16];
+            MinidumpRawContext::X86(raw) => Ok(ThreadContext::from_x86_registers(
+                thread_id,
+                teb,
+                raw.eip,
                 // Encoding order, which is *not* the order `CONTEXT_X86`
                 // stores them in: the structure runs EDI, ESI, EBX, EDX, ECX,
                 // EAX. Going through the same table the writer uses is what
                 // keeps the reader and the writer from drifting apart — see
                 // [`GPR_ENCODING_ORDER`].
-                for (slot, value) in gpr.iter_mut().zip([
+                [
                     raw.eax, raw.ecx, raw.edx, raw.ebx, raw.esp, raw.ebp, raw.esi, raw.edi,
-                ]) {
-                    *slot = u64::from(value);
-                }
-
-                // `extended_registers`, **not** `float_save`. See the module
-                // docs: `float_save` here is a `FLOATING_SAVE_AREA` — x87 only
-                // — and reading XMM out of it produces the FPU control word.
-                let (xmm, mxcsr) = read_fxsave(&raw.extended_registers, X86_REGISTERS);
-
-                Ok(ThreadContext {
-                    thread_id,
-                    architecture: ProcessArchitecture::X86,
-                    rip: u64::from(raw.eip),
-                    gpr,
-                    rflags: u64::from(raw.eflags),
-                    xmm,
-                    // There is no second copy to fall back on: `CONTEXT_X86`
-                    // has no `mx_csr` field of its own. A writer that left
-                    // `extended_registers` blank leaves a zero here, which is
-                    // a legal MXCSR encoding (every exception unmasked) and so
-                    // cannot be told apart from a real one — recorded rather
-                    // than papered over with the architectural reset value,
-                    // which would be an invented number wearing the
-                    // authority of a measured one.
-                    mxcsr,
-                    teb,
-                })
-            }
+                ],
+                raw.eflags,
+                &raw.extended_registers,
+            )),
             other => bail!(
                 "minidump thread {thread_id} has a {} CPU context; rdex emulates x86 and x86-64 \
                  only",
                 raw_context_arch_name(other)
             ),
+        }
+    }
+}
+
+impl ThreadContext {
+    /// An x86 context from the fields of a `CONTEXT_X86` (the `WOW64_CONTEXT`
+    /// a WOW64 thread's CPU area holds is the same structure): `EIP`, the
+    /// eight GPRs **in encoding order** (EAX, ECX, EDX, EBX, ESP, EBP, ESI,
+    /// EDI — [`GPR_ENCODING_ORDER`]'s first eight), `EFLAGS`, and the
+    /// 512-byte `ExtendedRegisters` FXSAVE image the XMM file and MXCSR come
+    /// out of (**not** `FloatSave`; see the module docs). The one door both
+    /// [`from_minidump_context`](Self::from_minidump_context) and
+    /// `crate::wow64_context` build a 32-bit context through.
+    pub(crate) fn from_x86_registers(
+        thread_id: u32,
+        teb: u64,
+        eip: u32,
+        gprs: [u32; X86_REGISTERS],
+        eflags: u32,
+        extended_registers: &[u8; 512],
+    ) -> Self {
+        let mut gpr = [0u64; 16];
+        for (slot, value) in gpr.iter_mut().zip(gprs) {
+            *slot = u64::from(value);
+        }
+        let (xmm, mxcsr) = read_fxsave(extended_registers, X86_REGISTERS);
+        ThreadContext {
+            thread_id,
+            architecture: ProcessArchitecture::X86,
+            rip: u64::from(eip),
+            gpr,
+            rflags: u64::from(eflags),
+            xmm,
+            // There is no second copy to fall back on: `CONTEXT_X86` has no
+            // `mx_csr` field of its own. A writer that left
+            // `extended_registers` blank leaves a zero here, which is a legal
+            // MXCSR encoding (every exception unmasked) and so cannot be told
+            // apart from a real one — recorded rather than papered over with
+            // the architectural reset value, which would be an invented
+            // number wearing the authority of a measured one.
+            mxcsr,
+            teb,
         }
     }
 }

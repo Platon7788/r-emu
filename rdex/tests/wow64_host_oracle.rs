@@ -30,6 +30,15 @@
 //! and production item **X7** asks a question that can only be answered by
 //! taking a dump: which of a WoW64 process's two views does one carry?
 //!
+//! Task **WOW64-CTX** adds the third: a 64-bit writer's dump records no
+//! 32-bit context in its thread list, and
+//! `MinidumpLoader::thread_context_of_width(tid, TebWidth::Bits32)` reads it
+//! out of the thread's WOW64 CPU area (TEB64 `TlsSlots[1]`), or, for a
+//! thread stopped while executing 32-bit code, out of the recorded 64-bit
+//! frame's low halves. Both are held to `Wow64GetThreadContext` of the same
+//! suspended thread, and a dump that captured the TEB but not the area must
+//! refuse by name.
+//!
 //! # The reference
 //!
 //! **A 32-bit process this test starts, and Windows' own dump writers.**
@@ -178,8 +187,10 @@ mod oracle {
     use minidump::Module as _;
     use rdex::minidump_loader::{MinidumpLoader, Wow64View};
     use rdex::process_trait::{ProcessArchitecture, ProcessTrait};
-    use rdex::thread_context::apply_thread_context;
+    use rdex::teb_worlds::TebWidth;
+    use rdex::thread_context::{ThreadContext, apply_thread_context};
     use rdex::winapi::TebLayout;
+    use rdex::wow64_context::{ContextSource, Wow64ContextRefusal};
     use remu64::{Engine, EngineMode, OwnedMemory, Register};
     use std::collections::HashMap;
     use std::ffi::c_void;
@@ -302,6 +313,13 @@ mod oracle {
         dump32: PathBuf,
         /// The dump written by this process's 64-bit `dbghelp`.
         dump64: PathBuf,
+        /// The same writer with `MiniDumpWithFullMemory`: the TEBs and the
+        /// WOW64 CPU area are captured (task WOW64-CTX).
+        dump64_full: PathBuf,
+        /// The same writer with `MiniDumpNormal` plus the thread's two TEBs
+        /// offered as ranges: the TEBs are captured, the CPU area is not
+        /// (task WOW64-CTX).
+        dump64_teb_only: PathBuf,
     }
 
     impl Fixture {
@@ -527,6 +545,8 @@ mod oracle {
         // the process handle is still open; the 32-bit one after it.
         let dump32 = directory.join("wow64-from32.dmp");
         let dump64 = directory.join("wow64-from64.dmp");
+        let dump64_full = directory.join("wow64-from64-full.dmp");
+        let dump64_teb_only = directory.join("wow64-from64-teb-only.dmp");
 
         let mut child = Doomed(
             Command::new(&probe)
@@ -673,6 +693,39 @@ mod oracle {
             // panic inside the fixture rather than a skip reason: nothing
             // about this host's capability is in question by this line.
             dump_fixture::write_dump_of(process, pid, &dump64, MINIDUMP_NORMAL);
+            // Task WOW64-CTX: the same suspended thread, with the CPU area
+            // captured and without it.
+            dump_fixture::write_dump_of(
+                process,
+                pid,
+                &dump64_full,
+                dump_fixture::MINIDUMP_WITH_FULL_MEMORY,
+            );
+            // The thread's two TEBs (the TEB64 the 64-bit writer lists,
+            // two pages, and the TEB32 `WOW64_TEB_DISTANCE` above it) and
+            // nothing else: the CPU area sits at the 64-bit stack's base,
+            // which a `MiniDumpNormal` stack capture (RSP up to the base)
+            // does not reach.
+            let teb64 = {
+                let dump = minidump::Minidump::read_path(&dump64)
+                    .expect("the normal 64-bit dump was just written");
+                let threads = dump
+                    .get_stream::<minidump::MinidumpThreadList>()
+                    .expect("a thread list");
+                threads
+                    .threads
+                    .iter()
+                    .find(|thread| thread.raw.thread_id == tid)
+                    .map(|thread| thread.raw.teb)
+                    .expect("the probe's thread is listed")
+            };
+            dump_fixture::write_dump_of_with_ranges(
+                process,
+                pid,
+                &dump64_teb_only,
+                MINIDUMP_NORMAL,
+                vec![(teb64, 0x3000)],
+            );
             win32::CloseHandle(process);
 
             kept
@@ -724,6 +777,8 @@ mod oracle {
             context,
             dump32,
             dump64,
+            dump64_full,
+            dump64_teb_only,
         })
     }
 
@@ -1403,6 +1458,276 @@ mod oracle {
             ProcessTrait::get_architecture(&loader),
             ProcessArchitecture::X64
         );
+    }
+
+    // =======================================================================
+    // Task WOW64-CTX: the 32-bit context out of a 64-bit writer's dump.
+    // =======================================================================
+
+    /// The eight GPRs (encoding order), EIP, ESP, EBP and EFLAGS of a
+    /// recovered context against `Wow64GetThreadContext`'s, field by field.
+    fn assert_same_32_bit_registers(recovered: &ThreadContext, kept: &Wow64Context, what: &str) {
+        assert_eq!(recovered.architecture(), ProcessArchitecture::X86, "{what}");
+        assert_eq!(
+            recovered.gprs(),
+            [
+                u64::from(kept.eax),
+                u64::from(kept.ecx),
+                u64::from(kept.edx),
+                u64::from(kept.ebx),
+                u64::from(kept.esp),
+                u64::from(kept.ebp),
+                u64::from(kept.esi),
+                u64::from(kept.edi),
+            ],
+            "{what}: the eight GPRs"
+        );
+        assert_eq!(recovered.rip, u64::from(kept.eip), "{what}: EIP");
+        assert_eq!(recovered.rsp(), u64::from(kept.esp), "{what}: ESP");
+        assert_eq!(recovered.gprs()[5], u64::from(kept.ebp), "{what}: EBP");
+        assert_eq!(recovered.rflags, u64::from(kept.eflags), "{what}: EFLAGS");
+        assert_ne!(kept.eip, 0, "{what}: the reference EIP is empty");
+        assert_ne!(kept.esp, 0, "{what}: the reference ESP is empty");
+    }
+
+    /// XMM0..7 and MXCSR of a recovered context against the reference's
+    /// `ExtendedRegisters`.
+    fn assert_same_32_bit_vector_state(recovered: &ThreadContext, kept: &Wow64Context, what: &str) {
+        let host_xmm: Vec<u128> = (0..8)
+            .map(|i| {
+                let at = XMM_OFFSET + i * 16;
+                u128::from_le_bytes(kept.extended_registers[at..at + 16].try_into().unwrap())
+            })
+            .collect();
+        let host_mxcsr = u32::from_le_bytes(
+            kept.extended_registers[MXCSR_OFFSET..MXCSR_OFFSET + 4]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(recovered.xmms(), host_xmm.as_slice(), "{what}: XMM0..7");
+        assert_eq!(recovered.mxcsr, host_mxcsr, "{what}: MXCSR");
+    }
+
+    /// **WOW64-CTX, the CPU area.** A 64-bit writer's full dump of the
+    /// suspended WOW64 thread carries no 32-bit context in its thread list;
+    /// the reader takes it out of the thread's CPU area, and it is the
+    /// register file `Wow64GetThreadContext` reported, exactly.
+    #[test]
+    fn the_32_bit_context_of_a_64_bit_writers_dump_is_the_cpu_areas_and_the_hosts() {
+        let Some(fixture) = fixture() else { return };
+        let loader = MinidumpLoader::load_native_view_of_wow64(&fixture.dump64_full)
+            .expect("the 64-bit view opens on purpose");
+        let answer = loader
+            .thread_context_of_width(fixture.tid, TebWidth::Bits32)
+            .unwrap_or_else(|refusal| panic!("the 32-bit context must be read: {refusal}"));
+        let ContextSource::CpuArea {
+            teb64, area, flags, ..
+        } = answer.source
+        else {
+            panic!(
+                "a thread parked in a wait is in 64-bit code, so the CPU area answers: {:?}",
+                answer.source
+            );
+        };
+        // `Wow64SetThreadContext` sets RESET_STATE; the measured bit 1 rides along.
+        assert_eq!(
+            flags & 1,
+            1,
+            "Wow64SetThreadContext sets WOW64_CPURESERVED_FLAG_RESET_STATE (flags {flags:#x})"
+        );
+        eprintln!("WOW64-CTX: teb64 {teb64:#x}, area {area:#x}, flags {flags:#x}");
+        assert_same_32_bit_registers(&answer.context, &fixture.context, "CPU area");
+        assert_same_32_bit_vector_state(&answer.context, &fixture.context, "CPU area");
+        assert_eq!(answer.context.thread_id, fixture.tid);
+        assert_eq!(
+            answer.context.teb, 0,
+            "the TEB is the proven door's, not this one's"
+        );
+
+        // The 32-bit writer's own record of the same thread agrees.
+        let recorded = loader32()
+            .thread_context_of_width(fixture.tid, TebWidth::Bits32)
+            .unwrap();
+        assert_eq!(recorded.source, ContextSource::Recorded);
+        assert_eq!(recorded.context, answer.context);
+
+        // The presented width is what `get_thread_context` reads, TEB aside.
+        let native = loader
+            .thread_context_of_width(fixture.tid, TebWidth::Bits64)
+            .unwrap();
+        assert_eq!(native.source, ContextSource::Recorded);
+        let mut expected = loader.get_thread_context(fixture.tid).unwrap();
+        expected.teb = 0;
+        assert_eq!(native.context, expected);
+
+        // Every other thread of the dump is answered too, none refused.
+        for tid in loader.thread_ids() {
+            if let Err(refusal) = loader.thread_context_of_width(tid, TebWidth::Bits32) {
+                panic!("thread {tid} of the full dump was refused: {refusal}");
+            }
+        }
+    }
+
+    /// **WOW64-CTX, refused by name.** A dump that captured the TEBs and not
+    /// the CPU area refuses with `PE0209`; one that captured no TEB at all
+    /// (`MiniDumpNormal`) refuses with `PE0204` rather than read the
+    /// unverified TEB's slot. The 32-bit writer's dump has no 64-bit
+    /// context to give: `PE0203`.
+    #[test]
+    fn a_dump_without_the_cpu_area_refuses_by_name() {
+        let Some(fixture) = fixture() else { return };
+        let loader = MinidumpLoader::load_native_view_of_wow64(&fixture.dump64_teb_only)
+            .expect("the 64-bit view opens on purpose");
+        let refusal = loader
+            .thread_context_of_width(fixture.tid, TebWidth::Bits32)
+            .expect_err("the CPU area is not captured");
+        assert!(
+            matches!(refusal, Wow64ContextRefusal::AreaNotCaptured { .. }),
+            "{refusal}"
+        );
+        assert_eq!(refusal.code(), "PE0209");
+
+        let normal = MinidumpLoader::load_native_view_of_wow64(&fixture.dump64)
+            .expect("the 64-bit view opens on purpose");
+        let refusal = normal
+            .thread_context_of_width(fixture.tid, TebWidth::Bits32)
+            .expect_err("no TEB is captured");
+        assert_eq!(refusal.code(), "PE0204", "{refusal}");
+
+        let refusal = loader32()
+            .thread_context_of_width(fixture.tid, TebWidth::Bits64)
+            .expect_err("a 32-bit writer records no 64-bit context");
+        assert_eq!(refusal.code(), "PE0203", "{refusal}");
+    }
+
+    /// A WOW64 thread stopped **while executing 32-bit code**, and the dump
+    /// a 64-bit writer took of it.
+    pub struct SpinFixture {
+        tid: u32,
+        /// `Wow64GetThreadContext` of the suspended thread.
+        context: Wow64Context,
+        /// `MiniDumpWithFullMemory` by this process's 64-bit `dbghelp`.
+        dump: PathBuf,
+    }
+
+    static SPIN_FIXTURE: OnceLock<Result<SpinFixture, NoFixture>> = OnceLock::new();
+
+    /// The spin fixture, or `None` after counting a skip (the same rules as
+    /// [`fixture`]).
+    fn spin_fixture() -> Option<&'static SpinFixture> {
+        match SPIN_FIXTURE.get_or_init(|| caught(build_spin_fixture)) {
+            Ok(fixture) => Some(fixture),
+            Err(NoFixture::Panicked(message)) => panic!(
+                "the WoW64 spin fixture panicked while being built, and this test cannot run without it. The first test to reach it saw: {message}"
+            ),
+            Err(NoFixture::Skip(reason)) => {
+                super::ORACLE_SKIPPED.fetch_add(1, super::Ordering::Relaxed);
+                if super::strict() {
+                    panic!(
+                        "RDEX_REQUIRE_WOW64_ORACLE=1 but the WoW64 spin fixture could not be built, so the compatibility-mode case was measured against nothing: {reason}"
+                    );
+                }
+                eprintln!("skipping: {reason}");
+                None
+            }
+        }
+    }
+
+    fn build_spin_fixture() -> Result<SpinFixture, String> {
+        let directory = scratch_directory().join("spin");
+        std::fs::create_dir_all(&directory)
+            .map_err(|error| format!("the spin directory could not be made: {error}"))?;
+        let probe = build_probe(&directory)?;
+        let dump = directory.join("wow64-spin-from64-full.dmp");
+        let mut child = Doomed(
+            Command::new(&probe)
+                .arg("--spin")
+                .stdout(Stdio::piped())
+                .spawn()
+                .map_err(|error| format!("the 32-bit probe could not be started: {error}"))?,
+        );
+        let pid = child.0.id();
+        let mut tid = None;
+        {
+            let stdout = child.0.stdout.take().expect("stdout was piped");
+            let mut reader = std::io::BufReader::new(stdout);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let read = reader
+                    .read_line(&mut line)
+                    .map_err(|error| format!("reading the probe's output failed: {error}"))?;
+                if read == 0 {
+                    return Err("the spinning probe exited before it was ready".to_string());
+                }
+                let line = line.trim();
+                if line == "ready" {
+                    break;
+                }
+                if let Some(text) = line.strip_prefix("tid ") {
+                    tid = text.parse().ok();
+                }
+            }
+        }
+        let tid: u32 = tid.ok_or("the spinning probe printed no thread id")?;
+        // SAFETY: every handle is checked before use and closed on the way
+        // out; the child is this test's own and is killed by `Doomed`.
+        let context = unsafe {
+            let process = win32::OpenProcess(PROCESS_ALL_ACCESS, 0, pid);
+            if process.is_null() {
+                return Err(format!("OpenProcess failed: {}", win32::GetLastError()));
+            }
+            let thread = win32::OpenThread(THREAD_ALL_ACCESS, 0, tid);
+            if thread.is_null() {
+                win32::CloseHandle(process);
+                return Err(format!("OpenThread failed: {}", win32::GetLastError()));
+            }
+            if win32::SuspendThread(thread) == u32::MAX {
+                win32::CloseHandle(thread);
+                win32::CloseHandle(process);
+                return Err(format!("SuspendThread failed: {}", win32::GetLastError()));
+            }
+            let mut context = Wow64Context {
+                context_flags: WOW64_CONTEXT_ALL,
+                ..Default::default()
+            };
+            let ok = win32::Wow64GetThreadContext(thread, &mut context);
+            let error = win32::GetLastError();
+            win32::CloseHandle(thread);
+            if ok == 0 {
+                win32::CloseHandle(process);
+                return Err(format!("Wow64GetThreadContext failed: {error}"));
+            }
+            dump_fixture::write_dump_of(
+                process,
+                pid,
+                &dump,
+                dump_fixture::MINIDUMP_WITH_FULL_MEMORY,
+            );
+            win32::CloseHandle(process);
+            context
+        };
+        drop(child);
+        Ok(SpinFixture { tid, context, dump })
+    }
+
+    /// **WOW64-CTX, compatibility mode.** A thread suspended while running
+    /// 32-bit code is recorded by the 64-bit writer with the 32-bit code
+    /// selector, and its 32-bit registers are that recorded frame's low
+    /// halves, not the (stale) CPU area: both against `Wow64GetThreadContext`.
+    #[test]
+    fn a_thread_stopped_in_32_bit_code_is_read_from_its_recorded_frame() {
+        let Some(fixture) = spin_fixture() else {
+            return;
+        };
+        let loader = MinidumpLoader::load_native_view_of_wow64(&fixture.dump)
+            .expect("the 64-bit view opens on purpose");
+        let answer = loader
+            .thread_context_of_width(fixture.tid, TebWidth::Bits32)
+            .unwrap_or_else(|refusal| panic!("the 32-bit context must be read: {refusal}"));
+        assert_eq!(answer.source, ContextSource::CompatibilityModeFrame);
+        assert_same_32_bit_registers(&answer.context, &fixture.context, "compatibility mode");
+        assert_same_32_bit_vector_state(&answer.context, &fixture.context, "compatibility mode");
     }
 }
 

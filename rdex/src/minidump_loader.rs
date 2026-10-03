@@ -29,6 +29,7 @@ use crate::teb_worlds::{
     self, MemoryWords, ProcessEnvironmentBlocks, ProvenTeb, TebRefusal, TebWidth,
 };
 use crate::thread_context::ThreadContext;
+use crate::wow64_context::{self, ContextOfWidth, ContextSource, Wow64ContextRefusal};
 use anyhow::{Context, Result, anyhow, bail};
 use minidump::format::MINIDUMP_STREAM_TYPE;
 use minidump::*;
@@ -1366,6 +1367,15 @@ impl<'a> MinidumpLoader<'a> {
     /// and its stack (task PEB-TEB64 fix round 1, I2). Never applied to an
     /// engine: the door that feeds FS/GS is `get_thread_context`.
     pub(crate) fn thread_registers(&self, thread_id: u32) -> Result<ThreadContext> {
+        let context = self.recorded_context(thread_id, true)?;
+        // No TEB here: `get_thread_context` adds the proven one.
+        ThreadContext::from_minidump_context(thread_id, 0, &context)
+    }
+
+    /// The thread's `CONTEXT` as the dump records it, parsed: the exception
+    /// stream's copy for the thread it names when `at_fault`, else (and when
+    /// that copy cannot be read) the thread list's.
+    fn recorded_context(&self, thread_id: u32, at_fault: bool) -> Result<MinidumpContext> {
         let thread_list = self
             .dump
             .get()
@@ -1411,23 +1421,107 @@ impl<'a> MinidumpLoader<'a> {
         // the context at the fault. An exception stream that is absent, that
         // names another thread, or whose context cannot be read (the location
         // descriptor points nowhere, say) leaves the thread list as the source.
-        let at_fault = self
-            .dump
-            .get()
-            .get_stream::<MinidumpException>()
-            .ok()
-            .filter(|exception| exception.thread_id == thread_id)
-            .and_then(|exception| exception.context(&system_info, misc.as_ref()));
-
-        let context = match at_fault {
-            Some(context) => context,
-            None => thread
-                .context(&system_info, misc.as_ref())
-                .ok_or_else(|| anyhow!("minidump thread {thread_id} has no usable CPU context"))?,
+        let fault_copy = if at_fault {
+            self.dump
+                .get()
+                .get_stream::<MinidumpException>()
+                .ok()
+                .filter(|exception| exception.thread_id == thread_id)
+                .and_then(|exception| exception.context(&system_info, misc.as_ref()))
+        } else {
+            None
         };
 
-        // No TEB here: `get_thread_context` adds the proven one.
-        ThreadContext::from_minidump_context(thread_id, 0, &context)
+        match fault_copy {
+            Some(context) => Ok(context.into_owned()),
+            None => thread
+                .context(&system_info, misc.as_ref())
+                .map(|context| context.into_owned())
+                .ok_or_else(|| anyhow!("minidump thread {thread_id} has no usable CPU context")),
+        }
+    }
+
+    /// Thread `thread_id`'s register file **at `width`**, with where it came
+    /// from, or the [`Wow64ContextRefusal`] naming why not (task WOW64-CTX).
+    ///
+    /// - At the presented world's width (x86 for an x86 dump, x86-64 for an
+    ///   x86-64 one, including
+    ///   [`load_native_view_of_wow64`](Self::load_native_view_of_wow64)): the
+    ///   dump's own record, exactly the registers
+    ///   [`get_thread_context`](Self::get_thread_context) reads
+    ///   ([`ContextSource::Recorded`]; the exception stream's copy for the
+    ///   thread it names).
+    /// - The **32-bit** context of a thread of a 64-bit writer's dump of a
+    ///   WOW64 process: out of the thread's WOW64 CPU area, named by its
+    ///   TEB64's `TlsSlots[1]` ([`ContextSource::CpuArea`]), or, when the
+    ///   recorded 64-bit context's code segment says the thread was
+    ///   executing 32-bit code, the low halves of that recorded frame
+    ///   ([`ContextSource::CompatibilityModeFrame`]). The thread's TEB64 and
+    ///   its TEB32 sibling must both prove by their own self-pointers (a TEB
+    ///   at the [`Unverified`](crate::teb_worlds::TebProof::Unverified) tier
+    ///   is not enough: its bytes are what is read), and every byte read must
+    ///   be captured. This is the thread's state **when the dump was
+    ///   written**: the thread list's copy decides, not the exception
+    ///   stream's. See [`crate::wow64_context`] for the layout and the
+    ///   measurements.
+    /// - The 64-bit context asked of an x86 dump:
+    ///   [`Wow64ContextRefusal::NotRecorded`].
+    ///
+    /// The returned context's `teb` is `0` (unset), as in the call-stack
+    /// door: a width's TEB is [`thread_teb`](Self::thread_teb) /
+    /// [`process_environment_blocks`](Self::process_environment_blocks)'s
+    /// answer, with its own proof.
+    ///
+    /// [`ContextSource::Recorded`]: crate::wow64_context::ContextSource::Recorded
+    /// [`ContextSource::CpuArea`]: crate::wow64_context::ContextSource::CpuArea
+    /// [`ContextSource::CompatibilityModeFrame`]: crate::wow64_context::ContextSource::CompatibilityModeFrame
+    /// [`Wow64ContextRefusal::NotRecorded`]: crate::wow64_context::Wow64ContextRefusal::NotRecorded
+    pub fn thread_context_of_width(
+        &self,
+        thread_id: u32,
+        width: TebWidth,
+    ) -> std::result::Result<ContextOfWidth, Wow64ContextRefusal> {
+        let presented =
+            TebWidth::of(self.architecture).ok_or(Wow64ContextRefusal::UnsupportedArchitecture)?;
+        let threads = self.listed_tebs();
+        let &(_, listed) = threads
+            .iter()
+            .find(|&&(id, _)| id == thread_id)
+            .ok_or(Wow64ContextRefusal::NoSuchThread { thread_id })?;
+        let unreadable = |error: anyhow::Error| Wow64ContextRefusal::RecordedUnreadable {
+            thread_id,
+            reason: format!("{error:#}"),
+        };
+        if width == presented {
+            let context = self.thread_registers(thread_id).map_err(unreadable)?;
+            return Ok(ContextOfWidth {
+                context,
+                source: ContextSource::Recorded,
+            });
+        }
+        if presented == TebWidth::Bits32 {
+            return Err(Wow64ContextRefusal::NotRecorded { thread_id, width });
+        }
+        // The 64-bit dump of a WOW64 thread, asked for its 32-bit state.
+        let memory = self.memory_view();
+        let words = MemoryWords(&memory);
+        let teb64 = teb_worlds::teb_of_width(&words, thread_id, listed, TebWidth::Bits64)
+            .map_err(|refusal| Wow64ContextRefusal::Teb64NotProven { thread_id, refusal })?;
+        teb_worlds::teb_of_width(&words, thread_id, listed, TebWidth::Bits32)
+            .map_err(|refusal| Wow64ContextRefusal::NotShownWow64 { thread_id, refusal })?;
+        let recorded = self
+            .recorded_context(thread_id, false)
+            .map_err(unreadable)?;
+        let MinidumpRawContext::Amd64(raw) = &recorded.raw else {
+            return Err(Wow64ContextRefusal::RecordedUnreadable {
+                thread_id,
+                reason: "the dump presents the 64-bit world and this thread's recorded context is not a CONTEXT_AMD64".to_string(),
+            });
+        };
+        let cs = raw.cs;
+        let native =
+            ThreadContext::from_minidump_context(thread_id, 0, &recorded).map_err(unreadable)?;
+        wow64_context::thirty_two_bit_context(&memory, &native, cs, teb64.address)
     }
 
     /// Recover the CPU state of the dump's first thread — the same thread
