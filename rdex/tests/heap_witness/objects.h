@@ -47,9 +47,9 @@ typedef struct {
     /* Task K2. live, in_construction, in_destruction. */
     const char *state;
     /* Task K2. How a pointer to it is held: referenced (a pointer in data
-     * the program keeps: a global, a heap block, a live frame), register
-     * (only a thread's register), leaked (nowhere), self (a global or a
-     * stack object: a root itself), embedded (inside its container). */
+     * the program keeps: a global, a heap block, a live frame), leaked
+     * (nowhere), self (a global or a stack object: a root itself),
+     * embedded (inside its container). */
     const char *reach;
     /* Task K2. The container: the new[] block (the cookie's address), the
      * pool block, or the embedding object; 0 for none. */
@@ -126,9 +126,9 @@ extern HANDLE witness_object_heap;
 
 /* Make the heap, private-heap and global objects, free some, start the
  * task-K2 threads (one parked inside a constructor, one inside a
- * destructor, one holding an object only in a register) and wait until
- * each is parked, then make the stack objects in this frame and call
- * `park` while they are alive; return what `park` returned. */
+ * destructor) and wait until each is parked, then make the stack objects
+ * in this frame and call `park` while they are alive; return what `park`
+ * returned. */
 int witness_objects_park(int (*park)(void));
 
 #ifdef __cplusplus

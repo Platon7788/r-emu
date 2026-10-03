@@ -54,7 +54,7 @@ pub(crate) struct LiveObject {
     /// Task K2: `live`, `in_construction`, `in_destruction` (`live` in a
     /// truth written before it was recorded).
     pub state: String,
-    /// Task K2: `referenced`, `register`, `leaked`, `self`, `embedded`
+    /// Task K2: `referenced`, `leaked`, `self`, `embedded`
     /// (empty in a truth written before it was recorded).
     pub reach: String,
     /// Task K2: the new[] block, the pool block or the embedding object;

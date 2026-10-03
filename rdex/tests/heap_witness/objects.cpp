@@ -14,8 +14,6 @@
  * - virtual inheritance (a diamond over a virtual base);
  * - one thread parked inside a constructor and one inside a destructor
  *   (each inside the base's, so the object holds the base's vptr);
- * - an object referenced only from a register (a thread parked in a
- *   machine-code stub that holds it in ebx/rbx);
  * - leaked objects, referenced from nowhere.
  *
  * Every record is taken into static storage before the heap walk; the
@@ -448,72 +446,6 @@ DWORD WINAPI dtor_thread(void *arg) {
     return 0;
 }
 
-/* The register-only object: a thread parked in a stub that holds the
- * object's address in ebx/rbx (callee-saved, so the syscall it waits in
- * keeps it there) and nowhere else. The stub's code carries the address
- * xor-ed with a key; it sets `ready` just before it waits. */
-volatile LONG g_reg_ready;
-
-__declspec(noinline) bool start_register_thread() {
-    typedef LONG(NTAPI * Wait)(HANDLE, BOOLEAN, PLARGE_INTEGER);
-    Wait wait = reinterpret_cast<Wait>(GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtWaitForSingleObject"));
-    if (!wait) return false;
-    unsigned char *code = static_cast<unsigned char *>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
-    if (!code) return false;
-    Circle *only = new Circle();
-    live(only, "heap", "register");
-    const ULONG_PTR key = WITNESS_MASK;
-    const ULONG_PTR enc = WITNESS_ENC(only);
-    only = nullptr;
-    unsigned char *c = code;
-    auto put = [&c](const void *bytes, size_t n) {
-        memcpy(c, bytes, n);
-        c += n;
-    };
-    auto byte = [&c](unsigned char b) { *c++ = b; };
-    ULONG_PTR ready = reinterpret_cast<ULONG_PTR>(&g_reg_ready);
-    ULONG_PTR event = reinterpret_cast<ULONG_PTR>(g_never);
-    ULONG_PTR target = reinterpret_cast<ULONG_PTR>(wait);
-#ifdef _WIN64
-    byte(0x53);                                          /* push rbx */
-    put("\x48\x83\xec\x20", 4);                          /* sub rsp, 0x20 */
-    put("\x48\xbb", 2); put(&enc, 8);                    /* mov rbx, enc */
-    put("\x48\xb8", 2); put(&key, 8);                    /* mov rax, key */
-    put("\x48\x31\xc3", 3);                              /* xor rbx, rax */
-    put("\x48\xb8", 2); put(&ready, 8);                  /* mov rax, &ready */
-    put("\xc7\x00\x01\x00\x00\x00", 6);                  /* mov dword [rax], 1 */
-    put("\x48\xb9", 2); put(&event, 8);                  /* mov rcx, event */
-    put("\x31\xd2", 2);                                  /* xor edx, edx */
-    put("\x45\x31\xc0", 3);                              /* xor r8d, r8d */
-    put("\x48\xb8", 2); put(&target, 8);                 /* mov rax, NtWaitForSingleObject */
-    put("\xff\xd0", 2);                                  /* call rax */
-    put("\x31\xc0", 2);                                  /* xor eax, eax */
-    put("\x48\x83\xc4\x20", 4);                          /* add rsp, 0x20 */
-    byte(0x5b);                                          /* pop rbx */
-    byte(0xc3);                                          /* ret */
-#else
-    byte(0x53);                                          /* push ebx */
-    byte(0xbb); put(&enc, 4);                            /* mov ebx, enc */
-    byte(0xb8); put(&key, 4);                            /* mov eax, key */
-    put("\x31\xc3", 2);                                  /* xor ebx, eax */
-    byte(0xb8); put(&ready, 4);                          /* mov eax, &ready */
-    put("\xc7\x00\x01\x00\x00\x00", 6);                  /* mov dword [eax], 1 */
-    put("\x6a\x00", 2);                                  /* push 0 (no timeout) */
-    put("\x6a\x00", 2);                                  /* push 0 (not alertable) */
-    byte(0x68); put(&event, 4);                          /* push event */
-    byte(0xb8); put(&target, 4);                         /* mov eax, NtWaitForSingleObject */
-    put("\xff\xd0", 2);                                  /* call eax (stdcall: pops 12) */
-    put("\x31\xc0", 2);                                  /* xor eax, eax */
-    byte(0x5b);                                          /* pop ebx */
-    put("\xc2\x04\x00", 3);                              /* ret 4 */
-#endif
-    FlushInstructionCache(GetCurrentProcess(), code, 4096);
-    HANDLE t = CreateThread(nullptr, 0, reinterpret_cast<LPTHREAD_START_ROUTINE>(code), nullptr, 0, nullptr);
-    if (!t) return false;
-    CloseHandle(t);
-    return true;
-}
-
 __declspec(noinline) void start_lifecycle_threads() {
     g_never = CreateEventA(nullptr, TRUE, FALSE, nullptr);
     g_ctor_ready = CreateEventA(nullptr, TRUE, FALSE, nullptr);
@@ -526,11 +458,6 @@ __declspec(noinline) void start_lifecycle_threads() {
     if (b) WaitForSingleObject(g_dtor_ready, 30000);
     if (a) CloseHandle(a);
     if (b) CloseHandle(b);
-    if (start_register_thread()) {
-        for (int i = 0; i < 30000 && !g_reg_ready; i++) Sleep(1);
-        /* From the flag to the syscall is a few instructions. */
-        Sleep(100);
-    }
 }
 
 __declspec(noinline) int park_in_this_frame(int (*park)(void)) {

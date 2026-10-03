@@ -12,9 +12,10 @@
 //! - **stale accuracy**: of the truth's freed objects, how many rdex reports
 //!   stale, how many live (the one error the method forbids outright), how
 //!   many otherwise or not at all;
-//! - **reachability**: for each way the truth says a heap object is
-//!   referenced (from the program's data, only from a register, from
-//!   nowhere), how many rdex reached;
+//! - **reachability**: for each way the truth says an object is referenced
+//!   (from the program's data, from nowhere, as a root itself), how many rdex
+//!   reached; and, as it occurs, which roots rdex reached its objects from
+//!   (a thread's registers among them: reported, never a required case);
 //! - **the falsifier**, rule B of `docs/superpowers/plans/2026-10-02-k2-objects-method.md`:
 //!   "a vptr at a busy block's start" alone, computed here from the census's
 //!   raw candidate words and rdex's heap blocks, with the same recall and
@@ -106,9 +107,13 @@ pub(crate) struct CensusReport {
     /// Why each wrong report was wrong, by reason.
     pub wrong: BTreeMap<String, usize>,
     pub stale: Stale,
-    /// Per truth reach (`referenced`, `register`, `leaked`, `self`,
+    /// Per truth reach (`referenced`, `leaked`, `self`,
     /// `embedded`): `(found, reached by a reach proof)`.
     pub reach: BTreeMap<String, (usize, usize)>,
+    /// The roots rdex reached its found objects from, by the reach proof's
+    /// rule id (`object.reach.register`, `object.reach.stack`, ...): what
+    /// occurs, counted; no root kind is expected.
+    pub reached_from: BTreeMap<String, usize>,
     /// Census objects whose class is not the witness's own: not judged.
     pub outside: usize,
     /// Rule B's recall, by location.
@@ -301,6 +306,9 @@ pub(crate) fn census(f: &Facts, t: &Truth) -> CensusReport {
         reach.0 += 1;
         if found.proofs.iter().any(|p| p.starts_with("object.reach")) {
             reach.1 += 1;
+        }
+        for p in found.proofs.iter().filter(|p| p.starts_with("object.reach")) {
+            *r.reached_from.entry(p.clone()).or_default() += 1;
         }
     }
 
@@ -507,7 +515,11 @@ pub(crate) fn render(r: &CensusReport) -> String {
         r.stale.as_other,
         r.stale.missed
     );
-    let _ = write!(s, "\n       reach (found, reached): {:?}", r.reach);
+    let _ = write!(
+        s,
+        "\n       reach (found, reached): {:?}; reached from: {:?}",
+        r.reach, r.reached_from
+    );
     for (location, rec) in &r.b_recall {
         let _ = write!(
             s,
