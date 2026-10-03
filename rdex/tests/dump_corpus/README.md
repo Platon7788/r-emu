@@ -118,12 +118,8 @@ cargo xtask dump-corpus --real-start 'C:\Windows\System32\calc.exe' --image Calc
 - When it is done, it closes every process it claimed, by PID, on every
   path.
 
-**UT2004.** The command refuses to start `UT2004.exe`.
-1. The owner starts `E:\UnrealTournament2004\System\UT2004.exe` (x64)
-   and waits at the main menu or in a match.
-2. The owner finds its PID: `tasklist /FI "IMAGENAME eq UT2004.exe"`.
-3. The owner runs `cargo xtask dump-corpus --real <pid> --label ut2004`,
-   which attaches to the running process.
+`--real <pid>` attaches to a process that is already running and never
+closes it.
 
 The report is counts only. No address or byte of a real process goes into
 a committed file.

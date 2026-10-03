@@ -118,19 +118,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
                         .map_err(|_| format!("--real takes a PID, got {v}"))?,
                 );
             }
-            "--real-start" => {
-                let exe = PathBuf::from(value()?);
-                // A game is the owner's to start; attach with `--real <pid>`.
-                if exe
-                    .file_name()
-                    .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("ut2004.exe"))
-                {
-                    return Err(
-                        "refusing to start UT2004: run it yourself and pass `--real <pid>`".into(),
-                    );
-                }
-                o.real_start = Some(exe);
-            }
+            "--real-start" => o.real_start = Some(PathBuf::from(value()?)),
             "--image" => o.real_image = Some(value()?),
             "--label" => o.real_label = Some(value()?),
             "--arg" => o.real_args.push(value()?),
@@ -621,11 +609,10 @@ fn real_plan(x64: &Path, x86: Option<&Path>) -> Vec<(Writer, &'static str)> {
     plan
 }
 
-/// The real targets the matrix names, all x64 on this host: Notepad++,
-/// 7-Zip File Manager, Windows 11 Notepad and Calculator (started by the
-/// command), and UT2004 (attached to by `--real <pid>` only, when the owner
-/// runs it).
-pub(crate) const REAL_TARGETS: &[&str] = &["notepadpp", "7zfm", "notepad", "calculator", "ut2004"];
+/// The real targets the matrix names, all x64 on this host and all started
+/// by the command: Notepad++, 7-Zip File Manager, Windows 11 Notepad and
+/// Calculator.
+pub(crate) const REAL_TARGETS: &[&str] = &["notepadpp", "7zfm", "notepad", "calculator"];
 
 /// The cells of `plan` for `process`, whose dumps read as `arch` (`x64`
 /// or `x86`): a 64-bit writer's dump of an x86 process is its native view.
@@ -1103,16 +1090,6 @@ fn real_process(o: &Options, builds: &WitnessBuilds, facts_exe: &Path) -> Result
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default()
             });
-            // A game is the owner's to start: this command attaches to it
-            // (`--real <pid>`) and never starts it.
-            let file = exe
-                .file_name()
-                .map(|n| n.to_string_lossy().to_ascii_lowercase());
-            if file.as_deref() == Some("ut2004.exe") || image.eq_ignore_ascii_case("ut2004.exe") {
-                return Err(
-                    "refusing to start UT2004: run it yourself and pass `--real <pid>`".into(),
-                );
-            }
             let before = pids_of(&image);
             let launched = now_filetime();
             let child = Command::new(exe)
@@ -1292,19 +1269,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `--real-start` never starts the game, and claims as its own only the
-    /// new processes started at or after its launch, never the launcher
-    /// and never one whose start cannot be read (DUMP-CORPUS fix round 1).
+    /// `--real-start` claims as its own only the new processes started at
+    /// or after its launch, never the launcher and never one whose start
+    /// cannot be read (DUMP-CORPUS fix round 1).
     #[test]
-    fn real_start_refuses_the_game_and_claims_only_its_own_processes() {
+    fn real_start_claims_only_its_own_processes() {
         let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let e = parse_args(&args(&[
-            "--real-start",
-            r"E:\UnrealTournament2004\System\UT2004.exe",
-        ]))
-        .err()
-        .expect("refused");
-        assert!(e.contains("UT2004"), "{e}");
         assert!(parse_args(&args(&["--real-start", r"C:\Windows\System32\notepad.exe"])).is_ok());
         let launched = 1_000_000_000u64;
         let start = |p: u32| match p {

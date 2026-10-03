@@ -106,11 +106,3 @@ real:calculator	dbghelp64	filter=0x8	mid	x64/native
 real:calculator	cdb-x64	/ma	mid	x64/native
 real:calculator	cdb-x64	/mf	mid	x64/native
 real:calculator	dbghelp64	full=0x2	t2	x64/native
-real:ut2004	dbghelp64	full=0x2	t0	x64/native
-real:ut2004	dbghelp64	full=0x2	t1	x64/native
-real:ut2004	dbghelp64	normal=0x0	mid	x64/native
-real:ut2004	dbghelp64	privrw=0x200	mid	x64/native
-real:ut2004	dbghelp64	filter=0x8	mid	x64/native
-real:ut2004	cdb-x64	/ma	mid	x64/native
-real:ut2004	cdb-x64	/mf	mid	x64/native
-real:ut2004	dbghelp64	full=0x2	t2	x64/native
