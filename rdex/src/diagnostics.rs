@@ -167,6 +167,10 @@
 //! | `PE0178` | `teb-no-such-world` | Refused | [`TebRefusal::NoSuchWorld`](crate::teb_worlds::TebRefusal) — the dump's TEBs show the process has no world of that width (task PEB-TEB64 fix round 1) |
 //! | `PE0179` | `teb-listed-widths-disagree` | Refused | [`TebRefusal::ListedWidthsDisagree`](crate::teb_worlds::TebRefusal) — the thread list holds proven TEBs of both widths, so an uncaptured one's width is not decided (task PEB-TEB64 fix round 1) |
 //! | `PE0180` | `teb-unverified` | Note | a TEB used at [`TebProof::Unverified`](crate::teb_worlds::TebProof) — the thread list's address taken by the standard writers' convention because no listed TEB of any thread is captured — recorded at every use ([`ProvenTeb::unverified_note`](crate::teb_worlds::ProvenTeb::unverified_note)) (task PEB-TEB64 fix round 1) |
+//! | `PE0190` | `census-types-not-recovered` | Refused | a module whose types the object census could not recover, from the dump or from its file: no object of its classes is reported ([`census_of_dump`](crate::objects::census_of_dump), task K2) |
+//! | `PE0191` | `census-stack-unbounded` | Refused | a thread's stack in a world whose stack pointer the dump does not hold (the 32-bit world of a WOW64 thread, written by a 64-bit writer): read whole, it reaches nothing and no construction or destruction is judged from it ([`census`](crate::objects::census), task K2) |
+//! | `PE0192` | `census-functions-not-recovered` | Refused | a module with types whose function map could not be built: no construction or destruction is judged in its code ([`census_of_dump`](crate::objects::census_of_dump), task K2) |
+//! | `PE0193` | `census-capped` | Refused | the object census stopped at [`MAX_CANDIDATE_WORDS`](crate::objects::MAX_CANDIDATE_WORDS) vptr-like words; the objects past them are not reported (task K2) |
 //!
 //! The table is in code order and the registry is asserted to be in the
 //! same order, so each task's range is appended rather than interleaved:
@@ -844,6 +848,14 @@ pub const TEB_NO_SUCH_WORLD: &str = "PE0178";
 pub const TEB_LISTED_WIDTHS_DISAGREE: &str = "PE0179";
 /// `PE0180`. A note, not a refusal: a TEB used at its lowest tier.
 pub const TEB_UNVERIFIED: &str = "PE0180";
+/// `PE0190` — see the module doc's table (task K2).
+pub const CENSUS_TYPES_NOT_RECOVERED: &str = "PE0190";
+/// `PE0191`.
+pub const CENSUS_STACK_UNBOUNDED: &str = "PE0191";
+/// `PE0192`.
+pub const CENSUS_FUNCTIONS_NOT_RECOVERED: &str = "PE0192";
+/// `PE0193`.
+pub const CENSUS_CAPPED: &str = "PE0193";
 
 /// The `PE0xxx` table, in code order — the module doc's table as data, so a
 /// test can hold the two to each other and a consumer can list what a code
@@ -1511,6 +1523,26 @@ pub const REGISTRY: &[CodeEntry] = &[
         name: "teb-unverified",
         severities: &[Severity::Note],
     },
+    CodeEntry {
+        code: CENSUS_TYPES_NOT_RECOVERED,
+        name: "census-types-not-recovered",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: CENSUS_STACK_UNBOUNDED,
+        name: "census-stack-unbounded",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: CENSUS_FUNCTIONS_NOT_RECOVERED,
+        name: "census-functions-not-recovered",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: CENSUS_CAPPED,
+        name: "census-capped",
+        severities: &[Severity::Refused],
+    },
 ];
 
 /// The first code of the range reserved for wave 6 task 10.
@@ -1606,6 +1638,13 @@ mod tests {
             known_code("PE0181"),
             None,
             "PEB-TEB64 issued PE0170..PE0180 (PE0180 in its fix round 1), nothing past it"
+        );
+        assert_eq!(known_code("PE0190"), Some("PE0190"));
+        assert_eq!(known_code("PE0193"), Some("PE0193"));
+        assert_eq!(
+            known_code("PE0194"),
+            None,
+            "K2 issued PE0190..PE0193, nothing past it"
         );
         assert_eq!(known_code("PE2001"), None, "reserved, not yet issued");
     }

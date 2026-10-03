@@ -1024,7 +1024,7 @@ impl<'a> MinidumpLoader<'a> {
     /// an error would have had to become an empty/`false` answer — and for
     /// `captured_ranges` empty is the reading that tells the zero-page filler
     /// nothing is protected. There is no such degradation to make.
-    fn memory_view(&self) -> MinidumpMemory<'_> {
+    pub(crate) fn memory_view(&self) -> MinidumpMemory<'_> {
         MinidumpMemory::new(self.dump.get())
     }
 
@@ -1215,7 +1215,7 @@ impl<'a> MinidumpLoader<'a> {
 
     /// `(thread id, listed TEB)` of every thread, in the thread list's order;
     /// empty for a dump with no thread list.
-    fn listed_tebs(&self) -> Vec<(u32, u64)> {
+    pub(crate) fn listed_tebs(&self) -> Vec<(u32, u64)> {
         match self.dump.get().get_stream::<MinidumpThreadList>() {
             Ok(list) => list
                 .threads

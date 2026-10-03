@@ -1,0 +1,441 @@
+use remu64::memory::{MemoryTrait, OwnedMemory, Permission};
+
+use super::*;
+use crate::diagnostics::CENSUS_STACK_UNBOUNDED;
+use crate::dump_heap::{
+    BlockOrigin, BlockProof, BlockState, Discovery, FrontEnd, Heap, HeapBlock, HeapKind, HeapWidth,
+    LayoutFamily,
+};
+
+fn head(va: u64, class_key: u64, offset: i64, tables: u16) -> VftableHead {
+    VftableHead {
+        head: va,
+        class_key,
+        offset,
+        cd_offset: 0,
+        width: 8,
+        class_tables: tables,
+        slot0: 0,
+    }
+}
+
+fn block(address: u64, user_size: u64, state: BlockState) -> HeapBlock {
+    HeapBlock {
+        address,
+        user_address: Some(address),
+        user_size: Some(user_size),
+        block_size: user_size,
+        state,
+        origin: BlockOrigin::Backend { segment: 0 },
+        proof: BlockProof::HeaderChecksum,
+    }
+}
+
+fn heaps(blocks: Vec<HeapBlock>) -> DumpHeaps {
+    DumpHeaps::from_parts(
+        vec![Heap {
+            base: 0x1000,
+            width: HeapWidth::Bits64,
+            kind: HeapKind::Nt,
+            front_end: FrontEnd::None,
+            discovery: Discovery::HeapList,
+            layout: Some(LayoutFamily::Nt26100),
+            segments: Vec::new(),
+            blocks,
+            gaps: Vec::new(),
+            refusals: Vec::new(),
+            crt_debug_blocks: Vec::new(),
+        }],
+        Vec::new(),
+    )
+}
+
+/// `bytes` at `at`, in a memory mapped a page around them.
+fn code_at(at: u64, bytes: &[u8]) -> OwnedMemory {
+    let mut memory = OwnedMemory::new();
+    let page = at & !0xfff;
+    let end = (at + bytes.len() as u64 + 0xfff) & !0xfff;
+    memory
+        .map(page, (end - page) as usize, Permission::ALL)
+        .unwrap();
+    memory.write(at, bytes).unwrap();
+    memory
+}
+
+fn run(
+    regions: &[(u64, &[u8])],
+    heaps: &DumpHeaps,
+    prepared: &Prepared,
+    threads: &[ThreadRoots],
+    code: &dyn MemoryTrait,
+) -> Census {
+    census(&CensusInput::new(regions, heaps, prepared, threads, code))
+}
+
+fn state_at(census: &Census, start: u64) -> Option<&'static str> {
+    census
+        .objects
+        .iter()
+        .find(|o| o.start == start)
+        .map(|o| o.state)
+}
+
+#[test]
+fn a_free_block_is_stale_and_a_zero_copy_is_not_live() {
+    let circle = 0x10_0000u64;
+    let global = 0x20_0000u64;
+    let live = 0x30_0000u64;
+    let decoy = 0x30_1000u64;
+    let freed = 0x30_2000u64;
+    let mut image = vec![0u8; 0x40];
+    image[0..8].copy_from_slice(&circle.to_le_bytes());
+    image[8] = 0x5a;
+    let mut live_bytes = vec![0u8; 0x20];
+    live_bytes[0..8].copy_from_slice(&circle.to_le_bytes());
+    live_bytes[8] = 0x5a;
+    let mut decoy_bytes = vec![0u8; 0x20];
+    decoy_bytes[0..8].copy_from_slice(&circle.to_le_bytes());
+    let mut freed_bytes = vec![0u8; 0x20];
+    freed_bytes[0..8].copy_from_slice(&circle.to_le_bytes());
+    freed_bytes[8] = 0x5a;
+    let regions = [
+        (global, image.as_slice()),
+        (live, live_bytes.as_slice()),
+        (decoy, decoy_bytes.as_slice()),
+        (freed, freed_bytes.as_slice()),
+    ];
+    let prepared = Prepared {
+        heads: vec![head(circle, circle, 0, 1)],
+        spans: vec![ImageSpan {
+            start: global,
+            end: global + 0x1000,
+            executable: false,
+            writable: true,
+        }],
+        ..Prepared::default()
+    };
+    let walked = heaps(vec![
+        block(live, 0x20, BlockState::Busy),
+        block(decoy, 0x20, BlockState::Busy),
+        block(freed, 0x20, BlockState::Free),
+    ]);
+    let census = run(&regions, &walked, &prepared, &[], &OwnedMemory::new());
+    let at = |a: u64| census.objects.iter().find(|o| o.start == a);
+    assert_eq!(
+        at(global).map(|o| (o.state, o.location)),
+        Some(("live", "global"))
+    );
+    assert_eq!(state_at(&census, live), Some("live"));
+    assert!(
+        at(decoy).is_none(),
+        "a zeroed copy of a vptr is not an object"
+    );
+    assert_eq!(state_at(&census, freed), Some("stale"));
+}
+
+#[test]
+fn two_vfptrs_are_one_object_and_a_member_is_embedded() {
+    let primary = 0x10_0000u64;
+    let second = 0x10_0010u64;
+    let member = 0x10_0100u64;
+    let obj = 0x40_0000u64;
+    let mut bytes = vec![0u8; 0x40];
+    bytes[0..8].copy_from_slice(&primary.to_le_bytes());
+    bytes[0x10..0x18].copy_from_slice(&second.to_le_bytes());
+    bytes[0x20..0x28].copy_from_slice(&member.to_le_bytes());
+    bytes[0x28] = 1;
+    let regions = [(obj, bytes.as_slice())];
+    let prepared = Prepared::from_heads(vec![
+        head(primary, primary, 0, 2),
+        head(second, primary, 0x10, 2),
+        head(member, member, 0, 1),
+    ]);
+    let walked = heaps(vec![block(obj, 0x40, BlockState::Busy)]);
+    let census = run(&regions, &walked, &prepared, &[], &OwnedMemory::new());
+    assert_eq!(census.objects.len(), 2, "{:?}", census.objects);
+    let owner = census.objects.iter().find(|o| o.start == obj).unwrap();
+    assert_eq!(owner.state, "live");
+    assert_eq!(owner.tier, "proven");
+    assert_eq!(owner.exactness, "exact");
+    assert_eq!(owner.class_vftable, primary);
+    let inner = census
+        .objects
+        .iter()
+        .find(|o| o.start == obj + 0x20)
+        .unwrap();
+    assert_eq!(inner.state, "embedded");
+    assert_eq!(inner.location, "embedded");
+}
+
+#[test]
+fn an_array_cookie_marks_elements_and_a_pool_free_list_marks_stale() {
+    let vt = 0x10_0000u64;
+    let arr = 0x50_0000u64;
+    let mut bytes = vec![0u8; 0x30];
+    bytes[0..8].copy_from_slice(&2u64.to_le_bytes());
+    bytes[8..16].copy_from_slice(&vt.to_le_bytes());
+    bytes[0x18..0x20].copy_from_slice(&vt.to_le_bytes());
+    let pool = 0x60_0000u64;
+    let mut pool_bytes = vec![0u8; 0x80];
+    let slot0 = pool + 0x20;
+    let slot1 = pool + 0x40;
+    pool_bytes[8..16].copy_from_slice(&slot1.to_le_bytes());
+    pool_bytes[0x20..0x28].copy_from_slice(&vt.to_le_bytes());
+    pool_bytes[0x28] = 1;
+    pool_bytes[0x40..0x48].copy_from_slice(&vt.to_le_bytes());
+    let regions = [(arr, bytes.as_slice()), (pool, pool_bytes.as_slice())];
+    let prepared = Prepared::from_heads(vec![head(vt, vt, 0, 1)]);
+    let walked = heaps(vec![
+        block(arr, 0x30, BlockState::Busy),
+        block(pool, 0x80, BlockState::Busy),
+    ]);
+    let census = run(&regions, &walked, &prepared, &[], &OwnedMemory::new());
+    let elements: Vec<_> = census
+        .objects
+        .iter()
+        .filter(|o| o.location == "array")
+        .collect();
+    assert_eq!(elements.len(), 2, "{:?}", census.objects);
+    assert!(elements.iter().all(|o| o.state == "array_element"));
+    let stale = census.objects.iter().find(|o| o.start == slot1).unwrap();
+    assert_eq!(stale.state, "stale");
+    assert_eq!(stale.location, "pool");
+    assert_eq!(state_at(&census, slot0), Some("live"));
+}
+
+/// A class's constructor and destructor, both storing its vftable, each
+/// with a call whose return address a parked thread's stack holds.
+struct Lifecycle {
+    vt: u64,
+    ctor_ret: u64,
+    dtor_ret: u64,
+    /// A code word inside the constructor that no call precedes.
+    ctor_not_ret: u64,
+    prepared: Prepared,
+    code: OwnedMemory,
+}
+
+fn lifecycle() -> Lifecycle {
+    let vt = 0x10_0000u64;
+    let text = 0x20_0000u64;
+    let ctor = text;
+    let dtor = text + 0x100;
+    // ctor: lea rax,[rip+..] (the store), call rel32, nop..; dtor alike.
+    let mut bytes = vec![0x90u8; 0x200];
+    for f in [0usize, 0x100] {
+        bytes[f + 0x10] = 0xe8;
+        bytes[f + 0x11..f + 0x15].copy_from_slice(&0u32.to_le_bytes());
+    }
+    let code = code_at(text, &bytes);
+    let prepared = Prepared {
+        heads: vec![head(vt, vt, 0, 1)],
+        stores: vec![
+            VptrStore {
+                at: ctor + 2,
+                head: vt,
+                destructor: false,
+            },
+            VptrStore {
+                at: dtor + 2,
+                head: vt,
+                destructor: true,
+            },
+        ],
+        spans: vec![ImageSpan {
+            start: text,
+            end: text + 0x200,
+            executable: true,
+            writable: false,
+        }],
+        functions: vec![
+            FunctionSpan::new(ctor, Some(ctor + 0x100)),
+            FunctionSpan::new(dtor, Some(dtor + 0x100)),
+        ],
+        destructors: vec![dtor],
+    };
+    Lifecycle {
+        vt,
+        ctor_ret: ctor + 0x15,
+        dtor_ret: dtor + 0x15,
+        ctor_not_ret: ctor + 0x30,
+        prepared,
+        code,
+    }
+}
+
+fn object(vt: u64) -> Vec<u8> {
+    let mut bytes = vec![0u8; 0x20];
+    bytes[0..8].copy_from_slice(&vt.to_le_bytes());
+    bytes[8] = 1;
+    bytes
+}
+
+fn stack(words: &[u64]) -> Vec<u8> {
+    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+/// The witness's case: two objects of one class, one parked in its
+/// constructor on one thread and one in its destructor on another. Each
+/// thread's own frames decide its own object; another thread's return
+/// address does not.
+#[test]
+fn each_thread_decides_construction_or_destruction_of_the_object_it_holds() {
+    let l = lifecycle();
+    let (a, b) = (0x40_0000u64, 0x40_1000u64);
+    let (oa, ob) = (object(l.vt), object(l.vt));
+    let (sa, sb) = (0x30_0000u64, 0x31_0000u64);
+    let stack_a = stack(&[l.ctor_ret, a]);
+    let stack_b = stack(&[l.dtor_ret, b]);
+    let regions = [
+        (a, oa.as_slice()),
+        (b, ob.as_slice()),
+        (sa, stack_a.as_slice()),
+        (sb, stack_b.as_slice()),
+    ];
+    let walked = heaps(vec![
+        block(a, 0x20, BlockState::Busy),
+        block(b, 0x20, BlockState::Busy),
+    ]);
+    let threads = [
+        ThreadRoots::new(1, 8, (sa, sa + 0x10)).with_context(sa, vec![]),
+        ThreadRoots::new(2, 8, (sb, sb + 0x10)).with_context(sb, vec![]),
+    ];
+    let census = run(&regions, &walked, &l.prepared, &threads, &l.code);
+    assert_eq!(state_at(&census, a), Some("in_construction"));
+    assert_eq!(state_at(&census, b), Some("in_destruction"));
+    assert!(census.refusals.is_empty(), "{:?}", census.refusals);
+}
+
+/// Words below the stack pointer are frames that have returned: a return
+/// address and an object pointer there decide nothing, and an object there
+/// is not reported.
+#[test]
+fn a_frame_below_the_stack_pointer_has_returned() {
+    let l = lifecycle();
+    let a = 0x40_0000u64;
+    let oa = object(l.vt);
+    let s = 0x30_0000u64;
+    // [s] ctor return, [s+8] the pointer, [s+0x10] a dead stack object's
+    // vptr; the live part starts at s+0x20.
+    let mut words = vec![l.ctor_ret, a, l.vt, 1];
+    words.extend([0u64; 4]);
+    let bytes = stack(&words);
+    let regions = [(a, oa.as_slice()), (s, bytes.as_slice())];
+    let walked = heaps(vec![block(a, 0x20, BlockState::Busy)]);
+    let threads = [ThreadRoots::new(1, 8, (s, s + 0x40)).with_context(s + 0x20, vec![])];
+    let census = run(&regions, &walked, &l.prepared, &threads, &l.code);
+    assert_eq!(state_at(&census, a), Some("live"));
+    assert_eq!(
+        state_at(&census, s + 0x10),
+        None,
+        "an object in a returned frame is not reported"
+    );
+    // The same words above the stack pointer decide.
+    let threads = [ThreadRoots::new(1, 8, (s, s + 0x40)).with_context(s, vec![])];
+    let census = run(&regions, &walked, &l.prepared, &threads, &l.code);
+    assert_eq!(state_at(&census, a), Some("in_construction"));
+    let on_stack = census.objects.iter().find(|o| o.start == s + 0x10);
+    assert_eq!(on_stack.map(|o| o.location), Some("stack"));
+}
+
+/// A code pointer that no call precedes is not a return address.
+#[test]
+fn a_code_word_after_no_call_is_not_a_frame() {
+    let l = lifecycle();
+    let a = 0x40_0000u64;
+    let oa = object(l.vt);
+    let s = 0x30_0000u64;
+    let bytes = stack(&[l.ctor_not_ret, a]);
+    let regions = [(a, oa.as_slice()), (s, bytes.as_slice())];
+    let walked = heaps(vec![block(a, 0x20, BlockState::Busy)]);
+    let threads = [ThreadRoots::new(1, 8, (s, s + 0x10)).with_context(s, vec![])];
+    let census = run(&regions, &walked, &l.prepared, &threads, &l.code);
+    assert_eq!(state_at(&census, a), Some("live"));
+}
+
+/// A world whose stack pointer the dump does not hold is read whole, said
+/// to be, and decides no construction or destruction.
+#[test]
+fn a_stack_with_no_stack_pointer_judges_nothing_and_says_so() {
+    let l = lifecycle();
+    let a = 0x40_0000u64;
+    let oa = object(l.vt);
+    let s = 0x30_0000u64;
+    let bytes = stack(&[l.ctor_ret, a]);
+    let regions = [(a, oa.as_slice()), (s, bytes.as_slice())];
+    let walked = heaps(vec![block(a, 0x20, BlockState::Busy)]);
+    let threads = [ThreadRoots::new(7, 8, (s, s + 0x10))];
+    let census = run(&regions, &walked, &l.prepared, &threads, &l.code);
+    let o = census.objects.iter().find(|o| o.start == a).unwrap();
+    assert_eq!(o.state, "live");
+    assert_eq!(o.exactness, "at_least");
+    assert!(o.proofs.contains(&"object.lifecycle.unknown"), "{o:?}");
+    assert!(!o.proofs.contains(&"object.reach.stack"), "{o:?}");
+    assert_eq!(census.refusals.len(), 1);
+    assert_eq!(census.refusals[0].code, CENSUS_STACK_UNBOUNDED);
+    assert!(census.refusals[0].subject.contains("thread 7"));
+}
+
+/// Two threads that hold one object and disagree are not a verdict.
+#[test]
+fn threads_that_disagree_leave_the_object_unknown() {
+    let l = lifecycle();
+    let a = 0x40_0000u64;
+    let oa = object(l.vt);
+    let (sa, sb) = (0x30_0000u64, 0x31_0000u64);
+    let stack_a = stack(&[l.ctor_ret, a]);
+    let stack_b = stack(&[l.dtor_ret, a]);
+    let regions = [
+        (a, oa.as_slice()),
+        (sa, stack_a.as_slice()),
+        (sb, stack_b.as_slice()),
+    ];
+    let walked = heaps(vec![block(a, 0x20, BlockState::Busy)]);
+    let threads = [
+        ThreadRoots::new(1, 8, (sa, sa + 0x10)).with_context(sa, vec![]),
+        ThreadRoots::new(2, 8, (sb, sb + 0x10)).with_context(sb, vec![]),
+    ];
+    let census = run(&regions, &walked, &l.prepared, &threads, &l.code);
+    let o = census.objects.iter().find(|o| o.start == a).unwrap();
+    assert_eq!(o.state, "live");
+    assert!(o.proofs.contains(&"object.lifecycle.unknown"), "{o:?}");
+}
+
+/// A register holds the object as well as a stack word does.
+#[test]
+fn a_register_holds_the_object_for_its_thread() {
+    let l = lifecycle();
+    let a = 0x40_0000u64;
+    let oa = object(l.vt);
+    let s = 0x30_0000u64;
+    let bytes = stack(&[l.dtor_ret, 0]);
+    let regions = [(a, oa.as_slice()), (s, bytes.as_slice())];
+    let walked = heaps(vec![block(a, 0x20, BlockState::Busy)]);
+    let threads = [ThreadRoots::new(1, 8, (s, s + 0x10)).with_context(s, vec![0, a])];
+    let census = run(&regions, &walked, &l.prepared, &threads, &l.code);
+    let o = census.objects.iter().find(|o| o.start == a).unwrap();
+    assert_eq!(o.state, "in_destruction");
+    assert!(o.proofs.contains(&"object.reach.register"), "{o:?}");
+}
+
+#[test]
+fn write_facts_names_each_refusal_by_its_code() {
+    let census = Census {
+        status: "ok",
+        candidates: 0,
+        unverified: 0,
+        objects: Vec::new(),
+        words: Vec::new(),
+        refusals: vec![refused(
+            CENSUS_STACK_UNBOUNDED,
+            "thread 7 32-bit stack",
+            "x",
+        )],
+    };
+    let mut out = String::new();
+    write_facts(&mut out, &census);
+    assert_eq!(
+        out,
+        "census\tok\t0\t0\ncrefusal\tPE0191\tthread 7 32-bit stack\n"
+    );
+}

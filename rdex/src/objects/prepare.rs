@@ -1,0 +1,540 @@
+//! What the census takes out of the modules before it reads a word of data:
+//! the vftable heads, the sections, the functions, the stores of each head
+//! and the destructors.
+//!
+//! Everything here reads code and read-only data through a [`MemoryTrait`],
+//! so a dump that did not capture a module's pages is answered from the
+//! module's file when the caller hands [`crate::MinidumpLoader::memory_with_disk_images`].
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use iced_x86::{Decoder, DecoderOptions, FlowControl};
+use remu64::memory::MemoryTrait;
+
+use super::{FunctionSpan, ImageSpan, ImageTypes, Prepared, VftableHead, VptrStore};
+use crate::cancel::{Cancelled, Checkpoint};
+use crate::rtti::{TypeInfo, VTableKind};
+
+const EXECUTE: u32 = 0x2000_0000;
+const WRITE: u32 = 0x8000_0000;
+
+/// How many direct calls below a vftable's first slot are still the
+/// destructor: the scalar deleting destructor (depth 0), the class's
+/// destructor it calls (1), a base's destructor that one calls without
+/// inlining (2, a `/Od` build), and a base of that base (3).
+const DESTRUCTOR_DEPTH: usize = 3;
+/// The bytes of one destructor decoded for its calls.
+const DESTRUCTOR_BYTES: usize = 0x400;
+/// The most functions the destructor walk visits, over every module.
+const MAX_DESTRUCTOR_FUNCTIONS: usize = 1 << 16;
+/// `jmp` thunks followed to a function's body: an incremental-linking
+/// thunk, then a forwarding one.
+const THUNK_HOPS: usize = 2;
+/// The bytes read at a time from a section.
+const PAGE: u64 = 0x1000;
+
+/// The heads, the sections, the functions, the stores and the destructors
+/// of `images`, reading their code through `code`.
+#[must_use]
+pub fn prepare(images: &[ImageTypes<'_>], code: &dyn MemoryTrait) -> Prepared {
+    prepare_under(images, code, &Checkpoint::never()).unwrap_or_default()
+}
+
+pub(crate) fn prepare_under(
+    images: &[ImageTypes<'_>],
+    code: &dyn MemoryTrait,
+    checkpoint: &Checkpoint<'_>,
+) -> Result<Prepared, Cancelled> {
+    let mut heads = Vec::new();
+    for image in images {
+        heads.extend(heads_of(image.types));
+    }
+    heads.sort_by_key(|h| (h.head, h.width));
+    heads.dedup_by_key(|h| (h.head, h.width));
+    let mut spans = Vec::new();
+    let mut functions = Vec::new();
+    for image in images {
+        checkpoint.check()?;
+        spans.extend(sections(image.base, image.size, code));
+        functions.extend_from_slice(image.functions);
+    }
+    spans.sort_by_key(|s| s.start);
+    functions.sort_by_key(|f| (f.start, f.owner));
+    functions.dedup_by_key(|f| f.start);
+    let destructors = destructors(&heads, &spans, code, checkpoint)?;
+    let mut prepared = Prepared {
+        heads,
+        stores: Vec::new(),
+        spans,
+        functions,
+        destructors,
+    };
+    prepared.stores = find_stores(&prepared, code, checkpoint)?;
+    Ok(prepared)
+}
+
+/// The heads [`prepare`] would take from `info` alone.
+#[must_use]
+pub fn heads_of(info: &TypeInfo) -> Vec<VftableHead> {
+    let width: u8 = if info.is_64_bit { 8 } else { 4 };
+    let mut by_class: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    for (i, vt) in info.vtables.iter().enumerate() {
+        if !matches!(vt.kind, VTableKind::Complete) {
+            continue;
+        }
+        let Some(class) = vt.class else { continue };
+        by_class.entry(class.0).or_default().push(i);
+    }
+    let mut out = Vec::new();
+    for indexes in by_class.values() {
+        let tables = u16::try_from(indexes.len()).unwrap_or(u16::MAX);
+        let Some(first) = indexes
+            .iter()
+            .copied()
+            .min_by_key(|&i| (info.vtables[i].subobject_offset, info.vtables[i].va))
+        else {
+            continue;
+        };
+        let class_key = info.vtables[first].va;
+        for &i in indexes {
+            let vt = &info.vtables[i];
+            out.push(VftableHead {
+                head: vt.va,
+                class_key,
+                offset: vt.subobject_offset,
+                cd_offset: vt.constructor_displacement.unwrap_or(0),
+                width,
+                class_tables: tables,
+                slot0: vt.slots.first().map(|s| s.va).unwrap_or(0),
+            });
+        }
+    }
+    out
+}
+
+impl Prepared {
+    /// The function `address` is in, by its first byte: the function whose
+    /// start is the nearest at or below `address` in the same executable
+    /// section, and whose extent, when the map measured one, holds it.
+    /// `None` for an address in no executable section or past a measured
+    /// extent.
+    #[must_use]
+    pub fn function_of(&self, address: u64) -> Option<u64> {
+        let span = self
+            .spans
+            .iter()
+            .find(|s| s.executable && s.start <= address && address < s.end)?;
+        let i = self.functions.partition_point(|f| f.start <= address);
+        let f = self.functions.get(i.checked_sub(1)?)?;
+        if f.start < span.start || f.end.is_some_and(|end| address >= end) {
+            return None;
+        }
+        Some(f.owner)
+    }
+
+    /// Whether `function` (a start [`function_of`](Self::function_of)
+    /// answers) is a destructor: reached from a vftable's first slot.
+    #[must_use]
+    pub fn is_destructor(&self, function: u64) -> bool {
+        self.destructors.binary_search(&function).is_ok()
+    }
+}
+
+/// Every function reached from a vftable's first slot within
+/// [`DESTRUCTOR_DEPTH`] direct calls, past `jmp` thunks, in an executable
+/// section of the modules: the destructors. Sorted.
+fn destructors(
+    heads: &[VftableHead],
+    spans: &[ImageSpan],
+    code: &dyn MemoryTrait,
+    checkpoint: &Checkpoint<'_>,
+) -> Result<Vec<u64>, Cancelled> {
+    let executable = |a: u64| {
+        spans
+            .iter()
+            .any(|s| s.executable && s.start <= a && a < s.end)
+    };
+    let mut seen = BTreeSet::new();
+    let mut frontier: Vec<(u64, u8, usize)> = heads
+        .iter()
+        .filter(|h| h.slot0 != 0)
+        .map(|h| (h.slot0, h.width, 0))
+        .collect();
+    frontier.sort_unstable();
+    frontier.dedup();
+    let mut stride = checkpoint.stride(256);
+    while let Some((at, width, depth)) = frontier.pop() {
+        if stride.tick() {
+            return Err(Cancelled);
+        }
+        if seen.len() >= MAX_DESTRUCTOR_FUNCTIONS {
+            break;
+        }
+        let entry = through_thunks(at, width, code);
+        if !executable(entry) || !seen.insert(entry) {
+            continue;
+        }
+        if depth >= DESTRUCTOR_DEPTH {
+            continue;
+        }
+        for target in direct_calls(entry, width, code) {
+            if executable(target) {
+                frontier.push((target, width, depth + 1));
+            }
+        }
+    }
+    Ok(seen.into_iter().collect())
+}
+
+fn bitness(width: u8) -> u32 {
+    if width == 8 { 64 } else { 32 }
+}
+
+/// `at`, past up to [`THUNK_HOPS`] direct `jmp`s.
+fn through_thunks(mut at: u64, width: u8, code: &dyn MemoryTrait) -> u64 {
+    for _ in 0..THUNK_HOPS {
+        let bytes = read_up_to(code, at, 16);
+        let mut decoder = Decoder::with_ip(bitness(width), &bytes, at, DecoderOptions::NONE);
+        if !decoder.can_decode() {
+            break;
+        }
+        let insn = decoder.decode();
+        if insn.is_invalid()
+            || insn.flow_control() != FlowControl::UnconditionalBranch
+            || !insn.is_jmp_short_or_near()
+        {
+            break;
+        }
+        at = insn.near_branch_target();
+    }
+    at
+}
+
+/// The targets of the direct calls in the first [`DESTRUCTOR_BYTES`] of
+/// the function at `entry`, decoded straight on until its first `ret` or
+/// `int3`, and of a `jmp` out of that range (a tail call), where decoding
+/// stops.
+fn direct_calls(entry: u64, width: u8, code: &dyn MemoryTrait) -> Vec<u64> {
+    let bytes = read_up_to(code, entry, DESTRUCTOR_BYTES);
+    let end = entry + bytes.len() as u64;
+    let mut decoder = Decoder::with_ip(bitness(width), &bytes, entry, DecoderOptions::NONE);
+    let mut out = Vec::new();
+    while decoder.can_decode() {
+        let insn = decoder.decode();
+        if insn.is_invalid() {
+            break;
+        }
+        match insn.flow_control() {
+            FlowControl::Call if insn.is_call_near() => out.push(insn.near_branch_target()),
+            FlowControl::UnconditionalBranch if insn.is_jmp_short_or_near() => {
+                let target = insn.near_branch_target();
+                if target < entry || target >= end {
+                    out.push(target);
+                    break;
+                }
+            }
+            FlowControl::Return | FlowControl::Interrupt => break,
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Whether the instruction that ends at `address` is a call: the test a
+/// return address passes and a code pointer kept for another reason does
+/// not.
+pub(super) fn follows_call(address: u64, width: u8, code: &dyn MemoryTrait) -> bool {
+    // Each length reads its own window: a call at a section's first byte
+    // has no readable byte before it.
+    (2..=7usize).any(|len| {
+        let Some(from) = address.checked_sub(len as u64) else {
+            return false;
+        };
+        let bytes = read_up_to(code, from, len);
+        if bytes.len() < len {
+            return false;
+        }
+        let mut decoder = Decoder::with_ip(bitness(width), &bytes, from, DecoderOptions::NONE);
+        let insn = decoder.decode();
+        !insn.is_invalid()
+            && insn.len() == len
+            && matches!(
+                insn.flow_control(),
+                FlowControl::Call | FlowControl::IndirectCall
+            )
+    })
+}
+
+/// Up to `len` bytes from `address`, a page at a time, stopping at the
+/// first page `code` cannot read.
+pub(super) fn read_up_to(code: &dyn MemoryTrait, address: u64, len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len.min(PAGE as usize * 4));
+    let mut at = address;
+    let end = address.saturating_add(len as u64);
+    while at < end {
+        let page_end = (at | (PAGE - 1)).saturating_add(1).min(end);
+        let n = usize::try_from(page_end - at).unwrap_or(0);
+        let start = out.len();
+        out.resize(start + n, 0);
+        if code.read(at, &mut out[start..]).is_err() {
+            out.truncate(start);
+            break;
+        }
+        at = page_end;
+    }
+    out
+}
+
+fn sections(base: u64, size: u64, code: &dyn MemoryTrait) -> Vec<ImageSpan> {
+    let dos = read_up_to(code, base, 0x40);
+    if dos.len() < 0x40 || dos[0] != b'M' || dos[1] != b'Z' {
+        return Vec::new();
+    }
+    let lfanew = u64::from(u32::from_le_bytes([
+        dos[0x3c], dos[0x3d], dos[0x3e], dos[0x3f],
+    ]));
+    let pe = read_up_to(code, base.saturating_add(lfanew), 0x18);
+    if pe.len() < 0x18 || &pe[..4] != b"PE\0\0" {
+        return Vec::new();
+    }
+    let nsections = u64::from(u16::from_le_bytes([pe[6], pe[7]]));
+    let opt = u64::from(u16::from_le_bytes([pe[20], pe[21]]));
+    if nsections > 96 || opt > 0x1000 {
+        return Vec::new();
+    }
+    let table = base + lfanew + 0x18 + opt;
+    let rows = read_up_to(code, table, nsections as usize * 40);
+    let mut out = Vec::new();
+    for row in rows.chunks_exact(40) {
+        let virtual_size = u64::from(u32::from_le_bytes([row[8], row[9], row[10], row[11]]));
+        let virtual_addr = u64::from(u32::from_le_bytes([row[12], row[13], row[14], row[15]]));
+        let chars = u32::from_le_bytes([row[36], row[37], row[38], row[39]]);
+        let start = base.saturating_add(virtual_addr);
+        let end = start
+            .saturating_add(virtual_size.max(1))
+            .min(base.saturating_add(size));
+        if end > start {
+            out.push(ImageSpan {
+                start,
+                end,
+                executable: chars & EXECUTE != 0,
+                writable: chars & WRITE != 0,
+            });
+        }
+    }
+    out
+}
+
+/// Every store of a head in an executable section: x64 `lea r64, [rip+head]`,
+/// x86 `mov r32, head` and `mov dword [r32(+disp8)], head`.
+fn find_stores(
+    prepared: &Prepared,
+    code: &dyn MemoryTrait,
+    checkpoint: &Checkpoint<'_>,
+) -> Result<Vec<VptrStore>, Cancelled> {
+    let mut by_width: BTreeMap<u8, BTreeMap<u64, usize>> = BTreeMap::new();
+    for (i, head) in prepared.heads.iter().enumerate() {
+        by_width.entry(head.width).or_default().insert(head.head, i);
+    }
+    let heads64 = by_width.get(&8);
+    let heads32 = by_width.get(&4);
+    let mut stores = Vec::new();
+    let mut push = |at: u64, index: usize| {
+        let function = prepared.function_of(at);
+        stores.push(VptrStore {
+            at,
+            head: prepared.heads[index].head,
+            destructor: function.is_some_and(|f| prepared.is_destructor(f)),
+        });
+    };
+    for span in prepared.spans.iter().filter(|s| s.executable) {
+        checkpoint.check()?;
+        let len = usize::try_from(span.end - span.start)
+            .unwrap_or(0)
+            .min(crate::limits::MAX_IMAGE_SIZE as usize);
+        let bytes = read_up_to(code, span.start, len);
+        let mut i = 0;
+        while i + 7 < bytes.len() {
+            let rex = bytes[i];
+            if (0x48..=0x4f).contains(&rex) && bytes[i + 1] == 0x8d && bytes[i + 2] & 0xc7 == 0x05 {
+                let disp =
+                    i32::from_le_bytes([bytes[i + 3], bytes[i + 4], bytes[i + 5], bytes[i + 6]]);
+                let next = span.start + i as u64 + 7;
+                let target = next.wrapping_add(i64::from(disp) as u64);
+                if let Some(&index) = heads64.and_then(|m| m.get(&target)) {
+                    push(span.start + i as u64, index);
+                }
+            }
+            if let Some(heads32) = heads32 {
+                // `mov r32, imm32` loads the vftable before storing it.
+                if (0xb8..=0xbf).contains(&bytes[i]) {
+                    let imm = u64::from(u32::from_le_bytes([
+                        bytes[i + 1],
+                        bytes[i + 2],
+                        bytes[i + 3],
+                        bytes[i + 4],
+                    ]));
+                    if let Some(&index) = heads32.get(&imm) {
+                        push(span.start + i as u64, index);
+                    }
+                }
+                if bytes[i] == 0xc7 {
+                    let modrm = bytes[i + 1];
+                    let (mode, reg, rm) = (modrm >> 6, (modrm >> 3) & 7, modrm & 7);
+                    let imm_at = match (reg, mode) {
+                        (0, 0) if rm != 4 && rm != 5 => 2,
+                        (0, 1) if rm != 4 => 3,
+                        _ => 0,
+                    };
+                    if imm_at != 0 && i + imm_at + 4 <= bytes.len() {
+                        let imm = u64::from(u32::from_le_bytes([
+                            bytes[i + imm_at],
+                            bytes[i + imm_at + 1],
+                            bytes[i + imm_at + 2],
+                            bytes[i + imm_at + 3],
+                        ]));
+                        if let Some(&index) = heads32.get(&imm) {
+                            push(span.start + i as u64, index);
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    stores.sort_by_key(|s| (s.at, s.head));
+    stores.dedup_by_key(|s| (s.at, s.head));
+    Ok(stores)
+}
+
+/// A function map's functions as the census's spans: each function's
+/// measured extent (or its start alone), and each chained fragment as a
+/// span of its own owned by the function.
+#[must_use]
+pub fn function_spans(map: &crate::function_map::FunctionMap) -> Vec<FunctionSpan> {
+    let base = map.base();
+    let mut out = Vec::new();
+    for f in map.functions() {
+        let owner = base + u64::from(f.start);
+        let (start, end) = match &f.extent {
+            Some(extent) => (
+                base + u64::from(extent.start.min(f.start)),
+                Some(base + u64::from(extent.end)),
+            ),
+            None => (owner, None),
+        };
+        out.push(FunctionSpan { start, end, owner });
+        for fragment in &f.fragments {
+            out.push(FunctionSpan {
+                start: base + u64::from(fragment.start),
+                end: Some(base + u64::from(fragment.end)),
+                owner,
+            });
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use remu64::memory::{MemoryTrait, OwnedMemory, Permission};
+
+    use super::*;
+
+    const TEXT: u64 = 0x20_0000;
+
+    fn text(bytes: &[u8]) -> OwnedMemory {
+        let mut memory = OwnedMemory::new();
+        memory.map(TEXT, 0x1000, Permission::ALL).unwrap();
+        memory.write(TEXT, bytes).unwrap();
+        memory
+    }
+
+    fn rel32(from_end: u64, to: u64) -> [u8; 4] {
+        (to.wrapping_sub(from_end) as u32).to_le_bytes()
+    }
+
+    /// slot0 is an incremental-linking `jmp` to the scalar deleting
+    /// destructor, which calls the class's destructor, which calls its
+    /// base's: all three are destructors, the thunk is not a function of
+    /// its own, and a function only the constructor calls is not one.
+    #[test]
+    fn the_destructor_walk_follows_thunks_and_direct_calls() {
+        let thunk = TEXT;
+        let deleting = TEXT + 0x10;
+        let dtor = TEXT + 0x40;
+        let base_dtor = TEXT + 0x80;
+        let ctor = TEXT + 0xc0;
+        let unrelated = TEXT + 0x100;
+        let mut b = vec![0xccu8; 0x200];
+        b[0] = 0xe9;
+        b[1..5].copy_from_slice(&rel32(thunk + 5, deleting));
+        let o = (deleting - TEXT) as usize;
+        b[o] = 0xe8;
+        b[o + 1..o + 5].copy_from_slice(&rel32(deleting + 5, dtor));
+        b[o + 5] = 0xc3;
+        let o = (dtor - TEXT) as usize;
+        b[o] = 0xe8;
+        b[o + 1..o + 5].copy_from_slice(&rel32(dtor + 5, base_dtor));
+        b[o + 5] = 0xc3;
+        b[(base_dtor - TEXT) as usize] = 0xc3;
+        let o = (ctor - TEXT) as usize;
+        b[o] = 0xe8;
+        b[o + 1..o + 5].copy_from_slice(&rel32(ctor + 5, unrelated));
+        b[o + 5] = 0xc3;
+        b[(unrelated - TEXT) as usize] = 0xc3;
+        let memory = text(&b);
+        let mut h = VftableHead::primary(0x10_0000, 8);
+        h.slot0 = thunk;
+        let spans = [ImageSpan {
+            start: TEXT,
+            end: TEXT + 0x200,
+            executable: true,
+            writable: false,
+        }];
+        let found = destructors(&[h], &spans, &memory, &Checkpoint::never()).unwrap();
+        assert_eq!(found, vec![deleting, dtor, base_dtor]);
+    }
+
+    #[test]
+    fn a_return_address_follows_a_direct_or_an_indirect_call() {
+        // call rel32; call qword [rip+0]; call rax; nop
+        let b = [
+            0xe8, 0, 0, 0, 0, //
+            0xff, 0x15, 0, 0, 0, 0, //
+            0xff, 0xd0, //
+            0x90, 0x90,
+        ];
+        let memory = text(&b);
+        assert!(
+            follows_call(TEXT + 5, 8, &memory),
+            "a call at the section's first byte"
+        );
+        assert!(follows_call(TEXT + 11, 8, &memory));
+        assert!(follows_call(TEXT + 13, 8, &memory));
+        assert!(!follows_call(TEXT + 14, 8, &memory));
+        assert!(!follows_call(TEXT + 3, 8, &memory));
+    }
+
+    #[test]
+    fn a_function_is_the_nearest_start_in_its_section_within_its_extent() {
+        let prepared = Prepared {
+            spans: vec![ImageSpan {
+                start: TEXT,
+                end: TEXT + 0x1000,
+                executable: true,
+                writable: false,
+            }],
+            functions: vec![
+                FunctionSpan::new(TEXT + 0x10, Some(TEXT + 0x20)),
+                FunctionSpan::new(TEXT + 0x40, None),
+            ],
+            ..Prepared::default()
+        };
+        assert_eq!(prepared.function_of(TEXT + 0x18), Some(TEXT + 0x10));
+        assert_eq!(prepared.function_of(TEXT + 0x28), None, "past the extent");
+        assert_eq!(prepared.function_of(TEXT + 0x400), Some(TEXT + 0x40));
+        assert_eq!(prepared.function_of(TEXT + 0x08), None);
+        assert_eq!(prepared.function_of(TEXT + 0x2000), None, "no section");
+    }
+}

@@ -369,12 +369,17 @@ fn census_region(input: &[u8], heaps: &rdex::dump_heap::DumpHeaps) {
         at += 8;
     }
     let prepared = rdex::objects::Prepared::from_heads(heads);
+    // The region is also one thread's stack, its pointer named by the
+    // first byte, so the stack paths read hostile words too.
+    let end = HEAP_REGION_BASE + stream.len() as u64;
+    let sp = HEAP_REGION_BASE + u64::from(input.first().copied().unwrap_or(0)) * 8;
+    let threads = [
+        rdex::objects::ThreadRoots::new(1, 8, (HEAP_REGION_BASE, end))
+            .with_context(sp, vec![sp, end]),
+    ];
+    let code = remu64::memory::OwnedMemory::<4096>::new();
     let _ = rdex::objects::census(&rdex::objects::CensusInput::new(
-        &regions,
-        heaps,
-        &prepared,
-        &[],
-        &[],
+        &regions, heaps, &prepared, &threads, &code,
     ));
 }
 
