@@ -14,7 +14,14 @@
  * - virtual inheritance (a diamond over a virtual base);
  * - one thread parked inside a constructor and one inside a destructor
  *   (each inside the base's, so the object holds the base's vptr);
- * - leaked objects, referenced from nowhere.
+ * - leaked objects, referenced from nowhere;
+ * - the code review's counter-examples (task K2, stage RED), each with
+ *   classes of its own: an inline constructor that finished in a parked
+ *   frame, two objects of one class on one thread, a vftable whose first
+ *   slot is not the destructor, a destructor that constructs, a vftable
+ *   compared and never stored, an array whose element has a polymorphic
+ *   member, a header pointing at a live member, and an MI object copied
+ *   into a byte buffer (a decoy).
  *
  * Every record is taken into static storage before the heap walk; the
  * witness formats nothing until it is released (heap_witness.c). Every
@@ -26,6 +33,7 @@
  */
 #include <new>
 #include <string.h>
+#include <typeinfo>
 #include "objects.h"
 
 WitnessVftable witness_vftables[WITNESS_MAX_OBJECTS];
@@ -347,7 +355,7 @@ template <class T> __declspec(noinline) void leak() {
 }
 
 /* Task K2: an array from new[], its elements, and the count cookie. */
-template <class T> __declspec(noinline) void array_of(int count) {
+template <class T> __declspec(noinline) T *array_of(int count) {
     T *a = new T[count];
     kept[kept_count++] = a;
     const char *raw = reinterpret_cast<const char *>(a);
@@ -364,6 +372,7 @@ template <class T> __declspec(noinline) void array_of(int count) {
     }
     for (int i = 0; i < count; i++)
         live_as(&a[i], "array", "live", "referenced", has_cookie ? cookie : static_cast<const void *>(raw), i);
+    return a;
 }
 
 /* Task K2: a UE-style pool, one big process-heap block with a header and
@@ -460,6 +469,338 @@ __declspec(noinline) void start_lifecycle_threads() {
     if (b) CloseHandle(b);
 }
 
+/* ---- Task K2, stage RED: the code review's counter-examples -------------
+ *
+ * Each case has classes of its own, so the truth of the cases above stays
+ * as it was. Every thread here is started, records its objects and parks
+ * before the next one starts (the records are not shared safely), and
+ * waits on g_never like the lifecycle threads. Nothing here writes code:
+ * the shapes are whatever MSVC makes of ordinary C++, and which mechanism
+ * each build produced is read from its disassembly, not assumed. */
+
+HANDLE g_red_ready[5];
+
+/* Signal `ready` and wait forever: the frames below this one are parked. */
+__declspec(noinline) void park_here(HANDLE ready) {
+    SetEvent(ready);
+    WaitForSingleObject(g_never, INFINITE);
+}
+
+/* 1. A constructor that may be inlined, finished in the frame that parks.
+ * Truth: the Widget2 is live (its construction is over). */
+struct Base2 {
+    static const char *const kName;
+    virtual ~Base2() {}
+    virtual int f() const { return a; }
+    int a = 1;
+};
+const char *const Base2::kName = "Base2";
+
+struct Widget2 : Base2 {
+    static const char *const kName;
+    Widget2() { w = 3; }
+    int f() const override { return w; }
+    volatile int w;
+};
+const char *const Widget2::kName = "Widget2";
+
+DWORD WINAPI inline_ctor_thread(void *) {
+    Widget2 *w = new Widget2();
+    live(w, "heap", "referenced");
+    park_here(g_red_ready[0]);
+    /* Used after the park, so the parked frame holds it. */
+    return static_cast<DWORD>(w->f());
+}
+
+/* 2. Two objects of one class on one thread: the first finished and held
+ * by the outer frame, the second parked inside its base's (not inlined)
+ * constructor. Truth: the first live, the second in construction. */
+struct Phase2 {
+    static const char *const kName;
+    Phase2();
+    virtual ~Phase2() {}
+    virtual int phase() const { return p; }
+    int p = 1;
+};
+const char *const Phase2::kName = "Phase2";
+
+struct Built2 : Phase2 {
+    static const char *const kName;
+    Built2() { b = 2; }
+    int phase() const override { return b; }
+    volatile int b = 2;
+};
+const char *const Built2::kName = "Built2";
+
+volatile DWORD g_two_tid;
+volatile LONG g_two_park;
+
+__declspec(noinline) Phase2::Phase2() {
+    if (g_two_park && GetCurrentThreadId() == g_two_tid) {
+        live_as(static_cast<const Built2 *>(this), "heap", "in_construction", "referenced", nullptr, -1);
+        park_here(g_red_ready[1]);
+    }
+}
+
+__declspec(noinline) Built2 *second_built2() { return new Built2(); }
+
+DWORD WINAPI two_objects_thread(void *) {
+    g_two_tid = GetCurrentThreadId();
+    Built2 *done = new Built2();
+    live(done, "heap", "referenced");
+    g_two_park = 1;
+    Built2 *second = second_built2();
+    return static_cast<DWORD>(done->phase() + second->phase());
+}
+
+/* 3. A vftable whose first slot is not the destructor: the thread parks two
+ * direct calls inside run() (slot 0), holding the Runner, while a Note a
+ * helper constructed (and returned from) lives in run()'s frame, and a
+ * second Note run() constructed itself (its implicit constructor inlined
+ * where the compiler inlines: a Note vptr store inside slot 0's function).
+ * Truth: all three live. */
+struct Runner {
+    static const char *const kName;
+    virtual void run();
+    virtual ~Runner() {}
+    volatile int n = 4;
+};
+const char *const Runner::kName = "Runner";
+
+struct Note {
+    static const char *const kName;
+    virtual ~Note() {}
+    virtual int note() const { return v; }
+    int v = 9;
+};
+const char *const Note::kName = "Note";
+
+__declspec(noinline) Note *construct_note(void *at) { return new (at) Note(); }
+
+__declspec(noinline) void runner_inner(Runner *r) {
+    park_here(g_red_ready[2]);
+    r->n += 1;
+}
+
+__declspec(noinline) void runner_outer(Runner *r) {
+    runner_inner(r);
+    r->n += 2;
+}
+
+__declspec(noinline) void Runner::run() {
+    alignas(Note) unsigned char storage[sizeof(Note)];
+    Note *note = construct_note(storage);
+    live(note, "stack", "self");
+    Note direct;
+    live(&direct, "stack", "self");
+    runner_outer(this);
+    n += note->note() + direct.note();
+    note->~Note();
+}
+
+DWORD WINAPI runner_thread(void *) {
+    Runner *r = new Runner();
+    live(r, "heap", "referenced");
+    r->run();
+    return static_cast<DWORD>(r->n);
+}
+
+/* 4. A destructor that constructs: ~Holder2 makes a Logger on its stack,
+ * and Logger's constructor parks the chosen thread. Truth: the Holder2 in
+ * destruction, the Logger in construction. The Holder2's address reaches
+ * the constructor encoded, so no plain pointer to it is added. */
+struct Logger {
+    static const char *const kName;
+    Logger();
+    virtual ~Logger() {}
+    virtual int lines() const { return l; }
+    int l = 0;
+};
+const char *const Logger::kName = "Logger";
+
+struct Holder2 {
+    static const char *const kName;
+    virtual ~Holder2();
+    virtual int h() const { return x; }
+    volatile int x = 2;
+};
+const char *const Holder2::kName = "Holder2";
+
+volatile DWORD g_logger_tid;
+ULONG_PTR g_holder2_enc;
+
+__declspec(noinline) Logger::Logger() {
+    if (g_logger_tid && GetCurrentThreadId() == g_logger_tid) {
+        live_as(this, "stack", "in_construction", "self", nullptr, -1);
+        const Holder2 *dying = reinterpret_cast<const Holder2 *>(WITNESS_DEC(g_holder2_enc));
+        live_as(dying, "heap", "in_destruction", "referenced", nullptr, -1);
+        park_here(g_red_ready[3]);
+    }
+}
+
+__declspec(noinline) Holder2::~Holder2() {
+    Logger l;
+    x = l.lines();
+}
+
+DWORD WINAPI holder2_thread(void *arg) {
+    g_logger_tid = GetCurrentThreadId();
+    delete static_cast<Holder2 *>(arg);
+    return 0;
+}
+
+/* 5. A vftable compared and never stored: a Final5 made elsewhere, tested
+ * with typeid and dynamic_cast against its final class and called through
+ * it, in the frame that parks. MSVC may or may not compare the vptr with
+ * the vftable's address; the disassembly says which. Truth: live. */
+struct Base5 {
+    static const char *const kName;
+    virtual ~Base5() {}
+    virtual int f() const { return 1; }
+    int a = 1;
+};
+const char *const Base5::kName = "Base5";
+
+struct Final5 final : Base5 {
+    static const char *const kName;
+    int f() const override { return b; }
+    int b = 2;
+};
+const char *const Final5::kName = "Final5";
+
+__declspec(noinline) Base5 *make_final5() { return new Final5(); }
+
+DWORD WINAPI final_thread(void *) {
+    Base5 *p = make_final5();
+    live(static_cast<Final5 *>(p), "heap", "referenced");
+    int k = typeid(*p) == typeid(Final5) ? 1 : 0;
+    Final5 *q = dynamic_cast<Final5 *>(p);
+    if (q) k += q->f();
+    park_here(g_red_ready[4]);
+    return static_cast<DWORD>(k + p->f() + (q ? q->f() : 0));
+}
+
+/* 6. An array whose element has a polymorphic member. */
+struct Member {
+    static const char *const kName;
+    virtual ~Member() {}
+    virtual int m() const { return k; }
+    int k = 6;
+};
+const char *const Member::kName = "Member";
+
+struct Cell {
+    static const char *const kName;
+    virtual ~Cell() {}
+    virtual int c() const { return m.m() + z; }
+    int z = 1;
+    Member m;
+};
+const char *const Cell::kName = "Cell";
+
+/* 7. A header pointing at a live member: Holder3 is not polymorphic, its
+ * first word points at its second Item. */
+struct Item {
+    static const char *const kName;
+    virtual ~Item() {}
+    virtual int item() const { return i; }
+    int i = 7;
+};
+const char *const Item::kName = "Item";
+
+struct Holder3 {
+    Item *current;
+    Item items[2];
+};
+
+__declspec(noinline) void make_holder3() {
+    Holder3 *h = new Holder3();
+    h->current = &h->items[1];
+    kept[kept_count++] = h;
+    live_as(&h->items[0], "embedded", "live", "embedded", h, -1);
+    live_as(&h->items[1], "embedded", "live", "embedded", h, -1);
+}
+
+/* 8. An MI object copied byte for byte into a heap byte buffer larger than
+ * it, at offset 16: vptr words that are data, not an object. Each copied
+ * vptr word is a decoy. */
+__declspec(noinline) void make_copy_decoy() {
+    const ULONG_PTR at = 16;
+    const ULONG_PTR bytes = at + sizeof(Gadget) + 64;
+    char *buf = new char[bytes];
+    memset(buf, 0, bytes);
+    memcpy(buf + at, &g_gadget, sizeof(Gadget));
+    kept[kept_count++] = buf;
+    ULONG_PTR offsets[WITNESS_MAX_VFPTRS];
+    int n = vfptrs_of(&g_gadget, offsets);
+    for (int i = 0; i < n && witness_decoys_count < WITNESS_MAX_OBJECTS; i++) {
+        WitnessDecoy *d = &witness_decoys[witness_decoys_count++];
+        d->address = WITNESS_ENC(buf + at + offsets[i]);
+        d->value = WITNESS_ENC(word_at(buf + at, offsets[i]));
+        d->cls = Gadget::kName;
+    }
+}
+
+static Chain base2_chain[] = {{"Base2"}};
+static Chain widget2_chain[] = {{"Widget2", "Base2"}};
+static Chain phase2_chain[] = {{"Phase2"}};
+static Chain built2_chain[] = {{"Built2", "Phase2"}};
+static Chain runner_chain[] = {{"Runner"}};
+static Chain note_chain[] = {{"Note"}};
+static Chain logger_chain[] = {{"Logger"}};
+static Chain holder2_chain[] = {{"Holder2"}};
+static Chain base5_chain[] = {{"Base5"}};
+static Chain final5_chain[] = {{"Final5", "Base5"}};
+static Chain member_chain[] = {{"Member"}};
+static Chain cell_chain[] = {{"Cell"}};
+static Chain item_chain[] = {{"Item"}};
+
+__declspec(noinline) void red_vftables() {
+    vftables_of<Base2>(base2_chain);
+    vftables_of<Widget2>(widget2_chain);
+    vftables_of<Phase2>(phase2_chain);
+    vftables_of<Built2>(built2_chain);
+    vftables_of<Runner>(runner_chain);
+    vftables_of<Note>(note_chain);
+    vftables_of<Logger>(logger_chain);
+    vftables_of<Holder2>(holder2_chain);
+    vftables_of<Base5>(base5_chain);
+    vftables_of<Final5>(final5_chain);
+    vftables_of<Member>(member_chain);
+    vftables_of<Cell>(cell_chain);
+    vftables_of<Item>(item_chain);
+}
+
+/* One thread at a time: started, parked, then the next. */
+__declspec(noinline) void start_one(LPTHREAD_START_ROUTINE body, void *arg, int slot) {
+    g_red_ready[slot] = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+    if (!g_red_ready[slot]) return;
+    HANDLE t = CreateThread(nullptr, 0, body, arg, 0, nullptr);
+    if (!t) return;
+    WaitForSingleObject(g_red_ready[slot], 30000);
+    CloseHandle(t);
+}
+
+__declspec(noinline) void start_red_threads() {
+    if (!g_never) return;
+    start_one(inline_ctor_thread, nullptr, 0);
+    start_one(two_objects_thread, nullptr, 1);
+    start_one(runner_thread, nullptr, 2);
+    Holder2 *dying = new Holder2();
+    g_holder2_enc = WITNESS_ENC(dying);
+    start_one(holder2_thread, dying, 3);
+    start_one(final_thread, nullptr, 4);
+}
+
+/* The heap cases: the array of Cells with their members, the Holder3, and
+ * the copied Gadget. */
+__declspec(noinline) void make_red_heap() {
+    Cell *cells = array_of<Cell>(3);
+    for (int i = 0; i < 3; i++) live_as(&cells[i].m, "embedded", "live", "embedded", &cells[i], -1);
+    make_holder3();
+    make_copy_decoy();
+}
+
 __declspec(noinline) int park_in_this_frame(int (*park)(void)) {
     Circle stack_circle;
     Widget stack_widget;
@@ -494,6 +835,7 @@ extern "C" int witness_objects_park(int (*park)(void)) {
     vftables_of<Holder>(holder_chain);
     vftables_of<Phase>(phase_chain);
     vftables_of<Built>(built_chain);
+    red_vftables();
     global("g_circle", &g_circle);
     global("g_widget", &g_widget);
     global("g_gadget", &g_gadget);
@@ -558,7 +900,10 @@ extern "C" int witness_objects_park(int (*park)(void)) {
         d->cls = Circle::kName;
     }
 
+    make_red_heap();
+
     start_lifecycle_threads();
+    start_red_threads();
 
     return park_in_this_frame(park);
 }

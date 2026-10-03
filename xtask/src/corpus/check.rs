@@ -617,7 +617,7 @@ fn process_report(
             let census = super::census::census(f, t);
             if census.present {
                 totals.compared(C_CENSUS, census.units());
-                for v in census.violations() {
+                for v in census.violations(is_full(&d.row)) {
                     totals
                         .flags
                         .push(format!("{process} {}: census: {v}", d.label));
@@ -1029,13 +1029,17 @@ fn injection_report(
         Injection::ChangeWord
         | Injection::DropModule
         | Injection::DropThread
-        | Injection::DropCensusObject => {
+        | Injection::DropCensusObject
+        | Injection::FlipCensusState
+        | Injection::FlipCensusClass => {
             // The truth's comparators run on a witness only; a real
             // process has neither the comparator nor the injection.
             let Some(t) = truth else { return };
             let comparator = match what {
                 Injection::ChangeWord => C_OBJECTS,
-                Injection::DropCensusObject => C_CENSUS,
+                Injection::DropCensusObject
+                | Injection::FlipCensusState
+                | Injection::FlipCensusClass => C_CENSUS,
                 _ => C_PROCESS,
             };
             let Some(i) = at("t0") else {
@@ -1069,6 +1073,14 @@ fn injection_report(
                 let missed =
                     |g: &crate::corpus::dumpfacts::Facts| super::census::census(g, t).missed();
                 moved(missed(&base.facts), missed(&f))
+            } else if matches!(
+                what,
+                Injection::FlipCensusState | Injection::FlipCensusClass
+            ) {
+                // One more wrong report: the strict judgement saw it.
+                let wrong =
+                    |g: &crate::corpus::dumpfacts::Facts| super::census::census(g, t).wrong_total();
+                moved(wrong(&base.facts), wrong(&f))
             } else {
                 moved(
                     compare::process(&base.facts, t).missing(),

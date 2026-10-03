@@ -51,6 +51,22 @@ The gate does not run either command. It runs these instead:
 - **Nothing was compared.** No comparator compared a single unit.
 - **A bound was exceeded.** A parked witness's full-memory writers
   disagree on more than 16 zero pages or 256 stack words.
+- **The census breaks the method** on a witness dump (task K2; strict
+  since stage RED, `violations` in `xtask/src/corpus/census.rs`):
+  - a wrong state or a wrong class, at any tier. A stale object must be
+    `at_least` the class its stale vptr names. Any `live` inside a freed
+    record that no live object starts at is wrong, whatever the block;
+  - the live state's precision below 99.5%;
+  - a freed object reported live;
+  - a decoy reported as an object;
+  - a lifecycle set apart as unknown in a dump whose census refused no
+    stack and no analysis (no `PE0191`, no `PE0194`);
+  - none of the compared objects found, unless a census refusal
+    (`PE0190`..`PE0194`) explains it;
+  - a `PE0190` naming the witness's executable in a full-memory dump.
+
+  Each wrong report and each missed object is listed with its witness
+  address (`WRONG`, `MISSED`).
 - **Under `--inject`**, any of:
   - an injection was skipped (each one is named);
   - an injection was not reported (each one is named);
@@ -225,3 +241,6 @@ difference:
 | a changed vptr word | objects |
 | a dropped module or thread | modules and threads |
 | a dropped manifest row | the matrix spec |
+| a dropped census object | census vs truth (an object missed) |
+| a flipped census state | census vs truth (a wrong report) |
+| a flipped census class | census vs truth (a wrong report) |

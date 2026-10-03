@@ -936,6 +936,8 @@ pub(crate) fn inject_truth(what: Injection, facts: &mut Facts, truth: &Truth) ->
             Some("dropped one of the truth's threads".to_string())
         }
         Injection::DropCensusObject => super::census::drop_matched_object(facts, truth),
+        Injection::FlipCensusState => super::census::flip_matched_state(facts, truth),
+        Injection::FlipCensusClass => super::census::flip_matched_class(facts, truth),
         _ => None,
     }
 }
@@ -963,10 +965,16 @@ pub(crate) enum Injection {
     ZeroStackWord,
     /// Task K2: one census object that matched a truth object dropped.
     DropCensusObject,
+    /// Task K2, stage RED: one census object judged right given a state
+    /// the truth does not give it.
+    FlipCensusState,
+    /// Task K2, stage RED: one census object judged right given another
+    /// class of the witness's, named exact.
+    FlipCensusClass,
 }
 
 impl Injection {
-    pub(crate) const ALL: [Injection; 12] = [
+    pub(crate) const ALL: [Injection; 14] = [
         Injection::DropBlock,
         Injection::FlipState,
         Injection::ZeroPage,
@@ -979,6 +987,8 @@ impl Injection {
         Injection::DropHeap,
         Injection::ZeroStackWord,
         Injection::DropCensusObject,
+        Injection::FlipCensusState,
+        Injection::FlipCensusClass,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -995,6 +1005,8 @@ impl Injection {
             Injection::DropHeap => "drop-heap",
             Injection::ZeroStackWord => "zero-stack-word",
             Injection::DropCensusObject => "drop-census-object",
+            Injection::FlipCensusState => "flip-census-state",
+            Injection::FlipCensusClass => "flip-census-class",
         }
     }
 
@@ -1111,7 +1123,9 @@ pub(crate) fn inject_where(
         Injection::ChangeWord
         | Injection::DropModule
         | Injection::DropThread
-        | Injection::DropCensusObject => None,
+        | Injection::DropCensusObject
+        | Injection::FlipCensusState
+        | Injection::FlipCensusClass => None,
     }
 }
 

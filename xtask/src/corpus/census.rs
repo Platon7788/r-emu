@@ -29,6 +29,20 @@
 //!   and tier again under that tier. Reachability changes no state, class
 //!   or start, so this measures labels only, and says how many moved.
 //!
+//! Every report is judged on its **state and its class** (task K2, stage
+//! RED: the comparator is strict):
+//!
+//! - at a truth object's start, the state must be the truth's and the class
+//!   the truth's class, named `exact`, or a class of its destructor chain,
+//!   named `at_least`;
+//! - inside a freed record, the only right state is `stale`, named
+//!   `at_least` (a destructor chain rewrites the vptr, so a stale object is
+//!   never `exact`), with the class the stale vptr names (the word the dump
+//!   holds at the report's start, mapped through the truth's vftables). A
+//!   `live` there is the error the method forbids, whatever the block's
+//!   state;
+//! - at a decoy, every report is wrong.
+//!
 //! Two cases are set apart by name rather than judged, and nothing else is:
 //!
 //! - **a freed record reused by a live object**: the witness freed an object
@@ -41,12 +55,17 @@
 //!   `object.lifecycle.unknown` (its thread's stack pointer is not in the
 //!   dump) whose truth state is `in_construction` or `in_destruction` is
 //!   neither right nor wrong (`lifecycle_unknown`). Any other state reported
-//!   for such an object is judged as usual.
+//!   for such an object is judged as usual. The excusal holds only in a
+//!   dump where the census itself refused a stack or its analysis
+//!   (`PE0191`, `PE0194`): anywhere else it is a violation.
 //!
 //! The census's own refusals (`crefusal`, `PE0190`..`PE0194`) are counted
 //! by code.
 //!
-//! Counts only: no address leaves this module.
+//! Counts, and for the witness only, the addresses of the wrong and missed
+//! reports (`wrong_at`, `missed_at`): a witness's addresses are the test's
+//! own, never a real process's. [`summary`], the line of a dump with no
+//! truth, stays counts only.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -174,6 +193,20 @@ pub(crate) struct CensusReport {
     /// or not), how its tier moves when the reach proofs are removed, by
     /// `from->to` (unchanged ones under `tier->tier`).
     pub reach_tier_moves: BTreeMap<String, usize>,
+    /// Census objects (any state) at a decoy's address.
+    pub decoys_as_objects: usize,
+    /// A `PE0190` names the witness's own executable: its classes were not
+    /// recovered.
+    pub witness_types_refused: bool,
+    /// Each wrong report: its address, what the census said and why it is
+    /// wrong (the witness's addresses only).
+    pub wrong_at: Vec<String>,
+    /// Each truth object compared and not found: its address, class,
+    /// storage and state.
+    pub missed_at: Vec<String>,
+    /// The starts of the reports judged right at a truth object's start:
+    /// what the flip injections change.
+    pub right_at: Vec<u64>,
 }
 
 impl CensusReport {
@@ -220,10 +253,36 @@ impl CensusReport {
         p
     }
 
-    /// The method's requirements this dump's census breaks, by name: the
-    /// proven tier below 100%, the live state below 99.5%, a freed object
-    /// reported live.
-    pub(crate) fn violations(&self) -> Vec<String> {
+    /// Wrong reports, of state or class, at every tier.
+    pub(crate) fn wrong_total(&self) -> usize {
+        self.precision.values().map(|p| p.wrong).sum()
+    }
+
+    /// Reports whose lifecycle was set apart (`object.lifecycle.unknown`).
+    pub(crate) fn lifecycle_excused(&self) -> usize {
+        self.precision.values().map(|p| p.lifecycle_unknown).sum()
+    }
+
+    /// Whether the census refused part of this dump by a code that can
+    /// explain finding nothing (`PE0190`..`PE0194`).
+    fn refused_any(&self) -> bool {
+        CENSUS_REFUSALS
+            .iter()
+            .any(|code| self.refusals.contains_key(*code))
+    }
+
+    /// The method's requirements this dump's census breaks, by name:
+    /// - a wrong state or class at any tier (the proven tier named apart);
+    /// - the live state's precision below 99.5%;
+    /// - a freed object reported live;
+    /// - a decoy reported as an object;
+    /// - a lifecycle set apart as unknown in a dump where the census refused
+    ///   no stack and no analysis (`PE0191`, `PE0194`);
+    /// - none of the compared truth objects found, unless a census refusal
+    ///   (`PE0190`..`PE0194`) says why;
+    /// - in a full-memory dump (`full_memory`), a `PE0190` naming the
+    ///   witness's own executable.
+    pub(crate) fn violations(&self, full_memory: bool) -> Vec<String> {
         let mut v = Vec::new();
         if !self.present {
             return v;
@@ -234,6 +293,13 @@ impl CensusReport {
                 "the proven tier is wrong {} times in {} (the method requires 100%)",
                 proven.wrong,
                 proven.right + proven.wrong
+            ));
+        }
+        let wrong = self.wrong_total();
+        if wrong > 0 {
+            v.push(format!(
+                "{wrong} report(s) of a wrong state or class, at any tier: {:?}",
+                self.wrong
             ));
         }
         let live = self.state_precision("live");
@@ -254,15 +320,39 @@ impl CensusReport {
                 self.stale.as_live
             ));
         }
-        if self.candidates > 0 && self.units() > 0 && self.found() == 0 {
+        if self.decoys_as_objects > 0 {
             v.push(format!(
-                "the census found none of the {} truth objects it could compare",
+                "{} decoy word(s) reported as an object",
+                self.decoys_as_objects
+            ));
+        }
+        let excused = self.lifecycle_excused();
+        if excused > 0
+            && !self.refusals.contains_key("PE0191")
+            && !self.refusals.contains_key("PE0194")
+        {
+            v.push(format!(
+                "{excused} lifecycle(s) set apart as unknown, but the census refused no stack and no analysis (no PE0191, no PE0194)"
+            ));
+        }
+        if self.units() > 0 && self.found() == 0 && !self.refused_any() {
+            v.push(format!(
+                "the census found none of the {} truth objects it could compare, and refused nothing that would say why",
                 self.units()
             ));
+        }
+        if full_memory && self.witness_types_refused {
+            v.push("a PE0190 names the witness's own executable in a full-memory dump".to_string());
         }
         v
     }
 }
+
+/// The census's refusal codes (`PE0190`..`PE0194`).
+pub(crate) const CENSUS_REFUSALS: [&str; 5] = ["PE0190", "PE0191", "PE0192", "PE0193", "PE0194"];
+
+/// The most addresses listed in `wrong_at` and in `missed_at`.
+const MAX_LISTED: usize = 128;
 
 /// The method's floor on the live state's precision on the witness.
 pub(crate) const LIVE_PRECISION_FLOOR: f64 = 0.995;
@@ -351,6 +441,21 @@ pub(crate) fn census(f: &Facts, t: &Truth) -> CensusReport {
     for (code, _) in &c.refusals {
         *r.refusals.entry(code.clone()).or_default() += 1;
     }
+    // The witness's own executable, by file name: the subject of a PE0190
+    // is the module's path.
+    let file_name = |path: &str| -> String {
+        path.rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(path)
+            .to_ascii_lowercase()
+    };
+    if let Some(image) = t.modules.iter().find(|m| m.base == t.image_base) {
+        let own = file_name(&image.path);
+        r.witness_types_refused = c
+            .refusals
+            .iter()
+            .any(|(code, subject)| code == "PE0190" && file_name(subject) == own);
+    }
     let live_at: BTreeMap<u64, &LiveObject> = t.objects.iter().map(|o| (o.address, o)).collect();
     // A freed record at a live object's start was reused by it (the heap
     // handed the slot back): superseded, not a freed object of the dump.
@@ -400,6 +505,12 @@ pub(crate) fn census(f: &Facts, t: &Truth) -> CensusReport {
             continue;
         }
         let Some(found) = objects.get(&o.address) else {
+            if r.missed_at.len() < MAX_LISTED {
+                r.missed_at.push(format!(
+                    "{:#x} {} {} {} (reach {})",
+                    o.address, o.class, o.storage, o.state, o.reach
+                ));
+            }
             continue;
         };
         rec.found += 1;
@@ -442,6 +553,43 @@ pub(crate) fn census(f: &Facts, t: &Truth) -> CensusReport {
             .any(|fr| !reused(fr) && fr.address <= a && a < fr.address + fr.size.max(1))
     };
     let decoys: BTreeSet<u64> = t.decoys.iter().map(|d| d.address).collect();
+    // The word at an address, as the dump holds it: probed for the truth's
+    // own addresses, or one of the census's candidate words.
+    let candidate_words: BTreeMap<u64, u64> = c
+        .words
+        .iter()
+        .filter(|(w, _, _)| *w == width)
+        .map(|&(_, address, value)| (address, value))
+        .collect();
+    let word_at = |a: u64| {
+        f.words
+            .get(&a)
+            .copied()
+            .flatten()
+            .or_else(|| candidate_words.get(&a).copied())
+    };
+    // The class named by `o`, judged against a truth class: `exact` must be
+    // the class itself, anything else a class of its destructor chain.
+    let class_judged = |o: &CensusObject, truth_class: &str| -> Option<String> {
+        let name = class_name(o.class_vftable);
+        let right = match (name, o.exactness.as_str()) {
+            (Some(n), "exact") => n == truth_class,
+            (Some(n), _) => {
+                n == truth_class
+                    || chain_of
+                        .get(truth_class)
+                        .is_some_and(|chain| chain.contains(n))
+            }
+            (None, _) => false,
+        };
+        (!right).then(|| {
+            format!(
+                "class {} {} for a {truth_class}",
+                name.unwrap_or("(not the witness's)"),
+                o.exactness
+            )
+        })
+    };
     for o in c
         .objects
         .iter()
@@ -451,38 +599,51 @@ pub(crate) fn census(f: &Facts, t: &Truth) -> CensusReport {
         *r.reach_tier_moves
             .entry(format!("{}->{ablated}", o.tier))
             .or_default() += 1;
+        let at_truth = live_at.get(&o.start);
         // A class the truth never named is not the witness's. The module
         // also holds the compiler's own classes; judging those as the
-        // witness's objects invents failures the truth cannot refute.
-        if !o.class_vftable.is_some_and(|va| class_of.contains_key(&va)) {
+        // witness's objects invents failures the truth cannot refute. At a
+        // truth object's start, though, any class is judged.
+        if at_truth.is_none() && !o.class_vftable.is_some_and(|va| class_of.contains_key(&va)) {
             r.outside += 1;
             continue;
         }
-        let outcome = if let Some(truth) = live_at.get(&o.start) {
+        let mut truth_said = String::new();
+        let outcome = if let Some(truth) = at_truth {
             let want = expected_state(truth);
-            if o.state == want {
-                Outcome::Right
-            } else if lifecycle_not_judged(o, want) {
-                Outcome::Lifecycle
-            } else {
+            truth_said = format!("{want} {} ({})", truth.class, truth.storage);
+            if o.state != want && !lifecycle_not_judged(o, want) {
                 Outcome::Wrong(format!("{} for a {want} object", o.state))
-            }
-        } else if freed_at(o.start) {
-            let on_free = f
-                .blocks
-                .iter()
-                .any(|b| b.width == width && b.state == "free" && b.user == Some(o.start));
-            if o.state == "stale" {
+            } else if let Some(why) = class_judged(o, &truth.class) {
+                Outcome::Wrong(why)
+            } else if o.state == want {
+                r.right_at.push(o.start);
                 Outcome::Right
-            } else if o.state == "live" && !on_free {
-                // The block is busy: a later allocation reused a record the
-                // witness still lists as freed. Not judged either way.
-                Outcome::Unjudged
             } else {
-                Outcome::Wrong(format!("{} for a freed object", o.state))
+                Outcome::Lifecycle
             }
         } else if decoys.contains(&o.start) {
+            r.decoys_as_objects += 1;
+            truth_said = "a decoy".to_string();
             Outcome::Wrong(format!("{} for a decoy", o.state))
+        } else if freed_at(o.start) {
+            let stale_class = word_at(o.start).and_then(|w| class_of.get(&w).copied());
+            truth_said = format!(
+                "freed, its stale vptr naming {}",
+                stale_class.unwrap_or("no class of the witness")
+            );
+            if o.state != "stale" {
+                Outcome::Wrong(format!("{} for a freed object", o.state))
+            } else if o.exactness == "exact" {
+                Outcome::Wrong("stale exact for a freed object".to_string())
+            } else {
+                match (class_name(o.class_vftable), stale_class) {
+                    (Some(named), Some(stale)) if named != stale => Outcome::Wrong(
+                        "stale with a class other than the one its stale vptr names".to_string(),
+                    ),
+                    _ => Outcome::Right,
+                }
+            }
         } else if o.state == "stale" {
             Outcome::Unjudged
         } else {
@@ -497,6 +658,21 @@ pub(crate) fn census(f: &Facts, t: &Truth) -> CensusReport {
             .or_default()
             .count(&outcome);
         if let Outcome::Wrong(why) = outcome {
+            if r.wrong_at.len() < MAX_LISTED {
+                r.wrong_at.push(format!(
+                    "{:#x} {}/{} {} {}: {why}; truth: {}",
+                    o.start,
+                    o.state,
+                    o.tier,
+                    class_name(o.class_vftable).unwrap_or("(not the witness's)"),
+                    o.exactness,
+                    if truth_said.is_empty() {
+                        "nothing here"
+                    } else {
+                        truth_said.as_str()
+                    }
+                ));
+            }
             *r.wrong.entry(format!("{} {why}", o.tier)).or_default() += 1;
         }
     }
@@ -521,18 +697,22 @@ pub(crate) fn census(f: &Facts, t: &Truth) -> CensusReport {
             continue;
         }
         let end = fr.address + fr.size.max(1);
-        let here: Vec<&&CensusObject> = objects.range(fr.address..end).map(|(_, o)| o).collect();
-        // A live report is the forbidden one when its own block is free.
-        // A busy block inside a freed record is a later allocation that
-        // reused the memory (the witness's freed list keeps the old
-        // object; HeapWalk's flag on the block is busy).
-        let live_on_free = here.iter().any(|o| {
-            o.state == "live"
-                && f.blocks
-                    .iter()
-                    .any(|b| b.width == width && b.state == "free" && b.user == Some(o.start))
-        });
-        if live_on_free {
+        // The witness's reports inside the record, but not one at a truth
+        // object's start (it supersedes the record there) or at a decoy
+        // (judged as one).
+        let here: Vec<&&CensusObject> = objects
+            .range(fr.address..end)
+            .filter(|(start, o)| {
+                !live_at.contains_key(start)
+                    && !decoys.contains(start)
+                    && o.class_vftable.is_some_and(|va| class_of.contains_key(&va))
+            })
+            .map(|(_, o)| o)
+            .collect();
+        // A live report here is the forbidden one, whatever the block's
+        // state: a later allocation of the program's that reused the memory
+        // is not an object of the witness's classes.
+        if here.iter().any(|o| o.state == "live") {
             r.stale.as_live += 1;
         } else if here.iter().any(|o| o.state == "stale") {
             r.stale.as_stale += 1;
@@ -662,6 +842,19 @@ pub(crate) fn render(r: &CensusReport) -> String {
     if !r.wrong.is_empty() {
         let _ = write!(s, "\n       wrong: {:?}", r.wrong);
     }
+    if r.decoys_as_objects > 0 || r.witness_types_refused {
+        let _ = write!(
+            s,
+            "\n       decoys reported as objects {}, the witness's types refused (PE0190) {}",
+            r.decoys_as_objects, r.witness_types_refused
+        );
+    }
+    for line in &r.wrong_at {
+        let _ = write!(s, "\n       WRONG {line}");
+    }
+    for line in &r.missed_at {
+        let _ = write!(s, "\n       MISSED {line}");
+    }
     let _ = write!(
         s,
         "\n       stale: {} freed ({} reused by a live object, {} not captured): {} stale, {} LIVE, other {:?}, {} missed",
@@ -766,6 +959,48 @@ pub(crate) fn drop_matched_object(f: &mut Facts, t: &Truth) -> Option<String> {
     })?;
     census.objects.remove(at);
     Some("dropped one census object that matched a truth object".to_string())
+}
+
+/// A census object of the truth's width judged right at a truth object's
+/// start, and that truth object: what the flip injections change.
+fn right_matched<'a>(
+    f: &'a mut Facts,
+    t: &'a Truth,
+) -> Option<(&'a mut CensusObject, &'a LiveObject)> {
+    let width = truth_width(t);
+    let start = *census(f, t).right_at.first()?;
+    let truth = t.objects.iter().find(|o| o.address == start)?;
+    let o = f
+        .census
+        .as_mut()?
+        .objects
+        .iter_mut()
+        .find(|o| o.width == width && o.start == start && o.state != "unverified")?;
+    Some((o, truth))
+}
+
+/// The injection that flips a state: one census object judged right is
+/// given a state no truth object has (`stale`, at a live object's start).
+pub(crate) fn flip_matched_state(f: &mut Facts, t: &Truth) -> Option<String> {
+    let (o, truth) = right_matched(f, t)?;
+    let was = std::mem::replace(&mut o.state, "stale".to_string());
+    Some(format!(
+        "flipped one census object judged right from {was} to stale (the truth: {})",
+        expected_state(truth)
+    ))
+}
+
+/// The injection that flips a class: one census object judged right is
+/// given another of the witness's classes, named exact.
+pub(crate) fn flip_matched_class(f: &mut Facts, t: &Truth) -> Option<String> {
+    let (o, truth) = right_matched(f, t)?;
+    let other = t.vftables.iter().find(|v| v.class != truth.class)?;
+    o.class_vftable = Some(other.value);
+    o.exactness = "exact".to_string();
+    Some(format!(
+        "gave one census object judged right the class {} exact (the truth: {})",
+        other.class, truth.class
+    ))
 }
 
 #[cfg(test)]
@@ -912,7 +1147,7 @@ mod tests {
         assert_eq!(r.stale.as_live, 0);
         assert_eq!(r.state_precision("live").wrong, 0);
         assert_eq!(r.state_precision("stale").right, 1);
-        assert!(r.violations().is_empty(), "{:?}", r.violations());
+        assert!(r.violations(true).is_empty(), "{:?}", r.violations(true));
         // B finds the two heap objects and the decoy, not the stack one.
         assert_eq!(r.b_recall["heap"].found, 2);
         assert_eq!(r.b_recall["stack"].found, 0);
@@ -931,9 +1166,9 @@ mod tests {
         let r = census(&f, &t);
         assert!(r.found() == 0 && r.units() > 0);
         assert!(
-            r.violations().iter().any(|s| s.contains("found none")),
+            r.violations(true).iter().any(|s| s.contains("found none")),
             "{:?}",
-            r.violations()
+            r.violations(true)
         );
     }
 
@@ -967,7 +1202,7 @@ mod tests {
         assert_eq!(r.wrong["proven live for a freed object"], 1);
         assert_eq!(r.wrong["candidate live for a decoy"], 1);
         assert_eq!(r.recall["stack"].class_wrong, 1);
-        let v = r.violations();
+        let v = r.violations(true);
         assert!(v.iter().any(|s| s.contains("proven tier")), "{v:?}");
         assert!(v.iter().any(|s| s.contains("reported live")), "{v:?}");
         assert!(
@@ -984,12 +1219,14 @@ mod tests {
     fn a_freed_record_reused_by_a_live_object_is_superseded() {
         let (mut f, mut t) = world();
         // A live object of another class took the freed slot.
+        const SQUARE: u64 = IMAGE + 0x1200;
         let mut square = object(HEAP + 0x100, "heap", "live");
         square.class = "Square".into();
-        square.vfptrs[0].value = SHAPE;
+        square.vfptrs[0].value = SQUARE;
         t.objects.push(square);
+        f.words.insert(HEAP + 0x100, Some(SQUARE));
         let c = f.census.as_mut().unwrap();
-        c.objects[3] = cobject(HEAP + 0x100, "live", "proven", SHAPE, "exact");
+        c.objects[3] = cobject(HEAP + 0x100, "live", "proven", SQUARE, "exact");
         let r = census(&f, &t);
         assert_eq!(r.stale.freed, 1);
         assert_eq!(r.stale.reused, 1);
@@ -997,7 +1234,7 @@ mod tests {
         assert_eq!(r.stale.as_stale + r.stale.missed, 0);
         assert!(r.wrong.is_empty(), "{:?}", r.wrong);
         assert_eq!(r.recall["heap"].found, 3);
-        assert!(r.violations().is_empty(), "{:?}", r.violations());
+        assert!(r.violations(true).is_empty(), "{:?}", r.violations(true));
         assert!(render(&r).contains("1 reused by a live object"));
         // The superseded record is not a unit: three heap objects and the
         // stack one, no freed one.
@@ -1032,9 +1269,11 @@ mod tests {
         assert_eq!(r.stale.as_live, 1);
         assert_eq!(r.wrong["proven live for a freed object"], 1);
         assert!(
-            r.violations().iter().any(|s| s.contains("reported live")),
+            r.violations(true)
+                .iter()
+                .any(|s| s.contains("reported live")),
             "{:?}",
-            r.violations()
+            r.violations(true)
         );
     }
 
@@ -1051,6 +1290,16 @@ mod tests {
         for o in &mut c.objects[..3] {
             o.proofs.push(LIFECYCLE_UNKNOWN.into());
         }
+        // The excusal stands only beside the census's own refusal of a
+        // stack (or of its analysis): without it, it is a violation.
+        let r = census(&f, &t);
+        let v = r.violations(true);
+        assert!(
+            v.iter().any(|s| s.contains("2 lifecycle(s) set apart")),
+            "{v:?}"
+        );
+        let c = f.census.as_mut().unwrap();
+        c.refusals = vec![("PE0191".into(), "thread 7 32-bit stack".into())];
         let r = census(&f, &t);
         assert_eq!(r.recall["heap"].found, 2);
         assert_eq!(r.recall["heap"].state_right, 0);
@@ -1061,7 +1310,7 @@ mod tests {
         let live = r.state_precision("live");
         assert_eq!((live.right, live.wrong, live.lifecycle_unknown), (1, 0, 2));
         assert!(r.wrong.is_empty(), "{:?}", r.wrong);
-        assert!(r.violations().is_empty(), "{:?}", r.violations());
+        assert!(r.violations(true).is_empty(), "{:?}", r.violations(true));
         let text = render(&r);
         assert!(
             text.contains("state not judged (lifecycle unknown) 2"),
@@ -1136,6 +1385,172 @@ mod tests {
         let mut none = f.clone();
         none.census = None;
         assert!(drop_matched_object(&mut none, &t).is_none());
+    }
+
+    /// Rule 9 (task K2, stage RED): a live report inside a freed record no
+    /// truth object starts at is wrong and is "freed reported live",
+    /// whatever HeapWalk's flag on its block says. It used to be set apart
+    /// when the block was busy.
+    #[test]
+    fn a_live_report_in_a_freed_record_is_wrong_on_a_busy_block_too() {
+        let (mut f, t) = world();
+        let b = f
+            .blocks
+            .iter_mut()
+            .find(|b| b.user == Some(HEAP + 0x100))
+            .unwrap();
+        b.state = "busy".into();
+        let c = f.census.as_mut().unwrap();
+        c.objects[3] = cobject(HEAP + 0x100, "live", "candidate", SHAPE, "at_least");
+        let r = census(&f, &t);
+        assert_eq!(r.stale.as_live, 1);
+        assert!(r.stale.as_other.is_empty(), "{:?}", r.stale.as_other);
+        assert_eq!(r.wrong["candidate live for a freed object"], 1);
+        assert_eq!(r.state_precision("live").unjudged, 0);
+        let v = r.violations(true);
+        assert!(v.iter().any(|s| s.contains("reported live")), "{v:?}");
+        assert!(
+            render(&r).contains(&format!(
+                "WRONG {:#x} live/candidate Shape at_least",
+                HEAP + 0x100
+            )),
+            "{}",
+            render(&r)
+        );
+    }
+
+    /// Rule 10: a stale object is never exact, and its class is the one its
+    /// stale vptr names.
+    #[test]
+    fn a_stale_report_is_at_least_the_class_its_stale_vptr_names() {
+        // world(): the freed Circle holds Shape's vftable; the census says
+        // stale, at least Shape.
+        let (mut f, t) = world();
+        let r = census(&f, &t);
+        assert_eq!(r.state_precision("stale").right, 1);
+        // Exact is wrong, even with the right class.
+        let c = f.census.as_mut().unwrap();
+        c.objects[3].exactness = "exact".into();
+        let r = census(&f, &t);
+        assert_eq!(r.wrong["candidate stale exact for a freed object"], 1);
+        assert!(!r.violations(true).is_empty());
+        // At least Circle, while the stale vptr names Shape: wrong.
+        let c = f.census.as_mut().unwrap();
+        c.objects[3].exactness = "at_least".into();
+        c.objects[3].class_vftable = Some(CIRCLE);
+        let r = census(&f, &t);
+        assert_eq!(
+            r.wrong["candidate stale with a class other than the one its stale vptr names"],
+            1
+        );
+        assert!(
+            render(&r).contains("its stale vptr naming Shape"),
+            "{}",
+            render(&r)
+        );
+    }
+
+    /// Rule 11: a wrong class at a tier below proven, and a decoy reported
+    /// as an object, are each a violation.
+    #[test]
+    fn a_wrong_class_at_any_tier_and_a_decoy_object_are_violations() {
+        let (mut f, t) = world();
+        let c = f.census.as_mut().unwrap();
+        // The candidate stack Circle named exactly as Shape.
+        c.objects[2].class_vftable = Some(SHAPE);
+        let r = census(&f, &t);
+        assert_eq!(r.wrong["candidate class Shape exact for a Circle"], 1);
+        let v = r.violations(true);
+        assert!(
+            v.iter()
+                .any(|s| s.contains("1 report(s) of a wrong state or class")),
+            "{v:?}"
+        );
+        assert!(!v.iter().any(|s| s.contains("proven tier")), "{v:?}");
+        // At least Shape is on a Circle's chain: right.
+        let c = f.census.as_mut().unwrap();
+        c.objects[2].exactness = "at_least".into();
+        assert_eq!(census(&f, &t).wrong_total(), 0);
+        // A stale report at the decoy is a violation too.
+        let c = f.census.as_mut().unwrap();
+        c.objects.push(cobject(
+            HEAP + 0x200,
+            "stale",
+            "candidate",
+            CIRCLE,
+            "at_least",
+        ));
+        let r = census(&f, &t);
+        assert_eq!(r.decoys_as_objects, 1);
+        let v = r.violations(true);
+        assert!(v.iter().any(|s| s.contains("1 decoy word(s)")), "{v:?}");
+    }
+
+    /// Rule 11: finding nothing is a violation whatever the candidate count,
+    /// unless a census refusal explains it; a PE0190 naming the witness's
+    /// executable is a violation in a full-memory dump only.
+    #[test]
+    fn finding_nothing_needs_a_refusal_and_the_witness_types_must_be_read() {
+        let (mut f, t) = world();
+        let c = f.census.as_mut().unwrap();
+        c.objects.clear();
+        c.candidates = 0;
+        let r = census(&f, &t);
+        assert!(
+            r.violations(false).iter().any(|s| s.contains("found none")),
+            "{:?}",
+            r.violations(false)
+        );
+        let c = f.census.as_mut().unwrap();
+        c.refusals = vec![("PE0190".into(), r"C:\w\W.EXE".into())];
+        let r = census(&f, &t);
+        assert!(r.witness_types_refused);
+        let v = r.violations(false);
+        assert!(v.is_empty(), "{v:?}");
+        let v = r.violations(true);
+        assert!(
+            v.iter().any(|s| s.contains("witness's own executable")),
+            "{v:?}"
+        );
+        // Another module's PE0190 is not the witness's.
+        let c = f.census.as_mut().unwrap();
+        c.refusals = vec![("PE0190".into(), r"C:\Windows\System32\ntdll.dll".into())];
+        let r = census(&f, &t);
+        assert!(!r.witness_types_refused);
+        assert!(r.violations(true).is_empty(), "{:?}", r.violations(true));
+    }
+
+    /// Rule 12: each flip injection turns a right report wrong, so the
+    /// strict judgement is shown able to fire.
+    #[test]
+    fn the_flip_injections_are_reported() {
+        let (f, t) = world();
+        let before = census(&f, &t).wrong_total();
+        for flip in [flip_matched_state, flip_matched_class] {
+            let mut g = f.clone();
+            let done = flip(&mut g, &t).expect("a report judged right");
+            let r = census(&g, &t);
+            assert_eq!(r.wrong_total(), before + 1, "{done}");
+            assert!(!r.violations(true).is_empty(), "{done}");
+        }
+        let mut none = f.clone();
+        none.census = None;
+        assert!(flip_matched_state(&mut none, &t).is_none());
+        assert!(flip_matched_class(&mut none, &t).is_none());
+    }
+
+    /// A truth object compared and not found is listed with its address.
+    #[test]
+    fn a_missed_object_is_listed() {
+        let (mut f, t) = world();
+        let c = f.census.as_mut().unwrap();
+        c.objects.remove(1);
+        let r = census(&f, &t);
+        assert!(
+            render(&r).contains(&format!("MISSED {:#x} Circle heap live", HEAP + 0x40)),
+            "{}",
+            render(&r)
+        );
     }
 
     #[test]
