@@ -370,9 +370,13 @@ pub(crate) fn census_under(
         checkpoint.check()?;
         for &width in &widths {
             let step = u64::from(width);
-            let mut at = start.next_multiple_of(step);
-            let end = start + bytes.len() as u64;
-            while at.saturating_add(step) <= end {
+            // A range that reaches past the top of the address space, or whose
+            // first aligned word would, is read up to where it still fits.
+            let end = start.saturating_add(bytes.len() as u64);
+            let Some(mut at) = start.checked_next_multiple_of(step) else {
+                continue;
+            };
+            while at.checked_add(step).is_some_and(|next| next <= end) {
                 let value = read_width(&bytes[(at - start) as usize..], width);
                 if let Some(&index) = by_head.get(&(width, value)) {
                     if words.len() as u64 >= MAX_CANDIDATE_WORDS {
@@ -602,9 +606,9 @@ fn read_stacks(threads: &[ThreadRoots], mem: &Mem<'_>) -> Vec<StackWords> {
         let range = live.unwrap_or(t.stack);
         let step = u64::from(t.width);
         let mut words = Vec::new();
-        let mut at = range.0.next_multiple_of(step);
+        let mut at = range.0.checked_next_multiple_of(step).unwrap_or(u64::MAX);
         let mut left = MAX_STACK_WORDS;
-        while at.saturating_add(step) <= range.1 && left > 0 {
+        while at.checked_add(step).is_some_and(|next| next <= range.1) && left > 0 {
             if let Some(v) = mem.word(at, t.width) {
                 words.push((at, v));
             }
@@ -1026,7 +1030,7 @@ fn pointers_in(mem: &Mem<'_>, ranges: &[(u64, u64)]) -> Vec<u64> {
     for &(start, end) in ranges {
         let mut at = start;
         let mut left = MAX_STACK_WORDS;
-        while at.saturating_add(8) <= end && left > 0 {
+        while at.checked_add(8).is_some_and(|next| next <= end) && left > 0 {
             if let Some(v) = mem.word(at, 8) {
                 out.push(v);
             }

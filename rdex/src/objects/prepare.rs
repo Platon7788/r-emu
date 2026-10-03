@@ -216,7 +216,7 @@ fn through_thunks(mut at: u64, width: u8, code: &dyn MemoryTrait) -> u64 {
 /// stops.
 fn direct_calls(entry: u64, width: u8, code: &dyn MemoryTrait) -> Vec<u64> {
     let bytes = read_up_to(code, entry, DESTRUCTOR_BYTES);
-    let end = entry + bytes.len() as u64;
+    let end = entry.saturating_add(bytes.len() as u64);
     let mut decoder = Decoder::with_ip(bitness(width), &bytes, entry, DecoderOptions::NONE);
     let mut out = Vec::new();
     while decoder.can_decode() {
@@ -302,7 +302,12 @@ fn sections(base: u64, size: u64, code: &dyn MemoryTrait) -> Vec<ImageSpan> {
     if nsections > 96 || opt > 0x1000 {
         return Vec::new();
     }
-    let table = base + lfanew + 0x18 + opt;
+    let Some(table) = base
+        .checked_add(lfanew)
+        .and_then(|a| a.checked_add(0x18 + opt))
+    else {
+        return Vec::new();
+    };
     let rows = read_up_to(code, table, nsections as usize * 40);
     let mut out = Vec::new();
     for row in rows.chunks_exact(40) {
@@ -359,10 +364,10 @@ fn find_stores(
             if (0x48..=0x4f).contains(&rex) && bytes[i + 1] == 0x8d && bytes[i + 2] & 0xc7 == 0x05 {
                 let disp =
                     i32::from_le_bytes([bytes[i + 3], bytes[i + 4], bytes[i + 5], bytes[i + 6]]);
-                let next = span.start + i as u64 + 7;
+                let next = span.start.wrapping_add(i as u64 + 7);
                 let target = next.wrapping_add(i64::from(disp) as u64);
                 if let Some(&index) = heads64.and_then(|m| m.get(&target)) {
-                    push(span.start + i as u64, index);
+                    push(span.start.wrapping_add(i as u64), index);
                 }
             }
             if let Some(heads32) = heads32 {
@@ -375,7 +380,7 @@ fn find_stores(
                         bytes[i + 4],
                     ]));
                     if let Some(&index) = heads32.get(&imm) {
-                        push(span.start + i as u64, index);
+                        push(span.start.wrapping_add(i as u64), index);
                     }
                 }
                 if bytes[i] == 0xc7 {
@@ -394,7 +399,7 @@ fn find_stores(
                             bytes[i + imm_at + 3],
                         ]));
                         if let Some(&index) = heads32.get(&imm) {
-                            push(span.start + i as u64, index);
+                            push(span.start.wrapping_add(i as u64), index);
                         }
                     }
                 }
@@ -414,22 +419,27 @@ fn find_stores(
 pub fn function_spans(map: &crate::function_map::FunctionMap) -> Vec<FunctionSpan> {
     let base = map.base();
     let mut out = Vec::new();
+    // A function past the top of the address space (a base the dump
+    // declares near it) is left out rather than wrapped.
+    let at = |rva: u32| base.checked_add(u64::from(rva));
     for f in map.functions() {
-        let owner = base + u64::from(f.start);
+        let Some(owner) = at(f.start) else { continue };
         let (start, end) = match &f.extent {
-            Some(extent) => (
-                base + u64::from(extent.start.min(f.start)),
-                Some(base + u64::from(extent.end)),
-            ),
+            Some(extent) => match (at(extent.start.min(f.start)), at(extent.end)) {
+                (Some(start), Some(end)) => (start, Some(end)),
+                _ => continue,
+            },
             None => (owner, None),
         };
         out.push(FunctionSpan { start, end, owner });
         for fragment in &f.fragments {
-            out.push(FunctionSpan {
-                start: base + u64::from(fragment.start),
-                end: Some(base + u64::from(fragment.end)),
-                owner,
-            });
+            if let (Some(start), Some(end)) = (at(fragment.start), at(fragment.end)) {
+                out.push(FunctionSpan {
+                    start,
+                    end: Some(end),
+                    owner,
+                });
+            }
         }
     }
     out

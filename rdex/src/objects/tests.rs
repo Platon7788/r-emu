@@ -439,3 +439,34 @@ fn write_facts_names_each_refusal_by_its_code() {
         "census\tok\t0\t0\ncrefusal\tPE0191\tthread 7 32-bit stack\n"
     );
 }
+
+/// A hostile dump's range or stack at the top of the address space is read
+/// up to where its words still fit, and nothing overflows.
+#[test]
+fn ranges_and_stacks_at_the_top_of_the_address_space_do_not_overflow() {
+    let top = 0xFFFF_FFFF_FFFF_F001u64;
+    let bytes = vec![0xffu8; 0xfff];
+    let regions = [(top, bytes.as_slice())];
+    let mut prepared = Prepared::from_heads(vec![
+        head(u64::MAX - 7, u64::MAX - 7, 0, 1),
+        VftableHead::primary(0xffff_fff0, 4),
+    ]);
+    prepared.spans = vec![ImageSpan {
+        start: u64::MAX - 0x100,
+        end: u64::MAX,
+        executable: false,
+        writable: true,
+    }];
+    let threads = [
+        ThreadRoots::new(1, 8, (top, u64::MAX)).with_context(u64::MAX - 3, vec![u64::MAX]),
+        ThreadRoots::new(2, 4, (top, u64::MAX)),
+    ];
+    let census = run(
+        &regions,
+        &DumpHeaps::default(),
+        &prepared,
+        &threads,
+        &OwnedMemory::new(),
+    );
+    assert_eq!(census.status, "ok");
+}
