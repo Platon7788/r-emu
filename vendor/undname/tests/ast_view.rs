@@ -210,6 +210,41 @@ fn what_the_parser_drops_is_said() {
     assert_eq!(dropped, None);
 }
 
+/// Task R28: a name can end before its input does (`?f@@YAXXZ_SEH`); the
+/// rendering is the name's, the same with or without what follows, and the
+/// view says what was left unread. dbghelp refuses such an input (it answers
+/// it unchanged); LLVM renders the name and reports the count it read.
+#[test]
+fn what_the_parse_left_unread_is_said() {
+    for (name, rest) in [
+        ("?Tick@AController@@UAEHMW4ELevelTick@@@Z", "_SEH"),
+        ("?Tick@AController@@UAEHMW4ELevelTick@@@Z", "_1"),
+        ("?Tick@AController@@UAEHMW4ELevelTick@@@Z", "@"),
+        ("?Tick@AController@@UAEHMW4ELevelTick@@@Z", "junk junk"),
+        ("?f@@YAXXZ", "$0"),
+        ("?x@@3HA", "xyz"),
+        ("?x@@3HA", "\u{e9}\u{4e2d}"),
+        ("??_7A@@6B@", "zz"),
+        ("?m_pLastAttrName@FL2XMLNode@@0PB_WB", "_SEH"),
+    ] {
+        let (whole, unread) = with(name, |p| p.unconsumed().to_string());
+        assert_eq!(unread, "", "`{name}`");
+        let input = format!("{name}{rest}");
+        let (text, unread) = with(&input, |p| p.unconsumed().to_string());
+        assert_eq!(text, whole, "`{input}`");
+        assert_eq!(unread, rest, "`{input}`");
+        assert_eq!(
+            undname::demangle(&input, Flags::default()).as_deref(),
+            Ok(whole.as_str()),
+            "`{input}`"
+        );
+    }
+    // A bare template name is kept only when it uses the whole input, so
+    // it never leaves anything.
+    let (text, unread) = with("?$ReverseIterator@$01", |p| p.unconsumed().to_string());
+    assert_eq!((text.as_str(), unread.as_str()), ("ReverseIterator<2>", ""));
+}
+
 /// A walk over the view is charged to the call's work budget: with the
 /// budget the rendering needed and not one step more, the first step of a
 /// walk is refused, by name.

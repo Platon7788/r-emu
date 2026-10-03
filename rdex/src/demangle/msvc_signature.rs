@@ -41,6 +41,12 @@ pub struct MsvcStructured {
     pub name: String,
     /// The structure `name` was rendered from, or why none is given.
     pub structure: Result<MsvcSymbol, StructureRefusal>,
+    /// The input after the end of the mangled name (`_SEH` in
+    /// `?f@@YAXXZ_SEH`), which neither `name` nor `structure` covers; empty
+    /// when the name was read to its end. `name` is then the text of the
+    /// name alone, as LLVM's demangler answers it; dbghelp's
+    /// `UnDecorateSymbolName` refuses such an input (task R28).
+    pub unconsumed: String,
 }
 
 /// What an MSVC symbol is: a function or a variable.
@@ -2139,6 +2145,8 @@ impl MsvcFunction {
     /// [`Qualifiers::is_pointer64`] (a 32-bit and a 64-bit build of one
     /// signature have one key), [`FunctionClass::far`], and an anonymous
     /// namespace's key (every anonymous namespace is one component, `n`).
+    /// [`MsvcStructured::unconsumed`] is input after the name, not part of
+    /// the function.
     ///
     /// # The encoding, byte for byte (version 1)
     ///

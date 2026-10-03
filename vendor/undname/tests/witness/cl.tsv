@@ -30,3 +30,8 @@
 ?f28@@YQXN@Z	void __vectorcall f28(double)	extern void __vectorcall f28(double) {}
 ?h29@D29@@UEAAXXZ	public: virtual void __cdecl D29::h29(void)	void D29::h29() {}
 ?h29@D29@@W7EAAXXZ	[thunk]:public: virtual void __cdecl D29::h29`adjustor{8}' (void)	void D29::h29() {}
+?m30@C30@@0PEB_WEB	private: static wchar_t const * C30::m30	const wchar_t* C30::m30 = 0;
+?c30@C30@@0QEB_WEB	private: static wchar_t const * const C30::c30	const wchar_t* const C30::c30 = 0;
+?v30@C30@@0PECHEC	private: static int volatile * C30::v30	volatile int* C30::v30 = 0;
+?r30@C30@@0AEBHEB	private: static int const & C30::r30	const int& C30::r30 = p15;
+?mp30@C30@@0QER1@HER1@	private: static int const C30::* const C30::mp30	const int C30::* const C30::mp30 = 0;

@@ -434,6 +434,90 @@ fn variables_have_their_storage_class_and_type() {
     assert!(qualifiers.is_const);
 }
 
+/// Task R28 (VectRE): the letter after a pointer variable's type is the
+/// pointee's cv again, not the pointer's own, which is its letter (`P` none,
+/// `Q` const, `R` volatile, `S` both). cl.exe 14.52 (x86) mangles
+/// `class FL2XMLNode { static const wchar_t* m_pLastAttrName; }` as
+/// `?m_pLastAttrName@FL2XMLNode@@0PB_WB`, and `static const wchar_t* const`
+/// as `…@@0QB_WB`; dbghelp, dumpbin and IDA print `* const` for both (the
+/// misreading `known.tsv` names on `?PROP_CLOSEPENDING_NAME@@3PB_WB`), and
+/// the 64-bit twins are in the compiler witness (`vendor/undname/tests/witness`).
+#[test]
+fn a_pointer_variables_trailing_cv_is_its_pointees() {
+    let pointer = |name: &str, text: &str| {
+        let answer = msvc_structured(name).unwrap();
+        assert_eq!(answer.name, text, "`{name}`");
+        assert_eq!(msvc(name).as_deref(), Ok(text), "`{name}`");
+        let symbol = answer
+            .structure
+            .unwrap_or_else(|e| panic!("`{name}` has no structure: {e}"));
+        assert_eq!(symbol.to_string(), text, "`{name}`");
+        let MsvcSymbol::Variable(v) = symbol else {
+            panic!("`{name}`: {symbol:?}")
+        };
+        assert_eq!(
+            v.storage,
+            StorageClass::StaticMember(Access::Private),
+            "`{name}`"
+        );
+        let MsvcType::Pointer(p) = v.ty else {
+            panic!("`{name}`: {:?}", v.ty)
+        };
+        let MsvcType::Builtin {
+            kind, qualifiers, ..
+        } = p.pointee
+        else {
+            panic!("`{name}`: {:?}", p.pointee)
+        };
+        assert_eq!(kind, Builtin::WcharT, "`{name}`");
+        assert!(qualifiers.is_const && !qualifiers.is_volatile, "`{name}`");
+        assert!(!p.qualifiers.is_volatile, "`{name}`");
+        p.qualifiers.is_const
+    };
+    assert!(!pointer(
+        "?m_pLastAttrName@FL2XMLNode@@0PB_WB",
+        "private: static wchar_t const * FL2XMLNode::m_pLastAttrName"
+    ));
+    assert!(pointer(
+        "?m_pConst@FL2XMLNode@@0QB_WB",
+        "private: static wchar_t const * const FL2XMLNode::m_pConst"
+    ));
+}
+
+/// Task R28 (VectRE): input after the end of the mangled name. The text is
+/// the name's alone, the same with the suffix as without, and the suffix is
+/// `unconsumed`. dbghelp refuses every one of these inputs (it answers each
+/// unchanged; `demangle_host_oracle.rs` holds that on the host).
+#[test]
+fn input_after_the_end_of_the_name_is_said() {
+    for (name, rest) in [
+        ("?Tick@AController@@UAEHMW4ELevelTick@@@Z", "_SEH"),
+        ("?Tick@AController@@UAEHMW4ELevelTick@@@Z", "_1"),
+        ("?x@@3HA", "xyz"),
+        ("??_7A@@6B@", "zz"),
+    ] {
+        let whole = msvc_structured(name).unwrap();
+        assert_eq!(whole.unconsumed, "", "`{name}`");
+        let input = format!("{name}{rest}");
+        let answer = msvc_structured(&input).unwrap();
+        assert_eq!(answer.unconsumed, rest, "`{input}`");
+        assert_eq!(answer.name, whole.name, "`{input}`");
+        assert_eq!(answer.structure, whole.structure, "`{input}`");
+        assert_eq!(msvc(&input), Ok(whole.name), "`{input}`");
+    }
+    let tick = msvc_structured("?Tick@AController@@UAEHMW4ELevelTick@@@Z_SEH").unwrap();
+    assert_eq!(
+        tick.name,
+        "public: virtual int __thiscall AController::Tick(float,enum ELevelTick)"
+    );
+    assert!(matches!(tick.structure, Ok(MsvcSymbol::Function(_))));
+    // A type descriptor must end where its type does (LLVM's grammar):
+    // input after it is a refusal, so a descriptor's `unconsumed` is empty.
+    assert_eq!(msvc_structured(".?AVFoo@@").unwrap().unconsumed, "");
+    assert!(msvc_structured(".?AVFoo@@x").is_err());
+    assert!(msvc(".?AVFoo@@x").is_err());
+}
+
 #[test]
 fn what_is_not_modelled_is_refused_by_name() {
     let not = |kind| StructureRefusal::NotAFunctionOrVariable { kind };
@@ -1083,8 +1167,10 @@ fn the_key_holds_identity_and_nothing_else() {
 /// test then asks whether it joins the key. If it does, it is encoded and
 /// `KEY_VERSION` goes up (with `GOLDEN_KEYS`); if it does not, it is named
 /// in the key's "Left out" list; either way the new shape is pinned here,
-/// next to the version it was decided under.
-const KEY_SHAPE: (u32, u64) = (1, 0x85b1_c580_7f99_51d1);
+/// next to the version it was decided under. Task R28 added
+/// `MsvcStructured::unconsumed`, left out (it is input after the name, not
+/// part of a function's structure).
+const KEY_SHAPE: (u32, u64) = (1, 0x6b98_023f_e63b_eaa4);
 
 #[test]
 fn a_new_field_is_decided_for_the_key() {

@@ -944,6 +944,71 @@ mod compare {
         );
     }
 
+    /// Task R28 (VectRE): input after the end of a mangled name. dbghelp
+    /// refuses it, answering the input unchanged (10.0.28000 and the inbox
+    /// 10.0.26100, measured 2026-10-03); rdex answers the text of the name
+    /// alone, which is dbghelp's text for the name without the suffix, and
+    /// says what it left over (`MsvcStructured::unconsumed`). If dbghelp
+    /// starts rendering these, this is red and the decision is revisited.
+    #[test]
+    fn input_after_the_name_is_refused_by_undecoratesymbolname() {
+        if !host_can_run_the_oracle() {
+            return;
+        }
+        let _guard = DBGHELP.lock().unwrap_or_else(|p| p.into_inner());
+        for (name, rest) in [
+            ("?Tick@AController@@UAEHMW4ELevelTick@@@Z", "_SEH"),
+            ("?Tick@AController@@UAEHMW4ELevelTick@@@Z", "_1"),
+            ("?Tick@AController@@UAEHMW4ELevelTick@@@Z", "@"),
+            ("?x@@3HA", "xyz"),
+            ("?f@@YAXXZ", "$0"),
+            ("??_7A@@6B@", "zz"),
+        ] {
+            let host = host_undecorate(name).unwrap_or_else(|| panic!("host refused `{name}`"));
+            let ours = rdex::demangle::msvc(name).unwrap_or_else(|e| panic!("`{name}`: {e}"));
+            assert!(
+                same_text(&host, &ours),
+                "`{name}`: host `{host}`, rdex `{ours}`"
+            );
+            let input = format!("{name}{rest}");
+            let host = host_undecorate(&input);
+            assert!(
+                host.as_deref().is_none_or(|h| h == input),
+                "`{input}`: dbghelp rendered it as `{host:?}`; it refused such inputs when task R28 measured it"
+            );
+            let answer = rdex::demangle::msvc_structured(&input)
+                .unwrap_or_else(|e| panic!("`{input}`: {e}"));
+            assert_eq!(answer.name, ours, "`{input}`");
+            assert_eq!(answer.unconsumed, rest, "`{input}`");
+        }
+    }
+
+    /// Task R28 (VectRE): the misreading behind the request. dbghelp prints
+    /// `* const` for `?m_pLastAttrName@FL2XMLNode@@0PB_WB`, which cl.exe
+    /// (x86) gives `static const wchar_t* m_pLastAttrName` (a pointer that is
+    /// not const), and the same for `…@@0QB_WB`, which it gives
+    /// `static const wchar_t* const`: the two declarations get one text.
+    /// rdex follows the compiler (`vendor/undname/tests/witness`, rows
+    /// `m30` and `c30` for x64). Red if dbghelp stops misreading it.
+    #[test]
+    fn dbghelp_reads_a_pointer_variables_trailing_cv_as_the_pointers() {
+        if !host_can_run_the_oracle() {
+            return;
+        }
+        let _guard = DBGHELP.lock().unwrap_or_else(|p| p.into_inner());
+        let both = "private: static wchar_t const * const FL2XMLNode::m_pLastAttrName";
+        for (name, ours) in [
+            (
+                "?m_pLastAttrName@FL2XMLNode@@0PB_WB",
+                "private: static wchar_t const * FL2XMLNode::m_pLastAttrName",
+            ),
+            ("?m_pLastAttrName@FL2XMLNode@@0QB_WB", both),
+        ] {
+            assert_eq!(host_undecorate(name).as_deref(), Some(both), "`{name}`");
+            assert_eq!(rdex::demangle::msvc(name).as_deref(), Ok(ours), "`{name}`");
+        }
+    }
+
     /// Wave 6 task 6: every RTTI symbol shape — `??_7…6B<path>@`,
     /// `??_R0…@8`, `??_R1<numbers>…8`, `??_R2`, `??_R3`, `??_R4…6B<path>@` —
     /// that the blind fixtures state (both widths, the diamond, the

@@ -396,7 +396,7 @@ reason: equivalent: the trailing blank of a value's qualifiers is written when t
 #   The rdex file the numbers below were measured on (FNV-1a 64 of its bytes,
 #   CRLF read as LF); rdex's test `the_mutation_record_measured_this_file`
 #   is red when the file in the tree is another one:
-measured: rdex/src/demangle/msvc_signature.rs fnv1a64 3eb143a4d95884c8
+measured: rdex/src/demangle/msvc_signature.rs fnv1a64 a8af33d52cf457cf
 #
 #   this crate's new code: generated 144 = caught 87 + unviable 54 + missed 3
 #   rdex: generated 408 = caught 307 + unviable 91 + missed 10, of which 3 are
@@ -404,35 +404,53 @@ measured: rdex/src/demangle/msvc_signature.rs fnv1a64 3eb143a4d95884c8
 #
 #   caught: 87 of 90 viable here (96.7%), 307 of 314 viable in rdex's code
 #   (97.8%); surviving, argued below: 3 here, 7 in rdex (+3 lab shims)
+#
+# Task R28 (2026-10-03): `ast::Parse::unconsumed` here and
+# `MsvcStructured::unconsumed` in rdex (a field, a doc line in the key's
+# "Left out" list; no function body of msvc_signature.rs changed). The same
+# lab, its two sweeps restricted to R28's diff from fe749b3d (`cargo mutants
+# --in-diff`), and the lab's cut of demangle/mod.rs swept whole:
+#
+#   msvc_signature.rs diff: 0 mutants (a field and doc lines)
+#   the fork's diff: generated 3 = caught 2 + unviable 1 (`unconsumed`
+#     answering "" and "xyzzy", caught by ast_view.rs)
+#   src/lib.rs (mod.rs's cut, `msvc_structured_here` filling the field):
+#     generated 13 = caught 4 + unviable 5 + missed 4, every one a lab shim:
+#     the three below and `DemangleError`'s Display, which the lab writes
+#     and rdex does not
+#
+# The digest above moved to the R28 file, and the survivor lines below moved
+# with the lines R28 added above them (msvc_signature.rs +6 before line 941,
+# +2 more before 2394; ast.rs +16 before 577; demangler.rs +2 before 1738).
 
-survivor: vendor/undname/src/demangler.rs:1738:13: delete field origin from struct NamedIdentifierNode expression in Demangler<'alloc, 'string>::demangle_special_table_symbol_node
+survivor: vendor/undname/src/demangler.rs:1740:13: delete field origin from struct NamedIdentifierNode expression in Demangler<'alloc, 'string>::demangle_special_table_symbol_node
 reason: unobservable: a special table (`??_7`, `??_8`, `??_S`, `??_R4`) is `ast::SymbolKind::Other(SpecialTable)`, which the view gives no name for, so no caller reaches this identifier's origin; the same field on the other special names (`??_R2`, `??_R0`) is caught by ast_view.rs
 
-survivor: vendor/undname/src/ast.rs:613:9: replace QualifiedName<'v, 'a>::is_empty -> bool with false
+survivor: vendor/undname/src/ast.rs:629:9: replace QualifiedName<'v, 'a>::is_empty -> bool with false
 reason: equivalent: the parser never makes a qualified name without a component (every name scope chain starts from the identifier it was handed), so `is_empty` is false for every name the view shows
 
-survivor: vendor/undname/src/ast.rs:577:44: replace match guard !x.is_negative with true in Array<'v, 'a>::dimensions
+survivor: vendor/undname/src/ast.rs:593:44: replace match guard !x.is_negative with true in Array<'v, 'a>::dimensions
 reason: equivalent: `demangle_array_type` refuses a negative dimension (`InvalidArrayType`) before it makes the node, so no dimension the view reads is negative
 
-survivor: rdex/src/demangle/msvc_signature.rs:1318:44: replace | with ^ in qualifiers
+survivor: rdex/src/demangle/msvc_signature.rs:1324:44: replace | with ^ in qualifiers
 reason: equivalent: the parser never sets `Q_Far` or `Q_Huge` (no production writes them), so `q.intersects(Q_Far ^ Q_Huge)` and `q.intersects(Q_Far | Q_Huge)` are both false for every qualifier set the view shows
 
-survivor: rdex/src/demangle/msvc_signature.rs:1318:44: replace | with & in qualifiers
+survivor: rdex/src/demangle/msvc_signature.rs:1324:44: replace | with & in qualifiers
 reason: equivalent, as above: `Q_Far & Q_Huge` is empty and so is `q`'s intersection with either
 
-survivor: rdex/src/demangle/msvc_signature.rs:2394:13: replace | with ^ in key_quals
+survivor: rdex/src/demangle/msvc_signature.rs:2402:13: replace | with ^ in key_quals
 reason: equivalent: the four qualifier bits of the key (1, 2, 4, 8) are disjoint, so `^` and `|` combine them to the same byte; `&` and `>>` on the same lines are caught by the golden key of `?f@S@@QEIFDAXXZ` (0x0f)
 
-survivor: rdex/src/demangle/msvc_signature.rs:2395:13: replace | with ^ in key_quals
+survivor: rdex/src/demangle/msvc_signature.rs:2403:13: replace | with ^ in key_quals
 reason: equivalent, as above
 
-survivor: rdex/src/demangle/msvc_signature.rs:2396:13: replace | with ^ in key_quals
+survivor: rdex/src/demangle/msvc_signature.rs:2404:13: replace | with ^ in key_quals
 reason: equivalent, as above
 
-survivor: rdex/src/demangle/msvc_signature.rs:941:17: delete match arm undname::Error::OutputStackLimit{..} in Mapper<'_, 'v, 'a>::enter
+survivor: rdex/src/demangle/msvc_signature.rs:947:17: delete match arm undname::Error::OutputStackLimit{..} in Mapper<'_, 'v, 'a>::enter
 reason: no input reaches it: the arm names a structure walk that passes the output-walk stack where the text's walk did not; since `ty` was split into small frames (DEMANGLE-SIG) the deepest pointer chain the parser allows builds on a 256 KiB-stack thread in a debug build (`the_deepest_structure_renders_and_drops_on_a_small_stack`), and no corpus or fuzz input has produced one; deleted, such a refusal would be `LimitKind::Other`, still a named refusal with the demangler's reason
 
-survivor: rdex/src/demangle/msvc_signature.rs:2062:29: replace * with + in RENDER_CAP
+survivor: rdex/src/demangle/msvc_signature.rs:2068:29: replace * with + in RENDER_CAP
 reason: unobservable: the cap (2 x 65,536, mutated to 65,538) binds only on a rendering longer than its text's ceiling; every structure rdex returns renders to its text (checked on every call), at most 65,536 bytes, and a refused one's `TextMismatch` payload is the only other rendering, which no name has produced (0 over the corpus)
 
 survivor (lab shim, standing for rdex): src/lib.rs:73:5: replace demangle::msvc_limits -> undname::Limits with Default::default()

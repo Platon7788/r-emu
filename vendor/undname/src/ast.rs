@@ -62,6 +62,7 @@ pub struct Parse<'v, 'a> {
     pub(crate) root: SymbolNodeRef<'v, 'a>,
     pub(crate) meter: &'v Meter,
     pub(crate) dropped: Option<Dropped>,
+    pub(crate) unconsumed: &'a str,
 }
 
 pub(crate) type SymbolNodeRef<'v, 'a> =
@@ -90,6 +91,21 @@ impl<'v, 'a> Parse<'v, 'a> {
     #[must_use]
     pub fn dropped(&self) -> Option<Dropped> {
         self.dropped
+    }
+
+    /// rdex (task R28): the input after the end of the name, which the
+    /// parse did not read and neither the rendering nor the view shows;
+    /// empty when the name was read to its end. A mangled name can be
+    /// complete before the input ends (`?f@@YAXXZ` in `?f@@YAXXZ_SEH`); the
+    /// rendering is then that name's, as LLVM's `microsoftDemangle` answers
+    /// it, reporting the count it read (`NMangled`, which
+    /// `llvm-undname --warn-trailing` prints). dbghelp's
+    /// `UnDecorateSymbolName` refuses such an input instead (10.0.28000 and
+    /// 10.0.26100 answer it unchanged). Always a suffix of the input, so the
+    /// input's length minus this one's is the count of bytes read.
+    #[must_use]
+    pub fn unconsumed(&self) -> &'a str {
+        self.unconsumed
     }
 }
 
