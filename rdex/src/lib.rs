@@ -102,6 +102,8 @@ pub mod rtti;
 // only RTTI), and the virtual-call query.
 pub mod evidence;
 pub mod virtual_calls;
+// Task K2: live C++ objects in a dump. The census, not an engine registry.
+pub mod objects;
 // Wave 6 task 8: dumps — call stacks, hidden modules, module images from disk,
 // comment and misc-info streams (one hunk, after task 6's).
 pub mod call_stack;

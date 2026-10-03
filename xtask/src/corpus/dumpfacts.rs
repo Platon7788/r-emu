@@ -365,7 +365,10 @@ mod tests {
         );
         let f = parse(&with).unwrap();
         let c = f.census.expect("a census");
-        assert_eq!((c.status.as_str(), c.candidates, c.unverified), ("ok", 3, 1));
+        assert_eq!(
+            (c.status.as_str(), c.candidates, c.unverified),
+            ("ok", 3, 1)
+        );
         assert_eq!(c.objects.len(), 2);
         assert_eq!(c.objects[0].proofs, vec!["object.heap", "object.reach"]);
         assert_eq!(c.objects[1].class_vftable, None);

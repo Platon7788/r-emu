@@ -327,7 +327,55 @@ pub fn heaps(input: &[u8]) -> Result<Usage, String> {
         n as u64,
         HEAP_WORK,
     )?;
+    // Task K2: the same region, scanned for the vftable heads the bytes
+    // themselves name. Linear in the region, on top of the walk.
+    let (((), census_usage), census_cpu) =
+        super::work::timed(|| measure(|| census_region(input, &walked)));
+    if census_usage.peak > 32 * n + (64 << 10) {
+        return Err(format!(
+            "the object census held {} bytes at its peak over a {n}-byte region",
+            census_usage.peak
+        ));
+    }
+    if census_usage.total > 64 * n + (256 << 10) {
+        return Err(format!(
+            "the object census allocated {} bytes over a {n}-byte region",
+            census_usage.total
+        ));
+    }
+    super::work::hold(
+        "minidump_streams",
+        "object census bytes",
+        census_cpu,
+        n as u64,
+        OBJECTS_WORK,
+    )?;
     Ok(usage)
+}
+
+/// Heads named by pointer-sized words of the region that point back into
+/// it, then the census. At most four heads: the scan stays a linear pass.
+fn census_region(input: &[u8], heaps: &rdex::dump_heap::DumpHeaps) {
+    let stream = input.get(4..).unwrap_or_default();
+    let regions = [(HEAP_REGION_BASE, stream)];
+    let mut heads = Vec::new();
+    let mut at = 0;
+    while at + 8 <= stream.len() && heads.len() < 4 {
+        let word = u64::from_le_bytes(stream[at..at + 8].try_into().unwrap_or([0; 8]));
+        let end = HEAP_REGION_BASE + stream.len() as u64;
+        if word >= HEAP_REGION_BASE && word < end && word % 8 == 0 {
+            heads.push(rdex::objects::VftableHead::primary(word, 8));
+        }
+        at += 8;
+    }
+    let prepared = rdex::objects::Prepared::from_heads(heads);
+    let _ = rdex::objects::census(&rdex::objects::CensusInput::new(
+        &regions,
+        heaps,
+        &prepared,
+        &[],
+        &[],
+    ));
 }
 
 /// `demangle`: the input as a name (lossily UTF-8), through `demangle::any`,
@@ -470,6 +518,13 @@ pub const STREAMS_WORK: super::work::Linear = super::work::Linear {
 /// six pass the debug replay, and the first ran 20,000 times in the fuzz
 /// build alone without failing).
 pub const HEAP_WORK: super::work::Linear = super::work::Linear {
+    per_unit: std::time::Duration::from_nanos(50),
+    base: std::time::Duration::from_millis(1),
+};
+/// The object-census branch of the heap selector (task K2): one linear
+/// scan of the same region. The bound is the heap walk's, until a replay
+/// measures a tighter one.
+pub const OBJECTS_WORK: super::work::Linear = super::work::Linear {
     per_unit: std::time::Duration::from_nanos(50),
     base: std::time::Duration::from_millis(1),
 };

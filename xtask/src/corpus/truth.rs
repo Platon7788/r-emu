@@ -256,7 +256,9 @@ pub(crate) fn read(text_in: &str) -> Result<Truth, String> {
             };
             let index = match o.get("index") {
                 None => -1,
-                Some(Json::Int(n)) => i64::try_from(*n).map_err(|_| "object: `index` is out of range")?,
+                Some(Json::Int(n)) => {
+                    i64::try_from(*n).map_err(|_| "object: `index` is out of range")?
+                }
                 Some(_) => return Err("object: `index` is not a number".to_string()),
             };
             let state = optional_text("state", "live")?;

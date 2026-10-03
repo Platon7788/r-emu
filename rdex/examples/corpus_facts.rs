@@ -33,7 +33,9 @@
 //! - `block\t<32|64>\t<heap>\t<address>\t<user|->\t<user size|->\t<block size>\t<state>\t<origin>`;
 //! - `refusal\t<32|64>\t<heap|->\t<code>`;
 //! - `word\t<address>\t<value|absent>`: the pointer-sized word at each
-//!   address of `--probe` (the object census's inputs, task K2's later);
+//!   address of `--probe`;
+//! - `census\t<ok|refused>\t<candidates>\t<unverified>`, then `cobject` and
+//!   `vword`: task K2, rdex's object census;
 //! - `end\t<blocks>`: written last, so a cut file is told from a short one.
 //!
 //! The file is the comparators' input, not a report: it holds addresses
@@ -237,6 +239,7 @@ fn facts(path: &str, probe: Option<&str>, word_bytes: usize) -> Result<String, S
     // Each thread's stack as the thread list records it, and its 32-bit
     // words as the dump holds them (wherever in the dump they are: a full
     // dump keeps them in its Memory64 list), at most MAX_STACK_WORDS each.
+    let mut stacks = Vec::new();
     let mut sorted: Vec<&rdex::CapturedRegion<'_>> = regions.iter().collect();
     sorted.sort_by_key(|r| r.start());
     let word_at = |address: u64| -> Option<u32> {
@@ -258,6 +261,15 @@ fn facts(path: &str, probe: Option<&str>, word_bytes: usize) -> Result<String, S
                     words.push((at, v));
                 }
                 at += 4;
+            }
+            stacks.push((start, end));
+            // A sibling stack the thread list does not name: the 32-bit
+            // stack of a WOW64 thread, whose list entry is the 64-bit one.
+            for range in teb_stacks(&spans, th.raw.teb) {
+                let overlaps = stacks.iter().any(|&(lo, hi)| range.0 < hi && lo < range.1);
+                if !overlaps {
+                    stacks.push(range);
+                }
             }
             let _ = writeln!(
                 t,
@@ -334,8 +346,90 @@ fn facts(path: &str, probe: Option<&str>, word_bytes: usize) -> Result<String, S
             );
         }
     }
+    write_census(&mut t, &loader, &spans, &heaps, &stacks);
     let _ = writeln!(t, "end\t{blocks:x}");
     Ok(t)
+}
+
+/// `NtTib.StackLimit..StackBase` of a TEB and of its WOW64 sibling, when
+/// the self-pointer proves the width. A 64-bit writer's thread list names
+/// the 64-bit stack; the 32-bit objects of a WOW64 process live on the other.
+fn teb_stacks(regions: &[(u64, &[u8])], teb: u64) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    for address in [teb, teb.wrapping_add(0x2000), teb.wrapping_sub(0x2000)] {
+        // 32-bit: StackBase +4, StackLimit +8, Self +0x18.
+        if let Some(range) = tib_stack(regions, address, 4, 4, 8, 0x18) {
+            out.push(range);
+        }
+        // 64-bit: StackBase +8, StackLimit +0x10, Self +0x30.
+        if let Some(range) = tib_stack(regions, address, 8, 8, 0x10, 0x30) {
+            out.push(range);
+        }
+    }
+    out
+}
+
+fn tib_stack(
+    regions: &[(u64, &[u8])],
+    teb: u64,
+    width: u8,
+    base_off: u64,
+    limit_off: u64,
+    self_off: u64,
+) -> Option<(u64, u64)> {
+    let word = |at| -> Option<u64> {
+        let i = regions.partition_point(|&(start, _)| start <= at);
+        let (start, bytes) = regions.get(i.checked_sub(1)?)?;
+        let offset = usize::try_from(at - start).ok()?;
+        let n = width as usize;
+        let b = bytes.get(offset..offset.checked_add(n)?)?;
+        Some(if width == 8 {
+            u64::from_le_bytes(b.try_into().ok()?)
+        } else {
+            u64::from(u32::from_le_bytes(b[..4].try_into().ok()?))
+        })
+    };
+    if word(teb + self_off)? != teb {
+        return None;
+    }
+    let base = word(teb + base_off)?;
+    let limit = word(teb + limit_off)?;
+    if limit < base && base - limit <= (16 << 20) {
+        Some((limit, base))
+    } else {
+        None
+    }
+}
+
+fn write_census(
+    t: &mut String,
+    loader: &rdex::MinidumpLoader<'_>,
+    spans: &[(u64, &[u8])],
+    heaps: &rdex::dump_heap::DumpHeaps,
+    stacks: &[(u64, u64)],
+) {
+    let memory = rdex::MinidumpMemory::new(loader.get_dump());
+    let mut infos = Vec::new();
+    for module in loader.get_modules() {
+        let base = module.raw.base_of_image;
+        let size = u64::from(module.raw.size_of_image);
+        if let Ok(info) = rdex::rtti::recover_types_from_memory(&memory, base, None) {
+            infos.push((base, size, info));
+        }
+    }
+    let images: Vec<rdex::objects::ImageTypes<'_>> = infos
+        .iter()
+        .map(|(base, size, types)| rdex::objects::ImageTypes::new(*base, *size, types))
+        .collect();
+    let prepared = rdex::objects::prepare(&images, spans);
+    let census = rdex::objects::census(&rdex::objects::CensusInput::new(
+        spans,
+        heaps,
+        &prepared,
+        stacks,
+        &[],
+    ));
+    rdex::objects::write_facts(t, &census);
 }
 
 /// One page's captured part.

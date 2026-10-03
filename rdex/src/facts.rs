@@ -198,6 +198,16 @@
 //!   [`ProvenPeb`], [`TebRefusal`] and [`ProcessEnvironmentBlocks`] are
 //!   `#[non_exhaustive]`; [`TebWidth`] stays exhaustive, because Windows has
 //!   exactly two x86 worlds.
+//! * **Since version 19 (task K2):** the object census of a dump,
+//!   [`census`] over [`CensusInput`] (captured ranges, the heap walk, the
+//!   [`Prepared`] catalog [`prepare`] builds from each module's
+//!   [`TypeInfo`]), and what it answers: [`Census`], [`ReportedObject`].
+//!   [`VftableHead`] is one head the scan matches; [`VptrStore`] is where a
+//!   constructor or destructor writes it; [`ImageSpan`] is a section;
+//!   [`ImageTypes`] is one module handed to [`prepare`]; [`heads_of`] is
+//!   that catalog from one [`TypeInfo`]; [`write_facts`] is the
+//!   `census` / `cobject` / `vword` lines. [`MAX_CANDIDATE_WORDS`] is the
+//!   ceiling. Every struct is `#[non_exhaustive]`. No engine registry is read.
 //! * **What is not in it:** the test hook `cancel::reaper_backlog`
 //!   (`#[doc(hidden)]`, task R8 fix round 3: not a supported item, no facts
 //!   version guards it), deeper payloads (the class and vtable ids inside a
@@ -251,8 +261,8 @@
 /// what each version changed.
 ///
 /// To hear about every such change at one line of your build:
-/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 18);`.
-pub const FACTS_VERSION: u32 = 18;
+/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 19);`.
+pub const FACTS_VERSION: u32 = 19;
 
 // ── PE image: a file, its sections, as memory, a mapped one's headers ──────
 pub use crate::limits::{MAX_IMAGE_SIZE, MAX_PDATA_FILLER_RUN};
@@ -410,4 +420,10 @@ pub use crate::dump_heap::{
 pub use crate::teb_worlds::{
     ProcessEnvironmentBlocks, ProvenPeb, ProvenTeb, TebProof, TebRefusal, TebWidth,
     WOW64_TEB_DISTANCE,
+};
+
+// ── Live C++ objects in a dump (task K2). No engine registry. ──────────────
+pub use crate::objects::{
+    Census, CensusInput, ImageSpan, ImageTypes, MAX_CANDIDATE_WORDS, Prepared, ReportedObject,
+    VftableHead, VptrStore, census, heads_of, prepare, write_facts,
 };

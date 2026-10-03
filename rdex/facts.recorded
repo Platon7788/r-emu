@@ -384,3 +384,20 @@ baseline: 22516bdf70147b664149036092bf545eca5d102b
 + teb_worlds::TebRefusal
 + teb_worlds::TebWidth
 + teb_worlds::WOW64_TEB_DISTANCE
+
+version 19 additive 2026-10-03 (task K2: the object census of a dump, drafted for VectRE's sign-off; no engine registry)
+baseline: 22516bdf70147b664149036092bf545eca5d102b
+# rdex::objects
++ objects::Census
++ objects::CensusInput
++ objects::ImageSpan
++ objects::ImageTypes
++ objects::MAX_CANDIDATE_WORDS
++ objects::Prepared
++ objects::ReportedObject
++ objects::VftableHead
++ objects::VptrStore
++ objects::census
++ objects::heads_of
++ objects::prepare
++ objects::write_facts

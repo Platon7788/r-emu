@@ -208,6 +208,12 @@ impl CensusReport {
                 self.stale.as_live
             ));
         }
+        if self.candidates > 0 && self.units() > 0 && self.found() == 0 {
+            v.push(format!(
+                "the census found none of the {} truth objects it could compare",
+                self.units()
+            ));
+        }
         v
     }
 }
@@ -307,7 +313,11 @@ pub(crate) fn census(f: &Facts, t: &Truth) -> CensusReport {
         if found.proofs.iter().any(|p| p.starts_with("object.reach")) {
             reach.1 += 1;
         }
-        for p in found.proofs.iter().filter(|p| p.starts_with("object.reach")) {
+        for p in found
+            .proofs
+            .iter()
+            .filter(|p| p.starts_with("object.reach"))
+        {
             *r.reached_from.entry(p.clone()).or_default() += 1;
         }
     }
@@ -320,8 +330,15 @@ pub(crate) fn census(f: &Facts, t: &Truth) -> CensusReport {
             .any(|fr| fr.address <= a && a < fr.address + fr.size.max(1))
     };
     let decoys: BTreeSet<u64> = t.decoys.iter().map(|d| d.address).collect();
-    for o in c.objects.iter().filter(|o| o.width == width && o.state != "unverified") {
-        if !o.class_vftable.is_some_and(in_module) {
+    for o in c
+        .objects
+        .iter()
+        .filter(|o| o.width == width && o.state != "unverified")
+    {
+        // A class the truth never named is not the witness's. The module
+        // also holds the compiler's own classes; judging those as the
+        // witness's objects invents failures the truth cannot refute.
+        if !o.class_vftable.is_some_and(|va| class_of.contains_key(&va)) {
             r.outside += 1;
             continue;
         }
@@ -338,8 +355,17 @@ pub(crate) fn census(f: &Facts, t: &Truth) -> CensusReport {
                 Err(format!("{} for a {want} object", o.state))
             }
         } else if freed_at(o.start) {
+            let on_free = f
+                .blocks
+                .iter()
+                .any(|b| b.width == width && b.state == "free" && b.user == Some(o.start));
             if o.state == "stale" {
                 Ok(())
+            } else if o.state == "live" && !on_free {
+                // The block is busy: a later allocation reused a record the
+                // witness still lists as freed. Not judged either way.
+                p.unjudged += 1;
+                continue;
             } else {
                 Err(format!("{} for a freed object", o.state))
             }
@@ -377,7 +403,17 @@ pub(crate) fn census(f: &Facts, t: &Truth) -> CensusReport {
         }
         let end = fr.address + fr.size.max(1);
         let here: Vec<&&CensusObject> = objects.range(fr.address..end).map(|(_, o)| o).collect();
-        if here.iter().any(|o| o.state == "live") {
+        // A live report is the forbidden one when its own block is free.
+        // A busy block inside a freed record is a later allocation that
+        // reused the memory (the witness's freed list keeps the old
+        // object; HeapWalk's flag on the block is busy).
+        let live_on_free = here.iter().any(|o| {
+            o.state == "live"
+                && f.blocks
+                    .iter()
+                    .any(|b| b.width == width && b.state == "free" && b.user == Some(o.start))
+        });
+        if live_on_free {
             r.stale.as_live += 1;
         } else if here.iter().any(|o| o.state == "stale") {
             r.stale.as_stale += 1;
@@ -538,7 +574,10 @@ pub(crate) fn render(r: &CensusReport) -> String {
         "\n       B precision: {} right of {} ({}); wrong {:?}",
         r.b_precision.right,
         r.b_precision.right + r.b_precision.wrong,
-        pct(r.b_precision.right, r.b_precision.right + r.b_precision.wrong),
+        pct(
+            r.b_precision.right,
+            r.b_precision.right + r.b_precision.wrong
+        ),
         r.b_wrong
     );
     s
@@ -643,10 +682,8 @@ mod tests {
             offset: 0,
             value: SHAPE,
         });
-        t.chains.insert(
-            ("Circle".into(), 0),
-            vec!["Circle".into(), "Shape".into()],
-        );
+        t.chains
+            .insert(("Circle".into(), 0), vec!["Circle".into(), "Shape".into()]);
         let mut f = Facts::default();
         for a in [HEAP + 0x10, HEAP + 0x40, HEAP + 0x70, HEAP + 0x200] {
             f.words.insert(a, Some(CIRCLE));
@@ -711,6 +748,22 @@ mod tests {
         assert_eq!(r.units(), 4);
     }
 
+    /// A present census that names no truth object is a failed comparison,
+    /// not a quiet zero. Facts with no census line still compare nothing.
+    #[test]
+    fn a_census_that_finds_nothing_fails() {
+        let (mut f, t) = world();
+        let c = f.census.as_mut().unwrap();
+        c.objects.clear();
+        let r = census(&f, &t);
+        assert!(r.found() == 0 && r.units() > 0);
+        assert!(
+            r.violations().iter().any(|s| s.contains("found none")),
+            "{:?}",
+            r.violations()
+        );
+    }
+
     /// The comparator fails when it compared nothing: facts without a census
     /// compare no unit (so `corpus-check`'s "nothing compared" verdict and
     /// its skip by reason are what a run without the census meets).
@@ -744,7 +797,10 @@ mod tests {
         let v = r.violations();
         assert!(v.iter().any(|s| s.contains("proven tier")), "{v:?}");
         assert!(v.iter().any(|s| s.contains("reported live")), "{v:?}");
-        assert!(v.iter().any(|s| s.contains("live state's precision")), "{v:?}");
+        assert!(
+            v.iter().any(|s| s.contains("live state's precision")),
+            "{v:?}"
+        );
     }
 
     #[test]
