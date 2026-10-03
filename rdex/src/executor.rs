@@ -322,6 +322,24 @@ impl<'a> FunctionExecutor<'a> {
         self.process.teb_is_synthetic()
     }
 
+    /// What this executor's TEB — the one `VMContext` hung FS (x86) or GS
+    /// (x86-64) off — is noted for: `PE0180` (`teb-unverified`, a note) when
+    /// the process proves it only at the
+    /// [`Unverified`](crate::teb_worlds::TebProof::Unverified) tier (a dump
+    /// that carries no TEB page: the thread list's address, by the standard
+    /// writers' convention); empty for every other tier and for a process
+    /// that builds its own TEB. Task PEB-TEB64 fix round 1: an unverified
+    /// TEB is never used silently.
+    pub fn teb_notes(&self) -> crate::diagnostics::Diagnostics {
+        let mut notes = crate::diagnostics::Diagnostics::new();
+        if let Ok(Some(proven)) = self.process.teb_proof()
+            && let Some(note) = proven.unverified_note()
+        {
+            notes.push(note);
+        }
+        notes
+    }
+
     /// The account of the synthetic PEB behind this executor, or `None` when
     /// the PEB is a real one out of a dump.
     ///

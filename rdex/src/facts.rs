@@ -179,6 +179,25 @@
 //!   Every enum and every struct with public fields is `#[non_exhaustive]`;
 //!   [`DumpHeaps`] keeps its indexes private, and the options and limits
 //!   their fields.
+//! * **Since version 18 (task PEB-TEB64, the defect K1's pilot found):**
+//!   the PEB of each world of a dump, what
+//!   `MinidumpLoader::process_environment_blocks` answers —
+//!   [`ProcessEnvironmentBlocks`] (the 32-bit and the 64-bit world, each a
+//!   [`ProvenPeb`] or a [`TebRefusal`]), the [`ProvenTeb`] each PEB was read
+//!   out of with its [`TebProof`] (a self-pointer check, on the listed TEB or
+//!   on its WOW64 sibling), [`TebWidth`], and [`WOW64_TEB_DISTANCE`].
+//!   `MinidumpLoader::peb_address` and `get_teb_address` keep their
+//!   signatures and answer the presented world's proven PEB and TEB; their
+//!   errors downcast to [`TebRefusal`], whose `code()` is one of
+//!   `PE0170`..`PE0179`. `MinidumpLoader::thread_teb` / `main_thread_teb`
+//!   and `ProcessTrait::teb_proof` answer a [`ProvenTeb`] with its tier; the
+//!   lowest, `TebProof::Unverified` (no TEB page captured, the thread
+//!   list's address by convention), is noted `PE0180` at every use (task
+//!   PEB-TEB64 fix round 1, still before version 18 is published).
+//!   [`TebProof`], [`ProvenTeb`],
+//!   [`ProvenPeb`], [`TebRefusal`] and [`ProcessEnvironmentBlocks`] are
+//!   `#[non_exhaustive]`; [`TebWidth`] stays exhaustive, because Windows has
+//!   exactly two x86 worlds.
 //! * **What is not in it:** the test hook `cancel::reaper_backlog`
 //!   (`#[doc(hidden)]`, task R8 fix round 3: not a supported item, no facts
 //!   version guards it), deeper payloads (the class and vtable ids inside a
@@ -232,8 +251,8 @@
 /// what each version changed.
 ///
 /// To hear about every such change at one line of your build:
-/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 17);`.
-pub const FACTS_VERSION: u32 = 17;
+/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 18);`.
+pub const FACTS_VERSION: u32 = 18;
 
 // ── PE image: a file, its sections, as memory, a mapped one's headers ──────
 pub use crate::limits::{MAX_IMAGE_SIZE, MAX_PDATA_FILLER_RUN};
@@ -385,4 +404,10 @@ pub use crate::dump_heap::{
     FrontEnd, Heap, HeapBlock, HeapGap, HeapGapKind, HeapKind, HeapLimit, HeapPlace, HeapRefusal,
     HeapRefusalReason, HeapSegment, HeapWalkLimits, HeapWalkOptions, HeapWidth, InternalKind,
     LayoutFamily, walk_dump_heaps,
+};
+
+// ── The PEB and TEB of each world of a dump, each proven (PEB-TEB64) ───────
+pub use crate::teb_worlds::{
+    ProcessEnvironmentBlocks, ProvenPeb, ProvenTeb, TebProof, TebRefusal, TebWidth,
+    WOW64_TEB_DISTANCE,
 };

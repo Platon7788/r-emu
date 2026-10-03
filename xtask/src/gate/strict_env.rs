@@ -103,7 +103,8 @@ pub(crate) const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // TEB offsets, the 32-bit thread context and the WoW64 refusal measured
     // against nothing at all — every one of which is a number this crate reads
     // out of a live field either way. That is the skip this name exists to
-    // turn into a failure.
+    // turn into a failure. `rdex/tests/peb_teb_host_oracle.rs` (task
+    // PEB-TEB64) reads it too, and needs MSVC `cl.exe` for both widths.
     ("RDEX_REQUIRE_WOW64_ORACLE", "1"),
     // `rdex/tests/win32_abi_oracle.rs`'s gate — Stage 6.5, 6.6 and 6.7. The
     // seventh Windows-only entry, and it needs **three** things `cfg!(windows)`

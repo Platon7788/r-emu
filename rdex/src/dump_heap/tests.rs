@@ -556,6 +556,20 @@ fn the_world_of_a_teb_is_read_from_its_self_pointer() {
     }
 }
 
+/// Task PEB-TEB64 fix round 1 (M5): the heap walk decides a TEB's width by
+/// the one rule `teb_worlds` holds, so a page naming itself at both widths'
+/// `NtTib.Self` is no world, not the 32-bit one.
+#[test]
+fn a_teb_naming_itself_at_both_widths_is_no_world() {
+    let mut memory = Synthetic::default();
+    let teb = 0x0050_0000u64;
+    memory.map(teb, vec![0; 0x1000]);
+    memory.write(teb + 0x18, &(teb as u32).to_le_bytes());
+    memory.write(teb + 0x30, &teb.to_le_bytes());
+    memory.write(teb + 0x60, &0x0060_0000u64.to_le_bytes());
+    assert!(super::discover::worlds(&memory, teb).is_empty());
+}
+
 /// The LFH key: the one most subsegments yield.
 mod lfh_key {
     use super::super::lfh::{Sub, derive_key};

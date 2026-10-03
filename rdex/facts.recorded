@@ -373,3 +373,14 @@ baseline: 22516bdf70147b664149036092bf545eca5d102b
 + dump_heap::HeapRefusal
 + dump_heap::HeapRefusalReason
 + dump_heap::HeapLimit
+
+version 18 additive 2026-10-02 (task PEB-TEB64: the PEB of each world of a dump, each proven by a TEB's self-pointer; peb_address and get_teb_address keep their signatures and answer the presented world's)
+baseline: 22516bdf70147b664149036092bf545eca5d102b
+# The answer of MinidumpLoader::process_environment_blocks
++ teb_worlds::ProcessEnvironmentBlocks
++ teb_worlds::ProvenPeb
++ teb_worlds::ProvenTeb
++ teb_worlds::TebProof
++ teb_worlds::TebRefusal
++ teb_worlds::TebWidth
++ teb_worlds::WOW64_TEB_DISTANCE

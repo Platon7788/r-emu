@@ -1266,9 +1266,14 @@ fn callable_spec(callee: &[u8]) -> DumpSpec {
         data: vec![0u8; 0x1000],
         protection: PAGE_READWRITE,
     });
+    // A captured TEB names itself (`NtTib.Self`, +0x30 in a TEB64), as every
+    // real one does: since task PEB-TEB64 a captured page that does not is
+    // refused rather than handed to GS as a TEB.
+    let mut teb = vec![0u8; TEB_SIZE];
+    teb[0x30..0x38].copy_from_slice(&TEB.to_le_bytes());
     spec.regions.push(Region {
         address: TEB,
-        data: vec![0u8; TEB_SIZE],
+        data: teb,
         protection: PAGE_READWRITE,
     });
     spec

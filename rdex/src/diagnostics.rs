@@ -156,6 +156,17 @@
 //! | `PE0165` | `heap-large-tree-encoded` | Degraded | [`HeapRefusalReason::LargeTreeEncoded`](crate::dump_heap::HeapRefusalReason) — a segment heap's large-block tree is encoded, which is not read (task K1 fix round 1) |
 //! | `PE0166` | `heap-range-overlap` | Degraded | [`HeapRefusalReason::RangeOverlap`](crate::dump_heap::HeapRefusalReason) — an NT segment, a page segment, a virtual or a large block whose range overlaps one another part of the walk (any heap of the dump) already holds; refused whole (task K1 fix round 1; segments since its fix round 2, which were `PE0153`) |
 //! | `PE0167` | `heap-ntdll-revision-unmeasured` | Note | in [`DumpHeaps::notes`](crate::dump_heap::DumpHeaps): a world's `ntdll` is a build a heap layout table is accepted for, at a revision the tables were not measured on; the heaps are walked (the head check and every block's own proof still apply) and the revision is named (task K1 fix round 2) |
+//! | `PE0170` | `teb-no-threads` | Refused | [`TebRefusal::NoThreads`](crate::teb_worlds::TebRefusal) — the dump has no thread list or lists no thread, so it names no TEB (task PEB-TEB64) |
+//! | `PE0171` | `teb-unsupported-architecture` | Refused | [`TebRefusal::UnsupportedArchitecture`](crate::teb_worlds::TebRefusal) — an ARM64 dump has no x86 TEB (task PEB-TEB64) |
+//! | `PE0172` | `teb-not-captured` | Refused | [`TebRefusal::NotCaptured`](crate::teb_worlds::TebRefusal) — a listed TEB's self-pointer words are not in the dump, and no other thread proves the list's width (task PEB-TEB64) |
+//! | `PE0173` | `teb-not-a-teb` | Refused | [`TebRefusal::NotATeb`](crate::teb_worlds::TebRefusal) — a captured listed TEB that neither width's `NtTib.Self` names (task PEB-TEB64) |
+//! | `PE0174` | `teb-ambiguous` | Refused | [`TebRefusal::Ambiguous`](crate::teb_worlds::TebRefusal) — a listed TEB that both widths' `NtTib.Self` name (task PEB-TEB64) |
+//! | `PE0175` | `teb-sibling-not-proven` | Refused | [`TebRefusal::SiblingNotProven`](crate::teb_worlds::TebRefusal) — the listed TEB is the other world's and this world's TEB of the thread does not prove (task PEB-TEB64) |
+//! | `PE0176` | `teb-peb-not-captured` | Refused | [`TebRefusal::PebNotCaptured`](crate::teb_worlds::TebRefusal) — a proven TEB's `ProcessEnvironmentBlock` word is not in the dump (task PEB-TEB64) |
+//! | `PE0177` | `teb-peb-zero` | Refused | [`TebRefusal::PebZero`](crate::teb_worlds::TebRefusal) — a proven TEB's `ProcessEnvironmentBlock` is zero (task PEB-TEB64) |
+//! | `PE0178` | `teb-no-such-world` | Refused | [`TebRefusal::NoSuchWorld`](crate::teb_worlds::TebRefusal) — the dump's TEBs show the process has no world of that width (task PEB-TEB64 fix round 1) |
+//! | `PE0179` | `teb-listed-widths-disagree` | Refused | [`TebRefusal::ListedWidthsDisagree`](crate::teb_worlds::TebRefusal) — the thread list holds proven TEBs of both widths, so an uncaptured one's width is not decided (task PEB-TEB64 fix round 1) |
+//! | `PE0180` | `teb-unverified` | Note | a TEB used at [`TebProof::Unverified`](crate::teb_worlds::TebProof) — the thread list's address taken by the standard writers' convention because no listed TEB of any thread is captured — recorded at every use ([`ProvenTeb::unverified_note`](crate::teb_worlds::ProvenTeb::unverified_note)) (task PEB-TEB64 fix round 1) |
 //!
 //! The table is in code order and the registry is asserted to be in the
 //! same order, so each task's range is appended rather than interleaved:
@@ -809,6 +820,30 @@ pub const HEAP_LARGE_TREE_ENCODED: &str = "PE0165";
 pub const HEAP_RANGE_OVERLAP: &str = "PE0166";
 /// `PE0167`.
 pub const HEAP_NTDLL_REVISION_UNMEASURED: &str = "PE0167";
+// Task PEB-TEB64: the TEB/PEB proof's refusals, one code per
+// `teb_worlds::TebRefusal` variant, in the block PE0170..PE0179 it takes.
+/// `PE0170`.
+pub const TEB_NO_THREADS: &str = "PE0170";
+/// `PE0171`.
+pub const TEB_UNSUPPORTED_ARCHITECTURE: &str = "PE0171";
+/// `PE0172`.
+pub const TEB_NOT_CAPTURED: &str = "PE0172";
+/// `PE0173`.
+pub const TEB_NOT_A_TEB: &str = "PE0173";
+/// `PE0174`.
+pub const TEB_AMBIGUOUS: &str = "PE0174";
+/// `PE0175`.
+pub const TEB_SIBLING_NOT_PROVEN: &str = "PE0175";
+/// `PE0176`.
+pub const TEB_PEB_NOT_CAPTURED: &str = "PE0176";
+/// `PE0177`.
+pub const TEB_PEB_ZERO: &str = "PE0177";
+/// `PE0178`.
+pub const TEB_NO_SUCH_WORLD: &str = "PE0178";
+/// `PE0179`.
+pub const TEB_LISTED_WIDTHS_DISAGREE: &str = "PE0179";
+/// `PE0180`. A note, not a refusal: a TEB used at its lowest tier.
+pub const TEB_UNVERIFIED: &str = "PE0180";
 
 /// The `PE0xxx` table, in code order — the module doc's table as data, so a
 /// test can hold the two to each other and a consumer can list what a code
@@ -1421,6 +1456,61 @@ pub const REGISTRY: &[CodeEntry] = &[
         name: "heap-ntdll-revision-unmeasured",
         severities: &[Severity::Note],
     },
+    CodeEntry {
+        code: TEB_NO_THREADS,
+        name: "teb-no-threads",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: TEB_UNSUPPORTED_ARCHITECTURE,
+        name: "teb-unsupported-architecture",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: TEB_NOT_CAPTURED,
+        name: "teb-not-captured",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: TEB_NOT_A_TEB,
+        name: "teb-not-a-teb",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: TEB_AMBIGUOUS,
+        name: "teb-ambiguous",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: TEB_SIBLING_NOT_PROVEN,
+        name: "teb-sibling-not-proven",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: TEB_PEB_NOT_CAPTURED,
+        name: "teb-peb-not-captured",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: TEB_PEB_ZERO,
+        name: "teb-peb-zero",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: TEB_NO_SUCH_WORLD,
+        name: "teb-no-such-world",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: TEB_LISTED_WIDTHS_DISAGREE,
+        name: "teb-listed-widths-disagree",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: TEB_UNVERIFIED,
+        name: "teb-unverified",
+        severities: &[Severity::Note],
+    },
 ];
 
 /// The first code of the range reserved for wave 6 task 10.
@@ -1508,6 +1598,14 @@ mod tests {
             known_code("PE0168"),
             None,
             "K1 issued PE0140..PE0167 (PE0167 in its fix round 2), nothing past it"
+        );
+        assert_eq!(known_code("PE0170"), Some("PE0170"));
+        assert_eq!(known_code("PE0179"), Some("PE0179"));
+        assert_eq!(known_code("PE0180"), Some("PE0180"));
+        assert_eq!(
+            known_code("PE0181"),
+            None,
+            "PEB-TEB64 issued PE0170..PE0180 (PE0180 in its fix round 1), nothing past it"
         );
         assert_eq!(known_code("PE2001"), None, "reserved, not yet issued");
     }

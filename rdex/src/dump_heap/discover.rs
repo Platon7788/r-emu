@@ -15,6 +15,7 @@ use super::{
 };
 use crate::cancel::{Cancelled, Checkpoint, PER_ITEM};
 use crate::limits::{MAX_HEAP_IMAGE_SECTIONS, MAX_USER_ADDRESS_32};
+use crate::teb_worlds::{self, TebWidth, TebWords};
 
 /// A world's TEB and PEB, each validated by its self-pointer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,59 +25,50 @@ pub(crate) struct World {
     pub peb: u64,
 }
 
-/// `NT_TIB.Self`: +0x18 in a TEB32, +0x30 in a TEB64.
-const TEB32_SELF: u64 = 0x18;
-const TEB64_SELF: u64 = 0x30;
-/// `TEB.ProcessEnvironmentBlock`.
-const TEB32_PEB: u64 = 0x30;
-const TEB64_PEB: u64 = 0x60;
 /// `PEB.ProcessHeap`.
 const PEB32_PROCESS_HEAP: u64 = 0x18;
 const PEB64_PROCESS_HEAP: u64 = 0x30;
-/// In a WOW64 thread the TEB32 sits this far above the TEB64.
-const WOW64_TEB_DISTANCE: u64 = 0x2000;
 
-/// The worlds of the process from one thread's TEB: which kind it is is
-/// read from its self-pointer, never assumed from the writer (a 32-bit
-/// writer's thread list has carried the TEB64, measured on an owner's dump).
-pub(crate) fn worlds(bytes: &dyn HeapBytes, teb: u64) -> Vec<World> {
-    let r32 = Reader::new(bytes, 4);
-    let r64 = Reader::new(bytes, 8);
-    let is32 = |t: u64| {
-        t <= MAX_USER_ADDRESS_32 && t.checked_add(TEB32_SELF).and_then(|a| r32.ptr(a)) == Some(t)
-    };
-    let is64 = |t: u64| t.checked_add(TEB64_SELF).and_then(|a| r64.ptr(a)) == Some(t);
-    let (teb32, teb64) = if is32(teb) {
-        (
-            Some(teb),
-            teb.checked_sub(WOW64_TEB_DISTANCE).filter(|&t| is64(t)),
-        )
-    } else if is64(teb) {
-        (
-            teb.checked_add(WOW64_TEB_DISTANCE).filter(|&t| is32(t)),
-            Some(teb),
-        )
-    } else {
-        (None, None)
-    };
-    let mut out = Vec::new();
-    if let Some(teb) = teb32
-        && let Some(peb) = r32.ptr_at(teb, TEB32_PEB).filter(|&p| p != 0)
-    {
-        out.push(World {
-            width: HeapWidth::Bits32,
-            teb,
-            peb,
-        });
+/// The heap walk's bytes as the words `teb_worlds` reads.
+struct HeapWords<'a>(&'a dyn HeapBytes);
+
+impl TebWords for HeapWords<'_> {
+    fn u32_at(&self, address: u64) -> Option<u32> {
+        let mut word = [0u8; 4];
+        self.0
+            .read_into(address, &mut word)
+            .then(|| u32::from_le_bytes(word))
     }
-    if let Some(teb) = teb64
-        && let Some(peb) = r64.ptr_at(teb, TEB64_PEB).filter(|&p| p != 0)
-    {
-        out.push(World {
-            width: HeapWidth::Bits64,
-            teb,
-            peb,
-        });
+    fn u64_at(&self, address: u64) -> Option<u64> {
+        let mut word = [0u8; 8];
+        self.0
+            .read_into(address, &mut word)
+            .then(|| u64::from_le_bytes(word))
+    }
+}
+
+/// The worlds of the process from one thread's TEB, by the one rule
+/// `crate::teb_worlds` holds (task PEB-TEB64 fix round 1, M5): which kind
+/// the TEB is is read from its self-pointer, never assumed from the writer (a
+/// 32-bit writer's thread list has carried the TEB64, measured on an owner's
+/// dump); its WOW64 sibling is the other world's TEB when its own
+/// self-pointer proves; a TEB that names itself at both widths is no world.
+pub(crate) fn worlds(bytes: &dyn HeapBytes, teb: u64) -> Vec<World> {
+    let words = HeapWords(bytes);
+    let mut out = Vec::new();
+    for (width, heap_width) in [
+        (TebWidth::Bits32, HeapWidth::Bits32),
+        (TebWidth::Bits64, HeapWidth::Bits64),
+    ] {
+        if let Ok(proven) = teb_worlds::teb_of_width(&words, 0, teb, width)
+            && let Ok(peb) = teb_worlds::peb_of(&words, proven)
+        {
+            out.push(World {
+                width: heap_width,
+                teb: proven.address,
+                peb: peb.address,
+            });
+        }
     }
     out
 }
