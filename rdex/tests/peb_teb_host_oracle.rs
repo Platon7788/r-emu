@@ -754,6 +754,9 @@ mod host_free {
         assert_eq!(proven.address, TEB32);
         assert_eq!(proven.proof, TebProof::Unverified);
         assert_eq!(ProcessTrait::teb_proof(&loader).unwrap(), Some(proven));
+        // The borrowed loader answers the same (an executor over a borrowed
+        // dump holds one).
+        assert_eq!(ProcessTrait::teb_proof(&&loader).unwrap(), Some(proven));
         let note = proven
             .unverified_note()
             .expect("the unverified tier's note");
@@ -883,12 +886,15 @@ mod host_free {
         );
         assert!(loader.get_thread_context(TID).is_err());
         let frames = loader.call_stack_of(TID, 8);
-        assert!(frames.is_ok(), "{:#}", frames.unwrap_err());
+        let frames = frames.unwrap_or_else(|error| panic!("{error:#}"));
+        // The walk ran: its first frame is the context's own (RIP 0 here).
+        assert!(!frames.is_empty(), "the walk returned no frame");
+        assert_eq!(frames[0].rip, 0);
         assert!(
             loader
                 .thread_stacks_all(8)
                 .iter()
-                .any(|(thread, _)| *thread == TID),
+                .any(|(thread, frames)| *thread == TID && !frames.is_empty()),
             "thread_stacks_all left the thread out"
         );
     }

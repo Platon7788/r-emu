@@ -1230,14 +1230,9 @@ impl<'a> MinidumpLoader<'a> {
     /// [`thread_teb`](Self::thread_teb) as an `anyhow` error naming the
     /// thread and the presented world, downcastable to the [`TebRefusal`].
     fn presented_teb(&self, thread_id: u32) -> Result<u64> {
-        if TebWidth::of(self.architecture).is_none() {
-            return self
-                .listed_tebs()
-                .into_iter()
-                .find(|&(id, _)| id == thread_id)
-                .map(|(_, listed)| listed)
-                .ok_or_else(|| anyhow::Error::new(TebRefusal::NoThreads));
-        }
+        // Only `get_thread_context` calls this, after `thread_registers` has
+        // refused an ARM64 dump, so `thread_teb`'s `UnsupportedArchitecture`
+        // is never reached through it.
         self.thread_teb(thread_id)
             .map(|teb| teb.address)
             .map_err(|refusal| {

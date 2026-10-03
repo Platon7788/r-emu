@@ -812,6 +812,30 @@ mod tests {
         );
     }
 
+    /// The 4 GiB bound is inclusive: a TEB32 can sit at `0xFFFF_FFFF` by
+    /// [`self_pointer`]'s rule, so a sibling's place there that is not
+    /// captured is no evidence of absence.
+    #[test]
+    fn a_sibling_place_at_the_last_32_bit_address_is_no_evidence_of_absence() {
+        let mut memory = OwnedMemory::new();
+        let teb = 0xFFFF_DFFFu64;
+        memory
+            .map(0xFFFF_D000, 0x2000, Permission::READ | Permission::WRITE)
+            .unwrap();
+        memory.write_u64(teb + 0x30, teb).unwrap();
+        memory.write_u64(teb + 0x60, PEB64).unwrap();
+        let blocks = environment_blocks(&w(&memory), &[(3, teb)]);
+        assert_eq!(
+            blocks.bits32,
+            Err(TebRefusal::SiblingNotProven {
+                thread_id: 3,
+                listed: teb,
+                listed_width: TebWidth::Bits64,
+                sibling: Some(0xFFFF_FFFF),
+            })
+        );
+    }
+
     #[test]
     fn an_uncaptured_teb_is_refused_and_the_next_thread_answers() {
         let memory = wow64();
