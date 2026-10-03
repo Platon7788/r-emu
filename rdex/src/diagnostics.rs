@@ -171,6 +171,7 @@
 //! | `PE0191` | `census-stack-unbounded` | Refused | a thread's stack in a world whose stack pointer the dump does not hold (the 32-bit world of a WOW64 thread, written by a 64-bit writer): read whole, it reaches nothing and no construction or destruction is judged from it ([`census`](crate::objects::census), task K2) |
 //! | `PE0192` | `census-functions-not-recovered` | Refused | a module with types whose function map could not be built: no construction or destruction is judged in its code ([`census_of_dump`](crate::objects::census_of_dump), task K2) |
 //! | `PE0193` | `census-capped` | Refused | the object census stopped at [`MAX_CANDIDATE_WORDS`](crate::objects::MAX_CANDIDATE_WORDS) vptr-like words; the objects past them are not reported (task K2) |
+//! | `PE0194` | `census-analysis-capped` | Refused | the object census's code analysis reached one of its ceilings — [`MAX_VPTR_STORES`](crate::objects::MAX_VPTR_STORES) store matches, [`MAX_FLOW_STEPS`](crate::objects::MAX_FLOW_STEPS) flow steps (in preparation or in the census), [`MAX_CODE_ADDRESSES`](crate::objects::MAX_CODE_ADDRESSES) return-address candidates, or the destructor walk's bound — named in the subject; the work past it is not done, and every object whose construction or destruction would rest on it is `object.lifecycle.unknown` (task K2) |
 //!
 //! The table is in code order and the registry is asserted to be in the
 //! same order, so each task's range is appended rather than interleaved:
@@ -856,6 +857,8 @@ pub const CENSUS_STACK_UNBOUNDED: &str = "PE0191";
 pub const CENSUS_FUNCTIONS_NOT_RECOVERED: &str = "PE0192";
 /// `PE0193`.
 pub const CENSUS_CAPPED: &str = "PE0193";
+/// `PE0194`.
+pub const CENSUS_ANALYSIS_CAPPED: &str = "PE0194";
 
 /// The `PE0xxx` table, in code order — the module doc's table as data, so a
 /// test can hold the two to each other and a consumer can list what a code
@@ -1543,6 +1546,11 @@ pub const REGISTRY: &[CodeEntry] = &[
         name: "census-capped",
         severities: &[Severity::Refused],
     },
+    CodeEntry {
+        code: CENSUS_ANALYSIS_CAPPED,
+        name: "census-analysis-capped",
+        severities: &[Severity::Refused],
+    },
 ];
 
 /// The first code of the range reserved for wave 6 task 10.
@@ -1641,10 +1649,11 @@ mod tests {
         );
         assert_eq!(known_code("PE0190"), Some("PE0190"));
         assert_eq!(known_code("PE0193"), Some("PE0193"));
+        assert_eq!(known_code("PE0194"), Some("PE0194"));
         assert_eq!(
-            known_code("PE0194"),
+            known_code("PE0195"),
             None,
-            "K2 issued PE0190..PE0193, nothing past it"
+            "K2 issued PE0190..PE0194 (PE0194 in its resource-bound round), nothing past it"
         );
         assert_eq!(known_code("PE2001"), None, "reserved, not yet issued");
     }

@@ -44,6 +44,20 @@
 //! return address above it, the function built the object in place, and
 //! the object stays `live`.
 //!
+//! # Bounds
+//!
+//! A dump is hostile input, and every pass is held to a ceiling that
+//! refuses by name (`PE0193`, `PE0194`) rather than grows: the candidate
+//! words ([`MAX_CANDIDATE_WORDS`]), the store scan ([`MAX_STORE_SCAN_BYTES`],
+//! [`MAX_VPTR_STORES`]), the code analysis of each phase
+//! ([`MAX_FLOW_STEPS`]), the return-address candidates
+//! ([`MAX_CODE_ADDRESSES`]), the stack words and the pool headers read.
+//! Each stack is analysed once for every object: its return addresses are
+//! decided once, each code address once per census, and an object is
+//! judged by a lookup of the heads it holds in its threads' innermost
+//! deciding frames. A verdict a ceiling left unsaid is
+//! `object.lifecycle.unknown`, never a guess.
+//!
 //! [`census_of_dump`] is the door for a dump; [`census`] is the same rule
 //! over inputs a caller gathered.
 
@@ -52,13 +66,12 @@ mod prepare;
 #[cfg(test)]
 mod tests;
 
-use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use remu64::memory::MemoryTrait;
 
-use crate::diagnostics::{CENSUS_CAPPED, CENSUS_STACK_UNBOUNDED, Refusal};
+use crate::diagnostics::{CENSUS_ANALYSIS_CAPPED, CENSUS_CAPPED, CENSUS_STACK_UNBOUNDED, Refusal};
 use crate::dump_heap::{BlockState, DumpHeaps, HeapPlace};
 use crate::rtti::TypeInfo;
 
@@ -205,6 +218,11 @@ pub struct Prepared {
     pub functions: Vec<FunctionSpan>,
     /// The destructors' starts, ascending.
     pub destructors: Vec<u64>,
+    /// What preparation could not finish: each a `PE0194` naming the
+    /// ceiling it reached. While one is here the stores or the destructors
+    /// are not all known, and an object a thread holds is
+    /// `object.lifecycle.unknown`. The census reports them among its own.
+    pub refusals: Vec<Refusal>,
 }
 
 impl Prepared {
@@ -340,16 +358,17 @@ pub struct Census {
     /// `(width, address, value)` of every candidate word.
     pub words: Vec<(u8, u64, u64)>,
     /// What the census could not judge, each by its code: `PE0190` to
-    /// `PE0193`.
+    /// `PE0194`.
     pub refusals: Vec<Refusal>,
 }
 
-/// The most candidate words one census keeps. Past it the scan stops and
-/// the status says so, rather than growing with a hostile dump.
-pub const MAX_CANDIDATE_WORDS: u64 = 2_000_000;
+pub use crate::limits::{
+    MAX_CANDIDATE_WORDS, MAX_CODE_ADDRESSES, MAX_FLOW_STEPS, MAX_STORE_SCAN_BYTES, MAX_VPTR_STORES,
+};
+use crate::limits::{
+    MAX_ENTRY_TRIES, MAX_GLOBAL_WORDS, MAX_HEADER_WORDS, MAX_STACK_WORDS, MAX_TOTAL_STACK_WORDS,
+};
 
-/// The most words read from one thread's stack in one world.
-const MAX_STACK_WORDS: u64 = 1 << 18;
 const TAIL: usize = 12;
 
 /// The census of `input`.
@@ -380,7 +399,15 @@ pub(crate) fn census_under(
         }
     }
     let widths: BTreeSet<u8> = prepared.heads.iter().map(|h| h.width).collect();
-    let mut refusals = Vec::new();
+    let code_set = SpanSet::new(&prepared.spans, true);
+    let data_set = SpanSet::new(&prepared.spans, false);
+    let mut class_tables: HashMap<u64, u16> = HashMap::new();
+    for head in &prepared.heads {
+        class_tables
+            .entry(head.class_key)
+            .or_insert(head.class_tables);
+    }
+    let mut refusals = prepared.refusals.clone();
     let mut words: Vec<(u8, u64, u64)> = Vec::new();
     let mut hits: Vec<(u64, usize)> = Vec::new();
     let mut stopped = false;
@@ -418,7 +445,14 @@ pub(crate) fn census_under(
     words.sort_by_key(|&(w, a, _)| (a, w));
     words.dedup();
 
-    let stacks = read_stacks(input.threads, &mem);
+    let (stacks, stacks_short) = read_stacks(input.threads, &mem);
+    if stacks_short {
+        refusals.push(refused(
+            CENSUS_ANALYSIS_CAPPED,
+            "stack words",
+            format!("a stack is read in part: past {MAX_STACK_WORDS} words of one or {MAX_TOTAL_STACK_WORDS} of all, a thread may hold an object the census does not see, so no construction or destruction is judged"),
+        ));
+    }
     for s in stacks.iter().filter(|s| !s.bounded) {
         refusals.push(refused(
             CENSUS_STACK_UNBOUNDED,
@@ -431,7 +465,7 @@ pub(crate) fn census_under(
     for (addr, index) in hits {
         let head = &prepared.heads[index];
         let start = object_start(addr, head, &mem);
-        if span_has(start, &prepared.spans, true) {
+        if code_set.contains(start) {
             continue;
         }
         groups
@@ -440,9 +474,19 @@ pub(crate) fn census_under(
             .push((addr, index));
     }
 
+    let places = StackPlaces::new(&stacks);
     let mut drafts = Vec::new();
+    let mut stride = checkpoint.stride(256);
     for ((width, start), group) in &groups {
-        if let Some(draft) = draft_of(*width, *start, group, prepared, &mem, input.heaps, &stacks) {
+        if stride.tick() {
+            return Err(crate::cancel::Cancelled);
+        }
+        let at = Where {
+            heaps: input.heaps,
+            stacks: &places,
+            data: &data_set,
+        };
+        if let Some(draft) = draft_of(*width, *start, group, prepared, &class_tables, &at) {
             drafts.push(draft);
         }
     }
@@ -454,24 +498,39 @@ pub(crate) fn census_under(
             *e = *e || nonzero;
         }
     }
-    tag_containers(&mut drafts, &mem);
-
-    let stored_by: HashMap<u64, BTreeSet<u64>> = {
-        let mut m: HashMap<u64, BTreeSet<u64>> = HashMap::new();
-        for s in &prepared.stores {
-            if let Some(f) = prepared.function_of(s.at) {
-                m.entry(f).or_default().insert(s.head);
-            }
-        }
-        m
+    if tag_containers(&mut drafts, &mem) {
+        refusals.push(refused(
+            CENSUS_ANALYSIS_CAPPED,
+            "pool headers",
+            format!("the pool test read {MAX_HEADER_WORDS} header words: the objects in the blocks past it are not reported"),
+        ));
+    }
+    let stack_starts: Vec<u64> = {
+        let mut v: Vec<u64> = drafts
+            .iter()
+            .filter(|d| d.place == Place::Stack)
+            .map(|d| d.start)
+            .collect();
+        v.sort_unstable();
+        v.dedup();
+        v
     };
+
     let data_spans: Vec<(u64, u64)> = prepared
         .spans
         .iter()
         .filter(|s| s.writable && !s.executable)
         .map(|s| (s.start, s.end))
         .collect();
-    let global_set: BTreeSet<u64> = pointers_in(&mem, &data_spans).into_iter().collect();
+    let starts: HashSet<u64> = drafts.iter().map(|d| d.start).collect();
+    let (global_set, globals_short) = pointers_in(&mem, &data_spans, &starts);
+    if globals_short {
+        refusals.push(refused(
+            CENSUS_ANALYSIS_CAPPED,
+            "global words",
+            format!("the reach test read {MAX_GLOBAL_WORDS} words of the modules' data: an object a global past them points to is not said to be reached from one"),
+        ));
+    }
     let stack_set: BTreeSet<u64> = stacks
         .iter()
         .filter(|s| s.bounded)
@@ -482,27 +541,27 @@ pub(crate) fn census_under(
         .filter(|s| s.bounded)
         .flat_map(|s| s.registers.iter().copied())
         .collect();
-    let life = Lifecycle {
-        prepared,
-        stacks: &stacks,
-        stored_by: &stored_by,
-        code: input.code,
-        flows: RefCell::default(),
-        targets: RefCell::default(),
-    };
+    let life = Lifecycle::new(prepared, &stacks, stacks_short, input.code, checkpoint)?;
+    refusals.extend(life.refusals.iter().cloned());
 
     let mut objects = Vec::new();
     let mut used = 0u64;
+    let mut stride = checkpoint.stride(256);
     for d in &drafts {
-        checkpoint.check()?;
-        if suppress_decoy(d, &strong_tail, &mem) || isolated_unbounded_stack(d, &drafts) {
+        if stride.tick() {
+            return Err(crate::cancel::Cancelled);
+        }
+        if d.withheld
+            || suppress_decoy(d, &strong_tail, &mem)
+            || isolated_unbounded_stack(d, &stack_starts)
+        {
             continue;
         }
         let mut state = d.state;
         let mut exactness = d.exactness;
         let mut proofs = d.proofs.clone();
         if matches!(state, "live" | "array_element" | "embedded") {
-            match life.judge(d) {
+            match life.judge(d, &stacks) {
                 Judged::None => {}
                 Judged::Unknown => {
                     exactness = "at_least";
@@ -616,8 +675,12 @@ struct StackWords {
     registers: Vec<u64>,
 }
 
-fn read_stacks(threads: &[ThreadRoots], mem: &Mem<'_>) -> Vec<StackWords> {
+/// Every thread's stack in every world, and whether one was read in part
+/// ([`MAX_STACK_WORDS`], [`MAX_TOTAL_STACK_WORDS`]).
+fn read_stacks(threads: &[ThreadRoots], mem: &Mem<'_>) -> (Vec<StackWords>, bool) {
     let mut out = Vec::new();
+    let mut total = MAX_TOTAL_STACK_WORDS;
+    let mut short = false;
     for t in threads {
         if t.width != 4 && t.width != 8 {
             continue;
@@ -627,14 +690,20 @@ fn read_stacks(threads: &[ThreadRoots], mem: &Mem<'_>) -> Vec<StackWords> {
         let step = u64::from(t.width);
         let mut words = Vec::new();
         let mut at = range.0.checked_next_multiple_of(step).unwrap_or(u64::MAX);
-        let mut left = MAX_STACK_WORDS;
-        while at.checked_add(step).is_some_and(|next| next <= range.1) && left > 0 {
+        let allowed = MAX_STACK_WORDS.min(total);
+        let mut left = allowed;
+        while at.checked_add(step).is_some_and(|next| next <= range.1) {
+            if left == 0 {
+                short = true;
+                break;
+            }
             if let Some(v) = mem.word(at, t.width) {
                 words.push((at, v));
             }
             at += step;
             left -= 1;
         }
+        total -= allowed - left;
         out.push(StackWords {
             thread_id: t.thread_id,
             width: t.width,
@@ -649,7 +718,7 @@ fn read_stacks(threads: &[ThreadRoots], mem: &Mem<'_>) -> Vec<StackWords> {
             },
         });
     }
-    out
+    (out, short)
 }
 
 enum Judged {
@@ -659,103 +728,509 @@ enum Judged {
     Destruction,
 }
 
-/// What one return address says about an object.
+/// What one return address says, for every object at once.
 enum Frame {
-    /// Its function stores none of the object's vptrs, or it is not a
-    /// return address: the walk goes on outward.
+    /// It is not a return address, or its function stores no vptr: the
+    /// walk goes on outward.
     Passes,
-    /// Its function stores one of them: a destructor (`true`) or not.
+    /// Its function stores these heads: a destructor (`true`) or not.
+    Decides(Rc<[u64]>, bool),
+    /// A store of each of these heads reaches its call by flow, but no
+    /// entry the census knows does: it is in a function that stores the
+    /// vptr, and which function that is cannot be said.
+    Unidentified(Rc<[u64]>),
+    /// A ceiling stopped the analysis before it said.
+    Capped,
+}
+
+/// What the innermost frame that stores one of an object's heads says.
+#[derive(Clone, Copy)]
+enum Verdict {
+    /// A destructor (`true`) or not.
     Decides(bool),
-    /// A store of one of them reaches its call by flow, but no entry the
-    /// census knows does: it is in a function that stores the vptr, and
-    /// which function that is cannot be said.
     Unidentified,
 }
 
-/// The most entries tried for one return address, nearest first.
-const MAX_ENTRY_TRIES: usize = 32;
-
-/// One [`prepare::flow_from`] answer, shared by every frame that asks.
-type Flow = Rc<[u64]>;
-
-struct Lifecycle<'a> {
-    prepared: &'a Prepared,
-    stacks: &'a [StackWords],
-    /// Function start → the heads it stores, for the functions whose
-    /// extent the map measured.
-    stored_by: &'a HashMap<u64, BTreeSet<u64>>,
-    code: &'a dyn MemoryTrait,
-    /// [`prepare::flow_from`] by `(from, width)`, each decoded once.
-    flows: RefCell<HashMap<(u64, u8), Flow>>,
-    /// Per stack (by index): the entries its return addresses' direct calls
-    /// name, ascending.
-    targets: RefCell<HashMap<usize, Rc<[u64]>>>,
+/// One stack's frames, analysed once for every object it holds.
+#[derive(Default)]
+struct StackFrames {
+    /// The slots of its return addresses (a code word a call precedes),
+    /// ascending: the frame boundaries.
+    returns: Vec<u64>,
+    /// Head → the innermost frame `(slot, verdict)` whose function stores
+    /// it, in a section that holds a store of it.
+    first: HashMap<u64, (u64, Verdict)>,
+    /// The first slot a ceiling left unanalysed: nothing at or past it is
+    /// known.
+    capped_from: Option<u64>,
 }
 
-impl Lifecycle<'_> {
+/// What a code word's calls are, decoded once.
+struct Sites {
+    /// The starts of the calls that end at it.
+    sites: Box<[u64]>,
+    /// Their direct targets, and the entries behind those targets' thunks.
+    targets: Box<[u64]>,
+}
+
+enum Entry {
+    Found(u64),
+    None,
+    Capped,
+}
+
+/// The census's code analysis: every answer about a code address is
+/// worked out once and kept, within [`MAX_FLOW_STEPS`] and
+/// [`MAX_CODE_ADDRESSES`].
+struct Analysis<'a> {
+    prepared: &'a Prepared,
+    code: &'a dyn MemoryTrait,
+    sections: &'a prepare::CodeSpans<'a>,
+    /// Function start → the heads it stores, for the functions whose
+    /// extent the map measured.
+    stored_by: HashMap<u64, Rc<[u64]>>,
+    budget: prepare::Budget,
+    sites: HashMap<(u64, u8), Rc<Sites>>,
+    addresses_capped: bool,
+    flows: HashMap<(u64, u8), Option<Rc<prepare::Flow>>>,
+    /// Entry → the heads its flow stores.
+    entry_heads: HashMap<(u64, u8), Option<Rc<[u64]>>>,
+    /// Return address → the heads whose stores reach its call by flow.
+    unnamed: HashMap<(u64, u8), Option<Rc<[u64]>>>,
+}
+
+impl Analysis<'_> {
+    fn sites(&mut self, v: u64, width: u8) -> Option<Rc<Sites>> {
+        if let Some(found) = self.sites.get(&(v, width)) {
+            return Some(Rc::clone(found));
+        }
+        if self.sites.len() >= MAX_CODE_ADDRESSES {
+            self.addresses_capped = true;
+            return None;
+        }
+        let calls = prepare::call_sites(v, width, self.code);
+        let mut targets = Vec::new();
+        for &(_, target) in &calls {
+            if target != 0 {
+                targets.push(target);
+                targets.push(prepare::entry_behind(target, width, self.code));
+            }
+        }
+        let found = Rc::new(Sites {
+            sites: calls.iter().map(|&(site, _)| site).collect(),
+            targets: targets.into(),
+        });
+        self.sites.insert((v, width), Rc::clone(&found));
+        Some(found)
+    }
+
+    fn flow(&mut self, from: u64, width: u8) -> Option<Rc<prepare::Flow>> {
+        if let Some(flow) = self.flows.get(&(from, width)) {
+            return flow.clone();
+        }
+        let flow = prepare::flow_from(from, width, self.code, self.prepared, &mut self.budget)
+            .map(Rc::new);
+        self.flows.insert((from, width), flow.clone());
+        flow
+    }
+
+    /// The heads of the stores `entry`'s flow reaches.
+    fn entry_heads(&mut self, entry: u64, width: u8) -> Option<Rc<[u64]>> {
+        if let Some(heads) = self.entry_heads.get(&(entry, width)) {
+            return heads.clone();
+        }
+        let heads = self.flow(entry, width).map(|flow| {
+            let stores = &self.prepared.stores;
+            let mut heads = Vec::new();
+            for at in flow.instructions() {
+                let first = stores.partition_point(|st| st.at < at);
+                heads.extend(
+                    stores[first..]
+                        .iter()
+                        .take_while(|st| st.at == at)
+                        .map(|st| st.head),
+                );
+            }
+            heads.sort_unstable();
+            heads.dedup();
+            Rc::from(heads)
+        });
+        self.entry_heads.insert((entry, width), heads.clone());
+        heads
+    }
+
+    /// The heads of the stores within [`prepare::FLOW_WINDOW`] below
+    /// `sites` whose own flow reaches one of them.
+    fn unnamed(&mut self, v: u64, width: u8, sites: &[u64]) -> Option<Rc<[u64]>> {
+        if let Some(heads) = self.unnamed.get(&(v, width)) {
+            return heads.clone();
+        }
+        let heads = self.unnamed_uncached(width, sites);
+        self.unnamed.insert((v, width), heads.clone());
+        heads
+    }
+
+    fn unnamed_uncached(&mut self, width: u8, sites: &[u64]) -> Option<Rc<[u64]>> {
+        let (Some(&low), Some(&high)) = (sites.iter().min(), sites.iter().max()) else {
+            return Some(Rc::from(Vec::new()));
+        };
+        let low = low.saturating_sub(prepare::FLOW_WINDOW);
+        let stores = &self.prepared.stores;
+        let first = stores.partition_point(|st| st.at < low);
+        let mut heads: Vec<u64> = Vec::new();
+        for st in stores[first..].iter().take_while(|st| st.at <= high) {
+            if !self.budget.take(1) {
+                return None;
+            }
+            if heads.contains(&st.head) {
+                continue;
+            }
+            let flow = self.flow(st.at, width)?;
+            if sites.iter().any(|&site| flow.holds(site)) {
+                heads.push(st.head);
+            }
+        }
+        heads.sort_unstable();
+        Some(Rc::from(heads))
+    }
+
+    /// The nearest entry at or below `v` whose own flow reaches one of
+    /// `sites`, among the map's entries, the destructors and `targets` (the
+    /// entries the direct calls before this stack's return addresses name).
+    fn identify(&mut self, v: u64, width: u8, sites: &[u64], targets: &[u64]) -> Entry {
+        let Some(span) = self.sections.of(v) else {
+            return Entry::None;
+        };
+        let low = v.saturating_sub(prepare::FLOW_WINDOW).max(span.start);
+        let prepared = self.prepared;
+        // The nearest MAX_ENTRY_TRIES of each list hold the nearest
+        // MAX_ENTRY_TRIES of all three.
+        let mut candidates = Vec::new();
+        let upto = prepared.functions.partition_point(|f| f.start <= v);
+        let mut taken = 0;
+        for f in prepared.functions[..upto]
+            .iter()
+            .rev()
+            .take_while(|f| f.start >= low)
+        {
+            if !self.budget.take(1) {
+                return Entry::Capped;
+            }
+            if f.owner == f.start {
+                candidates.push(f.start);
+                taken += 1;
+                if taken == MAX_ENTRY_TRIES {
+                    break;
+                }
+            }
+        }
+        let nearest = |list: &[u64]| -> Vec<u64> {
+            let upto = list.partition_point(|&a| a <= v);
+            list[..upto]
+                .iter()
+                .rev()
+                .take_while(|&&a| a >= low)
+                .take(MAX_ENTRY_TRIES)
+                .copied()
+                .collect()
+        };
+        candidates.extend(nearest(&prepared.destructors));
+        candidates.extend(nearest(targets));
+        candidates.sort_unstable_by(|a, b| b.cmp(a));
+        candidates.dedup();
+        candidates.truncate(MAX_ENTRY_TRIES);
+        for entry in candidates {
+            match self.flow(entry, width) {
+                None => return Entry::Capped,
+                Some(flow) if sites.iter().any(|&site| flow.holds(site)) => {
+                    return Entry::Found(entry);
+                }
+                Some(_) => {}
+            }
+        }
+        Entry::None
+    }
+
+    /// What the return address `v` says. `targets` is `None` when a
+    /// ceiling left this stack's call targets incomplete.
+    fn frame(&mut self, v: u64, width: u8, targets: Option<&[u64]>) -> Frame {
+        let Some(found) = self.sites(v, width) else {
+            return Frame::Capped;
+        };
+        if found.sites.is_empty() {
+            return Frame::Passes;
+        }
+        let prepared = self.prepared;
+        // A measured extent (x64 `.pdata`) names the function.
+        if let Some(span) = self.sections.of(v)
+            && prepared.span_in(span, v).is_some_and(|f| f.end.is_some())
+        {
+            return match prepared.function_in(span, v) {
+                Some(f) => match self.stored_by.get(&f) {
+                    Some(heads) => Frame::Decides(Rc::clone(heads), prepared.is_destructor(f)),
+                    None => Frame::Passes,
+                },
+                None => Frame::Passes,
+            };
+        }
+        // Otherwise a function is the entry whose own flow reaches the call.
+        let Some(targets) = targets else {
+            return Frame::Capped;
+        };
+        match self.identify(v, width, &found.sites, targets) {
+            Entry::Found(entry) => match self.entry_heads(entry, width) {
+                None => Frame::Capped,
+                Some(heads) if heads.is_empty() => Frame::Passes,
+                Some(heads) => Frame::Decides(heads, prepared.is_destructor(entry)),
+            },
+            Entry::Capped => Frame::Capped,
+            Entry::None => match self.unnamed(v, width, &found.sites) {
+                None => Frame::Capped,
+                Some(heads) if heads.is_empty() => Frame::Passes,
+                Some(heads) => Frame::Unidentified(heads),
+            },
+        }
+    }
+
+    /// One stack's frames. `span_heads` names, per executable section (by
+    /// index), the heads stored in it: a return address in a section that
+    /// stores none of an object's heads passes for it, as before a decode.
+    fn stack(
+        &mut self,
+        s: &StackWords,
+        span_heads: &HashMap<usize, HashSet<u64>>,
+        stride: &mut crate::cancel::Stride<'_, '_>,
+    ) -> Result<StackFrames, crate::cancel::Cancelled> {
+        let mut out = StackFrames::default();
+        let mut targets = Vec::new();
+        let mut whole = true;
+        for &(slot, v) in &s.words {
+            if stride.tick() {
+                return Err(crate::cancel::Cancelled);
+            }
+            if self.sections.index_of(v).is_none() {
+                continue;
+            }
+            match self.sites(v, s.width) {
+                None => {
+                    whole = false;
+                    out.capped_from.get_or_insert(slot);
+                }
+                Some(found) => {
+                    if !found.sites.is_empty() {
+                        out.returns.push(slot);
+                    }
+                    targets.extend_from_slice(&found.targets);
+                }
+            }
+        }
+        targets.sort_unstable();
+        targets.dedup();
+        for &(slot, v) in &s.words {
+            if stride.tick() {
+                return Err(crate::cancel::Cancelled);
+            }
+            if out.capped_from.is_some_and(|c| slot >= c) {
+                break;
+            }
+            let Some(in_span) = self.sections.index_of(v).and_then(|i| span_heads.get(&i)) else {
+                continue;
+            };
+            let (heads, verdict) = match self.frame(v, s.width, whole.then_some(&targets[..])) {
+                Frame::Passes => continue,
+                Frame::Decides(heads, destructor) => (heads, Verdict::Decides(destructor)),
+                Frame::Unidentified(heads) => (heads, Verdict::Unidentified),
+                Frame::Capped => {
+                    out.capped_from = Some(slot);
+                    break;
+                }
+            };
+            for &head in heads.iter().filter(|h| in_span.contains(h)) {
+                out.first.entry(head).or_insert((slot, verdict));
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Construction and destruction, decided once per stack.
+struct Lifecycle {
+    /// Preparation stopped short: the stores or the destructors are not
+    /// all known.
+    stores_short: bool,
+    /// A stack was read in part: a thread may hold an object unseen.
+    stacks_short: bool,
+    /// The heads with a store in an executable section.
+    stored: HashSet<u64>,
+    /// `(value, stack)` for every word and register of every stack, sorted.
+    holders: Vec<(u64, u32)>,
+    /// Per stack, by index.
+    frames: Vec<StackFrames>,
+    /// What a ceiling of this phase stopped.
+    refusals: Vec<Refusal>,
+    /// The distinct code words analysed, and the steps spent: the work,
+    /// which a test holds to what the stacks hold rather than to what
+    /// they hold times the objects.
+    addresses: usize,
+    steps: u64,
+}
+
+impl Lifecycle {
+    fn new(
+        prepared: &Prepared,
+        stacks: &[StackWords],
+        stacks_short: bool,
+        code: &dyn MemoryTrait,
+        checkpoint: &crate::cancel::Checkpoint<'_>,
+    ) -> Result<Self, crate::cancel::Cancelled> {
+        let stores_short = prepared
+            .refusals
+            .iter()
+            .any(|r| r.code == CENSUS_ANALYSIS_CAPPED);
+        let sections = prepare::CodeSpans::new(&prepared.spans);
+        let mut span_heads: HashMap<usize, HashSet<u64>> = HashMap::new();
+        let mut stored_by: HashMap<u64, Vec<u64>> = HashMap::new();
+        for st in &prepared.stores {
+            let Some(i) = sections.index_of(st.at) else {
+                continue;
+            };
+            span_heads.entry(i).or_default().insert(st.head);
+            if let Some(f) = prepared.function_in(&prepared.spans[i], st.at) {
+                stored_by.entry(f).or_default().push(st.head);
+            }
+        }
+        let stored: HashSet<u64> = span_heads.values().flatten().copied().collect();
+        let mut holders: Vec<(u64, u32)> = Vec::new();
+        for (i, s) in stacks.iter().enumerate() {
+            let i = u32::try_from(i).unwrap_or(u32::MAX);
+            holders.extend(s.words.iter().map(|&(_, v)| (v, i)));
+            holders.extend(s.registers.iter().map(|&r| (r, i)));
+        }
+        holders.sort_unstable();
+        holders.dedup();
+        let mut life = Self {
+            stores_short,
+            stacks_short,
+            stored,
+            holders,
+            frames: Vec::new(),
+            refusals: Vec::new(),
+            addresses: 0,
+            steps: 0,
+        };
+        if stores_short || stacks_short || span_heads.is_empty() {
+            return Ok(life);
+        }
+        let mut analysis = Analysis {
+            prepared,
+            code,
+            sections: &sections,
+            stored_by: stored_by
+                .into_iter()
+                .map(|(f, mut heads)| {
+                    heads.sort_unstable();
+                    heads.dedup();
+                    (f, Rc::from(heads))
+                })
+                .collect(),
+            budget: prepare::Budget::new(MAX_FLOW_STEPS),
+            sites: HashMap::new(),
+            addresses_capped: false,
+            flows: HashMap::new(),
+            entry_heads: HashMap::new(),
+            unnamed: HashMap::new(),
+        };
+        let mut stride = checkpoint.stride(256);
+        for s in stacks {
+            life.frames
+                .push(analysis.stack(s, &span_heads, &mut stride)?);
+        }
+        life.addresses = analysis.sites.len();
+        life.steps = MAX_FLOW_STEPS - analysis.budget.left();
+        if analysis.budget.capped() {
+            life.refusals.push(refused(
+                CENSUS_ANALYSIS_CAPPED,
+                "census flow steps",
+                format!("{}: the frames past it are not analysed, and an object their threads hold is object.lifecycle.unknown", prepare::flow_steps_message("census")),
+            ));
+        }
+        if analysis.addresses_capped {
+            life.refusals.push(refused(
+                CENSUS_ANALYSIS_CAPPED,
+                "return addresses",
+                format!("the census decoded {MAX_CODE_ADDRESSES} distinct code words: the frames past them are not analysed, and an object their threads hold is object.lifecycle.unknown"),
+            ));
+        }
+        Ok(life)
+    }
+
     /// Construction or destruction, by the innermost frame of a thread that
     /// holds the object: see the module doc.
-    fn judge(&self, d: &Draft) -> Judged {
-        let mut held: BTreeSet<u64> = d.vptr_at.iter().copied().collect();
-        held.insert(d.start);
-        let heads: BTreeSet<u64> = d.head_vas.iter().copied().collect();
-        // The sections that hold a store of one of the object's vptrs: a
-        // return address anywhere else passes without a decode.
-        let store_spans: Vec<(u64, u64)> =
-            self.prepared
-                .spans
-                .iter()
-                .filter(|span| span.executable)
-                .filter(|span| {
-                    self.prepared.stores.iter().any(|st| {
-                        heads.contains(&st.head) && span.start <= st.at && st.at < span.end
-                    })
-                })
-                .map(|span| (span.start, span.end))
-                .collect();
-        if store_spans.is_empty() {
+    fn judge(&self, d: &Draft, stacks: &[StackWords]) -> Judged {
+        if !self.stores_short && !d.head_vas.iter().any(|h| self.stored.contains(h)) {
             return Judged::None;
         }
+        if self.stacks_short {
+            return Judged::Unknown;
+        }
+        let mut holding: Vec<u32> = Vec::new();
+        for &value in d.vptr_at.iter().chain(std::iter::once(&d.start)) {
+            let from = self.holders.partition_point(|&(v, _)| v < value);
+            holding.extend(
+                self.holders[from..]
+                    .iter()
+                    .take_while(|&&(v, _)| v == value)
+                    .map(|&(_, i)| i),
+            );
+        }
+        holding.sort_unstable();
+        holding.dedup();
         let mut roles = BTreeSet::new();
         let mut unknown = false;
-        for (index, s) in self.stacks.iter().enumerate() {
+        for i in holding {
+            let Some(s) = stacks.get(i as usize) else {
+                continue;
+            };
             if s.width != d.width {
                 continue;
             }
-            let holds = s.registers.iter().any(|r| held.contains(r))
-                || s.words.iter().any(|(_, v)| held.contains(v));
-            if !holds {
-                continue;
-            }
-            let mut innermost = None;
-            for &(slot, v) in &s.words {
-                if !store_spans.iter().any(|&(a, b)| a <= v && v < b) {
-                    continue;
-                }
-                match self.frame(v, d.width, &heads, index) {
-                    Frame::Passes => {}
-                    frame => {
-                        innermost = Some((slot, frame));
-                        break;
-                    }
-                }
-            }
-            let Some((slot, frame)) = innermost else {
+            let Some(f) = self.frames.get(i as usize).filter(|_| !self.stores_short) else {
+                unknown = true;
                 continue;
             };
-            if s.bounded && self.owns_frame(s, slot, d.start) {
-                // The object lives in the deciding function's own frame:
-                // that function built it in place, and does not say whether
-                // it is under construction.
+            let innermost = d
+                .head_vas
+                .iter()
+                .filter_map(|h| f.first.get(h))
+                .min_by_key(|&&(slot, _)| slot)
+                .copied();
+            let Some((slot, verdict)) = innermost else {
+                if f.capped_from.is_some() {
+                    unknown = true;
+                }
                 continue;
+            };
+            if s.bounded && slot < d.start && d.start < s.range.1 {
+                if f.capped_from.is_some_and(|c| c < d.start) {
+                    // A ceiling hides whether a frame boundary lies between.
+                    unknown = true;
+                    continue;
+                }
+                // The object lies above the deciding return address and
+                // below the next one: the deciding function's own frame.
+                // That function built it in place, and does not say whether
+                // it is under construction.
+                let next = f.returns.partition_point(|&r| r <= slot);
+                if f.returns.get(next).is_none_or(|&r| r >= d.start) {
+                    continue;
+                }
             }
-            match frame {
+            match verdict {
                 _ if !s.bounded => unknown = true,
-                Frame::Decides(destructor) => {
+                Verdict::Decides(destructor) => {
                     roles.insert(destructor);
                 }
-                Frame::Unidentified => unknown = true,
-                Frame::Passes => {}
+                Verdict::Unidentified => unknown = true,
             }
         }
         match (roles.len(), unknown) {
@@ -764,145 +1239,6 @@ impl Lifecycle<'_> {
             (1, false) => Judged::Construction,
             _ => Judged::Unknown,
         }
-    }
-
-    /// What the return address `v` on stack `index` says about an object
-    /// whose vptrs are `heads`.
-    fn frame(&self, v: u64, width: u8, heads: &BTreeSet<u64>, index: usize) -> Frame {
-        let sites: Vec<u64> = prepare::call_sites(v, width, self.code)
-            .into_iter()
-            .map(|(site, _)| site)
-            .collect();
-        if sites.is_empty() {
-            return Frame::Passes;
-        }
-        // A measured extent (x64 `.pdata`) names the function.
-        if self.prepared.span_of(v).is_some_and(|f| f.end.is_some()) {
-            return match self.prepared.function_of(v) {
-                Some(f)
-                    if self
-                        .stored_by
-                        .get(&f)
-                        .is_some_and(|stores| !stores.is_disjoint(heads)) =>
-                {
-                    Frame::Decides(self.prepared.is_destructor(f))
-                }
-                _ => Frame::Passes,
-            };
-        }
-        // Otherwise a function is the entry whose own flow reaches the call.
-        if let Some(entry) = self.identify(v, width, &sites, index) {
-            let flow = self.flow(entry, width);
-            let stores = self
-                .prepared
-                .stores
-                .iter()
-                .any(|st| heads.contains(&st.head) && flow.binary_search(&st.at).is_ok());
-            return if stores {
-                Frame::Decides(self.prepared.is_destructor(entry))
-            } else {
-                Frame::Passes
-            };
-        }
-        let (Some(&low), Some(&high)) = (sites.iter().min(), sites.iter().max()) else {
-            return Frame::Passes;
-        };
-        let low = low.saturating_sub(prepare::FLOW_WINDOW);
-        let stores = &self.prepared.stores;
-        let first = stores.partition_point(|st| st.at < low);
-        for st in stores[first..].iter().take_while(|st| st.at <= high) {
-            if heads.contains(&st.head) {
-                let flow = self.flow(st.at, width);
-                if sites.iter().any(|site| flow.binary_search(site).is_ok()) {
-                    return Frame::Unidentified;
-                }
-            }
-        }
-        Frame::Passes
-    }
-
-    /// The nearest entry at or below `v` whose own flow reaches one of
-    /// `sites`, among the map's entries, the destructors and the targets of
-    /// the direct calls this stack's return addresses follow.
-    fn identify(&self, v: u64, width: u8, sites: &[u64], index: usize) -> Option<u64> {
-        let span = self.prepared.code_span(v)?;
-        let low = v.saturating_sub(prepare::FLOW_WINDOW).max(span.start);
-        let in_reach = |a: u64| low <= a && a <= v;
-        let functions = &self.prepared.functions;
-        let first = functions.partition_point(|f| f.start < low);
-        let mut candidates: Vec<u64> = functions[first..]
-            .iter()
-            .take_while(|f| f.start <= v)
-            .filter(|f| f.owner == f.start)
-            .map(|f| f.start)
-            .collect();
-        candidates.extend(
-            self.prepared
-                .destructors
-                .iter()
-                .copied()
-                .filter(|&a| in_reach(a)),
-        );
-        candidates.extend(self.targets(index).iter().copied().filter(|&a| in_reach(a)));
-        candidates.sort_unstable_by(|a, b| b.cmp(a));
-        candidates.dedup();
-        candidates.into_iter().take(MAX_ENTRY_TRIES).find(|&entry| {
-            let flow = self.flow(entry, width);
-            sites.iter().any(|site| flow.binary_search(site).is_ok())
-        })
-    }
-
-    fn flow(&self, from: u64, width: u8) -> Rc<[u64]> {
-        if let Some(flow) = self.flows.borrow().get(&(from, width)) {
-            return Rc::clone(flow);
-        }
-        let flow: Rc<[u64]> = prepare::flow_from(from, width, self.code, self.prepared).into();
-        self.flows
-            .borrow_mut()
-            .insert((from, width), Rc::clone(&flow));
-        flow
-    }
-
-    /// The entries the direct calls before stack `index`'s return addresses
-    /// name, and the entries behind their thunks.
-    fn targets(&self, index: usize) -> Rc<[u64]> {
-        if let Some(targets) = self.targets.borrow().get(&index) {
-            return Rc::clone(targets);
-        }
-        let s = &self.stacks[index];
-        let mut out = Vec::new();
-        for &(_, v) in &s.words {
-            if self.prepared.code_span(v).is_none() {
-                continue;
-            }
-            for (_, target) in prepare::call_sites(v, s.width, self.code) {
-                if target != 0 {
-                    out.push(target);
-                    out.push(prepare::entry_behind(target, s.width, self.code));
-                }
-            }
-        }
-        out.sort_unstable();
-        out.dedup();
-        let targets: Rc<[u64]> = out.into();
-        self.targets.borrow_mut().insert(index, Rc::clone(&targets));
-        targets
-    }
-
-    /// Whether `start` lies in the frame the return address at `slot`
-    /// belongs to: above the slot, and below the next return address above
-    /// it (or the stack's base).
-    fn owns_frame(&self, s: &StackWords, slot: u64, start: u64) -> bool {
-        if !(slot < start && start < s.range.1) {
-            return false;
-        }
-        let first = s.words.partition_point(|&(at, _)| at <= slot);
-        !s.words[first..]
-            .iter()
-            .take_while(|&&(at, _)| at < start)
-            .any(|&(_, v)| {
-                self.prepared.code_span(v).is_some() && prepare::follows_call(v, s.width, self.code)
-            })
     }
 }
 
@@ -922,6 +1258,9 @@ struct Draft {
     bounded: bool,
     proofs: Vec<&'static str>,
     user: Option<u64>,
+    /// Not reported: a ceiling stopped the test that would have said what
+    /// it is.
+    withheld: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -955,6 +1294,145 @@ impl<'a> Mem<'a> {
         self.bytes(address, 4)
             .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
+
+    /// The captured range holding `address`, else the first one above it.
+    fn range_from(&self, address: u64) -> Option<(u64, u64)> {
+        let i = self.regions.partition_point(|&(start, _)| start <= address);
+        if let Some(&(start, bytes)) = i.checked_sub(1).and_then(|j| self.regions.get(j)) {
+            let end = start.saturating_add(bytes.len() as u64);
+            if address < end {
+                return Some((start, end));
+            }
+        }
+        let &(start, bytes) = self.regions.get(i)?;
+        Some((start, start.saturating_add(bytes.len() as u64)))
+    }
+}
+
+/// Address ranges, merged: whether any of them holds an address, in
+/// `O(log n)`.
+struct SpanSet(Vec<(u64, u64)>);
+
+impl SpanSet {
+    /// `executable` selects executable spans; otherwise writable
+    /// non-executable ones.
+    fn new(spans: &[ImageSpan], executable: bool) -> Self {
+        let mut ranges: Vec<(u64, u64)> = spans
+            .iter()
+            .filter(|s| {
+                if executable {
+                    s.executable
+                } else {
+                    s.writable && !s.executable
+                }
+            })
+            .filter(|s| s.start < s.end)
+            .map(|s| (s.start, s.end))
+            .collect();
+        ranges.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::new();
+        for (start, end) in ranges {
+            match merged.last_mut() {
+                Some(last) if start <= last.1 => last.1 = last.1.max(end),
+                _ => merged.push((start, end)),
+            }
+        }
+        Self(merged)
+    }
+
+    fn contains(&self, address: u64) -> bool {
+        let i = self.0.partition_point(|&(start, _)| start <= address);
+        i.checked_sub(1).is_some_and(|j| address < self.0[j].1)
+    }
+}
+
+/// Where an address lies among the stacks.
+#[derive(Clone, Copy)]
+enum OnStack {
+    Off,
+    /// In a stack, below its stack pointer: a frame that has returned.
+    Returned,
+    /// In a stack's live part; whether its stack pointer is known.
+    Live(bool),
+}
+
+/// The stacks of each width as elementary segments, each with what
+/// [`locate`] says of an address in it: the first stack (in thread order)
+/// whose live part holds it, else any stack that holds it. `O(log n)` a
+/// question rather than a walk of every thread.
+struct StackPlaces {
+    /// `(width, segment start, answer)`, ascending.
+    segments: Vec<(u8, u64, OnStack)>,
+}
+
+impl StackPlaces {
+    fn new(stacks: &[StackWords]) -> Self {
+        let mut segments = Vec::new();
+        for width in [4u8, 8] {
+            // (point, change): +1/-1 to the stacks holding it, or a live
+            // part opening (+) or closing (-) for the stack at that index.
+            let mut events: Vec<(u64, i8, u32)> = Vec::new();
+            for (i, s) in stacks.iter().enumerate().filter(|(_, s)| s.width == width) {
+                let i = u32::try_from(i).unwrap_or(u32::MAX);
+                if s.whole.0 < s.whole.1 {
+                    events.push((s.whole.0, 1, i));
+                    events.push((s.whole.1, -1, i));
+                }
+                if s.range.0 < s.range.1 {
+                    events.push((s.range.0, 2, i));
+                    events.push((s.range.1, -2, i));
+                }
+            }
+            events.sort_unstable();
+            let mut holding = 0i64;
+            let mut live: BTreeMap<u32, u32> = BTreeMap::new();
+            let mut k = 0;
+            while k < events.len() {
+                let point = events[k].0;
+                while k < events.len() && events[k].0 == point {
+                    let (_, change, i) = events[k];
+                    match change {
+                        1 => holding += 1,
+                        -1 => holding -= 1,
+                        2 => *live.entry(i).or_default() += 1,
+                        _ => {
+                            if let Some(n) = live.get_mut(&i) {
+                                *n -= 1;
+                                if *n == 0 {
+                                    live.remove(&i);
+                                }
+                            }
+                        }
+                    }
+                    k += 1;
+                }
+                let answer = match live.keys().next() {
+                    Some(&i) => OnStack::Live(stacks[i as usize].bounded),
+                    None if holding > 0 => OnStack::Returned,
+                    None => OnStack::Off,
+                };
+                segments.push((width, point, answer));
+            }
+        }
+        Self { segments }
+    }
+
+    fn at(&self, width: u8, address: u64) -> OnStack {
+        let i = self
+            .segments
+            .partition_point(|&(w, start, _)| (w, start) <= (width, address));
+        match i.checked_sub(1).map(|j| self.segments[j]) {
+            Some((w, _, answer)) if w == width => answer,
+            _ => OnStack::Off,
+        }
+    }
+}
+
+/// What [`draft_of`] asks where an object is.
+struct Where<'a> {
+    heaps: &'a DumpHeaps,
+    stacks: &'a StackPlaces,
+    data: &'a SpanSet,
 }
 
 fn draft_of(
@@ -962,11 +1440,9 @@ fn draft_of(
     start: u64,
     group: &[(u64, usize)],
     prepared: &Prepared,
-    mem: &Mem<'_>,
-    heaps: &DumpHeaps,
-    stacks: &[StackWords],
+    class_tables: &HashMap<u64, u16>,
+    at: &Where<'_>,
 ) -> Option<Draft> {
-    let _ = mem;
     let mut counts: BTreeMap<u64, usize> = BTreeMap::new();
     for &(_, index) in group {
         *counts.entry(prepared.heads[index].class_key).or_default() += 1;
@@ -974,11 +1450,7 @@ fn draft_of(
     let (&class_key, _) = counts
         .iter()
         .max_by_key(|(k, n)| (*n, std::cmp::Reverse(**k)))?;
-    let class_tables = prepared
-        .heads
-        .iter()
-        .find(|h| h.class_key == class_key)?
-        .class_tables;
+    let class_tables = *class_tables.get(&class_key)?;
     let mine: Vec<(u64, usize)> = group
         .iter()
         .copied()
@@ -988,7 +1460,7 @@ fn draft_of(
     let vptr_at: Vec<u64> = mine.iter().map(|&(a, _)| a).collect();
     let seen_head = *head_vas.first().unwrap_or(&class_key);
     let exact = head_vas.len() as u16 >= class_tables && class_tables > 0;
-    let (place, user, bounded) = locate(start, width, heaps, prepared, stacks)?;
+    let (place, user, bounded) = locate(start, width, at)?;
     let (state, location, proof) = match place {
         Place::Free => ("stale", "heap", "object.heap.free"),
         Place::Busy => ("live", "heap", "object.heap"),
@@ -1014,20 +1486,15 @@ fn draft_of(
         bounded,
         proofs,
         user,
+        withheld: false,
     })
 }
 
 /// Where `start` is: a heap block, a stack, a module's data. `None` for an
 /// object on a stack below its thread's stack pointer: a frame that has
 /// returned.
-fn locate(
-    start: u64,
-    width: u8,
-    heaps: &DumpHeaps,
-    prepared: &Prepared,
-    stacks: &[StackWords],
-) -> Option<(Place, Option<u64>, bool)> {
-    if let HeapPlace::Block(_, block) = heaps.place_at(start) {
+fn locate(start: u64, width: u8, at: &Where<'_>) -> Option<(Place, Option<u64>, bool)> {
+    if let HeapPlace::Block(_, block) = at.heaps.place_at(start) {
         return match block.state {
             BlockState::Free => Some((Place::Free, block.user_address, false)),
             BlockState::Busy => Some((
@@ -1038,39 +1505,24 @@ fn locate(
             BlockState::Internal(_) => Some((Place::None, None, false)),
         };
     }
-    let on = stacks
-        .iter()
-        .filter(|s| s.width == width && s.whole.0 <= start && start < s.whole.1);
-    let mut seen = false;
-    for s in on {
-        seen = true;
-        if s.range.0 <= start && start < s.range.1 {
-            return Some((Place::Stack, None, s.bounded));
-        }
-    }
-    if seen {
+    match at.stacks.at(width, start) {
+        OnStack::Live(bounded) => return Some((Place::Stack, None, bounded)),
         // Below the stack pointer: a frame that has returned.
-        return None;
+        OnStack::Returned => return None,
+        OnStack::Off => {}
     }
-    if span_has(start, &prepared.spans, false) {
+    if at.data.contains(start) {
         return Some((Place::Global, None, false));
     }
     Some((Place::None, None, false))
 }
 
-/// `executable` selects executable spans; otherwise writable non-executable.
-fn span_has(address: u64, spans: &[ImageSpan], executable: bool) -> bool {
-    spans.iter().any(|s| {
-        let kind = if executable {
-            s.executable
-        } else {
-            s.writable && !s.executable
-        };
-        kind && s.start <= address && address < s.end
-    })
-}
-
-fn tag_containers(drafts: &mut [Draft], mem: &Mem<'_>) {
+/// Tags arrays, pools and embedded objects. `true` when
+/// [`MAX_HEADER_WORDS`] stopped the pool test: the drafts of the blocks
+/// past it are withheld.
+fn tag_containers(drafts: &mut [Draft], mem: &Mem<'_>) -> bool {
+    let mut header_words = MAX_HEADER_WORDS;
+    let mut capped = false;
     let mut by_user: BTreeMap<(u8, u64), Vec<usize>> = BTreeMap::new();
     for (i, d) in drafts.iter().enumerate() {
         if d.place == Place::Busy
@@ -1108,7 +1560,13 @@ fn tag_containers(drafts: &mut [Draft], mem: &Mem<'_>) {
                 continue;
             }
             if header > u64::from(width) {
-                let free = header_slots(mem, user, first, width);
+                let Some(free) = header_slots(mem, user, first, width, &mut header_words) else {
+                    capped = true;
+                    for &i in indexes {
+                        drafts[i].withheld = true;
+                    }
+                    continue;
+                };
                 for &i in indexes {
                     drafts[i].location = "pool";
                     drafts[i].proofs.push("object.pool");
@@ -1139,42 +1597,76 @@ fn tag_containers(drafts: &mut [Draft], mem: &Mem<'_>) {
             drafts[i].proofs.push("object.embedded");
         }
     }
+    capped
 }
 
-fn header_slots(mem: &Mem<'_>, user: u64, first: u64, width: u8) -> BTreeSet<u64> {
+/// The words at or above `first` in `[user, first)`, read a word at a time
+/// from `user`, over the captured ranges only; `None` when that would read
+/// more than `left` words.
+fn header_slots(
+    mem: &Mem<'_>,
+    user: u64,
+    first: u64,
+    width: u8,
+    left: &mut u64,
+) -> Option<BTreeSet<u64>> {
     let mut out = BTreeSet::new();
     let step = u64::from(width);
     let mut at = user;
     while at.saturating_add(step) <= first {
-        if let Some(p) = mem.word(at, width)
-            && p >= first
-        {
-            out.insert(p);
+        // Past a range the dump does not hold, to the next word of the
+        // stride in the next one it does.
+        let Some((start, end)) = mem.range_from(at) else {
+            break;
+        };
+        if start > at {
+            let skip = (start - at).div_ceil(step);
+            let Some(next) = skip.checked_mul(step).and_then(|n| at.checked_add(n)) else {
+                break;
+            };
+            at = next;
+            continue;
         }
-        at += step;
+        while at.saturating_add(step) <= first.min(end) {
+            *left = left.checked_sub(1)?;
+            if let Some(p) = mem.word(at, width)
+                && p >= first
+            {
+                out.insert(p);
+            }
+            at += step;
+        }
+        if at < end && at.saturating_add(step) <= first {
+            // The word straddles the range's end: no range holds it whole.
+            at += step;
+        }
     }
-    out
+    Some(out)
 }
 
 /// On a stack whose pointer the dump does not hold, a temporary a returned
 /// function left behind cannot be told from a live frame's object by the
 /// pointer. The live frame's objects sit within a page of each other; an
 /// isolated one is not reported.
-fn isolated_unbounded_stack(d: &Draft, drafts: &[Draft]) -> bool {
+///
+/// `stack_starts` is every stack draft's start, ascending and distinct.
+fn isolated_unbounded_stack(d: &Draft, stack_starts: &[u64]) -> bool {
     if d.place != Place::Stack || d.bounded {
         return false;
     }
-    let mut any = false;
-    for o in drafts
-        .iter()
-        .filter(|o| o.place == Place::Stack && o.start != d.start)
-    {
-        any = true;
-        if o.start.abs_diff(d.start) <= 0x1000 {
-            return false;
-        }
+    let at = stack_starts.partition_point(|&s| s < d.start);
+    let own = usize::from(stack_starts.get(at) == Some(&d.start));
+    if stack_starts.len() == own {
+        // No other stack object: nothing to be isolated from.
+        return false;
     }
-    any
+    let below = at
+        .checked_sub(1)
+        .is_some_and(|j| d.start - stack_starts[j] <= 0x1000);
+    let above = stack_starts
+        .get(at + own)
+        .is_some_and(|&s| s - d.start <= 0x1000);
+    !(below || above)
 }
 
 fn suppress_decoy(d: &Draft, strong_tail: &HashMap<(u8, u64), bool>, mem: &Mem<'_>) -> bool {
@@ -1241,23 +1733,50 @@ fn tail_nonzero(mem: &Mem<'_>, start: u64, width: u8) -> bool {
         .is_some_and(|b| b.iter().any(|&x| x != 0))
 }
 
-fn pointers_in(mem: &Mem<'_>, ranges: &[(u64, u64)]) -> Vec<u64> {
-    let mut out = Vec::new();
+/// The values in `starts` that a word of `ranges` holds, read at every
+/// fourth byte as a 64-bit and a 32-bit word, up to [`MAX_STACK_WORDS`]
+/// positions a range, over the captured bytes only; and whether
+/// [`MAX_GLOBAL_WORDS`] stopped the reading short.
+fn pointers_in(
+    mem: &Mem<'_>,
+    ranges: &[(u64, u64)],
+    starts: &HashSet<u64>,
+) -> (HashSet<u64>, bool) {
+    let mut out = HashSet::new();
+    let mut left = MAX_GLOBAL_WORDS;
     for &(start, end) in ranges {
         let mut at = start;
-        let mut left = MAX_STACK_WORDS;
-        while at.checked_add(8).is_some_and(|next| next <= end) && left > 0 {
-            if let Some(v) = mem.word(at, 8) {
-                out.push(v);
+        let mut positions = MAX_STACK_WORDS;
+        while at.checked_add(8).is_some_and(|next| next <= end) && positions > 0 {
+            let Some((held, _)) = mem.range_from(at) else {
+                break;
+            };
+            if held > at {
+                // Past what the dump does not hold, on the stride.
+                let skip = (held - at).div_ceil(4);
+                let Some(next) = skip.checked_mul(4).and_then(|n| at.checked_add(n)) else {
+                    break;
+                };
+                positions = positions.saturating_sub(skip);
+                at = next;
+                continue;
             }
-            if let Some(v) = mem.word(at, 4) {
-                out.push(v);
+            if left == 0 {
+                return (out, true);
+            }
+            left -= 1;
+            for width in [8, 4] {
+                if let Some(v) = mem.word(at, width)
+                    && starts.contains(&v)
+                {
+                    out.insert(v);
+                }
             }
             at += 4;
-            left -= 1;
+            positions -= 1;
         }
     }
-    out
+    (out, false)
 }
 
 fn read_width(bytes: &[u8], width: u8) -> u64 {

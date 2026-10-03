@@ -230,8 +230,7 @@ fn thread_roots(loader: &MinidumpLoader<'_>) -> Vec<ThreadRoots> {
     out
 }
 
-/// The most pages of one module [`unread_scanned`] asks about.
-const MAX_PAGES_ASKED: u64 = 1 << 16;
+use crate::limits::MAX_PAGES_ASKED;
 
 /// Each section named in `scanned` (the sections the type scan read) that
 /// holds pages `code` cannot read, as `` `name` (N of M bytes) ``. Empty

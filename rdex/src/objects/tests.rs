@@ -1,7 +1,7 @@
 use remu64::memory::{MemoryTrait, OwnedMemory, Permission};
 
 use super::*;
-use crate::diagnostics::CENSUS_STACK_UNBOUNDED;
+use crate::diagnostics::{CENSUS_ANALYSIS_CAPPED, CENSUS_STACK_UNBOUNDED};
 use crate::dump_heap::{
     BlockOrigin, BlockProof, BlockState, Discovery, FrontEnd, Heap, HeapBlock, HeapKind, HeapWidth,
     LayoutFamily,
@@ -252,6 +252,7 @@ fn lifecycle() -> Lifecycle {
             FunctionSpan::new(dtor, Some(dtor + 0x100)),
         ],
         destructors: vec![dtor],
+        refusals: Vec::new(),
     };
     Lifecycle {
         vt,
@@ -539,6 +540,7 @@ fn missed_start() -> MissedStart {
             FunctionSpan::new(parked, None),
         ],
         destructors: vec![dtor],
+        refusals: Vec::new(),
     };
     MissedStart {
         vt,
@@ -657,4 +659,259 @@ fn a_scanned_section_the_memory_lacks_is_named() {
     );
     memory.map(base + 0x2000, 0x1000, Permission::ALL).unwrap();
     assert!(super::dump::unread_scanned(&memory, base, &scanned).is_empty());
+}
+
+/// The judge's hot spot, before: every object walked every word of every
+/// thread that held it and decoded each code word again, objects × stack
+/// words × decodes. Fifty thousand objects held by one thread whose live
+/// stack has four thousand code words before the constructor's return
+/// address: every object is under construction, and the census decoded
+/// each distinct code word once for the stack, not once per object.
+#[test]
+fn a_long_stack_is_analysed_once_for_every_object_it_holds() {
+    const OBJECTS: u64 = 50_000;
+    const PASSING: u64 = 4_000;
+    const DISTINCT: u64 = 200;
+    let l = lifecycle();
+    let text = 0x20_0000u64;
+    let heap = 0x100_0000u64;
+    let mut heap_bytes = vec![0u8; (OBJECTS * 0x20) as usize];
+    let mut blocks = Vec::new();
+    for k in 0..OBJECTS {
+        let o = (k * 0x20) as usize;
+        heap_bytes[o..o + 8].copy_from_slice(&l.vt.to_le_bytes());
+        heap_bytes[o + 8] = 1;
+        blocks.push(block(heap + k * 0x20, 0x20, BlockState::Busy));
+    }
+    // Innermost: code words inside the constructor that no call precedes,
+    // then its return address, then a pointer to every object.
+    let mut words: Vec<u64> = (0..PASSING).map(|k| text + 0x20 + k % DISTINCT).collect();
+    words.push(l.ctor_ret);
+    words.extend((0..OBJECTS).map(|k| heap + k * 0x20));
+    let s = 0x3000_0000u64;
+    let bytes = stack(&words);
+    let regions = [(heap, heap_bytes.as_slice()), (s, bytes.as_slice())];
+    let threads = [ThreadRoots::new(1, 8, (s, s + bytes.len() as u64)).with_context(s, vec![])];
+    let census = run(&regions, &heaps(blocks), &l.prepared, &threads, &l.code);
+    assert_eq!(census.objects.len(), OBJECTS as usize);
+    assert!(
+        census.objects.iter().all(|o| o.state == "in_construction"),
+        "{:?}",
+        census.objects.iter().find(|o| o.state != "in_construction")
+    );
+    assert!(census.refusals.is_empty(), "{:?}", census.refusals);
+
+    let mut sorted = regions.to_vec();
+    sorted.sort_by_key(|r| r.0);
+    let (stacks, short) = read_stacks(&threads, &Mem { regions: &sorted });
+    assert!(!short);
+    let life = super::Lifecycle::new(
+        &l.prepared,
+        &stacks,
+        short,
+        &l.code,
+        &crate::cancel::Checkpoint::never(),
+    )
+    .unwrap();
+    assert_eq!(
+        life.addresses,
+        DISTINCT as usize + 1,
+        "each distinct code word is decoded once"
+    );
+    assert_eq!(
+        life.steps, 0,
+        "a measured extent names each function: no flow is decoded"
+    );
+}
+
+/// Past [`MAX_CODE_ADDRESSES`] distinct code words the frames are not
+/// analysed: the object the thread holds is unknown, not live, and the
+/// refusal names the ceiling.
+#[test]
+fn past_the_code_address_ceiling_a_held_object_is_unknown() {
+    let vt = 0x10_0000u64;
+    let text = 0x20_0000u64;
+    let len = (MAX_CODE_ADDRESSES as u64 + 0x1000).next_multiple_of(0x1000);
+    // One measured function of nops storing the vftable at +2, with one
+    // call at +0x10.
+    let mut b = vec![0x90u8; len as usize];
+    b[0x10] = 0xe8;
+    b[0x11..0x15].copy_from_slice(&0u32.to_le_bytes());
+    let code = code_at(text, &b);
+    let prepared = Prepared {
+        heads: vec![head(vt, vt, 0, 1)],
+        stores: vec![VptrStore {
+            at: text + 2,
+            head: vt,
+            destructor: false,
+        }],
+        spans: vec![ImageSpan {
+            start: text,
+            end: text + len,
+            executable: true,
+            writable: false,
+        }],
+        functions: vec![FunctionSpan::new(text, Some(text + len))],
+        ..Prepared::default()
+    };
+    let a = 0x4000_0000u64;
+    let oa = object(vt);
+    // Two threads: the first holds most of the distinct code words; the
+    // second the rest, past the ceiling, then the constructor's return
+    // address and the object.
+    let first: Vec<u64> = (0..200_000u64).map(|k| text + 0x20 + k).collect();
+    let mut second: Vec<u64> = (200_000..MAX_CODE_ADDRESSES as u64 + 16)
+        .map(|k| text + 0x20 + k)
+        .collect();
+    second.push(text + 0x15);
+    second.push(a);
+    let (s1, s2) = (0x3000_0000u64, 0x3800_0000u64);
+    let (b1, b2) = (stack(&first), stack(&second));
+    let regions = [(a, oa.as_slice()), (s1, b1.as_slice()), (s2, b2.as_slice())];
+    let threads = [
+        ThreadRoots::new(1, 8, (s1, s1 + b1.len() as u64)).with_context(s1, vec![]),
+        ThreadRoots::new(2, 8, (s2, s2 + b2.len() as u64)).with_context(s2, vec![]),
+    ];
+    let walked = heaps(vec![block(a, 0x20, BlockState::Busy)]);
+    let census = run(&regions, &walked, &prepared, &threads, &code);
+    let o = census.objects.iter().find(|o| o.start == a).unwrap();
+    assert_eq!(o.state, "live");
+    assert!(o.proofs.contains(&"object.lifecycle.unknown"), "{o:?}");
+    let capped: Vec<_> = census
+        .refusals
+        .iter()
+        .map(|r| (r.code, r.subject.as_str()))
+        .collect();
+    assert_eq!(capped, vec![(CENSUS_ANALYSIS_CAPPED, "return addresses")]);
+    // Below the ceiling the same thread decides.
+    let threads = [ThreadRoots::new(2, 8, (s2, s2 + b2.len() as u64)).with_context(s2, vec![])];
+    let census = run(&regions, &walked, &prepared, &threads, &code);
+    assert_eq!(state_at(&census, a), Some("in_construction"));
+    assert!(census.refusals.is_empty(), "{:?}", census.refusals);
+}
+
+/// A preparation that stopped short leaves every held object unknown, and
+/// its refusal is the census's.
+#[test]
+fn a_preparation_cut_short_judges_nothing_and_says_so() {
+    let mut l = lifecycle();
+    l.prepared.refusals.push(refused(
+        CENSUS_ANALYSIS_CAPPED,
+        "vptr stores",
+        "the store scan stopped",
+    ));
+    let a = 0x40_0000u64;
+    let oa = object(l.vt);
+    let s = 0x30_0000u64;
+    let bytes = stack(&[l.ctor_ret, a]);
+    let regions = [(a, oa.as_slice()), (s, bytes.as_slice())];
+    let walked = heaps(vec![block(a, 0x20, BlockState::Busy)]);
+    let threads = [ThreadRoots::new(1, 8, (s, s + 0x10)).with_context(s, vec![])];
+    let census = run(&regions, &walked, &l.prepared, &threads, &l.code);
+    let o = census.objects.iter().find(|o| o.start == a).unwrap();
+    assert_eq!(o.state, "live");
+    assert!(o.proofs.contains(&"object.lifecycle.unknown"), "{o:?}");
+    assert_eq!(census.refusals.len(), 1);
+    assert_eq!(census.refusals[0].subject, "vptr stores");
+}
+
+/// The stack index answers as a walk of the threads in order did: the
+/// first thread whose live part holds an address, else a returned frame
+/// when any stack holds it.
+#[test]
+fn the_stack_index_answers_as_the_walk_of_the_threads() {
+    let words = |range: (u64, u64), whole: (u64, u64), bounded: bool| StackWords {
+        thread_id: 0,
+        width: 8,
+        range,
+        whole,
+        bounded,
+        words: Vec::new(),
+        registers: Vec::new(),
+    };
+    let stacks = [
+        words((0x1800, 0x2000), (0x1000, 0x2000), true),
+        // Overlaps the first: the first in thread order wins.
+        words((0x1000, 0x3000), (0x1000, 0x3000), false),
+        // Empty live part.
+        words((0x5000, 0x5000), (0x4000, 0x5000), true),
+    ];
+    let places = StackPlaces::new(&stacks);
+    let at = |a: u64| match places.at(8, a) {
+        OnStack::Off => "off",
+        OnStack::Returned => "returned",
+        OnStack::Live(true) => "bounded",
+        OnStack::Live(false) => "unbounded",
+    };
+    assert_eq!(at(0xfff), "off");
+    assert_eq!(at(0x1000), "unbounded");
+    assert_eq!(at(0x1900), "bounded");
+    assert_eq!(at(0x2000), "unbounded");
+    assert_eq!(at(0x3000), "off");
+    assert_eq!(at(0x4800), "returned");
+    assert_eq!(at(0x5000), "off");
+    assert!(
+        matches!(places.at(4, 0x1900), OnStack::Off),
+        "another width"
+    );
+}
+
+/// An unbounded stack's object is isolated when no other stack object is
+/// within a page of it, by its neighbours in start order.
+#[test]
+fn an_isolated_unbounded_stack_object_is_found_by_its_neighbours() {
+    let draft = |start: u64, bounded: bool| Draft {
+        width: 8,
+        start,
+        class_key: 0,
+        seen_head: 0,
+        head_vas: Vec::new(),
+        vptr_at: Vec::new(),
+        exactness: "exact",
+        state: "live",
+        location: "stack",
+        place: Place::Stack,
+        bounded,
+        proofs: Vec::new(),
+        user: None,
+        withheld: false,
+    };
+    let starts = [0x1000u64, 0x1800, 0x5000, 0x9000];
+    assert!(!isolated_unbounded_stack(&draft(0x1000, false), &starts));
+    assert!(!isolated_unbounded_stack(&draft(0x1800, false), &starts));
+    assert!(isolated_unbounded_stack(&draft(0x5000, false), &starts));
+    assert!(isolated_unbounded_stack(&draft(0x9000, false), &starts));
+    assert!(
+        !isolated_unbounded_stack(&draft(0x5000, true), &starts),
+        "bounded"
+    );
+    assert!(
+        !isolated_unbounded_stack(&draft(0x5000, false), &[0x5000]),
+        "alone: nothing to be isolated from"
+    );
+}
+
+/// The pool test reads only the words the dump holds between a block's
+/// start and its first object: a range it lacks is stepped over, on the
+/// block's stride.
+#[test]
+fn a_pool_header_is_read_over_the_captured_ranges_only() {
+    let user = 0x10_0000u64;
+    let first = user + 0x30;
+    let mut a = vec![0u8; 0x10];
+    a[8..16].copy_from_slice(&(first + 0x40).to_le_bytes());
+    let mut b = vec![0u8; 0x10];
+    b[0..8].copy_from_slice(&(first + 0x20).to_le_bytes());
+    // [user, +0x10) captured, [+0x10, +0x18) not, [+0x18, +0x28) captured.
+    let regions = [(user, a.as_slice()), (user + 0x18, b.as_slice())];
+    let mem = Mem { regions: &regions };
+    let mut left = 100;
+    let slots = header_slots(&mem, user, first, 8, &mut left).unwrap();
+    assert_eq!(
+        slots.into_iter().collect::<Vec<_>>(),
+        vec![first + 0x20, first + 0x40]
+    );
+    assert_eq!(left, 100 - 4, "four words held: two in each range");
+    let mut left = 3;
+    assert!(header_slots(&mem, user, first, 8, &mut left).is_none());
 }

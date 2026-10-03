@@ -35,7 +35,7 @@
 //!   neither right nor wrong (`lifecycle_unknown`). Any other state reported
 //!   for such an object is judged as usual.
 //!
-//! The census's own refusals (`crefusal`, `PE0190`..`PE0193`) are counted
+//! The census's own refusals (`crefusal`, `PE0190`..`PE0194`) are counted
 //! by code.
 //!
 //! Counts only: no address leaves this module.

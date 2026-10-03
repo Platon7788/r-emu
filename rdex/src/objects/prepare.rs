@@ -11,8 +11,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use iced_x86::{Decoder, DecoderOptions, FlowControl};
 use remu64::memory::MemoryTrait;
 
-use super::{FunctionSpan, ImageSpan, ImageTypes, Prepared, VftableHead, VptrStore};
+use super::{
+    FunctionSpan, ImageSpan, ImageTypes, MAX_FLOW_STEPS, MAX_STORE_SCAN_BYTES, MAX_VPTR_STORES,
+    Prepared, VftableHead, VptrStore, refused,
+};
 use crate::cancel::{Cancelled, Checkpoint};
+use crate::diagnostics::{CENSUS_ANALYSIS_CAPPED, Refusal};
+use crate::limits::MAX_DESTRUCTOR_FUNCTIONS;
 use crate::rtti::{TypeInfo, VTableKind};
 
 const EXECUTE: u32 = 0x2000_0000;
@@ -25,19 +30,93 @@ const WRITE: u32 = 0x8000_0000;
 const DESTRUCTOR_DEPTH: usize = 3;
 /// The bytes of one destructor decoded for its calls.
 const DESTRUCTOR_BYTES: usize = 0x400;
-/// The most functions the destructor walk visits, over every module.
-const MAX_DESTRUCTOR_FUNCTIONS: usize = 1 << 16;
 /// `jmp` thunks followed to a function's body: an incremental-linking
 /// thunk, then a forwarding one.
 const THUNK_HOPS: usize = 2;
 /// The bytes read at a time from a section.
 const PAGE: u64 = 0x1000;
+/// The bytes the store scan reads at a time: a section is scanned a piece
+/// at a time rather than read whole.
+const SCAN_CHUNK: u64 = 1 << 20;
 /// The farthest an instruction may lie past the entry a function's flow is
 /// followed from ([`flow_from`]), and so the farthest below a return
 /// address an entry is looked for.
 pub(super) const FLOW_WINDOW: u64 = 0x4000;
 /// The most instructions one [`flow_from`] decodes.
 const FLOW_INSTRUCTIONS: usize = 4096;
+/// What one [`flow_from`] costs before it decodes anything, in
+/// [`Budget`] steps: it reads [`FLOW_WINDOW`] bytes of code and clears a
+/// map of as many. A decoded instruction is one step; reading and clearing
+/// 32 KiB is of the order of 64 of them.
+const FLOW_CALL_STEPS: u64 = 64;
+
+// A flow's instructions are kept as offsets from its entry.
+const _: () = assert!(FLOW_WINDOW <= 1 << 16);
+
+/// The code-analysis work one phase may still spend, in steps: an
+/// instruction decoded, an entry or a store examined, or a [`flow_from`]
+/// begun ([`FLOW_CALL_STEPS`]). Preparation has its own
+/// [`MAX_FLOW_STEPS`], and the census its own. Once a request does not fit,
+/// every later one is refused as well: the phase is capped, and says so.
+#[derive(Debug)]
+pub(super) struct Budget {
+    left: u64,
+    capped: bool,
+}
+
+impl Budget {
+    pub(super) fn new(steps: u64) -> Self {
+        Self {
+            left: steps,
+            capped: false,
+        }
+    }
+
+    /// Spends `steps`; `false`, from then on for every request, when they
+    /// do not fit.
+    pub(super) fn take(&mut self, steps: u64) -> bool {
+        if self.capped || self.left < steps {
+            self.capped = true;
+            return false;
+        }
+        self.left -= steps;
+        true
+    }
+
+    pub(super) fn capped(&self) -> bool {
+        self.capped
+    }
+
+    /// The steps still left.
+    pub(super) fn left(&self) -> u64 {
+        self.left
+    }
+}
+
+/// One [`flow_from`] answer: the instruction starts its entry's flow
+/// reaches, as ascending offsets from the entry (every one is within
+/// [`FLOW_WINDOW`]), two bytes each.
+#[derive(Debug, Clone)]
+pub(super) struct Flow {
+    from: u64,
+    offsets: Box<[u16]>,
+}
+
+impl Flow {
+    /// Whether the flow reaches the instruction at `at`.
+    pub(super) fn holds(&self, at: u64) -> bool {
+        at.checked_sub(self.from)
+            .and_then(|o| u16::try_from(o).ok())
+            .is_some_and(|o| self.offsets.binary_search(&o).is_ok())
+    }
+
+    /// The instructions, ascending.
+    pub(super) fn instructions(&self) -> impl Iterator<Item = u64> + '_ {
+        self.offsets
+            .iter()
+            .map(|&o| self.from.wrapping_add(u64::from(o)))
+    }
+}
 
 /// The heads, the sections, the functions, the stores and the destructors
 /// of `images`, reading their code through `code`.
@@ -64,18 +143,24 @@ pub(crate) fn prepare_under(
         spans.extend(sections(image.base, image.size, code));
         functions.extend_from_slice(image.functions);
     }
-    spans.sort_by_key(|s| s.start);
+    // A section listed twice (two modules at one base) is one section.
+    spans.sort_by_key(|s| (s.start, s.end, s.executable, s.writable));
+    spans.dedup();
     functions.sort_by_key(|f| (f.start, f.owner));
     functions.dedup_by_key(|f| f.start);
-    let destructors = destructors(&heads, &spans, code, checkpoint)?;
+    let mut budget = Budget::new(MAX_FLOW_STEPS);
+    let mut refusals = Vec::new();
+    let destructors = destructors(&heads, &spans, code, checkpoint, &mut budget, &mut refusals)?;
     let mut prepared = Prepared {
         heads,
         stores: Vec::new(),
         spans,
         functions,
         destructors,
+        refusals: Vec::new(),
     };
-    prepared.stores = find_stores(&prepared, code, checkpoint)?;
+    prepared.stores = find_stores(&prepared, code, checkpoint, &mut budget, &mut refusals)?;
+    prepared.refusals = refusals;
     Ok(prepared)
 }
 
@@ -131,7 +216,17 @@ impl Prepared {
     /// [`flow_from`] before it believes an unmeasured answer.
     #[must_use]
     pub fn function_of(&self, address: u64) -> Option<u64> {
-        let f = self.span_of(address)?;
+        let span = self
+            .spans
+            .iter()
+            .find(|s| s.executable && s.start <= address && address < s.end)?;
+        self.function_in(span, address)
+    }
+
+    /// [`function_of`](Self::function_of), given the executable section
+    /// that holds `address`.
+    pub(super) fn function_in(&self, span: &ImageSpan, address: u64) -> Option<u64> {
+        let f = self.span_in(span, address)?;
         if f.end.is_some_and(|end| address >= end) {
             return None;
         }
@@ -139,19 +234,11 @@ impl Prepared {
     }
 
     /// The function span with the nearest start at or below `address` in
-    /// the same executable section, whatever its extent.
-    pub(super) fn span_of(&self, address: u64) -> Option<&FunctionSpan> {
-        let span = self.code_span(address)?;
+    /// `span`, the executable section that holds it, whatever its extent.
+    pub(super) fn span_in(&self, span: &ImageSpan, address: u64) -> Option<&FunctionSpan> {
         let i = self.functions.partition_point(|f| f.start <= address);
         let f = self.functions.get(i.checked_sub(1)?)?;
         (f.start >= span.start).then_some(f)
-    }
-
-    /// The executable section holding `address`.
-    pub(super) fn code_span(&self, address: u64) -> Option<&ImageSpan> {
-        self.spans
-            .iter()
-            .find(|s| s.executable && s.start <= address && address < s.end)
     }
 
     /// Whether `address` is a function's entry: a start the map holds (not
@@ -165,31 +252,41 @@ impl Prepared {
 
     /// Whether the store at `at` is in a destructor: by the measured
     /// extent that holds it, or, where the map has no extent, by a
-    /// destructor's own flow reaching it.
+    /// destructor's own flow reaching it. `None` when `budget` ran out
+    /// before that was said.
     fn store_in_destructor(
         &self,
         at: u64,
         width: u8,
         code: &dyn MemoryTrait,
-        flows: &mut BTreeMap<u64, Vec<u64>>,
-    ) -> bool {
-        if let Some(f) = self.span_of(at)
-            && f.end.is_some()
+        sections: &CodeSpans<'_>,
+        flows: &mut BTreeMap<u64, Option<Flow>>,
+        budget: &mut Budget,
+    ) -> Option<bool> {
+        if let Some(span) = sections.of(at)
+            && self.span_in(span, at).is_some_and(|f| f.end.is_some())
         {
-            return self.function_of(at).is_some_and(|f| self.is_destructor(f));
+            return Some(
+                self.function_in(span, at)
+                    .is_some_and(|f| self.is_destructor(f)),
+            );
         }
         let low = at.saturating_sub(FLOW_WINDOW);
         let from = self.destructors.partition_point(|&d| d < low);
-        self.destructors[from..]
-            .iter()
-            .take_while(|&&d| d <= at)
-            .any(|&d| {
-                flows
-                    .entry(d)
-                    .or_insert_with(|| flow_from(d, width, code, self))
-                    .binary_search(&at)
-                    .is_ok()
-            })
+        for &d in self.destructors[from..].iter().take_while(|&&d| d <= at) {
+            if !budget.take(1) {
+                return None;
+            }
+            let flow = flows
+                .entry(d)
+                .or_insert_with(|| flow_from(d, width, code, self, budget));
+            match flow {
+                Some(flow) if flow.holds(at) => return Some(true),
+                Some(_) => {}
+                None => return None,
+            }
+        }
+        Some(false)
     }
 
     /// Whether `function` (a start [`function_of`](Self::function_of)
@@ -200,20 +297,70 @@ impl Prepared {
     }
 }
 
+/// The executable sections of a [`Prepared`], indexed: which one holds an
+/// address is `O(log n)` in them rather than a walk over every section of
+/// every module for every question. Among overlapping sections the answer
+/// is the one with the lowest start, as a walk of `spans` (ascending by
+/// start) finds first.
+pub(super) struct CodeSpans<'a> {
+    spans: &'a [ImageSpan],
+    /// `(index into spans, the highest end of the executable sections up
+    /// to it)`, ascending by start.
+    reach: Vec<(usize, u64)>,
+}
+
+impl<'a> CodeSpans<'a> {
+    pub(super) fn new(spans: &'a [ImageSpan]) -> Self {
+        let mut order: Vec<usize> = (0..spans.len()).filter(|&i| spans[i].executable).collect();
+        order.sort_by_key(|&i| (spans[i].start, i));
+        let mut high = 0u64;
+        let reach = order
+            .into_iter()
+            .map(|i| {
+                high = high.max(spans[i].end);
+                (i, high)
+            })
+            .collect();
+        Self { spans, reach }
+    }
+
+    /// The index in `spans` of the executable section holding `address`.
+    pub(super) fn index_of(&self, address: u64) -> Option<usize> {
+        // The first section whose running highest end passes `address` is
+        // the first to reach it; every later one starts at or after its
+        // start.
+        let k = self.reach.partition_point(|&(_, high)| high <= address);
+        let &(i, _) = self.reach.get(k)?;
+        let s = &self.spans[i];
+        (s.start <= address && address < s.end).then_some(i)
+    }
+
+    /// The executable section holding `address`.
+    pub(super) fn of(&self, address: u64) -> Option<&'a ImageSpan> {
+        self.index_of(address).map(|i| &self.spans[i])
+    }
+}
+
 /// Every function reached from a vftable's first slot within
 /// [`DESTRUCTOR_DEPTH`] direct calls, past `jmp` thunks, in an executable
 /// section of the modules: the destructors. Sorted.
+///
+/// The walk visits at most [`MAX_DESTRUCTOR_FUNCTIONS`] functions and
+/// decodes within `budget`; past either it stops, and a `PE0194` in
+/// `refusals` says the list is short. The frontier is a stack whose
+/// popped entry pushes at most one target per call in its first
+/// [`DESTRUCTOR_BYTES`], and nothing past [`DESTRUCTOR_DEPTH`]: it holds
+/// the first slots and at most that many calls per level.
 fn destructors(
     heads: &[VftableHead],
     spans: &[ImageSpan],
     code: &dyn MemoryTrait,
     checkpoint: &Checkpoint<'_>,
+    budget: &mut Budget,
+    refusals: &mut Vec<Refusal>,
 ) -> Result<Vec<u64>, Cancelled> {
-    let executable = |a: u64| {
-        spans
-            .iter()
-            .any(|s| s.executable && s.start <= a && a < s.end)
-    };
+    let sections = CodeSpans::new(spans);
+    let executable = |a: u64| sections.index_of(a).is_some();
     let mut seen = BTreeSet::new();
     let mut frontier: Vec<(u64, u8, usize)> = heads
         .iter()
@@ -223,11 +370,19 @@ fn destructors(
     frontier.sort_unstable();
     frontier.dedup();
     let mut stride = checkpoint.stride(256);
+    let mut capped = None;
     while let Some((at, width, depth)) = frontier.pop() {
         if stride.tick() {
             return Err(Cancelled);
         }
         if seen.len() >= MAX_DESTRUCTOR_FUNCTIONS {
+            capped = Some(format!(
+                "the destructor walk stopped at {MAX_DESTRUCTOR_FUNCTIONS} functions"
+            ));
+            break;
+        }
+        if !budget.take(THUNK_HOPS as u64) {
+            capped = Some(flow_steps_message("preparation"));
             break;
         }
         let entry = through_thunks(at, width, code);
@@ -237,13 +392,29 @@ fn destructors(
         if depth >= DESTRUCTOR_DEPTH {
             continue;
         }
-        for target in direct_calls(entry, width, code) {
+        let Some(targets) = direct_calls(entry, width, code, budget) else {
+            capped = Some(flow_steps_message("preparation"));
+            break;
+        };
+        for target in targets {
             if executable(target) {
                 frontier.push((target, width, depth + 1));
             }
         }
     }
+    if let Some(message) = capped {
+        refusals.push(refused(
+            CENSUS_ANALYSIS_CAPPED,
+            "destructor walk",
+            format!("{message}: the destructors past it are not known, so no construction or destruction is judged"),
+        ));
+    }
     Ok(seen.into_iter().collect())
+}
+
+/// What a refusal says when a phase's [`MAX_FLOW_STEPS`] ran out.
+pub(super) fn flow_steps_message(phase: &str) -> String {
+    format!("the {phase} spent its {MAX_FLOW_STEPS} code-analysis steps")
 }
 
 fn bitness(width: u8) -> u32 {
@@ -273,13 +444,21 @@ fn through_thunks(mut at: u64, width: u8, code: &dyn MemoryTrait) -> u64 {
 /// The targets of the direct calls in the first [`DESTRUCTOR_BYTES`] of
 /// the function at `entry`, decoded straight on until its first `ret` or
 /// `int3`, and of a `jmp` out of that range (a tail call), where decoding
-/// stops.
-fn direct_calls(entry: u64, width: u8, code: &dyn MemoryTrait) -> Vec<u64> {
+/// stops. Each instruction is a step of `budget`; `None` when it ran out.
+fn direct_calls(
+    entry: u64,
+    width: u8,
+    code: &dyn MemoryTrait,
+    budget: &mut Budget,
+) -> Option<Vec<u64>> {
     let bytes = read_up_to(code, entry, DESTRUCTOR_BYTES);
     let end = entry.saturating_add(bytes.len() as u64);
     let mut decoder = Decoder::with_ip(bitness(width), &bytes, entry, DecoderOptions::NONE);
     let mut out = Vec::new();
     while decoder.can_decode() {
+        if !budget.take(1) {
+            return None;
+        }
         let insn = decoder.decode();
         if insn.is_invalid() {
             break;
@@ -297,12 +476,13 @@ fn direct_calls(entry: u64, width: u8, code: &dyn MemoryTrait) -> Vec<u64> {
             _ => {}
         }
     }
-    out
+    Some(out)
 }
 
 /// Whether the instruction that ends at `address` is a call: the test a
 /// return address passes and a code pointer kept for another reason does
 /// not.
+#[cfg(test)]
 pub(super) fn follows_call(address: u64, width: u8, code: &dyn MemoryTrait) -> bool {
     !call_sites(address, width, code).is_empty()
 }
@@ -358,12 +538,19 @@ pub(super) fn entry_behind(at: u64, width: u8, code: &dyn MemoryTrait) -> u64 {
 /// say on its own when the map has starts alone. The answer may miss code
 /// (a jump table's targets, past [`FLOW_INSTRUCTIONS`]); what it holds was
 /// reached.
+///
+/// It costs `budget` [`FLOW_CALL_STEPS`] and a step per instruction; `None`
+/// when that ran out before the answer was whole.
 pub(super) fn flow_from(
     from: u64,
     width: u8,
     code: &dyn MemoryTrait,
     prepared: &Prepared,
-) -> Vec<u64> {
+    budget: &mut Budget,
+) -> Option<Flow> {
+    if !budget.take(FLOW_CALL_STEPS) {
+        return None;
+    }
     let bytes = read_up_to(code, from, FLOW_WINDOW as usize);
     let end = from.saturating_add(bytes.len() as u64);
     let mut seen = vec![false; bytes.len()];
@@ -383,6 +570,9 @@ pub(super) fn flow_from(
                 break 'paths;
             }
             left -= 1;
+            if !budget.take(1) {
+                return None;
+            }
             let mut decoder =
                 Decoder::with_ip(bitness(width), &bytes[offset..], at, DecoderOptions::NONE);
             let insn = decoder.decode();
@@ -390,7 +580,8 @@ pub(super) fn flow_from(
                 continue 'paths;
             }
             seen[offset] = true;
-            out.push(at);
+            // `offset` is below the window's length, which fits.
+            out.push(u16::try_from(offset).unwrap_or(u16::MAX));
             let next = insn.next_ip();
             match insn.flow_control() {
                 FlowControl::Next
@@ -411,7 +602,10 @@ pub(super) fn flow_from(
         }
     }
     out.sort_unstable();
-    out
+    Some(Flow {
+        from,
+        offsets: out.into_boxed_slice(),
+    })
 }
 
 /// Up to `len` bytes from `address`, a page at a time, stopping at the
@@ -482,10 +676,17 @@ fn sections(base: u64, size: u64, code: &dyn MemoryTrait) -> Vec<ImageSpan> {
 
 /// Every store of a head in an executable section: x64 `lea r64, [rip+head]`,
 /// x86 `mov r32, head` and `mov dword [r32(+disp8)], head`.
+///
+/// At most [`MAX_VPTR_STORES`] matches are kept; past them the scan stops
+/// and a `PE0194` in `refusals` says so. Each store's
+/// [`VptrStore::destructor`] is decided within `budget`; past it the rest
+/// read `false`, and a `PE0194` says that too.
 fn find_stores(
     prepared: &Prepared,
     code: &dyn MemoryTrait,
     checkpoint: &Checkpoint<'_>,
+    budget: &mut Budget,
+    refusals: &mut Vec<Refusal>,
 ) -> Result<Vec<VptrStore>, Cancelled> {
     let mut by_width: BTreeMap<u8, BTreeMap<u64, usize>> = BTreeMap::new();
     for (i, head) in prepared.heads.iter().enumerate() {
@@ -494,79 +695,139 @@ fn find_stores(
     let heads64 = by_width.get(&8);
     let heads32 = by_width.get(&4);
     let mut stores = Vec::new();
-    let mut push = |at: u64, index: usize| {
+    let push = |stores: &mut Vec<VptrStore>, at: u64, index: usize| {
         stores.push(VptrStore {
             at,
             head: prepared.heads[index].head,
             destructor: false,
         });
     };
-    for span in prepared.spans.iter().filter(|s| s.executable) {
-        checkpoint.check()?;
-        let len = usize::try_from(span.end - span.start)
-            .unwrap_or(0)
-            .min(crate::limits::MAX_IMAGE_SIZE as usize);
-        let bytes = read_up_to(code, span.start, len);
-        let mut i = 0;
-        while i + 7 < bytes.len() {
-            let rex = bytes[i];
-            if (0x48..=0x4f).contains(&rex) && bytes[i + 1] == 0x8d && bytes[i + 2] & 0xc7 == 0x05 {
-                let disp =
-                    i32::from_le_bytes([bytes[i + 3], bytes[i + 4], bytes[i + 5], bytes[i + 6]]);
-                let next = span.start.wrapping_add(i as u64 + 7);
-                let target = next.wrapping_add(i64::from(disp) as u64);
-                if let Some(&index) = heads64.and_then(|m| m.get(&target)) {
-                    push(span.start.wrapping_add(i as u64), index);
-                }
+    let mut full = None;
+    let mut scanned = 0u64;
+    'spans: for span in prepared.spans.iter().filter(|s| s.executable) {
+        let len = span
+            .end
+            .saturating_sub(span.start)
+            .min(crate::limits::MAX_IMAGE_SIZE);
+        let end = span.start + len;
+        // A chunk reads 7 bytes past itself, so a position near its end is
+        // matched as it is in one read of the whole section; a read that
+        // comes back short is where the section stops reading.
+        let mut base = span.start;
+        loop {
+            checkpoint.check()?;
+            let want = (end - base).min(SCAN_CHUNK + 7);
+            if scanned.saturating_add(want) > MAX_STORE_SCAN_BYTES {
+                full = Some(format!(
+                    "the store scan stopped at {MAX_STORE_SCAN_BYTES} bytes of code"
+                ));
+                break 'spans;
             }
-            if let Some(heads32) = heads32 {
-                // `mov r32, imm32` loads the vftable before storing it.
-                if (0xb8..=0xbf).contains(&bytes[i]) {
-                    let imm = u64::from(u32::from_le_bytes([
-                        bytes[i + 1],
-                        bytes[i + 2],
+            scanned += want;
+            let bytes = read_up_to(code, base, want as usize);
+            let positions = bytes.len().min(SCAN_CHUNK as usize);
+            let mut i = 0;
+            while i < positions && i + 7 < bytes.len() {
+                // One position adds at most one match: its first byte selects
+                // one of the three forms.
+                if stores.len() >= MAX_VPTR_STORES {
+                    full = Some(format!(
+                        "the store scan stopped at {MAX_VPTR_STORES} matches"
+                    ));
+                    break 'spans;
+                }
+                let rex = bytes[i];
+                if (0x48..=0x4f).contains(&rex)
+                    && bytes[i + 1] == 0x8d
+                    && bytes[i + 2] & 0xc7 == 0x05
+                {
+                    let disp = i32::from_le_bytes([
                         bytes[i + 3],
                         bytes[i + 4],
-                    ]));
-                    if let Some(&index) = heads32.get(&imm) {
-                        push(span.start.wrapping_add(i as u64), index);
+                        bytes[i + 5],
+                        bytes[i + 6],
+                    ]);
+                    let next = base.wrapping_add(i as u64 + 7);
+                    let target = next.wrapping_add(i64::from(disp) as u64);
+                    if let Some(&index) = heads64.and_then(|m| m.get(&target)) {
+                        push(&mut stores, base.wrapping_add(i as u64), index);
                     }
                 }
-                if bytes[i] == 0xc7 {
-                    let modrm = bytes[i + 1];
-                    let (mode, reg, rm) = (modrm >> 6, (modrm >> 3) & 7, modrm & 7);
-                    let imm_at = match (reg, mode) {
-                        (0, 0) if rm != 4 && rm != 5 => 2,
-                        (0, 1) if rm != 4 => 3,
-                        _ => 0,
-                    };
-                    if imm_at != 0 && i + imm_at + 4 <= bytes.len() {
+                if let Some(heads32) = heads32 {
+                    // `mov r32, imm32` loads the vftable before storing it.
+                    if (0xb8..=0xbf).contains(&bytes[i]) {
                         let imm = u64::from(u32::from_le_bytes([
-                            bytes[i + imm_at],
-                            bytes[i + imm_at + 1],
-                            bytes[i + imm_at + 2],
-                            bytes[i + imm_at + 3],
+                            bytes[i + 1],
+                            bytes[i + 2],
+                            bytes[i + 3],
+                            bytes[i + 4],
                         ]));
                         if let Some(&index) = heads32.get(&imm) {
-                            push(span.start.wrapping_add(i as u64), index);
+                            push(&mut stores, base.wrapping_add(i as u64), index);
+                        }
+                    }
+                    if bytes[i] == 0xc7 {
+                        let modrm = bytes[i + 1];
+                        let (mode, reg, rm) = (modrm >> 6, (modrm >> 3) & 7, modrm & 7);
+                        let imm_at = match (reg, mode) {
+                            (0, 0) if rm != 4 && rm != 5 => 2,
+                            (0, 1) if rm != 4 => 3,
+                            _ => 0,
+                        };
+                        if imm_at != 0 && i + imm_at + 4 <= bytes.len() {
+                            let imm = u64::from(u32::from_le_bytes([
+                                bytes[i + imm_at],
+                                bytes[i + imm_at + 1],
+                                bytes[i + imm_at + 2],
+                                bytes[i + imm_at + 3],
+                            ]));
+                            if let Some(&index) = heads32.get(&imm) {
+                                push(&mut stores, base.wrapping_add(i as u64), index);
+                            }
                         }
                     }
                 }
+                i += 1;
             }
-            i += 1;
+            if (bytes.len() as u64) < want || want < SCAN_CHUNK + 7 {
+                break;
+            }
+            base += SCAN_CHUNK;
         }
+    }
+    if let Some(message) = full {
+        refusals.push(refused(
+            CENSUS_ANALYSIS_CAPPED,
+            "vptr stores",
+            format!("{message}: the stores past it are not known, so no construction or destruction is judged"),
+        ));
     }
     stores.sort_by_key(|s| (s.at, s.head));
     stores.dedup_by_key(|s| (s.at, s.head));
     let width_of: BTreeMap<u64, u8> = prepared.heads.iter().map(|h| (h.head, h.width)).collect();
     let mut flows = BTreeMap::new();
+    let sections = CodeSpans::new(&prepared.spans);
     let mut stride = checkpoint.stride(256);
+    let mut undecided = 0u64;
     for store in &mut stores {
         if stride.tick() {
             return Err(Cancelled);
         }
         let width = width_of.get(&store.head).copied().unwrap_or(8);
-        store.destructor = prepared.store_in_destructor(store.at, width, code, &mut flows);
+        match prepared.store_in_destructor(store.at, width, code, &sections, &mut flows, budget) {
+            Some(destructor) => store.destructor = destructor,
+            None => undecided += 1,
+        }
+    }
+    if undecided > 0 {
+        refusals.push(refused(
+            CENSUS_ANALYSIS_CAPPED,
+            "store destructors",
+            format!(
+                "{}: {undecided} stores are not said to be in a destructor, and read false",
+                flow_steps_message("preparation")
+            ),
+        ));
     }
     Ok(stores)
 }
@@ -607,6 +868,8 @@ pub fn function_spans(map: &crate::function_map::FunctionMap) -> Vec<FunctionSpa
 #[cfg(test)]
 mod tests {
     use remu64::memory::{MemoryTrait, OwnedMemory, Permission};
+
+    use crate::diagnostics::CENSUS_ANALYSIS_CAPPED;
 
     use super::*;
 
@@ -661,8 +924,19 @@ mod tests {
             executable: true,
             writable: false,
         }];
-        let found = destructors(&[h], &spans, &memory, &Checkpoint::never()).unwrap();
+        let mut budget = Budget::new(MAX_FLOW_STEPS);
+        let mut refusals = Vec::new();
+        let found = destructors(
+            &[h],
+            &spans,
+            &memory,
+            &Checkpoint::never(),
+            &mut budget,
+            &mut refusals,
+        )
+        .unwrap();
         assert_eq!(found, vec![deleting, dtor, base_dtor]);
+        assert!(refusals.is_empty(), "{refusals:?}");
     }
 
     #[test]
@@ -707,9 +981,105 @@ mod tests {
             functions: vec![FunctionSpan::new(TEXT + 0x11, None)],
             ..Prepared::default()
         };
-        let flow = flow_from(TEXT, 8, &memory, &prepared);
-        let offsets: Vec<u64> = flow.iter().map(|a| a - TEXT).collect();
+        let mut budget = Budget::new(MAX_FLOW_STEPS);
+        let flow = flow_from(TEXT, 8, &memory, &prepared, &mut budget).unwrap();
+        let offsets: Vec<u64> = flow.instructions().map(|a| a - TEXT).collect();
         assert_eq!(offsets, vec![0, 2, 3, 5, 0xa, 0x10]);
+        assert!(flow.holds(TEXT + 0xa) && !flow.holds(TEXT + 0xc));
+        assert_eq!(
+            budget.left(),
+            MAX_FLOW_STEPS - FLOW_CALL_STEPS - 6,
+            "a flow costs its call and one step per instruction"
+        );
+        // A budget that cannot pay for the whole flow answers nothing.
+        let mut short = Budget::new(FLOW_CALL_STEPS + 3);
+        assert!(flow_from(TEXT, 8, &memory, &prepared, &mut short).is_none());
+        assert!(short.capped());
+    }
+
+    /// The store scan's hot spot, before: a section a hostile image fills
+    /// with one pattern matched at every byte, and each match then decoded
+    /// flows. Every byte of this section is `mov eax, head`: the scan keeps
+    /// [`MAX_VPTR_STORES`] and refuses the rest by name, and deciding each
+    /// store's destructor spends its budget and says when it ran out.
+    #[test]
+    fn a_section_of_store_patterns_is_held_to_its_ceilings() {
+        let head = 0xb8b8_b8b8u64;
+        let len = (MAX_VPTR_STORES as u64 + 0x1000).next_multiple_of(0x1000);
+        let mut memory = OwnedMemory::new();
+        memory.map(TEXT, len as usize, Permission::ALL).unwrap();
+        memory.write(TEXT, &vec![0xb8u8; len as usize]).unwrap();
+        let prepared = Prepared {
+            heads: vec![VftableHead::primary(head, 4)],
+            spans: vec![ImageSpan {
+                start: TEXT,
+                end: TEXT + len,
+                executable: true,
+                writable: false,
+            }],
+            // A destructor every 0x40 bytes: each store's window holds
+            // hundreds, each a flow of thousands of instructions.
+            destructors: (0..len).step_by(0x40).map(|o| TEXT + o).collect(),
+            ..Prepared::default()
+        };
+        let steps = 1u64 << 16;
+        let mut budget = Budget::new(steps);
+        let mut refusals = Vec::new();
+        let stores = find_stores(
+            &prepared,
+            &memory,
+            &Checkpoint::never(),
+            &mut budget,
+            &mut refusals,
+        )
+        .unwrap();
+        assert_eq!(stores.len(), MAX_VPTR_STORES);
+        let subjects: Vec<_> = refusals
+            .iter()
+            .map(|r| (r.code, r.subject.as_str()))
+            .collect();
+        assert_eq!(
+            subjects,
+            vec![
+                (CENSUS_ANALYSIS_CAPPED, "vptr stores"),
+                (CENSUS_ANALYSIS_CAPPED, "store destructors"),
+            ]
+        );
+        assert!(budget.capped());
+        assert!(budget.left() < FLOW_CALL_STEPS + FLOW_INSTRUCTIONS as u64);
+        // Within the budget: the destructor at the section's start reaches
+        // the store there, and not the one a byte on (inside its `mov`).
+        assert_eq!(
+            stores[..2].iter().map(|s| s.destructor).collect::<Vec<_>>(),
+            vec![true, false]
+        );
+    }
+
+    /// The executable-section index answers as the walk of the sections
+    /// did, overlaps included.
+    #[test]
+    fn the_section_index_answers_as_the_walk() {
+        let span = |start: u64, end: u64, executable: bool| ImageSpan {
+            start,
+            end,
+            executable,
+            writable: false,
+        };
+        let spans = [
+            span(0x1000, 0x3000, true),
+            span(0x2000, 0x2800, false),
+            span(0x2800, 0x5000, true),
+            span(0x6000, 0x7000, true),
+        ];
+        let index = CodeSpans::new(&spans);
+        let walk = |a: u64| {
+            spans
+                .iter()
+                .position(|s| s.executable && s.start <= a && a < s.end)
+        };
+        for a in (0..0x8000).step_by(0x100) {
+            assert_eq!(index.index_of(a), walk(a), "{a:#x}");
+        }
     }
 
     #[test]
