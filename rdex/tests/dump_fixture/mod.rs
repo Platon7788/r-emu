@@ -601,13 +601,27 @@ mod dumps {
     /// compile this module it is unused by construction.
     #[allow(dead_code)]
     pub fn write_dump_of(process: Handle, pid: u32, path: &Path, dump_type: u32) {
+        write_dump_of_with_ranges(process, pid, path, dump_type, Vec::new());
+    }
+
+    /// [`write_dump_of`] offering the writer `ranges` (`(base, size)`) on top
+    /// of what `dump_type` captures: the WOW64 oracle's dump that holds a
+    /// thread's two TEBs and not its CPU area (task WOW64-CTX).
+    #[allow(dead_code)]
+    pub fn write_dump_of_with_ranges(
+        process: Handle,
+        pid: u32,
+        path: &Path,
+        dump_type: u32,
+        ranges: Vec<(u64, u32)>,
+    ) {
         let _locks = take_writer_locks(path);
         let result = call_writer(
             process,
             pid,
             path,
             dump_type,
-            Vec::new(),
+            ranges,
             std::ptr::null_mut(),
             &[],
             std::time::Duration::ZERO,

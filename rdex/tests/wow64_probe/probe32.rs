@@ -35,6 +35,10 @@
 //!   process's `dbghelp`, which is the 32-bit one under `SysWOW64`. That is the
 //!   whole of what makes the X7 comparison possible: the same process, dumped
 //!   by a 32-bit writer and by a 64-bit one, is two different files.
+//! - `--spin`: print `tid <id>` and `ready`, then run 32-bit code forever
+//!   without a system call, so a thread the parent suspends is stopped **in
+//!   compatibility mode**: the case where the WOW64 CPU area is stale and
+//!   the 32-bit registers are in the thread's trap frame (task WOW64-CTX).
 #![allow(non_snake_case)]
 
 use std::ffi::c_void;
@@ -345,6 +349,17 @@ fn main() {
         let dump_type: u32 = args.get(4).map_or(0, |t| t.parse().expect("dump type"));
         dump(pid, &args[3], dump_type);
         return;
+    }
+    if args.len() > 1 && args[1] == "--spin" {
+        // SAFETY: a plain thread-id query.
+        println!("tid {}", unsafe { GetCurrentThreadId() });
+        println!("ready");
+        // Pure 32-bit code, no system call: the parent suspends this thread
+        // and kills the process.
+        let mut x: u32 = 1;
+        loop {
+            x = std::hint::black_box(x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223));
+        }
     }
 
     measure();
