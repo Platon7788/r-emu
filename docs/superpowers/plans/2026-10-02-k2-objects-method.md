@@ -2,6 +2,8 @@
 
 Status: **method, 2026-10-02.** It was derived with the `reframing-hard-problems` skill at the Full tier, with an adversarial pass. The ranking is **provisional** until the witness measurement below runs. It builds on K1 (heaps), P2 (RTTI-less vtables), P4 (`rdex::evidence`) and DUMP-CORPUS (truth).
 
+**Scope (owner, 2026-10-03).** K2 is a generic C++ object census. It is validated on the DUMP-CORPUS witnesses, where the truth is exact, and on standard real processes (Notepad++, 7-Zip, Notepad, Calculator). Engine-specific object registries and game-client dumps are out of scope. The "registry" proof below is an abstract extension point only.
+
 ## Verdict
 The winner is an **evidence-graph classifier**. Every captured word that equals a known vtable head becomes a *candidate*. A candidate becomes an object only when independent proofs agree, and each object carries a state, a tier and its proof.
 
