@@ -34,7 +34,7 @@
 //! - `refusal\t<32|64>\t<heap|->\t<code>`;
 //! - `word\t<address>\t<value|absent>`: the pointer-sized word at each
 //!   address of `--probe`;
-//! - `census	<ok|refused:cap>	<candidates>	<unverified>`, then `cobject`,
+//! - `census\t<ok|refused:cap>\t<candidates>\t<unverified>`, then `cobject`,
 //!   `vword` and `crefusal` lines: task K2, rdex's object census
 //!   ([`rdex::objects::census_of_dump`]);
 //! - `end\t<blocks>`: written last, so a cut file is told from a short one.

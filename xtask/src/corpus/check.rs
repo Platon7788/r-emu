@@ -629,6 +629,9 @@ fn process_report(
             let p = compare::process(f, t);
             totals.compared(C_PROCESS, p.units());
             let _ = writeln!(out, "     modules and threads: {}", process_line(&p));
+        } else {
+            // No truth to judge it against: the census's own counts.
+            let _ = writeln!(out, "     census: {}", super::census::summary(f));
         }
         match &d.cdb {
             Err(reason) => {

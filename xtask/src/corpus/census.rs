@@ -21,6 +21,23 @@
 //!   raw candidate words and rdex's heap blocks, with the same recall and
 //!   precision.
 //!
+//! Two cases are set apart by name rather than judged, and nothing else is:
+//!
+//! - **a freed record reused by a live object**: the witness freed an object
+//!   and a later allocation of the same size got the same slot, so the truth
+//!   lists the address both as freed and as the start of a live object (of
+//!   any class). The live record is the dump's state; the freed one is
+//!   superseded and left out of the stale accounting and of "freed reported
+//!   live" (`Stale::reused`);
+//! - **a lifecycle rdex could not decide**: an object reported `live` with
+//!   `object.lifecycle.unknown` (its thread's stack pointer is not in the
+//!   dump) whose truth state is `in_construction` or `in_destruction` is
+//!   neither right nor wrong (`lifecycle_unknown`). Any other state reported
+//!   for such an object is judged as usual.
+//!
+//! The census's own refusals (`crefusal`, `PE0190`..`PE0193`) are counted
+//! by code.
+//!
 //! Counts only: no address leaves this module.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -41,6 +58,10 @@ pub(crate) struct Recall {
     pub found: usize,
     /// Of `found`, in the state the truth gives them.
     pub state_right: usize,
+    /// Of `found`, reported `live` with `object.lifecycle.unknown` for an
+    /// object the truth has in construction or destruction: the state not
+    /// judged.
+    pub lifecycle_unknown: usize,
     /// Of `found`, the class named exactly.
     pub class_exact: usize,
     /// Of `found`, "at least" a class of the object's destructor chain.
@@ -66,6 +87,9 @@ pub(crate) struct Precision {
     /// Stale objects at no address the truth knows (a dead stack frame's
     /// temporaries, the CRT's remains): not judged.
     pub unjudged: usize,
+    /// `live` with `object.lifecycle.unknown` for an object the truth has
+    /// in construction or destruction: not judged.
+    pub lifecycle_unknown: usize,
 }
 
 impl Precision {
@@ -74,12 +98,23 @@ impl Precision {
         let judged = self.right + self.wrong;
         (judged > 0).then(|| self.right as f64 / judged as f64)
     }
+
+    fn add(&mut self, q: &Precision) {
+        self.reported += q.reported;
+        self.right += q.right;
+        self.wrong += q.wrong;
+        self.unjudged += q.unjudged;
+        self.lifecycle_unknown += q.lifecycle_unknown;
+    }
 }
 
 /// The truth's freed objects against the census.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Stale {
     pub freed: usize,
+    /// Of `freed`, records at the start of a live object of the truth: the
+    /// slot was reused, the freed record is superseded and not compared.
+    pub reused: usize,
     /// No probed word of the object is in the dump.
     pub not_captured: usize,
     pub as_stale: usize,
@@ -100,6 +135,8 @@ pub(crate) struct CensusReport {
     pub status: String,
     pub candidates: u64,
     pub unverified: u64,
+    /// The census's refusals, by code.
+    pub refusals: BTreeMap<String, usize>,
     /// By location.
     pub recall: BTreeMap<String, Recall>,
     /// By `(state, tier)`.
@@ -132,7 +169,7 @@ impl CensusReport {
             return 0;
         }
         self.recall.values().map(Recall::compared).sum::<usize>()
-            + (self.stale.freed - self.stale.not_captured)
+            + (self.stale.freed - self.stale.reused - self.stale.not_captured)
     }
 
     /// The matched objects: what an injection that drops one must lower.
@@ -151,10 +188,7 @@ impl CensusReport {
         let mut p = Precision::default();
         for ((s, _), q) in &self.precision {
             if s == state {
-                p.reported += q.reported;
-                p.right += q.right;
-                p.wrong += q.wrong;
-                p.unjudged += q.unjudged;
+                p.add(q);
             }
         }
         p
@@ -165,10 +199,7 @@ impl CensusReport {
         let mut p = Precision::default();
         for ((_, t), q) in &self.precision {
             if t == tier {
-                p.reported += q.reported;
-                p.right += q.right;
-                p.wrong += q.wrong;
-                p.unjudged += q.unjudged;
+                p.add(q);
             }
         }
         p
@@ -232,6 +263,19 @@ pub(crate) fn expected_state(o: &LiveObject) -> &'static str {
     }
 }
 
+/// The proof rdex attaches when a thread's stack pointer is missing and it
+/// could not decide construction or destruction.
+pub(crate) const LIFECYCLE_UNKNOWN: &str = "object.lifecycle.unknown";
+
+/// Whether `o`'s state is set apart rather than judged against `want`:
+/// reported `live` with [`LIFECYCLE_UNKNOWN`] for an object the truth has
+/// in construction or destruction. Nothing else is excused.
+pub(crate) fn lifecycle_not_judged(o: &CensusObject, want: &str) -> bool {
+    o.state == "live"
+        && matches!(want, "in_construction" | "in_destruction")
+        && o.proofs.iter().any(|p| p == LIFECYCLE_UNKNOWN)
+}
+
 /// The census of `f` against `t` (see the module doc).
 pub(crate) fn census(f: &Facts, t: &Truth) -> CensusReport {
     let Some(c) = &f.census else {
@@ -245,6 +289,13 @@ pub(crate) fn census(f: &Facts, t: &Truth) -> CensusReport {
         unverified: c.unverified,
         ..CensusReport::default()
     };
+    for (code, _) in &c.refusals {
+        *r.refusals.entry(code.clone()).or_default() += 1;
+    }
+    let live_at: BTreeMap<u64, &LiveObject> = t.objects.iter().map(|o| (o.address, o)).collect();
+    // A freed record at a live object's start was reused by it (the heap
+    // handed the slot back): superseded, not a freed object of the dump.
+    let reused = |fr: &super::truth::FreedObject| live_at.contains_key(&fr.address);
     // The witness's own image: only its classes are the truth's.
     let module = t
         .modules
@@ -293,8 +344,11 @@ pub(crate) fn census(f: &Facts, t: &Truth) -> CensusReport {
             continue;
         };
         rec.found += 1;
-        if found.state == expected_state(o) {
+        let want = expected_state(o);
+        if found.state == want {
             rec.state_right += 1;
+        } else if lifecycle_not_judged(found, want) {
+            rec.lifecycle_unknown += 1;
         }
         match (class_name(found.class_vftable), found.exactness.as_str()) {
             (Some(name), "exact") if name == o.class => rec.class_exact += 1,
@@ -323,11 +377,10 @@ pub(crate) fn census(f: &Facts, t: &Truth) -> CensusReport {
     }
 
     // Precision, per state and tier.
-    let live_at: BTreeMap<u64, &LiveObject> = t.objects.iter().map(|o| (o.address, o)).collect();
     let freed_at = |a: u64| {
         t.freed
             .iter()
-            .any(|fr| fr.address <= a && a < fr.address + fr.size.max(1))
+            .any(|fr| !reused(fr) && fr.address <= a && a < fr.address + fr.size.max(1))
     };
     let decoys: BTreeSet<u64> = t.decoys.iter().map(|d| d.address).collect();
     for o in c
@@ -351,6 +404,9 @@ pub(crate) fn census(f: &Facts, t: &Truth) -> CensusReport {
             let want = expected_state(truth);
             if o.state == want {
                 Ok(())
+            } else if lifecycle_not_judged(o, want) {
+                p.lifecycle_unknown += 1;
+                continue;
             } else {
                 Err(format!("{} for a {want} object", o.state))
             }
@@ -390,6 +446,10 @@ pub(crate) fn census(f: &Facts, t: &Truth) -> CensusReport {
     let offsets = super::run::class_offsets(t);
     for fr in &t.freed {
         r.stale.freed += 1;
+        if reused(fr) {
+            r.stale.reused += 1;
+            continue;
+        }
         let offs = offsets
             .get(fr.class.as_str())
             .cloned()
@@ -511,18 +571,19 @@ pub(crate) fn render(r: &CensusReport) -> String {
     };
     let _ = write!(
         s,
-        "status {}, {} candidate words, {} unverified, {} objects outside the witness's classes",
-        r.status, r.candidates, r.unverified, r.outside
+        "status {}, {} candidate words, {} unverified, {} objects outside the witness's classes, refusals {:?}",
+        r.status, r.candidates, r.unverified, r.outside, r.refusals
     );
     for (location, rec) in &r.recall {
         let _ = write!(
             s,
-            "\n       recall {location}: {}/{} found ({}; {} not captured), state right {}, class exact {} at-least {} wrong {}",
+            "\n       recall {location}: {}/{} found ({}; {} not captured), state right {}, state not judged (lifecycle unknown) {}, class exact {} at-least {} wrong {}",
             rec.found,
             rec.compared(),
             pct(rec.found, rec.compared()),
             rec.not_captured,
             rec.state_right,
+            rec.lifecycle_unknown,
             rec.class_exact,
             rec.class_at_least,
             rec.class_wrong
@@ -531,11 +592,12 @@ pub(crate) fn render(r: &CensusReport) -> String {
     for ((state, tier), p) in &r.precision {
         let _ = write!(
             s,
-            "\n       precision {state}/{tier}: {} right of {} judged ({}), {} unjudged",
+            "\n       precision {state}/{tier}: {} right of {} judged ({}), {} unjudged, {} not judged (lifecycle unknown)",
             p.right,
             p.right + p.wrong,
             pct(p.right, p.right + p.wrong),
-            p.unjudged
+            p.unjudged,
+            p.lifecycle_unknown
         );
     }
     if !r.wrong.is_empty() {
@@ -543,8 +605,9 @@ pub(crate) fn render(r: &CensusReport) -> String {
     }
     let _ = write!(
         s,
-        "\n       stale: {} freed ({} not captured): {} stale, {} LIVE, other {:?}, {} missed",
+        "\n       stale: {} freed ({} reused by a live object, {} not captured): {} stale, {} LIVE, other {:?}, {} missed",
         r.stale.freed,
+        r.stale.reused,
         r.stale.not_captured,
         r.stale.as_stale,
         r.stale.as_live,
@@ -581,6 +644,32 @@ pub(crate) fn render(r: &CensusReport) -> String {
         r.b_wrong
     );
     s
+}
+
+/// The census's own line for a dump with no truth (a real process): its
+/// status, its objects by state and tier, and its refusals by code.
+/// Counts only.
+pub(crate) fn summary(f: &Facts) -> String {
+    let Some(c) = &f.census else {
+        return "SKIPPED: the facts carry no census".to_string();
+    };
+    let mut states: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+    for o in &c.objects {
+        *states
+            .entry((o.state.as_str(), o.tier.as_str()))
+            .or_default() += 1;
+    }
+    let mut refusals: BTreeMap<&str, usize> = BTreeMap::new();
+    for (code, _) in &c.refusals {
+        *refusals.entry(code.as_str()).or_default() += 1;
+    }
+    format!(
+        "status {}, {} candidate words, {} unverified, {} objects (state, tier) {states:?}, refusals {refusals:?}",
+        c.status,
+        c.candidates,
+        c.unverified,
+        c.objects.len()
+    )
 }
 
 /// The injection for this comparator: one census object that matches a
@@ -723,6 +812,7 @@ mod tests {
                 (64, HEAP + 0x100, SHAPE),
                 (64, HEAP + 0x200, CIRCLE),
             ],
+            refusals: vec![],
         });
         (f, t)
     }
@@ -801,6 +891,148 @@ mod tests {
             v.iter().any(|s| s.contains("live state's precision")),
             "{v:?}"
         );
+    }
+
+    /// A freed record at a live object's start is the slot reused by that
+    /// object: superseded, counted as reused, never "freed reported live",
+    /// even when HeapWalk's flag on the block says free. A live report at a
+    /// freed record that no live object starts at stays the forbidden error.
+    #[test]
+    fn a_freed_record_reused_by_a_live_object_is_superseded() {
+        let (mut f, mut t) = world();
+        // A live object of another class took the freed slot.
+        let mut square = object(HEAP + 0x100, "heap", "live");
+        square.class = "Square".into();
+        square.vfptrs[0].value = SHAPE;
+        t.objects.push(square);
+        let c = f.census.as_mut().unwrap();
+        c.objects[3] = cobject(HEAP + 0x100, "live", "proven", SHAPE, "exact");
+        let r = census(&f, &t);
+        assert_eq!(r.stale.freed, 1);
+        assert_eq!(r.stale.reused, 1);
+        assert_eq!(r.stale.as_live, 0);
+        assert_eq!(r.stale.as_stale + r.stale.missed, 0);
+        assert!(r.wrong.is_empty(), "{:?}", r.wrong);
+        assert_eq!(r.recall["heap"].found, 3);
+        assert!(r.violations().is_empty(), "{:?}", r.violations());
+        assert!(render(&r).contains("1 reused by a live object"));
+        // The superseded record is not a unit: three heap objects and the
+        // stack one, no freed one.
+        assert_eq!(r.units(), 4);
+
+        // A second freed record whose start no live object holds (one lies
+        // inside it): a live report on its free block is still forbidden.
+        t.freed.push(FreedObject {
+            address: HEAP + 0x300,
+            class: "Circle".into(),
+            storage: "heap".into(),
+            size: 0x30,
+        });
+        t.objects.push(object(HEAP + 0x308, "heap", "live"));
+        f.words.insert(HEAP + 0x300, Some(CIRCLE));
+        f.words.insert(HEAP + 0x308, Some(CIRCLE));
+        f.blocks.push(BlockFact {
+            width: 64,
+            heap: HEAP,
+            address: HEAP + 0x2f0,
+            user: Some(HEAP + 0x300),
+            user_size: Some(0x30),
+            size: 0x40,
+            state: "free".into(),
+            origin: "backend".into(),
+        });
+        let c = f.census.as_mut().unwrap();
+        c.objects
+            .push(cobject(HEAP + 0x300, "live", "proven", CIRCLE, "exact"));
+        let r = census(&f, &t);
+        assert_eq!(r.stale.reused, 1);
+        assert_eq!(r.stale.as_live, 1);
+        assert_eq!(r.wrong["proven live for a freed object"], 1);
+        assert!(
+            r.violations().iter().any(|s| s.contains("reported live")),
+            "{:?}",
+            r.violations()
+        );
+    }
+
+    /// `live` with `object.lifecycle.unknown` for an object the truth has in
+    /// construction or destruction is neither right nor wrong; without the
+    /// proof, or in another state, it is wrong; for a live object it is
+    /// right.
+    #[test]
+    fn a_lifecycle_rdex_could_not_decide_is_not_judged() {
+        let (mut f, mut t) = world();
+        t.objects[0].state = "in_construction".into();
+        t.objects[1].state = "in_destruction".into();
+        let c = f.census.as_mut().unwrap();
+        for o in &mut c.objects[..3] {
+            o.proofs.push(LIFECYCLE_UNKNOWN.into());
+        }
+        let r = census(&f, &t);
+        assert_eq!(r.recall["heap"].found, 2);
+        assert_eq!(r.recall["heap"].state_right, 0);
+        assert_eq!(r.recall["heap"].lifecycle_unknown, 2);
+        // The stack object is live in the truth: its live state is right.
+        assert_eq!(r.recall["stack"].state_right, 1);
+        assert_eq!(r.recall["stack"].lifecycle_unknown, 0);
+        let live = r.state_precision("live");
+        assert_eq!((live.right, live.wrong, live.lifecycle_unknown), (1, 0, 2));
+        assert!(r.wrong.is_empty(), "{:?}", r.wrong);
+        assert!(r.violations().is_empty(), "{:?}", r.violations());
+        let text = render(&r);
+        assert!(
+            text.contains("state not judged (lifecycle unknown) 2"),
+            "{text}"
+        );
+        assert!(
+            text.contains("precision live/proven: 0 right of 0 judged (-), 0 unjudged, 1 not judged (lifecycle unknown)"),
+            "{text}"
+        );
+
+        // Without the proof, the same report is wrong.
+        let (mut g, _) = world();
+        let gc = g.census.as_mut().unwrap();
+        gc.objects[0].proofs.retain(|p| p != LIFECYCLE_UNKNOWN);
+        let r = census(&g, &t);
+        assert_eq!(r.recall["heap"].lifecycle_unknown, 0);
+        assert_eq!(r.wrong["proven live for a in_construction object"], 1);
+        assert_eq!(r.wrong["observed live for a in_destruction object"], 1);
+
+        // With the proof but another state, it is judged as usual.
+        let c = f.census.as_mut().unwrap();
+        c.objects[0].state = "in_destruction".into();
+        let r = census(&f, &t);
+        assert_eq!(r.recall["heap"].lifecycle_unknown, 1);
+        assert_eq!(
+            r.wrong["proven in_destruction for a in_construction object"],
+            1
+        );
+    }
+
+    /// The census's refusals are counted by code, in the witness's census
+    /// line and in the line of a dump without truth.
+    #[test]
+    fn the_census_refusals_are_reported_by_code() {
+        let (mut f, t) = world();
+        let c = f.census.as_mut().unwrap();
+        c.refusals = vec![
+            ("PE0191".into(), "thread 7 32-bit stack".into()),
+            ("PE0191".into(), "thread 9 32-bit stack".into()),
+            ("PE0193".into(), "stack 1000".into()),
+        ];
+        let r = census(&f, &t);
+        assert_eq!(r.refusals["PE0191"], 2);
+        assert_eq!(r.refusals["PE0193"], 1);
+        assert!(
+            render(&r).contains(r#"refusals {"PE0191": 2, "PE0193": 1}"#),
+            "{}",
+            render(&r)
+        );
+        let s = summary(&f);
+        assert!(s.contains(r#"refusals {"PE0191": 2, "PE0193": 1}"#), "{s}");
+        assert!(s.contains("4 objects"), "{s}");
+        f.census = None;
+        assert!(summary(&f).contains("SKIPPED"));
     }
 
     #[test]

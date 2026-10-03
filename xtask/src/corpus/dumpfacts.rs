@@ -81,8 +81,8 @@ pub(crate) struct CensusObject {
     pub proofs: Vec<String>,
 }
 
-/// Task K2: what rdex's census of one dump said (`census`, `cobject` and
-/// `vword` lines); `None` in facts that carry no census.
+/// Task K2: what rdex's census of one dump said (`census`, `cobject`,
+/// `vword` and `crefusal` lines); `None` in facts that carry no census.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct CensusFacts {
     /// `ok`, or `refused:<code>`.
@@ -95,6 +95,9 @@ pub(crate) struct CensusFacts {
     /// `(width, address, value)` of every candidate word: the falsifier's
     /// input ("a vptr at a busy block's start" alone).
     pub words: Vec<(u8, u64, u64)>,
+    /// `(code, subject)` of every part of the dump the census refused
+    /// (`PE0190`..`PE0193`): what it could not look at, by name.
+    pub refusals: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -321,6 +324,17 @@ pub(crate) fn parse(text: &str) -> Result<Facts, String> {
                     hex(c[3], n)?,
                 ));
             }
+            "crefusal" => {
+                want(3)?;
+                let census = f
+                    .census
+                    .as_mut()
+                    .ok_or_else(|| format!("facts line {n}: `crefusal` before `census`"))?;
+                if c[1].is_empty() {
+                    return Err(format!("facts line {n}: `crefusal` without a code"));
+                }
+                census.refusals.push((c[1].to_string(), c[2].to_string()));
+            }
             "end" => {
                 want(2)?;
                 end = Some(hex(c[1], n)?);
@@ -379,6 +393,38 @@ mod tests {
         assert!(parse(&orphan).unwrap_err().contains("before `census`"));
         let twice = with.replace("vword", "census\tok\t0\t0\nvword");
         assert!(parse(&twice).unwrap_err().contains("second `census`"));
+    }
+
+    /// Task K2: a census refusal is read with its code and subject; one
+    /// before the census line, or with a field missing, is refused, and the
+    /// cut-file check still holds with refusals present.
+    #[test]
+    fn the_census_refusals_are_read_and_misplaced_ones_refused() {
+        let with = SAMPLE.replace(
+            "end\t1\n",
+            "census\tok\t0\t0\ncrefusal\tPE0191\tthread 7 32-bit stack\ncrefusal\tPE0191\tthread 9 32-bit stack\ncrefusal\tPE0193\tstack 1000\nend\t1\n",
+        );
+        let c = parse(&with).unwrap().census.expect("a census");
+        assert_eq!(
+            c.refusals,
+            vec![
+                ("PE0191".to_string(), "thread 7 32-bit stack".to_string()),
+                ("PE0191".to_string(), "thread 9 32-bit stack".to_string()),
+                ("PE0193".to_string(), "stack 1000".to_string()),
+            ]
+        );
+        let orphan = SAMPLE.replace("end\t1\n", "crefusal\tPE0191\tx\nend\t1\n");
+        assert!(parse(&orphan).unwrap_err().contains("before `census`"));
+        let short = with.replace("crefusal\tPE0193\tstack 1000", "crefusal\tPE0193");
+        assert!(parse(&short).unwrap_err().contains("not 3"));
+        let empty = with.replace("crefusal\tPE0193", "crefusal\t");
+        assert!(parse(&empty).unwrap_err().contains("without a code"));
+        assert!(
+            parse(&with.replace("end\t1\n", ""))
+                .unwrap_err()
+                .contains("cut short")
+        );
+        assert!(parse(&with.replace("crefusal", "crefused")).is_err());
     }
 
     /// One fact per page: the extractor merges a page's captured parts
