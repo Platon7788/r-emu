@@ -213,6 +213,17 @@
 //!   `census` / `cobject` / `vword` / `crefusal` lines.
 //!   [`MAX_CANDIDATE_WORDS`] is the ceiling. Every struct is
 //!   `#[non_exhaustive]`. No program-owned object table is read.
+//!   Also in version 19 (task WOW64-CTX, folded in before it is published):
+//!   a thread's register file at a width, what
+//!   [`MinidumpLoader::thread_context_of_width`](crate::MinidumpLoader::thread_context_of_width)
+//!   answers — [`ContextOfWidth`] (the [`ThreadContext`] and its
+//!   [`ContextSource`]: the dump's own record, the WOW64 CPU area named by a
+//!   proven TEB64's `TlsSlots[1]`, or a compatibility-mode frame's low
+//!   halves) or a [`Wow64ContextRefusal`] whose `code()` is one of
+//!   `PE0200`..`PE0212`. All three are `#[non_exhaustive]`. The census asks
+//!   it for each world's stack pointer, and a world it refuses carries the
+//!   refusal's sentence as [`ThreadRoots`]`::no_context`, which leads the
+//!   `PE0191` message.
 //! * **What is not in it:** the test hook `cancel::reaper_backlog`
 //!   (`#[doc(hidden)]`, task R8 fix round 3: not a supported item, no facts
 //!   version guards it), deeper payloads (the class and vtable ids inside a
@@ -433,3 +444,6 @@ pub use crate::objects::{
     Prepared, ReportedObject, ThreadRoots, VftableHead, VptrStore, census, census_of_dump,
     function_spans, heads_of, prepare, write_facts,
 };
+
+// ── A thread's context at a width; the 32-bit one of a WOW64 thread (WOW64-CTX) ─
+pub use crate::wow64_context::{ContextOfWidth, ContextSource, Wow64ContextRefusal};

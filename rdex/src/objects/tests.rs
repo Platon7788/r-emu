@@ -377,6 +377,67 @@ fn a_stack_with_no_stack_pointer_judges_nothing_and_says_so() {
     assert!(census.refusals[0].subject.contains("thread 7"));
 }
 
+/// A world whose context the reader refused says why in its `PE0191`
+/// message, led by the reader's code; a stack pointer outside the stack says
+/// that instead; neither bounds the stack.
+#[test]
+fn an_unbounded_stack_says_why_it_has_no_stack_pointer() {
+    let l = lifecycle();
+    let a = 0x40_0000u64;
+    let oa = object(l.vt);
+    let s = 0x30_0000u64;
+    let bytes = stack(&[l.ctor_ret, a]);
+    let regions = [(a, oa.as_slice()), (s, bytes.as_slice())];
+    let walked = heaps(vec![block(a, 0x20, BlockState::Busy)]);
+    let why = "PE0204: thread 7's TEB64 is not proven";
+    let cases = [
+        (
+            ThreadRoots::new(7, 8, (s, s + 0x10)).without_context(why.to_string()),
+            why.to_string(),
+        ),
+        (
+            ThreadRoots::new(7, 8, (s, s + 0x10)).with_context(s + 0x20, vec![a]),
+            format!(
+                "the stack pointer {:#x} is outside the stack [{s:#x}, {:#x})",
+                s + 0x20,
+                s + 0x10
+            ),
+        ),
+        (
+            ThreadRoots::new(7, 8, (s, s + 0x10)),
+            "the dump holds no stack pointer for this world".to_string(),
+        ),
+    ];
+    for (roots, lead) in cases {
+        let census = run(&regions, &walked, &l.prepared, &[roots], &l.code);
+        let o = census.objects.iter().find(|o| o.start == a).unwrap();
+        assert!(o.proofs.contains(&"object.lifecycle.unknown"), "{o:?}");
+        assert_eq!(census.refusals.len(), 1, "{:?}", census.refusals);
+        let r = &census.refusals[0];
+        assert_eq!(r.code, CENSUS_STACK_UNBOUNDED);
+        assert_eq!(r.subject, "thread 7 64-bit stack");
+        assert!(
+            r.message
+                .starts_with(&format!("{lead}; so the whole stack is read")),
+            "{}",
+            r.message
+        );
+    }
+}
+
+/// A refusal then a context leaves no stale reason behind, and the stack is
+/// bounded.
+#[test]
+fn a_context_given_after_a_refusal_bounds_the_stack() {
+    let s = 0x30_0000u64;
+    let roots = ThreadRoots::new(7, 8, (s, s + 0x10))
+        .without_context("PE0208: no CPU area".to_string())
+        .with_context(s, vec![1]);
+    assert_eq!(roots.no_context, None);
+    assert_eq!(roots.sp, Some(s));
+    assert_eq!(roots.registers, vec![1]);
+}
+
 /// Two threads that hold one object and disagree are not a verdict.
 #[test]
 fn threads_that_disagree_leave_the_object_unknown() {
@@ -826,6 +887,7 @@ fn the_stack_index_answers_as_the_walk_of_the_threads() {
         range,
         whole,
         bounded,
+        unbounded_because: None,
         words: Vec::new(),
         registers: Vec::new(),
     };

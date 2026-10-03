@@ -9,8 +9,12 @@
 //! - **Data** is what the dump captured, and nothing else: a heap, a stack
 //!   or a writable section the dump lacks holds no object here.
 //! - **Threads**: each world of each thread, its stack from its proven TEB
-//!   ([`crate::teb_worlds`]), its stack pointer and registers from the
-//!   thread's context when that context is of this world.
+//!   ([`crate::teb_worlds`]), its stack pointer and registers from
+//!   [`MinidumpLoader::thread_context_of_width`]: the dump's own record for
+//!   the presented world, the WOW64 CPU area (or a compatibility-mode
+//!   frame) for the 32-bit world of a 64-bit writer's WOW64 thread. When
+//!   that refuses, the world is unbounded and its refusal's sentence, led by
+//!   its code, is the census's `PE0191` message.
 
 use remu64::memory::MemoryTrait;
 
@@ -193,7 +197,6 @@ fn thread_roots(loader: &MinidumpLoader<'_>) -> Vec<ThreadRoots> {
     let listed = loader.listed_tebs();
     let mut out = Vec::new();
     for &(thread_id, teb) in &listed {
-        let context = loader.thread_registers(thread_id).ok();
         for width in [presented, presented.other()] {
             let Ok(proven) = teb_of_width(&words, thread_id, teb, width) else {
                 continue;
@@ -219,11 +222,11 @@ fn thread_roots(loader: &MinidumpLoader<'_>) -> Vec<ThreadRoots> {
                 continue;
             }
             let roots = ThreadRoots::new(thread_id, bytes, (low, high));
-            out.push(match &context {
-                Some(context) if width == presented => {
-                    roots.with_context(context.rsp(), context.gprs().to_vec())
+            out.push(match loader.thread_context_of_width(thread_id, width) {
+                Ok(of_width) => {
+                    roots.with_context(of_width.context.rsp(), of_width.context.gprs().to_vec())
                 }
-                _ => roots,
+                Err(refusal) => roots.without_context(refusal.to_string()),
             });
         }
     }

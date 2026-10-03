@@ -12,11 +12,17 @@
 //! # Threads and their stacks
 //!
 //! A stack is read from the thread's stack pointer up to `StackBase`: the
-//! words below the pointer are frames that have returned. A world whose
-//! stack pointer the dump does not hold (the 32-bit world of a WOW64
-//! thread, written by a 64-bit writer) is read whole, and is said to be:
-//! `PE0191`, `object.stack.unbounded` on what was found there, and no
-//! construction or destruction judged from it (`object.lifecycle.unknown`).
+//! words below the pointer are frames that have returned. The 32-bit world
+//! of a WOW64 thread written by a 64-bit writer has its stack pointer and
+//! registers from the WOW64 CPU area its proven TEB64 names (or from a
+//! compatibility-mode frame), when the dump proves them
+//! ([`MinidumpLoader::thread_context_of_width`](crate::MinidumpLoader::thread_context_of_width),
+//! task WOW64-CTX). A world whose stack pointer is still not held (that
+//! refused, `PE0200`..`PE0212`, or a pointer outside the stack) is read
+//! whole, and is said to be: `PE0191`, whose message leads with the reason
+//! (the WOW64 refusal's code and sentence, when that is the reason),
+//! `object.stack.unbounded` on what was found there, and no construction or
+//! destruction judged from it (`object.lifecycle.unknown`).
 //!
 //! # Construction and destruction
 //!
@@ -250,6 +256,10 @@ pub struct ThreadRoots {
     pub sp: Option<u64>,
     /// The world's general registers; empty when the dump holds none.
     pub registers: Vec<u64>,
+    /// Why the world has no stack pointer, when the reader that was asked
+    /// said (a [`Wow64ContextRefusal`](crate::wow64_context::Wow64ContextRefusal)'s
+    /// sentence, which leads with its code). It leads the `PE0191` message.
+    pub no_context: Option<String>,
 }
 
 impl ThreadRoots {
@@ -262,6 +272,7 @@ impl ThreadRoots {
             stack,
             sp: None,
             registers: Vec::new(),
+            no_context: None,
         }
     }
 
@@ -270,6 +281,16 @@ impl ThreadRoots {
     pub fn with_context(mut self, sp: u64, registers: Vec<u64>) -> Self {
         self.sp = Some(sp);
         self.registers = registers;
+        self.no_context = None;
+        self
+    }
+
+    /// The same, saying why the world has no stack pointer.
+    #[must_use]
+    pub fn without_context(mut self, reason: String) -> Self {
+        self.sp = None;
+        self.registers = Vec::new();
+        self.no_context = Some(reason);
         self
     }
 
@@ -453,11 +474,14 @@ pub(crate) fn census_under(
             format!("a stack is read in part: past {MAX_STACK_WORDS} words of one or {MAX_TOTAL_STACK_WORDS} of all, a thread may hold an object the census does not see, so no construction or destruction is judged"),
         ));
     }
-    for s in stacks.iter().filter(|s| !s.bounded) {
+    for s in &stacks {
+        let Some(why) = &s.unbounded_because else {
+            continue;
+        };
         refusals.push(refused(
             CENSUS_STACK_UNBOUNDED,
             format!("thread {} {}-bit stack", s.thread_id, u32::from(s.width) * 8),
-            "the dump holds no stack pointer for this world, so the whole stack is read: objects found on it are marked object.stack.unbounded, it reaches nothing, and no construction or destruction is judged from it".to_string(),
+            format!("{why}; so the whole stack is read: objects found on it are marked object.stack.unbounded, it reaches nothing, and no construction or destruction is judged from it"),
         ));
     }
 
@@ -670,9 +694,25 @@ struct StackWords {
     /// The whole stack, `[StackLimit, StackBase)`.
     whole: (u64, u64),
     bounded: bool,
+    /// Why the stack is not bounded, leading the `PE0191` message; `None`
+    /// when it is.
+    unbounded_because: Option<String>,
     /// `(slot, value)`, ascending by slot.
     words: Vec<(u64, u64)>,
     registers: Vec<u64>,
+}
+
+/// Why `t`'s stack has no live range: its stack pointer is outside the
+/// stack, or the reader asked for it said why there is none.
+fn unbounded_because(t: &ThreadRoots) -> String {
+    match (t.sp, &t.no_context) {
+        (Some(sp), _) => format!(
+            "the stack pointer {sp:#x} is outside the stack [{:#x}, {:#x})",
+            t.stack.0, t.stack.1
+        ),
+        (None, Some(reason)) => reason.clone(),
+        (None, None) => "the dump holds no stack pointer for this world".to_string(),
+    }
 }
 
 /// Every thread's stack in every world, and whether one was read in part
@@ -710,6 +750,7 @@ fn read_stacks(threads: &[ThreadRoots], mem: &Mem<'_>) -> (Vec<StackWords>, bool
             range,
             whole: t.stack,
             bounded: live.is_some(),
+            unbounded_because: live.is_none().then(|| unbounded_because(t)),
             words,
             registers: if live.is_some() {
                 t.registers.clone()
