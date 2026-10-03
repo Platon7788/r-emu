@@ -935,6 +935,7 @@ pub(crate) fn inject_truth(what: Injection, facts: &mut Facts, truth: &Truth) ->
             facts.threads.remove(&id);
             Some("dropped one of the truth's threads".to_string())
         }
+        Injection::DropCensusObject => super::census::drop_matched_object(facts, truth),
         _ => None,
     }
 }
@@ -960,10 +961,12 @@ pub(crate) enum Injection {
     DropHeap,
     /// One stack word the full-memory writers agree on zeroed in another.
     ZeroStackWord,
+    /// Task K2: one census object that matched a truth object dropped.
+    DropCensusObject,
 }
 
 impl Injection {
-    pub(crate) const ALL: [Injection; 11] = [
+    pub(crate) const ALL: [Injection; 12] = [
         Injection::DropBlock,
         Injection::FlipState,
         Injection::ZeroPage,
@@ -975,6 +978,7 @@ impl Injection {
         Injection::DropThread,
         Injection::DropHeap,
         Injection::ZeroStackWord,
+        Injection::DropCensusObject,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -990,6 +994,7 @@ impl Injection {
             Injection::DropThread => "drop-thread",
             Injection::DropHeap => "drop-heap",
             Injection::ZeroStackWord => "zero-stack-word",
+            Injection::DropCensusObject => "drop-census-object",
         }
     }
 
@@ -1103,7 +1108,10 @@ pub(crate) fn inject_where(
             facts.swords.insert(address, 0);
             Some("zeroed one stack word".to_string())
         }
-        Injection::ChangeWord | Injection::DropModule | Injection::DropThread => None,
+        Injection::ChangeWord
+        | Injection::DropModule
+        | Injection::DropThread
+        | Injection::DropCensusObject => None,
     }
 }
 
@@ -1202,6 +1210,7 @@ mod tests {
             freed: vec![],
             globals: vec![],
             decoys: vec![],
+            arrays: vec![],
             vftables: vec![],
             chains: BTreeMap::new(),
             modules: vec![],
@@ -1579,6 +1588,10 @@ mod tests {
                 value: 0x40_1000,
                 rva: 0x1000,
             }],
+            state: "live".into(),
+            reach: "referenced".into(),
+            container: 0,
+            index: -1,
         });
         truth.modules.push(Module {
             path: "w.exe".into(),

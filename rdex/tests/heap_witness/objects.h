@@ -13,31 +13,73 @@ extern "C" {
 #endif
 
 #define WITNESS_MAX_VFPTRS 4
-#define WITNESS_MAX_OBJECTS 64
+#define WITNESS_MAX_OBJECTS 128
 #define WITNESS_MAX_CHAIN 4
 
+/* Task K2: every address and vftable word the records below keep is stored
+ * xor-ed with this mask, and decoded only when truth.json is written. The
+ * records are the witness's own static data, which a dump captures: kept
+ * plainly, they would be a pointer to every object (so no object would be
+ * unreferenced) and a vptr-like word for every vftable (a false object in
+ * .data). */
+#ifdef _WIN64
+#define WITNESS_MASK ((ULONG_PTR)0x5a5a5a5a5a5a5a5aull)
+#else
+#define WITNESS_MASK ((ULONG_PTR)0x5a5a5a5aul)
+#endif
+#define WITNESS_ENC(x) ((ULONG_PTR)(x) ^ WITNESS_MASK)
+#define WITNESS_DEC(x) ((ULONG_PTR)(x) ^ WITNESS_MASK)
+
 /* A live object: the complete object's address, its class, where it lives,
- * and each vfptr's offset in the object with the word read there. */
+ * and each vfptr's offset in the object with the word read there. The
+ * address, the container and the vfptr words are WITNESS_ENC-encoded. */
 typedef struct {
     ULONG_PTR address;
     const char *cls;
-    const char *storage; /* heap, private_heap, stack, global */
+    /* heap, private_heap, stack, global; task K2: array (an element of a
+     * new[] block), pool (carved from one big block), embedded (a member
+     * subobject of another object) */
+    const char *storage;
     ULONG_PTR size;
     int vfptrs;
     ULONG_PTR vf_offset[WITNESS_MAX_VFPTRS];
     ULONG_PTR vf_value[WITNESS_MAX_VFPTRS];
+    /* Task K2. live, in_construction, in_destruction. */
+    const char *state;
+    /* Task K2. How a pointer to it is held: referenced (a pointer in data
+     * the program keeps: a global, a heap block, a live frame), register
+     * (only a thread's register), leaked (nowhere), self (a global or a
+     * stack object: a root itself), embedded (inside its container). */
+    const char *reach;
+    /* Task K2. The container: the new[] block (the cookie's address), the
+     * pool block, or the embedding object; 0 for none. */
+    ULONG_PTR container;
+    /* Task K2. The element's index in its array, -1 otherwise. */
+    int index;
 } WitnessObject;
 
-/* A freed object: where it was, what it was, and how it was freed. */
+/* A freed object: where it was, what it was, and how it was freed. The
+ * address is WITNESS_ENC-encoded. */
 typedef struct {
     ULONG_PTR address;
     const char *cls;
-    const char *storage; /* heap (delete), private_heap (HeapFree) */
+    /* heap (delete), private_heap (HeapFree); task K2: pool (destroyed in
+     * place and its slot returned to the pool, the pool block still busy) */
+    const char *storage;
     ULONG_PTR size;
 } WitnessFreed;
 
+/* Task K2. A new[] block: the count cookie's address, the count and the
+ * stride (sizeof the element). The address is WITNESS_ENC-encoded. */
+typedef struct {
+    ULONG_PTR address;
+    const char *cls;
+    ULONG_PTR count;
+    ULONG_PTR stride;
+} WitnessArray;
+
 /* A global: its name, address and size, and its class when it is an
- * object (NULL for plain data). */
+ * object (NULL for plain data). The address is WITNESS_ENC-encoded. */
 typedef struct {
     const char *name;
     ULONG_PTR address;
@@ -45,7 +87,8 @@ typedef struct {
     const char *cls;
 } WitnessGlobal;
 
-/* A heap block holding a copy of a vptr as plain data: not an object. */
+/* A heap block holding a copy of a vptr as plain data: not an object. The
+ * address and the value are WITNESS_ENC-encoded. */
 typedef struct {
     ULONG_PTR address;
     ULONG_PTR value;
@@ -59,7 +102,7 @@ typedef struct {
 typedef struct {
     const char *cls;
     ULONG_PTR offset;
-    ULONG_PTR value;
+    ULONG_PTR value; /* WITNESS_ENC-encoded */
     /* The destructor chain of this vfptr: the class, then each base whose
      * destructor runs on the subobject, the root last; NULL-terminated or
      * WITNESS_MAX_CHAIN long. */
@@ -76,12 +119,16 @@ extern WitnessGlobal witness_globals[WITNESS_MAX_OBJECTS];
 extern int witness_globals_count;
 extern WitnessDecoy witness_decoys[WITNESS_MAX_OBJECTS];
 extern int witness_decoys_count;
+extern WitnessArray witness_arrays[WITNESS_MAX_OBJECTS];
+extern int witness_arrays_count;
 /* The private heap the objects use, for the truth. */
 extern HANDLE witness_object_heap;
 
-/* Make the heap, private-heap and global objects, free some, then make the
- * stack objects in this frame and call `park` while they are alive; return
- * what `park` returned. */
+/* Make the heap, private-heap and global objects, free some, start the
+ * task-K2 threads (one parked inside a constructor, one inside a
+ * destructor, one holding an object only in a register) and wait until
+ * each is parked, then make the stack objects in this frame and call
+ * `park` while they are alive; return what `park` returned. */
 int witness_objects_park(int (*park)(void));
 
 #ifdef __cplusplus

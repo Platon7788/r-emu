@@ -59,6 +59,44 @@ pub(crate) struct SegmentFact {
     pub end: u64,
 }
 
+/// Task K2: one object rdex's census reports (`cobject` line).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CensusObject {
+    pub width: u8,
+    /// The complete object's start.
+    pub start: u64,
+    /// `live`, `stale`, `in_construction`, `in_destruction`, `embedded`,
+    /// `array_element`, `not_captured`.
+    pub state: String,
+    /// `proven`, `observed`, `candidate`.
+    pub tier: String,
+    /// `heap`, `stack`, `global`, `pool`, `array`, `embedded`, `other`.
+    pub location: String,
+    /// The vftable of the class rdex names, at that class's first vfptr:
+    /// how the comparator maps it to the truth's class names.
+    pub class_vftable: Option<u64>,
+    /// `exact`, `at_least` or `unknown`.
+    pub exactness: String,
+    /// The proofs' rule ids.
+    pub proofs: Vec<String>,
+}
+
+/// Task K2: what rdex's census of one dump said (`census`, `cobject` and
+/// `vword` lines); `None` in facts that carry no census.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct CensusFacts {
+    /// `ok`, or `refused:<code>`.
+    pub status: String,
+    /// Vptr-like words the scan found.
+    pub candidates: u64,
+    /// Of those, words no proof made an object.
+    pub unverified: u64,
+    pub objects: Vec<CensusObject>,
+    /// `(width, address, value)` of every candidate word: the falsifier's
+    /// input ("a vptr at a busy block's start" alone).
+    pub words: Vec<(u8, u64, u64)>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Facts {
     pub sha256: String,
@@ -86,6 +124,8 @@ pub(crate) struct Facts {
     pub stacks: Vec<(u64, u64, u64, u64)>,
     /// The 32-bit words of those stacks the dump holds, by address.
     pub swords: BTreeMap<u64, u32>,
+    /// Task K2: rdex's object census, when the facts carry one.
+    pub census: Option<CensusFacts>,
 }
 
 fn hex(s: &str, line: usize) -> Result<u64, String> {
@@ -236,6 +276,51 @@ pub(crate) fn parse(text: &str) -> Result<Facts, String> {
                 };
                 f.words.insert(hex(c[1], n)?, v);
             }
+            "census" => {
+                want(4)?;
+                if f.census.is_some() {
+                    return Err(format!("facts line {n}: a second `census` line"));
+                }
+                f.census = Some(CensusFacts {
+                    status: c[1].to_string(),
+                    candidates: hex(c[2], n)?,
+                    unverified: hex(c[3], n)?,
+                    ..CensusFacts::default()
+                });
+            }
+            "cobject" => {
+                want(9)?;
+                let census = f
+                    .census
+                    .as_mut()
+                    .ok_or_else(|| format!("facts line {n}: `cobject` before `census`"))?;
+                census.objects.push(CensusObject {
+                    width: c[1].parse().map_err(|_| format!("facts line {n}: width"))?,
+                    start: hex(c[2], n)?,
+                    state: c[3].to_string(),
+                    tier: c[4].to_string(),
+                    location: c[5].to_string(),
+                    class_vftable: opt(c[6], n)?,
+                    exactness: c[7].to_string(),
+                    proofs: if c[8] == "-" {
+                        Vec::new()
+                    } else {
+                        c[8].split(',').map(str::to_string).collect()
+                    },
+                });
+            }
+            "vword" => {
+                want(4)?;
+                let census = f
+                    .census
+                    .as_mut()
+                    .ok_or_else(|| format!("facts line {n}: `vword` before `census`"))?;
+                census.words.push((
+                    c[1].parse().map_err(|_| format!("facts line {n}: width"))?,
+                    hex(c[2], n)?,
+                    hex(c[3], n)?,
+                ));
+            }
             "end" => {
                 want(2)?;
                 end = Some(hex(c[1], n)?);
@@ -268,6 +353,29 @@ mod tests {
         assert_eq!(f.words[&9], None);
         assert_eq!(f.words[&0x500010], Some(0xdeadbeef));
         assert_eq!(f.refusals, vec![(32, None, "PE0001".to_string())]);
+    }
+
+    /// Task K2: the census lines are read, and a census line out of place
+    /// is refused rather than dropped.
+    #[test]
+    fn the_census_lines_are_read_and_misplaced_ones_refused() {
+        let with = SAMPLE.replace(
+            "end\t1\n",
+            "census\tok\t3\t1\ncobject\t64\t500010\tlive\tproven\theap\t401000\texact\tobject.heap,object.reach\ncobject\t64\t500100\tstale\tcandidate\theap\t-\tat_least\t-\nvword\t64\t500010\t401000\nend\t1\n",
+        );
+        let f = parse(&with).unwrap();
+        let c = f.census.expect("a census");
+        assert_eq!((c.status.as_str(), c.candidates, c.unverified), ("ok", 3, 1));
+        assert_eq!(c.objects.len(), 2);
+        assert_eq!(c.objects[0].proofs, vec!["object.heap", "object.reach"]);
+        assert_eq!(c.objects[1].class_vftable, None);
+        assert!(c.objects[1].proofs.is_empty());
+        assert_eq!(c.words, vec![(64, 0x500010, 0x401000)]);
+        assert!(parse(SAMPLE).unwrap().census.is_none());
+        let orphan = SAMPLE.replace("end\t1\n", "vword\t64\t1\t2\nend\t1\n");
+        assert!(parse(&orphan).unwrap_err().contains("before `census`"));
+        let twice = with.replace("vword", "census\tok\t0\t0\nvword");
+        assert!(parse(&twice).unwrap_err().contains("second `census`"));
     }
 
     /// One fact per page: the extractor merges a page's captured parts

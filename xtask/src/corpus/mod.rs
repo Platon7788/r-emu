@@ -2,6 +2,7 @@
 //! DUMP-CORPUS).
 
 pub(crate) mod cdb;
+pub(crate) mod census;
 pub(crate) mod check;
 pub(crate) mod compare;
 pub(crate) mod dumpfacts;

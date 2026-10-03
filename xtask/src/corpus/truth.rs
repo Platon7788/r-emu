@@ -46,9 +46,44 @@ pub(crate) struct Vfptr {
 pub(crate) struct LiveObject {
     pub address: u64,
     pub class: String,
+    /// `heap`, `private_heap`, `stack`, `global`; task K2: `array`,
+    /// `pool`, `embedded`.
     pub storage: String,
     pub size: u64,
     pub vfptrs: Vec<Vfptr>,
+    /// Task K2: `live`, `in_construction`, `in_destruction` (`live` in a
+    /// truth written before it was recorded).
+    pub state: String,
+    /// Task K2: `referenced`, `register`, `leaked`, `self`, `embedded`
+    /// (empty in a truth written before it was recorded).
+    pub reach: String,
+    /// Task K2: the new[] block, the pool block or the embedding object;
+    /// 0 for none.
+    pub container: u64,
+    /// Task K2: the element's index in its array, -1 otherwise.
+    pub index: i64,
+}
+
+impl LiveObject {
+    /// Where the object lives, as the census comparator groups it:
+    /// `heap` (a private heap's too), `stack`, `global`, `pool`, `array`,
+    /// `embedded`.
+    pub(crate) fn location(&self) -> &str {
+        match self.storage.as_str() {
+            "private_heap" => "heap",
+            other => other,
+        }
+    }
+}
+
+/// Task K2: a `new[]` block: where its count cookie is, the count (0 when
+/// the witness found no cookie) and the element stride.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ArrayBlock {
+    pub address: u64,
+    pub class: String,
+    pub count: u64,
+    pub stride: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,6 +136,8 @@ pub(crate) struct Truth {
     pub freed: Vec<FreedObject>,
     pub globals: Vec<Global>,
     pub decoys: Vec<Decoy>,
+    /// Task K2: the `new[]` blocks (none in a truth written before them).
+    pub arrays: Vec<ArrayBlock>,
     /// Every class's vftables, the bases' too.
     pub vftables: Vec<Vftable>,
     /// Each class's destructor chain: the class, then every base whose
@@ -200,12 +237,45 @@ pub(crate) fn read(text_in: &str) -> Result<Truth, String> {
             if vfptrs.is_empty() {
                 return Err("object: no vfptr".to_string());
             }
+            // Task K2's fields, optional: a truth written before them reads
+            // as a live object of unknown reach, in no container.
+            let optional_text = |key: &str, default: &str| -> Result<String, String> {
+                match o.get(key) {
+                    None => Ok(default.to_string()),
+                    Some(v) => v
+                        .as_str()
+                        .map(str::to_string)
+                        .ok_or_else(|| format!("object: `{key}` is not a string")),
+                }
+            };
+            let container = match o.get("container") {
+                None => 0,
+                Some(v) => v
+                    .as_u64()
+                    .ok_or("object: `container` is not a number or a 0x string")?,
+            };
+            let index = match o.get("index") {
+                None => -1,
+                Some(Json::Int(n)) => i64::try_from(*n).map_err(|_| "object: `index` is out of range")?,
+                Some(_) => return Err("object: `index` is not a number".to_string()),
+            };
+            let state = optional_text("state", "live")?;
+            if !matches!(
+                state.as_str(),
+                "live" | "in_construction" | "in_destruction"
+            ) {
+                return Err(format!("object: unknown state `{state}`"));
+            }
             Ok(LiveObject {
                 address: hex(o, "address", "object")?,
                 class: text(o, "class", "object")?,
                 storage: text(o, "storage", "object")?,
                 size: hex(o, "size", "object")?,
                 vfptrs,
+                state,
+                reach: optional_text("reach", "")?,
+                container,
+                index,
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -245,6 +315,21 @@ pub(crate) fn read(text_in: &str) -> Result<Truth, String> {
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
+    // Task K2's new[] blocks: optional, as above.
+    let arrays = match v.get("arrays") {
+        None => Vec::new(),
+        Some(_) => array(&v, "arrays")?
+            .iter()
+            .map(|a| {
+                Ok(ArrayBlock {
+                    address: hex(a, "address", "array")?,
+                    class: text(a, "class", "array")?,
+                    count: hex(a, "count", "array")?,
+                    stride: hex(a, "stride", "array")?,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?,
+    };
     // Each vfptr's destructor chain, from its vftable record: the class
     // first, the root last. Optional: a truth written before the chains
     // were recorded has none.
@@ -316,6 +401,7 @@ pub(crate) fn read(text_in: &str) -> Result<Truth, String> {
         freed,
         globals,
         decoys,
+        arrays,
         vftables,
         chains,
         modules,

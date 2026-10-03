@@ -1,0 +1,757 @@
+//! Task K2: the objects comparator. rdex's object census of one dump
+//! (`rdex::objects`, written into the facts by `corpus_facts`) against the
+//! witness's truth, **per location and per state**, never pooled:
+//!
+//! - **recall per location** (`heap`, `stack`, `global`, `pool`, `array`,
+//!   `embedded`): of the truth's live objects whose vptr words the dump
+//!   holds, how many rdex reports at their start, in the state the truth
+//!   gives them, and with which class: exact, "at least" a class of the
+//!   object's destructor chain, or wrong;
+//! - **precision per state and tier**: of rdex's objects whose class is the
+//!   witness's own (the truth knows no other), how many are right;
+//! - **stale accuracy**: of the truth's freed objects, how many rdex reports
+//!   stale, how many live (the one error the method forbids outright), how
+//!   many otherwise or not at all;
+//! - **reachability**: for each way the truth says a heap object is
+//!   referenced (from the program's data, only from a register, from
+//!   nowhere), how many rdex reached;
+//! - **the falsifier**, rule B of `docs/superpowers/plans/2026-10-02-k2-objects-method.md`:
+//!   "a vptr at a busy block's start" alone, computed here from the census's
+//!   raw candidate words and rdex's heap blocks, with the same recall and
+//!   precision.
+//!
+//! Counts only: no address leaves this module.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::compare::truth_width;
+use super::dumpfacts::{CensusObject, Facts};
+use super::truth::{LiveObject, Truth};
+
+/// One location's recall.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Recall {
+    /// The truth's live objects there.
+    pub truth: usize,
+    /// Of those, objects some vptr word of which the dump does not hold:
+    /// not compared (the truth is the dump's memory list).
+    pub not_captured: usize,
+    /// Reported at their start, in any state but unverified.
+    pub found: usize,
+    /// Of `found`, in the state the truth gives them.
+    pub state_right: usize,
+    /// Of `found`, the class named exactly.
+    pub class_exact: usize,
+    /// Of `found`, "at least" a class of the object's destructor chain.
+    pub class_at_least: usize,
+    /// Of `found`, a class that is neither.
+    pub class_wrong: usize,
+}
+
+impl Recall {
+    /// The objects compared.
+    pub(crate) fn compared(&self) -> usize {
+        self.truth - self.not_captured
+    }
+}
+
+/// One state's (or tier's) precision.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Precision {
+    /// Reported, with the witness's own class.
+    pub reported: usize,
+    pub right: usize,
+    pub wrong: usize,
+    /// Stale objects at no address the truth knows (a dead stack frame's
+    /// temporaries, the CRT's remains): not judged.
+    pub unjudged: usize,
+}
+
+impl Precision {
+    /// `right / (right + wrong)`, or `None` when nothing was judged.
+    pub(crate) fn ratio(&self) -> Option<f64> {
+        let judged = self.right + self.wrong;
+        (judged > 0).then(|| self.right as f64 / judged as f64)
+    }
+}
+
+/// The truth's freed objects against the census.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Stale {
+    pub freed: usize,
+    /// No probed word of the object is in the dump.
+    pub not_captured: usize,
+    pub as_stale: usize,
+    /// Reported live: the error the method forbids.
+    pub as_live: usize,
+    /// Reported in another state (by name).
+    pub as_other: BTreeMap<String, usize>,
+    /// Not reported, or only as an unverified word.
+    pub missed: usize,
+}
+
+/// The census of one dump against its truth.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct CensusReport {
+    /// The facts carry a census.
+    pub present: bool,
+    /// The census's own status line (`ok`, or the refusal's code).
+    pub status: String,
+    pub candidates: u64,
+    pub unverified: u64,
+    /// By location.
+    pub recall: BTreeMap<String, Recall>,
+    /// By `(state, tier)`.
+    pub precision: BTreeMap<(String, String), Precision>,
+    /// Why each wrong report was wrong, by reason.
+    pub wrong: BTreeMap<String, usize>,
+    pub stale: Stale,
+    /// Per truth reach (`referenced`, `register`, `leaked`, `self`,
+    /// `embedded`): `(found, reached by a reach proof)`.
+    pub reach: BTreeMap<String, (usize, usize)>,
+    /// Census objects whose class is not the witness's own: not judged.
+    pub outside: usize,
+    /// Rule B's recall, by location.
+    pub b_recall: BTreeMap<String, Recall>,
+    /// Rule B's precision (it has one state, live).
+    pub b_precision: Precision,
+    /// Why each of B's wrong reports was wrong.
+    pub b_wrong: BTreeMap<String, usize>,
+}
+
+impl CensusReport {
+    /// The truth objects compared: what `corpus-check` counts as this
+    /// comparator's units (zero without a census).
+    pub(crate) fn units(&self) -> usize {
+        if !self.present {
+            return 0;
+        }
+        self.recall.values().map(Recall::compared).sum::<usize>()
+            + (self.stale.freed - self.stale.not_captured)
+    }
+
+    /// The matched objects: what an injection that drops one must lower.
+    pub(crate) fn found(&self) -> usize {
+        self.recall.values().map(|r| r.found).sum()
+    }
+
+    /// The truth objects compared and not found: what that injection must
+    /// raise.
+    pub(crate) fn missed(&self) -> usize {
+        self.recall.values().map(Recall::compared).sum::<usize>() - self.found()
+    }
+
+    /// Precision of one state over every tier.
+    pub(crate) fn state_precision(&self, state: &str) -> Precision {
+        let mut p = Precision::default();
+        for ((s, _), q) in &self.precision {
+            if s == state {
+                p.reported += q.reported;
+                p.right += q.right;
+                p.wrong += q.wrong;
+                p.unjudged += q.unjudged;
+            }
+        }
+        p
+    }
+
+    /// Precision of one tier over every state.
+    pub(crate) fn tier_precision(&self, tier: &str) -> Precision {
+        let mut p = Precision::default();
+        for ((_, t), q) in &self.precision {
+            if t == tier {
+                p.reported += q.reported;
+                p.right += q.right;
+                p.wrong += q.wrong;
+                p.unjudged += q.unjudged;
+            }
+        }
+        p
+    }
+
+    /// The method's requirements this dump's census breaks, by name: the
+    /// proven tier below 100%, the live state below 99.5%, a freed object
+    /// reported live.
+    pub(crate) fn violations(&self) -> Vec<String> {
+        let mut v = Vec::new();
+        if !self.present {
+            return v;
+        }
+        let proven = self.tier_precision("proven");
+        if proven.wrong > 0 {
+            v.push(format!(
+                "the proven tier is wrong {} times in {} (the method requires 100%)",
+                proven.wrong,
+                proven.right + proven.wrong
+            ));
+        }
+        let live = self.state_precision("live");
+        if let Some(r) = live.ratio()
+            && r < LIVE_PRECISION_FLOOR
+        {
+            v.push(format!(
+                "the live state's precision is {:.2}% ({} wrong of {}; the method requires {:.1}%)",
+                r * 100.0,
+                live.wrong,
+                live.right + live.wrong,
+                LIVE_PRECISION_FLOOR * 100.0
+            ));
+        }
+        if self.stale.as_live > 0 {
+            v.push(format!(
+                "{} freed object(s) reported live (the method forbids it)",
+                self.stale.as_live
+            ));
+        }
+        v
+    }
+}
+
+/// The method's floor on the live state's precision on the witness.
+pub(crate) const LIVE_PRECISION_FLOOR: f64 = 0.995;
+
+/// The state rdex should report for a truth object.
+pub(crate) fn expected_state(o: &LiveObject) -> &'static str {
+    match (o.state.as_str(), o.storage.as_str()) {
+        ("in_construction", _) => "in_construction",
+        ("in_destruction", _) => "in_destruction",
+        (_, "embedded") => "embedded",
+        (_, "array") => "array_element",
+        _ => "live",
+    }
+}
+
+/// The census of `f` against `t` (see the module doc).
+pub(crate) fn census(f: &Facts, t: &Truth) -> CensusReport {
+    let Some(c) = &f.census else {
+        return CensusReport::default();
+    };
+    let width = truth_width(t);
+    let mut r = CensusReport {
+        present: true,
+        status: c.status.clone(),
+        candidates: c.candidates,
+        unverified: c.unverified,
+        ..CensusReport::default()
+    };
+    // The witness's own image: only its classes are the truth's.
+    let module = t
+        .modules
+        .iter()
+        .find(|m| m.base == t.image_base)
+        .map_or((t.image_base, t.image_base), |m| (m.base, m.base + m.size));
+    let in_module = |va: u64| module.0 <= va && va < module.1;
+    let mut class_of: BTreeMap<u64, &str> = BTreeMap::new();
+    for v in &t.vftables {
+        class_of.entry(v.value).or_insert(v.class.as_str());
+    }
+    for o in &t.objects {
+        for v in &o.vfptrs {
+            class_of.entry(v.value).or_insert(o.class.as_str());
+        }
+    }
+    // Every class on any of a class's destructor chains.
+    let mut chain_of: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for ((class, _), chain) in &t.chains {
+        let e = chain_of.entry(class.as_str()).or_default();
+        e.insert(class.as_str());
+        e.extend(chain.iter().map(String::as_str));
+    }
+    let captured = |o: &LiveObject| {
+        o.vfptrs
+            .iter()
+            .all(|v| matches!(f.words.get(&(o.address + v.offset)), Some(Some(_))))
+    };
+    let objects: BTreeMap<u64, &CensusObject> = c
+        .objects
+        .iter()
+        .filter(|o| o.width == width && o.state != "unverified")
+        .map(|o| (o.start, o))
+        .collect();
+    let class_name = |va: Option<u64>| va.and_then(|va| class_of.get(&va).copied());
+
+    // Recall, per location, and reachability.
+    for o in &t.objects {
+        let rec = r.recall.entry(o.location().to_string()).or_default();
+        rec.truth += 1;
+        if !captured(o) {
+            rec.not_captured += 1;
+            continue;
+        }
+        let Some(found) = objects.get(&o.address) else {
+            continue;
+        };
+        rec.found += 1;
+        if found.state == expected_state(o) {
+            rec.state_right += 1;
+        }
+        match (class_name(found.class_vftable), found.exactness.as_str()) {
+            (Some(name), "exact") if name == o.class => rec.class_exact += 1,
+            (Some(name), "at_least")
+                if name == o.class
+                    || chain_of
+                        .get(o.class.as_str())
+                        .is_some_and(|chain| chain.contains(name)) =>
+            {
+                rec.class_at_least += 1
+            }
+            _ => rec.class_wrong += 1,
+        }
+        let reach = r.reach.entry(o.reach.clone()).or_default();
+        reach.0 += 1;
+        if found.proofs.iter().any(|p| p.starts_with("object.reach")) {
+            reach.1 += 1;
+        }
+    }
+
+    // Precision, per state and tier.
+    let live_at: BTreeMap<u64, &LiveObject> = t.objects.iter().map(|o| (o.address, o)).collect();
+    let freed_at = |a: u64| {
+        t.freed
+            .iter()
+            .any(|fr| fr.address <= a && a < fr.address + fr.size.max(1))
+    };
+    let decoys: BTreeSet<u64> = t.decoys.iter().map(|d| d.address).collect();
+    for o in c.objects.iter().filter(|o| o.width == width && o.state != "unverified") {
+        if !o.class_vftable.is_some_and(in_module) {
+            r.outside += 1;
+            continue;
+        }
+        let p = r
+            .precision
+            .entry((o.state.clone(), o.tier.clone()))
+            .or_default();
+        p.reported += 1;
+        let verdict: Result<(), String> = if let Some(truth) = live_at.get(&o.start) {
+            let want = expected_state(truth);
+            if o.state == want {
+                Ok(())
+            } else {
+                Err(format!("{} for a {want} object", o.state))
+            }
+        } else if freed_at(o.start) {
+            if o.state == "stale" {
+                Ok(())
+            } else {
+                Err(format!("{} for a freed object", o.state))
+            }
+        } else if decoys.contains(&o.start) {
+            Err(format!("{} for a decoy", o.state))
+        } else if o.state == "stale" {
+            p.unjudged += 1;
+            continue;
+        } else {
+            Err(format!("{} at no object of the truth", o.state))
+        };
+        match verdict {
+            Ok(()) => p.right += 1,
+            Err(why) => {
+                p.wrong += 1;
+                *r.wrong.entry(format!("{} {why}", o.tier)).or_default() += 1;
+            }
+        }
+    }
+
+    // Stale accuracy.
+    let offsets = super::run::class_offsets(t);
+    for fr in &t.freed {
+        r.stale.freed += 1;
+        let offs = offsets
+            .get(fr.class.as_str())
+            .cloned()
+            .unwrap_or_else(|| vec![0]);
+        if offs
+            .iter()
+            .all(|off| !matches!(f.words.get(&(fr.address + off)), Some(Some(_))))
+        {
+            r.stale.not_captured += 1;
+            continue;
+        }
+        let end = fr.address + fr.size.max(1);
+        let here: Vec<&&CensusObject> = objects.range(fr.address..end).map(|(_, o)| o).collect();
+        if here.iter().any(|o| o.state == "live") {
+            r.stale.as_live += 1;
+        } else if here.iter().any(|o| o.state == "stale") {
+            r.stale.as_stale += 1;
+        } else if let Some(o) = here.first() {
+            *r.stale.as_other.entry(o.state.clone()).or_default() += 1;
+        } else {
+            r.stale.missed += 1;
+        }
+    }
+
+    // Rule B: a vptr word at a busy block's start, alone.
+    let busy_starts: BTreeSet<u64> = f
+        .blocks
+        .iter()
+        .filter(|b| b.width == width && b.state == "busy")
+        .filter_map(|b| b.user)
+        .collect();
+    let b_objects: BTreeMap<u64, u64> = c
+        .words
+        .iter()
+        .filter(|(w, address, _)| *w == width && busy_starts.contains(address))
+        .map(|&(_, address, value)| (address, value))
+        .collect();
+    for o in &t.objects {
+        let rec = r.b_recall.entry(o.location().to_string()).or_default();
+        rec.truth += 1;
+        if !captured(o) {
+            rec.not_captured += 1;
+            continue;
+        }
+        let Some(&value) = b_objects.get(&o.address) else {
+            continue;
+        };
+        rec.found += 1;
+        if expected_state(o) == "live" {
+            rec.state_right += 1;
+        }
+        // B names the class the word's vftable belongs to, "at least".
+        match class_of.get(&value) {
+            Some(&name) if name == o.class => rec.class_exact += 1,
+            Some(&name)
+                if chain_of
+                    .get(o.class.as_str())
+                    .is_some_and(|chain| chain.contains(name)) =>
+            {
+                rec.class_at_least += 1
+            }
+            _ => rec.class_wrong += 1,
+        }
+    }
+    for (&address, &value) in &b_objects {
+        if !in_module(value) {
+            continue;
+        }
+        r.b_precision.reported += 1;
+        let verdict = if let Some(truth) = live_at.get(&address) {
+            let want = expected_state(truth);
+            if want == "live" {
+                Ok(())
+            } else {
+                Err(format!("live for a {want} object"))
+            }
+        } else if freed_at(address) {
+            Err("live for a freed object".to_string())
+        } else if decoys.contains(&address) {
+            Err("live for a decoy".to_string())
+        } else {
+            Err("live at no object of the truth".to_string())
+        };
+        match verdict {
+            Ok(()) => r.b_precision.right += 1,
+            Err(why) => {
+                r.b_precision.wrong += 1;
+                *r.b_wrong.entry(why).or_default() += 1;
+            }
+        }
+    }
+    r
+}
+
+/// The report's lines, for `corpus-check`.
+pub(crate) fn render(r: &CensusReport) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::new();
+    if !r.present {
+        s.push_str("SKIPPED: the facts carry no census");
+        return s;
+    }
+    let pct = |n: usize, d: usize| {
+        if d == 0 {
+            "-".to_string()
+        } else {
+            format!("{:.1}%", n as f64 * 100.0 / d as f64)
+        }
+    };
+    let _ = write!(
+        s,
+        "status {}, {} candidate words, {} unverified, {} objects outside the witness's classes",
+        r.status, r.candidates, r.unverified, r.outside
+    );
+    for (location, rec) in &r.recall {
+        let _ = write!(
+            s,
+            "\n       recall {location}: {}/{} found ({}; {} not captured), state right {}, class exact {} at-least {} wrong {}",
+            rec.found,
+            rec.compared(),
+            pct(rec.found, rec.compared()),
+            rec.not_captured,
+            rec.state_right,
+            rec.class_exact,
+            rec.class_at_least,
+            rec.class_wrong
+        );
+    }
+    for ((state, tier), p) in &r.precision {
+        let _ = write!(
+            s,
+            "\n       precision {state}/{tier}: {} right of {} judged ({}), {} unjudged",
+            p.right,
+            p.right + p.wrong,
+            pct(p.right, p.right + p.wrong),
+            p.unjudged
+        );
+    }
+    if !r.wrong.is_empty() {
+        let _ = write!(s, "\n       wrong: {:?}", r.wrong);
+    }
+    let _ = write!(
+        s,
+        "\n       stale: {} freed ({} not captured): {} stale, {} LIVE, other {:?}, {} missed",
+        r.stale.freed,
+        r.stale.not_captured,
+        r.stale.as_stale,
+        r.stale.as_live,
+        r.stale.as_other,
+        r.stale.missed
+    );
+    let _ = write!(s, "\n       reach (found, reached): {:?}", r.reach);
+    for (location, rec) in &r.b_recall {
+        let _ = write!(
+            s,
+            "\n       B recall {location}: {}/{} found ({}), state right {}, class exact {} at-least {} wrong {}",
+            rec.found,
+            rec.compared(),
+            pct(rec.found, rec.compared()),
+            rec.state_right,
+            rec.class_exact,
+            rec.class_at_least,
+            rec.class_wrong
+        );
+    }
+    let _ = write!(
+        s,
+        "\n       B precision: {} right of {} ({}); wrong {:?}",
+        r.b_precision.right,
+        r.b_precision.right + r.b_precision.wrong,
+        pct(r.b_precision.right, r.b_precision.right + r.b_precision.wrong),
+        r.b_wrong
+    );
+    s
+}
+
+/// The injection for this comparator: one census object that matches a
+/// truth object dropped. `None` when none matches.
+pub(crate) fn drop_matched_object(f: &mut Facts, t: &Truth) -> Option<String> {
+    let width = truth_width(t);
+    let addresses: BTreeSet<u64> = t.objects.iter().map(|o| o.address).collect();
+    let census = f.census.as_mut()?;
+    let at = census.objects.iter().position(|o| {
+        o.width == width && o.state != "unverified" && addresses.contains(&o.start)
+    })?;
+    census.objects.remove(at);
+    Some("dropped one census object that matched a truth object".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::corpus::dumpfacts::{BlockFact, CensusFacts};
+    use crate::corpus::truth::{Decoy, FreedObject, Module, Vfptr};
+
+    const IMAGE: u64 = 0x40_0000;
+    const CIRCLE: u64 = IMAGE + 0x1000;
+    const SHAPE: u64 = IMAGE + 0x1100;
+    const HEAP: u64 = 0x50_0000;
+
+    fn object(address: u64, storage: &str, state: &str) -> LiveObject {
+        LiveObject {
+            address,
+            class: "Circle".into(),
+            storage: storage.into(),
+            size: 0x18,
+            vfptrs: vec![Vfptr {
+                offset: 0,
+                value: CIRCLE,
+                rva: 0x1000,
+            }],
+            state: state.into(),
+            reach: "referenced".into(),
+            container: 0,
+            index: -1,
+        }
+    }
+
+    fn cobject(start: u64, state: &str, tier: &str, class: u64, exactness: &str) -> CensusObject {
+        CensusObject {
+            width: 64,
+            start,
+            state: state.into(),
+            tier: tier.into(),
+            location: "heap".into(),
+            class_vftable: Some(class),
+            exactness: exactness.into(),
+            proofs: vec!["object.heap".into(), "object.reach".into()],
+        }
+    }
+
+    /// A truth of three live heap objects, one freed, one decoy; facts whose
+    /// census finds all three, the freed one stale, and nothing at the decoy.
+    fn world() -> (Facts, Truth) {
+        let mut t = Truth {
+            arch: "x64".into(),
+            pointer_bytes: 8,
+            pid: 1,
+            image_base: IMAGE,
+            heaps: vec![HEAP],
+            walk: vec![],
+            walk_after: vec![],
+            objects: vec![
+                object(HEAP + 0x10, "heap", "live"),
+                object(HEAP + 0x40, "heap", "live"),
+                object(HEAP + 0x70, "stack", "live"),
+            ],
+            freed: vec![FreedObject {
+                address: HEAP + 0x100,
+                class: "Circle".into(),
+                storage: "heap".into(),
+                size: 0x18,
+            }],
+            globals: vec![],
+            decoys: vec![Decoy {
+                address: HEAP + 0x200,
+                value: CIRCLE,
+                class: "Circle".into(),
+            }],
+            arrays: vec![],
+            vftables: vec![],
+            chains: BTreeMap::new(),
+            modules: vec![Module {
+                path: "w.exe".into(),
+                base: IMAGE,
+                size: 0x10000,
+            }],
+            threads: vec![1],
+            threads_after: vec![1],
+        };
+        t.vftables.push(crate::corpus::truth::Vftable {
+            class: "Shape".into(),
+            offset: 0,
+            value: SHAPE,
+        });
+        t.chains.insert(
+            ("Circle".into(), 0),
+            vec!["Circle".into(), "Shape".into()],
+        );
+        let mut f = Facts::default();
+        for a in [HEAP + 0x10, HEAP + 0x40, HEAP + 0x70, HEAP + 0x200] {
+            f.words.insert(a, Some(CIRCLE));
+        }
+        f.words.insert(HEAP + 0x100, Some(SHAPE));
+        for (user, state) in [
+            (HEAP + 0x10, "busy"),
+            (HEAP + 0x40, "busy"),
+            (HEAP + 0x100, "free"),
+            (HEAP + 0x200, "busy"),
+        ] {
+            f.blocks.push(BlockFact {
+                width: 64,
+                heap: HEAP,
+                address: user - 0x10,
+                user: Some(user),
+                user_size: Some(0x18),
+                size: 0x30,
+                state: state.into(),
+                origin: "backend".into(),
+            });
+        }
+        f.census = Some(CensusFacts {
+            status: "ok".into(),
+            candidates: 5,
+            unverified: 1,
+            objects: vec![
+                cobject(HEAP + 0x10, "live", "proven", CIRCLE, "exact"),
+                cobject(HEAP + 0x40, "live", "observed", CIRCLE, "exact"),
+                cobject(HEAP + 0x70, "live", "candidate", CIRCLE, "exact"),
+                cobject(HEAP + 0x100, "stale", "candidate", SHAPE, "at_least"),
+            ],
+            words: vec![
+                (64, HEAP + 0x10, CIRCLE),
+                (64, HEAP + 0x40, CIRCLE),
+                (64, HEAP + 0x70, CIRCLE),
+                (64, HEAP + 0x100, SHAPE),
+                (64, HEAP + 0x200, CIRCLE),
+            ],
+        });
+        (f, t)
+    }
+
+    #[test]
+    fn a_census_that_matches_its_truth_is_right_everywhere() {
+        let (f, t) = world();
+        let r = census(&f, &t);
+        assert!(r.present);
+        assert_eq!(r.recall["heap"].found, 2);
+        assert_eq!(r.recall["heap"].class_exact, 2);
+        assert_eq!(r.recall["stack"].found, 1);
+        assert_eq!(r.stale.as_stale, 1);
+        assert_eq!(r.stale.as_live, 0);
+        assert_eq!(r.state_precision("live").wrong, 0);
+        assert_eq!(r.state_precision("stale").right, 1);
+        assert!(r.violations().is_empty(), "{:?}", r.violations());
+        // B finds the two heap objects and the decoy, not the stack one.
+        assert_eq!(r.b_recall["heap"].found, 2);
+        assert_eq!(r.b_recall["stack"].found, 0);
+        assert_eq!(r.b_precision.wrong, 1);
+        assert_eq!(r.b_wrong["live for a decoy"], 1);
+        assert_eq!(r.units(), 4);
+    }
+
+    /// The comparator fails when it compared nothing: facts without a census
+    /// compare no unit (so `corpus-check`'s "nothing compared" verdict and
+    /// its skip by reason are what a run without the census meets).
+    #[test]
+    fn facts_without_a_census_compare_nothing() {
+        let (mut f, t) = world();
+        f.census = None;
+        let r = census(&f, &t);
+        assert!(!r.present);
+        assert_eq!(r.units(), 0);
+        assert!(render(&r).contains("SKIPPED"));
+    }
+
+    #[test]
+    fn each_wrong_answer_is_reported_by_name() {
+        let (mut f, t) = world();
+        let c = f.census.as_mut().unwrap();
+        // A freed object reported live, at the proven tier.
+        c.objects[3].state = "live".into();
+        c.objects[3].tier = "proven".into();
+        // The decoy reported live.
+        c.objects
+            .push(cobject(HEAP + 0x200, "live", "candidate", CIRCLE, "exact"));
+        // A stack object with the wrong class.
+        c.objects[2].class_vftable = Some(SHAPE);
+        let r = census(&f, &t);
+        assert_eq!(r.stale.as_live, 1);
+        assert_eq!(r.wrong["proven live for a freed object"], 1);
+        assert_eq!(r.wrong["candidate live for a decoy"], 1);
+        assert_eq!(r.recall["stack"].class_wrong, 1);
+        let v = r.violations();
+        assert!(v.iter().any(|s| s.contains("proven tier")), "{v:?}");
+        assert!(v.iter().any(|s| s.contains("reported live")), "{v:?}");
+        assert!(v.iter().any(|s| s.contains("live state's precision")), "{v:?}");
+    }
+
+    #[test]
+    fn an_object_whose_words_the_dump_lacks_is_not_compared() {
+        let (mut f, t) = world();
+        f.words.insert(HEAP + 0x70, None);
+        let r = census(&f, &t);
+        assert_eq!(r.recall["stack"].not_captured, 1);
+        assert_eq!(r.recall["stack"].compared(), 0);
+    }
+
+    #[test]
+    fn the_injection_is_reported() {
+        let (f, t) = world();
+        let mut g = f.clone();
+        assert!(drop_matched_object(&mut g, &t).is_some());
+        assert_eq!(census(&f, &t).found(), census(&g, &t).found() + 1);
+        let mut none = f.clone();
+        none.census = None;
+        assert!(drop_matched_object(&mut none, &t).is_none());
+    }
+}

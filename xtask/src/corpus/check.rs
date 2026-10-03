@@ -216,6 +216,7 @@ fn run_check(o: &Options) -> Result<(String, Vec<String>), String> {
 // The comparators, by the names the totals and the verdict use.
 const C_TRUTH: &str = "rdex vs HeapWalk";
 const C_OBJECTS: &str = "objects vs truth";
+const C_CENSUS: &str = "census vs truth";
 const C_PROCESS: &str = "modules and threads vs truth";
 const C_CDB: &str = "rdex vs cdb";
 const C_ARBITRATION: &str = "HeapWalk arbitration";
@@ -611,6 +612,20 @@ fn process_report(
             let objects = compare::objects(f, t);
             totals.compared(C_OBJECTS, objects.units());
             let _ = writeln!(out, "     objects: {}", objects_line(&objects));
+            // Task K2: rdex's census against the truth. A dump whose facts
+            // carry no census compares nothing and is a named skip.
+            let census = super::census::census(f, t);
+            if census.present {
+                totals.compared(C_CENSUS, census.units());
+                for v in census.violations() {
+                    totals
+                        .flags
+                        .push(format!("{process} {}: census: {v}", d.label));
+                }
+            } else {
+                totals.skip(C_CENSUS, "the facts carry no census");
+            }
+            let _ = writeln!(out, "     census: {}", super::census::render(&census));
             let p = compare::process(f, t);
             totals.compared(C_PROCESS, p.units());
             let _ = writeln!(out, "     modules and threads: {}", process_line(&p));
@@ -1008,14 +1023,17 @@ fn injection_report(
             let (o, d) = moved(score(&dumps[i].facts), score(&f));
             record(out, comparator, o, d);
         }
-        Injection::ChangeWord | Injection::DropModule | Injection::DropThread => {
+        Injection::ChangeWord
+        | Injection::DropModule
+        | Injection::DropThread
+        | Injection::DropCensusObject => {
             // The truth's comparators run on a witness only; a real
             // process has neither the comparator nor the injection.
             let Some(t) = truth else { return };
-            let comparator = if what == Injection::ChangeWord {
-                C_OBJECTS
-            } else {
-                C_PROCESS
+            let comparator = match what {
+                Injection::ChangeWord => C_OBJECTS,
+                Injection::DropCensusObject => C_CENSUS,
+                _ => C_PROCESS,
             };
             let Some(i) = at("t0") else {
                 record(
@@ -1043,6 +1061,11 @@ fn injection_report(
                     compare::objects(&base.facts, t).changed,
                     compare::objects(&f, t).changed,
                 )
+            } else if what == Injection::DropCensusObject {
+                // More truth objects missed: the comparator saw the drop.
+                let missed =
+                    |g: &crate::corpus::dumpfacts::Facts| super::census::census(g, t).missed();
+                moved(missed(&base.facts), missed(&f))
             } else {
                 moved(
                     compare::process(&base.facts, t).missing(),
