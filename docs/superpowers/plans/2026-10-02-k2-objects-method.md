@@ -1,6 +1,6 @@
 # K2 method: live objects in a dump, without fabrication
 
-Status: **method, 2026-10-02.** It was derived with the `reframing-hard-problems` skill at the Full tier, with an adversarial pass. The ranking is **provisional** until the witness measurement below runs. It builds on K1 (heaps), P2 (RTTI-less vtables), P4 (`rdex::evidence`) and DUMP-CORPUS (truth).
+Status: **method, 2026-10-02.** It was derived with the `reframing-hard-problems` skill at the Full tier, with an adversarial pass. The ranking is **measured** (2026-10-03, see Measured below). Over the 44 full-memory witness cells, the classifier finds 1804 of 1804 objects with 2184 of 2184 reports right. Rule B finds 924 of 1804 (heap only) with 836 of 978 right, so the falsifier does not fire. Reachability adds no precision and is dropped as a tier proof. It builds on K1 (heaps), P2 (RTTI-less vtables), P4 (`rdex::evidence`) and DUMP-CORPUS (truth).
 
 **Scope (owner, 2026-10-03).** K2 is a generic C++ object census. It is validated on the DUMP-CORPUS witnesses, where the truth is exact, and on ordinary process samples (Notepad++, 7-Zip, Notepad, Calculator). Application-specific object tables, and dumps outside that sample set, are out of scope. The "registry" proof below is an abstract extension point only.
 
@@ -79,11 +79,124 @@ The strongest case for B: on ordinary NT-heap programs it is nearly as precise a
 ## Falsifier
 Run the measurement above. If B matches the classifier's precision and recall on every witness location, the classifier is over-built and B wins. If reachability adds no precision over heap context plus MI consistency, drop it.
 
+## Measured (2026-10-03)
+Taken on `wk2` at `d9d48d4b` (facts refreshed by `cargo xtask corpus-check --refresh-facts`, 106 dumps). The ablation lines come from the comparator's new report mode (`xtask/src/corpus/census.rs`); cost from `rdex/examples/census_cost.rs`; latency from `rdex/tests/cancel_latency.rs`.
+
+### Falsifier: rule B against the classifier
+Over the 44 full-memory witness cells: dbghelp full, cdb `/ma` and `/mf`, both writers, 7 legs. That is 5 cells for each x64 leg and 8 for each x86 leg. Recall is found/compared.
+
+| Location | Census | B |
+|---|---|---|
+| heap (incl. private heap) | 924/924 | 924/924 |
+| stack | 176/176 | 0/176 |
+| global | 176/176 | 0/176 |
+| pool | 220/220 | 0/220 |
+| array | 220/220 | 0/220 |
+| embedded | 88/88 | 0/88 |
+| **total** | **1804/1804** | **924/1804 (51.2%)** |
+
+- **Census precision by state:** live 1408/1408, stale 380/380, array_element 220/220, embedded 88/88, in_construction 44/44, in_destruction 44/44. Total 2184/2184, 0 wrong.
+- **B precision:** 836/978 (85.5%).
+  - B is wrong 44 times live for a decoy, 44 for an object in construction, 44 for one in destruction, and 10 for a freed object.
+  - Of the 924 heap objects B finds, 88 get the wrong state: the objects in construction and in destruction.
+- **Verdict.** B misses five of the six locations and fails the live floor of 99.5%. The falsifier does not fire, so the classifier wins.
+- **Limit.** B's words come from the census's own vptr scan, so B also finds nothing where the census has no vtable set (PE0190 cells).
+
+### Reachability ablation
+Reachability affects only `tier_of`, through the proof count. Proven never reads a reach proof. So removing `object.reach.*` can only move an object from observed to candidate. State, class and start do not change.
+
+| Tier (witness classes, 44 full cells) | With reach | Without reach |
+|---|---|---|
+| proven | 836/836 | 836/836 |
+| observed | 559/559 | 458/458 |
+| candidate | 789/789 | 890/890 |
+
+- **Witness classes.** 101 live objects move from observed to candidate (live/observed goes from 189 to 88). No verdict changes.
+- **Every census object of the witness's width**, CRT classes included: 9929 move from observed to candidate, 458 stay observed, 799 stay candidate and 836 stay proven.
+- **Real legs, full cells.** Moves from observed to candidate:
+
+  | Leg | Moved | Of observed |
+  |---|---|---|
+  | 7zfm | 3065 | 3065 |
+  | calculator | 24400 | 24610 |
+  | notepad | 82905 | 103517 |
+  | notepadpp | 10875 | 18330 |
+
+- **Verdict: drop it as a tier proof.** It adds 0 precision: 100% with it and 100% without it at every tier. It changes labels only.
+  - The follow-up takes the reach proofs out of `tier_of` in rdex (not done here).
+  - Consumers then see fewer observed objects; on 7zfm, none.
+- **Caveat.** The witness has no wrong object at any tier. This test cannot show reachability demoting a false object; it shows only that no such object exists here.
+
+### Writer sensitivity
+Per cell, out of the 41 live objects in the truth.
+
+| Writer and flags | Captured | Found | Census refusals | Why lost |
+|---|---|---|---|---|
+| full, `/ma`, `/mf` (every writer, every world) | 41 | 41 in all 44 cells | none on x64; PE0191 ×6 in the 32-bit writer's cells of the x86 legs | nothing lost. PE0191 is the 64-bit world's stacks of WOW64 threads, which that writer does not record; it costs 0 objects |
+| Normal, Filter (x64 writer; dbghelp32 on x86) | 4 (stack only) | 0 | PE0190 on all 14 modules | 37 not captured; the 4 stack objects lost to PE0190 |
+| Normal, Filter (64-bit writer of WOW64) | 0 | 0 | PE0190 ×20 | all 41 not captured |
+| PrivateReadWrite (every writer) | 37 (globals not captured) | 0 | PE0190 ×14 or ×20; PE0191 ×6 with dbghelp32 | all 37 lost to PE0190 |
+
+- **Stale, per full cell.**
+
+  | Leg | Stale | Other | Missed | Compared |
+  |---|---|---|---|---|
+  | x64 | 6 | 1 live on a reused busy block | 0 | 7 |
+  | x64-o2 | 7 | 1 live, same cause | 0 | 8 |
+  | x64-od | 7 | 0 | 0 | 7 |
+  | x64-segment | 3 | 1 array_element | 3 | 7 |
+  | x86 | 6 | 1 array_element | 1 | 8 |
+  | x86-o2 | 6 | 0 | 1 | 7 |
+  | x86-od | 7 | 1 array_element | 0 | 8 |
+
+  - Freed objects reported live on a free block: 0 everywhere.
+  - The 3 misses on x64-segment are objects whose vptr words the segment heap overwrote with data.
+- **Real legs.**
+  - Full cells find 613 objects (7zfm), 6022 (calculator), 24741 to 25023 (notepad: t0/t1 against mid) and 3816 (notepadpp).
+  - Normal, PrivateReadWrite and Filter cells find 0 objects, with PE0190 on every module: 64, 121, 125 and 77 modules.
+
+### Cost
+Release build. The figure is the median of 5 `census_of_dump` calls, each after its own heap walk, which is timed apart. Peak is the process's working set, mapped dump pages included.
+
+| Dump | Size (MiB) | Objects | Census (ms) | MiB/s | Peak WS (MiB) | Peak private (MiB) | PE0194 |
+|---|---|---|---|---|---|---|---|
+| witness x64-segment 00 full (largest witness cell) | 113.2 | 271 | 745 | 152 | 140 | 23 | 0 |
+| witness x86 20 cdb-x64 `/ma` (WOW64) | 79.3 | 270 | 748 | 106 | 102 | 19 | 0 |
+| 7zfm 10 `/ma` | 121.7 | 613 | 2528 | 48 | 184 | 64 | 0 |
+| notepadpp 10 `/ma` | 372.6 | 3816 | 7460 | 50 | 582 | 216 | 0 |
+| calculator 00 full | 426.9 | 6022 | 9770 | 44 | 676 | 262 | 0 |
+| notepad 10 `/ma` | 527.8 | 25023 | 10704 | 49 | 873 | 369 | 0 |
+
+- The heap walk takes 0.7 to 16.8 ms on the same dumps.
+- The census runs at 44 to 152 MiB/s of captured memory, far below memory bandwidth. Where the time goes was not profiled. On the latency fixture the scan's two largest stretches take 0.8 s of a 19.4 s run; the other stretches named there are per-module work (RTTI and function maps from memory).
+
+### Cancel latency
+`census_of_dump` is a door in `rdex/tests/cancel_latency.rs`. Its input is the fixture's full dump of the test process, with mshtml.dll loaded and msedge.dll mapped.
+
+- **`census_of_dump_is_unchanged_and_never_partial`: passes.** The census asks 134979 times. A cancel at ask 1, ask 67490 or ask 134979 answers `Cancelled`.
+  - It runs in every build, the gate's debug one included. In debug it took 295 s on a host also running other cargo jobs, against 177 s for both tests in release. That is a new long pole for the gate suite.
+- **`census_of_dump_stops_within_100_ms`: fails.**
+  - The largest gap is 814.6 ms, 813.5 ms of it CPU, in a cold run of 30.9 s.
+  - That is 714.6 ms over the 100 ms bound, and over the 400 ms wall ceiling too.
+  - It stays red in release until rdex is fixed. The gate's debug build ignores latency tests.
+- **Where the gaps are** (`RDEX_CANCEL_WHERE=census_of_dump … where_the_largest_gaps_are`, run 19.4 s):
+  - **691 ms and 117 ms: the vptr scan.** It polls once per captured region (`objects/mod.rs:436`, `checkpoint.check()` at the head of `'scan`), so one large region is scanned without a poll. The method says "cancels at every chunk"; the code does not.
+  - **165 ms: `function_map/discovery.rs:628` to `:652` (`delay_load_stubs`).** This is a module's function map from memory, which the census builds.
+  - **144 ms: from the last function-map poll to `objects/prepare.rs:142`.** In between are the rest of `module_types`, and `heads_of` over every image with its sort, before `prepare_under`'s first check.
+  - **42 ms: `prepare.rs:142` to `:153`.**
+
 ## Unchecked
 - Whether a custom pool in a sample is the CRT heap or the program's own allocator. The census will show it.
 - The layout of a program-owned object table, if a later sample proves one: data pointer, count, capacity. Not part of this method.
 - `new[]` cookie layouts per compiler.
 - How often real dumps capture threads mid-constructor.
 - That the witness's "base vptr after free" generalises. It holds for MSVC destructor chains, but a class without a polymorphic base keeps its own vptr: 1 of 6 on the witness.
+- A freed object whose block was reused keeps a stale vptr that reads as live or as a candidate. This is the census's honest limit: a busy block says the memory is in use, not that the vptr in it is current. On the witness it happens once per full cell on x64 and x64-o2 (live on a reused busy block), and in 3 of 7 legs as an array element.
+- Type descriptors in a writable `.data` section are not served from the module's file. That is PE0190 on every module in the Normal, Filter and PrivateReadWrite cells, so those cells find 0 objects even where memory was captured: 37 of 41 objects under PrivateReadWrite, and 4 stack objects under Normal and Filter. Follow-up: RTTI-FROM-FILE.
+- On x86, functions reachable only through jump tables cannot be proven by flow. Their lifecycle is unknown, never wrong.
+- Frame boundaries are counted only from return addresses into modules with vftables.
+- Whether reachability ever demotes a false object. The witness has none at any tier, so the ablation shows it adds no precision here and cannot show more.
+- Where the census's time goes (44 to 152 MiB/s). Not profiled.
+- The latency fix: the vptr scan must poll by chunk, not by region. The census misses the 100 ms bound by 714.6 ms; see Cancel latency.
 
 `Also:` sources vptr words (served), the RTTI COL offset (served, exact start), P2 heads (served), K1 heap state (served), roots (registers, stacks, globals, TLS; served), a program-owned object table (refused until a sample proves its layout; COM and CRT later), lifecycle via thread stacks (served); consumers VectRE CLS (served via facade), P4 Observed tier (served), P5 field facts (served); states as tabled, all distinct; not-captured memory (refused as unknown, never "no object") | Frame change: "move truth to a table the program itself keeps": kept as an abstract proof, not as a named product.

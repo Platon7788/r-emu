@@ -1798,6 +1798,48 @@ fn dump_heaps() -> Vec<Door> {
     }]
 }
 
+/// Task K2: the object census of the dump, over heaps walked once before
+/// any timed call (the heap walk is its own door, [`dump_heaps`]).
+fn census_of_dump() -> Vec<Door> {
+    let Some(dumped) = dumped() else {
+        return Vec::new();
+    };
+    let heaps = Arc::new(
+        rdex::dump_heap::walk_dump_heaps(&dumped.loader, &rdex::dump_heap::HeapWalkOptions::new())
+            .expect("a walk without a probe is never cancelled"),
+    );
+    let census_options = |probe: Option<CancelProbe>| match probe {
+        Some(probe) => rdex::objects::CensusOptions::new().with_cancel(probe),
+        None => rdex::objects::CensusOptions::new(),
+    };
+    let (plain, plain_heaps) = (dumped.clone(), heaps.clone());
+    vec![Door {
+        dump: true,
+        ..Door::new(
+            "objects::census_of_dump",
+            "a full dump",
+            move || {
+                from_typed(
+                    rdex::objects::census_of_dump(
+                        &plain.loader,
+                        &plain_heaps,
+                        &rdex::objects::CensusOptions::new(),
+                    ),
+                    |_| true,
+                    digest,
+                )
+            },
+            move |probe| {
+                from_typed(
+                    rdex::objects::census_of_dump(&dumped.loader, &heaps, &census_options(probe)),
+                    |_| true,
+                    digest,
+                )
+            },
+        )
+    }]
+}
+
 // ===========================================================================
 // The tests: two per door
 // ===========================================================================
@@ -1925,6 +1967,11 @@ door_tests!(
     dump_heaps,
     dump_heaps_is_unchanged_and_never_partial,
     dump_heaps_stops_within_100_ms
+);
+door_tests!(
+    census_of_dump,
+    census_of_dump_is_unchanged_and_never_partial,
+    census_of_dump_stops_within_100_ms
 );
 door_tests!(
     virtual_calls_resolve_all,
@@ -2305,6 +2352,7 @@ fn where_the_largest_gaps_are() {
         pointer_tables_from_memory,
         iat_candidates,
         hidden_modules,
+        census_of_dump,
     ];
     for door in families
         .into_iter()

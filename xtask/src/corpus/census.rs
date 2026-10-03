@@ -19,7 +19,15 @@
 //! - **the falsifier**, rule B of `docs/superpowers/plans/2026-10-02-k2-objects-method.md`:
 //!   "a vptr at a busy block's start" alone, computed here from the census's
 //!   raw candidate words and rdex's heap blocks, with the same recall and
-//!   precision.
+//!   precision;
+//! - **the reachability ablation**, the method's second falsifier ("if
+//!   reachability adds no precision over heap context plus MI consistency,
+//!   drop it"): every census object's tier recomputed with its
+//!   `object.reach.*` proofs removed, by rdex's own rule (`tier_of` in
+//!   `rdex/src/objects/mod.rs`: proven never counts a reach proof, so only
+//!   the observed/candidate split can move), and the precision per state
+//!   and tier again under that tier. Reachability changes no state, class
+//!   or start, so this measures labels only, and says how many moved.
 //!
 //! Two cases are set apart by name rather than judged, and nothing else is:
 //!
@@ -159,6 +167,13 @@ pub(crate) struct CensusReport {
     pub b_precision: Precision,
     /// Why each of B's wrong reports was wrong.
     pub b_wrong: BTreeMap<String, usize>,
+    /// The reachability ablation: precision by `(state, tier)` with each
+    /// object's tier recomputed without its reach proofs.
+    pub precision_no_reach: BTreeMap<(String, String), Precision>,
+    /// Of every census object of the truth's width (the witness's classes
+    /// or not), how its tier moves when the reach proofs are removed, by
+    /// `from->to` (unchanged ones under `tier->tier`).
+    pub reach_tier_moves: BTreeMap<String, usize>,
 }
 
 impl CensusReport {
@@ -276,6 +291,50 @@ pub(crate) fn lifecycle_not_judged(o: &CensusObject, want: &str) -> bool {
         && o.proofs.iter().any(|p| p == LIFECYCLE_UNKNOWN)
 }
 
+/// `o`'s tier with its `object.reach.*` proofs removed, by rdex's own rule
+/// (`tier_of` in `rdex/src/objects/mod.rs`). The proven rule reads MI
+/// consistency, the vfptr count, a context proof, lifecycle and an unbounded
+/// stack, never a reach proof, so a proven object stays proven; otherwise an
+/// unbounded stack object is a candidate, two proofs or more are observed,
+/// and one is a candidate.
+pub(crate) fn tier_without_reach(o: &CensusObject) -> &'static str {
+    if o.tier == "proven" {
+        return "proven";
+    }
+    let proofs: Vec<&String> = o
+        .proofs
+        .iter()
+        .filter(|p| !p.starts_with("object.reach"))
+        .collect();
+    if proofs.iter().any(|p| *p == "object.stack.unbounded") {
+        "candidate"
+    } else if proofs.len() >= 2 {
+        "observed"
+    } else {
+        "candidate"
+    }
+}
+
+/// How an object's verdict lands in a [`Precision`].
+enum Outcome {
+    Right,
+    Wrong(String),
+    Unjudged,
+    Lifecycle,
+}
+
+impl Precision {
+    fn count(&mut self, outcome: &Outcome) {
+        self.reported += 1;
+        match outcome {
+            Outcome::Right => self.right += 1,
+            Outcome::Wrong(_) => self.wrong += 1,
+            Outcome::Unjudged => self.unjudged += 1,
+            Outcome::Lifecycle => self.lifecycle_unknown += 1,
+        }
+    }
+}
+
 /// The census of `f` against `t` (see the module doc).
 pub(crate) fn census(f: &Facts, t: &Truth) -> CensusReport {
     let Some(c) = &f.census else {
@@ -388,6 +447,10 @@ pub(crate) fn census(f: &Facts, t: &Truth) -> CensusReport {
         .iter()
         .filter(|o| o.width == width && o.state != "unverified")
     {
+        let ablated = tier_without_reach(o);
+        *r.reach_tier_moves
+            .entry(format!("{}->{ablated}", o.tier))
+            .or_default() += 1;
         // A class the truth never named is not the witness's. The module
         // also holds the compiler's own classes; judging those as the
         // witness's objects invents failures the truth cannot refute.
@@ -395,20 +458,14 @@ pub(crate) fn census(f: &Facts, t: &Truth) -> CensusReport {
             r.outside += 1;
             continue;
         }
-        let p = r
-            .precision
-            .entry((o.state.clone(), o.tier.clone()))
-            .or_default();
-        p.reported += 1;
-        let verdict: Result<(), String> = if let Some(truth) = live_at.get(&o.start) {
+        let outcome = if let Some(truth) = live_at.get(&o.start) {
             let want = expected_state(truth);
             if o.state == want {
-                Ok(())
+                Outcome::Right
             } else if lifecycle_not_judged(o, want) {
-                p.lifecycle_unknown += 1;
-                continue;
+                Outcome::Lifecycle
             } else {
-                Err(format!("{} for a {want} object", o.state))
+                Outcome::Wrong(format!("{} for a {want} object", o.state))
             }
         } else if freed_at(o.start) {
             let on_free = f
@@ -416,29 +473,31 @@ pub(crate) fn census(f: &Facts, t: &Truth) -> CensusReport {
                 .iter()
                 .any(|b| b.width == width && b.state == "free" && b.user == Some(o.start));
             if o.state == "stale" {
-                Ok(())
+                Outcome::Right
             } else if o.state == "live" && !on_free {
                 // The block is busy: a later allocation reused a record the
                 // witness still lists as freed. Not judged either way.
-                p.unjudged += 1;
-                continue;
+                Outcome::Unjudged
             } else {
-                Err(format!("{} for a freed object", o.state))
+                Outcome::Wrong(format!("{} for a freed object", o.state))
             }
         } else if decoys.contains(&o.start) {
-            Err(format!("{} for a decoy", o.state))
+            Outcome::Wrong(format!("{} for a decoy", o.state))
         } else if o.state == "stale" {
-            p.unjudged += 1;
-            continue;
+            Outcome::Unjudged
         } else {
-            Err(format!("{} at no object of the truth", o.state))
+            Outcome::Wrong(format!("{} at no object of the truth", o.state))
         };
-        match verdict {
-            Ok(()) => p.right += 1,
-            Err(why) => {
-                p.wrong += 1;
-                *r.wrong.entry(format!("{} {why}", o.tier)).or_default() += 1;
-            }
+        r.precision
+            .entry((o.state.clone(), o.tier.clone()))
+            .or_default()
+            .count(&outcome);
+        r.precision_no_reach
+            .entry((o.state.clone(), ablated.to_string()))
+            .or_default()
+            .count(&outcome);
+        if let Outcome::Wrong(why) = outcome {
+            *r.wrong.entry(format!("{} {why}", o.tier)).or_default() += 1;
         }
     }
 
@@ -643,6 +702,24 @@ pub(crate) fn render(r: &CensusReport) -> String {
         ),
         r.b_wrong
     );
+    let _ = write!(
+        s,
+        "
+       ablation without reach: tier moves {:?}",
+        r.reach_tier_moves
+    );
+    for ((state, tier), p) in &r.precision_no_reach {
+        let _ = write!(
+            s,
+            "
+       ablated precision {state}/{tier}: {} right of {} judged ({}), {} unjudged, {} not judged (lifecycle unknown)",
+            p.right,
+            p.right + p.wrong,
+            pct(p.right, p.right + p.wrong),
+            p.unjudged,
+            p.lifecycle_unknown
+        );
+    }
     s
 }
 
@@ -663,8 +740,14 @@ pub(crate) fn summary(f: &Facts) -> String {
     for (code, _) in &c.refusals {
         *refusals.entry(code.as_str()).or_default() += 1;
     }
+    let mut moves: BTreeMap<String, usize> = BTreeMap::new();
+    for o in &c.objects {
+        *moves
+            .entry(format!("{}->{}", o.tier, tier_without_reach(o)))
+            .or_default() += 1;
+    }
     format!(
-        "status {}, {} candidate words, {} unverified, {} objects (state, tier) {states:?}, refusals {refusals:?}",
+        "status {}, {} candidate words, {} unverified, {} objects (state, tier) {states:?}, refusals {refusals:?}; ablation without reach: tier moves {moves:?}",
         c.status,
         c.candidates,
         c.unverified,
@@ -1053,5 +1136,34 @@ mod tests {
         let mut none = f.clone();
         none.census = None;
         assert!(drop_matched_object(&mut none, &t).is_none());
+    }
+
+    #[test]
+    fn the_reach_ablation_moves_only_the_observed_candidate_split() {
+        let (mut f, t) = world();
+        // world(): proven, observed, candidate (each `object.heap` plus
+        // `object.reach`), and a stale candidate.
+        let r = census(&f, &t);
+        assert_eq!(r.reach_tier_moves["proven->proven"], 1);
+        assert_eq!(r.reach_tier_moves["observed->candidate"], 1);
+        assert_eq!(r.reach_tier_moves["candidate->candidate"], 2);
+        let ablated: usize = r.precision_no_reach.values().map(|p| p.right).sum();
+        let kept: usize = r.precision.values().map(|p| p.right).sum();
+        assert_eq!(ablated, kept, "the ablation moves labels, never verdicts");
+        let live_candidate = ("live".to_string(), "candidate".to_string());
+        assert_eq!(r.precision_no_reach[&live_candidate].right, 2);
+        assert!(render(&r).contains("ablation without reach: tier moves"));
+        assert!(summary(&f).contains("\"observed->candidate\": 1"));
+        // Two proofs that are not reach keep an object observed; an
+        // unbounded stack object is a candidate whatever it holds.
+        let c = f.census.as_mut().unwrap();
+        c.objects[1].proofs = vec![
+            "object.heap".into(),
+            "object.mi".into(),
+            "object.reach.stack".into(),
+        ];
+        assert_eq!(tier_without_reach(&c.objects[1]), "observed");
+        c.objects[1].proofs.push("object.stack.unbounded".into());
+        assert_eq!(tier_without_reach(&c.objects[1]), "candidate");
     }
 }
