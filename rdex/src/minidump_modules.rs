@@ -1958,7 +1958,15 @@ impl MinidumpLoader<'_> {
 /// of the `MEM_IMAGE` evidence, review N1), `PE0080` (a memory-info list
 /// past `MAX_MEMORY_INFO_ROWS`, task H1) and `PE0231` (allocation bases not
 /// read for some image, or the header sweep not run for want of them, task
-/// MODSRC). The lenient door keeps them as diagnostics beside what it found.
+/// MODSRC), `PE0226` (a swept header neither the memory manager nor its
+/// layout decides) and `PE0230` (a header or `MEM_IMAGE` region inside a
+/// listed module's claim that nothing proves).
+///
+/// The last two are the coordinator's ruling on `7881c5a7`. The strict
+/// door's contract is **every evidence checked in full**, and an undecided
+/// header or region is exactly a place a hidden module can sit: for a strict
+/// caller it is unchecked, not "no". The lenient door keeps all of them as
+/// diagnostics beside what it found.
 fn strict(found: Vec<HiddenModule>, diagnostics: &Diagnostics) -> Result<Vec<HiddenModule>> {
     for code in [
         LDR_LIST_UNREADABLE,
@@ -1966,6 +1974,8 @@ fn strict(found: Vec<HiddenModule>, diagnostics: &Diagnostics) -> Result<Vec<Hid
         MEMORY_INFO_ROW_INCONSISTENT,
         MEMORY_INFO_TOO_MANY_ROWS,
         crate::diagnostics::MODULE_SET_ALLOCATION_BASES_UNRECORDED,
+        crate::diagnostics::MODULE_SET_LAYOUT_UNDECIDED,
+        crate::diagnostics::MODULE_SET_INSIDE_CLAIMED_RANGE,
     ] {
         if let Some(unchecked) = diagnostics.by_code(code).first() {
             bail!("{}", unchecked.message);
@@ -3352,6 +3362,54 @@ mod tests {
             "{diagnostics}"
         );
         assert!(diagnostics.by_code("PE0226").is_empty(), "{diagnostics}");
+    }
+
+    /// The coordinator's ruling on `7881c5a7`: the strict door refuses on an
+    /// undecided header (`PE0226`) and on what sits undecided inside an
+    /// unproven claim (`PE0230`), by that code's own message, while the lenient
+    /// door's findings beside it are unchanged. Each code alone, out of the
+    /// real pass.
+    #[test]
+    fn the_strict_door_refuses_what_is_undecided_and_the_lenient_one_keeps_its_findings() {
+        let row = |base: u64, protection: u32| InfoRow {
+            base,
+            allocation_base: base,
+            size: 0x1000,
+            state: MEM_COMMIT,
+            protection,
+            kind: 0x2_0000,
+        };
+        let rows = [row(0x120_0000, 0x40), row(0x121_0000, 0x04)];
+        let candidates = [(0x120_0000, 1, 0x1000), (0x121_0000, 1, 0x1000)];
+        // (listed modules, the code the undecided header gets)
+        for (listed, code) in [
+            (Vec::new(), "PE0226"),
+            (vec![(0x100_0000u64, 0x100_0000u64, false)], "PE0230"),
+        ] {
+            let (skip, claims) = cover_of(&listed);
+            let mut diagnostics = Diagnostics::new();
+            let found = memory_info_evidence(
+                &rows,
+                &[],
+                &skip,
+                &claims,
+                &candidates,
+                |_| false,
+                |_| None,
+                |_| HeaderLayout::Undecided,
+                &mut diagnostics,
+            );
+            assert!(
+                found.iter().any(|module| module.base == 0x120_0000),
+                "{code}: the lenient door keeps the decided finding: {found:x?}"
+            );
+            let said = diagnostics.by_code(code);
+            assert_eq!(said.len(), 1, "{code}: {diagnostics}");
+            let others: Vec<&str> = diagnostics.iter().map(|entry| entry.code).collect();
+            assert_eq!(others, [code], "{code} alone");
+            let refused = strict(found, &diagnostics).expect_err("the strict door refuses");
+            assert_eq!(refused.to_string(), said[0].message, "{code}");
+        }
     }
 
     #[test]

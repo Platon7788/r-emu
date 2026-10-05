@@ -330,6 +330,15 @@ reason: CLOSED 2026-10-05 (found by the second run, its line number). Only commi
 # `hidden_under` surviving as `&&`; that code was replaced by the shared
 # `memory_info_evidence` (a run is reported when no listed module covers it,
 # known or not) before these runs, and is not in their scope.
+#
+# THE STRICT DOOR'S RULING (the coordinator on 7881c5a7): `strict` refuses on
+# `PE0226` and `PE0230` too. The same scoped command over `git diff 7881c5a7`
+# generates 2 mutants, both whole-function replacements of `strict`: 1
+# caught, 1 unviable (`Default` for `HiddenModule`, E0277). cargo-mutants has
+# no operator that deletes an element of the refused-codes array, so each of
+# the two added codes was removed by hand and
+# `the_strict_door_refuses_what_is_undecided_and_the_lenient_one_keeps_its_findings`
+# went red both times; the file was restored byte for byte and touched.
 file: rdex/src/minidump_modules.rs
-measured: 2026-10-05, worktree agent-a8720a06e311e2194 over 588f35a2 plus the closing tests, 51 mutants in the changed regions over two runs; plus 8 in the claimed-range change over 8a1ef053
-counts: generated=59 caught=53 missed=0 unviable=6 timeout=0 unmeasured=0
+measured: 2026-10-05, worktree agent-a8720a06e311e2194 over 588f35a2 plus the closing tests, 51 mutants in the changed regions over two runs; plus 8 in the claimed-range change over 8a1ef053; plus 2 in the strict door over 7881c5a7
+counts: generated=61 caught=54 missed=0 unviable=7 timeout=0 unmeasured=0

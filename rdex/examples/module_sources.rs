@@ -143,7 +143,7 @@ struct Row {
     rtti_vtables: usize,
     rtti_rttiless: usize,
     /// The hidden check's refusal codes, by name.
-    refusals: BTreeSet<String>,
+    refusals: BTreeMap<String, usize>,
     /// The witness truth's modules: total, found by base in the module list,
     /// found by base in the union of the module list and the proven images.
     truth: Option<(usize, usize, usize)>,
@@ -295,10 +295,12 @@ fn measure(leg: &str, path: &Path, rtti: bool) -> anyhow::Result<Row> {
             .entry(evidence_label(&module.evidence))
             .or_default() += 1;
     }
-    let mut refusals: BTreeSet<String> = BTreeSet::new();
+    // Each code the hidden check said, with how many times (PE0073 is its
+    // per-finding note, counted in the evidence column instead).
+    let mut refusals: BTreeMap<String, usize> = BTreeMap::new();
     for entry in diagnostics.iter() {
         if entry.code != "PE0073" {
-            refusals.insert(entry.code.to_string());
+            *refusals.entry(entry.code.to_string()).or_default() += 1;
         }
     }
 
@@ -825,7 +827,17 @@ fn print_row(row: &Row) {
     let refusals = if row.refusals.is_empty() {
         "-".to_string()
     } else {
-        row.refusals.iter().cloned().collect::<Vec<_>>().join(",")
+        row.refusals
+            .iter()
+            .map(|(code, count)| {
+                if *count == 1 {
+                    code.clone()
+                } else {
+                    format!("{code}={count}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(",")
     };
     let truth = match row.truth {
         Some((total, in_list, in_union)) => {
@@ -930,7 +942,7 @@ fn totals(rows: &[Row]) {
         for (source, count) in &row.sources {
             *sources.entry(*source).or_default() += count;
         }
-        for code in &row.refusals {
+        for code in row.refusals.keys() {
             *refusals.entry(code.clone()).or_default() += 1;
         }
         if let Some((total, in_list, in_union)) = row.truth {
