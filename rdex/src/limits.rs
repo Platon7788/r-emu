@@ -1554,6 +1554,15 @@ pub(crate) const MAX_STACK_WORDS: u64 = 1 << 18;
 /// Enforced by `objects/mod.rs` (`read_stacks`).
 pub(crate) const MAX_TOTAL_STACK_WORDS: u64 = 1 << 23;
 
+/// The most stack slots one function's data flow tracks while it reads what
+/// that function stores through its incoming `this` (task K2, ruling R1):
+/// 64. A function that spills to more than that forgets its oldest slot
+/// instead of growing, and a forgotten spill is a store the flow cannot
+/// prove: the object's lifecycle is then `unknown`, never guessed.
+///
+/// Enforced by `objects/dataflow.rs` (`State::set_slot`).
+pub(crate) const MAX_TRACKED_SLOTS: usize = 64;
+
 /// The most words the object census's pool test reads from heap blocks'
 /// headers, over the census: 4,194,304. Only captured words are read; heap
 /// blocks a hostile walk lets overlap would read them again for each. The

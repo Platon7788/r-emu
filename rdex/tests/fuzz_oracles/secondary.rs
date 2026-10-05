@@ -526,11 +526,27 @@ pub const HEAP_WORK: super::work::Linear = super::work::Linear {
     per_unit: std::time::Duration::from_nanos(50),
     base: std::time::Duration::from_millis(1),
 };
-/// The object-census branch of the heap selector (task K2): one linear
-/// scan of the same region. The bound is the heap walk's, until a replay
-/// measures a tighter one.
+/// The object-census branch of the heap selector (task K2): one linear scan
+/// of the same region, then the drafts, the container ownership and the
+/// stack read over it.
+///
+/// **Measured** (2026-10-05, task K2 stage GREEN, debug replay): the three
+/// heap inputs of 37.5 KiB cost 77 to 86 ns per region byte, the least of
+/// five runs each. The census reads the region as words of both widths,
+/// makes a draft per candidate, decides each busy block's owner and reads
+/// the region again as a thread's stack, so it costs more per byte than the
+/// heap walk whose 50 ns this bound was borrowed from until this
+/// measurement — and that borrowed bound sat within 5% of what the census
+/// already cost, which is why it broke on a change that added 10%. On a
+/// host also running other cargo jobs the same inputs read up to 233 ns per
+/// byte, noise and cache contention included.
+///
+/// The bound is 500 ns per byte: twice the worst a loaded host showed, so
+/// host noise does not fail it, and about six times the measured cost, so a
+/// regression of that size does. The allocation bounds above this call are
+/// the tight ones.
 pub const OBJECTS_WORK: super::work::Linear = super::work::Linear {
-    per_unit: std::time::Duration::from_nanos(50),
+    per_unit: std::time::Duration::from_nanos(500),
     base: std::time::Duration::from_millis(1),
 };
 pub const DEMANGLE_WORK: super::work::Linear = super::work::Linear {

@@ -356,13 +356,15 @@ impl Prepared {
     /// in no walk of that object's classes.
     #[must_use]
     pub fn destructor_for(&self, function: u64, head: u64) -> bool {
-        self.destructor_classes.get(&function).is_some_and(|classes| {
-            classes.iter().any(|c| {
-                self.chain_heads
-                    .get(c)
-                    .is_some_and(|chain| chain.binary_search(&head).is_ok())
+        self.destructor_classes
+            .get(&function)
+            .is_some_and(|classes| {
+                classes.iter().any(|c| {
+                    self.chain_heads
+                        .get(c)
+                        .is_some_and(|chain| chain.binary_search(&head).is_ok())
+                })
             })
-        })
     }
 }
 
@@ -512,10 +514,7 @@ fn destructors(
             break;
         }
         let width = *width;
-        let chain: &[u64] = prepared
-            .chain_heads
-            .get(&class)
-            .map_or(&[], Vec::as_slice);
+        let chain: &[u64] = prepared.chain_heads.get(&class).map_or(&[], Vec::as_slice);
         let mut depth: BTreeMap<u64, usize> = BTreeMap::new();
         let mut queue = std::collections::VecDeque::new();
         for &e in entries {
@@ -1039,26 +1038,23 @@ fn mark_destructor_stores(
     let mut flows = BTreeMap::new();
     let mut stride = checkpoint.stride(256);
     let mut undecided = 0u64;
-    let mut marks = Vec::with_capacity(prepared.stores.len());
-    {
-        let sections = CodeSpans::new(&prepared.spans);
-        for store in &prepared.stores {
-            if stride.tick() {
-                return Err(Cancelled);
-            }
-            let width = width_of.get(&store.head).copied().unwrap_or(8);
-            match prepared.store_in_destructor(store.at, width, code, &sections, &mut flows, budget) {
-                Some(destructor) => marks.push(destructor),
-                None => {
-                    undecided += 1;
-                    marks.push(false);
-                }
-            }
+    // The stores are taken out rather than copied: deciding one reads the
+    // rest of `prepared`, and nothing here allocates per store.
+    let mut stores = std::mem::take(&mut prepared.stores);
+    let sections = CodeSpans::new(&prepared.spans);
+    for store in &mut stores {
+        if stride.tick() {
+            prepared.stores = stores;
+            return Err(Cancelled);
+        }
+        let width = width_of.get(&store.head).copied().unwrap_or(8);
+        match prepared.store_in_destructor(store.at, width, code, &sections, &mut flows, budget) {
+            Some(destructor) => store.destructor = destructor,
+            None => undecided += 1,
         }
     }
-    for (store, destructor) in prepared.stores.iter_mut().zip(marks) {
-        store.destructor = destructor;
-    }
+    drop(sections);
+    prepared.stores = stores;
     if undecided > 0 {
         refusals.push(refused(
             CENSUS_ANALYSIS_CAPPED,

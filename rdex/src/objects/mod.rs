@@ -435,6 +435,13 @@ use crate::limits::{
 
 const TAIL: usize = 12;
 
+/// The bytes above a return address slot that still belong to the frame
+/// below it on x64: the four-register home space the caller leaves, where a
+/// `/Od` build spills its incoming `this` at its entry, plus the slot
+/// itself. A pointer there is the deciding function's own, not an outer
+/// frame's (task K2, ruling R1 (a)). x86 has no home space.
+const HOME_SPACE: u64 = 8 + 4 * 8;
+
 /// The census of `input`.
 #[must_use]
 pub fn census(input: &CensusInput<'_>) -> Census {
@@ -613,7 +620,21 @@ pub(crate) fn census_under(
         .filter(|s| s.bounded)
         .flat_map(|s| s.registers.iter().copied())
         .collect();
-    let life = Lifecycle::new(prepared, &stacks, stacks_short, input.code, checkpoint)?;
+    // Only the heads some draft holds can decide anything: a frame whose
+    // function stores none of them is never consulted, and its code is not
+    // analysed (the work follows the objects, not the stacks' every word).
+    let held: HashSet<u64> = drafts
+        .iter()
+        .flat_map(|d| d.head_vas.iter().copied())
+        .collect();
+    let life = Lifecycle::new(
+        prepared,
+        &stacks,
+        stacks_short,
+        input.code,
+        &held,
+        checkpoint,
+    )?;
     refusals.extend(life.refusals.iter().cloned());
 
     let mut objects = Vec::new();
@@ -653,9 +674,7 @@ pub(crate) fn census_under(
         }
         // Reached: a word elsewhere points to it. Its own location is no
         // pointer to it (ruling R7).
-        let pointed = |set: &dyn Fn(u64) -> bool| {
-            set(d.start) || d.vptr_at.iter().any(|&a| set(a))
-        };
+        let pointed = |set: &dyn Fn(u64) -> bool| set(d.start) || d.vptr_at.iter().any(|&a| set(a));
         if pointed(&|a| stack_set.contains(&a)) {
             proofs.push("object.reach.stack");
         }
@@ -1166,6 +1185,13 @@ impl Analysis<'_> {
                     break;
                 }
             };
+            // Only the heads this section stores and some object holds:
+            // nothing else is ever asked of this frame, so a frame that
+            // stores none of them costs no data flow.
+            let mut mine = heads.iter().filter(|h| in_span.contains(h)).peekable();
+            if mine.peek().is_none() {
+                continue;
+            }
             let facts = match entry {
                 Some(entry) => match self.facts(entry, s.width) {
                     Some(facts) => Some(facts),
@@ -1185,7 +1211,7 @@ impl Analysis<'_> {
                     }
                 }
             }
-            for &head in heads.iter().filter(|h| in_span.contains(h)) {
+            for &head in mine {
                 // Ruling R1 (b): the function writes the head through its
                 // incoming `this` before the call this frame is parked at;
                 // a store it cannot be shown to make there leaves the
@@ -1237,6 +1263,7 @@ impl Lifecycle {
         stacks: &[StackWords],
         stacks_short: bool,
         code: &dyn MemoryTrait,
+        held: &HashSet<u64>,
         checkpoint: &crate::cancel::Checkpoint<'_>,
     ) -> Result<Self, crate::cancel::Cancelled> {
         let stores_short = prepared
@@ -1247,6 +1274,9 @@ impl Lifecycle {
         let mut span_heads: HashMap<usize, HashSet<u64>> = HashMap::new();
         let mut stored_by: HashMap<u64, Vec<u64>> = HashMap::new();
         for st in &prepared.stores {
+            if !held.contains(&st.head) {
+                continue;
+            }
             let Some(i) = sections.index_of(st.at) else {
                 continue;
             };
@@ -1401,7 +1431,7 @@ impl Lifecycle {
                 // The function's own words reach past the return address
                 // above it by its x64 home space, where `/Od` spills its
                 // `this` (`mov [rsp+8], rcx` at the entry).
-                let home = if d.width == 8 { 8 + 0x20 } else { 0 };
+                let home = if d.width == 8 { HOME_SPACE } else { 0 };
                 if lowest >= limit.saturating_add(home) {
                     // Only an outer frame holds the object.
                     continue;
@@ -1790,7 +1820,7 @@ fn tag_containers(drafts: &mut [Draft], mem: &Mem<'_>) -> bool {
             let first = user + u64::from(width);
             for &i in indexes {
                 let d = &mut drafts[i];
-                if d.start >= first && (d.start - first) % element == 0 {
+                if d.start >= first && (d.start - first).is_multiple_of(element) {
                     d.location = "array";
                     d.state = "array_element";
                     d.legal = true;
@@ -1817,7 +1847,17 @@ fn tag_containers(drafts: &mut [Draft], mem: &Mem<'_>) -> bool {
                 continue;
             };
             let end = size.map(|s| user.saturating_add(s));
-            let free = free_slots(mem, &heads, first, stride, end, width);
+            // The walk spends the same budget as the header read: a hostile
+            // header names many slots, and each would otherwise be walked
+            // for the whole slot count.
+            let Some(free) = free_slots(mem, &heads, first, stride, end, width, &mut header_words)
+            else {
+                capped = true;
+                for &i in indexes {
+                    drafts[i].withheld = true;
+                }
+                continue;
+            };
             for &i in indexes {
                 let d = &mut drafts[i];
                 d.location = "pool";
@@ -1868,7 +1908,7 @@ fn array_element_size(
     let at_elements: Vec<&Draft> = indexes
         .iter()
         .map(|&i| &drafts[i])
-        .filter(|d| d.start >= first && (d.start - first) % element == 0)
+        .filter(|d| d.start >= first && (d.start - first).is_multiple_of(element))
         .collect();
     let class = at_elements.first()?.class_key;
     at_elements
@@ -1882,6 +1922,11 @@ fn array_element_size(
 /// the slot's first word, the list ending in null, with no cycle and no
 /// more links than slots. A list that leaves the slots, cycles or cannot
 /// be read proves nothing.
+///
+/// Every link read spends one of `left` ([`MAX_HEADER_WORDS`] over the
+/// census, shared with [`header_slots`]): a hostile header names a slot in
+/// every word, and each would otherwise be walked for the whole slot count.
+/// `None` when it ran out, and then the block's objects are withheld.
 fn free_slots(
     mem: &Mem<'_>,
     heads: &BTreeSet<u64>,
@@ -1889,12 +1934,14 @@ fn free_slots(
     stride: u64,
     end: Option<u64>,
     width: u8,
-) -> BTreeSet<u64> {
+    left: &mut u64,
+) -> Option<BTreeSet<u64>> {
     let slots = match end {
         Some(end) => end.saturating_sub(first) / stride,
-        None => return BTreeSet::new(),
+        None => return Some(BTreeSet::new()),
     };
-    let is_slot = |p: u64| p >= first && (p - first) % stride == 0 && (p - first) / stride < slots;
+    let is_slot =
+        |p: u64| p >= first && (p - first).is_multiple_of(stride) && (p - first) / stride < slots;
     let mut free = BTreeSet::new();
     for &head in heads {
         let mut walked = BTreeSet::new();
@@ -1904,6 +1951,7 @@ fn free_slots(
                 break false;
             }
             walked.insert(at);
+            *left = left.checked_sub(1)?;
             match mem.word(at, width) {
                 Some(0) => break true,
                 Some(next) => at = next,
@@ -1914,7 +1962,7 @@ fn free_slots(
             free.extend(walked);
         }
     }
-    free
+    Some(free)
 }
 
 /// The words at or above `first` in `[user, first)`, read a word at a time
@@ -2026,10 +2074,9 @@ fn tier_of(d: &Draft, proofs: &[&str], state: &str, exactness: &str) -> &'static
     let lifecycle = proofs.iter().any(|p| p.starts_with("object.lifecycle"));
     let inside = match d.place {
         Place::Busy => match (d.user, d.user_size) {
-            (Some(user), Some(size)) => d
-                .vptr_at
-                .iter()
-                .all(|&a| a >= user && a.saturating_add(u64::from(d.width)) <= user.saturating_add(size)),
+            (Some(user), Some(size)) => d.vptr_at.iter().all(|&a| {
+                a >= user && a.saturating_add(u64::from(d.width)) <= user.saturating_add(size)
+            }),
             _ => false,
         },
         Place::Stack | Place::Global => true,
@@ -2061,7 +2108,11 @@ fn tier_of(d: &Draft, proofs: &[&str], state: &str, exactness: &str) -> &'static
             _ => false,
         })
         .count();
-    if counted >= 2 { "observed" } else { "candidate" }
+    if counted >= 2 {
+        "observed"
+    } else {
+        "candidate"
+    }
 }
 
 fn object_start(addr: u64, head: &VftableHead, mem: &Mem<'_>) -> u64 {

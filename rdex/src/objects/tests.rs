@@ -833,10 +833,8 @@ fn a_constructor_called_from_a_destructor_is_not_a_destructor_for_its_object() {
     let mut l = lifecycle();
     // The constructor is in the walk of another class only.
     let other = 0x10_0800u64;
-    l.prepared.destructor_classes = BTreeMap::from([
-        (0x20_0100, vec![l.vt]),
-        (0x20_0000, vec![other]),
-    ]);
+    l.prepared.destructor_classes =
+        BTreeMap::from([(0x20_0100, vec![l.vt]), (0x20_0000, vec![other])]);
     l.prepared.destructors = vec![0x20_0000, 0x20_0100];
     l.prepared.chain_heads = BTreeMap::from([(l.vt, vec![l.vt]), (other, vec![other])]);
     assert!(l.prepared.is_destructor(0x20_0000));
@@ -924,12 +922,22 @@ fn a_non_polymorphic_container_holds_embedded_candidates() {
     bytes[0x20..0x28].copy_from_slice(&second.to_le_bytes());
     bytes[0x28] = 1;
     let regions = [(buf, bytes.as_slice())];
-    let prepared =
-        Prepared::from_heads(vec![head(primary, primary, 0, 2), head(second, primary, 0x10, 2)]);
+    let prepared = Prepared::from_heads(vec![
+        head(primary, primary, 0, 2),
+        head(second, primary, 0x10, 2),
+    ]);
     let walked = heaps(vec![block(buf, 0x60, BlockState::Busy)]);
     let census = run(&regions, &walked, &prepared, &[], &OwnedMemory::new());
-    let o = census.objects.iter().find(|o| o.start == buf + 0x10).unwrap();
-    assert_eq!((o.state, o.location, o.tier), ("embedded", "embedded", "candidate"), "{o:?}");
+    let o = census
+        .objects
+        .iter()
+        .find(|o| o.start == buf + 0x10)
+        .unwrap();
+    assert_eq!(
+        (o.state, o.location, o.tier),
+        ("embedded", "embedded", "candidate"),
+        "{o:?}"
+    );
 }
 
 /// Ruling R5: a stale object is "at least" the class its stale vptr names,
@@ -943,8 +951,10 @@ fn a_stale_object_is_at_least() {
     bytes[0..8].copy_from_slice(&primary.to_le_bytes());
     bytes[0x10..0x18].copy_from_slice(&second.to_le_bytes());
     let regions = [(freed, bytes.as_slice())];
-    let prepared =
-        Prepared::from_heads(vec![head(primary, primary, 0, 2), head(second, primary, 0x10, 2)]);
+    let prepared = Prepared::from_heads(vec![
+        head(primary, primary, 0, 2),
+        head(second, primary, 0x10, 2),
+    ]);
     let walked = heaps(vec![block(freed, 0x40, BlockState::Free)]);
     let census = run(&regions, &walked, &prepared, &[], &OwnedMemory::new());
     let o = census.objects.iter().find(|o| o.start == freed).unwrap();
@@ -966,12 +976,26 @@ fn proven_needs_exact_a_legal_start_and_distinct_hits() {
     bytes[0x18] = 1;
     let heads3 = vec![head(primary, primary, 0, 2), head(second, primary, 0x10, 2)];
     let tier = |regions: &[(u64, &[u8])], blocks: Vec<HeapBlock>, heads: Vec<VftableHead>| {
-        let census = run(regions, &heaps(blocks), &Prepared::from_heads(heads), &[], &OwnedMemory::new());
-        census.objects.iter().find(|o| o.start == obj).map(|o| o.tier)
+        let census = run(
+            regions,
+            &heaps(blocks),
+            &Prepared::from_heads(heads),
+            &[],
+            &OwnedMemory::new(),
+        );
+        census
+            .objects
+            .iter()
+            .find(|o| o.start == obj)
+            .map(|o| o.tier)
     };
     let regions = [(obj, bytes.as_slice())];
     assert_eq!(
-        tier(&regions, vec![block(obj, 0x40, BlockState::Busy)], heads3.clone()),
+        tier(
+            &regions,
+            vec![block(obj, 0x40, BlockState::Busy)],
+            heads3.clone()
+        ),
         Some("proven")
     );
     // A class of three tables, two found: not exact.
@@ -985,7 +1009,11 @@ fn proven_needs_exact_a_legal_start_and_distinct_hits() {
     );
     // The block ends before the second vptr.
     assert_ne!(
-        tier(&regions, vec![block(obj, 0x10, BlockState::Busy)], heads3.clone()),
+        tier(
+            &regions,
+            vec![block(obj, 0x10, BlockState::Busy)],
+            heads3.clone()
+        ),
         Some("proven")
     );
     // One vptr, its range listed twice: one hit, no MI.
@@ -1016,16 +1044,34 @@ fn reach_is_from_a_pointer_not_from_the_location() {
     let regions = [(s, words.as_slice())];
     let prepared = Prepared::from_heads(vec![head(vt, vt, 0, 1)]);
     let threads = [ThreadRoots::new(1, 8, (s, s + 0x20)).with_context(s, vec![])];
-    let census = run(&regions, &heaps(vec![]), &prepared, &threads, &OwnedMemory::new());
+    let census = run(
+        &regions,
+        &heaps(vec![]),
+        &prepared,
+        &threads,
+        &OwnedMemory::new(),
+    );
     let o = census.objects.iter().find(|o| o.start == s + 8).unwrap();
-    assert!(!o.proofs.iter().any(|p| p.starts_with("object.reach")), "{o:?}");
+    assert!(
+        !o.proofs.iter().any(|p| p.starts_with("object.reach")),
+        "{o:?}"
+    );
     assert_eq!(o.tier, "candidate", "a stack object alone is one proof");
     let words = stack(&[0, vt, 1, s + 8]);
     let regions = [(s, words.as_slice())];
-    let census = run(&regions, &heaps(vec![]), &prepared, &threads, &OwnedMemory::new());
+    let census = run(
+        &regions,
+        &heaps(vec![]),
+        &prepared,
+        &threads,
+        &OwnedMemory::new(),
+    );
     let o = census.objects.iter().find(|o| o.start == s + 8).unwrap();
     assert!(o.proofs.contains(&"object.reach.stack"), "{o:?}");
-    assert_eq!(o.tier, "candidate", "a reach proof is not counted toward the tier");
+    assert_eq!(
+        o.tier, "candidate",
+        "a reach proof is not counted toward the tier"
+    );
 }
 
 /// A module whose scanned sections the memory does not hold is named; one
@@ -1110,6 +1156,7 @@ fn a_long_stack_is_analysed_once_for_every_object_it_holds() {
         &stacks,
         short,
         &l.code,
+        &HashSet::from([l.vt]),
         &crate::cancel::Checkpoint::never(),
     )
     .unwrap();
@@ -1118,9 +1165,18 @@ fn a_long_stack_is_analysed_once_for_every_object_it_holds() {
         DISTINCT as usize + 1,
         "each distinct code word is decoded once"
     );
-    assert_eq!(
-        life.steps, 0,
-        "a measured extent names each function: no flow is decoded"
+    // A measured extent names each function, so no flow is decoded to find
+    // which one a return address is in. Ruling R1 (b) then reads the one
+    // deciding function's own flow, to prove it stores the head through its
+    // incoming `this`: one data-flow pass, bounded by that function's
+    // length, whatever the number of objects it decides for — the judge is
+    // built before any object is looked at, and [`Lifecycle::new`] never
+    // sees them.
+    const CTOR_BYTES: u64 = 0x100;
+    assert!(
+        (1..=3 * CTOR_BYTES).contains(&life.steps),
+        "one flow of the one deciding function, not one per object: {}",
+        life.steps
     );
 }
 
@@ -1132,16 +1188,19 @@ fn past_the_code_address_ceiling_a_held_object_is_unknown() {
     let vt = 0x10_0000u64;
     let text = 0x20_0000u64;
     let len = (MAX_CODE_ADDRESSES as u64 + 0x1000).next_multiple_of(0x1000);
-    // One measured function of nops storing the vftable at +2, with one
-    // call at +0x10.
+    // One measured function that stores the vftable through its incoming
+    // `this` (`lea rax, [rip+vt]; mov [rcx], rax`, ruling R1 (b)), then
+    // nops, with one call at +0x10.
     let mut b = vec![0x90u8; len as usize];
+    b[0..7].copy_from_slice(&lea_rax(text, vt));
+    b[7..10].copy_from_slice(&[0x48, 0x89, 0x01]);
     b[0x10] = 0xe8;
     b[0x11..0x15].copy_from_slice(&0u32.to_le_bytes());
     let code = code_at(text, &b);
     let prepared = Prepared {
         heads: vec![head(vt, vt, 0, 1)],
         stores: vec![VptrStore {
-            at: text + 2,
+            at: text,
             head: vt,
             destructor: false,
         }],
@@ -1152,6 +1211,7 @@ fn past_the_code_address_ceiling_a_held_object_is_unknown() {
             writable: false,
         }],
         functions: vec![FunctionSpan::new(text, Some(text + len))],
+        chain_heads: BTreeMap::from([(vt, vec![vt])]),
         ..Prepared::default()
     };
     let a = 0x4000_0000u64;
@@ -1275,6 +1335,10 @@ fn an_isolated_unbounded_stack_object_is_found_by_its_neighbours() {
         bounded,
         proofs: Vec::new(),
         user: None,
+        user_size: None,
+        conflict: false,
+        legal: true,
+        capped: false,
         withheld: false,
     };
     let starts = [0x1000u64, 0x1800, 0x5000, 0x9000];

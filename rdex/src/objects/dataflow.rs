@@ -48,13 +48,12 @@ use remu64::memory::MemoryTrait;
 
 use super::Prepared;
 use super::prepare::{Budget, FLOW_WINDOW, flow_from, read_up_to};
+use crate::limits::MAX_TRACKED_SLOTS;
 
 /// How many instructions after the conditional branch a test guards the
 /// call it guards may be: the deleting destructor's `je` skips the size
 /// argument's load, the pointer's, and the call to `operator delete`.
 const GUARD_WINDOW: usize = 12;
-/// The most stack slots one state keeps: past it the oldest is forgotten.
-const MAX_SLOTS: usize = 64;
 
 /// What [`facts_of`] reads from one function.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -144,7 +143,7 @@ impl State {
     fn set_slot(&mut self, at: i64, v: Option<Val>) {
         self.slots.retain(|(k, _)| *k != at);
         if let Some(v) = v {
-            if self.slots.len() >= MAX_SLOTS {
+            if self.slots.len() >= MAX_TRACKED_SLOTS {
                 self.slots.remove(0);
             }
             self.slots.push((at, v));
@@ -624,12 +623,9 @@ impl Walk {
                     None
                 };
                 if is_sp(dst) {
-                    st.sp = if is_bp(insn.memory_base()) && insn.memory_index() == Register::None
-                    {
+                    st.sp = if is_bp(insn.memory_base()) && insn.memory_index() == Register::None {
                         st.bp.map(|bp| bp.wrapping_add(disp))
-                    } else if is_sp(insn.memory_base())
-                        && insn.memory_index() == Register::None
-                    {
+                    } else if is_sp(insn.memory_base()) && insn.memory_index() == Register::None {
                         st.sp.map(|sp| sp.wrapping_add(disp))
                     } else {
                         None
@@ -722,7 +718,10 @@ impl Walk {
         for used in info.used_registers() {
             if matches!(
                 used.access(),
-                OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite
+                OpAccess::Write
+                    | OpAccess::CondWrite
+                    | OpAccess::ReadWrite
+                    | OpAccess::ReadCondWrite
             ) {
                 written.push(used.register());
             }
@@ -730,7 +729,10 @@ impl Walk {
         let memory_written = info.used_memory().iter().any(|mem| {
             matches!(
                 mem.access(),
-                OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite
+                OpAccess::Write
+                    | OpAccess::CondWrite
+                    | OpAccess::ReadWrite
+                    | OpAccess::ReadCondWrite
             )
         });
         for r in written {
@@ -741,10 +743,11 @@ impl Walk {
             }
             st.set_reg(r, None);
         }
-        if memory_written && op0 == OpKind::Memory {
-            if let Some(slot) = self.slot_of(st, insn) {
-                st.set_slot(slot, None);
-            }
+        if memory_written
+            && op0 == OpKind::Memory
+            && let Some(slot) = self.slot_of(st, insn)
+        {
+            st.set_slot(slot, None);
         }
     }
 

@@ -1,6 +1,6 @@
 # K2 method: live objects in a dump, without fabrication
 
-Status: **method, 2026-10-02.** It was derived with the `reframing-hard-problems` skill at the Full tier, with an adversarial pass. The ranking is **measured** (2026-10-03, see Measured below). Over the 44 full-memory witness cells, the classifier finds 1804 of 1804 objects with 2184 of 2184 reports right. Rule B finds 924 of 1804 (heap only) with 836 of 978 right, so the falsifier does not fire. Reachability adds no precision and is dropped as a tier proof. It builds on K1 (heaps), P2 (RTTI-less vtables), P4 (`rdex::evidence`) and DUMP-CORPUS (truth).
+Status: **method, 2026-10-02; implemented and measured green, 2026-10-05.** It was derived with the `reframing-hard-problems` skill at the Full tier, with an adversarial pass. The ranking is **measured** (2026-10-03, see Measured below). Over the 44 full-memory witness cells, the classifier finds every truth object at every location, and every state and class it reports at the proven and observed tiers is right; its two honest limits sit at the candidate tier, counted and listed (see Measured again, 2026-10-05). The 2026-10-03 figures below were taken before the code review's counter-examples were in the witness, and the stage-RED witness refuted some of them: read them as the ranking's evidence, not as today's accuracy. Rule B finds 924 of 1804 (heap only) with 836 of 978 right, so the falsifier does not fire. Reachability adds no precision and is dropped as a tier proof. It builds on K1 (heaps), P2 (RTTI-less vtables), P4 (`rdex::evidence`) and DUMP-CORPUS (truth).
 
 **Scope (owner, 2026-10-03).** K2 is a generic C++ object census. It is validated on the DUMP-CORPUS witnesses, where the truth is exact, and on ordinary process samples (Notepad++, 7-Zip, Notepad, Calculator). Application-specific object tables, and dumps outside that sample set, are out of scope. The "registry" proof below is an abstract extension point only.
 
@@ -79,6 +79,28 @@ The strongest case for B: on ordinary NT-heap programs it is nearly as precise a
 ## Falsifier
 Run the measurement above. If B matches the classifier's precision and recall on every witness location, the classifier is over-built and B wins. If reachability adds no precision over heap context plus MI consistency, drop it.
 
+## Measured again (2026-10-05, stage GREEN)
+
+The rulings R1-R8 (the code review's counter-examples, this file's stage-RED witness) are implemented and `cargo xtask corpus-check --refresh-facts` is **green on every cell**: no violation anywhere, over 106 dumps, 3564 census units compared. `--inject all` reports all 21 census injections. The numbers below are one full cell per leg (`00-*-full-t0`); the other full cells of each leg are identical, and the Normal, Filter and PrivateReadWrite cells still find nothing (PE0190, unchanged: see Writer sensitivity).
+
+| Leg | proven | observed | candidate | recall |
+|---|---|---|---|---|
+| x64 | 16/16 (100%) | 20/20 (100%) | 31/34 (91.2%) | 58/58 |
+| x64-o2 | 16/16 | 20/20 | 33/36 (91.7%) | 58/58 |
+| x64-od | 16/16 | 20/20 | 32/34 (94.1%) | 58/58 |
+| x64-segment | 16/16 | 19/19 | 28/30 (93.3%) | 58/58 |
+| x86 | 16/16 | 19/19 | 28/30 (93.3%) | 58/58 |
+| x86-o2 | 16/16 | 19/19 | 26/28 (92.9%) | 58/58 |
+| x86-od | 16/16 | 19/19 | 28/30 (93.3%) | 58/58 |
+
+- **Recall is 100% per location on every full cell**: heap 27/27, stack 7/7, global 4/4, pool 5/5, array 8/8, embedded 7/7. Every state and class right at proven and observed.
+- **`object.lifecycle.unknown`: 0** on every witness cell. Every construction and destruction is either decided or absent, none withheld.
+- **The candidate tier's wrong reports, per cell, are the two honest limits** (ruling R4 and the reused-block limit), and they are listed by address in the report:
+  - the `Gadget` copied byte for byte into a heap byte buffer at offset 16, reported `embedded`/candidate: a non-polymorphic container cannot be told from a structure with that member, because the bytes are identical. The method's answer is the tier, not a guess.
+  - one or two freed objects whose reused busy block still begins with a base class's vftable, reported `live`/candidate: a busy block says the memory is in use, not that the vptr in it is current.
+  - x64-o2 adds a third: a `Gadget` image left on the main stack just past the frame's own `stack_gadget`, reported `live`/candidate with no truth object there. Under R7 it is no longer "observed" — nothing points at it.
+- **Measured shapes.** The deleting-destructor and `this`-store shapes MSVC emits on each leg were read from the witness builds' disassembly, not assumed; they are listed in the module doc of `rdex/src/objects/dataflow.rs`.
+
 ## Measured (2026-10-03)
 Taken on `wk2` at `d9d48d4b` (facts refreshed by `cargo xtask corpus-check --refresh-facts`, 106 dumps). The ablation lines come from the comparator's new report mode (`xtask/src/corpus/census.rs`); cost from `rdex/examples/census_cost.rs`; latency from `rdex/tests/cancel_latency.rs`.
 
@@ -123,7 +145,7 @@ Reachability affects only `tier_of`, through the proof count. Proven never reads
   | notepadpp | 10875 | 18330 |
 
 - **Verdict: drop it as a tier proof.** It adds 0 precision: 100% with it and 100% without it at every tier. It changes labels only.
-  - The follow-up takes the reach proofs out of `tier_of` in rdex (not done here).
+  - **Done (2026-10-05, stage GREEN):** `tier_of` no longer reads a reach proof. The proofs are still reported, as information.
   - Consumers then see fewer observed objects; on 7zfm, none.
 - **Caveat.** The witness has no wrong object at any tier. This test cannot show reachability demoting a false object; it shows only that no such object exists here.
 
