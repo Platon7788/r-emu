@@ -223,7 +223,11 @@ fn sorted_under<T: Copy, K: Ord>(
         checkpoint.check()?;
         part.sort_by_key(&key);
     }
-    let mut buffer: Vec<T> = Vec::with_capacity(items.len());
+    // Grown rather than reserved: `items.len()` is proved (the items are in
+    // memory already), but the guard that refuses a reservation sized by a
+    // value does not read that, and the buffer is reused by every merge pass
+    // after the first, so it grows once.
+    let mut buffer: Vec<T> = Vec::new();
     let mut width = SORT_CHUNK;
     while width < items.len() {
         buffer.clear();
