@@ -81,7 +81,7 @@ use crate::diagnostics::{
     MODULE_SET_LOADER_LISTS_UNREADABLE, MODULE_SET_NO_MEMORY_INFO, MODULE_SET_NOT_A_MAPPED_IMAGE,
     MODULE_SET_UNNAMED, MODULE_SET_WITHOUT_BYTES,
 };
-use crate::limits::MAX_EXPORT_NAME;
+use crate::limits::MAX_MODULE_SET_NAME;
 use crate::pe_debug::{DebugPayload, read_pe_debug_directory_from_memory};
 use crate::pe_image::mapped_data_directory;
 
@@ -1295,13 +1295,13 @@ fn export_directory_name(memory: &MinidumpMemory<'_>, base: u64) -> Option<Strin
     Some(text)
 }
 
-/// A NUL-terminated string at `address`, at most [`MAX_EXPORT_NAME`] bytes, read
+/// A NUL-terminated string at `address`, at most [`MAX_MODULE_SET_NAME`] bytes, read
 /// in pieces so one uncaptured page does not lose a string that ends before it.
 /// `None` when no NUL is reached inside the cap.
 fn c_string(memory: &MinidumpMemory<'_>, address: u64) -> Option<String> {
     const STEP: usize = 32;
     let mut text: Vec<u8> = Vec::new();
-    while text.len() < MAX_EXPORT_NAME {
+    while text.len() < MAX_MODULE_SET_NAME {
         let mut chunk = [0u8; STEP];
         let at = address.checked_add(u64::try_from(text.len()).ok()?)?;
         if memory.read(at, &mut chunk).is_err() {
