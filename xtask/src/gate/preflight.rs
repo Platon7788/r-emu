@@ -3,6 +3,11 @@
 
 use crate::facts::FACTS_CLONE_REFS;
 use crate::gate::metadata_store::{WIN32_METADATA_SOURCE, metadata_facts, metadata_store_root};
+use crate::gate::room::{
+    BUILD_COLD_MEASURED, BUILD_COLD_NEEDED, BUILD_WARM_MEASURED, BUILD_WARM_NEEDED, Room,
+    SEMVER_SCRATCH_DEPTH, SEMVER_SCRATCH_MEASURED, TEMP_PATH_MAX, TEMP_ROOM_NEEDED, build_dir,
+    dir_size, drive_of, gb, gb_up, path_units, temp_dir,
+};
 use crate::gate::symbol_store::{check_gate_pdbs, symbol_store_roots};
 use crate::util::{cargo_bin, workspace_root};
 use std::path::Path;
@@ -25,9 +30,9 @@ pub(crate) struct HostFacts {
     ///
     /// Unlike `avx`, this one is **not measured here, and the difference
     /// matters**. Asking the question means executing `LAR` on the excursion's
-    /// selector, and this binary is `#![forbid(unsafe_code)]` with no
-    /// dependencies — neither of which is worth trading for an earlier error
-    /// message. So what `detect` records is the *necessary* condition it can
+    /// selector, and this binary has no dependencies and admits `unsafe`
+    /// only where it is required (one FFI call since task HOSTGUARD) —
+    /// neither of which is worth trading for an earlier error message. So what `detect` records is the *necessary* condition it can
     /// establish, and the sufficient one is enforced where the machine is
     /// actually in hand: `REMU64_REQUIRE_MODE32=1` on the test step, which
     /// fails the gate loudly on a host whose descriptor turns out to be
@@ -92,6 +97,18 @@ pub(crate) struct HostFacts {
     /// The store checked: `RDEX_WIN32_METADATA`, else the `DEFAULT_ROOT` of
     /// the same file.
     pub(crate) metadata_root: String,
+    /// The build directory (`CARGO_TARGET_DIR`, else `<workspace>/target`),
+    /// the free bytes on its drive and the bytes already under it (task
+    /// HOSTGUARD): a drive that fills mid-build crashed rustc with an access
+    /// violation that named no disk.
+    pub(crate) build_room: Room,
+    /// The temp directory (`TMP`, else `TEMP`, as Windows resolves it) under
+    /// which the test step's api-scratch test checks out a worktree and runs
+    /// `cargo-semver-checks` in it, and the free bytes on its drive; its
+    /// length is checked too, because a deep one made link.exe fail with
+    /// LNK1104 (task HOSTGUARD). The `api` step itself builds under the
+    /// build directory (`target/semver-checks/`), measured.
+    pub(crate) temp_room: Room,
 }
 
 impl HostFacts {
@@ -131,8 +148,135 @@ impl HostFacts {
             metadata_problems: metadata.problems,
             verified_metadata: metadata.verified,
             metadata_root,
+            build_room: build_room(&workspace_root()),
+            temp_room: Room::measure(&temp_dir(), 0),
         }
     }
+}
+
+/// The room under the build directory, with the bytes already in it: a
+/// warm directory needs only what a gate run adds, a cold one what a whole
+/// build writes ([`build_room_needed`]).
+fn build_room(workspace: &Path) -> Room {
+    let dir = build_dir(workspace);
+    let used = if dir.is_dir() { dir_size(&dir).0 } else { 0 };
+    Room::measure(&dir, used)
+}
+
+/// What the build directory's drive must have free: what a cold gate run
+/// writes less what is already there, but never less than what a warm run
+/// was measured to add — both with their margin.
+pub(crate) fn build_room_needed(used: u64) -> u64 {
+    BUILD_COLD_NEEDED
+        .saturating_sub(used)
+        .max(BUILD_WARM_NEEDED)
+}
+
+/// One line per room problem: a drive without room for what the gate
+/// writes there (summed when the build and temp directories share a
+/// drive), free space that cannot be read, a temp path too long to link
+/// under. Empty when the host has room.
+pub(crate) fn room_problems(build: &Room, temp: &Room) -> Vec<String> {
+    let mut lines = Vec::new();
+    let build_drive = drive_of(&build.path);
+    let temp_drive = drive_of(&temp.path);
+    let build_need = build_room_needed(build.used);
+    let shared = build_drive == temp_drive;
+    let fix_build = "`cargo xtask worktrees` lists every worktree's target/ and `--clean --merged` removes the merged ones', or set CARGO_TARGET_DIR to a drive with room";
+    let fix_temp = "set TEMP and TMP to a short directory on a drive with room (e.g. TEMP=D:\\w8t TMP=D:\\w8t)";
+    let unreadable = |room: &Room, why: &str, need: u64| {
+        format!(
+            "  - the free space under {} cannot be read ({why}), so nothing says {} has the {} the gate needs there; this check does not skip",
+            room.path,
+            drive_of(&room.path),
+            gb(need)
+        )
+    };
+    if shared {
+        let need = build_need.saturating_add(TEMP_ROOM_NEEDED);
+        match &build.free {
+            Err(why) => lines.push(unreadable(build, why, need)),
+            Ok(free) if *free < need => lines.push(format!(
+                "  - {build_drive} has {} free and the gate needs {} there: the build directory {} needs {} (it holds {} now) and the temp directory {}, where the test step's api-scratch test builds a worktree with cargo-semver-checks, needs {}; a drive that fills mid-run crashes rustc with an access violation or fails that test with os error 112, and neither names the disk. Free {} on {build_drive}; {fix_build}; or {fix_temp}",
+                gb(*free),
+                gb(need),
+                build.path,
+                gb(build_need),
+                gb(build.used),
+                temp.path,
+                gb(TEMP_ROOM_NEEDED),
+                gb_up(need - free)
+            )),
+            Ok(_) => {}
+        }
+    } else {
+        match &build.free {
+            Err(why) => lines.push(unreadable(build, why, build_need)),
+            Ok(free) if *free < build_need => lines.push(format!(
+                "  - {build_drive} has {} free and the gate needs {} there: the build directory {} holds {} and a cold gate run fills it to {} (a warm one adds up to {}), and a drive that fills mid-build crashes rustc with an access violation that names no disk. Free {} on {build_drive}; {fix_build}",
+                gb(*free),
+                gb(build_need),
+                build.path,
+                gb(build.used),
+                gb(BUILD_COLD_MEASURED),
+                gb(BUILD_WARM_MEASURED),
+                gb_up(build_need - free)
+            )),
+            Ok(_) => {}
+        }
+        match &temp.free {
+            Err(why) => lines.push(unreadable(temp, why, TEMP_ROOM_NEEDED)),
+            Ok(free) if *free < TEMP_ROOM_NEEDED => lines.push(format!(
+                "  - {temp_drive} has {} free and the test step needs {} there: its api-scratch test (facts::tests::the_api_step_reds_on_breaking_changes_in_a_scratch_copy) checks out a worktree under the temp directory {} (TMP, else TEMP) and builds it with cargo-semver-checks, {} at its measured peak, and a full drive fails it with os error 112 at step 5. {}, or free {} on {temp_drive}",
+                gb(*free),
+                gb(TEMP_ROOM_NEEDED),
+                temp.path,
+                gb(SEMVER_SCRATCH_MEASURED),
+                capitalised(fix_temp),
+                gb_up(TEMP_ROOM_NEEDED - free)
+            )),
+            Ok(_) => {}
+        }
+    }
+    let length = path_units(&temp.path);
+    if length > TEMP_PATH_MAX {
+        lines.push(format!(
+            "  - the temp directory {} is {length} characters long and the test step needs at most {TEMP_PATH_MAX}: its api-scratch test links build scripts under it at paths up to {SEMVER_SCRATCH_DEPTH} characters deeper, and link.exe fails with LNK1104 at step 5 on an output path of 260 characters or more (MAX_PATH). {}",
+            temp.path,
+            capitalised(fix_temp)
+        ));
+    }
+    lines
+}
+
+fn capitalised(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// The pre-flight's line about room when it passes: each directory, its
+/// drive's free bytes and what was demanded of them.
+pub(crate) fn room_pass_line(facts: &HostFacts) -> String {
+    let free = |room: &Room| match &room.free {
+        Ok(bytes) => gb(*bytes),
+        Err(_) => "?".to_string(),
+    };
+    format!(
+        "room: build directory {} on {} ({} free, {} needed, {} there now); temp directory {} on {} ({} free, {} needed, {} of at most {TEMP_PATH_MAX} characters)",
+        facts.build_room.path,
+        drive_of(&facts.build_room.path),
+        free(&facts.build_room),
+        gb(build_room_needed(facts.build_room.used)),
+        gb(facts.build_room.used),
+        facts.temp_room.path,
+        drive_of(&facts.temp_room.path),
+        free(&facts.temp_room),
+        gb(TEMP_ROOM_NEEDED),
+        path_units(&facts.temp_room.path)
+    )
 }
 
 /// Whether any of [`FACTS_CLONE_REFS`] resolves to a commit in the
@@ -284,6 +428,8 @@ pub(crate) fn preflight(facts: HostFacts) -> Result<(), String> {
             "  - neither origin/main nor main: the api step holds rdex/facts.recorded (rdex::facts' version history) to the copy this branch inherited from what was pushed and from what a green gate on main published, so without either there is nothing to compare with. Fetch or create main (`git fetch origin main:main`); this check does not skip",
         );
     }
+    let room_lines = room_problems(&facts.build_room, &facts.temp_room);
+    missing.extend(room_lines.iter().map(String::as_str));
     if missing.is_empty() {
         return Ok(());
     }
@@ -581,8 +727,21 @@ mod tests {
             metadata_problems: vec!["wdk.nupkg is missing from D:\\nowhere".to_string()],
             verified_metadata: 0,
             metadata_root: "D:\\nowhere".to_string(),
+            build_room: Room {
+                path: "D:\\wt\\target".to_string(),
+                free: Ok(0),
+                used: 0,
+            },
+            temp_room: Room {
+                path: format!("C:\\{}", "t".repeat(300)),
+                free: Ok(0),
+                used: 0,
+            },
         })
         .expect_err("nothing about this host can run the oracle");
+        assert!(err.contains("D: has 0.0 GB free"), "{err}");
+        assert!(err.contains("C: has 0.0 GB free"), "{err}");
+        assert!(err.contains("LNK1104"), "{err}");
         assert!(err.contains("the symbol store lacks"), "{err}");
         assert!(
             err.contains("the Windows metadata store D:\\nowhere is not the pinned one"),
@@ -626,6 +785,187 @@ mod tests {
         assert!(err.contains("no pefile"), "{err}");
         assert!(err.contains("pip install pefile==2024.8.26"), "{err}");
         assert!(err.contains("does not skip"), "{err}");
+    }
+
+    fn room(path: &str, free: u64, used: u64) -> Room {
+        Room {
+            path: path.to_string(),
+            free: Ok(free),
+            used,
+        }
+    }
+
+    /// Task HOSTGUARD: a build drive without room for what a cold gate run
+    /// writes is refused at the pre-flight, naming the drive, the free and
+    /// the needed bytes and the fix — never rustc dying of an access
+    /// violation half way through step 3.
+    #[test]
+    fn a_host_without_room_for_the_build_is_refused_by_drive_and_number() {
+        let free = BUILD_COLD_NEEDED - 1;
+        let err = preflight(HostFacts {
+            build_room: room("D:\\wt\\target", free, 0),
+            temp_room: room("E:\\t", u64::MAX, 0),
+            ..CAPABLE
+        })
+        .expect_err("a build drive short of room must not pass the pre-flight");
+        let line = err
+            .lines()
+            .find(|l| l.contains("the build directory"))
+            .unwrap_or_else(|| panic!("no build line: {err}"));
+        assert!(
+            line.starts_with(&format!(
+                "  - D: has {} free and the gate needs {} there",
+                gb(free),
+                gb(BUILD_COLD_NEEDED)
+            )),
+            "{line}"
+        );
+        assert!(line.contains("D:\\wt\\target"), "{line}");
+        assert!(line.contains("cargo xtask worktrees"), "{line}");
+        assert!(line.contains("CARGO_TARGET_DIR"), "{line}");
+        assert!(!err.contains("E: has"), "{err}");
+        // Exactly the threshold passes; a warm directory needs less, but
+        // never less than a warm run adds.
+        assert!(
+            preflight(HostFacts {
+                build_room: room("D:\\wt\\target", BUILD_COLD_NEEDED, 0),
+                temp_room: room("E:\\t", u64::MAX, 0),
+                ..CAPABLE
+            })
+            .is_ok()
+        );
+        assert_eq!(build_room_needed(0), BUILD_COLD_NEEDED);
+        assert_eq!(build_room_needed(u64::MAX), BUILD_WARM_NEEDED);
+        assert!(
+            preflight(HostFacts {
+                build_room: room("D:\\wt\\target", BUILD_WARM_NEEDED, BUILD_COLD_NEEDED),
+                temp_room: room("E:\\t", u64::MAX, 0),
+                ..CAPABLE
+            })
+            .is_ok()
+        );
+        assert!(
+            preflight(HostFacts {
+                build_room: room("D:\\wt\\target", BUILD_WARM_NEEDED - 1, BUILD_COLD_NEEDED),
+                temp_room: room("E:\\t", u64::MAX, 0),
+                ..CAPABLE
+            })
+            .is_err()
+        );
+    }
+
+    /// Task HOSTGUARD: the drive behind TMP/TEMP without room for
+    /// cargo-semver-checks' scratch is refused with the TEMP fix — the
+    /// failure that was "os error 112" in the api step's own test.
+    #[test]
+    fn a_host_without_room_for_the_api_scratch_is_refused_with_the_temp_fix() {
+        let err = preflight(HostFacts {
+            build_room: room("D:\\wt\\target", u64::MAX, 0),
+            temp_room: room("C:\\Users\\x\\AppData\\Local\\Temp", 1_700_000_000, 0),
+            ..CAPABLE
+        })
+        .expect_err("a temp drive short of room must not pass the pre-flight");
+        assert!(
+            err.contains(&format!(
+                "  - C: has 1.7 GB free and the test step needs {} there",
+                gb(TEMP_ROOM_NEEDED)
+            )),
+            "{err}"
+        );
+        assert!(err.contains("os error 112"), "{err}");
+        assert!(err.contains("TEMP=D:\\w8t TMP=D:\\w8t"), "{err}");
+        assert!(!err.contains("D: has"), "{err}");
+    }
+
+    /// When the build and temp directories share a drive, it must hold
+    /// both: each alone fits, the sum does not.
+    #[test]
+    fn a_shared_drive_must_hold_the_build_and_the_scratch_together() {
+        let free = BUILD_COLD_NEEDED + TEMP_ROOM_NEEDED - 1;
+        let err = preflight(HostFacts {
+            build_room: room("D:\\wt\\target", free, 0),
+            temp_room: room("D:\\w8t", free, 0),
+            ..CAPABLE
+        })
+        .expect_err("a drive that holds either but not both must not pass");
+        assert!(
+            err.contains(&format!(
+                "D: has {} free and the gate needs {} there",
+                gb(free),
+                gb(BUILD_COLD_NEEDED + TEMP_ROOM_NEEDED)
+            )),
+            "{err}"
+        );
+        assert_eq!(err.matches("  - D: has").count(), 1, "{err}");
+    }
+
+    /// Task HOSTGUARD: a temp directory too long to link under is refused
+    /// with its length and the limit; one character shorter passes.
+    #[test]
+    fn an_over_long_temp_path_is_refused_with_its_length() {
+        let at_limit = format!("D:\\{}", "t".repeat(TEMP_PATH_MAX - 3));
+        assert_eq!(path_units(&at_limit), TEMP_PATH_MAX);
+        assert!(
+            preflight(HostFacts {
+                temp_room: room(&at_limit, u64::MAX, 0),
+                ..CAPABLE
+            })
+            .is_ok()
+        );
+        let over = format!("{at_limit}t");
+        let err = preflight(HostFacts {
+            temp_room: room(&over, u64::MAX, 0),
+            ..CAPABLE
+        })
+        .expect_err("an over-long temp path must not pass the pre-flight");
+        assert!(
+            err.contains(&format!(
+                "is {} characters long and the test step needs at most {TEMP_PATH_MAX}",
+                TEMP_PATH_MAX + 1
+            )),
+            "{err}"
+        );
+        assert!(err.contains("LNK1104"), "{err}");
+        assert!(err.contains("TEMP=D:\\w8t TMP=D:\\w8t"), "{err}");
+    }
+
+    /// Free space that cannot be read is a refusal, not a pass.
+    #[test]
+    fn unreadable_free_space_is_refused() {
+        let err = preflight(HostFacts {
+            temp_room: Room {
+                path: "Q:\\t".to_string(),
+                free: Err("GetDiskFreeSpaceExW(Q:\\) failed".to_string()),
+                used: 0,
+            },
+            ..CAPABLE
+        })
+        .expect_err("unknown room must not pass");
+        assert!(
+            err.contains("the free space under Q:\\t cannot be read"),
+            "{err}"
+        );
+        assert!(err.contains("does not skip"), "{err}");
+    }
+
+    /// The real detection carries the room into the pre-flight: the build
+    /// directory is this workspace's (or CARGO_TARGET_DIR), the temp
+    /// directory is `std::env::temp_dir`'s, and both drives were read.
+    #[cfg(windows)]
+    #[test]
+    fn detect_measures_the_build_and_temp_drives() {
+        let facts = HostFacts::detect();
+        assert_eq!(
+            facts.build_room.path,
+            build_dir(&crate::util::workspace_root())
+                .display()
+                .to_string()
+        );
+        assert_eq!(facts.temp_room.path, temp_dir().display().to_string());
+        assert!(facts.build_room.free.is_ok(), "{:?}", facts.build_room);
+        assert!(facts.temp_room.free.is_ok(), "{:?}", facts.temp_room);
+        let line = room_pass_line(&facts);
+        assert!(line.starts_with("room: build directory "), "{line}");
     }
 
     /// Wave 6: a host without `cargo-semver-checks` cannot run the `api`

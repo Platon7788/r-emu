@@ -30,7 +30,12 @@
 //! host's capability an explicit, loud precondition instead of a silent
 //! subtraction from coverage.
 
-#![forbid(unsafe_code)]
+// `deny`, not `forbid`, since task HOSTGUARD: one FFI call (free disk space,
+// `gate/room.rs`, which std has no API for) carries its own
+// `#[expect(unsafe_code, reason = ...)]` and `// SAFETY:` argument, as the
+// owner's policy of 2026-09-23 asks. Every other line stays unsafe-free, and
+// the count stays greppable.
+#![deny(unsafe_code)]
 
 mod bench;
 mod class_eval;
@@ -46,6 +51,7 @@ mod guards;
 mod mutants;
 mod test_support;
 mod util;
+mod worktrees;
 
 use crate::bench::run_bench;
 use crate::class_eval::{run_class_eval, run_class_witness};
@@ -171,6 +177,13 @@ fn usage() {
          \x20           A finding is committed under rdex/tests/fuzz_regressions/.\n\
          \x20           Deliberately NOT part of `gate`: fuzzing is open-ended. The\n\
          \x20           gate replays the committed findings (tests/fuzz_regressions.rs).\n\
+         \x20 worktrees list every git worktree: branch, HEAD, whether main contains\n\
+         \x20           it, whether it is locked, and its target/ size, with a total.\n\
+         \x20             cargo xtask worktrees --clean <name>    one worktree's target/\n\
+         \x20             cargo xtask worktrees --clean --merged  every unlocked merged one\n\
+         \x20             cargo xtask worktrees --clean --main    the main checkout's\n\
+         \x20           A target/ whose cargo build lock is held is refused by name;\n\
+         \x20           nothing but a real target/ directory is ever removed.\n\
          \n\
          The pre-push hook in .githooks/ runs `cargo xtask gate`. Enable it with:\n\
          \x20 git config core.hooksPath .githooks"
@@ -207,6 +220,8 @@ fn main() -> ExitCode {
         Some("bench") => run_bench(&args[1..]),
         // `<target> --time <seconds>`, and `--jobs` and `--corpus`; task FUZZ.
         Some("fuzz") => run_fuzz(&args[1..]),
+        // `--clean <name>`, `--clean --merged`, `--clean --main`; task HOSTGUARD.
+        Some("worktrees") => crate::worktrees::run_worktrees(&args[1..]),
         // `--out`, `--only`, `--manual-slot`, `--no-cdb`, `--real <pid>`, `--write-spec`,
         // `--real-start <exe> [--arg a]... [--image <name>] [--label <l>]`; task DUMP-CORPUS.
         Some("dump-corpus") => crate::corpus::run::run_dump_corpus(&args[1..]),

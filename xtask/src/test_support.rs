@@ -3,6 +3,7 @@
 #![cfg(test)]
 
 use crate::gate::preflight::HostFacts;
+use crate::gate::room::Room;
 use crate::gate::steps::{GATE, Step};
 use std::path::{Path, PathBuf};
 
@@ -21,6 +22,8 @@ pub(crate) const CAPABLE: HostFacts = HostFacts {
     metadata_problems: Vec::new(),
     verified_metadata: 0,
     metadata_root: String::new(),
+    build_room: Room::PLENTY,
+    temp_room: Room::PLENTY,
 };
 
 /// A scratch metadata store under TEMP, removed on drop.
