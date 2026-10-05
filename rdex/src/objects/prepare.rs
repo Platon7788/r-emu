@@ -174,9 +174,12 @@ pub(crate) fn prepare_under(
     names.dedup_by_key(|n| n.0);
     let names = SpanNames(names);
     checkpoint.check()?;
-    functions.sort_by_key(|f| (f.start, f.owner));
+    // Every module's functions in one order. A plain `sort_by_key` of them
+    // measured **73.6 ms** on the latency fixture, whose images include a
+    // 348 MB Chromium one, and a sort has no place to ask the probe (task K2
+    // stage GREEN part 2).
+    let mut functions = sorted_under(functions, |f| (f.start, f.owner), checkpoint)?;
     functions.dedup_by_key(|f| f.start);
-    checkpoint.check()?;
     checkpoint.check()?;
     let mut budget = Budget::new(MAX_FLOW_STEPS);
     let mut refusals = Vec::new();
@@ -197,6 +200,55 @@ pub(crate) fn prepare_under(
     mark_destructor_stores(&mut prepared, code, checkpoint, &mut budget, &mut refusals)?;
     prepared.refusals = refusals;
     Ok(prepared)
+}
+
+/// How many items [`sorted_under`] sorts, and how many it merges, between two
+/// asks of the cancel probe: 16,384. Sorting that many `FunctionSpan`s is
+/// microseconds; the ask is one atomic load.
+const SORT_CHUNK: usize = 1 << 14;
+
+/// `items` sorted by `key`, asking `checkpoint` every [`SORT_CHUNK`] items: a
+/// bottom-up merge sort, because `slice::sort_by_key` is one stretch of work
+/// the probe never sees and the census's function list is as long as the
+/// modules make it (task K2 stage GREEN part 2).
+///
+/// Stable, as `sort_by_key` is: equal keys keep their order, so the dedup
+/// after it drops the same duplicates.
+fn sorted_under<T: Copy, K: Ord>(
+    mut items: Vec<T>,
+    key: impl Fn(&T) -> K,
+    checkpoint: &Checkpoint<'_>,
+) -> Result<Vec<T>, Cancelled> {
+    for part in items.chunks_mut(SORT_CHUNK) {
+        checkpoint.check()?;
+        part.sort_by_key(&key);
+    }
+    let mut buffer: Vec<T> = Vec::with_capacity(items.len());
+    let mut width = SORT_CHUNK;
+    while width < items.len() {
+        buffer.clear();
+        let mut at = 0;
+        while at < items.len() {
+            checkpoint.check()?;
+            let mid = (at + width).min(items.len());
+            let end = (at + 2 * width).min(items.len());
+            let (mut i, mut j) = (at, mid);
+            while i < mid || j < end {
+                // The left run wins a tie, which is what keeps this stable.
+                if j >= end || (i < mid && key(&items[i]) <= key(&items[j])) {
+                    buffer.push(items[i]);
+                    i += 1;
+                } else {
+                    buffer.push(items[j]);
+                    j += 1;
+                }
+            }
+            at = end;
+        }
+        std::mem::swap(&mut items, &mut buffer);
+        width *= 2;
+    }
+    Ok(items)
 }
 
 /// Where each section came from: `(the section's first byte, its module's
@@ -1309,6 +1361,42 @@ mod tests {
             plain,
             vt,
         }
+    }
+
+    /// [`sorted_under`] is `sort_by_key` broken into pieces: the same order,
+    /// stable, over every length around its chunk boundary, and it answers
+    /// `Cancelled` when the probe does.
+    #[test]
+    fn a_sort_in_pieces_is_the_sort_it_replaces() {
+        // `(key, the order it came in)`, so stability is visible.
+        let make = |n: usize| -> Vec<(u32, u32)> {
+            (0..n)
+                .map(|i| {
+                    let k = ((i as u64 * 2_654_435_761) % 97) as u32;
+                    (k, i as u32)
+                })
+                .collect()
+        };
+        for n in [
+            0usize,
+            1,
+            SORT_CHUNK - 1,
+            SORT_CHUNK,
+            SORT_CHUNK + 1,
+            2 * SORT_CHUNK,
+            3 * SORT_CHUNK + 7,
+        ] {
+            let items = make(n);
+            let mut want = items.clone();
+            want.sort_by_key(|&(k, _)| k);
+            let got = sorted_under(items, |&(k, _)| k, &Checkpoint::never()).unwrap();
+            assert_eq!(got, want, "n = {n}");
+        }
+        // A probe that says `true` stops it; nothing is answered in part.
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let probe = crate::cancel::probe_from_flag(flag);
+        let checkpoint = Checkpoint::new(Some(&probe));
+        assert!(sorted_under(make(3 * SORT_CHUNK), |&(k, _)| k, &checkpoint).is_err());
     }
 
     /// A section the memory does not supply whole: the scan stops at the

@@ -414,12 +414,14 @@ fn module_types(
         let functions = match FunctionMap::of_mapped_memory_with(code, base, Some(&types), &maps) {
             Ok(map) => {
                 // The map's own last ask is inside its fingerprint; taking the
-                // spans out of it, and freeing it again, are this loop's work
-                // (the measured 43 ms and 81 ms stretches, task K2 stage GREEN
-                // part 2).
+                // spans out of it is this loop's work, and **freeing it** was
+                // 81 ms of one stretch on mshtml — hundreds of thousands of
+                // small allocations, measured in task K2 stage GREEN part 2.
+                // `release` is what that is for: on a call with a probe the
+                // free happens on the reaper thread, not this one.
                 checkpoint.check()?;
                 let spans = function_spans(&map);
-                map.dropped_under(checkpoint);
+                checkpoint.release(map);
                 spans
             }
             Err(error) if crate::cancel::is_cancelled(&error) => return Err(Cancelled),

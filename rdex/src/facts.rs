@@ -232,7 +232,7 @@
 //!   halves) or a [`Wow64ContextRefusal`] whose `code()` is one of
 //!   `PE0200`..`PE0212`. All three are `#[non_exhaustive]`. The census asks
 //!   it for each world's stack pointer, and a world it refuses carries the
-//!   refusal's sentence as [`ThreadRoots`]`::no_context`, which leads the
+//!   refusal itself as [`ThreadRoots`]`::no_context`, whose sentence leads the
 //!   `PE0191` message.
 //! * **What is not in it:** the test hook `cancel::reaper_backlog`
 //!   (`#[doc(hidden)]`, task R8 fix round 3: not a supported item, no facts

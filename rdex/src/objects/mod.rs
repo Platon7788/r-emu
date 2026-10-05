@@ -167,6 +167,12 @@ pub struct VftableHead {
 
 impl VftableHead {
     /// A complete class's only vftable, at offset 0.
+    ///
+    /// `width` is a pointer's width in the world the class belongs to, 4 or 8.
+    /// A head of any other width is refused by name
+    /// ([`census`] reports a `PE0194`) and no word is matched against it; it
+    /// used to reach the scan's word reader and panic there (task K2 stage
+    /// GREEN part 2).
     #[must_use]
     pub fn primary(head: u64, width: u8) -> Self {
         Self {
@@ -347,6 +353,12 @@ pub struct Prepared {
 
 impl Prepared {
     /// A catalog of heads, with no stores, sections or functions.
+    ///
+    /// Every field above is public, so a caller gathering the census's inputs
+    /// itself fills in the rest by assignment; this type is
+    /// `#[non_exhaustive]`, so it cannot be written as a struct literal
+    /// outside rdex. [`ImageSpan::new`] and [`VptrStore::new`] build the two
+    /// parts that have no other constructor.
     #[must_use]
     pub fn from_heads(heads: Vec<VftableHead>) -> Self {
         Self {
@@ -782,10 +794,12 @@ const TAIL: usize = 12;
 const SUPPRESSED_LISTED: usize = 64;
 
 /// How much of a captured range the vptr scan reads between two asks of the
-/// cancel probe: 1 MiB. At the measured 44 to 152 MiB/s of the census that is
-/// 7 to 23 ms a chunk, well inside the 100 ms bound, and the ask itself is one
-/// atomic load per megabyte read.
-const SCAN_POLL_BYTES: u64 = 1 << 20;
+/// cancel probe: 256 KiB. At the measured 44 to 152 MiB/s of the census that is
+/// 2 to 6 ms a chunk (1 MiB measured 26 ms on the latency fixture, where the
+/// scan reads every captured range at both widths), well inside the 100 ms
+/// bound even on a host running the rest of the suite, and the ask itself is
+/// one atomic load per 256 KiB read.
+const SCAN_POLL_BYTES: u64 = 1 << 18;
 
 /// The bytes above a return address slot that still belong to the frame
 /// below it on x64: the four-register home space the caller leaves, where a
@@ -1426,9 +1440,10 @@ struct Analysis<'a> {
     prepared: &'a Prepared,
     code: &'a dyn MemoryTrait,
     sections: &'a prepare::CodeSpans<'a>,
-    /// The executable ranges the dump and the module files do not supply
-    /// whole ([`Prepared::unread_code`]): a return address in one is a frame
-    /// in code the census never read, so nothing at or past it is known.
+    /// The code the census never read ([`Prepared::unread_code`]): an
+    /// executable range the dump and the module files do not supply whole, or
+    /// a module the preparation ceiling cut. A return address in one is a
+    /// frame in code the census never read, so nothing at or past it is known.
     unread: &'a SpanSet,
     /// Function start → the heads it stores, for the functions whose
     /// extent the map measured.
@@ -1769,9 +1784,11 @@ struct Lifecycle {
     stores_short: bool,
     /// A stack was read in part: a thread may hold an object unseen.
     stacks_short: bool,
-    /// Some executable section was not read whole (`PE0195`), so a head may
-    /// be stored in code the census never saw: "no store of this head" is
-    /// then no answer, and the frames decide.
+    /// Some code was not read: an executable section the dump and the module
+    /// files do not supply whole (`PE0195`), or a module the preparation
+    /// ceiling cut (`PE0194`). A head may then be stored in code the census
+    /// never saw, so "no store of this head" is no answer and the frames
+    /// decide.
     code_unread: bool,
     /// The heads with a store in an executable section.
     stored: HashSet<u64>,
@@ -1870,7 +1887,11 @@ impl Lifecycle {
         };
         let mut stride = checkpoint.stride(256);
         for s in stacks {
-            stride.tick();
+            // One ask before each stack, so a dump of many short stacks is
+            // asked about as often as one of a few long ones.
+            if stride.tick() {
+                return Err(crate::cancel::Cancelled);
+            }
             life.frames
                 .push(analysis.stack(s, &span_heads, &mut stride)?);
         }

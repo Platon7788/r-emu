@@ -412,8 +412,10 @@ pub(crate) fn expected_state(o: &LiveObject) -> &'static str {
     }
 }
 
-/// The proof rdex attaches when a thread's stack pointer is missing and it
-/// could not decide construction or destruction.
+/// The proof rdex attaches when a thread holds the object and it could not
+/// decide construction or destruction: a stack pointer the dump does not
+/// hold, a ceiling, a frame no entry names, threads that disagree, or code
+/// the dump does not hold — not the first of those alone.
 pub(crate) const LIFECYCLE_UNKNOWN: &str = "object.lifecycle.unknown";
 
 /// Whether `o`'s state is set apart rather than judged against `want`:

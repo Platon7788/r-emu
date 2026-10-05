@@ -657,9 +657,9 @@ pub const HEAP_WORK: super::work::Linear = super::work::Linear {
 /// 2.67 MiB.
 ///
 /// The bound is 500 ns per byte: twice the worst a loaded host showed, so
-/// host noise does not fail it, and about six times the measured cost, so a
-/// regression of that size does. The allocation bounds above this call are
-/// the tight ones.
+/// host noise does not fail it, and about five times the measured cost (six
+/// before the re-measurement above), so a regression of that size does. The
+/// allocation bounds above this call are the tight ones.
 pub const OBJECTS_WORK: super::work::Linear = super::work::Linear {
     per_unit: std::time::Duration::from_nanos(500),
     base: std::time::Duration::from_millis(1),
