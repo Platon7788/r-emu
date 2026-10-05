@@ -482,7 +482,7 @@ __declspec(noinline) void start_lifecycle_threads() {
  * the shapes are whatever MSVC makes of ordinary C++, and which mechanism
  * each build produced is read from its disassembly, not assumed. */
 
-HANDLE g_red_ready[8];
+HANDLE g_red_ready[10];
 
 /* Signal `ready` and wait forever: the frames below this one are parked. */
 __declspec(noinline) void park_here(HANDLE ready) {
@@ -992,6 +992,98 @@ static Chain poly12_chain[] = {{"Poly12"}};
 static Chain copied13_chain[] = {{"Copied13"}};
 static Chain owner13_chain[] = {{"Owner13"}};
 
+/* ---- Task K2, fix round G4: the second review's counter-examples ------- */
+
+/* 14. (M-3) A virtual f(int flags) that tests its low bit and calls a
+ * function, in a slot before the virtual destructor: it is not the deleting
+ * destructor, and must not take the destructor's place as the walk's seed.
+ * The thread parks inside ~Steal14 while deleting a Stolen14. Truth: in
+ * destruction. */
+volatile int g_steal14;
+__declspec(noinline) int steal14_g() { return g_steal14 + 14; }
+
+struct Steal14 {
+    static const char *const kName;
+    virtual void f(int flags) {
+        if (flags & 1) g_steal14 = steal14_g();
+    }
+    virtual ~Steal14();
+    volatile int s = 14;
+};
+const char *const Steal14::kName = "Steal14";
+
+struct Stolen14 : Steal14 {
+    static const char *const kName;
+    ~Stolen14() { t = 0; }
+    volatile int t = 4;
+};
+const char *const Stolen14::kName = "Stolen14";
+
+volatile DWORD g_steal_tid;
+
+__declspec(noinline) Steal14::~Steal14() {
+    if (g_steal_tid && GetCurrentThreadId() == g_steal_tid) {
+        live_as(static_cast<const Stolen14 *>(this), "heap", "in_destruction", "referenced", nullptr, -1);
+        park_here(g_red_ready[8]);
+    }
+    s = 0;
+}
+
+DWORD WINAPI steal_thread(void *arg) {
+    g_steal_tid = GetCurrentThreadId();
+    delete static_cast<Steal14 *>(arg);
+    return 0;
+}
+
+/* 15. (I-3) A COM-style structure: a reference count of 2, then two members
+ * of a class with two vfptrs. The shape of a new[] block of two elements;
+ * the class is never allocated by new[]. Truth: the members, embedded. */
+struct IA15 {
+    static const char *const kName;
+    virtual ~IA15() {}
+    virtual int a() const { return 1; }
+};
+const char *const IA15::kName = "IA15";
+
+struct IB15 {
+    static const char *const kName;
+    virtual ~IB15() {}
+    virtual int b() const { return 2; }
+};
+const char *const IB15::kName = "IB15";
+
+struct CFoo15 : IA15, IB15 {
+    static const char *const kName;
+    int a() const override { return 3; }
+    int b() const override { return 4; }
+};
+const char *const CFoo15::kName = "CFoo15";
+
+int vfptrs_of(const CFoo15 *p, ULONG_PTR *out) {
+    out[0] = offset_of(p, static_cast<const IA15 *>(p));
+    out[1] = offset_of(p, static_cast<const IB15 *>(p));
+    return 2;
+}
+
+struct Com15 {
+    ULONG cRef = 2;
+    CFoo15 a;
+    CFoo15 b;
+};
+
+__declspec(noinline) void make_com15() {
+    Com15 *c = new Com15();
+    kept[kept_count++] = c;
+    live_as(&c->a, "embedded", "live", "embedded", c, -1);
+    live_as(&c->b, "embedded", "live", "embedded", c, -1);
+}
+
+static Chain steal14_chain[] = {{"Steal14"}};
+static Chain stolen14_chain[] = {{"Stolen14", "Steal14"}};
+static Chain ia15_chain[] = {{"IA15"}};
+static Chain ib15_chain[] = {{"IB15"}};
+static Chain cfoo15_chain[] = {{"CFoo15", "IA15"}, {"CFoo15", "IB15"}};
+
 static Chain base2_chain[] = {{"Base2"}};
 static Chain widget2_chain[] = {{"Widget2", "Base2"}};
 static Chain phase2_chain[] = {{"Phase2"}};
@@ -1030,6 +1122,11 @@ __declspec(noinline) void red_vftables() {
     vftables_of<Poly12>(poly12_chain);
     vftables_of<Copied13>(copied13_chain);
     vftables_of<Owner13>(owner13_chain);
+    vftables_of<Steal14>(steal14_chain);
+    vftables_of<Stolen14>(stolen14_chain);
+    vftables_of<IA15>(ia15_chain);
+    vftables_of<IB15>(ib15_chain);
+    vftables_of<CFoo15>(cfoo15_chain);
 }
 
 /* One thread at a time: started, parked, then the next. */
@@ -1057,6 +1154,9 @@ __declspec(noinline) void start_red_threads() {
     start_one(switch_thread, nullptr, 6);
     Later11 *late = new Later11();
     start_one(late_thread, late, 7);
+    /* Task K2, fix round G4. */
+    Stolen14 *stolen = new Stolen14();
+    start_one(steal_thread, stolen, 8);
 }
 
 /* The heap cases: the array of Cells with their members, the Holder3, and
@@ -1069,6 +1169,8 @@ __declspec(noinline) void make_red_heap() {
     /* Task K2, fix round G3. */
     make_counted12();
     make_owner13();
+    /* Task K2, fix round G4. */
+    make_com15();
 }
 
 __declspec(noinline) int park_in_this_frame(int (*park)(void)) {
