@@ -57,22 +57,31 @@
 //!   any class). The live record is the dump's state; the freed one is
 //!   superseded and left out of the stale accounting and of "freed reported
 //!   live" (`Stale::reused`);
-//! - **a lifecycle rdex could not decide**: an object reported `live` with
-//!   `object.lifecycle.unknown` whose truth state is `in_construction` or
-//!   `in_destruction` is neither right nor wrong (`lifecycle_unknown`) —
-//!   **only when a census refusal names the thread the truth parked with it**
-//!   (`PE0191` or `PE0197`, subject `thread <id> …`; task K2 fix round G3,
-//!   the re-review's I6: any `PE0191`/`PE0194`/`PE0195` anywhere used to
-//!   excuse every unknown lifecycle in the dump). Without such a refusal it
-//!   is wrong, and a violation at every tier. Any other state reported for
-//!   such an object is judged as usual.
+//!
+//! **The lifecycle is judged apart from the identity** (task K2 fix round
+//! G5, ruling R2; it replaced G3/G4's excusal of an unknown lifecycle by a
+//! refusal naming the thread). The identity above is the object's state in
+//! memory (`live`, `stale`, `embedded`, `array_element`): a truth object a
+//! thread is constructing is `live` there. Its lifecycle, at each truth
+//! object's start:
+//!
+//! - **`live` on a `complete` basis is held to 100%**: one for an object the
+//!   truth has in construction or destruction is a violation, whatever the
+//!   identity's tier; and `live` on an incomplete basis is a violation
+//!   wherever it is (rdex must never say it);
+//! - `in_construction` / `in_destruction` are hypotheses (ruling L1): their
+//!   precision is counted, per basis, never a failure;
+//! - `unknown` is counted, by each reason the census gave;
+//! - and **a floor**: a full-memory dump in which no object at all is `live`
+//!   on a complete basis fails ([`LIFECYCLE_FLOOR`]) — a census that never
+//!   certifies would meet the 100% bar by saying nothing.
 //!
 //! The census's own refusals (`crefusal`, `PE0190`..`PE0197`) are counted
 //! by code. Only `PE0190`..`PE0194` can explain finding nothing
 //! ([`CENSUS_REFUSALS`]): `PE0195` names code the census could not read,
 //! `PE0196` the objects its two copy-versus-instance rules withheld and
-//! `PE0197` the lifecycles it left undecided, and none excuses an empty
-//! census.
+//! `PE0197` the lifecycles it left undecided or its certificates' reasons,
+//! and none excuses an empty census.
 //!
 //! **Recall has a floor** (fix round G3, I6): on a full-memory dump every
 //! location's truth objects compared must all be found
@@ -105,10 +114,6 @@ pub(crate) struct Recall {
     pub found: usize,
     /// Of `found`, in the state the truth gives them.
     pub state_right: usize,
-    /// Of `found`, reported `live` with `object.lifecycle.unknown` for an
-    /// object the truth has in construction or destruction: the state not
-    /// judged.
-    pub lifecycle_unknown: usize,
     /// Of `found`, the class named exactly.
     pub class_exact: usize,
     /// Of `found`, "at least" a class of the object's destructor chain.
@@ -134,9 +139,6 @@ pub(crate) struct Precision {
     /// Stale objects at no address the truth knows (a dead stack frame's
     /// temporaries, the CRT's remains): not judged.
     pub unjudged: usize,
-    /// `live` with `object.lifecycle.unknown` for an object the truth has
-    /// in construction or destruction: not judged.
-    pub lifecycle_unknown: usize,
 }
 
 impl Precision {
@@ -151,7 +153,6 @@ impl Precision {
         self.right += q.right;
         self.wrong += q.wrong;
         self.unjudged += q.unjudged;
-        self.lifecycle_unknown += q.lifecycle_unknown;
     }
 }
 
@@ -175,6 +176,44 @@ pub(crate) struct Stale {
     pub as_other: BTreeMap<String, usize>,
     /// Not reported, or only as an unverified word.
     pub missed: usize,
+}
+
+/// The lifecycles of one dump's census against its truth (task K2 fix
+/// round G5, ruling R2).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct LifecycleJudged {
+    /// Census objects of the truth's width `live` on a complete basis,
+    /// anywhere: what the floor reads.
+    pub live_complete_any: usize,
+    /// At truth objects' starts, `live` on a complete basis: judged, and
+    /// right (the truth has the object neither in construction nor in
+    /// destruction). Held to 100%.
+    pub live_judged: usize,
+    pub live_right: usize,
+    /// `live` on an incomplete basis, anywhere: forbidden.
+    pub live_incomplete: usize,
+    /// `in_construction` / `in_destruction`, by `<state>:<basis>`, at truth
+    /// objects' starts: `(right, judged)`.
+    pub phase: BTreeMap<String, (usize, usize)>,
+    /// `unknown` at truth objects' starts.
+    pub unknown: usize,
+    /// Census objects of the truth's width, any where, not `live` on a
+    /// complete basis, by each reason they carry (one object under each).
+    pub reasons: BTreeMap<String, usize>,
+    /// The truth's objects in construction or destruction that were found,
+    /// by `<truth state> -> <census lifecycle>`.
+    pub mid_truth: BTreeMap<String, usize>,
+    /// Each `live` the 100% bar refuses: its address and why.
+    pub wrong_at: Vec<String>,
+    /// The `cundecided` lines: the objects the census listed as undecided.
+    pub undecided_listed: usize,
+}
+
+impl LifecycleJudged {
+    /// `live` on a complete basis that the truth refutes.
+    pub(crate) fn live_wrong(&self) -> usize {
+        self.live_judged - self.live_right
+    }
 }
 
 /// The census of one dump against its truth.
@@ -250,10 +289,8 @@ pub(crate) struct CensusReport {
     /// Each truth object compared and not found: its address, class,
     /// storage and state.
     pub missed_at: Vec<String>,
-    /// Reports `live` with `object.lifecycle.unknown` for an object the
-    /// truth has mid-lifecycle, with no census refusal naming the thread the
-    /// truth parked with it: judged wrong, and each a violation.
-    pub lifecycle_unexcused: Vec<String>,
+    /// The lifecycles, judged apart from the identity (fix round G5).
+    pub lifecycle: LifecycleJudged,
     /// The starts of the reports judged right at a truth object's start,
     /// with their tiers: what the flip injections change.
     pub right_at: Vec<(u64, String)>,
@@ -324,8 +361,10 @@ impl CensusReport {
     ///   tier's precision (state and class) below 99.5%;
     /// - a freed object reported live at the observed or proven tier;
     /// - a decoy reported as an object at the observed or proven tier;
-    /// - a lifecycle set apart as unknown with no census refusal naming the
-    ///   thread the truth parked with the object (fix round G3);
+    /// - a `live` lifecycle on a complete basis the truth refutes, and a
+    ///   `live` lifecycle on an incomplete basis (fix round G5);
+    /// - in a full-memory dump, no object `live` on a complete basis
+    ///   ([`LIFECYCLE_FLOOR`]);
     /// - in a full-memory dump, any location whose compared truth objects
     ///   are not all found (more than [`RECALL_TOLERANCE`] missed);
     /// - none of the compared truth objects found, unless a census refusal
@@ -384,11 +423,20 @@ impl CensusReport {
                 self.decoys_as_objects
             ));
         }
-        if !self.lifecycle_unexcused.is_empty() {
+        let life = &self.lifecycle;
+        if life.live_wrong() > 0 || life.live_incomplete > 0 {
             v.push(format!(
-                "{} lifecycle(s) set apart as unknown with no census refusal naming the thread parked with the object: {:?}",
-                self.lifecycle_unexcused.len(),
-                self.lifecycle_unexcused
+                "{} live lifecycle(s) on a complete basis wrong of {} judged (the method requires 100%), {} live on an incomplete basis (never allowed): {:?}",
+                life.live_wrong(),
+                life.live_judged,
+                life.live_incomplete,
+                life.wrong_at
+            ));
+        }
+        if full_memory && self.found() > 0 && life.live_complete_any == 0 {
+            v.push(format!(
+                "{LIFECYCLE_FLOOR} no object is live on a complete basis; the reasons given: {:?}",
+                life.reasons
             ));
         }
         if full_memory && !self.t_foreign_empty && self.foreign_at.len() != self.descriptors {
@@ -448,69 +496,40 @@ pub(crate) const RECALL_FLOOR: &str = "recall below its floor:";
 /// tier has none.
 pub(crate) const OBSERVED_PRECISION_FLOOR: f64 = 0.995;
 
-/// The state rdex should report for a truth object.
+/// How a lifecycle-floor violation begins: what the `strip-thread-list`
+/// and `zero-thread-context` injections look for (fix round G5).
+pub(crate) const LIFECYCLE_FLOOR: &str = "lifecycle certificate below its floor:";
+
+/// The identity rdex should report for a truth object: its state in memory
+/// (fix round G5, ruling R2 — one a thread is constructing is `live` there;
+/// its lifecycle is [`expected_lifecycle`]).
 pub(crate) fn expected_state(o: &LiveObject) -> &'static str {
-    match (o.state.as_str(), o.storage.as_str()) {
-        ("in_construction", _) => "in_construction",
-        ("in_destruction", _) => "in_destruction",
-        (_, "embedded") => "embedded",
-        (_, "array") => "array_element",
+    match o.storage.as_str() {
+        "embedded" => "embedded",
+        "array" => "array_element",
         _ => "live",
     }
 }
 
-/// The proof rdex attaches when a thread holds the object and it could not
-/// decide construction or destruction: a stack pointer the dump does not
-/// hold, a ceiling, a frame no entry names, threads that disagree, or code
-/// the dump does not hold — not the first of those alone.
-pub(crate) const LIFECYCLE_UNKNOWN: &str = "object.lifecycle.unknown";
-
-/// Whether `o` is reported `live` with [`LIFECYCLE_UNKNOWN`] for an object
-/// the truth has in construction or destruction: set apart rather than
-/// judged when [`lifecycle_excused`] says a refusal names its thread.
-pub(crate) fn lifecycle_not_judged(o: &CensusObject, want: &str) -> bool {
-    o.state == "live"
-        && matches!(want, "in_construction" | "in_destruction")
-        && o.proofs.iter().any(|p| p == LIFECYCLE_UNKNOWN)
-}
-
-/// The `(thread, start)` pairs the census's `cundecided` lines list: the
-/// objects each thread left `object.lifecycle.unknown` (fix round G4, I-5 —
-/// a refusal naming the thread used to excuse every object of the dump).
-pub(crate) fn undecided_by_thread(undecided: &[(Option<u32>, u64)]) -> BTreeSet<(u32, u64)> {
-    undecided
-        .iter()
-        .filter_map(|&(thread, start)| thread.map(|t| (t, start)))
-        .collect()
-}
-
-/// Whether `o`'s unknown lifecycle is excused: [`lifecycle_not_judged`],
-/// and the census lists the object among those the thread the truth parked
-/// with it left undecided.
-pub(crate) fn lifecycle_excused(
-    o: &CensusObject,
-    truth: &LiveObject,
-    named: &BTreeSet<(u32, u64)>,
-) -> bool {
-    lifecycle_not_judged(o, expected_state(truth))
-        && truth.thread != 0
-        && named.contains(&(truth.thread, o.start))
+/// The lifecycle the truth gives an object: `in_construction`,
+/// `in_destruction` or `live`.
+pub(crate) fn expected_lifecycle(o: &LiveObject) -> &'static str {
+    match o.state.as_str() {
+        "in_construction" => "in_construction",
+        "in_destruction" => "in_destruction",
+        _ => "live",
+    }
 }
 
 /// `o`'s tier with its `object.reach.*` proofs removed, by rdex's own rule
 /// (`tier_of` in `rdex/src/objects/mod.rs`). The proven rule reads MI
-/// consistency, the vfptr count, a context proof, lifecycle and an unbounded
-/// stack, never a reach proof, so a proven object stays proven; otherwise an
-/// unbounded stack object is a candidate, two proofs or more are observed,
-/// and one is a candidate.
+/// consistency, the vfptr count, a context proof and an unbounded stack,
+/// never a reach proof (nor, since fix round G5, the lifecycle), so a
+/// proven object stays proven; otherwise an unbounded stack object is a
+/// candidate, two proofs or more are observed, and one is a candidate.
 pub(crate) fn tier_without_reach(o: &CensusObject) -> &'static str {
     if o.tier == "proven" {
         return "proven";
-    }
-    // Ruling L1 (fix round G3): a lifecycle state is a candidate whatever
-    // it holds.
-    if matches!(o.state.as_str(), "in_construction" | "in_destruction") {
-        return "candidate";
     }
     let proofs: Vec<&String> = o
         .proofs
@@ -531,7 +550,6 @@ enum Outcome {
     Right,
     Wrong(String),
     Unjudged,
-    Lifecycle,
 }
 
 impl Precision {
@@ -541,8 +559,62 @@ impl Precision {
             Outcome::Right => self.right += 1,
             Outcome::Wrong(_) => self.wrong += 1,
             Outcome::Unjudged => self.unjudged += 1,
-            Outcome::Lifecycle => self.lifecycle_unknown += 1,
         }
+    }
+}
+
+/// The lifecycle of `o`, reported at `truth`'s start, against the truth's
+/// (fix round G5): `live` on a complete basis must be right; the phases are
+/// counted per basis; `unknown` is counted.
+fn judge_lifecycle(j: &mut LifecycleJudged, o: &CensusObject, truth: &LiveObject) {
+    let want = expected_lifecycle(truth);
+    let Some(life) = &o.lifecycle else {
+        if want != "live" {
+            *j.mid_truth
+                .entry(format!("{want} -> (no lifecycle: {})", o.state))
+                .or_default() += 1;
+        }
+        return;
+    };
+    if want != "live" {
+        let basis = if life.complete {
+            "complete"
+        } else {
+            "incomplete"
+        };
+        *j.mid_truth
+            .entry(format!("{want} -> {}:{basis}", life.state))
+            .or_default() += 1;
+    }
+    match life.state.as_str() {
+        "live" if life.complete => {
+            j.live_judged += 1;
+            if want == "live" {
+                j.live_right += 1;
+            } else if j.wrong_at.len() < MAX_LISTED {
+                j.wrong_at.push(format!(
+                    "{:#x} live:complete ({}) for a {want} {} (thread {})",
+                    o.start, o.tier, truth.class, truth.thread
+                ));
+            }
+        }
+        "in_construction" | "in_destruction" => {
+            let basis = if life.complete {
+                "complete"
+            } else {
+                "incomplete"
+            };
+            let e = j
+                .phase
+                .entry(format!("{}:{basis}", life.state))
+                .or_default();
+            e.1 += 1;
+            if life.state == want {
+                e.0 += 1;
+            }
+        }
+        "unknown" => j.unknown += 1,
+        _ => {}
     }
 }
 
@@ -562,7 +634,7 @@ pub(crate) fn census(f: &Facts, t: &Truth) -> CensusReport {
     for (code, _) in &c.refusals {
         *r.refusals.entry(code.clone()).or_default() += 1;
     }
-    let named = undecided_by_thread(&c.undecided);
+    r.lifecycle.undecided_listed = c.undecided.len();
     r.t_foreign_empty = t.foreign.is_empty();
     // The witness's own executable, by file name: the subject of a PE0190
     // is the module's path.
@@ -654,8 +726,6 @@ pub(crate) fn census(f: &Facts, t: &Truth) -> CensusReport {
         let want = expected_state(o);
         if found.state == want {
             rec.state_right += 1;
-        } else if lifecycle_excused(found, o, &named) {
-            rec.lifecycle_unknown += 1;
         }
         match (class_name(found.class_vftable), found.exactness.as_str()) {
             (Some(name), "exact") if name == o.class => rec.class_exact += 1,
@@ -733,6 +803,27 @@ pub(crate) fn census(f: &Facts, t: &Truth) -> CensusReport {
         .filter(|o| o.width == width && o.state != "unverified")
     {
         let ablated = tier_without_reach(o);
+        // The lifecycle, wherever the object is (fix round G5): what the
+        // floor and the never-on-an-incomplete-basis rule read.
+        if let Some(life) = &o.lifecycle {
+            if life.live_complete() {
+                r.lifecycle.live_complete_any += 1;
+            } else {
+                for reason in &life.reasons {
+                    *r.lifecycle.reasons.entry(reason.clone()).or_default() += 1;
+                }
+                if life.state == "live" {
+                    r.lifecycle.live_incomplete += 1;
+                    if r.lifecycle.wrong_at.len() < MAX_LISTED {
+                        r.lifecycle.wrong_at.push(format!(
+                            "{:#x} live on an incomplete basis ({})",
+                            o.start,
+                            life.reasons.join("+")
+                        ));
+                    }
+                }
+            }
+        }
         *r.reach_tier_moves
             .entry(format!("{}->{ablated}", o.tier))
             .or_default() += 1;
@@ -776,26 +867,14 @@ pub(crate) fn census(f: &Facts, t: &Truth) -> CensusReport {
         let outcome = if let Some(truth) = at_truth {
             let want = expected_state(truth);
             truth_said = format!("{want} {} ({})", truth.class, truth.storage);
-            if lifecycle_not_judged(o, want) && !lifecycle_excused(o, truth, &named) {
-                if r.lifecycle_unexcused.len() < MAX_LISTED {
-                    r.lifecycle_unexcused.push(format!(
-                        "{:#x} {} (thread {})",
-                        o.start, truth.class, truth.thread
-                    ));
-                }
-                Outcome::Wrong(format!(
-                    "{} with object.lifecycle.unknown for a {want} object, its thread named by no refusal",
-                    o.state
-                ))
-            } else if o.state != want && !lifecycle_not_judged(o, want) {
+            judge_lifecycle(&mut r.lifecycle, o, truth);
+            if o.state != want {
                 Outcome::Wrong(format!("{} for a {want} object", o.state))
             } else if let Some(why) = class_judged(o, &truth.class) {
                 Outcome::Wrong(why)
-            } else if o.state == want {
+            } else {
                 r.right_at.push((o.start, o.tier.clone()));
                 Outcome::Right
-            } else {
-                Outcome::Lifecycle
             }
         } else if decoys.contains(&o.start) {
             if o.tier == "candidate" {
@@ -1005,13 +1084,12 @@ pub(crate) fn render(r: &CensusReport) -> String {
     for (location, rec) in &r.recall {
         let _ = write!(
             s,
-            "\n       recall {location}: {}/{} found ({}; {} not captured), state right {}, state not judged (lifecycle unknown) {}, class exact {} at-least {} wrong {}",
+            "\n       recall {location}: {}/{} found ({}; {} not captured), state right {}, class exact {} at-least {} wrong {}",
             rec.found,
             rec.compared(),
             pct(rec.found, rec.compared()),
             rec.not_captured,
             rec.state_right,
-            rec.lifecycle_unknown,
             rec.class_exact,
             rec.class_at_least,
             rec.class_wrong
@@ -1020,12 +1098,11 @@ pub(crate) fn render(r: &CensusReport) -> String {
     for ((state, tier), p) in &r.precision {
         let _ = write!(
             s,
-            "\n       precision {state}/{tier}: {} right of {} judged ({}), {} unjudged, {} not judged (lifecycle unknown)",
+            "\n       precision {state}/{tier}: {} right of {} judged ({}), {} unjudged",
             p.right,
             p.right + p.wrong,
             pct(p.right, p.right + p.wrong),
-            p.unjudged,
-            p.lifecycle_unknown
+            p.unjudged
         );
     }
     // The tier distribution of the witness's classes, and each tier's
@@ -1067,8 +1144,23 @@ pub(crate) fn render(r: &CensusReport) -> String {
     for line in &r.missed_at {
         let _ = write!(s, "\n       MISSED {line}");
     }
-    for line in &r.lifecycle_unexcused {
-        let _ = write!(s, "\n       LIFECYCLE UNEXCUSED {line}");
+    let life = &r.lifecycle;
+    let _ = write!(
+        s,
+        "\n       lifecycle: live:complete {} right of {} judged ({}), {} anywhere, {} live on an incomplete basis; phases (right, judged) {:?}; unknown {} at truth objects; reasons {:?}; the truth's mid-lifecycle objects {:?}; undecided listed {}",
+        life.live_right,
+        life.live_judged,
+        pct(life.live_right, life.live_judged),
+        life.live_complete_any,
+        life.live_incomplete,
+        life.phase,
+        life.unknown,
+        life.reasons,
+        life.mid_truth,
+        life.undecided_listed
+    );
+    for line in &life.wrong_at {
+        let _ = write!(s, "\n       LIFECYCLE WRONG {line}");
     }
     let _ = write!(
         s,
@@ -1121,12 +1213,11 @@ pub(crate) fn render(r: &CensusReport) -> String {
         let _ = write!(
             s,
             "
-       ablated precision {state}/{tier}: {} right of {} judged ({}), {} unjudged, {} not judged (lifecycle unknown)",
+       ablated precision {state}/{tier}: {} right of {} judged ({}), {} unjudged",
             p.right,
             p.right + p.wrong,
             pct(p.right, p.right + p.wrong),
-            p.unjudged,
-            p.lifecycle_unknown
+            p.unjudged
         );
     }
     s
@@ -1149,6 +1240,18 @@ pub(crate) fn summary(f: &Facts) -> String {
     for (code, _) in &c.refusals {
         *refusals.entry(code.as_str()).or_default() += 1;
     }
+    // Fix round G5: the lifecycles by `<state>:<basis>`, and the reasons.
+    let mut lifecycles: BTreeMap<String, usize> = BTreeMap::new();
+    let mut reasons: BTreeMap<&str, usize> = BTreeMap::new();
+    for l in c.objects.iter().filter_map(|o| o.lifecycle.as_ref()) {
+        let basis = if l.complete { "complete" } else { "incomplete" };
+        *lifecycles
+            .entry(format!("{}:{basis}", l.state))
+            .or_default() += 1;
+        for r in &l.reasons {
+            *reasons.entry(r.as_str()).or_default() += 1;
+        }
+    }
     let mut moves: BTreeMap<String, usize> = BTreeMap::new();
     for o in &c.objects {
         *moves
@@ -1156,7 +1259,7 @@ pub(crate) fn summary(f: &Facts) -> String {
             .or_default() += 1;
     }
     format!(
-        "status {}, {} candidate words, {} unverified, {} objects (state, tier) {states:?}, refusals {refusals:?}; ablation without reach: tier moves {moves:?}",
+        "status {}, {} candidate words, {} unverified, {} objects (state, tier) {states:?}, lifecycles {lifecycles:?} reasons {reasons:?}, refusals {refusals:?}; ablation without reach: tier moves {moves:?}",
         c.status,
         c.candidates,
         c.unverified,
@@ -1201,6 +1304,7 @@ pub(crate) fn plant_type_info_decoy(f: &mut Facts, t: &Truth) -> Option<String> 
         class_vftable: Some(*value),
         exactness: "exact".into(),
         proofs: vec!["object.heap".into(), "object.mi".into()],
+        lifecycle: None,
     });
     Some(format!("planted a type_info report on the heap at {at:#x}"))
 }
@@ -1257,7 +1361,7 @@ pub(crate) fn flip_matched_class(f: &mut Facts, t: &Truth) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::corpus::dumpfacts::{BlockFact, CensusFacts};
+    use crate::corpus::dumpfacts::{BlockFact, CensusFacts, CensusLifecycle};
     use crate::corpus::truth::{Decoy, FreedObject, Module, Vfptr};
 
     const IMAGE: u64 = 0x40_0000;
@@ -1294,6 +1398,11 @@ mod tests {
             class_vftable: Some(class),
             exactness: exactness.into(),
             proofs: vec!["object.heap".into(), "object.reach".into()],
+            lifecycle: (state != "stale").then(|| CensusLifecycle {
+                state: "live".into(),
+                complete: true,
+                reasons: vec![],
+            }),
         }
     }
 
@@ -1558,106 +1667,108 @@ mod tests {
         );
     }
 
-    /// `live` with `object.lifecycle.unknown` for an object the truth has in
-    /// construction or destruction is neither right nor wrong; without the
-    /// proof, or in another state, it is wrong; for a live object it is
-    /// right.
+    fn life(state: &str, complete: bool, reasons: &[&str]) -> Option<CensusLifecycle> {
+        Some(CensusLifecycle {
+            state: state.into(),
+            complete,
+            reasons: reasons.iter().map(|r| r.to_string()).collect(),
+        })
+    }
+
+    /// Fix round G5, ruling R2: the identity is judged as before (an object
+    /// a thread is constructing is `live` in memory) and the lifecycle
+    /// apart: a phase is a counted hypothesis, `unknown` is counted by
+    /// reason, and neither moves the identity's tier or verdict.
     #[test]
-    fn a_lifecycle_rdex_could_not_decide_is_not_judged() {
+    fn the_lifecycle_is_judged_apart_from_the_identity() {
         let (mut f, mut t) = world();
         t.objects[0].state = "in_construction".into();
         t.objects[1].state = "in_destruction".into();
-        t.objects[0].thread = 7;
-        t.objects[1].thread = 7;
         let c = f.census.as_mut().unwrap();
-        for o in &mut c.objects[..3] {
-            o.proofs.push(LIFECYCLE_UNKNOWN.into());
-        }
-        // The excusal stands only where the census lists the object among
-        // those the thread the truth parked with it left undecided (fix
-        // round G4, I-5): a refusal naming the thread, another thread's
-        // list, or another object of the thread excuses nothing.
-        let (a, b) = (HEAP + 0x10, HEAP + 0x40);
-        for (refusals, undecided) in [
-            (vec![], vec![]),
-            (
-                vec![(
-                    "PE0197".to_string(),
-                    "thread 7 64-bit lifecycle".to_string(),
-                )],
-                vec![],
-            ),
-            (vec![], vec![(Some(8), a), (Some(8), b)]),
-            (vec![], vec![(Some(7), HEAP + 0x70), (None, a), (None, b)]),
-            (
-                vec![("PE0191".to_string(), "thread 7 32-bit stack".to_string())],
-                vec![],
-            ),
-        ] {
-            let c = f.census.as_mut().unwrap();
-            c.refusals = refusals.clone();
-            c.undecided = undecided.clone();
-            let r = census(&f, &t);
-            assert_eq!(r.lifecycle_unexcused.len(), 2, "{refusals:?} {undecided:?}");
-            let v = r.violations(true);
-            assert!(
-                v.iter().any(|s| s.contains(
-                    "2 lifecycle(s) set apart as unknown with no census refusal naming the thread"
-                )),
-                "{refusals:?}: {v:?}"
-            );
-            assert!(render(&r).contains("LIFECYCLE UNEXCUSED"));
-        }
-        // The thread of an object the truth has 0 for is never listed.
-        let c = f.census.as_mut().unwrap();
-        c.refusals = vec![];
-        c.undecided = vec![(Some(0), a), (Some(0), b)];
-        let mut t0 = t.clone();
-        t0.objects[0].thread = 0;
-        t0.objects[1].thread = 0;
-        assert_eq!(census(&f, &t0).lifecycle_unexcused.len(), 2);
-        // Listed for their thread: excused.
-        let c = f.census.as_mut().unwrap();
-        c.undecided = vec![(Some(7), a), (Some(7), b)];
+        c.objects[0].lifecycle = life("in_construction", true, &[]);
+        c.objects[1].lifecycle = life("unknown", false, &["running", "stack_gap"]);
         let r = census(&f, &t);
-        assert_eq!(r.recall["heap"].found, 2);
-        assert_eq!(r.recall["heap"].state_right, 0);
-        assert_eq!(r.recall["heap"].lifecycle_unknown, 2);
-        // The stack object is live in the truth: its live state is right.
-        assert_eq!(r.recall["stack"].state_right, 1);
-        assert_eq!(r.recall["stack"].lifecycle_unknown, 0);
-        let live = r.state_precision("live");
-        assert_eq!((live.right, live.wrong, live.lifecycle_unknown), (1, 0, 2));
+        assert_eq!(r.recall["heap"].state_right, 2);
         assert!(r.wrong.is_empty(), "{:?}", r.wrong);
+        assert_eq!(r.state_precision("live").right, 3);
+        let l = &r.lifecycle;
+        assert_eq!(l.phase["in_construction:complete"], (1, 1));
+        assert_eq!(l.unknown, 1);
+        assert_eq!(l.reasons["running"], 1);
+        assert_eq!(l.reasons["stack_gap"], 1);
+        assert_eq!(
+            (l.live_right, l.live_judged, l.live_complete_any),
+            (1, 1, 1)
+        );
+        assert_eq!(l.mid_truth["in_destruction -> unknown:incomplete"], 1);
+        assert!(r.violations(true).is_empty(), "{:?}", r.violations(true));
+        // A phase the truth refutes is counted, not a violation.
+        let c = f.census.as_mut().unwrap();
+        c.objects[0].lifecycle = life("in_destruction", false, &["running"]);
+        let r = census(&f, &t);
+        assert_eq!(r.lifecycle.phase["in_destruction:incomplete"], (0, 1));
         assert!(r.violations(true).is_empty(), "{:?}", r.violations(true));
         let text = render(&r);
         assert!(
-            text.contains("state not judged (lifecycle unknown) 2"),
+            text.contains("lifecycle: live:complete 1 right of 1 judged"),
             "{text}"
         );
-        assert!(
-            text.contains("precision live/proven: 0 right of 0 judged (-), 0 unjudged, 1 not judged (lifecycle unknown)"),
-            "{text}"
-        );
+    }
 
-        // Without the proof, the same report is wrong.
-        let (mut g, _) = world();
-        let gc = g.census.as_mut().unwrap();
-        gc.objects[0].proofs.retain(|p| p != LIFECYCLE_UNKNOWN);
-        let r = census(&g, &t);
-        assert_eq!(r.recall["heap"].lifecycle_unknown, 0);
-        assert_eq!(r.wrong["proven live for a in_construction object"], 1);
-        assert_eq!(r.wrong["observed live for a in_destruction object"], 1);
-
-        // With the proof but another state, it is judged as usual.
-        let c = f.census.as_mut().unwrap();
-        c.objects[0].state = "in_destruction".into();
+    /// Fix round G5: `live` on a complete basis is held to 100% at every
+    /// identity tier, a candidate's included; `live` on an incomplete basis
+    /// is never allowed.
+    #[test]
+    fn a_live_lifecycle_is_held_to_the_whole_bar() {
+        let (mut f, mut t) = world();
+        t.objects[2].state = "in_construction".into();
+        t.objects[2].thread = 7;
+        // The stack object is a candidate: its live:complete still fails.
         let r = census(&f, &t);
-        assert_eq!(r.recall["heap"].lifecycle_unknown, 1);
-        assert_eq!(
-            r.wrong["proven in_destruction for a in_construction object"],
-            1
+        assert_eq!(r.lifecycle.live_wrong(), 1);
+        let v = r.violations(false);
+        assert!(
+            v.iter()
+                .any(|s| s.contains("1 live lifecycle(s) on a complete basis wrong of 3 judged")),
+            "{v:?}"
         );
+        assert!(render(&r).contains("LIFECYCLE WRONG"));
+        // The identity is right all the same.
+        assert_eq!(r.recall["stack"].state_right, 1);
+        // Unknown instead: nothing to refute.
+        let c = f.census.as_mut().unwrap();
+        c.objects[2].lifecycle = life("unknown", false, &["own_frame"]);
+        assert!(census(&f, &t).violations(true).is_empty());
+        // Live on an incomplete basis: forbidden wherever it is.
+        let c = f.census.as_mut().unwrap();
+        c.objects[0].lifecycle = life("live", false, &["no_threads"]);
+        let r = census(&f, &t);
+        assert_eq!(r.lifecycle.live_incomplete, 1);
+        assert!(
+            r.violations(false)
+                .iter()
+                .any(|s| s.contains("1 live on an incomplete basis")),
+            "{:?}",
+            r.violations(false)
+        );
+    }
+
+    /// Fix round G5: a full-memory dump whose census certifies nothing fails
+    /// (the floor); another dump is counted only.
+    #[test]
+    fn a_census_that_certifies_nothing_fails_on_a_full_memory_dump() {
+        let (mut f, t) = world();
+        let c = f.census.as_mut().unwrap();
+        for o in c.objects.iter_mut().filter(|o| o.state != "stale") {
+            o.lifecycle = life("unknown", false, &["no_threads"]);
+        }
+        let r = census(&f, &t);
+        assert_eq!(r.lifecycle.live_complete_any, 0);
+        let v = r.violations(true);
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert!(v[0].starts_with(LIFECYCLE_FLOOR), "{v:?}");
+        assert!(v[0].contains("\"no_threads\": 3"), "{v:?}");
+        assert!(r.violations(false).is_empty());
     }
 
     /// Fix round G3, I6: on a full-memory dump a location with a truth

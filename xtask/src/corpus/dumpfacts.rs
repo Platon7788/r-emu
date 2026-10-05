@@ -65,8 +65,9 @@ pub(crate) struct CensusObject {
     pub width: u8,
     /// The complete object's start.
     pub start: u64,
-    /// `live`, `stale`, `in_construction`, `in_destruction`, `embedded`,
-    /// `array_element`, `not_captured`.
+    /// The identity: `live`, `stale`, `embedded`, `array_element`,
+    /// `not_captured` (task K2 fix round G5, ruling R2: the lifecycle is
+    /// [`CensusObject::lifecycle`]).
     pub state: String,
     /// `proven`, `observed`, `candidate`.
     pub tier: String,
@@ -79,6 +80,89 @@ pub(crate) struct CensusObject {
     pub exactness: String,
     /// The proofs' rule ids.
     pub proofs: Vec<String>,
+    /// The lifecycle, apart from the identity (fix round G5): `None` for a
+    /// stale object.
+    pub lifecycle: Option<CensusLifecycle>,
+}
+
+/// Task K2 fix round G5: what the census says a thread is doing to an
+/// object, and on what basis (the `cobject` line's tenth column:
+/// `<state>:complete` or `<state>:incomplete=<reason>+…`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct CensusLifecycle {
+    /// `live`, `in_construction`, `in_destruction`, `unknown`.
+    pub state: String,
+    /// The completeness certificate held.
+    pub complete: bool,
+    /// Why not, when it did not.
+    pub reasons: Vec<String>,
+}
+
+impl CensusLifecycle {
+    /// `Live` on a `Complete` basis: the claim held to 100%.
+    pub(crate) fn live_complete(&self) -> bool {
+        self.state == "live" && self.complete
+    }
+
+    /// The tenth column, read. `-` is no lifecycle.
+    fn parse(column: &str, n: usize) -> Result<Option<Self>, String> {
+        if column == "-" {
+            return Ok(None);
+        }
+        let (state, basis) = column
+            .split_once(':')
+            .ok_or_else(|| format!("facts line {n}: lifecycle `{column}` has no basis"))?;
+        let (complete, reasons) = match basis.split_once('=') {
+            None if basis == "complete" => (true, Vec::new()),
+            Some(("incomplete", reasons)) => (
+                false,
+                reasons
+                    .split('+')
+                    .filter(|r| !r.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+            ),
+            _ => return Err(format!("facts line {n}: lifecycle basis `{basis}`")),
+        };
+        if !matches!(
+            state,
+            "live" | "in_construction" | "in_destruction" | "unknown"
+        ) {
+            return Err(format!("facts line {n}: lifecycle state `{state}`"));
+        }
+        Ok(Some(Self {
+            state: state.to_string(),
+            complete,
+            reasons,
+        }))
+    }
+
+    /// The lifecycle facts written before fix round G5 implied (nine
+    /// columns): `in_construction`/`in_destruction` states, `live` with
+    /// `object.lifecycle.unknown` unknown, any other `live` claimed live —
+    /// with no certificate, so on what was then the only basis there was.
+    /// Kept so a census of an older rdex can be judged by the comparator
+    /// that replaced it (the RED half of fix round G5).
+    fn legacy(state: &str, proofs: &[String]) -> (String, Option<Self>) {
+        let claimed = |s: &str| Self {
+            state: s.to_string(),
+            complete: true,
+            reasons: Vec::new(),
+        };
+        match state {
+            "in_construction" | "in_destruction" => ("live".to_string(), Some(claimed(state))),
+            "stale" | "unverified" | "not_captured" => (state.to_string(), None),
+            _ if proofs.iter().any(|p| p == "object.lifecycle.unknown") => (
+                state.to_string(),
+                Some(Self {
+                    state: "unknown".to_string(),
+                    complete: false,
+                    reasons: vec!["legacy".to_string()],
+                }),
+            ),
+            _ => (state.to_string(), Some(claimed("live"))),
+        }
+    }
 }
 
 /// Task K2: what rdex's census of one dump said (`census`, `cobject`,
@@ -298,24 +382,35 @@ pub(crate) fn parse(text: &str) -> Result<Facts, String> {
                 });
             }
             "cobject" => {
-                want(9)?;
+                // Ten columns since fix round G5 (the lifecycle); nine
+                // before it, read by [`CensusLifecycle::legacy`].
+                if c.len() != 10 {
+                    want(9)?;
+                }
                 let census = f
                     .census
                     .as_mut()
                     .ok_or_else(|| format!("facts line {n}: `cobject` before `census`"))?;
+                let proofs: Vec<String> = if c[8] == "-" {
+                    Vec::new()
+                } else {
+                    c[8].split(',').map(str::to_string).collect()
+                };
+                let (state, lifecycle) = if c.len() == 10 {
+                    (c[3].to_string(), CensusLifecycle::parse(c[9], n)?)
+                } else {
+                    CensusLifecycle::legacy(c[3], &proofs)
+                };
                 census.objects.push(CensusObject {
                     width: c[1].parse().map_err(|_| format!("facts line {n}: width"))?,
                     start: hex(c[2], n)?,
-                    state: c[3].to_string(),
+                    state,
                     tier: c[4].to_string(),
                     location: c[5].to_string(),
                     class_vftable: opt(c[6], n)?,
                     exactness: c[7].to_string(),
-                    proofs: if c[8] == "-" {
-                        Vec::new()
-                    } else {
-                        c[8].split(',').map(str::to_string).collect()
-                    },
+                    proofs,
+                    lifecycle,
                 });
             }
             "vword" => {
@@ -425,6 +520,39 @@ mod tests {
         assert!(parse(&orphan).unwrap_err().contains("before `census`"));
         let twice = with.replace("vword", "census\tok\t0\t0\nvword");
         assert!(parse(&twice).unwrap_err().contains("second `census`"));
+    }
+
+    /// Fix round G5: the lifecycle column is read, a malformed one refused,
+    /// and a nine-column line of an older rdex read by what it implied.
+    #[test]
+    fn the_lifecycle_column_is_read_and_the_old_one_implied() {
+        let line = |tail: &str| {
+            SAMPLE.replace(
+                "end\t1\n",
+                &format!("census\tok\t1\t0\ncobject\t64\t500010\tlive\tobserved\theap\t401000\texact\tobject.heap{tail}\nend\t1\n"),
+            )
+        };
+        let read = |tail: &str| parse(&line(tail)).map(|f| f.census.unwrap().objects[0].clone());
+        let o = read("\tlive:complete").unwrap();
+        assert!(o.lifecycle.as_ref().unwrap().live_complete());
+        let o = read("\tunknown:incomplete=no_threads+stack_gap").unwrap();
+        let l = o.lifecycle.unwrap();
+        assert_eq!((l.state.as_str(), l.complete), ("unknown", false));
+        assert_eq!(l.reasons, vec!["no_threads", "stack_gap"]);
+        assert_eq!(read("\t-").unwrap().lifecycle, None);
+        assert!(read("\tlive").is_err());
+        assert!(read("\tlive:maybe").is_err());
+        assert!(read("\tsleeping:complete").is_err());
+        // Nine columns: what an older rdex implied.
+        let o = read("").unwrap();
+        assert!(o.lifecycle.unwrap().live_complete());
+        let old = line("").replace("\tlive\tobserved", "\tin_construction\tcandidate");
+        let o = parse(&old).unwrap().census.unwrap().objects[0].clone();
+        assert_eq!(o.state, "live");
+        assert_eq!(o.lifecycle.unwrap().state, "in_construction");
+        let o = read(",object.lifecycle.unknown").unwrap();
+        assert_eq!(o.lifecycle.unwrap().state, "unknown");
+        assert!(parse(&line("\tlive:complete\textra")).is_err());
     }
 
     /// Task K2: a census refusal is read with its code and subject; one

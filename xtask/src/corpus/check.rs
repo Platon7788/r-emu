@@ -425,6 +425,10 @@ fn check(o: &Options) -> Result<(String, Totals), String> {
     } else {
         None
     };
+    let mut reread = Reread {
+        corpus: o.corpus.clone(),
+        exe: extractor.clone().map(Ok),
+    };
     for (process, rows) in &by_process {
         let mut dumps = Vec::new();
         for row in rows {
@@ -481,6 +485,21 @@ fn check(o: &Options) -> Result<(String, Totals), String> {
         };
         process_report(&mut out, &mut totals, process, &dumps, truth.as_ref());
         for &what in &o.inject {
+            if matches!(
+                what,
+                Injection::StripThreadList | Injection::ZeroThreadContext
+            ) {
+                reread_injection(
+                    &mut out,
+                    &mut totals,
+                    &mut reread,
+                    process,
+                    &dumps,
+                    truth.as_ref(),
+                    what,
+                );
+                continue;
+            }
             injection_report(&mut out, &mut totals, process, &dumps, truth.as_ref(), what);
         }
     }
@@ -831,6 +850,124 @@ fn objects_line(r: &compare::ObjectsReport) -> String {
     )
 }
 
+/// What re-reading an injected dump needs: the corpus, and rdex's facts
+/// extractor, built on first use (or named by `RDEX_CORPUS_FACTS_EXE`, an
+/// older rdex's, so the comparator's RED half can be shown against it).
+struct Reread {
+    corpus: PathBuf,
+    exe: Option<Result<PathBuf, String>>,
+}
+
+impl Reread {
+    fn exe(&mut self) -> Result<PathBuf, String> {
+        if let Some(exe) = std::env::var_os("RDEX_CORPUS_FACTS_EXE") {
+            return Ok(PathBuf::from(exe));
+        }
+        self.exe
+            .get_or_insert_with(super::run::build_facts_extractor)
+            .clone()
+    }
+}
+
+/// Task K2 fix round G5: an injection into the `t0` dump's own bytes (its
+/// thread list stripped, or its first thread's context zeroed), re-read by
+/// rdex's extractor into a scratch file and judged by the census
+/// comparator: the lifecycle floor must fail where the base passes it.
+fn reread_injection(
+    out: &mut String,
+    totals: &mut Totals,
+    reread: &mut Reread,
+    process: &str,
+    dumps: &[Dump],
+    truth: Option<&Truth>,
+    what: Injection,
+) {
+    // The truth's comparators run on a witness only.
+    let Some(t) = truth else { return };
+    let mut record = |out: &mut String, outcome: InjectOutcome, detail: String| {
+        let _ = writeln!(
+            out,
+            "  inject {}: {C_CENSUS}: {detail}{}",
+            what.name(),
+            match &outcome {
+                InjectOutcome::Reported => "REPORTED".to_string(),
+                InjectOutcome::NotReported => "NOT REPORTED".to_string(),
+                InjectOutcome::Skipped(r) => format!("SKIPPED: {r}"),
+            }
+        );
+        totals
+            .injections
+            .push((process.to_string(), C_CENSUS, what.name(), outcome));
+    };
+    let Some(base) = dumps.iter().find(|d| d.row.moment == "t0") else {
+        record(
+            out,
+            InjectOutcome::Skipped("no t0 dump".into()),
+            String::new(),
+        );
+        return;
+    };
+    let injected = (|| -> Result<(String, Facts), String> {
+        let exe = reread.exe()?;
+        let src = reread.corpus.join(&base.row.path);
+        let mut bytes = std::fs::read(&src).map_err(|e| format!("{}: {e}", src.display()))?;
+        let done = match what {
+            Injection::StripThreadList => compare::strip_thread_list(&mut bytes),
+            _ => compare::zero_first_thread_context(&mut bytes),
+        }
+        .ok_or_else(|| format!("{} has no thread list to inject into", base.label))?;
+        let scratch = std::env::temp_dir().join(format!(
+            "rdex-inject-{}-{}",
+            std::process::id(),
+            what.name()
+        ));
+        std::fs::create_dir_all(&scratch).map_err(|e| format!("{}: {e}", scratch.display()))?;
+        let dump = scratch.join("injected.dmp");
+        let facts = scratch.join("injected.facts.tsv");
+        let probe = scratch.join("probe.txt");
+        let written = std::fs::write(&dump, &bytes)
+            .and_then(|()| std::fs::write(&probe, super::run::probe_addresses(t)))
+            .map_err(|e| format!("{}: {e}", scratch.display()));
+        let result = written
+            .and_then(|()| {
+                super::run::extract_facts(&exe, &dump, &facts, Some(&probe), t.pointer_bytes)
+            })
+            .and_then(|()| read_bounded(&facts, dumpfacts::MAX_FACTS_BYTES))
+            .and_then(|text| dumpfacts::parse(&text));
+        let _ = std::fs::remove_dir_all(&scratch);
+        Ok((done, result?))
+    })();
+    let (done, f) = match injected {
+        Ok(x) => x,
+        Err(why) => {
+            record(out, InjectOutcome::Skipped(why), String::new());
+            return;
+        }
+    };
+    let _ = writeln!(out, "  inject {} into {}: {done}", what.name(), base.label);
+    let floor = |g: &Facts| {
+        let r = super::census::census(g, t);
+        let n = r
+            .violations(true)
+            .iter()
+            .filter(|v| v.starts_with(super::census::LIFECYCLE_FLOOR))
+            .count();
+        (n, r.lifecycle)
+    };
+    let (before, b) = floor(&base.facts);
+    let (after, a) = floor(&f);
+    let detail = format!(
+        "live:complete {} -> {}, reasons after {:?}; floor violations {before} -> {after}: ",
+        b.live_complete_any, a.live_complete_any, a.reasons
+    );
+    let outcome = if after > before {
+        InjectOutcome::Reported
+    } else {
+        InjectOutcome::NotReported
+    };
+    record(out, outcome, detail);
+}
+
 /// One injection against the live facts of one process, every comparator
 /// it targets recorded in `totals`: reported, not reported, or skipped with
 /// its reason (which fails the run under `--inject`, by name).
@@ -1104,6 +1241,8 @@ fn injection_report(
             };
             record(out, comparator, o, d);
         }
+        // Re-read from the dump's bytes: `reread_injection`.
+        Injection::StripThreadList | Injection::ZeroThreadContext => {}
         Injection::DropHeap => {
             let Some(i) = at("t0") else {
                 record(

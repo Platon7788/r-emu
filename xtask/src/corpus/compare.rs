@@ -980,10 +980,18 @@ pub(crate) enum Injection {
     /// Task K2 fix round G4 (I-4): a `type_info` report planted on the heap,
     /// which the narrowed rule must judge (and find wrong).
     TypeInfoDecoy,
+    /// Task K2 fix round G5: the `t0` dump with its thread list's directory
+    /// entry made unused, re-read by rdex. No object may then be `live` on
+    /// a complete basis: the lifecycle floor must fail.
+    StripThreadList,
+    /// Fix round G5: the `t0` dump with its first thread's context zeroed,
+    /// re-read by rdex. That thread's world is incomplete, and the floor
+    /// must fail.
+    ZeroThreadContext,
 }
 
 impl Injection {
-    pub(crate) const ALL: [Injection; 16] = [
+    pub(crate) const ALL: [Injection; 18] = [
         Injection::DropBlock,
         Injection::FlipState,
         Injection::ZeroPage,
@@ -1000,6 +1008,8 @@ impl Injection {
         Injection::FlipCensusClass,
         Injection::DropCensusRecall,
         Injection::TypeInfoDecoy,
+        Injection::StripThreadList,
+        Injection::ZeroThreadContext,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -1020,6 +1030,8 @@ impl Injection {
             Injection::FlipCensusClass => "flip-census-class",
             Injection::DropCensusRecall => "drop-census-recall",
             Injection::TypeInfoDecoy => "type-info-decoy",
+            Injection::StripThreadList => "strip-thread-list",
+            Injection::ZeroThreadContext => "zero-thread-context",
         }
     }
 
@@ -1140,14 +1152,125 @@ pub(crate) fn inject_where(
         | Injection::FlipCensusState
         | Injection::FlipCensusClass
         | Injection::DropCensusRecall
-        | Injection::TypeInfoDecoy => None,
+        | Injection::TypeInfoDecoy
+        | Injection::StripThreadList
+        | Injection::ZeroThreadContext => None,
     }
+}
+
+/// The minidump stream type of the thread list.
+const THREAD_LIST_STREAM: u32 = 3;
+
+fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(
+        bytes.get(at..at.checked_add(4)?)?.try_into().ok()?,
+    ))
+}
+
+/// The directory entries `(index, type, size, rva)` of a minidump's bytes.
+fn stream_directory(dump: &[u8]) -> Option<Vec<(usize, u32, u32, u32)>> {
+    if dump.get(..4)? != b"MDMP" {
+        return None;
+    }
+    let count = usize::try_from(u32_at(dump, 8)?).ok()?;
+    let rva = usize::try_from(u32_at(dump, 12)?).ok()?;
+    (0..count.min(1024))
+        .map(|k| {
+            let at = rva.checked_add(k.checked_mul(12)?)?;
+            Some((
+                k,
+                u32_at(dump, at)?,
+                u32_at(dump, at + 4)?,
+                u32_at(dump, at + 8)?,
+            ))
+        })
+        .collect()
+}
+
+/// Task K2 fix round G5, the `strip-thread-list` injection: the thread
+/// list's directory entry made unused (type 0), so a reader finds no
+/// thread list. `None` when the bytes are no minidump or hold none.
+pub(crate) fn strip_thread_list(dump: &mut [u8]) -> Option<String> {
+    let rva = usize::try_from(u32_at(dump, 12)?).ok()?;
+    let (k, ..) = stream_directory(dump)?
+        .into_iter()
+        .find(|&(_, t, _, _)| t == THREAD_LIST_STREAM)?;
+    let at = rva + k * 12;
+    dump.get_mut(at..at + 4)?
+        .copy_from_slice(&0u32.to_le_bytes());
+    Some(format!("made directory entry {k} (the thread list) unused"))
+}
+
+/// Fix round G5, the `zero-thread-context` injection: every byte of the
+/// first listed thread's context zeroed. `None` when the bytes are no
+/// minidump, hold no thread, or the context lies outside them.
+pub(crate) fn zero_first_thread_context(dump: &mut [u8]) -> Option<String> {
+    let (_, _, size, rva) = stream_directory(dump)?
+        .into_iter()
+        .find(|&(_, t, _, _)| t == THREAD_LIST_STREAM)?;
+    let list = usize::try_from(rva).ok()?;
+    if size < 4 + 48 || u32_at(dump, list)? == 0 {
+        return None;
+    }
+    // MINIDUMP_THREAD: ThreadId, …, ThreadContext { DataSize, Rva } at 40.
+    let thread = list + 4;
+    let id = u32_at(dump, thread)?;
+    let len = usize::try_from(u32_at(dump, thread + 40)?).ok()?;
+    let at = usize::try_from(u32_at(dump, thread + 44)?).ok()?;
+    if len == 0 {
+        return None;
+    }
+    dump.get_mut(at..at.checked_add(len)?)?.fill(0);
+    Some(format!("zeroed thread {id}'s context ({len} bytes)"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::corpus::cdb::CdbBlock;
+
+    /// A minidump of two streams (a memory list, then a thread list of one
+    /// thread whose context is 16 bytes of 0xaa).
+    fn tiny_dump() -> Vec<u8> {
+        let mut d = vec![0u8; 0x200];
+        d[..4].copy_from_slice(b"MDMP");
+        d[8..12].copy_from_slice(&2u32.to_le_bytes());
+        d[12..16].copy_from_slice(&0x20u32.to_le_bytes());
+        // entry 0: memory list; entry 1: thread list at 0x80, 52 bytes.
+        d[0x20..0x24].copy_from_slice(&5u32.to_le_bytes());
+        d[0x2c..0x30].copy_from_slice(&3u32.to_le_bytes());
+        d[0x30..0x34].copy_from_slice(&52u32.to_le_bytes());
+        d[0x34..0x38].copy_from_slice(&0x80u32.to_le_bytes());
+        d[0x80..0x84].copy_from_slice(&1u32.to_le_bytes());
+        d[0x84..0x88].copy_from_slice(&77u32.to_le_bytes());
+        d[0x84 + 40..0x84 + 44].copy_from_slice(&16u32.to_le_bytes());
+        d[0x84 + 44..0x84 + 48].copy_from_slice(&0x100u32.to_le_bytes());
+        d[0x100..0x110].fill(0xaa);
+        d
+    }
+
+    /// Fix round G5: the two dump-level injections patch what they name
+    /// and nothing else, and refuse bytes that are no minidump.
+    #[test]
+    fn the_thread_injections_patch_the_dump_bytes() {
+        let mut d = tiny_dump();
+        let before = d.clone();
+        assert!(strip_thread_list(&mut d).unwrap().contains("entry 1"));
+        assert_eq!(u32_at(&d, 0x2c), Some(0));
+        assert_eq!(d.iter().zip(&before).filter(|(a, b)| a != b).count(), 1);
+        assert_eq!(strip_thread_list(&mut d), None, "no thread list left");
+        let mut d = tiny_dump();
+        assert!(
+            zero_first_thread_context(&mut d)
+                .unwrap()
+                .contains("thread 77")
+        );
+        assert!(d[0x100..0x110].iter().all(|&b| b == 0));
+        assert_eq!(d.iter().zip(&before).filter(|(a, b)| a != b).count(), 16);
+        let mut not = vec![0u8; 64];
+        assert_eq!(strip_thread_list(&mut not), None);
+        assert_eq!(zero_first_thread_context(&mut not), None);
+    }
     use crate::corpus::dumpfacts::{HeapFact, ModuleFact, Page};
     use crate::corpus::truth::PROCESS_HEAP_ENTRY_BUSY;
 
